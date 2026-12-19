@@ -101,16 +101,9 @@ fn gaps() -> Result<(), String> {
         let mut tci3 = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let xsem = d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci3), None).map_err(|e| format!("timeline semaphore: {e}"))?;
         let mut xvalue = 0u64;
-        let xq = match c.compute.as_ref() {
-            Some(x) => {
-                let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(x.family), None).map_err(|e| format!("compute pool: {e}"))?;
-                let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| format!("compute cmd: {e}"))?[0];
-                d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).map_err(|e| format!("begin: {e}"))?;
-                d.end_command_buffer(cb).map_err(|e| format!("end: {e}"))?;
-                Some((x, cb))
-            }
-            None => None,
-        };
+        // (The compute-queue jobs are submissions without command buffers, only their waits and
+        // signals: one command buffer would be submitted again while pending, Codex C19.)
+        let xq = c.compute.as_ref();
         let full = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
         // 8 MiB each job writes last (rows 23, 24): left dirty in L2 at its end, in video memory or
         // in host memory.
@@ -291,14 +284,13 @@ fn gaps() -> Result<(), String> {
                             }
                         }
                         18 | 19 => {
-                            let (x, xcb) = xq.as_ref().expect("checked");
-                            let xcbi = [vk::CommandBufferSubmitInfo::default().command_buffer(*xcb)];
+                            let x = xq.expect("checked");
                             for k in 0..=K {
                                 if k > 0 {
                                     xvalue += 1;
                                     let xs = [vk::SemaphoreSubmitInfo::default().semaphore(xsem).value(xvalue).stage_mask(s2)];
                                     let before = [vk::SemaphoreSubmitInfo::default().semaphore(sem).value(value + k as u64).stage_mask(s2)];
-                                    let mut si = vk::SubmitInfo2::default().command_buffer_infos(&xcbi).signal_semaphore_infos(&xs);
+                                    let mut si = vk::SubmitInfo2::default().signal_semaphore_infos(&xs);
                                     if how == 19 {
                                         si = si.wait_semaphore_infos(&before);
                                     }
