@@ -160,6 +160,19 @@ fn memo_gpu_alias() -> bool {
     *ON.get_or_init(|| std::env::var("DS_MEMO_GPU_ALIAS").ok().as_deref() != Some("0"))
 }
 
+/// A texture's borrow counts in its address's bucket while it lasts; others' buckets stay empty.
+#[test]
+fn borrow_buckets_count_their_textures() {
+    let t = Tsharp { base: 0x7_6543_2100, ..Tsharp::decode(&[0; 8]) };
+    let b = borrow_bucket(t.base);
+    let before = b.load(std::sync::atomic::Ordering::Acquire);
+    b.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    assert_ne!(b.load(std::sync::atomic::Ordering::Acquire), 0);
+    b.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    assert_eq!(b.load(std::sync::atomic::Ordering::Acquire), before);
+    assert!(!maybe_borrowed(std::iter::empty()));
+}
+
 /// `DS_CMP_ALWAYS=1` (diagnosis): comparison samplers always pass (`ImageCache::sampler`).
 fn cmp_always() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5340,6 +5353,21 @@ pub fn any_borrowed() -> bool {
     BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed) != 0
 }
 
+/// Borrowed textures by their address's bucket (`borrow_bucket`): a command none of whose
+/// textures falls in a counted bucket borrows nothing, and need not take the cache's lock to
+/// look (`check_borrowed` ran for every command while any texture was borrowed: 4.5 s of
+/// waits for the lock in a 4-minute GTA VI run, shA).
+static BORROW_BUCKETS: [std::sync::atomic::AtomicU32; 4096] = [const { std::sync::atomic::AtomicU32::new(0) }; 4096];
+
+fn borrow_bucket(base: u64) -> &'static std::sync::atomic::AtomicU32 {
+    &BORROW_BUCKETS[((base >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize]
+}
+
+/// Whether one of the textures `ts` may be borrowed (false: none is; true: look under the lock).
+pub fn maybe_borrowed<'a>(mut ts: impl Iterator<Item = &'a Tsharp>) -> bool {
+    any_borrowed() && ts.any(|t| borrow_bucket(t.base).load(std::sync::atomic::Ordering::Acquire) != 0)
+}
+
 /// `DS_BORROW_WRITTEN=0`: a texture GPU work writes through buffers is uploaded by the CPU once
 /// that work is done, as before 2026-12-17.
 pub fn borrow_written_on() -> bool {
@@ -8959,7 +8987,9 @@ impl Images {
         // (The reload reads memory as the CPU left it: writes before it are no news.)
         super::track::take_dirty(region);
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        self.borrowed.insert(key, Borrowed { region, checked: frame });
+        if self.borrowed.insert(key, Borrowed { region, checked: frame }).is_none() {
+            borrow_bucket(key.base).fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         BORROWED_NOW.store(self.borrowed.len(), std::sync::atomic::Ordering::Relaxed);
         BORROWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
@@ -9004,6 +9034,7 @@ impl Images {
     /// `key` is no longer borrowed: given back, gone, or drawn or stored into (then the GPU's).
     fn end_borrow(&mut self, key: &ImageKey) -> Option<u32> {
         let b = self.borrowed.remove(key)?;
+        borrow_bucket(key.base).fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         BORROWED_NOW.store(self.borrowed.len(), std::sync::atomic::Ordering::Relaxed);
         Some(b.region)
     }

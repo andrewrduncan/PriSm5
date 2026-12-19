@@ -21831,7 +21831,7 @@ impl Exec {
         if textures.iter().all(|(r, _)| self.tex_clean.contains(r)) {
             return false;
         }
-        if super::images::any_borrowed() && !self.held {
+        if !self.held && super::images::maybe_borrowed(textures.iter().map(|x| &x.1)) {
             super::images::with(|im| im.check_borrowed(textures.iter().map(|x| &x.1)));
         }
         let done = done_seq();
