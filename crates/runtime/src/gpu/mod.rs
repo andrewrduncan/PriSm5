@@ -490,8 +490,12 @@ pub mod tune {
     /// The title's barriers before dispatches they guard nothing for are left out
     /// (`Exec::skip_free`).
     #[inline]
-    pub fn skip_free() -> bool {
-        get(SKIP_FREE) != 0
+    /// 1: every queue's, and a wait on a label of the batch's own asks for the barrier instead of
+    /// recording it; 2: the graphics queue's alone, such waits as without the switch; 3: every
+    /// queue's, such waits as without it. (1 at GTA VI's prison window: 2.4 flips/s instead of
+    /// 12.3, its ray tracing trees built from arguments not there yet, on the compute queues.)
+    pub fn skip_free() -> u64 {
+        get(SKIP_FREE)
     }
 
     /// End-of-pipe labels written by the GPU's own end-of-pipe event (`exec::eop_marker`).

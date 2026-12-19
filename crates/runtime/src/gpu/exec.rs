@@ -5864,11 +5864,11 @@ fn dispatch_barrier_diag() -> u64 {
     *M.get_or_init(|| std::env::var("DS_DISPATCH_BARRIER").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// `DS_WAIT_LAZY=1` (or `tune skip_free`): a wait on a label this batch writes asks for the
+/// `DS_WAIT_LAZY=1` (or `tune skip_free 1`): a wait on a label this batch writes asks for the
 /// barrier ([`lazy_barriers`]) instead of recording it at once.
 fn wait_lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    super::tune::skip_free() || *ON.get_or_init(|| std::env::var("DS_WAIT_LAZY").ok().as_deref() == Some("1"))
+    super::tune::skip_free() == 1 || *ON.get_or_init(|| std::env::var("DS_WAIT_LAZY").ok().as_deref() == Some("1"))
 }
 
 /// `tune eop_marker`: end-of-pipe labels after dispatches are written with
@@ -16462,7 +16462,11 @@ impl Exec {
             (true, true) => 8,
         };
         self.batch_lists = !self.held && super::defer::wanted(class);
-        self.skip_free = super::tune::skip_free();
+        self.skip_free = match super::tune::skip_free() {
+            0 => false,
+            2 => !self.compute_cp && self.name != "gpu-acb0x50",
+            _ => true,
+        };
         if self.batch_lists {
             super::defer::claim([self.slots[self.cur].cmd, self.slots[self.cur].pre]);
         }
