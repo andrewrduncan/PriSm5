@@ -32,7 +32,26 @@ pub static LOOKUP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// formats; uploads, which stream all the time, do not move it).
 pub static GPU_IMAGES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn gpu_images_changed() {
+/// GPU_IMAGES_GEN's moves by cause (`gpu_images_changed`), for the memo line: every move makes
+/// every thread's view memo miss once for each view (the rig, 2026-12-19: ~6.5 moves and ~340
+/// misses a flip, 4-5 % of the recorders' time in `view_as_format`).
+static GPU_GEN_WHY: [std::sync::atomic::AtomicU64; GPU_GEN_CAUSES.len()] = [const { std::sync::atomic::AtomicU64::new(0) }; GPU_GEN_CAUSES.len()];
+const GPU_GEN_CAUSES: [&str; 11] = [
+    "given back to guest memory",
+    "taken for the GPU",
+    "placement changed",
+    "promoted",
+    "GPU image made",
+    "GPU image dropped",
+    "becomes a render target",
+    "stencil alias changed",
+    "becomes a storage image",
+    "16-bit depth",
+    "layers merged",
+];
+
+fn gpu_images_changed(why: usize) {
+    GPU_GEN_WHY[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     GPU_IMAGES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
@@ -119,13 +138,16 @@ fn cmp_always() -> bool {
 
 impl ViewMemo {
     /// 0 when it holds for `t` in `frame`, else why not (`memo_note`'s kinds: 2 another frame,
-    /// 3 the images changed, 4 its region changed).
+    /// 3 the GPU-written images changed (or it was made stale), 7 an image at its address
+    /// changed, 4 its region changed).
     fn miss(&self, t: &Tsharp, frame: u64, any_frame: bool) -> usize {
         use std::sync::atomic::Ordering::Acquire;
         if !(any_frame || self.frame == frame) {
             2
-        } else if self.stale || self.gpu_gen != GPU_IMAGES_GEN.load(Acquire) || self.base_gen != base_gen(t.base).load(Acquire) {
+        } else if self.stale || self.gpu_gen != GPU_IMAGES_GEN.load(Acquire) {
             3
+        } else if self.base_gen != base_gen(t.base).load(Acquire) {
+            7
         } else if self.region.is_some_and(|g| g.load(Acquire) != self.region_gen) {
             4
         } else {
@@ -878,7 +900,9 @@ fn tls<R>(f: impl FnOnce(&mut Tls) -> R) -> R {
 /// not memoized, other frame, image-cache generation moved, write-tracking
 /// generation moved], key lookups [hit, miss], and the generations at the
 /// last `profile reset` [lookup, tracking].
-static MEMO_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// [7]: views missed as an image at their address changed (split from [3]).
+static MEMO_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+static GPU_GEN_AT_RESET: [std::sync::atomic::AtomicU64; GPU_GEN_CAUSES.len()] = [const { std::sync::atomic::AtomicU64::new(0) }; GPU_GEN_CAUSES.len()];
 static MEMO_GENS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 static TRACK_WHY_AT_RESET: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
@@ -898,19 +922,31 @@ pub fn reset_memo_stats() {
     for (r, c) in TRACK_WHY_AT_RESET.iter().zip(super::track::GEN_WHY.iter()) {
         r.store(c.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
     }
+    for (r, c) in GPU_GEN_AT_RESET.iter().zip(GPU_GEN_WHY.iter()) {
+        r.store(c.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// One profile line on the per-thread memos.
 pub fn memo_stats_line() -> String {
     let s: Vec<u64> = MEMO_STATS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
     format!(
-        "    image memos: views hit {}, missed {} (not memoized {}, other frame {}, image cache changed {}, write tracking changed {}); keys hit {}, missed {}; generations since reset: image cache {}, write tracking {} (forced dirty, page not writable, CPU write fault, host write, GPU write, remap: {:?})\n",
+        "    image memos: views hit {}, missed {} (not memoized {}, other frame {}, GPU-written images changed {}, an image at the address changed {}, write tracking changed {}); GPU-written images' generation moved by: {}; keys hit {}, missed {}; generations since reset: image cache {}, write tracking {} (forced dirty, page not writable, CPU write fault, host write, GPU write, remap: {:?})\n",
         s[0],
-        s[1] + s[2] + s[3] + s[4],
+        s[1] + s[2] + s[3] + s[4] + s[7],
         s[1],
         s[2],
         s[3],
+        s[7],
         s[4],
+        GPU_GEN_CAUSES
+            .iter()
+            .zip(GPU_GEN_WHY.iter().zip(GPU_GEN_AT_RESET.iter()))
+            .map(|(w, (c, r))| (w, c.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(r.load(std::sync::atomic::Ordering::Relaxed))))
+            .filter(|&(_, n)| n > 0)
+            .map(|(w, n)| format!("{w} {n}"))
+            .collect::<Vec<String>>()
+            .join(", "),
         s[5],
         s[6],
         LOOKUP_GEN.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(MEMO_GENS[0].load(std::sync::atomic::Ordering::Relaxed)),
@@ -1227,7 +1263,7 @@ pub fn note_depth16(base: u64, yes: bool) {
         }
     }
     DEPTH16_ANY.store(true, std::sync::atomic::Ordering::Release);
-    GPU_IMAGES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    gpu_images_changed(9);
     depth_side_changed(base);
 }
 
@@ -8719,7 +8755,7 @@ impl Images {
         self.gpu_bases.insert(into.base);
         self.note_gen += 1;
         NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-        GPU_IMAGES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        gpu_images_changed(10);
         super::exec::bury_images(vec![Evicted { image: prev.image, mem: prev.mem, views: prev.views.values().copied().collect(), bytes: prev.bytes }]);
         crate::info!("images: {:#x} {}x{} {:?}: its {}-layer image merged into the {}-layer one", old.base, old.width, old.height, old.format, old.layers, into.layers);
         Ok(())
@@ -8923,7 +8959,7 @@ impl Images {
             img.source_gen = super::track::gen_of(region);
             img.hashes = Some([0; SLICES]);
             LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-            gpu_images_changed();
+            gpu_images_changed(0);
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
             self.end_borrow(&key);
@@ -8966,7 +9002,7 @@ impl Images {
                 img.source = None;
                 img.source_gen = None;
                 LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-                gpu_images_changed();
+                gpu_images_changed(1);
             }
             _ => return None,
         }
@@ -9172,7 +9208,7 @@ impl Images {
     fn place_changed(&mut self, k: &ImageKey) {
         base_gen(k.base).fetch_add(1, std::sync::atomic::Ordering::Release);
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-        gpu_images_changed();
+        gpu_images_changed(2);
     }
 
     /// Block view `k` has an image of its own again; `keep`: with the blocks stored so far (else the
@@ -10535,7 +10571,7 @@ impl Images {
             PROMOTE_NEXT_MS.store(pressure_clock_ms() + 10_000, std::sync::atomic::Ordering::Relaxed);
         }
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-        gpu_images_changed();
+        gpu_images_changed(3);
         crate::info!("images: GPU-written {:#x} {}x{}x{} {:?} ({} MiB) {}", key.base, key.width, key.height, key.layers, key.format, bytes >> 20, if moved { "moved back to video memory" } else { "stays in system memory: no video memory was had" });
         Ok(moved)
     }
@@ -11500,7 +11536,7 @@ impl Images {
             self.unpark_drop(p, 4);
         }
         if img.gpu_written || self.gpu_bases.contains(&key.base) {
-            gpu_images_changed();
+            gpu_images_changed(4);
         }
         IMAGE_BYTES.fetch_add(img.bytes, std::sync::atomic::Ordering::Relaxed);
         base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -11529,7 +11565,7 @@ impl Images {
         IMAGE_BYTES.fetch_sub(img.bytes, std::sync::atomic::Ordering::Relaxed);
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         if img.gpu_written || self.gpu_bases.contains(&key.base) {
-            gpu_images_changed();
+            gpu_images_changed(5);
         }
         if let Some(v) = self.by_base.get_mut(&key.base) {
             v.retain(|k| k != key);
@@ -11601,7 +11637,7 @@ impl Images {
         // GPU-owned from now on: guest memory is no longer its source.
         if !img.gpu_written {
             LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-            gpu_images_changed();
+            gpu_images_changed(6);
         }
         img.gpu_written = true;
         self.gpu_bases.insert(k.base);
@@ -11611,7 +11647,7 @@ impl Images {
             let old = self.stencil_of.insert(s.stencil_base, k);
             if old != Some(k) {
                 LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-                gpu_images_changed();
+                gpu_images_changed(7);
                 self.gpu_bases.insert(s.stencil_base);
                 // (Diagnosis: a stencil plane's owner changing; the first 400 logged.)
                 static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -12939,7 +12975,7 @@ impl Images {
                 if !img.gpu_written {
                     crate::info!("images: {:#x} {}x{} {:?} becomes a storage image (was uploaded: {}; shader {:#x}; swizzle mode {})", key.base, key.width, key.height, key.format, img.source.is_some(), BINDING_SHADER.with(|s| s.get()), t.sw_mode);
                     LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-                    gpu_images_changed();
+                    gpu_images_changed(8);
                 }
                 img.gpu_written = true;
                 img.source = None;
