@@ -180,6 +180,27 @@ their sparse binds are still waited for one by one (the mirror's are too): judge
 `sparse bind of a stand-in` before batching them. Copy-out (3.5) not begun: it waits for the
 measurements of steps 1-4.
 
+Measured (2026-12-19, evo, simulated cards, DeS 300 s and Galactic Racer 240 s; mem-session/LOG.md):
+
+- **DeS at 8 GB:** the textures it holds (~3 GB) are nearly all in use. Dropping the longest unused
+  at 3 flips brought 89 % back within 10 s. Keeping them longer when they come back (`keep_flips`,
+  in 2 s cohorts of the age rule's own drops, each return put to its drop's cohort: Codex C32)
+  takes the keep to its most (~10 s) and holds it there. Yet over half still come back: DeS' set
+  does not fit with the headroom whatever the age. So once kept about as long as may be and still
+  churning, textures merely unused are kept for 60 s and new ones go to system memory, as with the
+  switch off (`churning`). The picture is whole at 8 and 6 GB in every run, with the switch on or off.
+- **Galactic Racer at 8 GB:** broken with the switch on and off (black race). Textures are 0.4 GB of
+  7.3. GPU-written images are 3.4 GB (135 distinct 3840x2160 targets) and the mirror 2.8 GB.
+  Streaming textures cannot make that room, and churns trying (31-38 % back). GPU-written bytes
+  unused 5 s: median 0.64 GB, p90 0.88, at most 2.3 GB, all outside block views. This is the case
+  for copy-out (3.5) and for a smaller mirror on small cards (3.7). Copy-out alone frees under the
+  shortfall most of the time.
+- **Lessons for the rules:** (1) a rule that drops textures must stop when what is short is not
+  textures, or when what goes comes back; (2) a churn signal must compare a drop with its own
+  return, never with another window's; (3) the verdict's 'cheap' (under 10 % back) is not reachable
+  for a title whose set is larger than the card less the headroom. There the goal is 'no worse than
+  the switch off'.
+
 Each step is one commit with its own switch, run on its own before it becomes the default.
 
 ## 6. Risks
