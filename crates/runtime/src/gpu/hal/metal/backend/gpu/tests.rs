@@ -327,7 +327,7 @@ fn u32s(b: &OwnedBuffer<Metal>) -> &mut [u32] {
 }
 
 fn image2d(format: Format, w: u32, h: u32, layers: u32, levels: u32, usage: ImageUsage) -> Image {
-    let d = ImageDesc { format, dim: ImageDim::D2, width: w, height: h, depth_or_layers: layers, levels, usage: usage | ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST, cube: false, mutable_format: false };
+    let d = ImageDesc { format, dim: ImageDim::D2, width: w, height: h, depth_or_layers: layers, levels, usage: usage | ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST, cube: false, mutable_format: false, block_views: false };
     M::create_image(&d, false).unwrap_or_else(|e| panic!("{format:?}: {e}")).0
 }
 
@@ -607,7 +607,7 @@ fn buffer_image_round_trips() {
         M::destroy_image(img, NoMemory);
     }
     // 3D: 8x8x4 RGBA8, with a row length and an offset.
-    let d = ImageDesc { format: Format::R8G8B8A8_UNORM, dim: ImageDim::D3, width: 8, height: 8, depth_or_layers: 4, levels: 1, usage: ImageUsage::SAMPLED | ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST, cube: false, mutable_format: false };
+    let d = ImageDesc { format: Format::R8G8B8A8_UNORM, dim: ImageDim::D3, width: 8, height: 8, depth_or_layers: 4, levels: 1, usage: ImageUsage::SAMPLED | ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST, cube: false, mutable_format: false, block_views: false };
     let (img, _, _) = M::create_image(&d, false).unwrap();
     let src = host(64 + 10 * 8 * 4 * 4);
     for (i, x) in bytes(&src).iter_mut().enumerate() {
@@ -949,7 +949,7 @@ fn new_images_and_buffers_read_zero() {
     ];
     let make = |k: &Kind| {
         let usage = if k.format.is_depth() { ImageUsage::DEPTH_TARGET } else { ImageUsage::SAMPLED };
-        let d = ImageDesc { format: k.format, dim: k.dim, width: k.size[0], height: k.size[1], depth_or_layers: k.size[2], levels: k.levels, usage: usage | ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST, cube: k.cube, mutable_format: false };
+        let d = ImageDesc { format: k.format, dim: k.dim, width: k.size[0], height: k.size[1], depth_or_layers: k.size[2], levels: k.levels, usage: usage | ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST, cube: k.cube, mutable_format: false, block_views: false };
         M::create_image(&d, false).unwrap().0
     };
     // Every (level, plane) region of an image, and its bytes.
@@ -1026,8 +1026,8 @@ fn new_images_and_buffers_read_zero() {
     // The cost: a 3840x2160 RGBA16F target and a 256^3 RGBA16F volume (190 MB), cleared by the
     // next submission (an empty one here).
     let big = [
-        ImageDesc { format: Format::R16G16B16A16_SFLOAT, dim: ImageDim::D2, width: 3840, height: 2160, depth_or_layers: 1, levels: 1, usage: ImageUsage::COLOR_TARGET | ImageUsage::SAMPLED, cube: false, mutable_format: false },
-        ImageDesc { format: Format::R16G16B16A16_SFLOAT, dim: ImageDim::D3, width: 256, height: 256, depth_or_layers: 256, levels: 1, usage: ImageUsage::STORAGE | ImageUsage::SAMPLED, cube: false, mutable_format: false },
+        ImageDesc { format: Format::R16G16B16A16_SFLOAT, dim: ImageDim::D2, width: 3840, height: 2160, depth_or_layers: 1, levels: 1, usage: ImageUsage::COLOR_TARGET | ImageUsage::SAMPLED, cube: false, mutable_format: false, block_views: false },
+        ImageDesc { format: Format::R16G16B16A16_SFLOAT, dim: ImageDim::D3, width: 256, height: 256, depth_or_layers: 256, levels: 1, usage: ImageUsage::STORAGE | ImageUsage::SAMPLED, cube: false, mutable_format: false, block_views: false },
     ];
     let imgs: Vec<Image> = big.iter().map(|d| M::create_image(d, false).unwrap().0).collect();
     let t2 = std::time::Instant::now();
@@ -1076,7 +1076,7 @@ fn submissions_are_ordered() {
     let f32x4 = Format::R32G32B32A32_SFLOAT;
     let blend = [crate::gpu::hal::BlendState { enable: false, src_color: crate::gpu::hal::BlendFactor::One, dst_color: crate::gpu::hal::BlendFactor::Zero, color_op: crate::gpu::hal::BlendOp::Add, src_alpha: crate::gpu::hal::BlendFactor::One, dst_alpha: crate::gpu::hal::BlendFactor::Zero, alpha_op: crate::gpu::hal::BlendOp::Add, write_mask: 0xf }];
     let draw = M::build_graphics(&GfxBuild { stages: &st, bindings: &vb, push_mode: true, push_constants: &vpc, topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[f32x4], blend: &blend, depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() }).unwrap();
-    let target = M::create_image(&ImageDesc { format: f32x4, dim: ImageDim::D2, width: 8, height: 8, depth_or_layers: 1, levels: 1, usage: ImageUsage::COLOR_TARGET | ImageUsage::TRANSFER_SRC, cube: false, mutable_format: false }, false).unwrap().0;
+    let target = M::create_image(&ImageDesc { format: f32x4, dim: ImageDim::D2, width: 8, height: 8, depth_or_layers: 1, levels: 1, usage: ImageUsage::COLOR_TARGET | ImageUsage::TRANSFER_SRC, cube: false, mutable_format: false, block_views: false }, false).unwrap().0;
     let tview = M::create_view(target, &ViewDesc { format: f32x4, dim: ViewDim::D2, swizzle: [Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A], range: Subresources::COLOR, usage: ViewUsage::ColorTarget, min_lod: 0.0 }).unwrap();
     let dev = |n| M::create_buffer(n, BufUsage::STORAGE | BufUsage::TRANSFER_SRC | BufUsage::TRANSFER_DST, Placement::Device).unwrap();
     let a = host(N * 4);

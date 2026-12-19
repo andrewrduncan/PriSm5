@@ -65,7 +65,7 @@ struct Target {
 fn target(format: Format, w: u32, h: u32) -> Target {
     let ds = format.is_depth() || format == Format::S8_UINT;
     let usage = if ds { ImageUsage::DEPTH_TARGET } else { ImageUsage::COLOR_TARGET } | ImageUsage::TRANSFER_SRC | ImageUsage::SAMPLED;
-    let d = ImageDesc { format, dim: ImageDim::D2, width: w, height: h, depth_or_layers: 1, levels: 1, usage, cube: false, mutable_format: false };
+    let d = ImageDesc { format, dim: ImageDim::D2, width: w, height: h, depth_or_layers: 1, levels: 1, usage, cube: false, mutable_format: false, block_views: false };
     let (image, _, _) = M::create_image(&d, false).unwrap();
     let aspects = if ds { format.aspects() } else { Aspects::COLOR };
     let vd = ViewDesc {
@@ -690,9 +690,104 @@ fn title_graphics_stages() {
     assert!(failed.is_empty());
 }
 
+/// An NGG primitive shader that makes its own triangle (lanes 0-2 export a vertex at (lane,
+/// lane >> 1) and a red parameter, lane 0 the primitive 0, 1, 2), translated as the core does
+/// (`Spec::ngg_mesh`), draws through the NGG mesh route: the triangle's pixels and no others.
+#[test]
+fn ngg_primitive_shader_draws_its_triangle() {
+    use rdna::asm::{Asm, Mods, Src::*};
+    use rdna::translate::mesh::{NGG_PUSH_BYTES, NGG_PUSH_OFFSET, NGG_THREADS};
+    let mut a = Asm::new();
+    // s_mov_b32 m0, 3 vertices | 1 primitive << 12; s_sendmsg GS_ALLOC_REQ.
+    a.sop1("s_mov_b32", 124, L(0x1003));
+    a.sopp("s_sendmsg", 9);
+    a.vop3("v_mbcnt_lo_u32_b32", 5, &[I(-1), I(0)], Mods::default());
+    a.vop1("v_cvt_f32_u32", 1, V(5));
+    a.vop2("v_lshrrev_b32", 6, I(1), 5);
+    a.vop1("v_cvt_f32_u32", 2, V(6));
+    a.vop1("v_mov_b32", 3, I(0));
+    // (1.0: inline constant 242.)
+    a.vop1("v_mov_b32", 4, Code(242));
+    a.vop1("v_mov_b32", 7, L(0x0020_0400));
+    a.vop1("v_mov_b32", 8, Code(242));
+    a.vop1("v_mov_b32", 9, I(0));
+    a.vop1("v_mov_b32", 10, I(0));
+    a.vop1("v_mov_b32", 11, Code(242));
+    // exp prim v7 done; exp param0 v8-v11; exp pos0 v1-v4 done.
+    a.raw(&[0xF800_0941, 0x0000_0007, 0xF800_020F, 0x0B0A_0908, 0xF800_08CF, 0x0403_0201]);
+    a.end();
+    let code = rdna::decode_program(&a.words()).unwrap();
+    assert!(rdna::translate::mesh::makes_primitives(&code));
+    let plan = rdna::analysis::analyze(&code, 8, 0);
+    let mut spec = rdna::translate::Spec::compute([NGG_THREADS, 1, 1]);
+    spec.stage = rdna::translate::Stage::Vertex;
+    spec.user_sgprs = 8;
+    spec.ngg_mesh = true;
+    let out = rdna::translate::translate(&code, &plan, &spec).unwrap_or_else(|e| panic!("{e:?}"));
+    // (Its user data and the like: storage buffers of zeros.)
+    let (_, layout, _) = shader::reflect(&out.spirv).unwrap();
+    let bindings: Vec<BindingDesc> = layout.slots.iter().map(|s| BindingDesc { binding: s.binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::MESH }).collect();
+    let zeros = host(4096);
+    let fs = words(DRAW_FS);
+    let st = [GfxStage { kind: StageKind::Mesh, spirv: &out.spirv, name: "ngg".into() }, GfxStage { kind: StageKind::Fragment, spirv: &fs, name: "fs".into() }];
+    let pc = [PushRange { stages: ShaderStages::MESH, offset: NGG_PUSH_OFFSET, size: NGG_PUSH_BYTES }];
+    let colors = [Format::R8G8B8A8_UNORM];
+    let p = M::build_graphics(&GfxBuild {
+        stages: &st,
+        bindings: &bindings,
+        push_mode: true,
+        push_constants: &pc,
+        topology_class: Topology::TriangleList,
+        patches: false,
+        depth_clamp: false,
+        viewport_clamp: false,
+        fill: 0,
+        colors: &colors,
+        blend: &[no_blend()],
+        depth: Format::UNDEFINED,
+        cache_key: 0,
+        code_fingerprint: 0,
+        describe: &|| "ngg mesh test".into(),
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    let (w, h) = (32, 32);
+    let color = target(Format::R8G8B8A8_UNORM, w, h);
+    // (Indirect: the same draw from a buffer's (x, y, z).)
+    let args = host(64);
+    put(&args, 16, &[1u32, 1, 1]);
+    for indirect in [false, true] {
+        let mut out = None;
+        one_shot(|c| {
+            color_pass(c, &color, [0.0, 0.0, 0.0, 0.0], None);
+            M::bind_pipeline(c, BindPoint::Graphics, p.pipeline);
+            let bound: Vec<_> = bindings.iter().map(|b| (b.binding, DescKind::StorageBuffer, M::buffer_range(zeros.buffer, 0, zeros.size))).collect();
+            M::push_bindings(c, BindPoint::Graphics, p.layout, &bound, &[]);
+            // (First vertex 0, 3 input points, first instance 0, 3 points a subgroup.)
+            let words: Vec<u8> = [0u32, 3, 0, 3].iter().flat_map(|x| x.to_le_bytes()).collect();
+            M::push_constants(c, p.layout, ShaderStages::MESH, NGG_PUSH_OFFSET, &words);
+            M::set_viewport(c, Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 });
+            M::set_scissor(c, Rect { x: 0, y: 0, width: w, height: h });
+            if indirect {
+                M::draw_mesh_tasks_indirect(c, args.buffer, 16, 1, 12);
+            } else {
+                M::draw_mesh_tasks(c, 1, 1, 1);
+            }
+            M::end_rendering(c);
+            out = Some(color.read_back(c, Aspects::COLOR, 4));
+        });
+        let b = read::<u8>(&out.unwrap());
+        // (NDC (0, 0), (1, 0), (2, 1): x in [0, 1], 0 <= y <= x / 2, 1/16 of the target.)
+        let drawn: Vec<(u32, u32)> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| px(&b, w, x, y)[3] != 0).collect();
+        assert!((40..=90).contains(&drawn.len()), "indirect {indirect}: {} pixels drawn", drawn.len());
+        assert!(drawn.iter().all(|&(x, _)| x >= w / 2), "indirect {indirect}: pixels left of the centre");
+        assert!(drawn.iter().all(|&(x, y)| px(&b, w, x, y) == [255, 0, 0, 255]), "indirect {indirect}: not the exported red");
+    }
+}
+
 #[test]
 fn refusals() {
     let vs = words(DRAW_VS);
+    // (A mesh stage with a vertex stage: the per-vertex route sends the geometry stage instead.)
     for kind in [StageKind::TessControl, StageKind::Mesh] {
         let st = [GfxStage { kind: StageKind::Vertex, spirv: &vs, name: "vs".into() }, GfxStage { kind, spirv: &vs, name: "x".into() }];
         let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| "refused".into() };

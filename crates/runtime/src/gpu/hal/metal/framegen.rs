@@ -190,7 +190,7 @@ impl Img {
         if depth {
             usage |= hal::ImageUsage::DEPTH_TARGET;
         }
-        let d = hal::ImageDesc { format, dim: hal::ImageDim::D2, width: size.0, height: size.1, depth_or_layers: 1, levels: 1, usage, cube: false, mutable_format: false };
+        let d = hal::ImageDesc { format, dim: hal::ImageDim::D2, width: size.0, height: size.1, depth_or_layers: 1, levels: 1, usage, cube: false, mutable_format: false, block_views: false };
         let (image, _, _) = hal::B::create_image(&d, false)?;
         Ok(Img { image, format, size })
     }

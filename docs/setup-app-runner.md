@@ -1,6 +1,6 @@
 # Registering the Mac mini as a GitHub Actions runner
 
-[Back to the setup app](setup-app.md)
+[Back to building](building.md)
 
 The macOS package (`.github/workflows/release.yml`, job `macos`) builds on the project's own
 Mac mini, registered as a self-hosted runner of this repository with the labels
@@ -10,7 +10,7 @@ can make, so this is done by hand, once.
 ## Before you start
 
 - The repository is public. The release workflow never runs pull requests on this runner
-  (setup-app.md, "CI"), but keep the runner to this repository only (not an organization's
+  (building.md, "Packages and CI"), but keep the runner to this repository only (not an organization's
   runner group) and keep Settings > Actions > General > **Fork pull request workflows from
   outside collaborators** on "Require approval for all outside collaborators".
 - Prefer a separate macOS user account for the runner (System Settings > Users & Groups, a

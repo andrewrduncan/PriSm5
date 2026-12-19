@@ -132,7 +132,7 @@ fn destroy(i: Img) {
 
 fn make(format: vk::Format, w: u32, h: u32, usage: hal::ImageUsage) -> Result<Img, String> {
     let f = hal::Format::from_raw(format.as_raw());
-    let d = hal::ImageDesc { format: f, dim: hal::ImageDim::D2, width: w, height: h, depth_or_layers: 1, levels: 1, usage, cube: false, mutable_format: false };
+    let d = hal::ImageDesc { format: f, dim: hal::ImageDim::D2, width: w, height: h, depth_or_layers: 1, levels: 1, usage, cube: false, mutable_format: false, block_views: false };
     let (image, memory, _) = hal::B::create_image(&d, false)?;
     let vd = hal::ViewDesc {
         format: f,

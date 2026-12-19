@@ -1,6 +1,7 @@
-//! The game's files: its folder, or its `.zar` archive read in place (`dsconfig::zar`, since
-//! 2026-11-23: issue #3). Set once at start; the guest's `/app0` mount (`hle::kernel::fs`), the
-//! loader, the shader files' readers and the trophies read the game through it.
+//! The game's files: its folder, or its archive read in place, a `.zar` (`dsconfig::zar`, since
+//! 2026-11-23: issue #3) or a PS5 package (`.pkg`, since 2026-12-18). Set once at start; the
+//! guest's `/app0` mount (`hle::kernel::fs`), the loader, the shader files' readers and the
+//! trophies read the game through it.
 
 use dsconfig::game::Profile;
 use dsconfig::zar::Source;

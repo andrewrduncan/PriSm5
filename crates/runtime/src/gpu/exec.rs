@@ -5965,7 +5965,17 @@ fn wait_lazy() -> bool {
 /// `tune eop_marker`: end-of-pipe labels after dispatches are written with
 /// VK_AMD_buffer_marker where the driver has it.
 fn eop_marker() -> bool {
-    super::tune::eop_marker() && super::vk::ctx().marker.is_some()
+    // (Metal has no buffer marker: Vulkan only.)
+    super::tune::eop_marker() && eop_marker_device()
+}
+
+#[cfg(gpu_vulkan)]
+fn eop_marker_device() -> bool {
+    super::vk::ctx().marker.is_some()
+}
+#[cfg(not(gpu_vulkan))]
+fn eop_marker_device() -> bool {
+    false
 }
 
 fn lazy_barriers() -> bool {
@@ -8199,18 +8209,33 @@ static FED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// With `left` submitted batches unfinished: the microseconds an open batch records before it is
 /// sent to keep the GPU running (None: there is work enough). Sending one costs some 20 us here;
 /// left open until `tune label_latency`, batches of 2 ms were recorded with the GPU idle.
+/// `DS_FEED_AFTER=<idle us>,<one batch left us>` sets the two (defaults 50 and 300).
 fn feed_after(left: u64) -> Option<u64> {
+    static AFTER: std::sync::OnceLock<[u64; 2]> = std::sync::OnceLock::new();
+    let after = AFTER.get_or_init(|| {
+        let v: Vec<u64> = std::env::var("DS_FEED_AFTER").unwrap_or_default().split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        match v[..] {
+            [a, b] => [a, b],
+            _ => [50, 300],
+        }
+    });
     match left {
-        0 => Some(50),
-        1 => Some(300),
+        0 => Some(after[0]),
+        1 => Some(after[1]),
         _ => None,
     }
 }
 
-/// `DS_FEED_GPU=0`: batches end only at labels, waits and limits, as before 2026-12-17.
+/// Whether an open batch goes to a GPU about to run dry: where batches are cheap
+/// (`hal::Caps::cheap_batches`). `DS_FEED_GPU=0` or `=1` decides instead; with 0 batches end
+/// only at labels, waits and limits, as before 2026-12-17.
 fn feed_gpu() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_FEED_GPU").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| match std::env::var("DS_FEED_GPU").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => hal::caps().cheap_batches,
+    })
 }
 
 /// Images whose reload or fast clear is recorded in a batch not submitted yet, with the owning
@@ -21965,7 +21990,10 @@ impl Exec {
             if eop_marker() && !after_scatter && !self.since_draws && (1..=2).contains(&data.len()) && from.is_none() && !super::zk::clears(a, bytes) {
                 for (b, at) in [Some((buffer, a - start)), fe2_mirror].into_iter().flatten() {
                     for (k, &v) in data.iter().enumerate().rev() {
+                        #[cfg(gpu_vulkan)]
                         super::vk::defer::write_marker(cmd, b, at + 4 * k as u64, v);
+                        #[cfg(not(gpu_vulkan))]
+                        let _ = (cmd, b, at, k, v);
                     }
                 }
                 EOP_LIGHT[1].fetch_add(1, Ordering::Relaxed);

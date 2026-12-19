@@ -242,10 +242,8 @@ static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// Images the driver required / preferred an allocation of their own for.
 static DEDICATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// The device-local heap a card of 16 GB or more has at least: part of its memory is the driver's
-/// and the firmware's (an RX 9070 XT reports 16,304 MiB, so a test for 16 GiB took it for a
-/// small card).
-pub(crate) const BIG_CARD: u64 = 15 << 30;
+/// ([`super::hal::BIG_CARD`]: a card of 16 GB or more.)
+pub(crate) use super::hal::BIG_CARD;
 
 /// Slabs in use: a device-local heap of a big card ([`BIG_CARD`], at most `vram_cap`), or a driver that
 /// limits the number of allocations (AMD's Windows driver allows 4,096: a boot holds ~3,100

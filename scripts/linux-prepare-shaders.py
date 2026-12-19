@@ -38,7 +38,7 @@ def command(repo, game, seconds, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--app', default=os.environ.get('DS_GAME_DIR'), help='game folder or .zar; defaults to DS_GAME_DIR')
+    parser.add_argument('--app', default=os.environ.get('DS_GAME_DIR'), help='game folder, .zar or .pkg; defaults to DS_GAME_DIR')
     parser.add_argument('--seconds', type=int, default=14400, help='bounded attempt; rerun to resume (default four hours)')
     parser.add_argument('--write-watch', choices=['mprotect', 'uffd'], help='tracking A/B; keeps completed stages and shader caches')
     parser.add_argument('--io-history', action='store_true', help='retain recent file reads for crash diagnostics')
