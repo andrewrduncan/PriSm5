@@ -143,6 +143,10 @@ pub fn start_trim() {
     });
 }
 
+/// (Elsewhere: glibc's arenas are Linux's alone.)
+#[cfg(not(target_os = "linux"))]
+pub fn start_trim() {}
+
 /// A tracked block was allocated at `p` (frames taken here).
 #[cold]
 pub fn note_alloc(p: *mut u8, size: usize) {
