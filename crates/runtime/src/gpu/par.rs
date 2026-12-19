@@ -414,8 +414,17 @@ impl Run {
     /// Waits for chunk `i` to be posted: it and how long the wait took (ns).
     /// (A wait of more than 3 s logs the run's state once: a run that cannot
     /// go on.)
-    pub fn collect(&self, i: usize) -> (Done, u64) {
+    pub fn collect(&self, i: usize, track: &str, name: impl FnOnce() -> String) -> (Done, u64) {
         let ready = || self.posted.load(Ordering::Acquire) > i;
+        // A chunk already posted and available counts as no wait. Keep the
+        // span when tracing or profiling; if the results lock is busy, time
+        // that wait too.
+        if ready() && !super::timeline::on() && !super::cpu_profile::active() {
+            if let Some(mut results) = self.results.try_lock() {
+                return (results[i].take().expect("parallel chunk posted twice"), 0);
+            }
+        }
+        let tw = super::timeline::wait_start();
         let ns = if ready() {
             0
         } else {
@@ -453,6 +462,7 @@ impl Run {
         };
         WAIT_NS.fetch_add(ns, Ordering::Relaxed);
         let d = self.results.lock()[i].take().expect("parallel chunk posted twice");
+        tw.end(track, name);
         (d, ns)
     }
 
