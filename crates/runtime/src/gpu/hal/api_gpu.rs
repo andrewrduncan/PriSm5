@@ -660,9 +660,10 @@ pub trait GpuBackend: super::Backend {
     fn shared_memory(_mem: Self::Memory) -> Option<(u64, u64)> {
         None
     }
-    /// The shared memories an imported buffer holds besides its own (a sparse window's).
-    fn shared_extra(_buffer: Self::Buffer) -> Vec<Self::Memory> {
-        Vec::new()
+    /// Every shared memory an import window (`buffer` bound to `mem`) holds, as `shared_memory`
+    /// names them: a window over several dma-buf chunks keeps each of them. Empty: its own memory.
+    fn shared_memories(_buffer: Self::Buffer, mem: Self::Memory) -> Vec<(u64, u64)> {
+        Self::shared_memory(mem).into_iter().collect()
     }
     /// A GPU timestamp and the host's performance counter taken together (calibrated timestamps).
     fn calibrate() -> Option<(u64, i64)>;
