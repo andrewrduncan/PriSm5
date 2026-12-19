@@ -68,7 +68,8 @@ fn vmstat_line() -> Option<String> {
         get("compact_stall"), get("compact_daemon_migrate_scanned"), get("pgmigrate_success"), get("pgmigrate_fail"), get("thp_fault_alloc"), get("thp_collapse_alloc"), kb("MemFree:") / 1024, kb("MemAvailable:") / 1024))
 }
 
-/// The C heap, as without a global allocator, with the blocks `DS_HEAP_SITES` tracks noted.
+/// The host heap (`heap::linux`: glibc's, or mimalloc with `DS_ALLOC=mimalloc`), with the blocks
+/// `DS_HEAP_SITES` tracks noted.
 #[cfg(target_os = "linux")]
 struct Counted;
 
@@ -76,7 +77,7 @@ struct Counted;
 unsafe impl std::alloc::GlobalAlloc for Counted {
     #[inline]
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
-        let p = unsafe { std::alloc::System.alloc(l) };
+        let p = unsafe { crate::heap::linux::alloc(l) };
         if heapsites::tracked_at(p, l.size()) {
             heapsites::note_alloc(p, l.size());
         }
@@ -84,7 +85,7 @@ unsafe impl std::alloc::GlobalAlloc for Counted {
     }
     #[inline]
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
-        let p = unsafe { std::alloc::System.alloc_zeroed(l) };
+        let p = unsafe { crate::heap::linux::alloc_zeroed(l) };
         if heapsites::tracked_at(p, l.size()) {
             heapsites::note_alloc(p, l.size());
         }
@@ -95,14 +96,14 @@ unsafe impl std::alloc::GlobalAlloc for Counted {
         if heapsites::tracked_at(p, l.size()) {
             heapsites::note_free(p);
         }
-        unsafe { std::alloc::System.dealloc(p, l) }
+        unsafe { crate::heap::linux::dealloc(p, l) }
     }
     #[inline]
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
         if heapsites::tracked_at(p, l.size()) {
             heapsites::note_free(p);
         }
-        let q = unsafe { std::alloc::System.realloc(p, l, n) };
+        let q = unsafe { crate::heap::linux::realloc(p, l, n) };
         if heapsites::tracked_at(q, n) {
             heapsites::note_alloc(q, n);
         }
@@ -364,6 +365,8 @@ fn run() -> Result<(), String> {
     info!("decrypted eboot SHA-256 {hash}; tested fingerprint match {}", game.profile.is_some_and(|p| hash == p.tested_eboot));
     cpucheck::check();
     mem::reserve_guest_range()?;
+    crate::heap::linux::start_after_reserve();
+    info!("host heap: {}", crate::heap::linux::name());
     // (Spans of the guest range the host refused, macOS's own reservation: entered as taken.)
     mem::note_host_holes();
     gpu::resident::init_linux_faults();

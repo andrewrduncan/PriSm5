@@ -26,7 +26,11 @@ unsafe extern "C" {
 /// The heap's free pages given back to Windows (the commit guard, `exec::maybe_evict_pipes`): with
 /// mimalloc, its collection; Windows' heap keeps its own.
 pub fn give_back() {
-    if MODE.load(Ordering::Acquire) == MIMALLOC {
+    #[cfg(target_os = "linux")]
+    let mi = linux::on();
+    #[cfg(not(target_os = "linux"))]
+    let mi = MODE.load(Ordering::Acquire) == MIMALLOC;
+    if mi {
         unsafe { mi_collect(true) };
     }
 }
@@ -130,6 +134,78 @@ unsafe impl GlobalAlloc for HostAlloc {
                 System.realloc(p, l, n)
             } else {
                 mimalloc::MiMalloc.realloc(p, l, n)
+            }
+        }
+    }
+}
+
+/// The Linux heap: glibc's (through `System`) unless `DS_ALLOC=mimalloc`, and then mimalloc only
+/// from the guest range's reservation on (`start_after_reserve`): mimalloc hints its segments into
+/// 2-6 TiB on Linux too, inside the guest range, and reserving the range here at the first
+/// allocation is not possible (its environment reads and mapping shims allocate). Blocks glibc
+/// gave before go back to glibc (`mi_is_in_heap_region`, exact: mimalloc's arenas and segment map).
+///
+/// GTA VI, the rig's CPU samples of 2026-12-19: 6.9 % of the graphics command processor's and
+/// 5.4-5.6 % of its parallel workers' samples in glibc's allocator, most in its slow paths (blocks
+/// past the per-thread cache); the Windows build went to mimalloc for the same.
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ON: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" {
+        fn mi_is_in_heap_region(p: *const u8) -> bool;
+    }
+
+    /// Called once the guest range is reserved (`mem::reserve_guest_range`): mimalloc from now on
+    /// with `DS_ALLOC=mimalloc`.
+    pub fn start_after_reserve() {
+        if std::env::var("DS_ALLOC").as_deref() == Ok("mimalloc") && crate::mem::guest_range_reserved() {
+            ON.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether mimalloc takes new blocks.
+    pub fn on() -> bool {
+        ON.load(Ordering::Acquire)
+    }
+
+    /// Which heap is in use (log).
+    pub fn name() -> &'static str {
+        if on() { "mimalloc (DS_ALLOC=mimalloc; glibc's before the guest range was reserved)" } else { "glibc" }
+    }
+
+    #[inline]
+    pub unsafe fn alloc(l: Layout) -> *mut u8 {
+        unsafe { if on() { mimalloc::MiMalloc.alloc(l) } else { System.alloc(l) } }
+    }
+
+    #[inline]
+    pub unsafe fn alloc_zeroed(l: Layout) -> *mut u8 {
+        unsafe { if on() { mimalloc::MiMalloc.alloc_zeroed(l) } else { System.alloc_zeroed(l) } }
+    }
+
+    #[inline]
+    pub unsafe fn dealloc(p: *mut u8, l: Layout) {
+        unsafe {
+            if on() && mi_is_in_heap_region(p) {
+                mimalloc::MiMalloc.dealloc(p, l)
+            } else {
+                System.dealloc(p, l)
+            }
+        }
+    }
+
+    /// (A block glibc gave stays glibc's.)
+    #[inline]
+    pub unsafe fn realloc(p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        unsafe {
+            if on() && mi_is_in_heap_region(p) {
+                mimalloc::MiMalloc.realloc(p, l, n)
+            } else {
+                System.realloc(p, l, n)
             }
         }
     }
