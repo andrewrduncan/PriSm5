@@ -187,6 +187,30 @@ static CHUNKS: parking_lot::Mutex<Option<Chunks>> = parking_lot::Mutex::new(None
 /// [chunks made, chunks freed, windows bound into chunks, windows imported alone]
 pub static CHUNK_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// [bytes never touched before their chunk was made, which its import made pages of; those of them
+/// in the window the chunk was made for]
+pub static HOLE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The bytes of `from..to` of a section file that have no pages yet.
+fn holes(fd: i32, from: u64, to: u64) -> u64 {
+    let (mut at, mut n) = (from, 0);
+    while at < to {
+        let data = match unsafe { libc::lseek(fd, at as libc::off_t, libc::SEEK_DATA) } {
+            d if d < 0 => to,
+            d => (d as u64).min(to),
+        };
+        n += data - at;
+        if data >= to {
+            break;
+        }
+        at = match unsafe { libc::lseek(fd, data as libc::off_t, libc::SEEK_HOLE) } {
+            h if h < 0 => to,
+            h => h as u64,
+        };
+    }
+    n
+}
+
 /// The live chunks, the windows bound into them and their bytes (diagnostics).
 pub fn chunk_census() -> (usize, u64, u64) {
     let g = CHUNKS.lock();
@@ -278,7 +302,7 @@ fn import_chunked(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> 
         let mut g = CHUNKS.lock();
         let locked = std::time::Instant::now();
         let chunks = g.get_or_insert_with(Chunks::default);
-        let made = match chunk_make(c, chunks, key, p.fd.as_raw_fd(), chunk_off, chunk_len, req.memory_type_bits, (asked, locked)) {
+        let made = match chunk_make(c, chunks, key, p.fd.as_raw_fd(), chunk_off, chunk_len, req.memory_type_bits, ((p.off, p.off + p.len), asked, locked)) {
             Ok(m) => m,
             Err(e) => {
                 c.device.destroy_buffer(buf, None);
@@ -309,10 +333,12 @@ fn import_chunked(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> 
 
 /// Makes the chunk `key` (`chunk_len` bytes of the section file `fd` from `chunk_off`) unless it is
 /// listed: false when no memory type of `bits` takes the dma-buf. Its refs are the caller's.
-fn chunk_make(c: &Ctx, chunks: &mut Chunks, key: ChunkKey, fd: i32, chunk_off: u64, chunk_len: u64, bits: u32, (asked, locked): (std::time::Instant, std::time::Instant)) -> Result<bool, String> {
+fn chunk_make(c: &Ctx, chunks: &mut Chunks, key: ChunkKey, fd: i32, chunk_off: u64, chunk_len: u64, bits: u32, (window, asked, locked): ((u64, u64), std::time::Instant, std::time::Instant)) -> Result<bool, String> {
     if chunks.by_key.contains_key(&key) {
         return Ok(true);
     }
+    HOLE_STATS[0].fetch_add(holes(fd, chunk_off, chunk_off + chunk_len), Ordering::Relaxed);
+    HOLE_STATS[1].fetch_add(holes(fd, window.0.max(chunk_off), window.1.min(chunk_off + chunk_len)), Ordering::Relaxed);
     let ht = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
     let ext = c.ext_fd.as_ref().ok_or("VK_EXT_external_memory_dma_buf not enabled")?;
     let fd = udmabuf_list(&[(fd, chunk_off, chunk_len)])?;
@@ -454,7 +480,7 @@ fn import_sparse(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> R
                 let chunk_len = cb.min(file_len.saturating_sub(chunk_off));
                 let n = (chunk_off + chunk_len).min(end).saturating_sub(off);
                 let key: ChunkKey = (st.st_dev as u64, st.st_ino as u64, k);
-                let made = if n == 0 { Ok(false) } else { chunk_make(c, chunks, key, p.fd.as_raw_fd(), chunk_off, chunk_len, req.memory_type_bits, (asked, locked)) };
+                let made = if n == 0 { Ok(false) } else { chunk_make(c, chunks, key, p.fd.as_raw_fd(), chunk_off, chunk_len, req.memory_type_bits, ((p.off, p.off + p.len), asked, locked)) };
                 let ch = match made {
                     Ok(true) => chunks.by_key.get_mut(&key).expect("chunk"),
                     other => {
