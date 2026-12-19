@@ -2896,6 +2896,12 @@ impl UseStamp {
         self.0.used.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Sets the use stamp to `frame`, earlier or not (an image made again with what was known of
+    /// the one it replaces: `Images::move_written`).
+    fn set(&self, frame: u64) {
+        self.0.used.store(frame, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Notes that a draw writes the image as an attachment in `frame` (one
     /// store per image and frame; racing threads may lose a frame's bit).
     #[inline]
@@ -3197,6 +3203,19 @@ fn free_left_targets(frame: u64) {
         super::exec::bury_images(out);
     }
 }
+/// GPU-written images moved to system memory a call at most (`Images::demote_idle_written`), bytes.
+const DEMOTE_MAX: u64 = 128 << 20;
+/// `Images::demote_idle_written`: [moved, their bytes, not moved (no system memory, or failed), and
+/// at the last walk the bytes of GPU-written images in system memory used within 2 flips].
+pub(crate) static DEMOTE_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// `DS_GPU_IMAGE_DEMOTE=1`: idle GPU-written images go to system memory when video memory is short
+/// and no texture is left to drop (`Images::demote_idle_written`). Off by default.
+fn demote_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_GPU_IMAGE_DEMOTE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Flips within which a GPU-written image was used for `promote_written` to take it.
 const PROMOTE_USED: u64 = 4;
 /// When `written_to_promote` looks next (`pressure_clock_ms`): later after a move that got no video
@@ -3985,6 +4004,11 @@ fn stream() {
                 out.push(e);
             }
         }
+        // (No texture left to drop and still short: idle GPU-written images to system memory,
+        // `DS_GPU_IMAGE_DEMOTE`; what they free counts as dropped.)
+        if on && demote_on() && freed < due && st.list.is_empty() {
+            freed += im.demote_idle_written(frame, st.flips_5s, due - freed);
+        }
         // (Stand-ins made whole again: dropped, to be made at their next lookup, while there is
         // room past the headroom for them, half of it at most.)
         if on && due == 0 && short == 0 {
@@ -4046,7 +4070,7 @@ fn stream() {
         let mib = |b: u64| b >> 20;
         let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
         crate::info!(
-            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} (unused 5 s {}, not in block views {}) mirror {} (unused 5 s {}) slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; stand-ins {} ({} MiB now; reserve full {}, none possible {}, past a flip's {}, made whole {}, put off {}, not for its kind {}, too large for the room {}); lock {} us",
+            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} (unused 5 s {}, not in block views {}) mirror {} (unused 5 s {}) slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; GPU-written moved there {} ({} MiB, {} not), used there within 2 flips {} MiB; stand-ins {} ({} MiB now; reserve full {}, none possible {}, past a flip's {}, made whole {}, put off {}, not for its kind {}, too large for the room {}); lock {} us",
             mib(raw),
             mib(budget),
             mib(st.held[0]),
@@ -4085,6 +4109,10 @@ fn stream() {
             rs::REAP_US.swap(0, Relaxed),
             n(&IMAGE_FAILS),
             mib(hal::memory_stats().system_bytes),
+            n(&DEMOTE_STATS[0]),
+            mib(DEMOTE_STATS[1].load(Relaxed)),
+            n(&DEMOTE_STATS[2]),
+            mib(DEMOTE_STATS[3].load(Relaxed)),
             n(&STANDIN_STATS[2]),
             mib(standin_held()),
             standin_full(),
@@ -9071,8 +9099,14 @@ impl Images {
     /// contents (layers above stay cleared). The caller has completed the
     /// work that used `old`.
     pub fn grow_layers(&mut self, old: ImageKey, layers: u32) -> Result<ImageKey, String> {
+        self.remake(old, layers, None)
+    }
+
+    /// `grow_layers`, the new image made where `system` says (system memory first with
+    /// `Some(true)`, video memory with `Some(false)`; None: as any image of its size).
+    fn remake(&mut self, old: ImageKey, layers: u32, system: Option<bool>) -> Result<ImageKey, String> {
         let new_key = ImageKey { layers, ..old };
-        let (image, mem, bytes) = self.create_in(new_key, big_on_small_card(&new_key))?;
+        let (image, mem, bytes) = self.create_in(new_key, system.unwrap_or_else(|| big_on_small_card(&new_key)))?;
         self.to_general(image, new_key.format);
         let Some(prev) = self.map_remove(&old) else { return Err("grow_layers: image gone".into()) };
         let aspect = aspects(old.format);
@@ -9117,6 +9151,9 @@ impl Images {
         NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         // Destroyed once the batches that may name it are done.
         super::exec::bury_images(vec![Evicted { image: prev.image, mem: prev.mem, views: prev.views.values().copied().collect(), bytes: prev.bytes }]);
+        if layers == old.layers {
+            return Ok(new_key);
+        }
         self.depth_grows += 1;
         if self.depth_grows <= 16 {
             crate::info!("images: array {:#x} {}x{} {:?} grown from {} to {} layers", old.base, old.width, old.height, old.format, old.layers, layers);
@@ -10792,15 +10829,76 @@ impl Images {
         format!("{} images, {} MiB: {}", v.len(), v.iter().map(|x| x.1.bytes).sum::<u64>() >> 20, v.iter().take(n).map(one).collect::<Vec<_>>().join("; "))
     }
 
+    /// Makes GPU-written image `key` again in system memory (`system`) or video memory, with its
+    /// contents, by the GPU's copy: what is known of it stays. No work may use it meanwhile.
+    /// Whether it is where it was asked to be (None: no such image).
+    fn move_written(&mut self, key: ImageKey, system: bool) -> Result<Option<bool>, String> {
+        let Some(i) = self.map.get(&key) else { return Ok(None) };
+        let (span, layout, mip_gens, block_gen, overwritten, writer, write_gen, used) = (i.span, i.layout, i.mip_gens.clone(), i.block_gen, i.overwritten, i.writer, i.write_gen, i.used.get());
+        self.remake(key, key.layers, Some(system))?;
+        let Some(i) = self.map.get_mut(&key) else { return Ok(None) };
+        (i.span, i.layout, i.mip_gens, i.block_gen, i.overwritten, i.writer, i.write_gen) = (span, layout, mip_gens, block_gen, overwritten, writer, write_gen);
+        i.used.set(used);
+        Ok(Some(<hal::B as hal::Backend>::in_system(&i.mem) == system))
+    }
+
+    /// `DS_GPU_IMAGE_DEMOTE=1` (`tune residency`, docs/design/texture-residency.md 3.5): GPU-written
+    /// images in video memory unused for `idle` flips or more, 4 MiB or more, the largest first,
+    /// moved to system memory with their contents (`move_written`) until `want` bytes are out,
+    /// `DEMOTE_MAX` a call at most. Their contents stay exact, and the image stays the cache's
+    /// (what is known of it, the writes over its guest bytes), so a later use reads it there; none
+    /// with GPU-written blocks, 3D, or past what system memory takes. Under the cache's lock, so no
+    /// recording can take one while it moves; unused that long, no batch in flight names one.
+    /// Returns the video memory freed.
+    fn demote_idle_written(&mut self, frame: u64, idle: u64, want: u64) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut cands: Vec<(u64, ImageKey)> = self
+            .map
+            .iter()
+            .filter(|(k, i)| {
+                i.gpu_written
+                    && i.gpu_parts.is_empty()
+                    && !k.ty3d
+                    && i.bytes >= 4 << 20
+                    && frame.saturating_sub(i.used.get()) >= idle
+                    && !<hal::B as hal::Backend>::in_system(&i.mem)
+                    && !in_reserve(&i.mem)
+                    && !self.refreshing.contains_key(*k)
+            })
+            .map(|(k, i)| (i.bytes, *k))
+            .collect();
+        cands.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
+        let mut freed = 0;
+        for (bytes, key) in cands {
+            if freed >= want.min(DEMOTE_MAX) || !hal::system_can_take(bytes) {
+                break;
+            }
+            match self.move_written(key, true) {
+                Ok(Some(true)) => {
+                    freed += bytes;
+                    DEMOTE_STATS[0].fetch_add(1, Relaxed);
+                    DEMOTE_STATS[1].fetch_add(bytes, Relaxed);
+                }
+                Ok(Some(false)) => {
+                    DEMOTE_STATS[2].fetch_add(1, Relaxed);
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    DEMOTE_STATS[2].fetch_add(1, Relaxed);
+                    self.report(format!("a GPU-written image not moved to system memory ({e})"));
+                    break;
+                }
+            }
+        }
+        freed
+    }
+
     /// Makes GPU-written image `key` again in video memory, with its contents: what is known of it
     /// stays. The caller has completed the work that used it. False: no video memory was had.
     pub fn promote_image(&mut self, key: ImageKey) -> Result<bool, String> {
-        let Some(i) = self.map.get(&key) else { return Ok(false) };
-        let (bytes, span, layout, mip_gens, block_gen, overwritten, writer) = (i.bytes, i.span, i.layout, i.mip_gens.clone(), i.block_gen, i.overwritten, i.writer);
-        self.grow_layers(key, key.layers)?;
-        let Some(i) = self.map.get_mut(&key) else { return Ok(false) };
-        (i.span, i.layout, i.mip_gens, i.block_gen, i.overwritten, i.writer) = (span, layout, mip_gens, block_gen, overwritten, writer);
-        let moved = !<hal::B as hal::Backend>::in_system(&i.mem);
+        let Some(bytes) = self.map.get(&key).map(|i| i.bytes) else { return Ok(false) };
+        let Some(moved) = self.move_written(key, false)? else { return Ok(false) };
         if moved {
             hal::note_promoted(1);
         } else {
@@ -11091,7 +11189,7 @@ impl Images {
     /// an image the GPU wrote: `EVICT_AGE`.)
     fn streamable(&self, frame: u64, rewritten: u64, keep: u64, unused: bool, ages: [u64; 5]) -> Streamable {
         use super::residency::Class;
-        let (mut held, mut in_use) = ([0, 0, self.map.len() as u64, 0, 0], [0; 5]);
+        let (mut held, mut in_use, mut held_back) = ([0, 0, self.map.len() as u64, 0, 0], [0; 5], 0);
         let idle: Vec<(&ImageKey, &Image)> = self
             .map
             .iter()
@@ -11100,7 +11198,13 @@ impl Images {
                 let idle = frame.saturating_sub(i.used.get());
                 if !i.gpu_written {
                     in_use.iter_mut().zip(ages).filter(|(_, a)| idle <= *a).for_each(|(u, _)| *u += i.bytes);
-                } else if idle > ages[4] && !<hal::B as hal::Backend>::in_system(&i.mem) {
+                } else if <hal::B as hal::Backend>::in_system(&i.mem) {
+                    // (In system memory and drawn or read lately: what `DS_GPU_IMAGE_DEMOTE` must
+                    // not cost; counted per walk.)
+                    if idle <= ages[0] {
+                        held_back += i.bytes;
+                    }
+                } else if idle > ages[4] {
                     // (What copying out (docs/design/texture-residency.md 3.5) could free: the GPU's
                     // images in video memory unused 5 s, and of them those not in block views.)
                     held[3] += i.bytes;
@@ -11111,6 +11215,7 @@ impl Images {
                 !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && idle >= super::residency::KEEP_FLIPS
             })
             .collect();
+        DEMOTE_STATS[3].store(held_back, std::sync::atomic::Ordering::Relaxed);
         let fates = super::track::fates(idle.iter().map(|(_, i)| i.source));
         let mut v: Vec<(Class, u64, ImageKey)> = idle
             .into_iter()
