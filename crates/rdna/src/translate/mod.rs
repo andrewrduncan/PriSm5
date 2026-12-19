@@ -991,6 +991,21 @@ pub fn undef_regs() -> bool {
     *ON.get_or_init(|| std::env::var("DS_UNDEF_REGS").ok().as_deref() == Some("1"))
 }
 
+/// The parts of [`native_masks`] (`DS_NATIVE_MASKS_PARTS`, diagnosis; all by default): 1 every
+/// compare's mask is the subgroup's ballot, 2 a lane's bit is read by an inverse ballot (only
+/// with 1: it needs whole masks), 4 the long lane guards ([`long_run`]). Other parts than all are
+/// part of a spec's hash.
+fn native_masks_parts() -> u32 {
+    static PARTS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let p = *PARTS.get_or_init(|| std::env::var("DS_NATIVE_MASKS_PARTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(7) & 7);
+    if p & 1 == 0 { p & !2 } else { p }
+}
+
+/// Whether part `bit` of [`native_masks`] is on ([`native_masks_parts`]).
+fn native_masks_part(bit: u32) -> bool {
+    native_masks() && native_masks_parts() & bit != 0
+}
+
 /// Translation variable (`DS_NATIVE_MASKS=1`; off by default): where a wave is one subgroup and
 /// keeps whole lane masks ([`T::sg_waves`]), every compare's mask is the subgroup's ballot, and a
 /// lane's bit of a mask is read by an inverse ballot: both are what the card does with masks by
@@ -1047,6 +1062,9 @@ impl Spec {
         }
         if native_masks() {
             0x0a71_3a5c_u32.hash(state);
+            if native_masks_parts() != 7 {
+                (0x0a71_3a00_u32 | native_masks_parts()).hash(state);
+            }
         }
         if fma_contract() {
             0xf3a0_c0de_u32.hash(state);
@@ -2442,7 +2460,7 @@ impl<'a> T<'a> {
     /// the bit of the lane's index.
     pub fn mask_bit(&mut self, lo: Word, hi: Word) -> R<Word> {
         let u = self.t.u32;
-        if self.sg_waves && self.own_bit.is_some() && native_masks() {
+        if self.sg_waves && self.own_bit.is_some() && native_masks_part(2) {
             // (Whole masks in every invocation, as an inverse ballot requires: `lane_mask`.)
             self.b.capability(Capability::GroupNonUniformBallot);
             let sg = self.u(spirv::Scope::Subgroup as u32);
@@ -2476,7 +2494,7 @@ impl<'a> T<'a> {
         let act = self.active()?;
         let c = e(self.b.logical_and(self.t.bool_, None, c, act))?;
         match self.own_bit {
-            Some(_) if self.complete.contains(&pc) || self.sg_waves && native_masks() => {
+            Some(_) if self.complete.contains(&pc) || self.sg_waves && native_masks_part(1) => {
                 if self.sg_waves {
                     self.subgroup_ballot(c)
                 } else {
@@ -6651,8 +6669,8 @@ fn guard_local(ins: &Inst) -> bool {
 /// lane runs them, so they cannot be in the guard); the index after both. Scalar code is spread
 /// between the vector code it has nothing to do with, and cut the guards into pieces of a few
 /// instructions, each vector write outside one a select. A scalar instruction moves up past
-/// vector instructions, which write no SGPR here, when none of them reads what it writes; a load
-/// not past a store.
+/// vector instructions, which write no SGPR here, when none of them reads what it writes (an
+/// SGPR, the condition code, or VCC's zero flag); a load not past a store.
 fn long_run(code: &[Inst], k: usize, end: u32, run: &mut Vec<usize>, early: &mut Vec<usize>) -> usize {
     let mut j = k;
     let mut after = k;
@@ -6674,7 +6692,12 @@ fn long_run(code: &[Inst], k: usize, end: u32, run: &mut Vec<usize>, early: &mut
                 _ => !["setreg", "getreg", "call", "pc_b64", "waitcnt", "movrel", "saveexec", "wrexec", "quadmask", "wqm", "rfe"].iter().any(|p| n.contains(p)) && !n.is_empty(),
             };
             let d = (0..128).filter(|&r| may_write_sgpr(i, r));
-            if !pure || d.into_iter().any(|r| r >= crate::OP_EXEC_LO || run.iter().any(|&m| crate::wavered::reads_sgpr(&code[m], r))) {
+            // (What is not an SGPR: the condition code, which a vector instruction reads as an
+            // operand, and VCC's zero flag, which a write of VCC changes.)
+            let reads = |op: u16| run.iter().any(|&m| crate::wavered::reads_special(&code[m], op));
+            let scc = crate::uniform::writes_scc(i) && reads(crate::OP_SCC);
+            let vccz = (may_write_sgpr(i, crate::OP_VCC_LO) || may_write_sgpr(i, crate::OP_VCC_LO + 1)) && reads(crate::OP_VCCZ);
+            if !pure || scc || vccz || d.into_iter().any(|r| r >= crate::OP_EXEC_LO || run.iter().any(|&m| crate::wavered::reads_sgpr(&code[m], r))) {
                 break;
             }
             held.push(j);
@@ -6951,7 +6974,7 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
         }
         let first = *first.get_or_insert(k);
         tr.cur_pc = ins.pc;
-        let long = tr.sg_waves && native_masks();
+        let long = tr.sg_waves && native_masks_part(4);
         if tr.spec.lane_guards && (lane_local(ins) || long && guard_local(ins)) {
             let mut j = k;
             let (mut run, mut early) = (Vec::new(), Vec::new());
@@ -10483,6 +10506,30 @@ pub(crate) mod tests {
         for id in ids {
             assert!(exact.contains(&Operand::IdRef(id)), "%{id} may be contracted");
         }
+    }
+
+    /// A long lane guard ([`long_run`]) lets no scalar instruction pass a vector instruction that
+    /// reads what it writes: not the condition code, nor VCC's zero flag.
+    #[test]
+    fn a_long_guard_keeps_the_condition_code_in_order() {
+        let run_of = |words: &[u32]| {
+            let code = crate::decode_program(words).unwrap();
+            let (mut run, mut early) = (Vec::new(), Vec::new());
+            let after = long_run(&code, 1, u32::MAX, &mut run, &mut early);
+            (code.iter().filter_map(|i| i.name().map(str::to_string)).collect::<Vec<_>>(), run, early, after)
+        };
+        // s_cmp_eq_u32 s0, s0; v_mov_b32 v0, scc; s_cmp_lg_u32 s0, s0; v_mov_b32 v1, scc; v_add_u32 v2, v0, v1
+        let (names, run, early, after) = run_of(&[0xbf060000, 0x7e0002fd, 0xbf070000, 0x7e0202fd, 0x4a040300, 0xbf810000]);
+        assert_eq!(names, ["s_cmp_eq_u32", "v_mov_b32", "s_cmp_lg_u32", "v_mov_b32", "v_add_u32", "s_endpgm"]);
+        assert_eq!((run, early, after), (vec![1], vec![], 2), "the second compare stays behind the move that reads the first's");
+        // (A compare nothing read before moves up as it did.)
+        // s_cmp_eq_u32; v_mov_b32 v0, v3; s_cmp_lg_u32 s0, s0; v_mov_b32 v1, scc; v_add_u32
+        let (_, run, early, after) = run_of(&[0xbf060000, 0x7e000303, 0xbf070000, 0x7e0202fd, 0x4a040300, 0xbf810000]);
+        assert_eq!((run, early, after), (vec![1, 3, 4], vec![2], 5));
+        // s_cmp_eq_u32; v_mov_b32 v0, vccz; s_mov_b32 vcc_lo, s0; v_mov_b32 v1, vccz; v_add_u32
+        let (names, run, early, after) = run_of(&[0xbf060000, 0x7e0002fb, 0xbeea0300, 0x7e0202fb, 0x4a040300, 0xbf810000]);
+        assert_eq!(names[2], "s_mov_b32");
+        assert_eq!((run, early, after), (vec![1], vec![], 2), "the write of VCC stays behind the move that reads its zero flag");
     }
 
     /// The conversions to integers left to the device say they are exact: a driver may otherwise

@@ -679,6 +679,17 @@ pub(crate) fn reads_sgpr(i: &Inst, r: u16) -> bool {
     }
 }
 
+/// Whether the vector instruction `i` reads the special operand `op` ([`crate::OP_SCC`],
+/// [`crate::OP_VCCZ`], [`crate::OP_EXECZ`]) as a source; one without a name counts.
+pub(crate) fn reads_special(i: &Inst, op: u16) -> bool {
+    match i.enc {
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
+            i.base_name().is_none() || (0..valu_sources(i)).any(|k| i.src(k) == op) || matches!(i.ext, Ext::Sdwa(d) if crate::bits(d, 23, 1) != 0 && crate::bits(d, 0, 8) as u16 == op)
+        }
+        _ => false,
+    }
+}
+
 /// Source operands a vector ALU instruction reads (its fields past them are unused).
 fn valu_sources(i: &Inst) -> usize {
     match i.enc {

@@ -93,6 +93,16 @@ The float conversions left to the card (bit 64, `DS_TR_NATIVE_FLOAT`'s 512) had 
 a set with the bit hashes anew. That day the rig saw square blocks in the picture with masks and
 float on together, and none with waves alone; whether this was their cause was not yet settled.
 
+`DS_NATIVE_MASKS` broke GTA VI's picture on the rig (2026-12-19: square blocks on the boat's deck
+and on faces, with masks alone; waves alone and float alone were clean). Its long lane guards move
+scalar instructions up past the vector instructions before them when those read nothing the scalar
+writes, and that test knew SGPRs only: the condition code and VCC's zero flag are not SGPRs. 75 of
+the title's 1,021 learned compute programs read the condition code in a vector instruction
+(`s_bitcmp1_b32 s6, 10` ... `v_and_or_b32 v0, scc, v1, v0` ... `s_cmp_lg_u32 0, 0`: a draw's
+flag bit merged into each pixel's word), and the later compare ran first: a whole wave took the
+wrong flag. A scalar instruction now stays behind such a read. `DS_NATIVE_MASKS_PARTS` (1 ballot
+masks, 2 bits read by inverse ballots, 4 the long guards) splits the switch for diagnosis.
+
 `DS_TR_PICK=<lo>-<hi>,...` (hex program addresses) finds the one program a switch breaks: of a
 given set only the programs in the ranges keep native waves, native masks and the float
 conversions (`DS_TR_PICK_BITS`: other bits), and translations are keyed by address meanwhile.
