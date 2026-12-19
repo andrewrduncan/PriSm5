@@ -8488,6 +8488,20 @@ fn shadow_merge() -> bool {
     *ON.get_or_init(|| std::env::var("DS_GPU_SHADOW_MERGE").ok().as_deref() != Some("0"))
 }
 
+/// Written bindings left without a shadow because their dispatch writes the same bytes through
+/// another view (`written_twice`).
+static SHADOW_VIEWS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a dispatch writes bytes of its resource `i`, at `at` (address, bytes), through another
+/// of its written `views` (resource, address, bytes) too. Such a buffer has no shadow: each view
+/// would have a copy of its own, and the one merged last would put its older words back over what
+/// the program stored through the other. GTA VI's tree refit (0x80a556c00) counts a box's children
+/// in its fourth dword through one view, then stores the fourth child there through another: the
+/// counter's shadow put the parent link back over it, and rays walked out of the tree.
+fn written_twice(i: usize, at: (u64, u64), mut views: impl Iterator<Item = (usize, u64, u64)>) -> bool {
+    views.any(|(j, b, n)| j != i && n > 0 && b < at.0.saturating_add(at.1) && at.0 < b.saturating_add(n))
+}
+
 /// The shadow write-back kernel (`rdna::kernels::shadow_merge`).
 struct MergePipe {
     pipeline: hal::Pipeline,
@@ -23973,6 +23987,24 @@ impl Exec {
                                     let res = &found.tr.plan.resources[i];
                                     let all_scratch = res.written && range <= SCRATCH_BYTES && super::tune::scratch_all();
                                     let want = !all_scratch && allow_shadow && shadow_writes() && res.written && range <= super::tune::shadow_max() && (res.atomic || range >= shadow_min());
+                                    // (Not where the program writes the same bytes through another view too.)
+                                    let want = want && {
+                                        let views = found.tr.plan.resources.iter().enumerate().filter(|(_, r)| r.written).filter_map(|(j, _)| {
+                                            let r: &Resolved = items.iter().find(|x| x.0 == j).map(|x| &x.1).or_else(|| found.resources.get(j))?;
+                                            let (b, n) = match r {
+                                                Resolved::Buffer(v) => (v.base, v.byte_size()),
+                                                Resolved::Global(a, n) => (*a, *n),
+                                                _ => return None,
+                                            };
+                                            let n = n.or_else(|| mapping(b).map(|(_, e)| (e - b).min(UNBOUNDED_MAX)))?;
+                                            Some((j, b, n))
+                                        });
+                                        let twice = written_twice(i, (base, size), views);
+                                        if twice && SHADOW_VIEWS.fetch_add(1, Ordering::Relaxed) == 0 {
+                                            crate::info!("gpu: cs {:#x} writes {base:#x}+{size:#x} (resource {i}) through another view as well: written in place, no shadow", p.addr);
+                                        }
+                                        !twice
+                                    };
                                     let window = (base - bias, range);
                                     let reuse = if want { self.resident.iter().position(|r| r.host == buffer && r.host_off == off && r.range == range) } else { None };
                                     if reuse.is_none() && self.resident.iter().any(|r| r.guest < window.0 + window.1 && window.0 < r.guest + r.range) {
@@ -26891,7 +26923,7 @@ fn clear_pass_line() -> String {
 /// One status line for hang reports.
 pub fn status() -> String {
     format!(
-        "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused, {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
+        "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space, {} not for a second written view; resident shadows: {} reused, {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),
         SHADOW_ARGS.load(Ordering::Relaxed),
@@ -26913,6 +26945,7 @@ pub fn status() -> String {
         GPU_CP_REFUSED.iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<u64>>(),
         SHADOWED.load(Ordering::Relaxed),
         SHADOW_FULL.load(Ordering::Relaxed),
+        SHADOW_VIEWS.load(Ordering::Relaxed),
         SHADOWS_REUSED.load(Ordering::Relaxed),
         RESIDENT_READS.load(Ordering::Relaxed),
         MERGES.load(Ordering::Relaxed),
@@ -27269,5 +27302,23 @@ fn log_program(addr: u64) {
             crate::info!("gpu: program {addr:#x} ({} instructions):\n    {}", insts.len(), lines.join("\n    "));
         }
         Err(e) => crate::info!("gpu: program {addr:#x}: {e:?}"),
+    }
+}
+
+#[cfg(test)]
+mod written_twice_tests {
+    use super::written_twice;
+
+    /// GTA VI's refit: a tree's boxes and their fourth dwords, two written views of one buffer.
+    #[test]
+    fn views_of_the_same_bytes() {
+        let tree = [(0, 0x4058_7000_0000u64, 0x23_3e80u64), (5, 0x4058_7000_000c, 0x23_3e80)];
+        for (i, b, n) in tree {
+            assert!(written_twice(i, (b, n), tree.into_iter()));
+        }
+        // Itself alone, neighbours that only touch, and an empty view are no second view.
+        assert!(!written_twice(0, (0x1000, 0x100), [(0, 0x1000, 0x100)].into_iter()));
+        assert!(!written_twice(1, (0x1000, 0x100), [(0, 0xf00, 0x100), (1, 0x1000, 0x100), (2, 0x1100, 0x100)].into_iter()));
+        assert!(!written_twice(1, (0x1000, 0x100), [(0, 0x1000, 0)].into_iter()));
     }
 }
