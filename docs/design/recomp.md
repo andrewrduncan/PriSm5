@@ -188,16 +188,43 @@ Intel's manuals. Each needs checking on real x86 (the rig's Ryzen) before it is 
   the manual says xmm1's. The instruction alone tests right under Rosetta in every form; only
   in that code does it differ.
 
-`recomp fntest <game> [--module M]` does the same for whole functions: it calls every function
-of a module (libc by default) with random arguments, on our translation and in the oracle,
-and compares how each call ended (return, a call to an import, a fault, a signal, out of time)
-and the state after it (registers, flags, x87, the arguments' memory, the module's data). It
-skips functions that reach thread-local storage (`fs`), which neither side sets up. DeS's libc:
-2,709 functions over 8 seeds × 21,672 calls. Every call ends the same way and leaves the same
-state, except the Rosetta cases above: `ldmxcsr` and `fprem1` are recognised and counted
-apart, and the `vsqrtss` case shows once. Timeouts are a matter of speed, not of what is done:
-ours gets twice the oracle's time, and the oracle is retried with eight times when only it ran
-out.
+`recomp fntest <game> [--module M]` does the same for whole functions. It calls every function
+of a module with random arguments, through our translation and in the oracle. It compares how
+each call ended (a return, a call to an import, a fault, a signal, out of time) and the state
+after it: registers, flags, x87, the arguments' memory and the module's data. The module's data
+is write-protected before each call; the pages a call writes are noted from the fault handler,
+then compared and put back.
+
+Some calls are counted apart, as they can't be compared:
+
+- they reach thread-local storage (`fs`), which neither side sets up;
+- they read the clock or `cpuid`;
+- they jump to an address with no translation, where x86 runs whatever bytes are there (the
+  runtime will translate such code when reached);
+- x86 faulted where this process happens to have memory of its own;
+- they wrote over the oracle's own stubs (it recovers);
+- Rosetta itself crashed (it is restarted).
+
+Timeouts are a matter of speed, not of what is done: ours gets twice the oracle's time, and the
+oracle is retried with eight times as long when only it ran out.
+
+DeS, 4 random states a function (2026-12-19), every comparable call ending the same way and
+leaving the same state:
+
+| Module | Functions | Calls | Differ |
+|---|---|---|---|
+| eboot.bin | 85,334 (45,552 calls skipped: TLS) | 341,336 | 0 |
+| libSceNpCppWebApi.prx | 45,382 | 181,528 | 0 |
+| libc.prx | 2,709 | 10,836 | 0 |
+
+Rosetta's own differences are counted apart where recognised (`ldmxcsr`, `fprem1`); the
+`vsqrtss` case shows in libc on about one seed in eight. In eboot.bin Rosetta crashed on 6 calls
+("unexpectedly need to EmulateForward on a synchronous exception").
+
+**Host stack.** Each guest call also pushes 16 bytes on the host stack. Runaway recursion can
+use up the host stack before the guest's, so the fault handler runs on its own stack
+(`sigaltstack`). The runtime must do the same on every guest thread, with a host stack sized
+to the guest's.
 
 ### Instructions left to the interpreter
 
@@ -217,7 +244,7 @@ back (`glue::call_host`, the path HLE bridges will use too).
    1 GHz (the native runtime's `sceKernelGetTscFrequency` must say so).
 3. **Whole-module translation** (translation done 2026-12-19; the cache on disk is left for
    step 4): functions, jump tables, the PLT, calls and returns, dispatch, unaligned accesses.
-   Every function of DeS's libc matches x86 under `recomp fntest`.
+   Every function of DeS's three modules matches x86 under `recomp fntest`.
 4. **The native runtime**: the runtime building for aarch64-apple-darwin with the title running
    (the `mac-gpu-process` branch builds the GPU-only modes already), guest memory moved up, the
    HLE bridges, threads, TLS (`fs`), signals and guest exceptions, fibers.

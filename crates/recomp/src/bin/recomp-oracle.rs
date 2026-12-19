@@ -82,6 +82,7 @@ mod oracle {
                 let c = STUB_CODE.get().unwrap();
                 std::ptr::copy_nonoverlapping(c.0.as_ptr(), STUB as *mut u8, c.0.len());
                 std::ptr::copy_nonoverlapping(c.1.as_ptr(), BACK as *mut u8, c.1.len());
+                *(FN_IMPORT as *mut [u8; 2]) = [0x0f, 0x0b];
                 *(HOST_RSP as *mut u64) = rsp;
                 *(HOST_MXCSR as *mut u32) = GOOD_MXCSR.load(Ordering::SeqCst) as u32;
                 STOPPED_BY.fetch_or(CLOBBERED, Ordering::SeqCst);
@@ -222,6 +223,9 @@ mod oracle {
         }
         // ud2 where imports are bound.
         put(FN_IMPORT, &[0x0f, 0x0b]);
+        // The page of the stubs, the way back and that ud2, as set up: put back before every
+        // function call (called code may write anywhere).
+        let stub_page: Vec<u8> = unsafe { std::slice::from_raw_parts(STUB as *const u8, 0x1000) }.to_vec();
         let mut stdin = std::io::stdin().lock();
         let mut stdout = std::io::stdout().lock();
         let mut req = vec![0u8; 16 + off::SIZE as usize + TEST_MEM_SIZE];
@@ -308,6 +312,7 @@ mod oracle {
                     if stdin.read_exact(&mut c).is_err() || stdin.read_exact(&mut w).is_err() {
                         return;
                     }
+                    put(STUB, &stub_page);
                     put(FN_WINDOW, &w);
                     // jmp [rip+0]; the function's address.
                     let mut code = vec![0xff, 0x25, 0, 0, 0, 0];

@@ -195,10 +195,21 @@ fn install_handlers() {
         for sig in [libc::SIGTRAP, libc::SIGILL, libc::SIGSEGV, libc::SIGBUS, libc::SIGFPE, libc::SIGALRM] {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = on_signal as *const () as usize;
-            sa.sa_flags = libc::SA_SIGINFO;
+            // (On their own stack: the fault may be the thread's stack running out.)
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
             libc::sigaction(sig, &sa, std::ptr::null_mut());
         }
     });
+    // A signal stack for this thread, once.
+    thread_local! {
+        static ALT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !ALT.with(|a| a.replace(true)) {
+        const SIZE: usize = 256 << 10;
+        let mem: &'static mut [u8] = Box::leak(vec![0u8; SIZE].into_boxed_slice());
+        let st = libc::stack_t { ss_sp: mem.as_mut_ptr() as *mut _, ss_size: SIZE, ss_flags: 0 };
+        unsafe { libc::sigaltstack(&st, std::ptr::null_mut()) };
+    }
 }
 
 /// Runs `body` (translated code ending in `ret`) on `cpu`. A fault or trap in it ends it and

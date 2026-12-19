@@ -254,6 +254,8 @@ pub struct Report {
     pub read_host: usize,
     /// Calls that wrote over the oracle's own stubs or data.
     pub clobbered: usize,
+    /// Calls the oracle died in (Rosetta's own errors).
+    pub oracle_died: usize,
     /// Calls that jumped outside the module's code, or that faulted on x86 at an address this
     /// process has memory of its own at.
     pub outside_code: usize,
@@ -264,6 +266,15 @@ pub struct Report {
 }
 
 /// Calls up to `limit` functions of the loaded module (from `first`), `states` times each.
+/// A new oracle with the module loaded as [`load`] loads it.
+fn restart(l: &Loaded, oracle: &mut Oracle, base_ms: i64) -> Result<(), String> {
+    oracle.respawn().map_err(|e| e.to_string())?;
+    oracle.load_image(&l.pristine, &l.img.writable).map_err(|e| e.to_string())?;
+    let blob: Vec<u8> = l.tr.code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    oracle.mirror(FN_IMAGE + l.tr.blob_offset, &blob).map_err(|e| e.to_string())?;
+    oracle.set_timeout(base_ms as u64).map_err(|e| e.to_string())
+}
+
 /// Whether `a` is mapped here, outside what both processes map alike (the image, the
 /// translation, the window, the test pages).
 fn host_only(a: u64) -> bool {
@@ -318,8 +329,17 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, skip: usize, limit: usize, state
             let (mut wsig, mut wat, mut want, mut ww, mut wh) = match called {
                 Ok(r) => r,
                 Err(e) => {
-                    rep.failures.push(format!("{f:#x}: the oracle failed: {e}"));
-                    return rep;
+                    // The oracle died (Rosetta crashes on some code): a new one, and on.
+                    rep.calls += 1;
+                    rep.oracle_died += 1;
+                    if rep.failures.len() < 2000 {
+                        rep.failures.push(format!("{f:#x}: the oracle died ({e}); started again"));
+                    }
+                    if let Err(e) = restart(l, oracle, base_ms) {
+                        rep.failures.push(format!("{f:#x}: starting the oracle again failed: {e}"));
+                        return rep;
+                    }
+                    continue;
                 }
             };
             // The called code wrote over the oracle's own stubs or their data (it went on past
@@ -329,8 +349,10 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, skip: usize, limit: usize, state
                 rep.clobbered += 1;
                 continue;
             }
-            // Ours (the module's data as it was: each call puts back what it changed).
+            // Ours (the module's data as it was: each call puts back what it changed; the
+            // import page as set up, as called code may write anywhere).
             window.copy_from_slice(&w);
+            unsafe { std::ptr::copy_nonoverlapping([0x0fu8, 0x0b].as_ptr(), FN_IMPORT as *mut u8, 2) };
             cpu.rip = rip;
             cpu.interp = crate::interp::entry as *const () as u64;
             cpu.resolve = crate::rt::resolve as *const () as u64;
@@ -396,17 +418,14 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, skip: usize, limit: usize, state
                 rep.outside_code += 1;
                 continue;
             }
-            // A jump outside the module's functions (into its headers or data): x86 runs
-            // whatever is there; we have nothing translated (the runtime will translate it
-            // then). Not comparable either.
+            // A jump to an address with no translation (into the module's headers or data, the
+            // middle of an instruction, memory that isn't the module's) where x86 went on
+            // running whatever was there: the runtime will translate such code when reached.
+            // Not comparable either.
             if let Some(m) = miss
-                && m >= FN_IMAGE
-                && m < FN_IMAGE + l.tr.blob_offset
-                && {
-                    let o = m - FN_IMAGE;
-                    let p = funcs.partition_point(|f| f.0 <= o);
-                    !(l.img.code.0..l.img.code.1).contains(&o) || p == 0 || o >= funcs[p - 1].1
-                }
+                && m != FN_IMPORT
+                && wend != End::Fault
+                && !(m >= FN_IMAGE && m < FN_IMAGE + l.tr.blob_offset && l.tr.entries.binary_search_by_key(&(m - FN_IMAGE), |e| e.0).is_ok())
             {
                 rep.outside_code += 1;
                 continue;

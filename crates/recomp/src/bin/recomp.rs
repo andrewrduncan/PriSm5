@@ -290,8 +290,8 @@ fn fntest(a: &[String]) -> Result<(), String> {
         println!("FAIL {f}");
     }
     println!(
-        "{member}: {} functions called {} times ({} skipped: thread-local storage); same in both: {:?}; where Rosetta isn't x86 {}; not comparable (clock or cpuid {}, jumped outside the code {}, wrote over the oracle {}); ended differently {}, state differed {} ({} functions) in {:.1?}",
-        r.functions, r.calls, r.skipped_fs, r.same, r.rosetta, r.read_host, r.outside_code, r.clobbered, r.ended_differently, r.differed, r.failing_functions, t.elapsed()
+        "{member}: {} functions called {} times ({} skipped: thread-local storage); same in both: {:?}; where Rosetta isn't x86 {}; not comparable (clock or cpuid {}, jumped outside the code {}, wrote over the oracle {}, the oracle died {}); ended differently {}, state differed {} ({} functions) in {:.1?}",
+        r.functions, r.calls, r.skipped_fs, r.same, r.rosetta, r.read_host, r.outside_code, r.clobbered, r.oracle_died, r.ended_differently, r.differed, r.failing_functions, t.elapsed()
     );
     Ok(())
 }

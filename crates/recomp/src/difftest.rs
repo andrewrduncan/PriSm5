@@ -19,6 +19,7 @@ pub struct Oracle {
     out: ChildStdout,
     /// The address the last call's fault was on (0: none).
     pub fault_addr: u64,
+    path: std::path::PathBuf,
 }
 
 impl Oracle {
@@ -26,7 +27,16 @@ impl Oracle {
         let mut child = Command::new(path).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let inp = child.stdin.take().unwrap();
         let out = child.stdout.take().unwrap();
-        Ok(Oracle { _child: child, inp, out, fault_addr: 0 })
+        Ok(Oracle { _child: child, inp, out, fault_addr: 0, path: path.to_path_buf() })
+    }
+
+    /// A new oracle process in place of this one (which may have died: Rosetta has crashed on
+    /// some code), with nothing loaded.
+    pub fn respawn(&mut self) -> std::io::Result<()> {
+        let _ = self._child.kill();
+        let _ = self._child.wait();
+        *self = Oracle::spawn(&self.path.clone())?;
+        Ok(())
     }
 
     /// Runs the encoded instruction on `cpu` and `mem`; the state after it.
