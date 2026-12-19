@@ -3394,15 +3394,23 @@ fn touch_test_wanted() -> bool {
     marks_wanted() && super::fe2::wanted()
 }
 
-/// Resolves and translates the pixel shader bound on `cp`.
+/// `DS_PROFILE_PS_TESTS=1` with `DS_PROFILE_GPU=1` (diagnosis): when each draw's depth tests run
+/// (`exec::note_ps_tests`). Its pixel stages are prepared the long way, under one lock: a profile
+/// with it says nothing of what preparing them takes.
+fn ps_tests_census() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::exec::profiling_on() && std::env::var("DS_PROFILE_PS_TESTS").ok().as_deref() == Some("1"))
+}
+
 /// `DS_MRTZ_CENSUS=1` (diagnosis; `prepare_ps`).
 fn mrtz_census() -> bool {
     static MRTZ_CENSUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MRTZ_CENSUS.get_or_init(|| std::env::var("DS_MRTZ_CENSUS").ok().as_deref() == Some("1"))
 }
 
+/// Resolves and translates the pixel shader bound on `cp`.
 pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
-    if super::tune::r2() && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && !super::exec::profiling_on() && !mrtz_census() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
+    if super::tune::r2() && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && !ps_tests_census() && !mrtz_census() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
         return prepare_ps_r2(cp);
     }
     prep_warm(|| prepare_ps(cp));
@@ -3434,8 +3442,8 @@ pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         }
     }
     let mut spec = ps_spec(addr, rsrc2, &ctx);
-    // Profile (`DS_PROFILE_GPU=1`): when the draw's depth tests run.
-    if super::exec::profiling_on() {
+    // `DS_PROFILE_PS_TESTS=1` (profiles): when the draw's depth tests run.
+    if ps_tests_census() {
         let class = if spec.early_tests {
             0
         } else if translate::writes_memory(&insts) {
