@@ -163,6 +163,35 @@ fn mutex_detail(p: u64) -> String {
     }
 }
 
+/// Mutexes the title destroyed, with when: freed after `RETIRED_AGE` if no thread holds them then
+/// (one held is kept for good, as all were before: Demon's Souls makes and destroys ~230 a second,
+/// and none was ever freed, leak1 2026-12-19). The wait leaves a thread that read the handle
+/// before the destroy time to finish with it.
+static RETIRED: Mutex<std::collections::VecDeque<(Instant, u64)>> = Mutex::new(std::collections::VecDeque::new());
+const RETIRED_AGE: Duration = Duration::from_secs(60);
+/// Mutexes freed after their destroy (`retire_mutex`).
+pub static MUTEXES_FREED: AtomicU64 = AtomicU64::new(0);
+
+fn retire_mutex(v: u64) {
+    let now = Instant::now();
+    let mut free = Vec::new();
+    {
+        let mut r = RETIRED.lock();
+        while r.front().is_some_and(|(t, _)| now.duration_since(*t) >= RETIRED_AGE) {
+            free.push(r.pop_front().unwrap().1);
+        }
+        r.push_back((now, v));
+    }
+    for p in free {
+        let m = unsafe { &*(p as *const GMutex) };
+        let idle = m.state.try_lock().is_some_and(|s| s.0 == 0);
+        if idle {
+            drop(unsafe { Box::from_raw(p as *mut GMutex) });
+            MUTEXES_FREED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 unsafe fn mutex_from(slot: *mut u64) -> Result<&'static GMutex, i32> {
     if slot.is_null() {
         return Err(EINVAL);
@@ -607,7 +636,10 @@ sysv! {
     }
     fn scePthreadMutexDestroy(m: *mut u64) -> i32 {
         if m.is_null() { return sce(EINVAL); }
-        *m = 0;
+        let v = std::mem::replace(&mut *m, 0);
+        if v > 0x10 && (*(v as *const GMutex)).magic == MUTEX_MAGIC {
+            retire_mutex(v);
+        }
         0
     }
     fn scePthreadMutexLock(m: *mut u64) -> i32 {

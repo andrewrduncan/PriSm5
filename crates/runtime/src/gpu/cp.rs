@@ -1364,6 +1364,10 @@ static LAST_WRITE: parking_lot::Mutex<Option<std::collections::HashMap<u64, (Str
 /// its command buffer was submitted (`missed_write`).
 static LABEL_WRITES: parking_lot::Mutex<Option<HashMap<u64, std::collections::VecDeque<(Instant, u64)>>>> = parking_lot::Mutex::new(None);
 const LABEL_WRITES_KEEP: usize = 64;
+/// Labels `LABEL_WRITES` keeps before those unwritten for `LABEL_WRITES_AGE` go (at least).
+const LABEL_WRITES_ADDRS_MIN: usize = 1 << 14;
+static LABEL_WRITES_ADDRS_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(LABEL_WRITES_ADDRS_MIN);
+const LABEL_WRITES_AGE: Duration = Duration::from_secs(30);
 /// Values added to `LABEL_WRITES`, over all labels: a waiting queue checks `counter_passed` again
 /// when it moves. (The history can lag the label's memory: a GPU-performed write reaches it when
 /// its batch completes, a CP write just after memory; a check made between them, keyed by the
@@ -1405,8 +1409,20 @@ fn record_label_write(addr: u64, value: u64) {
             h.push_back((now, value));
         }
     };
-    if WAITED.lock().as_ref().is_some_and(|w| w.contains(&(addr & !7))) {
-        push(LABEL_WRITES.lock().get_or_insert_with(HashMap::new).entry(addr).or_default());
+    if WAITED.lock().as_ref().is_some_and(|w| w.contains_key(&(addr & !7))) {
+        let mut g = LABEL_WRITES.lock();
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() >= LABEL_WRITES_ADDRS_NOW.load(Ordering::Relaxed) && !m.contains_key(&addr) {
+            // Titles wait on labels at ever new addresses (Demon's Souls: ~1,500 a second, the
+            // map grew ~7 MiB a minute for good, leak1 2026-12-19). Those unwritten for
+            // `LABEL_WRITES_AGE` go: a wait looks only at writes since its submission
+            // (`missed_write`), and a counter written that rarely is no frame counter
+            // (`counter_passed`). Amortized: the map doubles before the next pass.
+            m.retain(|_, h| h.back().is_some_and(|(t, _)| now.duration_since(*t) < LABEL_WRITES_AGE));
+            LABEL_WRITES_ADDRS_NOW.store((m.len() * 2).max(LABEL_WRITES_ADDRS_MIN), Ordering::Relaxed);
+        }
+        push(m.entry(addr).or_default());
+        drop(g);
         LABEL_WRITES_GEN.fetch_add(1, Ordering::Release);
         return;
     }
@@ -1871,7 +1887,26 @@ thread_local! {
 }
 
 static LABEL_LOG: parking_lot::Mutex<std::collections::VecDeque<LabelEvent>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
-static WAITED: parking_lot::Mutex<Option<HashSet<u64>>> = parking_lot::Mutex::new(None);
+/// Labels a CP of ours has waited on (8-byte aligned), with the last wait's start. Those not
+/// waited on for `WAITED_AGE` go once the map passes `WAITED_ADDRS_NOW` (doubling): titles wait on
+/// labels at ever new addresses, ~1,000 a second in Demon's Souls (leak1 2026-12-19). A label
+/// forgotten is as one never waited on: its next wait lists it again.
+static WAITED: parking_lot::Mutex<Option<HashMap<u64, Instant>>> = parking_lot::Mutex::new(None);
+const WAITED_ADDRS_MIN: usize = 1 << 15;
+static WAITED_ADDRS_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(WAITED_ADDRS_MIN);
+const WAITED_AGE: Duration = Duration::from_secs(120);
+
+/// A CP of ours waits on the label at `a` (8-byte aligned).
+fn note_waited(a: u64) {
+    let now = Instant::now();
+    let mut g = WAITED.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() >= WAITED_ADDRS_NOW.load(Ordering::Relaxed) && !m.contains_key(&a) {
+        m.retain(|_, t| now.duration_since(*t) < WAITED_AGE);
+        WAITED_ADDRS_NOW.store((m.len() * 2).max(WAITED_ADDRS_MIN), Ordering::Relaxed);
+    }
+    m.insert(a, now);
+}
 
 /// Extra write-side evidence for a stalled label. Keep exact addresses (including
 /// the high dword) and retain no handles or pointers that need dereferencing.
@@ -1910,7 +1945,7 @@ fn label_audit_report(addr: u64, submitted: Option<Instant>, poll: Instant) -> S
 /// Whether a command processor of ours has waited on the label at `a`
 /// (WAIT_REG_MEM on memory: `tune fe2_cpw_waited`).
 pub(super) fn cp_waited(a: u64) -> bool {
-    WAITED.lock().as_ref().is_some_and(|w| w.contains(&(a & !7)))
+    WAITED.lock().as_ref().is_some_and(|w| w.contains_key(&(a & !7)))
 }
 
 /// Label values deferred CP writes will store: address -> (batch sequence,
@@ -1996,7 +2031,7 @@ const LABEL_LOG_CAP: usize = 1 << 15;
 
 fn label_event(queue: &str, kind: u8, addr: u64, value: u64, reference: u64, packet: u64) {
     let a = addr & !7;
-    if kind == b'W' && !WAITED.lock().as_ref().is_some_and(|w| w.contains(&a)) {
+    if kind == b'W' && !WAITED.lock().as_ref().is_some_and(|w| w.contains_key(&a)) {
         return;
     }
     // (The log's clock: the label events line up with logged CPU-side events.)
@@ -8458,7 +8493,7 @@ impl Cp {
         // parts of one already there are written back first.
         self.before_fetch(a, 8);
         let read = move || if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
-        WAITED.lock().get_or_insert_with(HashSet::new).insert(a & !7);
+        note_waited(a & !7);
         self.last_wait_gpu = false;
         self.last_wait_kind = b'-';
         self.last_wait_func = func;
@@ -9176,7 +9211,7 @@ mod tests {
     #[test]
     fn late_flag_write_between_check_and_registration_is_observable() {
         let addr = 0x39003900;
-        WAITED.lock().get_or_insert_with(HashSet::new).insert(addr);
+        note_waited(addr);
         let since = Instant::now();
         assert!(!missed_write(addr, false, 3, u32::MAX as u64, 1, since));
         // No active waiter yet; the GPU writes and the title resets the word.

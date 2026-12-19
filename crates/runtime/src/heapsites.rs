@@ -99,7 +99,48 @@ pub fn tracked_at(p: *mut u8, size: usize) -> bool {
 #[cfg(target_os = "linux")]
 fn c_heap() -> String {
     let m = unsafe { libc::mallinfo2() };
-    format!("\n    glibc: arenas {} MiB, in use {} MiB, kept free {} MiB (top {} MiB), mapped alone {} MiB", m.arena >> 20, m.uordblks >> 20, m.fordblks >> 20, m.keepcost >> 20, m.hblkhd >> 20)
+    let t = TRIMS.each_ref().map(|a| a.load(Ordering::Relaxed));
+    format!("\n    glibc: arenas {} MiB, in use {} MiB, kept free {} MiB (top {} MiB), mapped alone {} MiB; trims {} (free {} MiB before them in all, longest {} us)", m.arena >> 20, m.uordblks >> 20, m.fordblks >> 20, m.keepcost >> 20, m.hblkhd >> 20, t[0], t[1] >> 20, t[2])
+}
+
+/// `trim_c_heap`: [trims, bytes kept free before them, longest us].
+#[cfg(target_os = "linux")]
+static TRIMS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Every 30 s, while glibc keeps `TRIM_OVER` or more free in its arenas: their free pages go back
+/// to the system (`malloc_trim`). glibc returns them only from the top of the main arena by
+/// itself, so what the many threads' arenas freed stayed resident: Demon's Souls' RssAnon rose
+/// 1.0 -> 1.9 GB in 11 minutes, 0.25 GB of it live, the rest kept free (leak1, 2026-12-19).
+/// `DS_HEAP_TRIM=0`: off.
+#[cfg(target_os = "linux")]
+pub fn start_trim() {
+    const TRIM_OVER: usize = 96 << 20;
+    if std::env::var("DS_HEAP_TRIM").ok().as_deref() == Some("0") {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("heap-trim".into()).spawn(|| {
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let free = unsafe { libc::mallinfo2() }.fordblks;
+            if free < TRIM_OVER {
+                continue;
+            }
+            let anon = || std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("RssAnon:")?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok())).unwrap_or(0) >> 10;
+            let before = anon();
+            let t = std::time::Instant::now();
+            unsafe { libc::malloc_trim(0) };
+            let us = t.elapsed().as_micros() as u64;
+            let gone = before.saturating_sub(anon());
+            let n = TRIMS[0].fetch_add(1, Ordering::Relaxed);
+            TRIMS[1].fetch_add(free as u64, Ordering::Relaxed);
+            TRIMS[2].fetch_max(us, Ordering::Relaxed);
+            if n < 3 || n % 20 == 0 {
+                let after = unsafe { libc::mallinfo2() };
+                crate::info!("heap: trim {}: {} MiB kept free in glibc's arenas, RssAnon {before} MiB less {gone} in {us} us (arenas {} MiB, in use {} MiB)", n + 1, free >> 20, after.arena >> 20, after.uordblks >> 20);
+            }
+        }
+    });
 }
 
 /// A tracked block was allocated at `p` (frames taken here).
