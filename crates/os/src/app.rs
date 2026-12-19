@@ -41,6 +41,8 @@ pub enum Screen {
     Settings,
     /// Settings' Display settings: the defaults games start with.
     Display,
+    /// "Stop using per-game folders?"
+    PerGameConfirm,
     /// "Reset settings?"
     ResetConfirm,
     /// Settings' This computer / This Mac.
@@ -78,6 +80,8 @@ pub enum Screen {
     CacheMissing,
     /// Windows: "Uninstall PriSm5?", then what was removed and what is left.
     PrismUninstall,
+    /// The saves too: "Delete your saves?" once more.
+    PrismUninstallSaves,
     PrismUninstalled,
 }
 
@@ -118,6 +122,7 @@ impl Screen {
             Screen::Computer => "computer",
             Screen::ConvertAsk => "convert",
             Screen::SteamConfirm => "steam-add",
+            Screen::PerGameConfirm => "per-game-off",
             Screen::ResetConfirm => "reset",
             Screen::UninstallConfirm => "uninstall",
             Screen::DlssConfirm => "dlss-get",
@@ -221,8 +226,8 @@ pub struct App {
     pub(crate) restore: usize,
     /// Steam: what Add to Steam asked while Steam was open.
     pub(crate) steam: crate::steam_ui::SteamState,
-    /// The next Play is in the game's safe mode (Windows: Play in safe mode).
-    pub(crate) safe_next: bool,
+    /// The start "Do you own this game?" was asked for is in the game's safe mode.
+    pub(crate) safe_asked: bool,
     /// Windows only: NVIDIA's DLSS file, the shader cache folder's move, Uninstall PriSm5.
     pub(crate) win: crate::windows_ui::WinState,
 }
@@ -283,7 +288,7 @@ impl App {
             saves_view: None,
             restore: 0,
             steam: Default::default(),
-            safe_next: false,
+            safe_asked: false,
             win: Default::default(),
         };
         if let Some(l) = single {
@@ -376,8 +381,9 @@ impl App {
         }
     }
 
-    /// Play: asks once whether the player owns the game, then starts it.
-    pub(crate) fn play(&mut self) {
+    /// Play: asks once whether the player owns the game, then starts it (`safe`: this once in the
+    /// game's safe mode; Windows).
+    pub(crate) fn play(&mut self, safe: bool) {
         if let Some(p) = &self.prepare {
             let t = format!("Shaders are being prepared for {}. Stop that first (the game's options, Prepare shaders).", p.title);
             self.toast(t);
@@ -397,11 +403,10 @@ impl App {
             return;
         }
         if !g.owned {
-            self.screen = Screen::Confirm;
-            self.row = 0;
+            self.safe_asked = safe;
+            self.go(Screen::Confirm);
             return;
         }
-        let safe = std::mem::take(&mut self.safe_next);
         match crate::launch::start(&self.cfg, &self.paths, &g.e, true, safe) {
             Ok(mut child) => {
                 let exit = Arc::new(Mutex::new(None));
@@ -482,6 +487,10 @@ impl App {
 
     /// Converts the chosen game into a `.zar` beside it, on a thread of its own.
     pub(crate) fn start_convert(&mut self, ctx: &egui::Context) {
+        if self.prepared_now() {
+            self.toast("This game's shaders are being prepared from this copy. Stop that first (the game's options, Prepare shaders).");
+            return;
+        }
         let Some(g) = self.games.get(self.sel) else { return };
         let entry = g.e.path.clone();
         let out = dsconfig::convert::zar_beside(&entry);
@@ -545,6 +554,10 @@ impl App {
     /// the games folder listed when nothing else is left in it).
     pub(crate) fn delete_original(&mut self, ctx: &egui::Context) {
         let Some(c) = self.conversion.take() else { return };
+        if self.prepare.as_ref().is_some_and(|p| p.game == c.entry) {
+            self.toast(format!("The original of {} was kept: its shaders are being prepared from it.", c.title));
+            return;
+        }
         let Some(src) = c.source.clone() else { return };
         let r = if src.is_dir() { std::fs::remove_dir_all(&src) } else { std::fs::remove_file(&src) };
         match r {
@@ -558,6 +571,11 @@ impl App {
         }
         self.want = c.out.file_name().map(|n| n.to_string_lossy().into_owned());
         self.rescan(ctx);
+    }
+
+    /// Whether the chosen game's shaders are being prepared now, from the copy chosen.
+    fn prepared_now(&self) -> bool {
+        self.prepare.as_ref().is_some_and(|p| self.games.get(self.sel).is_some_and(|g| g.e.path == p.game))
     }
 
     pub(crate) fn set_owned(&mut self, on: bool) {
@@ -613,7 +631,7 @@ impl App {
             Screen::Home => match a {
                 Action::Left if self.sel > 0 => self.select(self.sel - 1),
                 Action::Right if self.sel + 1 < n => self.select(self.sel + 1),
-                Action::Accept => self.play(),
+                Action::Accept => self.play(false),
                 Action::Options if n > 0 => self.go(Screen::Options),
                 Action::Menu | Action::Up => self.go(Screen::Settings),
                 _ => {}
@@ -730,6 +748,7 @@ impl eframe::App for App {
                 let _ = t.join();
             }
         }
+        self.steam_exit();
         self.windows_exit();
     }
 
@@ -950,7 +969,7 @@ impl App {
             p.text(pos2(left, top + big + 18.0 * s), Align2::LEFT_TOP, format!("{} / {n}", self.sel + 1), FontId::proportional(20.0 * s), DIM);
         }
         if let Some(i) = clicked {
-            if i == self.sel { self.play() } else { self.select(i) }
+            if i == self.sel { self.play(false) } else { self.select(i) }
         }
     }
 
@@ -987,7 +1006,7 @@ impl App {
         }
         if self.screen == Screen::Home {
             if ui.interact(play, egui::Id::unique("play"), Sense::click()).clicked() {
-                self.play();
+                self.play(false);
             }
             if ui.interact(more, egui::Id::unique("more"), Sense::click()).clicked() {
                 self.go(Screen::Options);

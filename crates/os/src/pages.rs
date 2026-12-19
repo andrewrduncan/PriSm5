@@ -1,7 +1,7 @@
 //! The list screens' contents and what their rows do: a game's options (Play, Install as an app,
 //! Add to Steam, Prepare shaders, Saves, Convert to .zar, what the player owns), the Install,
 //! Shaders and Saves pages; Settings with Display settings and This computer; and the questions
-//! asked before something is undone or deleted. What was the setup app's pages (docs/setup-app.md)
+//! asked before something is undone or deleted. What was the setup app's pages
 //! lives here now, made for a controller; the logic stays `setup_core`'s.
 
 use crate::app::{App, Screen};
@@ -65,6 +65,9 @@ fn options_of(list: &[(u32, String)], value: u32, unknown: impl Fn(u32) -> Strin
 /// rates for the game's monitor; the other systems list none).
 #[derive(Default)]
 pub struct Modes {
+    pub monitors: Vec<dsconfig::display::Monitor>,
+    /// Which of them the game opens on.
+    pub monitor: usize,
     pub resolutions: Vec<(u32, u32)>,
     pub rates: Vec<u32>,
 }
@@ -73,9 +76,9 @@ impl Modes {
     pub fn read(s: &Settings) -> Modes {
         let monitors = dsconfig::display::monitors();
         let want = &s.display.monitor;
-        let m = monitors.iter().find(|m| !want.is_empty() && m.device.eq_ignore_ascii_case(want)).or_else(|| monitors.iter().find(|m| m.primary)).or(monitors.first());
-        let mut md = Modes::default();
-        if let Some(m) = m {
+        let at = monitors.iter().position(|m| !want.is_empty() && m.device.eq_ignore_ascii_case(want)).or_else(|| monitors.iter().position(|m| m.primary)).unwrap_or(0);
+        let mut md = Modes { monitor: at, ..Modes::default() };
+        if let Some(m) = monitors.get(at) {
             for x in dsconfig::display::modes(&m.device) {
                 if !md.resolutions.contains(&(x.w, x.h)) {
                     md.resolutions.push((x.w, x.h));
@@ -87,6 +90,7 @@ impl Modes {
         }
         md.resolutions.sort_by(|a, b| b.cmp(a));
         md.rates.sort_by(|a, b| b.cmp(a));
+        md.monitors = monitors;
         md
     }
 }
@@ -110,10 +114,18 @@ impl App {
             Screen::Options => self.options_page(ctx),
             Screen::Confirm => {
                 let title = self.sel_title();
-                Page { title, note: Some("PriSm5 runs only games you own. Confirm that you own this game and that this copy was made from it. You are asked once per game.".into()), rows: vec![Row::action("confirm-yes", "Yes, I own it. Play"), Row::action("back", "Cancel")] }
+                Page { title, note: Some("PriSm5 runs only games you own. Confirm that you own this game and that this copy was made from it. You are asked once per game.".into()), rows: vec![Row::action("back", "Cancel"), Row::action("confirm-yes", "Yes, I own it. Play")] }
             }
             Screen::Settings => self.settings_page(),
             Screen::Display => self.display_page(ctx),
+            Screen::PerGameConfirm => {
+                let dir = self.cfg.saves.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
+                Page {
+                    title: "Stop using per-game folders?".into(),
+                    note: Some(format!("Each game's saves, settings and prepared shaders are in its own folder in {dir}. Games would use PriSm5's shared folders from now on, so they start without those saves. Nothing is copied or deleted: import a game's saves from its folder (its options, Saves), or turn the per-game folders on again here.")),
+                    rows: vec![Row::action("back", "Cancel"), Row::action("per-game-off-yes", "Stop using them")],
+                }
+            }
             Screen::ResetConfirm => Page {
                 title: "Reset settings?".into(),
                 note: Some("Every setting, the display choices and the key bindings go back to their defaults. The current files are kept as .bak files. Saves, games and shaders are not touched.".into()),
@@ -393,7 +405,8 @@ impl App {
     /// "Prepare automatically after an update": once, when the games are read, the game played
     /// last is prepared when PriSm5's program changed since the last completed preparation.
     pub(crate) fn prepare_after_update(&mut self, ctx: &egui::Context) {
-        if self.update_checked || self.scanning() || self.games.is_empty() {
+        // (Not into the default folder while the recorded cache folder is missing: asked first.)
+        if self.update_checked || self.scanning() || self.games.is_empty() || self.cache_missing() {
             return;
         }
         if !sh::update_wants_preparing(&self.paths, &self.sh_options) {
@@ -503,6 +516,9 @@ impl App {
             if self.paths.chosen_saves().is_some() {
                 rows.push(Row::action("saves-default", "Use PriSm5's own saves folder"));
             }
+            if self.cfg.saves_before.is_some() {
+                rows.push(Row::action("per-game-on", "Use per-game folders again").value(dir(self.cfg.saves_before.as_ref(), "")));
+            }
         }
         rows.push(Row::toggle("fullscreen", "Start games fullscreen", self.cfg.fullscreen));
         rows.push(Row::action("display", "Display settings"));
@@ -522,6 +538,10 @@ impl App {
         let modes: Vec<(u32, String)> = st::window_modes().iter().map(|(v, l)| (*v, l.to_string())).collect();
         let (_, labels, at) = options_of(&modes, s.window_mode, |v| format!("Mode {v}"));
         rows.push(Row::choice("window-mode", "Window mode", labels, at));
+        if self.modes.monitors.len() > 1 {
+            let labels = self.modes.monitors.iter().enumerate().map(|(i, m)| format!("{}: {}{}", i + 1, m.name, if m.primary { " (primary)" } else { "" })).collect();
+            rows.push(Row::choice("monitor", "Monitor", labels, self.modes.monitor));
+        }
         let desktop = screen.map_or("The display's own".to_string(), |d| format!("The display's own ({})", size(d)));
         if cfg!(windows) && !self.modes.resolutions.is_empty() && s.window_mode == st::EXCLUSIVE {
             let mut labels = vec![desktop.clone()];
@@ -650,18 +670,17 @@ impl App {
             "back" => self.back(),
             "play" => {
                 self.screen = Screen::Home;
-                self.safe_next = false;
-                self.play();
+                self.play(false);
             }
             "play-safe" => {
                 self.screen = Screen::Home;
-                self.safe_next = true;
-                self.play();
+                self.play(true);
             }
             "confirm-yes" => {
                 self.screen = Screen::Home;
                 self.set_owned(true);
-                self.play();
+                let safe = self.safe_asked;
+                self.play(safe);
             }
             "install" => {
                 self.read_installed(ctx);
@@ -697,12 +716,13 @@ impl App {
             "uninstall" => self.go(Screen::UninstallConfirm),
             "uninstall-yes" => {
                 if let Some((i, _)) = self.installed.clone() {
-                    let t = match inst::uninstall(&i, &self.places) {
-                        Ok(()) => format!("{} is uninstalled.", i.name),
-                        Err(e) => format!("Could not uninstall: {e}"),
-                    };
-                    self.remove_installed_from_steam(&i);
-                    self.toast(t);
+                    match inst::uninstall(&i, &self.places, &setup_core::uninstall::chosen_save_folders(&self.paths, &self.per_game_saves())) {
+                        Ok(()) => {
+                            self.toast(format!("{} is uninstalled.", i.name));
+                            self.remove_installed_from_steam(&i);
+                        }
+                        Err(e) => self.toast(format!("Could not uninstall: {e}")),
+                    }
                 }
                 self.read_installed(ctx);
                 self.screen = Screen::Install;
@@ -779,10 +799,21 @@ impl App {
                 }
             }
             "saves-default" => self.choose_saves(None),
-            "per-game-off" => {
-                self.cfg.saves = None;
+            "per-game-off" => self.go(Screen::PerGameConfirm),
+            "per-game-off-yes" => {
+                self.cfg.saves_before = self.cfg.saves.take();
                 self.save_cfg();
-                self.toast("Games use PriSm5's own folders again. The per-game folders were left as they are.");
+                self.toast("Games use PriSm5's own folders now. The per-game folders were left as they are.");
+                self.go(Screen::Settings);
+            }
+            "per-game-on" => {
+                if self.cfg.saves_before.as_ref().is_some_and(|s| self.cfg.games_dir().is_some_and(|g| saves_in_games(s, g))) {
+                    self.toast("That folder is inside the games folder, which games cannot write to.");
+                    return;
+                }
+                self.cfg.saves = self.cfg.saves_before.take();
+                self.save_cfg();
+                self.toast("Each game uses its own folder again.");
             }
             "program" => {
                 let mut dlg = rfd::FileDialog::new().set_title("Choose the PriSm5 program");
@@ -860,6 +891,14 @@ impl App {
                         let (values, _, _) = options_of(&modes, s.window_mode, |_| String::new());
                         s.window_mode = values[at.min(values.len() - 1)];
                     }
+                    // (Its own resolutions and rates: the display's and automatic first. The
+                    // primary one is kept as "none chosen", so it stays that when they change.)
+                    "monitor" => {
+                        let Some(m) = self.modes.monitors.get(at) else { return };
+                        s.display.monitor = if m.primary { String::new() } else { m.device.clone() };
+                        (s.display.res, s.display.hz) = (None, 0);
+                        self.modes = Modes::read(s);
+                    }
                     "resolution" => s.display.res = at.checked_sub(1).and_then(|i| self.modes.resolutions.get(i).copied()),
                     "refresh" => s.display.hz = at.checked_sub(1).and_then(|i| self.modes.rates.get(i).copied()).unwrap_or(0),
                     "upscaler" => {
@@ -915,7 +954,7 @@ impl App {
             Some(Some(to)) => to,
             Some(None) => return,
             None => match self.screen {
-                Screen::Display | Screen::Computer => Screen::Settings,
+                Screen::Display | Screen::Computer | Screen::PerGameConfirm => Screen::Settings,
                 Screen::ResetConfirm => Screen::Display,
                 Screen::Saves | Screen::Install | Screen::Shaders | Screen::ConvertAsk | Screen::SteamConfirm => Screen::Options,
                 Screen::RestoreConfirm => Screen::Saves,

@@ -656,9 +656,13 @@ pub fn install(plan: &Plan, runtime: &[PathBuf], places: &Places, progress: &dyn
 }
 
 /// Uninstall: the install's folder (only with its marker) and its menu entry's files, and its
-/// record. Saves and settings stay.
-pub fn uninstall(i: &Installed, places: &Places) -> Result<(), String> {
+/// record. Saves and settings stay: refused while one of `saves`
+/// (`uninstall::chosen_save_folders`) is the install's folder or inside it.
+pub fn uninstall(i: &Installed, places: &Places, saves: &[PathBuf]) -> Result<(), String> {
     if i.target.exists() {
+        if let Some(s) = saves.iter().find(|s| s.is_dir() && crate::cachemove::inside(s, &i.target)) {
+            return Err(format!("your saves are in {}, inside the game's folder. Move them out or choose another saves folder first.", s.display()));
+        }
         if !res_dir(&i.target).join(MARKER).is_file() {
             return Err(format!("{} does not look like an install made by PriSm5 ({MARKER} is missing); it was left alone.", i.target.display()));
         }
@@ -773,7 +777,7 @@ mod tests {
         // Installing again over it is refused.
         let again = super::plan(&g, &pl.recommended, Format::Compact, plan.source_bytes, 0);
         assert!(again.problem().unwrap().contains("there already"));
-        uninstall(&i, &pl).unwrap();
+        uninstall(&i, &pl, &[]).unwrap();
         assert!(!i.target.exists() && i.menu.iter().all(|m| !m.exists()) && installed(&pl).is_empty());
         assert!(g.app.join("eboot.bin").is_file());
         let _ = std::fs::remove_dir_all(&d);
@@ -804,7 +808,7 @@ mod tests {
         }
         assert!(z.is_file("sce_sys/param.json"));
         assert_eq!(std::fs::read(&pkg).unwrap(), before);
-        uninstall(&i, &pl).unwrap();
+        uninstall(&i, &pl, &[]).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -818,7 +822,32 @@ mod tests {
         let i = install(&plan, &rt, &pl, &|_, _, _| true, &check).unwrap();
         assert!(i.data.join("eboot.bin").is_file() && i.data.join("data/level.bin").is_file());
         assert!(i.size() > plan.source_bytes);
-        uninstall(&i, &pl).unwrap();
+        uninstall(&i, &pl, &[]).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Saves the player keeps in an install's folder stop its uninstall.
+    #[test]
+    fn saves_in_an_install_stop_its_uninstall() {
+        let d = tmp("saves-inside");
+        let g = fake_game(&d.join("dump"));
+        let pl = places(&d);
+        let rt = program(&d);
+        let plan = plan(&g, &d.join("Elsewhere"), Format::Folder, source_bytes(&g).unwrap(), bytes_of(&rt));
+        let i = install(&plan, &rt, &pl, &|_, _, _| true, &check).unwrap();
+        let save = i.target.join("saves/u/T/S/DATA");
+        std::fs::create_dir_all(save.parent().unwrap()).unwrap();
+        std::fs::write(&save, b"x").unwrap();
+        // The per-game root is the folder the games are installed to.
+        let user = d.join("user");
+        let paths = dsconfig::paths::Paths { layout: dsconfig::paths::Layout::Installed, exe_dir: d.join("bin"), user: user.clone(), cache: user, root: None };
+        let saves = crate::uninstall::chosen_save_folders(&paths, &[i.target.parent().unwrap().to_path_buf()]);
+        let e = uninstall(&i, &pl, &saves).unwrap_err();
+        assert!(e.contains("your saves are in"), "{e}");
+        assert!(save.is_file() && i.data.join("eboot.bin").is_file());
+        // Saves elsewhere do not.
+        uninstall(&i, &pl, &[d.join("user")]).unwrap();
+        assert!(!i.target.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -860,7 +889,7 @@ mod tests {
         let target = d.join("Someone's folder");
         std::fs::create_dir_all(&target).unwrap();
         let i = Installed { name: "X".into(), id: "PPSA1".into(), target: target.clone(), data: target.join("game.zar"), format: Format::Compact, program: target.join("prism5"), menu: Vec::new() };
-        assert!(uninstall(&i, &pl).is_err());
+        assert!(uninstall(&i, &pl, &[]).is_err());
         assert!(target.is_dir());
         let _ = std::fs::remove_dir_all(&d);
     }

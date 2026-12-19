@@ -36,6 +36,14 @@
 
 - The controller acts only while PriSm5 OS has the focus; `--games` no longer replaces the saved
   games folder; a saves folder inside the games folder is refused (games could not start).
+- Moving the shader cache folder and Uninstall PriSm5 wait for every running game, also one
+  started from Steam or the Start menu, and never touch the games folder or installed games.
+  Uninstall asks again before it deletes saves, and takes PriSm5's own Steam entries out.
+- Saves in a folder you chose yourself are never removed: Uninstall PriSm5 keeps them and says where
+  they are, and an installed game is not uninstalled while saves are kept in its folder.
+- "Stop using per-game folders" asks first, and Settings can turn them on again.
+- `--play` (what Steam entries run) says why a game did not start, and a crash is no longer
+  reported as success. Windows: PriSm5 OS has its icon, a Monitor choice, and prints in a terminal.
 - Packages read in order are read ahead fully, for several files at once; a damaged package with
   a huge block count is refused instead of stopping a debug build.
 
