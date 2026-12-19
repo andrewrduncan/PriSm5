@@ -21316,7 +21316,10 @@ impl Exec {
                 };
                 let last = super::cp::last_write_info(r.0).map(|w| format!(" [last CP write there: {w}]")).unwrap_or_default();
                 let fwd = format!(" [{}]", super::forward::describe(r.0, r.1));
-                Some((r, format!("{who}{cp}{last}{fwd}")))
+                // (The words as the CPU finds them before the wait: beside the "= [...]" of
+                // `explain_wait`, after it, whether the work waited for changed them.)
+                let before: Vec<String> = (0..(r.1 / 4).min(4)).map(|k| r.0 + 4 * k).filter(|&a| super::cp::guest_readable(a, 4)).map(|a| format!("{:08x}", unsafe { std::ptr::read_volatile(a as *const u32) })).collect();
+                Some((r, format!("{who}{cp}{last}{fwd} [before the wait: {}]", before.join(" "))))
             })
         } else {
             None
