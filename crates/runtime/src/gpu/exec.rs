@@ -4983,8 +4983,58 @@ fn keyed_view(spec: &rdna::translate::Spec, b: &rdna::translate::Binding, t: &su
     }
 }
 
-/// What differs between a spec made ahead and the one of execution
-/// (`DS_COMPILE_TRACE`).
+/// Whether a draw's failure is an image without memory: refused (`hal::create_image`, `slab::own`)
+/// or the driver's own failure.
+fn no_memory(msg: &str) -> bool {
+    msg.contains("video memory ran out") || msg.contains("vkAllocateMemory(")
+}
+
+/// Which of the failures for want of memory are logged (`Exec::report`): the first
+/// `NO_MEMORY_FIRST`, then one every `NO_MEMORY_MS` with the count of those between.
+struct NoMemory {
+    seen: u64,
+    passed: u64,
+    at: u64,
+}
+
+const NO_MEMORY_FIRST: u64 = 20;
+const NO_MEMORY_MS: u64 = 10_000;
+static NO_MEMORY: Mutex<NoMemory> = Mutex::new(NoMemory { seen: 0, passed: 0, at: 0 });
+static NO_MEMORY_T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+impl NoMemory {
+    /// One more at `ms`: Some(0) logged by itself, Some(n) logged for the `n` since the last line,
+    /// None not logged.
+    fn next(&mut self, ms: u64) -> Option<u64> {
+        self.seen += 1;
+        if self.seen <= NO_MEMORY_FIRST {
+            self.at = ms;
+            return Some(0);
+        }
+        self.passed += 1;
+        if ms < self.at + NO_MEMORY_MS {
+            return None;
+        }
+        self.at = ms;
+        Some(std::mem::take(&mut self.passed))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn failures_for_want_of_memory_are_logged_seldom() {
+    let mut s = NoMemory { seen: 0, passed: 0, at: 0 };
+    assert!((0..NO_MEMORY_FIRST).all(|k| s.next(k) == Some(0)));
+    let last = NO_MEMORY_FIRST - 1;
+    assert!((0..500).all(|k| s.next(last + k) == None));
+    assert_eq!(s.next(last + NO_MEMORY_MS), Some(501));
+    assert_eq!(s.next(last + NO_MEMORY_MS + 1), None);
+    assert_eq!(s.next(last + 3 * NO_MEMORY_MS), Some(2));
+    assert!(no_memory("image table entry 0x4000: image 512x512x1 BC7: video memory ran out moments ago (refused with no driver call)"));
+    assert!(no_memory("vkAllocateMemory(45056): A device memory allocation has failed (refused: ...)"));
+    assert!(!no_memory("image resource 3 has type 4"));
+}
+
 /// Whether binding `kind` of resource `i` takes the T#'s view: always,
 /// except for an `ImageDim::D3OrD2` resource, whose 3D variable (`Image`)
 /// takes a 3D texture and whose 2D one (`ImageAlt`) any other (the shader
@@ -4996,6 +5046,8 @@ fn d3or2d_bound(spec: &rdna::translate::Spec, kind: BindingKind, i: usize, t: &s
     matches!(kind, BindingKind::Image(_)) == (t.ty == 10)
 }
 
+/// What differs between a spec made ahead and the one of execution
+/// (`DS_COMPILE_TRACE`).
 pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) -> String {
     let mut d: Vec<String> = Vec::new();
     macro_rules! fields {
@@ -16983,6 +17035,16 @@ impl Exec {
     }
 
     fn report(&mut self, msg: String) {
+        // (Each names its image: GTA VI out of video memory for 28 minutes, 2026-12-19, logged
+        // 863,418 of these, 300 MB, and every queue kept each text.)
+        if no_memory(&msg) {
+            match NO_MEMORY.lock().next(NO_MEMORY_T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64) {
+                Some(0) => crate::warn!("gpu[{}]: {msg}", self.name),
+                Some(n) => crate::warn!("gpu[{}]: {n} more times no memory for an image, the last: {msg}", self.name),
+                None => {}
+            }
+            return;
+        }
         let n = self.reported.entry(msg.clone()).or_insert(0);
         *n += 1;
         if *n == 1 {
