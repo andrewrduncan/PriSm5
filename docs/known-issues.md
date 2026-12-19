@@ -12,7 +12,7 @@ These are known issues of Demon's Souls, the first title, and of the platforms. 
 - The sky in the opening cutscene is a little darker than on PS5. Some light shafts look softer too.
 - HDR has not been seen on an HDR screen yet.
 - On Linux, AMD graphics are what PriSm5 is tested on (Radeon RX 9070 XT and 8060S). On Windows, AMD cards have not been tested. Intel graphics have not been tested on either.
-- On graphics cards with 12 GB or less the game can run short of graphics memory in busy places. It then keeps some textures in system memory, and the frame rate there can drop. On Linux the current version can also break the picture (seen with 8 GB, simulated) or stop after a while (on a 12 GB card); a fix is being tested.
+- On graphics cards with 12 GB or less the game can run short of graphics memory in busy places. It then keeps some textures in system memory, and the frame rate there can drop. On Linux the current version can also break the picture (seen in a simulation of an 8 GB card in a PC with 16 GB of memory) or stop after a while (on a 12 GB card); a fix is being tested.
 - On cards with 6 GB or less, large textures are drawn at half resolution so they fit. On cards with 4 or 5 GB the game also keeps its large images in system memory from the start. It runs, but slowly. Cards with less than 4 GB have not been tested.
 - PCs with 16 GB of memory have not been tested on a real PC. A simulation of one played the tested levels. 32 GB is recommended.
 - Online features (messages, bloodstains, co-op and invasions) are not available. The game plays offline.
