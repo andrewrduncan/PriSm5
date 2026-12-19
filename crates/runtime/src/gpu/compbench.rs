@@ -1469,6 +1469,8 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
         if let Ok(insts) = rdna::decode_program(code) {
             let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false, false);
             let learned = spec.resources.clone();
+            // (Their single formats noted first, as the title's load does.)
+            super::shaders::seed_formats(*h, &specs.iter().map(|s| s.resources.as_slice()).collect::<Vec<_>>());
             super::shaders::key_learned(*h, &insts, &plan, &mut spec.resources);
             if std::env::var("DS_CB_FORMATS").ok().as_deref() == Some("1") {
                 for (r, l) in spec.resources.iter_mut().zip(learned.iter()) {

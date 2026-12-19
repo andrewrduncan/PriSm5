@@ -828,8 +828,66 @@ pub fn fma_contract() -> bool {
     *ON.get_or_init(|| std::env::var("DS_FMA_CONTRACT").ok().as_deref() == Some("1"))
 }
 
+/// Translation variable (`DS_NATIVE_WAVES=1`; off by default): a workgroup of one wave runs on the
+/// device's own EXEC, without lockstep, where its subgroup is the wave ([`Spec::wave_sg64`]), for
+/// waves of 32 lanes as well as 64 and for programs that use LDS ([`wave_subgroup_plan`]). In
+/// lockstep every lane runs every block and each vector write selects between the new value and
+/// the old one by the lane's EXEC bit: GTA VI's dearest compute programs came out at 2.5 to 4
+/// times the console's instructions, most of them these selects, and half of its lockstep programs
+/// were there only for their register spills to LDS (`ds_write_addtid_b32`, each lane its own).
+/// Part of every spec's hash.
+pub fn native_waves() -> bool {
+    #[cfg(test)]
+    if let Some(v) = NATIVE_WAVES_HERE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_WAVES").ok().as_deref() == Some("1"))
+}
+
+/// Translation variable (`DS_UNDEF_REGS=1`; off by default): a compute program's VGPRs start
+/// without a value instead of zero. On the console they hold whatever ran before, so a program
+/// cannot mean anything by one it has not written; zeros made each a value the driver carries
+/// through every loop and select until the first real write. Part of every spec's hash.
+pub fn undef_regs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_UNDEF_REGS").ok().as_deref() == Some("1"))
+}
+
+/// Translation variable (`DS_NATIVE_MASKS=1`; off by default): where a wave is one subgroup and
+/// keeps whole lane masks ([`T::sg_waves`]), every compare's mask is the subgroup's ballot, and a
+/// lane's bit of a mask is read by an inverse ballot: both are what the card does with masks by
+/// itself, where a shift, an AND and a compare a lane stood for each read. Part of every spec's
+/// hash.
+pub fn native_masks() -> bool {
+    #[cfg(test)]
+    if let Some(v) = NATIVE_WAVES_HERE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_MASKS").ok().as_deref() == Some("1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `native_waves` for one test's thread (tests run in parallel).
+    pub(crate) static NATIVE_WAVES_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 impl std::hash::Hash for Spec {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if native_waves() {
+            0x0a71_4e3a_u32.hash(state);
+        }
+        if !watchdog_sgprs() {
+            0x3a7c_4d06_u32.hash(state);
+        }
+        if undef_regs() {
+            0x0de5_e695_u32.hash(state);
+        }
+        if native_masks() {
+            0x0a71_3a5c_u32.hash(state);
+        }
         if fma_contract() {
             0xf3a0_c0de_u32.hash(state);
         }
@@ -1306,6 +1364,16 @@ pub fn watchdog_vgprs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_WATCHDOG_VGPRS").ok().as_deref() == Some("1"))
 }
+/// Translation variable (`DS_WATCHDOG_SGPRS=0`; kept by default): the loop watchdog's record
+/// without the stopped invocation's SGPRs. They are stored at the end of the program, so each of
+/// the 108 is alive from its last write through every branch and loop after it: registers the
+/// program is done with fill the card's, and where lanes branch on their own each takes a VGPR and
+/// moves around the branches. Part of every spec's hash.
+pub fn watchdog_sgprs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_WATCHDOG_SGPRS").ok().as_deref() != Some("0"))
+}
+
 /// The first of the watchdog record's SGPR dwords.
 pub const WATCHDOG_SGPRS_AT: u32 = 4;
 /// SGPRs the watchdog record keeps (s0-s105, VCC included: a list walk's
@@ -1762,6 +1830,12 @@ pub(crate) struct T<'a> {
     /// The module asks for subgroups that hold its whole wave ([`wants_wave_subgroups`],
     /// [`WavePlan`]).
     pub wave_sg: bool,
+    /// A single wave that is one subgroup and runs on the device's EXEC ([`native_waves`]): its
+    /// lanes are ordered by subgroup barriers, which divergent code may hold.
+    pub native_wave: bool,
+    /// With `native_wave`: the workgroup is several waves, so the program's s_barrier is the
+    /// workgroup's.
+    pub native_group: bool,
     /// [`WavePlan`]: its reductions by the pc of their inputs and results, and the divergent
     /// first-lane reads done as the subgroup's first invocation.
     pub(crate) wave_red: HashMap<u32, WaveRed>,
@@ -2007,6 +2081,14 @@ impl<'a> T<'a> {
     /// the bit of the lane's index.
     pub fn mask_bit(&mut self, lo: Word, hi: Word) -> R<Word> {
         let u = self.t.u32;
+        if self.sg_waves && self.own_bit.is_some() && native_masks() {
+            // (Whole masks in every invocation, as an inverse ballot requires: `lane_mask`.)
+            self.b.capability(Capability::GroupNonUniformBallot);
+            let sg = self.u(spirv::Scope::Subgroup as u32);
+            let z = self.u(0);
+            let m = e(self.b.composite_construct(self.t.v4u, None, [lo, hi, z, z]))?;
+            return e(self.b.group_non_uniform_inverse_ballot(self.t.bool_, None, sg, m));
+        }
         let w = match self.own_bit {
             Some((in_hi, sh)) => {
                 let w = e(self.b.select(u, None, in_hi, hi, lo))?;
@@ -2033,7 +2115,7 @@ impl<'a> T<'a> {
         let act = self.active()?;
         let c = e(self.b.logical_and(self.t.bool_, None, c, act))?;
         match self.own_bit {
-            Some(_) if self.complete.contains(&pc) => {
+            Some(_) if self.complete.contains(&pc) || self.sg_waves && native_masks() => {
                 if self.sg_waves {
                     self.subgroup_ballot(c)
                 } else {
@@ -2902,7 +2984,7 @@ impl<'a> T<'a> {
         }
         // (Votes, ballots and lane reads diagnosed so decide within the subgroup instead, as
         // their callers do: with a subgroup barrier their workgroup slots would race.)
-        let scope = if barrier_diag(why) && matches!(why, Why::Lds | Why::Init | Why::SBarrier) { spirv::Scope::Subgroup } else { spirv::Scope::Workgroup };
+        let scope = if self.native_wave && !self.native_group && why == Why::SBarrier || barrier_diag(why) && matches!(why, Why::Lds | Why::Init | Why::SBarrier) { spirv::Scope::Subgroup } else { spirv::Scope::Workgroup };
         let sc = self.u(scope as u32);
         ok(self.b.control_barrier(sc, sc, sem))
     }
@@ -2952,7 +3034,7 @@ impl<'a> T<'a> {
         if self.spec.stage != Stage::Compute {
             return Ok(());
         }
-        if self.sg_waves {
+        if self.sg_waves || self.native_wave {
             // Each wave one subgroup, its branches its own: the order its lanes keep is the
             // subgroup's. Between waves only the program's s_barrier orders, as on the hardware.
             if if write { self.lds_state != 0 } else { self.lds_state & 2 != 0 } {
@@ -2998,7 +3080,7 @@ impl<'a> T<'a> {
     /// no barrier: there the halves stay unordered.
     pub fn in_lane_order(&mut self, pc: u32, returns: bool, act: Word, f: &mut dyn FnMut(&mut T) -> R<()>) -> R<()> {
         let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
-        let halves = returns && self.spec.stage == Stage::Compute && self.spec.wave64 && !self.sg_waves && threads > 32;
+        let halves = returns && self.spec.stage == Stage::Compute && self.spec.wave64 && !self.sg_waves && !self.native_wave && threads > 32;
         if !halves || !self.uniformity.is_uniform(pc) {
             return self.guarded(act, f);
         }
@@ -4259,7 +4341,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let sg = ranked.unwrap_or(sg);
     let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
     // A single wave in subgroups of 64 whose cross-lane operations they cover: no lockstep.
-    let wave_plan = if lockstep && one_wave && spec.wave_sg64 && !spec.partial { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
+    let wave_plan = if lockstep && (one_wave || native_waves()) && spec.wave_sg64 && !spec.partial { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
     let lockstep = lockstep && wave_plan.is_none();
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
@@ -4417,7 +4499,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         in_locs: 0,
         wave_masks,
         sg_waves,
-        wave_sg: wants_wave_subgroups(code, spec) || wave_plan.is_some() || (real_waves && spec.wave64),
+        wave_sg: wants_wave_subgroups(code, spec) || (wave_plan.is_some() || real_waves) && spec.wave64,
+        native_wave: wave_plan.is_some() && native_waves(),
+        native_group: !one_wave,
         wave_red: HashMap::default(),
         wave_firsts: wave_plan.as_ref().map(|p| p.firsts.clone()).unwrap_or_default(),
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
@@ -4482,7 +4566,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
             let scc = crate::uniform::writes_scc(&code[sec.result]);
             tr.wave_red.insert(code[sec.result].pc, WaveRed::Result { dst: sec.dst, var, scc: scc && matches!(code[sec.result].base_name(), Some("s_or_b32" | "s_and_b32" | "s_xor_b32")) });
         }
-        tr.warn(format!("a single wave in subgroups of 64, not in lockstep: {} whole-wave reduction(s), {} first-lane read(s)", p.sections.len(), p.firsts.len()));
+        tr.warn(format!("a single wave in subgroups of {}, not in lockstep: {} whole-wave reduction(s), {} first-lane read(s)", if spec.wave64 { 64 } else { 32 }, p.sections.len(), p.firsts.len()));
     }
     if let Some(why) = sg_why {
         tr.warn(format!("wave-aggregated appends left as they were ({why})"));
@@ -4745,7 +4829,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     } else {
         let z = tr.u(0);
         tr.sregs = (0..128).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
-        tr.vregs = (0..256).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
+        let unset = (!(undef_regs() && spec.stage == Stage::Compute)).then_some(z);
+        tr.vregs = (0..256).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, unset)).collect();
         tr.m0_sets = sets.unwrap_or_default();
         tr.rel_reads = reads.unwrap_or_default();
     }
@@ -5313,7 +5398,11 @@ pub fn lockstep_census(spec: &Spec, code: &[Inst]) -> String {
         kinds.join(" "),
         secs.len(),
         left.join(" ")
-    ) + &crate::wavered::refusals(code, spec.wave64).iter().map(|(w, at, why)| format!(" refused@{w:#x}:{at:#x}:{}", why.replace(' ', "_"))).collect::<String>()
+    ) + &{
+        let starts = block_starts(code);
+        let structured = !has_pc_ops(code) && (starts.len() == 1 || matches!(loop_ranges(code, &starts), Some(loops) if !spec.force_dispatcher && (loops.is_empty() || !spec.dispatcher_for_loops)));
+        format!(" plan=[{}]", wave_subgroup_plan(spec, code, structured, &Default::default()).err().unwrap_or("native"))
+    } + &crate::wavered::refusals(code, spec.wave64).iter().map(|(w, at, why)| format!(" refused@{w:#x}:{at:#x}:{}", why.replace(' ', "_"))).collect::<String>()
 }
 
 /// What subgroups of 64 lanes ([`Spec::wave_sg64`]) cover of a single wave's divergent
@@ -5342,6 +5431,9 @@ pub(crate) fn sg64_cover(spec: &Spec, code: &[Inst], ops: &[u32]) -> Sg64Cover {
     let wide = whole_wave_pcs(code);
     let mut left: std::collections::BTreeMap<&'static str, usize> = Default::default();
     let mut firsts = crate::HashSet::default();
+    // (On the device's EXEC, `native_waves`: a lane read at the first lane of a mask, a waterfall
+    // loop's, is the first invocation present holding the mask's bit, `T::first_masked_read`.)
+    let masked_firsts = if native_waves() { first_lane_reads(code) } else { HashMap::default() };
     for i in code.iter().filter(|i| ops.contains(&i.pc) && !in_sec.contains(&i.pc)) {
         let present_exact = !wide.contains(&i.pc)
             && match (i.base_name(), &i.ext) {
@@ -5351,6 +5443,7 @@ pub(crate) fn sg64_cover(spec: &Spec, code: &[Inst], ops: &[u32]) -> Sg64Cover {
                     firsts.insert(i.pc);
                     true
                 }
+                (Some("v_readlane_b32"), _) => masked_firsts.contains_key(&i.pc),
                 _ => false,
             };
         if !present_exact {
@@ -5404,24 +5497,53 @@ pub(crate) struct WavePlan {
 /// The plan for a single wave whose lockstep comes only from divergent cross-lane operations
 /// ([`lockstep_mode`]), when subgroups of 64 cover each of them ([`sg64_cover`]); or why not.
 pub(crate) fn wave_subgroup_plan(spec: &Spec, code: &[Inst], structured: bool, ballots: &crate::HashSet<u32>) -> Result<WavePlan, &'static str> {
-    if !spec.wave_sg64 || spec.stage != Stage::Compute || !spec.wave64 {
+    let native = native_waves();
+    if !spec.wave_sg64 || spec.stage != Stage::Compute || !spec.wave64 && !native {
         return Err("no subgroups of 64");
+    }
+    if spec.ngg_mesh {
+        return Err("a mesh stage");
     }
     if !structured {
         return Err("a dispatcher translation");
     }
     let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
-    if threads > 64 {
-        return Err("several waves");
+    let wave: u32 = if spec.wave64 { 64 } else { 32 };
+    if threads > wave {
+        // (Each wave one subgroup: its lanes' order is its own, `T::lds_order`, and only the
+        // program's s_barrier orders waves, where every invocation must come by.)
+        if !native || threads % wave != 0 || spec.cs_rsrc2 & (1 << 10) != 0 {
+            return Err("several waves");
+        }
+        let u = crate::uniform::analyze(code);
+        if code.iter().any(|i| i.base_name() == Some("s_barrier") && !u.is_uniform(i.pc)) {
+            return Err("several waves, a barrier some may pass by");
+        }
     }
-    if code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32"))) {
+    // (The wave's lanes keep their order at LDS through subgroup barriers, `T::lds_order`; appends,
+    // ordered counts and GWS are not such accesses.)
+    let lds = |i: &Inst| i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32"));
+    if code.iter().any(|i| lds(i) && !(native && i.name().is_some_and(plain_lds))) {
         return Err("LDS");
     }
     if crate::wavemask::reads_mask_values_except(code, spec.wave64, ballots) {
         return Err("lane masks read as values");
     }
+    if native {
+        // (Each lane holds its own bit of EXEC, in bit 0: nothing may count it, take its lowest
+        // lane, or make it from a pattern of lanes.)
+        if crate::wavemask::reads_first_exec(code, spec.wave64) {
+            return Err("EXEC read as a value");
+        }
+        if crate::wavemask::lane_arith_exec(code) {
+            return Err("EXEC computed with");
+        }
+        if crate::wavemask::lane_patterns(code, spec.wave64) {
+            return Err("a pattern of lanes");
+        }
+    }
     let ops = divergent_lane_ops(code);
-    if ops.is_empty() {
+    if ops.is_empty() && !native {
         return Err("no divergent cross-lane operations");
     }
     let cover = sg64_cover(spec, code, &ops);
@@ -5443,7 +5565,7 @@ pub(crate) enum WaveRed {
 /// Pcs of instructions that may run with EXEC widened past the lanes that reached them: from an
 /// EXEC write that may turn lanes on (any but the narrowing saveexec forms and v_cmpx) to the
 /// end of its block, unless a move restores EXEC first.
-fn whole_wave_pcs(code: &[Inst]) -> crate::HashSet<u32> {
+pub fn whole_wave_pcs(code: &[Inst]) -> crate::HashSet<u32> {
     let starts = block_starts(code);
     let mut out = crate::HashSet::default();
     let mut wide = false;
@@ -5457,9 +5579,15 @@ fn whole_wave_pcs(code: &[Inst]) -> crate::HashSet<u32> {
         let n = i.base_name().unwrap_or("");
         let writes_exec = matches!(i.enc, Enc::Sop1 | Enc::Sop2) && i.sdst() == crate::OP_EXEC_LO;
         if writes_exec || n.contains("saveexec") {
-            let narrows = matches!(n, "s_and_saveexec_b64" | "s_and_saveexec_b32" | "s_andn2_b64" | "s_and_b64" | "s_andn2_saveexec_b64" | "s_andn1_saveexec_b64");
-            // (A move back from an SGPR: the saved EXEC, as the sections restore it.)
-            let restores = matches!(n, "s_mov_b64" | "s_mov_b32") && i.ssrc0() < 106;
+            // (Both widths: a wave32's else, `s_andn2_b32 exec_lo, s_saved, exec_lo`, is one.)
+            let narrows = matches!(
+                n,
+                "s_and_saveexec_b64" | "s_and_saveexec_b32" | "s_andn2_b64" | "s_andn2_b32" | "s_and_b64" | "s_and_b32" | "s_andn2_saveexec_b64" | "s_andn2_saveexec_b32" | "s_andn1_saveexec_b64" | "s_andn1_saveexec_b32"
+            );
+            // (A move back from an SGPR or VCC: the saved EXEC, as the sections restore it and as
+            // wave-aggregated appends do after their election, `s_mov_b32 exec_lo, vcc_lo`; a
+            // wave32 keeps it in `vcc_hi` as in any other register.)
+            let restores = matches!(n, "s_mov_b64" | "s_mov_b32") && i.ssrc0() <= crate::OP_VCC_LO + 1;
             if restores {
                 wide = false;
             } else if !narrows {
@@ -5974,6 +6102,52 @@ fn lane_local(ins: &Inst) -> bool {
         || name.contains("_ci_"))
 }
 
+/// Whether `ins` can run inside a long lane guard ([`long_run`]): a lane-local instruction, or a
+/// buffer or image access at the lane's own address.
+fn guard_local(ins: &Inst) -> bool {
+    lane_local(ins) || matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf | Enc::Mimg)
+}
+
+/// Subgroup waves with whole masks ([`native_masks`]): the run from `code[k]` one lane guard can
+/// hold, as indices, and the scalar instructions within it that may run before it (`early`: every
+/// lane runs them, so they cannot be in the guard); the index after both. Scalar code is spread
+/// between the vector code it has nothing to do with, and cut the guards into pieces of a few
+/// instructions, each vector write outside one a select. A scalar instruction moves up past
+/// vector instructions, which write no SGPR here, when none of them reads what it writes; a load
+/// not past a store.
+fn long_run(code: &[Inst], k: usize, end: u32, run: &mut Vec<usize>, early: &mut Vec<usize>) -> usize {
+    let mut j = k;
+    let mut after = k;
+    let mut held: Vec<usize> = Vec::new();
+    let mut stores = false;
+    while j < code.len() && code[j].pc < end && !code[j].is_endpgm() && code[j].branch_target().is_none() {
+        let i = &code[j];
+        let n = i.base_name().unwrap_or("");
+        if guard_local(i) {
+            stores |= n.contains("store") || n.contains("atomic");
+            early.append(&mut held);
+            run.push(j);
+            after = j + 1;
+        } else if i.enc == Enc::Sopp && matches!(n, "s_waitcnt" | "s_nop" | "s_inst_prefetch" | "s_clause") {
+            // (No order of their own here.)
+        } else if matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Smem) {
+            let pure = match i.enc {
+                Enc::Smem => (n.starts_with("s_load") || n.starts_with("s_buffer_load")) && !stores,
+                _ => !["setreg", "getreg", "call", "pc_b64", "waitcnt", "movrel", "saveexec", "wrexec", "quadmask", "wqm", "rfe"].iter().any(|p| n.contains(p)) && !n.is_empty(),
+            };
+            let d = (0..128).filter(|&r| may_write_sgpr(i, r));
+            if !pure || d.into_iter().any(|r| r >= crate::OP_EXEC_LO || run.iter().any(|&m| crate::wavered::reads_sgpr(&code[m], r))) {
+                break;
+            }
+            held.push(j);
+        } else {
+            break;
+        }
+        j += 1;
+    }
+    after
+}
+
 /// Shortest run of lane-local instructions given a lane guard of its own
 /// (the guard's branch and labels cost about one select's words).
 const LANE_GUARD_MIN: usize = 3;
@@ -6239,18 +6413,29 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
         }
         let first = *first.get_or_insert(k);
         tr.cur_pc = ins.pc;
-        if tr.spec.lane_guards && lane_local(ins) {
+        let long = tr.sg_waves && native_masks();
+        if tr.spec.lane_guards && (lane_local(ins) || long && guard_local(ins)) {
             let mut j = k;
-            while j < code.len() && code[j].pc < end && lane_local(&code[j]) && !code[j].is_endpgm() && code[j].branch_target().is_none() {
-                j += 1;
+            let (mut run, mut early) = (Vec::new(), Vec::new());
+            if long {
+                j = long_run(code, k, end, &mut run, &mut early);
+            } else {
+                while j < code.len() && code[j].pc < end && lane_local(&code[j]) && !code[j].is_endpgm() && code[j].branch_target().is_none() {
+                    run.push(j);
+                    j += 1;
+                }
             }
-            if j - k >= LANE_GUARD_MIN {
+            if run.len() >= LANE_GUARD_MIN {
+                for &i in &early {
+                    tr.cur_pc = code[i].pc;
+                    translate_inst(tr, &code[i])?;
+                }
+                tr.cur_pc = ins.pc;
                 let act = tr.active()?;
-                let run = &code[k..j];
                 let mut body = |tr: &mut T| {
                     tr.reset_vcache();
                     tr.lane_guard = true;
-                    let r = run.iter().try_for_each(|i| translate_inst(tr, i));
+                    let r = run.iter().try_for_each(|&i| translate_inst(tr, &code[i]));
                     tr.lane_guard = false;
                     tr.reset_vcache();
                     r
@@ -6753,7 +6938,7 @@ fn emit_watchdog_record(tr: &mut T) -> R<()> {
     // them: lanes that are done stop too, with their wave.
     let regs = |tr: &mut T| -> R<()> {
         let (z, n) = (tr.u(0), if watchdog_vgprs() { WATCHDOG_VGPRS } else { 0 });
-        for k in 0..WATCHDOG_SGPRS + n {
+        for k in if watchdog_sgprs() { 0 } else { WATCHDOG_SGPRS }..WATCHDOG_SGPRS + n {
             let (v, at) = match k.checked_sub(WATCHDOG_SGPRS) {
                 None => (tr.sreg(k)?, WATCHDOG_SGPRS_AT + k),
                 Some(j) => (tr.vreg(j)?, WATCHDOG_VGPRS_AT + j),

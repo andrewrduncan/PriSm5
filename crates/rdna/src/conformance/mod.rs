@@ -260,6 +260,18 @@ mod tests {
     /// when installed): what the GPU runs, checked without a GPU.
     #[test]
     fn cases_translate() {
+        translate_all(false);
+    }
+
+    /// The same with single waves on the device's own EXEC (`translate::native_waves`), and the
+    /// case of spills and a waterfall taken so.
+    #[test]
+    fn cases_translate_as_native_waves() {
+        translate_all(true);
+    }
+
+    fn translate_all(native: bool) {
+        crate::translate::NATIVE_WAVES_HERE.with(|c| c.set(Some(native)));
         let mut failures = Vec::new();
         let whole = super::cases().into_iter().map(|c| (c, false));
         for (c, partial) in whole.chain(super::sized_cases().into_iter().map(|(c, _)| (c, true))) {
@@ -278,12 +290,18 @@ mod tests {
                     // of moves, sums and buffer stores, which never look at another lane.)
                     use crate::Enc::{Mubuf, Sopp, Vop1, Vop2};
                     let apart = code.iter().all(|i| matches!(i.enc, Mubuf | Sopp | Vop1 | Vop2));
-                    if c.waves > 1 && !out.sg_waves && !apart {
+                    let native_group = out.warnings.iter().any(|w| w.contains("not in lockstep"));
+                    if c.waves > 1 && !out.sg_waves && !native_group && !apart {
                         failures.push(format!("{}: waves without whole masks: {:?}", c.name, out.warnings));
                     }
                     // (Its LDS in order without workgroup barriers: the wave is one subgroup.)
                     if partial && !out.sg_waves {
                         failures.push(format!("{}: a started-in-part wave not as a subgroup: {:?}", c.name, out.warnings));
+                    }
+                    if native && (c.name.starts_with("spills") || c.name.starts_with("relative")) && !out.warnings.iter().any(|w| w.contains("not in lockstep")) {
+                        let show = |pc: u32| code.iter().find(|i| i.pc == pc).map(|i| format!("{pc:#x} {}", crate::disasm(i))).unwrap_or_default();
+                        let reads: Vec<String> = crate::wavemask::mask_value_reads(&code, c.wave64).into_iter().map(|(w, r)| format!("{} -> {}", show(w), r.map(show).unwrap_or_default())).collect();
+                        failures.push(format!("{}: in lockstep: {} {reads:?}", c.name, crate::translate::lockstep_census(&spec, &code)));
                     }
                     if let Err(e) = crate::translate::tests::spirv_val(&out.spirv) {
                         failures.push(format!("{}: spirv-val: {e}", c.name));
