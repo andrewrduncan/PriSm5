@@ -64,9 +64,14 @@ fn ask(device_id: u32, state: u32) -> Result<OwnedFd, String> {
 /// once a second.
 pub fn follow() {
     let want = super::super::tune::gpu_clock();
-    if !super::super::exec::enabled() || ASKED.swap(want, Ordering::Relaxed) == want {
+    if ASKED.load(Ordering::Relaxed) == want {
         return;
     }
+    // (Only looked for: `exec::enabled` sets the whole GPU up at its first call, and this is called
+    // from the first second on. Made before the title's own first GPU work, the mirror takes in
+    // all the title reads while it starts: Demon's Souls, 2,176 MiB at the first status, not 1,280.)
+    let Some(c) = super::try_ctx() else { return };
+    ASKED.store(want, Ordering::Relaxed);
     let mut held = HELD.lock();
     // (Closing the node frees the context, which puts the state before it back.)
     *held = None;
@@ -74,10 +79,6 @@ pub fn follow() {
         crate::info!("gpu clock: the card's own");
         return;
     }
-    let Some(c) = super::try_ctx() else {
-        ASKED.store(0, Ordering::Relaxed);
-        return;
-    };
     // SAFETY: a physical device of this instance.
     let props = unsafe { c.instance.get_physical_device_properties(c.pdev) };
     match (props.vendor_id == 0x1002).then(|| ask(props.device_id, want as u32)) {
