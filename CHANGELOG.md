@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Ray tracing
+
+- On AMD cards under RADV with the patch in `drivers/radv-bvh`, PS5 ray tests run as the card's
+  own instruction (`VK_MESAX_shader_bvh_intersect_ray`) instead of arithmetic: Galactic Racer
+  +2.5 to +3.9 % on a Radeon 8060S, GTA 6's ray-traced scenes +14 % on an RX 9070 XT (RDNA 4).
+  Without the patched driver nothing changes. `DS_RT_HW=0` or `tune rt_hw 0` turns it off;
+  `prism5 --bvh-check N` compares both ways on random rays. See docs/ray-tracing.md.
+
+### Games and the shared layer
+
+- Queues start in the clear-state context; null texture records read zero on every path.
+- The PS5's `_a` image samples and gathers, and the VOP3 16-bit interpolations, are translated.
+- Draws take the vertex index offset from GE_INDX_OFFSET too.
+- MP3 sound decodes without an initialize job; the command processor submits before a REWIND
+  stall; programs with more than 64 resources and pixel stages by target format share fewer
+  translations wrongly; precompiled translations take less memory.
+
+### PriSm5 OS and packages
+
+- The controller acts only while PriSm5 OS has the focus; `--games` no longer replaces the saved
+  games folder; Settings refuses a saves folder inside the games folder (games could not start).
+- Packages read in order are read ahead fully, for several files at once; a damaged package with
+  a huge block count is refused instead of stopping a debug build.
+
 ## 0.2.0
 
 ### PriSm5 OS
