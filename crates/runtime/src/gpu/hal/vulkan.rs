@@ -862,9 +862,20 @@ fn create_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, 
     // smallest possible size (half a byte a texel, one level) would be refused is not made:
     // while memory was out every draw sampling a texture not made yet tried again.)
     // (With the system-memory fallback such an image is made there, unless the fallback
-    // refused moments ago too: `vk::system_refusing`.)
+    // refused moments ago too: `vk::system_refusing`; or in a slab or kept memory that has room for it, or
+    // in the last of video memory: `slab::has_room`, `vk::fits_in_floor`. These are asked first:
+    // `gate_refuses` counts a refusal.)
     let least = (d.width as u64 * d.height as u64 * d.depth_or_layers.max(1) as u64) / 2;
-    if least >= 64 << 10 && (crate::gpu::vk::system_refusing(least) || crate::gpu::vk::images_lack_system_type()) && crate::gpu::vk::gate_refuses(least) {
+    // (Its first level's bytes, still never more than the driver asks for: small holes let no
+    // image through that cannot fit, each a vkCreateImage for nothing.)
+    let n = if d.format.is_compressed() { 4 } else { 1 };
+    let top = d.width.div_ceil(n) as u64 * d.height.div_ceil(n) as u64 * d.depth_or_layers.max(1) as u64 * d.format.texel_bytes().max(1) as u64;
+    if least >= 64 << 10
+        && (crate::gpu::vk::system_refusing(least) || crate::gpu::vk::images_lack_system_type())
+        && !crate::gpu::vk::fits_in_floor(top)
+        && !crate::gpu::slab::has_room(top)
+        && crate::gpu::vk::gate_refuses(least)
+    {
         return Err(format!("image {}x{}x{} {:?}: video memory ran out moments ago (refused with no driver call)", d.width, d.height, d.depth_or_layers, d.format));
     }
     unsafe {
