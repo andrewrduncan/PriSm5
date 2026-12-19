@@ -3736,7 +3736,7 @@ fn make_room(frame: u64, ms: u64) {
 }
 
 /// Images `stream` dropped lately and when (`residency::AGAIN_MS`), and how many those are.
-static STREAMED: Mutex<Option<HashMap<ImageKey, u64>>> = Mutex::new(None);
+static DROPPED_LATELY: Mutex<Option<HashMap<ImageKey, u64>>> = Mutex::new(None);
 static STREAMED_LEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `key`'s image was made (`create_in`).
@@ -3748,7 +3748,7 @@ fn note_streamed(key: &ImageKey, made: Option<&(hal::Image, hal::ImageMemory, u6
     if STREAMED_LEN.load(Relaxed) == 0 {
         return;
     }
-    if let Some(m) = STREAMED.lock().as_mut() {
+    if let Some(m) = DROPPED_LATELY.lock().as_mut() {
         if m.remove(key).is_some_and(|at| pressure_clock_ms().saturating_sub(at) <= super::residency::AGAIN_MS) {
             super::residency::AGAIN.fetch_add(1, Relaxed);
         }
@@ -3904,7 +3904,7 @@ fn stream() {
             st.going = Some(super::exec::quiet_ticket());
         }
         if walk || !gone.is_empty() {
-            let mut m = STREAMED.lock();
+            let mut m = DROPPED_LATELY.lock();
             let m = m.get_or_insert_with(Default::default);
             if walk {
                 m.retain(|_, at| ms.saturating_sub(*at) <= rs::AGAIN_MS);
