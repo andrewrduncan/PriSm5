@@ -994,7 +994,7 @@ fn join_items_in(addr: u64, lp: &LeanPlan, nodes: &[(Ptr, Node)], te: &TrEntry, 
         if r.kind == ResKind::Buffer {
             let mut v = Vsharp::decode(&w);
             if v.num_records == u32::MAX {
-                v.num_records = super::believed_count(addr, &lp.plan, i, &s.user, &v);
+                v.num_records = super::believed_count(addr, &lp.plan, i, &s.user[..], &v);
             }
             if lp.fmt_mask & (1 << i) != 0 {
                 match first.resources.get(i) {
