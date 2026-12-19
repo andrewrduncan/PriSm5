@@ -164,7 +164,7 @@ fn dispatch(tiles: &[&[u8]], out: &mut [u8], check: bool) -> Result<(), String> 
         d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.pipeline);
         d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, p.layout, 0, &[set], &[]);
         d.cmd_push_constants(cmd, p.layout, vk::ShaderStageFlags::COMPUTE, 0, &(tiles.len() as u32).to_ne_bytes());
-        d.cmd_dispatch(cmd, (tiles.len() as u32).div_ceil(32), 1, 1);
+        d.cmd_dispatch(cmd, tiles.len() as u32, 1, 1);
         let barrier = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_WRITE).dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
             .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];

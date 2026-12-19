@@ -1,39 +1,53 @@
 // glslangValidator -V --target-env vulkan1.2 -o gdeflate.spv gdeflate.comp
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-// Each invocation owns a tile, with a batch of tiles dispatched together.
-// The converter emits fixed Huffman blocks. Unsupported block types return a
-// failure status and the host retries with its full CPU decoder.
+// 32 independent GDeflate substreams per tile/workgroup. Workgroup barriers
+// make the refill and output ordering independent of the native subgroup size.
+// The converter emits a final fixed Huffman block; other types are retried
+// on the CPU.
 layout(local_size_x = 32) in;
 layout(set=0,binding=0,std430) readonly buffer Input { uint input_words[]; };
-layout(set=0,binding=1,std430) buffer Output { uint output_words[]; };
+layout(set=0,binding=1,std430) coherent buffer Output { uint output_words[]; };
 layout(push_constant) uniform Params { uint tiles; };
 const uint BLOCK = 65536;
 const uint STRIDE = 16385;
 const uint LB[29] = uint[](3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,3);
 const uint LE[29] = uint[](0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,16);
-uint64_t bits[32];
-uint counts[32];
-uint cursor, end, base, pos;
-bool failed = false;
 
-void refill(uint lane) {
-    if (counts[lane] < 32) {
-        if (cursor >= end) { failed = true; return; }
-        bits[lane] |= uint64_t(input_words[cursor++]) << counts[lane];
-        counts[lane] += 32;
+uint64_t bits;
+uint count, lane, base, end;
+shared uint cursor, failed, header, eob, tile_pos, copy_mask;
+shared uint refill_slot[32];
+shared uint lengths[32], offsets[32], distances[32];
+
+// Serialize the words needed by the current round in substream order.
+void refill() {
+    refill_slot[lane] = count < 32 ? 1 : 0;
+    barrier();
+    if (lane == 0) {
+        for (uint i = 0; i < 32; i++) {
+            uint need = refill_slot[i];
+            refill_slot[i] = cursor;
+            cursor += need;
+        }
+        if (cursor > end) failed = 1;
     }
+    barrier();
+    if (count < 32 && failed == 0) {
+        bits |= uint64_t(input_words[refill_slot[lane]]) << count;
+        count += 32;
+    }
+    barrier();
 }
-uint take(uint lane, uint n) {
-    if (n > counts[lane]) { failed = true; return 0; }
-    uint v = uint(bits[lane] & ((uint64_t(1) << n) - 1));
-    bits[lane] >>= n;
-    counts[lane] -= n;
-    refill(lane);
+uint take(uint n) {
+    uint v = uint(bits & ((uint64_t(1) << n) - 1));
+    bits >>= n;
+    count -= n;
+    refill();
     return v;
 }
-uint literal(uint lane, out uint n) {
-    uint rev = bitfieldReverse(uint(bits[lane]));
+uint literal(out uint n) {
+    uint rev = bitfieldReverse(uint(bits));
     uint prefix = rev >> 25;
     if (prefix < 24) { n = 7; return 256 + prefix; }
     prefix = rev >> 24;
@@ -43,81 +57,110 @@ uint literal(uint lane, out uint n) {
     n = 9;
     return prefix - 400 + 144;
 }
-void put(uint value) {
-    uint at = base + 1 + pos / 4;
-    uint shift = (pos % 4) * 8;
-    if (shift == 0) output_words[at] = value;
-    else output_words[at] |= value << shift;
-    pos++;
+void put(uint pos, uint value) {
+    atomicOr(output_words[base + 1 + pos / 4], value << ((pos % 4) * 8));
 }
-uint get_byte(uint at) {
-    return (output_words[base + 1 + at / 4] >> ((at % 4) * 8)) & 255;
+uint get_byte(uint pos) {
+    return (output_words[base + 1 + pos / 4] >> ((pos % 4) * 8)) & 255;
 }
 void main() {
-    uint tile = gl_GlobalInvocationID.x;
+    uint tile = gl_WorkGroupID.x;
     if (tile >= tiles) return;
+    lane = gl_LocalInvocationID.x;
     base = tile * STRIDE;
-    output_words[base] = 0;
-    cursor = input_words[tile * 2];
-    end = cursor + input_words[tile * 2 + 1];
-    if (end < cursor || end > input_words.length() || end - cursor < 32) return;
-    for (uint lane = 0; lane < 32; lane++) {
-        bits[lane] = 0;
-        counts[lane] = 0;
-        refill(lane);
+    uint start = input_words[tile * 2];
+    end = start + input_words[tile * 2 + 1];
+    if (end < start || end > input_words.length() || end - start < 32) return;
+    if (lane == 0) {
+        cursor = start + 32;
+        failed = 0;
+        tile_pos = 0;
+        output_words[base] = 0;
     }
-    // One final fixed-Huffman block, the format produced by our encoder.
-    if (take(0, 3) != 3 || failed) return;
-    uint symbols[32], lengths[32], distances[32];
-    for (uint lane = 0; lane < 32; lane++) lengths[lane] = 0;
-    pos = 0;
+    bits = uint64_t(input_words[start + lane]);
+    count = 32;
+    barrier();
+    uint h = take(lane == 0 ? 3 : 0);
+    if (lane == 0) header = h;
+    barrier();
+    if (header != 3 || failed != 0) return;
+
+    uint length = 0, symbol = 0;
     bool ended = false;
-    // A valid tile cannot contain more than BLOCK output symbols plus EOB.
+    // A valid tile cannot have more than BLOCK output symbols plus EOB.
     for (uint round = 0; round < BLOCK + 2; round++) {
-        uint nextSymbols[32], nextLengths[32];
-        bool anyNext = false;
-        for (uint lane = 0; lane < 32; lane++) {
-            nextLengths[lane] = 0;
-            if (lengths[lane] != 0 && symbols[lane] > 256) {
-                uint code = bitfieldReverse(uint(bits[lane])) >> 27;
-                uint extra = code < 4 ? 0 : code / 2 - 1;
-                uint dbase = code < 4 ? code + 1 : ((2 + code % 2) << extra) + 1;
-                distances[lane] = dbase + (take(lane, 5 + extra) >> 5);
-            } else if (!ended) {
-                uint n;
-                uint sym = literal(lane, n);
-                if (sym > 285) return;
-                if (sym == 256) {
-                    take(lane, n);
-                    ended = true;
-                } else {
-                    uint extra = sym < 256 ? 0 : LE[sym - 257];
-                    uint x = take(lane, n + extra) >> n;
-                    nextSymbols[lane] = sym;
-                    nextLengths[lane] = sym < 256 ? 1 : LB[sym - 257] + x;
-                    anyNext = true;
+        if (lane == 0) eob = 32;
+        barrier();
+        bool copy = length != 0 && symbol > 256;
+        uint n = 0, sym = 0, extra = 0, dbase = 0;
+        if (copy) {
+            uint code = bitfieldReverse(uint(bits)) >> 27;
+            extra = code < 4 ? 0 : code / 2 - 1;
+            dbase = code < 4 ? code + 1 : ((2 + code % 2) << extra) + 1;
+            n = 5;
+        } else if (!ended) {
+            sym = literal(n);
+            if (sym == 256) atomicMin(eob, lane);
+        }
+        barrier();
+        bool active_symbol = !copy && !ended && lane <= eob;
+        if (active_symbol && sym > 285) atomicOr(failed, 1);
+        if (active_symbol && sym > 256 && sym <= 285) extra = LE[sym - 257];
+        uint x = take((copy || active_symbol) ? n + extra : 0) >> n;
+        if (failed != 0) return;
+        uint next_length = 0;
+        if (active_symbol && sym != 256) next_length = sym < 256 ? 1 : LB[sym - 257] + x;
+        ended = ended || eob != 32;
+
+        // Emit the previous round in lane order. Literal destinations and all
+        // match extents are disjoint; each match may read from earlier matches.
+        lengths[lane] = length;
+        distances[lane] = copy ? dbase + x : 0;
+        barrier();
+        if (lane == 0) {
+            copy_mask = 0;
+            for (uint i = 0; i < 32; i++) {
+                offsets[i] = tile_pos;
+                if (lengths[i] > BLOCK - tile_pos) { failed = 1; break; }
+                if (distances[i] != 0) {
+                    if (distances[i] > tile_pos) { failed = 1; break; }
+                    copy_mask |= 1u << i;
                 }
+                tile_pos += lengths[i];
             }
         }
-        if (failed) return;
-        for (uint lane = 0; lane < 32; lane++) {
-            uint len = lengths[lane];
-            if (len == 0) continue;
-            if (len > BLOCK - pos) return;
-            if (symbols[lane] < 256) put(symbols[lane]);
-            else {
-                uint d = distances[lane];
-                if (d == 0 || d > pos) return;
-                for (uint i = 0; i < len; i++) put(get_byte(pos - d));
+        barrier();
+        if (failed != 0) return;
+        if (length != 0 && !copy) put(offsets[lane], symbol);
+        memoryBarrierBuffer();
+        barrier();
+        uint mask = copy_mask;
+        while (mask != 0) {
+            uint i = uint(findLSB(mask));
+            uint offset = offsets[i], dist = distances[i], len = lengths[i];
+            // Repeated copies can be read from the original distance-byte
+            // pattern, allowing all lanes to fill a match simultaneously.
+            for (uint j = lane; j < len; j += 32) {
+                put(offset + j, get_byte(offset - dist + j % dist));
             }
+            memoryBarrierBuffer();
+            barrier();
+            mask &= mask - 1;
         }
-        if (ended && !anyNext) {
-            if (pos == BLOCK) output_words[base] = 1;
+        length = next_length;
+        symbol = sym;
+        // All lanes must participate in the final pending-distance round.
+        lengths[lane] = length;
+        barrier();
+        if (lane == 0) {
+            uint pending = 0;
+            for (uint i = 0; i < 32; i++) pending |= lengths[i];
+            header = pending;
+        }
+        barrier();
+        if (ended && header == 0) {
+            if (lane == 0 && tile_pos == BLOCK) output_words[base] = 1;
             return;
-        }
-        for (uint lane = 0; lane < 32; lane++) {
-            lengths[lane] = nextLengths[lane];
-            if (lengths[lane] != 0) symbols[lane] = nextSymbols[lane];
         }
     }
 }
