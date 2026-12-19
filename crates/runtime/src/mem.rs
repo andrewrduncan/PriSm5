@@ -1055,7 +1055,7 @@ pub fn mapped_span(a: u64) -> Option<(u64, u64)> {
     st.find(a).filter(|v| v.kind != VmaKind::Reserved && v.prot != 0).map(|v| (v.start, v.end()))
 }
 
-pub static MEM: Mutex<MemState> = Mutex::new(MemState {
+pub static MEM: crate::memlock::Lock<MemState> = crate::memlock::Lock::new(MemState {
     vmas: BTreeMap::new(),
     dmem: BTreeMap::new(),
     flexible_used: 0,
