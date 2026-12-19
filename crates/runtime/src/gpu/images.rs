@@ -4418,10 +4418,14 @@ impl Batched {
     /// while more than `max_bytes` are recorded or in flight.
     fn reap(&mut self, max_bytes: u64) {
         while let Some(&(_, fence, _, _, batch)) = self.inflight.front() {
-            let done = match batch {
-                Some(seq) => super::exec::batch_value() >= seq,
-                None => hal::fence_status(fence).unwrap_or(true),
-            };
+            // (A lost device: nothing more runs, and a batch whose submission failed never signals.
+            // Its buffers are done: review GH-41.)
+            let lost = super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed);
+            let done = lost
+                || match batch {
+                    Some(seq) => super::exec::batch_value() >= seq,
+                    None => hal::fence_status(fence).unwrap_or(true),
+                };
             if !done {
                 let bytes: u64 = self.inflight.iter().map(|x| x.3).sum::<u64>() + self.open.as_ref().map_or(0, |o| o.3);
                 if bytes <= max_bytes {
@@ -4484,9 +4488,6 @@ fn record_batched(staging: Option<(hal::Buffer, hal::Memory)>, bytes: u64, f: &d
     Ok(())
 }
 
-/// Submits the shared upload command buffer to the main queue if one is
-/// open (`tune upload_batch`: ahead of every batch, `exec::submit_batch`,
-/// and of the cache's own submissions), and frees what completed ones held.
 /// Whether texture uploads recorded batched go first in the next main-queue batch's submission
 /// (`uploads_for`) instead of a submission of their own (`DS_UPLOAD_RIDE=0`). On their own, the
 /// card ended its batch, ran the upload and started the next one later: in GTA 6 (v182 hp) that was
@@ -4499,6 +4500,9 @@ fn upload_ride() -> bool {
 /// The open batched uploads as a command buffer to go first in the main queue's submission of batch
 /// `seq` (the one that signals it), as page table updates do (`pagetable::pending_for`); None: none
 /// open, or they were submitted by themselves (`flush_uploads`: switch off, or a compute queue).
+/// (The copy queue's part of a batch never waited for the main queue's uploads, then or now: it
+/// copies into the batch's own buffers. A parallel run's batches are submitted by the same paths,
+/// `exec::submit_specs`: review GH-42.)
 pub fn uploads_for(seq: u64) -> Option<hal::CmdBuffer> {
     if !upload_ride() || hal::timelines().compute.is_some() {
         flush_uploads();
@@ -4525,6 +4529,9 @@ pub fn uploads_for(seq: u64) -> Option<hal::CmdBuffer> {
 /// Command buffers of batched uploads that went first in a batch's submission (`uploads_for`).
 pub static UPLOADS_RODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Submits the shared upload command buffer to the main queue if one is
+/// open (`tune upload_batch`: ahead of every batch, `exec::submit_batch`,
+/// and of the cache's own submissions), and frees what completed ones held.
 pub fn flush_uploads() {
     let _trace = super::timeline::section("submit uploads");
     if BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 {

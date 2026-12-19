@@ -6277,13 +6277,9 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
     } else {
         super::pagetable::pending_for(seq, XQ_SUBMITTED.load(Ordering::Acquire))?
     };
-    // (Texture uploads first, as when they were submitted ahead of the batch.)
-    let uploads = if on_c {
-        super::images::flush_uploads();
-        None
-    } else {
-        super::images::uploads_for(seq)
-    };
+    // (Texture uploads first, as when they were submitted ahead of the batch; with a compute queue,
+    // which `on_c` implies, still by themselves: `images::uploads_for`.)
+    let uploads = super::images::uploads_for(seq);
     note_unstamped(seq, table.is_some());
     SUBMIT_KIND.with(|k| k.set(if xpre.is_some() { 1 } else if wait > 0 { 2 } else { 0 }));
     let tl = hal::timelines();
