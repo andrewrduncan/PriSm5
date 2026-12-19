@@ -6959,6 +6959,14 @@ enum LockedBind {
 /// By `LockedBind`: stages bound under the image cache's lock.
 static LOCKED_BINDS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// `LOCKED_BINDS` emptied with the memo stats (`images::reset_memo_stats`): counted in profiled
+/// runs only, in the same window (Codex C40).
+pub fn reset_locked_binds() {
+    for c in &LOCKED_BINDS {
+        c.store(0, Ordering::Relaxed);
+    }
+}
+
 /// The census of `LOCKED_BINDS`, for the status.
 pub fn locked_binds_line() -> String {
     let v = LOCKED_BINDS.each_ref().map(|c| c.load(Ordering::Relaxed));
@@ -25456,7 +25464,7 @@ impl Exec {
             }
             all && floored
         };
-        if !memo {
+        if !memo && profiling_on() {
             LOCKED_BINDS[cause as usize].fetch_add(1, Ordering::Relaxed);
         }
         self.bind_note = Some((gens, memo));
