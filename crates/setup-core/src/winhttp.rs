@@ -19,7 +19,7 @@ pub struct Answer {
 pub type Sink<'a> = dyn FnMut(&Answer, &[u8]) -> Result<(), String> + 'a;
 
 /// Whether `url` names this computer itself (tests only).
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn local(url: &str) -> bool {
     let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")).unwrap_or("");
     let host = rest.split(['/', '?']).next().unwrap_or("");
