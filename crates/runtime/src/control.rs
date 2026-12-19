@@ -776,10 +776,27 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         } else if !gpu::cp::guest_readable(a, n) {
                             Err(format!("{a:#x}+{n:#x} is not readable memory"))
                         } else if let Some(dir) = crate::run_dir() {
-                            gpu::resident::readback_now(a, n).and_then(|card| {
-                                let own = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) }.to_vec();
-                                let odd: Vec<usize> = card.chunks_exact(4).zip(own.chunks_exact(4)).enumerate().filter(|(_, (c, o))| c != o).map(|(i, _)| i * 4).collect();
-                                info!("control: cardmem {a:#x}+{n:#x} at flip {flip}: {} of {} words differ{}", odd.len(), n / 4, odd.first().map_or(String::new(), |o| format!(", the first at {:#x}", a + *o as u64)));
+                            // (The title may unmap the range meanwhile, GTA VI's streamed memory:
+                            // guest memory is copied by a read that fails instead of faulting, once
+                            // before the card's copy is taken and once after; only words guest
+                            // memory held unchanged between the two are compared.)
+                            let guest = || -> Result<Vec<u8>, String> {
+                                let mut v = vec![0u8; n as usize];
+                                #[cfg(unix)]
+                                let ok = unsafe { crate::platform::sys::read_memory(a, v.as_mut_ptr() as _, v.len()) } == v.len() as isize;
+                                #[cfg(not(unix))]
+                                let ok = gpu::cp::guest_readable(a, n) && {
+                                    unsafe { std::ptr::copy_nonoverlapping(a as *const u8, v.as_mut_ptr(), v.len()) };
+                                    true
+                                };
+                                if ok { Ok(v) } else { Err(format!("{a:#x}+{n:#x} was unmapped meanwhile")) }
+                            };
+                            let before = guest();
+                            before.and_then(|before| Ok((before, gpu::resident::readback_now(a, n)?, guest()?))).and_then(|(before, card, own)| {
+                                let still: Vec<bool> = before.chunks_exact(4).zip(own.chunks_exact(4)).map(|(x, y)| x == y).collect();
+                                let moved = still.iter().filter(|s| !**s).count();
+                                let odd: Vec<usize> = card.chunks_exact(4).zip(own.chunks_exact(4)).enumerate().filter(|(i, (c, o))| still[*i] && c != o).map(|(i, _)| i * 4).collect();
+                                info!("control: cardmem {a:#x}+{n:#x} at flip {flip}: {} of {} words differ{} ({moved} more changed in guest memory meanwhile, not counted)", odd.len(), n / 4, odd.first().map_or(String::new(), |o| format!(", the first at {:#x}", a + *o as u64)));
                                 std::fs::write(dir.join(format!("card-{a:x}.bin")), &card).map_err(|e| e.to_string())?;
                                 std::fs::write(dir.join(format!("mem-{a:x}.bin")), &own).map_err(|e| e.to_string())
                             })

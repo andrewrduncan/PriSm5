@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 234] = [
+    static ALL: [Tunable; 235] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -281,6 +281,7 @@ pub mod tune {
         Tunable { name: "evict_by_time", env: "DS_EVICT_BY_TIME", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "own_narrow", env: "DS_OWN_NARROW", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "cond_narrow", env: "DS_COND_NARROW", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "odd_copies", env: "DS_ODD_COPIES", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -569,6 +570,7 @@ pub mod tune {
     const EVICT_BY_TIME: usize = 231;
     const OWN_NARROW: usize = 232;
     const COND_NARROW: usize = 233;
+    const ODD_COPIES: usize = 234;
 
     /// A command processor's read of memory that only batches it submitted before still write
     /// waits for the latest of them (`Exec::own_writer_alone`); 0: for all of its work, the batch
@@ -583,6 +585,15 @@ pub mod tune {
     #[inline]
     pub fn cond_narrow() -> bool {
         get(COND_NARROW) != 0
+    }
+
+    /// A DMA_DATA copy between dword addresses whose length is no whole number of dwords may be
+    /// done by the GPU in order with its queue's work, as whole ones are (`cp::dma_copy`); 0: by
+    /// the CPU after that work, which the queue then waits for (GTA VI copies 0x1002 bytes so
+    /// once a flip on its graphics queue). Off until measured.
+    #[inline]
+    pub fn odd_copies() -> bool {
+        get(ODD_COPIES) != 0
     }
 
     /// Under video-memory pressure textures go after the short age whether or not system memory
@@ -661,6 +672,7 @@ pub mod tune {
         assert_eq!(ALL[EVICT_BY_TIME].name, "evict_by_time");
         assert_eq!(ALL[OWN_NARROW].name, "own_narrow");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
+        assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
     }
 
     #[cfg(test)]

@@ -2928,12 +2928,14 @@ enum DmaCopy {
     Cpu,
 }
 
-fn dma_copy(src: u64, dst: u64, bytes: u64, stepped: bool) -> DmaCopy {
+/// `odd` (`tune odd_copies`): a length that is no whole number of dwords is the GPU's too (its
+/// copies count in bytes; only the addresses must be dword ones, `Exec::gpu_cp_store`).
+fn dma_copy(src: u64, dst: u64, bytes: u64, stepped: bool, odd: bool) -> DmaCopy {
     if stepped {
         DmaCopy::Cpu
     } else if src == dst {
         DmaCopy::Nothing
-    } else if src.abs_diff(dst) < bytes || (src | dst | bytes) % 4 != 0 {
+    } else if src.abs_diff(dst) < bytes || (src | dst) % 4 != 0 || (bytes % 4 != 0 && !odd) {
         DmaCopy::Cpu
     } else {
         DmaCopy::Gpu
@@ -8620,7 +8622,7 @@ impl Cp {
             return;
         }
         let copy = matches!(src_sel, 0 | 3) && !sas;
-        if copy && dma_copy(src, dst, bytes, saic || daic) == DmaCopy::Nothing {
+        if copy && dma_copy(src, dst, bytes, saic || daic, false) == DmaCopy::Nothing {
             return;
         }
         let (name, at) = (self.name.clone(), self.cur_packet);
@@ -8679,7 +8681,7 @@ impl Cp {
                     crate::error!("gpu[{}]: DMA_DATA from {src:#x}+{bytes:#x} outside guest memory", self.name);
                     return;
                 }
-                if dma_copy(src, dst, bytes, saic || daic) == DmaCopy::Gpu && self.gpu_cp_copy(dst, src, bytes) {
+                if dma_copy(src, dst, bytes, saic || daic, super::tune::odd_copies()) == DmaCopy::Gpu && self.gpu_cp_copy(dst, src, bytes) {
                     return;
                 }
                 let seq = self.effect(
@@ -9575,13 +9577,18 @@ mod tests {
     /// DMA_DATA copies the GPU may do: apart and in dwords; a copy onto itself does nothing.
     #[test]
     fn dma_copies() {
-        assert_eq!(dma_copy(0x1000, 0x1000, 0xd2c0, false), DmaCopy::Nothing);
-        assert_eq!(dma_copy(0x1000, 0x2000, 0x1000, false), DmaCopy::Gpu);
-        assert_eq!(dma_copy(0x2000, 0x1000, 0x1000, false), DmaCopy::Gpu);
-        assert_eq!(dma_copy(0x1000, 0x1ffc, 0x1000, false), DmaCopy::Cpu);
-        assert_eq!(dma_copy(0x1ffc, 0x1000, 0x1000, false), DmaCopy::Cpu);
-        assert_eq!(dma_copy(0x1000, 0x2000, 6, false), DmaCopy::Cpu);
-        assert_eq!(dma_copy(0x1000, 0x1000, 4, true), DmaCopy::Cpu);
+        assert_eq!(dma_copy(0x1000, 0x1000, 0xd2c0, false, false), DmaCopy::Nothing);
+        assert_eq!(dma_copy(0x1000, 0x2000, 0x1000, false, false), DmaCopy::Gpu);
+        assert_eq!(dma_copy(0x2000, 0x1000, 0x1000, false, false), DmaCopy::Gpu);
+        assert_eq!(dma_copy(0x1000, 0x1ffc, 0x1000, false, false), DmaCopy::Cpu);
+        assert_eq!(dma_copy(0x1ffc, 0x1000, 0x1000, false, false), DmaCopy::Cpu);
+        assert_eq!(dma_copy(0x1000, 0x2000, 6, false, false), DmaCopy::Cpu);
+        assert_eq!(dma_copy(0x1000, 0x1000, 4, true, false), DmaCopy::Cpu);
+        // (`tune odd_copies`: odd lengths between dword addresses.)
+        assert_eq!(dma_copy(0x1000, 0x3000, 0x1002, false, false), DmaCopy::Cpu);
+        assert_eq!(dma_copy(0x1000, 0x3000, 0x1002, false, true), DmaCopy::Gpu);
+        assert_eq!(dma_copy(0x1002, 0x3000, 0x1002, false, true), DmaCopy::Cpu);
+        assert_eq!(dma_copy(0x1000, 0x2000, 0x1002, false, true), DmaCopy::Cpu);
     }
 
 
