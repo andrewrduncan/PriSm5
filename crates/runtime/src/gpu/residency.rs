@@ -15,6 +15,25 @@ pub const A_FLIP_IMAGES: usize = 256;
 pub const WALK_MS: u64 = 250;
 /// Flips an image must have gone unused to be dropped.
 pub const KEEP_FLIPS: u64 = 3;
+/// The flips unused a texture must have gone at the most (`keep_flips`), as seconds.
+pub const KEEP_MOST_S: u64 = 10;
+/// How often `keep_flips` looks at what came back, ms.
+pub const KEEP_EVERY_MS: u64 = 2000;
+
+/// The flips unused a texture must have gone to be dropped, from `keep` after `dropped` textures
+/// went and `again` came back within `AGAIN_MS` in the last `KEEP_EVERY_MS`: twice as long while
+/// half or more come back (the frames' set does not fit: dropping it only uploads it again),
+/// back by a quarter while under a tenth do, between `KEEP_FLIPS` and `most`.
+pub fn keep_flips(keep: u64, dropped: u64, again: u64, most: u64) -> u64 {
+    let most = most.max(KEEP_FLIPS);
+    if dropped >= 8 && again * 2 >= dropped {
+        (keep * 2).clamp(KEEP_FLIPS, most)
+    } else if again * 10 < dropped || dropped == 0 {
+        (keep - keep / 4).clamp(KEEP_FLIPS, most)
+    } else {
+        keep.clamp(KEEP_FLIPS, most)
+    }
+}
 /// A texture written over whole since its last use goes before others only after this many seconds
 /// unused: one the title rewrites every frame is as often found written over.
 pub const REWRITTEN_S: u64 = 1;
@@ -199,6 +218,16 @@ pub static HELD_US: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn textures_are_kept_longer_while_they_come_back() {
+        assert_eq!(keep_flips(3, 100, 89, 600), 6, "most came back");
+        assert_eq!(keep_flips(400, 100, 89, 600), 600, "at most");
+        assert_eq!(keep_flips(40, 100, 5, 600), 30, "few came back");
+        assert_eq!(keep_flips(4, 0, 0, 600), KEEP_FLIPS, "nothing dropped");
+        assert_eq!(keep_flips(40, 100, 30, 600), 40, "between");
+        assert_eq!(keep_flips(3, 4, 4, 600), 3, "too few to tell");
+    }
 
     #[test]
     fn the_targets_room_is_the_largest_of_the_last_minute() {

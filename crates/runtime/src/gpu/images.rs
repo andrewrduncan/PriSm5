@@ -3774,6 +3774,11 @@ struct Streaming {
     /// Memory freed for the driver (`residency::LEFT`): not back yet, and when the next may go.
     going: Option<super::exec::QuietTicket>,
     next: u64,
+    /// The flips unused a texture must have gone (`residency::keep_flips`), when that was last
+    /// looked at, and the drops and returns counted then.
+    keep: u64,
+    kept_at: u64,
+    seen: [u64; 2],
 }
 
 /// Keeps video memory's headroom (`tune residency`): each flip the images missing to it go, what
@@ -3784,7 +3789,7 @@ fn stream() {
     use std::sync::atomic::Ordering::Relaxed;
     static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static ST: Mutex<Streaming> =
-        Mutex::new(Streaming { flip: 0, flip_at: 0, flip_ms: 33, rate: rs::Rate::new(), walked: 0, list: Vec::new(), held: [0; 3], in_use: [0; 5], said: 0, going: None, next: 0 });
+        Mutex::new(Streaming { flip: 0, flip_at: 0, flip_ms: 33, rate: rs::Rate::new(), walked: 0, list: Vec::new(), held: [0; 3], in_use: [0; 5], said: 0, going: None, next: 0, keep: 3, kept_at: 0, seen: [0; 2] });
     let on = super::tune::residency();
     if !on && !*LOG.get_or_init(|| std::env::var("DS_RESIDENCY_LOG").is_ok_and(|v| v.trim() == "1")) {
         return;
@@ -3835,7 +3840,16 @@ fn stream() {
             let secs = |s: u64| super::exec::flips_in(s).unwrap_or(s * 1000 / st.flip_ms.max(1));
             let ([a, b, c], [d, e]) = rs::IN_USE;
             let ages = [a, b, c, secs(d), secs(e)];
-            (st.list, st.held, st.in_use) = im.streamable(frame, secs(rs::REWRITTEN_S).max(rs::KEEP_FLIPS), ages);
+            // (Kept longer while what goes comes back: `residency::keep_flips`.)
+            if ms >= st.kept_at + rs::KEEP_EVERY_MS {
+                let seen = [rs::DROPPED[1..].iter().map(|c| c.load(Relaxed)).sum::<u64>(), rs::AGAIN.load(Relaxed)];
+                let keep = rs::keep_flips(st.keep, seen[0] - st.seen[0], seen[1] - st.seen[1], secs(rs::KEEP_MOST_S));
+                if keep != st.keep && (keep > 2 * rs::KEEP_FLIPS || st.keep > 2 * rs::KEEP_FLIPS) {
+                    crate::info!("residency: textures go after {keep} flips unused (were {}; {} dropped, {} made again in {} s)", st.keep, seen[0] - st.seen[0], seen[1] - st.seen[1], rs::KEEP_EVERY_MS / 1000);
+                }
+                (st.keep, st.kept_at, st.seen) = (keep, ms, seen);
+            }
+            (st.list, st.held, st.in_use) = im.streamable(frame, secs(rs::REWRITTEN_S).max(st.keep), st.keep, ages);
         }
         let (mut out, mut freed, mut gone) = (Vec::new(), 0u64, Vec::new());
         let mut stuck = false;
@@ -10959,10 +10973,10 @@ impl Images {
     /// What may go to keep video memory's headroom (`stream`), the last of it first, and what the
     /// cache holds: [bytes of textures, of GPU-written images, images], and the textures' bytes
     /// used within each of `ages` flips. `rewritten`: the flips a texture written over whole must
-    /// have gone unused to go before others. (An unmap says nothing of
+    /// have gone unused to go before others; `keep`: the flips any must have gone unused. (An unmap says nothing of
     /// an image the GPU wrote: `EVICT_AGE`.)
-    fn streamable(&self, frame: u64, rewritten: u64, ages: [u64; 5]) -> (Vec<(super::residency::Class, u64, ImageKey)>, [u64; 3], [u64; 5]) {
-        use super::residency::{Class, KEEP_FLIPS};
+    fn streamable(&self, frame: u64, rewritten: u64, keep: u64, ages: [u64; 5]) -> (Vec<(super::residency::Class, u64, ImageKey)>, [u64; 3], [u64; 5]) {
+        use super::residency::Class;
         let (mut held, mut in_use) = ([0, 0, self.map.len() as u64], [0; 5]);
         let idle: Vec<(&ImageKey, &Image)> = self
             .map
@@ -10973,7 +10987,7 @@ impl Images {
                 if !i.gpu_written {
                     in_use.iter_mut().zip(ages).filter(|(_, a)| idle <= *a).for_each(|(u, _)| *u += i.bytes);
                 }
-                !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && idle >= KEEP_FLIPS
+                !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && idle >= super::residency::KEEP_FLIPS
             })
             .collect();
         let fates = super::track::fates(idle.iter().map(|(_, i)| i.source));
@@ -10986,6 +11000,8 @@ impl Images {
                     super::track::Fate::Unmapped => Class::Unmapped,
                     // (The rest frees video memory or stays.)
                     _ if <hal::B as hal::Backend>::in_system(&i.mem) => return None,
+                    // (What the title still maps waits `keep` flips: `residency::keep_flips`.)
+                    _ if frame.saturating_sub(used) < keep => return None,
                     super::track::Fate::Rewritten if frame.saturating_sub(used) >= rewritten => Class::Rewritten,
                     _ => Class::Unused,
                 };
