@@ -76,7 +76,7 @@ pub fn on_fault(addr: u64) -> bool {
         return false;
     }
     let mut opened = false;
-    for p in [addr & !(PAGE - 1), (addr + 63) & !(PAGE - 1)] {
+    for p in [addr & !(PAGE - 1), addr.wrapping_add(63) & !(PAGE - 1)] {
         let Some(i) = index(p) else { continue };
         let bit = 1u64 << (i % 64);
         if BITS[i / 64].fetch_or(bit, Ordering::SeqCst) & bit == 0 {
@@ -90,11 +90,10 @@ pub fn on_fault(addr: u64) -> bool {
 /// Makes `[addr, addr + len)` writable where it is watched (for writes that don't fault into
 /// [`on_fault`], such as through the kernel).
 pub fn before_write(addr: u64, len: u64) {
-    let mut p = addr & !(PAGE - 1);
-    while p < addr + len {
-        on_fault(p);
-        p += PAGE;
-    }
+    // (The first page and the last: an access is never longer than a page. Wrapping, as the
+    // address may be anything.)
+    on_fault(addr);
+    on_fault(addr.wrapping_add(len.max(1) - 1));
 }
 
 /// The pages written since [`arm`], in address order.

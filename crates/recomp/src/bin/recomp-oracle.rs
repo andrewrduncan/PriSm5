@@ -44,6 +44,14 @@ mod oracle {
     static STOPPED_AT: AtomicU64 = AtomicU64::new(0);
     /// The address a fault was on (si_addr).
     static FAULT_ADDR: AtomicU64 = AtomicU64::new(0);
+    /// The host's stack pointer and MXCSR as the entry stub keeps them at HOST_RSP and
+    /// HOST_MXCSR, from the last call that returned (0: none yet), and the stubs' bytes.
+    static GOOD_RSP: AtomicU64 = AtomicU64::new(0);
+    static GOOD_MXCSR: AtomicU64 = AtomicU64::new(0);
+    static STUB_CODE: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+    /// Added to the signal reported when the called code wrote over the stubs' data (the call
+    /// got home only with what was kept here).
+    pub const CLOBBERED: i32 = 0x100;
 
     /// A signal in a called function: recorded, and the function left through the way back.
     extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
@@ -61,6 +69,25 @@ mod oracle {
         unsafe {
             let uc = ctx as *mut libc::ucontext_t;
             let mc = (*uc).uc_mcontext;
+            // The way back itself faulting: the called code wrote over the stubs or their
+            // data (the host stack pointer, say). Both put back as they were, and home; the
+            // call's own stop stays as recorded.
+            let rip = (*mc).__ss.__rip;
+            let (entry, back) = STUB_CODE.get().map(|c| (c.0.len() as u64, c.1.len() as u64)).unwrap_or((0, 0));
+            if (rip >= STUB && rip < STUB + entry) || (rip >= BACK && rip < BACK + back) {
+                let rsp = GOOD_RSP.load(Ordering::SeqCst);
+                if rsp == 0 {
+                    libc::abort();
+                }
+                let c = STUB_CODE.get().unwrap();
+                std::ptr::copy_nonoverlapping(c.0.as_ptr(), STUB as *mut u8, c.0.len());
+                std::ptr::copy_nonoverlapping(c.1.as_ptr(), BACK as *mut u8, c.1.len());
+                *(HOST_RSP as *mut u64) = rsp;
+                *(HOST_MXCSR as *mut u32) = GOOD_MXCSR.load(Ordering::SeqCst) as u32;
+                STOPPED_BY.fetch_or(CLOBBERED, Ordering::SeqCst);
+                (*mc).__ss.__rip = BACK;
+                return;
+            }
             STOPPED_BY.store(sig, Ordering::SeqCst);
             STOPPED_AT.store((*mc).__ss.__rip, Ordering::SeqCst);
             FAULT_ADDR.store((*info).si_addr as u64, Ordering::SeqCst);
@@ -179,6 +206,7 @@ mod oracle {
         let put = |at: u64, b: &[u8]| unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), at as *mut u8, b.len()) };
         put(STUB, &entry);
         put(BACK, &back);
+        let _ = STUB_CODE.set((entry.clone(), back.clone()));
         let run: extern "C" fn() = unsafe { std::mem::transmute(STUB) };
         unsafe {
             // (On a stack of their own: the guest's is the window, compared after.)
@@ -296,6 +324,10 @@ mod oracle {
                     run();
                     set_timer(0);
                     RUNNING.store(false, Ordering::SeqCst);
+                    if STOPPED_BY.load(Ordering::SeqCst) & CLOBBERED == 0 {
+                        GOOD_RSP.store(unsafe { *(HOST_RSP as *const u64) }, Ordering::SeqCst);
+                        GOOD_MXCSR.store(unsafe { *(HOST_MXCSR as *const u32) } as u64, Ordering::SeqCst);
+                    }
                     let cpu = out_cpu();
                     // (What the call changed in the module's data, put back.)
                     let h = recomp::dirty::settle(|p| page_of(&pristine, p));

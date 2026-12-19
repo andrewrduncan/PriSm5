@@ -252,6 +252,8 @@ pub struct Report {
     pub rosetta: usize,
     /// Calls that read the clock or the CPU's identity (cpuid), which differ between processes.
     pub read_host: usize,
+    /// Calls that wrote over the oracle's own stubs or data.
+    pub clobbered: usize,
     /// Calls that jumped outside the module's code, or that faulted on x86 at an address this
     /// process has memory of its own at.
     pub outside_code: usize,
@@ -320,6 +322,13 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, skip: usize, limit: usize, state
                     return rep;
                 }
             };
+            // The called code wrote over the oracle's own stubs or their data (it went on past
+            // its arguments' memory): x86's end is the oracle's recovery, not comparable.
+            if wsig & 0x100 != 0 {
+                rep.calls += 1;
+                rep.clobbered += 1;
+                continue;
+            }
             // Ours (the module's data as it was: each call puts back what it changed).
             window.copy_from_slice(&w);
             cpu.rip = rip;
