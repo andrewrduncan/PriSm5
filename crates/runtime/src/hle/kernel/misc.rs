@@ -139,8 +139,10 @@ fn exit_process(code: i32) -> ! {
     crate::shutdown(code);
 }
 
+guest! {
 extern "sysv64" fn rtld_exit_callback() {
     crate::info!("guest called the rtld exit callback");
+}
 }
 
 pub fn rtld_exit_fn() -> u64 {

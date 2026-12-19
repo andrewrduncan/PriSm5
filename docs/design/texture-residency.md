@@ -1,0 +1,170 @@
+# Texture residency: streaming instead of a cache that fills
+
+Status: design (2026-12-19), steps 1 to 3 being built on `mem-budget`; nothing here is measured
+unless it says so. Paths are relative to `crates/runtime/src/gpu/`. Nothing is per title.
+
+The goal: while the player drives or flies, textures come and go without end, and video memory
+stays level with room to spare. An image is never left out of a draw for want of memory.
+
+## 1. What an open world does to us today
+
+GTA VI, a 50 minute session on a 16 GB card (2026-12-19). After 47 minutes the world went black,
+the HUD still drawn. Figures from that run's log, by its own status lines:
+
+| What | Figure |
+|---|---|
+| Video memory in use, median (budget for us ~14,620 MiB) | 14,741 MiB |
+| Mirror of guest memory, median | 3,776 MiB |
+| Batch slots, median | 1,604 MiB |
+| GPU-written images, start of play to end | 2,282 to 3,494 MiB, never evicted |
+| Of them large and unused for over 120 flips, median / most | 692 / 2,066 MiB |
+| Driver, pipelines, swapchain (at the end) | 1,209 MiB |
+| Free inside image slabs, median / most | 760 / 4,772 MiB |
+| Textures evicted | 342,773 (129 GB), in 1,792 rounds |
+| Allocations refused | 10.8 million |
+| Flips a second, whole run | 6.7 |
+
+What follows from them:
+
+1. **The marks cannot be met.** Eviction starts at 85 % of the budget and wants 75 %: 12,400 and
+   11,000 MiB here. What it may not evict (mirror, slots, GPU-written images, driver) was about
+   10,500 MiB, so the target left textures about 500 MiB, while a frame used several times that.
+   Every round therefore took all that was older than the age limit. The marks keep 15-25 % of the
+   card free of use and still give no room when it is needed.
+2. **The age limit counts flips.** 120 flips are 4 s at 30 a second and 18 s at 6.7. The slower the
+   game runs, the less may go.
+3. **Freed room was not used.** Images were refused with gigabytes free in the slabs (fixed:
+   27f2ebd5, not yet run).
+4. **Nothing follows the title's own streaming.** An unmap or a file read over a texture only marks
+   it dirty (`track::remapped`, `host_write`). The image stays until it is old, though its contents
+   are dead.
+5. **GPU-written images only grow in number.** They are the one part with no way out.
+6. **A refusal shows.** The draw is left out, and the world is black.
+
+## 2. Kinds of image, and what may happen to each
+
+| Kind | Source of truth | May be dropped |
+|---|---|---|
+| Uploaded texture, guest bytes mapped | guest memory | any time; made again at its next use |
+| Uploaded texture, guest bytes unmapped | none: no use can be right | at once |
+| Uploaded texture, guest bytes rewritten since | guest memory, the image is stale | first of all; its next use uploads anyway |
+| Texture with blocks the GPU wrote (`gpu_parts`) | partly the image | as a GPU-written one |
+| GPU-written, memory since written as another image (`superseded`) | gone on the console too | any time (today's rule) |
+| GPU-written, guest memory overwritten whole (`overwritten`) | guest memory | any time |
+| GPU-written, else | the image alone | only after its bytes are kept (step 5) |
+
+**An unmap says nothing about a GPU-written image.** Titles unmap direct memory and map the same
+physical pages again with their contents. Taking such images for dead broke every level of Demon's
+Souls (2026-10-19), and dropping those unused for 600 flips lost a level's architecture. Both rules
+stay: such an image goes only superseded, overwritten, or copied out.
+
+## 3. The design
+
+### 3.1 A budget with absolute headroom
+`room` = what a new image can have now: the heap's budget less its use, plus free ranges in image
+slabs that are large enough to count (64 KiB or more). Eviction aims at a headroom in bytes, not at
+a share of the card:
+
+- headroom = what was allocated for images in the busiest second of the last ten, times the time a
+  dropped image needs to come free (batches in flight, about 3 flips, at least 250 ms), doubled;
+  never under 256 MiB, never over 1 GiB (an eighth of the budget on small cards);
+- on the 16 GB card above that is 0.25-1 GiB instead of 2.2-3.6 GiB: textures get the difference;
+- system memory has its own figure by the same rule: an image placed there never counts as room in
+  video memory, nor the other way round.
+
+Room past that goes unused on purpose: it is where a burst (a turn of the camera, a cut) lands.
+
+### 3.2 A little every flip
+At each flip, off the thread that records: if `room` is under the headroom, drop the difference, at
+most 64 MiB or 256 images a flip. Under half of it, 256 MiB. The order:
+
+1. textures whose guest bytes are unmapped;
+2. textures whose guest bytes were rewritten and that were not used since;
+3. superseded and overwritten GPU-written images;
+4. the rest, longest unused first, by time and not by flips; never what the last 2 flips used.
+
+No age limit stands between 4 and the headroom: if only textures used half a second ago are left,
+they go. That costs an upload. The refusal it avoids costs the picture.
+
+To find them without walking 10,000 images a flip, candidates are gathered under the cache's lock
+four times a second (one walk, about 1 ms, to be measured) into a list that the flips use up.
+A candidate used since it was listed is skipped.
+
+### 3.3 Following the title
+`track::remapped` with `REMAP_DECOMMIT` and `host_write` already visit the regions over a range. An
+image learns of it through its region's mark. The gathering walk reads these marks (`track::fate`:
+clean, rewritten, unmapped whole) and puts the image in class 1 or 2. The unmap itself takes no
+image lock: it runs inside the memory manager's, and images query mappings under theirs.
+
+An unmapped range that is mapped again before the walk (the common case in a pool) is class 2.
+A texture unmapped in part stays in class 4: partly resident textures are drawn.
+
+### 3.4 Never refuse
+`create_in`, when the allocator says no, in the same call:
+
+1. frees what is already dropped and no longer named by a batch (`reap_dead_images` for images);
+2. drops the longest unused until the size is covered, for the next ones (these cannot come free in
+   this call: the batch being recorded may still name them, and waiting for it here never ends);
+3. takes system memory, whatever `system_spare` keeps back for comfort, down to the margin that
+   guards against device loss; it moves to video memory later (`promote`);
+4. makes a stand-in: the same image without its top levels, as many left out as it takes to fit (a
+   2048x2048 BC7 from its fifth level on is 22 KiB). `TOP_OUT` already clamps sampling to the levels
+   an image has. It is made whole at the first flip with room. Blurred for a moment, not black.
+
+Only render and storage targets have no stand-in. For them the headroom keeps a reserve that
+textures may not take: the size of the largest target made in the last minute, at most 256 MiB.
+
+### 3.5 GPU-written images
+Copy-out of cold ones as `memory-16gb.md` section 4 describes: bytes kept exactly in system memory,
+back at the next use. It is the only step that can lose a picture, so it is the last, behind a
+switch, with that section's checks. Upper bound of the gain in GTA: 0.7 GiB median, 2 GiB at most.
+
+### 3.6 Slabs
+Holes are used again, so a level amount of textures needs no compaction. But the mirror and large
+images cannot use a hole in a slab. When `room` is short for those and slabs hold over an eighth
+idle, step 4 of the order takes the textures of the emptiest slab first, so that it goes back whole.
+A slab with a GPU-written image in it cannot: those get slabs of their own.
+
+### 3.7 The mirror and imports
+Not textures, but the larger share. The mirror has its own residency by chunk; imports age out by
+`48d218ba` and go when the title releases memory. This design only fixes who yields to whom:
+textures yield to the mirror (a missing page reads as zeros, a missing texture is uploaded again),
+and the mirror's cold chunks yield before a texture used in the last second does.
+
+## 4. Measurement
+
+One line a second in the log, `residency:` with: time, flips, bytes resident by kind (textures,
+GPU-written, mirror, slots), room in slabs, headroom wanted and had, dropped by class, made again
+within 10 s of being dropped (the churn that counts against this), uploads and their MiB, refusals,
+stand-ins, images in system memory, hitches over 50 ms. A script plots a run and gives the verdict:
+
+- **level**: resident bytes of minutes 10 to 30 grow under 2 %;
+- **room**: headroom had never zero, no refusal, no image left out of a draw;
+- **cheap**: made again within 10 s under 10 % of what is dropped; hitches and fps no worse than
+  the same route with the old marks.
+
+Runs: GTA from the boat save (test home gta6-boat), 30 minutes of driving and flying on the rig by
+the gta session; three Galactic Racer races in a row and Demon's Souls on the evo, also at the
+simulated 8 GB card. The old marks stay behind `tune residency 0` for the comparison.
+
+## 5. Steps
+
+| Step | What | Alone worth |
+|---|---|---|
+| 1 | The `residency:` line and the plot | the numbers to judge the rest by |
+| 2 | Headroom in bytes, a little each flip, order by class (3.1-3.3) | room at all times, textures of the dead memory gone |
+| 3 | Reap, drop and system memory in the same call (3.4, 1-3) | no refusal while anything can go |
+| 4 | Stand-ins and the targets' reserve (3.4, 4) | no black even then |
+| 5 | Copy-out of cold GPU-written images (3.5), slabs of their own (3.6) | 0.7-2 GiB in GTA |
+
+Each step is one commit with its own switch, run on its own before it becomes the default.
+
+## 6. Risks
+
+- **Thrash**: if a frame needs more textures than fit, LRU drops what the next frame uses. Seen as
+  "made again within 10 s" near 100 %. Then, and only then, step 4's stand-ins serve by plan: the
+  largest textures lose their top level until the frame fits (`TOP_OUT` does this on small cards).
+- **The lock**: the walk and the drops hold the image cache's lock, which recording threads wait
+  for. Drops are split to at most 256 a time; the line reports the longest hold.
+- **Evicting for the mirror's sake** can loop if the mirror takes all that is freed: its own budget
+  bounds it (2.75-3.9 GiB in the run above).

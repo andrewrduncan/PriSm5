@@ -363,6 +363,10 @@ pub struct Translated {
     /// Float image resources (bit n: resource n) with 32-bit atomics, declared R32 unsigned
     /// (`rdna::translate::image_atomic_float_res`): bound through an R32_UINT view.
     pub atomic_float_res: u64,
+    /// Its 64-bit atomics the device has no instruction for (`rdna::translate::atomic64_fallbacks`:
+    /// on buffers, through flat or global memory, on images); counted as they run
+    /// (`note_atomic64_run`).
+    pub atomic64_fallbacks: [u32; 3],
     /// The specialization it was made for (program address zero unless
     /// DS_WAVEMASK keys translations by it): the per-thread lookup by a fast
     /// hash compares it.
@@ -2520,7 +2524,7 @@ fn prep_lap_begin(kind: usize) {
             let mut l = l.borrow_mut();
             l.on = true;
             l.kind = kind;
-            l.last = unsafe { core::arch::x86_64::_rdtsc() };
+            l.last = crate::hostarch::cycles();
         });
     }
 }
@@ -2532,7 +2536,7 @@ fn prep_lap(part: usize) {
         PREP_LAPS.with(|l| {
             let mut l = l.borrow_mut();
             if l.on {
-                let now = unsafe { core::arch::x86_64::_rdtsc() };
+                let now = crate::hostarch::cycles();
                 let (k, d) = (l.kind, now.wrapping_sub(l.last));
                 l.acc[k][part] += d;
                 l.last = now;
@@ -2650,9 +2654,9 @@ fn repeat_stats_on() -> bool {
 #[allow(clippy::too_many_arguments)]
 fn prepare_stage(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64, tkey: u64) -> Result<Prepared, String> {
     if tkey == 0 || !super::tune::lean() || repeat_stats_on() {
-        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let t0 = crate::hostarch::cycles();
         let r = prepare(addr, insts, code_hash, user, spec, tmpl);
-        lean::time(1, unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+        lean::time(1, crate::hostarch::cycles().wrapping_sub(t0));
         return r;
     }
     if lean::check_on() {
@@ -2663,7 +2667,18 @@ fn prepare_stage(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             // title's data read twice a few microseconds apart.)
             if !lean::compare(a, b, false) {
                 if let Some(Ok(a2)) = lean::prepare(addr, &insts, code_hash, user, spec.stage, spec.user_sgprs, spec.user_base, tkey) {
-                    lean::compare(&a2, b, true);
+                    if !lean::compare(&a2, b, true) {
+                        // The title can be writing that data for longer than the three reads took
+                        // (a block of constants several threads' draws read): both made again, a
+                        // few times. A wrong rule of the lean path differs every time.
+                        let agreed = (0..6).any(|_| {
+                            let mut s = spec.clone();
+                            s.resources.clear();
+                            let (Ok(b), Some(Ok(a))) = (prepare(addr, insts.clone(), code_hash, user, &mut s, tmpl), lean::prepare(addr, &insts, code_hash, user, spec.stage, spec.user_sgprs, spec.user_base, tkey)) else { return false };
+                            lean::same(&a, &b)
+                        });
+                        lean::settled(b, agreed);
+                    }
                 }
             }
         }
@@ -2672,9 +2687,9 @@ fn prepare_stage(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         }
         return b;
     }
-    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+    let t0 = crate::hostarch::cycles();
     let r = prepare(addr, insts, code_hash, user, spec, tmpl);
-    lean::time(2, unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+    lean::time(2, crate::hostarch::cycles().wrapping_sub(t0));
     if let Ok(p) = &r {
         lean::learn(p, spec, tkey);
     }
@@ -4743,16 +4758,24 @@ fn mesh_wanted(addr: u64, n: usize) -> bool {
 const PA_CL_VS_OUT_CNTL: u32 = 0x2881C;
 
 /// `Spec::pos_xform` for the state of `cp`: the window transform's part, and the distances that
-/// clip or cull (`translate::clip_bits`) where the device has both.
+/// clip or cull (`translate::clip_bits`) where the device takes them (cull distances as clip
+/// distances where it has clip distances alone, `CULL_AS_CLIP`).
 fn vertex_xform<R: RegRead + ?Sized>(cp: &R) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
     let x = super::exec::draw::pos_xform(cp.ctx(0x28818), cp.ctx(0x28810), cp.ctx(0x2843C));
     let clip = translate::clip_bits(cp.ctx(PA_CL_VS_OUT_CNTL));
-    if clip != 0 && CLIP_DISTANCES.load(std::sync::atomic::Ordering::Relaxed) { x | clip } else { x }
+    if clip == 0 || !CLIP_DISTANCES.load(Relaxed) {
+        return x;
+    }
+    x | if CULL_AS_CLIP.load(Relaxed) { translate::cull_as_clip(clip) } else { clip }
 }
 
 /// Whether the device takes clip and cull distances (set when it is made; `DS_CLIP_DISTANCES=0`:
 /// off).
 pub static CLIP_DISTANCES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the device has clip distances but no cull distances (Metal), so the ones that cull are
+/// written as ones that clip (`translate::cull_as_clip`).
+pub static CULL_AS_CLIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform: u32) -> Spec {
     let user_sgprs = user_count(rsrc2);
@@ -4997,6 +5020,100 @@ fn open_length_at(addr: u64, plan: &Plan, i: usize, user: &[u32]) -> Option<(u32
         most = most.max(rd.eval(l, user)?);
     }
     Some((most, rd.reads))
+}
+
+/// What in `p`'s plan reads each of its words (diagnosis of read waits, `explain_wait`): the
+/// sources of `read_sources`, plus the words its pointer chains and descriptor words go through
+/// (a load's pointer read from memory, a count the shader computes from a table), and, as
+/// "other", the reads of the preparation none of them names (lengths, counts, image tables).
+/// The chains are followed again in memory as it is now, after the wait: a pointer the waited
+/// work rewrote leads elsewhere than the preparation went. So each named range is cut to the
+/// preparation's own reads (`Prepared::reads`), labelled "(followed again)"; what it read and no
+/// label names stays "other".
+pub fn read_origins(p: &Prepared) -> Vec<(String, u64, u64)> {
+    let mut v = read_sources(p);
+    let plan = &p.tr.plan;
+    for (k, l) in plan.loads.iter().enumerate() {
+        let mut rd = Reader::new(p.addr);
+        if rd.ptr(&l.ptr, &p.user).is_some() {
+            v.extend(rd.reads.iter().map(|&(a, n)| (format!("load {k} pointer {:?}", l.ptr), a, n)));
+        }
+    }
+    for (i, r) in plan.resources.iter().enumerate() {
+        let mut rd = Reader::new(p.addr);
+        for d in &r.dwords {
+            let _ = rd.eval(d, &p.user);
+        }
+        v.extend(rd.reads.iter().map(|&(a, n)| (format!("resource {i} {:?} words", r.kind), a, n)));
+    }
+    let mut out: Vec<(String, u64, u64)> = Vec::new();
+    for (what, a, n) in v {
+        out.extend(within(a, n, &p.reads).into_iter().map(|(b, m)| (format!("{what} (followed again)"), b, m)));
+    }
+    let named: Vec<(u64, u64)> = out.iter().map(|&(_, a, n)| (a, n)).collect();
+    out.extend(uncovered(&p.reads, &named).into_iter().map(|(a, n)| ("other".to_string(), a, n)));
+    out
+}
+
+/// The parts of [a, a+n) that lie within `reads`.
+fn within(a: u64, n: u64, reads: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let end = a + n;
+    let mut v: Vec<(u64, u64)> = reads.iter().filter(|&&(b, m)| b < end && a < b + m).map(|&(b, m)| (b.max(a), (b + m).min(end) - b.max(a))).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// The parts of `reads` that no range of `named` covers.
+fn uncovered(reads: &[(u64, u64)], named: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut named = named.to_vec();
+    named.sort_unstable();
+    let mut out = Vec::new();
+    for &(a, n) in reads {
+        let (mut at, end) = (a, a + n);
+        for &(b, m) in &named {
+            if b + m <= at || m == 0 {
+                continue;
+            }
+            if b >= end {
+                break;
+            }
+            if b > at {
+                out.push((at, b - at));
+            }
+            at = at.max(b + m);
+            if at >= end {
+                break;
+            }
+        }
+        if at < end {
+            out.push((at, end - at));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod origins_tests {
+    use super::{uncovered, within};
+
+    #[test]
+    fn within_cuts_a_followed_range_to_what_was_read() {
+        // A pointer rewritten after the preparation: the chain followed again reaches memory the
+        // preparation never read, and is not named.
+        assert_eq!(within(0x900, 8, &[(0x100, 0x10)]), vec![]);
+        assert_eq!(within(0x104, 8, &[(0x100, 0x8)]), vec![(0x104, 4)]);
+        assert_eq!(within(0xf8, 0x20, &[(0x100, 4), (0x110, 4)]), vec![(0x100, 4), (0x110, 4)]);
+    }
+
+    #[test]
+    fn uncovered_leaves_what_no_range_names() {
+        assert_eq!(uncovered(&[(0x100, 0x10)], &[(0x100, 0x10)]), vec![]);
+        assert_eq!(uncovered(&[(0x100, 0x10)], &[]), vec![(0x100, 0x10)]);
+        assert_eq!(uncovered(&[(0x100, 0x20)], &[(0x108, 4), (0x104, 4)]), vec![(0x100, 4), (0x10c, 0x14)]);
+        assert_eq!(uncovered(&[(0x100, 0x10)], &[(0xf0, 0x14), (0x10c, 0x10)]), vec![(0x104, 8)]);
+        assert_eq!(uncovered(&[(0x100, 8), (0x200, 4)], &[(0x200, 4)]), vec![(0x100, 8)]);
+    }
 }
 
 pub fn read_sources(p: &Prepared) -> Vec<(String, u64, u64)> {
@@ -6215,7 +6332,46 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     let packed = pack_spirv(&mut out);
     let atomic64_res = rdna::translate::image_atomic64_res(insts, plan);
     let atomic_float_res = rdna::translate::image_atomic_float_res(insts, plan, &key_spec);
-    Translated { program_hash, binding_facts, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, spec: key_spec, packed, spirv_words }
+    let atomic64_fallbacks = rdna::translate::atomic64_fallbacks(insts);
+    if atomic64_fallbacks != [0; 3] {
+        note_atomic64_program(program_hash, atomic64_fallbacks);
+    }
+    Translated { program_hash, binding_facts, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, spec: key_spec, packed, spirv_words }
+}
+
+/// Programs with 64-bit atomics the device has no instruction for (`Translated::atomic64_fallbacks`),
+/// each logged once; their instructions by kind; the draws and dispatches that ran them.
+static ATOMIC64_PROGRAMS: Mutex<Option<(std::collections::HashSet<u64>, [u64; 3])>> = Mutex::new(None);
+static ATOMIC64_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_atomic64_program(program: u64, n: [u32; 3]) {
+    let mut g = ATOMIC64_PROGRAMS.lock();
+    let (seen, sum) = g.get_or_insert_with(Default::default);
+    if !seen.insert(program) {
+        return;
+    }
+    for k in 0..3 {
+        sum[k] += n[k] as u64;
+    }
+    crate::info!(
+        "gpu: program {program:016x} has 64-bit atomics this device lacks: {} on buffers (a read and a write other waves can come between), {} through flat or global memory (left out), {} on images (on the low 32 bits)",
+        n[0], n[1], n[2]
+    );
+}
+
+/// A draw or dispatch ran a program with such atomics.
+pub fn note_atomic64_run() {
+    ATOMIC64_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The status line of programs with 64-bit atomics the device lacks.
+pub fn atomic64_status() -> String {
+    let g = ATOMIC64_PROGRAMS.lock();
+    let (programs, sum) = g.as_ref().map_or((0, [0; 3]), |(s, n)| (s.len(), *n));
+    format!(
+        "64-bit atomics the device lacks: {programs} programs ({} on buffers, {} through flat or global memory, {} on images), run by {} draws and dispatches",
+        sum[0], sum[1], sum[2], ATOMIC64_RUNS.load(std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 /// The key a translation is kept under in `TRANSLATIONS` (what `translated` made its own from).

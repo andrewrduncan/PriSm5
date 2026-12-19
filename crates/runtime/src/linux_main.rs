@@ -402,6 +402,8 @@ fn run() -> Result<(), String> {
     gpu::pcache::set_dir(shaders.join("pipelines"));
     gpu::trcache::set_dir(shaders.join("translations"));
     gpu::fixedva::set_dir(shaders.clone());
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    crate::native::set_cache_dir(shaders.join("code").join(&game.id));
     gpu::precompile::set_store(shaders.join("shader-specs.txt"));
     gpu::capture::init_from_env();
     info!("Linux whole-run recording: {}", gpu::par::whole_run());
@@ -483,6 +485,11 @@ fn run() -> Result<(), String> {
             return Err(format!("{} has {} unpatched FS instructions; refusing execution with host FS active", m.name, patched.fs_unknown.len()));
         }
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        crate::native::bind_hle();
+        crate::native::bind_host(hle::kernel::misc::rtld_exit_fn());
+    }
     let unresolved = hle::UNRESOLVED.read();
     let mut imports: Vec<_> = unresolved.iter().map(|u| format!("{} [{}] imported by {}", hle::describe_nid(&u.nid), u.lib, u.importer)).collect();
     imports.sort();
@@ -516,7 +523,6 @@ fn run() -> Result<(), String> {
     if prepare_stage.is_some() { prepplay::start(); }
     if relay { prepplay::start_relay(relay_continue)?; }
     if !headless {
-        heapsites::start();
         heapsites::start_trim();
         std::thread::Builder::new().name("linux-gpu-diagnostics".into()).spawn(|| {
             log::set_thread_name("linux-gpu-diagnostics");
@@ -530,6 +536,7 @@ fn run() -> Result<(), String> {
                 if hosted::on() { info!("{}", hosted::status()); }
                 info!("{}", platform::write_watch::status());
                 info!("image views clamped to their T# MIN_LOD: {}", gpu::images::VIEW_MIN_LOD_VIEWS.load(std::sync::atomic::Ordering::Relaxed));
+                info!("{}", gpu::shaders::atomic64_status());
                 info!("{}", platform::sparse::status());
                 info!("{}", audio::status());
                 info!("attachment metadata rebindings: {}", gpu::images::METADATA_REBINDS.load(std::sync::atomic::Ordering::Relaxed));

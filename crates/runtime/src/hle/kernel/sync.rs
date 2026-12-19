@@ -104,17 +104,25 @@ impl GMutex {
             let idle = m.state.try_lock().is_some_and(|s| s.0 == 0);
             // (One still held stays out of use for good, as every destroyed one did before.)
             if idle {
-                m.kind.store(kind, Ordering::Relaxed);
-                let mut n = m.name.lock();
-                n.clear();
-                n.push_str(name);
-                drop(n);
-                m.retired.store(false, Ordering::Release);
+                m.reset_for_reuse(kind, name);
                 MUTEXES_REUSED.fetch_add(1, Ordering::Relaxed);
                 return m;
             }
         }
         Box::leak(Box::new(GMutex { magic: MUTEX_MAGIC, title: TitleWords::default(), kind: std::sync::atomic::AtomicI32::new(kind), name: Mutex::new(name.to_string()), state: Mutex::new((0, 0)), cv: Condvar::new(), retired: std::sync::atomic::AtomicBool::new(false) }))
+    }
+
+    /// Reinitialize the title-visible words just as for a new mutex.
+    fn reset_for_reuse(&self, kind: i32, name: &str) {
+        for word in &self.title._words {
+            word.store(0, Ordering::Relaxed);
+        }
+        self.kind.store(kind, Ordering::Relaxed);
+        let mut n = self.name.lock();
+        n.clear();
+        n.push_str(name);
+        drop(n);
+        self.retired.store(false, Ordering::Release);
     }
 
     pub fn lock(&self, deadline: Option<Instant>, try_only: bool) -> i32 {
@@ -1136,6 +1144,20 @@ pub fn cond_broadcast(c: *mut u64) -> i32 {
 #[cfg(test)]
 mod title_words_tests {
     use super::*;
+
+    #[test]
+    fn reused_mutex_clears_title_words() {
+        let m = GMutex::new(MUTEX_RECURSIVE, "old");
+        for word in &m.title._words {
+            word.store(u32::MAX, Ordering::Relaxed);
+        }
+        m.retired.store(true, Ordering::Release);
+        m.reset_for_reuse(MUTEX_ERRORCHECK, "new");
+        assert!(m.title._words.iter().all(|word| word.load(Ordering::Relaxed) == 0));
+        assert_eq!(m.kind.load(Ordering::Relaxed), MUTEX_ERRORCHECK);
+        assert_eq!(*m.name.lock(), "new");
+        assert!(!m.retired.load(Ordering::Acquire));
+    }
 
     /// The title's libc sets a flag in what it takes for the console's mutex (`TitleWords`).
     #[test]

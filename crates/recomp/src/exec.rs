@@ -1,0 +1,312 @@
+//! Running translated code in this (native arm64) process: executable memory, and the harness
+//! that loads a [`Cpu`] into the host registers, runs a translation and stores them back.
+
+#![cfg(target_arch = "aarch64")]
+
+use crate::a64::{Asm, Cond, ZR};
+use crate::state::{Cpu, host, off};
+
+unsafe extern "C" {
+    fn pthread_jit_write_protect_np(enabled: i32);
+    fn sys_icache_invalidate(start: *mut u8, len: usize);
+}
+
+/// Executable memory holding one piece of code.
+pub struct Code {
+    ptr: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for Code {}
+unsafe impl Sync for Code {}
+
+impl Code {
+    pub fn new(words: &[u32]) -> Code {
+        let len = (words.len() * 4).div_ceil(16384).max(1) * 16384;
+        unsafe {
+            let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT, -1, 0);
+            assert!(p != libc::MAP_FAILED, "mmap MAP_JIT");
+            let p = p as *mut u8;
+            pthread_jit_write_protect_np(0);
+            std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, p, words.len() * 4);
+            pthread_jit_write_protect_np(1);
+            sys_icache_invalidate(p, len);
+            Code { ptr: p, len }
+        }
+    }
+    pub fn addr(&self) -> u64 {
+        self.ptr as u64
+    }
+}
+
+impl Drop for Code {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.ptr as *mut _, self.len) };
+    }
+}
+
+/// The harness: `fn(cpu: *mut Cpu, body: u64)`. Saves the host's callee-saved registers, loads
+/// the guest's from `cpu` (RFLAGS into NZCV and the PF/AF register), calls `body` (which returns
+/// with `ret`), stores the guest's registers back and restores the host's.
+fn harness() -> Asm {
+    use host::CPU;
+    let mut a = Asm::new();
+    let (t0, t1, t2, t3) = (16, 17, 19, 20);
+    a.stp_pre(29, 30, 31, -16);
+    a.stp_pre(19, 20, 31, -16);
+    a.stp_pre(21, 22, 31, -16);
+    a.stp_pre(23, 24, 31, -16);
+    a.stp_pre(25, 26, 31, -16);
+    a.stp_pre(27, 28, 31, -16);
+    a.sub_imm(true, 31, 31, 128);
+    for i in 0..8 {
+        a.str_q(8 + i, 31, 16 * i);
+    }
+    a.mov(true, CPU, 0);
+    a.mov(true, t1, 1);
+    // (Where to put the host stack back if the body is stopped by a signal.)
+    a.mov_from_sp(t0);
+    a.str(crate::a64::Size::X, t0, CPU, off::HOST_SP as i64);
+    // The host's FPCR kept in x28's slot (x28 is restored last), the guest's from MXCSR.
+    a.mrs_fpcr(28);
+    a.ldr(crate::a64::Size::W, t0, CPU, off::MXCSR as i64);
+    crate::lift::guest_fpcr(&mut a, t2, t0, t3);
+    a.msr_fpcr(t2);
+    crate::glue::load_flags(&mut a, t0, t2, t3);
+    for i in 0..16 {
+        a.ldr_q(host::xmm(i), CPU, off::XMM + 16 * i);
+    }
+    for i in 0..16 {
+        a.ldr(crate::a64::Size::X, host::gpr(i), CPU, (off::GPR + 8 * i) as i64);
+    }
+    a.blr(t1);
+    // (The body returned: the stack is as it was. Only a body stopped by a signal resumes at
+    // RESUME, with the stack put back from the `Cpu`; not on return, as other calls on the
+    // same `Cpu` (fibers on its thread) may have set it since.)
+    let back = a.label();
+    a.b(back);
+    RESUME.store(a.len() as u64 * 4, std::sync::atomic::Ordering::Relaxed);
+    a.ldr(crate::a64::Size::X, t0, CPU, off::HOST_SP as i64);
+    a.mov_to_sp(t0);
+    a.bind(back);
+    for i in 0..16 {
+        a.str(crate::a64::Size::X, host::gpr(i), CPU, (off::GPR + 8 * i) as i64);
+    }
+    for i in 0..16 {
+        a.str_q(host::xmm(i), CPU, off::XMM + 16 * i);
+    }
+    a.msr_fpcr(28);
+    crate::glue::store_flags(&mut a, t0, t1, t2);
+    for i in 0..8 {
+        a.ldr_q(8 + i, 31, 16 * i);
+    }
+    a.add_imm(true, 31, 31, 128);
+    a.ldp_post(27, 28, 31, 16);
+    a.ldp_post(25, 26, 31, 16);
+    a.ldp_post(23, 24, 31, 16);
+    a.ldp_post(21, 22, 31, 16);
+    a.ldp_post(19, 20, 31, 16);
+    a.ldp_post(29, 30, 31, 16);
+    a.ret();
+    let _ = (Cond::Al, ZR);
+    a.finish().expect("the harness");
+    a
+}
+
+static HARNESS: std::sync::OnceLock<Code> = std::sync::OnceLock::new();
+/// The harness's offset after the call of the body.
+static RESUME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// While a body runs: the signal that stopped it, if one did.
+    static TRAPPED: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Where the last signal stopped a body (its pc).
+    static TRAPPED_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Translated code's address ranges (blobs), for the signal handler: a timer signal stops
+/// only translated code (in host code, such as the interpreter, it could leave a lock held).
+static GUEST_CODE: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
+/// Records `[start, end)` as translated code.
+pub fn add_guest_code(start: u64, end: u64) {
+    use std::sync::atomic::Ordering::SeqCst;
+    for k in (0..16).step_by(2) {
+        if GUEST_CODE[k].load(SeqCst) == start || GUEST_CODE[k].load(SeqCst) == 0 {
+            GUEST_CODE[k + 1].store(end, SeqCst);
+            GUEST_CODE[k].store(start, SeqCst);
+            return;
+        }
+    }
+}
+
+fn in_guest_code(pc: u64) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    (0..16).step_by(2).any(|k| {
+        let s = GUEST_CODE[k].load(SeqCst);
+        s != 0 && pc >= s && pc < GUEST_CODE[k + 1].load(SeqCst)
+    })
+}
+
+thread_local! {
+    /// The `Cpu` of the body running on this thread.
+    static CURRENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The host address the last signal in a body stopped it at.
+pub fn trapped_at() -> u64 {
+    TRAPPED_AT.with(|t| t.get())
+}
+
+/// A signal in a running body: recorded, and the harness resumed after its call (which puts
+/// the host stack back where it was).
+extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+    // A first write to watched memory (crate::dirty): noted, and done.
+    if (sig == libc::SIGSEGV || sig == libc::SIGBUS) && crate::dirty::on_fault(unsafe { (*info).si_addr } as u64) {
+        return;
+    }
+    if !RUNNING.with(|r| r.get()) {
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+        return;
+    }
+    if sig == libc::SIGBUS && unsafe { crate::rt::fix_unaligned(ctx) } {
+        return;
+    }
+    // ucontext_t.uc_mcontext (offset 48) -> mcontext64.__ss: x0-x28 at 16, pc at 272.
+    let mc = unsafe { *((ctx as *const u8).add(48) as *const *mut u8) };
+    let pc = unsafe { mc.add(272) as *mut u64 };
+    if sig == libc::SIGALRM && !in_guest_code(unsafe { *pc }) {
+        // In host code: again shortly.
+        let t = libc::itimerval { it_interval: libc::timeval { tv_sec: 0, tv_usec: 0 }, it_value: libc::timeval { tv_sec: 0, tv_usec: 1000 } };
+        unsafe { libc::setitimer(libc::ITIMER_REAL, &t, std::ptr::null_mut()) };
+        return;
+    }
+    TRAPPED.with(|t| t.set(sig));
+    unsafe {
+        TRAPPED_AT.with(|t| t.set(*pc));
+        // The harness's registers as it expects them (host code may have been using them).
+        *(mc.add(16 + 8 * host::CPU as usize) as *mut u64) = CURRENT.with(|c| c.get());
+        *(mc.add(16 + 8 * 28) as *mut u64) = 0;
+        *pc = HARNESS.get().unwrap().addr() + RESUME.load(std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn install_handlers() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        for sig in [libc::SIGTRAP, libc::SIGILL, libc::SIGSEGV, libc::SIGBUS, libc::SIGFPE, libc::SIGALRM] {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_signal as *const () as usize;
+            // (On their own stack: the fault may be the thread's stack running out.)
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    });
+    // A signal stack for this thread, once.
+    thread_local! {
+        static ALT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !ALT.with(|a| a.replace(true)) {
+        const SIZE: usize = 256 << 10;
+        let mem: &'static mut [u8] = Box::leak(vec![0u8; SIZE].into_boxed_slice());
+        let st = libc::stack_t { ss_sp: mem.as_mut_ptr() as *mut _, ss_size: SIZE, ss_flags: 0 };
+        unsafe { libc::sigaltstack(&st, std::ptr::null_mut()) };
+    }
+}
+
+/// Runs `body` (translated code ending in `ret`) on `cpu`. A fault or trap in it ends it and
+/// is returned (its signal number).
+pub fn run(cpu: &mut Cpu, body: &Code) -> Result<(), i32> {
+    run_at(cpu, body.addr())
+}
+
+/// Runs code at `body` on `cpu` through the harness, with no signal handling of its own (the
+/// caller's handler sees what goes wrong; a runtime's, which calls
+/// [`crate::rt::fix_unaligned`]).
+pub fn enter_at(cpu: &mut Cpu, body: u64) {
+    let h = HARNESS.get_or_init(|| Code::new(&harness().code));
+    let f: extern "C" fn(*mut Cpu, u64) = unsafe { std::mem::transmute(h.addr()) };
+    f(cpu, body);
+}
+
+/// [`run`] for code at `body`.
+pub fn run_at(cpu: &mut Cpu, body: u64) -> Result<(), i32> {
+    let h = HARNESS.get_or_init(|| Code::new(&harness().code));
+    install_handlers();
+    let f: extern "C" fn(*mut Cpu, u64) = unsafe { std::mem::transmute(h.addr()) };
+    // (Nests: host code guest code called may run guest code again.)
+    let outer = (TRAPPED.with(|t| t.replace(0)), CURRENT.with(|c| c.replace(cpu as *mut Cpu as u64)), RUNNING.with(|r| r.replace(true)));
+    f(cpu, body);
+    let trapped = TRAPPED.with(|t| t.replace(outer.0));
+    CURRENT.with(|c| c.set(outer.1));
+    RUNNING.with(|r| r.set(outer.2));
+    match trapped {
+        0 => Ok(()),
+        s => Err(s),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_round_trip() {
+        // An empty body: the state comes back as it went in, flags included.
+        let mut a = Asm::new();
+        a.ret();
+        let body = Code::new(&a.code);
+        for rflags in [0x202u64, 0x202 | 0x8d5, 0x202 | 0x41, 0x202 | 0x880, 0x202 | 0x14] {
+            let mut c = Cpu { rflags, ..Default::default() };
+            for i in 0..16 {
+                c.gpr[i] = 0x1111_1111_1111_1111u64.wrapping_mul(i as u64).wrapping_add(7);
+                c.xmm[i] = [i as u64 * 3, !(i as u64)];
+            }
+            let before = c;
+            run(&mut c, &body).unwrap();
+            c.host_sp = 0;
+            assert_eq!(c, before, "rflags {rflags:#x}");
+        }
+    }
+
+    #[test]
+    fn body_changes_registers() {
+        // add x0, x0, x1; subs (flags) on w2, w3.
+        let mut a = Asm::new();
+        a.add(true, 0, 0, 1);
+        a.subs(false, 2, 2, 3);
+        a.ret();
+        let body = Code::new(&a.code);
+        let mut c = Cpu::default();
+        c.gpr[0] = 5;
+        c.gpr[1] = 6;
+        c.gpr[2] = 1;
+        c.gpr[3] = 2;
+        run(&mut c, &body).unwrap();
+        assert_eq!(c.gpr[0], 11);
+        assert_eq!(c.gpr[2], 0xffff_ffff);
+        // 1 - 2: borrow (CF), negative (SF), no overflow.
+        assert_eq!(c.rflags & 0x8c1, 0x81);
+    }
+
+    #[test]
+    fn trap_is_caught() {
+        let mut a = Asm::new();
+        a.movz(true, 0, 42, 0);
+        a.brk(1);
+        a.ret();
+        let body = Code::new(&a.code);
+        let mut c = Cpu::default();
+        assert_eq!(run(&mut c, &body), Err(libc::SIGTRAP));
+        assert_eq!(c.gpr[0], 42);
+        // And the harness still works after.
+        let mut b = Asm::new();
+        b.ret();
+        let body = Code::new(&b.code);
+        assert!(run(&mut c, &body).is_ok());
+    }
+}

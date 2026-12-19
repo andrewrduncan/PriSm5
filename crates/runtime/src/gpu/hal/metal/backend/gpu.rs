@@ -795,6 +795,9 @@ fn compile_compute(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, 
     if let Some(c) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return Ok(c.clone());
     }
+    // (Big programs a few at a time, and `DS_COMPILE_WORKERS`, as on Vulkan: `compile::big_permit`.)
+    let _big = crate::gpu::compile::big_permit(spirv.len());
+    let _permit = crate::gpu::compile::driver_permit();
     let store = super::super::store::global();
     let msl = store.to_msl(spirv, dispatch_base)?;
     if msl.stage != shader::Stage::Compute {
@@ -2371,6 +2374,8 @@ fn timed_options(seq: u64, note: String) -> Feedback {
             };
             let off = ns(libc::CLOCK_MONOTONIC) - ns(libc::CLOCK_UPTIME_RAW);
             crate::gpu::timeline::host_span("GPU (Metal)", (t0 * 1e9) as i64 + off, (t1 * 1e9) as i64 + off, format!("#{seq}{note}"));
+            // (Its feedback's delivery after the GPU's end: how late the host learns of it.)
+            crate::gpu::timeline::host_span("GPU feedback", (t1 * 1e9) as i64 + off, ns(libc::CLOCK_MONOTONIC), format!("#{seq}"));
         }
     });
     unsafe { o.addFeedbackHandler(block2::RcBlock::as_ptr(&handler)) };

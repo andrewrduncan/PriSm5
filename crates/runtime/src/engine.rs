@@ -370,6 +370,7 @@ fn rd32(a: u64) -> Option<u32> {
     (a != 0 && crate::mem::readable(a, 4)).then(|| unsafe { std::ptr::read_volatile(a as *const u32) })
 }
 
+guest! {
 /// The title's texture streaming (`DS_TEX_STREAM=1`): CTexture::SetCurrentStreamingChunk
 /// (eboot+0x901330) raising a texture's resident chunk has committed the chunk's part of the
 /// texture's memory and copied its data in (a memcpy); right after (eboot+0x901465, `mov
@@ -389,6 +390,7 @@ pub extern "sysv64" fn tex_chunk_hook(regs: *const u64, _arg: u32) {
         return;
     }
     crate::gpu::images::stream_chunk_done(base + off, size as u64);
+}
 }
 
 /// A NUL-terminated printable string of guest memory (at most 120 bytes).
@@ -561,6 +563,7 @@ pub fn arena_tags() -> Vec<(u32, u64, u64, Vec<(u64, u64)>)> {
 /// allocator, rsi its arena).
 static FRAME_ALLOCS: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
 
+guest! {
 /// The hook at a frame allocator's init (`titlefix`).
 pub extern "sysv64" fn frame_alloc_hook(regs: *const u64, _arg: u32) {
     let (this, arena) = unsafe { (*regs.add(7), *regs.add(6)) };
@@ -577,6 +580,7 @@ pub extern "sysv64" fn frame_alloc_hook(regs: *const u64, _arg: u32) {
         GPU_ARENA.store(arena, Ordering::Release);
         crate::info!("engine map: the GPU arena at {arena:#x} (a frame allocator's init)");
     }
+}
 }
 
 /// The GPU arena's object once found (0: not yet).
@@ -833,6 +837,7 @@ pub fn alloc_insert_code(_counter: u64) -> Vec<u8> {
     }
 }
 
+guest! {
 /// The GPU arena's tag being freed, its lock held (a title-fix hook at
 /// eboot+0x7fe5d4: r8 the arena, r12 the tag): every MiB of its units gets
 /// a new generation and no allocations.
@@ -879,6 +884,7 @@ pub extern "sysv64" fn arena_free_hook(regs: *const u64, _arg: u32) {
         g = rd64(g).unwrap_or(0);
     }
     ARENA_FREES[1].fetch_add(mibs, Ordering::Relaxed);
+}
 }
 
 /// The GPU arena's allocator ID (the byte at its object's +0x30; 0 until
@@ -1167,6 +1173,7 @@ struct AllocCensus {
 const ALLOC_LOG_CAP: usize = 1 << 19;
 static ALLOC_CENSUS: parking_lot::Mutex<Option<AllocCensus>> = parking_lot::Mutex::new(None);
 
+guest! {
 /// The hook after the frame allocator placed an allocation (rax its start,
 /// r12 its size, r15 the allocator, rbp its frame: [rbp+8] the return into
 /// its caller, [[rbp]+8] the caller's).
@@ -1209,6 +1216,7 @@ pub extern "sysv64" fn alloc_census_hook(regs: *const u64, _arg: u32) {
         c.log.pop_front();
     }
     c.log.push_back(AllocRec { start, end: start + size, site: id, flip });
+}
 }
 
 /// An executable address as eboot+offset.
@@ -1359,6 +1367,7 @@ struct HeapCensus {
 }
 static HEAP_CENSUS: parking_lot::Mutex<Option<HeapCensus>> = parking_lot::Mutex::new(None);
 
+guest! {
 /// The hook at the heaps' allocate's epilogue (eboot+0x802c2a).
 pub extern "sysv64" fn heap_census_hook(regs: *const u64, _arg: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
@@ -1415,6 +1424,7 @@ pub extern "sysv64" fn heap_census_hook(regs: *const u64, _arg: u32) {
         c.live.clear();
     }
     c.live.insert(start, (end, id));
+}
 }
 
 /// The heap census's lines (`engine report`): per heap, its blocks a flip
@@ -1508,6 +1518,7 @@ static CBS: parking_lot::RwLock<std::collections::BTreeMap<u64, (u64, u64)>> = p
 /// buffers dropped as stale, embedded ranges added to a scope].
 pub static CB_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+guest! {
 /// At the end of the library's command-buffer init (eboot+0x1d0a4fb, `mov
 /// dword ptr [rax+30h],0`: rax the object, rsi its begin, rdx its end).
 pub extern "sysv64" fn cb_init_hook(regs: *const u64, _arg: u32) {
@@ -1548,6 +1559,7 @@ pub extern "sysv64" fn cb_init_hook(regs: *const u64, _arg: u32) {
             CB_STATS[1].fetch_add(1, Ordering::Relaxed);
         }
     }
+}
 }
 
 /// The GPU arena's MiBs (from the engine map, refreshed every 2 s).
@@ -1657,6 +1669,7 @@ pub fn rb_census_on() -> bool {
 /// (caller, owner) -> [calls, bytes] since the last reset.
 static RB_CENSUS: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u8), [u64; 2]>>> = parking_lot::Mutex::new(None);
 
+guest! {
 /// The hook at the readback helper's entry (eboot+0x909970: rdi the V#,
 /// esi the size, ecx the offset, [rsp] the return address).
 pub extern "sysv64" fn rb_census_hook(regs: *const u64, _arg: u32) {
@@ -1674,6 +1687,7 @@ pub extern "sysv64" fn rb_census_hook(regs: *const u64, _arg: u32) {
     let e = g.get_or_insert_with(std::collections::HashMap::new).entry((caller, owner)).or_insert([0; 2]);
     e[0] += 1;
     e[1] += n;
+}
 }
 
 /// The readback census's line (`engine report`).
