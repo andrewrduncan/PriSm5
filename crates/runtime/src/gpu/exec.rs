@@ -2160,6 +2160,20 @@ fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usize)> {
     Some((start.max(lo), end.min(hi), n))
 }
 
+/// What a binding read as zeros is told once by: the program, the resource and its range, for one
+/// at address 0 (a buffer the program does without) whatever its size.
+fn zeros_key(program: u64, resource: usize, base: u64, size: u64) -> (u64, usize, u64, u64) {
+    (program, resource, base, if base == 0 { 0 } else { size })
+}
+
+#[cfg(test)]
+#[test]
+fn absent_buffers_are_told_once_whatever_their_size() {
+    assert_eq!(zeros_key(0x80a555f00, 2, 0, 40), zeros_key(0x80a555f00, 2, 0, 1396));
+    assert_ne!(zeros_key(0x80a555f00, 2, 0, 40), zeros_key(0x80a555f00, 4, 0, 40));
+    assert_ne!(zeros_key(0x80a555f00, 2, 0x1000, 40), zeros_key(0x80a555f00, 2, 0x1000, 80));
+}
+
 /// Why guest [base, base+size) cannot be imported (diagnostics).
 fn unmapped_reason(base: u64, size: u64) -> String {
     let st = crate::mem::MEM.lock();
@@ -3279,6 +3293,11 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
 #[track_caller]
 fn span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
     revalidate_spans();
+    // (A buffer a program does without, at address 0: nothing is mapped there, and asking took
+    // the memory table's lock at each dispatch, also while the title remaps.)
+    if base < 1 << 16 {
+        return None;
+    }
     let generation = CACHE_GEN.load(Ordering::Acquire);
     let end = base.saturating_add(size);
     let hit = span_cached(generation, base, end);
@@ -14080,6 +14099,8 @@ pub struct Exec {
     /// A dispatch ran since the last full barrier (draws wait for it).
     dispatched: bool,
     reported: HashMap<String, u64>,
+    /// Bindings read as zeros that the log names ([`zeros_key`]).
+    zeros_told: std::collections::HashSet<(u64, usize, u64, u64)>,
     name: String,
     /// This executor's kind for `tune ballast_at` (`ballast`): 0 the
     /// graphics CP, 1 its workers, 2 queue 0x50, 3 its workers, 4 the other
@@ -16057,6 +16078,7 @@ impl Exec {
                 args_read: false,
                 dispatched: false,
                 reported: HashMap::new(),
+                zeros_told: Default::default(),
                 name: name.to_string(),
                 ballast_kind: ballast_kind(name),
                 batch_shaders: Vec::new(),
@@ -23995,40 +24017,45 @@ impl Exec {
                                         None => {
                                             // (Read as zeros after every fallback: counted.)
                                             super::images::BINDINGS_FALLBACK[1].fetch_add(1, Ordering::Relaxed);
-                                            let why = unmapped_reason(base, size);
-                                            // (The program and the resource's descriptor dwords as resolved: where a
-                                            // wrong descriptor came from. Programs saved with DS_CAPTURE_CODE=1.)
-                                            let saved = super::capture::save_program(p.addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default();
-                                            // (A descriptor read from a table a user-data pointer names: the table's
-                                            // address, CP writes near it, GPU work still writing it.)
-                                            let table = match found.tr.plan.resources[i].dwords.first() {
-                                                Some(rdna::analysis::Prov::Mem(rdna::analysis::Ptr::User(u), off)) => {
-                                                    let (u, off) = (*u as u32, *off as u64);
-                                                    let w = |k: u32| p.sgpr_data.get(k as usize).copied().unwrap_or(0) as u64;
-                                                    let t = w(u) | w(u + 1) << 32;
-                                                    let at = t + off;
-                                                    let r = [(at, 16u64)];
-                                                    // (Whether the entry changes after it was read: a writer the
-                                                    // read did not wait for. Re-read later from a helper thread.)
-                                                    if super::cp::guest_readable(at, 16) {
-                                                        static LATER: AtomicU64 = AtomicU64::new(0);
-                                                        if LATER.fetch_add(1, Ordering::Relaxed) < 64 {
-                                                            let was: [u32; 4] = std::array::from_fn(|k| unsafe { ((at + 4 * k as u64) as *const u32).read_volatile() });
-                                                            let (cs, q) = (p.addr, self.name.clone());
-                                                            let _ = std::thread::Builder::new().name("res-later".into()).spawn(move || {
-                                                                for ms in [20u64, 300] {
-                                                                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                                                                    let now: [u32; 4] = std::array::from_fn(|k| unsafe { ((at + 4 * k as u64) as *const u32).read_volatile() });
-                                                                    crate::info!("gpu[{q}]: cs {cs:#x} descriptor entry {at:#x}: read {was:08x?}, {ms} ms later {now:08x?}{}", if now == was { " (unchanged)" } else { " (CHANGED)" });
-                                                                }
-                                                            });
+                                            // (Once a range: the words of the message take the memory table's lock, and a
+                                            // buffer a program does without is bound so at every dispatch. One at address 0
+                                            // has no range of its own: once a program and resource.)
+                                            if self.zeros_told.insert(zeros_key(p.addr, i, base, size)) {
+                                                let why = unmapped_reason(base, size);
+                                                // (The program and the resource's descriptor dwords as resolved: where a
+                                                // wrong descriptor came from. Programs saved with DS_CAPTURE_CODE=1.)
+                                                let saved = super::capture::save_program(p.addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default();
+                                                // (A descriptor read from a table a user-data pointer names: the table's
+                                                // address, CP writes near it, GPU work still writing it.)
+                                                let table = match found.tr.plan.resources[i].dwords.first() {
+                                                    Some(rdna::analysis::Prov::Mem(rdna::analysis::Ptr::User(u), off)) => {
+                                                        let (u, off) = (*u as u32, *off as u64);
+                                                        let w = |k: u32| p.sgpr_data.get(k as usize).copied().unwrap_or(0) as u64;
+                                                        let t = w(u) | w(u + 1) << 32;
+                                                        let at = t + off;
+                                                        let r = [(at, 16u64)];
+                                                        // (Whether the entry changes after it was read: a writer the
+                                                        // read did not wait for. Re-read later from a helper thread.)
+                                                        if super::cp::guest_readable(at, 16) {
+                                                            static LATER: AtomicU64 = AtomicU64::new(0);
+                                                            if LATER.fetch_add(1, Ordering::Relaxed) < 64 {
+                                                                let was: [u32; 4] = std::array::from_fn(|k| unsafe { ((at + 4 * k as u64) as *const u32).read_volatile() });
+                                                                let (cs, q) = (p.addr, self.name.clone());
+                                                                let _ = std::thread::Builder::new().name("res-later".into()).spawn(move || {
+                                                                    for ms in [20u64, 300] {
+                                                                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                                                                        let now: [u32; 4] = std::array::from_fn(|k| unsafe { ((at + 4 * k as u64) as *const u32).read_volatile() });
+                                                                        crate::info!("gpu[{q}]: cs {cs:#x} descriptor entry {at:#x}: read {was:08x?}, {ms} ms later {now:08x?}{}", if now == was { " (unchanged)" } else { " (CHANGED)" });
+                                                                    }
+                                                                });
+                                                            }
                                                         }
+                                                        format!("; table {t:#x} (entry {at:#x}): CP writes near [{}], GPU work pending over it: {}, front end 2's page: {}{}", super::replay::recent_writes_near(at, 16).join("; "), self.overlaps_pending(&r) || INFLIGHT.latest(&r).is_some(), super::fe2::page_state(at, 0), journal_for(at, 16))
                                                     }
-                                                    format!("; table {t:#x} (entry {at:#x}): CP writes near [{}], GPU work pending over it: {}, front end 2's page: {}{}", super::replay::recent_writes_near(at, 16).join("; "), self.overlaps_pending(&r) || INFLIGHT.latest(&r).is_some(), super::fe2::page_state(at, 0), journal_for(at, 16))
-                                                }
-                                                _ => String::new(),
-                                            };
-                                            self.report(format!("{:?} shader {:#x}: buffer {base:#x}+{size:#x} (resource {i}: {:?}) is not mapped GPU memory (bound as zeros): {why}; its descriptor from {:?}{table}{saved}", p.stage, p.addr, res_i, found.tr.plan.resources[i].dwords));
+                                                    _ => String::new(),
+                                                };
+                                                self.report(format!("{:?} shader {:#x}: buffer {base:#x}+{size:#x} (resource {i}: {:?}) is not mapped GPU memory (bound as zeros): {why}; its descriptor from {:?}{table}{saved}", p.stage, p.addr, res_i, found.tr.plan.resources[i].dwords));
+                                            }
                                         }
                                     }
                                 }
