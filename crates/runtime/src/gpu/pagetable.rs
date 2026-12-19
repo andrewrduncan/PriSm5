@@ -724,7 +724,7 @@ pub fn page_in_misses() {
         return;
     }
     let what = super::exec::import_missed(last);
-    static LOGGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static LOGGED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
     if LOGGED[what as usize].fetch_add(1, Ordering::Relaxed) < 16 {
         let entry = if what == super::exec::Missed::Window { read_entry(last) } else { None };
         crate::info!("gpu: guest page table: {last:#x} read unmapped by a shader ({n} such reads so far): {what:?}{}", entry.map_or(String::new(), |e| format!(", its entry {e:#x}")));

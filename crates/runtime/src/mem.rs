@@ -1077,6 +1077,21 @@ pub fn align_down(v: u64, a: u64) -> u64 {
     if a <= 1 { v } else { v & !(a - 1) }
 }
 
+/// Whether a protection change gives direct memory mapped without access its first: from then on
+/// the GPU's table has to lead to it, as `map` sees to for memory mapped with access.
+fn opens_direct(kind: VmaKind, old: u32, new: u32) -> bool {
+    kind == VmaKind::Direct && old == 0 && new != 0
+}
+
+#[cfg(test)]
+#[test]
+fn direct_memory_opened_later_is_pointed_at() {
+    assert!(opens_direct(VmaKind::Direct, 0, PROT_GPU_READ));
+    assert!(!opens_direct(VmaKind::Direct, PROT_CPU_READ, PROT_GPU_READ));
+    assert!(!opens_direct(VmaKind::Direct, 0, 0));
+    assert!(!opens_direct(VmaKind::Flexible, 0, PROT_CPU_READ));
+}
+
 pub fn win_prot(prot: u32) -> u32 {
     let cpu = prot & 7;
     let gpu_rw = prot & (PROT_GPU_READ | PROT_GPU_WRITE) != 0;
@@ -3931,8 +3946,13 @@ impl MemState {
             if v.kind == VmaKind::Reserved {
                 continue;
             }
+            let opened = opens_direct(v.kind, v.prot, prot).then_some((v.start, v.size, v.phys));
             v.prot = prot;
             host_protect(v.start, v.size, prot)?;
+            // (Mapped without access, it has no entries in the guest page table yet.)
+            if let Some((a, n, phys)) = opened {
+                crate::gpu::dmempool::mapped(a, n, phys);
+            }
         }
         self.rg_update(start, end);
         bump_gen(start, end);
