@@ -54,6 +54,60 @@ pub fn note(api: &'static str, path: &str, what: What, bytes: u64) -> bool {
     e[k] <= LOG_FIRST || trace
 }
 
+/// A step of the title's file submissions (APR), timed.
+#[derive(Clone, Copy)]
+pub enum Step {
+    /// Handed over, until its worker began it.
+    Queued,
+    /// Its commands run: the reads, and waits its records ask for.
+    Run,
+    /// A title thread's blocking wait for one. (A title that polls a result or waits for an event
+    /// is not seen here.)
+    Waited,
+}
+
+/// Per `Step` since the last report: times, ns, the longest ns.
+static STEPS: Mutex<[[u64; 3]; 3]> = Mutex::new([[0; 3]; 3]);
+
+pub fn time(step: Step, d: std::time::Duration) {
+    let ns = d.as_nanos() as u64;
+    let mut g = STEPS.lock();
+    let e = &mut g[step as usize];
+    *e = [e[0] + 1, e[1] + ns, e[2].max(ns)];
+}
+
+/// What the last report had: when, and the archive's costs.
+static LAST: Mutex<Option<(std::time::Instant, [u64; 4])>> = Mutex::new(None);
+
+/// The line of one window of `secs`: the archive's costs in it and the submissions' steps.
+fn window(secs: f64, costs: [u64; 4], steps: [[u64; 3]; 3]) -> String {
+    let secs = secs.max(0.001);
+    let mib = |b: u64| b as f64 / (1u64 << 20) as f64 / secs;
+    let ms = |ns: u64| ns as f64 / 1e6 / secs;
+    let step = |name: &str, x: [u64; 3]| format!("{name} {} times, {:.2} ms each, longest {:.1} ms", x[0], x[1] as f64 / 1e6 / x[0].max(1) as f64, x[2] as f64 / 1e6);
+    format!(
+        "    file i/o in the last {secs:.1} s: archive {:.1} MiB/s stored, {:.1} MiB/s decompressed; per second, over all threads: {:.1} ms in reads, {:.1} ms decompressing; file submissions: {}; {}; {}\n",
+        mib(costs[1]),
+        mib(costs[3]),
+        ms(costs[0]),
+        ms(costs[2]),
+        step("queued", steps[0]),
+        step("run", steps[1]),
+        step("waited for by a title thread", steps[2])
+    )
+}
+
+fn window_status() -> String {
+    let now = dsconfig::zar::COSTS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    let steps = std::mem::take(&mut *STEPS.lock());
+    let Some((at, was)) = LAST.lock().replace((std::time::Instant::now(), now)) else { return String::new() };
+    let mut d = now;
+    for (x, w) in d.iter_mut().zip(was) {
+        *x = x.saturating_sub(w);
+    }
+    window(at.elapsed().as_secs_f64(), d, steps)
+}
+
 /// One line per API with its busiest extensions (by bytes, then opens).
 pub fn status() -> String {
     let g = STATS.lock();
@@ -75,5 +129,18 @@ pub fn status() -> String {
             .collect();
         s.push_str(&format!("    file i/o ({api}): {}\n", list.join("; ")));
     }
-    s
+    drop(g);
+    s + &window_status()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_window_is_per_second() {
+        let s = super::window(2.0, [4_000_000, 2 << 20, 20_000_000, 8 << 20], [[2, 1_000_000, 900_000], [1, 3_000_000, 3_000_000], [0; 3]]);
+        assert!(s.contains("archive 1.0 MiB/s stored, 4.0 MiB/s decompressed"), "{s}");
+        assert!(s.contains("2.0 ms in reads, 10.0 ms decompressing"), "{s}");
+        assert!(s.contains("queued 2 times, 0.50 ms each, longest 0.9 ms"), "{s}");
+        assert!(s.contains("waited for by a title thread 0 times, 0.00 ms each"), "{s}");
+    }
 }
