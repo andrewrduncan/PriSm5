@@ -11127,6 +11127,117 @@ fn note_seg_use(deferred: bool, compute: bool, shadow: u64, pre: u64) {
 /// 1 MiB, 2 MiB, more (sizing `RING_SEG` and `SNAP_SEG`).
 static RING_USE: [[AtomicU64; 6]; 2] = [const { [const { AtomicU64::new(0) }; 6] }; 2];
 
+/// `DS_RING_CHECK=1` (diagnosis): commands whose SGPR data does not reach their slot's ring. Each
+/// batch starts with its ring zeroed up to what earlier ones used, so that a command reading data
+/// never written there finds zeros (an address block of zeros loads from address 0 and loses the
+/// device) and not an earlier command's. Address blocks are checked as they are bound, and the lost
+/// batch's as they stand in the ring (`lost`).
+pub(crate) mod ringcheck {
+    use super::*;
+
+    struct Ring {
+        /// The end of the data written so far, ever.
+        high: usize,
+        /// (program, offset, address block's dword, dwords, whether the program may read it)
+        cmds: Vec<(u64, u64, usize, usize, bool)>,
+        name: String,
+    }
+    static RINGS: Mutex<Option<HashMap<usize, Ring>>> = Mutex::new(None);
+
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DS_RING_CHECK").ok().as_deref() == Some("1"))
+    }
+
+    /// `DS_RING_FILL=1` (diagnosis): a new slot's ring holds `FILL` + offset in each 64-bit word, so
+    /// that an address read from data never written there names itself in the GPU's fault.
+    pub const FILL: u64 = 0x5A00_0000_0000;
+    pub fn fill() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DS_RING_FILL").ok().as_deref() == Some("1"))
+    }
+
+    /// A batch starts on the ring at `ptr` (nothing of it in use).
+    pub fn begin(ptr: *mut u8, seg: u64) {
+        let mut g = RINGS.lock();
+        if let Some(r) = g.get_or_insert_with(HashMap::new).get_mut(&(ptr as usize)) {
+            unsafe { std::ptr::write_bytes(ptr, 0, r.high.min(seg as usize)) };
+            r.cmds.clear();
+        }
+    }
+
+    /// The ring at `ptr` is used up to `end`.
+    pub fn used(name: &str, ptr: *mut u8, end: u64) {
+        let mut g = RINGS.lock();
+        let r = g.get_or_insert_with(HashMap::new).entry(ptr as usize).or_insert_with(|| Ring { high: 0, cmds: Vec::new(), name: name.to_string() });
+        r.high = r.high.max(end as usize);
+    }
+
+    /// The header and the entries of the address block at `d`: what is wrong with them.
+    fn wrong(d: &[u32], at: usize) -> Option<String> {
+        let zero = d[at] as u64 | (d[at + 1] as u64) << 32;
+        (zero != fixed().zero_va).then(|| format!("zero page {zero:#x}, not {:#x}", fixed().zero_va))
+    }
+
+    pub fn bound(name: &str, p: &Prepared, ptr: *mut u8, off: u64) {
+        let at = rdna::translate::addr_info_offset(&p.tr.plan) as usize;
+        let (spec, out) = (&p.tr.spec, &p.tr.out);
+        let entries: Vec<usize> = out.bindings.iter().filter_map(|b| if let BindingKind::Address(i) = b.kind { Some(i) } else { None }).collect();
+        let reads = spec.addresses || spec.gpu_loads != 0 || spec.gpu_res != 0 || out.guest_reads || !entries.is_empty();
+        let d = &p.sgpr_data;
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let mut say = |what: String| {
+            if SAID.fetch_add(1, Ordering::Relaxed) < 64 {
+                crate::error!("ring check: gpu[{name}] program {:#x} ({} dwords, address block at {at}): {what}", p.addr, d.len());
+            }
+        };
+        if d.len() < at + 4 {
+            say("no address block".into());
+            return;
+        }
+        if reads {
+            if let Some(w) = wrong(d, at) {
+                say(w);
+            }
+        }
+        for i in entries {
+            let e = at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
+            if d.len() < e + 3 {
+                say(format!("no entry {i}"));
+            } else if d[e] as u64 | (d[e + 1] as u64) << 32 < 1 << 20 {
+                say(format!("entry {i}: address {:#x}, {} bytes", d[e] as u64 | (d[e + 1] as u64) << 32, d[e + 2]));
+            }
+        }
+        if let Some(r) = RINGS.lock().as_mut().and_then(|g| g.get_mut(&(ptr as usize))) {
+            r.cmds.push((p.addr, off, at, d.len(), reads));
+        }
+    }
+
+    /// The device was lost: the address blocks as they stand in the rings.
+    pub fn lost() {
+        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !on() || ONCE.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let g = RINGS.lock();
+        let Some(g) = g.as_ref() else { return };
+        let (mut n, mut bad) = (0, 0);
+        for (&ptr, r) in g {
+            for &(addr, off, at, len, reads) in &r.cmds {
+                n += 1;
+                let d = unsafe { std::slice::from_raw_parts((ptr as *const u8).add(off as usize) as *const u32, len) };
+                if let Some(w) = wrong(d, at).filter(|_| reads) {
+                    bad += 1;
+                    if bad <= 32 {
+                        crate::error!("ring check: gpu[{}] program {addr:#x} at {off:#x} in its ring: {w}", r.name);
+                    }
+                }
+            }
+        }
+        crate::error!("ring check: the device was lost; {n} commands' data in {} rings looked at, {bad} wrong", g.len());
+    }
+}
+
 fn note_ring_use(ring: u64, snap: u64) {
     for (h, n) in RING_USE.iter().zip([ring, snap]) {
         if n > 0 {
@@ -11204,6 +11315,11 @@ impl Slot {
             let (ring, _mem, ring_ptr) = hal::host_buffer(RING_SEG, hal::BufUsage::STORAGE | hal::BufUsage::UNIFORM | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDIRECT)?;
             SLOT_MEM[0].fetch_add(1, Ordering::Relaxed);
             SLOT_MEM[5].fetch_add(RING_SEG, Ordering::Relaxed);
+            if ringcheck::fill() {
+                for k in 0..RING_SEG / 8 {
+                    unsafe { (ring_ptr as *mut u64).add(k as usize).write(ringcheck::FILL + 8 * k) };
+                }
+            }
             Ok(Slot {
                 cmd,
                 gcmd: cmd,
@@ -16472,6 +16588,13 @@ impl Exec {
         }
         self.recording = true;
         self.dyncache = Default::default();
+        if ringcheck::on() && self.ring_used == [0; 2] {
+            for (k, r) in self.slots[self.cur].rings.iter().enumerate() {
+                if let Some((_, ptr)) = *r {
+                    ringcheck::begin(ptr, ring_seg(k));
+                }
+            }
+        }
         self.begun_at = std::time::Instant::now();
         self.begun_mark = super::timeline::mark();
         self.begun_cycles = if self.begun_mark.is_some() { super::threadcpu::own_cycles() } else { 0 };
@@ -22122,6 +22245,11 @@ impl Exec {
             return None;
         }
         self.ring_used[which] = off + bytes;
+        if ringcheck::on() {
+            if let Some((_, ptr)) = self.slots[self.cur].rings[which] {
+                ringcheck::used(&self.name, ptr, off + bytes);
+            }
+        }
         Some(off)
     }
 
@@ -24166,6 +24294,9 @@ impl Exec {
         let len = bytes.len() as u64;
         let off = if ubo && !window { self.ring_alloc_at(which, len.next_multiple_of(16), self.ubo_align) } else { self.ring_alloc(which, len) }.ok_or("SGPR data ring exhausted")?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ring_ptr.add(off as usize), bytes.len()) };
+        if ringcheck::on() {
+            ringcheck::bound(&self.name, p, ring_ptr, off);
+        }
         // With `Spec::sgpr_pc` the whole ring, the stage adding its offset
         // (the binding then stays the same for the batch).
         let (at, range) = if pc.is_some() { (0, ring_seg(which)) } else { (off, len) };

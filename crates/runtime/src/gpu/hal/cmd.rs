@@ -439,6 +439,7 @@ pub fn checkpoint(cmd: CmdBuffer, kind: u64, value: u64) {
     G::checkpoint(cmd, kind, value)
 }
 pub fn checkpoint_report() -> String {
+    crate::gpu::exec::ringcheck::lost();
     G::checkpoint_report()
 }
 
