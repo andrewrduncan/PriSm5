@@ -3806,6 +3806,9 @@ fn note_streamed(key: &ImageKey, made: Option<&(hal::Image, hal::ImageMemory, u6
     }
 }
 
+/// An eviction candidate: its residency class, last-use flip, and image key.
+type StreamCandidate = (super::residency::Class, u64, ImageKey);
+
 /// `stream`'s state between flips.
 struct Streaming {
     flip: u64,
@@ -3815,7 +3818,7 @@ struct Streaming {
     rate: super::residency::Rate,
     walked: u64,
     /// What may go, the last first: (why, last use, key).
-    list: Vec<(super::residency::Class, u64, ImageKey)>,
+    list: Vec<StreamCandidate>,
     /// Bytes at the last walk: [textures, GPU-written], the images, and the textures' bytes used
     /// within the ages of `residency::IN_USE`.
     held: [u64; 5],
@@ -7203,7 +7206,7 @@ impl Images {
             };
             let drop = if standin {
                 let tail = if has_tail { r.image_mip_tail_size.next_multiple_of(block) } else { 0 };
-                standin_drop(drop, tail_first, tail, &level_bytes)
+                standin_drop(drop, tail_first, tail, level_bytes)
             } else {
                 drop
             };
@@ -11016,7 +11019,7 @@ impl Images {
     /// `list` (the first to go last) those with memory of their own, the longest unused first; when
     /// they do not cover it all of the least used slab whose images may all go, which then takes no
     /// more. Nothing the last `KEEP_FLIPS` used.
-    fn free_for_driver(&self, frame: u64, list: &[(super::residency::Class, u64, ImageKey)], short: u64) -> Vec<ImageKey> {
+    fn free_for_driver(&self, frame: u64, list: &[StreamCandidate], short: u64) -> Vec<ImageKey> {
         use super::residency as rs;
         let may = |k: &ImageKey, i: &Image| {
             !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(k) && frame.saturating_sub(i.used.get()) >= rs::KEEP_FLIPS
@@ -11058,7 +11061,7 @@ impl Images {
     /// have gone unused to go before others; `keep`: the flips any must have gone unused; `unused`:
     /// whether those merely unused may go (not while churning). (An unmap says nothing of
     /// an image the GPU wrote: `EVICT_AGE`.)
-    fn streamable(&self, frame: u64, rewritten: u64, keep: u64, unused: bool, ages: [u64; 5]) -> (Vec<(super::residency::Class, u64, ImageKey)>, [u64; 5], [u64; 5]) {
+    fn streamable(&self, frame: u64, rewritten: u64, keep: u64, unused: bool, ages: [u64; 5]) -> (Vec<StreamCandidate>, [u64; 5], [u64; 5]) {
         use super::residency::Class;
         let (mut held, mut in_use) = ([0, 0, self.map.len() as u64, 0, 0], [0; 5]);
         let idle: Vec<(&ImageKey, &Image)> = self
@@ -11081,7 +11084,7 @@ impl Images {
             })
             .collect();
         let fates = super::track::fates(idle.iter().map(|(_, i)| i.source));
-        let mut v: Vec<(Class, u64, ImageKey)> = idle
+        let mut v: Vec<StreamCandidate> = idle
             .into_iter()
             .zip(fates)
             .filter_map(|((k, i), fate)| {
