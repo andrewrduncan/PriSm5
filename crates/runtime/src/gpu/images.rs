@@ -5259,7 +5259,6 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     let t_detile = std::time::Instant::now();
     step_ends(t_detile, "taking the write marks");
     let g0 = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
-    let table_whole = super::cp::valid(t.base, size) && crate::mem::host_readable(t.base, size);
     let n_parts = key.levels as usize * layers as usize;
     // (A texture without its top level (`TOP_OUT`): that level is never uploaded.)
     let no_top = dropped(&key) as usize;
@@ -5275,23 +5274,43 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     };
     // Only the precise CPU path consumes residency solely for candidates.
     // GPU windows and the full-image upload checker need the complete table.
-    let narrow = !table_whole && precise && !gpu && !upload_check()
+    let narrow = precise && !gpu && !upload_check()
         && REUPLOAD_CAUSE.with(|c| matches!(c.get(), 1 | 2)) && remap_candidate_queries();
     let mut saved = 0;
-    let table_parts: Vec<bool> = if table_whole {
-        Vec::new()
-    } else {
-        (0..n_parts)
-            .map(|i| {
-                let (mip, layer) = (i / layers as usize, (i % layers as usize) as u32);
-                if narrow && !candidate(mip, layer) {
-                    saved += 1;
-                    return false;
+    let (table_whole, table_parts) = {
+        // (The parts asked about, and which they are.)
+        let (mut ask, mut which) = (Vec::with_capacity(n_parts), Vec::with_capacity(n_parts));
+        for i in 0..n_parts {
+            let (mip, layer) = (i / layers as usize, (i % layers as usize) as u32);
+            if narrow && !candidate(mip, layer) {
+                saved += 1;
+                continue;
+            }
+            let (s, n) = range(mip, layer);
+            if super::cp::valid(t.base + s, n) {
+                ask.push((t.base + s, n));
+                which.push(i);
+            }
+        }
+        if super::cp::valid(t.base, size) {
+            let (whole, known) = crate::mem::host_readable_parts(t.base, size, &ask);
+            let mut parts = Vec::new();
+            if whole {
+                saved = 0;
+            } else {
+                parts = vec![false; n_parts];
+                for (i, k) in which.into_iter().zip(known) {
+                    parts[i] = k;
                 }
-                let (s, n) = range(mip, layer);
-                super::cp::valid(t.base + s, n) && crate::mem::host_readable(t.base + s, n)
-            })
-            .collect()
+            }
+            (whole, parts)
+        } else {
+            let mut parts = vec![false; n_parts];
+            for (i, (a, n)) in which.into_iter().zip(ask) {
+                parts[i] = crate::mem::host_readable(a, n);
+            }
+            (false, parts)
+        }
     };
     if saved != 0 {
         REMAP_PART_QUERIES_SAVED.fetch_add(saved, std::sync::atomic::Ordering::Relaxed);

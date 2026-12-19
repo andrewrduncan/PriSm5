@@ -750,6 +750,20 @@ fn rg_checked(a: u64, len: u64, end: u64, b: bool) -> Option<bool> {
 }
 
 impl MemState {
+    /// Whether [a, a + len) lies in mappings whose host pages are committed and readable.
+    fn host_readable(&self, a: u64, len: u64) -> bool {
+        use crate::platform::os::Win32::System::Memory::PAGE_NOACCESS;
+        let end = a.saturating_add(len.max(1));
+        let mut p = a;
+        while p < end {
+            match self.find(p) {
+                Some(v) if v.kind != VmaKind::Reserved && win_prot(v.prot) != PAGE_NOACCESS => p = v.end(),
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// The readability map's granules over [start, end) made again from the
     /// table (under the MEM lock, after a change).
     fn rg_update(&self, start: u64, end: u64) {
@@ -1036,17 +1050,33 @@ pub fn mapped(a: u64, len: u64) -> bool {
 /// `os_readable` asks the operating system, from the table (bulk readers
 /// under `GUEST_READERS` use it from before the lock: `table_view_held`).
 pub fn host_readable(a: u64, len: u64) -> bool {
-    use crate::platform::os::Win32::System::Memory::PAGE_NOACCESS;
-    let st = MEM.lock();
-    let end = a.saturating_add(len.max(1));
-    let mut p = a;
-    while p < end {
-        match st.find(p) {
-            Some(v) if v.kind != VmaKind::Reserved && win_prot(v.prot) != PAGE_NOACCESS => p = v.end(),
-            _ => return false,
-        }
+    // (The map's "readable" stands, as for `readable`: any access bit makes the host's pages
+    // readable, `win_prot`.)
+    if crate::gpu::tune::r2() && rg_readable(a, len) == Some(true) {
+        return true;
     }
-    true
+    MEM.lock().host_readable(a, len)
+}
+
+/// `host_readable` of [a, a + len) and, when that is not readable as a whole, of each of `parts`
+/// (address, bytes): the table's lock is taken once at most, for what the readability map does
+/// not call readable. Changes hold that lock through the kernel's calls, and GTA VI maps and
+/// unmaps its streamed memory all the time: taking the lock for each of a texture's dozen parts,
+/// the slow uploads spent 13 ms on average here (154 of them in four minutes, 2026-12-19).
+pub fn host_readable_parts(a: u64, len: u64, parts: &[(u64, u64)]) -> (bool, Vec<bool>) {
+    let by_map = |a: u64, n: u64| crate::gpu::tune::r2() && rg_readable(a, n) == Some(true);
+    if by_map(a, len) {
+        return (true, Vec::new());
+    }
+    let mut known: Vec<bool> = parts.iter().map(|&(a, n)| by_map(a, n)).collect();
+    let st = MEM.lock();
+    if st.host_readable(a, len) {
+        return (true, Vec::new());
+    }
+    for (k, &(a, n)) in known.iter_mut().zip(parts) {
+        *k = *k || st.host_readable(a, n);
+    }
+    (false, known)
 }
 
 /// The mapped, readable mapping containing `a` as [start, end), if any.
@@ -4153,6 +4183,9 @@ mod tests {
         MEM.lock().rg_update(a, end);
         assert_eq!(readable_to(a, end), end, "by the map");
         assert_eq!(readable_to(a, end + 0x10_0000), end, "and no further");
+        assert_eq!(host_readable_parts(a, n * RG_GRAN, &[(a, 1)]), (true, vec![]), "readable as a whole");
+        let parts = [(a, RG_GRAN), (end - 0x1000, 0x2000), (end, 1), (end - 1, 1)];
+        assert_eq!(host_readable_parts(a, (n + 1) * RG_GRAN, &parts), (false, vec![true, false, false, true]), "part by part");
         {
             let mut st = MEM.lock();
             for k in 0..n {
