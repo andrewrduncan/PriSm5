@@ -42,10 +42,9 @@
 mod cnt;
 mod crypto;
 mod io;
-// (Packages use `kraken::decode_block`, for headerless block payloads; its self-framed
-// `decompress` is not needed here.)
-#[allow(dead_code)]
 mod kraken;
+/// Decode a self-framed Kraken stream into an exactly sized destination.
+pub use kraken::decompress as decompress_kraken_stream;
 mod mount;
 mod naps;
 mod pfs;
