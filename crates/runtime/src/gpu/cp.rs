@@ -2150,8 +2150,17 @@ pub static QUIET_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub static MDI_DRAWS: AtomicU64 = AtomicU64::new(0);
 pub static MDI_COUNT_FROM_MEMORY: AtomicU64 = AtomicU64::new(0);
 /// Indexed indirect draws whose arguments ran past the bound index buffer
-/// (`Cp::checked_index_args`): [dropped, drawn as read again].
-pub static ARGS_BEYOND: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// (`Cp::checked_index_args`): [dropped, drawn as read again, dropped at once
+/// for drawing no index (`empty_index_args`)].
+pub static ARGS_BEYOND: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// An indexed indirect draw record that draws no index (count 0), past its index buffer only by its
+/// first index: GTA's culling leaves records it emptied as [0, 1, 0x7fffffff, 0, 0] (io1:
+/// 2,926 of them, none ever read otherwise). Dropped at once: read again for 2 ms each, as
+/// records the GPU had not written yet are, they held the graphics CP ~5.9 s in one run.
+fn empty_index_args(w: &[u32; 5]) -> bool {
+    w[0] == 0
+}
 
 fn promises_on() -> bool {
     super::tune::promises()
@@ -6811,6 +6820,10 @@ impl Cp {
         if !self.index_args_past(&w) {
             return Some(w);
         }
+        if empty_index_args(&w) {
+            ARGS_BEYOND[2].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         super::exec::watch_note(|| format!("{} (a guarded draw record read: {w:?})", self.name), a, 20);
         super::exec::watch_dump(&format!("the guarded record at {a:#x}"));
         let t0 = Instant::now();
@@ -9543,6 +9556,21 @@ fn draw_index_reg(word: u32, i: u32) -> Option<(u32, u32)> {
 mod tests {
     /// A new queue's context holds the clear-state values: colour writes in normal mode
     /// (CB_COLOR_CONTROL 0x202) before any packet sets them.
+    /// An emptied indexed indirect record (no index, its first index past the buffer: GTA's
+    /// culling) is dropped at once, counted apart; one that draws inside the buffer is drawn.
+    #[test]
+    fn an_empty_indexed_record_past_its_buffer_is_dropped_at_once() {
+        use std::sync::atomic::Ordering;
+        let mut cp = super::Cp::new("test-gfx", false);
+        cp.index_count = 717_312;
+        let before = super::ARGS_BEYOND[2].load(Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        assert_eq!(cp.checked_index_args(0, [0, 1, 0x7fff_ffff, 0, 0]), None);
+        assert!(super::ARGS_BEYOND[2].load(Ordering::Relaxed) > before, "counted as empty");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(cp.checked_index_args(0, [36, 1, 600, 0, 0]), Some([36, 1, 600, 0, 0]));
+    }
+
     #[test]
     fn a_new_queue_starts_in_the_clear_state() {
         let cp = super::Cp::new("test-gfx", false);

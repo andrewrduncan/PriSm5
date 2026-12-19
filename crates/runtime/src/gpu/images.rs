@@ -130,6 +130,49 @@ fn textures_written_again_and_again_are_live() {
     assert!(!r.live(900));
 }
 
+/// A memo made for one call (stale) misses under its own reason (8), apart from the GPU-written
+/// images' generation (3); a current one holds.
+#[test]
+fn a_memo_for_one_call_misses_apart_from_generation_moves() {
+    use std::sync::atomic::Ordering::Acquire;
+    let t = Tsharp { base: 0x7_7000_0000, ..Tsharp::decode(&[0; 8]) };
+    let m = ViewMemo {
+        frame: 5,
+        gpu_gen: GPU_IMAGES_GEN.load(Acquire),
+        base_gen: base_gen(t.base).load(Acquire),
+        region: None,
+        region_gen: 0,
+        stale: false,
+        view: hal::ImageView::default(),
+        image: hal::Image::default(),
+        used: UseStamp::new(5),
+    };
+    assert_eq!(m.miss(&t, 5, false), 0);
+    assert_eq!(ViewMemo { stale: true, ..m }.miss(&t, 5, false), 8);
+    assert_eq!(ViewMemo { gpu_gen: m.gpu_gen.wrapping_sub(1), ..m }.miss(&t, 5, false), 3);
+    assert_eq!(m.miss(&t, 6, false), 2);
+}
+
+/// Memos of views onto a GPU-written image at the T#'s address under another key hold like the
+/// image's own (`DS_MEMO_GPU_ALIAS=0`: made for one call, as before).
+fn memo_gpu_alias() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_MEMO_GPU_ALIAS").ok().as_deref() != Some("0"))
+}
+
+/// A texture's borrow counts in its address's bucket while it lasts; others' buckets stay empty.
+#[test]
+fn borrow_buckets_count_their_textures() {
+    let t = Tsharp { base: 0x7_6543_2100, ..Tsharp::decode(&[0; 8]) };
+    let b = borrow_bucket(t.base);
+    let before = b.load(std::sync::atomic::Ordering::Acquire);
+    b.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    assert_ne!(b.load(std::sync::atomic::Ordering::Acquire), 0);
+    b.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    assert_eq!(b.load(std::sync::atomic::Ordering::Acquire), before);
+    assert!(!maybe_borrowed(std::iter::empty()));
+}
+
 /// `DS_CMP_ALWAYS=1` (diagnosis): comparison samplers always pass (`ImageCache::sampler`).
 fn cmp_always() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -138,13 +181,15 @@ fn cmp_always() -> bool {
 
 impl ViewMemo {
     /// 0 when it holds for `t` in `frame`, else why not (`memo_note`'s kinds: 2 another frame,
-    /// 3 the GPU-written images changed (or it was made stale), 7 an image at its address
-    /// changed, 4 its region changed).
+    /// 3 the GPU-written images changed, 8 it was made for one call (stale), 7 an image at its
+    /// address changed, 4 its region changed).
     fn miss(&self, t: &Tsharp, frame: u64, any_frame: bool) -> usize {
         use std::sync::atomic::Ordering::Acquire;
         if !(any_frame || self.frame == frame) {
             2
-        } else if self.stale || self.gpu_gen != GPU_IMAGES_GEN.load(Acquire) {
+        } else if self.stale {
+            8
+        } else if self.gpu_gen != GPU_IMAGES_GEN.load(Acquire) {
             3
         } else if self.base_gen != base_gen(t.base).load(Acquire) {
             7
@@ -900,8 +945,9 @@ fn tls<R>(f: impl FnOnce(&mut Tls) -> R) -> R {
 /// not memoized, other frame, image-cache generation moved, write-tracking
 /// generation moved], key lookups [hit, miss], and the generations at the
 /// last `profile reset` [lookup, tracking].
-/// [7]: views missed as an image at their address changed (split from [3]).
-static MEMO_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// [7]: views missed as an image at their address changed (split from [3]); [8]: as their memo
+/// was made for one call only (`ViewMemo::stale`, split from [3]).
+static MEMO_STATS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 static GPU_GEN_AT_RESET: [std::sync::atomic::AtomicU64; GPU_GEN_CAUSES.len()] = [const { std::sync::atomic::AtomicU64::new(0) }; GPU_GEN_CAUSES.len()];
 static MEMO_GENS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 static TRACK_WHY_AT_RESET: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
@@ -931,12 +977,13 @@ pub fn reset_memo_stats() {
 pub fn memo_stats_line() -> String {
     let s: Vec<u64> = MEMO_STATS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
     format!(
-        "    image memos: views hit {}, missed {} (not memoized {}, other frame {}, GPU-written images changed {}, an image at the address changed {}, write tracking changed {}); GPU-written images' generation moved by: {}; keys hit {}, missed {}; generations since reset: image cache {}, write tracking {} (forced dirty, page not writable, CPU write fault, host write, GPU write, remap: {:?})\n",
+        "    image memos: views hit {}, missed {} (not memoized {}, other frame {}, GPU-written images changed {}, made for one call (no tracked region known: aliases, new images) {}, an image at the address changed {}, write tracking changed {}); GPU-written images' generation moved by: {}; keys hit {}, missed {}; generations since reset: image cache {}, write tracking {} (forced dirty, page not writable, CPU write fault, host write, GPU write, remap: {:?})\n",
         s[0],
-        s[1] + s[2] + s[3] + s[4] + s[7],
+        s[1] + s[2] + s[3] + s[4] + s[7] + s[8],
         s[1],
         s[2],
         s[3],
+        s[8],
         s[7],
         s[4],
         GPU_GEN_CAUSES
@@ -5306,6 +5353,21 @@ pub fn any_borrowed() -> bool {
     BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed) != 0
 }
 
+/// Borrowed textures by their address's bucket (`borrow_bucket`): a command none of whose
+/// textures falls in a counted bucket borrows nothing, and need not take the cache's lock to
+/// look (`check_borrowed` ran for every command while any texture was borrowed: 4.5 s of
+/// waits for the lock in a 4-minute GTA VI run, shA).
+static BORROW_BUCKETS: [std::sync::atomic::AtomicU32; 4096] = [const { std::sync::atomic::AtomicU32::new(0) }; 4096];
+
+fn borrow_bucket(base: u64) -> &'static std::sync::atomic::AtomicU32 {
+    &BORROW_BUCKETS[((base >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize]
+}
+
+/// Whether one of the textures `ts` may be borrowed (false: none is; true: look under the lock).
+pub fn maybe_borrowed<'a>(mut ts: impl Iterator<Item = &'a Tsharp>) -> bool {
+    any_borrowed() && ts.any(|t| borrow_bucket(t.base).load(std::sync::atomic::Ordering::Acquire) != 0)
+}
+
 /// `DS_BORROW_WRITTEN=0`: a texture GPU work writes through buffers is uploaded by the CPU once
 /// that work is done, as before 2026-12-17.
 pub fn borrow_written_on() -> bool {
@@ -8925,7 +8987,9 @@ impl Images {
         // (The reload reads memory as the CPU left it: writes before it are no news.)
         super::track::take_dirty(region);
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        self.borrowed.insert(key, Borrowed { region, checked: frame });
+        if self.borrowed.insert(key, Borrowed { region, checked: frame }).is_none() {
+            borrow_bucket(key.base).fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         BORROWED_NOW.store(self.borrowed.len(), std::sync::atomic::Ordering::Relaxed);
         BORROWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
@@ -8970,6 +9034,7 @@ impl Images {
     /// `key` is no longer borrowed: given back, gone, or drawn or stored into (then the GPU's).
     fn end_borrow(&mut self, key: &ImageKey) -> Option<u32> {
         let b = self.borrowed.remove(key)?;
+        borrow_bucket(key.base).fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         BORROWED_NOW.store(self.borrowed.len(), std::sync::atomic::Ordering::Relaxed);
         Some(b.region)
     }
@@ -12828,7 +12893,13 @@ impl Images {
         let found = key.and_then(|k| self.lookup(&k, false)).and_then(|(k, _)| self.map.get(&k)).filter(|i| i.image == r.1);
         let region = found.and_then(|i| i.source_gen);
         let live = found.is_some_and(|i| self.rewritten.get(&i.key).is_some_and(|w| w.live(frame)));
-        let stale = live || found.is_none() || region.is_some() && !region.zip(region_before).is_some_and(|(a, b)| std::ptr::eq(a, b));
+        // A view onto a GPU-written image at the T#'s own address under another key (a format
+        // alias of a render target): no region to watch, and none needed, as for the GPU-written
+        // image's own key; the memo keeps to GPU_IMAGES_GEN and the address's `base_gen`, which
+        // every change of such an image moves. (Made for one call before: ~215 full lookups a
+        // flip under the lock in GTA VI, bud1.)
+        let gpu_alias = found.is_none() && memo_gpu_alias() && self.by_base.get(&t.base).is_some_and(|ks| ks.iter().any(|k| self.map.get(k).is_some_and(|i| i.image == r.1 && i.gpu_written)));
+        let stale = live || (found.is_none() && !gpu_alias) || region.is_some() && !region.zip(region_before).is_some_and(|(a, b)| std::ptr::eq(a, b));
         let m = ViewMemo { frame, gpu_gen, base_gen: bgen, region, region_gen: rgen, stale, view: r.0, image: r.1, used: r.2 };
         if self.view_memo.len() >= MEMO_CAP {
             self.view_memo.clear();
