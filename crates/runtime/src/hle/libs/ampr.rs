@@ -1826,7 +1826,7 @@ mod io_tests {
             let mut marker = 0u64;
             let mut records = read_rec(id, destination, bytes.len() as u64, 0);
             records.extend_from_slice(&fixed_rec(op::WRITE_ADDR, 0, 0, &mut marker as *mut u64 as u64, 1));
-            let submission = Submission { id: 1, cb: 0, records, result: 0 };
+            let submission = Submission { id: 1, cb: 0, records, result: 0, at: std::time::Instant::now() };
             assert_eq!(execute(&submission), (0, 0));
             assert_eq!(marker, 1);
             assert_eq!(std::slice::from_raw_parts(destination as *const u8, bytes.len()), bytes);
