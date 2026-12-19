@@ -34,7 +34,8 @@
 //! pipeline's, applied with it (`setDepthClipMode`).
 //!
 //! **Draws.** Direct and indirect draws map onto Metal's. Triangle fans become indexed lists
-//! (indices made on the CPU, or by a small kernel from the draw's index buffer). Draws with a count
+//! (indices made on the CPU, or by a small kernel from the draw's index buffer). Indirect draws of
+//! rect lists and fans have their arguments rewritten by a kernel (`indirect_shapes`). Draws with a count
 //! in a buffer, and indirect draws of mesh pipelines, run a small kernel first that writes the
 //! draws' arguments (zero past the count) or mesh threadgroup counts and descriptions.
 
@@ -239,7 +240,13 @@ pub(super) fn rect_list_msl(msl: &str, zeros: u32) -> Result<String, String> {
         if line.contains("[[position") {
             position = Some(name.to_string());
         }
-        members.push(name.to_string());
+        // (An array after the attribute, `float gl_ClipDistance [[clip_distance]] [2]`: combined
+        // an element at a time.)
+        let len = match line.rsplit_once("]] [") {
+            Some((_, n)) => Some(n.trim_end_matches(']').parse::<u32>().map_err(|_| format!("rect list: output {line}"))?),
+            None => None,
+        };
+        members.push((name.to_string(), len));
     }
     let pos = position.ok_or("rect list: no position output")?;
     let mut added = String::new();
@@ -256,7 +263,13 @@ pub(super) fn rect_list_msl(msl: &str, zeros: u32) -> Result<String, String> {
     out.push_str(&plain.join(", "));
     out.push_str(&msl[close..]);
     let body = |vid: &str| format!("main0_body({})", call_args.join(", ").replace("VID", vid));
-    let combine: String = members.iter().map(|m| format!("    o.{m} = o1.{m} + o2.{m} - o0.{m};\n")).collect();
+    let combine: String = members
+        .iter()
+        .flat_map(|(m, len)| match len {
+            None => vec![format!("    o.{m} = o1.{m} + o2.{m} - o0.{m};\n")],
+            Some(n) => (0..*n).map(|i| format!("    o.{m}[{i}] = o1.{m}[{i}] + o2.{m}[{i}] - o0.{m}[{i}];\n")).collect(),
+        })
+        .collect();
     out.push_str(&format!(
         "\nstruct RectDraw {{ uint first; uint index_size; int base_vertex; uint pad; }};\n\
          static inline uint rect_vertex(constant RectDraw& d, device const uint* idx, uint n)\n{{\n\
@@ -323,6 +336,9 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
     if let Some(c) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return Ok(c.0.clone());
     }
+    // (Big programs a few at a time, and `DS_COMPILE_WORKERS`, as on Vulkan: `compile::big_permit`.)
+    let _big = crate::gpu::compile::big_permit(b.stages.iter().map(|s| s.spirv.len()).sum());
+    let _permit = crate::gpu::compile::driver_permit();
     let find = |k: StageKind| b.stages.iter().find(|s| s.kind == k);
     if b.patches || find(StageKind::TessControl).is_some() || find(StageKind::TessEval).is_some() {
         return Err("tessellation stages are not supported on Metal (the per-vertex route uses a mesh stage)".into());
@@ -1105,8 +1121,8 @@ fn note_route(route: &Route, call: &Call) {
 }
 
 /// The kernels draws run first (module documentation).
-fn draw_kernels() -> Result<&'static [Compiled; 4], String> {
-    static K: OnceLock<Result<[Compiled; 4], String>> = OnceLock::new();
+fn draw_kernels() -> Result<&'static [Compiled; 6], String> {
+    static K: OnceLock<Result<[Compiled; 6], String>> = OnceLock::new();
     K.get_or_init(|| {
         let src = "#include <metal_stdlib>\nusing namespace metal;\n\
             // Indirect draw arguments up to a count: a.x stride (words), a.y draws, a.z words per draw.\n\
@@ -1168,13 +1184,52 @@ fn draw_kernels() -> Result<&'static [Compiled; 4], String> {
                 dst[t * 3u] = fan_index(idx, a.z, a.x + t + 1u);\n\
                 dst[t * 3u + 1u] = fan_index(idx, a.z, a.x + t + 2u);\n\
                 dst[t * 3u + 2u] = fan_index(idx, a.z, a.x);\n\
+            }\n\
+            // Indirect draws of rect lists and triangle fans as Metal's (`indirect_shapes`). p[0]: x stride\n\
+            // (words), y draws, z indexed, w 0 rect list, 1 fan; p[1]: x a count is given, y indices before\n\
+            // the bound offset in its word, z index size (1 16-bit, 2 32-bit), w triangles a fan may have.\n\
+            static inline void ind_draw(device const uint* src, device const uint* cnt, constant uint4* p, uint i, thread uint& count, thread uint& inst, thread uint& first, thread uint& voff, thread uint& finst) {\n\
+                uint n = p[1].x != 0u ? min(cnt[0], p[0].y) : p[0].y;\n\
+                device const uint* s = src + i * p[0].x;\n\
+                count = s[0]; inst = s[1]; first = s[2]; voff = 0u;\n\
+                if (p[0].z != 0u) { voff = s[3]; finst = s[4]; } else { finst = s[3]; }\n\
+                if (i >= n) { count = 0u; inst = 0u; }\n\
+            }\n\
+            // Per draw 8 words: a rect list's non-indexed arguments (six vertices a rect) and its RectDraw\n\
+            // description; a fan's indexed arguments (its list: the fan pattern, or `indirect_fans`').\n\
+            kernel void indirect_args(device const uint* src [[buffer(0)]], device const uint* cnt [[buffer(1)]], device uint* dst [[buffer(2)]], constant uint4* p [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n\
+                if (i >= p[0].y) return;\n\
+                uint count, inst, first, voff, finst;\n\
+                ind_draw(src, cnt, p, i, count, inst, first, voff, finst);\n\
+                device uint* d = dst + i * 8u;\n\
+                bool ix = p[0].z != 0u;\n\
+                if (p[0].w == 0u) {\n\
+                    d[0] = count / 3u * 6u; d[1] = inst; d[2] = 0u; d[3] = finst;\n\
+                    d[4] = ix ? first + p[1].y : first; d[5] = ix ? p[1].z : 0u; d[6] = ix ? voff : 0u; d[7] = 0u;\n\
+                } else {\n\
+                    uint tris = min(count >= 3u ? count - 2u : 0u, p[1].w);\n\
+                    d[0] = tris * 3u; d[1] = inst; d[2] = ix ? i * p[1].w * 3u : 0u; d[3] = ix ? voff : first; d[4] = finst;\n\
+                    d[5] = 0u; d[6] = 0u; d[7] = 0u;\n\
+                }\n\
+            }\n\
+            // Indexed fans' lists (32-bit indices): thread g makes triangle g % p[1].w of draw g / p[1].w.\n\
+            kernel void indirect_fans(device const uint* src [[buffer(0)]], device const uint* cnt [[buffer(1)]], device uint* dst [[buffer(2)]], constant uint4* p [[buffer(3)]], device const uint* idx [[buffer(4)]], uint g [[thread_position_in_grid]]) {\n\
+                uint cap = p[1].w, i = g / cap, t = g % cap;\n\
+                if (i >= p[0].y) return;\n\
+                uint count, inst, first, voff, finst;\n\
+                ind_draw(src, cnt, p, i, count, inst, first, voff, finst);\n\
+                if (t >= min(count >= 3u ? count - 2u : 0u, cap)) return;\n\
+                uint at = first + p[1].y;\n\
+                dst[g * 3u] = fan_index(idx, p[1].z, at + t + 1u);\n\
+                dst[g * 3u + 1u] = fan_index(idx, p[1].z, at + t + 2u);\n\
+                dst[g * 3u + 2u] = fan_index(idx, p[1].z, at);\n\
             }\n";
         let l = lib(src, "draw kernels")?;
         let k = |name: &str| -> Result<Compiled, String> {
             let state = device().dev.newComputePipelineStateWithFunction_error(&*function(&l, name)?).map_err(|e| format!("{name}: {}", e.localizedDescription()))?;
             Ok(Compiled { simd: 32, state, layout: Default::default(), local: MTLSize { width: 64, height: 1, depth: 1 }, push_constants: false, dispatch_base: false })
         };
-        Ok([k("count_args")?, k("mesh_args")?, k("fan_list")?, k("restart_list")?])
+        Ok([k("count_args")?, k("mesh_args")?, k("fan_list")?, k("restart_list")?, k("indirect_args")?, k("indirect_fans")?])
     })
     .as_ref()
     .map_err(|e| e.clone())
@@ -1221,6 +1276,70 @@ fn index_words(s: &GfxState) -> Option<(u64, u32, u32)> {
     let (a, _, _, size) = index_buffer(s)?;
     let skip = ((a % 4) / size as u64) as u32;
     Some((a - a % 4, skip, if size == 2 { 1 } else { 2 }))
+}
+
+/// Triangles a fan drawn indirectly may have (more are left out): the fan pattern's, and the most
+/// an indexed fan's list holds for all of one call's draws.
+const FAN_TRIS: u32 = 1 << 16;
+
+/// The fan pattern: triangle t (t + 1, t + 2, 0), 32-bit, for fans without indices drawn
+/// indirectly (the draw's first vertex its base vertex).
+fn fan_pattern() -> u64 {
+    static P: OnceLock<u64> = OnceLock::new();
+    *P.get_or_init(|| {
+        let b = Metal::create_buffer(FAN_TRIS as u64 * 12, BufUsage::INDEX | BufUsage::STORAGE, Placement::Host).expect("Metal: fan pattern");
+        let idx: Vec<u32> = (0..FAN_TRIS).flat_map(|t| [t + 1, t + 2, 0]).collect();
+        unsafe { std::ptr::copy_nonoverlapping(idx.as_ptr() as *const u8, b.ptr, idx.len() * 4) };
+        let a = buffer_gpu_address(b.buffer);
+        // (Kept for the process.)
+        std::mem::forget(b);
+        a
+    })
+}
+
+/// Indirect draws of rect lists or triangle fans made Metal's (`indirect_shapes`): per draw 32
+/// bytes at `args` (`indirect_args`), and the 32-bit list fans are drawn from with its length.
+#[derive(Clone, Copy)]
+struct Shapes {
+    args: u64,
+    index_words: u64,
+    fan_list: Option<(u64, usize)>,
+}
+
+/// Kernels turn the indirect draws of a rect-list pipeline or of triangle fans, whose counts only
+/// the GPU knows, into Metal draws: a rect list's six vertices a rect with its description, a fan
+/// an indexed list (the fan pattern, or a list made from the draw's indices, `indirect_fans`).
+#[allow(clippy::too_many_arguments)]
+fn indirect_shapes(r: &mut Rec, rect: bool, args: (Buffer, u64), stride: u32, max: u32, count: Option<(Buffer, u64)>, indexed: bool, ib: Option<(u64, usize, MTLIndexType, u32)>) -> Option<Shapes> {
+    let k = draw_kernels().ok()?;
+    let src = buffer_gpu_address(args.0);
+    if src == 0 || max == 0 {
+        return None;
+    }
+    let cnt = count.map_or(0, |c| buffer_gpu_address(c.0) + c.1);
+    let (words, skip, size) = if indexed { index_words(&r.gfx)? } else { (nulls().gpu, 0, 0) };
+    let cap = match (rect, ib) {
+        (true, _) => 0,
+        (false, Some((_, len, _, bytes))) => (FAN_TRIS / max).min((len / bytes as usize).saturating_sub(2) as u32).max(1),
+        (false, None) => FAN_TRIS,
+    };
+    let out = r.ring.alloc(max as u64 * 32, RING_ALIGN);
+    let mut p = [0u8; 32];
+    p[..16].copy_from_slice(&words4([stride / 4, max, indexed as u32, !rect as u32]));
+    p[16..].copy_from_slice(&words4([count.is_some() as u32, skip, size, cap]));
+    let p = r.ring.write(&p);
+    prepass(r, &k[4], max, [src + args.1, cnt, out.gpu, p.gpu, 0]);
+    let fan_list = match (rect, indexed) {
+        (true, _) => None,
+        (false, false) => Some((fan_pattern(), FAN_TRIS as usize * 12)),
+        (false, true) => {
+            let len = max as u64 * cap as u64 * 12;
+            let list = r.ring.alloc(len, RING_ALIGN);
+            prepass(r, &k[5], max * cap, [src + args.1, cnt, list.gpu, p.gpu, words]);
+            Some((list.gpu, len as usize))
+        }
+    };
+    Some(Shapes { args: out.gpu, index_words: words, fan_list })
 }
 
 pub(super) fn draw(r: &mut Rec, call: Call) {
@@ -1273,6 +1392,7 @@ pub(super) fn draw(r: &mut Rec, call: Call) {
     // Work in compute encoders first (the pass's encoder ends and reopens).
     let mut fan = None;
     let mut counted = None;
+    let mut shapes = None;
     match call {
         Call::Direct { count, first, indexed: true, .. } if topology == Topology::TriangleFan => {
             let Ok(k) = draw_kernels() else { return };
@@ -1283,9 +1403,11 @@ pub(super) fn draw(r: &mut Rec, call: Call) {
             prepass(r, &k[2], tris, [words, 0, out.gpu, a.gpu, 0]);
             fan = Some((out.gpu, tris));
         }
-        Call::Indirect { .. } if g.route == Route::Rect || topology == Topology::TriangleFan => {
-            once!("metal: indirect draws of rect lists or triangle fans are not supported yet; skipped");
-            return;
+        Call::Indirect { args, stride, max, count, indexed } if g.route == Route::Rect || topology == Topology::TriangleFan => {
+            shapes = indirect_shapes(r, g.route == Route::Rect, args, stride, max, count, indexed, ib);
+            if shapes.is_none() {
+                return;
+            }
         }
         Call::Indirect { args, stride, max, count: Some(cnt), indexed } => {
             let Ok(k) = draw_kernels() else { return };
@@ -1348,6 +1470,20 @@ pub(super) fn draw(r: &mut Rec, call: Call) {
                     e.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength_instanceCount_baseVertex_baseInstance(prim, count as usize, ty, a + skip, len.saturating_sub(skip as usize), instances as usize, vertex_offset as isize, first_instance as usize)
                 },
                 None => unsafe { e.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(prim, first as usize, count as usize, instances as usize, first_instance as usize) },
+            }
+        }
+        Call::Indirect { max, .. } if shapes.is_some() => {
+            let s: Shapes = shapes.unwrap();
+            for i in 0..max as u64 {
+                let at = s.args + i * 32;
+                match s.fan_list {
+                    None => unsafe {
+                        r.vtable.setAddress_atIndex(at + 16, 2);
+                        r.vtable.setAddress_atIndex(s.index_words, 3);
+                        e.drawPrimitives_indirectBuffer(MTLPrimitiveType::Triangle, at);
+                    },
+                    Some((list, len)) => unsafe { e.drawIndexedPrimitives_indexType_indexBuffer_indexBufferLength_indirectBuffer(MTLPrimitiveType::Triangle, MTLIndexType::UInt32, list, len, at) },
+                }
             }
         }
         Call::Indirect { args, stride, max, .. } => {

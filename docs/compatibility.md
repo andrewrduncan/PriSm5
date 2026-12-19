@@ -54,6 +54,7 @@ Any other PS5 game can be chosen, but it is untested.
 - **How far it gets:** gameplay, with saves resumed. It is the only game with a profile of its own.
 - **Frame rate:** in the Outpost Passage, 60 fps on the RX 9070 XT (2026-12-16; 57 to 60 read from a .zar archive, 2026-12-17) and about 39 fps on the Radeon 8060S (2026-12-17). With the limit off it reached 88 fps on the RX 9070 XT (2026-12-13). 27.4 fps at 1080p, and 31.5 fps at 720p with MetalFX, on the M4 Max (2026-12-13).
 - **Known problems:** a faint flicker in the first level's opening tunnel, now rare (RX 9070 XT, 2026-12-17). More are in [known issues](known-issues.md).
+- **Memory:** the picture corruption seen with a simulated 8 GB graphics memory limit in v0.3.0 is fixed in `main` (`1f162087`). Two short gameplay runs passed at that limit; a third lost the graphics device. One 26-minute run passed with 11,800 MiB graphics memory and 15,900 MiB host graphics memory caps (2026-12-19). A real card at those limits has yet to be tested.
 - **Builds:** `de726066` (Radeon 8060S), `8f8de606` (RX 9070 XT), `bb4ae772` (M4 Max).
 - **Windows:** inherited from Regaliant. PriSm5's own changes have not been tested on Windows hardware.
 
@@ -72,6 +73,7 @@ Any other PS5 game can be chosen, but it is untested.
 
 - **How far it gets:** the opening movies, the menus and races, which can be driven with a controller. Most tests drive the first lap of one track; every track open in Arcade was driven by hand on 2026-12-17, with a newer development build.
 - **Frame rate:** on the RX 9070 XT, about 45 to 48 fps while driving at full throttle, and the game's own limit of 60 with the car parked (2026-12-17). The day before it ran at 9 to 15 fps there. About 20 fps parked on the Radeon 8060S (2026-12-16, not measured since). The game picks its own render size: the race was drawn at 1280x720 and scaled to 4K by the game.
+- **Memory:** a simulated 8 GB graphics memory and 8,000 MiB host graphics memory limit produced black frames and broken races (2026-12-19). A fix is still being worked on.
 - **Known problems:** short freezes, in some runs over a second, where the view cuts: a crash, and the start of a race; up to three seconds while a race loads or ends. A track driven for the first time stutters through its first lap while its shaders are translated (13 fps over the worst half minute, 2026-12-17), and less after it. The game now takes itself as fully installed, so the campaign is open in its menu (2026-12-17); it has not been played yet. In a few runs the picture turns white at the start of the race and stays so; the cause is not known. After a crash the car shows as a coarse grid of dots instead of a smooth fade. Digits of the speed display are missing at times. The flicker of shadows and lights seen until 2026-12-16 is mostly gone.
 - **Builds:** `82eb611c` and a development build on top of `ff4d293c` (RX 9070 XT), `132ca7c2` (Radeon 8060S).
 
@@ -101,15 +103,15 @@ Any other PS5 game can be chosen, but it is untested.
 
 ### Grand Theft Auto VI
 
-<img src="images/games/gta-6-1.jpg" alt="Grand Theft Auto VI: the prison corridor, with ray tracing" width="400"> <img src="images/games/gta-6-2.jpg" alt="Grand Theft Auto VI: the cell window, with ray tracing" width="400">
+<img src="images/games/gta-6-1.jpg" alt="Grand Theft Auto VI: the prison corridor, with ray tracing" width="400"> <img src="images/games/gta-6-2.jpg" alt="Grand Theft Auto VI: the cell window, with ray tracing" width="400"> <img src="images/games/gta-6-3.jpg" alt="Grand Theft Auto VI: a boat on open water, with ray tracing" width="400">
 
-The support is in `main` and not in a release yet. Its speed, pictures and checks below are from a development branch that is ahead of `main`; `main` itself has not been measured with this game.
+The support is in `main` and in version 0.3.0. Its speed, pictures and checks below are from a development branch that is ahead of both, which have not been measured with this game themselves.
 
 - **How far it gets:** the intro video, the start screen, the pause menu and settings, the opening cutscenes and gameplay in the prison opening: the cell, the corridor and the common room. One run, driven by hand with ray tracing off, went on through the office cutscene into the next chapter's outdoor cutscenes (2026-12-19). Nothing after that has been tested.
 - **Ray tracing:** the game is built around it for its lighting, so it is on by default in the development branch. On AMD it uses the card's own ray tests through a patched RADV driver; other Vulkan devices do the same tests with ordinary shader arithmetic, which is slower.
 - **Setting it needs:** start it with `DS_GTA_SLOT_FIX=1` in the environment. Without it the game crashed shortly after its title screen in 3 of 8 runs (2026-12-18). The setting edits a few bytes of the game's code in memory, so it is off by default.
 - **Frame rate:** on the RX 9070 XT with ray tracing on, about 12 fps standing at the cell window (10.8 with PriSm5's GPU profiling on), up to 15 while moving around in the cell and about 10 in the corridor (2026-12-19). With it off, 13 to 17 fps at the window. The picture is 3840x2160, drawn by the game at 2560x1440. The intro video and start screen run at 30.
-- **Known problems:** it is slow throughout. The opening cutscenes run at 1 to 5 fps while shaders are compiled, and parts of a scene can arrive late: the bar's room was missing for the first seconds of its cutscene. The first start with a new build or graphics driver compiles for minutes. With ray tracing on, the common room is dark apart from its lit walls; whether that is right is not known. With it off, eyes glow white, windows glow orange and floors show blotches; with it on, these are gone in the scenes compared (2026-12-19). The outdoor scenes have not been checked with it on.
+- **Known problems:** it is slow throughout. The opening cutscenes run at 1 to 5 fps while shaders are compiled, and parts of a scene can arrive late: the bar's room was missing for the first seconds of its cutscene. The first start with a new build or graphics driver compiles for minutes. When graphics memory runs short the world can turn black with only the on-screen display left; it was seen on the 16 GB RX 9070 XT, and pausing the game brought the picture back. A memory-budget fix is in `main` (`c8d218a1`, 2026-12-19). It passed the four-game regression suite on the Radeon 8060S; the GTA VI case still needs confirmation on that build. With ray tracing on, the common room is dark apart from its lit walls; whether that is right is not known. With it off, eyes glow white, windows glow orange and floors show blotches; with it on, these are gone in the scenes compared (2026-12-19). The outdoor scenes have not been checked with it on.
 - **Builds:** development builds of 2026-12-18 and 2026-12-19.
 
 ### Ghost of Yōtei

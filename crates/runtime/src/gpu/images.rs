@@ -130,6 +130,49 @@ fn textures_written_again_and_again_are_live() {
     assert!(!r.live(900));
 }
 
+/// A memo made for one call (stale) misses under its own reason (8), apart from the GPU-written
+/// images' generation (3); a current one holds.
+#[test]
+fn a_memo_for_one_call_misses_apart_from_generation_moves() {
+    use std::sync::atomic::Ordering::Acquire;
+    let t = Tsharp { base: 0x7_7000_0000, ..Tsharp::decode(&[0; 8]) };
+    let m = ViewMemo {
+        frame: 5,
+        gpu_gen: GPU_IMAGES_GEN.load(Acquire),
+        base_gen: base_gen(t.base).load(Acquire),
+        region: None,
+        region_gen: 0,
+        stale: false,
+        view: hal::ImageView::default(),
+        image: hal::Image::default(),
+        used: UseStamp::new(5),
+    };
+    assert_eq!(m.miss(&t, 5, false), 0);
+    assert_eq!(ViewMemo { stale: true, ..m }.miss(&t, 5, false), 8);
+    assert_eq!(ViewMemo { gpu_gen: m.gpu_gen.wrapping_sub(1), ..m }.miss(&t, 5, false), 3);
+    assert_eq!(m.miss(&t, 6, false), 2);
+}
+
+/// Memos of views onto a GPU-written image at the T#'s address under another key hold like the
+/// image's own (`DS_MEMO_GPU_ALIAS=0`: made for one call, as before).
+fn memo_gpu_alias() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_MEMO_GPU_ALIAS").ok().as_deref() != Some("0"))
+}
+
+/// A texture's borrow counts in its address's bucket while it lasts; others' buckets stay empty.
+#[test]
+fn borrow_buckets_count_their_textures() {
+    let t = Tsharp { base: 0x7_6543_2100, ..Tsharp::decode(&[0; 8]) };
+    let b = borrow_bucket(t.base);
+    let before = b.load(std::sync::atomic::Ordering::Acquire);
+    b.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    assert_ne!(b.load(std::sync::atomic::Ordering::Acquire), 0);
+    b.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    assert_eq!(b.load(std::sync::atomic::Ordering::Acquire), before);
+    assert!(!maybe_borrowed(std::iter::empty()));
+}
+
 /// `DS_CMP_ALWAYS=1` (diagnosis): comparison samplers always pass (`ImageCache::sampler`).
 fn cmp_always() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -138,13 +181,15 @@ fn cmp_always() -> bool {
 
 impl ViewMemo {
     /// 0 when it holds for `t` in `frame`, else why not (`memo_note`'s kinds: 2 another frame,
-    /// 3 the GPU-written images changed (or it was made stale), 7 an image at its address
-    /// changed, 4 its region changed).
+    /// 3 the GPU-written images changed, 8 it was made for one call (stale), 7 an image at its
+    /// address changed, 4 its region changed).
     fn miss(&self, t: &Tsharp, frame: u64, any_frame: bool) -> usize {
         use std::sync::atomic::Ordering::Acquire;
         if !(any_frame || self.frame == frame) {
             2
-        } else if self.stale || self.gpu_gen != GPU_IMAGES_GEN.load(Acquire) {
+        } else if self.stale {
+            8
+        } else if self.gpu_gen != GPU_IMAGES_GEN.load(Acquire) {
             3
         } else if self.base_gen != base_gen(t.base).load(Acquire) {
             7
@@ -864,7 +909,9 @@ struct Tls {
     targets: HashMap<SurfaceKey, Target>,
     grows: HashMap<(u64, u32, u32, i32, u32), Option<ImageKey>>,
     merges: HashMap<ImageKey, Option<ImageKey>>,
+    /// Of the published GPU-written bases (`GPU_BASES_GEN`, kept in `gpu_base_gen`).
     gpu_base: HashMap<u64, bool>,
+    gpu_base_gen: u64,
     depth_feed: HashMap<u64, bool>,
     views: HashMap<[u32; 8], ViewMemo>,
     samplers: HashMap<([u32; 4], bool, u32), hal::Sampler>,
@@ -889,7 +936,6 @@ fn tls<R>(f: impl FnOnce(&mut Tls) -> R) -> R {
             t.targets.clear();
             t.grows.clear();
             t.merges.clear();
-            t.gpu_base.clear();
             t.depth_feed.clear();
         }
         f(&mut t)
@@ -900,8 +946,9 @@ fn tls<R>(f: impl FnOnce(&mut Tls) -> R) -> R {
 /// not memoized, other frame, image-cache generation moved, write-tracking
 /// generation moved], key lookups [hit, miss], and the generations at the
 /// last `profile reset` [lookup, tracking].
-/// [7]: views missed as an image at their address changed (split from [3]).
-static MEMO_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// [7]: views missed as an image at their address changed (split from [3]); [8]: as their memo
+/// was made for one call only (`ViewMemo::stale`, split from [3]).
+static MEMO_STATS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 static GPU_GEN_AT_RESET: [std::sync::atomic::AtomicU64; GPU_GEN_CAUSES.len()] = [const { std::sync::atomic::AtomicU64::new(0) }; GPU_GEN_CAUSES.len()];
 static MEMO_GENS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 static TRACK_WHY_AT_RESET: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
@@ -914,9 +961,10 @@ fn memo_note(k: usize) {
 
 /// Clears the memo statistics (`profile reset`).
 pub fn reset_memo_stats() {
-    for c in &MEMO_STATS {
+    for c in MEMO_STATS.iter().chain(ONE_CALL.iter()) {
         c.store(0, std::sync::atomic::Ordering::Relaxed);
     }
+    super::exec::reset_locked_binds();
     MEMO_GENS[0].store(LOOKUP_GEN.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
     MEMO_GENS[1].store(super::track::GEN.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
     for (r, c) in TRACK_WHY_AT_RESET.iter().zip(super::track::GEN_WHY.iter()) {
@@ -928,15 +976,24 @@ pub fn reset_memo_stats() {
 }
 
 /// One profile line on the per-thread memos.
+/// View memos made for one call (`view_as`), by why no tracked image was found: [the T# has no
+/// key, no image under its key, the key's image is gone, the view is of another image than the
+/// GPU-written one at the key (exact), than the GPU-written one an alias or depth lookup named,
+/// than the CPU-uploaded one at the key, a texture the CPU rewrites often (`rewritten` live), its
+/// tracked region another than before the lookup].
+static ONE_CALL: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
 pub fn memo_stats_line() -> String {
     let s: Vec<u64> = MEMO_STATS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
     format!(
-        "    image memos: views hit {}, missed {} (not memoized {}, other frame {}, GPU-written images changed {}, an image at the address changed {}, write tracking changed {}); GPU-written images' generation moved by: {}; keys hit {}, missed {}; generations since reset: image cache {}, write tracking {} (forced dirty, page not writable, CPU write fault, host write, GPU write, remap: {:?})\n",
+        "    image memos: views hit {}, missed {} (not memoized {}, other frame {}, GPU-written images changed {}, made for one call (no tracked region known: aliases, new images) {} (no key, none under it, its image gone, another than the GPU-written one at the key, than the GPU-written one an alias named, than the uploaded one at the key, CPU-rewritten texture, region changed: {:?}), an image at the address changed {}, write tracking changed {}); GPU-written images' generation moved by: {}; keys hit {}, missed {}; generations since reset: image cache {}, write tracking {} (forced dirty, page not writable, CPU write fault, host write, GPU write, remap: {:?})\n",
         s[0],
-        s[1] + s[2] + s[3] + s[4] + s[7],
+        s[1] + s[2] + s[3] + s[4] + s[7] + s[8],
         s[1],
         s[2],
         s[3],
+        s[8],
+        ONE_CALL.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)),
         s[7],
         s[4],
         GPU_GEN_CAUSES
@@ -1094,14 +1151,36 @@ pub fn sampler_hit_floored(s: [u32; 4], compare: bool, floor: u8) -> Option<hal:
     tls(|m| m.samplers.get(&(s, compare, extra)).copied())
 }
 
-/// Views of textures made without their top levels (`dropped`) where views have no least level
-/// of detail (Metal): the levels from the view's first that hold no memory. The samplers they
-/// are sampled with keep off them (`Images::sampler_floored`, `exec`'s bindings).
+/// Where views have no least level of detail (Metal): the level of detail, from the view's first
+/// level and in sixteenths, its sampling keeps off - the levels of a texture made without its top
+/// levels (`dropped`) that hold no memory, and the T#'s MIN_LOD (where its mips' streaming stops
+/// the sampling). The samplers they are sampled with keep off them (`Images::sampler_floored`,
+/// `exec`'s bindings).
 static VIEW_FLOOR: parking_lot::RwLock<Option<HashMap<hal::ImageView, u8>>> = parking_lot::RwLock::new(None);
+/// A view has a floor (`VIEW_FLOOR`): the bindings look for them.
+static FLOORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The levels from `v`'s first its sampling must keep off (`VIEW_FLOOR`; 0: none).
+/// Whether any view has a floor (`view_floor`).
+pub fn floors_on() -> bool {
+    FLOORS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Views being destroyed: their floors go (a later view may take the same handle).
+pub fn forget_floors<'a>(views: impl IntoIterator<Item = &'a hal::ImageView>) {
+    if !floors_on() {
+        return;
+    }
+    if let Some(m) = VIEW_FLOOR.write().as_mut() {
+        for v in views {
+            m.remove(v);
+        }
+    }
+}
+
+/// The level of detail from `v`'s first level its sampling keeps off, in sixteenths
+/// (`VIEW_FLOOR`; 0: none).
 pub fn view_floor(v: hal::ImageView) -> u8 {
-    if !dropping() {
+    if !floors_on() {
         return 0;
     }
     VIEW_FLOOR.read().as_ref().and_then(|m| m.get(&v).copied()).unwrap_or(0)
@@ -1205,15 +1284,77 @@ pub fn depth_view(t: &Tsharp) -> bool {
     }
 }
 
-/// Whether block copies may be pending for `keys` (`block_copies_possible`
-/// from this thread's memo of GPU-written bases).
+/// The addresses with a GPU-written image (`Images::gpu_bases`), published for lookups without the
+/// image cache's lock: they change only when such an image is made or dropped, while every textured
+/// draw of every recording thread asks (v180 shI: 126,518 waits, 5.1 s, on the lock for this
+/// alone, as the threads' memos were cleared by every image made anywhere: review R2 14:35Z).
+static GPU_BASES_PUB: std::sync::LazyLock<parking_lot::RwLock<super::fx::Set<u64>>> = std::sync::LazyLock::new(Default::default);
+/// Changes of `GPU_BASES_PUB` (starts at 1: a thread's memo starts at 0, empty either way).
+static GPU_BASES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// `Images::gpu_bases`: a set whose changes are published (`GPU_BASES_PUB`).
+#[derive(Default)]
+struct GpuBases(super::fx::Set<u64>);
+
+impl GpuBases {
+    fn insert(&mut self, b: u64) -> bool {
+        let new = self.0.insert(b);
+        if new {
+            GPU_BASES_PUB.write().insert(b);
+            GPU_BASES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        new
+    }
+
+    fn remove(&mut self, b: &u64) -> bool {
+        let had = self.0.remove(b);
+        if had {
+            GPU_BASES_PUB.write().remove(b);
+            GPU_BASES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        had
+    }
+
+    fn contains(&self, b: &u64) -> bool {
+        self.0.contains(b)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_bases_are_published_on_change_only() {
+    use std::sync::atomic::Ordering;
+    let b = 0x7e57_6b00_0000u64;
+    let mut g = GpuBases::default();
+    let g0 = GPU_BASES_GEN.load(Ordering::Acquire);
+    assert!(g.insert(b));
+    assert!(GPU_BASES_PUB.read().contains(&b));
+    let g1 = GPU_BASES_GEN.load(Ordering::Acquire);
+    assert!(g1 > g0);
+    assert!(!g.insert(b), "already there: no change");
+    assert!(g.remove(&b));
+    assert!(!GPU_BASES_PUB.read().contains(&b));
+    assert!(GPU_BASES_GEN.load(Ordering::Acquire) > g1);
+}
+
+/// Whether block copies may be pending for `keys` (`block_copies_possible`, from this thread's
+/// memo of GPU-written bases, or the published set: never under the image cache's lock).
 pub fn block_copies_possible(keys: &[ImageKey]) -> bool {
     // (No list while the memo answers: nearly every textured draw asks.)
     let asked = || keys.iter().filter(|k: &&ImageKey| is_compressed(k.format) && !k.ty3d).map(|k| k.base);
     if asked().next().is_none() {
         return false;
     }
+    let g = GPU_BASES_GEN.load(std::sync::atomic::Ordering::Acquire);
     let known: Option<bool> = tls(|m| {
+        if m.gpu_base_gen != g {
+            m.gpu_base_gen = g;
+            m.gpu_base.clear();
+        }
         let mut any = false;
         for b in asked() {
             match m.gpu_base.get(&b) {
@@ -1226,11 +1367,14 @@ pub fn block_copies_possible(keys: &[ImageKey]) -> bool {
     if let Some(x) = known {
         return x;
     }
-    let g = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
     let cands: Vec<u64> = asked().collect();
-    let flags: Vec<bool> = with(|im| cands.iter().map(|b| im.gpu_bases.contains(b)).collect());
+    let flags: Vec<bool> = {
+        let s = GPU_BASES_PUB.read();
+        cands.iter().map(|b| s.contains(b)).collect()
+    };
     tls(|m| {
-        if m.lookup_gen == g {
+        // (A change since `g` was read: the flags may be of the newer set; not kept.)
+        if m.gpu_base_gen == g && GPU_BASES_GEN.load(std::sync::atomic::Ordering::Acquire) == g {
             for (b, f) in cands.iter().zip(&flags) {
                 m.gpu_base.insert(*b, *f);
             }
@@ -4136,7 +4280,9 @@ struct Batched {
     pool: hal::CmdPool,
     /// The open command buffer, its fence, the staging it reads, its bytes.
     open: Option<(hal::CmdBuffer, hal::Fence, Vec<(hal::Buffer, hal::Memory)>, u64)>,
-    inflight: std::collections::VecDeque<(hal::CmdBuffer, hal::Fence, Vec<(hal::Buffer, hal::Memory)>, u64)>,
+    /// In flight: as `open`, and the main queue's batch it went first in (`uploads_for`; None: a
+    /// submission of its own, done when its fence is).
+    inflight: std::collections::VecDeque<(hal::CmdBuffer, hal::Fence, Vec<(hal::Buffer, hal::Memory)>, u64, Option<u64>)>,
     spare: Vec<(hal::CmdBuffer, hal::Fence)>,
 }
 
@@ -4275,7 +4421,7 @@ impl Batched {
         super::exec::sent_unstamped();
         match hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)) {
             Ok(()) => {
-                self.inflight.push_back((cmd, fence, held, bytes));
+                self.inflight.push_back((cmd, fence, held, bytes, None));
                 BATCHED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             Err(e) => {
@@ -4293,8 +4439,16 @@ impl Batched {
     /// Frees what completed command buffers held, waiting for the oldest
     /// while more than `max_bytes` are recorded or in flight.
     fn reap(&mut self, max_bytes: u64) {
-        while let Some(&(_, fence, _, _)) = self.inflight.front() {
-            let done = hal::fence_status(fence).unwrap_or(true);
+        while let Some(&(_, fence, _, _, batch)) = self.inflight.front() {
+            // (A lost device: nothing more runs, and a batch whose submission failed never signals.
+            // Its buffers are done: review GH-41. Every failed batch submission sets it: the
+            // submit paths' `fail` calls `exec::lose_device`.)
+            let lost = super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed);
+            let done = lost
+                || match batch {
+                    Some(seq) => super::exec::batch_value() >= seq,
+                    None => hal::fence_status(fence).unwrap_or(true),
+                };
             if !done {
                 let bytes: u64 = self.inflight.iter().map(|x| x.3).sum::<u64>() + self.open.as_ref().map_or(0, |o| o.3);
                 if bytes <= max_bytes {
@@ -4302,10 +4456,17 @@ impl Batched {
                 }
                 BATCHED_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let t0 = std::time::Instant::now();
-                hal::wait_fence_done(fence, 10_000_000_000).ok();
+                match batch {
+                    Some(seq) => {
+                        hal::wait_timeline(hal::timelines().batches, seq, 10_000_000_000).ok();
+                    }
+                    None => {
+                        hal::wait_fence_done(fence, 10_000_000_000).ok();
+                    }
+                }
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("batched texture uploads in flight ({} MiB)", bytes >> 20));
             }
-            let Some((cmd, fence, held, _)) = self.inflight.pop_front() else { break };
+            let Some((cmd, fence, held, _, _)) = self.inflight.pop_front() else { break };
             free_batched(held);
             {
                 hal::reset_fence(fence).ok();
@@ -4349,6 +4510,47 @@ fn record_batched(staging: Option<(hal::Buffer, hal::Memory)>, bytes: u64, f: &d
     }
     Ok(())
 }
+
+/// Whether texture uploads recorded batched go first in the next main-queue batch's submission
+/// (`uploads_for`) instead of a submission of their own (`DS_UPLOAD_RIDE=0`). On their own, the
+/// card ended its batch, ran the upload and started the next one later: in GTA 6 (v182 hp) that was
+/// the largest share of the GPU's idle time, 10.96 s in 27,154 gaps of ~0.4 ms (rt, 18:02Z).
+fn upload_ride() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_UPLOAD_RIDE").ok().as_deref() != Some("0"))
+}
+
+/// The open batched uploads as a command buffer to go first in the main queue's submission of batch
+/// `seq` (the one that signals it), as page table updates do (`pagetable::pending_for`); None: none
+/// open, or they were submitted by themselves (`flush_uploads`: switch off, or a compute queue).
+/// (The copy queue's part of a batch never waited for the main queue's uploads, then or now: it
+/// copies into the batch's own buffers. A parallel run's batches are submitted by the same paths,
+/// `exec::submit_specs`: review GH-42.)
+pub fn uploads_for(seq: u64) -> Option<hal::CmdBuffer> {
+    if !upload_ride() || hal::timelines().compute.is_some() {
+        flush_uploads();
+        return None;
+    }
+    let _trace = super::timeline::section("submit uploads");
+    if BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let mut g = BATCHED.lock();
+    let b = g.as_mut()?;
+    let ride = b.open.take().map(|(cmd, fence, held, bytes)| {
+        hal::end(cmd).ok();
+        super::exec::sent_unstamped();
+        b.inflight.push_back((cmd, fence, held, bytes, Some(seq)));
+        BATCHED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        UPLOADS_RODE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        cmd
+    });
+    b.reap(u64::MAX);
+    ride
+}
+
+/// Command buffers of batched uploads that went first in a batch's submission (`uploads_for`).
+pub static UPLOADS_RODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Submits the shared upload command buffer to the main queue if one is
 /// open (`tune upload_batch`: ahead of every batch, `exec::submit_batch`,
@@ -4718,7 +4920,7 @@ pub struct Images {
     by_base: HashMap<u64, Vec<ImageKey>>,
     /// Addresses with a GPU-written image (render targets, storage images,
     /// stencil planes).
-    gpu_bases: super::fx::Set<u64>,
+    gpu_bases: GpuBases,
     /// Depth/stencil image of each rendered stencil plane address.
     stencil_of: HashMap<u64, ImageKey>,
     /// The depth and stencil planes of rendered surfaces (`plane_fills`).
@@ -5304,6 +5506,21 @@ static BORROWS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::
 /// Whether any texture is borrowed (`Images::borrow_written`).
 pub fn any_borrowed() -> bool {
     BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// Borrowed textures by their address's bucket (`borrow_bucket`): a command none of whose
+/// textures falls in a counted bucket borrows nothing, and need not take the cache's lock to
+/// look (`check_borrowed` ran for every command while any texture was borrowed: 4.5 s of
+/// waits for the lock in a 4-minute GTA VI run, shA).
+static BORROW_BUCKETS: [std::sync::atomic::AtomicU32; 4096] = [const { std::sync::atomic::AtomicU32::new(0) }; 4096];
+
+fn borrow_bucket(base: u64) -> &'static std::sync::atomic::AtomicU32 {
+    &BORROW_BUCKETS[((base >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize]
+}
+
+/// Whether one of the textures `ts` may be borrowed (false: none is; true: look under the lock).
+pub fn maybe_borrowed<'a>(mut ts: impl Iterator<Item = &'a Tsharp>) -> bool {
+    any_borrowed() && ts.any(|t| borrow_bucket(t.base).load(std::sync::atomic::Ordering::Acquire) != 0)
 }
 
 /// `DS_BORROW_WRITTEN=0`: a texture GPU work writes through buffers is uploaded by the CPU once
@@ -8925,7 +9142,9 @@ impl Images {
         // (The reload reads memory as the CPU left it: writes before it are no news.)
         super::track::take_dirty(region);
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        self.borrowed.insert(key, Borrowed { region, checked: frame });
+        if self.borrowed.insert(key, Borrowed { region, checked: frame }).is_none() {
+            borrow_bucket(key.base).fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         BORROWED_NOW.store(self.borrowed.len(), std::sync::atomic::Ordering::Relaxed);
         BORROWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
@@ -8970,6 +9189,7 @@ impl Images {
     /// `key` is no longer borrowed: given back, gone, or drawn or stored into (then the GPU's).
     fn end_borrow(&mut self, key: &ImageKey) -> Option<u32> {
         let b = self.borrowed.remove(key)?;
+        borrow_bucket(key.base).fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         BORROWED_NOW.store(self.borrowed.len(), std::sync::atomic::Ordering::Relaxed);
         Some(b.region)
     }
@@ -9772,6 +9992,11 @@ impl Images {
     /// clears pending on metadata inside it read `v` (after `note_writes`
     /// for the same dispatch, which marked them unknown).
     pub fn note_meta_fill(&mut self, base: u64, len: u64, v: u32) {
+        self.note_meta_fill_but(base, len, v, None);
+    }
+
+    /// `note_meta_fill`, leaving out the images in `skip`.
+    fn note_meta_fill_but(&mut self, base: u64, len: u64, v: u32, skip: Option<&std::collections::HashSet<ImageKey>>) {
         if plain_clear_code(v) {
             mark_filled(base);
         }
@@ -9780,6 +10005,9 @@ impl Images {
             return;
         }
         for (meta, key, layers) in self.meta_reach(base, base.saturating_add(len), true) {
+            if skip.is_some_and(|s| s.contains(&key)) {
+                continue;
+            }
             if trace_clears() {
                 crate::info!("trace clears: {:#x} ({:?} {}x{}) pending: fill {base:#x}+{len:#x} of {v:#x} covers its metadata {meta:#x} (layers {layers:#x}) (for flip {}, {})", key.base, key.format, key.width, key.height, crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1, std::thread::current().name().unwrap_or("?"));
             }
@@ -9815,11 +10043,13 @@ impl Images {
     /// where the stretch stopped at that use, `waited`).
     pub fn apply_held_fills(&mut self, fills: &[HeldFill], used: &std::collections::HashSet<ImageKey>) {
         for f in fills {
-            if !f.waited && self.meta_reach(f.base, f.base.saturating_add(f.len), true).iter().any(|(_, k, _)| used.contains(k)) {
-                continue;
-            }
-            self.note_meta_fill(f.base, f.len, f.word);
-            if f.doubted {
+            // (An image the held work drew to without this fill's clear keeps what it drew; the
+            // other images the fill reaches get their clear: one fill of an allocation may cover
+            // several targets' metadata, Codex C9.)
+            let skip = (!f.waited).then_some(used);
+            let first_used = skip.is_some_and(|u| self.meta_reach(f.base, f.base.saturating_add(4), true).iter().any(|(_, k, _)| u.contains(k)));
+            self.note_meta_fill_but(f.base, f.len, f.word, skip);
+            if f.doubted && !first_used {
                 self.note_meta_writes(&[(f.base, 4)]);
             }
         }
@@ -12825,10 +13055,39 @@ impl Images {
         // The region of the image found (an alias of another format, or a
         // GPU-written image, has none): known before the lookup, or the
         // entry is good for this call only.
-        let found = key.and_then(|k| self.lookup(&k, false)).and_then(|(k, _)| self.map.get(&k)).filter(|i| i.image == r.1);
+        let looked = key.map(|k| self.lookup(&k, false));
+        let found = looked.flatten().and_then(|(k, _)| self.map.get(&k)).filter(|i| i.image == r.1);
         let region = found.and_then(|i| i.source_gen);
         let live = found.is_some_and(|i| self.rewritten.get(&i.key).is_some_and(|w| w.live(frame)));
-        let stale = live || found.is_none() || region.is_some() && !region.zip(region_before).is_some_and(|(a, b)| std::ptr::eq(a, b));
+        // A view onto a GPU-written image at the T#'s own address under another key (a format
+        // alias of a render target): no region to watch, and none needed, as for the GPU-written
+        // image's own key; the memo keeps to GPU_IMAGES_GEN and the address's `base_gen`, which
+        // every change of such an image moves. (Made for one call before: ~215 full lookups a
+        // flip under the lock in GTA VI, bud1.)
+        let gpu_alias = found.is_none() && memo_gpu_alias() && self.by_base.get(&t.base).is_some_and(|ks| ks.iter().any(|k| self.map.get(k).is_some_and(|i| i.image == r.1 && i.gpu_written)));
+        if found.is_none() && !gpu_alias && super::exec::profiling_on() {
+            // (Why: no key, no image under it, or another image than the view's. Profiled runs
+            // only, in the memo stats' window: Codex C40.)
+            let why = match looked {
+                None => 0,
+                Some(None) => 1,
+                Some(Some((k, how))) => match self.map.get(&k) {
+                    None => 2,
+                    Some(i) if i.gpu_written => 3 + (how != "exact") as usize,
+                    Some(_) => 5,
+                },
+            };
+            ONE_CALL[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let region_moved = region.is_some() && !region.zip(region_before).is_some_and(|(a, b)| std::ptr::eq(a, b));
+        if found.is_some() && super::exec::profiling_on() {
+            if live {
+                ONE_CALL[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if region_moved {
+                ONE_CALL[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let stale = live || (found.is_none() && !gpu_alias) || region_moved;
         let m = ViewMemo { frame, gpu_gen, base_gen: bgen, region, region_gen: rgen, stale, view: r.0, image: r.1, used: r.2 };
         if self.view_memo.len() >= MEMO_CAP {
             self.view_memo.clear();
@@ -12938,9 +13197,9 @@ impl Images {
             if depth { swz } else { layout.view_swizzle(swz) }
         };
         // (The T#'s MIN_LOD, 4.8 fixed point in the resource's mips: where its streaming stops
-        // the sampling, `vk::Ctx::view_min_lod`. Part of the view key: the same image is bound
-        // with other clamps as its mips stream in.)
-        let min_lod = if storage || !hal::caps().view_min_lod { 0 } else { t.min_lod };
+        // the sampling, `vk::Ctx::view_min_lod`; without it, the view's samplers', `VIEW_FLOOR`.
+        // Part of the view key: the same image is bound with other clamps as its mips stream in.)
+        let min_lod = if storage { 0 } else { t.min_lod };
         let vkey = (fmt, vt, t.base_level, levels.saturating_sub(t.base_level).max(1), base_layer, layer_count, swz, (storage as u32) | (stencil as u32) << 1 | (min_lod << 8));
         if storage {
             self.write_seq += 1;
@@ -13035,15 +13294,20 @@ impl Images {
                 layers: layer_count,
             },
             usage: if storage { hal::ViewUsage::Storage } else { hal::ViewUsage::Sampled },
-            min_lod: if min_lod != 0 || no_top { lod } else { 0.0 },
+            min_lod: if hal::caps().view_min_lod && (min_lod != 0 || no_top) { lod } else { 0.0 },
         };
         let v = {
             use hal::Backend;
             hal::B::create_view(img.image, &d).map_err(|e| format!("{e} ({vkey:?})"))?
         };
         img.views.insert(vkey, v);
-        if no_top && !hal::caps().view_min_lod {
-            VIEW_FLOOR.write().get_or_insert_with(Default::default).insert(v, (gone - base_level) as u8);
+        if (no_top || min_lod != 0) && !hal::caps().view_min_lod {
+            // (From the view's first level, in sixteenths rounded up: never below the clamp.)
+            let floor = ((lod - base_level as f32) * 16.0).ceil().clamp(0.0, 255.0) as u8;
+            if floor > 0 {
+                VIEW_FLOOR.write().get_or_insert_with(Default::default).insert(v, floor);
+                FLOORS.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         Ok((v, img.image, img.used))
     }
@@ -13054,8 +13318,8 @@ impl Images {
         self.sampler_floored(s, compare_use, 0)
     }
 
-    /// `sampler` whose least level of detail is at least `floor`: for views whose first `floor`
-    /// levels hold no memory (`view_floor`). Its key's top byte.
+    /// `sampler` whose least level of detail is at least `floor` sixteenths: for views whose first
+    /// levels hold no memory or whose T# clamps them (`view_floor`). Its key's top byte.
     pub fn sampler_floored(&mut self, s: [u32; 4], compare_use: bool, floor: u8) -> Result<hal::Sampler, String> {
         // The PC filtering and the surfaces' extra level-of-detail bias below the title's own
         // render size (`sampler_key_extra`), read once: the key and the sampler agree.
@@ -13121,8 +13385,8 @@ impl Images {
                 7 => hal::CompareOp::Always,
                 _ => hal::CompareOp::Never,
             }),
-            min_lod: min_lod.max(floor as f32),
-            max_lod: if mip == 0 || mip0_only() { min_lod.max(floor as f32) + 0.25 } else { max_lod.max(min_lod).max(floor as f32) },
+            min_lod: min_lod.max(floor as f32 / 16.0),
+            max_lod: if mip == 0 || mip0_only() { min_lod.max(floor as f32 / 16.0) + 0.25 } else { max_lod.max(min_lod).max(floor as f32 / 16.0) },
             border,
         };
         let v = <hal::B as hal::Backend>::create_sampler(&desc)?;
@@ -13184,7 +13448,7 @@ impl Images {
             gpu
         };
         format!(
-            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers, {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}; {}\n",
+            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers ({} first in a batch's submission, `DS_UPLOAD_RIDE`), {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}; {}\n",
             self.map.len(),
             IMAGE_BYTES.load(Relaxed) >> 20,
             self.map.values().filter(|i| i.gpu_written).count(),
@@ -13212,6 +13476,7 @@ impl Images {
             UPLOAD_WAITS.load(Relaxed),
             BATCHED_STATS[0].load(Relaxed),
             BATCHED_STATS[1].load(Relaxed),
+            UPLOADS_RODE.load(Relaxed),
             BATCHED_STATS[2].load(Relaxed),
             UPLOAD_TABLE[0].load(Relaxed),
             UPLOAD_TABLE[2].load(Relaxed),

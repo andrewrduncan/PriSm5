@@ -2150,8 +2150,38 @@ pub static QUIET_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub static MDI_DRAWS: AtomicU64 = AtomicU64::new(0);
 pub static MDI_COUNT_FROM_MEMORY: AtomicU64 = AtomicU64::new(0);
 /// Indexed indirect draws whose arguments ran past the bound index buffer
-/// (`Cp::checked_index_args`): [dropped, drawn as read again].
-pub static ARGS_BEYOND: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// (`Cp::checked_index_args`): [dropped, drawn as read again, dropped at once
+/// for drawing no index (`empty_index_args`), of those found to draw at the flip's end
+/// (`Cp::recheck_dropped`, `DS_DROP_EMPTY_ARGS=check`)].
+pub static ARGS_BEYOND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Empty records dropped at once in this flip, to be read again at its end (`check_empty_args`).
+static DROPPED: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+/// Of `Cp::recheck_dropped`: [records read again, gone unmapped by then, left out over the cap].
+pub static DROP_CHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// An indexed indirect draw record that draws no index (count 0), past its index buffer only by its
+/// first index: GTA's culling leaves records it emptied as [0, 1, 0x7fffffff, 0, 0] (io1:
+/// 2,926 of them, none ever read otherwise). Dropped at once: read again for 2 ms each, as
+/// records the GPU had not written yet are, they held the graphics CP ~5.9 s in one run.
+fn empty_index_args(w: &[u32; 5]) -> bool {
+    w[0] == 0
+}
+
+/// Whether such records are dropped at once (`DS_DROP_EMPTY_ARGS=0`: read again, as before). A
+/// record read before this frame's culling wrote it is last frame's (review R2-7): the switch
+/// tells such a lost draw from others in one run.
+fn drop_empty_args() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_DROP_EMPTY_ARGS").map_or(true, |v| v != "0"))
+}
+
+/// `DS_DROP_EMPTY_ARGS=check`: the dropped records are read again at the flip's end, after their
+/// writers completed (`Cp::recheck_dropped`); that wait is in this mode only.
+fn check_empty_args() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_DROP_EMPTY_ARGS").is_ok_and(|v| v == "check"))
+}
 
 fn promises_on() -> bool {
     super::tune::promises()
@@ -3279,7 +3309,7 @@ impl Cp {
         let f = Fetched::new(from, 0);
         let mut cur = from;
         let mut commands = 0u64;
-        let mut last = unsafe { core::arch::x86_64::_rdtsc() };
+        let mut last = crate::hostarch::cycles();
         while cur < to {
             if super::shutting_down() || !valid(cur, 4) {
                 return Some(cur);
@@ -3363,7 +3393,7 @@ impl Cp {
             commands += command as u64;
             if command {
                 if let Some(v) = self.chunk_costs.as_mut() {
-                    let now = unsafe { core::arch::x86_64::_rdtsc() };
+                    let now = crate::hostarch::cycles();
                     v.push(now.wrapping_sub(last).min(u32::MAX as u64) as u32);
                     last = now;
                 }
@@ -3867,7 +3897,7 @@ impl Cp {
     }
 
     /// A held run's chunk begins on this worker (`Exec::held_chunk_begin`).
-    pub fn held_chunk_begin(&mut self, writes: Arc<super::ranges::Ranges>, keys: Arc<HashMap<super::images::ImageKey, u8>>, fills: Arc<[u64]>) {
+    pub fn held_chunk_begin(&mut self, writes: Arc<super::ranges::Ranges>, keys: Arc<HashMap<super::images::ImageKey, u8>>, fills: Arc<[(u64, u64)]>) {
         if let Some(e) = self.exec.as_mut() {
             e.held_chunk_begin(writes, keys, fills);
         }
@@ -6340,7 +6370,7 @@ impl Cp {
     /// arguments are typically written by a culling dispatch shortly before;
     /// the draws after the first then find nothing pending.
     #[track_caller]
-    fn sync_reads(&mut self, reads: &[(u64, u64)]) {
+    fn sync_reads(&mut self, reads: &[(u64, u64)]) -> bool {
         // Past a label wait, a read that dropped a stretch on this label
         // before: the stretch stops before it (the packet runs again once
         // the label passed), keeping what it recorded.
@@ -6348,14 +6378,16 @@ impl Cp {
             if past_conflicts_hit(w.a, reads) {
                 let at = self.cur_packet;
                 self.held_stop("a read its label's writer wrote before", at);
-                return;
+                return false;
             }
         }
         if let (Some(e), true) = (self.exec.as_mut(), self.held.is_some()) {
             e.note_held_reads(reads, 4);
         }
+        let mut waited = false;
         if let Some(e) = self.exec.as_mut() {
             if e.flush_if_writes(reads) {
+                waited = true;
                 let k = (self.cur_opcode as usize).min(255);
                 // (The first waits of each session past the menus, by the reader.)
                 static SAID: AtomicU64 = AtomicU64::new(0);
@@ -6365,6 +6397,7 @@ impl Cp {
                 SYNC_BY_OPCODE[k].fetch_add(1, Ordering::Relaxed);
             }
         }
+        waited
     }
 
     /// Completes all GPU work recorded so far and its deferred effects.
@@ -6807,9 +6840,52 @@ impl Cp {
     /// to 2 ms (the title's CPU filling it meanwhile: drawn as it then
     /// reads), else the draw is dropped (None). Both counted, the first 16 of
     /// each logged.
+    /// At a flip's end, with `DS_DROP_EMPTY_ARGS=check`: the empty records dropped in it read again
+    /// once the work writing them completed (`sync_reads`), counting those that now draw
+    /// (`ARGS_BEYOND[3]`). Each was read before this frame's culling wrote it, so its draw was lost
+    /// (review GH-37, GH-40). Zero over a long drive shows the drop at once is safe.
+    fn recheck_dropped(&mut self) {
+        if !check_empty_args() {
+            return;
+        }
+        let d: Vec<u64> = std::mem::take(&mut *DROPPED.lock());
+        if d.is_empty() {
+            return;
+        }
+        let reads: Vec<(u64, u64)> = d.iter().map(|&a| (a, 20)).collect();
+        self.sync_reads(&reads);
+        for a in d {
+            // (Its memory may have been unmapped since: Codex C42.)
+            if !guest_readable(a, 20) {
+                DROP_CHECKS[1].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            DROP_CHECKS[0].fetch_add(1, Ordering::Relaxed);
+            let n = unsafe { rd32(a) };
+            if n != 0 {
+                let k = ARGS_BEYOND[3].fetch_add(1, Ordering::Relaxed);
+                if k < 16 {
+                    crate::warn!("gpu[{}]: an empty indexed indirect record dropped at {a:#x} draws {n} indices at the flip: its draw was lost", self.name);
+                }
+            }
+        }
+    }
+
     fn checked_index_args(&self, a: u64, w: [u32; 5]) -> Option<[u32; 5]> {
         if !self.index_args_past(&w) {
             return Some(w);
+        }
+        if drop_empty_args() && empty_index_args(&w) {
+            ARGS_BEYOND[2].fetch_add(1, Ordering::Relaxed);
+            if check_empty_args() {
+                let mut d = DROPPED.lock();
+                if d.len() < 4096 {
+                    d.push(a);
+                } else {
+                    DROP_CHECKS[2].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return None;
         }
         super::exec::watch_note(|| format!("{} (a guarded draw record read: {w:?})", self.name), a, 20);
         super::exec::watch_dump(&format!("the guarded record at {a:#x}"));
@@ -7703,10 +7779,22 @@ impl Cp {
                         });
                         // Arguments that GPU work is still to write stay on the GPU: no
                         // shader register takes a word of them here.
-                        if p(1) == 0 && self.instance_offset_loc() == 0 && !super::capture::capturing() && !super::verify::args_check_on() {
+                        // (Why not, counted when GPU work still writes them: `ARGS_REFUSED`.)
+                        let mut refused = if p(1) != 0 {
+                            1
+                        } else if self.instance_offset_loc() != 0 {
+                            2
+                        } else if super::capture::capturing() || super::verify::args_check_on() {
+                            3
+                        } else {
+                            0
+                        };
+                        if refused == 0 {
                             let indexed = opcode == op::DRAW_INDEX_INDIRECT;
                             let size = if indexed { self.index_size().filter(|_| self.index_count != 0) } else { Some(0) };
+                            refused = 4;
                             if let Some(sz) = size {
+                                refused = 5;
                                 if self.exec.as_mut().is_some_and(|e| e.args_pending(a, if indexed { 20 } else { 16 })) {
                                     let index = indexed.then_some((self.index_base, sz));
                                     let count = if indexed { self.index_count } else { 3 };
@@ -7714,7 +7802,20 @@ impl Cp {
                                 }
                             }
                         }
-                        self.sync_reads(&[(a, if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 })]);
+                        let t0 = super::exec::profiling().then(Instant::now);
+                        if self.sync_reads(&[(a, if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 })]) {
+                            if let Some(t0) = t0 {
+                                let us = t0.elapsed().as_micros() as u64;
+                                let c = &super::exec::ARGS_REFUSED[refused - 1];
+                                c[0].fetch_add(1, Ordering::Relaxed);
+                                c[1].fetch_add(us, Ordering::Relaxed);
+                                if refused == 5 {
+                                    let c = &super::exec::ARGS_REFUSED_BY[super::exec::ARGS_WHY.with(|c| c.get())];
+                                    c[0].fetch_add(1, Ordering::Relaxed);
+                                    c[1].fetch_add(us, Ordering::Relaxed);
+                                }
+                            }
+                        }
                         idraw_part(0, laps);
                         let laps = laps.map(|_| Instant::now());
                         // The CP hands the base vertex and start instance to the
@@ -9310,6 +9411,7 @@ impl Cp {
                     }
                     Err(e) => crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})", self.name),
                 }
+                self.recheck_dropped();
                 let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
                 if super::capture::needs_boundary_sync(n) { self.sync(); }
                 note_flip_clock();
@@ -9349,6 +9451,7 @@ impl Cp {
                     let now: Vec<String> = (0..n.min(9) + 3).map(|k| at + 4 * k).filter(|&w| guest_readable(w, 4)).map(|w| format!("{:08x}", unsafe { rd32(w) })).collect();
                     crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({r:#x}); packet at {at:#x}: args {} (memory now: {}), submitted {} ms ago", self.name, words.join(" "), now.join(" "), self.submitted_at.map_or(0, |t| t.elapsed().as_millis()));
                 }
+                self.recheck_dropped();
                 let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
                 note_flip_clock();
                 super::capture::on_flip(n);
@@ -9541,6 +9644,25 @@ fn draw_index_reg(word: u32, i: u32) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
+    /// An emptied indexed indirect record (no index, its first index past the buffer: GTA's
+    /// culling) is dropped at once, counted apart; one that draws inside the buffer is drawn.
+    #[test]
+    fn an_empty_indexed_record_past_its_buffer_is_dropped_at_once() {
+        use std::sync::atomic::Ordering;
+        if !super::drop_empty_args() {
+            assert!(super::empty_index_args(&[0, 1, 0x7fff_ffff, 0, 0]));
+            return;
+        }
+        let mut cp = super::Cp::new("test-gfx", false);
+        cp.index_count = 717_312;
+        let before = super::ARGS_BEYOND[2].load(Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        assert_eq!(cp.checked_index_args(0, [0, 1, 0x7fff_ffff, 0, 0]), None);
+        assert!(super::ARGS_BEYOND[2].load(Ordering::Relaxed) > before, "counted as empty");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(cp.checked_index_args(0, [36, 1, 600, 0, 0]), Some([36, 1, 600, 0, 0]));
+    }
+
     /// A new queue's context holds the clear-state values: colour writes in normal mode
     /// (CB_COLOR_CONTROL 0x202) before any packet sets them.
     #[test]

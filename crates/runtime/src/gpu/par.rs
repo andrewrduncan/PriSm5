@@ -212,7 +212,7 @@ pub struct Run {
     pub held_writes: Arc<super::ranges::Ranges>,
     pub held_keys: Arc<std::collections::HashMap<super::images::ImageKey, u8>>,
     /// The blocks that work filled, metadata of no image known then (`Exec::held_filled`).
-    pub held_fills: Arc<[u64]>,
+    pub held_fills: Arc<[(u64, u64)]>,
     /// What the run's parts submitted so far write (the main command processor's batches and the
     /// chunks, in program order): a chunk's uploads are checked against them at its turn
     /// (`commit`).

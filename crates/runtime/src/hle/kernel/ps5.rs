@@ -39,7 +39,7 @@ sysv! {
     fn sceKernelUuidCreate(out: *mut u8) -> i32 {
         if out.is_null() { return sce(EINVAL); }
         let mut b = [0u8; 16];
-        let mut x = crate::hle::kernel::time::process_time_us() ^ unsafe { core::arch::x86_64::_rdtsc() } ^ 0x9E37_79B9_7F4A_7C15;
+        let mut x = crate::hle::kernel::time::process_time_us() ^ crate::hostarch::cycles() ^ 0x9E37_79B9_7F4A_7C15;
         for v in b.iter_mut() {
             x ^= x << 13;
             x ^= x >> 7;

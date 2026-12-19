@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 236] = [
+    static ALL: [Tunable; 237] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -283,6 +283,7 @@ pub mod tune {
         Tunable { name: "cond_narrow", env: "DS_COND_NARROW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "odd_copies", env: "DS_ODD_COPIES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tr_set", env: "DS_TR_SET", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -319,14 +320,14 @@ pub mod tune {
     /// after a drain, through the CPU; 2: a drain after it, diagnosis).
     #[inline]
     pub fn image_reload_gpu() -> u64 {
-        get(192)
+        get(IMAGE_RELOAD_GPU)
     }
 
     /// Fast clears whose metadata shaders may have written are decided in the command stream
     /// (`Exec::clear_on_gpu`; 0: after a drain, by the CPU).
     #[inline]
     pub fn clear_gpu() -> bool {
-        get(193) != 0
+        get(CLEAR_GPU) != 0
     }
 
     /// Indirect draws whose arguments GPU work is still to write take them on the GPU
@@ -334,21 +335,21 @@ pub mod tune {
     /// waits it saves have not made frames shorter where it was measured (the GPU was the limit).
     #[inline]
     pub fn draw_args_gpu() -> bool {
-        get(194) != 0
+        get(DRAW_ARGS_GPU) != 0
     }
 
     /// Textures stored into while GPU work still writes their memory get its bytes in the command
     /// stream (`Exec::adopt_stored_textures`; 0: after a drain, through the CPU).
     #[inline]
     pub fn adopt_written() -> bool {
-        get(195) != 0
+        get(ADOPT_WRITTEN) != 0
     }
 
     /// Small data writes of the command processors, done by the GPU, are read before they ran
     /// (`forward::add_cp`; 0: their readers wait for the write).
     #[inline]
     pub fn forward_cp() -> bool {
-        get(196) != 0
+        get(FORWARD_CP) != 0
     }
 
     /// Images read after a fast clear and no draw get the clear (`Images::claim_cleared`): 1 those
@@ -356,7 +357,7 @@ pub mod tune {
     /// what their memory holds, after a wait for its writers.
     #[inline]
     pub fn cleared_reads() -> u64 {
-        get(197)
+        get(CLEARED_READS)
     }
 
     /// Each lane of a store marks its own words in the written-bit map, after a look whether they
@@ -364,70 +365,70 @@ pub mod tune {
     /// Read when a stage is prepared.
     #[inline]
     pub fn marks_lean() -> bool {
-        get(198) != 0
+        get(MARKS_LEAN) != 0
     }
 
     /// Hashes of the guest bytes under parts of a texture the GPU wrote stand until a write to them
     /// is noticed (`images::parts_to_hash`); 0: taken again at each store.
     pub fn keep_part_hashes() -> bool {
-        get(199) != 0
+        get(KEEP_PART_HASHES) != 0
     }
 
     /// Recorders that need the same pages checked for CPU writes let one of them do it
     /// (`fe2::mirror_pages`); 0: each checks them itself.
     pub fn share_checks() -> bool {
-        get(200) != 0
+        get(SHARE_CHECKS) != 0
     }
 
     /// Structures a command processor wrote stay known to their readers past a program that binds
     /// a much larger buffer over them, once it was found to leave them alone
     /// (`forward::claimed`); 0: every reader after it waits for it.
     pub fn forward_claims() -> bool {
-        get(201) != 0
+        get(FORWARD_CLAIMS) != 0
     }
 
     /// A shader input reader keeps the readable granules the readability map answered for as
     /// spans of its own (`Reader::readable_full`); 0: it asks the map at every such read.
     pub fn granule_spans() -> bool {
-        get(202) != 0
+        get(GRANULE_SPANS) != 0
     }
 
     /// The textures a draw's records name, worked out by one recording thread, are kept for all
     /// of them (`shaders::picks_get`); 0: each thread keeps its own.
     pub fn shared_picks() -> bool {
-        get(203) != 0
+        get(SHARED_PICKS) != 0
     }
 
     /// A command processor's memory copy whose source no GPU work still writes is forwarded to
     /// its readers like a write of the words (`Exec::gpu_cp_copy`); 0: they wait for the copy.
     pub fn forward_cp_copies() -> bool {
-        get(204) != 0
+        get(FORWARD_CP_COPIES) != 0
     }
 
     /// Texture tables with more entries than are bound, read at offsets only the GPU knows, bind
     /// the entries their programs were seen to use (`tablelearn`); 0: the table's first ones. 2:
     /// also where the offsets come from more records than are looked at.
     pub fn learn_tables() -> u64 {
-        get(207)
+        get(LEARN_TABLES)
     }
 
     /// A buffer whose length its program reads itself counts as written up to that length, where
     /// no GPU work still writes it (`Exec::open_written`); 0: up to all that is bound.
     pub fn open_lengths() -> bool {
-        get(208) != 0
+        get(OPEN_LENGTHS) != 0
     }
 
     /// Programs whose waits for GPU writes never changed a word they read do without (`still`).
     #[inline]
     pub fn still_reads() -> bool {
-        get(209) != 0
+        get(STILL_READS) != 0
     }
 
     /// Batch-start copies of memory outside front end 2's mirror are shared across batches
     /// (`precache::shares`).
     #[inline]
     pub fn share_outside() -> bool {
-        get(210) != 0
+        get(SHARE_OUTSIDE) != 0
     }
 
     /// A steady power state asked of an AMD card (`vk::clocks`): 0 its own, 1 standard, 4 peak, 5 its own
@@ -535,6 +536,217 @@ pub mod tune {
     }
 
     /// Their places in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
+    const PROMISES: usize = 0;
+    const LAZY: usize = 1;
+    const SHADOW_MIN: usize = 2;
+    const RING_VRAM: usize = 3;
+    const SNAP_INDEX: usize = 4;
+    const RING_LO: usize = 5;
+    const RING_HI: usize = 6;
+    const SHADOW_KEEP: usize = 7;
+    const BLOCK_CHAIN: usize = 8;
+    const GPU_INDIRECT: usize = 9;
+    const LAZY_WAIT_SUBMIT: usize = 10;
+    const SLOTS: usize = 11;
+    const LOD_STATS: usize = 12;
+    const CMP_EMULATE: usize = 13;
+    const TEX_WAITS: usize = 14;
+    const PRE_MAX: usize = 15;
+    const SCRATCH_WRITES: usize = 16;
+    const TRACE_SYNC: usize = 17;
+    const HOMES: usize = 18;
+    const REG_VARS: usize = 19;
+    const MAP_RANGES: usize = 20;
+    const PRE_CS: usize = 21;
+    const PAR: usize = 22;
+    const PRE_SHARE: usize = 23;
+    const PENDING_SET: usize = 24;
+    const TEX_SCRUB: usize = 25;
+    const PRE_SHARE_MIN: usize = 26;
+    const PRE_SHARE_MIB: usize = 27;
+    const SUBMIT_THREAD: usize = 28;
+    const PUSH_DESC: usize = 29;
+    const LEAN_REGS: usize = 30;
+    const SPAN_CACHE: usize = 31;
+    const FILL_DMA: usize = 32;
+    const LEAN_CMD: usize = 33;
+    const EXACT_BIG: usize = 34;
+    const LEAN_NOTES: usize = 35;
+    const PRE_KEEP: usize = 36;
+    const CLEAN_PAGES: usize = 37;
+    const UPLOAD_PARTS: usize = 38;
+    const CP_PRIORITY: usize = 39;
+    const CP_CPUS: usize = 40;
+    const GUEST_CPUS: usize = 41;
+    const PUSH_PARTIAL: usize = 42;
+    const PER_LANE: usize = 43;
+    const COPY_QUEUE: usize = 44;
+    const SKIP_READ_WAITS: usize = 45;
+    const PAR_SPLIT: usize = 46;
+    const PAR_WEIGHT: usize = 47;
+    const SKIP_BARRIERS: usize = 48;
+    const EXACT_INDIRECT: usize = 49;
+    const MERGE_BARRIERS: usize = 50;
+    const FEEDBACK_EXACT: usize = 51;
+    const CP_CLASSES: usize = 52;
+    const RACE_CHECKS: usize = 53;
+    const DATA_SNAPSHOTS: usize = 54;
+    const FORWARD_COPIES: usize = 55;
+    const SYNC_CS: usize = 56;
+    const PAR_MIN: usize = 57;
+    const LABEL_EARLY: usize = 58;
+    const PAR_MIN_COMPUTE: usize = 59;
+    const CHAIN_MEMO: usize = 60;
+    const WAIT_YIELDS: usize = 61;
+    const TIMER_SLEEP: usize = 62;
+    const CP_CLASSES_ACB: usize = 63;
+    const SHADOW_ARGS: usize = 64;
+    const SKIP_COPIES: usize = 65;
+    const ZERO_FILL_CLEARS: usize = 66;
+    const FLIP_ASYNC: usize = 67;
+    const WAIT_AHEAD: usize = 68;
+    const MARKS_UNLOCKED: usize = 69;
+    const LOCK_RELIEF: usize = 70;
+    const PREP_POOL: usize = 71;
+    const WW_PROBE: usize = 72;
+    const CMDBUF_MERGE: usize = 73;
+    const PAR_SPINS: usize = 74;
+    const SLOTS_GFX: usize = 75;
+    const SPLIT_EVERY: usize = 76;
+    const PLAN_CHECK: usize = 77;
+    const HOMES_WATCH: usize = 78;
+    const IMAGE_HOMES: usize = 79;
+    const ATTACHLESS_DRAWS: usize = 80;
+    const BLOCK_TAILS: usize = 81;
+    const MIP_VIEWS: usize = 82;
+    const COMPILE_AHEAD: usize = 83;
+    const LABEL_LATENCY: usize = 84;
+    const PRECOMPILE: usize = 85;
+    const PRECOMPILE_WORKERS: usize = 86;
+    const DEPTH_VIEWS: usize = 87;
+    const PRE_TRUST: usize = 88;
+    const DRAW_REPEAT: usize = 89;
+    const CPU_ARGS_BASE: usize = 90;
+    const SGPR_PC: usize = 91;
+    const FILL_SKIP: usize = 92;
+    const IMAGE_EVICT: usize = 93;
+    const VRAM_HIGH: usize = 94;
+    const VRAM_LOW: usize = 95;
+    const SKIP_CMDS: usize = 96;
+    const XWAIT_SKIP: usize = 97;
+    const BATCH_CS: usize = 98;
+    const JOB_IDLE: usize = 99;
+    const JOB_SLEEP: usize = 100;
+    const JOB_WATCH: usize = 101;
+    const SGPR_UBO: usize = 102;
+    const POWER_OPTOUT: usize = 103;
+    const FLIP_GRID: usize = 104;
+    const PRESENT_FIT: usize = 105;
+    const FRAME_CAP: usize = 106;
+    const SCRUB_MS: usize = 107;
+    const SKIP_STEPS: usize = 108;
+    const STENCIL_EXPORT: usize = 109;
+    const SHADOW_SHARE_MIN: usize = 110;
+    const PAST_RUNS: usize = 111;
+    const PAST_DROP: usize = 112;
+    const ACM_REVERB: usize = 113;
+    const TRACE_WAITS: usize = 114;
+    const PLAN_FAST: usize = 115;
+    const ASYNC_PARTICLES: usize = 116;
+    const SHADOW_PRE: usize = 117;
+    const HOME_READ_MIN: usize = 118;
+    const SHADOW_MAX: usize = 119;
+    const ACB_CPUS: usize = 120;
+    const HOST_CENSUS: usize = 121;
+    const PLACEMENT: usize = 122;
+    const ACB50_CPUS: usize = 123;
+    const HOME_CHECK_UNLOCKED: usize = 124;
+    const HOME_CHECK_WIN: usize = 125;
+    const GPU_CHAINS: usize = 126;
+    const FORWARD_EARLIER: usize = 127;
+    const FORWARD_HELD: usize = 128;
+    const PAST_BACKOFF: usize = 129;
+    const SUBMIT_COALESCE: usize = 130;
+    const PAST_CHECK: usize = 131;
+    const PAST_HOT: usize = 132;
+    const PAST_CONFLICT_HOLD: usize = 133;
+    const FE2_WIDE_PAGES: usize = 134;
+    const PAR_FLOOR: usize = 135;
+    const FE2_CPW_CLOSE: usize = 136;
+    const FE2_CPW_WAITED: usize = 137;
+    const EARLY_AUTO: usize = 138;
+    const WRITE_MARKS: usize = 139;
+    const LOD_LATE: usize = 140;
+    const LOD_SKIP: usize = 141;
+    const GPU_DETILE: usize = 142;
+    const MARK_TOUCH: usize = 143;
+    const UPLOAD_BATCH: usize = 144;
+    const RECORD_DEFER: usize = 145;
+    const FILL_PARTIAL: usize = 146;
+    const FE2_BACK_GRANULE: usize = 147;
+    const BALLAST_NS: usize = 148;
+    const BALLAST_AT: usize = 149;
+    const ASYNC_COMPUTE: usize = 150;
+    const VRAM_OTHERS: usize = 151;
+    const MIRROR_COLD: usize = 152;
+    const BUFFER_DELTA: usize = 153;
+    const LOD_CS: usize = 154;
+    const TR_BALLAST: usize = 155;
+    const PREP_MEMO: usize = 156;
+    const FE3_SCAN: usize = 157;
+    const UNCAPPED: usize = 158;
+    const CPW_LAZY: usize = 159;
+    const WB_PROBE: usize = 160;
+    const WB_PROBE_SITE: usize = 161;
+    const UNB_BOUND: usize = 162;
+    const KCO: usize = 163;
+    const R2: usize = 164;
+    const PAST_SUBS: usize = 165;
+    const PAR_COMPUTE: usize = 166;
+    const SUBMIT_FUSE: usize = 167;
+    const BEHIND_QUIET: usize = 168;
+    const BEHIND_US: usize = 169;
+    const ASYNC_GFX: usize = 170;
+    const ASYNC_GFX_WORKERS: usize = 171;
+    const HELD_RUNS: usize = 172;
+    const PAST_REPAIR: usize = 173;
+    const HELD_MIN: usize = 174;
+    const ASYNC_GFX_INLINE: usize = 175;
+    const ZK: usize = 176;
+    const XQ_PRE_C: usize = 177;
+    const LEAN: usize = 178;
+    const LANE: usize = 179;
+    const JOIN: usize = 180;
+    const COPY_SNAP: usize = 181;
+    const HEADLESS_PRESENT: usize = 182;
+    const PACE_STEP: usize = 183;
+    const PACE_SMOOTH: usize = 184;
+    const PACE_PHYS: usize = 185;
+    const VRR: usize = 186;
+    const TICK_LEAD: usize = 187;
+    const LAYER_CLEARS: usize = 188;
+    const ARM_INLINE_MAX: usize = 189;
+    const FAST_READ: usize = 190;
+    const SUBMIT_HOLD: usize = 191;
+    const IMAGE_RELOAD_GPU: usize = 192;
+    const CLEAR_GPU: usize = 193;
+    const DRAW_ARGS_GPU: usize = 194;
+    const ADOPT_WRITTEN: usize = 195;
+    const FORWARD_CP: usize = 196;
+    const CLEARED_READS: usize = 197;
+    const MARKS_LEAN: usize = 198;
+    const KEEP_PART_HASHES: usize = 199;
+    const SHARE_CHECKS: usize = 200;
+    const FORWARD_CLAIMS: usize = 201;
+    const GRANULE_SPANS: usize = 202;
+    const SHARED_PICKS: usize = 203;
+    const FORWARD_CP_COPIES: usize = 204;
+    const PICKS_SPAN: usize = 205;
+    const TABLE_VIEWS: usize = 206;
+    const LEARN_TABLES: usize = 207;
+    const OPEN_LENGTHS: usize = 208;
+    const STILL_READS: usize = 209;
+    const SHARE_OUTSIDE: usize = 210;
     const GPU_CLOCK: usize = 211;
     const RT_HW: usize = 212;
     const MIRROR_STILL: usize = 213;
@@ -573,6 +785,19 @@ pub mod tune {
     const COND_NARROW: usize = 233;
     const ODD_COPIES: usize = 234;
     const TR_SET: usize = 235;
+    const FEED_BY: usize = 236;
+
+    /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
+    /// recording batch early. 0: every numbered batch not completed here (the completion
+    /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
+    /// the batches handed to Vulkan that the card has not finished (its timeline's value, read
+    /// at most every 20 us), plus one while any waits at the submission thread: a batch whose
+    /// CPU effects lag, or a number given out and not yet submitted, no longer counts as work
+    /// the card has (review C5, 2026-12-19). Live.
+    #[inline]
+    pub fn feed_by() -> u64 {
+        get(FEED_BY)
+    }
 
     /// A command processor's read of memory that only batches it submitted before still write
     /// waits for the latest of them (`Exec::own_writer_alone`); 0: for all of its work, the batch
@@ -668,6 +893,217 @@ pub mod tune {
     #[cfg(test)]
     #[test]
     fn switches_read_their_own_place() {
+        assert_eq!(ALL[PROMISES].name, "promises");
+        assert_eq!(ALL[LAZY].name, "lazy");
+        assert_eq!(ALL[SHADOW_MIN].name, "shadow_min");
+        assert_eq!(ALL[RING_VRAM].name, "ring_vram");
+        assert_eq!(ALL[SNAP_INDEX].name, "snap_index");
+        assert_eq!(ALL[RING_LO].name, "ring_lo");
+        assert_eq!(ALL[RING_HI].name, "ring_hi");
+        assert_eq!(ALL[SHADOW_KEEP].name, "shadow_keep");
+        assert_eq!(ALL[BLOCK_CHAIN].name, "block_chain");
+        assert_eq!(ALL[GPU_INDIRECT].name, "gpu_indirect");
+        assert_eq!(ALL[LAZY_WAIT_SUBMIT].name, "lazy_wait_submit");
+        assert_eq!(ALL[SLOTS].name, "slots");
+        assert_eq!(ALL[LOD_STATS].name, "lod_stats");
+        assert_eq!(ALL[CMP_EMULATE].name, "cmp_emulate");
+        assert_eq!(ALL[TEX_WAITS].name, "tex_waits");
+        assert_eq!(ALL[PRE_MAX].name, "pre_max");
+        assert_eq!(ALL[SCRATCH_WRITES].name, "scratch_writes");
+        assert_eq!(ALL[TRACE_SYNC].name, "trace_sync");
+        assert_eq!(ALL[HOMES].name, "homes");
+        assert_eq!(ALL[REG_VARS].name, "reg_vars");
+        assert_eq!(ALL[MAP_RANGES].name, "map_ranges");
+        assert_eq!(ALL[PRE_CS].name, "pre_cs");
+        assert_eq!(ALL[PAR].name, "par");
+        assert_eq!(ALL[PRE_SHARE].name, "pre_share");
+        assert_eq!(ALL[PENDING_SET].name, "pending_set");
+        assert_eq!(ALL[TEX_SCRUB].name, "tex_scrub");
+        assert_eq!(ALL[PRE_SHARE_MIN].name, "pre_share_min");
+        assert_eq!(ALL[PRE_SHARE_MIB].name, "pre_share_mib");
+        assert_eq!(ALL[SUBMIT_THREAD].name, "submit_thread");
+        assert_eq!(ALL[PUSH_DESC].name, "push_desc");
+        assert_eq!(ALL[LEAN_REGS].name, "lean_regs");
+        assert_eq!(ALL[SPAN_CACHE].name, "span_cache");
+        assert_eq!(ALL[FILL_DMA].name, "fill_dma");
+        assert_eq!(ALL[LEAN_CMD].name, "lean_cmd");
+        assert_eq!(ALL[EXACT_BIG].name, "exact_big");
+        assert_eq!(ALL[LEAN_NOTES].name, "lean_notes");
+        assert_eq!(ALL[PRE_KEEP].name, "pre_keep");
+        assert_eq!(ALL[CLEAN_PAGES].name, "clean_pages");
+        assert_eq!(ALL[UPLOAD_PARTS].name, "upload_parts");
+        assert_eq!(ALL[CP_PRIORITY].name, "cp_priority");
+        assert_eq!(ALL[CP_CPUS].name, "cp_cpus");
+        assert_eq!(ALL[GUEST_CPUS].name, "guest_cpus");
+        assert_eq!(ALL[PUSH_PARTIAL].name, "push_partial");
+        assert_eq!(ALL[PER_LANE].name, "per_lane");
+        assert_eq!(ALL[COPY_QUEUE].name, "copy_queue");
+        assert_eq!(ALL[SKIP_READ_WAITS].name, "skip_read_waits");
+        assert_eq!(ALL[PAR_SPLIT].name, "par_split");
+        assert_eq!(ALL[PAR_WEIGHT].name, "par_weight");
+        assert_eq!(ALL[SKIP_BARRIERS].name, "skip_barriers");
+        assert_eq!(ALL[EXACT_INDIRECT].name, "exact_indirect");
+        assert_eq!(ALL[MERGE_BARRIERS].name, "merge_barriers");
+        assert_eq!(ALL[FEEDBACK_EXACT].name, "feedback_exact");
+        assert_eq!(ALL[CP_CLASSES].name, "cp_classes");
+        assert_eq!(ALL[RACE_CHECKS].name, "race_checks");
+        assert_eq!(ALL[DATA_SNAPSHOTS].name, "data_snapshots");
+        assert_eq!(ALL[FORWARD_COPIES].name, "forward_copies");
+        assert_eq!(ALL[SYNC_CS].name, "sync_cs");
+        assert_eq!(ALL[PAR_MIN].name, "par_min");
+        assert_eq!(ALL[LABEL_EARLY].name, "label_early");
+        assert_eq!(ALL[PAR_MIN_COMPUTE].name, "par_min_compute");
+        assert_eq!(ALL[CHAIN_MEMO].name, "chain_memo");
+        assert_eq!(ALL[WAIT_YIELDS].name, "wait_yields");
+        assert_eq!(ALL[TIMER_SLEEP].name, "timer_sleep");
+        assert_eq!(ALL[CP_CLASSES_ACB].name, "cp_classes_acb");
+        assert_eq!(ALL[SHADOW_ARGS].name, "shadow_args");
+        assert_eq!(ALL[SKIP_COPIES].name, "skip_copies");
+        assert_eq!(ALL[ZERO_FILL_CLEARS].name, "zero_fill_clears");
+        assert_eq!(ALL[FLIP_ASYNC].name, "flip_async");
+        assert_eq!(ALL[WAIT_AHEAD].name, "wait_ahead");
+        assert_eq!(ALL[MARKS_UNLOCKED].name, "marks_unlocked");
+        assert_eq!(ALL[LOCK_RELIEF].name, "lock_relief");
+        assert_eq!(ALL[PREP_POOL].name, "prep_pool");
+        assert_eq!(ALL[WW_PROBE].name, "ww_probe");
+        assert_eq!(ALL[CMDBUF_MERGE].name, "cmdbuf_merge");
+        assert_eq!(ALL[PAR_SPINS].name, "par_spins");
+        assert_eq!(ALL[SLOTS_GFX].name, "slots_gfx");
+        assert_eq!(ALL[SPLIT_EVERY].name, "split_every");
+        assert_eq!(ALL[PLAN_CHECK].name, "plan_check");
+        assert_eq!(ALL[HOMES_WATCH].name, "homes_watch");
+        assert_eq!(ALL[IMAGE_HOMES].name, "image_homes");
+        assert_eq!(ALL[ATTACHLESS_DRAWS].name, "attachless_draws");
+        assert_eq!(ALL[BLOCK_TAILS].name, "block_tails");
+        assert_eq!(ALL[MIP_VIEWS].name, "mip_views");
+        assert_eq!(ALL[COMPILE_AHEAD].name, "compile_ahead");
+        assert_eq!(ALL[LABEL_LATENCY].name, "label_latency");
+        assert_eq!(ALL[PRECOMPILE].name, "precompile");
+        assert_eq!(ALL[PRECOMPILE_WORKERS].name, "precompile_workers");
+        assert_eq!(ALL[DEPTH_VIEWS].name, "depth_views");
+        assert_eq!(ALL[PRE_TRUST].name, "pre_trust");
+        assert_eq!(ALL[DRAW_REPEAT].name, "draw_repeat");
+        assert_eq!(ALL[CPU_ARGS_BASE].name, "cpu_args_base");
+        assert_eq!(ALL[SGPR_PC].name, "sgpr_pc");
+        assert_eq!(ALL[FILL_SKIP].name, "fill_skip");
+        assert_eq!(ALL[IMAGE_EVICT].name, "image_evict");
+        assert_eq!(ALL[VRAM_HIGH].name, "vram_high");
+        assert_eq!(ALL[VRAM_LOW].name, "vram_low");
+        assert_eq!(ALL[SKIP_CMDS].name, "skip_cmds");
+        assert_eq!(ALL[XWAIT_SKIP].name, "xwait_skip");
+        assert_eq!(ALL[BATCH_CS].name, "batch_cs");
+        assert_eq!(ALL[JOB_IDLE].name, "job_idle");
+        assert_eq!(ALL[JOB_SLEEP].name, "job_sleep");
+        assert_eq!(ALL[JOB_WATCH].name, "job_watch");
+        assert_eq!(ALL[SGPR_UBO].name, "sgpr_ubo");
+        assert_eq!(ALL[POWER_OPTOUT].name, "power_optout");
+        assert_eq!(ALL[FLIP_GRID].name, "flip_grid");
+        assert_eq!(ALL[PRESENT_FIT].name, "present_fit");
+        assert_eq!(ALL[FRAME_CAP].name, "frame_cap");
+        assert_eq!(ALL[SCRUB_MS].name, "scrub_ms");
+        assert_eq!(ALL[SKIP_STEPS].name, "skip_steps");
+        assert_eq!(ALL[STENCIL_EXPORT].name, "stencil_export");
+        assert_eq!(ALL[SHADOW_SHARE_MIN].name, "shadow_share_min");
+        assert_eq!(ALL[PAST_RUNS].name, "past_runs");
+        assert_eq!(ALL[PAST_DROP].name, "past_drop");
+        assert_eq!(ALL[ACM_REVERB].name, "acm_reverb");
+        assert_eq!(ALL[TRACE_WAITS].name, "trace_waits");
+        assert_eq!(ALL[PLAN_FAST].name, "plan_fast");
+        assert_eq!(ALL[ASYNC_PARTICLES].name, "async_particles");
+        assert_eq!(ALL[SHADOW_PRE].name, "shadow_pre");
+        assert_eq!(ALL[HOME_READ_MIN].name, "home_read_min");
+        assert_eq!(ALL[SHADOW_MAX].name, "shadow_max");
+        assert_eq!(ALL[ACB_CPUS].name, "acb_cpus");
+        assert_eq!(ALL[HOST_CENSUS].name, "host_census");
+        assert_eq!(ALL[PLACEMENT].name, "placement");
+        assert_eq!(ALL[ACB50_CPUS].name, "acb50_cpus");
+        assert_eq!(ALL[HOME_CHECK_UNLOCKED].name, "home_check_unlocked");
+        assert_eq!(ALL[HOME_CHECK_WIN].name, "home_check_win");
+        assert_eq!(ALL[GPU_CHAINS].name, "gpu_chains");
+        assert_eq!(ALL[FORWARD_EARLIER].name, "forward_earlier");
+        assert_eq!(ALL[FORWARD_HELD].name, "forward_held");
+        assert_eq!(ALL[PAST_BACKOFF].name, "past_backoff");
+        assert_eq!(ALL[SUBMIT_COALESCE].name, "submit_coalesce");
+        assert_eq!(ALL[PAST_CHECK].name, "past_check");
+        assert_eq!(ALL[PAST_HOT].name, "past_hot");
+        assert_eq!(ALL[PAST_CONFLICT_HOLD].name, "past_conflict_hold");
+        assert_eq!(ALL[FE2_WIDE_PAGES].name, "fe2_wide_pages");
+        assert_eq!(ALL[PAR_FLOOR].name, "par_floor");
+        assert_eq!(ALL[FE2_CPW_CLOSE].name, "fe2_cpw_close");
+        assert_eq!(ALL[FE2_CPW_WAITED].name, "fe2_cpw_waited");
+        assert_eq!(ALL[EARLY_AUTO].name, "early_auto");
+        assert_eq!(ALL[WRITE_MARKS].name, "write_marks");
+        assert_eq!(ALL[LOD_LATE].name, "lod_late");
+        assert_eq!(ALL[LOD_SKIP].name, "lod_skip");
+        assert_eq!(ALL[GPU_DETILE].name, "gpu_detile");
+        assert_eq!(ALL[MARK_TOUCH].name, "mark_touch");
+        assert_eq!(ALL[UPLOAD_BATCH].name, "upload_batch");
+        assert_eq!(ALL[RECORD_DEFER].name, "record_defer");
+        assert_eq!(ALL[FILL_PARTIAL].name, "fill_partial");
+        assert_eq!(ALL[FE2_BACK_GRANULE].name, "fe2_back_granule");
+        assert_eq!(ALL[BALLAST_NS].name, "ballast_ns");
+        assert_eq!(ALL[BALLAST_AT].name, "ballast_at");
+        assert_eq!(ALL[ASYNC_COMPUTE].name, "async_compute");
+        assert_eq!(ALL[VRAM_OTHERS].name, "vram_others");
+        assert_eq!(ALL[MIRROR_COLD].name, "mirror_cold");
+        assert_eq!(ALL[BUFFER_DELTA].name, "buffer_delta");
+        assert_eq!(ALL[LOD_CS].name, "lod_cs");
+        assert_eq!(ALL[TR_BALLAST].name, "tr_ballast");
+        assert_eq!(ALL[PREP_MEMO].name, "prep_memo");
+        assert_eq!(ALL[FE3_SCAN].name, "fe3_scan");
+        assert_eq!(ALL[UNCAPPED].name, "uncapped");
+        assert_eq!(ALL[CPW_LAZY].name, "cpw_lazy");
+        assert_eq!(ALL[WB_PROBE].name, "wb_probe");
+        assert_eq!(ALL[WB_PROBE_SITE].name, "wb_probe_site");
+        assert_eq!(ALL[UNB_BOUND].name, "unb_bound");
+        assert_eq!(ALL[KCO].name, "kco");
+        assert_eq!(ALL[R2].name, "r2");
+        assert_eq!(ALL[PAST_SUBS].name, "past_subs");
+        assert_eq!(ALL[PAR_COMPUTE].name, "par_compute");
+        assert_eq!(ALL[SUBMIT_FUSE].name, "submit_fuse");
+        assert_eq!(ALL[BEHIND_QUIET].name, "behind_quiet");
+        assert_eq!(ALL[BEHIND_US].name, "behind_us");
+        assert_eq!(ALL[ASYNC_GFX].name, "async_gfx");
+        assert_eq!(ALL[ASYNC_GFX_WORKERS].name, "async_gfx_workers");
+        assert_eq!(ALL[HELD_RUNS].name, "held_runs");
+        assert_eq!(ALL[PAST_REPAIR].name, "past_repair");
+        assert_eq!(ALL[HELD_MIN].name, "held_min");
+        assert_eq!(ALL[ASYNC_GFX_INLINE].name, "async_gfx_inline");
+        assert_eq!(ALL[ZK].name, "zk");
+        assert_eq!(ALL[XQ_PRE_C].name, "xq_pre_c");
+        assert_eq!(ALL[LEAN].name, "lean");
+        assert_eq!(ALL[LANE].name, "lane");
+        assert_eq!(ALL[JOIN].name, "join");
+        assert_eq!(ALL[COPY_SNAP].name, "copy_snap");
+        assert_eq!(ALL[HEADLESS_PRESENT].name, "headless_present");
+        assert_eq!(ALL[PACE_STEP].name, "pace_step");
+        assert_eq!(ALL[PACE_SMOOTH].name, "pace_smooth");
+        assert_eq!(ALL[PACE_PHYS].name, "pace_phys");
+        assert_eq!(ALL[VRR].name, "vrr");
+        assert_eq!(ALL[TICK_LEAD].name, "tick_lead");
+        assert_eq!(ALL[LAYER_CLEARS].name, "layer_clears");
+        assert_eq!(ALL[ARM_INLINE_MAX].name, "arm_inline_max");
+        assert_eq!(ALL[FAST_READ].name, "fast_read");
+        assert_eq!(ALL[SUBMIT_HOLD].name, "submit_hold");
+        assert_eq!(ALL[IMAGE_RELOAD_GPU].name, "image_reload_gpu");
+        assert_eq!(ALL[CLEAR_GPU].name, "clear_gpu");
+        assert_eq!(ALL[DRAW_ARGS_GPU].name, "draw_args_gpu");
+        assert_eq!(ALL[ADOPT_WRITTEN].name, "adopt_written");
+        assert_eq!(ALL[FORWARD_CP].name, "forward_cp");
+        assert_eq!(ALL[CLEARED_READS].name, "cleared_reads");
+        assert_eq!(ALL[MARKS_LEAN].name, "marks_lean");
+        assert_eq!(ALL[KEEP_PART_HASHES].name, "keep_part_hashes");
+        assert_eq!(ALL[SHARE_CHECKS].name, "share_checks");
+        assert_eq!(ALL[FORWARD_CLAIMS].name, "forward_claims");
+        assert_eq!(ALL[GRANULE_SPANS].name, "granule_spans");
+        assert_eq!(ALL[SHARED_PICKS].name, "shared_picks");
+        assert_eq!(ALL[FORWARD_CP_COPIES].name, "forward_cp_copies");
+        assert_eq!(ALL[PICKS_SPAN].name, "picks_span");
+        assert_eq!(ALL[TABLE_VIEWS].name, "table_views");
+        assert_eq!(ALL[LEARN_TABLES].name, "learn_tables");
+        assert_eq!(ALL[OPEN_LENGTHS].name, "open_lengths");
+        assert_eq!(ALL[STILL_READS].name, "still_reads");
+        assert_eq!(ALL[SHARE_OUTSIDE].name, "share_outside");
         assert_eq!(ALL[GPU_CLOCK].name, "gpu_clock");
         assert_eq!(ALL[RT_HW].name, "rt_hw");
         assert_eq!(ALL[MIRROR_STILL].name, "mirror_still");
@@ -693,31 +1129,32 @@ pub mod tune {
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
+        assert_eq!(ALL[FEED_BY].name, "feed_by");
     }
 
     #[cfg(test)]
     #[test]
     fn ring_range_reads_its_own_switches() {
-        assert_eq!((ALL[5].name, ALL[6].name), ("ring_lo", "ring_hi"));
-        assert_eq!(ring_range(), ALL[5].default..ALL[6].default);
+        assert_eq!((ALL[RING_LO].name, ALL[RING_HI].name), ("ring_lo", "ring_hi"));
+        assert_eq!(ring_range(), ALL[RING_LO].default..ALL[RING_HI].default);
     }
 
     /// Label promises (`Cp::wait`).
     #[inline]
     pub fn promises() -> bool {
-        get(0) != 0
+        get(PROMISES) != 0
     }
 
     /// Dispatches ordered by the title's synchronization only.
     #[inline]
     pub fn lazy_barriers() -> bool {
-        get(1) != 0
+        get(LAZY) != 0
     }
 
     /// Written buffers below this size skip VRAM shadows (unless atomic).
     #[inline]
     pub fn shadow_min() -> u64 {
-        get(2)
+        get(SHADOW_MIN)
     }
 
     /// Which stages read their SGPR data from video memory instead of system
@@ -728,26 +1165,26 @@ pub mod tune {
     /// the compute queues', 4 shaders at addresses in [`ring_lo`, `ring_hi`).
     #[inline]
     pub fn ring_vram() -> u64 {
-        get(3)
+        get(RING_VRAM)
     }
 
     #[inline]
     pub fn ring_range() -> std::ops::Range<u64> {
-        get(5)..get(6)
+        get(RING_LO)..get(RING_HI)
     }
 
     /// Index buffers up to this size are snapshotted into video memory when
     /// recorded (0: off).
     #[inline]
     pub fn snap_index() -> u64 {
-        get(4)
+        get(SNAP_INDEX)
     }
 
     /// VRAM shadows stay resident for the rest of their batch (merged back
     /// once) instead of being merged after each dispatch.
     #[inline]
     pub fn shadow_keep() -> bool {
-        get(7) != 0
+        get(SHADOW_KEEP) != 0
     }
 
     /// Structured control flow instead of the translator's dispatcher: 3 (the
@@ -758,7 +1195,7 @@ pub mod tune {
     /// switching translates shaders anew.
     #[inline]
     pub fn block_chain() -> u64 {
-        get(8)
+        get(BLOCK_CHAIN)
     }
 
     /// Read-only buffer bindings and index buffers up to this size are read
@@ -772,7 +1209,7 @@ pub mod tune {
     /// 20261012-132127; 16 MiB was worse earlier).
     #[inline]
     pub fn pre_max() -> u64 {
-        get(15)
+        get(PRE_MAX)
     }
 
     /// Diagnosis only (1; breaks rendering): written buffer bindings too large
@@ -781,7 +1218,7 @@ pub mod tune {
     /// cost (the per-item culls' index output).
     #[inline]
     pub fn scratch_writes() -> bool {
-        get(16) != 0
+        get(SCRATCH_WRITES) != 0
     }
 
     /// Diagnosis only (2; breaks rendering): every written buffer binding
@@ -790,7 +1227,7 @@ pub mod tune {
     /// memory (residency design stage 3), its readers left as they are.
     #[inline]
     pub fn scratch_all() -> bool {
-        get(16) == 2
+        get(SCRATCH_WRITES) == 2
     }
 
     /// Which textures a draw or dispatch waits for GPU writes to (their guest
@@ -799,21 +1236,21 @@ pub mod tune {
     /// 0 every texture with the coarse bound of 16 bytes per texel (A/B).
     #[inline]
     pub fn tex_waits() -> u64 {
-        get(14)
+        get(TEX_WAITS)
     }
 
     /// Indirect dispatches whose arguments GPU work still writes read them on
     /// the GPU (else the command processor waits for that work first).
     #[inline]
     pub fn gpu_indirect() -> bool {
-        get(9) != 0
+        get(GPU_INDIRECT) != 0
     }
 
     /// A label wait submits the recorded work only when it has to poll (a wait
     /// that passes at once does not end the batch).
     #[inline]
     pub fn lazy_wait_submit() -> bool {
-        get(10) != 0
+        get(LAZY_WAIT_SUBMIT) != 0
     }
 
     /// Batch slots a queue cycles through (`exec::MAX_SLOTS` at most): it
@@ -822,7 +1259,7 @@ pub mod tune {
     /// while the GPU idled.
     #[inline]
     pub fn slots() -> u64 {
-        get(11)
+        get(SLOTS)
     }
 
     /// GetLodStats (hardware LOD statistics, the title's texture streaming
@@ -833,7 +1270,7 @@ pub mod tune {
     /// and lane count per bank; translations change with it).
     #[inline]
     pub fn lod_stats() -> u64 {
-        get(12)
+        get(LOD_STATS)
     }
 
     /// Depth-comparison sampling of color images is emulated in the
@@ -841,7 +1278,7 @@ pub mod tune {
     /// hardware everywhere (undefined on color formats; A/B).
     #[inline]
     pub fn cmp_emulate() -> bool {
-        get(13) != 0
+        get(CMP_EMULATE) != 0
     }
 
     /// Index buffers that GPU work wrote through a binding too large for a
@@ -851,7 +1288,7 @@ pub mod tune {
     /// and drops them.
     #[inline]
     pub fn homes() -> bool {
-        get(18) != 0
+        get(HOMES) != 0
     }
 
     /// Translations keep each register in its own variable (1) or the
@@ -859,7 +1296,7 @@ pub mod tune {
     /// `rdna::translate::Spec::reg_vars`. Switching translates programs anew.
     #[inline]
     pub fn reg_vars() -> bool {
-        get(19) != 0
+        get(REG_VARS) != 0
     }
 
     /// The per-thread caches of readable guest ranges (`mem::readable_span`)
@@ -867,7 +1304,7 @@ pub mod tune {
     /// change (the earlier behavior, for A/B).
     #[inline]
     pub fn map_ranges() -> bool {
-        get(20) != 0
+        get(MAP_RANGES) != 0
     }
 
     /// Read-only buffer bindings of dispatches copied into video memory at
@@ -875,7 +1312,7 @@ pub mod tune {
     /// shaders read them from guest memory in place.
     #[inline]
     pub fn pre_cs() -> bool {
-        get(21) != 0
+        get(PRE_CS) != 0
     }
 
     /// Worker command processors that record chunks of long
@@ -883,21 +1320,21 @@ pub mod tune {
     /// default): half the logical CPUs, 2 to 8 (`par::workers`).
     #[inline]
     pub fn par() -> u64 {
-        get(22)
+        get(PAR)
     }
 
     /// Batch-start copies of the graphics queue shared across its batches
     /// (`gpu::precache`); 0: each batch copies what it binds.
     #[inline]
     pub fn pre_share() -> bool {
-        get(23) != 0
+        get(PRE_SHARE) != 0
     }
 
     /// Draws check pending fast clears and overwrites of their images in a
     /// published set (no image-cache lock); 0: under the lock (A/B).
     #[inline]
     pub fn pending_set() -> bool {
-        get(24) != 0
+        get(PENDING_SET) != 0
     }
 
     /// Uploaded textures checked for CPU writes by a background thread
@@ -909,33 +1346,33 @@ pub mod tune {
     /// first draw binding each per frame (sampled).
     #[inline]
     pub fn tex_scrub() -> bool {
-        get(25) != 0
+        get(TEX_SCRUB) != 0
     }
 
     /// `tex_scrub`'s mode.
     #[inline]
     pub fn tex_scrub_mode() -> u64 {
-        get(25)
+        get(TEX_SCRUB)
     }
 
     /// Smallest batch-start copy kept in the shared video-memory chunks
     /// (`gpu::precache`), bytes.
     #[inline]
     pub fn pre_share_min() -> u64 {
-        get(26)
+        get(PRE_SHARE_MIN)
     }
 
     /// Video memory for shared batch-start copies, MiB.
     #[inline]
     pub fn pre_share_mib() -> u64 {
-        get(27)
+        get(PRE_SHARE_MIB)
     }
 
     /// Batches are submitted to Vulkan by a thread of their own
     /// (`exec::push_batch`) instead of by the command processors.
     #[inline]
     pub fn submit_thread() -> bool {
-        get(28) != 0
+        get(SUBMIT_THREAD) != 0
     }
 
     /// Pipelines created from now on take their descriptors pushed into the
@@ -945,7 +1382,7 @@ pub mod tune {
     /// A/B compiles both).
     #[inline]
     pub fn push_desc() -> bool {
-        get(29) != 0
+        get(PUSH_DESC) != 0
     }
 
     /// Command-processor waits for GPU work still to be traced (`tune
@@ -953,13 +1390,13 @@ pub mod tune {
     /// its writer and the shader).
     #[inline]
     pub fn get_trace_sync() -> bool {
-        get(17) > 0
+        get(TRACE_SYNC) > 0
     }
 
     /// Takes one of the waits still to be traced.
     #[inline]
     pub fn take_trace_sync() -> bool {
-        get(17) > 0 && count_down("trace_sync")
+        get(TRACE_SYNC) > 0 && count_down("trace_sync")
     }
 
     /// Register-state snapshots of parallel chunks (and replays) hold only
@@ -967,7 +1404,7 @@ pub mod tune {
     /// files (100 KiB each), for A/B.
     #[inline]
     pub fn lean_regs() -> bool {
-        get(30) != 0
+        get(LEAN_REGS) != 0
     }
 
     /// The shader-input reader keeps the mappings of its last four reads and
@@ -975,7 +1412,7 @@ pub mod tune {
     /// (the earlier behavior, for A/B).
     #[inline]
     pub fn span_cache() -> bool {
-        get(31) != 0
+        get(SPAN_CACHE) != 0
     }
 
     /// The shader-input reader's cheaper reads (`Reader::read_into`, `Reader::u32`): a
@@ -985,7 +1422,7 @@ pub mod tune {
     /// `DS_FAST_READ=2` also checks every memo answer against the full path (diagnostics).
     #[inline]
     pub fn fast_read() -> u64 {
-        get(190)
+        get(FAST_READ)
     }
 
     /// The submission thread holds the batches it took while the main queue
@@ -999,7 +1436,7 @@ pub mod tune {
     /// (2026-12-12, RX 9070 XT). 0: no hold (as before).
     #[inline]
     pub fn submit_hold() -> u64 {
-        get(191)
+        get(SUBMIT_HOLD)
     }
 
     /// Dispatches of the title's fill kernel over a whole range are buffer
@@ -1007,7 +1444,7 @@ pub mod tune {
     /// kernel and its VRAM shadow; 0: the kernel runs (for A/B).
     #[inline]
     pub fn fill_dma() -> bool {
-        get(32) != 0
+        get(FILL_DMA) != 0
     }
 
     /// Per-command steps without needless work: the main command processor
@@ -1015,7 +1452,7 @@ pub mod tune {
     /// in the command buffer is not bound again; 0: as before (for A/B).
     #[inline]
     pub fn lean_cmd() -> bool {
-        get(33) != 0
+        get(LEAN_CMD) != 0
     }
 
     /// Range unions keep ranges over 64 pages exactly beside their page
@@ -1023,7 +1460,7 @@ pub mod tune {
     /// (the earlier behavior, for A/B).
     #[inline]
     pub fn exact_big() -> bool {
-        get(34) != 0
+        get(EXACT_BIG) != 0
     }
 
     /// A dispatch writing the same ranges as its executor's previous command
@@ -1032,7 +1469,7 @@ pub mod tune {
     /// dispatch notes them (for A/B).
     #[inline]
     pub fn lean_notes() -> bool {
-        get(35) != 0
+        get(LEAN_NOTES) != 0
     }
 
     /// The shared batch-start copies evict the oldest chunk no batch binds
@@ -1041,7 +1478,7 @@ pub mod tune {
     /// instead of replacing that entry; 0: as before (for A/B).
     #[inline]
     pub fn pre_keep() -> bool {
-        get(36) != 0
+        get(PRE_KEEP) != 0
     }
 
     /// The command processors' read checks skip reads in 64 KiB pages found
@@ -1050,7 +1487,7 @@ pub mod tune {
     /// checked (for A/B).
     #[inline]
     pub fn clean_pages() -> bool {
-        get(37) != 0
+        get(CLEAN_PAGES) != 0
     }
 
 
@@ -1064,7 +1501,7 @@ pub mod tune {
     /// left out (run -072814). 0: whole re-uploads (for A/B).
     #[inline]
     pub fn upload_parts() -> bool {
-        get(38) != 0
+        get(UPLOAD_PARTS) != 0
     }
 
     /// Host priority of the GPU front end's threads (`prio`): 0 normal,
@@ -1076,7 +1513,7 @@ pub mod tune {
     /// state; FINDINGS.md 2026-10-14).
     #[inline]
     pub fn cp_priority() -> u64 {
-        get(39)
+        get(CP_PRIORITY)
     }
 
     /// Logical CPUs the GPU front end's threads may run on (`prio`; a
@@ -1084,7 +1521,7 @@ pub mod tune {
     /// one last-level-cache group when there are several, `prio::auto_cpus`).
     #[inline]
     pub fn cp_cpus() -> u64 {
-        get(40)
+        get(CP_CPUS)
     }
 
     /// Logical CPUs the title's threads may run on (`thread::apply_guest_cpus`;
@@ -1092,7 +1529,7 @@ pub mod tune {
     /// CPUs the front end leaves, `prio::auto_guest_cpus`).
     #[inline]
     pub fn guest_cpus() -> u64 {
-        match get(41) {
+        match get(GUEST_CPUS) {
             super::prio::CPUS_AUTO => super::prio::auto_guest_cpus(),
             m => m,
         }
@@ -1103,7 +1540,7 @@ pub mod tune {
     /// (`exec::bind_descriptors`).
     #[inline]
     pub fn push_partial() -> bool {
-        get(42) != 0
+        get(PUSH_PARTIAL) != 0
     }
 
     /// The listed compute programs are translated per lane
@@ -1112,7 +1549,7 @@ pub mod tune {
     /// switching translates them anew.
     #[inline]
     pub fn per_lane() -> u64 {
-        get(43)
+        get(PER_LANE)
     }
 
     /// Batch-start copies of ranges no submitted batch writes run on the
@@ -1120,14 +1557,14 @@ pub mod tune {
     /// here: all in the prologues on the main queue).
     #[inline]
     pub fn copy_queue() -> bool {
-        get(44) != 0
+        get(COPY_QUEUE) != 0
     }
 
     /// Diagnosis (timing only, wrong results): stage preparations do not
     /// wait for GPU work writing what they read (they use memory as it is).
     #[inline]
     pub fn skip_read_waits() -> bool {
-        get(45) != 0
+        get(SKIP_READ_WAITS) != 0
     }
 
     /// Chunks per recorder a parallel run is split into (`gpu::par`): the
@@ -1135,7 +1572,7 @@ pub mod tune {
     /// one each.
     #[inline]
     pub fn par_split() -> u64 {
-        get(46)
+        get(PAR_SPLIT)
     }
 
     /// The main command processor's chunk of a parallel run relative to a
@@ -1144,7 +1581,7 @@ pub mod tune {
     /// FINDINGS.md 2026-10-14).
     #[inline]
     pub fn par_weight() -> u64 {
-        get(47)
+        get(PAR_WEIGHT)
     }
 
     /// Diagnosis (timing only, wrong results): full barriers left out, by
@@ -1157,21 +1594,21 @@ pub mod tune {
     /// end-of-pipe CP write (light end-of-pipe writes).
     #[inline]
     pub fn skip_barriers() -> u64 {
-        get(48)
+        get(SKIP_BARRIERS)
     }
 
     /// An indirect dispatch whose arguments the GPU reads waits behind a full
     /// barrier only when its batch wrote them since its last one (0: always).
     #[inline]
     pub fn exact_indirect() -> bool {
-        get(49) != 0
+        get(EXACT_INDIRECT) != 0
     }
 
     /// A render pass ended right before a full barrier takes none of its own
     /// (0: one each).
     #[inline]
     pub fn merge_barriers() -> bool {
-        get(50) != 0
+        get(MERGE_BARRIERS) != 0
     }
 
     /// A draw that samples an attachment of the current rendering instance
@@ -1179,14 +1616,14 @@ pub mod tune {
     /// does, or stores to it); 0: whenever it samples one.
     #[inline]
     pub fn feedback_exact() -> bool {
-        get(51) != 0
+        get(FEEDBACK_EXACT) != 0
     }
 
     /// The graphics command processor's time by packet class, waits apart
     /// (profile report line; costs two clock reads per packet).
     #[inline]
     pub fn cp_classes() -> bool {
-        get(52) != 0
+        get(CP_CLASSES) != 0
     }
 
     /// Diagnosis: read-only data the shaders read on the GPU (4 KiB or less
@@ -1194,7 +1631,7 @@ pub mod tune {
     /// memory held when the command was recorded (`exec::check_races`).
     #[inline]
     pub fn race_checks() -> bool {
-        get(53) != 0
+        get(RACE_CHECKS) != 0
     }
 
     /// The largest range the race checks follow: `tune race_checks 1` 4 KiB
@@ -1202,7 +1639,7 @@ pub mod tune {
     /// compared by hash).
     #[inline]
     pub fn race_max() -> u64 {
-        match get(53) {
+        match get(RACE_CHECKS) {
             0 => 0,
             1 => 4096,
             v => v,
@@ -1214,7 +1651,7 @@ pub mod tune {
     /// recorded (0: guest memory as the batch executes).
     #[inline]
     pub fn data_snapshots() -> bool {
-        get(54) != 0
+        get(DATA_SNAPSHOTS) != 0
     }
 
     /// The per-view copy kernel's result forwarded to the graphics queue's
@@ -1222,7 +1659,7 @@ pub mod tune {
     /// (`gpu::forward`).
     #[inline]
     pub fn forward_copies() -> bool {
-        get(55) != 0
+        get(FORWARD_COPIES) != 0
     }
 
     /// Dispatches of the listed compute shaders (`exec::sync_cs`; by default
@@ -1230,7 +1667,7 @@ pub mod tune {
     /// (0: not; switchable while running).
     #[inline]
     pub fn sync_cs() -> bool {
-        get(56) != 0
+        get(SYNC_CS) != 0
     }
 
     /// The fewest commands a run is split into parallel chunks at (chunks
@@ -1238,7 +1675,7 @@ pub mod tune {
     /// (`par::min_run`).
     #[inline]
     pub fn par_min() -> u64 {
-        get(57)
+        get(PAR_MIN)
     }
 
     /// A GPU-side label write recorded while another queue blocks on that
@@ -1246,20 +1683,20 @@ pub mod tune {
     /// asks before the write is recorded, or after `label_latency`).
     #[inline]
     pub fn label_early() -> bool {
-        get(58) != 0
+        get(LABEL_EARLY) != 0
     }
 
     /// `par_min` for the compute queues' runs.
     #[inline]
     pub fn par_min_compute() -> u64 {
-        get(59)
+        get(PAR_MIN_COMPUTE)
     }
 
     /// Stage preparations resolve each of their plan's distinct pointer
     /// chains once (`Plan::chain_ids`; 0: looked up by hash per use).
     #[inline]
     pub fn chain_memo() -> bool {
-        get(60) != 0
+        get(CHAIN_MEMO) != 0
     }
 
     /// A command processor's polling wait (labels, REWIND) yields its
@@ -1267,7 +1704,7 @@ pub mod tune {
     /// between checks.
     #[inline]
     pub fn wait_yields() -> u64 {
-        get(61)
+        get(WAIT_YIELDS)
     }
 
     /// Short sleeps (polling waits, the title's usleep and nanosleep) on a
@@ -1275,14 +1712,14 @@ pub mod tune {
     /// sleep, which makes and closes a timer per call).
     #[inline]
     pub fn timer_sleep() -> bool {
-        get(62) != 0
+        get(TIMER_SLEEP) != 0
     }
 
     /// The compute queue (its id, e.g. 0x50) whose command processor's time
     /// `cp_classes` also gives per packet opcode.
     #[inline]
     pub fn cp_classes_acb() -> u64 {
-        get(63)
+        get(CP_CLASSES_ACB)
     }
 
     /// An indirect dispatch whose arguments a resident shadow holds (an
@@ -1293,7 +1730,7 @@ pub mod tune {
     /// only, 0 off.
     #[inline]
     pub fn shadow_args() -> u64 {
-        get(64)
+        get(SHADOW_ARGS)
     }
 
     /// Diagnosis (timing only, wrong results): copies between guest memory
@@ -1317,7 +1754,7 @@ pub mod tune {
     /// memory; 1024 GPU-performed end-of-pipe label writes made twice.
     #[inline]
     pub fn skip_copies() -> u64 {
-        get(65)
+        get(SKIP_COPIES)
     }
 
     /// GPU-owned images whose memory the fill kernel zeroes (recognized
@@ -1326,7 +1763,7 @@ pub mod tune {
     /// waiting for the GPU and scanning their bytes.
     #[inline]
     pub fn zero_fill_clears() -> bool {
-        get(66) != 0
+        get(ZERO_FILL_CLEARS) != 0
     }
 
     /// A GPU queue's FLIP packet is queued at once and shown after the GPU
@@ -1335,7 +1772,7 @@ pub mod tune {
     /// (~0.7 ms per flip on the graphics command processor).
     #[inline]
     pub fn flip_async() -> bool {
-        get(67) != 0
+        get(FLIP_ASYNC) != 0
     }
 
     /// A command processor blocked on a label wait prepares the stages of
@@ -1347,7 +1784,7 @@ pub mod tune {
     /// the graphics one too (it wakes later from its waits, ~0.3 ms).
     #[inline]
     pub fn wait_ahead_for(compute: bool) -> bool {
-        match get(68) {
+        match get(WAIT_AHEAD) {
             0 => false,
             1 => compute,
             _ => true,
@@ -1359,7 +1796,7 @@ pub mod tune {
     /// lock, as before 2026-10-15).
     #[inline]
     pub fn marks_unlocked() -> bool {
-        get(69) != 0
+        get(MARKS_UNLOCKED) != 0
     }
 
     /// Bit 0: writing dispatches skip the image cache's lock when no page
@@ -1368,19 +1805,19 @@ pub mod tune {
     /// (`exec::RangeLog`, a reader-writer lock; else taken exclusively).
     #[inline]
     pub fn note_filter() -> bool {
-        get(70) & 1 != 0
+        get(LOCK_RELIEF) & 1 != 0
     }
 
     #[inline]
     pub fn shared_log_reads() -> bool {
-        get(70) & 2 != 0
+        get(LOCK_RELIEF) & 2 != 0
     }
 
     /// Stage preparations take their vectors from a per-thread pool that
     /// finished preparations refill (`shaders::pool`; 0: allocate each).
     #[inline]
     pub fn prep_pool() -> bool {
-        get(71) != 0
+        get(PREP_POOL) != 0
     }
 
 
@@ -1391,7 +1828,7 @@ pub mod tune {
     /// 2026-10-15 night: +1.5% flips/s, -1% CPU per command; default 1.
     #[inline]
     pub fn ww_probe() -> bool {
-        get(72) != 0
+        get(WW_PROBE) != 0
     }
 
     /// The graphics command processor keeps its batch open at the end of a
@@ -1404,7 +1841,7 @@ pub mod tune {
     /// command against 1 in a live A/B).
     #[inline]
     pub fn cmdbuf_merge() -> u64 {
-        get(73)
+        get(CMDBUF_MERGE)
     }
 
     /// Spins (`pause`) of a parallel run's waits (a worker for its chunk's
@@ -1413,7 +1850,7 @@ pub mod tune {
     /// -5% CPU per command with the front end on one CCD).
     #[inline]
     pub fn par_spins() -> u64 {
-        get(74)
+        get(PAR_SPINS)
     }
 
     /// Batch slots of the graphics queue's command processor (2..=12, default 12; `slots` for
@@ -1427,7 +1864,7 @@ pub mod tune {
     /// (the graphics CP waited ~7 ms a frame for a slot), Demon's Souls uncapped 86.8 -> 88.5.
     #[inline]
     pub fn slots_gfx() -> u64 {
-        get(75)
+        get(SLOTS_GFX)
     }
 
     /// Diagnostics: the graphics queue's command processor ends its batch
@@ -1435,7 +1872,7 @@ pub mod tune {
     /// cost of a batch boundary (`cp::SPLITS`; the thread CPU window line).
     #[inline]
     pub fn split_every() -> u64 {
-        get(76)
+        get(SPLIT_EVERY)
     }
 
     /// Diagnostics: the parallel-run planner also computes each chunk's
@@ -1444,7 +1881,7 @@ pub mod tune {
     /// (`put_regs`).
     #[inline]
     pub fn plan_check() -> bool {
-        get(77) != 0
+        get(PLAN_CHECK) != 0
     }
 
     /// Every video-memory home made from now on is write-watched like the
@@ -1459,7 +1896,7 @@ pub mod tune {
     /// meshes; -1.8% at the gate).
     #[inline]
     pub fn homes_watch() -> bool {
-        get(78) != 0
+        get(HOMES_WATCH) != 0
     }
 
 
@@ -1469,7 +1906,7 @@ pub mod tune {
     /// where the writers bound a home).
     #[inline]
     pub fn image_homes() -> bool {
-        get(79) != 0
+        get(IMAGE_HOMES) != 0
     }
 
     /// Draws with neither color nor depth attachments whose shaders write
@@ -1479,7 +1916,7 @@ pub mod tune {
     /// session, `draw with only memory writes`).
     #[inline]
     pub fn attachless_draws() -> bool {
-        get(80) != 0
+        get(ATTACHLESS_DRAWS) != 0
     }
 
     /// Block-compressed textures that GPU work transcodes: the mip tail the
@@ -1489,7 +1926,7 @@ pub mod tune {
     /// before 2026-10-16: the tail mips kept whatever that view held).
     #[inline]
     pub fn block_tails() -> bool {
-        get(81) != 0
+        get(BLOCK_TAILS) != 0
     }
 
     /// Storage images whose programs select the mip level they store to or
@@ -1501,7 +1938,7 @@ pub mod tune {
     /// Switching translates programs anew.
     #[inline]
     pub fn mip_views() -> bool {
-        get(82) != 0
+        get(MIP_VIEWS) != 0
     }
 
     /// Worker threads that compile the pipelines of the commands after a
@@ -1514,7 +1951,7 @@ pub mod tune {
     /// and 70 s with 12 against 77-81 s with 4 (FINDINGS.md 2026-10-17).
     #[inline]
     pub fn compile_ahead() -> u64 {
-        match get(83) {
+        match get(COMPILE_AHEAD) {
             COMPILE_AHEAD_AUTO => {
                 static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
                 *N.get_or_init(|| (crate::gpu::prio::logical_cpus().unwrap_or(6) as u64 / 3).clamp(2, 12))
@@ -1531,21 +1968,21 @@ pub mod tune {
     /// another queue that waits for one asks at once).
     #[inline]
     pub fn label_latency() -> std::time::Duration {
-        std::time::Duration::from_micros(get(84))
+        std::time::Duration::from_micros(get(LABEL_LATENCY))
     }
 
     /// The words a draw's texture picks were made from are compared a run of them at a time
     /// (`Reader::picks_unchanged`); 0: each looked up by itself (for A/B).
     #[inline]
     pub fn picks_span() -> bool {
-        get(205) != 0
+        get(PICKS_SPAN) != 0
     }
 
     /// Stages with tables of textures or null ones bind them from their thread's memos like
     /// other images (`exec::table_hits`); 0: under the image cache's lock (for A/B).
     #[inline]
     pub fn table_views() -> bool {
-        get(206) != 0
+        get(TABLE_VIEWS) != 0
     }
 
     /// Pipelines made ahead from learned specs (`gpu::precompile`): 1 learns
@@ -1558,14 +1995,14 @@ pub mod tune {
     /// compute object's guess too; 0 off.
     #[inline]
     pub fn precompile() -> u64 {
-        get(85)
+        get(PRECOMPILE)
     }
 
     /// Threads that make pipelines from shader objects (`precompile` 2; at
     /// the lowest priority). 0: as many as `compile_ahead`'s workers.
     #[inline]
     pub fn precompile_workers() -> u64 {
-        match get(86) {
+        match get(PRECOMPILE_WORKERS) {
             0 => compile_ahead(),
             n => n,
         }
@@ -1578,7 +2015,7 @@ pub mod tune {
     /// contents, as before 2026-10-18: particles showed through walls).
     #[inline]
     pub fn depth_views() -> bool {
-        get(87) != 0
+        get(DEPTH_VIEWS) != 0
     }
 
     /// Diagnosis only (stale copies): a shared batch-start copy found clean
@@ -1587,7 +2024,7 @@ pub mod tune {
     /// Bounds what the copy cache's checks cost the frame.
     #[inline]
     pub fn pre_trust() -> u64 {
-        get(88)
+        get(PRE_TRUST)
     }
 
     /// An indexed indirect draw whose arguments the CPU read, following one
@@ -1599,7 +2036,7 @@ pub mod tune {
     /// (`Exec::draw_repeat_cpu`, with `cpu_args_base`).
     #[inline]
     pub fn draw_repeat() -> bool {
-        get(89) != 0
+        get(DRAW_REPEAT) != 0
     }
 
     /// Indexed indirect draws whose arguments the CPU reads hand the start
@@ -1611,7 +2048,7 @@ pub mod tune {
     /// arguments; stages that need the word on the CPU keep the register.
     #[inline]
     pub fn cpu_args_base() -> bool {
-        get(90) != 0
+        get(CPU_ARGS_BASE) != 0
     }
 
     /// Stages read their SGPR data at an offset they take from a push
@@ -1624,7 +2061,7 @@ pub mod tune {
     /// cost 1.8% more CPU per command (FINDINGS.md 2026-10-19).
     #[inline]
     pub fn sgpr_pc() -> bool {
-        get(91) != 0
+        get(SGPR_PC) != 0
     }
 
     /// A zero fill (the fill kernel over a whole range) of 256 KiB or more
@@ -1634,7 +2071,7 @@ pub mod tune {
     /// per gate frame (an 18 MB layered render target each frame).
     #[inline]
     pub fn fill_skip() -> bool {
-        get(92) != 0
+        get(FILL_SKIP) != 0
     }
 
     /// Images are evicted when video memory runs short (`images::maybe_evict`):
@@ -1645,17 +2082,17 @@ pub mod tune {
     /// GPU, 2026-10-19).
     #[inline]
     pub fn image_evict() -> bool {
-        get(93) != 0
+        get(IMAGE_EVICT) != 0
     }
 
     #[inline]
     pub fn vram_high() -> u64 {
-        get(94).clamp(10, 100)
+        get(VRAM_HIGH).clamp(10, 100)
     }
 
     #[inline]
     pub fn vram_low() -> u64 {
-        get(95).clamp(5, 100)
+        get(VRAM_LOW).clamp(5, 100)
     }
 
     /// Measurement only: draws (bit 0) and dispatches (bit 1) are not
@@ -1665,7 +2102,7 @@ pub mod tune {
     /// data the title reads stay stale.
     #[inline]
     pub fn skip_cmds() -> u64 {
-        get(96)
+        get(SKIP_CMDS)
     }
 
     /// Measurement only (unsafe): the graphics CP skips its waits for labels
@@ -1673,13 +2110,13 @@ pub mod tune {
     /// waits for labels other queues' GPU work wrote last (2).
     #[inline]
     pub fn xwait_skip() -> bool {
-        get(97) == 1
+        get(XWAIT_SKIP) == 1
     }
 
     /// `xwait_skip` 2 (see there).
     #[inline]
     pub fn xwait_skip_acb() -> bool {
-        get(97) == 2
+        get(XWAIT_SKIP) == 2
     }
 
     /// Consecutive direct dispatches of a program run as one dispatch
@@ -1688,7 +2125,7 @@ pub mod tune {
     /// buffers).
     #[inline]
     pub fn batch_cs() -> bool {
-        get(98) != 0 && super::hal::caps().device_addresses
+        get(BATCH_CS) != 0 && super::hal::caps().device_addresses
     }
 
     /// The title's job workers without work (`jobidle`): microseconds a
@@ -1699,21 +2136,21 @@ pub mod tune {
     /// instead of ~6 and no audio underruns (FINDINGS.md 2026-10-21).
     #[inline]
     pub fn job_idle() -> u64 {
-        get(99)
+        get(JOB_IDLE)
     }
 
     /// Microseconds such a worker sleeps before each further look
     /// (`job_idle`).
     #[inline]
     pub fn job_sleep() -> u64 {
-        get(100)
+        get(JOB_SLEEP)
     }
 
     /// Microseconds one such worker at a time looks without sleeps (the
     /// watch rotates; 0: no watcher; `job_idle`).
     #[inline]
     pub fn job_watch() -> u64 {
-        get(101)
+        get(JOB_WATCH)
     }
 
     /// How translations declare their SGPR data (`Spec::sgpr_ubo`): 0 a
@@ -1724,7 +2161,7 @@ pub mod tune {
     /// Takes effect for translations made after a change.
     #[inline]
     pub fn sgpr_ubo() -> u8 {
-        let v = get(102).min(3) as u8;
+        let v = get(SGPR_UBO).min(3) as u8;
         if v == 3 && super::hal::caps().max_uniform_range < 4 * rdna::translate::SGPR_WINDOW_DWORDS as u64 {
             1
         } else {
@@ -1738,7 +2175,7 @@ pub mod tune {
     /// applied at start and when `tune power_optout` changes).
     #[inline]
     pub fn power_optout() -> bool {
-        get(103) != 0
+        get(POWER_OPTOUT) != 0
     }
 
     /// Flips only at the emulated vblanks (59.94 Hz: a frame that misses one
@@ -1748,7 +2185,7 @@ pub mod tune {
     /// title still sees its vblanks at 59.94 Hz (`hle::libs::videoout`).
     #[inline]
     pub fn flip_grid() -> bool {
-        get(104) != 0
+        get(FLIP_GRID) != 0
     }
 
     /// The presenter keeps the frame's aspect and halves a frame more than
@@ -1756,7 +2193,7 @@ pub mod tune {
     /// one blit stretched over the whole window (comparison).
     #[inline]
     pub fn present_fit() -> bool {
-        get(105) != 0
+        get(PRESENT_FIT) != 0
     }
 
     /// A frame-rate cap in frames per second (0: none): flips are shown at
@@ -1765,7 +2202,7 @@ pub mod tune {
     /// The title's game time follows real time, so its speed is kept.
     #[inline]
     pub fn frame_cap() -> u64 {
-        let cap = get(106);
+        let cap = get(FRAME_CAP);
         #[cfg(unix)]
         {
             // Relay safety ceiling survives self-play changing the live frame_cap.
@@ -1781,7 +2218,7 @@ pub mod tune {
     /// uploaded textures (diagnosis of its queries' cost to the others).
     #[inline]
     pub fn scrub_ms() -> u64 {
-        get(107).clamp(1, 60_000)
+        get(SCRUB_MS).clamp(1, 60_000)
     }
 
     /// Diagnosis (timing only, wrong results; for replay A/Bs of what a
@@ -1790,7 +2227,7 @@ pub mod tune {
     /// depth views are not resolved).
     #[inline]
     pub fn skip_steps() -> u64 {
-        get(108)
+        get(SKIP_STEPS)
     }
 
     /// Draws whose pixel shader exports the stencil test value (the device
@@ -1799,7 +2236,7 @@ pub mod tune {
     /// changes on screen).
     #[inline]
     pub fn stencil_export() -> u64 {
-        get(109)
+        get(STENCIL_EXPORT)
     }
 
     /// Smallest written-buffer shadow whose working copy is shared after its
@@ -1807,7 +2244,7 @@ pub mod tune {
     /// `pre_share_min`).
     #[inline]
     pub fn shadow_share_min() -> u64 {
-        get(110)
+        get(SHADOW_SHARE_MIN)
     }
 
     /// The graphics command processor records past its parallel runs
@@ -1817,14 +2254,14 @@ pub mod tune {
     /// +0.8% at the gate, FINDINGS.md 2026-10-23); 0 off.
     #[inline]
     pub fn past_runs() -> bool {
-        get(111) != 0
+        get(PAST_RUNS) != 0
     }
 
     /// Diagnosis: what it recorded past a run is always dropped (the path
     /// that records it again, tested).
     #[inline]
     pub fn past_drop() -> bool {
-        get(112) != 0
+        get(PAST_DROP) != 0
     }
 
     /// Recording past a parallel run goes on into the title's next
@@ -1835,7 +2272,7 @@ pub mod tune {
     /// x1.0046, five of five cycles ahead, FINDINGS.md 2026-11-11); 0 off.
     #[inline]
     pub fn past_subs() -> bool {
-        get(165) != 0
+        get(PAST_SUBS) != 0
     }
 
     /// Workers each compute queue's command processor records its runs'
@@ -1848,7 +2285,7 @@ pub mod tune {
     /// the vista x1.031; 12 level (FINDINGS.md).
     #[inline]
     pub fn par_compute() -> u64 {
-        get(166)
+        get(PAR_COMPUTE)
     }
 
     /// Batch fusion (`exec::submit_specs`, with `submit_coalesce` above 1):
@@ -1865,25 +2302,25 @@ pub mod tune {
     /// alternating boots; FINDINGS.md).
     #[inline]
     pub fn submit_fuse() -> bool {
-        get(167) != 0
+        get(SUBMIT_FUSE) != 0
     }
 
     /// `submit_fuse`'s mode (0, 1, 2).
     #[inline]
     pub fn submit_fuse_mode() -> u64 {
-        get(167)
+        get(SUBMIT_FUSE)
     }
 
     /// The armer behind the graphics CP and queue 0x50 (`fe2::behind_thread`)
     /// arms pages quiet for front end 2's quiet time shifted left by this
     /// (default 2: four times as long). Live.
     pub fn behind_quiet() -> u64 {
-        get(168).min(8)
+        get(BEHIND_QUIET).min(8)
     }
 
     /// The armer's time a round (2 ms apart) in us (default 300). Live.
     pub fn behind_us() -> u64 {
-        get(169)
+        get(BEHIND_US)
     }
 
     /// Graphics pipelines missing at a draw compiled in the background
@@ -1893,7 +2330,7 @@ pub mod tune {
     /// for its pipeline (as before 2026-11-13). Live.
     #[inline]
     pub fn async_gfx() -> u64 {
-        get(170)
+        get(ASYNC_GFX)
     }
 
     /// Threads that compile `async_gfx`'s pipelines (normal priority); 0: a
@@ -1902,7 +2339,7 @@ pub mod tune {
     /// against 25,678, a pipeline made 252 ms after its queueing against
     /// 755 (at most 2.1 against 4.2 s), its frames x0.976 while it compiled).
     pub fn async_gfx_workers() -> usize {
-        match get(171) {
+        match get(ASYNC_GFX_WORKERS) {
             0 => (crate::gpu::prio::logical_cpus().unwrap_or(8) / 3).max(2),
             n => (n as usize).min(16),
         }
@@ -1918,7 +2355,7 @@ pub mod tune {
     /// FINDINGS.md). 0: a stretch is recorded by the command processor alone (as before).
     #[inline]
     pub fn held_runs() -> bool {
-        get(172) != 0
+        get(HELD_RUNS) != 0
     }
 
     /// Fast clears of a layered depth surface whose HTILE is laid out a layer after another clear
@@ -1926,7 +2363,7 @@ pub mod tune {
     /// before 2026-11-19 (a fill of the shadow atlas's layer 0 cleared all 80 layers).
     #[inline]
     pub fn layer_clears() -> bool {
-        get(188) != 0
+        get(LAYER_CLEARS) != 0
     }
 
     /// The checks of threads that arm as they take (all but the graphics CP's and queue
@@ -1936,7 +2373,7 @@ pub mod tune {
     /// view-mask walks', gone with `maskwait sub`: FINDINGS.md 2026-11-21 afternoon). Live.
     #[inline]
     pub fn arm_inline_max() -> u64 {
-        get(189)
+        get(ARM_INLINE_MAX)
     }
 
     /// A stretch past a label wait whose check at its label (`Exec::past_current_for`) finds
@@ -1947,7 +2384,7 @@ pub mod tune {
     /// window not gone past at TowerL Top, went). 0: dropped (as before).
     #[inline]
     pub fn past_repair() -> bool {
-        get(173) != 0
+        get(PAST_REPAIR) != 0
     }
 
     /// The fewest commands a run planned inside a stretch past a label wait is held at (`tune
@@ -1955,21 +2392,21 @@ pub mod tune {
     /// Front's ~96-command runs cost it a wait per chunk for no time saved).
     #[inline]
     pub fn held_min() -> usize {
-        get(174) as usize
+        get(HELD_MIN) as usize
     }
 
     /// Graphics pipelines the store holds made at their first draw, up to this many ms of a
     /// frame's first uses (`exec::draw`; the rest are left out while a worker makes them, as
     /// `async_gfx` does with every pipeline); 0: every one left out.
     pub fn async_gfx_inline() -> u64 {
-        get(175)
+        get(ASYNC_GFX_INLINE)
     }
 
     /// Zero fills' stores into guest memory left out where guest memory holds zeros already
     /// (`gpu::zk`; with the ordered compute queue on, its batches store their fills whole and
     /// only the main queue's zero stores set bits: `Exec::fill_in_place_parts`).
     pub fn zk() -> bool {
-        get(176) != 0
+        get(ZK) != 0
     }
 
     /// Ordered async compute: a compute batch's prologue (its uploads into the mirror) on the
@@ -1980,7 +2417,7 @@ pub mod tune {
     /// The default since 2026-11-16: Doran x1.034 at 240 Hz, TowerL Top x1.010 at 59.94 Hz, the
     /// swamp x1.005, every cycle (FINDINGS.md 2026-11-16).
     pub fn xq_pre_c() -> bool {
-        get(177) != 0
+        get(XQ_PRE_C) != 0
     }
 
     /// The lean lane (ROUTE60.md "2026-11-16 midday"): stage preparations through compiled
@@ -1990,7 +2427,7 @@ pub mod tune {
     /// is the diagnosis fallback.
     #[inline]
     pub fn lean() -> bool {
-        get(178) != 0
+        get(LEAN) != 0
     }
 
     /// The lean lane's run-time parts (2026-11-16 night; the preparations are `lean`): front end
@@ -2000,7 +2437,7 @@ pub mod tune {
     /// (`Exec::sync_quick`). `DS_LANE=0` the fallback; `DS_PAGE_MEMO_CHECK=1` places every memo
     /// and lean-check answer again in full and compares.
     pub fn lane() -> bool {
-        get(179) != 0
+        get(LANE) != 0
     }
 
     /// Runs of a batched program as data (2026-11-17; ROUTE60.md's first section): a later
@@ -2012,7 +2449,7 @@ pub mod tune {
     /// lean binding of a joined command's buffers (`Exec::join_bind_lean`) checked against
     /// `bind_stage`'s general arm, whose result is used; 6: the general arm alone; 0: off.
     pub fn join() -> u64 {
-        get(180)
+        get(JOIN)
     }
 
     /// The copy kernel's tiny read-only inputs (its pattern and its control block, at most
@@ -2021,14 +2458,14 @@ pub mod tune {
     /// mirror (a stale pattern there gave whole batches of draw records garbage counts:
     /// FINDINGS.md 2026-11-17 afternoon). 0: from the mirror like every other buffer.
     pub fn copy_snap() -> bool {
-        get(181) != 0
+        get(COPY_SNAP) != 0
     }
 
     /// Whether a run without a window presents a small image a flip to a swapchain that is
     /// never shown (`vk::present::headless_present`): the driver's power management then
     /// runs the GPU as it does for a run with a window. 0: nothing is presented.
     pub fn headless_present() -> bool {
-        get(182) != 0
+        get(HEADLESS_PRESENT) != 0
     }
 
     /// The game's step per frame (`gamestep`): 1 the port sets it from the frames shown (the
@@ -2037,13 +2474,13 @@ pub mod tune {
     /// the title's own (1/59.94 s at least and in halves of it: fast above 60 frames a
     /// second).
     pub fn pace_step() -> bool {
-        get(183) != 0
+        get(PACE_STEP) != 0
     }
 
     /// Over how many frames the game's step is the mean of the times between flips (1 to 32;
     /// 1: each frame steps by the time the frame before it was shown).
     pub fn pace_smooth() -> u64 {
-        get(184).clamp(1, 32)
+        get(PACE_SMOOTH).clamp(1, 32)
     }
 
     /// The physics' fixed step while the port sets the game's step: 0 the title's (1/59.94
@@ -2051,13 +2488,13 @@ pub mod tune {
     /// held; uncapped: the game's step, at most 1/30 s), 2 the game's step every frame (at
     /// most 1/30 s).
     pub fn pace_phys() -> u64 {
-        get(185)
+        get(PACE_PHYS)
     }
 
     /// Whether the window's display is taken as a variable-refresh one (G-Sync, FreeSync):
     /// 2 as the driver or the display clock says (`vrr`), 1 always, 0 never.
     pub fn vrr() -> u64 {
-        get(186)
+        get(VRR)
     }
 
     /// On the display's grid, the title's vblank ticks this many microseconds before the
@@ -2065,7 +2502,7 @@ pub mod tune {
     /// refresh sooner, where presents go straight to the screen; PACING.md "Open" 3); 0 (the
     /// default): 300 us after it.
     pub fn tick_lead() -> u64 {
-        get(187)
+        get(TICK_LEAD)
     }
 
     /// Whether translations get `rdna::translate::Spec::hw_bounds` (scalar
@@ -2082,14 +2519,14 @@ pub mod tune {
     /// 2026-10-23).
     #[inline]
     pub fn acm_reverb() -> bool {
-        get(113) != 0
+        get(ACM_REVERB) != 0
     }
 
     /// The graphics CP's label waits of 1 ms or more still to be logged in
     /// detail (`tune trace_waits <n>`: the next n, wherever they happen;
     /// `DS_TRACE_WAITS=<queue>` logs a queue's first 200 from the start).
     pub fn take_trace_waits() -> bool {
-        get(114) > 0 && count_down("trace_waits")
+        get(TRACE_WAITS) > 0 && count_down("trace_waits")
     }
 
     /// The graphics CP's planning of parallel runs without its costliest
@@ -2098,7 +2535,7 @@ pub mod tune {
     /// the instance-offset slot's last answer reused; 0: as before (A/B).
     #[inline]
     pub fn plan_fast() -> bool {
-        get(115) != 0
+        get(PLAN_FAST) != 0
     }
 
     /// Programs compiled in the background at their first use, their
@@ -2113,7 +2550,7 @@ pub mod tune {
     /// ms a frame for minutes; FINDINGS.md 2026-10-24).
     #[inline]
     pub fn async_particles() -> u64 {
-        get(116)
+        get(ASYNC_PARTICLES)
     }
 
     /// A dispatch's new VRAM shadows get the guest data in the batch's
@@ -2126,7 +2563,7 @@ pub mod tune {
     /// a barrier between). 0: as before.
     #[inline]
     pub fn shadow_pre() -> bool {
-        get(117) != 0
+        get(SHADOW_PRE) != 0
     }
 
     /// The fewest bytes a read-only binding inside a range GPU work writes
@@ -2136,7 +2573,7 @@ pub mod tune {
     /// copied back for every reading batch (a vista: ~54 MB a frame).
     #[inline]
     pub fn home_read_min() -> u64 {
-        match get(118) {
+        match get(HOME_READ_MIN) {
             0 => pre_max() + 1,
             v => v,
         }
@@ -2150,7 +2587,7 @@ pub mod tune {
     /// most 12 MiB: both copies fit a segment of `SHADOW_BYTES`).
     #[inline]
     pub fn shadow_max() -> u64 {
-        get(119).min(12 << 20)
+        get(SHADOW_MAX).min(12 << 20)
     }
 
     /// Logical CPUs the compute queues' command processors run on (`prio`):
@@ -2161,7 +2598,7 @@ pub mod tune {
     /// changes where there is one such group), else a decimal mask.
     #[inline]
     pub fn acb_cpus() -> u64 {
-        get(120)
+        get(ACB_CPUS)
     }
 
     /// Diagnostics, hosted runs (`hostcensus`): bit 1 arms shared copies
@@ -2170,21 +2607,21 @@ pub mod tune {
     /// counted (observation only).
     #[inline]
     pub fn host_census() -> u64 {
-        get(121)
+        get(HOST_CENSUS)
     }
 
     /// Diagnostics (`placement`): sampled logical CPUs of the command
     /// processors and the title's job workers, by physical core.
     #[inline]
     pub fn placement() -> bool {
-        get(122) != 0
+        get(PLACEMENT) != 0
     }
 
     /// Logical CPUs (a decimal mask) of queue 0x50's command processor
     /// alone; 0: as the other compute queues (`acb_cpus`).
     #[inline]
     pub fn acb50_cpus() -> u64 {
-        get(123)
+        get(ACB50_CPUS)
     }
 
     /// A write-watched home's check for CPU writes queries its pages with
@@ -2192,7 +2629,7 @@ pub mod tune {
     /// lock, as before).
     #[inline]
     pub fn home_check_unlocked() -> bool {
-        get(124) != 0
+        get(HOME_CHECK_UNLOCKED) != 0
     }
 
     /// A write-watched home's check for CPU writes covers the 2 MiB windows
@@ -2200,7 +2637,7 @@ pub mod tune {
     /// at once, as before).
     #[inline]
     pub fn home_check_win() -> bool {
-        get(125) != 0
+        get(HOME_CHECK_WIN) != 0
     }
 
     /// GPU-resolved chains (RENDERER.md "GPU-resolved item passes"): 0 off,
@@ -2211,7 +2648,7 @@ pub mod tune {
     /// only (since 2026-11-18: 1 hung the GPU twice under front end 2 with the
     /// item culls GPU-resolved, FINDINGS.md 2026-11-18).
     pub fn gpu_chains() -> u64 {
-        get(126)
+        get(GPU_CHAINS)
     }
 
     /// A forwarded copy's entry also accepts, as words memory holds before
@@ -2221,7 +2658,7 @@ pub mod tune {
     /// the entry as the title's rewrite).
     #[inline]
     pub fn forward_earlier() -> bool {
-        get(127) != 0
+        get(FORWARD_EARLIER) != 0
     }
 
     /// The graphics CP forwards the per-view copies it records past a
@@ -2230,7 +2667,7 @@ pub mod tune {
     /// waited for the GPU).
     #[inline]
     pub fn forward_held() -> bool {
-        get(128) != 0
+        get(FORWARD_HELD) != 0
     }
 
     /// While most of a label's recent stretches past its waits were
@@ -2238,7 +2675,7 @@ pub mod tune {
     /// wait on it is gone past (a probe); 0: every one.
     #[inline]
     pub fn past_backoff() -> u64 {
-        get(129)
+        get(PAST_BACKOFF)
     }
 
     /// Batches the submission thread takes at once when that many are queued
@@ -2247,7 +2684,7 @@ pub mod tune {
     /// (alone that measured x0.985-0.989, TRIED.md).
     #[inline]
     pub fn submit_coalesce() -> u64 {
-        get(130)
+        get(SUBMIT_COALESCE)
     }
 
     /// Front end 2: at its label a stretch past a label wait whose checks
@@ -2257,34 +2694,34 @@ pub mod tune {
     /// (`Exec::past_current_for`; 0: kept unchecked, as before 2026-10-29,
     /// when 59% of the vista's stretches bound such pages).
     pub fn past_check() -> bool {
-        get(131) != 0
+        get(PAST_CHECK) != 0
     }
 
     /// Front end 2: a stretch past a label wait uploads the pages of its
     /// small bindings written within their hot window as they are when it
     /// runs, whatever its checks found (`fe2::hot_pages`; 0: as checked).
     pub fn past_hot() -> bool {
-        get(132) != 0
+        get(PAST_HOT) != 0
     }
 
     /// Flips a read that dropped a stretch past a label wait stops later
     /// stretches before it (doubled each time it drops one again, up to
     /// 32x); 0: for the rest of the session, as before 2026-10-29.
     pub fn past_conflict_hold() -> u64 {
-        get(133)
+        get(PAST_CONFLICT_HOLD)
     }
 
     /// The window (pages, whole 64-page words) a front end 2 take of at
     /// most 16 pages widens over the GPU-written pages around it
     /// (`fe2::widen`; 64: its word, as before 2026-10-29).
     pub fn fe2_wide_pages() -> u64 {
-        get(134)
+        get(FE2_WIDE_PAGES)
     }
 
     /// The shortest run the parallel planner splits whatever `par_min` and
     /// `par_min_compute` say (`par::floor`; 48 as before 2026-10-29).
     pub fn par_floor() -> u64 {
-        get(135)
+        get(PAR_FLOOR)
     }
 
     /// Timing only (a title thread that sees a label may read data older
@@ -2292,7 +2729,7 @@ pub mod tune {
     /// GPU performs; what the batch's work wrote reaches guest memory at its
     /// close (the upper bound of write-backs only where the CPU reads).
     pub fn fe2_cpw_close() -> bool {
-        get(136) != 0
+        get(FE2_CPW_CLOSE) != 0
     }
 
     /// Front end 2 (default since 2026-10-29: +2.5% at the vista over four
@@ -2305,14 +2742,14 @@ pub mod tune {
     /// title thread may poll them). Left open: a title thread polling a label
     /// our CPs wait on too, and reading data before the batch completes.
     pub fn fe2_cpw_waited() -> bool {
-        get(137) != 0
+        get(FE2_CPW_WAITED) != 0
     }
 
     /// Diagnosis: ns of spin at each draw and dispatch of the executors
     /// `ballast_at` names (`exec::ballast`; live).
     #[inline]
     pub fn ballast_ns() -> u64 {
-        get(148)
+        get(BALLAST_NS)
     }
 
     /// Diagnosis: the executor kinds `ballast_ns` spins in (bit 0 the
@@ -2322,7 +2759,7 @@ pub mod tune {
     /// rest; live).
     #[inline]
     pub fn ballast_at() -> u64 {
-        get(149)
+        get(BALLAST_AT)
     }
 
     /// Ordered async compute (RENDERER.md "Ordered async compute"; the
@@ -2337,7 +2774,7 @@ pub mod tune {
     /// the timeline (`after #seq (xq ...)`, `tools/schedmodel.py`).
     #[inline]
     pub fn async_compute() -> u64 {
-        get(150)
+        get(ASYNC_COMPUTE)
     }
 
     /// Image eviction (`images::maybe_evict`) counts other processes'
@@ -2347,7 +2784,7 @@ pub mod tune {
     /// shares, if lower); 0: the budget alone, as before 2026-11-02.
     #[inline]
     pub fn vram_others() -> u64 {
-        get(151)
+        get(VRAM_OTHERS)
     }
 
     /// Front end 2's mirror words no placement covered in this many flips
@@ -2355,7 +2792,7 @@ pub mod tune {
     /// 5 s on the completion thread); 0: never. Live.
     #[inline]
     pub fn mirror_cold() -> u64 {
-        get(152)
+        get(MIRROR_COLD)
     }
 
     /// Buffer-delta draws (`exec::draw`, RENDERER.md): a draw right after a
@@ -2366,7 +2803,7 @@ pub mod tune {
     /// compared (differences counted and logged; a diagnosis). Live.
     #[inline]
     pub fn buffer_delta() -> u64 {
-        get(153)
+        get(BUFFER_DELTA)
     }
 
     /// LOD statistics of compute programs in rotation (as `lod_late` does
@@ -2380,7 +2817,7 @@ pub mod tune {
     /// prepared.
     #[inline]
     pub fn lod_cs() -> u64 {
-        get(154)
+        get(LOD_CS)
     }
 
     /// Exact ballast in the translations (diagnosis: what a form costs live,
@@ -2393,7 +2830,7 @@ pub mod tune {
     /// an in-run A/B needs warm pipelines for both values.
     #[inline]
     pub fn tr_ballast() -> u64 {
-        get(155)
+        get(TR_BALLAST)
     }
 
     /// Stage preparations memoized by packet during replay iterations
@@ -2402,7 +2839,7 @@ pub mod tune {
     /// processor's, 2 every recording thread's.
     #[inline]
     pub fn prep_memo() -> u64 {
-        get(156)
+        get(PREP_MEMO)
     }
 
     /// A dry run of a take per title submission (diagnosis,
@@ -2411,7 +2848,7 @@ pub mod tune {
     /// (coalesced), without resetting (`fe2::fe3_scan_dry`).
     #[inline]
     pub fn fe3_scan() -> u64 {
-        get(157)
+        get(FE3_SCAN)
     }
 
     /// The uncapped frame rate (the PC tab's Frame Rate Limit, Uncapped): the vblank thread
@@ -2421,7 +2858,7 @@ pub mod tune {
     /// the rate. Live (scripts switch it in-run).
     #[inline]
     pub fn uncapped() -> bool {
-        get(158) != 0
+        get(UNCAPPED) != 0
     }
 
     /// GPU-performed CP writes (WRITE_DATA) without the full barrier after
@@ -2433,7 +2870,7 @@ pub mod tune {
     /// 0: a full barrier on both sides (as before 2026-11-09). Live.
     #[inline]
     pub fn cpw_lazy() -> bool {
-        get(159) != 0
+        get(CPW_LAZY) != 0
     }
 
     /// Diagnosis (live, exact: only GPU time and order added): after a
@@ -2443,7 +2880,7 @@ pub mod tune {
     /// time at write-backs' places in frames (FINDINGS.md 2026-10-31
     /// evening, 2026-11-09).
     pub fn wb_probe() -> u64 {
-        get(160)
+        get(WB_PROBE)
     }
 
     /// Where `wb_probe` adds its work: 0 after every write-back, 1 only at
@@ -2451,7 +2888,7 @@ pub mod tune {
     /// 2 only before their GPU-performed CP writes, 3 only at the workers'
     /// chunk batches' closes (`Exec::fe2_scatter_at`).
     pub fn wb_probe_site() -> u64 {
-        get(161)
+        get(WB_PROBE_SITE)
     }
 
     /// Unbounded stage bindings (base pointers whose loads the translation
@@ -2462,14 +2899,14 @@ pub mod tune {
     /// MiB as before 2026-11-09 night. Live.
     #[inline]
     pub fn unb_bound() -> bool {
-        get(162) != 0
+        get(UNB_BOUND) != 0
     }
 
     /// The GPU arena's coherence passes as a census (`gpu::kco`): a helper
     /// takes the arena's CPU-written scope after each title submission and
     /// records the age of the pages it finds written (nothing consumes them).
     pub fn kco() -> bool {
-        get(163) != 0
+        get(KCO) != 0
     }
 
     /// The recording path rebuilt (R2, ROUTE60.md 2026-11-10 afternoon):
@@ -2479,7 +2916,7 @@ pub mod tune {
     /// the vista level; 0: the earlier path, for A/Bs).
     #[inline(always)]
     pub fn r2() -> bool {
-        get(164) != 0
+        get(R2) != 0
     }
 
     /// Bumped by every switch change after boot (`set`, `set_default`):
@@ -2500,7 +2937,7 @@ pub mod tune {
     /// so the LOD statistics' atomics had every rasterized fragment shaded.
     /// Read when a pixel program is prepared.
     pub fn early_auto() -> bool {
-        get(138) != 0
+        get(EARLY_AUTO) != 0
     }
 
     /// Timing only at 0 (GPU writes then never reach guest memory: the
@@ -2508,7 +2945,7 @@ pub mod tune {
     /// translations, with the write-backs they feed): translations leave
     /// front end 2's write marks out. Read when a stage is prepared.
     pub fn write_marks() -> bool {
-        get(139) != 0
+        get(WRITE_MARKS) != 0
     }
 
     /// The mirror's backing granule in pages of 64 KiB (a power of two; 0,
@@ -2517,7 +2954,7 @@ pub mod tune {
     /// bind with whatever other threads claimed meanwhile
     /// (`resident::back_in`).
     pub fn fe2_back_granule() -> u64 {
-        get(147)
+        get(FE2_BACK_GRANULE)
     }
 
     /// LOD statistics of pixel programs whose depth tests stay after the
@@ -2535,7 +2972,7 @@ pub mod tune {
     /// (diagnosis): none measures, so the title's texture streaming lacks
     /// those textures' statistics.
     pub fn lod_late() -> u64 {
-        get(140)
+        get(LOD_LATE)
     }
 
     /// With `lod_late` 1: draws binding no texture whose T# enables
@@ -2544,7 +2981,7 @@ pub mod tune {
     /// at 1-3, -2.1% of a replayed frame's GPU time, FINDINGS.md
     /// 2026-10-30 midday); 0: every draw keeps them (the reference).
     pub fn lod_skip() -> bool {
-        get(141) != 0
+        get(LOD_SKIP) != 0
     }
 
     /// Front end 2 stage F4's first step: uploads of 2D and array textures
@@ -2561,7 +2998,7 @@ pub mod tune {
     /// 8 since 2026-10-30 (Castlewall's arrival and the 1-1 walks, FINDINGS.md
     /// 2026-10-30 evening); 0: all detiled on the CPU.
     pub fn gpu_detile() -> u64 {
-        get(142)
+        get(GPU_DETILE)
     }
 
     /// Timing only at 0 (GPU writes then never reach guest memory; replays
@@ -2571,7 +3008,7 @@ pub mod tune {
     /// what the marks cost (diagnosis, 2026-10-31). Read when a stage is
     /// prepared.
     pub fn mark_touch() -> bool {
-        get(143) != 0
+        get(MARK_TOUCH) != 0
     }
 
     /// Texture uploads detiled on the CPU that waited for their transfer on
@@ -2582,7 +3019,7 @@ pub mod tune {
     /// 24% less hitch time, level loads' hitches lower, content drawn
     /// sooner; FINDINGS.md); 0 waits for each transfer as before.
     pub fn upload_batch() -> bool {
-        get(144) != 0
+        get(UPLOAD_BATCH) != 0
     }
 
     /// Batches recorded into lists that the submission thread replays into
@@ -2594,7 +3031,7 @@ pub mod tune {
     /// -6.6%, +1% at the vista, Castlewall +2%; 2 lost 1.2% in replays:
     /// FINDINGS.md).
     pub fn record_defer() -> u64 {
-        get(145)
+        get(RECORD_DEFER)
     }
 
     /// A large zero fill under front end 2 stores into guest memory only
@@ -2605,7 +3042,7 @@ pub mod tune {
     /// vista frame, in front of a label). Live; default 1 since 2026-10-31
     /// (the vista +3%, GPU busy -1.8 ms a frame; tour clean: FINDINGS.md).
     pub fn fill_partial() -> bool {
-        get(146) != 0
+        get(FILL_PARTIAL) != 0
     }
 
 
@@ -4142,6 +4579,7 @@ pub fn profile_report() -> String {
     s.push_str(&cp::past_wait_status());
     s.push_str(&par::status());
     s.push_str(&images::memo_stats_line());
+    s.push_str(&exec::locked_binds_line());
     s.push_str(&exec::pre_window_line());
     if !exec::profiling_on() {
         // (With DS_PROFILE_GPU=1 the shader profile has them.)
@@ -4324,7 +4762,7 @@ pub fn status_ex(with_stacks: bool) -> String {
 "));
     }
     s.push_str(&format!(
-        "    gpu totals: {} submits, {} packets, {} draws ({} from {} multi-draw packets, {} of them with a GPU-written count; {} indexed indirect draws dropped, their arguments past the index buffer, {} drawn as they read later), {} dispatches ({} indirect skipped, their sizes absurd after their writers completed), {} EOP interrupts, {} flips, {} label waits latched (and {} by the label sampler, which saw {} values no CP wrote), {} passed on writes made after their submission, {} on counters past their value, {} passed on promises, {} CP reads waited for another queue{}\n",
+        "    gpu totals: {} submits, {} packets, {} draws ({} from {} multi-draw packets, {} of them with a GPU-written count; {} indexed indirect draws dropped, their arguments past the index buffer, {} drawn as they read later, {} empty ones dropped at once, {} of those drawing at the flip's end (DS_DROP_EMPTY_ARGS=check: read again, unmapped, over the cap {:?})), {} dispatches ({} indirect skipped, their sizes absurd after their writers completed), {} EOP interrupts, {} flips, {} label waits latched (and {} by the label sampler, which saw {} values no CP wrote), {} passed on writes made after their submission, {} on counters past their value, {} passed on promises, {} CP reads waited for another queue{}\n",
         SUBMITS.load(Ordering::Relaxed),
         cp::PACKETS.load(Ordering::Relaxed),
         cp::DRAWS.load(Ordering::Relaxed),
@@ -4333,6 +4771,9 @@ pub fn status_ex(with_stacks: bool) -> String {
         cp::MDI_COUNT_FROM_MEMORY.load(Ordering::Relaxed),
         cp::ARGS_BEYOND[0].load(Ordering::Relaxed),
         cp::ARGS_BEYOND[1].load(Ordering::Relaxed),
+        cp::ARGS_BEYOND[2].load(Ordering::Relaxed),
+        cp::ARGS_BEYOND[3].load(Ordering::Relaxed),
+        cp::DROP_CHECKS.each_ref().map(|c| c.load(Ordering::Relaxed)),
         cp::DISPATCHES.load(Ordering::Relaxed),
         cp::ABSURD_SKIPPED.load(Ordering::Relaxed),
         cp::EOP_INTERRUPTS.load(Ordering::Relaxed),

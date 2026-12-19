@@ -2613,6 +2613,7 @@ dependencies = [
  "parking_lot",
  "ps5pkg",
  "rdna",
+ "recomp",
  "rspirv",
  "sce-elf",
  "sdl3",
@@ -2748,6 +2749,16 @@ dependencies = [
  "once_cell",
  "smallvec",
  "yoke",
+]
+
+[[package]]
+name = "recomp"
+version = "0.1.0"
+dependencies = [
+ "dsconfig",
+ "iced-x86",
+ "libc",
+ "sce-elf",
 ]
 
 [[package]]

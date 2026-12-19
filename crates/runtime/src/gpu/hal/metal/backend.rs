@@ -507,6 +507,12 @@ impl Backend for Metal {
         }
         rdna::translate::set_native_f16(true);
         crate::info!("metal: f16 conversions native: {}", rdna::translate::native_f16());
+        // Clip distances are MSL's `[[clip_distance]]` (vertex and mesh stages); MSL has no cull
+        // distance, so those clip too (`shaders::CULL_AS_CLIP`). `DS_CLIP_DISTANCES=0`: neither,
+        // as on Vulkan.
+        let distances = std::env::var("DS_CLIP_DISTANCES").ok().as_deref() != Some("0");
+        crate::gpu::shaders::CLIP_DISTANCES.store(distances, std::sync::atomic::Ordering::Relaxed);
+        crate::gpu::shaders::CULL_AS_CLIP.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 

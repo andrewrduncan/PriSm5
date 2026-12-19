@@ -390,7 +390,7 @@ fn vblank_thread() {
             if tick {
                 p.vblanks += 1;
                 p.vblank_time = crate::hle::kernel::time::process_time_us();
-                p.vblank_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                p.vblank_tsc = crate::hostarch::cycles();
                 super::missing::vblank_events(p.vblanks);
             }
             let cap = movie_cap();
@@ -448,7 +448,7 @@ fn vblank_thread() {
                     p.tsc = p.vblank_tsc;
                 } else {
                     p.process_time = crate::hle::kernel::time::process_time_us();
-                    p.tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                    p.tsc = crate::hostarch::cycles();
                 }
                 p.last_flip_vblank = p.vblanks;
                 // The flip's own time: the tick's on a grid; off it the next place on the
@@ -557,7 +557,7 @@ pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
         if p.pending.len() >= 16 {
             return ERR_FLIP_QUEUE_FULL;
         }
-        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: true, ticket: 0 });
+        p.pending.push_back(Flip { index, arg, submit_tsc: crate::hostarch::cycles(), ready: true, ticket: 0 });
         QUEUED_FLIP.store(p.flips() + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         FLIP_READY.wake();
         0
@@ -579,7 +579,7 @@ pub fn reserve_flip(handle: i32, index: i32, arg: i64) -> Result<u64, i32> {
             return Err(ERR_FLIP_QUEUE_FULL);
         }
         let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: false, ticket });
+        p.pending.push_back(Flip { index, arg, submit_tsc: crate::hostarch::cycles(), ready: false, ticket });
         QUEUED_FLIP.store(p.flips() + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(ticket)
     })

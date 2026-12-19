@@ -25,7 +25,18 @@ pub fn run() -> i32 {
             }
         };
     }
-    match bench() {
+    let copies_only = std::env::var("DS_DB_COPIES").ok().as_deref() == Some("1");
+    #[cfg(target_os = "linux")]
+    if matches!(std::env::var("DS_DB_GAPS").ok().as_deref(), Some("1" | "2")) {
+        return match gaps() {
+            Ok(()) => 0,
+            Err(e) => {
+                crate::error!("gap bench: {e}");
+                2
+            }
+        };
+    }
+    match copies().and_then(|()| if copies_only { Ok(()) } else { bench() }) {
         Ok(()) => 0,
         Err(e) => {
             crate::error!("dispatch bench: {e}");
@@ -35,6 +46,418 @@ pub fn run() -> i32 {
 }
 
 const N: usize = 256;
+
+/// `DS_DB_GAPS=1`: how long the card has nothing to do between submissions that were handed over
+/// long before. K submissions of a set length wait behind one of ~15 ms, so every one of them is in
+/// the kernel's hands before the first starts; then the time between one's end and the next one's
+/// start on the card, by length and by how they were submitted. (The kernel gives a ring
+/// `amdgpu.sched_hw_submission` jobs at a time, 2 by default: the next one goes to it only once an
+/// interrupt has told that one ended, which a short job does not cover.)
+#[cfg(target_os = "linux")]
+fn gaps() -> Result<(), String> {
+    const K: usize = 64;
+    const BLOCK: u64 = 1 << 20;
+    let c = ctx();
+    let d = &c.device;
+    let s2 = vk::PipelineStageFlags2::ALL_COMMANDS;
+    unsafe {
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let (a, _am) = c.device_buffer(BLOCK, usage)?;
+        let (b, _bm) = c.device_buffer(BLOCK, usage)?;
+        // The job in front: copies of a large block, ~0.1 s in all, in few commands.
+        const FRONT: u64 = 64 << 20;
+        let (fa, _fam) = c.device_buffer(FRONT, usage)?;
+        let (fb, _fbm) = c.device_buffer(FRONT, usage)?;
+        // Pages of a sparse buffer, bound between submissions (as the mirror's are).
+        const ROUNDS: usize = 7;
+        let sparse = {
+            let bi = vk::BufferCreateInfo::default().size(256 << 20).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
+            d.create_buffer(&bi, None).map_err(|e| format!("sparse buffer: {e}")).and_then(|buf| {
+                let req = d.get_buffer_memory_requirements(buf);
+                let ty = c.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no memory type for the sparse buffer")?;
+                let ai = vk::MemoryAllocateInfo::default().allocation_size(req.alignment * K as u64).memory_type_index(ty);
+                let mem = d.allocate_memory(&ai, None).map_err(|e| format!("sparse pages: {e}"))?;
+                Ok((buf, mem, req.alignment))
+            })
+        };
+        if let Err(e) = &sparse {
+            crate::warn!("gap bench: no sparse binds: {e}");
+        }
+        let mut page = 0u64;
+        let local = c.memory_type(u32::MAX, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no device-local memory type")?;
+        let cpool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("command pool: {e}"))?;
+        let cmds = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cpool).command_buffer_count(K as u32 + 1)).map_err(|e| format!("cmds: {e}"))?;
+        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("fence: {e}"))?;
+        let qp = d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * (K as u32 + 1)), None).map_err(|e| format!("query pool: {e}"))?;
+        let period = c.instance.get_physical_device_properties(c.pdev).limits.timestamp_period as f64;
+        let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+        let sem = d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(|e| format!("timeline semaphore: {e}"))?;
+        let mut value = 0u64;
+        // A second timeline the CPU signals (as `cpu_done`), one for the compute queue's jobs, and
+        // the compute queue with an empty command buffer.
+        let mut tci2 = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+        let hsem = d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci2), None).map_err(|e| format!("timeline semaphore: {e}"))?;
+        let mut hvalue = 0u64;
+        let mut tci3 = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+        let xsem = d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci3), None).map_err(|e| format!("timeline semaphore: {e}"))?;
+        let mut xvalue = 0u64;
+        // (The compute-queue jobs are submissions without command buffers, only their waits and
+        // signals: one command buffer would be submitted again while pending, Codex C19.)
+        let xq = c.compute.as_ref();
+        let full = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        // 8 MiB each job writes last (rows 23, 24): left dirty in L2 at its end, in video memory or
+        // in host memory.
+        const DIRTY: u64 = 8 << 20;
+        let (dirty_dev, _ddm) = c.device_buffer(DIRTY, usage)?;
+        let (dirty_host, _dhm, _dhp) = c.host_buffer(DIRTY, usage)?;
+        for copies in [16usize, 64, 160, 400, 1000] {
+          for tail in 0..3u8 {
+            // (Rows 0-22 with tail 0; 23 and 24 with their own recording.)
+            if tail > 0 && copies < 160 {
+                continue;
+            }
+            // Command buffer 0 is the long one in front.
+            for (k, &cb) in cmds.iter().enumerate() {
+                d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("reset: {e}"))?;
+                d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).map_err(|e| format!("begin: {e}"))?;
+                if k == 0 {
+                    d.cmd_reset_query_pool(cb, qp, 0, 2 * (K as u32 + 1));
+                }
+                d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, qp, 2 * k as u32);
+                let (from, to, size, times) = if k == 0 { (fa, fb, FRONT, 700) } else { (a, b, BLOCK, copies) };
+                for _ in 0..times {
+                    d.cmd_copy_buffer(cb, from, to, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size }]);
+                    d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[full], &[], &[]);
+                }
+                if k > 0 && tail > 0 {
+                    d.cmd_fill_buffer(cb, if tail == 1 { dirty_dev } else { dirty_host }, 0, DIRTY, k as u32);
+                }
+                d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 2 * k as u32 + 1);
+                d.end_command_buffer(cb).map_err(|e| format!("end: {e}"))?;
+            }
+            for (how, what) in ["a call each, signalling", "a call each, waiting for the one before", "one call of all", "one submission of all", "a call each, 2 MiB allocated before it", "a call each, 2 MiB freed before it", "a call each, a sparse page bound before it", "a call each, 2 MiB of host memory imported before it (dma-buf)", "a call each, handed over when one was unfinished", "a call each, handed over when two were unfinished", "a call each, handed over when four were unfinished", "a call each, waiting for a value signalled long ago", "every CPU busy: a call each, signalling", "every CPU busy: a call each, handed over when one was unfinished", "every CPU busy: a call each, handed over when two were unfinished", "half the CPUs busy: a call each, handed over when one was unfinished", "a call each, waiting for a value the CPU signals once the one before has ended", "a call each, waiting for a value the CPU signalled just before", "a call each, waiting for an empty compute-queue job submitted just before", "a call each, waiting for a compute-queue job that waits for the one before", "handed over when one was unfinished, 2 MiB allocated before it", "handed over when one was unfinished, a sparse page bound before it", "handed over when one was unfinished, 2 MiB of host memory imported before it (dma-buf)", "a call each, each ending with 8 MiB written to video memory", "a call each, each ending with 8 MiB written to host memory"].iter().enumerate() {
+                // (Each recording its own rows.)
+                if (how >= 23) != (tail > 0) || (tail > 0 && how != 22 + tail as usize) {
+                    continue;
+                }
+                if matches!(how, 6 | 21) && sparse.is_err() {
+                    continue;
+                }
+                // (`DS_DB_GAPS=2`: the plain ways and the waits on the CPU and the compute queue only.)
+                if std::env::var("DS_DB_GAPS").ok().as_deref() == Some("2") && !(how <= 1 || how >= 16) {
+                    continue;
+                }
+                if how >= 16 && copies < 160 {
+                    continue;
+                }
+                if matches!(how, 18 | 19) && xq.is_none() {
+                    crate::warn!("gap bench: no compute queue (DS_ASYNC_COMPUTE=2): '{what}' left out");
+                    continue;
+                }
+                // (The machine is shared: the runs with busy CPUs at two lengths only, and short.)
+                if how >= 12 && !matches!(copies, 400 | 1000) {
+                    continue;
+                }
+                let rounds = if how >= 12 { 3 } else { ROUNDS };
+                let idle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+                let busy: Vec<_> = (0..match how { 12..=14 => cpus, 15 => cpus / 2, _ => 0 })
+                    .map(|_| {
+                        let idle = idle.clone();
+                        std::thread::spawn(move || while !idle.load(std::sync::atomic::Ordering::Relaxed) { std::hint::spin_loop() })
+                    })
+                    .collect();
+                // (Ends them however this length's runs end.)
+                struct End(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for End {
+                    fn drop(&mut self) {
+                        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                let _end = End(idle);
+                let (mut len, mut gap, mut longest, mut late) = (Vec::new(), Vec::new(), 0f64, 0usize);
+                let (mut handed, mut front) = (0f64, f64::MAX);
+                for _ in 0..rounds {
+                    // Memory made ahead (freed between the submissions) or made between them.
+                    let mut mems: Vec<vk::DeviceMemory> = Vec::new();
+                    let alloc = || {
+                        let ai = vk::MemoryAllocateInfo::default().allocation_size(2 << 20).memory_type_index(local);
+                        d.allocate_memory(&ai, None).map_err(|e| format!("vkAllocateMemory: {e}"))
+                    };
+                    if how == 5 {
+                        for _ in 0..K {
+                            mems.push(alloc()?);
+                        }
+                    }
+                    let fds: Vec<std::os::fd::OwnedFd> = if matches!(how, 7 | 22) { (0..K).map(|_| host_dmabuf(2 << 20)).collect::<Result<_, _>>()? } else { Vec::new() };
+                    let mut fds = fds.into_iter();
+                    let q = c.queue.lock();
+                    let t0 = std::time::Instant::now();
+                    let cbi: Vec<vk::CommandBufferSubmitInfo> = cmds.iter().map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb)).collect();
+                    let sig: Vec<vk::SemaphoreSubmitInfo> = (0..=K as u64).map(|k| vk::SemaphoreSubmitInfo::default().semaphore(sem).value(value + 1 + k).stage_mask(s2)).collect();
+                    let wait: Vec<vk::SemaphoreSubmitInfo> = (0..=K as u64).map(|k| vk::SemaphoreSubmitInfo::default().semaphore(sem).value(value + k).stage_mask(s2)).collect();
+                    let one = |k: usize, w: bool| {
+                        let si = vk::SubmitInfo2::default().command_buffer_infos(&cbi[k..k + 1]).signal_semaphore_infos(&sig[k..k + 1]);
+                        if w { si.wait_semaphore_infos(&wait[k..k + 1]) } else { si }
+                    };
+                    let submit = |list: &[vk::SubmitInfo2], last: bool| d.queue_submit2(*q, list, if last { fence } else { vk::Fence::null() }).map_err(|e| format!("vkQueueSubmit2: {e}"));
+                    match how {
+                        0 | 1 | 12 | 23 | 24 => {
+                            for k in 0..=K {
+                                submit(&[one(k, how == 1)], k == K)?;
+                            }
+                        }
+                        4..=7 | 20..=22 => {
+                            // (20-22: 4, 6 and 7 with one unfinished at a time, as a title runs.)
+                            let op = match how {
+                                20 => 4,
+                                21 => 6,
+                                22 => 7,
+                                h => h,
+                            };
+                            for k in 0..=K {
+                                if how >= 20 && k > 1 {
+                                    let (sems, vals) = ([sem], [value + k as u64 - 1]);
+                                    d.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 10_000_000_000).map_err(|e| format!("vkWaitSemaphores: {e}"))?;
+                                }
+                                if k > 0 {
+                                    match op {
+                                        4 => mems.push(alloc()?),
+                                        5 => d.free_memory(mems.pop().expect("one for each"), None),
+                                        6 => {
+                                            let (buf, mem, align) = *sparse.as_ref().expect("checked");
+                                            let at = page % ((256 << 20) / align);
+                                            page += 1;
+                                            let bind = [vk::SparseMemoryBind::default().resource_offset(at * align).size(align).memory(mem).memory_offset((k as u64 - 1) * align)];
+                                            let bb = [vk::SparseBufferMemoryBindInfo::default().buffer(buf).binds(&bind)];
+                                            d.queue_bind_sparse(*q, &[vk::BindSparseInfo::default().buffer_binds(&bb)], vk::Fence::null()).map_err(|e| format!("vkQueueBindSparse: {e}"))?;
+                                        }
+                                        _ => mems.push(import_dmabuf(c, fds.next().expect("one for each"), 2 << 20)?),
+                                    }
+                                }
+                                submit(&[one(k, false)], k == K)?;
+                            }
+                        }
+                        11 => {
+                            let old = [vk::SemaphoreSubmitInfo::default().semaphore(sem).value(value).stage_mask(s2)];
+                            for k in 0..=K {
+                                submit(&[one(k, false).wait_semaphore_infos(&old)], k == K)?;
+                            }
+                        }
+                        8..=10 | 13..=15 => {
+                            // (As `submit_hold` paces a title: the next one goes when only so many
+                            // of those before it have not ended.)
+                            let left = [1, 2, 4, 0, 0, 1, 2, 1][how - 8];
+                            for k in 0..=K {
+                                if k > left {
+                                    let (sems, vals) = ([sem], [value + (k - left) as u64]);
+                                    d.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 10_000_000_000).map_err(|e| format!("vkWaitSemaphores: {e}"))?;
+                                }
+                                submit(&[one(k, false)], k == K)?;
+                            }
+                        }
+                        16 => {
+                            // (A thread signals the CPU's value k once job k - 1 has ended, as
+                            // deferred CPU effects do; job k waits for it.)
+                            let (dev, base, hbase) = (d.clone(), value, hvalue);
+                            let signaller = std::thread::spawn(move || -> Result<(), String> {
+                                for k in 1..=K as u64 {
+                                    let (sems, vals) = ([sem], [base + k]);
+                                    dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 10_000_000_000).map_err(|e| format!("vkWaitSemaphores: {e}"))?;
+                                    dev.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(hsem).value(hbase + k)).map_err(|e| format!("vkSignalSemaphore: {e}"))?;
+                                }
+                                Ok(())
+                            });
+                            for k in 0..=K {
+                                let hw = [vk::SemaphoreSubmitInfo::default().semaphore(hsem).value(hvalue + k as u64).stage_mask(s2)];
+                                submit(&[if k > 0 { one(k, false).wait_semaphore_infos(&hw) } else { one(k, false) }], k == K)?;
+                            }
+                            signaller.join().map_err(|_| "signaller panicked".to_string())??;
+                            hvalue += K as u64;
+                        }
+                        17 => {
+                            for k in 0..=K {
+                                hvalue += 1;
+                                d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(hsem).value(hvalue)).map_err(|e| format!("vkSignalSemaphore: {e}"))?;
+                                let hw = [vk::SemaphoreSubmitInfo::default().semaphore(hsem).value(hvalue).stage_mask(s2)];
+                                submit(&[one(k, false).wait_semaphore_infos(&hw)], k == K)?;
+                            }
+                        }
+                        18 | 19 => {
+                            let x = xq.expect("checked");
+                            for k in 0..=K {
+                                if k > 0 {
+                                    xvalue += 1;
+                                    let xs = [vk::SemaphoreSubmitInfo::default().semaphore(xsem).value(xvalue).stage_mask(s2)];
+                                    let before = [vk::SemaphoreSubmitInfo::default().semaphore(sem).value(value + k as u64).stage_mask(s2)];
+                                    let mut si = vk::SubmitInfo2::default().signal_semaphore_infos(&xs);
+                                    if how == 19 {
+                                        si = si.wait_semaphore_infos(&before);
+                                    }
+                                    let xqueue = x.queue.lock();
+                                    d.queue_submit2(*xqueue, &[si], vk::Fence::null()).map_err(|e| format!("vkQueueSubmit2 (compute): {e}"))?;
+                                }
+                                let xw = [vk::SemaphoreSubmitInfo::default().semaphore(xsem).value(xvalue).stage_mask(s2)];
+                                submit(&[if k > 0 { one(k, false).wait_semaphore_infos(&xw) } else { one(k, false) }], k == K)?;
+                            }
+                        }
+                        2 => submit(&(0..=K).map(|k| one(k, false)).collect::<Vec<_>>(), true)?,
+                        _ => submit(&[vk::SubmitInfo2::default().command_buffer_infos(&cbi).signal_semaphore_infos(&sig[K..])], true)?,
+                    }
+                    let took = t0.elapsed().as_secs_f64() * 1e3;
+                    drop(q);
+                    handed = handed.max(took);
+                    d.wait_for_fences(&[fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}"))?;
+                    d.reset_fences(&[fence]).map_err(|e| format!("reset: {e}"))?;
+                    value += K as u64 + 1;
+                    let mut t = [0u64; 2 * (K + 1)];
+                    d.get_query_pool_results(qp, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).map_err(|e| format!("query: {e}"))?;
+                    let us = |x: u64, y: u64| (y as i64 - x as i64) as f64 * period / 1000.0;
+                    // (All must be with the kernel before the long one in front ends.)
+                    let f = us(t[0], t[1]) / 1e3;
+                    front = front.min(f);
+                    late += (took >= f) as usize;
+                    for m in mems {
+                        d.free_memory(m, None);
+                    }
+                    for k in 1..=K {
+                        len.push(us(t[2 * k], t[2 * k + 1]));
+                        let g = us(t[2 * k - 1], t[2 * k]);
+                        longest = longest.max(g);
+                        gap.push(g);
+                    }
+                }
+                drop(_end);
+                for t in busy {
+                    t.join().ok();
+                }
+                let mean = gap.iter().sum::<f64>() / gap.len() as f64;
+                for v in [&mut len, &mut gap] {
+                    v.sort_by(|x, y| x.total_cmp(y));
+                }
+                crate::info!(
+                    "gap bench: {K} submissions of {:.0} us, {what}: between two {mean:.1} us on average (median {:.1}, nine in ten below {:.1}, longest {longest:.1}); all handed over in {handed:.1} ms at most, the one in front ran {front:.1} ms at least, late rounds {late} of {rounds}",
+                    len[len.len() / 2],
+                    gap[gap.len() / 2],
+                    gap[gap.len() * 9 / 10]
+                );
+            }
+          }
+        }
+    }
+    Ok(())
+}
+
+/// `size` bytes of fresh host memory as a dma-buf (`/dev/udmabuf`), its pages touched.
+#[cfg(target_os = "linux")]
+fn host_dmabuf(size: u64) -> Result<std::os::fd::OwnedFd, String> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    #[repr(C)]
+    struct Create {
+        memfd: u32,
+        flags: u32,
+        offset: u64,
+        size: u64,
+    }
+    const UDMABUF_CREATE: u64 = 0x4018_7542;
+    let err = |w: &str| format!("{w}: {}", std::io::Error::last_os_error());
+    unsafe {
+        let m = libc::memfd_create(c"gap-bench".as_ptr(), libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC);
+        if m < 0 {
+            return Err(err("memfd_create"));
+        }
+        let m = OwnedFd::from_raw_fd(m);
+        if libc::fallocate(m.as_raw_fd(), 0, 0, size as i64) != 0 {
+            return Err(err("fallocate"));
+        }
+        if libc::fcntl(m.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) != 0 {
+            return Err(err("seal"));
+        }
+        let dev = std::fs::File::open("/dev/udmabuf").map_err(|e| format!("/dev/udmabuf: {e}"))?;
+        let req = Create { memfd: m.as_raw_fd() as u32, flags: 1, offset: 0, size };
+        let fd = libc::ioctl(dev.as_raw_fd(), UDMABUF_CREATE as _, &req);
+        if fd < 0 {
+            return Err(err("UDMABUF_CREATE"));
+        }
+        Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+/// The dma-buf as device memory (mapped into the GPU's address space by the import).
+#[cfg(target_os = "linux")]
+unsafe fn import_dmabuf(c: &super::vk::Ctx, fd: std::os::fd::OwnedFd, size: u64) -> Result<vk::DeviceMemory, String> {
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    let ht = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+    let ext = c.ext_fd.as_ref().ok_or("dma-buf imports are not enabled")?;
+    let mut props = vk::MemoryFdPropertiesKHR::default();
+    let r = (ext.fp().get_memory_fd_properties_khr)(c.device.handle(), ht, fd.as_raw_fd(), &mut props);
+    if r != vk::Result::SUCCESS {
+        return Err(format!("vkGetMemoryFdPropertiesKHR: {r}"));
+    }
+    let ty = c.memory_type(props.memory_type_bits, vk::MemoryPropertyFlags::empty()).ok_or("no memory type for the dma-buf")?;
+    let raw = fd.into_raw_fd();
+    let mut imp = vk::ImportMemoryFdInfoKHR::default().handle_type(ht).fd(raw);
+    let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty).push_next(&mut imp);
+    c.device.allocate_memory(&ai, None).map_err(|e| {
+        drop(OwnedFd::from_raw_fd(raw));
+        format!("vkAllocateMemory (dma-buf): {e}")
+    })
+}
+
+/// What a full barrier costs the work after it: the same block copied N times within device memory
+/// (RADV copies 4 KiB and more with a compute shader, through L2), with a full barrier after each
+/// copy. A driver that empties L2 at the barrier has each copy read from memory. (`DS_DB_COPIES=1`:
+/// this alone.)
+fn copies() -> Result<(), String> {
+    let c = ctx();
+    let d = &c.device;
+    unsafe {
+        let cpool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("command pool: {e}"))?;
+        let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cpool).command_buffer_count(1)).map_err(|e| format!("cmd: {e}"))?[0];
+        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("fence: {e}"))?;
+        let qp = d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None).map_err(|e| format!("query pool: {e}"))?;
+        let period = c.instance.get_physical_device_properties(c.pdev).limits.timestamp_period as f64;
+        let full = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        let barrier = || d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[full], &[], &[]);
+        for kib in [4u64, 64, 512, 1024] {
+            let bytes = kib << 10;
+            let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+            let (a, am) = c.device_buffer(bytes, usage)?;
+            let (b, bm) = c.device_buffer(bytes, usage)?;
+            let mut ts = Vec::new();
+            for _ in 0..15 {
+                d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();
+                d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
+                d.cmd_reset_query_pool(cmd, qp, 0, 2);
+                d.cmd_fill_buffer(cmd, a, 0, bytes, 0x5A5A_5A5A);
+                barrier();
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 0);
+                for _ in 0..N {
+                    d.cmd_copy_buffer(cmd, a, b, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
+                    barrier();
+                }
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 1);
+                d.end_command_buffer(cmd).map_err(|e| format!("end: {e}"))?;
+                c.submit(cmd, &[], &[], fence)?;
+                d.wait_for_fences(&[fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}"))?;
+                d.reset_fences(&[fence]).map_err(|e| format!("reset: {e}"))?;
+                let mut t = [0u64; 2];
+                d.get_query_pool_results(qp, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).map_err(|e| format!("query: {e}"))?;
+                ts.push(t[1].wrapping_sub(t[0]) as f64 * period / 1000.0 / N as f64);
+            }
+            ts.sort_by(|x, y| x.total_cmp(y));
+            crate::info!("dispatch bench: {N} copies of one {kib} KiB block, a full barrier after each: {:.2} us each (shortest {:.2}, longest {:.2})", ts[ts.len() / 2], ts[0], ts[ts.len() - 1]);
+            d.destroy_buffer(a, None);
+            d.destroy_buffer(b, None);
+            d.free_memory(am, None);
+            d.free_memory(bm, None);
+        }
+        d.destroy_query_pool(qp, None);
+        d.destroy_fence(fence, None);
+        d.destroy_command_pool(cpool, None);
+    }
+    Ok(())
+}
 
 /// `DS_SUBMIT_BENCH=<seconds>` (with `--dispatch-bench`): ~1,000 one-command submissions a second
 /// to the main queue for that long, no title running, each call timed: whether the driver's
