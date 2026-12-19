@@ -2028,6 +2028,18 @@ pub fn mirror_bytes() -> Option<u64> {
     Some((g.mems.iter().filter(|&&x| x != PageMem::default()).count() as u64 + g.spare.is_some() as u64) * BLOCK)
 }
 
+/// The mirror's pages bound in video memory that no placement covered in the last `flips` flips,
+/// bytes (the residency log: what a smaller mirror could give back; `unback_cold` gives back what
+/// went cold `PRESSURE_COLD_SECS` under pressure).
+pub fn mirror_cold_bytes(flips: u32) -> u64 {
+    let Some(m) = MIRROR.get() else { return 0 };
+    let now = super::FRAMES.load(Ordering::Relaxed) as u32;
+    (0..m.backed.len())
+        .filter(|&w| now.wrapping_sub(m.used[w].load(Ordering::Relaxed)) > flips)
+        .map(|w| m.backed[w].load(Ordering::Relaxed).count_ones() as u64 * m.page)
+        .sum()
+}
+
 /// `take_page`'s answer while another thread makes the spare block under pressure: `back_in` then
 /// waits for it with the backing's lock released (`SPARE_WAIT`) and claims on.
 const SPARE_BUSY: &str = "vkAllocateMemory (mirror block): the spare block is still being made";

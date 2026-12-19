@@ -3857,6 +3857,8 @@ struct Streaming {
     kept_at: u64,
     /// Until when textures merely unused are kept (`residency::CHURN_PAUSE_MS`).
     churn_until: u64,
+    /// Five seconds in flips at the last walk (the log's census of what went cold).
+    flips_5s: u64,
 }
 
 /// Keeps video memory's headroom (`tune residency`): each flip the images missing to it go, what
@@ -3867,7 +3869,7 @@ fn stream() {
     use std::sync::atomic::Ordering::Relaxed;
     static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static ST: Mutex<Streaming> =
-        Mutex::new(Streaming { flip: 0, flip_at: 0, flip_ms: 33, rate: rs::Rate::new(), walked: 0, list: Vec::new(), held: [0; 5], in_use: [0; 5], said: 0, going: None, next: 0, keep: 3, kept_at: 0, churn_until: 0 });
+        Mutex::new(Streaming { flip: 0, flip_at: 0, flip_ms: 33, rate: rs::Rate::new(), walked: 0, list: Vec::new(), held: [0; 5], in_use: [0; 5], said: 0, going: None, next: 0, keep: 3, kept_at: 0, churn_until: 0, flips_5s: 300 });
     let on = super::tune::residency();
     if !on && !*LOG.get_or_init(|| std::env::var("DS_RESIDENCY_LOG").is_ok_and(|v| v.trim() == "1")) {
         return;
@@ -3919,6 +3921,7 @@ fn stream() {
             let secs = |s: u64| super::exec::flips_in(s).unwrap_or(s * 1000 / flip_ms);
             let ([a, b, c], [d, e]) = rs::IN_USE;
             let ages = [a, b, c, secs(d), secs(e)];
+            st.flips_5s = ages[4];
             // (Kept longer while what goes comes back: `residency::keep_flips`.)
             if ms >= st.kept_at + rs::KEEP_EVERY_MS {
                 // (By the age rule's cohorts, each return put to its drop's: `residency::Cohorts`.)
@@ -4043,7 +4046,7 @@ fn stream() {
         let mib = |b: u64| b >> 20;
         let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
         crate::info!(
-            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} (unused 5 s {}, not in block views {}) mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; stand-ins {} ({} MiB now; reserve full {}, none possible {}, past a flip's {}, made whole {}, put off {}, not for its kind {}, too large for the room {}); lock {} us",
+            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} (unused 5 s {}, not in block views {}) mirror {} (unused 5 s {}) slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; stand-ins {} ({} MiB now; reserve full {}, none possible {}, past a flip's {}, made whole {}, put off {}, not for its kind {}, too large for the room {}); lock {} us",
             mib(raw),
             mib(budget),
             mib(st.held[0]),
@@ -4056,6 +4059,7 @@ fn stream() {
             mib(st.held[3]),
             mib(st.held[4]),
             mib(super::resident::mirror_bytes().unwrap_or(0)),
+            mib(super::resident::mirror_cold_bytes(st.flips_5s.min(u32::MAX as u64) as u32)),
             mib(super::exec::slot_device_bytes()),
             st.held[2],
             mib(room),
