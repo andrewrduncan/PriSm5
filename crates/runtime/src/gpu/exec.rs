@@ -2329,7 +2329,31 @@ pub(super) enum Missed {
     Window,
     /// Nothing the title has mapped: the shader computed a wrong address.
     Unmapped,
+    /// Address space the title reserved, with no memory behind it now (never mapped, or taken
+    /// away again): the shader read what the title does not have there.
+    Reserved,
+    /// Mapped without access.
+    NoAccess,
+    /// Usable memory whose import failed.
     Failed,
+}
+
+/// Why memory of this kind and protection cannot be imported, if so.
+fn missed_unusable(kind: crate::mem::VmaKind, prot: u32) -> Option<Missed> {
+    match (kind, prot) {
+        (crate::mem::VmaKind::Reserved, _) => Some(Missed::Reserved),
+        (_, 0) => Some(Missed::NoAccess),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_missed_page_says_why_it_cannot_be_imported() {
+    use crate::mem::VmaKind;
+    assert_eq!(missed_unusable(VmaKind::Reserved, 0), Some(Missed::Reserved));
+    assert_eq!(missed_unusable(VmaKind::Direct, 0), Some(Missed::NoAccess));
+    assert_eq!(missed_unusable(VmaKind::Direct, 0x33), None);
 }
 
 /// Imports the guest memory around `a` (a page shaders read through the guest page table
@@ -2340,7 +2364,10 @@ pub(super) fn import_missed(a: u64) -> Missed {
         return Missed::Window;
     }
     let lo = a & !0xFFFF;
-    let Some(v) = crate::mem::MEM.lock().find(a).map(|v| (v.start, v.end())) else { return Missed::Unmapped };
+    let Some((v, why)) = crate::mem::MEM.lock().find(a).map(|v| ((v.start, v.end()), missed_unusable(v.kind, v.prot))) else { return Missed::Unmapped };
+    if let Some(why) = why {
+        return why;
+    }
     let (s, e) = (lo.max(v.0), (lo + 0x1_0000).min(v.1));
     if e > s && import_span(s, e - s).is_some() { Missed::Imported } else { Missed::Failed }
 }
