@@ -333,6 +333,49 @@ impl Expr {
         }
     }
 
+    /// The part of the value that all of its dependence on the record goes through, the offset of
+    /// the innermost load there is such a one for: records that give it the same value give the
+    /// whole the same one. (The textures of an instance's material: the material's number in the
+    /// instance's record, looked up through the materials' buffers.) None: no load of the value
+    /// takes all of the record's words.
+    pub fn record_key(&self) -> Option<&Expr> {
+        let mut key = None;
+        let mut e = self;
+        loop {
+            e = match e {
+                Expr::Leaf(_) => return key,
+                Expr::Bin(_, a, b) | Expr::Bfe(a, b) => match (a.record().is_some(), b.record().is_some()) {
+                    (true, false) => &**a,
+                    (false, true) => &**b,
+                    _ => return key,
+                },
+                Expr::Bfe64(a, b, c, _) => match (a.record().is_some(), b.record().is_some(), c.record().is_some()) {
+                    (true, false, false) => &**a,
+                    (false, true, false) => &**b,
+                    (false, false, true) => &**c,
+                    _ => return key,
+                },
+                // (Only by what is compared: of the two values, one is never read, and may be
+                // unreadable.)
+                Expr::Select(_, a, _, b, c) => match b.record().is_some() || c.record().is_some() {
+                    true => return key,
+                    false => &**a,
+                },
+                Expr::Load(_, _, a) => {
+                    key = Some(&**a);
+                    &**a
+                }
+                Expr::Buf(l) => {
+                    if of_record(&l.word1) || of_record(&l.records) {
+                        return key;
+                    }
+                    key = Some(&l.reg);
+                    &l.reg
+                }
+            };
+        }
+    }
+
     /// The first record word the value is made from.
     pub fn record(&self) -> Option<&RecordWord> {
         let mut r = None;

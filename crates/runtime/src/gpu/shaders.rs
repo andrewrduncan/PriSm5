@@ -1010,8 +1010,29 @@ impl<'a> Reader<'a> {
         // (What the records are read from, apart from what was read before.)
         let before = (std::mem::take(&mut env.rd.reads), std::mem::take(&mut env.rd.words), env.rd.unread.len());
         let mut v: Vec<u32> = Vec::new();
+        // The values of `record_key` seen, in rising order, and the last one.
+        let by_key = if pick_keys_on() { l.reg.record_key() } else { None };
+        let (mut seen, mut last): (Vec<u32>, Option<u32>) = (Vec::new(), None);
+        let mut repeats = 0;
         for record in 0..n {
             env.record = record;
+            if let Some(e) = by_key {
+                // (Reads the record's own words, as every record's are noted; the words behind
+                // them were noted for the first record of this value.)
+                let Some(k) = e.eval(&mut env) else { continue };
+                if last == Some(k) {
+                    repeats += 1;
+                    continue;
+                }
+                last = Some(k);
+                match seen.binary_search(&k) {
+                    Ok(_) => {
+                        repeats += 1;
+                        continue;
+                    }
+                    Err(i) => seen.insert(i, k),
+                }
+            }
             let Some(Some(at)) = l.place(32, &mut env) else { continue };
             if v.last() == Some(&at) {
                 continue;
@@ -1025,6 +1046,7 @@ impl<'a> Reader<'a> {
                 v.insert(i, at);
             }
         }
+        PICK_STATS[5].fetch_add(repeats, Relaxed);
         let whole = self.unread.len() == before.2;
         let reads = std::mem::replace(&mut self.reads, before.0);
         let words = std::mem::replace(&mut self.words, before.1);
@@ -1570,12 +1592,22 @@ fn each_word_once(reads: &[(u64, u64)], words: &[u32]) -> Option<(Vec<(u64, u64)
     Some((ranges, v.into_iter().map(|x| x.1).collect()))
 }
 
-/// [draws asked for, answered as before, not for a changed word, records walked].
-static PICK_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// `DS_PICK_KEYS=1` (off by default): a draw's records that name the same material as an earlier
+/// one (`Expr::record_key`) are not looked up again. Wolverine's draws are mostly instances of one
+/// mesh: each table looked the same material up through two buffers for every instance, ~1750
+/// words a pixel stage and three quarters of its preparation.
+fn pick_keys_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(test) || std::env::var("DS_PICK_KEYS").ok().as_deref() == Some("1"))
+}
+
+/// [draws asked for, answered as before, not for a changed word, records walked, tables not to be
+/// kept, records of an earlier one's material].
+static PICK_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Status line of `RecordPicks`.
 pub(crate) fn record_picks_line() -> String {
-    let [asked, kept, changed, walked, keyless] = [0, 1, 2, 3, 4].map(|i| PICK_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
+    let [asked, kept, changed, walked, keyless, repeats] = [0, 1, 2, 3, 4, 5].map(|i| PICK_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
     if asked == 0 {
         return String::new();
     }
@@ -1584,7 +1616,7 @@ pub(crate) fn record_picks_line() -> String {
         let g = g.lock();
         (n + g.map.len(), b + g.bytes)
     });
-    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked; all tables of a stage at once (`tune group_picks`): {stages} stages, {whole} as the last time, {moved} with a changed word, {put} kept, {held} of them now ({} MiB), {differ} tables different from their own answer\n", bytes >> 20)
+    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked, {repeats} of them with the material of an earlier one (`DS_PICK_KEYS`); all tables of a stage at once (`tune group_picks`): {stages} stages, {whole} as the last time, {moved} with a changed word, {put} kept, {held} of them now ({} MiB), {differ} tables different from their own answer\n", bytes >> 20)
 }
 
 impl<'a> RecordReader<'_, 'a, '_> {
@@ -1785,6 +1817,46 @@ fn words_read_twice_are_kept_once() {
     let r = [(0x100, 8), (0x40, 4), (0x104, 8)];
     assert_eq!(each_word_once(&r, &[1, 2, 9, 2, 3]), Some((vec![(0x40, 4), (0x100, 12)], vec![9, 1, 2, 3])));
     assert_eq!(each_word_once(&r, &[1, 2, 9, 7, 3]), None);
+}
+
+#[cfg(test)]
+#[test]
+fn records_of_one_material_are_looked_up_once() {
+    use rdna::analysis::{BinOp, BufLoad, Expr, RecordWord, Shared};
+    let bin = |op, a, b| Expr::Bin(op, Shared::new(a), Shared::new(b));
+    let int = |c| Expr::Leaf(Prov::Const(c));
+    // 60 records of a word each: the material's number from bit 18 on, the instance's below.
+    // Ten materials of a word each, a texture's number in the low half; a table of 40 T#s.
+    let records: Vec<u32> = (0..60u32).map(|i| (i / 7 % 5 * 2) << 18 | i).collect();
+    let materials: Vec<u32> = (0..10u32).map(|i| 0xAB_0000 | (i * 11 % 45)).collect();
+    let (r, m) = (records.as_ptr() as u64, materials.as_ptr() as u64);
+    let user = [r as u32, (r >> 32) as u32, m as u32, (m >> 32) as u32];
+    let word = Prov::Record(Shared::new(RecordWord { base: Ptr::User(0), word1: Prov::Const(4 << 16), records: Prov::Const(60), at: 0, step: 0, from: Prov::Const(0), first: Prov::Const(0) }));
+    let key = bin(BinOp::Shl, bin(BinOp::Shr, Expr::Leaf(word), int(18)), int(2));
+    let material = Expr::Buf(Shared::new(BufLoad { base: Ptr::User(2), word1: Prov::Const(4 << 16), records: Prov::Const(10), at: 0, reg: key.clone() }));
+    let l = BufLoad { base: Ptr::User(0), word1: Prov::Const(32 << 16), records: Prov::Const(40), at: 0, reg: bin(BinOp::Shl, bin(BinOp::And, material, int(0xFFFF)), int(5)) };
+    assert_eq!(l.reg.record_key(), Some(&key));
+    // (No load behind the record's word: nothing to save.)
+    assert_eq!(key.record_key(), None);
+    // (Nothing of a branch, which the draw may not take.)
+    let cond = Expr::Select(rdna::analysis::CmpOp::Eq, Shared::new(int(1)), 1, Shared::new(int(3)), Shared::new(l.reg.clone()));
+    assert_eq!(cond.record_key(), None);
+    let reader = || {
+        let mut rd = Reader::new(0);
+        rd.spans[0] = (r, r + 240);
+        rd.spans[1] = (m, m + 40);
+        rd
+    };
+    let mut one = reader();
+    let mut want: Vec<u32> = (0..60).filter_map(|record| l.place(32, &mut ExprReader { rd: &mut one, user: &user, record }).flatten()).collect();
+    want.sort_unstable();
+    want.dedup();
+    let mut rd = reader();
+    assert_eq!(rd.record_picks((7, 8), &l, &user), want);
+    // The same words are noted as read, each material's once.
+    let words = |rd: &Reader| rd.reads.iter().flat_map(|&(a, n)| (a..a + n).step_by(4)).collect::<std::collections::BTreeSet<u64>>();
+    assert_eq!(words(&rd), words(&one));
+    assert_eq!(rd.words.iter().filter(|w| *w >> 16 == 0xAB).count(), 5);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -5782,7 +5854,7 @@ fn shapes_no_instruction_means() {
 
 /// The dimension the image instructions of resource `r` address (their DIM field), for an image
 /// table that has no T# to take it from.
-fn table_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
+pub(super) fn table_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
     let dim = insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).find(|i| plan.inst_res.get(&i.pc).is_some_and(|&(x, _)| x == r)).map(|i| i.mimg_dim());
     match dim {
         Some(0) => ImageDim::D1,
@@ -7809,6 +7881,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     if let Some(k) = repeat_key {
         let tr = &prepared.tr;
         let bytes = note_repeat(spec.stage, k, &prepared.reads);
+        {
+            use std::hash::Hash;
+            let mut sh = super::fx::FxHasher::default();
+            spec.hash(&mut sh);
+            super::reuse_census::note(stat_slot(spec.stage), addr, std::hash::Hasher::finish(&sh), &user[..(spec.user_sgprs as usize).min(user.len())], &prepared.reads);
+        }
         let deps = user_deps(&tr.plan);
         let mut h = super::fx::FxHasher::default();
         h.write_u64(addr);

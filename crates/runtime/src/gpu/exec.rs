@@ -8026,6 +8026,9 @@ static OWN_WAITS: Mutex<Option<HashMap<(u64, u64, u32, usize), OwnWait>>> = Mute
 /// What a read waited for is for, by `SYNC_CP` and its like.
 pub(super) const SYNC_NAMES: [&str; 6] = ["CP read", "dispatch shader read", "dispatch texture", "draw shader read", "draw texture", "draw indices"];
 
+/// Image tables looked up in the view memo (`tune table_views`): [taken the long way, bound from it].
+static TABLE_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 fn own_waits_line(flips: u64) -> String {
     let g = OWN_WAITS.lock();
     let Some(m) = g.as_ref() else { return String::new() };
@@ -14444,6 +14447,10 @@ pub fn shader_profile() -> String {
     s.push_str(&crate::mem::ww_lines());
     s.push_str(&sync_steps_line());
     s.push_str(&shaders::repeats_line());
+    s.push_str(&super::reuse_census::line());
+    if super::tune::table_views() {
+        s.push_str(&format!("    image tables bound from the view memo (`tune table_views`): {}, the long way {}\n", TABLE_VIEWS[1].load(Ordering::Relaxed), TABLE_VIEWS[0].load(Ordering::Relaxed)));
+    }
     s.push_str(&phases_line("dispatch", &CS_PHASES, ["prepare and waits", "textures, pipeline", "bindings"]));
     s.push_str(&place_lines());
     s.push_str(&cs_cpu_lines());
@@ -24833,6 +24840,7 @@ impl Exec {
         // Sampled images and samplers from this thread's memos when every
         // one of them is there (no lock); else one image-cache lock for all.
         // Into the recycled vectors (only images and samplers fill them).
+        let tables = super::tune::table_views();
         let memo = {
             let mut all = true;
             let tables = super::tune::table_views();
@@ -24869,15 +24877,18 @@ impl Exec {
                             break;
                         }
                     },
-                    // Tables of textures too (`tune table_views`): most of GTA VI's materials read
-                    // theirs from one, up to 64 views looked up under the cache's lock for each draw.
-                    (BindingKind::ImageArray(i), Some(Resolved::ImageTable(entries))) if tables => match table_hits(&found.tr.spec, i, entries, frame, &mut bound.images) {
-                        Some(infos) => bound.img_arrays.push((b.binding, hal::DescKind::SampledImage, infos)),
-                        None => {
-                            all = false;
-                            break;
+                    // Tables of textures too (`tune table_views`).
+                    (BindingKind::ImageArray(i), Some(Resolved::ImageTable(entries))) if tables => {
+                        let infos = table_hits(&found.tr.spec, i, entries, frame, &mut bound.images);
+                        TABLE_VIEWS[infos.is_some() as usize].fetch_add(1, Ordering::Relaxed);
+                        match infos {
+                            Some(infos) => bound.img_arrays.push((b.binding, hal::DescKind::SampledImage, infos)),
+                            None => {
+                                all = false;
+                                break;
+                            }
                         }
-                    },
+                    }
                     (BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::StorageImageArray(_), _) => {
                         all = false;
                         break;
