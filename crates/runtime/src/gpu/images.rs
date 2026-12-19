@@ -961,9 +961,10 @@ fn memo_note(k: usize) {
 
 /// Clears the memo statistics (`profile reset`).
 pub fn reset_memo_stats() {
-    for c in &MEMO_STATS {
+    for c in MEMO_STATS.iter().chain(ONE_CALL.iter()) {
         c.store(0, std::sync::atomic::Ordering::Relaxed);
     }
+    super::exec::reset_locked_binds();
     MEMO_GENS[0].store(LOOKUP_GEN.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
     MEMO_GENS[1].store(super::track::GEN.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
     for (r, c) in TRACK_WHY_AT_RESET.iter().zip(super::track::GEN_WHY.iter()) {
@@ -12983,8 +12984,9 @@ impl Images {
         // every change of such an image moves. (Made for one call before: ~215 full lookups a
         // flip under the lock in GTA VI, bud1.)
         let gpu_alias = found.is_none() && memo_gpu_alias() && self.by_base.get(&t.base).is_some_and(|ks| ks.iter().any(|k| self.map.get(k).is_some_and(|i| i.image == r.1 && i.gpu_written)));
-        if found.is_none() && !gpu_alias {
-            // (Why: no key, no image under it, or another image than the view's.)
+        if found.is_none() && !gpu_alias && super::exec::profiling_on() {
+            // (Why: no key, no image under it, or another image than the view's. Profiled runs
+            // only, in the memo stats' window: Codex C40.)
             let why = match looked {
                 None => 0,
                 Some(None) => 1,
