@@ -49,8 +49,20 @@ unsafe fn deadline_abs(ts: *const i64) -> Option<Instant> {
 // ---------------------------------------------------------------------------
 // Mutex
 
+/// Bytes 0x08-0x40 of the objects behind the title's lock handles, left to the title: its libc
+/// reaches into the console's own structures through them. Demon's Souls' does
+/// `or dword ptr [mutex + 0x20], 0x100` after `scePthreadMutexInit` of its heaps' locks; with the
+/// fields in the compiler's order that hit padding until 2026-12-19, then the magic, and every
+/// lock failed (MB-21). Nothing here reads them.
+#[derive(Default)]
+struct TitleWords {
+    _words: [std::sync::atomic::AtomicU32; 14],
+}
+
+#[repr(C)]
 pub struct GMutex {
     magic: u64,
+    title: TitleWords,
     /// (Atomic and locked: a destroyed mutex is handed out again, `retire_mutex`, and a stale
     /// handle of the title's may still read these.)
     kind: std::sync::atomic::AtomicI32,
@@ -60,6 +72,12 @@ pub struct GMutex {
     /// Destroyed by the title and not handed out again yet.
     retired: std::sync::atomic::AtomicBool,
 }
+
+const _: () = {
+    assert!(std::mem::offset_of!(GMutex, title) == 8 && std::mem::offset_of!(GMutex, kind) == 0x40);
+    assert!(std::mem::offset_of!(GCond, title) == 8 && std::mem::offset_of!(GCond, seq) == 0x40);
+    assert!(std::mem::offset_of!(GRwLock, title) == 8 && std::mem::offset_of!(GRwLock, state) == 0x40);
+};
 
 #[repr(C)]
 struct MutexAttr {
@@ -96,7 +114,7 @@ impl GMutex {
                 return m;
             }
         }
-        Box::leak(Box::new(GMutex { magic: MUTEX_MAGIC, kind: std::sync::atomic::AtomicI32::new(kind), name: Mutex::new(name.to_string()), state: Mutex::new((0, 0)), cv: Condvar::new(), retired: std::sync::atomic::AtomicBool::new(false) }))
+        Box::leak(Box::new(GMutex { magic: MUTEX_MAGIC, title: TitleWords::default(), kind: std::sync::atomic::AtomicI32::new(kind), name: Mutex::new(name.to_string()), state: Mutex::new((0, 0)), cv: Condvar::new(), retired: std::sync::atomic::AtomicBool::new(false) }))
     }
 
     pub fn lock(&self, deadline: Option<Instant>, try_only: bool) -> i32 {
@@ -279,8 +297,10 @@ unsafe fn mattr_ref<'a>(slot: *mut u64) -> Option<&'a mut MutexAttr> {
 // ---------------------------------------------------------------------------
 // Condition variable
 
+#[repr(C)]
 pub struct GCond {
     magic: u64,
+    title: TitleWords,
     seq: Mutex<u64>,
     cv: Condvar,
     /// Diagnostics (freeze reports, `cond_detail`): the guest's pthread_cond_t, the mutex of the
@@ -334,6 +354,7 @@ unsafe fn cond_from(slot: *mut u64) -> Result<&'static GCond, i32> {
     }
     let c: &'static GCond = Box::leak(Box::new(GCond {
         magic: COND_MAGIC,
+        title: TitleWords::default(),
         seq: Mutex::new(0),
         cv: Condvar::new(),
         slot: slot as u64,
@@ -408,8 +429,10 @@ impl GCond {
 // ---------------------------------------------------------------------------
 // Read/write lock
 
+#[repr(C)]
 pub struct GRwLock {
     magic: u64,
+    title: TitleWords,
     state: Mutex<(u32, u64)>, // (readers, writer tid)
     cv: Condvar,
 }
@@ -438,7 +461,7 @@ unsafe fn rw_from(slot: *mut u64) -> Result<&'static GRwLock, i32> {
     if v > 0x10 {
         return Ok(unsafe { &*(v as *const GRwLock) });
     }
-    let c: &'static GRwLock = Box::leak(Box::new(GRwLock { magic: RW_MAGIC, state: Mutex::new((0, 0)), cv: Condvar::new() }));
+    let c: &'static GRwLock = Box::leak(Box::new(GRwLock { magic: RW_MAGIC, title: TitleWords::default(), state: Mutex::new((0, 0)), cv: Condvar::new() }));
     a.store(c as *const _ as u64, Ordering::Release);
     Ok(c)
 }
@@ -1107,5 +1130,23 @@ pub fn cond_broadcast(c: *mut u64) -> i32 {
             0
         }
         Err(e) => sce(e),
+    }
+}
+
+#[cfg(test)]
+mod title_words_tests {
+    use super::*;
+
+    /// The title's libc sets a flag in what it takes for the console's mutex (`TitleWords`).
+    #[test]
+    fn a_title_may_write_behind_its_mutex_handle() {
+        let mut slot = 0u64;
+        unsafe {
+            assert_eq!(mutex_init(&mut slot, std::ptr::null_mut(), "heap"), 0);
+            *((slot + 0x20) as *mut u32) |= 0x100;
+            let m = mutex_from(&mut slot).expect("still a mutex");
+            assert_eq!(m.lock(None, false), 0);
+            assert_eq!(m.unlock(), 0);
+        }
     }
 }
