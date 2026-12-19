@@ -193,8 +193,9 @@ Measured (2026-12-19, evo, simulated cards, DeS 300 s and Galactic Racer 240 s; 
   7.3. GPU-written images are 3.4 GB (135 distinct 3840x2160 targets) and the mirror 2.8 GB.
   Streaming textures cannot make that room, and churns trying (31-38 % back). GPU-written bytes
   unused 5 s: median 0.64 GB, p90 0.88, at most 2.3 GB, all outside block views. This is the case
-  for copy-out (3.5) and for a smaller mirror on small cards (3.7). Copy-out alone frees under the
-  shortfall most of the time.
+  for copy-out (3.5) or a smaller mirror on small cards (3.7). Measured by the mirror's own stamps,
+  the mirror is hot: of its 3.1 GB, 0.12 GB unused 5 s (median; p90 0.6). Copy-out is the lever,
+  0.8 GB typical, and may still fall short of what the 4K targets need.
 - **Lessons for the rules:** (1) a rule that drops textures must stop when what is short is not
   textures, or when what goes comes back; (2) a churn signal must compare a drop with its own
   return, never with another window's; (3) the verdict's 'cheap' (under 10 % back) is not reachable
