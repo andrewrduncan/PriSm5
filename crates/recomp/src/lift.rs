@@ -15,6 +15,7 @@ use crate::state::{flag, host, off};
 use iced_x86::{ConditionCode, Instruction, Mnemonic, OpKind, Register, RflagsBits};
 
 mod simd;
+mod string;
 
 #[derive(Debug, Clone)]
 pub struct Unsupported(pub String);
@@ -101,6 +102,8 @@ pub struct Lifter<'a> {
     /// Whether VEX.128 writes clear the upper halves of ymm registers (always, for tests;
     /// translations of functions that never read an upper half leave them).
     pub track_upper: bool,
+    /// Lifting a legacy SSE instruction rewritten as its VEX form: the upper halves are kept.
+    legacy: bool,
 }
 
 fn cond_of(cc: ConditionCode) -> Option<Cond> {
@@ -147,7 +150,7 @@ impl Alu {
 
 impl<'a> Lifter<'a> {
     pub fn new(a: &'a mut Asm, live: u64) -> Lifter<'a> {
-        Lifter { a, live, track_upper: true }
+        Lifter { a, live, track_upper: true, legacy: false }
     }
 
     fn live(&self, f: u64) -> bool {
@@ -425,13 +428,12 @@ impl<'a> Lifter<'a> {
     /// Translates one instruction (not a branch, call or return).
     pub fn lift(&mut self, i: &Instruction) -> R<()> {
         use Mnemonic as M;
-        if (i.has_rep_prefix() || i.has_repne_prefix())
-            && !matches!(i.mnemonic(), M::Ret) {
-                // (`rep` on string instructions is translated separately; others ignore it.)
-                if matches!(i.mnemonic(), M::Movsb | M::Movsd | M::Movsq | M::Movsw | M::Stosb | M::Stosd | M::Stosq | M::Stosw | M::Cmpsb | M::Scasb) {
-                    return unsupported(i, "string instruction");
-                }
-            }
+        if Self::is_string(i) {
+            return self.string(i);
+        }
+        if i.mnemonic() == M::Cmpxchg16b {
+            return self.cmpxchg16b(i);
+        }
         if i.has_lock_prefix() || (i.mnemonic() == M::Xchg && i.op_kind(0) == OpKind::Memory) || (i.mnemonic() == M::Xchg && i.op_kind(1) == OpKind::Memory) {
             return self.atomic(i);
         }
@@ -1630,6 +1632,33 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    /// cmpxchg16b: rdx:rax against the 16 bytes; equal: rcx:rbx stored, ZF = 1; else ZF = 0,
+    /// rdx:rax loaded. Always atomic on arm64 (caspal; the operand is 16-byte aligned on x86
+    /// too). Only ZF changes.
+    fn cmpxchg16b(&mut self, i: &Instruction) -> R<()> {
+        let addr = self.addr_reg(i)?;
+        let (rax, rcx, rdx, rbx) = (host::gpr(0), host::gpr(1), host::gpr(2), host::gpr(3));
+        // Pairs: T0:T1 (x16:x17) expected, then the old value; T3:T4 (x20:x21) the new one.
+        self.a.mov(true, T0, rax);
+        self.a.mov(true, T1, rdx);
+        self.a.mov(true, T3, rbx);
+        self.a.mov(true, T4, rcx);
+        self.a.caspal(T0, T3, addr);
+        // ZF = (old == rdx:rax), without touching the other flags.
+        self.a.eor(true, T5, T0, rax);
+        self.a.eor(true, T2, T1, rdx);
+        self.a.orr(true, T5, T5, T2);
+        self.a.neg(true, T2, T5);
+        self.a.orr(true, T2, T2, T5);
+        self.a.lsr_imm(true, T2, T2, 63);
+        self.a.eor_imm(false, T2, T2, 1);
+        self.a.lsl_imm(false, T2, T2, 2);
+        self.a.rmif(T2, 0, 4);
+        self.a.mov(true, rax, T0);
+        self.a.mov(true, rdx, T1);
+        Ok(())
+    }
+
     fn andn(&mut self, i: &Instruction) -> R<()> {
         let d = gpr(i.op_register(0)).ok_or_else(|| Unsupported("andn".into()))?;
         let x64 = d.bits == 64;
@@ -1753,10 +1782,11 @@ impl<'a> Lifter<'a> {
             if s.live(flag::CF) && matches!(op, Alu::Add | Alu::And | Alu::Or | Alu::Xor) {
                 s.a.cfinv();
             }
-            s.set_pf(T2, sh);
+            // (AF first: set_pf uses T3, which holds a narrow operand.)
             if !matches!(op, Alu::And | Alu::Or | Alu::Xor) {
                 s.set_af(xa, xb, T2, sh);
             }
+            s.set_pf(T2, sh);
         };
         match i.mnemonic() {
             M::Add | M::Sub | M::And | M::Or | M::Xor => {

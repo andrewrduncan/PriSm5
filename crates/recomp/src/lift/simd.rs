@@ -15,7 +15,9 @@
 use super::{Lifter, R, T0, T1, T2, T3, T5, Unsupported, unsupported};
 use crate::a64::{Cond, Size, ZR};
 use crate::state::{flag, host, off};
-use iced_x86::{Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{Code, EncodingKind, Instruction, Mnemonic, OpKind, Register};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 // Scratch vectors.
 const V0: u32 = host::VT[0];
@@ -142,7 +144,7 @@ impl Lifter<'_> {
 
     /// The destination's upper half cleared (a VEX.128 write to a register).
     fn clear_upper(&mut self, i: &Instruction) {
-        if !self.track_upper || i.op_kind(0) != OpKind::Register || !i.op_register(0).is_xmm() {
+        if !self.track_upper || self.legacy || i.op_kind(0) != OpKind::Register || !i.op_register(0).is_xmm() {
             return;
         }
         if let Some(n) = vnum(i.op_register(0)) {
@@ -225,11 +227,19 @@ impl Lifter<'_> {
 
     pub(super) fn lift_vector(&mut self, i: &Instruction) -> Option<R<()>> {
         use Mnemonic as M;
+        if i.encoding() == EncodingKind::Legacy && !self.legacy {
+            if let Some(v) = vex_form(i) {
+                self.legacy = true;
+                let r = self.lift_vector(&v);
+                self.legacy = false;
+                return r;
+            }
+        }
         let r = match i.mnemonic() {
             // Moves.
-            M::Vmovups | M::Vmovaps | M::Vmovdqu | M::Vmovdqa | M::Vmovupd | M::Vmovapd | M::Vlddqu | M::Movups | M::Movaps | M::Movdqu | M::Movdqa => self.vmov(i),
+            M::Vmovups | M::Vmovaps | M::Vmovdqu | M::Vmovdqa | M::Vmovupd | M::Vmovapd | M::Vlddqu | M::Vmovntdq | M::Vmovntdqa | M::Vmovntps | M::Vmovntpd => self.vmov(i),
             M::Vmovss | M::Vmovsd => self.vmov_scalar(i, if i.mnemonic() == M::Vmovss { Fp::S } else { Fp::D }),
-            M::Vmovd | M::Vmovq | M::Movd | M::Movq => self.vmovdq(i),
+            M::Vmovd | M::Vmovq => self.vmovdq(i),
             // Packed floating point.
             M::Vaddps => self.binop(i, |a, d, x, y| a.fadd_v(true, false, d, x, y)),
             M::Vaddpd => self.binop(i, |a, d, x, y| a.fadd_v(true, true, d, x, y)),
@@ -252,7 +262,7 @@ impl Lifter<'_> {
             // Logic (any element type).
             M::Vandps | M::Vandpd | M::Vpand => self.binop(i, |a, d, x, y| a.and_v(true, d, x, y)),
             M::Vorps | M::Vorpd | M::Vpor => self.binop(i, |a, d, x, y| a.orr_v(true, d, x, y)),
-            M::Vxorps | M::Vxorpd | M::Vpxor | M::Xorps | M::Pxor => self.binop(i, |a, d, x, y| a.eor_v(true, d, x, y)),
+            M::Vxorps | M::Vxorpd | M::Vpxor => self.binop(i, |a, d, x, y| a.eor_v(true, d, x, y)),
             M::Vandnps | M::Vandnpd | M::Vpandn => self.binop(i, |a, d, x, y| a.bic_v(true, d, y, x)),
             // Integer.
             M::Vpaddb => self.binop(i, |a, d, x, y| a.add_v(true, 0, d, x, y)),
@@ -276,6 +286,8 @@ impl Lifter<'_> {
             M::Vpcmpgtw => self.binop(i, |a, d, x, y| a.cmgt_v(true, 1, d, x, y)),
             M::Vpcmpgtd => self.binop(i, |a, d, x, y| a.cmgt_v(true, 2, d, x, y)),
             M::Vpcmpgtq => self.binop(i, |a, d, x, y| a.cmgt_v(true, 3, d, x, y)),
+            M::Vpminsb => self.binop(i, |a, d, x, y| a.smin_v(true, 0, d, x, y)),
+            M::Vpmaxsb => self.binop(i, |a, d, x, y| a.smax_v(true, 0, d, x, y)),
             M::Vpminsw => self.binop(i, |a, d, x, y| a.smin_v(true, 1, d, x, y)),
             M::Vpminsd => self.binop(i, |a, d, x, y| a.smin_v(true, 2, d, x, y)),
             M::Vpmaxsw => self.binop(i, |a, d, x, y| a.smax_v(true, 1, d, x, y)),
@@ -322,8 +334,8 @@ impl Lifter<'_> {
             M::Vcmpps | M::Vcmppd => self.vcmp_packed(i),
             M::Vcmpss | M::Vcmpsd => self.vcmp_scalar(i),
             // Fused multiply-add.
-            M::Vfmadd231ss | M::Vfmadd231sd | M::Vfmadd213ss | M::Vfmadd213sd | M::Vfmadd132ss | M::Vfmadd132sd | M::Vfmsub231ss | M::Vfmsub231sd | M::Vfmsub213ss | M::Vfmsub213sd | M::Vfmsub132ss | M::Vfnmadd231ss | M::Vfnmadd231sd | M::Vfnmadd213ss | M::Vfnmadd213sd | M::Vfnmadd132ss | M::Vfnmsub231ss | M::Vfnmsub213ss | M::Vfnmsub213sd => self.fma_scalar(i),
-            M::Vfmadd231ps | M::Vfmadd213ps | M::Vfmadd132ps | M::Vfmadd231pd | M::Vfmadd213pd | M::Vfmadd132pd | M::Vfmsub231ps | M::Vfmsub213ps | M::Vfmsub132ps | M::Vfnmadd231ps | M::Vfnmadd213ps | M::Vfnmadd132ps | M::Vfnmsub231ps | M::Vfnmsub213ps => self.fma_packed(i),
+            m if is_fma(m) && matches!(&format!("{m:?}")[..], n if n.ends_with("ss") || n.ends_with("sd")) => self.fma_scalar(i),
+            m if is_fma(m) => self.fma_packed(i),
             // Conversions.
             M::Vcvtdq2ps => self.unop(i, |a, d, x| a.scvtf_v(true, false, d, x)),
             M::Vcvttps2dq => self.vcvt_ps2dq(i, true),
@@ -382,7 +394,7 @@ impl Lifter<'_> {
                 }
                 Ok(())
             }
-            M::Prefetchnta | M::Prefetcht0 | M::Prefetcht1 | M::Prefetcht2 | M::Prefetchw => Ok(()),
+            M::Prefetchnta | M::Prefetcht0 | M::Prefetcht1 | M::Prefetcht2 | M::Prefetchw | M::Prefetch => Ok(()),
             M::Vshufpd => self.vshufpd(i),
             M::Vpermilpd => self.vpermilpd(i),
             M::Vpmuludq => self.vpmuludq(i),
@@ -477,7 +489,7 @@ impl Lifter<'_> {
 
     /// vmovd/vmovq between general registers or memory and xmm.
     fn vmovdq(&mut self, i: &Instruction) -> R<()> {
-        let x64 = i.mnemonic() == Mnemonic::Vmovq || i.mnemonic() == Mnemonic::Movq;
+        let x64 = i.mnemonic() == Mnemonic::Vmovq;
         let bytes = if x64 { 8 } else { 4 };
         match (i.op_kind(0), i.op_kind(1)) {
             (OpKind::Register, OpKind::Register) => {
@@ -1729,7 +1741,7 @@ impl Lifter<'_> {
                 let skip = self.a.label();
                 self.a.umov(size, T0, m, k);
                 self.a.tbz(T0, (8 << size) - 1, skip);
-                self.a.add_imm(true, T1, T5, ((16 * h + (k << size))));
+                self.a.add_imm(true, T1, T5, 16 * h + (k << size));
                 if store {
                     self.a.st1_lane(size, V2, k, T1);
                 } else {
@@ -1813,6 +1825,72 @@ impl Lifter<'_> {
         }
         Ok(())
     }
+}
+
+/// vfmadd/vfmsub/vfnmadd/vfnmsub in their 132, 213 and 231 orders (not the alternating
+/// vfmaddsub/vfmsubadd).
+fn is_fma(m: Mnemonic) -> bool {
+    let n = format!("{m:?}");
+    ["Vfmadd", "Vfmsub", "Vfnmadd", "Vfnmsub"].iter().any(|p| n.starts_with(p)) && !n.starts_with("Vfmaddsub") && !n.starts_with("Vfmsubadd")
+}
+
+/// A legacy SSE instruction as its VEX form, operands rearranged: the two-source forms
+/// (`addsd x0, x1`) gain the destination as their first source (`vaddsd x0, x0, x1`).
+fn vex_form(i: &Instruction) -> Option<Instruction> {
+    static VEX: OnceLock<HashMap<String, Code>> = OnceLock::new();
+    let vex = VEX.get_or_init(|| Code::values().filter_map(|c| format!("{c:?}").strip_prefix("VEX_").map(|n| (n.to_string(), c))).collect());
+    let name = format!("{:?}", i.code());
+    if !(name.contains("xmm") || matches!(i.mnemonic(), Mnemonic::Stmxcsr | Mnemonic::Ldmxcsr)) {
+        return None;
+    }
+    // (Forms with implicit operands, as blendvps' xmm0, have no direct VEX counterpart.)
+    if matches!(i.mnemonic(), Mnemonic::Blendvps | Mnemonic::Blendvpd | Mnemonic::Pblendvb) {
+        return None;
+    }
+    // movss/movsd: register to register merges (the VEX three-operand form), memory loads and
+    // stores have the same operands.
+    if matches!(i.mnemonic(), Mnemonic::Movss | Mnemonic::Movsd) {
+        let s = i.mnemonic() == Mnemonic::Movss;
+        let mut v = *i;
+        if i.op_kind(0) == OpKind::Register && i.op_kind(1) == OpKind::Register {
+            v.set_code(if s { Code::VEX_Vmovss_xmm_xmm_xmm } else { Code::VEX_Vmovsd_xmm_xmm_xmm });
+            v.set_op_kind(2, OpKind::Register);
+            v.set_op_register(2, i.op_register(1));
+            v.set_op_kind(1, OpKind::Register);
+            v.set_op_register(1, i.op_register(0));
+        } else if i.op_kind(0) == OpKind::Register {
+            v.set_code(if s { Code::VEX_Vmovss_xmm_m32 } else { Code::VEX_Vmovsd_xmm_m64 });
+        } else {
+            v.set_code(if s { Code::VEX_Vmovss_m32_xmm } else { Code::VEX_Vmovsd_m64_xmm });
+        }
+        return Some(v);
+    }
+    let mut parts: Vec<&str> = name.split('_').collect();
+    let mn = format!("V{}", parts[0].to_lowercase());
+    parts[0] = &mn;
+    let same = parts.join("_");
+    let mut ins = parts.clone();
+    ins.insert(2, parts[1]);
+    let inserted = ins.join("_");
+    let (code, insert) = if let Some(&c) = vex.get(&inserted) {
+        (c, true)
+    } else {
+        (*vex.get(&same)?, false)
+    };
+    let mut v = *i;
+    v.set_code(code);
+    if insert {
+        let n = i.op_count();
+        for k in (1..n).rev() {
+            v.set_op_kind(k + 1, i.op_kind(k));
+            if i.op_kind(k) == OpKind::Register {
+                v.set_op_register(k + 1, i.op_register(k));
+            }
+        }
+        v.set_op_kind(1, OpKind::Register);
+        v.set_op_register(1, i.op_register(0));
+    }
+    Some(v)
 }
 
 fn fits_v(bytes: u32, off: i64) -> bool {

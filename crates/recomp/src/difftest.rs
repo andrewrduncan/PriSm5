@@ -160,13 +160,38 @@ fn arrange(i: &Instruction, rng: &mut Rng) -> Option<(Instruction, Cpu, Vec<u8>)
             }
         }
     }
+    // String instructions: rsi and rdi in the window (room for 16 elements either way), a
+    // short count, DF either way; for the compares, the two strings often alike.
+    if crate::lift::Lifter::is_string(i) {
+        let bytes = i.memory_size().size().max(1) as u64;
+        cpu.gpr[6] = TEST_MEM + 0x480 + rng.below(0x100) / bytes * bytes;
+        cpu.gpr[7] = TEST_MEM + 0x880 + rng.below(0x100) / bytes * bytes;
+        cpu.gpr[1] = rng.below(16);
+        if rng.below(4) == 0 {
+            cpu.rflags |= flag::DF;
+        }
+        if rng.below(2) == 0 {
+            let (s, d) = ((cpu.gpr[6] - TEST_MEM) as usize, (cpu.gpr[7] - TEST_MEM) as usize);
+            let n = rng.below(16 * bytes) as usize;
+            let (lo_s, lo_d) = if cpu.rflags & flag::DF != 0 { (s - n.min(s - 0x380), d - n.min(d - 0x780)) } else { (s, d) };
+            let tmp = mem[lo_s..lo_s + n].to_vec();
+            mem[lo_d..lo_d + n].copy_from_slice(&tmp);
+            // scas: rax's value at the start, repeated.
+            let v = cpu.gpr[0].to_le_bytes();
+            for k in 0..n.min(0x40) {
+                if matches!(i.mnemonic(), Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq) {
+                    mem[lo_d + k] = v[k % bytes as usize];
+                }
+            }
+        }
+    }
     // MXCSR: exceptions masked; the rounding mode, FTZ and DAZ varied (a quarter of the
     // states not the default), so the FPCR mapping is tested too.
     if rng.below(4) == 0 {
         cpu.mxcsr = 0x1f80 | (rng.below(4) as u32) << 13 | (rng.below(2) as u32) << 15 | (rng.below(2) as u32) << 6;
     }
     // ldmxcsr of reserved bits faults: a valid value.
-    if i.mnemonic() == Mnemonic::Vldmxcsr {
+    if matches!(i.mnemonic(), Mnemonic::Vldmxcsr | Mnemonic::Ldmxcsr) {
         let v = 0x1f80 | (rng.below(4) as u32) << 13 | (rng.below(2) as u32) << 15 | (rng.below(2) as u32) << 6;
         let t = (target.unwrap() - TEST_MEM) as usize;
         mem[t..t + 4].copy_from_slice(&v.to_le_bytes());

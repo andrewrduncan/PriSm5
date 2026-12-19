@@ -15,6 +15,23 @@ fn read_module(src: &Path, member: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+/// The game's modules: `eboot.bin` and the libraries in `sce_module`.
+fn game_modules(src: &Path) -> Result<Vec<String>, String> {
+    let mut out = vec!["eboot.bin".to_string()];
+    let libs: Vec<String> = if src.is_file() && dsconfig::zar::is_archive_path(src) {
+        let a = dsconfig::zar::Archive::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
+        match a.lookup("sce_module") {
+            Some(n) => a.files_under(n).into_iter().map(|f| if f.starts_with("sce_module/") { f } else { format!("sce_module/{f}") }).collect(),
+            None => vec![],
+        }
+    } else {
+        std::fs::read_dir(src.join("sce_module")).map(|d| d.flatten().map(|e| format!("sce_module/{}", e.file_name().to_string_lossy())).collect()).unwrap_or_default()
+    };
+    out.extend(libs.into_iter().filter(|f| f.ends_with(".prx") || f.ends_with(".sprx")));
+    out.sort();
+    Ok(out)
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let r = match a.first().map(String::as_str) {
@@ -50,8 +67,14 @@ fn difftest(a: &[String]) -> Result<(), String> {
         let exe = std::env::current_exe().unwrap();
         exe.parent().unwrap().parent().unwrap().join("x86_64-apple-darwin/release/recomp-oracle")
     });
-    let img = recomp::image::Image::from_file(read_module(src, &member)?)?;
-    let insns = img.instructions()?;
+    let members = if member == "all" { game_modules(src)? } else { member.split(',').map(String::from).collect() };
+    let mut insns = Vec::new();
+    for m in &members {
+        let img = recomp::image::Image::from_file(read_module(src, m)?).map_err(|e| format!("{m}: {e}"))?;
+        let n = img.instructions().map_err(|e| format!("{m}: {e}"))?;
+        eprintln!("{m}: {} instructions", n.len());
+        insns.extend(n);
+    }
     let mut o = recomp::difftest::Oracle::spawn(&oracle).map_err(|e| format!("{}: {e}", oracle.display()))?;
     let t = std::time::Instant::now();
     let tally = recomp::difftest::run_tests(&mut o, &insns, per, states, opt("--only").as_deref(), seed);
