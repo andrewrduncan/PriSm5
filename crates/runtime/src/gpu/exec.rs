@@ -1374,6 +1374,24 @@ fn stored_range(plan: &rdna::analysis::Plan, i: usize, res: &Resolved, base: u64
     }
 }
 
+/// Whether a program that writes `stored` of a buffer bound as `whole` (`stored_range`) also reads
+/// it past that: what it reads there then counts as read too, for the barriers (`dispatch_hazard`,
+/// `cpw_hazard`). One that fills in the count of a record whose sizes an earlier one wrote had no
+/// barrier after it.
+fn read_beside(read: bool, whole: (u64, u64), stored: (u64, u64)) -> bool {
+    read && stored != whole
+}
+
+#[cfg(test)]
+#[test]
+fn what_a_program_reads_beside_its_stores_counts() {
+    let record = (0x1000, 256);
+    assert!(read_beside(true, record, (0x10a0, 12)));
+    // Only written, or written whole: its writes say all.
+    assert!(!read_beside(false, record, (0x10a0, 12)));
+    assert!(!read_beside(true, record, record));
+}
+
 /// Where the mapped run at `base` ends when it ends before `end`, so that no import can cover
 /// [base, end) (Some(None): nothing is mapped at `base`); None: it is mapped whole. A title binds
 /// the 4 GiB around its heap at hundreds of commands a frame, which was asked and refused anew at
@@ -21797,6 +21815,10 @@ impl Exec {
                 self.dispatched = false;
             }
         }
+        if matches!(what, CpData::Gds(_)) {
+            // (It read the share: a dispatch that writes it comes after.)
+            self.since_gds = true;
+        }
         self.note_write(a, bytes);
         if self.held && self.cp_written.len() < 4096 {
             self.cp_written.push((a, bytes));
@@ -23755,7 +23777,11 @@ impl Exec {
                             bound_size = size;
                             if found.tr.plan.resources[i].written {
                                 trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
+                                let whole = (base, size);
                                 let (base, size) = stored_range(&found.tr.plan, i, res_i, base, size);
+                                if read_beside(found.tr.plan.resources[i].read, whole, (base, size)) {
+                                    bound.reads.push((whole.0, self.open_written(p, &found.tr.plan, i, res_i, whole.1)));
+                                }
                                 let size = self.open_written(p, &found.tr.plan, i, res_i, size);
                                 bound.writes.push((base, size));
                                 if write_journal_on() {
@@ -23816,8 +23842,12 @@ impl Exec {
                                     }
                                     if found.tr.plan.resources[i].written {
                                         trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
+                                        let whole = (base, size);
                                         let (base, size) = stored_range(&found.tr.plan, i, res_i, base, size);
-                                let size = self.open_written(p, &found.tr.plan, i, res_i, size);
+                                        if read_beside(found.tr.plan.resources[i].read, whole, (base, size)) {
+                                            bound.reads.push((whole.0, self.open_written(p, &found.tr.plan, i, res_i, whole.1)));
+                                        }
+                                        let size = self.open_written(p, &found.tr.plan, i, res_i, size);
                                         bound.writes.push((base, size));
                                         if write_journal_on() {
                                             journal_write(base, size, &self.name, p.addr, i as u32, "host", false);
