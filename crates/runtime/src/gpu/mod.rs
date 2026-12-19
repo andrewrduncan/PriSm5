@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 229] = [
+    static ALL: [Tunable; 230] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -276,6 +276,7 @@ pub mod tune {
         Tunable { name: "rays", env: "DS_RAYS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_behind", env: "DS_SUBMIT_BEHIND", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_big", env: "DS_ASYNC_BIG", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "evict_by_time", env: "DS_EVICT_BY_TIME", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -558,6 +559,16 @@ pub mod tune {
     const RAYS: usize = 226;
     const SUBMIT_BEHIND: usize = 227;
     const ASYNC_BIG: usize = 228;
+    const EVICT_BY_TIME: usize = 229;
+
+    /// Whether textures past their use age by time below 30 flips a second (`images::evict_age`);
+    /// 0: by flips alone (`EVICT_AGE`). Off until measured: in GTA VI the memory that eviction cannot
+    /// free held use over its mark, so each round dropped every texture past the age (218,226 in 30
+    /// minutes, 2026-12-19), and a shorter age drops more of those still wanted.
+    #[inline]
+    pub fn evict_by_time() -> bool {
+        get(EVICT_BY_TIME) != 0
+    }
 
     /// Compute programs of at least so many thousand SPIR-V words compile in the background at
     /// their first use, their dispatches left out until then (as `async_particles`'s); 0: the
@@ -606,6 +617,7 @@ pub mod tune {
         assert_eq!(ALL[RAYS].name, "rays");
         assert_eq!(ALL[SUBMIT_BEHIND].name, "submit_behind");
         assert_eq!(ALL[ASYNC_BIG].name, "async_big");
+        assert_eq!(ALL[EVICT_BY_TIME].name, "evict_by_time");
     }
 
     #[cfg(test)]
