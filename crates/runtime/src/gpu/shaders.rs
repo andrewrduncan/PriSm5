@@ -5914,13 +5914,24 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
 
 /// The number class of the textures programs were translated for, by (plan key, resource), where it
 /// is not Float.
-static CLASSES: parking_lot::RwLock<Option<HashMap<(u64, usize), NumClass>>> = parking_lot::RwLock::new(None);
+static CLASSES: Mutex<Option<HashMap<(u64, usize), NumClass>>> = Mutex::new(None);
+/// Raised after each entry added to `CLASSES`: threads look in a copy of their own, made again when
+/// it moved (most draws have empty slots, and one lock would be all recording threads').
+static CLASSES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_class(plan_key: u64, r: usize, class: NumClass) {
+    let mut g = CLASSES.lock();
+    if let std::collections::hash_map::Entry::Vacant(v) = g.get_or_insert_with(HashMap::new).entry((plan_key, r)) {
+        v.insert(class);
+        CLASSES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
 
 fn note_classes(plan_key: u64, plan: &Plan, spec: &Spec) {
     for (i, (r, s)) in plan.resources.iter().zip(&spec.resources).enumerate() {
         if let (ResKind::Image, false, ResSpec::Image { class, .. }) = (r.kind, r.written, s) {
-            if *class != NumClass::Float && CLASSES.read().as_ref().is_none_or(|m| !m.contains_key(&(plan_key, i))) {
-                CLASSES.write().get_or_insert_with(HashMap::new).insert((plan_key, i), *class);
+            if *class != NumClass::Float {
+                note_class(plan_key, i, *class);
             }
         }
     }
@@ -5932,7 +5943,20 @@ fn note_classes(plan_key: u64, plan: &Plan, spec: &Spec) {
 /// seems; not seen itself). 84 programs were made again in a first start's load, 225 s of compiling:
 /// 20261219-044903.)
 fn null_class(plan_key: u64, r: usize) -> NumClass {
-    CLASSES.read().as_ref().and_then(|m| m.get(&(plan_key, r)).copied()).unwrap_or(NumClass::Float)
+    thread_local! {
+        static MINE: std::cell::RefCell<(u64, HashMap<(u64, usize), NumClass>)> = std::cell::RefCell::new((0, HashMap::new()));
+    }
+    let now = CLASSES_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if now == 0 {
+        return NumClass::Float;
+    }
+    MINE.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.0 != now {
+            *m = (now, CLASSES.lock().clone().unwrap_or_default());
+        }
+        m.1.get(&(plan_key, r)).copied().unwrap_or(NumClass::Float)
+    })
 }
 
 #[cfg(test)]
@@ -5940,7 +5964,8 @@ fn null_class(plan_key: u64, r: usize) -> NumClass {
 fn a_slot_without_a_texture_keeps_its_class() {
     let key = 0x7e57_c1a5_5e5e_0001;
     assert_eq!(null_class(key, 3), NumClass::Float);
-    CLASSES.write().get_or_insert_with(HashMap::new).insert((key, 3), NumClass::Uint);
+    note_class(key, 3, NumClass::Uint);
+    note_class(key, 3, NumClass::Sint);
     assert_eq!((null_class(key, 3), null_class(key, 4), null_class(key + 1, 3)), (NumClass::Uint, NumClass::Float, NumClass::Float));
 }
 
