@@ -65,6 +65,14 @@ PriSm5 is early. Linux is where the work is focused: the aim is for every game t
 | Windows (x86-64) | Vulkan | Inherited from Regaliant and built by CI; PriSm5's changes are not yet tested on Windows hardware |
 | macOS (Apple silicon) | Metal | Experimental: Demon's Souls plays at low frame rates; other games are blocked (below) |
 
+### Graphics cards
+
+PriSm5 is developed and tested mainly on AMD Radeon cards: an RX 9070 XT (RDNA 4) and a Radeon 8060S (RDNA 3.5), on Linux with Mesa's RADV driver. The figures on this page come from those unless they say otherwise.
+
+**NVIDIA and Intel cards have not been tested with PriSm5's current work.** The projects it builds on did run Demon's Souls on NVIDIA cards, but much has changed since. Other cards should run through Vulkan, but expect bugs and lower speed. Two things cost more there: the PS5's groups of 64 shader lanes are emulated where a card works in groups of 32, and ray tracing is done in shader arithmetic (the patched driver for the card's own ray tests, still in development, is for AMD only).
+
+**We are looking for feedback from NVIDIA users.** Please open a [compatibility report](https://github.com/andrewrduncan/PriSm5/issues/new?template=compatibility_report.yml) or a [bug report](https://github.com/andrewrduncan/PriSm5/issues/new?template=bug_report.yml) with your card, its driver version and the log file. Reports that a game works are just as useful.
+
 ### Linux (Vulkan)
 
 Runs natively on x86-64 Linux with Vulkan graphics and SDL3 windowing, input and audio. No Wine or Proton is involved. It builds from source: see the [Linux guide](docs/linux.md).
