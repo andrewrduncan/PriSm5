@@ -53,10 +53,10 @@ pub(crate) fn paths() -> u32 {
     *PATHS.get_or_init(|| std::env::var("DS_RT_PATHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3))
 }
 
-/// Whether a leaf entry that is not there ends its list (`DS_BVH_LIST_END=1`, programs with
-/// [`Spec::bvh_hw`](super::Spec::bvh_hw) only). GTA VI's leaves are lists of 8 bytes an entry, a
-/// node pointer and a word whose top bit marks the last. A ray sent outside its tree (a damaged
-/// child pointer) onto memory that reads 0 finds no such mark and walks on to the walk's limit of
+/// Whether a leaf entry that is not there ends its list (`DS_BVH_LIST_END=1`). GTA VI's leaves are
+/// lists of 8 bytes an entry, a node pointer and a word whose top bit marks the last. A ray in a
+/// tree that is not mapped, or sent outside its own by a damaged child pointer, onto memory that
+/// reads 0 finds no such mark and walks on to the walk's limit of
 /// 65,535 steps. No entry can be all zeros: the tree's header lies at node 0.
 pub(crate) fn list_end() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
