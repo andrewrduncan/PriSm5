@@ -4241,6 +4241,10 @@ pub fn status_ex(with_stacks: bool) -> String {
     if grown != [0; 2] {
         s.push_str(&format!("    buffers whose length the GPU reads, longer than they are bound: {} bound up to their length (`tune open_grow`), {} of a length past belief left as they were\n", grown[0], grown[1]));
     }
+    let merged = exec::ADDRESS_MERGES.load(Ordering::Relaxed);
+    if merged != 0 {
+        s.push_str(&format!("    shadows merged before a program that reads memory at addresses of its own: {merged} times\n"));
+    }
     let capped = shaders::COUNT_CAPPED.load(Ordering::Relaxed);
     if capped != 0 {
         s.push_str(&format!("    buffers whose count in memory was all ones, bound with 64 MiB (`tune count_cap`): {capped}\n"));
