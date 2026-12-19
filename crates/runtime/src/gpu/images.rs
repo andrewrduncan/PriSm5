@@ -3307,9 +3307,10 @@ fn standin_drop(mut drop: u32, tail_first: u32, tail: u64, level_bytes: impl Fn(
 
 /// Keys whose cached image is a stand-in (`standin`), made whole again by `stream`.
 static STANDING: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::new(None);
-/// [no stand-in possible (kind, reserve full, bind failed), past `STANDINS_A_FLIP`, made, made
-/// whole again, not dropped when due (tried again)].
-static STANDIN_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// [no stand-in possible (reserve full, bind failed), past `STANDINS_A_FLIP`, made, made
+/// whole again, not dropped when due (tried again), not for its kind (3D, cube, depth, one level,
+/// `KEEP_WHOLE`, no sparse binding)].
+static STANDIN_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 thread_local! {
     /// This thread makes a texture's memory (`create_texture`), not a render target's.
@@ -3948,7 +3949,7 @@ fn stream() {
         let mib = |b: u64| b >> 20;
         let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
         crate::info!(
-            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; stand-ins {} ({} MiB now; reserve full {}, none possible {}, past a flip's {}, made whole {}, put off {}); lock {} us",
+            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; stand-ins {} ({} MiB now; reserve full {}, none possible {}, past a flip's {}, made whole {}, put off {}, not for its kind {}); lock {} us",
             mib(raw),
             mib(budget),
             mib(st.held[0]),
@@ -3991,6 +3992,7 @@ fn stream() {
             n(&STANDIN_STATS[1]),
             n(&STANDIN_STATS[3]),
             n(&STANDIN_STATS[4]),
+            n(&STANDIN_STATS[5]),
             rs::HELD_US.swap(0, Relaxed)
         );
     }
@@ -7036,7 +7038,7 @@ impl Images {
         use std::sync::atomic::Ordering::Relaxed;
         static FLIP: Mutex<(u64, u32)> = Mutex::new((0, 0));
         if !hal::sparse_images() || key.ty3d || key.cube || is_depth(key.format) || key.levels < 2 || KEEP_WHOLE.lock().as_ref().is_some_and(|s| s.contains(&key)) {
-            STANDIN_STATS[0].fetch_add(1, Relaxed);
+            STANDIN_STATS[5].fetch_add(1, Relaxed);
             return None;
         }
         {
