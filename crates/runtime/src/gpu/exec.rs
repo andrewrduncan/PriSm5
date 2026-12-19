@@ -12055,6 +12055,7 @@ pub struct HeldChunk {
     pub keys: HashSet<super::images::ImageKey>,
     pub clears: HashMap<super::images::ImageKey, super::images::PendingClear>,
     pub over: HashSet<super::images::ImageKey>,
+    pub fills: Vec<super::images::HeldFill>,
     /// Front end 2: the ranges its checks placed, the pages its batches upload, the oldest
     /// epoch its checks wanted (`Exec::past_current_for`).
     pub ranges: Vec<(u64, u64)>,
@@ -15110,6 +15111,8 @@ pub struct Exec {
     /// value when known) and GPU-owned images overwritten by its work.
     held_clears: HashMap<super::images::ImageKey, super::images::PendingClear>,
     held_over: HashSet<super::images::ImageKey>,
+    /// Its fills of blocks no image was known to have as metadata.
+    held_fills: Vec<super::images::HeldFill>,
     /// `clear_on_gpu`'s buffers with their sizes.
     clear_bufs: Vec<(hal::Buffer, u64)>,
     /// `reload_on_gpu`'s buffers with their sizes: the tiled bytes', the rows', the gate's.
@@ -15124,6 +15127,8 @@ pub struct Exec {
     /// fast clears or overwrites of (a use stops the chunk); its closed batches before the chunk.
     held_run_writes: Option<std::sync::Arc<super::ranges::Ranges>>,
     held_run_keys: Option<std::sync::Arc<HashMap<super::images::ImageKey, u8>>>,
+    /// And the blocks that work filled (`held_fills`).
+    held_run_fills: Option<std::sync::Arc<[u64]>>,
     /// The metadata the held run's fast-cleared images were bound with, and the images, found
     /// at the chunk's first use (`claim_meta`: once a chunk, not a draw).
     held_run_metas: Option<Vec<(u64, super::images::ImageKey)>>,
@@ -16968,12 +16973,14 @@ impl Exec {
                 repair: false,
                 held_clears: HashMap::new(),
                 held_over: HashSet::new(),
+                held_fills: Vec::new(),
                 clear_bufs: Vec::new(),
                 reload_bufs: Default::default(),
                 held_keys: HashSet::new(),
                 held_extra: super::ranges::Ranges::new(),
                 held_run_writes: None,
                 held_run_keys: None,
+                held_run_fills: None,
                 held_run_metas: None,
                 held_claimed: HashMap::new(),
                 held_base: 0,
@@ -20682,6 +20689,12 @@ impl Exec {
     /// that metadata (the cache's, or its held run's) is not its to take: it stops, as for the
     /// current frame's other clears, and the draw is recorded again by the executor after it.
     pub(crate) fn claim_meta(&mut self, key: super::images::ImageKey, meta: u64, clear: [u32; 2]) {
+        // (A target whose clear this stretch or the held work before it recorded, `held_fills`:
+        // known to no one until the commit.)
+        if meta != 0 && self.held_filled(meta) {
+            self.stop("fast clear (its own, of an image not known)");
+            return;
+        }
         if meta == 0 || !super::images::meta_claim_enabled(key.format) {
             return;
         }
@@ -21717,12 +21730,17 @@ impl Exec {
             let parallel = self.held || self.deferred;
             for (_, t) in textures {
                 if parallel {
-                    if super::images::is_filled(t) && super::images::with(|im| im.clear_waits(t)) {
+                    if t.metadata().is_some_and(|m| self.held_filled(m)) || super::images::is_filled(t) && super::images::with(|im| im.clear_waits(t)) {
                         self.stop("image cleared by its metadata alone");
                         return false;
                     }
-                } else if super::images::take_filled(t) {
-                    super::images::with(|im| im.claim_cleared(t));
+                } else if super::images::is_filled(t) {
+                    // (The mark goes once the claim is made, under the same lock: a worker that
+                    // looks sees one or the other.)
+                    super::images::with(|im| {
+                        im.claim_cleared(t);
+                        super::images::take_filled(t);
+                    });
                 }
             }
         }
@@ -23891,6 +23909,10 @@ impl Exec {
             let (c, o) = (std::mem::take(&mut self.held_clears), std::mem::take(&mut self.held_over));
             super::images::with(|im| im.apply_held(&c, &o));
         }
+        if !self.held_fills.is_empty() {
+            let f = std::mem::take(&mut self.held_fills);
+            super::images::with(|im| im.apply_held_fills(&f, &self.held_keys));
+        }
         // The open batch's label writes can be asked for now (`gpu_cp_write`).
         if self.recording && !self.pending_promises.is_empty() {
             let mut g = UNSUBMITTED_LABELS.lock();
@@ -23933,6 +23955,7 @@ impl Exec {
         self.stop_why = "";
         self.held_clears.clear();
         self.held_over.clear();
+        self.held_fills.clear();
         self.held_promises.clear();
         self.held_reads.clear();
         self.held_kinds.clear();
@@ -23952,6 +23975,7 @@ impl Exec {
         self.cp_written.clear();
         self.held_clears.clear();
         self.held_over.clear();
+        self.held_fills.clear();
         self.held_keys.clear();
         self.held_extra.clear();
         self.past_stale.clear();
@@ -23963,7 +23987,7 @@ impl Exec {
     /// command processor's held executor past a label wait does (its image notes its own, its
     /// CPU reads, placed ranges and uploaded pages kept for the stretch's checks), and stops on
     /// a CPU read of `writes` or a use of an image in `keys` (the held work before the run).
-    pub fn held_chunk_begin(&mut self, writes: std::sync::Arc<super::ranges::Ranges>, keys: std::sync::Arc<HashMap<super::images::ImageKey, u8>>) {
+    pub fn held_chunk_begin(&mut self, writes: std::sync::Arc<super::ranges::Ranges>, keys: std::sync::Arc<HashMap<super::images::ImageKey, u8>>, fills: std::sync::Arc<[u64]>) {
         self.held = true;
         self.past_grow = true;
         self.held_reset();
@@ -23973,6 +23997,7 @@ impl Exec {
         self.held_base = self.closed.len();
         self.held_run_writes = Some(writes);
         self.held_run_keys = Some(keys);
+        self.held_run_fills = Some(fills);
         self.held_run_metas = None;
         self.held_claimed.clear();
     }
@@ -23992,6 +24017,7 @@ impl Exec {
             keys: std::mem::take(&mut self.held_keys),
             clears: std::mem::take(&mut self.held_clears),
             over: std::mem::take(&mut self.held_over),
+            fills: std::mem::take(&mut self.held_fills),
             ranges: std::mem::take(&mut self.past_ranges),
             up: std::mem::take(&mut self.past_up),
             want_min: std::mem::replace(&mut self.past_want_min, u32::MAX),
@@ -24000,6 +24026,7 @@ impl Exec {
         self.past_grow = false;
         self.held_run_writes = None;
         self.held_run_keys = None;
+        self.held_run_fills = None;
         self.held_run_metas = None;
         self.held_claimed.clear();
         self.held_promises.clear();
@@ -24022,6 +24049,9 @@ impl Exec {
             super::images::merge_pending(&mut self.held_clears, *k, e);
         }
         self.held_over.extend(h.over.iter().copied());
+        for &f in &h.fills {
+            super::images::HeldFill::add(&mut self.held_fills, f);
+        }
         if self.past_grow {
             self.past_ranges.extend_from_slice(&h.ranges);
             self.past_up.extend(h.up.iter().copied());
@@ -24044,6 +24074,17 @@ impl Exec {
     /// held_keys`).
     pub fn held_note_keys(&self) -> HashMap<super::images::ImageKey, u8> {
         self.held_clears.keys().map(|k| (*k, 0)).chain(self.held_over.iter().map(|k| (*k, 1))).collect()
+    }
+
+    /// The blocks it filled that no image was known to have as metadata (`par::Run::held_fills`).
+    pub fn held_fill_blocks(&self) -> std::sync::Arc<[u64]> {
+        self.held_fills.iter().map(|f| f.base).collect()
+    }
+
+    /// Whether the block at `meta` was filled in this held stretch or in the held work before its
+    /// run, with no image known to have it as metadata: an image's use with it waits for the commit.
+    fn held_filled(&self, meta: u64) -> bool {
+        self.held && (self.held_fills.iter().any(|f| f.base == meta) || self.held_run_fills.as_ref().is_some_and(|f| f.contains(&meta)))
     }
 
     /// The pages this held executor's stretch uploads (its own batches' and the held runs'
@@ -24099,7 +24140,13 @@ impl Exec {
     /// A held executor's own notes of writes `writes` (`sized`:
     /// the bounded ones) and of a fill (`Images::notes_for`).
     fn held_note(&mut self, writes: &[(u64, u64)], sized: &[(u64, u64)], fill: Option<((u64, u64), u32)>) {
-        let (clears, over) = super::images::with(|im| im.notes_for(writes, sized, fill));
+        let (clears, over, loose) = super::images::with(|im| {
+            let (c, o) = im.notes_for(writes, sized, fill);
+            (c, o, fill.filter(|&((base, len), _)| im.fill_is_loose(base, len)))
+        });
+        if let Some(((base, len), word)) = loose {
+            super::images::HeldFill::add(&mut self.held_fills, super::images::HeldFill { base, len, word, doubted: false });
+        }
         for (k, meta, v, layers) in clears {
             super::images::merge_clear(&mut self.held_clears, k, meta, v, layers);
         }
@@ -24111,10 +24158,14 @@ impl Exec {
     fn held_fill(&mut self, base: u64, len: u64, v: u32) -> Vec<ImageClear> {
         let zero = v == 0 && super::tune::zero_fill_clears();
         let r = [(base, len)];
-        let (clears, over, zeroed, planes) = super::images::with(|im| {
+        super::images::HeldFill::doubt(&mut self.held_fills, &r);
+        let (clears, over, zeroed, planes, loose) = super::images::with(|im| {
             let (c, o) = im.notes_for(&r, if zero { &[] } else { &r }, Some(((base, len), v)));
-            (c, o, if zero { im.zero_fill_targets(base, len) } else { Vec::new() }, im.plane_fills(base, len, v))
+            (c, o, if zero { im.zero_fill_targets(base, len) } else { Vec::new() }, im.plane_fills(base, len, v), im.fill_is_loose(base, len))
         });
+        if loose {
+            super::images::HeldFill::add(&mut self.held_fills, super::images::HeldFill { base, len, word: v, doubted: false });
+        }
         for (k, meta, v, layers) in clears {
             super::images::merge_clear(&mut self.held_clears, k, meta, v, layers);
         }
@@ -27081,7 +27132,8 @@ impl Exec {
         // them for itself (the image cache must not see writes that work
         // not yet recorded comes before).
         if self.held {
-            if super::images::may_note(&writes_here) {
+            super::images::HeldFill::doubt(&mut self.held_fills, &writes_here);
+            if fill.is_some() || super::images::may_note(&writes_here) {
                 self.held_note(&writes_here, &sized_here, fill);
             }
         } else if !repeat && (fill.is_some() || super::images::may_note(&writes_here)) {

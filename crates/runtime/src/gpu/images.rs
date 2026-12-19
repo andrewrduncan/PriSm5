@@ -270,6 +270,45 @@ struct LooseFill {
     doubted: bool,
 }
 
+/// A fill a held executor recorded of a block no image was known to have as metadata: its own
+/// until it commits (`Images::apply_held_fills`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldFill {
+    pub base: u64,
+    pub len: u64,
+    pub word: u32,
+    /// As `LooseFill::doubted`.
+    pub doubted: bool,
+}
+
+impl HeldFill {
+    /// Adds `f` to `fills`, in the place of an earlier one of the same block.
+    pub fn add(fills: &mut Vec<HeldFill>, f: HeldFill) {
+        fills.retain(|x| x.base != f.base);
+        fills.push(f);
+    }
+
+    /// The fills `writes` came after and may have changed.
+    pub fn doubt(fills: &mut [HeldFill], writes: &[(u64, u64)]) {
+        for f in fills {
+            f.doubted |= writes.iter().any(|&(b, n)| f.base >= b && f.base < b.saturating_add(n));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_held_stretch_keeps_its_last_fill_of_each_block() {
+    let f = |base, word| HeldFill { base, len: 0x1000, word, doubted: false };
+    let mut v = Vec::new();
+    HeldFill::add(&mut v, f(0x10000, 0));
+    HeldFill::add(&mut v, f(0x20000, 0));
+    HeldFill::doubt(&mut v, &[(0x8000, 0x8001)]);
+    assert_eq!(v.iter().map(|x| x.doubted).collect::<Vec<_>>(), [true, false], "only the block written over");
+    HeldFill::add(&mut v, f(0x10000, 0x8080_8080));
+    assert_eq!(v, [f(0x20000, 0), f(0x10000, 0x8080_8080)], "filled again: its word, no doubt");
+}
+
 impl LooseFill {
     /// Whether the fill may be of the frame recorded at `now`: `FRAMES` moves when a frame is
     /// shown, so also between a fill and the bind it is for.
@@ -9720,11 +9759,32 @@ impl Images {
         }
     }
 
+    /// Whether a fill of [base, base+len) may be of metadata no image is known to have.
+    /// (Metadata blocks and depth or stencil planes: page-aligned, a few KiB to tens of MiB.)
+    pub fn fill_is_loose(&self, base: u64, len: u64) -> bool {
+        base & 0xFFF == 0 && (0x1000..=128 << 20).contains(&len) && !self.meta_of.contains_key(&base)
+    }
+
+    /// Notes the fills a held executor kept (`HeldFill`) once its batches go to the GPU, with
+    /// `apply_held`: until 2026-12-19 they were noted by no one, and the clear was lost. `used`:
+    /// the images its commands used. One of them bound with the metadata since was drawn into
+    /// after the fill, if it was the metadata's then: no clear is made pending over that.
+    pub fn apply_held_fills(&mut self, fills: &[HeldFill], used: &std::collections::HashSet<ImageKey>) {
+        for f in fills {
+            if self.meta_reach(f.base, f.base.saturating_add(f.len), true).iter().any(|(_, k, _)| used.contains(k)) {
+                continue;
+            }
+            self.note_meta_fill(f.base, f.len, f.word);
+            if f.doubted {
+                self.note_meta_writes(&[(f.base, 4)]);
+            }
+        }
+    }
+
     /// A fill of a block no target known has as metadata, kept for the frame: the target it is
     /// for may be one never bound yet (`unclaimed_fill`).
     fn note_loose_fill(&mut self, base: u64, len: u64, v: u32) {
-        // (Metadata blocks and depth or stencil planes: page-aligned, a few KiB to tens of MiB.)
-        if base & 0xFFF != 0 || !(0x1000..=128 << 20).contains(&len) || self.meta_of.contains_key(&base) {
+        if !self.fill_is_loose(base, len) {
             return;
         }
         let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
