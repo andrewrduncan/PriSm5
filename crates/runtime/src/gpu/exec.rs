@@ -6255,6 +6255,42 @@ fn cpu_wait_hold() -> bool {
     *ON.get_or_init(|| std::env::var("DS_CPU_WAIT_HOLD").ok().as_deref() == Some("1"))
 }
 
+std::thread_local! {
+    /// This thread is the submission thread (`submitter_thread`): only there may a batch's
+    /// submission wait on the CPU (`hold_cpu_wait`); inline submissions hold `BATCHES`.
+    static IS_SUBMITTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// `DS_CPU_WAIT_HOLD=1`: batches held on the CPU for earlier batches' CPU effects, the
+/// microseconds held, and those that went to the driver with the wait open after all (each one
+/// moves RADV's queue to its submit thread for the rest of the run).
+static CPU_HOLDS: AtomicU64 = AtomicU64::new(0);
+static CPU_HOLD_US: AtomicU64 = AtomicU64::new(0);
+static CPU_HOLD_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Waits on the CPU until `cpu_done` reaches `v` before batch `seq` is handed over
+/// (`DS_CPU_WAIT_HOLD=1`, on the submission thread only); false: the wait goes to the driver.
+fn hold_cpu_wait(seq: u64, cpu_done: hal::Timeline, v: u64) -> bool {
+    if !cpu_wait_hold() {
+        return false;
+    }
+    if !IS_SUBMITTER.with(|f| f.get()) {
+        CPU_HOLD_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    // The batches before this one went to the driver already (in order): published now, or
+    // their release (and with it `cpu_done`) waits for this group to end.
+    note_submitted(seq - 1);
+    let t = std::time::Instant::now();
+    let ok = hal::wait_timeline(cpu_done, v, 2_000_000_000).unwrap_or(false);
+    CPU_HOLD_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if ok {
+        CPU_HOLDS.fetch_add(1, Ordering::Relaxed);
+    } else if CPU_HOLD_FALLBACKS.fetch_add(1, Ordering::Relaxed) == 0 {
+        crate::warn!("gpu: DS_CPU_WAIT_HOLD: batch #{seq} still waits for the CPU effects of #{v} after 2 s: handed to the driver with the wait (its queue goes to the submit thread)");
+    }
+    ok
+}
+
 /// Counts a batch's copy-queue use (`XCOPY`).
 fn note_copy_waits(own: bool, wait: u64) {
     if own {
@@ -6305,7 +6341,7 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
     // handed a wait whose signal is not submitted yet: RADV's timelines are assisted, and the first
     // such wait moves the queue to its submit thread for good, behind which every later submission
     // queues. A wait past 2 s goes to the driver as before.)
-    if cpu_wait > 0 && !(cpu_wait_hold() && hal::wait_timeline(tl.cpu_done, cpu_wait, 2_000_000_000).unwrap_or(false)) {
+    if cpu_wait > 0 && !hold_cpu_wait(seq, tl.cpu_done, cpu_wait) {
         waits.push((tl.cpu_done, cpu_wait, all));
     }
     if on_c {
@@ -10083,7 +10119,7 @@ pub fn write_logs_line() -> String {
     if !log_stats_on() {
         return String::new();
     }
-    format!("    write logs: in-flight batches' writes {}; deferred CP writes {}; batches waiting on the GPU for an earlier batch's deferred effects {}\n", INFLIGHT.stats_text(), CP_WRITES.stats_text(), CPU_WAITS_GPU.load(Ordering::Relaxed))
+    format!("    write logs: in-flight batches' writes {}; deferred CP writes {}; batches waiting on the GPU for an earlier batch's deferred effects {}; held on the CPU for them (DS_CPU_WAIT_HOLD) {} ({} ms), handed over with the wait open {}\n", INFLIGHT.stats_text(), CP_WRITES.stats_text(), CPU_WAITS_GPU.load(Ordering::Relaxed), CPU_HOLDS.load(Ordering::Relaxed), CPU_HOLD_US.load(Ordering::Relaxed) / 1000, CPU_HOLD_FALLBACKS.load(Ordering::Relaxed))
 }
 
 /// What a CP write the GPU performs stores (`Exec::gpu_cp_store`).
@@ -11136,6 +11172,7 @@ fn note_submitted(seq: u64) {
 
 fn submitter_thread() {
     crate::log::set_thread_name("gpu-submit");
+    IS_SUBMITTER.with(|f| f.set(true));
     super::profile_this_thread("submit");
     loop {
         super::prio::apply();
