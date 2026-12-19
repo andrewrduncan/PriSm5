@@ -112,15 +112,15 @@ impl App {
     }
 
     /// The folders of each game's own saves (os.txt's, also after "Stop using per-game folders").
-    fn per_game_saves(&self) -> impl Iterator<Item = &PathBuf> {
-        self.cfg.saves.iter().chain(self.cfg.saves_before.iter())
+    pub(crate) fn per_game_saves(&self) -> Vec<PathBuf> {
+        self.cfg.saves.iter().chain(self.cfg.saves_before.iter()).cloned().collect()
     }
 
-    /// The games folder, the games installed as apps and the per-game saves folder: never moved
-    /// into or removed, wherever they are.
+    /// The games folder, the games installed as apps and the saves the player chose a place for:
+    /// never moved into or removed, wherever they are.
     fn game_folders(&self) -> Vec<PathBuf> {
         let installed = setup_core::install::installed(&self.places).into_iter().map(|i| i.target);
-        self.cfg.games_dir().into_iter().chain(self.cfg.games.as_ref()).chain(self.per_game_saves()).cloned().chain(installed).collect()
+        self.cfg.games_dir().into_iter().chain(self.cfg.games.as_ref()).cloned().chain(uninstall::chosen_save_folders(&self.paths, &self.per_game_saves())).chain(installed).collect()
     }
 
     /// At the start (Windows' installed layout): a recorded cache folder that is not there is
@@ -193,7 +193,7 @@ impl App {
             Screen::PrismUninstall => self.uninstall_page(),
             Screen::PrismUninstallSaves => Page {
                 title: "Delete your saves too?".into(),
-                note: Some("The saves PriSm5 keeps for your games, and their backups, are deleted with it. They cannot be brought back. Saves in per-game folders stay.".into()),
+                note: Some("The saves PriSm5 keeps for your games, and their backups, are deleted with it. They cannot be brought back. Saves in a folder you chose yourself stay.".into()),
                 rows: vec![Row::action("back", "Cancel"), Row::action("uninstall-prism5-saves", "Uninstall and delete my saves")],
             },
             Screen::PrismUninstalled => self.uninstalled_page(),
@@ -379,9 +379,14 @@ impl App {
                     self.go(Screen::PrismUninstallSaves);
                     return true;
                 }
+                // (Read before its record goes.)
+                let chosen = self.paths.chosen_saves();
                 match uninstall::uninstall(&self.paths, saves, &self.game_folders()) {
                     Ok(mut o) => {
-                        for d in self.per_game_saves().filter(|d| d.is_dir()) {
+                        if let Some(d) = chosen.filter(|d| d.is_dir()) {
+                            o.kept.push(format!("The saves in the folder you chose, {}, are kept.", d.display()));
+                        }
+                        for d in self.per_game_saves().iter().filter(|d| d.is_dir()) {
                             o.kept.push(format!("The games' own save folders in {} are kept.", d.display()));
                         }
                         self.win.uninstalled = Some(o);
