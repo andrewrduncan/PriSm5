@@ -20759,7 +20759,14 @@ impl Exec {
             if self.deferred {
                 return false;
             }
-            if !args_inline() {
+            // A shadowed writer becomes visible to the mirror when the
+            // batch is submitted. Likewise completion actions and held-back
+            // labels may write only at its end. Keep the old submission in
+            // those cases; inline is for writes already recorded in place.
+            let inline = args_inline() && self.actions.is_empty()
+                && !self.resident.iter().any(|r| r.guest < a + n && a < r.guest + r.range)
+                && !self.late_labels.iter().any(|&(b, _, bytes)| b < a + n && a < b + bytes as u64);
+            if !inline {
                 self.submit_for("draw arguments");
             }
         }
