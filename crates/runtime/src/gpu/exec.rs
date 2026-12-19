@@ -7634,17 +7634,29 @@ fn table_view_dim(dim: rdna::translate::ImageDim, t: &super::desc::Tsharp) -> Op
     }
 }
 
-/// An image table's bindings from this thread's memos, its images added to `images`; None when
-/// one is not there.
-fn table_hits(spec: &rdna::translate::Spec, i: usize, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>) -> Option<Vec<hal::ImageBinding>> {
+/// The views a command's image tables found so far (`table_hits`): GTA 6's long shading
+/// dispatches bind 15-34 tables of one buffer, ~330 entries naming ~120 images.
+type SeenViews = super::fx::Map<(super::desc::Tsharp, Option<hal::ViewDim>), hal::ImageView>;
+
+/// An image table's bindings from this thread's memos, its images added to `images` (once a
+/// command: `seen`); None when one is not there.
+fn table_hits(spec: &rdna::translate::Spec, i: usize, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews) -> Option<Vec<hal::ImageBinding>> {
     let (dim, class) = spec_image(spec, i)?;
     let none = hal::image_binding(super::images::dummy_hit((dim, class))?);
     let mut infos = vec![none; rdna::translate::IMAGE_TABLE_LEN as usize];
     for (info, t) in infos.iter_mut().zip(entries) {
         if let Some(t) = t {
-            let (view, image) = super::images::view_hit(t, table_view_dim(dim, t), frame)?;
+            let want = table_view_dim(dim, t);
+            let view = match seen.get(&(*t, want)) {
+                Some(&v) => v,
+                None => {
+                    let (view, image) = super::images::view_hit(t, want, frame)?;
+                    images.push(image);
+                    seen.insert((*t, want), view);
+                    view
+                }
+            };
             *info = hal::image_binding(view);
-            images.push(image);
         }
     }
     Some(infos)
@@ -25300,6 +25312,10 @@ impl Exec {
         let memo = {
             let mut all = true;
             let tables = super::tune::table_views();
+            // (A command's tables: each T# looked up once, a table listing the same entries as one
+            // before it takes that one's bindings.)
+            let mut seen = SeenViews::default();
+            let mut done_tables: Vec<(usize, usize)> = Vec::new();
             for b in &found.tr.out.bindings {
                 match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
@@ -25335,8 +25351,16 @@ impl Exec {
                     },
                     // Tables of textures too (`tune table_views`): most of GTA VI's materials read
                     // theirs from one, up to 64 views looked up under the cache's lock for each draw.
-                    (BindingKind::ImageArray(i), Some(Resolved::ImageTable(entries))) if tables => match table_hits(&found.tr.spec, i, entries, frame, &mut bound.images) {
-                        Some(infos) => bound.img_arrays.push((b.binding, hal::DescKind::SampledImage, infos)),
+                    (BindingKind::ImageArray(i), Some(Resolved::ImageTable(entries))) if tables => match done_tables
+                        .iter()
+                        .find(|&&(j, _)| spec_image(&found.tr.spec, j) == spec_image(&found.tr.spec, i) && matches!(found.resources.get(j), Some(Resolved::ImageTable(e)) if e == entries))
+                        .map(|&(_, at)| bound.img_arrays[at].2.clone())
+                        .or_else(|| table_hits(&found.tr.spec, i, entries, frame, &mut bound.images, &mut seen))
+                    {
+                        Some(infos) => {
+                            done_tables.push((i, bound.img_arrays.len()));
+                            bound.img_arrays.push((b.binding, hal::DescKind::SampledImage, infos));
+                        }
                         None => {
                             all = false;
                             break;
