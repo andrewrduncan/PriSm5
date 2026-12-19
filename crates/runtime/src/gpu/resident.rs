@@ -1911,6 +1911,8 @@ struct Mirror {
     /// Sparse block size (the alignment of its memory requirements).
     page: u64,
     mem_type: u32,
+    /// The memory types its pages may come from (`alloc_system_block`).
+    type_bits: u32,
     /// Device memory blocks, the pages claimed and the binds waiting
     /// (`back_in`).
     blocks: Mutex<Backing>,
@@ -1962,7 +1964,30 @@ struct Backing {
     /// A block allocated outside this lock (`refill_spare`), which `take_page` takes before
     /// allocating under it.
     spare: Option<PageMem>,
+    /// The blocks of `mems` in system memory (`alloc_system_block`).
+    system: Vec<usize>,
 }
+
+impl Backing {
+    /// Page `off` of block `b`, unbound: free again.
+    fn give_page(&mut self, b: usize, off: u64) {
+        self.block_used[b] -= 1;
+        free_page(&mut self.free, &self.system, b, off);
+    }
+}
+
+/// Puts a page on the free list, whose end is taken first (`take_page`): the pages of blocks in
+/// system memory at its start, so that video memory is used first and those blocks run empty.
+fn free_page(free: &mut Vec<(usize, u64)>, system: &[usize], b: usize, off: u64) {
+    if system.contains(&b) {
+        free.insert(0, (b, off));
+    } else {
+        free.push((b, off));
+    }
+}
+
+/// The mirror's blocks in system memory: [now, made in all] (`alloc_system_block`).
+static SYSTEM_BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The spare block's state (`Backing::spare`): none there, one thread making one, and the
 /// blocks taken from it and made for it (status).
@@ -1998,10 +2023,12 @@ const SPARE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The spare block's status line (`SPARE_STATS`).
 pub fn spare_line() -> String {
     let (taken, made, refused) = (SPARE_STATS[0].load(Ordering::Relaxed), SPARE_STATS[1].load(Ordering::Relaxed), SPARE_STATS[2].load(Ordering::Relaxed));
+    let (sys, sys_all) = (SYSTEM_BLOCKS[0].load(Ordering::Relaxed), SYSTEM_BLOCKS[1].load(Ordering::Relaxed));
+    let system = if sys_all == 0 { String::new() } else { format!("    the mirror's blocks in system memory for want of video memory: {} MiB now, {} MiB made in all\n", (sys * BLOCK) >> 20, (sys_all * BLOCK) >> 20) };
     if made == 0 && refused == 0 {
-        return String::new();
+        return system;
     }
-    format!("    the mirror's spare blocks: {made} made outside the backing's lock, {taken} taken under it with no driver call, {refused} pages gone without while one was still being made\n")
+    system + &format!("    the mirror's spare blocks: {made} made outside the backing's lock, {taken} taken under it with no driver call, {refused} pages gone without while one was still being made\n")
 }
 
 /// Makes the spare block when there is none, outside the backing's lock, one thread at a time
@@ -2104,6 +2131,7 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
     let (b, off) = match open {
         Some((b, off)) if off + m.page <= BLOCK => (b, off),
         _ => {
+            let mut system = false;
             // (The spare block first, made outside this lock: `refill_spare`.)
             let mem = if let Some(mem) = g.spare.take() {
                 SPARE_EMPTY.store(true, Ordering::Release);
@@ -2118,12 +2146,25 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
                 return Err(SPARE_BUSY.into());
             } else {
                 let ta = std::time::Instant::now();
-                let mem = alloc_block_now(m)?;
+                // (Refused: the block in system memory, slower to read, the data right. Without one
+                // the placement is bound as zeros: GTA VI's prologue on a 16 GB card, 2026-12-19,
+                // 210 placements in seconds with 2.4 GiB of the GTT to spare. The maps' bit pages,
+                // which every writing shader marks and which stay bound, only from video memory.)
+                let mem = match alloc_block_now(m) {
+                    Err(e) if !marks => {
+                        system = true;
+                        alloc_system_block(m).ok_or(e)?
+                    }
+                    r => r?,
+                };
                 *alloc_ns += ta.elapsed().as_nanos() as u64;
                 mem
             };
             g.mems.push(mem);
             g.block_used.push(0);
+            if system {
+                g.system.push(g.mems.len() - 1);
+            }
             (g.mems.len() - 1, 0)
         }
     };
@@ -2158,6 +2199,26 @@ fn alloc_block_now(m: &Mirror) -> Result<PageMem, String> {
     super::vk::note_alloc("a mirror block", BLOCK, ta);
     super::vk::track_mem(mem, Some("the mirror"), std::panic::Location::caller(), BLOCK, c.is_local(m.mem_type));
     Ok(mem)
+}
+
+/// A block of the mirror's pages in system memory, video memory having refused one (the fallback
+/// images have, `Ctx::system_alloc`, with its room kept free): None where sparse buffers take
+/// video memory only (NVIDIA) or there is no room. Freed like the others once no page of it is
+/// bound (`unback_cold`).
+#[cfg(gpu_vulkan)]
+fn alloc_system_block(m: &Mirror) -> Option<PageMem> {
+    let (mem, _) = ctx().system_alloc(m.type_bits, BLOCK, true)?;
+    super::vk::SYSTEM_COUNT.fetch_add(1, Ordering::Relaxed);
+    SYSTEM_BLOCKS[0].fetch_add(1, Ordering::Relaxed);
+    if SYSTEM_BLOCKS[1].fetch_add(1, Ordering::Relaxed) == 0 {
+        crate::info!("resident: video memory refused the mirror a block: taken from system memory ({} MiB)", BLOCK >> 20);
+    }
+    Some(mem)
+}
+
+#[cfg(gpu_metal)]
+fn alloc_system_block(_m: &Mirror) -> Option<PageMem> {
+    None
 }
 
 /// A placement heap of BLOCK bytes (its id as the page memory's handle).
@@ -2325,8 +2386,8 @@ fn make_mirror() -> Result<Mirror, String> {
         c.limits.sparse_address_space_size >> 30
     );
     let words = pages.div_ceil(64);
-    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None });
-    Ok(Mirror { buf, page: req.alignment, mem_type, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
+    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
+    Ok(Mirror { buf, page: req.alignment, mem_type, type_bits: req.memory_type_bits, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
 }
 
 /// The mirror as a Metal placement-sparse buffer (pages of `SPARSE_PAGE`), its pages mapped to
@@ -2340,8 +2401,8 @@ fn make_mirror() -> Result<Mirror, String> {
     let va = hal::buffer_address(buf);
     crate::info!("resident: mirror of guest {MIRROR_BASE:#x}..{MIRROR_END:#x} ({} GiB, a placement-sparse buffer, pages of {} KiB; device address {va:#x})", size >> 30, page >> 10);
     let words = pages.div_ceil(64);
-    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None });
-    Ok(Mirror { buf, page, mem_type: 0, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
+    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
+    Ok(Mirror { buf, page, mem_type: 0, type_bits: 0, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
 }
 
 /// Binds device memory to the mirror's pages over guest [base, base+len)
@@ -2543,12 +2604,13 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
             if g.claimed[w] & bit != 0 {
                 continue;
             }
+            // (The written-bit maps' bits of the page first, in the same bind: a page claimed
+            // whose bits then found no memory was bound later without them.)
+            claim_mark_page(g, m, p, &mut alloc_ns)?;
             let (mem, off, blk) = take_page(g, m, &mut alloc_ns, false)?;
             g.pending.push(vk::SparseMemoryBind::default().resource_offset(p * m.page).size(m.page).memory(mem).memory_offset(off));
             g.page_mem.insert(p, (blk, off));
             g.claimed[w] |= bit;
-            // (The written-bit maps' bits of the page, in the same bind.)
-            claim_mark_page(g, m, p, &mut alloc_ns)?;
         }
         Ok(())
     };
@@ -2625,8 +2687,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
             } else {
                 g.claimed[w] &= !bit;
                 if let Some((blk, off)) = g.page_mem.remove(&p) {
-                    g.block_used[blk] -= 1;
-                    g.free.push((blk, off));
+                    g.give_page(blk, off);
                 }
             }
         }
@@ -2956,8 +3017,7 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
                     let p = w as u64 * 64 + i;
                     g.claimed[w] &= !(1 << i);
                     if let Some((blk, off)) = g.page_mem.remove(&p) {
-                        g.block_used[blk] -= 1;
-                        g.free.push((blk, off));
+                        g.give_page(blk, off);
                     }
                     pages += 1;
                 }
@@ -2969,6 +3029,12 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
                 if Some(b) != g.cur && g.block_used[b] == 0 && g.mems[b] != PageMem::default() {
                     g.free.retain(|&(fb, _)| fb != b);
                     free_block_now(g.mems[b]);
+                    if let Some(i) = g.system.iter().position(|&x| x == b) {
+                        g.system.swap_remove(i);
+                        SYSTEM_BLOCKS[0].fetch_sub(1, Ordering::Relaxed);
+                        #[cfg(gpu_vulkan)]
+                        super::vk::SYSTEM_COUNT.fetch_sub(1, Ordering::Relaxed);
+                    }
                     g.mems[b] = PageMem::default();
                     freed += 1;
                 }
@@ -5085,6 +5151,18 @@ pub fn one_off_now(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::platform::os::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+
+    /// Pages of the mirror's blocks in system memory are taken after every free page in video
+    /// memory, whatever the order they were freed in.
+    #[test]
+    fn system_memory_pages_are_taken_last() {
+        let mut free = Vec::new();
+        for (b, off) in [(0, 0), (2, 0), (1, 64), (2, 64), (0, 64)] {
+            free_page(&mut free, &[2], b, off);
+        }
+        let taken: Vec<usize> = std::iter::from_fn(|| free.pop()).map(|(b, _)| b).collect();
+        assert_eq!(taken, [0, 1, 0, 2, 2]);
+    }
 
     /// Exercise real signal recovery in isolated processes: policy initialization and
     /// section tracking must not race the other tests' global residency state.
