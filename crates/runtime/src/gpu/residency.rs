@@ -38,6 +38,17 @@ pub fn keep_flips(keep: u64, short: [u64; 2], long: Option<[u64; 2]>, most: u64)
     };
     k.clamp(KEEP_FLIPS, most)
 }
+/// How long textures merely unused are kept once `churning`, ms; then tried again.
+pub const CHURN_PAUSE_MS: u64 = 60_000;
+/// Times `churning` began a pause (the log).
+pub static CHURN_PAUSES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether dropping textures only uploads them again: kept as long as may be (`keep` at `most`)
+/// and still half or more of the `short` window's drops came back (DeS at 8 GB: 69 % at 10 s).
+pub fn churning(keep: u64, most: u64, short: [u64; 2]) -> bool {
+    keep >= most.max(KEEP_FLIPS) && short[0] >= 8 && short[1] * 2 >= short[0]
+}
+
 /// A texture written over whole since its last use goes before others only after this many seconds
 /// unused: one the title rewrites every frame is as often found written over.
 pub const REWRITTEN_S: u64 = 1;
@@ -232,6 +243,10 @@ mod tests {
         assert_eq!(keep_flips(40, [0, 0], Some([0, 0]), 600), 40, "nothing dropped: held (rs2-on-8g eased back to 6 so)");
         assert_eq!(keep_flips(40, [100, 30], Some([100, 30]), 600), 40, "between");
         assert_eq!(keep_flips(3, [4, 4], None, 600), 3, "too few to tell");
+        assert!(churning(600, 600, [20, 14]), "at most and most back");
+        assert!(!churning(300, 600, [20, 14]), "may still be kept longer");
+        assert!(!churning(600, 600, [20, 4]), "few back");
+        assert!(!churning(600, 600, [4, 4]), "too few to tell");
     }
 
     #[test]
