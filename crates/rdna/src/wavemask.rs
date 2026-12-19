@@ -91,6 +91,9 @@ impl Fx {
 /// included; DPP sources are VGPRs).
 fn valu_srcs(ins: &Inst) -> Vec<u16> {
     match ins.enc {
+        // (Packed instructions with two sources leave the third field as the encoder had it: 0, s0,
+        // in GTA VI's `v_pk_sub_i16`, so a mask in s0 counted as read whole.)
+        Enc::Vop3p if vop3p_two_sources(ins.base_name().unwrap_or("")) => vec![ins.src(0), ins.src(1)],
         Enc::Vop3 | Enc::Vop3p => vec![ins.src(0), ins.src(1), ins.src(2)],
         _ => match ins.ext {
             Ext::Sdwa(d) => {
@@ -102,6 +105,11 @@ fn valu_srcs(ins: &Inst) -> Vec<u16> {
             Ext::None => vec![ins.src(0)],
         },
     }
+}
+
+/// Packed instructions with two sources: all but the multiply-adds and dot products.
+fn vop3p_two_sources(name: &str) -> bool {
+    name.starts_with("v_pk_") && !name.starts_with("v_pk_mad_") && !name.starts_with("v_pk_fma_")
 }
 
 /// Native VOP3 instructions (`tables::VOP3`) with two sources: their third
@@ -693,9 +701,14 @@ pub fn lane_arith_exec(code: &[Inst]) -> bool {
 /// quarter, over the texels of the groups beside them). A literal of a 64-bit operation is
 /// zero-extended: 0xffffffff there is the lower half of the wave.
 pub fn lane_patterns(code: &[Inst], wave64: bool) -> bool {
+    lane_pattern_at(code, wave64).is_some()
+}
+
+/// The first use of such a pattern [`lane_patterns`] finds.
+pub fn lane_pattern_at(code: &[Inst], wave64: bool) -> Option<u32> {
     use crate::uniform::{dep_of, step, Dep};
     if code.is_empty() {
-        return false;
+        return None;
     }
     let is_exec = |r: u16| r == crate::OP_EXEC_LO || r == crate::OP_EXEC_HI;
     // Whether operand `r` may hold a pattern (`pat`: the registers that may).
@@ -757,7 +770,13 @@ pub fn lane_patterns(code: &[Inst], wave64: bool) -> bool {
                 }
             }
         }
+        // (A wave of 32's masks are one register each; `step` marks a pair.)
+        let second = if wave64 { None } else { written_mask(ins).filter(|&d| d < 127).map(|d| d as usize + 1) };
+        let was = second.map(|k| dep[k]);
         step(dep, ins);
+        if let (Some(k), Some(v)) = (second, was) {
+            dep[k] = v;
+        }
         hit
     };
     let cfg = Cfg::new(code);
@@ -770,7 +789,7 @@ pub fn lane_patterns(code: &[Inst], wave64: bool) -> bool {
             let Some((mut dep, mut pat)) = entry[b] else { continue };
             for ins in &code[cfg.starts[b]..cfg.end(b)] {
                 if run(&mut dep, &mut pat, ins) {
-                    return true;
+                    return Some(ins.pc);
                 }
             }
             for &s in cfg.succ[b].iter().filter(|&&s| s != exit) {
@@ -788,8 +807,20 @@ pub fn lane_patterns(code: &[Inst], wave64: bool) -> bool {
             }
         }
         if !changed {
-            return false;
+            return None;
         }
+    }
+}
+
+/// The register a VALU instruction writes a lane mask to: a compare's, a carry's (not EXEC).
+fn written_mask(ins: &Inst) -> Option<u16> {
+    let name = ins.base_name().unwrap_or("");
+    match ins.enc {
+        Enc::Vopc if !name.starts_with("v_cmpx") => Some(ins.sdwa_sdst().unwrap_or(OP_VCC_LO)),
+        Enc::Vop2 if name.contains("_co_") => Some(OP_VCC_LO),
+        Enc::Vop3 if ins.is_vop3b() => Some(ins.vop3_sdst()),
+        Enc::Vop3 if crate::vop3_kind(ins.op) == crate::Vop3Kind::FromVopc && !name.starts_with("v_cmpx") => Some(ins.vdst()),
+        _ => None,
     }
 }
 

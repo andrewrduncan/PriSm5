@@ -91,6 +91,11 @@ fn main() {
                 continue;
             };
             let lds = insts.iter().any(|i| i.enc == rdna::Enc::Ds && !i.ds_gds());
+            let at = |pc: u32| insts.iter().find(|i| i.pc == pc).map_or(String::new(), |i| format!("{:?} {:08x}", i.name(), i.w0));
+            if let Some(pc) = rdna::wavemask::lane_pattern_at(&insts, wide) {
+                println!("    a pattern of lanes at {pc:#x}: {}", at(pc));
+            }
+            println!("    EXEC computed with: {}", rdna::wavemask::lane_arith_exec(&insts));
             let mut pcs: Vec<u32> = rdna::wavemask::mask_value_writes(&insts, wide).into_iter().collect();
             pcs.sort();
             let pcs: Vec<String> = pcs.iter().map(|p| format!("{p:#x}")).collect();
