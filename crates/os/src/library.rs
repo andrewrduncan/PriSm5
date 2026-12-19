@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 /// The icon's candidates in `sce_sys`, first found used.
-const ICONS: [&str; 2] = ["sce_sys/icon0.png", "sce_sys/icon0_00.png"];
+pub const ICONS: [&str; 2] = ["sce_sys/icon0.png", "sce_sys/icon0_00.png"];
 /// The background's candidates in `sce_sys`.
-const BACKGROUNDS: [&str; 3] = ["sce_sys/pic0.png", "sce_sys/pic1.png", "sce_sys/pic2.png"];
+pub const BACKGROUNDS: [&str; 3] = ["sce_sys/pic0.png", "sce_sys/pic1.png", "sce_sys/pic2.png"];
 /// Pictures are halved until neither side is over this (a 4K background shown on a 1080p
 /// screen would only cost memory and upload time).
 const MAX_SIDE: u32 = 1920;

@@ -180,16 +180,21 @@ fn os_free(d: &Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
-/// The program files an install takes from beside the setup app: the game's program, and on
-/// Windows its `upscalers` folder, on Linux its `lib` folder (SDL), when there.
+/// The program files an install takes from beside the app: the game's program, and on Windows
+/// its `upscalers` folder, on Linux its `lib` folder (SDL), when there.
 pub fn runtime_files(paths: &Paths) -> Result<Vec<PathBuf>, String> {
-    let exe = crate::launch::game_program(paths);
+    runtime_files_for(&crate::launch::game_program(paths))
+}
+
+/// The program files an install takes with the game program `exe` (the files beside it, as
+/// `runtime_files`).
+pub fn runtime_files_for(exe: &Path) -> Result<Vec<PathBuf>, String> {
     if !exe.is_file() {
-        return Err(format!("The game's program ({}) is not beside the setup app.", dsconfig::paths::GAME_EXE));
+        return Err(format!("PriSm5's game program was not found at {}.", exe.display()));
     }
-    let mut v = vec![exe];
+    let mut v = vec![exe.to_path_buf()];
     let extra = if cfg!(windows) { Some("upscalers") } else if cfg!(target_os = "macos") { None } else { Some("lib") };
-    if let Some(d) = extra.map(|e| paths.exe_dir.join(e)).filter(|d| d.is_dir()) {
+    if let Some(d) = extra.zip(exe.parent()).map(|(e, dir)| dir.join(e)).filter(|d| d.is_dir()) {
         v.push(d);
     }
     Ok(v)

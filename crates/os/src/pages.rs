@@ -1,0 +1,957 @@
+//! The list screens' contents and what their rows do: a game's options (Play, Install as an app,
+//! Add to Steam, Prepare shaders, Saves, Convert to .zar, what the player owns), the Install,
+//! Shaders and Saves pages; Settings with Display settings and This computer; and the questions
+//! asked before something is undone or deleted. What was the setup app's pages (docs/setup-app.md)
+//! lives here now, made for a controller; the logic stays `setup_core`'s.
+
+use crate::app::{App, Screen};
+use crate::config::saves_in_games;
+use crate::jobs;
+use crate::menu::{Kind, Page, Row};
+use eframe::egui;
+use setup_core::install::{self as inst, Format};
+use setup_core::saves as sv;
+use setup_core::settings::{self as st, FrameCap, Settings};
+use setup_core::shaders as sh;
+use std::path::PathBuf;
+
+/// What a Mac or another computer is called in the pages.
+fn this_computer() -> &'static str {
+    if cfg!(target_os = "macos") { "This Mac" } else { "This computer" }
+}
+
+fn file_manager() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Show in Finder"
+    } else if cfg!(windows) {
+        "Show in Explorer"
+    } else {
+        "Show in Files"
+    }
+}
+
+fn size(s: (u32, u32)) -> String {
+    format!("{} x {}", s.0, s.1)
+}
+
+/// The display's size in pixels as the window system reports it for the window's screen.
+fn screen_size(ctx: &egui::Context) -> Option<(u32, u32)> {
+    ctx.input(|i| {
+        let v = i.viewport();
+        let size = v.monitor_size?;
+        let ppp = v.native_pixels_per_point.unwrap_or(1.0);
+        let (w, h) = ((size.x * ppp).round() as u32, (size.y * ppp).round() as u32);
+        (w > 0 && h > 0).then_some((w, h))
+    })
+}
+
+/// The values of a row of choices and the one in use; a value not among them (written elsewhere)
+/// is added as itself.
+fn options_of(list: &[(u32, String)], value: u32, unknown: impl Fn(u32) -> String) -> (Vec<u32>, Vec<String>, usize) {
+    let mut values: Vec<u32> = list.iter().map(|(v, _)| *v).collect();
+    let mut labels: Vec<String> = list.iter().map(|(_, l)| l.clone()).collect();
+    let at = match values.iter().position(|v| *v == value) {
+        Some(i) => i,
+        None => {
+            values.push(value);
+            labels.push(unknown(value));
+            values.len() - 1
+        }
+    };
+    (values, labels, at)
+}
+
+/// The display settings' monitors and modes (Windows: exclusive fullscreen's resolutions and
+/// rates for the game's monitor; the other systems list none).
+#[derive(Default)]
+pub struct Modes {
+    pub resolutions: Vec<(u32, u32)>,
+    pub rates: Vec<u32>,
+}
+
+impl Modes {
+    pub fn read(s: &Settings) -> Modes {
+        let monitors = dsconfig::display::monitors();
+        let want = &s.display.monitor;
+        let m = monitors.iter().find(|m| !want.is_empty() && m.device.eq_ignore_ascii_case(want)).or_else(|| monitors.iter().find(|m| m.primary)).or(monitors.first());
+        let mut md = Modes::default();
+        if let Some(m) = m {
+            for x in dsconfig::display::modes(&m.device) {
+                if !md.resolutions.contains(&(x.w, x.h)) {
+                    md.resolutions.push((x.w, x.h));
+                }
+                if !md.rates.contains(&x.hz) {
+                    md.rates.push(x.hz);
+                }
+            }
+        }
+        md.resolutions.sort_by(|a, b| b.cmp(a));
+        md.rates.sort_by(|a, b| b.cmp(a));
+        md
+    }
+}
+
+impl App {
+    /// The chosen game's full check: None while it runs.
+    pub(crate) fn check_of_sel(&mut self, ctx: &egui::Context) -> Option<setup_core::game::Checked> {
+        let path = self.games.get(self.sel)?.e.path.clone();
+        let c = ctx.clone();
+        self.checks.get(&path, move || c.request_repaint())
+    }
+
+    /// The chosen game as checked, when it passed.
+    pub(crate) fn game_of_sel(&mut self, ctx: &egui::Context) -> Option<dsconfig::game::Game> {
+        self.check_of_sel(ctx).and_then(|c| c.game.ok())
+    }
+
+    /// The list screen shown now.
+    pub(crate) fn page(&mut self, ctx: &egui::Context) -> Page {
+        match self.screen {
+            Screen::Options => self.options_page(ctx),
+            Screen::Confirm => {
+                let title = self.sel_title();
+                Page { title, note: Some("PriSm5 runs only games you own. Confirm that you own this game and that this copy was made from it. You are asked once per game.".into()), rows: vec![Row::action("confirm-yes", "Yes, I own it. Play"), Row::action("back", "Cancel")] }
+            }
+            Screen::Settings => self.settings_page(),
+            Screen::Display => self.display_page(ctx),
+            Screen::ResetConfirm => Page {
+                title: "Reset settings?".into(),
+                note: Some("Every setting, the display choices and the key bindings go back to their defaults. The current files are kept as .bak files. Saves, games and shaders are not touched.".into()),
+                rows: vec![Row::action("back", "Cancel"), Row::action("reset-yes", "Reset")],
+            },
+            Screen::Computer => self.computer_page(),
+            Screen::Saves => self.saves_page(),
+            Screen::RestoreConfirm => {
+                let b = self.saves_view.as_ref().and_then(|v| v.backups.get(self.restore)).cloned();
+                let note = b.map(|b| format!("The {} save goes back to {}. The save as it is now is kept as a backup first.", sv::label(&b.save), dsconfig::stamp_text(&b.name)));
+                Page { title: "Restore this backup?".into(), note, rows: vec![Row::action("back", "Cancel"), Row::action("restore-yes", "Restore")] }
+            }
+            Screen::Install => self.install_page(ctx),
+            Screen::UninstallConfirm => {
+                let note = self.installed.as_ref().map(|(i, _)| format!("This removes {} and its menu entry. Your saves and settings stay, and so do your own game files.", i.target.display()));
+                let name = self.installed.as_ref().map(|(i, _)| i.name.clone()).unwrap_or_default();
+                Page { title: format!("Uninstall {name}?"), note, rows: vec![Row::action("back", "Cancel"), Row::action("uninstall-yes", "Uninstall")] }
+            }
+            Screen::Shaders => self.shaders_page(ctx),
+            Screen::SteamConfirm => self.steam_confirm_page(),
+            Screen::ConvertAsk | Screen::Converted | Screen::DeleteConfirm => self.convert_page(),
+            Screen::DlssConfirm | Screen::CacheFolder | Screen::CacheConfirm | Screen::CacheMissing | Screen::PrismUninstall | Screen::PrismUninstalled => self.windows_page(),
+            _ => Page::default(),
+        }
+    }
+
+    fn sel_title(&self) -> String {
+        self.games.get(self.sel).map(|g| g.e.title.clone()).unwrap_or_default()
+    }
+
+    // ---- A game's options ----
+
+    fn options_page(&mut self, ctx: &egui::Context) -> Page {
+        let Some(g) = self.games.get(self.sel) else { return Page::default() };
+        let (title, problem, owned, addons, convertible, has_id, path) = (g.e.title.clone(), g.e.problem.clone(), g.owned, g.addons, g.e.convertible(), !g.e.id.is_empty(), g.e.path.clone());
+        let checked = if problem.is_none() { self.check_of_sel(ctx) } else { None };
+        let ok = checked.as_ref().is_some_and(|c| c.ok());
+        let note = match (&problem, &checked) {
+            (Some(p), _) => Some(p.clone()),
+            (None, None) => Some("Checking this copy…".to_string()),
+            (None, Some(c)) => Some(c.text.clone()),
+        };
+        let id = checked.as_ref().and_then(|c| c.id()).map(str::to_string);
+        let installed = id.as_deref().and_then(|id| inst::installed_game(&self.places, id));
+        let mut rows = vec![Row::action("play", "Play").enabled(problem.is_none())];
+        if setup_core::launch::HAS_SAFE_MODE {
+            // (One start in a window with the default settings and no upscaler: when the game
+            // does not start.)
+            rows.push(Row::action("play-safe", "Play in safe mode").enabled(problem.is_none()));
+        }
+        rows.push(Row::action("install", if installed.is_some() { "Installed app" } else { "Install as an app" }).value(if installed.is_some() { "Installed" } else { "" }).enabled(ok));
+        rows.extend(self.steam_option_rows(&path, ok, owned));
+        let prep = match &self.prepare {
+            Some(p) if p.game == path => format!("{:.0}%", p.status().0 * 100.0),
+            _ => String::new(),
+        };
+        rows.push(Row::action("shaders", "Prepare shaders").value(prep).enabled(ok));
+        rows.push(Row::action("saves", "Saves").enabled(has_id));
+        if convertible && problem.is_none() {
+            rows.push(Row::action("convert", "Convert to .zar"));
+        }
+        rows.push(Row::toggle("owned", "I own this game", owned).enabled(has_id));
+        rows.push(Row::toggle("addons", "I own its add-on content (DLC, Deluxe Edition)", addons).enabled(has_id && owned));
+        rows.push(Row::action("back", "Back"));
+        Page { title, note, rows }
+    }
+
+    // ---- Install as an app ----
+
+    fn install_page(&mut self, ctx: &egui::Context) -> Page {
+        let title = format!("Install {}", self.sel_title());
+        let Some(g) = self.game_of_sel(ctx) else {
+            return Page { title, note: Some("Checking this copy…".into()), rows: vec![Row::action("back", "Back")] };
+        };
+        if let Some((i, bytes)) = self.installed.clone().filter(|(i, _)| i.id == g.id) {
+            let how = match i.format {
+                Format::Compact => "compact (.zar archive)",
+                Format::Folder => "a folder copy",
+            };
+            let note = format!("{} is installed in {}: {}, {how}. It starts from its own icon; settings and saves are shared with PriSm5 OS.", i.name, i.target.display(), setup_core::gb(bytes));
+            let mut rows = vec![Row::action("reveal-install", file_manager())];
+            rows.push(Row::action("uninstall", "Uninstall…").enabled(self.install.is_none()));
+            rows.push(Row::action("back", "Back"));
+            return Page { title: format!("{} is installed", i.name), note: Some(note), rows };
+        }
+        let path = self.games.get(self.sel).map(|x| x.e.path.clone()).unwrap_or_default();
+        if self.draft.as_ref().is_none_or(|d| d.game != path) {
+            let fmt = Format::Compact;
+            self.draft = Some(jobs::Draft::new(&path, &self.places, fmt, false));
+        }
+        let c = ctx.clone();
+        let runtime_bytes = self.runtime.as_ref().map_or(0, |r| inst::bytes_of(r));
+        let d = self.draft.as_mut().unwrap();
+        if g.source.is_archive() {
+            d.format = Format::Compact;
+        }
+        let measured = d.measure(&g, move || c.request_repaint());
+        let (parent, format) = (d.parent.clone(), d.format);
+        let mut rows = vec![Row::action("install-where", "Location").value(setup_core::short(&parent, 48))];
+        if parent != self.places.recommended {
+            rows.push(Row::action("install-recommended", "Use the recommended place"));
+        }
+        if g.source.is_archive() {
+            rows.push(Row::info("Format", if g.source.is_pkg() { "Compact (.zar made from the package)" } else { "Compact (.zar, copied as it is)" }));
+        } else {
+            rows.push(Row::choice("install-format", "Format", vec!["Compact (.zar, about two thirds the size)".into(), "Folder copy".into()], (format == Format::Folder) as usize));
+        }
+        rows.extend(self.steam_install_rows());
+        let mut problem = None;
+        if !parent.is_absolute() {
+            problem = Some("Choose a full folder path for the install.".to_string());
+        } else if let Err(e) = &self.runtime {
+            problem = Some(e.clone());
+        }
+        let plan = measured.map(|b| inst::plan(&g, &parent, format, b, runtime_bytes));
+        match &plan {
+            None => rows.push(Row::info("Measuring the game…", "")),
+            Some(p) => {
+                rows.push(Row::info("Installs as", setup_core::short(&p.target, 48)));
+                let about = if p.format == Format::Compact && (!p.source_is_archive || p.source_is_pkg) { "about " } else { "" };
+                rows.push(Row::info("Room needed", format!("{about}{}   ·   free there: {}", setup_core::gb(p.needed), p.free.map_or("unknown".into(), setup_core::gb))));
+                if problem.is_none() {
+                    problem = p.problem();
+                }
+            }
+        }
+        let owned = self.games.get(self.sel).is_some_and(|x| x.owned);
+        if !owned && problem.is_none() {
+            problem = Some("Say in the game's options that you own it first.".into());
+        }
+        rows.push(Row::action("install-go", "Install").enabled(plan.is_some() && problem.is_none() && self.install.is_none()));
+        rows.push(Row::action("back", "Back"));
+        let place = if cfg!(target_os = "macos") {
+            "It shows in Launchpad and Applications; dragging it to the Trash removes it."
+        } else if cfg!(windows) {
+            "It gets a Start menu entry under PriSm5."
+        } else {
+            "It shows in your desktop's app menu."
+        };
+        let mut note = format!("Makes the game an app of this {} with its own icon. Your game files are only read; the install is a copy. {place}", if cfg!(target_os = "macos") { "Mac" } else { "computer" });
+        if let Some(p) = problem {
+            note.push_str(&format!("\n\n{p}"));
+        }
+        Page { title, note: Some(note), rows }
+    }
+
+    /// The installed copy of the chosen game, read again (its size walks the install).
+    pub(crate) fn read_installed(&mut self, ctx: &egui::Context) {
+        self.installed = self.game_of_sel(ctx).and_then(|g| inst::installed_game(&self.places, &g.id)).map(|i| {
+            let s = i.size();
+            (i, s)
+        });
+    }
+
+    pub(crate) fn start_install(&mut self, ctx: &egui::Context) {
+        let Some(g) = self.game_of_sel(ctx) else { return };
+        let Some(d) = &self.draft else { return };
+        let Some(bytes) = d.measured else { return };
+        let Ok(runtime) = self.runtime.clone() else { return };
+        let plan = inst::plan(&g, &d.parent, d.format, bytes, inst::bytes_of(&runtime));
+        if let Some(p) = plan.problem() {
+            self.toast(p);
+            return;
+        }
+        let c = ctx.clone();
+        self.install = Some(jobs::Install::start(inst::game_name(&g), d.game.clone(), plan, runtime, self.places.clone(), d.steam, move || c.request_repaint()));
+        self.screen = Screen::Installing;
+    }
+
+    /// An install's end: said; the Install page shows the installed copy.
+    pub(crate) fn poll_install(&mut self, ctx: &egui::Context) {
+        let Some(r) = self.install.as_ref().and_then(|j| j.take()) else { return };
+        let job = self.install.take().unwrap();
+        match r {
+            Ok(i) => {
+                self.toast(format!("{} is installed in {}.", i.name, i.target.display()));
+                if job.steam {
+                    self.add_to_steam_installed(&i, &job.game);
+                }
+            }
+            Err(e) if e.contains("cancelled") => self.toast("The install was cancelled; nothing of it was kept."),
+            Err(e) => self.toast(format!("The install did not finish: {e}. Nothing of it was kept.")),
+        }
+        self.read_installed(ctx);
+        if self.screen == Screen::Installing {
+            self.screen = Screen::Install;
+            self.row = 0;
+        }
+    }
+
+    // ---- Prepare shaders ----
+
+    fn shaders_page(&mut self, ctx: &egui::Context) -> Page {
+        let title = format!("Prepare shaders: {}", self.sel_title());
+        let Some(g) = self.game_of_sel(ctx) else {
+            return Page { title, note: Some("Checking this copy…".into()), rows: vec![Row::action("back", "Back")] };
+        };
+        let path = self.games.get(self.sel).map(|x| x.e.path.clone()).unwrap_or_default();
+        let mut rows = Vec::new();
+        let running = self.prepare.is_some();
+        match &self.prepare {
+            Some(p) if p.game == path => {
+                let (frac, text) = p.status();
+                rows.push(Row::progress(format!("{} so far", sh::duration_text(p.job.started.elapsed().as_secs_f64())), frac, text));
+                let stopping = p.job.stopping();
+                rows.push(Row::action("prepare-stop", if stopping { "Stopping…" } else { "Stop" }).enabled(!stopping));
+            }
+            Some(p) => {
+                rows.push(Row::info(format!("Preparing shaders for {} now.", p.title), ""));
+                rows.push(Row::action("prepare-stop", "Stop that one").enabled(!p.job.stopping()));
+            }
+            None => {
+                let resume = self.last_prepare.as_ref().is_some_and(|l| l.result == sh::Result_::Stopped);
+                rows.push(Row::action("prepare-go", if resume { "Resume preparing" } else { "Prepare shaders" }));
+            }
+        }
+        let cpus = self.pc.threads.max(1);
+        let n = self.sh_options.threads_for(cpus);
+        let default = sh::default_threads(cpus);
+        let opts: Vec<String> = (1..=sh::max_threads(cpus)).map(|i| if i == default { format!("{i} (default)") } else { i.to_string() }).collect();
+        rows.push(Row::choice("prepare-threads", "Compiler threads", opts, n - 1).enabled(!running));
+        if sh::tour_offered(&g) {
+            rows.push(Row::toggle("prepare-tour", "Extra: the level tour (an hour or more)", self.sh_options.tour).enabled(!running));
+        }
+        rows.push(Row::toggle("prepare-after-update", "Prepare automatically after an update", self.sh_options.after_update));
+        rows.push(Row::action("back", "Back"));
+        let mut note = "Compiles the game's shaders ahead, so it does not stutter the first time a place or effect shows. What is already prepared is skipped, so a stopped preparation goes on where it was. Games cannot be played while it runs.".to_string();
+        if let Some(l) = &self.last_prepare {
+            note.push_str(&format!("\n\n{}", l.text()));
+        }
+        Page { title, note: Some(note), rows }
+    }
+
+    pub(crate) fn start_prepare(&mut self, ctx: &egui::Context, why: &str) {
+        if self.prepare.is_some() || self.running.is_some() {
+            return;
+        }
+        if self.cache_moving() {
+            self.toast("Prepared shaders and logs are being moved. Prepare shaders once it is done.");
+            return;
+        }
+        let Some(g) = self.game_of_sel(ctx) else { return };
+        if !self.cfg.program_for(&self.paths).is_file() {
+            self.toast(format!("PriSm5 was not found at {}. Choose it in Settings.", self.cfg.program_for(&self.paths).display()));
+            return;
+        }
+        let (title, path) = self.games.get(self.sel).map(|x| (x.e.title.clone(), x.e.path.clone())).unwrap_or_default();
+        let c = ctx.clone();
+        match jobs::Prepare::start(&self.paths, title.clone(), path, &g, &self.sh_options, move || c.request_repaint()) {
+            Ok(p) => {
+                self.prepare = Some(p);
+                self.toast(format!("Preparing shaders for {title}{why}."));
+            }
+            Err(e) => self.toast(format!("Could not start preparing shaders: {e}")),
+        }
+    }
+
+    /// The preparation's progress and end.
+    pub(crate) fn poll_prepare(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.prepare.as_mut() else { return };
+        if let Some((code, stderr)) = p.poll(&self.paths) {
+            let run = p.job.finish(&self.paths, code, &stderr);
+            let _ = run.save(&self.paths, &sh::build_stamp(&self.paths));
+            let title = p.title.clone();
+            self.toast(match &run.result {
+                sh::Result_::Prepared => format!("The shaders of {title} are prepared."),
+                sh::Result_::Stopped => format!("Preparing {title}'s shaders stopped; Prepare shaders goes on from there."),
+                sh::Result_::Failed(e) => format!("Preparing {title}'s shaders failed: {e}"),
+            });
+            self.last_prepare = Some(run);
+            self.prepare = None;
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    }
+
+    /// "Prepare automatically after an update": once, when the games are read, the game played
+    /// last is prepared when PriSm5's program changed since the last completed preparation.
+    pub(crate) fn prepare_after_update(&mut self, ctx: &egui::Context) {
+        if self.update_checked || self.scanning() || self.games.is_empty() {
+            return;
+        }
+        if !sh::update_wants_preparing(&self.paths, &self.sh_options) {
+            self.update_checked = true;
+            return;
+        }
+        let Some(i) = self.cfg.recent.first().and_then(|f| self.games.iter().position(|g| g.e.file == *f && g.e.problem.is_none() && g.owned)) else {
+            self.update_checked = true;
+            return;
+        };
+        let keep = self.sel;
+        self.sel = i;
+        // (Its check runs on a thread: asked again each frame until it is known.)
+        match self.check_of_sel(ctx) {
+            None => {}
+            Some(_) => {
+                self.update_checked = true;
+                self.start_prepare(ctx, " (PriSm5 was updated)");
+            }
+        }
+        self.sel = keep;
+    }
+
+    // ---- Saves ----
+
+    /// The folders a game's saves and settings are in: PriSm5's own, or the game's own folder when
+    /// os.txt still names per-game folders (`saves`, before 0.3).
+    pub(crate) fn game_paths(&self, stem: &str) -> dsconfig::paths::Paths {
+        match self.cfg.saves_for(stem) {
+            Some(home) => dsconfig::paths::Paths { layout: dsconfig::paths::Layout::Portable, exe_dir: self.paths.exe_dir.clone(), user: home.clone(), cache: home, root: None },
+            None => self.paths.clone(),
+        }
+    }
+
+    /// The chosen game's saves and backups, read again.
+    pub(crate) fn read_saves(&mut self) {
+        let Some(g) = self.games.get(self.sel) else { return };
+        let (id, stem) = (g.e.id.clone(), g.e.stem().to_string());
+        let folder = sv::save_folder(&self.game_paths(&stem));
+        let saves = sv::list(&folder).into_iter().filter(|s| s.title == id).collect();
+        let backups = sv::backups(&folder).into_iter().filter(|b| b.title == id).collect();
+        self.saves_view = Some(SavesView { folder, saves, backups });
+    }
+
+    fn saves_page(&mut self) -> Page {
+        let title = format!("Saves: {}", self.sel_title());
+        let Some(v) = &self.saves_view else { return Page { title, note: None, rows: vec![Row::action("back", "Back")] } };
+        let mut rows = vec![Row::heading("Saves")];
+        if v.saves.is_empty() {
+            rows.push(Row::info("No saves yet. The game makes them when you play, or import saves made elsewhere.", ""));
+        }
+        for s in &v.saves {
+            rows.push(Row::info(sv::label(&s.name), s.changed.as_deref().map(dsconfig::stamp_text).unwrap_or_default()));
+        }
+        rows.push(Row::heading("Backups"));
+        if v.backups.is_empty() {
+            rows.push(Row::info("No backups yet. They are made before a session first changes a save, and before an import or a restore.", ""));
+        }
+        for (i, b) in v.backups.iter().enumerate() {
+            rows.push(Row::action("restore", format!("Restore {}", sv::label(&b.save))).value(format!("{}   ·   {}", dsconfig::stamp_text(&b.name), sv::why(&b.name))).arg(i));
+        }
+        rows.push(Row::heading("More"));
+        rows.push(Row::action("import", "Import saves…"));
+        rows.push(Row::action("open-saves", "Open the save folder"));
+        rows.push(Row::action("open-backups", "Open the backups folder"));
+        rows.push(Row::action("open-ps5-saves", "Open the PS5 Saves folder"));
+        rows.push(Row::action("back", "Back"));
+        let note = format!("Kept in {}. Import takes saves made elsewhere, such as a decrypted PS5 save; the saves they replace are kept as backups first.", setup_core::short(&v.folder, 70));
+        Page { title, note: Some(note), rows }
+    }
+
+    fn import_saves(&mut self) {
+        let Some(g) = self.games.get(self.sel) else { return };
+        let (id, stem) = (g.e.id.clone(), g.e.stem().to_string());
+        let Some(from) = self.pick_folder("Choose the folder that holds the saves", None) else { return };
+        let folder = sv::save_folder(&self.game_paths(&stem));
+        let r = dsconfig::saves::import(&from, &folder, &id, &dsconfig::utc_stamp());
+        let names: Vec<String> = r.imported.iter().map(|(n, _, _)| sv::label(n)).collect();
+        let text = if names.is_empty() {
+            format!("No saves were found in {}. Choose the folder that holds them (SAVEDATA… folders).", setup_core::short(&from, 70))
+        } else {
+            let mut t = format!("Imported: {}.", names.join(", "));
+            if !r.kept.is_empty() {
+                t.push_str(" The saves they replaced are kept as backups.");
+            }
+            if !r.notes.is_empty() {
+                t.push_str(&format!(" Some could not be imported: {}", r.notes.join("; ")));
+            }
+            t
+        };
+        self.toast(text);
+        self.read_saves();
+    }
+
+    // ---- Settings ----
+
+    fn settings_page(&self) -> Page {
+        let dir = |d: Option<&PathBuf>, none: &str| d.map(|d| setup_core::short(d, 56)).unwrap_or_else(|| none.to_string());
+        let mut rows = vec![Row::action("games-folder", "Games folder").value(dir(self.cfg.games_dir(), "Not chosen"))];
+        if self.cfg.saves.is_some() {
+            // (os.txt's per-game folders, before 0.3: each game's saves, settings and shaders in
+            // its own folder. Kept working; the shared saves folder replaces them.)
+            rows.push(Row::info("Each game's own folder", dir(self.cfg.saves.as_ref(), "")));
+            rows.push(Row::action("per-game-off", "Stop using per-game folders"));
+        } else {
+            rows.push(Row::action("saves-folder", "Saves folder").value(dir(self.paths.chosen_saves().as_ref(), "PriSm5's own folder")));
+            if self.paths.chosen_saves().is_some() {
+                rows.push(Row::action("saves-default", "Use PriSm5's own saves folder"));
+            }
+        }
+        rows.push(Row::toggle("fullscreen", "Start games fullscreen", self.cfg.fullscreen));
+        rows.push(Row::action("display", "Display settings"));
+        rows.push(Row::action("computer", this_computer()));
+        rows.push(Row::action("program", "PriSm5 program").value(setup_core::short(&self.cfg.program_for(&self.paths), 56)));
+        rows.push(Row::action("open-logs", "Open logs"));
+        rows.push(Row::action("rescan", "Look for games again"));
+        rows.extend(self.windows_settings_rows());
+        rows.push(Row::action("quit", "Quit PriSm5 OS"));
+        Page { title: "Settings".into(), note: Some(format!("PriSm5 OS {}. Not affiliated with Sony Interactive Entertainment.", crate::VERSION)), rows }
+    }
+
+    fn display_page(&mut self, ctx: &egui::Context) -> Page {
+        let Some(s) = self.display.clone() else { return Page::default() };
+        let screen = screen_size(ctx);
+        let mut rows = Vec::new();
+        let modes: Vec<(u32, String)> = st::window_modes().iter().map(|(v, l)| (*v, l.to_string())).collect();
+        let (_, labels, at) = options_of(&modes, s.window_mode, |v| format!("Mode {v}"));
+        rows.push(Row::choice("window-mode", "Window mode", labels, at));
+        let desktop = screen.map_or("The display's own".to_string(), |d| format!("The display's own ({})", size(d)));
+        if cfg!(windows) && !self.modes.resolutions.is_empty() && s.window_mode == st::EXCLUSIVE {
+            let mut labels = vec![desktop.clone()];
+            labels.extend(self.modes.resolutions.iter().map(|r| size(*r)));
+            let at = s.display.res.and_then(|r| self.modes.resolutions.iter().position(|x| *x == r)).map_or(0, |i| i + 1);
+            rows.push(Row::choice("resolution", "Output resolution", labels, at));
+            let mut labels = vec!["Automatic".to_string()];
+            labels.extend(self.modes.rates.iter().map(|r| format!("{r} Hz")));
+            let at = self.modes.rates.iter().position(|r| *r == s.display.hz).map_or(0, |i| i + 1);
+            rows.push(Row::choice("refresh", "Refresh rate", labels, at));
+        } else {
+            rows.push(Row::info("Output resolution", desktop));
+        }
+        let (_, labels, at) = options_of(&st::anti_aliasing(), s.aa, |v| format!("Not on this system ({v})"));
+        rows.push(Row::choice("upscaler", "Upscaler", labels, at));
+        let out = screen.map(|d| st::output_size(&s, d));
+        let at_size = |t: &Settings| out.map(|o| format!(" ({})", size(st::render_size(t, o)))).unwrap_or_default();
+        if st::is_upscaler(s.aa) {
+            let labels: Vec<String> = st::UPSCALE_MODES.iter().enumerate().map(|(i, (name, _))| format!("{name}{}", at_size(&Settings { upscale_mode: i as u32, ..s.clone() }))).collect();
+            rows.push(Row::choice("upscale-mode", "Render resolution", labels, s.upscale_mode as usize));
+        } else {
+            let mut labels = vec![format!("The game's own ({})", size(st::GAME_RENDER))];
+            labels.extend(st::RENDER_SCALES.iter().enumerate().map(|(i, p)| format!("{p}% of the output{}", at_size(&Settings { render_scale: i as u32 + 1, ..s.clone() }))));
+            rows.push(Row::choice("render-scale", "Render resolution", labels, s.render_scale as usize));
+        }
+        let caps: Vec<String> = FrameCap::ALL.iter().map(|c| c.label().to_string()).collect();
+        let at = FrameCap::ALL.iter().position(|c| *c == s.frame_cap).unwrap_or(0);
+        rows.push(Row::choice("frame-cap", "Frame rate cap", caps, at));
+        rows.extend(self.dlss_rows());
+        let sug = st::suggest(&self.pc, screen, &s);
+        rows.push(Row::heading(if cfg!(target_os = "macos") { "Suggested for this Mac" } else { "Suggested for this computer" }));
+        for w in &sug.why {
+            rows.push(Row::info(w.clone(), ""));
+        }
+        let same = sug.settings == s;
+        rows.push(Row::action("use-suggested", "Use suggested").value(if same { "In use" } else { "" }).enabled(!same));
+        rows.push(Row::action("reset", "Reset settings…"));
+        rows.push(Row::action("open-settings", "Open the settings folder"));
+        rows.push(Row::action("back", "Back"));
+        let mut note = "How games start: these are their defaults, one set for every game. In a game, the PS button's Advanced Settings changes the same values.".to_string();
+        if self.cfg.saves.is_some() {
+            note.push_str(" Each game keeps its own settings in its own folder (Settings): these are the shared ones.");
+        }
+        if s.aa == st::AA_DLSS && !self.paths.upscalers().join("nvngx_dlss.dll").is_file() {
+            note.push_str("\n\nDLSS needs NVIDIA's nvngx_dlss.dll in the upscalers folder (an NVIDIA RTX card). Until then the game uses its own anti-aliasing.");
+        }
+        Page { title: "Display settings".into(), note: Some(note), rows }
+    }
+
+    fn save_display(&mut self) {
+        let Some(s) = &self.display else { return };
+        if let Err(e) = s.save(&self.paths) {
+            self.toast(format!("Could not save the settings: {e}"));
+        }
+    }
+
+    fn computer_page(&self) -> Page {
+        let pc = &self.pc;
+        let mut rows = Vec::new();
+        rows.push(Row::info("Processor", match &pc.cpu {
+            Some(c) => format!("{c}, {} threads", pc.threads),
+            None => format!("{} threads", pc.threads),
+        }));
+        rows.push(Row::info("Memory", setup_core::gb(pc.memory)));
+        if pc.rosetta == Some(true) {
+            rows.push(Row::info("Rosetta 2", "Installed (the game's code runs translated)"));
+        }
+        let advice = setup_core::pc::advice(pc);
+        if !advice.is_empty() {
+            rows.push(Row::heading("Advice"));
+            for a in advice {
+                rows.push(Row::info(a, ""));
+            }
+        }
+        rows.push(Row::action("back", "Back"));
+        Page { title: this_computer().into(), note: None, rows }
+    }
+
+    fn open(&mut self, dir: &std::path::Path) {
+        let _ = std::fs::create_dir_all(dir);
+        if let Err(e) = setup_core::open::open(dir) {
+            self.toast(format!("Could not open {} ({e}).", dir.display()));
+        }
+    }
+
+    fn open_logs(&mut self) {
+        let r = match setup_core::logs::newest(&self.paths) {
+            Some(d) => setup_core::open::reveal(&d),
+            None => {
+                let _ = std::fs::create_dir_all(self.paths.logs());
+                setup_core::open::open(self.paths.logs())
+            }
+        };
+        if let Err(e) = r {
+            self.toast(format!("Could not open the logs ({e})."));
+        }
+    }
+
+    fn choose_saves(&mut self, to: Option<&std::path::Path>) {
+        let t = match sv::choose_location(&self.paths, to) {
+            Ok(m) => {
+                let mut t = format!("Saves are kept in {} now.", m.saves.display());
+                if !m.copied.is_empty() {
+                    t.push_str(&format!(" Copied there with their backups: {}.", m.copied.join(", ")));
+                }
+                if !m.kept.is_empty() {
+                    t.push_str(&format!(" It already had saves of {}: those are used.", m.kept.join(", ")));
+                }
+                t
+            }
+            Err(e) => format!("The save folder is unchanged: {e}."),
+        };
+        self.toast(t);
+    }
+
+    // ---- What a row does ----
+
+    /// Cross on a row.
+    pub(crate) fn activate(&mut self, row: &Row, ctx: &egui::Context) {
+        match &row.kind {
+            Kind::Choice(opts, at) => return self.choose(row, (at + 1) % opts.len().max(1), ctx),
+            Kind::Toggle(on) => return self.toggle(row.id, !on, ctx),
+            _ => {}
+        }
+        match row.id {
+            "back" => self.back(),
+            "play" => {
+                self.screen = Screen::Home;
+                self.safe_next = false;
+                self.play();
+            }
+            "play-safe" => {
+                self.screen = Screen::Home;
+                self.safe_next = true;
+                self.play();
+            }
+            "confirm-yes" => {
+                self.screen = Screen::Home;
+                self.set_owned(true);
+                self.play();
+            }
+            "install" => {
+                self.read_installed(ctx);
+                self.go(Screen::Install);
+            }
+            "install-where" => {
+                let cur = self.draft.as_ref().map(|d| d.parent.clone());
+                let mut dlg = rfd::FileDialog::new().set_title("Where to install the game");
+                if let Some(c) = cur.filter(|c| c.is_dir()) {
+                    dlg = dlg.set_directory(c);
+                }
+                let picked = dlg.pick_folder();
+                self.drop_presses();
+                if let (Some(p), Some(d)) = (picked, self.draft.as_mut()) {
+                    d.parent = p;
+                }
+            }
+            "install-recommended" => {
+                let rec = self.places.recommended.clone();
+                if let Some(d) = self.draft.as_mut() {
+                    d.parent = rec;
+                }
+            }
+            "install-go" => self.start_install(ctx),
+            "reveal-install" => {
+                if let Some((i, _)) = &self.installed {
+                    if let Err(e) = setup_core::open::reveal(&i.target) {
+                        let t = format!("Could not show {} ({e}).", i.target.display());
+                        self.toast(t);
+                    }
+                }
+            }
+            "uninstall" => self.go(Screen::UninstallConfirm),
+            "uninstall-yes" => {
+                if let Some((i, _)) = self.installed.clone() {
+                    let t = match inst::uninstall(&i, &self.places) {
+                        Ok(()) => format!("{} is uninstalled.", i.name),
+                        Err(e) => format!("Could not uninstall: {e}"),
+                    };
+                    self.remove_installed_from_steam(&i);
+                    self.toast(t);
+                }
+                self.read_installed(ctx);
+                self.screen = Screen::Install;
+                self.row = 0;
+            }
+            "shaders" => self.go(Screen::Shaders),
+            "prepare-go" => self.start_prepare(ctx, ""),
+            "prepare-stop" => {
+                if let Some(p) = self.prepare.as_mut() {
+                    p.job.stop(&self.paths);
+                }
+            }
+            "saves" => {
+                self.read_saves();
+                self.go(Screen::Saves);
+            }
+            "restore" => {
+                self.restore = row.arg;
+                self.go(Screen::RestoreConfirm);
+            }
+            "restore-yes" => {
+                if let Some(b) = self.saves_view.as_ref().and_then(|v| v.backups.get(self.restore)).cloned() {
+                    let (save, when) = (sv::label(&b.save), dsconfig::stamp_text(&b.name));
+                    let t = match sv::restore(&b, &dsconfig::utc_stamp()) {
+                        Ok(()) => format!("The {save} save from {when} is restored."),
+                        Err(e) => format!("The save could not be restored: {e}. The backups are unchanged."),
+                    };
+                    self.toast(t);
+                }
+                self.read_saves();
+                self.screen = Screen::Saves;
+            }
+            "import" => self.import_saves(),
+            "open-saves" | "open-backups" => {
+                if let Some(v) = &self.saves_view {
+                    let d = if row.id == "open-saves" { v.folder.clone() } else { sv::backups_root(&v.folder) };
+                    self.open(&d);
+                }
+            }
+            "open-ps5-saves" => {
+                let d = sv::import_dir(&self.paths);
+                self.open(&d);
+            }
+            "convert" => self.go(Screen::ConvertAsk),
+            "convert-go" => self.start_convert(ctx),
+            "convert-keep" => {
+                self.conversion = None;
+                self.screen = Screen::Home;
+            }
+            "convert-delete" => self.go(Screen::DeleteConfirm),
+            "delete-yes" => {
+                self.screen = Screen::Home;
+                self.delete_original(ctx);
+            }
+            "games-folder" => {
+                if let Some(d) = self.pick_folder("Choose the folder with your games", self.cfg.games_dir()) {
+                    if self.cfg.saves.clone().or_else(|| self.paths.chosen_saves()).is_some_and(|s| saves_in_games(&s, &d)) {
+                        self.toast("The saves folder is inside that folder, which games cannot write to. Choose another saves folder first.");
+                        return;
+                    }
+                    self.cfg.games = Some(d);
+                    self.cfg.games_once = None;
+                    self.save_cfg();
+                    self.rescan(ctx);
+                }
+            }
+            "saves-folder" => {
+                if let Some(d) = self.pick_folder("Where to keep your games' saves", self.paths.chosen_saves().as_ref()) {
+                    if self.cfg.games_dir().is_some_and(|g| saves_in_games(&d, g) || saves_in_games(&d.join("saves"), g)) {
+                        self.toast("Games cannot write inside the games folder. Choose a saves folder outside it.");
+                        return;
+                    }
+                    self.choose_saves(Some(&d));
+                }
+            }
+            "saves-default" => self.choose_saves(None),
+            "per-game-off" => {
+                self.cfg.saves = None;
+                self.save_cfg();
+                self.toast("Games use PriSm5's own folders again. The per-game folders were left as they are.");
+            }
+            "program" => {
+                let mut dlg = rfd::FileDialog::new().set_title("Choose the PriSm5 program");
+                if let Some(d) = self.cfg.program_for(&self.paths).parent() {
+                    dlg = dlg.set_directory(d);
+                }
+                let picked = dlg.pick_file();
+                self.drop_presses();
+                if let Some(f) = picked {
+                    self.cfg.program = Some(f);
+                    self.save_cfg();
+                }
+            }
+            "display" => {
+                let s = Settings::load(&self.paths);
+                self.modes = Modes::read(&s);
+                self.display = Some(s);
+                self.go(Screen::Display);
+            }
+            "use-suggested" => {
+                if let Some(s) = &self.display {
+                    let sug = st::suggest(&self.pc, screen_size(ctx), s);
+                    self.display = Some(sug.settings);
+                    self.save_display();
+                }
+            }
+            "reset" => self.go(Screen::ResetConfirm),
+            "reset-yes" => {
+                let failed = st::reset(&self.paths);
+                self.display = Some(Settings::load(&self.paths));
+                self.toast(if failed.is_empty() { "Settings reset. Games start with their defaults.".to_string() } else { format!("Some settings could not be reset: {}", failed.join("; ")) });
+                self.screen = Screen::Display;
+                self.row = 0;
+            }
+            "open-settings" => {
+                let d = self.paths.user.clone();
+                self.open(&d);
+            }
+            "computer" => self.go(Screen::Computer),
+            "open-logs" => self.open_logs(),
+            "rescan" => {
+                self.rescan(ctx);
+                self.screen = Screen::Home;
+            }
+            "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            id => {
+                if !self.windows_activate(id, ctx) {
+                    self.steam_activate(id, ctx);
+                }
+            }
+        }
+    }
+
+    /// Left or Right (or Cross) on a row of choices: `at` chosen.
+    pub(crate) fn choose(&mut self, row: &Row, at: usize, _ctx: &egui::Context) {
+        match row.id {
+            "install-format" => {
+                if let Some(d) = self.draft.as_mut() {
+                    d.format = if at == 1 { Format::Folder } else { Format::Compact };
+                }
+            }
+            "prepare-threads" => {
+                let cpus = self.pc.threads.max(1);
+                let n = at + 1;
+                self.sh_options.threads = (n != sh::default_threads(cpus)).then_some(n);
+                if let Err(e) = self.sh_options.save(&self.paths) {
+                    self.toast(format!("Could not keep the choice ({e})."));
+                }
+            }
+            id => {
+                let Some(s) = self.display.as_mut() else { return };
+                match id {
+                    "window-mode" => {
+                        let modes: Vec<(u32, String)> = st::window_modes().iter().map(|(v, l)| (*v, l.to_string())).collect();
+                        let (values, _, _) = options_of(&modes, s.window_mode, |_| String::new());
+                        s.window_mode = values[at.min(values.len() - 1)];
+                    }
+                    "resolution" => s.display.res = at.checked_sub(1).and_then(|i| self.modes.resolutions.get(i).copied()),
+                    "refresh" => s.display.hz = at.checked_sub(1).and_then(|i| self.modes.rates.get(i).copied()).unwrap_or(0),
+                    "upscaler" => {
+                        let (values, _, _) = options_of(&st::anti_aliasing(), s.aa, |_| String::new());
+                        s.aa = values[at.min(values.len() - 1)];
+                    }
+                    "upscale-mode" => s.upscale_mode = at as u32,
+                    "render-scale" => s.render_scale = at as u32,
+                    "frame-cap" => s.frame_cap = FrameCap::ALL[at.min(FrameCap::ALL.len() - 1)],
+                    _ => return,
+                }
+                self.save_display();
+            }
+        }
+    }
+
+    fn toggle(&mut self, id: &str, on: bool, ctx: &egui::Context) {
+        match id {
+            "owned" => self.set_owned(on),
+            "addons" => self.set_addons(on),
+            "fullscreen" => {
+                self.cfg.fullscreen = on;
+                self.save_cfg();
+            }
+            "prepare-tour" | "prepare-after-update" => {
+                if id == "prepare-tour" {
+                    self.sh_options.tour = on;
+                } else {
+                    self.sh_options.after_update = on;
+                }
+                if let Err(e) = self.sh_options.save(&self.paths) {
+                    self.toast(format!("Could not keep the choice ({e})."));
+                }
+            }
+            id => {
+                if !self.windows_toggle(id, on) {
+                    self.steam_toggle(id, on, ctx);
+                }
+            }
+        }
+    }
+
+    /// A page shown from the one shown now (its first row chosen).
+    pub(crate) fn go(&mut self, s: Screen) {
+        self.screen = s;
+        self.row = usize::MAX;
+        self.list_top = 0;
+    }
+
+    /// Back: the page this one was opened from.
+    pub(crate) fn back(&mut self) {
+        let to = match self.windows_back() {
+            Some(Some(to)) => to,
+            Some(None) => return,
+            None => match self.screen {
+                Screen::Display | Screen::Computer => Screen::Settings,
+                Screen::ResetConfirm => Screen::Display,
+                Screen::Saves | Screen::Install | Screen::Shaders | Screen::ConvertAsk | Screen::SteamConfirm => Screen::Options,
+                Screen::RestoreConfirm => Screen::Saves,
+                Screen::UninstallConfirm => Screen::Install,
+                Screen::Settings if self.cfg.games_dir().is_none() => return,
+                Screen::Converted | Screen::DeleteConfirm => {
+                    self.conversion = None;
+                    Screen::Home
+                }
+                _ => Screen::Home,
+            },
+        };
+        // (Back to a list chooses the row the page was opened from.)
+        let from = self.screen;
+        self.go(to);
+        self.return_row = Some(from);
+    }
+
+    fn convert_page(&self) -> Page {
+        let rows = match self.screen {
+            Screen::ConvertAsk => vec![Row::action("convert-go", "Convert"), Row::action("back", "Cancel")],
+            Screen::Converted => vec![Row::action("convert-keep", "Keep the original"), Row::action("convert-delete", "Delete the original")],
+            _ => vec![Row::action("back", "Cancel"), Row::action("delete-yes", "Delete it")],
+        };
+        let title = match self.screen {
+            Screen::ConvertAsk => format!("Convert {} to .zar", self.sel_title()),
+            Screen::Converted => format!("{} is converted", self.conversion.as_ref().map(|c| c.title.clone()).unwrap_or_default()),
+            _ => "Delete the original?".to_string(),
+        };
+        Page { title, note: Some(self.convert_note()), rows }
+    }
+}
+
+/// The chosen game's saves page: its save folder, its saves and backups.
+pub struct SavesView {
+    pub folder: PathBuf,
+    pub saves: Vec<sv::Save>,
+    pub backups: Vec<sv::Backup>,
+}

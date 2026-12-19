@@ -1,8 +1,7 @@
-# The player packages for Windows, Linux and macOS (docs/setup-app.md, "CI").
+# The player packages for Windows, Linux and macOS (docs/building.md, "Packages and CI").
 #
-# - PriSm5 OS (the home screen, docs/prism5-os.md) is in the macOS package (PriSm5 OS.app
-#   beside PriSm5.app) and the Linux one (prism5-os), from scripts/package-unix.sh. Not yet in
-#   the Windows package: it starts games with --app, which the Windows game does not take.
+# - Each holds PriSm5 OS (docs/prism5-os.md), PriSm5's app, and the game: scripts/package.ps1
+#   (Windows), scripts/package-unix.sh (macOS: PriSm5 OS.app; Linux).
 #
 # - Windows and Linux on GitHub's runners; macOS on the project's own Mac mini, a self-hosted
 #   runner labelled [self-hosted, macOS, ARM64] (docs/setup-app-runner.md registers it).
@@ -17,7 +16,7 @@
 #   made on that commit only after all three packages built, then the same draft release.
 # - A push of a v* tag builds the player builds (the dist profile) with complete third-party
 #   notices and makes a DRAFT release with the three packages; a person checks it, signs the
-#   Windows zip for updates (docs/UPDATES.md) and publishes it. Other runs build development
+#   Windows zip and publishes it. Other runs build development
 #   packages (release profile, notices that list licence texts still missing) as artifacts.
 # - No secrets are used: the draft release is made with the run's own GITHUB_TOKEN. A release's
 #   macOS package is signed with the Developer ID identity and notarized with the credentials
@@ -102,24 +101,15 @@ jobs:
       - name: Rust (stable)
         shell: bash
         run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add x86_64-pc-windows-msvc
-      # The Windows package as today (scripts/package.ps1: prism5.exe and the Win32 launcher),
-      # without the upscalers' libraries and unsigned (the update key is the publisher's). The
-      # setup app ships beside it as a preview until it replaces the launcher.
+      # The Windows package (scripts/package.ps1: PriSm5 OS and the game), without the upscalers'
+      # libraries.
       - name: Package (scripts/package.ps1)
         shell: pwsh
         run: ./scripts/package.ps1 -NoUpscalers
-      - name: Setup app (preview)
-        shell: bash
-        run: |
-          cargo build --locked --profile dist --target x86_64-pc-windows-msvc -p setup
-          ver=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-          cp target/x86_64-pc-windows-msvc/dist/prism5-setup.exe "dist/prism5-setup-$ver-windows-preview.exe"
       - uses: actions/upload-artifact@v7
         with:
           name: windows
-          path: |
-            dist/PriSm5-*.zip
-            dist/prism5-setup-*-windows-preview.exe
+          path: dist/PriSm5-*.zip
           if-no-files-found: error
 
   linux:

@@ -1,22 +1,19 @@
 #!/usr/bin/env bash
 # Builds the player package for macOS or Linux (the Windows package: scripts/package.ps1):
 #
-#   macOS: dist/PriSm5-<version>-macos.dmg holding PriSm5.app:
-#            Contents/MacOS/prism5-setup   the setup app (Apple silicon, native)
+#   macOS: dist/PriSm5-<version>-macos.dmg holding PriSm5 OS.app:
+#            Contents/MacOS/prism5-os      PriSm5 OS, PriSm5's app (Apple silicon, native;
+#                                             docs/prism5-os.md)
 #            Contents/MacOS/prism5         the game (x86_64 with the Metal backend, runs
 #                                             under Rosetta 2)
 #            Contents/Resources/              PriSm5.icns, README.txt, LICENSE, THIRD_PARTY_NOTICES.txt
-#          and PriSm5 OS.app, the same with prism5-os (the home screen, docs/prism5-os.md)
-#          in place of the setup app (a copy of the game beside it: it starts the one beside it)
 #   Linux: dist/PriSm5-<version>-linux-x86_64.tar.gz holding PriSm5-<version>/:
-#            prism5-setup, prism5-os, prism5, lib/libSDL3.so.0 (the game and PriSm5 OS find it
-#            by their rpath), README.txt, LICENSE, THIRD_PARTY_NOTICES.txt
-#   (Windows has no PriSm5 OS yet: it starts games with --app, which the Windows game does not
-#   take.)
+#            prism5-os, prism5, lib/libSDL3.so.0 (both find it by their rpath), README.txt,
+#            LICENSE, THIRD_PARTY_NOTICES.txt
 #
 # Only these files go in (an allowlist): nothing of the game, no keys, saves, caches or logs.
 # Nothing is compiled on the player's machine; the game's files are read at run time from the
-# folder the player chooses in the setup app.
+# games folder the player chooses in PriSm5 OS.
 #
 #   scripts/package-unix.sh macos|linux [--profile <cargo profile>] [--no-build] [--lenient-notices]
 #
@@ -55,11 +52,11 @@ target_dir="$root/target-package"
 python="$(command -v python3)"
 
 if [ "$os" = macos ]; then
-  setup_target=aarch64-apple-darwin
+  ui_target=aarch64-apple-darwin
   game_target=x86_64-apple-darwin
   game_features=(--features metal)
 else
-  setup_target=x86_64-unknown-linux-gnu
+  ui_target=x86_64-unknown-linux-gnu
   game_target=x86_64-unknown-linux-gnu
   game_features=()
 fi
@@ -73,16 +70,15 @@ if [ "$build" = 1 ]; then
   ui_flags="$remap"
   # (Linux: PriSm5 OS reads controllers through the package's libSDL3, as the game does.)
   [ "$os" = linux ] && ui_flags="$ui_flags -C link-arg=-Wl,-rpath,\$ORIGIN/lib"
-  RUSTFLAGS="$ui_flags" cargo build --locked --profile "$profile" --target "$setup_target" --target-dir "$target_dir" -p setup -p os
+  RUSTFLAGS="$ui_flags" cargo build --locked --profile "$profile" --target "$ui_target" --target-dir "$target_dir" -p os
   game_flags="$remap"
   # (Linux: the package's own libSDL3 in lib/ beside the game.)
   [ "$os" = linux ] && game_flags="$game_flags -C link-arg=-Wl,-rpath,\$ORIGIN/lib"
   RUSTFLAGS="$game_flags" cargo build --locked --profile "$profile" --target "$game_target" --target-dir "$target_dir" -p prism5 ${game_features[@]+"${game_features[@]}"}
 fi
-setup_bin="$target_dir/$setup_target/$profile/prism5-setup"
-os_bin="$target_dir/$setup_target/$profile/prism5-os"
+os_bin="$target_dir/$ui_target/$profile/prism5-os"
 game_bin="$target_dir/$game_target/$profile/prism5"
-for f in "$setup_bin" "$os_bin" "$game_bin"; do [ -f "$f" ] || { echo "missing $f"; exit 1; }; done
+for f in "$os_bin" "$game_bin"; do [ -f "$f" ] || { echo "missing $f"; exit 1; }; done
 
 # The packaged programs must not name this machine's folders or user (after their debug
 # information went into the symbols beside the package: macOS keeps the object files' paths in
@@ -110,7 +106,7 @@ mkdir -p "$stage"
 
 notices() {
   local out="$1"
-  local args=(--programs setup,os,prism5 --target "$game_target" --out "$out" ${lenient[@]+"${lenient[@]}"})
+  local args=(--programs os,prism5 --target "$game_target" --out "$out" ${lenient[@]+"${lenient[@]}"})
   [ "$os" = linux ] && args+=(--sdl-license "${SDL_LICENSE:?SDL_LICENSE must name the LICENSE.txt of the bundled SDL3}")
   "$python" -I scripts/notices.py "${args[@]}"
 }
@@ -122,11 +118,13 @@ readme() {
   cat <<EOF
 PriSm5 $ver - runs PS5 games natively, for $system
 
-Start prism5-setup (PriSm5.app on a Mac). On its Game page choose your own copy of a PS5 game, with its executable and
-libraries decrypted: a folder, a .zar archive of it, or a debug (fake) .pkg package. The setup
-app checks it and says what is missing; then press Play. Or start PriSm5 OS (prism5-os, PriSm5 OS.app
-on a Mac), a home screen for a controller: it shows the games in a folder you choose as tiles. Tested so far: Demon's Souls (PPSA01341 or PPSA01342, version
-01.007.000); other games run on the shared layer alone and are untested.
+Start PriSm5 OS (prism5-os; PriSm5 OS.app on a Mac) and choose the folder with your own copies of
+PS5 games, with their executables and libraries decrypted: game folders, .zar archives or debug
+(fake) .pkg packages. It shows them as tiles, played with a controller or the keyboard. A game's
+options (Triangle, or Tab) install it as an app of this computer, add it to Steam, prepare its
+shaders and look after its saves; Settings (Options, or F1) has the display settings. Tested so
+far: Demon's Souls (PPSA01341 or PPSA01342, version 01.007.000); other games run on the shared
+layer alone and are untested.
 
 No game is included. Not affiliated with, endorsed or sponsored by Sony Interactive
 Entertainment or any game's developer, publisher or other rights holder.
@@ -204,7 +202,6 @@ EOF
       xcrun stapler staple "$app"
     fi
   }
-  bundle PriSm5 prism5-setup "$setup_bin" io.github.andrewrduncan.prism5
   bundle "PriSm5 OS" prism5-os "$os_bin" io.github.andrewrduncan.prism5.os
   ln -s /Applications "$stage/Applications"
   out="$dist/PriSm5-$ver-macos.dmg"
@@ -221,15 +218,14 @@ EOF
 else
   dir="$stage/PriSm5-$ver"
   mkdir -p "$dir/lib"
-  cp "$setup_bin" "$dir/prism5-setup"
   cp "$os_bin" "$dir/prism5-os"
   cp "$game_bin" "$dir/prism5"
   # The debug information into files beside the package (linked by a debuglink), then out.
-  for f in prism5-setup prism5-os prism5; do
+  for f in prism5-os prism5; do
     objcopy --only-keep-debug "$dir/$f" "$symbols/$f.debug"
     objcopy --strip-debug --add-gnu-debuglink="$symbols/$f.debug" "$dir/$f"
   done
-  check_paths "$dir/prism5-setup" "$dir/prism5-os" "$dir/prism5"
+  check_paths "$dir/prism5-os" "$dir/prism5"
   libdir="$(pkg-config --variable=libdir sdl3)"
   cp -L "$libdir/libSDL3.so.0" "$dir/lib/libSDL3.so.0"
   cp LICENSE "$dir/LICENSE"
@@ -244,8 +240,7 @@ README.txt
 THIRD_PARTY_NOTICES.txt
 lib/libSDL3.so.0
 prism5
-prism5-os
-prism5-setup"
+prism5-os"
   got="$(cd "$dir" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)"
   [ "$got" = "$expected" ] || { echo "unexpected files in the package: $got"; exit 1; }
   out="$dist/PriSm5-$ver-linux-x86_64.tar.gz"
