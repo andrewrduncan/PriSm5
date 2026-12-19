@@ -6186,8 +6186,30 @@ pub fn whole_wave_pcs(code: &[Inst]) -> crate::HashSet<u32> {
             }
         }
     }
-    widened_past_block(code, &mut out);
+    if wide_exec_blocks() {
+        widened_past_block(code, &mut out);
+    }
     out
+}
+
+/// `DS_WIDE_EXEC_BLOCKS=1` (off): [`whole_wave_pcs`] follows a widened EXEC past its block
+/// ([`widened_past_block`], review C30). As written it knows a waterfall's kept mask and a mask
+/// given back after an inner branch, and no more of the loops compilers write (`s_mov exec, s`
+/// after a loop left by `s_cbranch_scc1`, `s_mov exec, vcc`): 350 of GTA VI's 1,021 learned
+/// compute programs leave the native plan with it (census 2026-12-19), and no fault is known
+/// from the hole, so it waits for proofs of those forms.
+fn wide_exec_blocks() -> bool {
+    #[cfg(test)]
+    if WIDE_EXEC_HERE.with(|c| c.get()) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_WIDE_EXEC_BLOCKS").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static WIDE_EXEC_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// [`whole_wave_pcs`] past the block of the write. Out of lockstep a lane that a branch sends on
@@ -10708,6 +10730,7 @@ pub(crate) mod tests {
     /// a branch come back; a mask taken after that branch and given back is no widening.
     #[test]
     fn a_widened_exec_lasts_until_the_lanes_come_back() {
+        WIDE_EXEC_HERE.with(|c| c.set(true));
         let wide = |words: &[u32]| whole_wave_pcs(&crate::decode_program(words).unwrap());
         // s_and_saveexec_b64 s0, vcc; s_cbranch_execz done; s_mov_b64 exec, -1; s_branch x;
         // x: v_mov_b32 v1, v2; done: s_endpgm
@@ -10750,6 +10773,7 @@ pub(crate) mod tests {
             crate::decode_program(&a.words()).unwrap()
         };
         let pcs = |code: &[Inst], name: &str| code.iter().filter(|i| i.name() == Some(name)).map(|i| i.pc).collect::<Vec<_>>();
+        WIDE_EXEC_HERE.with(|c| c.set(true));
         let code = program(false);
         let w = whole_wave_pcs(&code);
         assert!(pcs(&code, "v_readfirstlane_b32").iter().chain(&pcs(&code, "v_mov_b32")).all(|pc| !w.contains(pc)), "{w:?}");
