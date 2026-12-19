@@ -272,6 +272,7 @@ pub mod tune {
         Tunable { name: "group_picks", env: "DS_GROUP_PICKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "open_grow", env: "DS_OPEN_GROW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "seg_reserve", env: "DS_SEG_RESERVE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "count_cap", env: "DS_COUNT_CAP", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -542,6 +543,12 @@ pub mod tune {
         get(OPEN_GROW) != 0
     }
     const SEG_RESERVE: usize = 224;
+    /// A V# the program built with a count of all ones from memory is bound with 64 MiB
+    /// (`shaders::believed_count`); 0: to the end of the mapping.
+    pub fn count_cap() -> bool {
+        get(COUNT_CAP) != 0
+    }
+    const COUNT_CAP: usize = 225;
 
     #[cfg(test)]
     #[test]
@@ -560,6 +567,7 @@ pub mod tune {
         assert_eq!(ALL[GROUP_PICKS].name, "group_picks");
         assert_eq!(ALL[OPEN_GROW].name, "open_grow");
         assert_eq!(ALL[SEG_RESERVE].name, "seg_reserve");
+        assert_eq!(ALL[COUNT_CAP].name, "count_cap");
     }
 
     /// Label promises (`Cp::wait`).
@@ -4235,7 +4243,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     }
     let capped = shaders::COUNT_CAPPED.load(Ordering::Relaxed);
     if capped != 0 {
-        s.push_str(&format!("    buffers whose count in memory was all ones, bound with 64 MiB (`DS_COUNT_CAP`): {capped}\n"));
+        s.push_str(&format!("    buffers whose count in memory was all ones, bound with 64 MiB (`tune count_cap`): {capped}\n"));
     }
     if odd != 0 {
         s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
