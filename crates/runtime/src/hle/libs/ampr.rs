@@ -27,6 +27,7 @@ use crate::platform::files::FileExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
+#[path = "ampr/pipeline.rs"]
 mod pipeline;
 
 // ---------------------------------------------------------------------------
