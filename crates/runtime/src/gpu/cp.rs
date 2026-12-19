@@ -9644,7 +9644,7 @@ mod whole_run_tests {
     }
     #[test]
     fn whole_run_excludes_each_ordering_hazard() {
-        let mut s = PlanScan { ends: vec![4, 8], args: vec![], cpu_args: false, passed: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
+        let mut s = PlanScan { ends: vec![4, 8], args: vec![], cpu_args: false, passed: vec![], stamps: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
         assert!(s.pure_direct());
         s.args.push((1, 4)); assert!(!s.pure_direct()); s.args.clear();
         s.passed.push((1, 2, false)); assert!(!s.pure_direct()); s.passed.clear();
