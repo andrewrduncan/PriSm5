@@ -127,25 +127,32 @@ pub(super) struct LeanPlan {
     plan: Arc<Plan>,
 }
 
-/// `DS_LEAN_EXPR=1`: a resource with words of draw-time expressions, records or table entries
+// The lean path's coverage switches DS_LEAN_EXPR, DS_LEAN_PAIR and DS_LEAN_RUNTIME were added
+// switched off (2026-12-18) and are on by default since, at Andrew's decision after alternating
+// on/off runs on the evo with all three together: Wolverine +10.5% (8.52 vs 7.71 fps over 4
+// pairs), Demon's Souls and STAR WARS Galactic Racer unchanged; DS_LEAN_CHECK clean in all three.
+
+/// `DS_LEAN_EXPR` (on by default; `=0` off): a resource with words of draw-time expressions, records or table entries
 /// takes the lean path, those words resolved by the full path's rules (`shaders::resource_words`).
 /// Off: the whole preparation takes the full path. STAR WARS Galactic Racer: ~1M preparations a
 /// run (about a quarter of them) fell back so.
 fn lean_expr() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_EXPR").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_LEAN_EXPR").ok().as_deref() != Some("0"))
 }
 
-/// `DS_LEAN_PAIR=1`: pointers made of two user-data words (`Ptr::Pair`) are roots of the lean
+/// `DS_LEAN_PAIR` (on by default; `=0` off): pointers made of two user-data words (`Ptr::Pair`) are roots of the lean
 /// path's chains and loads; off: their plans take the full path ("scalar loads", "pointer chain").
 fn lean_pair() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_PAIR").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_LEAN_PAIR").ok().as_deref() != Some("0"))
 }
 
+/// `DS_LEAN_RUNTIME` (on by default; `=0` off): read-only buffers whose descriptor the program
+/// holds in its registers at run time take the lean path; off: their plans take the full path.
 fn lean_runtime() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_RUNTIME").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_LEAN_RUNTIME").ok().as_deref() != Some("0"))
 }
 
 /// Lean preparations that fell back as unreadable or unevaluable, by where: [a resource's
