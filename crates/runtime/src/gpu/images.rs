@@ -3295,6 +3295,16 @@ fn standin_held() -> u64 {
 fn standin_full() -> u64 {
     0
 }
+/// The levels a stand-in leaves out (`create_top_out`): from `drop` on, more until a layer takes
+/// `STANDIN_LAYER`: the levels kept above the mip tail (`level_bytes`, the tail from `tail_first`
+/// on), and the tail's `tail` bytes (0: no tail, so one level is kept).
+fn standin_drop(mut drop: u32, tail_first: u32, tail: u64, level_bytes: impl Fn(u32) -> u64) -> u32 {
+    while drop < tail_first && (drop + 1 < tail_first || tail > 0) && (drop..tail_first).map(&level_bytes).sum::<u64>() + tail > STANDIN_LAYER {
+        drop += 1;
+    }
+    drop
+}
+
 /// Keys whose cached image is a stand-in (`standin`), made whole again by `stream`.
 static STANDING: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::new(None);
 /// [no stand-in possible (kind, reserve full, bind failed), past `STANDINS_A_FLIP`, made, made
@@ -7097,14 +7107,12 @@ impl Images {
                 let (w, h) = ((key.width >> level).max(1), (key.height >> level).max(1));
                 w.div_ceil(g.width.max(1)) as u64 * h.div_ceil(g.height.max(1)) as u64 * block
             };
-            let mut drop = drop;
-            if standin {
-                // (Per layer: the levels kept above the tail, and the tail's share.)
+            let drop = if standin {
                 let tail = if has_tail { r.image_mip_tail_size.next_multiple_of(block) } else { 0 };
-                while drop < tail_first && (drop + 1 < tail_first || has_tail) && (drop..tail_first).map(&level_bytes).sum::<u64>() + tail > STANDIN_LAYER {
-                    drop += 1;
-                }
-            }
+                standin_drop(drop, tail_first, tail, &level_bytes)
+            } else {
+                drop
+            };
             // The second level up to the mip tail, whole per layer, then the tail(s).
             let mut binds: Vec<vk::SparseImageMemoryBind> = Vec::new();
             let mut at = 0u64;
@@ -13539,3 +13547,20 @@ fn mip0_only() -> bool {
 static OVERWRITE_CENSUS: parking_lot::Mutex<std::collections::BTreeMap<(u64, u32, u32, String), [u64; 3]>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 /// The last buffer write that covered each GPU-owned image (base -> (write base, bytes)).
 static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+mod standin_tests {
+    use super::standin_drop;
+
+    /// A stand-in keeps levels while a layer stays within `STANDIN_LAYER`, the mip tail alone at
+    /// most, and one level when there is no tail.
+    #[test]
+    fn a_standin_leaves_out_what_it_must() {
+        // 64 KiB pages of a 2048x2048 BC7 (256x256 texels a page): levels 0-3 above the tail.
+        let page = 64u64 << 10;
+        let lv = |l: u32| (2048u64 >> l).div_ceil(256).pow(2) * page;
+        assert_eq!(standin_drop(1, 4, page, lv), 4, "the tail alone");
+        assert_eq!(standin_drop(1, 4, 0, |_| 16 << 10), 1, "small levels kept");
+        assert_eq!(standin_drop(1, 4, 0, lv), 3, "no tail: the last level kept");
+    }
+}
