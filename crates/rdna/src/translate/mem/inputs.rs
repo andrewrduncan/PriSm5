@@ -277,16 +277,23 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     tr.set_sreg(2, s2)?;
     // The primitive's vertices (16 bits each: v0 the first two, v1 the third): thread t's
     // primitive has vertices vpp * t + k, k < vpp (a point: v0 = t).
+    // A fused pair's geometry half (`Spec::fused_back`) takes them as offsets of 4 per vertex
+    // (Gran Turismo 7's text: `v_bfe_u32 v1, v0, 2, 14; v_lshrrev_b32 v0, 18, v0`; with plain
+    // indices both ends of a line read its first vertex and no glyph had an area).
     let o0 = e(tr.b.i_mul(u, None, idx, vpp))?;
     let k1 = tr.u(1);
     let k2 = tr.u(2);
     let k16 = tr.u(16);
+    let scale = tr.u(if tr.spec.fused_back != 0 { 2 } else { 0 });
     let o1 = e(tr.b.i_add(u, None, o0, k1))?;
+    let o1 = e(tr.b.shift_left_logical(u, None, o1, scale))?;
     let has1 = e(tr.b.u_greater_than(tr.t.bool_, None, vpp, k1))?;
     let o1 = e(tr.b.select(u, None, has1, o1, z))?;
     let o1 = e(tr.b.shift_left_logical(u, None, o1, k16))?;
-    let v0 = e(tr.b.bitwise_or(u, None, o0, o1))?;
     let o2 = e(tr.b.i_add(u, None, o0, k2))?;
+    let o2 = e(tr.b.shift_left_logical(u, None, o2, scale))?;
+    let o0 = e(tr.b.shift_left_logical(u, None, o0, scale))?;
+    let v0 = e(tr.b.bitwise_or(u, None, o0, o1))?;
     let has2 = e(tr.b.u_greater_than(tr.t.bool_, None, vpp, k2))?;
     let v1 = e(tr.b.select(u, None, has2, o2, z))?;
     tr.set_vreg_raw(0, v0)?;

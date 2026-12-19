@@ -1654,6 +1654,23 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
     plan.loads.iter().map(|l| !refs.iter().any(|(p, o)| *p == l.ptr && *o >= l.offset && *o < l.offset + 4 * l.dwords)).collect()
 }
 
+/// A merged stage's front half jumping to its back half (sceAgcFuseShaderHalves): the hardware
+/// starts the stage with the back half's address in s[6:7], and the front half ends with
+/// `s_setpc_b64 s[6:7]`, nothing having written the pair; the back half, linked after it
+/// (`pcflow::link_decoded`), starts at the first instruction past the jump on a 256-byte boundary
+/// (program addresses are PGM_LO << 8). The indices of the jump and of that instruction.
+fn fused_jump(code: &[Inst], user_base: u16) -> Option<(usize, usize)> {
+    if user_base != 8 {
+        return None;
+    }
+    let i = code.iter().position(|x| x.enc == Enc::Sop1 && x.name() == Some("s_setpc_b64") && x.ssrc0() == 6)?;
+    if code[..i].iter().any(|x| crate::translate::writes_sgpr(x, 6) || crate::translate::writes_sgpr(x, 7)) {
+        return None;
+    }
+    let t = (i + 1..code.len()).find(|&j| code[j].pc > code[i].pc && code[j].pc % 256 == 0 && code[j].name() != Some("s_code_end"))?;
+    Some((i, t))
+}
+
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
 fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, thorough: bool, follow: bool, words: bool) -> Plan {
@@ -1703,6 +1720,11 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     if let Some(f) = &flow {
         starts.extend(f.starts.iter().filter_map(|pc| index.get(pc).copied()));
     }
+    let fused = fused_jump(code, user_base);
+    if let Some((j, t)) = fused {
+        starts.insert(t);
+        starts.insert(j + 1);
+    }
     let starts: Vec<usize> = starts.into_iter().collect();
     let block_at: HashMap<usize, usize> = starts.iter().enumerate().map(|(b, &s)| (s, b)).collect();
     let end = |b: usize| starts.get(b + 1).copied().unwrap_or(n);
@@ -1712,6 +1734,10 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
             let last = &code[e - 1];
             let mut v = Vec::new();
             if last.is_endpgm() {
+                return v;
+            }
+            if let Some((_, t)) = fused.filter(|&(j, _)| j == e - 1) {
+                v.push(block_at[&t]);
                 return v;
             }
             if let Some(ts) = flow.as_ref().and_then(|f| f.successors(last, code.get(e).map(|i| i.pc))) {
@@ -2361,6 +2387,8 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             let d = ins.sdst();
             let s = ins.ssrc0();
             match name {
+                // A jump writes no register (its SDST field is unused).
+                "s_setpc_b64" => {}
                 "s_getpc_b64" => {
                     let pc = ins.pc as u64 + 4;
                     st.set(d, Prov::PtrLo(Ptr::Pc(pc), 0));
@@ -3320,6 +3348,23 @@ mod tests {
         assert!(plan.resources.iter().any(|r| r.dwords[0] == Prov::User(0) && r.dwords[3] == Prov::User(3)), "{:?}", plan.resources);
         // Not for a stage whose user SGPRs start at s0.
         assert!(analyze(&code, 4, 0).user_reloads.is_empty());
+    }
+
+    /// The same reload in a back half linked after its front half's `s_setpc_b64 s[6:7]`.
+    #[test]
+    fn a_fused_back_half_is_analyzed_from_the_front_halfs_jump() {
+        // front: s_mov_b32 s8, 0; s_setpc_b64 s[6:7]; back (at 0x100): s_load_dwordx4 s[8:11], s[0:1], 0x0;
+        // buffer_load_dword v1, v0, s[8:11], 0 offen; s_endpgm
+        let front = crate::decode_program(&[0xbe88_0380, 0xbe80_2006]).unwrap();
+        assert_eq!(front[1].name(), Some("s_setpc_b64"));
+        let back = crate::decode_program(&[0xf408_0200, 0xfa00_0000, 0xe030_1000, 0x8002_0100, 0xbf81_0000]).unwrap();
+        let code = crate::pcflow::link_decoded(&front, &[(0x100, &back[..])]).unwrap();
+        let pcs: Vec<(u32, Option<&str>)> = code.iter().map(|i| (i.pc, i.name())).collect();
+        assert_eq!(fused_jump(&code, 8), Some((1, 2)), "{pcs:?}");
+        let plan = analyze(&code, 4, 8);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.user_reloads.get(&0x100), Some(&0), "{pcs:?} {plan:?}");
+        assert!(plan.resources.iter().any(|r| r.dwords[0] == Prov::User(0) && r.dwords[3] == Prov::User(3)), "{:?}", plan.resources);
     }
 
     /// A V# used only behind a branch is `conditional` (the program may end without it); one
