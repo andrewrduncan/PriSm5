@@ -855,6 +855,52 @@ pub fn misses() -> (u32, u64) {
     }
 }
 
+/// Where a ray tree began whose memory was gone when a ray walked it to `last` (GTA VI): its list
+/// of 8-byte entries read as zeros, without an end mark, up to the program's own limit of 65,535
+/// steps, 512 KiB on. (Trees lie on 64 KiB: 22 such addresses of two broken sessions, 2026-12-19,
+/// lay up to 0x270 under or 0x6d8 over a multiple of it.) An inference, for the log only.
+fn lost_tree(last: u64) -> Option<u64> {
+    ((last + 0x8000) & !0xffff).checked_sub(0x8_0000).filter(|&t| t >= 0x100_0000_0000)
+}
+
+#[cfg(test)]
+#[test]
+fn a_lost_tree_begins_512_kib_before_its_last_read() {
+    assert_eq!(lost_tree(0x4059_c86f_f98), Some(0x4059_c7f0_000));
+    assert_eq!(lost_tree(0x4059_c880_098), Some(0x4059_c800_000));
+    assert_eq!(lost_tree(0x4059_c870_6d8), Some(0x4059_c7f0_000));
+    assert_eq!(lost_tree(0x4010_e600_048), Some(0x4010_e580_000));
+    assert_eq!((lost_tree(0), lost_tree(0xc0)), (None, None));
+}
+
+/// What happened to the memory of `lost_tree`, and what is there now.
+fn lost_tree_line(last: u64) -> String {
+    let Some(t) = lost_tree(last) else { return String::new() };
+    let now = crate::mem::vma_label(t).map_or("nothing mapped".into(), |(a, b, l)| format!("{a:#x}+{b:#x} {l}"));
+    // (Its first words tell a tree from memory the title gave something else; the entry, whether
+    // the GPU reads that same memory.)
+    let words = peek_words(t).map_or("not readable".into(), |w| w.iter().map(|x| format!("{x:x}")).collect::<Vec<_>>().join(" "));
+    let entry = read_entry(t).map_or("none".into(), |e| format!("{e:#x}"));
+    format!("; a tree may have begun at {t:#x} (now {now}, its entry {entry}, its words {words}): {}", crate::hle::libs::ampr::history::of(t))
+}
+
+/// The 16 dwords at `a`, None where it cannot be read (no fault: the title may unmap it now).
+fn peek_words(a: u64) -> Option<[u32; 16]> {
+    use crate::platform::os::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
+    let (mut w, mut n) = ([0u32; 16], 0usize);
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), a as *const core::ffi::c_void, w.as_mut_ptr() as *mut core::ffi::c_void, 64, &mut n) } != 0;
+    (ok && n == 64).then_some(w)
+}
+
+#[cfg(test)]
+#[test]
+fn words_are_peeked_without_a_fault() {
+    let here: [u32; 16] = core::array::from_fn(|i| i as u32 + 7);
+    assert_eq!(peek_words(here.as_ptr() as u64), Some(here));
+    assert_eq!(peek_words(0x10), None);
+}
+
 /// Once a flip: the last guest address shaders read through the table without a mapping, when
 /// it changed, imported (`exec::import_missed`): programs that compute guest addresses
 /// (`Output::guest_reads`) find memory no buffer binding imported from then on. A read before
@@ -869,7 +915,7 @@ pub fn page_in_misses() {
     static LOGGED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
     if LOGGED[what as usize].fetch_add(1, Ordering::Relaxed) < 16 {
         let entry = if what == super::exec::Missed::Window { read_entry(last) } else { None };
-        crate::info!("gpu: guest page table: {last:#x} read unmapped by a shader ({n} such reads so far): {what:?}{}", entry.map_or(String::new(), |e| format!(", its entry {e:#x}")));
+        crate::info!("gpu: guest page table: {last:#x} read unmapped by a shader ({n} such reads so far): {what:?}{}; {}{}; batch {} completed", entry.map_or(String::new(), |e| format!(", its entry {e:#x}")), crate::hle::libs::ampr::history::of(last), lost_tree_line(last), super::exec::completed_seq());
     }
 }
 
