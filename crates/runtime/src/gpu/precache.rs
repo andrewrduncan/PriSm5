@@ -536,25 +536,27 @@ impl Cache {
         Arc::strong_count(&self.chunks[k].chunk) == 1
     }
 
-    /// While video memory is short: chunks past `SHORT_CHUNKS` that no batch binds go back, the
-    /// one filled longest ago first, with their entries (copied again at their next use).
+    /// While video memory is short: a chunk past `SHORT_CHUNKS` that no batch binds goes back,
+    /// the one filled longest ago, with its entries (copied again at their next use). One a call:
+    /// the recording threads wait for the cache's lock meanwhile.
     fn give_back(&mut self) {
-        while self.chunks.len() > SHORT_CHUNKS {
-            let cur = self.current.map(|c| c.0);
-            let Some(k) = (0..self.chunks.len()).filter(|&k| Some(k) != cur && self.unbound(k)).min_by_key(|&k| self.chunks[k].filled) else { return };
-            if !self.evict(k) {
-                return;
-            }
-            let n = self.chunks.len();
-            self.chunks.swap_remove(k);
-            for e in self.entries.values_mut() {
-                e.slot = slot_after(e.slot, k, n);
-            }
-            if let Some(c) = &mut self.current {
-                c.0 = slot_after(c.0, k, n);
-            }
-            GIVEN_BACK.fetch_add(1, Ordering::Relaxed);
+        if self.chunks.len() <= SHORT_CHUNKS {
+            return;
         }
+        let cur = self.current.map(|c| c.0);
+        let Some(k) = (0..self.chunks.len()).filter(|&k| Some(k) != cur && self.unbound(k)).min_by_key(|&k| self.chunks[k].filled) else { return };
+        if !self.evict(k) {
+            return;
+        }
+        let n = self.chunks.len();
+        self.chunks.swap_remove(k);
+        for e in self.entries.values_mut() {
+            e.slot = slot_after(e.slot, k, n);
+        }
+        if let Some(c) = &mut self.current {
+            c.0 = slot_after(c.0, k, n);
+        }
+        GIVEN_BACK.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Space for `n` bytes (256-byte aligned) in the chunk being filled, a
