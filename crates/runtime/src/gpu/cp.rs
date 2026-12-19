@@ -2141,6 +2141,14 @@ fn empty_index_args(w: &[u32; 5]) -> bool {
     w[0] == 0
 }
 
+/// Whether such records are dropped at once (`DS_DROP_EMPTY_ARGS=0`: read again, as before). A
+/// record read before this frame's culling wrote it is last frame's (review R2-7): the switch
+/// tells such a lost draw from others in one run.
+fn drop_empty_args() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_DROP_EMPTY_ARGS").map_or(true, |v| v != "0"))
+}
+
 fn promises_on() -> bool {
     super::tune::promises()
 }
@@ -6781,7 +6789,7 @@ impl Cp {
         if !self.index_args_past(&w) {
             return Some(w);
         }
-        if empty_index_args(&w) {
+        if drop_empty_args() && empty_index_args(&w) {
             ARGS_BEYOND[2].fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -9501,6 +9509,10 @@ mod tests {
     #[test]
     fn an_empty_indexed_record_past_its_buffer_is_dropped_at_once() {
         use std::sync::atomic::Ordering;
+        if !super::drop_empty_args() {
+            assert!(super::empty_index_args(&[0, 1, 0x7fff_ffff, 0, 0]));
+            return;
+        }
         let mut cp = super::Cp::new("test-gfx", false);
         cp.index_count = 717_312;
         let before = super::ARGS_BEYOND[2].load(Ordering::Relaxed);
