@@ -7004,7 +7004,7 @@ impl Cp {
         {
             static LOGGED: AtomicU64 = AtomicU64::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
-                crate::info!("gpu[{}]: tessellated draw: {patches} patches of {in_cp} control points (out {out_cp}), {ppt} a threadgroup, domain {domain}, topology {topology}, TF_PARAM {tf:#x}, HS user SGPRs {hs_user}, DS {ds_user}, off-chip slots of {} bytes", self.name, 1u32 << slot_log2);
+                crate::info!("gpu[{}]: tessellated draw: {patches} patches of {in_cp} control points (out {out_cp}), {ppt} a threadgroup, domain {domain}, topology {topology}, TF_PARAM {tf:#x}, HS user SGPRs {hs_user}, DS {ds_user}, off-chip slots of {} bytes; USER_DATA_ADDR HS {:#x}:{:#x} GS {:#x}:{:#x}", self.name, 1u32 << slot_log2, self.reg(Space::Sh, 0x103), self.reg(Space::Sh, 0x102), self.reg(Space::Sh, 0x83), self.reg(Space::Sh, 0x82));
             }
         }
         TESS_DRAWS.fetch_add(1, Ordering::Relaxed);
