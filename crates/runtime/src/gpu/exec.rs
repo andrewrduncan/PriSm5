@@ -6615,7 +6615,7 @@ const POOL_TYPES: [hal::DescKind; 5] = [hal::DescKind::StorageBuffer, hal::DescK
 pub(super) fn explain_wait(queue: &str, c: (u64, u64), stages: &[&Prepared]) {
     static SAVED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
     for p in stages {
-        let hits: Vec<String> = shaders::read_sources(p).into_iter().filter(|(_, a, n)| *a < c.0 + c.1 && c.0 < a + n).map(|(d, a, n)| format!("{d} @{a:#x}+{n:#x}")).collect();
+        let hits: Vec<String> = shaders::read_origins(p).into_iter().filter(|(_, a, n)| *a < c.0 + c.1 && c.0 < a + n).map(|(d, a, n)| format!("{d} @{a:#x}+{n:#x}")).collect();
         if hits.is_empty() {
             continue;
         }
