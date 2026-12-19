@@ -130,6 +130,29 @@ fn textures_written_again_and_again_are_live() {
     assert!(!r.live(900));
 }
 
+/// A memo made for one call (stale) misses under its own reason (8), apart from the GPU-written
+/// images' generation (3); a current one holds.
+#[test]
+fn a_memo_for_one_call_misses_apart_from_generation_moves() {
+    use std::sync::atomic::Ordering::Acquire;
+    let t = Tsharp { base: 0x7_7000_0000, ..Tsharp::decode(&[0; 8]) };
+    let m = ViewMemo {
+        frame: 5,
+        gpu_gen: GPU_IMAGES_GEN.load(Acquire),
+        base_gen: base_gen(t.base).load(Acquire),
+        region: None,
+        region_gen: 0,
+        stale: false,
+        view: hal::ImageView::default(),
+        image: hal::Image::default(),
+        used: UseStamp::new(5),
+    };
+    assert_eq!(m.miss(&t, 5, false), 0);
+    assert_eq!(ViewMemo { stale: true, ..m }.miss(&t, 5, false), 8);
+    assert_eq!(ViewMemo { gpu_gen: m.gpu_gen.wrapping_sub(1), ..m }.miss(&t, 5, false), 3);
+    assert_eq!(m.miss(&t, 6, false), 2);
+}
+
 /// `DS_CMP_ALWAYS=1` (diagnosis): comparison samplers always pass (`ImageCache::sampler`).
 fn cmp_always() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -138,13 +161,15 @@ fn cmp_always() -> bool {
 
 impl ViewMemo {
     /// 0 when it holds for `t` in `frame`, else why not (`memo_note`'s kinds: 2 another frame,
-    /// 3 the GPU-written images changed (or it was made stale), 7 an image at its address
-    /// changed, 4 its region changed).
+    /// 3 the GPU-written images changed, 8 it was made for one call (stale), 7 an image at its
+    /// address changed, 4 its region changed).
     fn miss(&self, t: &Tsharp, frame: u64, any_frame: bool) -> usize {
         use std::sync::atomic::Ordering::Acquire;
         if !(any_frame || self.frame == frame) {
             2
-        } else if self.stale || self.gpu_gen != GPU_IMAGES_GEN.load(Acquire) {
+        } else if self.stale {
+            8
+        } else if self.gpu_gen != GPU_IMAGES_GEN.load(Acquire) {
             3
         } else if self.base_gen != base_gen(t.base).load(Acquire) {
             7
@@ -900,8 +925,9 @@ fn tls<R>(f: impl FnOnce(&mut Tls) -> R) -> R {
 /// not memoized, other frame, image-cache generation moved, write-tracking
 /// generation moved], key lookups [hit, miss], and the generations at the
 /// last `profile reset` [lookup, tracking].
-/// [7]: views missed as an image at their address changed (split from [3]).
-static MEMO_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// [7]: views missed as an image at their address changed (split from [3]); [8]: as their memo
+/// was made for one call only (`ViewMemo::stale`, split from [3]).
+static MEMO_STATS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 static GPU_GEN_AT_RESET: [std::sync::atomic::AtomicU64; GPU_GEN_CAUSES.len()] = [const { std::sync::atomic::AtomicU64::new(0) }; GPU_GEN_CAUSES.len()];
 static MEMO_GENS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 static TRACK_WHY_AT_RESET: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
@@ -931,12 +957,13 @@ pub fn reset_memo_stats() {
 pub fn memo_stats_line() -> String {
     let s: Vec<u64> = MEMO_STATS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
     format!(
-        "    image memos: views hit {}, missed {} (not memoized {}, other frame {}, GPU-written images changed {}, an image at the address changed {}, write tracking changed {}); GPU-written images' generation moved by: {}; keys hit {}, missed {}; generations since reset: image cache {}, write tracking {} (forced dirty, page not writable, CPU write fault, host write, GPU write, remap: {:?})\n",
+        "    image memos: views hit {}, missed {} (not memoized {}, other frame {}, GPU-written images changed {}, made for one call (no tracked region known: aliases, new images) {}, an image at the address changed {}, write tracking changed {}); GPU-written images' generation moved by: {}; keys hit {}, missed {}; generations since reset: image cache {}, write tracking {} (forced dirty, page not writable, CPU write fault, host write, GPU write, remap: {:?})\n",
         s[0],
-        s[1] + s[2] + s[3] + s[4] + s[7],
+        s[1] + s[2] + s[3] + s[4] + s[7] + s[8],
         s[1],
         s[2],
         s[3],
+        s[8],
         s[7],
         s[4],
         GPU_GEN_CAUSES
