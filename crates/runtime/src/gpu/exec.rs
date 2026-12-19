@@ -17038,7 +17038,9 @@ impl Exec {
         // (Each names its image: GTA VI out of video memory for 28 minutes, 2026-12-19, logged
         // 863,418 of these, 300 MB, and every queue kept each text.)
         if no_memory(&msg) {
-            match NO_MEMORY.lock().next(NO_MEMORY_T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64) {
+            let ms = NO_MEMORY_T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+            let n = NO_MEMORY.lock().next(ms);
+            match n {
                 Some(0) => crate::warn!("gpu[{}]: {msg}", self.name),
                 Some(n) => crate::warn!("gpu[{}]: {n} more times no memory for an image, the last: {msg}", self.name),
                 None => {}

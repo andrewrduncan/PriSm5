@@ -10409,6 +10409,9 @@ impl Images {
         // [images, MiB, of them written over since, MiB] per age.
         let mut t = [[0u64; 4]; AGES.len()];
         let mut rest = [0u64; 2];
+        // Those unused the longest: what they are, and whether the title still has their memory
+        // mapped (one whose memory is gone cannot be read again as it is).
+        let mut old: Vec<(u64, u64, &ImageKey, bool)> = Vec::new();
         for (k, i) in self.map.iter().filter(|(_, i)| i.bytes >= RETIRE_FROM) {
             if !i.gpu_written {
                 rest[0] += 1;
@@ -10418,6 +10421,10 @@ impl Images {
             let b = &mut t[AGES.iter().position(|&a| frame.saturating_sub(i.used.get()) <= a).unwrap_or(AGES.len() - 1)];
             b[0] += 1;
             b[1] += i.bytes;
+            let unused = frame.saturating_sub(i.used.get());
+            if unused > AGES[3] {
+                old.push((i.bytes, unused, k, crate::mem::mapped(k.base, if i.span > 0 { i.span } else { i.bytes })));
+            }
             if over.contains(k) {
                 b[2] += 1;
                 b[3] += i.bytes;
@@ -10426,7 +10433,15 @@ impl Images {
         let names = ["2 flips", "10", "30", "120", "longer"];
         let parts: Vec<String> =
             names.iter().zip(t).map(|(n, b)| format!("{n}: {} ({} MiB; written over since {}, {} MiB)", b[0], b[1] >> 20, b[2], b[3] >> 20)).collect();
-        format!("large GPU-written images by last use within {}; other large images {} ({} MiB)", parts.join(", "), rest[0], rest[1] >> 20)
+        old.sort_unstable_by_key(|o| std::cmp::Reverse(o.0));
+        let gone = old.iter().filter(|o| !o.3).fold((0u64, 0u64), |a, o| (a.0 + 1, a.1 + o.0));
+        let most: Vec<String> = old
+            .iter()
+            .take(8)
+            .map(|(b, f, k, m)| format!("{:#x} {}x{}x{} {:?} {} MiB {f} flips{}", k.base, k.width, k.height, k.layers, k.format, b >> 20, if *m { "" } else { " unmapped" }))
+            .collect();
+        let most = if most.is_empty() { String::new() } else { format!("; of the longest unused {} ({} MiB) no longer mapped, the largest: {}", gone.0, gone.1 >> 20, most.join(", ")) };
+        format!("large GPU-written images by last use within {}{most}; other large images {} ({} MiB)", parts.join(", "), rest[0], rest[1] >> 20)
     }
 
     /// `superseded` by images written since, and unused for `age` flips.
