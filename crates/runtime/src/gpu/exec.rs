@@ -5882,7 +5882,7 @@ fn dispatch_barrier_diag() -> u64 {
     *M.get_or_init(|| std::env::var("DS_DISPATCH_BARRIER").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// `DS_WAIT_LAZY=1` (or `tune skip_free 1`): a wait on a label this batch writes asks for the
+/// `DS_WAIT_LAZY=1` (or `tune skip_free` 1, or 2 on the graphics queue): a wait on a label this batch writes asks for the
 /// barrier ([`lazy_barriers`]) instead of recording it at once.
 fn wait_lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -21791,7 +21791,10 @@ impl Exec {
             let lazy = cpw_lazy_here();
             // (The counts come from shaders of this batch.)
             let counts = matches!(what, CpData::Gds(_));
-            let before = !lazy || counts || self.barrier_wanted || self.written_since_barrier(a, bytes) || self.cpw_overlaps(a, bytes);
+            // (What a copy reads counts like what it writes.)
+            let source = if let CpData::Copy(src) = what { Some(src) } else { None };
+            let touched = |x: u64| self.written_since_barrier(x, bytes) || self.cpw_overlaps(x, bytes);
+            let before = !lazy || counts || self.barrier_wanted || touched(a) || source.is_some_and(touched);
             // (Right after front end 2's write-back none: see above.)
             if after_scatter && !seg_stamps() {
                 EOP_LIGHT[3].fetch_add(1, Ordering::Relaxed);
@@ -21809,6 +21812,10 @@ impl Exec {
             if lazy {
                 self.cpw_open.push((a, bytes));
                 CPW_LAZY[1].fetch_add(1, Ordering::Relaxed);
+                if let (Some(src), Some(v)) = (source, self.since_reads.as_mut()) {
+                    // (A dispatch that writes the source comes after: `dispatch_hazard`.)
+                    v.push((src, bytes));
+                }
             } else {
                 self.barrier();
                 self.barrier_wanted = false;
@@ -21869,7 +21876,7 @@ impl Exec {
     /// (and everything before it), as the wait makes it on the console.
     pub fn order_after_open_writes(&mut self) {
         if std::mem::take(&mut self.eop_unordered) {
-            if wait_lazy() && lazy_barriers() {
+            if (wait_lazy() || self.skip_free && super::tune::skip_free() == 2) && lazy_barriers() {
                 // (Recorded with the next work, which knows what it touches.)
                 self.barrier_wanted = true;
             } else {
