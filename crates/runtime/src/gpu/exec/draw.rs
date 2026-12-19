@@ -233,7 +233,7 @@ impl DrawDelta {
 
 /// `DS_TABLE_DELTA=1` (off by default): draws whose stages have an image table can be buffer-delta
 /// draws too, when every entry is the draw before's. Their tables are bound again without a lookup
-/// when they came from the view memo (`exec::table_memo_on`), else looked up as for any draw.
+/// when they came from the view memo (`tune table_views`), else looked up as for any draw.
 /// Wolverine: nearly every draw has a table, and about half of the descriptor sets written differ
 /// from the one before them in buffers only.
 fn table_delta_on() -> bool {
