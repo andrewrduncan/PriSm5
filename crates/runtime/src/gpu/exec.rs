@@ -9985,6 +9985,12 @@ impl RangeLog {
                 return false;
             }
             let (first, last) = (a >> PAGE_SHIFT, (a + n - 1) >> PAGE_SHIFT);
+            if first == last {
+                // Most descriptor reads are within a page (and thus within
+                // one 4 MiB block).
+                return self.page(first).load(Ordering::SeqCst) > done
+                    || block(&self.big, &self.span.big, a >> COARSE_SHIFT).load(Ordering::SeqCst) > done;
+            }
             let coarse = |b: &[AtomicU64; COARSE_BUCKETS], e: &[AtomicU64; SPAN_BLOCKS]| {
                 let (c0, c1) = (a >> COARSE_SHIFT, (a + n - 1) >> COARSE_SHIFT);
                 c1 - c0 >= COARSE_BUCKETS as u64 || (c0..=c1).any(|p| block(b, e, p).load(Ordering::SeqCst) > done)
@@ -10058,8 +10064,9 @@ impl RangeLog {
     fn latest(&self, reads: &[(u64, u64)]) -> Option<u64> {
         let done = done_seq();
         // (Counted with `DS_LOG_STATS=1`: shared counters cost the lookups.)
+        let stats = log_stats_on();
         let count = |k: usize| {
-            if log_stats_on() {
+            if stats {
                 self.stats[k].fetch_add(1, Ordering::Relaxed);
             }
         };
