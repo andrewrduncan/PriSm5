@@ -20,6 +20,60 @@ struct Program {
 static PROGRAMS: Mutex<Option<HashMap<u64, Program>>> = Mutex::new(None);
 static PLANS: Mutex<Option<HashMap<u64, Arc<Plan>>>> = Mutex::new(None);
 static TRANSLATIONS: Mutex<Option<HashMap<(u64, u64), Arc<Translated>>>> = Mutex::new(None);
+
+/// The plans being made now (`plan_once`).
+static PLANNING: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+static PLANNED: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// The plan `key` of `PLANS`, made by `make` when it is not there: by one thread, the others that
+/// want it meanwhile wait for it. (Several preparations of a new program start together; each
+/// analysed it, for up to half a second: 26 to 41 of the ~280 large programs of GTA VI's opening.)
+/// `make` takes no lock.
+fn plan_once(key: u64, make: impl FnOnce() -> Plan) -> Arc<Plan> {
+    struct Making(u64);
+    impl Drop for Making {
+        fn drop(&mut self) {
+            PLANNING.lock().remove(&self.0);
+            PLANNED.notify_all();
+        }
+    }
+    let mut g = PLANNING.lock();
+    loop {
+        // (With `PLANNING` held: a plan is kept before its maker leaves the set.)
+        if let Some(p) = PLANS.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
+            return p;
+        }
+        if g.insert(key) {
+            break;
+        }
+        PLANNED.wait(&mut g);
+    }
+    drop(g);
+    let _making = Making(key);
+    let p = Arc::new(make());
+    PLANS.lock().get_or_insert_with(HashMap::new).insert(key, p.clone());
+    p
+}
+
+#[cfg(test)]
+#[test]
+fn a_plan_is_made_once() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    // (A key no program has in the tests.)
+    const KEY: u64 = 0x9137_0000_0000_0001;
+    let made = AtomicU32::new(0);
+    let make = || {
+        made.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        Plan::default()
+    };
+    let plans: Vec<Arc<Plan>> = std::thread::scope(|s| (0..4).map(|_| s.spawn(|| plan_once(KEY, make))).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect());
+    assert_eq!(made.load(Ordering::Relaxed), 1);
+    assert!(plans.iter().all(|p| Arc::ptr_eq(p, &plans[0])));
+    // One that fails leaves the next to make it.
+    assert!(std::panic::catch_unwind(|| plan_once(KEY + 1, || panic!("a test's"))).is_err());
+    plan_once(KEY + 1, Plan::default);
+}
 /// Translations at least this large are logged with their program saved
 /// (`prepare`), once per program address.
 const BIG_SPIRV_WORDS: usize = 40_000;
@@ -5587,8 +5641,7 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Sp
         Some(p) => p,
         None => {
             let i = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-            let p = Arc::new(rdna::analysis::analyze_opts(&i, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), gpu_lengths()));
-            PLANS.lock().get_or_insert_with(HashMap::new).insert(plan_key, p.clone());
+            let p = plan_once(plan_key, || rdna::analysis::analyze_opts(&i, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), gpu_lengths()));
             insts = Some(i);
             p
         }
@@ -5638,11 +5691,7 @@ pub(crate) fn stage_plan(addr: u64, user_sgprs: u16, user_base: u16) -> Result<(
     let cached = PLANS.lock().as_ref().and_then(|m| m.get(&plan_key).cloned());
     let plan = match cached {
         Some(p) => p,
-        None => {
-            let p = Arc::new(rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, salted(plan_key, code_hash, user_sgprs, user_base), gpu_lengths()));
-            PLANS.lock().get_or_insert_with(HashMap::new).insert(plan_key, p.clone());
-            p
-        }
+        None => plan_once(plan_key, || rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, salted(plan_key, code_hash, user_sgprs, user_base), gpu_lengths())),
     };
     if let Some(why) = refused(&plan) {
         return Err(why);
@@ -6466,13 +6515,15 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     let plan = match cached {
         Some(p) => p,
         None => {
-            let t0 = std::time::Instant::now();
-            let p = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), gpu_lengths()));
-            let ms = t0.elapsed().as_millis();
-            if ms >= 100 {
-                crate::info!("{:?} shader {addr:#x}: analysis took {ms} ms ({} instructions)", spec.stage, insts.len());
-            }
-            PLANS.lock().get_or_insert_with(HashMap::new).insert(plan_key, p.clone());
+            let p = plan_once(plan_key, || {
+                let t0 = std::time::Instant::now();
+                let p = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), gpu_lengths());
+                let ms = t0.elapsed().as_millis();
+                if ms >= 100 {
+                    crate::info!("{:?} shader {addr:#x}: analysis took {ms} ms ({} instructions)", spec.stage, insts.len());
+                }
+                p
+            });
             let p = std::rc::Rc::new(p);
             LOCAL_PLANS.with(|c| c.borrow_mut().insert(plan_key, p.clone()));
             p
