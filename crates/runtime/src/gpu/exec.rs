@@ -3717,13 +3717,14 @@ fn evict_cold_imports() {
     let droppable = |s: &Span, flips: u32| s.valid && window_cold(s.start, s.end, flips, oldest_open) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b);
     // By what dropping frees (`chunks_to_drop`). When the coldest (`flips`) free less than wanted,
     // the less cold go too, down to `EVICT_MIN_FLIPS`; ageing takes `TRIM_PASS` a pass.
-    let by_chunk = |g: &[Span]| {
+    let by_chunk = |g: &[Span], chunks: &HashMap<(u64, hal::Buffer), Vec<(u64, u64)>>| {
         let want = if trimming { TRIM_PASS } else { excess };
         let held: Vec<Vec<(u64, u64)>> = g
             .iter()
             .enumerate()
             .map(|(i, s)| {
-                let v = hal::shared_memories(s.buffer, s.mem);
+                // (One listed since is in use, and its chunk stays with it whatever is dropped.)
+                let v = chunks.get(&(s.start, s.buffer)).cloned().unwrap_or_default();
                 if v.is_empty() { vec![(u64::MAX - i as u64, s.end - s.start)] } else { v }
             })
             .collect();
@@ -3740,11 +3741,13 @@ fn evict_cold_imports() {
     };
     // (Cold windows in chunks that others keep are there at every pass: the write lock only when
     // some chunk can go.)
-    // (The choice made here, outside the write lock: it asks for each window's chunks under the
-    // chunk list's lock, which is held while one is imported.)
+    // (Each window's chunks asked for with the list unlocked: that takes the chunk list's lock,
+    // which is held while one is imported, and whoever waited for this list would wait too.)
     let (picked, freed, came_to) = if short || trimming {
+        let windows: Vec<_> = spans_read().iter().map(|s| (s.start, s.buffer, s.mem)).collect();
+        let chunks = windows.into_iter().map(|(a, b, m)| ((a, b), hal::shared_memories(b, m))).collect();
         let g = spans_read();
-        let (c, sum, f) = by_chunk(&g);
+        let (c, sum, f) = by_chunk(&g, &chunks);
         if c.is_empty() {
             return;
         }
