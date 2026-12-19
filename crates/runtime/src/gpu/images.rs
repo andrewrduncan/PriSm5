@@ -8928,6 +8928,14 @@ impl Images {
         }
     }
 
+    /// Whether T# `t`'s image is the GPU's but not known to have metadata `meta`, as no target was
+    /// bound with it: one first bound to be stored into, its clear not taken then. A fill of the
+    /// metadata finds no image, so it would go without every later clear too (GTA VI's four, for
+    /// the 15 minutes of that run).
+    fn misses_clears(&self, t: &Tsharp, meta: u64) -> bool {
+        !self.meta_of.contains_key(&meta) && Self::key_of(t).is_some_and(|k| clearable(&k, t) && self.map.get(&k).is_some_and(|i| i.gpu_written))
+    }
+
     /// For a parallel recorder, which cannot take a clear (`claim_cleared`: it would be recorded
     /// before the work ahead of the recorder's): whether T# `t`, whose metadata was filled
     /// (`is_filled`), has one to be taken, so that the command is left to the command processor.
@@ -8938,7 +8946,7 @@ impl Images {
     /// first, in the runs before and after, it took the clears.
     pub(super) fn clear_waits(&self, t: &Tsharp) -> bool {
         let Some(meta) = t.metadata() else { return false };
-        if !self.reads_guest(t) {
+        if !self.reads_guest(t) && !self.misses_clears(t, meta) {
             // (The GPU's already: its fills are noted as its clears. Not asked for again.)
             take_filled(t);
             return false;
@@ -8955,7 +8963,8 @@ impl Images {
     pub(super) fn claim_cleared(&mut self, t: &Tsharp) -> bool {
         let Some(meta) = t.metadata() else { return false };
         let Some(key) = Self::key_of(t).filter(|k| clearable(k, t)) else { return false };
-        if !self.reads_guest(t) {
+        let owned = self.misses_clears(t, meta);
+        if !owned && !self.reads_guest(t) {
             return false;
         }
         let count = |k: usize| {
@@ -8967,7 +8976,7 @@ impl Images {
         if !plain_clear_code(word) {
             return count(2);
         }
-        if self.take_for_gpu(key, t) != Some(true) {
+        if !owned && self.take_for_gpu(key, t) != Some(true) {
             return count(3);
         }
         merge_clear(&mut self.pending_clears, key, meta, Some(word), 0);

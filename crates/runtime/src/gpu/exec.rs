@@ -21632,7 +21632,7 @@ impl Exec {
                         return false;
                     }
                 } else if super::images::take_filled(t) {
-                    super::images::with(|im| im.reads_guest(t) && im.claim_cleared(t));
+                    super::images::with(|im| im.claim_cleared(t));
                 }
             }
         }
