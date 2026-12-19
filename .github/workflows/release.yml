@@ -1,7 +1,7 @@
 # The player packages for Windows, Linux and macOS (docs/building.md, "Packages and CI").
 #
 # - Each holds PriSm5 OS (docs/prism5-os.md), PriSm5's app, and the game: scripts/package.ps1
-#   (Windows), scripts/package-unix.sh (macOS: PriSm5 OS.app; Linux).
+#   (Windows), scripts/package-unix.sh (macOS: PriSm5.app; Linux).
 #
 # - Windows and Linux on GitHub's runners; macOS on the project's own Mac mini, a self-hosted
 #   runner labelled [self-hosted, macOS, ARM64] (docs/setup-app-runner.md registers it).

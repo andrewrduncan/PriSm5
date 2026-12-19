@@ -45,7 +45,7 @@ Captured from PriSm5's own game window (more in the [compatibility list](docs/co
 
 The [compatibility list](docs/compatibility.md) says what each status means, what was tested, when and on which machine, and the known problems. The [GPU coverage page](docs/gpu-coverage.md) shows which of the PS5's GPU instructions and features PriSm5 handles.
 
-Apart from Demon's Souls, these games have only run on Linux and have no profile yet. Any other PS5 game can be chosen too: like them, it runs on the shared layer alone, with no fixes of its own, and the setup says it is untested. A game gets a profile (its title ids, its tested version and any fixes it needs) once it has been dumped and played.
+Apart from Demon's Souls, these games have only run on Linux and have no profile yet. Any other PS5 game can be chosen too: like them, it runs on the shared layer alone, with no fixes of its own, and the app says it is untested. A game gets a profile (its title ids, its tested version and any fixes it needs) once it has been dumped and played.
 
 ### Which games first
 
