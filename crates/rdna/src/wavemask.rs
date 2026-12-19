@@ -415,9 +415,9 @@ fn effects_opts(ins: &Inst, wave64: bool, partial: bool) -> Fx {
     fx
 }
 
-/// The effects as far as reads of mask *values* go: branches, EXEC updates
-/// (saveexec) and SCC tests of masks are left out (lane-by-lane emulation
-/// keeps them right: each invocation follows its own lane).
+/// The effects as far as reads of mask *values* go: branches and EXEC updates
+/// (saveexec) are left out (lane-by-lane emulation keeps them right: each
+/// invocation follows its own lane).
 fn value_effects(ins: &Inst, wave64: bool) -> Fx {
     let mut fx = effects(ins, wave64);
     let name = ins.base_name().unwrap_or("");
@@ -425,9 +425,21 @@ fn value_effects(ins: &Inst, wave64: bool) -> Fx {
     if matches!(ins.enc, Enc::Sopp | Enc::Sopc) || exec_update {
         fx.whole.clear();
     }
-    fx.whole.retain(|&r| r != SCC);
-    fx.prop.retain(|&(_, d)| d != SCC);
+    // (The condition code of a mask operation taken as data, by a select, a sum with a carry
+    // or a vector instruction's operand, is a value read: each lane alone has its own bit's,
+    // the wave's is of all lanes. Branches stay left out. `DS_SCC_VALUES=0`: left out too, as
+    // before 2026-12-19; generated cases, `conformance::masks`, found it: 111 of 130 that
+    // failed on a card pass.)
+    if !scc_values() {
+        fx.whole.retain(|&r| r != SCC);
+        fx.prop.retain(|&(_, d)| d != SCC);
+    }
     fx
+}
+
+fn scc_values() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("DS_SCC_VALUES").ok().as_deref() != Some("0"))
 }
 
 /// Masks spilled to a lane of a VGPR (`v_writelane_b32 v20, s7, 27`) and read back
