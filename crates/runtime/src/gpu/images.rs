@@ -3921,6 +3921,7 @@ impl Batched {
     fn submit_open(&mut self) {
         let Some((cmd, fence, held, bytes)) = self.open.take() else { return };
         hal::end(cmd).ok();
+        super::exec::sent_unstamped();
         match hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)) {
             Ok(()) => {
                 self.inflight.push_back((cmd, fence, held, bytes));
@@ -4001,17 +4002,15 @@ fn record_batched(staging: Option<(hal::Buffer, hal::Memory)>, bytes: u64, f: &d
 /// Submits the shared upload command buffer to the main queue if one is
 /// open (`tune upload_batch`: ahead of every batch, `exec::submit_batch`,
 /// and of the cache's own submissions), and frees what completed ones held.
-pub fn flush_uploads() -> bool {
+pub fn flush_uploads() {
     let _trace = super::timeline::section("submit uploads");
     if BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-        return false;
+        return;
     }
     let mut g = BATCHED.lock();
-    let Some(b) = g.as_mut() else { return false };
-    let any = b.open.is_some();
+    let Some(b) = g.as_mut() else { return };
     b.submit_open();
     b.reap(u64::MAX);
-    any
 }
 
 /// Pages of a texture are checked for CPU writes in SLICES interleaved
@@ -6864,6 +6863,7 @@ impl Images {
             f(cmd);
             stamp(cmd, qp, 1);
             hal::end(cmd).ok();
+            super::exec::sent_unstamped();
             let r = match wait {
                 Some((sem, v)) => hal::submit(hal::Queue::Main, &[cmd], &[(sem, v, hal::Wait::All)], &[], Some(fence)),
                 None => hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)),
@@ -6906,6 +6906,7 @@ impl Images {
             f(self.cmd);
             stamp(self.cmd, self.qp, 1);
             hal::end(self.cmd).ok();
+            super::exec::sent_unstamped();
             let r = match wait {
                 Some((sem, v)) => hal::submit(hal::Queue::Main, &[self.cmd], &[(sem, v, hal::Wait::All)], &[], Some(self.fence)),
                 None => hal::submit(hal::Queue::Main, &[self.cmd], &[], &[], Some(self.fence)),

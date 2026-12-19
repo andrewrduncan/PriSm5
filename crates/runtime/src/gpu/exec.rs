@@ -6077,8 +6077,8 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
     } else {
         super::pagetable::pending_for(seq, XQ_SUBMITTED.load(Ordering::Acquire))?
     };
-    let uploads = super::images::flush_uploads();
-    note_unstamped(seq, table.is_some() || uploads);
+    super::images::flush_uploads();
+    note_unstamped(seq, table.is_some());
     SUBMIT_KIND.with(|k| k.set(if xpre.is_some() { 1 } else if wait > 0 { 2 } else { 0 }));
     let tl = hal::timelines();
     let mut wait = wait;
@@ -6492,8 +6492,8 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                     return;
                 }
             };
-            let uploads = super::images::flush_uploads();
-            note_unstamped(specs[i].0, table.is_some() || uploads);
+            super::images::flush_uploads();
+            note_unstamped(specs[i].0, table.is_some());
             let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
             let cmds: Vec<hal::CmdBuffer> = match group_pre {
                 Some(p) => table.into_iter().chain(p).chain([first_cmd]).collect(),
@@ -6528,8 +6528,8 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         };
         // (Texture uploads recorded batched ahead of them, as `submit_batch`
         // has them: the batches may use those images.)
-        let uploads = super::images::flush_uploads();
-        note_unstamped(specs[i].0, table.is_some() || uploads);
+        super::images::flush_uploads();
+        note_unstamped(specs[i].0, table.is_some());
         let mut cmds: Vec<Vec<hal::CmdBuffer>> = specs[i..j].iter().map(|(_, s)| s.pre.into_iter().chain([s.cmd]).collect()).collect();
         if let Some(t) = table {
             cmds[0].insert(0, t);
@@ -13617,9 +13617,18 @@ const GAP_REST: [u64; 4] = [20, 50, 150, 500];
 /// Batches page table updates or texture uploads went ahead of, of late (profiling).
 static UNSTAMPED: Mutex<std::collections::VecDeque<u64>> = Mutex::new(std::collections::VecDeque::new());
 
-/// Work without timestamps goes ahead of batch `seq`, if `any`.
+/// Uploads or page table updates went to the main queue on their own since the last batch did.
+static UNSTAMPED_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Work that is no batch's goes to the main queue now (`note_unstamped` of the next batch).
+pub(super) fn sent_unstamped() {
+    UNSTAMPED_SENT.store(true, Ordering::Relaxed);
+}
+
+/// Batch `seq` is next on the main queue: work without timestamps goes ahead of it if `any`, or
+/// if some was sent since the batch before (`sent_unstamped`).
 fn note_unstamped(seq: u64, any: bool) {
-    if any && profiling() {
+    if (UNSTAMPED_SENT.swap(false, Ordering::Relaxed) || any) && profiling() {
         let mut g = UNSTAMPED.lock();
         if g.len() >= 4096 {
             g.pop_front();

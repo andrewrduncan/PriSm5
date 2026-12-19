@@ -613,6 +613,7 @@ pub(super) fn submit_pending(cwait: u64) -> Result<(), String> {
     let mut u = UPDATER.lock();
     let Some((cmd, staging)) = record_pending(&mut u)? else { return Ok(()) };
     let fence = hal::create_fence(false).map_err(|e| format!("page table fence: {e}"))?;
+    super::exec::sent_unstamped();
     match hal::timelines().compute {
         Some(t) if cwait > hal::timeline_value(t) => hal::submit(hal::Queue::Main, &[cmd], &[(t, cwait, hal::Wait::All)], &[], Some(fence))?,
         _ => hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence))?,
