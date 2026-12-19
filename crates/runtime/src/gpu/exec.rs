@@ -1374,6 +1374,60 @@ fn stored_range(plan: &rdna::analysis::Plan, i: usize, res: &Resolved, base: u64
     }
 }
 
+/// The memory a written buffer reaches: (address, bytes). One without a size reaches to the end of
+/// its mapping (at most `UNBOUNDED_MAX`), one past its mapping to that end.
+fn written_view(res: &Resolved) -> Option<(u64, u64)> {
+    let (base, size) = match res {
+        Resolved::Buffer(v) => (v.base, v.byte_size()),
+        Resolved::Global(a, n) => (*a, *n),
+        _ => return None,
+    };
+    let size = size.unwrap_or_else(|| {
+        let n = mapping(base).map_or(0, |(_, e)| (e - base).min(UNBOUNDED_MAX));
+        match crate::engine::record_extent(base) {
+            Some(e) if super::tune::unb_bound() => n.min(e - base),
+            _ => n,
+        }
+    });
+    let size = match mapped_short(base, base.saturating_add(size)) {
+        Some(Some(end)) if size > 0 && end > base => end - base,
+        _ => size,
+    };
+    (size > 0).then_some((base, size))
+}
+
+/// The range (start, end) of a dispatch's written buffers that overlap `mine`, directly or through
+/// one another, with it; None: none of `others` does. (Each is (address, bytes).) Such buffers are
+/// one memory to the program, so they share one working copy (`Exec::bind_stage`).
+fn alias_window(mine: (u64, u64), others: &[(u64, u64)]) -> Option<(u64, u64)> {
+    let (mut lo, mut hi) = (mine.0, mine.0.saturating_add(mine.1));
+    let mut met = false;
+    loop {
+        let was = (lo, hi);
+        for &(a, n) in others {
+            if n > 0 && a < hi && lo < a.saturating_add(n) {
+                met = true;
+                (lo, hi) = (lo.min(a), hi.max(a.saturating_add(n)));
+            }
+        }
+        if was == (lo, hi) {
+            return met.then_some(was);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn written_buffers_over_each_other_are_one_window() {
+    // GTA VI's tree builder: the nodes, and the same nodes from their fourth dword on.
+    let (nodes, links) = ((0x1000, 0x400), (0x100c, 0x400));
+    assert_eq!(alias_window(nodes, &[links, (0x9000, 64)]), Some((0x1000, 0x140c)));
+    assert_eq!(alias_window(links, &[nodes, (0x9000, 64)]), Some((0x1000, 0x140c)));
+    // Through one another; side by side is apart.
+    assert_eq!(alias_window((0, 8), &[(12, 8), (4, 12)]), Some((0, 20)));
+    assert_eq!(alias_window((0, 8), &[(8, 8), (16, 0)]), None);
+}
+
 /// Whether a program that writes `stored` of a buffer bound as `whole` (`stored_range`) also reads
 /// it past that: what it reads there then counts as read too, for the barriers (`dispatch_hazard`,
 /// `cpw_hazard`). One that fills in the count of a record whose sizes an earlier one wrote had no
@@ -8232,6 +8286,8 @@ pub fn label_unsubmitted(a: u64) -> bool {
 /// Resident shadows: bindings that reused one, read-only bindings served
 /// from one, merges, and merges forced before an in-place use.
 static SHADOWS_REUSED: AtomicU64 = AtomicU64::new(0);
+/// Written buffers of a dispatch bound in the working copy of another one that overlaps them.
+static SHADOWS_ALIASED: AtomicU64 = AtomicU64::new(0);
 /// Written-buffer shadows and the shared copies (`tune shadow_share`):
 /// [working copies shared after the merge, copies in from a shared copy, not
 /// shared: written in place meanwhile, CPU-written meanwhile, no entry].
@@ -11024,11 +11080,31 @@ fn check_watchdog(queue: &str, shaders: &[u64]) {
         Vec::new()
     };
     WATCHDOG_STOPS.fetch_add(n as u64, Ordering::Relaxed);
-    static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
-    if !SEEN.lock().get_or_insert_with(HashSet::new).insert(addr) {
-        return;
-    }
     let list: Vec<String> = shaders.iter().map(|a| format!("{a:#x}")).collect();
+    let regs: Vec<String> = sgprs
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v != 0)
+        .map(|(k, v)| format!("s{k}={v:#x}"))
+        .chain(vgprs.iter().enumerate().filter(|(_, v)| **v != 0).map(|(k, v)| format!("v{k}={v:#x}")))
+        .collect();
+    // (Per program the flip of its last line; with its VGPRs kept, for diagnosis, one again every
+    // 100 flips: the first one may be of data still arriving.)
+    static SEEN: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    {
+        let mut g = SEEN.lock();
+        let seen = g.get_or_insert_with(HashMap::new);
+        match seen.get(&addr) {
+            Some(&at) if vgprs.is_empty() || flip < at + 100 => return,
+            Some(_) => {
+                seen.insert(addr, flip);
+                crate::warn!("gpu[{queue}]: loop watchdog again at flip {flip}: {n} invocation(s) of {addr:#x} (batch shaders {}), in the loop at {at:#x}: {}", list.join(" "), regs.join(" "));
+                return;
+            }
+            None => seen.insert(addr, flip),
+        };
+    }
     // The label log up to here (`cp::label_dump`): how the queues' waits before the
     // runaway work passed (a live value, a past write, a counter that moved on).
     if let Some(dir) = crate::run_dir() {
@@ -11043,13 +11119,6 @@ fn check_watchdog(queue: &str, shaders: &[u64]) {
     // left out).
     let from = super::shaders::program_hash(addr).ok().and_then(super::particles::origin).map(|d| format!(" from {d}")).unwrap_or_default();
     let pending = ASYNC_QUEUED.lock().as_ref().map_or(0, |s| s.len());
-    let regs: Vec<String> = sgprs
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| **v != 0)
-        .map(|(k, v)| format!("s{k}={v:#x}"))
-        .chain(vgprs.iter().enumerate().filter(|(_, v)| **v != 0).map(|(k, v)| format!("v{k}={v:#x}")))
-        .collect();
     crate::warn!(
         "gpu[{queue}]: loop watchdog stopped {n} invocation(s) of shader {addr:#x}{from} after {} blocks; its results are wrong (batch shaders {}; {pending} background compiles pending){saved}; a stopped invocation stopped in the loop at {at:#x}; its SGPRs: {}",
         rdna::translate::loop_limit(),
@@ -23968,34 +24037,76 @@ impl Exec {
                                     BindClock::mark(&mut clk, 7);
                                     // Written buffers: a device-local copy for this dispatch
                                     // (GPU atomics and stores to host memory are slow).
-                                    let s_off = self.shadow_used.next_multiple_of(256);
-                                    let span = range.next_multiple_of(256);
                                     let res = &found.tr.plan.resources[i];
+                                    // Written buffers over each other are one memory to the program:
+                                    // one window over them all, so that each sees what is stored
+                                    // through the others. (A copy each, merged one after the other:
+                                    // GTA VI's builder of ray tracing trees counts a node's children
+                                    // in its fourth dword through a buffer 12 bytes into the nodes,
+                                    // then stores the fourth child there through the nodes' own, and
+                                    // the count's copy, merged last, undid it. A third of the streamed
+                                    // trees had parent links for children: 2026-12-19.)
+                                    // (Every view sized the same way, whichever is being bound: they
+                                    // must all come to the same window.)
+                                    let several = allow_shadow && res.written && shadow_writes() && found.tr.plan.resources.iter().filter(|r| r.written).nth(1).is_some();
+                                    let alias = several.then(|| written_view(res_i)).flatten().and_then(|mine| {
+                                        let mut views: Vec<((u64, u64), bool)> = Vec::new();
+                                        for (k, r) in found.tr.plan.resources.iter().enumerate().filter(|(k, r)| *k != i && r.written) {
+                                            let at = items.iter().find(|x| x.0 == k).map(|x| &x.1).or_else(|| found.resources.get(k));
+                                            views.extend(at.and_then(written_view).map(|v| (v, r.atomic)));
+                                        }
+                                        let others: Vec<(u64, u64)> = views.iter().map(|v| v.0).collect();
+                                        let w = alias_window(mine, &others)?;
+                                        let atomic = res.atomic || views.iter().any(|&((a, n), atomic)| atomic && a < w.1 && w.0 < a + n);
+                                        Some((w, atomic))
+                                    });
+                                    // (Their memory in one import; else all are written in place.)
+                                    let one = alias.and_then(|((lo, hi), atomic)| {
+                                        let (b, s, e) = self::span(lo, hi - lo)?;
+                                        let at = (lo - s) & !(align - 1);
+                                        Some((b, at, (hi - s - at).next_multiple_of(4).min(e - s - at), s + at, (lo - s - at, hi - lo), atomic))
+                                    });
+                                    // The shadow's window: its import and place there, bytes, guest
+                                    // address, the resources' own bytes in it, whether atomics are used.
+                                    let (s_host, s_hoff, s_range, s_guest, s_own, s_atomic) = one.unwrap_or((buffer, off, range, base - bias, (bias, size), res.atomic));
+                                    let s_off = self.shadow_used.next_multiple_of(256);
+                                    let span = s_range.next_multiple_of(256);
                                     let all_scratch = res.written && range <= SCRATCH_BYTES && super::tune::scratch_all();
-                                    let want = !all_scratch && allow_shadow && shadow_writes() && res.written && range <= super::tune::shadow_max() && (res.atomic || range >= shadow_min());
-                                    let window = (base - bias, range);
-                                    let reuse = if want { self.resident.iter().position(|r| r.host == buffer && r.host_off == off && r.range == range) } else { None };
-                                    if reuse.is_none() && self.resident.iter().any(|r| r.guest < window.0 + window.1 && window.0 < r.guest + r.range) {
+                                    let want = !all_scratch && allow_shadow && shadow_writes() && res.written && (alias.is_none() || one.is_some()) && s_range <= super::tune::shadow_max() && (s_atomic || s_range >= shadow_min());
+                                    let window = (s_guest, s_range);
+                                    // This resource's place in the window.
+                                    let sub = (base - s_guest) & !(align - 1);
+                                    let in_shadow = (base - s_guest - sub, (base - s_guest - sub + size).next_multiple_of(4).min(s_range - sub));
+                                    let shared = if want && one.is_some() { bound.shadows.iter().find(|r| r.guest == s_guest && r.range == s_range).copied() } else { None };
+                                    let reuse = if want && shared.is_none() { self.resident.iter().position(|r| r.host == s_host && r.host_off == s_hoff && r.range == s_range) } else { None };
+                                    if reuse.is_none() && shared.is_none() && self.resident.iter().any(|r| r.guest < window.0 + window.1 && window.0 < r.guest + r.range) {
                                         // Guest memory gets the resident shadows' data first.
                                         EARLY_MERGES.fetch_add(1, Ordering::Relaxed);
                                         self.flush_resident(Some(&[window]))?;
                                     }
-                                    if want && reuse.is_none() && s_off + 2 * span > seg {
+                                    if want && reuse.is_none() && shared.is_none() && s_off + 2 * span > seg {
                                         if self.shadow_room(s_off + 2 * span) {
                                             seg = self.slots[self.cur].shadow_cap;
                                         } else {
                                             SHADOW_FULL.fetch_add(1, Ordering::Relaxed);
                                         }
                                     }
-                                    if let Some(k) = reuse {
+                                    if let Some(r) = shared {
+                                        // Another buffer's of this dispatch: its copies serve both.
+                                        bias = in_shadow.0;
+                                        placement = Placement::ShadowReused;
+                                        info = hal::BufferRange { buffer: self.shadow(), offset: r.shadow_off + sub, range: in_shadow.1 };
+                                        SHADOWS_ALIASED.fetch_add(1, Ordering::Relaxed);
+                                    } else if let Some(k) = reuse {
                                         // Its write-back covers this resource's bytes too.
                                         let r = &mut self.resident[k];
-                                        let (lo, hi) = (r.bias.min(bias), (r.bias + r.size).max(bias + size));
+                                        let (lo, hi) = (r.bias.min(s_own.0), (r.bias + r.size).max(s_own.0 + s_own.1));
                                         (r.bias, r.size) = (lo, hi - lo);
                                         let r = *r;
                                         bound.shadows.push(Shadow { reused: true, ..r });
                                         placement = Placement::ShadowReused;
-                                        info = hal::BufferRange { buffer: self.shadow(), offset: r.shadow_off, range };
+                                        bias = in_shadow.0;
+                                        info = hal::BufferRange { buffer: self.shadow(), offset: r.shadow_off + sub, range: in_shadow.1 };
                                         SHADOWS_REUSED.fetch_add(1, Ordering::Relaxed);
                                     } else if want && s_off + 2 * span <= seg {
                                         // DS_TRACE_SHADOW=1: each shadowed range once per shader.
@@ -24008,9 +24119,10 @@ impl Exec {
                                             }
                                         }
                                         self.shadow_used = s_off + 2 * span;
-                                        bound.shadows.push(Shadow { host: buffer, guest: base - bias, reused: false, host_off: off, range, shadow_off: s_off, pristine_off: s_off + span, bias, size, since: None, tainted: false, writer: p.addr });
+                                        bound.shadows.push(Shadow { host: s_host, guest: s_guest, reused: false, host_off: s_hoff, range: s_range, shadow_off: s_off, pristine_off: s_off + span, bias: s_own.0, size: s_own.1, since: None, tainted: false, writer: p.addr });
                                         placement = Placement::Shadow;
-                                        info = hal::BufferRange { buffer: self.shadow(), offset: s_off, range };
+                                        bias = in_shadow.0;
+                                        info = hal::BufferRange { buffer: self.shadow(), offset: s_off + sub, range: in_shadow.1 };
                                         SHADOWED.fetch_add(1, Ordering::Relaxed);
                                     } else if all_scratch || (res.written && range > super::tune::shadow_max() && range <= SCRATCH_BYTES && super::tune::scratch_writes()) {
                                         if let Some(sb) = scratch_buffer() {
@@ -26891,7 +27003,7 @@ fn clear_pass_line() -> String {
 /// One status line for hang reports.
 pub fn status() -> String {
     format!(
-        "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused, {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
+        "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused ({} more written buffers in the copy of another of their dispatch), {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),
         SHADOW_ARGS.load(Ordering::Relaxed),
@@ -26914,6 +27026,7 @@ pub fn status() -> String {
         SHADOWED.load(Ordering::Relaxed),
         SHADOW_FULL.load(Ordering::Relaxed),
         SHADOWS_REUSED.load(Ordering::Relaxed),
+        SHADOWS_ALIASED.load(Ordering::Relaxed),
         RESIDENT_READS.load(Ordering::Relaxed),
         MERGES.load(Ordering::Relaxed),
         EARLY_MERGES.load(Ordering::Relaxed),
