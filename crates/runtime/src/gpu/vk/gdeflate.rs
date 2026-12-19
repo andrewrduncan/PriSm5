@@ -335,13 +335,26 @@ fn dispatch(tiles: &[&[u8]], out: &mut [u8], check: bool) -> Result<(), String> 
             &[(batch.timeline, 1)],
             vk::Fence::null(),
         )?;
-        d.wait_semaphores(
+        if let Err(e) = d.wait_semaphores(
             &vk::SemaphoreWaitInfo::default()
                 .semaphores(&[batch.timeline])
                 .values(&[1]),
             u64::MAX,
-        )
-        .map_err(|e| e.to_string())?;
+        ) {
+            // A failed host wait does not establish completion. On non-device
+            // loss, drain this queue before freeing any submitted resources.
+            if e != vk::Result::ERROR_DEVICE_LOST {
+                let queue = q.queue.lock();
+                if d.queue_wait_idle(*queue).is_err() {
+                    // Completion is unknown. Retain the submitted objects.
+                    std::mem::forget(batch);
+                    std::mem::forget(input);
+                    std::mem::forget(scratch);
+                    std::mem::forget(output);
+                }
+            }
+            return Err(e.to_string());
+        }
         let bytes = std::slice::from_raw_parts(output.mapped, output_len);
         for (i, tile) in tiles.iter().enumerate() {
             let result = &bytes[i * STRIDE..(i + 1) * STRIDE];

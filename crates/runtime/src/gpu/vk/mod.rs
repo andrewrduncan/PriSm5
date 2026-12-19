@@ -1516,8 +1516,8 @@ fn init_inner() -> Result<(), String> {
         let g_progress = if compute.is_some() { timeline()? } else { vk::Semaphore::null() };
         if let Some(c) = &compute {
             crate::info!("Vulkan: compute queue in family {} (ordered async compute: the compute queues' batches beside the main queue)", c.family);
-        } else if async_compute_boot() {
-            crate::warn!("Vulkan: no compute-only queue family: ordered async compute off");
+        } else if async_compute_boot() || gdeflate::requested() {
+            crate::warn!("Vulkan: no compute-only queue family: async compute and GPU decompression unavailable");
         }
         let mut families = vec![qf];
         for f in [copy_family, compute_family].into_iter().flatten() {
