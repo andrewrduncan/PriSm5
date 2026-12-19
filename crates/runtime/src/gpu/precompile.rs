@@ -39,7 +39,7 @@
 //! they start only when the objects are created.
 
 use parking_lot::{Condvar, Mutex};
-use rdna::translate::{ImageDim, MrtSpec, NumClass, PsInput, ResSpec, Spec};
+use rdna::translate::{ImageDim, Learn, MrtSpec, NumClass, PsInput, ResSpec, Spec};
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,6 +68,16 @@ struct Seen {
     wave64: bool,
     resources: Vec<ResSpec>,
     batched: bool,
+    /// `Spec::learn` (token `L<n>`, written only when set).
+    learn: Learn,
+}
+
+impl Seen {
+    /// The spec it stands for, of the program `code_hash` at `addr`.
+    fn spec(&self, addr: u64, code_hash: u64) -> Spec {
+        let s = super::shaders::compute_spec(addr, code_hash, self.rsrc2, self.local, self.wave64, self.resources.clone(), self.batched);
+        Spec { learn: self.learn, ..s }
+    }
 }
 
 /// The specs dispatches used, by code hash, with the program's rank (the
@@ -95,13 +105,15 @@ struct StageSeen {
     lod_measure: bool,
     resources: Vec<ResSpec>,
     /// Vertex stage: `Spec::pos_xform` (token `x<n>`, written only when set).
-    pos_xform: u8,
+    pos_xform: u32,
+    /// `Spec::learn` (token `L<n>`, written only when set).
+    learn: Learn,
 }
 
 impl StageSeen {
     fn of(s: &Spec) -> StageSeen {
         let lod_measure = s.stage == rdna::translate::Stage::Fragment && s.lod_stats && !s.batched && !s.early_tests && !s.early_ok && super::shaders::lod_per_draw();
-        StageSeen { user_sgprs: s.user_sgprs, wave64: s.wave64, base_instance: s.base_instance_sgpr, ps_input_addr: s.ps_input_addr, ps_inputs: s.ps_inputs.clone(), mrt: s.mrt, early_tests: s.early_tests, early_ok: s.early_ok, depth_side: s.depth_side, lod_measure, resources: s.resources.clone(), pos_xform: s.pos_xform }
+        StageSeen { user_sgprs: s.user_sgprs, wave64: s.wave64, base_instance: s.base_instance_sgpr, ps_input_addr: s.ps_input_addr, ps_inputs: s.ps_inputs.clone(), mrt: s.mrt, early_tests: s.early_tests, early_ok: s.early_ok, depth_side: s.depth_side, lod_measure, resources: s.resources.clone(), pos_xform: s.pos_xform, learn: s.learn }
     }
 }
 
@@ -523,7 +535,7 @@ pub(crate) fn learned_compute() -> Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>
         m.iter()
             .filter_map(|(h, (_, seen))| {
                 let code = codes.get(h)?.clone();
-                let specs = seen.iter().map(|s| super::shaders::compute_spec(0, *h, s.rsrc2, s.local, s.wave64, s.resources.clone(), s.batched)).collect();
+                let specs = seen.iter().map(|s| s.spec(0, *h)).collect();
                 Some((*h, code, specs))
             })
             .collect()
@@ -948,8 +960,12 @@ fn run_gfx(i: usize, keep_ok: bool) {
             return Ok(None);
         }
         let Some(vs_spec) = super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone(), v.pos_xform) else { return Ok(None) };
+        let vs_spec = Spec { learn: v.learn, ..vs_spec };
         let vs_tr = stage(r.vs, vs_addr, vs_spec)?;
-        let ps_spec = |p: &StageSeen, measure: bool| super::shaders::pixel_spec(ps_addr, p.user_sgprs, p.wave64, p.ps_input_addr, p.ps_inputs.clone(), p.mrt, p.early_tests, p.early_ok, p.depth_side, p.resources.clone(), measure);
+        let ps_spec = |p: &StageSeen, measure: bool| Spec {
+            learn: p.learn,
+            ..super::shaders::pixel_spec(ps_addr, p.user_sgprs, p.wave64, p.ps_input_addr, p.ps_inputs.clone(), p.mrt, p.early_tests, p.early_ok, p.depth_side, p.resources.clone(), measure)
+        };
         let ps_tr = match &r.ps_seen {
             Some(p) if r.ps != 0 => Some((stage(r.ps, ps_addr, ps_spec(p, p.lod_measure))?, ps_addr)),
             _ => None,
@@ -1114,7 +1130,7 @@ fn run(addr: u64) {
             }
             super::shaders::key_learned(code_hash, &insts, &plan, &mut s.resources);
         }
-        let spec = super::shaders::compute_spec(addr, code_hash, s.rsrc2, s.local, s.wave64, s.resources, s.batched);
+        let spec = s.spec(addr, code_hash);
         for spec in super::shaders::dispatch_variants(spec) {
             if !specs.contains(&spec) {
                 specs.push(spec);
@@ -1202,7 +1218,7 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32]) -> Vec<Spec> {
             }
         };
         super::shaders::key_learned(h, &insts, &plans[k].1, &mut s.resources);
-        let spec = super::shaders::compute_spec(0, h, s.rsrc2, s.local, s.wave64, s.resources, s.batched);
+        let spec = s.spec(0, h);
         for spec in super::shaders::dispatch_variants(spec) {
             if !done.contains(&spec) {
                 done.push(spec);
@@ -1250,7 +1266,7 @@ fn run_code(h: u64) {
             }
             super::shaders::key_learned(h, insts, &plans[k].1, &mut s.resources);
         }
-        let spec = super::shaders::compute_spec(0, h, s.rsrc2, s.local, s.wave64, s.resources, s.batched);
+        let spec = s.spec(0, h);
         for spec in super::shaders::dispatch_variants(spec) {
             if done.contains(&spec) {
                 continue;
@@ -1303,7 +1319,7 @@ pub fn first_translation(addr: u64, insts: &[rdna::Inst], plan: &rdna::analysis:
         MISSES[0].fetch_add(1, Ordering::Relaxed);
         let mut key = actual.clone();
         key.code_base = 0;
-        let made: Vec<Spec> = seen.into_iter().flat_map(|s| super::shaders::dispatch_variants(super::shaders::compute_spec(0, code_hash, s.rsrc2, s.local, s.wave64, s.resources, s.batched))).collect();
+        let made: Vec<Spec> = seen.into_iter().flat_map(|s| super::shaders::dispatch_variants(s.spec(0, code_hash))).collect();
         if made.iter().any(|m| *m == key) {
             MISSES[1].fetch_add(1, Ordering::Relaxed);
         } else {
@@ -1368,7 +1384,7 @@ fn learn(code_hash: u64, spec: &Spec) {
     if !local_ok(spec.cs_local_size) {
         return;
     }
-    let s = Seen { rsrc2: spec.cs_rsrc2, local: spec.cs_local_size, wave64: spec.wave64, resources: spec.resources.clone(), batched: spec.batched };
+    let s = Seen { rsrc2: spec.cs_rsrc2, local: spec.cs_local_size, wave64: spec.wave64, resources: spec.resources.clone(), batched: spec.batched, learn: spec.learn };
     let new = learned(|m| {
         let rank = LINES.load(Ordering::Relaxed) as u32;
         let v = &mut m.entry(code_hash).or_insert_with(|| (rank, Vec::new())).1;
@@ -1400,18 +1416,9 @@ const CLASSES: [NumClass; 3] = [NumClass::Float, NumClass::Sint, NumClass::Uint]
 /// One store line: code hash, RSRC2, thread-group size, wave64, then the
 /// resources (`b<format>/<dst_sel>`, `g`, `s`, `i<dim>/<class>/<depth>`).
 fn format_line(code_hash: u64, s: &Seen) -> String {
-    let res: Vec<String> = s
-        .resources
-        .iter()
-        .map(|r| match r {
-            ResSpec::Buffer { format, dst_sel } => format!("b{format}/{dst_sel}"),
-            ResSpec::Global => "g".into(),
-            ResSpec::Sampler => "s".into(),
-            ResSpec::Image { dim, class, depth, order } => image_token(dim, class, *depth, *order),
-        })
-        .collect();
-    // (A final `B`: batched.)
-    format!("{code_hash:016x} {:x} {} {} {} {} {}{}\n", s.rsrc2, s.local[0], s.local[1], s.local[2], s.wave64 as u8, res.join(" "), if s.batched { " B" } else { "" })
+    let res = res_tokens(&s.resources);
+    // (A final `B`: batched; `L<n>`: `learn_token`.)
+    format!("{code_hash:016x} {:x} {} {} {} {} {}{}{}\n", s.rsrc2, s.local[0], s.local[1], s.local[2], s.wave64 as u8, res.join(" "), if s.batched { " B" } else { "" }, learn_token(s.learn).map_or(String::new(), |t| format!(" {t}")))
 }
 
 fn parse(line: &str) -> Option<(u64, Seen)> {
@@ -1425,25 +1432,19 @@ fn parse(line: &str) -> Option<(u64, Seen)> {
         _ => return None,
     };
     let mut resources = Vec::new();
-    let mut batched = false;
+    let (mut batched, mut learn) = (false, Learn::No);
     for t in it {
         if t == "B" {
             batched = true;
             continue;
         }
-        let (k, rest) = t.split_at(1);
-        let nums = rest.split('/').filter(|x| !x.is_empty()).map(|x| x.parse::<u32>().ok()).collect::<Option<Vec<u32>>>()?;
-        resources.push(match (k, nums.as_slice()) {
-            ("b", [f, d]) => ResSpec::Buffer { format: u8::try_from(*f).ok()?, dst_sel: u16::try_from(*d).ok()? },
-            ("g", []) => ResSpec::Global,
-            ("s", []) => ResSpec::Sampler,
-            ("i", [d, c, z]) => ResSpec::Image { dim: *DIMS.get(*d as usize)?, class: *CLASSES.get(*c as usize)?, depth: *z != 0, order: 0 },
-        ("i", [d, c, z, o]) => ResSpec::Image { dim: *DIMS.get(*d as usize)?, class: *CLASSES.get(*c as usize)?, depth: *z != 0, order: u16::try_from(*o).ok()? },
-            ("i", [d, c, z, o]) => ResSpec::Image { dim: *DIMS.get(*d as usize)?, class: *CLASSES.get(*c as usize)?, depth: *z != 0, order: u16::try_from(*o).ok()? },
-            _ => return None,
-        });
+        if let Some(l) = t.strip_prefix('L') {
+            learn = learn_of(l)?;
+            continue;
+        }
+        resources.push(res_token(t)?);
     }
-    Some((h, Seen { rsrc2, local, wave64, resources, batched }))
+    Some((h, Seen { rsrc2, local, wave64, resources, batched, learn }))
 }
 
 /// An image's token: dimension, class and depth, then the channel order when it has one (tokens
@@ -1454,6 +1455,24 @@ fn image_token(dim: &ImageDim, class: &NumClass, depth: bool, order: u16) -> Str
         t.push_str(&format!("/{order}"));
     }
     t
+}
+
+/// `Spec::learn`'s token; none for `Learn::No`.
+fn learn_token(l: Learn) -> Option<&'static str> {
+    match l {
+        Learn::No => None,
+        Learn::Tables => Some("L1"),
+        Learn::Pools => Some("L2"),
+    }
+}
+
+/// What follows the `L` of a token.
+fn learn_of(t: &str) -> Option<Learn> {
+    match t {
+        "1" => Some(Learn::Tables),
+        "2" => Some(Learn::Pools),
+        _ => None,
+    }
 }
 
 fn res_tokens(res: &[ResSpec]) -> Vec<String> {
@@ -1475,6 +1494,7 @@ fn res_token(t: &str) -> Option<ResSpec> {
         ("g", []) => ResSpec::Global,
         ("s", []) => ResSpec::Sampler,
         ("i", [d, c, z]) => ResSpec::Image { dim: *DIMS.get(*d as usize)?, class: *CLASSES.get(*c as usize)?, depth: *z != 0, order: 0 },
+        ("i", [d, c, z, o]) => ResSpec::Image { dim: *DIMS.get(*d as usize)?, class: *CLASSES.get(*c as usize)?, depth: *z != 0, order: u16::try_from(*o).ok()? },
         _ => return None,
     })
 }
@@ -1497,6 +1517,7 @@ fn format_stage(s: &StageSeen) -> String {
     if s.pos_xform != 0 {
         t.push(format!("x{}", s.pos_xform));
     }
+    t.extend(learn_token(s.learn).map(String::from));
     t.join(" ")
 }
 
@@ -1518,7 +1539,7 @@ fn parse_stage(text: &str) -> Option<StageSeen> {
     }
     let mrt: [MrtSpec; 8] = std::array::from_fn(|k| MrtSpec { export_format: m[2 * k], class: m[2 * k + 1], swizzle: m.get(16 + k).copied().unwrap_or(0) });
     let (mut ps_inputs, mut resources) = (Vec::new(), Vec::new());
-    let mut pos_xform = 0;
+    let (mut pos_xform, mut learn) = (0, Learn::No);
     for t in it {
         if let Some(p) = t.strip_prefix('p') {
             let v: Vec<u8> = p.split('/').map(|x| x.parse().ok()).collect::<Option<Vec<u8>>>()?;
@@ -1530,11 +1551,13 @@ fn parse_stage(text: &str) -> Option<StageSeen> {
             ps_inputs.push(PsInput { param, flat: flat != 0, default: (default != 9).then_some(default), custom });
         } else if let Some(x) = t.strip_prefix('x') {
             pos_xform = x.parse().ok()?;
+        } else if let Some(l) = t.strip_prefix('L') {
+            learn = learn_of(l)?;
         } else {
             resources.push(res_token(t)?);
         }
     }
-    Some(StageSeen { user_sgprs, wave64, base_instance, ps_input_addr, ps_inputs, mrt, early_tests, early_ok, depth_side, lod_measure, resources, pos_xform })
+    Some(StageSeen { user_sgprs, wave64, base_instance, ps_input_addr, ps_inputs, mrt, early_tests, early_ok, depth_side, lod_measure, resources, pos_xform, learn })
 }
 
 /// `G <vs hash> <ps hash> ; <vertex stage> ; <pixel stage | -> ; <state>`;
@@ -1783,11 +1806,18 @@ mod tests {
                 ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Float, depth: true, order: 0 },
             ],
             batched: true,
+            learn: Learn::No,
         };
         let line = format_line(0x1234_5678_9abc_def0, &s);
         let (h, t) = parse(line.trim_end()).unwrap();
         assert_eq!(h, 0x1234_5678_9abc_def0);
         assert!(t == s);
+        for learn in [Learn::Tables, Learn::Pools] {
+            let s = Seen { learn, ..s.clone() };
+            let (_, t) = parse(format_line(1, &s).trim_end()).unwrap();
+            assert!(t == s && t.learn == learn);
+        }
+        assert!(!line.contains('L'), "a line as before: {line}");
         assert!(parse("zz 1 2 3 4 1").is_none());
         assert!(parse("12 84 64 1 1 1 q7").is_none());
     }
@@ -1825,8 +1855,9 @@ mod tests {
             early_ok: ps,
             depth_side: rdna::translate::DepthSide::of(2 * ps as u32),
             lod_measure: ps,
-            resources: vec![ResSpec::Buffer { format: 0, dst_sel: 0 }, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 }, ResSpec::Sampler],
+            resources: vec![ResSpec::Buffer { format: 0, dst_sel: 0 }, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: if ps { 0x2E4 } else { 0 } }, ResSpec::Sampler],
             pos_xform: if ps { 0 } else { 5 },
+            learn: if ps { Learn::Pools } else { Learn::No },
         };
         let r = GfxRecipe {
             vs: 0x1111,

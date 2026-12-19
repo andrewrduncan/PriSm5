@@ -264,10 +264,13 @@ fn run_draw(vs: &Slot, ps: Option<&Slot>, g: &super::exec::GfxRegs) {
         }
         p.ok().filter(|_| !r.missed.load(Ordering::Relaxed))
     };
-    let v = match g.base_inst() {
+    let vertex = || match g.base_inst() {
         Some(slot) => shaders::with_base_instance(slot, || prep(vs)),
         None => prep(vs),
     };
+    // (As `draw_inner`: only point lists take a mesh stage. A rect list's pipeline was asked for
+    // with one, which is not supported, and its draw then made the pipeline itself.)
+    let v = if g.points() { vertex() } else { shaders::without_mesh(vertex) };
     let Some(v) = v else {
         GFX[7].fetch_add(1, Ordering::Relaxed);
         return;
@@ -431,7 +434,7 @@ pub fn submit_batched(regs: shaders::StageRegs, wave64: bool) {
 
 fn run(slot: &Slot) {
     let regs = slot.regs();
-    let p = match shaders::prepare_compute(regs, slot.wave64()) {
+    let p = match shaders::with_scanned(|| shaders::prepare_compute(regs, slot.wave64())) {
         Ok(p) if !regs.missed.load(Ordering::Relaxed) => p,
         r => {
             STATS[FAILED].fetch_add(1, Ordering::Relaxed);
@@ -487,6 +490,14 @@ fn compile(p: &Prepared) {
     }
 }
 
+/// `DS_AHEAD_AGAIN=0` (GTA VI): programs with a pipeline are not handed over again for other specs.
+/// Its tables are written only just before their dispatch: the scans found ever new specs that no
+/// dispatch used, and six cores compiled them without a pause.
+fn again_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_AHEAD_AGAIN").ok().as_deref() != Some("0"))
+}
+
 /// Hands the compute stages of a scan (`Cp::prefetch_compiles`, after `ns`
 /// of scanning) to the workers: the first of each program only.
 pub fn submit(slots: Vec<Arc<Slot>>, ns: u64) {
@@ -514,6 +525,9 @@ pub fn submit(slots: Vec<Arc<Slot>>, ns: u64) {
         }
         seen.push(k);
         if known.contains(&addr) {
+            if !again_wanted() {
+                continue;
+            }
             again.push(s);
             continue;
         }
@@ -691,6 +705,26 @@ pub fn driver_permit() -> CompilePermit<'static> {
         Some(gate) => gate.enter(),
         None => CompilePermit(None),
     }
+}
+
+/// Driver compiles of modules this large (SPIR-V words) take a permit of their own. (A
+/// precaution: several of GTA VI's 640k-780k-word compute programs, 4-5 s each, were compiling at
+/// once when the rig ran out of memory, 2026-12-18. Most of that memory was the kept translations,
+/// `shaders::release_unused`; what one compile takes in the driver was not measured.)
+pub const BIG_COMPILE_WORDS: usize = 300_000;
+
+/// A permit for a driver compile of `words` SPIR-V words: none below [`BIG_COMPILE_WORDS`];
+/// above it, at most `DS_BIG_COMPILES` (default 2) at a time.
+pub fn big_permit(words: usize) -> CompilePermit<'static> {
+    static GATE: std::sync::OnceLock<CompileGate> = std::sync::OnceLock::new();
+    if words < BIG_COMPILE_WORDS {
+        return CompilePermit(None);
+    }
+    let gate = GATE.get_or_init(|| {
+        let limit = std::env::var("DS_BIG_COMPILES").ok().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(2).min(16);
+        CompileGate { active: Mutex::new(0), wake: Condvar::new(), limit }
+    });
+    gate.enter()
 }
 
 #[cfg(test)]

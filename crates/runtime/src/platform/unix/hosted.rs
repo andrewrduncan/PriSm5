@@ -55,6 +55,7 @@ struct Leaf {
 static L1_TABLE: [AtomicPtr<Leaf>; L1] = [const { AtomicPtr::new(std::ptr::null_mut()) }; L1];
 /// Bits cleared so far per leaf (`leaf_events`), and in all.
 static LEAF_EVENTS: [AtomicU64; L1] = [const { AtomicU64::new(0) }; L1];
+static ALL_EVENTS: AtomicU64 = AtomicU64::new(0);
 /// The fault ring: entry = page | 1 (written) | 2 (posted), 0 while free; the faulting rip.
 static RING_PAGES: [AtomicU64; RING] = [const { AtomicU64::new(0) }; RING];
 static RING_RIPS: [AtomicU64; RING] = [const { AtomicU64::new(0) }; RING];
@@ -154,6 +155,7 @@ fn clear_bits(lo: u64, hi: u64) {
             let leaf = leaf_of(a);
             if leaf != last {
                 LEAF_EVENTS[leaf].fetch_add(1, Ordering::AcqRel);
+                ALL_EVENTS.fetch_add(1, Ordering::AcqRel);
                 last = leaf;
             }
         }
@@ -265,6 +267,12 @@ pub fn leaf_events(a: u64) -> u64 {
         return 0;
     }
     LEAF_EVENTS[leaf_of(a)].load(Ordering::Acquire)
+}
+
+/// The same over all guest memory, counted after the leaf's own.
+#[inline]
+pub fn all_leaf_events() -> u64 {
+    if on() { ALL_EVENTS.load(Ordering::Acquire) } else { 0 }
 }
 
 /// Disarms guest [base, base+len): armed pages read-write first, then their bits cleared, run
@@ -385,6 +393,7 @@ fn answer(addr: u64, write: bool, rip: u64) -> bool {
     if w.fetch_and(!m, Ordering::AcqRel) & m != 0 {
         STATS[S_ARMED_PAGES].fetch_sub(1, Ordering::Relaxed);
         LEAF_EVENTS[leaf_of(page)].fetch_add(1, Ordering::AcqRel);
+        ALL_EVENTS.fetch_add(1, Ordering::AcqRel);
         post(page, write, rip);
     }
     true

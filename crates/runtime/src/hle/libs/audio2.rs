@@ -1122,6 +1122,24 @@ sysv! {
         *(info.add(20) as *mut i16) = 30;
         0
     }
+    /// The memory a speaker array (a layout of speakers the title's 3D audio pans over) takes:
+    /// GTA 6 asks for 8 speakers and allocates this much before `sceAudioOut2SpeakerArrayCreate`.
+    /// The mix here is made from the title's own channels, so the array is not used; the size is
+    /// what the title's allocation needs to succeed (`speaker_array_bytes`).
+    fn sceAudioOut2GetSpeakerArrayMemorySize(speakers: u32, a1: u32, a2: u32) -> u64 {
+        speaker_array_bytes(speakers)
+    }
+    /// Makes a speaker array in the memory the title gives (`param`: +0x00 the speakers'
+    /// positions, +0x08 their count, +0x10 the memory, +0x18 its size). The handle is that
+    /// memory's address, as the PS4's `SceAudio3dSpeakerArrayHandle` is a pointer.
+    fn sceAudioOut2SpeakerArrayCreate(handle: *mut u64, param: *const u8, extra: *const u8) -> i32 {
+        if handle.is_null() || param.is_null() { return ERR_INVALID_PARAM; }
+        let mem = *(param.add(0x10) as *const u64);
+        if mem == 0 { return ERR_INVALID_PARAM; }
+        *handle = mem;
+        0
+    }
+    fn sceAudioOut2SpeakerArrayDestroy(handle: u64) -> i32 { if handle == 0 { ERR_INVALID_PARAM } else { 0 } }
     /// The system's mastering stage (loudness, limiter): the mix is output as the title
     /// makes it, so its parameters are accepted and not applied.
     /// The latency the title allows 3D audio rendering: the mix here has none of its own.
@@ -1148,6 +1166,7 @@ pub fn register(r: &mut Registry) {
         sceAudioOut2ContextAdvance, sceAudioOut2ContextPush, sceAudioOut2ContextGetQueueLevel,
         sceAudioOut2UserCreate, sceAudioOut2UserDestroy, sceAudioOut2PortCreate, sceAudioOut2PortDestroy,
         sceAudioOut2PortSetAttributes, sceAudioOut2PortGetState, sceAudioOut2GetSpeakerInfo, sceAudioOut2GetSystemState,
+        sceAudioOut2GetSpeakerArrayMemorySize, sceAudioOut2SpeakerArrayCreate, sceAudioOut2SpeakerArrayDestroy,
         sceAudioOut2MasteringInit, sceAudioOut2MasteringInitEx, sceAudioOut2MasteringTerm, sceAudioOut2MasteringSetParam,
     ]);
 }
@@ -1216,5 +1235,23 @@ mod stretch_tests {
         s.pushed(at(40_300), false, 10.0, 6, grain);
         s.pushed(at(60_400), false, 10.0, 6, grain);
         assert_eq!(s.grains, 0);
+    }
+}
+
+/// `sceAudioOut2GetSpeakerArrayMemorySize`: a header and, per speaker, a row of panning gains
+/// for every other speaker (4-byte floats), rounded up to 256 bytes. Our own choice: nothing
+/// is kept there, only the title's allocation has to succeed.
+fn speaker_array_bytes(speakers: u32) -> u64 {
+    let n = speakers.max(1) as u64;
+    (0x100 + n * n * 4 + n * 16 + 0xFF) & !0xFF
+}
+
+#[cfg(test)]
+mod speaker_array_tests {
+    #[test]
+    fn a_speaker_array_always_has_room() {
+        assert_eq!(super::speaker_array_bytes(8), 0x300);
+        assert!(super::speaker_array_bytes(0) >= 0x100);
+        assert_eq!(super::speaker_array_bytes(32) % 0x100, 0);
     }
 }

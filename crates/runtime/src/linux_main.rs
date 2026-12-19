@@ -68,6 +68,46 @@ fn vmstat_line() -> Option<String> {
         get("compact_stall"), get("compact_daemon_migrate_scanned"), get("pgmigrate_success"), get("pgmigrate_fail"), get("thp_fault_alloc"), get("thp_collapse_alloc"), kb("MemFree:") / 1024, kb("MemAvailable:") / 1024))
 }
 
+/// The system's heap; with `DS_HEAP_SITES` its live blocks counted by allocation site
+/// (`heapsites`; off: one relaxed load per call).
+struct SiteAlloc;
+
+unsafe impl std::alloc::GlobalAlloc for SiteAlloc {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(l) };
+        if heapsites::tracked(l.size()) {
+            heapsites::note_alloc(p, l.size());
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc_zeroed(l) };
+        if heapsites::tracked(l.size()) {
+            heapsites::note_alloc(p, l.size());
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        if heapsites::tracked(l.size()) {
+            heapsites::note_free(p);
+        }
+        unsafe { std::alloc::System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        if heapsites::tracked(l.size()) {
+            heapsites::note_free(p);
+        }
+        let q = unsafe { std::alloc::System.realloc(p, l, new_size) };
+        if heapsites::tracked(new_size) {
+            heapsites::note_alloc(q, new_size);
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: SiteAlloc = SiteAlloc;
+
 fn main() {
     // Before any thread is pinned: the process's CPUs (`os::launch_cpu_mask`).
     crate::platform::os::launch_cpu_mask();
@@ -283,6 +323,7 @@ fn run() -> Result<(), String> {
     RUN_DIR.set(run_dir.clone()).ok();
     std::fs::write(cache.join("active-pid"), format!("{}\n", std::process::id())).map_err(|e| e.to_string())?;
     log::set_thread_name("linux-bootstrap");
+    heapsites::start();
     // `DS_TRACE_HLE=1` (diagnosis): every HLE call logged with its arguments (and the log at the
     // debug level), as the Windows build's trace flag; `DS_LENIENT_IMPORTS=1`: an unimplemented
     // import returns 0 with a warning instead of ending the run (bring-up of a new title).
@@ -498,6 +539,7 @@ fn run() -> Result<(), String> {
     })).map_err(|e| e.to_string())?;
     let started = std::time::Instant::now();
     let mut reported = 0;
+    let mut watch_second = u64::MAX;
     let heartbeat_period = if platform::write_watch::play_telemetry() { 1 } else { 5 };
     let close_via_window = relay && std::env::var("DS_RELAY_CLOSE_WINDOW").ok().as_deref() == Some("1");
     let mut close_requested = false;
@@ -546,6 +588,11 @@ fn run() -> Result<(), String> {
             }
         }
         let seconds = started.elapsed().as_secs();
+        if seconds != watch_second {
+            watch_second = seconds;
+            crate::gtawatch::tick();
+            gpu::vk::clocks::follow();
+        }
         if seconds / heartbeat_period > reported {
             reported = seconds / heartbeat_period;
             use std::sync::atomic::Ordering::Relaxed;

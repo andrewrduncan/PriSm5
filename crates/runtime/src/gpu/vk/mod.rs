@@ -1,5 +1,7 @@
 //! Vulkan device context shared by the renderer and the presenter.
 
+#[cfg(target_os = "linux")]
+pub mod clocks;
 pub mod defer;
 pub mod hostmem;
 pub mod markers;
@@ -1168,6 +1170,9 @@ fn init_inner() -> Result<(), String> {
         let float64 = core.shader_float64 != 0 && std::env::var("DS_FLOAT64").ok().as_deref() != Some("0");
         rdna::translate::set_float64(float64);
         crate::info!("f64 arithmetic (shaderFloat64): {float64}");
+        // Clip and cull distances that vertices export (`rdna::translate::clip_bits`).
+        let distances = core.shader_clip_distance != 0 && core.shader_cull_distance != 0 && std::env::var("DS_CLIP_DISTANCES").ok().as_deref() != Some("0");
+        crate::gpu::shaders::CLIP_DISTANCES.store(distances, std::sync::atomic::Ordering::Relaxed);
         // Gathers with offsets declare ImageGatherExtended (the validation
         // layer reported every such module without it).
         let mut features = vk::PhysicalDeviceFeatures::default()
@@ -1195,6 +1200,8 @@ fn init_inner() -> Result<(), String> {
             .multi_draw_indirect(core.multi_draw_indirect != 0)
             .sample_rate_shading(core.sample_rate_shading != 0)
             .shader_float64(float64)
+            .shader_clip_distance(distances)
+            .shader_cull_distance(distances)
             .sparse_binding(sparse_buffers)
             .sparse_residency_buffer(sparse_buffers)
             .sparse_residency_image2_d(sparse_images);
@@ -2108,7 +2115,8 @@ pub fn mem_owners_line() -> String {
     let chunks = {
         let (c, w, b) = hostmem::dmabuf::chunk_census();
         let st: Vec<u64> = hostmem::dmabuf::CHUNK_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
-        format!("; dma-buf chunks live {c} ({} MiB, {w} windows in them); made {}, freed {}, windows bound into chunks {}, imported alone {}", b >> 20, st[0], st[1], st[2], st[3])
+        let sp: Vec<u64> = hostmem::dmabuf::SPARSE_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        format!("; dma-buf chunks live {c} ({} MiB, {w} windows in them); made {}, freed {}, windows bound into chunks {}, imported alone {}; sparse windows over chunks {} ({} binds, {} live, {} refused)", b >> 20, st[0], st[1], st[2], st[3], sp[0], sp[1], sp[3], sp[2])
     };
     #[cfg(not(target_os = "linux"))]
     let chunks = String::new();

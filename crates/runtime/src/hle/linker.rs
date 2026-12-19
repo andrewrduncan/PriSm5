@@ -145,7 +145,18 @@ unsafe extern "C" {
     fn ds_unresolved_entry();
 }
 
+/// Calls of each unresolved import so far (`unresolved_handler`), by its index; past the end: the last.
+static UNRESOLVED_CALLS: [std::sync::atomic::AtomicU32; 4096] = [const { std::sync::atomic::AtomicU32::new(0) }; 4096];
+
 extern "sysv64" fn unresolved_handler(index: u64, args: *const u64, ret: u64) -> u64 {
+    // (Lenient: the first calls of each are told, then every power of two; GTA VI makes thousands a
+    // second of one, 190,000 lines of a 5-minute log.)
+    if LENIENT_IMPORTS.load(Ordering::Relaxed) {
+        let n = UNRESOLVED_CALLS[(index as usize).min(UNRESOLVED_CALLS.len() - 1)].fetch_add(1, Ordering::Relaxed);
+        if n >= 4 && !n.is_power_of_two() {
+            return 0;
+        }
+    }
     let info = UNRESOLVED.read().get(index as usize).cloned();
     let a = unsafe { std::slice::from_raw_parts(args, 6) };
     let (desc, lib, importer) = match &info {
