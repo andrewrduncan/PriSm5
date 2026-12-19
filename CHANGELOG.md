@@ -18,6 +18,11 @@
 - MP3 sound decodes without an initialize job; the command processor submits before a REWIND
   stall; programs with more than 64 resources and pixel stages by target format share fewer
   translations wrongly; precompiled translations take less memory.
+- A draw whose pixel stage does nothing runs without one, whatever pixel program the registers
+  still hold (`tune noop_ps 0`: as before).
+- A buffer a program writes through two views at once is written in place, so one view's copy no
+  longer undoes the other's stores. Words a program reads beside the ones it writes count for the
+  barriers.
 
 ### PriSm5 OS and packages
 
