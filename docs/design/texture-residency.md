@@ -173,6 +173,13 @@ simulated 8 GB card. The old marks stay behind `tune residency 0` for the compar
 | 4 | Stand-ins and the targets' reserve (3.4, 4) | no black even then |
 | 5 | Copy-out of cold GPU-written images (3.5), slabs of their own (3.6) | 0.7-2 GiB in GTA |
 
+State (2026-12-19, branch `mem-residency`): steps 1-4 written, and of step 5 the slabs of their own
+(textures apart from what the GPU writes, `slab::Textures`). Stand-ins: reserve of a 128th of the card
+(64-128 MiB), at most 64 a flip, made whole by `stream` while room past the headroom covers them;
+their sparse binds are still waited for one by one (the mirror's are too): judged by the hitch lines
+`sparse bind of a stand-in` before batching them. Copy-out (3.5) not begun: it waits for the
+measurements of steps 1-4.
+
 Each step is one commit with its own switch, run on its own before it becomes the default.
 
 ## 6. Risks
