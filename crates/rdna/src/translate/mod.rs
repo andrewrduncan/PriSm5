@@ -432,6 +432,10 @@ pub struct Spec {
     /// LDS: each subgroup then gives its lanes the wave's results. The
     /// runtime decides per program (its list of verified programs).
     pub lockstep_off: bool,
+    /// The translation switches this spec is translated with ([`tr_set`]'s bits), where the
+    /// session gives them itself (the runtime's `tune tr_set`, which changes while a title runs);
+    /// 0: as the environment says. Not kept with a stored spec.
+    pub tr_set: u32,
     /// Compute, wave-mask mode: subgroup waves (see the module
     /// documentation): each subgroup a wave of its own, no workgroup
     /// barriers. For wave64 programs without LDS whose lane-0 elections,
@@ -840,6 +844,61 @@ pub fn fma_contract() -> bool {
     *ON.get_or_init(|| std::env::var("DS_FMA_CONTRACT").ok().as_deref() == Some("1"))
 }
 
+/// [`Spec::tr_set`]'s bits.
+pub mod tr_set {
+    /// The set is given: every switch below is as its bit says, whatever the environment says.
+    pub const GIVEN: u32 = 1;
+    /// `DS_NATIVE_WAVES=1`.
+    pub const NATIVE_WAVES: u32 = 2;
+    /// `DS_NATIVE_MASKS=1`.
+    pub const NATIVE_MASKS: u32 = 4;
+    /// `DS_UNDEF_REGS=1`.
+    pub const UNDEF_REGS: u32 = 8;
+    /// `DS_SCALAR_READS=1`.
+    pub const SCALAR_READS: u32 = 16;
+    /// `DS_WATCHDOG_SGPRS=0`.
+    pub const NO_WATCHDOG_SGPRS: u32 = 32;
+    /// `DS_TR_NATIVE_FLOAT=1023`, where the device's float instructions are on at all.
+    pub const NATIVE_FLOAT: u32 = 64;
+    /// The fixed addresses, where the session has them (`DS_FIXED_ADDRS=1` at its start); without
+    /// the bit the program loads them.
+    pub const FIXED_ADDRS: u32 = 128;
+    /// `DS_BUF_RUNS`'s two bits, from this one up.
+    pub const BUF_RUNS: u32 = 256;
+    /// Every switch on.
+    pub const ALL: u32 = 1023;
+}
+
+thread_local! {
+    /// The [`Spec::tr_set`] of the spec being hashed or translated on this thread.
+    static TR_SET: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with the translation switches as `set` says ([`Spec::tr_set`]): the switches are read
+/// all over the translator, and a spec made under one set may be translated on another thread
+/// after the session's set changed.
+pub fn with_tr_set<R>(set: u32, f: impl FnOnce() -> R) -> R {
+    struct Back(u32);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            TR_SET.with(|c| c.set(self.0));
+        }
+    }
+    let _back = Back(TR_SET.with(|c| c.replace(set)));
+    f()
+}
+
+/// The set in force on this thread (0: none given, the environment's switches).
+pub(crate) fn tr_set_now() -> u32 {
+    TR_SET.with(|c| c.get())
+}
+
+/// What the set in force says of one of its switches, if a set is given.
+fn tr_set_says(bit: u32) -> Option<bool> {
+    let s = tr_set_now();
+    (s & tr_set::GIVEN != 0).then_some(s & bit != 0)
+}
+
 /// Translation variable (`DS_NATIVE_WAVES=1`; off by default): a workgroup of one wave runs on the
 /// device's own EXEC, without lockstep, where its subgroup is the wave ([`Spec::wave_sg64`]), for
 /// waves of 32 lanes as well as 64 and for programs that use LDS ([`wave_subgroup_plan`]). In
@@ -853,6 +912,9 @@ pub fn native_waves() -> bool {
     if let Some(v) = NATIVE_WAVES_HERE.with(|c| c.get()) {
         return v;
     }
+    if let Some(v) = tr_set_says(tr_set::NATIVE_WAVES) {
+        return v;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_WAVES").ok().as_deref() == Some("1"))
 }
@@ -862,6 +924,9 @@ pub fn native_waves() -> bool {
 /// cannot mean anything by one it has not written; zeros made each a value the driver carries
 /// through every loop and select until the first real write. Part of every spec's hash.
 pub fn undef_regs() -> bool {
+    if let Some(v) = tr_set_says(tr_set::UNDEF_REGS) {
+        return v;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_UNDEF_REGS").ok().as_deref() == Some("1"))
 }
@@ -876,6 +941,9 @@ pub fn native_masks() -> bool {
     if let Some(v) = NATIVE_WAVES_HERE.with(|c| c.get()) {
         return v;
     }
+    if let Some(v) = tr_set_says(tr_set::NATIVE_MASKS) {
+        return v;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_MASKS").ok().as_deref() == Some("1"))
 }
@@ -888,6 +956,20 @@ thread_local! {
 
 impl std::hash::Hash for Spec {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        with_tr_set(self.tr_set, || self.hash_as_set(state))
+    }
+}
+
+impl Spec {
+    /// The hash, the switches as [`Spec::tr_set`] says: a given set hashes as the environment's
+    /// same switches do, so both share their translations.
+    fn hash_as_set<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
+        // (The float parts are not in the hash otherwise: they are the session's, and in the
+        // stored translation's name.)
+        if self.tr_set & tr_set::GIVEN != 0 && self.tr_set & tr_set::NATIVE_FLOAT != 0 {
+            0x5452_4e46_u32.hash(state);
+        }
         if native_waves() {
             0x0a71_4e3a_u32.hash(state);
         }
@@ -971,15 +1053,21 @@ impl std::hash::Hash for Spec {
         if scalar_reads() {
             0x5343_5244u32.hash(state);
         }
+        if crate::wavemask::exec_values() {
+            0x4558_5641u32.hash(state);
+        }
+        if mem::buf_runs() != 0 {
+            (0x4252_554Eu32, mem::buf_runs()).hash(state);
+        }
         if let Some(a) = fixed_addresses() {
             (0x4649_5841u32, a, address_checks()).hash(state);
         }
         if self.bvh_hw {
             0x4256_4857u32.hash(state);
             bvh::paths().hash(state);
-            if bvh::list_end() {
-                0x4256_4C45u32.hash(state);
-            }
+        }
+        if bvh::list_end(self) {
+            0x4256_4C45u32.hash(state);
         }
         if self.dom_nest {
             0x444F_4D4Eu32.hash(state);
@@ -1336,6 +1424,9 @@ pub fn set_fixed_addresses(a: FixedAddresses) {
 }
 
 pub fn fixed_addresses() -> Option<FixedAddresses> {
+    if tr_set_says(tr_set::FIXED_ADDRS) == Some(false) {
+        return None;
+    }
     FIXED_ADDRESSES.get().copied()
 }
 
@@ -1345,6 +1436,9 @@ pub fn fixed_addresses() -> Option<FixedAddresses> {
 /// in vector registers, and with them all that is computed from them: the address of the next
 /// lookup, its checks, the V# it gives.
 fn scalar_reads() -> bool {
+    if let Some(v) = tr_set_says(tr_set::SCALAR_READS) {
+        return v;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_SCALAR_READS").is_ok_and(|v| v == "1"))
 }
@@ -1453,6 +1547,9 @@ pub fn watchdog_vgprs() -> bool {
 /// program is done with fill the card's, and where lanes branch on their own each takes a VGPR and
 /// moves around the branches. Part of every spec's hash.
 pub fn watchdog_sgprs() -> bool {
+    if let Some(v) = tr_set_says(tr_set::NO_WATCHDOG_SGPRS) {
+        return !v;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_WATCHDOG_SGPRS").ok().as_deref() != Some("0"))
 }
@@ -1561,7 +1658,61 @@ pub fn load_offsets(plan: &Plan) -> Vec<u32> {
 
 /// Dword offset of the first resource info block in the SGPR data buffer.
 pub fn res_info_offset(plan: &Plan) -> u32 {
-    SGPR_DATA_USER + plan.loads.iter().map(|l| l.dwords).sum::<u32>()
+    layout(plan).res_info
+}
+
+/// What the offsets in a plan's SGPR data are made of, counted once a plan (`Plan::layout`): the
+/// runtime asks for them at every draw and dispatch, and counting them anew each time (with a
+/// look into `Plan::table_picks` per image table) was 1.5 to 2 % of the recording threads' time
+/// in GTA VI, whose shading programs have 125 resources and 20 tables.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DataLayout {
+    res_info: u32,
+    /// Per resource, and once more for all of them: how many before it are image tables, image
+    /// tables with picked entries, picked buffers, tables learned under `Learn::Tables` and
+    /// under `Learn::Pools`.
+    before: Vec<[u32; 5]>,
+    /// Per resource: whether it is each of the last four.
+    is: Vec<[bool; 4]>,
+}
+
+impl DataLayout {
+    fn of(plan: &Plan) -> Self {
+        let mut l = DataLayout { res_info: SGPR_DATA_USER + plan.loads.iter().map(|l| l.dwords).sum::<u32>(), before: Vec::with_capacity(plan.resources.len() + 1), is: Vec::with_capacity(plan.resources.len()) };
+        let mut n = [0u32; 5];
+        for (r, x) in plan.resources.iter().enumerate() {
+            l.before.push(n);
+            let is = [picked_table(plan, x), x.picked, learned_table_of(plan, r, Learn::Tables), learned_table_of(plan, r, Learn::Pools)];
+            n[0] += (x.kind == ResKind::ImageTable) as u32;
+            for k in 0..4 {
+                n[k + 1] += is[k] as u32;
+            }
+            l.is.push(is);
+        }
+        l.before.push(n);
+        l
+    }
+
+    fn all(&self) -> &[u32; 5] {
+        self.before.last().expect("one past the resources")
+    }
+}
+
+/// `Plan::layout`, counted at the first question. (A plan is not changed after its analysis; the
+/// crate's own tests, which build plans by hand, check that here.)
+fn layout(plan: &Plan) -> &DataLayout {
+    let l = plan.layout.get_or_init(|| DataLayout::of(plan));
+    #[cfg(any(test, debug_assertions))]
+    assert!(*l == DataLayout::of(plan), "a plan was changed after its data's offsets were asked for");
+    l
+}
+
+fn learn_slot(learn: Learn) -> Option<usize> {
+    match learn {
+        Learn::No => None,
+        Learn::Tables => Some(0),
+        Learn::Pools => Some(1),
+    }
 }
 
 /// Dword offset of the program's address (low, high dword) in the SGPR
@@ -1582,17 +1733,15 @@ pub fn lod_info_offset(plan: &Plan) -> u32 {
 
 /// Position of image table resource `r` among the plan's image tables.
 pub fn table_slot(plan: &Plan, r: usize) -> u32 {
-    plan.resources[..r].iter().filter(|x| x.kind == ResKind::ImageTable).count() as u32
+    layout(plan).before[r][0]
 }
 
 /// Dword offset of the offsets that the entries of image table resource `r` lie at in the table
 /// (IMAGE_TABLE_LEN dwords, rising, the rest u32::MAX), for a table whose entries are picked
 /// (`Plan::table_picks`): after the LOD information. None for other tables.
 pub fn pick_info_offset(plan: &Plan, r: usize) -> Option<u32> {
-    picked_table(plan, &plan.resources[r]).then(|| {
-        let tables = plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count();
-        lod_info_offset(plan) + IMAGE_TABLE_LEN * (tables + plan.resources[..r].iter().filter(|x| picked_table(plan, x)).count()) as u32
-    })
+    let l = layout(plan);
+    l.is[r][0].then(|| lod_info_offset(plan) + IMAGE_TABLE_LEN * (l.all()[0] + l.before[r][1]))
 }
 
 /// Whether `x` is an image table whose entries a draw's records pick (`Plan::table_picks`).
@@ -1612,8 +1761,8 @@ pub const ADDR_HEADER_DWORDS: u32 = 4;
 /// Dword offset of the address block in the SGPR data buffer, after the
 /// image tables' LOD information (the earlier layout ended there).
 pub fn addr_info_offset(plan: &Plan) -> u32 {
-    let picked = plan.resources.iter().filter(|x| picked_table(plan, x)).count();
-    lod_info_offset(plan) + IMAGE_TABLE_LEN * (picked + plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count()) as u32
+    let n = layout(plan).all();
+    lod_info_offset(plan) + IMAGE_TABLE_LEN * (n[1] + n[0])
 }
 
 /// Dword offset of the dispatch's size in threads (x, y, z; 0: that dimension has no limit), for
@@ -1641,18 +1790,23 @@ fn fresh_header_insts() -> usize {
 /// Dword offset of the first two words of the V# bound for buffer resource `r`, one the program
 /// picks (`Resource::picked`): after the thread limits. None for other resources.
 pub fn picked_info_offset(plan: &Plan, r: usize) -> Option<u32> {
-    plan.resources[r].picked.then(|| thread_limit_offset(plan) + 3 + 2 * plan.resources[..r].iter().filter(|x| x.picked).count() as u32)
+    plan.resources[r].picked.then(|| thread_limit_offset(plan) + 3 + 2 * layout(plan).before[r][2])
 }
 
 /// Total dwords of the SGPR data buffer.
 pub fn sgpr_data_dwords(plan: &Plan) -> u32 {
-    thread_limit_offset(plan) + 3 + 2 * plan.resources.iter().filter(|x| x.picked).count() as u32
+    thread_limit_offset(plan) + 3 + 2 * layout(plan).all()[2]
 }
 
 /// Whether the entries of image table resource `r` are learned under `Spec::learn`: a table in a
 /// V#'s range that is read at offsets nothing lists, and with `Learn::Pools` one whose records may
 /// be any of a buffer's (`RecordWord::from` and `first` are 0).
 pub fn learned_table(plan: &Plan, r: usize, learn: Learn) -> bool {
+    learn_slot(learn).is_some_and(|k| layout(plan).is[r][2 + k])
+}
+
+/// `learned_table`, from the plan itself.
+fn learned_table_of(plan: &Plan, r: usize, learn: Learn) -> bool {
     let x = &plan.resources[r];
     let table = learn != Learn::No && x.kind == ResKind::ImageTable && !x.written && x.dwords.len() == 4 && x.layout.count.is_none();
     let pool = || {
@@ -1665,12 +1819,14 @@ pub fn learned_table(plan: &Plan, r: usize, learn: Learn) -> bool {
 /// Dword offset of learned table `r`'s list under `Spec::learn`: IMAGE_TABLE_LEN offsets as
 /// `pick_info_offset`'s, then the table's number (0: its misses are not noted). After all else.
 pub fn learn_info_offset(plan: &Plan, r: usize, learn: Learn) -> Option<u32> {
-    learned_table(plan, r, learn).then(|| sgpr_data_dwords(plan) + (IMAGE_TABLE_LEN + 1) * (0..r).filter(|&k| learned_table(plan, k, learn)).count() as u32)
+    let k = learn_slot(learn)?;
+    let l = layout(plan);
+    l.is[r][2 + k].then(|| sgpr_data_dwords(plan) + (IMAGE_TABLE_LEN + 1) * l.before[r][3 + k])
 }
 
 /// Dwords of the lists of `learn_info_offset`.
 pub fn learn_dwords(plan: &Plan, learn: Learn) -> u32 {
-    (IMAGE_TABLE_LEN + 1) * (0..plan.resources.len()).filter(|&k| learned_table(plan, k, learn)).count() as u32
+    learn_slot(learn).map_or(0, |k| (IMAGE_TABLE_LEN + 1) * layout(plan).all()[3 + k])
 }
 
 pub(crate) struct Types {
@@ -2021,6 +2177,12 @@ pub(crate) struct T<'a> {
     /// (`mem::pt_translate_on`), then its answer.
     pub next_page: Option<Word>,
     pub rt_vsharp: Option<RtVsharp>,
+    /// While a buffer load of a run is translated (`mem::buf_span`): the run's pages, the offset in
+    /// the V#'s range it begins at (u32), and its length in bytes.
+    pub rt_span: Option<(mem::Span, Word, u32)>,
+    /// `DS_TR_COUNTS=1`: per mnemonic, the guest instructions translated and the SPIR-V
+    /// instructions they made ([`spirv_counts`]).
+    pub counts: HashMap<String, (u32, u32)>,
     pub consts64: HashMap<u64, Word>,
 }
 
@@ -4245,6 +4407,7 @@ impl Spec {
             per_lane: false,
             lane_votes: false,
             lockstep_off: false,
+            tr_set: 0,
             sg_waves: false,
             sg_appends: false,
             known_active: false,
@@ -4280,6 +4443,10 @@ impl Spec {
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
+    with_tr_set(spec.tr_set, || translate_as_set(code, plan, spec))
+}
+
+fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // An NGG primitive shader making its own primitives: translated as a workgroup of
     // `mesh::NGG_THREADS` threads, then made a mesh stage (`Spec::ngg_mesh`).
     if spec.ngg_mesh && spec.stage == Stage::Vertex {
@@ -4719,13 +4886,15 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         zero_addr: None,
         bvh_fn: None,
         bvh_set: None,
-        bvh_lists: if spec.bvh_hw && bvh::list_end() { bvh::list_reads(code) } else { Default::default() },
+        bvh_lists: if bvh::list_end(spec) { bvh::list_reads(code) } else { Default::default() },
         batch_wg: None,
         pt_addr: None,
         mirror_addr: None,
         one_piece: None,
         next_page: None,
         rt_vsharp: None,
+        rt_span: None,
+        counts: HashMap::default(),
         consts64: HashMap::default(),
     };
     for n in &plan.notes {
@@ -5318,7 +5487,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.warn("dispatcher translation (calls or computed jumps)".into());
         emit_dispatch_loop(&mut tr, code, &starts)?;
     } else if starts.len() == 1 {
-        tr.page_runs = mem::page_runs(code.iter());
+        tr.page_runs = mem::page_runs(code.iter(), &|i| mem::run_load(&tr, i));
         for ins in code {
             if ins.is_endpgm() {
                 break;
@@ -5425,6 +5594,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     }
     if tr.wave_sg {
         tr.b.module_processed(WAVE_SUBGROUPS_MARK);
+    }
+    if spirv_counts() {
+        print_spirv_counts(&tr, code.len());
     }
     let spirv = tr.b.module().assemble();
     let (sampler_images, lod_free) = sampled_images(code, plan);
@@ -5570,6 +5742,10 @@ fn plain_lds(name: &str) -> bool {
 /// not all run ([`divergent_lane_ops`]) by kind (`readlane`, `readfirstlane`, `dpp`,
 /// `permlane`, `swizzle`).
 pub fn lockstep_census(spec: &Spec, code: &[Inst]) -> String {
+    with_tr_set(spec.tr_set, || lockstep_census_as_set(spec, code))
+}
+
+fn lockstep_census_as_set(spec: &Spec, code: &[Inst]) -> String {
     let (lockstep, one_wave) = lockstep_mode(spec, code, &crate::HashSet::default());
     let uses_lds = code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")));
     let mask_values = one_wave && !uses_lds && crate::wavemask::reads_mask_values_except(code, spec.wave64, &crate::HashSet::default());
@@ -5850,7 +6026,10 @@ fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -
         && one_wave
         && !uses_lds
         && std::env::var("DS_MASK_VALUES").ok().as_deref() != Some("0")
-        && (crate::wavemask::reads_mask_values_except(code, spec.wave64, sg_ballots) || crate::wavemask::lane_arith_exec(code) || crate::wavemask::lane_patterns(code, spec.wave64));
+        && (crate::wavemask::reads_mask_values_except(code, spec.wave64, sg_ballots)
+            || crate::wavemask::lane_arith_exec(code)
+            || crate::wavemask::lane_patterns(code, spec.wave64)
+            || crate::wavemask::starts_exec_value(code, spec.wave64));
     // A single wave whose cross-lane operations sit in code its invocations
     // may not all run (since 2026-11-02, when the mask analysis stopped
     // reading unused source fields: such programs left lockstep then).
@@ -6595,7 +6774,7 @@ pub(crate) fn masked_skip(code: &[Inst], k: usize) -> Option<bool> {
 fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
     // LDS accesses of other blocks are unknown here.
     tr.lds_state = 3;
-    tr.page_runs = mem::page_runs(code.iter().filter(|i| (start..end).contains(&i.pc)));
+    tr.page_runs = mem::page_runs(code.iter().filter(|i| (start..end).contains(&i.pc)), &|i| mem::run_load(tr, i));
     tr.page_spans.clear();
     let mut next_pc = PC_EXIT;
     let mut terminated = false;
@@ -6633,7 +6812,12 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
                 let mut body = |tr: &mut T| {
                     tr.reset_vcache();
                     tr.lane_guard = true;
+                    // (A run's pages looked up inside the guard are no values after it.)
+                    let before: Option<crate::HashSet<u32>> = (mem::buf_runs() != 0).then(|| tr.page_spans.keys().copied().collect());
                     let r = run.iter().try_for_each(|&i| translate_inst(tr, &code[i]));
+                    if let Some(before) = before {
+                        tr.page_spans.retain(|k, _| before.contains(k));
+                    }
                     tr.lane_guard = false;
                     tr.reset_vcache();
                     r
@@ -7426,9 +7610,53 @@ pub(crate) fn pc_address(tr: &mut T, pc: u32) -> R<(Word, Word)> {
     Ok((lo, hi))
 }
 
+/// `DS_TR_COUNTS=1`: every translation prints, per mnemonic, how many SPIR-V instructions its
+/// guest instructions made (to stderr; for finding what makes a translation long).
+fn spirv_counts() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_TR_COUNTS").ok().as_deref() == Some("1"))
+}
+
+/// The SPIR-V instructions in the functions' blocks so far.
+fn spirv_len(tr: &T) -> u32 {
+    tr.b.module_ref().functions.iter().flat_map(|f| f.blocks.iter()).map(|b| b.instructions.len() as u32).sum()
+}
+
+/// What [`spirv_counts`] prints: the mnemonics by the SPIR-V instructions they made, and what
+/// lies outside every guest instruction (block heads, the dispatch, guards) as `other`.
+fn print_spirv_counts(tr: &T, guest: usize) {
+    let total = spirv_len(tr);
+    let mut rows: Vec<(&String, &(u32, u32))> = tr.counts.iter().collect();
+    rows.sort_by_key(|r| (std::cmp::Reverse(r.1 .1), r.0.clone()));
+    let inside: u32 = rows.iter().map(|r| r.1 .1).sum();
+    let mut line = format!("spirv counts: {guest} guest instructions, {total} SPIR-V, other {}", total - inside.min(total));
+    for (name, (n, made)) in rows {
+        line.push_str(&format!("; {name} {n}x {made}"));
+    }
+    eprintln!("{line}");
+}
+
 fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
     tr.cur_pc = ins.pc;
-    translate_one(tr, ins)?;
+    if spirv_counts() {
+        let before = spirv_len(tr);
+        let r = translate_one(tr, ins);
+        // (Loads by how they reach memory: `:rt` through the guest page table, `:run` so and in
+        // a run.)
+        let mut name = ins.name().unwrap_or("?").to_string();
+        if tr.page_runs.contains_key(&ins.pc) {
+            name.push_str(":run");
+        } else if matches!(ins.enc, crate::Enc::Mubuf | crate::Enc::Mtbuf) && tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| mem::gpu_resolved(tr, r)) {
+            name.push_str(":rt");
+        }
+        let made = spirv_len(tr).saturating_sub(before);
+        let c = tr.counts.entry(name).or_default();
+        c.0 += 1;
+        c.1 += made;
+        r?;
+    } else {
+        translate_one(tr, ins)?;
+    }
     match tr.wave_red.get(&ins.pc).copied() {
         Some(WaveRed::Input { op, vgpr, var }) => {
             let x = tr.vreg(vgpr as u32)?;
@@ -7636,6 +7864,8 @@ impl Spec {
             per_lane,
             lane_votes,
             lockstep_off,
+            // (The session's, live: a stored spec is of the environment's switches.)
+            tr_set: _,
             sg_waves,
             sg_appends,
             known_active,
@@ -7973,6 +8203,7 @@ impl Spec {
             per_lane: f(13),
             lane_votes: f(14),
             lockstep_off: f(15),
+            tr_set: 0,
             sg_waves: f(16),
             sg_appends: f(17),
             known_active: f(18),
@@ -9558,6 +9789,39 @@ pub(crate) mod tests {
         assert_eq!(bvh::list_reads(&code).into_iter().collect::<Vec<_>>(), [32]);
     }
 
+    /// A spec's own set of translation switches decides its hash and stays with the thread only
+    /// while it is hashed or translated: no set and a given empty set hash alike where the
+    /// environment sets no switch, each switch of a given set changes the hash, and a set without
+    /// its `GIVEN` bit says nothing.
+    #[test]
+    fn a_specs_switch_set_is_its_own() {
+        use std::hash::{Hash, Hasher};
+        let h = |set: u32| {
+            let mut s = Spec::compute([8, 8, 1]);
+            s.tr_set = set;
+            let mut x = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut x);
+            x.finish()
+        };
+        let mut seen = vec![h(tr_set::GIVEN)];
+        for bit in [tr_set::NATIVE_WAVES, tr_set::NATIVE_MASKS, tr_set::UNDEF_REGS, tr_set::SCALAR_READS, tr_set::NO_WATCHDOG_SGPRS, tr_set::NATIVE_FLOAT, tr_set::BUF_RUNS, tr_set::BUF_RUNS * 2, tr_set::BUF_RUNS * 3] {
+            let x = h(tr_set::GIVEN | bit);
+            assert!(!seen.contains(&x), "bit {bit}");
+            seen.push(x);
+            assert_eq!(h(bit), h(0), "bit {bit} without GIVEN");
+        }
+        assert_eq!(tr_set_now(), 0);
+        with_tr_set(tr_set::GIVEN | tr_set::NATIVE_WAVES | tr_set::BUF_RUNS * 3, || {
+            assert!(native_waves() && !native_masks() && watchdog_sgprs() && mem::buf_runs() == 3);
+            assert_eq!(h(tr_set::GIVEN), seen[0], "a spec's set, not the thread's");
+            assert!(native_waves(), "the set comes back after a spec's hash");
+        });
+        assert_eq!(tr_set_now(), 0);
+        if std::env::vars().all(|(k, _)| !k.starts_with("DS_")) {
+            assert_eq!(h(0), seen[0]);
+        }
+    }
+
     /// A look for a hook at a fixed address, as the title's libraries make it, is told from
     /// accesses at addresses a program computes.
     #[test]
@@ -9665,6 +9929,71 @@ pub(crate) mod tests {
         assert!(plan.errors.is_empty() && plan.resources.iter().any(|r| r.runtime && r.written), "{:?}", plan.resources);
         spec.resources.resize(plan.resources.len(), ResSpec::Buffer { format: 0, dst_sel: 0 });
         assert!(translate(&code, &plan, &spec).unwrap().warnings.is_empty());
+    }
+
+    /// The 64-bit loads (four to a page lookup) of a program whose buffers are read through V#s
+    /// in its registers, with `DS_BUF_RUNS` = `on`.
+    fn table_loads(words: &[u32], on: u32) -> usize {
+        let words: Vec<u32> = words.iter().copied().chain([0xbf810000]).collect();
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 4, 28);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 4;
+        spec.resources = plan.resources.iter().map(|x| ResSpec::Buffer { format: if x.runtime { FORMAT_RT } else { 0 }, dst_sel: 0 }).collect();
+        mem::BUF_RUNS_TEST.with(|c| c.set(on));
+        let out = translate(&code, &plan, &spec);
+        mem::BUF_RUNS_TEST.with(|c| c.set(0));
+        let out = out.unwrap();
+        assert!(out.guest_reads, "no guest reads with {on}");
+        assert!(out.warnings.is_empty(), "with {on}: {:?}", out.warnings);
+        spirv_val(&out.spirv).unwrap();
+        let m = rspirv::dr::load_words(&out.spirv).unwrap();
+        let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
+        m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+    }
+
+    /// `DS_BUF_RUNS=1`: the loads through one V# of the program's registers, by one index, look
+    /// their pages up once, and none looks up the V#'s base.
+    #[test]
+    fn buffer_loads_through_one_runtime_vsharp_share_a_lookup() {
+        // (The program of `buffers_from_descriptor_arrays_are_read_at_run_time`, and with
+        // buffer_load_dwordx4 v4, v0, s[32:35], 0 offset:16 idxen as a third load.)
+        let two = vec![0x936aff2b, 0xc4, 0xf428080e, 0xd4000000, 0xe0042000, 0x80080100, 0xe0302000, 0x80080300];
+        let three: Vec<u32> = two.iter().copied().chain([0xe0382010, 0x80080400]).collect();
+        assert_eq!(crate::decode_program(&three).unwrap().last().unwrap().name(), Some("buffer_load_dwordx4"));
+        let (two0, two1, three0, three1) = (table_loads(&two, 0), table_loads(&two, 1), table_loads(&three, 0), table_loads(&three, 1));
+        let all = format!("two loads {two0} without, {two1} with; three {three0} without, {three1} with");
+        assert!(two1 < two0, "{all}");
+        assert_eq!(three1, two1, "a third load adds no lookup: {all}");
+        assert!(three0 > two0, "{all}");
+    }
+
+    /// `DS_BUF_RUNS=2`: two scalar loads through a V# of the program's registers share their
+    /// lookup too.
+    #[test]
+    fn scalar_loads_through_one_runtime_vsharp_share_a_lookup() {
+        // (The program of `runtime_vsharp_scalar_loads_go_through_the_page_table`, and
+        // s_buffer_load_dword s10, s[4:7], 0x18 after its load.)
+        let words = [0x7e080500, 0x7e0a0501, 0xbe8603ff, 0x00000100, 0xbe8703ff, 0x00016204, 0xf4240202, 0xfa000010, 0xf4200282, 0xfa000018, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(names[4..6], ["s_buffer_load_dwordx2", "s_buffer_load_dword"], "{names:?}");
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let loads = |on: u32| {
+            mem::BUF_RUNS_TEST.with(|c| c.set(on));
+            let out = translate(&code, &plan, &cs_spec([64, 1, 1]));
+            mem::BUF_RUNS_TEST.with(|c| c.set(0));
+            let out = out.unwrap();
+            assert!(out.guest_reads && out.warnings.is_empty(), "with {on}: {:?}", out.warnings);
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
+            m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+        };
+        let (off, on) = (loads(0), loads(2));
+        assert!(on < off, "{on} with, {off} without");
     }
 
     /// An image table that is written: storage images, those a list of records names, each store
@@ -9911,7 +10240,7 @@ pub(crate) mod tests {
         }
         // s_load_dword s8, s[4:5], 0 and 0x1000: more than a page. (global_load's whole offset range
         // is one: offset:0x7fc and offset:-0x800.)
-        let m = |words: &[u32]| mem::page_runs(crate::decode_program(words).unwrap().iter());
+        let m = |words: &[u32]| mem::page_runs(crate::decode_program(words).unwrap().iter(), &|_| false);
         assert_eq!(m(&[wide, one, two].concat()).len(), 3);
         assert!(m(&[0xf4000202, 0xfa000000, 0xf4000202, 0xfa001000]).is_empty());
         assert_eq!(m(&[0xdc3087fc, 0x087d0000, 0xdc308800, 0x097d0000]).len(), 2);

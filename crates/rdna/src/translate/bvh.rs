@@ -53,14 +53,22 @@ pub(crate) fn paths() -> u32 {
     *PATHS.get_or_init(|| std::env::var("DS_RT_PATHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3))
 }
 
-/// Whether a leaf entry that is not there ends its list (`DS_BVH_LIST_END=1`, programs with
-/// [`Spec::bvh_hw`](super::Spec::bvh_hw) only). GTA VI's leaves are lists of 8 bytes an entry, a
-/// node pointer and a word whose top bit marks the last. A ray sent outside its tree (a damaged
-/// child pointer) onto memory that reads 0 finds no such mark and walks on to the walk's limit of
+/// Whether a leaf entry that is not there ends its list (`DS_BVH_LIST_END=1`). GTA VI's leaves are
+/// lists of 8 bytes an entry, a node pointer and a word whose top bit marks the last. A ray in a
+/// tree that is not mapped, or sent outside its own by a damaged child pointer, onto memory that
+/// reads 0 finds no such mark and walks on to the walk's limit of
 /// 65,535 steps. No entry can be all zeros: the tree's header lies at node 0.
-pub(crate) fn list_end() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_BVH_LIST_END").ok().as_deref() == Some("1"))
+///
+/// 1: in programs with [`Spec::bvh_hw`](super::Spec::bvh_hw), which only those that test rays have,
+/// so every other program keeps its key and its stored pipeline. 2: in all programs, and all keys
+/// change (tests on devices without the instruction).
+pub(crate) fn list_end(spec: &super::Spec) -> bool {
+    static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| std::env::var("DS_BVH_LIST_END").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)) {
+        0 => false,
+        1 => spec.bvh_hw,
+        _ => true,
+    }
 }
 
 /// The reads of leaf lists: 64-bit loads by address, without an offset, in the smallest loop

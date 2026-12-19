@@ -38,6 +38,25 @@ console's kinds.
    mirror's and the zero page's address again at every lookup (a net under a fault of RADV 26.2.4
    with spilled registers): 2,400 loads in a shading program of 16,000 instructions. Programs that
    long take about half of the compute time of GTA VI's first playable scene.
+8. **A page lookup for every dword.** A buffer the program finds by itself (a V# it loads from a
+   table: lights, materials, a ray tree's instances) has no binding, so its loads go through the
+   guest page table. Each dword of a vector load looked its page up on its own, and each
+   instruction the V#'s base as well. A lookup is some seventy instructions with 64-bit shifts,
+   compares and selects per lane, and four 64-bit loads in the machine code (so the loads counted
+   there are four times the lookups). GTA VI's long shading programs hold about 180 lookups, a
+   fifth of their code; sharing them between the loads of one record leaves 125 and takes 3 to
+   6 % off their instructions (12 % in one), 1 % over the 45 dearest programs.
+
+Static size is not time on the card: much of the excess is code that seldom runs (the second-page
+path of a lookup, the ladder of a relative register move, the six store sizes of a run-time
+format). What it does cost is the driver's compile time, which is hitch time in play. For the 45
+dearest compute programs of GTA VI (RADV for Navi 48, one CPU of the test machine, two runs each):
+54 and 60 s with no switch, 38 and 39 s with the seven switches, 36 and 30 s with `DS_BUF_RUNS=3`
+as well. `DS_TR_COUNTS=1` prints, for each translation, the SPIR-V instructions each guest mnemonic
+made (loads through the page table marked `:rt`, those in a run `:run`): over these programs
+vector arithmetic is about half (five to eight each, nearly all folded by the driver), a formatted
+store of a format only known at run time 570, a relative register move 500, a load through the
+page table 90 to 280, a formatted load 100.
 
 ## Switches
 
@@ -50,9 +69,14 @@ console's kinds.
 | `DS_UNDEF_REGS=1` | VGPRs of compute programs start without a value instead of zero |
 | `DS_SCALAR_READS=1` | table entries and what scalar loads read are said to be read only |
 | `DS_FIXED_ADDRS=1` | the three addresses are the same in every session and constants in the programs |
+| `DS_BUF_RUNS=3` | loads through one run-time V# at constant offsets from the same registers look their pages up once (bit 1 vector loads, bit 2 scalar ones) |
 
 `DS_SCALAR_READS` moves values into scalar registers, and more of them spill. It belongs together
-with `DS_FIXED_ADDRS`, which keeps the addresses out of registers.
+with `DS_FIXED_ADDRS`, which keeps the addresses out of registers. Of 100 compute programs of 800
+to 2,309 guest instructions (under the 3,000 where the header is read fresh), 50 spill scalar
+registers by default, one of them 1,950 (a wave64 program of 1,907 instructions; the next 244);
+with those two switches alone 58 spill and that one 2,921; with all eight switches 21 spill, the
+highest 54, and that one none. The pair is not to be run without the rest.
 
 `DS_NATIVE_WAVES` must refuse what a lane cannot know from its own bit: masks or EXEC counted,
 computed with, stored, or made from a pattern of lanes. The conformance case "lanes swapped" found a
