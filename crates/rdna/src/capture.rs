@@ -197,6 +197,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         // (A primitive shader making its own primitives: a mesh stage, as the runtime does
         // with mesh shading; RDNA_NGG_MESH=0 leaves it a vertex stage.)
         ngg_mesh: u.stage == Stage::Vertex && std::env::var("RDNA_NGG_MESH").ok().as_deref() != Some("0") && crate::translate::mesh::makes_primitives(&insts),
+        fused_back: 0,
         stage: u.stage,
         user_sgprs: users,
         user_base,

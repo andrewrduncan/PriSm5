@@ -681,6 +681,12 @@ pub struct Spec {
     /// [`mesh::NGG_THREADS`] threads with its LDS in workgroup memory (`cs_rsrc2`'s LDS size,
     /// [`mesh::ngg_rsrc2`]).
     pub ngg_mesh: bool,
+    /// Vertex stage: the byte offset from the program's start of the back half of a fused pair
+    /// (sceAgcFuseShaderHalves: an export stage's front half and a geometry back half, its own
+    /// code linked in at that offset); 0 none. The front half ends with `s_setpc_b64 s[6:7]`, the
+    /// address the hardware gives merged stages (Gran Turismo 7's text), so s[6:7] start as the
+    /// back half's address.
+    pub fused_back: u32,
 }
 
 /// `Spec::pos_xform`: clip-space z from -w to w (PA_CL_CLIP_CNTL.DX_CLIP_SPACE_DEF clear) moved
@@ -1260,6 +1266,10 @@ impl Spec {
         }
         if self.ngg_mesh {
             0x4E47_474Du32.hash(state);
+        }
+        if self.fused_back != 0 {
+            0x4655_5342u32.hash(state);
+            self.fused_back.hash(state);
         }
         if let Some(o) = self.sgpr_pc {
             0x5350_4330u32.hash(state);
@@ -4752,6 +4762,7 @@ impl Spec {
             outlier: None,
             pos_xform: 0,
             ngg_mesh: false,
+            fused_back: 0,
         }
     }
 }
@@ -5902,6 +5913,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
             None => tr.sgpr_data(i)?,
         };
         tr.set_sreg(spec.user_base as u32 + i, v)?;
+    }
+    if spec.fused_back != 0 {
+        let (lo, hi) = pc_address(&mut tr, spec.fused_back)?;
+        tr.set_sreg(6, lo)?;
+        tr.set_sreg(7, hi)?;
     }
     if spec.addresses || spec.gpu_res != 0 {
         mem::preload_addresses(&mut tr)?;
@@ -8783,6 +8799,7 @@ impl Spec {
             outlier,
             pos_xform,
             ngg_mesh,
+            fused_back,
         } = self;
         let flags = [
             *wave64,
@@ -8908,6 +8925,9 @@ impl Spec {
         }
         if *tr_set != 0 {
             w.push(format!("t{tr_set}"));
+        }
+        if *fused_back != 0 {
+            w.push(format!("h{fused_back:x}"));
         }
         w.join(" ")
     }
@@ -9053,11 +9073,13 @@ impl Spec {
                 })
                 .collect::<Option<Vec<_>>>()?
         };
-        // (Optional tokens: x<pos_xform>, n (ngg_mesh), t<tr_set>.)
-        let (mut pos_xform, mut ngg_mesh, mut tr_set) = (0, false, 0);
+        // (Optional tokens: x<pos_xform>, n (ngg_mesh), t<tr_set>, h<fused_back, hex>.)
+        let (mut pos_xform, mut ngg_mesh, mut tr_set, mut fused_back) = (0, false, 0, 0);
         for x in t {
             if let Some(v) = x.strip_prefix('x') {
                 pos_xform = v.parse().ok()?;
+            } else if let Some(v) = x.strip_prefix('h') {
+                fused_back = u32::from_str_radix(v, 16).ok()?;
             } else if let Some(v) = x.strip_prefix('t') {
                 tr_set = v.parse().ok()?;
             } else if x == "n" {
@@ -9130,6 +9152,7 @@ impl Spec {
             outlier,
             pos_xform,
             ngg_mesh,
+            fused_back,
         })
     }
 }
@@ -11348,6 +11371,48 @@ pub(crate) mod tests {
         spec.ngg_mesh = true;
         let out = translate(&code, &plan, &spec).unwrap();
         spirv_val(&out.spirv).unwrap();
+    }
+
+    /// A fused pair (sceAgcFuseShaderHalves): the front half jumps to the back half's address in
+    /// s[6:7] (Gran Turismo 7's text). With the back half linked at its offset
+    /// (`pcflow::link_decoded`) and `Spec::fused_back`, the dispatcher has a case for it and the
+    /// program makes its own primitives: a valid mesh stage.
+    #[test]
+    fn fused_halves_jump_into_the_back_half() {
+        // Front: s_setpc_b64 s[6:7]; s_endpgm. Back (at +0x100): s_mov_b32 m0, 0x1003;
+        // s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3 done; s_endpgm.
+        let front = crate::decode_program(&[0xBE80_2006, 0xBF81_0000]).unwrap();
+        assert_eq!(front[0].name(), Some("s_setpc_b64"));
+        assert_eq!(front[0].ssrc0(), 6);
+        assert!(!mesh::makes_primitives(&front));
+        let back = crate::decode_program(&[0xBEFC03FF, 0x0000_1003, 0xBF900009, 0xF8000941, 0x0000_0000, 0xF80008CF, 0x0302_0100, 0xBF810000]).unwrap();
+        let code = crate::pcflow::link_decoded(&front, &[(0x100, &back[..])]).unwrap();
+        assert_eq!(code[2].pc, 0x100);
+        assert!(mesh::makes_primitives(&code));
+        let plan = crate::analysis::analyze(&code, 8, 8);
+        let mut spec = cs_spec([mesh::NGG_THREADS, 1, 1]);
+        spec.stage = Stage::Vertex;
+        spec.user_sgprs = 8;
+        spec.user_base = 8;
+        spec.ngg_mesh = true;
+        spec.fused_back = 0x100;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        assert!(out.warnings.iter().all(|w| !w.contains("outside the dispatcher")), "{:?}", out.warnings);
+        // OpSwitch (251) with a case for the back half.
+        let mut k = 5;
+        let mut case = false;
+        while k < out.spirv.len() {
+            let (n, op) = ((out.spirv[k] >> 16) as usize, out.spirv[k] & 0xFFFF);
+            if op == 251 {
+                case |= out.spirv[k + 3..k + n].chunks(2).any(|c| c[0] == 0x100);
+            }
+            k += n.max(1);
+        }
+        assert!(case, "no dispatcher case for the back half");
+        // The spec keeps the offset through its words.
+        let w = spec.to_words();
+        assert_eq!(Spec::from_words(&w).unwrap().fused_back, 0x100, "{w}");
     }
 
     /// GLOBAL with a 64-bit VGPR address (SADDR off) and an s_load from an address only known when
