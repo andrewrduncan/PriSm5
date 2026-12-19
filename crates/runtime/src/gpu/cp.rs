@@ -6945,6 +6945,14 @@ impl Cp {
     }
 
     fn set_reg(&mut self, space: Space, index: u32, value: u32) {
+        if self.write_reg(space, index, value) {
+            note_high(space, index as usize);
+        }
+    }
+
+    /// Writes a register, with its dirty bits and diagnostics. True when
+    /// the index is in the register file (`note_high` can cover a packet).
+    fn write_reg(&mut self, space: Space, index: u32, value: u32) -> bool {
         if space == Space::Ctx && traced_ctx_reg(index) {
             trace_ctx_write(&self.name, index, value, self.cur_packet);
         }
@@ -6968,7 +6976,9 @@ impl Cp {
                 self.ps_dirty = true;
             }
             v[index as usize] = value;
-            note_high(space, index as usize);
+            true
+        } else {
+            false
         }
     }
 
@@ -8189,8 +8199,17 @@ impl Cp {
 
     fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Registers);
+        let mut last = None;
         for i in 1..n {
-            self.set_reg(space, first + (i - 1) as u32, p(i));
+            let index = first + (i - 1) as u32;
+            if self.write_reg(space, index, p(i)) {
+                last = Some(index);
+            }
+        }
+        // This CP takes no snapshots inside the packet; the prefix is
+        // needed once all its register writes are in place.
+        if let Some(i) = last {
+            note_high(space, i as usize);
         }
     }
 
