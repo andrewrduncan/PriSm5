@@ -39,7 +39,7 @@ Captured from PriSm5's own game window (more in the [compatibility list](docs/co
 </tr>
 <tr>
 <td align="center"><img src="docs/images/games/gta-6-1.jpg" alt="Grand Theft Auto VI running in PriSm5" width="400"><br>Grand Theft Auto VI</td>
-<td align="center"><img src="docs/images/games/galactic-racer-2.jpg" alt="STAR WARS: Galactic Racer running in PriSm5" width="400"><br>STAR WARS: Galactic Racer</td>
+<td align="center"><img src="docs/images/games/gta-6-3.jpg" alt="Grand Theft Auto VI, a boat on open water, running in PriSm5" width="400"><br>Grand Theft Auto VI (open water)</td>
 </tr>
 </table>
 

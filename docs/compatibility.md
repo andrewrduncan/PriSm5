@@ -101,7 +101,7 @@ Any other PS5 game can be chosen, but it is untested.
 
 ### Grand Theft Auto VI
 
-<img src="images/games/gta-6-1.jpg" alt="Grand Theft Auto VI: the prison corridor, with ray tracing" width="400"> <img src="images/games/gta-6-2.jpg" alt="Grand Theft Auto VI: the cell window, with ray tracing" width="400">
+<img src="images/games/gta-6-1.jpg" alt="Grand Theft Auto VI: the prison corridor, with ray tracing" width="400"> <img src="images/games/gta-6-2.jpg" alt="Grand Theft Auto VI: the cell window, with ray tracing" width="400"> <img src="images/games/gta-6-3.jpg" alt="Grand Theft Auto VI: a boat on open water, with ray tracing" width="400">
 
 The support is in `main` and in version 0.3.0. Its speed, pictures and checks below are from a development branch that is ahead of both, which have not been measured with this game themselves.
 
