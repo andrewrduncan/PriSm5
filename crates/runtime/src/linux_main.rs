@@ -68,6 +68,52 @@ fn vmstat_line() -> Option<String> {
         get("compact_stall"), get("compact_daemon_migrate_scanned"), get("pgmigrate_success"), get("pgmigrate_fail"), get("thp_fault_alloc"), get("thp_collapse_alloc"), kb("MemFree:") / 1024, kb("MemAvailable:") / 1024))
 }
 
+/// The C heap, as without a global allocator, with the blocks `DS_HEAP_SITES` tracks noted.
+#[cfg(target_os = "linux")]
+struct Counted;
+
+#[cfg(target_os = "linux")]
+unsafe impl std::alloc::GlobalAlloc for Counted {
+    #[inline]
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(l) };
+        if heapsites::tracked_at(p, l.size()) {
+            heapsites::note_alloc(p, l.size());
+        }
+        p
+    }
+    #[inline]
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc_zeroed(l) };
+        if heapsites::tracked_at(p, l.size()) {
+            heapsites::note_alloc(p, l.size());
+        }
+        p
+    }
+    #[inline]
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        if heapsites::tracked_at(p, l.size()) {
+            heapsites::note_free(p);
+        }
+        unsafe { std::alloc::System.dealloc(p, l) }
+    }
+    #[inline]
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        if heapsites::tracked_at(p, l.size()) {
+            heapsites::note_free(p);
+        }
+        let q = unsafe { std::alloc::System.realloc(p, l, n) };
+        if heapsites::tracked_at(q, n) {
+            heapsites::note_alloc(q, n);
+        }
+        q
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: Counted = Counted;
+
 fn main() {
     // Before any thread is pinned: the process's CPUs (`os::launch_cpu_mask`).
     crate::platform::os::launch_cpu_mask();
@@ -445,6 +491,7 @@ fn run() -> Result<(), String> {
     if prepare_stage.is_some() { prepplay::start(); }
     if relay { prepplay::start_relay(relay_continue)?; }
     if !headless {
+        heapsites::start();
         std::thread::Builder::new().name("linux-gpu-diagnostics".into()).spawn(|| {
             log::set_thread_name("linux-gpu-diagnostics");
             loop {

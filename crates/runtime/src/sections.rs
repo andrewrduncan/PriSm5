@@ -69,6 +69,12 @@ struct State {
     /// Direct memory allocated again over dirty ranges: zeroed when it is
     /// next mapped (`map_new_view`).
     zero_next: BTreeMap<u64, u64>,
+    /// Free section ranges whose pages go back to the system (`give_back`): released since its
+    /// last turn, and before it.
+    #[cfg(target_os = "linux")]
+    released: [BTreeMap<u64, u64>; 2],
+    #[cfg(target_os = "linux")]
+    ripe: [BTreeMap<u64, u64>; 2],
 }
 
 /// Adds [a, e) to the range set `m` (start -> end), coalescing.
@@ -135,6 +141,100 @@ pub fn dmem_allocated(start: u64, len: u64) {
     for (a, e) in rs_take(&mut st.dirty[0], start, start + len) {
         rs_add(&mut st.zero_next, a, e);
     }
+    #[cfg(target_os = "linux")]
+    st.in_use(Sec::Dmem, start, start + len);
+}
+
+/// Direct memory [start, start+len) was released by the title and nothing maps it any more: its
+/// pages go back to the system unless it is allocated again soon (`give_back`).
+pub fn dmem_released(start: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    if let Some(st) = STATE.lock().as_mut() {
+        rs_add(&mut st.released[0], start, start + len);
+    }
+    let _ = (start, len);
+}
+
+#[cfg(target_os = "linux")]
+impl State {
+    /// [a, e) of `sec` is handed out again: not given back.
+    fn in_use(&mut self, sec: Sec, a: u64, e: u64) {
+        let i = (sec == Sec::Anon) as usize;
+        rs_take(&mut self.released[i], a, e);
+        rs_take(&mut self.ripe[i], a, e);
+    }
+}
+
+/// Bytes of sections given back (`give_back`): direct memory, anonymous.
+#[cfg(target_os = "linux")]
+pub static GIVEN_BACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The free ranges now on their way back to the system, bytes: released lately, waiting for GPU
+/// imports to go.
+#[cfg(target_os = "linux")]
+pub fn giving_back() -> [u64; 2] {
+    let bytes = |m: &[BTreeMap<u64, u64>; 2]| m.iter().flatten().map(|(a, e)| e - a).sum::<u64>();
+    STATE.lock().as_ref().map_or([0; 2], |st| [bytes(&st.released), bytes(&st.ripe)])
+}
+
+/// Gives the pages of free section ranges back to the system: what the title released or unmapped
+/// and did not take again for `AGE` (its memory stayed resident for the session: nothing but a
+/// hole in the section's file lets go of its pages). At most `most` bytes a call, in steps of
+/// `STEP`, each under the state's lock, which every new mapping takes first. `pinned(device,
+/// inode, a, e)`: the parts of [a, e) of that file GPU memory holds pages of. Those stay: the GPU
+/// would keep the old pages while the file gets new ones. Returns the bytes given back.
+#[cfg(target_os = "linux")]
+pub fn give_back(most: u64, pinned: impl Fn(u64, u64, u64, u64) -> Vec<(u64, u64)>) -> u64 {
+    const AGE: std::time::Duration = std::time::Duration::from_secs(10);
+    const STEP: u64 = 16 << 20;
+    static TURNED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut g = STATE.lock();
+    let Some(st) = g.as_mut() else { return 0 };
+    {
+        let mut t = TURNED.lock();
+        if cfg!(test) || t.is_none_or(|t| t.elapsed() >= AGE) {
+            *t = Some(std::time::Instant::now());
+            for i in 0..2 {
+                for (a, e) in std::mem::take(&mut st.released[i]) {
+                    rs_add(&mut st.ripe[i], a, e);
+                }
+            }
+        }
+    }
+    let files = [st.dmem, st.anon].map(|h| h as usize as i32 - 1);
+    drop(g);
+    let mut done = 0;
+    for (i, fd) in files.into_iter().enumerate() {
+        let mut s: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut s) } != 0 {
+            continue;
+        }
+        let mut at = 0u64;
+        while done < most {
+            let mut g = STATE.lock();
+            let Some(st) = g.as_mut() else { return done };
+            let Some((a, e)) = st.ripe[i].range(..at).next_back().filter(|(_, e)| **e > at).map(|(_, &e)| (at, e)).or_else(|| st.ripe[i].range(at..).next().map(|(&a, &e)| (a, e))) else { break };
+            let e = e.min(a + STEP);
+            at = e;
+            let mut free = BTreeMap::from([(a, e)]);
+            for (x, y) in pinned(s.st_dev as u64, s.st_ino as u64, a, e) {
+                rs_take(&mut free, x, y);
+            }
+            for (a, e) in free {
+                // (Whole pages.)
+                let (a, e) = (a.next_multiple_of(4096), e & !4095);
+                if a >= e || unsafe { libc::fallocate(fd, libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, a as libc::off_t, (e - a) as libc::off_t) } != 0 {
+                    continue;
+                }
+                // (Its pages read zeros now: not to be zeroed at the next mapping.)
+                rs_take(&mut st.ripe[i], a, e);
+                rs_take(&mut st.dirty[i], a, e);
+                done += e - a;
+                GIVEN_BACK[i].fetch_add(e - a, Ordering::Relaxed);
+            }
+        }
+    }
+    done
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -214,6 +314,10 @@ fn reserve_with(base: u64, size: u64, dmem_size: u64, anon_size: u64, guest: boo
             aliases: BTreeMap::new(),
             dirty: [BTreeMap::new(), BTreeMap::new()],
             zero_next: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            released: [BTreeMap::new(), BTreeMap::new()],
+            #[cfg(target_os = "linux")]
+            ripe: [BTreeMap::new(), BTreeMap::new()],
         });
     }
     if guest {
@@ -343,6 +447,8 @@ pub fn anon_alloc(size: u64) -> Option<u64> {
     if n > size {
         st.anon_free.insert(off + size, n - size);
     }
+    #[cfg(target_os = "linux")]
+    st.in_use(Sec::Anon, off, off + size);
     Some(off)
 }
 
@@ -352,6 +458,8 @@ pub fn anon_free(off: u64, size: u64) {
     let mut g = STATE.lock();
     let Some(st) = g.as_mut() else { return };
     rs_add(&mut st.dirty[1], off, off + size);
+    #[cfg(target_os = "linux")]
+    rs_add(&mut st.released[1], off, off + size);
     let (mut s, mut e) = (off, off + size);
     if let Some((&p, &n)) = st.anon_free.range(..s).next_back() {
         if p + n == s {
@@ -1082,6 +1190,20 @@ mod tests {
         dmem_allocated(8 * k, 4 * k);
         map_new_view(at, 4 * k, Sec::Dmem, 8 * k, PAGE_READWRITE).unwrap();
         assert_eq!(unsafe { std::ptr::read_volatile(at as *const u32) }, 0);
+        // Released, its pages go back to the system, but not those GPU memory holds.
+        #[cfg(target_os = "linux")]
+        {
+            for p in 0..4 {
+                unsafe { std::ptr::write_volatile((at + p * k) as *mut u32, 9) };
+            }
+            unmap_view(at).unwrap();
+            dmem_released(8 * k, 4 * k);
+            dmem_allocated(11 * k, k);
+            assert!(give_back(u64::MAX, |_, _, _, _| vec![(9 * k, 10 * k)]) >= 2 * k);
+            map_view(at, 4 * k, Sec::Dmem, 8 * k, PAGE_READWRITE).unwrap();
+            let read: Vec<u32> = (0..4).map(|p| unsafe { std::ptr::read_volatile((at + p * k) as *const u32) }).collect();
+            assert_eq!(read, [0, 9, 0, 9], "given back, held by the GPU, given back, allocated again");
+        }
         unmap_view(at).unwrap();
     }
 

@@ -994,6 +994,7 @@ fn reap_spans() {
     reap_dead_spans();
     import_age_census();
     evict_cold_imports();
+    give_back_guest();
     let t_spans = t.elapsed();
     reap_dead_images();
     reap_dead_pipes();
@@ -3583,6 +3584,23 @@ fn note_trim_reimport(base: u64, end: u64, took: std::time::Duration) {
     TRIM_REIMPORTS[2].fetch_max(ns, Ordering::Relaxed);
     if n < 10 || n % 100 == 0 || ns > 5_000_000 {
         crate::info!("gpu: pages the trim dropped imported again ({:#x}..{:#x}, {:.2} ms; {} so, longest {:.2} ms)", base, end, ns as f64 / 1e6, n + 1, TRIM_REIMPORTS[2].load(Ordering::Relaxed) as f64 / 1e6);
+    }
+}
+
+/// Once a second: pages of memory the title released leave RAM (`sections::give_back`), up to
+/// 256 MiB.
+fn give_back_guest() {
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    {
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        {
+            let mut l = LAST.lock();
+            if l.is_some_and(|t| t.elapsed().as_millis() < 1000) {
+                return;
+            }
+            *l = Some(std::time::Instant::now());
+        }
+        super::vk::hostmem::dmabuf::give_back(256 << 20);
     }
 }
 
