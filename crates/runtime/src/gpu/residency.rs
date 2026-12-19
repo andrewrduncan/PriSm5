@@ -101,10 +101,12 @@ pub const CHURN_PAUSE_MS: u64 = 60_000;
 /// Times `churning` began a pause (the log).
 pub static CHURN_PAUSES: AtomicU64 = AtomicU64::new(0);
 
-/// Whether dropping textures only uploads them again: kept as long as may be (`keep` at `most`)
-/// and still half or more of the `short` window's drops came back (DeS at 8 GB: 69 % at 10 s).
+/// Whether dropping textures only uploads them again: kept about as long as may be (`keep` at three
+/// quarters of `most` or more: doubling from below need not land on `most`, rs5-on-8g stopped at
+/// 384 of 430) and still half or more of the `short` window's drops came back (DeS at 8 GB: 69 %
+/// at 10 s).
 pub fn churning(keep: u64, most: u64, short: [u64; 2]) -> bool {
-    keep >= most.max(KEEP_FLIPS) && short[0] >= 8 && short[1] * 2 >= short[0]
+    keep * 4 >= most.max(KEEP_FLIPS) * 3 && short[0] >= 8 && short[1] * 2 >= short[0]
 }
 
 /// A texture written over whole since its last use goes before others only after this many seconds
@@ -338,6 +340,7 @@ mod tests {
     fn churning_is_kept_as_long_as_may_be_and_still_back() {
         assert!(churning(600, 600, [20, 14]), "at most and most back");
         assert!(!churning(300, 600, [20, 14]), "may still be kept longer");
+        assert!(churning(384, 430, [29, 20]), "doubled to near the most (rs5-on-8g)");
         assert!(!churning(600, 600, [20, 4]), "few back");
         assert!(!churning(600, 600, [4, 4]), "too few to tell");
     }
