@@ -67,8 +67,10 @@ pub fn note_regions() {
             for (&at, m) in MIRRORED.lock().range_mut(..=first) {
                 if at + 64 * m.bits.len() as u64 > first {
                     m.seen = None;
+                    seen_at(at).store(0, Ordering::Release);
                 }
             }
+            super::fe2::any_changed();
         }
     }
 }
@@ -401,6 +403,28 @@ struct Mirrored {
 /// By the chunk's first page (`point_at_mirror`). Locked after `PENDING`.
 static MIRRORED: Mutex<std::collections::BTreeMap<u64, Mirrored>> = Mutex::new(std::collections::BTreeMap::new());
 
+/// `Mirrored::seen` by chunk (`MirrorSeen::word`; 0: None), read without the lock: written under it,
+/// once the flags it stands for are queued.
+static SEEN: [AtomicU64; super::fe2::MIRROR_CHUNKS] = [const { AtomicU64::new(0) }; super::fe2::MIRROR_CHUNKS];
+
+/// The place in `SEEN` of the chunk with first page `first`.
+fn seen_at(first: u64) -> &'static AtomicU64 {
+    &SEEN[super::fe2::chunk_no(PT_BASE + (first << PT_PAGE_SHIFT))]
+}
+
+/// The last look at all chunks (`point_at_mirror`): the low half of `fe2::mirror_stamp` from before
+/// it above, the newest view it holds for below. 0: none.
+static LOOKED: AtomicU64 = AtomicU64::new(0);
+
+fn looked(stamp: u64, holds: u32) -> u64 {
+    stamp << 32 | holds as u64
+}
+
+/// Whether the look `last` answers for view `want` with the changes at `stamp`.
+fn still(last: u64, stamp: u64, want: u32) -> bool {
+    last != 0 && last >> 32 == stamp & 0xFFFF_FFFF && last as u32 >= want
+}
+
 /// The entries of pages [first, first+n) are written by someone else now: no longer ours.
 fn not_mirrored(first: u64, n: u64) {
     let end = first + n;
@@ -410,12 +434,14 @@ fn not_mirrored(first: u64, n: u64) {
             continue;
         }
         m.seen = None;
+        seen_at(at).store(0, Ordering::Release);
         for w in (first.max(at) - at) / 64..(end.min(last) - at).div_ceil(64) {
             let base = at + 64 * w;
             let (a, b) = (first.max(base) - base, end.min(base + 64) - base);
             m.bits[w as usize] &= !((u64::MAX >> (64 - (b - a))) << a);
         }
     }
+    super::fe2::any_changed();
 }
 
 /// Whether pages are flagged (`DS_PT_MIRROR=0`: guest memory itself is read).
@@ -434,18 +460,24 @@ pub fn point_at_mirror(want: u32, ep: u32) {
     if !made() || va == 0 || va != MIRROR_AT.load(Ordering::Relaxed) || !mirror_entries() || !super::fe2::on() {
         return;
     }
+    // (Read before anything looked at: a change during the look makes the next one look again.)
+    let stamp = super::fe2::mirror_stamp();
+    if super::tune::mirror_still() && still(LOOKED.load(Ordering::Acquire), stamp, want) {
+        MIRROR_STATS[7].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let t0 = std::time::Instant::now();
     let first_of = |at: u64| (at - PT_BASE) >> PT_PAGE_SHIFT;
     // (Chunks whose pages changed, with their bits: looked up without the locks, which the takes
     // would hold for long.)
-    // (In the order of the chunks, which the map has them in.)
-    let have: Vec<(u64, super::fe2::MirrorSeen)> = MIRRORED.lock().iter().filter_map(|(&k, m)| m.seen.map(|s| (k, s))).collect();
     let mut news = Vec::new();
-    let (takes, pages) = super::fe2::mirror_pages(want, ep, |a| known((a - PT_BASE) >> PT_PAGE_SHIFT), |at| have.binary_search_by_key(&first_of(at), |h| h.0).ok().map(|i| have[i].1), |at, seen, bits| news.push((first_of(at), seen, *bits)));
+    let (takes, pages, holds) = super::fe2::mirror_pages(want, ep, |a| known((a - PT_BASE) >> PT_PAGE_SHIFT), |at, changes, host| super::fe2::seen_view(SEEN[super::fe2::chunk_no(at)].load(Ordering::Acquire), changes, host), |at, seen, bits| news.push((first_of(at), seen, *bits)));
     let checked = t0.elapsed();
     if !news.is_empty() {
         flag_pages(&news);
     }
+    // (After the flags are queued: who finds this needs them in its batch.)
+    LOOKED.store(looked(stamp, holds), Ordering::Release);
     if super::exec::profiling() {
         let name = std::thread::current().name().unwrap_or("?").to_string();
         let mut m = BY_THREAD.lock();
@@ -490,6 +522,12 @@ fn flag_pages(news: &[(u64, super::fe2::MirrorSeen, [u64; super::fe2::WORDS])]) 
         }
     }
     p.extend(runs.iter().map(|&(first, n, on)| Run::table(first, n, if on { FLAG_ON } else { FLAG_OFF })));
+    // (Who finds these needs the flags queued: after them.)
+    for (first, ..) in news {
+        if let Some(s) = m.get(first).and_then(|m| m.seen) {
+            seen_at(*first).store(s.word(), Ordering::Release);
+        }
+    }
     drop(m);
     drop(p);
     MIRROR_STATS[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
@@ -500,8 +538,9 @@ fn flag_pages(news: &[(u64, super::fe2::MirrorSeen, [u64; super::fe2::WORDS])]) 
 static BY_THREAD: Mutex<std::collections::BTreeMap<String, (u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 
 /// `point_at_mirror`: calls, runs and pages changed, microseconds; takes of its
-/// checks (`fe2::mirror_pages`), pages taken, microseconds.
-static MIRROR_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// checks (`fe2::mirror_pages`), pages taken, microseconds; calls with nothing changed since the
+/// last look (not among the first).
+static MIRROR_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// `DS_PT_RIDE=0`: every update is a submission of its own.
 fn ride() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -736,7 +775,7 @@ pub fn status() -> String {
         String::new()
     };
     format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}); programs read {} regions of 256 KiB; entries into the mirror: {} updates, {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}); programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),
@@ -752,6 +791,7 @@ pub fn status() -> String {
         super::exec::TRIM_EVICTED[2].load(Ordering::Relaxed),
         KNOWN.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum::<u32>(),
         MIRROR_STATS[0].load(Ordering::Relaxed),
+        MIRROR_STATS[7].load(Ordering::Relaxed),
         MIRROR_STATS[1].load(Ordering::Relaxed),
         MIRROR_STATS[2].load(Ordering::Relaxed),
         MIRROR_STATS[3].load(Ordering::Relaxed) / 1000,
@@ -769,6 +809,21 @@ pub fn status() -> String {
         super::fe2::SHARED_CHECKS[1].load(Ordering::Relaxed),
         super::fe2::SHARED_CHECKS[2].load(Ordering::Relaxed) / 1000
     )
+}
+
+#[cfg(test)]
+#[test]
+fn a_look_answers_until_something_changes() {
+    let last = looked(0x1_0000_0007, 40);
+    assert!(still(last, 0x1_0000_0007, 40) && still(last, 0x1_0000_0007, 12));
+    // A view past the one it checked for; a change since; no look yet.
+    assert!(!still(last, 0x1_0000_0007, 41));
+    assert!(!still(last, 0x1_0000_0008, 12));
+    assert!(!still(0, 0, 0));
+    // Every thing the look depends on moves the stamp.
+    let before = super::fe2::mirror_stamp();
+    super::fe2::any_changed();
+    assert_ne!(before, super::fe2::mirror_stamp());
 }
 
 #[cfg(test)]

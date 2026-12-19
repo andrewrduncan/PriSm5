@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 213] = [
+    static ALL: [Tunable; 214] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -260,6 +260,7 @@ pub mod tune {
         Tunable { name: "share_outside", env: "DS_SHARE_OUTSIDE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "gpu_clock", env: "DS_GPU_CLOCK", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "rt_hw", env: "DS_RT_HW", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "mirror_still", env: "DS_MIRROR_STILL", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -418,15 +419,24 @@ pub mod tune {
         get(RT_HW) != 0
     }
 
+    /// Commands that read guest memory through the page table look at the mirror's chunks only
+    /// when something changed since the last look (`pagetable::point_at_mirror`); 0: always.
+    #[inline]
+    pub fn mirror_still() -> bool {
+        get(MIRROR_STILL) != 0
+    }
+
     /// Their places in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
     const GPU_CLOCK: usize = 211;
     const RT_HW: usize = 212;
+    const MIRROR_STILL: usize = 213;
 
     #[cfg(test)]
     #[test]
     fn switches_read_their_own_place() {
         assert_eq!(ALL[GPU_CLOCK].name, "gpu_clock");
         assert_eq!(ALL[RT_HW].name, "rt_hw");
+        assert_eq!(ALL[MIRROR_STILL].name, "mirror_still");
     }
 
     /// Label promises (`Cp::wait`).
