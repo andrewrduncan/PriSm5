@@ -5946,7 +5946,7 @@ type Shape = (ImageDim, NumClass);
 
 /// The shapes of the textures programs were translated for, by (plan key, resource), where it is
 /// not the one a slot without a texture has by itself (its instructions' dimension, Float): the
-/// first met.
+/// first met, in any run (`precompile::keep_shape`).
 static SHAPES: Mutex<Option<HashMap<(u64, usize), Shape>>> = Mutex::new(None);
 /// Raised after each entry added to `SHAPES`: threads look in a copy of their own, made again when
 /// it moved (most draws have empty slots, and one lock would be all recording threads').
@@ -5967,10 +5967,27 @@ fn kept_shape(inst: ImageDim, had: Shape, dims: bool) -> Option<Shape> {
     Some((dim, had.1)).filter(|k| *k != (inst, NumClass::Float))
 }
 
+/// The choices of earlier runs (`precompile::stored_shapes`), before the first is asked or made.
+/// (Not with the class alone, `DS_NULL_SHAPE=0`: theirs have dimensions.)
+fn load_shapes() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        let m = if null_shape_on() { super::precompile::stored_shapes() } else { HashMap::new() };
+        if !m.is_empty() {
+            *SHAPES.lock() = Some(m);
+            SHAPES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    });
+}
+
 fn note_shape(plan_key: u64, r: usize, shape: Shape) {
+    load_shapes();
     let mut g = SHAPES.lock();
     if let std::collections::hash_map::Entry::Vacant(v) = g.get_or_insert_with(HashMap::new).entry((plan_key, r)) {
         v.insert(shape);
+        if null_shape_on() {
+            super::precompile::keep_shape(plan_key, r, shape);
+        }
         SHAPES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
@@ -6004,7 +6021,11 @@ fn null_shape(plan_key: u64, r: usize, inst: ImageDim) -> Shape {
     thread_local! {
         static MINE: std::cell::RefCell<(u64, HashMap<(u64, usize), Shape>)> = std::cell::RefCell::new((0, HashMap::new()));
     }
-    let now = SHAPES_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let mut now = SHAPES_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if now == 0 {
+        load_shapes();
+        now = SHAPES_GEN.load(std::sync::atomic::Ordering::Acquire);
+    }
     if now == 0 {
         return (inst, NumClass::Float);
     }
