@@ -65,11 +65,11 @@ impl Config {
     fn text(&self) -> String {
         let p = |d: &Option<PathBuf>| d.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
         format!(
-            "# PriSm5 OS's settings; written by PriSm5 OS (Settings)\n\
+            "# The PriSm5 app's settings; written by the app (Settings)\n\
              # games: the folder with the games (.zar archives, .pkg packages or game folders)\n\
              # saves: a folder for each game's saves and settings; empty: PriSm5's own folder\n\
              # saves_before: that folder after \"Stop using per-game folders\"\n\
-             # program: the PriSm5 program; empty: the one beside PriSm5 OS\n\
+             # program: the PriSm5 program; empty: the one beside the app\n\
              games = {}\nsaves = {}\nsaves_before = {}\nprogram = {}\nfullscreen = {}\nrecent = {}\n",
             p(&self.games),
             p(&self.saves),

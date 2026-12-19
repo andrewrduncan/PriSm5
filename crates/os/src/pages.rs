@@ -205,7 +205,7 @@ impl App {
                 Format::Compact => "compact (.zar archive)",
                 Format::Folder => "a folder copy",
             };
-            let note = format!("{} is installed in {}: {}, {how}. It starts from its own icon; settings and saves are shared with PriSm5 OS.", i.name, i.target.display(), setup_core::gb(bytes));
+            let note = format!("{} is installed in {}: {}, {how}. It starts from its own icon; settings and saves are shared with PriSm5.", i.name, i.target.display(), setup_core::gb(bytes));
             let mut rows = vec![Row::action("reveal-install", file_manager())];
             rows.push(Row::action("uninstall", "Uninstall…").enabled(self.install.is_none()));
             rows.push(Row::action("back", "Back"));
@@ -527,8 +527,8 @@ impl App {
         rows.push(Row::action("open-logs", "Open logs"));
         rows.push(Row::action("rescan", "Look for games again"));
         rows.extend(self.windows_settings_rows());
-        rows.push(Row::action("quit", "Quit PriSm5 OS"));
-        Page { title: "Settings".into(), note: Some(format!("PriSm5 OS {}. Not affiliated with Sony Interactive Entertainment.", crate::VERSION)), rows }
+        rows.push(Row::action("quit", "Quit PriSm5"));
+        Page { title: "Settings".into(), note: Some(format!("PriSm5 {}. Not affiliated with Sony Interactive Entertainment.", crate::VERSION)), rows }
     }
 
     fn display_page(&mut self, ctx: &egui::Context) -> Page {

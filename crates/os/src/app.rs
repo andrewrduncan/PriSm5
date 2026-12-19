@@ -805,7 +805,7 @@ impl App {
             let title = self.running.as_ref().map(|x| x.title.clone()).unwrap_or_default();
             p.rect_filled(r, 0.0, Color32::from_black_alpha(170));
             p.text(r.center() - vec2(0.0, 30.0 * s), Align2::CENTER_CENTER, format!("Playing {title}"), FontId::proportional(52.0 * s), WHITE);
-            p.text(r.center() + vec2(0.0, 40.0 * s), Align2::CENTER_CENTER, "PriSm5 OS comes back when the game ends.", FontId::proportional(26.0 * s), DIM);
+            p.text(r.center() + vec2(0.0, 40.0 * s), Align2::CENTER_CENTER, "PriSm5 comes back when the game ends.", FontId::proportional(26.0 * s), DIM);
             return;
         }
         if self.games.is_empty() {
@@ -814,7 +814,7 @@ impl App {
             } else if self.cfg.games_dir().is_none() {
                 "Choose the folder with your games in Settings.".to_string()
             } else {
-                format!("No games were found in {}. PriSm5 OS lists .zar archives, .pkg packages and game folders there.", self.cfg.games_dir().unwrap().display())
+                format!("No games were found in {}. PriSm5 lists .zar archives, .pkg packages and game folders there.", self.cfg.games_dir().unwrap().display())
             };
             p.text(r.center(), Align2::CENTER_CENTER, msg, FontId::proportional(30.0 * s), DIM);
         } else {
@@ -1333,9 +1333,17 @@ fn come_forward(ctx: &egui::Context) {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow, SW_RESTORE};
         let title: Vec<u16> = crate::TITLE.encode_utf16().chain(std::iter::once(0)).collect();
-        let h = FindWindowW(std::ptr::null(), title.as_ptr());
+        // (This process's own window of that title: a file window on a folder named PriSm5 has it too.)
+        let mut h = std::ptr::null_mut();
+        loop {
+            h = FindWindowExW(std::ptr::null_mut(), h, std::ptr::null(), title.as_ptr());
+            let mut pid = 0;
+            if h.is_null() || (GetWindowThreadProcessId(h, &mut pid) != 0 && pid == std::process::id()) {
+                break;
+            }
+        }
         if !h.is_null() {
             keybd_event(VK_MENU as u8, 0, 0, 0);
             keybd_event(VK_MENU as u8, 0, KEYEVENTF_KEYUP, 0);

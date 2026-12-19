@@ -19,8 +19,12 @@
   stall; programs with more than 64 resources and pixel stages by target format share fewer
   translations wrongly; precompiled translations take less memory.
 
-### PriSm5 OS and packages
+### The app and packages
 
+- The app is called PriSm5 now (it was PriSm5 OS), with a new icon. On a Mac it is PriSm5.app:
+  delete the old PriSm5 OS.app, and add games again that you had added to Steam without
+  installing them, as those entries start the old app. Program names, settings, saves and
+  prepared shaders stay where they are.
 - The controller acts only while PriSm5 OS has the focus; `--games` no longer replaces the saved
   games folder; a saves folder inside the games folder is refused (games could not start).
 - Moving the shader cache folder and Uninstall PriSm5 wait for every running game, also one

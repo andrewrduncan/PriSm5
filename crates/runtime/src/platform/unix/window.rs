@@ -976,13 +976,13 @@ mod app_menu {
             let app: *mut AnyObject = msg_send![app_class, sharedApplication];
             let other: *mut AnyObject = msg_send![running, runningApplicationWithProcessIdentifier: parent];
             if app.is_null() || other.is_null() {
-                crate::info!("focus: PriSm5 OS (process {parent}) not found to hand the screen back to");
+                crate::info!("focus: the PriSm5 app (process {parent}) not found to hand the screen back to");
                 return;
             }
             let can: bool = msg_send![app, respondsToSelector: sel!(yieldActivationToApplication:)];
             if can {
                 let _: () = msg_send![app, yieldActivationToApplication: other];
-                crate::info!("focus: handed to PriSm5 OS (process {parent})");
+                crate::info!("focus: handed to the PriSm5 app (process {parent})");
             }
         }
     }

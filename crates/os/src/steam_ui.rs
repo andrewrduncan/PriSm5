@@ -77,7 +77,7 @@ impl App {
             let start_dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
             return Ok(steam::Shortcut { name: name.to_string(), exe, start_dir, launch_options: opts, icon_path: None });
         }
-        let exe = std::env::current_exe().map_err(|e| format!("PriSm5 OS's own program was not found: {e}"))?;
+        let exe = std::env::current_exe().map_err(|e| format!("PriSm5's own program was not found: {e}"))?;
         let start_dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
         Ok(steam::Shortcut { name: name.to_string(), exe, start_dir, launch_options: format!("--play {}", steam::arg(path)), icon_path: None })
     }
@@ -176,7 +176,7 @@ impl App {
         }
         if steam::is_running() {
             if steam::started_by_steam() {
-                self.toast("Steam started PriSm5 OS, and Steam must close to change its library. Do it from PriSm5 OS started outside Steam (on a Steam Deck: Desktop Mode).");
+                self.toast("Steam started PriSm5, and Steam must close to change its library. Do it from PriSm5 started outside Steam (on a Steam Deck: Desktop Mode).");
                 return;
             }
             self.steam.pending = Some((path, c));

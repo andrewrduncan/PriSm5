@@ -1,5 +1,5 @@
 name: Feature request
-description: Suggest an idea for the port.
+description: Suggest an idea for PriSm5.
 labels: [enhancement]
 body:
   - type: textarea

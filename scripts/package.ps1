@@ -1,5 +1,5 @@
 # Builds the player package:
-#   dist\PriSm5-<version>\     prism5-os.exe (PriSm5 OS, PriSm5's app), prism5.exe, README.txt, upscalers\
+#   dist\PriSm5-<version>\     prism5-os.exe (the app), prism5.exe, README.txt, upscalers\
 #   dist\PriSm5-<version>.zip  (the same files, no top folder)
 # (prism5.exe is the runtime the build names prism5.exe.)
 # README.txt is the player README (with the port's copyright and license notice), then the
@@ -14,7 +14,7 @@
 # or logs, and not NVIDIA's nvngx_dlss.dll (players add their own copy).
 #   .\scripts\package.ps1 [-NoBuild] [-Pgo <profile.profdata>] [-NoUpscalers] [-Upscalers <dir>]
 # -Pgo: prism5.exe built with that profile (profile-guided optimization from scripts\pgo.ps1;
-# PriSm5 OS without it).
+# PriSm5 without it).
 # The "upscalers" folder: XeSS, NVIDIA Streamline and FSR as their makers ship them, with their
 # license texts, from local-data\upscalers (scripts\upscalers.ps1); each DLL must carry a valid
 # signature. -NoUpscalers leaves it out.
@@ -31,7 +31,7 @@ if (-not (Test-Path $cargo)) { $cargo = 'cargo' }
 if (-not $NoBuild) {
   # (Encoded flags: the paths may hold spaces.)
   $flags = @('-C', 'target-feature=+crt-static', "--remap-path-prefix=$root=ds", "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$($env:USERPROFILE)=home")
-  # (And the C code the crates build, SDL3's in PriSm5 OS: MSVC's /d1trimfile takes these folders
+  # (And the C code the crates build, SDL3's in PriSm5: MSVC's /d1trimfile takes these folders
   # off the file names __FILE__ puts in the program, as -ffile-prefix-map does in
   # package-unix.sh. A folder with a space in its name cannot be passed this way.)
   $trim = @($env:USERPROFILE, $cargoHome, $root) | Where-Object { $_ -and -not $_.Contains(' ') } | ForEach-Object { "/d1trimfile:$($_.TrimEnd('\'))\" }
@@ -78,7 +78,7 @@ $bin = Join-Path $root "target\$target\dist"
 $name = "PriSm5-$ver"
 $dist = Join-Path $root 'dist'
 $final = Join-Path $dist $name
-# (Built in a fresh staging folder, then swapped in: PriSm5 OS still running from the previous
+# (Built in a fresh staging folder, then swapped in: PriSm5 still running from the previous
 # package locks its file, and the zip must not take that one.)
 $out = Join-Path $dist ".stage-$name"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out -ErrorAction Stop }
@@ -93,7 +93,7 @@ foreach ($f in $programs.Keys) {
 }
 # The upscalers' libraries and their licenses (an allowlist of names). DLSS itself,
 # nvngx_dlss.dll, and its frame generation, nvngx_dlssg.dll, are not among them: they are under
-# NVIDIA's own license, so players add their own (PriSm5 OS downloads DLSS's on consent).
+# NVIDIA's own license, so players add their own (PriSm5 downloads DLSS's on consent).
 # Streamline's frame generation plugins (sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll) are left out
 # while the game leaves frame generation out (0.1.10: the game's framegen::enabled).
 $upNames = @(
