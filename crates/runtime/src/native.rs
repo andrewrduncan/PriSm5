@@ -56,19 +56,61 @@ fn translator_key() -> u64 {
     })
 }
 
+/// The running title's patches for its translation (`recomp::patches`).
+static TITLE: std::sync::OnceLock<Option<recomp::patches::Title>> = std::sync::OnceLock::new();
+
+/// The running title (its ID): its patches apply to the modules translated from now on.
+/// `PRISM5_PATCHES=0` leaves them all out, `PRISM5_PATCHES_OFF=<name part>,...` those whose
+/// names hold one (to compare, or to look for a patch's harm).
+pub fn set_title(id: &str) {
+    let mut t = recomp::patches::for_title(id);
+    if std::env::var("PRISM5_PATCHES").is_ok_and(|v| v == "0") {
+        t = None;
+    }
+    if let (Some(t), Ok(off)) = (&mut t, std::env::var("PRISM5_PATCHES_OFF")) {
+        t.patches.retain(|p| !off.split(',').any(|x| !x.is_empty() && p.name.contains(x)));
+    }
+    match &t {
+        Some(t) => crate::info!("{id}: {} translation patches ({})", t.patches.len(), t.file),
+        None => crate::info!("{id}: no translation patches"),
+    }
+    let _ = TITLE.set(t);
+}
+
+/// What a title's patch calls (`Cpu::patch`): `arg`'s low byte is a `recomp::patches::event`.
+extern "C" fn patch_event(_cpu: *mut Cpu, arg: u64) {
+    match arg & 0xff {
+        recomp::patches::event::IDLE => crate::jobidle::idle(),
+        recomp::patches::event::WORK => crate::jobidle::work(),
+        _ => {}
+    }
+}
+
 /// Translates a module (its ELF file), or loads its translation kept from an earlier start.
 pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
     let t = std::time::Instant::now();
     let img = recomp::image::Image::from_file(elf.to_vec()).map_err(|e| format!("{name}: {e}"))?;
+    let file_name = std::path::Path::new(name).file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    let (patches, report) = match TITLE.get().and_then(Option::as_ref) {
+        Some(title) => recomp::patches::Applied::for_module(title, &file_name, &img),
+        None => Default::default(),
+    };
+    for l in &report {
+        crate::info!("{name}: {l}");
+    }
+    if patches.call_sites().next().is_some() {
+        crate::jobidle::enable();
+    }
     let tk = translator_key();
-    let key = recomp::cache::hash(elf, tk);
+    // (The patches applied are part of what the translation depends on.)
+    let key = recomp::cache::hash(elf, tk ^ recomp::cache::hash(report.join("\n").as_bytes(), 0x7061));
     let file = CACHE_DIR.get().filter(|_| tk != 0).map(|d| d.join(format!("{}-{key:016x}.bin", std::path::Path::new(name).file_name().map_or("module".into(), |n| n.to_string_lossy()))));
     if let Some(tr) = file.as_deref().and_then(|f| recomp::cache::load(f, key, recomp::translate::blob_offset(&img))) {
         crate::info!("{name}: translation loaded ({} KiB) in {:.2?}", 4 * tr.code.len() / 1024, t.elapsed());
-        let more = recomp::translate::More::new(img).map_err(|e| format!("{name}: {e}"))?;
+        let more = recomp::translate::More::patched(img, patches).map_err(|e| format!("{name}: {e}"))?;
         return Ok(Translated { tr, more: std::sync::Mutex::new(Some(Box::new(more))) });
     }
-    let tr = recomp::translate::translate(&img).map_err(|e| format!("{name}: translating: {e}"))?;
+    let tr = recomp::translate::translate_patched(&img, &patches).map_err(|e| format!("{name}: translating: {e}"))?;
     if let Some(f) = &file {
         // (Translations of this module by an earlier translator: gone.)
         let prefix = format!("{}-", f.file_name().unwrap().to_string_lossy().rsplit_once('-').unwrap().0);
@@ -91,7 +133,7 @@ pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
         4 * tr.code.len() / 1024,
         t.elapsed()
     );
-    let more = recomp::translate::More::new(img).map_err(|e| format!("{name}: {e}"))?;
+    let more = recomp::translate::More::patched(img, patches).map_err(|e| format!("{name}: {e}"))?;
     Ok(Translated { tr, more: std::sync::Mutex::new(Some(Box::new(more))) })
 }
 
@@ -176,6 +218,7 @@ pub fn enter_thread(tp: u64, stack: u64) {
     let mut cpu = Box::new(Cpu { fs_base: tp, ..Default::default() });
     cpu.gpr[4] = top - 64;
     cpu.interp = recomp::interp::entry as *const () as u64;
+    cpu.patch = patch_event as *const () as u64;
     cpu.resolve = recomp::rt::resolve as *const () as u64;
     cpu.lookup = lookup.as_mut_ptr() as u64;
     recomp::native::set_current(&mut *cpu);

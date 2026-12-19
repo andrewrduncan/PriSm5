@@ -1,0 +1,266 @@
+//! Per-title patches of the translation: what a title's code needs that the translator can't
+//! see for itself, where x86 and arm64 differ. One file per title in `crates/recomp/titles/`
+//! (named by its first title ID; built in, so the translator's key covers them), applied while
+//! the title's modules are translated. They don't change what the title does, only how its
+//! code runs here:
+//!
+//! - `relaxed`: code whose memory accesses need not keep x86's order (data only its own thread
+//!   uses): plain loads and stores instead of ordered ones, no barriers. x86 orders every
+//!   access for free; arm64 pays for it.
+//! - `spin-idle`, `spin-work`: a wait loop that polls for work (on a console the title has its
+//!   cores to itself; here it shares them): `spin-idle` where a look found nothing, `spin-work`
+//!   where it found some. The runtime backs a thread off (sleeps it) after a streak of idle
+//!   looks, and ends the streak at work.
+//!
+//! The format, line by line (`#` starts a comment):
+//!
+//! ```text
+//! title Demon's Souls
+//! ids PPSA01341 PPSA01342
+//!
+//! [job workers: a failed take]          (a patch: its name)
+//! module eboot.bin                      (the module's file name)
+//! kind spin-idle
+//! at 0x83bf2e                           (module offset; `relaxed` also takes `end`)
+//! expect 5 0x0123456789abcdef           (the length and FNV-1a hash of the bytes at `at`)
+//! why the take passed every queue without finding a job
+//! ```
+//!
+//! Every patch checks the title's bytes (`expect`, `recomp patches` prints them): another
+//! version of the title is left alone, the mismatch reported.
+
+use crate::image::Image;
+use std::collections::HashMap;
+
+/// The title files, built in (`build.rs`): (file name, text).
+const FILES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/titles.rs"));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Relaxed,
+    SpinIdle,
+    SpinWork,
+}
+
+impl Kind {
+    fn parse(s: &str) -> Option<Kind> {
+        Some(match s {
+            "relaxed" => Kind::Relaxed,
+            "spin-idle" => Kind::SpinIdle,
+            "spin-work" => Kind::SpinWork,
+            _ => return None,
+        })
+    }
+}
+
+/// The events a patch's call gives the runtime (`Cpu::patch`'s second argument, its low byte;
+/// the patch's index in its title above it).
+pub mod event {
+    pub const IDLE: u64 = 1;
+    pub const WORK: u64 = 2;
+}
+
+#[derive(Clone, Debug)]
+pub struct Patch {
+    pub name: String,
+    pub module: String,
+    pub kind: Kind,
+    pub at: u64,
+    /// `relaxed`'s end (exclusive); `at + 1` for the others.
+    pub end: u64,
+    /// The length and FNV-1a hash of the module's bytes at `at`.
+    pub expect: (u64, u64),
+    pub why: String,
+    /// Its line in the file.
+    pub line: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Title {
+    pub file: String,
+    pub name: String,
+    pub ids: Vec<String>,
+    pub patches: Vec<Patch>,
+}
+
+pub fn fnv1a(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+fn number(s: &str) -> Option<u64> {
+    match s.strip_prefix("0x") {
+        Some(h) => u64::from_str_radix(&h.replace('_', ""), 16).ok(),
+        None => s.replace('_', "").parse().ok(),
+    }
+}
+
+/// A title file.
+pub fn parse(file: &str, text: &str) -> Result<Title, String> {
+    let mut t = Title { file: file.into(), name: String::new(), ids: Vec::new(), patches: Vec::new() };
+    // (The patch being read: its fields so far.)
+    let mut cur: Option<(usize, String, HashMap<String, String>)> = None;
+    let finish = |t: &mut Title, cur: Option<(usize, String, HashMap<String, String>)>| -> Result<(), String> {
+        let Some((line, name, f)) = cur else { return Ok(()) };
+        let err = |m: &str| format!("{file}:{line}: [{name}]: {m}");
+        let get = |k: &str| f.get(k).ok_or_else(|| err(&format!("no `{k}`")));
+        let kind = Kind::parse(get("kind")?).ok_or_else(|| err("unknown `kind`"))?;
+        let at = number(get("at")?).ok_or_else(|| err("`at` is not a number"))?;
+        let end = match (kind, f.get("end")) {
+            (Kind::Relaxed, Some(e)) => number(e).filter(|&e| e > at).ok_or_else(|| err("`end` is not a number past `at`"))?,
+            (Kind::Relaxed, None) => return Err(err("`relaxed` needs `end`")),
+            (_, Some(_)) => return Err(err("only `relaxed` takes `end`")),
+            (_, None) => at + 1,
+        };
+        let e: Vec<&str> = get("expect")?.split_whitespace().collect();
+        let expect = match e[..] {
+            [n, h] => (number(n).filter(|&n| n > 0).ok_or_else(|| err("bad `expect` length"))?, number(h).ok_or_else(|| err("bad `expect` hash"))?),
+            _ => return Err(err("`expect` is a length and a hash")),
+        };
+        let (why, module) = (get("why")?.clone(), get("module")?.clone());
+        t.patches.push(Patch { name: name.clone(), module, kind, at, end, expect, why, line });
+        Ok(())
+    };
+    for (n, raw) in text.lines().enumerate() {
+        let line = n + 1;
+        let l = raw.split_once('#').map_or(raw, |(a, _)| a).trim();
+        if l.is_empty() {
+            continue;
+        }
+        if let Some(name) = l.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            finish(&mut t, cur.take())?;
+            cur = Some((line, name.trim().into(), HashMap::new()));
+            continue;
+        }
+        let (k, v) = l.split_once(char::is_whitespace).map(|(k, v)| (k, v.trim())).ok_or_else(|| format!("{file}:{line}: `{l}`: a key and a value"))?;
+        match &mut cur {
+            None => match k {
+                "title" => t.name = v.into(),
+                "ids" => t.ids = v.split_whitespace().map(String::from).collect(),
+                _ => return Err(format!("{file}:{line}: `{k}` before the first patch")),
+            },
+            Some((_, _, f)) => {
+                if !matches!(k, "module" | "kind" | "at" | "end" | "expect" | "why") {
+                    return Err(format!("{file}:{line}: unknown key `{k}`"));
+                }
+                if f.insert(k.into(), v.into()).is_some() {
+                    return Err(format!("{file}:{line}: `{k}` twice"));
+                }
+            }
+        }
+    }
+    finish(&mut t, cur)?;
+    if t.ids.is_empty() {
+        return Err(format!("{file}: no `ids`"));
+    }
+    let mut names = std::collections::HashSet::new();
+    if let Some(p) = t.patches.iter().find(|p| !names.insert(&p.name)) {
+        return Err(format!("{file}:{}: a second patch named [{}]", p.line, p.name));
+    }
+    Ok(t)
+}
+
+/// Every built-in title file.
+pub fn titles() -> Vec<Result<Title, String>> {
+    FILES.iter().map(|(f, s)| parse(f, s)).collect()
+}
+
+/// The patches of the title with this ID (none: the title has none, or its file doesn't read,
+/// which the tests rule out).
+pub fn for_title(id: &str) -> Option<Title> {
+    titles().into_iter().flatten().find(|t| t.ids.iter().any(|i| i == id))
+}
+
+/// What the translator applies to one module: the patches of its title for it whose bytes are
+/// there.
+#[derive(Clone, Default, Debug)]
+pub struct Applied {
+    relaxed: Vec<(u64, u64)>,
+    points: HashMap<u64, u64>,
+}
+
+impl Applied {
+    /// `title`'s patches for the module `file` (its file name) whose bytes `img` has, and a
+    /// line for each: applied, or why not.
+    pub fn for_module(title: &Title, file: &str, img: &Image) -> (Applied, Vec<String>) {
+        let mut a = Applied::default();
+        let mut report = Vec::new();
+        for (k, p) in title.patches.iter().enumerate().filter(|(_, p)| p.module == file) {
+            let bytes = img.bytes.get(p.at as usize..(p.at + p.expect.0) as usize);
+            if bytes.map(fnv1a) != Some(p.expect.1) {
+                report.push(format!("patch [{}] ({}:{}): other bytes at {file}+{:#x} (another version of the title?): not applied", p.name, title.file, p.line, p.at));
+                continue;
+            }
+            if p.at < img.code.0 || p.end > img.code.1 {
+                report.push(format!("patch [{}] ({}:{}): {file}+{:#x} is not in its code: not applied", p.name, title.file, p.line, p.at));
+                continue;
+            }
+            match p.kind {
+                Kind::Relaxed => a.relaxed.push((p.at, p.end)),
+                Kind::SpinIdle => _ = a.points.insert(p.at, event::IDLE | (k as u64) << 8),
+                Kind::SpinWork => _ = a.points.insert(p.at, event::WORK | (k as u64) << 8),
+            }
+            report.push(format!("patch [{}] at {file}+{:#x} ({:?}): {}", p.name, p.at, p.kind, p.why));
+        }
+        a.relaxed.sort_unstable();
+        (a, report)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.relaxed.is_empty() && self.points.is_empty()
+    }
+
+    /// The instruction at `ip` is in `relaxed` code.
+    pub fn relaxed(&self, ip: u64) -> bool {
+        let k = self.relaxed.partition_point(|r| r.0 <= ip);
+        k > 0 && ip < self.relaxed[k - 1].1
+    }
+
+    /// The call to make before the instruction at `ip` (`Cpu::patch`'s argument), if any.
+    pub fn call(&self, ip: u64) -> Option<u64> {
+        self.points.get(&ip).copied()
+    }
+
+    /// The addresses of the calls.
+    pub fn call_sites(&self) -> impl Iterator<Item = u64> + '_ {
+        self.points.keys().copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_title_file_reads() {
+        let mut ids = std::collections::HashSet::new();
+        for t in titles() {
+            let t = t.unwrap();
+            for i in &t.ids {
+                assert!(ids.insert(i.clone()), "{}: title ID {i} in two files", t.file);
+            }
+            assert!(t.file.starts_with(&t.ids[0]), "{}: named by its first ID, {}", t.file, t.ids[0]);
+        }
+    }
+
+    #[test]
+    fn a_file_reads() {
+        let t = parse(
+            "T.patches",
+            "title T\nids PPSA0 PPSA1\n\n[a] # c\nmodule eboot.bin\nkind relaxed\nat 0x10\nend 0x20\nexpect 2 0x5\nwhy w\n[b]\nmodule eboot.bin\nkind spin-idle\nat 16\nexpect 1 5\nwhy x\n",
+        )
+        .unwrap();
+        assert_eq!(t.ids, ["PPSA0", "PPSA1"]);
+        assert_eq!((t.patches[0].kind, t.patches[0].at, t.patches[0].end, t.patches[0].expect), (Kind::Relaxed, 0x10, 0x20, (2, 5)));
+        assert_eq!((t.patches[1].kind, t.patches[1].end), (Kind::SpinIdle, 17));
+        assert!(parse("T", "ids A\n[a]\nmodule m\nkind relaxed\nat 1\nexpect 1 1\nwhy w\n").is_err(), "relaxed without end");
+        assert!(parse("T", "ids A\n[a]\nmodule m\nkind spin\nat 1\nexpect 1 1\nwhy w\n").is_err(), "unknown kind");
+        assert!(parse("T", "ids A\n[a]\nmodule m\nkind spin-idle\nat 1\nwhy w\n").is_err(), "no expect");
+    }
+
+    #[test]
+    fn ranges_and_points() {
+        let a = Applied { relaxed: vec![(0x10, 0x20), (0x30, 0x40)], points: HashMap::from([(0x50, 1)]) };
+        assert!(!a.relaxed(0xf) && a.relaxed(0x10) && a.relaxed(0x1f) && !a.relaxed(0x20) && a.relaxed(0x35) && !a.relaxed(0x40));
+        assert_eq!((a.call(0x50), a.call(0x51)), (Some(1), None));
+    }
+}

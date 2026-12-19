@@ -1,0 +1,31 @@
+# Demon's Souls (Bluepoint, 2020), version 01.007.000: patches for its translated code
+# (`recomp::patches`). Only how its code runs here, never what it does.
+
+title Demon's Souls
+ids PPSA01341 PPSA01342
+
+# BPE's 13 job workers poll their queues for work at all times. A take (eboot+0x83b880) claims
+# jobs whose conditions don't hold yet, tests them and puts them back, which wakes every worker's
+# wait (eboot+0x83b640) again: on a console the title has its cores to itself, here the workers
+# keep 13 cores busy beside the GPU front end's threads (FINDINGS.md 2026-10-21).
+
+[job workers: a take found nothing]
+module eboot.bin
+kind spin-idle
+at 0x83bf2e   # `jmp 83B8CFh`: the take passed every queue without a job
+expect 5 0x67682d0fc48aeb11
+why the take passed every queue without a job it could run
+
+[job workers: the wait found nothing]
+module eboot.bin
+kind spin-idle
+at 0x83b6fd   # `pause`, after the wait's scan of this worker's job counters
+expect 2 0x0a8b9e07b6e9c0f6
+why the wait's scan of the worker's job counters found none
+
+[job workers: a job runs]
+module eboot.bin
+kind spin-work
+at 0x83b570   # `mov rdi,rbx`, before the worker loop calls the job it took
+expect 3 0x4ac19f19ced3307f
+why the worker runs a job: its idle streak ends

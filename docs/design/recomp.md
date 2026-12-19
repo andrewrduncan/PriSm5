@@ -312,3 +312,26 @@ back (`glue::call_host`, the path HLE bridges will use too).
      (the title's printf family is its own libc, translated).
    - Next: guest exceptions (the title's own handlers, for faults in translated code).
 5. **Demon's Souls to gameplay natively**, then performance.
+
+## Per-title patches (2026-12-19)
+
+Some of what a title's code needs here the translator can't see for itself: where x86 and arm64
+differ (x86 orders every memory access for free, arm64 pays for it) and loops that poll for work
+on cores a console gives the title to itself. Those go in one file per title,
+`crates/recomp/titles/<first title ID>.patches` (built in: the translator's key covers them, and
+`recomp::patches` documents the format), applied while its modules are translated. They change
+only how the title's code runs, never what it does.
+
+- Directives are generic, addresses per title: `relaxed` (code whose accesses need no x86
+  order: plain loads and stores), `spin-idle` and `spin-work` (a wait loop's empty look and its
+  finding work: the runtime's back-off, `jobidle`, sleeps a thread after an idle streak).
+- Every patch is guarded by the bytes it expects (`expect`; another version of the title is
+  left alone and reported). `recomp expect` prints a guard, `recomp patches <game> <ID>` checks
+  a title's file against the game, `recomp translate --title ID` shows what was placed.
+- `PRISM5_PATCHES=0` leaves them out, `PRISM5_PATCHES_OFF=<name part>,...` some of them; the
+  patches applied are part of a translation's cache key.
+
+Demon's Souls (`PPSA01341.patches`): its 13 job workers' failed takes and empty waits back off,
+work ends the streak. Gameplay 9.9 / 10.4 fps without, 21.8 / 22.4 with (workers asleep ~10 s per
+second of run). Relaxing every access for a ceiling measurement crashed the job system's
+lock-free queues within 20 s: `relaxed` is for code shown to use only its own thread's data.

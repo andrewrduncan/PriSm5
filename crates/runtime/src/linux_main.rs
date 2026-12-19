@@ -394,6 +394,8 @@ fn run() -> Result<(), String> {
     gpu::trcache::set_dir(shaders.join("translations"));
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     crate::native::set_cache_dir(shaders.join("code").join(&game.id));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    crate::native::set_title(&game.id);
     gpu::precompile::set_store(shaders.join("shader-specs.txt"));
     gpu::capture::init_from_env();
     info!("Linux whole-run recording: {}", gpu::par::whole_run());

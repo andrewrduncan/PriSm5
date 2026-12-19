@@ -111,6 +111,9 @@ pub struct Lifter<'a> {
     /// made relative to the code, so the translation works wherever the module is loaded).
     /// None: addresses are absolute (the single-instruction tests).
     pub guest_pc: Option<u64>,
+    /// The code's memory accesses need not keep x86's order (a title's patch says so of this
+    /// code, `patches`): plain loads and stores, no barriers. Atomics stay what they are.
+    pub relaxed: bool,
 }
 
 /// `brk` immediate of x86's divide error (#DE).
@@ -179,7 +182,7 @@ impl Alu {
 
 impl<'a> Lifter<'a> {
     pub fn new(a: &'a mut Asm, live: u64) -> Lifter<'a> {
-        Lifter { a, live, track_upper: true, legacy: false, guest_pc: None }
+        Lifter { a, live, track_upper: true, legacy: false, guest_pc: None, relaxed: false }
     }
 
     fn live(&self, f: u64) -> bool {
@@ -278,7 +281,7 @@ impl<'a> Lifter<'a> {
     /// Loads `bits` from the address into `t` (zero-extended).
     fn load(&mut self, ad: Addr, t: u32, bits: u32) {
         let size = Size::from_bytes(bits / 8);
-        if ad.stack {
+        if ad.stack || self.relaxed {
             if Asm::fits_offset(size, ad.off) {
                 self.a.ldr(size, t, ad.reg, ad.off);
             } else {
@@ -302,7 +305,7 @@ impl<'a> Lifter<'a> {
 
     fn store(&mut self, ad: Addr, t: u32, bits: u32) {
         let size = Size::from_bytes(bits / 8);
-        if ad.stack {
+        if ad.stack || self.relaxed {
             if Asm::fits_offset(size, ad.off) {
                 self.a.str(size, t, ad.reg, ad.off);
             } else {
@@ -515,12 +518,12 @@ impl<'a> Lifter<'a> {
         use Mnemonic as M;
         if crate::interp::supports(i) {
             let (reads, writes) = Self::unordered_access(i);
-            if writes {
+            if writes && !self.relaxed {
                 self.a.dmb_ishst();
             }
             let pc = self.guest_pc;
             crate::glue::call_host_with(self.a, off::INTERP, |a| guest_addr(a, 1, i.ip(), pc));
-            if reads {
+            if reads && !self.relaxed {
                 self.a.dmb_ishld();
             }
             return Ok(());
@@ -534,7 +537,7 @@ impl<'a> Lifter<'a> {
         if i.has_lock_prefix() || (i.mnemonic() == M::Xchg && i.op_kind(0) == OpKind::Memory) || (i.mnemonic() == M::Xchg && i.op_kind(1) == OpKind::Memory) {
             return self.atomic(i);
         }
-        let (reads, writes) = if Self::is_vector(i) { Self::unordered_access(i) } else { (false, false) };
+        let (reads, writes) = if Self::is_vector(i) && !self.relaxed { Self::unordered_access(i) } else { (false, false) };
         if writes {
             self.a.dmb_ishst();
         }

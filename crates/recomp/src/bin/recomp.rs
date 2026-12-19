@@ -66,10 +66,22 @@ fn translate(a: &[String]) -> Result<(), String> {
     let opt = |k: &str| a.iter().position(|x| x == k).and_then(|p| a.get(p + 1)).cloned();
     let member = opt("--module").unwrap_or_else(|| "all".into());
     let members = if member == "all" { game_modules(src)? } else { member.split(',').map(String::from).collect() };
+    let title = match opt("--title") {
+        Some(id) => Some(recomp::patches::for_title(&id).ok_or_else(|| format!("{id}: no patches for that title"))?),
+        None => None,
+    };
     for m in &members {
         let img = recomp::image::Image::from_file(read_module(src, m)?).map_err(|e| format!("{m}: {e}"))?;
         let t = std::time::Instant::now();
-        let tr = recomp::translate::translate(&img).map_err(|e| format!("{m}: {e}"))?;
+        let applied = match &title {
+            Some(title) => {
+                let (a, report) = recomp::patches::Applied::for_module(title, module_file(m), &img);
+                report.iter().for_each(|l| println!("  {l}"));
+                a
+            }
+            None => Default::default(),
+        };
+        let tr = recomp::translate::translate_patched(&img, &applied).map_err(|e| format!("{m}: {e}"))?;
         let s = &tr.stats;
         println!(
             "{m}: {} functions (+{} regions outside them), {} instructions -> {:.1} MiB of arm64 ({:.2} words each) in {:.2?}",
@@ -89,10 +101,69 @@ fn translate(a: &[String]) -> Result<(), String> {
             s.targets_unbound,
             s.untranslated_count()
         );
+        if title.is_some() {
+            println!("  patches: {} calls placed, {} instructions relaxed", s.patch_calls, s.relaxed);
+        }
         for (c, (k, ex)) in &s.untranslated {
             println!("  {k:>7} {c}: {ex}");
         }
     }
+    Ok(())
+}
+
+/// A module's file name, as title patches name it (`module eboot.bin`).
+fn module_file(m: &str) -> &str {
+    m.rsplit('/').next().unwrap_or(m)
+}
+
+/// `recomp patches <game> [title ID]`: every title file read, and the patches of this game's
+/// title (by ID, or the file whose `ids` its `param.json` has) checked against its modules.
+fn patches(a: &[String]) -> Result<(), String> {
+    let src = Path::new(&a[0]);
+    let mut found = None;
+    for t in recomp::patches::titles() {
+        let t = t?;
+        println!("{}: {} ({}), {} patches", t.file, t.name, t.ids.join(" "), t.patches.len());
+        if a.get(1).is_some_and(|id| t.ids.contains(id)) {
+            found = Some(t);
+        }
+    }
+    let Some(t) = found else {
+        return match a.get(1) {
+            Some(id) => Err(format!("{id}: no title file has it")),
+            None => Ok(()),
+        };
+    };
+    let mut bad = 0;
+    for m in game_modules(src)? {
+        if !t.patches.iter().any(|p| p.module == module_file(&m)) {
+            continue;
+        }
+        let img = recomp::image::Image::from_file(read_module(src, &m)?).map_err(|e| format!("{m}: {e}"))?;
+        let (_, report) = recomp::patches::Applied::for_module(&t, module_file(&m), &img);
+        for l in report {
+            bad += l.ends_with("not applied") as usize;
+            println!("  {l}");
+        }
+    }
+    if bad > 0 { Err(format!("{bad} patches not applied")) } else { Ok(()) }
+}
+
+/// `recomp expect <game> <module> <hex address> [length]`: the `expect` line of a patch there
+/// (default length: the instruction's).
+fn expect(a: &[String]) -> Result<(), String> {
+    let img = recomp::image::Image::from_file(read_module(Path::new(&a[0]), &a[1])?)?;
+    let at = u64::from_str_radix(a[2].trim_start_matches("0x"), 16).map_err(|e| e.to_string())?;
+    let n = match a.get(3) {
+        Some(v) => v.parse::<u64>().map_err(|e| e.to_string())?,
+        None => {
+            let b = img.bytes.get(at as usize..).ok_or("past the image")?;
+            let mut d = iced_x86::Decoder::with_ip(64, b, at, iced_x86::DecoderOptions::NONE);
+            d.decode().len() as u64
+        }
+    };
+    let b = img.bytes.get(at as usize..(at + n) as usize).ok_or("past the image")?;
+    println!("expect {n} {:#018x}", recomp::patches::fnv1a(b));
     Ok(())
 }
 
@@ -236,11 +307,15 @@ fn main() {
             Ok(())
         }
         Some("fntest") if a.len() >= 2 => fntest(&a[1..]),
+        Some("patches") if a.len() >= 2 => patches(&a[1..]),
+        Some("expect") if a.len() >= 4 => expect(&a[1..]),
         _ => Err([
             "usage: recomp inventory <game archive|folder|module> [module path]",
             "       recomp coverage <game>",
             "       recomp difftest <game> [--module M|all] [--only MNEMONIC] [--per N] [--states N] [--seed N] [--oracle PATH]",
-            "       recomp translate <game> [--module M|all]",
+            "       recomp translate <game> [--module M|all] [--title ID (with its patches)]",
+            "       recomp patches <game> [title ID]  (the title files; that title's patches checked against the game)",
+            "       recomp expect <game> <module> <hex address> [length]  (a patch's `expect` line)",
             "       recomp fntest <game> [--module M] [--skip N] [--limit N] [--states N] [--seed N] [--only ADDR]",
             "       recomp dis <game> <module> <hex address> [count] [back]",
             "       recomp imm <game> <module> <hex mask> <hex value>  (instructions with an immediate i: i & mask == value)",

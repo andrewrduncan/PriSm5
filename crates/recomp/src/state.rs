@@ -50,7 +50,10 @@ pub struct Cpu {
     pub target: u64,
     /// The host stack pointer where the host entered guest code (for leaving it on a fault).
     pub host_sp: u64,
-    pub _pad2: u64,
+    /// What a title's patch calls (`patches`): `extern "C" fn(cpu: *mut Cpu, arg: u64)`, with
+    /// the guest's whole state in the `Cpu` (`glue::call_host`); 0 until the runtime sets it
+    /// (a translation without patches never calls it).
+    pub patch: u64,
 }
 
 /// Entries in a thread's lookup cache (a power of two).
@@ -61,7 +64,7 @@ impl Default for Cpu {
         let mut x87 = [0u8; 160];
         // finit: FCW 0x37f, the stack empty.
         x87[0..2].copy_from_slice(&0x37fu16.to_le_bytes());
-        Cpu { gpr: [0; 16], rflags: 0x202, rip: 0, fs_base: 0, mxcsr: 0x1f80, _pad: 0, xmm: [[0; 2]; 16], ymm_hi: [[0; 2]; 16], x87, interp: 0, resolve: 0, lookup: 0, target: 0, host_sp: 0, _pad2: 0 }
+        Cpu { gpr: [0; 16], rflags: 0x202, rip: 0, fs_base: 0, mxcsr: 0x1f80, _pad: 0, xmm: [[0; 2]; 16], ymm_hi: [[0; 2]; 16], x87, interp: 0, resolve: 0, lookup: 0, target: 0, host_sp: 0, patch: 0 }
     }
 }
 
@@ -79,6 +82,7 @@ pub mod off {
     pub const LOOKUP: u32 = 848;
     pub const TARGET: u32 = 856;
     pub const HOST_SP: u32 = 864;
+    pub const PATCH: u32 = 872;
     pub const SIZE: u32 = 880;
 }
 

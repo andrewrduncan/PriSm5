@@ -20,6 +20,8 @@
 //! (`titlefix`): `take_hook` at the end of a take's pass over one queue (the
 //! last queue's end is a failed take), `wait_hook` where the wait's scan
 //! found nothing, `run_hook` where the worker runs a job (it is busy again).
+//! Native arm64: the title's translation patches (`recomp::patches`, its
+//! `spin-idle` and `spin-work`) call [`idle`] and [`work`] at those points.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -137,10 +139,15 @@ pub extern "sysv64" fn take_hook(regs: *const u64, _: u32) {
     let r = unsafe { std::slice::from_raw_parts(regs, 16) };
     let end = unsafe { ((r[5] - 0xA0) as *const u64).read() };
     if r[15].wrapping_add(0x9220) == end {
-        STATS[3].fetch_add(1, Ordering::Relaxed);
-        nothing_found();
+        idle();
     }
 }
+}
+
+/// A thread's look for work found none (a failed take; a translation patch's `spin-idle`).
+pub fn idle() {
+    STATS[3].fetch_add(1, Ordering::Relaxed);
+    nothing_found();
 }
 
 guest! {
@@ -153,6 +160,12 @@ pub extern "sysv64" fn wait_hook(_: *const u64, _: u32) {
 guest! {
 /// The worker runs a job: its streak ends (a watcher stops watching).
 pub extern "sysv64" fn run_hook(_: *const u64, _: u32) {
+    work();
+}
+}
+
+/// A thread found work and runs it: its idle streak ends (a translation patch's `spin-work`).
+pub fn work() {
     crate::placement::note(&|| crate::log::thread_name());
     if crate::gpu::tune::job_idle() != 0 {
         STATS[5].fetch_add(1, Ordering::Relaxed);
@@ -171,7 +184,6 @@ pub extern "sysv64" fn run_hook(_: *const u64, _: u32) {
         STATS[6].fetch_add(crate::gpu::threadcpu::own_cycles().wrapping_sub(st.cycles), Ordering::Relaxed);
     }
     STREAK.with(|c| c.set(Streak::default()));
-}
 }
 
 /// For the status report.
