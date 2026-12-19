@@ -60,10 +60,107 @@ fn ask(device_id: u32, state: u32) -> Result<OwnedFd, String> {
     Ok(fd)
 }
 
-/// Follows `tune gpu_clock` (0: the card's own, 1: standard, 4: peak; AMDGPU_CTX_STABLE_PSTATE_*);
-/// once a second.
+const PEAK: u64 = 4;
+
+/// `tune gpu_clock` 5: the card's own clock, and the peak state for `HOLD` seconds whenever it has
+/// sunk. The peak state itself is a fixed clock under what the card reaches alone (RX 9070 XT:
+/// 2,360 against 3,100-3,200 MHz), but let go from there it stays high for ~15 s (2026-12-19,
+/// v159c), where a title with gaps between its batches otherwise leaves it at 1,500 MHz for good.
+#[derive(Default)]
+struct Kicks {
+    /// Seconds in a row the clock was low with the card at work, seconds the peak state is still
+    /// held, seconds until the next may begin.
+    low: u32,
+    hold: u32,
+    rest: u32,
+}
+
+/// Under this clock a busy card counts as sunk, MHz.
+const LOW: u64 = 2_000;
+const HOLD: u32 = 2;
+/// Between two kicks at least, seconds: a card that sinks again at once (heat, a power limit) is
+/// held at peak a fifth of the time at most.
+const REST: u32 = 8;
+
+impl Kicks {
+    /// One second on, with the clock and how busy the card is: whether the peak state is wanted.
+    fn step(&mut self, mhz: u64, busy: u64) -> bool {
+        if self.hold > 0 {
+            self.hold -= 1;
+            if self.hold == 0 {
+                self.rest = REST;
+            }
+            return self.hold > 0;
+        }
+        self.rest = self.rest.saturating_sub(1);
+        self.low = if mhz < LOW && busy >= 50 { self.low + 1 } else { 0 };
+        if self.low < 3 || self.rest > 0 {
+            return false;
+        }
+        self.low = 0;
+        self.hold = HOLD;
+        KICKS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
+
+static KICKING: parking_lot::Mutex<Kicks> = parking_lot::Mutex::new(Kicks { low: 0, hold: 0, rest: 0 });
+static KICKS: AtomicU64 = AtomicU64::new(0);
+/// The peak state was refused: no more kicks in this run (asked again and again, each a warning).
+static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The last reading of the clock, MHz, and of how busy the card is, percent (status).
+static READ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The card's clock (MHz) and how busy it is (percent), as the kernel driver reports them.
+fn reading(device_id: u32) -> Option<(u64, u64)> {
+    static AT: std::sync::OnceLock<Option<(std::path::PathBuf, std::path::PathBuf)>> = std::sync::OnceLock::new();
+    let (clock, busy) = AT
+        .get_or_init(|| {
+            let dev = std::path::Path::new("/sys/class/drm").join(node(device_id)?.0.file_name()?).join("device");
+            let clock = std::fs::read_dir(dev.join("hwmon")).ok()?.flatten().map(|e| e.path().join("freq1_input")).find(|p| p.exists())?;
+            Some((clock, dev.join("gpu_busy_percent")))
+        })
+        .as_ref()?;
+    let read = |p: &std::path::Path| std::fs::read_to_string(p).ok()?.trim().parse::<u64>().ok();
+    let r = (read(clock)? / 1_000_000, read(busy)?);
+    READ[0].store(r.0, Ordering::Relaxed);
+    READ[1].store(r.1, Ordering::Relaxed);
+    Some(r)
+}
+
+/// The status line: the clock as last read and the kicks so far ("" before the first reading).
+pub fn status() -> String {
+    let [mhz, busy] = READ.each_ref().map(|v| v.load(Ordering::Relaxed));
+    if mhz == 0 {
+        return String::new();
+    }
+    format!(
+        "    the card's clock (`tune gpu_clock` {}): {mhz} MHz, {busy} % busy at the last reading; {} kicks to its peak state{}\n",
+        super::super::tune::gpu_clock(),
+        KICKS.load(Ordering::Relaxed),
+        if REFUSED.load(Ordering::Relaxed) { " (refused, no more in this run)" } else { "" }
+    )
+}
+
+/// Follows `tune gpu_clock` (0: the card's own, 1: standard, 4: peak; AMDGPU_CTX_STABLE_PSTATE_*;
+/// 5: its own, kicked to the peak when it sinks, `Kicks`); once a second.
 pub fn follow() {
-    let want = super::super::tune::gpu_clock();
+    let set = super::super::tune::gpu_clock();
+    // (The clock is read in every mode, for the status.)
+    let now = super::try_ctx().and_then(|c| {
+        // SAFETY: a physical device of this instance.
+        let props = unsafe { c.instance.get_physical_device_properties(c.pdev) };
+        (props.vendor_id == 0x1002).then(|| reading(props.device_id)).flatten()
+    });
+    let want = match (set, now) {
+        (5, Some((mhz, busy))) if !REFUSED.load(Ordering::Relaxed) => if KICKING.lock().step(mhz, busy) { PEAK } else { 0 },
+        (5, _) => 0,
+        _ => {
+            *KICKING.lock() = Kicks::default();
+            set
+        }
+    };
+    let quiet = set == 5;
     if ASKED.load(Ordering::Relaxed) == want {
         return;
     }
@@ -76,16 +173,23 @@ pub fn follow() {
     // (Closing the node frees the context, which puts the state before it back.)
     *held = None;
     if want == 0 {
-        crate::info!("gpu clock: the card's own");
+        if !quiet {
+            crate::info!("gpu clock: the card's own");
+        }
         return;
     }
     // SAFETY: a physical device of this instance.
     let props = unsafe { c.instance.get_physical_device_properties(c.pdev) };
     match (props.vendor_id == 0x1002).then(|| ask(props.device_id, want as u32)) {
         None => crate::warn!("gpu clock: only for AMD cards"),
-        Some(Err(e)) => crate::warn!("gpu clock: {e}"),
+        Some(Err(e)) => {
+            crate::warn!("gpu clock: {e}");
+            REFUSED.store(true, Ordering::Relaxed);
+        }
         Some(Ok(fd)) => {
-            crate::info!("gpu clock: steady state {want} asked for, until this run ends");
+            if !quiet {
+                crate::info!("gpu clock: steady state {want} asked for, until this run ends");
+            }
             *held = Some((fd, want as u32));
         }
     }
@@ -96,5 +200,17 @@ mod tests {
     #[test]
     fn the_ioctl_is_the_kernels() {
         assert_eq!(super::IOCTL_CTX, 0xC010_6442);
+    }
+
+    /// A busy card at a low clock is kicked after 3 s, for `HOLD` seconds, and not again within
+    /// `REST`; one that is high or idle never.
+    #[test]
+    fn a_sunk_clock_is_kicked() {
+        let mut k = super::Kicks::default();
+        assert!(!(0..20).any(|_| k.step(3_100, 90) || k.step(500, 10)));
+        let on: Vec<u32> = (0..24).map(|_| k.step(1_500, 75) as u32).collect();
+        assert_eq!(on[..6], [0, 0, 1, 1, 0, 0]);
+        let next = on[4..].iter().position(|&x| x == 1).unwrap() as u32;
+        assert!((super::REST - 1..=super::REST + 1).contains(&next), "{next}");
     }
 }

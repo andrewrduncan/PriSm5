@@ -2287,11 +2287,17 @@ pub fn gtt_short() -> Option<u64> {
 }
 
 /// Whether `size` bytes still fit in video memory itself at the last reading, its floor
-/// (`Ctx::combined`) taken: for an image that system memory refused, which would not be made.
+/// (`Ctx::combined`) taken: for an image that system memory refused, which would not be made. As
+/// the mirror's blocks there, 256 MiB stay free, and of both heaps' room the margin: with the GTT
+/// full too it is what keeps the device.
 pub fn fits_in_floor(size: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    let [du, db, margin] = [0, 1, 5].map(|k| COMBINED[k].load(Relaxed));
-    margin != 0 && du + size + (128 << 20) <= db
+    let [du, db, free, margin] = [0, 1, 4, 5].map(|k| COMBINED[k].load(Relaxed));
+    floor_holds(du, db, free, margin, size)
+}
+
+fn floor_holds(du: u64, db: u64, free: u64, margin: u64, size: u64) -> bool {
+    margin != 0 && du + size + (256 << 20) <= db && free >= margin + size
 }
 
 /// What of video memory's floor the mirror leaves free.
@@ -3698,6 +3704,16 @@ mod validation_switch_tests {
         assert!(!super::mirror_in_floor(m(15_290), m(15_600), m(5_300), m(1_607), m(64)));
         assert!(!super::mirror_in_floor(m(14_773), m(15_600), m(1_650), m(1_607), m(64)));
         assert!(!super::mirror_in_floor(m(1_000), m(15_600), m(5_300), 0, m(64)));
+    }
+
+    /// The last of video memory, by GTA VI's black world (2026-12-19) and its neighbours.
+    #[test]
+    fn the_floor_holds_a_texture() {
+        let m = |v: u64| v << 20;
+        assert!(super::floor_holds(m(14_831), m(15_591), m(2_900), m(1_607), 768));
+        assert!(!super::floor_holds(m(15_340), m(15_591), m(2_900), m(1_607), m(1)));
+        assert!(!super::floor_holds(m(14_831), m(15_591), m(1_607), m(1_607), 768), "the margin of both heaps");
+        assert!(!super::floor_holds(m(1_000), m(15_591), m(9_000), 0, 768), "no floor there");
     }
 
     #[test]

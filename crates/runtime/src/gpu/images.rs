@@ -4196,6 +4196,22 @@ static UPLOAD_TABLE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::ato
 /// counted as uploads)].
 static GPU_DETILE: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
+/// Re-uploads after the lock by cause (`ZERO_CENSUS`'s numbers): [all, that copied nothing, ns].
+static REFRESH_CAUSE: [[std::sync::atomic::AtomicU64; 3]; 7] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 7];
+
+/// Their part of the status line.
+fn refresh_causes() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let names = ["?", "commit", "other mapping change", "file read", "CPU write", "GPU write", "other"];
+    let v: Vec<String> = names
+        .iter()
+        .zip(&REFRESH_CAUSE)
+        .filter(|(_, c)| c[0].load(Relaxed) > 0)
+        .map(|(n, c)| format!("{n} {} ({} for nothing, {} ms)", c[0].load(Relaxed), c[1].load(Relaxed), c[2].load(Relaxed) / 1_000_000))
+        .collect();
+    format!("; re-uploads after the lock by cause: {}", v.join(", "))
+}
+
 /// `DS_ZERO_CENSUS=1` (diagnosis): re-uploaded (mip, layer)s by cause (0 none,
 /// 1 a commit, 2 another mapping change, 3 a file read, 4 a CPU write, 5 a GPU
 /// write, 6 other): [parts, parts all zero in guest memory, bytes, zero
@@ -6389,9 +6405,12 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     REUPLOAD_CAUSE.with(|c| c.set(0));
     // Hashed once the bytes were read, outside the guest-reader lock (their
     // page checks take the mapping table's).
-    // Write-watch scrubbing does not sample image hashes. Invalidate the
-    // baseline on commit so later GPU writes or a scrub-mode change recheck.
-    let no_hash = supersede && super::tune::tex_scrub_mode() == 2 && prepared.as_ref().is_ok_and(|p| p.copy.is_none());
+    // Write-watch scrubbing does not sample image hashes: they only tell later whether a GPU write
+    // changed anything. A re-upload that copied nothing left the image as it was, and the hashes
+    // it has stay its own (`commit_refresh`).
+    // (69 % of GTA VI's 961,160 re-uploads copied nothing; hashing asks page by page whether the
+    // texture is mapped, up to 34 ms, and bindings wait for it, 2026-12-19.)
+    let no_hash = !job.first && super::tune::tex_scrub_mode() == 2 && prepared.as_ref().is_ok_and(|p| p.copy.is_none());
     if no_hash {
         REMAP_SUPERSEDE[2].fetch_add(1, Relaxed);
     }
@@ -6407,7 +6426,12 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     if job.first {
         FIRST_OUT[4].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
     } else {
-        REFRESH_OUT[4].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        let ns = t0.elapsed().as_nanos() as u64;
+        REFRESH_OUT[4].fetch_add(ns, Relaxed);
+        let c = &REFRESH_CAUSE[(job.cause as usize).min(6)];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(prepared.as_ref().is_ok_and(|p| p.copy.is_none()) as u64, Relaxed);
+        c[2].fetch_add(ns, Relaxed);
     }
     stream_census(job.first, job.range.0, job.range.1, t0.elapsed().as_nanos() as u64);
     let r = with(|im| {
@@ -10468,7 +10492,9 @@ impl Images {
         // memory never holds those, so a re-upload after eviction would lose them, as evicting the
         // images the GPU wrote lost 4-2's architecture, 2026-10-19. Added 2026-11-22 small hours;
         // the 7 GB tours could not measure it either way: TRIED.md.)
-        let demote = under_pressure() && hal::system_can_take(1 << 20);
+        // (`tune evict_short`: the short age under pressure also when system memory has no room for
+        // what comes back. Without it the long one then, 120 flips: 20 s of GTA VI on the water.)
+        let demote = under_pressure() && (super::tune::evict_short() || hal::system_can_take(1 << 20));
         let (age, short) = (evict_age(false), evict_age(true));
         let mut cands: Vec<(u64, ImageKey)> = self
             .map
@@ -11025,6 +11051,7 @@ impl Images {
         // writing meanwhile, e.g. as a storage image in the same stage: that
         // work was recorded after it and waits for its copy.)
         let live = self.map.get(&job.key).is_some_and(|i| i.image == job.image && (job.first || !i.gpu_written));
+        let unchanged = p.copy.is_none() && hashes.is_none();
         if let Some((st, regions, _)) = p.copy {
             if !live {
                 out[1].fetch_add(1, Relaxed);
@@ -11052,7 +11079,7 @@ impl Images {
         if let Some((rb, rl, op)) = job.remap {
             let s = &REMAP_UPLOADS[(op as usize).min(2)];
             s[0].fetch_add(1, Relaxed);
-            if hashes.is_some() && hashes == self.map[&job.key].hashes {
+            if unchanged || hashes.is_some() && hashes == self.map[&job.key].hashes {
                 s[1].fetch_add(1, Relaxed);
             }
             let (b, n) = job.range;
@@ -11061,7 +11088,9 @@ impl Images {
             }
             s[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         }
-        self.map.get_mut(&job.key).unwrap().hashes = hashes;
+        if !unchanged {
+            self.map.get_mut(&job.key).unwrap().hashes = hashes;
+        }
         Ok(())
     }
 
@@ -12792,7 +12821,7 @@ impl Images {
         let o: Vec<u64> = REFRESH_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let f: Vec<u64> = FIRST_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let gpu = if o[0] + o[3] + f[0] > 0 {
-            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000)
+            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000) + &refresh_causes()
         } else {
             gpu
         };
