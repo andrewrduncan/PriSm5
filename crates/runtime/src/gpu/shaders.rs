@@ -5492,10 +5492,37 @@ fn open_records(addr: u64, plan: &Plan, i: usize, user: &[u32], stride: u32) -> 
     n
 }
 
-/// V#s bound with `OPEN_MOST` because their count, a word of memory, was all ones (status).
+/// V#s bound with `OPEN_MOST` because their count, from a word of memory, was past belief (status).
 pub(crate) static COUNT_CAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The records of a V# (resource `i`) with a count of all ones: `OPEN_MOST`'s worth where the
+/// Longer than any buffer whose V# a program builds itself is believed to be: 256 MiB.
+const COUNT_MOST: u64 = 256 << 20;
+
+/// Whether `v` is so long that its count is looked at (`believed_count`): all ones, or past
+/// `COUNT_MOST`. GTA VI's copy of a tree takes its records from the header, (size - 0x100) / 16:
+/// of a header not written yet that is 4 GiB less 256 bytes, and the mirror backed 2.1 GB of video
+/// memory for two such dispatches, 0.4 s of one frame (v163k, v165h1, 2026-12-19).
+#[inline]
+pub(super) fn count_in_doubt(v: &Vsharp) -> bool {
+    v.num_records as u64 * v.stride as u64 > COUNT_MOST
+}
+
+#[cfg(test)]
+#[test]
+fn lengths_past_belief_are_looked_at() {
+    let v = |num_records: u32, stride: u32| {
+        let v = Vsharp::decode(&[0, stride << 16, num_records, 0]);
+        assert_eq!((v.num_records, v.stride as u32), (num_records, stride));
+        count_in_doubt(&v)
+    };
+    let tree = |size: u32| size.wrapping_sub(0x100) >> 4;
+    assert!(v(tree(0), 16), "a header not written yet");
+    assert!(!v(tree(6 << 20), 16) && !v(tree(200 << 20), 16));
+    assert!(v(u32::MAX, 1) && v(u32::MAX, 88));
+    assert!(!v(u32::MAX, 0), "a raw buffer's bytes: as before");
+}
+
+/// The records of a V# (resource `i`) with a count in doubt: `OPEN_MOST`'s worth where the
 /// program built the V# and took the count from memory, else as it is. GTA VI's ray tracing library
 /// makes V#s whose stride it knows and whose count stands in a tree's header: with all ones there,
 /// each reached to the end of the mapping, and the mirror backed 2 GB of video memory for it, again
@@ -5530,9 +5557,10 @@ fn believed_count(addr: u64, plan: &Plan, i: usize, user: &[u32], v: &Vsharp) ->
             return (OPEN_MOST / v.stride as u64) as u32;
         }
         crate::info!(
-            "shaders: program {addr:#x} resource {i} at {:#x}, stride {}: its count in memory is all ones (read again: {now:x?}, from {:x?}; {}): bound with {} MiB",
+            "shaders: program {addr:#x} resource {i} at {:#x}, stride {}: its count from memory is {:#x}, past belief (read again: {now:x?}, from {:x?}; {}): bound with {} MiB",
             v.base,
             v.stride,
+            v.num_records,
             rd.reads.last(),
             busy.map_or("no submitted batch writes it, one being recorded may".to_string(), |s| format!("batch {s} still writes it")),
             OPEN_MOST >> 20
@@ -7092,7 +7120,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 }
                 if res.open {
                     v.num_records = open_records(addr, &plan, i, user, v.stride as u32);
-                } else if v.num_records == u32::MAX {
+                } else if count_in_doubt(&v) {
                     v.num_records = believed_count(addr, &plan, i, user, &v);
                 }
                 // Raw accesses do not read the format and swizzle (see

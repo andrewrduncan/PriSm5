@@ -4259,7 +4259,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     }
     let capped = shaders::COUNT_CAPPED.load(Ordering::Relaxed);
     if capped != 0 {
-        s.push_str(&format!("    buffers whose count in memory was all ones, bound with 64 MiB (`tune count_cap`): {capped}\n"));
+        s.push_str(&format!("    buffers whose count from memory was past belief, bound with 64 MiB (`tune count_cap`): {capped}\n"));
     }
     if odd != 0 {
         s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
