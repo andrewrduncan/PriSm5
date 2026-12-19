@@ -39,20 +39,20 @@ pub static SYNC_BY_OPCODE: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256]
 /// none of it: no wait, waited for the work that writes the word].
 pub static COND_NARROW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Fills the title orders after earlier GPU work (DMA_DATA with an immediate dword, `Cp::gpu_dma`
-/// with `Exec::gpu_cp_fill`): [recorded for the GPU, refused there: the CPU's after that work].
-pub static DMA_FILLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// DMA_DATA the title orders after earlier GPU work (`Cp::gpu_dma`): fills with an immediate
+/// dword [recorded for the GPU, refused there: the CPU's after that work], then copies so.
+pub static DMA_ORDERED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Status line: `COND_NARROW` and `DMA_FILLS`.
+/// Status line: `COND_NARROW` and `DMA_ORDERED`.
 pub fn cond_narrow_line() -> String {
     let c = COND_NARROW.each_ref().map(|c| c.load(Ordering::Relaxed));
-    let d = DMA_FILLS.each_ref().map(|c| c.load(Ordering::Relaxed));
-    if c[0] + c[1] + d[0] + d[1] == 0 {
+    let d = DMA_ORDERED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if c[0] + c[1] + d[0] + d[1] + d[2] + d[3] == 0 {
         return String::new();
     }
     format!(
-        "    COND_EXEC with work outstanding (`tune cond_narrow`): {} read their word with no wait, {} waited for the work writing it; fills ordered after GPU work: {} by the GPU, {} refused there (the CPU's, after that work)\n",
-        c[0], c[1], d[0], d[1]
+        "    COND_EXEC with work outstanding (`tune cond_narrow`): {} read their word with no wait, {} waited for the work writing it; DMA_DATA ordered after GPU work: fills {} by the GPU, {} refused there (the CPU's, after that work), copies {} and {}\n",
+        c[0], c[1], d[0], d[1], d[2], d[3]
     )
 }
 /// CP effects deferred until earlier GPU work completed, by opcode and why:
@@ -6149,7 +6149,11 @@ impl Cp {
     /// A memory copy that would be deferred behind earlier GPU work, done by the GPU in order
     /// with it (`Exec::gpu_cp_copy`); false: take the CPU path. (`DS_GPU_DMA=0`: always.)
     fn gpu_cp_copy(&mut self, dst: u64, src: u64, bytes: u64) -> bool {
-        self.gpu_dma(dst, bytes, |e| e.gpu_cp_copy(dst, src, bytes))
+        self.gpu_dma(dst, bytes, |e| {
+            let ok = e.gpu_cp_copy(dst, src, bytes);
+            DMA_ORDERED[2 + !ok as usize].fetch_add(1, Ordering::Relaxed);
+            ok
+        })
     }
 
     /// A fill with the dword `v`, as `gpu_cp_copy`'s copies: an engine resets its transient
@@ -6158,7 +6162,7 @@ impl Cp {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*OFF.get_or_init(|| std::env::var("DS_GPU_FILL").ok().as_deref() == Some("0")) && self.gpu_dma(dst, bytes, |e| {
             let ok = e.gpu_cp_fill(dst, v, bytes);
-            DMA_FILLS[!ok as usize].fetch_add(1, Ordering::Relaxed);
+            DMA_ORDERED[!ok as usize].fetch_add(1, Ordering::Relaxed);
             ok
         })
     }
@@ -6284,6 +6288,14 @@ impl Cp {
                 let k = (self.cur_opcode as usize).min(255);
                 let why = if end_of_pipe { 0 } else if self.fence_pending { 1 } else { 2 };
                 DEFERRED_BY_OPCODE[k][why].fetch_add(1, Ordering::Relaxed);
+                // (The first of each session past the menus: what the waits for "deferred CP
+                // writes" are behind, `Exec::submit_for`.)
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if let Some((a, n)) = write {
+                    if !end_of_pipe && super::FRAMES.load(Ordering::Relaxed) > 2500 && SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                        crate::info!("gpu[{}]: a CP write left to the CPU after earlier GPU work: packet {k:#x} at {:#x}, {a:#x}+{n:#x} ({})", self.name, self.cur_packet, ["end of pipe", "after a flush or acquire", "behind deferred effects"][why]);
+                    }
+                }
                 self.fence_pending = false;
                 let f = match write {
                     Some((a, n)) if super::tune::race_checks() => {
