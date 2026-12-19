@@ -6440,12 +6440,13 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 }
             }
             let (seq, s) = &specs[i];
+            let waits = waits_open(s.xwait, s.wait, s.cpu_wait);
             if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
                 fail(e, &s.name);
             }
             if !s.on_c {
                 LAST_MAIN_SUBMITTED.fetch_max(*seq, Ordering::Relaxed);
-                note_main_submission(*seq);
+                note_main_submission(*seq, waits);
             }
             i = j;
             continue;
@@ -6457,11 +6458,12 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 replay_main(l, specs[i].1.pre.is_some());
             }
             let (seq, s) = &specs[i];
+            let waits = waits_open(s.xwait, s.wait, s.cpu_wait);
             if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
                 fail(e, &s.name);
             }
             LAST_MAIN_SUBMITTED.fetch_max(*seq, Ordering::Relaxed);
-            note_main_submission(*seq);
+            note_main_submission(*seq, waits);
             FUSED[2].fetch_add(1, Ordering::Relaxed);
             i += 1;
             if j - i < 2 {
@@ -6502,12 +6504,13 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             let last = specs[j - 1].0;
             FUSED[0].fetch_add(1, Ordering::Relaxed);
             FUSED[1].fetch_add((j - i) as u64, Ordering::Relaxed);
+            let waits = waits_open(xwait, wait, 0);
             if let Err(e) = hal::submit_batches(&[(cmds.as_slice(), wait, last, if xwait > cdone { xwait } else { 0 })], None) {
                 fail(e, &specs[i].1.name);
                 return;
             }
             LAST_MAIN_SUBMITTED.fetch_max(last, Ordering::Relaxed);
-            note_main_submission(last);
+            note_main_submission(last, waits);
             i = j;
             continue;
         }
@@ -6543,12 +6546,13 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             let last = specs[j - 1].0;
             COALESCED[2].fetch_add(1, Ordering::Relaxed);
             COALESCED[3].fetch_add((j - i) as u64, Ordering::Relaxed);
+            let waits = waits_open(xwait, wait, 0);
             if let Err(e) = hal::submit_batches(&[(all.as_slice(), wait, last, if xwait > cdone { xwait } else { 0 })], None) {
                 fail(e, &specs[i].1.name);
                 return;
             }
             LAST_MAIN_SUBMITTED.fetch_max(last, Ordering::Relaxed);
-            note_main_submission(last);
+            note_main_submission(last, waits);
             i = j;
             continue;
         }
@@ -6556,12 +6560,13 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         COALESCED[0].fetch_add(1, Ordering::Relaxed);
         COALESCED[1].fetch_add((j - i) as u64, Ordering::Relaxed);
         // (No fence: these signal the batch timeline, `submit_batch`.)
+        let waits = specs[i..j].iter().fold(0, |w, (_, s)| w | waits_open(s.xwait, s.wait, 0));
         if let Err(e) = hal::submit_batches(&list, None) {
             fail(e, &specs[i].1.name);
             return;
         }
         LAST_MAIN_SUBMITTED.fetch_max(specs[j - 1].0, Ordering::Relaxed);
-        note_main_submission(specs[j - 1].0);
+        note_main_submission(specs[j - 1].0, waits);
         i = j;
     }
 }
@@ -10793,8 +10798,33 @@ pub static HOLDS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// the main queue behind by one submission only, microseconds of those waits].
 pub static RUN_HOLDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn note_main_submission(last: u64) {
+/// What a submission to the main queue still had to wait for when it was handed over, a bit each:
+/// 1 compute work (`xwait`), 2 the copy queue (`wait`), 4 a batch's effects on the CPU (`cpu_wait`).
+fn waits_open(xwait: u64, wait: u64, cpu_wait: u64) -> u8 {
+    if !profiling() {
+        return 0;
+    }
+    let t = hal::timelines();
+    let open = |v: u64, done: Option<u64>| v != 0 && done.is_some_and(|d| d < v);
+    open(xwait, t.compute.map(hal::timeline_value)) as u8
+        | (open(wait, t.copied.map(hal::timeline_value)) as u8) << 1
+        | (open(cpu_wait, Some(CPU_SIGNALED.load(Ordering::Relaxed))) as u8) << 2
+}
+
+/// The last submissions' `waits_open`, by their last batch.
+static SUBMITTED_WAITS: Mutex<std::collections::VecDeque<(u64, u8)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// The gaps before submissions handed over in time by what those waited for (`waits_open`): [ns, gaps].
+static IDLE_WAITS: Mutex<[[u64; 2]; 8]> = Mutex::new([[0; 2]; 8]);
+
+fn note_main_submission(last: u64, waits: u8) {
     if profiling() {
+        let mut g = SUBMITTED_WAITS.lock();
+        if g.len() >= 4096 {
+            g.pop_front();
+        }
+        g.push_back((last, waits));
+        drop(g);
         let mut g = SUBMITTED_AT.lock();
         if g.len() >= 4096 {
             g.pop_front();
@@ -13758,6 +13788,14 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
                     leads[c][1] += 1;
                 }
                 drop(subs);
+                if k == 1 {
+                    let w = SUBMITTED_WAITS.lock();
+                    if let Some(&(_, w)) = w.get(w.partition_point(|&(last, _)| last < seq)) {
+                        let mut g = IDLE_WAITS.lock();
+                        g[w as usize & 7][0] += ns;
+                        g[w as usize & 7][1] += 1;
+                    }
+                }
                 kinds.1[k][0] += ns;
                 kinds.1[k][1] += 1;
             }
@@ -13905,6 +13943,7 @@ pub fn reset_shader_profile() {
     IDLE.lock().1 = None;
     IDLE_KINDS.lock().1 = [[0; 2]; 4];
     *IDLE_LEADS.lock() = Default::default();
+    *IDLE_WAITS.lock() = Default::default();
     *STARVED.lock() = None;
     *SUBMIT_WHY.lock() = None;
 }
@@ -14004,6 +14043,18 @@ pub fn shader_profile() -> String {
             })
             .collect();
         s.push_str(&format!("    those handed over in time, by how long before the gap: {}\n", list.join(", ")));
+        let list: Vec<String> = IDLE_WAITS
+            .lock()
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x[1] > 0)
+            .map(|(w, x)| {
+                let names: Vec<&str> = ["compute work", "the copy queue", "effects on the CPU"].into_iter().enumerate().filter(|(b, _)| w >> b & 1 == 1).map(|(_, n)| n).collect();
+                let of = if names.is_empty() { "nothing".into() } else { names.join(" and ") };
+                format!("{of} {} ms ({} gaps, {:.1} us each)", x[0] / 1_000_000, x[1], x[0] as f64 / x[1].max(1) as f64 / 1000.0)
+            })
+            .collect();
+        s.push_str(&format!("    those handed over in time, by what they still had to wait for then: {}\n", list.join(", ")));
     }
     s.push_str(&phases_line("draw", &DRAW_PHASES, ["prepare and shader-read waits", "textures, targets, pipeline", "bindings"]));
     s.push_str(&draw_steps_line());
