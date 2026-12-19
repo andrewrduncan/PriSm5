@@ -755,8 +755,9 @@ pub fn enabled() -> bool {
                 super::reconv::check();
                 super::reconv::nan_check();
                 super::resident::init();
-                super::fixedva::init();
                 super::fe2::init();
+                // (After front end 2, which makes the mirror where residency is off.)
+                super::fixedva::init();
                 super::resident::section_test_maybe();
                 super::resident::mixed_test_maybe();
                 super::resident::protect_test_maybe();
