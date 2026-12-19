@@ -5482,6 +5482,52 @@ fn open_records(addr: u64, plan: &Plan, i: usize, user: &[u32], stride: u32) -> 
     n
 }
 
+/// V#s bound with `OPEN_MOST` because their count, a word of memory, was all ones (status).
+pub(crate) static COUNT_CAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The records of a V# (resource `i`) with a count of all ones: `OPEN_MOST`'s worth where the
+/// program built the V# and took the count from memory, else as it is. GTA VI's ray tracing library
+/// makes V#s whose stride it knows and whose count stands in a tree's header: with all ones there,
+/// each reached to the end of the mapping, and the mirror backed 2 GB of video memory for it, again
+/// each time it had been trimmed (v159a-c, 2026-12-19). A V# loaded whole, or with that count as a
+/// constant (a compiler's pointer without bounds), keeps it. `DS_COUNT_CAP=0`: all do.
+#[cold]
+fn believed_count(addr: u64, plan: &Plan, i: usize, user: &[u32], v: &Vsharp) -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let whole = plan.blocks.get(i).copied().unwrap_or(false);
+    let Some(count) = plan.resources[i].dwords.get(2).filter(|p| !whole && built_count(p)) else { return v.num_records };
+    if v.stride == 0 || !*ON.get_or_init(|| !std::env::var("DS_COUNT_CAP").is_ok_and(|v| v == "0")) {
+        return v.num_records;
+    }
+    // (Whether the card still writes that word: then the count was read too early.)
+    if COUNT_CAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+        let mut rd = Reader::new(addr);
+        let now = rd.eval(count, user);
+        let busy = rd.reads.iter().find_map(|&(a, n)| super::exec::pending_writes(a, n));
+        crate::info!(
+            "shaders: program {addr:#x} resource {i} at {:#x}, stride {}: its count in memory is all ones (read again: {now:x?}, from {:x?}; {}): bound with {} MiB",
+            v.base,
+            v.stride,
+            rd.reads.last(),
+            busy.map_or("no batch writes it".to_string(), |s| format!("batch {s} still writes it")),
+            OPEN_MOST >> 20
+        );
+    }
+    (OPEN_MOST / v.stride as u64) as u32
+}
+
+/// Whether a count comes from memory (not a constant of the program, nor the draw's own words).
+fn built_count(p: &Prov) -> bool {
+    matches!(p, Prov::Mem(..) | Prov::Expr(_))
+}
+
+#[cfg(test)]
+#[test]
+fn only_counts_from_memory_are_doubted() {
+    assert!(!built_count(&Prov::Const(u32::MAX)));
+    assert!(!built_count(&Prov::User(2)));
+}
+
 /// `least` records, or `there` (by the words in memory) where that is more and to be believed.
 fn grown_records(least: u32, there: u32, stride: u32) -> u32 {
     if there > least && there as u64 * stride.max(1) as u64 <= OPEN_MOST { there } else { least }
@@ -7004,6 +7050,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 }
                 if res.open {
                     v.num_records = open_records(addr, &plan, i, user, v.stride as u32);
+                } else if v.num_records == u32::MAX {
+                    v.num_records = believed_count(addr, &plan, i, user, &v);
                 }
                 // Raw accesses do not read the format and swizzle (see
                 // `format_resources`).

@@ -4233,6 +4233,10 @@ pub fn status_ex(with_stacks: bool) -> String {
     if grown != [0; 2] {
         s.push_str(&format!("    buffers whose length the GPU reads, longer than they are bound: {} bound up to their length (`tune open_grow`), {} of a length past belief left as they were\n", grown[0], grown[1]));
     }
+    let capped = shaders::COUNT_CAPPED.load(Ordering::Relaxed);
+    if capped != 0 {
+        s.push_str(&format!("    buffers whose count in memory was all ones, bound with 64 MiB (`DS_COUNT_CAP`): {capped}\n"));
+    }
     if odd != 0 {
         s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
     }
