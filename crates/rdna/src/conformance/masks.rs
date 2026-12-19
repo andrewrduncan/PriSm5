@@ -30,9 +30,9 @@ impl Rng {
 const DATA: [u16; 6] = [3, 4, 5, 6, 7, 8];
 const MASKS: [u16; 3] = [20, 22, 24];
 const SCALARS: [u16; 4] = [30, 31, 32, 33];
-/// Output slots: the registers, the masks and the condition code at the end; then the stores of
-/// the middle.
-const SLOTS: u32 = 11;
+/// Output slots: the registers, the masks, the condition code and a count at the end; then the
+/// stores of the middle.
+const SLOTS: u32 = 12;
 const STORES: u32 = 8;
 const COMPARES: [&str; 6] = ["v_cmp_gt_u32", "v_cmp_lt_u32", "v_cmp_ge_u32", "v_cmp_le_u32", "v_cmp_eq_u32", "v_cmp_lg_u32"];
 
@@ -267,9 +267,15 @@ fn case(seed: u64, wave64: bool, values: bool, waves: u32) -> Case {
     }
     a.vop1("v_mov_b32", 9, Code(OP_SCC));
     store(&mut a, 9, DATA.len() + masks.len());
+    // (A counted case counts a mask here whatever its steps were: it reads mask values.)
+    if values {
+        a.sop1(&format!("s_bcnt1_i32_b{lanes}"), 30, S(MASKS[0]));
+        a.vop1("v_mov_b32", 9, S(30));
+        store(&mut a, 9, DATA.len() + masks.len() + 1);
+    }
     a.end();
     let slots = (SLOTS + STORES) as usize;
-    assert_eq!(DATA.len() + masks.len() + 1, SLOTS as usize);
+    assert_eq!(DATA.len() + masks.len() + 2, SLOTS as usize);
     let input: Vec<u32> = (0..threads).map(|l| (l * 37 + seed as u32 * 11 + 5) % 101).collect();
     let name = format!("masks {seed}{}, wave{lanes}{}", if values { " counted" } else { "" }, if waves > 1 { format!(" x {waves}") } else { String::new() });
     let mut c = Case { name, wave64, waves, lds: 0, code: a.words(), input, expect: vec![UNWRITTEN; slots * threads as usize], slots: vec![] };
@@ -277,17 +283,26 @@ fn case(seed: u64, wave64: bool, values: bool, waves: u32) -> Case {
     c
 }
 
-/// The generated cases: `DS_CONF_MASK_SEEDS` seeds (none by default: the programs are not all of
-/// the forms a compiler writes, and a translation that takes each lane for a wave of its own
-/// does not hold for those), each for both wave sizes, every fourth with its masks counted,
-/// every eighth in two waves.
+/// The generated cases. By default ten seeds with their masks counted (whole masks: every such
+/// case passes on a card), each for both wave sizes, the last two in two waves.
+/// `DS_CONF_MASK_SEEDS=n` (diagnosis): n seeds, every fourth counted and every eighth in two
+/// waves; the others are translated with each lane a wave of its own where nothing reads a mask
+/// value, and the programs are not all of the forms that holds for (a branch on VCC over vector
+/// code). `DS_CONF_MASK_VALUES=1`: every one counted, `=2` in two waves.
 pub fn cases() -> Vec<Case> {
-    let seeds: u64 = std::env::var("DS_CONF_MASK_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let var = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     let mut v = Vec::new();
+    let Some(seeds) = var("DS_CONF_MASK_SEEDS") else {
+        for seed in 1..=10 {
+            for wave64 in [false, true] {
+                v.push(case(seed, wave64, true, if seed > 8 { 2 } else { 1 }));
+            }
+        }
+        return v;
+    };
+    let all = var("DS_CONF_MASK_VALUES").unwrap_or(0);
     for seed in 1..=seeds {
         for wave64 in [false, true] {
-            // (`DS_CONF_MASK_VALUES=1`, diagnosis: every case counts its masks, `=2` in two waves.)
-            let all = std::env::var("DS_CONF_MASK_VALUES").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
             v.push(case(seed, wave64, seed % 4 == 0 || all != 0, if seed % 8 == 3 || all == 2 { 2 } else { 1 }));
         }
     }
