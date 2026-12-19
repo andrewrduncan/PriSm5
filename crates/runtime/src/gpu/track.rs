@@ -612,6 +612,35 @@ pub fn gen_of(id: u32) -> Option<&'static std::sync::atomic::AtomicU32> {
     TRACK.lock().as_ref().and_then(|t| t.regions.get(id as usize)).and_then(|r| r.as_ref()).map(|r| r.generation)
 }
 
+/// What became of a region's guest bytes since it was armed (`images::stream`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fate {
+    /// Nothing known to have written them, or the region is gone.
+    Kept,
+    /// Written or mapped anew, all of it by one such change. (A part written leaves most textures as
+    /// they were: in GTA VI 69 % of 961,160 re-uploads copied nothing, 2026-12-19.)
+    Rewritten,
+    /// Unmapped whole, and nothing since.
+    Unmapped,
+}
+
+impl Region {
+    fn fate(&self) -> Fate {
+        match self.why {
+            _ if !self.dirty => Fate::Kept,
+            Why::Remap(b, n, REMAP_DECOMMIT) if b <= self.base && self.base + self.size <= b.saturating_add(n) => Fate::Unmapped,
+            _ if self.parts.iter().any(|&(b, n)| b <= self.base && self.base + self.size <= b.saturating_add(n)) => Fate::Rewritten,
+            _ => Fate::Kept,
+        }
+    }
+}
+
+/// The fates of regions `ids`, under one lock.
+pub fn fates(ids: impl Iterator<Item = Option<u32>>) -> Vec<Fate> {
+    let g = TRACK.lock();
+    ids.map(|id| id.and_then(|id| g.as_ref()?.regions.get(id as usize)?.as_ref()).map_or(Fate::Kept, Region::fate)).collect()
+}
+
 /// A region's guest range.
 pub fn range(id: u32) -> Option<(u64, u64)> {
     let g = TRACK.lock();
@@ -916,6 +945,22 @@ mod tests {
         live_count(base + 0x2_0000, 0x1_0000, false);
         assert!(!may_have_region(base + 0x2_0000, 4));
         assert!(!may_have_region(base, 0x100_0000));
+    }
+
+    #[test]
+    fn fate_is_unmapped_only_whole_and_last() {
+        let mut t = Tracker::default();
+        let id = t.add(0x18_0000_0000, 0x1_0000) as usize;
+        let mut r = t.regions[id].take().unwrap();
+        assert_eq!(r.fate(), Fate::Kept);
+        let mut remap = |r: &mut Region, b, n, op| r.mark(Some((b, n)), Why::Remap(b, n, op));
+        remap(&mut r, 0x18_0000_0000, 0x8000, REMAP_DECOMMIT);
+        assert_eq!(r.fate(), Fate::Kept, "in part");
+        remap(&mut r, 0x17_ffff_0000, 0x10_0000, REMAP_DECOMMIT);
+        assert_eq!(r.fate(), Fate::Unmapped);
+        remap(&mut r, 0x18_0000_0000, 0x1_0000, REMAP_COMMIT);
+        assert_eq!(r.fate(), Fate::Rewritten, "mapped again");
+        live_count(0x18_0000_0000, 0x1_0000, false);
     }
 
     #[test]

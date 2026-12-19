@@ -3695,6 +3695,172 @@ fn make_room(frame: u64, ms: u64) {
     room.going = Some(super::exec::quiet_ticket());
 }
 
+/// Images `stream` dropped lately and when (`residency::AGAIN_MS`), and how many those are.
+static STREAMED: Mutex<Option<HashMap<ImageKey, u64>>> = Mutex::new(None);
+static STREAMED_LEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `key`'s image was made (`create_in`).
+fn note_streamed(key: &ImageKey, made: Option<&(hal::Image, hal::ImageMemory, u64)>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some((_, _, bytes)) = made.filter(|m| !<hal::B as hal::Backend>::in_system(&m.1)) {
+        super::residency::made(*bytes);
+    }
+    if STREAMED_LEN.load(Relaxed) == 0 {
+        return;
+    }
+    if let Some(m) = STREAMED.lock().as_mut() {
+        if m.remove(key).is_some_and(|at| pressure_clock_ms().saturating_sub(at) <= super::residency::AGAIN_MS) {
+            super::residency::AGAIN.fetch_add(1, Relaxed);
+        }
+        STREAMED_LEN.store(m.len() as u64, Relaxed);
+    }
+}
+
+/// `stream`'s state between flips.
+struct Streaming {
+    flip: u64,
+    flip_at: u64,
+    /// Ms between flips, averaged.
+    flip_ms: u64,
+    rate: super::residency::Rate,
+    walked: u64,
+    /// What may go, the last first: (why, last use, key).
+    list: Vec<(super::residency::Class, u64, ImageKey)>,
+    /// Bytes at the last walk: [textures, GPU-written], the images, and the textures' bytes used
+    /// within the ages of `residency::IN_USE`.
+    held: [u64; 3],
+    in_use: [u64; 5],
+    said: u64,
+}
+
+/// Keeps video memory's headroom (`tune residency`): each flip the images missing to it go, what
+/// the title itself let go of first (`residency::Class`; docs/design/texture-residency.md). With
+/// `DS_RESIDENCY_LOG=1` the `residency:` line comes each second without the switch too.
+fn stream() {
+    use super::residency as rs;
+    use std::sync::atomic::Ordering::Relaxed;
+    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ST: Mutex<Streaming> =
+        Mutex::new(Streaming { flip: 0, flip_at: 0, flip_ms: 33, rate: rs::Rate::new(), walked: 0, list: Vec::new(), held: [0; 3], in_use: [0; 5], said: 0 });
+    let on = super::tune::residency();
+    if !on && !*LOG.get_or_init(|| std::env::var("DS_RESIDENCY_LOG").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    let frame = super::FRAMES.load(Relaxed);
+    let Some(mut st) = ST.try_lock() else { return };
+    if frame == st.flip {
+        return;
+    }
+    let ms = pressure_clock_ms();
+    let Some((raw, budget)) = hal::device_budget().filter(|b| b.1 > 0) else { return };
+    st.flip_ms = (st.flip_ms * 7 + ms.saturating_sub(st.flip_at) / (frame - st.flip).max(1)) / 8;
+    (st.flip, st.flip_at) = (frame, ms);
+    let busiest = st.rate.busiest(ms);
+    let headroom = rs::headroom(busiest, rs::free_ms(st.flip_ms), budget);
+    #[cfg(gpu_vulkan)]
+    let holds = super::slab::room_for(rs::size());
+    #[cfg(not(gpu_vulkan))]
+    let holds = hal::idle_image_bytes();
+    let room = rs::room(budget.saturating_sub(raw), hal::idle_image_bytes(), holds);
+    let dying = super::exec::dying_image_bytes();
+    let due = rs::due(room, dying, headroom);
+    let walk = ms >= st.walked + if on { rs::WALK_MS } else { 1000 };
+    let listed = st.list.last().is_some_and(|c| c.0 == rs::Class::Unmapped);
+    if walk || on && (listed || due > 0 && !st.list.is_empty()) {
+        // (Recording threads hold the cache most of the time: a short wait, or nothing ever goes.)
+        let Some(mut g) = IMAGES.try_lock_for(ROOM_WAIT) else { return };
+        let t0 = std::time::Instant::now();
+        let Some(im) = g.as_mut() else { return };
+        if walk {
+            st.walked = ms;
+            let secs = |s: u64| super::exec::flips_in(s).unwrap_or(s * 1000 / st.flip_ms.max(1));
+            let ([a, b, c], [d, e]) = rs::IN_USE;
+            let ages = [a, b, c, secs(d), secs(e)];
+            (st.list, st.held, st.in_use) = im.streamable(frame, secs(rs::REWRITTEN_S).max(rs::KEEP_FLIPS), ages);
+        }
+        let (mut out, mut freed, mut gone) = (Vec::new(), 0u64, Vec::new());
+        while on && out.len() < rs::A_FLIP_IMAGES {
+            let Some(&(class, used, key)) = st.list.last() else { break };
+            if freed >= due && class != rs::Class::Unmapped {
+                break;
+            }
+            st.list.pop();
+            // (Used, written by the GPU or being uploaded since the walk: stays.)
+            let same = im.map.get(&key).is_some_and(|i| {
+                i.used.get() == used && i.gpu_written == (class == rs::Class::Superseded) && i.gpu_parts.is_empty() && !im.refreshing.contains_key(&key)
+            });
+            if !same {
+                continue;
+            }
+            if let Some((e, bytes, _)) = im.drop_image(&key) {
+                if !<hal::B as hal::Backend>::in_system(&e.mem) {
+                    freed += bytes;
+                }
+                rs::DROPPED[class as usize].fetch_add(1, Relaxed);
+                gone.push(key);
+                out.push(e);
+            }
+        }
+        drop(g);
+        rs::HELD_US.fetch_max(t0.elapsed().as_micros() as u64, Relaxed);
+        rs::BYTES.fetch_add(freed, Relaxed);
+        super::exec::bury_images(out);
+        if walk || !gone.is_empty() {
+            let mut m = STREAMED.lock();
+            let m = m.get_or_insert_with(Default::default);
+            if walk {
+                m.retain(|_, at| ms.saturating_sub(*at) <= rs::AGAIN_MS);
+            }
+            m.extend(gone.into_iter().map(|k| (k, ms)));
+            STREAMED_LEN.store(m.len() as u64, Relaxed);
+        }
+        if on && freed < due {
+            rs::EMPTY.fetch_add(1, Relaxed);
+            // (Nothing left to go and little room: the mirror gives its cold pages back sooner.)
+            if room < headroom / 4 {
+                note_pressure();
+            }
+        }
+    }
+    if ms >= st.said + 1000 {
+        st.said = ms;
+        let mib = |b: u64| b >> 20;
+        let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
+        crate::info!(
+            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; not made {}; in system memory {}; lock {} us",
+            mib(raw),
+            mib(budget),
+            mib(st.held[0]),
+            mib(st.in_use[0]),
+            mib(st.in_use[1]),
+            mib(st.in_use[2]),
+            mib(st.in_use[3]),
+            mib(st.in_use[4]),
+            mib(st.held[1]),
+            mib(super::resident::mirror_bytes().unwrap_or(0)),
+            mib(super::exec::slot_device_bytes()),
+            st.held[2],
+            mib(room),
+            mib(hal::idle_image_bytes()),
+            mib(holds),
+            rs::size() >> 10,
+            mib(dying),
+            mib(headroom),
+            mib(busiest),
+            n(&rs::DROPPED[0]),
+            n(&rs::DROPPED[1]),
+            n(&rs::DROPPED[2]),
+            n(&rs::DROPPED[3]),
+            mib(n(&rs::BYTES)),
+            n(&rs::AGAIN),
+            n(&rs::EMPTY),
+            n(&IMAGE_FAILS),
+            mib(hal::memory_stats().system_bytes),
+            rs::HELD_US.swap(0, Relaxed)
+        );
+    }
+}
+
 /// When this process uses more video memory than `tune vram_high` percent of
 /// the device-local budget, evicts the least recently used images until
 /// about `vram_low` percent (completion thread, at most every
@@ -3713,6 +3879,7 @@ pub fn maybe_evict() {
     let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + EVICT_CHECK_MS;
     let frame = super::FRAMES.load(Relaxed);
     make_room(frame, ms);
+    stream();
     static LAST_RETIRE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if ms >= LAST_RETIRE.load(Relaxed) + RETIRE_CHECK_MS && hal::keeps_image_memory() {
         LAST_RETIRE.store(ms, Relaxed);
@@ -3778,6 +3945,12 @@ pub fn maybe_evict() {
     // OTHERS_FLOOR_PCT of the budget: others' memory that grows over a day
     // (dwm.exe and the NVIDIA overlay held 22 GB on 2026-11-15) otherwise
     // evicts the scene's own textures every half second.
+    let streaming = super::tune::residency();
+    if streaming {
+        // (`stream` keeps the room; textures move back from system memory past twice the least of
+        // it, and new ones go there only with next to none left.)
+        (high, low) = (budget.saturating_sub(64 << 20), budget.saturating_sub(512 << 20));
+    }
     let margin = super::tune::vram_others() << 20;
     if margin != 0 {
         if let Some(others) = crate::hostload::others_vram() {
@@ -3829,6 +4002,9 @@ pub fn maybe_evict() {
     }
     // (Under its mark but an allocation failed, `under_pressure`: memory the budget leaves out,
     // other processes' on RADV, which reports the whole heap. A GiB at a check.)
+    if streaming {
+        return;
+    }
     let pressed = budget > 0 && used <= high && under_pressure();
     if (budget == 0 || used <= high) && !pressed {
         return;
@@ -6888,6 +7064,7 @@ impl Images {
             note_refused(key);
         } else {
             note_made(&key);
+            note_streamed(&key, r.as_ref().ok());
         }
         r
     }
@@ -10476,6 +10653,47 @@ impl Images {
             }
         }
         out
+    }
+
+    /// What may go to keep video memory's headroom (`stream`), the last of it first, and what the
+    /// cache holds: [bytes of textures, of GPU-written images, images], and the textures' bytes
+    /// used within each of `ages` flips. `rewritten`: the flips a texture written over whole must
+    /// have gone unused to go before others. (An unmap says nothing of
+    /// an image the GPU wrote: `EVICT_AGE`.)
+    fn streamable(&self, frame: u64, rewritten: u64, ages: [u64; 5]) -> (Vec<(super::residency::Class, u64, ImageKey)>, [u64; 3], [u64; 5]) {
+        use super::residency::{Class, KEEP_FLIPS};
+        let (mut held, mut in_use) = ([0, 0, self.map.len() as u64], [0; 5]);
+        let idle: Vec<(&ImageKey, &Image)> = self
+            .map
+            .iter()
+            .filter(|(k, i)| {
+                held[i.gpu_written as usize] += i.bytes;
+                let idle = frame.saturating_sub(i.used.get());
+                if !i.gpu_written {
+                    in_use.iter_mut().zip(ages).filter(|(_, a)| idle <= *a).for_each(|(u, _)| *u += i.bytes);
+                }
+                !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && idle >= KEEP_FLIPS
+            })
+            .collect();
+        let fates = super::track::fates(idle.iter().map(|(_, i)| i.source));
+        let mut v: Vec<(Class, u64, ImageKey)> = idle
+            .into_iter()
+            .zip(fates)
+            .filter_map(|((k, i), fate)| {
+                let used = i.used.get();
+                let class = match fate {
+                    super::track::Fate::Unmapped => Class::Unmapped,
+                    // (The rest frees video memory or stays.)
+                    _ if <hal::B as hal::Backend>::in_system(&i.mem) => return None,
+                    super::track::Fate::Rewritten if frame.saturating_sub(used) >= rewritten => Class::Rewritten,
+                    _ => Class::Unused,
+                };
+                Some((class, used, *k))
+            })
+            .collect();
+        v.extend(self.superseded_for(frame, SUPERSEDED_AGE_PRESSURE).into_iter().map(|(used, k)| (Class::Superseded, used, k)));
+        v.sort_unstable_by_key(|c| std::cmp::Reverse((c.0, c.1)));
+        (v, held, in_use)
     }
 
     /// Drops the longest unused textures in video memory, `ROOM_AGE` flips or more, until `want`

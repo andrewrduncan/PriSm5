@@ -1,0 +1,187 @@
+//! Image residency (`tune residency`; docs/design/texture-residency.md): the rules, without the
+//! cache itself (`images::stream` walks and drops). Video memory keeps a headroom in bytes, by how
+//! fast images are made, and each flip drops what is missing to it: first what the title itself
+//! let go of, then the longest unused.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+const MIB: u64 = 1 << 20;
+/// The least and the most headroom (the most also an eighth of the budget).
+const HEADROOM: (u64, u64) = (256 * MIB, 1024 * MIB);
+/// What one flip drops at most: bytes, bytes with under half the headroom left, images.
+const A_FLIP: (u64, u64) = (64 * MIB, 256 * MIB);
+pub const A_FLIP_IMAGES: usize = 256;
+/// The cache is walked for candidates this often, ms.
+pub const WALK_MS: u64 = 250;
+/// Flips an image must have gone unused to be dropped.
+pub const KEEP_FLIPS: u64 = 3;
+/// A texture written over whole since its last use goes before others only after this many seconds
+/// unused: one the title rewrites every frame is as often found written over.
+pub const REWRITTEN_S: u64 = 1;
+/// The ages the log counts the textures in use by: flips, then seconds.
+pub const IN_USE: ([u64; 3], [u64; 2]) = ([2, 10, 30], [1, 5]);
+/// A texture made again within this time of being dropped counts as dropped in vain, ms.
+pub const AGAIN_MS: u64 = 10_000;
+
+/// Why an image goes, in this order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Class {
+    /// A texture whose guest bytes the title unmapped: goes whatever the room.
+    Unmapped = 0,
+    /// A texture written over whole since its last use.
+    Rewritten = 1,
+    /// An image the GPU wrote, its memory written as another since (`Images::superseded`).
+    Superseded = 2,
+    /// The longest unused texture.
+    Unused = 3,
+}
+
+/// The headroom for `busiest` bytes of images made in a second, when a dropped image's memory
+/// comes free after `free_ms`, of `budget` bytes: twice what is made in that time.
+pub fn headroom(busiest: u64, free_ms: u64, budget: u64) -> u64 {
+    let most = HEADROOM.1.min(budget / 8);
+    (busiest.saturating_mul(2) / 1000).saturating_mul(free_ms).clamp(HEADROOM.0.min(most), most)
+}
+
+/// The bytes to drop this flip, with `room` free and `dying` dropped but not free yet.
+pub fn due(room: u64, dying: u64, headroom: u64) -> u64 {
+    let missing = headroom.saturating_sub(room.saturating_add(dying));
+    missing.min(if room < headroom / 2 { A_FLIP.1 } else { A_FLIP.0 })
+}
+
+/// The room for new images: what the budget leaves, and of the memory freed images left behind what
+/// `holds` an image of the size made lately. Half of that memory counts however cut up it is: past
+/// that more dropped textures would add holes and no room.
+pub fn room(left: u64, idle: u64, holds: u64) -> u64 {
+    left + holds.min(idle).max(idle / 2)
+}
+
+/// How long a dropped image's memory takes to come free, by the time between flips: about three
+/// flips (the batches in flight), 250 ms to 1 s.
+pub fn free_ms(flip_ms: u64) -> u64 {
+    (3 * flip_ms).clamp(250, 1000)
+}
+
+/// Bytes of images made in video memory, by second.
+pub struct Rate {
+    secs: [u64; 10],
+    at: u64,
+    seen: u64,
+}
+
+static MADE: AtomicU64 = AtomicU64::new(0);
+/// The size half of the bytes made lately came in or more, about: their mean by bytes, averaged.
+static SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// An image of `bytes` was made in video memory. (Under the image cache's lock.)
+pub fn made(bytes: u64) {
+    MADE.fetch_add(bytes, Relaxed);
+    SIZE.store(mean_by_bytes(SIZE.load(Relaxed), bytes), Relaxed);
+}
+
+/// `mean` after `bytes` more: moved towards it by its share of 256 MiB.
+fn mean_by_bytes(mean: u64, bytes: u64) -> u64 {
+    let w = bytes.min(256 * MIB);
+    ((mean as u128 * (256 * MIB - w) as u128 + bytes as u128 * w as u128) / (256 * MIB) as u128) as u64
+}
+
+/// The size of the images made lately, by bytes (`made`).
+pub fn size() -> u64 {
+    SIZE.load(Relaxed)
+}
+
+impl Rate {
+    pub const fn new() -> Self {
+        Rate { secs: [0; 10], at: 0, seen: 0 }
+    }
+
+    /// The busiest of the last ten seconds, at `ms`.
+    pub fn busiest(&mut self, ms: u64) -> u64 {
+        self.note(ms, MADE.load(Relaxed))
+    }
+
+    fn note(&mut self, ms: u64, made: u64) -> u64 {
+        let sec = ms / 1000;
+        if sec > self.at {
+            for s in self.at + 1..=sec.min(self.at + 10) {
+                self.secs[(s % 10) as usize] = 0;
+            }
+            // (More than ten seconds later all of them are empty, whichever were cleared.)
+            self.at = sec;
+        }
+        self.secs[(self.at % 10) as usize] += made.saturating_sub(self.seen);
+        self.seen = made;
+        self.secs.iter().copied().max().unwrap_or(0)
+    }
+}
+
+/// For the log: [dropped by class ..4], their bytes, dropped in vain (`AGAIN_MS`), flips that found
+/// nothing to drop, the longest hold of the cache's lock (us, since the last line).
+pub static DROPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub static BYTES: AtomicU64 = AtomicU64::new(0);
+pub static AGAIN: AtomicU64 = AtomicU64::new(0);
+pub static EMPTY: AtomicU64 = AtomicU64::new(0);
+pub static HELD_US: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headroom_follows_the_rate_within_bounds() {
+        assert_eq!(headroom(0, 250, 16 << 30), 256 * MIB);
+        assert_eq!(headroom(1000 * MIB, 250, 16 << 30) / MIB, 499, "twice a quarter of a second's");
+        assert_eq!(headroom(8 << 30, 1000, 16 << 30), 1024 * MIB);
+        assert_eq!(headroom(8 << 30, 1000, 4 << 30), 512 * MIB, "an eighth of a small card");
+        assert_eq!(headroom(0, 250, 1 << 30), 128 * MIB);
+        assert_eq!(headroom(0, 250, 0), 0);
+    }
+
+    #[test]
+    fn a_flip_drops_what_is_missing_and_no_more() {
+        let h = 512 * MIB;
+        assert_eq!(due(h, 0, h), 0);
+        assert_eq!(due(h - 10 * MIB, 0, h), 10 * MIB);
+        assert_eq!(due(300 * MIB, 0, h), 64 * MIB);
+        assert_eq!(due(0, 0, h), 256 * MIB, "under half of it: more at once");
+        assert_eq!(due(0, 500 * MIB, h), 12 * MIB, "what is on its way out counts");
+        assert_eq!(due(0, 2 * h, h), 0);
+    }
+
+    #[test]
+    fn holes_count_as_room_where_images_fit() {
+        assert_eq!(room(100, 0, 0), 100);
+        assert_eq!(room(100, 1000, 900), 1000);
+        assert_eq!(room(100, 1000, 10), 600, "cut up: half");
+    }
+
+    #[test]
+    fn the_size_is_that_of_most_bytes() {
+        let mut m = 0;
+        for _ in 0..200 {
+            m = mean_by_bytes(m, 5 * MIB);
+            for _ in 0..20 {
+                m = mean_by_bytes(m, 4096);
+            }
+        }
+        assert!(m > 4 * MIB && m <= 5 * MIB, "{m}");
+    }
+
+    #[test]
+    fn the_busiest_second_is_kept_for_ten() {
+        let mut r = Rate::new();
+        assert_eq!(r.note(5_000, 100), 100);
+        assert_eq!(r.note(5_900, 150), 150);
+        assert_eq!(r.note(6_000, 160), 150);
+        assert_eq!(r.note(14_999, 160), 150);
+        assert_eq!(r.note(15_000, 160), 10);
+        assert_eq!(r.note(60_000, 167), 7);
+    }
+
+    #[test]
+    fn what_the_title_let_go_of_goes_first() {
+        let mut v = [(Class::Unused, 1), (Class::Superseded, 9), (Class::Unmapped, 7), (Class::Unused, 0), (Class::Rewritten, 8)];
+        v.sort_unstable();
+        assert_eq!(v.map(|x| x.1), [7, 8, 9, 0, 1]);
+    }
+}

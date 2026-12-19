@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 227] = [
+    static ALL: [Tunable; 228] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -274,6 +274,7 @@ pub mod tune {
         Tunable { name: "seg_reserve", env: "DS_SEG_RESERVE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "count_cap", env: "DS_COUNT_CAP", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "evict_by_time", env: "DS_EVICT_BY_TIME", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "residency", env: "DS_RESIDENCY", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -562,6 +563,16 @@ pub mod tune {
         get(EVICT_BY_TIME) != 0
     }
 
+    const RESIDENCY: usize = 227;
+
+    /// Whether images go a little every flip so that video memory keeps a headroom in bytes, first
+    /// what the title itself let go of (`residency`, `images::stream`); 0: in rounds between
+    /// `vram_high` and `vram_low` percent of the budget. Off until measured.
+    #[inline]
+    pub fn residency() -> bool {
+        get(RESIDENCY) != 0
+    }
+
     #[cfg(test)]
     #[test]
     fn switches_read_their_own_place() {
@@ -581,6 +592,7 @@ pub mod tune {
         assert_eq!(ALL[SEG_RESERVE].name, "seg_reserve");
         assert_eq!(ALL[COUNT_CAP].name, "count_cap");
         assert_eq!(ALL[EVICT_BY_TIME].name, "evict_by_time");
+        assert_eq!(ALL[RESIDENCY].name, "residency");
     }
 
     #[cfg(test)]
@@ -2580,6 +2592,7 @@ pub mod tablelearn;
 pub mod pstats;
 pub mod ranges;
 pub mod homes;
+pub mod residency;
 pub mod resident;
 #[cfg(gpu_vulkan)]
 pub mod slab;

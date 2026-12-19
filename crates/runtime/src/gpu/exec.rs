@@ -1093,6 +1093,11 @@ pub(crate) fn bury_images(v: Vec<super::images::Evicted>) {
     IMAGE_GRAVE_LEN.store(g.len() as u64, Ordering::Release);
 }
 
+/// The video memory of images the cache dropped that is not free yet, bytes.
+pub(crate) fn dying_image_bytes() -> u64 {
+    IMAGE_GRAVE.lock().iter().filter(|d| !<hal::B as hal::Backend>::in_system(&d.img.mem)).map(|d| d.img.bytes).sum()
+}
+
 /// When no batch can name an image the cache let go of: the rule `reap_dead_images` destroys
 /// buried images by (every recording open at `quiet_ticket` closed, and the batches submitted by
 /// then done). The image cache's parked textures turn volatile only past it (`DS_PURGEABLE`).

@@ -605,6 +605,18 @@ pub fn idle_bytes() -> u64 {
     holes + g.spare.len() as u64 * slab_size() + kept_bytes()
 }
 
+/// `idle_bytes` in pieces that hold an image of `size` bytes, and only as many of those as fit: the
+/// room there is for images of that size without new video memory.
+pub fn room_for(size: u64) -> u64 {
+    let size = size.max(1);
+    if !on() || size > slab_size() / 8 {
+        return kept_bytes();
+    }
+    let g = STATE.lock();
+    let holes: u64 = g.slabs.iter().flatten().flat_map(|s| s.free.iter()).map(|&(_, n)| n / size * size).sum();
+    holes + g.spare.len() as u64 * slab_size() + kept_bytes()
+}
+
 /// Status line part.
 pub fn status() -> String {
     let st: Vec<u64> = STATS.iter().map(|c| c.load(Relaxed)).collect();
