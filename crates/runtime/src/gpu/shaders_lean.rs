@@ -1097,11 +1097,50 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
 /// 40) when they differ. `second`: a second lean preparation after a difference (one in the
 /// words alone that this one does not show is the title's data read twice moments apart).
 pub(super) fn compare(a: &Prepared, b: &Prepared, second: bool) -> bool {
-    if !second {
-        STATS[5].fetch_add(1, Ordering::Relaxed);
+    if !second && (STATS[5].fetch_add(1, Ordering::Relaxed) + 1) & 0xF_FFFF == 0 {
+        crate::info!("{}", check_line());
     }
+    let diffs = differences(a, b);
+    if diffs.is_empty() {
+        if second {
+            STATS[7].fetch_add(1, Ordering::Relaxed);
+        }
+        return true;
+    }
+    if STATS[6 + 2 * second as usize].fetch_add(1, Ordering::Relaxed) < 40 {
+        crate::info!("lean check: {:?} {:#x}: the {} lean preparation differs in {}", a.stage, a.addr, if second { "second" } else { "first" }, diffs.join(", "));
+    }
+    false
+}
+
+/// Of the differences left after the second lean read: [gone when both were made again (the
+/// title's writes), there every time (a wrong rule)].
+static SETTLED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `DS_LEAN_CHECK=1`: a difference left after the second lean read, both preparations made again:
+/// `agreed` when they were the same once.
+pub(super) fn settled(b: &Prepared, agreed: bool) {
+    let n = SETTLED[!agreed as usize].fetch_add(1, Ordering::Relaxed);
+    if !agreed && n < 40 {
+        crate::warn!("lean check: {:?} {:#x}: the lean preparation differs EVERY time: a wrong rule", b.stage, b.addr);
+    }
+}
+
+/// `DS_LEAN_CHECK=1`'s counts so far (logged every 2^20 checks).
+fn check_line() -> String {
+    let [made, first, _, second] = [5, 6, 7, 8].map(|k: usize| STATS[k].load(Ordering::Relaxed));
+    let [gone, every] = SETTLED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    format!("lean check: {made} preparations made both ways, {first} differing, {second} still at a second lean read; made again: {gone} the same (the title was writing), {every} differing every time")
+}
+
+/// Whether the two preparations are the same.
+pub(super) fn same(a: &Prepared, b: &Prepared) -> bool {
+    differences(a, b).is_empty()
+}
+
+fn differences(a: &Prepared, b: &Prepared) -> Vec<&'static str> {
     let same_tr = Arc::ptr_eq(&a.found.tr.0, &b.found.tr.0) || a.tr.spec == b.tr.spec;
-    let diffs: Vec<&str> = [
+    [
         (!same_tr, "translation"),
         (a.resources != b.resources, "resources"),
         (a.res_addrs != b.res_addrs, "resource addresses"),
@@ -1116,17 +1155,7 @@ pub(super) fn compare(a: &Prepared, b: &Prepared, second: bool) -> bool {
     .into_iter()
     .filter(|x| x.0)
     .map(|x| x.1)
-    .collect();
-    if diffs.is_empty() {
-        if second {
-            STATS[7].fetch_add(1, Ordering::Relaxed);
-        }
-        return true;
-    }
-    if STATS[6 + 2 * second as usize].fetch_add(1, Ordering::Relaxed) < 40 {
-        crate::info!("lean check: {:?} {:#x}: the {} lean preparation differs in {}", a.stage, a.addr, if second { "second" } else { "first" }, diffs.join(", "));
-    }
-    false
+    .collect()
 }
 
 /// Status line ("" before any lean preparation).
