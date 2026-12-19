@@ -6248,6 +6248,13 @@ fn finish_main(cmd: hal::CmdBuffer, bq: hal::QueryPool, has_pre: bool) {
     }
 }
 
+/// `DS_CPU_WAIT_HOLD=1` (`submit_batch`): a batch waits for earlier batches' CPU effects on the CPU
+/// before it is handed to the driver.
+fn cpu_wait_hold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CPU_WAIT_HOLD").ok().as_deref() == Some("1"))
+}
+
 /// Counts a batch's copy-queue use (`XCOPY`).
 fn note_copy_waits(own: bool, wait: u64) {
     if own {
@@ -6294,7 +6301,11 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
     }
     // CP writes the CPU performs after batch `cpu_wait` (its deferred
     // effects) before this batch's GPU-performed ones (`Exec::order_after_cpu`).
-    if cpu_wait > 0 {
+    // (`DS_CPU_WAIT_HOLD=1`: this thread waits for that value itself, so that the driver is never
+    // handed a wait whose signal is not submitted yet: RADV's timelines are assisted, and the first
+    // such wait moves the queue to its submit thread for good, behind which every later submission
+    // queues. A wait past 2 s goes to the driver as before.)
+    if cpu_wait > 0 && !(cpu_wait_hold() && hal::wait_timeline(tl.cpu_done, cpu_wait, 2_000_000_000).unwrap_or(false)) {
         waits.push((tl.cpu_done, cpu_wait, all));
     }
     if on_c {
