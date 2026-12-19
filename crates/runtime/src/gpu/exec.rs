@@ -23373,12 +23373,24 @@ impl Exec {
             }
         }
         let cmd = self.cmd();
-        let raw: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // The usual CP write is a 32- or 64-bit label. Keep its little-endian
+        // words on the stack (dword aligned for update_buffer).
+        let mut small = [0u32; 2];
+        let large: Vec<u8>;
+        let raw: &[u8] = if data.len() <= small.len() {
+            for (d, &w) in small.iter_mut().zip(data) {
+                *d = w.to_le();
+            }
+            unsafe { std::slice::from_raw_parts(small.as_ptr() as *const u8, 4 * data.len()) }
+        } else {
+            large = data.iter().flat_map(|w| w.to_le_bytes()).collect();
+            &large
+        };
         let store = |cmd: hal::CmdBuffer, to: hal::Buffer, at: u64| match from {
             Some((b, off)) => hal::Cmd::raw(cmd).copy_buffer(b, to, &[hal::BufferCopy { src_offset: off, dst_offset: at, size: bytes }]),
             None => match what {
                 CpData::Fill(v) => hal::Cmd::raw(cmd).fill_buffer(to, at, bytes, v),
-                _ => hal::Cmd::raw(cmd).update_buffer(to, at, &raw),
+                _ => hal::Cmd::raw(cmd).update_buffer(to, at, raw),
             },
         };
         self.effect_writes.insert(a, bytes);
