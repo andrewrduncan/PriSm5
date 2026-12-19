@@ -71,6 +71,48 @@ page table 90 to 280, a formatted load 100.
 | `DS_FIXED_ADDRS=1` | the three addresses are the same in every session and constants in the programs |
 | `DS_BUF_RUNS=3` | loads through one run-time V# at constant offsets from the same registers look their pages up once (bit 1 vector loads, bit 2 scalar ones) |
 
+They are also one live switch, `tune tr_set` (`DS_TR_SET`), so one game load compares them: 1
+turns every one off, 255 the seven on that the rig measured together (the card busy 50.6 ms a flip
+against 59.9, 2026-12-19), 0 leaves them to the environment. The bits after the first: 2 native
+waves, 4 native masks, 8 undefined registers, 16 scalar reads, 32 no SGPRs in the watchdog's
+record, 64 the float conversions (without it the default parts, whatever `DS_TR_NATIVE_FLOAT` was
+at the start), 128 the fixed addresses, 256 and 512 the two bits of `DS_BUF_RUNS`. The fixed
+addresses need `DS_FIXED_ADDRS=1` at the start; without them their bit and scalar reads' are taken
+out of the set, and the log says which set is in force. A program is translated and compiled the
+first time it is used under a set, and a stored spec keeps its set, so the next session prepares
+it. With any of the eight variables in the environment the translation and pipeline stores are
+off; with the tune alone they stay on.
+
+`DS_BUF_RUNS` stays an experiment: a run whose offsets wrap around 4 GiB (an unbounded V# indexed
+just under it) reads the loads past the wrap as out of range, where each load by itself reads from
+the V#'s start.
+
+The float conversions left to the card (bit 64, `DS_TR_NATIVE_FLOAT`'s 512) had no
+`NoContraction` until 2026-12-19: Mesa then takes `float(int(x))` for a truncation
+(`~i2f(f2i(a))`), and a NaN stays a NaN where the two instructions give 0. They carry it now, and
+a set with the bit hashes anew. That day the rig saw square blocks in the picture with masks and
+float on together, and none with waves alone; whether this was their cause was not yet settled.
+
+`DS_NATIVE_MASKS` broke GTA VI's picture on the rig (2026-12-19: square blocks on the boat's deck
+and on faces, with masks alone; waves alone and float alone were clean). Its long lane guards move
+scalar instructions up past the vector instructions before them when those read nothing the scalar
+writes, and that test knew SGPRs only: the condition code and VCC's zero flag are not SGPRs. 75 of
+the title's 1,021 learned compute programs read the condition code in a vector instruction
+(`s_bitcmp1_b32 s6, 10` ... `v_and_or_b32 v0, scc, v1, v0` ... `s_cmp_lg_u32 0, 0`: a draw's
+flag bit merged into each pixel's word), and the later compare ran first: a whole wave took the
+wrong flag. A scalar instruction now stays behind such a read. `DS_NATIVE_MASKS_PARTS` (1 ballot
+masks, 2 bits read by inverse ballots, 4 the long guards) splits the switch for diagnosis.
+
+`DS_TR_PICK=<lo>-<hi>,...` (hex program addresses) finds the one program a switch breaks: of a
+given set only the programs in the ranges keep native waves, native masks and the float
+conversions (`DS_TR_PICK_BITS`: other bits), and translations are keyed by address meanwhile.
+
+Two more bits are candidates not yet measured on the card. 1024: a store's write marks remember
+the map word and the page the invocation marked last, so a run of stores into one record or one
+list loads the map once per 128 bytes and the page's bit once a page, where each store loaded both
+and waited for each. 2048: the words about a resource (bounds, address, mark word) are loaded
+once, at the program's start, in programs short enough to read their header once.
+
 `DS_SCALAR_READS` moves values into scalar registers, and more of them spill. It belongs together
 with `DS_FIXED_ADDRS`, which keeps the addresses out of registers. Of 100 compute programs of 800
 to 2,309 guest instructions (under the 3,000 where the header is read fresh), 50 spill scalar

@@ -95,12 +95,23 @@ pub fn got(slot: Slot, at: Opaque) {
     }
 }
 
+/// [`init`] for the compile bench, whose programs are compiled and never run: with
+/// `DS_FIXED_ADDRS=bench` they hold made-up addresses, so that the driver's code can be read
+/// without a device that offers the real ones. No other entry takes that value.
+pub fn init_bench() {
+    if std::env::var("DS_FIXED_ADDRS").is_ok_and(|v| v == "bench") {
+        crate::warn!("gpu: DS_FIXED_ADDRS=bench: programs hold made-up addresses; they must not run");
+        rdna::translate::set_fixed_addresses(rdna::translate::FixedAddresses { zero: 0xffff_8010_0020_0000, table: 0xffff_8011_4000_0000, mirror: 0xffff_8020_0000_0000 });
+        return;
+    }
+    init()
+}
+
 /// Makes the buffers and tells the translator their addresses: after the device and the mirror are
 /// made, before the first translation.
 pub fn init() {
     if std::env::var("DS_FIXED_ADDRS").is_ok_and(|v| v == "bench") {
-        crate::warn!("gpu: DS_FIXED_ADDRS=bench: programs hold made-up addresses; they must not run");
-        rdna::translate::set_fixed_addresses(rdna::translate::FixedAddresses { zero: 0xffff_8010_0020_0000, table: 0xffff_8011_4000_0000, mirror: 0xffff_8020_0000_0000 });
+        crate::warn!("gpu: DS_FIXED_ADDRS=bench is the compile bench's alone (made-up addresses): ignored here, programs load their addresses");
         return;
     }
     if !wanted() {

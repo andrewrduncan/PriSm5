@@ -614,10 +614,14 @@ pub mod tune {
 
     /// The translation switches as one live set (`rdna::translate::tr_set`'s bits, in every spec
     /// made from then on: `Spec::tr_set`), so that one session compares translations of its
-    /// programs. 0: as the environment's switches say. 1: every one of them off. 1023: all on
+    /// programs. 0: as the environment's switches say. 1: every one of them off. 255: the seven
+    /// measured together. 1023: those and the experiment `DS_BUF_RUNS=3`
     /// (2 native waves, 4 native masks, 8 registers start undefined, 16 scalar reads, 32 no
     /// SGPRs in the watchdog's record, 64 every native float part, 128 the fixed addresses,
-    /// 256 and 512 `DS_BUF_RUNS`). The fixed addresses need `DS_FIXED_ADDRS=1` at the start;
+    /// 256 and 512 `DS_BUF_RUNS`; and past those eight, 1024: a store's write marks remember
+    /// the map word and page of the store before, `rdna::translate::mark_runs`; 2048: the words
+    /// about a program's resources are loaded once, at its start, `rdna::translate::info_once`). The fixed
+    /// addresses need `DS_FIXED_ADDRS=1` at the start;
     /// the bit then says whether programs use them. A program is translated and compiled anew
     /// the first time it is used under a set, and found again after.
     #[inline]

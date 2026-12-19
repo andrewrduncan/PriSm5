@@ -2005,6 +2005,8 @@ enum Native {
     /// f32 to 32-bit integers: the instruction saturates and gives 0 for a NaN, as the console's
     /// (its driver passes SPIR-V's conversions through; what those leave undefined past the range
     /// is then the instruction's). Seven instructions otherwise. Not among [`NATIVE_PARTS`] yet.
+    /// Each needs its `NoContraction`: without it Mesa makes a truncation of `float(int(x))`,
+    /// which keeps a NaN (until 2026-12-19 they had none).
     Convert = 512,
 }
 
@@ -2029,12 +2031,35 @@ pub fn set_native_float(on: bool) {
     NATIVE_FLOAT.store(if on { parts } else { 0 }, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's own native parts, on its thread.
+    pub(super) static NATIVE_FLOAT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the conversions of floats to integers are left to the device ([`Native::Convert`]).
+pub(super) fn native_convert() -> bool {
+    native(Native::Convert)
+}
+
 /// The native parts ([`Native`]'s bits); translations with others differ.
 pub fn native_float() -> u32 {
+    #[cfg(test)]
+    if let Some(v) = NATIVE_FLOAT_HERE.with(|c| c.get()) {
+        return v;
+    }
     let parts = NATIVE_FLOAT.load(std::sync::atomic::Ordering::Relaxed);
-    // (A given set, `Spec::tr_set`: every part, where the device's instructions are on at all.)
+    // (A given set, `Spec::tr_set`, where the device's instructions are on at all: the default
+    // parts, and with its bit the conversions too, whatever `DS_TR_NATIVE_FLOAT` asked for at the
+    // start: both sides of a comparison are what their sets say.)
     let set = crate::translate::tr_set_now();
-    if parts != 0 && set & crate::translate::tr_set::GIVEN != 0 && set & crate::translate::tr_set::NATIVE_FLOAT != 0 { 1023 } else { parts }
+    if parts == 0 || set & crate::translate::tr_set::GIVEN == 0 {
+        parts
+    } else if set & crate::translate::tr_set::NATIVE_FLOAT != 0 {
+        NATIVE_PARTS | Native::Convert as u32
+    } else {
+        NATIVE_PARTS
+    }
 }
 
 fn native(part: Native) -> bool {

@@ -434,7 +434,7 @@ pub struct Spec {
     pub lockstep_off: bool,
     /// The translation switches this spec is translated with ([`tr_set`]'s bits), where the
     /// session gives them itself (the runtime's `tune tr_set`, which changes while a title runs);
-    /// 0: as the environment says. Not kept with a stored spec.
+    /// 0: as the environment says. Kept with a stored spec (words written before it read as 0).
     pub tr_set: u32,
     /// Compute, wave-mask mode: subgroup waves (see the module
     /// documentation): each subgroup a wave of its own, no workgroup
@@ -865,8 +865,16 @@ pub mod tr_set {
     pub const FIXED_ADDRS: u32 = 128;
     /// `DS_BUF_RUNS`'s two bits, from this one up.
     pub const BUF_RUNS: u32 = 256;
-    /// Every switch on.
+    /// The seven the rig measured together (2026-12-19: the card busy 50.6 ms a flip against
+    /// 59.9), given.
+    pub const SEVEN: u32 = 254;
+    /// The eight above on. `BUF_RUNS` is an experiment still: a run whose offsets wrap around
+    /// 4 GiB reads its later loads as out of range (`mem::runs`).
     pub const ALL: u32 = 1023;
+    /// [`super::mark_runs`].
+    pub const MARK_RUNS: u32 = 1024;
+    /// [`super::info_once`].
+    pub const INFO_ONCE: u32 = 2048;
 }
 
 thread_local! {
@@ -888,9 +896,61 @@ pub fn with_tr_set<R>(set: u32, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// `DS_TR_PICK=<lo>-<hi>,...` (hex program addresses, both ends in; diagnosis): of a given set
+/// ([`Spec::tr_set`]) only the programs at these addresses keep the bits `DS_TR_PICK_BITS` names
+/// (default 70: native waves, native masks, the float conversions); every other program is
+/// translated without them. For finding the one program a switch breaks, by halves, in whole
+/// runs. None: no such filter.
+fn tr_pick() -> Option<&'static (Vec<(u64, u64)>, u32)> {
+    static PICK: std::sync::OnceLock<Option<(Vec<(u64, u64)>, u32)>> = std::sync::OnceLock::new();
+    PICK.get_or_init(|| {
+        let v = std::env::var("DS_TR_PICK").ok()?;
+        let hex = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+        let ranges = v.split([',', ';']).filter(|r| !r.trim().is_empty()).map(|r| match r.split_once('-') {
+            Some((lo, hi)) => Some((hex(lo)?, hex(hi)?)),
+            None => hex(r).map(|a| (a, a)),
+        });
+        let ranges: Vec<(u64, u64)> = ranges.collect::<Option<_>>()?;
+        let bits = std::env::var("DS_TR_PICK_BITS").ok().and_then(|b| b.trim().parse().ok()).unwrap_or(tr_set::NATIVE_WAVES | tr_set::NATIVE_MASKS | tr_set::NATIVE_FLOAT);
+        Some((ranges, bits & !tr_set::GIVEN))
+    })
+    .as_ref()
+}
+
+/// [`tr_pick`] applied: `set` for the program at `addr`.
+fn tr_picked(set: u32, addr: u64, pick: Option<&(Vec<(u64, u64)>, u32)>) -> u32 {
+    match pick {
+        Some((ranges, bits)) if set & tr_set::GIVEN != 0 && !ranges.iter().any(|&(lo, hi)| lo <= addr && addr <= hi) => set & !bits,
+        _ => set,
+    }
+}
+
+impl Spec {
+    /// The translation switches this spec is translated and hashed with: its set, less what
+    /// `DS_TR_PICK` keeps for other programs.
+    pub fn set_in_force(&self) -> u32 {
+        tr_picked(self.tr_set, self.code_base, tr_pick())
+    }
+}
+
 /// The set in force on this thread (0: none given, the environment's switches).
 pub(crate) fn tr_set_now() -> u32 {
     TR_SET.with(|c| c.get())
+}
+
+/// Translation variable ([`tr_set::MARK_RUNS`] of a given set; off otherwise): a store's write
+/// marks use what the invocation knows from its earlier stores (`mem::marks::mark_runs`): no load
+/// of a map word it marked last, none of a page's touched bit it saw last. Part of every spec's
+/// hash.
+pub fn mark_runs() -> bool {
+    tr_set_says(tr_set::MARK_RUNS) == Some(true)
+}
+
+/// Translation variable ([`tr_set::INFO_ONCE`] of a given set; off otherwise): the words about
+/// its resources (bounds, addresses, mark words) that a program reads from its data are loaded
+/// once, at its start (`T::info_word`). Part of every spec's hash.
+pub fn info_once() -> bool {
+    tr_set_says(tr_set::INFO_ONCE) == Some(true)
 }
 
 /// What the set in force says of one of its switches, if a set is given.
@@ -931,6 +991,21 @@ pub fn undef_regs() -> bool {
     *ON.get_or_init(|| std::env::var("DS_UNDEF_REGS").ok().as_deref() == Some("1"))
 }
 
+/// The parts of [`native_masks`] (`DS_NATIVE_MASKS_PARTS`, diagnosis; all by default): 1 every
+/// compare's mask is the subgroup's ballot, 2 a lane's bit is read by an inverse ballot (only
+/// with 1: it needs whole masks), 4 the long lane guards ([`long_run`]). Other parts than all are
+/// part of a spec's hash.
+fn native_masks_parts() -> u32 {
+    static PARTS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let p = *PARTS.get_or_init(|| std::env::var("DS_NATIVE_MASKS_PARTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(7) & 7);
+    if p & 1 == 0 { p & !2 } else { p }
+}
+
+/// Whether part `bit` of [`native_masks`] is on ([`native_masks_parts`]).
+fn native_masks_part(bit: u32) -> bool {
+    native_masks() && native_masks_parts() & bit != 0
+}
+
 /// Translation variable (`DS_NATIVE_MASKS=1`; off by default): where a wave is one subgroup and
 /// keeps whole lane masks ([`T::sg_waves`]), every compare's mask is the subgroup's ballot, and a
 /// lane's bit of a mask is read by an inverse ballot: both are what the card does with masks by
@@ -956,7 +1031,7 @@ thread_local! {
 
 impl std::hash::Hash for Spec {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        with_tr_set(self.tr_set, || self.hash_as_set(state))
+        with_tr_set(self.set_in_force(), || self.hash_as_set(state))
     }
 }
 
@@ -968,7 +1043,13 @@ impl Spec {
         // (The float parts are not in the hash otherwise: they are the session's, and in the
         // stored translation's name.)
         if self.tr_set & tr_set::GIVEN != 0 && self.tr_set & tr_set::NATIVE_FLOAT != 0 {
-            0x5452_4e46_u32.hash(state);
+            0x5452_4e47_u32.hash(state);
+        }
+        if mark_runs() {
+            0x4d4b_5255_u32.hash(state);
+        }
+        if info_once() {
+            0x494e_464f_u32.hash(state);
         }
         if native_waves() {
             0x0a71_4e3a_u32.hash(state);
@@ -981,6 +1062,9 @@ impl Spec {
         }
         if native_masks() {
             0x0a71_3a5c_u32.hash(state);
+            if native_masks_parts() != 7 {
+                (0x0a71_3a00_u32 | native_masks_parts()).hash(state);
+            }
         }
         if fma_contract() {
             0xf3a0_c0de_u32.hash(state);
@@ -1423,6 +1507,12 @@ pub fn set_fixed_addresses(a: FixedAddresses) {
     let _ = FIXED_ADDRESSES.set(a);
 }
 
+/// Whether the session has fixed addresses at all ([`set_fixed_addresses`]), whatever a spec's set
+/// says of them.
+pub fn has_fixed_addresses() -> bool {
+    FIXED_ADDRESSES.get().is_some()
+}
+
 pub fn fixed_addresses() -> Option<FixedAddresses> {
     if tr_set_says(tr_set::FIXED_ADDRS) == Some(false) {
         return None;
@@ -1436,8 +1526,10 @@ pub fn fixed_addresses() -> Option<FixedAddresses> {
 /// in vector registers, and with them all that is computed from them: the address of the next
 /// lookup, its checks, the V# it gives.
 fn scalar_reads() -> bool {
+    // (A given set: only with the fixed addresses. Alone it moves the addresses into scalar
+    // registers and more of them spill, 2,921 in one program.)
     if let Some(v) = tr_set_says(tr_set::SCALAR_READS) {
-        return v;
+        return v && fixed_addresses().is_some();
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_SCALAR_READS").is_ok_and(|v| v == "1"))
@@ -1778,6 +1870,10 @@ pub fn thread_limit_offset(plan: &Plan) -> u32 {
 /// programs of 5600 instructions with which Marvel's Wolverine shades what its rays hit.
 const FRESH_HEADER_INSTS: usize = 3000;
 
+/// The words about its resources a program loads at its start with [`info_once`]: each is a
+/// scalar register held to its last use, and a program has about a hundred of them.
+const INFO_ONCE_WORDS: usize = 24;
+
 /// [`FRESH_HEADER_INSTS`], or `DS_FRESH_HEADER_INSTS` (an experiment; another number is part of
 /// every program's key). The reads anew are dear where a program looks much up: GTA VI's shading
 /// programs of 16,000 instructions make 2,400 of them, each a vector load, and as many checks; its
@@ -1975,6 +2071,15 @@ pub(crate) struct T<'a> {
     /// The written-bit map binding (`Spec::write_marks`, programs with
     /// written buffers).
     pub marks: Option<Word>,
+    /// With [`mark_runs`]: the invocation's variables for the map word it marked last, the bits
+    /// it knows set there and the page it last saw touched (`mem::marks`).
+    pub mark_last: Option<[Word; 3]>,
+    /// With [`info_once`]: the words about resources loaded at the program's start, by their
+    /// index in the SGPR data (`T::info_word`).
+    pub info_words: HashMap<u32, Word>,
+    /// Where they are loaded: the function, its block and the instruction in it before which
+    /// the next goes, after the prologue has the data's offset.
+    pub info_at: Option<(usize, usize, usize)>,
     /// Hardware lane index within the wave (compute: from the local index).
     pub lane_id: Option<Word>,
     /// LocalInvocationIndex (compute).
@@ -2355,7 +2460,7 @@ impl<'a> T<'a> {
     /// the bit of the lane's index.
     pub fn mask_bit(&mut self, lo: Word, hi: Word) -> R<Word> {
         let u = self.t.u32;
-        if self.sg_waves && self.own_bit.is_some() && native_masks() {
+        if self.sg_waves && self.own_bit.is_some() && native_masks_part(2) {
             // (Whole masks in every invocation, as an inverse ballot requires: `lane_mask`.)
             self.b.capability(Capability::GroupNonUniformBallot);
             let sg = self.u(spirv::Scope::Subgroup as u32);
@@ -2389,7 +2494,7 @@ impl<'a> T<'a> {
         let act = self.active()?;
         let c = e(self.b.logical_and(self.t.bool_, None, c, act))?;
         match self.own_bit {
-            Some(_) if self.complete.contains(&pc) || self.sg_waves && native_masks() => {
+            Some(_) if self.complete.contains(&pc) || self.sg_waves && native_masks_part(1) => {
                 if self.sg_waves {
                     self.subgroup_ballot(c)
                 } else {
@@ -2686,14 +2791,67 @@ impl<'a> T<'a> {
     /// Dword `k` of resource `r`'s info block (0 bias, 1 stride, 2 num_records).
     pub fn res_info(&mut self, r: usize, k: u32) -> R<Word> {
         let idx = self.res_info + RES_INFO_DWORDS * r as u32 + k;
-        self.sgpr_data(idx)
+        self.info_word(idx)
+    }
+
+    /// Dword `idx` of the SGPR data, a word about a resource. With [`info_once`] it is loaded at
+    /// the program's start, once (at `info_at`, where the prologue has the data's offset), in
+    /// programs short enough to read their header once too, and for [`INFO_ONCE_WORDS`] words at
+    /// most: an access then finds its resource's words in registers. Loaded where the access is,
+    /// each load is waited for before the access can go on, and the driver joins only the loads
+    /// of one block and of the blocks it leads to: a store in a loop loaded four words an
+    /// iteration.
+    fn info_word(&mut self, idx: u32) -> R<Word> {
+        let Some((f, block, at)) = self.info_at.filter(|_| info_once() && !self.fresh_header && !self.volatile_data) else {
+            return self.sgpr_data(idx);
+        };
+        if self.b.selected_function() != Some(f) {
+            return self.sgpr_data(idx);
+        }
+        if let Some(&v) = self.info_words.get(&idx) {
+            return Ok(v);
+        }
+        if self.info_words.len() >= INFO_ONCE_WORDS {
+            return self.sgpr_data(idx);
+        }
+        // (As `sgpr_data` reads it.)
+        let (u, data, z, k) = (self.t.u32, self.sgpr_data, self.u(0), self.u(idx));
+        let (two, three, q0, r0) = (self.u(2), self.u(3), self.u(idx / 4), self.u(idx % 4));
+        let based = self.spec.sgpr_pc.is_some() || self.spec.batched;
+        let base = if based { Some(self.sgpr_base.ok_or("SGPR data read before its offset was loaded")?) } else { None };
+        let mut new = Vec::new();
+        let mut ins = |b: &mut Builder, op: spirv::Op, ty: Word, ops: &[Word]| {
+            let id = b.id();
+            new.push(rspirv::dr::Instruction::new(op, Some(ty), Some(id), ops.iter().map(|&x| Operand::IdRef(x)).collect()));
+            id
+        };
+        let i = match base {
+            Some(base) => ins(&mut self.b, spirv::Op::IAdd, u, &[base, k]),
+            None => k,
+        };
+        let ptr = match (self.sgpr_ub, base) {
+            (Some(pt), None) => ins(&mut self.b, spirv::Op::AccessChain, pt, &[data, z, q0, r0]),
+            (Some(pt), Some(_)) => {
+                let q = ins(&mut self.b, spirv::Op::ShiftRightLogical, u, &[i, two]);
+                let r = ins(&mut self.b, spirv::Op::BitwiseAnd, u, &[i, three]);
+                ins(&mut self.b, spirv::Op::AccessChain, pt, &[data, z, q, r])
+            }
+            (None, _) => ins(&mut self.b, spirv::Op::AccessChain, self.t.sb_u32, &[data, z, i]),
+        };
+        let v = ins(&mut self.b, spirv::Op::Load, u, &[ptr]);
+        let n = new.len();
+        let list = &mut self.b.module_mut().functions[f].blocks.get_mut(block).ok_or("the prologue's block is gone")?.instructions;
+        list.splice(at..at, new);
+        self.info_at = Some((f, block, at + n));
+        self.info_words.insert(idx, v);
+        Ok(v)
     }
 
     /// Dword `k` of resource `r`'s address entry (`Spec::addresses`: 0, 1
     /// the address of its bound range, 2 the range's size in bytes).
     pub fn addr_info(&mut self, r: usize, k: u32) -> R<Word> {
         let idx = self.addr_info_at + ADDR_HEADER_DWORDS + ADDR_INFO_DWORDS * r as u32 + k;
-        self.sgpr_data(idx)
+        self.info_word(idx)
     }
 
     /// Dword `k` of the address block's header (0, 1: the zero page).
@@ -4443,7 +4601,7 @@ impl Spec {
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
-    with_tr_set(spec.tr_set, || translate_as_set(code, plan, spec))
+    with_tr_set(spec.set_in_force(), || translate_as_set(code, plan, spec))
 }
 
 fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
@@ -4801,6 +4959,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         scratch: None,
         gds: None,
         marks: None,
+        mark_last: None,
+        info_words: HashMap::default(),
+        info_at: None,
         lane_id: None,
         local_index: None,
         xchg: None,
@@ -5201,6 +5362,13 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     }
     tr.scc = tr.b.variable(tr.t.fn_bool, None, StorageClass::Function, None);
     tr.pc_var = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
+    if tr.spec.write_marks && tr.spec.marks_lean && !tr.spec.marks_part && !tr.spec.marks_untouched && mark_runs() {
+        // (No map word and no page: the first store looks.)
+        let none = tr.u(u32::MAX);
+        let z = tr.u(0);
+        let v = [none, z, none].map(|init| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(init)));
+        tr.mark_last = Some(v);
+    }
     if tr.watchdog.is_some() {
         let z = tr.u(0);
         tr.loop_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
@@ -5369,6 +5537,12 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         let p = e(tr.b.access_chain(pu, None, var, [z]))?;
         tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, p, None, []))?);
     }
+    // (`T::info_word`: from here the data's offset is known, and everything after is led to
+    // from here.)
+    if let (Some(f), Some(block)) = (tr.b.selected_function(), tr.b.selected_block()) {
+        let at = tr.b.module_ref().functions[f].blocks[block].instructions.len();
+        tr.info_at = Some((f, block, at));
+    }
     // Initial state: all registers defined (zero), this lane active.
     let f = tr.bool_c(false);
     tr.set_scc(f)?;
@@ -5527,20 +5701,25 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // The multiply-adds, minima, maxima and medians likewise: without the decoration a driver may
     // rewrite them by rules that hold only for ordinary numbers (RADV splits GLSL's Fma into a
     // multiply and an add, and folds medians whose operands may be NaN).
-    // (`fma_contract`: none, the translation variable.)
-    let ids: Vec<Word> = if fma_contract() {
-        Vec::new()
-    } else {
-        tr.b
-            .module_ref()
-            .functions
-            .iter()
-            .flat_map(|f| f.blocks.iter())
-            .flat_map(|b| b.instructions.iter())
-            .filter(|i| matches!(i.class.opcode, spirv::Op::FAdd | spirv::Op::FSub | spirv::Op::FMul | spirv::Op::FmaKHR | spirv::Op::ExtInst))
-            .filter_map(|i| i.result_id)
-            .collect()
-    };
+    // (`fma_contract`: none of those, the translation variable.)
+    // The conversions to integers left to the device (`alu::native_convert`) too: a driver may
+    // take `float(int(x))` for a truncation (Mesa's `~i2f(f2i(a))` rule), and then a NaN stays
+    // one where the instructions give 0, and a number past the range is not held at its end.
+    let (arith, convert) = (!fma_contract(), alu::native_convert());
+    let ids: Vec<Word> = tr
+        .b
+        .module_ref()
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instructions.iter())
+        .filter(|i| match i.class.opcode {
+            spirv::Op::FAdd | spirv::Op::FSub | spirv::Op::FMul | spirv::Op::FmaKHR | spirv::Op::ExtInst => arith,
+            spirv::Op::ConvertFToS | spirv::Op::ConvertFToU => convert,
+            _ => false,
+        })
+        .filter_map(|i| i.result_id)
+        .collect();
     for id in ids {
         tr.b.decorate(id, Decoration::NoContraction, []);
     }
@@ -5742,7 +5921,7 @@ fn plain_lds(name: &str) -> bool {
 /// not all run ([`divergent_lane_ops`]) by kind (`readlane`, `readfirstlane`, `dpp`,
 /// `permlane`, `swizzle`).
 pub fn lockstep_census(spec: &Spec, code: &[Inst]) -> String {
-    with_tr_set(spec.tr_set, || lockstep_census_as_set(spec, code))
+    with_tr_set(spec.set_in_force(), || lockstep_census_as_set(spec, code))
 }
 
 fn lockstep_census_as_set(spec: &Spec, code: &[Inst]) -> String {
@@ -6490,8 +6669,8 @@ fn guard_local(ins: &Inst) -> bool {
 /// lane runs them, so they cannot be in the guard); the index after both. Scalar code is spread
 /// between the vector code it has nothing to do with, and cut the guards into pieces of a few
 /// instructions, each vector write outside one a select. A scalar instruction moves up past
-/// vector instructions, which write no SGPR here, when none of them reads what it writes; a load
-/// not past a store.
+/// vector instructions, which write no SGPR here, when none of them reads what it writes (an
+/// SGPR, the condition code, or VCC's zero flag); a load not past a store.
 fn long_run(code: &[Inst], k: usize, end: u32, run: &mut Vec<usize>, early: &mut Vec<usize>) -> usize {
     let mut j = k;
     let mut after = k;
@@ -6513,7 +6692,12 @@ fn long_run(code: &[Inst], k: usize, end: u32, run: &mut Vec<usize>, early: &mut
                 _ => !["setreg", "getreg", "call", "pc_b64", "waitcnt", "movrel", "saveexec", "wrexec", "quadmask", "wqm", "rfe"].iter().any(|p| n.contains(p)) && !n.is_empty(),
             };
             let d = (0..128).filter(|&r| may_write_sgpr(i, r));
-            if !pure || d.into_iter().any(|r| r >= crate::OP_EXEC_LO || run.iter().any(|&m| crate::wavered::reads_sgpr(&code[m], r))) {
+            // (What is not an SGPR: the condition code, which a vector instruction reads as an
+            // operand, and VCC's zero flag, which a write of VCC changes.)
+            let reads = |op: u16| run.iter().any(|&m| crate::wavered::reads_special(&code[m], op));
+            let scc = crate::uniform::writes_scc(i) && reads(crate::OP_SCC);
+            let vccz = (may_write_sgpr(i, crate::OP_VCC_LO) || may_write_sgpr(i, crate::OP_VCC_LO + 1)) && reads(crate::OP_VCCZ);
+            if !pure || scc || vccz || d.into_iter().any(|r| r >= crate::OP_EXEC_LO || run.iter().any(|&m| crate::wavered::reads_sgpr(&code[m], r))) {
                 break;
             }
             held.push(j);
@@ -6790,7 +6974,7 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
         }
         let first = *first.get_or_insert(k);
         tr.cur_pc = ins.pc;
-        let long = tr.sg_waves && native_masks();
+        let long = tr.sg_waves && native_masks_part(4);
         if tr.spec.lane_guards && (lane_local(ins) || long && guard_local(ins)) {
             let mut j = k;
             let (mut run, mut early) = (Vec::new(), Vec::new());
@@ -7864,8 +8048,7 @@ impl Spec {
             per_lane,
             lane_votes,
             lockstep_off,
-            // (The session's, live: a stored spec is of the environment's switches.)
-            tr_set: _,
+            tr_set,
             sg_waves,
             sg_appends,
             known_active,
@@ -8016,6 +8199,9 @@ impl Spec {
         if *ngg_mesh {
             w.push("n".into());
         }
+        if *tr_set != 0 {
+            w.push(format!("t{tr_set}"));
+        }
         w.join(" ")
     }
 
@@ -8160,11 +8346,13 @@ impl Spec {
                 })
                 .collect::<Option<Vec<_>>>()?
         };
-        // (Optional tokens: x<pos_xform>, n (ngg_mesh).)
-        let (mut pos_xform, mut ngg_mesh) = (0, false);
+        // (Optional tokens: x<pos_xform>, n (ngg_mesh), t<tr_set>.)
+        let (mut pos_xform, mut ngg_mesh, mut tr_set) = (0, false, 0);
         for x in t {
             if let Some(v) = x.strip_prefix('x') {
                 pos_xform = v.parse().ok()?;
+            } else if let Some(v) = x.strip_prefix('t') {
+                tr_set = v.parse().ok()?;
             } else if x == "n" {
                 ngg_mesh = true;
             } else {
@@ -8203,7 +8391,7 @@ impl Spec {
             per_lane: f(13),
             lane_votes: f(14),
             lockstep_off: f(15),
-            tr_set: 0,
+            tr_set,
             sg_waves: f(16),
             sg_appends: f(17),
             known_active: f(18),
@@ -8319,6 +8507,19 @@ pub(crate) mod tests {
         s.pos_xform = POS_GL_Z | POS_NEG_X | clip_bits(0x60_0301);
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
+        // (A spec of a given set of translation switches comes back with it, and with its hash.)
+        for set in [tr_set::GIVEN, tr_set::GIVEN | tr_set::SEVEN, tr_set::GIVEN | tr_set::MARK_RUNS | tr_set::INFO_ONCE] {
+            use std::hash::{Hash, Hasher};
+            let one = Spec { tr_set: set, ..s.clone() };
+            let back = Spec::from_words(&one.to_words()).unwrap();
+            let h = |x: &Spec| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                x.hash(&mut h);
+                h.finish()
+            };
+            assert_eq!((&back, h(&back)), (&one, h(&one)), "set {set}");
+            assert!(set == tr_set::GIVEN || h(&one) != h(&s));
+        }
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
         let d = cs_spec([8, 8, 1]);
         assert_eq!(Spec::from_words(&d.to_words()).as_ref(), Some(&d));
@@ -8862,6 +9063,96 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// [`mark_runs`]: the marking that remembers the map word and page of the store before has the
+    /// lean marking's bindings and its atomics on the page words, a second OR into the map word
+    /// for the word it knows (no load before it), and the three variables.
+    #[test]
+    fn marks_of_a_run_of_stores_remember_the_word_before() {
+        let code = crate::decode_program(&STORES).unwrap();
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 4;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0xFAC }).collect();
+        (spec.write_marks, spec.touch_test, spec.marks_lean) = (true, true, true);
+        let count = |o: &Output, op: rspirv::spirv::Op| {
+            let (mut i, mut n) = (5, 0);
+            while i < o.spirv.len() {
+                n += (o.spirv[i] & 0xFFFF == op as u32) as usize;
+                i += (o.spirv[i] >> 16) as usize;
+            }
+            n
+        };
+        use rspirv::spirv::Op;
+        for held in [false, true] {
+            spec.marks_held = held;
+            spec.tr_set = tr_set::GIVEN;
+            let lean = translate(&code, &plan, &spec).unwrap();
+            spec.tr_set = tr_set::GIVEN | tr_set::MARK_RUNS;
+            let runs = translate(&code, &plan, &spec).unwrap();
+            assert_ne!(runs.spirv, lean.spirv);
+            assert_eq!(runs.bindings.len(), lean.bindings.len());
+            assert_eq!(runs.warnings, lean.warnings);
+            // (Lean: for each map word a store marks, an OR into the map and one into its page's
+            // word. Runs: two ORs into the map, the known word's and the loaded one's, and the
+            // page's.)
+            let (l, r) = (count(&lean, Op::AtomicOr), count(&runs, Op::AtomicOr));
+            assert!(l >= 6 * 2 && r > l && r * 2 <= l * 3, "held {held}: {l} atomic ORs lean, {r} with runs");
+            assert_eq!(count(&runs, Op::Variable), count(&lean, Op::Variable) + 3);
+            assert_eq!(count(&runs, Op::GroupNonUniformBitwiseOr), 0);
+            if let Ok(dir) = std::env::var("RDNA_MARKS_DUMP") {
+                let bytes: Vec<u8> = runs.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
+                std::fs::write(std::path::Path::new(&dir).join(format!("marks_runs_{held}.spv")), bytes).unwrap();
+            }
+        }
+    }
+
+    /// [`info_once`]: the words about a resource are loaded once, in the first block, however
+    /// many stores use them, whether the command's data is a uniform buffer, a storage buffer or
+    /// a batch's part of one.
+    #[test]
+    fn words_about_a_resource_are_loaded_once() {
+        let code = crate::decode_program(&STORES).unwrap();
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 4;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0xFAC }).collect();
+        (spec.write_marks, spec.touch_test, spec.marks_lean) = (true, true, true);
+        let loads = |o: &Output| {
+            let m = rspirv::dr::load_words(&o.spirv).unwrap();
+            let f = m.functions.last().unwrap();
+            let n = |b: &rspirv::dr::Block| b.instructions.iter().filter(|i| i.class.opcode == rspirv::spirv::Op::Load).count();
+            (n(&f.blocks[0]), f.blocks.iter().map(n).sum::<usize>())
+        };
+        for (ubo, batched) in [(0, false), (1, false), (1, true), (3, true)] {
+            (spec.sgpr_ubo, spec.batched) = (ubo, batched);
+            spec.tr_set = tr_set::GIVEN;
+            let each = translate(&code, &plan, &spec).unwrap();
+            spec.tr_set = tr_set::GIVEN | tr_set::INFO_ONCE;
+            let once = translate(&code, &plan, &spec).unwrap();
+            assert_eq!(once.bindings.len(), each.bindings.len());
+            assert_eq!(once.warnings, each.warnings);
+            let ((first_each, all_each), (first_once, all_once)) = (loads(&each), loads(&once));
+            assert!((batched || first_once > first_each) && all_once + 6 < all_each, "data form {ubo}, batched {batched}: {first_each} of {all_each} loads in the first block, then {first_once} of {all_once}");
+            if let Ok(dir) = std::env::var("RDNA_MARKS_DUMP") {
+                let bytes: Vec<u8> = once.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
+                std::fs::write(std::path::Path::new(&dir).join("info_once.spv"), bytes).unwrap();
+            }
+        }
+    }
+
+    /// `DS_TR_PICK`: a given set keeps the picked bits only for programs at the addresses named.
+    #[test]
+    fn a_pick_keeps_switches_for_the_programs_named() {
+        let pick = (vec![(0x1000, 0x1fff), (0x4000, 0x4000)], tr_set::NATIVE_WAVES | tr_set::NATIVE_MASKS);
+        let set = tr_set::GIVEN | tr_set::SEVEN;
+        for (addr, kept) in [(0x1000, true), (0x1fff, true), (0x2000, false), (0x4000, true), (0x4001, false), (0, false)] {
+            let want = if kept { set } else { set & !(tr_set::NATIVE_WAVES | tr_set::NATIVE_MASKS) };
+            assert_eq!(tr_picked(set, addr, Some(&pick)), want, "{addr:#x}");
+        }
+        assert_eq!(tr_picked(0, 0x2000, Some(&pick)), 0, "the environment's switches are not a given set");
+        assert_eq!(tr_picked(set, 0x2000, None), set);
     }
 
     /// `Spec::write_marks`: a program with buffer stores gets the marks
@@ -9804,7 +10095,10 @@ pub(crate) mod tests {
             x.finish()
         };
         let mut seen = vec![h(tr_set::GIVEN)];
-        for bit in [tr_set::NATIVE_WAVES, tr_set::NATIVE_MASKS, tr_set::UNDEF_REGS, tr_set::SCALAR_READS, tr_set::NO_WATCHDOG_SGPRS, tr_set::NATIVE_FLOAT, tr_set::BUF_RUNS, tr_set::BUF_RUNS * 2, tr_set::BUF_RUNS * 3] {
+        // (Scalar reads only with the fixed addresses, which another test may have given this
+        // process.)
+        assert!(has_fixed_addresses() || h(tr_set::GIVEN | tr_set::SCALAR_READS) == seen[0]);
+        for bit in [tr_set::NATIVE_WAVES, tr_set::NATIVE_MASKS, tr_set::UNDEF_REGS, tr_set::NO_WATCHDOG_SGPRS, tr_set::NATIVE_FLOAT, tr_set::BUF_RUNS, tr_set::BUF_RUNS * 2, tr_set::BUF_RUNS * 3, tr_set::MARK_RUNS, tr_set::INFO_ONCE] {
             let x = h(tr_set::GIVEN | bit);
             assert!(!seen.contains(&x), "bit {bit}");
             seen.push(x);
@@ -9817,7 +10111,7 @@ pub(crate) mod tests {
             assert!(native_waves(), "the set comes back after a spec's hash");
         });
         assert_eq!(tr_set_now(), 0);
-        if std::env::vars().all(|(k, _)| !k.starts_with("DS_")) {
+        if std::env::vars().all(|(k, _)| !k.starts_with("DS_")) && !has_fixed_addresses() {
             assert_eq!(h(0), seen[0]);
         }
     }
@@ -10212,6 +10506,56 @@ pub(crate) mod tests {
         for id in ids {
             assert!(exact.contains(&Operand::IdRef(id)), "%{id} may be contracted");
         }
+    }
+
+    /// A long lane guard ([`long_run`]) lets no scalar instruction pass a vector instruction that
+    /// reads what it writes: not the condition code, nor VCC's zero flag.
+    #[test]
+    fn a_long_guard_keeps_the_condition_code_in_order() {
+        let run_of = |words: &[u32]| {
+            let code = crate::decode_program(words).unwrap();
+            let (mut run, mut early) = (Vec::new(), Vec::new());
+            let after = long_run(&code, 1, u32::MAX, &mut run, &mut early);
+            (code.iter().filter_map(|i| i.name().map(str::to_string)).collect::<Vec<_>>(), run, early, after)
+        };
+        // s_cmp_eq_u32 s0, s0; v_mov_b32 v0, scc; s_cmp_lg_u32 s0, s0; v_mov_b32 v1, scc; v_add_u32 v2, v0, v1
+        let (names, run, early, after) = run_of(&[0xbf060000, 0x7e0002fd, 0xbf070000, 0x7e0202fd, 0x4a040300, 0xbf810000]);
+        assert_eq!(names, ["s_cmp_eq_u32", "v_mov_b32", "s_cmp_lg_u32", "v_mov_b32", "v_add_u32", "s_endpgm"]);
+        assert_eq!((run, early, after), (vec![1], vec![], 2), "the second compare stays behind the move that reads the first's");
+        // (A compare nothing read before moves up as it did.)
+        // s_cmp_eq_u32; v_mov_b32 v0, v3; s_cmp_lg_u32 s0, s0; v_mov_b32 v1, scc; v_add_u32
+        let (_, run, early, after) = run_of(&[0xbf060000, 0x7e000303, 0xbf070000, 0x7e0202fd, 0x4a040300, 0xbf810000]);
+        assert_eq!((run, early, after), (vec![1, 3, 4], vec![2], 5));
+        // s_cmp_eq_u32; v_mov_b32 v0, vccz; s_mov_b32 vcc_lo, s0; v_mov_b32 v1, vccz; v_add_u32
+        let (names, run, early, after) = run_of(&[0xbf060000, 0x7e0002fb, 0xbeea0300, 0x7e0202fb, 0x4a040300, 0xbf810000]);
+        assert_eq!(names[2], "s_mov_b32");
+        assert_eq!((run, early, after), (vec![1], vec![], 2), "the write of VCC stays behind the move that reads its zero flag");
+    }
+
+    /// The conversions to integers left to the device say they are exact: a driver may otherwise
+    /// take `float(int(x))` for a truncation, which keeps a NaN where the instructions give 0.
+    #[test]
+    fn native_conversions_are_exact() {
+        // v_cvt_i32_f32 v1, v0; v_cvt_f32_i32 v2, v1; v_cvt_u32_f32 v3, v0
+        let words = [0x7e021100, 0x7e040b01, 0x7e060f00, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code.iter().filter_map(|i| i.name()).collect::<Vec<_>>(), ["v_cvt_i32_f32", "v_cvt_f32_i32", "v_cvt_u32_f32", "s_endpgm"]);
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let inexact = |parts: u32| {
+            alu::NATIVE_FLOAT_HERE.with(|c| c.set(Some(parts)));
+            let out = translate(&code, &plan, &cs_spec([64, 1, 1]));
+            alu::NATIVE_FLOAT_HERE.with(|c| c.set(None));
+            let out = out.unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let exact: std::collections::HashSet<_> = m.annotations.iter().filter(|i| i.operands.get(1) == Some(&Operand::Decoration(Decoration::NoContraction))).map(|i| i.operands[0].clone()).collect();
+            let to_int: Vec<_> = m.all_inst_iter().filter(|i| matches!(i.class.opcode, spirv::Op::ConvertFToS | spirv::Op::ConvertFToU)).map(|i| i.result_id.unwrap()).collect();
+            assert!(to_int.len() >= 2, "{to_int:?}");
+            to_int.iter().filter(|&&id| !exact.contains(&Operand::IdRef(id))).count()
+        };
+        assert_eq!(inexact(1023), 0, "left to the device, each says it is exact");
+        // (Made in steps, a conversion is behind its own clamp: nothing to say.)
+        assert!(inexact(511) >= 2);
     }
 
     /// Loads at constant offsets from registers that do not change look their pages up once for

@@ -1413,7 +1413,7 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
         crate::error!("compile bench: Vulkan: {e}");
         return 2;
     }
-    super::fixedva::init();
+    super::fixedva::init_bench();
     // DS_CB_BUNDLES=1: the game's own compute programs (the particle
     // bundles' and the engine's shader files) instead of the learned ones,
     // each with the spec guessed from its shader object: what compiling

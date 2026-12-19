@@ -419,6 +419,11 @@ pub(super) fn rt_ref(tr: &mut T, v: crate::translate::RtVsharp, off: Word, ty: W
         let rel = e(tr.b.i_sub(u, None, off, off0))?;
         let last = tr.u(len - bytes);
         let held = e(tr.b.u_less_than_equal(b, None, rel, last))?;
+        // (Not a load whose offset wrapped around 4 GiB past the run's first: the run's pages
+        // lie 4 GiB above what it means. It reads as out of range, which is not what a load by
+        // itself gives: `DS_BUF_RUNS` stays an experiment until such a load looks its own page up.)
+        let after = e(tr.b.u_greater_than_equal(b, None, off, off0))?;
+        let held = e(tr.b.logical_and(b, None, held, after))?;
         let inr = e(tr.b.logical_and(b, None, inr, held))?;
         let dev = span_byte(tr, s, rel)?;
         let z = zero_page(tr)?;
