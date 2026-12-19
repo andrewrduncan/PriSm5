@@ -1507,6 +1507,26 @@ fn first_upload_float_check(key: &ImageKey, t: &Tsharp) -> Option<(String, u64)>
     }
 }
 
+/// The buffer images are read back through (screenshots, the NaN census), kept from one to the
+/// next and as large as the largest yet: buffer, memory, its address, bytes.
+static READBACK: Mutex<Option<(hal::Buffer, hal::Memory, usize, u64)>> = Mutex::new(None);
+
+/// `READBACK` with at least `size` bytes, to hold while it is in use. A buffer made for each
+/// stalled the whole game for up to 2.1 s once system memory was fragmented (GTA VI after 4
+/// minutes, 2026-12-19): the kernel gathers large pages while every submission waits for it.
+fn readback(size: u64) -> Result<(parking_lot::MutexGuard<'static, Option<(hal::Buffer, hal::Memory, usize, u64)>>, hal::Buffer, *mut u8), String> {
+    let mut g = READBACK.lock();
+    if g.as_ref().is_none_or(|r| r.3 < size) {
+        let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST)?;
+        if let Some((b, m, ..)) = g.replace((buf, mem, ptr as usize, size)) {
+            hal::free_buffer(b, m);
+        }
+    }
+    let r = g.as_ref().ok_or("no read-back buffer")?;
+    let (buf, ptr) = (r.0, r.2 as *mut u8);
+    Ok((g, buf, ptr))
+}
+
 /// A NaN census asked for by `picture_channel_check` (taken by the flip thread).
 static NAN_CENSUS_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1515,8 +1535,14 @@ static NAN_CENSUS_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// (temporal filters, volumetric fog) shows once tonemapped: that channel goes to zero where the
 /// NaN reaches and stays there. Reported once a run, with a NaN census of the GPU-written float
 /// images at the next flip (`nan_census`), so the resource that holds it is named.
+/// `DS_CHANNEL_CHECK=0`: not, for a title whose scenes look so (GTA VI's prison window at dusk has
+/// no blue to speak of; its census took 8 s of the run).
 pub fn picture_channel_check(name: &str, rgba: &[u8], w: u32, h: u32) {
     static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_CHANNEL_CHECK").ok().as_deref() != Some("0")) {
+        return;
+    }
     if w < 3 || h == 0 || rgba.len() < (w * h * 4) as usize || REPORTED.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -6810,7 +6836,7 @@ impl Images {
                 skipped += 1;
                 continue;
             }
-            let Ok((buf, mem, ptr)) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST) else {
+            let Ok((_held, buf, ptr)) = readback(size) else {
                 skipped += 1;
                 continue;
             };
@@ -6829,7 +6855,6 @@ impl Images {
             // SAFETY: the host-visible staging buffer of `size` bytes the copy above filled.
             let raw = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
             let (per, inf) = channel_nan_inf_counts(ash::vk::Format::from_raw(k.format.as_raw()), raw);
-            hal::free_buffer(buf, mem);
             let n: u64 = per.iter().sum::<u64>() + inf.iter().sum::<u64>();
             if n > 0 {
                 found.push((
@@ -11407,7 +11432,7 @@ impl Images {
             texel_bytes(format) as u64
         };
         let size = bpp * width as u64 * height as u64 * depth as u64 * layers as u64;
-        let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST)?;
+        let (_held, buf, ptr) = readback(size)?;
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
@@ -11419,7 +11444,6 @@ impl Images {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
         let out = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
-        hal::free_buffer(buf, mem);
         Ok(out)
     }
 
