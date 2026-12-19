@@ -23,6 +23,14 @@
 - A buffer a program writes through two views at once is written in place, so one view's copy no
   longer undoes the other's stores. Words a program reads beside the ones it writes count for the
   barriers.
+- Image tables picked by records and pools, written image tables, 64-bit image atomics on float
+  images, clip and cull distances, gathers on 3D images and stores to cube images are translated.
+- Opus sound decodes (libopus); the audio convolution (ACM) runs FFT and reverb jobs.
+- Faster recording: textures of a stage looked up together, per-draw questions answered from each
+  thread's own memo, program analysis that shares its parts and is made once per program.
+- Video memory: batch-start copies go back while it is short. Buffers whose length only the GPU
+  knows are bound up to that length.
+- Workarounds for GTA 6 are in, off unless asked for; the game is not listed as supported.
 
 ### PriSm5 OS and packages
 
