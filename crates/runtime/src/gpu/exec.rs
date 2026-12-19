@@ -11829,6 +11829,12 @@ fn batch_seg_lines() -> String {
     s
 }
 
+/// A profiled program's content hash, as the reports show it ("" when it is gone): titles place
+/// their programs elsewhere each run, so two runs' reports are matched by it.
+fn code_label(addr: u64) -> String {
+    shaders::program(addr).map(|(_, h)| format!("; code {h:016x}")).unwrap_or_default()
+}
+
 /// The segment profile's lines (`seg_stamps`).
 fn seg_lines() -> String {
     let t: Vec<u64> = SEG_TOTAL.iter().map(|c| c.load(Ordering::Relaxed)).collect();
@@ -11845,7 +11851,7 @@ fn seg_lines() -> String {
         let top = std::env::var("DS_PROFILE_TOP").ok().and_then(|x| x.parse().ok()).unwrap_or(30usize).max(30);
         for (k, x) in v.iter().take(top) {
             let what = if **k & DRAW_KEY != 0 { format!("draws {:#x}", **k & !DRAW_KEY) } else { format!("cs {:#x}", **k) };
-            s.push_str(&format!("      {what}: {} ms, {} commands, {:.1} us each\n", x[0] / 1_000_000, x[1], x[0] as f64 / x[1].max(1) as f64 / 1000.0));
+            s.push_str(&format!("      {what}: {} ms, {} commands, {:.1} us each{}\n", x[0] / 1_000_000, x[1], x[0] as f64 / x[1].max(1) as f64 / 1000.0, code_label(**k & !DRAW_KEY)));
         }
     }
     if let Some(m) = SEG_EMPTY.lock().as_ref() {
@@ -13972,9 +13978,7 @@ pub fn shader_profile() -> String {
         s.push_str(&l);
     }
     let top = std::env::var("DS_PROFILE_TOP").ok().and_then(|x| x.parse().ok()).unwrap_or(15);
-    // (The program's content hash: titles place their programs elsewhere each run, so two runs'
-    // reports are matched by it.)
-    let code = |a: u64| shaders::program(a).map(|(_, h)| format!("; code {h:016x}")).unwrap_or_default();
+    let code = code_label;
     for (a, x) in v.iter().take(top) {
         let n = x[0].max(1);
         if **a & DRAW_KEY != 0 {
