@@ -2943,11 +2943,17 @@ impl Ctx {
         }
         let held = SYSTEM_STATS[0].load(Relaxed);
         let mut room = held + size <= SYSTEM_CAP;
-        // (`host_budget`: on Linux with what other processes hold of the GTT, which the driver's
-        // budget leaves out.)
-        if let Some((used, heap_budget)) = if room { self.host_budget() } else { None } {
-            let spare = SYSTEM_SPARE.max(heap_budget / 8);
-            room = used + size + spare <= heap_budget;
+        // (`heap_budgets`: on Linux with what other processes hold of the GTT, which the driver's
+        // budget leaves out. The spare is asked of the heap itself; of `combined`'s rest only that
+        // the allocation fits, which has a margin of its own: both taken off, an 8 GB card with
+        // 8 GB of GTT got no fallback past 4 GB of GTT in use, and Demon's Souls no HUD for 70 s.)
+        if let Some((dev, host, sizes)) = if room { self.heap_budgets() } else { None } {
+            if let Some((used, budget)) = host {
+                room = used + size + SYSTEM_SPARE.max(budget / 8) <= budget;
+            }
+            if let Some((used, rest)) = self.combined(dev, host, sizes).1 {
+                room = room && used + size <= rest;
+            }
         }
         if !room {
             system_refused(size);
