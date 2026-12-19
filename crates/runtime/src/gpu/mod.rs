@@ -279,8 +279,8 @@ pub mod tune {
         Tunable { name: "read_mark_end", env: "DS_READ_MARK_END", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "evict_short", env: "DS_EVICT_SHORT", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "evict_by_time", env: "DS_EVICT_BY_TIME", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "own_narrow", env: "DS_OWN_NARROW", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "cond_narrow", env: "DS_COND_NARROW", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "own_narrow", env: "DS_OWN_NARROW", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "cond_narrow", env: "DS_COND_NARROW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "odd_copies", env: "DS_ODD_COPIES", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
@@ -4345,6 +4345,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&snap_line());
     s.push_str(&pm4_census_line());
     s.push_str(&exec::status());
+    s.push_str(&exec::pool_chain_line());
     s.push_str(&pagetable::status());
     s.push_str(&dmempool::line());
     s.push_str(&segreserve::line());

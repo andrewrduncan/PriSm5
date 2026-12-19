@@ -39,6 +39,15 @@ fn make(kind: usize) -> Result<Seg, String> {
     Ok((b, m, p as usize))
 }
 
+/// Buffers of `kind` set aside for a switch of `want`. Rings stay with their batch slot, and the
+/// slots grow while driving: GTA 6 took 445 for 384 (boat3) and ~480 (boat8, v175), and the
+/// top-up's own calls then took 121 and 874 ms on its thread, the flip stalled with them (the
+/// driver call blocks others whichever thread makes it). So half as many again are set aside
+/// at the start, where all of them take ~40 ms (192 more rings at 384: +384 MiB of system memory).
+fn target(kind: usize, want: u64) -> u64 {
+    if kind == RINGS { want + want / 2 } else { want }
+}
+
 /// Starts setting memory aside, once, when the switch is on.
 pub(super) fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -58,9 +67,9 @@ fn fill(want: u64) {
     let t = std::time::Instant::now();
     let room = || !super::shutting_down() && !super::exec::DEVICE_LOST.load(Ordering::Relaxed) && hal::host_budget().is_none_or(|(used, budget)| budget.saturating_sub(used) >= KEEP_FREE);
     let mut full = true;
-    'all: while full && MADE.iter().any(|m| m.load(Ordering::Relaxed) < want) {
+    'all: while full && [SNAPS, RINGS].iter().any(|&k| MADE[k].load(Ordering::Relaxed) < target(k, want)) {
         for kind in [SNAPS, RINGS] {
-            if MADE[kind].load(Ordering::Relaxed) >= want {
+            if MADE[kind].load(Ordering::Relaxed) >= target(kind, want) {
                 continue;
             }
             match room().then(|| make(kind)) {
@@ -125,7 +134,7 @@ static TOPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// processors, one of them 468 ms at 741 s): made here while some are left, no command
 /// processor waits for the call.
 fn top_up(kind: usize, left: usize) {
-    let Some(n) = top_up_count(super::tune::seg_reserve() as usize, left) else { return };
+    let Some(n) = top_up_count(target(kind, super::tune::seg_reserve()) as usize, left) else { return };
     if FILL[0].load(Ordering::Relaxed) != 2 || TOPPING.swap(true, Ordering::AcqRel) {
         return;
     }

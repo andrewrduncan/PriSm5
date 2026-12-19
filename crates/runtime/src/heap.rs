@@ -26,7 +26,11 @@ unsafe extern "C" {
 /// The heap's free pages given back to Windows (the commit guard, `exec::maybe_evict_pipes`): with
 /// mimalloc, its collection; Windows' heap keeps its own.
 pub fn give_back() {
-    if MODE.load(Ordering::Acquire) == MIMALLOC {
+    #[cfg(target_os = "linux")]
+    let mi = linux::on();
+    #[cfg(not(target_os = "linux"))]
+    let mi = MODE.load(Ordering::Acquire) == MIMALLOC;
+    if mi {
         unsafe { mi_collect(true) };
     }
 }
@@ -130,6 +134,127 @@ unsafe impl GlobalAlloc for HostAlloc {
                 System.realloc(p, l, n)
             } else {
                 mimalloc::MiMalloc.realloc(p, l, n)
+            }
+        }
+    }
+}
+
+/// The Linux heap: glibc's (through `System`) unless `DS_ALLOC=mimalloc`, and then mimalloc only
+/// from the guest range's reservation on (`start_after_reserve`): mimalloc hints its segments into
+/// 2-6 TiB on Linux too, inside the guest range, and reserving the range here at the first
+/// allocation is not possible (its environment reads and mapping shims allocate). Blocks glibc
+/// gave before go back to glibc (`mi_is_in_heap_region`, exact: mimalloc's arenas and segment map).
+///
+/// GTA VI, the rig's CPU samples of 2026-12-19: 6.9 % of the graphics command processor's and
+/// 5.4-5.6 % of its parallel workers' samples in glibc's allocator, most in its slow paths (blocks
+/// past the per-thread cache); the Windows build went to mimalloc for the same.
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ON: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" {
+        fn mi_is_in_heap_region(p: *const u8) -> bool;
+        fn mi_option_set(option: i32, value: std::ffi::c_long);
+        fn mi_manage_os_memory(start: *mut u8, size: usize, is_committed: bool, is_large: bool, is_zero: bool, numa_node: i32) -> bool;
+    }
+
+    /// `mi_option_disallow_os_alloc` (mimalloc v2's `mi_option_t`; libmimalloc-sys's
+    /// `mi_option_limit_os_alloc`).
+    const MI_OPTION_DISALLOW_OS_ALLOC: i32 = 17;
+    /// The address space mimalloc's one arena takes (reserved only: committed as used).
+    const ARENA_BYTES: usize = 256 << 30;
+
+    /// Called once the guest range is reserved (`mem::reserve_guest_range`): mimalloc from now on
+    /// with `DS_ALLOC=mimalloc`, in one arena of its own the kernel placed outside the guest range,
+    /// and no other memory from the system (the review's GH-35: its own reservations are hinted
+    /// into 2-6 TiB, and a hole the guest's mappings leave there later would take one, which the
+    /// guest's fixed mappings then overwrite). glibc's when that arena cannot be made.
+    pub fn start_after_reserve() {
+        if std::env::var("DS_ALLOC").as_deref() != Ok("mimalloc") || !crate::mem::guest_range_reserved() {
+            return;
+        }
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), ARENA_BYTES, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
+        if p == libc::MAP_FAILED {
+            crate::warn!("host heap: no address space for mimalloc's arena; glibc's stays");
+            return;
+        }
+        let a = p as u64;
+        if a < crate::mem::GUEST_END && a + ARENA_BYTES as u64 > crate::mem::GUEST_BASE {
+            unsafe { libc::munmap(p, ARENA_BYTES) };
+            crate::warn!("host heap: mimalloc's arena would be inside the guest range ({a:#x}); glibc's stays");
+            return;
+        }
+        unsafe { mi_option_set(MI_OPTION_DISALLOW_OS_ALLOC, 1) };
+        if !unsafe { mi_manage_os_memory(p as *mut u8, ARENA_BYTES, false, false, true, -1) } {
+            crate::warn!("host heap: mimalloc refused its arena; glibc's stays");
+            return;
+        }
+        ARENA_AT.store(a, Ordering::Relaxed);
+        ON.store(true, Ordering::Release);
+    }
+
+    static ARENA_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// MI_OPTION_DISALLOW_OS_ALLOC is a number of mimalloc's option enum (the crate's name for it
+    /// needs a feature whose dependency the locked build does not have): this mimalloc must refuse
+    /// a block when it is set and no arena was given (any other option set leaves the block to the
+    /// system). mimalloc is not this test process's heap, and no other test uses it.
+    #[test]
+    fn mimallocs_option_17_disallows_system_memory() {
+        unsafe extern "C" {
+            fn mi_malloc(size: usize) -> *mut u8;
+        }
+        unsafe { mi_option_set(MI_OPTION_DISALLOW_OS_ALLOC, 1) };
+        let p = unsafe { mi_malloc(64) };
+        assert!(p.is_null(), "mimalloc gave a block from the system with option {MI_OPTION_DISALLOW_OS_ALLOC} set: it is not disallow_os_alloc in this version");
+    }
+
+    /// Whether mimalloc takes new blocks.
+    pub fn on() -> bool {
+        ON.load(Ordering::Acquire)
+    }
+
+    /// Which heap is in use (log).
+    pub fn name() -> String {
+        if on() {
+            format!("mimalloc (DS_ALLOC=mimalloc; its arena {:#x}+{} GiB, no other system memory; glibc's before the guest range was reserved)", ARENA_AT.load(Ordering::Relaxed), ARENA_BYTES >> 30)
+        } else {
+            "glibc".into()
+        }
+    }
+
+    #[inline]
+    pub unsafe fn alloc(l: Layout) -> *mut u8 {
+        unsafe { if on() { mimalloc::MiMalloc.alloc(l) } else { System.alloc(l) } }
+    }
+
+    #[inline]
+    pub unsafe fn alloc_zeroed(l: Layout) -> *mut u8 {
+        unsafe { if on() { mimalloc::MiMalloc.alloc_zeroed(l) } else { System.alloc_zeroed(l) } }
+    }
+
+    #[inline]
+    pub unsafe fn dealloc(p: *mut u8, l: Layout) {
+        unsafe {
+            if on() && mi_is_in_heap_region(p) {
+                mimalloc::MiMalloc.dealloc(p, l)
+            } else {
+                System.dealloc(p, l)
+            }
+        }
+    }
+
+    /// (A block glibc gave stays glibc's.)
+    #[inline]
+    pub unsafe fn realloc(p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        unsafe {
+            if on() && mi_is_in_heap_region(p) {
+                mimalloc::MiMalloc.realloc(p, l, n)
+            } else {
+                System.realloc(p, l, n)
             }
         }
     }
