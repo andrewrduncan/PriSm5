@@ -8022,6 +8022,26 @@ const SHADOW_BYTES: u64 = 32 << 20;
 /// `DS_SLOT_SEGS=full` (boot; A/B): full size from the start.
 const SHADOW_INIT: u64 = 2 << 20;
 const PRE_INIT: u64 = 4 << 20;
+
+/// `PRE_INIT`, or `DS_PRE_SEG_KIB=<n>` (256 to 4096, a power of two from there up): GTA VI's 234
+/// slots held 936 MiB of batch-start copy segments, its compute queues' batches using 0.4 of their
+/// 4 MiB at most (v159a, 2026-12-19). An executor whose batches need more grows its own.
+fn pre_init() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_PRE_SEG_KIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(PRE_INIT, pre_init_of))
+}
+
+fn pre_init_of(kib: u64) -> u64 {
+    (kib.clamp(256, PRE_INIT >> 10) << 10).next_power_of_two()
+}
+
+#[cfg(test)]
+#[test]
+fn a_copy_segment_starts_within_bounds() {
+    assert_eq!(pre_init_of(0), 256 << 10);
+    assert_eq!(pre_init_of(600), 1 << 20);
+    assert_eq!(pre_init_of(1 << 40), PRE_INIT);
+}
 const SEG_DECAY: u32 = 256;
 /// Largest buffer shadowed by default (larger atomic targets stay in host
 /// memory; `tune shadow_max`).
@@ -8391,7 +8411,7 @@ fn shadow_max_of(name: &str) -> u64 {
 
 /// The largest batch-start copy segment of a slot (`PRE_SEG`, `slot_seg_cap`).
 fn pre_seg_max() -> u64 {
-    PRE_SEG.min(slot_seg_cap()).max(PRE_INIT)
+    PRE_SEG.min(slot_seg_cap()).max(pre_init())
 }
 static PRE_COPIES: AtomicU64 = AtomicU64::new(0);
 static PRE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -16008,7 +16028,7 @@ impl Exec {
                 cur: 0,
                 slot_limit: rotation_limit(name),
                 seg_full: std::env::var("DS_SLOT_SEGS").ok().as_deref() == Some("full"),
-                seg_want: if std::env::var("DS_SLOT_SEGS").ok().as_deref() == Some("full") { [SHADOW_BYTES, PRE_SEG] } else { [SHADOW_INIT, PRE_INIT] },
+                seg_want: if std::env::var("DS_SLOT_SEGS").ok().as_deref() == Some("full") { [SHADOW_BYTES, PRE_SEG] } else { [SHADOW_INIT, pre_init()] },
                 seg_peak: [0; 2],
                 seg_batches: 0,
                 vram_ring_failed: false,
@@ -16838,7 +16858,7 @@ impl Exec {
         self.seg_peak = [self.seg_peak[0].max(self.shadow_used), self.seg_peak[1].max(self.pre_used)];
         self.seg_batches += 1;
         if self.seg_batches >= SEG_DECAY && !self.seg_full {
-            for (k, init) in [SHADOW_INIT, PRE_INIT].into_iter().enumerate() {
+            for (k, init) in [SHADOW_INIT, pre_init()].into_iter().enumerate() {
                 if self.seg_want[k] > init && self.seg_peak[k] * 4 <= self.seg_want[k] {
                     self.seg_want[k] = self.seg_peak[k].next_power_of_two().max(init);
                 }
