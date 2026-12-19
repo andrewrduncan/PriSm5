@@ -2130,8 +2130,40 @@ pub static MDI_DRAWS: AtomicU64 = AtomicU64::new(0);
 pub static MDI_COUNT_FROM_MEMORY: AtomicU64 = AtomicU64::new(0);
 /// Indexed indirect draws whose arguments ran past the bound index buffer
 /// (`Cp::checked_index_args`): [dropped, drawn as read again, dropped at once
-/// for drawing no index (`empty_index_args`)].
-pub static ARGS_BEYOND: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// for drawing no index (`empty_index_args`), of those found to draw once read again later
+/// (`recheck_dropped`)].
+pub static ARGS_BEYOND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Empty records dropped at once, to be read again (`recheck_dropped`): (address, when, flip).
+static DROPPED: parking_lot::Mutex<Vec<(u64, Instant, u64)>> = parking_lot::Mutex::new(Vec::new());
+
+/// Reads the dropped empty records again 1 ms or more after each was dropped, in the same flip,
+/// counting those whose index count is no longer 0 (`ARGS_BEYOND[3]`). Each such record was
+/// read before this frame's culling wrote it, so its draw was lost (review GH-37). Records whose
+/// flip has passed are discarded uncounted, as the next frame's culling may fill them for its own
+/// draws. Zero over a long drive shows that the drop at once is safe.
+fn recheck_dropped() {
+    let mut d = DROPPED.lock();
+    if d.is_empty() {
+        return;
+    }
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    d.retain(|&(a, at, f)| {
+        if f != flip {
+            return false;
+        }
+        if at.elapsed() < std::time::Duration::from_millis(1) {
+            return true;
+        }
+        if unsafe { rd32(a) } != 0 {
+            let n = ARGS_BEYOND[3].fetch_add(1, Ordering::Relaxed);
+            if n < 16 {
+                crate::warn!("gpu: an empty indexed indirect record dropped at {a:#x} draws {} indices when read again: its draw was lost", unsafe { rd32(a) });
+            }
+        }
+        false
+    });
+}
 
 /// An indexed indirect draw record that draws no index (count 0), past its index buffer only by its
 /// first index: GTA's culling leaves records it emptied as [0, 1, 0x7fffffff, 0, 0] (io1:
@@ -6789,8 +6821,13 @@ impl Cp {
         if !self.index_args_past(&w) {
             return Some(w);
         }
+        recheck_dropped();
         if drop_empty_args() && empty_index_args(&w) {
             ARGS_BEYOND[2].fetch_add(1, Ordering::Relaxed);
+            let mut d = DROPPED.lock();
+            if d.len() < 1024 {
+                d.push((a, Instant::now(), super::FRAMES.load(Ordering::Relaxed)));
+            }
             return None;
         }
         super::exec::watch_note(|| format!("{} (a guarded draw record read: {w:?})", self.name), a, 20);
