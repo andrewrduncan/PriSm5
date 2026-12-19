@@ -7637,7 +7637,7 @@ struct ShaderPlacements {
 
 static SHADER_PLACEMENTS: Mutex<Option<HashMap<u64, ShaderPlacements>>> = Mutex::new(None);
 
-/// Per pixel program (`DS_PROFILE_GPU=1`): its draws' depth and stencil
+/// Per pixel program (`DS_PROFILE_GPU=1 DS_PROFILE_PS_TESTS=1`): its draws' depth and stencil
 /// tests before the shader as the title asks (DEPTH_BEFORE_SHADER), before
 /// it as the draw's state allows (`Spec::early_ok`), after it (a kill,
 /// alpha to coverage or an export with depth or stencil writes), after it
