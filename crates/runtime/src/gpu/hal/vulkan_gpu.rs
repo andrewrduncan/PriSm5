@@ -633,7 +633,11 @@ impl GpuBackend for Vulkan {
         crate::gpu::slab::keeping()
     }
     fn trim_image_memory(excess: u64) {
-        crate::gpu::slab::trim_kept(excess)
+        crate::gpu::slab::trim_kept(excess);
+        // (All of it asked for: video memory is under pressure.)
+        if excess == u64::MAX {
+            crate::gpu::slab::trim_spares();
+        }
     }
     fn note_promoted(n: u64) {
         crate::gpu::vk::SYSTEM_STATS[3].fetch_add(n, std::sync::atomic::Ordering::Relaxed);

@@ -236,6 +236,19 @@ pub fn trim_kept(excess: u64) {
     }
 }
 
+/// Gives the spare slabs back to the driver: under video-memory pressure one lay there unused
+/// while the mirror was refused blocks (GTA VI, 2026-12-19). The next slab is then allocated by
+/// the thread that needs it. The bytes given back.
+pub fn trim_spares() -> u64 {
+    // (Not waited for: the reaper asks, which must not stand behind an allocation.)
+    let Some(out) = STATE.try_lock().map(|mut g| std::mem::take(&mut g.spare)) else { return 0 };
+    for (_, m) in &out {
+        unsafe { ctx().device.free_tracked(*m, None) };
+        STATS[8].fetch_add(1, Relaxed);
+    }
+    out.len() as u64 * slab_size()
+}
+
 fn kept_bytes() -> u64 {
     KEPT.lock().iter().map(|k| k.size).sum()
 }
@@ -267,10 +280,16 @@ fn card_size() -> u64 {
     super::vk::card_size()
 }
 
-/// A slab's size: a 64th of the video memory, 64-256 MiB.
+/// A slab's size: a 64th of the video memory, 64-256 MiB; `DS_IMAGE_SLAB_MIB` (32-256) sets it.
+/// (A slab goes back to the driver only once empty: in three runs of GTA VI on a 16 GB card,
+/// 2026-12-19, 23-28 slabs of 254 MiB and none ever freed, 0.5-1.5 GB of them holes. Smaller ones
+/// empty sooner and cost more allocations; images over an eighth of one get their own.)
 fn slab_size() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| (card_size() / 64).clamp(64 << 20, 256 << 20) & !((1 << 20) - 1))
+    *SIZE.get_or_init(|| {
+        let set = std::env::var("DS_IMAGE_SLAB_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        set.map_or((card_size() / 64).clamp(64 << 20, 256 << 20) & !((1 << 20) - 1), |m| m.clamp(32, 256) << 20)
+    })
 }
 
 fn allocate(ty: u32, size: u64) -> Result<ash::vk::DeviceMemory, vk::Result> {
@@ -513,7 +532,8 @@ fn placed(i: usize, memory: ash::vk::DeviceMemory, at: u64, size: u64) -> Mem {
 
 /// Asks the helper for a spare slab of memory type `ty` (none yet).
 fn want_spare(g: &mut State, ty: u32) {
-    if g.spare.iter().any(|s| s.0 == ty) || g.wanted.contains(&ty) {
+    // (Under pressure none: `trim_spares` would take it back.)
+    if g.spare.iter().any(|s| s.0 == ty) || g.wanted.contains(&ty) || super::images::under_pressure() {
         return;
     }
     g.wanted.push(ty);
