@@ -134,6 +134,7 @@ impl App {
             Screen::Shaders => self.shaders_page(ctx),
             Screen::SteamConfirm => self.steam_confirm_page(),
             Screen::ConvertAsk | Screen::Converted | Screen::DeleteConfirm => self.convert_page(),
+            Screen::DlssConfirm | Screen::CacheFolder | Screen::CacheConfirm | Screen::CacheMissing | Screen::PrismUninstall | Screen::PrismUninstalled => self.windows_page(),
             _ => Page::default(),
         }
     }
@@ -157,6 +158,11 @@ impl App {
         let id = checked.as_ref().and_then(|c| c.id()).map(str::to_string);
         let installed = id.as_deref().and_then(|id| inst::installed_game(&self.places, id));
         let mut rows = vec![Row::action("play", "Play").enabled(problem.is_none())];
+        if setup_core::launch::HAS_SAFE_MODE {
+            // (One start in a window with the default settings and no upscaler: when the game
+            // does not start.)
+            rows.push(Row::action("play-safe", "Play in safe mode").enabled(problem.is_none()));
+        }
         rows.push(Row::action("install", if installed.is_some() { "Installed app" } else { "Install as an app" }).value(if installed.is_some() { "Installed" } else { "" }).enabled(ok));
         rows.extend(self.steam_option_rows(&path, ok, owned));
         let prep = match &self.prepare {
@@ -344,6 +350,10 @@ impl App {
         if self.prepare.is_some() || self.running.is_some() {
             return;
         }
+        if self.cache_moving() {
+            self.toast("Prepared shaders and logs are being moved. Prepare shaders once it is done.");
+            return;
+        }
         let Some(g) = self.game_of_sel(ctx) else { return };
         if !self.cfg.program_for(&self.paths).is_file() {
             self.toast(format!("PriSm5 was not found at {}. Choose it in Settings.", self.cfg.program_for(&self.paths).display()));
@@ -499,6 +509,7 @@ impl App {
         rows.push(Row::action("program", "PriSm5 program").value(setup_core::short(&self.cfg.program_for(&self.paths), 56)));
         rows.push(Row::action("open-logs", "Open logs"));
         rows.push(Row::action("rescan", "Look for games again"));
+        rows.extend(self.windows_settings_rows());
         rows.push(Row::action("quit", "Quit PriSm5 OS"));
         Page { title: "Settings".into(), note: Some(format!("PriSm5 OS {}. Not affiliated with Sony Interactive Entertainment.", crate::VERSION)), rows }
     }
@@ -538,6 +549,7 @@ impl App {
         let caps: Vec<String> = FrameCap::ALL.iter().map(|c| c.label().to_string()).collect();
         let at = FrameCap::ALL.iter().position(|c| *c == s.frame_cap).unwrap_or(0);
         rows.push(Row::choice("frame-cap", "Frame rate cap", caps, at));
+        rows.extend(self.dlss_rows());
         let sug = st::suggest(&self.pc, screen, &s);
         rows.push(Row::heading(if cfg!(target_os = "macos") { "Suggested for this Mac" } else { "Suggested for this computer" }));
         for w in &sug.why {
@@ -637,6 +649,12 @@ impl App {
             "back" => self.back(),
             "play" => {
                 self.screen = Screen::Home;
+                self.safe_next = false;
+                self.play();
+            }
+            "play-safe" => {
+                self.screen = Screen::Home;
+                self.safe_next = true;
                 self.play();
             }
             "confirm-yes" => {
@@ -796,7 +814,11 @@ impl App {
                 self.screen = Screen::Home;
             }
             "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            id => self.steam_activate(id, ctx),
+            id => {
+                if !self.windows_activate(id, ctx) {
+                    self.steam_activate(id, ctx);
+                }
+            }
         }
     }
 
@@ -858,7 +880,11 @@ impl App {
                     self.toast(format!("Could not keep the choice ({e})."));
                 }
             }
-            id => self.steam_toggle(id, on, ctx),
+            id => {
+                if !self.windows_toggle(id, on) {
+                    self.steam_toggle(id, on, ctx);
+                }
+            }
         }
     }
 
@@ -871,18 +897,22 @@ impl App {
 
     /// Back: the page this one was opened from.
     pub(crate) fn back(&mut self) {
-        let to = match self.screen {
-            Screen::Display | Screen::Computer => Screen::Settings,
-            Screen::ResetConfirm => Screen::Display,
-            Screen::Saves | Screen::Install | Screen::Shaders | Screen::ConvertAsk | Screen::SteamConfirm => Screen::Options,
-            Screen::RestoreConfirm => Screen::Saves,
-            Screen::UninstallConfirm => Screen::Install,
-            Screen::Settings if self.cfg.games.is_none() => return,
-            Screen::Converted | Screen::DeleteConfirm => {
-                self.conversion = None;
-                Screen::Home
-            }
-            _ => Screen::Home,
+        let to = match self.windows_back() {
+            Some(Some(to)) => to,
+            Some(None) => return,
+            None => match self.screen {
+                Screen::Display | Screen::Computer => Screen::Settings,
+                Screen::ResetConfirm => Screen::Display,
+                Screen::Saves | Screen::Install | Screen::Shaders | Screen::ConvertAsk | Screen::SteamConfirm => Screen::Options,
+                Screen::RestoreConfirm => Screen::Saves,
+                Screen::UninstallConfirm => Screen::Install,
+                Screen::Settings if self.cfg.games.is_none() => return,
+                Screen::Converted | Screen::DeleteConfirm => {
+                    self.conversion = None;
+                    Screen::Home
+                }
+                _ => Screen::Home,
+            },
         };
         // (Back to a list chooses the row the page was opened from.)
         let from = self.screen;

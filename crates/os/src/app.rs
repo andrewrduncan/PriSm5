@@ -68,6 +68,17 @@ pub enum Screen {
     Converted,
     /// "Delete the original?" once more, Cancel first.
     DeleteConfirm,
+    /// Windows (`windows_ui`): NVIDIA's license before the DLSS file's download.
+    DlssConfirm,
+    /// Windows: the shader cache folder, its move asked about, the move under way (its progress;
+    /// Back stops it), and at the start a recorded folder that is not there.
+    CacheFolder,
+    CacheConfirm,
+    CacheMoving,
+    CacheMissing,
+    /// Windows: "Uninstall PriSm5?", then what was removed and what is left.
+    PrismUninstall,
+    PrismUninstalled,
 }
 
 impl Screen {
@@ -84,13 +95,17 @@ impl Screen {
             "shaders" => Screen::Shaders,
             "playing" => Screen::Playing,
             "convert" => Screen::ConvertAsk,
+            "dlss" => Screen::DlssConfirm,
+            "cache" => Screen::CacheFolder,
+            "cache-missing" => Screen::CacheMissing,
+            "uninstall-prism5" => Screen::PrismUninstall,
             _ => return None,
         })
     }
 
     /// A list screen (rows from `App::page`).
     fn is_list(self) -> bool {
-        !matches!(self, Screen::Home | Screen::Playing | Screen::Converting | Screen::Installing)
+        !matches!(self, Screen::Home | Screen::Playing | Screen::Converting | Screen::Installing | Screen::CacheMoving)
     }
 
     /// The row of the page it was opened from that opens it (chosen again on Back).
@@ -105,6 +120,10 @@ impl Screen {
             Screen::SteamConfirm => "steam-add",
             Screen::ResetConfirm => "reset",
             Screen::UninstallConfirm => "uninstall",
+            Screen::DlssConfirm => "dlss-get",
+            Screen::CacheFolder => "cache",
+            Screen::CacheConfirm => "cache-move",
+            Screen::PrismUninstall => "uninstall-prism5",
             _ => "",
         }
     }
@@ -199,6 +218,10 @@ pub struct App {
     pub(crate) restore: usize,
     /// Steam: what Add to Steam asked while Steam was open.
     pub(crate) steam: crate::steam_ui::SteamState,
+    /// The next Play is in the game's safe mode (Windows: Play in safe mode).
+    pub(crate) safe_next: bool,
+    /// Windows only: NVIDIA's DLSS file, the shader cache folder's move, Uninstall PriSm5.
+    pub(crate) win: crate::windows_ui::WinState,
 }
 
 impl App {
@@ -256,6 +279,8 @@ impl App {
             saves_view: None,
             restore: 0,
             steam: Default::default(),
+            safe_next: false,
+            win: Default::default(),
         };
         if let Some(l) = single {
             let c3 = ctx.clone();
@@ -265,6 +290,7 @@ impl App {
         if app.cfg.games.is_none() {
             app.go(Screen::Settings);
         }
+        app.windows_startup();
         app
     }
 
@@ -357,6 +383,10 @@ impl App {
             self.toast("A game is being installed. Play once it is done.");
             return;
         }
+        if self.cache_moving() {
+            self.toast("Prepared shaders and logs are being moved. Play once it is done.");
+            return;
+        }
         let Some(g) = self.games.get(self.sel) else { return };
         if let Some(p) = &g.e.problem {
             self.toast(format!("{} cannot be started: {p}", g.e.title));
@@ -367,7 +397,8 @@ impl App {
             self.row = 0;
             return;
         }
-        match crate::launch::start(&self.cfg, &self.paths, &g.e, true) {
+        let safe = std::mem::take(&mut self.safe_next);
+        match crate::launch::start(&self.cfg, &self.paths, &g.e, true, safe) {
             Ok(mut child) => {
                 let exit = Arc::new(Mutex::new(None));
                 let e2 = exit.clone();
@@ -541,6 +572,8 @@ impl App {
             Screen::Display => "display",
             Screen::Saves => "saves",
             Screen::Install => "install",
+            Screen::CacheFolder => "cache",
+            Screen::PrismUninstall => "uninstall-prism5",
             _ => "",
         };
         if id.is_empty() {
@@ -575,6 +608,11 @@ impl App {
                     if let Some(j) = &self.install {
                         j.cancel.store(true, Ordering::Relaxed);
                     }
+                }
+            }
+            Screen::CacheMoving => {
+                if matches!(a, Action::Back | Action::Options | Action::Menu) {
+                    self.cache_stop();
                 }
             }
             _ => {
@@ -678,6 +716,7 @@ impl eframe::App for App {
                 let _ = t.join();
             }
         }
+        self.windows_exit();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -688,6 +727,7 @@ impl eframe::App for App {
         self.poll_install(&ctx);
         self.poll_prepare(&ctx);
         self.poll_steam(&ctx);
+        self.poll_windows(&ctx);
         self.prepare_after_update(&ctx);
         // (A later start: this window to the front, unless a game is being played over it.)
         if self.front.swap(false, std::sync::atomic::Ordering::SeqCst) && self.screen != Screen::Playing {
@@ -745,6 +785,7 @@ impl App {
         match self.screen {
             Screen::Converting => self.draw_converting(ui, &p, r, s),
             Screen::Installing => self.draw_installing(ui, &p, r, s),
+            Screen::CacheMoving => self.draw_cache_moving(ui, &p, r, s),
             x if x.is_list() => {
                 let page = self.page(&ctx);
                 self.settle_row(&page);
@@ -963,6 +1004,7 @@ impl App {
             Screen::Home => &[(Glyph::Cross, "Play"), (Glyph::Triangle, "Options"), (Glyph::Menu, "Settings")],
             Screen::Converting => &[(Glyph::Circle, "Stop")],
             Screen::Installing => &[(Glyph::Circle, "Cancel")],
+            Screen::CacheMoving => &[(Glyph::Circle, "Stop")],
             _ => &[(Glyph::Cross, "Choose"), (Glyph::Circle, "Back")],
         };
         let mut x = r.right() - 90.0 * s;
@@ -1121,7 +1163,7 @@ impl App {
 /// A job's progress over the screen: its title, what it is doing, a bar with the bytes done, and
 /// its Stop or Cancel button; true when that button was clicked.
 #[allow(clippy::too_many_arguments)]
-fn progress_card(ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32, title: &str, what: &str, done: u64, total: u64, button: &str, stopping: bool) -> bool {
+pub(crate) fn progress_card(ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32, title: &str, what: &str, done: u64, total: u64, button: &str, stopping: bool) -> bool {
     p.rect_filled(r, 0.0, Color32::from_black_alpha(150));
     let (w, h) = (1000.0 * s, 330.0 * s);
     let card = Rect::from_center_size(r.center(), vec2(w, h));
@@ -1243,6 +1285,22 @@ fn come_forward(ctx: &egui::Context) {
                     let _: () = msg_send![app, activateIgnoringOtherApps: true];
                 }
             }
+        }
+    }
+    // Windows lets a program take the foreground only while it holds the last input: a press of
+    // Alt (sent and let go at once, as other launchers do) gives it that, then the window comes
+    // forward. (The game that just ended held the foreground.)
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE};
+        let title: Vec<u16> = crate::TITLE.encode_utf16().chain(std::iter::once(0)).collect();
+        let h = FindWindowW(std::ptr::null(), title.as_ptr());
+        if !h.is_null() {
+            keybd_event(VK_MENU as u8, 0, 0, 0);
+            keybd_event(VK_MENU as u8, 0, KEYEVENTF_KEYUP, 0);
+            ShowWindow(h, SW_RESTORE);
+            SetForegroundWindow(h);
         }
     }
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

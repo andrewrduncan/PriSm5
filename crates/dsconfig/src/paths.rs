@@ -112,7 +112,8 @@ pub fn clear_cache_pointer(user: &Path) -> std::io::Result<()> {
         _ => Ok(()),
     }
 }
-/// The runtime's and the launcher's file names as shipped (the package names the development
+/// The runtime's and PriSm5 OS's (the app that starts it; `LAUNCHER_EXE` from the launcher it
+/// replaced) file names as shipped (the package names the development
 /// build's runtime, `GAME_EXE_DEV`, `GAME_EXE`).
 #[cfg(windows)]
 pub const GAME_EXE: &str = "prism5.exe";
@@ -123,9 +124,9 @@ pub const GAME_EXE_DEV: &str = "prism5.exe";
 #[cfg(unix)]
 pub const GAME_EXE_DEV: &str = "prism5";
 #[cfg(windows)]
-pub const LAUNCHER_EXE: &str = "prism5-launcher.exe";
+pub const LAUNCHER_EXE: &str = "prism5-os.exe";
 #[cfg(unix)]
-pub const LAUNCHER_EXE: &str = "prism5-launcher";
+pub const LAUNCHER_EXE: &str = "prism5-os";
 
 /// The runtime in the folder `dir` (the launcher's): `GAME_EXE`, or in a development build's
 /// output folder `GAME_EXE_DEV`.

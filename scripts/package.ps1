@@ -1,5 +1,5 @@
 # Builds the player package:
-#   dist\PriSm5-<version>\     prism5.exe, prism5-launcher.exe, README.txt, upscalers\
+#   dist\PriSm5-<version>\     prism5-os.exe (PriSm5 OS, PriSm5's app), prism5.exe, README.txt, upscalers\
 #   dist\PriSm5-<version>.zip  (the same files, no top folder)
 # (prism5.exe is the runtime the build names prism5.exe.)
 # README.txt is the player README (with the port's copyright and license notice), then the
@@ -14,12 +14,12 @@
 # or logs, and not NVIDIA's nvngx_dlss.dll (players add their own copy).
 #   .\scripts\package.ps1 [-NoBuild] [-Pgo <profile.profdata>] [-NoUpscalers] [-Upscalers <dir>]
 # -Pgo: prism5.exe built with that profile (profile-guided optimization from scripts\pgo.ps1;
-# the launcher without it).
+# PriSm5 OS without it).
 # The "upscalers" folder: XeSS, NVIDIA Streamline and FSR as their makers ship them, with their
 # license texts, from local-data\upscalers (scripts\upscalers.ps1); each DLL must carry a valid
 # signature. -NoUpscalers leaves it out.
 # Note: do not use ErrorActionPreference=Stop here; cargo writes progress to stderr.
-param([switch]$NoBuild, [string]$Pgo, [switch]$NoUpscalers, [string]$Upscalers, [string]$SigningKey = $env:REGALIANT_SIGNING_KEY)
+param([switch]$NoBuild, [string]$Pgo, [switch]$NoUpscalers, [string]$Upscalers)
 $root = Split-Path -Parent $PSScriptRoot
 $target = 'x86_64-pc-windows-msvc'
 $ver = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
@@ -53,12 +53,12 @@ if (-not $NoBuild) {
       }
       Write-Host "PGO: the profile names this build's functions ($got)"
       $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
-      & $cargo build --profile dist --locked --target $target -p launcher 2>&1 | ForEach-Object { "$_" }
+      & $cargo build --profile dist --locked --target $target -p os 2>&1 | ForEach-Object { "$_" }
       $code = $LASTEXITCODE
     }
   } else {
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
-    & $cargo build --profile dist --locked --target $target -p prism5 -p launcher 2>&1 | ForEach-Object { "$_" }
+    & $cargo build --profile dist --locked --target $target -p prism5 -p os 2>&1 | ForEach-Object { "$_" }
     $code = $LASTEXITCODE
   }
   Pop-Location
@@ -72,13 +72,13 @@ $bin = Join-Path $root "target\$target\dist"
 $name = "PriSm5-$ver"
 $dist = Join-Path $root 'dist'
 $final = Join-Path $dist $name
-# (Built in a fresh staging folder, then swapped in: a launcher still running from the previous
+# (Built in a fresh staging folder, then swapped in: PriSm5 OS still running from the previous
 # package locks its file, and the zip must not take that one.)
 $out = Join-Path $dist ".stage-$name"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out -ErrorAction Stop }
 New-Item -ItemType Directory -Force $out | Out-Null
 # Shipped name = built name.
-$programs = [ordered]@{ 'prism5.exe' = 'prism5.exe'; 'prism5-launcher.exe' = 'prism5-launcher.exe' }
+$programs = [ordered]@{ 'prism5.exe' = 'prism5.exe'; 'prism5-os.exe' = 'prism5-os.exe' }
 foreach ($f in $programs.Keys) {
   $src = Join-Path $bin $programs[$f]
   if (-not (Test-Path $src)) { Write-Host "missing $src"; exit 1 }
@@ -87,7 +87,7 @@ foreach ($f in $programs.Keys) {
 }
 # The upscalers' libraries and their licenses (an allowlist of names). DLSS itself,
 # nvngx_dlss.dll, and its frame generation, nvngx_dlssg.dll, are not among them: they are under
-# NVIDIA's own license, so players add their own (the launcher downloads DLSS's on consent).
+# NVIDIA's own license, so players add their own (PriSm5 OS downloads DLSS's on consent).
 # Streamline's frame generation plugins (sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll) are left out
 # while the game leaves frame generation out (0.1.10: the game's framegen::enabled).
 $upNames = @(
@@ -196,7 +196,7 @@ function Get-BuildId([string]$path) {
 $buildId = Get-BuildId (Join-Path $bin 'prism5.exe')
 $symDir = Join-Path $dist "symbols\$name-$buildId"
 New-Item -ItemType Directory -Force $symDir | Out-Null
-foreach ($f in 'prism5.exe', 'prism5.pdb', 'prism5-launcher.exe', 'prism5_launcher.pdb') {
+foreach ($f in 'prism5.exe', 'prism5.pdb', 'prism5-os.exe', 'prism5_os.pdb') {
   $src = Join-Path $bin $f
   if (Test-Path $src) { Copy-Item $src $symDir -Force } else { Write-Host "no $f to keep in $symDir (a player's stacks then cannot be read)" }
 }
@@ -219,24 +219,3 @@ if (-not (Test-Path $final)) {
 }
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
 Write-Host ("package {0}: {1} files, {2:N1} MB; zip {3:N1} MB, SHA-256 {4}; build {5}, symbols in {6}" -f $out, $count, ($size / 1MB), ((Get-Item $zip).Length / 1MB), $hash, $buildId, $symDir)
-# The update signature (docs/UPDATES.md): the zip signed with the update key (Ed25519; its private
-# half is the publisher's and never in Git: -SigningKey <file>, or REGALIANT_SIGNING_KEY), then
-# checked against the public key the launcher holds. Launchers from 0.1.9 on offer a release as
-# an update only with its <zip>.sig.
-$key = $SigningKey
-$pub = Join-Path $root 'crates\launcher\update-public-key.pem'
-$sig = "$zip.sig"
-if (Test-Path $sig) { Remove-Item -Force $sig }
-$openssl = @((Get-Command openssl -ErrorAction SilentlyContinue).Source, 'C:\Program Files\Git\usr\bin\openssl.exe', 'C:\Program Files\Git\mingw64\bin\openssl.exe') | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
-if (-not $key -or -not (Test-Path $key)) {
-  Write-Host "no update key (-SigningKey): the zip is not signed, and launchers will not offer it as an update"
-} elseif (-not $openssl) {
-  Write-Host "no openssl found (Git for Windows has one): the zip is not signed"; exit 1
-} else {
-  & $openssl pkeyutl -sign -inkey $key -rawin -in $zip -out $sig
-  $verified = (& $openssl pkeyutl -verify -pubin -inkey $pub -rawin -in $zip -sigfile $sig 2>&1) -join ' '
-  if (-not (Test-Path $sig) -or (Get-Item $sig).Length -ne 64 -or $verified -notmatch 'Signature Verified Successfully') {
-    Write-Host "the zip's signature does not check against the launcher's key ($verified)"; exit 1
-  }
-  Write-Host "signed: $sig (checked against the launcher's key)"
-}

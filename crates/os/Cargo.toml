@@ -31,11 +31,13 @@ libc = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 sdl3 = { version = "0.22", features = ["use-pkg-config"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(not(target_os = "linux"))'.dependencies]
 sdl3 = { version = "0.22", features = ["build-from-source-static"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 # (Coming forward when a game ends: `app::come_forward`.)
 objc2 = "0.6"
 
-# (The top bar's clock.)
+# (The top bar's clock; coming forward when a game ends.)
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }

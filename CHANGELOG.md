@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0
+
+### PriSm5 OS is PriSm5's one app
+
+- PriSm5 OS takes in the setup app and, on Windows, the launcher: every package now holds
+  PriSm5 OS and the game (`prism5-os.exe` and `prism5.exe` on Windows, PriSm5 OS.app on macOS,
+  `prism5-os` and `prism5` on Linux). `prism5-setup` and `prism5-launcher.exe` are gone.
+- A game's options: **Install as an app** (a Mac app, a Linux app-menu entry or a Windows
+  Start menu entry, with its own copy of the game, Compact or Folder copy), **Add to Steam**
+  (a non-Steam game with the game's icon and background; it starts the installed app, or plays
+  the copy in place with `prism5-os --play`; Steam is closed and reopened for it after asking),
+  **Prepare shaders** (progress, stop and resume, threads, level tour, prepare after an update),
+  **Saves** (restore backups, import, open the folders) and ownership of add-on content.
+- Settings: the saves folder shared by every way of playing, **Display settings** (window mode,
+  resolution and refresh rate, upscaler, render resolution, frame rate cap, settings suggested
+  for this computer, reset), **This computer**, Open logs. On Windows also the NVIDIA DLSS
+  download, moving the shader cache folder, and Uninstall PriSm5.
+- Lists move with the controller and keyboard: choices change with left and right.
+- Windows: PriSm5 OS starts games (with `--app`), reads controllers through SDL3 and comes back
+  to the front when a game ends.
+- Command line: `--play`, `--check`, `--prepare`, `--convert`.
+
 ## 0.2.0
 
 ### PriSm5 OS

@@ -16,14 +16,18 @@ pub fn log_file(paths: &Paths, e: &Entry) -> PathBuf {
 
 /// Starts the game `e`. `home_screen`: started from PriSm5 OS's home screen, which it goes back
 /// to (the game's panel offers Quit to PriSm5 OS); else from a shortcut (`prism5-os --play`, a
-/// Steam entry), where quitting ends it.
-pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool) -> Result<Child, String> {
+/// Steam entry), where quitting ends it. `safe_mode`: one start in the game's safe mode (a window,
+/// the default settings, no upscaler; Windows only, `setup_core::launch::HAS_SAFE_MODE`).
+pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool, safe_mode: bool) -> Result<Child, String> {
     let program = cfg.program_for(paths);
     if !program.is_file() {
         return Err(format!("PriSm5 was not found at {}. Choose it in Settings.", program.display()));
     }
     let mut cmd = Command::new(&program);
     cmd.arg("--app").arg(&e.path);
+    if safe_mode && setup_core::launch::HAS_SAFE_MODE {
+        cmd.arg("--safe-mode");
+    }
     if let Some(dir) = e.path.parent() {
         cmd.env("DS_READONLY_ROOTS", dir).current_dir(program.parent().unwrap_or(dir));
     }
@@ -38,6 +42,10 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool) -> Resul
     if let Some(home) = cfg.saves_for(e.stem()) {
         std::fs::create_dir_all(&home).map_err(|err| format!("{}: {err}", home.display()))?;
         cmd.env("DSPORT_HOME", home);
+    } else {
+        // (Windows' installed layout: the shader cache folder PriSm5 OS uses, as the launcher
+        // handed it over.)
+        setup_core::cachemove::hand_over(&mut cmd, paths);
     }
     if cfg!(target_os = "macos") {
         cmd.env("ROSETTA_ADVERTISE_AVX", "1");
