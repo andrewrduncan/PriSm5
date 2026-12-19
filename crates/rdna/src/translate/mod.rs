@@ -4985,7 +4985,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let sg = ranked.unwrap_or(sg);
     let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
     // A single wave in subgroups of 64 whose cross-lane operations they cover: no lockstep.
-    let wave_plan = if lockstep && (one_wave || native_waves()) && spec.wave_sg64 && !spec.partial { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
+    let wave_plan = if lockstep && (one_wave || native_waves()) && spec.wave_sg64 && !spec.partial && !spec.ngg_mesh { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
     let lockstep = lockstep && wave_plan.is_none();
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
@@ -4996,8 +4996,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let needs_masks = || crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots) || crate::wavemask::lane_arith_exec(code) || crate::wavemask::lane_patterns(code, spec.wave64);
     // A workgroup of several waves that needs whole masks: each wave one subgroup (of 64 lanes
     // for a wave64, of the 32 every compute program has for a wave32).
-    // (A mesh stage's program opens by turning on its lanes: no mask read.)
-    let masked_waves = spec.stage == Stage::Compute && !spec.ngg_mesh && !one_wave && !exact_waves && needs_masks();
+    // (A mesh stage's program opens by turning on its lanes: no mask read. One that reads masks
+    // as values, a geometry half counting its output with ballots (GT7's text), runs in real
+    // waves where its subgroups are its waves of 64, `Spec::wave_sg64`.)
+    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || spec.wave_sg64) && !one_wave && !exact_waves && needs_masks();
     let masked_waves_why = if masked_waves { real_waves_refusal(spec, code, structured, one_wave) } else { None };
     // So does any other program that would run in lockstep: no workgroup barriers for its lanes.
     let real_waves = (masked_waves && masked_waves_why.is_none())
@@ -11224,6 +11226,34 @@ pub(crate) mod tests {
         // The spec keeps the offset through its words.
         let w = spec.to_words();
         assert_eq!(Spec::from_words(&w).unwrap().fused_back, 0x100, "{w}");
+    }
+
+    /// A mesh stage whose program counts lanes with a ballot (a geometry half sizing its output,
+    /// GT7's text) runs in real waves where its subgroups are waves of 64 (`Spec::wave_sg64`): the
+    /// translation asks for them, so the count is the wave's and not 1 per thread.
+    #[test]
+    fn a_mesh_stage_counting_lanes_runs_in_real_waves() {
+        // v_cmp_lg_u32 vcc, 0, v0; s_bcnt1_i32_b64 s4, vcc; s_mov_b32 m0, 0x1003;
+        // s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3 done; s_endpgm
+        let words = [0x7D8A_0080, 0xBE84_106A, 0xBEFC03FF, 0x0000_1003, 0xBF900009, 0xF8000941, 0x0000_0000, 0xF80008CF, 0x0302_0100, 0xBF810000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(&names[..2], ["v_cmp_lg_u32", "s_bcnt1_i32_b64"], "{names:?}");
+        let plan = crate::analysis::analyze(&code, 8, 8);
+        let mut spec = cs_spec([mesh::NGG_THREADS, 1, 1]);
+        spec.stage = Stage::Vertex;
+        spec.user_sgprs = 8;
+        spec.user_base = 8;
+        spec.ngg_mesh = true;
+        spec.wave64 = true;
+        spec.wave_sg64 = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        assert!(asks_wave_subgroups(&out.spirv), "real waves: subgroups of 64 asked for");
+        // Without subgroups of 64: as before.
+        spec.wave_sg64 = false;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(!asks_wave_subgroups(&out.spirv));
     }
 
     /// GLOBAL with a 64-bit VGPR address (SADDR off) and an s_load from an address only known when
