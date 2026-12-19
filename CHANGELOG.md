@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- Cards with little video memory (8 GB): Demon's Souls could draw a ruined picture in 0.3.0, as images
+  were left out for want of memory. Video memory and the system memory the card uses now each keep a
+  reserve of their own, and what has not been used for a while is given back first.
+- Linux: the GPU is set up at the game's first GPU work again, not at the start, which took more
+  video memory.
+
+### macOS (Metal)
+
+- Clip and cull distances, as on Vulkan since 0.3.0 (Metal has no cull distance: those clip).
+- Indirect draws of rect lists and triangle fans are drawn (they were skipped); clip distances in
+  rect lists.
+- A texture's MIN_LOD (where its mips' streaming stops the sampling) clamps its samplers.
+- Big shader compiles a few at a time (`DS_BIG_COMPILES`, `DS_COMPILE_WORKERS`), and the mirror
+  (`DS_RESIDENT=2`) kept within the GPU-side memory budget, as on Vulkan.
+
+## 0.3.0
+
+### One app
+
+- PriSm5 takes in the setup app and, on Windows, the launcher: every package now holds
+  PriSm5 and the game (`prism5-os.exe` and `prism5.exe` on Windows, PriSm5.app on macOS,
+  `prism5-os` and `prism5` on Linux). `prism5-setup` and `prism5-launcher.exe` are gone.
+- A game's options: **Install as an app** (a Mac app, a Linux app-menu entry or a Windows
+  Start menu entry, with its own copy of the game, Compact or Folder copy), **Add to Steam**
+  (a non-Steam game with the game's icon and background; it starts the installed app, or plays
+  the copy in place with `prism5-os --play`; Steam is closed and reopened for it after asking),
+  **Prepare shaders** (progress, stop and resume, threads, level tour, prepare after an update),
+  **Saves** (restore backups, import, open the folders) and ownership of add-on content.
+- Settings: the saves folder shared by every way of playing, **Display settings** (window mode,
+  resolution and refresh rate, upscaler, render resolution, frame rate cap, settings suggested
+  for this computer, reset), **This computer**, Open logs. On Windows also the NVIDIA DLSS
+  download, moving the shader cache folder, and Uninstall PriSm5.
+- Lists move with the controller and keyboard: choices change with left and right.
+- Windows: PriSm5 starts games (with `--app`), reads controllers through SDL3 and comes back
+  to the front when a game ends.
+- Command line: `--play`, `--check`, `--prepare`, `--convert`.
+
 ### Ray tracing
 
 - On AMD cards under RADV with the patch in `drivers/radv-bvh`, PS5 ray tests run as the card's
@@ -51,28 +88,6 @@
   reported as success. Windows: PriSm5 has its icon, a Monitor choice, and prints in a terminal.
 - Packages read in order are read ahead fully, for several files at once; a damaged package with
   a huge block count is refused instead of stopping a debug build.
-
-## 0.3.0
-
-### PriSm5 OS is PriSm5's one app
-
-- PriSm5 OS takes in the setup app and, on Windows, the launcher: every package now holds
-  PriSm5 OS and the game (`prism5-os.exe` and `prism5.exe` on Windows, PriSm5 OS.app on macOS,
-  `prism5-os` and `prism5` on Linux). `prism5-setup` and `prism5-launcher.exe` are gone.
-- A game's options: **Install as an app** (a Mac app, a Linux app-menu entry or a Windows
-  Start menu entry, with its own copy of the game, Compact or Folder copy), **Add to Steam**
-  (a non-Steam game with the game's icon and background; it starts the installed app, or plays
-  the copy in place with `prism5-os --play`; Steam is closed and reopened for it after asking),
-  **Prepare shaders** (progress, stop and resume, threads, level tour, prepare after an update),
-  **Saves** (restore backups, import, open the folders) and ownership of add-on content.
-- Settings: the saves folder shared by every way of playing, **Display settings** (window mode,
-  resolution and refresh rate, upscaler, render resolution, frame rate cap, settings suggested
-  for this computer, reset), **This computer**, Open logs. On Windows also the NVIDIA DLSS
-  download, moving the shader cache folder, and Uninstall PriSm5.
-- Lists move with the controller and keyboard: choices change with left and right.
-- Windows: PriSm5 OS starts games (with `--app`), reads controllers through SDL3 and comes back
-  to the front when a game ends.
-- Command line: `--play`, `--check`, `--prepare`, `--convert`.
 
 ## 0.2.0
 

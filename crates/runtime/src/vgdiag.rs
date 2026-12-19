@@ -64,6 +64,7 @@ fn flip() -> u64 {
     crate::gpu::FRAMES.load(Ordering::Relaxed)
 }
 
+guest! {
 /// The per-frame update before the active entity list is hashed (every frame VG is active):
 /// a held enable goes back once its scene has kept the generation `hold_frames()` frames; with
 /// `DS_VG_DIAG`, the list is logged when it changes.
@@ -123,7 +124,9 @@ pub extern "sysv64" fn list_hook(regs: *const u64, _arg: u32) {
         );
     }
 }
+}
 
+guest! {
 /// The scene's model numbering reset (a new generation): the hold starts when the scene was
 /// just made (generation 0 before) or a hold is still on (a reset again within it: the
 /// starburst's two numberings two frames apart). Resets in play (the active entities change
@@ -152,6 +155,7 @@ pub extern "sysv64" fn reset_hook(regs: *const u64, _arg: u32) {
         crate::info!("vg scene: numbering reset {n} at flip {} (context {ctx:#x}, generation {old:#x} -> {new:#x}{})", flip(), if held { "; spawning held" } else { "" });
     }
 }
+}
 
 fn rd64(a: u64) -> u64 {
     unsafe { (a as *const u64).read_volatile() }
@@ -169,6 +173,7 @@ fn rd32(a: u64) -> u32 {
 /// last one seen, and the count of branches taken.
 static CELL_BRANCHES: AtomicU64 = AtomicU64::new(0);
 static LAST_CELL: AtomicU64 = AtomicU64::new(u64::MAX);
+guest! {
 pub extern "sysv64" fn cell_hook(regs: *const u64, _arg: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
     let (rcx, rdi) = (r(1), r(7));
@@ -192,6 +197,7 @@ pub extern "sysv64" fn cell_hook(regs: *const u64, _arg: u32) {
             CELL_BRANCHES.load(Ordering::Relaxed)
         );
     }
+}
 }
 
 /// The status report's line.
@@ -227,6 +233,7 @@ fn pool_size() -> u32 {
     *P.get_or_init(|| std::env::var("DS_VG_POOL").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0x60000).min(0x20_0000))
 }
 
+guest! {
 /// After the constructor's budget stores (eboot+0xa54223, `mov r13,[r12+28h]`; r12 the
 /// object): the pool's size raised before anything allocates from it.
 pub extern "sysv64" fn pool_hook(regs: *const u64, _arg: u32) {
@@ -244,7 +251,9 @@ pub extern "sysv64" fn pool_hook(regs: *const u64, _arg: u32) {
     POOL.store(want, Ordering::Relaxed);
     crate::info!("vg pool: instance pool {cur} -> {want} instances ({} -> {} MiB)", cur as u64 * 48 >> 20, want as u64 * 48 >> 20);
 }
+}
 
+guest! {
 /// The rebuild's spawn enable store (`mov [r15+1],al`): during a hold, al = 0 and the
 /// title's value kept for `list_hook` to put back. (The hook trampoline restores the
 /// registers from the block the handler sees, so the change reaches the instruction.)
@@ -273,4 +282,5 @@ pub extern "sysv64" fn enable_hook(regs: *const u64, _arg: u32) {
             crate::info!("vg scene: spawning held at flip {} for {} frame(s)", flip(), hold_frames());
         }
     }
+}
 }

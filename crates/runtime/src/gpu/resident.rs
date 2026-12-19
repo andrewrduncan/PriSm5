@@ -2239,10 +2239,19 @@ fn alloc_system_block(_m: &Mirror) -> Option<PageMem> {
     None
 }
 
-/// A placement heap of BLOCK bytes (its id as the page memory's handle).
+/// A placement heap of BLOCK bytes (its id as the page memory's handle). Past this process's
+/// GPU-side budget it is refused rather than taking more of the Mac's memory, as on Vulkan
+/// (issue #27).
 #[cfg(gpu_metal)]
 fn alloc_block_now(_m: &Mirror) -> Result<PageMem, String> {
     use ash::vk::Handle as _;
+    if let Some((used, budget)) = hal::device_budget()
+        && budget > 0
+        && used.saturating_add(BLOCK) > budget
+    {
+        super::images::note_pressure();
+        return Err(format!("Metal placement heap (mirror block): refused, past this process's GPU-side budget ({} of {} MiB)", used >> 20, budget >> 20));
+    }
     hal::metal::backend::sparse_block(BLOCK).map(PageMem::from_raw)
 }
 

@@ -1156,6 +1156,7 @@ pub(crate) fn reap_dead_images(most: u64) -> u64 {
     };
     let bytes = ready.iter().map(|i| i.bytes).sum();
     for img in ready {
+        super::images::forget_floors(&img.views);
         for &v in &img.views {
             <hal::B as hal::Backend>::destroy_view(v);
         }
@@ -7449,8 +7450,8 @@ fn table_hits(spec: &rdna::translate::Spec, i: usize, entries: &[Option<super::d
     Some(infos)
 }
 
-/// The samplers of a stage's views whose first levels hold no memory (`images::view_floor`,
-/// textures made without their top levels where views have no least level of detail): each
+/// The samplers of a stage's views with a floor (`images::view_floor`, where views have no least
+/// level of detail: textures made without their top levels, T#s with a MIN_LOD): each
 /// sampler its instructions pair with such a view (`Output::sampler_images`) is bound as one whose
 /// least level of detail keeps off those levels (the most any of its views needs), from this
 /// thread's memo without `im`. False: one was not there, or a view of such a texture is read
@@ -12107,6 +12108,12 @@ fn batch_seg_lines() -> String {
     s
 }
 
+/// A profiled program's content hash, as the reports show it ("" when it is gone): titles place
+/// their programs elsewhere each run, so two runs' reports are matched by it.
+fn code_label(addr: u64) -> String {
+    shaders::program(addr).map(|(_, h)| format!("; code {h:016x}")).unwrap_or_default()
+}
+
 /// The segment profile's lines (`seg_stamps`).
 fn seg_lines() -> String {
     let t: Vec<u64> = SEG_TOTAL.iter().map(|c| c.load(Ordering::Relaxed)).collect();
@@ -12123,7 +12130,7 @@ fn seg_lines() -> String {
         let top = std::env::var("DS_PROFILE_TOP").ok().and_then(|x| x.parse().ok()).unwrap_or(30usize).max(30);
         for (k, x) in v.iter().take(top) {
             let what = if **k & DRAW_KEY != 0 { format!("draws {:#x}", **k & !DRAW_KEY) } else { format!("cs {:#x}", **k) };
-            s.push_str(&format!("      {what}: {} ms, {} commands, {:.1} us each\n", x[0] / 1_000_000, x[1], x[0] as f64 / x[1].max(1) as f64 / 1000.0));
+            s.push_str(&format!("      {what}: {} ms, {} commands, {:.1} us each{}\n", x[0] / 1_000_000, x[1], x[0] as f64 / x[1].max(1) as f64 / 1000.0, code_label(**k & !DRAW_KEY)));
         }
     }
     if let Some(m) = SEG_EMPTY.lock().as_ref() {
@@ -12768,7 +12775,7 @@ impl BindClock {
     fn start() -> Option<BindClock> {
         let trace = super::timeline::detail_mark();
         let measured = laps();
-        (measured || trace.is_some()).then(|| BindClock { trace, measured, last: unsafe { core::arch::x86_64::_rdtsc() }, acc: [0; 13] })
+        (measured || trace.is_some()).then(|| BindClock { trace, measured, last: crate::hostarch::cycles(), acc: [0; 13] })
     }
 
     fn mark(c: &mut Option<BindClock>, k: usize) {
@@ -12779,7 +12786,7 @@ impl BindClock {
                 c.trace = super::timeline::detail_mark();
             }
             if c.measured {
-                let now = unsafe { core::arch::x86_64::_rdtsc() };
+                let now = crate::hostarch::cycles();
                 c.acc[k] += now.wrapping_sub(c.last);
                 c.last = now;
             }
@@ -12797,7 +12804,7 @@ impl Drop for BindClock {
     fn drop(&mut self) {
         super::timeline::detail_lap(self.trace, "bind/images and samplers");
         if !self.measured { return; }
-        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        let now = crate::hostarch::cycles();
         self.acc[10] += now.wrapping_sub(self.last);
         self.acc[12] += 1;
         let k = BIND_PLACE.with(|f| f.get()) as usize;
@@ -12858,7 +12865,7 @@ struct PreClock {
 
 impl PreClock {
     fn start() -> Option<PreClock> {
-        laps().then(|| PreClock { t0: unsafe { core::arch::x86_64::_rdtsc() }, k: 0 })
+        laps().then(|| PreClock { t0: crate::hostarch::cycles(), k: 0 })
     }
 
     fn set(c: &mut Option<PreClock>, k: usize) {
@@ -12870,7 +12877,7 @@ impl PreClock {
 
 impl Drop for PreClock {
     fn drop(&mut self) {
-        let dt = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(self.t0);
+        let dt = crate::hostarch::cycles().wrapping_sub(self.t0);
         // (A call outside a stage's binding counts in the class of the
         // stage bound last.)
         let c = BIND_PLACE.with(|f| f.get()) as usize;
@@ -13304,7 +13311,7 @@ fn sync_part(k: usize, t: &mut u64) {
     if *t == 0 {
         return;
     }
-    let now = unsafe { core::arch::x86_64::_rdtsc() };
+    let now = crate::hostarch::cycles();
     let d = now.wrapping_sub(*t);
     *t = now;
     SYNC_PARTS_LOCAL.with(|c| {
@@ -14250,11 +14257,12 @@ pub fn shader_profile() -> String {
         s.push_str(&l);
     }
     let top = std::env::var("DS_PROFILE_TOP").ok().and_then(|x| x.parse().ok()).unwrap_or(15);
+    let code = code_label;
     for (a, x) in v.iter().take(top) {
         let n = x[0].max(1);
         if **a & DRAW_KEY != 0 {
             let tests = PS_TESTS.lock().as_ref().and_then(|m| m.get(&(**a & !DRAW_KEY)).copied()).map(|t| format!(" (depth tests before as asked {}, as allowed {}, after {} / with the LOD statistics {} / as it writes memory {})", t[0], t[1], t[2], t[4], t[3])).unwrap_or_default();
-            s.push_str(&format!("      draws with shader {:#x}: {} draws, {} us each{tests}\n", **a & !DRAW_KEY, x[0], x[1] / 1000 / n));
+            s.push_str(&format!("      draws with shader {:#x}: {} draws, {} us each{tests}{}\n", **a & !DRAW_KEY, x[0], x[1] / 1000 / n, code(**a & !DRAW_KEY)));
             if let Some(l) = placement_line(**a) {
                 // Buffers of the vertex stage, then of the pixel stage.
                 let rest = l.split_once("; buffers:").map(|(_, r)| r).unwrap_or("");
@@ -14262,7 +14270,7 @@ pub fn shader_profile() -> String {
                 s.push('\n');
             }
         } else {
-            s.push_str(&format!("      cs {a:#x}: {} dispatches, {} us each (+ copies {} / {} us)\n", x[0], x[1] / 1000 / n, x[2] / 1000 / n, x[3] / 1000 / n));
+            s.push_str(&format!("      cs {a:#x}: {} dispatches, {} us each (+ copies {} / {} us){}\n", x[0], x[1] / 1000 / n, x[2] / 1000 / n, x[3] / 1000 / n, code(**a)));
             if let Some(l) = placement_line(**a) {
                 s.push_str(&l);
                 s.push('\n');
@@ -15093,7 +15101,7 @@ fn join_fine_on() -> bool {
 #[inline]
 fn tsc() -> u64 {
     if join_fine_on() {
-        unsafe { core::arch::x86_64::_rdtsc() }
+        crate::hostarch::cycles()
     } else {
         0
     }
@@ -18009,9 +18017,9 @@ impl Exec {
         }
         if laps() {
             PLACE_HOW.with(|c| c.set(2));
-            let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+            let t0 = crate::hostarch::cycles();
             let r = self.fe2_place_memo(base, size, written);
-            place_memo_time(PLACE_HOW.with(|c| c.get()), unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+            place_memo_time(PLACE_HOW.with(|c| c.get()), crate::hostarch::cycles().wrapping_sub(t0));
             return r;
         }
         self.fe2_place_memo(base, size, written)
@@ -18362,22 +18370,22 @@ impl Exec {
             }
             None => false,
         };
-        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let t0 = crate::hostarch::cycles();
         let r = self.fe2_place_inner(base, size, written);
         if same {
-            super::fe2::note_repeat_cycles(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+            super::fe2::note_repeat_cycles(crate::hostarch::cycles().wrapping_sub(t0));
         }
-        super::fe2::note_place(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+        super::fe2::note_place(crate::hostarch::cycles().wrapping_sub(t0));
         r
     }
 
     fn fe2_place_inner(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
         use super::resident::{MIRROR_BASE, PAGE};
         // (Parts timed for `DS_FE2_CALLERS`.)
-        let tsc = || if super::fe2::callers_on() { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
+        let tsc = || if super::fe2::callers_on() { crate::hostarch::cycles() } else { 0 };
         let t0 = tsc();
         let lp = laps();
-        let rd = || if lp { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
+        let rd = || if lp { crate::hostarch::cycles() } else { 0 };
         let m0 = rd();
         let (mbuf, _) = super::resident::mirror_buffer()?;
         let end = base.checked_add(size)?;
@@ -18562,7 +18570,7 @@ impl Exec {
             self.submit_behind(s);
         }
         if lp {
-            miss_parts(m1.wrapping_sub(m0), m2.wrapping_sub(m1), super::fe2::last_fine(), unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(m2));
+            miss_parts(m1.wrapping_sub(m0), m2.wrapping_sub(m1), super::fe2::last_fine(), crate::hostarch::cycles().wrapping_sub(m2));
         }
         if t0 != 0 {
             super::fe2::note_place_parts(t1.wrapping_sub(t0), t2.wrapping_sub(t1), tb, tsc().wrapping_sub(t3));
@@ -18632,7 +18640,7 @@ impl Exec {
     fn fe2_gpu_ranges_in(&mut self, found: &shaders::Found, addr: u64, user: &[u32], loads: &mut Vec<(u64, u64)>, ranges: &mut Vec<(u64, u64)>, reads: &mut Vec<(u64, u64)>) -> Result<(), usize> {
         use super::resident::PAGE;
         // (Parts timed with `DS_STEP_LAPS`: `F3_LAPS`.)
-        let tsc = || if laps() { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
+        let tsc = || if laps() { crate::hostarch::cycles() } else { 0 };
         let t0 = tsc();
         let r = shaders::gpu_chain_ranges(addr, &found.tr.plan, &found.tr.spec, user, loads, ranges, reads);
         let t1 = tsc();
@@ -19557,7 +19565,7 @@ impl Exec {
         let off = self.pre_used.next_multiple_of(self.ring_align);
         let Some((src, start, _)) = span(al, n) else { return None };
         // (Profiling: why no shared copy served it; left out of the clock.)
-        let t_why = clk.as_ref().map(|_| unsafe { core::arch::x86_64::_rdtsc() });
+        let t_why = clk.as_ref().map(|_| crate::hostarch::cycles());
         let why = if !profiling() {
             0
         } else if share {
@@ -19566,7 +19574,7 @@ impl Exec {
             9
         };
         if let (Some(c), Some(t)) = (clk.as_mut(), t_why) {
-            c.t0 = c.t0.wrapping_add(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t));
+            c.t0 = c.t0.wrapping_add(crate::hostarch::cycles().wrapping_sub(t));
         }
         let shared = if share { super::precache::insert(base, size, n) } else { None };
         // The batch's own segment for copies not shared.
@@ -21314,9 +21322,9 @@ impl Exec {
         if !laps() {
             return self.sync_for(reads, why);
         }
-        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let t0 = crate::hostarch::cycles();
         let r = self.sync_for(reads, why);
-        sync_time(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+        sync_time(crate::hostarch::cycles().wrapping_sub(t0));
         r
     }
 
@@ -21395,7 +21403,7 @@ impl Exec {
 
     fn sync_for_full(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
         self.sync_why = why;
-        let mut tp = if laps() { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
+        let mut tp = if laps() { crate::hostarch::cycles() } else { 0 };
         self.sync_t = tp;
         // (Front end 4's held pages read on the CPU: released first.)
         super::fe2::c4_release_reads(reads);
@@ -23914,6 +23922,9 @@ impl Exec {
         // entry), apart from the SGPR data written below.
         // (Borrowed: its reference count is one line all the recording threads would write.)
         let found = &*p.found;
+        if found.tr.atomic64_fallbacks != [0; 3] {
+            super::shaders::note_atomic64_run();
+        }
         let facts = super::record_opts::static_bind().then_some(found.tr.binding_facts);
         if self.held {
             self.held_reads.extend_from_slice(&found.reads);
@@ -24619,7 +24630,7 @@ impl Exec {
             }
             // (Textures without their top levels, `images::dropped`: their samplers keep off those
             // levels; a texel read of one goes the long way, which makes it whole.)
-            all && (!super::images::dropping() || floor_samplers(&found.tr.out, &found.resources, &mut bound, None).unwrap_or(false))
+            all && (!super::images::floors_on() || floor_samplers(&found.tr.out, &found.resources, &mut bound, None).unwrap_or(false))
         };
         self.bind_note = Some((gens, memo));
         if memo {
@@ -24786,7 +24797,7 @@ impl Exec {
                     _ => {}
                 }
             }
-            if super::images::dropping() {
+            if super::images::floors_on() {
                 floor_samplers(&found.tr.out, &found.resources, &mut bound, Some(&mut *im))?;
             }
             Ok(())

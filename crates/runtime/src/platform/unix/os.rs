@@ -30,7 +30,8 @@ pub const PAGE_EXECUTE_READ: u32 = 0x20;
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 pub const PAGE_GUARD: u32 = 0x100;
-const PAGE: usize = 4096;
+/// The host page (`vm::PAGE`: 16 KiB on ARM macOS).
+const PAGE: usize = crate::platform::vm::PAGE;
 fn prot(p: u32) -> i32 {
     match p & 0xff {
         PAGE_READONLY => libc::PROT_READ,

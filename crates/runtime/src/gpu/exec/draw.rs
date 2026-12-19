@@ -185,6 +185,8 @@ pub(super) struct DrawDelta {
 #[derive(Default)]
 struct BoundImages {
     imgs: Vec<(u32, hal::DescKind, hal::ImageBinding)>,
+    /// Its image tables (`table_delta_on`).
+    img_arrays: Vec<(u32, hal::DescKind, Vec<hal::ImageBinding>)>,
     images: Vec<hal::Image>,
     stencil_views: Vec<hal::Image>,
 }
@@ -219,6 +221,7 @@ impl DrawDelta {
     pub(super) fn bind_into(&self, k: usize, b: &mut Bound) {
         let s = &self.bind[k];
         b.imgs.extend_from_slice(&s.imgs);
+        b.img_arrays.extend_from_slice(&s.img_arrays);
         b.images.extend_from_slice(&s.images);
         b.stencil_views.extend_from_slice(&s.stencil_views);
     }
@@ -227,12 +230,24 @@ impl DrawDelta {
     fn bind_same(&self, k: usize, b: &Bound) -> bool {
         let s = &self.bind[k];
         let info = |x: &(u32, hal::DescKind, hal::ImageBinding)| (x.0, x.1, hal::binding_key(&x.2));
-        s.imgs.iter().map(info).eq(b.imgs.iter().map(info)) && s.images == b.images && s.stencil_views == b.stencil_views
+        let table = |x: &(u32, hal::DescKind, Vec<hal::ImageBinding>)| (x.0, x.1, x.2.iter().map(hal::binding_key).collect::<Vec<_>>());
+        s.imgs.iter().map(info).eq(b.imgs.iter().map(info)) && s.img_arrays.iter().map(table).eq(b.img_arrays.iter().map(table)) && s.images == b.images && s.stencil_views == b.stencil_views
     }
 }
 
-/// The stages' image and sampler resources (stage << 16 | resource, the
-/// descriptor's words), into `out`: false with an image table.
+/// `DS_TABLE_DELTA=1` (off by default): draws whose stages have an image table can be buffer-delta
+/// draws too, when every entry is the draw before's. Their tables are bound again without a lookup
+/// when they came from the view memo (`tune table_views`), else looked up as for any draw.
+/// Wolverine: nearly every draw has a table, and about half of the descriptor sets written differ
+/// from the one before them in buffers only.
+fn table_delta_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TABLE_DELTA").ok().as_deref() == Some("1"))
+}
+
+/// The stages' image and sampler resources (stage << 16 | resource, for an image table's entry k
+/// also (k + 1) << 20; the descriptor's words), into `out`: false with an image table, unless
+/// `table_delta_on`.
 fn image_sig(stages: [Option<&Prepared>; 2], out: &mut Vec<(u32, [u32; 8])>) -> bool {
     out.clear();
     for (k, p) in stages.iter().enumerate() {
@@ -242,6 +257,10 @@ fn image_sig(stages: [Option<&Prepared>; 2], out: &mut Vec<(u32, [u32; 8])>) -> 
             match r {
                 Resolved::Image(t) => out.push((at, t.raw)),
                 Resolved::Sampler(w) => out.push((at | 1 << 31, [w[0], w[1], w[2], w[3], 0, 0, 0, 0])),
+                Resolved::ImageTable(e) if table_delta_on() => {
+                    // (Null entries by their absence.)
+                    out.extend(e.iter().enumerate().filter_map(|(n, t)| t.as_ref().map(|t| (at | (n as u32 + 1) << 20, t.raw))));
+                }
                 Resolved::ImageTable(_) => return false,
                 _ => {}
             }
@@ -3021,12 +3040,12 @@ impl Exec {
             s
         });
         let (mut loads, mut bufs, mut reads) = (Vec::new(), Vec::new(), Vec::new());
-        let t = unsafe { core::arch::x86_64::_rdtsc() };
+        let t = crate::hostarch::cycles();
         let mut ok = true;
         for k in 0..2 {
             ok &= shaders::gpu_chain_ranges(st[k].addr, &st[k].tr.plan, &specs[k], &st[k].user, &mut loads, &mut bufs, &mut reads).is_ok();
         }
-        let cycles = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t);
+        let cycles = crate::hostarch::cycles().wrapping_sub(t);
         c[6].fetch_add(1, Ordering::Relaxed);
         c[7].fetch_add(cycles, Ordering::Relaxed);
         if !ok {
@@ -4768,6 +4787,8 @@ impl Exec {
                     let s = &mut self.delta.bind[k];
                     s.imgs.clear();
                     s.imgs.extend_from_slice(&b.imgs);
+                    s.img_arrays.clear();
+                    s.img_arrays.extend_from_slice(&b.img_arrays);
                     s.images.clear();
                     s.images.extend_from_slice(&b.images);
                     s.stencil_views.clear();
