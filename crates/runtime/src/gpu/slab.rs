@@ -404,7 +404,7 @@ fn in_floor(ty: u32, size: u64) -> Result<Mem, String> {
 /// An image's memory in system memory, video memory being full (`vk::SYSTEM_STATS`): slower for
 /// the GPU to read and write, where an image not made leaves its draws out or wrong.
 fn system(req: vk::MemoryRequirements) -> Option<Mem> {
-    let (memory, ty) = ctx().system_alloc(req.memory_type_bits, req.size, false)?;
+    let (memory, ty) = ctx().system_alloc_in(req.memory_type_bits, req.size, false, resorting())?;
     if super::vk::SYSTEM_STATS[1].fetch_add(1, Relaxed) == 0 {
         crate::warn!("images: video memory full or under pressure: images go to system memory (memory type {ty}, the image's type bits {:#x}) while it lasts, slower to draw from than video memory", req.memory_type_bits);
     }
@@ -412,6 +412,24 @@ fn system(req: vk::MemoryRequirements) -> Option<Mem> {
     super::vk::SYSTEM_PEAK.fetch_max(now, Relaxed);
     super::vk::SYSTEM_COUNT.fetch_add(1, Relaxed);
     Some(Mem { memory, offset: 0, size: req.size, slab: SYS, ty: NO_TYPE })
+}
+
+thread_local! {
+    static LAST_RESORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `make`, an image's creation that failed, once more with all that may be had: no refusal
+/// window stands before it, and system memory is taken down to its floor (`Ctx::system_alloc_in`).
+pub fn last_resort<T>(make: impl FnOnce() -> T) -> T {
+    LAST_RESORT.set(true);
+    let r = make();
+    LAST_RESORT.set(false);
+    r
+}
+
+/// Whether this thread is in `last_resort`.
+pub fn resorting() -> bool {
+    LAST_RESORT.get()
 }
 
 /// The largest image a slab takes, bytes (None: no slabs).

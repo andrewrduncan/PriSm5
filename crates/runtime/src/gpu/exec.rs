@@ -1016,7 +1016,7 @@ fn reap_spans() {
     evict_cold_imports();
     give_back_guest();
     let t_spans = t.elapsed();
-    reap_dead_images();
+    reap_dead_images(REAP_IMAGE_BYTES);
     reap_dead_pipes();
     maybe_evict_pipes();
     let t_images = t.elapsed();
@@ -1121,9 +1121,10 @@ pub(crate) fn quiet_done(t: &mut QuietTicket) -> bool {
     matches!(t.seq, Some(s) if done_seq() >= s) && !DEVICE_LOST.load(Ordering::Relaxed)
 }
 
-fn reap_dead_images() {
+/// Destroys the dropped images no batch can name any more, `most` bytes of them about; the bytes.
+pub(crate) fn reap_dead_images(most: u64) -> u64 {
     if IMAGE_GRAVE_LEN.load(Ordering::Acquire) == 0 {
-        return;
+        return 0;
     }
     let oldest_open = EXEC_GENS.lock().iter().map(|g| g.load(Ordering::SeqCst)).min().unwrap_or(u64::MAX);
     let next = NEXT_SEQ.load(Ordering::SeqCst);
@@ -1141,7 +1142,7 @@ fn reap_dead_images() {
             if d.seq.is_none() && oldest_open >= d.generation {
                 d.seq = Some(next - 1);
             }
-            if matches!(d.seq, Some(s) if done >= s) && !lost && bytes < REAP_IMAGE_BYTES {
+            if matches!(d.seq, Some(s) if done >= s) && !lost && bytes < most {
                 let d = g.swap_remove(i);
                 bytes += d.img.bytes;
                 out.push(d.img);
@@ -1152,12 +1153,14 @@ fn reap_dead_images() {
         IMAGE_GRAVE_LEN.store(g.len() as u64, Ordering::Release);
         out
     };
+    let bytes = ready.iter().map(|i| i.bytes).sum();
     for img in ready {
         for &v in &img.views {
             <hal::B as hal::Backend>::destroy_view(v);
         }
         <hal::B as hal::Backend>::destroy_image(img.image, img.mem);
     }
+    bytes
 }
 
 /// The most image memory one reaper pass frees (`reap_dead_images`), bytes.

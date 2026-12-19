@@ -1,6 +1,6 @@
 # Texture residency: streaming instead of a cache that fills
 
-Status: design (2026-12-19), steps 1 to 3 being built on `mem-budget`; nothing here is measured
+Status: design (2026-12-19); steps 1 to 3 written behind `tune residency` (off), not run yet; nothing here is measured
 unless it says so. Paths are relative to `crates/runtime/src/gpu/`. Nothing is per title.
 
 The goal: while the player drives or flies, textures come and go without end, and video memory
@@ -169,7 +169,7 @@ simulated 8 GB card. The old marks stay behind `tune residency 0` for the compar
 |---|---|---|
 | 1 | The `residency:` line and the plot | the numbers to judge the rest by |
 | 2 | Headroom in bytes, a little each flip, order by class (3.1-3.3) | room at all times, textures of the dead memory gone |
-| 3 | Reap, drop and system memory in the same call (3.4, 1-3) | no refusal while anything can go |
+| 3 | Reap, then system memory down to its floor in the same call; the drop for the next ones by `make_room` (3.4, 1-3) | no refusal while anything can go |
 | 4 | Stand-ins and the targets' reserve (3.4, 4) | no black even then |
 | 5 | Copy-out of cold GPU-written images (3.5), slabs of their own (3.6) | 0.7-2 GiB in GTA |
 

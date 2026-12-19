@@ -130,6 +130,12 @@ impl Rate {
     }
 }
 
+/// The failed last tries for an image (`images::create_in`) are at least this far apart, ms, unless
+/// memory came free: with none left every draw asks.
+pub const RETRY_MS: u64 = 20;
+/// For the log: [images refused and tried once more in the same call, made then].
+pub static RETRIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// For the log: [textures with memory of their own dropped for the driver, slabs emptied for it],
 /// and the flips that did not get the cache.
 pub static FOR_DRIVER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];

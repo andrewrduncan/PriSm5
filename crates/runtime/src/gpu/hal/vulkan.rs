@@ -871,6 +871,7 @@ fn create_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, 
     let n = if d.format.is_compressed() { 4 } else { 1 };
     let top = d.width.div_ceil(n) as u64 * d.height.div_ceil(n) as u64 * d.depth_or_layers.max(1) as u64 * d.format.texel_bytes().max(1) as u64;
     if least >= 64 << 10
+        && !crate::gpu::slab::resorting()
         && (crate::gpu::vk::system_refusing(least) || crate::gpu::vk::images_lack_system_type())
         && !crate::gpu::vk::fits_in_floor(top)
         && !crate::gpu::slab::has_room(top)

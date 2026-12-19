@@ -2994,9 +2994,16 @@ impl Ctx {
     /// mirror, which has none on NVIDIA, kept images from it so for 250 ms at each failure). The
     /// caller counts what it placed (`SYSTEM_STATS`).
     pub fn system_alloc(&self, bits: u32, size: u64, addressed: bool) -> Option<(vk::DeviceMemory, u32)> {
+        self.system_alloc_in(bits, size, addressed, false)
+    }
+
+    /// `system_alloc`; with `last` for an image that nothing else has room for
+    /// (`slab::last_resort`): no refusal window, and without `SYSTEM_SPARE` kept free. Both heaps'
+    /// floors and the margin stand (`combined`): past them the device is lost.
+    pub fn system_alloc_in(&self, bits: u32, size: u64, addressed: bool, last: bool) -> Option<(vk::DeviceMemory, u32)> {
         use std::sync::atomic::Ordering::Relaxed;
         let ty = self.system_type(bits)?;
-        if system_refusing(size) {
+        if !last && system_refusing(size) {
             return None;
         }
         if SYSTEM_COUNT.load(Relaxed) >= system_count_limit() {
@@ -3011,7 +3018,9 @@ impl Ctx {
         // 8 GB of GTT got no fallback past 4 GB of GTT in use, and Demon's Souls no HUD for 70 s.)
         if let Some((dev, host, sizes)) = if room { self.heap_budgets() } else { None } {
             if let Some((used, budget)) = host {
-                room = used + size + SYSTEM_SPARE.max(budget / 8) <= budget;
+                // (The floor for `last`: `combined` gives no figure off Linux.)
+                let spare = if last { gtt_floor(budget) } else { SYSTEM_SPARE.max(budget / 8) };
+                room = used + size + spare <= budget;
             }
             if let Some((used, rest)) = self.combined(dev, host, sizes).1 {
                 room = room && used + size <= rest;

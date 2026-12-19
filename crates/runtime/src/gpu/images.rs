@@ -3861,7 +3861,7 @@ fn stream() {
         let mib = |b: u64| b >> 20;
         let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
         crate::info!(
-            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; not made {}; in system memory {}; lock {} us",
+            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {}; not made {}; in system memory {}; lock {} us",
             mib(raw),
             mib(budget),
             mib(st.held[0]),
@@ -3892,6 +3892,8 @@ fn stream() {
             n(&rs::FOR_DRIVER[0]),
             n(&rs::FOR_DRIVER[1]),
             n(&rs::BUSY),
+            n(&rs::RETRIED[1]),
+            n(&rs::RETRIED[0]),
             n(&IMAGE_FAILS),
             mib(hal::memory_stats().system_bytes),
             rs::HELD_US.swap(0, Relaxed)
@@ -7094,7 +7096,10 @@ impl Images {
     }
 
     fn create_in(&mut self, key: ImageKey, system_first: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
-        let r = self.create_inner(key, system_first);
+        let mut r = self.create_inner(key, system_first);
+        if r.is_err() && super::tune::residency() {
+            r = self.create_last(key, r);
+        }
         if let Err(e) = &r {
             if IMAGE_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                 crate::warn!("images: creating an image failed: {e}");
@@ -7104,6 +7109,31 @@ impl Images {
         } else {
             note_made(&key);
             note_streamed(&key, r.as_ref().ok());
+        }
+        r
+    }
+
+    /// `key`'s image once more after `refused`: what was dropped and no batch names any more is freed
+    /// first (the reaper had not come to it), then system memory may go down to its floor. Nothing
+    /// is dropped here: an image dropped now is free only after the batch being recorded, and the
+    /// refusal has `make_room` do it (`note_refused`).
+    fn create_last(&mut self, key: ImageKey, refused: Result<(hal::Image, hal::ImageMemory, u64), String>) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
+        use super::residency as rs;
+        use std::sync::atomic::Ordering::Relaxed;
+        static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let freed = super::exec::reap_dead_images(32 << 20);
+        let (now, failed) = (pressure_clock_ms(), FAILED.load(Relaxed));
+        if freed == 0 && failed != 0 && now < failed + rs::RETRY_MS {
+            return refused;
+        }
+        rs::RETRIED[0].fetch_add(1, Relaxed);
+        #[cfg(gpu_vulkan)]
+        let r = super::slab::last_resort(|| self.create_inner(key, false));
+        #[cfg(not(gpu_vulkan))]
+        let r = self.create_inner(key, false);
+        match &r {
+            Ok(_) => _ = rs::RETRIED[1].fetch_add(1, Relaxed),
+            Err(_) => FAILED.store(now.max(1), Relaxed),
         }
         r
     }
