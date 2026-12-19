@@ -4929,7 +4929,7 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
 /// The specialization of vertex (NGG) program `addr` for the draw's
 /// registers, before its resources (`prepare` adds them).
 /// `DS_MESH_DUMP=<pc hex>:<workgroup>:<instructions>` (diagnosis): the mesh stage of the
-/// primitive shader of that many instructions dumps the registers of that workgroup's
+/// primitive shader of that many instructions (0: any) dumps the registers of that workgroup's
 /// invocations after the instruction at pc (`exec::mesh_dump_report`).
 pub fn mesh_dump() -> Option<(u32, u32, usize)> {
     static V: std::sync::OnceLock<Option<(u32, u32, usize)>> = std::sync::OnceLock::new();
@@ -5063,7 +5063,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         spec.cs_rsrc2 = rdna::translate::mesh::ngg_rsrc2(rsrc2);
         spec.batched = false;
         spec.addresses = false;
-        spec.dump = mesh_dump().filter(|d| d.2 == insts.len()).map(|d| (d.0, [d.1, 0, 0]));
+        spec.dump = mesh_dump().filter(|d| d.2 == insts.len() || d.2 == 0).map(|d| (d.0, [d.1, 0, 0]));
     }
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(0) {
