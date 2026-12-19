@@ -201,7 +201,7 @@ fn leaves_grow_again_after_a_refusal() {
     assert!(!l.grow(t, |_| Err("full".into())));
     assert!(!l.grow(t + GROW_AGAIN / 2, |_| got(1)), "not tried at every mapping");
     let mut n = 0;
-    let part = |host| {
+    let part = |host: bool| {
         n += 1;
         if n <= 3 && !host { got(n) } else { Err("full".into()) }
     };
