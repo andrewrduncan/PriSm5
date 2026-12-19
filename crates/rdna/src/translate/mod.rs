@@ -1061,7 +1061,7 @@ impl Spec {
             0x0de5_e695_u32.hash(state);
         }
         if native_masks() {
-            0x0a71_3a5c_u32.hash(state);
+            0x0a71_3a5d_u32.hash(state);
             if native_masks_parts() != 7 {
                 (0x0a71_3a00_u32 | native_masks_parts()).hash(state);
             }
