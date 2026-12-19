@@ -389,6 +389,13 @@ pub mod tune {
         assert_eq!(ALL[RT_HW].name, "rt_hw");
     }
 
+    #[cfg(test)]
+    #[test]
+    fn ring_range_reads_its_own_switches() {
+        assert_eq!((ALL[5].name, ALL[6].name), ("ring_lo", "ring_hi"));
+        assert_eq!(ring_range(), ALL[5].default..ALL[6].default);
+    }
+
     /// Label promises (`Cp::wait`).
     #[inline]
     pub fn promises() -> bool {
@@ -420,7 +427,7 @@ pub mod tune {
 
     #[inline]
     pub fn ring_range() -> std::ops::Range<u64> {
-        get(5)..get(8)
+        get(5)..get(6)
     }
 
     /// Index buffers up to this size are snapshotted into video memory when
