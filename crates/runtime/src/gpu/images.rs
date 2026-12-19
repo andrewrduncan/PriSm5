@@ -876,6 +876,27 @@ pub fn memo_stats_line() -> String {
     )
 }
 
+/// The dummy views made so far, by view dimension (`Images::dummy_view`; they live as long as the
+/// image cache), for readers without the cache's lock (`dummy_hit`).
+static DUMMY_VIEWS: parking_lot::RwLock<[Option<hal::ImageView>; 5]> = parking_lot::RwLock::new([None; 5]);
+
+/// A dummy image's view dimension, layers and whether it is 3D, for a translation's `dim`.
+fn dummy_shape(dim: rdna::translate::ImageDim) -> (hal::ViewDim, u32, bool) {
+    use rdna::translate::ImageDim as D;
+    match dim {
+        D::D1 | D::D2 | D::D2Msaa => (hal::ViewDim::D2, 1, false),
+        D::D1Array | D::D2Array | D::D2MsaaArray => (hal::ViewDim::D2Array, 1, false),
+        D::Cube => (hal::ViewDim::Cube, 6, false),
+        D::CubeArray => (hal::ViewDim::CubeArray, 6, false),
+        D::D3 | D::D3OrD2 => (hal::ViewDim::D3, 1, true),
+    }
+}
+
+/// `Images::dummy_view` without the cache's lock: None until it was made once.
+pub fn dummy_hit(dim: rdna::translate::ImageDim) -> Option<hal::ImageView> {
+    DUMMY_VIEWS.read()[dummy_shape(dim).0 as usize]
+}
+
 /// `Images::view_as` from this thread's memo (sampled views only).
 pub fn view_hit(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<(hal::ImageView, hal::Image)> {
     let any_frame = scrubbing();
@@ -7997,15 +8018,9 @@ impl Images {
 
     /// A 1x1 zero image view of a dimension (unused image table entries).
     pub fn dummy_view(&mut self, dim: rdna::translate::ImageDim) -> Result<hal::ImageView, String> {
-        use rdna::translate::ImageDim as D;
-        let (vt, layers, ty3d) = match dim {
-            D::D1 | D::D2 | D::D2Msaa => (hal::ViewDim::D2, 1, false),
-            D::D1Array | D::D2Array | D::D2MsaaArray => (hal::ViewDim::D2Array, 1, false),
-            D::Cube => (hal::ViewDim::Cube, 6, false),
-            D::CubeArray => (hal::ViewDim::CubeArray, 6, false),
-            D::D3 | D::D3OrD2 => (hal::ViewDim::D3, 1, true),
-        };
+        let (vt, layers, ty3d) = dummy_shape(dim);
         if let Some(&v) = self.dummies.get(&vt) {
+            DUMMY_VIEWS.write()[vt as usize] = Some(v);
             return Ok(v);
         }
         let key = ImageKey { base: 0, format: hal::Format::R8G8B8A8_UNORM, width: 1, height: 1, layers, levels: 1, ty3d, cube: layers == 6 };
@@ -8022,6 +8037,7 @@ impl Images {
         };
         let v = hal::B::create_view(image, &d).map_err(|e| format!("dummy view {vt:?}: {e}"))?;
         self.dummies.insert(vt, v);
+        DUMMY_VIEWS.write()[vt as usize] = Some(v);
         Ok(v)
     }
 

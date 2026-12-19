@@ -7701,6 +7701,18 @@ static OWN_WAITS: Mutex<Option<HashMap<(u64, u64, u32, usize), OwnWait>>> = Mute
 /// What a read waited for is for, by `SYNC_CP` and its like.
 const SYNC_NAMES: [&str; 6] = ["CP read", "dispatch shader read", "dispatch texture", "draw shader read", "draw texture", "draw indices"];
 
+/// `DS_TABLE_MEMO=1` (off by default): a stage with an image table binds its images from this
+/// thread's view memo when every entry is there, without the image cache's lock, as stages with
+/// plain images already do; any miss takes the long way as before. Wolverine: nearly every draw
+/// has a 64-entry table (~16 textures), which kept all of its binds on the locked path.
+fn table_memo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TABLE_MEMO").ok().as_deref() == Some("1"))
+}
+
+/// Image tables `table_memo_on` looked at: [taken the long way, bound from the memo].
+static TABLE_MEMO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 fn own_waits_line(flips: u64) -> String {
     let g = OWN_WAITS.lock();
     let Some(m) = g.as_ref() else { return String::new() };
@@ -13574,6 +13586,9 @@ pub fn shader_profile() -> String {
     s.push_str(&sync_steps_line());
     s.push_str(&shaders::repeats_line());
     s.push_str(&super::reuse_census::line());
+    if table_memo_on() {
+        s.push_str(&format!("    image tables bound from the view memo (`DS_TABLE_MEMO`): {}, the long way {}\n", TABLE_MEMO[1].load(Ordering::Relaxed), TABLE_MEMO[0].load(Ordering::Relaxed)));
+    }
     s.push_str(&phases_line("dispatch", &CS_PHASES, ["prepare and waits", "textures, pipeline", "bindings"]));
     s.push_str(&place_lines());
     s.push_str(&cs_cpu_lines());
@@ -23756,6 +23771,37 @@ impl Exec {
                             break;
                         }
                     },
+                    // An image table whose every entry this thread's view memo holds
+                    // (`table_memo_on`): as the long way below binds it, null entries the dummy.
+                    (BindingKind::ImageArray(_), Some(Resolved::ImageTable(entries))) if table_memo_on() => {
+                        let dummy = match b.kind_resource().and_then(|i| found.tr.spec.resources.get(i)) {
+                            Some(rdna::translate::ResSpec::Image { dim, .. }) => super::images::dummy_hit(*dim),
+                            _ => None,
+                        };
+                        let infos = dummy.and_then(|dummy| {
+                            let mut infos = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
+                            for k in 0..rdna::translate::IMAGE_TABLE_LEN as usize {
+                                let view = match entries.get(k).copied().flatten() {
+                                    Some(t) => {
+                                        let (view, image) = super::images::view_hit(&t, None, frame)?;
+                                        bound.images.push(image);
+                                        view
+                                    }
+                                    None => dummy,
+                                };
+                                infos.push(hal::image_binding(view));
+                            }
+                            Some(infos)
+                        });
+                        TABLE_MEMO[infos.is_some() as usize].fetch_add(1, Ordering::Relaxed);
+                        match infos {
+                            Some(infos) => bound.img_arrays.push((b.binding, hal::DescKind::SampledImage, infos)),
+                            None => {
+                                all = false;
+                                break;
+                            }
+                        }
+                    }
                     (BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_), _) => {
                         all = false;
                         break;
@@ -23778,6 +23824,7 @@ impl Exec {
             return Err(STOPPED.into());
         }
         bound.imgs.clear();
+        bound.img_arrays.clear();
         bound.images.clear();
         bound.stored.clear();
         bound.linear_stores.clear();
