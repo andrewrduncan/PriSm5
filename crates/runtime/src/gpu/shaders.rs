@@ -4923,11 +4923,16 @@ pub fn gpu_chain_ranges(code_base: u64, plan: &Plan, spec: &Spec, user: &[u32], 
 /// The records of buffer `i`, whose length the program of `p` reads itself (`Plan::lengths`), by the
 /// words there now, and where those lie.
 pub(crate) fn open_length(p: &Prepared, plan: &Plan, i: usize) -> Option<(u32, Vec<(u64, u64)>)> {
+    open_length_at(p.addr, plan, i, &p.user)
+}
+
+/// `open_length` of the program at `addr` with the user data `user`.
+fn open_length_at(addr: u64, plan: &Plan, i: usize, user: &[u32]) -> Option<(u32, Vec<(u64, u64)>)> {
     let lengths = plan.lengths.get(i).filter(|l| !l.is_empty())?;
-    let mut rd = Reader::new(p.addr);
+    let mut rd = Reader::new(addr);
     let mut most = 0;
     for l in lengths {
-        most = most.max(rd.eval(l, &p.user)?);
+        most = most.max(rd.eval(l, user)?);
     }
     Some((most, rd.reads))
 }
@@ -5452,6 +5457,47 @@ pub(crate) fn d2_resources(insts: &[rdna::Inst], plan: &Plan) -> (u64, u64) {
 fn open_bytes() -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_OPEN_BUFFER_KIB").ok().and_then(|v| v.parse().ok()).unwrap_or(4096u32).clamp(4, 1 << 18) << 10)
+}
+
+/// Buffers whose length their program reads, longer than `open_bytes` by the words in memory:
+/// [bound up to that length, of a length past `OPEN_MOST`] (status).
+pub(crate) static OPEN_GROWN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The longest such buffer believed: memory not written yet may name any length.
+const OPEN_MOST: u64 = 64 << 20;
+
+/// The records buffer `i`, whose length the program reads itself (`Resource::open`), is bound with:
+/// `open_bytes` of them, or its length by the words in memory now where that is more. GTA VI
+/// refits trees of 5 and 6 MB: bound with 4 MiB, the end of their lists of triangles was never
+/// written, and the program that walks those lists up to a mark on the last entry did not end.
+/// (The words are no read of the stage's: work that still writes them is not waited for. They can
+/// only make the binding longer.)
+fn open_records(addr: u64, plan: &Plan, i: usize, user: &[u32], stride: u32) -> u32 {
+    let least = open_bytes() / stride.max(1);
+    let there = if super::tune::open_grow() { open_length_at(addr, plan, i, user).map_or(0, |l| l.0) } else { 0 };
+    let n = grown_records(least, there, stride);
+    if there > least {
+        OPEN_GROWN[(n == least) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    n
+}
+
+/// `least` records, or `there` (by the words in memory) where that is more and to be believed.
+fn grown_records(least: u32, there: u32, stride: u32) -> u32 {
+    if there > least && there as u64 * stride.max(1) as u64 <= OPEN_MOST { there } else { least }
+}
+
+#[cfg(test)]
+#[test]
+fn a_buffer_longer_than_the_least_is_bound_whole() {
+    // (The lists of GTA VI's two large trees, 8 bytes an entry.)
+    assert_eq!(grown_records(524_288, 0x9a5a0, 8), 0x9a5a0);
+    assert_eq!(grown_records(524_288, 0xc2b3e, 8), 0xc2b3e);
+    // A short one, and a word not written yet.
+    assert_eq!(grown_records(524_288, 270, 8), 524_288);
+    assert_eq!(grown_records(524_288, 0xbe2d_8000, 8), 524_288);
+    assert_eq!(grown_records(4 << 20, 64 << 20, 0), 64 << 20);
+    assert_eq!(grown_records(4 << 20, (64 << 20) + 1, 0), 4 << 20);
 }
 
 /// Why the program of `plan` cannot run, if it cannot: what its analysis could not resolve, or a
@@ -6957,7 +7003,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     note_picked(code_hash, addr, i, &v);
                 }
                 if res.open {
-                    v.num_records = open_bytes() / (v.stride as u32).max(1);
+                    v.num_records = open_records(addr, &plan, i, user, v.stride as u32);
                 }
                 // Raw accesses do not read the format and swizzle (see
                 // `format_resources`).

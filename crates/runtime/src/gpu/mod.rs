@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 223] = [
+    static ALL: [Tunable; 224] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -270,6 +270,7 @@ pub mod tune {
         Tunable { name: "skip_free", env: "DS_SKIP_FREE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "eop_marker", env: "DS_EOP_MARKER", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "group_picks", env: "DS_GROUP_PICKS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "open_grow", env: "DS_OPEN_GROW", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -518,6 +519,15 @@ pub mod tune {
     const SKIP_FREE: usize = 220;
     const EOP_MARKER: usize = 221;
     const GROUP_PICKS: usize = 222;
+    const GROUP_PICKS: usize = 222;
+    const OPEN_GROW: usize = 223;
+
+    /// A buffer whose length its program reads itself is bound as long as that length in memory
+    /// now, where it is longer than what such buffers are bound with (`shaders::open_records`); 0:
+    /// with that alone.
+    pub fn open_grow() -> bool {
+        get(OPEN_GROW) != 0
+    }
 
     #[cfg(test)]
     #[test]
@@ -534,6 +544,7 @@ pub mod tune {
         assert_eq!(ALL[SKIP_FREE].name, "skip_free");
         assert_eq!(ALL[EOP_MARKER].name, "eop_marker");
         assert_eq!(ALL[GROUP_PICKS].name, "group_picks");
+        assert_eq!(ALL[OPEN_GROW].name, "open_grow");
     }
 
     /// Label promises (`Cp::wait`).
@@ -4200,6 +4211,10 @@ pub fn status_ex(with_stacks: bool) -> String {
     let open = exec::OPEN_WRITTEN.each_ref().map(|c| c.load(Ordering::Relaxed));
     if open != [0; 2] {
         s.push_str(&format!("    buffers whose length the GPU reads, written: {} counted up to their length, {} as bound (GPU work still writing the length) (`tune open_lengths`)\n", open[0], open[1]));
+    }
+    let grown = shaders::OPEN_GROWN.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if grown != [0; 2] {
+        s.push_str(&format!("    buffers whose length the GPU reads, longer than they are bound: {} bound up to their length (`tune open_grow`), {} of a length past belief left as they were\n", grown[0], grown[1]));
     }
     if odd != 0 {
         s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
