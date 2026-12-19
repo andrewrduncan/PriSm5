@@ -7601,16 +7601,32 @@ impl Cp {
                         });
                         // Arguments that GPU work is still to write stay on the GPU: no
                         // shader register takes a word of them here.
-                        if p(1) == 0 && self.instance_offset_loc() == 0 && !super::capture::capturing() && !super::verify::args_check_on() {
+                        // (Why not, counted when GPU work still writes them: `ARGS_REFUSED`.)
+                        let mut refused = if p(1) != 0 {
+                            1
+                        } else if self.instance_offset_loc() != 0 {
+                            2
+                        } else if super::capture::capturing() || super::verify::args_check_on() {
+                            3
+                        } else {
+                            0
+                        };
+                        if refused == 0 {
                             let indexed = opcode == op::DRAW_INDEX_INDIRECT;
                             let size = if indexed { self.index_size().filter(|_| self.index_count != 0) } else { Some(0) };
+                            refused = 4;
                             if let Some(sz) = size {
+                                refused = 5;
                                 if self.exec.as_mut().is_some_and(|e| e.args_pending(a, if indexed { 20 } else { 16 })) {
                                     let index = indexed.then_some((self.index_base, sz));
                                     let count = if indexed { self.index_count } else { 3 };
                                     break 'args Some(super::exec::DrawArgs { count, instances: 1, index, base_vertex: Some(0), first_instance: 0, base_inst: None, gpu: Some(a) });
                                 }
                             }
+                        }
+                        let n = if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 };
+                        if self.exec.as_mut().is_some_and(|e| e.writes_pending(&[(a, n)])) {
+                            super::exec::ARGS_REFUSED[refused - 1].fetch_add(1, Ordering::Relaxed);
                         }
                         self.sync_reads(&[(a, if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 })]);
                         idraw_part(0, laps);
