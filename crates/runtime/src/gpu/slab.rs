@@ -83,6 +83,11 @@ impl Slab {
         Some(at)
     }
 
+    /// Whether one free range holds `size` bytes.
+    fn has_room(&self, size: u64) -> bool {
+        self.free.iter().any(|&(_, n)| n >= size)
+    }
+
     fn release(&mut self, at: u64, size: u64) {
         let i = self.free.partition_point(|&(o, _)| o < at);
         let joins_prev = i > 0 && self.free[i - 1].0 + self.free[i - 1].1 == at;
@@ -357,11 +362,9 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
     let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else { return own(req) };
     let align = req.alignment.max(1);
     let mut g = STATE.lock();
-    if g.failing() {
-        drop(g);
-        return own(req);
-    }
-    // In the first slab with room (first fit).
+    // In the first slab with room (first fit), also while no new one can be had (`failing`): this
+    // room is video memory already taken. Until 2026-12-19 a failure kept it from every image for
+    // `RETRY_MS`, and GTA VI drew a black world with images refused; it had held 950 MiB of it.
     let found = g.slabs.iter_mut().enumerate().find_map(|(i, s)| {
         let s = s.as_mut().filter(|s| s.ty == ty)?;
         s.carve(req.size, align).map(|at| (i, s.memory, at))
@@ -369,6 +372,10 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
     if let Some((i, memory, at)) = found {
         drop(g);
         return Ok(placed(i, memory, at, req.size));
+    }
+    if g.failing() {
+        drop(g);
+        return own(req);
     }
     // (A texture under pressure: system memory before a new slab.)
     if system_first {
@@ -421,6 +428,18 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
     want_spare(&mut g, ty);
     drop(g);
     Ok(placed(i, memory, at, req.size))
+}
+
+/// Whether memory already taken may hold an image of at least `least` bytes: free room of a slab, or
+/// that of a large image freed (`KEPT`). Such an image is tried although video memory is refused.
+pub fn may_hold(least: u64) -> bool {
+    if on() && least <= slab_size() / 8 {
+        let g = STATE.lock();
+        if g.slabs.iter().flatten().any(|s| s.has_room(least)) {
+            return true;
+        }
+    }
+    KEPT.lock().iter().any(|k| k.size >= least)
 }
 
 fn placed(i: usize, memory: ash::vk::DeviceMemory, at: u64, size: u64) -> Mem {
@@ -617,5 +636,20 @@ mod tests {
         assert_eq!(s.carve(4096, 4096), Some(0));
         assert_eq!(s.carve(4096, 4096), Some(4096));
         assert_eq!(s.free, vec![]);
+    }
+
+    #[test]
+    fn room_is_one_free_range() {
+        let mut s = slab(8192);
+        for k in 0..4 {
+            assert_eq!(s.carve(2048, 2048), Some(k * 2048));
+        }
+        assert!(!s.has_room(1));
+        s.release(0, 2048);
+        s.release(4096, 2048);
+        assert!(s.has_room(2048));
+        assert!(!s.has_room(4096), "two ranges apart hold no larger image");
+        s.release(2048, 2048);
+        assert!(s.has_room(6144));
     }
 }
