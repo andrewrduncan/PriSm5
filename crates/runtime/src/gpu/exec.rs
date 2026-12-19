@@ -7782,7 +7782,7 @@ type OwnWait = (u64, (u64, u64), (u64, u64));
 static OWN_WAITS: Mutex<Option<HashMap<(u64, u64, u32, usize), OwnWait>>> = Mutex::new(None);
 
 /// What a read waited for is for, by `SYNC_CP` and its like.
-const SYNC_NAMES: [&str; 6] = ["CP read", "dispatch shader read", "dispatch texture", "draw shader read", "draw texture", "draw indices"];
+pub(super) const SYNC_NAMES: [&str; 6] = ["CP read", "dispatch shader read", "dispatch texture", "draw shader read", "draw texture", "draw indices"];
 
 fn own_waits_line(flips: u64) -> String {
     let g = OWN_WAITS.lock();
@@ -14146,6 +14146,9 @@ pub struct Exec {
     /// A parallel worker's executor: the guest memory the CPU read for its chunk's commands
     /// (descriptors, constants, sizes), checked at the chunk's turn (`par::commit`).
     pub chunk_reads: Vec<(u64, u64)>,
+    /// Diagnosis (`gpu::parstale`): the same by program, and what a run's part wrote.
+    pub stale_reads: Vec<super::parstale::Read>,
+    pub stale_writes: Vec<super::parstale::Write>,
     /// The main command processor's executor: where its batches' writes are noted for the
     /// chunks of the parallel run it last planned (`par::Run::writes`).
     pub par_writes: Option<std::sync::Arc<Mutex<super::ranges::Ranges>>>,
@@ -16004,6 +16007,8 @@ impl Exec {
                 past_up: HashSet::new(),
                 par_writes: None,
                 chunk_reads: Vec::new(),
+                stale_reads: Vec::new(),
+                stale_writes: Vec::new(),
                 past_stale: Vec::new(),
                 past_stale_err: false,
                 repair: false,
@@ -20869,6 +20874,11 @@ impl Exec {
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
         if self.deferred && !self.held {
             self.chunk_reads.extend_from_slice(reads);
+            if super::parstale::on() {
+                let fwd = super::forward::uncovered(reads).is_some_and(|v| v.is_empty());
+                let by = self.sync_readers[0];
+                self.stale_reads.extend(reads.iter().map(|&(a, n)| (a, n, by, why, fwd)));
+            }
         }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ResourceSync);
         if self.sync_quick(reads) {
@@ -21313,6 +21323,9 @@ impl Exec {
             self.note_open_write(a, n);
         }
         self.pending.insert(a, n);
+        if super::parstale::on() && (self.deferred || self.par_writes.is_some()) && self.stale_writes.len() < 1 << 14 {
+            self.stale_writes.push((a, n, self.noting));
+        }
         if self.hs_seg != 0 && super::hscensus::on() {
             super::hscensus::wrote(a, n, self.hs_seg, self.noting);
         }
@@ -23105,6 +23118,12 @@ impl Exec {
     /// Whether a closed batch copies pages into the mirror that `writes` writes.
     pub fn closed_uploads_over(&self, writes: &super::ranges::Ranges) -> bool {
         self.closed.iter().any(|b| b.fe2_up.iter().any(|&(a, e)| writes.overlaps(a, e - a)))
+    }
+
+    /// Diagnosis (`gpu::parstale`): its chunk was dropped, `writes` being the run's earlier parts'.
+    pub fn note_stale(&self, upload: bool, writes: &[super::parstale::Write]) {
+        let up: Vec<(u64, u64)> = self.closed.iter().flat_map(|b| b.fe2_up.iter().copied()).collect();
+        super::parstale::note(upload.then_some(&up[..]), &self.stale_reads, writes);
     }
 
     /// What the batches this deferred executor closed write.

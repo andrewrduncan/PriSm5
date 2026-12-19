@@ -3087,6 +3087,8 @@ impl Cp {
             e.stopped = false;
             e.stop_why = "";
             e.chunk_reads.clear();
+            e.stale_reads.clear();
+            e.stale_writes.clear();
         }
     }
 
@@ -3640,6 +3642,18 @@ impl Cp {
         } else {
             None
         }
+    }
+
+    /// Diagnosis (`gpu::parstale`): the chunk is dropped for `why` (`worker_stale`).
+    pub fn worker_note_stale(&self, why: &str, writes: &[super::parstale::Write]) {
+        if let Some(e) = self.exec.as_ref() {
+            e.note_stale(why.starts_with("uploads"), writes);
+        }
+    }
+
+    /// Diagnosis (`gpu::parstale`): what this command processor noted as written since asked last.
+    pub fn take_stale_writes(&mut self) -> Vec<super::parstale::Write> {
+        self.exec.as_mut().map(|e| std::mem::take(&mut e.stale_writes)).unwrap_or_default()
     }
 
     /// Submits the batches this worker closed (the main command processor,
@@ -4525,6 +4539,10 @@ impl Cp {
             (pr.run.clone(), i, if i + 1 < pr.starts.len() { pr.starts[i + 1] } else { pr.end }, pr.next == pr.starts.len())
         };
         self.submit_gpu("par");
+        if super::parstale::on() {
+            let w = self.take_stale_writes();
+            run.stale_writes.lock().extend(w);
+        }
         run.grant(i);
         let tw = super::timeline::wait_start();
         let (done, waited) = run.collect(i);

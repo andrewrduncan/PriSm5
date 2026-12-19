@@ -2411,6 +2411,7 @@ pub mod particles;
 pub mod forward;
 pub mod hscensus;
 pub mod par;
+mod parstale;
 pub mod prio;
 pub mod precache;
 pub mod fe2;

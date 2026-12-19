@@ -215,6 +215,8 @@ pub struct Run {
     /// chunks, in program order): a chunk's uploads are checked against them at its turn
     /// (`commit`).
     pub writes: Arc<Mutex<super::ranges::Ranges>>,
+    /// Diagnosis (`gpu::parstale`): the same by program.
+    pub stale_writes: Mutex<Vec<super::parstale::Write>>,
     /// A held run's chunks recorded (posted in any order: `collect_held`).
     recorded: Vec<AtomicBool>,
 }
@@ -254,6 +256,7 @@ impl Run {
             held_writes: Arc::new(super::ranges::Ranges::new()),
             held_keys: Arc::new(std::collections::HashMap::new()),
             writes: Default::default(),
+            stale_writes: Default::default(),
             recorded: (0..n).map(|_| AtomicBool::new(false)).collect(),
         }
     }
@@ -714,6 +717,9 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
     let mut t = std::time::Instant::now();
     let granted = run.turn.load(Ordering::Acquire) > i;
     let stale = if granted && !failed { cp.worker_stale(&run.writes.lock()) } else { None };
+    if let (Some(why), true) = (stale, super::parstale::on()) {
+        cp.worker_note_stale(why, &run.stale_writes.lock());
+    }
     if !granted || failed || stale.is_some() {
         // Cancelled before its turn or failed (the main command processor
         // executes it from its start): never submitted.
@@ -728,6 +734,9 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         Done { stopped: Some(run.chunks[i].1), state: *state, last: None, why, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
     } else {
         run.writes.lock().extend(&cp.worker_writes());
+        if super::parstale::on() {
+            run.stale_writes.lock().extend(cp.take_stale_writes());
+        }
         let writes = if super::runprobe::on() || super::tune::past_runs() { cp.worker_writes() } else { Default::default() };
         let last = cp.worker_submit();
         let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
@@ -805,6 +814,7 @@ pub fn reset_stats() {
         c.store(0, Ordering::Relaxed);
     }
     STOP_WHY.lock().clear();
+    super::parstale::reset();
     for c in &PAST {
         c.store(0, Ordering::Relaxed);
     }
@@ -930,7 +940,8 @@ pub fn status() -> String {
         lens_c.join(", "),
         ends_c.join(", "),
         super::cp::run_passed_line()
-    ) + &super::hscensus::line()
+    ) + &super::parstale::line()
+        + &super::hscensus::line()
         + &idle_line()
         + &{
             let (lo, hi) = (MIN_LOW.load(Ordering::Relaxed), MIN_HIGH.load(Ordering::Relaxed));
