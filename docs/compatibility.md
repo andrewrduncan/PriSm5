@@ -103,7 +103,7 @@ Any other PS5 game can be chosen, but it is untested.
 
 <img src="images/games/gta-6-1.jpg" alt="Grand Theft Auto VI: the prison corridor, with ray tracing" width="400"> <img src="images/games/gta-6-2.jpg" alt="Grand Theft Auto VI: the cell window, with ray tracing" width="400">
 
-The support is in `main` and not in a release yet. Its speed, pictures and checks below are from a development branch that is ahead of `main`; `main` itself has not been measured with this game.
+The support is in `main` and in version 0.3.0. Its speed, pictures and checks below are from a development branch that is ahead of both, which have not been measured with this game themselves.
 
 - **How far it gets:** the intro video, the start screen, the pause menu and settings, the opening cutscenes and gameplay in the prison opening: the cell, the corridor and the common room. One run, driven by hand with ray tracing off, went on through the office cutscene into the next chapter's outdoor cutscenes (2026-12-19). Nothing after that has been tested.
 - **Ray tracing:** the game is built around it for its lighting, so it is on by default in the development branch. On AMD it uses the card's own ray tests through a patched RADV driver; other Vulkan devices do the same tests with ordinary shader arithmetic, which is slower.
