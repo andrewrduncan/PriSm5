@@ -1859,9 +1859,42 @@ impl Ctx {
         let past = budget > 0 && used.saturating_add(size) > budget;
         if past {
             PAST_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.note_alloc_fail(ty, size);
+            self.open_gate(ty, size);
         }
         past
+    }
+
+    /// Whether a block of the mirror, `size` bytes of memory type `ty`, is refused, and why. A
+    /// placement without its mirror page reads zeros, where an image past the budget goes to
+    /// system memory: so the mirror may use video memory's floor (`floor_holds`), and another
+    /// owner's refusal for the budget alone does not refuse it, only the driver's (or
+    /// `DS_SIM_VRAM_MIB`'s) own failure. GTA VI on a 16 GB card, 2026-12-19: 210 placements read
+    /// as zeros at 14,615 of a budget of 14,624 MiB, the floor's 976 MiB beside it free.
+    pub fn mirror_refused(&self, ty: u32, size: u64) -> Option<&'static str> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.in_main_heap(ty) {
+            return None;
+        }
+        let failed = GATE_FAILED_MS.load(Relaxed);
+        if failed != 0 && gate_clock_ms() < failed + GATE_MS && gate_refuses(size) {
+            return Some("refused: video memory ran out moments ago, or DS_SIM_VRAM_MIB");
+        }
+        if self.sim_alloc_fails(ty, size) {
+            self.note_alloc_fail(ty, size);
+            return Some("refused: DS_SIM_VRAM_MIB");
+        }
+        if !self.past_budget(ty, size) {
+            return None;
+        }
+        // (The heaps read anew: blocks granted since `past_budget`'s last reading, 20 ms at most,
+        // would not count, and a burst of them pass the heap itself.)
+        self.device_budget();
+        let [du, db, free, margin] = [0, 1, 4, 5].map(|k| COMBINED[k].load(Relaxed));
+        if floor_holds(du, db, free, margin, size) {
+            MIRROR_IN_FLOOR.fetch_add(1, Relaxed);
+            return None;
+        }
+        Some("refused: past this process's video memory budget and its floor")
     }
 
     pub fn refuse_alloc(&self, ty: u32, size: u64) -> bool {
@@ -1882,6 +1915,15 @@ impl Ctx {
     /// the refusal window begins (inside one, it takes the smaller size) and video memory counts
     /// as under pressure (`images::note_pressure`).
     pub fn note_alloc_fail(&self, ty: u32, size: u64) {
+        if self.in_main_heap(ty) {
+            GATE_FAILED_MS.store(gate_clock_ms(), std::sync::atomic::Ordering::Relaxed);
+        }
+        self.open_gate(ty, size);
+    }
+
+    /// The refusal window opened, and pressure noted: for a failure (`note_alloc_fail`) or a
+    /// request past this process's budget (`past_budget`).
+    fn open_gate(&self, ty: u32, size: u64) {
         use std::sync::atomic::Ordering::Relaxed;
         if !self.in_main_heap(ty) {
             return;
@@ -2150,11 +2192,12 @@ pub fn mem_owners_line() -> String {
         None => ("?".to_string(), "?".to_string()),
     };
     format!(
-        "video memory by owner: the device-local heap {heap} used; the port's {} MiB in {n} allocations ({}), the driver's and libraries' own (pipelines' code, the swapchain, DLSS, the mirror's tables) {rest}; the port's system memory for the GPU {} MiB; mirror blocks and image slabs kept within the budget {}{host_objs}",
+        "video memory by owner: the device-local heap {heap} used; the port's {} MiB in {n} allocations ({}), the driver's and libraries' own (pipelines' code, the swapchain, DLSS, the mirror's tables) {rest}; the port's system memory for the GPU {} MiB; mirror blocks and image slabs past the budget {} (mirror blocks granted from its floor {}){host_objs}",
         local >> 20,
         parts.join(", "),
         host >> 20,
-        PAST_BUDGET.load(std::sync::atomic::Ordering::Relaxed)
+        PAST_BUDGET.load(std::sync::atomic::Ordering::Relaxed),
+        MIRROR_IN_FLOOR.load(std::sync::atomic::Ordering::Relaxed)
     )
 }
 
@@ -2244,11 +2287,23 @@ pub fn gtt_short() -> Option<u64> {
 }
 
 /// Whether `size` bytes still fit in video memory itself at the last reading, its floor
-/// (`Ctx::combined`) taken: for an image that system memory refused, which would not be made.
+/// (`Ctx::combined`) taken: for an image that system memory refused, which would not be made. As
+/// the mirror's blocks there, 256 MiB stay free, and of both heaps' room the margin: with the GTT
+/// full too it is what keeps the device.
 pub fn fits_in_floor(size: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    let [du, db, margin] = [0, 1, 5].map(|k| COMBINED[k].load(Relaxed));
-    margin != 0 && du + size + (128 << 20) <= db
+    let [du, db, free, margin] = [0, 1, 4, 5].map(|k| COMBINED[k].load(Relaxed));
+    floor_holds(du, db, free, margin, size)
+}
+
+/// What of video memory's floor the mirror and images leave free.
+const FLOOR_KEEPS: u64 = 256 << 20;
+
+/// Whether the mirror, or an image, may take `size` bytes more out of video memory's floor, by the two heaps'
+/// reading (`COMBINED`): `FLOOR_KEEPS` of the heap's `db` stays free past its use `du`, and of
+/// both heaps' `free` room the `margin`. Never without a margin (not Linux: there is no floor).
+fn floor_holds(du: u64, db: u64, free: u64, margin: u64, size: u64) -> bool {
+    margin != 0 && du + size + FLOOR_KEEPS <= db && free >= margin + size
 }
 
 /// The two heaps' room as `Ctx::combined` last saw it, and a warning when it is short (at most
@@ -2436,6 +2491,10 @@ pub const SIM_OOM: vk::Result = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
 const GATE_MS: u64 = 250;
 /// When the window began (`gate_clock_ms` + 1; 0: never) and the smallest size failed in it.
 static GATE_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When an allocation last failed itself (not refused for the budget; `Ctx::mirror_refused`).
+static GATE_FAILED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The mirror's blocks granted out of video memory's floor (`Ctx::mirror_refused`).
+static MIRROR_IN_FLOOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static GATE_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 /// [requests the window refused, failures noted (the driver's or `DS_SIM_VRAM_MIB`'s)].
 pub static GATE_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -2949,11 +3008,17 @@ impl Ctx {
         }
         let held = SYSTEM_STATS[0].load(Relaxed);
         let mut room = held + size <= SYSTEM_CAP;
-        // (`host_budget`: on Linux with what other processes hold of the GTT, which the driver's
-        // budget leaves out.)
-        if let Some((used, heap_budget)) = if room { self.host_budget() } else { None } {
-            let spare = SYSTEM_SPARE.max(heap_budget / 8);
-            room = used + size + spare <= heap_budget;
+        // (`heap_budgets`: on Linux with what other processes hold of the GTT, which the driver's
+        // budget leaves out. The spare is asked of the heap itself; of `combined`'s rest only that
+        // the allocation fits, which has a margin of its own: both taken off, an 8 GB card with
+        // 8 GB of GTT got no fallback past 4 GB of GTT in use, and Demon's Souls no HUD for 70 s.)
+        if let Some((dev, host, sizes)) = if room { self.heap_budgets() } else { None } {
+            if let Some((used, budget)) = host {
+                room = used + size + SYSTEM_SPARE.max(budget / 8) <= budget;
+            }
+            if let Some((used, rest)) = self.combined(dev, host, sizes).1 {
+                room = room && used + size <= rest;
+            }
         }
         if !room {
             system_refused(size);
@@ -3626,6 +3691,27 @@ impl Ctx {
 
 #[cfg(test)]
 mod validation_switch_tests {
+    /// The mirror goes into video memory's floor down to `FLOOR_KEEPS`, within both heaps' room
+    /// (the figures of GTA VI's prologue, 2026-12-19, first).
+    #[test]
+    fn the_mirror_may_use_the_floor() {
+        let m = |v: u64| v << 20;
+        assert!(super::floor_holds(m(14_773), m(15_600), m(5_300), m(1_607), m(64)));
+        assert!(!super::floor_holds(m(15_290), m(15_600), m(5_300), m(1_607), m(64)));
+        assert!(!super::floor_holds(m(14_773), m(15_600), m(1_650), m(1_607), m(64)));
+        assert!(!super::floor_holds(m(1_000), m(15_600), m(5_300), 0, m(64)));
+    }
+
+    /// The last of video memory, by GTA VI's black world (2026-12-19) and its neighbours.
+    #[test]
+    fn the_floor_holds_a_texture() {
+        let m = |v: u64| v << 20;
+        assert!(super::floor_holds(m(14_831), m(15_591), m(2_900), m(1_607), 768));
+        assert!(!super::floor_holds(m(15_340), m(15_591), m(2_900), m(1_607), m(1)));
+        assert!(!super::floor_holds(m(14_831), m(15_591), m(1_607), m(1_607), 768), "the margin of both heaps");
+        assert!(!super::floor_holds(m(1_000), m(15_591), m(9_000), 0, 768), "no floor there");
+    }
+
     #[test]
     fn subgroup_policy_includes_blackwell_boundary() {
         assert!(super::modes_checked_on(0x10de, 0x2684));

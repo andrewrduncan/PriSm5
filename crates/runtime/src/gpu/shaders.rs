@@ -5783,7 +5783,11 @@ fn shapes_no_instruction_means() {
 /// The dimension the image instructions of resource `r` address (their DIM field), for an image
 /// table that has no T# to take it from.
 fn table_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
-    let dim = insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).find(|i| plan.inst_res.get(&i.pc).is_some_and(|&(x, _)| x == r)).map(|i| i.mimg_dim());
+    inst_dim(insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).find(|i| plan.inst_res.get(&i.pc).is_some_and(|&(x, _)| x == r)).map(|i| i.mimg_dim()))
+}
+
+/// The dimension of an image instruction's DIM field (None: no instruction).
+fn inst_dim(dim: Option<u32>) -> ImageDim {
     match dim {
         Some(0) => ImageDim::D1,
         Some(2) => ImageDim::D3,
@@ -5937,10 +5941,130 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
     )
 }
 
+/// The shape a texture slot is declared with: dimension and number class.
+type Shape = (ImageDim, NumClass);
+
+/// The shapes of the textures programs were translated for, by (plan key, resource), where it is
+/// not the one a slot without a texture has by itself (its instructions' dimension, Float): the
+/// first met, in any run (`precompile::keep_shape`).
+static SHAPES: Mutex<Option<HashMap<(u64, usize), Shape>>> = Mutex::new(None);
+/// Raised after each entry added to `SHAPES`: threads look in a copy of their own, made again when
+/// it moved (most draws have empty slots, and one lock would be all recording threads').
+static SHAPES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether an empty slot keeps the dimension too (`DS_NULL_SHAPE=0`: the class alone).
+fn null_shape_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NULL_SHAPE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// What an empty slot whose instructions address `inst` is to keep of a texture of shape `had`;
+/// None: nothing but what it has by itself. The dimension only where the empty view is bound as
+/// any other (not cubes, read by faces, nor `D3OrD2`, two variables picked by the T#'s type).
+fn kept_shape(inst: ImageDim, had: Shape, dims: bool) -> Option<Shape> {
+    use ImageDim::*;
+    let dim = if dims && matches!(had.0, D1 | D2 | D3 | D1Array | D2Array) && !matches!(inst, Cube | CubeArray) { had.0 } else { inst };
+    Some((dim, had.1)).filter(|k| *k != (inst, NumClass::Float))
+}
+
+/// The choices of earlier runs (`precompile::stored_shapes`), before the first is asked or made.
+/// (Not with the class alone, `DS_NULL_SHAPE=0`: theirs have dimensions.)
+fn load_shapes() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        let m = if null_shape_on() { super::precompile::stored_shapes() } else { HashMap::new() };
+        if !m.is_empty() {
+            *SHAPES.lock() = Some(m);
+            SHAPES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    });
+}
+
+fn note_shape(plan_key: u64, r: usize, shape: Shape) {
+    load_shapes();
+    let mut g = SHAPES.lock();
+    if let std::collections::hash_map::Entry::Vacant(v) = g.get_or_insert_with(HashMap::new).entry((plan_key, r)) {
+        v.insert(shape);
+        if null_shape_on() {
+            super::precompile::keep_shape(plan_key, r, shape);
+        }
+        SHAPES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn note_shapes(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, spec: &Spec) {
+    // (Each resource's first image instruction, as `table_dim` takes it, in one pass.)
+    let mut dims: HashMap<usize, ImageDim> = HashMap::new();
+    for i in insts.iter().filter(|i| i.enc == rdna::Enc::Mimg) {
+        if let Some(&(r, _)) = plan.inst_res.get(&i.pc) {
+            dims.entry(r).or_insert_with(|| inst_dim(Some(i.mimg_dim())));
+        }
+    }
+    for (i, (r, s)) in plan.resources.iter().zip(&spec.resources).enumerate() {
+        if let (ResKind::Image, false, ResSpec::Image { dim, class, .. }) = (r.kind, r.written, s) {
+            let inst = dims.get(&i).copied().unwrap_or(inst_dim(None));
+            if let Some(k) = kept_shape(inst, (*dim, *class), null_shape_on()) {
+                note_shape(plan_key, i, k);
+            }
+        }
+    }
+}
+
+/// The shape a read image without a texture is declared with, its instructions addressing `inst`:
+/// that of the texture the program had there before, as any reads 0 from none. (Float always, GTA
+/// VI's ray programs of 900,000 words were made twice, for one slot that was Uint at first and
+/// Float later (its texture gone, it seems; not seen itself). 84 programs were made again in a first
+/// start's load, 225 s of compiling: 20261219-044903. The dimension since 2026-12-19: after 50
+/// minutes of play its 316 programs of 10,000 words or more had 1,307 variants, 2D against 1D, 3D or
+/// 2D array in ~250 slots; by the stored keys 842 with the class kept, 650 with both.)
+fn null_shape(plan_key: u64, r: usize, inst: ImageDim) -> Shape {
+    thread_local! {
+        static MINE: std::cell::RefCell<(u64, HashMap<(u64, usize), Shape>)> = std::cell::RefCell::new((0, HashMap::new()));
+    }
+    let mut now = SHAPES_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if now == 0 {
+        load_shapes();
+        now = SHAPES_GEN.load(std::sync::atomic::Ordering::Acquire);
+    }
+    if now == 0 {
+        return (inst, NumClass::Float);
+    }
+    MINE.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.0 != now {
+            *m = (now, SHAPES.lock().clone().unwrap_or_default());
+        }
+        m.1.get(&(plan_key, r)).copied().unwrap_or((inst, NumClass::Float))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_slot_without_a_texture_keeps_its_shape() {
+    use ImageDim::*;
+    use NumClass::*;
+    let key = 0x7e57_c1a5_5e5e_0001;
+    assert_eq!(null_shape(key, 3, D2), (D2, Float));
+    note_shape(key, 3, (D2, Uint));
+    note_shape(key, 3, (D2, Sint));
+    note_shape(key, 5, (D2, Float));
+    assert_eq!((null_shape(key, 3, D2), null_shape(key, 4, D2), null_shape(key + 1, 3, D3)), ((D2, Uint), (D2, Float), (D3, Float)));
+    assert_eq!(null_shape(key, 5, D3), (D2, Float), "a 2D texture where the instructions say 3D");
+    assert_eq!(kept_shape(D2, (D2, Float), true), None, "as it is by itself");
+    assert_eq!(kept_shape(D1, (D2, Float), true), Some((D2, Float)));
+    assert_eq!(kept_shape(D1, (D2, Float), false), None);
+    assert_eq!(kept_shape(D3, (D2Array, Sint), false), Some((D3, Sint)));
+    assert_eq!(kept_shape(D3, (D3OrD2, Float), true), None, "its empty view is picked by the T#'s type");
+    assert_eq!(kept_shape(D3, (D3OrD2, Sint), true), Some((D3, Sint)));
+    assert_eq!(kept_shape(D2, (Cube, Float), true), None);
+    assert_eq!(kept_shape(Cube, (D2, Float), true), None);
+}
+
 /// Translates `insts` (planned as `plan`) for `spec` and keeps the
 /// translation under (plan_key, spec_hash) for `key_spec` (the spec it is
 /// kept for: the code base left out).
 fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: &Spec, key_spec: Spec) -> Result<Arc<Translated>, String> {
+    note_shapes(plan_key, insts, plan, spec);
     let t0 = std::time::Instant::now();
     // (Kept across runs: `gpu::trcache`.)
     let out = match super::trcache::load(plan_key, spec_hash) {
@@ -5982,7 +6106,8 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
         }
     }
     // (A program's further specs: which fields split its pipelines, against the closest before.)
-    if stats >= 1 {
+    // (A large one always: one made again for a small difference is seconds of compiling.)
+    if stats >= 1 || out.spirv.len() >= BIG_SPIRV_WORDS {
         static SEEN: Mutex<Option<HashMap<u64, Vec<Spec>>>> = Mutex::new(None);
         let mut g = SEEN.lock();
         let before = g.get_or_insert_with(HashMap::new).entry(plan_key).or_default();
@@ -7248,7 +7373,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let null = t.base == 0 || ImageDim::from_type(t.ty, t.depth).is_none();
                 if !res.written && (null || picked && super::images::vk_format(t.format).is_none()) {
                     t = Tsharp::decode(&[0; 8]);
-                    spec.resources.push(ResSpec::Image { dim: image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim, class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                    let inst = image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim;
+                    let (dim, class) = null_shape(plan_key, i, inst);
+                    spec.resources.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                     resources.push(Resolved::Image(t));
                     continue;
                 }
@@ -7277,7 +7404,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     };
                     if !shape || super::images::vk_format(t.format).is_none() {
                         ODD_NULLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        spec.resources.push(ResSpec::Image { dim: inst, class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                        let (dim, class) = null_shape(plan_key, i, inst);
+                        spec.resources.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                         resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
                         continue;
                     }

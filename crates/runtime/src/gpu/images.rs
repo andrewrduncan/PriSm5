@@ -270,6 +270,47 @@ struct LooseFill {
     doubted: bool,
 }
 
+/// A fill a held executor recorded of a block no image was known to have as metadata: its own
+/// until it commits (`Images::apply_held_fills`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldFill {
+    pub base: u64,
+    pub len: u64,
+    pub word: u32,
+    /// As `LooseFill::doubted`.
+    pub doubted: bool,
+    /// The stretch stopped at a use of the block's image: nothing it recorded came after.
+    pub waited: bool,
+}
+
+impl HeldFill {
+    /// Adds `f` to `fills`, in the place of an earlier one of the same block.
+    pub fn add(fills: &mut Vec<HeldFill>, f: HeldFill) {
+        fills.retain(|x| x.base != f.base);
+        fills.push(f);
+    }
+
+    /// The fills `writes` came after and may have changed.
+    pub fn doubt(fills: &mut [HeldFill], writes: &[(u64, u64)]) {
+        for f in fills {
+            f.doubted |= writes.iter().any(|&(b, n)| f.base >= b && f.base < b.saturating_add(n));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_held_stretch_keeps_its_last_fill_of_each_block() {
+    let f = |base, word| HeldFill { base, len: 0x1000, word, doubted: false, waited: false };
+    let mut v = Vec::new();
+    HeldFill::add(&mut v, f(0x10000, 0));
+    HeldFill::add(&mut v, f(0x20000, 0));
+    HeldFill::doubt(&mut v, &[(0x8000, 0x8001)]);
+    assert_eq!(v.iter().map(|x| x.doubted).collect::<Vec<_>>(), [true, false], "only the block written over");
+    HeldFill::add(&mut v, f(0x10000, 0x8080_8080));
+    assert_eq!(v, [f(0x20000, 0), f(0x10000, 0x8080_8080)], "filled again: its word, no doubt");
+}
+
 impl LooseFill {
     /// Whether the fill may be of the frame recorded at `now`: `FRAMES` moves when a frame is
     /// shown, so also between a fill and the bind it is for.
@@ -898,8 +939,9 @@ pub fn view_hit(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<(h
 }
 
 thread_local! {
-    /// The views `Images::dummy_view` gave this thread, by dimension (made once, never dropped).
-    static DUMMY_VIEWS: std::cell::RefCell<[Option<hal::ImageView>; 5]> = const { std::cell::RefCell::new([None; 5]) };
+    /// The views `Images::dummy_view` gave this thread, by number class and dimension (made once,
+    /// never dropped).
+    static DUMMY_VIEWS: std::cell::RefCell<[[Option<hal::ImageView>; 5]; 3]> = const { std::cell::RefCell::new([[None; 5]; 3]) };
 }
 
 /// The dimension of the view bound for an image without a texture, whose program declares `dim`.
@@ -915,8 +957,8 @@ fn dummy_dim(dim: rdna::translate::ImageDim) -> hal::ViewDim {
 }
 
 /// `Images::dummy_view` from this thread's memo.
-pub fn dummy_hit(dim: rdna::translate::ImageDim) -> Option<hal::ImageView> {
-    DUMMY_VIEWS.with(|c| c.borrow()[dummy_dim(dim) as usize])
+pub fn dummy_hit((dim, class): (rdna::translate::ImageDim, rdna::translate::NumClass)) -> Option<hal::ImageView> {
+    DUMMY_VIEWS.with(|c| c.borrow()[class as usize][dummy_dim(dim) as usize])
 }
 
 /// `DS_TSHARP_DIFF=1` (diagnosis): a T# this thread's view memo did not
@@ -2684,6 +2726,30 @@ mod meta_now_tests {
 }
 
 #[cfg(test)]
+mod evict_age_tests {
+    #[test]
+    fn an_evicted_texture_made_again_counts_once() {
+        assert_eq!([0, 9, 10, 29, 30, 119, 120].map(super::again_class), [Some(0), Some(0), Some(1), Some(1), Some(2), Some(2), None]);
+    }
+
+    /// Rounds that help no refused image come further and further apart (`make_room`).
+    #[test]
+    fn room_rounds_back_off() {
+        assert_eq!(super::room_wait(0, false, 1 << 40), 250, "the first");
+        assert_eq!([250, 500, 1000, 2000, 4000].map(|l| super::room_wait(l, false, l)), [500, 1000, 2000, 4000, 4000]);
+        assert_eq!(super::room_wait(4000, true, 4000), 250, "one was made since");
+        assert_eq!(super::room_wait(4000, false, 60_000), 250, "long ago");
+    }
+
+    /// The eviction ages follow the flip rate below 30 a second, and are the constants above it.
+    #[test]
+    fn evict_age_follows_a_low_rate() {
+        assert_eq!([None, Some(400), Some(120), Some(12), Some(0)].map(|f| super::age_at(false, f)), [120, 120, 120, 12, 8]);
+        assert_eq!([None, Some(60), Some(3), Some(0)].map(|f| super::age_at(true, f)), [30, 30, 4, 4]);
+    }
+}
+
+#[cfg(test)]
 mod retire_tests {
     use super::{MOVED_AGE, MOVED_FROM, RETIRE_AGE, retire_age};
 
@@ -2923,6 +2989,26 @@ static IMAGE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static SUPERSEDED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// Images evicted: [count, bytes, eviction rounds].
 static EVICTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Textures `Images::evict` let go that were made again within each of `AGAIN_SECS` (counted at
+/// the first that holds): [count, bytes]. Many at once: the eviction drops what the title still
+/// uses, and the age, not the mark, is wrong (MB-28).
+static EVICTED_AGAIN: [[std::sync::atomic::AtomicU64; 2]; AGAIN_SECS.len()] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; AGAIN_SECS.len()];
+const AGAIN_SECS: [u64; 3] = [10, 30, 120];
+
+/// Which of `AGAIN_SECS` a texture made again `secs` after its eviction counts in.
+fn again_class(secs: u64) -> Option<usize> {
+    AGAIN_SECS.iter().position(|&s| secs < s)
+}
+
+/// `EVICTED_AGAIN` for the status line.
+fn evicted_again_part() -> String {
+    let v: Vec<String> = AGAIN_SECS
+        .iter()
+        .zip(&EVICTED_AGAIN)
+        .map(|(s, c)| format!("{s} s: {} ({} MiB)", c[0].load(std::sync::atomic::Ordering::Relaxed), c[1].load(std::sync::atomic::Ordering::Relaxed) >> 20))
+        .collect();
+    format!(", of them made again within {}", v.join(", "))
+}
 /// An uploaded image is evicted under pressure only when unused for this
 /// many frames. GPU-written ones, whose contents guest memory does not
 /// hold, are never evicted: evicting those unused for 600 frames (data a
@@ -2931,6 +3017,20 @@ static EVICTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::
 /// broke every level (the title maps its direct memory again with its
 /// contents; 2026-10-19).
 const EVICT_AGE: u64 = 120;
+
+/// `EVICT_AGE` (under pressure `EVICT_AGE_PRESSURE`) at the rate of the last seconds: the flips
+/// of 4 s (1 s), at least 8 (4), never more than the constant. At 30 flips a second and above the
+/// constants themselves. GTA VI at 2-3 flips a second, 2026-12-19: 120 flips were 40-60 s, every
+/// texture of a drive through the city counted as in use, and video memory filled to its budget
+/// with the eviction's mark 2 GB below. (`tune evict_by_time`; off: the constants.)
+fn evict_age(pressure: bool) -> u64 {
+    age_at(pressure, if super::tune::evict_by_time() { super::exec::flips_in(if pressure { 1 } else { 4 }) } else { None })
+}
+
+fn age_at(pressure: bool, flips: Option<u64>) -> u64 {
+    let (least, most) = if pressure { (4, EVICT_AGE_PRESSURE) } else { (8, EVICT_AGE) };
+    flips.map_or(most, |f| f.clamp(least, most))
+}
 
 /// Cold uploaded textures parked with purgeable memory (`Images::park_cold`), which the OS may
 /// take under memory pressure. On by default where the backend has purgeable memory (Metal);
@@ -3433,11 +3533,16 @@ pub fn pressure_line() -> String {
         return split + &top;
     }
     split + &top + &format!(
-        "    video memory under pressure {n} times (spells of 10 s or more: textures alone could not bring this process under its mark, or an allocation failed; the mirror's cold pages given back sooner); in all {} mirror placements without the mirror (then a fallback: {} bindings through the guest memory's import, {} read as zeros after every fallback), {} images not made\n",
+        "    video memory under pressure {n} times (spells of 10 s or more: textures alone could not bring this process under its mark, or an allocation failed; the mirror's cold pages given back sooner); in all {} mirror placements without the mirror (then a fallback: {} bindings through the guest memory's import, {} read as zeros after every fallback), {} images not made; room made for such at once {} times, {} textures, {} MiB ({} times the cache was busy), {} refused images made after all\n",
         ZERO_PLACEMENTS.load(std::sync::atomic::Ordering::Relaxed),
         BINDINGS_FALLBACK[0].load(std::sync::atomic::Ordering::Relaxed),
         BINDINGS_FALLBACK[1].load(std::sync::atomic::Ordering::Relaxed),
-        IMAGE_FAILS.load(std::sync::atomic::Ordering::Relaxed)
+        IMAGE_FAILS.load(std::sync::atomic::Ordering::Relaxed),
+        ROOM_STATS[0].load(std::sync::atomic::Ordering::Relaxed),
+        ROOM_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
+        ROOM_STATS[2].load(std::sync::atomic::Ordering::Relaxed) >> 20,
+        ROOM_STATS[3].load(std::sync::atomic::Ordering::Relaxed),
+        ROOM_STATS[4].load(std::sync::atomic::Ordering::Relaxed)
     )
 }
 
@@ -3517,6 +3622,146 @@ fn retire_age(held: u64) -> u64 {
     if held >= MOVED_FROM { MOVED_AGE } else { RETIRE_AGE }
 }
 
+/// The largest image refused memory since the last `make_room`, bytes (about; 0: none): [one that
+/// fits in an image slab, one that needs memory of its own].
+static ROOM_WANTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Images refused and not made since (begun anew at `REFUSED_MAX`), and how many those are.
+static REFUSED: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::new(None);
+static REFUSED_LEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const REFUSED_MAX: usize = 4096;
+/// `make_room`: [rounds, textures dropped, their bytes, rounds the cache stayed busy, refused
+/// images made after all].
+static ROOM_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// The time between its rounds (doubled up to the most while no refused image is made between
+/// two), the wait after a busy cache, the flips a texture must have gone unused, the least and
+/// most bytes a round, and how long it waits for the cache.
+const ROOM_EVERY_MS: (u64, u64) = (250, 4000);
+const ROOM_BUSY_MS: u64 = 30;
+const ROOM_AGE: u64 = 3;
+const ROOM_BYTES: (u64, u64) = (128 << 20, 512 << 20);
+const ROOM_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The largest image that goes into an image slab (None: each has memory of its own).
+fn slab_share() -> Option<u64> {
+    #[cfg(gpu_vulkan)]
+    return super::slab::largest();
+    #[cfg(not(gpu_vulkan))]
+    None
+}
+
+/// Whether an image's memory is a range of a slab.
+#[cfg(gpu_vulkan)]
+fn in_slab(m: &hal::ImageMemory) -> bool {
+    m.slab().is_some()
+}
+#[cfg(not(gpu_vulkan))]
+fn in_slab(_m: &hal::ImageMemory) -> bool {
+    false
+}
+
+/// `key`'s image was not made (`create_in`).
+fn note_refused(key: ImageKey) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let block = if is_compressed(key.format) { 16 } else { 1 };
+    let bytes = (key.width as u64 * key.height as u64 * key.layers.max(1) as u64 * texel_bytes(key.format) as u64 / block).max(1);
+    // (The smaller levels: a third more.)
+    let bytes = if key.levels > 1 { bytes + bytes / 3 } else { bytes };
+    let own = slab_share().is_some_and(|n| bytes > n);
+    ROOM_WANTED[own as usize].fetch_max(bytes, Relaxed);
+    let mut g = REFUSED.lock();
+    let set = g.get_or_insert_with(Default::default);
+    // (Full of images nobody asks for any more: begun anew, so that those asked for now count.)
+    if set.len() >= REFUSED_MAX {
+        set.clear();
+    }
+    set.insert(key);
+    REFUSED_LEN.store(set.len() as u64, Relaxed);
+}
+
+fn note_made(key: &ImageKey) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if REFUSED_LEN.load(Relaxed) == 0 {
+        return;
+    }
+    if let Some(set) = REFUSED.lock().as_mut() {
+        if set.remove(key) {
+            ROOM_STATS[4].fetch_add(1, Relaxed);
+        }
+        REFUSED_LEN.store(set.len() as u64, Relaxed);
+    }
+}
+
+/// The time to the next round: from the start again once a refused image was made since the last
+/// one or that one was long ago, else twice as long.
+fn room_wait(last: u64, helped: bool, since: u64) -> u64 {
+    if last == 0 || helped || since > 2 * ROOM_EVERY_MS.1 { ROOM_EVERY_MS.0 } else { (2 * last).min(ROOM_EVERY_MS.1) }
+}
+
+struct Room {
+    /// The last round (ms), the time to the next from it, and the earliest try.
+    at: u64,
+    every: u64,
+    next: u64,
+    /// Refused images made by then (`ROOM_STATS`).
+    made: u64,
+    /// Its textures' memory not free yet.
+    going: Option<super::exec::QuietTicket>,
+}
+
+/// An image was refused memory, its draws are left out: the longest unused textures go now,
+/// whatever their age, so that a later try finds room (`DS_EVICT_ON_REFUSAL=0`: not). The checks
+/// below come every `EVICT_CHECK_MS`, are lost when the cache is busy, as it is in play, and spare
+/// what was used within `EVICT_AGE`: GTA VI's world turned black on a 16 GB card after 47 minutes
+/// and came back when the game was paused (2026-12-19). A round begins only on a refusal after the
+/// last one's memory came free. For an image too large for a slab only textures with memory of
+/// their own go: a slab goes back to the driver only once empty, which in GTA VI none ever was.
+fn make_room(frame: u64, ms: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ROOM: Mutex<Room> = Mutex::new(Room { at: 0, every: 0, next: 0, made: 0, going: None });
+    if !*ON.get_or_init(|| std::env::var("DS_EVICT_ON_REFUSAL").map_or(true, |v| v.trim() != "0")) {
+        return;
+    }
+    let Some(mut room) = ROOM.try_lock() else { return };
+    if let Some(t) = room.going.as_mut() {
+        if super::exec::quiet_done(t) {
+            room.going = None;
+            ROOM_WANTED.iter().for_each(|w| w.store(0, Relaxed));
+        }
+        return;
+    }
+    if ms < room.next || ROOM_WANTED.iter().all(|w| w.load(Relaxed) == 0) {
+        return;
+    }
+    let Some(mut g) = IMAGES.try_lock_for(ROOM_WAIT) else {
+        ROOM_STATS[3].fetch_add(1, Relaxed);
+        room.next = ms + ROOM_BUSY_MS;
+        return;
+    };
+    let Some(im) = g.as_mut() else { return };
+    let (mut out, mut freed) = (Vec::new(), 0);
+    for (own, w) in ROOM_WANTED.iter().enumerate() {
+        let n = w.swap(0, Relaxed);
+        if n > 0 {
+            let (o, b) = im.evict_longest_unused(frame, n.saturating_mul(2).clamp(ROOM_BYTES.0, ROOM_BYTES.1), own == 1);
+            out.extend(o);
+            freed += b;
+        }
+    }
+    drop(g);
+    let made = ROOM_STATS[4].load(Relaxed);
+    room.every = room_wait(room.every, made > room.made, ms.saturating_sub(room.at));
+    (room.at, room.next, room.made) = (ms, ms + room.every, made);
+    if out.is_empty() {
+        return;
+    }
+    for (c, v) in ROOM_STATS.iter().zip([1, out.len() as u64, freed]) {
+        c.fetch_add(v, Relaxed);
+    }
+    super::exec::bury_images(out);
+    room.going = Some(super::exec::quiet_ticket());
+}
+
 /// When this process uses more video memory than `tune vram_high` percent of
 /// the device-local budget, evicts the least recently used images until
 /// about `vram_low` percent (completion thread, at most every
@@ -3534,6 +3779,7 @@ pub fn maybe_evict() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + EVICT_CHECK_MS;
     let frame = super::FRAMES.load(Relaxed);
+    make_room(frame, ms);
     static LAST_RETIRE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if ms >= LAST_RETIRE.load(Relaxed) + RETIRE_CHECK_MS && hal::keeps_image_memory() {
         LAST_RETIRE.store(ms, Relaxed);
@@ -3905,6 +4151,22 @@ fn staging_class(size: u64) -> Option<usize> {
     (k < STAGING_CLASSES).then_some(k)
 }
 
+/// The class a buffer for class `k` comes from: its own, else one or two above, rather than one
+/// made in the middle of play (2 and 4 MiB took the kernel 0.9 and 2.0 s in GTA VI's boat drive,
+/// with system memory fragmented). None: none free there.
+fn staging_from(k: usize, free: impl Fn(usize) -> bool) -> Option<usize> {
+    (k..(k + 3).min(STAGING_CLASSES)).find(|&c| free(c))
+}
+
+#[cfg(test)]
+#[test]
+fn a_larger_staging_buffer_serves_when_none_of_its_class_is_free() {
+    assert_eq!(staging_from(5, |_| true), Some(5));
+    assert_eq!(staging_from(5, |c| c == 7), Some(7));
+    assert_eq!(staging_from(5, |c| c == 8 || c < 5), None);
+    assert_eq!(staging_from(STAGING_CLASSES - 1, |c| c < STAGING_CLASSES - 1), None);
+}
+
 /// A mapped staging buffer of at least `size` bytes for an upload's copy
 /// source: a free one of its class from the pool, or made (`staging_free`
 /// gives it back).
@@ -3918,15 +4180,16 @@ fn staging_take(size: u64) -> Result<Staging, String> {
     let hit = {
         let mut g = STAGING_POOL.lock();
         let p = g.get_or_insert_with(|| StagingPool { free: Default::default(), bytes: 0, owned: HashMap::default() });
-        let e = p.free[k].pop();
-        if e.is_some() {
-            p.bytes -= 64 << 10 << k;
+        let from = staging_from(k, |c| !p.free[c].is_empty());
+        let e = from.and_then(|c| p.free[c].pop().map(|b| (c, b)));
+        if let Some((c, _)) = e {
+            p.bytes -= 64 << 10 << c;
         }
         e
     };
-    if let Some((buf, mem, ptr)) = hit {
+    if let Some((c, (buf, mem, ptr))) = hit {
         STAGING_STATS[0].fetch_add(1, Relaxed);
-        return Ok(Staging { buf, mem, ptr: ptr as *mut u8, cap: 64 << 10 << k });
+        return Ok(Staging { buf, mem, ptr: ptr as *mut u8, cap: 64 << 10 << c });
     }
     STAGING_STATS[1].fetch_add(1, Relaxed);
     let (buf, mem, ptr) = hal::host_buffer(64 << 10 << k, hal::BufUsage::TRANSFER_SRC)?;
@@ -4145,6 +4408,22 @@ static UPLOAD_TABLE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::ato
 /// memory buffers made, uploads whose transfer ran on the copy queue, 3D volumes (their chunks
 /// counted as uploads)].
 static GPU_DETILE: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+
+/// Re-uploads after the lock by cause (`ZERO_CENSUS`'s numbers): [all, that copied nothing, ns].
+static REFRESH_CAUSE: [[std::sync::atomic::AtomicU64; 3]; 7] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 7];
+
+/// Their part of the status line.
+fn refresh_causes() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let names = ["?", "commit", "other mapping change", "file read", "CPU write", "GPU write", "other"];
+    let v: Vec<String> = names
+        .iter()
+        .zip(&REFRESH_CAUSE)
+        .filter(|(_, c)| c[0].load(Relaxed) > 0)
+        .map(|(n, c)| format!("{n} {} ({} for nothing, {} ms)", c[0].load(Relaxed), c[1].load(Relaxed), c[2].load(Relaxed) / 1_000_000))
+        .collect();
+    format!("; re-uploads after the lock by cause: {}", v.join(", "))
+}
 
 /// `DS_ZERO_CENSUS=1` (diagnosis): re-uploaded (mip, layer)s by cause (0 none,
 /// 1 a commit, 2 another mapping change, 3 a file read, 4 a CPU write, 5 a GPU
@@ -4390,6 +4669,8 @@ pub struct Images {
     map: HashMap<ImageKey, Image>,
     /// Textures `drop_textures` let go, by the frame they went (`AGED`'s made again).
     aged: HashMap<ImageKey, u64>,
+    /// Textures `evict` let go in the last `AGAIN_SECS`, and when (`EVICTED_AGAIN`).
+    evicted_at: HashMap<ImageKey, std::time::Instant>,
     /// Block views (uncompressed images over a block-compressed texture's memory, a texel a block)
     /// that are views of that texture (`block_viewable`): its key and image (`place_of`).
     placed: HashMap<ImageKey, (ImageKey, hal::Image)>,
@@ -4504,7 +4785,7 @@ pub struct Images {
     pub overwrite_clears: u64,
     pub overwrite_uploads: u64,
     /// Zero images for unused image table entries, by view type.
-    dummies: HashMap<hal::ViewDim, hal::ImageView>,
+    dummies: HashMap<(hal::ViewDim, rdna::translate::NumClass), hal::ImageView>,
     /// Depth images grown (status line).
     pub depth_grows: u64,
     /// Bases of R32 float / R16 unorm images bound as storage: compute
@@ -5025,6 +5306,11 @@ fn mark_filled(meta: u64) {
     filled_slot(meta).store(meta, std::sync::atomic::Ordering::Release);
 }
 
+/// Whether T# `t`'s metadata was filled and no reader has taken that yet (`take_filled`).
+pub(super) fn is_filled(t: &Tsharp) -> bool {
+    t.metadata().is_some_and(|m| filled_slot(m).load(std::sync::atomic::Ordering::Acquire) == m)
+}
+
 /// Whether T# `t`'s metadata was filled since the last call for it that said so.
 pub(super) fn take_filled(t: &Tsharp) -> bool {
     use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
@@ -5039,8 +5325,11 @@ fn a_fill_is_taken_once_by_its_own_image() {
     let m = t.metadata().expect("a compressed target");
     mark_filled(m + 0x1000);
     assert!(!take_filled(&t), "another block's fill");
+    assert!(!is_filled(&t));
     mark_filled(m);
+    assert!(is_filled(&t) && is_filled(&t), "a parallel recorder's look leaves it to the command processor");
     assert!(take_filled(&t) && !take_filled(&t));
+    assert!(!is_filled(&t));
 }
 
 /// Whether every byte of metadata word `w` is the DCC code of a colour that needs no registers
@@ -5234,7 +5523,6 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     let t_detile = std::time::Instant::now();
     step_ends(t_detile, "taking the write marks");
     let g0 = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
-    let table_whole = super::cp::valid(t.base, size) && crate::mem::host_readable(t.base, size);
     let n_parts = key.levels as usize * layers as usize;
     // (A texture without its top level (`TOP_OUT`): that level is never uploaded.)
     let no_top = dropped(&key) as usize;
@@ -5250,23 +5538,45 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     };
     // Only the precise CPU path consumes residency solely for candidates.
     // GPU windows and the full-image upload checker need the complete table.
-    let narrow = !table_whole && precise && !gpu && !upload_check()
+    let narrow = precise && !gpu && !upload_check()
         && REUPLOAD_CAUSE.with(|c| matches!(c.get(), 1 | 2)) && remap_candidate_queries();
     let mut saved = 0;
-    let table_parts: Vec<bool> = if table_whole {
-        Vec::new()
+    let (table_whole, table_parts) = if super::cp::valid(t.base, size) && crate::mem::map_readable(t.base, size) {
+        (true, Vec::new())
     } else {
-        (0..n_parts)
-            .map(|i| {
-                let (mip, layer) = (i / layers as usize, (i % layers as usize) as u32);
-                if narrow && !candidate(mip, layer) {
-                    saved += 1;
-                    return false;
+        // (The parts asked about, and which they are.)
+        let (mut ask, mut which) = (Vec::with_capacity(n_parts), Vec::with_capacity(n_parts));
+        for i in 0..n_parts {
+            let (mip, layer) = (i / layers as usize, (i % layers as usize) as u32);
+            if narrow && !candidate(mip, layer) {
+                saved += 1;
+                continue;
+            }
+            let (s, n) = range(mip, layer);
+            if super::cp::valid(t.base + s, n) {
+                ask.push((t.base + s, n));
+                which.push(i);
+            }
+        }
+        if super::cp::valid(t.base, size) {
+            let (whole, known) = crate::mem::host_readable_parts(t.base, size, &ask);
+            let mut parts = Vec::new();
+            if whole {
+                saved = 0;
+            } else {
+                parts = vec![false; n_parts];
+                for (i, k) in which.into_iter().zip(known) {
+                    parts[i] = k;
                 }
-                let (s, n) = range(mip, layer);
-                super::cp::valid(t.base + s, n) && crate::mem::host_readable(t.base + s, n)
-            })
-            .collect()
+            }
+            (whole, parts)
+        } else {
+            let mut parts = vec![false; n_parts];
+            for (i, (a, n)) in which.into_iter().zip(ask) {
+                parts[i] = crate::mem::host_readable(a, n);
+            }
+            (false, parts)
+        }
     };
     if saved != 0 {
         REMAP_PART_QUERIES_SAVED.fetch_add(saved, std::sync::atomic::Ordering::Relaxed);
@@ -6318,6 +6628,10 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     // page checks take the mapping table's).
     // Write-watch scrubbing does not sample image hashes. Invalidate the
     // baseline on commit so later GPU writes or a scrub-mode change recheck.
+    // (Not the old hashes kept, nor for every re-upload that copied nothing: parts are also passed
+    // over where the GPU wrote or nothing is mapped, so the old ones no longer told what guest
+    // memory holds, and the next GPU write nearby uploaded it over the image. GTA VI, 2026-12-19:
+    // tiles of garbage over the whole screen, more with time.)
     let no_hash = supersede && super::tune::tex_scrub_mode() == 2 && prepared.as_ref().is_ok_and(|p| p.copy.is_none());
     if no_hash {
         REMAP_SUPERSEDE[2].fetch_add(1, Relaxed);
@@ -6334,7 +6648,12 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     if job.first {
         FIRST_OUT[4].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
     } else {
-        REFRESH_OUT[4].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        let ns = t0.elapsed().as_nanos() as u64;
+        REFRESH_OUT[4].fetch_add(ns, Relaxed);
+        let c = &REFRESH_CAUSE[(job.cause as usize).min(6)];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(prepared.as_ref().is_ok_and(|p| p.copy.is_none()) as u64, Relaxed);
+        c[2].fetch_add(ns, Relaxed);
     }
     stream_census(job.first, job.range.0, job.range.1, t0.elapsed().as_nanos() as u64);
     let r = with(|im| {
@@ -6538,7 +6857,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -6567,6 +6886,12 @@ impl Images {
         if let (Ok((_, _, bytes)), Some(_)) = (&r, self.aged.remove(&key)) {
             AGED[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             AGED[5].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let (Ok((_, _, bytes)), Some(at)) = (&r, self.evicted_at.remove(&key)) {
+            if let Some(c) = again_class(at.elapsed().as_secs()) {
+                EVICTED_AGAIN[c][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                EVICTED_AGAIN[c][1].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         r
     }
@@ -6785,6 +7110,9 @@ impl Images {
                 crate::warn!("images: creating an image failed: {e}");
             }
             *LAST_IMAGE_FAIL.lock() = Some(key);
+            note_refused(key);
+        } else {
+            note_made(&key);
         }
         r
     }
@@ -8273,15 +8601,20 @@ impl Images {
     }
 
     /// A 1x1 zero image view of a dimension (unused image table entries).
-    pub fn dummy_view(&mut self, dim: rdna::translate::ImageDim) -> Result<hal::ImageView, String> {
+    pub fn dummy_view(&mut self, (dim, class): (rdna::translate::ImageDim, rdna::translate::NumClass)) -> Result<hal::ImageView, String> {
         let vt = dummy_dim(dim);
         let layers = if matches!(vt, hal::ViewDim::Cube | hal::ViewDim::CubeArray) { 6 } else { 1 };
         let ty3d = vt == hal::ViewDim::D3;
-        if let Some(&v) = self.dummies.get(&vt) {
-            DUMMY_VIEWS.with(|c| c.borrow_mut()[vt as usize] = Some(v));
+        if let Some(&v) = self.dummies.get(&(vt, class)) {
+            DUMMY_VIEWS.with(|c| c.borrow_mut()[class as usize][vt as usize] = Some(v));
             return Ok(v);
         }
-        let key = ImageKey { base: 0, format: hal::Format::R8G8B8A8_UNORM, width: 1, height: 1, layers, levels: 1, ty3d, cube: layers == 6 };
+        let format = match class {
+            rdna::translate::NumClass::Float => hal::Format::R8G8B8A8_UNORM,
+            rdna::translate::NumClass::Sint => hal::Format::R8G8B8A8_SINT,
+            rdna::translate::NumClass::Uint => hal::Format::R8G8B8A8_UINT,
+        };
+        let key = ImageKey { base: 0, format, width: 1, height: 1, layers, levels: 1, ty3d, cube: layers == 6 };
         let (image, _, _) = self.create(key)?;
         self.to_general(image, key.format);
         use hal::Backend;
@@ -8294,7 +8627,7 @@ impl Images {
             min_lod: 0.0,
         };
         let v = hal::B::create_view(image, &d).map_err(|e| format!("dummy view {vt:?}: {e}"))?;
-        self.dummies.insert(vt, v);
+        self.dummies.insert((vt, class), v);
         Ok(v)
     }
 
@@ -8643,6 +8976,43 @@ impl Images {
         Some(true)
     }
 
+    /// The word metadata block `meta` was last filled with, and whether a later write's range covers
+    /// it. The fill: noted under no image, or under another that had this metadata before (it keeps
+    /// its clear: either may be the one the title means).
+    fn clear_known(&self, meta: u64, now: u64) -> Option<(u32, bool)> {
+        match self.loose_fills.get(&meta).filter(|f| f.recent(now)) {
+            Some(f) => Some((f.word, f.doubted)),
+            None => self.pending_clears.values().find(|v| v.0 == meta && v.3 == 0).and_then(|v| v.1.map(|w| (w, false)).or(v.2.map(|w| (w, true)))),
+        }
+    }
+
+    /// Whether T# `t`'s image is the GPU's but not known to have metadata `meta`, as no target was
+    /// bound with it: one first bound to be stored into, its clear not taken then. A fill of the
+    /// metadata finds no image, so it would go without every later clear too (GTA VI's four, for
+    /// the 15 minutes of that run).
+    fn misses_clears(&self, t: &Tsharp, meta: u64) -> bool {
+        !self.meta_of.contains_key(&meta) && Self::key_of(t).is_some_and(|k| clearable(&k, t) && self.map.get(&k).is_some_and(|i| i.gpu_written))
+    }
+
+    /// For a parallel recorder, which cannot take a clear (`claim_cleared`: it would be recorded
+    /// before the work ahead of the recorder's): whether T# `t`, whose metadata was filled
+    /// (`is_filled`), has one to be taken, so that the command is left to the command processor.
+    ///
+    /// GTA VI's cutscene, 2026-12-19: a worker was first at a draw storing into four screen-sized
+    /// images just cleared by their metadata. They were made from what guest memory held there, and
+    /// tiles of garbage stayed over the picture from then on. Where the command processor came
+    /// first, in the runs before and after, it took the clears.
+    pub(super) fn clear_waits(&self, t: &Tsharp) -> bool {
+        let Some(meta) = t.metadata() else { return false };
+        if !self.reads_guest(t) && !self.misses_clears(t, meta) {
+            // (The GPU's already: its fills are noted as its clears. Not asked for again.)
+            take_filled(t);
+            return false;
+        }
+        let known = self.clear_known(meta, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+        known.is_some_and(|(w, _)| plain_clear_code(w)) && Self::key_of(t).is_some_and(|k| clearable(&k, t))
+    }
+
     /// An image about to be read whose metadata was last filled with the code of a plain colour,
     /// and which nothing was drawn into since: a fast clear of a target no draw then reached (a
     /// translucency layer with nothing in view). It is made the GPU's with that clear pending, as
@@ -8651,25 +9021,20 @@ impl Images {
     pub(super) fn claim_cleared(&mut self, t: &Tsharp) -> bool {
         let Some(meta) = t.metadata() else { return false };
         let Some(key) = Self::key_of(t).filter(|k| clearable(k, t)) else { return false };
-        if self.lookup(&key, false).is_some_and(|(k, _)| self.map.get(&k).is_some_and(|i| i.gpu_written)) {
+        let owned = self.misses_clears(t, meta);
+        if !owned && !self.reads_guest(t) {
             return false;
         }
         let count = |k: usize| {
             CLEARED_READS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             k == 0
         };
-        // The fill: noted under no image, or under another that had this metadata before (it
-        // keeps its clear: either may be the one the title means).
         let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        let found = match self.loose_fills.get(&meta).filter(|f| f.recent(now)) {
-            Some(f) => Some((f.word, f.doubted)),
-            None => self.pending_clears.values().find(|v| v.0 == meta && v.3 == 0).and_then(|v| v.1.map(|w| (w, false)).or(v.2.map(|w| (w, true)))),
-        };
-        let Some((word, doubted)) = found else { return count(1) };
+        let Some((word, doubted)) = self.clear_known(meta, now) else { return count(1) };
         if !plain_clear_code(word) {
             return count(2);
         }
-        if self.take_for_gpu(key, t) != Some(true) {
+        if !owned && self.take_for_gpu(key, t) != Some(true) {
             return count(3);
         }
         merge_clear(&mut self.pending_clears, key, meta, Some(word), 0);
@@ -9396,11 +9761,38 @@ impl Images {
         }
     }
 
+    /// Whether a fill of [base, base+len) may be of metadata no image is known to have.
+    /// (Metadata blocks and depth or stencil planes: page-aligned, a few KiB to tens of MiB.)
+    pub fn fill_is_loose(&self, base: u64, len: u64) -> bool {
+        base & 0xFFF == 0 && (0x1000..=128 << 20).contains(&len) && !self.meta_of.contains_key(&base)
+    }
+
+    /// Whether one of `metas` is of no image known (the pending clears by image say nothing of it).
+    pub fn metas_unknown(&self, metas: &[u64]) -> bool {
+        metas.iter().any(|m| !self.meta_of.contains_key(m))
+    }
+
+    /// Notes the fills a held executor kept (`HeldFill`) once its batches go to the GPU, with
+    /// `apply_held`: until 2026-12-19 they were noted by no one, and the clear was lost. `used`:
+    /// the images its commands used. One of them bound with the metadata since was drawn into
+    /// after the fill, if it was the metadata's then: no clear is made pending over that (but
+    /// where the stretch stopped at that use, `waited`).
+    pub fn apply_held_fills(&mut self, fills: &[HeldFill], used: &std::collections::HashSet<ImageKey>) {
+        for f in fills {
+            if !f.waited && self.meta_reach(f.base, f.base.saturating_add(f.len), true).iter().any(|(_, k, _)| used.contains(k)) {
+                continue;
+            }
+            self.note_meta_fill(f.base, f.len, f.word);
+            if f.doubted {
+                self.note_meta_writes(&[(f.base, 4)]);
+            }
+        }
+    }
+
     /// A fill of a block no target known has as metadata, kept for the frame: the target it is
     /// for may be one never bound yet (`unclaimed_fill`).
     fn note_loose_fill(&mut self, base: u64, len: u64, v: u32) {
-        // (Metadata blocks and depth or stencil planes: page-aligned, a few KiB to tens of MiB.)
-        if base & 0xFFF != 0 || !(0x1000..=128 << 20).contains(&len) || self.meta_of.contains_key(&base) {
+        if !self.fill_is_loose(base, len) {
             return;
         }
         let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
@@ -10301,6 +10693,9 @@ impl Images {
         // [images, MiB, of them written over since, MiB] per age.
         let mut t = [[0u64; 4]; AGES.len()];
         let mut rest = [0u64; 2];
+        // Those unused the longest: what they are, and whether the title still has their memory
+        // mapped (one whose memory is gone cannot be read again as it is).
+        let mut old: Vec<(u64, u64, &ImageKey, bool)> = Vec::new();
         for (k, i) in self.map.iter().filter(|(_, i)| i.bytes >= RETIRE_FROM) {
             if !i.gpu_written {
                 rest[0] += 1;
@@ -10310,6 +10705,10 @@ impl Images {
             let b = &mut t[AGES.iter().position(|&a| frame.saturating_sub(i.used.get()) <= a).unwrap_or(AGES.len() - 1)];
             b[0] += 1;
             b[1] += i.bytes;
+            let unused = frame.saturating_sub(i.used.get());
+            if unused > AGES[3] {
+                old.push((i.bytes, unused, k, crate::mem::mapped(k.base, if i.span > 0 { i.span } else { i.bytes })));
+            }
             if over.contains(k) {
                 b[2] += 1;
                 b[3] += i.bytes;
@@ -10318,7 +10717,15 @@ impl Images {
         let names = ["2 flips", "10", "30", "120", "longer"];
         let parts: Vec<String> =
             names.iter().zip(t).map(|(n, b)| format!("{n}: {} ({} MiB; written over since {}, {} MiB)", b[0], b[1] >> 20, b[2], b[3] >> 20)).collect();
-        format!("large GPU-written images by last use within {}; other large images {} ({} MiB)", parts.join(", "), rest[0], rest[1] >> 20)
+        old.sort_unstable_by_key(|o| std::cmp::Reverse(o.0));
+        let gone = old.iter().filter(|o| !o.3).fold((0u64, 0u64), |a, o| (a.0 + 1, a.1 + o.0));
+        let most: Vec<String> = old
+            .iter()
+            .take(8)
+            .map(|(b, f, k, m)| format!("{:#x} {}x{}x{} {:?} {} MiB {f} flips{}", k.base, k.width, k.height, k.layers, k.format, b >> 20, if *m { "" } else { " unmapped" }))
+            .collect();
+        let most = if most.is_empty() { String::new() } else { format!("; of the longest unused {} ({} MiB) no longer mapped, the largest: {}", gone.0, gone.1 >> 20, most.join(", ")) };
+        format!("large GPU-written images by last use within {}{most}; other large images {} ({} MiB)", parts.join(", "), rest[0], rest[1] >> 20)
     }
 
     /// `superseded` by images written since, and unused for `age` flips.
@@ -10379,21 +10786,51 @@ impl Images {
         out
     }
 
+    /// Drops the longest unused textures in video memory, `ROOM_AGE` flips or more, until `want`
+    /// bytes are gone, only those with memory of their own with `own`: (the images, their bytes).
+    /// (Never what guest memory does not hold: `evict`.)
+    fn evict_longest_unused(&mut self, frame: u64, want: u64, own: bool) -> (Vec<Evicted>, u64) {
+        let mut cands: Vec<(u64, ImageKey)> = self
+            .map
+            .iter()
+            .filter(|(k, i)| !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && !<hal::B as hal::Backend>::in_system(&i.mem) && frame.saturating_sub(i.used.get()) >= ROOM_AGE && !(own && in_slab(&i.mem)))
+            .map(|(k, i)| (i.used.get(), *k))
+            .collect();
+        cands.sort_unstable_by_key(|c| c.0);
+        let (mut out, mut freed, now) = (Vec::new(), 0u64, std::time::Instant::now());
+        for (_, k) in cands {
+            if freed >= want {
+                break;
+            }
+            if let Some((e, bytes, _)) = self.drop_image(&k) {
+                freed += bytes;
+                self.evicted_at.insert(k, now);
+                out.push(e);
+            }
+        }
+        (out, freed)
+    }
+
     pub fn evict(&mut self, frame: u64, want: u64) -> (Vec<Evicted>, u64, usize) {
         // (Not a texture holding blocks GPU work wrote through block views (`gpu_parts`): guest
         // memory never holds those, so a re-upload after eviction would lose them, as evicting the
         // images the GPU wrote lost 4-2's architecture, 2026-10-19. Added 2026-11-22 small hours;
         // the 7 GB tours could not measure it either way: TRIED.md.)
-        let demote = under_pressure() && hal::system_can_take(1 << 20);
+        // (`tune evict_short`: the short age under pressure also when system memory has no room for
+        // what comes back. Without it the long one then, 120 flips: 20 s of GTA VI on the water.)
+        let demote = under_pressure() && (super::tune::evict_short() || hal::system_can_take(1 << 20));
+        let (age, short) = (evict_age(false), evict_age(true));
         let mut cands: Vec<(u64, ImageKey)> = self
             .map
             .iter()
-            .filter(|(_, i)| !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !<hal::B as hal::Backend>::in_system(&i.mem) && demote { EVICT_AGE_PRESSURE } else { EVICT_AGE })
+            .filter(|(_, i)| !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !<hal::B as hal::Backend>::in_system(&i.mem) && demote { short } else { age })
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
         let superseded = self.superseded(frame);
         cands.extend(superseded);
         cands.sort_unstable_by_key(|c| c.0);
+        let now = std::time::Instant::now();
+        self.evicted_at.retain(|_, at| again_class(now.duration_since(*at).as_secs()).is_some());
         let (mut out, mut freed) = (Vec::new(), 0u64);
         for (_, k) in cands {
             if freed >= want {
@@ -10407,6 +10844,8 @@ impl Images {
                 if gpu_written {
                     SUPERSEDED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     SUPERSEDED[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.evicted_at.insert(k, now);
                 }
                 out.push(e);
             }
@@ -10936,6 +11375,7 @@ impl Images {
         // writing meanwhile, e.g. as a storage image in the same stage: that
         // work was recorded after it and waits for its copy.)
         let live = self.map.get(&job.key).is_some_and(|i| i.image == job.image && (job.first || !i.gpu_written));
+        let unchanged = p.copy.is_none() && hashes.is_none();
         if let Some((st, regions, _)) = p.copy {
             if !live {
                 out[1].fetch_add(1, Relaxed);
@@ -10963,7 +11403,7 @@ impl Images {
         if let Some((rb, rl, op)) = job.remap {
             let s = &REMAP_UPLOADS[(op as usize).min(2)];
             s[0].fetch_add(1, Relaxed);
-            if hashes.is_some() && hashes == self.map[&job.key].hashes {
+            if unchanged || hashes.is_some() && hashes == self.map[&job.key].hashes {
                 s[1].fetch_add(1, Relaxed);
             }
             let (b, n) = job.range;
@@ -12703,12 +13143,12 @@ impl Images {
         let o: Vec<u64> = REFRESH_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let f: Vec<u64> = FIRST_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let gpu = if o[0] + o[3] + f[0] > 0 {
-            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000)
+            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000) + &refresh_causes()
         } else {
             gpu
         };
         format!(
-            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers, {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}; {}\n",
+            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers, {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}; {}\n",
             self.map.len(),
             IMAGE_BYTES.load(Relaxed) >> 20,
             self.map.values().filter(|i| i.gpu_written).count(),
@@ -12716,6 +13156,7 @@ impl Images {
             EVICTED[0].load(Relaxed),
             EVICTED[1].load(Relaxed) >> 20,
             EVICTED[2].load(Relaxed),
+            evicted_again_part(),
             AGED.each_ref().map(|c| c.load(Relaxed)),
             self.uploads,
             self.reuploads,

@@ -34,6 +34,27 @@ pub static PACKETS: AtomicU64 = AtomicU64::new(0);
 pub static EOP_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 /// GPU completions waited for, by the PM4 opcode that required them.
 pub static SYNC_BY_OPCODE: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+/// COND_EXEC with `tune cond_narrow` and work of its queue outstanding: [its word written by
+/// none of it: no wait, waited for the work that writes the word].
+pub static COND_NARROW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// DMA_DATA the title orders after earlier GPU work (`Cp::gpu_dma`): fills with an immediate
+/// dword [recorded for the GPU, refused there: the CPU's after that work], then copies so.
+pub static DMA_ORDERED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Status line: `COND_NARROW` and `DMA_ORDERED`.
+pub fn cond_narrow_line() -> String {
+    let c = COND_NARROW.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let d = DMA_ORDERED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if c[0] + c[1] + d[0] + d[1] + d[2] + d[3] == 0 {
+        return String::new();
+    }
+    format!(
+        "    COND_EXEC with work outstanding (`tune cond_narrow`): {} read their word with no wait, {} waited for the work writing it; DMA_DATA ordered after GPU work: fills {} by the GPU, {} refused there (the CPU's, after that work), copies {} and {}\n",
+        c[0], c[1], d[0], d[1], d[2], d[3]
+    )
+}
 /// CP effects deferred until earlier GPU work completed, by opcode and why:
 /// [end of pipe, after a sync event, behind an earlier deferred effect].
 pub static DEFERRED_BY_OPCODE: [[AtomicU64; 3]; 256] = [const { [const { AtomicU64::new(0) }; 3] }; 256];
@@ -3844,9 +3865,9 @@ impl Cp {
     }
 
     /// A held run's chunk begins on this worker (`Exec::held_chunk_begin`).
-    pub fn held_chunk_begin(&mut self, writes: Arc<super::ranges::Ranges>, keys: Arc<HashMap<super::images::ImageKey, u8>>) {
+    pub fn held_chunk_begin(&mut self, writes: Arc<super::ranges::Ranges>, keys: Arc<HashMap<super::images::ImageKey, u8>>, fills: Arc<[u64]>) {
         if let Some(e) = self.exec.as_mut() {
-            e.held_chunk_begin(writes, keys);
+            e.held_chunk_begin(writes, keys, fills);
         }
     }
 
@@ -4720,6 +4741,7 @@ impl Cp {
                 run.part_base = w.part;
                 run.held_writes = Arc::new(e.held_writes_now());
                 run.held_keys = Arc::new(e.held_note_keys());
+                run.held_fills = e.held_fill_blocks();
                 w.runs += 1;
             }
             let (share, part) = self.past_wait.as_deref().map_or((0, 0), |w| (w.share, w.part));
@@ -4897,6 +4919,20 @@ impl Cp {
         if unheld {
             return self.unheld_collect(&run, i, from, to, done, taken);
         }
+        // An earlier chunk of the run filled metadata this one names: recorded again here from its
+        // start (the registers are the chunk before's end), the rest of the run cancelled.
+        if done.held.as_deref().is_some_and(|h| self.exec.as_ref().is_some_and(|e| e.chunk_missed_fill(h, &run.held_fills))) {
+            note_why(&HELD_DROPS, "metadata an earlier chunk filled");
+            if let Some(w) = self.past_wait.as_deref_mut() {
+                w.segs.push(HeldSeg::Cp(marker));
+            }
+            if self.par.is_some() {
+                self.par_cancel();
+            } else {
+                self.held_cancelled();
+            }
+            return from;
+        }
         let failed = done.held.is_none();
         if let Some(w) = self.past_wait.as_deref_mut() {
             w.segs.push(HeldSeg::Cp(marker));
@@ -4948,6 +4984,8 @@ impl Cp {
             if let (Some(u), Some(e)) = (u, self.exec.as_mut()) {
                 verdict = if h.reads.iter().any(|&(a, n)| u.writes.overlaps(a, n)) {
                     Err("read what other queues wrote")
+                } else if super::exec::metas_filled(&h.metas, &u.writes) {
+                    Err("metadata other queues wrote, of no image known")
                 } else if !h.keys.is_empty() && super::images::any_pending() && {
                     let keys: Vec<super::images::ImageKey> = h.keys.iter().copied().collect();
                     super::images::with(|im| im.clears_pending(&keys) || im.overwrites_pending(&keys))
@@ -4970,6 +5008,9 @@ impl Cp {
             (Ok(_), Some(h)) => {
                 if !h.clears.is_empty() || !h.over.is_empty() {
                     super::images::with(|im| im.apply_held(&h.clears, &h.over));
+                }
+                if !h.fills.is_empty() {
+                    super::images::with(|im| im.apply_held_fills(&h.fills, &h.keys));
                 }
                 let seq = if h.batches > 0 { self.par_pool.get(done.worker).and_then(|w| w.with_cp(|c| c.submit_closed_first(h.batches))) } else { None };
                 if let (Some(s), Some(e)) = (seq, self.exec.as_mut()) {
@@ -5288,6 +5329,8 @@ impl Cp {
             Some("shutdown")
         } else if conflict {
             Some("read what other queues wrote")
+        } else if super::exec::metas_filled(e.held_metas(), &writes) {
+            Some("metadata other queues wrote, of no image known")
         } else if !e.held_keys().is_empty() && super::images::any_pending() && {
             let keys: Vec<super::images::ImageKey> = e.held_keys().iter().copied().collect();
             super::images::with(|im| im.clears_pending(&keys) || im.overwrites_pending(&keys))
@@ -5511,6 +5554,8 @@ impl Cp {
             Some("end state")
         } else if writes.overlaps_any(e.held_reads()) {
             Some("read the run's writes")
+        } else if super::exec::metas_filled(e.held_metas(), &writes) {
+            Some("metadata the run wrote, of no image known")
         } else if !e.held_keys().is_empty() && super::images::any_pending() && {
             let keys: Vec<super::images::ImageKey> = e.held_keys().iter().copied().collect();
             super::images::with(|im| im.clears_pending(&keys) || im.overwrites_pending(&keys))
@@ -6104,14 +6149,22 @@ impl Cp {
     /// A memory copy that would be deferred behind earlier GPU work, done by the GPU in order
     /// with it (`Exec::gpu_cp_copy`); false: take the CPU path. (`DS_GPU_DMA=0`: always.)
     fn gpu_cp_copy(&mut self, dst: u64, src: u64, bytes: u64) -> bool {
-        self.gpu_dma(dst, bytes, |e| e.gpu_cp_copy(dst, src, bytes))
+        self.gpu_dma(dst, bytes, |e| {
+            let ok = e.gpu_cp_copy(dst, src, bytes);
+            DMA_ORDERED[2 + !ok as usize].fetch_add(1, Ordering::Relaxed);
+            ok
+        })
     }
 
     /// A fill with the dword `v`, as `gpu_cp_copy`'s copies: an engine resets its transient
     /// targets' metadata so each frame, and the next work that touches them waited for the CPU to.
     fn gpu_cp_fill(&mut self, dst: u64, v: u32, bytes: u64) -> bool {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*OFF.get_or_init(|| std::env::var("DS_GPU_FILL").ok().as_deref() == Some("0")) && self.gpu_dma(dst, bytes, |e| e.gpu_cp_fill(dst, v, bytes))
+        !*OFF.get_or_init(|| std::env::var("DS_GPU_FILL").ok().as_deref() == Some("0")) && self.gpu_dma(dst, bytes, |e| {
+            let ok = e.gpu_cp_fill(dst, v, bytes);
+            DMA_ORDERED[!ok as usize].fetch_add(1, Ordering::Relaxed);
+            ok
+        })
     }
 
     /// `record`: the GPU's form of a write of [dst, dst + bytes), taken where the write would wait
@@ -6235,6 +6288,14 @@ impl Cp {
                 let k = (self.cur_opcode as usize).min(255);
                 let why = if end_of_pipe { 0 } else if self.fence_pending { 1 } else { 2 };
                 DEFERRED_BY_OPCODE[k][why].fetch_add(1, Ordering::Relaxed);
+                // (The first of each session past the menus: what the waits for "deferred CP
+                // writes" are behind, `Exec::submit_for`.)
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if let Some((a, n)) = write {
+                    if !end_of_pipe && super::FRAMES.load(Ordering::Relaxed) > 2500 && SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                        crate::info!("gpu[{}]: a CP write left to the CPU after earlier GPU work: packet {k:#x} at {:#x}, {a:#x}+{n:#x} ({})", self.name, self.cur_packet, ["end of pipe", "after a flush or acquire", "behind deferred effects"][why]);
+                    }
+                }
                 self.fence_pending = false;
                 let f = match write {
                     Some((a, n)) if super::tune::race_checks() => {
@@ -8040,11 +8101,32 @@ impl Cp {
                 return flow;
             }
             op::COND_EXEC => {
-                self.sync();
                 let a = addr64(p(0), p(1));
-                // Another queue's unfinished batch may write it (queues run
-                // ahead on promises).
-                self.sync_reads(&[(a, 4)]);
+                // `tune cond_narrow`: the console's command processor reads the word when it
+                // reaches the packet and waits for no shader; what must be in memory here is
+                // what the stream wrote there before: this queue's CP writes, performed by the
+                // GPU in a batch or by the CPU after one, and any work of its own that binds
+                // the word for writing. All of them are in the executor's write logs by range,
+                // and `flush_if_writes` waits for those over the word (and for another queue's
+                // batch writing it), so the word read is the one the wait for all work found.
+                // The work that does not write it goes on. (GTA VI's system library sets such a
+                // word with DMA_DATA after a clear kernel and tests it ~500 commands later, once
+                // a flip: 4.8 ms waiting under the profiler, the card drained, 2026-12-19.)
+                // A CP write after this is still ordered after the work before (`fence_pending`
+                // stays). Not past a label wait: there `sync_reads` stops the stretch.
+                let busy = self.exec.as_ref().is_some_and(|e| e.busy());
+                if busy && super::tune::cond_narrow() && self.held.is_none() && self.past_wait.is_none() {
+                    let waited = self.exec.as_mut().is_some_and(|e| e.flush_if_writes(&[(a, 4)]));
+                    if waited {
+                        SYNC_BY_OPCODE[(self.cur_opcode as usize).min(255)].fetch_add(1, Ordering::Relaxed);
+                    }
+                    COND_NARROW[waited as usize].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.sync();
+                    // Another queue's unfinished batch may write it (queues run
+                    // ahead on promises).
+                    self.sync_reads(&[(a, 4)]);
+                }
                 let skip = p(3) & 0x3FFF;
                 // DS_TRACE_COND=1 (diagnosis): each COND_EXEC, its word and outcome.
                 static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

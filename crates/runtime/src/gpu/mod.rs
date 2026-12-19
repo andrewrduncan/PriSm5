@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 227] = [
+    static ALL: [Tunable; 234] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -274,6 +274,13 @@ pub mod tune {
         Tunable { name: "seg_reserve", env: "DS_SEG_RESERVE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "count_cap", env: "DS_COUNT_CAP", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "rays", env: "DS_RAYS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "submit_behind", env: "DS_SUBMIT_BEHIND", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "async_big", env: "DS_ASYNC_BIG", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "read_mark_end", env: "DS_READ_MARK_END", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "evict_short", env: "DS_EVICT_SHORT", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "evict_by_time", env: "DS_EVICT_BY_TIME", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "own_narrow", env: "DS_OWN_NARROW", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "cond_narrow", env: "DS_COND_NARROW", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -421,7 +428,8 @@ pub mod tune {
         get(210) != 0
     }
 
-    /// A steady power state asked of an AMD card (`vk::clocks`): 0 its own, 1 standard, 4 peak.
+    /// A steady power state asked of an AMD card (`vk::clocks`): 0 its own, 1 standard, 4 peak, 5 its own
+    /// with short spells of peak when it sinks (`vk::clocks::Kicks`).
     pub fn gpu_clock() -> u64 {
         get(GPU_CLOCK)
     }
@@ -554,6 +562,72 @@ pub mod tune {
     const COUNT_CAP: usize = 225;
 
     const RAYS: usize = 226;
+    const SUBMIT_BEHIND: usize = 227;
+    const ASYNC_BIG: usize = 228;
+    const READ_MARK_END: usize = 229;
+    const EVICT_SHORT: usize = 230;
+    const EVICT_BY_TIME: usize = 231;
+    const OWN_NARROW: usize = 232;
+    const COND_NARROW: usize = 233;
+
+    /// A command processor's read of memory that only batches it submitted before still write
+    /// waits for the latest of them (`Exec::own_writer_alone`); 0: for all of its work, the batch
+    /// being recorded too. Off until measured.
+    #[inline]
+    pub fn own_narrow() -> bool {
+        get(OWN_NARROW) != 0
+    }
+
+    /// COND_EXEC waits for the work that writes its word (`Exec::flush_if_writes`); 0: for all
+    /// of its queue's work. Off until measured.
+    #[inline]
+    pub fn cond_narrow() -> bool {
+        get(COND_NARROW) != 0
+    }
+
+    /// Under video-memory pressure textures go after the short age whether or not system memory
+    /// has room for them (`Images::evict`). Not measured: it may only add reloads.
+    #[inline]
+    pub fn evict_short() -> bool {
+        get(EVICT_SHORT) != 0
+    }
+
+    /// A file read marks the textures over its bytes as written once they are there (1), not when
+    /// it begins (0; `track::HostWrite`). Marked at the beginning, a texture used meanwhile is
+    /// compared for nothing, and what the read brought is found by the scrubbing only, later.
+    #[inline]
+    pub fn read_mark_end() -> bool {
+        get(READ_MARK_END) != 0
+    }
+
+    /// Whether textures past their use age by time below 30 flips a second (`images::evict_age`);
+    /// 0: by flips alone (`EVICT_AGE`). Off until measured: in GTA VI the memory that eviction cannot
+    /// free held use over its mark, so each round dropped every texture past the age (218,226 in 30
+    /// minutes, 2026-12-19), and a shorter age drops more of those still wanted.
+    #[inline]
+    pub fn evict_by_time() -> bool {
+        get(EVICT_BY_TIME) != 0
+    }
+
+    /// Compute programs of at least so many thousand SPIR-V words compile in the background at
+    /// their first use, their dispatches left out until then (as `async_particles`'s); 0: the
+    /// command processor waits. GTA VI's ray programs have 700,000-900,000 words, each 2-3 s of
+    /// compiling: a first play met 43 slow ones, and its command processors waited 54.8 s of 335
+    /// for compute pipelines (2026-12-19). What such a dispatch writes stays as it was meanwhile.
+    #[inline]
+    pub fn async_big() -> usize {
+        get(ASYNC_BIG) as usize * 1000
+    }
+
+    /// How many submissions of the main queue must be unfinished for `submit_hold` to hold jobs
+    /// back (`exec::hold_for_more`). 2: the next ones go to Vulkan as the GPU begins its last one.
+    /// In GTA VI 72 % of the holds ended so, and the GPU then stood still for 0.26 ms before a
+    /// submission it had been given 1-3 ms earlier, ~80 times a flip (36 us where it had been given
+    /// 3 ms or more earlier; v166p, v170p, 2026-12-19). More: it has one more waiting meanwhile.
+    #[inline]
+    pub fn submit_behind() -> usize {
+        (get(SUBMIT_BEHIND) as usize).clamp(2, 16)
+    }
 
     /// What ray tests answer, live: 0 as `DS_BVH_MISS` says, 1 the scene's hits (rays on), 2
     /// nothing hit in any program. Switching translates the programs that trace anew.
@@ -580,6 +654,13 @@ pub mod tune {
         assert_eq!(ALL[SEG_RESERVE].name, "seg_reserve");
         assert_eq!(ALL[COUNT_CAP].name, "count_cap");
         assert_eq!(ALL[RAYS].name, "rays");
+        assert_eq!(ALL[SUBMIT_BEHIND].name, "submit_behind");
+        assert_eq!(ALL[ASYNC_BIG].name, "async_big");
+        assert_eq!(ALL[READ_MARK_END].name, "read_mark_end");
+        assert_eq!(ALL[EVICT_SHORT].name, "evict_short");
+        assert_eq!(ALL[EVICT_BY_TIME].name, "evict_by_time");
+        assert_eq!(ALL[OWN_NARROW].name, "own_narrow");
+        assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
     }
 
     #[cfg(test)]
@@ -4273,6 +4354,8 @@ pub fn status_ex(with_stacks: bool) -> String {
     if capped != 0 {
         s.push_str(&format!("    buffers whose count from memory was past belief, bound with 64 MiB (`tune count_cap`): {capped}\n"));
     }
+    s.push_str(&exec::own_narrow_line());
+    s.push_str(&cp::cond_narrow_line());
     if odd != 0 {
         s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
     }

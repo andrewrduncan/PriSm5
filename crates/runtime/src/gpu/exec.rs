@@ -1419,6 +1419,36 @@ fn alias_window(mine: (u64, u64), others: &[(u64, u64)]) -> Option<(u64, u64)> {
     }
 }
 
+/// What the first written buffer of window `w` was given (None: `w` is new): its others get the
+/// same, all one copy or all in place. (Each asked for room itself until 2026-12-19. All recording
+/// threads share one limit, so one could be refused and the next, microseconds later, not: its
+/// copy, merged after the dispatch, then undid what the first had stored in place.)
+fn agreed<T: Copy>(placed: &[((u64, u64), T)], w: (u64, u64)) -> Option<T> {
+    placed.iter().find(|p| p.0 == w).map(|p| p.1)
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_takes_the_smallest_segment_that_fits() {
+    let caps = [32u64, 2, 8, 4];
+    let pick = |want, most| seg_pick(caps.iter().copied(), want, most);
+    assert_eq!(pick(2, 8), Some(1));
+    assert_eq!(pick(3, 12), Some(3));
+    assert_eq!(pick(9, 16), None, "the large one is left for those that need it");
+    assert_eq!(pick(9, u64::MAX), Some(0));
+    assert_eq!(pick(64, u64::MAX), None);
+    assert_eq!(seg_pick([4u64, 2, 2, 8].into_iter(), 2, 8), Some(2), "of equal ones the newest");
+}
+
+#[cfg(test)]
+#[test]
+fn views_over_each_other_are_placed_alike() {
+    let w = (0x1000, 0x140c);
+    assert_eq!(agreed::<Option<u32>>(&[], w), None, "the first one asks");
+    assert_eq!(agreed(&[(w, None::<u32>)], w), Some(None), "refused: the others are not asked again");
+    assert_eq!(agreed(&[((0, 8), None), (w, Some(7))], w), Some(Some(7)));
+}
+
 #[cfg(test)]
 #[test]
 fn written_buffers_over_each_other_are_one_window() {
@@ -4759,7 +4789,7 @@ static ASYNC_FAILED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 static ASYNC_WORKERS: AtomicU64 = AtomicU64::new(0);
 pub static ASYNC_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The error of a dispatch left out while its pipeline compiles.
-pub(super) const ASYNC_PENDING: &str = "a particle program's pipeline compiles in the background (its dispatches are left out until then)";
+pub(super) const ASYNC_PENDING: &str = "a program's pipeline compiles in the background (its dispatches are left out until then)";
 
 /// Whether the background compile of a prepared stage's pipeline is queued
 /// (its dispatches are left out until it is made; each would scan the
@@ -4853,7 +4883,7 @@ fn async_worker(name: String) {
 pub fn async_line() -> String {
     let v: Vec<u64> = ASYNC_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     format!(
-        "    particle programs (`async_particles`): {} known from the game files; {} dispatches left out while their pipeline compiled, {} pipelines made in the background ({:.1} s), {} failed; {} queued now\n",
+        "    programs compiled in the background (`async_particles`, `async_big`): {} particle programs known from the game files; {} dispatches left out while their pipeline compiled, {} pipelines made in the background ({:.1} s), {} failed; {} queued now\n",
         super::particles::known(),
         v[0],
         v[1],
@@ -4954,8 +4984,58 @@ fn keyed_view(spec: &rdna::translate::Spec, b: &rdna::translate::Binding, t: &su
     }
 }
 
-/// What differs between a spec made ahead and the one of execution
-/// (`DS_COMPILE_TRACE`).
+/// Whether a draw's failure is an image without memory: refused (`hal::create_image`, `slab::own`)
+/// or the driver's own failure.
+fn no_memory(msg: &str) -> bool {
+    msg.contains("video memory ran out") || msg.contains("vkAllocateMemory(")
+}
+
+/// Which of the failures for want of memory are logged (`Exec::report`): the first
+/// `NO_MEMORY_FIRST`, then one every `NO_MEMORY_MS` with the count of those between.
+struct NoMemory {
+    seen: u64,
+    passed: u64,
+    at: u64,
+}
+
+const NO_MEMORY_FIRST: u64 = 20;
+const NO_MEMORY_MS: u64 = 10_000;
+static NO_MEMORY: Mutex<NoMemory> = Mutex::new(NoMemory { seen: 0, passed: 0, at: 0 });
+static NO_MEMORY_T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+impl NoMemory {
+    /// One more at `ms`: Some(0) logged by itself, Some(n) logged for the `n` since the last line,
+    /// None not logged.
+    fn next(&mut self, ms: u64) -> Option<u64> {
+        self.seen += 1;
+        if self.seen <= NO_MEMORY_FIRST {
+            self.at = ms;
+            return Some(0);
+        }
+        self.passed += 1;
+        if ms < self.at + NO_MEMORY_MS {
+            return None;
+        }
+        self.at = ms;
+        Some(std::mem::take(&mut self.passed))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn failures_for_want_of_memory_are_logged_seldom() {
+    let mut s = NoMemory { seen: 0, passed: 0, at: 0 };
+    assert!((0..NO_MEMORY_FIRST).all(|k| s.next(k) == Some(0)));
+    let last = NO_MEMORY_FIRST - 1;
+    assert!((0..500).all(|k| s.next(last + k) == None));
+    assert_eq!(s.next(last + NO_MEMORY_MS), Some(501));
+    assert_eq!(s.next(last + NO_MEMORY_MS + 1), None);
+    assert_eq!(s.next(last + 3 * NO_MEMORY_MS), Some(2));
+    assert!(no_memory("image table entry 0x4000: image 512x512x1 BC7: video memory ran out moments ago (refused with no driver call)"));
+    assert!(no_memory("vkAllocateMemory(45056): A device memory allocation has failed (refused: ...)"));
+    assert!(!no_memory("image resource 3 has type 4"));
+}
+
 /// Whether binding `kind` of resource `i` takes the T#'s view: always,
 /// except for an `ImageDim::D3OrD2` resource, whose 3D variable (`Image`)
 /// takes a 3D texture and whose 2D one (`ImageAlt`) any other (the shader
@@ -4967,6 +5047,8 @@ fn d3or2d_bound(spec: &rdna::translate::Spec, kind: BindingKind, i: usize, t: &s
     matches!(kind, BindingKind::Image(_)) == (t.ty == 10)
 }
 
+/// What differs between a spec made ahead and the one of execution
+/// (`DS_COMPILE_TRACE`).
 pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) -> String {
     let mut d: Vec<String> = Vec::new();
     macro_rules! fields {
@@ -6499,6 +6581,19 @@ fn note_run_order(seams: &[super::defer::Seams]) {
 /// is idle while the batch timeline is there.
 static LAST_MAIN_SUBMITTED: AtomicU64 = AtomicU64::new(0);
 
+/// The status line of the card's clock (`vk::clocks`; Linux).
+fn clock_line() -> String {
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    return super::vk::clocks::status();
+    #[cfg(not(all(target_os = "linux", gpu_vulkan)))]
+    String::new()
+}
+
+/// The last batch submitted to the graphics queue.
+pub fn submitted_seq() -> u64 {
+    LAST_MAIN_SUBMITTED.load(Ordering::Relaxed)
+}
+
 // Linux FG snapshot retirement uses the sequence of already-numbered driver replay.
 // Immediate recording (including an early defer flush) deliberately returns None.
 #[cfg(unix)]
@@ -7503,10 +7598,10 @@ fn cull_census(p: &Prepared) {
     }
 }
 
-/// The dimension a translation declares for image resource `i`.
-fn spec_dim(spec: &rdna::translate::Spec, i: usize) -> Option<rdna::translate::ImageDim> {
+/// The dimension and number class a translation declares for image resource `i`.
+fn spec_image(spec: &rdna::translate::Spec, i: usize) -> Option<(rdna::translate::ImageDim, rdna::translate::NumClass)> {
     match spec.resources.get(i) {
-        Some(rdna::translate::ResSpec::Image { dim, .. }) => Some(*dim),
+        Some(rdna::translate::ResSpec::Image { dim, class, .. }) => Some((*dim, *class)),
         _ => None,
     }
 }
@@ -7523,8 +7618,8 @@ fn table_view_dim(dim: rdna::translate::ImageDim, t: &super::desc::Tsharp) -> Op
 /// An image table's bindings from this thread's memos, its images added to `images`; None when
 /// one is not there.
 fn table_hits(spec: &rdna::translate::Spec, i: usize, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>) -> Option<Vec<hal::ImageBinding>> {
-    let dim = spec_dim(spec, i)?;
-    let none = hal::image_binding(super::images::dummy_hit(dim)?);
+    let (dim, class) = spec_image(spec, i)?;
+    let none = hal::image_binding(super::images::dummy_hit((dim, class))?);
     let mut infos = vec![none; rdna::translate::IMAGE_TABLE_LEN as usize];
     for (info, t) in infos.iter_mut().zip(entries) {
         if let Some(t) = t {
@@ -8568,13 +8663,18 @@ pub(super) static INDEX_SNAP_BYTES: AtomicU64 = AtomicU64::new(0);
 /// average; index buffers up to `snap_index`).
 ///
 /// 512 KiB since 2026-12-19 (4 MiB before, 456 MiB of system memory over all slots): no batch of
-/// Demon's Souls used over 128 KiB. A slot whose segment fills gets one of `SNAP_SEG_BIG` (the old
-/// size) at its next batch (`SNAPS_GROWN`): what did not fit is bound where it is (`SNAPS_FULL`), for
-/// constants the driver cannot import read as zeros (MB-12), so a title that needs more keeps it.
+/// Demon's Souls used over 128 KiB. A batch that fills its segment takes a further one of the same
+/// size (`SNAPS_MORE`), given back for any slot's use once the batch is complete. Until later that
+/// day the slot grew to 4 MiB instead, for good: GTA VI's 307 slots held 1,200 MiB though 1 batch in
+/// 30 needed over 512 KiB, and each was allocated in the middle of play: 4 MiB in one piece is what
+/// a fragmented system has to compact its memory for, and the GPU's work stood still meanwhile (11
+/// of them 0.15-1.8 s in a 15 minute drive).
 pub(super) const SNAP_SEG: u64 = 512 << 10;
-const SNAP_SEG_BIG: u64 = 4 << 20;
-/// Slots whose snapshot segment grew to `SNAP_SEG_BIG`.
-static SNAPS_GROWN: AtomicU64 = AtomicU64::new(0);
+/// The largest single snapshot: one over `SNAP_SEG` has a segment of its own size
+/// (`segreserve::take_big`).
+const SNAP_MOST: u64 = 4 << 20;
+/// Further segments taken by batches that filled theirs.
+static SNAPS_MORE: AtomicU64 = AtomicU64::new(0);
 /// The most snapshot space this process keeps in the CPU-visible video heap
 /// (`snap_segment`); the rest is in system memory.
 const BAR_SNAP_CAP: u64 = 32 << 20;
@@ -8598,8 +8698,12 @@ fn snap_segment(name: &str, size: u64) -> Option<SnapSeg> {
         }
     }
     BAR_SNAP_BYTES.fetch_sub(size, Ordering::Relaxed);
-    // (One set aside for it, `segreserve`; a grown one is made here.)
-    let made = if size == SNAP_SEG { super::segreserve::take(super::segreserve::SNAPS) } else { hal::upload_buffer(size, usage) };
+    snap_system(name, size)
+}
+
+/// A segment of `size` bytes in system memory: one set aside or given back (`segreserve`), else made.
+fn snap_system(name: &str, size: u64) -> Option<SnapSeg> {
+    let made = if size == SNAP_SEG { super::segreserve::take(super::segreserve::SNAPS) } else { super::segreserve::take_big(size) };
     match made {
         Ok((b, m, p)) => {
             SLOT_MEM[6].fetch_add(size, Ordering::Relaxed);
@@ -8610,6 +8714,21 @@ fn snap_segment(name: &str, size: u64) -> Option<SnapSeg> {
             None
         }
     }
+}
+
+/// The size of the segment for a snapshot of `n` bytes when the batch's is full; None: too large.
+fn snap_more_size(n: u64) -> Option<u64> {
+    (n <= SNAP_MOST).then(|| n.next_power_of_two().max(SNAP_SEG))
+}
+
+#[cfg(test)]
+#[test]
+fn a_full_snapshot_segment_is_followed_by_a_small_one() {
+    assert_eq!(snap_more_size(4), Some(SNAP_SEG));
+    assert_eq!(snap_more_size(SNAP_SEG), Some(SNAP_SEG));
+    assert_eq!(snap_more_size(SNAP_SEG + 4), Some(2 * SNAP_SEG));
+    assert_eq!(snap_more_size(SNAP_MOST), Some(SNAP_MOST));
+    assert_eq!(snap_more_size(SNAP_MOST + 4), None);
 }
 /// A slot's snapshot segment (`snap_segment`).
 #[derive(Clone, Copy)]
@@ -8623,13 +8742,11 @@ struct SnapSeg {
 }
 
 impl SnapSeg {
-    /// Frees it; the slot's batches that used it are complete.
-    fn free(self) {
-        SLOT_MEM[if self.bar { 3 } else { 6 }].fetch_sub(self.size, Ordering::Relaxed);
-        if self.bar {
-            BAR_SNAP_BYTES.fetch_sub(self.size, Ordering::Relaxed);
-        }
-        hal::free_buffer(self.buf, self.mem);
+    /// Hands a segment of `snap_system` on to the next that asks; the batch that used it is complete.
+    fn give_back(self) {
+        debug_assert!(!self.bar);
+        SLOT_MEM[6].fetch_sub(self.size, Ordering::Relaxed);
+        super::segreserve::give((self.buf, self.mem, self.ptr as usize), self.size);
     }
 }
 
@@ -9209,6 +9326,11 @@ fn releaser_thread(q: usize) {
                     hal::reset_desc_pool(x.desc_pool);
                 }
                 host_qreset(x.bq);
+                for (k, seg) in x.segs.into_iter().enumerate() {
+                    if let Some(seg) = seg {
+                        seg_give(k, seg);
+                    }
+                }
                 x.state.store(0, Ordering::Release);
             }
         }
@@ -10471,6 +10593,58 @@ fn cpu_wait_of(seq: u64) -> Option<u64> {
 /// CP reads that waited for another queue's batch (diagnostics).
 pub static FOREIGN_WAITS: AtomicU64 = AtomicU64::new(0);
 
+/// Reads of what the reading queue's own work still writes, with `tune own_narrow`: [waits for
+/// the latest submitted batch that writes the read and no more, their ns, waits for all of the
+/// queue's work because the batch being recorded writes the read too, because a closed batch or
+/// a label held back does (or the writer completed meanwhile)].
+pub static OWN_NARROW: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What a read of memory its own queue's work still writes waits for with `tune own_narrow`:
+/// the batch `latest`, the last submitted one that writes it, when neither the batch being
+/// recorded (`open`) nor one closed and not submitted or a label held back (`unsent`) writes
+/// it as well; else all of the queue's work as before, counted at that place of `OWN_NARROW`.
+fn own_narrow_wait(open: bool, unsent: bool, latest: Option<u64>) -> Result<u64, usize> {
+    match (open, unsent, latest) {
+        (true, ..) => Err(2),
+        (false, true, _) => Err(3),
+        (false, false, Some(s)) => Ok(s),
+        (false, false, None) => Err(3),
+    }
+}
+
+#[cfg(test)]
+mod own_narrow_tests {
+    use super::own_narrow_wait;
+
+    #[test]
+    fn only_submitted_writers_are_waited_for_alone() {
+        assert_eq!(own_narrow_wait(false, false, Some(7)), Ok(7));
+        // The batch being recorded writes the read too: it must be submitted and end first.
+        assert_eq!(own_narrow_wait(true, false, Some(7)), Err(2));
+        assert_eq!(own_narrow_wait(true, true, None), Err(2));
+        // A closed batch or a late label: not in the device's order yet.
+        assert_eq!(own_narrow_wait(false, true, Some(7)), Err(3));
+        // The writer completed since it was found: as before.
+        assert_eq!(own_narrow_wait(false, false, None), Err(3));
+    }
+}
+
+/// Status line: `OWN_NARROW`.
+pub fn own_narrow_line() -> String {
+    let c = OWN_NARROW.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if c[0] + c[2] + c[3] == 0 {
+        return String::new();
+    }
+    format!(
+        "    reads of the queue's own writes (`tune own_narrow`): {} waited for the batch writing them alone ({} ms, {:.2} ms each), {} for all of the queue's work with the batch being recorded writing them, {} with a closed batch or a late label\n",
+        c[0],
+        c[1] / 1_000_000,
+        c[1] as f64 / c[0].max(1) as f64 / 1e6,
+        c[2],
+        c[3]
+    )
+}
+
 /// A deferred CP copy (performed with its batch's actions) reads `src`:
 /// later GPU work binding it (it may overwrite it) is submitted after the
 /// copy ran.
@@ -11017,7 +11191,8 @@ fn main_unfinished() -> usize {
     g.len()
 }
 
-/// `tune submit_hold`: while the main queue has two or more unfinished submissions (the GPU
+/// `tune submit_hold`: while the main queue has two or more unfinished submissions (`tune
+/// submit_behind`; the GPU
 /// starts these batches only after them anyway), the jobs taken wait for more to come, up to
 /// `max` in all, for at most `submit_hold` microseconds; then they are submitted together
 /// (fused, `submit_specs`). A thread waiting for one of them (`wait_done`) ends the hold.
@@ -11027,6 +11202,7 @@ fn hold_for_more(jobs: &mut Vec<(u64, SubmitJob)>, max: usize) {
         return;
     }
     let first = jobs[0].0;
+    let depth = super::tune::submit_behind();
     let t = std::time::Instant::now();
     let limit = std::time::Duration::from_micros(hold);
     let mut held = false;
@@ -11038,7 +11214,7 @@ fn hold_for_more(jobs: &mut Vec<(u64, SubmitJob)>, max: usize) {
     let why = loop {
         let behind = main_unfinished();
         let run_due = behind == 1 && !run_limit.is_zero() && t.elapsed() < run_limit && super::par::parts_due();
-        if behind < 2 && !run_due {
+        if behind < depth && !run_due {
             if let Some(t0) = for_run {
                 // (The last chunk's batch is queued before the chunk is posted.)
                 let mut q = SUBMIT_Q.lock();
@@ -11385,8 +11561,9 @@ struct Slot {
     /// Read-only buffer snapshots (SNAP_SEG, allocated on first use: video
     /// memory the CPU writes or system memory, `snap_segment`).
     snap: Option<SnapSeg>,
-    /// Its segment filled in a batch: one of `SNAP_SEG_BIG` at the next.
-    snap_grow: bool,
+    /// The segments its batch filled before `snap`, the slot's own first; given back at the next
+    /// batch's first snapshot.
+    snap_full: Vec<SnapSeg>,
     /// Device-local shadow space (working and pristine copies), `shadow_cap`
     /// bytes, made on first use (`Exec::shadow_room`; null before).
     shadow: hal::Buffer,
@@ -11444,6 +11621,8 @@ struct SlotReset {
     /// The slot's batch-stamp queries (reset on the CPU: `host_qreset`).
     bq: hal::QueryPool,
     state: std::sync::Arc<AtomicU64>,
+    /// The batch's shadow and batch-start copy segments, for the pool (`seg_give`).
+    segs: [Option<Seg>; 2],
 }
 
 /// Batch slots made and the buffers they hold (status line `batch slots`):
@@ -11463,6 +11642,88 @@ static SLOT_MEM: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 fn slot_vram_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| std::env::var("DS_SLOT_VRAM_MIB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m > 0).map(|m| m << 20))
+}
+
+/// A slot's shadow (0) or batch-start copy (1) segment: its buffer, memory, bytes.
+#[derive(Clone, Copy)]
+struct Seg {
+    buf: hal::Buffer,
+    mem: hal::Memory,
+    cap: u64,
+}
+
+/// Segments whose batch completed, by kind, with when they came back (oldest first): the next
+/// batch of any executor that needs one takes it (`Exec::shadow_room`, `pre_room`). Until
+/// 2026-12-19 each slot kept its own for good: GTA VI's 290 slots held 1.5 GiB of them, at
+/// `DS_SLOT_VRAM_MIB`, and 41,638 copies were refused for room, with few batches unfinished at a
+/// time. `DS_SEG_POOL=0`: as before.
+static SEG_POOL: Mutex<[Vec<(Seg, std::time::Instant)>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+/// [segments made, taken from the pool, freed for room or age].
+static SEG_POOL_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// A segment nothing took for this long is freed.
+const SEG_POOL_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn seg_pool_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SEG_POOL").map_or(true, |v| v != "0"))
+}
+
+/// Which of the pooled segments of `caps` bytes a batch takes that wants `want` bytes: the
+/// smallest of at least that size, and of at most `most`; of equal ones the last come back, so
+/// that those the batches do without grow old (`SEG_POOL_AGE`).
+fn seg_pick(caps: impl Iterator<Item = u64>, want: u64, most: u64) -> Option<usize> {
+    caps.enumerate().filter(|&(_, c)| c >= want && c <= most).min_by_key(|&(i, c)| (c, std::cmp::Reverse(i))).map(|(i, _)| i)
+}
+
+fn seg_take(which: usize, want: u64, most: u64) -> Option<Seg> {
+    let mut g = SEG_POOL.lock();
+    let i = seg_pick(g[which].iter().map(|x| x.0.cap), want, most)?;
+    SEG_POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
+    Some(g[which].remove(i).0)
+}
+
+/// A segment no batch uses any more: for the next one. Those nothing took for `SEG_POOL_AGE` go.
+fn seg_give(which: usize, seg: Seg) {
+    let now = std::time::Instant::now();
+    let old: Vec<Seg> = {
+        let mut g = SEG_POOL.lock();
+        g[which].push((seg, now));
+        let n = g[which].iter().take_while(|x| now.duration_since(x.1) > SEG_POOL_AGE).count();
+        g[which].drain(..n).map(|x| x.0).collect()
+    };
+    SEG_POOL_STATS[2].fetch_add(old.len() as u64, Ordering::Relaxed);
+    for o in old {
+        seg_free(which, o);
+    }
+}
+
+fn seg_free(which: usize, seg: Seg) {
+    hal::note_gpu_freed(seg.buf);
+    hal::free_buffer(seg.buf, seg.mem);
+    SLOT_MEM[1 + which].fetch_sub(seg.cap, Ordering::Relaxed);
+}
+
+/// Frees pooled segments, the oldest of either kind first, until `cap` more bytes fit under
+/// `DS_SLOT_VRAM_MIB` or none is left (they are too small for the batch that asks).
+fn seg_make_room(cap: u64) {
+    let Some(limit) = slot_vram_cap() else { return };
+    while SLOT_MEM[1].load(Ordering::Relaxed) + SLOT_MEM[2].load(Ordering::Relaxed) + cap > limit {
+        let old = {
+            let mut g = SEG_POOL.lock();
+            let Some(k) = (0..2).filter(|&k| !g[k].is_empty()).min_by_key(|&k| g[k][0].1) else { return };
+            (k, g[k].remove(0).0)
+        };
+        SEG_POOL_STATS[2].fetch_add(1, Ordering::Relaxed);
+        seg_free(old.0, old.1);
+    }
+}
+
+/// The pool's part of the `batch slots` line.
+fn seg_pool_part() -> String {
+    let v: Vec<u64> = SEG_POOL_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let g = SEG_POOL.lock();
+    let mib = |k: usize| g[k].iter().map(|x| x.0.cap).sum::<u64>() >> 20;
+    format!("segments waiting for a batch {} ({} MiB of shadows, {} MiB of copies), made {}, taken again {}, freed for room or age {}, growth refused {}", g[0].len() + g[1].len(), mib(0), mib(1), v[0], v[1], v[2], SLOT_BUDGET_REFUSED.load(Ordering::Relaxed))
 }
 
 /// Growth refused by `DS_SLOT_VRAM_MIB`.
@@ -11654,6 +11915,26 @@ fn slot_mem_line() -> String {
 }
 
 impl Slot {
+    /// The slot's shadow (0) or batch-start copy (1) segment, taken out of it.
+    fn take_seg(&mut self, which: usize) -> Option<Seg> {
+        if which == 0 {
+            let buf = std::mem::take(&mut self.shadow);
+            let (mem, cap) = (std::mem::take(&mut self.shadow_mem), std::mem::take(&mut self.shadow_cap));
+            (buf != hal::Buffer::default()).then_some(Seg { buf, mem, cap })
+        } else {
+            let buf = self.pre_buf.take()?;
+            Some(Seg { buf, mem: std::mem::take(&mut self.pre_mem), cap: std::mem::take(&mut self.pre_cap) })
+        }
+    }
+
+    fn put_seg(&mut self, which: usize, seg: Seg) {
+        if which == 0 {
+            (self.shadow, self.shadow_mem, self.shadow_cap) = (seg.buf, seg.mem, seg.cap);
+        } else {
+            (self.pre_buf, self.pre_mem, self.pre_cap) = (Some(seg.buf), seg.mem, seg.cap);
+        }
+    }
+
     fn new(xqueue: Option<hal::Queue>, cqueue: Option<hal::Queue>) -> Result<Slot, String> {
         let sizes: Vec<(hal::DescKind, u32)> = POOL_TYPES.iter().copied().zip(POOL_LIMITS[1..].iter().copied()).collect();
         let make_pool = |q: hal::Queue| hal::create_cmd_pool(q, true);
@@ -11716,7 +11997,7 @@ impl Slot {
                 rings: [Some((ring, ring_ptr)), None],
                 wb_counts: None,
                 snap: None,
-                snap_grow: false,
+                snap_full: Vec::new(),
                 shadow: hal::Buffer::default(),
                 shadow_mem: hal::Memory::default(),
                 shadow_cap: 0,
@@ -11826,11 +12107,25 @@ pub struct HeldChunk {
     pub keys: HashSet<super::images::ImageKey>,
     pub clears: HashMap<super::images::ImageKey, super::images::PendingClear>,
     pub over: HashSet<super::images::ImageKey>,
+    pub fills: Vec<super::images::HeldFill>,
+    /// The metadata its commands' textures and targets name.
+    pub metas: HashSet<u64>,
     /// Front end 2: the ranges its checks placed, the pages its batches upload, the oldest
     /// epoch its checks wanted (`Exec::past_current_for`).
     pub ranges: Vec<(u64, u64)>,
     pub up: HashSet<u64>,
     pub want_min: u32,
+}
+
+/// Whether `writes` reach metadata in `metas` that no image is known to have: work recorded ahead
+/// of them used an image its metadata alone may have cleared. (Of the images known, the pending
+/// clears tell.) The image cache is asked only about metadata written.
+pub fn metas_filled(metas: &HashSet<u64>, writes: &super::ranges::Ranges) -> bool {
+    if writes.is_empty() {
+        return false;
+    }
+    let hit: Vec<u64> = metas.iter().copied().filter(|&m| writes.overlaps(m, 4)).collect();
+    !hit.is_empty() && super::images::with(|im| im.metas_unknown(&hit))
 }
 
 /// Held runs' chunks stopped by a CPU read of held work before them (`Exec::held_run_writes`)
@@ -14541,7 +14836,9 @@ pub struct Exec {
     /// range.
     snap_used: u64,
     snap_failed: bool,
-    snaps: super::fx::Map<(u64, u64), u64>,
+    snaps: super::fx::Map<(u64, u64), (hal::Buffer, u64)>,
+    /// Bytes of the segments this batch filled (`Slot::snap_full`).
+    snap_before: u64,
     /// Batch-start copies (`pre_copy`): space used in the current slot's
     /// buffer, whether the slot's prologue is being recorded, allocation
     /// failure, and the copies of the batch by guest range.
@@ -14879,6 +15176,10 @@ pub struct Exec {
     /// value when known) and GPU-owned images overwritten by its work.
     held_clears: HashMap<super::images::ImageKey, super::images::PendingClear>,
     held_over: HashSet<super::images::ImageKey>,
+    /// Its fills of blocks no image was known to have as metadata.
+    held_fills: Vec<super::images::HeldFill>,
+    /// The metadata its commands' textures and targets name (`metas_filled`).
+    held_metas: HashSet<u64>,
     /// `clear_on_gpu`'s buffers with their sizes.
     clear_bufs: Vec<(hal::Buffer, u64)>,
     /// `reload_on_gpu`'s buffers with their sizes: the tiled bytes', the rows', the gate's.
@@ -14893,6 +15194,8 @@ pub struct Exec {
     /// fast clears or overwrites of (a use stops the chunk); its closed batches before the chunk.
     held_run_writes: Option<std::sync::Arc<super::ranges::Ranges>>,
     held_run_keys: Option<std::sync::Arc<HashMap<super::images::ImageKey, u8>>>,
+    /// And the blocks that work filled (`held_fills`).
+    held_run_fills: Option<std::sync::Arc<[u64]>>,
     /// The metadata the held run's fast-cleared images were bound with, and the images, found
     /// at the chunk's first use (`claim_meta`: once a chunk, not a draw).
     held_run_metas: Option<Vec<(u64, super::images::ImageKey)>>,
@@ -16600,6 +16903,7 @@ impl Exec {
                 snap_used: 0,
                 snap_failed: false,
                 snaps: Default::default(),
+                snap_before: 0,
                 pre_used: 0,
                 pre_open: false,
                 pre_failed: false,
@@ -16736,12 +17040,15 @@ impl Exec {
                 repair: false,
                 held_clears: HashMap::new(),
                 held_over: HashSet::new(),
+                held_fills: Vec::new(),
+                held_metas: HashSet::new(),
                 clear_bufs: Vec::new(),
                 reload_bufs: Default::default(),
                 held_keys: HashSet::new(),
                 held_extra: super::ranges::Ranges::new(),
                 held_run_writes: None,
                 held_run_keys: None,
+                held_run_fills: None,
                 held_run_metas: None,
                 held_claimed: HashMap::new(),
                 held_base: 0,
@@ -16830,6 +17137,18 @@ impl Exec {
     }
 
     fn report(&mut self, msg: String) {
+        // (Each names its image: GTA VI out of video memory for 28 minutes, 2026-12-19, logged
+        // 863,418 of these, 300 MB, and every queue kept each text.)
+        if no_memory(&msg) {
+            let ms = NO_MEMORY_T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+            let n = NO_MEMORY.lock().next(ms);
+            match n {
+                Some(0) => crate::warn!("gpu[{}]: {msg}", self.name),
+                Some(n) => crate::warn!("gpu[{}]: {n} more times no memory for an image, the last: {msg}", self.name),
+                None => {}
+            }
+            return;
+        }
         let n = self.reported.entry(msg.clone()).or_insert(0);
         *n += 1;
         if *n == 1 {
@@ -16882,6 +17201,9 @@ impl Exec {
             return false;
         }
         let cap = if self.seg_full { max } else { self.seg_want[0] };
+        if self.pooled_room(0, cap, need) {
+            return true;
+        }
         if !slot_budget_ok(cap, self.slots[self.cur].shadow_cap) {
             return false;
         }
@@ -16895,8 +17217,10 @@ impl Exec {
                 let s = &mut self.slots[self.cur];
                 (s.shadow, s.shadow_mem, s.shadow_cap) = (b, m, cap);
                 SLOT_MEM[1].fetch_add(cap, Ordering::Relaxed);
+                SEG_POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
                 true
             }
+            Err(_) if self.pooled_any(0, need) => true,
             Err(e) => {
                 // (Once a message: the other PC's log had 5,918 of these lines in one session.)
                 self.report(format!("no video memory for shadows ({e})"));
@@ -16923,6 +17247,9 @@ impl Exec {
             return false;
         }
         let cap = if self.seg_full { pre_seg_max() } else { self.seg_want[1] };
+        if self.pooled_room(1, cap, need) {
+            return true;
+        }
         if !slot_budget_ok(cap, self.slots[self.cur].pre_cap) {
             return false;
         }
@@ -16933,8 +17260,10 @@ impl Exec {
                 let s = &mut self.slots[self.cur];
                 (s.pre_buf, s.pre_mem, s.pre_cap) = (Some(b), m, cap);
                 SLOT_MEM[2].fetch_add(cap, Ordering::Relaxed);
+                SEG_POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
                 true
             }
+            Err(_) if self.pooled_any(1, need) => true,
             Err(e) => {
                 // (Once a message: tried again each batch since 2026-11-22, a refusal logged each
                 // time made 271,582 lines in one 3.5 GB tour.)
@@ -16949,21 +17278,50 @@ impl Exec {
     /// only while no batch can use it (the slot's last batch completed,
     /// nothing of this batch recorded into it).
     fn free_slot_seg(&mut self, which: usize) {
-        let s = &mut self.slots[self.cur];
-        if which == 0 && s.shadow != hal::Buffer::default() {
-            hal::note_gpu_freed(s.shadow);
-            hal::free_buffer(s.shadow, s.shadow_mem);
-            SLOT_MEM[1].fetch_sub(s.shadow_cap, Ordering::Relaxed);
-            (s.shadow, s.shadow_mem, s.shadow_cap) = (hal::Buffer::default(), hal::Memory::default(), 0);
-        }
-        if which == 1 {
-            if let Some(b) = s.pre_buf.take() {
-                hal::note_gpu_freed(b);
-                hal::free_buffer(b, s.pre_mem);
-                SLOT_MEM[2].fetch_sub(s.pre_cap, Ordering::Relaxed);
-                (s.pre_mem, s.pre_cap) = (hal::Memory::default(), 0);
+        if let Some(seg) = self.slots[self.cur].take_seg(which) {
+            if seg_pool_on() {
+                seg_give(which, seg);
+            } else {
+                seg_free(which, seg);
             }
         }
+    }
+
+    /// A segment out of the pool for the current slot: of the `cap` bytes this executor's batches
+    /// want, or, when no more memory may be taken for one, of the `need` bytes this one must have.
+    /// The slot's own, too small and not used by this batch, goes back.
+    fn pooled_room(&mut self, which: usize, cap: u64, need: u64) -> bool {
+        if !seg_pool_on() {
+            return false;
+        }
+        // (One far larger is left for the batches that need it, while there is room.)
+        let mut seg = seg_take(which, cap, 4 * cap);
+        if seg.is_none() {
+            let s = &self.slots[self.cur];
+            let old = if which == 0 { s.shadow_cap } else { s.pre_cap };
+            let full = slot_vram_cap().is_some_and(|l| SLOT_MEM[1].load(Ordering::Relaxed) + SLOT_MEM[2].load(Ordering::Relaxed) + cap.saturating_sub(old) > l);
+            if full {
+                seg = seg_take(which, need, u64::MAX);
+                if seg.is_none() {
+                    seg_make_room(cap.saturating_sub(old));
+                }
+            }
+        }
+        let Some(seg) = seg else { return false };
+        self.swap_seg(which, seg);
+        true
+    }
+
+    /// Video memory refused a segment: any pooled one of the `need` bytes this batch must have.
+    fn pooled_any(&mut self, which: usize, need: u64) -> bool {
+        let Some(seg) = seg_pool_on().then(|| seg_take(which, need, u64::MAX)).flatten() else { return false };
+        self.swap_seg(which, seg);
+        true
+    }
+
+    fn swap_seg(&mut self, which: usize, seg: Seg) {
+        self.free_slot_seg(which);
+        self.slots[self.cur].put_seg(which, seg);
     }
 
     fn begin(&mut self) {
@@ -17225,6 +17583,7 @@ impl Exec {
         // that, are made again at their first use in this batch (the slot
         // is free here).
         let (want, scap, pcap) = (self.seg_want, self.slots[self.cur].shadow_cap, self.slots[self.cur].pre_cap);
+        // (With the pool a slot has segments here only after a batch that was dropped.)
         if scap != 0 && (scap < want[0] || scap > 2 * want[0]) {
             self.free_slot_seg(0);
         }
@@ -17249,7 +17608,9 @@ impl Exec {
     fn slot_reset(&mut self, i: usize) -> Option<SlotReset> {
         let s = &mut self.slots[i];
         s.reset_pending = true;
-        Some(SlotReset { pools: [s.cpool, s.xcpool, s.ccpool], desc_pool: s.desc_pool, fence: s.fence, bq: s.bq, state: s.reset_state.clone() })
+        // (Recorded whole: nothing names the slot's segments after this but its command buffers.)
+        let segs = if seg_pool_on() { [s.take_seg(0), s.take_seg(1)] } else { [None; 2] };
+        Some(SlotReset { pools: [s.cpool, s.xcpool, s.ccpool], desc_pool: s.desc_pool, fence: s.fence, bq: s.bq, state: s.reset_state.clone(), segs })
     }
 
     /// Creates the current slot when the rotation reached one not made yet
@@ -17502,7 +17863,7 @@ impl Exec {
             self.pending_log.clear();
             self.recording = false;
             self.cur = (self.cur + 1) % self.slots.len();
-            note_ring_use(self.ring_used[0], self.snap_used);
+            note_ring_use(self.ring_used[0], std::mem::take(&mut self.snap_before) + self.snap_used);
             self.ring_used = [0; 2];
             self.snap_used = 0;
             self.snaps.clear();
@@ -17670,7 +18031,7 @@ impl Exec {
         let want = if self.name == "gpu-gfx" { super::tune::slots_gfx() } else { super::tune::slots() };
         let n = want.clamp(2, self.slot_limit as u64) as usize;
         self.cur = (self.cur + 1) % n;
-        note_ring_use(self.ring_used[0], self.snap_used);
+        note_ring_use(self.ring_used[0], std::mem::take(&mut self.snap_before) + self.snap_used);
         self.ring_used = [0; 2];
         self.snap_used = 0;
         self.snaps.clear();
@@ -17726,7 +18087,7 @@ impl Exec {
         self.res_mine.clear();
         self.stage_used = 0;
         self.recording = false;
-        note_ring_use(self.ring_used[0], self.snap_used);
+        note_ring_use(self.ring_used[0], std::mem::take(&mut self.snap_before) + self.snap_used);
         self.ring_used = [0; 2];
         self.snap_used = 0;
         self.snaps.clear();
@@ -20396,6 +20757,12 @@ impl Exec {
     /// that metadata (the cache's, or its held run's) is not its to take: it stops, as for the
     /// current frame's other clears, and the draw is recorded again by the executor after it.
     pub(crate) fn claim_meta(&mut self, key: super::images::ImageKey, meta: u64, clear: [u32; 2]) {
+        // (A target whose clear this stretch or the held work before it recorded, `held_fills`:
+        // known to no one until the commit.)
+        if meta != 0 && self.held_filled(meta) {
+            self.stop("fast clear (its own, of an image not known)");
+            return;
+        }
         if meta == 0 || !super::images::meta_claim_enabled(key.format) {
             return;
         }
@@ -21426,10 +21793,22 @@ impl Exec {
         }
         // An image cleared by its metadata and never drawn into is read as that clear also when
         // nothing writes its memory any more: else the old bytes there were uploaded for it.
-        if super::tune::cleared_reads() >= 3 && !self.held && !self.deferred {
+        // (A parallel recorder leaves the command to the command processor: `clear_waits`.)
+        if super::tune::cleared_reads() >= 3 {
+            let parallel = self.held || self.deferred;
             for (_, t) in textures {
-                if super::images::take_filled(t) {
-                    super::images::with(|im| im.reads_guest(t) && im.claim_cleared(t));
+                if parallel {
+                    if t.metadata().is_some_and(|m| self.held_filled(m)) || super::images::is_filled(t) && super::images::with(|im| im.clear_waits(t)) {
+                        self.stop("image cleared by its metadata alone");
+                        return false;
+                    }
+                } else if super::images::is_filled(t) {
+                    // (The mark goes once the claim is made, under the same lock: a worker that
+                    // looks sees one or the other.)
+                    super::images::with(|im| {
+                        im.claim_cleared(t);
+                        super::images::take_filled(t);
+                    });
                 }
             }
         }
@@ -21946,6 +22325,14 @@ impl Exec {
                 if let Some(s) = self.inflight.latest(reads, done) {
                     wait_done(s);
                 }
+            } else if let Some(s) = self.own_writer_alone(reads) {
+                let tw = super::timeline::wait_start();
+                let t = std::time::Instant::now();
+                wait_done(s);
+                tw.end(&self.name, || format!("wait: own batch #{s} writing inputs"));
+                super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("own batch {s} writing inputs"));
+                OWN_NARROW[0].fetch_add(1, Ordering::Relaxed);
+                OWN_NARROW[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             } else {
                 if self.past_grow {
                     // (Diagnostics: by reader and range, `held_own_line`.)
@@ -22141,6 +22528,33 @@ impl Exec {
         OPEN_WRITTEN[0].fetch_add(1, Ordering::Relaxed);
         // (A record more: an offset may reach past the last one's end.)
         ((records as u64 + 1) * (v.stride as u64).max(1)).next_multiple_of(4).min(size)
+    }
+
+    /// `tune own_narrow`: the batch a read of `reads` waits for when only batches this queue has
+    /// submitted still write them: the latest of those. A batch is complete with its write-back
+    /// to guest memory and its CPU effects (`wait_done`), and sequence order is submission
+    /// order, so once that batch is done every write into `reads` the stream put before this
+    /// read is in memory; the work submitted after it and the batch being recorded write
+    /// nothing there (their writes are in `inflight` and `pending` by range), so they need not
+    /// end first. This is what a read of another queue's writes waits for, and a held
+    /// stretch's of its own (`past_grow`). Before, the read ended the batch being recorded and
+    /// waited for all of the queue's work: the card ran dry while the command processor
+    /// recorded the next batch (GTA VI, 2026-12-19: 0.7 such waits a flip on the graphics queue
+    /// at 7.5 ms each under the profiler, 4.8 on the compute queues).
+    /// None: wait for all as before. A label held back (`late_label`) is in no batch yet, and
+    /// a recorder of a parallel run or of a held stretch stops instead of waiting.
+    fn own_writer_alone(&self, reads: &[(u64, u64)]) -> Option<u64> {
+        if !super::tune::own_narrow() || self.deferred || self.held || self.past_grow {
+            return None;
+        }
+        let late = self.late_labels.iter().any(|l| reads.iter().any(|&(a, n)| l.0 < a + n && a < l.0 + l.2 as u64));
+        match own_narrow_wait(self.pending.overlaps_any(reads), late || self.closed_overlap(reads), self.inflight.latest(reads, done_seq())) {
+            Ok(s) => Some(s),
+            Err(k) => {
+                OWN_NARROW[k].fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
     }
 
     /// `overlaps_pending` without pruning (a shared borrow).
@@ -22861,7 +23275,7 @@ impl Exec {
         }
         let al = base & !15;
         let n = (base - al + size).next_multiple_of(4);
-        if self.slots[self.cur].snap.is_some_and(|s| self.snap_used.next_multiple_of(self.ring_align) + n > s.size) {
+        if n > SNAP_MOST {
             return 7;
         }
         if !super::cp::guest_readable(al, n) {
@@ -22886,27 +23300,17 @@ impl Exec {
         }
         let al = base & !15;
         let bias = base - al;
-        if let (true, Some(&at), Some(s)) = (reuse, self.snaps.get(&(base, size)), self.slots[self.cur].snap) {
+        if let (true, Some(&(buf, at))) = (reuse, self.snaps.get(&(base, size))) {
             SNAPS_REUSED.fetch_add(1, Ordering::Relaxed);
-            return Some((s.buf, at, bias));
+            return Some((buf, at, bias));
         }
-        // (Grown before this batch's first snapshot: none of its commands reads the old one, and
-        // the slot's earlier batches are complete.)
-        if self.slots[self.cur].snap_grow && self.snap_used == 0 && self.snaps.is_empty() {
-            self.slots[self.cur].snap_grow = false;
-            if let Some(old) = self.slots[self.cur].snap.take() {
-                old.free();
-            }
-            match snap_segment(&self.name, SNAP_SEG_BIG) {
-                Some(s) => {
-                    self.slots[self.cur].snap = Some(s);
-                    SNAPS_GROWN.fetch_add(1, Ordering::Relaxed);
-                }
-                None => {
-                    self.snap_failed = true;
-                    return None;
-                }
-            }
+        // (This batch's first snapshot: the slot's earlier batches are complete, the further
+        // segments of the last go back.)
+        if self.snap_used == 0 && self.snap_before == 0 && !self.slots[self.cur].snap_full.is_empty() {
+            let mut full = std::mem::take(&mut self.slots[self.cur].snap_full);
+            let own = full.remove(0);
+            full.extend(self.slots[self.cur].snap.replace(own));
+            full.into_iter().for_each(SnapSeg::give_back);
         }
         if self.slots[self.cur].snap.is_none() {
             match snap_segment(&self.name, SNAP_SEG) {
@@ -22917,19 +23321,26 @@ impl Exec {
                 }
             }
         }
-        let SnapSeg { buf, ptr, size: seg, .. } = self.slots[self.cur].snap?;
         let n = (bias + size).next_multiple_of(4);
-        let off = self.snap_used.next_multiple_of(self.ring_align);
-        if off + n > seg {
-            SNAPS_FULL.fetch_add(1, Ordering::Relaxed);
-            if seg < SNAP_SEG_BIG {
-                self.slots[self.cur].snap_grow = true;
-            }
-            return None;
-        }
+        // (Asked before a further segment is taken: one taken has a snapshot in it.)
         if !super::cp::guest_readable(al, n) {
             return None;
         }
+        let mut off = self.snap_used.next_multiple_of(self.ring_align);
+        if off + n > self.slots[self.cur].snap?.size {
+            let Some(more) = snap_more_size(n).and_then(|size| snap_system(&self.name, size)) else {
+                SNAPS_FULL.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            SNAPS_MORE.fetch_add(1, Ordering::Relaxed);
+            let slot = &mut self.slots[self.cur];
+            slot.snap_full.extend(slot.snap.replace(more));
+            // (Never 0 with segments in `snap_full`, also when the first was too small from its
+            // start: the batch is told by it from the slot's last.)
+            self.snap_before += self.snap_used.max(1);
+            off = 0;
+        }
+        let SnapSeg { buf, ptr, .. } = self.slots[self.cur].snap?;
         self.snap_used = off + n;
         let at = off;
         unsafe { std::ptr::copy_nonoverlapping(al as *const u8, ptr.add(at as usize), n as usize) };
@@ -22943,7 +23354,7 @@ impl Exec {
         // that must be taken anew each time is never looked up: front end
         // 2's tiny buffers, ~5,300 a flip at the vista.)
         if reuse {
-            self.snaps.insert((base, size), at);
+            self.snaps.insert((base, size), (buf, at));
         }
         Some((buf, at, bias))
     }
@@ -23601,6 +24012,10 @@ impl Exec {
             let (c, o) = (std::mem::take(&mut self.held_clears), std::mem::take(&mut self.held_over));
             super::images::with(|im| im.apply_held(&c, &o));
         }
+        if !self.held_fills.is_empty() {
+            let f = std::mem::take(&mut self.held_fills);
+            super::images::with(|im| im.apply_held_fills(&f, &self.held_keys));
+        }
         // The open batch's label writes can be asked for now (`gpu_cp_write`).
         if self.recording && !self.pending_promises.is_empty() {
             let mut g = UNSUBMITTED_LABELS.lock();
@@ -23643,6 +24058,8 @@ impl Exec {
         self.stop_why = "";
         self.held_clears.clear();
         self.held_over.clear();
+        self.held_fills.clear();
+        self.held_metas.clear();
         self.held_promises.clear();
         self.held_reads.clear();
         self.held_kinds.clear();
@@ -23662,6 +24079,8 @@ impl Exec {
         self.cp_written.clear();
         self.held_clears.clear();
         self.held_over.clear();
+        self.held_fills.clear();
+        self.held_metas.clear();
         self.held_keys.clear();
         self.held_extra.clear();
         self.past_stale.clear();
@@ -23673,7 +24092,7 @@ impl Exec {
     /// command processor's held executor past a label wait does (its image notes its own, its
     /// CPU reads, placed ranges and uploaded pages kept for the stretch's checks), and stops on
     /// a CPU read of `writes` or a use of an image in `keys` (the held work before the run).
-    pub fn held_chunk_begin(&mut self, writes: std::sync::Arc<super::ranges::Ranges>, keys: std::sync::Arc<HashMap<super::images::ImageKey, u8>>) {
+    pub fn held_chunk_begin(&mut self, writes: std::sync::Arc<super::ranges::Ranges>, keys: std::sync::Arc<HashMap<super::images::ImageKey, u8>>, fills: std::sync::Arc<[u64]>) {
         self.held = true;
         self.past_grow = true;
         self.held_reset();
@@ -23683,6 +24102,7 @@ impl Exec {
         self.held_base = self.closed.len();
         self.held_run_writes = Some(writes);
         self.held_run_keys = Some(keys);
+        self.held_run_fills = Some(fills);
         self.held_run_metas = None;
         self.held_claimed.clear();
     }
@@ -23702,6 +24122,8 @@ impl Exec {
             keys: std::mem::take(&mut self.held_keys),
             clears: std::mem::take(&mut self.held_clears),
             over: std::mem::take(&mut self.held_over),
+            fills: std::mem::take(&mut self.held_fills),
+            metas: std::mem::take(&mut self.held_metas),
             ranges: std::mem::take(&mut self.past_ranges),
             up: std::mem::take(&mut self.past_up),
             want_min: std::mem::replace(&mut self.past_want_min, u32::MAX),
@@ -23710,6 +24132,7 @@ impl Exec {
         self.past_grow = false;
         self.held_run_writes = None;
         self.held_run_keys = None;
+        self.held_run_fills = None;
         self.held_run_metas = None;
         self.held_claimed.clear();
         self.held_promises.clear();
@@ -23732,6 +24155,10 @@ impl Exec {
             super::images::merge_pending(&mut self.held_clears, *k, e);
         }
         self.held_over.extend(h.over.iter().copied());
+        self.held_metas.extend(h.metas.iter().copied());
+        for &f in &h.fills {
+            super::images::HeldFill::add(&mut self.held_fills, f);
+        }
         if self.past_grow {
             self.past_ranges.extend_from_slice(&h.ranges);
             self.past_up.extend(h.up.iter().copied());
@@ -23754,6 +24181,38 @@ impl Exec {
     /// held_keys`).
     pub fn held_note_keys(&self) -> HashMap<super::images::ImageKey, u8> {
         self.held_clears.keys().map(|k| (*k, 0)).chain(self.held_over.iter().map(|k| (*k, 1))).collect()
+    }
+
+    /// The blocks it filled that no image was known to have as metadata (`par::Run::held_fills`).
+    pub fn held_fill_blocks(&self) -> std::sync::Arc<[u64]> {
+        self.held_fills.iter().map(|f| f.base).collect()
+    }
+
+    /// Whether the block at `meta` was filled in this held stretch or in the held work before its
+    /// run, with no image known to have it as metadata: an image's use with it waits for the commit.
+    /// (Asked at such a use, which stops the stretch: the fill is marked `waited`.)
+    fn held_filled(&mut self, meta: u64) -> bool {
+        if !self.held {
+            return false;
+        }
+        self.held_metas.insert(meta);
+        let mut own = false;
+        for f in self.held_fills.iter_mut().filter(|f| f.base == meta) {
+            f.waited = true;
+            own = true;
+        }
+        own || self.held_run_fills.as_ref().is_some_and(|f| f.contains(&meta))
+    }
+
+    /// Whether a chunk of a held run names metadata that an earlier chunk of the run filled
+    /// (neither saw the other; `before`: the fills of the work before the run, which it saw).
+    pub fn chunk_missed_fill(&self, h: &HeldChunk, before: &[u64]) -> bool {
+        !h.metas.is_empty() && self.held_fills.iter().any(|f| h.metas.contains(&f.base) && !before.contains(&f.base))
+    }
+
+    /// The metadata this held executor's commands named.
+    pub fn held_metas(&self) -> &HashSet<u64> {
+        &self.held_metas
     }
 
     /// The pages this held executor's stretch uploads (its own batches' and the held runs'
@@ -23809,7 +24268,13 @@ impl Exec {
     /// A held executor's own notes of writes `writes` (`sized`:
     /// the bounded ones) and of a fill (`Images::notes_for`).
     fn held_note(&mut self, writes: &[(u64, u64)], sized: &[(u64, u64)], fill: Option<((u64, u64), u32)>) {
-        let (clears, over) = super::images::with(|im| im.notes_for(writes, sized, fill));
+        let (clears, over, loose) = super::images::with(|im| {
+            let (c, o) = im.notes_for(writes, sized, fill);
+            (c, o, fill.filter(|&((base, len), _)| im.fill_is_loose(base, len)))
+        });
+        if let Some(((base, len), word)) = loose {
+            super::images::HeldFill::add(&mut self.held_fills, super::images::HeldFill { base, len, word, doubted: false, waited: false });
+        }
         for (k, meta, v, layers) in clears {
             super::images::merge_clear(&mut self.held_clears, k, meta, v, layers);
         }
@@ -23821,10 +24286,14 @@ impl Exec {
     fn held_fill(&mut self, base: u64, len: u64, v: u32) -> Vec<ImageClear> {
         let zero = v == 0 && super::tune::zero_fill_clears();
         let r = [(base, len)];
-        let (clears, over, zeroed, planes) = super::images::with(|im| {
+        super::images::HeldFill::doubt(&mut self.held_fills, &r);
+        let (clears, over, zeroed, planes, loose) = super::images::with(|im| {
             let (c, o) = im.notes_for(&r, if zero { &[] } else { &r }, Some(((base, len), v)));
-            (c, o, if zero { im.zero_fill_targets(base, len) } else { Vec::new() }, im.plane_fills(base, len, v))
+            (c, o, if zero { im.zero_fill_targets(base, len) } else { Vec::new() }, im.plane_fills(base, len, v), im.fill_is_loose(base, len))
         });
+        if loose {
+            super::images::HeldFill::add(&mut self.held_fills, super::images::HeldFill { base, len, word: v, doubted: false, waited: false });
+        }
         for (k, meta, v, layers) in clears {
             super::images::merge_clear(&mut self.held_clears, k, meta, v, layers);
         }
@@ -24174,6 +24643,9 @@ impl Exec {
         // The slot's shadow space (grown to what this executor's batches
         // need: `shadow_room` below).
         let mut seg = self.slots[self.cur].shadow_cap;
+        // The windows of written buffers over each other met so far (`alias_window`), with the copy
+        // they share (None: written in place).
+        let mut views_placed = Vec::new();
         let fx = fixed();
         BIND_PLACE.with(|f| f.set(place_class(if self.deferred { 2 } else if self.acb50 { 3 } else if self.compute_cp { 1 } else { 0 }, self.batch_shaders.len())));
         let mut clk = BindClock::start();
@@ -24601,7 +25073,11 @@ impl Exec {
                                         Some((w, atomic))
                                     });
                                     // (Their memory in one import; else all are written in place.)
+                                    // (What the first of them was given holds for the others, `agreed`.)
                                     let one = alias.and_then(|((lo, hi), atomic)| {
+                                        if let Some(first) = agreed(&views_placed, (lo, hi)) {
+                                            return first;
+                                        }
                                         let (b, s, e) = self::span(lo, hi - lo)?;
                                         let at = (lo - s) & !(align - 1);
                                         Some((b, at, (hi - s - at).next_multiple_of(4).min(e - s - at), s + at, (lo - s - at, hi - lo), atomic))
@@ -24668,6 +25144,11 @@ impl Exec {
                                         if let Some(sb) = scratch_buffer() {
                                             placement = Placement::Scratch;
                                             info = hal::BufferRange { buffer: sb, offset: 0, range };
+                                        }
+                                    }
+                                    if let Some((w, _)) = alias {
+                                        if agreed(&views_placed, w).is_none() {
+                                            views_placed.push((w, one.filter(|_| matches!(placement, Placement::Shadow | Placement::ShadowReused))));
                                         }
                                     }
                                     BindClock::mark(&mut clk, 8);
@@ -24843,7 +25324,7 @@ impl Exec {
                         bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(hal::ImageView::default())));
                     }
                     // (A null T#: the view of its declared dimension, as below.)
-                    (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if tables && t.raw == [0; 8] => match spec_dim(&found.tr.spec, i).and_then(super::images::dummy_hit) {
+                    (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if tables && t.raw == [0; 8] => match spec_image(&found.tr.spec, i).and_then(super::images::dummy_hit) {
                         Some(v) => bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(v))),
                         None => {
                             all = false;
@@ -24918,11 +25399,8 @@ impl Exec {
                     }
                     // (A null T#, `shaders::prepare`: a texture the draw's material does not have.)
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if t.raw == [0; 8] => {
-                        let dim = match found.tr.spec.resources.get(i) {
-                            Some(rdna::translate::ResSpec::Image { dim, .. }) => *dim,
-                            _ => return Err("image without a dimension".into()),
-                        };
-                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(im.dummy_view(dim)?)));
+                        let declared = spec_image(&found.tr.spec, i).ok_or("image without a dimension")?;
+                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(im.dummy_view(declared)?)));
                     }
                     // (A written null T#, `shaders::prepare`: a null storage view, its stores
                     // dropped as on the hardware; robustness2's null descriptors.)
@@ -24977,10 +25455,7 @@ impl Exec {
                     }
                     (BindingKind::ImageArray(_), Some(Resolved::ImageTable(entries))) => {
                         // (The translation's dimension: a table may hold null T#s only.)
-                        let dim = match b.kind_resource().and_then(|i| found.tr.spec.resources.get(i)) {
-                            Some(rdna::translate::ResSpec::Image { dim, .. }) => *dim,
-                            _ => return Err("image table without a dimension".into()),
-                        };
+                        let (dim, class) = b.kind_resource().and_then(|i| spec_image(&found.tr.spec, i)).ok_or("image table without a dimension")?;
                         let mut infos = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
                         for k in 0..rdna::translate::IMAGE_TABLE_LEN as usize {
                             let view = match entries.get(k).copied().flatten() {
@@ -25000,7 +25475,7 @@ impl Exec {
                             };
                             let view = match view {
                                 Some(v) => v,
-                                None => im.dummy_view(dim)?,
+                                None => im.dummy_view((dim, class))?,
                             };
                             infos.push(hal::image_binding(view));
                         }
@@ -26722,7 +27197,10 @@ impl Exec {
                 // later; effects whose state persists break (FINDINGS.md
                 // 2026-10-24).
                 let mode = super::tune::async_particles();
-                if mode != 0 && super::shaders::program_hash(p.addr).is_ok_and(|h| super::particles::in_background(h, mode == 1)) && compile_in_background(&p) {
+                // (`tune async_big`: a program of so many words likewise, whatever it does.)
+                let big = super::tune::async_big();
+                let apart = (big != 0 && p.tr.spirv_len() >= big) || (mode != 0 && super::shaders::program_hash(p.addr).is_ok_and(|h| super::particles::in_background(h, mode == 1)));
+                if apart && compile_in_background(&p) {
                     ASYNC_STATS[0].fetch_add(1, Ordering::Relaxed);
                     return Err(ASYNC_PENDING.into());
                 }
@@ -26782,7 +27260,8 @@ impl Exec {
         // them for itself (the image cache must not see writes that work
         // not yet recorded comes before).
         if self.held {
-            if super::images::may_note(&writes_here) {
+            super::images::HeldFill::doubt(&mut self.held_fills, &writes_here);
+            if fill.is_some() || super::images::may_note(&writes_here) {
                 self.held_note(&writes_here, &sized_here, fill);
             }
         } else if !repeat && (fill.is_some() || super::images::may_note(&writes_here)) {
@@ -27599,8 +28078,10 @@ pub fn status() -> String {
         super::cp::sync_summary()
     ) + &super::images::IMAGES.try_lock().and_then(|g| g.as_ref().map(|i| i.status())).unwrap_or_default()
         + &slot_mem_line()
+        + &format!("    batch slots' {}\n", seg_pool_part())
         + &clear_pass_line()
         + &super::images::pressure_line()
+        + &clock_line()
         + &super::upmerge::status_line()
         + &super::upcomp::status_line()
         + &hal::memory_status_lines()[1]
@@ -27655,10 +28136,11 @@ pub fn status() -> String {
             FUSED[2].load(Ordering::Relaxed)
         )
         + &format!(
-            "    submission holds (`tune submit_hold` {} us): {} holds with {} batches; ended by the main queue down to one unfinished submission {}, a waiter {}, the time limit {}, the group's size {}; {} ms held in all; for a parallel run's parts behind one submission (`tune submit_hold_run` {} us): {} holds, {} ms\n",
+            "    submission holds (`tune submit_hold` {} us): {} holds with {} batches; ended by the main queue down to under {} unfinished submissions (`tune submit_behind`) {}, a waiter {}, the time limit {}, the group's size {}; {} ms held in all; for a parallel run's parts behind one submission (`tune submit_hold_run` {} us): {} holds, {} ms\n",
             super::tune::submit_hold(),
             HOLDS[0].load(Ordering::Relaxed),
             HOLDS[1].load(Ordering::Relaxed),
+            super::tune::submit_behind(),
             HOLDS[2].load(Ordering::Relaxed),
             HOLDS[3].load(Ordering::Relaxed),
             HOLDS[4].load(Ordering::Relaxed),
@@ -27756,12 +28238,12 @@ pub fn status() -> String {
             n => format!("    unchecked scalar loads' bindings narrowed to end where their checks did: {n} (bases off a dword boundary; `tune hw_bounds`)\n"),
         }
         + &format!(
-            "    buffer snapshots in VRAM: {} ({} MiB), {} reused, {} not for lack of space ({} slots' segments grown), {} for memory that cannot be imported; draws with snapshotted indices {} ({} MiB); batch-start copies {} ({} MiB), {} reused, {} not for lack of space; on the copy queue {} ({} MiB)\n",
+            "    buffer snapshots in VRAM: {} ({} MiB), {} reused, {} not for lack of space ({} further segments taken by batches that filled theirs), {} for memory that cannot be imported; draws with snapshotted indices {} ({} MiB); batch-start copies {} ({} MiB), {} reused, {} not for lack of space; on the copy queue {} ({} MiB)\n",
             SNAPS.load(Ordering::Relaxed),
             SNAP_COPIED.load(Ordering::Relaxed) >> 20,
             SNAPS_REUSED.load(Ordering::Relaxed),
             SNAPS_FULL.load(Ordering::Relaxed),
-            SNAPS_GROWN.load(Ordering::Relaxed),
+            SNAPS_MORE.load(Ordering::Relaxed),
             UNIMPORTABLE_SNAPS.load(Ordering::Relaxed),
             INDEX_SNAPS.load(Ordering::Relaxed),
             INDEX_SNAP_BYTES.load(Ordering::Relaxed) >> 20,
