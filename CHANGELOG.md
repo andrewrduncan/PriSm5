@@ -25,14 +25,14 @@
   delete the old PriSm5 OS.app, and add games again that you had added to Steam without
   installing them, as those entries start the old app. Program names, settings, saves and
   prepared shaders stay where they are.
-- The controller acts only while PriSm5 OS has the focus; `--games` no longer replaces the saved
+- The controller acts only while PriSm5 has the focus; `--games` no longer replaces the saved
   games folder; a saves folder inside the games folder is refused (games could not start).
 - Moving the shader cache folder and Uninstall PriSm5 wait for every running game, also one
   started from Steam or the Start menu, and never touch the games folder or installed games.
   Uninstall asks again before it deletes saves, and takes PriSm5's own Steam entries out.
 - "Stop using per-game folders" asks first, and Settings can turn them on again.
 - `--play` (what Steam entries run) says why a game did not start, and a crash is no longer
-  reported as success. Windows: PriSm5 OS has its icon, a Monitor choice, and prints in a terminal.
+  reported as success. Windows: PriSm5 has its icon, a Monitor choice, and prints in a terminal.
 - Packages read in order are read ahead fully, for several files at once; a damaged package with
   a huge block count is refused instead of stopping a debug build.
 
