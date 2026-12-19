@@ -5194,12 +5194,16 @@ fn link_fused<R: RegRead + ?Sized>(cp: &R, addr: u64, insts: Arc<Local<Vec<rdna:
         }
     };
     let key = (code_hash, back_hash, off);
-    let hash = code_hash.rotate_left(11) ^ back_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ off.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    // (Salted: since 2026-12-20 the jump is a branch, `branch_to_back_half`; translations stored
+    // before stay unused.)
+    let hash = code_hash.rotate_left(11) ^ back_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ off.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x4252_414E_4348_0002;
     if let Some(v) = LINKED.with(|m| m.borrow().get(&key).cloned()) {
         return (Arc::new(Local(v)), hash, off as u32);
     }
     match rdna::pcflow::link_decoded(&insts, &[(off as i64, &back_insts[..])]) {
-        Ok(v) => {
+        Ok(mut v) => {
+            // (The jump as a branch: a structured program, which real waves need.)
+            rdna::pcflow::branch_to_back_half(&mut v, off as u32);
             if NOTED.lock().get_or_insert_with(Default::default).insert((addr, back)) {
                 crate::info!("fused shader {addr:#x}: back half {back:#x} ({} instructions) linked at +{off:#x}", back_insts.len());
             }
@@ -5481,7 +5485,9 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
     if crate::gpu::hal::caps().mesh_shader && !NO_MESH.with(|c| c.get()) && rdna::translate::mesh::makes_primitives(insts) && mesh_wanted(addr, insts.len()) {
         spec.ngg_mesh = true;
         // (Its wrapped lane reads in subgroups of 64 where the device gives a mesh stage them, as a
-        // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.)
+        // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.
+        // A program that counts its output with ballots runs in real waves then, `rdna::translate`
+        // masked_waves.)
         spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
         spec.cs_rsrc2 = rdna::translate::mesh::ngg_rsrc2(rsrc2);
         spec.batched = false;

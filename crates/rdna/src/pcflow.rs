@@ -194,9 +194,46 @@ pub fn link_decoded(main: &[Inst], parts: &[(i64, &[Inst])]) -> Result<Vec<Inst>
     Ok(out)
 }
 
+/// A fused front half's jumps to its linked back half (`s_setpc_b64 s[6:7]`, the back half's
+/// address a merged stage starts with) as the relative branches they amount to, where `target`
+/// (the back half's pc) is within an `s_branch`'s reach: with no program-counter instruction left
+/// the program is structured (no dispatcher), as real waves need (GT7's text counts its output
+/// with wave ballots). The number replaced.
+pub fn branch_to_back_half(code: &mut [Inst], target: u32) -> usize {
+    let mut n = 0;
+    for i in code.iter_mut() {
+        if !(i.enc == Enc::Sop1 && i.name() == Some("s_setpc_b64") && i.ssrc0() == 6) {
+            continue;
+        }
+        let words = (target as i64 - (i.pc as i64 + 4)) / 4;
+        if target % 4 != 0 || !(i16::MIN as i64..=i16::MAX as i64).contains(&words) {
+            continue;
+        }
+        let Ok(b) = decode_program(&[0xBF82_0000 | (words as i16 as u16 as u32)]) else { continue };
+        let Some(mut b) = b.into_iter().next() else { continue };
+        b.pc = i.pc;
+        *i = b;
+        n += 1;
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fused_jump_becomes_a_branch() {
+        // 0: s_nop; 4: s_setpc_b64 s[6:7]; 8: s_endpgm; back half at 0x400: s_endpgm.
+        let main = decode_program(&[0xBF80_0000, 0xBE80_2006, 0xBF81_0000]).unwrap();
+        let mut code = link(&main, &[(0x400, &[0xBF81_0000])]).unwrap();
+        assert!(PcFlow::of(&code).is_some());
+        assert_eq!(branch_to_back_half(&mut code, 0x400), 1);
+        assert_eq!(code[1].name(), Some("s_branch"));
+        assert_eq!(code[1].pc, 4);
+        assert_eq!(code[1].branch_target(), Some(0x400));
+        assert!(PcFlow::of(&code).is_none());
+    }
 
     #[test]
     fn calls_returns_and_static_jumps() {
