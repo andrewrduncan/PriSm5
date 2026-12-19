@@ -246,6 +246,16 @@ impl Tracker {
         id
     }
 
+    /// The regions over a file read's bytes are written (`host_write`).
+    fn mark_read(&mut self, base: u64, len: u64) {
+        self.each_overlapping(base, len, |r| {
+            if !r.dirty {
+                changed(3);
+            }
+            r.mark(Some((base, len)), Why::HostWrite(base));
+        });
+    }
+
     /// Calls `f` for every region overlapping [base, base+len).
     fn each_overlapping(&mut self, base: u64, len: u64, mut f: impl FnMut(&mut Region)) {
         self.each_overlapping_id(base, len, |_, r| f(r));
@@ -700,9 +710,16 @@ impl Drop for HostWrite {
         super::homes::cpu_written(self.1, self.2);
         super::resident::host_write_end(self.1, self.2);
         super::fe2::host_write_end(self.1, self.2);
-        if let Some(id) = self.0 {
+        // (A texture first uploaded during the read is marked too: it was not there at its start.)
+        let mark = self.2 != 0 && !protected() && super::tune::read_mark_end() && may_have_region(self.1, self.2);
+        if self.0.is_some() || mark {
             if let Some(t) = TRACK.lock().as_mut() {
-                t.busy.retain(|b| b.0 != id);
+                if let Some(id) = self.0 {
+                    t.busy.retain(|b| b.0 != id);
+                }
+                if mark {
+                    t.mark_read(self.1, self.2);
+                }
             }
         }
     }
@@ -747,16 +764,39 @@ pub fn host_write(base: u64, len: u64) -> HostWrite {
     }
     // Regions without watched pages (no page protection) learn of the
     // write here.
-    t.each_overlapping(base, len, |r| {
-        if !r.dirty {
-            changed(3);
-        }
-        r.mark(Some((base, len)), Why::HostWrite(base));
-    });
+    // (`tune read_mark_end`: marked when the bytes are there, as the guard goes. Never with
+    // protected pages: those are made writable now, so their regions are written now.)
+    if protected() || !super::tune::read_mark_end() {
+        t.mark_read(base, len);
+    }
     t.next_busy += 1;
     let id = t.next_busy;
     t.busy.push((id, base, len));
     HostWrite(Some(id), base, len)
+}
+
+/// `tune read_mark_end`: a texture over a file read's bytes is written when they are there, also one
+/// first used during the read; without it when the read begins.
+#[cfg(test)]
+#[test]
+fn a_read_marks_textures_when_its_bytes_are_there() {
+    let mem = vec![0u8; 3 * PAGE as usize];
+    let base = (mem.as_ptr() as u64 + PAGE - 1) & !(PAGE - 1);
+    let add = || TRACK.lock().get_or_insert_with(Tracker::default).add(base, PAGE);
+    let at_start = add();
+    super::tune::set("read_mark_end", 1);
+    let w = host_write(base, 64);
+    assert!(!is_dirty(at_start));
+    let during = add();
+    drop(w);
+    super::tune::set("read_mark_end", 0);
+    assert_eq!([at_start, during].map(|r| take_dirty(r).unwrap().1.unwrap()), [[(base, 64)], [(base, 64)]]);
+    let w = host_write(base, 64);
+    assert!(take_dirty(at_start).is_some());
+    drop(w);
+    assert!(!is_dirty(at_start));
+    unwatch(at_start);
+    unwatch(during);
 }
 
 /// Announces a GPU write to [base, base+len) once its batch completed (its

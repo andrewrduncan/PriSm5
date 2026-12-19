@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 229] = [
+    static ALL: [Tunable; 230] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -276,6 +276,7 @@ pub mod tune {
         Tunable { name: "rays", env: "DS_RAYS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_behind", env: "DS_SUBMIT_BEHIND", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_big", env: "DS_ASYNC_BIG", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "read_mark_end", env: "DS_READ_MARK_END", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -558,6 +559,15 @@ pub mod tune {
     const RAYS: usize = 226;
     const SUBMIT_BEHIND: usize = 227;
     const ASYNC_BIG: usize = 228;
+    const READ_MARK_END: usize = 229;
+
+    /// A file read marks the textures over its bytes as written once they are there (1), not when
+    /// it begins (0; `track::HostWrite`). Marked at the beginning, a texture used meanwhile is
+    /// compared for nothing, and what the read brought is found by the scrubbing only, later.
+    #[inline]
+    pub fn read_mark_end() -> bool {
+        get(READ_MARK_END) != 0
+    }
 
     /// Compute programs of at least so many thousand SPIR-V words compile in the background at
     /// their first use, their dispatches left out until then (as `async_particles`'s); 0: the
@@ -606,6 +616,7 @@ pub mod tune {
         assert_eq!(ALL[RAYS].name, "rays");
         assert_eq!(ALL[SUBMIT_BEHIND].name, "submit_behind");
         assert_eq!(ALL[ASYNC_BIG].name, "async_big");
+        assert_eq!(ALL[READ_MARK_END].name, "read_mark_end");
     }
 
     #[cfg(test)]
