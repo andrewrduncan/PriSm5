@@ -34,6 +34,27 @@ pub static PACKETS: AtomicU64 = AtomicU64::new(0);
 pub static EOP_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 /// GPU completions waited for, by the PM4 opcode that required them.
 pub static SYNC_BY_OPCODE: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+/// COND_EXEC with `tune cond_narrow` and work of its queue outstanding: [its word written by
+/// none of it: no wait, waited for the work that writes the word].
+pub static COND_NARROW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Fills the title orders after earlier GPU work (DMA_DATA with an immediate dword, `Cp::gpu_dma`
+/// with `Exec::gpu_cp_fill`): [recorded for the GPU, refused there: the CPU's after that work].
+pub static DMA_FILLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Status line: `COND_NARROW` and `DMA_FILLS`.
+pub fn cond_narrow_line() -> String {
+    let c = COND_NARROW.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let d = DMA_FILLS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if c[0] + c[1] + d[0] + d[1] == 0 {
+        return String::new();
+    }
+    format!(
+        "    COND_EXEC with work outstanding (`tune cond_narrow`): {} read their word with no wait, {} waited for the work writing it; fills ordered after GPU work: {} by the GPU, {} refused there (the CPU's, after that work)\n",
+        c[0], c[1], d[0], d[1]
+    )
+}
 /// CP effects deferred until earlier GPU work completed, by opcode and why:
 /// [end of pipe, after a sync event, behind an earlier deferred effect].
 pub static DEFERRED_BY_OPCODE: [[AtomicU64; 3]; 256] = [const { [const { AtomicU64::new(0) }; 3] }; 256];
@@ -6135,7 +6156,11 @@ impl Cp {
     /// targets' metadata so each frame, and the next work that touches them waited for the CPU to.
     fn gpu_cp_fill(&mut self, dst: u64, v: u32, bytes: u64) -> bool {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*OFF.get_or_init(|| std::env::var("DS_GPU_FILL").ok().as_deref() == Some("0")) && self.gpu_dma(dst, bytes, |e| e.gpu_cp_fill(dst, v, bytes))
+        !*OFF.get_or_init(|| std::env::var("DS_GPU_FILL").ok().as_deref() == Some("0")) && self.gpu_dma(dst, bytes, |e| {
+            let ok = e.gpu_cp_fill(dst, v, bytes);
+            DMA_FILLS[!ok as usize].fetch_add(1, Ordering::Relaxed);
+            ok
+        })
     }
 
     /// `record`: the GPU's form of a write of [dst, dst + bytes), taken where the write would wait
@@ -8064,11 +8089,32 @@ impl Cp {
                 return flow;
             }
             op::COND_EXEC => {
-                self.sync();
                 let a = addr64(p(0), p(1));
-                // Another queue's unfinished batch may write it (queues run
-                // ahead on promises).
-                self.sync_reads(&[(a, 4)]);
+                // `tune cond_narrow`: the console's command processor reads the word when it
+                // reaches the packet and waits for no shader; what must be in memory here is
+                // what the stream wrote there before: this queue's CP writes, performed by the
+                // GPU in a batch or by the CPU after one, and any work of its own that binds
+                // the word for writing. All of them are in the executor's write logs by range,
+                // and `flush_if_writes` waits for those over the word (and for another queue's
+                // batch writing it), so the word read is the one the wait for all work found.
+                // The work that does not write it goes on. (GTA VI's system library sets such a
+                // word with DMA_DATA after a clear kernel and tests it ~500 commands later, once
+                // a flip: 4.8 ms waiting under the profiler, the card drained, 2026-12-19.)
+                // A CP write after this is still ordered after the work before (`fence_pending`
+                // stays). Not past a label wait: there `sync_reads` stops the stretch.
+                let busy = self.exec.as_ref().is_some_and(|e| e.busy());
+                if busy && super::tune::cond_narrow() && self.held.is_none() && self.past_wait.is_none() {
+                    let waited = self.exec.as_mut().is_some_and(|e| e.flush_if_writes(&[(a, 4)]));
+                    if waited {
+                        SYNC_BY_OPCODE[(self.cur_opcode as usize).min(255)].fetch_add(1, Ordering::Relaxed);
+                    }
+                    COND_NARROW[waited as usize].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.sync();
+                    // Another queue's unfinished batch may write it (queues run
+                    // ahead on promises).
+                    self.sync_reads(&[(a, 4)]);
+                }
                 let skip = p(3) & 0x3FFF;
                 // DS_TRACE_COND=1 (diagnosis): each COND_EXEC, its word and outcome.
                 static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

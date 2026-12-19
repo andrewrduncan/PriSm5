@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 232] = [
+    static ALL: [Tunable; 234] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -279,6 +279,8 @@ pub mod tune {
         Tunable { name: "read_mark_end", env: "DS_READ_MARK_END", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "evict_short", env: "DS_EVICT_SHORT", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "evict_by_time", env: "DS_EVICT_BY_TIME", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "own_narrow", env: "DS_OWN_NARROW", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "cond_narrow", env: "DS_COND_NARROW", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -565,6 +567,23 @@ pub mod tune {
     const READ_MARK_END: usize = 229;
     const EVICT_SHORT: usize = 230;
     const EVICT_BY_TIME: usize = 231;
+    const OWN_NARROW: usize = 232;
+    const COND_NARROW: usize = 233;
+
+    /// A command processor's read of memory that only batches it submitted before still write
+    /// waits for the latest of them (`Exec::own_writer_alone`); 0: for all of its work, the batch
+    /// being recorded too. Off until measured.
+    #[inline]
+    pub fn own_narrow() -> bool {
+        get(OWN_NARROW) != 0
+    }
+
+    /// COND_EXEC waits for the work that writes its word (`Exec::flush_if_writes`); 0: for all
+    /// of its queue's work. Off until measured.
+    #[inline]
+    pub fn cond_narrow() -> bool {
+        get(COND_NARROW) != 0
+    }
 
     /// Under video-memory pressure textures go after the short age whether or not system memory
     /// has room for them (`Images::evict`). Not measured: it may only add reloads.
@@ -640,6 +659,8 @@ pub mod tune {
         assert_eq!(ALL[READ_MARK_END].name, "read_mark_end");
         assert_eq!(ALL[EVICT_SHORT].name, "evict_short");
         assert_eq!(ALL[EVICT_BY_TIME].name, "evict_by_time");
+        assert_eq!(ALL[OWN_NARROW].name, "own_narrow");
+        assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
     }
 
     #[cfg(test)]
@@ -4333,6 +4354,8 @@ pub fn status_ex(with_stacks: bool) -> String {
     if capped != 0 {
         s.push_str(&format!("    buffers whose count from memory was past belief, bound with 64 MiB (`tune count_cap`): {capped}\n"));
     }
+    s.push_str(&exec::own_narrow_line());
+    s.push_str(&cp::cond_narrow_line());
     if odd != 0 {
         s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
     }

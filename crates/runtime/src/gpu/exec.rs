@@ -10593,6 +10593,58 @@ fn cpu_wait_of(seq: u64) -> Option<u64> {
 /// CP reads that waited for another queue's batch (diagnostics).
 pub static FOREIGN_WAITS: AtomicU64 = AtomicU64::new(0);
 
+/// Reads of what the reading queue's own work still writes, with `tune own_narrow`: [waits for
+/// the latest submitted batch that writes the read and no more, their ns, waits for all of the
+/// queue's work because the batch being recorded writes the read too, because a closed batch or
+/// a label held back does (or the writer completed meanwhile)].
+pub static OWN_NARROW: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What a read of memory its own queue's work still writes waits for with `tune own_narrow`:
+/// the batch `latest`, the last submitted one that writes it, when neither the batch being
+/// recorded (`open`) nor one closed and not submitted or a label held back (`unsent`) writes
+/// it as well; else all of the queue's work as before, counted at that place of `OWN_NARROW`.
+fn own_narrow_wait(open: bool, unsent: bool, latest: Option<u64>) -> Result<u64, usize> {
+    match (open, unsent, latest) {
+        (true, ..) => Err(2),
+        (false, true, _) => Err(3),
+        (false, false, Some(s)) => Ok(s),
+        (false, false, None) => Err(3),
+    }
+}
+
+#[cfg(test)]
+mod own_narrow_tests {
+    use super::own_narrow_wait;
+
+    #[test]
+    fn only_submitted_writers_are_waited_for_alone() {
+        assert_eq!(own_narrow_wait(false, false, Some(7)), Ok(7));
+        // The batch being recorded writes the read too: it must be submitted and end first.
+        assert_eq!(own_narrow_wait(true, false, Some(7)), Err(2));
+        assert_eq!(own_narrow_wait(true, true, None), Err(2));
+        // A closed batch or a late label: not in the device's order yet.
+        assert_eq!(own_narrow_wait(false, true, Some(7)), Err(3));
+        // The writer completed since it was found: as before.
+        assert_eq!(own_narrow_wait(false, false, None), Err(3));
+    }
+}
+
+/// Status line: `OWN_NARROW`.
+pub fn own_narrow_line() -> String {
+    let c = OWN_NARROW.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if c[0] + c[2] + c[3] == 0 {
+        return String::new();
+    }
+    format!(
+        "    reads of the queue's own writes (`tune own_narrow`): {} waited for the batch writing them alone ({} ms, {:.2} ms each), {} for all of the queue's work with the batch being recorded writing them, {} with a closed batch or a late label\n",
+        c[0],
+        c[1] / 1_000_000,
+        c[1] as f64 / c[0].max(1) as f64 / 1e6,
+        c[2],
+        c[3]
+    )
+}
+
 /// A deferred CP copy (performed with its batch's actions) reads `src`:
 /// later GPU work binding it (it may overwrite it) is submitted after the
 /// copy ran.
@@ -22273,6 +22325,14 @@ impl Exec {
                 if let Some(s) = self.inflight.latest(reads, done) {
                     wait_done(s);
                 }
+            } else if let Some(s) = self.own_writer_alone(reads) {
+                let tw = super::timeline::wait_start();
+                let t = std::time::Instant::now();
+                wait_done(s);
+                tw.end(&self.name, || format!("wait: own batch #{s} writing inputs"));
+                super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("own batch {s} writing inputs"));
+                OWN_NARROW[0].fetch_add(1, Ordering::Relaxed);
+                OWN_NARROW[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             } else {
                 if self.past_grow {
                     // (Diagnostics: by reader and range, `held_own_line`.)
@@ -22468,6 +22528,33 @@ impl Exec {
         OPEN_WRITTEN[0].fetch_add(1, Ordering::Relaxed);
         // (A record more: an offset may reach past the last one's end.)
         ((records as u64 + 1) * (v.stride as u64).max(1)).next_multiple_of(4).min(size)
+    }
+
+    /// `tune own_narrow`: the batch a read of `reads` waits for when only batches this queue has
+    /// submitted still write them: the latest of those. A batch is complete with its write-back
+    /// to guest memory and its CPU effects (`wait_done`), and sequence order is submission
+    /// order, so once that batch is done every write into `reads` the stream put before this
+    /// read is in memory; the work submitted after it and the batch being recorded write
+    /// nothing there (their writes are in `inflight` and `pending` by range), so they need not
+    /// end first. This is what a read of another queue's writes waits for, and a held
+    /// stretch's of its own (`past_grow`). Before, the read ended the batch being recorded and
+    /// waited for all of the queue's work: the card ran dry while the command processor
+    /// recorded the next batch (GTA VI, 2026-12-19: 0.7 such waits a flip on the graphics queue
+    /// at 7.5 ms each under the profiler, 4.8 on the compute queues).
+    /// None: wait for all as before. A label held back (`late_label`) is in no batch yet, and
+    /// a recorder of a parallel run or of a held stretch stops instead of waiting.
+    fn own_writer_alone(&self, reads: &[(u64, u64)]) -> Option<u64> {
+        if !super::tune::own_narrow() || self.deferred || self.held || self.past_grow {
+            return None;
+        }
+        let late = self.late_labels.iter().any(|l| reads.iter().any(|&(a, n)| l.0 < a + n && a < l.0 + l.2 as u64));
+        match own_narrow_wait(self.pending.overlaps_any(reads), late || self.closed_overlap(reads), self.inflight.latest(reads, done_seq())) {
+            Ok(s) => Some(s),
+            Err(k) => {
+                OWN_NARROW[k].fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
     }
 
     /// `overlaps_pending` without pruning (a shared borrow).
