@@ -10847,7 +10847,8 @@ impl Images {
     /// moved to system memory with their contents (`move_written`) until `want` bytes are out,
     /// `DEMOTE_MAX` a call at most. Their contents stay exact, and the image stays the cache's
     /// (what is known of it, the writes over its guest bytes), so a later use reads it there; none
-    /// with GPU-written blocks, 3D, or past what system memory takes. Under the cache's lock, so no
+    /// with GPU-written blocks, still watching guest memory (`source`: an image made again
+    /// has none), 3D, or past what system memory takes. Under the cache's lock, so no
     /// recording can take one while it moves; unused that long, no batch in flight names one.
     /// Returns the video memory freed.
     fn demote_idle_written(&mut self, frame: u64, idle: u64, want: u64) -> u64 {
@@ -10858,6 +10859,7 @@ impl Images {
             .filter(|(k, i)| {
                 i.gpu_written
                     && i.gpu_parts.is_empty()
+                    && i.source.is_none()
                     && !k.ty3d
                     && i.bytes >= 4 << 20
                     && frame.saturating_sub(i.used.get()) >= idle
