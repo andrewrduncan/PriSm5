@@ -3309,8 +3309,28 @@ fn standin_drop(mut drop: u32, tail_first: u32, tail: u64, level_bytes: impl Fn(
 static STANDING: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::new(None);
 /// [no stand-in possible (reserve full, bind failed), past `STANDINS_A_FLIP`, made, made
 /// whole again, not dropped when due (tried again), not for its kind (3D, cube, depth, one level,
-/// `KEEP_WHOLE`, no sparse binding)].
-static STANDIN_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// `KEEP_WHOLE`, no sparse binding), passed over as too large for the room then].
+static STANDIN_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Of the stand-ins (key, bytes, last use), those to make whole within `spare` bytes, `most` at
+/// most: the last used first, any too large for what is left passed over so that smaller ones
+/// behind it still go (them, and how many were passed over).
+fn standins_to_make_whole<K: Copy>(mut cands: Vec<(K, u64, u64)>, spare: u64, most: usize) -> (Vec<K>, u64) {
+    cands.sort_unstable_by_key(|c| std::cmp::Reverse(c.2));
+    let (mut left, mut out, mut passed) = (spare, Vec::new(), 0);
+    for (k, bytes, _) in cands {
+        if out.len() >= most {
+            break;
+        }
+        if bytes <= left {
+            left -= bytes;
+            out.push(k);
+        } else {
+            passed += 1;
+        }
+    }
+    (out, passed)
+}
 
 thread_local! {
     /// This thread makes a texture's memory (`create_texture`), not a render target's.
@@ -3624,6 +3644,17 @@ fn slab_share() -> Option<u64> {
 fn in_slab(m: &hal::ImageMemory) -> bool {
     m.slab().is_some()
 }
+
+/// Whether an image's memory is out of the stand-ins' reserve (`slab::standin_alloc`): freeing it
+/// gives video memory back to no one but the next stand-in.
+#[cfg(gpu_vulkan)]
+pub(super) fn in_reserve(m: &hal::ImageMemory) -> bool {
+    m.in_reserve()
+}
+#[cfg(not(gpu_vulkan))]
+pub(super) fn in_reserve(_m: &hal::ImageMemory) -> bool {
+    false
+}
 #[cfg(not(gpu_vulkan))]
 fn in_slab(_m: &hal::ImageMemory) -> bool {
     false
@@ -3881,7 +3912,7 @@ fn stream() {
                 continue;
             }
             if let Some((e, bytes, _)) = im.drop_image(&key) {
-                if !<hal::B as hal::Backend>::in_system(&e.mem) {
+                if !<hal::B as hal::Backend>::in_system(&e.mem) && !in_reserve(&e.mem) {
                     freed += bytes;
                 }
                 rs::DROPPED[class as usize].fetch_add(1, Relaxed);
@@ -3893,12 +3924,13 @@ fn stream() {
         // room past the headroom for them, half of it at most.)
         if on && due == 0 && short == 0 {
             let spare = room.saturating_sub(headroom) / 2;
+            // (Those gone or whole already forgotten first; then the last used first, any too large
+            // for what is left passed over, not waited on: `standins_to_make_whole`.)
             let keys: Vec<ImageKey> = STANDING.lock().as_mut().map_or_else(Vec::new, |s| {
-                let mut sum = 0;
-                let v: Vec<ImageKey> = s.iter().copied().take_while(|k| {
-                    sum += bytes_about(k);
-                    sum <= spare
-                }).take(32).collect();
+                s.retain(|k| dropped(k) != 0 && im.map.contains_key(k));
+                let cands: Vec<(ImageKey, u64, u64)> = s.iter().map(|k| (*k, bytes_about(k), im.map.get(k).map_or(0, |i| i.used.get()))).collect();
+                let (v, passed) = standins_to_make_whole(cands, spare, 32);
+                STANDIN_STATS[6].fetch_add(passed, Relaxed);
                 v.iter().for_each(|k| _ = s.remove(k));
                 v
             });
@@ -3950,7 +3982,7 @@ fn stream() {
         let mib = |b: u64| b >> 20;
         let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
         crate::info!(
-            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; stand-ins {} ({} MiB now; reserve full {}, none possible {}, past a flip's {}, made whole {}, put off {}, not for its kind {}); lock {} us",
+            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; stand-ins {} ({} MiB now; reserve full {}, none possible {}, past a flip's {}, made whole {}, put off {}, not for its kind {}, too large for the room {}); lock {} us",
             mib(raw),
             mib(budget),
             mib(st.held[0]),
@@ -3994,6 +4026,7 @@ fn stream() {
             n(&STANDIN_STATS[3]),
             n(&STANDIN_STATS[4]),
             n(&STANDIN_STATS[5]),
+            n(&STANDIN_STATS[6]),
             rs::HELD_US.swap(0, Relaxed)
         );
     }
@@ -7017,14 +7050,12 @@ impl Images {
                 s.remove(&key);
             }
         }
-        let r = self.create_in(key, big_on_small_card(&key) || pressure);
+        // (A texture no memory is had for: a stand-in, counted as made: `create_in`.)
+        let r = self.create_in_or_standin(key, big_on_small_card(&key) || pressure, !storage);
         if let (Ok((_, _, bytes)), true) = (&r, storage) {
             super::residency::target_made(*bytes, pressure_clock_ms());
         }
-        if r.is_ok() || storage || !super::tune::residency() {
-            return r;
-        }
-        self.standin(key).map_or(r, Ok)
+        r
     }
 
     /// A stand-in for a texture no memory was had for (`tune residency`; docs/design/
@@ -7292,9 +7323,21 @@ impl Images {
     }
 
     fn create_in(&mut self, key: ImageKey, system_first: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
+        self.create_in_or_standin(key, system_first, false)
+    }
+
+    /// `key`'s image, with `standin` a stand-in when no memory is had for it whole (`standin`),
+    /// and the outcome counted: a stand-in as made (its bytes and a return, `note_streamed`), not
+    /// as a refusal (`IMAGE_FAILS`, `note_refused`): the residency rules make it whole.
+    fn create_in_or_standin(&mut self, key: ImageKey, system_first: bool, standin: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
         let mut r = self.create_inner(key, system_first);
         if r.is_err() && super::tune::residency() {
             r = self.create_last(key, r);
+            if r.is_err() && standin {
+                if let Some(s) = self.standin(key) {
+                    r = Ok(s);
+                }
+            }
         }
         if let Err(e) = &r {
             if IMAGE_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
@@ -10947,7 +10990,7 @@ impl Images {
             if bytes >= short || out.len() >= rs::A_FLIP_IMAGES {
                 break;
             }
-            if let Some(i) = self.map.get(k).filter(|i| may(k, i) && !in_slab(&i.mem) && !<hal::B as hal::Backend>::in_system(&i.mem)) {
+            if let Some(i) = self.map.get(k).filter(|i| may(k, i) && !in_slab(&i.mem) && !in_reserve(&i.mem) && !<hal::B as hal::Backend>::in_system(&i.mem)) {
                 bytes += i.bytes;
                 out.push(*k);
             }
@@ -11023,7 +11066,7 @@ impl Images {
         let mut cands: Vec<(u64, ImageKey)> = self
             .map
             .iter()
-            .filter(|(k, i)| !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && !<hal::B as hal::Backend>::in_system(&i.mem) && frame.saturating_sub(i.used.get()) >= ROOM_AGE && !(own && in_slab(&i.mem)))
+            .filter(|(k, i)| !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && !<hal::B as hal::Backend>::in_system(&i.mem) && frame.saturating_sub(i.used.get()) >= ROOM_AGE && !(own && in_slab(&i.mem)) && !in_reserve(&i.mem))
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
         cands.sort_unstable_by_key(|c| c.0);
@@ -11063,7 +11106,7 @@ impl Images {
             }
             if let Some((e, bytes, gpu_written)) = self.drop_image(&k) {
                 // (An image in system memory frees none of the video memory wanted.)
-                if !<hal::B as hal::Backend>::in_system(&e.mem) {
+                if !<hal::B as hal::Backend>::in_system(&e.mem) && !in_reserve(&e.mem) {
                     freed += bytes;
                 }
                 if gpu_written {
@@ -13579,6 +13622,17 @@ static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u6
 
 #[cfg(test)]
 mod standin_tests {
+    /// A large stand-in first holds none of the smaller ones back (Codex C2).
+    #[test]
+    fn a_large_standin_holds_none_back() {
+        let m = |v: u64| v << 20;
+        let (v, passed) = super::standins_to_make_whole(vec![(1, m(64), 90), (2, m(4), 80), (3, m(4), 70), (4, m(4), 95)], m(48), 32);
+        assert_eq!((v, passed), (vec![4, 2, 3], 1), "the last used first; the 64 MiB one passed over");
+        let (v, _) = super::standins_to_make_whole(vec![(1, m(4), 1), (2, m(4), 2), (3, m(4), 3)], m(48), 2);
+        assert_eq!(v, vec![3, 2], "at most `most`");
+        assert_eq!(super::standins_to_make_whole(Vec::<(u8, u64, u64)>::new(), m(48), 32), (vec![], 0));
+    }
+
     use super::standin_drop;
 
     /// A stand-in keeps levels while a layer stays within `STANDIN_LAYER`, the mip tail alone at

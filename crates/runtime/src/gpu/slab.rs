@@ -48,6 +48,12 @@ impl Mem {
         self.slab == SYS
     }
 
+    /// Whether it is out of the stand-ins' reserve (`standin_alloc`): freeing it makes room for
+    /// stand-ins alone, none for the driver or a slab.
+    pub fn in_reserve(&self) -> bool {
+        self.slab == RESERVE
+    }
+
     /// The slab it is a range of, if any.
     pub fn slab(&self) -> Option<u32> {
         (self.slab != OWN && self.slab != SYS && self.slab != RESERVE).then_some(self.slab)
@@ -652,24 +658,36 @@ fn standin_size() -> u64 {
     (card_size() / 128).clamp(64 << 20, 128 << 20) & !((1 << 20) - 1)
 }
 
-/// Sets the stand-ins' reserve aside, once, while there is room (the first texture made with
-/// `tune residency` on). A failure is not tried again: no stand-ins then.
+/// How long after a refused reserve the next is asked for, ms.
+const RESERVE_RETRY_MS: u64 = 10_000;
+
+/// Sets the stand-ins' reserve aside while there is room (a texture made with `tune residency`
+/// on), as any video memory is asked for (`Ctx::alloc`: the budget, `DS_SIM_VRAM_MIB`). Refused,
+/// it is asked for again `RESERVE_RETRY_MS` later; no stand-ins meanwhile (`STANDIN_STATS[3]` 0).
 pub fn standin_reserve() {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if DONE.load(Relaxed) || DONE.swap(true, Relaxed) {
+    static NEXT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if STANDIN_STATS[3].load(Relaxed) != 0 {
+        return;
+    }
+    let Some(mut next) = NEXT.try_lock() else { return };
+    if STANDIN_STATS[3].load(Relaxed) != 0 || next.is_some_and(|t| std::time::Instant::now() < t) {
         return;
     }
     let Some(ty) = ctx().memory_type(!0, vk::MemoryPropertyFlags::DEVICE_LOCAL) else { return };
     let size = standin_size();
-    let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
-    match unsafe { crate::gpu::vk::timed_alloc(&ctx().device, &ai) } {
+    let req = vk::MemoryRequirements { size, alignment: 1, memory_type_bits: 1 << ty };
+    match ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
         Ok(memory) => {
-            super::vk::track_mem(memory, Some("the stand-ins' reserve"), std::panic::Location::caller(), size, ctx().is_local(ty));
-            STANDIN_STATS[3].store(size, Relaxed);
             *STANDINS.lock() = Some(Slab { memory, ty, size, used: 0, free: vec![(0, size)], closed: false, written: false });
+            STANDIN_STATS[3].store(size, Relaxed);
             crate::info!("images: {} MiB of video memory set aside for stand-ins (textures without their top levels when no memory is left)", size >> 20);
         }
-        Err(e) => crate::warn!("images: the stand-ins' reserve of {} MiB was not made ({e}): no stand-ins", size >> 20),
+        Err(e) => {
+            if next.is_none() {
+                crate::warn!("images: the stand-ins' reserve of {} MiB was not made ({e}): no stand-ins until it is (asked for again every {} s)", size >> 20, RESERVE_RETRY_MS / 1000);
+            }
+            *next = Some(std::time::Instant::now() + std::time::Duration::from_millis(RESERVE_RETRY_MS));
+        }
     }
 }
 
