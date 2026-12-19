@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn headroom_follows_the_rate_within_bounds() {
         assert_eq!(headroom(0, 250, 16 << 30), 256 * MIB);
-        assert_eq!(headroom(1000 * MIB, 250, 16 << 30) / MIB, 499, "twice a quarter of a second's");
+        assert_eq!(headroom(1000 * MIB, 250, 16 << 30) / MIB, 500, "twice a quarter of a second's");
         assert_eq!(headroom(8 << 30, 1000, 16 << 30), 1024 * MIB);
         assert_eq!(headroom(8 << 30, 1000, 4 << 30), 512 * MIB, "an eighth of a small card");
         assert_eq!(headroom(0, 250, 1 << 30), 128 * MIB);
