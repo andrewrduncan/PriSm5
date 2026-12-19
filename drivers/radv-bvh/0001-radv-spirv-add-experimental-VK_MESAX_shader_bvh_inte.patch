@@ -1,0 +1,238 @@
+From 34909c03e9a686779a611b4324190fa8bfc2ad8d Mon Sep 17 00:00:00 2001
+Date: Fri, 18 Dec 2026 13:41:41 +0000
+Subject: [PATCH] radv,spirv: add experimental
+ VK_MESAX_shader_bvh_intersect_ray
+
+RADV emits image_bvh64_intersect_ray when it lowers ray queries, but
+applications cannot reach the instruction. That is a problem for layers
+which run shaders written for RDNA hardware: those shaders build their own
+BVH and run their own traversal, and only need the node test.
+
+This exposes the instruction as the only member of a SPIR-V extended
+instruction set, in the same way as VK_AMD_gcn_shader does. The operands and
+the result are the instruction's own and are not translated in any way.
+
+The extension is not registered with Khronos. It defines no Vulkan types or
+enumerants, so that it does not take numbers which belong to others.
+---
+ docs/features.txt                             |  1 +
+ src/amd/vulkan/radv_physical_device.c         |  1 +
+ src/amd/vulkan/radv_shader.c                  |  1 +
+ .../SPV_MESAX_shader_bvh_intersect_ray.h      | 39 +++++++++++++++++++
+ src/compiler/spirv/meson.build                |  1 +
+ src/compiler/spirv/nir_spirv.h                |  3 ++
+ src/compiler/spirv/spirv_to_nir.c             |  3 ++
+ src/compiler/spirv/vtn_amd.c                  | 34 ++++++++++++++++
+ src/compiler/spirv/vtn_private.h              |  5 +++
+ src/vulkan/registry/vk.xml                    |  8 ++++
+ 10 files changed, 96 insertions(+)
+ create mode 100644 src/compiler/spirv/SPV_MESAX_shader_bvh_intersect_ray.h
+
+diff --git a/docs/features.txt b/docs/features.txt
+index ada13f6..0c50710 100644
+--- a/docs/features.txt
++++ b/docs/features.txt
+@@ -739,6 +739,7 @@ Khronos extensions that are not part of any Vulkan version:
+   VK_GOOGLE_user_type                                   DONE (anv, hasvk, hk, kk, lvp, nvk, panvk, radv, tu, vn)
+   VK_IMG_filter_cubic                                   DONE (tu/a650+, vn)
+   VK_INTEL_shader_integer_functions2                    DONE (anv, hasvk, radv)
++  VK_MESAX_shader_bvh_intersect_ray                     DONE (radv/gfx10.3+)
+   VK_MESA_image_alignment_control                       DONE (anv, nvk, radv)
+   VK_NV_compute_shader_derivatives                      DONE (anv, hasvk, nvk, radv, tu, vn)
+   VK_NV_shader_atomic_float16_vector                    DONE (nvk)
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index e23d375..d43f8e8 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -984,6 +984,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+       .GOOGLE_user_type = true,
+       .INTEL_shader_integer_functions2 = true,
+       .MESA_image_alignment_control = pdev->info.gfx_level >= GFX9,
++      .MESAX_shader_bvh_intersect_ray = pdev->info.compiler_info.has_image_bvh_intersect_ray && !pdev->use_llvm,
+       .NV_compute_shader_derivatives = true,
+       .NV_cooperative_matrix2 = radv_cooperative_matrix2_nv_enabled(pdev),
+       .VALVE_mutable_descriptor_type = true,
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+index a60972a..324425f 100644
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -506,6 +506,7 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct
+          .object = stage->spirv.object,
+       };
+       const struct spirv_to_nir_options spirv_options = {
++         .amd_bvh_intersect_ray = compiler_info->ac->has_image_bvh_intersect_ray && !compiler_info->key.use_llvm,
+          .amd_gcn_shader = true,
+          .amd_shader_ballot = true,
+          .amd_shader_explicit_vertex_parameter = true,
+diff --git a/src/compiler/spirv/SPV_MESAX_shader_bvh_intersect_ray.h b/src/compiler/spirv/SPV_MESAX_shader_bvh_intersect_ray.h
+new file mode 100644
+index 0000000..ae25839
+--- /dev/null
++++ b/src/compiler/spirv/SPV_MESAX_shader_bvh_intersect_ray.h
+@@ -0,0 +1,39 @@
++/*
++ * Copyright © 2026 Andrew Duncan
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef SPV_MESAX_SHADER_BVH_INTERSECT_RAY_H
++#define SPV_MESAX_SHADER_BVH_INTERSECT_RAY_H
++
++/* SPV_MESAX_shader_bvh_intersect_ray: an experimental extended instruction set
++ * for modules used with VK_MESAX_shader_bvh_intersect_ray. It needs neither an
++ * OpExtension nor a capability.
++ *
++ * BvhIntersectRayMESAX tests one ray against one node of an application-built
++ * BVH, as image_bvh64_intersect_ray in AMD's RDNA ISA documents:
++ *
++ *   %uvec4 = OpExtInst %uvec4 %set BvhIntersectRayMESAX
++ *                      %descriptor %node %extent %origin %direction %inv_direction
++ *
++ *   descriptor     uvec4  BVH resource descriptor (V#) in the device's format.
++ *                         Must be the same for all invocations in the subgroup.
++ *   node           uvec2  64-bit node pointer, low dword first, relative to the
++ *                         descriptor's base address, with the node type in
++ *                         bits 0-2.
++ *   extent         float  Ray extent (t_max).
++ *   origin         vec3
++ *   direction      vec3
++ *   inv_direction  vec3   1.0 / direction, per component.
++ *
++ * The result is the instruction's, unmodified. The formats of descriptor, nodes
++ * and result are those of the device's generation and are not translated. The
++ * node has to be in memory which the device can read at a device address (a
++ * buffer with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) and must not be
++ * written while the shader invocation runs.
++ */
++enum MesaxShaderBvhIntersectRay {
++   BvhIntersectRayMESAX = 1,
++};
++
++#endif
+diff --git a/src/compiler/spirv/meson.build b/src/compiler/spirv/meson.build
+index b49d3af..b075a88 100644
+--- a/src/compiler/spirv/meson.build
++++ b/src/compiler/spirv/meson.build
+@@ -28,6 +28,7 @@ files_libvtn = files(
+   'GLSL.ext.AMD.h',
+   'GLSL.std.450.h',
+   'OpenCL.std.h',
++  'SPV_MESAX_shader_bvh_intersect_ray.h',
+   'gl_spirv.c',
+   'nir_spirv.h',
+   'spirv.h',
+diff --git a/src/compiler/spirv/nir_spirv.h b/src/compiler/spirv/nir_spirv.h
+index 8f604e5..b85530a 100644
+--- a/src/compiler/spirv/nir_spirv.h
++++ b/src/compiler/spirv/nir_spirv.h
+@@ -68,6 +68,9 @@ struct spirv_to_nir_options {
+    bool amd_trinary_minmax;
+    bool amd_shader_explicit_vertex_parameter;
+ 
++   /* SPV_MESAX_shader_bvh_intersect_ray (experimental, no capability) */
++   bool amd_bvh_intersect_ray;
++
+    /* Whether or not printf is supported */
+    bool printf;
+ 
+diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
+index eea1dc9..7382271 100644
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -993,6 +993,9 @@ vtn_handle_extension(struct vtn_builder *b, SpvOp opcode,
+       } else if ((strcmp(ext, "SPV_AMD_shader_explicit_vertex_parameter") == 0)
+                 && (b->options && b->options->amd_shader_explicit_vertex_parameter)) {
+          val->ext_handler = vtn_handle_amd_shader_explicit_vertex_parameter_instruction;
++      } else if ((strcmp(ext, "SPV_MESAX_shader_bvh_intersect_ray") == 0)
++                && (b->options && b->options->amd_bvh_intersect_ray)) {
++         val->ext_handler = vtn_handle_mesax_shader_bvh_intersect_ray_instruction;
+       } else if (strcmp(ext, "OpenCL.std") == 0) {
+          val->ext_handler = vtn_handle_opencl_instruction;
+       } else if ((strcmp(ext, "NonSemantic.DebugBreak") == 0)
+diff --git a/src/compiler/spirv/vtn_amd.c b/src/compiler/spirv/vtn_amd.c
+index 3adfaf8..e7fc14a 100644
+--- a/src/compiler/spirv/vtn_amd.c
++++ b/src/compiler/spirv/vtn_amd.c
+@@ -6,6 +6,7 @@
+ 
+ #include "vtn_private.h"
+ #include "GLSL.ext.AMD.h"
++#include "SPV_MESAX_shader_bvh_intersect_ray.h"
+ 
+ bool
+ vtn_handle_amd_gcn_shader_instruction(struct vtn_builder *b, SpvOp ext_opcode,
+@@ -215,3 +216,36 @@ vtn_handle_amd_shader_explicit_vertex_parameter_instruction(struct vtn_builder *
+ 
+    return true;
+ }
++
++bool
++vtn_handle_mesax_shader_bvh_intersect_ray_instruction(struct vtn_builder *b, SpvOp ext_opcode,
++                                                      const uint32_t *w, unsigned count)
++{
++   static const uint8_t src_components[] = {4, 2, 1, 3, 3, 3};
++   nir_def *src[ARRAY_SIZE(src_components)];
++
++   vtn_fail_if(ext_opcode != BvhIntersectRayMESAX,
++               "Invalid SPV_MESAX_shader_bvh_intersect_ray instruction: %u", ext_opcode);
++   vtn_fail_if(count != 5 + ARRAY_SIZE(src),
++               "BvhIntersectRayMESAX takes %zu operands", ARRAY_SIZE(src));
++
++   for (unsigned i = 0; i < ARRAY_SIZE(src); i++) {
++      src[i] = vtn_get_nir_ssa(b, w[5 + i]);
++      vtn_fail_if(src[i]->bit_size != 32 || src[i]->num_components != src_components[i],
++                  "BvhIntersectRayMESAX operand %u must have %u 32-bit components",
++                  i, src_components[i]);
++   }
++
++   const struct glsl_type *dest_type = vtn_get_type(b, w[1])->type;
++   vtn_fail_if(dest_type != glsl_uvec4_type(), "BvhIntersectRayMESAX must return a uvec4");
++
++   /* The hardware takes the descriptor in SGPRs. It is required to be uniform
++    * within the subgroup, but divergence analysis might not be able to prove it.
++    */
++   nir_def *desc = nir_read_first_invocation(&b->nb, src[0]);
++
++   vtn_push_nir_ssa(b, w[2], nir_bvh64_intersect_ray_amd(&b->nb, 32, desc, src[1], src[2],
++                                                         src[3], src[4], src[5]));
++
++   return true;
++}
+diff --git a/src/compiler/spirv/vtn_private.h b/src/compiler/spirv/vtn_private.h
+index 5fe50ff..baa0561 100644
+--- a/src/compiler/spirv/vtn_private.h
++++ b/src/compiler/spirv/vtn_private.h
+@@ -1047,6 +1047,11 @@ bool vtn_handle_amd_shader_explicit_vertex_parameter_instruction(struct vtn_buil
+                                                                  const uint32_t *words,
+                                                                  unsigned count);
+ 
++bool vtn_handle_mesax_shader_bvh_intersect_ray_instruction(struct vtn_builder *b,
++                                                           SpvOp ext_opcode,
++                                                           const uint32_t *w,
++                                                           unsigned count);
++
+ SpvMemorySemanticsMask vtn_mode_to_memory_semantics(enum vtn_variable_mode mode);
+ 
+ void vtn_emit_memory_barrier(struct vtn_builder *b, SpvScope scope,
+diff --git a/src/vulkan/registry/vk.xml b/src/vulkan/registry/vk.xml
+index 4d66622..4385746 100644
+--- a/src/vulkan/registry/vk.xml
++++ b/src/vulkan/registry/vk.xml
+@@ -32232,6 +32232,14 @@ endif::VK_KHR_internally_synchronized_queues[]
+                 <enum value="&quot;VK_QCOM_extension_695&quot;" name="VK_QCOM_EXTENSION_695_EXTENSION_NAME" />
+             </require>
+         </extension>
++        <!-- Experimental and not registered with Khronos: it defines no types or
++             enumerants, so the number is only a placeholder. -->
++        <extension name="VK_MESAX_shader_bvh_intersect_ray" number="0" type="device" author="MESA" contact="none" supported="vulkan" nofeatures="true">
++            <require>
++                <enum value="1" name="VK_MESAX_SHADER_BVH_INTERSECT_RAY_SPEC_VERSION" />
++                <enum value="&quot;VK_MESAX_shader_bvh_intersect_ray&quot;" name="VK_MESAX_SHADER_BVH_INTERSECT_RAY_EXTENSION_NAME" />
++            </require>
++        </extension>
+     </extensions>
+     <formats>
+         <format name="VK_FORMAT_R4G4_UNORM_PACK8" class="8-bit" blockSize="1" texelsPerBlock="1" packed="8">
+-- 
+2.53.0
+

@@ -49,6 +49,7 @@ pub struct SteamState {
     /// A change being made on a thread (Steam closed first and opened again after): its game,
     /// its outcome once done.
     job: Option<(PathBuf, Arc<Mutex<Option<Result<String, String>>>>)>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 /// The game's icon and background, as PNG files, from its copy.
@@ -71,14 +72,14 @@ impl App {
                 // (The bundle's own start, which sets what the game needs under Rosetta.)
                 (i.target.join("Contents").join("MacOS").join("launch"), String::new())
             } else {
-                (i.program.clone(), format!("--app {}", steam::quote(&i.data)))
+                (i.program.clone(), format!("--app {}", steam::arg(&i.data)))
             };
             let start_dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
             return Ok(steam::Shortcut { name: name.to_string(), exe, start_dir, launch_options: opts, icon_path: None });
         }
-        let exe = std::env::current_exe().map_err(|e| format!("PriSm5 OS's own program was not found: {e}"))?;
+        let exe = std::env::current_exe().map_err(|e| format!("PriSm5's own program was not found: {e}"))?;
         let start_dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-        Ok(steam::Shortcut { name: name.to_string(), exe, start_dir, launch_options: format!("--play {}", steam::quote(path)), icon_path: None })
+        Ok(steam::Shortcut { name: name.to_string(), exe, start_dir, launch_options: format!("--play {}", steam::arg(path)), icon_path: None })
     }
 
     /// The chosen game's shortcut as it would be added now.
@@ -175,7 +176,7 @@ impl App {
         }
         if steam::is_running() {
             if steam::started_by_steam() {
-                self.toast("Steam started PriSm5 OS, and Steam must close to change its library. Do it from PriSm5 OS started outside Steam (on a Steam Deck: Desktop Mode).");
+                self.toast("Steam started PriSm5, and Steam must close to change its library. Do it from PriSm5 started outside Steam (on a Steam Deck: Desktop Mode).");
                 return;
             }
             self.steam.pending = Some((path, c));
@@ -192,7 +193,7 @@ impl App {
         let Some((install, user)) = self.steam_user() else { return };
         let slot = Arc::new(Mutex::new(None));
         let s2 = slot.clone();
-        std::thread::spawn(move || {
+        self.steam.thread = Some(std::thread::spawn(move || {
             let r = (|| {
                 if restart {
                     steam::shutdown(&install, SHUTDOWN_WAIT)?;
@@ -220,11 +221,23 @@ impl App {
                 (r, _) => r,
             };
             *s2.lock().unwrap() = Some(r);
-        });
+        }));
         if restart {
             self.toast("Closing Steam…");
         }
         self.steam.job = Some((path, slot));
+    }
+
+    /// Whether a change in Steam's library is being made.
+    pub(crate) fn steam_working(&self) -> bool {
+        self.steam.job.is_some()
+    }
+
+    /// PriSm5 OS closing: a change under way is finished (Steam, closed for it, opens again).
+    pub(crate) fn steam_exit(&mut self) {
+        if let Some(t) = self.steam.thread.take() {
+            let _ = t.join();
+        }
     }
 
     /// A change's end: said; the game's Steam row read again.

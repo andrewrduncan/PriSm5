@@ -1,29 +1,57 @@
-<p align="center"><img src="assets/prism5-hero.png" alt="PriSm5: a PS5 game's own code split by a prism into Windows, Linux and macOS builds" width="900"></p>
+<p align="center"><img src="assets/prism5-hero.webp" alt="Controller button shapes flow into a glowing prism, which splits them into three beams: Windows, Linux and macOS" width="900"></p>
 
 <h1 align="center">PriSm5</h1>
 
-**One build system, every platform.** PriSm5 runs PS5 games natively on PC and Mac from a single codebase: any game, not one port per title. A prism takes in white light and splits it into its spectrum; PriSm5 takes a game's own PS5 program and builds it out for each platform: Linux and Windows on Vulkan, macOS on Metal. There is no CPU emulation: the game's x86-64 code runs directly, and the PS5's system libraries are reimplemented once, for all of them. Each platform gets the same core and differs only in its graphics backend, window and system layer.
+PriSm5 is a passion project. We would like to see PS5 games playable on PC, Linux first, and one day on a Mac too, from one codebase instead of a separate port for each game. It is early. Some games run, one of them well enough to play, and many don't yet. The [games table](#games) says how far each one gets.
 
-PriSm5 is not tied to one game. The PS5 system layer, the graphics translation and the platform backends are shared by every title; what a game needs beyond them (fixes for its own quirks) lives in a small per-game profile. PriSm5 adds nothing to a game's content ([content policy](docs/content-policy.md)). What it controls is how the game runs on your machine: resolution, upscaling, frame rate, window and the like, set in the setup app and in the game window's Advanced Settings.
+It sits somewhere between emulation and translation. The PS5 has an x86-64 processor like a PC's, so a game's own code runs directly, with no CPU emulation (on Apple silicon, Rosetta 2 translates it). The rest has to be translated or rewritten: the game's graphics commands and shaders become Vulkan, or Metal on a Mac, and the PS5's system libraries are written anew. That work is shared by all games, with a small profile for the fixes a single game needs. Nothing is added to the games themselves ([content policy](docs/content-policy.md)).
+
+We test mostly on Linux with AMD Radeon cards ([graphics cards](#graphics-cards)), so there is a lot we never see. If you try a game, please [tell us how it went](CONTRIBUTING.md), good or bad.
 
 **You need your own games.** PriSm5 contains no game data, no game code and no keys, and it decrypts nothing. You supply a dump of a game you own, with its executable and libraries decrypted. See the [install guide](docs/install.md).
 
 ## Games
 
-| Game | Title IDs | Version | Status |
-|---|---|---|---|
-| Demon's Souls | PPSA01341, PPSA01342 | 01.007.000 | Playable on Linux, at low frame rates on macOS; the Windows build is not yet retested: the first title |
-| God of War Sons of Sparta | PPSA28997 | 01.008.001 | In game: tested up to the Cyclops fight |
-| STAR WARS: Galactic Racer | PPSA28416 | 01.003.001 | In game: races can be driven, at about 45 fps while driving and 60 parked on a Radeon RX 9070 XT, with stutter at crashes |
-| Marvel's Wolverine | PPSA03671 | not noted | In game: the intro and the first fights, at about 12 fps on a Radeon RX 9070 XT |
-| Astro Bot | PPSA21567 | 01.019.000 | In game: the first steps after the opening |
-| Ratchet & Clank: Rift Apart | PPSA01474 | 01.005.003 | In game: a city street, slow and too dark, with faulty collisions |
-| Ghost of Yōtei | PPSA26344 | 02.002.000 | Menus: setup screens work; the opening cutscene runs but is too dark and very slow |
-| SAROS | PPSA07631 | 01.005.002 | Menus: the language screen, the logo movie and the pause menu work; the 4K opening cinematic decodes too slowly to be shown |
+| Game | Title IDs | Version | Status | Best fps |
+|---|---|---|---|---|
+| Demon's Souls | PPSA01341, PPSA01342 | 01.007.000 | Playable on Linux, at low frame rates on macOS; the Windows build is not yet retested: the first title | 88 with the limit off; 60 with it on |
+| God of War Sons of Sparta | PPSA28997 | 01.008.001 | In game: tested up to the Cyclops fight | 60 (the game's limit), Cyclops fight |
+| STAR WARS: Galactic Racer | PPSA28416 | 01.003.001 | In game: races can be driven, with stutter at crashes | 60 (the game's limit) parked; about 48 driving |
+| Marvel's Wolverine | PPSA03671 | 01.001.005 | In game: the intro and the first fights | 14, Trask Outpost |
+| Grand Theft Auto VI | PPSA38500 | 01.002.001 | In game (in `main`, not in a release yet): the prison opening, with menus, settings and cutscenes | With ray tracing, on a development branch: about 12 at the cell window, up to 15 moving around in the cell |
+| Astro Bot | PPSA21567 | 01.019.000 | In game: the first steps after the opening | 60, opening scenes |
+| Ratchet & Clank: Rift Apart | PPSA01474 | 01.005.003 | In game: a city street, slow and too dark, with faulty collisions | About 25, city street |
+| Ghost of Yōtei | PPSA26344 | 02.002.000 | Menus: setup screens work; the opening cutscene runs but is too dark and very slow | Up to 6 in the opening cutscene (Radeon 8060S); gameplay not reached |
+| SAROS | PPSA07631 | 01.005.002 | Menus: the language screen, the logo movie and the pause menu work; the 4K opening cinematic decodes too slowly to be shown | 60 at the language screen; gameplay not reached |
+
+**Best fps** is the best frame rate measured so far in the scene named, not what to expect throughout. Unless it says otherwise, it is from a Ryzen 7 9800X3D with a Radeon RX 9070 XT on Linux with a 4K picture, between 2026-12-13 and 2026-12-19. Some games draw at a lower size and scale up themselves.
+
+Captured from PriSm5's own game window (more in the [compatibility list](docs/compatibility.md#details)):
+
+<table>
+<tr>
+<td align="center"><img src="docs/images/games/demons-souls-1.jpg" alt="Demon's Souls running in PriSm5" width="400"><br>Demon's Souls</td>
+<td align="center"><img src="docs/images/games/god-of-war-sons-of-sparta-1.jpg" alt="God of War Sons of Sparta running in PriSm5" width="400"><br>God of War Sons of Sparta</td>
+</tr>
+<tr>
+<td align="center"><img src="docs/images/games/galactic-racer-1.jpg" alt="STAR WARS: Galactic Racer running in PriSm5" width="400"><br>STAR WARS: Galactic Racer</td>
+<td align="center"><img src="docs/images/games/wolverine-1.jpg" alt="Marvel's Wolverine running in PriSm5" width="400"><br>Marvel's Wolverine</td>
+</tr>
+<tr>
+<td align="center"><img src="docs/images/games/gta-6-1.jpg" alt="Grand Theft Auto VI running in PriSm5" width="400"><br>Grand Theft Auto VI</td>
+<td align="center"><img src="docs/images/games/galactic-racer-2.jpg" alt="STAR WARS: Galactic Racer running in PriSm5" width="400"><br>STAR WARS: Galactic Racer</td>
+</tr>
+</table>
 
 The [compatibility list](docs/compatibility.md) says what each status means, what was tested, when and on which machine, and the known problems. The [GPU coverage page](docs/gpu-coverage.md) shows which of the PS5's GPU instructions and features PriSm5 handles.
 
-Apart from Demon's Souls, these games have only run on Linux and have no profile yet. Any other PS5 game can be chosen too: like them, it runs on the shared layer alone, with no fixes of its own, and the setup says it is untested. A game gets a profile (its title ids, its tested version and any fixes it needs) once it has been dumped and played.
+Apart from Demon's Souls, these games have only run on Linux and have no profile yet. Any other PS5 game can be chosen too: like them, it runs on the shared layer alone, with no fixes of its own, and the app says it is untested. A game gets a profile (its title ids, its tested version and any fixes it needs) once it has been dumped and played.
+
+### Which games first
+
+We work first on PS5 exclusives and the biggest titles. As of December 2026, Demon's Souls, Astro Bot, Marvel's Wolverine, Ghost of Yōtei, SAROS and God of War Sons of Sparta have no official PC version, and Grand Theft Auto VI is out on consoles only so far. These games can't be had on a PC any other official way. They also use much of what makes the console special: ray tracing, the GPU's own instructions, its sound and its video decoding. The fixes they need go into the shared layer where possible, so they carry over to other games.
+
+It is an order of work, not a limit. Galactic Racer and Ratchet & Clank: Rift Apart also have PC versions, and their PS5 releases are tested here too.
 
 PriSm5 began as a fork of [Regaliant](https://github.com/SulphurS16/Regaliant) by SulphurS16 and the Regaliant contributors, a Windows port of Demon's Souls, and builds on their work under the same license.
 
@@ -39,6 +67,14 @@ PriSm5 is early. Linux is where the work is focused: the aim is for every game t
 | Windows (x86-64) | Vulkan | Inherited from Regaliant and built by CI; PriSm5's changes are not yet tested on Windows hardware |
 | macOS (Apple silicon) | Metal | Experimental: Demon's Souls plays at low frame rates; other games are blocked (below) |
 
+### Graphics cards
+
+PriSm5 is developed and tested mainly on AMD Radeon cards: an RX 9070 XT (RDNA 4) and a Radeon 8060S (RDNA 3.5), on Linux with Mesa's RADV driver. A user has also [reported](https://github.com/andrewrduncan/PriSm5/pull/1) on an RX 6700 XT with 12 GB (RDNA 2, Fedora 45): Demon's Souls ran at 33 to 35 fps without frame generation, then stopped after about 19 minutes, out of graphics memory (2026-12-18). A fix is in progress. The figures on this page come from our two cards unless they say otherwise.
+
+**NVIDIA and Intel cards have not been tested with PriSm5's current work.** The projects it builds on did run Demon's Souls on NVIDIA cards, but much has changed since. Other cards should run through Vulkan, but expect bugs and lower speed. Two things cost more there: the PS5's groups of 64 shader lanes are emulated where a card works in groups of 32, and ray tracing is done in shader arithmetic (the patched driver for the card's own ray tests, still in development, is for AMD only).
+
+**We are looking for feedback from NVIDIA users.** Please open a [compatibility report](https://github.com/andrewrduncan/PriSm5/issues/new?template=compatibility_report.yml) or a [bug report](https://github.com/andrewrduncan/PriSm5/issues/new?template=bug_report.yml) with your card, its driver version and the log file. Reports that a game works are just as useful.
+
 ### Linux (Vulkan)
 
 Runs natively on x86-64 Linux with Vulkan graphics and SDL3 windowing, input and audio. No Wine or Proton is involved. It builds from source: see the [Linux guide](docs/linux.md).
@@ -53,7 +89,7 @@ Works:
 
 In progress:
 
-- Frame rate in busy areas. Uncapped at 4K on a Ryzen 7 9800X3D with a Radeon RX 9070 XT (RADV), Demon's Souls has run at about 80 fps, and STAR WARS: Galactic Racer drives at about 45 fps and reaches its own limit of 60 when parked; other games' figures are in the [compatibility list](docs/compatibility.md).
+- Frame rate in busy areas. Uncapped at 4K on a Ryzen 7 9800X3D with a Radeon RX 9070 XT (RADV), Demon's Souls has run at up to 88 fps, and STAR WARS: Galactic Racer drives at about 45 to 48 fps and reaches its own limit of 60 when parked; other games' figures are in the [compatibility list](docs/compatibility.md).
 - Stutter: short freezes, at worst over two seconds, where a game builds many large images at once with video memory nearly full (a crash or a camera cut in Galactic Racer), and at level loads. Galactic Racer now sends fewer large images to the card again at such moments, which has not removed the freezes. A track driven for the first time also stutters, most of all in its first lap, while its shaders are translated and compiled; they are kept for later runs. Wolverine shows a black screen for up to half a minute in its first run for the same reason.
 - Memory: games with large data (Demon's Souls) use 2 to 3 GB more than before 2026-12-17, made ready ahead so that loads stutter less.
 - Graphical glitches: faint flicker in places, a rare white-out at the start of a race in Galactic Racer, missing effects in the newer games.
@@ -61,11 +97,11 @@ In progress:
 
 ### Windows (Vulkan)
 
-The Windows build comes from Regaliant's mature Windows port: NVIDIA DLSS, AMD FSR and Intel XeSS, HDR, Windows Sonic and Dolby Atmos for Headphones, and DualSense support without Steam Input. CI builds it from every change, but PriSm5's own changes (the shared core, the renamed folders, the removed in-game PC tab, and PriSm5 OS in place of the Windows launcher) have not been tested on a Windows PC yet.
+The Windows build comes from Regaliant's mature Windows port: NVIDIA DLSS, AMD FSR and Intel XeSS, HDR, Windows Sonic and Dolby Atmos for Headphones, and DualSense support without Steam Input. CI builds it from every change, but PriSm5's own changes (the shared core, the renamed folders, the removed in-game PC tab, and the new app in place of the Windows launcher) have not been tested on a Windows PC yet.
 
 ### macOS (Metal): experimental
 
-A native Metal backend: the game's x86-64 code runs under Rosetta 2, and its graphics go straight to Metal, with no MoltenVK. With Demon's Souls it renders correctly, with MetalFX upscaling and frame generation, and PriSm5 OS installs it as a Mac app, but at about 25 fps at 2560x1440 on an Apple M4 Max. Mac support is experimental and comes second to Linux for now.
+A native Metal backend: the game's x86-64 code runs under Rosetta 2, and its graphics go straight to Metal, with no MoltenVK. With Demon's Souls it renders correctly, with MetalFX upscaling and frame generation, and PriSm5 installs it as a Mac app, but at about 25 fps at 2560x1440 on an Apple M4 Max. Mac support is experimental and comes second to Linux for now.
 
 The Mac is harder than a PC in ways that do not go away with tuning:
 
@@ -76,30 +112,32 @@ The Mac is harder than a PC in ways that do not go away with tuning:
 
 ## Features
 
-- No CPU emulation: the game's own x86-64 code runs directly on your processor.
-- The port's settings (window, resolution, upscaler and the rest) live outside the game: in [PriSm5 OS](docs/prism5-os.md), and in the Advanced Settings panel of the game's window (F2, ⌘, on macOS, or the controller's PS / Guide button), which changes them while you play, with a controller or the keyboard ([settings](docs/settings.md)). The game's own menus are left as they are ([content policy](docs/content-policy.md)).
+What PriSm5 has so far. Most of it was made and tested with Demon's Souls; how much of it another game can use varies.
+
+- No CPU emulation: the game's own x86-64 code runs directly on your processor (on a Mac, through Rosetta 2).
+- The port's settings (window, resolution, upscaler and the rest) live outside the game: in [the PriSm5 app](docs/prism5-os.md), and in the Advanced Settings panel of the game's window (F2, ⌘, on macOS, or the controller's PS / Guide button), which changes them while you play, with a controller or the keyboard ([settings](docs/settings.md)). The game's own menus are left as they are ([content policy](docs/content-policy.md)).
 - Windowed, borderless or exclusive fullscreen with a choice of monitor, resolution and refresh rate.
 - 16:9 and 16:10 without stretching. A wider screen shows 16:9 with bars at the sides.
 - HDR output through the game's own HDR mode.
-- Upscalers fed the game's own motion vectors and jitter: NVIDIA DLSS, AMD FSR and Intel XeSS on Windows and MetalFX on macOS (Linux has none yet; it has FSR3 frame generation): upscaling to your screen's resolution (Quality, Balanced, Performance, Ultra Performance) or anti-aliasing at it (Native AA). DLSS needs NVIDIA's DLSS file, which PriSm5 OS can download for you.
+- Upscalers fed the game's own motion vectors and jitter: NVIDIA DLSS, AMD FSR and Intel XeSS on Windows and MetalFX on macOS (Linux has none yet; it has FSR3 frame generation): upscaling to your screen's resolution (Quality, Balanced, Performance, Ultra Performance) or anti-aliasing at it (Native AA). DLSS needs NVIDIA's DLSS file, which PriSm5 can download for you.
 - Every language of the game's releases, Thai, Korean and Chinese included.
 - Render scale, sharpening, geometry detail, shadow distance, texture filtering, bloom and vignette.
-- A frame rate limit of 30, 60, uncapped or automatic (60 where your machine holds it, else 30). The game keeps its normal speed at any frame rate.
+- A frame rate limit of 30, 60, uncapped or automatic (60 where your machine holds it, else 30). The game is meant to keep its normal speed at any frame rate.
 - On Windows, a performance overlay with the frame rate, its 1% and 0.1% lows, and the CPU, GPU and memory use (Linux and macOS: to come).
-- Even frame pacing at any refresh rate, with G-SYNC and FreeSync.
+- Frame pacing meant to stay even at any refresh rate, with G-SYNC and FreeSync.
 - Keyboard controls, set in `controls.txt`. The game reads no mouse, as on the PS5; the mouse works in the port's own settings panel.
 - Xbox and PlayStation controllers. The game shows its own PlayStation button prompts. On Windows a DualSense works directly over USB or Bluetooth, without Steam Input.
 - 5.1 and 7.1 sound, and headphone output of the game's 3D sound (on Windows also through Windows Sonic or Dolby Atmos for Headphones).
 - Trophies recorded as achievements.
-- [PriSm5 OS](docs/prism5-os.md), PriSm5's app on Windows, Linux and macOS: your games as tiles, played with a controller or the keyboard. It checks each game's files, installs a game as an app of your computer, adds it to Steam with its art, sets the display before the game starts, prepares the shaders ahead, and backs up, restores and imports saves.
-- The game can also be one .zar archive, about two thirds of the folder's size and read in place. PriSm5 OS makes one from your game folder ([what you trade](docs/install.md#save-disk-space-with-a-zar-archive)).
-- A debug (fake) PS5 package (.pkg) of a game is read in place too, and PriSm5 OS converts one into a .zar. Retail packages and patch images are not supported.
+- [The PriSm5 app](docs/prism5-os.md) on Windows, Linux and macOS: your games as tiles, played with a controller or the keyboard. It checks each game's files, installs a game as an app of your computer, adds it to Steam with its art, sets the display before the game starts, prepares the shaders ahead, and backs up, restores and imports saves.
+- The game can also be one .zar archive, about two thirds of the folder's size and read in place. PriSm5 makes one from your game folder ([what you trade](docs/install.md#save-disk-space-with-a-zar-archive)).
+- A debug (fake) PS5 package (.pkg) of a game is read in place too, and PriSm5 converts one into a .zar. Retail packages and patch images are not supported.
 
 ## Performance
 
 Each platform's current figures are in [Platform status](#platform-status). On Windows (Regaliant's figures), the game runs at 60 fps or close to it in many places, and lower in the busiest ones: about 40 to 55 fps there on the main test PC (Ryzen 9 5900X, RTX 4090). The processor's single-core speed matters most.
 
-Shader preparation happens once: a game's **Prepare shaders** in PriSm5 OS compiles its shaders in the background, and on Linux and macOS it can also play the game's levels by itself, hidden and silent, to learn the rest (about an hour on a fast PC, longer on others). After a graphics driver or port update it only compiles them again, without the self-play.
+Shader preparation happens once: a game's **Prepare shaders** in PriSm5 compiles its shaders in the background, and on Linux and macOS it can also play the game's levels by itself, hidden and silent, to learn the rest (about an hour on a fast PC, longer on others). After a graphics driver or port update it only compiles them again, without the self-play.
 
 ## Known issues
 
@@ -136,10 +174,14 @@ Goals, roughly in order. They are aims, not promises or dates.
 - Mod support: a mods folder whose files the game loads in place of its own, so mods never change your game files.
 - Online play: messages, bloodstains, co-op and invasions through a community server. This is the biggest goal and the furthest off.
 
+## Contributing
+
+PriSm5 is developed by its author alone for now, and code contributions (pull requests, patches) are not accepted. Issues are how you can help: [bug reports, compatibility reports and ideas](CONTRIBUTING.md) are welcome.
+
 ## More
 
 - [Install, update and uninstall](docs/install.md)
-- [PriSm5 OS](docs/prism5-os.md): a console-style home screen for all your games
+- [The PriSm5 app](docs/prism5-os.md): a console-style home screen for all your games
 - [Controls](docs/controls.md)
 - [Settings and saves](docs/settings.md)
 - [System requirements](docs/requirements.md)
@@ -147,6 +189,7 @@ Goals, roughly in order. They are aims, not promises or dates.
 - [PS5 GPU coverage](docs/gpu-coverage.md)
 - [How it works](docs/how-it-works.md)
 - [Building from source](docs/building.md)
+- [Contributing](CONTRIBUTING.md)
 - [License](docs/license.md)
 
 PriSm5 is free software under the GNU General Public License version 3 or later, with an additional permission for DLSS and XeSS. See [License](docs/license.md).

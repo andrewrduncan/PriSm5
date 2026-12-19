@@ -192,7 +192,7 @@ pub fn command(paths: &Paths, r: &Request) -> std::process::Command {
     cmd
 }
 
-/// SIGINT and SIGTERM taken as Stop by a preparation without the window (`prism5-setup
+/// SIGINT and SIGTERM taken as Stop by a preparation without the window (`prism5-os
 /// --prepare`): the flag it returns is set, and the caller stops its job, which then pauses as
 /// the window's Stop does (without it, a SIGTERM ended this process and left the runtime
 /// preparing unattended). Windows: Ctrl+C reaches the runtime in the same console itself.

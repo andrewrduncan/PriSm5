@@ -90,3 +90,15 @@ pub fn default_import_cap() -> usize {
     }
     0
 }
+
+/// The memories besides its own that `buffer` holds (a sparse import window over several dma-buf
+/// chunks: `dmabuf::release_sparse`); freed by the caller after the buffer is destroyed.
+pub fn release_sparse(buffer: vk::Buffer) -> Vec<vk::DeviceMemory> {
+    #[cfg(target_os = "linux")]
+    return dmabuf::release_sparse(buffer);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = buffer;
+        Vec::new()
+    }
+}

@@ -1,7 +1,7 @@
 # The player packages for Windows, Linux and macOS (docs/building.md, "Packages and CI").
 #
 # - Each holds PriSm5 OS (docs/prism5-os.md), PriSm5's app, and the game: scripts/package.ps1
-#   (Windows), scripts/package-unix.sh (macOS: PriSm5 OS.app; Linux).
+#   (Windows), scripts/package-unix.sh (macOS: PriSm5.app; Linux).
 #
 # - Windows and Linux on GitHub's runners; macOS on the project's own Mac mini, a self-hosted
 #   runner labelled [self-hosted, macOS, ARM64] (docs/setup-app-runner.md registers it).
@@ -15,8 +15,8 @@
 #   version in Cargo.toml>) and the commit, branch or tag to build (default main). The tag is
 #   made on that commit only after all three packages built, then the same draft release.
 # - A push of a v* tag builds the player builds (the dist profile) with complete third-party
-#   notices and makes a DRAFT release with the three packages; a person checks it, signs the
-#   Windows zip and publishes it. Other runs build development
+#   notices and makes a DRAFT release with the three packages; a person checks it
+#   and publishes it. Other runs build development
 #   packages (release profile, notices that list licence texts still missing) as artifacts.
 # - No secrets are used: the draft release is made with the run's own GITHUB_TOKEN. A release's
 #   macOS package is signed with the Developer ID identity and notarized with the credentials
@@ -212,4 +212,4 @@ jobs:
           (cd packages && sha256sum * > SHA256SUMS.txt)
           gh release create "$TAG" packages/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
             --title "PriSm5 $TAG" \
-            --notes "Draft made by the release workflow. Before publishing: sign the Windows zip for updates (docs/UPDATES.md) and add its .sig, check the macOS and Linux packages, write the notes."
+            --notes "Draft made by the release workflow. Before publishing: check the three packages, write the notes."

@@ -40,6 +40,7 @@ mod pspad;
 #[path = "platform/unix/pspad.rs"]
 mod pspad;
 mod mem;
+mod memlock;
 mod sections;
 mod spatial;
 mod patch;
@@ -67,6 +68,8 @@ mod vgdiag;
 mod cullread;
 mod cpudraw;
 mod titlemem;
+mod gtaslots;
+mod gtawatch;
 mod textbox;
 mod overlay;
 mod panel;

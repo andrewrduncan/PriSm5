@@ -67,8 +67,10 @@ pub fn note_regions() {
             for (&at, m) in MIRRORED.lock().range_mut(..=first) {
                 if at + 64 * m.bits.len() as u64 > first {
                     m.seen = None;
+                    seen_at(at).store(0, Ordering::Release);
                 }
             }
+            super::fe2::any_changed();
         }
     }
 }
@@ -141,14 +143,20 @@ fn blocks(guest: u64, len: u64) -> Vec<(u64, u64, u64, u64)> {
 /// Updates for the parts of [guest, guest+len) outside the table's span, its first byte at
 /// device address `dev` (0: cleared); returns the pages they cover.
 fn push_outside(guest: u64, len: u64, dev: u64) -> u64 {
-    let parts = blocks(guest, len);
-    if parts.is_empty() {
+    if guest >= PT_BASE && guest.saturating_add(len) <= PT_END {
         return 0;
     }
     let mut l = LEAVES.lock();
-    let mut runs = Vec::with_capacity(parts.len());
+    let mut runs = Vec::new();
+    let pages = outside_runs(&mut l, &mut runs, guest, len, dev);
+    PENDING.lock().extend(runs);
+    pages
+}
+
+/// `push_outside`'s updates, added to `runs`.
+fn outside_runs(l: &mut Leaves, runs: &mut Vec<Run>, guest: u64, len: u64, dev: u64) -> u64 {
     let mut pages = 0;
-    for (block, first, n, at) in parts {
+    for (block, first, n, at) in blocks(guest, len) {
         let leaf = match l.of.get(&block) {
             Some(&x) => x,
             None if dev == 0 => continue,
@@ -179,7 +187,6 @@ fn push_outside(guest: u64, len: u64, dev: u64) -> u64 {
         runs.push(Run { buf: (leaf / POOL_LEAVES) as u32 + 1, first: leaf % POOL_LEAVES * LEAF + first, n, dev: d });
         pages += n;
     }
-    PENDING.lock().extend(runs);
     pages
 }
 
@@ -261,6 +268,7 @@ fn table() -> Option<&'static Table> {
             // The imports made before the table: mapped once.
             if !SYNCED.swap(true, Ordering::AcqRel) {
                 super::exec::map_imports_into_table();
+                super::dmempool::sync();
             }
         })
 }
@@ -324,14 +332,6 @@ pub fn unmap(guest: u64, len: u64) {
     STATS[1].fetch_add(n, Ordering::Relaxed);
 }
 
-/// `unmap` for the parts of the range outside the table's span (`dmempool`, which points pages
-/// at direct memory inside the span only).
-pub(super) fn unmap_outside(guest: u64, len: u64) {
-    if made() {
-        STATS[1].fetch_add(push_outside(guest, len, 0), Ordering::Relaxed);
-    }
-}
-
 /// Clears guest [guest, guest+len) and maps `maps` (guest, bytes, device
 /// address) over it as one update: a batch submitted between a clear and
 /// its maps would read nothing there. (`dmempool::repoint`.)
@@ -339,7 +339,15 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
     if !made() {
         return;
     }
+    // (The parts outside the table's span in the same update. Lock order: the leaves, then the queue.)
+    let mut l = LEAVES.lock();
+    let mut runs = Vec::new();
+    STATS[1].fetch_add(outside_runs(&mut l, &mut runs, guest, len, 0), Ordering::Relaxed);
+    for &(g, n, dev) in maps {
+        STATS[0].fetch_add(outside_runs(&mut l, &mut runs, g, n, dev), Ordering::Relaxed);
+    }
     let mut p = PENDING.lock();
+    p.extend(runs);
     if len > 0 {
         if let Some((first, n, _)) = pages(guest, len) {
             p.push(Run::table(first, n, 0));
@@ -395,6 +403,28 @@ struct Mirrored {
 /// By the chunk's first page (`point_at_mirror`). Locked after `PENDING`.
 static MIRRORED: Mutex<std::collections::BTreeMap<u64, Mirrored>> = Mutex::new(std::collections::BTreeMap::new());
 
+/// `Mirrored::seen` by chunk (`MirrorSeen::word`; 0: None), read without the lock: written under it,
+/// once the flags it stands for are queued.
+static SEEN: [AtomicU64; super::fe2::MIRROR_CHUNKS] = [const { AtomicU64::new(0) }; super::fe2::MIRROR_CHUNKS];
+
+/// The place in `SEEN` of the chunk with first page `first`.
+fn seen_at(first: u64) -> &'static AtomicU64 {
+    &SEEN[super::fe2::chunk_no(PT_BASE + (first << PT_PAGE_SHIFT))]
+}
+
+/// The last look at all chunks (`point_at_mirror`): the low half of `fe2::mirror_stamp` from before
+/// it above, the newest view it holds for below. 0: none.
+static LOOKED: AtomicU64 = AtomicU64::new(0);
+
+fn looked(stamp: u64, holds: u32) -> u64 {
+    stamp << 32 | holds as u64
+}
+
+/// Whether the look `last` answers for view `want` with the changes at `stamp`.
+fn still(last: u64, stamp: u64, want: u32) -> bool {
+    last != 0 && last >> 32 == stamp & 0xFFFF_FFFF && last as u32 >= want
+}
+
 /// The entries of pages [first, first+n) are written by someone else now: no longer ours.
 fn not_mirrored(first: u64, n: u64) {
     let end = first + n;
@@ -404,12 +434,14 @@ fn not_mirrored(first: u64, n: u64) {
             continue;
         }
         m.seen = None;
+        seen_at(at).store(0, Ordering::Release);
         for w in (first.max(at) - at) / 64..(end.min(last) - at).div_ceil(64) {
             let base = at + 64 * w;
             let (a, b) = (first.max(base) - base, end.min(base + 64) - base);
             m.bits[w as usize] &= !((u64::MAX >> (64 - (b - a))) << a);
         }
     }
+    super::fe2::any_changed();
 }
 
 /// Whether pages are flagged (`DS_PT_MIRROR=0`: guest memory itself is read).
@@ -428,18 +460,24 @@ pub fn point_at_mirror(want: u32, ep: u32) {
     if !made() || va == 0 || va != MIRROR_AT.load(Ordering::Relaxed) || !mirror_entries() || !super::fe2::on() {
         return;
     }
+    // (Read before anything looked at: a change during the look makes the next one look again.)
+    let stamp = super::fe2::mirror_stamp();
+    if super::tune::mirror_still() && still(LOOKED.load(Ordering::Acquire), stamp, want) {
+        MIRROR_STATS[7].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let t0 = std::time::Instant::now();
     let first_of = |at: u64| (at - PT_BASE) >> PT_PAGE_SHIFT;
     // (Chunks whose pages changed, with their bits: looked up without the locks, which the takes
     // would hold for long.)
-    // (In the order of the chunks, which the map has them in.)
-    let have: Vec<(u64, super::fe2::MirrorSeen)> = MIRRORED.lock().iter().filter_map(|(&k, m)| m.seen.map(|s| (k, s))).collect();
     let mut news = Vec::new();
-    let (takes, pages) = super::fe2::mirror_pages(want, ep, |a| known((a - PT_BASE) >> PT_PAGE_SHIFT), |at| have.binary_search_by_key(&first_of(at), |h| h.0).ok().map(|i| have[i].1), |at, seen, bits| news.push((first_of(at), seen, *bits)));
+    let (takes, pages, holds) = super::fe2::mirror_pages(want, ep, |a| known((a - PT_BASE) >> PT_PAGE_SHIFT), |at, changes, host| super::fe2::seen_view(SEEN[super::fe2::chunk_no(at)].load(Ordering::Acquire), changes, host), |at, seen, bits| news.push((first_of(at), seen, *bits)));
     let checked = t0.elapsed();
     if !news.is_empty() {
         flag_pages(&news);
     }
+    // (After the flags are queued: who finds this needs them in its batch.)
+    LOOKED.store(looked(stamp, holds), Ordering::Release);
     if super::exec::profiling() {
         let name = std::thread::current().name().unwrap_or("?").to_string();
         let mut m = BY_THREAD.lock();
@@ -484,6 +522,12 @@ fn flag_pages(news: &[(u64, super::fe2::MirrorSeen, [u64; super::fe2::WORDS])]) 
         }
     }
     p.extend(runs.iter().map(|&(first, n, on)| Run::table(first, n, if on { FLAG_ON } else { FLAG_OFF })));
+    // (Who finds these needs the flags queued: after them.)
+    for (first, ..) in news {
+        if let Some(s) = m.get(first).and_then(|m| m.seen) {
+            seen_at(*first).store(s.word(), Ordering::Release);
+        }
+    }
     drop(m);
     drop(p);
     MIRROR_STATS[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
@@ -494,8 +538,9 @@ fn flag_pages(news: &[(u64, super::fe2::MirrorSeen, [u64; super::fe2::WORDS])]) 
 static BY_THREAD: Mutex<std::collections::BTreeMap<String, (u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 
 /// `point_at_mirror`: calls, runs and pages changed, microseconds; takes of its
-/// checks (`fe2::mirror_pages`), pages taken, microseconds.
-static MIRROR_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// checks (`fe2::mirror_pages`), pages taken, microseconds; calls with nothing changed since the
+/// last look (not among the first).
+static MIRROR_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// `DS_PT_RIDE=0`: every update is a submission of its own.
 fn ride() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -569,27 +614,51 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal
         }
         !done
     });
-    let total: u64 = runs.iter().map(|r| r.n).sum();
-    let bytes = (total * 8).max(8);
-    let (staging, mem, ptr) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_SRC)?;
+    // The table's own runs are applied to `entries` in order and copied once each as the union of
+    // the pages they touched (merged spans): the last run of a page wins either way. Copied run by
+    // run, GTA 6's title (2026-12-18) queued one update of 162 million entries, 1239 MiB of
+    // staging (7 times the whole table: regions noted known, mirror flags and remaps of the same
+    // pages again and again), which filled the GTT and lost the device.
     let mut entries = ENTRIES.lock();
     if entries.is_empty() {
         *entries = vec![0; PAGES as usize];
     }
-    let mut regions = Vec::with_capacity(runs.len());
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    let mut others: Vec<Run> = Vec::new();
+    for r in &runs {
+        if r.buf == 0 && r.first < PAGES {
+            apply(&mut entries[r.first as usize..(r.first + r.n) as usize], r.first, r.dev);
+            spans.push((r.first, r.first + r.n));
+        } else {
+            others.push(*r);
+        }
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for (a, b) in spans {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    let total: u64 = merged.iter().map(|&(a, b)| b - a).sum::<u64>() + others.iter().map(|r| r.n).sum::<u64>();
+    let bytes = (total * 8).max(8);
+    let (staging, mem, ptr) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_SRC)?;
+    // (The merged spans cannot overlap: one copy command, no barriers between.)
+    let mut whole = Vec::with_capacity(merged.len());
+    let mut regions = Vec::with_capacity(others.len());
     let mut at = 0u64;
     unsafe {
         let words = ptr as *mut u64;
-        for &Run { buf, first, n, dev } in &runs {
-            if buf == 0 && first < PAGES {
-                let now = &mut entries[first as usize..(first + n) as usize];
-                apply(now, first, dev);
-                std::ptr::copy_nonoverlapping(now.as_ptr(), words.add(at as usize), n as usize);
-            } else {
-                // (The directory, or a leaf: no flags, so no copy of them is kept.)
-                for k in 0..n {
-                    words.add((at + k) as usize).write(if dev == 0 { 0 } else { (dev + k * PAGE) & !PT_FLAGS });
-                }
+        for &(a, b) in &merged {
+            std::ptr::copy_nonoverlapping(entries[a as usize..b as usize].as_ptr(), words.add(at as usize), (b - a) as usize);
+            whole.push(hal::BufferCopy { src_offset: at * 8, dst_offset: a * 8, size: (b - a) * 8 });
+            at += b - a;
+        }
+        for &Run { buf, first, n, dev } in &others {
+            // (The directory, or a leaf: no flags, so no copy of them is kept.)
+            for k in 0..n {
+                words.add((at + k) as usize).write(if dev == 0 { 0 } else { (dev + k * PAGE) & !PT_FLAGS });
             }
             regions.push((buf, hal::BufferCopy { src_offset: at * 8, dst_offset: first * 8, size: n * 8 }));
             at += n;
@@ -606,6 +675,10 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal
         let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         let pools: Vec<hal::Buffer> = LEAVES.lock().pools.iter().map(|p| p.0).collect();
+        if !whole.is_empty() {
+            hal::Cmd::raw(cmd).copy_buffer(staging, t.buf, &whole);
+        }
+        // (The others lie past the table's entries, or in other buffers.)
         let mut done: Vec<(u32, u64, u64)> = Vec::new();
         for (buf, r) in &regions {
             let (a, b) = (r.dst_offset, r.dst_offset + r.size);
@@ -702,7 +775,7 @@ pub fn status() -> String {
         String::new()
     };
     format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}); programs read {} regions of 256 KiB; entries into the mirror: {} updates, {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}); programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),
@@ -718,6 +791,7 @@ pub fn status() -> String {
         super::exec::TRIM_EVICTED[2].load(Ordering::Relaxed),
         KNOWN.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum::<u32>(),
         MIRROR_STATS[0].load(Ordering::Relaxed),
+        MIRROR_STATS[7].load(Ordering::Relaxed),
         MIRROR_STATS[1].load(Ordering::Relaxed),
         MIRROR_STATS[2].load(Ordering::Relaxed),
         MIRROR_STATS[3].load(Ordering::Relaxed) / 1000,
@@ -738,6 +812,21 @@ pub fn status() -> String {
 }
 
 #[cfg(test)]
+#[test]
+fn a_look_answers_until_something_changes() {
+    let last = looked(0x1_0000_0007, 40);
+    assert!(still(last, 0x1_0000_0007, 40) && still(last, 0x1_0000_0007, 12));
+    // A view past the one it checked for; a change since; no look yet.
+    assert!(!still(last, 0x1_0000_0007, 41));
+    assert!(!still(last, 0x1_0000_0008, 12));
+    assert!(!still(0, 0, 0));
+    // Every thing the look depends on moves the stamp.
+    let before = super::fe2::mirror_stamp();
+    super::fe2::any_changed();
+    assert_ne!(before, super::fe2::mirror_stamp());
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -755,5 +844,7 @@ mod tests {
         // Part of a page is that page; nothing for block 0 or past the directory.
         assert_eq!(blocks(PT_END + 12, 8).iter().map(|x| (x.2, x.3)).collect::<Vec<_>>(), [(1, PT_END)]);
         assert!(blocks(0, block).is_empty() && blocks(PT_SPACE, PAGE).is_empty());
+        // (Where GTA VI maps its streamed memory.)
+        assert_eq!(blocks(0x405_D767_E000, PAGE), vec![(0x405_D767_E000 >> PT_DIR_SHIFT, 0x7E, 1, 0x405_D767_E000)]);
     }
 }

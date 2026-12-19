@@ -3,7 +3,7 @@
 //! per-game folders (PriSm5's portable layout, `DSPORT_HOME`), and its output kept in
 //! `<cache>/os-logs/<game>.log`.
 
-use crate::config::Config;
+use crate::config::{saves_in_games, Config};
 use crate::library::Entry;
 use dsconfig::paths::Paths;
 use std::path::PathBuf;
@@ -29,6 +29,11 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool, safe_mod
         cmd.arg("--safe-mode");
     }
     if let Some(dir) = e.path.parent() {
+        // (Whatever way the folders came: an older settings file, `--games`. Each game's own
+        // folder, or else the saves folder all games share.)
+        if cfg.saves.clone().or_else(|| paths.chosen_saves()).is_some_and(|s| saves_in_games(&s, dir)) {
+            return Err("The saves folder is inside the games folder, which games cannot write to. Choose another saves folder in Settings.".into());
+        }
         cmd.env("DS_READONLY_ROOTS", dir).current_dir(program.parent().unwrap_or(dir));
     }
     // Start games fullscreen chooses only the mode the game opens in; the game's Window Mode

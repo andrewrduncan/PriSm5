@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds the player package for macOS or Linux (the Windows package: scripts/package.ps1):
 #
-#   macOS: dist/PriSm5-<version>-macos.dmg holding PriSm5 OS.app:
-#            Contents/MacOS/prism5-os      PriSm5 OS, PriSm5's app (Apple silicon, native;
+#   macOS: dist/PriSm5-<version>-macos.dmg holding PriSm5.app:
+#            Contents/MacOS/prism5-os      the app (Apple silicon, native;
 #                                             docs/prism5-os.md)
 #            Contents/MacOS/prism5         the game (x86_64 with the Metal backend, runs
 #                                             under Rosetta 2)
@@ -13,7 +13,7 @@
 #
 # Only these files go in (an allowlist): nothing of the game, no keys, saves, caches or logs.
 # Nothing is compiled on the player's machine; the game's files are read at run time from the
-# games folder the player chooses in PriSm5 OS.
+# games folder the player chooses in PriSm5.
 #
 #   scripts/package-unix.sh macos|linux [--profile <cargo profile>] [--no-build] [--lenient-notices]
 #
@@ -68,7 +68,7 @@ cmap="-ffile-prefix-map=$root=ds -ffile-prefix-map=$cargo_home=cargo -ffile-pref
 export CFLAGS="${CFLAGS:-} $cmap" CXXFLAGS="${CXXFLAGS:-} $cmap"
 if [ "$build" = 1 ]; then
   ui_flags="$remap"
-  # (Linux: PriSm5 OS reads controllers through the package's libSDL3, as the game does.)
+  # (Linux: PriSm5 reads controllers through the package's libSDL3, as the game does.)
   [ "$os" = linux ] && ui_flags="$ui_flags -C link-arg=-Wl,-rpath,\$ORIGIN/lib"
   RUSTFLAGS="$ui_flags" cargo build --locked --profile "$profile" --target "$ui_target" --target-dir "$target_dir" -p os
   game_flags="$remap"
@@ -116,9 +116,9 @@ readme() {
   local system="Linux x86-64"
   [ "$os" = macos ] && system="macOS on Apple silicon"
   cat <<EOF
-PriSm5 $ver - runs PS5 games natively, for $system
+PriSm5 $ver for $system. It aims to run PS5 games natively on PC and Mac.
 
-Start PriSm5 OS (prism5-os; PriSm5 OS.app on a Mac) and choose the folder with your own copies of
+Start PriSm5 (prism5-os; PriSm5.app on a Mac) and choose the folder with your own copies of
 PS5 games, with their executables and libraries decrypted: game folders, .zar archives or debug
 (fake) .pkg packages. It shows them as tiles, played with a controller or the keyboard. A game's
 options (Triangle, or Tab) install it as an app of this computer, add it to Steam, prepare its
@@ -202,7 +202,7 @@ EOF
       xcrun stapler staple "$app"
     fi
   }
-  bundle "PriSm5 OS" prism5-os "$os_bin" io.github.andrewrduncan.prism5.os
+  bundle "PriSm5" prism5-os "$os_bin" io.github.andrewrduncan.prism5.os
   ln -s /Applications "$stage/Applications"
   out="$dist/PriSm5-$ver-macos.dmg"
   rm -f "$out"

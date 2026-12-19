@@ -2500,6 +2500,16 @@ mod gate_tests {
     }
 
     #[test]
+    fn depth16_convert_assembles() {
+        crate::translate::tests::spirv_val(&super::depth16_convert()).unwrap();
+        // The widened value is the float nearest the unorm one, for every texel.
+        let step = f32::from_bits(0x3780_0080);
+        for v in 0..=0xFFFFu32 {
+            assert_eq!((v as f32 * step * 65535.0 + 0.5) as u32, v);
+        }
+    }
+
+    #[test]
     fn rows_to_image_assembles() {
         crate::translate::tests::spirv_val(&super::rows_to_image()).unwrap();
     }
@@ -2648,6 +2658,130 @@ fn build_draw_args() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", []);
     b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
+    Ok(b.module().assemble())
+}
+
+/// Dwords of `depth16_convert`'s push constants.
+pub const DEPTH16_PC_WORDS: u32 = 6;
+pub const DEPTH16_LOCAL_SIZE: u32 = 64;
+
+/// Converts a 16-bit unorm depth plane to the 32-bit float one that stands in for it, or back
+/// (hosts without a 16-bit depth format with stencil). Push constants: the unorm texels' device
+/// address (low, high), the floats' (low, high), texel pairs, 1 to convert back. Texels lie
+/// tightly packed in both; an invocation converts two.
+/// A value is made as the texel times the float nearest 1/65535, as the titles' shaders make the
+/// depth they compare for equality.
+pub fn depth16_convert() -> Vec<u32> {
+    build_depth16().expect("16-bit depth kernel")
+}
+
+fn build_depth16() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let u64t = b.type_int(64, 0);
+    let f32t = b.type_float(32, None);
+    let v3 = b.type_vector(u32t, 3);
+    let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+    let pc = b.type_struct([u32t; DEPTH16_PC_WORDS as usize]);
+    b.decorate(pc, Decoration::Block, []);
+    for k in 0..DEPTH16_PC_WORDS {
+        b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let c: Vec<Word> = (0..DEPTH16_PC_WORDS).map(|v| b.constant_bit32(u32t, v)).collect();
+    let sixteen = b.constant_bit32(u32t, 16);
+    let low = b.constant_bit32(u32t, 0xFFFF);
+    let k32 = b.constant_bit64(u64t, 32);
+    let two = b.constant_bit64(u64t, 2);
+    let three = b.constant_bit64(u64t, 3);
+    let four = b.constant_bit64(u64t, 4);
+    let step = b.constant_bit32(f32t, 0x3780_0080);
+    let max = b.constant_bit32(f32t, 65535.0f32.to_bits());
+    let half = b.constant_bit32(f32t, 0.5f32.to_bits());
+    let zero = b.constant_bit32(f32t, 0);
+    let one = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let mut w = [0; DEPTH16_PC_WORDS as usize];
+    for (k, d) in w.iter_mut().enumerate() {
+        let p = b.access_chain(p_pcu, None, pcv, [c[k]])?;
+        *d = b.load(u32t, None, p, None, [])?;
+    }
+    let id = b.load(v3, None, gid, None, [])?;
+    let i = b.composite_extract(u32t, None, id, [0])?;
+    let (work, back, widen, done) = (b.id(), b.id(), b.id(), b.id());
+    let end = b.id();
+    let inside = b.u_less_than(bool_, None, i, w[4])?;
+    b.selection_merge(end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, work, end, [])?;
+    b.begin_block(Some(work))?;
+    let join = |b: &mut Builder, lo: Word, hi: Word| -> Result<Word, rspirv::dr::Error> {
+        let (lo, hi) = (b.u_convert(u64t, None, lo)?, b.u_convert(u64t, None, hi)?);
+        let hi = b.shift_left_logical(u64t, None, hi, k32)?;
+        b.bitwise_or(u64t, None, lo, hi)
+    };
+    let i64 = b.u_convert(u64t, None, i)?;
+    let words = join(&mut b, w[0], w[1])?;
+    let o = b.shift_left_logical(u64t, None, i64, two)?;
+    let a = b.i_add(u64t, None, words, o)?;
+    let word = b.convert_u_to_ptr(p_dev, None, a)?;
+    let floats = join(&mut b, w[2], w[3])?;
+    let o = b.shift_left_logical(u64t, None, i64, three)?;
+    let a = b.i_add(u64t, None, floats, o)?;
+    let f0 = b.convert_u_to_ptr(p_dev, None, a)?;
+    let a = b.i_add(u64t, None, a, four)?;
+    let f1 = b.convert_u_to_ptr(p_dev, None, a)?;
+    let is_back = b.i_not_equal(bool_, None, w[5], c[0])?;
+    b.selection_merge(done, SelectionControl::NONE)?;
+    b.branch_conditional(is_back, back, widen, [])?;
+    b.begin_block(Some(widen))?;
+    let v = b.load(u32t, None, word, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    let lo = b.bitwise_and(u32t, None, v, low)?;
+    let hi = b.shift_right_logical(u32t, None, v, sixteen)?;
+    for (x, at) in [(lo, f0), (hi, f1)] {
+        let x = b.convert_u_to_f(f32t, None, x)?;
+        let x = b.f_mul(f32t, None, x, step)?;
+        let x = b.bitcast(u32t, None, x)?;
+        b.store(at, x, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    }
+    b.branch(done)?;
+    b.begin_block(Some(back))?;
+    let mut t = [0; 2];
+    for (d, at) in t.iter_mut().zip([f0, f1]) {
+        let x = b.load(u32t, None, at, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+        let x = b.bitcast(f32t, None, x)?;
+        let x = b.ext_inst(f32t, None, glsl, spirv::GlslStd450Op::NClamp as u32, [Operand::IdRef(x), Operand::IdRef(zero), Operand::IdRef(one)])?;
+        let x = b.f_mul(f32t, None, x, max)?;
+        let x = b.f_add(f32t, None, x, half)?;
+        *d = b.convert_f_to_u(u32t, None, x)?;
+    }
+    let hi = b.shift_left_logical(u32t, None, t[1], sixteen)?;
+    let v = b.bitwise_or(u32t, None, t[0], hi)?;
+    b.store(word, v, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    b.branch(done)?;
+    b.begin_block(Some(done))?;
+    b.branch(end)?;
+    b.begin_block(Some(end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [DEPTH16_LOCAL_SIZE, 1, 1]);
     Ok(b.module().assemble())
 }
 

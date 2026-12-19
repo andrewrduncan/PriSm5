@@ -1,0 +1,223 @@
+//! Texture tables whose entries only the GPU knows (`Spec::learn`).
+//!
+//! GTA VI keeps every texture in one table of many thousand T#s. Most programs take their indices
+//! from records the CPU can read (`Plan::table_picks`); the decals and dirt of its people, and
+//! much of what its rays hit, come from lists found per pixel. Of such a table the entries that
+//! the program was seen to use are bound: a lane that finds its own missing reads none and notes
+//! the offset (`BindingKind::Missed`), and the program's next preparation after the batch
+//! completed binds it.
+
+use rdna::translate::{missed_slot, IMAGE_TABLE_LEN, MISSED_DWORDS, MISSED_SLOTS};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Entries learned per table (the last one bound stays empty: the misses').
+const KEPT: usize = IMAGE_TABLE_LEN as usize - 1;
+/// A full table gives up its oldest entries, at most `TURN` of them in `AGE`, and only those
+/// bound for that long; a note that could not be used is taken away after `AGE`, to come again.
+const AGE: Duration = Duration::from_secs(2);
+const TURN: u32 = 8;
+/// A table of at most this many entries starts with its first ones bound: its indices are often
+/// small, and a pass that runs once has no second chance. Of a larger one (every texture of GTA
+/// VI) the first mean nothing, and binding them costs each draw.
+const SEEDED: u64 = 1024;
+
+struct Table {
+    /// Where the entry at offset 0 lies, and the bytes from there to the table's end.
+    base: u64,
+    room: u64,
+    /// Offsets in rising order, with when each was learned; none: bound from the start
+    /// (`SEEDED`), which gives way to any learned one, the highest first.
+    at: Vec<(u32, Option<Instant>)>,
+    /// Entries given up since `turn`.
+    given: u32,
+    turn: Instant,
+}
+
+impl Table {
+    /// Adds the entry at `off`; false when there is no room for it now.
+    fn add(&mut self, off: u32, now: Instant) -> bool {
+        if self.at.binary_search_by_key(&off, |e| e.0).is_ok() {
+            return true;
+        }
+        if self.at.len() >= KEPT {
+            if now.duration_since(self.turn) >= AGE {
+                (self.turn, self.given) = (now, 0);
+            }
+            let Some((k, e)) = self.at.iter().enumerate().min_by_key(|(_, e)| (e.1, std::cmp::Reverse(e.0))) else { return false };
+            if let Some(learned) = e.1 {
+                if self.given >= TURN || now.duration_since(learned) < AGE {
+                    return false;
+                }
+                self.given += 1;
+            }
+            self.at.remove(k);
+        }
+        let k = self.at.partition_point(|e| e.0 < off);
+        self.at.insert(k, (off, Some(now)));
+        true
+    }
+}
+
+#[derive(Default)]
+struct Tables {
+    /// A table's number (its place in `all`, from 1) by plan and resource.
+    by: super::fx::Map<(u64, u32), u32>,
+    all: Vec<Table>,
+    /// Slots holding a note that could not be used.
+    idle: Vec<u32>,
+    idle_since: Option<Instant>,
+}
+
+static TABLES: parking_lot::Mutex<Option<Tables>> = parking_lot::Mutex::new(None);
+static NOTES: AtomicPtr<u32> = AtomicPtr::new(std::ptr::null_mut());
+/// Entries learned; notes that could not be used (no T# there, or no room).
+static STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The binding's memory, zeroed (MISSED_DWORDS).
+pub fn set_notes(p: *mut u32) {
+    NOTES.store(p, Ordering::Release);
+}
+
+/// The number of table `id` (plan, resource), whose offsets count from `base` and which has
+/// `room` bytes from there, and the offsets of the entries to bind. `of`: how many
+/// entries the table has, and the offset of the k-th (none: before offset 0).
+pub fn list(id: (u64, u32), base: u64, room: u64, of: (u64, impl Fn(u64) -> Option<u32>)) -> (u32, Vec<u32>) {
+    let mut g = TABLES.lock();
+    let t = g.get_or_insert_with(Tables::default);
+    let n = match t.by.get(&id) {
+        Some(&n) => n,
+        None => {
+            t.all.push(Table { base, room, at: seeds(room, of.0, of.1), given: 0, turn: Instant::now() });
+            let n = t.all.len() as u32;
+            t.by.insert(id, n);
+            n
+        }
+    };
+    let e = &mut t.all[n as usize - 1];
+    (e.base, e.room) = (base, room);
+    (n, e.at.iter().map(|x| x.0).collect())
+}
+
+/// The entries a table of `entries` starts with, the k-th at offset `at(k)`.
+fn seeds(room: u64, entries: u64, at: impl Fn(u64) -> Option<u32>) -> Vec<(u32, Option<Instant>)> {
+    if entries > SEEDED {
+        return Vec::new();
+    }
+    (0..entries).filter_map(at).filter(|&o| o as u64 + 32 <= room).take(KEPT).map(|o| (o, None)).collect()
+}
+
+/// Takes the notes the GPU left (after each completed batch).
+pub fn collect() {
+    let p = NOTES.load(Ordering::Acquire);
+    if p.is_null() {
+        return;
+    }
+    let word = |k: u32| unsafe { &*(p.add(k as usize) as *const AtomicU32) };
+    let new = word(0).load(Ordering::Acquire) != 0 && word(0).swap(0, Ordering::AcqRel) != 0;
+    let mut g = TABLES.lock();
+    let Some(t) = g.as_mut() else { return };
+    let now = Instant::now();
+    if t.idle_since.is_some_and(|s| now.duration_since(s) >= AGE) {
+        t.idle_since = None;
+        for s in t.idle.drain(..) {
+            word(2 + 2 * s).store(0, Ordering::Release);
+        }
+    }
+    if !new {
+        return;
+    }
+    for s in 0..MISSED_SLOTS {
+        let (n, off) = (word(2 + 2 * s).load(Ordering::Acquire), word(3 + 2 * s).load(Ordering::Acquire));
+        if n == 0 || t.idle.contains(&s) {
+            continue;
+        }
+        // (Halves of two notes: the next lane that misses its entry writes it again.)
+        let whole = n as usize <= t.all.len() && missed_slot(n, off) == s;
+        let learned = whole && {
+            let e = &mut t.all[n as usize - 1];
+            off as u64 + 32 <= e.room && names_texture(e.base + off as u64) && e.add(off, now)
+        };
+        if learned || !whole {
+            word(2 + 2 * s).store(0, Ordering::Release);
+        } else {
+            t.idle.push(s);
+            t.idle_since.get_or_insert(now);
+        }
+        if learned && STATS[0].fetch_add(1, Ordering::Relaxed) == 0 {
+            crate::info!("gpu: the first texture learned for a table with more than {IMAGE_TABLE_LEN} (tune learn_tables)");
+        }
+        if whole && !learned {
+            STATS[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether a usable T# lies at `a`.
+fn names_texture(a: u64) -> bool {
+    if !super::cp::guest_readable(a, 32) {
+        return false;
+    }
+    let d: [u32; 8] = std::array::from_fn(|k| unsafe { std::ptr::read_volatile((a + 4 * k as u64) as *const u32) });
+    let t = super::desc::Tsharp::decode(&d);
+    t.base != 0 && super::images::vk_format(t.format).is_some()
+}
+
+/// Status line ("" before any table).
+pub fn line() -> String {
+    let g = TABLES.lock();
+    let Some(t) = g.as_ref() else { return String::new() };
+    let full = t.all.iter().filter(|e| e.at.len() >= KEPT).count();
+    let held: usize = t.all.iter().map(|e| e.at.len()).sum();
+    let v = [0, 1].map(|k| STATS[k].load(Ordering::Relaxed));
+    format!("    texture tables read at offsets only the GPU knows: {} tables, {held} entries bound, {full} tables full; {} entries learned, {} notes without use\n", t.all.len(), v[0], v[1])
+}
+
+/// Bytes of the binding.
+pub const BYTES: u64 = MISSED_DWORDS as u64 * 4;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Offsets stay in rising order, once each; a full table changes only entries bound for a
+    /// while, the oldest first and a few at a time.
+    #[test]
+    fn a_full_table_turns_over_slowly() {
+        let t0 = Instant::now();
+        let mut t = Table { base: 0, room: 1 << 20, at: Vec::new(), given: 0, turn: t0 };
+        for k in (0..KEPT as u32).rev() {
+            assert!(t.add(k * 32, t0 + Duration::from_millis((KEPT as u32 - k) as u64)));
+        }
+        assert!(t.add(64, t0) && t.at.len() == KEPT && t.at.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(!t.add(9000 * 32, t0 + Duration::from_secs(1)));
+        let later = t0 + Duration::from_secs(5);
+        let took = (0..20).filter(|k| t.add((9000 + k) * 32, later)).count();
+        assert_eq!((took, t.at.len()), (TURN as usize, KEPT));
+        // (The first ones learned were the highest.)
+        assert!(t.at.iter().all(|e| e.0 < (KEPT as u32 - TURN) * 32 || e.0 >= 9000 * 32));
+    }
+
+    /// A table of moderate size starts with its first entries; they give way to learned ones at
+    /// once, the last first, and not to one another.
+    #[test]
+    fn first_entries_are_bound_from_the_start() {
+        let at = |k: u64| (k > 0).then(|| (k as u32 - 1) * 32);
+        assert!(seeds(1 << 20, SEEDED + 1, at).is_empty());
+        assert_eq!(seeds(100, 200, at).iter().map(|e| e.0).collect::<Vec<_>>(), [0, 32, 64]);
+        let t0 = Instant::now();
+        let mut t = Table { base: 0, room: 200 * 32, at: seeds(200 * 32, 200, at), given: 0, turn: t0 };
+        assert!(t.at.len() == KEPT && t.add(32, t0) && t.at[1].1.is_none());
+        // (More than `TURN` of them, with no wait.)
+        assert!((100..120).all(|k| t.add(k * 32, t0)));
+        assert_eq!(t.at.len(), KEPT);
+        assert!((0..KEPT as u32 - 20).all(|k| t.at[k as usize].0 == k * 32));
+        assert!((100..120).all(|k| t.at.iter().any(|e| e.0 == k * 32)));
+    }
+
+    /// Every slot lies in the binding.
+    #[test]
+    fn slots_are_in_range() {
+        assert!((0..50_000u32).all(|k| missed_slot(k % 700 + 1, k * 32) < MISSED_SLOTS));
+    }
+}

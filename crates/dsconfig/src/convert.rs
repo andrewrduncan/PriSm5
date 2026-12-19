@@ -1,7 +1,7 @@
-//! Convert to .zar: a game's folder or PS5 package (`.pkg`) made into a `.zar` archive, for the
-//! setup app, PriSm5 OS and `prism5-setup --convert`. A package's blocks are Kraken-compressed and
+//! Convert to .zar: a game's folder or PS5 package (`.pkg`) made into a `.zar` archive, for
+//! PriSm5 OS (also `prism5-os --convert`). A package's blocks are Kraken-compressed and
 //! only debug packages can be read at all; a `.zar` of the same files is read faster, by every
-//! part of PriSm5, and is what the setup app installs.
+//! part of PriSm5, and is what Install as an app makes.
 //!
 //! The archive is written with the `.zar` writer and its compression (`zar::write_source`,
 //! `zar::LEVEL`) under a temporary name beside the target (`<name>.zar.partial`), then every

@@ -216,6 +216,8 @@ pub fn report() {
         let names: Vec<String> = s.frames[..s.n as usize].iter().map(|&f| crate::exception::host_symbol(f as u64)).filter(|n| !(n.contains("alloc::") || n.contains("GuardedAlloc") || n.contains("heap::") || n.contains("mi_") || n.contains("__rust"))).take(7).collect();
         out.push_str(&format!("\n    {:.1} MiB in {} blocks ({} allocated): {}", s.live as f64 / (1u64 << 20) as f64, s.count, s.allocs, names.join(" < ")));
     }
+    // (Linux's heap is the C library's: no mimalloc there.)
+    #[cfg(windows)]
     out.push_str(&mi_lines());
     crate::info!("{out}");
 }

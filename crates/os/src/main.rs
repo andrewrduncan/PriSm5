@@ -32,7 +32,7 @@ mod windows_ui;
 
 use std::path::PathBuf;
 
-pub const TITLE: &str = "PriSm5 OS";
+pub const TITLE: &str = "PriSm5";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> std::process::ExitCode {
@@ -44,7 +44,23 @@ fn usage() -> std::process::ExitCode {
     std::process::ExitCode::from(2)
 }
 
+/// Windows: a program with a window has no console of its own; started in one (a terminal), what
+/// it prints goes there.
+fn use_console() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
+        // (Output already sent into a file or a pipe stays there.)
+        if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> std::process::ExitCode {
+    if std::env::args_os().len() > 1 {
+        use_console();
+    }
     let mut args = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned());
     let (mut windowed, mut games, mut shot) = (false, None::<PathBuf>, None::<app::Shot>);
     let mut size = None::<[f32; 2]>;
@@ -60,7 +76,8 @@ fn main() -> std::process::ExitCode {
             "--play" => return cli::play(&mut args),
             "--windowed" => windowed = true,
             "--games" => match args.next() {
-                Some(g) => games = Some(g.into()),
+                // (Games run in another folder: a relative path is made whole.)
+                Some(g) => games = Some(std::path::absolute(&g).unwrap_or_else(|_| g.into())),
                 None => return usage(),
             },
             "--list" => {
@@ -96,6 +113,12 @@ fn main() -> std::process::ExitCode {
         }
     }
     let mut vp = eframe::egui::ViewportBuilder::default().with_title(TITLE).with_app_id("prism5-os").with_min_inner_size([640.0, 360.0]);
+    // (The window's own icon; macOS takes the app bundle's.)
+    if cfg!(not(target_os = "macos"))
+        && let Ok(i) = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/prism5-icon.png"))
+    {
+        vp = vp.with_icon(i);
+    }
     vp = match (windowed || shot.is_some(), size) {
         (_, Some(s)) => vp.with_inner_size(s),
         (true, None) => vp.with_inner_size([1280.0, 720.0]),
@@ -108,12 +131,12 @@ fn main() -> std::process::ExitCode {
     } else {
         match single::claim(&port_file) {
             Ok(single::Claim::Running) => {
-                println!("PriSm5 OS is already running: it was brought to the front.");
+                println!("PriSm5 is already running: it was brought to the front.");
                 return std::process::ExitCode::SUCCESS;
             }
             Ok(single::Claim::First(l)) => Some(l),
             Err(e) => {
-                eprintln!("PriSm5 OS: {e}; a second start will not find this one.");
+                eprintln!("PriSm5: {e}; a second start will not find this one.");
                 None
             }
         }
@@ -127,7 +150,7 @@ fn main() -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("PriSm5 OS could not open its window: {e}");
+            eprintln!("PriSm5 could not open its window: {e}");
             std::process::ExitCode::FAILURE
         }
     }

@@ -7,7 +7,7 @@
 //! BatchStart (the title may fill input buffers after building the batch).
 //!
 //! Codecs: ATRAC9 via LibAtrac9 (MIT, third_party/libatrac9), MP3 via minimp3
-//! (CC0, third_party/minimp3). Other codecs fail their jobs with an explicit
+//! (CC0, third_party/minimp3), Opus via libopus (BSD-3-Clause, third_party/libopus). Other codecs fail their jobs with an explicit
 //! "not supported" result (logged).
 //!
 //! Sideband output layout used by the title (eboot+0x1de2412):
@@ -31,7 +31,16 @@ unsafe extern "C" {
     fn ds_mp3_new() -> *mut c_void;
     fn ds_mp3_free(d: *mut c_void);
     fn ds_mp3_decode(d: *mut c_void, data: *const u8, len: i32, pcm: *mut f32, info: *mut Mp3Info) -> i32;
+    fn ds_opus_new(hz: i32, channels: i32) -> *mut c_void;
+    fn ds_opus_free(d: *mut c_void);
+    fn ds_opus_reset(d: *mut c_void);
+    fn ds_opus_samples(packet: *const u8, len: i32, hz: i32) -> i32;
+    fn ds_opus_decode(d: *mut c_void, packet: *const u8, len: i32, pcm: *mut f32, max_samples: i32) -> i32;
 }
+
+/// Held over every libopus call: its scratch memory is one global block (third_party/libopus/
+/// ds_opus.c), so only one thread may be inside it.
+static OPUS: Mutex<()> = Mutex::new(());
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -71,17 +80,22 @@ const INPUT_SLACK: usize = 16 << 10;
 const RESULT_INVALID_PARAMETER: i32 = 0x0000_0002;
 const RESULT_NOT_INITIALIZED: i32 = 0x0000_0008;
 const RESULT_PARTIAL_INPUT: i32 = 0x0000_0020;
+const RESULT_NOT_ENOUGH_ROOM: i32 = 0x0000_0010;
 const RESULT_CODEC_ERROR: i32 = 0x4000_0000;
 const RESULT_INVALID_DATA: i32 = 0x0000_0004;
 
 const CODEC_MP3: u32 = 0;
 const CODEC_AT9: u32 = 1;
-/// MPEG-4 AAC and Opus (codec 24; id per public sources, see docs/PROVENANCE.md):
-/// the title's audio engine requires both modules to register
-/// (eboot+0x1de17e0 fails its init otherwise), but these decoders are not
-/// implemented yet: their jobs fail with a codec error, logged once each.
+/// MPEG-4 AAC (id per public sources, see docs/PROVENANCE.md): the title's audio engine requires
+/// the module to register (eboot+0x1de17e0 fails its init otherwise), but the decoder is not
+/// implemented yet: its jobs fail with a codec error, logged once.
 const CODEC_AAC: u32 = 2;
+/// Opus (id per public sources). Input: packets one after another, each behind its length (u16,
+/// little-endian); parameters: {u32 channels, u32 sample rate, u32 mapping family} (interface
+/// facts per public sources).
 const CODEC_OPUS: u32 = 24;
+/// Most samples per channel an Opus packet holds (120 ms at 48 kHz).
+const OPUS_MAX_SAMPLES: usize = 5760;
 /// Vorbis, the codec of Wwise's hardware Vorbis sources (Marvel's Wolverine: the engine's Vorbis
 /// accelerator names it and gives it packets from .wem files). Wwise registers ATRAC9, Opus and
 /// this one together and gives up its whole start when one is refused, which leaves the title
@@ -136,6 +150,7 @@ enum Decoder {
     /// each stream's superframe `stream_sf` bytes; `info` describes the whole.
     At9Multi { handles: Vec<*mut c_void>, info: At9Info, stream_sf: usize },
     Mp3 { handle: *mut c_void },
+    Opus { handle: *mut c_void, channels: usize, hz: u32 },
     None,
 }
 
@@ -150,6 +165,8 @@ struct Instance {
     /// Output encoding: 0 s16, 1 s32, 2 f32.
     encoding: u32,
     max_channels: u32,
+    /// Channels and sample rate of the last frame decoded (the format sideband).
+    format: (u32, u32),
     decoder: Decoder,
     total_decoded: u64,
     gapless_total: u32,
@@ -169,10 +186,34 @@ impl Drop for Decoder {
                 Decoder::At9 { handle, .. } => Atrac9ReleaseHandle(*handle),
                 Decoder::At9Multi { handles, .. } => handles.iter().for_each(|&h| Atrac9ReleaseHandle(h)),
                 Decoder::Mp3 { handle } => ds_mp3_free(*handle),
+                Decoder::Opus { handle, .. } => ds_opus_free(*handle),
                 Decoder::None => {}
             }
         }
     }
+}
+
+/// The decoder an instance has before any initialize job. MP3 has no parameters (each frame's
+/// header says all), so it decodes from the start: GTA VI never initializes its MP3 instances, and
+/// every one of their jobs was refused as not initialized. Opus: 48 kHz, the instance's channels.
+fn initial_decoder(codec: u32, max_channels: u32) -> Decoder {
+    match codec {
+        CODEC_MP3 => Decoder::Mp3 { handle: unsafe { ds_mp3_new() } },
+        CODEC_OPUS => new_opus(max_channels.clamp(1, 2), 48000).unwrap_or(Decoder::None),
+        _ => Decoder::None,
+    }
+}
+
+/// An Opus decoder of one stream (1 or 2 channels); None where libopus refuses the format.
+fn new_opus(channels: u32, hz: u32) -> Option<Decoder> {
+    if !matches!(channels, 1 | 2) {
+        return None;
+    }
+    let handle = {
+        let _g = OPUS.lock();
+        unsafe { ds_opus_new(hz as i32, channels as i32) }
+    };
+    (!handle.is_null()).then_some(Decoder::Opus { handle, channels: channels as usize, hz })
 }
 
 static INSTANCES: Mutex<Option<HashMap<u32, Instance>>> = Mutex::new(None);
@@ -497,6 +538,19 @@ fn note_at9_error(r: i32, input: &[u8], at: usize, info: &At9Info) {
     );
 }
 
+/// Logs the first Opus inputs that do not decode, with their start.
+fn note_opus(channels: u32, what: &str, input: &[u8], at: usize) {
+    static NOTED: AtomicU32 = AtomicU32::new(0);
+    if NOTED.fetch_add(1, Ordering::Relaxed) < 12 {
+        crate::warn!("ajm: Opus ({channels} channel(s)): {what} at {at} of {} input bytes; there: {}; the input's start: {}", input.len(), hex(&input[at.min(input.len())..], 32), hex(input, 96));
+    }
+}
+
+/// The first `n` bytes of `b` in hexadecimal.
+fn hex(b: &[u8], n: usize) -> String {
+    b.iter().take(n).map(|b| format!("{b:02x}")).collect()
+}
+
 /// Decodes from `input` into `out_cap` bytes of PCM (`out`).
 unsafe fn decode(inst: &mut Instance, input: &[u8], out_cap: usize, multiple: bool, out: &mut Vec<u8>) -> Outcome {
     let mut o = Outcome { result: 0, consumed: 0, produced: 0, frames: 0 };
@@ -602,6 +656,9 @@ unsafe fn decode(inst: &mut Instance, input: &[u8], out_cap: usize, multiple: bo
                     break;
                 }
                 channels = info.channels.max(1) as usize;
+                if samples > 0 {
+                    inst.format = (channels as u32, info.hz as u32);
+                }
                 let need = samples as usize * channels * bps;
                 if out_cap - o.produced < need {
                     break;
@@ -609,11 +666,50 @@ unsafe fn decode(inst: &mut Instance, input: &[u8], out_cap: usize, multiple: bo
                 pcm_f.extend_from_slice(&pcm[..samples as usize * channels]);
                 used = info.frame_bytes as usize;
             }
+            Decoder::Opus { handle, channels: ch, hz } => {
+                let rest = &input[o.consumed..];
+                if rest.is_empty() && o.frames > 0 {
+                    break;
+                }
+                let len = if rest.len() >= 2 { u16::from_le_bytes([rest[0], rest[1]]) as usize } else { usize::MAX };
+                if len > rest.len().saturating_sub(2) {
+                    if o.frames == 0 {
+                        o.result |= RESULT_PARTIAL_INPUT;
+                        note_opus(inst.max_channels, "a packet longer than the input", input, o.consumed);
+                    }
+                    break;
+                }
+                let packet = &rest[2..2 + len];
+                channels = *ch;
+                let _g = OPUS.lock();
+                let samples = if len == 0 { -1 } else { unsafe { ds_opus_samples(packet.as_ptr(), len as i32, *hz as i32) } };
+                if samples <= 0 {
+                    o.result |= RESULT_CODEC_ERROR | RESULT_INVALID_DATA;
+                    note_opus(inst.max_channels, "not an Opus packet", input, o.consumed);
+                    break;
+                }
+                if out_cap - o.produced < samples as usize * channels * bps {
+                    if o.frames == 0 {
+                        o.result |= RESULT_NOT_ENOUGH_ROOM;
+                    }
+                    break;
+                }
+                pcm_f.resize(OPUS_MAX_SAMPLES * channels, 0.0);
+                let n = unsafe { ds_opus_decode(*handle, packet.as_ptr(), len as i32, pcm_f.as_mut_ptr(), OPUS_MAX_SAMPLES as i32) };
+                if n < 0 {
+                    o.result |= RESULT_CODEC_ERROR | RESULT_INVALID_DATA;
+                    note_opus(inst.max_channels, "a damaged packet", input, o.consumed);
+                    break;
+                }
+                pcm_f.truncate(n as usize * channels);
+                inst.format = (channels as u32, *hz);
+                used = 2 + len;
+            }
             Decoder::None => {
                 if matches!(inst.codec, CODEC_AAC | CODEC_OPUS | CODEC_VORBIS) {
                     let msg = match inst.codec {
                         CODEC_AAC => "ajm: AAC decode job failed (AAC decoding not implemented)",
-                        CODEC_OPUS => "ajm: Opus decode job failed (Opus decoding not implemented)",
+                        CODEC_OPUS => "ajm: Opus decode job failed (more than two channels not implemented)",
                         _ => "ajm: Vorbis decode job failed (Vorbis decoding not implemented)",
                     };
                     crate::hle::stub_log(msg, RESULT_CODEC_ERROR as i64);
@@ -697,6 +793,21 @@ pub fn status() -> String {
     )
 }
 
+/// Logs the first MP3 and Opus run jobs (how the title builds them, what came out).
+#[allow(clippy::too_many_arguments)]
+fn note_job(codec: u32, instance: u32, flags: u64, input: &[u8], nin: u64, out_cap: usize, nout: u64, sbsize: u64, o: &Outcome, format: (u32, u32)) {
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if !matches!(codec, CODEC_MP3 | CODEC_OPUS) || LOGGED.load(Ordering::Relaxed) >= 40 {
+        return;
+    }
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
+        crate::info!(
+            "ajm: run job on instance {instance}: flags {flags:#x}, input {} bytes in {nin}, room {out_cap} bytes in {nout}, sideband {sbsize} bytes -> result {:#x}, consumed {}, produced {}, {} frame(s), {} ch {} Hz; input {}",
+            input.len(), o.result, o.consumed, o.produced, o.frames, format.0, format.1, hex(input, 48)
+        );
+    }
+}
+
 unsafe fn run_job(p: u64) -> i32 {
     unsafe {
         let instance = *((p + 4) as *const u32);
@@ -734,7 +845,7 @@ unsafe fn run_job(p: u64) -> i32 {
         input.truncate(len);
         let out_cap: usize = (0..nout).map(|i| *((outs + 16 * i + 8) as *const u64) as usize).sum();
         let mut pcm = Vec::with_capacity(out_cap);
-        let (outcome, fmt) = {
+        let (outcome, codec, fmt) = {
             let mut g = crate::platform::loader_hooks::ajm_lock(&INSTANCES);
             let m = g.get_or_insert_with(HashMap::new);
             let Some(inst) = m.get_mut(&instance) else {
@@ -746,9 +857,9 @@ unsafe fn run_job(p: u64) -> i32 {
             DECODE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             let fmt = match &inst.decoder {
                 Decoder::At9 { info, .. } | Decoder::At9Multi { info, .. } => (info.channels as u32, info.sampling_rate as u32),
-                _ => (2, 48000),
+                _ => inst.format,
             };
-            (o, (fmt, inst.encoding, inst.total_decoded, inst.gapless_total, inst.gapless_skip, inst.skipped))
+            (o, inst.codec, (fmt, inst.encoding, inst.total_decoded, inst.gapless_total, inst.gapless_skip, inst.skipped))
         };
         // Scatter PCM into the output buffers.
         let mut off = 0usize;
@@ -770,6 +881,7 @@ unsafe fn run_job(p: u64) -> i32 {
             STATS.last_error.store(outcome.result as u32 as u64, Ordering::Relaxed);
         }
         write_result(sb, sbsize, outcome.result);
+        note_job(codec, instance, flags, &input, nin, out_cap, nout, sbsize, &outcome, fmt.0);
         let mut at = 8u64;
         let room = |at: u64, n: u64| sb != 0 && at + n <= sbsize;
         if flags & FLAG_SIDEBAND_RESAMPLE_INFO != 0 && room(at, 40) {
@@ -850,14 +962,27 @@ unsafe fn control_job(p: u64) {
                         }
                     }
                     CODEC_MP3 => {
-                        if matches!(inst.decoder, Decoder::None) {
-                            inst.decoder = Decoder::Mp3 { handle: ds_mp3_new() };
-                        }
+                        inst.decoder = initial_decoder(CODEC_MP3, 2);
                         inst.total_decoded = 0;
                         inst.skipped = 0;
                         0
                     }
-                    CODEC_AAC | CODEC_OPUS | CODEC_VORBIS => 0,
+                    CODEC_OPUS => {
+                        inst.total_decoded = 0;
+                        inst.skipped = 0;
+                        let w = |i: u64| *((a + 4 * i) as *const u32);
+                        // (No parameters: the instance's own format, as before any job.)
+                        let (channels, hz, family) = if a != 0 && b >= 12 { (w(0), w(1), w(2)) } else { (inst.max_channels, 48000, 0) };
+                        static LOGGED: AtomicU32 = AtomicU32::new(0);
+                        if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                            crate::info!("ajm: instance {instance}: Opus initialized: {channels} channel(s), {hz} Hz, mapping family {family} ({b} parameter bytes)");
+                        }
+                        let decoder = if family == 0 { new_opus(channels, hz) } else { None };
+                        let ok = decoder.is_some();
+                        inst.decoder = decoder.unwrap_or(Decoder::None);
+                        if ok { 0 } else { RESULT_INVALID_PARAMETER }
+                    }
+                    CODEC_AAC | CODEC_VORBIS => 0,
                     _ => RESULT_INVALID_PARAMETER,
                 },
                 OP_CLEAR => {
@@ -869,7 +994,11 @@ unsafe fn control_job(p: u64) {
                         Decoder::At9 { info, .. } | Decoder::At9Multi { info, .. } => {
                             init_at9(inst, info.config);
                         }
-                        Decoder::Mp3 { .. } => inst.decoder = Decoder::Mp3 { handle: ds_mp3_new() },
+                        Decoder::Mp3 { .. } => inst.decoder = initial_decoder(CODEC_MP3, 2),
+                        Decoder::Opus { handle, .. } => {
+                            let _g = OPUS.lock();
+                            ds_opus_reset(handle);
+                        }
                         Decoder::None => {}
                     }
                     0
@@ -916,8 +1045,8 @@ sysv! {
     fn sceAjmModuleRegister(ctx: u32, codec: u32, reserved: i64) -> i32 {
         if ctx != 1 { return ERR_INVALID_CONTEXT; }
         match codec {
-            CODEC_MP3 | CODEC_AT9 => 0,
-            CODEC_AAC | CODEC_OPUS | CODEC_VORBIS => {
+            CODEC_MP3 | CODEC_AT9 | CODEC_OPUS => 0,
+            CODEC_AAC | CODEC_VORBIS => {
                 crate::warn!("ajm: {} module registered, but {} decoding is not implemented yet (its jobs will fail)", codec_name(codec), codec_name(codec));
                 0
             }
@@ -937,9 +1066,10 @@ sysv! {
         let inst = Instance {
             codec,
             parse_riff: codec == CODEC_AT9 && flags & (1 << 32) != 0,
+            format: (2, 48000),
             encoding: ((flags >> 7) & 7) as u32,
             max_channels: (flags & 0x7F) as u32,
-            decoder: Decoder::None,
+            decoder: initial_decoder(codec, (flags & 0x7F) as u32),
             total_decoded: 0,
             gapless_total: 0,
             gapless_skip: 0,
@@ -1113,6 +1243,69 @@ pub fn register(r: &mut Registry) {
 mod tests {
     use super::*;
 
+    fn instance(codec: u32, max_channels: u32) -> Instance {
+        Instance { codec, parse_riff: false, format: (2, 48000), encoding: 0, max_channels, decoder: initial_decoder(codec, max_channels), total_decoded: 0, gapless_total: 0, gapless_skip: 0, skipped: 0, ops: Vec::new(), reported: false }
+    }
+
+    /// An MP3 instance decodes without an initialize job: three silent mono frames (MPEG-1 layer
+    /// 3, 56 kbit/s, 32 kHz, 252 bytes each: the kind GTA VI gives) make 3 x 1152 samples.
+    #[test]
+    fn mp3_needs_no_initialize_job() {
+        let mut frame = vec![0u8; 252];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x48, 0xc4]);
+        let input: Vec<u8> = frame.iter().copied().cycle().take(3 * 252).collect();
+        let mut inst = instance(CODEC_MP3, 1);
+        let mut out = Vec::new();
+        let o = unsafe { decode(&mut inst, &input, 9216, true, &mut out) };
+        assert_eq!((o.result, o.consumed, o.produced, o.frames), (0, 756, 3 * 1152 * 2, 3));
+        assert_eq!((inst.format, inst.total_decoded), ((1, 32000), 3 * 1152));
+    }
+
+    /// Five 20 ms packets of a 1 kHz tone at 1/8 of full scale (made with FFmpeg's `sine` source
+    /// and libopus at 24 kbit/s).
+    const OPUS_TONE: [&str; 5] = [
+        "78830ee3f0bff930ded4c6818f1e48e73f3750def4ce78b1b4a197f739a29be76ddc3adec2769a54afc81906a612a8a05cfc3515ff12fe68bd3400af",
+        "78a0afa00cada923288cc177a13aea1e5fb9ade6ca13da50b000826f6855b23aeb96dec7a23bee4bfbf06e5753a5ebc0b4445019ea50c1a6a3ca73d4",
+        "789ab2de43942d373ca4ceea82a6f5824889052dd74a439968c89f42266b980083cfa8c38bd4f0b0b3f368126da06951938791004a72e2b1cceb2cf6",
+        "789ab2de43942d373ca4d135b02965d6ae938169f6c4318003ebb20d3e681237a579dc1ade04529f061b5be13abb0096e5204a4d473dfeb7dafb12f6",
+        "789ab2de43942d373ca4d13cc75704ab27b14329a88914449fad41beb1a4287503965b377f3bca9e348d8f5fcd47bec9ecff88bc51f6b113f53c34f5",
+    ];
+
+    fn opus_input(packets: &[&str]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for p in packets {
+            v.extend_from_slice(&((p.len() / 2) as u16).to_le_bytes());
+            v.extend((0..p.len() / 2).map(|i| u8::from_str_radix(&p[2 * i..2 * i + 2], 16).unwrap()));
+        }
+        v
+    }
+
+    /// Length-prefixed Opus packets, without an initialize job: the tone comes out, at its level
+    /// and frequency; an output with room for two packets takes two; half a packet waits.
+    #[test]
+    fn opus_decodes_length_prefixed_packets() {
+        let input = opus_input(&OPUS_TONE);
+        let mut inst = instance(CODEC_OPUS, 1);
+        let mut out = Vec::new();
+        let o = unsafe { decode(&mut inst, &input, 1 << 16, true, &mut out) };
+        assert_eq!((o.result, o.consumed, o.produced, o.frames), (0, input.len(), 5 * 960 * 2, 5));
+        assert_eq!(inst.format, (1, 48000));
+        let pcm: Vec<f64> = out.chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f64 / 32768.0).skip(1920).collect();
+        let rms = (pcm.iter().map(|v| v * v).sum::<f64>() / pcm.len() as f64).sqrt();
+        assert!((rms - 0.125 / 2f64.sqrt()).abs() < 0.01, "rms {rms}");
+        let crossings = pcm.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        assert!((59..=61).contains(&crossings), "{crossings} periods in 60 ms of 1 kHz");
+
+        let mut inst = instance(CODEC_OPUS, 1);
+        out.clear();
+        let o = unsafe { decode(&mut inst, &input, 2 * 960 * 2, true, &mut out) };
+        assert_eq!((o.result, o.consumed, o.frames), (0, 2 * 62, 2));
+        let o = unsafe { decode(&mut inst, &input[124..154], 1 << 16, true, &mut out) };
+        assert_eq!((o.result, o.consumed, o.produced), (RESULT_PARTIAL_INPUT, 0, 0));
+        let o = unsafe { decode(&mut inst, &input[124..], 100, true, &mut out) };
+        assert_eq!((o.result, o.consumed, o.produced), (RESULT_NOT_ENOUGH_ROOM, 0, 0));
+    }
+
     /// Diagnosis: decodes an input an ATRAC9 decode error saved
     /// (`ajm_fail_<k>.bin`) with the 4 configuration bytes it was decoded
     /// with, or with the configuration of its own .at9 header when it has one,
@@ -1131,7 +1324,7 @@ mod tests {
         }
         let mut start = 0usize;
         if input.len() > 12 && &input[..4] == b"RIFF" {
-            let mut inst = Instance { codec: CODEC_AT9, parse_riff: true, encoding: 0, max_channels: 2, decoder: Decoder::None, total_decoded: 0, gapless_total: 0, gapless_skip: 0, skipped: 0, ops: Vec::new(), reported: false };
+            let mut inst = Instance { codec: CODEC_AT9, parse_riff: true, format: (2, 48000), encoding: 0, max_channels: 2, decoder: Decoder::None, total_decoded: 0, gapless_total: 0, gapless_skip: 0, skipped: 0, ops: Vec::new(), reported: false };
             match unsafe { parse_at9_riff(&mut inst, &input) } {
                 Ok(data) => {
                     start = data;
@@ -1151,7 +1344,7 @@ mod tests {
             // a reused instance carries into the next stream).
             if let Ok(pre) = std::env::var("DS_AT9_PRE") {
                 let pre = std::fs::read(pre).expect("DS_AT9_PRE");
-                let mut inst = Instance { codec: CODEC_AT9, parse_riff: true, encoding: 0, max_channels: 2, decoder: Decoder::None, total_decoded: 0, gapless_total: 0, gapless_skip: 0, skipped: 0, ops: Vec::new(), reported: false };
+                let mut inst = Instance { codec: CODEC_AT9, parse_riff: true, format: (2, 48000), encoding: 0, max_channels: 2, decoder: Decoder::None, total_decoded: 0, gapless_total: 0, gapless_skip: 0, skipped: 0, ops: Vec::new(), reported: false };
                 let data = parse_at9_riff(&mut inst, &pre).expect("DS_AT9_PRE's RIFF header");
                 if let Decoder::At9 { info, .. } = &inst.decoder {
                     let mut c = info.config;
@@ -1302,7 +1495,7 @@ mod tests {
                     let len = input.len();
                     input.resize(len + INPUT_SLACK, 0);
                     input.truncate(len);
-                    let mut inst = Instance { codec: CODEC_AT9, parse_riff: true, encoding: 0, max_channels: 16, decoder: Decoder::None, total_decoded: 0, gapless_total: 0, gapless_skip: 0, skipped: 0, ops: Vec::new(), reported: false };
+                    let mut inst = Instance { codec: CODEC_AT9, parse_riff: true, format: (2, 48000), encoding: 0, max_channels: 16, decoder: Decoder::None, total_decoded: 0, gapless_total: 0, gapless_skip: 0, skipped: 0, ops: Vec::new(), reported: false };
                     let mut out = Vec::with_capacity(1 << 20);
                     let (mut off, mut n) = (0usize, 0u64);
                     while off < len {

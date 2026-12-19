@@ -109,6 +109,10 @@ pub fn convert(args: &mut impl Iterator<Item = String>) -> ExitCode {
 pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
     use setup_core::shaders as sh;
     let paths = dsconfig::paths::Paths::current();
+    if let Some(why) = setup_core::cachemove::problem(&paths) {
+        eprintln!("{why} Open PriSm5 to wait for it or to use the default folder.");
+        return ExitCode::FAILURE;
+    }
     let mut options = sh::Options::load(&paths);
     let mut game = None::<PathBuf>;
     let usage = || {
@@ -193,35 +197,60 @@ pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
 
 /// `--play <game>`: the game started as the home screen starts it and waited for.
 pub fn play(args: &mut impl Iterator<Item = String>) -> ExitCode {
-    let Some(path) = args.next().map(PathBuf::from) else {
+    let Some(path) = args.next() else {
         eprintln!("--play needs a game folder, .zar archive or .pkg package");
         return ExitCode::from(2);
     };
+    // (The game runs in the program's folder: a path from the folder this was started in is made
+    // whole first.)
+    let path = std::path::absolute(&path).unwrap_or_else(|_| PathBuf::from(&path));
     let paths = dsconfig::paths::Paths::current();
     // (A recorded shader cache folder that is not there is never replaced in silence: PriSm5 OS's
     // window asks about it.)
     if let Some(why) = setup_core::cachemove::problem(&paths) {
-        eprintln!("{why} Open PriSm5 OS to wait for it or to use the default folder.");
-        return ExitCode::FAILURE;
+        return not_played(&format!("{why} Open PriSm5 to wait for it or to use the default folder."));
     }
     let cfg = crate::config::Config::load(&paths);
     let e = crate::library::read(&path);
     if let Some(p) = &e.problem {
-        eprintln!("{} cannot be started: {p}", e.title);
-        return ExitCode::FAILURE;
+        return not_played(&format!("{} cannot be started: {p}", e.title));
     }
     if e.id.is_empty() || !dsconfig::owned::Owned::load(&paths, &e.id).game {
-        eprintln!("{}: say in PriSm5 OS (the game's options) that you own this game first.", e.title);
-        return ExitCode::FAILURE;
+        return not_played(&format!("{}: say in PriSm5 (the game's options) that you own this game first.", e.title));
     }
     match crate::launch::start(&cfg, &paths, &e, false, false) {
         Ok(mut child) => {
-            let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
-            ExitCode::from(code.clamp(0, 255) as u8)
+            let code = child.wait().ok().and_then(|s| s.code());
+            exit_code(code)
         }
-        Err(e) => {
-            eprintln!("{e}");
-            ExitCode::FAILURE
-        }
+        Err(e) => not_played(&e),
+    }
+}
+
+/// The game's exit code as this program's: 0 only for 0. (A Windows crash's code, 0xC0000005, is
+/// negative; a game ended by a signal has none.)
+fn exit_code(code: Option<i32>) -> ExitCode {
+    ExitCode::from(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1))
+}
+
+/// Why the game was not started, said where the player sees it: in a message box when Steam or
+/// Windows started this (nothing shows what is printed then).
+fn not_played(why: &str) -> ExitCode {
+    eprintln!("{why}");
+    if cfg!(windows) || setup_core::steam::started_by_steam() {
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title(crate::TITLE).set_description(why).show();
+    }
+    ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_crash_is_not_a_success() {
+        let is = |c: Option<i32>, n: u8| format!("{:?}", exit_code(c)) == format!("{:?}", ExitCode::from(n));
+        assert!(is(Some(0), 0) && is(Some(3), 3) && is(Some(255), 255));
+        assert!(is(Some(0xC000_0005u32 as i32), 1) && is(Some(256), 1) && is(None, 1));
     }
 }

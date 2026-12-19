@@ -1,7 +1,7 @@
-PriSm5 {VERSION} - runs PS5 games natively on Windows (64-bit)
+PriSm5 {VERSION} for Windows (64-bit)
 =============================================================================
 
-PriSm5 runs PS5 games natively on PC and Mac. It is not rebuilt from any game's source code.
+PriSm5 aims to run PS5 games natively on PC and Mac. It is not rebuilt from any game's source code.
 It runs a game's own PS5 program from your copy of the game's files. The first title, and the
 one tested so far, is Demon's Souls (PPSA01341, or the US release PPSA01342). The program's x86-64 code runs directly on your processor.
 The PS5 system libraries it calls are reimplemented for Windows, and its graphics commands and
@@ -36,16 +36,16 @@ requirements" for what was measured and what is estimated.
 Getting started
 ---------------
 1. Unpack this zip into a folder, for example C:\Games\PriSm5.
-2. Start prism5-os.exe (PriSm5 OS). If Windows says "Windows protected your PC", click
+2. Start prism5-os.exe, the PriSm5 app. If Windows says "Windows protected your PC", click
    "More info", then "Run anyway". The programs are not code-signed.
 3. Choose the folder that holds your games: game folders, .zar archives of them, or debug
-   (fake) .pkg packages (retail packages and patch images do not work). PriSm5 OS shows each
+   (fake) .pkg packages (retail packages and patch images do not work). PriSm5 shows each
    game as a tile; a game it cannot use is greyed out with the reason.
 4. Choose the game and press Cross / A (or Enter) to play. To prepare its shaders ahead (about
    an hour once on a fast PC, longer on others), open the game's options first (Triangle / Y,
    or Tab) and choose Prepare shaders.
 
-PriSm5 OS works with a controller, the keyboard or the mouse: the d-pad or arrow keys move,
+The app works with a controller, the keyboard or the mouse: the d-pad or arrow keys move,
 Cross / A or Enter chooses, Circle / B or Escape goes back, Triangle / Y or Tab opens a game's
 options and Options / Menu or F1 opens Settings.
 
@@ -85,7 +85,7 @@ PC settings
 -----------
 The port adds nothing to the game's own menus. Its settings (window mode, resolution, render
 scale, Anti-Aliasing / Upscaler, Upscaling, frame rate limit and the rest) are set in
-PriSm5 OS (Settings > Display settings) before the game starts, and are kept in pcsettings.txt in the
+PriSm5 (Settings > Display settings) before the game starts, and are kept in pcsettings.txt in the
 settings folder. A Settings panel in the game's window is in progress. F11 or Alt+Enter
 switches between window and fullscreen.
 
@@ -104,7 +104,7 @@ stay sharp while the camera moves. Game's Blur uses the game's own Motion Blur s
 smears every camera move. Reduced Blur keeps a tenth of it.
 
 DLSS needs one more file. NVIDIA's nvngx_dlss.dll is under NVIDIA's own license and does not
-come with the port. In PriSm5 OS, Settings > Display settings > Download NVIDIA's DLSS file
+come with the port. In PriSm5, Settings > Display settings > Download NVIDIA's DLSS file
 fetches it from NVIDIA's DLSS SDK on GitHub once you accept NVIDIA's license, and checks it. You can also copy your own
 into the "upscalers" folder beside prism5.exe. Games with DLSS have the file in their
 installation folder. Then DLSS appears in the Anti-Aliasing list. XeSS and
@@ -127,8 +127,8 @@ the screen for the same number of refreshes, so motion stays even:
   screen has G-Sync or FreeSync.
 
 
-PriSm5 OS
----------
+The PriSm5 app
+--------------
 - A game's options (Triangle / Y, or Tab): Play; Install as an app (a copy of the game with
   its own Start menu entry); Add to Steam (as a non-Steam game, with the game's art; Steam is
   closed and opened again for it, after asking); Prepare shaders; Saves; Convert to .zar (see
@@ -156,14 +156,14 @@ PriSm5 OS
 
 Saving disk space
 -----------------
-PriSm5 OS can pack a game folder or .pkg into one .zar archive, which the game reads in place.
+PriSm5 can pack a game folder or .pkg into one .zar archive, which the game reads in place.
 With the tested copy the archive takes 54 GB instead of the folder's 82 GB.
 
 1. In the game's options choose "Convert to .zar". The archive is made beside the game, so
    that drive needs about two thirds of the folder's size free.
 2. Wait. On the tested PC it took about 3 to 4 minutes. You can stop it, and quitting PriSm5
-   OS stops it too. An unfinished archive is removed.
-3. When it is done, PriSm5 OS asks whether to keep the original or delete it. The archive
+   stops it too. An unfinished archive is removed.
+3. When it is done, PriSm5 asks whether to keep the original or delete it. The archive
    takes the game's place in the list; prepared shaders, settings and saves carry over.
 
 What you trade, measured on the tested PC (both copies on the same NVMe drive): the game starts

@@ -227,7 +227,34 @@ thread_local! {
     static HERE: Cell<bool> = const { Cell::new(false) };
     /// This thread's copy of the entries: (generation, [(base, bytes,
     /// copied words, old words)], the span [lo, hi) they lie in).
-    static LOCAL: RefCell<(u64, Vec<LocalEntry>, (u64, u64))> = const { RefCell::new((0, Vec::new(), (0, 0))) };
+    static LOCAL: RefCell<(u64, Arc<Vec<LocalEntry>>, (u64, u64))> = RefCell::new((0, Arc::new(Vec::new()), (0, 0)));
+}
+
+/// The entries as every thread without a held view sees them, made once a `GEN` by the first
+/// thread to ask (generation, entries, their span): the others take the list as it is. (Each
+/// thread made its own before, three reference counts an entry, up to nine threads at each of
+/// the some hundred changes a frame.)
+static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
+type Shared = (u64, Arc<Vec<LocalEntry>>, (u64, u64));
+
+fn span_of(v: &[LocalEntry]) -> (u64, u64) {
+    v.iter().fold((u64::MAX, 0), |(lo, hi), e| (lo.min(e.0), hi.max(e.0 + e.1)))
+}
+
+/// `SHARED`, made again if `GEN` moved since. What it returns is no older than `GEN` was when
+/// the caller read it before: changes bump `GEN` after they are made, and it only rises.
+fn shared_entries() -> (Arc<Vec<LocalEntry>>, (u64, u64)) {
+    let mut s = SHARED.lock();
+    let g = GEN.load(Ordering::Acquire);
+    match s.as_ref() {
+        Some((at, v, span)) if *at == g => (v.clone(), *span),
+        _ => {
+            let v: Arc<Vec<LocalEntry>> = Arc::new(ENTRIES.read().iter().map(|e| (e.base, 4 * e.words.len() as u64, e.words.clone(), e.old.clone(), e.earlier.clone())).collect());
+            let span = span_of(&v);
+            *s = Some((g, v.clone(), span));
+            (v, span)
+        }
+    }
 }
 
 /// Diagnostics (traced waits): the forwarding state over [a, a+n) as this
@@ -367,17 +394,23 @@ fn with_local_span<R>(f: impl FnOnce(&[LocalEntry], (u64, u64)) -> R) -> R {
     LOCAL.with(|l| {
         let mut l = l.borrow_mut();
         if l.0 != generation {
-            let g = ENTRIES.read();
-            l.1 = HELD.with(|h| match h.borrow().as_ref() {
-                None => g.iter().map(|e| (e.base, 4 * e.words.len() as u64, e.words.clone(), e.old.clone(), e.earlier.clone())).collect(),
-                Some(x) => x
-                    .entries
-                    .iter()
-                    .chain(g.iter().filter(|e| !x.hidden.contains(&e.id) && !x.entries.iter().any(|p| p.base < e.base + 4 * e.words.len() as u64 && e.base < p.base + 4 * p.words.len() as u64)))
-                    .map(|e| (e.base, 4 * e.words.len() as u64, e.words.clone(), e.old.clone(), e.earlier.clone()))
-                    .collect(),
+            let own: Option<Vec<LocalEntry>> = HELD.with(|h| {
+                h.borrow().as_ref().map(|x| {
+                    let g = ENTRIES.read();
+                    x.entries
+                        .iter()
+                        .chain(g.iter().filter(|e| !x.hidden.contains(&e.id) && !x.entries.iter().any(|p| p.base < e.base + 4 * e.words.len() as u64 && e.base < p.base + 4 * p.words.len() as u64)))
+                        .map(|e| (e.base, 4 * e.words.len() as u64, e.words.clone(), e.old.clone(), e.earlier.clone()))
+                        .collect()
+                })
             });
-            l.2 = l.1.iter().fold((u64::MAX, 0), |(lo, hi), e| (lo.min(e.0), hi.max(e.0 + e.1)));
+            (l.1, l.2) = match own {
+                Some(v) => {
+                    let span = span_of(&v);
+                    (Arc::new(v), span)
+                }
+                None => shared_entries(),
+            };
             l.0 = generation;
         }
         f(&l.1, l.2)
@@ -442,6 +475,15 @@ impl Memo {
     #[inline(always)]
     fn misses(&self, addr: u64, end: u64) -> bool {
         (end <= self.lo || self.hi <= addr) && GEN.load(Ordering::Acquire) == self.generation
+    }
+
+    /// Whether no copy recorded and not yet run writes into [lo, hi) now (the memo taken again
+    /// when it is an older one).
+    pub fn clear_of(&mut self, lo: u64, hi: u64) -> bool {
+        if GEN.load(Ordering::Acquire) != self.generation {
+            self.take();
+        }
+        self.misses(lo, hi)
     }
 
     /// Taken again (the generation read first: a change meanwhile leaves it behind, and

@@ -1,8 +1,8 @@
 //! The game's start: the program beside this one and its command line on each system.
 //!
 //! - Every system: `prism5 --app <game folder, .zar or .pkg>` (the runtime's `windows_main` and
-//!   `linux_main`; without `--app` the Windows game would take the old launcher's chosen game from
-//!   game.txt). Windows: `--safe-mode` for one start in safe mode; Linux and macOS have none yet.
+//!   `linux_main`; without `--app` the Windows game would take the game chosen in the launcher of
+//!   0.2, game.txt). Windows: `--safe-mode` for one start in safe mode; Linux and macOS have none yet.
 //!   The open-files limit is raised to the hard limit for it first (Linux: the game opens many
 //!   files at once).
 //!
@@ -20,6 +20,23 @@ use std::process::Command;
 
 /// Whether this system's game has a safe mode (`--safe-mode`).
 pub const HAS_SAFE_MODE: bool = cfg!(windows);
+
+/// Said when PriSm5's files cannot be moved or removed because a game has them open.
+pub const GAME_RUNS: &str = "A game is running. Close it first, also one started from Steam or the Start menu.";
+
+/// Whether a game of PriSm5's runs on this computer, however it was started: PriSm5 OS knows only
+/// the ones it started, while an installed game or a Steam entry uses the same folders. Windows
+/// only (the moves and removals that ask are); a preparation of shaders counts too.
+pub fn game_running() -> bool {
+    #[cfg(windows)]
+    {
+        crate::steam::windows_processes().iter().any(|(_, _, n)| n.eq_ignore_ascii_case(dsconfig::paths::GAME_EXE))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
 
 /// The game's program beside PriSm5 OS.
 pub fn game_program(paths: &Paths) -> PathBuf {

@@ -80,7 +80,9 @@ fn run(tx: mpsc::Sender<Action>, paused: Arc<AtomicBool>, connected: Arc<std::sy
             ok
         };
         while !paused.load(Ordering::SeqCst) {
-            while let Some(ev) = pump.wait_event_timeout(Duration::from_millis(30)) {
+            // (One event a turn: a stick that never rests sends them without a pause, and a held
+            // direction repeats all the same.)
+            if let Some(ev) = pump.wait_event_timeout(Duration::from_millis(30)) {
                 let a = match ev {
                     Event::GamepadAdded { which, .. } => {
                         if let Ok(p) = gamepads.open(which) {
@@ -124,9 +126,6 @@ fn run(tx: mpsc::Sender<Action>, paused: Arc<AtomicBool>, connected: Arc<std::sy
                     if !send(a) {
                         return;
                     }
-                }
-                if paused.load(Ordering::SeqCst) {
-                    break;
                 }
             }
             connected.store(pads.len(), Ordering::Relaxed);

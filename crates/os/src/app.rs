@@ -41,6 +41,8 @@ pub enum Screen {
     Settings,
     /// Settings' Display settings: the defaults games start with.
     Display,
+    /// "Stop using per-game folders?"
+    PerGameConfirm,
     /// "Reset settings?"
     ResetConfirm,
     /// Settings' This computer / This Mac.
@@ -78,6 +80,8 @@ pub enum Screen {
     CacheMissing,
     /// Windows: "Uninstall PriSm5?", then what was removed and what is left.
     PrismUninstall,
+    /// The saves too: "Delete your saves?" once more.
+    PrismUninstallSaves,
     PrismUninstalled,
 }
 
@@ -118,6 +122,7 @@ impl Screen {
             Screen::Computer => "computer",
             Screen::ConvertAsk => "convert",
             Screen::SteamConfirm => "steam-add",
+            Screen::PerGameConfirm => "per-game-off",
             Screen::ResetConfirm => "reset",
             Screen::UninstallConfirm => "uninstall",
             Screen::DlssConfirm => "dlss-get",
@@ -190,6 +195,9 @@ pub struct App {
     /// A later start asked this one to come to the front (`single`).
     front: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) conversion: Option<Conversion>,
+    /// The window had the focus since it last came forward: from then on the controller counts
+    /// only while it has it. (Before, it counts anyway: some sessions never tell.)
+    focused: bool,
     /// The game to choose once the games folder is read again (a `.zar` just made).
     want: Option<String>,
     /// The games' full checks (Install and Prepare shaders need the checked game).
@@ -218,8 +226,8 @@ pub struct App {
     pub(crate) restore: usize,
     /// Steam: what Add to Steam asked while Steam was open.
     pub(crate) steam: crate::steam_ui::SteamState,
-    /// The next Play is in the game's safe mode (Windows: Play in safe mode).
-    pub(crate) safe_next: bool,
+    /// The start "Do you own this game?" was asked for is in the game's safe mode.
+    pub(crate) safe_asked: bool,
     /// Windows only: NVIDIA's DLSS file, the shader cache folder's move, Uninstall PriSm5.
     pub(crate) win: crate::windows_ui::WinState,
 }
@@ -233,7 +241,7 @@ impl App {
         let paths = Paths::current();
         let mut cfg = Config::load(&paths);
         if let Some(g) = games_override {
-            cfg.games = Some(g);
+            cfg.games_once = Some(g);
         }
         let c2 = ctx.clone();
         let pad = pad::start(move || c2.request_repaint());
@@ -262,6 +270,7 @@ impl App {
             scanned: None,
             front: Default::default(),
             conversion: None,
+            focused: false,
             want: None,
             checks: Default::default(),
             places,
@@ -279,7 +288,7 @@ impl App {
             saves_view: None,
             restore: 0,
             steam: Default::default(),
-            safe_next: false,
+            safe_asked: false,
             win: Default::default(),
         };
         if let Some(l) = single {
@@ -287,7 +296,7 @@ impl App {
             crate::single::listen(l, app.front.clone(), move || c3.request_repaint());
         }
         app.rescan(&ctx);
-        if app.cfg.games.is_none() {
+        if app.cfg.games_dir().is_none() {
             app.go(Screen::Settings);
         }
         app.windows_startup();
@@ -299,7 +308,7 @@ impl App {
         self.games.clear();
         self.sel = 0;
         self.fade_from = None;
-        self.scan = self.cfg.games.clone().map(|d| {
+        self.scan = self.cfg.games_dir().cloned().map(|d| {
             let c = ctx.clone();
             library::scan(d, move || c.request_repaint())
         });
@@ -372,8 +381,9 @@ impl App {
         }
     }
 
-    /// Play: asks once whether the player owns the game, then starts it.
-    pub(crate) fn play(&mut self) {
+    /// Play: asks once whether the player owns the game, then starts it (`safe`: this once in the
+    /// game's safe mode; Windows).
+    pub(crate) fn play(&mut self, safe: bool) {
         if let Some(p) = &self.prepare {
             let t = format!("Shaders are being prepared for {}. Stop that first (the game's options, Prepare shaders).", p.title);
             self.toast(t);
@@ -393,11 +403,10 @@ impl App {
             return;
         }
         if !g.owned {
-            self.screen = Screen::Confirm;
-            self.row = 0;
+            self.safe_asked = safe;
+            self.go(Screen::Confirm);
             return;
         }
-        let safe = std::mem::take(&mut self.safe_next);
         match crate::launch::start(&self.cfg, &self.paths, &g.e, true, safe) {
             Ok(mut child) => {
                 let exit = Arc::new(Mutex::new(None));
@@ -417,6 +426,23 @@ impl App {
         }
     }
 
+    /// The controller's presses so far, dropped: made during a game, or while a folder was being
+    /// picked (the picker holds this window's thread).
+    pub(crate) fn drop_presses(&self) {
+        while self.pad.rx.try_recv().is_ok() {}
+    }
+
+    /// The system's folder picker.
+    pub(crate) fn pick_folder(&self, title: &str, at: Option<&PathBuf>) -> Option<PathBuf> {
+        let mut d = rfd::FileDialog::new().set_title(title);
+        if let Some(a) = at {
+            d = d.set_directory(a);
+        }
+        let picked = d.pick_folder();
+        self.drop_presses();
+        picked
+    }
+
     /// The game's end: back to the home screen, the game first in the row.
     fn poll_running(&mut self, ctx: &egui::Context) {
         let Some(code) = self.running.as_ref().and_then(|r| *r.exit.lock().unwrap()) else {
@@ -428,7 +454,8 @@ impl App {
         let r = self.running.take().unwrap();
         self.pad.pause(false);
         // (Presses made during the game are not answered here.)
-        while self.pad.rx.try_recv().is_ok() {}
+        self.drop_presses();
+        self.focused = false;
         self.screen = Screen::Home;
         let chosen = self.games.get(self.sel).map(|g| g.e.file.clone());
         self.sort(chosen.as_deref());
@@ -460,6 +487,10 @@ impl App {
 
     /// Converts the chosen game into a `.zar` beside it, on a thread of its own.
     pub(crate) fn start_convert(&mut self, ctx: &egui::Context) {
+        if self.prepared_now() {
+            self.toast("This game's shaders are being prepared from this copy. Stop that first (the game's options, Prepare shaders).");
+            return;
+        }
         let Some(g) = self.games.get(self.sel) else { return };
         let entry = g.e.path.clone();
         let out = dsconfig::convert::zar_beside(&entry);
@@ -523,6 +554,10 @@ impl App {
     /// the games folder listed when nothing else is left in it).
     pub(crate) fn delete_original(&mut self, ctx: &egui::Context) {
         let Some(c) = self.conversion.take() else { return };
+        if self.prepare.as_ref().is_some_and(|p| p.game == c.entry) {
+            self.toast(format!("The original of {} was kept: its shaders are being prepared from it.", c.title));
+            return;
+        }
         let Some(src) = c.source.clone() else { return };
         let r = if src.is_dir() { std::fs::remove_dir_all(&src) } else { std::fs::remove_file(&src) };
         match r {
@@ -536,6 +571,11 @@ impl App {
         }
         self.want = c.out.file_name().map(|n| n.to_string_lossy().into_owned());
         self.rescan(ctx);
+    }
+
+    /// Whether the chosen game's shaders are being prepared now, from the copy chosen.
+    fn prepared_now(&self) -> bool {
+        self.prepare.as_ref().is_some_and(|p| self.games.get(self.sel).is_some_and(|g| g.e.path == p.game))
     }
 
     pub(crate) fn set_owned(&mut self, on: bool) {
@@ -591,7 +631,7 @@ impl App {
             Screen::Home => match a {
                 Action::Left if self.sel > 0 => self.select(self.sel - 1),
                 Action::Right if self.sel + 1 < n => self.select(self.sel + 1),
-                Action::Accept => self.play(),
+                Action::Accept => self.play(false),
                 Action::Options if n > 0 => self.go(Screen::Options),
                 Action::Menu | Action::Up => self.go(Screen::Settings),
                 _ => {}
@@ -666,7 +706,7 @@ impl App {
 
     fn take_shot(&mut self, ctx: &egui::Context) {
         // (After the games are read, the row's moves end before the picture: half a second.)
-        let settled = self.cfg.games.is_none() || self.scanned.is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
+        let settled = self.cfg.games_dir().is_none() || self.scanned.is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
         let ready = self.scan.is_none() && settled && self.shot.as_ref().is_some_and(|s| self.started.elapsed() >= s.after);
         if !ready {
             ctx.request_repaint();
@@ -683,14 +723,6 @@ impl App {
             c2.send_viewport_cmd(egui::ViewportCommand::Close);
         });
     }
-}
-
-pub(crate) fn pick_folder(title: &str, at: Option<&PathBuf>) -> Option<PathBuf> {
-    let mut d = rfd::FileDialog::new().set_title(title);
-    if let Some(a) = at {
-        d = d.set_directory(a);
-    }
-    d.pick_folder()
 }
 
 impl eframe::App for App {
@@ -716,6 +748,7 @@ impl eframe::App for App {
                 let _ = t.join();
             }
         }
+        self.steam_exit();
         self.windows_exit();
     }
 
@@ -736,6 +769,13 @@ impl eframe::App for App {
             come_forward(&ctx);
         }
         let mut actions: Vec<Action> = self.pad.rx.try_iter().collect();
+        // (The controllers are read whichever window is in front: presses meant for another
+        // program are dropped.)
+        let focused = ctx.input(|i| i.focused);
+        self.focused |= focused;
+        if self.focused && !focused {
+            actions.clear();
+        }
         actions.extend(self.keyboard(&ctx));
         for a in actions {
             self.act(a, &ctx);
@@ -765,16 +805,16 @@ impl App {
             let title = self.running.as_ref().map(|x| x.title.clone()).unwrap_or_default();
             p.rect_filled(r, 0.0, Color32::from_black_alpha(170));
             p.text(r.center() - vec2(0.0, 30.0 * s), Align2::CENTER_CENTER, format!("Playing {title}"), FontId::proportional(52.0 * s), WHITE);
-            p.text(r.center() + vec2(0.0, 40.0 * s), Align2::CENTER_CENTER, "PriSm5 OS comes back when the game ends.", FontId::proportional(26.0 * s), DIM);
+            p.text(r.center() + vec2(0.0, 40.0 * s), Align2::CENTER_CENTER, "PriSm5 comes back when the game ends.", FontId::proportional(26.0 * s), DIM);
             return;
         }
         if self.games.is_empty() {
             let msg = if self.scan.is_some() {
                 "Looking for games…".to_string()
-            } else if self.cfg.games.is_none() {
+            } else if self.cfg.games_dir().is_none() {
                 "Choose the folder with your games in Settings.".to_string()
             } else {
-                format!("No games were found in {}. PriSm5 OS lists .zar archives, .pkg packages and game folders there.", self.cfg.games.as_ref().unwrap().display())
+                format!("No games were found in {}. PriSm5 lists .zar archives, .pkg packages and game folders there.", self.cfg.games_dir().unwrap().display())
             };
             p.text(r.center(), Align2::CENTER_CENTER, msg, FontId::proportional(30.0 * s), DIM);
         } else {
@@ -929,7 +969,7 @@ impl App {
             p.text(pos2(left, top + big + 18.0 * s), Align2::LEFT_TOP, format!("{} / {n}", self.sel + 1), FontId::proportional(20.0 * s), DIM);
         }
         if let Some(i) = clicked {
-            if i == self.sel { self.play() } else { self.select(i) }
+            if i == self.sel { self.play(false) } else { self.select(i) }
         }
     }
 
@@ -966,7 +1006,7 @@ impl App {
         }
         if self.screen == Screen::Home {
             if ui.interact(play, egui::Id::unique("play"), Sense::click()).clicked() {
-                self.play();
+                self.play(false);
             }
             if ui.interact(more, egui::Id::unique("more"), Sense::click()).clicked() {
                 self.go(Screen::Options);
@@ -1293,9 +1333,17 @@ fn come_forward(ctx: &egui::Context) {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow, SW_RESTORE};
         let title: Vec<u16> = crate::TITLE.encode_utf16().chain(std::iter::once(0)).collect();
-        let h = FindWindowW(std::ptr::null(), title.as_ptr());
+        // (This process's own window of that title: a file window on a folder named PriSm5 has it too.)
+        let mut h = std::ptr::null_mut();
+        loop {
+            h = FindWindowExW(std::ptr::null_mut(), h, std::ptr::null(), title.as_ptr());
+            let mut pid = 0;
+            if h.is_null() || (GetWindowThreadProcessId(h, &mut pid) != 0 && pid == std::process::id()) {
+                break;
+            }
+        }
         if !h.is_null() {
             keybd_event(VK_MENU as u8, 0, 0, 0);
             keybd_event(VK_MENU as u8, 0, KEYEVENTF_KEYUP, 0);

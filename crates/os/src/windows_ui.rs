@@ -92,6 +92,9 @@ impl App {
         if self.win.cache.is_some() {
             return Some("Prepared shaders and logs are being moved. Wait until it is done.");
         }
+        if self.steam_working() {
+            return Some("Steam's library is being changed. Wait until it is done.");
+        }
         if self.win.dlss.is_some() {
             return Some("NVIDIA's DLSS file is being downloaded. Wait until it is done.");
         }
@@ -101,6 +104,23 @@ impl App {
     /// Whether the cache folder is being moved (games and shader preparations wait for it).
     pub(crate) fn cache_moving(&self) -> bool {
         self.win.cache.is_some()
+    }
+
+    /// Whether the recorded cache folder was missing at the start and the player has not answered.
+    pub(crate) fn cache_missing(&self) -> bool {
+        self.win.cache_problem.is_some()
+    }
+
+    /// The folders of each game's own saves (os.txt's, also after "Stop using per-game folders").
+    pub(crate) fn per_game_saves(&self) -> Vec<PathBuf> {
+        self.cfg.saves.iter().chain(self.cfg.saves_before.iter()).cloned().collect()
+    }
+
+    /// The games folder, the games installed as apps and the saves the player chose a place for:
+    /// never moved into or removed, wherever they are.
+    fn game_folders(&self) -> Vec<PathBuf> {
+        let installed = setup_core::install::installed(&self.places).into_iter().map(|i| i.target);
+        self.cfg.games_dir().into_iter().chain(self.cfg.games.as_ref()).cloned().chain(uninstall::chosen_save_folders(&self.paths, &self.per_game_saves())).chain(installed).collect()
     }
 
     /// At the start (Windows' installed layout): a recorded cache folder that is not there is
@@ -115,7 +135,7 @@ impl App {
     fn leave_startup(&mut self) {
         self.win.cache_problem = None;
         self.last_prepare = setup_core::shaders::LastRun::load(&self.paths);
-        self.go(if self.cfg.games.is_none() { Screen::Settings } else { Screen::Home });
+        self.go(if self.cfg.games_dir().is_none() { Screen::Settings } else { Screen::Home });
     }
 
     // ---- Rows on the shared pages ----
@@ -171,6 +191,11 @@ impl App {
                 }
             }
             Screen::PrismUninstall => self.uninstall_page(),
+            Screen::PrismUninstallSaves => Page {
+                title: "Delete your saves too?".into(),
+                note: Some("The saves PriSm5 keeps for your games, and their backups, are deleted with it. They cannot be brought back. Saves in a folder you chose yourself stay.".into()),
+                rows: vec![Row::action("back", "Cancel"), Row::action("uninstall-prism5-saves", "Uninstall and delete my saves")],
+            },
             Screen::PrismUninstalled => self.uninstalled_page(),
             _ => Page::default(),
         }
@@ -183,7 +208,7 @@ impl App {
         let one = miss.len() <= 1;
         let (noun, it) = if one { ("file", "it") } else { ("files", "them") };
         let note = format!(
-            "{names} ({} MB) comes from NVIDIA's DLSS SDK on GitHub. It is NVIDIA's software, not part of PriSm5. By downloading {it} you accept NVIDIA's license: {}\n\nPriSm5 OS checks the {noun} (size and SHA-256) and puts {it} in the upscalers folder, {}. You can copy your own {names} there instead.",
+            "{names} ({} MB) comes from NVIDIA's DLSS SDK on GitHub. It is NVIDIA's software, not part of PriSm5. By downloading {it} you accept NVIDIA's license: {}\n\nPriSm5 checks the {noun} (size and SHA-256) and puts {it} in the upscalers folder, {}. You can copy your own {names} there instead.",
             dlss::mb(dlss::total(&miss)),
             dlss::LICENSE,
             setup_core::short(&dir, 70)
@@ -238,8 +263,8 @@ impl App {
             title: "Uninstall PriSm5?".into(),
             note: Some(note),
             rows: vec![
-                Row::toggle("uninstall-saves", "Also delete my saves", self.win.delete_saves).enabled(self.win.saves_found),
                 Row::action("back", "Cancel"),
+                Row::toggle("uninstall-saves", "Also delete my saves", self.win.delete_saves).enabled(self.win.saves_found),
                 Row::action("uninstall-prism5-yes", "Uninstall"),
             ],
         }
@@ -256,7 +281,7 @@ impl App {
             rows.push(Row::heading("Kept"));
             rows.extend(o.kept.iter().map(|k| Row::info(k.clone(), "")));
         }
-        rows.push(Row::action("uninstalled-close", "Show the folder and close PriSm5 OS"));
+        rows.push(Row::action("uninstalled-close", "Show the folder and close PriSm5"));
         let what = match &o.left {
             Some(f) => format!("{} cannot delete its own program while it runs: once it has closed, delete {} (and the folder {}, when nothing of yours is in it).", crate::TITLE, f.display(), o.folder.display()),
             None => format!("Once {} has closed, delete the folder {} when nothing of yours is in it.", crate::TITLE, o.folder.display()),
@@ -294,13 +319,13 @@ impl App {
                     return true;
                 }
                 let picked = if id == "cache-move" {
-                    let Some(p) = crate::app::pick_folder("Choose where to keep prepared shaders and logs", None) else { return true };
+                    let Some(p) = self.pick_folder("Choose where to keep prepared shaders and logs", None) else { return true };
                     p
                 } else {
                     let d = Paths::default_cache();
                     d.parent().map(PathBuf::from).unwrap_or(d)
                 };
-                match cachemove::plan(&self.paths, &picked) {
+                match cachemove::plan(&self.paths, &picked, &self.game_folders()) {
                     Ok(p) => {
                         self.win.cache_plan = Some(p);
                         self.go(Screen::CacheConfirm);
@@ -344,14 +369,31 @@ impl App {
                 self.win.delete_saves = false;
                 self.go(Screen::PrismUninstall);
             }
-            "uninstall-prism5-yes" => {
+            "uninstall-prism5-yes" | "uninstall-prism5-saves" => {
                 if let Some(why) = self.win_busy() {
                     self.toast(why);
                     return true;
                 }
-                let o = uninstall::uninstall(&self.paths, self.win.delete_saves && self.win.saves_found);
-                self.win.uninstalled = Some(o);
-                self.go(Screen::PrismUninstalled);
+                let saves = self.win.delete_saves && self.win.saves_found;
+                if saves && id == "uninstall-prism5-yes" {
+                    self.go(Screen::PrismUninstallSaves);
+                    return true;
+                }
+                // (Read before its record goes.)
+                let chosen = self.paths.chosen_saves();
+                match uninstall::uninstall(&self.paths, saves, &self.game_folders()) {
+                    Ok(mut o) => {
+                        if let Some(d) = chosen.filter(|d| d.is_dir()) {
+                            o.kept.push(format!("The saves in the folder you chose, {}, are kept.", d.display()));
+                        }
+                        for d in self.per_game_saves().iter().filter(|d| d.is_dir()) {
+                            o.kept.push(format!("The games' own save folders in {} are kept.", d.display()));
+                        }
+                        self.win.uninstalled = Some(o);
+                        self.go(Screen::PrismUninstalled);
+                    }
+                    Err(why) => self.toast(why),
+                }
             }
             "uninstalled-close" => {
                 if let Some(o) = &self.win.uninstalled {
@@ -382,6 +424,7 @@ impl App {
             Screen::DlssConfirm => Some(Screen::Display),
             Screen::CacheFolder | Screen::PrismUninstall => Some(Screen::Settings),
             Screen::CacheConfirm => Some(Screen::CacheFolder),
+            Screen::PrismUninstallSaves => Some(Screen::PrismUninstall),
             // (Answered before anything else; and nothing is left to go back to.)
             Screen::CacheMissing | Screen::PrismUninstalled | Screen::CacheMoving => None,
             _ => return None,

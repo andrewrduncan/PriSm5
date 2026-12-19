@@ -660,6 +660,10 @@ pub trait GpuBackend: super::Backend {
     fn shared_memory(_mem: Self::Memory) -> Option<(u64, u64)> {
         None
     }
+    /// The shared memories an imported buffer holds besides its own (a sparse window's).
+    fn shared_extra(_buffer: Self::Buffer) -> Vec<Self::Memory> {
+        Vec::new()
+    }
     /// A GPU timestamp and the host's performance counter taken together (calibrated timestamps).
     fn calibrate() -> Option<(u64, i64)>;
     /// The image memory allocator's status line part.

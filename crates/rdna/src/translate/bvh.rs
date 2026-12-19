@@ -22,8 +22,12 @@
 //! do not slip between triangles that share an edge.
 //!
 //! One SPIR-V function per module ([`emit_function`]) does the test; every instruction calls it.
+//!
+//! Where the device offers the instruction itself (`Spec::bvh_hw`: AMD cards under RADV with
+//! `drivers/radv-bvh`'s patch), each instruction becomes that one ([`hardware`]). What it answers
+//! differs from the arithmetic in known ways, `docs/ray-tracing.md`.
 
-use super::mem::{addr_vgpr, aligned, guest_ptr, load_mirror_address, page_table, report_miss, zero_page};
+use super::mem::{addr_vgpr, aligned, checked_address, either, guest_ptr, load_mirror_address, page_table, pt_translate, report_miss, zero_page};
 use super::{e, ok, R, T};
 use crate::Inst;
 use rspirv::spirv::{self, GlslStd450Op as GLOp, StorageClass, Word};
@@ -40,8 +44,23 @@ const MISS: u32 = u32::MAX;
 
 /// Translates one intersection instruction: a call of the module's function.
 pub(super) fn intersect(tr: &mut T, ins: &Inst) -> R<()> {
-    let (u, f, u64t, v3f, v4u, b) = (tr.t.u32, tr.t.f32, tr.t.u64, tr.t.v3f, tr.t.v4u, tr.t.bool_);
+    let (u, f, u64t, v3f, b) = (tr.t.u32, tr.t.f32, tr.t.u64, tr.t.v3f, tr.t.bool_);
     let wide = ins.name().is_some_and(|n| n.starts_with("image_bvh64"));
+    if tr.spec.bvh_miss {
+        // (`Spec::bvh_miss`: nothing hit, the tree not read. A box node's answer is four empty
+        // places; a triangle's an infinite distance over 1, weights 0, not hit.)
+        let node_lo = tr.vreg(addr_vgpr(ins, 0))?;
+        let (k3, k7, miss) = (tr.u(3), tr.u(7), tr.u(MISS));
+        let kind = e(tr.b.bitwise_and(u, None, node_lo, k7))?;
+        let tri = e(tr.b.u_less_than_equal(b, None, kind, k3))?;
+        let words = [tr.u(f32::INFINITY.to_bits()), tr.u(1.0f32.to_bits()), tr.u(0), tr.u(0)];
+        let vd = ins.vdst() as u32;
+        for (k, w) in words.into_iter().enumerate() {
+            let x = e(tr.b.select(u, None, tri, w, miss))?;
+            tr.set_vreg(vd + k as u32, x)?;
+        }
+        return Ok(());
+    }
     let a16 = ins.mimg_a16();
     let mut regs = (0..).map(|k| addr_vgpr(ins, k));
     let mut next = |tr: &mut T| -> R<Word> { tr.vreg(regs.next().expect("endless")) };
@@ -101,6 +120,35 @@ pub(super) fn intersect(tr: &mut T, ins: &Inst) -> R<()> {
     let k7 = tr.u(7);
     let kind = e(tr.b.bitwise_and(u, None, node_lo, k7))?;
 
+    // (A lane that is off asks for a kind that reads nothing; its registers stay as they are.)
+    let act = tr.active()?;
+    let kind = e(tr.b.select(u, None, act, kind, k7))?;
+    let call = Call { addr, kind, extent, origin, dir, inv, sorted, weights };
+    let r = if tr.spec.bvh_hw { hardware(tr, &call, w1, w3)? } else { arithmetic(tr, &call)? };
+    let vd = ins.vdst() as u32;
+    for k in 0..4 {
+        let c = e(tr.b.composite_extract(u, None, r, [k]))?;
+        tr.set_vreg(vd + k, c)?;
+    }
+    Ok(())
+}
+
+/// One instruction's operands: the node's guest address and kind, the ray, and the descriptor's
+/// two switches.
+struct Call {
+    addr: Word,
+    kind: Word,
+    extent: Word,
+    origin: Word,
+    dir: Word,
+    inv: Word,
+    sorted: Word,
+    weights: Word,
+}
+
+/// The test in arithmetic: a call of the module's function.
+fn arithmetic(tr: &mut T, c: &Call) -> R<Word> {
+    let (u, f, u64t, v3f, v4u, b) = (tr.t.u32, tr.t.f32, tr.t.u64, tr.t.v3f, tr.t.v4u, tr.t.bool_);
     let func = match tr.bvh_fn {
         Some(x) => x,
         None => {
@@ -110,17 +158,109 @@ pub(super) fn intersect(tr: &mut T, ins: &Inst) -> R<()> {
             x
         }
     };
-    // (A lane that is off asks for a kind that reads nothing; its registers stay as they are.)
-    let act = tr.active()?;
-    let kind = e(tr.b.select(u, None, act, kind, k7))?;
     let (pt, zero) = (page_table(tr)?, zero_page(tr)?);
-    let r = e(tr.b.function_call(v4u, None, func.id, [addr, kind, extent, origin, dir, inv, sorted, weights, pt, zero]))?;
-    let vd = ins.vdst() as u32;
-    for k in 0..4 {
-        let c = e(tr.b.composite_extract(u, None, r, [k]))?;
-        tr.set_vreg(vd + k, c)?;
+    e(tr.b.function_call(v4u, None, func.id, [c.addr, c.kind, c.extent, c.origin, c.dir, c.inv, c.sorted, c.weights, pt, zero]))
+}
+
+/// The test by the device's own instruction (`Spec::bvh_hw`), on the node where it lies for the
+/// GPU. The descriptor spans all memory and the node pointer carries the whole device address, so
+/// one descriptor serves every lane. A node the guest does not map is the zero page's: an empty
+/// triangle, or for a box node kind 7, which answers "nothing hit" as the arithmetic does.
+///
+/// A box node with 32-bit bounds is 128 bytes at a multiple of 64, so it can lie across two pages;
+/// where those are apart for the GPU the test is done in arithmetic.
+///
+/// Two rules of the arithmetic are put back on the card's answer for a triangle, from its words
+/// alone: a hit past the extent is a miss (+infinity over 1; a NaN too), and with return mode 0
+/// the id is the triangle's byte (the card gives the node's last dword plus the triangle's number).
+fn hardware(tr: &mut T, c: &Call, w1: Word, w3: Word) -> R<Word> {
+    use crate::translate::PT_PAGE_SHIFT;
+    let (u, u64t, v4u, b) = (tr.t.u32, tr.t.u64, tr.t.v4u, tr.t.bool_);
+    let (k3, k5, k7) = (tr.u(3), tr.u(5), tr.u(7));
+    let reads = e(tr.b.u_less_than_equal(b, None, c.kind, k5))?;
+    let (dev, mapped) = pt_translate(tr, c.addr, None)?;
+    let there = e(tr.b.logical_and(b, None, reads, mapped))?;
+    let unmapped = e(tr.b.logical_not(b, None, mapped))?;
+    let absent = e(tr.b.logical_and(b, None, reads, unmapped))?;
+    report_miss(tr, absent, c.addr)?;
+    let zero = zero_page(tr)?;
+    let at = e(tr.b.select(u64t, None, there, dev, zero))?;
+    let at = checked_address(tr, at)?;
+    let tri = e(tr.b.u_less_than_equal(b, None, c.kind, k3))?;
+    let keeps = e(tr.b.logical_or(b, None, there, tri))?;
+    let kind = e(tr.b.select(u, None, keeps, c.kind, k7))?;
+
+    // Whether the node's second half lies elsewhere.
+    let low = e(tr.b.u_convert(u, None, c.addr))?;
+    let (pm, last) = (tr.u((1 << PT_PAGE_SHIFT) - 1), tr.u((1 << PT_PAGE_SHIFT) - 64));
+    let low = e(tr.b.bitwise_and(u, None, low, pm))?;
+    let ends = e(tr.b.i_equal(b, None, low, last))?;
+    let is5 = e(tr.b.i_equal(b, None, kind, k5))?;
+    let crosses = e(tr.b.logical_and(b, None, ends, is5))?;
+    let k64 = tr.u64c(64);
+    let (addr, no) = (c.addr, tr.bool_c(false));
+    let split = either(
+        tr,
+        crosses,
+        &[b],
+        &mut |tr| {
+            let next = e(tr.b.i_add(u64t, None, addr, k64))?;
+            let (dev2, ok2) = pt_translate(tr, next, None)?;
+            let want = e(tr.b.i_add(u64t, None, dev, k64))?;
+            let joined = e(tr.b.i_equal(b, None, dev2, want))?;
+            let joined = e(tr.b.logical_and(b, None, joined, ok2))?;
+            Ok(vec![e(tr.b.logical_not(b, None, joined))?])
+        },
+        &mut |_| Ok(vec![no]),
+    )?[0];
+
+    // The node pointer: the address in 64-byte units times 8 (42 bits of units), and the kind.
+    let (three, units) = (tr.u64c(3), tr.u64c(((1 << 42) - 1) << 3));
+    let node = e(tr.b.shift_right_logical(u64t, None, at, three))?;
+    let node = e(tr.b.bitwise_and(u64t, None, node, units))?;
+    let k = e(tr.b.u_convert(u64t, None, kind))?;
+    let node = e(tr.b.bitwise_or(u64t, None, node, k))?;
+    let v2u = tr.b.type_vector(u, 2);
+    let node = e(tr.b.bitcast(v2u, None, node))?;
+    // The descriptor: base 0, every address (size 2^42 - 1), type 8 (a tree); from the program's the
+    // box growth (word 1 bits 23-30), the sorting (bit 31) and the triangle return mode (word 3 bit
+    // 24). The bits later generations gave a meaning (sort order, pointer flags) stay clear.
+    let (grow_sort, mode) = (tr.u(0xFF80_0000), tr.u(1 << 24));
+    let d1 = e(tr.b.bitwise_and(u, None, w1, grow_sort))?;
+    let d3 = e(tr.b.bitwise_and(u, None, w3, mode))?;
+    let (d0, d2, fixed) = (tr.u(0), tr.u(u32::MAX), tr.u(8 << 28 | 0x3FF));
+    let d3 = e(tr.b.bitwise_or(u, None, d3, fixed))?;
+    let desc = e(tr.b.composite_construct(v4u, None, [d0, d1, d2, d3]))?;
+    let set = *tr.bvh_set.get_or_insert_with(|| tr.b.ext_inst_import(crate::translate::BVH_SET));
+    let args = [desc, node, c.extent, c.origin, c.dir, c.inv].map(rspirv::dr::Operand::IdRef);
+    let whole = Call { kind: k5, ..*c };
+    let r = either(tr, split, &[v4u], &mut |tr| Ok(vec![arithmetic(tr, &whole)?]), &mut |tr| Ok(vec![e(tr.b.ext_inst(v4u, None, set, crate::translate::BVH_INTERSECT_RAY, args.clone()))?]))?[0];
+
+    let f = tr.t.f32;
+    let mut w = [0; 4];
+    for (k, x) in w.iter_mut().enumerate() {
+        *x = e(tr.b.composite_extract(u, None, r, [k as u32]))?;
     }
-    Ok(())
+    let (num, den) = (tr.to_f(w[0])?, tr.to_f(w[1])?);
+    let dist = e(tr.b.f_div(f, None, num, den))?;
+    let near = e(tr.b.f_ord_less_than_equal(b, None, dist, c.extent))?;
+    let inf = tr.f(f32::INFINITY);
+    let finite = e(tr.b.f_ord_less_than(b, None, dist, inf))?;
+    let hit = e(tr.b.logical_and(b, None, near, finite))?;
+    let (inf, one, z, k1, k8) = (tr.u(f32::INFINITY.to_bits()), tr.u(1f32.to_bits()), tr.u(0), tr.u(1), tr.u(8));
+    let num = e(tr.b.select(u, None, hit, w[0], inf))?;
+    let den = e(tr.b.select(u, None, hit, w[1], one))?;
+    let ids = e(tr.b.i_sub(u, None, w[2], c.kind))?;
+    let number = e(tr.b.bitwise_and(u, None, c.kind, k3))?;
+    let at = e(tr.b.i_mul(u, None, number, k8))?;
+    let id = e(tr.b.bit_field_u_extract(u, None, ids, at, k8))?;
+    let flag = e(tr.b.select(u, None, hit, k1, z))?;
+    let r2 = e(tr.b.select(u, None, c.weights, w[2], id))?;
+    let r3 = e(tr.b.select(u, None, c.weights, w[3], flag))?;
+    let fixed = e(tr.b.composite_construct(v4u, None, [num, den, r2, r3]))?;
+    let v4b = tr.b.type_vector(b, 4);
+    let tri = e(tr.b.composite_construct(v4b, None, [tri; 4]))?;
+    e(tr.b.select(v4u, None, tri, fixed, r))
 }
 
 /// Defines the module's intersection function (after the program's own function ended).

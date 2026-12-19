@@ -43,9 +43,9 @@ jobs:
       - name: Build setup-core
         shell: bash
         run: cargo build --locked -p setup-core
-      - name: Tests (setup-core, dsconfig)
+      - name: Tests (setup-core, dsconfig, ps5pkg)
         shell: bash
-        run: cargo test --locked -p setup-core -p dsconfig
+        run: cargo test --locked -p setup-core -p dsconfig -p ps5pkg
       # PriSm5 OS (crates/os, PriSm5's app): built and tested on all three, as packaged
       # (release.yml). Linux reads controllers through SDL3, built as release.yml does.
       - name: SDL3 (Linux, for PriSm5 OS)

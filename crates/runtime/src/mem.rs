@@ -689,6 +689,47 @@ fn a_granule_span_holds_the_read() {
     assert_eq!(rg_span(0x3_0002_0000, 0x1_0000), (0x3_0002_0000, 0x3_0003_0000), "exactly one");
 }
 
+/// Where the accessible memory that holds `from` ends, looked for up to `end` (at most `end`;
+/// `from` itself when it lies in none): `readable_span` without its limit of 64 mappings. Whole
+/// granules by the readability map, a word of 64 at a time and without the table's lock; where the
+/// map does not say "readable", the table decides.
+pub fn readable_to(from: u64, end: u64) -> u64 {
+    use std::sync::atomic::Ordering;
+    let mut a = from;
+    while a < end {
+        let g = a >> RG_SHIFT;
+        let i = (g % RG_LEAF_GRANULES as u64) as usize;
+        let leaf = RG.get((g / RG_LEAF_GRANULES as u64) as usize).map_or(std::ptr::null_mut(), |l| l.load(Ordering::Acquire));
+        // (Granules readable from this one on, within its word.)
+        let n = if leaf.is_null() { 0 } else { (!(unsafe { &*leaf }.ok[i / 64].load(Ordering::Acquire) >> (i % 64))).trailing_zeros().min(64 - (i % 64) as u32) as u64 };
+        if n != 0 {
+            a = (g + n) << RG_SHIFT;
+            continue;
+        }
+        match readable_span(a) {
+            Some((_, e)) if e > a => a = e,
+            _ => break,
+        }
+    }
+    a.min(end)
+}
+
+#[test]
+fn a_readable_run_passes_any_number_of_mappings() {
+    // (Granules far from what other tests map: bits only, the table holds nothing there.)
+    let base = 0x7f0_0000_0000u64 + 5 * RG_GRAN;
+    let g = base >> RG_SHIFT;
+    rg_set_range(g, g + 800, true, false);
+    let whole = base + 800 * RG_GRAN;
+    assert_eq!(readable_to(base, whole), whole, "50 MiB in pieces of 64 KiB (GTA VI's pool of vertices)");
+    assert_eq!(readable_to(base + 0x1234, base + 0x5678), base + 0x5678, "not past the end asked for");
+    assert_eq!(readable_to(base, whole + 0x1000), whole, "up to where nothing is mapped");
+    rg_set_range(g + 300, g + 301, false, false);
+    assert_eq!(readable_to(base, whole), base + 300 * RG_GRAN, "up to a hole");
+    assert_eq!(readable_to(base + 300 * RG_GRAN, whole), base + 300 * RG_GRAN, "none at the hole");
+    rg_set_range(g, g + 800, false, false);
+}
+
 /// `rg_readable`'s decided answer `b` (`DS_R2_CHECK=1`: checked against the
 /// table's: `readable_span`, else `mapped`).
 fn rg_checked(a: u64, len: u64, end: u64, b: bool) -> Option<bool> {
@@ -1014,7 +1055,7 @@ pub fn mapped_span(a: u64) -> Option<(u64, u64)> {
     st.find(a).filter(|v| v.kind != VmaKind::Reserved && v.prot != 0).map(|v| (v.start, v.end()))
 }
 
-pub static MEM: Mutex<MemState> = Mutex::new(MemState {
+pub static MEM: crate::memlock::Lock<MemState> = crate::memlock::Lock::new(MemState {
     vmas: BTreeMap::new(),
     dmem: BTreeMap::new(),
     flexible_used: 0,
@@ -3367,9 +3408,12 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
     // returns its slot. (Under the guard its mmap held every reader of the range 3-12 ms
     // more, waiting for the kernel's mm lock.)
     let t = std::time::Instant::now();
+    let mut step = crate::memlock::begin();
     let alias = sec::map_alias(addr, size, which, off);
     let alias_us = t.elapsed().as_micros();
+    crate::memlock::step(&mut step, "commit: alias");
     let _arm = crate::gpu::resident::remap_guard_for(addr, size);
+    crate::memlock::step(&mut step, "commit: arming guard");
     let t0 = std::time::Instant::now();
     let z0 = sec::zeroed_bytes();
     if let Err(e) = sec::map_new_view(addr, size, which, off, win_prot(prot)) {
@@ -3383,6 +3427,7 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
         return Err(MemError::HostFailure(0));
     }
     let t1 = std::time::Instant::now();
+    crate::memlock::step(&mut step, "commit: view");
     let [iso, map, zero, protect] = sec::VIEW_PHASES.with(|p| p.get());
     let slots = match alias {
         Ok(s) => 1u8 << s,
@@ -3392,6 +3437,7 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
         }
     };
     crate::gpu::resident::settled(addr, size);
+    crate::memlock::step(&mut step, "commit: settled");
     let total = t0.elapsed();
     if total.as_micros() >= 5_000 && COMMIT_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
         crate::info!("section commit {addr:#x}+{size:#x}: {} us under the mapping guard (view {} us: isolate {iso}, map {map}, zero {zero} for {} bytes, protect {protect}; settling {} us; the alias before it {alias_us} us)", total.as_micros(), (t1 - t0).as_micros(), sec::zeroed_bytes() - z0, t1.elapsed().as_micros());
@@ -3404,19 +3450,25 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
 fn section_release(v: &Vma) {
     crate::gpu::track::remapped(v.start, v.size, crate::gpu::track::REMAP_DECOMMIT);
     repaged(v.start, v.size);
+    let mut t = crate::memlock::begin();
     {
         let _readers_out = GUEST_READERS.write();
+        crate::memlock::step(&mut t, "release: readers out");
         let _arm = crate::gpu::resident::remap_guard_for(v.start, v.size);
+        crate::memlock::step(&mut t, "release: arming guard");
         if let Err(e) = crate::sections::unmap_view(v.start) {
             crate::warn!("mem: {e}");
         }
+        crate::memlock::step(&mut t, "release: view");
         crate::gpu::resident::settled(v.start, v.size);
+        crate::memlock::step(&mut t, "release: settled");
     }
     for slot in 0..crate::sections::ALIAS_SLOTS as u8 {
         if v.slots & (1 << slot) != 0 {
             crate::sections::alias_unref(v.start, v.size, slot, crate::gpu::imports_may_cover);
         }
     }
+    crate::memlock::step(&mut t, "release: alias");
     if v.kind != VmaKind::Direct {
         crate::sections::anon_free(v.off, v.size);
     }
@@ -4056,6 +4108,37 @@ mod tests {
         }
         let g2 = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
         assert!(!revalidate(&mut runs, g1, g2), "changes no longer all known");
+    }
+
+    /// Memory mapped in 800 pieces: `readable_span` ends after 64 more than the first,
+    /// `readable_to` does not, with the readability map made or with the table alone.
+    #[test]
+    fn a_buffer_mapped_in_many_pieces_is_readable_to_its_end() {
+        let (a, n) = (0x7F0_4000_0000u64, 800u64);
+        let end = a + n * RG_GRAN;
+        {
+            let mut st = MEM.lock();
+            for k in 0..n {
+                let start = a + k * RG_GRAN;
+                st.vmas.insert(start, Vma { start, size: RG_GRAN, kind: VmaKind::Direct, prot: 0x30, phys: 0, mtype: 0, name: "test".into(), slots: 0, off: 0, born: 0 });
+            }
+            bump_gen(a, end);
+        }
+        assert_eq!(readable_span(a), Some((a, a + 65 * RG_GRAN)), "what ended a binding after about 4 MiB");
+        assert_eq!(rg_readable(a, RG_GRAN), Some(false), "the map not made yet");
+        assert_eq!(readable_to(a, end), end, "by the table");
+        MEM.lock().rg_update(a, end);
+        assert_eq!(readable_to(a, end), end, "by the map");
+        assert_eq!(readable_to(a, end + 0x10_0000), end, "and no further");
+        {
+            let mut st = MEM.lock();
+            for k in 0..n {
+                st.vmas.remove(&(a + k * RG_GRAN));
+            }
+            st.rg_update(a, end);
+            bump_gen(a, end);
+        }
+        assert_eq!(readable_to(a, end), a, "gone again");
     }
 
     /// `vma_bounds` answers as the mapping table does, and a mapping change
