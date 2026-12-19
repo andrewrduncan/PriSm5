@@ -277,6 +277,8 @@ pub fn push_stream_ch(id: usize, grain: Vec<f32>, channels: usize, depth: usize)
                 crate::warn!("audio: the output device took no sound for {} ms: stream {id}'s grains are let go unheard until it does", patience.as_millis());
             }
             s[id].grains.pop_front();
+            // (What the device had taken of it belongs to it, not to the grain behind.)
+            s[id].offset = 0;
             UNHEARD_GRAINS.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -580,6 +582,26 @@ mod movie_tests {
         assert!(t.elapsed() >= std::time::Duration::from_millis(450), "{:?}", t.elapsed());
         assert_eq!(super::UNHEARD_GRAINS.load(std::sync::atomic::Ordering::Relaxed) - before, 4);
         assert_eq!(super::queued_grains(id), 2);
+        super::DEVICE_STALLED.store(false, std::sync::atomic::Ordering::Relaxed);
+        super::mixer().streams.lock()[id] = super::Stream::default();
+    }
+
+    /// A grain let go half heard leaves nothing of its position to the one behind it (a shorter
+    /// one would have been read past its end).
+    #[test]
+    fn a_grain_let_go_half_heard_leaves_no_offset() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = super::MIXER.set(super::Mixer { streams: parking_lot::Mutex::new(Vec::new()), cv: parking_lot::Condvar::new() });
+        let id = super::new_stream();
+        super::push_stream(id, vec![0.25; 960], 2); // 480 frames
+        let mut out = [0.0; 600];
+        super::mix_into(&mut out, 300, 2); // 300 of them heard
+        super::push_stream(id, vec![0.5; 512], 2); // 256 frames behind it
+        super::push_stream(id, vec![0.75; 512], 2); // no room: the first goes unheard
+        assert_eq!(super::mixer().streams.lock()[id].offset, 0);
+        let mut out = [0.0; 512];
+        super::mix_into(&mut out, 256, 2);
+        assert!(out.iter().all(|v| *v == 0.5), "{:?}", &out[..4]);
         super::DEVICE_STALLED.store(false, std::sync::atomic::Ordering::Relaxed);
         super::mixer().streams.lock()[id] = super::Stream::default();
     }
