@@ -492,7 +492,9 @@ pub mod tune {
     /// (`Exec::skip_free`). 1: every queue's, and a wait on a label of the batch's own asks for
     /// the barrier instead of recording it (recorded, it is what most of the barriers that guard
     /// nothing come right after); 2: the same on the graphics queue alone; 3: every queue's, such
-    /// waits as without the switch. (1 at GTA VI's prison window: 2.4 flips/s instead of
+    /// waits as without the switch; 4: every queue's such waits ask for the barrier, as the title's
+    /// own flushes do, and none is left out: the order stays, only two barriers in a row with no
+    /// work between them become one. (1 at GTA VI's prison window: 2.4 flips/s instead of
     /// 12.3, its ray tracing trees built from arguments not there yet, on the compute queues.)
     #[inline]
     pub fn skip_free() -> u64 {
