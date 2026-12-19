@@ -12827,7 +12827,7 @@ impl BindClock {
     fn start() -> Option<BindClock> {
         let trace = super::timeline::detail_mark();
         let measured = laps();
-        (measured || trace.is_some()).then(|| BindClock { trace, measured, last: unsafe { core::arch::x86_64::_rdtsc() }, acc: [0; 13] })
+        (measured || trace.is_some()).then(|| BindClock { trace, measured, last: crate::hostarch::cycles(), acc: [0; 13] })
     }
 
     fn mark(c: &mut Option<BindClock>, k: usize) {
@@ -12838,7 +12838,7 @@ impl BindClock {
                 c.trace = super::timeline::detail_mark();
             }
             if c.measured {
-                let now = unsafe { core::arch::x86_64::_rdtsc() };
+                let now = crate::hostarch::cycles();
                 c.acc[k] += now.wrapping_sub(c.last);
                 c.last = now;
             }
@@ -12856,7 +12856,7 @@ impl Drop for BindClock {
     fn drop(&mut self) {
         super::timeline::detail_lap(self.trace, "bind/images and samplers");
         if !self.measured { return; }
-        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        let now = crate::hostarch::cycles();
         self.acc[10] += now.wrapping_sub(self.last);
         self.acc[12] += 1;
         let k = BIND_PLACE.with(|f| f.get()) as usize;
@@ -12917,7 +12917,7 @@ struct PreClock {
 
 impl PreClock {
     fn start() -> Option<PreClock> {
-        laps().then(|| PreClock { t0: unsafe { core::arch::x86_64::_rdtsc() }, k: 0 })
+        laps().then(|| PreClock { t0: crate::hostarch::cycles(), k: 0 })
     }
 
     fn set(c: &mut Option<PreClock>, k: usize) {
@@ -12929,7 +12929,7 @@ impl PreClock {
 
 impl Drop for PreClock {
     fn drop(&mut self) {
-        let dt = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(self.t0);
+        let dt = crate::hostarch::cycles().wrapping_sub(self.t0);
         // (A call outside a stage's binding counts in the class of the
         // stage bound last.)
         let c = BIND_PLACE.with(|f| f.get()) as usize;
@@ -13363,7 +13363,7 @@ fn sync_part(k: usize, t: &mut u64) {
     if *t == 0 {
         return;
     }
-    let now = unsafe { core::arch::x86_64::_rdtsc() };
+    let now = crate::hostarch::cycles();
     let d = now.wrapping_sub(*t);
     *t = now;
     SYNC_PARTS_LOCAL.with(|c| {
@@ -15153,7 +15153,7 @@ fn join_fine_on() -> bool {
 #[inline]
 fn tsc() -> u64 {
     if join_fine_on() {
-        unsafe { core::arch::x86_64::_rdtsc() }
+        crate::hostarch::cycles()
     } else {
         0
     }
@@ -18069,9 +18069,9 @@ impl Exec {
         }
         if laps() {
             PLACE_HOW.with(|c| c.set(2));
-            let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+            let t0 = crate::hostarch::cycles();
             let r = self.fe2_place_memo(base, size, written);
-            place_memo_time(PLACE_HOW.with(|c| c.get()), unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+            place_memo_time(PLACE_HOW.with(|c| c.get()), crate::hostarch::cycles().wrapping_sub(t0));
             return r;
         }
         self.fe2_place_memo(base, size, written)
@@ -18422,22 +18422,22 @@ impl Exec {
             }
             None => false,
         };
-        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let t0 = crate::hostarch::cycles();
         let r = self.fe2_place_inner(base, size, written);
         if same {
-            super::fe2::note_repeat_cycles(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+            super::fe2::note_repeat_cycles(crate::hostarch::cycles().wrapping_sub(t0));
         }
-        super::fe2::note_place(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+        super::fe2::note_place(crate::hostarch::cycles().wrapping_sub(t0));
         r
     }
 
     fn fe2_place_inner(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
         use super::resident::{MIRROR_BASE, PAGE};
         // (Parts timed for `DS_FE2_CALLERS`.)
-        let tsc = || if super::fe2::callers_on() { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
+        let tsc = || if super::fe2::callers_on() { crate::hostarch::cycles() } else { 0 };
         let t0 = tsc();
         let lp = laps();
-        let rd = || if lp { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
+        let rd = || if lp { crate::hostarch::cycles() } else { 0 };
         let m0 = rd();
         let (mbuf, _) = super::resident::mirror_buffer()?;
         let end = base.checked_add(size)?;
@@ -18622,7 +18622,7 @@ impl Exec {
             self.submit_behind(s);
         }
         if lp {
-            miss_parts(m1.wrapping_sub(m0), m2.wrapping_sub(m1), super::fe2::last_fine(), unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(m2));
+            miss_parts(m1.wrapping_sub(m0), m2.wrapping_sub(m1), super::fe2::last_fine(), crate::hostarch::cycles().wrapping_sub(m2));
         }
         if t0 != 0 {
             super::fe2::note_place_parts(t1.wrapping_sub(t0), t2.wrapping_sub(t1), tb, tsc().wrapping_sub(t3));
@@ -18692,7 +18692,7 @@ impl Exec {
     fn fe2_gpu_ranges_in(&mut self, found: &shaders::Found, addr: u64, user: &[u32], loads: &mut Vec<(u64, u64)>, ranges: &mut Vec<(u64, u64)>, reads: &mut Vec<(u64, u64)>) -> Result<(), usize> {
         use super::resident::PAGE;
         // (Parts timed with `DS_STEP_LAPS`: `F3_LAPS`.)
-        let tsc = || if laps() { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
+        let tsc = || if laps() { crate::hostarch::cycles() } else { 0 };
         let t0 = tsc();
         let r = shaders::gpu_chain_ranges(addr, &found.tr.plan, &found.tr.spec, user, loads, ranges, reads);
         let t1 = tsc();
@@ -19617,7 +19617,7 @@ impl Exec {
         let off = self.pre_used.next_multiple_of(self.ring_align);
         let Some((src, start, _)) = span(al, n) else { return None };
         // (Profiling: why no shared copy served it; left out of the clock.)
-        let t_why = clk.as_ref().map(|_| unsafe { core::arch::x86_64::_rdtsc() });
+        let t_why = clk.as_ref().map(|_| crate::hostarch::cycles());
         let why = if !profiling() {
             0
         } else if share {
@@ -19626,7 +19626,7 @@ impl Exec {
             9
         };
         if let (Some(c), Some(t)) = (clk.as_mut(), t_why) {
-            c.t0 = c.t0.wrapping_add(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t));
+            c.t0 = c.t0.wrapping_add(crate::hostarch::cycles().wrapping_sub(t));
         }
         let shared = if share { super::precache::insert(base, size, n) } else { None };
         // The batch's own segment for copies not shared.
@@ -21388,9 +21388,9 @@ impl Exec {
         if !laps() {
             return self.sync_for(reads, why);
         }
-        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let t0 = crate::hostarch::cycles();
         let r = self.sync_for(reads, why);
-        sync_time(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+        sync_time(crate::hostarch::cycles().wrapping_sub(t0));
         r
     }
 
@@ -21469,7 +21469,7 @@ impl Exec {
 
     fn sync_for_full(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
         self.sync_why = why;
-        let mut tp = if laps() { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
+        let mut tp = if laps() { crate::hostarch::cycles() } else { 0 };
         self.sync_t = tp;
         // (Front end 4's held pages read on the CPU: released first.)
         super::fe2::c4_release_reads(reads);

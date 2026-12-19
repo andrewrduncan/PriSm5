@@ -37,8 +37,17 @@ use crate::platform::os::Win32::System::Memory::*;
 // needs it on the Mac.
 pub const GUEST_BASE: u64 = 0x3_0000_0000; // 12 GiB
 pub const GUEST_END: u64 = 0x800_0000_0000; // 8 TiB (the title reserves ~1 TiB for virtual textures)
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub const MODULE_BASE: u64 = 0x8_0000_0000; // eboot image base (matches reference loaders)
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub const MODULE_END: u64 = 0x10_0000_0000;
+/// (Native arm64 macOS: the host holds about [6, 448) GiB and the allocator two ~12 GiB ranges
+/// above that, so the modules go at 1 TiB. Their code runs translated, which works at any
+/// address: `recomp`.)
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const MODULE_BASE: u64 = 0x100_0000_0000;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const MODULE_END: u64 = 0x108_0000_0000;
 /// The application area: where a title's fixed and hinted mappings go (from here up).
 pub const MMAP_BASE: u64 = 0x10_0000_0000;
 /// Mappings without an address go first in the system-managed area below the executable, as
@@ -1629,7 +1638,9 @@ pub fn reserve_guest_around_refused(placeholder: bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let (win, shift) = (mixed_window(), mixed_shift());
     let mut refused = 0usize;
-    if !probe_refused_as(GUEST_BASE, GUEST_END, win, shift, &mut refused, placeholder) || refused == 0 || mixed_hole(MODULE_BASE) {
+    // (The modules' range must be free: on native ARM macOS it is above the host's, `MODULE_BASE`.)
+    let module_needed = true;
+    if !probe_refused_as(GUEST_BASE, GUEST_END, win, shift, &mut refused, placeholder) || refused == 0 || (module_needed && mixed_hole(MODULE_BASE)) {
         MIXED_HOLES.iter().for_each(|b| b.store(0, Relaxed));
         return false;
     }

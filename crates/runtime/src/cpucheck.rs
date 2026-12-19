@@ -7,7 +7,9 @@
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
-/// The extensions the game's code uses that a processor may lack, by name.
+/// The extensions the game's code uses that a processor may lack, by name (a build for another
+/// architecture runs no title code: x86-64 itself is missing).
+#[cfg(target_arch = "x86_64")]
 fn missing() -> Vec<&'static str> {
     let need = [
         ("AVX", std::arch::is_x86_feature_detected!("avx")),
@@ -27,7 +29,16 @@ fn missing() -> Vec<&'static str> {
     need.iter().filter(|(n, ok)| !ok || pretend.eq_ignore_ascii_case(n)).map(|(n, _)| *n).collect()
 }
 
+/// A build for another architecture runs no title code: its GPU-only modes (conformance,
+/// replay, the GPU process) need no check, and the title's own machinery stops where it starts
+/// (`hostarch::no_title_code`).
+#[cfg(not(target_arch = "x86_64"))]
+pub fn check() {
+    crate::info!("CPU: {} build: no title code runs here (GPU-only modes)", std::env::consts::ARCH);
+}
+
 /// Checks the processor; without what the game needs the player is told and the game ends.
+#[cfg(target_arch = "x86_64")]
 pub fn check() {
     let m = missing();
     if m.is_empty() {
@@ -46,7 +57,10 @@ pub fn check() {
 /// Whether the processor has SSE4A (`DS_NO_SSE4A=1` takes it as missing: the rewrite tested on
 /// an AMD processor).
 pub fn sse4a() -> bool {
-    std::env::var("DS_NO_SSE4A").ok().as_deref() != Some("1") && std::arch::is_x86_feature_detected!("sse4a")
+    #[cfg(target_arch = "x86_64")]
+    return std::env::var("DS_NO_SSE4A").ok().as_deref() != Some("1") && std::arch::is_x86_feature_detected!("sse4a");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
 }
 
 fn xmm_index(r: Register) -> Option<u32> {

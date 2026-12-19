@@ -109,6 +109,7 @@ fn camdump_once(rdi: u64, rsi: u64, frame: u64) {
     crate::info!("viewdump: frame {frame}: followed {}", followed.join(", "));
 }
 
+guest! {
 /// eboot+0x9ed8d0 entry: rdi the view, rsi the scale pair, edx the phase count.
 pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
@@ -150,6 +151,7 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
         let caller = unsafe { *(r(4) as *const u64) };
         crate::info!("jitter: call {n} from eboot+{:#x}: index {} of {} -> {:+.4}, {:+.4} px (scale {:.6}, {:.6})", caller.wrapping_sub(base), j.index, j.phases, j.x, j.y, j.scale.0, j.scale.1);
     }
+}
 }
 
 /// The function's result for these arguments, in pixels; None where it returns no jitter.

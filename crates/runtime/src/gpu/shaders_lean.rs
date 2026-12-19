@@ -381,24 +381,24 @@ pub(super) fn prepare(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash:
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+    let t0 = crate::hostarch::cycles();
     let r = RES_SPECS.with(|r| {
         let mut specs = r.borrow_mut();
         prepare_with(addr, insts, code_hash, user, stage, user_sgprs, user_base, tkey, &mut specs)
     });
     if r.is_some() {
-        time(0, unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+        time(0, crate::hostarch::cycles().wrapping_sub(t0));
         if twice_on() {
             // The same preparation again on warm caches: what it costs without its misses.
             PHASE_FIRST.with(|c| c.set(false));
-            let t1 = unsafe { core::arch::x86_64::_rdtsc() };
+            let t1 = crate::hostarch::cycles();
             let r2 = RES_SPECS.with(|r| {
                 let mut specs = r.borrow_mut();
                 prepare_with(addr, insts, code_hash, user, stage, user_sgprs, user_base, tkey, &mut specs)
             });
             PHASE_FIRST.with(|c| c.set(true));
             if r2.is_some() {
-                time(3, unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t1));
+                time(3, crate::hostarch::cycles().wrapping_sub(t1));
             }
         }
     }
@@ -471,7 +471,7 @@ pub fn reset_cycles() {
 fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], stage: Stage, user_sgprs: u16, user_base: u16, tkey: u64, specs: &mut Vec<ResSpec>) -> Option<Result<Prepared, String>> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ShaderPrepare);
     let phases = twice_on() && PHASE_FIRST.with(|c| c.get());
-    let mut tp = if phases { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
+    let mut tp = if phases { crate::hostarch::cycles() } else { 0 };
     let mut detail = super::super::timeline::detail_mark();
     let mut mark = |k: usize| {
         if detail.is_some() {
@@ -480,7 +480,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             detail = super::super::timeline::detail_mark();
         }
         if phases {
-            let t = unsafe { core::arch::x86_64::_rdtsc() };
+            let t = crate::hostarch::cycles();
             PHASE_LOCAL.with(|c| {
                 let mut v = c.get();
                 v[k] += t.wrapping_sub(tp);

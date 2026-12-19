@@ -60,15 +60,10 @@ impl Timer {
         #[cfg(unix)]
         if tsc() && !super::timeline::on() && !super::exec::profiling_on() {
             static INVARIANT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            // __cpuid required unsafe on older supported toolchains.
-            #[allow(unused_unsafe)]
-            let invariant = *INVARIANT.get_or_init(|| unsafe {
-                core::arch::x86_64::__cpuid(0x80000000).eax >= 0x80000007 &&
-                core::arch::x86_64::__cpuid(0x80000007).edx & (1 << 8) != 0
-            });
+            let invariant = *INVARIANT.get_or_init(crate::hostarch::constant_rate_cycles);
             if invariant {
                 if let Some(hz) = crate::hle::kernel::time::initialized_tsc_hz().filter(|&h| h > 0) {
-                    return Self::Tsc { start: unsafe { core::arch::x86_64::_rdtsc() }, ns_per_tick: 1e9 / hz as f64 };
+                    return Self::Tsc { start: crate::hostarch::cycles(), ns_per_tick: 1e9 / hz as f64 };
                 }
             }
         }
@@ -79,7 +74,7 @@ impl Timer {
         match *self {
             Self::Host(t) => t.elapsed(),
             #[cfg(unix)]
-            Self::Tsc { start, ns_per_tick } => ticks_elapsed(start, unsafe { core::arch::x86_64::_rdtsc() }, ns_per_tick),
+            Self::Tsc { start, ns_per_tick } => ticks_elapsed(start, crate::hostarch::cycles(), ns_per_tick),
         }
     }
 }

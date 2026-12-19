@@ -15,7 +15,7 @@ enum Change {
     Insert { at: usize, code: fn(counter: u64) -> Vec<u8> },
     /// A host function called with the registers before the instructions
     /// `at` bytes into `from` (`patch::Patcher::hook`).
-    Hook { at: usize, handler: extern "sysv64" fn(*const u64, u32) },
+    Hook { at: usize, handler: guest_ty!(fn(*const u64, u32)) },
 }
 
 struct Fix {
@@ -647,6 +647,11 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             None => std::env::var_os(n).is_none(),
         };
         if f.only_with.is_some_and(|v| v.split('|').all(unmet)) {
+            continue;
+        }
+        // (`DS_TITLEFIX_OFF=<name part>,...` (diagnosis): the fixes whose names hold one left out.)
+        if std::env::var("DS_TITLEFIX_OFF").is_ok_and(|v| v.split(',').any(|x| !x.is_empty() && f.name.contains(x))) {
+            crate::info!("title fix '{}': left out (DS_TITLEFIX_OFF)", f.name);
             continue;
         }
         if p.image.get(f.offset..f.offset + f.from.0).map(fnv1a) != Some(f.from.1) {

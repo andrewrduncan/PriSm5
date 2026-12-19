@@ -628,7 +628,7 @@ fn execute(s: &Submission) -> (i32, u32) {
                     let (b1, _, a, v) = fixed_fields(take(REC_FIXED)?);
                     let value = match opc {
                         op::WRITE_ADDR => v,
-                        op::WRITE_ADDR_TIME => unsafe { core::arch::x86_64::_rdtsc() },
+                        op::WRITE_ADDR_TIME => crate::hostarch::cycles(),
                         op::WRITE_ADDR_COUNTER => COUNTERS[b1 as usize].load(Ordering::Acquire) as u64,
                         _ => {
                             let lo = COUNTERS[b1 as usize].load(Ordering::Acquire) as u64;

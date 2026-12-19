@@ -321,6 +321,7 @@ fn own_flip(ring: i32) -> u64 {
     flip + if ahead == 0 { 8 } else { ahead as u64 }
 }
 
+guest! {
 /// Diagnosis hook at CRenderContext::SubmitAndFlip's entry (rdi the context, esi the frame's
 /// number, edx the display buffer, rbx the caller's submit object).
 pub extern "sysv64" fn submit_hook(regs: *const u64, _arg: u32) {
@@ -354,7 +355,9 @@ pub extern "sysv64" fn submit_hook(regs: *const u64, _arg: u32) {
         crate::gpu::FRAMES.load(Relaxed)
     );
 }
+}
 
+guest! {
 /// After the title's frame step returned (eboot+0xb27f7c: `mov rax,[rbx+28E8h]`; rbx the
 /// application object, r13b the title's own "one fixed step" request).
 pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
@@ -469,6 +472,7 @@ pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
     while s.recs.len() > 16384 {
         s.recs.pop_front();
     }
+}
 }
 
 /// The frame steps since the last report (control `gamestep`), counted afresh: frames, game

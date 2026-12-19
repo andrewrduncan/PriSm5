@@ -2374,6 +2374,8 @@ fn timed_options(seq: u64, note: String) -> Feedback {
             };
             let off = ns(libc::CLOCK_MONOTONIC) - ns(libc::CLOCK_UPTIME_RAW);
             crate::gpu::timeline::host_span("GPU (Metal)", (t0 * 1e9) as i64 + off, (t1 * 1e9) as i64 + off, format!("#{seq}{note}"));
+            // (Its feedback's delivery after the GPU's end: how late the host learns of it.)
+            crate::gpu::timeline::host_span("GPU feedback", (t1 * 1e9) as i64 + off, ns(libc::CLOCK_MONOTONIC), format!("#{seq}"));
         }
     });
     unsafe { o.addFeedbackHandler(block2::RcBlock::as_ptr(&handler)) };

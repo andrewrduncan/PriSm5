@@ -392,6 +392,8 @@ fn run() -> Result<(), String> {
     if pb_check.as_deref() == Some("probe") { gpu::pcache::set_read_only(); }
     gpu::pcache::set_dir(shaders.join("pipelines"));
     gpu::trcache::set_dir(shaders.join("translations"));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    crate::native::set_cache_dir(shaders.join("code").join(&game.id));
     gpu::precompile::set_store(shaders.join("shader-specs.txt"));
     gpu::capture::init_from_env();
     info!("Linux whole-run recording: {}", gpu::par::whole_run());
@@ -464,6 +466,11 @@ fn run() -> Result<(), String> {
         if !patched.fs_unknown.is_empty() {
             return Err(format!("{} has {} unpatched FS instructions; refusing execution with host FS active", m.name, patched.fs_unknown.len()));
         }
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        crate::native::bind_hle();
+        crate::native::bind_host(hle::kernel::misc::rtld_exit_fn());
     }
     let unresolved = hle::UNRESOLVED.read();
     let mut imports: Vec<_> = unresolved.iter().map(|u| format!("{} [{}] imported by {}", hle::describe_nid(&u.nid), u.lib, u.importer)).collect();
