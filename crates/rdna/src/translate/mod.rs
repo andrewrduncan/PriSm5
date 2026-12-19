@@ -6186,7 +6186,105 @@ pub fn whole_wave_pcs(code: &[Inst]) -> crate::HashSet<u32> {
             }
         }
     }
+    widened_past_block(code, &mut out);
     out
+}
+
+/// [`whole_wave_pcs`] past the block of the write. Out of lockstep a lane that a branch sends on
+/// (its own bit of EXEC or VCC is off) is not there until the branch's target, and a lane that
+/// left a loop is not in its later turns: an EXEC write between that may turn such a lane on
+/// widens EXEC past the lanes present for everything up to where the outermost such branch
+/// comes down (or its loop ends), whichever block that is in. Not a write that gives back a mask
+/// taken after those branches (`s_or` or `s_xor exec, exec, s` or a move from `s`, `s` written last by a
+/// saveexec, a move from EXEC or a compare, with no way into the code between that passes the
+/// taking by): the lanes it turns on were on after the branches, so they are there.
+fn widened_past_block(code: &[Inst], out: &mut crate::HashSet<u32>) {
+    let is_exec = |r: u16| r == crate::OP_EXEC_LO || r == crate::OP_EXEC_HI;
+    // (from, to, loop): a forward branch at `from` to `to` (the code between is skipped), or a
+    // loop from its head `from` to the instruction after its backward branch.
+    let mut regions: Vec<(u32, u32, bool)> = Vec::new();
+    for (k, i) in code.iter().enumerate() {
+        let Some(t) = i.branch_target() else { continue };
+        if t > i.pc {
+            regions.push((i.pc, t, false));
+        } else {
+            regions.push((t, code.get(k + 1).map_or(i.pc + 4, |n| n.pc), true));
+        }
+    }
+    if regions.is_empty() {
+        return;
+    }
+    let holds = |&(from, to, lp): &(u32, u32, bool), pc: u32| if lp { from <= pc && pc < to } else { from < pc && pc < to };
+    for (k, i) in code.iter().enumerate() {
+        let n = i.base_name().unwrap_or("");
+        let writes_exec = matches!(i.enc, Enc::Sop1 | Enc::Sop2) && is_exec(i.sdst());
+        if !(writes_exec || n.contains("saveexec")) {
+            continue;
+        }
+        let narrows = matches!(
+            n,
+            "s_and_saveexec_b64" | "s_and_saveexec_b32" | "s_andn2_b64" | "s_andn2_b32" | "s_and_b64" | "s_and_b32" | "s_andn2_saveexec_b64" | "s_andn2_saveexec_b32" | "s_andn1_saveexec_b64" | "s_andn1_saveexec_b32"
+        );
+        if narrows {
+            continue;
+        }
+        let around: Vec<&(u32, u32, bool)> = regions.iter().filter(|r| holds(r, i.pc)).collect();
+        if around.is_empty() {
+            continue;
+        }
+        let saved = match (n, i.enc) {
+            // (EXEC with a mask: no lane but EXEC's and the mask's. The exclusive or is a waterfall
+            // loop's step to the lanes left, `s_xor_b64 exec, exec, s`.)
+            ("s_or_b64" | "s_or_b32" | "s_xor_b64" | "s_xor_b32", Enc::Sop2) if is_exec(i.ssrc0()) && i.ssrc1() < crate::OP_EXEC_LO => Some(i.ssrc1()),
+            ("s_or_b64" | "s_or_b32" | "s_xor_b64" | "s_xor_b32", Enc::Sop2) if is_exec(i.ssrc1()) && i.ssrc0() < crate::OP_EXEC_LO => Some(i.ssrc0()),
+            ("s_mov_b64" | "s_mov_b32", Enc::Sop1) if i.ssrc0() < crate::OP_EXEC_LO => Some(i.ssrc0()),
+            _ => None,
+        };
+        let given_back = saved.is_some_and(|r| {
+            let writes = |x: &Inst| may_write_sgpr(x, r) || n.ends_with("_b64") && may_write_sgpr(x, r + 1);
+            // (The mask with lanes taken out of it, `s_andn2 r, r, x`, `s_and r, r, x`: no lane more.)
+            let narrows_itself = |x: &Inst| {
+                x.enc == Enc::Sop2
+                    && x.sdst() == r
+                    && match x.base_name() {
+                        Some("s_andn2_b64" | "s_andn2_b32") => x.ssrc0() == r,
+                        Some("s_and_b64" | "s_and_b32") => x.ssrc0() == r || x.ssrc1() == r,
+                        _ => false,
+                    }
+            };
+            // (Where the mask was taken: its last writer that is not such a narrowing.)
+            let Some(at) = code[..k].iter().rposition(|x| writes(x) && !narrows_itself(x)) else { return false };
+            let w = &code[at];
+            let wn = w.base_name().unwrap_or("");
+            let of_exec = wn.contains("saveexec") && w.sdst() == r || matches!(wn, "s_mov_b64" | "s_mov_b32") && is_exec(w.ssrc0()) || matches!(w.enc, Enc::Vopc);
+            // A loop that keeps its lanes in the mask (a waterfall: `s_mov s, exec` before it; in
+            // it `s_andn2 s, s, exec`, `s_mov exec, s`, `s_cbranch_execnz` back): the lanes that
+            // go round again are the mask's, the mask only loses lanes in the loop, and there is
+            // no other way out of the loop or into it. A lane the mask turns on is in the loop.
+            let kept = |&&(head, to, lp): &&(u32, u32, bool)| {
+                let inside = |pc: u32| head <= pc && pc < to;
+                let Some(back) = code.iter().rposition(|x| inside(x.pc)) else { return false };
+                let exec_at_back = code[..back].iter().rev().take_while(|x| inside(x.pc)).find(|x| may_write_sgpr(x, crate::OP_EXEC_LO) || may_write_sgpr(x, crate::OP_EXEC_HI));
+                lp && w.pc < head
+                    && matches!(code[back].base_name(), Some("s_cbranch_execz" | "s_cbranch_execnz"))
+                    && exec_at_back.is_some_and(|x| matches!(x.base_name(), Some("s_mov_b64" | "s_mov_b32")) && x.ssrc0() == r)
+                    && code.iter().filter(|x| inside(x.pc)).all(|x| !writes(x) || narrows_itself(x))
+                    && code.iter().enumerate().all(|(m, b)| m == back || b.branch_target().is_none_or(|t| inside(b.pc) == inside(t)))
+            };
+            // (The latest point a lane may have left at: the branches' own pcs, the loops' heads.)
+            let left_at = around.iter().filter(|r| !kept(r)).map(|r| r.0).max();
+            let back_of_kept = |b: &Inst| around.iter().filter(|r| kept(r)).any(|r| b.branch_target() == Some(r.0) && r.0 <= b.pc && b.pc < r.1);
+            // (No way in between the taking and the giving back but from between them.)
+            let straight = code.iter().all(|b| b.branch_target().is_none_or(|t| !(w.pc < t && t <= i.pc) || w.pc < b.pc && b.pc < i.pc) || back_of_kept(b));
+            of_exec && left_at.is_none_or(|l| w.pc > l) && straight
+        });
+        if given_back {
+            continue;
+        }
+        let from = around.iter().filter(|r| r.2).map(|r| r.0).min().map_or(i.pc + 1, |h| h.min(i.pc + 1));
+        let to = around.iter().map(|r| r.1).max().unwrap_or(i.pc);
+        out.extend(code.iter().filter(|x| from <= x.pc && x.pc < to && x.pc != i.pc).map(|x| x.pc));
+    }
 }
 
 /// EXEC at the start of a dispatch sized in threads (`Spec::partial`): on in the lanes whose
@@ -10604,6 +10702,60 @@ pub(crate) mod tests {
         for id in ids {
             assert!(exact.contains(&Operand::IdRef(id)), "%{id} may be contracted");
         }
+    }
+
+    /// [`whole_wave_pcs`] follows a widened EXEC past its block, to where the lanes that left at
+    /// a branch come back; a mask taken after that branch and given back is no widening.
+    #[test]
+    fn a_widened_exec_lasts_until_the_lanes_come_back() {
+        let wide = |words: &[u32]| whole_wave_pcs(&crate::decode_program(words).unwrap());
+        // s_and_saveexec_b64 s0, vcc; s_cbranch_execz done; s_mov_b64 exec, -1; s_branch x;
+        // x: v_mov_b32 v1, v2; done: s_endpgm
+        let words = [0xbe80246a, 0xbf880003, 0xbefe04c1, 0xbf820000, 0x7e020302, 0xbf810000];
+        let names: Vec<_> = crate::decode_program(&words).unwrap().iter().filter_map(|i| i.name().map(str::to_string)).collect();
+        assert_eq!(names, ["s_and_saveexec_b64", "s_cbranch_execz", "s_mov_b64", "s_branch", "v_mov_b32", "s_endpgm"]);
+        let w = wide(&words);
+        assert!(w.contains(&12) && w.contains(&16) && !w.contains(&20), "the block after the widening is whole-wave code too: {w:?}");
+        // A move from a mask saved before the branch widens as well: s_mov_b64 exec, s0.
+        let w = wide(&[0xbe80246a, 0xbf880003, 0xbefe0400, 0xbf820000, 0x7e020302, 0xbf810000]);
+        assert!(w.contains(&16), "{w:?}");
+        // An inner if gives back the mask it took inside the outer one: s_and_saveexec_b64 s0, vcc;
+        // s_cbranch_execz end0; s_and_saveexec_b64 s2, vcc; s_cbranch_execz end1; v_mov_b32;
+        // end1: s_or_b64 exec, exec, s2; s_branch next; next: v_mov_b32; end0: s_or_b64 exec, exec, s0
+        let w = wide(&[0xbe80246a, 0xbf880006, 0xbe82246a, 0xbf880001, 0x7e020302, 0x88fe027e, 0xbf820000, 0x7e020302, 0x88fe007e, 0xbf810000]);
+        assert!(w.contains(&24) && !w.contains(&28), "{w:?}");
+    }
+
+    /// A waterfall loop keeps its lanes in a mask taken before it: the mask given back to EXEC
+    /// in the loop is no widening; one written anew in the loop is.
+    #[test]
+    fn a_waterfall_gives_back_only_its_own_lanes() {
+        use crate::asm::{Asm, Src::*};
+        let exec = crate::OP_EXEC_LO;
+        let program = |anew: bool| {
+            let mut a = Asm::new();
+            a.sop1("s_mov_b64", 20, Code(exec));
+            let top = a.words().len() as i32;
+            a.vop1("v_readfirstlane_b32", 8, V(4));
+            a.vopc("v_cmpx_eq_u32", S(8), 4);
+            a.vop1("v_mov_b32", 5, V(4));
+            if anew {
+                a.sop1("s_mov_b64", 20, I(-1));
+            }
+            a.sop2("s_andn2_b64", 20, S(20), Code(exec));
+            a.sop1("s_mov_b64", exec, S(20));
+            a.sopp("s_cbranch_execnz", (top - (a.words().len() as i32 + 1)) as i16 as u16);
+            a.vop1("v_mov_b32", 6, V(5));
+            a.end();
+            crate::decode_program(&a.words()).unwrap()
+        };
+        let pcs = |code: &[Inst], name: &str| code.iter().filter(|i| i.name() == Some(name)).map(|i| i.pc).collect::<Vec<_>>();
+        let code = program(false);
+        let w = whole_wave_pcs(&code);
+        assert!(pcs(&code, "v_readfirstlane_b32").iter().chain(&pcs(&code, "v_mov_b32")).all(|pc| !w.contains(pc)), "{w:?}");
+        let code = program(true);
+        let w = whole_wave_pcs(&code);
+        assert!(w.contains(&pcs(&code, "v_readfirstlane_b32")[0]), "{w:?}");
     }
 
     /// A long lane guard ([`long_run`]) lets no scalar instruction pass a vector instruction that
