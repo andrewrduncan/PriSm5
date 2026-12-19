@@ -7386,10 +7386,10 @@ fn cull_census(p: &Prepared) {
     }
 }
 
-/// The dimension a translation declares for image resource `i`.
-fn spec_dim(spec: &rdna::translate::Spec, i: usize) -> Option<rdna::translate::ImageDim> {
+/// The dimension and number class a translation declares for image resource `i`.
+fn spec_image(spec: &rdna::translate::Spec, i: usize) -> Option<(rdna::translate::ImageDim, rdna::translate::NumClass)> {
     match spec.resources.get(i) {
-        Some(rdna::translate::ResSpec::Image { dim, .. }) => Some(*dim),
+        Some(rdna::translate::ResSpec::Image { dim, class, .. }) => Some((*dim, *class)),
         _ => None,
     }
 }
@@ -7406,8 +7406,8 @@ fn table_view_dim(dim: rdna::translate::ImageDim, t: &super::desc::Tsharp) -> Op
 /// An image table's bindings from this thread's memos, its images added to `images`; None when
 /// one is not there.
 fn table_hits(spec: &rdna::translate::Spec, i: usize, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>) -> Option<Vec<hal::ImageBinding>> {
-    let dim = spec_dim(spec, i)?;
-    let none = hal::image_binding(super::images::dummy_hit(dim)?);
+    let (dim, class) = spec_image(spec, i)?;
+    let none = hal::image_binding(super::images::dummy_hit((dim, class))?);
     let mut infos = vec![none; rdna::translate::IMAGE_TABLE_LEN as usize];
     for (info, t) in infos.iter_mut().zip(entries) {
         if let Some(t) = t {
@@ -24481,7 +24481,7 @@ impl Exec {
                         bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(hal::ImageView::default())));
                     }
                     // (A null T#: the view of its declared dimension, as below.)
-                    (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if tables && t.raw == [0; 8] => match spec_dim(&found.tr.spec, i).and_then(super::images::dummy_hit) {
+                    (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if tables && t.raw == [0; 8] => match spec_image(&found.tr.spec, i).and_then(super::images::dummy_hit) {
                         Some(v) => bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(v))),
                         None => {
                             all = false;
@@ -24556,11 +24556,8 @@ impl Exec {
                     }
                     // (A null T#, `shaders::prepare`: a texture the draw's material does not have.)
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if t.raw == [0; 8] => {
-                        let dim = match found.tr.spec.resources.get(i) {
-                            Some(rdna::translate::ResSpec::Image { dim, .. }) => *dim,
-                            _ => return Err("image without a dimension".into()),
-                        };
-                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(im.dummy_view(dim)?)));
+                        let declared = spec_image(&found.tr.spec, i).ok_or("image without a dimension")?;
+                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(im.dummy_view(declared)?)));
                     }
                     // (A written null T#, `shaders::prepare`: a null storage view, its stores
                     // dropped as on the hardware; robustness2's null descriptors.)
@@ -24615,10 +24612,7 @@ impl Exec {
                     }
                     (BindingKind::ImageArray(_), Some(Resolved::ImageTable(entries))) => {
                         // (The translation's dimension: a table may hold null T#s only.)
-                        let dim = match b.kind_resource().and_then(|i| found.tr.spec.resources.get(i)) {
-                            Some(rdna::translate::ResSpec::Image { dim, .. }) => *dim,
-                            _ => return Err("image table without a dimension".into()),
-                        };
+                        let (dim, class) = b.kind_resource().and_then(|i| spec_image(&found.tr.spec, i)).ok_or("image table without a dimension")?;
                         let mut infos = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
                         for k in 0..rdna::translate::IMAGE_TABLE_LEN as usize {
                             let view = match entries.get(k).copied().flatten() {
@@ -24638,7 +24632,7 @@ impl Exec {
                             };
                             let view = match view {
                                 Some(v) => v,
-                                None => im.dummy_view(dim)?,
+                                None => im.dummy_view((dim, class))?,
                             };
                             infos.push(hal::image_binding(view));
                         }

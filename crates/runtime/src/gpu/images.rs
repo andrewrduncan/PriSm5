@@ -898,8 +898,9 @@ pub fn view_hit(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<(h
 }
 
 thread_local! {
-    /// The views `Images::dummy_view` gave this thread, by dimension (made once, never dropped).
-    static DUMMY_VIEWS: std::cell::RefCell<[Option<hal::ImageView>; 5]> = const { std::cell::RefCell::new([None; 5]) };
+    /// The views `Images::dummy_view` gave this thread, by number class and dimension (made once,
+    /// never dropped).
+    static DUMMY_VIEWS: std::cell::RefCell<[[Option<hal::ImageView>; 5]; 3]> = const { std::cell::RefCell::new([[None; 5]; 3]) };
 }
 
 /// The dimension of the view bound for an image without a texture, whose program declares `dim`.
@@ -915,8 +916,8 @@ fn dummy_dim(dim: rdna::translate::ImageDim) -> hal::ViewDim {
 }
 
 /// `Images::dummy_view` from this thread's memo.
-pub fn dummy_hit(dim: rdna::translate::ImageDim) -> Option<hal::ImageView> {
-    DUMMY_VIEWS.with(|c| c.borrow()[dummy_dim(dim) as usize])
+pub fn dummy_hit((dim, class): (rdna::translate::ImageDim, rdna::translate::NumClass)) -> Option<hal::ImageView> {
+    DUMMY_VIEWS.with(|c| c.borrow()[class as usize][dummy_dim(dim) as usize])
 }
 
 /// `DS_TSHARP_DIFF=1` (diagnosis): a T# this thread's view memo did not
@@ -4450,7 +4451,7 @@ pub struct Images {
     pub overwrite_clears: u64,
     pub overwrite_uploads: u64,
     /// Zero images for unused image table entries, by view type.
-    dummies: HashMap<hal::ViewDim, hal::ImageView>,
+    dummies: HashMap<(hal::ViewDim, rdna::translate::NumClass), hal::ImageView>,
     /// Depth images grown (status line).
     pub depth_grows: u64,
     /// Bases of R32 float / R16 unorm images bound as storage: compute
@@ -8210,15 +8211,20 @@ impl Images {
     }
 
     /// A 1x1 zero image view of a dimension (unused image table entries).
-    pub fn dummy_view(&mut self, dim: rdna::translate::ImageDim) -> Result<hal::ImageView, String> {
+    pub fn dummy_view(&mut self, (dim, class): (rdna::translate::ImageDim, rdna::translate::NumClass)) -> Result<hal::ImageView, String> {
         let vt = dummy_dim(dim);
         let layers = if matches!(vt, hal::ViewDim::Cube | hal::ViewDim::CubeArray) { 6 } else { 1 };
         let ty3d = vt == hal::ViewDim::D3;
-        if let Some(&v) = self.dummies.get(&vt) {
-            DUMMY_VIEWS.with(|c| c.borrow_mut()[vt as usize] = Some(v));
+        if let Some(&v) = self.dummies.get(&(vt, class)) {
+            DUMMY_VIEWS.with(|c| c.borrow_mut()[class as usize][vt as usize] = Some(v));
             return Ok(v);
         }
-        let key = ImageKey { base: 0, format: hal::Format::R8G8B8A8_UNORM, width: 1, height: 1, layers, levels: 1, ty3d, cube: layers == 6 };
+        let format = match class {
+            rdna::translate::NumClass::Float => hal::Format::R8G8B8A8_UNORM,
+            rdna::translate::NumClass::Sint => hal::Format::R8G8B8A8_SINT,
+            rdna::translate::NumClass::Uint => hal::Format::R8G8B8A8_UINT,
+        };
+        let key = ImageKey { base: 0, format, width: 1, height: 1, layers, levels: 1, ty3d, cube: layers == 6 };
         let (image, _, _) = self.create(key)?;
         self.to_general(image, key.format);
         use hal::Backend;
@@ -8231,7 +8237,7 @@ impl Images {
             min_lod: 0.0,
         };
         let v = hal::B::create_view(image, &d).map_err(|e| format!("dummy view {vt:?}: {e}"))?;
-        self.dummies.insert(vt, v);
+        self.dummies.insert((vt, class), v);
         Ok(v)
     }
 

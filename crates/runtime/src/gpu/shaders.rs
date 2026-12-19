@@ -5912,10 +5912,43 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
     )
 }
 
+/// The number class of the textures programs were translated for, by (plan key, resource), where it
+/// is not Float.
+static CLASSES: parking_lot::RwLock<Option<HashMap<(u64, usize), NumClass>>> = parking_lot::RwLock::new(None);
+
+fn note_classes(plan_key: u64, plan: &Plan, spec: &Spec) {
+    for (i, (r, s)) in plan.resources.iter().zip(&spec.resources).enumerate() {
+        if let (ResKind::Image, false, ResSpec::Image { class, .. }) = (r.kind, r.written, s) {
+            if *class != NumClass::Float && CLASSES.read().as_ref().is_none_or(|m| !m.contains_key(&(plan_key, i))) {
+                CLASSES.write().get_or_insert_with(HashMap::new).insert((plan_key, i), *class);
+            }
+        }
+    }
+}
+
+/// The class a read image without a texture is declared with: that of the texture the program had
+/// there before, as any class reads 0 from none. (Float always, GTA VI's ray programs of 900,000
+/// words were made twice, for one slot that was Uint at first and Float later (its texture gone, it
+/// seems; not seen itself). 84 programs were made again in a first start's load, 225 s of compiling:
+/// 20261219-044903.)
+fn null_class(plan_key: u64, r: usize) -> NumClass {
+    CLASSES.read().as_ref().and_then(|m| m.get(&(plan_key, r)).copied()).unwrap_or(NumClass::Float)
+}
+
+#[cfg(test)]
+#[test]
+fn a_slot_without_a_texture_keeps_its_class() {
+    let key = 0x7e57_c1a5_5e5e_0001;
+    assert_eq!(null_class(key, 3), NumClass::Float);
+    CLASSES.write().get_or_insert_with(HashMap::new).insert((key, 3), NumClass::Uint);
+    assert_eq!((null_class(key, 3), null_class(key, 4), null_class(key + 1, 3)), (NumClass::Uint, NumClass::Float, NumClass::Float));
+}
+
 /// Translates `insts` (planned as `plan`) for `spec` and keeps the
 /// translation under (plan_key, spec_hash) for `key_spec` (the spec it is
 /// kept for: the code base left out).
 fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: &Spec, key_spec: Spec) -> Result<Arc<Translated>, String> {
+    note_classes(plan_key, plan, spec);
     let t0 = std::time::Instant::now();
     // (Kept across runs: `gpu::trcache`.)
     let out = match super::trcache::load(plan_key, spec_hash) {
@@ -5957,7 +5990,8 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
         }
     }
     // (A program's further specs: which fields split its pipelines, against the closest before.)
-    if stats >= 1 {
+    // (A large one always: one made again for a small difference is seconds of compiling.)
+    if stats >= 1 || out.spirv.len() >= BIG_SPIRV_WORDS {
         static SEEN: Mutex<Option<HashMap<u64, Vec<Spec>>>> = Mutex::new(None);
         let mut g = SEEN.lock();
         let before = g.get_or_insert_with(HashMap::new).entry(plan_key).or_default();
@@ -7220,7 +7254,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let null = t.base == 0 || ImageDim::from_type(t.ty, t.depth).is_none();
                 if !res.written && (null || picked && super::images::vk_format(t.format).is_none()) {
                     t = Tsharp::decode(&[0; 8]);
-                    spec.resources.push(ResSpec::Image { dim: image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim, class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                    spec.resources.push(ResSpec::Image { dim: image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim, class: null_class(plan_key, i), depth: true, order: 0 });
                     resources.push(Resolved::Image(t));
                     continue;
                 }
@@ -7249,7 +7283,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     };
                     if !shape || super::images::vk_format(t.format).is_none() {
                         ODD_NULLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        spec.resources.push(ResSpec::Image { dim: inst, class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                        spec.resources.push(ResSpec::Image { dim: inst, class: null_class(plan_key, i), depth: true, order: 0 });
                         resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
                         continue;
                     }
