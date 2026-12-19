@@ -42,6 +42,8 @@ pub struct Inventory {
     pub syscalls: u64,
     pub ymm_instructions: u64,
     pub x87_instructions: u64,
+    /// The functions (starts) holding x87 instructions, with their counts.
+    pub x87_functions: std::collections::BTreeMap<u64, u64>,
     pub features: BTreeMap<String, u64>,
     pub mnemonics: HashMap<Mnemonic, u64>,
     /// Functions by size bucket (instructions): `<= 16, 64, 256, 1024, 4096, more`.
@@ -190,6 +192,7 @@ fn count(inv: &mut Inventory, i: &Instruction, f: (u64, u64), starts: &HashSet<u
     let feats = i.cpuid_features();
     if feats.contains(&CpuidFeature::FPU) {
         inv.x87_instructions += 1;
+        *inv.x87_functions.entry(f.0).or_default() += 1;
     }
     for c in feats {
         *inv.features.entry(format!("{c:?}")).or_default() += 1;
@@ -214,7 +217,14 @@ impl Inventory {
         let _ = writeln!(s, "atomics           lock {} | xchg mem {} | fences {}", self.lock_prefixed, self.xchg_mem, self.fences);
         let _ = writeln!(s, "segments          fs {} | gs {} | syscall {}", self.fs_uses, self.gs_uses, self.syscalls);
         let _ = writeln!(s, "ymm (256-bit)     {:>12} ({:.2}%)", self.ymm_instructions, pct(self.ymm_instructions, self.instructions));
-        let _ = writeln!(s, "x87               {:>12}", self.x87_instructions);
+        let _ = writeln!(s, "x87               {:>12} in {} functions", self.x87_instructions, self.x87_functions.len());
+        if std::env::var_os("RECOMP_LIST_X87").is_some() {
+            let mut v: Vec<_> = self.x87_functions.iter().collect();
+            v.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+            for (a, n) in v {
+                let _ = writeln!(s, "  {a:#x}: {n}");
+            }
+        }
         let _ = writeln!(s, "distinct mnemonics {}", self.mnemonics.len());
         let mut f: Vec<_> = self.features.iter().collect();
         f.sort_by(|a, b| b.1.cmp(a.1));

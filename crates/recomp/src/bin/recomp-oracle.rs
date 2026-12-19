@@ -29,6 +29,8 @@ mod oracle {
     const OUT: u64 = DATA + 0x400;
     const HOST_RSP: u64 = DATA + 0x800;
     const HOST_MXCSR: u64 = DATA + 0x808;
+    /// The x87 state, as an fxsave image.
+    const FX: u64 = DATA + 0xa00;
     const SPAN: usize = 0x10_2000;
 
     fn m(addr: u64) -> MemoryOperand {
@@ -77,6 +79,7 @@ mod oracle {
         }
         e.push(Instruction::with2(Code::Mov_rm64_r64, m(HOST_RSP), Register::RSP).unwrap());
         e.push(i1(Code::Stmxcsr_m32, m(HOST_MXCSR)));
+        e.push(i1(Code::Fxrstor64_m512byte, m(FX)));
         e.push(i1(Code::Ldmxcsr_m32, m(IN + off::MXCSR as u64)));
         e.push(i1(Code::Push_rm64, m(IN + off::RFLAGS as u64)));
         e.push(Instruction::with(Code::Popfq));
@@ -101,6 +104,7 @@ mod oracle {
             b.push(Instruction::with3(Code::VEX_Vextractf128_xmmm128_ymm_imm8, m(OUT + (off::YMM_HI + 16 * i as u32) as u64), ymm(i), 1).unwrap());
         }
         b.push(i1(Code::Stmxcsr_m32, m(OUT + off::MXCSR as u64)));
+        b.push(i1(Code::Fxsave64_m512byte, m(FX)));
         b.push(i1(Code::Ldmxcsr_m32, m(HOST_MXCSR)));
         b.push(Instruction::with(Code::VEX_Vzeroupper));
         for r in SAVED.iter().rev() {
@@ -135,11 +139,22 @@ mod oracle {
             code.extend_from_slice(&rel.to_le_bytes());
             put(TEST_RIP, &code);
             put(IN, &req[16..16 + off::SIZE as usize]);
+            // The x87 part of the fxsave image from the Cpu's (MXCSR valid in it).
+            let x87 = &req[16 + off::X87 as usize..16 + off::X87 as usize + 160];
+            let mut fx = [0u8; 160];
+            fx.copy_from_slice(x87);
+            fx[6..24].fill(0);
+            fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+            fx[28..32].copy_from_slice(&0xffffu32.to_le_bytes());
+            put(FX, &fx);
             put(TEST_MEM, &req[16 + off::SIZE as usize..]);
             run();
             let out = unsafe { std::slice::from_raw_parts(OUT as *const u8, off::SIZE as usize) };
             let mut cpu = Cpu::from_bytes(out);
             cpu.fs_base = 0;
+            let fx = unsafe { std::slice::from_raw_parts(FX as *const u8, 160) };
+            cpu.x87[0..6].copy_from_slice(&fx[0..6]);
+            cpu.x87[32..160].copy_from_slice(&fx[32..160]);
             let mem = unsafe { std::slice::from_raw_parts(TEST_MEM as *const u8, TEST_MEM_SIZE) };
             stdout.write_all(cpu.as_bytes()).unwrap();
             stdout.write_all(mem).unwrap();

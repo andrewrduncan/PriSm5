@@ -30,11 +30,24 @@ pub struct Cpu {
     pub xmm: [[u64; 2]; 16],
     /// The high 128 bits of ymm0-15.
     pub ymm_hi: [[u64; 2]; 16],
+    /// The x87 unit, as the first 160 bytes of an `fxsave` image: FCW (0), FSW (2, TOP in
+    /// bits 11-13), the abridged tag byte (4, a bit per physical register, set when valid),
+    /// the last instruction's details (6-23, not kept), MXCSR's place (24-31, unused here),
+    /// ST(0)-ST(7) (32, 16 bytes each, the 80-bit value in the low 10).
+    pub x87: [u8; 160],
+    /// The host function translated code calls for an instruction it does not translate:
+    /// `extern "C" fn(cpu: *mut Cpu, rip: u64)` (it runs the instruction at `rip` and leaves
+    /// `rip` past it).
+    pub interp: u64,
+    pub _pad2: u64,
 }
 
 impl Default for Cpu {
     fn default() -> Cpu {
-        Cpu { gpr: [0; 16], rflags: 0x202, rip: 0, fs_base: 0, mxcsr: 0x1f80, _pad: 0, xmm: [[0; 2]; 16], ymm_hi: [[0; 2]; 16] }
+        let mut x87 = [0u8; 160];
+        // finit: FCW 0x37f, the stack empty.
+        x87[0..2].copy_from_slice(&0x37fu16.to_le_bytes());
+        Cpu { gpr: [0; 16], rflags: 0x202, rip: 0, fs_base: 0, mxcsr: 0x1f80, _pad: 0, xmm: [[0; 2]; 16], ymm_hi: [[0; 2]; 16], x87, interp: 0, _pad2: 0 }
     }
 }
 
@@ -46,7 +59,9 @@ pub mod off {
     pub const MXCSR: u32 = 152;
     pub const XMM: u32 = 160;
     pub const YMM_HI: u32 = 416;
-    pub const SIZE: u32 = 672;
+    pub const X87: u32 = 672;
+    pub const INTERP: u32 = 832;
+    pub const SIZE: u32 = 848;
 }
 
 const _: () = assert!(std::mem::size_of::<Cpu>() == off::SIZE as usize);

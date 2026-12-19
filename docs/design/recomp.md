@@ -124,6 +124,30 @@ argument's type. In the native build it also generates the bridge from guest reg
 `rsi`, ... and `xmm0`-`xmm7`) to an ordinary arm64 call, and back for the result. Calls from HLE
 into title code (thread entries, callbacks) go through the opposite bridge.
 
+### Testing against x86, and where Rosetta differs from it
+
+`recomp difftest <game> --module all` runs every instruction form the game's modules use on
+random states, on arm64 (our translation) and in an x86 process (`recomp-oracle`, under
+Rosetta), and compares registers, flags, x87 state and memory. Rosetta is not real x86 in a few
+places; the tests keep those states out (or leave the field uncompared), and we follow
+Intel's manuals. Each needs checking on real x86 (the rig's Ryzen) before it is trusted:
+
+- `cmpxchg` flags: Rosetta's are those of `dest - eax`; Intel's `eax - dest`.
+- `ptest`/`vtestps`/`vtestpd`: Rosetta leaves AF, OF, PF, SF; Intel clears them.
+- `vpsllvq`/`vpsrlvq`: Rosetta takes only the low 32 bits of each count; x86 all 64.
+- x87 stack underflow: Rosetta reads an empty register as the indefinite and carries on with
+  the NaN rule; the x87 writes the indefinite as the result.
+- `fnstenv`: Rosetta tags every register in use "zero" and does not write the pointers.
+- `fxtract` of zero on a full stack: Rosetta also reports ZE.
+- MXCSR exception flags are not kept (no title found reading them).
+
+### Instructions left to the interpreter
+
+The x87 (libc's long double code: 172 functions in DeS's libc, 2 small ones in its eboot)
+runs in `interp`, with an exact 80-bit soft float (`f80`): translated code stores the guest
+state, calls the interpreter through `Cpu::interp` with the host's FPCR, and loads the state
+back (`glue::call_host`, the path HLE bridges will use too).
+
 ## Plan
 
 1. **Analysis** (done): `recomp inventory`.

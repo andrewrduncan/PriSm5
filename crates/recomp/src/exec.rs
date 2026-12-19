@@ -49,7 +49,7 @@ impl Drop for Code {
 /// the guest's from `cpu` (RFLAGS into NZCV and the PF/AF register), calls `body` (which returns
 /// with `ret`), stores the guest's registers back and restores the host's.
 fn harness() -> Asm {
-    use host::{CPU, PFAF};
+    use host::CPU;
     let mut a = Asm::new();
     let (t0, t1, t2, t3) = (16, 17, 19, 20);
     a.stp_pre(29, 30, 31, -16);
@@ -69,21 +69,7 @@ fn harness() -> Asm {
     a.ldr(crate::a64::Size::W, t0, CPU, off::MXCSR as i64);
     crate::lift::guest_fpcr(&mut a, t2, t0, t3);
     a.msr_fpcr(t2);
-    // RFLAGS -> NZCV (C holds !CF: the polarity of subtraction) and PFAF.
-    a.ldr(crate::a64::Size::X, t0, CPU, off::RFLAGS as i64);
-    a.movz(false, t3, 0, 0);
-    a.ubfx(false, t2, t0, 7, 1);
-    a.bfi(false, t3, t2, 31, 1);
-    a.ubfx(false, t2, t0, 6, 1);
-    a.bfi(false, t3, t2, 30, 1);
-    a.ubfx(false, t2, t0, 0, 1);
-    a.eor_imm(false, t2, t2, 1);
-    a.bfi(false, t3, t2, 29, 1);
-    a.ubfx(false, t2, t0, 11, 1);
-    a.bfi(false, t3, t2, 28, 1);
-    a.msr_nzcv(t3);
-    a.mov_imm(true, t2, 0x14);
-    a.and(true, PFAF, t0, t2);
+    crate::glue::load_flags(&mut a, t0, t2, t3);
     for i in 0..16 {
         a.ldr_q(host::xmm(i), CPU, off::XMM + 16 * i);
     }
@@ -100,24 +86,7 @@ fn harness() -> Asm {
         a.str_q(host::xmm(i), CPU, off::XMM + 16 * i);
     }
     a.msr_fpcr(28);
-    // NZCV and PFAF -> RFLAGS (the other bits as they were).
-    a.mrs_nzcv(t0);
-    a.ldr(crate::a64::Size::X, t1, CPU, off::RFLAGS as i64);
-    a.mov_imm(true, t2, !0x8d5u64);
-    a.and(true, t1, t1, t2);
-    a.ubfx(false, t2, t0, 31, 1);
-    a.bfi(true, t1, t2, 7, 1);
-    a.ubfx(false, t2, t0, 30, 1);
-    a.bfi(true, t1, t2, 6, 1);
-    a.ubfx(false, t2, t0, 29, 1);
-    a.eor_imm(false, t2, t2, 1);
-    a.bfi(true, t1, t2, 0, 1);
-    a.ubfx(false, t2, t0, 28, 1);
-    a.bfi(true, t1, t2, 11, 1);
-    a.mov_imm(true, t2, 0x14);
-    a.and(true, t2, PFAF, t2);
-    a.orr(true, t1, t1, t2);
-    a.str(crate::a64::Size::X, t1, CPU, off::RFLAGS as i64);
+    crate::glue::store_flags(&mut a, t0, t1, t2);
     for i in 0..8 {
         a.ldr_q(8 + i, 31, 16 * i);
     }

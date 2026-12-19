@@ -11,6 +11,9 @@ pub mod exec;
 pub mod state;
 pub mod image;
 pub mod lift;
+pub mod glue;
+pub mod f80;
+pub mod interp;
 pub mod inventory;
 
 #[path = "../../runtime/src/ehframe.rs"]

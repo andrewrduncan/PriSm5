@@ -48,6 +48,10 @@ fn test_mem() -> &'static mut [u8] {
     MAPPED.call_once(|| unsafe {
         let p = libc::mmap(TEST_MEM as *mut _, 0x10000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED, -1, 0);
         assert_eq!(p as u64, TEST_MEM, "mapping the test window");
+        // The instruction's page (the interpreter decodes it there).
+        let page = TEST_RIP & !0x3fff;
+        let p = libc::mmap(page as *mut _, 0x4000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED, -1, 0);
+        assert_eq!(p as u64, page, "mapping the instruction page");
     });
     unsafe { std::slice::from_raw_parts_mut(TEST_MEM as *mut u8, TEST_MEM_SIZE) }
 }
@@ -185,6 +189,9 @@ fn arrange(i: &Instruction, rng: &mut Rng) -> Option<(Instruction, Cpu, Vec<u8>)
             }
         }
     }
+    if crate::interp::supports(i) {
+        x87_state(i, &mut cpu, rng);
+    }
     // MXCSR: exceptions masked; the rounding mode, FTZ and DAZ varied (a quarter of the
     // states not the default), so the FPCR mapping is tested too.
     if rng.below(4) == 0 {
@@ -254,6 +261,42 @@ fn arrange(i: &Instruction, rng: &mut Rng) -> Option<(Instruction, Cpu, Vec<u8>)
     Some((ins, cpu, mem))
 }
 
+/// An x87 state: a precision and rounding mode (mostly the defaults), a stack position, some
+/// registers in use with values of every kind.
+fn x87_state(i: &Instruction, cpu: &mut Cpu, rng: &mut Rng) {
+    let pc = [3u16, 3, 2, 0][rng.below(4) as usize];
+    let rc = if rng.below(4) == 0 { rng.below(4) as u16 } else { 0 };
+    let fcw = 0x7f | pc << 8 | rc << 10;
+    let top = rng.below(8) as u16;
+    // Instructions that only read the stack see it full: Rosetta reads an empty register as
+    // the indefinite and goes on (the x87 writes the indefinite as the result), so stack
+    // underflow is left to the check on real x86. Loads see it at any depth, full included.
+    let pushes = matches!(i.mnemonic(), Mnemonic::Fld | Mnemonic::Fild | Mnemonic::Fld1 | Mnemonic::Fldz | Mnemonic::Fxtract);
+    let n = if pushes { [0u64, 1, 2, 2, 3, 3, 4, 5, 7, 8][rng.below(10) as usize] as u32 } else { 8 };
+    let x = &mut cpu.x87;
+    x.fill(0);
+    x[0..2].copy_from_slice(&fcw.to_le_bytes());
+    x[2..4].copy_from_slice(&(top << 11).to_le_bytes());
+    let mut ftw = 0u8;
+    for k in 0..8u32 {
+        if k < n {
+            ftw |= 1 << ((top as u32 + k) & 7);
+            let mut f = 0;
+            let v = match rng.below(10) {
+                0 => crate::f80::F80 { se: rng.next() as u16, sig: rng.next() | 1 << 63 },
+                1 => crate::f80::F80::zero(rng.below(2) == 1),
+                2 => crate::f80::F80::inf(rng.below(2) == 1),
+                3 => crate::f80::F80 { se: 0x7fff | (rng.below(2) as u16) << 15, sig: rng.next() | 1 << 63 },
+                4 => crate::f80::from_int(rng.value() as i32 as i64),
+                5 => crate::f80::F80 { se: (rng.below(2) as u16) << 15 | (16383 - 40 + rng.below(80) as u16), sig: rng.next() | 1 << 63 },
+                _ => crate::f80::from_f64((rng.below(2) << 63) | (1013 + rng.below(20)) << 52 | rng.next() >> 12, &mut f),
+            };
+            x[32 + 16 * k as usize..42 + 16 * k as usize].copy_from_slice(&v.to_bytes());
+        }
+    }
+    x[4] = ftw;
+}
+
 #[derive(Default)]
 pub struct Tally {
     pub samples: usize,
@@ -284,10 +327,59 @@ fn diff(i: &Instruction, before: &Cpu, want: &Cpu, got: &Cpu, wmem: &[u8], gmem:
         }
     }
     // (MXCSR's exception flags are not kept: no title found reading them yet.)
+    if crate::interp::supports(i) {
+        let (w, g) = (&want.x87, &got.x87);
+        let fsw = |b: &[u8; 160]| u16::from_le_bytes([b[2], b[3]]);
+        // C0-C3 and TOP (C0, C2, C3 only where defined: compares, fprem, fxam), the exception
+        // flags; the control word; the tags; the registers in use.
+        let cc = if matches!(i.mnemonic(), Mnemonic::Fcom | Mnemonic::Fcomp | Mnemonic::Fcompp | Mnemonic::Fucom | Mnemonic::Fucomp | Mnemonic::Fucompp | Mnemonic::Ficom | Mnemonic::Ficomp | Mnemonic::Ftst | Mnemonic::Fxam | Mnemonic::Fprem | Mnemonic::Fprem1) { 0x4500 } else { 0 };
+        // (fxtract of zero on a full stack: Rosetta reports ZE too; the stack fault comes first.)
+        let ze = if i.mnemonic() == Mnemonic::Fxtract && fsw(w) & 0x40 != 0 { 4 } else { 0 };
+        let mask = (0x3a00 | cc | 0x3f) & !ze;
+        if fsw(w) & mask != fsw(g) & mask || w[0..2] != g[0..2] || w[4] != g[4] {
+            out += &format!("  x87: x86 fcw {:#x} fsw {:#x} ftw {:#x}, ours fcw {:#x} fsw {:#x} ftw {:#x}\n", u16::from_le_bytes([w[0], w[1]]), fsw(w), w[4], u16::from_le_bytes([g[0], g[1]]), fsw(g), g[4]);
+        }
+        let top = (fsw(w) >> 11) & 7;
+        let before_x87 = {
+            let b = &before.x87;
+            let t = (fsw(b) >> 11) & 7;
+            (0..8usize).filter(|k| b[4] >> ((t as usize + k) & 7) & 1 != 0).map(|k| { let v = crate::f80::F80::from_bytes(&b[32 + 16 * k..]); format!("st{k}={:04x}:{:016x}", v.se, v.sig) }).collect::<Vec<_>>().join(" ")
+        };
+        let len0 = out.len();
+        for k in 0..8usize {
+            let p = (top as usize + k) & 7;
+            if w[4] >> p & 1 != 0 && w[32 + 16 * k..42 + 16 * k] != g[32 + 16 * k..42 + 16 * k] {
+                let v = |b: &[u8]| crate::f80::F80::from_bytes(b);
+                let (a, b) = (v(&w[32 + 16 * k..]), v(&g[32 + 16 * k..]));
+                out += &format!("  st({k}): x86 {:04x}:{:016x}, ours {:04x}:{:016x}\n", a.se, a.sig, b.se, b.sig);
+            }
+        }
+        if out.len() > len0 || !out.is_empty() {
+            out += &format!("  before: fcw {:#x} {before_x87}\n", u16::from_le_bytes([before.x87[0], before.x87[1]]));
+        }
+    }
     if want.mxcsr & !0x3f != got.mxcsr & !0x3f {
         out += &format!("  mxcsr: x86 {:#x}, ours {:#x}\n", want.mxcsr, got.mxcsr);
     }
-    if let Some(p) = (0..wmem.len()).find(|&p| wmem[p] != gmem[p]) {
+    // fnstenv: the instruction and operand pointers (Rosetta leaves them unwritten) not compared.
+    // The tag word: Rosetta tags every register in use "zero" (the x87 classifies them), so
+    // only which are empty is compared.
+    let (ignored, tags) = if i.mnemonic() == Mnemonic::Fnstenv {
+        let a = (crate::interp::ea(before, i) - TEST_MEM) as usize;
+        (a + 8..a + 28, Some(a + 8))
+    } else {
+        (0..0, None)
+    };
+    if let Some(t) = tags {
+        let empty = |m: &[u8]| {
+            let w = u16::from_le_bytes([m[t], m[t + 1]]);
+            (0..8).filter(|p| (w >> (2 * p)) & 3 == 3).fold(0u8, |a, p| a | 1 << p)
+        };
+        if empty(wmem) != empty(gmem) {
+            out += &format!("  fnstenv tags: x86 {:02x?}, ours {:02x?}\n", &wmem[t..t + 2], &gmem[t..t + 2]);
+        }
+    }
+    if let Some(p) = (0..wmem.len()).find(|&p| wmem[p] != gmem[p] && !ignored.contains(&p)) {
         out += &format!("  memory at +{p:#x}: x86 {:02x?}, ours {:02x?}\n", &wmem[p..(p + 8).min(wmem.len())], &gmem[p..(p + 8).min(gmem.len())]);
     }
     if out.is_empty() { None } else { Some(out) }
@@ -383,7 +475,9 @@ pub fn run_tests(oracle: &mut Oracle, insns: &[Instruction], per: usize, states:
                 };
                 let body = Code::new(&a.code);
                 mem.copy_from_slice(&m0);
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), TEST_RIP as *mut u8, bytes.len()) };
                 let mut got = cpu;
+                got.interp = crate::interp::entry as *const () as u64;
                 let trapped = run(&mut got, &body).err();
                 got.rip = want.rip;
                 let d = match trapped {

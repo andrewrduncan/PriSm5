@@ -428,6 +428,10 @@ impl<'a> Lifter<'a> {
     /// Translates one instruction (not a branch, call or return).
     pub fn lift(&mut self, i: &Instruction) -> R<()> {
         use Mnemonic as M;
+        if crate::interp::supports(i) {
+            crate::glue::call_host(self.a, off::INTERP, i.ip());
+            return Ok(());
+        }
         if Self::is_string(i) {
             return self.string(i);
         }
