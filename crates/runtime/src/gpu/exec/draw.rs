@@ -5655,7 +5655,7 @@ fn skip_by_program(cp: &Cp) -> bool {
         let h = super::super::shaders::program_hash(addr).ok()?;
         r.iter().any(|&(lo, hi)| h >= lo && h < hi).then_some(h)
     };
-    let (na, pa) = (shaders::ngg_addr(cp), shaders::ps_addr(cp));
+    let (na, pa) = (shaders::ngg_addr(cp), shaders::ps_addr_run(cp));
     let hit = inside(ngg, na).map(|h| ("NGG", h, na)).or_else(|| inside(ps, pa).map(|h| ("pixel", h, pa)));
     match hit {
         Some((k, h, a)) => {
