@@ -189,20 +189,35 @@ static PINNING: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 static ALONE: parking_lot::Mutex<std::collections::BTreeMap<u64, Vec<(u64, u64, u64, u64)>>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 static ALONE_LIVE: AtomicU64 = AtomicU64::new(0);
 
-/// `sections::give_back`, with the pages dma-bufs pin kept. Nothing while host-pointer imports are
-/// in use (what those pin is not listed here), or while a page is being pinned: at its next turn.
+/// `sections::give_back`, with the pages dma-bufs pin kept, in steps of `STEP`: imports wait only
+/// for one step (MB-14). Nothing while host-pointer imports are in use (what those pin is not
+/// listed here), or while a page is being pinned: at its next turn.
 pub fn give_back(most: u64) -> u64 {
+    const STEP: u64 = 16 << 20;
     if HOST_USED.load(Ordering::Acquire) {
         return 0;
     }
-    let Some(_alone) = PINNING.try_write() else { return 0 };
-    let mut held: Vec<(u64, u64, u64, u64)> = ALONE.lock().values().flatten().copied().collect();
-    let cb = chunk_bytes();
-    if let Some(c) = CHUNKS.lock().as_ref() {
-        held.extend(c.by_key.iter().map(|(&(d, i, k), ch)| (d, i, k * cb, k * cb + ch.len)));
+    let mut done = 0;
+    while done < most {
+        let Some(_alone) = PINNING.try_write() else { break };
+        let t = std::time::Instant::now();
+        let mut held: Vec<(u64, u64, u64, u64)> = ALONE.lock().values().flatten().copied().collect();
+        let cb = chunk_bytes();
+        if let Some(c) = CHUNKS.lock().as_ref() {
+            held.extend(c.by_key.iter().map(|(&(d, i, k), ch)| (d, i, k * cb, k * cb + ch.len)));
+        }
+        let n = crate::sections::give_back(STEP.min(most - done), |d, i, a, e| held.iter().filter(|h| h.0 == d && h.1 == i && h.2 < e && a < h.3).map(|h| (h.2, h.3)).collect());
+        GIVE_BACK_LONGEST_US.fetch_max(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if n == 0 {
+            break;
+        }
+        done += n;
     }
-    crate::sections::give_back(most, |d, i, a, e| held.iter().filter(|h| h.0 == d && h.1 == i && h.2 < e && a < h.3).map(|h| (h.2, h.3)).collect())
+    done
 }
+
+/// The longest step of `give_back` with imports shut out, us.
+pub static GIVE_BACK_LONGEST_US: AtomicU64 = AtomicU64::new(0);
 
 /// A host-pointer import was made.
 static HOST_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

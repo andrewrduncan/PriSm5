@@ -165,6 +165,44 @@ impl State {
     }
 }
 
+/// Whether released pages are to leave RAM now (`give_back`): on small machines (under
+/// `ahead::SMALL_MACHINE`, or a memory cgroup limit under it), or when the room left (the
+/// machine's `MemAvailable`, or the cgroup's limit less its use) is under `ahead::SPARE`.
+/// `DS_GIVE_BACK=0|1` forces it. Read at most once a second.
+#[cfg(target_os = "linux")]
+pub fn want_back() -> bool {
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    if let Some(f) = *FORCED.get_or_init(|| std::env::var("DS_GIVE_BACK").ok().map(|v| v.trim() != "0")) {
+        return f;
+    }
+    static LAST: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+    let mut l = LAST.lock();
+    if let Some((t, w)) = *l {
+        if t.elapsed().as_millis() < 1000 {
+            return w;
+        }
+    }
+    let (total, avail) = (ahead::meminfo("MemTotal:"), ahead::meminfo("MemAvailable:"));
+    let (limit, room) = match cgroup_memory() {
+        Some((max, cur)) => (total.min(max), avail.min(max.saturating_sub(cur))),
+        None => (total, avail),
+    };
+    let w = limit < ahead::SMALL_MACHINE || room < ahead::SPARE;
+    *l = Some((std::time::Instant::now(), w));
+    w
+}
+
+/// This process's cgroup v2 memory limit and use, bytes, when it has a limit.
+#[cfg(target_os = "linux")]
+fn cgroup_memory() -> Option<(u64, u64)> {
+    let cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = cg.lines().find_map(|l| l.strip_prefix("0::"))?.trim().to_string();
+    let dir = format!("/sys/fs/cgroup{path}");
+    let max = std::fs::read_to_string(format!("{dir}/memory.max")).ok()?.trim().parse::<u64>().ok()?;
+    let cur = std::fs::read_to_string(format!("{dir}/memory.current")).ok()?.trim().parse::<u64>().ok()?;
+    Some((max, cur))
+}
+
 /// Bytes of sections given back (`give_back`): direct memory, anonymous.
 #[cfg(target_os = "linux")]
 pub static GIVEN_BACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -229,6 +267,9 @@ pub fn give_back(most: u64, pinned: impl Fn(u64, u64, u64, u64) -> Vec<(u64, u64
                 // (Its pages read zeros now: not to be zeroed at the next mapping.)
                 rs_take(&mut st.ripe[i], a, e);
                 rs_take(&mut st.dirty[i], a, e);
+                if i == 0 {
+                    rs_take(&mut st.zero_next, a, e);
+                }
                 done += e - a;
                 GIVEN_BACK[i].fetch_add(e - a, Ordering::Relaxed);
             }
@@ -599,7 +640,7 @@ pub(crate) mod ahead {
     const AHEAD: u64 = 1 << 30;
     const STEP: u64 = 32 << 20;
     /// Memory left to the rest of the machine.
-    const SPARE: u64 = 6 << 30;
+    pub(super) const SPARE: u64 = 6 << 30;
     /// The end of the highest mapping so far.
     static TOP: AtomicU64 = AtomicU64::new(0);
     static WAKE: (parking_lot::Mutex<()>, parking_lot::Condvar) = (parking_lot::Mutex::new(()), parking_lot::Condvar::new());
@@ -627,7 +668,7 @@ pub(crate) mod ahead {
 
     /// RAM under which no pages are made ahead: between a 16 GB machine's and a 24 GB one's, whose
     /// `MemTotal` is a little less than what is installed.
-    const SMALL_MACHINE: u64 = 20 << 30;
+    pub(super) const SMALL_MACHINE: u64 = 20 << 30;
 
     /// Memory the kernel can give without swapping, bytes.
     fn available() -> u64 {
@@ -729,6 +770,9 @@ pub fn map_new_view(va: u64, n: u64, sec: Sec, off: u64, prot: u32) -> Result<()
 fn stale_for(sec: Sec, off: u64, n: u64) -> Vec<(u64, u64)> {
     match STATE.lock().as_mut() {
         Some(st) if sec == Sec::Dmem => {
+            // (Mapped again, allocated or not: its pages stay.)
+            #[cfg(target_os = "linux")]
+            st.in_use(sec, off, off + n);
             let z = rs_take(&mut st.zero_next, off, off + n);
             rs_add(&mut st.dirty[0], off, off + n);
             z
@@ -755,7 +799,16 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) ->
     // commits held it 8-38 ms, four gfx workers stalled 107-108 ms at once in play).
     #[cfg(unix)]
     unsafe {
-        let stale = if fresh { stale_for(sec, off, n) } else { Vec::new() };
+        let stale = if fresh {
+            stale_for(sec, off, n)
+        } else {
+            // (Mapped again: not given back under the mapping, `give_back`.)
+            #[cfg(target_os = "linux")]
+            if let Some(st) = STATE.lock().as_mut() {
+                st.in_use(sec, off, off + n);
+            }
+            Vec::new()
+        };
         // (Writable while stale bytes are zeroed through it.)
         let first = if stale.is_empty() { prot } else { PAGE_EXECUTE_READWRITE };
         let t = std::time::Instant::now();
@@ -1203,6 +1256,14 @@ mod tests {
             map_view(at, 4 * k, Sec::Dmem, 8 * k, PAGE_READWRITE).unwrap();
             let read: Vec<u32> = (0..4).map(|p| unsafe { std::ptr::read_volatile((at + p * k) as *const u32) }).collect();
             assert_eq!(read, [0, 9, 0, 9], "given back, held by the GPU, given back, allocated again");
+            // Released, then mapped again without an allocation: its pages are not given back
+            // under the mapping.
+            unsafe { std::ptr::write_volatile(at as *mut u32, 7) };
+            unmap_view(at).unwrap();
+            dmem_released(8 * k, 4 * k);
+            map_new_view(at, 4 * k, Sec::Dmem, 8 * k, PAGE_READWRITE).unwrap();
+            give_back(u64::MAX, |_, _, _, _| Vec::new());
+            assert_eq!(unsafe { std::ptr::read_volatile(at as *const u32) }, 7, "mapped again before its turn");
         }
         unmap_view(at).unwrap();
     }
