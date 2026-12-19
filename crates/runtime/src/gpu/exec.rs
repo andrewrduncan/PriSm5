@@ -23640,8 +23640,9 @@ impl Exec {
                 // loads read at guest offsets; else the guest page table's.)
                 let pt = if found.tr.spec.pt_linear { super::resident::mirror_address() } else { super::pagetable::address() };
                 // (What it reads is known only to the program: guest memory gets the data of every
-                // shadow still kept for the batch first. A buffer's binding does so for its range.)
-                if reaches && !self.resident.is_empty() {
+                // shadow still kept for the batch first. A buffer's binding does so for its range.
+                // Not where it reads the mirror alone: shadows are of memory outside it.)
+                if reaches && !found.tr.spec.pt_linear && !self.resident.is_empty() {
                     ADDRESS_MERGES.fetch_add(1, Ordering::Relaxed);
                     self.flush_resident(None)?;
                 }
