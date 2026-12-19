@@ -71,6 +71,14 @@ page table 90 to 280, a formatted load 100.
 | `DS_FIXED_ADDRS=1` | the three addresses are the same in every session and constants in the programs |
 | `DS_BUF_RUNS=3` | loads through one run-time V# at constant offsets from the same registers look their pages up once (bit 1 vector loads, bit 2 scalar ones) |
 
+All eight are also one live switch, `tune tr_set` (`DS_TR_SET`), so one game load compares them:
+1 turns every one off, 1023 all on, 0 leaves them to the environment. The bits after the first:
+2 native waves, 4 native masks, 8 undefined registers, 16 scalar reads, 32 no SGPRs in the
+watchdog's record, 64 the float parts, 128 the fixed addresses (the session must have started
+with `DS_FIXED_ADDRS=1`), 256 and 512 the two bits of `DS_BUF_RUNS`. A program is translated and
+compiled the first time it is used under a set. With any of the eight variables in the
+environment the translation and pipeline stores are off; with the tune alone they stay on.
+
 `DS_SCALAR_READS` moves values into scalar registers, and more of them spill. It belongs together
 with `DS_FIXED_ADDRS`, which keeps the addresses out of registers. Of 100 compute programs of 800
 to 2,309 guest instructions (under the 3,000 where the header is read fresh), 50 spill scalar
