@@ -7716,7 +7716,8 @@ impl Cp {
             }
             // (Past a label wait, the queue asking waits for what follows the
             // wait in any case: it gets the label when the stretch settles.)
-            if self.past.is_some() && self.exec.as_ref().is_some_and(|e| e.submit_requested() || e.held_label_requested()) {
+            let small_reg_packet = n <= 16 && matches!(opcode, op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX | op::SET_SH_REG | op::SET_SH_REG_INDEX | op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX);
+            if self.past.is_some() && self.exec.as_mut().is_some_and(|e| e.submit_requested(small_reg_packet) || e.held_label_requested()) {
                 // Another queue waits for a label written past the run (in
                 // the recording batch or one closed and held since).
                 self.held_stop("label", next);
@@ -7728,7 +7729,7 @@ impl Cp {
                     None => break,
                 }
             }
-            if self.held.is_none() && self.exec.as_ref().is_some_and(|e| e.submit_requested()) {
+            if self.held.is_none() && self.exec.as_mut().is_some_and(|e| e.submit_requested(small_reg_packet)) {
                 let ta = class_start(acb_ops);
                 self.submit_gpu("label");
                 acb_op_end(1, ta);
