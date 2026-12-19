@@ -241,6 +241,23 @@ fn wake_on(word: &AtomicU32) {
     unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll(word as *const AtomicU32 as *const core::ffi::c_void) };
 }
 
+/// The graphics queue's parallel run last handed to its workers (`announce`).
+static ANNOUNCED: Mutex<std::sync::Weak<Run>> = Mutex::new(std::sync::Weak::new());
+
+/// The graphics queue's command processor handed `run` to its workers: `parts_due` answers
+/// for it until the next one.
+pub fn announce(run: &Arc<Run>) {
+    *ANNOUNCED.lock() = Arc::downgrade(run);
+}
+
+/// Whether the graphics queue's parallel run has chunks not posted yet: their batches are
+/// about to be handed to the submission thread (`tune submit_hold_run`). Not a held run's:
+/// its batches wait for their stretch.
+pub fn parts_due() -> bool {
+    let Some(run) = ANNOUNCED.lock().upgrade() else { return false };
+    !run.held && !run.cancelled.load(Ordering::Acquire) && run.posted.load(Ordering::Acquire) < run.chunks.len()
+}
+
 /// Run ids (`Run::id`; 0: none).
 static RUN_IDS: AtomicU64 = AtomicU64::new(1);
 

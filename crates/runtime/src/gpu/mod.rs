@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 217] = [
+    static ALL: [Tunable; 218] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -264,6 +264,7 @@ pub mod tune {
         Tunable { name: "noop_ps", env: "DS_NOOP_PS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_chunk", env: "DS_PAR_CHUNK", default: 16, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_wake", env: "DS_PAR_WAKE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "submit_hold_run", env: "DS_SUBMIT_HOLD_RUN", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -452,6 +453,16 @@ pub mod tune {
         get(PAR_WAKE) != 0
     }
 
+    /// The submission thread keeps the batches it took for at most this many microseconds
+    /// while the graphics queue's parallel run still has chunks to post and the main queue has
+    /// a submission unfinished (`exec::hold_for_more`; `submit_hold` holds only behind two):
+    /// the run's parts then go to Vulkan in one submission, their seams cut
+    /// (`exec::seamless_replay`), instead of one submission a chunk. 0: no such hold.
+    #[inline]
+    pub fn submit_hold_run() -> u64 {
+        get(SUBMIT_HOLD_RUN)
+    }
+
     /// Their places in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
     const GPU_CLOCK: usize = 211;
     const RT_HW: usize = 212;
@@ -459,6 +470,7 @@ pub mod tune {
     const NOOP_PS: usize = 214;
     const PAR_CHUNK: usize = 215;
     const PAR_WAKE: usize = 216;
+    const SUBMIT_HOLD_RUN: usize = 217;
 
     #[cfg(test)]
     #[test]
@@ -469,6 +481,7 @@ pub mod tune {
         assert_eq!(ALL[NOOP_PS].name, "noop_ps");
         assert_eq!(ALL[PAR_CHUNK].name, "par_chunk");
         assert_eq!(ALL[PAR_WAKE].name, "par_wake");
+        assert_eq!(ALL[SUBMIT_HOLD_RUN].name, "submit_hold_run");
     }
 
     /// Label promises (`Cp::wait`).

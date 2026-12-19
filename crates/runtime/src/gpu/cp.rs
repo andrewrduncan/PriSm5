@@ -4498,6 +4498,9 @@ impl Cp {
             self.fe2_set_run(run.id, 0);
         }
         lap.mark(9);
+        if self.main_gfx && !self.compute && !held_run && super::tune::submit_hold_run() != 0 {
+            super::par::announce(&run);
+        }
         for w in &workers {
             w.give(run.clone());
         }
