@@ -3,7 +3,7 @@
 //! screen shown while a game runs. Drawn at any size from a 1920x1080 layout (`s`: the window's
 //! height over 1080).
 
-use crate::config::Config;
+use crate::config::{saves_in_games, Config};
 use crate::library::{self, Entry};
 use crate::pad::{self, Action};
 use dsconfig::convert::Phase;
@@ -119,6 +119,9 @@ pub struct App {
     /// A later start asked this one to come to the front (`single`).
     front: std::sync::Arc<std::sync::atomic::AtomicBool>,
     conversion: Option<Conversion>,
+    /// The window had the focus since it last came forward: from then on the controller counts
+    /// only while it has it. (Before, it counts anyway: some sessions never tell.)
+    focused: bool,
     /// The game to choose once the games folder is read again (a `.zar` just made).
     want: Option<String>,
 }
@@ -132,17 +135,17 @@ impl App {
         let paths = Paths::current();
         let mut cfg = Config::load(&paths);
         if let Some(g) = games_override {
-            cfg.games = Some(g);
+            cfg.games_once = Some(g);
         }
         let c2 = ctx.clone();
         let pad = pad::start(move || c2.request_repaint());
-        let mut app = App { paths, cfg, games: Vec::new(), scan: None, sel: 0, screen: Screen::Home, row: 0, fade_from: None, fade_since: Instant::now(), pad, running: None, toast: None, shot, started: Instant::now(), first: 0, scanned: None, front: Default::default(), conversion: None, want: None };
+        let mut app = App { paths, cfg, games: Vec::new(), scan: None, sel: 0, screen: Screen::Home, row: 0, fade_from: None, fade_since: Instant::now(), pad, running: None, toast: None, shot, started: Instant::now(), first: 0, scanned: None, front: Default::default(), conversion: None, focused: false, want: None };
         if let Some(l) = single {
             let c3 = ctx.clone();
             crate::single::listen(l, app.front.clone(), move || c3.request_repaint());
         }
         app.rescan(&ctx);
-        if app.cfg.games.is_none() {
+        if app.cfg.games_dir().is_none() {
             app.screen = Screen::Settings;
         }
         app
@@ -152,7 +155,7 @@ impl App {
         self.games.clear();
         self.sel = 0;
         self.fade_from = None;
-        self.scan = self.cfg.games.clone().map(|d| {
+        self.scan = self.cfg.games_dir().cloned().map(|d| {
             let c = ctx.clone();
             library::scan(d, move || c.request_repaint())
         });
@@ -261,6 +264,7 @@ impl App {
         self.pad.pause(false);
         // (Presses made during the game are not answered here.)
         while self.pad.rx.try_recv().is_ok() {}
+        self.focused = false;
         self.screen = Screen::Home;
         let chosen = self.games.get(self.sel).map(|g| g.e.file.clone());
         self.sort(chosen.as_deref());
@@ -272,10 +276,10 @@ impl App {
     }
 
     fn settings_rows(&self) -> Vec<(&'static str, String)> {
-        let dir = |d: &Option<PathBuf>, none: &str| d.as_ref().map(|d| setup_core::short(d, 56)).unwrap_or_else(|| none.to_string());
+        let dir = |d: Option<&PathBuf>, none: &str| d.map(|d| setup_core::short(d, 56)).unwrap_or_else(|| none.to_string());
         let mut v = vec![
-            ("Games folder", dir(&self.cfg.games, "Not chosen")),
-            ("Saves folder", dir(&self.cfg.saves, "PriSm5's own folder (shared)")),
+            ("Games folder", dir(self.cfg.games_dir(), "Not chosen")),
+            ("Saves folder", dir(self.cfg.saves.as_ref(), "PriSm5's own folder (shared)")),
         ];
         if self.cfg.saves.is_some() {
             v.push(("Use PriSm5's own saves folder", String::new()));
@@ -292,14 +296,23 @@ impl App {
         let Some((name, _)) = rows.get(self.row) else { return };
         match *name {
             "Games folder" => {
-                if let Some(d) = pick_folder("Choose the folder with your games", self.cfg.games.as_ref()) {
+                if let Some(d) = pick_folder("Choose the folder with your games", self.cfg.games_dir()) {
+                    if self.cfg.saves.as_ref().is_some_and(|s| saves_in_games(s, &d)) {
+                        self.toast("The saves folder is inside that folder, which games cannot write to. Choose another saves folder first.");
+                        return;
+                    }
                     self.cfg.games = Some(d);
+                    self.cfg.games_once = None;
                     self.save_cfg();
                     self.rescan(ctx);
                 }
             }
             "Saves folder" => {
                 if let Some(d) = pick_folder("Choose a folder for your games' saves", self.cfg.saves.as_ref()) {
+                    if self.cfg.games_dir().is_some_and(|g| saves_in_games(&d, g)) {
+                        self.toast("Games cannot write inside the games folder. Choose a saves folder outside it.");
+                        return;
+                    }
                     self.cfg.saves = Some(d);
                     self.save_cfg();
                 }
@@ -532,7 +545,7 @@ impl App {
                     Action::Up => self.row = (self.row + rows - 1) % rows,
                     Action::Down => self.row = (self.row + 1) % rows,
                     Action::Back | Action::Options | Action::Menu => {
-                        if self.screen != Screen::Settings || self.cfg.games.is_some() {
+                        if self.screen != Screen::Settings || self.cfg.games_dir().is_some() {
                             self.screen = Screen::Home;
                         }
                     }
@@ -580,7 +593,7 @@ impl App {
 
     fn take_shot(&mut self, ctx: &egui::Context) {
         // (After the games are read, the row's moves end before the picture: half a second.)
-        let settled = self.cfg.games.is_none() || self.scanned.is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
+        let settled = self.cfg.games_dir().is_none() || self.scanned.is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
         let ready = self.scan.is_none() && settled && self.shot.as_ref().is_some_and(|s| self.started.elapsed() >= s.after);
         if !ready {
             ctx.request_repaint();
@@ -631,6 +644,13 @@ impl eframe::App for App {
             come_forward(&ctx);
         }
         let mut actions: Vec<Action> = self.pad.rx.try_iter().collect();
+        // (The controllers are read whichever window is in front: presses meant for another
+        // program are dropped.)
+        let focused = ctx.input(|i| i.focused);
+        self.focused |= focused;
+        if self.focused && !focused {
+            actions.clear();
+        }
         actions.extend(self.keyboard(&ctx));
         for a in actions {
             self.act(a, &ctx);
@@ -666,10 +686,10 @@ impl App {
         if self.games.is_empty() {
             let msg = if self.scan.is_some() {
                 "Looking for games…".to_string()
-            } else if self.cfg.games.is_none() {
+            } else if self.cfg.games_dir().is_none() {
                 "Choose the folder with your games in Settings.".to_string()
             } else {
-                format!("No games were found in {}. PriSm5 OS lists .zar archives, .pkg packages and game folders there.", self.cfg.games.as_ref().unwrap().display())
+                format!("No games were found in {}. PriSm5 OS lists .zar archives, .pkg packages and game folders there.", self.cfg.games_dir().unwrap().display())
             };
             p.text(r.center(), Align2::CENTER_CENTER, msg, FontId::proportional(30.0 * s), DIM);
         } else {

@@ -12,6 +12,8 @@ pub struct Config {
     /// The folder with the games: `.zar` archives, `.pkg` packages and game folders, one level
     /// down.
     pub games: Option<PathBuf>,
+    /// `--games`: the folder looked in this time, instead of `games`; never written to the file.
+    pub games_once: Option<PathBuf>,
     /// A folder for each game's saves and settings (`<saves>/<game>`, PriSm5's portable layout);
     /// None: PriSm5's own folder, shared by every game (what the setup app and launcher use).
     pub saves: Option<PathBuf>,
@@ -25,7 +27,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Config {
-        Config { games: None, saves: None, program: None, fullscreen: true, recent: Vec::new() }
+        Config { games: None, games_once: None, saves: None, program: None, fullscreen: true, recent: Vec::new() }
     }
 }
 
@@ -43,6 +45,7 @@ impl Config {
         let dir = |k: &str| get(k).map(expand);
         Config {
             games: dir("games"),
+            games_once: None,
             saves: dir("saves"),
             program: dir("program"),
             fullscreen: get("fullscreen") != Some("0"),
@@ -71,6 +74,11 @@ impl Config {
         )
     }
 
+    /// The folder to look for games in.
+    pub fn games_dir(&self) -> Option<&PathBuf> {
+        self.games_once.as_ref().or(self.games.as_ref())
+    }
+
     /// `name` (a game's file name) moved to the front of the recent games.
     pub fn played(&mut self, name: &str) {
         self.recent.retain(|r| r != name);
@@ -97,6 +105,13 @@ impl Config {
     }
 }
 
+/// Whether `saves` is the games folder or inside it. Games run with that folder read-only
+/// (`launch::start`), so none would start with its saves there.
+pub fn saves_in_games(saves: &Path, games: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    real(saves).starts_with(real(games))
+}
+
 /// `~/x` as the home folder's `x`.
 fn expand(v: &str) -> PathBuf {
     match (v.strip_prefix("~/"), std::env::var_os("HOME")) {
@@ -111,9 +126,24 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let c = Config { games: Some("/g".into()), saves: None, program: Some("/p/prism5".into()), fullscreen: false, recent: vec!["A.zar".into(), "B".into()] };
+        let c = Config { games: Some("/g".into()), games_once: None, saves: None, program: Some("/p/prism5".into()), fullscreen: false, recent: vec!["A.zar".into(), "B".into()] };
         let kv: Vec<(String, String)> = c.text().lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().into(), v.trim().into())).collect();
         assert_eq!(Config::from_kv(&kv), c);
+    }
+
+    /// `--games` is for this time: what is written keeps the folder chosen in Settings.
+    #[test]
+    fn games_for_once_are_not_saved() {
+        let c = Config { games: Some("/g".into()), games_once: Some("/other".into()), ..Config::default() };
+        assert_eq!(c.games_dir(), Some(&PathBuf::from("/other")));
+        assert!(c.text().contains("games = /g\n") && !c.text().contains("/other"));
+    }
+
+    #[test]
+    fn saves_inside_the_games_folder() {
+        let (g, s) = (Path::new("/no-such/games"), |p: &str| PathBuf::from(p));
+        assert!(saves_in_games(&s("/no-such/games"), g) && saves_in_games(&s("/no-such/games/Saves"), g));
+        assert!(!saves_in_games(&s("/no-such/games-saves"), g) && !saves_in_games(&s("/no-such"), g));
     }
 
     #[test]
