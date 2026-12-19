@@ -709,7 +709,7 @@ fn execute(s: &Submission) -> (i32, u32) {
 
 fn wait_done(id: u32, file: bool) -> Result<(i32, u32), i32> {
     let mut g = DONE.lock();
-    let mut waited = None;
+    let mut waited: Option<std::time::Instant> = None;
     let _w = crate::thread::waiting("apr completion", id as u64, None);
     loop {
         if let Some(r) = g.get_or_insert_with(HashMap::new).remove(&id) {
