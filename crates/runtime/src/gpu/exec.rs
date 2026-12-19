@@ -14387,6 +14387,9 @@ pub struct Exec {
     recording: bool,
     /// When the batch being recorded was begun.
     begun_at: std::time::Instant,
+    /// Label latency as last sampled, and small register packets that may
+    /// go by before sampling the clock again (`submit_requested`).
+    label_check: (std::time::Duration, u8),
     /// Its start on the timeline (`timeline::mark`).
     begun_mark: Option<i64>,
     /// The recording thread's cycles then (while the timeline records:
@@ -16399,6 +16402,7 @@ impl Exec {
                 ubo_align: hal::caps().min_uniform_align.max(hal::caps().min_storage_align).max(16),
                 recording: false,
                 begun_at: std::time::Instant::now(),
+                label_check: Default::default(),
                 begun_mark: None,
                 begun_cycles: 0,
                 pending_promises: Vec::new(),
@@ -16974,6 +16978,7 @@ impl Exec {
             }
         }
         self.begun_at = std::time::Instant::now();
+        self.label_check.1 = 0;
         self.begun_mark = super::timeline::mark();
         self.begun_cycles = if self.begun_mark.is_some() { super::threadcpu::own_cycles() } else { 0 };
         self.pool_use = [0; 6];
@@ -22357,10 +22362,32 @@ impl Exec {
     /// Whether the recording batch should be submitted now: another queue
     /// waits for one of its labels, or the batch has recorded for `tune
     /// label_latency`.
-    pub fn submit_requested(&self) -> bool {
-        self.recording && (self.fixes_here || !self.late_labels.is_empty()) && self.submit_request.load(Ordering::Relaxed)
-            || self.recording && !self.pending_promises.is_empty() && (self.submit_request.load(Ordering::Relaxed) || self.begun_at.elapsed() > super::tune::label_latency())
-            || self.recording && !self.batch_shaders.is_empty() && self.gpu_hungry()
+    pub fn submit_requested(&mut self, small_reg_packet: bool) -> bool {
+        if !self.recording {
+            return false;
+        }
+        if (self.fixes_here || !self.late_labels.is_empty()) && self.submit_request.load(Ordering::Relaxed) {
+            return true;
+        }
+        if !self.pending_promises.is_empty() {
+            if self.submit_request.load(Ordering::Relaxed) {
+                return true;
+            }
+            let latency = super::tune::label_latency();
+            if small_reg_packet && self.label_check.0 == latency && self.label_check.1 != 0 {
+                self.label_check.1 -= 1;
+            } else {
+                let elapsed = self.begun_at.elapsed();
+                if elapsed > latency {
+                    return true;
+                }
+                // At most seven small SET packets between clock reads, and
+                // every packet near the deadline. Commands, memory effects
+                // and other queues' requests are checked as before.
+                self.label_check = (latency, if latency - elapsed >= std::time::Duration::from_micros(100) { 7 } else { 0 });
+            }
+        }
+        !self.batch_shaders.is_empty() && self.gpu_hungry()
     }
 
     /// Held past a run: whether another queue waits for a label of a batch
