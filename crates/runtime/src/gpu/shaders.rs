@@ -4958,6 +4958,16 @@ pub(crate) fn release_unused(t: Arc<Translated>) {
     }
 }
 
+/// Stages handed to a live pipeline by the precompile (`keep_live`). A pipeline keeps only its
+/// stages' keys, so another recipe sharing such a stage must not let it go: the live pipeline's
+/// first draw would read it back from the store on the recording thread (MB-16).
+static LIVE_STAGES: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+
+/// `t` is a stage of a live pipeline: `release_unused` keeps it.
+pub(crate) fn keep_live(t: &Translated) {
+    LIVE_STAGES.lock().get_or_insert_with(Default::default).insert(kept_key(t));
+}
+
 /// Translations `release_unused` was asked to let go before their file was written.
 static RELEASE_WAITING: Mutex<std::collections::VecDeque<(u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
 
@@ -4978,6 +4988,9 @@ pub(super) fn release_written() {
 
 /// Takes a translation nothing else uses out of `TRANSLATIONS`.
 fn let_go(key: &(u64, u64)) {
+    if LIVE_STAGES.lock().as_ref().is_some_and(|l| l.contains(key)) {
+        return;
+    }
     // (Nobody can take it while the map is locked: the map's own reference is the last.)
     let gone = {
         let mut g = TRANSLATIONS.lock();
