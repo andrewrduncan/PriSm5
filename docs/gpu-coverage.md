@@ -76,7 +76,7 @@ What is missing, by size:
 | Wave64 compute | Partial | Conformance cases run in waves of 64 too. Where the host runs 32 lanes at a time, some lane reads in branching code see only half of the wave. The translator warns. | [translate](../crates/rdna/src/translate/mod.rs) |
 | Wave64 in vertex and pixel shaders | Partial | Pixel shaders that read other lanes ask the host for groups of 64. Some loops that depend on the whole wave still go wrong. | [translate](../crates/rdna/src/translate/mod.rs), test `wave64_pixel_lane_reads_ask_for_wave_subgroups` |
 | NGG vertex shaders | Done | Run as ordinary vertex shaders. | [shaders](../crates/runtime/src/gpu/shaders.rs) |
-| NGG shaders that make their own primitives (mesh) | Partial | Run as Vulkan mesh shaders, for point lists without indices only. Needs `VK_EXT_mesh_shader`. Not on Metal. | [mesh](../crates/rdna/src/translate/mesh.rs) |
+| NGG shaders that make their own primitives (mesh) | Partial | Run as mesh shaders, for point lists without indices only. Needs `VK_EXT_mesh_shader` on Vulkan; on Metal, an Apple7 GPU or later. | [mesh](../crates/rdna/src/translate/mesh.rs) |
 | Hardware tessellation | Missing | The setup is recorded. Draws of patches are skipped. | [agcdriver](../crates/runtime/src/hle/libs/agcdriver.rs), [draw](../crates/runtime/src/gpu/exec/draw.rs) |
 | Ray tracing | Partial | Box and triangle tests run as ordinary shader code on the game's own tree. Shaders that call a material function through an address they load from memory skip the call, so those hits come back empty. | [bvh](../crates/rdna/src/translate/bvh.rs) |
 | Async compute queues | Partial | Each queue has its own command processor. By default their work shares one host queue with graphics, so it does not overlap as on the console. A second host queue is off by default. | [design](design/async-compute.md) |
@@ -90,7 +90,8 @@ What is missing, by size:
 | Predicated draws | Partial | Values in memory work. Occlusion results always draw. | [cp](../crates/runtime/src/gpu/cp.rs) (`pred_value`) |
 | Global data share (GDS) | Partial | Counters, appends and ordered appends work. Global wave sync is ignored. | [mem](../crates/rdna/src/translate/mem.rs) (`gds`) |
 | Partly resident textures | Partial | Pages without memory read as zero. Shaders that ask whether a texel was there get no answer. | [ampr](../crates/runtime/src/hle/libs/ampr.rs), [mem](../crates/rdna/src/translate/mem.rs) |
-| 64-bit image atomics | Partial | Needs `VK_EXT_shader_image_atomic_int64`. | [mem](../crates/rdna/src/translate/mem.rs), test `image_atomics_64bit_translate` |
+| 64-bit image atomics | Partial | Needs `VK_EXT_shader_image_atomic_int64`. Not on Metal, which has only 64-bit min and max and which SPIRV-Cross writes none of: there they act on the texel's low 32 bits, and 64-bit buffer atomics are a read and a write that other waves can come between. | [mem](../crates/rdna/src/translate/mem.rs), test `image_atomics_64bit_translate` |
+| Clip and cull distances | Done | The exports PA_CL_VS_OUT_CNTL names, in vertex and mesh stages. Metal has no cull distance, so there they clip: a triangle that crosses one is cut at the crossing instead of drawn whole. | [export](../crates/rdna/src/translate/mem/export.rs), tests `exported_distances_clip_and_cull`, `clip_distances_in_both_routes` |
 | Per-vertex pixel inputs | Done | From the host's barycentrics, or a generated geometry or mesh stage. | [translate](../crates/rdna/src/translate/mod.rs), test `per_vertex_attributes` |
 
 Features that are not in this table have not been checked for this page.

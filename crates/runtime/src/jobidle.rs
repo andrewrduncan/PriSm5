@@ -88,7 +88,7 @@ fn nothing_found() {
     if budget == 0 || !READY.load(Ordering::Relaxed) {
         return;
     }
-    let now = unsafe { core::arch::x86_64::_rdtsc() };
+    let now = crate::hostarch::cycles();
     let mut st = STREAK.with(Cell::get);
     if st.since == 0 {
         st.since = now;
@@ -127,6 +127,7 @@ fn nothing_found() {
     }
 }
 
+guest! {
 /// The end of a take's pass over one queue (r15: the queue, [rbp-0A0h]: the
 /// end of the queues): after the last one the take failed.
 pub extern "sysv64" fn take_hook(regs: *const u64, _: u32) {
@@ -140,12 +141,16 @@ pub extern "sysv64" fn take_hook(regs: *const u64, _: u32) {
         nothing_found();
     }
 }
+}
 
+guest! {
 /// The wait's scan found no work for this worker.
 pub extern "sysv64" fn wait_hook(_: *const u64, _: u32) {
     nothing_found();
 }
+}
 
+guest! {
 /// The worker runs a job: its streak ends (a watcher stops watching).
 pub extern "sysv64" fn run_hook(_: *const u64, _: u32) {
     crate::placement::note(&|| crate::log::thread_name());
@@ -166,6 +171,7 @@ pub extern "sysv64" fn run_hook(_: *const u64, _: u32) {
         STATS[6].fetch_add(crate::gpu::threadcpu::own_cycles().wrapping_sub(st.cycles), Ordering::Relaxed);
     }
     STREAK.with(|c| c.set(Streak::default()));
+}
 }
 
 /// For the status report.

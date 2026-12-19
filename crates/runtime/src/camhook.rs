@@ -75,6 +75,7 @@ fn rdf(a: u64) -> f32 {
     unsafe { (a as *const f32).read_volatile() }
 }
 
+guest! {
 /// In the stick reader (eboot+0x18bd99, after it loaded the stick; rbx the context): notes the
 /// controller. Reads only.
 pub extern "sysv64" fn controller_hook(regs: *const u64, _arg: u32) {
@@ -104,10 +105,12 @@ pub extern "sysv64" fn controller_hook(regs: *const u64, _arg: u32) {
         );
     }
 }
+}
 
 /// Camera rigs seen at their update's entry (`DS_CAMDEBUG=1`): (rig, calls).
 static RIGS: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
 
+guest! {
 /// Diagnosis hook at the camera rig update's entry (rdi the rig).
 pub extern "sysv64" fn rig_hook(regs: *const u64, _arg: u32) {
     let rig = unsafe { *regs.add(7) };
@@ -117,6 +120,7 @@ pub extern "sysv64" fn rig_hook(regs: *const u64, _arg: u32) {
     } else if g.len() < 8 {
         g.push((rig, 1));
     }
+}
 }
 
 /// The controllers seen and their pitch and yaw now, and with

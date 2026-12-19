@@ -650,6 +650,14 @@ pub fn clip_bits(vs_out_cntl: u32) -> u32 {
     }
 }
 
+/// [`clip_bits`] with the distances that cull made distances that clip, for devices that have
+/// clip distances alone (Metal: MSL has no cull distance). A triangle all of whose corners are
+/// behind such a distance is gone either way; one that crosses it is cut at the crossing instead
+/// of drawn whole.
+pub fn cull_as_clip(bits: u32) -> u32 {
+    bits & !0x00FF_0000 | bits >> 8 & 0xFF00
+}
+
 /// For position export `n` (1..4) under `Spec::pos_xform` `x`: the first of the four distances it
 /// holds, None when it holds something else.
 fn clip_export(x: u32, n: u32) -> Option<u32> {
@@ -1370,6 +1378,27 @@ pub fn set_image_int64_atomics(on: bool) {
 }
 pub fn image_int64_atomics() -> bool {
     IMAGE_INT64_ATOMICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `code`'s 64-bit atomics this device has no instruction for, by how they are translated:
+/// [on buffers, as a read and a write of two dwords that other waves' atomics can come between;
+/// through flat or global memory, left out (a warning); on images, on the texel's low 32 bits].
+/// All zero where the device has 64-bit buffer and image atomics (`buffer_int64_atomics`,
+/// `image_int64_atomics`; Metal has neither).
+pub fn atomic64_fallbacks(code: &[Inst]) -> [u32; 3] {
+    let mut n = [0u32; 3];
+    let (buffers, images) = (buffer_int64_atomics(), image_int64_atomics());
+    for i in code {
+        let Some(name) = i.name() else { continue };
+        if name.starts_with("buffer_atomic_") && name.ends_with("_x2") && !buffers {
+            n[0] += 1;
+        } else if (name.starts_with("global_atomic_") || name.starts_with("flat_atomic_")) && name.ends_with("_x2") && !buffers {
+            n[1] += 1;
+        } else if name.starts_with("image_atomic_") && is_image_atomic64(i) && !images {
+            n[2] += 1;
+        }
+    }
+    n
 }
 
 /// Whether image atomic `i` is a 64-bit one (two data dwords; cmpswap four).
@@ -9025,6 +9054,23 @@ pub(crate) mod tests {
             assert_eq!(module(0x40_0100, mesh), (false, true, 0));
             assert_eq!(module(0x40_0102, mesh), (true, true, 0));
         }
+        // Clip distances alone (Metal): the ones that cull clip, in the same places.
+        assert_eq!(cull_as_clip(clip_bits(0x40_0102)), clip_bits(0x40_0003));
+        assert_eq!(cull_as_clip(clip_bits(0xC0_0011)), clip_bits(0xC0_0011));
+        assert_eq!(cull_as_clip(clip_bits(0xE0_1000)), clip_bits(0xE0_0010));
+        let module_x = |x: u32| {
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.pos_xform = x;
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let builtin = |b| m.annotations.iter().any(|a| a.operands.contains(&rspirv::dr::Operand::BuiltIn(b)));
+            (builtin(BuiltIn::ClipDistance), builtin(BuiltIn::CullDistance), out.warnings.len())
+        };
+        assert_eq!(module_x(cull_as_clip(clip_bits(0x40_0100))), (true, false, 0));
+        assert_eq!(module_x(cull_as_clip(clip_bits(0x40_0102))), (true, false, 0));
     }
 
     /// Gathers on a 3D image, which SPIR-V has not, give 0 and a valid module.
@@ -10865,7 +10911,10 @@ pub(crate) mod tests {
         set_image_int64_atomics(true);
         let o = translate(&code, &plan, &spec);
         let mask = image_atomic64_res(&code, &plan);
+        let native = atomic64_fallbacks(&code);
         set_image_int64_atomics(false);
+        // (Counted where the device lacks them: the three atomics, not the load and store.)
+        assert_eq!((native, atomic64_fallbacks(&code)), ([0; 3], [0, 0, 3]));
         let o = o.unwrap();
         assert_ne!(mask, 0);
         assert!(o.warnings.is_empty(), "{:?}", o.warnings);

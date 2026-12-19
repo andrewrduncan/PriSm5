@@ -864,6 +864,7 @@ fn player(h: u64) -> Option<Arc<Player>> {
     PLAYERS.lock().unwrap().iter().find(|(x, _)| h != 0 && *x == h).map(|(_, p)| p.clone())
 }
 
+guest! {
 /// A player's event thread (a guest thread, as on hardware, so the callback runs with guest TLS
 /// and may call back into the player): delivers queued events in order, and ends the stream when
 /// its time is up, until the player closes.
@@ -903,6 +904,7 @@ unsafe extern "sysv64" fn event_thread(arg: u64, _unused: u64) -> u64 {
             None => p.stop(State::Ended, "end of stream"),
         }
     }
+}
 }
 
 /// Where a source's bytes are among the game's files, for the decoder: the path as given, else

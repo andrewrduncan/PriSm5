@@ -993,11 +993,7 @@ pub fn register(r: &mut Registry) {
 /// dimension) logs the return addresses into the title's executable found on its stack, once
 /// per first address: where the size came from.
 fn trace_zero_dispatch(x: u32, y: u32, z: u32) {
-    let rsp = super::fiber::guest_rsp_of_host_call().unwrap_or_else(|| {
-        let r: u64;
-        unsafe { std::arch::asm!("mov {}, rsp", out(reg) r, options(nomem, nostack, preserves_flags)) };
-        r
-    });
+    let rsp = super::fiber::guest_rsp_of_host_call().unwrap_or_else(crate::hostarch::stack_pointer);
     // (Read without faulting: the stack's end is not known here.)
     let mut words = vec![0u64; 4096];
     #[cfg(target_os = "linux")]

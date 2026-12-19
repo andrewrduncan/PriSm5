@@ -241,6 +241,7 @@ fn deliver(t: &'static GuestThread, regs: &mut Regs) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     // ds_exc_capture(f, arg) [sysv64]: the callee-saved registers pushed, then
     // f(arg, frame) with frame -> [pad, r15, r14, r13, r12, rbx, rbp, return address].
@@ -268,11 +269,13 @@ std::arch::global_asm!(
     "ret",
 );
 
+#[cfg(target_arch = "x86_64")]
 unsafe extern "sysv64" {
     #[cfg_attr(target_os = "macos", link_name = "\x01ds_exc_capture")]
     fn ds_exc_capture(f: extern "sysv64" fn(u64, *const u64), arg: u64);
 }
 
+#[cfg(target_arch = "x86_64")]
 extern "sysv64" fn deliver_captured(t: u64, frame: *const u64) {
     let t = unsafe { &*(t as *const GuestThread) };
     let f = |i: usize| unsafe { *frame.add(i) };
@@ -292,7 +295,12 @@ fn deliver_here() {
         return;
     }
     STATS[3].fetch_add(1, Ordering::Relaxed);
-    unsafe { ds_exc_capture(deliver_captured, t as *const GuestThread as u64) };
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        ds_exc_capture(deliver_captured, t as *const GuestThread as u64)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    crate::hostarch::no_title_code("guest exception delivery");
 }
 
 /// Whether this thread is in an HLE call made straight from guest code (not from a guest

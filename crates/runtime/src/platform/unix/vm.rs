@@ -2,7 +2,12 @@
 //! commits/protection changes operate only inside the reservation returned by mmap.
 use std::io;
 
+/// The host's page: 4 KiB on x86-64 (Rosetta reports 4 KiB too), 16 KiB on ARM macOS (the title's
+/// own mappings are in 16 KiB units, the PS5's page).
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub const PAGE: usize = 4096;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const PAGE: usize = 16384;
 pub const NONE: i32 = libc::PROT_NONE;
 pub const READ: i32 = libc::PROT_READ;
 pub const WRITE: i32 = libc::PROT_WRITE;

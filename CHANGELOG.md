@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- Cards with little video memory (8 GB): Demon's Souls could draw a ruined picture in 0.3.0, as images
+  were left out for want of memory. Video memory and the system memory the card uses now each keep a
+  reserve of their own, and what has not been used for a while is given back first.
+- Linux: the GPU is set up at the game's first GPU work again, not at the start, which took more
+  video memory.
+
+### macOS (Metal)
+
+- Clip and cull distances, as on Vulkan since 0.3.0 (Metal has no cull distance: those clip).
+- Indirect draws of rect lists and triangle fans are drawn (they were skipped); clip distances in
+  rect lists.
+- A texture's MIN_LOD (where its mips' streaming stops the sampling) clamps its samplers.
+- Big shader compiles a few at a time (`DS_BIG_COMPILES`, `DS_COMPILE_WORKERS`), and the mirror
+  (`DS_RESIDENT=2`) kept within the GPU-side memory budget, as on Vulkan.
+
 ## 0.3.0
 
 ### One app

@@ -1329,6 +1329,7 @@ mod tests {
         }
     }
 
+    guest! {
     /// A title's parser: ASCII, one byte per character, stops at '\n' or
     /// the end.
     unsafe extern "sysv64" fn ascii_parser(source: u64, pos: u64, res: u64) -> i32 {
@@ -1348,6 +1349,7 @@ mod tests {
             wr64(res, rd64(source + src::FONT));
             1
         }
+    }
     }
 
     #[test]

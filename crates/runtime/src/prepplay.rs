@@ -242,6 +242,7 @@ fn watch_hangs() {
 static SKIP_FIRST_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WAIT_SKIPPED_S: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+guest! {
 /// The title's automation wait step (eboot+0xaf7bf0, title fix 'the self-play's opening wait
 /// ended once in play': `vmovss xmm0,[rdi]; vsubss xmm0,xmm0,[rsi+8]`, the seconds left less the
 /// frame's time, waiting while above 0): with `SKIP_FIRST_WAIT` set and more than 60 s left, the
@@ -261,6 +262,7 @@ pub extern "sysv64" fn automation_wait_hook(regs: *const u64, _arg: u32) {
         unsafe { std::ptr::write_volatile(rdi as *mut u32, 0f32.to_bits()) };
         WAIT_SKIPPED_S.store(left as u32, Relaxed);
     }
+}
 }
 
 /// Whether the preparation's deadline has passed.
