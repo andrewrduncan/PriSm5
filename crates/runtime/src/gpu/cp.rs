@@ -2136,6 +2136,8 @@ pub static ARGS_BEYOND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Empty records dropped at once in this flip, to be read again at its end (`check_empty_args`).
 static DROPPED: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+/// Of `Cp::recheck_dropped`: [records read again, gone unmapped by then, left out over the cap].
+pub static DROP_CHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// An indexed indirect draw record that draws no index (count 0), past its index buffer only by its
 /// first index: GTA's culling leaves records it emptied as [0, 1, 0x7fffffff, 0, 0] (io1:
@@ -6811,6 +6813,12 @@ impl Cp {
         let reads: Vec<(u64, u64)> = d.iter().map(|&a| (a, 20)).collect();
         self.sync_reads(&reads);
         for a in d {
+            // (Its memory may have been unmapped since: Codex C42.)
+            if !guest_readable(a, 20) {
+                DROP_CHECKS[1].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            DROP_CHECKS[0].fetch_add(1, Ordering::Relaxed);
             let n = unsafe { rd32(a) };
             if n != 0 {
                 let k = ARGS_BEYOND[3].fetch_add(1, Ordering::Relaxed);
@@ -6831,6 +6839,8 @@ impl Cp {
                 let mut d = DROPPED.lock();
                 if d.len() < 4096 {
                     d.push(a);
+                } else {
+                    DROP_CHECKS[2].fetch_add(1, Ordering::Relaxed);
                 }
             }
             return None;
