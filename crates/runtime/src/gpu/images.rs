@@ -4147,6 +4147,22 @@ static UPLOAD_TABLE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::ato
 /// counted as uploads)].
 static GPU_DETILE: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
+/// Re-uploads after the lock by cause (`ZERO_CENSUS`'s numbers): [all, that copied nothing, ns].
+static REFRESH_CAUSE: [[std::sync::atomic::AtomicU64; 3]; 7] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 7];
+
+/// Their part of the status line.
+fn refresh_causes() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let names = ["?", "commit", "other mapping change", "file read", "CPU write", "GPU write", "other"];
+    let v: Vec<String> = names
+        .iter()
+        .zip(&REFRESH_CAUSE)
+        .filter(|(_, c)| c[0].load(Relaxed) > 0)
+        .map(|(n, c)| format!("{n} {} ({} for nothing, {} ms)", c[0].load(Relaxed), c[1].load(Relaxed), c[2].load(Relaxed) / 1_000_000))
+        .collect();
+    format!("; re-uploads after the lock by cause: {}", v.join(", "))
+}
+
 /// `DS_ZERO_CENSUS=1` (diagnosis): re-uploaded (mip, layer)s by cause (0 none,
 /// 1 a commit, 2 another mapping change, 3 a file read, 4 a CPU write, 5 a GPU
 /// write, 6 other): [parts, parts all zero in guest memory, bytes, zero
@@ -6317,9 +6333,12 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     REUPLOAD_CAUSE.with(|c| c.set(0));
     // Hashed once the bytes were read, outside the guest-reader lock (their
     // page checks take the mapping table's).
-    // Write-watch scrubbing does not sample image hashes. Invalidate the
-    // baseline on commit so later GPU writes or a scrub-mode change recheck.
-    let no_hash = supersede && super::tune::tex_scrub_mode() == 2 && prepared.as_ref().is_ok_and(|p| p.copy.is_none());
+    // Write-watch scrubbing does not sample image hashes: they only tell later whether a GPU write
+    // changed anything. A re-upload that copied nothing left the image as it was, and the hashes
+    // it has stay its own (`commit_refresh`).
+    // (69 % of GTA VI's 961,160 re-uploads copied nothing; hashing asks page by page whether the
+    // texture is mapped, up to 34 ms, and bindings wait for it, 2026-12-19.)
+    let no_hash = !job.first && super::tune::tex_scrub_mode() == 2 && prepared.as_ref().is_ok_and(|p| p.copy.is_none());
     if no_hash {
         REMAP_SUPERSEDE[2].fetch_add(1, Relaxed);
     }
@@ -10942,6 +10961,7 @@ impl Images {
         // writing meanwhile, e.g. as a storage image in the same stage: that
         // work was recorded after it and waits for its copy.)
         let live = self.map.get(&job.key).is_some_and(|i| i.image == job.image && (job.first || !i.gpu_written));
+        let unchanged = p.copy.is_none() && hashes.is_none();
         if let Some((st, regions, _)) = p.copy {
             if !live {
                 out[1].fetch_add(1, Relaxed);
@@ -10969,7 +10989,7 @@ impl Images {
         if let Some((rb, rl, op)) = job.remap {
             let s = &REMAP_UPLOADS[(op as usize).min(2)];
             s[0].fetch_add(1, Relaxed);
-            if hashes.is_some() && hashes == self.map[&job.key].hashes {
+            if unchanged || hashes.is_some() && hashes == self.map[&job.key].hashes {
                 s[1].fetch_add(1, Relaxed);
             }
             let (b, n) = job.range;
@@ -10978,7 +10998,9 @@ impl Images {
             }
             s[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         }
-        self.map.get_mut(&job.key).unwrap().hashes = hashes;
+        if !unchanged {
+            self.map.get_mut(&job.key).unwrap().hashes = hashes;
+        }
         Ok(())
     }
 
