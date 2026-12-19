@@ -157,15 +157,46 @@ pub mod linux {
 
     unsafe extern "C" {
         fn mi_is_in_heap_region(p: *const u8) -> bool;
+        fn mi_option_set(option: i32, value: std::ffi::c_long);
+        fn mi_manage_os_memory(start: *mut u8, size: usize, is_committed: bool, is_large: bool, is_zero: bool, numa_node: i32) -> bool;
     }
 
+    /// `mi_option_disallow_os_alloc` (mimalloc v2's `mi_option_t`; libmimalloc-sys's
+    /// `mi_option_limit_os_alloc`).
+    const MI_OPTION_DISALLOW_OS_ALLOC: i32 = 17;
+    /// The address space mimalloc's one arena takes (reserved only: committed as used).
+    const ARENA_BYTES: usize = 256 << 30;
+
     /// Called once the guest range is reserved (`mem::reserve_guest_range`): mimalloc from now on
-    /// with `DS_ALLOC=mimalloc`.
+    /// with `DS_ALLOC=mimalloc`, in one arena of its own the kernel placed outside the guest range,
+    /// and no other memory from the system (the review's GH-35: its own reservations are hinted
+    /// into 2-6 TiB, and a hole the guest's mappings leave there later would take one, which the
+    /// guest's fixed mappings then overwrite). glibc's when that arena cannot be made.
     pub fn start_after_reserve() {
-        if std::env::var("DS_ALLOC").as_deref() == Ok("mimalloc") && crate::mem::guest_range_reserved() {
-            ON.store(true, Ordering::Release);
+        if std::env::var("DS_ALLOC").as_deref() != Ok("mimalloc") || !crate::mem::guest_range_reserved() {
+            return;
         }
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), ARENA_BYTES, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
+        if p == libc::MAP_FAILED {
+            crate::warn!("host heap: no address space for mimalloc's arena; glibc's stays");
+            return;
+        }
+        let a = p as u64;
+        if a < crate::mem::GUEST_END && a + ARENA_BYTES as u64 > crate::mem::GUEST_BASE {
+            unsafe { libc::munmap(p, ARENA_BYTES) };
+            crate::warn!("host heap: mimalloc's arena would be inside the guest range ({a:#x}); glibc's stays");
+            return;
+        }
+        unsafe { mi_option_set(MI_OPTION_DISALLOW_OS_ALLOC, 1) };
+        if !unsafe { mi_manage_os_memory(p as *mut u8, ARENA_BYTES, false, false, true, -1) } {
+            crate::warn!("host heap: mimalloc refused its arena; glibc's stays");
+            return;
+        }
+        ARENA_AT.store(a, Ordering::Relaxed);
+        ON.store(true, Ordering::Release);
     }
+
+    static ARENA_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     /// Whether mimalloc takes new blocks.
     pub fn on() -> bool {
@@ -173,8 +204,12 @@ pub mod linux {
     }
 
     /// Which heap is in use (log).
-    pub fn name() -> &'static str {
-        if on() { "mimalloc (DS_ALLOC=mimalloc; glibc's before the guest range was reserved)" } else { "glibc" }
+    pub fn name() -> String {
+        if on() {
+            format!("mimalloc (DS_ALLOC=mimalloc; its arena {:#x}+{} GiB, no other system memory; glibc's before the guest range was reserved)", ARENA_AT.load(Ordering::Relaxed), ARENA_BYTES >> 30)
+        } else {
+            "glibc".into()
+        }
     }
 
     #[inline]
