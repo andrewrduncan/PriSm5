@@ -10,6 +10,8 @@
    Review raw thread/mapping reports for personal paths and memory contents before sharing.
 4. Open a [bug report](https://github.com/andrewrduncan/PriSm5/issues/new?template=bug_report.yml). Say what happened and where, add your PC's specs and attach the zip.
 
-Ideas are welcome too: open a [feature request](https://github.com/andrewrduncan/PriSm5/issues/new?template=feature_request.yml). For questions and help, ask on the [Discord](https://discord.gg/rSr5JhxxtZ).
+To say how a game runs on your machine, open a [compatibility report](https://github.com/andrewrduncan/PriSm5/issues/new?template=compatibility_report.yml).
+
+Ideas are welcome too: open a [feature request](https://github.com/andrewrduncan/PriSm5/issues/new?template=feature_request.yml). Pull requests are not accepted for now ([contributing](../CONTRIBUTING.md)). For questions and help, ask on the [Discord](https://discord.gg/rSr5JhxxtZ).
 
 Please don't share game files, keys, decrypted files or download links in issues.
