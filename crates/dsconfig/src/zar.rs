@@ -44,6 +44,8 @@ const RECORD_BYTES_V2: usize = RECORD_BYTES + PER_RECORD;
 const STORED_CODEC: u8 = 0;
 const ZSTD_CODEC: u8 = 1;
 const GDEFLATE_CODEC: u8 = 2;
+/// A batch decoder for full GDeflate tiles, in archive order.
+pub type GDeflateBatch = dyn Fn(&[&[u8]], &mut [u8]) -> io::Result<()>;
 type OffsetRecord = (u64, [u16; PER_RECORD], [u8; PER_RECORD]);
 const ROOT_NAME: u32 = 0x7FFF_FFFF;
 /// Decompressed blocks kept for reads that take part of a block (16 MiB).
@@ -401,7 +403,7 @@ impl ZarArchive {
     /// Blocks `first..first + count` decompressed into `out` (`count` blocks long): their stored
     /// bytes, which lie together, taken with one read, then decompressed straight into `out` (on
     /// several threads for a large read: `set_threads`).
-    fn load_run(&self, first: u64, count: u64, out: &mut [u8]) -> io::Result<()> {
+    fn load_run(&self, first: u64, count: u64, out: &mut [u8], gpu: Option<&GDeflateBatch>) -> io::Result<()> {
         if count == 1 {
             return self.load_block(first, out);
         }
@@ -420,6 +422,27 @@ impl ZarArchive {
             src.resize(len, 0);
             self.with_handle(|h| SeekReadExact::seek_read_exact(h, &mut src[..len], self.data_off + start))?;
             let src = &src[..len];
+            if let Some(gpu) = gpu.filter(|_| spans.iter().any(|s| s.2 == GDEFLATE_CODEC)) {
+                let mut i = 0;
+                while i < spans.len() {
+                    let (offset, size, codec) = spans[i];
+                    if codec == GDEFLATE_CODEC {
+                        let end = spans[i..].iter().position(|s| s.2 != GDEFLATE_CODEC).map_or(spans.len(), |n| i + n);
+                        let tiles: Vec<_> = spans[i..end].iter().map(|&(o, s, _)| &src[(o-start) as usize..(o-start) as usize+s]).collect();
+                        let output = &mut out[i*BLOCK..end*BLOCK];
+                        if gpu(&tiles, output).is_err() {
+                            for (tile, chunk) in tiles.iter().zip(output.chunks_mut(BLOCK)) {
+                                decode(tile, GDEFLATE_CODEC, chunk)?;
+                            }
+                        }
+                        i = end;
+                        continue;
+                    }
+                    decode(&src[(offset-start) as usize..(offset-start) as usize+size], codec, &mut out[i*BLOCK..(i+1)*BLOCK])?;
+                    i += 1;
+                }
+                return Ok(());
+            }
             let threads = THREADS.load(std::sync::atomic::Ordering::Relaxed).min(count.div_ceil(PAR_MIN / 2) as usize);
             if threads <= 1 || count < PAR_MIN {
                 for (&(o, s, codec), chunk) in spans.iter().zip(out.chunks_mut(BLOCK)) {
@@ -491,6 +514,12 @@ impl ZarArchive {
 
     /// Reads file `node` from `off` into `buf`; the bytes read (fewer at its end).
     pub fn read_at(&self, node: u32, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_at_with_gdeflate(node, off, buf, None)
+    }
+
+    /// APR may provide a GPU decoder for large reads. Partial blocks and CPU
+    /// callers retain the cache and normal decoder.
+    pub fn read_at_with_gdeflate(&self, node: u32, off: u64, buf: &mut [u8], gpu: Option<&GDeflateBatch>) -> io::Result<usize> {
         let e = *self.tree.get(node as usize).filter(|e| e.file).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not a file in the archive"))?;
         if off >= e.b {
             return Ok(0);
@@ -505,7 +534,7 @@ impl ZarArchive {
                 // (Whole blocks: straight into the caller's buffer, a run of them at once.)
                 let run = (((n - done) / BLOCK) as u64).min(MAX_RUN);
                 let bytes = run as usize * BLOCK;
-                self.load_run(blk, run, &mut buf[done..done + bytes])?;
+                self.load_run(blk, run, &mut buf[done..done + bytes], gpu)?;
                 done += bytes;
                 pos += bytes as u64;
                 continue;

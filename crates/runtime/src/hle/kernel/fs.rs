@@ -613,12 +613,27 @@ fn open_in_archive(path: &str, flags: i32, a: &Arc<Archive>, p: &str) -> i32 {
 /// Reads an archive file into guest memory (`buf`), as the kernel would a host file: the
 /// decompression writes the title's pages, made writable first (`track::host_write`).
 pub fn read_archive_into(path: &str, a: &Archive, node: u32, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    read_archive_into_apr(path, a, node, buf, off, false)
+}
+
+/// APR alone can opt into GPU tile decoding while retaining the normal guest
+/// host-write and kernel I/O protections.
+pub fn read_archive_into_apr(path: &str, a: &Archive, node: u32, buf: &mut [u8], off: u64, apr: bool) -> std::io::Result<usize> {
     let base = buf.as_ptr() as u64;
     let len = buf.len() as u64;
     let _w = crate::platform::file_hooks::host_write(base, len);
     crate::platform::file_hooks::trace_writes(|| format!("archive read of '{path}' [{off:#x}]"), base, len);
     let what = || format!("read of '{path}' [{off:#x}] into {base:#x} (archive)");
-    let r = crate::mem::kernel_io(&what, base, len, true, || a.read_at(node, off, &mut *buf));
+    let r = crate::mem::kernel_io(&what, base, len, true, || {
+        #[cfg(gpu_vulkan)]
+        if apr && len >= 2 * 1024 * 1024 && crate::gpu::vk::gdeflate::enabled() {
+            if let Archive::Zar(zar) = a {
+                return zar.read_at_with_gdeflate(node, off, buf, Some(&crate::gpu::vk::gdeflate::decode));
+            }
+        }
+        let _ = apr;
+        a.read_at(node, off, buf)
+    });
     crate::platform::file_hooks::note_kernel_read(base, len, off, &r, &what);
     if let Err(e) = &r {
         crate::warn!("read of '{path}' [{off:#x}+{len:#x}] from the archive failed: {e}");
