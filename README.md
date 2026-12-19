@@ -10,16 +10,36 @@ PriSm5 is not tied to one game. The PS5 system layer, the graphics translation a
 
 ## Games
 
-| Game | Title IDs | Version | Status |
-|---|---|---|---|
-| Demon's Souls | PPSA01341, PPSA01342 | 01.007.000 | Playable on Linux, at low frame rates on macOS; the Windows build is not yet retested: the first title |
-| God of War Sons of Sparta | PPSA28997 | 01.008.001 | In game: tested up to the Cyclops fight |
-| STAR WARS: Galactic Racer | PPSA28416 | 01.003.001 | In game: races can be driven, at about 45 fps while driving and 60 parked on a Radeon RX 9070 XT, with stutter at crashes |
-| Marvel's Wolverine | PPSA03671 | not noted | In game: the intro and the first fights, at about 12 fps on a Radeon RX 9070 XT |
-| Astro Bot | PPSA21567 | 01.019.000 | In game: the first steps after the opening |
-| Ratchet & Clank: Rift Apart | PPSA01474 | 01.005.003 | In game: a city street, slow and too dark, with faulty collisions |
-| Ghost of Yōtei | PPSA26344 | 02.002.000 | Menus: setup screens work; the opening cutscene runs but is too dark and very slow |
-| SAROS | PPSA07631 | 01.005.002 | Menus: the language screen, the logo movie and the pause menu work; the 4K opening cinematic decodes too slowly to be shown |
+| Game | Title IDs | Version | Status | Best fps |
+|---|---|---|---|---|
+| Demon's Souls | PPSA01341, PPSA01342 | 01.007.000 | Playable on Linux, at low frame rates on macOS; the Windows build is not yet retested: the first title | 88 with the limit off; 60 with it on |
+| God of War Sons of Sparta | PPSA28997 | 01.008.001 | In game: tested up to the Cyclops fight | 60 (the game's limit), Cyclops fight |
+| STAR WARS: Galactic Racer | PPSA28416 | 01.003.001 | In game: races can be driven, with stutter at crashes | 60 (the game's limit) parked; about 48 driving |
+| Marvel's Wolverine | PPSA03671 | 01.001.005 | In game: the intro and the first fights | 14, Trask Outpost |
+| Grand Theft Auto VI | PPSA38500 | 01.002.001 | On a development branch, not in `main` or a release yet: in game, the prison opening, with menus, settings and cutscenes | On that branch, ray tracing on: about 11 at the cell window, up to 15 walking in the cell |
+| Astro Bot | PPSA21567 | 01.019.000 | In game: the first steps after the opening | 60, opening scenes |
+| Ratchet & Clank: Rift Apart | PPSA01474 | 01.005.003 | In game: a city street, slow and too dark, with faulty collisions | About 25, city street |
+| Ghost of Yōtei | PPSA26344 | 02.002.000 | Menus: setup screens work; the opening cutscene runs but is too dark and very slow | Up to 6 in the opening cutscene (Radeon 8060S); gameplay not reached |
+| SAROS | PPSA07631 | 01.005.002 | Menus: the language screen, the logo movie and the pause menu work; the 4K opening cinematic decodes too slowly to be shown | 60 at the language screen; gameplay not reached |
+
+**Best fps** is the best frame rate measured so far in the scene named, not what to expect throughout. Unless it says otherwise, it is from a Ryzen 7 9800X3D with a Radeon RX 9070 XT on Linux with a 4K picture, between 2026-12-13 and 2026-12-19. Some games draw at a lower size and scale up themselves.
+
+Captured from PriSm5's own game window (more in the [compatibility list](docs/compatibility.md#details)):
+
+<table>
+<tr>
+<td align="center"><img src="docs/images/games/demons-souls-1.jpg" alt="Demon's Souls running in PriSm5" width="400"><br>Demon's Souls</td>
+<td align="center"><img src="docs/images/games/god-of-war-sons-of-sparta-1.jpg" alt="God of War Sons of Sparta running in PriSm5" width="400"><br>God of War Sons of Sparta</td>
+</tr>
+<tr>
+<td align="center"><img src="docs/images/games/galactic-racer-1.jpg" alt="STAR WARS: Galactic Racer running in PriSm5" width="400"><br>STAR WARS: Galactic Racer</td>
+<td align="center"><img src="docs/images/games/wolverine-1.jpg" alt="Marvel's Wolverine running in PriSm5" width="400"><br>Marvel's Wolverine</td>
+</tr>
+<tr>
+<td align="center"><img src="docs/images/games/gta-6-1.jpg" alt="Grand Theft Auto VI (development branch) running in PriSm5" width="400"><br>Grand Theft Auto VI (development branch)</td>
+<td align="center"><img src="docs/images/games/galactic-racer-2.jpg" alt="STAR WARS: Galactic Racer running in PriSm5" width="400"><br>STAR WARS: Galactic Racer</td>
+</tr>
+</table>
 
 The [compatibility list](docs/compatibility.md) says what each status means, what was tested, when and on which machine, and the known problems. The [GPU coverage page](docs/gpu-coverage.md) shows which of the PS5's GPU instructions and features PriSm5 handles.
 
@@ -53,7 +73,7 @@ Works:
 
 In progress:
 
-- Frame rate in busy areas. Uncapped at 4K on a Ryzen 7 9800X3D with a Radeon RX 9070 XT (RADV), Demon's Souls has run at about 80 fps, and STAR WARS: Galactic Racer drives at about 45 fps and reaches its own limit of 60 when parked; other games' figures are in the [compatibility list](docs/compatibility.md).
+- Frame rate in busy areas. Uncapped at 4K on a Ryzen 7 9800X3D with a Radeon RX 9070 XT (RADV), Demon's Souls has run at up to 88 fps, and STAR WARS: Galactic Racer drives at about 45 to 48 fps and reaches its own limit of 60 when parked; other games' figures are in the [compatibility list](docs/compatibility.md).
 - Stutter: short freezes, at worst over two seconds, where a game builds many large images at once with video memory nearly full (a crash or a camera cut in Galactic Racer), and at level loads. Galactic Racer now sends fewer large images to the card again at such moments, which has not removed the freezes. A track driven for the first time also stutters, most of all in its first lap, while its shaders are translated and compiled; they are kept for later runs. Wolverine shows a black screen for up to half a minute in its first run for the same reason.
 - Memory: games with large data (Demon's Souls) use 2 to 3 GB more than before 2026-12-17, made ready ahead so that loads stutter less.
 - Graphical glitches: faint flicker in places, a rare white-out at the start of a race in Galactic Racer, missing effects in the newer games.
