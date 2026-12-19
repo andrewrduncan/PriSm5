@@ -75,6 +75,9 @@ struct State {
     released: [BTreeMap<u64, u64>; 2],
     #[cfg(target_os = "linux")]
     ripe: [BTreeMap<u64, u64>; 2],
+    /// Starts of the ranges `untouched_to_ripe` last found (counting only).
+    #[cfg(target_os = "linux")]
+    untouched: BTreeMap<u64, u64>,
 }
 
 /// Adds [a, e) to the range set `m` (start -> end), coalescing.
@@ -228,9 +231,11 @@ pub fn give_back(most: u64, pinned: impl Fn(u64, u64, u64, u64) -> Vec<(u64, u64
     static TURNED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut g = STATE.lock();
     let Some(st) = g.as_mut() else { return 0 };
-    {
+    let files = [st.dmem, st.anon].map(|h| h as usize as i32 - 1);
+    let turn = {
         let mut t = TURNED.lock();
-        if cfg!(test) || t.is_none_or(|t| t.elapsed() >= AGE) {
+        let turn = cfg!(test) || t.is_none_or(|t| t.elapsed() >= AGE);
+        if turn {
             *t = Some(std::time::Instant::now());
             for i in 0..2 {
                 for (a, e) in std::mem::take(&mut st.released[i]) {
@@ -238,9 +243,12 @@ pub fn give_back(most: u64, pinned: impl Fn(u64, u64, u64, u64) -> Vec<(u64, u64
                 }
             }
         }
-    }
-    let files = [st.dmem, st.anon].map(|h| h as usize as i32 - 1);
+        turn
+    };
     drop(g);
+    if turn {
+        untouched_to_ripe(files[0]);
+    }
     let mut done = 0;
     for (i, fd) in files.into_iter().enumerate() {
         let mut s: libc::stat = unsafe { std::mem::zeroed() };
@@ -270,6 +278,11 @@ pub fn give_back(most: u64, pinned: impl Fn(u64, u64, u64, u64) -> Vec<(u64, u64
                 if i == 0 {
                     rs_take(&mut st.zero_next, a, e);
                 }
+                if i == 0 {
+                    let first = st.untouched.range(..a).next_back().map_or(a, |(&s, _)| s);
+                    let n: u64 = st.untouched.range(first..e).map(|(&s, &t)| t.min(e).saturating_sub(s.max(a))).sum();
+                    UNTOUCHED_BACK.fetch_add(n, Ordering::Relaxed);
+                }
                 done += e - a;
                 GIVEN_BACK[i].fetch_add(e - a, Ordering::Relaxed);
             }
@@ -277,6 +290,51 @@ pub fn give_back(most: u64, pinned: impl Fn(u64, u64, u64, u64) -> Vec<(u64, u64
     }
     done
 }
+
+/// Pages of direct memory the title never mapped that exist anyway, made by GPU imports (a
+/// chunk pins all its pages, `dmabuf::chunk_make`): they read zeros, and nothing but a hole
+/// lets go of them. Added to the ripe list at each turn of `give_back` (the walk of the file
+/// outside the state's lock; what was mapped meanwhile is in `dirty` by then, and a mapping after
+/// takes its range off the list, `in_use`). Demon's Souls: ~1 GB of them (census 2026-12-18).
+#[cfg(target_os = "linux")]
+fn untouched_to_ripe(fd: i32) {
+    if fd < 0 {
+        return;
+    }
+    let mut data = Vec::new();
+    let mut at = 0u64;
+    loop {
+        let d = unsafe { libc::lseek(fd, at as libc::off_t, libc::SEEK_DATA) };
+        if d < 0 {
+            break;
+        }
+        let h = unsafe { libc::lseek(fd, d, libc::SEEK_HOLE) };
+        if h <= d {
+            break;
+        }
+        data.push((d as u64, h as u64));
+        at = h as u64;
+    }
+    let mut g = STATE.lock();
+    let Some(st) = g.as_mut() else { return };
+    let mut m: BTreeMap<u64, u64> = data.into_iter().collect();
+    for (&a, &e) in st.dirty[0].iter().chain(st.zero_next.iter()) {
+        rs_take(&mut m, a, e);
+    }
+    st.untouched.clear();
+    for (a, e) in m {
+        // (Whole pages only.)
+        let (a, e) = (a.next_multiple_of(4096), e & !4095);
+        if a < e {
+            rs_add(&mut st.ripe[0], a, e);
+            st.untouched.insert(a, e);
+        }
+    }
+}
+
+/// Bytes of direct memory never mapped given back (`untouched_to_ripe`).
+#[cfg(target_os = "linux")]
+pub static UNTOUCHED_BACK: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug)]
 struct Alias {
@@ -359,6 +417,8 @@ fn reserve_with(base: u64, size: u64, dmem_size: u64, anon_size: u64, guest: boo
             released: [BTreeMap::new(), BTreeMap::new()],
             #[cfg(target_os = "linux")]
             ripe: [BTreeMap::new(), BTreeMap::new()],
+            #[cfg(target_os = "linux")]
+            untouched: BTreeMap::new(),
         });
     }
     if guest {
@@ -802,10 +862,14 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) ->
         let stale = if fresh {
             stale_for(sec, off, n)
         } else {
-            // (Mapped again: not given back under the mapping, `give_back`.)
+            // (Mapped again: not given back under the mapping, `give_back`, and its direct
+            // memory may hold data from now on, as through a fresh view.)
             #[cfg(target_os = "linux")]
             if let Some(st) = STATE.lock().as_mut() {
                 st.in_use(sec, off, off + n);
+                if sec == Sec::Dmem {
+                    rs_add(&mut st.dirty[0], off, off + n);
+                }
             }
             Vec::new()
         };
@@ -1264,6 +1328,14 @@ mod tests {
             map_new_view(at, 4 * k, Sec::Dmem, 8 * k, PAGE_READWRITE).unwrap();
             give_back(u64::MAX, |_, _, _, _| Vec::new());
             assert_eq!(unsafe { std::ptr::read_volatile(at as *const u32) }, 7, "mapped again before its turn");
+            // Pages the title never mapped that an import made: given back; those it mapped stay.
+            let fd = handle(Sec::Dmem).unwrap() as usize as i32 - 1;
+            let far = 64 * k;
+            assert_eq!(unsafe { libc::fallocate(fd, 0, far as libc::off_t, k as libc::off_t) }, 0);
+            give_back(u64::MAX, |_, _, _, _| Vec::new());
+            let d = unsafe { libc::lseek(fd, far as libc::off_t, libc::SEEK_DATA) };
+            assert!(d < 0 || d as u64 >= far + k, "never mapped, made by an import: a hole again");
+            assert_eq!(unsafe { std::ptr::read_volatile(at as *const u32) }, 7, "mapped: kept");
         }
         unmap_view(at).unwrap();
     }
