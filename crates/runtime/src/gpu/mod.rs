@@ -529,7 +529,6 @@ pub mod tune {
     const SKIP_FREE: usize = 220;
     const EOP_MARKER: usize = 221;
     const GROUP_PICKS: usize = 222;
-    const GROUP_PICKS: usize = 222;
     const OPEN_GROW: usize = 223;
 
     /// A buffer whose length its program reads itself is bound as long as that length in memory
