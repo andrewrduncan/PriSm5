@@ -1567,7 +1567,61 @@ pub fn load_offsets(plan: &Plan) -> Vec<u32> {
 
 /// Dword offset of the first resource info block in the SGPR data buffer.
 pub fn res_info_offset(plan: &Plan) -> u32 {
-    SGPR_DATA_USER + plan.loads.iter().map(|l| l.dwords).sum::<u32>()
+    layout(plan).res_info
+}
+
+/// What the offsets in a plan's SGPR data are made of, counted once a plan (`Plan::layout`): the
+/// runtime asks for them at every draw and dispatch, and counting them anew each time (with a
+/// look into `Plan::table_picks` per image table) was 1.5 to 2 % of the recording threads' time
+/// in GTA VI, whose shading programs have 125 resources and 20 tables.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DataLayout {
+    res_info: u32,
+    /// Per resource, and once more for all of them: how many before it are image tables, image
+    /// tables with picked entries, picked buffers, tables learned under `Learn::Tables` and
+    /// under `Learn::Pools`.
+    before: Vec<[u32; 5]>,
+    /// Per resource: whether it is each of the last four.
+    is: Vec<[bool; 4]>,
+}
+
+impl DataLayout {
+    fn of(plan: &Plan) -> Self {
+        let mut l = DataLayout { res_info: SGPR_DATA_USER + plan.loads.iter().map(|l| l.dwords).sum::<u32>(), before: Vec::with_capacity(plan.resources.len() + 1), is: Vec::with_capacity(plan.resources.len()) };
+        let mut n = [0u32; 5];
+        for (r, x) in plan.resources.iter().enumerate() {
+            l.before.push(n);
+            let is = [picked_table(plan, x), x.picked, learned_table_of(plan, r, Learn::Tables), learned_table_of(plan, r, Learn::Pools)];
+            n[0] += (x.kind == ResKind::ImageTable) as u32;
+            for k in 0..4 {
+                n[k + 1] += is[k] as u32;
+            }
+            l.is.push(is);
+        }
+        l.before.push(n);
+        l
+    }
+
+    fn all(&self) -> &[u32; 5] {
+        self.before.last().expect("one past the resources")
+    }
+}
+
+/// `Plan::layout`, counted at the first question. (A plan is not changed after its analysis; the
+/// crate's own tests, which build plans by hand, check that here.)
+fn layout(plan: &Plan) -> &DataLayout {
+    let l = plan.layout.get_or_init(|| DataLayout::of(plan));
+    #[cfg(any(test, debug_assertions))]
+    assert!(*l == DataLayout::of(plan), "a plan was changed after its data's offsets were asked for");
+    l
+}
+
+fn learn_slot(learn: Learn) -> Option<usize> {
+    match learn {
+        Learn::No => None,
+        Learn::Tables => Some(0),
+        Learn::Pools => Some(1),
+    }
 }
 
 /// Dword offset of the program's address (low, high dword) in the SGPR
@@ -1588,17 +1642,15 @@ pub fn lod_info_offset(plan: &Plan) -> u32 {
 
 /// Position of image table resource `r` among the plan's image tables.
 pub fn table_slot(plan: &Plan, r: usize) -> u32 {
-    plan.resources[..r].iter().filter(|x| x.kind == ResKind::ImageTable).count() as u32
+    layout(plan).before[r][0]
 }
 
 /// Dword offset of the offsets that the entries of image table resource `r` lie at in the table
 /// (IMAGE_TABLE_LEN dwords, rising, the rest u32::MAX), for a table whose entries are picked
 /// (`Plan::table_picks`): after the LOD information. None for other tables.
 pub fn pick_info_offset(plan: &Plan, r: usize) -> Option<u32> {
-    picked_table(plan, &plan.resources[r]).then(|| {
-        let tables = plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count();
-        lod_info_offset(plan) + IMAGE_TABLE_LEN * (tables + plan.resources[..r].iter().filter(|x| picked_table(plan, x)).count()) as u32
-    })
+    let l = layout(plan);
+    l.is[r][0].then(|| lod_info_offset(plan) + IMAGE_TABLE_LEN * (l.all()[0] + l.before[r][1]))
 }
 
 /// Whether `x` is an image table whose entries a draw's records pick (`Plan::table_picks`).
@@ -1618,8 +1670,8 @@ pub const ADDR_HEADER_DWORDS: u32 = 4;
 /// Dword offset of the address block in the SGPR data buffer, after the
 /// image tables' LOD information (the earlier layout ended there).
 pub fn addr_info_offset(plan: &Plan) -> u32 {
-    let picked = plan.resources.iter().filter(|x| picked_table(plan, x)).count();
-    lod_info_offset(plan) + IMAGE_TABLE_LEN * (picked + plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count()) as u32
+    let n = layout(plan).all();
+    lod_info_offset(plan) + IMAGE_TABLE_LEN * (n[1] + n[0])
 }
 
 /// Dword offset of the dispatch's size in threads (x, y, z; 0: that dimension has no limit), for
@@ -1647,18 +1699,23 @@ fn fresh_header_insts() -> usize {
 /// Dword offset of the first two words of the V# bound for buffer resource `r`, one the program
 /// picks (`Resource::picked`): after the thread limits. None for other resources.
 pub fn picked_info_offset(plan: &Plan, r: usize) -> Option<u32> {
-    plan.resources[r].picked.then(|| thread_limit_offset(plan) + 3 + 2 * plan.resources[..r].iter().filter(|x| x.picked).count() as u32)
+    plan.resources[r].picked.then(|| thread_limit_offset(plan) + 3 + 2 * layout(plan).before[r][2])
 }
 
 /// Total dwords of the SGPR data buffer.
 pub fn sgpr_data_dwords(plan: &Plan) -> u32 {
-    thread_limit_offset(plan) + 3 + 2 * plan.resources.iter().filter(|x| x.picked).count() as u32
+    thread_limit_offset(plan) + 3 + 2 * layout(plan).all()[2]
 }
 
 /// Whether the entries of image table resource `r` are learned under `Spec::learn`: a table in a
 /// V#'s range that is read at offsets nothing lists, and with `Learn::Pools` one whose records may
 /// be any of a buffer's (`RecordWord::from` and `first` are 0).
 pub fn learned_table(plan: &Plan, r: usize, learn: Learn) -> bool {
+    learn_slot(learn).is_some_and(|k| layout(plan).is[r][2 + k])
+}
+
+/// `learned_table`, from the plan itself.
+fn learned_table_of(plan: &Plan, r: usize, learn: Learn) -> bool {
     let x = &plan.resources[r];
     let table = learn != Learn::No && x.kind == ResKind::ImageTable && !x.written && x.dwords.len() == 4 && x.layout.count.is_none();
     let pool = || {
@@ -1671,12 +1728,14 @@ pub fn learned_table(plan: &Plan, r: usize, learn: Learn) -> bool {
 /// Dword offset of learned table `r`'s list under `Spec::learn`: IMAGE_TABLE_LEN offsets as
 /// `pick_info_offset`'s, then the table's number (0: its misses are not noted). After all else.
 pub fn learn_info_offset(plan: &Plan, r: usize, learn: Learn) -> Option<u32> {
-    learned_table(plan, r, learn).then(|| sgpr_data_dwords(plan) + (IMAGE_TABLE_LEN + 1) * (0..r).filter(|&k| learned_table(plan, k, learn)).count() as u32)
+    let k = learn_slot(learn)?;
+    let l = layout(plan);
+    l.is[r][2 + k].then(|| sgpr_data_dwords(plan) + (IMAGE_TABLE_LEN + 1) * l.before[r][3 + k])
 }
 
 /// Dwords of the lists of `learn_info_offset`.
 pub fn learn_dwords(plan: &Plan, learn: Learn) -> u32 {
-    (IMAGE_TABLE_LEN + 1) * (0..plan.resources.len()).filter(|&k| learned_table(plan, k, learn)).count() as u32
+    learn_slot(learn).map_or(0, |k| (IMAGE_TABLE_LEN + 1) * layout(plan).all()[3 + k])
 }
 
 pub(crate) struct Types {

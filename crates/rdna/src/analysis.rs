@@ -602,6 +602,9 @@ pub struct Plan {
     /// of a buffer's records (`Prov::Record`): the entries are those the records name, found by
     /// their offsets (`translate::pick_info_offset`), instead of the table's first ones.
     pub table_picks: HashMap<u32, BufLoad>,
+    /// What the offsets in the program's SGPR data are made of (`translate::DataLayout`), counted
+    /// when first asked for: the plan is not to change after that.
+    pub layout: std::sync::OnceLock<crate::translate::DataLayout>,
     /// Per resource: its descriptor dwords are consecutive words behind one
     /// pointer (read as one block).
     pub blocks: Vec<bool>,
