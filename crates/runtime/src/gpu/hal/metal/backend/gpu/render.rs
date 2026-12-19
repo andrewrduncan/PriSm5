@@ -336,6 +336,9 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
     if let Some(c) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return Ok(c.0.clone());
     }
+    // (Big programs a few at a time, and `DS_COMPILE_WORKERS`, as on Vulkan: `compile::big_permit`.)
+    let _big = crate::gpu::compile::big_permit(b.stages.iter().map(|s| s.spirv.len()).sum());
+    let _permit = crate::gpu::compile::driver_permit();
     let find = |k: StageKind| b.stages.iter().find(|s| s.kind == k);
     if b.patches || find(StageKind::TessControl).is_some() || find(StageKind::TessEval).is_some() {
         return Err("tessellation stages are not supported on Metal (the per-vertex route uses a mesh stage)".into());
