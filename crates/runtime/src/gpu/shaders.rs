@@ -363,6 +363,10 @@ pub struct Translated {
     /// Float image resources (bit n: resource n) with 32-bit atomics, declared R32 unsigned
     /// (`rdna::translate::image_atomic_float_res`): bound through an R32_UINT view.
     pub atomic_float_res: u64,
+    /// Its 64-bit atomics the device has no instruction for (`rdna::translate::atomic64_fallbacks`:
+    /// on buffers, through flat or global memory, on images); counted as they run
+    /// (`note_atomic64_run`).
+    pub atomic64_fallbacks: [u32; 3],
     /// The specialization it was made for (program address zero unless
     /// DS_WAVEMASK keys translations by it): the per-thread lookup by a fast
     /// hash compares it.
@@ -5990,7 +5994,46 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     let packed = pack_spirv(&mut out);
     let atomic64_res = rdna::translate::image_atomic64_res(insts, plan);
     let atomic_float_res = rdna::translate::image_atomic_float_res(insts, plan, &key_spec);
-    Translated { program_hash, binding_facts, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, spec: key_spec, packed, spirv_words }
+    let atomic64_fallbacks = rdna::translate::atomic64_fallbacks(insts);
+    if atomic64_fallbacks != [0; 3] {
+        note_atomic64_program(program_hash, atomic64_fallbacks);
+    }
+    Translated { program_hash, binding_facts, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, spec: key_spec, packed, spirv_words }
+}
+
+/// Programs with 64-bit atomics the device has no instruction for (`Translated::atomic64_fallbacks`),
+/// each logged once; their instructions by kind; the draws and dispatches that ran them.
+static ATOMIC64_PROGRAMS: Mutex<Option<(std::collections::HashSet<u64>, [u64; 3])>> = Mutex::new(None);
+static ATOMIC64_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_atomic64_program(program: u64, n: [u32; 3]) {
+    let mut g = ATOMIC64_PROGRAMS.lock();
+    let (seen, sum) = g.get_or_insert_with(Default::default);
+    if !seen.insert(program) {
+        return;
+    }
+    for k in 0..3 {
+        sum[k] += n[k] as u64;
+    }
+    crate::info!(
+        "gpu: program {program:016x} has 64-bit atomics this device lacks: {} on buffers (a read and a write other waves can come between), {} through flat or global memory (left out), {} on images (on the low 32 bits)",
+        n[0], n[1], n[2]
+    );
+}
+
+/// A draw or dispatch ran a program with such atomics.
+pub fn note_atomic64_run() {
+    ATOMIC64_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The status line of programs with 64-bit atomics the device lacks.
+pub fn atomic64_status() -> String {
+    let g = ATOMIC64_PROGRAMS.lock();
+    let (programs, sum) = g.as_ref().map_or((0, [0; 3]), |(s, n)| (s.len(), *n));
+    format!(
+        "64-bit atomics the device lacks: {programs} programs ({} on buffers, {} through flat or global memory, {} on images), run by {} draws and dispatches",
+        sum[0], sum[1], sum[2], ATOMIC64_RUNS.load(std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 /// The key a translation is kept under in `TRANSLATIONS` (what `translated` made its own from).

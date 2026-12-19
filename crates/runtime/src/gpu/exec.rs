@@ -23602,6 +23602,9 @@ impl Exec {
         // entry), apart from the SGPR data written below.
         // (Borrowed: its reference count is one line all the recording threads would write.)
         let found = &*p.found;
+        if found.tr.atomic64_fallbacks != [0; 3] {
+            super::shaders::note_atomic64_run();
+        }
         let facts = super::record_opts::static_bind().then_some(found.tr.binding_facts);
         if self.held {
             self.held_reads.extend_from_slice(&found.reads);

@@ -1269,6 +1269,27 @@ pub fn image_int64_atomics() -> bool {
     IMAGE_INT64_ATOMICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `code`'s 64-bit atomics this device has no instruction for, by how they are translated:
+/// [on buffers, as a read and a write of two dwords that other waves' atomics can come between;
+/// through flat or global memory, left out (a warning); on images, on the texel's low 32 bits].
+/// All zero where the device has 64-bit buffer and image atomics (`buffer_int64_atomics`,
+/// `image_int64_atomics`; Metal has neither).
+pub fn atomic64_fallbacks(code: &[Inst]) -> [u32; 3] {
+    let mut n = [0u32; 3];
+    let (buffers, images) = (buffer_int64_atomics(), image_int64_atomics());
+    for i in code {
+        let Some(name) = i.name() else { continue };
+        if name.starts_with("buffer_atomic_") && name.ends_with("_x2") && !buffers {
+            n[0] += 1;
+        } else if (name.starts_with("global_atomic_") || name.starts_with("flat_atomic_")) && name.ends_with("_x2") && !buffers {
+            n[1] += 1;
+        } else if name.starts_with("image_atomic_") && is_image_atomic64(i) && !images {
+            n[2] += 1;
+        }
+    }
+    n
+}
+
 /// Whether image atomic `i` is a 64-bit one (two data dwords; cmpswap four).
 pub fn is_image_atomic64(i: &Inst) -> bool {
     match i.name() {
@@ -10538,7 +10559,10 @@ pub(crate) mod tests {
         set_image_int64_atomics(true);
         let o = translate(&code, &plan, &spec);
         let mask = image_atomic64_res(&code, &plan);
+        let native = atomic64_fallbacks(&code);
         set_image_int64_atomics(false);
+        // (Counted where the device lacks them: the three atomics, not the load and store.)
+        assert_eq!((native, atomic64_fallbacks(&code)), ([0; 3], [0, 0, 3]));
         let o = o.unwrap();
         assert_ne!(mask, 0);
         assert!(o.warnings.is_empty(), "{:?}", o.warnings);
