@@ -150,6 +150,15 @@ pub fn set_trace_filter(list: &str) {
 
 /// Calls a guest function with up to 6 integer arguments (System V ABI).
 pub unsafe fn call_guest(addr: u64, args: &[u64]) -> u64 {
+    // Native arm64: through the translation (fibers' own stacks not yet).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let depth = crate::hle::kernel::guest_exception::guest_call_begin();
+        let r = crate::native::call(addr, args);
+        crate::hle::kernel::guest_exception::guest_call_end(depth);
+        return r;
+    }
+    #[allow(unreachable_code)]
     unsafe {
         type F6 = guest_ty!(unsafe fn(u64, u64, u64, u64, u64, u64) -> u64);
         let f: F6 = std::mem::transmute(addr as usize);

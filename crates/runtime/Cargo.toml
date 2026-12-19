@@ -43,6 +43,10 @@ ps5pkg = { path = "../ps5pkg", features = ["testpkg"] }
 [build-dependencies]
 cc = "1"
 
+# Native arm64 macOS: the title's code runs translated ahead of time (`recomp`).
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+recomp = { path = "../recomp" }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
     "Win32_Foundation",

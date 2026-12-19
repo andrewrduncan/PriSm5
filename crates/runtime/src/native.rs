@@ -1,0 +1,155 @@
+//! Native arm64 macOS: the title's code runs translated ahead of time (`recomp`).
+//!
+//! - Each module is translated when it is loaded ([`translate`]), and its translation (the
+//!   module's *blob*) placed at a fixed distance after its image ([`place`]); the loader
+//!   reserves the room ([`Translated::span`]).
+//! - The host functions the title can call (the HLE's, and the few the runtime hands it, such
+//!   as the exit callback) are bound to bridges ([`bind_host`]): the title calls them as it
+//!   calls its own functions.
+//! - Each thread that runs title code has a `Cpu` of its own (the guest's registers while host
+//!   code runs, its thread pointer as `fs_base`) and a stack for the title ([`call`]).
+
+use recomp::state::Cpu;
+use std::cell::RefCell;
+
+/// A module's translation, before it is placed.
+pub struct Translated {
+    tr: recomp::translate::Translation,
+}
+
+impl Translated {
+    /// The room the module and its translation take from the image's base.
+    pub fn span(&self) -> u64 {
+        self.tr.blob_offset + self.code_len()
+    }
+    fn code_len(&self) -> u64 {
+        (4 * self.tr.code.len() as u64).next_multiple_of(crate::mem::PAGE)
+    }
+}
+
+/// Translates a module (its ELF file).
+pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
+    let t = std::time::Instant::now();
+    let img = recomp::image::Image::from_file(elf.to_vec()).map_err(|e| format!("{name}: {e}"))?;
+    let tr = recomp::translate::translate(&img).map_err(|e| format!("{name}: translating: {e}"))?;
+    crate::info!(
+        "{name}: translated {} functions, {} instructions ({} left to trap) into {} KiB in {:.2?}",
+        tr.stats.functions,
+        tr.stats.instructions,
+        tr.stats.untranslated_count(),
+        4 * tr.code.len() / 1024,
+        t.elapsed()
+    );
+    Ok(Translated { tr })
+}
+
+/// Places a module's translation after its image at `base` (the loader has reserved
+/// [`Translated::span`] there) and makes it the code of `[base, base + blob offset)`.
+pub fn place(base: u64, t: &Translated) -> Result<(), String> {
+    let at = base + t.tr.blob_offset;
+    let len = t.code_len();
+    unsafe {
+        // (The reservation's pages there give way to a mapping that can be written while it
+        // runs: MAP_JIT, which can't be MAP_FIXED, so placed by hint.)
+        libc::munmap(at as *mut _, len as usize);
+        let p = libc::mmap(at as *mut _, len as usize, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT, -1, 0);
+        if p as u64 != at {
+            return Err(format!("the translation's place {at:#x} is taken ({p:?})"));
+        }
+        recomp::rt::write_code(at, &t.tr.code);
+    }
+    recomp::rt::register(recomp::rt::Loaded { base, span: t.tr.blob_offset, code: at, entries: t.tr.entries.clone(), code_len: 4 * t.tr.code.len() as u64, stubs: t.tr.stubs, pcmap: t.tr.pcmap.clone() });
+    Ok(())
+}
+
+/// Lets the title call host function `f` (at its own address).
+pub fn bind_host(f: u64) {
+    recomp::native::bind_host(f, f);
+}
+
+/// Binds every host function the HLE registry exports.
+pub fn bind_hle() {
+    let mut n = 0;
+    for lib in crate::hle::registry().by_lib.values() {
+        for e in lib.values().filter(|e| !e.is_data) {
+            bind_host(e.addr);
+            n += 1;
+        }
+    }
+    crate::info!("{n} host functions bound for translated code");
+}
+
+/// A thread's state for running title code.
+struct Guest {
+    cpu: Box<Cpu>,
+    _lookup: Box<[[u64; 2]]>,
+}
+
+thread_local! {
+    static GUEST: RefCell<Option<Guest>> = const { RefCell::new(None) };
+}
+
+/// Makes this thread able to run title code: its `Cpu` with thread pointer `tp` and a stack
+/// for the title of `stack` bytes (its own mapping, a guard page below).
+pub fn enter_thread(tp: u64, stack: u64) {
+    let stack = stack.next_multiple_of(crate::mem::PAGE).max(256 << 10);
+    let guard = crate::mem::PAGE;
+    let base = unsafe { libc::mmap(std::ptr::null_mut(), (stack + guard) as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+    assert!(base != libc::MAP_FAILED, "a stack for the title");
+    unsafe { libc::mprotect(base, guard as usize, libc::PROT_NONE) };
+    let top = base as u64 + guard + stack;
+    let mut lookup = recomp::rt::new_lookup();
+    let mut cpu = Box::new(Cpu { fs_base: tp, ..Default::default() });
+    cpu.gpr[4] = top - 64;
+    cpu.interp = recomp::interp::entry as *const () as u64;
+    cpu.resolve = recomp::rt::resolve as *const () as u64;
+    cpu.lookup = lookup.as_mut_ptr() as u64;
+    recomp::native::set_current(&mut *cpu);
+    GUEST.with(|g| *g.borrow_mut() = Some(Guest { cpu, _lookup: lookup }));
+}
+
+/// Calls title function `entry` on this thread with integer arguments `args`; its rax. The
+/// thread must have [`enter_thread`]ed (a host thread that hasn't gets a `Cpu` without a thread
+/// pointer).
+pub fn call(entry: u64, args: &[u64]) -> u64 {
+    call_on(entry, args, None)
+}
+
+/// [`call`] with the title's stack pointer at `top` (a fiber's first run on its context).
+pub fn call_on_stack(entry: u64, args: &[u64], top: u64) -> u64 {
+    call_on(entry, args, Some(top))
+}
+
+fn call_on(entry: u64, args: &[u64], top: Option<u64>) -> u64 {
+    let cpu: *mut Cpu = GUEST.with(|g| {
+        let mut g = g.borrow_mut();
+        if g.is_none() {
+            drop(g);
+            crate::warn!("title code called on a thread without a guest state: {entry:#x}");
+            enter_thread(0, 1 << 20);
+            return GUEST.with(|g| &mut *g.borrow_mut().as_mut().unwrap().cpu as *mut Cpu);
+        }
+        &mut *g.as_mut().unwrap().cpu as *mut Cpu
+    });
+    // (The `Cpu` stays where it is while title code runs, which may call back in here.)
+    let cpu = unsafe { &mut *cpu };
+    let Some(top) = top else { return recomp::native::call(cpu, entry, args) };
+    let rsp = std::mem::replace(&mut cpu.gpr[4], top);
+    let r = recomp::native::call(cpu, entry, args);
+    // (The thread's `Cpu`, which a fiber's code may have moved to.)
+    unsafe { (*recomp::native::current()).gpr[4] = rsp };
+    r
+}
+
+/// For the signal handler: an unaligned ordered access in translated code, done and fixed so
+/// it doesn't fault again.
+pub unsafe fn fix_fault(sig: i32, ctx: *mut libc::c_void) -> bool {
+    if sig == libc::SIGTRAP
+        && let Some(m) = recomp::rt::take_miss()
+    {
+        // (Before the fatal report: what dispatch found no translation for.)
+        let s = format!("translated code reached {m:#x}, which has no translation\n");
+        unsafe { libc::write(2, s.as_ptr().cast(), s.len()) };
+    }
+    sig == libc::SIGBUS && unsafe { recomp::rt::fix_unaligned(ctx) }
+}

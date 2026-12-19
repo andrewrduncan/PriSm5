@@ -154,12 +154,43 @@ needs no relocation wherever the image is loaded.
 - Code analysis did not find is translated at run time by the same emitter and added to the
   per-title cache (step 4).
 
-### Imports and HLE
+### Imports and HLE (`native.rs`)
 
-HLE functions are declared through one macro (`sysv!`, `hle/support.rs`) that knows every
-argument's type. In the native build it also generates the bridge from guest registers (`rdi`,
-`rsi`, ... and `xmm0`-`xmm7`) to an ordinary arm64 call, and back for the result. Calls from HLE
-into title code (thread entries, callbacks) go through the opposite bridge.
+The loader keeps writing each HLE function's own host address into its import slots. In the
+native build each such address is bound to a *bridge* (`native::bind_host`): a guest address
+`dispatch` resolves to a short stub (the function's address, then a jump to the shared part).
+So guest code calls the runtime as it calls any guest function, by `call [slot]`, `jmp [slot]`
+from the PLT or a function pointer it was given. The shared bridge:
+
+- keeps what SysV has callee-saved and AAPCS64 doesn't (rbx, rbp, rsp, r12-r15: x3, x5,
+  x4, x12-x15) and the guest's FPCR, and runs the host function under the host's FPCR (x28);
+- passes rdi, rsi, rdx, rcx, r8, r9 in x0-x5, the first two stack words in x6 and x7, the
+  next eight on the host stack; xmm0-xmm7 are v0-v7 already. The result is in place (rax is
+  x0, xmm0 is v0; x1 goes to rdx);
+- returns as a translated `ret` does (the guest return address popped, the host-stack pair
+  checked).
+
+HLE functions are already `extern "sysv64"` through one macro (`guest!`, `hostarch.rs`), which
+is `extern "C"` on arm64: no per-function work. Variadic HLE functions, if any, read their
+arguments through the bridge's layout instead (still to check).
+
+Host code calls guest code with `native::call(cpu, entry, args)`: the arguments in the
+thread's `Cpu`, the return address `GUEST_EXIT` (which resolves to the `exit` stub) pushed
+below the caller's frame, and the harness's `enter`. While a host function runs, the bridge
+stores the guest's stack pointer in the `Cpu`, so a call back into guest code from it goes
+below the caller's frame. Calls nest to any depth.
+
+The bridge reads the thread's `Cpu` back after the host function returns (a pthread key's
+slot, `native::set_current`), not the one it was called with: the host function may have
+switched host stacks, and the guest context on them, to another thread.
+
+Fibers (`libSceFiber`) are host stacks. A fiber's first run calls its entry with
+`native::call_on_stack` (the guest stack pointer at the top of the fiber's context); a switch
+saves AAPCS64's callee-saved registers and FPCR on the outgoing host stack and swaps `sp`.
+Everything of the guest's that a switch must keep is on the host stack already, in the
+frames of the bridge (its callee-saved registers and stack pointer) and the harness. The
+harness, when its body returns, keeps `sp` as it is instead of reloading the one it saved in
+the `Cpu`, which another context on the same thread may have set since.
 
 ### Testing against x86, and where Rosetta differs from it
 
@@ -245,7 +276,16 @@ back (`glue::call_host`, the path HLE bridges will use too).
 3. **Whole-module translation** (translation done 2026-12-19; the cache on disk is left for
    step 4): functions, jump tables, the PLT, calls and returns, dispatch, unaligned accesses.
    Every function of DeS's three modules matches x86 under `recomp fntest`.
-4. **The native runtime**: the runtime building for aarch64-apple-darwin with the title running
-   (the `mac-gpu-process` branch builds the GPU-only modes already), guest memory moved up, the
-   HLE bridges, threads, TLS (`fs`), signals and guest exceptions, fibers.
+4. **The native runtime**: the runtime building for aarch64-apple-darwin with the title running.
+   - Done: the runtime builds natively (the GPU-only work of `mac-gpu-process`, brought over);
+     the bridges between guest and host code (`native.rs`, tested with a module that calls
+     the host with 8 arguments, a double, and nested calls back); the loader translating each
+     module as it loads it, placed above 1 TiB; imports bound to bridges; `call_guest` and
+     guest threads through `native::call`, a `Cpu` each with `fs_base` the thread pointer;
+     unaligned accesses and register views in the signal handler; fibers. Demon's Souls runs
+     natively through its startup to rendering (485 flips in the first 20 s), then its GPU
+     queues wait on each other (to find: a GPU label not written).
+   - Next: the translation cached on disk per title; translating code reached at run time
+     that the analysis missed; `pthread_exit`; guest exceptions; variadic HLE functions. The
+     title-specific hooks (`titlefix`, the `sysv64` register-snapshot hooks) stay x86-only.
 5. **Demon's Souls to gameplay natively**, then performance.

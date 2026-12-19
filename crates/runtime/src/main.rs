@@ -64,6 +64,8 @@ mod displayclock;
 mod jitter;
 mod engine;
 mod thread;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod native;
 mod titlefix;
 mod vgdiag;
 mod cullread;

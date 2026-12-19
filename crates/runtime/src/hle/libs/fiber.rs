@@ -250,16 +250,91 @@ unsafe extern "C" {
     fn ds_call_on_stack(top: u64, f: unsafe extern "C" fn(*mut u8), arg: *mut u8, limit: u64);
 }
 
-// (No fibers without title code: x86-64 only.)
-#[cfg(not(target_arch = "x86_64"))]
+// Native arm64 macOS (the title's code translated): a fiber is a host stack of its own, the
+// title's code on it running on the fiber's context as its stack (`native::call_on_stack`).
+// Switching host stacks switches the title's context with them: a host function the title
+// called keeps the title's callee-saved registers and stack pointer on the host stack
+// (`recomp::native`'s bridge). The switch saves AAPCS64's callee-saved registers and FPCR.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+std::arch::global_asm!(
+    // void ds_fiber_switch(u64* save_sp [x0], u64 new_sp [x1], u64* busy [x2] (0: none))
+    ".globl _ds_fiber_switch",
+    "_ds_fiber_switch:",
+    "sub sp, sp, #176",
+    "stp x19, x20, [sp, #0]",
+    "stp x21, x22, [sp, #16]",
+    "stp x23, x24, [sp, #32]",
+    "stp x25, x26, [sp, #48]",
+    "stp x27, x28, [sp, #64]",
+    "stp x29, x30, [sp, #80]",
+    "stp d8, d9, [sp, #96]",
+    "stp d10, d11, [sp, #112]",
+    "stp d12, d13, [sp, #128]",
+    "stp d14, d15, [sp, #144]",
+    "mrs x9, fpcr",
+    "str x9, [sp, #160]",
+    "mov x9, sp",
+    "str x9, [x0]",
+    "cbz x2, 1f",
+    "stlr xzr, [x2]",
+    "1:",
+    "mov sp, x1",
+    "ldr x9, [sp, #160]",
+    "msr fpcr, x9",
+    "ldp x19, x20, [sp, #0]",
+    "ldp x21, x22, [sp, #16]",
+    "ldp x23, x24, [sp, #32]",
+    "ldp x25, x26, [sp, #48]",
+    "ldp x27, x28, [sp, #64]",
+    "ldp x29, x30, [sp, #80]",
+    "ldp d8, d9, [sp, #96]",
+    "ldp d10, d11, [sp, #112]",
+    "ldp d12, d13, [sp, #128]",
+    "ldp d14, d15, [sp, #144]",
+    "add sp, sp, #176",
+    "ret",
+    // First activation of a fiber: x19 = entry, x20 = argOnInitialize, x21 = argOnRun.
+    ".globl _ds_fiber_start",
+    "_ds_fiber_start:",
+    "mov x0, x19",
+    "mov x1, x20",
+    "mov x2, x21",
+    "bl {main}",
+    "brk #1",
+    main = sym native_fiber_main,
+);
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" {
+    fn ds_fiber_switch(save_rsp: *mut u64, new_rsp: u64, busy: *mut u64);
+    fn ds_fiber_start();
+}
+
+/// A fiber's first run (native arm64): its entry on its context, which mustn't return.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+extern "C" fn native_fiber_main(entry: u64, arg_init: u64, arg_on_run: u64) -> ! {
+    let fiber = CURRENT.with(|c| c.get());
+    let top = with(|m| m.get(&fiber).map(|f| (f.ctx + f.ctx_size) & !15)).unwrap_or(0);
+    crate::native::call_on_stack(entry, &[arg_init, arg_on_run], top);
+    fiber_entry_returned()
+}
+
+// (Natively the host code runs on host stacks only: nothing moves to one.)
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe fn ds_call_on_stack(_top: u64, f: unsafe extern "C" fn(*mut u8), arg: *mut u8, _limit: u64) {
+    unsafe { f(arg) }
+}
+
+// (No fibers without title code.)
+#[cfg(not(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 unsafe fn ds_fiber_switch(_save_rsp: *mut u64, _new_rsp: u64, _busy: *mut u64) {
     crate::hostarch::no_title_code("a fiber switch")
 }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 unsafe extern "C" fn ds_fiber_start() {
     crate::hostarch::no_title_code("a fiber start")
 }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 unsafe fn ds_call_on_stack(_top: u64, _f: unsafe extern "C" fn(*mut u8), _arg: *mut u8, _limit: u64) {
     crate::hostarch::no_title_code("a call on a fiber's stack")
 }
@@ -493,9 +568,10 @@ thread_local! {
     static THREAD_BOUNDS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
 
+// (No TEB stack bounds natively.)
 #[cfg(not(target_arch = "x86_64"))]
 fn teb_bounds() -> (u64, u64) {
-    crate::hostarch::no_title_code("a title thread's stack bounds")
+    (0, 0)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -518,7 +594,7 @@ pub fn leave_fibers() {
                 std::arch::asm!("mov qword ptr gs:[8], {}", "mov qword ptr gs:[0x10], {}", in(reg) base, in(reg) limit, options(nostack, preserves_flags));
             }
             #[cfg(not(target_arch = "x86_64"))]
-            crate::hostarch::no_title_code("a title thread's stack bounds");
+            let _ = limit;
         }
         CURRENT.with(|c| c.set(0));
         set_stack(0, 0);
@@ -558,7 +634,8 @@ fn valid(fiber: u64) -> bool {
 /// ds_fiber_start with the entry and its first argument in callee-saved regs
 /// and the TEB stack bounds set to the context. Returns the initial saved
 /// stack pointer.
-unsafe fn prepare_stack(f: &Fiber) -> u64 {
+#[cfg(target_arch = "x86_64")]
+unsafe fn prepare_stack(_fiber: u64, f: &Fiber) -> u64 {
     let top = (f.ctx + f.ctx_size) & !15;
     let x = top - 8; // return slot; rsp == top (16-aligned) after `ret`
     unsafe {
@@ -577,13 +654,42 @@ unsafe fn prepare_stack(f: &Fiber) -> u64 {
     x - 72
 }
 
+/// Native arm64: the fiber's host stack (allocated here, freed with the fiber), its top a
+/// frame `ds_fiber_switch` "returns" from into `ds_fiber_start`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe fn prepare_stack(fiber: u64, f: &Fiber) -> u64 {
+    unsafe {
+        let base = crate::platform::stack::allocate(ALT_SIZE as usize);
+        if base == 0 {
+            crate::fatal_exit(0xD521, "fiber host stack allocation failed");
+        }
+        *field(fiber, OBJ_ALT_BASE) = base;
+        let sp = base + ALT_SIZE - 176;
+        let w = |o: u64, v: u64| std::ptr::write((sp + o) as *mut u64, v);
+        for o in (0..176).step_by(8) {
+            w(o, 0);
+        }
+        w(0, f.entry); // x19
+        w(8, f.arg_init); // x20
+        w(16, 0); // x21 = argOnRun (filled on first activation: ARG_SLOT)
+        w(88, ds_fiber_start as *const () as u64); // x30
+        sp
+    }
+}
+
+/// Where in a fiber's first frame its argOnRun goes, from its saved stack pointer.
+#[cfg(target_arch = "x86_64")]
+const ARG_SLOT: u64 = 32; // the r14 slot (x - 40 == rsp + 32)
+#[cfg(not(target_arch = "x86_64"))]
+const ARG_SLOT: u64 = 16; // x21
+
 /// Delivers `arg` to a fiber about to run: as its entry argument the first time,
 /// otherwise through the pointer of the call that suspended it.
 unsafe fn deliver(fiber: u64, f: &mut Fiber, arg: u64) {
     unsafe {
         if !f.started {
             let rsp = *((fiber + OBJ_RSP) as *const u64);
-            std::ptr::write((rsp + 32) as *mut u64, arg); // r14 slot (x - 40 == rsp + 32)
+            std::ptr::write((rsp + ARG_SLOT) as *mut u64, arg);
             f.started = true;
         } else if f.arg_on_run_ptr != 0 {
             std::ptr::write(f.arg_on_run_ptr as *mut u64, arg);
@@ -605,7 +711,7 @@ sysv! {
             name: cstr(name).chars().take(31).collect(),
             entry, arg_init, ctx, ctx_size, started: false, running: false, arg_on_run_ptr: 0, guard_reported: false,
         };
-        let rsp = prepare_stack(&f);
+        let rsp = prepare_stack(fiber, &f);
         if ctx_size >= GUARD_MIN_CONTEXT {
             for i in 0..GUARD_WORDS {
                 *((ctx + i * 8) as *mut u64) = GUARD_WORD;

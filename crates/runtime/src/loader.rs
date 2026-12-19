@@ -173,10 +173,15 @@ pub fn load_bytes(bytes: Vec<u8>, path: &Path, is_main: bool) -> Result<Arc<Load
     } else {
         bytes
     };
+    // (Native arm64: the module's code translated, placed after its image.)
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let translated = crate::native::translate(&bytes, &path.display().to_string())?;
     let m = Module::parse(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     let dynamic = m.dynamic().map_err(|e| format!("{}: {e}", path.display()))?;
     let image_size = m.image_span(PAGE);
     let size = image_size + TRAMPOLINE_SPACE;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let size = size.max(translated.span());
     let base = {
         let mut st = MEM.lock();
         let base = if is_main {
@@ -212,6 +217,8 @@ pub fn load_bytes(bytes: Vec<u8>, path: &Path, is_main: bool) -> Result<Arc<Load
             _ => {}
         }
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    crate::native::place(base, &translated).map_err(|e| format!("{}: {e}", path.display()))?;
     let name = dynamic
         .module_info
         .as_ref()
@@ -556,14 +563,18 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
         tramp,
         tramp_used: 0,
     };
-    p.patch_functions(&ranges, &mut stats);
-    // A processor without SSE4A: the title's insertq instructions rewritten (`cpucheck`).
-    crate::cpucheck::sse4a_rewrite(&mut p, &ranges, &m.name);
-    if m.code.1 > m.code.0 {
-        p.patch_raw_fs_zero(m.code.1 - m.base, &mut stats);
-    }
-    if m.is_main {
-        crate::platform::loader_hooks::patch_main(&mut p, &ranges);
+    // (Native arm64: the title's code runs translated, which reads `fs` from the thread's
+    // state, so nothing is patched.)
+    if cfg!(not(all(target_os = "macos", target_arch = "aarch64"))) {
+        p.patch_functions(&ranges, &mut stats);
+        // A processor without SSE4A: the title's insertq instructions rewritten (`cpucheck`).
+        crate::cpucheck::sse4a_rewrite(&mut p, &ranges, &m.name);
+        if m.code.1 > m.code.0 {
+            p.patch_raw_fs_zero(m.code.1 - m.base, &mut stats);
+        }
+        if m.is_main {
+            crate::platform::loader_hooks::patch_main(&mut p, &ranges);
+        }
     }
     let tramp_used = p.tramp_used;
     // Protections. Segments can share a page (PS5: the end of .bss and the

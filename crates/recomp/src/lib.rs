@@ -19,6 +19,8 @@ pub mod translate;
 pub mod rt;
 pub mod dirty;
 pub mod fntest;
+#[cfg(target_arch = "aarch64")]
+pub mod native;
 
 #[path = "../../runtime/src/ehframe.rs"]
 pub mod ehframe;

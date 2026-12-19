@@ -3,6 +3,8 @@ use super::*;
 pub fn enter(t: &'static GuestThread) {
     CURRENT.with(|c| c.set(Some(t)));
     crate::tls::set_current_tp(t.tp.load(Ordering::SeqCst));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    crate::native::enter_thread(t.tp.load(Ordering::SeqCst), t.stack_size);
     crate::log::set_thread_name(&t.name());
     crate::platform::fpu::enter();
     t.host_tid.store(unsafe { (crate::platform::sys::gettid() as i64) } as u64, Ordering::SeqCst);

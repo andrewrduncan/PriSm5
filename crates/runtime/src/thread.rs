@@ -48,12 +48,63 @@ unsafe extern "sysv64" {
     fn ds_guest_thread_exit(saved_rsp: u64, value: u64) -> !;
 }
 
-// (No title threads without title code: x86-64 only.)
-#[cfg(not(target_arch = "x86_64"))]
+// Native arm64 macOS: the same, the entry called translated (`native::call`). The saved stack
+// pointer is the host's: `pthread_exit` unwinds to it past any title and host frames.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+std::arch::global_asm!(
+    ".globl _ds_guest_thread_call",
+    "_ds_guest_thread_call:",
+    "stp x29, x30, [sp, #-16]!",
+    "mov x29, sp",
+    "stp x19, x20, [sp, #-16]!",
+    "stp x21, x22, [sp, #-16]!",
+    "stp x23, x24, [sp, #-16]!",
+    "stp x25, x26, [sp, #-16]!",
+    "stp x27, x28, [sp, #-16]!",
+    "stp d8, d9, [sp, #-16]!",
+    "stp d10, d11, [sp, #-16]!",
+    "stp d12, d13, [sp, #-16]!",
+    "stp d14, d15, [sp, #-16]!",
+    "mov x9, sp",
+    "str x9, [x3]",
+    "bl {enter}",
+    "Lds_guest_thread_resume:",
+    "ldp d14, d15, [sp], #16",
+    "ldp d12, d13, [sp], #16",
+    "ldp d10, d11, [sp], #16",
+    "ldp d8, d9, [sp], #16",
+    "ldp x27, x28, [sp], #16",
+    "ldp x25, x26, [sp], #16",
+    "ldp x23, x24, [sp], #16",
+    "ldp x21, x22, [sp], #16",
+    "ldp x19, x20, [sp], #16",
+    "ldp x29, x30, [sp], #16",
+    "ret",
+    ".globl _ds_guest_thread_exit",
+    "_ds_guest_thread_exit:",
+    "mov sp, x0",
+    "mov x0, x1",
+    "b Lds_guest_thread_resume",
+    enter = sym native_thread_entry,
+);
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+extern "C" fn native_thread_entry(entry: u64, a0: u64, a1: u64) -> u64 {
+    crate::native::call(entry, &[a0, a1])
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" {
+    fn ds_guest_thread_call(entry: u64, a0: u64, a1: u64, saved_rsp: *mut u64) -> u64;
+    fn ds_guest_thread_exit(saved_rsp: u64, value: u64) -> !;
+}
+
+// (No title threads without title code or a translation.)
+#[cfg(not(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 unsafe fn ds_guest_thread_call(_entry: u64, _a0: u64, _a1: u64, _saved_rsp: *mut u64) -> u64 {
     crate::hostarch::no_title_code("a title thread")
 }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 unsafe fn ds_guest_thread_exit(_saved_rsp: u64, _value: u64) -> ! {
     crate::hostarch::no_title_code("a title thread")
 }

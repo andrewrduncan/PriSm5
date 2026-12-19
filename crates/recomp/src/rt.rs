@@ -15,6 +15,9 @@ pub struct Loaded {
     /// The blob's length in bytes.
     pub code_len: u64,
     pub stubs: Stubs,
+    /// Where each guest instruction's translation starts: (word offset, offset in the image),
+    /// in code order (`Translation::pcmap`).
+    pub pcmap: Vec<(u32, u32)>,
 }
 
 impl Loaded {
@@ -25,7 +28,7 @@ impl Loaded {
 
 static MODULES: RwLock<Vec<Loaded>> = RwLock::new(Vec::new());
 /// Guest addresses with a host address of their own (where guest code returns to the host).
-static SPECIAL: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+static SPECIAL: RwLock<Option<std::collections::HashMap<u64, u64>>> = RwLock::new(None);
 
 thread_local! {
     /// The last guest address `resolve` found no translation for (0: none).
@@ -90,9 +93,12 @@ pub fn unregister(base: u64) {
 }
 
 pub fn special(guest: u64, host: u64) {
-    let mut s = SPECIAL.write().unwrap();
-    s.retain(|x| x.0 != guest);
-    s.push((guest, host));
+    SPECIAL.write().unwrap().get_or_insert_default().insert(guest, host);
+}
+
+/// The stubs of a loaded module (any: they are the same code in each).
+pub fn any_stubs() -> Option<(u64, Stubs)> {
+    MODULES.read().unwrap().first().map(|m| (m.code, m.stubs))
 }
 
 /// The address `resolve` last failed on, cleared.
@@ -110,9 +116,19 @@ pub fn slot(g: u64) -> usize {
     ((g ^ (g >> 15)) as usize) & (LOOKUP_ENTRIES - 1)
 }
 
+/// The guest instruction host address `pc` (in a translation) belongs to. (Safe in a signal
+/// handler unless the thread is loading a module.)
+pub fn guest_pc(pc: u64) -> Option<u64> {
+    let mods = MODULES.try_read().ok()?;
+    let m = mods.iter().find(|m| pc >= m.code && pc < m.code + m.code_len)?;
+    let w = ((pc - m.code) / 4) as u32;
+    let p = m.pcmap.partition_point(|e| e.0 <= w);
+    (p > 0).then(|| m.base + m.pcmap[p - 1].1 as u64)
+}
+
 /// The translation of guest address `g`, if one is loaded.
 pub fn find(g: u64) -> Option<u64> {
-    if let Some(&(_, h)) = SPECIAL.read().unwrap().iter().find(|x| x.0 == g) {
+    if let Some(&h) = SPECIAL.read().unwrap().as_ref().and_then(|s| s.get(&g)) {
         return Some(h);
     }
     let mods = MODULES.read().unwrap();

@@ -80,10 +80,15 @@ fn harness() -> Asm {
         a.ldr(crate::a64::Size::X, host::gpr(i), CPU, (off::GPR + 8 * i) as i64);
     }
     a.blr(t1);
-    // (A fault or trap in the body resumes here: see `run`.)
+    // (The body returned: the stack is as it was. Only a body stopped by a signal resumes at
+    // RESUME, with the stack put back from the `Cpu`; not on return, as other calls on the
+    // same `Cpu` (fibers on its thread) may have set it since.)
+    let back = a.label();
+    a.b(back);
     RESUME.store(a.len() as u64 * 4, std::sync::atomic::Ordering::Relaxed);
     a.ldr(crate::a64::Size::X, t0, CPU, off::HOST_SP as i64);
     a.mov_to_sp(t0);
+    a.bind(back);
     for i in 0..16 {
         a.str(crate::a64::Size::X, host::gpr(i), CPU, (off::GPR + 8 * i) as i64);
     }
@@ -104,6 +109,7 @@ fn harness() -> Asm {
     a.ldp_post(29, 30, 31, 16);
     a.ret();
     let _ = (Cond::Al, ZR);
+    a.finish().expect("the harness");
     a
 }
 
@@ -218,17 +224,27 @@ pub fn run(cpu: &mut Cpu, body: &Code) -> Result<(), i32> {
     run_at(cpu, body.addr())
 }
 
+/// Runs code at `body` on `cpu` through the harness, with no signal handling of its own (the
+/// caller's handler sees what goes wrong; a runtime's, which calls
+/// [`crate::rt::fix_unaligned`]).
+pub fn enter_at(cpu: &mut Cpu, body: u64) {
+    let h = HARNESS.get_or_init(|| Code::new(&harness().code));
+    let f: extern "C" fn(*mut Cpu, u64) = unsafe { std::mem::transmute(h.addr()) };
+    f(cpu, body);
+}
+
 /// [`run`] for code at `body`.
 pub fn run_at(cpu: &mut Cpu, body: u64) -> Result<(), i32> {
     let h = HARNESS.get_or_init(|| Code::new(&harness().code));
     install_handlers();
     let f: extern "C" fn(*mut Cpu, u64) = unsafe { std::mem::transmute(h.addr()) };
-    TRAPPED.with(|t| t.set(0));
-    CURRENT.with(|c| c.set(cpu as *mut Cpu as u64));
-    RUNNING.with(|r| r.set(true));
+    // (Nests: host code guest code called may run guest code again.)
+    let outer = (TRAPPED.with(|t| t.replace(0)), CURRENT.with(|c| c.replace(cpu as *mut Cpu as u64)), RUNNING.with(|r| r.replace(true)));
     f(cpu, body);
-    RUNNING.with(|r| r.set(false));
-    match TRAPPED.with(|t| t.get()) {
+    let trapped = TRAPPED.with(|t| t.replace(outer.0));
+    CURRENT.with(|c| c.set(outer.1));
+    RUNNING.with(|r| r.set(outer.2));
+    match trapped {
         0 => Ok(()),
         s => Err(s),
     }

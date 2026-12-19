@@ -413,6 +413,11 @@ fn run() -> Result<(), String> {
             return Err(format!("{} has {} unpatched FS instructions; refusing execution with host FS active", m.name, patched.fs_unknown.len()));
         }
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        crate::native::bind_hle();
+        crate::native::bind_host(hle::kernel::misc::rtld_exit_fn());
+    }
     let unresolved = hle::UNRESOLVED.read();
     let mut imports: Vec<_> = unresolved.iter().map(|u| format!("{} [{}] imported by {}", hle::describe_nid(&u.nid), u.lib, u.importer)).collect();
     imports.sort();

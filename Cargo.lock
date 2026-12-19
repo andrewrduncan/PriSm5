@@ -2796,6 +2796,7 @@ dependencies = [
  "parking_lot",
  "ps5pkg",
  "rdna",
+ "recomp",
  "rspirv",
  "sce-elf",
  "sdl3",
