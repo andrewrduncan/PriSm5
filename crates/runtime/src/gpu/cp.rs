@@ -5716,7 +5716,7 @@ impl Cp {
                         }
                     }
                     let view = ScanRegs { sh: &sh, ctx: &ctx };
-                    let ps = super::shaders::ps_addr_of(&view);
+                    let ps = super::shaders::ps_addr_run(&view);
                     command = Some([
                         Some(super::shaders::StageRegs::capture(super::shaders::StageKind::Vertex, &view)),
                         (ps != 0).then(|| super::shaders::StageRegs::capture(super::shaders::StageKind::Pixel, &view)),

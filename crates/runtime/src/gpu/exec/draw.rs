@@ -3189,7 +3189,8 @@ impl Exec {
             self.report(format!("MSAA ({} samples) rendered single-sampled", 1 << (aa & 7)));
         }
         // Shader stages.
-        let ps_addr = ((cp.reg(Space::Sh, 0x08) as u64) | ((cp.reg(Space::Sh, 0x09) as u64 & 0xFF) << 32)) << 8;
+        // (None where the hardware would not run it, whatever program its registers hold.)
+        let ps_addr = shaders::ps_addr_run(cp);
         #[cfg(unix)]
         let fg_composite = crate::gpu::framegen::composite(ps_addr);
         #[cfg(windows)]

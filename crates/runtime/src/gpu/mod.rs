@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 206] = [
+    static ALL: [Tunable; 207] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -253,6 +253,7 @@ pub mod tune {
         Tunable { name: "shared_picks", env: "DS_SHARED_PICKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "forward_cp_copies", env: "DS_FORWARD_CP_COPIES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "rt_hw", env: "DS_RT_HW", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "noop_ps", env: "DS_NOOP_PS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -380,13 +381,22 @@ pub mod tune {
         get(RT_HW) != 0
     }
 
-    /// `rt_hw`'s place in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
+    /// Draws nothing comes of the pixel stage of run none (`shaders::ps_addr_run`); 0: whatever
+    /// program the registers hold runs.
+    #[inline]
+    pub fn noop_ps() -> bool {
+        get(NOOP_PS) != 0
+    }
+
+    /// Their places in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
     const RT_HW: usize = 205;
+    const NOOP_PS: usize = 206;
 
     #[cfg(test)]
     #[test]
-    fn rt_hw_reads_its_own_switch() {
+    fn switches_read_their_own_place() {
         assert_eq!(ALL[RT_HW].name, "rt_hw");
+        assert_eq!(ALL[NOOP_PS].name, "noop_ps");
     }
 
     #[cfg(test)]
