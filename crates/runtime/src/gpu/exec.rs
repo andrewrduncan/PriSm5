@@ -10668,6 +10668,13 @@ pub static HOLDS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub static RUN_HOLDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn note_main_submission(last: u64) {
+    if profiling() {
+        let mut g = SUBMITTED_AT.lock();
+        if g.len() >= 4096 {
+            g.pop_front();
+        }
+        g.push_back((last, super::hitch::now_us()));
+    }
     MAIN_SUBS.lock().push_back(last);
 }
 
@@ -13430,6 +13437,42 @@ pub fn batch_ns() -> u64 {
 /// batch that ended the gap: [ns, gaps, gaps over 1 ms]).
 static IDLE: Mutex<(u64, Option<HashMap<String, [u64; 3]>>)> = Mutex::new((0, None));
 
+/// The main queue's submissions of late (profiling): the last batch of each and when it had been
+/// handed over (`hitch::now_us`), in order.
+static SUBMITTED_AT: Mutex<std::collections::VecDeque<(u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// `IDLE`'s gaps by what they lie between ([`gap_kind`]): the batch that ended last, then
+/// [ns, gaps] of each kind.
+static IDLE_KINDS: Mutex<(u64, [[u64; 2]; 4])> = Mutex::new((0, [[0; 2]; 4]));
+
+/// What the gap between batch `prev`, which ended at `ended` (us), and `seq` lies between:
+/// 0 batches of one submission, 1 two submissions, the later handed over before the gap began,
+/// 2 the later handed over since, 3 not known. `subs`: `SUBMITTED_AT`.
+fn gap_kind(subs: &std::collections::VecDeque<(u64, u64)>, prev: u64, seq: u64, ended: Option<u64>) -> usize {
+    let of = |q: u64| subs.partition_point(|&(last, _)| last < q);
+    let k = of(seq);
+    match (subs.get(k), ended) {
+        // (Before the oldest kept: which submission it was in is not known.)
+        (Some(_), _) if k == 0 => 3,
+        (Some(_), _) if of(prev) == k => 0,
+        (Some(&(_, at)), Some(t)) => 1 + (at > t) as usize,
+        _ => 3,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn gaps_lie_within_or_between_submissions() {
+    let subs = [(10, 100), (13, 200), (14, 900)].into_iter().collect();
+    // 11 to 13 went together.
+    assert_eq!(gap_kind(&subs, 12, 13, Some(250)), 0);
+    assert_eq!(gap_kind(&subs, 10, 11, Some(250)), 1);
+    assert_eq!(gap_kind(&subs, 13, 14, Some(800)), 2);
+    assert_eq!(gap_kind(&subs, 13, 14, None), 3);
+    assert_eq!(gap_kind(&subs, 9, 10, Some(250)), 3);
+    assert_eq!(gap_kind(&subs, 14, 15, Some(950)), 3);
+}
+
 /// Batch GPU time by the batch's most frequent command (DS_PROFILE_GPU with
 /// batch stamps only, which do not serialize the GPU): (queue, shader key)
 /// -> [batches, ns, commands].
@@ -13546,9 +13589,17 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
                 e[0] += ns;
                 e[1] += 1;
                 e[2] += (ns >= 1_000_000) as u64;
+                let ended = super::hitch::gpu_us(g.0);
+                let mut kinds = IDLE_KINDS.lock();
+                let k = gap_kind(&SUBMITTED_AT.lock(), kinds.0, seq, ended);
+                kinds.1[k][0] += ns;
+                kinds.1[k][1] += 1;
             }
         }
-        g.0 = g.0.max(be[1]);
+        if be[1] > g.0 {
+            g.0 = be[1];
+            IDLE_KINDS.lock().0 = seq;
+        }
         drop(g);
         if seg_stamps() {
             let pre_ns = if got_pre && pre[0] != 0 { (pre[1].saturating_sub(pre[0]) as f64 * period) as u64 } else { 0 };
@@ -13686,6 +13737,7 @@ pub fn reset_shader_profile() {
     PRE_NS.store(0, Ordering::Relaxed);
     BATCH_NS.store(0, Ordering::Relaxed);
     IDLE.lock().1 = None;
+    IDLE_KINDS.lock().1 = [[0; 2]; 4];
     *STARVED.lock() = None;
     *SUBMIT_WHY.lock() = None;
 }
@@ -13770,6 +13822,11 @@ pub fn shader_profile() -> String {
         let total: u64 = v.iter().map(|x| x.1[0]).sum();
         let list: Vec<String> = v.iter().map(|(q, x)| format!("{q} {} ms ({} gaps, {} over 1 ms)", x[0] / 1_000_000, x[1], x[2])).collect();
         s.push_str(&format!("    gpu idle between batches {} ms, before batches of: {}\n", total / 1_000_000, list.join(", ")));
+        // (From the end of one's work to the start of the next one's: the barriers and prologues
+        // at their ends are in the gaps.)
+        let names = ["within a submission", "to one handed over in time", "to one handed over late", "not known"];
+        let list: Vec<String> = IDLE_KINDS.lock().1.iter().zip(names).map(|(x, n)| format!("{n} {} ms ({} gaps, {:.1} us each)", x[0] / 1_000_000, x[1], x[0] as f64 / x[1].max(1) as f64 / 1000.0)).collect();
+        s.push_str(&format!("    gpu idle between batches by kind (prologues and the batches' first and last barriers included): {}\n", list.join(", ")));
     }
     s.push_str(&phases_line("draw", &DRAW_PHASES, ["prepare and shader-read waits", "textures, targets, pipeline", "bindings"]));
     s.push_str(&draw_steps_line());
