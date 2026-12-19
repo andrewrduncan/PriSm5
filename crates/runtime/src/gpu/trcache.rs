@@ -175,6 +175,11 @@ pub fn load(plan_key: u64, spec_hash: u64) -> Option<Output> {
     out
 }
 
+/// Whether the store's file of this translation is written (None: the store is off).
+pub fn written(plan_key: u64, spec_hash: u64) -> Option<bool> {
+    path(plan_key, spec_hash).map(|p| p.exists())
+}
+
 /// Keeps `out` as the translation of (`plan_key`, `spec_hash`): deflated and
 /// written by the `trcache-write` thread.
 pub fn store(plan_key: u64, spec_hash: u64, out: &Output) {
@@ -209,6 +214,7 @@ fn writer() {
                 let _ = std::fs::remove_file(&tmp);
             }
             PENDING.fetch_sub(1, Ordering::Release);
+            super::shaders::release_written();
         }
     }
 }
@@ -242,13 +248,15 @@ pub fn status() -> String {
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let verified = if verify() { format!("; verified {} equal, {} different", s[6], s[7]) } else { String::new() };
     format!(
-        "    translation store: {} loaded ({:.0} us each), {} stored ({} MiB), {} not stored yet, {} unreadable{verified}\n",
+        "    translation store: {} loaded ({:.0} us each), {} stored ({} MiB), {} not stored yet, {} unreadable{verified}; {} let go after their pipelines went to the store only ({} wait for their file)\n",
         s[0],
         s[1] as f64 / s[0].max(1) as f64 / 1000.0,
         s[2],
         s[3] >> 20,
         s[4],
-        s[5]
+        s[5],
+        super::shaders::RELEASED[0].load(Ordering::Relaxed),
+        super::shaders::RELEASED[1].load(Ordering::Relaxed)
     )
 }
 
@@ -272,6 +280,8 @@ fn kind_code(k: BindingKind) -> (u8, usize) {
         BindingKind::Marks => (15, 0),
         BindingKind::CubeFaces(i) => (16, i),
         BindingKind::LdsSlices => (17, 0),
+        BindingKind::StorageImageArray(i) => (18, i),
+        BindingKind::Missed => (19, 0),
     }
 }
 
@@ -295,6 +305,8 @@ fn kind_of(tag: u8, i: usize) -> Option<BindingKind> {
         15 => BindingKind::Marks,
         16 => BindingKind::CubeFaces(i),
         17 => BindingKind::LdsSlices,
+        18 => BindingKind::StorageImageArray(i),
+        19 => BindingKind::Missed,
         _ => return None,
     })
 }

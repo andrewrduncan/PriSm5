@@ -6,13 +6,13 @@ These are known issues of Demon's Souls, the first title, and of the platforms. 
 
 - The frame rate is below 60 in the busiest places: about 40 to 55 fps on the tested PC.
 - In a window on a 144 or 165 Hz screen the game shows an even 48 or 55 fps. Borderless or fullscreen with G-SYNC or FreeSync, or a 120 Hz screen, gives 60 ([more](settings.md#frame-rate-and-refresh-rate)).
-- The shader preparation covers what the game meets while it plays itself: the levels, their enemies and bosses, and the cutscenes. Shaders it did not meet (rare effects, spells) still compile on first sight, and some of those compiles stutter. On a slower PC the preparation takes longer than an hour, and the launcher says how long. If a graphics driver does not keep compiled shaders from one session to the next, the launcher says so and skips the preparation. A level's first arrival can pause briefly. Later visits do not compile them again.
+- The shader preparation covers what the game meets while it plays itself: the levels, their enemies and bosses, and the cutscenes. Shaders it did not meet (rare effects, spells) still compile on first sight, and some of those compiles stutter. On a slower PC the preparation takes longer than an hour, and PriSm5 says how long. A level's first arrival can pause briefly. Later visits do not compile them again.
 - Areas, bosses and the story were reached by the developer's shortcuts in testing. A full playthrough has not been made.
 - Water outside the Nexus can show bands. Some other rare picture faults are known.
 - The sky in the opening cutscene is a little darker than on PS5. Some light shafts look softer too.
 - HDR has not been seen on an HDR screen yet.
 - On Linux, AMD graphics are what PriSm5 is tested on (Radeon RX 9070 XT and 8060S). On Windows, AMD cards have not been tested. Intel graphics have not been tested on either.
-- On graphics cards with 12 GB or less the game can run short of graphics memory in busy places. It then keeps some textures in system memory, and the frame rate there can drop.
+- On graphics cards with 12 GB or less the game can run short of graphics memory in busy places. It then keeps some textures in system memory, and the frame rate there can drop. On Linux version 0.3.0 can also break the picture (seen in a simulation of an 8 GB card in a PC with 16 GB of memory) or stop after a while (on a 12 GB card); `main` has a fix since then, not yet confirmed on such a card.
 - On cards with 6 GB or less, large textures are drawn at half resolution so they fit. On cards with 4 or 5 GB the game also keeps its large images in system memory from the start. It runs, but slowly. Cards with less than 4 GB have not been tested.
 - PCs with 16 GB of memory have not been tested on a real PC. A simulation of one played the tested levels. 32 GB is recommended.
 - Online features (messages, bloodstains, co-op and invasions) are not available. The game plays offline.

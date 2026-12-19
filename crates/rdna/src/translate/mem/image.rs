@@ -129,7 +129,22 @@ pub(super) fn int_coord(tr: &mut T, idim: ImageDim, rdim: ImageDim, cs: Vec<Word
             xy.push(tr.i(0));
         }
     }
-    if is_array(rdim) {
+    if matches!(rdim, ImageDim::Cube | ImageDim::CubeArray) {
+        // A cube written (or read as storage) takes (x, y, face) whatever addresses it, a cube
+        // array's face counting through its cubes: the instruction's face or layer, else the
+        // first. (GTA VI stores with 2D coordinates to a cube: with two of them the module was
+        // invalid and RADV's compiler crashed.)
+        let face = if idim == ImageDim::Cube { xy.get(2).copied() } else { layer };
+        xy.truncate(2);
+        while xy.len() < 2 {
+            xy.push(tr.i(0));
+        }
+        let face = match face {
+            Some(l) => l,
+            None => tr.i(0),
+        };
+        xy.push(face);
+    } else if is_array(rdim) {
         let l = match layer {
             Some(l) => l,
             None => tr.i(0),
@@ -299,11 +314,17 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         NumClass::Uint => u,
     };
     let table = tr.image_tables.get(&ri).copied();
+    // Whether a written table binds the entry the instruction names.
+    let mut listed = None;
     let image = match table {
         Some(pc) => {
             // The T# came from a table at a run-time offset: index the array
             // of its entries (32 bytes each), per invocation.
             let idx = table_index(tr, ins, ri, pc)?;
+            note_missed(tr, ins, ri, pc, idx)?;
+            if storage {
+                listed = Some(table_listed(tr, ins, ri, pc, idx)?);
+            }
             let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
             let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
             tr.b.decorate(p, Decoration::NonUniform, []);
@@ -471,7 +492,7 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             // from the T#'s base level; past its last level nothing is
             // written.
             let mut target = image;
-            let mut in_range = None;
+            let mut in_range = listed;
             if name == "image_store_mip" {
                 let lod = ad.take_int(tr, a16)?;
                 if mips {
@@ -732,10 +753,13 @@ pub(super) fn mip_in_range(tr: &mut T, ins: &Inst, lod: Word) -> R<Word> {
 /// invocation; clamped to the bound entries).
 pub(super) fn table_index(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<Word> {
     let u = tr.t.u32;
+    // (The instruction's own load, of those the table stands for.)
+    let pc = tr.plan.inst_tables.get(&ins.pc).copied().unwrap_or(pc);
     let layout = tr.plan.resources[r].layout;
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
-    if let Some(list) = crate::translate::pick_info_offset(&tr.plan, r) {
+    let learned = crate::translate::learn_info_offset(&tr.plan, r, tr.spec.learn);
+    if let Some(list) = learned.or(crate::translate::pick_info_offset(&tr.plan, r)) {
         // The entries' offsets in rising order: the last one not past this offset, halving
         // (an offset not listed, which the draw's records do not name, gets another's entry).
         let (mut idx, mut step) = (tr.u(0), crate::translate::IMAGE_TABLE_LEN / 2);
@@ -749,6 +773,12 @@ pub(super) fn table_index(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<Word> 
             let le = e(tr.b.u_less_than_equal(tr.t.bool_, None, key, off))?;
             idx = e(tr.b.select(u, None, le, next, idx))?;
             step /= 2;
+        }
+        // (One not learned yet gets the last entry, which is left empty.)
+        if learned.is_some() {
+            let found = same_offset(tr, list, idx, off)?;
+            let none = tr.u(crate::translate::IMAGE_TABLE_LEN - 1);
+            idx = e(tr.b.select(u, None, found, idx, none))?;
         }
         tr.b.decorate(idx, Decoration::NonUniform, []);
         return Ok(idx);
@@ -770,6 +800,75 @@ pub(super) fn table_index(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<Word> 
     let idx = tr.glsl2(u, GLOp::UMin, idx, max)?;
     tr.b.decorate(idx, Decoration::NonUniform, []);
     Ok(idx)
+}
+
+/// Whether entry `idx` (`table_index`) of a table with a list of entries is the one the T# of table
+/// load `pc` was read from: an offset not in the list gets a neighbour's, which must not be written.
+fn table_listed(tr: &mut T, ins: &Inst, r: usize, pc: u32, idx: Word) -> R<Word> {
+    let u = tr.t.u32;
+    let pc = tr.plan.inst_tables.get(&ins.pc).copied().unwrap_or(pc);
+    let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+    let list = crate::translate::pick_info_offset(&tr.plan, r).ok_or("written image table without a list")?;
+    let off = e(tr.b.load(u, None, ov, None, []))?;
+    same_offset(tr, list, idx, off)
+}
+
+/// Whether entry `idx` of the list of offsets at dword `list` of the SGPR data is `off`.
+fn same_offset(tr: &mut T, list: u32, idx: Word, off: Word) -> R<Word> {
+    let u = tr.t.u32;
+    let base = tr.u(list);
+    let at = e(tr.b.i_add(u, None, base, idx))?;
+    let at = tr.sgpr_index(at)?;
+    let key = tr.sgpr_raw(at)?;
+    e(tr.b.i_equal(tr.t.bool_, None, key, off))
+}
+
+/// Under `Spec::learn`: an active lane whose entry of learned table `r` is not bound leaves the
+/// table's number and the offset in `BindingKind::Missed`, once while the note stands there.
+/// `idx`: what `table_index` gave it, which for an entry not bound is the empty last one.
+fn note_missed(tr: &mut T, ins: &Inst, r: usize, pc: u32, idx: Word) -> R<()> {
+    let Some(missed) = tr.missed_var else { return Ok(()) };
+    let Some(list) = crate::translate::learn_info_offset(&tr.plan, r, tr.spec.learn) else { return Ok(()) };
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let pc = tr.plan.inst_tables.get(&ins.pc).copied().unwrap_or(pc);
+    let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+    let off = e(tr.b.load(u, None, ov, None, []))?;
+    let found = same_offset(tr, list, idx, off)?;
+    let number = tr.sgpr_data(list + crate::translate::IMAGE_TABLE_LEN)?;
+    let zero = tr.u(0);
+    let noted = e(tr.b.i_not_equal(bt, None, number, zero))?;
+    let lost = e(tr.b.logical_not(bt, None, found))?;
+    let act = tr.active()?;
+    let cond = e(tr.b.logical_and(bt, None, lost, act))?;
+    let cond = e(tr.b.logical_and(bt, None, cond, noted))?;
+    tr.guarded(cond, &mut |tr| {
+        // (`translate::missed_slot`.)
+        let (k1, k2, k22) = (tr.u(1), tr.u(2), tr.u(22));
+        let (ka, kb) = (tr.u(0x9E37_79B1), tr.u(0x85EB_CA6B));
+        let w = e(tr.b.shift_right_logical(u, None, off, k2))?;
+        let a = e(tr.b.i_mul(u, None, w, ka))?;
+        let b = e(tr.b.i_mul(u, None, number, kb))?;
+        let h = e(tr.b.bitwise_xor(u, None, a, b))?;
+        let slot = e(tr.b.shift_right_logical(u, None, h, k22))?;
+        let at = e(tr.b.i_mul(u, None, slot, k2))?;
+        let at = e(tr.b.i_add(u, None, at, k2))?;
+        let at1 = e(tr.b.i_add(u, None, at, k1))?;
+        let p0 = e(tr.b.access_chain(tr.t.sb_u32, None, missed, [zero, at]))?;
+        let p1 = e(tr.b.access_chain(tr.t.sb_u32, None, missed, [zero, at1]))?;
+        let v0 = e(tr.b.load(u, None, p0, None, []))?;
+        let v1 = e(tr.b.load(u, None, p1, None, []))?;
+        let n0 = e(tr.b.i_not_equal(bt, None, v0, number))?;
+        let n1 = e(tr.b.i_not_equal(bt, None, v1, off))?;
+        let new = e(tr.b.logical_or(bt, None, n0, n1))?;
+        tr.guarded(new, &mut |tr| {
+            tr.b.store(p1, off, None, []).map_err(|x| x.to_string())?;
+            tr.b.store(p0, number, None, []).map_err(|x| x.to_string())?;
+            let scope = tr.u(spirv::Scope::Device as u32);
+            let p = e(tr.b.access_chain(tr.t.sb_u32, None, missed, [zero, zero]))?;
+            e(tr.b.atomic_i_add(u, None, p, scope, zero, k1))?;
+            Ok(())
+        })
+    })
 }
 
 /// For each memory component, the stored component that goes there: the first one whose DST_SEL

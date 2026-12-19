@@ -118,6 +118,9 @@ pub struct Port {
     flip_rate: u32,
     pending: VecDeque<Flip>,
     count: u64,
+    /// The flips of the ports closed before this one: with `count`, the process's flips, which
+    /// never go back (`gpu::FRAMES` and everything stamped with it).
+    before: u64,
     process_time: u64,
     tsc: u64,
     flip_arg: i64,
@@ -131,6 +134,14 @@ pub struct Port {
 }
 
 static PORT: Mutex<Option<Port>> = Mutex::new(None);
+/// The flips of the closed ports (`Port::before` of the next).
+static CLOSED_FLIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Port {
+    fn flips(&self) -> u64 {
+        self.before + self.count
+    }
+}
 
 /// The flips shown lately, for the game's step (`gamestep`): each one's number and the
 /// instant of the vblank it was shown at (the tick's own time on a grid: the display's
@@ -451,14 +462,14 @@ fn vblank_thread() {
                 };
                 {
                     let mut t = FLIP_TIMES.lock();
-                    t.push_back((p.count, last_flip));
+                    t.push_back((p.flips(), last_flip));
                     while t.len() > 256 {
                         t.pop_front();
                     }
                 }
                 PACE_NS.store(pace.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 crate::moviesync::flip(now);
-                if p.count == 1 {
+                if p.flips() == 1 {
                     crate::input::rec::mark("first-frame");
                 }
                 crate::input::rec::frame();
@@ -468,10 +479,10 @@ fn vblank_thread() {
                 if f.index >= 0 {
                     show = p.buffers[f.index as usize];
                 }
-                crate::gpu::FRAMES.store(p.count, std::sync::atomic::Ordering::Relaxed);
-                crate::gpu::pacing::note_flip(p.count as u64, p.process_time);
+                crate::gpu::FRAMES.store(p.flips(), std::sync::atomic::Ordering::Relaxed);
+                crate::gpu::pacing::note_flip(p.flips(), p.process_time);
                 latency::shown();
-                flipped = Some(p.count);
+                flipped = Some(p.flips());
                 FLIP_CV.notify_all();
             }
             if tick {
@@ -487,7 +498,7 @@ fn vblank_thread() {
         }
         if let Some(b) = show {
             let present_mark = crate::gpu::timeline::mark();
-            let (n, attr) = PORT.lock().as_ref().map(|p| (p.count, p.sets.get(b.set as usize).copied().flatten())).unwrap_or((0, None));
+            let (n, attr) = PORT.lock().as_ref().map(|p| (p.flips(), p.sets.get(b.set as usize).copied().flatten())).unwrap_or((0, None));
             if let Some(a) = attr {
                 crate::gpu::capture::note_display_size(a.width, a.height);
             }
@@ -503,6 +514,21 @@ fn vblank_thread() {
             present_buffer(&b);
             crate::gpu::timeline::end("vblank", present_mark, || "present/readback/overlay".into());
         }
+    }
+}
+
+/// `sceVideoOutClose`: the port is free again (0), or the handle names no open port.
+fn close_port(handle: i32) -> i32 {
+    if handle != 1 {
+        return ERR_INVALID_HANDLE;
+    }
+    match PORT.lock().take() {
+        Some(p) => {
+            CLOSED_FLIPS.store(p.flips(), std::sync::atomic::Ordering::Relaxed);
+            crate::info!("sceVideoOutClose(1)");
+            0
+        }
+        None => ERR_INVALID_HANDLE,
     }
 }
 
@@ -532,7 +558,7 @@ pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
             return ERR_FLIP_QUEUE_FULL;
         }
         p.pending.push_back(Flip { index, arg, submit_tsc: crate::hostarch::cycles(), ready: true, ticket: 0 });
-        QUEUED_FLIP.store(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        QUEUED_FLIP.store(p.flips() + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         FLIP_READY.wake();
         0
     })
@@ -554,7 +580,7 @@ pub fn reserve_flip(handle: i32, index: i32, arg: i64) -> Result<u64, i32> {
         }
         let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         p.pending.push_back(Flip { index, arg, submit_tsc: crate::hostarch::cycles(), ready: false, ticket });
-        QUEUED_FLIP.store(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        QUEUED_FLIP.store(p.flips() + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(ticket)
     })
     .unwrap_or_else(Err)
@@ -614,6 +640,7 @@ sysv! {
             flip_rate: 0,
             pending: VecDeque::new(),
             count: 0,
+            before: CLOSED_FLIPS.load(std::sync::atomic::Ordering::Relaxed),
             process_time: 0,
             tsc: 0,
             flip_arg: 0,
@@ -626,11 +653,26 @@ sysv! {
             gamma: 1.0,
         });
         drop(g);
-        crate::thread::spawn_host("vblank", 1 << 20, Box::new(vblank_thread)).expect("vblank thread");
+        // One vblank thread for the process: it idles while no port is open (a title may close
+        // the port and open it again; a second thread would tick the vblanks twice as often).
+        static VBLANK_THREAD: std::sync::Once = std::sync::Once::new();
+        VBLANK_THREAD.call_once(|| {
+            crate::thread::spawn_host("vblank", 1 << 20, Box::new(vblank_thread)).expect("vblank thread");
+        });
         crate::info!("sceVideoOutOpen -> 1");
         1
     }
-    fn sceVideoOutClose(h: i32) -> i32 { port(h, |_| 0).unwrap_or_else(|e| e) }
+    /// Closes the port, so the next `sceVideoOutOpen` gets it again (GTA 6 opens the port to
+    /// read the output's status, closes it, and opens it for good later in its start-up).
+    fn sceVideoOutClose(h: i32) -> i32 { close_port(h) }
+    /// The colour space the display blends system overlays in (GTA 6 passes 0, the default).
+    /// We draw no system overlays over the title's picture, so only the handle is checked.
+    fn sceVideoOutSetGlobalBlendSpace(h: i32, space: i32) -> i32 {
+        port(h, |_| {
+            crate::info!("sceVideoOutSetGlobalBlendSpace({space})");
+            0
+        }).unwrap_or_else(|e| e)
+    }
     fn sceVideoOutSetFlipRate(h: i32, rate: i32) -> i32 {
         port(h, |p| {
             p.flip_rate = rate.clamp(0, 2) as u32;
@@ -839,6 +881,7 @@ pub fn register(r: &mut Registry) {
     r.func_nid("libSceVideoOutVrrStatus", "kP2L8t3j-aM", "VideoOutVrrStatus kP2L8t3j-aM", videoout_vrr_status_setup as *const () as usize as u64);
     r.func_nid("libSceVideoOutVrrStatus", "gWT7X8H0bYs", "VideoOutVrrStatus gWT7X8H0bYs", videoout_vrr_status_get as *const () as usize as u64);
     reg!(r, "libSceVideoOut", [
+        sceVideoOutSetGlobalBlendSpace,
         sceVideoOutAllowOutputResolutionWqhdDetection,
         sceVideoOutInitializeOutputOptions, sceVideoOutIsOutputSupported, sceVideoOutConfigureOutput,
         sceVideoOutVrrPegToFixedRate, sceVideoOutVrrUnpegFromFixedRate,
@@ -1169,6 +1212,36 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     }
 }
 
+
+#[cfg(all(test, unix))]
+mod close_tests {
+    #[test]
+    fn a_closed_port_is_free_to_open_again() {
+        assert_eq!(super::close_port(1), super::ERR_INVALID_HANDLE); // nothing open
+        *super::PORT.lock() = Some(super::Port {
+            buffers: [None; 16],
+            sets: [None; 16],
+            flip_rate: 0,
+            pending: Default::default(),
+            count: 0,
+            before: 0,
+            process_time: 0,
+            tsc: 0,
+            flip_arg: 0,
+            submit_tsc: 0,
+            current: -1,
+            last_flip_vblank: 0,
+            vblanks: 0,
+            vblank_time: 0,
+            vblank_tsc: 0,
+            gamma: 1.0,
+        });
+        assert_eq!(super::close_port(2), super::ERR_INVALID_HANDLE); // not our handle
+        assert_eq!(super::close_port(1), 0);
+        assert!(super::PORT.lock().is_none()); // the next open finds it free
+        assert_eq!(super::close_port(1), super::ERR_INVALID_HANDLE);
+    }
+}
 
 #[cfg(all(test, unix))]
 mod shot_lifetime_tests {

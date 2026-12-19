@@ -2,6 +2,7 @@ pub fn patch_main(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     crate::text_hooks::install_text_hooks(p, ranges);
     crate::engine::init(p.base, p.image);
     crate::titlefix::apply(p, ranges);
+    crate::gtaslots::apply(p.image);
 }
 pub fn frame_count() -> u64 {
     crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed)
@@ -42,7 +43,7 @@ pub fn guest_readable(a: u64, len: u64) -> bool {
     true
 }
 pub fn acm_reverb() -> bool {
-    std::env::var("DS_ACM_REVERB").ok().as_deref() != Some("0")
+    crate::gpu::tune::acm_reverb()
 }
 
 pub fn desktop_size() -> (i32, i32) {

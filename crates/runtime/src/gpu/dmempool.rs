@@ -1,7 +1,8 @@
 //! Direct memory imported once (`DS_IMPORT_ONCE=1`, Linux, section-backed memory).
 //!
 //! All of the title's direct memory is one memory file whose offset is the physical address
-//! (`sections`), and nothing ever punches pages out of it. So each chunk of the file is
+//! (`sections`), and no page a GPU import holds is ever punched out of it (`sections::give_back`
+//! keeps what the dma-bufs pin; a host-pointer import turns it off). So each chunk of the file is
 //! imported for the GPU once, through a view of the port's own that is never unmapped or
 //! protected, and the guest page table is pointed at the chunk holding a page's physical
 //! address: a remap changes table entries and makes no driver call.
@@ -16,8 +17,15 @@
 //! that goes is followed by that change's own update, never the reverse. (2026-12-02: the GPU's
 //! threads did this at every remap they met, waiting for the lock that the title's threads held:
 //! page checks in hitches rose from 0.9 to 5.5 s in six minutes of play.)
+//!
+//! Addresses outside the table's span (its directory's) are pointed at too, and as they are
+//! mapped: a helper imports the chunks they need (`late`). Programs that compute addresses read
+//! there with no binding that would import the memory, and a page the table lacks reads 0. (GTA
+//! VI maps its streamed models at 0x400_0000_0000 up in pieces of 64 KiB; its culling programs
+//! read 2 billion times through unmapped pages in six minutes, one page a flip being imported
+//! after the fact, and culled every mesh: 2026-12-18.)
 
-use rdna::translate::{PT_BASE, PT_END, PT_PAGE_SHIFT};
+use rdna::translate::{PT_BASE, PT_END, PT_PAGE_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const CHUNK: u64 = 32 << 20;
@@ -170,7 +178,7 @@ fn pieces(list: &[(u64, u64, u64)], mut dev: impl FnMut(u64) -> Option<(u64, u64
 /// Points the table at the direct memory guest [a, a+n) maps now; `clear`: its other pages
 /// leave the table in the same update. The ranges pointed at go to `covered`.
 pub(super) fn repoint(a: u64, n: u64, clear: bool, covered: Option<&mut Vec<(u64, u64)>>) {
-    let (a, e) = (a.max(PT_BASE) & !(PAGE - 1), a.saturating_add(n).min(PT_END).next_multiple_of(PAGE));
+    let (a, e) = (a & !(PAGE - 1), a.saturating_add(n).min(PT_SPACE).next_multiple_of(PAGE));
     if a >= e {
         return;
     }
@@ -194,21 +202,101 @@ pub(super) fn repoint(a: u64, n: u64, clear: bool, covered: Option<&mut Vec<(u64
 }
 
 /// The title mapped direct memory `phys` at guest [a, a+n) (under `MEM`): its entries, those in
-/// chunks not imported yet left to their first use.
+/// chunks not imported yet left to the helper. (Until 2026-12-18 only outside the table's span,
+/// inside it they were left to their first use: GTA VI's render heap, once moved into the mirror,
+/// had 29,000 written pages a run without an entry when the write-back came to them.)
 pub(crate) fn mapped(a: u64, n: u64, phys: u64) {
-    if !on() || a >= PT_END || a + n <= PT_BASE {
+    if !on() || a >= PT_SPACE {
         return;
     }
     STATS[8].fetch_add(1, Ordering::Relaxed);
-    super::pagetable::repoint(a, 0, &pieces(&[(a, n, phys)], |p| chunk(p, false)));
+    let mut missing = false;
+    let maps = pieces(&[(a, n, phys)], |p| chunk(p, false).or_else(|| {
+        // (Not those whose import failed.)
+        missing |= CHUNKS.get((p / CHUNK) as usize).is_some_and(|c| c.load(Ordering::Acquire) == 0);
+        None
+    }));
+    super::pagetable::repoint(a, 0, &maps);
+    if missing {
+        late(&[(a, a + n)]);
+    }
 }
 
 /// The title unmapped guest [a, e) (under `MEM`): its pages leave the table.
 pub(crate) fn unmapped(a: u64, e: u64) {
-    if on() && a < PT_END && e > PT_BASE {
+    if on() && a < PT_SPACE {
         STATS[8].fetch_add(1, Ordering::Relaxed);
         super::pagetable::repoint(a, e - a, &[]);
     }
+}
+
+/// Whether any of guest [a, e) is outside the table's span.
+fn outside(a: u64, e: u64) -> bool {
+    a < PT_BASE || e > PT_END
+}
+
+/// Ranges whose chunks the helper is to import and point the table at.
+static LATE: (parking_lot::Mutex<Vec<(u64, u64)>>, parking_lot::Condvar) = (parking_lot::Mutex::new(Vec::new()), parking_lot::Condvar::new());
+
+/// Hands ranges to the helper (started by the first; it takes `MEM` itself, so callers may hold it).
+fn late(ranges: &[(u64, u64)]) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    LATE.0.lock().extend_from_slice(ranges);
+    LATE.1.notify_one();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("dmem-late".into()).spawn(|| loop {
+            let mut list = {
+                let mut g = LATE.0.lock();
+                while g.is_empty() {
+                    LATE.1.wait(&mut g);
+                }
+                std::mem::take(&mut *g)
+            };
+            list.sort_unstable();
+            for (a, e) in merged(&list) {
+                if super::exec::DEVICE_LOST.load(Ordering::Relaxed) {
+                    return;
+                }
+                // (In parts: the mapping lock is held for each.)
+                let mut x = a;
+                while x < e {
+                    let n = (e - x).min(2 * CHUNK);
+                    repoint(x, n, false, None);
+                    x += n;
+                }
+            }
+        });
+    });
+}
+
+/// Sorted ranges, those that touch made one.
+fn merged(list: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for &(a, e) in list {
+        match out.last_mut() {
+            Some(l) if a <= l.1 => l.1 = l.1.max(e),
+            _ => out.push((a, e)),
+        }
+    }
+    out
+}
+
+/// The table was made: the direct memory mapped outside its span until now (on a thread of its
+/// own: whoever made the table may hold `MEM`).
+pub(super) fn sync() {
+    if !wanted() || !crate::sections::on() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("dmem-sync".into()).spawn(|| {
+        let list: Vec<(u64, u64)> = {
+            let st = crate::mem::MEM.lock();
+            let all = direct(&st, 0, PT_BASE).into_iter().chain(direct(&st, PT_END, PT_SPACE));
+            all.map(|(g, n, _)| (g, g + n)).collect()
+        };
+        if !list.is_empty() {
+            late(&merged(&list));
+        }
+    });
 }
 
 /// Imports every chunk on a thread of its own (the first import starts it) where the host heap
@@ -236,7 +324,13 @@ fn fill_start() {
 pub(super) fn other_memory(a: u64, e: u64) -> bool {
     crate::mem::MEM.lock().vmas_over(a, e).any(|v| {
         let usable = v.kind != crate::mem::VmaKind::Reserved && v.prot != 0;
-        usable && run_end(v.start.max(a), v.end().min(e)) < v.end().min(e)
+        let (s, t) = (v.start.max(a), v.end().min(e));
+        if usable && outside(s, t) {
+            // (No bits there: direct memory in imported chunks has its entries, `mapped`.)
+            let led = v.kind == crate::mem::VmaKind::Direct && pieces(&[(s, t - s, v.phys + (s - v.start))], |p| chunk(p, false)).iter().map(|m| m.1).sum::<u64>() == t - s;
+            return !led;
+        }
+        usable && run_end(s, t) < t
     })
 }
 
@@ -292,6 +386,12 @@ mod tests {
             (g + CHUNK / 2 + CHUNK, CHUNK, 0x1_0000_0000 + 2 * CHUNK),
             (g + CHUNK / 2 + 2 * CHUNK, CHUNK / 2, 0x1_0000_0000 + 3 * CHUNK),
         ]);
+    }
+
+    #[test]
+    fn touching_ranges_merge() {
+        assert_eq!(merged(&[(1, 3), (3, 5), (4, 4), (7, 9)]), vec![(1, 5), (7, 9)]);
+        assert!(merged(&[]).is_empty());
     }
 
     #[test]

@@ -98,7 +98,7 @@ impl BindingFacts {
             match b.kind {
                 B::Marks => f.marks = true,
                 B::Address(_) => f.address = true,
-                B::StorageImage(_) | B::StorageImageMips(_) => f.storage_image = true,
+                B::StorageImage(_) | B::StorageImageMips(_) | B::StorageImageArray(_) => f.storage_image = true,
                 B::SgprUniform => f.uniform = true,
                 _ => {}
             }

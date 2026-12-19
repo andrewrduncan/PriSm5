@@ -104,6 +104,10 @@ pub(super) fn steps_split_line() -> String {
 /// instance), none of the last eight pairs].
 static PAIR_CENSUS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// Buffer-delta draws whose rendering instance had ended by the time they were recorded
+/// (`draw_inner`): begun again for them.
+static DELTA_AGAIN: AtomicU64 = AtomicU64::new(0);
+
 /// What a full draw's targets, pipeline and hazard check gave, that a
 /// buffer-delta draw right after it takes over (`DrawDelta`).
 #[derive(Clone, Copy)]
@@ -181,6 +185,8 @@ pub(super) struct DrawDelta {
 #[derive(Default)]
 struct BoundImages {
     imgs: Vec<(u32, hal::DescKind, hal::ImageBinding)>,
+    /// Its image tables (`table_delta_on`).
+    img_arrays: Vec<(u32, hal::DescKind, Vec<hal::ImageBinding>)>,
     images: Vec<hal::Image>,
     stencil_views: Vec<hal::Image>,
 }
@@ -215,6 +221,7 @@ impl DrawDelta {
     pub(super) fn bind_into(&self, k: usize, b: &mut Bound) {
         let s = &self.bind[k];
         b.imgs.extend_from_slice(&s.imgs);
+        b.img_arrays.extend_from_slice(&s.img_arrays);
         b.images.extend_from_slice(&s.images);
         b.stencil_views.extend_from_slice(&s.stencil_views);
     }
@@ -223,12 +230,24 @@ impl DrawDelta {
     fn bind_same(&self, k: usize, b: &Bound) -> bool {
         let s = &self.bind[k];
         let info = |x: &(u32, hal::DescKind, hal::ImageBinding)| (x.0, x.1, hal::binding_key(&x.2));
-        s.imgs.iter().map(info).eq(b.imgs.iter().map(info)) && s.images == b.images && s.stencil_views == b.stencil_views
+        let table = |x: &(u32, hal::DescKind, Vec<hal::ImageBinding>)| (x.0, x.1, x.2.iter().map(hal::binding_key).collect::<Vec<_>>());
+        s.imgs.iter().map(info).eq(b.imgs.iter().map(info)) && s.img_arrays.iter().map(table).eq(b.img_arrays.iter().map(table)) && s.images == b.images && s.stencil_views == b.stencil_views
     }
 }
 
-/// The stages' image and sampler resources (stage << 16 | resource, the
-/// descriptor's words), into `out`: false with an image table.
+/// `DS_TABLE_DELTA=1` (off by default): draws whose stages have an image table can be buffer-delta
+/// draws too, when every entry is the draw before's. Their tables are bound again without a lookup
+/// when they came from the view memo (`tune table_views`), else looked up as for any draw.
+/// Wolverine: nearly every draw has a table, and about half of the descriptor sets written differ
+/// from the one before them in buffers only.
+fn table_delta_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TABLE_DELTA").ok().as_deref() == Some("1"))
+}
+
+/// The stages' image and sampler resources (stage << 16 | resource, for an image table's entry k
+/// also (k + 1) << 20; the descriptor's words), into `out`: false with an image table, unless
+/// `table_delta_on`.
 fn image_sig(stages: [Option<&Prepared>; 2], out: &mut Vec<(u32, [u32; 8])>) -> bool {
     out.clear();
     for (k, p) in stages.iter().enumerate() {
@@ -238,6 +257,10 @@ fn image_sig(stages: [Option<&Prepared>; 2], out: &mut Vec<(u32, [u32; 8])>) -> 
             match r {
                 Resolved::Image(t) => out.push((at, t.raw)),
                 Resolved::Sampler(w) => out.push((at | 1 << 31, [w[0], w[1], w[2], w[3], 0, 0, 0, 0])),
+                Resolved::ImageTable(e) if table_delta_on() => {
+                    // (Null entries by their absence.)
+                    out.extend(e.iter().enumerate().filter_map(|(n, t)| t.as_ref().map(|t| (at | (n as u32 + 1) << 20, t.raw))));
+                }
                 Resolved::ImageTable(_) => return false,
                 _ => {}
             }
@@ -296,8 +319,8 @@ pub(super) fn delta_line() -> String {
         String::new()
     };
     empty + &format!(
-        "    buffer-delta draws: {} of {} candidates (refused: modes {}, translations or indices {}, images or samplers {}, image lookups {}, clears or reloads pending {}, textures {}, rendering instance {}); stages binding the draw before's images and samplers {}, looking them up {}{verified}{costs}\n",
-        d[1], d[0], d[2], d[3], d[4], d[5], d[6], d[7], d[8], b[0], b[1]
+        "    buffer-delta draws: {} of {} candidates (refused: modes {}, translations or indices {}, images or samplers {}, image lookups {}, clears or reloads pending {}, textures {}, rendering instance {}; {} with the instance begun again); stages binding the draw before's images and samplers {}, looking them up {}{verified}{costs}\n",
+        d[1], d[0], d[2], d[3], d[4], d[5], d[6], d[7], d[8], DELTA_AGAIN.load(Relaxed), b[0], b[1]
     )
 }
 
@@ -621,6 +644,16 @@ fn ctx_reg(cp: &Cp, a: u32) -> u32 {
     cp.reg(Space::Ctx, (a - 0x28000) / 4)
 }
 
+/// The vertex index offset of a draw whose packet carries none (DRAW_INDEX_AUTO,
+/// DRAW_INDEX_2, ...): the first vertex, or the offset added to each index.
+/// RDNA keeps it in GE_INDX_OFFSET (uconfig 0x30928); GCN's VGT_INDX_OFFSET
+/// (context 0x28408) is read as well, one of them being 0. (Checked: GTA VI's
+/// post chain draws its full-screen triangle, a 3-vertex strip, from GE_INDX_OFFSET's 3:
+/// from 0 its corners made half a quad, the upper-left half of every 3D frame black.)
+fn indx_offset(cp: &Cp) -> i32 {
+    cp.reg(Space::Uc, 0x24A).wrapping_add(ctx_reg(cp, 0x28408)) as i32
+}
+
 fn f32r(v: u32) -> f32 {
     f32::from_bits(v)
 }
@@ -856,10 +889,56 @@ fn vs_dump_take(addr: u64) -> bool {
     true
 }
 
-/// Whether `skipvs`, `vslist` or `vsdump` is on: the repeat and GPU-append fast paths are then left
+/// `psdump <hex ps> [n]` (control, diagnosis): the pixel program whose next n draws write what
+/// the CPU holds of their buffers and pointers to the run directory (the address, draws left).
+static PS_DUMP: parking_lot::Mutex<(u64, u32)> = parking_lot::Mutex::new((0, 0));
+static PS_DUMP_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_ps_dump(addr: u64, n: u32) {
+    *PS_DUMP.lock() = (addr, n);
+    PS_DUMP_ANY.store(n > 0, Ordering::Relaxed);
+}
+
+/// One draw of the asked dump: `psdump-<flip>-<draws left>-res<N>-<base>.bin` per resource (a
+/// buffer's stride times its records up to 4 MiB; a pointer's first 4 KiB, or less where the
+/// mapping ends). Guest memory as the draw is recorded: what the GPU wrote is there only as far
+/// as it was written back.
+fn ps_dump(p: &Prepared) {
+    let left = {
+        let mut g = PS_DUMP.lock();
+        if g.0 != p.addr || g.1 == 0 {
+            return;
+        }
+        g.1 -= 1;
+        PS_DUMP_ANY.store(g.1 > 0, Ordering::Relaxed);
+        g.1
+    };
+    let Some(dir) = crate::run_dir() else { return };
+    let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+    let mut names = Vec::new();
+    for (i, r) in p.resources.iter().enumerate() {
+        let (base, len, what) = match r {
+            Resolved::Buffer(v) => (v.base, (v.stride.max(1) as u64 * v.num_records as u64).min(4 << 20), format!("stride {}, {} records", v.stride, v.num_records)),
+            Resolved::Global(a, _) => (*a, (4..=12).rev().map(|k| 1u64 << k).find(|&n| crate::gpu::cp::guest_readable(*a, n)).unwrap_or(0), "global".to_string()),
+            _ => continue,
+        };
+        if len == 0 || !crate::gpu::cp::guest_readable(base, len) {
+            names.push(format!("res{i} {base:#x} not readable ({what})"));
+            continue;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, len as usize) };
+        let name = format!("psdump-{flip}-{left:03}-res{i}-{base:x}.bin");
+        if std::fs::write(dir.join(&name), bytes).is_ok() {
+            names.push(format!("{name} ({what})"));
+        }
+    }
+    crate::info!("psdump: ps {:#x}, flip {flip}, {left} draws left: {}", p.addr, names.join(", "));
+}
+
+/// Whether `skipvs`, `vslist`, `vsdump` or `psdump` is on: the repeat and GPU-append fast paths are then left
 /// out, so every draw reaches `draw_inner`'s check (`skipvs` missed most draws without it).
 fn diag_full_path() -> bool {
-    SKIP_VS_ANY.load(Ordering::Relaxed) || VS_LIST_ON.load(Ordering::Relaxed) || VS_DUMP_ANY.load(Ordering::Relaxed)
+    SKIP_VS_ANY.load(Ordering::Relaxed) || VS_LIST_ON.load(Ordering::Relaxed) || VS_DUMP_ANY.load(Ordering::Relaxed) || PS_DUMP_ANY.load(Ordering::Relaxed)
 }
 
 pub fn toggle_skip_vs(addr: u64) -> bool {
@@ -1185,6 +1264,9 @@ pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
     // DB_STENCIL_READ_BASE: the stencil plane lives at its own address.
     let stencil_base = ((ctx_reg(cp, 0x2804C) as u64) << 8) | ((ctx_reg(cp, 0x2806C) as u64 & 0xFF) << 40);
     let base = if zinfo & 3 != 0 { ((ctx_reg(cp, 0x28048) as u64) << 8) | ((ctx_reg(cp, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
+    if format == hal::Format::D32_SFLOAT_S8_UINT && zinfo & 3 != 0 {
+        images::note_depth16(base, zinfo & 3 == 1);
+    }
     let size = ctx_reg(cp, 0x2801C);
     let view = ctx_reg(cp, 0x28008);
     let slice = (view & 0x7FF) | (((view >> 11) & 3) << 11);
@@ -1300,7 +1382,7 @@ pub(crate) fn fill_of(mode: u32) -> u8 {
 /// The vertex stage's position transform (`rdna::translate::Spec::pos_xform`) for PA_CL_VTE_CNTL
 /// `vte`, PA_CL_CLIP_CNTL `clip` and PA_CL_VPORT_XSCALE `xscale` (bits): what
 /// `window_transform`'s host viewport needs of it.
-pub(crate) fn pos_xform(vte: u32, clip: u32, xscale: u32) -> u8 {
+pub(crate) fn pos_xform(vte: u32, clip: u32, xscale: u32) -> u32 {
     use rdna::translate::{POS_GL_Z, POS_NEG_X, POS_SCREEN, POS_XY_RAW, POS_Z_RAW};
     let mut x = 0;
     // DX_CLIP_SPACE_DEF (bit 19) clear: z clips at -w..w.
@@ -1396,8 +1478,9 @@ pub(crate) struct GfxState {
 /// Creates the graphics pipeline of translations made ahead from shader
 /// objects (`gpu::precompile`) with `state`, under the key its draws look
 /// up: Some(true) when created here, Some(false) when it existed or was in
-/// flight, None when creating it failed.
-pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, state: &GfxState, keep_ok: bool) -> Option<bool> {
+/// flight, None when creating it failed. `alive`: set when the pipeline is kept for its draws
+/// (else made into the store only).
+pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, state: &GfxState, keep_ok: bool, alive: &std::cell::Cell<bool>) -> Option<bool> {
     let key = GfxKey {
         vs: vs.0.key,
         ps: ps.map_or(0, |p| p.0.key),
@@ -1414,6 +1497,7 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
     let push_mode = super::super::tune::push_desc() && bindings <= hal::caps().max_push_bindings;
     let hkey = super::push_key(hash_gfx_key(&key), push_mode);
     if gfx_known(hkey) {
+        alive.set(true);
         return Some(false);
     }
     // (One whose compile crashed this driver in an earlier session is left to the draws that
@@ -1442,6 +1526,7 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
         };
     }
     super::PRECOMPILE_LIVE[3].fetch_add(1, Ordering::Relaxed);
+    alive.set(true);
     let created = std::cell::Cell::new(false);
     gfx_pipe_with(&key, hkey, vs, ps, push_mode, &created).ok().map(|_| created.get())
 }
@@ -1529,6 +1614,11 @@ impl GfxRegs {
 
     pub(crate) fn base_inst(&self) -> Option<u16> {
         self.base_inst
+    }
+
+    /// A point list: the draws a mesh stage takes (`Spec::ngg_mesh`).
+    pub(crate) fn points(&self) -> bool {
+        self.prim & 0x3F == 1
     }
 
     pub(crate) fn hash64(&self) -> u64 {
@@ -2480,7 +2570,7 @@ impl Exec {
             self.scale_ui_layer(cp);
         }
         // (The vertices a non-indexed draw of one instance reads: `snap_prog`'s snapshots.)
-        set_snap_verts(if args.index.is_none() && args.instances == 1 && args.gpu.is_none() { Some((args.base_vertex.unwrap_or_else(|| ctx_reg(cp, 0x28408) as i32).max(0) as u64, args.count as u64)) } else { None });
+        set_snap_verts(if args.index.is_none() && args.instances == 1 && args.gpu.is_none() { Some((args.base_vertex.unwrap_or_else(|| indx_offset(cp)).max(0) as u64, args.count as u64)) } else { None });
         let r = self.draw_inner(cp, &args, false);
         set_snap_verts(None);
         self.ui_sub = None;
@@ -3176,7 +3266,8 @@ impl Exec {
             self.report(format!("MSAA ({} samples) rendered single-sampled", 1 << (aa & 7)));
         }
         // Shader stages.
-        let ps_addr = ((cp.reg(Space::Sh, 0x08) as u64) | ((cp.reg(Space::Sh, 0x09) as u64 & 0xFF) << 32)) << 8;
+        // (None where the hardware would not run it, whatever program its registers hold.)
+        let ps_addr = shaders::ps_addr_run(cp);
         #[cfg(unix)]
         let fg_composite = crate::gpu::framegen::composite(ps_addr);
         #[cfg(windows)]
@@ -3400,7 +3491,8 @@ impl Exec {
         // (Again after a new preparation: pointers it found changed lead to other reads.)
         for _ in 0..super::SYNC_ROUNDS {
             // Each stage's reads in place (no combined copy per draw).
-            let waited = self.sync_for_stage(&vs.reads, SYNC_DRAW_READS) | ps.as_ref().is_some_and(|p| self.sync_for_stage(&p.reads, SYNC_DRAW_READS));
+            let programs = [vs.addr, ps.as_ref().map_or(0, |p| p.addr)];
+            let waited = self.sync_for_programs(programs, &vs.reads, SYNC_DRAW_READS) | ps.as_ref().is_some_and(|p| self.sync_for_programs(programs, &p.reads, SYNC_DRAW_READS));
             if self.stopped {
                 return Err(super::STOPPED.into());
             }
@@ -3413,6 +3505,7 @@ impl Exec {
                     super::explain_wait(&self.name, c, &st);
                 }
                 let same = shaders::words_unchanged(&vs) && ps.as_ref().is_none_or(shaders::words_unchanged);
+                super::super::still::note(programs, same);
                 super::READ_WAIT_WORDS[if same { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
             } else if !super::read_early(read_from, &vs) && !ps.as_ref().is_some_and(|p| super::read_early(read_from, p)) {
                 break;
@@ -4064,6 +4157,9 @@ impl Exec {
                 trace_ps_binding(p, &b, notes[k], a);
                 TRACE_DRAW.with(|c| c.set(false));
             }
+            if k == 1 && PS_DUMP_ANY.load(Ordering::Relaxed) {
+                ps_dump(p);
+            }
             // (`DS_DECAL_CHECK=<hex image base>`: the read-only buffers of draws whose pixel stage
             // stores to that image, as the CPU holds them now and where they are bound, for
             // `atprobe`'s comparison with what the GPU read.)
@@ -4143,10 +4239,17 @@ impl Exec {
         }
         let t_bind = since(t0);
         // (A buffer-delta draw keeps the instance: the draw before it
-        // neither sampled nor stored an attachment of it.)
+        // neither sampled nor stored an attachment of it. Unless its own preparation ended it: a
+        // batch without room left for it is submitted (`reserve`), and the next command buffer
+        // has neither the instance nor any dynamic state. Both are made again then, as a full
+        // draw's.)
+        let ended = self.rendering.is_none();
+        if ended && delta.is_some() {
+            DELTA_AGAIN.fetch_add(1, Ordering::Relaxed);
+        }
         if fg_composite { self.end_rendering(); }
         let mut touches = true;
-        if delta.is_none() {
+        if delta.is_none() || ended {
             // Rendering instance: reuse it while the attachments stay the same
             // and no attachment is both written and sampled in it (Vulkan's
             // rule for an image that is an attachment and a descriptor at once;
@@ -4192,7 +4295,7 @@ impl Exec {
             if super::super::passmap::armed() {
                 super::super::passmap::draw(&self.name, vs.addr, ps.as_ref(), &colors, &depth, !same);
             }
-            if (!same || feedback) && expect.is_some() {
+            if (!same || feedback) && !ended && expect.is_some() {
                 delta_mismatch(3, vs.addr, ps_addr);
             }
             if samples_attachment && same {
@@ -4310,7 +4413,7 @@ impl Exec {
             }
             super::bind_descriptors(cmd, hal::BindPoint::Graphics, layout, set, &bounds, &mut dc.pushed[0], rebound);
             super::push_sgpr_bases(cmd, layout, false, &bounds);
-            if delta.is_none() {
+            if delta.is_none() || ended {
                 let mut sc = hal::Rect { x: x0, y: y0, width: (x1 - x0) as u32, height: (y1 - y0) as u32 };
                 // Diagnosis (control `tiny <ps>`): those draws cover one pixel
                 // (their vertex work stays, pixel work goes).
@@ -4470,10 +4573,10 @@ impl Exec {
                     return Ok(true);
                 }
             }
-            if dyn_before.is_some_and(|b| b != dc.sig()) {
+            if !ended && dyn_before.is_some_and(|b| b != dc.sig()) {
                 delta_mismatch(4, vs.addr, ps_addr);
             }
-            let base_vertex = a.base_vertex.unwrap_or(reg(0x28408) as i32);
+            let base_vertex = a.base_vertex.unwrap_or(indx_offset(cp));
             lap.mark(15);
             // DS_PROFILE_GPU: timestamps around the draw, keyed by its shader.
             let qp = self.slots[self.cur].queries;
@@ -4646,7 +4749,7 @@ impl Exec {
         // Real upscaling's stage B: the title's composite drawn again at the upscaler's size.
         let redone = match self.up_plan.take().filter(|_| ps_addr == super::super::upcomp::SCENE_COMPOSITE_PS) {
             Some(plan) => {
-                let bv = a.base_vertex.unwrap_or(reg(0x28408) as i32);
+                let bv = a.base_vertex.unwrap_or(indx_offset(cp));
                 self.composite_up(plan, &mut bounds, layout, set_layout, push, &colors, &depth, a, bv, ps.as_ref(), vp, (x0, y0, x1, y1))
             }
             None => false,
@@ -4654,7 +4757,7 @@ impl Exec {
         // Frame generation's frame without the HUD: the output pass drawn again with an empty
         // interface layer, and the layer's alpha (`upscale::framegen`).
         let redone = redone || (ps_addr == super::super::uiscale::COMPOSITE_PS && super::super::upscale::framegen::active() && {
-            let bv = a.base_vertex.unwrap_or(reg(0x28408) as i32);
+            let bv = a.base_vertex.unwrap_or(indx_offset(cp));
             self.output_hudless(&mut bounds, layout, set_layout, push, &colors, &depth, a, bv, ps.as_ref(), vp, (x0, y0, x1, y1))
         });
         // Another draw like it can be recorded on the state this one left
@@ -4684,6 +4787,8 @@ impl Exec {
                     let s = &mut self.delta.bind[k];
                     s.imgs.clear();
                     s.imgs.extend_from_slice(&b.imgs);
+                    s.img_arrays.clear();
+                    s.img_arrays.extend_from_slice(&b.img_arrays);
                     s.images.clear();
                     s.images.extend_from_slice(&b.images);
                     s.stencil_views.clear();
@@ -5220,7 +5325,7 @@ impl Exec {
         }
         mark(2);
         // Indices, placed as the full path places them: in the run's buffer.
-        let base_vertex = a.base_vertex.unwrap_or(ctx_reg(cp, 0x28408) as i32);
+        let base_vertex = a.base_vertex.unwrap_or(indx_offset(cp));
         let first = match a.index {
             Some((addr, size)) => {
                 let bytes = a.count as u64 * size as u64;
@@ -5641,7 +5746,7 @@ fn skip_by_program(cp: &Cp) -> bool {
         let h = super::super::shaders::program_hash(addr).ok()?;
         r.iter().any(|&(lo, hi)| h >= lo && h < hi).then_some(h)
     };
-    let (na, pa) = (shaders::ngg_addr(cp), shaders::ps_addr(cp));
+    let (na, pa) = (shaders::ngg_addr(cp), shaders::ps_addr_run(cp));
     let hit = inside(ngg, na).map(|h| ("NGG", h, na)).or_else(|| inside(ps, pa).map(|h| ("pixel", h, pa)));
     match hit {
         Some((k, h, a)) => {

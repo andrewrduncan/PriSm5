@@ -1,7 +1,8 @@
-//! prism5-os: PriSm5 OS, a console-style home screen for PriSm5. Point it at a folder of games
-//! (`.zar` archives or game folders) and it shows them as tiles with each game's own art (from
-//! the player's copy), started with a controller. The other way to play is the setup app's
-//! standalone apps, one per game (docs/prism5-os.md).
+//! prism5-os: PriSm5 OS, PriSm5's one app. Point it at a folder of games (`.zar` archives, `.pkg`
+//! packages or game folders) and it shows them as tiles with each game's own art (from the
+//! player's copy), started with a controller. It also does what the setup app did: a game's
+//! options install it as an app of this system, add it to Steam, prepare its shaders and look
+//! after its saves; Settings has the display settings games start with (docs/prism5-os.md).
 //!
 //! - `prism5-os` opens fullscreen; `--windowed` in a window.
 //! - `--games <folder>` looks there this time (Settings keeps the folder otherwise).
@@ -10,28 +11,56 @@
 //!   `--shot-after <seconds>`, `--select <n>` (the game chosen), `--screen <home|options|confirm|
 //!   settings|playing>`.
 //!
+//! - `--check`, `--convert`, `--prepare`, `--play <game>`: without the window (`cli`).
+//!
 //! One runs at a time (`single`): a second start brings the running one to the front and ends.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod cli;
 mod config;
+mod jobs;
 mod launch;
 mod library;
+mod menu;
 mod pad;
+mod pages;
 mod single;
+mod steam_ui;
+mod windows_ui;
 
 use std::path::PathBuf;
 
-pub const TITLE: &str = "PriSm5 OS";
+pub const TITLE: &str = "PriSm5";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> std::process::ExitCode {
-    eprintln!("usage: prism5-os [--windowed] [--games <folder>] [--list [folder]] [--shot <file.png> [--shot-after <s>] [--select <n>] [--screen <home|options|confirm|settings|playing>]] [--version]");
+    eprintln!(
+        "usage: prism5-os [--windowed] [--games <folder>] [--list [folder]] [--shot <file.png> [--shot-after <s>] [--select <n>] [--screen <name>] [--size <w>x<h>]] [--version]\n       \
+         prism5-os --check <game> | --convert <game> [--out <file.zar>] [--threads N] | --prepare <game> [--threads N] [--tour] | --play <game>\n       \
+         (<game>: a game folder, .zar archive or .pkg package; screens: home, options, confirm, settings, display, computer, saves, install, shaders, playing, convert)"
+    );
     std::process::ExitCode::from(2)
 }
 
+/// Windows: a program with a window has no console of its own; started in one (a terminal), what
+/// it prints goes there.
+fn use_console() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
+        // (Output already sent into a file or a pipe stays there.)
+        if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> std::process::ExitCode {
+    if std::env::args_os().len() > 1 {
+        use_console();
+    }
     let mut args = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned());
     let (mut windowed, mut games, mut shot) = (false, None::<PathBuf>, None::<app::Shot>);
     let mut size = None::<[f32; 2]>;
@@ -41,9 +70,14 @@ fn main() -> std::process::ExitCode {
                 println!("prism5-os {VERSION}");
                 return std::process::ExitCode::SUCCESS;
             }
+            "--check" => return cli::check(&mut args),
+            "--convert" => return cli::convert(&mut args),
+            "--prepare" => return cli::prepare(&mut args),
+            "--play" => return cli::play(&mut args),
             "--windowed" => windowed = true,
             "--games" => match args.next() {
-                Some(g) => games = Some(g.into()),
+                // (Games run in another folder: a relative path is made whole.)
+                Some(g) => games = Some(std::path::absolute(&g).unwrap_or_else(|_| g.into())),
                 None => return usage(),
             },
             "--list" => {
@@ -79,6 +113,12 @@ fn main() -> std::process::ExitCode {
         }
     }
     let mut vp = eframe::egui::ViewportBuilder::default().with_title(TITLE).with_app_id("prism5-os").with_min_inner_size([640.0, 360.0]);
+    // (The window's own icon; macOS takes the app bundle's.)
+    if cfg!(not(target_os = "macos"))
+        && let Ok(i) = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/prism5-icon.png"))
+    {
+        vp = vp.with_icon(i);
+    }
     vp = match (windowed || shot.is_some(), size) {
         (_, Some(s)) => vp.with_inner_size(s),
         (true, None) => vp.with_inner_size([1280.0, 720.0]),
@@ -91,12 +131,12 @@ fn main() -> std::process::ExitCode {
     } else {
         match single::claim(&port_file) {
             Ok(single::Claim::Running) => {
-                println!("PriSm5 OS is already running: it was brought to the front.");
+                println!("PriSm5 is already running: it was brought to the front.");
                 return std::process::ExitCode::SUCCESS;
             }
             Ok(single::Claim::First(l)) => Some(l),
             Err(e) => {
-                eprintln!("PriSm5 OS: {e}; a second start will not find this one.");
+                eprintln!("PriSm5: {e}; a second start will not find this one.");
                 None
             }
         }
@@ -110,7 +150,7 @@ fn main() -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("PriSm5 OS could not open its window: {e}");
+            eprintln!("PriSm5 could not open its window: {e}");
             std::process::ExitCode::FAILURE
         }
     }

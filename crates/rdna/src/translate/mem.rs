@@ -39,7 +39,7 @@ pub(super) use export::export;
 pub(super) use global::{global, guest_global, scratch};
 pub(super) use image::image;
 pub(super) use inputs::stage_inputs;
-pub(super) use interp::interp;
+pub(super) use interp::{interp, interp16};
 pub(super) use lds::ds;
 pub(super) use runs::{page_runs, Member, Span};
 pub(super) use smem::{smem, smem_dwords};
@@ -47,6 +47,6 @@ pub(super) use smem::{smem, smem_dwords};
 pub(super) use access::aligned;
 pub(super) use global::guest_ptr;
 pub(super) use image::addr_vgpr;
-pub(super) use paging::{load_mirror_address, page_table, preload_addresses, report_miss, zero_page};
+pub(super) use paging::{checked_address, either, load_mirror_address, page_table, preload_addresses, pt_translate, report_miss, zero_page};
 #[cfg(test)]
 pub(super) use buffer::load_dwords_for_test;

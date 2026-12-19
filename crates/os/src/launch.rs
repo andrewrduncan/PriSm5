@@ -1,8 +1,9 @@
-//! A game's start from PriSm5 OS: PriSm5 with `--app <archive or folder>`, the games folder
-//! read-only, fullscreen when chosen, its own saves folder when there is one (PriSm5's portable
-//! layout, `DSPORT_HOME`), and its output kept in `<cache>/os-logs/<game>.log`.
+//! A game's start from PriSm5 OS: PriSm5 with `--app <archive or folder>` (on every system), the
+//! games folder read-only, fullscreen when chosen, its own saves folder when os.txt still names
+//! per-game folders (PriSm5's portable layout, `DSPORT_HOME`), and its output kept in
+//! `<cache>/os-logs/<game>.log`.
 
-use crate::config::Config;
+use crate::config::{saves_in_games, Config};
 use crate::library::Entry;
 use dsconfig::paths::Paths;
 use std::path::PathBuf;
@@ -13,17 +14,26 @@ pub fn log_file(paths: &Paths, e: &Entry) -> PathBuf {
     paths.cache.join("os-logs").join(format!("{}.log", e.stem()))
 }
 
-pub fn start(cfg: &Config, paths: &Paths, e: &Entry) -> Result<Child, String> {
-    if cfg!(windows) {
-        return Err("PriSm5 OS starts games on Linux and macOS for now. On Windows, use the launcher.".into());
-    }
+/// Starts the game `e`. `home_screen`: started from PriSm5 OS's home screen, which it goes back
+/// to (the game's panel offers Quit to PriSm5 OS); else from a shortcut (`prism5-os --play`, a
+/// Steam entry), where quitting ends it. `safe_mode`: one start in the game's safe mode (a window,
+/// the default settings, no upscaler; Windows only, `setup_core::launch::HAS_SAFE_MODE`).
+pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool, safe_mode: bool) -> Result<Child, String> {
     let program = cfg.program_for(paths);
     if !program.is_file() {
         return Err(format!("PriSm5 was not found at {}. Choose it in Settings.", program.display()));
     }
     let mut cmd = Command::new(&program);
     cmd.arg("--app").arg(&e.path);
+    if safe_mode && setup_core::launch::HAS_SAFE_MODE {
+        cmd.arg("--safe-mode");
+    }
     if let Some(dir) = e.path.parent() {
+        // (Whatever way the folders came: an older settings file, `--games`. Each game's own
+        // folder, or else the saves folder all games share.)
+        if cfg.saves.clone().or_else(|| paths.chosen_saves()).is_some_and(|s| saves_in_games(&s, dir)) {
+            return Err("The saves folder is inside the games folder, which games cannot write to. Choose another saves folder in Settings.".into());
+        }
         cmd.env("DS_READONLY_ROOTS", dir).current_dir(program.parent().unwrap_or(dir));
     }
     // Start games fullscreen chooses only the mode the game opens in; the game's Window Mode
@@ -31,10 +41,16 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry) -> Result<Child, String> {
     // the mode for the whole run: Window Mode did nothing.)
     cmd.env("PRISM5_START_FULLSCREEN", if cfg.fullscreen { "1" } else { "0" });
     // (The game's panel then offers Quit to PriSm5 OS: `panel::launched_by_os`.)
-    cmd.env("PRISM5_LAUNCHED_BY", "prism5-os");
+    if home_screen {
+        cmd.env("PRISM5_LAUNCHED_BY", "prism5-os");
+    }
     if let Some(home) = cfg.saves_for(e.stem()) {
         std::fs::create_dir_all(&home).map_err(|err| format!("{}: {err}", home.display()))?;
         cmd.env("DSPORT_HOME", home);
+    } else {
+        // (Windows' installed layout: the shader cache folder PriSm5 OS uses, as the launcher
+        // handed it over.)
+        setup_core::cachemove::hand_over(&mut cmd, paths);
     }
     if cfg!(target_os = "macos") {
         cmd.env("ROSETTA_ADVERTISE_AVX", "1");

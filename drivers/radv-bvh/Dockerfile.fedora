@@ -1,0 +1,8 @@
+# The same tools on Fedora (build.sh takes this file when BASE names a Fedora image, or the host is a Fedora one).
+ARG BASE=registry.fedoraproject.org/fedora:45
+FROM ${BASE}
+RUN dnf -y install --setopt=install_weak_deps=False gcc gcc-c++ git-core meson ninja-build pkgconf-pkg-config \
+  python3-mako python3-pyyaml python3-packaging bison flex glslang spirv-tools zlib-devel libzstd-devel elfutils-libelf-devel libdrm-devel systemd-devel expat-devel \
+  wayland-devel wayland-protocols-devel libdisplay-info-devel \
+  libX11-devel libXext-devel libXfixes-devel libxshmfence-devel libXxf86vm-devel libXrandr-devel libxcb-devel xcb-util-keysyms-devel \
+  && dnf clean all

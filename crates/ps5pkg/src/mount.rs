@@ -14,7 +14,7 @@ use crate::pfs::{OuterFile, OuterImage, PFS_MAGIC, PFS_VERSION};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
@@ -26,6 +26,8 @@ pub(crate) const DEFAULT_CACHE_BYTES: usize = 64 << 20;
 const SHARDS: usize = 16;
 /// Spans decoded ahead of a file read in order.
 const READ_AHEAD: usize = 2;
+/// Files read in order at the same time that are told apart.
+const STREAMS: usize = 8;
 /// Whole compressed spans a thread takes on in a large read before another thread is added.
 const PAR_MIN_PER_THREAD: usize = 4;
 
@@ -39,6 +41,35 @@ struct Shard {
     spans: HashMap<u32, (Arc<Vec<u8>>, u64)>,
     clock: u64,
     bytes: usize,
+}
+
+/// Reads that go through the spans in order, each by the span it used last.
+#[derive(Default)]
+struct Streams {
+    /// (span used last, first span not asked for yet, when).
+    list: [Option<(usize, usize, u64)>; STREAMS],
+    clock: u64,
+}
+
+impl Streams {
+    /// Span `i` is used: the spans to ask for, up to `READ_AHEAD` past it, when the one before it
+    /// was used last by some stream. (Spans asked for already are not asked for again.)
+    fn used(&mut self, i: usize) -> std::ops::Range<usize> {
+        self.clock += 1;
+        let now = self.clock;
+        if let Some(s) = self.list.iter_mut().flatten().find(|s| s.0 == i) {
+            s.2 = now;
+            return 0..0;
+        }
+        if let Some(s) = self.list.iter_mut().flatten().find(|s| s.0 + 1 == i) {
+            let (from, to) = (s.1.max(i + 1), i + 1 + READ_AHEAD);
+            *s = (i, to, now);
+            return from..to;
+        }
+        let oldest = self.list.iter_mut().min_by_key(|s| s.map_or(0, |s| s.2)).expect("streams");
+        *oldest = Some((i, i + 1, now));
+        0..0
+    }
 }
 
 /// What one piece of a read is.
@@ -59,7 +90,7 @@ pub(crate) struct Mount {
     shards: Vec<Mutex<Shard>>,
     cache_bytes: AtomicUsize,
     threads: AtomicUsize,
-    last_miss: AtomicU32,
+    streams: Mutex<Streams>,
     ahead: Mutex<Option<Sender<u32>>>,
 }
 
@@ -87,7 +118,7 @@ impl Mount {
             shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(),
             cache_bytes: AtomicUsize::new(DEFAULT_CACHE_BYTES),
             threads: AtomicUsize::new(threads),
-            last_miss: AtomicU32::new(u32::MAX - 1),
+            streams: Mutex::new(Streams::default()),
             ahead: Mutex::new(None),
         };
         m.superblock = m.find_superblock(&candidates)?;
@@ -303,15 +334,15 @@ impl Mount {
         }
     }
 
-    /// Span `i` through the cache. A miss right after a miss on the span before it reads as a
-    /// file read in order: the next spans are decoded ahead on the read-ahead thread.
+    /// Span `i` through the cache. A use right after one of the span before it reads as a file
+    /// read in order: the next spans are decoded ahead on the read-ahead thread.
     fn cached(&self, i: usize) -> io::Result<Arc<Vec<u8>>> {
+        let next = self.streams.lock().unwrap_or_else(|e| e.into_inner()).used(i);
+        if !next.is_empty() {
+            self.read_ahead(next);
+        }
         if let Some(d) = self.cache_get(i) {
             return Ok(d);
-        }
-        let prev = self.last_miss.swap(i as u32, Ordering::Relaxed);
-        if prev.wrapping_add(1) == i as u32 {
-            self.read_ahead(i + 1);
         }
         let mut v = vec![0u8; self.spans[i].get().length as usize];
         self.decode(i, &mut v)?;
@@ -320,11 +351,11 @@ impl Mount {
         Ok(v)
     }
 
-    /// Asks the read-ahead thread for the compressed spans from `i` on (up to `READ_AHEAD`).
-    fn read_ahead(&self, i: usize) {
+    /// Asks the read-ahead thread for the compressed ones of `spans`.
+    fn read_ahead(&self, spans: std::ops::Range<usize>) {
         let tx = self.ahead.lock().unwrap_or_else(|e| e.into_inner());
         let Some(tx) = tx.as_ref() else { return };
-        for j in i..(i + READ_AHEAD).min(self.spans.len()) {
+        for j in spans.start..spans.end.min(self.spans.len()) {
             let s = self.spans[j].get();
             if s.stored_length != s.length && !is_deduplicated_zero(&s) {
                 let _ = tx.send(j as u32);
@@ -428,6 +459,24 @@ mod tests {
 
     fn span(even: u8, odd: u8, stored_length: u32, length: u32, even_length: u32) -> Span {
         Span { logical: 0, stored: 0, length, stored_length, even_length, even, odd, shuffle: 0, kde: 0 }
+    }
+
+    /// A file read in order has every span after its second asked for once, ahead of its use,
+    /// also while another file is read; reads here and there ask for nothing.
+    #[test]
+    fn files_read_in_order_are_read_ahead() {
+        let mut s = Streams::default();
+        let mut asked = Vec::new();
+        for k in 0..20 {
+            for (base, step) in [(100, 1), (500, 1), (1000, 7)] {
+                let r = s.used(base + k * step);
+                assert!(s.used(base + k * step).is_empty());
+                assert!(r.is_empty() || r.start > base + k * step && base < 1000);
+                asked.extend(r);
+            }
+        }
+        asked.sort();
+        assert_eq!(asked, (102..122).chain(502..522).collect::<Vec<_>>());
     }
 
     #[test]

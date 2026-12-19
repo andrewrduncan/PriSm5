@@ -22,11 +22,13 @@ const WHITE: Color32 = Color32::WHITE;
 const DIM: Color32 = Color32::from_rgb(170, 176, 190);
 const ACCENT: Color32 = Color32::from_rgb(0, 112, 209);
 
-struct Game {
-    e: Entry,
+pub(crate) struct Game {
+    pub(crate) e: Entry,
     icon: Option<TextureHandle>,
     background: Option<TextureHandle>,
-    owned: bool,
+    pub(crate) owned: bool,
+    /// The player owns its add-on content too.
+    pub(crate) addons: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -37,6 +39,28 @@ pub enum Screen {
     /// "Do you own this game?" before its first start.
     Confirm,
     Settings,
+    /// Settings' Display settings: the defaults games start with.
+    Display,
+    /// "Stop using per-game folders?"
+    PerGameConfirm,
+    /// "Reset settings?"
+    ResetConfirm,
+    /// Settings' This computer / This Mac.
+    Computer,
+    /// A game's saves and backups.
+    Saves,
+    /// "Restore this backup?"
+    RestoreConfirm,
+    /// Install as an app (or the installed app, once it is).
+    Install,
+    /// An install under way: its progress; Back cancels it.
+    Installing,
+    /// "Uninstall?"
+    UninstallConfirm,
+    /// Prepare shaders.
+    Shaders,
+    /// Add to Steam while Steam is open: "Steam closes and opens again".
+    SteamConfirm,
     Playing,
     /// Convert to .zar asked for: what it does, Convert or Cancel.
     ConvertAsk,
@@ -46,6 +70,19 @@ pub enum Screen {
     Converted,
     /// "Delete the original?" once more, Cancel first.
     DeleteConfirm,
+    /// Windows (`windows_ui`): NVIDIA's license before the DLSS file's download.
+    DlssConfirm,
+    /// Windows: the shader cache folder, its move asked about, the move under way (its progress;
+    /// Back stops it), and at the start a recorded folder that is not there.
+    CacheFolder,
+    CacheConfirm,
+    CacheMoving,
+    CacheMissing,
+    /// Windows: "Uninstall PriSm5?", then what was removed and what is left.
+    PrismUninstall,
+    /// The saves too: "Delete your saves?" once more.
+    PrismUninstallSaves,
+    PrismUninstalled,
 }
 
 impl Screen {
@@ -55,14 +92,49 @@ impl Screen {
             "options" => Screen::Options,
             "confirm" => Screen::Confirm,
             "settings" => Screen::Settings,
+            "display" => Screen::Display,
+            "computer" => Screen::Computer,
+            "saves" => Screen::Saves,
+            "install" => Screen::Install,
+            "shaders" => Screen::Shaders,
             "playing" => Screen::Playing,
             "convert" => Screen::ConvertAsk,
+            "dlss" => Screen::DlssConfirm,
+            "cache" => Screen::CacheFolder,
+            "cache-missing" => Screen::CacheMissing,
+            "uninstall-prism5" => Screen::PrismUninstall,
             _ => return None,
         })
     }
+
+    /// A list screen (rows from `App::page`).
+    fn is_list(self) -> bool {
+        !matches!(self, Screen::Home | Screen::Playing | Screen::Converting | Screen::Installing | Screen::CacheMoving)
+    }
+
+    /// The row of the page it was opened from that opens it (chosen again on Back).
+    fn opened_by(self) -> &'static str {
+        match self {
+            Screen::Install => "install",
+            Screen::Shaders => "shaders",
+            Screen::Saves => "saves",
+            Screen::Display => "display",
+            Screen::Computer => "computer",
+            Screen::ConvertAsk => "convert",
+            Screen::SteamConfirm => "steam-add",
+            Screen::PerGameConfirm => "per-game-off",
+            Screen::ResetConfirm => "reset",
+            Screen::UninstallConfirm => "uninstall",
+            Screen::DlssConfirm => "dlss-get",
+            Screen::CacheFolder => "cache",
+            Screen::CacheConfirm => "cache-move",
+            Screen::PrismUninstall => "uninstall-prism5",
+            _ => "",
+        }
+    }
 }
 
-struct Running {
+pub(crate) struct Running {
     exit: Arc<Mutex<Option<i32>>>,
     title: String,
     log: PathBuf,
@@ -70,8 +142,8 @@ struct Running {
 
 /// A game being converted into a `.zar` (`dsconfig::convert`) on a thread of its own, or one
 /// converted whose original the player has not decided about yet.
-struct Conversion {
-    title: String,
+pub(crate) struct Conversion {
+    pub(crate) title: String,
     /// The game's file name in the games folder (its place among the recent ones).
     file: String,
     /// What the games folder lists: the package, or the game's folder.
@@ -96,19 +168,23 @@ pub struct Shot {
 }
 
 pub struct App {
-    paths: Paths,
-    cfg: Config,
-    games: Vec<Game>,
+    pub(crate) paths: Paths,
+    pub(crate) cfg: Config,
+    pub(crate) games: Vec<Game>,
     scan: Option<mpsc::Receiver<Option<Entry>>>,
-    sel: usize,
-    screen: Screen,
-    /// The row chosen in a list screen (Options, Confirm, Settings).
-    row: usize,
+    pub(crate) sel: usize,
+    pub(crate) screen: Screen,
+    /// The row chosen in a list screen (`usize::MAX`: the page's first, once its rows are known).
+    pub(crate) row: usize,
+    /// The first row in view in a list longer than the screen.
+    pub(crate) list_top: usize,
+    /// Back from this page: its row is chosen in the page shown again.
+    pub(crate) return_row: Option<Screen>,
     /// The background shown before the current one, while it fades out.
     fade_from: Option<usize>,
     fade_since: Instant,
     pad: pad::Pad,
-    running: Option<Running>,
+    pub(crate) running: Option<Running>,
     toast: Option<(String, Instant)>,
     shot: Option<Shot>,
     started: Instant,
@@ -118,9 +194,42 @@ pub struct App {
     first: usize,
     /// A later start asked this one to come to the front (`single`).
     front: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    conversion: Option<Conversion>,
+    pub(crate) conversion: Option<Conversion>,
+    /// The window had the focus since it last came forward: from then on the controller counts
+    /// only while it has it. (Before, it counts anyway: some sessions never tell.)
+    focused: bool,
     /// The game to choose once the games folder is read again (a `.zar` just made).
     want: Option<String>,
+    /// The games' full checks (Install and Prepare shaders need the checked game).
+    pub(crate) checks: crate::jobs::Checks,
+    /// Where installs go, and the game program they bundle.
+    pub(crate) places: setup_core::install::Places,
+    pub(crate) runtime: Result<Vec<PathBuf>, String>,
+    /// The Install page's choices, and an install under way.
+    pub(crate) draft: Option<crate::jobs::Draft>,
+    pub(crate) install: Option<crate::jobs::Install>,
+    /// The chosen game's installed copy and its size (read on opening the Install page).
+    pub(crate) installed: Option<(setup_core::install::Installed, u64)>,
+    /// A preparation of shaders under way, its choices, and the last one's outcome.
+    pub(crate) prepare: Option<crate::jobs::Prepare>,
+    pub(crate) sh_options: setup_core::shaders::Options,
+    pub(crate) last_prepare: Option<setup_core::shaders::LastRun>,
+    /// Whether "Prepare automatically after an update" was looked at.
+    pub(crate) update_checked: bool,
+    /// What this computer brings.
+    pub(crate) pc: setup_core::pc::Pc,
+    /// Display settings while that page is shown, and the display's modes (Windows).
+    pub(crate) display: Option<setup_core::settings::Settings>,
+    pub(crate) modes: crate::pages::Modes,
+    /// The chosen game's saves page, and the backup asked to be restored.
+    pub(crate) saves_view: Option<crate::pages::SavesView>,
+    pub(crate) restore: usize,
+    /// Steam: what Add to Steam asked while Steam was open.
+    pub(crate) steam: crate::steam_ui::SteamState,
+    /// The start "Do you own this game?" was asked for is in the game's safe mode.
+    pub(crate) safe_asked: bool,
+    /// Windows only: NVIDIA's DLSS file, the shader cache folder's move, Uninstall PriSm5.
+    pub(crate) win: crate::windows_ui::WinState,
 }
 
 impl App {
@@ -132,27 +241,74 @@ impl App {
         let paths = Paths::current();
         let mut cfg = Config::load(&paths);
         if let Some(g) = games_override {
-            cfg.games = Some(g);
+            cfg.games_once = Some(g);
         }
         let c2 = ctx.clone();
         let pad = pad::start(move || c2.request_repaint());
-        let mut app = App { paths, cfg, games: Vec::new(), scan: None, sel: 0, screen: Screen::Home, row: 0, fade_from: None, fade_since: Instant::now(), pad, running: None, toast: None, shot, started: Instant::now(), first: 0, scanned: None, front: Default::default(), conversion: None, want: None };
+        let places = setup_core::install::Places::here(&paths);
+        let runtime = setup_core::install::runtime_files_for(&cfg.program_for(&paths));
+        let sh_options = setup_core::shaders::Options::load(&paths);
+        let last_prepare = setup_core::shaders::LastRun::load(&paths);
+        let mut app = App {
+            paths,
+            cfg,
+            games: Vec::new(),
+            scan: None,
+            sel: 0,
+            screen: Screen::Home,
+            row: 0,
+            list_top: 0,
+            return_row: None,
+            fade_from: None,
+            fade_since: Instant::now(),
+            pad,
+            running: None,
+            toast: None,
+            shot,
+            started: Instant::now(),
+            first: 0,
+            scanned: None,
+            front: Default::default(),
+            conversion: None,
+            focused: false,
+            want: None,
+            checks: Default::default(),
+            places,
+            runtime,
+            draft: None,
+            install: None,
+            installed: None,
+            prepare: None,
+            sh_options,
+            last_prepare,
+            update_checked: false,
+            pc: setup_core::pc::read(),
+            display: None,
+            modes: Default::default(),
+            saves_view: None,
+            restore: 0,
+            steam: Default::default(),
+            safe_asked: false,
+            win: Default::default(),
+        };
         if let Some(l) = single {
             let c3 = ctx.clone();
             crate::single::listen(l, app.front.clone(), move || c3.request_repaint());
         }
         app.rescan(&ctx);
-        if app.cfg.games.is_none() {
-            app.screen = Screen::Settings;
+        if app.cfg.games_dir().is_none() {
+            app.go(Screen::Settings);
         }
+        app.windows_startup();
         app
     }
 
-    fn rescan(&mut self, ctx: &egui::Context) {
+    pub(crate) fn rescan(&mut self, ctx: &egui::Context) {
+        self.checks.clear();
         self.games.clear();
         self.sel = 0;
         self.fade_from = None;
-        self.scan = self.cfg.games.clone().map(|d| {
+        self.scan = self.cfg.games_dir().cloned().map(|d| {
             let c = ctx.clone();
             library::scan(d, move || c.request_repaint())
         });
@@ -172,9 +328,10 @@ impl App {
             };
             let icon = tex(&e.icon, format!("icon {}", e.file));
             let background = tex(&e.background, format!("bg {}", e.file));
-            let owned = !e.id.is_empty() && Owned::load(&self.paths, &e.id).game;
+            let o = if e.id.is_empty() { Owned::default() } else { Owned::load(&self.paths, &e.id) };
+            let (owned, addons) = (o.game, o.game && o.all_addons);
             let chosen = self.want.clone().or_else(|| self.games.get(self.sel).map(|g| g.e.file.clone()));
-            self.games.push(Game { e: Entry { icon: None, background: None, ..e }, icon, background, owned });
+            self.games.push(Game { e: Entry { icon: None, background: None, ..e }, icon, background, owned, addons });
             self.sort(chosen.as_deref());
         }
         if !done {
@@ -184,7 +341,8 @@ impl App {
             self.want = None;
             if let Some(s) = &self.shot {
                 self.sel = s.select.min(self.games.len().saturating_sub(1));
-                self.screen = s.screen;
+                let screen = s.screen;
+                self.open_screen(screen, ctx);
             }
         }
     }
@@ -200,6 +358,11 @@ impl App {
         }
     }
 
+    /// The games folder is still being read.
+    pub(crate) fn scanning(&self) -> bool {
+        self.scan.is_some()
+    }
+
     fn select(&mut self, i: usize) {
         if i != self.sel && i < self.games.len() {
             self.fade_from = Some(self.sel);
@@ -208,29 +371,43 @@ impl App {
         }
     }
 
-    fn toast(&mut self, t: impl Into<String>) {
+    pub(crate) fn toast(&mut self, t: impl Into<String>) {
         self.toast = Some((t.into(), Instant::now()));
     }
 
-    fn save_cfg(&mut self) {
+    pub(crate) fn save_cfg(&mut self) {
         if let Err(e) = self.cfg.save(&self.paths) {
             self.toast(format!("Settings could not be saved: {e}"));
         }
     }
 
-    /// Play: asks once whether the player owns the game, then starts it.
-    fn play(&mut self) {
+    /// Play: asks once whether the player owns the game, then starts it (`safe`: this once in the
+    /// game's safe mode; Windows).
+    pub(crate) fn play(&mut self, safe: bool) {
+        if let Some(p) = &self.prepare {
+            let t = format!("Shaders are being prepared for {}. Stop that first (the game's options, Prepare shaders).", p.title);
+            self.toast(t);
+            return;
+        }
+        if self.install.is_some() {
+            self.toast("A game is being installed. Play once it is done.");
+            return;
+        }
+        if self.cache_moving() {
+            self.toast("Prepared shaders and logs are being moved. Play once it is done.");
+            return;
+        }
         let Some(g) = self.games.get(self.sel) else { return };
         if let Some(p) = &g.e.problem {
             self.toast(format!("{} cannot be started: {p}", g.e.title));
             return;
         }
         if !g.owned {
-            self.screen = Screen::Confirm;
-            self.row = 0;
+            self.safe_asked = safe;
+            self.go(Screen::Confirm);
             return;
         }
-        match crate::launch::start(&self.cfg, &self.paths, &g.e) {
+        match crate::launch::start(&self.cfg, &self.paths, &g.e, true, safe) {
             Ok(mut child) => {
                 let exit = Arc::new(Mutex::new(None));
                 let e2 = exit.clone();
@@ -249,6 +426,23 @@ impl App {
         }
     }
 
+    /// The controller's presses so far, dropped: made during a game, or while a folder was being
+    /// picked (the picker holds this window's thread).
+    pub(crate) fn drop_presses(&self) {
+        while self.pad.rx.try_recv().is_ok() {}
+    }
+
+    /// The system's folder picker.
+    pub(crate) fn pick_folder(&self, title: &str, at: Option<&PathBuf>) -> Option<PathBuf> {
+        let mut d = rfd::FileDialog::new().set_title(title);
+        if let Some(a) = at {
+            d = d.set_directory(a);
+        }
+        let picked = d.pick_folder();
+        self.drop_presses();
+        picked
+    }
+
     /// The game's end: back to the home screen, the game first in the row.
     fn poll_running(&mut self, ctx: &egui::Context) {
         let Some(code) = self.running.as_ref().and_then(|r| *r.exit.lock().unwrap()) else {
@@ -260,7 +454,8 @@ impl App {
         let r = self.running.take().unwrap();
         self.pad.pause(false);
         // (Presses made during the game are not answered here.)
-        while self.pad.rx.try_recv().is_ok() {}
+        self.drop_presses();
+        self.focused = false;
         self.screen = Screen::Home;
         let chosen = self.games.get(self.sel).map(|g| g.e.file.clone());
         self.sort(chosen.as_deref());
@@ -271,90 +466,8 @@ impl App {
         come_forward(ctx);
     }
 
-    fn settings_rows(&self) -> Vec<(&'static str, String)> {
-        let dir = |d: &Option<PathBuf>, none: &str| d.as_ref().map(|d| setup_core::short(d, 56)).unwrap_or_else(|| none.to_string());
-        let mut v = vec![
-            ("Games folder", dir(&self.cfg.games, "Not chosen")),
-            ("Saves folder", dir(&self.cfg.saves, "PriSm5's own folder (shared)")),
-        ];
-        if self.cfg.saves.is_some() {
-            v.push(("Use PriSm5's own saves folder", String::new()));
-        }
-        v.push(("PriSm5 program", setup_core::short(&self.cfg.program_for(&self.paths), 56)));
-        v.push(("Start games fullscreen", if self.cfg.fullscreen { "On".into() } else { "Off".into() }));
-        v.push(("Look for games again", String::new()));
-        v.push(("Quit PriSm5 OS", String::new()));
-        v
-    }
-
-    fn settings_choose(&mut self, ctx: &egui::Context) {
-        let rows = self.settings_rows();
-        let Some((name, _)) = rows.get(self.row) else { return };
-        match *name {
-            "Games folder" => {
-                if let Some(d) = pick_folder("Choose the folder with your games", self.cfg.games.as_ref()) {
-                    self.cfg.games = Some(d);
-                    self.save_cfg();
-                    self.rescan(ctx);
-                }
-            }
-            "Saves folder" => {
-                if let Some(d) = pick_folder("Choose a folder for your games' saves", self.cfg.saves.as_ref()) {
-                    self.cfg.saves = Some(d);
-                    self.save_cfg();
-                }
-            }
-            "Use PriSm5's own saves folder" => {
-                self.cfg.saves = None;
-                self.row = 1;
-                self.save_cfg();
-            }
-            "PriSm5 program" => {
-                let mut dlg = rfd::FileDialog::new().set_title("Choose the PriSm5 program");
-                if let Some(d) = self.cfg.program_for(&self.paths).parent() {
-                    dlg = dlg.set_directory(d);
-                }
-                if let Some(f) = dlg.pick_file() {
-                    self.cfg.program = Some(f);
-                    self.save_cfg();
-                }
-            }
-            "Start games fullscreen" => {
-                self.cfg.fullscreen = !self.cfg.fullscreen;
-                self.save_cfg();
-            }
-            "Look for games again" => {
-                self.rescan(ctx);
-                self.screen = Screen::Home;
-            }
-            "Quit PriSm5 OS" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            _ => {}
-        }
-    }
-
-    fn options_rows(&self) -> Vec<String> {
-        let g = self.games.get(self.sel);
-        let owned = g.is_some_and(|g| g.owned);
-        let mut v = vec!["Play".into(), format!("I own this game: {}", if owned { "Yes" } else { "No" })];
-        if g.is_some_and(|g| g.e.convertible() && g.e.problem.is_none()) {
-            v.push("Convert to .zar".into());
-        }
-        v.push("Back".into());
-        v
-    }
-
-    /// The rows of the conversion's list screens.
-    fn convert_rows(&self) -> Vec<String> {
-        match self.screen {
-            Screen::ConvertAsk => vec!["Convert".into(), "Cancel".into()],
-            Screen::Converted => vec!["Keep the original".into(), "Delete the original".into()],
-            Screen::DeleteConfirm => vec!["Cancel".into(), "Delete it".into()],
-            _ => Vec::new(),
-        }
-    }
-
     /// The note shown with the conversion's screens.
-    fn convert_note(&self) -> String {
+    pub(crate) fn convert_note(&self) -> String {
         let fname = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match (self.screen, self.conversion.as_ref(), self.games.get(self.sel)) {
             (Screen::ConvertAsk, _, Some(g)) => {
@@ -373,7 +486,11 @@ impl App {
     }
 
     /// Converts the chosen game into a `.zar` beside it, on a thread of its own.
-    fn start_convert(&mut self, ctx: &egui::Context) {
+    pub(crate) fn start_convert(&mut self, ctx: &egui::Context) {
+        if self.prepared_now() {
+            self.toast("This game's shaders are being prepared from this copy. Stop that first (the game's options, Prepare shaders).");
+            return;
+        }
         let Some(g) = self.games.get(self.sel) else { return };
         let entry = g.e.path.clone();
         let out = dsconfig::convert::zar_beside(&entry);
@@ -435,8 +552,12 @@ impl App {
 
     /// Deletes the converted original (the package, or the application folder, and the folder
     /// the games folder listed when nothing else is left in it).
-    fn delete_original(&mut self, ctx: &egui::Context) {
+    pub(crate) fn delete_original(&mut self, ctx: &egui::Context) {
         let Some(c) = self.conversion.take() else { return };
+        if self.prepare.as_ref().is_some_and(|p| p.game == c.entry) {
+            self.toast(format!("The original of {} was kept: its shaders are being prepared from it.", c.title));
+            return;
+        }
         let Some(src) = c.source.clone() else { return };
         let r = if src.is_dir() { std::fs::remove_dir_all(&src) } else { std::fs::remove_file(&src) };
         match r {
@@ -452,7 +573,12 @@ impl App {
         self.rescan(ctx);
     }
 
-    fn set_owned(&mut self, on: bool) {
+    /// Whether the chosen game's shaders are being prepared now, from the copy chosen.
+    fn prepared_now(&self) -> bool {
+        self.prepare.as_ref().is_some_and(|p| self.games.get(self.sel).is_some_and(|g| g.e.path == p.game))
+    }
+
+    pub(crate) fn set_owned(&mut self, on: bool) {
         let Some(g) = self.games.get_mut(self.sel) else { return };
         if g.e.id.is_empty() {
             return;
@@ -461,8 +587,39 @@ impl App {
         o.game = on;
         o.all_addons &= on;
         g.owned = on;
+        g.addons = o.all_addons;
         if let Err(e) = o.save(&self.paths, &g.e.id) {
             self.toast(format!("Could not keep that: {e}"));
+        }
+    }
+
+    pub(crate) fn set_addons(&mut self, on: bool) {
+        let Some(g) = self.games.get_mut(self.sel) else { return };
+        if g.e.id.is_empty() || !g.owned {
+            return;
+        }
+        let mut o = Owned::load(&self.paths, &g.e.id);
+        o.all_addons = on;
+        g.addons = on;
+        if let Err(e) = o.save(&self.paths, &g.e.id) {
+            self.toast(format!("Could not keep that: {e}"));
+        }
+    }
+
+    /// `--screen`: a page shown as its row would open it.
+    fn open_screen(&mut self, s: Screen, ctx: &egui::Context) {
+        let id = match s {
+            Screen::Display => "display",
+            Screen::Saves => "saves",
+            Screen::Install => "install",
+            Screen::CacheFolder => "cache",
+            Screen::PrismUninstall => "uninstall-prism5",
+            _ => "",
+        };
+        if id.is_empty() {
+            self.go(s);
+        } else {
+            self.activate(&crate::menu::Row::action(id, ""), ctx);
         }
     }
 
@@ -474,15 +631,9 @@ impl App {
             Screen::Home => match a {
                 Action::Left if self.sel > 0 => self.select(self.sel - 1),
                 Action::Right if self.sel + 1 < n => self.select(self.sel + 1),
-                Action::Accept => self.play(),
-                Action::Options if n > 0 => {
-                    self.screen = Screen::Options;
-                    self.row = 0;
-                }
-                Action::Menu | Action::Up => {
-                    self.screen = Screen::Settings;
-                    self.row = 0;
-                }
+                Action::Accept => self.play(false),
+                Action::Options if n > 0 => self.go(Screen::Options),
+                Action::Menu | Action::Up => self.go(Screen::Settings),
                 _ => {}
             },
             Screen::Converting => {
@@ -492,79 +643,54 @@ impl App {
                     }
                 }
             }
-            Screen::ConvertAsk | Screen::Converted | Screen::DeleteConfirm => {
-                let rows = self.convert_rows().len();
-                match a {
-                    Action::Up => self.row = (self.row + rows - 1) % rows,
-                    Action::Down => self.row = (self.row + 1) % rows,
-                    // (Back keeps what is there: no conversion, the original kept.)
-                    Action::Back | Action::Options | Action::Menu => {
-                        if self.screen != Screen::ConvertAsk {
-                            self.conversion = None;
-                        }
-                        self.screen = Screen::Home;
+            Screen::Installing => {
+                if matches!(a, Action::Back | Action::Options | Action::Menu) {
+                    if let Some(j) = &self.install {
+                        j.cancel.store(true, Ordering::Relaxed);
                     }
-                    Action::Accept => match (self.screen, self.row) {
-                        (Screen::ConvertAsk, 0) => self.start_convert(ctx),
-                        (Screen::Converted, 1) => {
-                            self.screen = Screen::DeleteConfirm;
-                            self.row = 0;
-                        }
-                        (Screen::DeleteConfirm, 1) => {
-                            self.screen = Screen::Home;
-                            self.delete_original(ctx);
-                        }
-                        _ => {
-                            self.conversion = None;
-                            self.screen = Screen::Home;
-                        }
-                    },
-                    _ => {}
                 }
             }
-            Screen::Options | Screen::Confirm | Screen::Settings => {
-                let rows = match self.screen {
-                    Screen::Options => self.options_rows().len(),
-                    Screen::Confirm => 2,
-                    _ => self.settings_rows().len(),
-                };
+            Screen::CacheMoving => {
+                if matches!(a, Action::Back | Action::Options | Action::Menu) {
+                    self.cache_stop();
+                }
+            }
+            _ => {
+                let page = self.page(ctx);
+                self.settle_row(&page);
+                let rows = &page.rows;
                 match a {
-                    Action::Up => self.row = (self.row + rows - 1) % rows,
-                    Action::Down => self.row = (self.row + 1) % rows,
-                    Action::Back | Action::Options | Action::Menu => {
-                        if self.screen != Screen::Settings || self.cfg.games.is_some() {
-                            self.screen = Screen::Home;
+                    Action::Up => self.row = crate::menu::step(rows, self.row, -1),
+                    Action::Down => self.row = crate::menu::step(rows, self.row, 1),
+                    Action::Left | Action::Right => {
+                        if let Some(r) = rows.get(self.row).filter(|r| r.selectable()) {
+                            if let crate::menu::Kind::Choice(opts, at) = &r.kind {
+                                let m = opts.len().max(1);
+                                let to = if a == Action::Left { (at + m - 1) % m } else { (at + 1) % m };
+                                let r = r.clone();
+                                self.choose(&r, to, ctx);
+                            }
                         }
                     }
-                    Action::Accept => match self.screen {
-                        Screen::Options => match self.options_rows().get(self.row).map(String::as_str) {
-                            Some("Play") => {
-                                self.screen = Screen::Home;
-                                self.play();
-                            }
-                            Some(r) if r.starts_with("I own this game") => {
-                                let on = !self.games.get(self.sel).is_some_and(|g| g.owned);
-                                self.set_owned(on);
-                            }
-                            Some("Convert to .zar") => {
-                                self.screen = Screen::ConvertAsk;
-                                self.row = 0;
-                            }
-                            _ => self.screen = Screen::Home,
-                        },
-                        Screen::Confirm => {
-                            self.screen = Screen::Home;
-                            if self.row == 0 {
-                                self.set_owned(true);
-                                self.play();
-                            }
+                    Action::Back | Action::Options | Action::Menu => self.back(),
+                    Action::Accept => {
+                        if let Some(r) = rows.get(self.row).filter(|r| r.selectable()).cloned() {
+                            self.activate(&r, ctx);
                         }
-                        _ => self.settings_choose(ctx),
-                    },
-                    _ => {}
+                    }
                 }
             }
         }
+    }
+
+    /// The chosen row made one that can be chosen (a page just opened: its first such row, or the
+    /// one that opened the page Back came from).
+    fn settle_row(&mut self, page: &crate::menu::Page) {
+        if self.row == usize::MAX {
+            let want = self.return_row.take().map(Screen::opened_by).unwrap_or("");
+            self.row = page.rows.iter().position(|r| !want.is_empty() && r.id == want && r.selectable()).unwrap_or(0);
+        }
+        self.row = crate::menu::settle(&page.rows, self.row);
     }
 
     fn keyboard(&self, ctx: &egui::Context) -> Vec<Action> {
@@ -580,7 +706,7 @@ impl App {
 
     fn take_shot(&mut self, ctx: &egui::Context) {
         // (After the games are read, the row's moves end before the picture: half a second.)
-        let settled = self.cfg.games.is_none() || self.scanned.is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
+        let settled = self.cfg.games_dir().is_none() || self.scanned.is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
         let ready = self.scan.is_none() && settled && self.shot.as_ref().is_some_and(|s| self.started.elapsed() >= s.after);
         if !ready {
             ctx.request_repaint();
@@ -599,24 +725,31 @@ impl App {
     }
 }
 
-fn pick_folder(title: &str, at: Option<&PathBuf>) -> Option<PathBuf> {
-    let mut d = rfd::FileDialog::new().set_title(title);
-    if let Some(a) = at {
-        d = d.set_directory(a);
-    }
-    d.pick_folder()
-}
-
 impl eframe::App for App {
     /// A conversion under way is stopped and waited for, so its partial `.zar` is removed rather
-    /// than left in the games folder.
+    /// than left in the games folder; an install is cancelled (and removed); a preparation is asked
+    /// to stop (it goes on from there next time).
     fn on_exit(&mut self) {
+        if let Some(j) = &self.install {
+            j.cancel.store(true, Ordering::Relaxed);
+            for _ in 0..600 {
+                if self.install.as_ref().and_then(|j| j.take()).is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        if let Some(pr) = self.prepare.as_mut() {
+            pr.job.stop(&self.paths);
+        }
         if let Some(c) = self.conversion.as_mut() {
             c.stop.store(true, Ordering::Relaxed);
             if let Some(t) = c.thread.take() {
                 let _ = t.join();
             }
         }
+        self.steam_exit();
+        self.windows_exit();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -624,6 +757,11 @@ impl eframe::App for App {
         self.poll_scan(&ctx);
         self.poll_running(&ctx);
         self.poll_conversion(&ctx);
+        self.poll_install(&ctx);
+        self.poll_prepare(&ctx);
+        self.poll_steam(&ctx);
+        self.poll_windows(&ctx);
+        self.prepare_after_update(&ctx);
         // (A later start: this window to the front, unless a game is being played over it.)
         if self.front.swap(false, std::sync::atomic::Ordering::SeqCst) && self.screen != Screen::Playing {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -631,6 +769,13 @@ impl eframe::App for App {
             come_forward(&ctx);
         }
         let mut actions: Vec<Action> = self.pad.rx.try_iter().collect();
+        // (The controllers are read whichever window is in front: presses meant for another
+        // program are dropped.)
+        let focused = ctx.input(|i| i.focused);
+        self.focused |= focused;
+        if self.focused && !focused {
+            actions.clear();
+        }
         actions.extend(self.keyboard(&ctx));
         for a in actions {
             self.act(a, &ctx);
@@ -660,16 +805,16 @@ impl App {
             let title = self.running.as_ref().map(|x| x.title.clone()).unwrap_or_default();
             p.rect_filled(r, 0.0, Color32::from_black_alpha(170));
             p.text(r.center() - vec2(0.0, 30.0 * s), Align2::CENTER_CENTER, format!("Playing {title}"), FontId::proportional(52.0 * s), WHITE);
-            p.text(r.center() + vec2(0.0, 40.0 * s), Align2::CENTER_CENTER, "PriSm5 OS comes back when the game ends.", FontId::proportional(26.0 * s), DIM);
+            p.text(r.center() + vec2(0.0, 40.0 * s), Align2::CENTER_CENTER, "PriSm5 comes back when the game ends.", FontId::proportional(26.0 * s), DIM);
             return;
         }
         if self.games.is_empty() {
             let msg = if self.scan.is_some() {
                 "Looking for games…".to_string()
-            } else if self.cfg.games.is_none() {
+            } else if self.cfg.games_dir().is_none() {
                 "Choose the folder with your games in Settings.".to_string()
             } else {
-                format!("No games were found in {}. PriSm5 OS lists .zar archives, .pkg packages and game folders there.", self.cfg.games.as_ref().unwrap().display())
+                format!("No games were found in {}. PriSm5 lists .zar archives, .pkg packages and game folders there.", self.cfg.games_dir().unwrap().display())
             };
             p.text(r.center(), Align2::CENTER_CENTER, msg, FontId::proportional(30.0 * s), DIM);
         } else {
@@ -678,43 +823,17 @@ impl App {
         }
         self.draw_hints(&p, r, s);
         match self.screen {
-            Screen::Options => {
-                let rows: Vec<(String, String)> = self.options_rows().into_iter().map(|t| (t, String::new())).collect();
-                let title = self.games.get(self.sel).map(|g| g.e.title.clone()).unwrap_or_default();
-                if let Some(i) = self.draw_list(ui, &p, r, s, &title, None, &rows) {
-                    self.row = i;
-                    self.act(Action::Accept, &ctx);
-                }
-            }
-            Screen::Confirm => {
-                let title = self.games.get(self.sel).map(|g| g.e.title.clone()).unwrap_or_default();
-                let note = "PriSm5 runs only games you own. Confirm that you own this game and that this copy was made from it. You are asked once per game.";
-                let rows = vec![("Yes, I own it. Play".to_string(), String::new()), ("Cancel".to_string(), String::new())];
-                if let Some(i) = self.draw_list(ui, &p, r, s, &title, Some(note), &rows) {
-                    self.row = i;
-                    self.act(Action::Accept, &ctx);
-                }
-            }
-            Screen::ConvertAsk | Screen::Converted | Screen::DeleteConfirm => {
-                let rows: Vec<(String, String)> = self.convert_rows().into_iter().map(|t| (t, String::new())).collect();
-                let title = match self.screen {
-                    Screen::ConvertAsk => format!("Convert {} to .zar", self.games.get(self.sel).map(|g| g.e.title.clone()).unwrap_or_default()),
-                    Screen::Converted => format!("{} is converted", self.conversion.as_ref().map(|c| c.title.clone()).unwrap_or_default()),
-                    _ => "Delete the original?".to_string(),
-                };
-                let note = self.convert_note();
-                if let Some(i) = self.draw_list(ui, &p, r, s, &title, Some(&note), &rows) {
-                    self.row = i;
-                    self.act(Action::Accept, &ctx);
-                }
-            }
             Screen::Converting => self.draw_converting(ui, &p, r, s),
-            Screen::Settings => {
-                let rows: Vec<(String, String)> = self.settings_rows().into_iter().map(|(a, b)| (a.to_string(), b)).collect();
-                let note = format!("PriSm5 OS {}. Not affiliated with Sony Interactive Entertainment.", crate::VERSION);
-                if let Some(i) = self.draw_list(ui, &p, r, s, "Settings", Some(&note), &rows) {
-                    self.row = i;
-                    self.act(Action::Accept, &ctx);
+            Screen::Installing => self.draw_installing(ui, &p, r, s),
+            Screen::CacheMoving => self.draw_cache_moving(ui, &p, r, s),
+            x if x.is_list() => {
+                let page = self.page(&ctx);
+                self.settle_row(&page);
+                if let Some(i) = self.draw_list(ui, &p, r, s, &page) {
+                    if let Some(row) = page.rows.get(i).filter(|r| r.selectable()).cloned() {
+                        self.row = i;
+                        self.activate(&row, &ctx);
+                    }
                 }
             }
             _ => {}
@@ -850,7 +969,7 @@ impl App {
             p.text(pos2(left, top + big + 18.0 * s), Align2::LEFT_TOP, format!("{} / {n}", self.sel + 1), FontId::proportional(20.0 * s), DIM);
         }
         if let Some(i) = clicked {
-            if i == self.sel { self.play() } else { self.select(i) }
+            if i == self.sel { self.play(false) } else { self.select(i) }
         }
     }
 
@@ -887,11 +1006,10 @@ impl App {
         }
         if self.screen == Screen::Home {
             if ui.interact(play, egui::Id::unique("play"), Sense::click()).clicked() {
-                self.play();
+                self.play(false);
             }
             if ui.interact(more, egui::Id::unique("more"), Sense::click()).clicked() {
-                self.screen = Screen::Options;
-                self.row = 0;
+                self.go(Screen::Options);
             }
         }
     }
@@ -901,33 +1019,32 @@ impl App {
         let Some(c) = &self.conversion else { return };
         let (phase, done, total) = *c.progress.lock().unwrap();
         let stopping = c.stop.load(Ordering::Relaxed);
-        p.rect_filled(r, 0.0, Color32::from_black_alpha(150));
-        let (w, h) = (1000.0 * s, 330.0 * s);
-        let card = Rect::from_center_size(r.center(), vec2(w, h));
-        p.rect_filled(card, 18.0 * s, Color32::from_rgb(22, 26, 34));
-        p.text(card.min + vec2(40.0, 52.0) * s, Align2::LEFT_CENTER, format!("Converting {}", c.title), FontId::proportional(34.0 * s), WHITE);
         let name = c.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let what = if stopping { "Stopping…".to_string() } else { format!("{} ({name})…", phase.text()) };
-        p.text(card.min + vec2(40.0, 112.0) * s, Align2::LEFT_CENTER, what, FontId::proportional(24.0 * s), DIM);
-        let frac = if total > 0 { (done as f32 / total as f32).min(1.0) } else { 0.0 };
-        let bar = Rect::from_min_size(card.min + vec2(40.0, 150.0) * s, vec2(w - 80.0 * s, 22.0 * s));
-        p.rect_filled(bar, 11.0 * s, Color32::from_white_alpha(30));
-        p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height())), 11.0 * s, ACCENT);
-        let amount = if total > 0 { format!("{} of {}   ·   {:.0}%", library::size_text(done), library::size_text(total), frac * 100.0) } else { String::new() };
-        p.text(pos2(bar.left(), bar.bottom() + 34.0 * s), Align2::LEFT_CENTER, amount, FontId::proportional(22.0 * s), WHITE);
-        let stop = Rect::from_min_size(pos2(card.left() + 40.0 * s, card.bottom() - 84.0 * s), vec2(220.0, 56.0) * s);
-        p.rect_filled(stop, 28.0 * s, if stopping { Color32::from_white_alpha(30) } else { Color32::from_white_alpha(60) });
-        p.text(stop.center(), Align2::CENTER_CENTER, "Stop", FontId::proportional(24.0 * s), WHITE);
-        if !stopping && ui.interact(stop, egui::Id::unique("stop-convert"), Sense::click()).clicked() {
+        let title = format!("Converting {}", c.title);
+        if progress_card(ui, p, r, s, &title, &what, done, total, "Stop", stopping) {
             c.stop.store(true, Ordering::Relaxed);
         }
-        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    }
+
+    /// An install's progress: its step, a bar, the bytes done, Cancel.
+    fn draw_installing(&mut self, ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32) {
+        let Some(j) = &self.install else { return };
+        let (step, done, total) = *j.progress.lock().unwrap();
+        let cancelling = j.cancel.load(Ordering::Relaxed);
+        let what = if cancelling { "Cancelling…".to_string() } else { format!("{}…", step.text()) };
+        let title = format!("Installing {}", j.title);
+        if progress_card(ui, p, r, s, &title, &what, done, if total > 1 { total } else { 0 }, "Cancel", cancelling) {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     fn draw_hints(&self, p: &egui::Painter, r: Rect, s: f32) {
         let hints: &[(Glyph, &str)] = match self.screen {
             Screen::Home => &[(Glyph::Cross, "Play"), (Glyph::Triangle, "Options"), (Glyph::Menu, "Settings")],
             Screen::Converting => &[(Glyph::Circle, "Stop")],
+            Screen::Installing => &[(Glyph::Circle, "Cancel")],
+            Screen::CacheMoving => &[(Glyph::Circle, "Stop")],
             _ => &[(Glyph::Cross, "Choose"), (Glyph::Circle, "Back")],
         };
         let mut x = r.right() - 90.0 * s;
@@ -939,39 +1056,171 @@ impl App {
         }
     }
 
-    /// A list over the home screen (options, the ownership question, Settings); the row clicked.
-    fn draw_list(&mut self, ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32, title: &str, note: Option<&str>, rows: &[(String, String)]) -> Option<usize> {
+    /// A list over the home screen (a game's options, Settings and their pages, a question); the
+    /// row clicked. A list taller than the screen shows the rows around the chosen one, with an
+    /// arrow where more are.
+    fn draw_list(&mut self, ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32, page: &crate::menu::Page) -> Option<usize> {
+        use crate::menu::Kind;
         p.rect_filled(r, 0.0, Color32::from_black_alpha(150));
-        let w = 1000.0 * s;
-        let row_h = 64.0 * s;
-        let note_g = note.map(|n| p.layout(n.to_string(), FontId::proportional(21.0 * s), DIM, w - 80.0 * s));
+        let w = 1100.0 * s;
+        let inner = w - 80.0 * s;
+        let note_g = page.note.as_ref().map(|n| p.layout(n.to_string(), FontId::proportional(21.0 * s), DIM, inner));
         let note_h = note_g.as_ref().map_or(0.0, |g| g.size().y + 24.0 * s);
-        let h = 110.0 * s + note_h + rows.len() as f32 * row_h + 30.0 * s;
+        // Each row's height: one line for a choosable row, the text's own for one that only says
+        // something.
+        let heights: Vec<f32> = page
+            .rows
+            .iter()
+            .map(|row| match row.kind {
+                Kind::Info => {
+                    let width = if row.value.is_empty() { inner } else { inner * 0.55 };
+                    p.layout(row.label.clone(), FontId::proportional(22.0 * s), DIM, width).size().y.max(24.0 * s) + 16.0 * s
+                }
+                Kind::Heading => 54.0 * s,
+                Kind::Progress(_) => 96.0 * s,
+                _ => 64.0 * s,
+            })
+            .collect();
+        let max_h = (r.height() - 160.0 * s).max(300.0 * s);
+        let head = 110.0 * s + note_h;
+        let room = (max_h - head - 30.0 * s).max(64.0 * s);
+        // The rows in view: from `list_top`, moved so the chosen one shows.
+        let n = page.rows.len();
+        let sel = self.row.min(n.saturating_sub(1));
+        let fits = |top: usize| {
+            let mut hsum = 0.0;
+            let mut k = 0;
+            for h in &heights[top..] {
+                if hsum + h > room && k > 0 {
+                    break;
+                }
+                hsum += h;
+                k += 1;
+            }
+            k
+        };
+        let mut top = self.list_top.min(n.saturating_sub(1));
+        if sel < top {
+            top = sel;
+        }
+        while top < sel && top + fits(top) <= sel {
+            top += 1;
+        }
+        // (Back up while rows above still fit: a short page shows whole.)
+        while top > 0 && fits(top - 1) >= n - (top - 1) {
+            top -= 1;
+        }
+        self.list_top = top;
+        let shown = fits(top);
+        let rows_h: f32 = heights[top..top + shown].iter().sum();
+        let h = head + rows_h + 30.0 * s;
         let card = Rect::from_center_size(r.center(), vec2(w, h));
         p.rect_filled(card, 18.0 * s, Color32::from_rgb(22, 26, 34));
-        p.text(card.min + vec2(40.0, 52.0) * s, Align2::LEFT_CENTER, title, FontId::proportional(34.0 * s), WHITE);
+        p.text(card.min + vec2(40.0, 52.0) * s, Align2::LEFT_CENTER, &page.title, FontId::proportional(34.0 * s), WHITE);
         let mut y = card.top() + 96.0 * s;
         if let Some(g) = note_g {
             p.galley(pos2(card.left() + 40.0 * s, y), g, DIM);
             y += note_h;
         }
+        let arrow = |y: f32, up: bool| {
+            let c = pos2(card.right() - 40.0 * s, y);
+            let (dx, dy) = (12.0 * s, if up { -8.0 * s } else { 8.0 * s });
+            p.add(egui::Shape::line(vec![c + vec2(-dx, -dy), c + vec2(0.0, dy), c + vec2(dx, -dy)], Stroke::new(3.0 * s, DIM)));
+        };
+        if top > 0 {
+            arrow(y - 10.0 * s, true);
+        }
         let mut clicked = None;
-        for (i, (a, b)) in rows.iter().enumerate() {
-            let row = Rect::from_min_size(pos2(card.left() + 20.0 * s, y), vec2(w - 40.0 * s, row_h - 6.0 * s));
-            if i == self.row {
-                p.rect_filled(row, 10.0 * s, ACCENT);
+        for i in top..top + shown {
+            let row = &page.rows[i];
+            let rh = heights[i];
+            let rect = Rect::from_min_size(pos2(card.left() + 20.0 * s, y), vec2(w - 40.0 * s, rh - 6.0 * s));
+            let chosen = i == sel && row.selectable();
+            let fg = if !row.enabled { Color32::from_gray(110) } else { WHITE };
+            match &row.kind {
+                Kind::Heading => {
+                    p.text(pos2(rect.left() + 20.0 * s, rect.bottom() - 14.0 * s), Align2::LEFT_BOTTOM, &row.label, FontId::proportional(20.0 * s), ACCENT.gamma_multiply(1.6));
+                }
+                Kind::Info => {
+                    let width = if row.value.is_empty() { inner } else { inner * 0.55 };
+                    let g = p.layout(row.label.clone(), FontId::proportional(22.0 * s), DIM, width);
+                    p.galley(pos2(rect.left() + 20.0 * s, rect.top() + 6.0 * s), g, DIM);
+                    if !row.value.is_empty() {
+                        p.text(pos2(rect.right() - 20.0 * s, rect.top() + 6.0 * s), Align2::RIGHT_TOP, &row.value, FontId::proportional(21.0 * s), WHITE);
+                    }
+                }
+                Kind::Progress(frac) => {
+                    p.text(pos2(rect.left() + 20.0 * s, rect.top() + 18.0 * s), Align2::LEFT_CENTER, &row.label, FontId::proportional(22.0 * s), WHITE);
+                    let bar = Rect::from_min_size(pos2(rect.left() + 20.0 * s, rect.top() + 36.0 * s), vec2(rect.width() - 40.0 * s, 16.0 * s));
+                    p.rect_filled(bar, 8.0 * s, Color32::from_white_alpha(30));
+                    p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height())), 8.0 * s, ACCENT);
+                    p.text(pos2(bar.left(), bar.bottom() + 18.0 * s), Align2::LEFT_CENTER, &row.value, FontId::proportional(20.0 * s), DIM);
+                }
+                kind => {
+                    if chosen {
+                        p.rect_filled(rect, 10.0 * s, ACCENT);
+                    }
+                    p.text(pos2(rect.left() + 20.0 * s, rect.center().y), Align2::LEFT_CENTER, &row.label, FontId::proportional(25.0 * s), fg);
+                    let right = rect.right() - 20.0 * s;
+                    let vc = if chosen { WHITE } else if row.enabled { DIM } else { Color32::from_gray(90) };
+                    match kind {
+                        Kind::Choice(opts, at) => {
+                            let t = opts.get(*at).cloned().unwrap_or_default();
+                            let tr = p.text(pos2(right - 26.0 * s, rect.center().y), Align2::RIGHT_CENTER, t, FontId::proportional(21.0 * s), vc);
+                            if row.enabled {
+                                let k = 7.0 * s;
+                                let (l, rr, cy) = (tr.left() - 18.0 * s, right - 8.0 * s, rect.center().y);
+                                p.add(egui::Shape::line(vec![pos2(l + k, cy - k), pos2(l, cy), pos2(l + k, cy + k)], Stroke::new(2.5 * s, vc)));
+                                p.add(egui::Shape::line(vec![pos2(rr - k, cy - k), pos2(rr, cy), pos2(rr - k, cy + k)], Stroke::new(2.5 * s, vc)));
+                            }
+                        }
+                        Kind::Toggle(on) => {
+                            let sw = Rect::from_center_size(pos2(right - 30.0 * s, rect.center().y), vec2(56.0, 30.0) * s);
+                            p.rect_filled(sw, 15.0 * s, if *on { if chosen { Color32::WHITE.gamma_multiply(0.9) } else { ACCENT } } else { Color32::from_white_alpha(40) });
+                            let knob = if *on { sw.right() - 15.0 * s } else { sw.left() + 15.0 * s };
+                            p.circle_filled(pos2(knob, sw.center().y), 11.0 * s, if *on && chosen { ACCENT } else { WHITE });
+                        }
+                        _ => {
+                            if !row.value.is_empty() {
+                                p.text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, &row.value, FontId::proportional(21.0 * s), vc);
+                            }
+                        }
+                    }
+                    if row.selectable() && ui.interact(rect, egui::Id::unique(("row", i)), Sense::click()).clicked() {
+                        clicked = Some(i);
+                    }
+                }
             }
-            p.text(pos2(row.left() + 20.0 * s, row.center().y), Align2::LEFT_CENTER, a, FontId::proportional(25.0 * s), WHITE);
-            if !b.is_empty() {
-                p.text(pos2(row.right() - 20.0 * s, row.center().y), Align2::RIGHT_CENTER, b, FontId::proportional(21.0 * s), if i == self.row { WHITE } else { DIM });
-            }
-            if ui.interact(row, egui::Id::unique(("row", i)), Sense::click()).clicked() {
-                clicked = Some(i);
-            }
-            y += row_h;
+            y += rh;
+        }
+        if top + shown < n {
+            arrow(y + 6.0 * s, false);
         }
         clicked
     }
+}
+
+/// A job's progress over the screen: its title, what it is doing, a bar with the bytes done, and
+/// its Stop or Cancel button; true when that button was clicked.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn progress_card(ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32, title: &str, what: &str, done: u64, total: u64, button: &str, stopping: bool) -> bool {
+    p.rect_filled(r, 0.0, Color32::from_black_alpha(150));
+    let (w, h) = (1000.0 * s, 330.0 * s);
+    let card = Rect::from_center_size(r.center(), vec2(w, h));
+    p.rect_filled(card, 18.0 * s, Color32::from_rgb(22, 26, 34));
+    p.text(card.min + vec2(40.0, 52.0) * s, Align2::LEFT_CENTER, title, FontId::proportional(34.0 * s), WHITE);
+    p.text(card.min + vec2(40.0, 112.0) * s, Align2::LEFT_CENTER, what, FontId::proportional(24.0 * s), DIM);
+    let frac = if total > 0 { (done as f32 / total as f32).min(1.0) } else { 0.0 };
+    let bar = Rect::from_min_size(card.min + vec2(40.0, 150.0) * s, vec2(w - 80.0 * s, 22.0 * s));
+    p.rect_filled(bar, 11.0 * s, Color32::from_white_alpha(30));
+    p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height())), 11.0 * s, ACCENT);
+    let amount = if total > 0 { format!("{} of {}   ·   {:.0}%", library::size_text(done), library::size_text(total), frac * 100.0) } else { String::new() };
+    p.text(pos2(bar.left(), bar.bottom() + 34.0 * s), Align2::LEFT_CENTER, amount, FontId::proportional(22.0 * s), WHITE);
+    let stop = Rect::from_min_size(pos2(card.left() + 40.0 * s, card.bottom() - 84.0 * s), vec2(220.0, 56.0) * s);
+    p.rect_filled(stop, 28.0 * s, if stopping { Color32::from_white_alpha(30) } else { Color32::from_white_alpha(60) });
+    p.text(stop.center(), Align2::CENTER_CENTER, button, FontId::proportional(24.0 * s), WHITE);
+    ui.ctx().request_repaint_after(Duration::from_millis(250));
+    !stopping && ui.interact(stop, egui::Id::unique(("stop", title)), Sense::click()).clicked()
 }
 
 #[derive(Clone, Copy)]
@@ -1047,6 +1296,13 @@ fn clock() -> String {
             return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
         }
     }
+    #[cfg(windows)]
+    unsafe {
+        let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        return format!("{:02}:{:02}", t.wHour, t.wMinute);
+    }
+    #[allow(unreachable_code)]
     String::new()
 }
 
@@ -1069,6 +1325,30 @@ fn come_forward(ctx: &egui::Context) {
                     let _: () = msg_send![app, activateIgnoringOtherApps: true];
                 }
             }
+        }
+    }
+    // Windows lets a program take the foreground only while it holds the last input: a press of
+    // Alt (sent and let go at once, as other launchers do) gives it that, then the window comes
+    // forward. (The game that just ended held the foreground.)
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow, SW_RESTORE};
+        let title: Vec<u16> = crate::TITLE.encode_utf16().chain(std::iter::once(0)).collect();
+        // (This process's own window of that title: a file window on a folder named PriSm5 has it too.)
+        let mut h = std::ptr::null_mut();
+        loop {
+            h = FindWindowExW(std::ptr::null_mut(), h, std::ptr::null(), title.as_ptr());
+            let mut pid = 0;
+            if h.is_null() || (GetWindowThreadProcessId(h, &mut pid) != 0 && pid == std::process::id()) {
+                break;
+            }
+        }
+        if !h.is_null() {
+            keybd_event(VK_MENU as u8, 0, 0, 0);
+            keybd_event(VK_MENU as u8, 0, KEYEVENTF_KEYUP, 0);
+            ShowWindow(h, SW_RESTORE);
+            SetForegroundWindow(h);
         }
     }
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

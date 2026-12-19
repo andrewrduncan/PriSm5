@@ -496,6 +496,12 @@ pub fn leaf_events(a: u64) -> u64 {
     s.leaf_events[leaf_of(a)].load(Ordering::Acquire)
 }
 
+/// The same over all guest memory, counted after the leaf's own.
+#[inline]
+pub fn all_leaf_events() -> u64 {
+    shared().map_or(0, |s| s.all_events.load(Ordering::Acquire))
+}
+
 /// Disarm runs whose pages could not be made read-write (they keep their
 /// bits: the host still answers their faults).
 static DISARM_FAILED: AtomicU64 = AtomicU64::new(0);

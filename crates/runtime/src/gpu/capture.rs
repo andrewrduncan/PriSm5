@@ -218,8 +218,6 @@ pub fn save_program(a: u64) -> Option<std::path::PathBuf> {
     std::fs::write(&path, bytes).ok().map(|_| path)
 }
 
-/// Saves `n` guest bytes at `a` as `buffers/<address>.bin` in the run folder,
-/// once per address (`DS_CAPTURE_BUFFERS`).
 /// `DS_CAPTURE_INDICES=1`: a captured indexed draw's indices (`buffers/<addr>.bin`).
 pub fn save_indices(a: u64, n: u64) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -228,9 +226,19 @@ pub fn save_indices(a: u64, n: u64) {
     }
 }
 
+/// Whether `n` bytes at `a` are more than was saved of that address before; notes them if so.
+fn more_than_saved(saved: &mut std::collections::HashMap<u64, u64>, a: u64, n: u64) -> bool {
+    let had = saved.entry(a).or_insert(0);
+    let more = n > *had;
+    *had = n.max(*had);
+    more
+}
+
+/// Saves `n` guest bytes at `a` as `buffers/<address>.bin` in the run folder, once per address, and
+/// again for more bytes of it (`DS_CAPTURE_BUFFERS`).
 fn save_buffer(a: u64, n: u64) -> Option<std::path::PathBuf> {
-    static SAVED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
-    if !SAVED.lock().get_or_insert_with(Default::default).insert(a) || !crate::gpu::cp::guest_readable(a, n) {
+    static SAVED: Mutex<Option<std::collections::HashMap<u64, u64>>> = Mutex::new(None);
+    if !crate::gpu::cp::guest_readable(a, n) || !more_than_saved(SAVED.lock().get_or_insert_with(Default::default), a, n) {
         return None;
     }
     let dir = crate::run_dir()?.join("buffers");
@@ -991,7 +999,9 @@ pub fn draw(cp: &Cp, what: &str) {
         f(0x28B88),
         f(0x28B8C)
     );
-    for (name, r) in [("es", super::shaders::prepare_ngg(cp)), ("ps", super::shaders::prepare_ps(cp))] {
+    // (A mesh stage only where the draw takes one: point lists.)
+    let es = if cp.reg(Space::Uc, 0x242) & 0x3F == 1 { super::shaders::prepare_ngg(cp) } else { super::shaders::without_mesh(|| super::shaders::prepare_ngg(cp)) };
+    for (name, r) in [("es", es), ("ps", super::shaders::prepare_ps(cp))] {
         match r {
             Ok(p) => {
                 for l in super::shaders::describe_resources(&p) {
@@ -1002,7 +1012,7 @@ pub fn draw(cp: &Cp, what: &str) {
                         if let super::shaders::Resolved::Image(t) = r {
                             let d = super::images::with(|im| {
                                 let d = im.describe(t);
-                                match im.gpu_zero_stats(t) {
+                                match zero_stats().then(|| im.gpu_zero_stats(t)).flatten() {
                                     Some(z) => format!("{d}; {z}"),
                                     None => d,
                                 }
@@ -1035,13 +1045,23 @@ pub fn draw(cp: &Cp, what: &str) {
                     let words: Vec<String> = (0..n / 4).map(|k| f32::from_bits(unsafe { std::ptr::read_volatile((v.base + 4 * k) as *const u32) })).map(|x| format!("{x}")).collect();
                     let _ = writeln!(s, "      {name} {i} constants @{:#x}: {}", v.base, words.join(" "));
                 }
-                // `DS_CAPTURE_BUFFERS=1`: larger buffers (up to 1 MiB, such as a
+                // `DS_CAPTURE_BUFFERS=1`: larger buffers (up to 2 MiB, such as a
                 // frame's constants) saved once each as `buffers/<address>.bin`,
-                // guest memory as the capture reads it.
+                // guest memory as the capture reads it. Of what the vertex stage reads
+                // through a plain pointer, whose size is not known, the first 4 KiB (an
+                // interface's transforms: where its draws land).
                 if std::env::var("DS_CAPTURE_BUFFERS").ok().as_deref() == Some("1") {
                     for (i, r) in p.resources.iter().enumerate() {
+                        if let (super::shaders::Resolved::Global(a, _), "es") = (r, name) {
+                            // (Less where the mapping ends before.)
+                            let n = (4..=12).rev().map(|k| 1u64 << k).find(|&n| crate::gpu::cp::guest_readable(*a, n));
+                            if let Some((n, path)) = n.and_then(|n| Some((n, save_buffer(*a, n)?))) {
+                                let _ = writeln!(s, "      {name} {i} global {a:#x} ({n} bytes) saved: {}", path.display());
+                            }
+                            continue;
+                        }
                         let super::shaders::Resolved::Buffer(v) = r else { continue };
-                        let Some(n) = v.byte_size().filter(|&n| n > 256 && n <= 1 << 20) else { continue };
+                        let Some(n) = v.byte_size().filter(|&n| n > 256 && n <= 2 << 20) else { continue };
                         if let Some(path) = save_buffer(v.base, n) {
                             let _ = writeln!(s, "      {name} {i} buffer {:#x} ({n} bytes) saved: {}", v.base, path.display());
                         }
@@ -1113,7 +1133,7 @@ pub fn draw(cp: &Cp, what: &str) {
     let blends: Vec<String> = (0..8u32).filter(|i| (mask >> (4 * i)) & 0xF != 0).map(|i| format!("{i}:{:#x}", ctx(0x28780 + 4 * i))).collect();
     let _ = writeln!(
         s,
-        "    state vte {:#x} clip {:#x} su_sc_mode {:#x} sc_mode0 {:#x} aa {:#x} win_off {:#x} | screen_sc {:#x}..{:#x} generic_sc {:#x}..{:#x} vport_sc {:#x}..{:#x} zrange {}..{} | db_render {:#x} db_shader {:#x} alpha_to_mask {:#x} depth_ctl {:#x} stencil_ctl {:#x} ref {:#x}/{:#x} z_read {:#x} s_info {:#x} | target_mask {mask:#x} blend [{}] blend_color ({}, {}, {}, {}) | index_type {:#x} instances {} reset_en {:#x} gb_clip {}/{}",
+        "    state vte {:#x} clip {:#x} su_sc_mode {:#x} sc_mode0 {:#x} aa {:#x} win_off {:#x} | screen_sc {:#x}..{:#x} generic_sc {:#x}..{:#x} vport_sc {:#x}..{:#x} zrange {}..{} | db_render {:#x} db_shader {:#x} alpha_to_mask {:#x} depth_ctl {:#x} stencil_ctl {:#x} ref {:#x}/{:#x} z_read {:#x} s_info {:#x} | target_mask {mask:#x} blend [{}] blend_color ({}, {}, {}, {}) | index_type {:#x} instances {} reset_en {:#x} indx_offset {:#x} ge_indx_offset {:#x} gb_clip {}/{} vs_out {:#x}",
         ctx(0x28818),
         ctx(0x28810),
         ctx(0x28814),
@@ -1145,8 +1165,11 @@ pub fn draw(cp: &Cp, what: &str) {
         cp.reg(Space::Uc, 0x243),
         cp.num_instances(),
         ctx(0x28A94),
+        ctx(0x28408),
+        cp.reg(Space::Uc, 0x24A),
         f(0x28BE8),
-        f(0x28BF0)
+        f(0x28BF0),
+        ctx(0x2881C)
     );
     c.text.push_str(&s);
 }
@@ -1156,6 +1179,13 @@ pub fn packet(cp: &Cp, what: &str) {
     let mut g = ACTIVE.lock();
     let Some(c) = g.as_mut() else { return };
     let _ = writeln!(c.text, "packet [{}] {what}", cp.name);
+}
+
+/// `DS_CAPTURE_ZEROS=0`: no share of zero bytes per image of a draw. Each is the whole image read
+/// back at that draw: a GTA VI frame of 14,000 events did not finish in five minutes.
+fn zero_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CAPTURE_ZEROS").ok().as_deref() != Some("0"))
 }
 
 /// Records one dispatch.
@@ -1268,4 +1298,18 @@ pub fn dispatch(cp: &Cp, what: &str) {
         }
     }
     c.text.push_str(&s);
+}
+
+#[cfg(test)]
+mod saved_tests {
+    /// A pointer's few bytes do not keep the buffer at the same address from being saved.
+    #[test]
+    fn a_larger_piece_of_an_address_is_saved_again() {
+        let mut saved = Default::default();
+        assert!(super::more_than_saved(&mut saved, 0x1000, 4096));
+        assert!(!super::more_than_saved(&mut saved, 0x1000, 4096));
+        assert!(super::more_than_saved(&mut saved, 0x1000, 1 << 20));
+        assert!(!super::more_than_saved(&mut saved, 0x1000, 4096));
+        assert!(super::more_than_saved(&mut saved, 0x2000, 16));
+    }
 }

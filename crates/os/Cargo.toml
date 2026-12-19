@@ -1,7 +1,7 @@
 [package]
 name = "os"
 version.workspace = true
-description = "PriSm5 OS: a console-style home screen for PriSm5 (egui): your games folder shown as tiles with each game's own art, played with a controller (docs/prism5-os.md)"
+description = "PriSm5's app: a console-style home screen (egui): your games folder shown as tiles with each game's own art, played with a controller (docs/prism5-os.md)"
 edition.workspace = true
 license.workspace = true
 # (eframe 0.38 and rfd 0.18 need a newer Rust than the workspace's floor, as for the setup app.)
@@ -31,9 +31,13 @@ libc = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 sdl3 = { version = "0.22", features = ["use-pkg-config"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(not(target_os = "linux"))'.dependencies]
 sdl3 = { version = "0.22", features = ["build-from-source-static"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 # (Coming forward when a game ends: `app::come_forward`.)
 objc2 = "0.6"
 
-# (Windows: the keyboard for now; its controllers come with the Windows build of the game.)
+# (The top bar's clock; coming forward when a game ends.)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }

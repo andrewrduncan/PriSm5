@@ -186,9 +186,9 @@ unsafe fn trap_hit(context: *mut libc::c_void) -> bool {
 /// Hardware write watchpoints (`DS_WATCH=<hex address>[,...]`, 8 bytes each; reads too with
 /// `DS_WATCH_RW=1`): perf breakpoints that every thread created afterwards inherits, raising
 /// SIGTRAP (TRAP_PERF) after the access. Each hit is reported with the value then at the
-/// address, the thread and its frames (the first `WATCH_MAX` hits).
+/// address, the thread and its frames (the first `DS_WATCH_MAX` hits, default 16).
 const TRAP_PERF: i32 = 6;
-const WATCH_MAX: u32 = 16;
+static WATCH_MAX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
 static WATCH_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static WATCH_ADDR: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -196,6 +196,10 @@ static WATCH_ADDR: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// before any thread that may touch the addresses is started.
 #[cfg(target_os = "linux")]
 pub fn arm_watch(addrs: &[u64], reads: bool) -> Result<usize, String> {
+    // (Read here, not in the signal handler.)
+    if let Some(n) = std::env::var("DS_WATCH_MAX").ok().and_then(|v| v.parse::<u32>().ok()) {
+        WATCH_MAX.store(n, Ordering::Relaxed);
+    }
     arm_watch_on(addrs, reads, &[0])
 }
 
@@ -326,7 +330,7 @@ unsafe fn watch_hit(info: *mut libc::siginfo_t, context: *mut libc::c_void) -> b
         std::ptr::copy_nonoverlapping(line.bytes.as_ptr(), dst, n);
     }
     WATCH_RING_LEN[slot].store(n as u32, Ordering::Release);
-    if hit < WATCH_MAX {
+    if hit < WATCH_MAX.load(Ordering::Relaxed) {
         unsafe {
             line.write(libc::STDERR_FILENO);
             let fd = REPORT_FD.load(Ordering::Relaxed);

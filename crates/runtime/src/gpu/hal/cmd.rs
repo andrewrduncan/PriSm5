@@ -439,6 +439,7 @@ pub fn checkpoint(cmd: CmdBuffer, kind: u64, value: u64) {
     G::checkpoint(cmd, kind, value)
 }
 pub fn checkpoint_report() -> String {
+    crate::gpu::exec::ringcheck::lost();
     G::checkpoint_report()
 }
 
@@ -526,6 +527,9 @@ pub fn host_budget() -> Option<(u64, u64)> {
 }
 pub fn shared_memory(mem: Memory) -> Option<(u64, u64)> {
     G::shared_memory(mem)
+}
+pub fn shared_memories(buffer: Buffer, mem: Memory) -> Vec<(u64, u64)> {
+    G::shared_memories(buffer, mem)
 }
 pub fn calibrate() -> Option<(u64, i64)> {
     G::calibrate()

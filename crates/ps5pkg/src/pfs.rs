@@ -68,6 +68,10 @@ pub(crate) fn parse_superblock(b: &[u8]) -> io::Result<Superblock> {
     if sb.dinode_count == 0 || sb.dinode_count > MAX_INODES || sb.dinode_block_count == 0 || sb.dinode_block_count > MAX_INODES {
         return Err(bad("the outer image has an implausible inode count"));
     }
+    // (Every block checked against the count then has an offset that fits.)
+    if sb.ndblock.checked_mul(sb.block_size as u64).is_none() {
+        return Err(bad("the outer image has an implausible block count"));
+    }
     Ok(sb)
 }
 

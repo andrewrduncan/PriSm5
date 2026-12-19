@@ -101,11 +101,27 @@ impl Maps {
             self.regions.insert(a, r);
         }
     }
+    /// Forgets the regions in [a, e) (split at both ends first). Only the keys in the range are
+    /// visited: a title that maps its memory in many small pieces (GTA 6 maps a pool of
+    /// gigabytes 64 KiB at a time) would otherwise pay for every region on every call.
     fn remove(&mut self, a: usize, e: usize) {
         self.split(a);
         self.split(e);
-        self.regions.retain(|&s, _| s < a || s >= e);
-        self.dirty.retain(|&s| s < a || s >= e);
+        let keys: Vec<usize> = self.regions.range(a..e).map(|(&s, _)| s).collect();
+        for s in keys {
+            self.regions.remove(&s);
+        }
+        let dirty: Vec<usize> = self.dirty.range(a..e).copied().collect();
+        for s in dirty {
+            self.dirty.remove(&s);
+        }
+    }
+    /// The regions of the allocation that starts at `allocation`, in address order, from its
+    /// start to the first region of another allocation. (A placeholder split gives each of its
+    /// uncommitted pieces an allocation of its own, so the pieces still sharing one follow its
+    /// start; a split costs the pieces it touches, not every region of the process.)
+    fn allocation_regions(&mut self, allocation: usize) -> impl Iterator<Item = (&usize, &mut Region)> {
+        self.regions.range_mut(allocation..).take_while(move |(_, r)| r.allocation == allocation)
     }
 }
 #[repr(C)]
@@ -323,8 +339,8 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
                 },
             );
         } else {
-            for (&s, r) in maps.regions.iter_mut() {
-                if !r.committed && r.allocation == r_allocation {
+            for (&s, r) in maps.allocation_regions(r_allocation) {
+                if !r.committed {
                     r.allocation = s;
                 }
             }
@@ -576,6 +592,9 @@ pub struct SectionPiece {
 /// The section pieces behind `a..a+n`, in address order, adjacent pieces of one
 /// file merged; `None` when any page of it is not a mapped section view.
 pub fn section_pieces(a: usize, n: usize) -> Option<Vec<SectionPiece>> {
+    if let Some((fd, off)) = crate::sections::dmem_view_piece(a as u64, n as u64) {
+        return Some(vec![SectionPiece { fd, off, len: n as u64 }]);
+    }
     let maps = MAPS.lock();
     let end = a.checked_add(n)?;
     let mut out: Vec<SectionPiece> = Vec::new();
@@ -1224,6 +1243,34 @@ pub fn prepare_kernel_write(base: u64, len: u64) {
 
 #[cfg(test)]
 mod tests {
+    fn placeholder(end: usize, allocation: usize, committed: bool) -> super::Region {
+        super::Region { end, allocation, protection: 0, committed, mapped: false, watch: false, backing: None }
+    }
+
+    #[test]
+    fn removing_a_range_keeps_the_regions_around_it() {
+        let mut m = super::Maps { regions: Default::default(), dirty: Default::default() };
+        for i in 0..8usize {
+            m.regions.insert(i * 0x10000, placeholder((i + 1) * 0x10000, 0, false));
+            m.dirty.insert(i * 0x10000);
+        }
+        m.remove(0x28000, 0x48000); // splits the regions at 0x20000 and 0x40000
+        let starts: Vec<usize> = m.regions.keys().copied().collect();
+        assert_eq!(starts, [0, 0x10000, 0x20000, 0x48000, 0x50000, 0x60000, 0x70000]);
+        assert_eq!(m.regions[&0x20000].end, 0x28000);
+        assert!(!m.dirty.contains(&0x30000) && m.dirty.contains(&0x50000));
+    }
+
+    #[test]
+    fn an_allocations_regions_end_at_the_next_allocation() {
+        let mut m = super::Maps { regions: Default::default(), dirty: Default::default() };
+        m.regions.insert(0, placeholder(0x10000, 0, false));
+        m.regions.insert(0x10000, placeholder(0x20000, 0, true));
+        m.regions.insert(0x20000, placeholder(0x30000, 0x20000, false));
+        m.regions.insert(0x30000, placeholder(0x40000, 0, false));
+        let starts: Vec<usize> = m.allocation_regions(0).map(|(&s, _)| s).collect();
+        assert_eq!(starts, [0, 0x10000]);
+    }
     // Use a kernel-confirmed wake, not a scheduler-sensitive sleep before waking.
     // (Linux: it counts the waiters FUTEX_WAKE reports.)
     #[cfg(target_os = "linux")]

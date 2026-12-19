@@ -1,0 +1,84 @@
+name: Compatibility report
+description: Tell us how a game runs on your machine, well or badly.
+title: "[Compatibility] "
+labels: [compatibility]
+body:
+  - type: markdown
+    attributes:
+      value: Please don't share game files, keys, decrypted files or download links.
+  - type: input
+    id: game
+    attributes:
+      label: Game, title ID and version
+      placeholder: "Demon's Souls, PPSA01342, 01.007.000"
+    validations:
+      required: true
+  - type: dropdown
+    id: status
+    attributes:
+      label: How far did it get?
+      description: The words are those of the [compatibility list](https://github.com/andrewrduncan/PriSm5/blob/main/docs/compatibility.md#what-the-status-words-mean).
+      options:
+        - "Playable: levels can be played and saves resumed"
+        - "In game: it reaches gameplay, with a short stretch tested or problems in the way"
+        - "Menus: menus or cutscenes work, no gameplay"
+        - "Boots: a picture, but no working menu"
+        - "Does not start"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: What did you play, and what was wrong?
+      description: The place you reached, how long you played, and any problems with picture, sound or controls.
+    validations:
+      required: true
+  - type: input
+    id: fps
+    attributes:
+      label: Frame rate
+      description: With the place in the game and the resolution. Leave it empty if you don't know.
+      placeholder: "About 45 fps in the first level, 4K"
+  - type: dropdown
+    id: gpu_vendor
+    attributes:
+      label: Graphics card maker
+      description: PriSm5 is tested mainly on AMD cards. Reports from NVIDIA and Intel cards are especially welcome.
+      options:
+        - NVIDIA
+        - AMD
+        - Intel
+        - Apple
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card and driver version
+      description: On Linux with AMD or Intel, the driver (RADV, for example) and the Mesa version. "vulkaninfo --summary" shows them.
+      placeholder: "GeForce RTX 4070, driver 610.88"
+    validations:
+      required: true
+  - type: textarea
+    id: machine
+    attributes:
+      label: Rest of the machine
+      value: |
+        Operating system (on Linux, the distribution):
+        Processor:
+        Memory (RAM):
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: PriSm5 version or commit
+      placeholder: "0.3.0, or ce4f759e"
+    validations:
+      required: true
+  - type: textarea
+    id: extras
+    attributes:
+      label: Screenshots and log file
+      description: Drag them here. Optional, but the log file helps a lot with NVIDIA and Intel cards ([where it is](https://github.com/andrewrduncan/PriSm5/blob/main/docs/report-a-bug.md)). Show only the game's window in pictures, and look through the log for personal details first.

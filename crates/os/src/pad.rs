@@ -44,7 +44,6 @@ const REPEAT: Duration = Duration::from_millis(130);
 const PUSH: i16 = 20000;
 const RELEASE: i16 = 12000;
 
-#[cfg(not(windows))]
 pub fn start(wake: impl Fn() + Send + 'static) -> Pad {
     let (tx, rx) = mpsc::channel();
     let paused = Arc::new(AtomicBool::new(false));
@@ -57,13 +56,6 @@ pub fn start(wake: impl Fn() + Send + 'static) -> Pad {
     Pad { rx, paused, connected }
 }
 
-#[cfg(windows)]
-pub fn start(_wake: impl Fn() + Send + 'static) -> Pad {
-    let (_tx, rx) = mpsc::channel();
-    Pad { rx, paused: Arc::new(AtomicBool::new(false)), connected: Arc::new(std::sync::atomic::AtomicUsize::new(0)) }
-}
-
-#[cfg(not(windows))]
 fn run(tx: mpsc::Sender<Action>, paused: Arc<AtomicBool>, connected: Arc<std::sync::atomic::AtomicUsize>, wake: impl Fn()) {
     use sdl3::event::Event;
     use sdl3::gamepad::{Axis, Button};
@@ -88,7 +80,9 @@ fn run(tx: mpsc::Sender<Action>, paused: Arc<AtomicBool>, connected: Arc<std::sy
             ok
         };
         while !paused.load(Ordering::SeqCst) {
-            while let Some(ev) = pump.wait_event_timeout(Duration::from_millis(30)) {
+            // (One event a turn: a stick that never rests sends them without a pause, and a held
+            // direction repeats all the same.)
+            if let Some(ev) = pump.wait_event_timeout(Duration::from_millis(30)) {
                 let a = match ev {
                     Event::GamepadAdded { which, .. } => {
                         if let Ok(p) = gamepads.open(which) {
@@ -133,9 +127,6 @@ fn run(tx: mpsc::Sender<Action>, paused: Arc<AtomicBool>, connected: Arc<std::sy
                         return;
                     }
                 }
-                if paused.load(Ordering::SeqCst) {
-                    break;
-                }
             }
             connected.store(pads.len(), Ordering::Relaxed);
             if let Some((a, at)) = held {
@@ -157,7 +148,6 @@ fn run(tx: mpsc::Sender<Action>, paused: Arc<AtomicBool>, connected: Arc<std::sy
 
 /// The left stick's direction as a new press (None while it stays in the same direction or is
 /// let go; letting go ends a held direction).
-#[cfg(not(windows))]
 fn stick(x: i16, y: i16, held: &mut Option<(Action, Instant)>) -> Option<Action> {
     let dir = if x.unsigned_abs() >= y.unsigned_abs() {
         if x >= PUSH { Some(Action::Right) } else if x <= -PUSH { Some(Action::Left) } else { None }

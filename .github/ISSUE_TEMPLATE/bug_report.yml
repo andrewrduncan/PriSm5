@@ -2,46 +2,68 @@ name: Bug report
 description: Something doesn't work or looks wrong.
 labels: [bug]
 body:
+  - type: markdown
+    attributes:
+      value: Please don't share game files, keys, decrypted files or download links. Check the [known issues](https://github.com/andrewrduncan/PriSm5/blob/main/docs/known-issues.md) first.
+  - type: input
+    id: game
+    attributes:
+      label: Game, title ID and version
+      placeholder: "Demon's Souls, PPSA01342, 01.007.000"
+    validations:
+      required: true
   - type: textarea
     id: what
     attributes:
       label: What happened?
-      description: What did you see, and what did you expect? Where in the game was it?
+      description: What did you see, and what did you expect? Where in the game was it? Can you make it happen again, and how?
     validations:
       required: true
-  - type: textarea
-    id: steps
-    attributes:
-      label: Steps to reproduce
-      description: How can it be made to happen again? Leave it empty if you don't know.
-      placeholder: |
-        1.
-        2.
-        3.
   - type: input
     id: version
     attributes:
-      label: PriSm5 version
-      description: Shown in the launcher's title bar.
-      placeholder: "0.1.0"
+      label: PriSm5 version or commit
+      description: The release's version, or the commit if you built it yourself (git rev-parse --short HEAD).
+      placeholder: "0.3.0, or ce4f759e"
     validations:
       required: true
-  - type: textarea
-    id: pc
+  - type: input
+    id: os
     attributes:
-      label: PC specs
-      value: |
-        Windows version:
-        CPU:
-        GPU and driver version:
-        RAM:
+      label: Operating system
+      description: On Linux, the distribution and its version.
+      placeholder: "Fedora 43"
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card and driver
+      description: On Linux with AMD or Intel, the driver (RADV, for example) and the Mesa version. "vulkaninfo --summary" shows them.
+      placeholder: "Radeon RX 9070 XT, RADV, Mesa 26.3.2"
+    validations:
+      required: true
+  - type: input
+    id: cpu
+    attributes:
+      label: Processor
+      placeholder: "Ryzen 7 9800X3D"
+    validations:
+      required: true
+  - type: input
+    id: ram
+    attributes:
+      label: Memory (RAM)
+      placeholder: "32 GB"
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: Logs
-      description: In the launcher, click Open logs (the newest session's folder is selected), zip that folder and drag the zip here.
-  - type: markdown
+      label: Log file
+      description: In PriSm5, choose Settings > Open logs, zip the newest session's folder and drag the zip here. Look through it for personal details first. More in [how to report a bug](https://github.com/andrewrduncan/PriSm5/blob/main/docs/report-a-bug.md).
+  - type: textarea
+    id: screenshots
     attributes:
-      value: Please don't share game files, keys, decrypted files or download links.
+      label: Screenshots
+      description: Drag pictures of the problem here. Show only the game's window.

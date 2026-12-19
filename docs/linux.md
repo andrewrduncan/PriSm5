@@ -167,7 +167,7 @@ every shader the game's translation store knows (`--precompile-all` in a child, 
 each invocation, what the store holds skipped in moments); `--prepare-tour` (the wrapper passes
 it) adds the new game and the level tour, for games whose profile has one. `--prepare-root DIR`
 keeps the state elsewhere, and `<root>/status.txt` names the running stage and its progress
-file (the setup app's Shaders page uses both).
+file (the app's Shaders page uses both).
 
 Progress and checkpoints are in `prepare/linux-full` under the cache directory. Stage health
 files, not exit 0 alone, confirm completion of `newgame`, `compile` and the three tour parts.
@@ -237,7 +237,6 @@ check runs every 2 s; a game may read the status only at its start.
 
 ## Unsupported or pending
 
-- Windows graphical launcher and archive-creation UI; use the Linux CLI.
 - DLSS, XeSS, Streamline and FSR **upscaling**, exclusive display modes and compositor VRR
   control. Native FSR3 **frame generation** is a separate experimental feature.
 - WDDM cross-process VRAM/process accounting. Image eviction still uses Vulkan memory budgets.

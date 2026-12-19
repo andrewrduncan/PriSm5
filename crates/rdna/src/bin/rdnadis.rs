@@ -41,6 +41,12 @@ fn main() {
         let plan = rdna::analysis::analyze_opts(&insts, users, base, gpu, false);
         for (i, r) in plan.resources.iter().enumerate() {
             println!("resource {i}: {:?} read {} written {}", r.kind, r.read, r.written);
+            if r.picked {
+                println!("    picked by the program: the first record's V# bound");
+            }
+            if let Some(pc) = r.table {
+                println!("    table loaded at {pc:#x}, DIM {}, {}", r.dim, if plan.table_picks.contains_key(&pc) { "entries picked" } else { "entries from its start" });
+            }
             for (k, d) in r.dwords.iter().enumerate() {
                 println!("    dword {k}: {d:?}");
             }
@@ -52,6 +58,14 @@ fn main() {
         uses.sort();
         for (pc, r, s) in uses {
             println!("use {pc:#x}: resource {r}{}", s.map(|x| format!(", sampler {x}")).unwrap_or_default());
+        }
+        let mut own: Vec<_> = plan.inst_tables.iter().collect();
+        own.sort();
+        for (pc, load) in own {
+            match plan.joined_loads.get(pc) {
+                Some(all) => println!("index of {pc:#x}: from whichever of the loads {all:x?} ran"),
+                None => println!("index of {pc:#x}: from the load {load:#x}"),
+            }
         }
         let mut picks: Vec<_> = plan.table_picks.iter().collect();
         picks.sort_by_key(|p| p.0);

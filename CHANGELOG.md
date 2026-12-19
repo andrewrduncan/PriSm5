@@ -1,5 +1,94 @@
 # Changelog
 
+## Unreleased
+
+- Cards with little video memory (8 GB): Demon's Souls could draw a ruined picture in 0.3.0, as images
+  were left out for want of memory. Video memory and the system memory the card uses now each keep a
+  reserve of their own, and what has not been used for a while is given back first.
+- Linux: the GPU is set up at the game's first GPU work again, not at the start, which took more
+  video memory.
+
+### macOS (Metal)
+
+- Clip and cull distances, as on Vulkan since 0.3.0 (Metal has no cull distance: those clip).
+- Indirect draws of rect lists and triangle fans are drawn (they were skipped); clip distances in
+  rect lists.
+- A texture's MIN_LOD (where its mips' streaming stops the sampling) clamps its samplers.
+- Big shader compiles a few at a time (`DS_BIG_COMPILES`, `DS_COMPILE_WORKERS`), and the mirror
+  (`DS_RESIDENT=2`) kept within the GPU-side memory budget, as on Vulkan.
+
+## 0.3.0
+
+### One app
+
+- PriSm5 takes in the setup app and, on Windows, the launcher: every package now holds
+  PriSm5 and the game (`prism5-os.exe` and `prism5.exe` on Windows, PriSm5.app on macOS,
+  `prism5-os` and `prism5` on Linux). `prism5-setup` and `prism5-launcher.exe` are gone.
+- A game's options: **Install as an app** (a Mac app, a Linux app-menu entry or a Windows
+  Start menu entry, with its own copy of the game, Compact or Folder copy), **Add to Steam**
+  (a non-Steam game with the game's icon and background; it starts the installed app, or plays
+  the copy in place with `prism5-os --play`; Steam is closed and reopened for it after asking),
+  **Prepare shaders** (progress, stop and resume, threads, level tour, prepare after an update),
+  **Saves** (restore backups, import, open the folders) and ownership of add-on content.
+- Settings: the saves folder shared by every way of playing, **Display settings** (window mode,
+  resolution and refresh rate, upscaler, render resolution, frame rate cap, settings suggested
+  for this computer, reset), **This computer**, Open logs. On Windows also the NVIDIA DLSS
+  download, moving the shader cache folder, and Uninstall PriSm5.
+- Lists move with the controller and keyboard: choices change with left and right.
+- Windows: PriSm5 starts games (with `--app`), reads controllers through SDL3 and comes back
+  to the front when a game ends.
+- Command line: `--play`, `--check`, `--prepare`, `--convert`.
+
+### Ray tracing
+
+- On AMD cards under RADV with the patch in `drivers/radv-bvh`, PS5 ray tests run as the card's
+  own instruction (`VK_MESAX_shader_bvh_intersect_ray`) instead of arithmetic: Galactic Racer
+  +2.5 to +3.9 % on a Radeon 8060S, GTA 6's ray-traced scenes +14 % on an RX 9070 XT (RDNA 4).
+  Without the patched driver nothing changes. `DS_RT_HW=0` or `tune rt_hw 0` turns it off;
+  `prism5 --bvh-check N` compares both ways on random rays. See docs/ray-tracing.md.
+
+### Games and the shared layer
+
+- Queues start in the clear-state context; null texture records read zero on every path.
+- The PS5's `_a` image samples and gathers, and the VOP3 16-bit interpolations, are translated.
+- Draws take the vertex index offset from GE_INDX_OFFSET too.
+- MP3 sound decodes without an initialize job; the command processor submits before a REWIND
+  stall; programs with more than 64 resources and pixel stages by target format share fewer
+  translations wrongly; precompiled translations take less memory.
+- A draw whose pixel stage does nothing runs without one, whatever pixel program the registers
+  still hold (`tune noop_ps 0`: as before).
+- A buffer a program writes through two views at once is written in place, so one view's copy no
+  longer undoes the other's stores. Words a program reads beside the ones it writes count for the
+  barriers.
+- Image tables picked by records and pools, written image tables, 64-bit image atomics on float
+  images, clip and cull distances, gathers on 3D images and stores to cube images are translated.
+- Opus sound decodes (libopus); the audio convolution (ACM) runs FFT and reverb jobs.
+- Faster recording: textures of a stage looked up together, per-draw questions answered from each
+  thread's own memo, program analysis that shares its parts and is made once per program.
+- Video memory: batch-start copies go back while it is short. Buffers whose length only the GPU
+  knows are bound up to that length.
+- Grand Theft Auto VI's support is in: the shared layer's part is always on, its own workarounds only
+  when asked for (`DS_GTA_SLOT_FIX=1` avoids a crash at its title screen). See docs/compatibility.md.
+
+### The app and packages
+
+- The app is called PriSm5 now (it was PriSm5 OS), with a new icon. On a Mac it is PriSm5.app:
+  delete the old PriSm5 OS.app, and add games again that you had added to Steam without
+  installing them, as those entries start the old app. Program names, settings, saves and
+  prepared shaders stay where they are.
+- The controller acts only while PriSm5 has the focus; `--games` no longer replaces the saved
+  games folder; a saves folder inside the games folder is refused (games could not start).
+- Moving the shader cache folder and Uninstall PriSm5 wait for every running game, also one
+  started from Steam or the Start menu, and never touch the games folder or installed games.
+  Uninstall asks again before it deletes saves, and takes PriSm5's own Steam entries out.
+- Saves in a folder you chose yourself are never removed: Uninstall PriSm5 keeps them and says where
+  they are, and an installed game is not uninstalled while saves are kept in its folder.
+- "Stop using per-game folders" asks first, and Settings can turn them on again.
+- `--play` (what Steam entries run) says why a game did not start, and a crash is no longer
+  reported as success. Windows: PriSm5 has its icon, a Monitor choice, and prints in a terminal.
+- Packages read in order are read ahead fully, for several files at once; a damaged package with
+  a huge block count is refused instead of stopping a debug build.
+
 ## 0.2.0
 
 ### PriSm5 OS
