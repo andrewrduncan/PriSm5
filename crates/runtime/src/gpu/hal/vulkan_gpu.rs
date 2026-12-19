@@ -659,8 +659,9 @@ impl GpuBackend for Vulkan {
         }
     }
     #[cfg(target_os = "linux")]
-    fn shared_extra(buffer: vk::Buffer) -> Vec<vk::DeviceMemory> {
-        crate::gpu::vk::hostmem::dmabuf::sparse_extra(buffer)
+    fn shared_memories(buffer: vk::Buffer, mem: vk::DeviceMemory) -> Vec<(u64, u64)> {
+        use crate::gpu::vk::hostmem::dmabuf;
+        dmabuf::sparse_chunks(buffer).into_iter().chain([mem]).filter_map(dmabuf::shared_chunk).collect()
     }
     fn host_budget() -> Option<(u64, u64)> {
         ctx().host_budget()

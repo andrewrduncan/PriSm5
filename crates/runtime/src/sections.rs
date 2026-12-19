@@ -502,9 +502,10 @@ unsafe fn zero(at: u64, n: u64) {
 /// once: ~21 ms on the thread that records the frame, three in a row where STAR WARS Galactic
 /// Racer maps its new 928 MiB heap at the start of a race (2 ms each once the pages exist). Titles
 /// take direct memory from the bottom up, so a helper keeps the pages up to `AHEAD` past the
-/// highest mapping made, while the machine has memory to spare (`DS_DMEM_AHEAD_MIB`; 0: off).
+/// highest mapping made, while the machine has memory to spare (`DS_DMEM_AHEAD_MIB`; 0: off, as
+/// on a 16 GB machine, where the pages a title never touches are missed elsewhere).
 #[cfg(target_os = "linux")]
-mod ahead {
+pub(crate) mod ahead {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     const AHEAD: u64 = 1 << 30;
@@ -527,7 +528,7 @@ mod ahead {
         }
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
-            let ahead = std::env::var("DS_DMEM_AHEAD_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(AHEAD, |m| m << 20);
+            let ahead = std::env::var("DS_DMEM_AHEAD_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or_else(|| if meminfo("MemTotal:") < SMALL_MACHINE { 0 } else { AHEAD }, |m| m << 20);
             if ahead > 0 {
                 let _ = std::thread::Builder::new().name("dmem-ahead".into()).spawn(move || helper(ahead));
             }
@@ -536,10 +537,19 @@ mod ahead {
         WAKE.1.notify_one();
     }
 
+    /// RAM under which no pages are made ahead: between a 16 GB machine's and a 24 GB one's, whose
+    /// `MemTotal` is a little less than what is installed.
+    const SMALL_MACHINE: u64 = 20 << 30;
+
     /// Memory the kernel can give without swapping, bytes.
     fn available() -> u64 {
+        meminfo("MemAvailable:")
+    }
+
+    /// A `/proc/meminfo` entry, bytes.
+    pub(crate) fn meminfo(name: &str) -> u64 {
         let m = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        m.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()).unwrap_or(0) << 10
+        m.lines().find_map(|l| l.strip_prefix(name)?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()).unwrap_or(0) << 10
     }
 
     fn helper(ahead: u64) {
