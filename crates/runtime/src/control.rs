@@ -760,7 +760,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             "ptaudit" => {
                 // `ptaudit` (diagnosis): the guest page table read back,
                 // each entry checked against the live import windows.
-                info!("control: ptaudit at flip {flip}: {}", gpu::exec::pt_audit());
+                info!("control: ptaudit at flip {flip}: {}; {}", gpu::exec::pt_audit(), gpu::pagetable::audit_outside());
                 Ok(())
             }
             "decalwait" => {

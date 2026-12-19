@@ -242,10 +242,8 @@ static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// Images the driver required / preferred an allocation of their own for.
 static DEDICATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// The device-local heap a card of 16 GB or more has at least: part of its memory is the driver's
-/// and the firmware's (an RX 9070 XT reports 16,304 MiB, so a test for 16 GiB took it for a
-/// small card).
-pub(crate) const BIG_CARD: u64 = 15 << 30;
+/// ([`super::hal::BIG_CARD`]: a card of 16 GB or more.)
+pub(crate) use super::hal::BIG_CARD;
 
 /// Slabs in use: a device-local heap of a big card ([`BIG_CARD`], at most `vram_cap`), or a driver that
 /// limits the number of allocations (AMD's Windows driver allows 4,096: a boot holds ~3,100
@@ -300,7 +298,11 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
     // (Past this process's budget: system memory at once, `Ctx::past_budget`; issue #27.)
     if let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
         if ctx().past_budget(ty, req.size) && super::images::past_budget_to_system() {
-            return system(req).ok_or_else(|| format!("vkAllocateMemory({}): {} (refused: past this process's video memory budget)", req.size, super::vk::SIM_OOM));
+            let m = system(req);
+            // (No room there either: the last of video memory rather than an image not made.)
+            if m.is_some() || !super::vk::fits_in_floor(req.size) {
+                return m.ok_or_else(|| format!("vkAllocateMemory({}): {} (refused: past this process's video memory budget)", req.size, super::vk::SIM_OOM));
+            }
         }
     }
     let memory = match ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL) {

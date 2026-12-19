@@ -15,7 +15,7 @@ pub struct Config {
     pub app: PathBuf,
     /// Directory holding the decrypted executable and `sce_module/`.
     pub code: PathBuf,
-    /// The game's files: the application folder, or its `.zar` archive (`game`).
+    /// The game's files: the application folder, or its archive, `.zar` or `.pkg` (`game`).
     pub source: dsconfig::zar::Source,
     /// The decrypted executable's folder in `source` ("" or "decrypted").
     pub code_dir: String,
@@ -276,7 +276,7 @@ fn parse_args() -> Config {
     }
     // The game: `--app`, else the folder chosen in the launcher (or the checkout's own copy),
     // checked as the launcher checks it (`dsconfig::game`).
-    // (`DS_GAME=<folder or .zar>`: another copy for a development run, the archive A/Bs' arm.)
+    // (`DS_GAME=<folder, .zar or .pkg>`: another copy for a development run, the archive A/Bs' arm.)
     let chosen = app.or_else(|| std::env::var_os("DS_GAME").filter(|v| !v.is_empty()).map(PathBuf::from)).or_else(|| paths.chosen_game());
     let (app, code, source, code_dir, modules, game_problem) = match chosen.as_deref().map(dsconfig::game::check) {
         Some(Ok(g)) => {
@@ -921,7 +921,7 @@ This happens when other software takes that range. Restart the PC and try again.
         let _ = std::fs::write(cfg.paths.running_marker(), format!("pid {}\nlog {}\n", std::process::id(), cfg.run_dir.display()));
     }
     // (Its driver reads the log from here on; the title reads the tour's automation at its boot.)
-    // (`DS_ZAR_THREADS=<n>`: threads that decompress one large read of a `.zar` game.)
+    // (`DS_ZAR_THREADS=<n>`: threads that decompress one large read of a `.zar` or `.pkg` game.)
     if let Some(n) = std::env::var("DS_ZAR_THREADS").ok().and_then(|v| v.parse().ok()) {
         dsconfig::zar::set_threads(n);
     }

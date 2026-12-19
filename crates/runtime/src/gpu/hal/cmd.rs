@@ -439,6 +439,7 @@ pub fn checkpoint(cmd: CmdBuffer, kind: u64, value: u64) {
     G::checkpoint(cmd, kind, value)
 }
 pub fn checkpoint_report() -> String {
+    crate::gpu::exec::ringcheck::lost();
     G::checkpoint_report()
 }
 
@@ -457,6 +458,11 @@ pub mod mark {
 }
 
 // ---- memory ----
+
+/// The device-local heap a card of 16 GB or more has at least: part of its memory is the driver's
+/// and the firmware's (an RX 9070 XT reports 16,304 MiB, so a test for 16 GiB took it for a
+/// small card).
+pub(crate) const BIG_CARD: u64 = 15 << 30;
 
 /// Bytes of GPU memory the game may use.
 pub fn card_size() -> u64 {
@@ -522,8 +528,8 @@ pub fn host_budget() -> Option<(u64, u64)> {
 pub fn shared_memory(mem: Memory) -> Option<(u64, u64)> {
     G::shared_memory(mem)
 }
-pub fn shared_extra(buffer: Buffer) -> Vec<Memory> {
-    G::shared_extra(buffer)
+pub fn shared_memories(buffer: Buffer, mem: Memory) -> Vec<(u64, u64)> {
+    G::shared_memories(buffer, mem)
 }
 pub fn calibrate() -> Option<(u64, i64)> {
     G::calibrate()

@@ -127,25 +127,32 @@ pub(super) struct LeanPlan {
     plan: Arc<Plan>,
 }
 
-/// `DS_LEAN_EXPR=1`: a resource with words of draw-time expressions, records or table entries
+// The lean path's coverage switches DS_LEAN_EXPR, DS_LEAN_PAIR and DS_LEAN_RUNTIME were added
+// switched off (2026-12-18) and are on by default since, at Andrew's decision after alternating
+// on/off runs on the evo with all three together: Wolverine +10.5% (8.52 vs 7.71 fps over 4
+// pairs), Demon's Souls and STAR WARS Galactic Racer unchanged; DS_LEAN_CHECK clean in all three.
+
+/// `DS_LEAN_EXPR` (on by default; `=0` off): a resource with words of draw-time expressions, records or table entries
 /// takes the lean path, those words resolved by the full path's rules (`shaders::resource_words`).
 /// Off: the whole preparation takes the full path. STAR WARS Galactic Racer: ~1M preparations a
 /// run (about a quarter of them) fell back so.
 fn lean_expr() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_EXPR").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_LEAN_EXPR").ok().as_deref() != Some("0"))
 }
 
-/// `DS_LEAN_PAIR=1`: pointers made of two user-data words (`Ptr::Pair`) are roots of the lean
+/// `DS_LEAN_PAIR` (on by default; `=0` off): pointers made of two user-data words (`Ptr::Pair`) are roots of the lean
 /// path's chains and loads; off: their plans take the full path ("scalar loads", "pointer chain").
 fn lean_pair() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_PAIR").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_LEAN_PAIR").ok().as_deref() != Some("0"))
 }
 
+/// `DS_LEAN_RUNTIME` (on by default; `=0` off): read-only buffers whose descriptor the program
+/// holds in its registers at run time take the lean path; off: their plans take the full path.
 fn lean_runtime() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_RUNTIME").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_LEAN_RUNTIME").ok().as_deref() != Some("0"))
 }
 
 /// Lean preparations that fell back as unreadable or unevaluable, by where: [a resource's
@@ -546,7 +553,10 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         }
         match r.kind {
             ResKind::Buffer => {
-                let v = Vsharp::decode(&w);
+                let mut v = Vsharp::decode(&w);
+                if super::count_in_doubt(&v) {
+                    v.num_records = super::believed_count(addr, &lp.plan, i, user, &v);
+                }
                 let (format, dst_sel) = if let Some(formatted) = r.runtime {
                     // (As the full path: its V# is in the program's registers, format included.)
                     if formatted { (translate::FORMAT_RT, 0) } else { (0, 0) }
@@ -989,7 +999,10 @@ fn join_items_in(addr: u64, lp: &LeanPlan, nodes: &[(Ptr, Node)], te: &TrEntry, 
             }
         }
         if r.kind == ResKind::Buffer {
-            let v = Vsharp::decode(&w);
+            let mut v = Vsharp::decode(&w);
+            if super::count_in_doubt(&v) {
+                v.num_records = super::believed_count(addr, &lp.plan, i, &s.user[..], &v);
+            }
             if lp.fmt_mask & (1 << i) != 0 {
                 match first.resources.get(i) {
                     Some(Resolved::Buffer(f)) if f.format == v.format && f.dst_sel == v.dst_sel => {}

@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 225] = [
+    static ALL: [Tunable; 227] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -272,6 +272,8 @@ pub mod tune {
         Tunable { name: "group_picks", env: "DS_GROUP_PICKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "open_grow", env: "DS_OPEN_GROW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "seg_reserve", env: "DS_SEG_RESERVE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "count_cap", env: "DS_COUNT_CAP", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "rays", env: "DS_RAYS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -491,7 +493,9 @@ pub mod tune {
     /// (`Exec::skip_free`). 1: every queue's, and a wait on a label of the batch's own asks for
     /// the barrier instead of recording it (recorded, it is what most of the barriers that guard
     /// nothing come right after); 2: the same on the graphics queue alone; 3: every queue's, such
-    /// waits as without the switch. (1 at GTA VI's prison window: 2.4 flips/s instead of
+    /// waits as without the switch; 4: every queue's such waits ask for the barrier, as the title's
+    /// own flushes do, and none is left out: the order stays, only two barriers in a row with no
+    /// work between them become one. (1 at GTA VI's prison window: 2.4 flips/s instead of
     /// 12.3, its ray tracing trees built from arguments not there yet, on the compute queues.)
     #[inline]
     pub fn skip_free() -> u64 {
@@ -511,7 +515,7 @@ pub mod tune {
         get(GROUP_PICKS)
     }
 
-    /// How many batch slots' system memory (a snapshot segment and a ring, 8 MiB a slot) is set
+    /// How many batch slots' system memory (a snapshot segment and a ring, 2.5 MiB a slot) is set
     /// aside once, with 144 MiB of upload staging, when the first slot is made (`segreserve`). To
     /// be set before the start (`DS_SEG_RESERVE`): set later, it is filled then, with the stalls
     /// it is to avoid. GTA 6 uses ~280. 0: each is allocated at its first use.
@@ -542,6 +546,20 @@ pub mod tune {
         get(OPEN_GROW) != 0
     }
     const SEG_RESERVE: usize = 224;
+    /// A V# the program built with a count from memory past belief is bound with 64 MiB
+    /// (`shaders::believed_count`); 0: to the end of the mapping.
+    pub fn count_cap() -> bool {
+        get(COUNT_CAP) != 0
+    }
+    const COUNT_CAP: usize = 225;
+
+    const RAYS: usize = 226;
+
+    /// What ray tests answer, live: 0 as `DS_BVH_MISS` says, 1 the scene's hits (rays on), 2
+    /// nothing hit in any program. Switching translates the programs that trace anew.
+    pub fn rays() -> u64 {
+        get(RAYS)
+    }
 
     #[cfg(test)]
     #[test]
@@ -560,6 +578,15 @@ pub mod tune {
         assert_eq!(ALL[GROUP_PICKS].name, "group_picks");
         assert_eq!(ALL[OPEN_GROW].name, "open_grow");
         assert_eq!(ALL[SEG_RESERVE].name, "seg_reserve");
+        assert_eq!(ALL[COUNT_CAP].name, "count_cap");
+        assert_eq!(ALL[RAYS].name, "rays");
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn ring_range_reads_its_own_switches() {
+        assert_eq!((ALL[5].name, ALL[6].name), ("ring_lo", "ring_hi"));
+        assert_eq!(ring_range(), ALL[5].default..ALL[6].default);
     }
 
     /// Label promises (`Cp::wait`).
@@ -593,7 +620,7 @@ pub mod tune {
 
     #[inline]
     pub fn ring_range() -> std::ops::Range<u64> {
-        get(5)..get(8)
+        get(5)..get(6)
     }
 
     /// Index buffers up to this size are snapshotted into video memory when
@@ -3339,7 +3366,7 @@ fn worker(q: &'static Queue, name: &str) {
             }
         }
         timeline::end(&format!("{name} subs"), tl_sub, || format!("sub {} run", batch.index));
-        while let Some((s, buf, addr)) = cp.take_rewind_sub() {
+        while let Some((s, buf, addr, end)) = cp.take_rewind_sub() {
             let Some(k) = kept.iter().position(|x| x.index == s) else {
                 crate::error!("gpu[{name}]: a stretch past a label wait or run was dropped but submission {s} is not kept; going on");
                 break;
@@ -3352,7 +3379,7 @@ fn worker(q: &'static Queue, name: &str) {
             }
             let again: Vec<Kept> = kept[k..].to_vec();
             for (j, x) in again.iter().enumerate() {
-                let from = if j == 0 { Some((buf, addr)) } else { None };
+                let from = if j == 0 { Some((buf, addr, end)) } else { None };
                 run_kept(&mut cp, x, from, name);
                 if cp.rewind_sub_pending() {
                     break;
@@ -3389,13 +3416,13 @@ struct Kept {
 
 /// Runs a kept submission again, from buffer `from.0` at address `from.1`
 /// (a stretch past a label wait was dropped), or whole.
-fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, name: &str) {
+fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64, u64)>, name: &str) {
     cp.submitted_at = Some(k.at);
     cp.sub_index = k.index;
     cp.new_submission();
     let nbufs = k.bufs.len();
     let (mut i, mut at) = match from {
-        Some((b, a)) => (b, Some(a)),
+        Some((b, a, e)) => (b, Some((a, e))),
         None => (0, None),
     };
     while i < nbufs {
@@ -3403,12 +3430,11 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, name: &str) {
         cp.next_in_submission = i + 1 < nbufs;
         cp.cur_buf = i;
         match at.take() {
-            // (Its end too: a run gone past that ended there, nothing left
-            // of the buffer to run; taken for outside, the buffer ran again
-            // from its start.)
-            Some(a) if a >= addr && a <= addr + 4 * size as u64 => cp.run(a, size - ((a - addr) / 4) as u32),
-            Some(a) => {
-                crate::error!("gpu[{name}]: rewind to {a:#x} outside its command buffer {addr:#x}");
+            // (From the place to its region's end, the buffer's or one it chained to
+            // (`Cp::region`); the end itself too: a run gone past that ended there.)
+            Some((a, e)) if a <= e => cp.run(a, ((e - a) / 4) as u32),
+            Some((a, e)) => {
+                crate::error!("gpu[{name}]: rewind to {a:#x} past its region's end {e:#x}");
                 cp.run(addr, size)
             }
             None => cp.run(addr, size),
@@ -3416,9 +3442,9 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, name: &str) {
         if cp.rewind_sub_pending() {
             return;
         }
-        if let Some((j, a)) = cp.take_rewind() {
+        if let Some((j, a, e)) = cp.take_rewind() {
             i = j;
-            at = Some(a);
+            at = Some((a, e));
             continue;
         }
         i += 1;
@@ -3434,7 +3460,7 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, name: &str) {
     // (Recording past a parallel run may go back to an earlier buffer of
     // the submission: `Cp::take_rewind`.)
     let mut i = 0usize;
-    let mut from: Option<u64> = None;
+    let mut from: Option<(u64, u64)> = None;
     {
         while i < nbufs {
             let (addr, size) = batch.bufs[i];
@@ -3456,15 +3482,20 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, name: &str) {
                 }
             }
             match from.take() {
-                Some(a) => cp.run(a, size - ((a - addr) / 4) as u32),
+                // (From the place to its region's end: `Cp::region`.)
+                Some((a, e)) if a <= e => cp.run(a, ((e - a) / 4) as u32),
+                Some((a, e)) => {
+                    crate::error!("gpu[{name}]: rewind to {a:#x} past its region's end {e:#x}");
+                    cp.run(addr, size)
+                }
                 None => cp.run(addr, size),
             }
             if cp.rewind_sub_pending() {
                 return;
             }
-            if let Some((j, a)) = cp.take_rewind() {
+            if let Some((j, a, e)) = cp.take_rewind() {
                 i = j;
-                from = Some(a);
+                from = Some((a, e));
                 continue;
             }
             if let Some(&h) = batch.hashes.get(i) {
@@ -4233,6 +4264,14 @@ pub fn status_ex(with_stacks: bool) -> String {
     let grown = shaders::OPEN_GROWN.each_ref().map(|c| c.load(Ordering::Relaxed));
     if grown != [0; 2] {
         s.push_str(&format!("    buffers whose length the GPU reads, longer than they are bound: {} bound up to their length (`tune open_grow`), {} of a length past belief left as they were\n", grown[0], grown[1]));
+    }
+    let merged = exec::ADDRESS_MERGES.load(Ordering::Relaxed);
+    if merged != 0 {
+        s.push_str(&format!("    shadows merged before a program that reads memory at addresses of its own: {merged} times\n"));
+    }
+    let capped = shaders::COUNT_CAPPED.load(Ordering::Relaxed);
+    if capped != 0 {
+        s.push_str(&format!("    buffers whose count from memory was past belief, bound with 64 MiB (`tune count_cap`): {capped}\n"));
     }
     if odd != 0 {
         s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));

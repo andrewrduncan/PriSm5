@@ -11,9 +11,9 @@
 //!   the isolated new game and the level tour. It writes `<root>/status.txt` (the stage, its number
 //!   and progress file) and pauses on SIGTERM (Stop). Pressing Prepare again resumes: completed
 //!   tour stages are kept, and what the store holds is skipped in moments.
-//! - **Windows:** `prism5.exe --precompile-all <threads> --progress <shaders>/setup-prepare.progress`
-//!   (the chosen game from game.txt), stopped through `<progress>.stop`, resumed the same way. The
-//!   level tour stays the Windows launcher's for now.
+//! - **Windows:** `prism5.exe --app <game> --precompile-all <threads> --progress
+//!   <shaders>/setup-prepare.progress`, stopped through `<progress>.stop`, resumed the same way.
+//!   The level tour (the Windows game's `--prepare-play`) is not run from here yet.
 //!
 //! The result is the runtime's `prepared.txt` in the shaders folder (programs, of which skipped
 //! because the store held them, and failed). The setup app's own choices and the last run are kept
@@ -192,7 +192,7 @@ pub fn command(paths: &Paths, r: &Request) -> std::process::Command {
     cmd
 }
 
-/// SIGINT and SIGTERM taken as Stop by a preparation without the window (`prism5-setup
+/// SIGINT and SIGTERM taken as Stop by a preparation without the window (`prism5-os
 /// --prepare`): the flag it returns is set, and the caller stops its job, which then pauses as
 /// the window's Stop does (without it, a SIGTERM ended this process and left the runtime
 /// preparing unattended). Windows: Ctrl+C reaches the runtime in the same console itself.

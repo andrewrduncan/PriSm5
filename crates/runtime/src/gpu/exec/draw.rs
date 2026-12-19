@@ -104,6 +104,10 @@ pub(super) fn steps_split_line() -> String {
 /// instance), none of the last eight pairs].
 static PAIR_CENSUS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// Buffer-delta draws whose rendering instance had ended by the time they were recorded
+/// (`draw_inner`): begun again for them.
+static DELTA_AGAIN: AtomicU64 = AtomicU64::new(0);
+
 /// What a full draw's targets, pipeline and hazard check gave, that a
 /// buffer-delta draw right after it takes over (`DrawDelta`).
 #[derive(Clone, Copy)]
@@ -181,6 +185,8 @@ pub(super) struct DrawDelta {
 #[derive(Default)]
 struct BoundImages {
     imgs: Vec<(u32, hal::DescKind, hal::ImageBinding)>,
+    /// Its image tables (`table_delta_on`).
+    img_arrays: Vec<(u32, hal::DescKind, Vec<hal::ImageBinding>)>,
     images: Vec<hal::Image>,
     stencil_views: Vec<hal::Image>,
 }
@@ -215,6 +221,7 @@ impl DrawDelta {
     pub(super) fn bind_into(&self, k: usize, b: &mut Bound) {
         let s = &self.bind[k];
         b.imgs.extend_from_slice(&s.imgs);
+        b.img_arrays.extend_from_slice(&s.img_arrays);
         b.images.extend_from_slice(&s.images);
         b.stencil_views.extend_from_slice(&s.stencil_views);
     }
@@ -223,12 +230,24 @@ impl DrawDelta {
     fn bind_same(&self, k: usize, b: &Bound) -> bool {
         let s = &self.bind[k];
         let info = |x: &(u32, hal::DescKind, hal::ImageBinding)| (x.0, x.1, hal::binding_key(&x.2));
-        s.imgs.iter().map(info).eq(b.imgs.iter().map(info)) && s.images == b.images && s.stencil_views == b.stencil_views
+        let table = |x: &(u32, hal::DescKind, Vec<hal::ImageBinding>)| (x.0, x.1, x.2.iter().map(hal::binding_key).collect::<Vec<_>>());
+        s.imgs.iter().map(info).eq(b.imgs.iter().map(info)) && s.img_arrays.iter().map(table).eq(b.img_arrays.iter().map(table)) && s.images == b.images && s.stencil_views == b.stencil_views
     }
 }
 
-/// The stages' image and sampler resources (stage << 16 | resource, the
-/// descriptor's words), into `out`: false with an image table.
+/// `DS_TABLE_DELTA=1` (off by default): draws whose stages have an image table can be buffer-delta
+/// draws too, when every entry is the draw before's. Their tables are bound again without a lookup
+/// when they came from the view memo (`tune table_views`), else looked up as for any draw.
+/// Wolverine: nearly every draw has a table, and about half of the descriptor sets written differ
+/// from the one before them in buffers only.
+fn table_delta_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TABLE_DELTA").ok().as_deref() == Some("1"))
+}
+
+/// The stages' image and sampler resources (stage << 16 | resource, for an image table's entry k
+/// also (k + 1) << 20; the descriptor's words), into `out`: false with an image table, unless
+/// `table_delta_on`.
 fn image_sig(stages: [Option<&Prepared>; 2], out: &mut Vec<(u32, [u32; 8])>) -> bool {
     out.clear();
     for (k, p) in stages.iter().enumerate() {
@@ -238,6 +257,10 @@ fn image_sig(stages: [Option<&Prepared>; 2], out: &mut Vec<(u32, [u32; 8])>) -> 
             match r {
                 Resolved::Image(t) => out.push((at, t.raw)),
                 Resolved::Sampler(w) => out.push((at | 1 << 31, [w[0], w[1], w[2], w[3], 0, 0, 0, 0])),
+                Resolved::ImageTable(e) if table_delta_on() => {
+                    // (Null entries by their absence.)
+                    out.extend(e.iter().enumerate().filter_map(|(n, t)| t.as_ref().map(|t| (at | (n as u32 + 1) << 20, t.raw))));
+                }
                 Resolved::ImageTable(_) => return false,
                 _ => {}
             }
@@ -296,8 +319,8 @@ pub(super) fn delta_line() -> String {
         String::new()
     };
     empty + &format!(
-        "    buffer-delta draws: {} of {} candidates (refused: modes {}, translations or indices {}, images or samplers {}, image lookups {}, clears or reloads pending {}, textures {}, rendering instance {}); stages binding the draw before's images and samplers {}, looking them up {}{verified}{costs}\n",
-        d[1], d[0], d[2], d[3], d[4], d[5], d[6], d[7], d[8], b[0], b[1]
+        "    buffer-delta draws: {} of {} candidates (refused: modes {}, translations or indices {}, images or samplers {}, image lookups {}, clears or reloads pending {}, textures {}, rendering instance {}; {} with the instance begun again); stages binding the draw before's images and samplers {}, looking them up {}{verified}{costs}\n",
+        d[1], d[0], d[2], d[3], d[4], d[5], d[6], d[7], d[8], DELTA_AGAIN.load(Relaxed), b[0], b[1]
     )
 }
 
@@ -4216,10 +4239,17 @@ impl Exec {
         }
         let t_bind = since(t0);
         // (A buffer-delta draw keeps the instance: the draw before it
-        // neither sampled nor stored an attachment of it.)
+        // neither sampled nor stored an attachment of it. Unless its own preparation ended it: a
+        // batch without room left for it is submitted (`reserve`), and the next command buffer
+        // has neither the instance nor any dynamic state. Both are made again then, as a full
+        // draw's.)
+        let ended = self.rendering.is_none();
+        if ended && delta.is_some() {
+            DELTA_AGAIN.fetch_add(1, Ordering::Relaxed);
+        }
         if fg_composite { self.end_rendering(); }
         let mut touches = true;
-        if delta.is_none() {
+        if delta.is_none() || ended {
             // Rendering instance: reuse it while the attachments stay the same
             // and no attachment is both written and sampled in it (Vulkan's
             // rule for an image that is an attachment and a descriptor at once;
@@ -4265,7 +4295,7 @@ impl Exec {
             if super::super::passmap::armed() {
                 super::super::passmap::draw(&self.name, vs.addr, ps.as_ref(), &colors, &depth, !same);
             }
-            if (!same || feedback) && expect.is_some() {
+            if (!same || feedback) && !ended && expect.is_some() {
                 delta_mismatch(3, vs.addr, ps_addr);
             }
             if samples_attachment && same {
@@ -4383,7 +4413,7 @@ impl Exec {
             }
             super::bind_descriptors(cmd, hal::BindPoint::Graphics, layout, set, &bounds, &mut dc.pushed[0], rebound);
             super::push_sgpr_bases(cmd, layout, false, &bounds);
-            if delta.is_none() {
+            if delta.is_none() || ended {
                 let mut sc = hal::Rect { x: x0, y: y0, width: (x1 - x0) as u32, height: (y1 - y0) as u32 };
                 // Diagnosis (control `tiny <ps>`): those draws cover one pixel
                 // (their vertex work stays, pixel work goes).
@@ -4543,7 +4573,7 @@ impl Exec {
                     return Ok(true);
                 }
             }
-            if dyn_before.is_some_and(|b| b != dc.sig()) {
+            if !ended && dyn_before.is_some_and(|b| b != dc.sig()) {
                 delta_mismatch(4, vs.addr, ps_addr);
             }
             let base_vertex = a.base_vertex.unwrap_or(indx_offset(cp));
@@ -4757,6 +4787,8 @@ impl Exec {
                     let s = &mut self.delta.bind[k];
                     s.imgs.clear();
                     s.imgs.extend_from_slice(&b.imgs);
+                    s.img_arrays.clear();
+                    s.img_arrays.extend_from_slice(&b.img_arrays);
                     s.images.clear();
                     s.images.extend_from_slice(&b.images);
                     s.stencil_views.clear();

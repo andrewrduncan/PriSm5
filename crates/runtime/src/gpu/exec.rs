@@ -1015,6 +1015,7 @@ fn reap_spans() {
     reap_dead_spans();
     import_age_census();
     evict_cold_imports();
+    give_back_guest();
     let t_spans = t.elapsed();
     reap_dead_images();
     reap_dead_pipes();
@@ -1373,6 +1374,60 @@ fn stored_range(plan: &rdna::analysis::Plan, i: usize, res: &Resolved, base: u64
         Some((a, b)) if plain && b as u64 <= size && *ON.get_or_init(|| std::env::var("DS_STORE_SPANS").ok().as_deref() != Some("0")) => (base + a as u64, (b - a) as u64),
         _ => (base, size),
     }
+}
+
+/// The memory a written buffer reaches: (address, bytes). One without a size reaches to the end of
+/// its mapping (at most `UNBOUNDED_MAX`), one past its mapping to that end.
+fn written_view(res: &Resolved) -> Option<(u64, u64)> {
+    let (base, size) = match res {
+        Resolved::Buffer(v) => (v.base, v.byte_size()),
+        Resolved::Global(a, n) => (*a, *n),
+        _ => return None,
+    };
+    let size = size.unwrap_or_else(|| {
+        let n = mapping(base).map_or(0, |(_, e)| (e - base).min(UNBOUNDED_MAX));
+        match crate::engine::record_extent(base) {
+            Some(e) if super::tune::unb_bound() => n.min(e - base),
+            _ => n,
+        }
+    });
+    let size = match mapped_short(base, base.saturating_add(size)) {
+        Some(Some(end)) if size > 0 && end > base => end - base,
+        _ => size,
+    };
+    (size > 0).then_some((base, size))
+}
+
+/// The range (start, end) of a dispatch's written buffers that overlap `mine`, directly or through
+/// one another, with it; None: none of `others` does. (Each is (address, bytes).) Such buffers are
+/// one memory to the program, so they share one working copy (`Exec::bind_stage`).
+fn alias_window(mine: (u64, u64), others: &[(u64, u64)]) -> Option<(u64, u64)> {
+    let (mut lo, mut hi) = (mine.0, mine.0.saturating_add(mine.1));
+    let mut met = false;
+    loop {
+        let was = (lo, hi);
+        for &(a, n) in others {
+            if n > 0 && a < hi && lo < a.saturating_add(n) {
+                met = true;
+                (lo, hi) = (lo.min(a), hi.max(a.saturating_add(n)));
+            }
+        }
+        if was == (lo, hi) {
+            return met.then_some(was);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn written_buffers_over_each_other_are_one_window() {
+    // GTA VI's tree builder: the nodes, and the same nodes from their fourth dword on.
+    let (nodes, links) = ((0x1000, 0x400), (0x100c, 0x400));
+    assert_eq!(alias_window(nodes, &[links, (0x9000, 64)]), Some((0x1000, 0x140c)));
+    assert_eq!(alias_window(links, &[nodes, (0x9000, 64)]), Some((0x1000, 0x140c)));
+    // Through one another; side by side is apart.
+    assert_eq!(alias_window((0, 8), &[(12, 8), (4, 12)]), Some((0, 20)));
+    assert_eq!(alias_window((0, 8), &[(8, 8), (16, 0)]), None);
 }
 
 /// Whether a program that writes `stored` of a buffer bound as `whole` (`stored_range`) also reads
@@ -2166,6 +2221,20 @@ fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usize)> {
     Some((start.max(lo), end.min(hi), n))
 }
 
+/// What a binding read as zeros is told once by: the program, the resource and its range, for one
+/// at address 0 (a buffer the program does without) whatever its size.
+fn zeros_key(program: u64, resource: usize, base: u64, size: u64) -> (u64, usize, u64, u64) {
+    (program, resource, base, if base == 0 { 0 } else { size })
+}
+
+#[cfg(test)]
+#[test]
+fn absent_buffers_are_told_once_whatever_their_size() {
+    assert_eq!(zeros_key(0x80a555f00, 2, 0, 40), zeros_key(0x80a555f00, 2, 0, 1396));
+    assert_ne!(zeros_key(0x80a555f00, 2, 0, 40), zeros_key(0x80a555f00, 4, 0, 40));
+    assert_ne!(zeros_key(0x80a555f00, 2, 0x1000, 40), zeros_key(0x80a555f00, 2, 0x1000, 80));
+}
+
 /// Why guest [base, base+size) cannot be imported (diagnostics).
 fn unmapped_reason(base: u64, size: u64) -> String {
     let st = crate::mem::MEM.lock();
@@ -2267,7 +2336,31 @@ pub(super) enum Missed {
     Window,
     /// Nothing the title has mapped: the shader computed a wrong address.
     Unmapped,
+    /// Address space the title reserved, with no memory behind it now (never mapped, or taken
+    /// away again): the shader read what the title does not have there.
+    Reserved,
+    /// Mapped without access.
+    NoAccess,
+    /// Usable memory whose import failed.
     Failed,
+}
+
+/// Why memory of this kind and protection cannot be imported, if so.
+fn missed_unusable(kind: crate::mem::VmaKind, prot: u32) -> Option<Missed> {
+    match (kind, prot) {
+        (crate::mem::VmaKind::Reserved, _) => Some(Missed::Reserved),
+        (_, 0) => Some(Missed::NoAccess),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_missed_page_says_why_it_cannot_be_imported() {
+    use crate::mem::VmaKind;
+    assert_eq!(missed_unusable(VmaKind::Reserved, 0), Some(Missed::Reserved));
+    assert_eq!(missed_unusable(VmaKind::Direct, 0), Some(Missed::NoAccess));
+    assert_eq!(missed_unusable(VmaKind::Direct, 0x33), None);
 }
 
 /// Imports the guest memory around `a` (a page shaders read through the guest page table
@@ -2278,7 +2371,10 @@ pub(super) fn import_missed(a: u64) -> Missed {
         return Missed::Window;
     }
     let lo = a & !0xFFFF;
-    let Some(v) = crate::mem::MEM.lock().find(a).map(|v| (v.start, v.end())) else { return Missed::Unmapped };
+    let Some((v, why)) = crate::mem::MEM.lock().find(a).map(|v| ((v.start, v.end()), missed_unusable(v.kind, v.prot))) else { return Missed::Unmapped };
+    if let Some(why) = why {
+        return why;
+    }
     let (s, e) = (lo.max(v.0), (lo + 0x1_0000).min(v.1));
     if e > s && import_span(s, e - s).is_some() { Missed::Imported } else { Missed::Failed }
 }
@@ -3285,6 +3381,11 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
 #[track_caller]
 fn span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
     revalidate_spans();
+    // (A buffer a program does without, at address 0: nothing is mapped there, and asking took
+    // the memory table's lock at each dispatch, also while the title remaps.)
+    if base < 1 << 16 {
+        return None;
+    }
     let generation = CACHE_GEN.load(Ordering::Acquire);
     let end = base.saturating_add(size);
     let hit = span_cached(generation, base, end);
@@ -3472,7 +3573,7 @@ pub static COLD_EVICTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// card); dropping the coldest down to 2.5 GiB below the budget each second, a target out of
 /// reach, dropped 13.9 GB and froze it for 9.4 s.
 ///
-/// The margins grow with the heap (`host_margins`): a tenth of the budget, at least those 1 GiB
+/// The margins grow with the heap (`host_margins`): a share of the budget, at least those 1 GiB
 /// (1.5 and 0.5 below). With a 15.5 GiB GTT (32 GB PCs) 1 GiB was not enough: Demon's Souls held
 /// 14.4-15.0 GiB of it for twenty minutes and a submission failed ("Not enough memory for
 /// command submission", the device lost) 790 MiB short of the budget (2026-12-13, RX 9070 XT).
@@ -3480,9 +3581,12 @@ const HOST_ROOM: u64 = 1 << 30;
 const HOST_TARGET: u64 = 1536 << 20;
 const HOST_URGENT: u64 = 512 << 20;
 
+/// A sixth since 2026-12-18: what the kernel moves out of video memory lands in the GTT on top of
+/// this process's own (1.3 GiB within 15 s on a 12 GB RX 6700 XT, whose GTT had 1.4 left).
+///
 /// (room, target, urgent) for a host heap budget of `budget` bytes (`HOST_ROOM`).
 fn host_margins(budget: u64) -> (u64, u64, u64) {
-    let room = (budget / 10).max(HOST_ROOM);
+    let room = (budget / 6).max(HOST_ROOM);
     (room, room + (HOST_TARGET - HOST_ROOM) * room / HOST_ROOM, (HOST_URGENT * room / HOST_ROOM).max(HOST_URGENT))
 }
 
@@ -3490,6 +3594,75 @@ fn host_margins(budget: u64) -> (u64, u64, u64) {
 fn evict_cold_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_EVICT_COLD").ok().as_deref() != Some("0"))
+}
+
+/// Which import windows to drop to free `want` bytes or, short of that, all that can be. Each
+/// window: the shared memories it holds (id, bytes) and the flips it has gone unused, None while it
+/// may not go. Windows bound into one shared memory (a dma-buf chunk, `hal::shared_memories`) free
+/// it only all together: a chunk goes whole, when every window in it may, its bytes counted once;
+/// one window still in use keeps it, and dropping its cold neighbours would free nothing
+/// (2026-12-13: 9.2 GB of windows dropped in a 20-minute session while the heap stayed within
+/// 1 GiB of its budget). The chunks longest unused go first.
+fn chunks_to_drop(windows: &[(&[(u64, u64)], Option<u32>)], want: u64) -> (Vec<usize>, u64) {
+    // Per chunk: its bytes, its latest use (None: kept), its windows.
+    let mut chunks: std::collections::HashMap<u64, (u64, Option<u32>, Vec<usize>)> = std::collections::HashMap::new();
+    for (i, &(held, idle)) in windows.iter().enumerate() {
+        for &(id, bytes) in held {
+            let e = chunks.entry(id).or_insert((bytes, Some(u32::MAX), Vec::new()));
+            e.1 = e.1.zip(idle).map(|(a, b)| a.min(b));
+            e.2.push(i);
+        }
+    }
+    let mut order: Vec<(u32, u64, u64)> = chunks.iter().filter_map(|(&id, e)| Some((e.1?, id, e.0))).collect();
+    order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let (mut out, mut sum) = (Vec::new(), 0u64);
+    for (_, id, bytes) in order {
+        if sum >= want {
+            break;
+        }
+        sum += bytes;
+        out.extend_from_slice(&chunks[&id].2);
+    }
+    // (A window over several chosen chunks once.)
+    out.sort_unstable();
+    out.dedup();
+    (out, sum)
+}
+
+#[test]
+fn chunks_go_whole_and_coldest_first() {
+    const M: u64 = 1 << 20;
+    let (a, b, c, ab) = ([(1, 64 * M)], [(2, 64 * M)], [(3, 64 * M)], [(1, 64 * M), (2, 64 * M)]);
+    let w: Vec<(&[(u64, u64)], Option<u32>)> = vec![(&a, Some(900)), (&b, Some(700)), (&c, Some(800)), (&c, None)];
+    assert_eq!(chunks_to_drop(&w, 1), (vec![0], 64 * M));
+    assert_eq!(chunks_to_drop(&w, u64::MAX), (vec![0, 1], 128 * M), "a chunk with a window in use stays");
+    // A window over two chunks, in use, keeps both; unused it goes once.
+    let w: Vec<(&[(u64, u64)], Option<u32>)> = vec![(&a, Some(900)), (&ab, None), (&c, Some(650))];
+    assert_eq!(chunks_to_drop(&w, u64::MAX), (vec![2], 64 * M));
+    let w: Vec<(&[(u64, u64)], Option<u32>)> = vec![(&a, Some(900)), (&ab, Some(700))];
+    assert_eq!(chunks_to_drop(&w, u64::MAX), (vec![0, 1], 128 * M));
+}
+
+/// The most import memory ageing frees a pass, a second apart (`import_trim_flips`).
+const TRIM_PASS: u64 = 1 << 30;
+/// How long an import goes unused before ageing drops it (dma-bufs; `import_trim_flips`).
+const TRIM_SECS: u64 = 60;
+
+/// The flips of the last `secs` seconds (None: not running that long). Asked once a second or so.
+pub(super) fn flips_in(secs: u64) -> Option<u64> {
+    static SEEN: Mutex<std::collections::VecDeque<(std::time::Instant, u64)>> = Mutex::new(std::collections::VecDeque::new());
+    const KEPT: u64 = 600;
+    let secs = secs.min(KEPT - 10);
+    let (now, flip) = (std::time::Instant::now(), super::FRAMES.load(Ordering::Relaxed));
+    let mut g = SEEN.lock();
+    if g.back().is_none_or(|l| now.duration_since(l.0).as_millis() >= 500) {
+        g.push_back((now, flip));
+    }
+    while g.front().is_some_and(|f| now.duration_since(f.0).as_secs() > KEPT) {
+        g.pop_front();
+    }
+    let i = g.partition_point(|x| now.duration_since(x.0).as_secs() >= secs);
+    Some(flip.saturating_sub(g.get(i.checked_sub(1)?)?.1))
 }
 
 /// How long a window must have gone unused to be dropped by `evict_cold_imports` (and by every
@@ -3522,7 +3695,8 @@ fn import_cap() -> usize {
 /// Imports dropped for their number (`import_cap`): [windows, bytes, passes that dropped some].
 pub static COUNT_EVICTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// `DS_IMPORT_TRIM=<flips>` (default off, 0): every second the listed imports none of whose
+/// `DS_IMPORT_TRIM=<flips>` (0: off; by default the flips of `TRIM_SECS` where guest memory goes
+/// to the GPU as dma-bufs, off elsewhere): every second the listed imports none of whose
 /// windows was used for that many flips (nor by a batch still open: `window_cold`) are dropped,
 /// whatever the heap, as `evict_cold_imports` drops them when it runs short; their pages are
 /// imported again at their next use. Imports pin the title's pages for the GPU (on a Mac a
@@ -3530,8 +3704,13 @@ pub static COUNT_EVICTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// about 1.6 GB of the ~5.4 GB pinned in play sits unused for 600 flips or more (2026-12-11). At
 /// least `EVICT_COLD_FLIPS`.
 fn import_trim_flips() -> u32 {
-    static F: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *F.get_or_init(|| std::env::var("DS_IMPORT_TRIM").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |f| if f == 0 { 0 } else { f.max(EVICT_COLD_FLIPS) }))
+    static F: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let set = *F.get_or_init(|| std::env::var("DS_IMPORT_TRIM").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|f| if f == 0 { 0 } else { f.max(EVICT_COLD_FLIPS) }));
+    #[cfg(all(gpu_vulkan, target_os = "linux"))]
+    let aged = || if super::vk::hostmem::dmabuf::active() { flips_in(TRIM_SECS).map_or(0, |f| (f as u32).max(EVICT_COLD_FLIPS)) } else { 0 };
+    #[cfg(not(all(gpu_vulkan, target_os = "linux")))]
+    let aged = || 0;
+    set.unwrap_or_else(aged)
 }
 
 /// Imports dropped for being unused (`import_trim_flips`): [windows, bytes, passes that dropped
@@ -3558,6 +3737,27 @@ fn note_trim_reimport(base: u64, end: u64, took: std::time::Duration) {
     TRIM_REIMPORTS[2].fetch_max(ns, Ordering::Relaxed);
     if n < 10 || n % 100 == 0 || ns > 5_000_000 {
         crate::info!("gpu: pages the trim dropped imported again ({:#x}..{:#x}, {:.2} ms; {} so, longest {:.2} ms)", base, end, ns as f64 / 1e6, n + 1, TRIM_REIMPORTS[2].load(Ordering::Relaxed) as f64 / 1e6);
+    }
+}
+
+/// Four times a second, while memory is wanted (`sections::want_back`): pages of memory the title
+/// released leave RAM (`sections::give_back`), up to 64 MiB a turn (MB-14: a turn shuts imports
+/// out a step at a time and holds up this thread). On machines with memory to spare they stay, as
+/// pages made again at the next use cost a recording thread ~21 ms per 256 MiB (MB-15).
+fn give_back_guest() {
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    {
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        {
+            let mut l = LAST.lock();
+            if l.is_some_and(|t| t.elapsed().as_millis() < 250) {
+                return;
+            }
+            *l = Some(std::time::Instant::now());
+        }
+        if crate::sections::want_back() {
+            super::vk::hostmem::dmabuf::give_back(64 << 20);
+        }
     }
 }
 
@@ -3610,7 +3810,7 @@ fn evict_cold_imports() {
     }
     // (What to drop: down to the target; trimming, every one unused for `trim` flips.)
     let excess = if short { used.saturating_add(target).saturating_sub(budget) } else { 0 };
-    let mut flips = if trimming { trim } else if used.saturating_add(urgent) > budget { EVICT_MIN_FLIPS } else { EVICT_COLD_FLIPS };
+    let flips = if trimming { trim } else if used.saturating_add(urgent) > budget { EVICT_MIN_FLIPS } else { EVICT_COLD_FLIPS };
     // (A new generation each pass: windows used before it and batches begun after it then
     // differ, as they do after any burial, so a window cold now is droppable at the next pass
     // once the batches open now are submitted.)
@@ -3623,68 +3823,70 @@ fn evict_cold_imports() {
         return;
     }
     let importing: Vec<(u64, u64)> = IMPORTING.lock().iter().map(|m| (m.start, m.end)).collect();
+    let droppable = |s: &Span, flips: u32| s.valid && window_cold(s.start, s.end, flips, oldest_open) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b);
+    // By what dropping frees (`chunks_to_drop`). When the coldest (`flips`) free less than wanted,
+    // the less cold go too, down to `EVICT_MIN_FLIPS`; ageing takes `TRIM_PASS` a pass.
+    let by_chunk = |g: &[Span], chunks: &HashMap<(u64, hal::Buffer), Vec<(u64, u64)>>| {
+        let want = if trimming { TRIM_PASS } else { excess };
+        let held: Vec<Vec<(u64, u64)>> = g
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                // (One listed since is in use, and its chunk stays with it whatever is dropped.)
+                let v = chunks.get(&(s.start, s.buffer)).cloned().unwrap_or_default();
+                if v.is_empty() { vec![(u64::MAX - i as u64, s.end - s.start)] } else { v }
+            })
+            .collect();
+        let pick = |f: u32| {
+            let windows: Vec<(&[(u64, u64)], Option<u32>)> = g.iter().zip(&held).map(|(s, h)| (&h[..], droppable(s, f).then(|| window_idle(s.start, s.end)))).collect();
+            chunks_to_drop(&windows, want)
+        };
+        let (chosen, sum) = pick(flips);
+        if sum >= want || !short || EVICT_MIN_FLIPS >= flips {
+            return (chosen, sum, flips);
+        }
+        let (chosen, sum) = pick(EVICT_MIN_FLIPS);
+        (chosen, sum, EVICT_MIN_FLIPS)
+    };
+    // (Cold windows in chunks that others keep are there at every pass: the write lock only when
+    // some chunk can go.)
+    // (Each window's chunks asked for with the list unlocked: that takes the chunk list's lock,
+    // which is held while one is imported, and whoever waited for this list would wait too.)
+    let (picked, freed, came_to) = if short || trimming {
+        let windows: Vec<_> = spans_read().iter().map(|s| (s.start, s.buffer, s.mem)).collect();
+        let chunks = windows.into_iter().map(|(a, b, m)| ((a, b), hal::shared_memories(b, m))).collect();
+        let g = spans_read();
+        let (c, sum, f) = by_chunk(&g, &chunks);
+        if c.is_empty() {
+            return;
+        }
+        (c.into_iter().map(|i| (g[i].start, g[i].buffer)).collect(), sum, f)
+    } else {
+        (std::collections::HashSet::new(), 0, flips)
+    };
     let mut g = SPANS.write();
     // (The cold ones by their windows' last use, the oldest first, up to `excess` bytes; taken out
     // by descending index, so that each `swap_remove` moves only an element not chosen.)
-    let droppable = |s: &Span, flips: u32| s.valid && window_cold(s.start, s.end, flips, oldest_open) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b);
     let mut cand: Vec<(u32, usize)> = g.iter().enumerate().filter(|(_, s)| droppable(s, flips)).map(|(i, s)| (window_idle(s.start, s.end), i)).collect();
     cand.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     let mut chosen: Vec<usize> = Vec::new();
     let mut sum = 0u64;
-    if short && !trimming {
-        // Short of room: by what dropping frees. Windows bound into one shared memory (a dma-buf
-        // chunk, `hal::shared_memory`) free it only all together: a chunk goes whole, when every
-        // window in it is droppable, its bytes counted once; one window still in use keeps it, and
-        // dropping its cold neighbours would free nothing (2026-12-13: 9.2 GB of windows dropped
-        // in a 20-minute session while the heap stayed within 1 GiB of its budget). When the
-        // coldest (`flips`) free less than wanted, the less cold go too, down to `EVICT_MIN_FLIPS`.
-        let mut groups: std::collections::HashMap<u64, (u64, u32, Vec<usize>, bool)> = std::collections::HashMap::new();
-        let mut steps = vec![flips];
-        if EVICT_MIN_FLIPS < flips {
-            steps.push(EVICT_MIN_FLIPS);
-        }
-        for &f in &steps {
-            groups.clear();
-            for (i, s) in g.iter().enumerate() {
-                let drop = droppable(s, f);
-                let own = hal::shared_memory(s.mem).unwrap_or((u64::MAX - i as u64, s.end - s.start));
-                // (A sparse window holds several chunks: it keeps each, or goes with each.)
-                for (key, bytes) in std::iter::once(own).chain(hal::shared_extra(s.buffer).into_iter().filter_map(hal::shared_memory)) {
-                    let e = groups.entry(key).or_insert((bytes, u32::MAX, Vec::new(), true));
-                    if drop {
-                        e.1 = e.1.min(window_idle(s.start, s.end));
-                        e.2.push(i);
-                    } else {
-                        e.3 = false;
-                    }
-                }
-            }
-            let free: u64 = groups.values().filter(|e| e.3 && !e.2.is_empty()).map(|e| e.0).sum();
-            flips = f;
-            if free >= excess {
-                break;
-            }
-        }
-        let mut order: Vec<&(u64, u32, Vec<usize>, bool)> = groups.values().filter(|e| e.3 && !e.2.is_empty()).collect();
-        order.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        for e in order {
-            if sum >= excess && chosen.len() >= over_count {
-                break;
-            }
-            sum += e.0;
-            chosen.extend_from_slice(&e.2);
-        }
+    if short || trimming {
+        // (Those still listed and still cold: used meanwhile, one stays, and its chunk with it.)
+        chosen = g.iter().enumerate().filter(|(_, s)| picked.contains(&(s.start, s.buffer)) && droppable(s, came_to)).map(|(i, _)| i).collect();
+        sum = freed;
         // (For the report: the droppable windows at the age it came down to.)
-        cand = g.iter().enumerate().filter(|(_, s)| droppable(s, flips)).map(|(i, s)| (window_idle(s.start, s.end), i)).collect();
+        cand = g.iter().enumerate().filter(|(_, s)| droppable(s, came_to)).map(|(i, s)| (window_idle(s.start, s.end), i)).collect();
     } else {
         for &(_, i) in &cand {
-            if !trimming && sum >= excess && chosen.len() >= over_count {
+            if sum >= excess && chosen.len() >= over_count {
                 break;
             }
             sum += g[i].end - g[i].start;
             chosen.push(i);
         }
     }
+    let flips = came_to;
     chosen.sort_unstable_by(|a, b| b.cmp(a));
     // (A sparse window is in the group of each of its chunks.)
     chosen.dedup();
@@ -3705,7 +3907,7 @@ fn evict_cold_imports() {
     DROP_GEN.fetch_add(1, Ordering::AcqRel);
     CACHE_GEN.fetch_add(1, Ordering::AcqRel);
     drop(g);
-    let bytes: u64 = if short && !trimming { sum } else { dead.iter().map(|d| d.end - d.start).sum() };
+    let bytes: u64 = if short || trimming { sum } else { dead.iter().map(|d| d.end - d.start).sum() };
     let n = dead.len() as u64;
     let counters = if short { &COLD_EVICTED } else if trimming { &TRIM_EVICTED } else { &COUNT_EVICTED };
     if trimming {
@@ -3716,7 +3918,7 @@ fn evict_cold_imports() {
     counters[1].fetch_add(bytes, Ordering::Relaxed);
     if trimming {
         if passes < 10 || passes % 100 == 0 {
-            crate::info!("gpu: {n} imports dropped unused for {flips}+ flips ({} MiB; DS_IMPORT_TRIM; pass {}, {} MiB in all)", bytes >> 20, passes + 1, TRIM_EVICTED[1].load(Ordering::Relaxed) >> 20);
+            crate::info!("gpu: {n} imports dropped unused for {flips}+ flips ({} MiB freed; DS_IMPORT_TRIM; pass {}, {} MiB in all)", bytes >> 20, passes + 1, TRIM_EVICTED[1].load(Ordering::Relaxed) >> 20);
         }
     } else if !short && (passes < 10 || passes % 100 == 0) {
         crate::info!("gpu: {n} cold imports dropped for their number ({listed} listed, at most {cap}; the coldest of {} unused {flips}+ flips, {} MiB; pass {})", cand.len(), bytes >> 20, passes + 1);
@@ -5888,17 +6090,26 @@ fn dispatch_barrier_diag() -> u64 {
     *M.get_or_init(|| std::env::var("DS_DISPATCH_BARRIER").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// `DS_WAIT_LAZY=1` (or `tune skip_free` 1, or 2 on the graphics queue): a wait on a label this batch writes asks for the
+/// `DS_WAIT_LAZY=1` (or `tune skip_free` 1 or 4, or 2 on the graphics queue): a wait on a label this batch writes asks for the
 /// barrier ([`lazy_barriers`]) instead of recording it at once.
 fn wait_lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    super::tune::skip_free() == 1 || *ON.get_or_init(|| std::env::var("DS_WAIT_LAZY").ok().as_deref() == Some("1"))
+    matches!(super::tune::skip_free(), 1 | 4) || *ON.get_or_init(|| std::env::var("DS_WAIT_LAZY").ok().as_deref() == Some("1"))
 }
 
 /// `tune eop_marker`: end-of-pipe labels after dispatches are written with
-/// VK_AMD_buffer_marker where the driver has it.
+/// VK_AMD_buffer_marker where the driver has it (Vulkan only: Metal has no buffer marker).
 fn eop_marker() -> bool {
-    super::tune::eop_marker() && super::vk::ctx().marker.is_some()
+    super::tune::eop_marker() && eop_marker_device()
+}
+
+#[cfg(gpu_vulkan)]
+fn eop_marker_device() -> bool {
+    super::vk::ctx().marker.is_some()
+}
+#[cfg(not(gpu_vulkan))]
+fn eop_marker_device() -> bool {
+    false
 }
 
 fn lazy_barriers() -> bool {
@@ -5984,6 +6195,7 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
         super::pagetable::pending_for(seq, XQ_SUBMITTED.load(Ordering::Acquire))?
     };
     super::images::flush_uploads();
+    note_unstamped(seq, table.is_some());
     SUBMIT_KIND.with(|k| k.set(if xpre.is_some() { 1 } else if wait > 0 { 2 } else { 0 }));
     let tl = hal::timelines();
     let mut wait = wait;
@@ -6346,12 +6558,13 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 }
             }
             let (seq, s) = &specs[i];
+            let waits = waits_open(s.xwait, s.wait, s.cpu_wait);
             if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
                 fail(e, &s.name);
             }
             if !s.on_c {
                 LAST_MAIN_SUBMITTED.fetch_max(*seq, Ordering::Relaxed);
-                note_main_submission(*seq);
+                note_main_submission(*seq, waits);
             }
             i = j;
             continue;
@@ -6363,11 +6576,12 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 replay_main(l, specs[i].1.pre.is_some());
             }
             let (seq, s) = &specs[i];
+            let waits = waits_open(s.xwait, s.wait, s.cpu_wait);
             if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
                 fail(e, &s.name);
             }
             LAST_MAIN_SUBMITTED.fetch_max(*seq, Ordering::Relaxed);
-            note_main_submission(*seq);
+            note_main_submission(*seq, waits);
             FUSED[2].fetch_add(1, Ordering::Relaxed);
             i += 1;
             if j - i < 2 {
@@ -6398,6 +6612,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 }
             };
             super::images::flush_uploads();
+            note_unstamped(specs[i].0, table.is_some());
             let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
             let cmds: Vec<hal::CmdBuffer> = match group_pre {
                 Some(p) => table.into_iter().chain(p).chain([first_cmd]).collect(),
@@ -6408,12 +6623,13 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             let last = specs[j - 1].0;
             FUSED[0].fetch_add(1, Ordering::Relaxed);
             FUSED[1].fetch_add((j - i) as u64, Ordering::Relaxed);
+            let waits = waits_open(xwait, wait, 0);
             if let Err(e) = hal::submit_batches(&[(cmds.as_slice(), wait, last, if xwait > cdone { xwait } else { 0 })], None) {
                 fail(e, &specs[i].1.name);
                 return;
             }
             LAST_MAIN_SUBMITTED.fetch_max(last, Ordering::Relaxed);
-            note_main_submission(last);
+            note_main_submission(last, waits);
             i = j;
             continue;
         }
@@ -6433,6 +6649,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         // (Texture uploads recorded batched ahead of them, as `submit_batch`
         // has them: the batches may use those images.)
         super::images::flush_uploads();
+        note_unstamped(specs[i].0, table.is_some());
         let mut cmds: Vec<Vec<hal::CmdBuffer>> = specs[i..j].iter().map(|(_, s)| s.pre.into_iter().chain([s.cmd]).collect()).collect();
         if let Some(t) = table {
             cmds[0].insert(0, t);
@@ -6449,12 +6666,13 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             let last = specs[j - 1].0;
             COALESCED[2].fetch_add(1, Ordering::Relaxed);
             COALESCED[3].fetch_add((j - i) as u64, Ordering::Relaxed);
+            let waits = waits_open(xwait, wait, 0);
             if let Err(e) = hal::submit_batches(&[(all.as_slice(), wait, last, if xwait > cdone { xwait } else { 0 })], None) {
                 fail(e, &specs[i].1.name);
                 return;
             }
             LAST_MAIN_SUBMITTED.fetch_max(last, Ordering::Relaxed);
-            note_main_submission(last);
+            note_main_submission(last, waits);
             i = j;
             continue;
         }
@@ -6462,12 +6680,13 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         COALESCED[0].fetch_add(1, Ordering::Relaxed);
         COALESCED[1].fetch_add((j - i) as u64, Ordering::Relaxed);
         // (No fence: these signal the batch timeline, `submit_batch`.)
+        let waits = specs[i..j].iter().fold(0, |w, (_, s)| w | waits_open(s.xwait, s.wait, 0));
         if let Err(e) = hal::submit_batches(&list, None) {
             fail(e, &specs[i].1.name);
             return;
         }
         LAST_MAIN_SUBMITTED.fetch_max(specs[j - 1].0, Ordering::Relaxed);
-        note_main_submission(specs[j - 1].0);
+        note_main_submission(specs[j - 1].0, waits);
         i = j;
     }
 }
@@ -6484,7 +6703,10 @@ fn global_barrier(cmd: hal::CmdBuffer) {
 }
 
 /// SGPR data ring space per slot.
-const RING_SEG: u64 = 4 << 20;
+///
+/// 2 MiB since 2026-12-19 (4 before): of 473K batches of Demon's Souls 35 used over 1 MiB and none
+/// over 2; a command that does not fit submits the batch first (`fits` in `reserve`).
+pub(super) const RING_SEG: u64 = 2 << 20;
 /// A slot's SGPR data ring in video memory (`tune ring_vram`): its size,
 /// the most this process holds of them in the CPU-visible heap (its room
 /// kept at BAR_RESERVE, as the snapshots' is), and how much it holds.
@@ -8009,6 +8231,26 @@ const SHADOW_BYTES: u64 = 32 << 20;
 /// `DS_SLOT_SEGS=full` (boot; A/B): full size from the start.
 const SHADOW_INIT: u64 = 2 << 20;
 const PRE_INIT: u64 = 4 << 20;
+
+/// `PRE_INIT`, or `DS_PRE_SEG_KIB=<n>` (256 to 4096, a power of two from there up): GTA VI's 234
+/// slots held 936 MiB of batch-start copy segments, its compute queues' batches using 0.4 of their
+/// 4 MiB at most (v159a, 2026-12-19). An executor whose batches need more grows its own.
+fn pre_init() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_PRE_SEG_KIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(PRE_INIT, pre_init_of))
+}
+
+fn pre_init_of(kib: u64) -> u64 {
+    (kib.clamp(256, PRE_INIT >> 10) << 10).next_power_of_two()
+}
+
+#[cfg(test)]
+#[test]
+fn a_copy_segment_starts_within_bounds() {
+    assert_eq!(pre_init_of(0), 256 << 10);
+    assert_eq!(pre_init_of(600), 1 << 20);
+    assert_eq!(pre_init_of(1 << 40), PRE_INIT);
+}
 const SEG_DECAY: u32 = 256;
 /// Largest buffer shadowed by default (larger atomic targets stay in host
 /// memory; `tune shadow_max`).
@@ -8112,18 +8354,33 @@ static FED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// With `left` submitted batches unfinished: the microseconds an open batch records before it is
 /// sent to keep the GPU running (None: there is work enough). Sending one costs some 20 us here;
 /// left open until `tune label_latency`, batches of 2 ms were recorded with the GPU idle.
+/// `DS_FEED_AFTER=<idle us>,<one batch left us>` sets the two (defaults 50 and 300).
 fn feed_after(left: u64) -> Option<u64> {
+    static AFTER: std::sync::OnceLock<[u64; 2]> = std::sync::OnceLock::new();
+    let after = AFTER.get_or_init(|| {
+        let v: Vec<u64> = std::env::var("DS_FEED_AFTER").unwrap_or_default().split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        match v[..] {
+            [a, b] => [a, b],
+            _ => [50, 300],
+        }
+    });
     match left {
-        0 => Some(50),
-        1 => Some(300),
+        0 => Some(after[0]),
+        1 => Some(after[1]),
         _ => None,
     }
 }
 
-/// `DS_FEED_GPU=0`: batches end only at labels, waits and limits, as before 2026-12-17.
+/// Whether an open batch goes to a GPU about to run dry: where batches are cheap
+/// (`hal::Caps::cheap_batches`). `DS_FEED_GPU=0` or `=1` decides instead; with 0 batches end
+/// only at labels, waits and limits, as before 2026-12-17.
 fn feed_gpu() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_FEED_GPU").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| match std::env::var("DS_FEED_GPU").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => hal::caps().cheap_batches,
+    })
 }
 
 /// Images whose reload or fast clear is recorded in a batch not submitted yet, with the owning
@@ -8199,6 +8456,8 @@ pub fn label_unsubmitted(a: u64) -> bool {
 /// Resident shadows: bindings that reused one, read-only bindings served
 /// from one, merges, and merges forced before an in-place use.
 static SHADOWS_REUSED: AtomicU64 = AtomicU64::new(0);
+/// Written buffers of a dispatch bound in the working copy of another one that overlaps them.
+static SHADOWS_ALIASED: AtomicU64 = AtomicU64::new(0);
 /// Written-buffer shadows and the shared copies (`tune shadow_share`):
 /// [working copies shared after the merge, copies in from a shared copy, not
 /// shared: written in place meanwhile, CPU-written meanwhile, no entry].
@@ -8306,7 +8565,15 @@ pub(super) static INDEX_SNAP_BYTES: AtomicU64 = AtomicU64::new(0);
 /// driver logged an out-of-memory error and lost the GPU (FINDINGS.md
 /// 2026-11-10 evening). A batch's snapshots are small (~100 bytes on
 /// average; index buffers up to `snap_index`).
-const SNAP_SEG: u64 = 4 << 20;
+///
+/// 512 KiB since 2026-12-19 (4 MiB before, 456 MiB of system memory over all slots): no batch of
+/// Demon's Souls used over 128 KiB. A slot whose segment fills gets one of `SNAP_SEG_BIG` (the old
+/// size) at its next batch (`SNAPS_GROWN`): what did not fit is bound where it is (`SNAPS_FULL`), for
+/// constants the driver cannot import read as zeros (MB-12), so a title that needs more keeps it.
+pub(super) const SNAP_SEG: u64 = 512 << 10;
+const SNAP_SEG_BIG: u64 = 4 << 20;
+/// Slots whose snapshot segment grew to `SNAP_SEG_BIG`.
+static SNAPS_GROWN: AtomicU64 = AtomicU64::new(0);
 /// The most snapshot space this process keeps in the CPU-visible video heap
 /// (`snap_segment`); the rest is in system memory.
 const BAR_SNAP_CAP: u64 = 32 << 20;
@@ -8320,21 +8587,22 @@ static BAR_SNAP_BYTES: AtomicU64 = AtomicU64::new(0);
 /// this process holds at most BAR_SNAP_CAP there and the heap keeps
 /// BAR_RESERVE free, else system memory the GPU reads across PCIe. None
 /// only when neither can be had.
-fn snap_segment(name: &str) -> Option<(hal::Buffer, *mut u8)> {
+fn snap_segment(name: &str, size: u64) -> Option<SnapSeg> {
     let usage = hal::BufUsage::STORAGE | hal::BufUsage::INDEX;
-    let before = BAR_SNAP_BYTES.fetch_add(SNAP_SEG, Ordering::Relaxed);
-    if before + SNAP_SEG <= BAR_SNAP_CAP && hal::bar_room().is_none_or(|r| r >= SNAP_SEG + BAR_RESERVE) {
-        if let Ok((b, _m, p)) = hal::bar_buffer(SNAP_SEG, usage) {
-            SLOT_MEM[3].fetch_add(SNAP_SEG, Ordering::Relaxed);
-            return Some((b, p));
+    let before = BAR_SNAP_BYTES.fetch_add(size, Ordering::Relaxed);
+    if before + size <= BAR_SNAP_CAP && hal::bar_room().is_none_or(|r| r >= size + BAR_RESERVE) {
+        if let Ok((b, m, p)) = hal::bar_buffer(size, usage) {
+            SLOT_MEM[3].fetch_add(size, Ordering::Relaxed);
+            return Some(SnapSeg { buf: b, mem: m, ptr: p, size, bar: true });
         }
     }
-    BAR_SNAP_BYTES.fetch_sub(SNAP_SEG, Ordering::Relaxed);
-    const { assert!(SNAP_SEG == super::segreserve::SEG && RING_SEG == super::segreserve::SEG) };
-    match super::segreserve::take(super::segreserve::SNAPS) {
-        Ok((b, p)) => {
-            SLOT_MEM[6].fetch_add(SNAP_SEG, Ordering::Relaxed);
-            Some((b, p))
+    BAR_SNAP_BYTES.fetch_sub(size, Ordering::Relaxed);
+    // (One set aside for it, `segreserve`; a grown one is made here.)
+    let made = if size == SNAP_SEG { super::segreserve::take(super::segreserve::SNAPS) } else { hal::upload_buffer(size, usage) };
+    match made {
+        Ok((b, m, p)) => {
+            SLOT_MEM[6].fetch_add(size, Ordering::Relaxed);
+            Some(SnapSeg { buf: b, mem: m, ptr: p, size, bar: false })
         }
         Err(e) => {
             crate::warn!("gpu[{name}]: no memory for buffer snapshots ({e})");
@@ -8342,6 +8610,28 @@ fn snap_segment(name: &str) -> Option<(hal::Buffer, *mut u8)> {
         }
     }
 }
+/// A slot's snapshot segment (`snap_segment`).
+#[derive(Clone, Copy)]
+struct SnapSeg {
+    buf: hal::Buffer,
+    mem: hal::Memory,
+    ptr: *mut u8,
+    size: u64,
+    /// In the CPU-visible video heap (`BAR_SNAP_BYTES`).
+    bar: bool,
+}
+
+impl SnapSeg {
+    /// Frees it; the slot's batches that used it are complete.
+    fn free(self) {
+        SLOT_MEM[if self.bar { 3 } else { 6 }].fetch_sub(self.size, Ordering::Relaxed);
+        if self.bar {
+            BAR_SNAP_BYTES.fetch_sub(self.size, Ordering::Relaxed);
+        }
+        hal::free_buffer(self.buf, self.mem);
+    }
+}
+
 /// Device-local space per batch slot for copies made at the start of the
 /// batch (`Exec::pre_copy`).
 const PRE_SEG: u64 = 64 << 20;
@@ -8378,7 +8668,7 @@ fn shadow_max_of(name: &str) -> u64 {
 
 /// The largest batch-start copy segment of a slot (`PRE_SEG`, `slot_seg_cap`).
 fn pre_seg_max() -> u64 {
-    PRE_SEG.min(slot_seg_cap()).max(PRE_INIT)
+    PRE_SEG.min(slot_seg_cap()).max(pre_init())
 }
 static PRE_COPIES: AtomicU64 = AtomicU64::new(0);
 static PRE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -9832,6 +10122,10 @@ fn xq_tracking() -> bool {
     super::tune::async_compute() != 0 || hal::timelines().compute.is_some()
 }
 
+/// Stages before which the batch's shadows were merged because their program reads memory at
+/// addresses of its own (status).
+pub(super) static ADDRESS_MERGES: AtomicU64 = AtomicU64::new(0);
+
 /// Whether a program reaches guest memory at addresses it computes. Not for one that only looks for
 /// a hook at fixed addresses with no memory there (`Output::hook_loads`; `DS_HOOK_LOADS=0`: for it
 /// too).
@@ -10673,7 +10967,39 @@ pub static HOLDS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// the main queue behind by one submission only, microseconds of those waits].
 pub static RUN_HOLDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn note_main_submission(last: u64) {
+/// What a submission to the main queue still had to wait for when it was handed over, a bit each:
+/// 1 compute work (`xwait`), 2 the copy queue (`wait`), 4 a batch's effects on the CPU (`cpu_wait`).
+fn waits_open(xwait: u64, wait: u64, cpu_wait: u64) -> u8 {
+    if !profiling() {
+        return 0;
+    }
+    let t = hal::timelines();
+    let open = |v: u64, done: Option<u64>| v != 0 && done.is_some_and(|d| d < v);
+    open(xwait, t.compute.map(hal::timeline_value)) as u8
+        | (open(wait, t.copied.map(hal::timeline_value)) as u8) << 1
+        | (open(cpu_wait, Some(CPU_SIGNALED.load(Ordering::Relaxed))) as u8) << 2
+}
+
+/// The last submissions' `waits_open`, by their last batch.
+static SUBMITTED_WAITS: Mutex<std::collections::VecDeque<(u64, u8)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// The gaps before submissions handed over in time by what those waited for (`waits_open`): [ns, gaps].
+static IDLE_WAITS: Mutex<[[u64; 2]; 8]> = Mutex::new([[0; 2]; 8]);
+
+fn note_main_submission(last: u64, waits: u8) {
+    if profiling() {
+        let mut g = SUBMITTED_WAITS.lock();
+        if g.len() >= 4096 {
+            g.pop_front();
+        }
+        g.push_back((last, waits));
+        drop(g);
+        let mut g = SUBMITTED_AT.lock();
+        if g.len() >= 4096 {
+            g.pop_front();
+        }
+        g.push_back((last, super::hitch::now_us()));
+    }
     MAIN_SUBS.lock().push_back(last);
 }
 
@@ -10984,11 +11310,31 @@ fn check_watchdog(queue: &str, shaders: &[u64]) {
         Vec::new()
     };
     WATCHDOG_STOPS.fetch_add(n as u64, Ordering::Relaxed);
-    static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
-    if !SEEN.lock().get_or_insert_with(HashSet::new).insert(addr) {
-        return;
-    }
     let list: Vec<String> = shaders.iter().map(|a| format!("{a:#x}")).collect();
+    let regs: Vec<String> = sgprs
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v != 0)
+        .map(|(k, v)| format!("s{k}={v:#x}"))
+        .chain(vgprs.iter().enumerate().filter(|(_, v)| **v != 0).map(|(k, v)| format!("v{k}={v:#x}")))
+        .collect();
+    // (Per program the flip of its last line; with its VGPRs kept, for diagnosis, one again every
+    // 100 flips: the first one may be of data still arriving.)
+    static SEEN: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    {
+        let mut g = SEEN.lock();
+        let seen = g.get_or_insert_with(HashMap::new);
+        match seen.get(&addr) {
+            Some(&at) if vgprs.is_empty() || flip < at + 100 => return,
+            Some(_) => {
+                seen.insert(addr, flip);
+                crate::warn!("gpu[{queue}]: loop watchdog again at flip {flip}: {n} invocation(s) of {addr:#x} (batch shaders {}), in the loop at {at:#x}: {}", list.join(" "), regs.join(" "));
+                return;
+            }
+            None => seen.insert(addr, flip),
+        };
+    }
     // The label log up to here (`cp::label_dump`): how the queues' waits before the
     // runaway work passed (a live value, a past write, a counter that moved on).
     if let Some(dir) = crate::run_dir() {
@@ -11003,13 +11349,6 @@ fn check_watchdog(queue: &str, shaders: &[u64]) {
     // left out).
     let from = super::shaders::program_hash(addr).ok().and_then(super::particles::origin).map(|d| format!(" from {d}")).unwrap_or_default();
     let pending = ASYNC_QUEUED.lock().as_ref().map_or(0, |s| s.len());
-    let regs: Vec<String> = sgprs
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| **v != 0)
-        .map(|(k, v)| format!("s{k}={v:#x}"))
-        .chain(vgprs.iter().enumerate().filter(|(_, v)| **v != 0).map(|(k, v)| format!("v{k}={v:#x}")))
-        .collect();
     crate::warn!(
         "gpu[{queue}]: loop watchdog stopped {n} invocation(s) of shader {addr:#x}{from} after {} blocks; its results are wrong (batch shaders {}; {pending} background compiles pending){saved}; a stopped invocation stopped in the loop at {at:#x}; its SGPRs: {}",
         rdna::translate::loop_limit(),
@@ -11044,7 +11383,9 @@ struct Slot {
     wb_counts: Option<(hal::Buffer, *mut u8)>,
     /// Read-only buffer snapshots (SNAP_SEG, allocated on first use: video
     /// memory the CPU writes or system memory, `snap_segment`).
-    snap: Option<(hal::Buffer, *mut u8)>,
+    snap: Option<SnapSeg>,
+    /// Its segment filled in a batch: one of `SNAP_SEG_BIG` at the next.
+    snap_grow: bool,
     /// Device-local shadow space (working and pristine copies), `shadow_cap`
     /// bytes, made on first use (`Exec::shadow_room`; null before).
     shadow: hal::Buffer,
@@ -11151,6 +11492,129 @@ fn note_seg_use(deferred: bool, compute: bool, shadow: u64, pre: u64) {
     SEG_MAX[role][1].fetch_max(pre, Ordering::Relaxed);
 }
 
+/// Batches by the most their slot's ring and snapshot segment held: up to 128 KiB, 256, 512,
+/// 1 MiB, 2 MiB, more (sizing `RING_SEG` and `SNAP_SEG`).
+static RING_USE: [[AtomicU64; 6]; 2] = [const { [const { AtomicU64::new(0) }; 6] }; 2];
+
+/// `DS_RING_CHECK=1` (diagnosis): commands whose SGPR data does not reach their slot's ring. Each
+/// batch starts with its ring zeroed up to what earlier ones used, so that a command reading data
+/// never written there finds zeros (an address block of zeros loads from address 0 and loses the
+/// device) and not an earlier command's. Address blocks are checked as they are bound, and the lost
+/// batch's as they stand in the ring (`lost`).
+pub(crate) mod ringcheck {
+    use super::*;
+
+    struct Ring {
+        /// The end of the data written so far, ever.
+        high: usize,
+        /// (program, offset, address block's dword, dwords, whether the program may read it)
+        cmds: Vec<(u64, u64, usize, usize, bool)>,
+        name: String,
+    }
+    static RINGS: Mutex<Option<HashMap<usize, Ring>>> = Mutex::new(None);
+
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DS_RING_CHECK").ok().as_deref() == Some("1"))
+    }
+
+    /// `DS_RING_FILL=1` (diagnosis): a new slot's ring holds `FILL` + offset in each 64-bit word, so
+    /// that an address read from data never written there names itself in the GPU's fault.
+    pub const FILL: u64 = 0x5A00_0000_0000;
+    pub fn fill() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DS_RING_FILL").ok().as_deref() == Some("1"))
+    }
+
+    /// A batch starts on the ring at `ptr` (nothing of it in use).
+    pub fn begin(ptr: *mut u8, seg: u64) {
+        let mut g = RINGS.lock();
+        if let Some(r) = g.get_or_insert_with(HashMap::new).get_mut(&(ptr as usize)) {
+            unsafe { std::ptr::write_bytes(ptr, 0, r.high.min(seg as usize)) };
+            r.cmds.clear();
+        }
+    }
+
+    /// The ring at `ptr` is used up to `end`.
+    pub fn used(name: &str, ptr: *mut u8, end: u64) {
+        let mut g = RINGS.lock();
+        let r = g.get_or_insert_with(HashMap::new).entry(ptr as usize).or_insert_with(|| Ring { high: 0, cmds: Vec::new(), name: name.to_string() });
+        r.high = r.high.max(end as usize);
+    }
+
+    /// The header and the entries of the address block at `d`: what is wrong with them.
+    fn wrong(d: &[u32], at: usize) -> Option<String> {
+        let zero = d[at] as u64 | (d[at + 1] as u64) << 32;
+        (zero != fixed().zero_va).then(|| format!("zero page {zero:#x}, not {:#x}", fixed().zero_va))
+    }
+
+    pub fn bound(name: &str, p: &Prepared, ptr: *mut u8, off: u64) {
+        let at = rdna::translate::addr_info_offset(&p.tr.plan) as usize;
+        let (spec, out) = (&p.tr.spec, &p.tr.out);
+        let entries: Vec<usize> = out.bindings.iter().filter_map(|b| if let BindingKind::Address(i) = b.kind { Some(i) } else { None }).collect();
+        let reads = spec.addresses || spec.gpu_loads != 0 || spec.gpu_res != 0 || out.guest_reads || !entries.is_empty();
+        let d = &p.sgpr_data;
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let mut say = |what: String| {
+            if SAID.fetch_add(1, Ordering::Relaxed) < 64 {
+                crate::error!("ring check: gpu[{name}] program {:#x} ({} dwords, address block at {at}): {what}", p.addr, d.len());
+            }
+        };
+        if d.len() < at + 4 {
+            say("no address block".into());
+            return;
+        }
+        if reads {
+            if let Some(w) = wrong(d, at) {
+                say(w);
+            }
+        }
+        for i in entries {
+            let e = at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
+            if d.len() < e + 3 {
+                say(format!("no entry {i}"));
+            } else if d[e] as u64 | (d[e + 1] as u64) << 32 < 1 << 20 {
+                say(format!("entry {i}: address {:#x}, {} bytes", d[e] as u64 | (d[e + 1] as u64) << 32, d[e + 2]));
+            }
+        }
+        if let Some(r) = RINGS.lock().as_mut().and_then(|g| g.get_mut(&(ptr as usize))) {
+            r.cmds.push((p.addr, off, at, d.len(), reads));
+        }
+    }
+
+    /// The device was lost: the address blocks as they stand in the rings.
+    pub fn lost() {
+        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !on() || ONCE.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let g = RINGS.lock();
+        let Some(g) = g.as_ref() else { return };
+        let (mut n, mut bad) = (0, 0);
+        for (&ptr, r) in g {
+            for &(addr, off, at, len, reads) in &r.cmds {
+                n += 1;
+                let d = unsafe { std::slice::from_raw_parts((ptr as *const u8).add(off as usize) as *const u32, len) };
+                if let Some(w) = wrong(d, at).filter(|_| reads) {
+                    bad += 1;
+                    if bad <= 32 {
+                        crate::error!("ring check: gpu[{}] program {addr:#x} at {off:#x} in its ring: {w}", r.name);
+                    }
+                }
+            }
+        }
+        crate::error!("ring check: the device was lost; {n} commands' data in {} rings looked at, {bad} wrong", g.len());
+    }
+}
+
+fn note_ring_use(ring: u64, snap: u64) {
+    for (h, n) in RING_USE.iter().zip([ring, snap]) {
+        if n > 0 {
+            h[(n.div_ceil(128 << 10).next_power_of_two().ilog2() as usize).min(5)].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The `batch slots` status line: what the executors' slots hold.
 /// Video memory the batch slots hold now (shadows, batch-start copies, snapshots, rings), bytes.
 pub fn slot_device_bytes() -> u64 {
@@ -11166,7 +11630,7 @@ fn slot_mem_line() -> String {
         .map(|(k, n)| format!("{n} {}/{} KiB", SEG_MAX[k][0].load(Ordering::Relaxed) >> 10, SEG_MAX[k][1].load(Ordering::Relaxed) >> 10))
         .collect();
     format!(
-        "    batch slots: {} ({} MiB of video memory: shadows {}, batch-start copy segments {}, snapshots {}, SGPR rings {} ({} commands' data in system memory for want of room there); {} MiB of host rings and staging, {} MiB of snapshots in system memory; the CPU-visible video heap's room {}); most a batch used of its shadow/copy segment: {}; slot waits {} ({:.0} ms), {} of them ({:.0} ms) with the GPU done with their batch at their start
+        "    batch slots: {} ({} MiB of video memory: shadows {}, batch-start copy segments {}, snapshots {}, SGPR rings {} ({} commands' data in system memory for want of room there); {} MiB of host rings and staging, {} MiB of snapshots in system memory; the CPU-visible video heap's room {}); most a batch used of its shadow/copy segment: {}; slot waits {} ({:.0} ms), {} of them ({:.0} ms) with the GPU done with their batch at their start; batches by ring use up to 128 KiB, 256, 512, 1 MiB, 2, more: {:?}, by snapshots {:?}
 ",
         v[0],
         device >> 20,
@@ -11182,7 +11646,9 @@ fn slot_mem_line() -> String {
         WAIT_NS[3].load(Ordering::Relaxed),
         WAIT_NS[2].load(Ordering::Relaxed) as f64 / 1e6,
         SLOT_LAG[0].load(Ordering::Relaxed),
-        SLOT_LAG[1].load(Ordering::Relaxed) as f64 / 1e6
+        SLOT_LAG[1].load(Ordering::Relaxed) as f64 / 1e6,
+        RING_USE[0].each_ref().map(|c| c.load(Ordering::Relaxed)),
+        RING_USE[1].each_ref().map(|c| c.load(Ordering::Relaxed))
     )
 }
 
@@ -11215,9 +11681,14 @@ impl Slot {
             };
             // SGPR data in system memory: a copy in video memory, read by
             // every invocation, made no measurable difference (`tune ring_vram`).
-            let (ring, ring_ptr) = super::segreserve::take(super::segreserve::RINGS)?;
+            let (ring, _mem, ring_ptr) = super::segreserve::take(super::segreserve::RINGS)?;
             SLOT_MEM[0].fetch_add(1, Ordering::Relaxed);
             SLOT_MEM[5].fetch_add(RING_SEG, Ordering::Relaxed);
+            if ringcheck::fill() {
+                for k in 0..RING_SEG / 8 {
+                    unsafe { (ring_ptr as *mut u64).add(k as usize).write(ringcheck::FILL + 8 * k) };
+                }
+            }
             Ok(Slot {
                 cmd,
                 gcmd: cmd,
@@ -11244,6 +11715,7 @@ impl Slot {
                 rings: [Some((ring, ring_ptr)), None],
                 wb_counts: None,
                 snap: None,
+                snap_grow: false,
                 shadow: hal::Buffer::default(),
                 shadow_mem: hal::Memory::default(),
                 shadow_cap: 0,
@@ -13436,6 +13908,109 @@ pub fn batch_ns() -> u64 {
 /// batch that ended the gap: [ns, gaps, gaps over 1 ms]).
 static IDLE: Mutex<(u64, Option<HashMap<String, [u64; 3]>>)> = Mutex::new((0, None));
 
+/// The main queue's submissions of late (profiling): the last batch of each and when it had been
+/// handed over (`hitch::now_us`), in order.
+static SUBMITTED_AT: Mutex<std::collections::VecDeque<(u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// `IDLE`'s gaps by what they lie between ([`gap_kind`]): the batch that ended last, then
+/// [ns, gaps] of each kind.
+static IDLE_KINDS: Mutex<(u64, [[u64; 2]; 4])> = Mutex::new((0, [[0; 2]; 4]));
+
+/// What the gap between batch `prev`, which ended at `ended` (us), and `seq` lies between:
+/// 0 batches of one submission, 1 two submissions, the later handed over before the gap began,
+/// 2 the later handed over since, 3 not known. `subs`: `SUBMITTED_AT`.
+fn gap_kind(subs: &std::collections::VecDeque<(u64, u64)>, prev: u64, seq: u64, ended: Option<u64>) -> usize {
+    let of = |q: u64| subs.partition_point(|&(last, _)| last < q);
+    let k = of(seq);
+    match (subs.get(k), ended) {
+        // (Before the oldest kept: which submission it was in is not known.)
+        (Some(_), _) if k == 0 => 3,
+        (Some(_), _) if of(prev) == k => 0,
+        (Some(&(_, at)), Some(t)) => 1 + (at > t) as usize,
+        _ => 3,
+    }
+}
+
+/// `gap_kind`'s gaps of kind 1 by how long before the gap the later submission was handed over
+/// ([`gap_lead`]): [ns, gaps] of each. The driver and the kernel take some of that time themselves.
+static IDLE_LEADS: Mutex<[[u64; 2]; GAP_LEADS.len() + 1]> = Mutex::new([[0; 2]; GAP_LEADS.len() + 1]);
+
+/// What is in the gaps (`gap_parts`): ns in prologues; then [ns, gaps] of the rest where page table
+/// updates or texture uploads went ahead of the batch, which have no timestamps; then by length
+/// (`GAP_REST`) where nothing did: there the card had nothing of ours to do.
+static IDLE_PARTS: Mutex<(u64, [u64; 2], [[u64; 2]; GAP_REST.len() + 1])> = Mutex::new((0, [0; 2], [[0; 2]; GAP_REST.len() + 1]));
+
+/// The ends of `IDLE_PARTS`' classes of empty gaps, us.
+const GAP_REST: [u64; 4] = [20, 50, 150, 500];
+
+/// Batches page table updates or texture uploads went ahead of, of late (profiling).
+static UNSTAMPED: Mutex<std::collections::VecDeque<u64>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Uploads or page table updates went to the main queue on their own since the last batch did.
+static UNSTAMPED_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Work that is no batch's goes to the main queue now (`note_unstamped` of the next batch).
+pub(super) fn sent_unstamped() {
+    UNSTAMPED_SENT.store(true, Ordering::Relaxed);
+}
+
+/// Batch `seq` is next on the main queue: work without timestamps goes ahead of it if `any`, or
+/// if some was sent since the batch before (`sent_unstamped`).
+fn note_unstamped(seq: u64, any: bool) {
+    if (UNSTAMPED_SENT.swap(false, Ordering::Relaxed) || any) && profiling() {
+        let mut g = UNSTAMPED.lock();
+        if g.len() >= 4096 {
+            g.pop_front();
+        }
+        g.push_back(seq);
+    }
+}
+
+/// The ticks of the gap from `end` to `start` its batch's prologue ran in, and those left.
+fn gap_parts(end: u64, start: u64, pre: Option<[u64; 2]>) -> (u64, u64) {
+    let all = start.saturating_sub(end);
+    let in_pre = pre.map_or(0, |p| p[1].min(start).saturating_sub(p[0].max(end)));
+    (in_pre, all - in_pre)
+}
+
+#[cfg(test)]
+#[test]
+fn a_gap_is_split_at_its_prologue() {
+    assert_eq!(gap_parts(100, 400, Some([150, 350])), (200, 100));
+    assert_eq!(gap_parts(100, 400, Some([50, 390])), (290, 10), "begun under the batch before");
+    assert_eq!(gap_parts(100, 400, Some([20, 90])), (0, 300), "over before the gap");
+    assert_eq!(gap_parts(100, 400, None), (0, 300));
+}
+
+/// The ends of `IDLE_LEADS`' classes, us.
+const GAP_LEADS: [u64; 4] = [100, 300, 1000, 3000];
+
+/// The class in `IDLE_LEADS` of a gap that began at `ended` before batch `seq`, handed over before.
+fn gap_lead(subs: &std::collections::VecDeque<(u64, u64)>, seq: u64, ended: u64) -> Option<usize> {
+    let &(_, at) = subs.get(subs.partition_point(|&(last, _)| last < seq))?;
+    let lead = ended.checked_sub(at)?;
+    Some(GAP_LEADS.iter().position(|&e| lead < e).unwrap_or(GAP_LEADS.len()))
+}
+
+#[cfg(test)]
+#[test]
+fn gaps_lie_within_or_between_submissions() {
+    let subs = [(10, 100), (13, 200), (14, 900)].into_iter().collect();
+    // 11 to 13 went together.
+    assert_eq!(gap_kind(&subs, 12, 13, Some(250)), 0);
+    assert_eq!(gap_kind(&subs, 10, 11, Some(250)), 1);
+    assert_eq!(gap_kind(&subs, 13, 14, Some(800)), 2);
+    assert_eq!(gap_kind(&subs, 13, 14, None), 3);
+    assert_eq!(gap_kind(&subs, 9, 10, Some(250)), 3);
+    assert_eq!(gap_kind(&subs, 14, 15, Some(950)), 3);
+    // Handed over 50 us, 100 us and long before; after; not known.
+    assert_eq!(gap_lead(&subs, 11, 250), Some(0));
+    assert_eq!(gap_lead(&subs, 11, 300), Some(1));
+    assert_eq!(gap_lead(&subs, 11, 9000), Some(4));
+    assert_eq!(gap_lead(&subs, 14, 800), None);
+    assert_eq!(gap_lead(&subs, 15, 800), None);
+}
+
 /// Batch GPU time by the batch's most frequent command (DS_PROFILE_GPU with
 /// batch stamps only, which do not serialize the GPU): (queue, shader key)
 /// -> [batches, ns, commands].
@@ -13552,9 +14127,43 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
                 e[0] += ns;
                 e[1] += 1;
                 e[2] += (ns >= 1_000_000) as u64;
+                let ended = super::hitch::gpu_us(g.0);
+                let mut kinds = IDLE_KINDS.lock();
+                let subs = SUBMITTED_AT.lock();
+                let k = gap_kind(&subs, kinds.0, seq, ended);
+                if let (1, Some(c)) = (k, ended.and_then(|t| gap_lead(&subs, seq, t))) {
+                    let mut leads = IDLE_LEADS.lock();
+                    leads[c][0] += ns;
+                    leads[c][1] += 1;
+                }
+                drop(subs);
+                if k == 1 {
+                    let w = SUBMITTED_WAITS.lock();
+                    if let Some(&(_, w)) = w.get(w.partition_point(|&(last, _)| last < seq)) {
+                        let mut g = IDLE_WAITS.lock();
+                        g[w as usize & 7][0] += ns;
+                        g[w as usize & 7][1] += 1;
+                    }
+                }
+                kinds.1[k][0] += ns;
+                kinds.1[k][1] += 1;
+                let (in_pre, rest) = gap_parts(g.0, be[0], (got_pre && pre[0] != 0).then_some(pre));
+                let rest = (rest as f64 * period) as u64;
+                let mut parts = IDLE_PARTS.lock();
+                parts.0 += (in_pre as f64 * period) as u64;
+                let e = if UNSTAMPED.lock().contains(&seq) {
+                    &mut parts.1
+                } else {
+                    &mut parts.2[GAP_REST.iter().position(|&e| rest < e * 1000).unwrap_or(GAP_REST.len())]
+                };
+                e[0] += rest;
+                e[1] += 1;
             }
         }
-        g.0 = g.0.max(be[1]);
+        if be[1] > g.0 {
+            g.0 = be[1];
+            IDLE_KINDS.lock().0 = seq;
+        }
         drop(g);
         if seg_stamps() {
             let pre_ns = if got_pre && pre[0] != 0 { (pre[1].saturating_sub(pre[0]) as f64 * period) as u64 } else { 0 };
@@ -13692,6 +14301,10 @@ pub fn reset_shader_profile() {
     PRE_NS.store(0, Ordering::Relaxed);
     BATCH_NS.store(0, Ordering::Relaxed);
     IDLE.lock().1 = None;
+    IDLE_KINDS.lock().1 = [[0; 2]; 4];
+    *IDLE_LEADS.lock() = Default::default();
+    *IDLE_WAITS.lock() = Default::default();
+    *IDLE_PARTS.lock() = Default::default();
     *STARVED.lock() = None;
     *SUBMIT_WHY.lock() = None;
 }
@@ -13776,6 +14389,46 @@ pub fn shader_profile() -> String {
         let total: u64 = v.iter().map(|x| x.1[0]).sum();
         let list: Vec<String> = v.iter().map(|(q, x)| format!("{q} {} ms ({} gaps, {} over 1 ms)", x[0] / 1_000_000, x[1], x[2])).collect();
         s.push_str(&format!("    gpu idle between batches {} ms, before batches of: {}\n", total / 1_000_000, list.join(", ")));
+        // (From the end of one's work to the start of the next one's: the barriers and prologues
+        // at their ends are in the gaps.)
+        let names = ["within a submission", "to one handed over in time", "to one handed over late", "not known"];
+        let list: Vec<String> = IDLE_KINDS.lock().1.iter().zip(names).map(|(x, n)| format!("{n} {} ms ({} gaps, {:.1} us each)", x[0] / 1_000_000, x[1], x[0] as f64 / x[1].max(1) as f64 / 1000.0)).collect();
+        s.push_str(&format!("    gpu idle between batches by kind (prologues and the batches' first and last barriers included): {}\n", list.join(", ")));
+        let list: Vec<String> = IDLE_LEADS
+            .lock()
+            .iter()
+            .enumerate()
+            .map(|(c, x)| {
+                let of = GAP_LEADS.get(c).map_or_else(|| format!("{} us or more", GAP_LEADS[c - 1]), |e| format!("under {e} us"));
+                format!("{of} {} ms ({} gaps, {:.1} us each)", x[0] / 1_000_000, x[1], x[0] as f64 / x[1].max(1) as f64 / 1000.0)
+            })
+            .collect();
+        s.push_str(&format!("    those handed over in time, by how long before the gap: {}\n", list.join(", ")));
+        let list: Vec<String> = IDLE_WAITS
+            .lock()
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x[1] > 0)
+            .map(|(w, x)| {
+                let names: Vec<&str> = ["compute work", "the copy queue", "effects on the CPU"].into_iter().enumerate().filter(|(b, _)| w >> b & 1 == 1).map(|(_, n)| n).collect();
+                let of = if names.is_empty() { "nothing".into() } else { names.join(" and ") };
+                format!("{of} {} ms ({} gaps, {:.1} us each)", x[0] / 1_000_000, x[1], x[0] as f64 / x[1].max(1) as f64 / 1000.0)
+            })
+            .collect();
+        s.push_str(&format!("    those handed over in time, by what they still had to wait for then: {}\n", list.join(", ")));
+        let (pre, extra, rest) = *IDLE_PARTS.lock();
+        let each = |x: &[u64; 2]| format!("{} ms ({} gaps, {:.1} us each)", x[0] / 1_000_000, x[1], x[0] as f64 / x[1].max(1) as f64 / 1000.0);
+        let list: Vec<String> = rest
+            .iter()
+            .enumerate()
+            .map(|(c, x)| format!("{} {}", GAP_REST.get(c).map_or_else(|| format!("{} us or more", GAP_REST[c - 1]), |e| format!("under {e} us")), each(x)))
+            .collect();
+        s.push_str(&format!(
+            "    what those gaps hold: prologues {} ms; the rest where page table updates or texture uploads (no timestamps) went ahead {}; the rest where nothing did, by length: {}\n",
+            pre / 1_000_000,
+            each(&extra),
+            list.join(", ")
+        ));
     }
     s.push_str(&phases_line("draw", &DRAW_PHASES, ["prepare and shader-read waits", "textures, targets, pipeline", "bindings"]));
     s.push_str(&draw_steps_line());
@@ -14029,6 +14682,8 @@ pub struct Exec {
     /// A dispatch ran since the last full barrier (draws wait for it).
     dispatched: bool,
     reported: HashMap<String, u64>,
+    /// Bindings read as zeros that the log names ([`zeros_key`]).
+    zeros_told: std::collections::HashSet<(u64, usize, u64, u64)>,
     name: String,
     /// This executor's kind for `tune ballast_at` (`ballast`): 0 the
     /// graphics CP, 1 its workers, 2 queue 0x50, 3 its workers, 4 the other
@@ -15936,7 +16591,7 @@ impl Exec {
                 cur: 0,
                 slot_limit: rotation_limit(name),
                 seg_full: std::env::var("DS_SLOT_SEGS").ok().as_deref() == Some("full"),
-                seg_want: if std::env::var("DS_SLOT_SEGS").ok().as_deref() == Some("full") { [SHADOW_BYTES, PRE_SEG] } else { [SHADOW_INIT, PRE_INIT] },
+                seg_want: if std::env::var("DS_SLOT_SEGS").ok().as_deref() == Some("full") { [SHADOW_BYTES, PRE_SEG] } else { [SHADOW_INIT, pre_init()] },
                 seg_peak: [0; 2],
                 seg_batches: 0,
                 vram_ring_failed: false,
@@ -16006,6 +16661,7 @@ impl Exec {
                 args_read: false,
                 dispatched: false,
                 reported: HashMap::new(),
+                zeros_told: Default::default(),
                 name: name.to_string(),
                 ballast_kind: ballast_kind(name),
                 batch_shaders: Vec::new(),
@@ -16487,7 +17143,7 @@ impl Exec {
         };
         self.batch_lists = !self.held && super::defer::wanted(class);
         self.skip_free = match super::tune::skip_free() {
-            0 => false,
+            0 | 4 => false,
             2 => !self.compute_cp && self.name != "gpu-acb0x50",
             _ => true,
         };
@@ -16547,6 +17203,13 @@ impl Exec {
         }
         self.recording = true;
         self.dyncache = Default::default();
+        if ringcheck::on() && self.ring_used == [0; 2] {
+            for (k, r) in self.slots[self.cur].rings.iter().enumerate() {
+                if let Some((_, ptr)) = *r {
+                    ringcheck::begin(ptr, ring_seg(k));
+                }
+            }
+        }
         self.begun_at = std::time::Instant::now();
         self.begun_mark = super::timeline::mark();
         self.begun_cycles = if self.begun_mark.is_some() { super::threadcpu::own_cycles() } else { 0 };
@@ -16765,7 +17428,7 @@ impl Exec {
         self.seg_peak = [self.seg_peak[0].max(self.shadow_used), self.seg_peak[1].max(self.pre_used)];
         self.seg_batches += 1;
         if self.seg_batches >= SEG_DECAY && !self.seg_full {
-            for (k, init) in [SHADOW_INIT, PRE_INIT].into_iter().enumerate() {
+            for (k, init) in [SHADOW_INIT, pre_init()].into_iter().enumerate() {
                 if self.seg_want[k] > init && self.seg_peak[k] * 4 <= self.seg_want[k] {
                     self.seg_want[k] = self.seg_peak[k].next_power_of_two().max(init);
                 }
@@ -16838,6 +17501,7 @@ impl Exec {
             self.pending_log.clear();
             self.recording = false;
             self.cur = (self.cur + 1) % self.slots.len();
+            note_ring_use(self.ring_used[0], self.snap_used);
             self.ring_used = [0; 2];
             self.snap_used = 0;
             self.snaps.clear();
@@ -17005,6 +17669,7 @@ impl Exec {
         let want = if self.name == "gpu-gfx" { super::tune::slots_gfx() } else { super::tune::slots() };
         let n = want.clamp(2, self.slot_limit as u64) as usize;
         self.cur = (self.cur + 1) % n;
+        note_ring_use(self.ring_used[0], self.snap_used);
         self.ring_used = [0; 2];
         self.snap_used = 0;
         self.snaps.clear();
@@ -17060,6 +17725,7 @@ impl Exec {
         self.res_mine.clear();
         self.stage_used = 0;
         self.recording = false;
+        note_ring_use(self.ring_used[0], self.snap_used);
         self.ring_used = [0; 2];
         self.snap_used = 0;
         self.snaps.clear();
@@ -21761,7 +22427,10 @@ impl Exec {
             if eop_marker() && !after_scatter && !self.since_draws && (1..=2).contains(&data.len()) && from.is_none() && !super::zk::clears(a, bytes) {
                 for (b, at) in [Some((buffer, a - start)), fe2_mirror].into_iter().flatten() {
                     for (k, &v) in data.iter().enumerate().rev() {
+                        #[cfg(gpu_vulkan)]
                         super::vk::defer::write_marker(cmd, b, at + 4 * k as u64, v);
+                        #[cfg(not(gpu_vulkan))]
+                        let _ = (cmd, b, at, k, v);
                     }
                 }
                 EOP_LIGHT[1].fetch_add(1, Ordering::Relaxed);
@@ -22191,7 +22860,7 @@ impl Exec {
         }
         let al = base & !15;
         let n = (base - al + size).next_multiple_of(4);
-        if self.slots[self.cur].snap.is_some() && self.snap_used.next_multiple_of(self.ring_align) + n > SNAP_SEG {
+        if self.slots[self.cur].snap.is_some_and(|s| self.snap_used.next_multiple_of(self.ring_align) + n > s.size) {
             return 7;
         }
         if !super::cp::guest_readable(al, n) {
@@ -22216,12 +22885,30 @@ impl Exec {
         }
         let al = base & !15;
         let bias = base - al;
-        if let (true, Some(&at), Some((buf, _))) = (reuse, self.snaps.get(&(base, size)), self.slots[self.cur].snap) {
+        if let (true, Some(&at), Some(s)) = (reuse, self.snaps.get(&(base, size)), self.slots[self.cur].snap) {
             SNAPS_REUSED.fetch_add(1, Ordering::Relaxed);
-            return Some((buf, at, bias));
+            return Some((s.buf, at, bias));
+        }
+        // (Grown before this batch's first snapshot: none of its commands reads the old one, and
+        // the slot's earlier batches are complete.)
+        if self.slots[self.cur].snap_grow && self.snap_used == 0 && self.snaps.is_empty() {
+            self.slots[self.cur].snap_grow = false;
+            if let Some(old) = self.slots[self.cur].snap.take() {
+                old.free();
+            }
+            match snap_segment(&self.name, SNAP_SEG_BIG) {
+                Some(s) => {
+                    self.slots[self.cur].snap = Some(s);
+                    SNAPS_GROWN.fetch_add(1, Ordering::Relaxed);
+                }
+                None => {
+                    self.snap_failed = true;
+                    return None;
+                }
+            }
         }
         if self.slots[self.cur].snap.is_none() {
-            match snap_segment(&self.name) {
+            match snap_segment(&self.name, SNAP_SEG) {
                 Some(s) => self.slots[self.cur].snap = Some(s),
                 None => {
                     self.snap_failed = true;
@@ -22229,12 +22916,14 @@ impl Exec {
                 }
             }
         }
-        let (buf, ptr) = self.slots[self.cur].snap?;
-        let seg = SNAP_SEG;
+        let SnapSeg { buf, ptr, size: seg, .. } = self.slots[self.cur].snap?;
         let n = (bias + size).next_multiple_of(4);
         let off = self.snap_used.next_multiple_of(self.ring_align);
         if off + n > seg {
             SNAPS_FULL.fetch_add(1, Ordering::Relaxed);
+            if seg < SNAP_SEG_BIG {
+                self.slots[self.cur].snap_grow = true;
+            }
             return None;
         }
         if !super::cp::guest_readable(al, n) {
@@ -22271,6 +22960,11 @@ impl Exec {
             return None;
         }
         self.ring_used[which] = off + bytes;
+        if ringcheck::on() {
+            if let Some((_, ptr)) = self.slots[self.cur].rings[which] {
+                ringcheck::used(&self.name, ptr, off + bytes);
+            }
+        }
         Some(off)
     }
 
@@ -23504,6 +24198,13 @@ impl Exec {
                 // (`Spec::pt_linear`: the mirror's device address, which GPU-resolved scalar
                 // loads read at guest offsets; else the guest page table's.)
                 let pt = if found.tr.spec.pt_linear { super::resident::mirror_address() } else { super::pagetable::address() };
+                // (What it reads is known only to the program: guest memory gets the data of every
+                // shadow still kept for the batch first. A buffer's binding does so for its range.
+                // Not where it reads the mirror alone: shadows are of memory outside it.)
+                if reaches && !found.tr.spec.pt_linear && !self.resident.is_empty() {
+                    ADDRESS_MERGES.fetch_add(1, Ordering::Relaxed);
+                    self.flush_resident(None)?;
+                }
                 if !found.tr.spec.pt_linear {
                     note_table_reader(p.addr, &found.tr);
                 }
@@ -23875,34 +24576,76 @@ impl Exec {
                                     BindClock::mark(&mut clk, 7);
                                     // Written buffers: a device-local copy for this dispatch
                                     // (GPU atomics and stores to host memory are slow).
-                                    let s_off = self.shadow_used.next_multiple_of(256);
-                                    let span = range.next_multiple_of(256);
                                     let res = &found.tr.plan.resources[i];
+                                    // Written buffers over each other are one memory to the program:
+                                    // one window over them all, so that each sees what is stored
+                                    // through the others. (A copy each, merged one after the other:
+                                    // GTA VI's builder of ray tracing trees counts a node's children
+                                    // in its fourth dword through a buffer 12 bytes into the nodes,
+                                    // then stores the fourth child there through the nodes' own, and
+                                    // the count's copy, merged last, undid it. A third of the streamed
+                                    // trees had parent links for children: 2026-12-19.)
+                                    // (Every view sized the same way, whichever is being bound: they
+                                    // must all come to the same window.)
+                                    let several = allow_shadow && res.written && shadow_writes() && found.tr.plan.resources.iter().filter(|r| r.written).nth(1).is_some();
+                                    let alias = several.then(|| written_view(res_i)).flatten().and_then(|mine| {
+                                        let mut views: Vec<((u64, u64), bool)> = Vec::new();
+                                        for (k, r) in found.tr.plan.resources.iter().enumerate().filter(|(k, r)| *k != i && r.written) {
+                                            let at = items.iter().find(|x| x.0 == k).map(|x| &x.1).or_else(|| found.resources.get(k));
+                                            views.extend(at.and_then(written_view).map(|v| (v, r.atomic)));
+                                        }
+                                        let others: Vec<(u64, u64)> = views.iter().map(|v| v.0).collect();
+                                        let w = alias_window(mine, &others)?;
+                                        let atomic = res.atomic || views.iter().any(|&((a, n), atomic)| atomic && a < w.1 && w.0 < a + n);
+                                        Some((w, atomic))
+                                    });
+                                    // (Their memory in one import; else all are written in place.)
+                                    let one = alias.and_then(|((lo, hi), atomic)| {
+                                        let (b, s, e) = self::span(lo, hi - lo)?;
+                                        let at = (lo - s) & !(align - 1);
+                                        Some((b, at, (hi - s - at).next_multiple_of(4).min(e - s - at), s + at, (lo - s - at, hi - lo), atomic))
+                                    });
+                                    // The shadow's window: its import and place there, bytes, guest
+                                    // address, the resources' own bytes in it, whether atomics are used.
+                                    let (s_host, s_hoff, s_range, s_guest, s_own, s_atomic) = one.unwrap_or((buffer, off, range, base - bias, (bias, size), res.atomic));
+                                    let s_off = self.shadow_used.next_multiple_of(256);
+                                    let span = s_range.next_multiple_of(256);
                                     let all_scratch = res.written && range <= SCRATCH_BYTES && super::tune::scratch_all();
-                                    let want = !all_scratch && allow_shadow && shadow_writes() && res.written && range <= super::tune::shadow_max() && (res.atomic || range >= shadow_min());
-                                    let window = (base - bias, range);
-                                    let reuse = if want { self.resident.iter().position(|r| r.host == buffer && r.host_off == off && r.range == range) } else { None };
-                                    if reuse.is_none() && self.resident.iter().any(|r| r.guest < window.0 + window.1 && window.0 < r.guest + r.range) {
+                                    let want = !all_scratch && allow_shadow && shadow_writes() && res.written && (alias.is_none() || one.is_some()) && s_range <= super::tune::shadow_max() && (s_atomic || s_range >= shadow_min());
+                                    let window = (s_guest, s_range);
+                                    // This resource's place in the window.
+                                    let sub = (base - s_guest) & !(align - 1);
+                                    let in_shadow = (base - s_guest - sub, (base - s_guest - sub + size).next_multiple_of(4).min(s_range - sub));
+                                    let shared = if want && one.is_some() { bound.shadows.iter().find(|r| r.guest == s_guest && r.range == s_range).copied() } else { None };
+                                    let reuse = if want && shared.is_none() { self.resident.iter().position(|r| r.host == s_host && r.host_off == s_hoff && r.range == s_range) } else { None };
+                                    if reuse.is_none() && shared.is_none() && self.resident.iter().any(|r| r.guest < window.0 + window.1 && window.0 < r.guest + r.range) {
                                         // Guest memory gets the resident shadows' data first.
                                         EARLY_MERGES.fetch_add(1, Ordering::Relaxed);
                                         self.flush_resident(Some(&[window]))?;
                                     }
-                                    if want && reuse.is_none() && s_off + 2 * span > seg {
+                                    if want && reuse.is_none() && shared.is_none() && s_off + 2 * span > seg {
                                         if self.shadow_room(s_off + 2 * span) {
                                             seg = self.slots[self.cur].shadow_cap;
                                         } else {
                                             SHADOW_FULL.fetch_add(1, Ordering::Relaxed);
                                         }
                                     }
-                                    if let Some(k) = reuse {
+                                    if let Some(r) = shared {
+                                        // Another buffer's of this dispatch: its copies serve both.
+                                        bias = in_shadow.0;
+                                        placement = Placement::ShadowReused;
+                                        info = hal::BufferRange { buffer: self.shadow(), offset: r.shadow_off + sub, range: in_shadow.1 };
+                                        SHADOWS_ALIASED.fetch_add(1, Ordering::Relaxed);
+                                    } else if let Some(k) = reuse {
                                         // Its write-back covers this resource's bytes too.
                                         let r = &mut self.resident[k];
-                                        let (lo, hi) = (r.bias.min(bias), (r.bias + r.size).max(bias + size));
+                                        let (lo, hi) = (r.bias.min(s_own.0), (r.bias + r.size).max(s_own.0 + s_own.1));
                                         (r.bias, r.size) = (lo, hi - lo);
                                         let r = *r;
                                         bound.shadows.push(Shadow { reused: true, ..r });
                                         placement = Placement::ShadowReused;
-                                        info = hal::BufferRange { buffer: self.shadow(), offset: r.shadow_off, range };
+                                        bias = in_shadow.0;
+                                        info = hal::BufferRange { buffer: self.shadow(), offset: r.shadow_off + sub, range: in_shadow.1 };
                                         SHADOWS_REUSED.fetch_add(1, Ordering::Relaxed);
                                     } else if want && s_off + 2 * span <= seg {
                                         // DS_TRACE_SHADOW=1: each shadowed range once per shader.
@@ -23915,9 +24658,10 @@ impl Exec {
                                             }
                                         }
                                         self.shadow_used = s_off + 2 * span;
-                                        bound.shadows.push(Shadow { host: buffer, guest: base - bias, reused: false, host_off: off, range, shadow_off: s_off, pristine_off: s_off + span, bias, size, since: None, tainted: false, writer: p.addr });
+                                        bound.shadows.push(Shadow { host: s_host, guest: s_guest, reused: false, host_off: s_hoff, range: s_range, shadow_off: s_off, pristine_off: s_off + span, bias: s_own.0, size: s_own.1, since: None, tainted: false, writer: p.addr });
                                         placement = Placement::Shadow;
-                                        info = hal::BufferRange { buffer: self.shadow(), offset: s_off, range };
+                                        bias = in_shadow.0;
+                                        info = hal::BufferRange { buffer: self.shadow(), offset: s_off + sub, range: in_shadow.1 };
                                         SHADOWED.fetch_add(1, Ordering::Relaxed);
                                     } else if all_scratch || (res.written && range > super::tune::shadow_max() && range <= SCRATCH_BYTES && super::tune::scratch_writes()) {
                                         if let Some(sb) = scratch_buffer() {
@@ -23944,40 +24688,45 @@ impl Exec {
                                         None => {
                                             // (Read as zeros after every fallback: counted.)
                                             super::images::BINDINGS_FALLBACK[1].fetch_add(1, Ordering::Relaxed);
-                                            let why = unmapped_reason(base, size);
-                                            // (The program and the resource's descriptor dwords as resolved: where a
-                                            // wrong descriptor came from. Programs saved with DS_CAPTURE_CODE=1.)
-                                            let saved = super::capture::save_program(p.addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default();
-                                            // (A descriptor read from a table a user-data pointer names: the table's
-                                            // address, CP writes near it, GPU work still writing it.)
-                                            let table = match found.tr.plan.resources[i].dwords.first() {
-                                                Some(rdna::analysis::Prov::Mem(rdna::analysis::Ptr::User(u), off)) => {
-                                                    let (u, off) = (*u as u32, *off as u64);
-                                                    let w = |k: u32| p.sgpr_data.get(k as usize).copied().unwrap_or(0) as u64;
-                                                    let t = w(u) | w(u + 1) << 32;
-                                                    let at = t + off;
-                                                    let r = [(at, 16u64)];
-                                                    // (Whether the entry changes after it was read: a writer the
-                                                    // read did not wait for. Re-read later from a helper thread.)
-                                                    if super::cp::guest_readable(at, 16) {
-                                                        static LATER: AtomicU64 = AtomicU64::new(0);
-                                                        if LATER.fetch_add(1, Ordering::Relaxed) < 64 {
-                                                            let was: [u32; 4] = std::array::from_fn(|k| unsafe { ((at + 4 * k as u64) as *const u32).read_volatile() });
-                                                            let (cs, q) = (p.addr, self.name.clone());
-                                                            let _ = std::thread::Builder::new().name("res-later".into()).spawn(move || {
-                                                                for ms in [20u64, 300] {
-                                                                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                                                                    let now: [u32; 4] = std::array::from_fn(|k| unsafe { ((at + 4 * k as u64) as *const u32).read_volatile() });
-                                                                    crate::info!("gpu[{q}]: cs {cs:#x} descriptor entry {at:#x}: read {was:08x?}, {ms} ms later {now:08x?}{}", if now == was { " (unchanged)" } else { " (CHANGED)" });
-                                                                }
-                                                            });
+                                            // (Once a range: the words of the message take the memory table's lock, and a
+                                            // buffer a program does without is bound so at every dispatch. One at address 0
+                                            // has no range of its own: once a program and resource.)
+                                            if self.zeros_told.insert(zeros_key(p.addr, i, base, size)) {
+                                                let why = unmapped_reason(base, size);
+                                                // (The program and the resource's descriptor dwords as resolved: where a
+                                                // wrong descriptor came from. Programs saved with DS_CAPTURE_CODE=1.)
+                                                let saved = super::capture::save_program(p.addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default();
+                                                // (A descriptor read from a table a user-data pointer names: the table's
+                                                // address, CP writes near it, GPU work still writing it.)
+                                                let table = match found.tr.plan.resources[i].dwords.first() {
+                                                    Some(rdna::analysis::Prov::Mem(rdna::analysis::Ptr::User(u), off)) => {
+                                                        let (u, off) = (*u as u32, *off as u64);
+                                                        let w = |k: u32| p.sgpr_data.get(k as usize).copied().unwrap_or(0) as u64;
+                                                        let t = w(u) | w(u + 1) << 32;
+                                                        let at = t + off;
+                                                        let r = [(at, 16u64)];
+                                                        // (Whether the entry changes after it was read: a writer the
+                                                        // read did not wait for. Re-read later from a helper thread.)
+                                                        if super::cp::guest_readable(at, 16) {
+                                                            static LATER: AtomicU64 = AtomicU64::new(0);
+                                                            if LATER.fetch_add(1, Ordering::Relaxed) < 64 {
+                                                                let was: [u32; 4] = std::array::from_fn(|k| unsafe { ((at + 4 * k as u64) as *const u32).read_volatile() });
+                                                                let (cs, q) = (p.addr, self.name.clone());
+                                                                let _ = std::thread::Builder::new().name("res-later".into()).spawn(move || {
+                                                                    for ms in [20u64, 300] {
+                                                                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                                                                        let now: [u32; 4] = std::array::from_fn(|k| unsafe { ((at + 4 * k as u64) as *const u32).read_volatile() });
+                                                                        crate::info!("gpu[{q}]: cs {cs:#x} descriptor entry {at:#x}: read {was:08x?}, {ms} ms later {now:08x?}{}", if now == was { " (unchanged)" } else { " (CHANGED)" });
+                                                                    }
+                                                                });
+                                                            }
                                                         }
+                                                        format!("; table {t:#x} (entry {at:#x}): CP writes near [{}], GPU work pending over it: {}, front end 2's page: {}{}", super::replay::recent_writes_near(at, 16).join("; "), self.overlaps_pending(&r) || INFLIGHT.latest(&r).is_some(), super::fe2::page_state(at, 0), journal_for(at, 16))
                                                     }
-                                                    format!("; table {t:#x} (entry {at:#x}): CP writes near [{}], GPU work pending over it: {}, front end 2's page: {}{}", super::replay::recent_writes_near(at, 16).join("; "), self.overlaps_pending(&r) || INFLIGHT.latest(&r).is_some(), super::fe2::page_state(at, 0), journal_for(at, 16))
-                                                }
-                                                _ => String::new(),
-                                            };
-                                            self.report(format!("{:?} shader {:#x}: buffer {base:#x}+{size:#x} (resource {i}: {:?}) is not mapped GPU memory (bound as zeros): {why}; its descriptor from {:?}{table}{saved}", p.stage, p.addr, res_i, found.tr.plan.resources[i].dwords));
+                                                    _ => String::new(),
+                                                };
+                                                self.report(format!("{:?} shader {:#x}: buffer {base:#x}+{size:#x} (resource {i}: {:?}) is not mapped GPU memory (bound as zeros): {why}; its descriptor from {:?}{table}{saved}", p.stage, p.addr, res_i, found.tr.plan.resources[i].dwords));
+                                            }
                                         }
                                     }
                                 }
@@ -24378,6 +25127,9 @@ impl Exec {
         let len = bytes.len() as u64;
         let off = if ubo && !window { self.ring_alloc_at(which, len.next_multiple_of(16), self.ubo_align) } else { self.ring_alloc(which, len) }.ok_or("SGPR data ring exhausted")?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ring_ptr.add(off as usize), bytes.len()) };
+        if ringcheck::on() {
+            ringcheck::bound(&self.name, p, ring_ptr, off);
+        }
         // With `Spec::sgpr_pc` the whole ring, the stage adding its offset
         // (the binding then stays the same for the batch).
         let (at, range) = if pc.is_some() { (0, ring_seg(which)) } else { (off, len) };
@@ -26793,7 +27545,7 @@ fn clear_pass_line() -> String {
 /// One status line for hang reports.
 pub fn status() -> String {
     format!(
-        "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused, {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
+        "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused ({} more written buffers in the copy of another of their dispatch), {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),
         SHADOW_ARGS.load(Ordering::Relaxed),
@@ -26816,6 +27568,7 @@ pub fn status() -> String {
         SHADOWED.load(Ordering::Relaxed),
         SHADOW_FULL.load(Ordering::Relaxed),
         SHADOWS_REUSED.load(Ordering::Relaxed),
+        SHADOWS_ALIASED.load(Ordering::Relaxed),
         RESIDENT_READS.load(Ordering::Relaxed),
         MERGES.load(Ordering::Relaxed),
         EARLY_MERGES.load(Ordering::Relaxed),
@@ -27002,11 +27755,12 @@ pub fn status() -> String {
             n => format!("    unchecked scalar loads' bindings narrowed to end where their checks did: {n} (bases off a dword boundary; `tune hw_bounds`)\n"),
         }
         + &format!(
-            "    buffer snapshots in VRAM: {} ({} MiB), {} reused, {} not for lack of space, {} for memory that cannot be imported; draws with snapshotted indices {} ({} MiB); batch-start copies {} ({} MiB), {} reused, {} not for lack of space; on the copy queue {} ({} MiB)\n",
+            "    buffer snapshots in VRAM: {} ({} MiB), {} reused, {} not for lack of space ({} slots' segments grown), {} for memory that cannot be imported; draws with snapshotted indices {} ({} MiB); batch-start copies {} ({} MiB), {} reused, {} not for lack of space; on the copy queue {} ({} MiB)\n",
             SNAPS.load(Ordering::Relaxed),
             SNAP_COPIED.load(Ordering::Relaxed) >> 20,
             SNAPS_REUSED.load(Ordering::Relaxed),
             SNAPS_FULL.load(Ordering::Relaxed),
+            SNAPS_GROWN.load(Ordering::Relaxed),
             UNIMPORTABLE_SNAPS.load(Ordering::Relaxed),
             INDEX_SNAPS.load(Ordering::Relaxed),
             INDEX_SNAP_BYTES.load(Ordering::Relaxed) >> 20,

@@ -68,45 +68,51 @@ fn vmstat_line() -> Option<String> {
         get("compact_stall"), get("compact_daemon_migrate_scanned"), get("pgmigrate_success"), get("pgmigrate_fail"), get("thp_fault_alloc"), get("thp_collapse_alloc"), kb("MemFree:") / 1024, kb("MemAvailable:") / 1024))
 }
 
-/// The system's heap; with `DS_HEAP_SITES` its live blocks counted by allocation site
-/// (`heapsites`; off: one relaxed load per call).
-struct SiteAlloc;
+/// The C heap, as without a global allocator, with the blocks `DS_HEAP_SITES` tracks noted.
+#[cfg(target_os = "linux")]
+struct Counted;
 
-unsafe impl std::alloc::GlobalAlloc for SiteAlloc {
+#[cfg(target_os = "linux")]
+unsafe impl std::alloc::GlobalAlloc for Counted {
+    #[inline]
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
         let p = unsafe { std::alloc::System.alloc(l) };
-        if heapsites::tracked(l.size()) {
+        if heapsites::tracked_at(p, l.size()) {
             heapsites::note_alloc(p, l.size());
         }
         p
     }
+    #[inline]
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
         let p = unsafe { std::alloc::System.alloc_zeroed(l) };
-        if heapsites::tracked(l.size()) {
+        if heapsites::tracked_at(p, l.size()) {
             heapsites::note_alloc(p, l.size());
         }
         p
     }
+    #[inline]
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
-        if heapsites::tracked(l.size()) {
+        if heapsites::tracked_at(p, l.size()) {
             heapsites::note_free(p);
         }
         unsafe { std::alloc::System.dealloc(p, l) }
     }
-    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        if heapsites::tracked(l.size()) {
+    #[inline]
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        if heapsites::tracked_at(p, l.size()) {
             heapsites::note_free(p);
         }
-        let q = unsafe { std::alloc::System.realloc(p, l, new_size) };
-        if heapsites::tracked(new_size) {
-            heapsites::note_alloc(q, new_size);
+        let q = unsafe { std::alloc::System.realloc(p, l, n) };
+        if heapsites::tracked_at(q, n) {
+            heapsites::note_alloc(q, n);
         }
         q
     }
 }
 
+#[cfg(target_os = "linux")]
 #[global_allocator]
-static ALLOCATOR: SiteAlloc = SiteAlloc;
+static ALLOCATOR: Counted = Counted;
 
 fn main() {
     // Before any thread is pinned: the process's CPUs (`os::launch_cpu_mask`).
@@ -280,7 +286,8 @@ fn run() -> Result<(), String> {
     game::set_profile(game.profile);
     // Threads that decompress one large read (2 MiB or more) of a `.zar` game. With one, Galactic
     // Racer loaded ~6 s slower from its archive than from its folder (2026-12-17); four read an
-    // archive five times as fast. `DS_ZAR_THREADS=1`: as before.
+    // archive five times as fast. `DS_ZAR_THREADS=1`: as before. A `.pkg` game's Kraken blocks
+    // take the same setting (`dsconfig::zar::set_threads` reaches packages already open).
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     dsconfig::zar::set_threads(std::env::var("DS_ZAR_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or((cores / 4).clamp(1, 4)));
     let paths = PATHS.get_or_init(dsconfig::paths::Paths::current);
@@ -492,6 +499,8 @@ fn run() -> Result<(), String> {
     if prepare_stage.is_some() { prepplay::start(); }
     if relay { prepplay::start_relay(relay_continue)?; }
     if !headless {
+        heapsites::start();
+        heapsites::start_trim();
         std::thread::Builder::new().name("linux-gpu-diagnostics".into()).spawn(|| {
             log::set_thread_name("linux-gpu-diagnostics");
             loop {
@@ -660,9 +669,10 @@ fn run() -> Result<(), String> {
             shutdown(0);
         }
         session_step(3);
-        if !headless && !gpu::window::poll() { info!("SDL window-close received; flushing completed saves"); quit::wait_for_saves(); shutdown(0); }
+        if !headless && !gpu::window::poll() { info!("SDL window-close received; flushing completed saves"); gpu::window::return_to_launcher(); quit::wait_for_saves(); shutdown(0); }
         if quit::REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
             info!("quit: the session ends (the player's Exit Game)");
+            if !headless { gpu::window::return_to_launcher(); }
             quit::wait_for_saves();
             shutdown(0);
         }

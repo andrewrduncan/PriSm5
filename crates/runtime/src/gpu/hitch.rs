@@ -179,6 +179,12 @@ fn gpu_clock() -> Option<(u64, u64, f64)> {
     Some((t, us, p))
 }
 
+/// GPU timestamp `t` on `now_us`'s clock.
+pub(super) fn gpu_us(t: u64) -> Option<u64> {
+    let (t0, us0, p) = gpu_clock()?;
+    Some((us0 as i64 + ((t as i64).wrapping_sub(t0 as i64) as f64 * p / 1000.0) as i64).max(0) as u64)
+}
+
 /// A completed batch of `queue` ran on the GPU from timestamp `start` to
 /// `end` (its prologue's start, its own end) with `cmds` commands; `what`
 /// (its contents) is called only for long ones.

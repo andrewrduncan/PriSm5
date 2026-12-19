@@ -72,6 +72,28 @@ impl Drop for Chunk {
 }
 
 const CHUNK: u64 = 32 << 20;
+/// Chunks kept while video memory is short (`Cache::give_back`): 256 MiB. GTA VI held 30 for 500
+/// to 900 entries to the end of a run whose textures found no room (v159a, 2026-12-19).
+const SHORT_CHUNKS: usize = 8;
+/// Chunks given back.
+static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// Where the entry or use of slot `at` is once slot `gone` is taken out of `n` and the last one
+/// put in its place.
+fn slot_after(at: usize, gone: usize, n: usize) -> usize {
+    if at + 1 == n { gone } else { at }
+}
+
+#[cfg(test)]
+#[test]
+fn the_last_slot_takes_the_place_of_one_given_back() {
+    let mut v = vec!['a', 'b', 'c', 'd'];
+    let was = v.clone();
+    v.swap_remove(1);
+    for at in [0, 2, 3] {
+        assert_eq!(v[slot_after(at, 1, was.len())], was[at]);
+    }
+}
 
 struct Entry {
     chunk: Arc<Chunk>,
@@ -514,6 +536,29 @@ impl Cache {
         Arc::strong_count(&self.chunks[k].chunk) == 1
     }
 
+    /// While video memory is short: a chunk past `SHORT_CHUNKS` that no batch binds goes back,
+    /// the one filled longest ago, with its entries (copied again at their next use). One a call:
+    /// the recording threads wait for the cache's lock meanwhile.
+    fn give_back(&mut self) {
+        if self.chunks.len() <= SHORT_CHUNKS {
+            return;
+        }
+        let cur = self.current.map(|c| c.0);
+        let Some(k) = (0..self.chunks.len()).filter(|&k| Some(k) != cur && self.unbound(k)).min_by_key(|&k| self.chunks[k].filled) else { return };
+        if !self.evict(k) {
+            return;
+        }
+        let n = self.chunks.len();
+        self.chunks.swap_remove(k);
+        for e in self.entries.values_mut() {
+            e.slot = slot_after(e.slot, k, n);
+        }
+        if let Some(c) = &mut self.current {
+            c.0 = slot_after(c.0, k, n);
+        }
+        GIVEN_BACK.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Space for `n` bytes (256-byte aligned) in the chunk being filled, a
     /// free one, a new one, or (all in use) the chunk filled longest ago once
     /// nothing binds it (its entries go now). None over CHUNK.
@@ -521,6 +566,10 @@ impl Cache {
         let n = n.next_multiple_of(256);
         if n > CHUNK {
             return None;
+        }
+        let short = super::images::under_pressure();
+        if short {
+            self.give_back();
         }
         if let Some((k, used)) = &mut self.current {
             if *used + n <= CHUNK {
@@ -534,7 +583,7 @@ impl Cache {
         // one; 1 GiB left a quarter of the vista's shareable copies without
         // space, FINDINGS.md 2026-10-27).
         let mib = crate::gpu::hal::budget_share(16, super::tune::pre_share_mib() as u64 * (1 << 20));
-        let max = (mib / CHUNK).max(2) as usize;
+        let max = ((mib / CHUNK).max(2) as usize).min(if short { SHORT_CHUNKS } else { usize::MAX });
         let idle = |s: &Slot| s.cap == CHUNK && Arc::strong_count(&s.chunk) == 1;
         let k = match self.chunks.iter().position(idle) {
             Some(k) => k,
@@ -969,7 +1018,7 @@ pub fn status() -> String {
     }
     let (chunks, entries) = super::lockstat::COPY_CACHE.lock(&CACHE).as_ref().map_or((0, 0), |c| (c.chunks.len(), c.entries.len()));
     format!(
-        "    shared batch-start copies: {} copies, {} reused, {} not kept (GPU-written lately); {} checks for CPU writes ({} failed, {} waited for another thread's take), entries dropped by CPU writes {}, by GPU/CP/host writes and mapping changes {}, by eviction {}; {} without space, {} left to a batch not submitted yet; {} entries in {} chunks of {} MiB; epochs: {} submissions, {} waits the CPU released, {} REWIND ({} waits passed on GPU writes ended none)\n",
+        "    shared batch-start copies: {} copies, {} reused, {} not kept (GPU-written lately); {} checks for CPU writes ({} failed, {} waited for another thread's take), entries dropped by CPU writes {}, by GPU/CP/host writes and mapping changes {}, by eviction {}; {} without space, {} left to a batch not submitted yet; {} entries in {} chunks of {} MiB ({} given back while video memory was short); epochs: {} submissions, {} waits the CPU released, {} REWIND ({} waits passed on GPU writes ended none)\n",
         s[1],
         s[0],
         s[8],
@@ -984,6 +1033,7 @@ pub fn status() -> String {
         entries,
         chunks,
         CHUNK >> 20,
+        GIVEN_BACK.load(Ordering::Relaxed),
         ENDS[0].load(Ordering::Relaxed),
         ENDS[1].load(Ordering::Relaxed),
         ENDS[2].load(Ordering::Relaxed),

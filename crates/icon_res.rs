@@ -1,5 +1,5 @@
 // The program icon (assets/prism5.ico) as a Windows resource, written without a resource
-// compiler: the launcher's and the runtime's build scripts include this file. The MSVC linker
+// compiler: PriSm5 OS's and the runtime's build scripts include this file. The MSVC linker
 // takes the .res file among its inputs (beside an embedded manifest).
 
 const RT_ICON: u16 = 3;

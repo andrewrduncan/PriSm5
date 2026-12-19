@@ -1,7 +1,8 @@
 //! Direct memory imported once (`DS_IMPORT_ONCE=1`, Linux, section-backed memory).
 //!
 //! All of the title's direct memory is one memory file whose offset is the physical address
-//! (`sections`), and nothing ever punches pages out of it. So each chunk of the file is
+//! (`sections`), and no page a GPU import holds is ever punched out of it (`sections::give_back`
+//! keeps what the dma-bufs pin; a host-pointer import turns it off). So each chunk of the file is
 //! imported for the GPU once, through a view of the port's own that is never unmapped or
 //! protected, and the guest page table is pointed at the chunk holding a page's physical
 //! address: a remap changes table entries and makes no driver call.
@@ -238,7 +239,7 @@ fn outside(a: u64, e: u64) -> bool {
 static LATE: (parking_lot::Mutex<Vec<(u64, u64)>>, parking_lot::Condvar) = (parking_lot::Mutex::new(Vec::new()), parking_lot::Condvar::new());
 
 /// Hands ranges to the helper (started by the first; it takes `MEM` itself, so callers may hold it).
-fn late(ranges: &[(u64, u64)]) {
+pub(super) fn late(ranges: &[(u64, u64)]) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     LATE.0.lock().extend_from_slice(ranges);
     LATE.1.notify_one();
@@ -331,6 +332,26 @@ pub(super) fn other_memory(a: u64, e: u64) -> bool {
         }
         usable && run_end(s, t) < t
     })
+}
+
+/// Diagnosis (`pagetable::audit_outside`): the entries the pages of guest [a, a+n) should have now
+/// (0: no direct memory in an imported chunk).
+pub(super) fn entries(a: u64, n: u64) -> Vec<u64> {
+    let mut v = vec![0; (n / PAGE) as usize];
+    let list = direct(&crate::mem::MEM.lock(), a, a + n);
+    for (g, n, dev) in pieces(&list, |p| chunk(p, false)) {
+        for k in 0..n / PAGE {
+            v[((g - a) / PAGE + k) as usize] = dev + k * PAGE;
+        }
+    }
+    v
+}
+
+/// Diagnosis: the 2 MiB blocks outside the table's span that hold direct memory.
+pub(super) fn outside_blocks() -> std::collections::BTreeSet<u64> {
+    let st = crate::mem::MEM.lock();
+    let all = direct(&st, 0, PT_BASE).into_iter().chain(direct(&st, PT_END, PT_SPACE));
+    all.flat_map(|(g, n, _)| (g >> rdna::translate::PT_DIR_SHIFT)..=((g + n - 1) >> rdna::translate::PT_DIR_SHIFT)).collect()
 }
 
 /// Direct memory's physical address behind device address `d`, if a chunk holds it.

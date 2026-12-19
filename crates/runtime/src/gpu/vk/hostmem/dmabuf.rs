@@ -141,11 +141,15 @@ fn create(ptr: u64, size: u64) -> Result<OwnedFd, String> {
 /// each submission and more pinned memory. 256 since 2026-12-10: against 64 the list went from
 /// 260 to 188 buffers, the kernel's time a submission from 57 to 41 us and the driver's submit
 /// thread from 49% to 35% of a core, at the same fps and RSS (RX 9070 XT, 4K uncapped).
+/// On machines under 40 GB of RAM (the GTT is half of it by default) 32 since 2026-12-18: a chunk is given back whole, so 256 MiB ones stayed for the one window in
+/// use in each: Demon's Souls pinned 9.2 GB for 2.3 GB of windows used in the last ten seconds.
+/// With 32 and unused ones aged out (`exec::import_trim_flips`) 3.9 GB in ~120 chunks, the GTT
+/// 11.1 -> 5.2 GB, fps within the noise of one run each (Radeon 8060S); one imported again costs at most 2.6 ms.
 /// Never over the kernel's limit on one dma-buf (`size_limit`): every chunk would be refused.
 pub fn chunk_bytes() -> u64 {
     static C: OnceLock<u64> = OnceLock::new();
     *C.get_or_init(|| {
-        let mib = std::env::var("DS_DMABUF_CHUNK_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256);
+        let mib = std::env::var("DS_DMABUF_CHUNK_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_else(|| if crate::sections::ahead::meminfo("MemTotal:") < 40 << 30 { 32 } else { 256 });
         if mib == 0 || !mib.is_power_of_two() || !(4..=1024).contains(&mib) {
             if mib != 0 {
                 crate::warn!("gpu: DS_DMABUF_CHUNK_MIB={mib} is not a power of two of 4-1024: one dma-buf per import window");
@@ -179,9 +183,72 @@ struct Chunks {
     by_mem: std::collections::HashMap<u64, ChunkKey>,
 }
 
+/// Held shared while an import pins pages and is listed, alone while free ranges are given back.
+static PINNING: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+/// Dma-bufs outside the chunks: memory -> the section ranges it pins (device, inode, from, to).
+static ALONE: parking_lot::Mutex<std::collections::BTreeMap<u64, Vec<(u64, u64, u64, u64)>>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+static ALONE_LIVE: AtomicU64 = AtomicU64::new(0);
+
+/// `sections::give_back`, with the pages dma-bufs pin kept, in steps of `STEP`: imports wait only
+/// for one step (MB-14). Nothing while host-pointer imports are in use (what those pin is not
+/// listed here), or while a page is being pinned: at its next turn.
+pub fn give_back(most: u64) -> u64 {
+    const STEP: u64 = 16 << 20;
+    if HOST_USED.load(Ordering::Acquire) {
+        return 0;
+    }
+    let mut done = 0;
+    while done < most {
+        let Some(_alone) = PINNING.try_write() else { break };
+        let t = std::time::Instant::now();
+        let mut held: Vec<(u64, u64, u64, u64)> = ALONE.lock().values().flatten().copied().collect();
+        let cb = chunk_bytes();
+        if let Some(c) = CHUNKS.lock().as_ref() {
+            held.extend(c.by_key.iter().map(|(&(d, i, k), ch)| (d, i, k * cb, k * cb + ch.len)));
+        }
+        let n = crate::sections::give_back(STEP.min(most - done), |d, i, a, e| held.iter().filter(|h| h.0 == d && h.1 == i && h.2 < e && a < h.3).map(|h| (h.2, h.3)).collect());
+        GIVE_BACK_LONGEST_US.fetch_max(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    done
+}
+
+/// The longest step of `give_back` with imports shut out, us.
+pub static GIVE_BACK_LONGEST_US: AtomicU64 = AtomicU64::new(0);
+
+/// A host-pointer import was made.
+static HOST_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 static CHUNKS: parking_lot::Mutex<Option<Chunks>> = parking_lot::Mutex::new(None);
 /// [chunks made, chunks freed, windows bound into chunks, windows imported alone]
 pub static CHUNK_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [bytes never touched before their chunk was made, which its import made pages of; those of them
+/// in the window the chunk was made for]
+pub static HOLE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The bytes of `from..to` of a section file that have no pages yet.
+fn holes(fd: i32, from: u64, to: u64) -> u64 {
+    let (mut at, mut n) = (from, 0);
+    while at < to {
+        let data = match unsafe { libc::lseek(fd, at as libc::off_t, libc::SEEK_DATA) } {
+            d if d < 0 => to,
+            d => (d as u64).min(to),
+        };
+        n += data - at;
+        if data >= to {
+            break;
+        }
+        at = match unsafe { libc::lseek(fd, data as libc::off_t, libc::SEEK_HOLE) } {
+            h if h < 0 => to,
+            h => h as u64,
+        };
+    }
+    n
+}
 
 /// The live chunks, the windows bound into them and their bytes (diagnostics).
 pub fn chunk_census() -> (usize, u64, u64) {
@@ -194,6 +261,12 @@ pub fn chunk_census() -> (usize, u64, u64) {
 /// chunk's last window: its entry is gone now).
 pub fn release_shared(mem: vk::DeviceMemory) -> bool {
     let raw = vk::Handle::as_raw(mem);
+    if ALONE_LIVE.load(Ordering::Acquire) != 0 {
+        let mut g = ALONE.lock();
+        if g.remove(&raw).is_some() {
+            ALONE_LIVE.store(g.len() as u64, Ordering::Release);
+        }
+    }
     let mut g = CHUNKS.lock();
     let Some(c) = g.as_mut() else { return false };
     let Some(&key) = c.by_mem.get(&raw) else { return false };
@@ -274,7 +347,7 @@ fn import_chunked(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> 
         let mut g = CHUNKS.lock();
         let locked = std::time::Instant::now();
         let chunks = g.get_or_insert_with(Chunks::default);
-        let made = match chunk_make(c, chunks, key, p.fd.as_raw_fd(), chunk_off, chunk_len, req.memory_type_bits, (asked, locked)) {
+        let made = match chunk_make(c, chunks, key, p.fd.as_raw_fd(), chunk_off, chunk_len, req.memory_type_bits, ((p.off, p.off + p.len), asked, locked)) {
             Ok(m) => m,
             Err(e) => {
                 c.device.destroy_buffer(buf, None);
@@ -305,10 +378,12 @@ fn import_chunked(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> 
 
 /// Makes the chunk `key` (`chunk_len` bytes of the section file `fd` from `chunk_off`) unless it is
 /// listed: false when no memory type of `bits` takes the dma-buf. Its refs are the caller's.
-fn chunk_make(c: &Ctx, chunks: &mut Chunks, key: ChunkKey, fd: i32, chunk_off: u64, chunk_len: u64, bits: u32, (asked, locked): (std::time::Instant, std::time::Instant)) -> Result<bool, String> {
+fn chunk_make(c: &Ctx, chunks: &mut Chunks, key: ChunkKey, fd: i32, chunk_off: u64, chunk_len: u64, bits: u32, (window, asked, locked): ((u64, u64), std::time::Instant, std::time::Instant)) -> Result<bool, String> {
     if chunks.by_key.contains_key(&key) {
         return Ok(true);
     }
+    HOLE_STATS[0].fetch_add(holes(fd, chunk_off, chunk_off + chunk_len), Ordering::Relaxed);
+    HOLE_STATS[1].fetch_add(holes(fd, window.0.max(chunk_off), window.1.min(chunk_off + chunk_len)), Ordering::Relaxed);
     let ht = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
     let ext = c.ext_fd.as_ref().ok_or("VK_EXT_external_memory_dma_buf not enabled")?;
     let fd = udmabuf_list(&[(fd, chunk_off, chunk_len)])?;
@@ -385,8 +460,9 @@ pub fn release_sparse(buffer: vk::Buffer) -> Vec<vk::DeviceMemory> {
     }
 }
 
-/// The chunks sparse window `buffer` holds besides the one reported as its memory.
-pub fn sparse_extra(buffer: vk::Buffer) -> Vec<vk::DeviceMemory> {
+/// The chunk memories besides its own that `buffer` (a sparse window) holds, kept
+/// (`release_sparse` takes them).
+pub fn sparse_chunks(buffer: vk::Buffer) -> Vec<vk::DeviceMemory> {
     SPARSE_EXTRA.lock().as_ref().and_then(|m| m.get(&vk::Handle::as_raw(buffer)).cloned()).unwrap_or_default()
 }
 
@@ -449,7 +525,7 @@ fn import_sparse(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> R
                 let chunk_len = cb.min(file_len.saturating_sub(chunk_off));
                 let n = (chunk_off + chunk_len).min(end).saturating_sub(off);
                 let key: ChunkKey = (st.st_dev as u64, st.st_ino as u64, k);
-                let made = if n == 0 { Ok(false) } else { chunk_make(c, chunks, key, p.fd.as_raw_fd(), chunk_off, chunk_len, req.memory_type_bits, (asked, locked)) };
+                let made = if n == 0 { Ok(false) } else { chunk_make(c, chunks, key, p.fd.as_raw_fd(), chunk_off, chunk_len, req.memory_type_bits, ((p.off, p.off + p.len), asked, locked)) };
                 let ch = match made {
                     Ok(true) => chunks.by_key.get_mut(&key).expect("chunk"),
                     other => {
@@ -511,6 +587,8 @@ fn import_sparse(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> R
 /// Imports `ptr..ptr+size` as a dma-buf buffer (`usage` complete): bound into its section
 /// chunk where it can be (`import_chunked`), else a dma-buf of its own.
 fn import_dmabuf(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
+    // (Pages are pinned and listed as one step for `give_back`.)
+    let _pinning = PINNING.read();
     match import_chunked(c, ptr, size, usage) {
         Ok(Some(r)) => return Ok(r),
         Ok(None) => {}
@@ -534,6 +612,13 @@ fn import_dmabuf(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> R
     CHUNK_STATS[3].fetch_add(1, Ordering::Relaxed);
     let ext = c.ext_fd.as_ref().ok_or("VK_EXT_external_memory_dma_buf not enabled")?;
     let fd = create(ptr, size)?;
+    let mut held = Vec::new();
+    for p in crate::platform::os::section_pieces(ptr as usize, size as usize).unwrap_or_default() {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(p.fd.as_raw_fd(), &mut st) } == 0 {
+            held.push((st.st_dev as u64, st.st_ino as u64, p.off, p.off + p.len));
+        }
+    }
     let ht = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
     unsafe {
         let mut props = vk::MemoryFdPropertiesKHR::default();
@@ -574,6 +659,11 @@ fn import_dmabuf(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> R
             }
         };
         track_mem(mem, Some("guest memory imports"), std::panic::Location::caller(), size, c.is_local(ty));
+        {
+            let mut g = ALONE.lock();
+            g.insert(vk::Handle::as_raw(mem), held);
+            ALONE_LIVE.store(g.len() as u64, Ordering::Release);
+        }
         if let Err(e) = c.device.bind_buffer_memory(buf, mem, 0) {
             c.device.destroy_buffer(buf, None);
             c.device.free_tracked(mem, None);
@@ -588,6 +678,14 @@ type Imported = Result<(vk::Buffer, vk::DeviceMemory, u64), String>;
 
 /// `Ctx::import_host` with the dma-buf route (`host` is the host-pointer import).
 pub fn import(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags, host: impl Fn(vk::BufferUsageFlags) -> Imported) -> Imported {
+    let host = |usage| {
+        let _pinning = PINNING.read();
+        let r = host(usage);
+        if r.is_ok() {
+            HOST_USED.store(true, Ordering::Release);
+        }
+        r
+    };
     let first_dmabuf = match policy() {
         Policy::Host => return host(usage),
         Policy::DmaBuf => true,

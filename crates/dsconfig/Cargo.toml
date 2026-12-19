@@ -9,9 +9,15 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# PS5 game packages (.pkg), read in place like a .zar archive (zar::Archive::Pkg).
+ps5pkg = { path = "../ps5pkg" }
 serde_json = "1"
 # The game archive uses independently compressed zstd blocks.
 zstd = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+# The synthetic package for the tests of packages as game sources and of their conversion.
+ps5pkg = { path = "../ps5pkg", features = ["testpkg"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

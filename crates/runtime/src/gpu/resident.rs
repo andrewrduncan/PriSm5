@@ -2434,6 +2434,7 @@ fn back_ahead_queue(base: u64, len: u64) {
 /// saw it): cold words stay bound.
 static ROOMY: AtomicBool = AtomicBool::new(false);
 const ROOMY_BYTES: u64 = 16 << 30;
+const ROOMY_COLD: u32 = 5;
 
 /// Streamed data's mirror pages bound ahead (`fe2::host_write_end`: a file read into guest
 /// memory the mirror spans): what the title reads in is drawn soon after, and a first use that
@@ -2701,7 +2702,11 @@ fn back_granule() -> u64 {
             static AUTO: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
             // (The card's size as `vk::card_size` sees it: under `DS_SIM_VRAM_MIB` the smaller
             // card's single pages, as on a real one.)
-            *AUTO.get_or_init(|| if super::hal::card_size() >= super::slab::BIG_CARD { 16 } else { 1 })
+            #[cfg(gpu_vulkan)]
+            use super::slab::BIG_CARD;
+            #[cfg(not(gpu_vulkan))]
+            const BIG_CARD: u64 = 15 << 30;
+            *AUTO.get_or_init(|| if super::hal::card_size() >= BIG_CARD { 16 } else { 1 })
         }
         g => g.clamp(1, 4096).next_power_of_two(),
     }
@@ -2854,15 +2859,20 @@ pub fn maybe_unback() {
                 }
                 (last_flips, last_at) = (f, at);
                 // (With room to spare in video memory, 16 GiB or more past this process's use, cold
-                // words stay bound unless `DS_MIRROR_COLD` asks otherwise: each one unbound and
+                // words stay bound `ROOMY_COLD` times as long (Linux; elsewhere for good) unless `DS_MIRROR_COLD` is set: each one unbound and
                 // bound again later cost a 13-50 ms bind on a recording thread, 4.9 GB of them in a
                 // 13-minute session on a 96 GB card, 2026-12-01; `roomy`.)
                 let roomy = super::hal::ready() && super::hal::device_budget().is_some_and(|(used, budget)| budget.saturating_sub(used) >= ROOMY_BYTES);
                 ROOMY.store(roomy, Ordering::Relaxed);
                 let cold = super::tune::mirror_cold().min(u32::MAX as u64) as u32;
-                if cold == 0 || (roomy && !pressure && std::env::var_os("DS_MIRROR_COLD").is_none()) {
+                if cold == 0 {
                     continue;
                 }
+                let keep = roomy && !pressure && std::env::var_os("DS_MIRROR_COLD").is_none();
+                if keep && !cfg!(target_os = "linux") {
+                    continue;
+                }
+                let cold = if keep { cold.saturating_mul(ROOMY_COLD) } else { cold };
                 let pressure_flips = ((rate * PRESSURE_COLD_SECS) as u32).max(PRESSURE_COLD_FLIPS);
                 let (flips, words) = if super::images::under_pressure() { (cold.min(pressure_flips), 2048) } else { (cold, 256) };
                 if let Err(e) = unback_cold(flips, words) {

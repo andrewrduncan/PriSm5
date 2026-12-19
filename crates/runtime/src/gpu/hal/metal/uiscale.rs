@@ -55,7 +55,7 @@ fn spare(format: vk::Format, w: u32, h: u32) -> Result<(hal::Image, hal::ImageVi
         return Err(format!("{format:?} is not a colour target here (Metal's blit draws)"));
     }
     let usage = hal::ImageUsage::TRANSFER_DST | hal::ImageUsage::TRANSFER_SRC | hal::ImageUsage::SAMPLED | hal::ImageUsage::COLOR_TARGET;
-    let d = hal::ImageDesc { format: f, dim: hal::ImageDim::D2, width: w, height: h, depth_or_layers: 1, levels: 1, usage, cube: false, mutable_format: false };
+    let d = hal::ImageDesc { format: f, dim: hal::ImageDim::D2, width: w, height: h, depth_or_layers: 1, levels: 1, usage, cube: false, mutable_format: false, block_views: false };
     let (image, memory, _) = hal::B::create_image(&d, false)?;
     let vd = hal::ViewDesc {
         format: f,

@@ -119,7 +119,96 @@ struct Leaves {
     pools: Vec<(hal::Buffer, u64)>,
     /// Per 2 MiB block that has one, its leaf's number.
     of: std::collections::HashMap<u64, u64>,
-    failed: bool,
+    /// When no buffer could be made last (`GROW_AGAIN` until the next try).
+    failed: Option<std::time::Instant>,
+    /// Blocks mapped meanwhile, which got no leaf: pointed at again once there are leaves.
+    short: std::collections::BTreeSet<u64>,
+}
+
+/// Leaf buffers made at the first leaf: 16 GiB of guest memory's (GTA VI has 11 GiB of its streamed
+/// heap mapped after 150 s), while video memory has room.
+const FIRST_POOLS: usize = 8;
+const GROW_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
+
+impl Leaves {
+    /// Makes room for a leaf (`make`: a buffer of `POOL_LEAVES` and its device address, in host
+    /// memory when told so). False: there is none now. (Until 2026-12-19 one refusal, as video
+    /// memory ran full for a moment, ended it for good: what GTA VI mapped from then on had no
+    /// entries, its rays read nothing there 4 billion times, 20261219-044116.)
+    fn grow(&mut self, now: std::time::Instant, mut make: impl FnMut(bool) -> Result<(hal::Buffer, u64), String>) -> bool {
+        if self.failed.is_some_and(|t| now.duration_since(t) < GROW_AGAIN) {
+            return false;
+        }
+        let want = if self.pools.is_empty() { FIRST_POOLS } else { 1 };
+        let had = self.pools.len();
+        while self.pools.len() < had + want {
+            match make(false) {
+                Ok(p) => self.pools.push(p),
+                Err(_) if self.pools.len() > had => break,
+                Err(e) => match make(true) {
+                    Ok(p) => {
+                        crate::info!("gpu: guest page table leaves in host memory: {e}");
+                        self.pools.push(p);
+                        break;
+                    }
+                    Err(h) => {
+                        if self.failed.is_none() {
+                            crate::warn!("gpu: guest page table leaves: {e}; in host memory: {h}; tried again");
+                        }
+                        self.failed = Some(now);
+                        return false;
+                    }
+                },
+            }
+        }
+        self.failed = None;
+        true
+    }
+
+    /// Makes room for a leaf, and has the helper's thread point at the blocks that got none
+    /// (their direct memory; other memory there is met again when it is imported anew).
+    fn room(&mut self) -> bool {
+        let (size, usage) = (POOL_LEAVES * LEAF * 8 + PAST, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC);
+        let made = self.grow(std::time::Instant::now(), |host| {
+            if host {
+                hal::host_buffer(size, usage).map(|(b, _mem, _)| (b, hal::buffer_address(b)))
+            } else {
+                hal::device_buffer_addressed(size, usage).map(|(b, _mem, va)| (b, va))
+            }
+        });
+        if made && !self.short.is_empty() {
+            let list: Vec<(u64, u64)> = std::mem::take(&mut self.short).into_iter().map(|b| (b << PT_DIR_SHIFT, (b + 1) << PT_DIR_SHIFT)).collect();
+            super::dmempool::late(&list);
+        }
+        made
+    }
+}
+
+/// Once a flip: blocks that got no leaf are tried again, also when the title maps nothing more.
+pub fn retry_leaves() {
+    if let Some(mut l) = LEAVES.try_lock() {
+        if !l.short.is_empty() {
+            l.room();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn leaves_grow_again_after_a_refusal() {
+    let (mut l, t) = (Leaves::default(), std::time::Instant::now());
+    let got = |at| Ok((hal::Buffer::default(), at));
+    assert!(!l.grow(t, |_| Err("full".into())));
+    assert!(!l.grow(t + GROW_AGAIN / 2, |_| got(1)), "not tried at every mapping");
+    let mut n = 0;
+    let part = |host: bool| {
+        n += 1;
+        if n <= 3 && !host { got(n) } else { Err("full".into()) }
+    };
+    assert!(l.grow(t + GROW_AGAIN, part));
+    assert_eq!(l.pools.len(), 3, "those it could get");
+    assert!(l.grow(t + GROW_AGAIN, |host| if host { got(9) } else { Err("full".into()) }));
+    assert_eq!((l.pools.len(), l.pools[3].1), (4, 9), "in host memory when video memory is full");
 }
 
 static LEAVES: std::sync::LazyLock<Mutex<Leaves>> = std::sync::LazyLock::new(Default::default);
@@ -167,16 +256,9 @@ fn outside_runs(l: &mut Leaves, runs: &mut Vec<Run>, guest: u64, len: u64, dev: 
             None => {
                 let x = l.of.len() as u64;
                 if x == l.pools.len() as u64 * POOL_LEAVES {
-                    if l.failed {
+                    if !l.room() {
+                        l.short.insert(block);
                         continue;
-                    }
-                    match hal::device_buffer_addressed(POOL_LEAVES * LEAF * 8 + PAST, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC) {
-                        Ok((b, _mem, va)) => l.pools.push((b, va)),
-                        Err(e) => {
-                            crate::warn!("gpu: guest page table leaves: {e}");
-                            l.failed = true;
-                            continue;
-                        }
                     }
                 }
                 l.of.insert(block, x);
@@ -201,18 +283,59 @@ enum Landed {
     Batch(u64),
 }
 
-/// Updates still running: (command buffer, when it has run, staging
-/// buffer, its memory), freed then.
+/// A buffer an update copies its entries from, mapped. Kept for later updates once its own has run:
+/// GTA VI sends 97,000 updates in seven minutes, 3.5 KiB each on average, and each had a buffer
+/// made and freed. Such a call took the driver 0.4-1.2 s at times while the title loaded, on the
+/// thread that submits (v164b, v165h1, 2026-12-19).
+#[derive(Clone, Copy)]
+struct Staging {
+    buf: hal::Buffer,
+    mem: hal::Memory,
+    ptr: usize,
+    size: u64,
+}
+
+/// Staging buffers made (status).
+static STAGING_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// The size made for an update of `bytes`: powers of two from 64 KiB.
+fn staging_size(bytes: u64) -> u64 {
+    bytes.next_power_of_two().max(64 << 10)
+}
+
+/// The smallest spare buffer that holds `bytes`.
+fn staging_fit(sizes: impl Iterator<Item = u64>, bytes: u64) -> Option<usize> {
+    sizes.enumerate().filter(|&(_, n)| n >= bytes).min_by_key(|&(_, n)| n).map(|(i, _)| i)
+}
+
+/// Whether a buffer of `size` is kept beside spare ones of `held` bytes: 32 MiB of them at most.
+fn staging_kept(held: u64, size: u64) -> bool {
+    held + size <= 32 << 20
+}
+
+#[cfg(test)]
+#[test]
+fn an_updates_staging_is_used_again() {
+    assert_eq!((staging_size(8), staging_size(65_537), staging_size(6 << 20)), (64 << 10, 128 << 10, 8 << 20));
+    let spare = [8 << 20, 64 << 10, 128 << 10];
+    assert_eq!(staging_fit(spare.into_iter(), 3_500), Some(1), "the smallest that holds it");
+    assert_eq!(staging_fit(spare.into_iter(), 65_537), Some(2));
+    assert_eq!(staging_fit(spare.into_iter(), 9 << 20), None);
+    assert!(staging_kept(24 << 20, 8 << 20) && !staging_kept(25 << 20, 8 << 20) && !staging_kept(0, 64 << 20));
+}
+
+/// Updates still running: (command buffer, when it has run, staging buffer), freed or kept then.
 struct Flight {
     cmd: hal::CmdBuffer,
     landed: Landed,
-    staging: hal::Buffer,
-    mem: hal::Memory,
+    staging: Staging,
 }
 
 struct Updater {
     pool: hal::CmdPool,
     flights: Vec<Flight>,
+    /// Staging buffers of updates that have run, for the next ones.
+    spare: Vec<Staging>,
 }
 
 static UPDATER: Mutex<Option<Updater>> = Mutex::new(None);
@@ -562,8 +685,8 @@ pub(super) fn pending_for(seq: u64, cwait: u64) -> Result<Option<hal::CmdBuffer>
     }
     let _trace = super::timeline::section("record pagetable");
     let mut u = UPDATER.lock();
-    let Some((cmd, staging, mem)) = record_pending(&mut u)? else { return Ok(None) };
-    u.as_mut().ok_or("no page table updater")?.flights.push(Flight { cmd, landed: Landed::Batch(seq), staging, mem });
+    let Some((cmd, staging)) = record_pending(&mut u)? else { return Ok(None) };
+    u.as_mut().ok_or("no page table updater")?.flights.push(Flight { cmd, landed: Landed::Batch(seq), staging });
     Ok(Some(cmd))
 }
 
@@ -574,19 +697,20 @@ pub(super) fn pending_for(seq: u64, cwait: u64) -> Result<Option<hal::CmdBuffer>
 pub(super) fn submit_pending(cwait: u64) -> Result<(), String> {
     let _trace = super::timeline::section("submit pagetable");
     let mut u = UPDATER.lock();
-    let Some((cmd, staging, mem)) = record_pending(&mut u)? else { return Ok(()) };
+    let Some((cmd, staging)) = record_pending(&mut u)? else { return Ok(()) };
     let fence = hal::create_fence(false).map_err(|e| format!("page table fence: {e}"))?;
+    super::exec::sent_unstamped();
     match hal::timelines().compute {
         Some(t) if cwait > hal::timeline_value(t) => hal::submit(hal::Queue::Main, &[cmd], &[(t, cwait, hal::Wait::All)], &[], Some(fence))?,
         _ => hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence))?,
     }
-    u.as_mut().ok_or("no page table updater")?.flights.push(Flight { cmd, landed: Landed::Fence(fence), staging, mem });
+    u.as_mut().ok_or("no page table updater")?.flights.push(Flight { cmd, landed: Landed::Fence(fence), staging });
     Ok(())
 }
 
-/// The queued updates recorded: the command buffer, the buffer it copies from and its memory
-/// (None: none queued). Frees the earlier ones that have run.
-fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal::Buffer, hal::Memory)>, String> {
+/// The queued updates recorded: the command buffer and the buffer it copies from (None: none
+/// queued). Frees the earlier ones that have run, their buffers kept for the next.
+fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Staging)>, String> {
     if !made() {
         return Ok(None);
     }
@@ -599,12 +723,13 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal
         Some(x) => x,
         None => {
             let pool = hal::create_cmd_pool(hal::Queue::Main, true).map_err(|e| format!("page table pool: {e}"))?;
-            u.insert(Updater { pool, flights: Vec::new() })
+            u.insert(Updater { pool, flights: Vec::new(), spare: Vec::new() })
         }
     };
     // Earlier updates that completed: freed.
     let batches = super::exec::batch_value();
-    up.flights.retain(|f| {
+    let Updater { pool, flights, spare } = up;
+    flights.retain(|f| {
         let done = match f.landed {
             Landed::Fence(fence) => hal::fence_status(fence).unwrap_or(false),
             Landed::Batch(seq) => batches >= seq,
@@ -613,8 +738,12 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal
             if let Landed::Fence(fence) = f.landed {
                 hal::destroy_fence(fence);
             }
-            hal::free_cmds(up.pool, &[f.cmd]);
-            hal::free_buffer(f.staging, f.mem);
+            hal::free_cmds(*pool, &[f.cmd]);
+            if staging_kept(spare.iter().map(|s| s.size).sum(), f.staging.size) {
+                spare.push(f.staging);
+            } else {
+                hal::free_buffer(f.staging.buf, f.staging.mem);
+            }
         }
         !done
     });
@@ -647,13 +776,22 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal
     }
     let total: u64 = merged.iter().map(|&(a, b)| b - a).sum::<u64>() + others.iter().map(|r| r.n).sum::<u64>();
     let bytes = (total * 8).max(8);
-    let (staging, mem, ptr) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_SRC)?;
+    let from = match staging_fit(spare.iter().map(|s| s.size), bytes) {
+        Some(i) => spare.swap_remove(i),
+        None => {
+            let size = staging_size(bytes);
+            let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_SRC)?;
+            STAGING_MADE.fetch_add(1, Ordering::Relaxed);
+            Staging { buf, mem, ptr: ptr as usize, size }
+        }
+    };
+    let staging = from.buf;
     // (The merged spans cannot overlap: one copy command, no barriers between.)
     let mut whole = Vec::with_capacity(merged.len());
     let mut regions = Vec::with_capacity(others.len());
     let mut at = 0u64;
     unsafe {
-        let words = ptr as *mut u64;
+        let words = from.ptr as *mut u64;
         for &(a, b) in &merged {
             std::ptr::copy_nonoverlapping(entries[a as usize..b as usize].as_ptr(), words.add(at as usize), (b - a) as usize);
             whole.push(hal::BufferCopy { src_offset: at * 8, dst_offset: a * 8, size: (b - a) * 8 });
@@ -668,7 +806,7 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal
             at += n;
         }
     }
-    let cmd = hal::allocate_cmds(up.pool, 1).map_err(|e| format!("page table command buffer: {e}"))?[0];
+    let cmd = hal::allocate_cmds(*pool, 1).map_err(|e| format!("page table command buffer: {e}"))?[0];
     {
         hal::begin(cmd, true).ok();
         // Later runs of the same pages win: copies in order, each behind
@@ -701,7 +839,7 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal
     }
     STATS[2].fetch_add(1, Ordering::Relaxed);
     STATS[3].fetch_add(bytes, Ordering::Relaxed);
-    Ok(Some((cmd, staging, mem)))
+    Ok(Some((cmd, from)))
 }
 
 /// Reads through unmapped pages the shaders counted, and the last one's
@@ -728,7 +866,7 @@ pub fn page_in_misses() {
         return;
     }
     let what = super::exec::import_missed(last);
-    static LOGGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static LOGGED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
     if LOGGED[what as usize].fetch_add(1, Ordering::Relaxed) < 16 {
         let entry = if what == super::exec::Missed::Window { read_entry(last) } else { None };
         crate::info!("gpu: guest page table: {last:#x} read unmapped by a shader ({n} such reads so far): {what:?}{}", entry.map_or(String::new(), |e| format!(", its entry {e:#x}")));
@@ -765,6 +903,82 @@ pub fn read_entry(guest: u64) -> Option<u64> {
     }
 }
 
+/// Diagnosis (`ptaudit`): the leaves outside the table's span as the GPU sees them, each entry
+/// against the direct memory mapped there now: right, missing, leading elsewhere, left over where
+/// nothing is mapped; the directory's entries against the leaves. (Updates still queued or running
+/// show as wrong: what a second audit finds again is not that.)
+pub fn audit_outside() -> String {
+    let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return "no guest page table".into() };
+    let (pools, of) = {
+        let l = LEAVES.lock();
+        (l.pools.clone(), l.of.clone())
+    };
+    let read = |buf: hal::Buffer, at: u64, bytes: u64| -> Result<Vec<u64>, String> {
+        let (hb, hm, hp) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_DST)?;
+        let r = super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[hal::BufferCopy { src_offset: at, dst_offset: 0, size: bytes }]));
+        // SAFETY: `bytes` of host-visible memory, whose copy has ended.
+        let v = r.map(|_| unsafe { std::slice::from_raw_parts(hp as *const u64, (bytes / 8) as usize).to_vec() });
+        // SAFETY: nothing uses the buffer any more.
+        unsafe { hal::free_buffer(hb, hm) };
+        v.map_err(|e| format!("readback: {e}"))
+    };
+    let mut got = Vec::new();
+    for p in &pools {
+        match read(p.0, 0, POOL_LEAVES * LEAF * 8) {
+            Ok(v) => got.push(v),
+            Err(e) => return e,
+        }
+    }
+    let dir = match read(t.buf, PT_DIR, (PT_SPACE >> PT_DIR_SHIFT) * 8) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let (mut right, mut windows, mut missing, mut other, mut left, mut lost) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut first: Vec<String> = Vec::new();
+    let mut blocks: Vec<(u64, u64)> = of.into_iter().collect();
+    blocks.sort_unstable();
+    for &(block, leaf) in &blocks {
+        let (pool, k) = ((leaf / POOL_LEAVES) as usize, leaf % POOL_LEAVES);
+        if dir[block as usize] != pools[pool].1 + k * LEAF * 8 {
+            lost += 1;
+        }
+        let at = block << PT_DIR_SHIFT;
+        let want = super::dmempool::entries(at, 1 << PT_DIR_SHIFT);
+        for (i, &e) in got[pool][(k * LEAF) as usize..][..LEAF as usize].iter().enumerate() {
+            let w = want[i];
+            let kind = match (w, e) {
+                (0, 0) => continue,
+                _ if w == e => {
+                    right += 1;
+                    continue;
+                }
+                // (Through an import window of its own: other memory, or a page reached both ways.)
+                (_, 1..) if super::exec::window_of(at + i as u64 * PAGE).is_some_and(|(a, _, va)| va + (at + i as u64 * PAGE - a) == e) => {
+                    windows += 1;
+                    continue;
+                }
+                (_, 0) => {
+                    missing += 1;
+                    "missing"
+                }
+                (0, _) => {
+                    left += 1;
+                    "left over"
+                }
+                _ => {
+                    other += 1;
+                    "elsewhere"
+                }
+            };
+            if first.len() < 12 {
+                first.push(format!("{:#x} {kind} ({e:#x} for {w:#x})", at + i as u64 * PAGE));
+            }
+        }
+    }
+    let none = super::dmempool::outside_blocks().into_iter().filter(|b| blocks.binary_search_by_key(b, |x| x.0).is_err()).count();
+    format!("outside the span {} leaves: {right} entries right, {windows} through an import window, {missing} missing, {other} elsewhere, {left} left over; {lost} leaves the directory does not name, {none} blocks with direct memory without a leaf; first: {}", blocks.len(), first.join(", "))
+}
+
 /// Status line ("" before the table is made).
 pub fn status() -> String {
     if !made() {
@@ -779,11 +993,12 @@ pub fn status() -> String {
         String::new()
     };
     format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}); programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}); programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),
         STATS[3].load(Ordering::Relaxed) >> 10,
+        STAGING_MADE.load(Ordering::Relaxed),
         super::exec::REIMPORTS.load(Ordering::Relaxed),
         super::exec::REIMPORT_NS.load(Ordering::Relaxed) / 1_000_000,
         super::exec::REIMPORTS_SKIPPED.load(Ordering::Relaxed),

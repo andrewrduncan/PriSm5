@@ -1,5 +1,4 @@
 From 34909c03e9a686779a611b4324190fa8bfc2ad8d Mon Sep 17 00:00:00 2001
-From: Andrew Duncan <andrew.duncan@coyote77.com>
 Date: Fri, 18 Dec 2026 13:41:41 +0000
 Subject: [PATCH] radv,spirv: add experimental
  VK_MESAX_shader_bvh_intersect_ray

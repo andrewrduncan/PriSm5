@@ -1055,7 +1055,7 @@ pub fn mapped_span(a: u64) -> Option<(u64, u64)> {
     st.find(a).filter(|v| v.kind != VmaKind::Reserved && v.prot != 0).map(|v| (v.start, v.end()))
 }
 
-pub static MEM: Mutex<MemState> = Mutex::new(MemState {
+pub static MEM: crate::memlock::Lock<MemState> = crate::memlock::Lock::new(MemState {
     vmas: BTreeMap::new(),
     dmem: BTreeMap::new(),
     flexible_used: 0,
@@ -1075,6 +1075,21 @@ pub fn align_up(v: u64, a: u64) -> u64 {
 }
 pub fn align_down(v: u64, a: u64) -> u64 {
     if a <= 1 { v } else { v & !(a - 1) }
+}
+
+/// Whether a protection change gives direct memory mapped without access its first: from then on
+/// the GPU's table has to lead to it, as `map` sees to for memory mapped with access.
+fn opens_direct(kind: VmaKind, old: u32, new: u32) -> bool {
+    kind == VmaKind::Direct && old == 0 && new != 0
+}
+
+#[cfg(test)]
+#[test]
+fn direct_memory_opened_later_is_pointed_at() {
+    assert!(opens_direct(VmaKind::Direct, 0, PROT_GPU_READ));
+    assert!(!opens_direct(VmaKind::Direct, PROT_CPU_READ, PROT_GPU_READ));
+    assert!(!opens_direct(VmaKind::Direct, 0, 0));
+    assert!(!opens_direct(VmaKind::Flexible, 0, PROT_CPU_READ));
 }
 
 pub fn win_prot(prot: u32) -> u32 {
@@ -3408,9 +3423,12 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
     // returns its slot. (Under the guard its mmap held every reader of the range 3-12 ms
     // more, waiting for the kernel's mm lock.)
     let t = std::time::Instant::now();
+    let mut step = crate::memlock::begin();
     let alias = sec::map_alias(addr, size, which, off);
     let alias_us = t.elapsed().as_micros();
+    crate::memlock::step(&mut step, "commit: alias");
     let _arm = crate::gpu::resident::remap_guard_for(addr, size);
+    crate::memlock::step(&mut step, "commit: arming guard");
     let t0 = std::time::Instant::now();
     let z0 = sec::zeroed_bytes();
     if let Err(e) = sec::map_new_view(addr, size, which, off, win_prot(prot)) {
@@ -3424,6 +3442,7 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
         return Err(MemError::HostFailure(0));
     }
     let t1 = std::time::Instant::now();
+    crate::memlock::step(&mut step, "commit: view");
     let [iso, map, zero, protect] = sec::VIEW_PHASES.with(|p| p.get());
     let slots = match alias {
         Ok(s) => 1u8 << s,
@@ -3433,6 +3452,7 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
         }
     };
     crate::gpu::resident::settled(addr, size);
+    crate::memlock::step(&mut step, "commit: settled");
     let total = t0.elapsed();
     if total.as_micros() >= 5_000 && COMMIT_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
         crate::info!("section commit {addr:#x}+{size:#x}: {} us under the mapping guard (view {} us: isolate {iso}, map {map}, zero {zero} for {} bytes, protect {protect}; settling {} us; the alias before it {alias_us} us)", total.as_micros(), (t1 - t0).as_micros(), sec::zeroed_bytes() - z0, t1.elapsed().as_micros());
@@ -3445,19 +3465,25 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
 fn section_release(v: &Vma) {
     crate::gpu::track::remapped(v.start, v.size, crate::gpu::track::REMAP_DECOMMIT);
     repaged(v.start, v.size);
+    let mut t = crate::memlock::begin();
     {
         let _readers_out = GUEST_READERS.write();
+        crate::memlock::step(&mut t, "release: readers out");
         let _arm = crate::gpu::resident::remap_guard_for(v.start, v.size);
+        crate::memlock::step(&mut t, "release: arming guard");
         if let Err(e) = crate::sections::unmap_view(v.start) {
             crate::warn!("mem: {e}");
         }
+        crate::memlock::step(&mut t, "release: view");
         crate::gpu::resident::settled(v.start, v.size);
+        crate::memlock::step(&mut t, "release: settled");
     }
     for slot in 0..crate::sections::ALIAS_SLOTS as u8 {
         if v.slots & (1 << slot) != 0 {
             crate::sections::alias_unref(v.start, v.size, slot, crate::gpu::imports_may_cover);
         }
     }
+    crate::memlock::step(&mut t, "release: alias");
     if v.kind != VmaKind::Direct {
         crate::sections::anon_free(v.off, v.size);
     }
@@ -3920,8 +3946,13 @@ impl MemState {
             if v.kind == VmaKind::Reserved {
                 continue;
             }
+            let opened = opens_direct(v.kind, v.prot, prot).then_some((v.start, v.size, v.phys));
             v.prot = prot;
             host_protect(v.start, v.size, prot)?;
+            // (Mapped without access, it has no entries in the guest page table yet.)
+            if let Some((a, n, phys)) = opened {
+                crate::gpu::dmempool::mapped(a, n, phys);
+            }
         }
         self.rg_update(start, end);
         bump_gen(start, end);
@@ -3979,6 +4010,9 @@ impl MemState {
         }
         if phys_carry() {
             drop_parked(start, end);
+        }
+        if crate::sections::on() || (mixed() && crate::sections::ready()) {
+            crate::sections::dmem_released(start, len);
         }
     }
 

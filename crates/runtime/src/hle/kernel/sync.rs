@@ -49,13 +49,35 @@ unsafe fn deadline_abs(ts: *const i64) -> Option<Instant> {
 // ---------------------------------------------------------------------------
 // Mutex
 
+/// Bytes 0x08-0x40 of the objects behind the title's lock handles, left to the title: its libc
+/// reaches into the console's own structures through them. Demon's Souls' does
+/// `or dword ptr [mutex + 0x20], 0x100` after `scePthreadMutexInit` of its heaps' locks; with the
+/// fields in the compiler's order that hit padding until 2026-12-19, then the magic, and every
+/// lock failed (MB-21). Nothing here reads them.
+#[derive(Default)]
+struct TitleWords {
+    _words: [std::sync::atomic::AtomicU32; 14],
+}
+
+#[repr(C)]
 pub struct GMutex {
     magic: u64,
-    kind: i32,
-    name: String,
+    title: TitleWords,
+    /// (Atomic and locked: a destroyed mutex is handed out again, `retire_mutex`, and a stale
+    /// handle of the title's may still read these.)
+    kind: std::sync::atomic::AtomicI32,
+    name: Mutex<String>,
     state: Mutex<(u64, u32)>, // (owner thread id, recursion count)
     cv: Condvar,
+    /// Destroyed by the title and not handed out again yet.
+    retired: std::sync::atomic::AtomicBool,
 }
+
+const _: () = {
+    assert!(std::mem::offset_of!(GMutex, title) == 8 && std::mem::offset_of!(GMutex, kind) == 0x40);
+    assert!(std::mem::offset_of!(GCond, title) == 8 && std::mem::offset_of!(GCond, seq) == 0x40);
+    assert!(std::mem::offset_of!(GRwLock, title) == 8 && std::mem::offset_of!(GRwLock, state) == 0x40);
+};
 
 #[repr(C)]
 struct MutexAttr {
@@ -66,14 +88,40 @@ struct MutexAttr {
 
 impl GMutex {
     fn new(kind: i32, name: &str) -> &'static GMutex {
-        Box::leak(Box::new(GMutex { magic: MUTEX_MAGIC, kind, name: name.to_string(), state: Mutex::new((0, 0)), cv: Condvar::new() }))
+        // (One the title destroyed `RETIRED_AGE` ago or more, if no thread holds it.)
+        let old = {
+            let mut r = RETIRED.lock();
+            match r.front() {
+                Some(&(t, p)) if t.elapsed() >= RETIRED_AGE => {
+                    r.pop_front();
+                    Some(p)
+                }
+                _ => None,
+            }
+        };
+        if let Some(p) = old {
+            let m: &'static GMutex = unsafe { &*(p as *const GMutex) };
+            let idle = m.state.try_lock().is_some_and(|s| s.0 == 0);
+            // (One still held stays out of use for good, as every destroyed one did before.)
+            if idle {
+                m.kind.store(kind, Ordering::Relaxed);
+                let mut n = m.name.lock();
+                n.clear();
+                n.push_str(name);
+                drop(n);
+                m.retired.store(false, Ordering::Release);
+                MUTEXES_REUSED.fetch_add(1, Ordering::Relaxed);
+                return m;
+            }
+        }
+        Box::leak(Box::new(GMutex { magic: MUTEX_MAGIC, title: TitleWords::default(), kind: std::sync::atomic::AtomicI32::new(kind), name: Mutex::new(name.to_string()), state: Mutex::new((0, 0)), cv: Condvar::new(), retired: std::sync::atomic::AtomicBool::new(false) }))
     }
 
     pub fn lock(&self, deadline: Option<Instant>, try_only: bool) -> i32 {
         let me = tid();
         let mut s = self.state.lock();
         if s.0 == me {
-            return match self.kind {
+            return match self.kind.load(Ordering::Relaxed) {
                 MUTEX_RECURSIVE => {
                     s.1 += 1;
                     0
@@ -86,7 +134,7 @@ impl GMutex {
                     if try_only {
                         EBUSY
                     } else {
-                        crate::error!("self-deadlock on non-recursive mutex '{}' {:#x} (type {}, thread {})", self.name, self as *const _ as u64, self.kind, crate::thread::current().map(|t| t.name()).unwrap_or_default());
+                        crate::error!("self-deadlock on non-recursive mutex '{}' {:#x} (type {}, thread {})", self.name.lock(), self as *const _ as u64, self.kind.load(Ordering::Relaxed), crate::thread::current().map(|t| t.name()).unwrap_or_default());
                         EDEADLK
                     }
                 }
@@ -103,7 +151,7 @@ impl GMutex {
             match deadline {
                 Some(d) => {
                     if crate::hle::kernel::guest_exception::wait_until(&self.cv, &mut s, Some(d)) && s.0 != 0 {
-                        super::note_timeout("mutex", self as *const _ as u64, &self.name, 0);
+                        super::note_timeout("mutex", self as *const _ as u64, &self.name.lock().clone(), 0);
                         return ETIMEDOUT;
                     }
                 }
@@ -156,10 +204,30 @@ impl GMutex {
 
 fn mutex_detail(p: u64) -> String {
     let m = unsafe { &*(p as *const GMutex) };
+    let name = m.name.try_lock().map_or("?".to_string(), |n| n.clone());
     match m.state.try_lock() {
-        Some(s) if s.0 != 0 => format!("'{}' owned by thread {} (depth {})", m.name, crate::thread::name_of(s.0), s.1),
-        Some(_) => format!("'{}' (free)", m.name),
-        None => format!("'{}'", m.name),
+        Some(s) if s.0 != 0 => format!("'{name}' owned by thread {} (depth {})", crate::thread::name_of(s.0), s.1),
+        Some(_) => format!("'{name}' (free)"),
+        None => format!("'{name}'"),
+    }
+}
+
+/// Mutexes the title destroyed, with when: handed out again by `GMutex::new` after `RETIRED_AGE`
+/// if no thread holds them then. Demon's Souls makes and destroys ~230 a second and none was
+/// ever let go (leak1 2026-12-19). Never freed (MB-18): a stale copy of the title's handle then
+/// names a valid mutex, as it always did, not freed memory; the live objects are bounded by the
+/// most the title had at once plus `RETIRED_AGE` of destroys.
+static RETIRED: Mutex<std::collections::VecDeque<(Instant, u64)>> = Mutex::new(std::collections::VecDeque::new());
+const RETIRED_AGE: Duration = Duration::from_secs(60);
+/// Destroyed mutexes handed out again.
+pub static MUTEXES_REUSED: AtomicU64 = AtomicU64::new(0);
+
+/// The title destroyed the mutex at `v` (a second destroy through a copy of the handle finds it
+/// retired and does nothing).
+fn retire_mutex(v: u64) {
+    let m = unsafe { &*(v as *const GMutex) };
+    if !m.retired.swap(true, Ordering::AcqRel) {
+        RETIRED.lock().push_back((Instant::now(), v));
     }
 }
 
@@ -229,8 +297,10 @@ unsafe fn mattr_ref<'a>(slot: *mut u64) -> Option<&'a mut MutexAttr> {
 // ---------------------------------------------------------------------------
 // Condition variable
 
+#[repr(C)]
 pub struct GCond {
     magic: u64,
+    title: TitleWords,
     seq: Mutex<u64>,
     cv: Condvar,
     /// Diagnostics (freeze reports, `cond_detail`): the guest's pthread_cond_t, the mutex of the
@@ -284,6 +354,7 @@ unsafe fn cond_from(slot: *mut u64) -> Result<&'static GCond, i32> {
     }
     let c: &'static GCond = Box::leak(Box::new(GCond {
         magic: COND_MAGIC,
+        title: TitleWords::default(),
         seq: Mutex::new(0),
         cv: Condvar::new(),
         slot: slot as u64,
@@ -358,8 +429,10 @@ impl GCond {
 // ---------------------------------------------------------------------------
 // Read/write lock
 
+#[repr(C)]
 pub struct GRwLock {
     magic: u64,
+    title: TitleWords,
     state: Mutex<(u32, u64)>, // (readers, writer tid)
     cv: Condvar,
 }
@@ -388,7 +461,7 @@ unsafe fn rw_from(slot: *mut u64) -> Result<&'static GRwLock, i32> {
     if v > 0x10 {
         return Ok(unsafe { &*(v as *const GRwLock) });
     }
-    let c: &'static GRwLock = Box::leak(Box::new(GRwLock { magic: RW_MAGIC, state: Mutex::new((0, 0)), cv: Condvar::new() }));
+    let c: &'static GRwLock = Box::leak(Box::new(GRwLock { magic: RW_MAGIC, title: TitleWords::default(), state: Mutex::new((0, 0)), cv: Condvar::new() }));
     a.store(c as *const _ as u64, Ordering::Release);
     Ok(c)
 }
@@ -607,7 +680,10 @@ sysv! {
     }
     fn scePthreadMutexDestroy(m: *mut u64) -> i32 {
         if m.is_null() { return sce(EINVAL); }
-        *m = 0;
+        let v = std::mem::replace(&mut *m, 0);
+        if v > 0x10 && (*(v as *const GMutex)).magic == MUTEX_MAGIC {
+            retire_mutex(v);
+        }
         0
     }
     fn scePthreadMutexLock(m: *mut u64) -> i32 {
@@ -1054,5 +1130,23 @@ pub fn cond_broadcast(c: *mut u64) -> i32 {
             0
         }
         Err(e) => sce(e),
+    }
+}
+
+#[cfg(test)]
+mod title_words_tests {
+    use super::*;
+
+    /// The title's libc sets a flag in what it takes for the console's mutex (`TitleWords`).
+    #[test]
+    fn a_title_may_write_behind_its_mutex_handle() {
+        let mut slot = 0u64;
+        unsafe {
+            assert_eq!(mutex_init(&mut slot, std::ptr::null_mut(), "heap"), 0);
+            *((slot + 0x20) as *mut u32) |= 0x100;
+            let m = mutex_from(&mut slot).expect("still a mutex");
+            assert_eq!(m.lock(None, false), 0);
+            assert_eq!(m.unlock(), 0);
+        }
     }
 }
