@@ -810,7 +810,14 @@ sysv! {
     }
     fn sceVideoOutSubmitFlip(h: i32, index: i32, mode: u32, arg: i64) -> i32 {
         crate::gpu::pace::boundary(crate::gpu::pace::Boundary::Flip);
-        submit_flip(h, index, arg)
+        let r = submit_flip(h, index, arg);
+        // A title that flips from the CPU (GT7) gives the frame capture no flip packet: its
+        // frame boundaries are these calls (the GPU work submitted before each one).
+        if r == 0 {
+            let n = (crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) + 1).max(crate::gpu::capture::flips() + 1);
+            crate::gpu::capture::on_flip(n);
+        }
+        r
     }
     fn sceVideoOutIsFlipPending(h: i32) -> i32 {
         let _c = crate::hle::waitcensus::scope(|| "flip pending poll".into(), 0);
