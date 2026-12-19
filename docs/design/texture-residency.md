@@ -196,6 +196,15 @@ Measured (2026-12-19, evo, simulated cards, DeS 300 s and Galactic Racer 240 s; 
   for copy-out (3.5) or a smaller mirror on small cards (3.7). Measured by the mirror's own stamps,
   the mirror is hot: of its 3.1 GB, 0.12 GB unused 5 s (median; p90 0.6). Copy-out is the lever,
   0.8 GB typical, and may still fall short of what the 4K targets need.
+- Galactic Racer at 8 GB with the 8 GB c8 cap on system memory for the GPU, the simpler copy-out
+  (`DS_GPU_IMAGE_DEMOTE=1`: idle GPU-written images made again in system memory by an image copy,
+  still the cache's) moved 415 MiB and did not help: both pools were full. Video memory: image
+  slabs 3.2 GB, the mirror 2.9 GB, the rest small; system memory for the GPU: guest memory
+  imports 4.4 GB, system memory for want of video memory 0.4 GB. The title needs more than the
+  two together hold, so moving between them trades one refusal for another, and about 256 MiB of
+  what moved was drawn again within 2 flips. Residency cannot make this case whole; what could is
+  less held in all (the mirror's copy of guest memory, which the imports also map) — a matter of
+  duplication, not of residency. The switch stays, off, for a card whose system side has room.
 - **Lessons for the rules:** (1) a rule that drops textures must stop when what is short is not
   textures, or when what goes comes back; (2) a churn signal must compare a drop with its own
   return, never with another window's; (3) the verdict's 'cheap' (under 10 % back) is not reachable
