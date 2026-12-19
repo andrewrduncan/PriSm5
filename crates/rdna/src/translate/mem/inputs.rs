@@ -213,11 +213,12 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
 }
 
 /// `Spec::ngg_mesh`: the registers the console's NGG subgroup starts with, from the inputs the
-/// mesh stage fills (`mesh::ngg_to_mesh`). Thread t of a subgroup of n input points (each its own
-/// primitive and vertex): s2 = GS_TG_INFO (n vertices in [20:12], n primitives in [30:22]), s3 =
-/// merged wave info (this wave's ES and GS threads in [7:0] and [15:8], the wave in [27:24], the
-/// subgroup's waves in [31:28]), v0 = the primitive's vertex (thread t's own: t), v2 = primitive
-/// id, v5 = vertex index, v8 = instance.
+/// mesh stage fills (`mesh::ngg_to_mesh`). Thread t of a subgroup of n input primitives of k
+/// vertices each (points 1, lines 2; vertex j of primitive i is vertex k * i + j of the
+/// subgroup): s2 = GS_TG_INFO (k * n vertices in [20:12], n primitives in [30:22]), s3 = merged
+/// wave info (this wave's ES and GS threads in [7:0] and [15:8], the wave in [27:24], the
+/// subgroup's waves in [31:28]), v0 = primitive t's first two vertices (16 bits each), v1 its
+/// third, v2 = primitive id, v5 = vertex index (vertex t's), v8 = instance.
 pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     let u = tr.t.u32;
     let n_in = tr.u(crate::translate::mesh::NGG_IN);
@@ -240,20 +241,27 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     let first = word(tr, 0)?;
     let n = word(tr, 1)?;
     let inst = word(tr, 2)?;
+    let vpp = word(tr, 3)?;
+    // (The subgroup's vertices: `vpp` per primitive, numbered in order.)
+    let nverts = e(tr.b.i_mul(u, None, n, vpp))?;
     let w = if tr.spec.wave64 { 64 } else { 32 };
     let waves = crate::translate::mesh::NGG_THREADS / w;
     let kw_shift = tr.u(w.trailing_zeros());
     let wave = e(tr.b.shift_right_logical(u, None, idx, kw_shift))?;
     let kw = tr.u(w);
     let wave_base = e(tr.b.i_mul(u, None, wave, kw))?;
-    // This wave's threads with a point: clamp(n - wave * w, 0, w).
-    let left = e(tr.b.i_sub(u, None, n, wave_base))?;
-    let past = e(tr.b.u_greater_than_equal(tr.t.bool_, None, wave_base, n))?;
-    let left = e(tr.b.ext_inst(u, None, tr.glsl, rspirv::spirv::GlslStd450Op::UMin as u32, [Operand::IdRef(left), Operand::IdRef(kw)]))?;
     let z = tr.u(0);
-    let es = e(tr.b.select(u, None, past, z, left))?;
+    // This wave's threads with a vertex (ES) or a primitive (GS): clamp(count - wave * w, 0, w).
+    let in_wave = |tr: &mut T, count: Word| -> R<Word> {
+        let left = e(tr.b.i_sub(u, None, count, wave_base))?;
+        let past = e(tr.b.u_greater_than_equal(tr.t.bool_, None, wave_base, count))?;
+        let left = e(tr.b.ext_inst(u, None, tr.glsl, rspirv::spirv::GlslStd450Op::UMin as u32, [Operand::IdRef(left), Operand::IdRef(kw)]))?;
+        e(tr.b.select(u, None, past, z, left))
+    };
+    let es = in_wave(tr, nverts)?;
+    let gs = in_wave(tr, n)?;
     let k8 = tr.u(8);
-    let gs = e(tr.b.shift_left_logical(u, None, es, k8))?;
+    let gs = e(tr.b.shift_left_logical(u, None, gs, k8))?;
     let k24 = tr.u(24);
     let wv = e(tr.b.shift_left_logical(u, None, wave, k24))?;
     let s3 = e(tr.b.bitwise_or(u, None, es, gs))?;
@@ -263,12 +271,27 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     tr.set_sreg(3, s3)?;
     let k12 = tr.u(12);
     let k22 = tr.u(22);
-    let nv = e(tr.b.shift_left_logical(u, None, n, k12))?;
+    let nv = e(tr.b.shift_left_logical(u, None, nverts, k12))?;
     let np = e(tr.b.shift_left_logical(u, None, n, k22))?;
     let s2 = e(tr.b.bitwise_or(u, None, nv, np))?;
     tr.set_sreg(2, s2)?;
-    tr.set_vreg_raw(0, idx)?;
-    for k in [1, 3, 4, 6, 7] {
+    // The primitive's vertices (16 bits each: v0 the first two, v1 the third): thread t's
+    // primitive has vertices vpp * t + k, k < vpp (a point: v0 = t).
+    let o0 = e(tr.b.i_mul(u, None, idx, vpp))?;
+    let k1 = tr.u(1);
+    let k2 = tr.u(2);
+    let k16 = tr.u(16);
+    let o1 = e(tr.b.i_add(u, None, o0, k1))?;
+    let has1 = e(tr.b.u_greater_than(tr.t.bool_, None, vpp, k1))?;
+    let o1 = e(tr.b.select(u, None, has1, o1, z))?;
+    let o1 = e(tr.b.shift_left_logical(u, None, o1, k16))?;
+    let v0 = e(tr.b.bitwise_or(u, None, o0, o1))?;
+    let o2 = e(tr.b.i_add(u, None, o0, k2))?;
+    let has2 = e(tr.b.u_greater_than(tr.t.bool_, None, vpp, k2))?;
+    let v1 = e(tr.b.select(u, None, has2, o2, z))?;
+    tr.set_vreg_raw(0, v0)?;
+    tr.set_vreg_raw(1, v1)?;
+    for k in [3, 4, 6, 7] {
         tr.set_vreg_raw(k, z)?;
     }
     tr.set_vreg_raw(2, idx)?;

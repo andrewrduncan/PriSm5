@@ -162,13 +162,21 @@ fn inline_int(op: u16) -> Option<u32> {
 /// bytes from the program's start (wrapping below it), the list kept in pc order (code below the
 /// program, at wrapped pcs, comes last). A callee inside code already listed adds nothing.
 pub fn link(main: &[Inst], parts: &[(i64, &[u32])]) -> Result<Vec<Inst>, DecodeError> {
+    let decoded = parts.iter().map(|&(o, w)| Ok((o, decode_program(w)?))).collect::<Result<Vec<_>, DecodeError>>()?;
+    let refs: Vec<(i64, &[Inst])> = decoded.iter().map(|(o, p)| (*o, &p[..])).collect();
+    link_decoded(main, &refs)
+}
+
+/// [`link`] with the parts already decoded (pcs from 0): a fused pair's back half, decoded as a
+/// program of its own, linked after the front half at its offset.
+pub fn link_decoded(main: &[Inst], parts: &[(i64, &[Inst])]) -> Result<Vec<Inst>, DecodeError> {
     let mut out: Vec<Inst> = main.to_vec();
-    for &(offset, words) in parts {
+    for &(offset, decoded) in parts {
         let at = offset as i32 as u32;
         if out.iter().any(|i| i.pc == at) {
             continue;
         }
-        let mut part = decode_program(words)?;
+        let mut part = decoded.to_vec();
         for i in &mut part {
             i.pc = i.pc.wrapping_add(at);
         }

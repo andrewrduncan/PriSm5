@@ -1962,9 +1962,9 @@ impl GfxRegs {
         self.base_inst
     }
 
-    /// A point list: the draws a mesh stage takes (`Spec::ngg_mesh`).
+    /// A point or line list: the draws a mesh stage takes (`Spec::ngg_mesh`, `mesh_vpp`).
     pub(crate) fn points(&self) -> bool {
-        self.prim & 0x3F == 1
+        mesh_vpp(self.prim).is_some()
     }
 
     pub(crate) fn hash64(&self) -> u64 {
@@ -2709,6 +2709,17 @@ fn stages_share_no_binding() {
     let pair = |base| stage(0, 36, hal::ShaderStages::VERTEX).chain(stage(base, 8, hal::ShaderStages::FRAGMENT)).collect::<Vec<_>>();
     assert_eq!(shared_binding(&pair(32)), Some(32));
     assert_eq!(shared_binding(&pair(super::super::shaders::PS_BINDING_BASE)), None);
+}
+
+/// The vertices per primitive of the topologies a mesh stage (`Spec::ngg_mesh`) draws without
+/// indices: point lists (Nanite's raster) and line lists (Gran Turismo 7's text, a fused
+/// geometry stage making a quad of each line); VGT_PRIMITIVE_TYPE in the low 6 bits.
+pub(crate) fn mesh_vpp(prim: u32) -> Option<u32> {
+    match prim & 0x3F {
+        1 => Some(1),
+        2 => Some(2),
+        _ => None,
+    }
 }
 
 fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool) -> Result<Pipe, String> {
@@ -3658,10 +3669,11 @@ impl Exec {
         let mut batched_guard = shaders::batched_draw(batched);
         let gpu_masks = gpu_pair.as_ref().filter(|_| batched).map(|d| [(d.stages[0].gpu_loads, d.stages[0].gpu_res), (d.stages[1].gpu_loads, d.stages[1].gpu_res)]);
         let masks_guard = shaders::gpu_draw_masks(gpu_masks);
-        // A mesh stage (`Spec::ngg_mesh`) takes point lists drawn without indices; other draws of
-        // the program prepare it as a vertex stage, every time it is prepared for this draw
-        // (prepared again as a mesh stage below, indexed triangles ran as points and hung the GPU).
-        let mesh_draw = prim == 1 && a.index.is_none();
+        // A mesh stage (`Spec::ngg_mesh`) takes point and line lists drawn without indices
+        // (`mesh_vpp`); other draws of the program prepare it as a vertex stage, every time it is
+        // prepared for this draw (prepared again as a mesh stage below, indexed triangles ran as
+        // points and hung the GPU).
+        let mesh_draw = mesh_vpp(prim).is_some() && a.index.is_none();
         let prep_vs = |cp: &Cp| {
             let prep = || match base_slot {
                 Some(s) => shaders::with_base_instance(s, || shaders::prepare_ngg(cp)),
@@ -5098,12 +5110,13 @@ impl Exec {
                     crate::warn!("gpu[{}]: mesh stage vs {:#x} drawn with pipeline {:#x}, not one made with its mesh stage (draw skipped)", self.name, vs.addr, hal::AsRaw::as_raw(pipeline));
                 }
             } else if vs.tr.spec.ngg_mesh && !mesh_draw {
-                return Err(format!("mesh stage vs {:#x} for a draw that is not a point list without indices (draw skipped)", vs.addr));
+                return Err(format!("mesh stage vs {:#x} for a draw that is not a point or line list without indices (draw skipped)", vs.addr));
             } else if vs.tr.spec.ngg_mesh {
                 static NOTED: AtomicU64 = AtomicU64::new(0);
                 if NOTED.fetch_add(1, Ordering::Relaxed) < 6 {
-                    crate::info!("gpu[{}]: mesh draw vs {:#x}: {} points x{} in groups of {}", self.name, vs.addr, a.count, a.instances, cp.reg(Space::Uc, 0x25B) & 0x1FF);
+                    crate::info!("gpu[{}]: mesh draw vs {:#x}: {} vertices (prim {prim}) x{} in groups of {}", self.name, vs.addr, a.count, a.instances, cp.reg(Space::Uc, 0x25B) & 0x1FF);
                 }
+                let vpp = mesh_vpp(prim).unwrap_or(1);
                 // The console's subgroups of GE_CNTL.PRIM_GRP_SIZE points (`mesh::ngg_to_mesh`).
                 let group = mesh_group;
                 // DS_MESH_MODE (diagnosis): 1 leaves the program out, 2 its outputs, 3 culls its primitives, 4 shrinks
@@ -5119,15 +5132,15 @@ impl Exec {
                 let words = match gpu_args {
                     Some((_, _, va)) => {
                         let at = va + 4 * rdna::kernels::ARGS_MESH_AT as u64;
-                        [at as u32, (at >> 32) as u32, 0, group | mode | rdna::translate::mesh::NGG_WORDS_AT]
+                        [at as u32, (at >> 32) as u32, 0, group | mode | rdna::translate::mesh::NGG_WORDS_AT | (vpp - 1) << rdna::translate::mesh::NGG_VPP_SHIFT]
                     }
-                    None => [base_vertex as u32, a.count, a.first_instance, group | mode],
+                    None => [base_vertex as u32, a.count, a.first_instance, group | mode | (vpp - 1) << rdna::translate::mesh::NGG_VPP_SHIFT],
                 };
                 let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                 hal::Cmd::raw(cmd).push_constants(layout, hal::ShaderStages::MESH, rdna::translate::mesh::NGG_PUSH_OFFSET, &bytes);
                 match gpu_args {
                     Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_mesh_tasks_indirect(buf, at, 1, 4 * rdna::kernels::ARGS_RECORD),
-                    None => hal::Cmd::raw(cmd).draw_mesh_tasks(a.count.div_ceil(group), a.instances.max(1), 1),
+                    None => hal::Cmd::raw(cmd).draw_mesh_tasks((a.count / vpp).div_ceil(group), a.instances.max(1), 1),
                 }
                 if super::super::shaders::mesh_dump().is_some() {
                     mesh_dump_report(vs.addr);

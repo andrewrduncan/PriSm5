@@ -536,9 +536,9 @@ fn copy_distances(b: &mut Builder, src: u32, sc: StorageClass, ty: u32, mesh_ver
 /// Threads of an NGG subgroup run as a mesh workgroup (`Spec::ngg_mesh`): the console's largest
 /// subgroup, and as many vertices and primitives as a subgroup can export.
 pub const NGG_THREADS: u32 = 256;
-/// Words of the private inputs (`ngg_in`): the subgroup's first vertex index, its input points,
-/// the instance.
-pub const NGG_IN: u32 = 3;
+/// Words of the private inputs (`ngg_in`): the subgroup's first vertex index, its input
+/// primitives, the instance, the vertices per input primitive.
+pub const NGG_IN: u32 = 4;
 pub const NGG_IN_NAME: &str = "ngg_in";
 pub const NGG_PRIM_NAME: &str = "ngg_prim";
 pub const NGG_ALLOC_NAME: &str = "ngg_alloc";
@@ -553,6 +553,10 @@ pub const NGG_SHRINK: u32 = 1 << 28;
 /// Fourth push word: the first two are the device address (low, high) of the draw's [input points,
 /// first vertex, first instance], which the GPU wrote (`kernels::draw_args`).
 pub const NGG_WORDS_AT: u32 = 1 << 27;
+/// Fourth push word, bits [17:16]: the vertices per input primitive less one (0 point lists, 1
+/// line lists, as GT7's text: a fused geometry stage making a quad of each line). The count the
+/// draw gives is of vertices; the subgroups are of GE_CNTL.PRIM_GRP_SIZE primitives.
+pub const NGG_VPP_SHIFT: u32 = 16;
 pub const NGG_PUSH_BYTES: u32 = 16;
 
 /// Whether an NGG program makes its own primitives: it asks for its subgroup's output
@@ -830,15 +834,25 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
     for k in 0..3 {
         pcw[k] = b.load(u32t, None, draw_words[k], None, []).map_err(er)?;
     }
+    // (Vertices per input primitive: `NGG_VPP_SHIFT`.)
+    let kvs = c(&mut b, NGG_VPP_SHIFT);
+    let vpp = b.shift_right_logical(u32t, None, pcw[3], kvs).map_err(er)?;
+    let vpp = b.bitwise_and(u32t, None, vpp, k3).map_err(er)?;
+    let vpp = b.i_add(u32t, None, vpp, k1).map_err(er)?;
     let base = b.i_mul(u32t, None, gx, kg).map_err(er)?;
-    let first = b.i_add(u32t, None, pcw[0], base).map_err(er)?;
-    let left = b.i_sub(u32t, None, pcw[1], base).map_err(er)?;
+    let vbase = b.i_mul(u32t, None, base, vpp).map_err(er)?;
+    let first = b.i_add(u32t, None, pcw[0], vbase).map_err(er)?;
+    let prims = b.u_div(u32t, None, pcw[1], vpp).map_err(er)?;
+    let left = b.i_sub(u32t, None, prims, base).map_err(er)?;
     let glsl = b.ext_inst_import("GLSL.std.450");
     let umin = |b: &mut Builder, x: u32, y: u32| b.ext_inst(u32t, None, glsl, rspirv::spirv::GlslStd450Op::UMin as u32, [Operand::IdRef(x), Operand::IdRef(y)]).map_err(er);
     let points = umin(&mut b, left, kg)?;
+    // (None past the draw's primitives: GPU-written counts give workgroups for its vertices.)
+    let past = b.u_greater_than_equal(boolt, None, base, prims).map_err(er)?;
+    let points = b.select(u32t, None, past, k0, points).map_err(er)?;
     let inst = b.i_add(u32t, None, pcw[2], gy).map_err(er)?;
     let p_priv = b.type_pointer(None, StorageClass::Private, u32t);
-    for (k, val) in [first, points, inst].into_iter().enumerate() {
+    for (k, val) in [first, points, inst, vpp].into_iter().enumerate() {
         let kk = c(&mut b, k as u32);
         let p = b.access_chain(p_priv, None, ngg_in, [kk]).map_err(er)?;
         b.store(p, val, None, []).map_err(er)?;
