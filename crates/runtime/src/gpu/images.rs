@@ -2685,6 +2685,15 @@ mod meta_now_tests {
 
 #[cfg(test)]
 mod evict_age_tests {
+    /// Rounds that help no refused image come further and further apart (`make_room`).
+    #[test]
+    fn room_rounds_back_off() {
+        assert_eq!(super::room_wait(0, false, 1 << 40), 250, "the first");
+        assert_eq!([250, 500, 1000, 2000, 4000].map(|l| super::room_wait(l, false, l)), [500, 1000, 2000, 4000, 4000]);
+        assert_eq!(super::room_wait(4000, true, 4000), 250, "one was made since");
+        assert_eq!(super::room_wait(4000, false, 60_000), 250, "long ago");
+    }
+
     /// The eviction ages follow the flip rate below 30 a second, and are the constants above it.
     #[test]
     fn evict_age_follows_a_low_rate() {
@@ -3457,7 +3466,7 @@ pub fn pressure_line() -> String {
         return split + &top;
     }
     split + &top + &format!(
-        "    video memory under pressure {n} times (spells of 10 s or more: textures alone could not bring this process under its mark, or an allocation failed; the mirror's cold pages given back sooner); in all {} mirror placements without the mirror (then a fallback: {} bindings through the guest memory's import, {} read as zeros after every fallback), {} images not made; room made for such at once {} times, {} textures, {} MiB ({} times the cache was busy)\n",
+        "    video memory under pressure {n} times (spells of 10 s or more: textures alone could not bring this process under its mark, or an allocation failed; the mirror's cold pages given back sooner); in all {} mirror placements without the mirror (then a fallback: {} bindings through the guest memory's import, {} read as zeros after every fallback), {} images not made; room made for such at once {} times, {} textures, {} MiB ({} times the cache was busy), {} refused images made after all\n",
         ZERO_PLACEMENTS.load(std::sync::atomic::Ordering::Relaxed),
         BINDINGS_FALLBACK[0].load(std::sync::atomic::Ordering::Relaxed),
         BINDINGS_FALLBACK[1].load(std::sync::atomic::Ordering::Relaxed),
@@ -3465,7 +3474,8 @@ pub fn pressure_line() -> String {
         ROOM_STATS[0].load(std::sync::atomic::Ordering::Relaxed),
         ROOM_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
         ROOM_STATS[2].load(std::sync::atomic::Ordering::Relaxed) >> 20,
-        ROOM_STATS[3].load(std::sync::atomic::Ordering::Relaxed)
+        ROOM_STATS[3].load(std::sync::atomic::Ordering::Relaxed),
+        ROOM_STATS[4].load(std::sync::atomic::Ordering::Relaxed)
     )
 }
 
@@ -3545,43 +3555,140 @@ fn retire_age(held: u64) -> u64 {
     if held >= MOVED_FROM { MOVED_AGE } else { RETIRE_AGE }
 }
 
-/// The largest image not made since the last `make_room`, bytes (about; 0: none).
-static ROOM_WANTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// `make_room`: [rounds, textures dropped, their bytes, rounds the cache stayed busy].
-static ROOM_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-/// How often it runs (the memory is free once the batches naming the textures are done), the
-/// flips a texture must have gone unused, the least and most bytes a round, and how long it waits
-/// for the cache.
-const ROOM_EVERY_MS: u64 = 250;
+/// The largest image refused memory since the last `make_room`, bytes (about; 0: none): [one that
+/// fits in an image slab, one that needs memory of its own].
+static ROOM_WANTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Images refused and not made since (at most `REFUSED_MAX` kept), and how many those are.
+static REFUSED: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::new(None);
+static REFUSED_LEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const REFUSED_MAX: usize = 4096;
+/// `make_room`: [rounds, textures dropped, their bytes, rounds the cache stayed busy, refused
+/// images made after all].
+static ROOM_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// The time between its rounds (doubled up to the most while no refused image is made between
+/// two), the wait after a busy cache, the flips a texture must have gone unused, the least and
+/// most bytes a round, and how long it waits for the cache.
+const ROOM_EVERY_MS: (u64, u64) = (250, 4000);
+const ROOM_BUSY_MS: u64 = 30;
 const ROOM_AGE: u64 = 3;
 const ROOM_BYTES: (u64, u64) = (128 << 20, 512 << 20);
 const ROOM_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The largest image that goes into an image slab (None: each has memory of its own).
+fn slab_share() -> Option<u64> {
+    #[cfg(gpu_vulkan)]
+    return super::slab::largest();
+    #[cfg(not(gpu_vulkan))]
+    None
+}
+
+/// Whether an image's memory is a range of a slab.
+#[cfg(gpu_vulkan)]
+fn in_slab(m: &hal::ImageMemory) -> bool {
+    m.slab().is_some()
+}
+#[cfg(not(gpu_vulkan))]
+fn in_slab(_m: &hal::ImageMemory) -> bool {
+    false
+}
+
+/// `key`'s image was not made (`create_in`).
+fn note_refused(key: ImageKey) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let block = if is_compressed(key.format) { 16 } else { 1 };
+    let bytes = (key.width as u64 * key.height as u64 * key.layers.max(1) as u64 * texel_bytes(key.format) as u64 / block).max(1);
+    let own = slab_share().is_some_and(|n| bytes > n);
+    ROOM_WANTED[own as usize].fetch_max(bytes, Relaxed);
+    let mut g = REFUSED.lock();
+    let set = g.get_or_insert_with(Default::default);
+    if set.len() < REFUSED_MAX {
+        set.insert(key);
+    }
+    REFUSED_LEN.store(set.len() as u64, Relaxed);
+}
+
+fn note_made(key: &ImageKey) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if REFUSED_LEN.load(Relaxed) == 0 {
+        return;
+    }
+    if let Some(set) = REFUSED.lock().as_mut() {
+        if set.remove(key) {
+            ROOM_STATS[4].fetch_add(1, Relaxed);
+        }
+        REFUSED_LEN.store(set.len() as u64, Relaxed);
+    }
+}
+
+/// The time to the next round: from the start again once a refused image was made since the last
+/// one or that one was long ago, else twice as long.
+fn room_wait(last: u64, helped: bool, since: u64) -> u64 {
+    if last == 0 || helped || since > 2 * ROOM_EVERY_MS.1 { ROOM_EVERY_MS.0 } else { (2 * last).min(ROOM_EVERY_MS.1) }
+}
+
+struct Room {
+    /// The last round (ms), the time to the next from it, and the earliest try.
+    at: u64,
+    every: u64,
+    next: u64,
+    /// Refused images made by then (`ROOM_STATS`).
+    made: u64,
+    /// Its textures' memory not free yet.
+    going: Option<super::exec::QuietTicket>,
+}
 
 /// An image was refused memory, its draws are left out: the longest unused textures go now,
 /// whatever their age, so that a later try finds room (`DS_EVICT_ON_REFUSAL=0`: not). The checks
 /// below come every `EVICT_CHECK_MS`, are lost when the cache is busy, as it is in play, and spare
 /// what was used within `EVICT_AGE`: GTA VI's world turned black on a 16 GB card after 47 minutes
-/// and came back when the game was paused (2026-12-19).
+/// and came back when the game was paused (2026-12-19). A round begins only on a refusal after the
+/// last one's memory came free. For an image too large for a slab only textures with memory of
+/// their own go: a slab goes back to the driver only once empty, which in GTA VI none ever was.
 fn make_room(frame: u64, ms: u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if ROOM_WANTED.load(Relaxed) == 0 || ms < LAST.load(Relaxed) + ROOM_EVERY_MS || !*ON.get_or_init(|| std::env::var("DS_EVICT_ON_REFUSAL").map_or(true, |v| v.trim() != "0")) {
+    static ROOM: Mutex<Room> = Mutex::new(Room { at: 0, every: 0, next: 0, made: 0, going: None });
+    if !*ON.get_or_init(|| std::env::var("DS_EVICT_ON_REFUSAL").map_or(true, |v| v.trim() != "0")) {
+        return;
+    }
+    let Some(mut room) = ROOM.try_lock() else { return };
+    if let Some(t) = room.going.as_mut() {
+        if super::exec::quiet_done(t) {
+            room.going = None;
+            ROOM_WANTED.iter().for_each(|w| w.store(0, Relaxed));
+        }
+        return;
+    }
+    if ms < room.next || ROOM_WANTED.iter().all(|w| w.load(Relaxed) == 0) {
         return;
     }
     let Some(mut g) = IMAGES.try_lock_for(ROOM_WAIT) else {
         ROOM_STATS[3].fetch_add(1, Relaxed);
+        room.next = ms + ROOM_BUSY_MS;
         return;
     };
     let Some(im) = g.as_mut() else { return };
-    LAST.store(ms, Relaxed);
-    let want = ROOM_WANTED.swap(0, Relaxed).saturating_mul(2).clamp(ROOM_BYTES.0, ROOM_BYTES.1);
-    let (out, freed) = im.evict_longest_unused(frame, want);
+    let (mut out, mut freed) = (Vec::new(), 0);
+    for (own, w) in ROOM_WANTED.iter().enumerate() {
+        let n = w.swap(0, Relaxed);
+        if n > 0 {
+            let (o, b) = im.evict_longest_unused(frame, n.saturating_mul(2).clamp(ROOM_BYTES.0, ROOM_BYTES.1), own == 1);
+            out.extend(o);
+            freed += b;
+        }
+    }
     drop(g);
+    let made = ROOM_STATS[4].load(Relaxed);
+    room.every = room_wait(room.every, made > room.made, ms.saturating_sub(room.at));
+    (room.at, room.next, room.made) = (ms, ms + room.every, made);
+    if out.is_empty() {
+        return;
+    }
     for (c, v) in ROOM_STATS.iter().zip([1, out.len() as u64, freed]) {
         c.fetch_add(v, Relaxed);
     }
     super::exec::bury_images(out);
+    room.going = Some(super::exec::quiet_ticket());
 }
 
 /// When this process uses more video memory than `tune vram_high` percent of
@@ -6774,7 +6881,9 @@ impl Images {
                 crate::warn!("images: creating an image failed: {e}");
             }
             *LAST_IMAGE_FAIL.lock() = Some(key);
-            ROOM_WANTED.fetch_max((key.width as u64 * key.height as u64 * key.layers.max(1) as u64).saturating_mul(4).max(1), std::sync::atomic::Ordering::Relaxed);
+            note_refused(key);
+        } else {
+            note_made(&key);
         }
         r
     }
@@ -10366,12 +10475,13 @@ impl Images {
     }
 
     /// Drops the longest unused textures in video memory, `ROOM_AGE` flips or more, until `want`
-    /// bytes are gone: (the images, their bytes). (Never what guest memory does not hold: `evict`.)
-    fn evict_longest_unused(&mut self, frame: u64, want: u64) -> (Vec<Evicted>, u64) {
+    /// bytes are gone, only those with memory of their own with `own`: (the images, their bytes).
+    /// (Never what guest memory does not hold: `evict`.)
+    fn evict_longest_unused(&mut self, frame: u64, want: u64, own: bool) -> (Vec<Evicted>, u64) {
         let mut cands: Vec<(u64, ImageKey)> = self
             .map
             .iter()
-            .filter(|(k, i)| !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && !<hal::B as hal::Backend>::in_system(&i.mem) && frame.saturating_sub(i.used.get()) >= ROOM_AGE)
+            .filter(|(k, i)| !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && !<hal::B as hal::Backend>::in_system(&i.mem) && frame.saturating_sub(i.used.get()) >= ROOM_AGE && !(own && in_slab(&i.mem)))
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
         cands.sort_unstable_by_key(|c| c.0);
