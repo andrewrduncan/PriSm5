@@ -275,7 +275,7 @@ mod tests {
         assert!(pending[0].prepared.prefix_started);
         assert!(pending[1].prepared.prefix_started);
         assert!(!pending[2].prepared.prefix_started);
-        pending.pop_front();
+        assert_eq!(pending.pop_front().unwrap().id, 1);
         let barrier = pending.pop_front().unwrap();
         prepare_pending(&mut pending, !barrier.crosses, true);
         assert!(!pending[0].prepared.prefix_started);
