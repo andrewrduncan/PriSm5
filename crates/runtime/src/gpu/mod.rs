@@ -546,7 +546,7 @@ pub mod tune {
         get(OPEN_GROW) != 0
     }
     const SEG_RESERVE: usize = 224;
-    /// A V# the program built with a count of all ones from memory is bound with 64 MiB
+    /// A V# the program built with a count from memory past belief is bound with 64 MiB
     /// (`shaders::believed_count`); 0: to the end of the mapping.
     pub fn count_cap() -> bool {
         get(COUNT_CAP) != 0
