@@ -7250,6 +7250,14 @@ impl Cp {
     }
 
     fn set_reg(&mut self, space: Space, index: u32, value: u32) {
+        if self.write_reg(space, index, value) {
+            note_high(space, index as usize);
+        }
+    }
+
+    /// Writes a register, with its dirty bits and diagnostics. True when
+    /// the index is in the register file (`note_high` can cover a packet).
+    fn write_reg(&mut self, space: Space, index: u32, value: u32) -> bool {
         if space == Space::Ctx && traced_ctx_reg(index) {
             trace_ctx_write(&self.name, index, value, self.cur_packet);
         }
@@ -7273,11 +7281,11 @@ impl Cp {
                 self.ps_dirty = true;
             }
             v[index as usize] = value;
-            note_high(space, index as usize);
         }
         if let Some(c) = &mut self.ir_check {
             c.register_written(space, index, value);
         }
+        (index as usize) < n
     }
 
     pub fn num_instances(&self) -> u32 {
@@ -8638,8 +8646,17 @@ impl Cp {
 
     fn set_range(&mut self, space: Space, first: u32, values: ir::Body, p: &dyn Fn(u64) -> u32) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Registers);
+        let mut last = None;
         for i in 0..values.count {
-            self.set_reg(space, first + i, p(values.word(i)));
+            let index = first + i;
+            if self.write_reg(space, index, p(values.word(i))) {
+                last = Some(index);
+            }
+        }
+        // This CP takes no snapshots inside the packet; the prefix is
+        // needed once all its register writes are in place.
+        if let Some(i) = last {
+            note_high(space, i as usize);
         }
     }
 
