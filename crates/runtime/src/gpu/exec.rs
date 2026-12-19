@@ -13181,9 +13181,14 @@ pub static ZERO_GROUPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// samplers, then the counts of buffer bindings and of stages.
 /// Per place class (`PLACE_CLASSES`: a fresh batch's first commands cost
 /// several times a later one's bindings, `place_lines`).
-pub(super) static BIND_STEPS_BY: [[AtomicU64; 13]; 12] = [const { [const { AtomicU64::new(0) }; 13] }; 12];
+pub(super) static BIND_STEPS_BY: [[AtomicU64; BIND_SLOTS]; 12] = [const { [const { AtomicU64::new(0) }; BIND_SLOTS] }; 12];
 /// Parts of a buffer binding (`BindClock` marks 0-9); then images and
 /// samplers per stage (10), buffer bindings (11) and stages (12).
+/// `BindClock`'s slots: 0-9 `BIND_STEP_NAMES` (buffers), 10 images and samplers otherwise, 11
+/// buffer bindings, 12 stages, 13-16 `BIND_IMAGE_NAMES`.
+const BIND_SLOTS: usize = 17;
+/// The image side of the bind step, slots 13-16 (review R2-6: measure before caching tables).
+const BIND_IMAGE_NAMES: [&str; 4] = ["single images and samplers from the memos", "texture tables from the memos", "floored samplers", "under the image cache's lock (waits included)"];
 const BIND_STEP_NAMES: [&str; 10] = ["unbounded size", "homes and mirrors", "resident shadows", "snapshot", "mirror", "batch-start copy", "mapping span", "host binding", "written-buffer shadows", "descriptor and rest"];
 
 /// Place classes of the bind-step and batch-start copy tables (`place_class`).
@@ -13226,7 +13231,7 @@ fn flush_every(class: usize) -> u64 {
 
 thread_local! {
     /// This thread's BIND_STEPS_BY not yet added.
-    static BIND_LOCAL: std::cell::Cell<[[u64; 13]; 12]> = const { std::cell::Cell::new([[0; 13]; 12]) };
+    static BIND_LOCAL: std::cell::Cell<[[u64; BIND_SLOTS]; 12]> = const { std::cell::Cell::new([[0; BIND_SLOTS]; 12]) };
     /// The place class of the command being bound (`place_class`).
     static BIND_PLACE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
@@ -13238,20 +13243,20 @@ struct BindClock {
     trace: Option<i64>,
     measured: bool,
     last: u64,
-    acc: [u64; 13],
+    acc: [u64; BIND_SLOTS],
 }
 
 impl BindClock {
     fn start() -> Option<BindClock> {
         let trace = super::timeline::detail_mark();
         let measured = laps();
-        (measured || trace.is_some()).then(|| BindClock { trace, measured, last: unsafe { core::arch::x86_64::_rdtsc() }, acc: [0; 13] })
+        (measured || trace.is_some()).then(|| BindClock { trace, measured, last: unsafe { core::arch::x86_64::_rdtsc() }, acc: [0; BIND_SLOTS] })
     }
 
     fn mark(c: &mut Option<BindClock>, k: usize) {
         if let Some(c) = c {
             if c.trace.is_some() {
-                const NAMES: [&str; 10] = ["bind/unbounded size", "bind/homes and mirrors", "bind/resident shadows", "bind/snapshot", "bind/mirror", "bind/batch-start copy", "bind/mapping span", "bind/host binding", "bind/written-buffer shadows", "bind/descriptor and rest"];
+                const NAMES: [&str; 17] = ["bind/unbounded size", "bind/homes and mirrors", "bind/resident shadows", "bind/snapshot", "bind/mirror", "bind/batch-start copy", "bind/mapping span", "bind/host binding", "bind/written-buffer shadows", "bind/descriptor and rest", "bind/images and samplers", "", "", "bind/single images from memos", "bind/tables from memos", "bind/floored samplers", "bind/images under the lock"];
                 super::timeline::detail_lap(c.trace, NAMES[k]);
                 c.trace = super::timeline::detail_mark();
             }
@@ -13287,7 +13292,7 @@ impl Drop for BindClock {
                 for (c, x) in BIND_STEPS_BY[k].iter().zip(v[k].iter()) {
                     c.fetch_add(*x, Ordering::Relaxed);
                 }
-                v[k] = [0; 13];
+                v[k] = [0; BIND_SLOTS];
             }
             l.set(v);
         });
@@ -13299,7 +13304,7 @@ fn bind_steps_line() -> String {
     BIND_STEPS_BY.iter().zip(PLACE_CLASSES).map(|(t, what)| bind_steps_of(t, &format!(" ({what})"))).collect()
 }
 
-fn bind_steps_of(steps: &[AtomicU64; 13], what: &str) -> String {
+fn bind_steps_of(steps: &[AtomicU64; BIND_SLOTS], what: &str) -> String {
     let v: Vec<u64> = steps.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     if v[12] == 0 {
         return String::new();
@@ -13311,8 +13316,12 @@ fn bind_steps_of(steps: &[AtomicU64; 13], what: &str) -> String {
         v[12],
         v[11],
         v[11] as f64 / v[12] as f64,
-        ns(v[..11].iter().sum(), v[12]),
+        ns(v[..11].iter().chain(&v[13..]).sum(), v[12]),
         parts.join(", "),
+        ns(v[10] + v[13..].iter().sum::<u64>(), v[12])
+    ) + &format!(
+        "      its images and samplers by part{what}, ns per stage: {}; rest {:.0}\n",
+        BIND_IMAGE_NAMES.iter().enumerate().map(|(k, name)| format!("{name} {:.0}", ns(v[13 + k], v[12]))).collect::<Vec<_>>().join(", "),
         ns(v[10], v[12])
     )
 }
@@ -25432,7 +25441,12 @@ impl Exec {
                         .iter()
                         .find(|&&(j, _)| spec_image(&found.tr.spec, j) == spec_image(&found.tr.spec, i) && matches!(found.resources.get(j), Some(Resolved::ImageTable(e)) if e == entries))
                         .map(|&(_, at)| bound.img_arrays[at].2.clone())
-                        .or_else(|| table_hits(&found.tr.spec, i, entries, frame, &mut bound.images, &mut seen))
+                        .or_else(|| {
+                            BindClock::mark(&mut clk, 13);
+                            let r = table_hits(&found.tr.spec, i, entries, frame, &mut bound.images, &mut seen);
+                            BindClock::mark(&mut clk, 14);
+                            r
+                        })
                     {
                         Some(infos) => {
                             done_tables.push((i, bound.img_arrays.len()));
@@ -25458,7 +25472,9 @@ impl Exec {
             }
             // (Textures without their top levels, `images::dropped`: their samplers keep off those
             // levels; a texel read of one goes the long way, which makes it whole.)
+            BindClock::mark(&mut clk, 13);
             let floored = !all || !super::images::dropping() || floor_samplers(&found.tr.out, &found.resources, &mut bound, None).unwrap_or(false);
+            BindClock::mark(&mut clk, 15);
             if all && !floored {
                 cause = LockedBind::Floor;
             }
@@ -25486,6 +25502,7 @@ impl Exec {
         // One image-cache lock for all the stage's images and samplers (the
         // re-uploads of textures the title rewrote detiled after it).
         let mut failed: Vec<String> = Vec::new();
+        BindClock::mark(&mut clk, 10);
         super::images::defer_refreshes();
         let r: Result<(), String> = super::images::with(|im| {
             for b in &found.tr.out.bindings {
@@ -25631,6 +25648,7 @@ impl Exec {
             }
             Ok(())
         });
+        BindClock::mark(&mut clk, 16);
         let refreshed = super::images::finish_refreshes();
         for f in failed {
             self.report(f);
