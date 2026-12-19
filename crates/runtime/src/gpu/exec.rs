@@ -10782,10 +10782,10 @@ fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, ac
         })
     };
     // The submission thread submits in sequence order; inline only while
-    // nothing is queued for it (the order holds when the switch changes).
+    // it has neither queued jobs nor a group in flight.
     let mut sq = SUBMIT_Q.lock();
-    if super::tune::submit_thread() || !sq.is_empty() {
-        sq.push_back((seq, Box::new(submit)));
+    if sq.use_thread(super::tune::submit_thread()) {
+        sq.jobs.push_back((seq, Box::new(submit)));
         drop(sq);
         SUBMIT_CV.notify_one();
     } else {
@@ -10817,7 +10817,47 @@ thread_local! {
 /// processors (~7% of the graphics command processor's busy samples, ~220
 /// batches per courtyard frame; profile run 20261012-001629).
 type SubmitJob = Box<dyn FnOnce(u64) -> Option<SubmitSpec> + Send>;
-static SUBMIT_Q: Mutex<std::collections::VecDeque<(u64, SubmitJob)>> = Mutex::new(std::collections::VecDeque::new());
+struct SubmitQueue {
+    jobs: std::collections::VecDeque<(u64, SubmitJob)>,
+    busy: bool,
+}
+
+impl SubmitQueue {
+    const fn new() -> Self {
+        Self { jobs: std::collections::VecDeque::new(), busy: false }
+    }
+
+    fn use_thread(&self, enabled: bool) -> bool {
+        enabled || self.busy || !self.jobs.is_empty()
+    }
+
+    fn take_group(&mut self, max: usize) -> Vec<(u64, SubmitJob)> {
+        self.busy = true;
+        let n = self.jobs.len().min(max);
+        self.jobs.drain(..n).collect()
+    }
+}
+
+static SUBMIT_Q: Mutex<SubmitQueue> = Mutex::new(SubmitQueue::new());
+
+#[test]
+fn submit_thread_disable_waits_for_in_flight_group() {
+    let mut q = SubmitQueue::new();
+    q.jobs.push_back((1, Box::new(|_| None)));
+    assert!(q.use_thread(false));
+    let group = q.take_group(1);
+    assert_eq!(group[0].0, 1);
+    assert!(q.jobs.is_empty());
+    // The submitter is paused after dequeue, and the live switch is off.
+    assert!(q.use_thread(false));
+    q.jobs.push_back((2, Box::new(|_| None)));
+    q.busy = false;
+    assert!(q.use_thread(false));
+    assert_eq!(q.take_group(1)[0].0, 2);
+    q.busy = false;
+    assert!(!q.use_thread(false));
+    assert!(q.use_thread(true));
+}
 static SUBMIT_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 /// Highest batch sequence submitted to Vulkan (the completion thread waits
 /// for a fence only once its batch was submitted).
@@ -10843,9 +10883,8 @@ fn submitter_thread() {
         let mut jobs: Vec<(u64, SubmitJob)> = {
             let mut q = SUBMIT_Q.lock();
             loop {
-                if !q.is_empty() {
-                    let n = q.len().min(max);
-                    break q.drain(..n).collect();
+                if !q.jobs.is_empty() {
+                    break q.take_group(max);
                 }
                 SUBMIT_CV.wait(&mut q);
             }
@@ -10869,6 +10908,7 @@ fn submitter_thread() {
         super::timeline::end("vk submit", call_mark, || "submit specs".into());
         super::timeline::end("vk submit", tl, || if last == first { format!("#{first}{}", ["", " own copies", " earlier copies"][SUBMIT_KIND.with(|k| k.get()) as usize]) } else { format!("#{first}-#{last}") });
         note_submitted(last);
+        SUBMIT_Q.lock().busy = false;
     }
 }
 
@@ -10934,8 +10974,8 @@ fn hold_for_more(jobs: &mut Vec<(u64, SubmitJob)>, max: usize) {
             if let Some(t0) = for_run {
                 // (The last chunk's batch is queued before the chunk is posted.)
                 let mut q = SUBMIT_Q.lock();
-                let n = q.len().min(max - jobs.len());
-                jobs.extend(q.drain(..n));
+                let n = q.jobs.len().min(max - jobs.len());
+                jobs.extend(q.jobs.drain(..n));
                 RUN_HOLDS[0].fetch_add(1, Ordering::Relaxed);
                 RUN_HOLDS[1].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -10955,11 +10995,11 @@ fn hold_for_more(jobs: &mut Vec<(u64, SubmitJob)>, max: usize) {
         }
         held = true;
         let mut q = SUBMIT_Q.lock();
-        if q.is_empty() {
+        if q.jobs.is_empty() {
             SUBMIT_CV.wait_for(&mut q, std::time::Duration::from_micros(100));
         }
-        let n = q.len().min(max - jobs.len());
-        jobs.extend(q.drain(..n));
+        let n = q.jobs.len().min(max - jobs.len());
+        jobs.extend(q.jobs.drain(..n));
     };
     if held {
         HOLDS[0].fetch_add(1, Ordering::Relaxed);
