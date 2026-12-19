@@ -2130,40 +2130,12 @@ pub static MDI_DRAWS: AtomicU64 = AtomicU64::new(0);
 pub static MDI_COUNT_FROM_MEMORY: AtomicU64 = AtomicU64::new(0);
 /// Indexed indirect draws whose arguments ran past the bound index buffer
 /// (`Cp::checked_index_args`): [dropped, drawn as read again, dropped at once
-/// for drawing no index (`empty_index_args`), of those found to draw once read again later
-/// (`recheck_dropped`)].
+/// for drawing no index (`empty_index_args`), of those found to draw at the flip's end
+/// (`Cp::recheck_dropped`, `DS_DROP_EMPTY_ARGS=check`)].
 pub static ARGS_BEYOND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Empty records dropped at once, to be read again (`recheck_dropped`): (address, when, flip).
-static DROPPED: parking_lot::Mutex<Vec<(u64, Instant, u64)>> = parking_lot::Mutex::new(Vec::new());
-
-/// Reads the dropped empty records again 1 ms or more after each was dropped, in the same flip,
-/// counting those whose index count is no longer 0 (`ARGS_BEYOND[3]`). Each such record was
-/// read before this frame's culling wrote it, so its draw was lost (review GH-37). Records whose
-/// flip has passed are discarded uncounted, as the next frame's culling may fill them for its own
-/// draws. Zero over a long drive shows that the drop at once is safe.
-fn recheck_dropped() {
-    let mut d = DROPPED.lock();
-    if d.is_empty() {
-        return;
-    }
-    let flip = super::FRAMES.load(Ordering::Relaxed);
-    d.retain(|&(a, at, f)| {
-        if f != flip {
-            return false;
-        }
-        if at.elapsed() < std::time::Duration::from_millis(1) {
-            return true;
-        }
-        if unsafe { rd32(a) } != 0 {
-            let n = ARGS_BEYOND[3].fetch_add(1, Ordering::Relaxed);
-            if n < 16 {
-                crate::warn!("gpu: an empty indexed indirect record dropped at {a:#x} draws {} indices when read again: its draw was lost", unsafe { rd32(a) });
-            }
-        }
-        false
-    });
-}
+/// Empty records dropped at once in this flip, to be read again at its end (`check_empty_args`).
+static DROPPED: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
 
 /// An indexed indirect draw record that draws no index (count 0), past its index buffer only by its
 /// first index: GTA's culling leaves records it emptied as [0, 1, 0x7fffffff, 0, 0] (io1:
@@ -2179,6 +2151,13 @@ fn empty_index_args(w: &[u32; 5]) -> bool {
 fn drop_empty_args() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_DROP_EMPTY_ARGS").map_or(true, |v| v != "0"))
+}
+
+/// `DS_DROP_EMPTY_ARGS=check`: the dropped records are read again at the flip's end, after their
+/// writers completed (`Cp::recheck_dropped`); that wait is in this mode only.
+fn check_empty_args() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_DROP_EMPTY_ARGS").is_ok_and(|v| v == "check"))
 }
 
 fn promises_on() -> bool {
@@ -6817,16 +6796,42 @@ impl Cp {
     /// to 2 ms (the title's CPU filling it meanwhile: drawn as it then
     /// reads), else the draw is dropped (None). Both counted, the first 16 of
     /// each logged.
+    /// At a flip's end, with `DS_DROP_EMPTY_ARGS=check`: the empty records dropped in it read again
+    /// once the work writing them completed (`sync_reads`), counting those that now draw
+    /// (`ARGS_BEYOND[3]`). Each was read before this frame's culling wrote it, so its draw was lost
+    /// (review GH-37, GH-40). Zero over a long drive shows the drop at once is safe.
+    fn recheck_dropped(&mut self) {
+        if !check_empty_args() {
+            return;
+        }
+        let d: Vec<u64> = std::mem::take(&mut *DROPPED.lock());
+        if d.is_empty() {
+            return;
+        }
+        let reads: Vec<(u64, u64)> = d.iter().map(|&a| (a, 20)).collect();
+        self.sync_reads(&reads);
+        for a in d {
+            let n = unsafe { rd32(a) };
+            if n != 0 {
+                let k = ARGS_BEYOND[3].fetch_add(1, Ordering::Relaxed);
+                if k < 16 {
+                    crate::warn!("gpu[{}]: an empty indexed indirect record dropped at {a:#x} draws {n} indices at the flip: its draw was lost", self.name);
+                }
+            }
+        }
+    }
+
     fn checked_index_args(&self, a: u64, w: [u32; 5]) -> Option<[u32; 5]> {
         if !self.index_args_past(&w) {
             return Some(w);
         }
-        recheck_dropped();
         if drop_empty_args() && empty_index_args(&w) {
             ARGS_BEYOND[2].fetch_add(1, Ordering::Relaxed);
-            let mut d = DROPPED.lock();
-            if d.len() < 1024 {
-                d.push((a, Instant::now(), super::FRAMES.load(Ordering::Relaxed)));
+            if check_empty_args() {
+                let mut d = DROPPED.lock();
+                if d.len() < 4096 {
+                    d.push(a);
+                }
             }
             return None;
         }
@@ -9324,6 +9329,7 @@ impl Cp {
                     }
                     Err(e) => crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})", self.name),
                 }
+                self.recheck_dropped();
                 let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
                 if super::capture::needs_boundary_sync(n) { self.sync(); }
                 note_flip_clock();
@@ -9363,6 +9369,7 @@ impl Cp {
                     let now: Vec<String> = (0..n.min(9) + 3).map(|k| at + 4 * k).filter(|&w| guest_readable(w, 4)).map(|w| format!("{:08x}", unsafe { rd32(w) })).collect();
                     crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({r:#x}); packet at {at:#x}: args {} (memory now: {}), submitted {} ms ago", self.name, words.join(" "), now.join(" "), self.submitted_at.map_or(0, |t| t.elapsed().as_millis()));
                 }
+                self.recheck_dropped();
                 let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
                 note_flip_clock();
                 super::capture::on_flip(n);
