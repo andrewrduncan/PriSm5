@@ -211,6 +211,8 @@ pub struct Run {
     pub part_base: u32,
     pub held_writes: Arc<super::ranges::Ranges>,
     pub held_keys: Arc<std::collections::HashMap<super::images::ImageKey, u8>>,
+    /// The blocks that work filled, metadata of no image known then (`Exec::held_filled`).
+    pub held_fills: Arc<[u64]>,
     /// What the run's parts submitted so far write (the main command processor's batches and the
     /// chunks, in program order): a chunk's uploads are checked against them at its turn
     /// (`commit`).
@@ -292,6 +294,7 @@ impl Run {
             part_base: 0,
             held_writes: Arc::new(super::ranges::Ranges::new()),
             held_keys: Arc::new(std::collections::HashMap::new()),
+            held_fills: Arc::from([]),
             writes: Default::default(),
             stale_writes: Default::default(),
             recorded: (0..n).map(|_| AtomicBool::new(false)).collect(),
@@ -765,7 +768,7 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         cp.fe2_set_run(run.id, if run.held { run.part_base as usize + i + 1 } else { i + 1 });
         cp.chunk_start();
         if run.held {
-            cp.held_chunk_begin(run.held_writes.clone(), run.held_keys.clone());
+            cp.held_chunk_begin(run.held_writes.clone(), run.held_keys.clone(), run.held_fills.clone());
         }
         cp.chunk_costs = run.timed.then(|| Vec::with_capacity(512));
         lap(1, &mut t);

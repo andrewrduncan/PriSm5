@@ -3844,9 +3844,9 @@ impl Cp {
     }
 
     /// A held run's chunk begins on this worker (`Exec::held_chunk_begin`).
-    pub fn held_chunk_begin(&mut self, writes: Arc<super::ranges::Ranges>, keys: Arc<HashMap<super::images::ImageKey, u8>>) {
+    pub fn held_chunk_begin(&mut self, writes: Arc<super::ranges::Ranges>, keys: Arc<HashMap<super::images::ImageKey, u8>>, fills: Arc<[u64]>) {
         if let Some(e) = self.exec.as_mut() {
-            e.held_chunk_begin(writes, keys);
+            e.held_chunk_begin(writes, keys, fills);
         }
     }
 
@@ -4720,6 +4720,7 @@ impl Cp {
                 run.part_base = w.part;
                 run.held_writes = Arc::new(e.held_writes_now());
                 run.held_keys = Arc::new(e.held_note_keys());
+                run.held_fills = e.held_fill_blocks();
                 w.runs += 1;
             }
             let (share, part) = self.past_wait.as_deref().map_or((0, 0), |w| (w.share, w.part));
@@ -4970,6 +4971,9 @@ impl Cp {
             (Ok(_), Some(h)) => {
                 if !h.clears.is_empty() || !h.over.is_empty() {
                     super::images::with(|im| im.apply_held(&h.clears, &h.over));
+                }
+                if !h.fills.is_empty() {
+                    super::images::with(|im| im.apply_held_fills(&h.fills, &h.keys));
                 }
                 let seq = if h.batches > 0 { self.par_pool.get(done.worker).and_then(|w| w.with_cp(|c| c.submit_closed_first(h.batches))) } else { None };
                 if let (Some(s), Some(e)) = (seq, self.exec.as_mut()) {
