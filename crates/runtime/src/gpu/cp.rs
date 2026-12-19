@@ -1110,17 +1110,8 @@ fn is_command(op: u32) -> bool {
 /// Flushes and cache actions that compute queues' parallel runs keep inside
 /// them (front end 2: their chunks keep a barrier in the batch and order
 /// later CP writes after the GPU work; the graphics queue's end its runs).
-/// `DS_PAR_GFX_EVENTS=1` (off by default): the graphics queue's runs keep them too, those that
-/// write no memory (ACQUIRE_MEM, EVENT_WRITE without an address: partial flushes and cache
-/// actions; a ZPASS_DONE or other event with a store still ends the run). STAR WARS Galactic
-/// Racer's stream is cut by them into runs of ~2.6 commands, too short to split (rec-speed).
-fn par_event(op: u32, compute: bool, n: u64) -> bool {
-    super::fe2::on() && matches!(op, op::EVENT_WRITE | op::ACQUIRE_MEM) && (compute || (par_gfx_events() && (op == op::ACQUIRE_MEM || n < 3)))
-}
-
-fn par_gfx_events() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_PAR_GFX_EVENTS").ok().as_deref() == Some("1"))
+fn par_event(op: u32, compute: bool) -> bool {
+    compute && matches!(op, op::EVENT_WRITE | op::ACQUIRE_MEM) && super::fe2::on()
 }
 
 /// Parallel workers of a compute queue's command processor for its
@@ -3106,7 +3097,7 @@ impl Cp {
             let kept = if self.compute { matches!(opcode, op::WRITE_DATA | op::WAIT_REG_MEM | op::WAIT_REG_MEM64) } else { matches!(opcode, op::RELEASE_MEM | op::WAIT_REG_MEM | op::WAIT_REG_MEM64) };
             // (Multi-draws: in a run only where it holds them, `run_multi`.)
             let multi = matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && !self.compute;
-            if next > to || !valid(cur, 4 * (n + 1)) || !(is_command(opcode) || is_state(opcode) || opcode == op::NOP || par_event(opcode, self.compute, n) || kept || multi) {
+            if next > to || !valid(cur, 4 * (n + 1)) || !(is_command(opcode) || is_state(opcode) || opcode == op::NOP || par_event(opcode, self.compute) || kept || multi) {
                 return Some(cur);
             }
             PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -3963,7 +3954,7 @@ impl Cp {
                 } else {
                     draw_base = addr64(p(1), p(2));
                 }
-            } else if par_event(opc, self.compute, n) {
+            } else if par_event(opc, self.compute) {
                 sync = true;
             } else if let Some(k) = self.run_pass(opc, &p) {
                 if k == RUN_PASS_LABEL {
