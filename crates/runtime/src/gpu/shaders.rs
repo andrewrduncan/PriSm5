@@ -2622,6 +2622,8 @@ const CS_PGM_LO: u32 = 0x20C;
 const CS_RSRC2: u32 = 0x213;
 const CS_NUM_THREAD: u32 = 0x207;
 const CS_USER_DATA: u32 = 0x240;
+/// The hull stage's program (a merged LS-HS pair's back half).
+const HS_PGM_LO: u32 = 0x108;
 
 /// Resolves and translates the compute shader bound on `cp`. `wave64` comes
 /// from the dispatch initiator (CS_W32_EN clear).
@@ -3652,8 +3654,17 @@ pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prep
     let local = [sh(CS_NUM_THREAD) & 0xFFFF, sh(CS_NUM_THREAD + 1) & 0xFFFF, sh(CS_NUM_THREAD + 2) & 0xFFFF];
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
+    // A tessellated draw's hull pass: the merged LS-HS program, the HS back half (HS_PGM_LO/HI)
+    // linked after the LS front half.
+    let (insts, code_hash, back) = if rdna::translate::tess::Tess::unpack(tess_pass()).is_some_and(|t| t.mode == rdna::translate::tess::MODE_HS) {
+        let hs = ((sh(HS_PGM_LO) as u64) | ((sh(HS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
+        link_fused(Some(hs).filter(|&b| b != 0 && b != addr), addr, insts, code_hash)
+    } else {
+        (insts, code_hash, 0)
+    };
     prep_lap(1);
     let mut spec = cs_spec(addr, rsrc2, local, wave64, code_hash);
+    spec.fused_back = back;
     tess_spec(&mut spec);
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
@@ -5177,7 +5188,7 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let user: [u32; 32] = std::array::from_fn(|i| sh(GS_USER_DATA + i as u32));
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
-    let (insts, code_hash, back) = link_fused(cp, addr, insts, code_hash);
+    let (insts, code_hash, back) = link_fused(fused_back_addr(cp), addr, insts, code_hash);
     prep_lap(1);
     let pos_xform = vertex_xform(cp);
     let mut spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform);
@@ -5238,13 +5249,13 @@ fn fused_pair<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
 /// program, its hash (covering both halves and the offset) and `Spec::fused_back`. Otherwise
 /// unchanged, offset 0. (Until 2026-12-19 the front half was translated alone: Gran Turismo 7's
 /// text, a fused export and geometry pair, drew nothing.)
-fn link_fused<R: RegRead + ?Sized>(cp: &R, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64) -> (Arc<Local<Vec<rdna::Inst>>>, u64, u32) {
+fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64) -> (Arc<Local<Vec<rdna::Inst>>>, u64, u32) {
     use std::cell::RefCell;
     thread_local! {
         static LINKED: RefCell<HashMap<(u64, u64, u64), Arc<Vec<rdna::Inst>>>> = RefCell::new(HashMap::new());
     }
     static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
-    let Some(back) = fused_back_addr(cp) else { return (insts, code_hash, 0) };
+    let Some(back) = back else { return (insts, code_hash, 0) };
     if !insts.iter().any(|i| i.name() == Some("s_setpc_b64") && i.ssrc0() == 6) {
         return (insts, code_hash, 0);
     }
