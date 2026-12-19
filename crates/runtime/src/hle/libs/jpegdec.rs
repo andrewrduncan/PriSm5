@@ -8,6 +8,8 @@ use crate::{reg, sysv};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static SHOWN: AtomicU32 = AtomicU32::new(0);
+const ERROR_INVALID_PARAM: i32 = 0x8065_0002u32 as i32;
+const ERROR_DECODE: i32 = 0x8065_0010u32 as i32;
 
 /// A guest pointer worth reading: guest memory the map knows, or the guest stacks (0xfb..), which
 /// `mem::readable` does not answer for.
@@ -42,7 +44,7 @@ fn jpeg_refs(a: u64) -> String {
 }
 
 fn probe(name: &str, args: &[u64]) {
-    if SHOWN.fetch_add(1, Ordering::Relaxed) >= 40 {
+    if SHOWN.fetch_add(1, Ordering::Relaxed) >= 12 {
         return;
     }
     let mut s = format!("libSceJpegDec probe: {name}(");
@@ -96,10 +98,42 @@ sysv! {
         }
         0
     }
-    fn sceJpegDecDecode(a0: u64, a1: u64, a2: u64, a3: u64) -> i32 {
-        probe("Decode", &[a0, a1, a2, a3]);
-        if ok(a1, 64) {
-            crate::info!("libSceJpegDec probe: Decode param +0x40: {}", hex(a1 + 64, 64));
+    /// Decode param (layout read from GT7's calls): +0x00 u64 stream, +0x08 u64 output,
+    /// +0x18 u32 stream size, +0x1c u32 output size, +0x2a u8 alpha, +0x2c u32 row pitch in
+    /// bytes. Output: 8-bit RGBA rows (the alpha given).
+    fn sceJpegDecDecode(handle: u64, param: u64, a2: u64, a3: u64) -> i32 {
+        probe("Decode", &[handle, param, a2, a3]);
+        if !ok(param, 0x30) { return ERROR_INVALID_PARAM; }
+        let stream = *(param as *const u64);
+        let out = *((param + 8) as *const u64);
+        let size = *((param + 0x18) as *const u32) as u64;
+        let out_size = *((param + 0x1c) as *const u32) as u64;
+        let alpha = *((param + 0x2a) as *const u8);
+        let pitch = *((param + 0x2c) as *const u32) as u64;
+        if !ok(stream, size) || size == 0 || out == 0 { return ERROR_INVALID_PARAM; }
+        let bytes = std::slice::from_raw_parts(stream as *const u8, size as usize);
+        let opts = zune_jpeg::zune_core::options::DecoderOptions::default()
+            .jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGBA);
+        let mut d = zune_jpeg::JpegDecoder::new_with_options(zune_jpeg::zune_core::bytestream::ZCursor::new(bytes), opts);
+        let px = match d.decode() {
+            Ok(px) => px,
+            Err(e) => {
+                crate::warn!("libSceJpegDec: decode of {stream:#x}+{size:#x} failed: {e:?}");
+                return ERROR_DECODE;
+            }
+        };
+        let Some(info) = d.info() else { return ERROR_DECODE };
+        let (w, h) = (info.width as u64, info.height as u64);
+        let pitch = if pitch >= w * 4 { pitch } else { w * 4 };
+        let rows = if out_size > 0 { h.min(out_size / pitch) } else { h };
+        for y in 0..rows {
+            let dst = std::slice::from_raw_parts_mut((out + y * pitch) as *mut u8, (w * 4) as usize);
+            dst.copy_from_slice(&px[(y * w * 4) as usize..((y + 1) * w * 4) as usize]);
+            for a in dst.chunks_exact_mut(4) { a[3] = alpha; }
+        }
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+            crate::info!("libSceJpegDec: decoded {stream:#x}+{size:#x}: {w}x{h} RGBA to {out:#x} pitch {pitch} ({rows} rows)");
         }
         0
     }
