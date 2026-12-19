@@ -104,6 +104,9 @@ pub fn init() {
         return;
     }
     if !wanted() {
+        if std::env::var("DS_SCALAR_READS").is_ok_and(|v| v == "1") {
+            crate::warn!("gpu: DS_SCALAR_READS=1 without DS_FIXED_ADDRS=1: more scalar registers spill, the addresses among them");
+        }
         return;
     }
     let mirror = super::resident::mirror_address();
