@@ -6863,18 +6863,16 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
         }
         if cmp_images != 0 {
-            super::images::with(|im| {
-                for (i, (r, s)) in resources.iter().zip(spec.resources.iter_mut()).enumerate() {
-                    if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
-                        if i < 64 && cmp_images & (1 << i) != 0 {
-                            *depth = im.depth_view(t);
-                            if *depth {
-                                cmp_depth |= 1 << i;
-                            }
+            for (i, (r, s)) in resources.iter().zip(spec.resources.iter_mut()).enumerate() {
+                if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
+                    if i < 64 && cmp_images & (1 << i) != 0 {
+                        *depth = super::images::depth_view(t);
+                        if *depth {
+                            cmp_depth |= 1 << i;
                         }
                     }
                 }
-            });
+            }
         }
     }
     prep_lap(6);

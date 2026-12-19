@@ -648,18 +648,16 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             }
         }
         if cmp_images != 0 {
-            super::super::images::with(|im| {
-                for (i, (r, s)) in resources.iter().zip(specs.iter_mut()).enumerate() {
-                    if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
-                        if i < 64 && cmp_images & (1 << i) != 0 {
-                            *depth = im.depth_view(t);
-                            if *depth {
-                                cmp_depth |= 1 << i;
-                            }
+            for (i, (r, s)) in resources.iter().zip(specs.iter_mut()).enumerate() {
+                if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
+                    if i < 64 && cmp_images & (1 << i) != 0 {
+                        *depth = super::super::images::depth_view(t);
+                        if *depth {
+                            cmp_depth |= 1 << i;
                         }
                     }
                 }
-            });
+            }
         }
     }
     // The translation by template and resource specializations.

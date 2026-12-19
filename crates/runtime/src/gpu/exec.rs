@@ -19905,7 +19905,7 @@ impl Exec {
                 }
                 let fam = super::images::Images::depth_family(k.format);
                 if fam.is_empty() {
-                    let Some(old) = super::images::with(|im| im.color_to_merge(&k)) else { continue };
+                    let Some(old) = super::images::color_to_merge(&k) else { continue };
                     self.end_rendering();
                     self.flush_for("array merge");
                     if self.stopped {
@@ -19916,7 +19916,7 @@ impl Exec {
                     }
                     continue;
                 }
-                let Some(old) = super::images::with(|im| im.depth_to_grow(k.base, k.width, k.height, fam, k.layers)) else { continue };
+                let Some(old) = super::images::depth_to_grow(k.base, k.width, k.height, k.format, k.layers) else { continue };
                 self.end_rendering();
                 self.flush_for("depth growth");
                 if self.stopped {

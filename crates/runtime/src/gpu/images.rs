@@ -800,6 +800,7 @@ struct Tls {
     keys: HashMap<([u32; 8], bool), (Option<ImageKey>, u64, u32)>,
     targets: HashMap<SurfaceKey, Target>,
     grows: HashMap<(u64, u32, u32, i32, u32), Option<ImageKey>>,
+    merges: HashMap<ImageKey, Option<ImageKey>>,
     gpu_base: HashMap<u64, bool>,
     depth_feed: HashMap<u64, bool>,
     views: HashMap<[u32; 8], ViewMemo>,
@@ -824,6 +825,7 @@ fn tls<R>(f: impl FnOnce(&mut Tls) -> R) -> R {
             t.lookup_gen = g;
             t.targets.clear();
             t.grows.clear();
+            t.merges.clear();
             t.gpu_base.clear();
             t.depth_feed.clear();
         }
@@ -1101,17 +1103,42 @@ pub fn depth_to_grow(base: u64, width: u32, height: u32, format: hal::Format, la
     r
 }
 
+/// `Images::color_to_merge`, from this thread's memo when it holds (a draw asks for every array
+/// it samples).
+pub fn color_to_merge(key: &ImageKey) -> Option<ImageKey> {
+    if let Some(r) = tls(|m| m.merges.get(key).copied()) {
+        return r;
+    }
+    let g = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let r = with(|im| im.color_to_merge(key));
+    tls(|m| {
+        if m.lookup_gen == g {
+            m.merges.insert(*key, r);
+        }
+    });
+    r
+}
+
+/// `Images::depth_view`, from this thread's memo when it holds.
+pub fn depth_view(t: &Tsharp) -> bool {
+    match key_hit(t, false) {
+        Some(k) => k.is_some_and(|k| is_depth(k.format)),
+        None => with(|im| im.depth_view(t)),
+    }
+}
+
 /// Whether block copies may be pending for `keys` (`block_copies_possible`
 /// from this thread's memo of GPU-written bases).
 pub fn block_copies_possible(keys: &[ImageKey]) -> bool {
-    let cands: Vec<u64> = keys.iter().filter(|k| is_compressed(k.format) && !k.ty3d).map(|k| k.base).collect();
-    if cands.is_empty() {
+    // (No list while the memo answers: nearly every textured draw asks.)
+    let asked = || keys.iter().filter(|k: &&ImageKey| is_compressed(k.format) && !k.ty3d).map(|k| k.base);
+    if asked().next().is_none() {
         return false;
     }
     let known: Option<bool> = tls(|m| {
         let mut any = false;
-        for b in &cands {
-            match m.gpu_base.get(b) {
+        for b in asked() {
+            match m.gpu_base.get(&b) {
                 Some(&x) => any |= x,
                 None => return None,
             }
@@ -1122,6 +1149,7 @@ pub fn block_copies_possible(keys: &[ImageKey]) -> bool {
         return x;
     }
     let g = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let cands: Vec<u64> = asked().collect();
     let flags: Vec<bool> = with(|im| cands.iter().map(|b| im.gpu_bases.contains(b)).collect());
     tls(|m| {
         if m.lookup_gen == g {
@@ -1177,14 +1205,15 @@ fn depth_feed_format(depth: &ImageKey) -> Option<hal::Format> {
 /// Whether depth copies may be pending for `keys` (`depth_feed_possible`
 /// from this thread's memo of depth-feed bases).
 pub fn depth_copies_possible(keys: &[ImageKey]) -> bool {
-    let cands: Vec<u64> = keys.iter().filter(|k| depth_feed_format(k).is_some()).map(|k| k.base).collect();
-    if cands.is_empty() {
+    // (No list while the memo answers: nearly every textured draw asks.)
+    let asked = || keys.iter().filter(|k: &&ImageKey| depth_feed_format(k).is_some()).map(|k| k.base);
+    if asked().next().is_none() {
         return false;
     }
     let known: Option<bool> = tls(|m| {
         let mut any = false;
-        for b in &cands {
-            match m.depth_feed.get(b) {
+        for b in asked() {
+            match m.depth_feed.get(&b) {
                 Some(&x) => any |= x,
                 None => return None,
             }
@@ -1195,6 +1224,7 @@ pub fn depth_copies_possible(keys: &[ImageKey]) -> bool {
         return x;
     }
     let g = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let cands: Vec<u64> = asked().collect();
     let flags: Vec<bool> = with(|im| cands.iter().map(|b| im.depth_feeds.contains(b)).collect());
     tls(|m| {
         if m.lookup_gen == g {
@@ -6324,7 +6354,11 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
     }
     let im = g.as_mut().unwrap();
     let r = f(&mut *im);
-    PENDING.store((im.pending_clears.len() + im.pending_overwrites) as u64, std::sync::atomic::Ordering::Release);
+    // (Every draw of every recorder reads it: written only when it changed.)
+    let pending = (im.pending_clears.len() + im.pending_overwrites) as u64;
+    if PENDING.load(std::sync::atomic::Ordering::Relaxed) != pending {
+        PENDING.store(pending, std::sync::atomic::Ordering::Release);
+    }
     if im.pending_change != im.pending_published {
         im.pending_published = im.pending_change;
         let set: super::fx::Set<ImageKey> = im.pending_clears.keys().copied().chain(im.overwritten_keys.iter().copied()).collect();
