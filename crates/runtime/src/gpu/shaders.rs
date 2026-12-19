@@ -5482,6 +5482,84 @@ fn open_records(addr: u64, plan: &Plan, i: usize, user: &[u32], stride: u32) -> 
     n
 }
 
+/// V#s bound with `OPEN_MOST` because their count, a word of memory, was all ones (status).
+pub(crate) static COUNT_CAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The records of a V# (resource `i`) with a count of all ones: `OPEN_MOST`'s worth where the
+/// program built the V# and took the count from memory, else as it is. GTA VI's ray tracing library
+/// makes V#s whose stride it knows and whose count stands in a tree's header: with all ones there,
+/// each reached to the end of the mapping, and the mirror backed 2 GB of video memory for it, again
+/// each time it had been trimmed (v159a-c, 2026-12-19). A V# loaded whole, or with that count as a
+/// constant (a compiler's pointer without bounds) or made of the draw's own words, keeps it.
+/// `tune count_cap 0`: all do.
+#[cold]
+fn believed_count(addr: u64, plan: &Plan, i: usize, user: &[u32], v: &Vsharp) -> u32 {
+    let whole = plan.blocks.get(i).copied().unwrap_or(false);
+    let Some(count) = plan.resources[i].dwords.get(2).filter(|p| !whole && from_memory(p)) else { return v.num_records };
+    if v.stride == 0 || !super::tune::count_cap() {
+        return v.num_records;
+    }
+    let nth = COUNT_CAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // (Once per program and resource, whether the card still writes that word: then the count was
+    // read too early. And each time it does, up to 40.)
+    static TOLD: Mutex<Option<HashMap<(u64, usize), ()>>> = Mutex::new(None);
+    static EARLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // (Looked at for the first 4096, then one in 64: later programs are still named.)
+    if nth >= 4096 && nth % 64 != 0 {
+        return (OPEN_MOST / v.stride as u64) as u32;
+    }
+    let first = TOLD.lock().get_or_insert_with(HashMap::new).insert((addr, i), ()).is_none();
+    let early = EARLY.load(std::sync::atomic::Ordering::Relaxed) < 40;
+    if first || early {
+        let mut rd = Reader::new(addr);
+        let now = rd.eval(count, user);
+        let busy = rd.reads.iter().find_map(|&(a, n)| super::exec::pending_writes(a, n));
+        if busy.is_some() {
+            EARLY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if !first {
+            return (OPEN_MOST / v.stride as u64) as u32;
+        }
+        crate::info!(
+            "shaders: program {addr:#x} resource {i} at {:#x}, stride {}: its count in memory is all ones (read again: {now:x?}, from {:x?}; {}): bound with {} MiB",
+            v.base,
+            v.stride,
+            rd.reads.last(),
+            busy.map_or("no submitted batch writes it, one being recorded may".to_string(), |s| format!("batch {s} still writes it")),
+            OPEN_MOST >> 20
+        );
+    }
+    (OPEN_MOST / v.stride as u64) as u32
+}
+
+/// Whether a word comes from memory: not from the program's constants and the draw's words alone.
+fn from_memory(p: &Prov) -> bool {
+    match p {
+        Prov::Mem(..) => true,
+        Prov::Expr(e) => {
+            let mut mem = false;
+            e.visit(&mut |leaf, ptr| mem |= ptr.is_some() || matches!(leaf, Some(Prov::Mem(..))));
+            mem
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_counts_from_memory_are_doubted() {
+    use rdna::analysis::{BinOp, Expr, Shared};
+    let with = |p: Prov| {
+        let c = Expr::Leaf(Prov::Const(2));
+        Prov::Expr(Shared::new(Expr::Bin(BinOp::Shr, Shared::new(Expr::Leaf(p)), Shared::new(c))))
+    };
+    let count = || Prov::Mem(Ptr::Pair(4, 5, 0), 88);
+    assert!(from_memory(&count()));
+    assert!(from_memory(&with(count())));
+    assert!(!from_memory(&Prov::Const(u32::MAX)));
+    assert!(!from_memory(&Prov::User(2)));
+    assert!(!from_memory(&with(Prov::User(2))));
+}
+
 /// `least` records, or `there` (by the words in memory) where that is more and to be believed.
 fn grown_records(least: u32, there: u32, stride: u32) -> u32 {
     if there > least && there as u64 * stride.max(1) as u64 <= OPEN_MOST { there } else { least }
@@ -7032,6 +7110,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 }
                 if res.open {
                     v.num_records = open_records(addr, &plan, i, user, v.stride as u32);
+                } else if v.num_records == u32::MAX {
+                    v.num_records = believed_count(addr, &plan, i, user, &v);
                 }
                 // Raw accesses do not read the format and swizzle (see
                 // `format_resources`).

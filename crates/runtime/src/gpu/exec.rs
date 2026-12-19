@@ -9903,6 +9903,10 @@ fn xq_tracking() -> bool {
     super::tune::async_compute() != 0 || hal::timelines().compute.is_some()
 }
 
+/// Stages before which the batch's shadows were merged because their program reads memory at
+/// addresses of its own (status).
+pub(super) static ADDRESS_MERGES: AtomicU64 = AtomicU64::new(0);
+
 /// Whether a program reaches guest memory at addresses it computes. Not for one that only looks for
 /// a hook at fixed addresses with no memory there (`Output::hook_loads`; `DS_HOOK_LOADS=0`: for it
 /// too).
@@ -23638,6 +23642,12 @@ impl Exec {
                 // (`Spec::pt_linear`: the mirror's device address, which GPU-resolved scalar
                 // loads read at guest offsets; else the guest page table's.)
                 let pt = if found.tr.spec.pt_linear { super::resident::mirror_address() } else { super::pagetable::address() };
+                // (What it reads is known only to the program: guest memory gets the data of every
+                // shadow still kept for the batch first. A buffer's binding does so for its range.)
+                if reaches && !self.resident.is_empty() {
+                    ADDRESS_MERGES.fetch_add(1, Ordering::Relaxed);
+                    self.flush_resident(None)?;
+                }
                 if !found.tr.spec.pt_linear {
                     note_table_reader(p.addr, &found.tr);
                 }
