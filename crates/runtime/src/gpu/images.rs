@@ -909,7 +909,9 @@ struct Tls {
     targets: HashMap<SurfaceKey, Target>,
     grows: HashMap<(u64, u32, u32, i32, u32), Option<ImageKey>>,
     merges: HashMap<ImageKey, Option<ImageKey>>,
+    /// Of the published GPU-written bases (`GPU_BASES_GEN`, kept in `gpu_base_gen`).
     gpu_base: HashMap<u64, bool>,
+    gpu_base_gen: u64,
     depth_feed: HashMap<u64, bool>,
     views: HashMap<[u32; 8], ViewMemo>,
     samplers: HashMap<([u32; 4], bool, u32), hal::Sampler>,
@@ -934,7 +936,6 @@ fn tls<R>(f: impl FnOnce(&mut Tls) -> R) -> R {
             t.targets.clear();
             t.grows.clear();
             t.merges.clear();
-            t.gpu_base.clear();
             t.depth_feed.clear();
         }
         f(&mut t)
@@ -1252,15 +1253,77 @@ pub fn depth_view(t: &Tsharp) -> bool {
     }
 }
 
-/// Whether block copies may be pending for `keys` (`block_copies_possible`
-/// from this thread's memo of GPU-written bases).
+/// The addresses with a GPU-written image (`Images::gpu_bases`), published for lookups without the
+/// image cache's lock: they change only when such an image is made or dropped, while every textured
+/// draw of every recording thread asks (v180 shI: 126,518 waits, 5.1 s, on the lock for this
+/// alone, as the threads' memos were cleared by every image made anywhere: review R2 14:35Z).
+static GPU_BASES_PUB: std::sync::LazyLock<parking_lot::RwLock<super::fx::Set<u64>>> = std::sync::LazyLock::new(Default::default);
+/// Changes of `GPU_BASES_PUB` (starts at 1: a thread's memo starts at 0, empty either way).
+static GPU_BASES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// `Images::gpu_bases`: a set whose changes are published (`GPU_BASES_PUB`).
+#[derive(Default)]
+struct GpuBases(super::fx::Set<u64>);
+
+impl GpuBases {
+    fn insert(&mut self, b: u64) -> bool {
+        let new = self.0.insert(b);
+        if new {
+            GPU_BASES_PUB.write().insert(b);
+            GPU_BASES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        new
+    }
+
+    fn remove(&mut self, b: &u64) -> bool {
+        let had = self.0.remove(b);
+        if had {
+            GPU_BASES_PUB.write().remove(b);
+            GPU_BASES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        had
+    }
+
+    fn contains(&self, b: &u64) -> bool {
+        self.0.contains(b)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_bases_are_published_on_change_only() {
+    use std::sync::atomic::Ordering;
+    let b = 0x7e57_6b00_0000u64;
+    let mut g = GpuBases::default();
+    let g0 = GPU_BASES_GEN.load(Ordering::Acquire);
+    assert!(g.insert(b));
+    assert!(GPU_BASES_PUB.read().contains(&b));
+    let g1 = GPU_BASES_GEN.load(Ordering::Acquire);
+    assert!(g1 > g0);
+    assert!(!g.insert(b), "already there: no change");
+    assert!(g.remove(&b));
+    assert!(!GPU_BASES_PUB.read().contains(&b));
+    assert!(GPU_BASES_GEN.load(Ordering::Acquire) > g1);
+}
+
+/// Whether block copies may be pending for `keys` (`block_copies_possible`, from this thread's
+/// memo of GPU-written bases, or the published set: never under the image cache's lock).
 pub fn block_copies_possible(keys: &[ImageKey]) -> bool {
     // (No list while the memo answers: nearly every textured draw asks.)
     let asked = || keys.iter().filter(|k: &&ImageKey| is_compressed(k.format) && !k.ty3d).map(|k| k.base);
     if asked().next().is_none() {
         return false;
     }
+    let g = GPU_BASES_GEN.load(std::sync::atomic::Ordering::Acquire);
     let known: Option<bool> = tls(|m| {
+        if m.gpu_base_gen != g {
+            m.gpu_base_gen = g;
+            m.gpu_base.clear();
+        }
         let mut any = false;
         for b in asked() {
             match m.gpu_base.get(&b) {
@@ -1273,11 +1336,14 @@ pub fn block_copies_possible(keys: &[ImageKey]) -> bool {
     if let Some(x) = known {
         return x;
     }
-    let g = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
     let cands: Vec<u64> = asked().collect();
-    let flags: Vec<bool> = with(|im| cands.iter().map(|b| im.gpu_bases.contains(b)).collect());
+    let flags: Vec<bool> = {
+        let s = GPU_BASES_PUB.read();
+        cands.iter().map(|b| s.contains(b)).collect()
+    };
     tls(|m| {
-        if m.lookup_gen == g {
+        // (A change since `g` was read: the flags may be of the newer set; not kept.)
+        if m.gpu_base_gen == g && GPU_BASES_GEN.load(std::sync::atomic::Ordering::Acquire) == g {
             for (b, f) in cands.iter().zip(&flags) {
                 m.gpu_base.insert(*b, *f);
             }
@@ -4765,7 +4831,7 @@ pub struct Images {
     by_base: HashMap<u64, Vec<ImageKey>>,
     /// Addresses with a GPU-written image (render targets, storage images,
     /// stencil planes).
-    gpu_bases: super::fx::Set<u64>,
+    gpu_bases: GpuBases,
     /// Depth/stencil image of each rendered stencil plane address.
     stencil_of: HashMap<u64, ImageKey>,
     /// The depth and stencil planes of rendered surfaces (`plane_fills`).
