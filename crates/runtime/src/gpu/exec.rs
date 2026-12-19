@@ -1148,6 +1148,7 @@ fn reap_dead_images() {
         out
     };
     for img in ready {
+        super::images::forget_floors(&img.views);
         for &v in &img.views {
             <hal::B as hal::Backend>::destroy_view(v);
         }
@@ -7440,8 +7441,8 @@ fn table_hits(spec: &rdna::translate::Spec, i: usize, entries: &[Option<super::d
     Some(infos)
 }
 
-/// The samplers of a stage's views whose first levels hold no memory (`images::view_floor`,
-/// textures made without their top levels where views have no least level of detail): each
+/// The samplers of a stage's views with a floor (`images::view_floor`, where views have no least
+/// level of detail: textures made without their top levels, T#s with a MIN_LOD): each
 /// sampler its instructions pair with such a view (`Output::sampler_images`) is bound as one whose
 /// least level of detail keeps off those levels (the most any of its views needs), from this
 /// thread's memo without `im`. False: one was not there, or a view of such a texture is read
@@ -23905,6 +23906,9 @@ impl Exec {
         // entry), apart from the SGPR data written below.
         // (Borrowed: its reference count is one line all the recording threads would write.)
         let found = &*p.found;
+        if found.tr.atomic64_fallbacks != [0; 3] {
+            super::shaders::note_atomic64_run();
+        }
         let facts = super::record_opts::static_bind().then_some(found.tr.binding_facts);
         if self.held {
             self.held_reads.extend_from_slice(&found.reads);
@@ -24610,7 +24614,7 @@ impl Exec {
             }
             // (Textures without their top levels, `images::dropped`: their samplers keep off those
             // levels; a texel read of one goes the long way, which makes it whole.)
-            all && (!super::images::dropping() || floor_samplers(&found.tr.out, &found.resources, &mut bound, None).unwrap_or(false))
+            all && (!super::images::floors_on() || floor_samplers(&found.tr.out, &found.resources, &mut bound, None).unwrap_or(false))
         };
         self.bind_note = Some((gens, memo));
         if memo {
@@ -24777,7 +24781,7 @@ impl Exec {
                     _ => {}
                 }
             }
-            if super::images::dropping() {
+            if super::images::floors_on() {
                 floor_samplers(&found.tr.out, &found.resources, &mut bound, Some(&mut *im))?;
             }
             Ok(())
