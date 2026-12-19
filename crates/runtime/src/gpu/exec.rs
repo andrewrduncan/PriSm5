@@ -2217,7 +2217,12 @@ pub(super) fn window_of(a: u64) -> Option<(u64, u64, u64)> {
 /// Names each program that reads guest memory through the page table once, with why.
 fn note_table_reader(addr: u64, tr: &super::shaders::Translated) {
     static SEEN: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
-    if SEEN.lock().insert(addr) {
+    // (Every stage that reads so comes here, on nine threads: the lock only for a program this
+    // thread has not met.)
+    thread_local! {
+        static MET: std::cell::RefCell<HashSet<u64>> = std::cell::RefCell::new(HashSet::new());
+    }
+    if MET.with(|m| m.borrow_mut().insert(addr)) && SEEN.lock().insert(addr) {
         crate::info!("gpu: program {addr:#x} reads guest memory through the page table (addresses it computes: {}, scalar loads {:#x}, resources {:#x})", tr.out.guest_reads, tr.spec.gpu_loads, tr.spec.gpu_res);
     }
 }
@@ -12265,6 +12270,24 @@ pub fn set_cpu_indirect(on: bool) {
 /// Buffer bindings made as device addresses (batched dispatches and draws:
 /// `Spec::addresses`).
 pub static ADDRESSED: AtomicU64 = AtomicU64::new(0);
+
+/// One more for `ADDRESSED`, added by the thread in sixty-fours: some 60,000 a frame over the
+/// recording threads, on one line they would all write. (A report lags by under 64 a thread.)
+#[inline]
+fn addressed_one() {
+    thread_local! {
+        static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    N.with(|n| {
+        let v = n.get() + 1;
+        if v == 64 {
+            ADDRESSED.fetch_add(64, Ordering::Relaxed);
+            n.set(0);
+        } else {
+            n.set(v);
+        }
+    });
+}
 
 /// Whether indirect arguments read on the CPU say that nothing runs: a zero among counts a
 /// dispatch can have (beside a larger one they may be words the GPU has not written yet).
@@ -23398,7 +23421,8 @@ impl Exec {
         let items = if only.is_some() { std::mem::take(&mut self.bind_items) } else { Vec::new() };
         // What the preparation found (its own block, shared with its cache
         // entry), apart from the SGPR data written below.
-        let found = p.found.clone();
+        // (Borrowed: its reference count is one line all the recording threads would write.)
+        let found = &*p.found;
         let facts = super::record_opts::static_bind().then_some(found.tr.binding_facts);
         if self.held {
             self.held_reads.extend_from_slice(&found.reads);
@@ -23970,7 +23994,7 @@ impl Exec {
                             p.sgpr_data[ai] = va as u32;
                             p.sgpr_data[ai + 1] = (va >> 32) as u32;
                             p.sgpr_data[ai + 2] = range.min(u32::MAX as u64) as u32;
-                            ADDRESSED.fetch_add(1, Ordering::Relaxed);
+                            addressed_one();
                         } else {
                             bound.bufs.push((b.binding, info));
                         }
