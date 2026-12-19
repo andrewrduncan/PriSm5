@@ -446,6 +446,11 @@ impl<'a> Lifter<'a> {
         }
         match i.mnemonic() {
             M::Nop => Ok(()),
+            // (Privileged: in user code, a fault.)
+            M::Hlt => {
+                self.a.brk(0xf4);
+                Ok(())
+            }
             M::Pause => {
                 self.a.emit(0xd503_203f); // yield
                 Ok(())

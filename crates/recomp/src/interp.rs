@@ -9,6 +9,13 @@ use std::cmp::Ordering;
 
 /// Whether translated code leaves `i` to the interpreter.
 pub fn supports(i: &Instruction) -> bool {
+    use Mnemonic as M;
+    if matches!(i.mnemonic(), M::Cpuid | M::Rdtsc | M::Rdtscp) {
+        return true;
+    }
+    if matches!(i.mnemonic(), M::Pcmpistri | M::Pcmpestri | M::Pcmpistrm | M::Pcmpestrm | M::Vpcmpistri | M::Vpcmpestri | M::Vpcmpistrm | M::Vpcmpestrm | M::Insertq | M::Extrq) {
+        return true;
+    }
     (i.mnemonic() == Mnemonic::Wait || i.cpuid_features().iter().any(|f| matches!(f, CpuidFeature::FPU | CpuidFeature::FPU287 | CpuidFeature::FPU387))) && !matches!(i.mnemonic(), Mnemonic::Fsin | Mnemonic::Fcos | Mnemonic::Fsincos | Mnemonic::Fptan | Mnemonic::Fpatan | Mnemonic::F2xm1 | Mnemonic::Fyl2x | Mnemonic::Fyl2xp1)
 }
 
@@ -244,6 +251,28 @@ fn cc_of(r: Option<Ordering>) -> (bool, bool, bool) {
 
 pub fn exec(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
     use Mnemonic as M;
+    match i.mnemonic() {
+        M::Pcmpistri | M::Pcmpestri | M::Pcmpistrm | M::Pcmpestrm | M::Vpcmpistri | M::Vpcmpestri | M::Vpcmpistrm | M::Vpcmpestrm => return pcmpstr(cpu, i),
+        M::Insertq | M::Extrq => return sse4a(cpu, i),
+        M::Rdtsc | M::Rdtscp => {
+            let t = tsc();
+            cpu.gpr[0] = t & 0xffff_ffff;
+            cpu.gpr[2] = t >> 32;
+            if i.mnemonic() == M::Rdtscp {
+                // (TSC_AUX: the processor number, 0.)
+                cpu.gpr[1] = 0;
+            }
+            return Ok(());
+        }
+        M::Cpuid => {
+            let r = cpuid(cpu.gpr[0] as u32, cpu.gpr[1] as u32);
+            for (k, v) in [0, 3, 1, 2].into_iter().zip(r) {
+                cpu.gpr[k] = v as u64;
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     let mut x = Fpu::load(cpu);
     let c = x.ctl();
     let m = i.mnemonic();
@@ -581,4 +610,230 @@ pub fn exec(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
     }
     x.store(cpu);
     Ok(())
+}
+
+fn xmm(cpu: &Cpu, r: Register) -> u128 {
+    let n = r as usize - Register::XMM0 as usize;
+    cpu.xmm[n][0] as u128 | (cpu.xmm[n][1] as u128) << 64
+}
+fn set_xmm(cpu: &mut Cpu, n: usize, v: u128) {
+    cpu.xmm[n] = [v as u64, (v >> 64) as u64];
+}
+
+/// The SSE4.2 string compares (pcmp[ie]str[im]).
+fn pcmpstr(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
+    use Mnemonic as M;
+    let m = i.mnemonic();
+    let explicit = matches!(m, M::Pcmpestri | M::Pcmpestrm | M::Vpcmpestri | M::Vpcmpestrm);
+    let index = matches!(m, M::Pcmpistri | M::Pcmpestri | M::Vpcmpistri | M::Vpcmpestri);
+    let imm = i.immediate(2) as u32;
+    let a = xmm(cpu, i.op_register(0));
+    let b = if i.op_kind(1) == OpKind::Memory { u128::from_le_bytes(rd(ea(cpu, i))) } else { xmm(cpu, i.op_register(1)) };
+    let words = imm & 1 != 0;
+    let signed = imm & 2 != 0;
+    let n = if words { 8 } else { 16 };
+    let el = |v: u128, k: u32| -> i64 {
+        if words {
+            let x = (v >> (16 * k)) as u16;
+            if signed { x as i16 as i64 } else { x as i64 }
+        } else {
+            let x = (v >> (8 * k)) as u8;
+            if signed { x as i8 as i64 } else { x as i64 }
+        }
+    };
+    let len = |v: u128| (0..n).find(|&k| el(v, k) == 0).unwrap_or(n);
+    let (la, lb) = if explicit {
+        // rax/rdx (eax/edx without REX.W), absolute values saturated at n.
+        let wide = matches!(i.code(), iced_x86::Code::Pcmpestri64_xmm_xmmm128_imm8 | iced_x86::Code::Pcmpestrm64_xmm_xmmm128_imm8 | iced_x86::Code::VEX_Vpcmpestri64_xmm_xmmm128_imm8 | iced_x86::Code::VEX_Vpcmpestrm64_xmm_xmmm128_imm8);
+        let get = |r: u64| -> u32 {
+            let v = if wide { r as i64 } else { r as i32 as i64 };
+            v.unsigned_abs().min(n as u64) as u32
+        };
+        (get(cpu.gpr[0]), get(cpu.gpr[2]))
+    } else {
+        (len(a), len(b))
+    };
+    let agg = (imm >> 2) & 3;
+    let mut res1: u32 = 0;
+    for j in 0..n {
+        let bv = j < lb;
+        let r = match agg {
+            0 => bv && (0..la).any(|k| el(a, k) == el(b, j)),
+            1 => bv && (0..la / 2 * 2).step_by(2).any(|k| el(a, k) <= el(b, j) && el(b, j) <= el(a, k + 1)),
+            2 => {
+                let av = j < la;
+                match (av, bv) {
+                    (false, false) => true,
+                    (true, true) => el(a, j) == el(b, j),
+                    _ => false,
+                }
+            }
+            _ => (0..n - j).all(|k| {
+                if k >= la {
+                    true
+                } else if j + k >= lb {
+                    false
+                } else {
+                    el(a, k) == el(b, j + k)
+                }
+            }),
+        };
+        res1 |= (r as u32) << j;
+    }
+    let all = (1u32 << n) - 1;
+    let res2 = match (imm >> 4) & 3 {
+        1 => !res1 & all,
+        3 => res1 ^ ((1u32 << lb) - 1),
+        _ => res1,
+    };
+    if index {
+        let idx = if res2 == 0 {
+            n
+        } else if imm & 0x40 != 0 {
+            31 - res2.leading_zeros()
+        } else {
+            res2.trailing_zeros()
+        };
+        cpu.gpr[1] = idx as u64;
+    } else {
+        let v: u128 = if imm & 0x40 != 0 {
+            (0..n).filter(|j| res2 >> j & 1 != 0).fold(0u128, |acc, j| acc | if words { 0xffffu128 << (16 * j) } else { 0xffu128 << (8 * j) })
+        } else {
+            res2 as u128
+        };
+        set_xmm(cpu, 0, v);
+        if i.encoding() == iced_x86::EncodingKind::VEX {
+            cpu.ymm_hi[0] = [0, 0];
+        }
+    }
+    let f = &mut cpu.rflags;
+    *f &= !flag::ARITH;
+    *f |= ((res2 != 0) as u64 * flag::CF) | (((lb < n) as u64) * flag::ZF) | (((la < n) as u64) * flag::SF) | ((res2 & 1) as u64 * flag::OF);
+    Ok(())
+}
+
+/// AMD's SSE4a insertq and extrq: a bit field in the low quadword.
+fn sse4a(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
+    let d = i.op_register(0) as usize - Register::XMM0 as usize;
+    let dv = xmm(cpu, i.op_register(0));
+    let (len, idx, src) = match (i.mnemonic(), i.op_count()) {
+        (Mnemonic::Insertq, 4) => (i.immediate(2) as u32 & 63, i.immediate(3) as u32 & 63, xmm(cpu, i.op_register(1))),
+        (Mnemonic::Insertq, _) => {
+            let s = xmm(cpu, i.op_register(1));
+            ((s >> 64) as u32 & 63, (s >> 72) as u32 & 63, s)
+        }
+        (_, 3) => (i.immediate(1) as u32 & 63, i.immediate(2) as u32 & 63, 0),
+        _ => {
+            let s = xmm(cpu, i.op_register(1));
+            (s as u32 & 63, (s >> 8) as u32 & 63, 0)
+        }
+    };
+    let len = if len == 0 { 64 } else { len };
+    let mask = if len == 64 { u64::MAX } else { (1u64 << len) - 1 };
+    let lo = dv as u64;
+    let v = if i.mnemonic() == Mnemonic::Insertq {
+        let field = (src as u64 & mask).wrapping_shl(idx);
+        let m = mask.wrapping_shl(idx);
+        (lo & !m) | (field & m)
+    } else {
+        (lo >> idx) & mask
+    };
+    // (The upper quadword is undefined after both; it is left as it was.)
+    set_xmm(cpu, d, (dv & !(u64::MAX as u128)) | v as u128);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insertq_extrq() {
+        let run = |bytes: &[u8], cpu: &mut Cpu| {
+            let i = Decoder::with_ip(64, bytes, 0, DecoderOptions::NONE).decode();
+            exec(cpu, &i).unwrap();
+        };
+        let mut cpu = Cpu::default();
+        cpu.xmm[3] = [0x1111_2222_3333_4444, 0x55];
+        cpu.xmm[4] = [0xabcd, 0];
+        // insertq xmm3, xmm4, 16, 8: bits 8-23 from xmm4's low 16.
+        run(&[0xf2, 0x0f, 0x78, 0xdc, 16, 8], &mut cpu);
+        assert_eq!(cpu.xmm[3], [0x1111_2222_33ab_cd44, 0x55]);
+        // extrq xmm3, 8, 4: bits 4-11.
+        run(&[0x66, 0x0f, 0x78, 0xc3, 8, 4], &mut cpu);
+        assert_eq!(cpu.xmm[3][0], 0xd4);
+    }
+
+    #[test]
+    fn cpuid_and_tsc() {
+        let v = cpuid(0, 0);
+        assert_eq!(&[v[1], v[3], v[2]].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()[..], b"AuthenticAMD");
+        let name: Vec<u8> = (0x8000_0002..=0x8000_0004).flat_map(|l| cpuid(l, 0)).flat_map(|w| w.to_le_bytes()).collect();
+        assert!(name.starts_with(b"AMD Zen 2"));
+        assert_eq!(name.len(), 48);
+        let (a, b) = (tsc(), tsc());
+        assert!(b >= a);
+        let t0 = tsc();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let ms = (tsc() - t0) as f64 / 1e6;
+        assert!((19.0..40.0).contains(&ms), "{ms} ms");
+    }
+}
+
+/// The guest's time-stamp counter: a 1 GHz count (what the native runtime reports as the TSC
+/// frequency), from the host's system counter.
+pub fn tsc() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let (cnt, frq): (u64, u64);
+        unsafe {
+            std::arch::asm!("isb", "mrs {c}, cntvct_el0", "mrs {f}, cntfrq_el0", c = out(reg) cnt, f = out(reg) frq);
+        }
+        ((cnt as u128 * 1_000_000_000) / frq as u128) as u64
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }
+}
+
+/// cpuid (eax, ebx, ecx, edx) for leaf `l`, subleaf `s`: an AMD Zen 2 (the PS5's core)
+/// advertising what the translator implements: SSE to SSE4.2 and SSE4a, AVX, AVX2, FMA, F16C,
+/// BMI1/2, LZCNT, POPCNT, MOVBE, CMPXCHG16B, x87.
+pub fn cpuid(l: u32, s: u32) -> [u32; 4] {
+    let s4 = |t: &[u8; 12]| [u32::from_le_bytes(t[0..4].try_into().unwrap()), u32::from_le_bytes(t[4..8].try_into().unwrap()), u32::from_le_bytes(t[8..12].try_into().unwrap())];
+    match l {
+        0 => {
+            // "AuthenticAMD" in ebx, edx, ecx.
+            let v = s4(b"AuthenticAMD");
+            [0xd, v[0], v[2], v[1]]
+        }
+        1 => {
+            // Family 17h; ecx: SSE3, PCLMUL, SSSE3, FMA, CX16, SSE4.1, SSE4.2, MOVBE, POPCNT,
+            // AES, XSAVE, OSXSAVE, AVX, F16C; edx: FPU, TSC, CX8, CMOV, CLFLUSH, MMX, FXSR, SSE,
+            // SSE2, HTT.
+            let ecx = 1 | 1 << 1 | 1 << 9 | 1 << 12 | 1 << 13 | 1 << 19 | 1 << 20 | 1 << 22 | 1 << 23 | 1 << 25 | 1 << 26 | 1 << 27 | 1 << 28 | 1 << 29;
+            let edx = 1 | 1 << 4 | 1 << 8 | 1 << 15 | 1 << 19 | 1 << 23 | 1 << 24 | 1 << 25 | 1 << 26 | 1 << 28;
+            [0x0084_0f10, 0x0010_0800, ecx, edx]
+        }
+        7 if s == 0 => {
+            // ebx: BMI1, AVX2, BMI2.
+            [0, 1 << 3 | 1 << 5 | 1 << 8, 0, 0]
+        }
+        0xd if s == 0 => [0x7, 0x340, 0, 0x340],
+        0xd if s == 1 => [0x1, 0, 0, 0],
+        0x8000_0000 => [0x8000_0008, 0, 0, 0],
+        // ecx: LAHF in 64-bit mode, ABM (LZCNT), SSE4a, prefetchw; edx: syscall, NX, RDTSCP,
+        // long mode.
+        0x8000_0001 => [0x0084_0f10, 0, 1 | 1 << 5 | 1 << 6 | 1 << 8, 1 << 11 | 1 << 20 | 1 << 27 | 1 << 29],
+        0x8000_0002..=0x8000_0004 => {
+            let name = *b"AMD Zen 2 (PS5, translated)\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+            let k = (l - 0x8000_0002) as usize * 16;
+            let w = |o: usize| u32::from_le_bytes(name[k + o..k + o + 4].try_into().unwrap());
+            [w(0), w(4), w(8), w(12)]
+        }
+        0x8000_0008 => [0x3030, 0, 7, 0],
+        _ => [0; 4],
+    }
 }

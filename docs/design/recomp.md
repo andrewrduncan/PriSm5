@@ -151,9 +151,12 @@ back (`glue::call_host`, the path HLE bridges will use too).
 ## Plan
 
 1. **Analysis** (done): `recomp inventory`.
-2. **Instruction coverage**: the lifter for every mnemonic the title uses (390 in eboot.bin),
-   tested against x86 itself: each instruction run under Rosetta in an x86 test process and its
-   translation run natively, with the same random inputs, results compared.
+2. **Instruction coverage** (done 2026-12-18): every instruction of DeS's modules but the
+   branches translates (`recomp coverage`: 7.03M in eboot.bin, libc.prx, libSceNpCppWebApi.prx);
+   `recomp difftest --module all` passes every form it can run alone (442 mnemonics, 5,606
+   forms, 269k states). The x87, SSE4.2 string compares, SSE4a, cpuid and rdtsc go through
+   the interpreter. `cpuid` describes a Zen 2 with what we translate; the guest TSC counts at
+   1 GHz (the native runtime's `sceKernelGetTscFrequency` must say so).
 3. **Whole-module translation**: functions, jump tables, the PLT, the per-title cache on disk.
 4. **The native runtime**: the runtime building for aarch64-apple-darwin with the title running
    (the `mac-gpu-process` branch builds the GPU-only modes already), guest memory moved up, the

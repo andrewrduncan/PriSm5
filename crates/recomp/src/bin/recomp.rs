@@ -32,11 +32,40 @@ fn game_modules(src: &Path) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Translates every instruction of the game's modules but the branches, calls and returns
+/// (step 3's), and reports what does not translate.
+fn coverage(src: &Path) -> Result<(), String> {
+    use iced_x86::FlowControl;
+    let mut fails: std::collections::BTreeMap<String, (usize, String)> = Default::default();
+    let mut total = 0usize;
+    for m in game_modules(src)? {
+        let img = recomp::image::Image::from_file(read_module(src, &m)?).map_err(|e| format!("{m}: {e}"))?;
+        for i in img.instructions().map_err(|e| format!("{m}: {e}"))? {
+            if i.flow_control() != FlowControl::Next {
+                continue;
+            }
+            total += 1;
+            let mut a = recomp::a64::Asm::new();
+            if let Err(e) = recomp::lift::Lifter::new(&mut a, recomp::state::flag::ARITH).lift(&i) {
+                let f = fails.entry(format!("{:?}", i.code())).or_insert((0, format!("{i}: {}", e.0)));
+                f.0 += 1;
+            }
+        }
+    }
+    let n: usize = fails.values().map(|f| f.0).sum();
+    println!("{total} instructions (not control flow), {n} not translated");
+    for (c, (k, ex)) in &fails {
+        println!("  {k:>7} {c}: {ex}");
+    }
+    Ok(())
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let r = match a.first().map(String::as_str) {
         Some("inventory") if a.len() >= 2 => inventory(Path::new(&a[1]), a.get(2).map_or("eboot.bin", String::as_str)),
         Some("difftest") if a.len() >= 2 => difftest(&a[1..]),
+        Some("coverage") if a.len() >= 2 => coverage(Path::new(&a[1])),
         Some("lift") if a.len() >= 2 => lift_hex(&a[1..]),
         _ => Err("usage: recomp inventory <game archive|folder|module> [module path]\n       recomp difftest <game> [--module M] [--only MNEMONIC] [--per N] [--states N] [--seed N] [--oracle PATH]".into()),
     };
