@@ -89,7 +89,7 @@ pub const COMMANDS: &[&str] = &[
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
     "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
-    "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
+    "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
     "vmas", "memscan", "panel", "fds", "quit",
@@ -762,6 +762,33 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // each entry checked against the live import windows.
                 info!("control: ptaudit at flip {flip}: {}; {}", gpu::exec::pt_audit(), gpu::pagetable::audit_outside());
                 Ok(())
+            }
+            "cardmem" => {
+                // Diagnosis: `cardmem <hex address> <hex length>`: the card's copy of guest memory
+                // (the mirror) and guest memory itself, into card-<address>.bin and
+                // mem-<address>.bin in the run directory, and how many of their 4-byte words
+                // differ. (Memory the card wrote differs rightly where nothing brought it back.)
+                let hex = |s: Option<&str>| s.and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+                match (hex(parts.next()), hex(parts.next())) {
+                    (Some(a), Some(n)) if a % 4 == 0 && n % 4 == 0 && n > 0 && n <= 16 << 20 => {
+                        if !gpu::fe2::in_span(a, n) || !gpu::resident::backed_now(a, n) {
+                            Err(format!("{a:#x}+{n:#x} has no copy on the card"))
+                        } else if !gpu::cp::guest_readable(a, n) {
+                            Err(format!("{a:#x}+{n:#x} is not readable memory"))
+                        } else if let Some(dir) = crate::run_dir() {
+                            gpu::resident::readback_now(a, n).and_then(|card| {
+                                let own = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) }.to_vec();
+                                let odd: Vec<usize> = card.chunks_exact(4).zip(own.chunks_exact(4)).enumerate().filter(|(_, (c, o))| c != o).map(|(i, _)| i * 4).collect();
+                                info!("control: cardmem {a:#x}+{n:#x} at flip {flip}: {} of {} words differ{}", odd.len(), n / 4, odd.first().map_or(String::new(), |o| format!(", the first at {:#x}", a + *o as u64)));
+                                std::fs::write(dir.join(format!("card-{a:x}.bin")), &card).map_err(|e| e.to_string())?;
+                                std::fs::write(dir.join(format!("mem-{a:x}.bin")), &own).map_err(|e| e.to_string())
+                            })
+                        } else {
+                            Err("no run directory".into())
+                        }
+                    }
+                    _ => Err("usage: cardmem <hex address> <hex length up to 0x1000000>, both multiples of 4".into()),
+                }
             }
             "decalwait" => {
                 // `decalwait off|on|sub` (A/B, `cullread::DECAL_WAIT`): the title's walks of the
