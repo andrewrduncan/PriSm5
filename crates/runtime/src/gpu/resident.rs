@@ -2040,6 +2040,26 @@ pub fn mirror_cold_bytes(flips: u32) -> u64 {
         .sum()
 }
 
+/// The mirror's backed bytes over guest memory an import also maps (`ST_HOST` on the page's
+/// first 4 KiB): held twice, once in the mirror and once by the import (`tune residency`'s census,
+/// docs/design/texture-residency.md 3.7). A page partly host counts whole: an upper bound.
+pub fn mirror_host_bytes() -> u64 {
+    let Some(m) = MIRROR.get() else { return 0 };
+    let mut n = 0;
+    for (w, b) in m.backed.iter().enumerate() {
+        let mut bits = b.load(Ordering::Relaxed);
+        while bits != 0 {
+            let i = bits.trailing_zeros() as u64;
+            bits &= bits - 1;
+            let at = MIRROR_BASE + (w as u64 * 64 + i) * m.page;
+            if (0..m.page / PAGE).any(|k| state(at + k * PAGE) & ST_HOST != 0) {
+                n += m.page;
+            }
+        }
+    }
+    n
+}
+
 /// `take_page`'s answer while another thread makes the spare block under pressure: `back_in` then
 /// waits for it with the backing's lock released (`SPARE_WAIT`) and claims on.
 const SPARE_BUSY: &str = "vkAllocateMemory (mirror block): the spare block is still being made";

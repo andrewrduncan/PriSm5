@@ -4065,7 +4065,7 @@ fn stream() {
         let mib = |b: u64| b >> 20;
         let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
         crate::info!(
-            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} (unused 5 s {}, not in block views {}) mirror {} (unused 5 s {}) slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; GPU-written moved there {} ({} MiB, {} not), used there within 2 flips {} MiB; stand-ins {} ({} MiB now; reserve full {}, none possible {}, past a flip's {}, made whole {}, put off {}, not for its kind {}, too large for the room {}); lock {} us",
+            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} (unused 5 s {}, not in block views {}) mirror {} (unused 5 s {}, over imports {}) slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; GPU-written moved there {} ({} MiB, {} not), used there within 2 flips {} MiB; stand-ins {} ({} MiB now; reserve full {}, none possible {}, past a flip's {}, made whole {}, put off {}, not for its kind {}, too large for the room {}); lock {} us",
             mib(raw),
             mib(budget),
             mib(st.held[0]),
@@ -4079,6 +4079,7 @@ fn stream() {
             mib(st.held[4]),
             mib(super::resident::mirror_bytes().unwrap_or(0)),
             mib(super::resident::mirror_cold_bytes(st.flips_5s.min(u32::MAX as u64) as u32)),
+            mib(super::resident::mirror_host_bytes()),
             mib(super::exec::slot_device_bytes()),
             st.held[2],
             mib(room),
