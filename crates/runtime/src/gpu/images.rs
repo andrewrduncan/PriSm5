@@ -2896,11 +2896,6 @@ impl UseStamp {
         self.0.used.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Sets the use stamp to `frame`, earlier or not (an image made again with what was known of
-    /// the one it replaces: `Images::move_written`).
-    fn set(&self, frame: u64) {
-        self.0.used.store(frame, std::sync::atomic::Ordering::Relaxed);
-    }
 
     /// Notes that a draw writes the image as an attachment in `frame` (one
     /// store per image and frame; racing threads may lose a frame's bit).
@@ -9124,8 +9119,11 @@ impl Images {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
         });
         self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
-        // (Its planes are noted again at its next bind as a target.)
-        self.planes.drop_image(&old);
+        // (Its planes are noted again at its next bind as a target; moved whole, the same key, they
+        // stay: a fill before that bind is still mapped to its depth or stencil plane.)
+        if layers != old.layers {
+            self.planes.drop_image(&old);
+        }
         for v in self.stencil_of.values_mut() {
             if *v == old {
                 *v = new_key;
@@ -10834,11 +10832,17 @@ impl Images {
     /// Whether it is where it was asked to be (None: no such image).
     fn move_written(&mut self, key: ImageKey, system: bool) -> Result<Option<bool>, String> {
         let Some(i) = self.map.get(&key) else { return Ok(None) };
-        let (span, layout, mip_gens, block_gen, overwritten, writer, write_gen, used) = (i.span, i.layout, i.mip_gens.clone(), i.block_gen, i.overwritten, i.writer, i.write_gen, i.used.get());
+        // (Not one in a block view's placement, either side: a placed view's contents are in its
+        // texture, and a texture's placed views are views of its memory; a copy of either is stale.)
+        if self.placed.contains_key(&key) || self.copied.contains_key(&key) || self.placed.values().any(|p| p.0 == key) {
+            return Ok(None);
+        }
+        let (span, layout, mip_gens, block_gen, overwritten, writer, write_gen, used) = (i.span, i.layout, i.mip_gens.clone(), i.block_gen, i.overwritten, i.writer, i.write_gen, i.used);
         self.remake(key, key.layers, Some(system))?;
         let Some(i) = self.map.get_mut(&key) else { return Ok(None) };
         (i.span, i.layout, i.mip_gens, i.block_gen, i.overwritten, i.writer, i.write_gen) = (span, layout, mip_gens, block_gen, overwritten, writer, write_gen);
-        i.used.set(used);
+        // (Its use and draw history both: the stamps themselves.)
+        i.used = used;
         Ok(Some(<hal::B as hal::Backend>::in_system(&i.mem) == system))
     }
 
@@ -10847,7 +10851,8 @@ impl Images {
     /// moved to system memory with their contents (`move_written`) until `want` bytes are out,
     /// `DEMOTE_MAX` a call at most. Their contents stay exact, and the image stays the cache's
     /// (what is known of it, the writes over its guest bytes), so a later use reads it there; none
-    /// with GPU-written blocks, still watching guest memory (`source`: an image made again
+    /// with GPU-written blocks, in a block view's placement (either side: its contents or memory are
+    /// another image's), still watching guest memory (`source`: an image made again
     /// has none), 3D, or past what system memory takes. Under the cache's lock, so no
     /// recording can take one while it moves; unused that long, no batch in flight names one.
     /// Returns the video memory freed.
