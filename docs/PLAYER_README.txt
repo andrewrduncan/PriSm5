@@ -36,13 +36,18 @@ requirements" for what was measured and what is estimated.
 Getting started
 ---------------
 1. Unpack this zip into a folder, for example C:\Games\PriSm5.
-2. Start prism5-launcher.exe. If Windows says "Windows protected your PC", click
+2. Start prism5-os.exe (PriSm5 OS). If Windows says "Windows protected your PC", click
    "More info", then "Run anyway". The programs are not code-signed.
-3. On the Game page, choose the game folder (Folder...) or a .zar archive of it
-   (.zar file...). The launcher checks it and says what is missing.
-4. Click Play. The first time, the launcher prepares the game's shaders before the game
-   starts. This takes about an hour once on a fast PC, longer on others (the Shaders page
-   says how long). You can turn it off on the Shaders page.
+3. Choose the folder that holds your games: game folders, .zar archives of them, or debug
+   (fake) .pkg packages (retail packages and patch images do not work). PriSm5 OS shows each
+   game as a tile; a game it cannot use is greyed out with the reason.
+4. Choose the game and press Cross / A (or Enter) to play. To prepare its shaders ahead (about
+   an hour once on a fast PC, longer on others), open the game's options first (Triangle / Y,
+   or Tab) and choose Prepare shaders.
+
+PriSm5 OS works with a controller, the keyboard or the mouse: the d-pad or arrow keys move,
+Cross / A or Enter chooses, Circle / B or Escape goes back, Triangle / Y or Tab opens a game's
+options and Options / Menu or F1 opens Settings.
 
 
 Controls
@@ -79,8 +84,8 @@ and B cancels.
 PC settings
 -----------
 The port adds nothing to the game's own menus. Its settings (window mode, resolution, render
-scale, Anti-Aliasing / Upscaler, Upscaling, frame rate limit and the rest) are set in the
-launcher's Display page before the game starts, and are kept in pcsettings.txt in the
+scale, Anti-Aliasing / Upscaler, Upscaling, frame rate limit and the rest) are set in
+PriSm5 OS (Settings > Display settings) before the game starts, and are kept in pcsettings.txt in the
 settings folder. A Settings panel in the game's window is in progress. F11 or Alt+Enter
 switches between window and fullscreen.
 
@@ -99,8 +104,8 @@ stay sharp while the camera moves. Game's Blur uses the game's own Motion Blur s
 smears every camera move. Reduced Blur keeps a tenth of it.
 
 DLSS needs one more file. NVIDIA's nvngx_dlss.dll is under NVIDIA's own license and does not
-come with the port. On the launcher's Display page, "Download DLSS..." fetches it from NVIDIA's
-DLSS SDK on GitHub once you accept NVIDIA's license, and checks it. You can also copy your own
+come with the port. In PriSm5 OS, Settings > Display settings > Download NVIDIA's DLSS file
+fetches it from NVIDIA's DLSS SDK on GitHub once you accept NVIDIA's license, and checks it. You can also copy your own
 into the "upscalers" folder beside prism5.exe. Games with DLSS have the file in their
 installation folder. Then DLSS appears in the Anti-Aliasing list. XeSS and
 FSR are in the "upscalers" folder already. Each library is checked for its maker's digital
@@ -122,48 +127,44 @@ the screen for the same number of refreshes, so motion stays even:
   screen has G-Sync or FreeSync.
 
 
-The launcher
-------------
-- Game: the game folder or its .zar archive and its check, Compress to .zar (see "Saving disk
-  space"), what your PC brings, and safe mode for the next start.
-- Display: window mode, monitor, fullscreen resolution and refresh rate, render scale and
-  frame rate limit for the next start.
-  Safe mode starts the game in a window with the default settings and without an upscaler. Use
-  it when the game does not start.
-- Shaders: prepares the game's shaders ahead. Without them the game compiles each shader the
-  first time it needs it. An object can then be missing for a moment, and some compiles make
-  play stutter. Prepared shaders make the stutters much shorter, but some remain on first
-  visits. They hold for one graphics card and driver. After a graphics driver update or a port
-  update, the launcher compiles them again without the game playing again. Some drivers stop
-  taking prepared shaders after Windows events. The launcher notices this when it starts and
-  compiles them again too. On battery, Play starts the game without preparing, and a
-  preparation stops when the battery runs low. If preparing cannot finish on your PC, the
-  Shaders page says why, and Play starts the game.
+PriSm5 OS
+---------
+- A game's options (Triangle / Y, or Tab): Play; Install as an app (a copy of the game with
+  its own Start menu entry); Add to Steam (as a non-Steam game, with the game's art; Steam is
+  closed and opened again for it, after asking); Prepare shaders; Saves; Convert to .zar (see
+  "Saving disk space"); and whether you own the game and its add-on content.
+- Prepare shaders: compiles the game's shaders ahead. Without them the game compiles each
+  shader the first time it needs it. An object can then be missing for a moment, and some
+  compiles make play stutter. Prepared shaders make the stutters much shorter, but some remain
+  on first visits. They hold for one graphics card and driver. Preparing runs in the
+  background and can be stopped and resumed; "Prepare automatically after an update" prepares
+  again after a port update.
 - Saves: the save folder and the backups the game makes. The game copies each save before a
-  session first changes it. "Restore..." puts a backup back. The save as it is now is kept
-  as a backup first. "Import saves..." brings saves made elsewhere: choose the folder that
-  holds them, such as a decrypted PS5 save or another program's own folder.
-  The saves they replace are kept as backups. Saves copied into the save folder by hand are
-  imported at the game's next start too.
+  session first changes it. Restore puts a backup back. The save as it is now is kept as a
+  backup first. "Import saves..." brings saves made elsewhere: choose the folder that holds
+  them, such as a decrypted PS5 save or another program's own folder. The saves they replace
+  are kept as backups. Saves copied into the save folder by hand are imported at the game's
+  next start too.
+- Settings (Options / Menu, or F1): the games folder, the saves folder, Start games
+  fullscreen, Display settings (window mode, resolution and refresh rate, upscaler, render
+  resolution, frame rate limit, the settings suggested for your PC, Reset settings, and the
+  DLSS download), This computer, Shader cache folder (move prepared shaders and logs to another
+  drive), Open logs and Uninstall PriSm5.
 - Reset settings puts the PC settings, display choices and key bindings back to their
   defaults. The old files are kept as .bak files.
-- Open logs opens the logs folder with the newest session's folder selected. The launcher's own
-  quick checks keep their logs in its checks folder.
 
 
 Saving disk space
 -----------------
-The launcher can pack the game folder into one .zar archive, which the game reads in place.
+PriSm5 OS can pack a game folder or .pkg into one .zar archive, which the game reads in place.
 With the tested copy the archive takes 54 GB instead of the folder's 82 GB.
 
-1. On the Game page, with the game folder chosen, click "Compress to .zar..." and choose where
-   to save the archive. That drive needs about two thirds of the folder's size free.
-2. Wait. On the tested PC it took about 3 to 4 minutes. You can stop it, and closing the
-   launcher stops it too. An unfinished archive is removed.
-3. When it is done, the launcher offers to play from the archive. Prepared shaders, settings
-   and saves carry over.
-4. Once the game runs from the archive, delete the game folder yourself to free its space. Keep
-   it if you want to switch back with "Folder...".
+1. In the game's options choose "Convert to .zar". The archive is made beside the game, so
+   that drive needs about two thirds of the folder's size free.
+2. Wait. On the tested PC it took about 3 to 4 minutes. You can stop it, and quitting PriSm5
+   OS stops it too. An unfinished archive is removed.
+3. When it is done, PriSm5 OS asks whether to keep the original or delete it. The archive
+   takes the game's place in the list; prepared shaders, settings and saves carry over.
 
 What you trade, measured on the tested PC (both copies on the same NVMe drive): the game starts
 about 2 seconds sooner from the archive, and a level's first load in a session is the same or
@@ -186,9 +187,8 @@ When something goes wrong
 The game tells you when it cannot go on, for example when the graphics card stops responding.
 It then closes and names its log folder. Please report the problem on the project's GitHub
 issues page and attach that session's log folder (prism5.log, and crash.txt when there is
-one). If the game does not start at all, try safe mode in the launcher. For a problem with the
-shader preparation, attach the whole logs folder (Open logs): launcher.log and a folder for
-each of its steps.
+one). If the game does not start at all, try "Play in safe mode" in the game's options. For a
+problem with the shader preparation, attach the whole logs folder (Settings > Open logs).
 
 
 System requirements

@@ -458,6 +458,11 @@ pub mod mark {
 
 // ---- memory ----
 
+/// The device-local heap a card of 16 GB or more has at least: part of its memory is the driver's
+/// and the firmware's (an RX 9070 XT reports 16,304 MiB, so a test for 16 GiB took it for a
+/// small card).
+pub(crate) const BIG_CARD: u64 = 15 << 30;
+
 /// Bytes of GPU memory the game may use.
 pub fn card_size() -> u64 {
     G::card_size()

@@ -93,7 +93,7 @@ Any other PS5 game can be chosen, but it is untested.
 - **How far it gets:** the boot movies, the brightness screen, the difficulty and graphics setup screens, and the opening cutscene, whose characters and scenery now have their right shapes. It ran for 300 seconds without losing the graphics card. The title menu has not been reached. A crash at the start, over a sound stream whose header names a layout the decoder does not know, is fixed (2026-12-17).
 - **Frame rate:** 1 to 6 fps in the opening cutscene on the Radeon 8060S (2026-12-16). Three runs of 137 seconds on 2026-12-17 reached the opening cutscene with no errors, at 2 to 3 fps.
 - **Known problems:** the sky is black, the mountains are flat grey, and the characters are only partly lit. Tessellated geometry is skipped, and five shader programs are refused. Some runs freeze for good in the opening cutscene (about one run in nine: 5 of 45 on 2026-12-17, with older and newer builds alike): the game waits for one of its own jobs that never finishes, and the cause is not known.
-- **Builds:** `29ef23c7`; the graphics notes are from `df0305da` (a development commit). It needs its base edition marked as owned on the setup app's Game page ([Linux guide](linux.md)).
+- **Builds:** `29ef23c7`; the graphics notes are from `df0305da` (a development commit). It needs its base edition marked as owned in its options in PriSm5 OS ([Linux guide](linux.md)).
 
 ### SAROS
 

@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.3.0
+
+### PriSm5 OS is PriSm5's one app
+
+- PriSm5 OS takes in the setup app and, on Windows, the launcher: every package now holds
+  PriSm5 OS and the game (`prism5-os.exe` and `prism5.exe` on Windows, PriSm5 OS.app on macOS,
+  `prism5-os` and `prism5` on Linux). `prism5-setup` and `prism5-launcher.exe` are gone.
+- A game's options: **Install as an app** (a Mac app, a Linux app-menu entry or a Windows
+  Start menu entry, with its own copy of the game, Compact or Folder copy), **Add to Steam**
+  (a non-Steam game with the game's icon and background; it starts the installed app, or plays
+  the copy in place with `prism5-os --play`; Steam is closed and reopened for it after asking),
+  **Prepare shaders** (progress, stop and resume, threads, level tour, prepare after an update),
+  **Saves** (restore backups, import, open the folders) and ownership of add-on content.
+- Settings: the saves folder shared by every way of playing, **Display settings** (window mode,
+  resolution and refresh rate, upscaler, render resolution, frame rate cap, settings suggested
+  for this computer, reset), **This computer**, Open logs. On Windows also the NVIDIA DLSS
+  download, moving the shader cache folder, and Uninstall PriSm5.
+- Lists move with the controller and keyboard: choices change with left and right.
+- Windows: PriSm5 OS starts games (with `--app`), reads controllers through SDL3 and comes back
+  to the front when a game ends.
+- Command line: `--play`, `--check`, `--prepare`, `--convert`.
+
+## 0.2.0
+
+### PriSm5 OS
+
+- In the release packages: PriSm5 OS.app beside PriSm5.app on macOS, `prism5-os` beside the game
+  on Linux (not yet on Windows, where the game does not take `--app`). CI builds and tests it on
+  all three.
+- One copy at a time: starting it again brings the open one to the front.
+- The game row fills the screen before it scrolls, with arrows and a count when there are more
+  games than fit.
+- `.pkg` games (debug, "fake" packages of a full game) are listed with their art and play in
+  place, and a folder or `.pkg` game can be converted to a `.zar` (Triangle, then Convert to
+  .zar), checked byte for byte, with the choice to keep or delete the original.
+- When a game started from PriSm5 OS ends, PriSm5 OS comes back to the front (macOS too).
+- Start games fullscreen only chooses how a game opens: its Window Mode setting still changes it.
+
+### In the game
+
+- The in-game menu opens on a Quit tab (Quit Game, or Quit to PriSm5 OS, and Return to Game,
+  with a confirmation); L1 and R1 switch to Settings.
+- macOS: Window Mode offers Fullscreen (the display taken directly, no Space) beside Borderless
+  Fullscreen and Windowed.
+- `.pkg` packages are read in place everywhere a `.zar` is: the setup app, its check, and the
+  game (`prism5-setup --convert` makes a `.zar` from a folder or package). The package reader is
+  PriSm5's own, in Rust (crates/ps5pkg); its sources are credited in THIRD_PARTY.md.
+
+### Games and the shared layer
+
+- Movies: H.264 with B-frames, levels above 5.2, and movies named relative to the engine's
+  folder.
+- Functions and imports newer games need (GTA 6, SAROS), sound queue and AJM fixes, and PlayGo
+  chunks read from the package.
+- GPU: many command processor, memory and texture fixes and speedups; Metal draws NGG primitive
+  shaders as mesh pipelines. Linux builds can use profile-guided optimization.
+- Progress in SAROS, Ghost of Yotei, Marvel's Wolverine and STAR WARS Galactic Racer: see the
+  compatibility list.
+
 ## 0.1.0
 
 The first release of PriSm5. It runs PS5 games natively: on Linux and Windows through Vulkan,
@@ -22,6 +81,13 @@ tested on Windows hardware.
 - Saves page: saves by game, backups, restore, import, and where the saves are kept.
 - Prepare shaders: compiles a game's shaders in the background, with progress, time left, Stop
   and resume, so play starts without compile stutter.
+
+### PriSm5 OS
+
+- A console-style home screen for all your games (`prism5-os`, Linux first): a row of tiles with
+  each game's own icon and background from your copy, recently played first, Play and the game's
+  options with a controller, Settings for the games folder, a saves folder of each game's own,
+  and the PriSm5 program. The other way to play stays the setup app's one app per game.
 
 ### In the game
 
