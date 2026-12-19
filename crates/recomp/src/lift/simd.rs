@@ -12,7 +12,7 @@
 //! Vector memory accesses are not ordered (plain `ldr`/`str`): synchronisation in the code
 //! seen so far goes through general registers.
 
-use super::{Lifter, R, T0, T1, T2, T3, Unsupported, unsupported};
+use super::{Lifter, R, T0, T1, T2, T3, T5, Unsupported, unsupported};
 use crate::a64::{Cond, Size, ZR};
 use crate::state::{flag, host, off};
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
@@ -23,6 +23,8 @@ const V1: u32 = host::VT[1];
 const V2: u32 = host::VT[2];
 const V3: u32 = host::VT[3];
 const V4: u32 = host::VT[4];
+const V5: u32 = host::VT[5];
+const V6: u32 = host::VT[6];
 /// A consecutive pair for two-register table lookups.
 const VP: u32 = 30;
 
@@ -59,6 +61,11 @@ impl Lifter<'_> {
 
     fn vreg(i: &Instruction, k: u32) -> R<u32> {
         vnum(i.op_register(k)).map(host::xmm).ok_or_else(|| Unsupported(format!("{:?}: operand {k} not a vector register", i.code())))
+    }
+
+    /// The last register or memory operand.
+    fn last_vec(i: &Instruction) -> u32 {
+        (0..i.op_count()).rev().find(|&k| matches!(i.op_kind(k), OpKind::Register | OpKind::Memory)).unwrap_or(0)
     }
 
     fn hi_off(n: u32) -> i64 {
@@ -170,7 +177,7 @@ impl Lifter<'_> {
 
     /// `dest = f(src)` for each half (the source the last operand).
     fn unop(&mut self, i: &Instruction, f: impl Fn(&mut crate::a64::Asm, u32, u32)) -> R<()> {
-        let k = i.op_count() - 1;
+        let k = Self::last_vec(i);
         let halves = if Self::wide(i) { 2 } else { 1 };
         for h in 0..halves {
             let a = self.vsrc(i, k, h, V0)?;
@@ -376,6 +383,47 @@ impl Lifter<'_> {
                 Ok(())
             }
             M::Prefetchnta | M::Prefetcht0 | M::Prefetcht1 | M::Prefetcht2 | M::Prefetchw => Ok(()),
+            M::Vshufpd => self.vshufpd(i),
+            M::Vpermilpd => self.vpermilpd(i),
+            M::Vpmuludq => self.vpmuludq(i),
+            M::Vpsllvd => self.vshift_var(i, 2, 0),
+            M::Vpsllvq => self.vshift_var(i, 3, 0),
+            M::Vpsrlvd => self.vshift_var(i, 2, 1),
+            M::Vpsrlvq => self.vshift_var(i, 3, 1),
+            M::Vpsravd => self.vshift_var(i, 2, 2),
+            M::Vpshuflw => self.vpshuflhw(i, 0),
+            M::Vpshufhw => self.vpshuflhw(i, 4),
+            M::Vaddsubps => self.vaddsub(i, false),
+            M::Vaddsubpd => self.vaddsub(i, true),
+            M::Vhsubps => self.vhsub(i, false),
+            M::Vhsubpd => self.vhsub(i, true),
+            M::Vphaddd => self.binop(i, |a, d, x, y| a.addp_v(true, 2, d, x, y)),
+            M::Vphaddw => self.binop(i, |a, d, x, y| a.addp_v(true, 1, d, x, y)),
+            M::Vphsubd => self.vphsub(i, 2),
+            M::Vphsubw => self.vphsub(i, 1),
+            M::Vcvttpd2dq => self.vcvtpd2dq(i, true),
+            M::Vcvtpd2dq => self.vcvtpd2dq(i, false),
+            M::Vcvtdq2pd => self.vcvtdq2pd(i),
+            M::Vperm2f128 | M::Vperm2i128 => self.vperm2x128(i),
+            M::Vpermq | M::Vpermpd => self.vpermq(i),
+            M::Vpermd | M::Vpermps => self.vpermd(i),
+            M::Vpmulhw => self.vpmulh(i, true),
+            M::Vpmulhuw => self.vpmulh(i, false),
+            M::Vpmulhrsw => self.vpmulhrsw(i),
+            M::Vpmaddwd => self.vpmaddwd(i),
+            M::Vpmaddubsw => self.vpmaddubsw(i),
+            M::Vpsignb => self.vpsign(i, 0),
+            M::Vpsignw => self.vpsign(i, 1),
+            M::Vpsignd => self.vpsign(i, 2),
+            M::Vpabsb => self.unop(i, |a, d, x| a.abs_v(true, 0, d, x)),
+            M::Vpabsw => self.unop(i, |a, d, x| a.abs_v(true, 1, d, x)),
+            M::Vdppd => self.vdppd(i),
+            M::Vpmaskmovd | M::Vmaskmovps => self.vmaskmov(i, 2),
+            M::Vpmaskmovq | M::Vmaskmovpd => self.vmaskmov(i, 3),
+            M::Vcvtph2ps => self.vcvtph2ps(i),
+            M::Vpsadbw => self.vpsadbw(i),
+            M::Vphminposuw => self.vphminposuw(i),
+            M::Vstmxcsr | M::Vldmxcsr => self.mxcsr(i),
             _ => return None,
         };
         Some(r)
@@ -719,23 +767,10 @@ impl Lifter<'_> {
         let dbl = matches!(i.mnemonic(), Mnemonic::Vcvttsd2si | Mnemonic::Vcvtsd2si);
         let trunc = matches!(i.mnemonic(), Mnemonic::Vcvttss2si | Mnemonic::Vcvttsd2si);
         let g = super::gpr(i.op_register(0)).unwrap();
-        let x64 = g.bits == 64;
         let x = self.vsrc(i, 1, 0, V0)?;
-        let src = if trunc {
-            x
-        } else {
-            self.a.frint_s(dbl, 5, V1, x);
-            V1
-        };
-        self.a.fcvtzs_s(dbl, x64, T0, src);
-        // In range: -2^(n-1) <= x < 2^(n-1), by the truncated value's round trip: converting
-        // back gives the same value unless it saturated (or x was NaN).
         let saved = self.save_nzcv(flag::ARITH);
-        self.a.frint_s(dbl, 3, V2, src);
-        self.a.scvtf_s(dbl, x64, V3, T0);
-        self.a.fcmp_s(dbl, V2, V3);
-        self.a.mov_imm(x64, T1, if x64 { 1 << 63 } else { 1 << 31 });
-        self.a.csel(x64, g.host, T0, T1, Cond::Eq);
+        self.cvt_to_int(dbl, g.bits == 64, x, 0, trunc, T0);
+        self.a.mov(g.bits == 64, g.host, T0);
         self.restore_nzcv(saved, flag::ARITH);
         Ok(())
     }
@@ -802,7 +837,7 @@ impl Lifter<'_> {
 
     fn vpermil_imm(&mut self, i: &Instruction) -> R<()> {
         if i.op_kind(2) == OpKind::Register || i.op_kind(2) == OpKind::Memory {
-            return unsupported(i, "vpermilps by vector");
+            return self.vpermilps_var(i);
         }
         let imm = i.immediate(2) as u32;
         let halves = if Self::wide(i) { 2 } else { 1 };
@@ -1281,10 +1316,507 @@ impl Lifter<'_> {
     }
 }
 
+impl Lifter<'_> {
+    fn vshufpd(&mut self, i: &Instruction) -> R<()> {
+        let imm = i.immediate(3) as u32;
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let y = self.vsrc(i, 2, h, V1)?;
+            self.a.ins_elem(3, V2, 0, x, (imm >> (2 * h)) & 1);
+            self.a.ins_elem(3, V2, 1, y, (imm >> (2 * h + 1)) & 1);
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    fn vpermilpd(&mut self, i: &Instruction) -> R<()> {
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        let var = matches!(i.op_kind(2), OpKind::Register | OpKind::Memory);
+        let imm = if var { 0 } else { i.immediate(2) as u32 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            if var {
+                // Bit 1 of each control element picks the element.
+                let c = self.vsrc(i, 2, h, V1)?;
+                self.a.shl_v(true, 3, V4, c, 62);
+                self.a.sshr_v(true, 3, V4, V4, 63);
+                self.a.dup_elem(true, 3, V3, x, 1);
+                self.a.dup_elem(true, 3, V2, x, 0);
+                self.a.bit_v(true, V2, V3, V4);
+            } else {
+                self.a.ins_elem(3, V2, 0, x, (imm >> (2 * h)) & 1);
+                self.a.ins_elem(3, V2, 1, x, (imm >> (2 * h + 1)) & 1);
+            }
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// Byte indices for word lookups: each word of `c` (masked by `mask`) times 4, replicated
+    /// over the word's bytes plus 0, 1, 2, 3; into `d` (V3, V4 used).
+    fn word_bytes(&mut self, d: u32, c: u32, mask: u32) {
+        self.a.mov_imm(false, T0, mask as u64);
+        self.a.dup_gen(true, 2, V3, T0);
+        self.a.and_v(true, d, c, V3);
+        self.a.mov_imm(false, T0, 0x0404_0404);
+        self.a.dup_gen(true, 2, V3, T0);
+        self.a.mul_v(true, 2, d, d, V3);
+        self.a.mov_imm(false, T0, 0x0302_0100);
+        self.a.dup_gen(true, 2, V3, T0);
+        self.a.add_v(true, 0, d, d, V3);
+    }
+
+    fn vpermilps_var(&mut self, i: &Instruction) -> R<()> {
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let c = self.vsrc(i, 2, h, V1)?;
+            self.word_bytes(V4, c, 3);
+            self.a.tbl(true, 1, V2, x, V4);
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    fn vpmuludq(&mut self, i: &Instruction) -> R<()> {
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let y = self.vsrc(i, 2, h, V1)?;
+            self.a.xtn(false, 3, V3, x);
+            self.a.xtn(false, 3, V4, y);
+            self.a.umull_v(false, 2, V2, V3, V4);
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// Shifts by per-element counts: `kind` 0 left, 1 right logical, 2 right arithmetic.
+    /// Counts of the element size and beyond give 0 (or the sign).
+    fn vshift_var(&mut self, i: &Instruction, size: u32, kind: u32) -> R<()> {
+        let esize = 8u32 << size;
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let c = self.vsrc(i, 2, h, V1)?;
+            self.a.mov_imm(true, T0, esize as u64);
+            self.a.dup_gen(true, size, V3, T0);
+            // V4 = min(c, esize) (unsigned).
+            self.a.cmhi_v(true, size, V4, c, V3);
+            self.a.bsl_v(true, V4, V3, c);
+            if kind != 0 {
+                self.a.neg_v(true, size, V4, V4);
+            }
+            if kind == 2 {
+                self.a.sshl_v(true, size, V2, x, V4);
+            } else {
+                self.a.ushl_v(true, size, V2, x, V4);
+            }
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    fn vpshuflhw(&mut self, i: &Instruction, base: u32) -> R<()> {
+        let imm = i.immediate(2) as u32;
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            self.a.mov_v(V2, x);
+            for k in 0..4 {
+                self.a.ins_elem(1, V2, base + k, x, base + ((imm >> (2 * k)) & 3));
+            }
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// vaddsub: even elements subtract, odd ones add.
+    fn vaddsub(&mut self, i: &Instruction, dbl: bool) -> R<()> {
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let y = self.vsrc(i, 2, h, V1)?;
+            self.a.fadd_v(true, dbl, V2, x, y);
+            self.a.fsub_v(true, dbl, V3, x, y);
+            if dbl {
+                self.a.ins_elem(3, V2, 0, V3, 0);
+            } else {
+                self.a.ins_elem(2, V2, 0, V3, 0);
+                self.a.ins_elem(2, V2, 2, V3, 2);
+            }
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// vhsub: adjacent pairs subtracted, x's then y's.
+    fn vhsub(&mut self, i: &Instruction, dbl: bool) -> R<()> {
+        let size = if dbl { 3 } else { 2 };
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let y = self.vsrc(i, 2, h, V1)?;
+            self.a.uzp1(true, size, V3, x, y);
+            self.a.uzp2(true, size, V4, x, y);
+            self.a.fsub_v(true, dbl, V2, V3, V4);
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    fn vphsub(&mut self, i: &Instruction, size: u32) -> R<()> {
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let y = self.vsrc(i, 2, h, V1)?;
+            self.a.uzp1(true, size, V3, x, y);
+            self.a.uzp2(true, size, V4, x, y);
+            self.a.sub_v(true, size, V2, V3, V4);
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// One floating point element (`dbl`, element `lane` of `x`) to a 32- or 64-bit integer
+    /// in `out`, truncated or rounded by MXCSR; out of range or NaN gives the integer
+    /// indefinite (the sign bit alone). NZCV is not kept: the caller saves it.
+    fn cvt_to_int(&mut self, dbl: bool, x64: bool, x: u32, lane: u32, trunc: bool, out: u32) {
+        let size = if dbl { 3 } else { 2 };
+        self.a.dup_elem(true, size, V5, x, lane);
+        if !trunc {
+            self.a.frint_s(dbl, 5, V5, V5);
+        }
+        self.a.fcvtzs_s(dbl, x64, out, V5);
+        // In range when the truncated value converts back to the same number.
+        self.a.frint_s(dbl, 3, V6, V5);
+        self.a.scvtf_s(dbl, x64, V5, out);
+        self.a.fcmp_s(dbl, V6, V5);
+        self.a.mov_imm(x64, T1, if x64 { 1 << 63 } else { 1 << 31 });
+        self.a.csel(x64, out, out, T1, Cond::Eq);
+        // The largest integer does not survive the round trip when it is not representable
+        // (single precision, or 64 bits): a saturated result is out of range.
+        if !dbl || x64 {
+            self.a.mov_imm(x64, T2, if x64 { i64::MAX as u64 } else { i32::MAX as u64 });
+            self.a.cmp(x64, out, T2);
+            self.a.csel(x64, out, T1, out, Cond::Eq);
+        }
+    }
+
+    fn vcvtpd2dq(&mut self, i: &Instruction, trunc: bool) -> R<()> {
+        let wide_src = i.op_kind(1) == OpKind::Register && i.op_register(1).is_ymm() || i.memory_size().size() == 32;
+        let saved = self.save_nzcv(flag::ARITH);
+        self.a.zero_v(V2);
+        for h in 0..if wide_src { 2 } else { 1 } {
+            let x = self.vsrc(i, 1, h, V0)?;
+            for lane in 0..2 {
+                self.cvt_to_int(true, false, x, lane, trunc, T0);
+                self.a.ins_gen(2, V2, 2 * h + lane, T0);
+            }
+        }
+        self.restore_nzcv(saved, flag::ARITH);
+        let d = Self::vreg(i, 0)?;
+        self.a.mov_v(d, V2);
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    fn vcvtdq2pd(&mut self, i: &Instruction) -> R<()> {
+        let x = self.vsrc(i, 1, 0, V0)?;
+        if Self::wide(i) {
+            self.a.sshll(true, 2, V3, x, 0);
+            self.a.scvtf_v(true, true, V3, V3);
+            self.a.str_q(V3, host::CPU, Self::hi_off(vnum(i.op_register(0)).unwrap()) as u32);
+        }
+        self.a.sshll(false, 2, V2, x, 0);
+        self.a.scvtf_v(true, true, V2, V2);
+        let d = Self::vreg(i, 0)?;
+        self.a.mov_v(d, V2);
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    fn vperm2x128(&mut self, i: &Instruction) -> R<()> {
+        let imm = i.immediate(3) as u32;
+        let dn = vnum(i.op_register(0)).unwrap();
+        let src = [self.vsrc(i, 1, 0, V0)?, self.vsrc(i, 1, 1, V1)?, self.vsrc(i, 2, 0, V2)?, self.vsrc(i, 2, 1, V3)?];
+        for (h, t) in [(0, V4), (1, V5)] {
+            let sel = imm >> (4 * h);
+            if sel & 8 != 0 {
+                self.a.zero_v(t);
+            } else {
+                self.a.mov_v(t, src[(sel & 3) as usize]);
+            }
+        }
+        self.a.str_q(V5, host::CPU, Self::hi_off(dn) as u32);
+        self.a.mov_v(host::xmm(dn), V4);
+        Ok(())
+    }
+
+    fn vpermq(&mut self, i: &Instruction) -> R<()> {
+        let imm = i.immediate(2) as u32;
+        let src = [self.vsrc(i, 1, 0, V0)?, self.vsrc(i, 1, 1, V1)?];
+        for k in 0..4 {
+            let sel = (imm >> (2 * k)) & 3;
+            let t = if k < 2 { V2 } else { V3 };
+            self.a.ins_elem(3, t, k & 1, src[(sel >> 1) as usize], sel & 1);
+        }
+        let dn = vnum(i.op_register(0)).unwrap();
+        self.a.str_q(V3, host::CPU, Self::hi_off(dn) as u32);
+        self.a.mov_v(host::xmm(dn), V2);
+        Ok(())
+    }
+
+    /// vpermd/vpermps: the dwords of op2 (256 bits) by the indices in op1.
+    fn vpermd(&mut self, i: &Instruction) -> R<()> {
+        let lo = self.vsrc(i, 2, 0, V0)?;
+        self.a.mov_v(VP, lo);
+        let hi = self.vsrc(i, 2, 1, V0)?;
+        self.a.mov_v(VP + 1, hi);
+        for h in 0..2 {
+            let c = self.vsrc(i, 1, h, V1)?;
+            self.word_bytes(V4, c, 7);
+            self.a.tbl(true, 2, if h == 0 { V2 } else { V5 }, VP, V4);
+        }
+        let dn = vnum(i.op_register(0)).unwrap();
+        self.a.str_q(V5, host::CPU, Self::hi_off(dn) as u32);
+        self.a.mov_v(host::xmm(dn), V2);
+        Ok(())
+    }
+
+    fn vpmulh(&mut self, i: &Instruction, signed: bool) -> R<()> {
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let y = self.vsrc(i, 2, h, V1)?;
+            if signed {
+                self.a.smull_v(false, 1, V3, x, y);
+                self.a.smull_v(true, 1, V4, x, y);
+            } else {
+                self.a.umull_v(false, 1, V3, x, y);
+                self.a.umull_v(true, 1, V4, x, y);
+            }
+            self.a.uzp2(true, 1, V2, V3, V4);
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// vpmulhrsw: (x * y + 2^14) >> 15 per word; -32768 * -32768 wraps to -32768 where
+    /// sqrdmulh saturates.
+    fn vpmulhrsw(&mut self, i: &Instruction) -> R<()> {
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let y = self.vsrc(i, 2, h, V1)?;
+            self.a.sqrdmulh_v(true, 1, V2, x, y);
+            self.a.mov_imm(false, T0, 0x8000);
+            self.a.dup_gen(true, 1, V3, T0);
+            self.a.cmeq_v(true, 1, V4, x, V3);
+            self.a.cmeq_v(true, 1, V5, y, V3);
+            self.a.and_v(true, V4, V4, V5);
+            self.a.bit_v(true, V2, V3, V4);
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    fn vpmaddwd(&mut self, i: &Instruction) -> R<()> {
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let y = self.vsrc(i, 2, h, V1)?;
+            self.a.smull_v(false, 1, V3, x, y);
+            self.a.smull_v(true, 1, V4, x, y);
+            self.a.addp_v(true, 2, V2, V3, V4);
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// vpmaddubsw: unsigned bytes of op1 times signed bytes of op2, adjacent products added
+    /// with signed saturation.
+    fn vpmaddubsw(&mut self, i: &Instruction) -> R<()> {
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let y = self.vsrc(i, 2, h, V1)?;
+            self.a.ushll(false, 0, V3, x, 0);
+            self.a.sshll(false, 0, V4, y, 0);
+            self.a.mul_v(true, 1, V5, V3, V4);
+            self.a.ushll(true, 0, V3, x, 0);
+            self.a.sshll(true, 0, V4, y, 0);
+            self.a.mul_v(true, 1, V6, V3, V4);
+            self.a.uzp1(true, 1, V3, V5, V6);
+            self.a.uzp2(true, 1, V4, V5, V6);
+            self.a.sqadd_v(true, 1, V2, V3, V4);
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// vpsign: op1 negated where op2 is negative, zeroed where op2 is zero.
+    fn vpsign(&mut self, i: &Instruction, size: u32) -> R<()> {
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let y = self.vsrc(i, 2, h, V1)?;
+            self.a.neg_v(true, size, V3, x);
+            self.a.cmlt0_v(true, size, V4, y);
+            self.a.bsl_v(true, V4, V3, x);
+            self.a.cmeq0_v(true, size, V3, y);
+            self.a.bic_v(true, V2, V4, V3);
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    fn vdppd(&mut self, i: &Instruction) -> R<()> {
+        let imm = i.immediate(3) as u32;
+        let x = self.vsrc(i, 1, 0, V0)?;
+        let y = self.vsrc(i, 2, 0, V1)?;
+        self.a.fmul_v(true, true, V2, x, y);
+        for k in 0..2 {
+            if imm >> (4 + k) & 1 == 0 {
+                self.a.ins_gen(3, V2, k, ZR);
+            }
+        }
+        self.a.faddp_v(true, true, V2, V2, V2);
+        for k in 0..2 {
+            if imm >> k & 1 == 0 {
+                self.a.ins_gen(3, V2, k, ZR);
+            }
+        }
+        let d = Self::vreg(i, 0)?;
+        self.a.mov_v(d, V2);
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// Masked loads (dest, mask, memory) and stores (memory, mask, source): only the elements
+    /// whose mask sign bit is set are accessed (the others can not fault).
+    fn vmaskmov(&mut self, i: &Instruction, size: u32) -> R<()> {
+        let per = 16 >> size;
+        let store = i.op_kind(0) == OpKind::Memory;
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        let base = self.addr_reg(i)?;
+        // (The address in a scratch register the lane offsets are added to.)
+        self.a.mov(true, T5, base);
+        for h in 0..halves {
+            let m = self.vsrc(i, 1, h, V1)?;
+            if store {
+                let src = self.vsrc(i, 2, h, V0)?;
+                self.a.mov_v(V2, src);
+            } else {
+                self.a.zero_v(V2);
+            }
+            for k in 0..per {
+                let skip = self.a.label();
+                self.a.umov(size, T0, m, k);
+                self.a.tbz(T0, (8 << size) - 1, skip);
+                self.a.add_imm(true, T1, T5, ((16 * h + (k << size))));
+                if store {
+                    self.a.st1_lane(size, V2, k, T1);
+                } else {
+                    self.a.ld1_lane(size, V2, k, T1);
+                }
+                self.a.bind(skip);
+            }
+            if !store {
+                self.vdst(i, h, V2)?;
+            }
+        }
+        if !store {
+            self.clear_upper(i);
+        }
+        Ok(())
+    }
+
+    fn vcvtph2ps(&mut self, i: &Instruction) -> R<()> {
+        let x = self.vsrc(i, 1, 0, V0)?;
+        if Self::wide(i) {
+            self.a.fcvtl_h(true, V3, x);
+            self.a.str_q(V3, host::CPU, Self::hi_off(vnum(i.op_register(0)).unwrap()) as u32);
+        }
+        let d = Self::vreg(i, 0)?;
+        self.a.fcvtl_h(false, d, x);
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    fn vpsadbw(&mut self, i: &Instruction) -> R<()> {
+        let halves = if Self::wide(i) { 2 } else { 1 };
+        for h in 0..halves {
+            let x = self.vsrc(i, 1, h, V0)?;
+            let y = self.vsrc(i, 2, h, V1)?;
+            self.a.uabd_v(true, 0, V2, x, y);
+            self.a.uaddlp(true, 0, V2, V2);
+            self.a.uaddlp(true, 1, V2, V2);
+            self.a.uaddlp(true, 2, V2, V2);
+            self.vdst(i, h, V2)?;
+        }
+        self.clear_upper(i);
+        Ok(())
+    }
+
+    /// vphminposuw: the smallest unsigned word and its (lowest) index, the rest zero.
+    fn vphminposuw(&mut self, i: &Instruction) -> R<()> {
+        let x = self.vsrc(i, 1, 0, V0)?;
+        // uminv h2, x.8h
+        self.a.v2(0x2e31_a800, true, 1, V2, x);
+        self.a.dup_elem(true, 1, V3, V2, 0);
+        self.a.cmeq_v(true, 1, V3, x, V3);
+        self.a.mov_imm(true, T0, 0x0003_0002_0001_0000);
+        self.a.fmov_to_v(true, V4, T0);
+        self.a.mov_imm(true, T0, 0x0007_0006_0005_0004);
+        self.a.ins_gen(3, V4, 1, T0);
+        self.a.mov_imm(false, T0, 8);
+        self.a.dup_gen(true, 1, V5, T0);
+        self.a.bif_v(true, V4, V5, V3);
+        self.a.v2(0x2e31_a800, true, 1, V4, V4);
+        self.a.umov(1, T0, V2, 0);
+        self.a.umov(1, T1, V4, 0);
+        self.a.orr_sh(false, T0, T0, T1, crate::a64::Shift::Lsl, 16);
+        let d = Self::vreg(i, 0)?;
+        self.a.fmov_to_v(false, d, T0);
+        self.clear_upper(i);
+        Ok(())
+    }
+}
+
+impl Lifter<'_> {
+    fn mxcsr(&mut self, i: &Instruction) -> R<()> {
+        let ad = self.addr(i)?;
+        if i.mnemonic() == Mnemonic::Vstmxcsr {
+            self.a.ldr(Size::W, T0, host::CPU, off::MXCSR as i64);
+            self.store(ad, T0, 32);
+        } else {
+            self.load(ad, T0, 32);
+            self.a.str(Size::W, T0, host::CPU, off::MXCSR as i64);
+            super::guest_fpcr(self.a, T1, T0, T2);
+            self.a.msr_fpcr(T1);
+        }
+        Ok(())
+    }
+}
+
 fn fits_v(bytes: u32, off: i64) -> bool {
     let scale = bytes.trailing_zeros();
     (off >= 0 && off % bytes as i64 == 0 && (off >> scale) < 4096) || (-256..256).contains(&off)
 }
 
-#[allow(dead_code)]
-const _UNUSED: (u32, u32) = (VP, T3);

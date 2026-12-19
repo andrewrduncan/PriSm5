@@ -67,7 +67,7 @@ fn harness() -> Asm {
     // The host's FPCR kept in x28's slot (x28 is restored last), the guest's from MXCSR.
     a.mrs_fpcr(28);
     a.ldr(crate::a64::Size::W, t0, CPU, off::MXCSR as i64);
-    guest_fpcr(&mut a, t2, t0, t3);
+    crate::lift::guest_fpcr(&mut a, t2, t0, t3);
     a.msr_fpcr(t2);
     // RFLAGS -> NZCV (C holds !CF: the polarity of subtraction) and PFAF.
     a.ldr(crate::a64::Size::X, t0, CPU, off::RFLAGS as i64);
@@ -131,22 +131,6 @@ fn harness() -> Asm {
     a.ret();
     let _ = (Cond::Al, ZR);
     a
-}
-
-/// The FPCR guest code runs with, from MXCSR (in `mxcsr`) into `d` (`t` scratch):
-/// AH (x86's NaN, min/max and estimate behaviour), NEP (scalar operations keep the upper
-/// elements, as VEX scalar operations do), FIZ from DAZ, FZ from FTZ, the rounding mode
-/// from RC (x86 01 down, 10 up; arm64's RMode 01 up, 10 down).
-pub fn guest_fpcr(a: &mut Asm, d: u32, mxcsr: u32, t: u32) {
-    a.movz(false, d, 0b110, 0);
-    a.ubfx(false, t, mxcsr, 6, 1);
-    a.orr(false, d, d, t);
-    a.ubfx(false, t, mxcsr, 15, 1);
-    a.bfi(false, d, t, 24, 1);
-    a.ubfx(false, t, mxcsr, 13, 1);
-    a.bfi(false, d, t, 23, 1);
-    a.ubfx(false, t, mxcsr, 14, 1);
-    a.bfi(false, d, t, 22, 1);
 }
 
 static HARNESS: std::sync::OnceLock<Code> = std::sync::OnceLock::new();

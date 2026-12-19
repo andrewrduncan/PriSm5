@@ -160,6 +160,35 @@ fn arrange(i: &Instruction, rng: &mut Rng) -> Option<(Instruction, Cpu, Vec<u8>)
             }
         }
     }
+    // MXCSR: exceptions masked; the rounding mode, FTZ and DAZ varied (a quarter of the
+    // states not the default), so the FPCR mapping is tested too.
+    if rng.below(4) == 0 {
+        cpu.mxcsr = 0x1f80 | (rng.below(4) as u32) << 13 | (rng.below(2) as u32) << 15 | (rng.below(2) as u32) << 6;
+    }
+    // ldmxcsr of reserved bits faults: a valid value.
+    if i.mnemonic() == Mnemonic::Vldmxcsr {
+        let v = 0x1f80 | (rng.below(4) as u32) << 13 | (rng.below(2) as u32) << 15 | (rng.below(2) as u32) << 6;
+        let t = (target.unwrap() - TEST_MEM) as usize;
+        mem[t..t + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    // Rosetta takes only the low 32 bits of the counts (x86 all 64: larger counts give 0):
+    // counts below 2^32.
+    if matches!(i.mnemonic(), Mnemonic::Vpsllvq | Mnemonic::Vpsrlvq) {
+        match i.op_kind(2) {
+            OpKind::Register => {
+                let n = (i.op_register(2) as usize) - if i.op_register(2).is_ymm() { Register::YMM0 as usize } else { Register::XMM0 as usize };
+                for q in cpu.xmm[n].iter_mut().chain(cpu.ymm_hi[n].iter_mut()) {
+                    *q &= 0xffff_ffff;
+                }
+            }
+            _ => {
+                let t = (target.unwrap() - TEST_MEM) as usize;
+                for k in (0..i.memory_size().size()).step_by(8) {
+                    mem[t + k + 4..t + k + 8].fill(0);
+                }
+            }
+        }
+    }
     // Division: a divisor that isn't zero and a dividend whose quotient fits.
     if matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv) {
         let bits = if i.op_kind(0) == OpKind::Memory { i.memory_size().size() as u32 * 8 } else { i.op_register(0).size() as u32 * 8 };

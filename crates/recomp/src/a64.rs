@@ -844,6 +844,30 @@ impl Asm {
     pub fn addp_v(&mut self, q: bool, size: u32, d: u32, n: u32, m: u32) {
         self.v3(0x0e20_bc00, q, size, d, n, m);
     }
+    /// `umull`/`smull` (`q`: the `2` forms, from the high halves): widening multiplies;
+    /// `size` the source's element size.
+    pub fn umull_v(&mut self, q: bool, size: u32, d: u32, n: u32, m: u32) {
+        self.v3(0x2e20_c000, q, size, d, n, m);
+    }
+    pub fn smull_v(&mut self, q: bool, size: u32, d: u32, n: u32, m: u32) {
+        self.v3(0x0e20_c000, q, size, d, n, m);
+    }
+    /// `sqrdmulh`: the high half of 2*n*m, rounded, saturating.
+    pub fn sqrdmulh_v(&mut self, q: bool, size: u32, d: u32, n: u32, m: u32) {
+        self.v3(0x2e20_b400, q, size, d, n, m);
+    }
+    /// `uabd`: |n - m| unsigned.
+    pub fn uabd_v(&mut self, q: bool, size: u32, d: u32, n: u32, m: u32) {
+        self.v3(0x2e20_7400, q, size, d, n, m);
+    }
+    /// `uaddlp`: adjacent pairs added, widened (`size` the source's).
+    pub fn uaddlp(&mut self, q: bool, size: u32, d: u32, n: u32) {
+        self.v2(0x2e20_2800, q, size, d, n);
+    }
+    /// `fcvtl` from halves (`q`: `fcvtl2`): half precision to single.
+    pub fn fcvtl_h(&mut self, q: bool, d: u32, n: u32) {
+        self.v2(0x0e21_7800, q, 0, d, n);
+    }
     pub fn and_v(&mut self, q: bool, d: u32, n: u32, m: u32) {
         self.v3(0x0e20_1c00, q, 0, d, n, m);
     }
@@ -1633,6 +1657,14 @@ mod tests {
         t(&mut a, &|a| a.ld1_lane(1, 1, 5, 2), "ld1 {v1.h}[5], [x2]");
         t(&mut a, &|a| a.ld1_lane(3, 1, 1, 2), "ld1 {v1.d}[1], [x2]");
         t(&mut a, &|a| a.st1_lane(2, 1, 2, 2), "st1 {v1.s}[2], [x2]");
+        t(&mut a, &|a| a.umull_v(false, 2, 1, 2, 3), "umull v1.2d, v2.2s, v3.2s");
+        t(&mut a, &|a| a.smull_v(true, 1, 1, 2, 3), "smull2 v1.4s, v2.8h, v3.8h");
+        t(&mut a, &|a| a.sqrdmulh_v(true, 1, 1, 2, 3), "sqrdmulh v1.8h, v2.8h, v3.8h");
+        t(&mut a, &|a| a.uabd_v(true, 0, 1, 2, 3), "uabd v1.16b, v2.16b, v3.16b");
+        t(&mut a, &|a| a.uaddlp(true, 0, 1, 2), "uaddlp v1.8h, v2.16b");
+        t(&mut a, &|a| a.uaddlp(true, 2, 1, 2), "uaddlp v1.2d, v2.4s");
+        t(&mut a, &|a| a.fcvtl_h(false, 1, 2), "fcvtl v1.4s, v2.4h");
+        t(&mut a, &|a| a.fcvtl_h(true, 1, 2), "fcvtl2 v1.4s, v2.8h");
         t(&mut a, &|a| a.mrs_fpcr(1), "mrs x1, fpcr");
         t(&mut a, &|a| a.msr_fpcr(1), "msr fpcr, x1");
         check(&a, &s);

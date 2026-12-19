@@ -26,6 +26,22 @@ fn unsupported<T>(i: &Instruction, why: &str) -> R<T> {
 }
 
 /// iced's flag bits as RFLAGS positions.
+/// The FPCR guest code runs with, from MXCSR (in `mxcsr`) into `d` (`t` scratch):
+/// AH (x86's NaN, min/max and estimate behaviour), NEP (scalar operations keep the upper
+/// elements, as VEX scalar operations do), FIZ from DAZ, FZ from FTZ, the rounding mode
+/// from RC (x86 01 down, 10 up; arm64's RMode 01 up, 10 down).
+pub fn guest_fpcr(a: &mut Asm, d: u32, mxcsr: u32, t: u32) {
+    a.movz(false, d, 0b110, 0);
+    a.ubfx(false, t, mxcsr, 6, 1);
+    a.orr(false, d, d, t);
+    a.ubfx(false, t, mxcsr, 15, 1);
+    a.bfi(false, d, t, 24, 1);
+    a.ubfx(false, t, mxcsr, 13, 1);
+    a.bfi(false, d, t, 23, 1);
+    a.ubfx(false, t, mxcsr, 14, 1);
+    a.bfi(false, d, t, 22, 1);
+}
+
 pub fn x86_flags(iced: u32) -> u64 {
     let mut f = 0;
     for (b, x) in [(RflagsBits::CF, flag::CF), (RflagsBits::PF, flag::PF), (RflagsBits::AF, flag::AF), (RflagsBits::ZF, flag::ZF), (RflagsBits::SF, flag::SF), (RflagsBits::OF, flag::OF), (RflagsBits::DF, flag::DF)] {
@@ -469,6 +485,20 @@ impl<'a> Lifter<'a> {
             M::Tzcnt | M::Lzcnt => self.tzcnt_lzcnt(i),
             M::Bswap => self.bswap(i),
             M::Andn => self.andn(i),
+            M::Popcnt => self.popcnt(i),
+            M::Mulx => self.mulx(i),
+            M::Bextr => self.bextr(i),
+            M::Bzhi => self.bzhi(i),
+            M::Cld | M::Std => {
+                self.a.ldr(Size::X, T0, CPU, off::RFLAGS as i64);
+                if i.mnemonic() == M::Std {
+                    self.a.orr_imm(true, T0, T0, flag::DF);
+                } else {
+                    self.a.and_imm(true, T0, T0, !flag::DF);
+                }
+                self.a.str(Size::X, T0, CPU, off::RFLAGS as i64);
+                Ok(())
+            }
             M::Blsr | M::Blsi | M::Blsmsk => self.bls(i),
             M::Stc | M::Clc | M::Cmc => self.carry_op(i),
             M::Movbe => self.movbe(i),
@@ -1485,6 +1515,118 @@ impl<'a> Lifter<'a> {
     fn bswap(&mut self, i: &Instruction) -> R<()> {
         let d = gpr(i.op_register(0)).ok_or_else(|| Unsupported("bswap".into()))?;
         self.a.rev(d.bits == 64, d.host, d.host);
+        Ok(())
+    }
+
+    /// ZF from the zero test, CF = OF = SF = 0 (`r` a non-negative value: `cmp r, #0` gives
+    /// N = 0, Z, C = 1 (CF = 0), V = 0); PF and AF cleared.
+    fn flags_zero_test(&mut self, x64: bool, r: u32) {
+        if self.live & flag::ARITH != 0 {
+            self.a.cmp_imm(x64, r, 0);
+            if self.live(flag::PF) || self.live(flag::AF) {
+                self.a.bfi(true, PFAF, ZR, 2, 3);
+            }
+        }
+    }
+
+    fn popcnt(&mut self, i: &Instruction) -> R<()> {
+        let d = gpr(i.op_register(0)).ok_or_else(|| Unsupported("popcnt".into()))?;
+        let x64 = d.bits == 64;
+        let ad = self.mem_addr_if_any(i)?;
+        let s = self.read(i, 1, ad, T0)?;
+        let v = host::VT[0];
+        if d.bits == 16 {
+            self.a.uxth(T1, s);
+            self.a.fmov_to_v(false, v, T1);
+        } else {
+            self.a.fmov_to_v(x64, v, s);
+        }
+        self.a.cnt_v(false, v, v);
+        self.a.addv(false, 0, v, v);
+        self.a.fmov_from_v(false, T0, v);
+        self.write_reg(d, T0);
+        self.flags_zero_test(false, T0);
+        Ok(())
+    }
+
+    /// mulx: op0:op1 = rdx * op2 (unsigned), no flags; op0 (the high half) written last.
+    fn mulx(&mut self, i: &Instruction) -> R<()> {
+        let hi = gpr(i.op_register(0)).ok_or_else(|| Unsupported("mulx".into()))?;
+        let lo = gpr(i.op_register(1)).unwrap();
+        let x64 = hi.bits == 64;
+        let ad = self.mem_addr_if_any(i)?;
+        let s = self.read(i, 2, ad, T0)?;
+        let rdx = gpr(Register::RDX).unwrap().host;
+        if x64 {
+            self.a.mul(true, T1, rdx, s);
+            self.a.umulh(T2, rdx, s);
+        } else {
+            self.a.umull(T1, rdx, s);
+            self.a.lsr_imm(true, T2, T1, 32);
+        }
+        self.write_reg(lo, T1);
+        self.write_reg(hi, T2);
+        Ok(())
+    }
+
+    /// bextr: bits [start, start + len) of op1, start = op2[7:0], len = op2[15:8]. ZF from
+    /// the result, CF = OF = 0.
+    fn bextr(&mut self, i: &Instruction) -> R<()> {
+        let d = gpr(i.op_register(0)).ok_or_else(|| Unsupported("bextr".into()))?;
+        let x64 = d.bits == 64;
+        let ad = self.mem_addr_if_any(i)?;
+        let s = self.read(i, 1, ad, T0)?;
+        let ctl = gpr(i.op_register(2)).unwrap().host;
+        if !x64 {
+            self.a.mov(false, T0, s);
+        }
+        let s = if x64 { s } else { T0 };
+        self.a.ubfx(false, T1, ctl, 0, 8);
+        self.a.ubfx(false, T2, ctl, 8, 8);
+        // (A 32-bit source is zero-extended: starts 32-63 give 0 by themselves.)
+        self.a.lsrv(true, T5, s, T1);
+        self.a.cmp_imm(false, T1, 64);
+        self.a.csel(true, T5, T5, ZR, Cond::Lo);
+        self.a.mov_imm(true, T1, 1);
+        self.a.lslv(true, T1, T1, T2);
+        self.a.sub_imm(true, T1, T1, 1);
+        self.a.cmp_imm(false, T2, 64);
+        self.a.movn(true, T3, 0, 0);
+        self.a.csel(true, T1, T1, T3, Cond::Lo);
+        self.a.and(x64, T5, T5, T1);
+        self.write_reg(d, T5);
+        if self.live & flag::ARITH != 0 {
+            self.a.tst(x64, T5, T5);
+            if self.live(flag::CF) {
+                self.a.cfinv();
+            }
+        }
+        Ok(())
+    }
+
+    /// bzhi: op1 with the bits from index op2[7:0] up cleared. CF = index > width - 1;
+    /// ZF, SF from the result; OF = 0.
+    fn bzhi(&mut self, i: &Instruction) -> R<()> {
+        let d = gpr(i.op_register(0)).ok_or_else(|| Unsupported("bzhi".into()))?;
+        let x64 = d.bits == 64;
+        let w = d.bits;
+        let ad = self.mem_addr_if_any(i)?;
+        let s = self.read(i, 1, ad, T0)?;
+        let ctl = gpr(i.op_register(2)).unwrap().host;
+        self.a.ubfx(false, T1, ctl, 0, 8);
+        self.a.cmp_imm(false, T1, w);
+        self.a.cset(false, T5, Cond::Hs);
+        self.a.mov_imm(true, T2, 1);
+        self.a.lslv(x64, T2, T2, T1);
+        self.a.sub_imm(x64, T2, T2, 1);
+        self.a.movn(true, T3, 0, 0);
+        self.a.csel(x64, T2, T2, T3, Cond::Lo);
+        self.a.and(x64, T2, s, T2);
+        self.write_reg(d, T2);
+        if self.live & flag::ARITH != 0 {
+            self.a.tst(x64, T2, T2);
+            self.set_cf_from(T5);
+        }
         Ok(())
     }
 
