@@ -183,7 +183,7 @@ impl App {
         let one = miss.len() <= 1;
         let (noun, it) = if one { ("file", "it") } else { ("files", "them") };
         let note = format!(
-            "{names} ({} MB) comes from NVIDIA's DLSS SDK on GitHub. It is NVIDIA's software, not part of PriSm5. By downloading {it} you accept NVIDIA's license: {}\n\nPriSm5 OS checks the {noun} (size and SHA-256) and puts {it} in the upscalers folder, {}. You can copy your own {names} there instead.",
+            "{names} ({} MB) comes from NVIDIA's DLSS SDK on GitHub. It is NVIDIA's software, not part of PriSm5. By downloading {it} you accept NVIDIA's license: {}\n\nPriSm5 checks the {noun} (size and SHA-256) and puts {it} in the upscalers folder, {}. You can copy your own {names} there instead.",
             dlss::mb(dlss::total(&miss)),
             dlss::LICENSE,
             setup_core::short(&dir, 70)
@@ -256,7 +256,7 @@ impl App {
             rows.push(Row::heading("Kept"));
             rows.extend(o.kept.iter().map(|k| Row::info(k.clone(), "")));
         }
-        rows.push(Row::action("uninstalled-close", "Show the folder and close PriSm5 OS"));
+        rows.push(Row::action("uninstalled-close", "Show the folder and close PriSm5"));
         let what = match &o.left {
             Some(f) => format!("{} cannot delete its own program while it runs: once it has closed, delete {} (and the folder {}, when nothing of yours is in it).", crate::TITLE, f.display(), o.folder.display()),
             None => format!("Once {} has closed, delete the folder {} when nothing of yours is in it.", crate::TITLE, o.folder.display()),

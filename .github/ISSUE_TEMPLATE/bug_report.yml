@@ -61,7 +61,7 @@ body:
     id: logs
     attributes:
       label: Log file
-      description: In PriSm5 OS, choose Settings > Open logs, zip the newest session's folder and drag the zip here. Look through it for personal details first. More in [how to report a bug](https://github.com/andrewrduncan/PriSm5/blob/main/docs/report-a-bug.md).
+      description: In PriSm5, choose Settings > Open logs, zip the newest session's folder and drag the zip here. Look through it for personal details first. More in [how to report a bug](https://github.com/andrewrduncan/PriSm5/blob/main/docs/report-a-bug.md).
   - type: textarea
     id: screenshots
     attributes:

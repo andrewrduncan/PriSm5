@@ -201,7 +201,7 @@ pub fn play(args: &mut impl Iterator<Item = String>) -> ExitCode {
     // (A recorded shader cache folder that is not there is never replaced in silence: PriSm5 OS's
     // window asks about it.)
     if let Some(why) = setup_core::cachemove::problem(&paths) {
-        eprintln!("{why} Open PriSm5 OS to wait for it or to use the default folder.");
+        eprintln!("{why} Open PriSm5 to wait for it or to use the default folder.");
         return ExitCode::FAILURE;
     }
     let cfg = crate::config::Config::load(&paths);
@@ -211,7 +211,7 @@ pub fn play(args: &mut impl Iterator<Item = String>) -> ExitCode {
         return ExitCode::FAILURE;
     }
     if e.id.is_empty() || !dsconfig::owned::Owned::load(&paths, &e.id).game {
-        eprintln!("{}: say in PriSm5 OS (the game's options) that you own this game first.", e.title);
+        eprintln!("{}: say in PriSm5 (the game's options) that you own this game first.", e.title);
         return ExitCode::FAILURE;
     }
     match crate::launch::start(&cfg, &paths, &e, false, false) {

@@ -10,17 +10,17 @@ projects `crates/ps5pkg` was ported from).
 
 | Crate | Use | License |
 | --- | --- | --- |
-| windows-sys / windows | Win32 API bindings (memory, threads, WASAPI and COM, the windows, PriSm5 OS's clock and window focus) | MIT OR Apache-2.0 |
+| windows-sys / windows | Win32 API bindings (memory, threads, WASAPI and COM, the windows, the app's clock and window focus) | MIT OR Apache-2.0 |
 | iced-x86 | x86-64 decoding and encoding for load-time patching (thread-local storage, the SSE4A rewrite, the title fixes) | MIT |
 | parking_lot | synchronization primitives | MIT OR Apache-2.0 |
 | ash | Vulkan bindings (loads `vulkan-1.dll` at run time) | MIT OR Apache-2.0 |
 | rspirv / spirv | SPIR-V module construction in the shader translator (`crates/rdna`) | Apache-2.0 |
-| miniz_oxide / adler2 | zlib for screenshots and PriSm5 OS's pictures | MIT OR Zlib OR Apache-2.0 / 0BSD OR MIT OR Apache-2.0 |
+| miniz_oxide / adler2 | zlib for screenshots and the app's pictures | MIT OR Zlib OR Apache-2.0 / 0BSD OR MIT OR Apache-2.0 |
 | serde_json | reading the game's `param.json` | MIT OR Apache-2.0 |
 | ab_glyph / ab_glyph_rasterizer / owned_ttf_parser | libSceFont: font outlines, glyph metrics and coverage rasterizing | Apache-2.0 |
 | mimalloc / libmimalloc-sys | the memory allocator (libmimalloc-sys builds Microsoft's mimalloc C sources bundled in it) | MIT |
 | aes / cbc / xts-mode / hmac / sha2 / sha3 (with cipher, digest and their RustCrypto dependencies) | PS5 packages: the debug key derivation and the decryption of the outer image and protected metadata (`crates/ps5pkg`) | MIT OR Apache-2.0 |
-| zstd / zstd-safe / zstd-sys | the game read from a `.zar` archive and PriSm5 OS's Convert to .zar (zstd-sys builds Meta's zstd C sources bundled in it) | BSD-3-Clause (zstd-sys: BSD-3-Clause AND BSD-2-Clause; the zstd library: BSD-3-Clause) |
+| zstd / zstd-safe / zstd-sys | the game read from a `.zar` archive and the app's Convert to .zar (zstd-sys builds Meta's zstd C sources bundled in it) | BSD-3-Clause (zstd-sys: BSD-3-Clause AND BSD-2-Clause; the zstd library: BSD-3-Clause) |
 | cc (build dependency) | compiles the vendored C sources below and mimalloc | MIT OR Apache-2.0 |
 
 Their dependencies are MIT and/or Apache-2.0, except libloading (ISC, used by ash to load

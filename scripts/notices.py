@@ -6,7 +6,7 @@ prism5.exe and prism5-os.exe (this project's own code: LICENSE).
 
 Without options: the Windows package's programs (prism5, os) for x86_64-pc-windows-msvc
 into THIRD_PARTY_NOTICES.txt. The macOS and Linux packages (scripts/package-unix.sh) name their
-own target and programs (PriSm5 OS's crates; with it the fonts egui compiles in, and SDL3
+own target and programs (PriSm5's crates; with it the fonts egui compiles in, and SDL3
 where the package carries it) and write beside the package.
 
 The crates are the ones linked into the two programs for the Windows target (`cargo metadata`
@@ -348,7 +348,7 @@ version 3 or any later version), the license of PriSm5 itself (LICENSE).
 
 
 def egui_fonts_notice(crates):
-    """The fonts egui compiles into PriSm5 OS (epaint_default_fonts), each with its own
+    """The fonts egui compiles into PriSm5 (epaint_default_fonts), each with its own
     license file from that crate: Ubuntu Light (Ubuntu Font Licence 1.0), Hack (its MIT-style
     license with the Bitstream Vera notice), Noto Emoji (SIL OFL 1.1), emoji-icon-font (MIT)."""
     p = next((p for p in crates if p['name'] == 'epaint_default_fonts'), None)
@@ -401,11 +401,11 @@ def main():
     sections = [('Rust crates', crates_section(crates))]
     fonts = egui_fonts_notice(crates)
     if fonts:
-        sections.append(('The fonts compiled into PriSm5 OS (from epaint_default_fonts)', fonts))
-    # (SDL3: the game's, and PriSm5 OS's controllers.)
+        sections.append(('The fonts compiled into the PriSm5 app (from epaint_default_fonts)', fonts))
+    # (SDL3: the game's, and PriSm5's controllers.)
     sdl = sdl_notice(meta, a.sdl_license) if 'prism5' in PROGRAMS or a.sdl_license else None
     if sdl:
-        sections.append(('SDL3: the window, input and sound of the game, and the controllers of PriSm5 OS', sdl))
+        sections.append(('SDL3: the window, input and sound of the game, and the controllers of the PriSm5 app', sdl))
     ps5pkg = ('PS5 package reading (crates/ps5pkg): the GPL projects it was ported from', PS5PKG_NOTICE)
     if 'prism5' not in PROGRAMS:
         sections += [('zstd (built by zstd-sys): the game read from and written to a .zar archive', zstd_notice(meta)),

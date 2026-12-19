@@ -1,25 +1,25 @@
-# PriSm5 OS
+# The PriSm5 app
 
 [Back to the main page](../README.md)
 
-PriSm5 OS (`prism5-os`; **PriSm5 OS.app** on a Mac) is PriSm5's app on Windows, Linux and macOS. Point it at a folder of games and it shows them as a row of tiles, each with the game's own icon and background picture. From there you play them with a controller or the keyboard, install them as apps of your computer, add them to Steam, prepare their shaders, look after their saves and choose the display settings. When a game ends, PriSm5 OS comes back.
+PriSm5 is one app on Windows, Linux and macOS (the program `prism5-os`; **PriSm5.app** on a Mac). Up to version 0.3.0 it was called PriSm5 OS. Point it at a folder of games and it shows them as a row of tiles, each with the game's own icon and background picture. From there you play them with a controller or the keyboard, install them as apps of your computer, add them to Steam, prepare their shaders, look after their saves and choose the display settings. When a game ends, PriSm5 comes back.
 
 There are two ways to play, and both use the same game check, the same settings and the same saves:
 
-- **In PriSm5 OS**, like a console: one fullscreen app with all your games (for example as the one Steam shortcut you start in SteamOS's Gaming Mode).
+- **In the PriSm5 app**, like a console: one fullscreen app with all your games (for example as the one Steam shortcut you start in SteamOS's Gaming Mode).
 - **As standalone apps**: a game's **Install as an app** makes it an app of its own (a Mac app, a Start menu entry, an app-menu entry on Linux), and **Add to Steam** puts it in your Steam library.
 
 Nothing is compiled on your computer. The games are your own copies, read where they are. They are never part of a package or a download.
 
 ## Your games
 
-PriSm5 OS lists every `.zar` archive, `.pkg` package and game folder in the games folder (one level down). Their titles, icons and backgrounds are read from each game's own `sce_sys` folder, from your copy. Nothing is downloaded. A game that cannot be read is shown greyed out, with the reason. The games you played most recently come first.
+PriSm5 lists every `.zar` archive, `.pkg` package and game folder in the games folder (one level down). Their titles, icons and backgrounds are read from each game's own `sce_sys` folder, from your copy. Nothing is downloaded. A game that cannot be read is shown greyed out, with the reason. The games you played most recently come first.
 
 A `.pkg` must be a debug ("fake") package of a full game, with its executable and libraries decrypted. Retail packages (encrypted with a key that is not available) and patch or update images are shown greyed out with the reason. Listing a package opens it only while its `sce_sys` files are read (a few hundredths of a second), so a folder of large packages lists quickly and costs no memory once listed.
 
-The first time you start a game, PriSm5 OS asks whether you own it and whether the copy was made from it. It asks once per game. You can change the answer in the game's options.
+The first time you start a game, PriSm5 asks whether you own it and whether the copy was made from it. It asks once per game. You can change the answer in the game's options.
 
-One PriSm5 OS runs at a time: starting it again (a second shortcut, a second click) brings the one already open to the front, unless a game is being played over it.
+One copy of the app runs at a time: starting it again (a second shortcut, a second click) brings the one already open to the front, unless a game is being played over it.
 
 ## A game's options
 
@@ -35,9 +35,9 @@ Triangle (or Tab) on a game opens its options. The note at the top shows the res
 
 ### Convert to .zar
 
-**Convert to .zar** makes `<name>.zar` beside the game, one file that PriSm5 reads in place, faster than a package. The new archive is checked byte for byte against the original before it gets its name. While it runs you see its progress; Circle or **Stop** stops it, and nothing of it is kept. When it is done, PriSm5 OS asks whether to keep the original or delete it (asked once more before anything is deleted). The new `.zar` appears in the list in the game's place and keeps its saves (a game's saves folder is its file name without `.zar` or `.pkg`).
+**Convert to .zar** makes `<name>.zar` beside the game, one file that PriSm5 reads in place, faster than a package. The new archive is checked byte for byte against the original before it gets its name. While it runs you see its progress; Circle or **Stop** stops it, and nothing of it is kept. When it is done, PriSm5 asks whether to keep the original or delete it (asked once more before anything is deleted). The new `.zar` appears in the list in the game's place and keeps its saves (a game's saves folder is its file name without `.zar` or `.pkg`).
 
-Converting needs free space beside the game. A package's archive can be larger than the package: a package stores repeated and empty blocks once, while the archive holds every file whole, compressed again. Quitting PriSm5 OS during a conversion stops it and removes the unfinished archive.
+Converting needs free space beside the game. A package's archive can be larger than the package: a package stores repeated and empty blocks once, while the archive holds every file whole, compressed again. Quitting PriSm5 during a conversion stops it and removes the unfinished archive.
 
 ## Install
 
@@ -49,7 +49,7 @@ Converting needs free space beside the game. A package's archive can be larger t
 | Linux | `~/.local/share/PriSm5/Games/<TITLE ID>/` | The game, `prism5`, its `lib/` and `icon.png`, plus an entry in the desktop's app menu (`~/.local/share/applications/prism5-<titleid>.desktop`). |
 | Windows | `%LOCALAPPDATA%\Programs\PriSm5\<Game name>\` | The game, `prism5.exe`, its `upscalers\` and `icon.ico`, plus a Start menu shortcut `PriSm5\<Game name>`. |
 
-The game goes in as **Compact** (a `.zar` archive, about two thirds of the folder; the default) or a **Folder copy**. A `.zar` is copied as it is, and a `.pkg` always goes in Compact. The page shows the room needed and refuses when it does not fit (1 GB is kept free). The install is made beside its target with progress and Cancel, moved into place when complete, then checked with the game's check; a cancel or a failure removes all of it. Your copy is only read. Settings and saves stay in PriSm5's shared folders, so the app and PriSm5 OS share them.
+The game goes in as **Compact** (a `.zar` archive, about two thirds of the folder; the default) or a **Folder copy**. A `.zar` is copied as it is, and a `.pkg` always goes in Compact. The page shows the room needed and refuses when it does not fit (1 GB is kept free). The install is made beside its target with progress and Cancel, moved into place when complete, then checked with the game's check; a cancel or a failure removes all of it. Your copy is only read. Settings and saves stay in PriSm5's shared folders, so the installed game and the PriSm5 app share them.
 
 **Also add it to Steam** on the Install page adds the new app to Steam when the install is done. An installed game's page offers **Show in Finder** (Explorer, Files) and **Uninstall**, which removes the install and its menu entry, never saves.
 
@@ -57,22 +57,22 @@ The game goes in as **Compact** (a `.zar` archive, about two thirds of the folde
 
 **Add to Steam** puts the game in your Steam library as a non-Steam game, with the game's icon and background as its library art. If the game is installed, the Steam entry starts the installed app; otherwise it plays your copy where it is (`prism5-os --play <game>`, without the home screen). Uninstalling an installed game points its Steam entry back at your copy.
 
-Steam rewrites its list of non-Steam games when it closes, so it must be closed while PriSm5 OS changes it. If Steam is open, PriSm5 OS asks first, then closes Steam, makes the change and opens Steam again. If Steam itself started PriSm5 OS (SteamOS's Gaming Mode, Big Picture), it can't close Steam under itself: add the game from the desktop instead. The Steam user is the one who signed in last. PriSm5 OS keeps a backup of Steam's list (`shortcuts.vdf.prism5.bak`) before each change, and it changes only the entries it made.
+Steam rewrites its list of non-Steam games when it closes, so it must be closed while PriSm5 changes it. If Steam is open, PriSm5 asks first, then closes Steam, makes the change and opens Steam again. If Steam itself started PriSm5 (SteamOS's Gaming Mode, Big Picture), it can't close Steam under itself: add the game from the desktop instead. The Steam user is the one who signed in last. PriSm5 keeps a backup of Steam's list (`shortcuts.vdf.prism5.bak`) before each change, and it changes only the entries it made.
 
 ## Settings
 
 Options (or F1) opens Settings:
 
 - **Games folder**: where your games are.
-- **Saves folder**: where every game's saves go, shared by PriSm5 OS, installed apps and Steam entries. **Use PriSm5's own saves folder** goes back to the default. (Older versions could keep each game in its own folder, `<saves folder>/<game>`; that keeps working until you choose **Stop using per-game folders**.)
+- **Saves folder**: where every game's saves go, shared by the PriSm5 app, installed games and Steam entries. **Use PriSm5's own saves folder** goes back to the default. (Older versions could keep each game in its own folder, `<saves folder>/<game>`; that keeps working until you choose **Stop using per-game folders**.)
 - **Start games fullscreen**: on by default.
 - **Display settings**: window mode, output resolution and refresh rate (Windows exclusive fullscreen), upscaler, render resolution and frame-rate cap. Settings suggested for this computer are shown with the reasons, with **Use suggested**, **Reset settings** and the settings folder. On Windows, the page also downloads NVIDIA's DLSS file, after you accept NVIDIA's license.
 - **This computer**: processor, memory (and on a Mac, Rosetta 2) and advice about them.
 - **Shader cache folder** (Windows): moves the prepared shaders and logs to another drive, or back.
-- **PriSm5 program**: the `prism5` program that starts games. By default, the one beside PriSm5 OS.
+- **PriSm5 program**: the `prism5` program that starts games. By default, the one beside the app.
 - **Open logs**, **Look for games again**, **Uninstall PriSm5…** (Windows), **Quit**.
 
-PriSm5 OS's own settings are kept in `os.txt` in PriSm5's user folder (`~/.local/share/PriSm5` on Linux and macOS, `%APPDATA%\PriSm5` on Windows). Each game's output from its last start is in `os-logs/<game>.log` in PriSm5's cache folder.
+The app's own settings are kept in `os.txt` in PriSm5's user folder (`~/.local/share/PriSm5` on Linux and macOS, `%APPDATA%\PriSm5` on Windows). Each game's output from its last start is in `os-logs/<game>.log` in PriSm5's cache folder.
 
 ## Controls
 
@@ -85,7 +85,7 @@ PriSm5 OS's own settings are kept in `os.txt` in PriSm5's user folder (`~/.local
 | Settings | Options / Menu (Start) | F1 |
 | Back | Circle (B) | Esc |
 
-The mouse works too. While a game runs, PriSm5 OS lets go of the controllers, so only the game reads them. Inside a game, the PS / Guide button opens PriSm5's own Advanced Settings panel ([controls](controls.md#advanced-settings)).
+The mouse works too. While a game runs, PriSm5 lets go of the controllers, so only the game reads them. Inside a game, the PS / Guide button opens PriSm5's own Advanced Settings panel ([controls](controls.md#advanced-settings)).
 
 ## Command line
 
@@ -98,7 +98,7 @@ prism5-os --prepare <game> [--threads N] [--tour]
 prism5-os --convert <game> [--out <file.zar>] [--threads N]
 ```
 
-`--list` prints the games found and their pictures without opening the window. `--shot` writes PriSm5 OS's own window to a PNG once the games are read, then closes (layout checks). `--screen` is one of home, options, confirm, settings, display, computer, saves, install, shaders, playing, convert.
+`--list` prints the games found and their pictures without opening the window. `--shot` writes the app's own window to a PNG once the games are read, then closes (layout checks). `--screen` is one of home, options, confirm, settings, display, computer, saves, install, shaders, playing, convert.
 
 `DSPORT_HOME=<folder>` gives a portable layout in that folder, so a test does not touch your own settings and saves. `DS_SIM_MEMORY_GB` and `DS_SIM_THREADS` stand in for a smaller computer.
 

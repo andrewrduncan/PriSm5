@@ -6,7 +6,7 @@ These are known issues of Demon's Souls, the first title, and of the platforms. 
 
 - The frame rate is below 60 in the busiest places: about 40 to 55 fps on the tested PC.
 - In a window on a 144 or 165 Hz screen the game shows an even 48 or 55 fps. Borderless or fullscreen with G-SYNC or FreeSync, or a 120 Hz screen, gives 60 ([more](settings.md#frame-rate-and-refresh-rate)).
-- The shader preparation covers what the game meets while it plays itself: the levels, their enemies and bosses, and the cutscenes. Shaders it did not meet (rare effects, spells) still compile on first sight, and some of those compiles stutter. On a slower PC the preparation takes longer than an hour, and PriSm5 OS says how long. A level's first arrival can pause briefly. Later visits do not compile them again.
+- The shader preparation covers what the game meets while it plays itself: the levels, their enemies and bosses, and the cutscenes. Shaders it did not meet (rare effects, spells) still compile on first sight, and some of those compiles stutter. On a slower PC the preparation takes longer than an hour, and PriSm5 says how long. A level's first arrival can pause briefly. Later visits do not compile them again.
 - Areas, bosses and the story were reached by the developer's shortcuts in testing. A full playthrough has not been made.
 - Water outside the Nexus can show bands. Some other rare picture faults are known.
 - The sky in the opening cutscene is a little darker than on PS5. Some light shafts look softer too.

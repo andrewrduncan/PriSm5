@@ -5081,7 +5081,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-2. The fonts compiled into PriSm5 OS (from epaint_default_fonts)
+2. The fonts compiled into the PriSm5 app (from epaint_default_fonts)
 ------------------------------------------------------------------------------
 
 ------------------------------------------------------------------------------
@@ -5333,7 +5333,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-3. SDL3: the window, input and sound of the game, and the controllers of PriSm5 OS
+3. SDL3: the window, input and sound of the game, and the controllers of the PriSm5 app
 ------------------------------------------------------------------------------
 
 Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>

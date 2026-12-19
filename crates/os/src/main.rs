@@ -32,7 +32,7 @@ mod windows_ui;
 
 use std::path::PathBuf;
 
-pub const TITLE: &str = "PriSm5 OS";
+pub const TITLE: &str = "PriSm5";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> std::process::ExitCode {
@@ -108,12 +108,12 @@ fn main() -> std::process::ExitCode {
     } else {
         match single::claim(&port_file) {
             Ok(single::Claim::Running) => {
-                println!("PriSm5 OS is already running: it was brought to the front.");
+                println!("PriSm5 is already running: it was brought to the front.");
                 return std::process::ExitCode::SUCCESS;
             }
             Ok(single::Claim::First(l)) => Some(l),
             Err(e) => {
-                eprintln!("PriSm5 OS: {e}; a second start will not find this one.");
+                eprintln!("PriSm5: {e}; a second start will not find this one.");
                 None
             }
         }
@@ -127,7 +127,7 @@ fn main() -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("PriSm5 OS could not open its window: {e}");
+            eprintln!("PriSm5 could not open its window: {e}");
             std::process::ExitCode::FAILURE
         }
     }
