@@ -57,14 +57,44 @@ pub fn note(api: &'static str, path: &str, what: What, bytes: u64) -> bool {
 /// Window counters for APR submissions: count, total ns, maximum ns.
 type Timing = [u64; 3];
 const APR_WORKERS: usize = 16;
+// Millisecond upper bounds, with finer bins around normal streaming times
+// and enough range for burst stalls. p99 is an upper bound, capped by max.
+const BINS_MS: [u64; 32] = [1,2,3,4,5,6,8,10,12,16,20,24,32,40,48,64,80,96,128,160,192,256,320,384,512,640,768,1024,1536,2048,4096,8192];
+#[derive(Clone, Copy)]
+struct Histogram([u64; BINS_MS.len() + 1]);
+impl Histogram {
+    const EMPTY: Self = Self([0; BINS_MS.len() + 1]);
+    fn note(&mut self, d: std::time::Duration) {
+        let ns = d.as_nanos() as u64;
+        self.0[BINS_MS.partition_point(|&ms| ns > ms * 1_000_000)] += 1;
+    }
+    fn p99(&self, timing: Timing) -> f64 {
+        if timing[0] == 0 { return 0.0; }
+        let rank = timing[0] - timing[0] / 100;
+        let mut count = 0;
+        for (i, n) in self.0.iter().enumerate() {
+            count += n;
+            if count >= rank {
+                return BINS_MS.get(i).map_or(timing[2], |ms| (ms * 1_000_000).min(timing[2])) as f64 / 1e6;
+            }
+        }
+        timing[2] as f64 / 1e6
+    }
+}
+impl Default for Histogram {
+    fn default() -> Self { Self::EMPTY }
+}
+
 
 struct Window {
     last: Option<(std::time::Instant, [u64; 4])>,
     steps: [Timing; 3],
     workers: [[Timing; 2]; APR_WORKERS],
+    hist: [Histogram; 2],
+    worker_hist: [[Histogram; 2]; APR_WORKERS],
 }
 
-static WINDOW: Mutex<Window> = Mutex::new(Window { last: None, steps: [[0; 3]; 3], workers: [[[0; 3]; 2]; APR_WORKERS] });
+static WINDOW: Mutex<Window> = Mutex::new(Window { last: None, steps: [[0; 3]; 3], workers: [[[0; 3]; 2]; APR_WORKERS], hist: [Histogram::EMPTY; 2], worker_hist: [[Histogram::EMPTY; 2]; APR_WORKERS] });
 
 fn record(t: &mut Timing, duration: std::time::Duration) {
     let ns = duration.as_nanos() as u64;
@@ -77,6 +107,10 @@ pub fn apr_worker(worker: usize, queued: std::time::Duration, run: std::time::Du
     record(&mut w.steps[1], run);
     record(&mut w.workers[worker][0], queued);
     record(&mut w.workers[worker][1], run);
+    w.hist[0].note(queued);
+    w.hist[1].note(run);
+    w.worker_hist[worker][0].note(queued);
+    w.worker_hist[worker][1].note(run);
 }
 
 pub fn apr_waited(duration: std::time::Duration) {
@@ -128,18 +162,26 @@ fn window_status() -> String {
     let at = std::time::Instant::now();
     let steps = std::mem::take(&mut w.steps);
     let workers = std::mem::take(&mut w.workers);
+    let hist = std::mem::take(&mut w.hist);
+    let worker_hist = std::mem::take(&mut w.worker_hist);
     let threads = dsconfig::zar::take_thread_costs();
     let Some((prev_at, prev)) = w.last.replace((at, now)) else { return String::new() };
     drop(w);
     let costs = std::array::from_fn(|i| now[i].saturating_sub(prev[i]));
     let secs = at.duration_since(prev_at).as_secs_f64();
     let mut s = window(secs, costs, steps);
+    s.push_str(&format!("    file i/o APR p99 upper bound: queued {:.2} ms, run {:.2} ms\n", hist[0].p99(steps[0]), hist[1].p99(steps[1])));
     for (n, [queued, run]) in workers.into_iter().enumerate() {
         if queued[0] != 0 || run[0] != 0 {
-            s.push_str(&format!("    file i/o apr{n}: {}; {}\n", step("queued", queued), step("run", run)));
+            s.push_str(&format!("    file i/o apr{n}: {}; {}; p99 upper bound queued {:.2} ms, run {:.2} ms\n", step("queued", queued), step("run", run), worker_hist[n][0].p99(queued), worker_hist[n][1].p99(run)));
         }
     }
     s.push_str(&thread_lines(secs, threads));
+    if dsconfig::zar::apr_pipeline_enabled() {
+        let (bytes, peak, readers) = super::libs::ampr::pipeline_status();
+        let (workers, busy, peak_busy) = dsconfig::zar::decode_pool_status();
+        s.push_str(&format!("    APR pipeline: {bytes} bytes in flight, peak {peak}; {readers} read-ahead workers busy; archive decode pool {busy}/{workers} busy, peak {peak_busy}\n"));
+    }
     s
 }
 
@@ -173,6 +215,23 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p99_is_an_upper_bound_without_overstating_max() {
+        let mut h = Histogram::EMPTY;
+        let mut timing = [0; 3];
+        for ms in (1..=100).chain([917]) {
+            let d = std::time::Duration::from_millis(ms);
+            h.note(d);
+            record(&mut timing, d);
+        }
+        assert_eq!(h.p99(timing), 128.0);
+        let mut h = Histogram::EMPTY;
+        let mut t = [0; 3];
+        let d = std::time::Duration::from_micros(123);
+        h.note(d); record(&mut t, d);
+        assert_eq!(h.p99(t), 0.123);
+    }
 
     #[test]
     fn window_reports_rates_and_worker_timing() {

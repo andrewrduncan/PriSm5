@@ -50,6 +50,64 @@ static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// Blocks a read needs before its decompression is shared out (2 MiB).
 const PAR_MIN: u64 = 32;
 
+/// The experimental APR pipeline is a startup switch, shared by archive
+/// reads and the runtime's APR workers. Off keeps the original read path.
+pub fn apr_pipeline_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("DS_APR_PIPELINE").ok().as_deref() == Some("1"))
+}
+
+/// Only lower the priority of the background I/O threads, never the game
+/// or recording threads. Linux nice uses the calling task's priority.
+pub fn lower_io_priority() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        unsafe extern "C" { fn nice(increment: std::ffi::c_int) -> std::ffi::c_int; }
+        let _ = nice(5);
+    }
+}
+
+/// Parallelize reads of at least 256 KiB in pipeline mode. The shared pool
+/// replaces per-read thread creation and retains one zstd context per worker.
+const PIPELINE_PAR_MIN: u64 = 4;
+static DECODE_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+static DECODE_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DECODE_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn decode_pool() -> &'static rayon::ThreadPool {
+    DECODE_POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(THREADS.load(std::sync::atomic::Ordering::Relaxed))
+            .thread_name(|i| format!("zar-decode-{i}"))
+            .start_handler(|_| lower_io_priority())
+            .build().expect("shared archive decode pool")
+    })
+}
+
+struct DecodeBusy;
+impl DecodeBusy {
+    fn new() -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let busy = DECODE_BUSY.fetch_add(1, Relaxed) + 1;
+        DECODE_PEAK.fetch_max(busy, Relaxed);
+        Self
+    }
+}
+impl Drop for DecodeBusy {
+    fn drop(&mut self) {
+        DECODE_BUSY.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Shared decode pool workers, active now, and highest simultaneous activity
+/// since the previous report (the next window starts at the current count).
+pub fn decode_pool_status() -> (usize, usize, usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let busy = DECODE_BUSY.load(Relaxed);
+    let peak = DECODE_PEAK.swap(busy, Relaxed);
+    (DECODE_POOL.get().map_or(0, |p| p.current_num_threads()), busy, peak.max(busy))
+}
+
 /// Archive data I/O and block decode/copy costs, across all threads: read
 /// ns, stored bytes, decode/copy ns, decoded/copied bytes. The aggregate
 /// matches the existing file-I/O window used by the GTA profiling tools.
@@ -477,12 +535,23 @@ impl ZarArchive {
             src.resize(len, 0);
             self.with_handle(len, |h| SeekReadExact::seek_read_exact(h, &mut src[..len], self.data_off + start))?;
             let src = &src[..len];
-            let threads = THREADS.load(std::sync::atomic::Ordering::Relaxed).min(count.div_ceil(PAR_MIN / 2) as usize);
-            if threads <= 1 || count < PAR_MIN {
+            let pipeline = apr_pipeline_enabled();
+            let min = if pipeline { PIPELINE_PAR_MIN } else { PAR_MIN };
+            let threads = THREADS.load(std::sync::atomic::Ordering::Relaxed).min(count.div_ceil(min / 2) as usize);
+            if threads <= 1 || count < min {
                 for (&(o, s), chunk) in spans.iter().zip(out.chunks_mut(BLOCK)) {
                     decode(&src[(o - start) as usize..(o - start) as usize + s], chunk)?;
                 }
                 return Ok(());
+            }
+            if pipeline {
+                use rayon::prelude::*;
+                return decode_pool().install(|| {
+                    spans.par_iter().zip(out.par_chunks_mut(BLOCK)).try_for_each(|(&(off, size), chunk)| {
+                        let _busy = DecodeBusy::new();
+                        decode(&src[(off - start) as usize..(off - start) as usize + size], chunk)
+                    })
+                });
             }
             // (Each thread a share of the blocks, in order; the reading thread takes the first.)
             let per = (spans.len()).div_ceil(threads);
