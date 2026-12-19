@@ -333,6 +333,26 @@ pub(super) fn other_memory(a: u64, e: u64) -> bool {
     })
 }
 
+/// Diagnosis (`pagetable::audit_outside`): the entries the pages of guest [a, a+n) should have now
+/// (0: no direct memory in an imported chunk).
+pub(super) fn entries(a: u64, n: u64) -> Vec<u64> {
+    let mut v = vec![0; (n / PAGE) as usize];
+    let list = direct(&crate::mem::MEM.lock(), a, a + n);
+    for (g, n, dev) in pieces(&list, |p| chunk(p, false)) {
+        for k in 0..n / PAGE {
+            v[((g - a) / PAGE + k) as usize] = dev + k * PAGE;
+        }
+    }
+    v
+}
+
+/// Diagnosis: the 2 MiB blocks outside the table's span that hold direct memory.
+pub(super) fn outside_blocks() -> std::collections::BTreeSet<u64> {
+    let st = crate::mem::MEM.lock();
+    let all = direct(&st, 0, PT_BASE).into_iter().chain(direct(&st, PT_END, PT_SPACE));
+    all.flat_map(|(g, n, _)| (g >> rdna::translate::PT_DIR_SHIFT)..=((g + n - 1) >> rdna::translate::PT_DIR_SHIFT)).collect()
+}
+
 /// Direct memory's physical address behind device address `d`, if a chunk holds it.
 pub(super) fn phys_of(d: u64) -> Option<u64> {
     CHUNKS.iter().enumerate().find_map(|(i, c)| {

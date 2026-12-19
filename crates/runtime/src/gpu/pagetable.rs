@@ -761,6 +761,82 @@ pub fn read_entry(guest: u64) -> Option<u64> {
     }
 }
 
+/// Diagnosis (`ptaudit`): the leaves outside the table's span as the GPU sees them, each entry
+/// against the direct memory mapped there now: right, missing, leading elsewhere, left over where
+/// nothing is mapped; the directory's entries against the leaves. (Updates still queued or running
+/// show as wrong: what a second audit finds again is not that.)
+pub fn audit_outside() -> String {
+    let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return "no guest page table".into() };
+    let (pools, of) = {
+        let l = LEAVES.lock();
+        (l.pools.clone(), l.of.clone())
+    };
+    let read = |buf: hal::Buffer, at: u64, bytes: u64| -> Result<Vec<u64>, String> {
+        let (hb, hm, hp) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_DST)?;
+        let r = super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[hal::BufferCopy { src_offset: at, dst_offset: 0, size: bytes }]));
+        // SAFETY: `bytes` of host-visible memory, whose copy has ended.
+        let v = r.map(|_| unsafe { std::slice::from_raw_parts(hp as *const u64, (bytes / 8) as usize).to_vec() });
+        // SAFETY: nothing uses the buffer any more.
+        unsafe { hal::free_buffer(hb, hm) };
+        v.map_err(|e| format!("readback: {e}"))
+    };
+    let mut got = Vec::new();
+    for p in &pools {
+        match read(p.0, 0, POOL_LEAVES * LEAF * 8) {
+            Ok(v) => got.push(v),
+            Err(e) => return e,
+        }
+    }
+    let dir = match read(t.buf, PT_DIR, (PT_SPACE >> PT_DIR_SHIFT) * 8) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let (mut right, mut windows, mut missing, mut other, mut left, mut lost) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut first: Vec<String> = Vec::new();
+    let mut blocks: Vec<(u64, u64)> = of.into_iter().collect();
+    blocks.sort_unstable();
+    for &(block, leaf) in &blocks {
+        let (pool, k) = ((leaf / POOL_LEAVES) as usize, leaf % POOL_LEAVES);
+        if dir[block as usize] != pools[pool].1 + k * LEAF * 8 {
+            lost += 1;
+        }
+        let at = block << PT_DIR_SHIFT;
+        let want = super::dmempool::entries(at, 1 << PT_DIR_SHIFT);
+        for (i, &e) in got[pool][(k * LEAF) as usize..][..LEAF as usize].iter().enumerate() {
+            let w = want[i];
+            let kind = match (w, e) {
+                (0, 0) => continue,
+                _ if w == e => {
+                    right += 1;
+                    continue;
+                }
+                // (Through an import window of its own: other memory, or a page reached both ways.)
+                (_, 1..) if super::exec::window_of(at + i as u64 * PAGE).is_some_and(|(a, _, va)| va + (at + i as u64 * PAGE - a) == e) => {
+                    windows += 1;
+                    continue;
+                }
+                (_, 0) => {
+                    missing += 1;
+                    "missing"
+                }
+                (0, _) => {
+                    left += 1;
+                    "left over"
+                }
+                _ => {
+                    other += 1;
+                    "elsewhere"
+                }
+            };
+            if first.len() < 12 {
+                first.push(format!("{:#x} {kind} ({e:#x} for {w:#x})", at + i as u64 * PAGE));
+            }
+        }
+    }
+    let none = super::dmempool::outside_blocks().into_iter().filter(|b| blocks.binary_search_by_key(b, |x| x.0).is_err()).count();
+    format!("outside the span {} leaves: {right} entries right, {windows} through an import window, {missing} missing, {other} elsewhere, {left} left over; {lost} leaves the directory does not name, {none} blocks with direct memory without a leaf; first: {}", blocks.len(), first.join(", "))
+}
+
 /// Status line ("" before the table is made).
 pub fn status() -> String {
     if !made() {
