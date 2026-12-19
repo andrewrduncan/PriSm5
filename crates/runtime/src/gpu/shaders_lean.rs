@@ -127,25 +127,32 @@ pub(super) struct LeanPlan {
     plan: Arc<Plan>,
 }
 
-/// `DS_LEAN_EXPR=1`: a resource with words of draw-time expressions, records or table entries
+// The lean path's coverage switches DS_LEAN_EXPR, DS_LEAN_PAIR and DS_LEAN_RUNTIME were added
+// switched off (2026-12-18) and are on by default since, at Andrew's decision after alternating
+// on/off runs on the evo with all three together: Wolverine +10.5% (8.52 vs 7.71 fps over 4
+// pairs), Demon's Souls and STAR WARS Galactic Racer unchanged; DS_LEAN_CHECK clean in all three.
+
+/// `DS_LEAN_EXPR` (on by default; `=0` off): a resource with words of draw-time expressions, records or table entries
 /// takes the lean path, those words resolved by the full path's rules (`shaders::resource_words`).
 /// Off: the whole preparation takes the full path. STAR WARS Galactic Racer: ~1M preparations a
 /// run (about a quarter of them) fell back so.
 fn lean_expr() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_EXPR").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_LEAN_EXPR").ok().as_deref() != Some("0"))
 }
 
-/// `DS_LEAN_PAIR=1`: pointers made of two user-data words (`Ptr::Pair`) are roots of the lean
+/// `DS_LEAN_PAIR` (on by default; `=0` off): pointers made of two user-data words (`Ptr::Pair`) are roots of the lean
 /// path's chains and loads; off: their plans take the full path ("scalar loads", "pointer chain").
 fn lean_pair() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_PAIR").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_LEAN_PAIR").ok().as_deref() != Some("0"))
 }
 
+/// `DS_LEAN_RUNTIME` (on by default; `=0` off): read-only buffers whose descriptor the program
+/// holds in its registers at run time take the lean path; off: their plans take the full path.
 fn lean_runtime() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_RUNTIME").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_LEAN_RUNTIME").ok().as_deref() != Some("0"))
 }
 
 /// Lean preparations that fell back as unreadable or unevaluable, by where: [a resource's
@@ -1090,11 +1097,50 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
 /// 40) when they differ. `second`: a second lean preparation after a difference (one in the
 /// words alone that this one does not show is the title's data read twice moments apart).
 pub(super) fn compare(a: &Prepared, b: &Prepared, second: bool) -> bool {
-    if !second {
-        STATS[5].fetch_add(1, Ordering::Relaxed);
+    if !second && (STATS[5].fetch_add(1, Ordering::Relaxed) + 1) & 0xF_FFFF == 0 {
+        crate::info!("{}", check_line());
     }
+    let diffs = differences(a, b);
+    if diffs.is_empty() {
+        if second {
+            STATS[7].fetch_add(1, Ordering::Relaxed);
+        }
+        return true;
+    }
+    if STATS[6 + 2 * second as usize].fetch_add(1, Ordering::Relaxed) < 40 {
+        crate::info!("lean check: {:?} {:#x}: the {} lean preparation differs in {}", a.stage, a.addr, if second { "second" } else { "first" }, diffs.join(", "));
+    }
+    false
+}
+
+/// Of the differences left after the second lean read: [gone when both were made again (the
+/// title's writes), there every time (a wrong rule)].
+static SETTLED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `DS_LEAN_CHECK=1`: a difference left after the second lean read, both preparations made again:
+/// `agreed` when they were the same once.
+pub(super) fn settled(b: &Prepared, agreed: bool) {
+    let n = SETTLED[!agreed as usize].fetch_add(1, Ordering::Relaxed);
+    if !agreed && n < 40 {
+        crate::warn!("lean check: {:?} {:#x}: the lean preparation differs EVERY time: a wrong rule", b.stage, b.addr);
+    }
+}
+
+/// `DS_LEAN_CHECK=1`'s counts so far (logged every 2^20 checks).
+fn check_line() -> String {
+    let [made, first, _, second] = [5, 6, 7, 8].map(|k: usize| STATS[k].load(Ordering::Relaxed));
+    let [gone, every] = SETTLED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    format!("lean check: {made} preparations made both ways, {first} differing, {second} still at a second lean read; made again: {gone} the same (the title was writing), {every} differing every time")
+}
+
+/// Whether the two preparations are the same.
+pub(super) fn same(a: &Prepared, b: &Prepared) -> bool {
+    differences(a, b).is_empty()
+}
+
+fn differences(a: &Prepared, b: &Prepared) -> Vec<&'static str> {
     let same_tr = Arc::ptr_eq(&a.found.tr.0, &b.found.tr.0) || a.tr.spec == b.tr.spec;
-    let diffs: Vec<&str> = [
+    [
         (!same_tr, "translation"),
         (a.resources != b.resources, "resources"),
         (a.res_addrs != b.res_addrs, "resource addresses"),
@@ -1109,17 +1155,7 @@ pub(super) fn compare(a: &Prepared, b: &Prepared, second: bool) -> bool {
     .into_iter()
     .filter(|x| x.0)
     .map(|x| x.1)
-    .collect();
-    if diffs.is_empty() {
-        if second {
-            STATS[7].fetch_add(1, Ordering::Relaxed);
-        }
-        return true;
-    }
-    if STATS[6 + 2 * second as usize].fetch_add(1, Ordering::Relaxed) < 40 {
-        crate::info!("lean check: {:?} {:#x}: the {} lean preparation differs in {}", a.stage, a.addr, if second { "second" } else { "first" }, diffs.join(", "));
-    }
-    false
+    .collect()
 }
 
 /// Status line ("" before any lean preparation).

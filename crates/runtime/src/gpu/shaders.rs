@@ -2663,7 +2663,18 @@ fn prepare_stage(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             // title's data read twice a few microseconds apart.)
             if !lean::compare(a, b, false) {
                 if let Some(Ok(a2)) = lean::prepare(addr, &insts, code_hash, user, spec.stage, spec.user_sgprs, spec.user_base, tkey) {
-                    lean::compare(&a2, b, true);
+                    if !lean::compare(&a2, b, true) {
+                        // The title can be writing that data for longer than the three reads took
+                        // (a block of constants several threads' draws read): both made again, a
+                        // few times. A wrong rule of the lean path differs every time.
+                        let agreed = (0..6).any(|_| {
+                            let mut s = spec.clone();
+                            s.resources.clear();
+                            let (Ok(b), Some(Ok(a))) = (prepare(addr, insts.clone(), code_hash, user, &mut s, tmpl), lean::prepare(addr, &insts, code_hash, user, spec.stage, spec.user_sgprs, spec.user_base, tkey)) else { return false };
+                            lean::same(&a, &b)
+                        });
+                        lean::settled(b, agreed);
+                    }
                 }
             }
         }

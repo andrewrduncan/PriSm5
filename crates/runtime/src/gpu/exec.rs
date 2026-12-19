@@ -12098,6 +12098,12 @@ fn batch_seg_lines() -> String {
     s
 }
 
+/// A profiled program's content hash, as the reports show it ("" when it is gone): titles place
+/// their programs elsewhere each run, so two runs' reports are matched by it.
+fn code_label(addr: u64) -> String {
+    shaders::program(addr).map(|(_, h)| format!("; code {h:016x}")).unwrap_or_default()
+}
+
 /// The segment profile's lines (`seg_stamps`).
 fn seg_lines() -> String {
     let t: Vec<u64> = SEG_TOTAL.iter().map(|c| c.load(Ordering::Relaxed)).collect();
@@ -12114,7 +12120,7 @@ fn seg_lines() -> String {
         let top = std::env::var("DS_PROFILE_TOP").ok().and_then(|x| x.parse().ok()).unwrap_or(30usize).max(30);
         for (k, x) in v.iter().take(top) {
             let what = if **k & DRAW_KEY != 0 { format!("draws {:#x}", **k & !DRAW_KEY) } else { format!("cs {:#x}", **k) };
-            s.push_str(&format!("      {what}: {} ms, {} commands, {:.1} us each\n", x[0] / 1_000_000, x[1], x[0] as f64 / x[1].max(1) as f64 / 1000.0));
+            s.push_str(&format!("      {what}: {} ms, {} commands, {:.1} us each{}\n", x[0] / 1_000_000, x[1], x[0] as f64 / x[1].max(1) as f64 / 1000.0, code_label(**k & !DRAW_KEY)));
         }
     }
     if let Some(m) = SEG_EMPTY.lock().as_ref() {
@@ -14241,11 +14247,12 @@ pub fn shader_profile() -> String {
         s.push_str(&l);
     }
     let top = std::env::var("DS_PROFILE_TOP").ok().and_then(|x| x.parse().ok()).unwrap_or(15);
+    let code = code_label;
     for (a, x) in v.iter().take(top) {
         let n = x[0].max(1);
         if **a & DRAW_KEY != 0 {
             let tests = PS_TESTS.lock().as_ref().and_then(|m| m.get(&(**a & !DRAW_KEY)).copied()).map(|t| format!(" (depth tests before as asked {}, as allowed {}, after {} / with the LOD statistics {} / as it writes memory {})", t[0], t[1], t[2], t[4], t[3])).unwrap_or_default();
-            s.push_str(&format!("      draws with shader {:#x}: {} draws, {} us each{tests}\n", **a & !DRAW_KEY, x[0], x[1] / 1000 / n));
+            s.push_str(&format!("      draws with shader {:#x}: {} draws, {} us each{tests}{}\n", **a & !DRAW_KEY, x[0], x[1] / 1000 / n, code(**a & !DRAW_KEY)));
             if let Some(l) = placement_line(**a) {
                 // Buffers of the vertex stage, then of the pixel stage.
                 let rest = l.split_once("; buffers:").map(|(_, r)| r).unwrap_or("");
@@ -14253,7 +14260,7 @@ pub fn shader_profile() -> String {
                 s.push('\n');
             }
         } else {
-            s.push_str(&format!("      cs {a:#x}: {} dispatches, {} us each (+ copies {} / {} us)\n", x[0], x[1] / 1000 / n, x[2] / 1000 / n, x[3] / 1000 / n));
+            s.push_str(&format!("      cs {a:#x}: {} dispatches, {} us each (+ copies {} / {} us){}\n", x[0], x[1] / 1000 / n, x[2] / 1000 / n, x[3] / 1000 / n, code(**a)));
             if let Some(l) = placement_line(**a) {
                 s.push_str(&l);
                 s.push('\n');
