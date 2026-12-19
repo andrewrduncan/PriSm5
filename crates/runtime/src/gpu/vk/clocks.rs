@@ -81,24 +81,33 @@ const HOLD: u32 = 2;
 /// Between two kicks at least, seconds: a card that sinks again at once (heat, a power limit) is
 /// held at peak a fifth of the time at most.
 const REST: u32 = 8;
+/// `tune gpu_clock` 6: the same, but the peak state is HELD: while GTA VI's boat is driven the
+/// card's own clock sinks to 1,800-1,950 MHz and a kick's boost does not last (boat3: 24 kicks,
+/// the mean clock no higher), while the held peak state gave 13.4-13.7 against 12.3-12.6 flips/s in
+/// three pairs (boat5, 2026-12-19). At a view where the card keeps 3,100 MHz by itself nothing is
+/// held. Every `HOLD_LONG` seconds it is let go for `REST_LONG`, to see what the card does alone.
+const LOW_LONG: u64 = 2_300;
+const HOLD_LONG: u32 = 45;
+const REST_LONG: u32 = 5;
 
 impl Kicks {
     /// One second on, with the clock and how busy the card is: whether the peak state is wanted.
-    fn step(&mut self, mhz: u64, busy: u64) -> bool {
+    fn step(&mut self, mhz: u64, busy: u64, long: bool) -> bool {
+        let (low, hold, rest) = if long { (LOW_LONG, HOLD_LONG, REST_LONG) } else { (LOW, HOLD, REST) };
         if self.hold > 0 {
             self.hold -= 1;
             if self.hold == 0 {
-                self.rest = REST;
+                self.rest = rest;
             }
             return self.hold > 0;
         }
         self.rest = self.rest.saturating_sub(1);
-        self.low = if mhz < LOW && busy >= 50 { self.low + 1 } else { 0 };
+        self.low = if mhz < low && busy >= 50 { self.low + 1 } else { 0 };
         if self.low < 3 || self.rest > 0 {
             return false;
         }
         self.low = 0;
-        self.hold = HOLD;
+        self.hold = hold;
         KICKS.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -143,7 +152,8 @@ pub fn status() -> String {
 }
 
 /// Follows `tune gpu_clock` (0: the card's own, 1: standard, 4: peak; AMDGPU_CTX_STABLE_PSTATE_*;
-/// 5: its own, kicked to the peak when it sinks, `Kicks`); once a second.
+/// 5: its own, kicked to the peak when it sinks, `Kicks`; 6: its own, the peak held while it is
+/// sunk); once a second.
 pub fn follow() {
     let set = super::super::tune::gpu_clock();
     // (The clock is read in every mode, for the status.)
@@ -153,14 +163,14 @@ pub fn follow() {
         (props.vendor_id == 0x1002).then(|| reading(props.device_id)).flatten()
     });
     let want = match (set, now) {
-        (5, Some((mhz, busy))) if !REFUSED.load(Ordering::Relaxed) => if KICKING.lock().step(mhz, busy) { PEAK } else { 0 },
-        (5, _) => 0,
+        (5 | 6, Some((mhz, busy))) if !REFUSED.load(Ordering::Relaxed) => if KICKING.lock().step(mhz, busy, set == 6) { PEAK } else { 0 },
+        (5 | 6, _) => 0,
         _ => {
             *KICKING.lock() = Kicks::default();
             set
         }
     };
-    let quiet = set == 5;
+    let quiet = set == 5 || set == 6;
     if ASKED.load(Ordering::Relaxed) == want {
         return;
     }
@@ -207,10 +217,22 @@ mod tests {
     #[test]
     fn a_sunk_clock_is_kicked() {
         let mut k = super::Kicks::default();
-        assert!(!(0..20).any(|_| k.step(3_100, 90) || k.step(500, 10)));
-        let on: Vec<u32> = (0..24).map(|_| k.step(1_500, 75) as u32).collect();
+        assert!(!(0..20).any(|_| k.step(3_100, 90, false) || k.step(500, 10, false)));
+        let on: Vec<u32> = (0..24).map(|_| k.step(1_500, 75, false) as u32).collect();
         assert_eq!(on[..6], [0, 0, 1, 1, 0, 0]);
         let next = on[4..].iter().position(|&x| x == 1).unwrap() as u32;
         assert!((super::REST - 1..=super::REST + 1).contains(&next), "{next}");
+    }
+
+    /// `tune gpu_clock` 6 holds the peak state while the card's own clock is under it, lets go
+    /// for a few seconds now and then, and leaves a card that keeps its boost alone.
+    #[test]
+    fn a_sunk_clock_is_held() {
+        let mut k = super::Kicks::default();
+        assert!(!(0..60).any(|_| k.step(3_100, 90, true) || k.step(1_900, 10, true)));
+        let on: Vec<u32> = (0..120).map(|_| k.step(1_900, 85, true) as u32).collect();
+        let held: u32 = on.iter().sum();
+        assert!(held >= 90, "{held}");
+        assert!(on[3..].iter().any(|&x| x == 0));
     }
 }
