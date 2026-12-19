@@ -1153,8 +1153,9 @@ impl Spec {
         if scalar_reads() {
             0x5343_5244u32.hash(state);
         }
-        if crate::wavemask::exec_values() {
-            0x4558_5641u32.hash(state);
+        // (Off, `DS_EXEC_VALUES=0`: the default's keys have no marker.)
+        if !crate::wavemask::exec_values() {
+            0x4558_5630u32.hash(state);
         }
         if mem::buf_runs() != 0 {
             (0x4252_554Eu32, mem::buf_runs()).hash(state);

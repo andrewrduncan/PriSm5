@@ -634,15 +634,15 @@ fn exec_props(code: &[Inst], fx: &mut [Fx]) {
     }
 }
 
-/// `DS_EXEC_VALUES=1` (part of every program's key): a mask counts as read as a value also where
-/// it is read so after a saveexec made it EXEC (`s_and_saveexec_b64 s0, vcc` then
-/// `s_bcnt1_i32_b64 s1, exec`), and so does the EXEC a program starts with
-/// ([`starts_exec_value`]). Without it such a program runs with each lane holding its own bit
-/// alone and counts 1 (the conformance case "scalars between vector code"). Off until a census
-/// says which programs it moves into lockstep.
+/// A mask counts as read as a value also where it is read so after a saveexec made it EXEC
+/// (`s_and_saveexec_b64 s0, vcc` then `s_bcnt1_i32_b64 s1, exec`), and so does the EXEC a program
+/// starts with ([`starts_exec_value`]). `DS_EXEC_VALUES=0` (part of a program's key): not, as
+/// before 2026-12-19; such a program then runs with each lane holding its own bit alone and
+/// counts 1 (the conformance case "scalars between vector code"). Of GTA VI's 1,021 learned
+/// compute programs four change, none of its 45 heaviest.
 pub(crate) fn exec_values() -> bool {
     static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *W.get_or_init(|| std::env::var("DS_EXEC_VALUES").ok().as_deref() == Some("1"))
+    *W.get_or_init(|| std::env::var("DS_EXEC_VALUES").ok().as_deref() != Some("0"))
 }
 
 /// With [`exec_values`]: whether the EXEC a program starts with may be read as a value (counted,
