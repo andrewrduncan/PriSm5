@@ -6238,7 +6238,7 @@ impl Cp {
     /// arguments are typically written by a culling dispatch shortly before;
     /// the draws after the first then find nothing pending.
     #[track_caller]
-    fn sync_reads(&mut self, reads: &[(u64, u64)]) {
+    fn sync_reads(&mut self, reads: &[(u64, u64)]) -> bool {
         // Past a label wait, a read that dropped a stretch on this label
         // before: the stretch stops before it (the packet runs again once
         // the label passed), keeping what it recorded.
@@ -6246,14 +6246,16 @@ impl Cp {
             if past_conflicts_hit(w.a, reads) {
                 let at = self.cur_packet;
                 self.held_stop("a read its label's writer wrote before", at);
-                return;
+                return false;
             }
         }
         if let (Some(e), true) = (self.exec.as_mut(), self.held.is_some()) {
             e.note_held_reads(reads, 4);
         }
+        let mut waited = false;
         if let Some(e) = self.exec.as_mut() {
             if e.flush_if_writes(reads) {
+                waited = true;
                 let k = (self.cur_opcode as usize).min(255);
                 // (The first waits of each session past the menus, by the reader.)
                 static SAID: AtomicU64 = AtomicU64::new(0);
@@ -6263,6 +6265,7 @@ impl Cp {
                 SYNC_BY_OPCODE[k].fetch_add(1, Ordering::Relaxed);
             }
         }
+        waited
     }
 
     /// Completes all GPU work recorded so far and its deferred effects.
@@ -7624,14 +7627,20 @@ impl Cp {
                                 }
                             }
                         }
-                        let n = if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 };
-                        if self.exec.as_mut().is_some_and(|e| e.writes_pending(&[(a, n)])) {
-                            super::exec::ARGS_REFUSED[refused - 1].fetch_add(1, Ordering::Relaxed);
-                            if refused == 5 {
-                                super::exec::ARGS_REFUSED_BY[super::exec::ARGS_WHY.with(|c| c.get())].fetch_add(1, Ordering::Relaxed);
+                        let t0 = super::exec::profiling().then(Instant::now);
+                        if self.sync_reads(&[(a, if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 })]) {
+                            if let Some(t0) = t0 {
+                                let us = t0.elapsed().as_micros() as u64;
+                                let c = &super::exec::ARGS_REFUSED[refused - 1];
+                                c[0].fetch_add(1, Ordering::Relaxed);
+                                c[1].fetch_add(us, Ordering::Relaxed);
+                                if refused == 5 {
+                                    let c = &super::exec::ARGS_REFUSED_BY[super::exec::ARGS_WHY.with(|c| c.get())];
+                                    c[0].fetch_add(1, Ordering::Relaxed);
+                                    c[1].fetch_add(us, Ordering::Relaxed);
+                                }
                             }
                         }
-                        self.sync_reads(&[(a, if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 })]);
                         idraw_part(0, laps);
                         let laps = laps.map(|_| Instant::now());
                         // The CP hands the base vertex and start instance to the
