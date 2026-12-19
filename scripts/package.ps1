@@ -31,6 +31,12 @@ if (-not (Test-Path $cargo)) { $cargo = 'cargo' }
 if (-not $NoBuild) {
   # (Encoded flags: the paths may hold spaces.)
   $flags = @('-C', 'target-feature=+crt-static', "--remap-path-prefix=$root=ds", "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$($env:USERPROFILE)=home")
+  # (And the C code the crates build, SDL3's in PriSm5 OS: MSVC's /d1trimfile takes these folders
+  # off the file names __FILE__ puts in the program, as -ffile-prefix-map does in
+  # package-unix.sh. A folder with a space in its name cannot be passed this way.)
+  $trim = @($env:USERPROFILE, $cargoHome, $root) | Where-Object { $_ -and -not $_.Contains(' ') } | ForEach-Object { "/d1trimfile:$($_.TrimEnd('\'))\" }
+  $env:CFLAGS = (@($env:CFLAGS) + $trim | Where-Object { $_ }) -join ' '
+  $env:CXXFLAGS = (@($env:CXXFLAGS) + $trim | Where-Object { $_ }) -join ' '
   Push-Location $root
   if ($Pgo) {
     if (-not (Test-Path $Pgo)) { Pop-Location; Write-Host "no profile at $Pgo"; exit 1 }
