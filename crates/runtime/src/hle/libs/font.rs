@@ -340,6 +340,20 @@ sysv! {
         }
     }
 
+    fn sceFontDestroyLibrary(p: *mut u64) -> i32 {
+        if p.is_null() {
+            return E_INVALID_PARAMETER;
+        }
+        let h = p.read_unaligned();
+        match with(|s| matches!(s.objs.get(&h), Some(Obj::Library)).then(|| s.remove(h))) {
+            Some(_) => {
+                p.write_unaligned(0);
+                OK
+            }
+            None => E_INVALID_LIBRARY,
+        }
+    }
+
     fn sceFontSupportSystemFonts(lib: u64) -> i32 {
         lib_check(lib)
     }
@@ -536,6 +550,47 @@ sysv! {
         }
     }
 
+    /// Metrics at the font's own scale and effects (SetScale*, SetEffect*), as the text layout
+    /// asks them (GT7): the render-time metrics come from GetRenderCharGlyphMetrics.
+    fn sceFontGetCharGlyphMetrics(font: u64, code: u32, out: u64) -> i32 {
+        if out == 0 {
+            return E_INVALID_PARAMETER;
+        }
+        let r = with(|s| s.font(font).map(|f| {
+            let found = f.chain.lookup(code).is_some();
+            if invisible(code) {
+                return (true, Metrics::default());
+            }
+            let m = f.chain.metrics(code, &f.style).or_else(|| f.chain.metrics('_' as u32, &f.style)).unwrap_or_default();
+            (found, m)
+        }));
+        match r {
+            Some((found, m)) => {
+                write_metrics(out, &m);
+                if found { OK } else { E_NO_SUPPORT_GLYPH }
+            }
+            None => E_INVALID_FONT_HANDLE,
+        }
+    }
+
+    /// Kerning between two characters: none (the fonts' kerning tables are not read); the four
+    /// floats of the result zero.
+    fn sceFontGetKerning(font: u64, pre: u32, code: u32, out: u64) -> i32 {
+        if out == 0 {
+            return E_INVALID_PARAMETER;
+        }
+        if with(|s| s.font(font).is_none()) {
+            return E_INVALID_FONT_HANDLE;
+        }
+        std::ptr::write_bytes(out as *mut u8, 0, 16);
+        OK
+    }
+
+    /// Binds the font's renderer again (after an unbind): rendering here needs no binding.
+    fn sceFontRebindRenderer(font: u64) -> i32 {
+        font_set(font, |_| ())
+    }
+
     fn sceFontGenerateCharGlyph(font: u64, code: u32, params: u64, out: *mut u64) -> i32 {
         if out.is_null() {
             return E_INVALID_PARAMETER;
@@ -596,6 +651,21 @@ sysv! {
         wr32(surf + 0x14, h.max(0) as u32);
         wr32(surf + 0x20, w.max(0) as u32);
         wr32(surf + 0x24, h.max(0) as u32);
+    }
+
+    /// The surface's scissor: (x, y, w, h), kept within the surface (bytes 0x18-0x27: x0, y0, x1, y1).
+    fn sceFontRenderSurfaceSetScissor(surf: u64, x: i32, y: i32, w: u32, h: u32) {
+        if surf == 0 {
+            return;
+        }
+        let (sw, sh) = (rd32(surf + 0x10) as i64, rd32(surf + 0x14) as i64);
+        let x0 = (x as i64).clamp(0, sw);
+        let y0 = (y as i64).clamp(0, sh);
+        let x1 = (x as i64 + w as i64).clamp(x0, sw);
+        let y1 = (y as i64 + h as i64).clamp(y0, sh);
+        for (i, v) in [x0, y0, x1, y1].into_iter().enumerate() {
+            wr32(surf + 0x18 + 4 * i as u64, v as u32);
+        }
     }
 
     fn sceFontRenderCharGlyphImageHorizontal(font: u64, code: u32, surf: u64, x: f32, y: f32, metrics: u64, out: u64) -> i32 {
@@ -1256,6 +1326,7 @@ pub fn register(r: &mut Registry) {
     crate::reg!(r, "libSceFontFt", [sceFontSelectLibraryFt, sceFontSelectRendererFt]);
     crate::reg!(r, "libSceFont", [
         sceFontMemoryInit,
+        sceFontGetCharGlyphMetrics, sceFontGetKerning, sceFontRebindRenderer, sceFontDestroyLibrary, sceFontRenderSurfaceSetScissor,
         sceFontCreateLibraryWithEdition,
         sceFontCreateRendererWithEdition,
         sceFontDestroyRenderer,
