@@ -2244,11 +2244,17 @@ pub fn gtt_short() -> Option<u64> {
 }
 
 /// Whether `size` bytes still fit in video memory itself at the last reading, its floor
-/// (`Ctx::combined`) taken: for an image that system memory refused, which would not be made.
+/// (`Ctx::combined`) taken: for an image that system memory refused, which would not be made. As
+/// the mirror's blocks there, 256 MiB stay free, and of both heaps' room the margin: with the GTT
+/// full too it is what keeps the device.
 pub fn fits_in_floor(size: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    let [du, db, margin] = [0, 1, 5].map(|k| COMBINED[k].load(Relaxed));
-    margin != 0 && du + size + (128 << 20) <= db
+    let [du, db, free, margin] = [0, 1, 4, 5].map(|k| COMBINED[k].load(Relaxed));
+    floor_holds(du, db, free, margin, size)
+}
+
+fn floor_holds(du: u64, db: u64, free: u64, margin: u64, size: u64) -> bool {
+    margin != 0 && du + size + (256 << 20) <= db && free >= margin + size
 }
 
 /// The two heaps' room as `Ctx::combined` last saw it, and a warning when it is short (at most
@@ -3626,6 +3632,16 @@ impl Ctx {
 
 #[cfg(test)]
 mod validation_switch_tests {
+    /// The last of video memory, by GTA VI's black world (2026-12-19) and its neighbours.
+    #[test]
+    fn the_floor_holds_a_texture() {
+        let m = |v: u64| v << 20;
+        assert!(super::floor_holds(m(14_831), m(15_591), m(2_900), m(1_607), 768));
+        assert!(!super::floor_holds(m(15_340), m(15_591), m(2_900), m(1_607), m(1)));
+        assert!(!super::floor_holds(m(14_831), m(15_591), m(1_607), m(1_607), 768), "the margin of both heaps");
+        assert!(!super::floor_holds(m(1_000), m(15_591), m(9_000), 0, 768), "no floor there");
+    }
+
     #[test]
     fn subgroup_policy_includes_blackwell_boundary() {
         assert!(super::modes_checked_on(0x10de, 0x2684));
