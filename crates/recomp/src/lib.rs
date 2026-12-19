@@ -6,6 +6,7 @@
 //! (indirect branches, instruction sets, atomics, segment use).
 
 pub mod a64;
+pub mod cache;
 pub mod difftest;
 pub mod exec;
 pub mod state;

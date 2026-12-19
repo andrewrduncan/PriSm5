@@ -33,11 +33,53 @@ impl Translated {
 /// Room after each translation for the code it lacks, translated when first reached.
 const ROOM: u64 = 16 << 20;
 
-/// Translates a module (its ELF file).
+/// Where translations are kept (per title; none: translated at every start).
+static CACHE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_cache_dir(dir: std::path::PathBuf) {
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = CACHE_DIR.set(dir);
+    }
+}
+
+/// What every translation depends on besides its module: this executable (the translator).
+fn translator_key() -> u64 {
+    static KEY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *KEY.get_or_init(|| {
+        std::env::current_exe().and_then(std::fs::read).map(|b| recomp::cache::hash(&b, 0x7472)).unwrap_or_else(|e| {
+            crate::warn!("translation cache: reading this executable: {e}");
+            0
+        })
+    })
+}
+
+/// Translates a module (its ELF file), or loads its translation kept from an earlier start.
 pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
     let t = std::time::Instant::now();
     let img = recomp::image::Image::from_file(elf.to_vec()).map_err(|e| format!("{name}: {e}"))?;
+    let tk = translator_key();
+    let key = recomp::cache::hash(elf, tk);
+    let file = CACHE_DIR.get().filter(|_| tk != 0).map(|d| d.join(format!("{}-{key:016x}.bin", std::path::Path::new(name).file_name().map_or("module".into(), |n| n.to_string_lossy()))));
+    if let Some(tr) = file.as_deref().and_then(|f| recomp::cache::load(f, key)) {
+        crate::info!("{name}: translation loaded ({} KiB) in {:.2?}", 4 * tr.code.len() / 1024, t.elapsed());
+        let more = recomp::translate::More::new(img).map_err(|e| format!("{name}: {e}"))?;
+        return Ok(Translated { tr, more: std::sync::Mutex::new(Some(Box::new(more))) });
+    }
     let tr = recomp::translate::translate(&img).map_err(|e| format!("{name}: translating: {e}"))?;
+    if let Some(f) = &file {
+        // (Translations of this module by an earlier translator: gone.)
+        let prefix = format!("{}-", f.file_name().unwrap().to_string_lossy().rsplit_once('-').unwrap().0);
+        if let Ok(rd) = std::fs::read_dir(f.parent().unwrap()) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with(&prefix) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        if let Err(e) = recomp::cache::save(f, key, &tr) {
+            crate::warn!("{name}: keeping the translation: {e}");
+        }
+    }
     crate::info!(
         "{name}: translated {} functions, {} instructions ({} left to trap) into {} KiB in {:.2?}",
         tr.stats.functions,

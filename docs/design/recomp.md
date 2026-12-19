@@ -296,6 +296,10 @@ back (`glue::call_host`, the path HLE bridges will use too).
      profile has the GPU as the limit. Open: those title fixes natively (their patches and
      trampolines translated, hooks bound as bridges) or render size as a translation
      variable without patching.
-   - Next: the translation cached on disk per title; `pthread_exit`; guest exceptions;
-     variadic HLE functions.
+   - Translations are kept on disk per title (`recomp::cache`; the shader cache's `code/<title>`),
+     keyed by the module's bytes and the translator executable's, and checked whole when
+     read: Demon's Souls' modules translate in 1.8 s on the first start and load in 90 ms
+     after. `pthread_exit` unwinds to the thread's host frame; no HLE function is variadic
+     (the title's printf family is its own libc, translated).
+   - Next: guest exceptions (the title's own handlers, for faults in translated code).
 5. **Demon's Souls to gameplay natively**, then performance.
