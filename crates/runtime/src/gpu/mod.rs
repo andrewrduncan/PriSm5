@@ -274,6 +274,7 @@ pub mod tune {
         Tunable { name: "seg_reserve", env: "DS_SEG_RESERVE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "count_cap", env: "DS_COUNT_CAP", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "evict_by_time", env: "DS_EVICT_BY_TIME", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "submit_hold_one", env: "DS_SUBMIT_HOLD_ONE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -552,6 +553,18 @@ pub mod tune {
     const COUNT_CAP: usize = 225;
 
     const EVICT_BY_TIME: usize = 226;
+    const SUBMIT_HOLD_ONE: usize = 227;
+
+    /// The submission thread keeps the batches it took for at most this many microseconds while
+    /// the main queue has one submission unfinished (`exec::hold_for_more`; `submit_hold` holds
+    /// only behind two), so that batches coming close together go to Vulkan in one submission.
+    /// The GPU idles ~100 us between two submissions and ~7 us between two batches of one
+    /// (Demon's Souls on the evo: ~90 submissions a frame, a third of its GPU frame idle). The
+    /// hold ends as soon as that submission completes. 0: no such hold.
+    #[inline]
+    pub fn submit_hold_one() -> u64 {
+        get(SUBMIT_HOLD_ONE)
+    }
 
     /// Whether textures past their use age by time below 30 flips a second (`images::evict_age`);
     /// 0: by flips alone (`EVICT_AGE`). Off until measured: in GTA VI the memory that eviction cannot
@@ -578,6 +591,7 @@ pub mod tune {
         assert_eq!(ALL[EOP_MARKER].name, "eop_marker");
         assert_eq!(ALL[GROUP_PICKS].name, "group_picks");
         assert_eq!(ALL[OPEN_GROW].name, "open_grow");
+        assert_eq!(ALL[SUBMIT_HOLD_ONE].name, "submit_hold_one");
         assert_eq!(ALL[SEG_RESERVE].name, "seg_reserve");
         assert_eq!(ALL[COUNT_CAP].name, "count_cap");
         assert_eq!(ALL[EVICT_BY_TIME].name, "evict_by_time");
