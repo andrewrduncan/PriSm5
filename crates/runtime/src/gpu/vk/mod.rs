@@ -1898,7 +1898,7 @@ impl Ctx {
         if !self.in_main_heap(ty) {
             return false;
         }
-        if gate_refuses(size) {
+        if !super::slab::just_freed() && gate_refuses(size) {
             return true;
         }
         if self.sim_alloc_fails(ty, size) {

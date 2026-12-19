@@ -368,7 +368,7 @@ fn in_floor(ty: u32, size: u64) -> Result<Mem, String> {
         Err(format!("vkAllocateMemory({size}): {} (refused: {why})", super::vk::SIM_OOM))
     };
     let failed = FAILED.load(Relaxed);
-    if failed != 0 && clock_ms() < failed + 1000 {
+    if failed != 0 && clock_ms() < failed + 1000 && !just_freed() {
         return refused("the driver had no video memory moments ago");
     }
     // (The heaps read anew every 20 ms, as `Ctx::past_budget` does; what went out since counts.)
@@ -415,21 +415,34 @@ fn system(req: vk::MemoryRequirements) -> Option<Mem> {
 }
 
 thread_local! {
-    static LAST_RESORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [in `last_resort`, memory was freed for it].
+    static LAST_RESORT: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
 }
 
-/// Runs `make`, an image's creation that failed, once more with all that may be had: no refusal
-/// window stands before it, and system memory is taken down to its floor (`Ctx::system_alloc_in`).
-pub fn last_resort<T>(make: impl FnOnce() -> T) -> T {
-    LAST_RESORT.set(true);
-    let r = make();
-    LAST_RESORT.set(false);
-    r
+/// Runs `make`, an image's creation that failed, once more with all that may be had: system
+/// memory's refusal window does not stand before it, and system memory is taken down to its floor
+/// (`Ctx::system_alloc_in`). With `freed`, memory having just come free for it, the driver is asked
+/// for video memory inside its refusal windows too (`just_freed`).
+pub fn last_resort<T>(freed: bool, make: impl FnOnce() -> T) -> T {
+    struct Over;
+    impl Drop for Over {
+        fn drop(&mut self) {
+            LAST_RESORT.set([false; 2]);
+        }
+    }
+    let _over = Over;
+    LAST_RESORT.set([true, freed]);
+    make()
 }
 
 /// Whether this thread is in `last_resort`.
 pub fn resorting() -> bool {
-    LAST_RESORT.get()
+    LAST_RESORT.get()[0]
+}
+
+/// Whether it is, after memory came free.
+pub fn just_freed() -> bool {
+    LAST_RESORT.get()[1]
 }
 
 /// The largest image a slab takes, bytes (None: no slabs).

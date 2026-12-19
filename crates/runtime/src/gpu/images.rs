@@ -3592,13 +3592,17 @@ fn in_slab(_m: &hal::ImageMemory) -> bool {
     false
 }
 
+/// The bytes of `key`'s image, about: its first level's, with smaller ones a third more.
+fn bytes_about(key: &ImageKey) -> u64 {
+    let block = if is_compressed(key.format) { 16 } else { 1 };
+    let bytes = (key.width as u64 * key.height as u64 * key.layers.max(1) as u64 * texel_bytes(key.format) as u64 / block).max(1);
+    if key.levels > 1 { bytes + bytes / 3 } else { bytes }
+}
+
 /// `key`'s image was not made (`create_in`).
 fn note_refused(key: ImageKey) {
     use std::sync::atomic::Ordering::Relaxed;
-    let block = if is_compressed(key.format) { 16 } else { 1 };
-    let bytes = (key.width as u64 * key.height as u64 * key.layers.max(1) as u64 * texel_bytes(key.format) as u64 / block).max(1);
-    // (The smaller levels: a third more.)
-    let bytes = if key.levels > 1 { bytes + bytes / 3 } else { bytes };
+    let bytes = bytes_about(&key);
     let own = slab_share().is_some_and(|n| bytes > n);
     ROOM_WANTED[own as usize].fetch_max(bytes, Relaxed);
     let mut g = REFUSED.lock();
@@ -3861,7 +3865,7 @@ fn stream() {
         let mib = |b: u64| b >> 20;
         let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
         crate::info!(
-            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {}; not made {}; in system memory {}; lock {} us",
+            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; lock {} us",
             mib(raw),
             mib(budget),
             mib(st.held[0]),
@@ -3894,6 +3898,7 @@ fn stream() {
             n(&rs::BUSY),
             n(&rs::RETRIED[1]),
             n(&rs::RETRIED[0]),
+            rs::REAP_US.swap(0, Relaxed),
             n(&IMAGE_FAILS),
             mib(hal::memory_stats().system_bytes),
             rs::HELD_US.swap(0, Relaxed)
@@ -7120,20 +7125,33 @@ impl Images {
     fn create_last(&mut self, key: ImageKey, refused: Result<(hal::Image, hal::ImageMemory, u64), String>) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
         use super::residency as rs;
         use std::sync::atomic::Ordering::Relaxed;
-        static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let freed = super::exec::reap_dead_images(32 << 20);
-        let (now, failed) = (pressure_clock_ms(), FAILED.load(Relaxed));
-        if freed == 0 && failed != 0 && now < failed + rs::RETRY_MS {
+        static FAILED: Mutex<(rs::Window, u64)> = Mutex::new((rs::Window::new(), 0));
+        let (now, bytes) = (pressure_clock_ms(), bytes_about(&key));
+        let reap = {
+            let mut f = FAILED.lock();
+            let due = now >= f.1 + rs::REAP_MS;
+            if due {
+                f.1 = now;
+            }
+            due
+        };
+        let freed = reap && {
+            let t0 = std::time::Instant::now();
+            let n = super::exec::reap_dead_images(32 << 20);
+            rs::REAP_US.fetch_max(t0.elapsed().as_micros() as u64, Relaxed);
+            n > 0
+        };
+        if !freed && FAILED.lock().0.refuses(now, bytes) {
             return refused;
         }
         rs::RETRIED[0].fetch_add(1, Relaxed);
         #[cfg(gpu_vulkan)]
-        let r = super::slab::last_resort(|| self.create_inner(key, false));
+        let r = super::slab::last_resort(freed, || self.create_inner(key, false));
         #[cfg(not(gpu_vulkan))]
         let r = self.create_inner(key, false);
         match &r {
             Ok(_) => _ = rs::RETRIED[1].fetch_add(1, Relaxed),
-            Err(_) => FAILED.store(now.max(1), Relaxed),
+            Err(_) => FAILED.lock().0.failed(now, bytes),
         }
         r
     }

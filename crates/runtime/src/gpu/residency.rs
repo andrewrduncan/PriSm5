@@ -133,8 +133,34 @@ impl Rate {
 /// The failed last tries for an image (`images::create_in`) are at least this far apart, ms, unless
 /// memory came free: with none left every draw asks.
 pub const RETRY_MS: u64 = 20;
+/// Before a last try dropped images are freed at most this often, ms.
+pub const REAP_MS: u64 = 2;
+
+/// The failed last tries: for `RETRY_MS` after one images of that size and more get none.
+pub struct Window {
+    at: u64,
+    size: u64,
+}
+
+impl Window {
+    pub const fn new() -> Self {
+        Window { at: 0, size: u64::MAX }
+    }
+
+    pub fn refuses(&self, ms: u64, bytes: u64) -> bool {
+        ms < self.at + RETRY_MS && bytes >= self.size
+    }
+
+    /// One of `bytes` failed at `ms`.
+    pub fn failed(&mut self, ms: u64, bytes: u64) {
+        self.size = if ms < self.at + RETRY_MS { self.size.min(bytes) } else { bytes };
+        self.at = ms;
+    }
+}
 /// For the log: [images refused and tried once more in the same call, made then].
 pub static RETRIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The longest freeing before a last try, us, since the last line.
+pub static REAP_US: AtomicU64 = AtomicU64::new(0);
 
 /// For the log: [textures with memory of their own dropped for the driver, slabs emptied for it],
 /// and the flips that did not get the cache.
@@ -185,6 +211,18 @@ mod tests {
     fn the_least_used_slab_that_can_go_is_emptied() {
         assert_eq!(emptiest([(0, 90, true), (1, 10, false), (2, 40, true), (3, 40, true)].into_iter()), [(2, 40), (3, 40), (0, 90)]);
         assert!(emptiest([(0, 90, false)].into_iter()).is_empty());
+    }
+
+    #[test]
+    fn a_large_image_that_fails_keeps_no_small_one_from_its_last_try() {
+        let mut w = Window::new();
+        assert!(!w.refuses(1000, 1 << 30));
+        w.failed(1000, MIB);
+        assert!(w.refuses(1010, 2 * MIB) && w.refuses(1010, MIB) && !w.refuses(1010, 4096));
+        w.failed(1015, 4096);
+        assert!(w.refuses(1034, 4096) && !w.refuses(1035, 4096));
+        w.failed(1040, MIB);
+        assert!(!w.refuses(1041, 4096), "a new window has its own size");
     }
 
     #[test]
