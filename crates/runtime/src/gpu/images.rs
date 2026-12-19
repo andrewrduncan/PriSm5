@@ -3828,6 +3828,11 @@ fn note_streamed(key: &ImageKey, made: Option<&(hal::Image, hal::ImageMemory, u6
     }
 }
 
+/// What may go, the last of it first (why, last use, key), the bytes held ([textures, GPU-written,
+/// images, GPU-written unused 5 s, of them in no block view]) and the textures' bytes in use
+/// (`Images::streamable`).
+type Streamable = (Vec<(super::residency::Class, u64, ImageKey)>, [u64; 5], [u64; 5]);
+
 /// `stream`'s state between flips.
 struct Streaming {
     flip: u64,
@@ -7225,7 +7230,7 @@ impl Images {
             };
             let drop = if standin {
                 let tail = if has_tail { r.image_mip_tail_size.next_multiple_of(block) } else { 0 };
-                standin_drop(drop, tail_first, tail, &level_bytes)
+                standin_drop(drop, tail_first, tail, level_bytes)
             } else {
                 drop
             };
@@ -11080,7 +11085,7 @@ impl Images {
     /// have gone unused to go before others; `keep`: the flips any must have gone unused; `unused`:
     /// whether those merely unused may go (not while churning). (An unmap says nothing of
     /// an image the GPU wrote: `EVICT_AGE`.)
-    fn streamable(&self, frame: u64, rewritten: u64, keep: u64, unused: bool, ages: [u64; 5]) -> (Vec<(super::residency::Class, u64, ImageKey)>, [u64; 5], [u64; 5]) {
+    fn streamable(&self, frame: u64, rewritten: u64, keep: u64, unused: bool, ages: [u64; 5]) -> Streamable {
         use super::residency::Class;
         let (mut held, mut in_use) = ([0, 0, self.map.len() as u64, 0, 0], [0; 5]);
         let idle: Vec<(&ImageKey, &Image)> = self
