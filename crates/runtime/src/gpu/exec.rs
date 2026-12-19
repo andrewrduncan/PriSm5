@@ -6320,7 +6320,9 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
     } else {
         super::pagetable::pending_for(seq, XQ_SUBMITTED.load(Ordering::Acquire))?
     };
-    super::images::flush_uploads();
+    // (Texture uploads first, as when they were submitted ahead of the batch; with a compute queue,
+    // which `on_c` implies, still by themselves: `images::uploads_for`.)
+    let uploads = super::images::uploads_for(seq);
     note_unstamped(seq, table.is_some());
     SUBMIT_KIND.with(|k| k.set(if xpre.is_some() { 1 } else if wait > 0 { 2 } else { 0 }));
     let tl = hal::timelines();
@@ -6373,7 +6375,7 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
             waits.push((cq, xwait, all));
         }
     }
-    let cmds: Vec<hal::CmdBuffer> = table.into_iter().chain(pre).chain([cmd]).collect();
+    let cmds: Vec<hal::CmdBuffer> = uploads.into_iter().chain(table).chain(pre).chain([cmd]).collect();
     // On the main queue every batch signals the batch timeline with its
     // sequence (the completion thread waits for that value).
     hal::submit(hal::Queue::Main, &cmds, &waits, &[(tl.batches, seq)], None)?;
@@ -6754,12 +6756,12 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                     return;
                 }
             };
-            super::images::flush_uploads();
+            let uploads = super::images::uploads_for(specs[j - 1].0);
             note_unstamped(specs[i].0, table.is_some());
             let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
             let cmds: Vec<hal::CmdBuffer> = match group_pre {
-                Some(p) => table.into_iter().chain(p).chain([first_cmd]).collect(),
-                None => table.into_iter().chain(specs[i].1.pre).chain([first_cmd]).collect(),
+                Some(p) => uploads.into_iter().chain(table).chain(p).chain([first_cmd]).collect(),
+                None => uploads.into_iter().chain(table).chain(specs[i].1.pre).chain([first_cmd]).collect(),
             };
             let wait = specs[i..j].iter().map(|(_, s)| s.wait).max().unwrap_or(0);
             let xwait = specs[i..j].iter().map(|(_, s)| s.xwait).max().unwrap_or(0);
@@ -6791,11 +6793,14 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         };
         // (Texture uploads recorded batched ahead of them, as `submit_batch`
         // has them: the batches may use those images.)
-        super::images::flush_uploads();
+        let uploads = super::images::uploads_for(specs[j - 1].0);
         note_unstamped(specs[i].0, table.is_some());
         let mut cmds: Vec<Vec<hal::CmdBuffer>> = specs[i..j].iter().map(|(_, s)| s.pre.into_iter().chain([s.cmd]).collect()).collect();
         if let Some(t) = table {
             cmds[0].insert(0, t);
+        }
+        if let Some(u) = uploads {
+            cmds[0].insert(0, u);
         }
         let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
         // (One submission for the group when no later batch of it waits for work not done yet,
@@ -25685,6 +25690,8 @@ impl Exec {
         let mut failed: Vec<String> = Vec::new();
         BindClock::mark(&mut clk, 10);
         let memo_in_lock = memo_in_lock();
+        // (This stage's own: a view another stage of the command also took is noted again, a
+        // duplicate in `bound.images` and nothing else; review of 96d21e37.)
         let mut seen_in_lock = SeenViews::default();
         super::images::defer_refreshes();
         let r: Result<(), String> = super::images::with(|im| {
