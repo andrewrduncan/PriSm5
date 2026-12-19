@@ -6822,6 +6822,25 @@ fn ring_seg(which: usize) -> u64 {
 /// Descriptor pool of a slot: sets, then descriptors of each POOL_TYPES type.
 const POOL_LIMITS: [u32; 6] = [4096, 32768, 8192, 2048, 8192, 4096];
 const POOL_TYPES: [hal::DescKind; 5] = [hal::DescKind::StorageBuffer, hal::DescKind::SampledImage, hal::DescKind::StorageImage, hal::DescKind::Sampler, hal::DescKind::UniformBuffer];
+/// Pools a slot may add after its first in one batch (`Exec::next_pool`).
+const MORE_POOLS: usize = 8;
+/// Batches that went on in a further descriptor pool instead of ending "full", and pools made.
+static POOL_CHAIN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The descriptor counts of a slot's pool, by POOL_TYPES.
+fn pool_sizes() -> Vec<(hal::DescKind, u32)> {
+    POOL_TYPES.iter().copied().zip(POOL_LIMITS[1..].iter().copied()).collect()
+}
+
+/// `DS_POOL_CHAIN=0`: a batch whose descriptor pool is full ends (as before 2026-12-19), instead
+/// of going on in a further pool of its slot. GTA 6's long shading dispatches bind 1,000-1,600
+/// sampled images each (image tables of 64), so 5-8 of them filled a slot's 8,192 and ended
+/// ~38 batches a flip "full" (gta-speed, capture-2809). A larger pool for every slot would cost
+/// that much again in each of ~450 slots.
+fn pool_chain_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_POOL_CHAIN").map_or(true, |v| v != "0"))
+}
 
 /// `DS_TRACE_CS=<hex address>[,...]`: logs those compute shaders' scalar-load
 /// values and resources whenever the loads change (diagnosing data-dependent
@@ -9324,6 +9343,9 @@ fn releaser_thread(q: usize) {
                         }
                     }
                     hal::reset_desc_pool(x.desc_pool);
+                    for &p in &x.more {
+                        hal::reset_desc_pool(p);
+                    }
                 }
                 host_qreset(x.bq);
                 for (k, seg) in x.segs.into_iter().enumerate() {
@@ -11492,6 +11514,11 @@ struct Slot {
     on_c: bool,
     fence: hal::Fence,
     desc_pool: hal::DescPool,
+    /// Pools after `desc_pool` for a batch that filled it (`Exec::next_pool`): made when first
+    /// needed, kept with the slot, reset with it.
+    more_pools: Vec<hal::DescPool>,
+    /// The pool sets come from now: 0 `desc_pool`, n `more_pools[n - 1]`.
+    pool_at: usize,
     /// Sequence number of the slot's last batch (0: none).
     seq: u64,
     /// Timestamp queries around each dispatch (DS_PROFILE_GPU=1).
@@ -11565,6 +11592,8 @@ struct Slot {
 struct SlotReset {
     pools: [hal::CmdPool; 3],
     desc_pool: hal::DescPool,
+    /// The further descriptor pools the batch used (`Slot::more_pools`).
+    more: Vec<hal::DescPool>,
     fence: hal::Fence,
     /// The slot's batch-stamp queries (reset on the CPU: `host_qreset`).
     bq: hal::QueryPool,
@@ -11883,8 +11912,22 @@ impl Slot {
         }
     }
 
+    /// The pool sets are allocated from.
+    fn set_pool(&self) -> hal::DescPool {
+        if self.pool_at == 0 { self.desc_pool } else { self.more_pools[self.pool_at - 1] }
+    }
+
+    /// Resets the descriptor pools the slot's batch used (`pool_at` goes to 0 at the next
+    /// batch's begin).
+    fn reset_pools(&self) {
+        hal::reset_desc_pool(self.desc_pool);
+        for &p in &self.more_pools[..self.pool_at] {
+            hal::reset_desc_pool(p);
+        }
+    }
+
     fn new(xqueue: Option<hal::Queue>, cqueue: Option<hal::Queue>) -> Result<Slot, String> {
-        let sizes: Vec<(hal::DescKind, u32)> = POOL_TYPES.iter().copied().zip(POOL_LIMITS[1..].iter().copied()).collect();
+        let sizes = pool_sizes();
         let make_pool = |q: hal::Queue| hal::create_cmd_pool(q, true);
         let pool = make_pool(hal::Queue::Main)?;
         let xpool = match xqueue {
@@ -11926,6 +11969,8 @@ impl Slot {
                 on_c: false,
                 fence: hal::create_fence(false).map_err(|e| e.to_string())?,
                 desc_pool: hal::create_desc_pool(POOL_LIMITS[0], &sizes)?,
+                more_pools: Vec::new(),
+                pool_at: 0,
                 seq: 0,
                 // (Timestamps are diagnostics: a slot the backend has no pool for goes untimed,
                 // its executor still runs. Metal's counter heaps are few, process- and
@@ -17409,7 +17454,7 @@ impl Exec {
                     hal::reset_fence(slot.fence).ok();
                     hal::reset(slot.cmd).ok();
                     hal::reset(slot.pre).ok();
-                    hal::reset_desc_pool(slot.desc_pool);
+                    slot.reset_pools();
                 }
                 host_qreset(slot.bq);
             }
@@ -17521,6 +17566,7 @@ impl Exec {
         self.begun_mark = super::timeline::mark();
         self.begun_cycles = if self.begun_mark.is_some() { super::threadcpu::own_cycles() } else { 0 };
         self.pool_use = [0; 6];
+        self.slots[self.cur].pool_at = 0;
         self.ops = [0; OPS];
         self.effect_writes = Default::default();
         self.eop_unordered = false;
@@ -17558,7 +17604,8 @@ impl Exec {
         s.reset_pending = true;
         // (Recorded whole: nothing names the slot's segments after this but its command buffers.)
         let segs = if seg_pool_on() { [s.take_seg(0), s.take_seg(1)] } else { [None; 2] };
-        Some(SlotReset { pools: [s.cpool, s.xcpool, s.ccpool], desc_pool: s.desc_pool, fence: s.fence, bq: s.bq, state: s.reset_state.clone(), segs })
+        let more = s.more_pools[..s.pool_at].to_vec();
+        Some(SlotReset { pools: [s.cpool, s.xcpool, s.ccpool], desc_pool: s.desc_pool, more, fence: s.fence, bq: s.bq, state: s.reset_state.clone(), segs })
     }
 
     /// Creates the current slot when the rotation reached one not made yet
@@ -23343,10 +23390,12 @@ impl Exec {
         }
         // (The system-memory ring decides: a command goes there when the
         // video-memory one has no room left, `bind_sgpr`.)
-        let fits = self.ring_used[0].next_multiple_of(self.ring_align) + ring <= RING_SEG
-            && (0..6).all(|k| self.pool_use[k] + need[k] <= POOL_LIMITS[k])
+        let others = self.ring_used[0].next_multiple_of(self.ring_align) + ring <= RING_SEG
             && (shadow == 0 || self.shadow_used + shadow <= self.slots[self.cur].shadow_cap || self.shadow_room(self.shadow_used + shadow));
-        if !fits {
+        let pool = (0..6).all(|k| self.pool_use[k] + need[k] <= POOL_LIMITS[k]);
+        // (Only the descriptor pool is full: the batch goes on in a further one of its slot.)
+        let chained = others && !pool && (0..6).all(|k| need[k] <= POOL_LIMITS[k]) && pool_chain_on() && self.next_pool();
+        if !(others && pool) && !chained {
             self.submit_for("full");
             self.begin();
             if !self.recording {
@@ -23356,6 +23405,26 @@ impl Exec {
         for k in 0..6 {
             self.pool_use[k] += need[k];
         }
+    }
+
+    /// The recording slot's next descriptor pool (made the first time), its use from 0: false
+    /// when it has MORE_POOLS already or one cannot be made.
+    fn next_pool(&mut self) -> bool {
+        let s = &mut self.slots[self.cur];
+        if s.pool_at == s.more_pools.len() {
+            if s.more_pools.len() >= MORE_POOLS {
+                return false;
+            }
+            match hal::create_desc_pool(POOL_LIMITS[0], &pool_sizes()) {
+                Ok(p) => s.more_pools.push(p),
+                Err(_) => return false,
+            }
+            POOL_CHAIN[1].fetch_add(1, Ordering::Relaxed);
+        }
+        s.pool_at += 1;
+        self.pool_use = [0; 6];
+        POOL_CHAIN[0].fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// A full barrier in the batch being recorded (see `global_barrier`).
@@ -23957,7 +24026,7 @@ impl Exec {
             {
                 hal::reset(s.cmd).ok();
                 hal::reset(s.pre).ok();
-                hal::reset_desc_pool(s.desc_pool);
+                s.reset_pools();
             }
             s.homes.clear();
             s.keep.clear();
@@ -24482,7 +24551,7 @@ impl Exec {
             {
                 hal::reset(s.cmd).ok();
                 hal::reset(s.pre).ok();
-                hal::reset_desc_pool(s.desc_pool);
+                s.reset_pools();
             }
             s.homes.clear();
             s.keep.clear();
@@ -24510,7 +24579,7 @@ impl Exec {
             {
                 hal::reset(s.cmd).ok();
                 hal::reset(s.pre).ok();
-                hal::reset_desc_pool(s.desc_pool);
+                s.reset_pools();
             }
             s.homes.clear();
             s.keep.clear();
@@ -25565,7 +25634,7 @@ impl Exec {
     }
 
     fn alloc_set(&mut self, layout: hal::BindLayout) -> Result<hal::DescSet, String> {
-        hal::allocate_set(self.slots[self.cur].desc_pool, layout)
+        hal::allocate_set(self.slots[self.cur].set_pool(), layout)
     }
 
     fn write_set(&self, set: hal::DescSet, bounds: &[Bound]) {
@@ -27898,6 +27967,9 @@ impl Drop for Exec {
                 }
                 hal::destroy_fence(s.fence);
                 hal::destroy_desc_pool(s.desc_pool);
+                for &p in &s.more_pools {
+                    hal::destroy_desc_pool(p);
+                }
                 for qp in [s.queries, s.bq] {
                     if qp != hal::QueryPool::default() {
                         hal::destroy_query_pool(qp);
@@ -27936,6 +28008,16 @@ fn clear_pass_line() -> String {
 }
 
 /// One status line for hang reports.
+/// Status line of the descriptor pool chain (`pool_chain_on`).
+pub fn pool_chain_line() -> String {
+    format!(
+        "    descriptor pools: {} batches went on in a further pool instead of ending full ({} pools made; `DS_POOL_CHAIN` {})\n",
+        POOL_CHAIN[0].load(Ordering::Relaxed),
+        POOL_CHAIN[1].load(Ordering::Relaxed),
+        if pool_chain_on() { "on" } else { "off" }
+    )
+}
+
 pub fn status() -> String {
     format!(
         "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused ({} more written buffers in the copy of another of their dispatch), {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
