@@ -87,11 +87,32 @@ impl<T> Drop for Guard<'_, T> {
 type Census = Mutex<Option<HashMap<(&'static str, u32), [u64; 4]>>>;
 static HOLDS: Census = Mutex::new(None);
 static WAITS: Census = Mutex::new(None);
+/// Steps of the mapping changes made under the lock, by name (line 0).
+static STEPS: Census = Mutex::new(None);
+
+/// The start of a step (`step`); None without `DS_MEM_HOLDS=1`.
+#[inline]
+pub fn begin() -> Option<Instant> {
+    on().then(Instant::now)
+}
+
+/// Counts the step `name`, begun at `t`, and begins the next.
+#[inline]
+pub fn step(t: &mut Option<Instant>, name: &'static str) {
+    if let Some(s) = t {
+        add(&STEPS, (name, 0), s.elapsed());
+        *s = Instant::now();
+    }
+}
 
 fn note(c: &Census, site: Site, d: Duration) {
+    add(c, (site.file(), site.line()), d);
+}
+
+fn add(c: &Census, key: (&'static str, u32), d: Duration) {
     let ns = d.as_nanos() as u64;
     let mut g = c.lock();
-    let e = g.get_or_insert_with(HashMap::new).entry((site.file(), site.line())).or_default();
+    let e = g.get_or_insert_with(HashMap::new).entry(key).or_default();
     *e = [e[0] + 1, e[1] + ns, e[2].max(ns), e[3] + (ns >= 1_000_000) as u64];
 }
 
@@ -112,13 +133,14 @@ pub fn status() -> String {
     if !on() {
         return String::new();
     }
-    format!("    the memory table's lock (`DS_MEM_HOLDS`): held {}; waited for {}\n", part(&HOLDS), part(&WAITS))
+    format!("    the memory table's lock (`DS_MEM_HOLDS`): held {}; waited for {}; steps of mapping changes {}\n", part(&HOLDS), part(&WAITS), part(&STEPS))
 }
 
 /// Clears the counts (`profile reset`).
 pub fn reset() {
     *HOLDS.lock() = None;
     *WAITS.lock() = None;
+    *STEPS.lock() = None;
 }
 
 #[cfg(test)]
