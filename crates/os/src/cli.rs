@@ -1,7 +1,7 @@
 //! What `prism5-os` does without its window (what was the setup app's command line):
 //!
 //! - `--check <folder, .zar or .pkg>`: the game's check, said; exit 0 when it passes.
-//! - `--convert <folder or .pkg> [--out <file.zar>] [--threads N]`: Convert to .zar (beside the game
+//! - `--convert <folder or .pkg> [--out <file.zar>] [--threads N] [--gdeflate]`: Convert to .zar (beside the game
 //!   unless `--out` says where; checked byte for byte, the original kept); exit 0 done, 12 stopped
 //!   by Ctrl+C, 1 failed.
 //! - `--prepare <folder, .zar or .pkg> [--threads N] [--tour]`: the game's shaders prepared, as
@@ -24,19 +24,21 @@ pub fn check(args: &mut impl Iterator<Item = String>) -> ExitCode {
     if c.ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-/// `--convert <game folder or .pkg> [--out <file.zar>] [--threads N]`: Convert to .zar without the
+/// `--convert <game folder or .pkg> [--out <file.zar>] [--threads N] [--gdeflate]`: Convert to .zar without the
 /// window (`dsconfig::convert`), beside the game unless `--out` says where; its progress printed.
 /// The game is checked first and the result printed. Exit 0 converted, 12 stopped (Ctrl+C; nothing
 /// kept), 1 failed, 2 usage.
 pub fn convert(args: &mut impl Iterator<Item = String>) -> ExitCode {
     use dsconfig::convert::{self as cv, Phase};
     let usage = || {
-        eprintln!("usage: prism5-os --convert <game folder or .pkg> [--out <file.zar>] [--threads N]");
+        eprintln!("usage: prism5-os --convert <game folder or .pkg> [--out <file.zar>] [--threads N] [--gdeflate]");
         ExitCode::from(2)
     };
     let (mut game, mut out, mut threads) = (None::<PathBuf>, None::<PathBuf>, cv::default_threads());
+    let mut gdeflate = false;
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--gdeflate" => gdeflate = true,
             "--out" => match args.next() {
                 Some(o) => out = Some(PathBuf::from(o)),
                 None => return usage(),
@@ -77,7 +79,7 @@ pub fn convert(args: &mut impl Iterator<Item = String>) -> ExitCode {
     let stop = setup_core::shaders::stop_on_signals();
     let last = std::sync::Mutex::new((None::<Phase>, std::time::Instant::now()));
     let started = std::time::Instant::now();
-    let r = cv::convert(&src, &out, threads, &|phase, done, total| {
+    let r = cv::convert_with_gdeflate(&src, &out, threads, gdeflate, &|phase, done, total| {
         let mut l = last.lock().unwrap();
         // (A line when a phase starts, then one every two seconds, and the last.)
         if l.0 != Some(phase) || l.1.elapsed().as_secs() >= 2 || done == total {

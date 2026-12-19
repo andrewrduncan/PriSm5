@@ -3,12 +3,14 @@
 //! `convert` uses to make a `.zar` of a folder or a package). `Archive` is any game archive the
 //! game is read from in place: a `.zar`, or a PS5 package (`.pkg`, read by `ps5pkg`).
 //!
-//! The format (version 1; every number big-endian; the public .zar format's layout, as
+//! The format (versions 1 and 2; every number big-endian; the public .zar format's layout, as
 //! docs/PROVENANCE.md records it; this code is the port's own): the files' bytes one after
 //! another, cut into 64 KiB blocks, each block a zstd frame, or kept as it is when it would not
 //! shrink (then 64 KiB long); the last block padded with zeros; padding to 8 bytes. Then the
 //! offset records, one per 16 blocks: the offset of its first block in the data section (u64)
-//! and each block's stored size minus one (u16). Then the names, each once: a length byte (two
+//! and each block's stored size minus one (u16). Version 2 appends sixteen
+//! codec bytes to each record (0 stored, 1 zstd, 2 GDeflate tile).
+//! Then the names, each once: a length byte (two
 //! bytes, the first with its top bit set, for 128 and longer: the low 7 bits, then the rest),
 //! then the bytes. Then the tree: 16-byte entries in breadth-first order, the root first: a
 //! name offset (0x7FFFFFFF for the root) with the top bit set for a file; for a file its offset
@@ -17,7 +19,7 @@
 //! count, the children sorted by name with ASCII letters folded to lower case. Then two empty
 //! meta sections. Last a 144-byte footer: the six sections' offsets and sizes (data, offset
 //! records, names, tree, meta directory, meta data), the SHA-256 of the whole file with this
-//! hash zeroed, the file's size, the version 0x61BF3A01 and the magic 0x169F52D6.
+//! hash zeroed, the file's size, the version 0x61BF3A01 or 0x61BF3A02 and the magic 0x169F52D6.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -37,6 +39,12 @@ const ENTRY_BYTES: usize = 16;
 const FOOTER_BYTES: usize = 16 * 6 + 32 + 8 + 4 + 4;
 const MAGIC: u32 = 0x169F_52D6;
 const VERSION1: u32 = 0x61BF_3A01;
+const VERSION2: u32 = 0x61BF_3A02;
+const RECORD_BYTES_V2: usize = RECORD_BYTES + PER_RECORD;
+const STORED_CODEC: u8 = 0;
+const ZSTD_CODEC: u8 = 1;
+const GDEFLATE_CODEC: u8 = 2;
+type OffsetRecord = (u64, [u16; PER_RECORD], [u8; PER_RECORD]);
 const ROOT_NAME: u32 = 0x7FFF_FFFF;
 /// Decompressed blocks kept for reads that take part of a block (16 MiB).
 const CACHE_BLOCKS: usize = 256;
@@ -99,7 +107,7 @@ pub struct ZarArchive {
     handles: Mutex<Vec<File>>,
     data_off: u64,
     data_size: u64,
-    records: Vec<(u64, [u16; PER_RECORD])>,
+    records: Vec<OffsetRecord>,
     names: Vec<u8>,
     tree: Vec<Entry>,
     /// Every node by its path from the root (lower case, `/` between names; the root is "").
@@ -120,11 +128,14 @@ thread_local! {
 }
 
 /// A block's stored bytes into `out` (64 KiB): copied when kept as it was, else decompressed.
-fn decode(stored: &[u8], out: &mut [u8]) -> io::Result<()> {
-    if stored.len() == BLOCK {
+fn decode(stored: &[u8], codec: u8, out: &mut [u8]) -> io::Result<()> {
+    if codec == STORED_CODEC {
+        if stored.len() != BLOCK { return Err(bad("invalid stored block size")); }
         out.copy_from_slice(stored);
         return Ok(());
     }
+    if codec == GDEFLATE_CODEC { return crate::gdeflate::decode(stored, out); }
+    if codec != ZSTD_CODEC { return Err(bad("unknown block codec")); }
     let n = DCTX.with(|c| -> io::Result<usize> {
         let mut c = c.borrow_mut();
         if c.is_none() {
@@ -178,7 +189,7 @@ impl ZarArchive {
         SeekReadExact::seek_read_exact(&f, &mut ft, size - FOOTER_BYTES as u64)?;
         let sec: Vec<(u64, u64)> = (0..6).map(|i| (be64(&ft[i * 16..]), be64(&ft[i * 16 + 8..]))).collect();
         let (total, version, magic) = (be64(&ft[128..]), be32(&ft[136..]), be32(&ft[140..]));
-        if magic != MAGIC || version != VERSION1 {
+        if magic != MAGIC || !matches!(version, VERSION1 | VERSION2) {
             return Err(bad("no .zar footer (another format or version)"));
         }
         if total != size {
@@ -198,17 +209,23 @@ impl ZarArchive {
         let rec = read(sec[1], u32::MAX as u64)?;
         let names = read(sec[2], 0x7FFF_FFFF)?;
         let tree_raw = read(sec[3], u32::MAX as u64)?;
-        if rec.is_empty() || rec.len() % RECORD_BYTES != 0 || tree_raw.is_empty() || tree_raw.len() % ENTRY_BYTES != 0 {
+        let record_bytes = if version == VERSION2 { RECORD_BYTES_V2 } else { RECORD_BYTES };
+        if rec.is_empty() || rec.len() % record_bytes != 0 || tree_raw.is_empty() || tree_raw.len() % ENTRY_BYTES != 0 {
             return Err(bad("its offset records or tree are malformed"));
         }
-        let records: Vec<(u64, [u16; PER_RECORD])> = rec
-            .chunks_exact(RECORD_BYTES)
+        let records: Vec<OffsetRecord> = rec
+            .chunks_exact(record_bytes)
             .map(|r| {
                 let mut s = [0u16; PER_RECORD];
                 for (i, v) in s.iter_mut().enumerate() {
                     *v = be16(&r[8 + 2 * i..]);
                 }
-                (be64(r), s)
+                let tags = if version == VERSION2 {
+                    r[RECORD_BYTES..].try_into().unwrap()
+                } else {
+                    s.map(|size| if size as usize + 1 == BLOCK { STORED_CODEC } else { ZSTD_CODEC })
+                };
+                (be64(r), s, tags)
             })
             .collect();
         let tree: Vec<Entry> = tree_raw
@@ -230,7 +247,7 @@ impl ZarArchive {
         // (Every record within the data and every file within the blocks the records describe: a
         // damaged archive is refused here, not met as a huge read later.)
         let capacity = records.len() as u64 * PER_RECORD as u64 * BLOCK as u64;
-        if records.iter().any(|(b, _)| *b > sec[0].1) {
+        if records.iter().any(|(b, _, tags)| *b > sec[0].1 || tags.iter().any(|&t| t > GDEFLATE_CODEC)) {
             return Err(bad("an offset record past its data"));
         }
         if tree.iter().any(|e| e.file && e.a.checked_add(e.b).is_none_or(|end| end > capacity)) {
@@ -358,27 +375,27 @@ impl ZarArchive {
     }
 
     /// Where block `i` is stored: its offset in the data section and its stored size.
-    fn block_at(&self, i: u64) -> io::Result<(u64, usize)> {
+    fn block_at(&self, i: u64) -> io::Result<(u64, usize, u8)> {
         let (r, k) = ((i / PER_RECORD as u64) as usize, (i % PER_RECORD as u64) as usize);
-        let (base, sizes) = self.records.get(r).ok_or_else(|| bad("a block past its records"))?;
+        let (base, sizes, tags) = self.records.get(r).ok_or_else(|| bad("a block past its records"))?;
         let off = base.checked_add(sizes[..k].iter().map(|&s| s as u64 + 1).sum::<u64>()).ok_or_else(|| bad("a block past its data"))?;
         let stored = sizes[k] as usize + 1;
         if off.checked_add(stored as u64).is_none_or(|end| end > self.data_size) {
             return Err(bad("a block past its data"));
         }
-        Ok((off, stored))
+        Ok((off, stored, tags[k]))
     }
 
     /// Block `i` of the data, decompressed, into `out` (64 KiB).
     fn load_block(&self, i: u64, out: &mut [u8]) -> io::Result<()> {
-        let (off, stored) = self.block_at(i)?;
+        let (off, stored, codec) = self.block_at(i)?;
         let at = self.data_off + off;
-        if stored == BLOCK {
+        if codec == STORED_CODEC && stored == BLOCK {
             return self.with_handle(|h| SeekReadExact::seek_read_exact(h, out, at));
         }
         let mut src = vec![0u8; stored];
         self.with_handle(|h| SeekReadExact::seek_read_exact(h, &mut src, at))?;
-        decode(&src, out)
+        decode(&src, codec, out)
     }
 
     /// Blocks `first..first + count` decompressed into `out` (`count` blocks long): their stored
@@ -388,7 +405,7 @@ impl ZarArchive {
         if count == 1 {
             return self.load_block(first, out);
         }
-        let spans: Vec<(u64, usize)> = (first..first + count).map(|i| self.block_at(i)).collect::<io::Result<_>>()?;
+        let spans: Vec<(u64, usize, u8)> = (first..first + count).map(|i| self.block_at(i)).collect::<io::Result<_>>()?;
         let start = spans[0].0;
         if !spans.windows(2).all(|w| w[0].0 + w[0].1 as u64 == w[1].0) {
             // (Not one after another, as another writer may store them: block by block.)
@@ -405,8 +422,8 @@ impl ZarArchive {
             let src = &src[..len];
             let threads = THREADS.load(std::sync::atomic::Ordering::Relaxed).min(count.div_ceil(PAR_MIN / 2) as usize);
             if threads <= 1 || count < PAR_MIN {
-                for (&(o, s), chunk) in spans.iter().zip(out.chunks_mut(BLOCK)) {
-                    decode(&src[(o - start) as usize..(o - start) as usize + s], chunk)?;
+                for (&(o, s, codec), chunk) in spans.iter().zip(out.chunks_mut(BLOCK)) {
+                    decode(&src[(o - start) as usize..(o - start) as usize + s], codec, chunk)?;
                 }
                 return Ok(());
             }
@@ -418,8 +435,8 @@ impl ZarArchive {
                 let handles: Vec<_> = parts
                     .map(|(sp, o)| {
                         sc.spawn(move || -> io::Result<()> {
-                            for (&(off, s), chunk) in sp.iter().zip(o.chunks_mut(BLOCK)) {
-                                decode(&src[(off - start) as usize..(off - start) as usize + s], chunk)?;
+                            for (&(off, s, codec), chunk) in sp.iter().zip(o.chunks_mut(BLOCK)) {
+                                decode(&src[(off - start) as usize..(off - start) as usize + s], codec, chunk)?;
                             }
                             Ok(())
                         })
@@ -427,8 +444,8 @@ impl ZarArchive {
                     .collect();
                 let mut r = Ok(());
                 if let Some((sp, o)) = first_part {
-                    for (&(off, s), chunk) in sp.iter().zip(o.chunks_mut(BLOCK)) {
-                        if let Err(e) = decode(&src[(off - start) as usize..(off - start) as usize + s], chunk) {
+                    for (&(off, s, codec), chunk) in sp.iter().zip(o.chunks_mut(BLOCK)) {
+                        if let Err(e) = decode(&src[(off - start) as usize..(off - start) as usize + s], codec, chunk) {
                             r = Err(e);
                             break;
                         }
@@ -1060,7 +1077,7 @@ pub fn write_folder(src: &Path, out: &Path, level: i32, threads: usize, progress
     crate::files::archive_output(src, out)?;
     let tree = folder_tree(src)?;
     let partial = partial_path(out);
-    let r = write_tree(tree, &partial, level, threads, progress);
+    let r = write_tree(tree, &partial, level, threads, false, progress);
     finish(r, &partial, out)
 }
 
@@ -1074,7 +1091,7 @@ pub fn write_source(src: &Source, out: &Path, level: i32, threads: usize, progre
     #[cfg(unix)]
     crate::files::archive_output(src.path(), out)?;
     let partial = partial_path(out);
-    let r = write_source_into(src, &partial, level, threads, progress);
+    let r = write_source_into(src, &partial, level, threads, false, progress);
     finish(r, &partial, out)
 }
 
@@ -1087,12 +1104,12 @@ pub fn partial_path(out: &Path) -> PathBuf {
 
 /// Writes the archive of `src` into `file` itself (no rename; removed on an error or a stop).
 /// For `convert`, which checks the archive before it takes its name.
-pub(crate) fn write_source_into(src: &Source, file: &Path, level: i32, threads: usize, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
+pub(crate) fn write_source_into(src: &Source, file: &Path, level: i32, threads: usize, gdeflate: bool, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
     let tree = match src {
         Source::Dir(d) => folder_tree(d),
         Source::Zar { archive, base } => archive_tree(archive, base),
     };
-    let r = tree.and_then(|t| write_tree(t, file, level, threads, progress));
+    let r = tree.and_then(|t| write_tree(t, file, level, threads, gdeflate, progress));
     if r.is_err() {
         let _ = std::fs::remove_file(file);
     }
@@ -1117,7 +1134,7 @@ fn finish(r: io::Result<Written>, partial: &Path, out: &Path) -> io::Result<Writ
 }
 
 /// Writes the archive of `tree` into `partial` (left there, whole or not, for the caller).
-fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
+fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, gdeflate: bool, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
     let (mut nodes, mut files) = tree;
     // (Files in the order their folders were read, so a folder's files lie together.)
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1129,11 +1146,11 @@ fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, progress: 
         // with its own compressor) while this thread reads on, and written in that order by a
         // writer thread that hashes them. (One after another, the whole game took 300 s on the
         // tested PC, 2026-11-23.)
-        type Packed = (u64, io::Result<Vec<u8>>, Vec<u8>);
-        type Data = (io::BufWriter<File>, crate::sha::Sha256, Vec<(u64, [u16; PER_RECORD])>, u64);
+        type Packed = (u64, io::Result<Vec<u8>>, Vec<u8>, u8);
+        type Data = (io::BufWriter<File>, crate::sha::Sha256, Vec<OffsetRecord>, u64);
         let (mut offset, mut done) = (0u64, 0u64);
         let (mut w, mut sha, records, mut written) = std::thread::scope(|s| -> io::Result<Data> {
-            let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(threads * 4);
+            let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(u64, Vec<u8>, bool)>(threads * 4);
             let job_rx = Arc::new(Mutex::new(job_rx));
             let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Packed>(threads * 4);
             for _ in 0..threads {
@@ -1142,12 +1159,12 @@ fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, progress: 
                     let mut c = zstd::bulk::Compressor::new(level);
                     loop {
                         let job = rx.lock().unwrap().recv();
-                        let Ok((seq, raw)) = job else { break };
-                        let packed = match &mut c {
+                        let Ok((seq, raw, gpu)) = job else { break };
+                        let packed = if gpu { crate::gdeflate::encode(&raw) } else { match &mut c {
                             Ok(c) => c.compress(&raw),
                             Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
-                        };
-                        if tx.send((seq, packed, raw)).is_err() {
+                        }};
+                        if tx.send((seq, packed, raw, if gpu { GDEFLATE_CODEC } else { ZSTD_CODEC })).is_err() {
                             break;
                         }
                     }
@@ -1160,21 +1177,22 @@ fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, progress: 
             let writer = s.spawn(move || -> io::Result<Data> {
                 let mut w = io::BufWriter::with_capacity(8 << 20, file);
                 let mut sha = crate::sha::Sha256::new()?;
-                let mut records: Vec<(u64, [u16; PER_RECORD])> = Vec::new();
+                let mut records: Vec<OffsetRecord> = Vec::new();
                 let mut written = 0u64;
                 let mut next = 0u64;
                 // (Blocks compressed ahead of the next one in order wait here.)
-                let mut ahead: HashMap<u64, (io::Result<Vec<u8>>, Vec<u8>)> = HashMap::new();
-                for (seq, packed, raw) in done_rx {
-                    ahead.insert(seq, (packed, raw));
-                    while let Some((packed, raw)) = ahead.remove(&next) {
+                let mut ahead: HashMap<u64, (io::Result<Vec<u8>>, Vec<u8>, u8)> = HashMap::new();
+                for (seq, packed, raw, codec) in done_rx {
+                    ahead.insert(seq, (packed, raw, codec));
+                    while let Some((packed, raw, codec)) = ahead.remove(&next) {
                         let p = packed?;
                         // (Kept as it is when compressing did not make it smaller.)
                         let stored: &[u8] = if p.len() >= BLOCK { &raw } else { &p };
                         if next % PER_RECORD as u64 == 0 {
-                            records.push((written, [0; PER_RECORD]));
+                            records.push((written, [0; PER_RECORD], [ZSTD_CODEC; PER_RECORD]));
                         }
                         records.last_mut().unwrap().1[(next % PER_RECORD as u64) as usize] = (stored.len() - 1) as u16;
+                        records.last_mut().unwrap().2[(next % PER_RECORD as u64) as usize] = if p.len() >= BLOCK { STORED_CODEC } else { codec };
                         w.write_all(stored)?;
                         sha.update(stored)?;
                         written += stored.len() as u64;
@@ -1192,9 +1210,11 @@ fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, progress: 
                 let mut seq = 0u64;
                 let mut cur: Vec<u8> = Vec::with_capacity(BLOCK);
                 let mut buf = vec![0u8; 8 << 20];
-                for (node, input, _) in &files {
+                for (node, input, size) in &files {
                     let mut f = input.reader()?;
                     let start = offset;
+                    let gpu = gdeflate && *size >= 2 * 1024 * 1024;
+                    let first_full = start.div_ceil(BLOCK as u64);
                     loop {
                         let n = f.read(&mut buf)?;
                         if n == 0 {
@@ -1206,7 +1226,7 @@ fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, progress: 
                             cur.extend_from_slice(&rest[..take]);
                             rest = &rest[take..];
                             if cur.len() == BLOCK {
-                                job_tx.send((seq, std::mem::replace(&mut cur, Vec::with_capacity(BLOCK)))).map_err(|_| stopped())?;
+                                job_tx.send((seq, std::mem::replace(&mut cur, Vec::with_capacity(BLOCK)), gpu && seq >= first_full)).map_err(|_| stopped())?;
                                 seq += 1;
                             }
                         }
@@ -1223,7 +1243,7 @@ fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, progress: 
                 // zeros, so that it has offset records.)
                 if !cur.is_empty() || seq == 0 {
                     cur.resize(BLOCK, 0);
-                    job_tx.send((seq, cur)).map_err(|_| stopped())?;
+                    job_tx.send((seq, cur, false)).map_err(|_| stopped())?;
                 }
                 Ok(())
             })();
@@ -1245,13 +1265,14 @@ fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, progress: 
         }
         // The offset records.
         let rec_at = written;
-        for (base, sizes) in &records {
+        for (base, sizes, tags) in &records {
             let mut r = [0u8; RECORD_BYTES];
             r[..8].copy_from_slice(&base.to_be_bytes());
             for (i, s) in sizes.iter().enumerate() {
                 r[8 + 2 * i..10 + 2 * i].copy_from_slice(&s.to_be_bytes());
             }
             emit(&mut w, &mut sha, &r, &mut written)?;
+            if gdeflate { emit(&mut w, &mut sha, tags, &mut written)?; }
         }
         let rec = (rec_at, written - rec_at);
         // The names, each once.
@@ -1319,7 +1340,7 @@ fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, progress: 
             }
             f[96..128].copy_from_slice(hash);
             f[128..136].copy_from_slice(&total_size.to_be_bytes());
-            f[136..140].copy_from_slice(&VERSION1.to_be_bytes());
+            f[136..140].copy_from_slice(&(if gdeflate { VERSION2 } else { VERSION1 }).to_be_bytes());
             f[140..144].copy_from_slice(&MAGIC.to_be_bytes());
             f
         };
