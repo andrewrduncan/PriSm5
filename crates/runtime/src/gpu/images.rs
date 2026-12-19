@@ -6354,7 +6354,12 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     if job.first {
         FIRST_OUT[4].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
     } else {
-        REFRESH_OUT[4].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        let ns = t0.elapsed().as_nanos() as u64;
+        REFRESH_OUT[4].fetch_add(ns, Relaxed);
+        let c = &REFRESH_CAUSE[(job.cause as usize).min(6)];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(prepared.as_ref().is_ok_and(|p| p.copy.is_none()) as u64, Relaxed);
+        c[2].fetch_add(ns, Relaxed);
     }
     stream_census(job.first, job.range.0, job.range.1, t0.elapsed().as_nanos() as u64);
     let r = with(|im| {
@@ -12731,7 +12736,7 @@ impl Images {
         let o: Vec<u64> = REFRESH_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let f: Vec<u64> = FIRST_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let gpu = if o[0] + o[3] + f[0] > 0 {
-            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000)
+            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000) + &refresh_causes()
         } else {
             gpu
         };
