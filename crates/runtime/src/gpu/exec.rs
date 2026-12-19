@@ -1416,6 +1416,23 @@ fn alias_window(mine: (u64, u64), others: &[(u64, u64)]) -> Option<(u64, u64)> {
     }
 }
 
+/// What the first written buffer of window `w` was given (None: `w` is new): its others get the
+/// same, all one copy or all in place. (Each asked for room itself until 2026-12-19. All recording
+/// threads share one limit, so one could be refused and the next, microseconds later, not: its
+/// copy, merged after the dispatch, then undid what the first had stored in place.)
+fn agreed<T: Copy>(placed: &[((u64, u64), T)], w: (u64, u64)) -> Option<T> {
+    placed.iter().find(|p| p.0 == w).map(|p| p.1)
+}
+
+#[cfg(test)]
+#[test]
+fn views_over_each_other_are_placed_alike() {
+    let w = (0x1000, 0x140c);
+    assert_eq!(agreed::<Option<u32>>(&[], w), None, "the first one asks");
+    assert_eq!(agreed(&[(w, None::<u32>)], w), Some(None), "refused: the others are not asked again");
+    assert_eq!(agreed(&[((0, 8), None), (w, Some(7))], w), Some(Some(7)));
+}
+
 #[cfg(test)]
 #[test]
 fn written_buffers_over_each_other_are_one_window() {
@@ -23812,6 +23829,9 @@ impl Exec {
         // The slot's shadow space (grown to what this executor's batches
         // need: `shadow_room` below).
         let mut seg = self.slots[self.cur].shadow_cap;
+        // The windows of written buffers over each other met so far (`alias_window`), with the copy
+        // they share (None: written in place).
+        let mut views_placed = Vec::new();
         let fx = fixed();
         BIND_PLACE.with(|f| f.set(place_class(if self.deferred { 2 } else if self.acb50 { 3 } else if self.compute_cp { 1 } else { 0 }, self.batch_shaders.len())));
         let mut clk = BindClock::start();
@@ -24239,7 +24259,11 @@ impl Exec {
                                         Some((w, atomic))
                                     });
                                     // (Their memory in one import; else all are written in place.)
+                                    // (What the first of them was given holds for the others, `agreed`.)
                                     let one = alias.and_then(|((lo, hi), atomic)| {
+                                        if let Some(first) = agreed(&views_placed, (lo, hi)) {
+                                            return first;
+                                        }
                                         let (b, s, e) = self::span(lo, hi - lo)?;
                                         let at = (lo - s) & !(align - 1);
                                         Some((b, at, (hi - s - at).next_multiple_of(4).min(e - s - at), s + at, (lo - s - at, hi - lo), atomic))
@@ -24306,6 +24330,11 @@ impl Exec {
                                         if let Some(sb) = scratch_buffer() {
                                             placement = Placement::Scratch;
                                             info = hal::BufferRange { buffer: sb, offset: 0, range };
+                                        }
+                                    }
+                                    if let Some((w, _)) = alias {
+                                        if agreed(&views_placed, w).is_none() {
+                                            views_placed.push((w, one.filter(|_| matches!(placement, Placement::Shadow | Placement::ShadowReused))));
                                         }
                                     }
                                     BindClock::mark(&mut clk, 8);
