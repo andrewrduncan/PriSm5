@@ -4,6 +4,8 @@
 
 ## Tested
 
+The figures on this page are from the Windows build that PriSm5 grew out of, with Demon's Souls. PriSm5's own work is tested on Linux with AMD Radeon cards ([graphics cards](../README.md#graphics-cards)).
+
 One PC: Ryzen 9 5900X (12 cores), 32 GB of memory, NVIDIA RTX 4090 (driver 610.88), Windows 11.
 
 ## Memory
@@ -12,7 +14,7 @@ Measured on that PC: the game reserves about 35 to 40 GB of memory and page file
 
 ## Graphics card
 
-The card needs Vulkan 1.3. Only an RTX 4090 was tested. Smaller cards were simulated on it by giving the game less video memory. That shows how much memory the game needs, but not how fast a smaller card is.
+The card needs Vulkan 1.3. On Windows, only an RTX 4090 was tested. Smaller cards were simulated on it by giving the game less video memory. That shows how much memory the game needs, but not how fast a smaller card is.
 
 **Linux, December 2026:** cards with 12 GB or less have trouble at present. On a 12 GB RX 6700 XT, Demon's Souls ran out of graphics memory after about 19 minutes. With 8 GB, simulated on a larger AMD card, its picture was badly broken (one run, 2026-12-19). A fix is being tested. The figures below are from the earlier Windows tests.
 
@@ -25,7 +27,7 @@ The card needs Vulkan 1.3. Only an RTX 4090 was tested. Smaller cards were simul
 Graphics features, from the cards' published Vulkan support (not tested):
 
 - NVIDIA GTX 900 series and newer have everything the game uses. The GTX 10 series and older lack fragment shader barycentrics. The game draws some surfaces through an extra shader stage there, which costs some speed. Intel Arc A-series, Meteor Lake and Arrow Lake graphics lack them too. This was only simulated on an NVIDIA card.
-- AMD and Intel graphics cards have not been tested. Older AMD cards (RX 400 and 500 series, Vega) run the game's shaders in groups of 64, not the 32 the game was written for. Some effects may look wrong there.
+- AMD and Intel graphics cards have not been tested on Windows. Older AMD cards (RX 400 and 500 series, Vega) run the game's shaders in groups of 64, not the 32 the game was written for. Some effects may look wrong there.
 
 ## Processor
 
