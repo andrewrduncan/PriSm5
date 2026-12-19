@@ -68,6 +68,8 @@ struct Slab {
     free: Vec<(u64, u64)>,
     /// Being emptied (`close`): takes no image, and goes back to the driver once empty.
     closed: bool,
+    /// Holds images the GPU writes (`Textures`): those of textures only can be emptied.
+    written: bool,
 }
 
 impl Slab {
@@ -452,6 +454,34 @@ pub fn largest() -> Option<u64> {
     on().then(|| slab_size() / 8)
 }
 
+thread_local! {
+    /// This thread makes a texture the title uploads (`Textures`), not an image the GPU writes.
+    static TEXTURES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Images made while it lives are textures the title uploads: with `tune residency` they go to
+/// slabs of their own, apart from the images the GPU writes (render and storage targets, kept for
+/// the session), so that a slab of textures can be emptied and given back (docs/design/
+/// texture-residency.md 3.6). Without the switch all share the slabs, as before.
+pub struct Textures(bool);
+
+impl Textures {
+    pub fn new() -> Self {
+        Textures(TEXTURES.with(|t| t.replace(super::tune::residency())))
+    }
+}
+
+impl Drop for Textures {
+    fn drop(&mut self) {
+        TEXTURES.with(|t| t.set(self.0));
+    }
+}
+
+/// Whether this thread makes a texture (`Textures`).
+fn textures() -> bool {
+    TEXTURES.with(|t| t.get())
+}
+
 /// Memory for an image with requirements `req` (bound at `offset` of `memory`); with
 /// `system_first` system memory before video memory (`system`: a texture while video memory is
 /// under pressure).
@@ -483,7 +513,8 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
     // until 2026-12-19 the slabs there are were not looked at then, for 10 s after each failure, so
     // with the card full the room of evicted textures went to nobody. GTA VI's world turned black,
     // 10.8 million refusals with up to 3.6 GB free in its slabs, and came back once it was paused.)
-    let found = carve_in(&mut g.slabs, ty, req.size, align);
+    let written = !textures();
+    let found = carve_in(&mut g.slabs, ty, written, req.size, align);
     if let Some((i, memory, at)) = found {
         drop(g);
         return Ok(placed(i, memory, at, req.size));
@@ -528,7 +559,7 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
         }
     };
     STATS[4].fetch_add(1, Relaxed);
-    let mut s = Slab { memory, ty, size, used: 0, free: vec![(0, size)], closed: false };
+    let mut s = Slab { memory, ty, size, used: 0, free: vec![(0, size)], closed: false, written };
     let at = s.carve(req.size, align).expect("an image an eighth of a slab fits an empty one");
     let i = match g.slabs.iter().position(Option::is_none) {
         Some(i) => {
@@ -545,11 +576,11 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
     Ok(placed(i, memory, at, req.size))
 }
 
-/// Room for `size` bytes in the first of `slabs` of memory type `ty` that has it: (its number, its
+/// Room for `size` bytes in the first of `slabs` of memory type `ty` and kind `written` that has it: (its number, its
 /// memory, where).
-fn carve_in(slabs: &mut [Option<Slab>], ty: u32, size: u64, align: u64) -> Option<(usize, ash::vk::DeviceMemory, u64)> {
+fn carve_in(slabs: &mut [Option<Slab>], ty: u32, written: bool, size: u64, align: u64) -> Option<(usize, ash::vk::DeviceMemory, u64)> {
     slabs.iter_mut().enumerate().find_map(|(i, s)| {
-        let s = s.as_mut().filter(|s| s.ty == ty)?;
+        let s = s.as_mut().filter(|s| s.ty == ty && s.written == written)?;
         s.carve(size, align).map(|at| (i, s.memory, at))
     })
 }
@@ -635,7 +666,7 @@ pub fn standin_reserve() {
         Ok(memory) => {
             super::vk::track_mem(memory, Some("the stand-ins' reserve"), std::panic::Location::caller(), size, ctx().is_local(ty));
             STANDIN_STATS[3].store(size, Relaxed);
-            *STANDINS.lock() = Some(Slab { memory, ty, size, used: 0, free: vec![(0, size)], closed: false });
+            *STANDINS.lock() = Some(Slab { memory, ty, size, used: 0, free: vec![(0, size)], closed: false, written: false });
             crate::info!("images: {} MiB of video memory set aside for stand-ins (textures without their top levels when no memory is left)", size >> 20);
         }
         Err(e) => crate::warn!("images: the stand-ins' reserve of {} MiB was not made ({e}): no stand-ins", size >> 20),
@@ -791,7 +822,7 @@ mod tests {
         slabs[0].as_mut().unwrap().carve(1 << 20, 1).unwrap();
         slabs[0].as_mut().unwrap().closed = true;
         slabs[0].as_mut().unwrap().release(0, 8192);
-        assert_eq!(carve_in(&mut slabs, 0, 4096, 256).map(|f| f.0), Some(1));
+        assert_eq!(carve_in(&mut slabs, 0, false, 4096, 256).map(|f| f.0), Some(1));
     }
 
     /// Room freed in a slab is found again whether or not a new slab can be had: the first slab of
@@ -802,15 +833,23 @@ mod tests {
         let first = slabs[0].as_mut().unwrap();
         first.carve(1 << 20, 1).unwrap();
         slabs[2].as_mut().unwrap().carve(1 << 20, 1).unwrap();
-        assert!(carve_in(&mut slabs, 0, 4096, 256).is_none());
+        assert!(carve_in(&mut slabs, 0, false, 4096, 256).is_none());
         slabs[2].as_mut().unwrap().release(8192, 4096);
-        assert!(carve_in(&mut slabs, 1, 4096, 256).is_none(), "another memory type");
-        assert_eq!(carve_in(&mut slabs, 0, 4096, 256).map(|f| (f.0, f.2)), Some((2, 8192)));
-        assert!(carve_in(&mut slabs, 0, 4096, 256).is_none());
+        assert!(carve_in(&mut slabs, 1, false, 4096, 256).is_none(), "another memory type");
+        assert_eq!(carve_in(&mut slabs, 0, false, 4096, 256).map(|f| (f.0, f.2)), Some((2, 8192)));
+        assert!(carve_in(&mut slabs, 0, false, 4096, 256).is_none());
+    }
+
+    /// Textures and what the GPU writes do not share a slab.
+    #[test]
+    fn textures_keep_to_their_own_slabs() {
+        let mut slabs = [Some(slab(1 << 20)), Some(Slab { written: true, ..slab(1 << 20) })];
+        assert_eq!(carve_in(&mut slabs, 0, true, 4096, 256).map(|f| f.0), Some(1));
+        assert_eq!(carve_in(&mut slabs, 0, false, 4096, 256).map(|f| f.0), Some(0));
     }
 
     fn slab(size: u64) -> Slab {
-        Slab { memory: ash::vk::DeviceMemory::default(), ty: 0, size, used: 0, free: vec![(0, size)], closed: false }
+        Slab { memory: ash::vk::DeviceMemory::default(), ty: 0, size, used: 0, free: vec![(0, size)], closed: false, written: false }
     }
 
     #[test]

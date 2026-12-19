@@ -6951,6 +6951,9 @@ impl Images {
 
     fn create_texture_new(&mut self, key: ImageKey, storage: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
         let _texture = TextureAlloc::new();
+        // (Slabs of their own for textures, not for what the GPU writes: `slab::Textures`.)
+        #[cfg(gpu_vulkan)]
+        let _slabs = (!storage).then(super::slab::Textures::new);
         #[cfg(gpu_vulkan)]
         if super::tune::residency() && hal::sparse_images() {
             super::slab::standin_reserve();
