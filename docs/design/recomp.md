@@ -287,7 +287,15 @@ back (`glue::call_host`, the path HLE bridges will use too).
      told the counter's 24 MHz while reading nanoseconds, and its GPU queues deadlocked).
      **Demon's Souls reaches gameplay natively** (`run-to-gameplay.py`, 108 s), rendering
      right, at 9 fps (x86 under Rosetta: 27).
-   - Next: performance (profile where native time goes); the translation cached on disk per title; translating code reached at run time
-     that the analysis missed; `pthread_exit`; guest exceptions; variadic HLE functions. The
-     title-specific hooks (`titlefix`, the `sysv64` register-snapshot hooks) stay x86-only.
+     Code the analysis missed is translated when first reached (`rt::more`, `More`): from
+     the address on until it meets translated code, into room kept after the blob (16 MiB),
+     its entry points added to the module's. Demon's Souls reaches gameplay without any.
+   - Performance, measured on equal terms: with the title fixes off (`DS_TITLEFIX=0`), native
+     9.0 fps against Rosetta's 8.2. The x86 build's 27 fps comes from the title fix that sets
+     the render size (720p and MetalFX), which patches x86 code and doesn't run natively; the
+     profile has the GPU as the limit. Open: those title fixes natively (their patches and
+     trampolines translated, hooks bound as bridges) or render size as a translation
+     variable without patching.
+   - Next: the translation cached on disk per title; `pthread_exit`; guest exceptions;
+     variadic HLE functions.
 5. **Demon's Souls to gameplay natively**, then performance.

@@ -795,15 +795,8 @@ fn stubs(e: &mut Emitter) -> Stubs {
 }
 
 /// Translates every function of `img`.
-pub fn translate(img: &Image) -> Result<Translation, String> {
-    let funcs = img.functions()?;
-    let mut stats = Stats { functions: funcs.len(), ..Default::default() };
-    let starts_v: Vec<u64> = funcs.iter().map(|f| f.0).collect();
-    let inside = |ip: u64| match funcs.binary_search_by_key(&ip, |f| f.0) {
-        Ok(_) => true,
-        Err(0) => false,
-        Err(p) => ip < funcs[p - 1].1,
-    };
+/// The values relocations put in the image: (offset, value as an image offset).
+fn relative_values(img: &Image) -> HashMap<u64, u64> {
     let mut relative = HashMap::new();
     for r in &img.relocs {
         match r.symbol {
@@ -816,6 +809,110 @@ pub fn translate(img: &Image) -> Result<Translation, String> {
             _ => {}
         }
     }
+    relative
+}
+
+/// What translating more of a module at run time needs, kept from its image.
+pub struct More {
+    img: Image,
+    relative: HashMap<u64, u64>,
+    starts: HashSet<u64>,
+}
+
+/// Code translated at run time ([`More::translate`]): its words, to go at the chunk's offset,
+/// and its entry points and pc map with word offsets from the chunk's start.
+pub struct Chunk {
+    pub code: Vec<u32>,
+    pub entries: Vec<(u64, u32)>,
+    pub pcmap: Vec<(u32, u32)>,
+}
+
+impl More {
+    pub fn new(img: Image) -> Result<More, String> {
+        let starts = img.functions()?.iter().map(|f| f.0).collect();
+        let relative = relative_values(&img);
+        Ok(More { img, relative, starts })
+    }
+
+    /// The code reached from `seed` (an image offset) that the module's translation lacks,
+    /// translated to go at image offset `at`: followed until it reaches code `known` says has
+    /// a translation. `dispatch` and `ret_miss` are the module's stubs (image offsets); they
+    /// must be within a branch's reach (128 MiB) of `at`.
+    pub fn translate(&self, seed: u64, at: u64, dispatch: u64, ret_miss: u64, known: &dyn Fn(u64) -> bool) -> Result<Chunk, String> {
+        let img = &self.img;
+        if seed < img.code.0 || seed >= img.code.1 {
+            return Err(format!("{seed:#x} is not in the module's code"));
+        }
+        let mut seen = HashSet::new();
+        let insns = descend(img, seed, &|ip| ip != seed && known(ip), &mut seen);
+        if insns.is_empty() {
+            return Err(format!("no code at {seed:#x}"));
+        }
+        let mut entries: HashSet<u64> = HashSet::from([seed]);
+        let mut targets: HashSet<u64> = HashSet::new();
+        for i in &insns {
+            if matches!(i.flow_control(), FlowControl::Call | FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch) {
+                targets.insert(i.near_branch_target());
+            }
+            if matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
+                entries.insert(i.next_ip());
+            }
+        }
+        let mut stats = Stats::default();
+        let mut a = Asm::new();
+        let dispatch_l = a.label();
+        let ret_miss_l = a.label();
+        // (The stubs through branches here, at the chunk's start.)
+        for (l, to) in [(dispatch_l, dispatch), (ret_miss_l, ret_miss)] {
+            a.bind(l);
+            let d = (to as i64 - (at + 4 * a.len() as u64) as i64) / 4;
+            if !(-(1 << 25)..1 << 25).contains(&d) {
+                return Err(format!("the stubs are out of a branch's reach of {at:#x}"));
+            }
+            a.emit(0x1400_0000 | (d as u32 & 0x03ff_ffff));
+        }
+        let mut em = Emitter { a, blob: at, labels: HashMap::new(), dispatch: dispatch_l, ret_miss: ret_miss_l, stats: &mut stats, pcmap: Vec::new() };
+        for &t in targets.iter().chain(entries.iter()) {
+            em.label(t);
+        }
+        let an = analyse(insns, img, &self.relative, &self.starts);
+        let mut table_entries = Vec::new();
+        for &t in an.tables.values().flatten().chain(an.maybe.iter()) {
+            table_entries.push(t);
+            em.label(t);
+        }
+        em.unit(&an);
+        let mut out: Vec<(u64, u32)> = Vec::new();
+        for g in entries.iter().chain(table_entries.iter()) {
+            if let Some(p) = em.labels.get(g).and_then(|l| em.a.label_pos(*l)) {
+                out.push((*g, p));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        let unbound: Vec<(u64, Label)> = em.labels.iter().filter(|(_, l)| em.a.label_pos(**l).is_none()).map(|(g, l)| (*g, *l)).collect();
+        for (g, l) in unbound {
+            em.a.bind(l);
+            guest_addr(&mut em.a, T0, g, Some(at));
+            em.a.b(em.dispatch);
+        }
+        let pcmap = std::mem::take(&mut em.pcmap);
+        let mut a = em.a;
+        a.finish()?;
+        Ok(Chunk { code: a.code, entries: out, pcmap })
+    }
+}
+
+pub fn translate(img: &Image) -> Result<Translation, String> {
+    let funcs = img.functions()?;
+    let mut stats = Stats { functions: funcs.len(), ..Default::default() };
+    let starts_v: Vec<u64> = funcs.iter().map(|f| f.0).collect();
+    let inside = |ip: u64| match funcs.binary_search_by_key(&ip, |f| f.0) {
+        Ok(_) => true,
+        Err(0) => false,
+        Err(p) => ip < funcs[p - 1].1,
+    };
+    let relative = relative_values(img);
 
     // Pass 1: the units (functions, cut where they run into code translated before them,
     // and the code outside them reached by branches), the labels every branch needs, and the

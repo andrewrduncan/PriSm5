@@ -18,6 +18,10 @@ pub struct Loaded {
     /// Where each guest instruction's translation starts: (word offset, offset in the image),
     /// in code order (`Translation::pcmap`).
     pub pcmap: Vec<(u32, u32)>,
+    /// For code the translation lacks, translated when it's first reached: the module's
+    /// image, and the bytes reserved after the blob (mapped like it) where that code goes.
+    pub more: Option<Box<crate::translate::More>>,
+    pub room: u64,
 }
 
 impl Loaded {
@@ -154,12 +158,79 @@ pub unsafe extern "C" fn resolve(cpu: *mut Cpu, _: u64) {
             }
             cpu.target = h;
         }
-        None => {
-            MISS.with(|m| m.set(Some(g)));
-            let mods = MODULES.read().unwrap();
-            cpu.target = mods.first().map_or(0, |m| m.stub(m.stubs.fail));
-        }
+        None => match more(g) {
+            Some(h) => {
+                if cpu.lookup != 0 {
+                    let t = unsafe { std::slice::from_raw_parts_mut(cpu.lookup as *mut [u64; 2], LOOKUP_ENTRIES) };
+                    t[slot(g)] = [g, h];
+                }
+                cpu.target = h;
+            }
+            None => {
+                MISS.with(|m| m.set(Some(g)));
+                let mods = MODULES.read().unwrap();
+                cpu.target = mods.first().map_or(0, |m| m.stub(m.stubs.fail));
+            }
+        },
     }
+}
+
+/// How many pieces of code were translated at run time, and their words.
+pub static MORE_CHUNKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MORE_WORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Translates the code at guest address `g` that its module's translation lacks (in the
+/// room after the blob), and returns its translation; None if `g` is in no module's code
+/// or the room is full.
+fn more(g: u64) -> Option<u64> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    // (Another thread may have translated it meanwhile.)
+    if let Some(h) = find(g) {
+        return Some(h);
+    }
+    let (k, chunk, at) = {
+        let mods = MODULES.read().unwrap();
+        let k = mods.iter().position(|m| g >= m.base && g < m.base + m.span && m.more.is_some())?;
+        let m = &mods[k];
+        let blob = m.code - m.base;
+        let at = blob + m.code_len.next_multiple_of(16);
+        let known = |o: u64| m.entries.binary_search_by_key(&o, |e| e.0).is_ok();
+        let chunk = match m.more.as_ref().unwrap().translate(g - m.base, at, blob + 4 * m.stubs.dispatch as u64, blob + 4 * m.stubs.ret_miss as u64, &known) {
+            Ok(c) => c,
+            Err(e) => {
+                let s = format!("recomp: translating {g:#x} at run time: {e}\n");
+                unsafe { libc::write(2, s.as_ptr().cast(), s.len()) };
+                return None;
+            }
+        };
+        if at + 4 * chunk.code.len() as u64 > blob + m.code_len + m.room {
+            let s = format!("recomp: no room left to translate {g:#x} at run time\n");
+            unsafe { libc::write(2, s.as_ptr().cast(), s.len()) };
+            return None;
+        }
+        (k, chunk, at)
+    };
+    let mut mods = MODULES.write().unwrap();
+    let m = &mut mods[k];
+    let blob = m.code - m.base;
+    unsafe { write_code(m.base + at, &chunk.code) };
+    let w0 = ((at - blob) / 4) as u32;
+    m.entries.extend(chunk.entries.iter().map(|&(o, w)| (o, w0 + w)));
+    // (Stable: where an address was an entry already, that one stays.)
+    m.entries.sort_by_key(|e| e.0);
+    m.entries.dedup_by_key(|e| e.0);
+    m.pcmap.extend(chunk.pcmap.iter().map(|&(w, o)| (w0 + w, o)));
+    let used = at - blob + 4 * chunk.code.len() as u64;
+    m.room -= used - m.code_len;
+    m.code_len = used;
+    MORE_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    MORE_WORDS.fetch_add(chunk.code.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    let o = g - m.base;
+    let s = format!("recomp: translated {g:#x} (module +{o:#x}) at run time: {} words\n", chunk.code.len());
+    unsafe { libc::write(2, s.as_ptr().cast(), s.len()) };
+    let p = m.entries.binary_search_by_key(&o, |e| e.0).ok()?;
+    Some(m.code + 4 * m.entries[p].1 as u64)
 }
 
 /// An alignment fault in translated code (SIGBUS): the ordered loads and stores that keep x86's

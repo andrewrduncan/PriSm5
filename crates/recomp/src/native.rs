@@ -280,7 +280,22 @@ mod tests {
             c.pop(rbx).unwrap();
             c.ret().unwrap();
         });
-        let funcs = vec![f0, f1, f2, f3];
+        // Code no analysis finds (reached only through an address computed at run time), and
+        // the function that computes it.
+        put(0x400, &|c| {
+            c.lea(eax, dword_ptr(rdi + 42)).unwrap();
+            c.ret().unwrap();
+        });
+        let f4 = put(0x500, &|c| {
+            c.mov(rax, BASE + 0x3f0).unwrap();
+            c.add(rax, 0x10).unwrap();
+            c.sub(rsp, 8).unwrap();
+            c.call(rax).unwrap();
+            c.add(rsp, 8).unwrap();
+            c.add(eax, 1).unwrap();
+            c.ret().unwrap();
+        });
+        let funcs = vec![f0, f1, f2, f3, f4];
         let img = Image { bytes: out, code: (0, 0x800), entry: 0, eh_frame_hdr: None, writable: vec![(0x800, 0x1000)], relocs: Vec::new(), symbols: Vec::new(), init: Vec::new(), function_list: Some(funcs.clone()) };
         (img, funcs)
     }
@@ -289,6 +304,8 @@ mod tests {
     fn guest_and_host_call_each_other() {
         let (img, _) = module();
         let tr = crate::translate::translate(&img).unwrap();
+        assert!(tr.entries.binary_search_by_key(&0x400, |e| e.0).is_err(), "0x400 found by the analysis");
+        let more = crate::translate::More::new(module().0).unwrap();
         assert_eq!(tr.stats.untranslated_count(), 0);
         unsafe {
             let p = libc::mmap(BASE as *mut _, tr.blob_offset as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED, -1, 0);
@@ -298,11 +315,11 @@ mod tests {
                 *((BASE + SLOT + 8 * k as u64) as *mut u64) = *f;
             }
             let code = BASE + tr.blob_offset;
-            let len = (4 * tr.code.len()).next_multiple_of(0x4000);
+            let len = (4 * tr.code.len() + 0x10000).next_multiple_of(0x4000);
             let p = libc::mmap(code as *mut _, len, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT, -1, 0);
             assert_eq!(p as u64, code);
             crate::rt::write_code(code, &tr.code);
-            crate::rt::register(crate::rt::Loaded { base: BASE, span: tr.blob_offset, code, entries: tr.entries.clone(), code_len: 4 * tr.code.len() as u64, stubs: tr.stubs, pcmap: tr.pcmap.clone() });
+            crate::rt::register(crate::rt::Loaded { base: BASE, span: tr.blob_offset, code, entries: tr.entries.clone(), code_len: 4 * tr.code.len() as u64, stubs: tr.stubs, pcmap: tr.pcmap.clone(), more: Some(Box::new(more)), room: len as u64 - 4 * tr.code.len() as u64 });
             let p = libc::mmap(STACK as *mut _, 0x10000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED, -1, 0);
             assert_eq!(p as u64, STACK);
         }
@@ -326,6 +343,9 @@ mod tests {
         // Host calling guest calling host calling guest: (9 * 10 + 5) * 2 + 1000.
         assert_eq!(call_with(&mut cpu, BASE + 0x200, &[9], run), Ok(95 * 2 + 1000));
         assert_eq!(cpu.gpr[4], STACK + 0x10000 - 64);
+        // Code the translation lacks, translated when reached: (7 + 42) + 1.
+        assert_eq!(call_with(&mut cpu, BASE + 0x500, &[7], run), Ok(50));
+        assert_eq!(crate::rt::MORE_CHUNKS.load(std::sync::atomic::Ordering::Relaxed), 1);
         drop(lookup);
     }
 }

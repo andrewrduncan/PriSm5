@@ -89,7 +89,7 @@ pub fn load(img: Image, oracle: &mut Oracle) -> Result<Loaded, String> {
     map(page, 0x4000, libc::PROT_READ | libc::PROT_WRITE, 0);
     unsafe { std::ptr::copy_nonoverlapping([0x0fu8, 0x0b].as_ptr(), FN_IMPORT as *mut u8, 2) };
     crate::rt::unregister(FN_IMAGE);
-    crate::rt::register(crate::rt::Loaded { base: FN_IMAGE, span: tr.blob_offset, code: code_at, entries: tr.entries.clone(), code_len: 4 * tr.code.len() as u64, stubs: tr.stubs, pcmap: tr.pcmap.clone() });
+    crate::rt::register(crate::rt::Loaded { base: FN_IMAGE, span: tr.blob_offset, code: code_at, entries: tr.entries.clone(), code_len: 4 * tr.code.len() as u64, stubs: tr.stubs, pcmap: tr.pcmap.clone(), more: None, room: 0 });
     crate::rt::special(FN_EXIT, code_at + 4 * tr.stubs.exit as u64);
     crate::exec::add_guest_code(code_at, code_at + code_len as u64);
     crate::dirty::track(&img.writable.iter().map(|&(a, b)| (FN_IMAGE + a, FN_IMAGE + b)).collect::<Vec<_>>());

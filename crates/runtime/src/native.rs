@@ -15,6 +15,8 @@ use std::cell::RefCell;
 /// A module's translation, before it is placed.
 pub struct Translated {
     tr: recomp::translate::Translation,
+    /// The image, for code translated at run time (given to the loaded module).
+    more: std::sync::Mutex<Option<Box<recomp::translate::More>>>,
 }
 
 impl Translated {
@@ -22,10 +24,14 @@ impl Translated {
     pub fn span(&self) -> u64 {
         self.tr.blob_offset + self.code_len()
     }
+    /// The blob's pages and the room after it for code translated at run time.
     fn code_len(&self) -> u64 {
-        (4 * self.tr.code.len() as u64).next_multiple_of(crate::mem::PAGE)
+        (4 * self.tr.code.len() as u64 + ROOM).next_multiple_of(crate::mem::PAGE)
     }
 }
+
+/// Room after each translation for the code it lacks, translated when first reached.
+const ROOM: u64 = 16 << 20;
 
 /// Translates a module (its ELF file).
 pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
@@ -40,7 +46,8 @@ pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
         4 * tr.code.len() / 1024,
         t.elapsed()
     );
-    Ok(Translated { tr })
+    let more = recomp::translate::More::new(img).map_err(|e| format!("{name}: {e}"))?;
+    Ok(Translated { tr, more: std::sync::Mutex::new(Some(Box::new(more))) })
 }
 
 /// Places a module's translation after its image at `base` (the loader has reserved
@@ -58,7 +65,9 @@ pub fn place(base: u64, t: &Translated) -> Result<(), String> {
         }
         recomp::rt::write_code(at, &t.tr.code);
     }
-    recomp::rt::register(recomp::rt::Loaded { base, span: t.tr.blob_offset, code: at, entries: t.tr.entries.clone(), code_len: 4 * t.tr.code.len() as u64, stubs: t.tr.stubs, pcmap: t.tr.pcmap.clone() });
+    let code_len = 4 * t.tr.code.len() as u64;
+    let more = t.more.lock().unwrap().take();
+    recomp::rt::register(recomp::rt::Loaded { base, span: t.tr.blob_offset, code: at, entries: t.tr.entries.clone(), code_len, stubs: t.tr.stubs, pcmap: t.tr.pcmap.clone(), more, room: len - code_len });
     Ok(())
 }
 
