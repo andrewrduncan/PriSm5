@@ -3737,11 +3737,12 @@ impl Exec {
             if mesh_draw { prep() } else { shaders::without_mesh(prep) }
         };
         let [pre_vs, pre_ps] = cp.take_ahead();
-        let pre_vs = if base_slot.is_some() || batched { None } else { pre_vs };
+        // (Nor for a pass of a tessellated draw: its spec is the pass's, `shaders::with_tess_pass`.)
+        let pre_vs = if base_slot.is_some() || batched || shaders::tess_pass() != 0 { None } else { pre_vs };
         let pre_ps = if batched { None } else { pre_ps };
         // (Diagnosis: the replay memo, `tune prep_memo`.)
         let memo = super::super::tune::prep_memo();
-        let memo = memo != 0 && super::super::replay::replaying() && (memo == 2 || cp.is_main_gfx());
+        let memo = memo != 0 && super::super::replay::replaying() && (memo == 2 || cp.is_main_gfx()) && shaders::tess_pass() == 0;
         let memo_extra = base_slot.map_or(0, |s| s as u64 + 1) | (batched as u64) << 32;
         #[cfg(gpu_metal)]
         let stage_keys = cp.draw_stage_keys().filter(|_| {

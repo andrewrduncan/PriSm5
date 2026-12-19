@@ -26810,7 +26810,7 @@ impl Exec {
             return;
         }
         let t_prog = prog_census().then(std::time::Instant::now);
-        if matches!(super::tune::gpu_chains(), 1 | 2) && self.gpu_append(cp, groups, initiator) {
+        if matches!(super::tune::gpu_chains(), 1 | 2) && shaders::tess_pass() == 0 && self.gpu_append(cp, groups, initiator) {
             if let Some(t) = t_prog {
                 prog_note(self.prog_class(), cs_addr(cp), 0, t.elapsed().as_nanos() as u64);
             }
@@ -27668,7 +27668,9 @@ impl Exec {
         // Runs of direct dispatches of one program make it batchable (one
         // with a pipeline already once its batched one is made:
         // `shaders::mark_batchable`).
-        if super::tune::batch_cs() && indirect.is_none() && groups.iter().map(|&g| g as u64).product::<u64>() <= BATCH_SMALL {
+        // (A pass of a tessellated draw, `shaders::with_tess_pass`, is prepared as itself each time.)
+        let tess = shaders::tess_pass() != 0;
+        if super::tune::batch_cs() && !tess && indirect.is_none() && groups.iter().map(|&g| g as u64).product::<u64>() <= BATCH_SMALL {
             let a = cs_addr(cp);
             let pend = |cp: &Cp| super::compile::submit_batched(super::shaders::StageRegs::capture(super::shaders::StageKind::Compute, cp), initiator & (1 << 15) == 0);
             if self.cs_streak.0 == a {
@@ -27703,12 +27705,13 @@ impl Exec {
         let _indirect_laps = shaders::IndirectLaps::new(indirect.is_some());
         // Prepared ahead by the workers (`gpu::ahead`) when it still holds.
         let [pre, _] = cp.take_ahead();
+        let pre = if tess { None } else { pre };
         // `tune join` 1: a later command of the open batched run without its full
         // preparation (3: only predicted here, and compared with the join after the full
         // preparation below).
         let join_mode = super::tune::join();
         let mut fast_pred: Option<Vec<u32>> = None;
-        if matches!(join_mode, 1 | 3 | 5 | 6) && indirect.is_none() && pre.is_none() {
+        if matches!(join_mode, 1 | 3 | 5 | 6) && indirect.is_none() && pre.is_none() && !tess {
             if let Some(mut run) = self.cs_run.take() {
                 match self.join_fast(&mut run, cp, groups, initiator) {
                     Ok(Some(bound)) => {
@@ -27745,7 +27748,7 @@ impl Exec {
         }
         // (Diagnosis: the replay memo, `tune prep_memo`.)
         let memo = super::tune::prep_memo();
-        let memo = memo != 0 && super::replay::replaying() && (memo == 2 || cp.is_main_gfx());
+        let memo = memo != 0 && super::replay::replaying() && (memo == 2 || cp.is_main_gfx()) && !tess;
         let mut p = match pre.and_then(|s| super::ahead::take(&s, cp, wave64)) {
             Some(p) => p,
             None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Compute, cp.packet_addr(), cp, wave64 as u64 | (indirect.is_some() as u64) << 1), || shaders::prepare_compute(cp, wave64))?,

@@ -70,6 +70,7 @@ pub use alu::{native_f16, native_float, native_float_session, set_native_f16, se
 pub mod gs;
 pub mod mesh;
 mod mem;
+pub mod tess;
 pub mod native;
 pub(crate) mod relative;
 #[cfg(test)]
@@ -689,6 +690,10 @@ pub struct Spec {
     /// address the hardware gives merged stages (Gran Turismo 7's text), so s[6:7] start as the
     /// back half's address.
     pub fused_back: u32,
+    /// A pass of a tessellated draw ([`tess::Tess`] packed; 0: none): the merged LS-HS program
+    /// as a compute stage or the domain program as a vertex stage, with the console's input
+    /// registers for them.
+    pub tess: u64,
 }
 
 /// `Spec::pos_xform`: clip-space z from -w to w (PA_CL_CLIP_CNTL.DX_CLIP_SPACE_DEF clear) moved
@@ -1279,6 +1284,10 @@ impl Spec {
         if self.fused_back != 0 {
             0x4655_5342u32.hash(state);
             self.fused_back.hash(state);
+        }
+        if self.tess != 0 {
+            0x5445_5353u32.hash(state);
+            self.tess.hash(state);
         }
         if let Some(o) = self.sgpr_pc {
             0x5350_4330u32.hash(state);
@@ -4957,6 +4966,7 @@ impl Spec {
             pos_xform: 0,
             ngg_mesh: false,
             fused_back: 0,
+            tess: 0,
         }
     }
 }
@@ -8980,6 +8990,7 @@ impl Spec {
             pos_xform,
             ngg_mesh,
             fused_back,
+            tess,
         } = self;
         let flags = [
             *wave64,
@@ -9100,6 +9111,9 @@ impl Spec {
         }
         if *ngg_mesh {
             w.push("n".into());
+        }
+        if *tess != 0 {
+            w.push(format!("T{tess:x}"));
         }
         if *tr_set != 0 {
             w.push(format!("t{tr_set}"));
@@ -9251,10 +9265,12 @@ impl Spec {
                 })
                 .collect::<Option<Vec<_>>>()?
         };
-        // (Optional tokens: x<pos_xform>, n (ngg_mesh), t<tr_set>, h<fused_back, hex>.)
-        let (mut pos_xform, mut ngg_mesh, mut tr_set, mut fused_back) = (0, false, 0, 0);
+        // (Optional tokens: x<pos_xform>, n (ngg_mesh), t<tr_set>, h<fused_back, hex>, T<tess, hex>.)
+        let (mut pos_xform, mut ngg_mesh, mut tr_set, mut fused_back, mut tess) = (0, false, 0, 0, 0);
         for x in t {
-            if let Some(v) = x.strip_prefix('x') {
+            if let Some(v) = x.strip_prefix('T') {
+                tess = u64::from_str_radix(v, 16).ok()?;
+            } else if let Some(v) = x.strip_prefix('x') {
                 pos_xform = v.parse().ok()?;
             } else if let Some(v) = x.strip_prefix('h') {
                 fused_back = u32::from_str_radix(v, 16).ok()?;
@@ -9331,6 +9347,7 @@ impl Spec {
             pos_xform,
             ngg_mesh,
             fused_back,
+            tess,
         })
     }
 }

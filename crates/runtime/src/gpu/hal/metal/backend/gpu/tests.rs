@@ -1257,6 +1257,7 @@ fn subgroup_votes_match_workgroup_votes() {
         early_tests: false,
         ngg_mesh: false,
         fused_back: 0,
+        tess: 0,
         early_ok: false,
         depth_side: Default::default(),
         per_lane: false,
