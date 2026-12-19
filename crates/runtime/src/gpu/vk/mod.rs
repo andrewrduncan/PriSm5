@@ -1856,9 +1856,38 @@ impl Ctx {
         let past = budget > 0 && used.saturating_add(size) > budget;
         if past {
             PAST_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.note_alloc_fail(ty, size);
+            self.open_gate(ty, size);
         }
         past
+    }
+
+    /// Whether a block of the mirror, `size` bytes of memory type `ty`, is refused, and why. A
+    /// placement without its mirror page reads zeros, where an image past the budget goes to
+    /// system memory: so the mirror may use video memory's floor (`fits_in_floor`), and another
+    /// owner's refusal for the budget alone does not refuse it, only the driver's (or
+    /// `DS_SIM_VRAM_MIB`'s) own failure. GTA VI on a 16 GB card, 2026-12-19: 210 placements read
+    /// as zeros at 14,615 of a budget of 14,624 MiB, the floor's 976 MiB beside it free.
+    pub fn mirror_refused(&self, ty: u32, size: u64) -> Option<&'static str> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.in_main_heap(ty) {
+            return None;
+        }
+        let failed = GATE_FAILED_MS.load(Relaxed);
+        if failed != 0 && gate_clock_ms() < failed + GATE_MS && gate_refuses(size) {
+            return Some("refused: video memory ran out moments ago, or DS_SIM_VRAM_MIB");
+        }
+        if self.sim_alloc_fails(ty, size) {
+            self.note_alloc_fail(ty, size);
+            return Some("refused: DS_SIM_VRAM_MIB");
+        }
+        if !self.past_budget(ty, size) {
+            return None;
+        }
+        if fits_in_floor(size) {
+            MIRROR_IN_FLOOR.fetch_add(1, Relaxed);
+            return None;
+        }
+        Some("refused: past this process's video memory budget and its floor")
     }
 
     pub fn refuse_alloc(&self, ty: u32, size: u64) -> bool {
@@ -1879,6 +1908,15 @@ impl Ctx {
     /// the refusal window begins (inside one, it takes the smaller size) and video memory counts
     /// as under pressure (`images::note_pressure`).
     pub fn note_alloc_fail(&self, ty: u32, size: u64) {
+        if self.in_main_heap(ty) {
+            GATE_FAILED_MS.store(gate_clock_ms(), std::sync::atomic::Ordering::Relaxed);
+        }
+        self.open_gate(ty, size);
+    }
+
+    /// The refusal window opened, and pressure noted: for a failure (`note_alloc_fail`) or a
+    /// request past this process's budget (`past_budget`).
+    fn open_gate(&self, ty: u32, size: u64) {
         use std::sync::atomic::Ordering::Relaxed;
         if !self.in_main_heap(ty) {
             return;
@@ -2144,11 +2182,12 @@ pub fn mem_owners_line() -> String {
         None => ("?".to_string(), "?".to_string()),
     };
     format!(
-        "video memory by owner: the device-local heap {heap} used; the port's {} MiB in {n} allocations ({}), the driver's and libraries' own (pipelines' code, the swapchain, DLSS, the mirror's tables) {rest}; the port's system memory for the GPU {} MiB; mirror blocks and image slabs kept within the budget {}{host_objs}",
+        "video memory by owner: the device-local heap {heap} used; the port's {} MiB in {n} allocations ({}), the driver's and libraries' own (pipelines' code, the swapchain, DLSS, the mirror's tables) {rest}; the port's system memory for the GPU {} MiB; mirror blocks and image slabs past the budget {} (mirror blocks granted from its floor {}){host_objs}",
         local >> 20,
         parts.join(", "),
         host >> 20,
-        PAST_BUDGET.load(std::sync::atomic::Ordering::Relaxed)
+        PAST_BUDGET.load(std::sync::atomic::Ordering::Relaxed),
+        MIRROR_IN_FLOOR.load(std::sync::atomic::Ordering::Relaxed)
     )
 }
 
@@ -2430,6 +2469,10 @@ pub const SIM_OOM: vk::Result = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
 const GATE_MS: u64 = 250;
 /// When the window began (`gate_clock_ms` + 1; 0: never) and the smallest size failed in it.
 static GATE_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When an allocation last failed itself (not refused for the budget; `Ctx::mirror_refused`).
+static GATE_FAILED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The mirror's blocks granted out of video memory's floor (`Ctx::mirror_refused`).
+static MIRROR_IN_FLOOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static GATE_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 /// [requests the window refused, failures noted (the driver's or `DS_SIM_VRAM_MIB`'s)].
 pub static GATE_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
