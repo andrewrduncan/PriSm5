@@ -43,7 +43,11 @@ mod oracle {
     static STOPPED_AT: AtomicU64 = AtomicU64::new(0);
 
     /// A signal in a called function: recorded, and the function left through the way back.
-    extern "C" fn on_signal(sig: i32, _info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+    extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+        // A first write to the module's data: noted, and done.
+        if (sig == libc::SIGSEGV || sig == libc::SIGBUS) && recomp::dirty::on_fault(unsafe { (*info).si_addr } as u64) {
+            return;
+        }
         if !RUNNING.load(Ordering::SeqCst) {
             unsafe {
                 libc::signal(sig, libc::SIG_DFL);
@@ -65,10 +69,8 @@ mod oracle {
         unsafe { libc::setitimer(libc::ITIMER_REAL, &t, std::ptr::null_mut()) };
     }
 
-    fn fnv(h: &mut u64, b: &[u8]) {
-        for &x in b {
-            *h = (*h ^ x as u64).wrapping_mul(0x100_0000_01b3);
-        }
+    fn page_of(img: &[u8], p: u64) -> Vec<u8> {
+        recomp::dirty::page_in(img, FN_IMAGE, p)
     }
     use std::io::{Read, Write};
 
@@ -191,7 +193,7 @@ mod oracle {
         let mut stdin = std::io::stdin().lock();
         let mut stdout = std::io::stdout().lock();
         let mut req = vec![0u8; 16 + off::SIZE as usize + TEST_MEM_SIZE];
-        let mut pristine: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut pristine: Vec<u8> = Vec::new();
         let mut timeout_ms: i64 = 250;
         let set_fx = |cpu: &[u8]| {
             // The x87 part of the fxsave image from the Cpu's (MXCSR valid in it).
@@ -263,7 +265,8 @@ mod oracle {
                         assert_eq!(p as u64, FN_WINDOW, "mapping the window");
                     }
                     put(FN_IMAGE, &img);
-                    pristine = ranges.iter().map(|&(a, b)| (a, img[a as usize..(b as usize).min(img.len())].to_vec())).collect();
+                    recomp::dirty::track(&ranges.iter().map(|&(a, b)| (FN_IMAGE + a, FN_IMAGE + b)).collect::<Vec<_>>());
+                    pristine = img;
                     stdout.write_all(&[1]).unwrap();
                 }
                 2 => {
@@ -272,9 +275,6 @@ mod oracle {
                     let mut w = vec![0u8; FN_WINDOW_SIZE];
                     if stdin.read_exact(&mut c).is_err() || stdin.read_exact(&mut w).is_err() {
                         return;
-                    }
-                    for (a, b) in &pristine {
-                        put(FN_IMAGE + a, b);
                     }
                     put(FN_WINDOW, &w);
                     // jmp [rip+0]; the function's address.
@@ -285,16 +285,15 @@ mod oracle {
                     set_fx(&c);
                     STOPPED_BY.store(0, Ordering::SeqCst);
                     STOPPED_AT.store(0, Ordering::SeqCst);
+                    recomp::dirty::arm();
                     RUNNING.store(true, Ordering::SeqCst);
                     set_timer(timeout_ms);
                     run();
                     set_timer(0);
                     RUNNING.store(false, Ordering::SeqCst);
                     let cpu = out_cpu();
-                    let mut h = 0xcbf2_9ce4_8422_2325u64;
-                    for (a, b) in &pristine {
-                        fnv(&mut h, unsafe { std::slice::from_raw_parts((FN_IMAGE + a) as *const u8, b.len()) });
-                    }
+                    // (What the call changed in the module's data, put back.)
+                    let h = recomp::dirty::settle(|p| page_of(&pristine, p));
                     stdout.write_all(&STOPPED_BY.load(Ordering::SeqCst).to_le_bytes()).unwrap();
                     stdout.write_all(&STOPPED_AT.load(Ordering::SeqCst).to_le_bytes()).unwrap();
                     stdout.write_all(cpu.as_bytes()).unwrap();

@@ -183,6 +183,9 @@ fn main() {
         Some("relocs") if a.len() >= 3 => {
             let img = recomp::image::Image::from_file(read_module(Path::new(&a[1]), &a[2]).unwrap()).unwrap();
             let at = a.get(3).and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+            for (a, b) in &img.writable {
+                eprintln!("writable {a:#x}..{b:#x} ({} KiB)", (b - a) >> 10);
+            }
             for r in img.relocs.iter().filter(|r| at.is_none_or(|x| x == r.offset)) {
                 println!("{:#x} {:?} {:+#x} {}", r.offset, r.symbol, r.addend, r.name);
             }

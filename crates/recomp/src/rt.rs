@@ -29,7 +29,7 @@ static SPECIAL: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
 
 thread_local! {
     /// The last guest address `resolve` found no translation for (0: none).
-    static MISS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static MISS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Writes `words` at `at` in translated code (mapped `MAP_JIT`): writable for this thread
@@ -60,6 +60,7 @@ pub unsafe fn write_code(at: u64, words: &[u32]) {
 /// earlier stores before it; earlier loads are kept before it by what follows each of them
 /// (acquire, or this `dmb ishld`). The barrier goes in first: each step leaves code that
 /// keeps x86's order, for threads running it meanwhile.
+#[cfg(target_arch = "aarch64")]
 fn backpatch(pc: u64, w: u32, load: bool, off: i32) {
     const NOP: u32 = 0xd503_201f;
     let in_blob = MODULES.try_read().is_ok_and(|mods| mods.iter().any(|m| pc >= m.code + 4 && pc + 8 <= m.code + m.code_len));
@@ -95,8 +96,8 @@ pub fn special(guest: u64, host: u64) {
 }
 
 /// The address `resolve` last failed on, cleared.
-pub fn take_miss() -> u64 {
-    MISS.with(|m| m.replace(0))
+pub fn take_miss() -> Option<u64> {
+    MISS.with(|m| m.replace(None))
 }
 
 /// A thread's lookup cache, empty (every entry's guest address is one no code has).
@@ -138,7 +139,7 @@ pub unsafe extern "C" fn resolve(cpu: *mut Cpu, _: u64) {
             cpu.target = h;
         }
         None => {
-            MISS.with(|m| m.set(g));
+            MISS.with(|m| m.set(Some(g)));
             let mods = MODULES.read().unwrap();
             cpu.target = mods.first().map_or(0, |m| m.stub(m.stubs.fail));
         }
@@ -208,6 +209,7 @@ pub unsafe fn fix_unaligned(ctx: *mut libc::c_void) -> bool {
         (unsafe { mach_vm_read_overwrite(task, addr, size as u64, b.as_mut_ptr() as u64, &mut got) } == 0).then(|| u64::from_le_bytes(b))
     };
     let write = |v: u64| -> bool {
+        crate::dirty::before_write(addr, size as u64);
         let b = v.to_le_bytes();
         unsafe { mach_vm_write(task, addr, b.as_ptr() as usize, size as u32) == 0 }
     };

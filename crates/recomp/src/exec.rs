@@ -155,7 +155,11 @@ pub fn trapped_at() -> u64 {
 
 /// A signal in a running body: recorded, and the harness resumed after its call (which puts
 /// the host stack back where it was).
-extern "C" fn on_signal(sig: i32, _info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+    // A first write to watched memory (crate::dirty): noted, and done.
+    if (sig == libc::SIGSEGV || sig == libc::SIGBUS) && crate::dirty::on_fault(unsafe { (*info).si_addr } as u64) {
+        return;
+    }
     if !RUNNING.with(|r| r.get()) {
         unsafe {
             libc::signal(sig, libc::SIG_DFL);

@@ -92,6 +92,7 @@ pub fn load(img: Image, oracle: &mut Oracle) -> Result<Loaded, String> {
     crate::rt::register(crate::rt::Loaded { base: FN_IMAGE, span: tr.blob_offset, code: code_at, entries: tr.entries.clone(), code_len: 4 * tr.code.len() as u64, stubs: tr.stubs });
     crate::rt::special(FN_EXIT, code_at + 4 * tr.stubs.exit as u64);
     crate::exec::add_guest_code(code_at, code_at + code_len as u64);
+    crate::dirty::track(&img.writable.iter().map(|&(a, b)| (FN_IMAGE + a, FN_IMAGE + b)).collect::<Vec<_>>());
     oracle.load_image(&bytes, &img.writable).map_err(|e| format!("oracle: {e}"))?;
     // (Code reading past its image reads the translation here: the same there.)
     let blob: Vec<u8> = tr.code.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -194,12 +195,6 @@ fn arrange(rng: &mut Rng) -> (Cpu, Vec<u8>) {
     (cpu, w)
 }
 
-fn fnv(h: &mut u64, b: &[u8]) {
-    for &x in b {
-        *h = (*h ^ x as u64).wrapping_mul(0x100_0000_01b3);
-    }
-}
-
 /// What differs between the oracle's state after a call (`want`) and ours (`got`).
 fn compare(end: End, want: &Cpu, got: &Cpu, ww: &[u8], gw: &[u8], wh: u64, gh: u64) -> Vec<String> {
     let mut d = Vec::new();
@@ -269,6 +264,7 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, limit: usize, states: usize, see
         return Report::default();
     }
     let mut rep = Report::default();
+    let mut shown = 0;
     let fs = uses_fs(&l.img);
     let names: HashMap<u64, &str> = l.img.symbols.iter().map(|(n, a)| (*a, n.as_str())).collect();
     let funcs = l.img.functions().unwrap_or_default();
@@ -286,6 +282,13 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, limit: usize, states: usize, see
         }
         if std::env::var_os("RECOMP_PROGRESS").is_some() {
             eprintln!("function {f:#x}");
+        } else if rep.functions % 2000 == 0 {
+            // (Long runs: where they are, and what failed so far.)
+            eprintln!("{} functions, {} calls; ended differently {}, state differed {}", rep.functions, rep.calls, rep.ended_differently, rep.differed);
+            for e in &rep.failures[shown..] {
+                eprintln!("FAIL {e}");
+            }
+            shown = rep.failures.len();
         }
         let mut failed = false;
         for _ in 0..states {
@@ -301,11 +304,7 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, limit: usize, states: usize, see
                     return rep;
                 }
             };
-            // Ours.
-            for (a, b) in &l.img.writable {
-                let (a, b) = (*a as usize, (*b as usize).min(l.pristine.len()));
-                unsafe { std::ptr::copy_nonoverlapping(l.pristine[a..b].as_ptr(), (FN_IMAGE as usize + a) as *mut u8, b - a) };
-            }
+            // Ours (the module's data as it was: each call puts back what it changed).
             window.copy_from_slice(&w);
             cpu.rip = rip;
             cpu.interp = crate::interp::entry as *const () as u64;
@@ -319,6 +318,7 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, limit: usize, states: usize, see
             unsafe { libc::setitimer(libc::ITIMER_REAL, &t, std::ptr::null_mut()) };
             crate::f80::ROSETTA_DIFFERS.set(false);
             let t1 = std::time::Instant::now();
+            crate::dirty::arm();
             let r = run_at(&mut got, FN_IMAGE + l.tr.blob_offset + 4 * l.tr.stubs.enter as u64);
             if std::env::var_os("RECOMP_TIME").is_some() {
                 eprintln!("time {f:#x}: x86 {x86_time:.2?} (with the round trip), ours {:.2?} ({} alignment faults so far)", t1.elapsed(), crate::rt::UNALIGNED.load(std::sync::atomic::Ordering::Relaxed));
@@ -327,11 +327,7 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, limit: usize, states: usize, see
             unsafe { libc::setitimer(libc::ITIMER_REAL, &off, std::ptr::null_mut()) };
             let miss = crate::rt::take_miss();
             let gsig = r.err().unwrap_or(0);
-            let mut gh = 0xcbf2_9ce4_8422_2325u64;
-            for (a, b) in &l.img.writable {
-                let len = (*b as usize).min(l.pristine.len()) - *a as usize;
-                fnv(&mut gh, unsafe { std::slice::from_raw_parts((FN_IMAGE + a) as *const u8, len) });
-            }
+            let gh = crate::dirty::settle(|p| crate::dirty::page_in(&l.pristine, FN_IMAGE, p));
             let mut wend = end_of(wsig, wsig == libc::SIGILL && wat == FN_IMPORT);
             // (A jump to an address with no code is a fault on x86, and so is hlt: ours is
             // brk #0xf4.)
@@ -343,9 +339,9 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, limit: usize, states: usize, see
             let de = gsig == libc::SIGTRAP && unsafe { *(crate::exec::trapped_at() as *const u32) } == 0xd420_0000 | (crate::lift::BRK_DE as u32) << 5;
             let gend = if de {
                 End::Signal(libc::SIGFPE)
-            } else if gsig == libc::SIGTRAP && ((miss != 0 && miss != FN_IMPORT) || hlt) {
+            } else if gsig == libc::SIGTRAP && (miss.is_some_and(|m| m != FN_IMPORT) || hlt) {
                 End::Fault
-            } else { end_of(gsig, gsig == libc::SIGTRAP && miss == FN_IMPORT) };
+            } else { end_of(gsig, gsig == libc::SIGTRAP && miss == Some(FN_IMPORT)) };
             // x86 out of time where ours wasn't: again with longer.
             if wend == End::Timeout && gend != End::Timeout {
                 let again = oracle.set_timeout(8 * base_ms as u64).and_then(|_| oracle.call(rip, &cpu, &w));
@@ -393,7 +389,7 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, limit: usize, states: usize, see
                     } else {
                         String::new()
                     };
-                    rep.failures.push(format!("{f:#x} {name}: x86 {wend:?} (at {wat:#x}), ours {gend:?}{at}{}", if miss != 0 { format!(" (no translation for {miss:#x})") } else { String::new() }));
+                    rep.failures.push(format!("{f:#x} {name}: x86 {wend:?} (at {wat:#x}), ours {gend:?}{at}{}", if let Some(m) = miss { format!(" (no translation for {m:#x})") } else { String::new() }));
                 }
                 continue;
             }
