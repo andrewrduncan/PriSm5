@@ -862,10 +862,9 @@ fn create_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, 
     // smallest possible size (half a byte a texel, one level) would be refused is not made:
     // while memory was out every draw sampling a texture not made yet tried again.)
     // (With the system-memory fallback such an image is made there, unless the fallback
-    // refused moments ago too: `vk::system_refusing`; nor where memory already taken may hold it:
-    // `slab::may_hold`.)
+    // refused moments ago too: `vk::system_refusing`.)
     let least = (d.width as u64 * d.height as u64 * d.depth_or_layers.max(1) as u64) / 2;
-    if least >= 64 << 10 && (crate::gpu::vk::system_refusing(least) || crate::gpu::vk::images_lack_system_type()) && !crate::gpu::slab::may_hold(least) && crate::gpu::vk::gate_refuses(least) {
+    if least >= 64 << 10 && (crate::gpu::vk::system_refusing(least) || crate::gpu::vk::images_lack_system_type()) && crate::gpu::vk::gate_refuses(least) {
         return Err(format!("image {}x{}x{} {:?}: video memory ran out moments ago (refused with no driver call)", d.width, d.height, d.depth_or_layers, d.format));
     }
     unsafe {
