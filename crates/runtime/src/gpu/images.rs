@@ -3274,6 +3274,32 @@ static KEEP_WHOLE: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::n
 /// format or bind that would not do].
 pub static TOP_OUT_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 const TOP_OUT_MIN: u32 = 512;
+/// The most a stand-in takes a layer (`standin`): its top levels go until it fits.
+const STANDIN_LAYER: u64 = 64 << 10;
+/// Stand-ins made in one flip at most: each sparse bind is waited for with the cache held.
+const STANDINS_A_FLIP: u32 = 64;
+/// The bytes stand-ins hold in the reserve now, and its refusals for want of room.
+#[cfg(gpu_vulkan)]
+fn standin_held() -> u64 {
+    super::slab::STANDIN_STATS[1].load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(gpu_vulkan)]
+fn standin_full() -> u64 {
+    super::slab::STANDIN_STATS[2].load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(not(gpu_vulkan))]
+fn standin_held() -> u64 {
+    0
+}
+#[cfg(not(gpu_vulkan))]
+fn standin_full() -> u64 {
+    0
+}
+/// Keys whose cached image is a stand-in (`standin`), made whole again by `stream`.
+static STANDING: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::new(None);
+/// [no stand-in possible (kind, reserve full, bind failed), past `STANDINS_A_FLIP`, made, made
+/// whole again].
+static STANDIN_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 thread_local! {
     /// This thread makes a texture's memory (`create_texture`), not a render target's.
@@ -3836,6 +3862,29 @@ fn stream() {
                 out.push(e);
             }
         }
+        // (Stand-ins made whole again: dropped, to be made at their next lookup, while there is
+        // room past the headroom for them, half of it at most.)
+        if on && due == 0 && short == 0 {
+            let spare = room.saturating_sub(headroom) / 2;
+            let keys: Vec<ImageKey> = STANDING.lock().as_mut().map_or_else(Vec::new, |s| {
+                let mut sum = 0;
+                let v: Vec<ImageKey> = s.iter().copied().take_while(|k| {
+                    sum += bytes_about(k);
+                    sum <= spare
+                }).take(32).collect();
+                v.iter().for_each(|k| _ = s.remove(k));
+                v
+            });
+            for key in keys {
+                if dropped(&key) == 0 {
+                    continue;
+                }
+                if let Some((e, _, _)) = im.drop_image(&key) {
+                    STANDIN_STATS[3].fetch_add(1, Relaxed);
+                    out.push(e);
+                }
+            }
+        }
         drop(g);
         rs::HELD_US.fetch_max(t0.elapsed().as_micros() as u64, Relaxed);
         rs::BYTES.fetch_add(freed, Relaxed);
@@ -3865,7 +3914,7 @@ fn stream() {
         let mib = |b: u64| b >> 20;
         let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
         crate::info!(
-            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; lock {} us",
+            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; stand-ins {} ({} MiB now; reserve full {}, none possible {}, past a flip's {}, made whole {}); lock {} us",
             mib(raw),
             mib(budget),
             mib(st.held[0]),
@@ -3901,6 +3950,12 @@ fn stream() {
             rs::REAP_US.swap(0, Relaxed),
             n(&IMAGE_FAILS),
             mib(hal::memory_stats().system_bytes),
+            n(&STANDIN_STATS[2]),
+            mib(standin_held()),
+            standin_full(),
+            n(&STANDIN_STATS[0]),
+            n(&STANDIN_STATS[1]),
+            n(&STANDIN_STATS[3]),
             rs::HELD_US.swap(0, Relaxed)
         );
     }
@@ -6895,14 +6950,18 @@ impl Images {
 
     fn create_texture_new(&mut self, key: ImageKey, storage: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
         let _texture = TextureAlloc::new();
+        #[cfg(gpu_vulkan)]
+        if super::tune::residency() && hal::sparse_images() {
+            super::slab::standin_reserve();
+        }
         let pressure = !storage && (under_pressure() || OVER_HIGH.load(std::sync::atomic::Ordering::Relaxed));
         // Without its top level on a small card (`TOP_OUT`); whole when that cannot be made.
         let drop = if storage { 0 } else { top_out_wanted(&key) };
         if drop > 0 {
-            match self.create_top_out(key, pressure, drop) {
-                Ok(Some(r)) => {
+            match self.create_top_out(key, pressure, drop, false) {
+                Ok(Some((i, m, b, drop))) => {
                     set_top_out(key, drop);
-                    return Ok(r);
+                    return Ok((i, m, b));
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -6912,7 +6971,69 @@ impl Images {
             }
         }
         set_top_out(key, 0);
-        self.create_in(key, big_on_small_card(&key) || pressure)
+        if STANDIN_STATS[2].load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            if let Some(s) = STANDING.lock().as_mut() {
+                s.remove(&key);
+            }
+        }
+        let r = self.create_in(key, big_on_small_card(&key) || pressure);
+        if r.is_ok() || storage || !super::tune::residency() {
+            return r;
+        }
+        self.standin(key).map_or(r, Ok)
+    }
+
+    /// A stand-in for a texture no memory was had for (`tune residency`; docs/design/
+    /// texture-residency.md 3.4, 4): the same texture without its top levels, as many left out as
+    /// it takes to fit `STANDIN_LAYER` a layer (the mip tail alone at most), its memory out of the
+    /// reserve set aside at the start (`slab::standin_reserve`). Sampled from the levels it has
+    /// (`TOP_OUT`), made whole again by `stream` once there is room. None for what sampling cannot
+    /// keep off missing levels (3D, cube, depth, read by texel loads: `KEEP_WHOLE`), with no
+    /// room left in the reserve, or past `STANDINS_A_FLIP` this flip (each bind is waited for).
+    #[cfg(gpu_vulkan)]
+    fn standin(&mut self, key: ImageKey) -> Option<(hal::Image, hal::ImageMemory, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        static FLIP: Mutex<(u64, u32)> = Mutex::new((0, 0));
+        if !hal::sparse_images() || key.ty3d || key.cube || is_depth(key.format) || key.levels < 2 || KEEP_WHOLE.lock().as_ref().is_some_and(|s| s.contains(&key)) {
+            STANDIN_STATS[0].fetch_add(1, Relaxed);
+            return None;
+        }
+        {
+            let frame = super::FRAMES.load(Relaxed);
+            let mut f = FLIP.lock();
+            if f.0 != frame {
+                *f = (frame, 0);
+            }
+            if f.1 >= STANDINS_A_FLIP {
+                STANDIN_STATS[1].fetch_add(1, Relaxed);
+                return None;
+            }
+            f.1 += 1;
+        }
+        match self.create_top_out(key, false, 1, true) {
+            Ok(Some((i, m, b, drop))) => {
+                set_top_out(key, drop);
+                STANDING.lock().get_or_insert_with(Default::default).insert(key);
+                if STANDIN_STATS[2].fetch_add(1, Relaxed) == 0 {
+                    crate::warn!("images: no video memory for a texture: made without its top {drop} level(s) out of the reserve (a stand-in, whole again once there is room; the first: {}x{}x{} {:?}, {} KiB)", key.width, key.height, key.layers, key.format, b >> 10);
+                }
+                Some((i, m, b))
+            }
+            Ok(None) => {
+                STANDIN_STATS[0].fetch_add(1, Relaxed);
+                None
+            }
+            Err(e) => {
+                STANDIN_STATS[0].fetch_add(1, Relaxed);
+                self.report(format!("a stand-in not made ({e})"));
+                None
+            }
+        }
+    }
+
+    #[cfg(not(gpu_vulkan))]
+    fn standin(&mut self, _key: ImageKey) -> Option<(hal::Image, hal::ImageMemory, u64)> {
+        None
     }
 
     /// A texture of `key` made without its top level's memory (`TOP_OUT`): a sparse image whose
@@ -6920,9 +7041,11 @@ impl Images {
     /// allocation of their own, video memory or system memory as a texture's would be (`pressure`,
     /// the line of big images on what they take); bound on the main queue and waited for. None
     /// when the format takes no sparse images or every level sits in the mip tail (nothing to
-    /// leave out).
+    /// leave out). A stand-in (`standin`): `drop` is the least left out, more go until a layer
+    /// takes `STANDIN_LAYER` (the mip tail alone at most), its memory out of the reserve. With
+    /// the levels left out.
     #[cfg(gpu_vulkan)]
-    fn create_top_out(&mut self, key: ImageKey, pressure: bool, drop: u32) -> Result<Option<(hal::Image, hal::ImageMemory, u64)>, String> {
+    fn create_top_out(&mut self, key: ImageKey, pressure: bool, drop: u32, standin: bool) -> Result<Option<(hal::Image, hal::ImageMemory, u64, u32)>, String> {
         let c = ctx();
         let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED;
         unsafe {
@@ -6956,11 +7079,25 @@ impl Images {
                 return Ok(None);
             };
             let tail_first = r.image_mip_tail_first_lod.min(key.levels);
-            if tail_first <= drop || req.alignment == 0 {
+            // (A stand-in may keep the mip tail alone, a whole image may not: nothing left out.)
+            let has_tail = tail_first < key.levels && r.image_mip_tail_size > 0;
+            if (if standin { tail_first < drop || tail_first == drop && !has_tail } else { tail_first <= drop }) || req.alignment == 0 {
                 c.device.destroy_image(image, None);
                 return Ok(None);
             }
             let (g, block) = (r.format_properties.image_granularity, req.alignment);
+            let level_bytes = |level: u32| {
+                let (w, h) = ((key.width >> level).max(1), (key.height >> level).max(1));
+                w.div_ceil(g.width.max(1)) as u64 * h.div_ceil(g.height.max(1)) as u64 * block
+            };
+            let mut drop = drop;
+            if standin {
+                // (Per layer: the levels kept above the tail, and the tail's share.)
+                let tail = if has_tail { r.image_mip_tail_size.next_multiple_of(block) } else { 0 };
+                while drop < tail_first && (drop + 1 < tail_first || has_tail) && (drop..tail_first).map(&level_bytes).sum::<u64>() + tail > STANDIN_LAYER {
+                    drop += 1;
+                }
+            }
             // The second level up to the mip tail, whole per layer, then the tail(s).
             let mut binds: Vec<vk::SparseImageMemoryBind> = Vec::new();
             let mut at = 0u64;
@@ -6993,7 +7130,15 @@ impl Images {
             }
             let big = at >= if hal::card_room() < TINY_CARD { BIG_IMAGE_TINY } else { BIG_IMAGE };
             let mreq = vk::MemoryRequirements { size: at, alignment: block, memory_type_bits: req.memory_type_bits };
-            let mem = match super::slab::alloc(mreq, true, true, pressure || big) {
+            let mem = if standin {
+                match super::slab::standin_alloc(mreq) {
+                    Some(m) => Ok(m),
+                    None => Err(format!("no room in the stand-ins' reserve for {} KiB", at >> 10)),
+                }
+            } else {
+                super::slab::alloc(mreq, true, true, pressure || big)
+            };
+            let mem = match mem {
                 Ok(m) => m,
                 Err(e) => {
                     c.device.destroy_image(image, None);
@@ -7043,6 +7188,10 @@ impl Images {
                 return Err(e);
             }
             use std::sync::atomic::Ordering::Relaxed;
+            if standin {
+                super::hitch::note_since(super::hitch::Kind::Upload, t_bind, || format!("sparse bind of a stand-in {}x{} ({} KiB)", key.width, key.height, at >> 10));
+                return Ok(Some((image, mem, at, drop)));
+            }
             if TOP_OUT_STATS[0].fetch_add(1, Relaxed) == 0 {
                 crate::info!(
                     "images: textures made without their first levels (Texture Memory, or a small card's room: {} MiB; the first: {}x{}x{} {:?} without {drop}, {} of {} KiB)",
@@ -7059,7 +7208,7 @@ impl Images {
             TOP_OUT_STATS[2].fetch_add(req.size - at, Relaxed);
             // (The bind waits behind the queue's earlier work: its time in the hitch lines.)
             super::hitch::note_since(super::hitch::Kind::Upload, t_bind, || format!("sparse bind of a texture without its top level {}x{} ({} KiB)", key.width, key.height, at >> 10));
-            Ok(Some((image, mem, at)))
+            Ok(Some((image, mem, at, drop)))
         }
     }
 
@@ -7067,7 +7216,7 @@ impl Images {
     /// first `drop` levels have no memory; sampled through samplers that keep off them
     /// (`sampler_floor`). Unified memory: `pressure` changes nothing.
     #[cfg(gpu_metal)]
-    fn create_top_out(&mut self, key: ImageKey, _pressure: bool, drop: u32) -> Result<Option<(hal::Image, hal::ImageMemory, u64)>, String> {
+    fn create_top_out(&mut self, key: ImageKey, _pressure: bool, drop: u32, _standin: bool) -> Result<Option<(hal::Image, hal::ImageMemory, u64, u32)>, String> {
         let d = hal::ImageDesc {
             format: key.format,
             dim: hal::ImageDim::D2,
@@ -7097,7 +7246,7 @@ impl Images {
         TOP_OUT_STATS[1].fetch_add(at, Relaxed);
         TOP_OUT_STATS[2].fetch_add(whole.saturating_sub(at), Relaxed);
         super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("sparse mapping of a texture without its first levels {}x{} ({} KiB)", key.width, key.height, at >> 10));
-        Ok(Some((image, mem, at)))
+        Ok(Some((image, mem, at, drop)))
     }
 
     fn create_in(&mut self, key: ImageKey, system_first: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
