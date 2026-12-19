@@ -3811,6 +3811,9 @@ struct Streaming {
     keep: u64,
     kept_at: u64,
     seen: [u64; 2],
+    /// The same every `residency::AGAIN_MS`, for easing back.
+    long_at: u64,
+    long_seen: [u64; 2],
 }
 
 /// Keeps video memory's headroom (`tune residency`): each flip the images missing to it go, what
@@ -3821,7 +3824,7 @@ fn stream() {
     use std::sync::atomic::Ordering::Relaxed;
     static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static ST: Mutex<Streaming> =
-        Mutex::new(Streaming { flip: 0, flip_at: 0, flip_ms: 33, rate: rs::Rate::new(), walked: 0, list: Vec::new(), held: [0; 3], in_use: [0; 5], said: 0, going: None, next: 0, keep: 3, kept_at: 0, seen: [0; 2] });
+        Mutex::new(Streaming { flip: 0, flip_at: 0, flip_ms: 33, rate: rs::Rate::new(), walked: 0, list: Vec::new(), held: [0; 3], in_use: [0; 5], said: 0, going: None, next: 0, keep: 3, kept_at: 0, seen: [0; 2], long_at: 0, long_seen: [0; 2] });
     let on = super::tune::residency();
     if !on && !*LOG.get_or_init(|| std::env::var("DS_RESIDENCY_LOG").is_ok_and(|v| v.trim() == "1")) {
         return;
@@ -3876,7 +3879,12 @@ fn stream() {
             // (Kept longer while what goes comes back: `residency::keep_flips`.)
             if ms >= st.kept_at + rs::KEEP_EVERY_MS {
                 let seen = [rs::DROPPED[1..].iter().map(|c| c.load(Relaxed)).sum::<u64>(), rs::AGAIN.load(Relaxed)];
-                let keep = rs::keep_flips(st.keep, seen[0] - st.seen[0], seen[1] - st.seen[1], secs(rs::KEEP_MOST_S));
+                let short = [seen[0] - st.seen[0], seen[1] - st.seen[1]];
+                let long = (ms >= st.long_at + rs::AGAIN_MS).then(|| [seen[0] - st.long_seen[0], seen[1] - st.long_seen[1]]);
+                if long.is_some() {
+                    (st.long_at, st.long_seen) = (ms, seen);
+                }
+                let keep = rs::keep_flips(st.keep, short, long, secs(rs::KEEP_MOST_S));
                 if keep != st.keep && (keep > 2 * rs::KEEP_FLIPS || st.keep > 2 * rs::KEEP_FLIPS) {
                     crate::info!("residency: textures go after {keep} flips unused (were {}; {} dropped, {} made again in {} s)", st.keep, seen[0] - st.seen[0], seen[1] - st.seen[1], rs::KEEP_EVERY_MS / 1000);
                 }

@@ -20,19 +20,23 @@ pub const KEEP_MOST_S: u64 = 10;
 /// How often `keep_flips` looks at what came back, ms.
 pub const KEEP_EVERY_MS: u64 = 2000;
 
-/// The flips unused a texture must have gone to be dropped, from `keep` after `dropped` textures
-/// went and `again` came back within `AGAIN_MS` in the last `KEEP_EVERY_MS`: twice as long while
-/// half or more come back (the frames' set does not fit: dropping it only uploads it again),
-/// back by a quarter while under a tenth do, between `KEEP_FLIPS` and `most`.
-pub fn keep_flips(keep: u64, dropped: u64, again: u64, most: u64) -> u64 {
+/// The flips unused a texture must have gone to be dropped, from `keep`, by [dropped, made again
+/// within `AGAIN_MS`] in the last `KEEP_EVERY_MS` (`short`) and, every `AGAIN_MS`, in the last
+/// `AGAIN_MS` (`long`): twice as long while half or more of the short window's come back (the
+/// frames' set does not fit: dropping it only uploads it again); back by a quarter only when the
+/// long window, which has seen its drops come back or not, had under a tenth come back. Held
+/// otherwise, and with too few drops to tell (none: nothing learnt, the room is kept by
+/// `note_pressure`). Between `KEEP_FLIPS` and `most`.
+pub fn keep_flips(keep: u64, short: [u64; 2], long: Option<[u64; 2]>, most: u64) -> u64 {
     let most = most.max(KEEP_FLIPS);
-    if dropped >= 8 && again * 2 >= dropped {
-        (keep * 2).clamp(KEEP_FLIPS, most)
-    } else if again * 10 < dropped || dropped == 0 {
-        (keep - keep / 4).clamp(KEEP_FLIPS, most)
+    let k = if short[0] >= 8 && short[1] * 2 >= short[0] {
+        keep * 2
+    } else if long.is_some_and(|[d, a]| d >= 8 && a * 10 < d) {
+        keep - keep / 4
     } else {
-        keep.clamp(KEEP_FLIPS, most)
-    }
+        keep
+    };
+    k.clamp(KEEP_FLIPS, most)
 }
 /// A texture written over whole since its last use goes before others only after this many seconds
 /// unused: one the title rewrites every frame is as often found written over.
@@ -221,12 +225,13 @@ mod tests {
 
     #[test]
     fn textures_are_kept_longer_while_they_come_back() {
-        assert_eq!(keep_flips(3, 100, 89, 600), 6, "most came back");
-        assert_eq!(keep_flips(400, 100, 89, 600), 600, "at most");
-        assert_eq!(keep_flips(40, 100, 5, 600), 30, "few came back");
-        assert_eq!(keep_flips(4, 0, 0, 600), KEEP_FLIPS, "nothing dropped");
-        assert_eq!(keep_flips(40, 100, 30, 600), 40, "between");
-        assert_eq!(keep_flips(3, 4, 4, 600), 3, "too few to tell");
+        assert_eq!(keep_flips(3, [100, 89], None, 600), 6, "most came back");
+        assert_eq!(keep_flips(400, [100, 89], None, 600), 600, "at most");
+        assert_eq!(keep_flips(40, [100, 5], None, 600), 40, "few came back so far: their returns are still to come");
+        assert_eq!(keep_flips(40, [100, 5], Some([100, 5]), 600), 30, "few came back in 10 s");
+        assert_eq!(keep_flips(40, [0, 0], Some([0, 0]), 600), 40, "nothing dropped: held (rs2-on-8g eased back to 6 so)");
+        assert_eq!(keep_flips(40, [100, 30], Some([100, 30]), 600), 40, "between");
+        assert_eq!(keep_flips(3, [4, 4], None, 600), 3, "too few to tell");
     }
 
     #[test]
