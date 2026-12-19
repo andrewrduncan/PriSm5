@@ -21181,7 +21181,10 @@ impl Exec {
     /// the block-compressed textures among `keys` (Images::take_block_copies),
     /// before the work that samples them.
     pub(crate) fn sync_block_textures(&mut self, keys: &[super::images::ImageKey]) {
-        if keys.is_empty() {
+        // (No compressed texture at an address GPU work writes: nothing to copy, known from this
+        // thread's memo without the cache's lock, which every textured command took here: 2.2 s
+        // of waits in a 4-minute GTA VI run, shA.)
+        if keys.is_empty() || !super::images::block_copies_possible(keys) {
             return;
         }
         if self.deferred {
