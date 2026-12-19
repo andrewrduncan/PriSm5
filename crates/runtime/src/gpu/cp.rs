@@ -9502,8 +9502,6 @@ fn draw_index_reg(word: u32, i: u32) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    /// A new queue's context holds the clear-state values: colour writes in normal mode
-    /// (CB_COLOR_CONTROL 0x202) before any packet sets them.
     /// An emptied indexed indirect record (no index, its first index past the buffer: GTA's
     /// culling) is dropped at once, counted apart; one that draws inside the buffer is drawn.
     #[test]
@@ -9523,6 +9521,8 @@ mod tests {
         assert_eq!(cp.checked_index_args(0, [36, 1, 600, 0, 0]), Some([36, 1, 600, 0, 0]));
     }
 
+    /// A new queue's context holds the clear-state values: colour writes in normal mode
+    /// (CB_COLOR_CONTROL 0x202) before any packet sets them.
     #[test]
     fn a_new_queue_starts_in_the_clear_state() {
         let cp = super::Cp::new("test-gfx", false);
