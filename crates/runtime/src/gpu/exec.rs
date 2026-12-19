@@ -3651,13 +3651,14 @@ fn evict_cold_imports() {
     let droppable = |s: &Span, flips: u32| s.valid && window_cold(s.start, s.end, flips, oldest_open) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b);
     // By what dropping frees (`chunks_to_drop`). When the coldest (`flips`) free less than wanted,
     // the less cold go too, down to `EVICT_MIN_FLIPS`; ageing takes `TRIM_PASS` a pass.
-    let by_chunk = |g: &[Span]| {
+    let by_chunk = |g: &[Span], chunks: &HashMap<(u64, hal::Buffer), Vec<(u64, u64)>>| {
         let want = if trimming { TRIM_PASS } else { excess };
         let held: Vec<Vec<(u64, u64)>> = g
             .iter()
             .enumerate()
             .map(|(i, s)| {
-                let v = hal::shared_memories(s.buffer, s.mem);
+                // (One listed since is in use, and its chunk stays with it whatever is dropped.)
+                let v = chunks.get(&(s.start, s.buffer)).cloned().unwrap_or_default();
                 if v.is_empty() { vec![(u64::MAX - i as u64, s.end - s.start)] } else { v }
             })
             .collect();
@@ -3674,11 +3675,13 @@ fn evict_cold_imports() {
     };
     // (Cold windows in chunks that others keep are there at every pass: the write lock only when
     // some chunk can go.)
-    // (The choice made here, outside the write lock: it asks for each window's chunks under the
-    // chunk list's lock, which is held while one is imported.)
+    // (Each window's chunks asked for with the list unlocked: that takes the chunk list's lock,
+    // which is held while one is imported, and whoever waited for this list would wait too.)
     let (picked, freed, came_to) = if short || trimming {
+        let windows: Vec<_> = spans_read().iter().map(|s| (s.start, s.buffer, s.mem)).collect();
+        let chunks = windows.into_iter().map(|(a, b, m)| ((a, b), hal::shared_memories(b, m))).collect();
         let g = spans_read();
-        let (c, sum, f) = by_chunk(&g);
+        let (c, sum, f) = by_chunk(&g, &chunks);
         if c.is_empty() {
             return;
         }
@@ -6518,7 +6521,10 @@ fn global_barrier(cmd: hal::CmdBuffer) {
 }
 
 /// SGPR data ring space per slot.
-const RING_SEG: u64 = 4 << 20;
+///
+/// 2 MiB since 2026-12-19 (4 before): of 473K batches of Demon's Souls 35 used over 1 MiB and none
+/// over 2; a command that does not fit submits the batch first (`fits` in `reserve`).
+const RING_SEG: u64 = 2 << 20;
 /// A slot's SGPR data ring in video memory (`tune ring_vram`): its size,
 /// the most this process holds of them in the CPU-visible heap (its room
 /// kept at BAR_RESERVE, as the snapshots' is), and how much it holds.
@@ -8309,7 +8315,10 @@ pub(super) static INDEX_SNAP_BYTES: AtomicU64 = AtomicU64::new(0);
 /// driver logged an out-of-memory error and lost the GPU (FINDINGS.md
 /// 2026-11-10 evening). A batch's snapshots are small (~100 bytes on
 /// average; index buffers up to `snap_index`).
-const SNAP_SEG: u64 = 4 << 20;
+///
+/// 512 KiB since 2026-12-19 (4 MiB before, 456 MiB of system memory over all slots): no batch of
+/// Demon's Souls used over 128 KiB; data that does not fit is bound where it is (`SNAPS_FULL`).
+const SNAP_SEG: u64 = 512 << 10;
 /// The most snapshot space this process keeps in the CPU-visible video heap
 /// (`snap_segment`); the rest is in system memory.
 const BAR_SNAP_CAP: u64 = 32 << 20;
