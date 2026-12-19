@@ -505,7 +505,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             }
             ResKind::Image => {
                 let t = Tsharp::decode(&w);
-                let Some(dim) = ImageDim::from_type(t.ty, t.depth) else {
+                // (A record with address 0 has no texture, whatever its type says: the full path binds none.)
+                let Some(dim) = ImageDim::from_type(t.ty, t.depth).filter(|_| t.base != 0) else {
                     fail(resources, res_addrs);
                     return None;
                 };
