@@ -453,8 +453,11 @@ fn worker(n: usize, q: &'static Queue) {
         };
         let begun = std::time::Instant::now();
         let (res, err_off) = execute(&s);
-        crate::hle::iostat::time(crate::hle::iostat::Step::Queued, begun - s.at);
-        crate::hle::iostat::time(crate::hle::iostat::Step::Run, begun.elapsed());
+        // (Memory-map submissions come through here too: not file i/o.)
+        if n < AMM_QUEUE as usize {
+            crate::hle::iostat::time(crate::hle::iostat::Step::Queued, begun - s.at);
+            crate::hle::iostat::time(crate::hle::iostat::Step::Run, begun.elapsed());
+        }
         if s.result != 0 {
             unsafe {
                 wr32(s.result, res as u32);
@@ -705,15 +708,18 @@ fn execute(s: &Submission) -> (i32, u32) {
     (0, 0)
 }
 
-fn wait_done(id: u32) -> Result<(i32, u32), i32> {
+/// Waits for submission `id`; `file`: one of file reads (timed), not of memory maps.
+fn wait_done(id: u32, file: bool) -> Result<(i32, u32), i32> {
     let t0 = std::time::Instant::now();
     let mut g = DONE.lock();
     let _w = crate::thread::waiting("apr completion", id as u64, None);
     loop {
         if let Some(r) = g.get_or_insert_with(HashMap::new).remove(&id) {
             drop(g);
-            crate::hle::iostat::time(crate::hle::iostat::Step::Waited, t0.elapsed());
-            crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::File, t0, || format!("a title thread waited for file submission {id}"));
+            if file {
+                crate::hle::iostat::time(crate::hle::iostat::Step::Waited, t0.elapsed());
+                crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::File, t0, || format!("a title thread waited for file submission {id}"));
+            }
             return Ok(r);
         }
         if id == 0 || id >= NEXT_ID.load(Ordering::Relaxed) {
@@ -1408,7 +1414,7 @@ sysv! {
         match amm_submit(data, bytes, prio, 0) { Ok(id) => { if !id_out.is_null() { *id_out = id; } 0 } Err(e) => sce(e) }
     }
     fn sceAmprAmmWaitCommandBufferCompletion(id: u32) -> i32 {
-        match wait_done(id) { Ok(_) => 0, Err(e) => sce(e) }
+        match wait_done(id, false) { Ok(_) => 0, Err(e) => sce(e) }
     }
 
     // ---- generic commands
@@ -1631,7 +1637,7 @@ sysv! {
         }
     }
     fn sceKernelAprWaitCommandBuffer(id: u32) -> i32 {
-        match wait_done(id) { Ok(_) => 0, Err(e) => crate::hle::kernel::posix_ret(sce(e)) }
+        match wait_done(id, true) { Ok(_) => 0, Err(e) => crate::hle::kernel::posix_ret(sce(e)) }
     }
 }
 
