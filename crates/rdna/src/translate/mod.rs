@@ -4862,7 +4862,7 @@ fn reads_guest(i: &Inst, plan: &Plan) -> bool {
         Enc::Flat => true,
         // (Ray intersection reads tree nodes at addresses in registers.)
         Enc::Mimg => i.name().is_some_and(|n| n.starts_with("image_bvh")),
-        Enc::Smem => i.name().is_some_and(|n| n.starts_with("s_load_dword")) && !plan.inst_load.contains_key(&i.pc) && !plan.inst_res.contains_key(&i.pc) || i.name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) && !plan.inst_res.contains_key(&i.pc),
+        Enc::Smem => i.name().is_some_and(|n| n.starts_with("s_load_dword")) && !plan.inst_load.contains_key(&i.pc) && !plan.inst_res.contains_key(&i.pc) && !plan.user_reloads.contains_key(&i.pc) || i.name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) && !plan.inst_res.contains_key(&i.pc),
         _ => false,
     }
 }
