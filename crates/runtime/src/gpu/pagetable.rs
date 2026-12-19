@@ -164,6 +164,33 @@ impl Leaves {
         self.failed = None;
         true
     }
+
+    /// Makes room for a leaf, and has the helper's thread point at the blocks that got none
+    /// (their direct memory; other memory there is met again when it is imported anew).
+    fn room(&mut self) -> bool {
+        let (size, usage) = (POOL_LEAVES * LEAF * 8 + PAST, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC);
+        let made = self.grow(std::time::Instant::now(), |host| {
+            if host {
+                hal::host_buffer(size, usage).map(|(b, _mem, _)| (b, hal::buffer_address(b)))
+            } else {
+                hal::device_buffer_addressed(size, usage).map(|(b, _mem, va)| (b, va))
+            }
+        });
+        if made && !self.short.is_empty() {
+            let list: Vec<(u64, u64)> = std::mem::take(&mut self.short).into_iter().map(|b| (b << PT_DIR_SHIFT, (b + 1) << PT_DIR_SHIFT)).collect();
+            super::dmempool::late(&list);
+        }
+        made
+    }
+}
+
+/// Once a flip: blocks that got no leaf are tried again, also when the title maps nothing more.
+pub fn retry_leaves() {
+    if let Some(mut l) = LEAVES.try_lock() {
+        if !l.short.is_empty() {
+            l.room();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -229,22 +256,9 @@ fn outside_runs(l: &mut Leaves, runs: &mut Vec<Run>, guest: u64, len: u64, dev: 
             None => {
                 let x = l.of.len() as u64;
                 if x == l.pools.len() as u64 * POOL_LEAVES {
-                    let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC;
-                    let made = l.grow(std::time::Instant::now(), |host| {
-                        if host {
-                            hal::host_buffer(POOL_LEAVES * LEAF * 8 + PAST, usage).map(|(b, _mem, _)| (b, hal::buffer_address(b)))
-                        } else {
-                            hal::device_buffer_addressed(POOL_LEAVES * LEAF * 8 + PAST, usage).map(|(b, _mem, va)| (b, va))
-                        }
-                    });
-                    if !made {
+                    if !l.room() {
                         l.short.insert(block);
                         continue;
-                    }
-                    // (On the helper's thread, after this update.)
-                    let short: Vec<(u64, u64)> = std::mem::take(&mut l.short).into_iter().map(|b| (b << PT_DIR_SHIFT, (b + 1) << PT_DIR_SHIFT)).collect();
-                    if !short.is_empty() {
-                        super::dmempool::late(&short);
                     }
                 }
                 l.of.insert(block, x);
