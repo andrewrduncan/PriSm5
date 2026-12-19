@@ -1409,7 +1409,9 @@ fn record_label_write(addr: u64, value: u64) {
             h.push_back((now, value));
         }
     };
-    if WAITED.lock().as_ref().is_some_and(|w| w.contains_key(&(addr & !7))) {
+    // (A write keeps a waited label listed as a wait does, MB-19: one waited on rarely but
+    // written stays known to `cp_waited`.)
+    if WAITED.lock().as_mut().is_some_and(|w| w.get_mut(&(addr & !7)).map(|t| *t = now).is_some()) {
         let mut g = LABEL_WRITES.lock();
         let m = g.get_or_insert_with(HashMap::new);
         if m.len() >= LABEL_WRITES_ADDRS_NOW.load(Ordering::Relaxed) && !m.contains_key(&addr) {
@@ -1889,12 +1891,14 @@ thread_local! {
 static LABEL_LOG: parking_lot::Mutex<std::collections::VecDeque<LabelEvent>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
 /// Labels a CP of ours has waited on (8-byte aligned), with the last wait's start. Those not
 /// waited on for `WAITED_AGE` go once the map passes `WAITED_ADDRS_NOW` (doubling): titles wait on
-/// labels at ever new addresses, ~1,000 a second in Demon's Souls (leak1 2026-12-19). A label
-/// forgotten is as one never waited on: its next wait lists it again.
+/// labels at ever new addresses, ~1,000 a second in Demon's Souls (leak1 2026-12-19). A write
+/// refreshes the time too (`record_label_write`). A label forgotten is as one never waited on:
+/// its next wait lists it again.
 static WAITED: parking_lot::Mutex<Option<HashMap<u64, Instant>>> = parking_lot::Mutex::new(None);
 const WAITED_ADDRS_MIN: usize = 1 << 15;
 static WAITED_ADDRS_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(WAITED_ADDRS_MIN);
 const WAITED_AGE: Duration = Duration::from_secs(120);
+// (Neither waited on nor written for that long.)
 
 /// A CP of ours waits on the label at `a` (8-byte aligned).
 fn note_waited(a: u64) {
