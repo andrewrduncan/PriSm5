@@ -979,13 +979,14 @@ pub fn reset_memo_stats() {
 /// View memos made for one call (`view_as`), by why no tracked image was found: [the T# has no
 /// key, no image under its key, the key's image is gone, the view is of another image than the
 /// GPU-written one at the key (exact), than the GPU-written one an alias or depth lookup named,
-/// than the CPU-uploaded one at the key].
-static ONE_CALL: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// than the CPU-uploaded one at the key, a texture the CPU rewrites often (`rewritten` live), its
+/// tracked region another than before the lookup].
+static ONE_CALL: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 pub fn memo_stats_line() -> String {
     let s: Vec<u64> = MEMO_STATS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
     format!(
-        "    image memos: views hit {}, missed {} (not memoized {}, other frame {}, GPU-written images changed {}, made for one call (no tracked region known: aliases, new images) {} (no key, none under it, its image gone, another than the GPU-written one at the key, than the GPU-written one an alias named, than the uploaded one at the key: {:?}), an image at the address changed {}, write tracking changed {}); GPU-written images' generation moved by: {}; keys hit {}, missed {}; generations since reset: image cache {}, write tracking {} (forced dirty, page not writable, CPU write fault, host write, GPU write, remap: {:?})\n",
+        "    image memos: views hit {}, missed {} (not memoized {}, other frame {}, GPU-written images changed {}, made for one call (no tracked region known: aliases, new images) {} (no key, none under it, its image gone, another than the GPU-written one at the key, than the GPU-written one an alias named, than the uploaded one at the key, CPU-rewritten texture, region changed: {:?}), an image at the address changed {}, write tracking changed {}); GPU-written images' generation moved by: {}; keys hit {}, missed {}; generations since reset: image cache {}, write tracking {} (forced dirty, page not writable, CPU write fault, host write, GPU write, remap: {:?})\n",
         s[0],
         s[1] + s[2] + s[3] + s[4] + s[7] + s[8],
         s[1],
@@ -12998,7 +12999,15 @@ impl Images {
             };
             ONE_CALL[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let stale = live || (found.is_none() && !gpu_alias) || region.is_some() && !region.zip(region_before).is_some_and(|(a, b)| std::ptr::eq(a, b));
+        let region_moved = region.is_some() && !region.zip(region_before).is_some_and(|(a, b)| std::ptr::eq(a, b));
+        if found.is_some() && super::exec::profiling_on() {
+            if live {
+                ONE_CALL[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if region_moved {
+                ONE_CALL[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let stale = live || (found.is_none() && !gpu_alias) || region_moved;
         let m = ViewMemo { frame, gpu_gen, base_gen: bgen, region, region_gen: rgen, stale, view: r.0, image: r.1, used: r.2 };
         if self.view_memo.len() >= MEMO_CAP {
             self.view_memo.clear();

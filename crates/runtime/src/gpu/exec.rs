@@ -25518,6 +25518,8 @@ impl Exec {
         let mut failed: Vec<String> = Vec::new();
         BindClock::mark(&mut clk, 10);
         let memo_in_lock = memo_in_lock();
+        // (This stage's own: a view another stage of the command also took is noted again, a
+        // duplicate in `bound.images` and nothing else; review of 96d21e37.)
         let mut seen_in_lock = SeenViews::default();
         super::images::defer_refreshes();
         let r: Result<(), String> = super::images::with(|im| {
