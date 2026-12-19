@@ -4952,6 +4952,10 @@ fn open_length_at(addr: u64, plan: &Plan, i: usize, user: &[u32]) -> Option<(u32
 /// sources of `read_sources`, plus the words its pointer chains and descriptor words go through
 /// (a load's pointer read from memory, a count the shader computes from a table), and, as
 /// "other", the reads of the preparation none of them names (lengths, counts, image tables).
+/// The chains are followed again in memory as it is now, after the wait: a pointer the waited
+/// work rewrote leads elsewhere than the preparation went. So each named range is cut to the
+/// preparation's own reads (`Prepared::reads`), labelled "(followed again)"; what it read and no
+/// label names stays "other".
 pub fn read_origins(p: &Prepared) -> Vec<(String, u64, u64)> {
     let mut v = read_sources(p);
     let plan = &p.tr.plan;
@@ -4968,8 +4972,21 @@ pub fn read_origins(p: &Prepared) -> Vec<(String, u64, u64)> {
         }
         v.extend(rd.reads.iter().map(|&(a, n)| (format!("resource {i} {:?} words", r.kind), a, n)));
     }
-    let named: Vec<(u64, u64)> = v.iter().map(|&(_, a, n)| (a, n)).collect();
-    v.extend(uncovered(&p.reads, &named).into_iter().map(|(a, n)| ("other".to_string(), a, n)));
+    let mut out: Vec<(String, u64, u64)> = Vec::new();
+    for (what, a, n) in v {
+        out.extend(within(a, n, &p.reads).into_iter().map(|(b, m)| (format!("{what} (followed again)"), b, m)));
+    }
+    let named: Vec<(u64, u64)> = out.iter().map(|&(_, a, n)| (a, n)).collect();
+    out.extend(uncovered(&p.reads, &named).into_iter().map(|(a, n)| ("other".to_string(), a, n)));
+    out
+}
+
+/// The parts of [a, a+n) that lie within `reads`.
+fn within(a: u64, n: u64, reads: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let end = a + n;
+    let mut v: Vec<(u64, u64)> = reads.iter().filter(|&&(b, m)| b < end && a < b + m).map(|&(b, m)| (b.max(a), (b + m).min(end) - b.max(a))).collect();
+    v.sort_unstable();
+    v.dedup();
     v
 }
 
@@ -5004,7 +5021,16 @@ fn uncovered(reads: &[(u64, u64)], named: &[(u64, u64)]) -> Vec<(u64, u64)> {
 
 #[cfg(test)]
 mod origins_tests {
-    use super::uncovered;
+    use super::{uncovered, within};
+
+    #[test]
+    fn within_cuts_a_followed_range_to_what_was_read() {
+        // A pointer rewritten after the preparation: the chain followed again reaches memory the
+        // preparation never read, and is not named.
+        assert_eq!(within(0x900, 8, &[(0x100, 0x10)]), vec![]);
+        assert_eq!(within(0x104, 8, &[(0x100, 0x8)]), vec![(0x104, 4)]);
+        assert_eq!(within(0xf8, 0x20, &[(0x100, 4), (0x110, 4)]), vec![(0x100, 4), (0x110, 4)]);
+    }
 
     #[test]
     fn uncovered_leaves_what_no_range_names() {
