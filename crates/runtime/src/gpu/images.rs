@@ -2686,6 +2686,11 @@ mod meta_now_tests {
 
 #[cfg(test)]
 mod evict_age_tests {
+    #[test]
+    fn an_evicted_texture_made_again_counts_once() {
+        assert_eq!([0, 9, 10, 29, 30, 119, 120].map(super::again_class), [Some(0), Some(0), Some(1), Some(1), Some(2), Some(2), None]);
+    }
+
     /// The eviction ages follow the flip rate below 30 a second, and are the constants above it.
     #[test]
     fn evict_age_follows_a_low_rate() {
@@ -2934,6 +2939,26 @@ static IMAGE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static SUPERSEDED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// Images evicted: [count, bytes, eviction rounds].
 static EVICTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Textures `Images::evict` let go that were made again within each of `AGAIN_SECS` (counted at
+/// the first that holds): [count, bytes]. Many at once: the eviction drops what the title still
+/// uses, and the age, not the mark, is wrong (MB-28).
+static EVICTED_AGAIN: [[std::sync::atomic::AtomicU64; 2]; AGAIN_SECS.len()] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; AGAIN_SECS.len()];
+const AGAIN_SECS: [u64; 3] = [10, 30, 120];
+
+/// Which of `AGAIN_SECS` a texture made again `secs` after its eviction counts in.
+fn again_class(secs: u64) -> Option<usize> {
+    AGAIN_SECS.iter().position(|&s| secs < s)
+}
+
+/// `EVICTED_AGAIN` for the status line.
+fn evicted_again_part() -> String {
+    let v: Vec<String> = AGAIN_SECS
+        .iter()
+        .zip(&EVICTED_AGAIN)
+        .map(|(s, c)| format!("{s} s: {} ({} MiB)", c[0].load(std::sync::atomic::Ordering::Relaxed), c[1].load(std::sync::atomic::Ordering::Relaxed) >> 20))
+        .collect();
+    format!(", of them made again within {}", v.join(", "))
+}
 /// An uploaded image is evicted under pressure only when unused for this
 /// many frames. GPU-written ones, whose contents guest memory does not
 /// hold, are never evicted: evicting those unused for 600 frames (data a
@@ -4415,6 +4440,8 @@ pub struct Images {
     map: HashMap<ImageKey, Image>,
     /// Textures `drop_textures` let go, by the frame they went (`AGED`'s made again).
     aged: HashMap<ImageKey, u64>,
+    /// Textures `evict` let go in the last `AGAIN_SECS`, and when (`EVICTED_AGAIN`).
+    evicted_at: HashMap<ImageKey, std::time::Instant>,
     /// Block views (uncompressed images over a block-compressed texture's memory, a texel a block)
     /// that are views of that texture (`block_viewable`): its key and image (`place_of`).
     placed: HashMap<ImageKey, (ImageKey, hal::Image)>,
@@ -6584,7 +6611,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -6613,6 +6640,12 @@ impl Images {
         if let (Ok((_, _, bytes)), Some(_)) = (&r, self.aged.remove(&key)) {
             AGED[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             AGED[5].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let (Ok((_, _, bytes)), Some(at)) = (&r, self.evicted_at.remove(&key)) {
+            if let Some(c) = again_class(at.elapsed().as_secs()) {
+                EVICTED_AGAIN[c][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                EVICTED_AGAIN[c][1].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         r
     }
@@ -10446,6 +10479,8 @@ impl Images {
         let superseded = self.superseded(frame);
         cands.extend(superseded);
         cands.sort_unstable_by_key(|c| c.0);
+        let now = std::time::Instant::now();
+        self.evicted_at.retain(|_, at| again_class(now.duration_since(*at).as_secs()).is_some());
         let (mut out, mut freed) = (Vec::new(), 0u64);
         for (_, k) in cands {
             if freed >= want {
@@ -10459,6 +10494,8 @@ impl Images {
                 if gpu_written {
                     SUPERSEDED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     SUPERSEDED[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.evicted_at.insert(k, now);
                 }
                 out.push(e);
             }
@@ -12760,7 +12797,7 @@ impl Images {
             gpu
         };
         format!(
-            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers, {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}; {}\n",
+            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers, {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}; {}\n",
             self.map.len(),
             IMAGE_BYTES.load(Relaxed) >> 20,
             self.map.values().filter(|i| i.gpu_written).count(),
@@ -12768,6 +12805,7 @@ impl Images {
             EVICTED[0].load(Relaxed),
             EVICTED[1].load(Relaxed) >> 20,
             EVICTED[2].load(Relaxed),
+            evicted_again_part(),
             AGED.each_ref().map(|c| c.load(Relaxed)),
             self.uploads,
             self.reuploads,
