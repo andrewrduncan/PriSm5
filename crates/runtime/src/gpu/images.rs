@@ -878,7 +878,7 @@ pub fn memo_stats_line() -> String {
 
 /// The dummy views made so far, by view dimension (`Images::dummy_view`; they live as long as the
 /// image cache), for readers without the cache's lock (`dummy_hit`).
-static DUMMY_VIEWS: parking_lot::RwLock<[Option<hal::ImageView>; 5]> = parking_lot::RwLock::new([None; 5]);
+static DUMMY_VIEWS: [std::sync::OnceLock<hal::ImageView>; 5] = [const { std::sync::OnceLock::new() }; 5];
 
 /// A dummy image's view dimension, layers and whether it is 3D, for a translation's `dim`.
 fn dummy_shape(dim: rdna::translate::ImageDim) -> (hal::ViewDim, u32, bool) {
@@ -894,7 +894,7 @@ fn dummy_shape(dim: rdna::translate::ImageDim) -> (hal::ViewDim, u32, bool) {
 
 /// `Images::dummy_view` without the cache's lock: None until it was made once.
 pub fn dummy_hit(dim: rdna::translate::ImageDim) -> Option<hal::ImageView> {
-    DUMMY_VIEWS.read()[dummy_shape(dim).0 as usize]
+    DUMMY_VIEWS[dummy_shape(dim).0 as usize].get().copied()
 }
 
 /// `Images::view_as` from this thread's memo (sampled views only).
@@ -8020,7 +8020,6 @@ impl Images {
     pub fn dummy_view(&mut self, dim: rdna::translate::ImageDim) -> Result<hal::ImageView, String> {
         let (vt, layers, ty3d) = dummy_shape(dim);
         if let Some(&v) = self.dummies.get(&vt) {
-            DUMMY_VIEWS.write()[vt as usize] = Some(v);
             return Ok(v);
         }
         let key = ImageKey { base: 0, format: hal::Format::R8G8B8A8_UNORM, width: 1, height: 1, layers, levels: 1, ty3d, cube: layers == 6 };
@@ -8037,7 +8036,7 @@ impl Images {
         };
         let v = hal::B::create_view(image, &d).map_err(|e| format!("dummy view {vt:?}: {e}"))?;
         self.dummies.insert(vt, v);
-        DUMMY_VIEWS.write()[vt as usize] = Some(v);
+        let _ = DUMMY_VIEWS[vt as usize].set(v);
         Ok(v)
     }
 
