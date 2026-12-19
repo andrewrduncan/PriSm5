@@ -229,7 +229,8 @@ fn diff(i: &Instruction, before: &Cpu, want: &Cpu, got: &Cpu, wmem: &[u8], gmem:
             out += &format!("  ymm{k}: x86 {:016x}{:016x}:{:016x}{:016x}, ours {:016x}{:016x}:{:016x}{:016x}\n", want.ymm_hi[k][1], want.ymm_hi[k][0], want.xmm[k][1], want.xmm[k][0], got.ymm_hi[k][1], got.ymm_hi[k][0], got.xmm[k][1], got.xmm[k][0]);
         }
     }
-    if want.mxcsr != got.mxcsr {
+    // (MXCSR's exception flags are not kept: no title found reading them yet.)
+    if want.mxcsr & !0x3f != got.mxcsr & !0x3f {
         out += &format!("  mxcsr: x86 {:#x}, ours {:#x}\n", want.mxcsr, got.mxcsr);
     }
     if let Some(p) = (0..wmem.len()).find(|&p| wmem[p] != gmem[p]) {
@@ -243,9 +244,11 @@ fn diff(i: &Instruction, before: &Cpu, want: &Cpu, got: &Cpu, wmem: &[u8], gmem:
 ///
 /// - cmpxchg: Rosetta's flags are those of `dest - accumulator`; Intel's description, QEMU and
 ///   Bochs give `accumulator - dest` (ZF agrees either way).
+/// - ptest, vtestps, vtestpd: Intel clears AF, OF, PF and SF; Rosetta keeps them.
 fn rosetta_deviates(i: &Instruction) -> u64 {
     match i.mnemonic() {
         Mnemonic::Cmpxchg => flag::CF | flag::PF | flag::AF | flag::SF | flag::OF,
+        Mnemonic::Vptest | Mnemonic::Vtestps | Mnemonic::Vtestpd | Mnemonic::Ptest => flag::PF | flag::AF | flag::SF | flag::OF,
         _ => 0,
     }
 }

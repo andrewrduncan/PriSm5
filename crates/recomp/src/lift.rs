@@ -14,6 +14,8 @@ use crate::a64::{AtomicOp, Asm, Cond, Shift, Size, ZR};
 use crate::state::{flag, host, off};
 use iced_x86::{ConditionCode, Instruction, Mnemonic, OpKind, Register, RflagsBits};
 
+mod simd;
+
 #[derive(Debug, Clone)]
 pub struct Unsupported(pub String);
 
@@ -80,6 +82,9 @@ pub struct Lifter<'a> {
     pub a: &'a mut Asm,
     /// Flags (RFLAGS bits) live after the instruction.
     live: u64,
+    /// Whether VEX.128 writes clear the upper halves of ymm registers (always, for tests;
+    /// translations of functions that never read an upper half leave them).
+    pub track_upper: bool,
 }
 
 fn cond_of(cc: ConditionCode) -> Option<Cond> {
@@ -126,7 +131,7 @@ impl Alu {
 
 impl<'a> Lifter<'a> {
     pub fn new(a: &'a mut Asm, live: u64) -> Lifter<'a> {
-        Lifter { a, live }
+        Lifter { a, live, track_upper: true }
     }
 
     fn live(&self, f: u64) -> bool {
@@ -413,6 +418,9 @@ impl<'a> Lifter<'a> {
             }
         if i.has_lock_prefix() || (i.mnemonic() == M::Xchg && i.op_kind(0) == OpKind::Memory) || (i.mnemonic() == M::Xchg && i.op_kind(1) == OpKind::Memory) {
             return self.atomic(i);
+        }
+        if let Some(r) = self.lift_vector(i) {
+            return r;
         }
         match i.mnemonic() {
             M::Nop => Ok(()),

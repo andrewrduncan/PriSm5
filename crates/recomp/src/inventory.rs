@@ -221,7 +221,8 @@ impl Inventory {
         let _ = writeln!(s, "instruction sets  {}", f.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "));
         let mut m: Vec<_> = self.mnemonics.iter().collect();
         m.sort_by(|a, b| b.1.cmp(a.1));
-        let _ = writeln!(s, "top mnemonics     {}", m.iter().take(40).map(|(k, v)| format!("{k:?} {v}")).collect::<Vec<_>>().join(", "));
+        let top = if std::env::var_os("RECOMP_ALL_MNEMONICS").is_some() { usize::MAX } else { 40 };
+        let _ = writeln!(s, "top mnemonics     {}", m.iter().take(top).map(|(k, v)| format!("{k:?} {v}")).collect::<Vec<_>>().join(", "));
         s
     }
 }
