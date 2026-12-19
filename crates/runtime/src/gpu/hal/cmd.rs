@@ -522,6 +522,9 @@ pub fn host_budget() -> Option<(u64, u64)> {
 pub fn shared_memory(mem: Memory) -> Option<(u64, u64)> {
     G::shared_memory(mem)
 }
+pub fn shared_extra(buffer: Buffer) -> Vec<Memory> {
+    G::shared_extra(buffer)
+}
 pub fn calibrate() -> Option<(u64, i64)> {
     G::calibrate()
 }

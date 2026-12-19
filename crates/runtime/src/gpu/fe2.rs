@@ -140,6 +140,29 @@ mod check_ahead_tests {
 // The host's armed-page words cover the same 64 pages as ours.
 const _: () = assert!((MIRROR_BASE - crate::mem::GUEST_BASE) % (64 * PAGE) == 0);
 
+/// `Chunk::vgen`'s changes over all chunks, each counted after the chunk's own (`mirror_stamp`).
+static ANY_CHANGED: Line<AtomicU64> = Line(AtomicU64::new(1));
+
+/// What `mirror_pages` looks at changed somewhere.
+pub fn any_changed() {
+    ANY_CHANGED.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The changes so far of everything `mirror_pages` looks at: the chunks' and the host's. Equal to
+/// a stamp taken before an earlier call, that call's answers hold, for the views it covered.
+/// (Both only grow, so their sum is the same only when both are.)
+pub fn mirror_stamp() -> u64 {
+    ANY_CHANGED.load(Ordering::Acquire).wrapping_add(crate::hosted::all_leaf_events())
+}
+
+impl Chunk {
+    /// Its pages' validity, arming or placement for GPU writes changed.
+    fn changed(&self) {
+        self.vgen.fetch_add(1, Ordering::AcqRel);
+        any_changed();
+    }
+}
+
 struct Chunk {
     /// M holds the page's current contents.
     valid: [AtomicU64; WORDS],
@@ -1567,7 +1590,7 @@ pub fn adopt_armed(page: u64) {
     // (Taken as it was armed: trusted at once, `guarded`.)
     c.varmed[i / 64].fetch_or(1u64 << (i % 64), Ordering::AcqRel);
     c.armed[i / 64].fetch_or(1u64 << (i % 64), Ordering::AcqRel);
-    c.vgen.fetch_add(1, Ordering::AcqRel);
+    c.changed();
     STATS[S_ADOPTED].fetch_add(1, Ordering::Relaxed);
     if traced(page, page + PAGE).is_some() {
         trace_event(page, "armed (adopted from the host)");
@@ -2721,7 +2744,7 @@ fn hole_check(written: &[u64]) {
             if live != 0 {
                 if c.varmed[w].fetch_or(live, Ordering::AcqRel) & live != live {
                     // (Trusted from now on: `guarded`.)
-                    c.vgen.fetch_add(1, Ordering::AcqRel);
+                    c.changed();
                 }
             }
         }
@@ -3074,7 +3097,7 @@ pub fn gpu_wrote(lo: u64, hi: u64) {
             // (Read first: the same pools are placed over and over, by many threads.)
             if c.ours[w].load(Ordering::Acquire) & m != m {
                 c.ours[w].fetch_or(m, Ordering::AcqRel);
-                c.vgen.fetch_add(1, Ordering::AcqRel);
+                c.changed();
             }
         }
         a = e;
@@ -3097,7 +3120,41 @@ pub struct MirrorSeen {
     loose: Option<u32>,
 }
 
+/// The chunks of the mirror, and the one holding `a`.
+pub const MIRROR_CHUNKS: usize = CHUNKS;
+pub fn chunk_no(a: u64) -> usize {
+    ((a - MIRROR_BASE) >> CHUNK_SHIFT) as usize
+}
+
+/// A chunk's changes and the host's as one word's upper half (both only grow: the same sum, the
+/// same two), the newest view below.
+fn seen_word(changes: u32, host: u64, view: u32) -> u64 {
+    (changes.wrapping_add(host as u32) as u64) << 32 | view as u64
+}
+
+/// The view of `word` (`MirrorSeen::word`; 0: nothing seen) when the counts are still those.
+pub fn seen_view(word: u64, changes: u32, host: u64) -> Option<u32> {
+    (word != 0 && word >> 32 == seen_word(changes, host, 0) >> 32).then_some(word as u32)
+}
+
+#[cfg(test)]
+#[test]
+fn a_seen_word_holds_until_its_chunk_changes() {
+    let s = MirrorSeen { changes: 7, host: 3, loose: Some(20) };
+    assert_eq!(seen_view(s.word(), 7, 3), Some(20));
+    assert_eq!(seen_view(s.word(), 8, 3), None);
+    assert_eq!(seen_view(s.word(), 7, 4), None);
+    assert_eq!(seen_view(0, 0, 0), None);
+    // No page depends on the view: good for every one.
+    assert_eq!(seen_view(MirrorSeen { loose: None, ..s }.word(), 7, 3), Some(u32::MAX));
+}
+
 impl MirrorSeen {
+    /// As one word, for `seen_view`.
+    pub fn word(&self) -> u64 {
+        seen_word(self.changes, self.host, self.loose.unwrap_or(u32::MAX))
+    }
+
     /// Whether this was read after `other`, of the same chunk (both counts only grow, and wrap).
     pub fn newer_than(&self, other: &MirrorSeen) -> bool {
         match self.changes.wrapping_sub(other.changes) as i32 {
@@ -3114,10 +3171,11 @@ impl MirrorSeen {
 /// elsewhere those GPU work wrote, whose newest contents may be in the mirror alone. The rest is
 /// left to guest memory: checking every page valid took a third of a recording thread's time.
 ///
-/// `seen(chunk address)`: what the caller has of the chunk; `f(chunk address, what it has now, the
+/// `seen(chunk address, its changes, the host's)`: the newest view for which what the caller has of
+/// the chunk is current at those counts, None when it is not; `f(chunk address, what it has now, the
 /// bits, 64 pages a word)` for those that may have changed. `ep`: the epoch now, read before the
-/// call. (Takes, pages taken.)
-pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl Fn(u64) -> Option<MirrorSeen>, mut f: impl FnMut(u64, MirrorSeen, &[u64; WORDS])) -> (u64, u64) {
+/// call. (Takes, pages taken, the newest view all of this holds for.)
+pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl Fn(u64, u32, u64) -> Option<u32>, mut f: impl FnMut(u64, MirrorSeen, &[u64; WORDS])) -> (u64, u64, u32) {
     // (The pages of word `w` to read in the mirror, and those of them to check.)
     let word = |c: &Chunk, base: u64, w: usize| -> (u64, u64) {
         // (What GPU work writes counts before the page is valid: it is that only once the batch
@@ -3160,11 +3218,13 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
         runs
     };
     let mut changed: Vec<u64> = Vec::new();
+    let mut holds = u32::MAX;
     for k in 0..CHUNKS as u64 {
         let base = MIRROR_BASE + (k << CHUNK_SHIFT);
         let Some(c) = chunk(base, false) else { continue };
         let (changes, host) = (c.vgen.load(Ordering::Acquire), crate::hosted::leaf_events(base));
-        if seen(base).is_some_and(|s| s.changes == changes && s.host == host && s.loose.is_none_or(|e| e >= want)) {
+        if let Some(e) = seen(base, changes, host).filter(|&e| e >= want) {
+            holds = holds.min(e);
             continue;
         }
         changed.push(base);
@@ -3248,9 +3308,12 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
             any |= loose != 0;
             all
         });
+        if any {
+            holds = holds.min(upto);
+        }
         f(base, MirrorSeen { changes, host, loose: any.then_some(upto) }, &bits);
     }
-    (runs.len() as u64, runs.iter().map(|r| (r.1 - r.0) / PAGE).sum())
+    (runs.len() as u64, runs.iter().map(|r| (r.1 - r.0) / PAGE).sum(), holds)
 }
 
 /// Whether every page of [a, a+n) is armed now (front end 2's bit and the
@@ -3543,7 +3606,7 @@ fn set_clean(a: u64, b: u64, ep: u32, validate: bool) {
         }
         if validate {
             if c.valid[w].fetch_or(mask, Ordering::AcqRel) & mask != mask {
-                c.vgen.fetch_add(1, Ordering::AcqRel);
+                c.changed();
             }
         }
         stamp(x, e, if validate { STAMP_VALID } else { STAMP_CLEAN });
@@ -4529,7 +4592,7 @@ fn arm_part(x: u64, y: u64, frame: u64) {
             // (Not taken since this arming yet: `take_run`.)
             c.varmed[idx(p) / 64].fetch_and(!m, Ordering::AcqRel);
             c.armed[idx(p) / 64].fetch_or(m, Ordering::AcqRel);
-            c.vgen.fetch_add(1, Ordering::AcqRel);
+            c.changed();
             if let Some(t) = traced(p, e) {
                 if m >> (idx(t) % 64) & 1 != 0 {
                     trace_event(t, "armed (arm_part)");
@@ -4605,7 +4668,7 @@ fn hold_part(x: u64, y: u64) {
             if let Some(c) = chunk(a, false) {
                 c.varmed[idx(a) / 64].fetch_and(!word_mask(a, e), Ordering::AcqRel);
                 c.armed[idx(a) / 64].fetch_or(word_mask(a, e), Ordering::AcqRel);
-                c.vgen.fetch_add(1, Ordering::AcqRel);
+                c.changed();
                 stamp(a, e, STAMP_ARM);
                 if let Some(t) = traced(a, e) {
                     trace_event(t, "armed (a run)");
@@ -4765,7 +4828,7 @@ pub fn cpu_written(pages: &[u64]) {
         return;
     }
     let f = super::FRAMES.load(Ordering::Relaxed) as u32 + 1;
-    let mut n = 0;
+    let (mut n, mut moved) = (0, false);
     for &p in pages {
         let Some(c) = chunk(p, false) else { continue };
         let (i, w) = (idx(p), idx(p) / 64);
@@ -4775,10 +4838,12 @@ pub fn cpu_written(pages: &[u64]) {
         // reads it; an upload in flight still sees the word's generation.)
         if c.valid[w].fetch_and(!bit, Ordering::AcqRel) & bit != 0 {
             c.vgen.fetch_add(1, Ordering::AcqRel);
+            moved = true;
             c.cgen.fetch_add(1, Ordering::AcqRel);
         }
         if c.ours[w].load(Ordering::Acquire) & bit != 0 && c.ours[w].fetch_and(!bit, Ordering::AcqRel) & bit != 0 {
             c.vgen.fetch_add(1, Ordering::AcqRel);
+            moved = true;
         }
         c.wgen[w].fetch_add(1, Ordering::AcqRel);
         c.wrote[i].store(f, Ordering::Release);
@@ -4788,6 +4853,9 @@ pub fn cpu_written(pages: &[u64]) {
         if traced(p, p + PAGE).is_some() {
             trace_event(p, "a take found it written (cpu_written)");
         }
+    }
+    if moved {
+        any_changed();
     }
     STATS[S_INVAL_TAKEN].fetch_add(n, Ordering::Relaxed);
 }
@@ -4815,11 +4883,11 @@ pub fn invalidate(base: u64, len: u64) {
             // (The chunk's generation only where a page was valid, as
             // `cpu_written`.)
             if c.valid[w].fetch_and(!mask, Ordering::AcqRel) & mask != 0 {
-                c.vgen.fetch_add(1, Ordering::AcqRel);
+                c.changed();
                 c.cgen.fetch_add(1, Ordering::AcqRel);
             }
             if c.ours[w].load(Ordering::Acquire) & mask != 0 && c.ours[w].fetch_and(!mask, Ordering::AcqRel) & mask != 0 {
-                c.vgen.fetch_add(1, Ordering::AcqRel);
+                c.changed();
             }
             c.wgen[w].fetch_add(1, Ordering::AcqRel);
             for k in idx(x)..idx(x) + ((e - x) / PAGE) as usize {

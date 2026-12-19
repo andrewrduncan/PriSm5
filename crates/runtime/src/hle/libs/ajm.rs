@@ -795,9 +795,9 @@ pub fn status() -> String {
 
 /// Logs the first MP3 and Opus run jobs (how the title builds them, what came out).
 #[allow(clippy::too_many_arguments)]
-fn note_job(instance: u32, flags: u64, input: &[u8], nin: u64, out_cap: usize, nout: u64, sbsize: u64, o: &Outcome, format: (u32, u32)) {
+fn note_job(codec: u32, instance: u32, flags: u64, input: &[u8], nin: u64, out_cap: usize, nout: u64, sbsize: u64, o: &Outcome, format: (u32, u32)) {
     static LOGGED: AtomicU32 = AtomicU32::new(0);
-    if LOGGED.load(Ordering::Relaxed) >= 40 || !matches!(with_instances(|m| m.get(&instance).map(|i| i.codec)), Some(CODEC_MP3 | CODEC_OPUS)) {
+    if !matches!(codec, CODEC_MP3 | CODEC_OPUS) || LOGGED.load(Ordering::Relaxed) >= 40 {
         return;
     }
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
@@ -845,7 +845,7 @@ unsafe fn run_job(p: u64) -> i32 {
         input.truncate(len);
         let out_cap: usize = (0..nout).map(|i| *((outs + 16 * i + 8) as *const u64) as usize).sum();
         let mut pcm = Vec::with_capacity(out_cap);
-        let (outcome, fmt) = {
+        let (outcome, codec, fmt) = {
             let mut g = crate::platform::loader_hooks::ajm_lock(&INSTANCES);
             let m = g.get_or_insert_with(HashMap::new);
             let Some(inst) = m.get_mut(&instance) else {
@@ -859,7 +859,7 @@ unsafe fn run_job(p: u64) -> i32 {
                 Decoder::At9 { info, .. } | Decoder::At9Multi { info, .. } => (info.channels as u32, info.sampling_rate as u32),
                 _ => inst.format,
             };
-            (o, (fmt, inst.encoding, inst.total_decoded, inst.gapless_total, inst.gapless_skip, inst.skipped))
+            (o, inst.codec, (fmt, inst.encoding, inst.total_decoded, inst.gapless_total, inst.gapless_skip, inst.skipped))
         };
         // Scatter PCM into the output buffers.
         let mut off = 0usize;
@@ -881,7 +881,7 @@ unsafe fn run_job(p: u64) -> i32 {
             STATS.last_error.store(outcome.result as u32 as u64, Ordering::Relaxed);
         }
         write_result(sb, sbsize, outcome.result);
-        note_job(instance, flags, &input, nin, out_cap, nout, sbsize, &outcome, fmt.0);
+        note_job(codec, instance, flags, &input, nin, out_cap, nout, sbsize, &outcome, fmt.0);
         let mut at = 8u64;
         let room = |at: u64, n: u64| sb != 0 && at + n <= sbsize;
         if flags & FLAG_SIDEBAND_RESAMPLE_INFO != 0 && room(at, 40) {

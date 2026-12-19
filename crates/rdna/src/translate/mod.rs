@@ -284,7 +284,7 @@ impl DepthSide {
 }
 
 /// Which image tables bind the entries their program was seen to use (`Spec::learn`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Learn {
     No,
     /// Those read at offsets nothing lists.
@@ -459,6 +459,10 @@ pub struct Spec {
     /// (the runtime's `DS_BVH_MISS`, a trick that switches ray tracing off: the program's walk
     /// ends at its first node, and what it writes is its no-hit result).
     pub bvh_miss: bool,
+    /// Every `image_bvh*_intersect_ray` runs as the device's own instruction ([`BVH_SET`]) instead
+    /// of the test in arithmetic: the device offers it and reads nodes in the console's format.
+    /// Set only for programs that test rays, so every other translation keeps its key.
+    pub bvh_hw: bool,
     /// Vertex stage of a draw whose arguments the GPU reads (indexed
     /// indirect draws, see the runtime's `DrawArgs::gpu_args`): this SGPR
     /// receives the start instance (`gl_BaseInstance`), as the command
@@ -661,6 +665,14 @@ fn clip_export(x: u32, n: u32) -> Option<u32> {
 /// The host viewport's side for [`POS_SCREEN`] (a power of two: the scaling is exact; at least
 /// any target's size, so the host's viewport clipping cuts nothing a target holds).
 pub const SCREEN_EXTENT: f32 = 16384.0;
+
+/// The extended instruction set of RADV's experimental VK_MESAX_shader_bvh_intersect_ray
+/// (`drivers/radv-bvh`), whose one instruction, [`BVH_INTERSECT_RAY`], is the hardware's
+/// `image_bvh64_intersect_ray` (`Spec::bvh_hw`).
+pub const BVH_SET: &str = "SPV_MESAX_shader_bvh_intersect_ray";
+/// `BvhIntersectRayMESAX`: descriptor (uvec4, one for the subgroup), node pointer (uvec2), extent,
+/// origin, direction, inverse direction; the four result dwords (uvec4).
+pub const BVH_INTERSECT_RAY: u32 = 1;
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
 /// `gpu_res`): per 4 KiB page of [PT_BASE, PT_END) a u64, the device address
@@ -953,6 +965,9 @@ impl std::hash::Hash for Spec {
         if self.bvh_miss {
             0x4256_484Du32.hash(state);
         }
+        if self.bvh_hw {
+            0x4256_4857u32.hash(state);
+        }
         if self.dom_nest {
             0x444F_4D4Eu32.hash(state);
         }
@@ -1057,6 +1072,8 @@ pub const PRIVATE_BASE: u32 = 0x7000_0000;
 
 /// Entries of an image table bound as one array of sampled images
 /// (`ResKind::ImageTable`); later entries are not reachable.
+/// Of a table with more, the last bound one is left empty for all past it (63 textures): an entry
+/// more for that would change every translation.
 pub const IMAGE_TABLE_LEN: u32 = 64;
 
 /// Views bound for a storage image whose program selects mip levels
@@ -1898,6 +1915,8 @@ pub(crate) struct T<'a> {
     pub zero_addr: Option<Word>,
     /// The ray intersection function, once an instruction calls it (`bvh`).
     pub bvh_fn: Option<bvh::BvhFn>,
+    /// [`BVH_SET`]'s import, once an instruction uses it.
+    pub bvh_set: Option<Word>,
     /// `Spec::batched`: this workgroup's x within its command, and its
     /// WorkgroupId as loaded (loaded once in the entry block).
     pub batch_wg: Option<(Word, Word)>,
@@ -3858,6 +3877,14 @@ fn linear_interps(code: &[Inst], spec: &Spec) -> (BTreeSet<u32>, BTreeSet<u32>, 
                 }
                 kill(&mut origin, ins.vdst(), 1);
             }
+            Enc::Vop3 if ins.interp16().is_some() => {
+                // (Its i or j is SRC1. The location is read per vertex whatever the pair.)
+                let o = ins.src(1).checked_sub(256).and_then(|v| origin[v as usize & 255]);
+                if o.is_some_and(|o| (4..=6).contains(&bit_of[o as usize])) {
+                    pcs.insert(ins.pc);
+                }
+                kill(&mut origin, ins.vdst(), 1);
+            }
             Enc::Vop1 if name == "v_mov_b32" && ins.src(0) >= 256 => {
                 origin[ins.vdst() as usize] = origin[(ins.src(0) - 256) as usize];
             }
@@ -3936,6 +3963,11 @@ fn bary_gs_io(code: &[Inst], spec: &Spec, pv: &BTreeSet<u32>) -> Option<gs::Bary
     let mut used: u32 = if spec.batched { 1 << BATCH_VARYING } else { 0 };
     for i in code.iter().filter(|i| i.enc == Enc::Vintrp) {
         if let Some((loc, _)) = attr_location(spec, i.intrp_attr()) {
+            used |= 1u32.checked_shl(loc).unwrap_or(0);
+        }
+    }
+    for (a, _, _) in code.iter().filter_map(|i| i.interp16()) {
+        if let Some((loc, _)) = attr_location(spec, a) {
             used |= 1u32.checked_shl(loc).unwrap_or(0);
         }
     }
@@ -4068,6 +4100,7 @@ impl Spec {
             known_active: false,
             hw_bounds: false,
             bvh_miss: false,
+            bvh_hw: false,
             base_instance_sgpr: None,
             sgpr_pc: None,
             addresses: false,
@@ -4531,6 +4564,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         volatile_data: false,
         zero_addr: None,
         bvh_fn: None,
+        bvh_set: None,
         batch_wg: None,
         pt_addr: None,
         mirror_addr: None,
@@ -4772,6 +4806,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                 let storage = r.written;
                 if storage && (pick_info_offset(&tr.plan, i).is_none() || atomic_res.contains(&i)) {
                     return Err(format!("image table {i} is written (storage tables without a list of entries, or with atomics, unsupported)"));
+                }
+                // (Its entries are storage images of one level each.)
+                let other = |x: &&Inst| x.enc == Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|u| u.0 == i) && !matches!(x.base_name(), Some("image_store" | "image_load" | "image_get_resinfo"));
+                if let Some(x) = code.iter().find(other).filter(|_| storage) {
+                    return Err(format!("image table {i} is written, and {:#x}: {} cannot use a storage table", x.pc, x.name().unwrap_or("?")));
                 }
                 let (dim, class) = (*dim, *class);
                 let sampled_ty = match class {
@@ -7443,6 +7482,7 @@ impl Spec {
             known_active,
             hw_bounds,
             bvh_miss,
+            bvh_hw,
             base_instance_sgpr,
             sgpr_pc,
             addresses,
@@ -7512,6 +7552,7 @@ impl Spec {
             // Bit 40: `bvh_hw` on the gta-rt branch, whose spec files are in use.
             false,
             *learn == Learn::Pools,
+            *bvh_hw,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -7778,6 +7819,7 @@ impl Spec {
             known_active: f(18),
             hw_bounds: f(19),
             bvh_miss: f(38),
+            bvh_hw: f(42),
             base_instance_sgpr,
             sgpr_pc,
             addresses: f(20),
@@ -7860,6 +7902,7 @@ pub(crate) mod tests {
         s.known_active = b();
         s.hw_bounds = b();
         s.bvh_miss = b();
+        s.bvh_hw = true;
         s.base_instance_sgpr = Some(6);
         s.sgpr_pc = Some(0x140);
         s.addresses = b();
@@ -7891,6 +7934,9 @@ pub(crate) mod tests {
         assert_eq!(Spec::from_words(&d.to_words()).as_ref(), Some(&d));
         for learn in [Learn::No, Learn::Tables, Learn::Pools] {
             let one = Spec { learn, ..cs_spec([64, 1, 1]) };
+            assert_eq!(Spec::from_words(&one.to_words()).as_ref(), Some(&one));
+        }
+        for one in [Spec { bvh_hw: true, ..cs_spec([64, 1, 1]) }, Spec { bvh_miss: true, ..cs_spec([64, 1, 1]) }] {
             assert_eq!(Spec::from_words(&one.to_words()).as_ref(), Some(&one));
         }
         assert!(Spec::from_words("s1 c 2").is_none());
@@ -9315,6 +9361,21 @@ pub(crate) mod tests {
         let module = loader.module();
         assert_eq!(module.functions.len(), 2);
         assert_eq!(module.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::FunctionCall).count(), 4);
+
+        // With the device's own instruction (`Spec::bvh_hw`) each is that one; the function stays
+        // for nodes that lie across two pages. (The set is unknown to spirv-val.)
+        let out = translate(&code, &plan, &Spec { bvh_hw: true, ..cs_spec([64, 1, 1]) }).unwrap();
+        assert!(out.guest_reads && out.warnings.is_empty(), "{:?}", out.warnings);
+        gaps_dump("ray_intersection_hw.spv", &out);
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+        let module = loader.module();
+        let sets: Vec<_> = module.ext_inst_imports.iter().filter(|i| i.operands[0] == rspirv::dr::Operand::LiteralString(BVH_SET.into())).collect();
+        assert_eq!(sets.len(), 1);
+        let set = rspirv::dr::Operand::IdRef(sets[0].result_id.unwrap());
+        let tests = module.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ExtInst && i.operands[0] == set);
+        assert_eq!(tests.map(|i| i.operands.len()).collect::<Vec<_>>(), [2 + 6; 4]);
+        assert_eq!(module.functions.len(), 2);
     }
 
     /// A look for a hook at a fixed address, as the title's libraries make it, is told from
@@ -9940,6 +10001,40 @@ pub(crate) mod tests {
         let (_, only2, mixed2) = linear_interps(&code2, &spec);
         assert!(only2.is_empty());
         assert_eq!(mixed2.into_iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+
+    /// The 16-bit interpolations: with LINEAR_CENTER (i, j) they are weighted in screen space, a
+    /// CLAMP holds, and a flat attribute is an ordinary flat input.
+    #[test]
+    fn packed_interpolation_knows_linear_clamp_and_flat() {
+        // v_interp_p1ll_f16 vD, attrA.x, vI; v_interp_p2_f16 vD, attrA.x, vJ, vD (clamp)
+        let pair = |d: u32, a: u32, i: u32, clamp: u32| [0xd742_0000 | d, a | (256 + i) << 9, 0xd75a_0000 | clamp << 15 | d, a | (256 + i + 1) << 9 | (256 + d) << 18];
+        // attr0 with v2-v3 (linear), clamped; attr1 with v0-v1; exp mrt0 v4, v5, v4, v5 done vm; s_endpgm
+        let words = [&pair(4, 0, 2, 1)[..], &pair(5, 1, 0, 0), &[0xf800_180f, 0x0504_0504, 0xbf81_0000]].concat();
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code.iter().filter_map(|i| i.interp16()).collect::<Vec<_>>(), [(0, 0, false), (0, 0, false), (1, 0, false), (1, 0, false)]);
+        let mut spec = ps_spec(&[(0, false), (1, false)]);
+        spec.ps_input_addr = 0x22;
+        assert_eq!(linear_interps(&code, &spec).0.into_iter().collect::<Vec<_>>(), [0, 8]);
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(input_locations(&out.spirv), vec![(0, true, false), (1, true, false)]);
+        let clamps = |s: &[u32]| {
+            let (mut i, mut n) = (5, 0);
+            while i < s.len() {
+                // (OpExtInst NClamp.)
+                n += (s[i] & 0xFFFF == 12 && s[i + 4] == 81) as u32;
+                i += (s[i] >> 16) as usize;
+            }
+            n
+        };
+        let plain = [&pair(4, 0, 2, 0)[..], &words[4..]].concat();
+        let plain = translate(&crate::decode_program(&plain).unwrap(), &plan, &spec).unwrap();
+        assert_eq!(clamps(&out.spirv), clamps(&plain.spirv) + 1);
+        let mut spec = ps_spec(&[(0, true), (1, false)]);
+        spec.ps_input_addr = 0x22;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(input_locations(&out.spirv), vec![(0, false, true), (1, true, false)]);
     }
 
     /// The same program without fragment barycentrics (`Spec::bary_gs`): each

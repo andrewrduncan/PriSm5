@@ -88,8 +88,8 @@ pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "uinodes", "uistack",
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
-    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
-    "stacks", "status", "waits", "iostat", "wbs", "ptaudit", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
+    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
+    "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
     "vmas", "memscan", "panel", "fds", "quit",
@@ -612,6 +612,17 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     Ok(())
                 }
             }
+            "psdump" => {
+                // Diagnosis: `psdump <hex ps> [n]`: the next n (default 1) draws of that pixel
+                // program write their buffers, as the CPU holds them, to the run directory.
+                match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
+                    Some(a) => {
+                        gpu::exec::request_ps_dump(a, parts.next().and_then(|v| v.parse().ok()).unwrap_or(1u32).clamp(1, 256));
+                        Ok(())
+                    }
+                    None => Err("usage: psdump <hex ps> [n]".into()),
+                }
+            }
             "skipvs" => {
                 // Diagnosis: `skipvs <hex vertex shader address>` toggles
                 // skipping the draws that use it.
@@ -698,6 +709,19 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 match (parts.next().and_then(|n| n.parse::<usize>().ok()), crate::run_dir()) {
                     (Some(n), Some(dir)) if n > 0 => std::fs::write(dir.join(format!("labels-{flip}.txt")), gpu::cp::label_dump(n)).map_err(|e| e.to_string()),
                     _ => Err("usage: labels <events>".into()),
+                }
+            }
+            "cpusample" => {
+                // `cpusample <thread name prefix> [seconds] [cycles|misses|clock]`: the
+                // instructions our own threads are at, to cpusample-<flip>.txt in the run
+                // directory (`platform::cpusample`).
+                let prefix = parts.next().unwrap_or("gpu-gfx").to_string();
+                let seconds = parts.next().map_or(Ok(10), |n| n.parse::<u64>()).ok().filter(|n| (1..=120).contains(n));
+                let event = parts.next().unwrap_or("cycles").to_string();
+                match (seconds, crate::run_dir()) {
+                    #[cfg(target_os = "linux")]
+                    (Some(n), Some(dir)) => crate::platform::cpusample::start(&prefix, n, &event, dir.to_path_buf(), flip as u64).map(|k| info!("control: cpusample: {k} threads named {prefix}* for {n} s at flip {flip}")),
+                    _ => Err(format!("usage: cpusample <thread name prefix> [seconds 1-120] [cycles|misses|clock] (Linux; {prefix} {event})")),
                 }
             }
             "stacks" => {

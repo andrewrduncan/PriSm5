@@ -724,12 +724,8 @@ pub fn big_permit(words: usize) -> CompilePermit<'static> {
         let limit = std::env::var("DS_BIG_COMPILES").ok().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(2).min(16);
         CompileGate { active: Mutex::new(0), wake: Condvar::new(), limit }
     });
-    BIG_WAITS.fetch_add(1, Ordering::Relaxed);
     gate.enter()
 }
-
-/// Driver compiles that went through [`big_permit`]'s gate.
-pub static BIG_WAITS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
 mod compile_limit_tests {

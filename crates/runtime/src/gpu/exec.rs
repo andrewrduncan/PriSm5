@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod draw;
 pub(crate) mod fastpipe;
-pub(crate) use draw::{color_surface, depth_surface, pass_key, request_vs_dump, set_equal_bias, start_vs_list, toggle_skip_vs};
+pub(crate) use draw::{color_surface, depth_surface, pass_key, request_ps_dump, request_vs_dump, set_equal_bias, start_vs_list, toggle_skip_vs};
 
 /// Dispatches of compute shaders on this list are skipped (`skipcs` control
 /// command; diagnosis).
@@ -84,7 +84,6 @@ pub fn toggle_skip_cs(addr: u64) -> bool {
     listed
 }
 
-/// Whether `cp`'s compute shader is on the skip list.
 /// Logs the first skipped dispatch of each program (`DS_SKIP_CS`, `skipcs`).
 fn note_skip(a: u64) {
     static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
@@ -92,6 +91,8 @@ fn note_skip(a: u64) {
         crate::info!("gpu: dispatches of {a:#x} skipped (DS_SKIP_CS / skipcs)");
     }
 }
+
+/// Whether `cp`'s compute shader is on the skip list.
 fn skip_cs(cp: &Cp) -> bool {
     // (`DS_SKIP_CS` too: indirect dispatches with GPU-read arguments come here, not through
     // `Exec::dispatch`.)
@@ -1373,6 +1374,24 @@ fn stored_range(plan: &rdna::analysis::Plan, i: usize, res: &Resolved, base: u64
     }
 }
 
+/// Whether a program that writes `stored` of a buffer bound as `whole` (`stored_range`) also reads
+/// it past that: what it reads there then counts as read too, for the barriers (`dispatch_hazard`,
+/// `cpw_hazard`). One that fills in the count of a record whose sizes an earlier one wrote had no
+/// barrier after it.
+fn read_beside(read: bool, whole: (u64, u64), stored: (u64, u64)) -> bool {
+    read && stored != whole
+}
+
+#[cfg(test)]
+#[test]
+fn what_a_program_reads_beside_its_stores_counts() {
+    let record = (0x1000, 256);
+    assert!(read_beside(true, record, (0x10a0, 12)));
+    // Only written, or written whole: its writes say all.
+    assert!(!read_beside(false, record, (0x10a0, 12)));
+    assert!(!read_beside(true, record, record));
+}
+
 /// Where the mapped run at `base` ends when it ends before `end`, so that no import can cover
 /// [base, end) (Some(None): nothing is mapped at `base`); None: it is mapped whole. A title binds
 /// the 4 GiB around its heap at hundreds of commands a frame, which was asked and refused anew at
@@ -2216,7 +2235,12 @@ pub(super) fn window_of(a: u64) -> Option<(u64, u64, u64)> {
 /// Names each program that reads guest memory through the page table once, with why.
 fn note_table_reader(addr: u64, tr: &super::shaders::Translated) {
     static SEEN: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
-    if SEEN.lock().insert(addr) {
+    // (Every stage that reads so comes here, on nine threads: the lock only for a program this
+    // thread has not met.)
+    thread_local! {
+        static MET: std::cell::RefCell<HashSet<u64>> = std::cell::RefCell::new(HashSet::new());
+    }
+    if MET.with(|m| m.borrow_mut().insert(addr)) && SEEN.lock().insert(addr) {
         crate::info!("gpu: program {addr:#x} reads guest memory through the page table (addresses it computes: {}, scalar loads {:#x}, resources {:#x})", tr.out.guest_reads, tr.spec.gpu_loads, tr.spec.gpu_res);
     }
 }
@@ -3616,13 +3640,17 @@ fn evict_cold_imports() {
         for &f in &steps {
             groups.clear();
             for (i, s) in g.iter().enumerate() {
-                let (key, bytes) = hal::shared_memory(s.mem).unwrap_or((u64::MAX - i as u64, s.end - s.start));
-                let e = groups.entry(key).or_insert((bytes, u32::MAX, Vec::new(), true));
-                if droppable(s, f) {
-                    e.1 = e.1.min(window_idle(s.start, s.end));
-                    e.2.push(i);
-                } else {
-                    e.3 = false;
+                let drop = droppable(s, f);
+                let own = hal::shared_memory(s.mem).unwrap_or((u64::MAX - i as u64, s.end - s.start));
+                // (A sparse window holds several chunks: it keeps each, or goes with each.)
+                for (key, bytes) in std::iter::once(own).chain(hal::shared_extra(s.buffer).into_iter().filter_map(hal::shared_memory)) {
+                    let e = groups.entry(key).or_insert((bytes, u32::MAX, Vec::new(), true));
+                    if drop {
+                        e.1 = e.1.min(window_idle(s.start, s.end));
+                        e.2.push(i);
+                    } else {
+                        e.3 = false;
+                    }
                 }
             }
             let free: u64 = groups.values().filter(|e| e.3 && !e.2.is_empty()).map(|e| e.0).sum();
@@ -3652,6 +3680,8 @@ fn evict_cold_imports() {
         }
     }
     chosen.sort_unstable_by(|a, b| b.cmp(a));
+    // (A sparse window is in the group of each of its chunks.)
+    chosen.dedup();
     let dead: Vec<Span> = chosen.into_iter().map(|i| g.swap_remove(i)).collect();
     if dead.is_empty() {
         return;
@@ -4737,7 +4767,7 @@ pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) ->
             })*
         };
     }
-    fields!(stage, user_sgprs, user_base, wave64, wave_sg64, partial, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, reg_vars, lane_guards, mip_views, lod_stats, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, sg_waves, sg_appends, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, sgpr_ubo);
+    fields!(stage, user_sgprs, user_base, wave64, wave_sg64, partial, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, reg_vars, lane_guards, mip_views, lod_stats, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, sg_waves, sg_appends, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, sgpr_ubo, bvh_hw);
     if a.resources.len() != b.resources.len() {
         d.push(format!("resources {:?} -> {:?}", a.resources, b.resources));
     } else {
@@ -5852,26 +5882,17 @@ fn dispatch_barrier_diag() -> u64 {
     *M.get_or_init(|| std::env::var("DS_DISPATCH_BARRIER").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// `DS_WAIT_LAZY=1`: a wait on a label this batch writes asks for the barrier ([`lazy_barriers`])
-/// instead of recording it at once.
+/// `DS_WAIT_LAZY=1` (or `tune skip_free` 1, or 2 on the graphics queue): a wait on a label this batch writes asks for the
+/// barrier ([`lazy_barriers`]) instead of recording it at once.
 fn wait_lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| skip_free() || std::env::var("DS_WAIT_LAZY").ok().as_deref() == Some("1"))
+    super::tune::skip_free() == 1 || *ON.get_or_init(|| std::env::var("DS_WAIT_LAZY").ok().as_deref() == Some("1"))
 }
 
-/// `DS_EOP_MARKER=1`: end-of-pipe labels after dispatches are written with
+/// `tune eop_marker`: end-of-pipe labels after dispatches are written with
 /// VK_AMD_buffer_marker where the driver has it.
 fn eop_marker() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_EOP_MARKER").ok().as_deref() == Some("1") && super::vk::ctx().marker.is_some())
-}
-
-/// `DS_SKIP_FREE=1`: the title's barrier before a dispatch that touches nothing the work since the
-/// last full barrier wrote, and writes nothing it read (`Exec::dispatch_hazard`), is not recorded.
-/// It stays wanted: every later command is checked the same way, or records it.
-fn skip_free() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_SKIP_FREE").ok().as_deref() == Some("1"))
+    super::tune::eop_marker() && super::vk::ctx().marker.is_some()
 }
 
 fn lazy_barriers() -> bool {
@@ -7634,7 +7655,7 @@ struct ShaderPlacements {
 
 static SHADER_PLACEMENTS: Mutex<Option<HashMap<u64, ShaderPlacements>>> = Mutex::new(None);
 
-/// Per pixel program (`DS_PROFILE_GPU=1`): its draws' depth and stencil
+/// Per pixel program (`DS_PROFILE_GPU=1 DS_PROFILE_PS_TESTS=1`): its draws' depth and stencil
 /// tests before the shader as the title asks (DEPTH_BEFORE_SHADER), before
 /// it as the draw's state allows (`Spec::early_ok`), after it (a kill,
 /// alpha to coverage or an export with depth or stencil writes), after it
@@ -7775,7 +7796,7 @@ type OwnWait = (u64, (u64, u64), (u64, u64));
 static OWN_WAITS: Mutex<Option<HashMap<(u64, u64, u32, usize), OwnWait>>> = Mutex::new(None);
 
 /// What a read waited for is for, by `SYNC_CP` and its like.
-const SYNC_NAMES: [&str; 6] = ["CP read", "dispatch shader read", "dispatch texture", "draw shader read", "draw texture", "draw indices"];
+pub(super) const SYNC_NAMES: [&str; 6] = ["CP read", "dispatch shader read", "dispatch texture", "draw shader read", "draw texture", "draw indices"];
 
 fn own_waits_line(flips: u64) -> String {
     let g = OWN_WAITS.lock();
@@ -8303,8 +8324,9 @@ fn snap_segment(name: &str) -> Option<(hal::Buffer, *mut u8)> {
         }
     }
     BAR_SNAP_BYTES.fetch_sub(SNAP_SEG, Ordering::Relaxed);
-    match hal::upload_buffer(SNAP_SEG, usage) {
-        Ok((b, _m, p)) => {
+    const { assert!(SNAP_SEG == super::segreserve::SEG && RING_SEG == super::segreserve::SEG) };
+    match super::segreserve::take(super::segreserve::SNAPS) {
+        Ok((b, p)) => {
             SLOT_MEM[6].fetch_add(SNAP_SEG, Ordering::Relaxed);
             Some((b, p))
         }
@@ -9745,6 +9767,9 @@ pub(crate) fn gpu_written_pages(a: u64, n: u64) -> (u64, u64) {
 static CP_WRITES: RangeLog = RangeLog::new(&CP_WRITES_SPAN);
 static CP_WRITES_SPAN: SpanMarks = SpanMarks::new();
 
+/// `Exec::open_written`: lengths known, lengths GPU work was still writing.
+pub static OPEN_WRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Ordered async compute (`tune async_compute`; RENDERER.md "Ordered async
 /// compute"): the compute queues' batches (their executors `gpu-acb*`,
 /// parallel workers too) on the compute family's queue run after all
@@ -10638,6 +10663,9 @@ static MAIN_SUBS: Mutex<std::collections::VecDeque<u64>> = Mutex::new(std::colle
 /// Holds (`hold_for_more`): [holds, batches taken while holding, holds ended by the queue
 /// catching up, by a waiter, by the time limit, by the group's size limit, microseconds held].
 pub static HOLDS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Holds for a parallel run's parts (`tune submit_hold_run`): [holds that waited for them with
+/// the main queue behind by one submission only, microseconds of those waits].
+pub static RUN_HOLDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn note_main_submission(last: u64) {
     MAIN_SUBS.lock().push_back(last);
@@ -10669,9 +10697,27 @@ fn hold_for_more(jobs: &mut Vec<(u64, SubmitJob)>, max: usize) {
     let t = std::time::Instant::now();
     let limit = std::time::Duration::from_micros(hold);
     let mut held = false;
+    // (`tune submit_hold_run`: behind one unfinished submission too while the graphics queue's
+    // parallel run has chunks to post, for at most that long: the GPU has that submission to
+    // work on, and the run's parts come within the time its chunks take to record.)
+    let run_limit = std::time::Duration::from_micros(super::tune::submit_hold_run().min(hold));
+    let mut for_run: Option<std::time::Instant> = None;
     let why = loop {
-        if main_unfinished() < 2 {
+        let behind = main_unfinished();
+        let run_due = behind == 1 && !run_limit.is_zero() && t.elapsed() < run_limit && super::par::parts_due();
+        if behind < 2 && !run_due {
+            if let Some(t0) = for_run {
+                // (The last chunk's batch is queued before the chunk is posted.)
+                let mut q = SUBMIT_Q.lock();
+                let n = q.len().min(max - jobs.len());
+                jobs.extend(q.drain(..n));
+                RUN_HOLDS[0].fetch_add(1, Ordering::Relaxed);
+                RUN_HOLDS[1].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             break 2;
+        }
+        if run_due && for_run.is_none() {
+            for_run = Some(std::time::Instant::now());
         }
         if HOLD_BREAK.load(Ordering::Acquire) >= first {
             break 3;
@@ -11163,7 +11209,7 @@ impl Slot {
             };
             // SGPR data in system memory: a copy in video memory, read by
             // every invocation, made no measurable difference (`tune ring_vram`).
-            let (ring, _mem, ring_ptr) = hal::host_buffer(RING_SEG, hal::BufUsage::STORAGE | hal::BufUsage::UNIFORM | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDIRECT)?;
+            let (ring, ring_ptr) = super::segreserve::take(super::segreserve::RINGS)?;
             SLOT_MEM[0].fetch_add(1, Ordering::Relaxed);
             SLOT_MEM[5].fetch_add(RING_SEG, Ordering::Relaxed);
             Ok(Slot {
@@ -12243,6 +12289,45 @@ pub fn set_cpu_indirect(on: bool) {
 /// Buffer bindings made as device addresses (batched dispatches and draws:
 /// `Spec::addresses`).
 pub static ADDRESSED: AtomicU64 = AtomicU64::new(0);
+
+/// One more for `ADDRESSED`, added by the thread in sixty-fours: some 60,000 a frame over the
+/// recording threads, on one line they would all write. (A report lags by under 64 a thread.)
+#[inline]
+fn addressed_one() {
+    thread_local! {
+        static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    N.with(|n| {
+        let v = n.get() + 1;
+        if v == 64 {
+            ADDRESSED.fetch_add(64, Ordering::Relaxed);
+            n.set(0);
+        } else {
+            n.set(v);
+        }
+    });
+}
+
+/// Whether indirect arguments read on the CPU say that nothing runs: a zero among counts a
+/// dispatch can have (beside a larger one they may be words the GPU has not written yet).
+fn no_groups(g: [u32; 3]) -> bool {
+    g.contains(&0) && g[1] <= 0xFFFF && g[2] <= 0xFFFF
+}
+
+#[cfg(test)]
+mod no_groups_tests {
+    use super::no_groups;
+
+    #[test]
+    fn a_zero_count_is_no_dispatch() {
+        assert!(no_groups([0, 1, 1]));
+        assert!(no_groups([0, 0, 0]));
+        assert!(no_groups([5, 0, 1]));
+        assert!(!no_groups([1, 1, 1]));
+        // Not arguments: left to the GPU.
+        assert!(!no_groups([0, 0x1100_0003, 1]));
+    }
+}
 
 /// Dispatches with no groups (left out before their preparation): [direct,
 /// indirect with the arguments read by the CPU].
@@ -14115,6 +14200,9 @@ pub struct Exec {
     /// A parallel worker's executor: the guest memory the CPU read for its chunk's commands
     /// (descriptors, constants, sizes), checked at the chunk's turn (`par::commit`).
     pub chunk_reads: Vec<(u64, u64)>,
+    /// Diagnosis (`gpu::parstale`): the same by program, and what a run's part wrote.
+    pub stale_reads: Vec<super::parstale::Read>,
+    pub stale_writes: Vec<super::parstale::Write>,
     /// The main command processor's executor: where its batches' writes are noted for the
     /// chunks of the parallel run it last planned (`par::Run::writes`).
     pub par_writes: Option<std::sync::Arc<Mutex<super::ranges::Ranges>>>,
@@ -14254,6 +14342,11 @@ pub struct Exec {
     /// computes addresses, commands appended without their reads, an earlier batch part whose
     /// barrier may be cut).
     since_unknown: bool,
+    /// `tune skip_free` as it was when the batch began (its lists are whole then): the title's
+    /// barrier before a dispatch that touches nothing the work since the last full barrier wrote,
+    /// and writes nothing it read (`dispatch_hazard`), is not recorded. It stays wanted: every
+    /// later command is checked the same way, or records it.
+    skip_free: bool,
     /// `DS_JOB_CENSUS`: what the open batch's dispatches read, the programs among them reaching
     /// memory their bindings do not list, and the reports of the last batches submitted, with what they write (`job_census`).
     job_reads: Vec<(u64, u64)>,
@@ -15973,6 +16066,8 @@ impl Exec {
                 past_up: HashSet::new(),
                 par_writes: None,
                 chunk_reads: Vec::new(),
+                stale_reads: Vec::new(),
+                stale_writes: Vec::new(),
                 past_stale: Vec::new(),
                 past_stale_err: false,
                 repair: false,
@@ -16030,6 +16125,7 @@ impl Exec {
                 since_img_w: Vec::new(),
                 since_gds: false,
                 since_unknown: false,
+                skip_free: false,
                 job_reads: Vec::new(),
                 job_unknown: Vec::new(),
                 job_reports: Default::default(),
@@ -16384,6 +16480,11 @@ impl Exec {
             (true, true) => 8,
         };
         self.batch_lists = !self.held && super::defer::wanted(class);
+        self.skip_free = match super::tune::skip_free() {
+            0 => false,
+            2 => !self.compute_cp && self.name != "gpu-acb0x50",
+            _ => true,
+        };
         if self.batch_lists {
             super::defer::claim([self.slots[self.cur].cmd, self.slots[self.cur].pre]);
         }
@@ -19005,7 +19106,7 @@ impl Exec {
             return Some((buf, at, bias));
         }
         let n = (bias + size).next_multiple_of(4);
-        let share = shares && super::precache::enabled() && super::precache::worth(size);
+        let share = shares && super::precache::shares(base) && super::precache::worth(size);
         if share {
             // Copied by an earlier submitted batch (`gpu::precache`).
             if let Some((chunk, at, made)) = super::precache::lookup(base, size) {
@@ -19874,7 +19975,7 @@ impl Exec {
                 }
                 let fam = super::images::Images::depth_family(k.format);
                 if fam.is_empty() {
-                    let Some(old) = super::images::with(|im| im.color_to_merge(&k)) else { continue };
+                    let Some(old) = super::images::color_to_merge(&k) else { continue };
                     self.end_rendering();
                     self.flush_for("array merge");
                     if self.stopped {
@@ -19885,7 +19986,7 @@ impl Exec {
                     }
                     continue;
                 }
-                let Some(old) = super::images::with(|im| im.depth_to_grow(k.base, k.width, k.height, fam, k.layers)) else { continue };
+                let Some(old) = super::images::depth_to_grow(k.base, k.width, k.height, k.format, k.layers) else { continue };
                 self.end_rendering();
                 self.flush_for("depth growth");
                 if self.stopped {
@@ -20819,9 +20920,30 @@ impl Exec {
         super::fe2::c4_reads_known(reads)
     }
 
+    /// `sync_for_stage` of a command of `programs`, left out where they never needed it (`still`).
+    pub(super) fn sync_for_programs(&mut self, programs: [u64; 2], reads: &[(u64, u64)], why: usize) -> bool {
+        if super::tune::still_reads()
+            && !self.deferred
+            && self.run_writes.is_empty()
+            && self.held_run_writes.is_none()
+            && super::still::trusted(programs)
+            && self.would_wait(reads)
+            && !super::homes::any_stale(reads)
+            && super::still::skip(programs)
+        {
+            return false;
+        }
+        self.sync_for_stage(reads, why)
+    }
+
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
         if self.deferred && !self.held {
             self.chunk_reads.extend_from_slice(reads);
+            if super::parstale::on() {
+                let fwd = super::forward::uncovered(reads).is_some_and(|v| v.is_empty());
+                let by = self.sync_readers[0];
+                self.stale_reads.extend(reads.iter().map(|&(a, n)| (a, n, by, why, fwd)));
+            }
         }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ResourceSync);
         if self.sync_quick(reads) {
@@ -21266,6 +21388,9 @@ impl Exec {
             self.note_open_write(a, n);
         }
         self.pending.insert(a, n);
+        if super::parstale::on() && (self.deferred || self.par_writes.is_some()) && self.stale_writes.len() < 1 << 14 {
+            self.stale_writes.push((a, n, self.noting));
+        }
         if self.hs_seg != 0 && super::hscensus::on() {
             super::hscensus::wrote(a, n, self.hs_seg, self.noting);
         }
@@ -21315,6 +21440,34 @@ impl Exec {
         let mut g = OWN_WAITS.lock();
         let e = g.get_or_insert_with(HashMap::new).entry((self.sync_readers[0], w.2, w.3, self.sync_why)).or_default();
         *e = (e.0 + 1, hit, (w.0, w.1));
+    }
+
+    /// How far the program of `p` writes its buffer `i`, bound with `size` bytes: for one whose
+    /// length the GPU reads (`Resource::open`, bound with `shaders::open_bytes`), that length, when
+    /// the words it is made of are final now, with no GPU work still writing them. GTA VI builds
+    /// its ray tracing trees in pools where each job's constants lie behind the last one's output:
+    /// with 4 MiB written by each job, preparing the next waited for it, ~15 times a frame. Not in
+    /// work recorded ahead (held, or a chunk of a parallel run): what comes before it and writes the
+    /// length may not be known here yet.
+    fn open_written(&self, p: &Prepared, plan: &rdna::analysis::Plan, i: usize, res: &Resolved, size: u64) -> u64 {
+        if !plan.resources[i].open || self.held || self.deferred || !super::tune::open_lengths() {
+            return size;
+        }
+        let Resolved::Buffer(v) = res else { return size };
+        /// Word 1 of a V#: CACHE_SWIZZLE and SWIZZLE_ENABLE.
+        const SWIZZLE: u32 = 3 << 30;
+        if v.add_tid || v.raw[1] & SWIZZLE != 0 || !self.run_writes.is_empty() || self.held_run_writes.is_some() {
+            return size;
+        }
+        let Some((records, reads)) = super::shaders::open_length(p, plan, i) else { return size };
+        let done = done_seq();
+        if self.overlaps_pending_ro(&reads) || INFLIGHT.latest(&reads).is_some_and(|s| s > done) || CP_WRITES.latest(&reads).is_some_and(|s| s > done) {
+            OPEN_WRITTEN[1].fetch_add(1, Ordering::Relaxed);
+            return size;
+        }
+        OPEN_WRITTEN[0].fetch_add(1, Ordering::Relaxed);
+        // (A record more: an offset may reach past the last one's end.)
+        ((records as u64 + 1) * (v.stride as u64).max(1)).next_multiple_of(4).min(size)
     }
 
     /// `overlaps_pending` without pruning (a shared borrow).
@@ -21638,7 +21791,10 @@ impl Exec {
             let lazy = cpw_lazy_here();
             // (The counts come from shaders of this batch.)
             let counts = matches!(what, CpData::Gds(_));
-            let before = !lazy || counts || self.barrier_wanted || self.written_since_barrier(a, bytes) || self.cpw_overlaps(a, bytes);
+            // (What a copy reads counts like what it writes.)
+            let source = if let CpData::Copy(src) = what { Some(src) } else { None };
+            let touched = |x: u64| self.written_since_barrier(x, bytes) || self.cpw_overlaps(x, bytes);
+            let before = !lazy || counts || self.barrier_wanted || touched(a) || source.is_some_and(touched);
             // (Right after front end 2's write-back none: see above.)
             if after_scatter && !seg_stamps() {
                 EOP_LIGHT[3].fetch_add(1, Ordering::Relaxed);
@@ -21656,11 +21812,19 @@ impl Exec {
             if lazy {
                 self.cpw_open.push((a, bytes));
                 CPW_LAZY[1].fetch_add(1, Ordering::Relaxed);
+                if let (Some(src), Some(v)) = (source, self.since_reads.as_mut()) {
+                    // (A dispatch that writes the source comes after: `dispatch_hazard`.)
+                    v.push((src, bytes));
+                }
             } else {
                 self.barrier();
                 self.barrier_wanted = false;
                 self.dispatched = false;
             }
+        }
+        if matches!(what, CpData::Gds(_)) {
+            // (It read the share: a dispatch that writes it comes after.)
+            self.since_gds = true;
         }
         self.note_write(a, bytes);
         if self.held && self.cp_written.len() < 4096 {
@@ -21712,7 +21876,7 @@ impl Exec {
     /// (and everything before it), as the wait makes it on the console.
     pub fn order_after_open_writes(&mut self) {
         if std::mem::take(&mut self.eop_unordered) {
-            if wait_lazy() && lazy_barriers() {
+            if (wait_lazy() || self.skip_free && super::tune::skip_free() == 2) && lazy_barriers() {
                 // (Recorded with the next work, which knows what it touches.)
                 self.barrier_wanted = true;
             } else {
@@ -23032,6 +23196,12 @@ impl Exec {
         self.closed.iter().any(|b| b.fe2_up.iter().any(|&(a, e)| writes.overlaps(a, e - a)))
     }
 
+    /// Diagnosis (`gpu::parstale`): its chunk was dropped, `writes` being the run's earlier parts'.
+    pub fn note_stale(&self, upload: bool, writes: &[super::parstale::Write]) {
+        let up: Vec<(u64, u64)> = self.closed.iter().flat_map(|b| b.fe2_up.iter().copied()).collect();
+        super::parstale::note(upload.then_some(&up[..]), &self.stale_reads, writes);
+    }
+
     /// What the batches this deferred executor closed write.
     pub fn closed_writes(&self) -> super::ranges::Ranges {
         let mut r = super::ranges::Ranges::new();
@@ -23285,7 +23455,8 @@ impl Exec {
         let items = if only.is_some() { std::mem::take(&mut self.bind_items) } else { Vec::new() };
         // What the preparation found (its own block, shared with its cache
         // entry), apart from the SGPR data written below.
-        let found = p.found.clone();
+        // (Borrowed: its reference count is one line all the recording threads would write.)
+        let found = &*p.found;
         let facts = super::record_opts::static_bind().then_some(found.tr.binding_facts);
         if self.held {
             self.held_reads.extend_from_slice(&found.reads);
@@ -23613,7 +23784,12 @@ impl Exec {
                             bound_size = size;
                             if found.tr.plan.resources[i].written {
                                 trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
+                                let whole = (base, size);
                                 let (base, size) = stored_range(&found.tr.plan, i, res_i, base, size);
+                                if read_beside(found.tr.plan.resources[i].read, whole, (base, size)) {
+                                    bound.reads.push((whole.0, self.open_written(p, &found.tr.plan, i, res_i, whole.1)));
+                                }
+                                let size = self.open_written(p, &found.tr.plan, i, res_i, size);
                                 bound.writes.push((base, size));
                                 if write_journal_on() {
                                     let marks = facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| b.kind == BindingKind::Marks), |f| f.marks);
@@ -23673,7 +23849,12 @@ impl Exec {
                                     }
                                     if found.tr.plan.resources[i].written {
                                         trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
+                                        let whole = (base, size);
                                         let (base, size) = stored_range(&found.tr.plan, i, res_i, base, size);
+                                        if read_beside(found.tr.plan.resources[i].read, whole, (base, size)) {
+                                            bound.reads.push((whole.0, self.open_written(p, &found.tr.plan, i, res_i, whole.1)));
+                                        }
+                                        let size = self.open_written(p, &found.tr.plan, i, res_i, size);
                                         bound.writes.push((base, size));
                                         if write_journal_on() {
                                             journal_write(base, size, &self.name, p.addr, i as u32, "host", false);
@@ -23855,7 +24036,7 @@ impl Exec {
                             p.sgpr_data[ai] = va as u32;
                             p.sgpr_data[ai + 1] = (va >> 32) as u32;
                             p.sgpr_data[ai + 2] = range.min(u32::MAX as u64) as u32;
-                            ADDRESSED.fetch_add(1, Ordering::Relaxed);
+                            addressed_one();
                         } else {
                             bound.bufs.push((b.binding, info));
                         }
@@ -25102,6 +25283,10 @@ impl Exec {
         if super::homes::overlaps(args, 12) {
             return false;
         }
+        if !force && self.worker_sees_no_groups(args) {
+            ZERO_GROUPS[1].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         if skip_cs(cp) || super::tune::skip_cmds() & 2 != 0 {
             SKIPPED.fetch_add(1, Ordering::Relaxed);
             return true;
@@ -25127,6 +25312,33 @@ impl Exec {
             self.flush();
         }
         true
+    }
+
+    /// Whether a graphics run's parallel worker can leave out the indirect dispatch with its
+    /// arguments at `args`: no groups, and no GPU work still to write them. The command processor
+    /// leaves such a dispatch out before its preparation; workers prepared and recorded them all,
+    /// and made the pipelines of programs that never run. (GTA VI: ~640 a flip, one per material
+    /// of its ray hits; 53 pipelines of 1 to 3 s each froze it for 54 s at `tune par 8`.)
+    /// What the worker cannot see, a write by an earlier chunk of its run, would need a flush
+    /// before the arguments are read, and a flush ends a graphics run (`Cp::plan_scan`; a compute
+    /// queue's goes on past it: not there), but for the command processor's own writes in the run
+    /// (`run_writes`). The queue's work before the run was submitted.
+    fn worker_sees_no_groups(&mut self, args: u64) -> bool {
+        if !self.par_worker || self.compute_cp || self.held || self.past_grow || !crate::gpu::cp::guest_readable(args, 12) {
+            return false;
+        }
+        // (Read first: the few that run pay for nothing more.)
+        let g = std::array::from_fn(|k| unsafe { std::ptr::read_volatile((args + 4 * k as u64) as *const u32) });
+        let r = [(args, 12)];
+        let none = no_groups(g) && !self.run_writes.iter().any(|w| w.0 < args + 12 && args < w.0 + w.1) && !self.overlaps_pending(&r) && self.resident_args(args).is_none() && INFLIGHT.latest(&r).is_none() && CP_WRITES.latest(&r).is_none() && {
+            // (A writer that completed between the read and the checks: its values.)
+            no_groups(std::array::from_fn(|k| unsafe { std::ptr::read_volatile((args + 4 * k as u64) as *const u32) }))
+        };
+        if none {
+            // (An earlier chunk that did write them has this one recorded again: `worker_stale`.)
+            self.chunk_reads.push((args, 12));
+        }
+        none
     }
 
     /// `indirect`: the arguments' guest address (the GPU reads the group
@@ -25444,7 +25656,7 @@ impl Exec {
         self.sync_readers = [p.addr, 0];
         // (Again after a new preparation: pointers it found changed lead to other reads.)
         for _ in 0..SYNC_ROUNDS {
-            if self.sync_for_stage(&p.reads, SYNC_CS_READS) {
+            if self.sync_for_programs([p.addr, 0], &p.reads, SYNC_CS_READS) {
                 if self.stopped {
                     return Err(STOPPED.into());
                 }
@@ -25454,7 +25666,9 @@ impl Exec {
                 if let Some(c) = self.waited_on.take() {
                     shaders::note_data_wait(&p, c);
                 }
-                READ_WAIT_WORDS[if shaders::words_unchanged(&p) { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+                let same = shaders::words_unchanged(&p);
+                super::still::note([p.addr, 0], same);
+                READ_WAIT_WORDS[if same { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
             } else if !read_early(read_from, &p) {
                 break;
             }
@@ -25859,11 +26073,11 @@ impl Exec {
         }
         if lazy_barriers() && self.barrier_wanted {
             let mut free = false;
-            if profiling() || skip_free() {
+            if profiling() || self.skip_free {
                 let class = if self.deferred { 3 } else if self.name == "gpu-acb0x50" { 2 } else if self.compute_cp { 1 } else { 0 };
                 let hazard = self.dispatch_hazard(&bound, &writes_here, indirect, unknown);
                 TITLE_BARRIERS[class][hazard].fetch_add(1, Ordering::Relaxed);
-                free = hazard == 0 && skip_free() && !self.deferred;
+                free = hazard == 0 && self.skip_free && !self.deferred;
             }
             if free {
                 TITLE_BARRIERS_FREE.fetch_add(1, Ordering::Relaxed);
@@ -25878,7 +26092,7 @@ impl Exec {
         if unordered_diag() {
             self.note_unordered_mirror(&bound, p.addr);
         }
-        if profiling() || unordered_diag() || skip_free() {
+        if profiling() || unordered_diag() || self.skip_free {
             self.note_since_reads(&bound, indirect);
             self.since_unknown |= unknown;
         }
@@ -26681,7 +26895,7 @@ pub fn status() -> String {
             FUSED[2].load(Ordering::Relaxed)
         )
         + &format!(
-            "    submission holds (`tune submit_hold` {} us): {} holds with {} batches; ended by the main queue down to one unfinished submission {}, a waiter {}, the time limit {}, the group's size {}; {} ms held in all\n",
+            "    submission holds (`tune submit_hold` {} us): {} holds with {} batches; ended by the main queue down to one unfinished submission {}, a waiter {}, the time limit {}, the group's size {}; {} ms held in all; for a parallel run's parts behind one submission (`tune submit_hold_run` {} us): {} holds, {} ms\n",
             super::tune::submit_hold(),
             HOLDS[0].load(Ordering::Relaxed),
             HOLDS[1].load(Ordering::Relaxed),
@@ -26689,7 +26903,10 @@ pub fn status() -> String {
             HOLDS[3].load(Ordering::Relaxed),
             HOLDS[4].load(Ordering::Relaxed),
             HOLDS[5].load(Ordering::Relaxed),
-            HOLDS[6].load(Ordering::Relaxed) / 1000
+            HOLDS[6].load(Ordering::Relaxed) / 1000,
+            super::tune::submit_hold_run(),
+            RUN_HOLDS[0].load(Ordering::Relaxed),
+            RUN_HOLDS[1].load(Ordering::Relaxed) / 1000
         )
         + &format!(
             "    seamless chunks: {} fused groups replayed so, {} prologues moved first, {} seams between a run's pure parts, {} write-backs left to a later batch, {} pure batches, {} seams across submissions, {} host barriers of pure parts without a write-back cut outside groups; merged prologues: {} pairs, {} groups' first batches without their leading barrier; held batches waiting on the GPU for an earlier batch's CPU effects: {}; run parts {} checked, {} pure, not pure by (mid-batch write-backs, CP writes, waited CP writes, timestamps, shadows in, merges, fills, fast clears, home write-backs, actions, promises, mirror mode, held/past/stamps) {:?}; consecutive parts in a fused group left apart by (earlier impure, later impure, later's barrier unmarked, earlier's write-back kept) {:?}; consecutive main-queue parts of one run in one submission {}, in different ones {} (both pure {}, the earlier without a write-back {})\n",

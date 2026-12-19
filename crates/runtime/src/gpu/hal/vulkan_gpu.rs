@@ -658,6 +658,10 @@ impl GpuBackend for Vulkan {
             None
         }
     }
+    #[cfg(target_os = "linux")]
+    fn shared_extra(buffer: vk::Buffer) -> Vec<vk::DeviceMemory> {
+        crate::gpu::vk::hostmem::dmabuf::sparse_extra(buffer)
+    }
     fn host_budget() -> Option<(u64, u64)> {
         ctx().host_budget()
     }
@@ -755,7 +759,10 @@ fn build_compute(b: &ComputeBuild) -> Result<Built<vk::Pipeline, vk::PipelineLay
                 bi = crate::gpu::vk::pbin::BinaryInfo { s_type: crate::gpu::vk::pbin::ST_BINARY_INFO, p_next: ci.p_next, binary_count: bs.len() as u32, p_binaries: bs.as_ptr() };
                 ci.p_next = &bi as *const crate::gpu::vk::pbin::BinaryInfo as *const std::ffi::c_void;
             }
-            let _big = crate::gpu::compile::big_permit(code.len());
+            // (Not for what loads stored binaries, or fails where a compile is needed: that takes
+            // milliseconds, and waited for compiles of seconds.)
+            let loads = via.binaries.is_some() || via.fail_on_compile || mode == CreateMode::Probe;
+            let _big = (!loads).then(|| crate::gpu::compile::big_permit(code.len()));
             let _permit = crate::gpu::compile::driver_permit();
             match c.device.create_compute_pipelines(via.cache, &[ci], None) {
                 Ok(v) => Ok(v[0]),
@@ -984,7 +991,8 @@ fn build_graphics(b: &GfxBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout
                 bi = crate::gpu::vk::pbin::BinaryInfo { s_type: crate::gpu::vk::pbin::ST_BINARY_INFO, p_next: gpci.p_next, binary_count: bs.len() as u32, p_binaries: bs.as_ptr() };
                 gpci.p_next = &bi as *const crate::gpu::vk::pbin::BinaryInfo as *const std::ffi::c_void;
             }
-            let _big = crate::gpu::compile::big_permit(b.stages.iter().map(|st| st.spirv.len()).sum());
+            let loads = via.binaries.is_some() || via.fail_on_compile;
+            let _big = (!loads).then(|| crate::gpu::compile::big_permit(b.stages.iter().map(|st| st.spirv.len()).sum()));
             let _permit = crate::gpu::compile::driver_permit();
             match c.device.create_graphics_pipelines(via.cache, &[gpci], None) {
                 Ok(v) => Ok(v[0]),

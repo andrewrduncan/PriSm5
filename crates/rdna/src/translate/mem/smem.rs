@@ -57,7 +57,10 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
             dynamic = Some(so);
             off = e(tr.b.i_add(u, None, off, so))?;
         }
-        if let Some(&v) = tr.table_offsets.get(&ins.pc) {
+        let joined = tr.plan.joined_loads.iter().filter(|(_, loads)| loads.contains(&ins.pc)).map(|(at, _)| at);
+        let mut indices: Vec<Word> = std::iter::once(&ins.pc).chain(joined).filter_map(|at| tr.table_offsets.get(at).copied()).collect();
+        indices.sort_unstable();
+        if !indices.is_empty() {
             // The table entry this load reads (an image table's index): the
             // offset into a V#'s range, or for a T#-sized s_load the offset
             // register alone (its table starts at the immediate offset).
@@ -66,7 +69,9 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
                 (true, Some(so)) => so,
                 _ => off,
             };
-            ok(tr.b.store(v, x, None, []))?;
+            for v in indices {
+                ok(tr.b.store(v, x, None, []))?;
+            }
         }
         let km = tr.u(!3);
         let off = e(tr.b.bitwise_and(u, None, off, km))?;

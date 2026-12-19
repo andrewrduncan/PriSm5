@@ -11,10 +11,12 @@
 //! f16 / f64 kept; DX10_CLAMP; IEEE_MODE off).
 //!
 //! - `cases`: hand-written cases, one behaviour each.
+//! - `rays`: random ray-node tests that compare the ways a ray test can run (`--bvh-check`).
 //! - `valu`: per-instruction cases generated from reference models over edge-value grids.
 //! - `valu16`: the same for f16 and 16-bit integer instructions (op_sel, packed math).
 
 mod cases;
+pub mod rays;
 pub mod valu;
 pub mod valu16;
 

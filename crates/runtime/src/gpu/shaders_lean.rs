@@ -592,11 +592,22 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                     fail(resources, res_addrs);
                     return None;
                 }
-                let Some(dim) = ImageDim::from_type(t.ty, t.depth) else {
-                    FAIL_AT[2].fetch_add(1, Ordering::Relaxed);
-                    fail(resources, res_addrs);
-                    return None;
-                };
+                // (None bound, as the full path has it: `ResKind::Image` in `prepare`. The
+                // dimension is known once that path met such a slot of this program.)
+                let dim = ImageDim::from_type(t.ty, t.depth).filter(|_| t.base != 0);
+                let none = dim.is_none() || !r.written && super::odd_null() && super::super::images::vk_format(t.format).is_none();
+                if none {
+                    let known = if !r.written || super::super::hal::caps().robust_null { super::table_dim_known(lp.key, i) } else { None };
+                    let Some(dim) = known else {
+                        FAIL_AT[2].fetch_add(1, Ordering::Relaxed);
+                        fail(resources, res_addrs);
+                        return None;
+                    };
+                    specs.push(ResSpec::Image { dim, class: translate::NumClass::Float, depth: true, order: 0 });
+                    resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
+                    continue;
+                }
+                let Some(dim) = dim else { unreachable!("an image without a type is none") };
                 let dim = if compute && matches!(t.ty, 9 | 10) && !r.written && lp.dim3 & super::low_bit(i) != 0 { ImageDim::D3OrD2 } else { dim };
                 let dim = if matches!(dim, ImageDim::D2 | ImageDim::D2Array) && !r.written && super::dim_by_instructions() {
                     let bit = super::low_bit(i);
@@ -637,18 +648,16 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             }
         }
         if cmp_images != 0 {
-            super::super::images::with(|im| {
-                for (i, (r, s)) in resources.iter().zip(specs.iter_mut()).enumerate() {
-                    if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
-                        if i < 64 && cmp_images & (1 << i) != 0 {
-                            *depth = im.depth_view(t);
-                            if *depth {
-                                cmp_depth |= 1 << i;
-                            }
+            for (i, (r, s)) in resources.iter().zip(specs.iter_mut()).enumerate() {
+                if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
+                    if i < 64 && cmp_images & (1 << i) != 0 {
+                        *depth = super::super::images::depth_view(t);
+                        if *depth {
+                            cmp_depth |= 1 << i;
                         }
                     }
                 }
-            });
+            }
         }
     }
     // The translation by template and resource specializations.

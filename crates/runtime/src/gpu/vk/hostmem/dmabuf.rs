@@ -385,6 +385,11 @@ pub fn release_sparse(buffer: vk::Buffer) -> Vec<vk::DeviceMemory> {
     }
 }
 
+/// The chunks sparse window `buffer` holds besides the one reported as its memory.
+pub fn sparse_extra(buffer: vk::Buffer) -> Vec<vk::DeviceMemory> {
+    SPARSE_EXTRA.lock().as_ref().and_then(|m| m.get(&vk::Handle::as_raw(buffer)).cloned()).unwrap_or_default()
+}
+
 /// `ptr..ptr+size` as a sparse buffer bound page by page into its pieces' chunks; None when it
 /// cannot be (one piece within a chunk: `import_chunked`; pieces not on the sparse page size; no
 /// sparse buffers; a memory type).
@@ -497,9 +502,7 @@ fn import_sparse(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> R
         SPARSE_STATS[1].fetch_add(binds.len() as u64, Ordering::Relaxed);
         SPARSE_STATS[3].fetch_add(1, Ordering::Relaxed);
         let mem = used[0];
-        if used.len() > 1 {
-            SPARSE_EXTRA.lock().get_or_insert_with(Default::default).insert(vk::Handle::as_raw(buf), used[1..].to_vec());
-        }
+        SPARSE_EXTRA.lock().get_or_insert_with(Default::default).insert(vk::Handle::as_raw(buf), used[1..].to_vec());
         let va = if c.device_addresses { c.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) } else { 0 };
         Ok(Some((buf, mem, va)))
     }

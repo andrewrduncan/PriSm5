@@ -38,6 +38,7 @@ A frame rate belongs to its machine and scene. Don't compare it with another row
 | [Ratchet & Clank: Rift Apart](#ratchet--clank-rift-apart) | PPSA01474 | 01.005.003 | **In game** | 2026-12-16 | RX 9070 XT |
 | [Marvel's Wolverine](#marvels-wolverine) | PPSA03671 | not noted | **In game** | 2026-12-17 | RX 9070 XT, Radeon 8060S |
 | [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-17 | Radeon 8060S |
+| [SAROS](#saros) | PPSA07631 | 01.005.002 | **Menus** | 2026-12-18 | RX 9070 XT |
 
 Any other PS5 game can be chosen, but it is untested.
 
@@ -93,6 +94,16 @@ Any other PS5 game can be chosen, but it is untested.
 - **Frame rate:** 1 to 6 fps in the opening cutscene on the Radeon 8060S (2026-12-16). Three runs of 137 seconds on 2026-12-17 reached the opening cutscene with no errors, at 2 to 3 fps.
 - **Known problems:** the sky is black, the mountains are flat grey, and the characters are only partly lit. Tessellated geometry is skipped, and five shader programs are refused. Some runs freeze for good in the opening cutscene (about one run in nine: 5 of 45 on 2026-12-17, with older and newer builds alike): the game waits for one of its own jobs that never finishes, and the cause is not known.
 - **Builds:** `29ef23c7`; the graphics notes are from `df0305da` (a development commit). It needs its base edition marked as owned on the setup app's Game page ([Linux guide](linux.md)).
+
+### SAROS
+
+- **How far it gets:** the language screen, the Sony and SAROS logo movie, and the in-game pause menu (Resume, Settings, Tutorials, Credits, Photo Mode, Game Slots). Gameplay has not been reached.
+- **Frame rate:** about 58 fps at the language screen and about 26 fps while movies play, on the RX 9070 XT (2026-12-18).
+- **Known problems:**
+  - The 4K opening cinematic stays black. The game waits for the movie frame that matches its clock, and the software H.264 decoder manages about 40 of the movie's 60 frames a second, so the cinematic is skipped when it ends. The logo movie plays at about half speed for the same reason. A hardware decoder is in progress.
+  - Some sounds are missing: an ATRAC9 stream whose header names channel layout 7, and Opus and Vorbis streams, are not decoded yet.
+  - One shader instruction encoding is not translated yet.
+- **Builds:** `f453a958`.
 
 ## Tell us about a game
 

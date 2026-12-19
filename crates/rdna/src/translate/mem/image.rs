@@ -321,7 +321,7 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             // The T# came from a table at a run-time offset: index the array
             // of its entries (32 bytes each), per invocation.
             let idx = table_index(tr, ins, ri, pc)?;
-            note_missed(tr, ins, ri, pc)?;
+            note_missed(tr, ins, ri, pc, idx)?;
             if storage {
                 listed = Some(table_listed(tr, ins, ri, pc, idx)?);
             }
@@ -825,11 +825,11 @@ fn same_offset(tr: &mut T, list: u32, idx: Word, off: Word) -> R<Word> {
 
 /// Under `Spec::learn`: an active lane whose entry of learned table `r` is not bound leaves the
 /// table's number and the offset in `BindingKind::Missed`, once while the note stands there.
-fn note_missed(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<()> {
+/// `idx`: what `table_index` gave it, which for an entry not bound is the empty last one.
+fn note_missed(tr: &mut T, ins: &Inst, r: usize, pc: u32, idx: Word) -> R<()> {
     let Some(missed) = tr.missed_var else { return Ok(()) };
     let Some(list) = crate::translate::learn_info_offset(&tr.plan, r, tr.spec.learn) else { return Ok(()) };
     let (u, bt) = (tr.t.u32, tr.t.bool_);
-    let idx = table_index(tr, ins, r, pc)?;
     let pc = tr.plan.inst_tables.get(&ins.pc).copied().unwrap_or(pc);
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
