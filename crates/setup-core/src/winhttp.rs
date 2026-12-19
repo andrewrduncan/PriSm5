@@ -19,7 +19,8 @@ pub struct Answer {
 pub type Sink<'a> = dyn FnMut(&Answer, &[u8]) -> Result<(), String> + 'a;
 
 /// Whether `url` names this computer itself (tests only).
-pub fn local(url: &str) -> bool {
+#[cfg(any(windows, test))]
+fn local(url: &str) -> bool {
     let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")).unwrap_or("");
     let host = rest.split(['/', '?']).next().unwrap_or("");
     let host = host.rsplit_once(':').filter(|(h, p)| !h.is_empty() && p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h);
@@ -48,7 +49,7 @@ pub fn download(url: &str, part: &Path, size: u64, done: &AtomicU64) -> Result<(
         }
         let from = have;
         let mut first = true;
-        let status = get(url, from, "application/octet-stream", &mut |a, b| {
+        let status = get(url, from, &mut |a, b| {
             if first {
                 first = false;
                 if a.status == 200 && have > 0 {
@@ -116,7 +117,7 @@ fn failed(what: &str) -> String {
 /// GET `url` (https, or http to this computer's own address for tests), from byte `from` on (a
 /// range) when not 0: its status code; its body goes to `sink` in pieces, with the answer.
 #[cfg(windows)]
-pub fn get(url: &str, from: u64, accept: &str, sink: &mut Sink) -> Result<u32, String> {
+fn get(url: &str, from: u64, sink: &mut Sink) -> Result<u32, String> {
     use windows_sys::Win32::Networking::WinHttp::*;
     let w = wide(url);
     let mut host = vec![0u16; 256];
@@ -166,7 +167,7 @@ pub fn get(url: &str, from: u64, accept: &str, sink: &mut Sink) -> Result<u32, S
             let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
             WinHttpSetOption(r.0, WINHTTP_OPTION_REDIRECT_POLICY, &never as *const u32 as *const _, 4);
         }
-        let mut headers = format!("Accept: {accept}\r\n");
+        let mut headers = String::from("Accept: application/octet-stream\r\n");
         if from > 0 {
             headers += &format!("Range: bytes={from}-\r\n");
         }

@@ -17,6 +17,9 @@ pub struct Config {
     /// A folder for each game's saves and settings (`<saves>/<game>`, PriSm5's portable layout);
     /// None: PriSm5's own folder, shared by every game (what the setup app and launcher use).
     pub saves: Option<PathBuf>,
+    /// The per-game folders' place after "Stop using per-game folders" (Settings turns them on
+    /// again from it).
+    pub saves_before: Option<PathBuf>,
     /// The PriSm5 program; None: the one beside this app.
     pub program: Option<PathBuf>,
     /// Games start fullscreen.
@@ -27,7 +30,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Config {
-        Config { games: None, games_once: None, saves: None, program: None, fullscreen: true, recent: Vec::new() }
+        Config { games: None, games_once: None, saves: None, saves_before: None, program: None, fullscreen: true, recent: Vec::new() }
     }
 }
 
@@ -47,6 +50,7 @@ impl Config {
             games: dir("games"),
             games_once: None,
             saves: dir("saves"),
+            saves_before: dir("saves_before"),
             program: dir("program"),
             fullscreen: get("fullscreen") != Some("0"),
             recent: get("recent").map(|v| v.split('|').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default(),
@@ -64,10 +68,12 @@ impl Config {
             "# PriSm5 OS's settings; written by PriSm5 OS (Settings)\n\
              # games: the folder with the games (.zar archives, .pkg packages or game folders)\n\
              # saves: a folder for each game's saves and settings; empty: PriSm5's own folder\n\
+             # saves_before: that folder after \"Stop using per-game folders\"\n\
              # program: the PriSm5 program; empty: the one beside PriSm5 OS\n\
-             games = {}\nsaves = {}\nprogram = {}\nfullscreen = {}\nrecent = {}\n",
+             games = {}\nsaves = {}\nsaves_before = {}\nprogram = {}\nfullscreen = {}\nrecent = {}\n",
             p(&self.games),
             p(&self.saves),
+            p(&self.saves_before),
             p(&self.program),
             self.fullscreen as u8,
             self.recent.join(" | ")
@@ -108,8 +114,20 @@ impl Config {
 /// Whether `saves` is the games folder or inside it. Games run with that folder read-only
 /// (`launch::start`), so none would start with its saves there.
 pub fn saves_in_games(saves: &Path, games: &Path) -> bool {
-    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     real(saves).starts_with(real(games))
+}
+
+/// `p` with its links resolved: its nearest folder that exists, the rest (not made yet) joined.
+fn real(p: &Path) -> PathBuf {
+    for a in p.ancestors() {
+        if let Ok(c) = a.canonicalize() {
+            return match p.strip_prefix(a) {
+                Ok(rest) if !rest.as_os_str().is_empty() => c.join(rest),
+                _ => c,
+            };
+        }
+    }
+    p.to_path_buf()
 }
 
 /// `~/x` as the home folder's `x`.
@@ -126,7 +144,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let c = Config { games: Some("/g".into()), games_once: None, saves: None, program: Some("/p/prism5".into()), fullscreen: false, recent: vec!["A.zar".into(), "B".into()] };
+        let c = Config { games: Some("/g".into()), games_once: None, saves: None, saves_before: Some("/s".into()), program: Some("/p/prism5".into()), fullscreen: false, recent: vec!["A.zar".into(), "B".into()] };
         let kv: Vec<(String, String)> = c.text().lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().into(), v.trim().into())).collect();
         assert_eq!(Config::from_kv(&kv), c);
     }
@@ -144,6 +162,20 @@ mod tests {
         let (g, s) = (Path::new("/no-such/games"), |p: &str| PathBuf::from(p));
         assert!(saves_in_games(&s("/no-such/games"), g) && saves_in_games(&s("/no-such/games/Saves"), g));
         assert!(!saves_in_games(&s("/no-such/games-saves"), g) && !saves_in_games(&s("/no-such"), g));
+    }
+
+    /// A saves folder not made yet, the games folder reached through a link.
+    #[cfg(unix)]
+    #[test]
+    fn saves_not_made_yet_inside_a_linked_games_folder() {
+        let d = std::env::temp_dir().join(format!("prism5-os-saves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("real/games")).unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("link")).unwrap();
+        let g = d.join("link/games");
+        assert!(saves_in_games(&g.join("saves/Game"), &g) && saves_in_games(&d.join("real/games/saves"), &g));
+        assert!(!saves_in_games(&d.join("link/saves"), &g));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

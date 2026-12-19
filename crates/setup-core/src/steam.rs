@@ -95,12 +95,22 @@ fn linux_candidates(home: &Path, xdg_data: Option<&Path>) -> Vec<PathBuf> {
     c
 }
 
+/// A path as `canonicalize` gives it on Windows (`\\?\C:\...`) written as other programs take it
+/// (Steam's icons and arguments); every other path as it is.
+fn plain(p: PathBuf) -> PathBuf {
+    let t = p.to_string_lossy();
+    match t.strip_prefix(r"\\?\") {
+        Some(r) if r.as_bytes().get(1) == Some(&b':') => PathBuf::from(r),
+        _ => p,
+    }
+}
+
 /// The candidates that are Steam folders (holding `userdata`, `config` or `steamapps`), each
 /// folder once.
 fn installs_among(candidates: &[PathBuf]) -> Vec<Install> {
     let mut out: Vec<Install> = Vec::new();
     for p in candidates {
-        let Ok(root) = std::fs::canonicalize(p) else { continue };
+        let Ok(root) = std::fs::canonicalize(p).map(plain) else { continue };
         if !["userdata", "config", "steamapps"].iter().any(|d| root.join(d).is_dir()) {
             continue;
         }
@@ -505,6 +515,29 @@ impl Shortcut {
     }
 }
 
+/// A path as one argument of a shortcut's `LaunchOptions`. Windows splits them itself: a `\` before
+/// the closing quote is doubled. Elsewhere Steam hands them to a shell: what it reads inside
+/// double quotes is escaped.
+pub fn arg(p: &Path) -> String {
+    arg_for(&p.to_string_lossy(), cfg!(windows))
+}
+
+fn arg_for(t: &str, windows: bool) -> String {
+    if windows {
+        let end = t.len() - t.trim_end_matches('\\').len();
+        return format!("\"{t}{}\"", "\\".repeat(end));
+    }
+    let mut out = String::from("\"");
+    for c in t.chars() {
+        if matches!(c, '"' | '$' | '`' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
 /// A path in double quotes, as Steam keeps `Exe` and `StartDir` (one already quoted as it is).
 pub fn quote(p: &Path) -> String {
     let t = p.to_string_lossy();
@@ -668,6 +701,29 @@ impl Shortcuts {
         ids
     }
 
+    /// Removes our entries (tagged) whose program is in the folder `dir`: the ids removed.
+    pub fn remove_under(&mut self, dir: &Path) -> Vec<u32> {
+        let Some(Value::Map(list)) = self.vdf.root.get_mut("shortcuts") else { return Vec::new() };
+        let spell = |p: &Path| {
+            let t = p.to_string_lossy().into_owned();
+            if cfg!(windows) { t.replace('/', "\\").to_lowercase() } else { t }
+        };
+        let dir = PathBuf::from(spell(dir));
+        let mut ids = Vec::new();
+        let before = list.0.len();
+        list.0.retain(|(_, v)| match v {
+            Value::Map(e) if tagged(e) && e.str("Exe").is_some_and(|x| Path::new(&spell(Path::new(x.trim_matches('"')))).parent() == Some(dir.as_path())) => {
+                ids.extend(entry_appid(e));
+                false
+            }
+            _ => true,
+        });
+        if list.0.len() != before {
+            renumber(list);
+        }
+        ids
+    }
+
     /// Writes the list to `path`: the file as it was kept once beside it
     /// (`shortcuts.vdf.prism5.bak`), then the new one through a temporary file and a rename.
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -705,11 +761,17 @@ fn entry_appid(e: &Map) -> Option<u32> {
     e.int("appid").map(|i| i as u32)
 }
 
+/// Whether the entry `e` carries our tag.
+fn tagged(e: &Map) -> bool {
+    e.map("tags").is_some_and(|t| t.0.iter().any(|(_, v)| matches!(v, Value::Str(b) if b.eq_ignore_ascii_case(TAG.as_bytes()))))
+}
+
 /// Whether the entry `e` is our shortcut `sc` (id `id`): tagged ours with its name, or the same
-/// program and arguments, or the same id.
+/// program and arguments, or the same id. (Two copies of one title played by PriSm5 OS have one
+/// id, which Steam makes from the program and the name: they cannot both be in its library, so
+/// the one added last takes the entry.)
 fn is_ours(e: &Map, sc: &Shortcut, id: u32) -> bool {
-    let tagged = e.map("tags").is_some_and(|t| t.0.iter().any(|(_, v)| matches!(v, Value::Str(b) if b.eq_ignore_ascii_case(TAG.as_bytes()))));
-    (tagged && e.str("AppName") == Some(sc.name.as_str()))
+    (tagged(e) && e.str("AppName") == Some(sc.name.as_str()))
         || (e.str("Exe") == Some(sc.exe_field().as_str()) && e.str("LaunchOptions").unwrap_or("") == sc.launch_options)
         || entry_appid(e) == Some(id)
 }
@@ -722,8 +784,7 @@ fn fill(e: &mut Map, sc: &Shortcut, id: u32, icon: &str) {
     e.set("StartDir", st(&quote(&sc.start_dir)));
     e.set("icon", st(icon));
     e.set("LaunchOptions", st(&sc.launch_options));
-    let has_tag = e.map("tags").is_some_and(|t| t.0.iter().any(|(_, v)| matches!(v, Value::Str(b) if b.eq_ignore_ascii_case(TAG.as_bytes()))));
-    if !has_tag {
+    if !tagged(e) {
         match e.get_mut("tags") {
             Some(Value::Map(t)) => {
                 let next = t.0.iter().filter_map(|(k, _)| std::str::from_utf8(k).ok()?.parse::<u64>().ok()).max().map_or(0, |n| n + 1);
@@ -1136,6 +1197,37 @@ pub fn remove(config: &Path, shortcut: &Shortcut) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Whether any of `configs`' libraries has an entry of ours whose program is in the folder `dir`.
+pub fn any_under(configs: &[PathBuf], dir: &Path) -> bool {
+    configs.iter().any(|c| Shortcuts::load(&c.join("shortcuts.vdf")).is_ok_and(|mut l| !l.remove_under(dir).is_empty()))
+}
+
+/// Removes every entry of ours whose program is in the folder `dir` (PriSm5 uninstalled), from
+/// every Steam user's library, with its artwork: how many went. Steam should be closed, as for
+/// `add`.
+pub fn remove_under(configs: &[PathBuf], dir: &Path) -> Result<usize, String> {
+    let mut n = 0;
+    for config in configs {
+        let path = config.join("shortcuts.vdf");
+        if !path.exists() {
+            continue;
+        }
+        let mut list = Shortcuts::load(&path)?;
+        let before = list.list().len();
+        let ids = list.remove_under(dir);
+        let gone = before - list.list().len();
+        if gone == 0 {
+            continue;
+        }
+        list.save(&path)?;
+        for id in ids {
+            remove_art(&config.join("grid"), id);
+        }
+        n += gone;
+    }
+    Ok(n)
+}
+
 /// Whether the game `shortcut` is in the library (`config` as for `add`).
 pub fn is_added(config: &Path, shortcut: &Shortcut) -> Result<bool, String> {
     Ok(Shortcuts::load(&config.join("shortcuts.vdf"))?.contains(shortcut))
@@ -1149,7 +1241,12 @@ pub fn is_added(config: &Path, shortcut: &Shortcut) -> Result<bool, String> {
 pub fn is_running() -> bool {
     #[cfg(target_os = "linux")]
     {
-        if linux_processes().iter().any(|(_, _, n)| n == "steam") {
+        // (This user's only: another user's Steam has its own library and cannot be closed.)
+        let mine = |pid: u32| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() })
+        };
+        if linux_processes().iter().any(|&(pid, _, ref n)| n == "steam" && mine(pid)) {
             return true;
         }
         // (Steam's own record of its process, when /proc's names are not readable.)
@@ -1361,7 +1458,7 @@ fn linux_processes() -> Vec<(u32, u32, String)> {
 
 /// The processes (pid, parent, program file name) of a ToolHelp snapshot.
 #[cfg(windows)]
-fn windows_processes() -> Vec<(u32, u32, String)> {
+pub(crate) fn windows_processes() -> Vec<(u32, u32, String)> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
     let mut v = Vec::new();
@@ -1530,6 +1627,38 @@ mod tests {
         assert!(!is_added(&d, &moved).unwrap());
         assert_eq!(std::fs::read(&f).unwrap(), original);
         assert!(!d.join("shortcuts.vdf.prism5.tmp").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn arguments_are_quoted_for_whom_reads_them() {
+        assert_eq!(arg_for("/g/A Game.zar", false), "\"/g/A Game.zar\"");
+        assert_eq!(arg_for("/g/a\"$b`c\\d", false), "\"/g/a\\\"\\$b\\`c\\\\d\"");
+        assert_eq!(arg_for(r"C:\A Game\", true), "\"C:\\A Game\\\\\"");
+        assert_eq!(plain(PathBuf::from(r"\\?\C:\Steam")), PathBuf::from(r"C:\Steam"));
+        assert_eq!(plain(PathBuf::from(r"\\?\UNC\pc\x")), PathBuf::from(r"\\?\UNC\pc\x"));
+    }
+
+    /// PriSm5 uninstalled: its own entries go, with their pictures; an installed game's, another
+    /// program's and one not tagged ours stay.
+    #[test]
+    fn entries_of_a_folder_go() {
+        let d = tmp("under");
+        let sc = |name: &str, exe: &str| Shortcut { name: name.into(), exe: PathBuf::from(exe), start_dir: PathBuf::from("/x"), launch_options: String::new(), icon_path: None };
+        let mut l = Shortcuts::default();
+        for s in [sc("A", "/opt/p/prism5-os"), sc("B", "/apps/B/prism5"), sc("C", "/opt/p/sub/prism5")] {
+            l.upsert(&s, "");
+        }
+        let a = sc("A", "/opt/p/prism5-os").appid();
+        std::fs::create_dir_all(d.join("grid")).unwrap();
+        l.save(&d.join("shortcuts.vdf")).unwrap();
+        std::fs::write(d.join("grid").join(ArtKind::Icon.file_name(a)), b"x").unwrap();
+        let configs = [d.clone(), d.join("no-such-user")];
+        assert_eq!(remove_under(&configs, Path::new("/opt/p")), Ok(1));
+        let names: Vec<String> = Shortcuts::load(&d.join("shortcuts.vdf")).unwrap().list().iter().filter_map(|e| e.str("AppName").map(String::from)).collect();
+        assert_eq!(names, ["B", "C"]);
+        assert!(!d.join("grid").join(ArtKind::Icon.file_name(a)).exists());
+        assert_eq!(remove_under(&configs, Path::new("/opt/p")), Ok(0));
         let _ = std::fs::remove_dir_all(&d);
     }
 

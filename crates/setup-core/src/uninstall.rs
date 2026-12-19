@@ -15,6 +15,7 @@
 //! shown its folder to delete. (A hidden command deleting it after the program closed, as the
 //! launcher did until 0.1.9, is the pattern antivirus programs flag as self-deleting malware.)
 
+use crate::cachemove::tree_size;
 use dsconfig::paths::{Layout, Paths};
 use std::path::{Path, PathBuf};
 
@@ -117,21 +118,9 @@ pub fn other_save_folders(paths: &Paths) -> Vec<PathBuf> {
     }
 }
 
-/// Bytes under `p` (files only).
-fn size_of(p: &Path) -> u64 {
-    let Ok(rd) = std::fs::read_dir(p) else { return std::fs::metadata(p).map_or(0, |m| m.len()) };
-    rd.flatten()
-        .map(|e| match e.file_type() {
-            Ok(t) if t.is_dir() => size_of(&e.path()),
-            Ok(_) => e.metadata().map_or(0, |m| m.len()),
-            Err(_) => 0,
-        })
-        .sum()
-}
-
 /// The bytes of what Uninstall removes besides the programs: the cache and settings folders.
 pub fn data_size(paths: &Paths) -> u64 {
-    size_of(&paths.cache) + if paths.user != paths.cache { size_of(&paths.user) } else { 0 }
+    tree_size(&paths.cache) + if paths.user != paths.cache { tree_size(&paths.user) } else { 0 }
 }
 
 /// Removes `p` (a file or a folder with all it holds); failures are collected.
@@ -149,20 +138,20 @@ fn kept_name(name: &str, keep: &[&str]) -> bool {
     keep.iter().any(|k| name.len() >= k.len() && name.is_char_boundary(k.len()) && name[..k.len()].eq_ignore_ascii_case(k))
 }
 
-/// Whether `p` must stay whatever folder it is in: a game archive (.zar or .pkg), or the game
-/// folder PriSm5 uses or a folder holding it (a player may have put the game inside PriSm5's own
-/// folders).
-fn protected(p: &Path, game: Option<&Path>) -> bool {
+/// Whether `p` must stay whatever folder it is in: a game archive (.zar or .pkg), or one of
+/// `games` (the games folder, the games installed as apps) or a folder holding it (a player may
+/// have put the games inside PriSm5's own folders).
+fn protected(p: &Path, games: &[PathBuf]) -> bool {
     if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zar") || e.eq_ignore_ascii_case("pkg")) {
         return true;
     }
-    // (Game files by what they hold, whatever the records say: game.txt may be gone already.)
+    // (Game files by what they hold, wherever the games folder is.)
     if p.is_dir() && holds_game(p, 4) {
         return true;
     }
     // (Compared lowercase with one separator: paths may mix / and \.)
     let norm = |q: &Path| q.to_string_lossy().to_lowercase().replace('\\', "/").trim_end_matches('/').to_string();
-    game.is_some_and(|g| {
+    games.iter().any(|g| {
         let (g, p) = (norm(g), norm(p));
         g == p || g.starts_with(&format!("{p}/"))
     })
@@ -187,11 +176,11 @@ fn holds_game(dir: &Path, depth: u32) -> bool {
 
 /// Removes the entries of `dir` except those `keep` names (prefixes) and the protected ones, then
 /// `dir` itself when that left it empty.
-fn clear_folder(dir: &Path, keep: &[&str], game: Option<&Path>, failed: &mut Vec<String>) {
+fn clear_folder(dir: &Path, keep: &[&str], games: &[PathBuf], failed: &mut Vec<String>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if kept_name(&name, keep) || protected(&e.path(), game) {
+        if kept_name(&name, keep) || protected(&e.path(), games) {
             continue;
         }
         remove(&e.path(), failed);
@@ -263,22 +252,34 @@ pub struct Outcome {
 }
 
 /// Uninstalls this copy (`offered`): the saves too when `delete_saves`. The running program's
-/// file is left (`Outcome::left`).
-pub fn uninstall(paths: &Paths, delete_saves: bool) -> Outcome {
+/// file is left (`Outcome::left`). `games` (the games folder, the games installed as apps, the
+/// per-game saves folder) are never touched. Refused while a game runs, however it was started: it has these files open.
+pub fn uninstall(paths: &Paths, delete_saves: bool, games: &[PathBuf]) -> Result<Outcome, String> {
+    if crate::launch::game_running() {
+        return Err(crate::launch::GAME_RUNS.into());
+    }
     let own = std::env::current_exe().ok();
-    perform(paths, &other_save_folders(paths), delete_saves, own.as_deref())
+    let mut o = perform(paths, &other_save_folders(paths), delete_saves, own.as_deref(), games);
+    // (Steam entries that start PriSm5 OS would point at a program that is gone.)
+    use crate::steam;
+    let configs: Vec<PathBuf> = steam::installs().iter().flat_map(|i| steam::users(&i.root)).map(|u| u.config).collect();
+    if steam::is_running() {
+        if steam::any_under(&configs, &paths.exe_dir) {
+            o.kept.push("Games added to Steam are still in its library, because Steam is open: remove them there.".into());
+        }
+    } else if let Err(e) = steam::remove_under(&configs, &paths.exe_dir) {
+        o.failed.push(e);
+    }
+    Ok(o)
 }
 
 /// The removal itself (`others`: `other_save_folders`; `own`: the running program, left).
-fn perform(paths: &Paths, others: &[PathBuf], delete_saves: bool, own: Option<&Path>) -> Outcome {
+fn perform(paths: &Paths, others: &[PathBuf], delete_saves: bool, own: Option<&Path>, games: &[PathBuf]) -> Outcome {
     let (user, cache) = (&paths.user, &paths.cache);
     let mut failed = Vec::new();
-    // (The game folder PriSm5 uses, read before its record goes: never removed.)
-    let game = paths.chosen_game();
-    let game = game.as_deref();
     // Prepared shaders, logs, the runtime folders (add-ons kept).
     if ours(paths, cache) && cache != user {
-        clear_folder(cache, &[ADDONS], game, &mut failed);
+        clear_folder(cache, &[ADDONS], games, &mut failed);
     }
     // (Games installed as apps stay where they are, with their records, so that PriSm5 installed
     // again knows them: `install::Places`.)
@@ -289,17 +290,17 @@ fn perform(paths: &Paths, others: &[PathBuf], delete_saves: bool, own: Option<&P
         if !delete_saves {
             keep.extend_from_slice(SAVE_ENTRIES);
         }
-        clear_folder(user, &keep, game, &mut failed);
+        clear_folder(user, &keep, games, &mut failed);
     }
     if delete_saves {
         for f in others {
-            if f.is_dir() && !protected(f, game) {
+            if f.is_dir() && !protected(f, games) {
                 remove(f, &mut failed);
                 // (The backups the game keeps beside them, then their "Demon's Souls" folder
                 // when nothing else is in it.)
                 if let Some(parent) = f.parent() {
                     let backups = parent.join("save-backups");
-                    if backups.is_dir() && !protected(&backups, game) {
+                    if backups.is_dir() && !protected(&backups, games) {
                         remove(&backups, &mut failed);
                     }
                     let _ = std::fs::remove_dir(parent);
@@ -325,6 +326,13 @@ fn perform(paths: &Paths, others: &[PathBuf], delete_saves: bool, own: Option<&P
         remove(&p, &mut failed);
     }
     let up = paths.exe_dir.join("upscalers");
+    // (A download of NVIDIA's files that never finished.)
+    for f in [crate::dlss::FILE, crate::dlss::FG_FILE] {
+        let part = up.join(format!("{f}.part"));
+        if part.is_file() {
+            remove(&part, &mut failed);
+        }
+    }
     let _ = std::fs::remove_dir(&up);
     let mut kept = Vec::new();
     if !delete_saves {
@@ -365,7 +373,7 @@ mod tests {
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(f, b"x").unwrap();
         };
-        let programs = ["prism5.exe", "prism5-os.exe", "prism5-launcher.exe", "README.txt", "portable.txt", "upscalers/libxess.dll", "upscalers/nvngx_dlss.dll", "upscalers/sl.dlss.dll"];
+        let programs = ["prism5.exe", "prism5-os.exe", "prism5-launcher.exe", "README.txt", "portable.txt", "upscalers/libxess.dll", "upscalers/nvngx_dlss.dll", "upscalers/nvngx_dlss.dll.part", "upscalers/sl.dlss.dll"];
         // (Inside the settings folder too: the renamed PS5 import folder, an archive and the game
         // folder PriSm5 uses, which a player may have put there.)
         let data = [
@@ -377,6 +385,7 @@ mod tests {
             "user/Add-ons/pkg",
             "user/PS5 Saves (imported 20261125-120000)/SAVEDATA0PlayerProfile0/USR-DATA",
             "user/mygame.zar",
+            "user/library/readme.txt",
             "user/games/PPSA01341-app0/eboot.bin",
             "user/installed/PPSA01341.txt",
         ];
@@ -384,7 +393,8 @@ mod tests {
         for f in programs.iter().chain(&data).chain(&others) {
             put(f);
         }
-        std::fs::write(root.join("user/game.txt"), root.join("user/games/PPSA01341-app0").to_string_lossy().as_bytes()).unwrap();
+        std::fs::write(root.join("user/game.txt"), b"x").unwrap();
+        let games = vec![root.join("user/library")];
         let own = root.join("prism5-os.exe");
         let paths = Paths::for_exe(&own);
         assert_eq!(paths.layout, Layout::Portable);
@@ -394,7 +404,7 @@ mod tests {
         put("docs/My Games/Demon's Souls/save-backups/b");
         let others = vec![root.join("docs/My Games/Demon's Souls/saves")];
         assert!(any_found(&save_places(&paths, &others)));
-        let o = perform(&paths, &others, false, Some(&own));
+        let o = perform(&paths, &others, false, Some(&own), &games);
         assert!(o.failed.is_empty(), "{:?}", o.failed);
         assert_eq!(o.left.as_deref(), Some(own.as_path()));
         let gone = [
@@ -404,6 +414,7 @@ mod tests {
             "portable.txt",
             "upscalers/libxess.dll",
             "upscalers/sl.dlss.dll",
+            "upscalers/nvngx_dlss.dll.part",
             "user/pcsettings.txt",
             "user/shaders",
             "user/logs",
@@ -415,7 +426,7 @@ mod tests {
             assert!(!root.join(g).exists(), "{g} left");
         }
         // (A folder of an update's name without its marker is not the update's.)
-        let always = ["upscalers/nvngx_dlss.dll", "user/Add-ons/pkg", "user/installed/PPSA01341.txt", "user/mygame.zar", "user/games/PPSA01341-app0/eboot.bin", "PPSA01341-app0/eboot.bin", "game.zar", "notes.txt", "prism5-os.exe", ".prism5-update-x/keep.txt"];
+        let always = ["upscalers/nvngx_dlss.dll", "user/Add-ons/pkg", "user/installed/PPSA01341.txt", "user/mygame.zar", "user/library/readme.txt", "user/games/PPSA01341-app0/eboot.bin", "PPSA01341-app0/eboot.bin", "game.zar", "notes.txt", "prism5-os.exe", ".prism5-update-x/keep.txt"];
         for stays in always.iter().chain(&["user/saves/u/SAVEDATA0PlayerProfile0/USR-DATA", "user/save-backups/b", "user/PS5 Saves (imported 20261125-120000)/SAVEDATA0PlayerProfile0/USR-DATA"]) {
             assert!(root.join(stays).exists(), "{stays} removed");
         }
@@ -423,7 +434,7 @@ mod tests {
         assert!(o.kept[0].contains("docs"), "the note names the save folder in use: {:?}", o.kept);
         // Then the saves too; add-ons, archives and the game's files still stay.
         assert!(root.join("docs/My Games/Demon's Souls/saves/u/SAVEDATA0PlayerProfile0/USR-DATA").exists());
-        let o = perform(&paths, &others, true, Some(&own));
+        let o = perform(&paths, &others, true, Some(&own), &games);
         assert!(o.failed.is_empty(), "{:?}", o.failed);
         for gone in ["user/saves", "user/save-backups", "user/PS5 Saves (imported 20261125-120000)", "docs/My Games/Demon's Souls"] {
             assert!(!root.join(gone).exists(), "{gone} left");

@@ -99,7 +99,8 @@ fn inside(a: &Path, b: &Path) -> bool {
 }
 
 /// Why PriSm5's files cannot go to `to` (from `from`), if they cannot.
-pub fn refuse(from: &Path, to: &Path, game: Option<&Path>, user: &Path) -> Option<String> {
+/// `games`: the games folder, the games installed as apps and the per-game saves folder.
+pub fn refuse(from: &Path, to: &Path, games: &[PathBuf], user: &Path) -> Option<String> {
     if norm(to) == norm(from) {
         return Some(format!("Prepared shaders and logs are already kept in {}.", from.display()));
     }
@@ -109,12 +110,12 @@ pub fn refuse(from: &Path, to: &Path, game: Option<&Path>, user: &Path) -> Optio
     if inside(to, user) || inside(user, to) {
         return Some(format!("{} is the settings folder or lies around it. Choose another folder.", to.display()));
     }
-    if let Some(g) = game {
+    for g in games {
         if inside(to, g) {
-            return Some(format!("{} is inside the game folder. Choose a folder outside it.", to.display()));
+            return Some(format!("{} is inside {}, where your games or their saves are. Choose a folder outside it.", to.display(), g.display()));
         }
         if inside(g, from) {
-            return Some(format!("The game folder is inside {}, so that folder cannot be moved.", from.display()));
+            return Some(format!("Your games or their saves in {} are inside {}, so that folder cannot be moved.", g.display(), from.display()));
         }
     }
     None
@@ -130,9 +131,9 @@ fn is_prism5(p: &Path) -> bool {
     ["shaders", "logs", "runtime"].iter().any(|d| p.join(d).is_dir())
 }
 
-/// The bytes of the files in `p`.
+/// The bytes of the files in `p` (a folder's; a file's own).
 pub fn tree_size(p: &Path) -> u64 {
-    let Ok(rd) = std::fs::read_dir(p) else { return 0 };
+    let Ok(rd) = std::fs::read_dir(p) else { return std::fs::metadata(p).map_or(0, |m| m.len()) };
     rd.flatten()
         .map(|e| match e.file_type() {
             Ok(t) if t.is_dir() => tree_size(&e.path()),
@@ -174,14 +175,18 @@ impl Plan {
     }
 }
 
-/// What picking `picked` would do with the folders of `p`, or why it cannot be done.
-pub fn plan(p: &Paths, picked: &Path) -> Result<Plan, String> {
+/// What picking `picked` would do with the folders of `p`, or why it cannot be done (`games` as
+/// for `refuse`).
+pub fn plan(p: &Paths, picked: &Path, games: &[PathBuf]) -> Result<Plan, String> {
     if !offered(p) {
         return Err("The folder for prepared shaders and logs moves only in an installed copy on Windows.".into());
     }
+    if crate::launch::game_running() {
+        return Err(crate::launch::GAME_RUNS.into());
+    }
     let from = p.cache.clone();
     let (chosen, to) = target(picked);
-    if let Some(why) = refuse(&from, &to, p.chosen_game().as_deref(), &p.user) {
+    if let Some(why) = refuse(&from, &to, games, &p.user) {
         return Err(why);
     }
     if non_empty(&to) {
@@ -281,6 +286,10 @@ pub struct Moved {
 /// copy before its next file (what it made is removed; the files stay where they were). "stopped"
 /// is the error of a stopped move.
 pub fn carry_out(plan: &Plan, user: &Path, progress: &(dyn Fn(Phase, u64, u64) + Sync), cancel: &AtomicBool) -> Result<Moved, String> {
+    // (A game started since the question, from Steam or its own icon, has the files open.)
+    if crate::launch::game_running() {
+        return Err(crate::launch::GAME_RUNS.into());
+    }
     let (from, chosen, to, total, free) = match plan {
         Plan::UseAsIs { chosen, to, .. } => {
             record(user, chosen, to)?;
@@ -352,12 +361,12 @@ mod tests {
         std::fs::create_dir_all(&game).unwrap();
         // (One spelling: case on Windows, a trailing separator, `..`.)
         #[cfg(windows)]
-        assert!(refuse(&from, &d.join("LOCAL").join("prism5\\"), None, &user).is_some());
-        assert!(refuse(&from, &d.join("Game").join("..").join("Local").join("PriSm5"), None, &user).is_some());
-        assert!(refuse(&from, &from.join("PriSm5"), None, &user).is_some());
-        assert!(refuse(&from, &d.join("Roaming").join("PriSm5"), None, &user).is_some());
-        assert!(refuse(&from, &game.join("PriSm5"), Some(&game), &user).is_some());
-        assert!(refuse(&from, &d.join("Other").join("PriSm5"), Some(&game), &user).is_none());
+        assert!(refuse(&from, &d.join("LOCAL").join("prism5\\"), &[], &user).is_some());
+        assert!(refuse(&from, &d.join("Game").join("..").join("Local").join("PriSm5"), &[], &user).is_some());
+        assert!(refuse(&from, &from.join("PriSm5"), &[], &user).is_some());
+        assert!(refuse(&from, &d.join("Roaming").join("PriSm5"), &[], &user).is_some());
+        assert!(refuse(&from, &game.join("PriSm5"), std::slice::from_ref(&game), &user).is_some());
+        assert!(refuse(&from, &d.join("Other").join("PriSm5"), std::slice::from_ref(&game), &user).is_none());
         assert!(inside(&d.join("a").join("b"), &d.join("a")));
         #[cfg(windows)]
         assert!(inside(&d.join("a").join("b"), &d.join("A")));
