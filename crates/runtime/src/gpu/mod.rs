@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 205] = [
+    static ALL: [Tunable; 226] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -252,6 +252,27 @@ pub mod tune {
         Tunable { name: "granule_spans", env: "DS_GRANULE_SPANS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shared_picks", env: "DS_SHARED_PICKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "forward_cp_copies", env: "DS_FORWARD_CP_COPIES", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "picks_span", env: "DS_PICKS_SPAN", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "table_views", env: "DS_TABLE_VIEWS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "learn_tables", env: "DS_LEARN_TABLES", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "open_lengths", env: "DS_OPEN_LENGTHS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "still_reads", env: "DS_STILL_READS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "share_outside", env: "DS_SHARE_OUTSIDE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "gpu_clock", env: "DS_GPU_CLOCK", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "rt_hw", env: "DS_RT_HW", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "mirror_still", env: "DS_MIRROR_STILL", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "noop_ps", env: "DS_NOOP_PS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_chunk", env: "DS_PAR_CHUNK", default: 16, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_wake", env: "DS_PAR_WAKE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "submit_hold_run", env: "DS_SUBMIT_HOLD_RUN", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_cut", env: "DS_PAR_CUT", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "gfx_handshakes", env: "DS_GFX_HANDSHAKES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "skip_free", env: "DS_SKIP_FREE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "eop_marker", env: "DS_EOP_MARKER", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "group_picks", env: "DS_GROUP_PICKS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "open_grow", env: "DS_OPEN_GROW", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "seg_reserve", env: "DS_SEG_RESERVE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "count_cap", env: "DS_COUNT_CAP", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -373,6 +394,189 @@ pub mod tune {
         get(204) != 0
     }
 
+    /// Texture tables with more entries than are bound, read at offsets only the GPU knows, bind
+    /// the entries their programs were seen to use (`tablelearn`); 0: the table's first ones. 2:
+    /// also where the offsets come from more records than are looked at.
+    pub fn learn_tables() -> u64 {
+        get(207)
+    }
+
+    /// A buffer whose length its program reads itself counts as written up to that length, where
+    /// no GPU work still writes it (`Exec::open_written`); 0: up to all that is bound.
+    pub fn open_lengths() -> bool {
+        get(208) != 0
+    }
+
+    /// Programs whose waits for GPU writes never changed a word they read do without (`still`).
+    #[inline]
+    pub fn still_reads() -> bool {
+        get(209) != 0
+    }
+
+    /// Batch-start copies of memory outside front end 2's mirror are shared across batches
+    /// (`precache::shares`).
+    #[inline]
+    pub fn share_outside() -> bool {
+        get(210) != 0
+    }
+
+    /// A steady power state asked of an AMD card (`vk::clocks`): 0 its own, 1 standard, 4 peak.
+    pub fn gpu_clock() -> u64 {
+        get(GPU_CLOCK)
+    }
+
+    /// Ray tests run as the device's instruction where it offers one (`Spec::bvh_hw`); 0: in
+    /// arithmetic. Switching translates the programs that trace anew.
+    pub fn rt_hw() -> bool {
+        get(RT_HW) != 0
+    }
+
+    /// Commands that read guest memory through the page table look at the mirror's chunks only
+    /// when something changed since the last look (`pagetable::point_at_mirror`); 0: always.
+    #[inline]
+    pub fn mirror_still() -> bool {
+        get(MIRROR_STILL) != 0
+    }
+
+    /// Draws nothing comes of the pixel stage of run none (`shaders::ps_addr_run`); 0: whatever
+    /// program the registers hold runs.
+    #[inline]
+    pub fn noop_ps() -> bool {
+        get(NOOP_PS) != 0
+    }
+
+    /// The fewest commands of a parallel run's chunk when `par_min` is low (`cp::par_plan`: a
+    /// third of the run's threshold, not under this). Runs shorter than twice it stay serial.
+    #[inline]
+    pub fn par_chunk() -> usize {
+        (get(PAR_CHUNK) as usize).clamp(2, 64)
+    }
+
+    /// A parallel run wakes the one thread its step is for (`par::Run::direct`): the worker
+    /// whose chunk's turn came, each on a word of its own, and the command processor only for
+    /// a chunk it has to act on (one that stopped, or the run's last). 0: every step wakes all
+    /// the run's waiters through its condition variable, one after another. Read once a run.
+    #[inline]
+    pub fn par_wake() -> bool {
+        get(PAR_WAKE) != 0
+    }
+
+    /// The submission thread keeps the batches it took for at most this many microseconds
+    /// while the graphics queue's parallel run still has chunks to post and the main queue has
+    /// a submission unfinished (`exec::hold_for_more`; `submit_hold` holds only behind two):
+    /// the run's parts then go to Vulkan in one submission, their seams cut
+    /// (`exec::seamless_replay`), instead of one submission a chunk. 0: no such hold.
+    #[inline]
+    pub fn submit_hold_run() -> u64 {
+        get(SUBMIT_HOLD_RUN)
+    }
+
+    /// A graphics run one of whose chunks was dropped at its turn (it read or uploaded over an
+    /// earlier part's write, `par::commit`: recorded by its worker for nothing, then again by
+    /// the command processor while the chunks after it wait) ends before that chunk's first
+    /// command when it is planned again (`Cp::par_plan`): the commands from there are the next
+    /// run's, planned once the writer is submitted. 0: runs end only where the stream ends them.
+    #[inline]
+    pub fn par_cut() -> bool {
+        get(PAR_CUT) != 0
+    }
+
+    /// The graphics queue's parallel runs go on through its own label handshakes, acquires and
+    /// flushes (`cp::gfx_handshakes`).
+    #[inline]
+    pub fn gfx_handshakes() -> bool {
+        get(GFX_HANDSHAKES) != 0
+    }
+
+    /// The title's barriers before dispatches they guard nothing for are left out
+    /// (`Exec::skip_free`). 1: every queue's, and a wait on a label of the batch's own asks for
+    /// the barrier instead of recording it (recorded, it is what most of the barriers that guard
+    /// nothing come right after); 2: the same on the graphics queue alone; 3: every queue's, such
+    /// waits as without the switch. (1 at GTA VI's prison window: 2.4 flips/s instead of
+    /// 12.3, its ray tracing trees built from arguments not there yet, on the compute queues.)
+    #[inline]
+    pub fn skip_free() -> u64 {
+        get(SKIP_FREE)
+    }
+
+    /// End-of-pipe labels written by the GPU's own end-of-pipe event (`exec::eop_marker`).
+    #[inline]
+    pub fn eop_marker() -> bool {
+        get(EOP_MARKER) != 0
+    }
+
+    /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
+    /// 0: each table's own answer, 2: both, compared (the status line counts differences).
+    #[inline]
+    pub fn group_picks() -> u64 {
+        get(GROUP_PICKS)
+    }
+
+    /// How many batch slots' system memory (a snapshot segment and a ring, 2.5 MiB a slot) is set
+    /// aside once, with 144 MiB of upload staging, when the first slot is made (`segreserve`). To
+    /// be set before the start (`DS_SEG_RESERVE`): set later, it is filled then, with the stalls
+    /// it is to avoid. GTA 6 uses ~280. 0: each is allocated at its first use.
+    #[inline]
+    pub fn seg_reserve() -> u64 {
+        get(SEG_RESERVE)
+    }
+
+    /// Their places in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
+    const GPU_CLOCK: usize = 211;
+    const RT_HW: usize = 212;
+    const MIRROR_STILL: usize = 213;
+    const NOOP_PS: usize = 214;
+    const PAR_CHUNK: usize = 215;
+    const PAR_WAKE: usize = 216;
+    const SUBMIT_HOLD_RUN: usize = 217;
+    const PAR_CUT: usize = 218;
+    const GFX_HANDSHAKES: usize = 219;
+    const SKIP_FREE: usize = 220;
+    const EOP_MARKER: usize = 221;
+    const GROUP_PICKS: usize = 222;
+    const OPEN_GROW: usize = 223;
+
+    /// A buffer whose length its program reads itself is bound as long as that length in memory
+    /// now, where it is longer than what such buffers are bound with (`shaders::open_records`); 0:
+    /// with that alone.
+    pub fn open_grow() -> bool {
+        get(OPEN_GROW) != 0
+    }
+    const SEG_RESERVE: usize = 224;
+    /// A V# the program built with a count of all ones from memory is bound with 64 MiB
+    /// (`shaders::believed_count`); 0: to the end of the mapping.
+    pub fn count_cap() -> bool {
+        get(COUNT_CAP) != 0
+    }
+    const COUNT_CAP: usize = 225;
+
+    #[cfg(test)]
+    #[test]
+    fn switches_read_their_own_place() {
+        assert_eq!(ALL[GPU_CLOCK].name, "gpu_clock");
+        assert_eq!(ALL[RT_HW].name, "rt_hw");
+        assert_eq!(ALL[MIRROR_STILL].name, "mirror_still");
+        assert_eq!(ALL[NOOP_PS].name, "noop_ps");
+        assert_eq!(ALL[PAR_CHUNK].name, "par_chunk");
+        assert_eq!(ALL[PAR_WAKE].name, "par_wake");
+        assert_eq!(ALL[SUBMIT_HOLD_RUN].name, "submit_hold_run");
+        assert_eq!(ALL[PAR_CUT].name, "par_cut");
+        assert_eq!(ALL[GFX_HANDSHAKES].name, "gfx_handshakes");
+        assert_eq!(ALL[SKIP_FREE].name, "skip_free");
+        assert_eq!(ALL[EOP_MARKER].name, "eop_marker");
+        assert_eq!(ALL[GROUP_PICKS].name, "group_picks");
+        assert_eq!(ALL[OPEN_GROW].name, "open_grow");
+        assert_eq!(ALL[SEG_RESERVE].name, "seg_reserve");
+        assert_eq!(ALL[COUNT_CAP].name, "count_cap");
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn ring_range_reads_its_own_switches() {
+        assert_eq!((ALL[5].name, ALL[6].name), ("ring_lo", "ring_hi"));
+        assert_eq!(ring_range(), ALL[5].default..ALL[6].default);
+    }
+
     /// Label promises (`Cp::wait`).
     #[inline]
     pub fn promises() -> bool {
@@ -404,7 +608,7 @@ pub mod tune {
 
     #[inline]
     pub fn ring_range() -> std::ops::Range<u64> {
-        get(5)..get(8)
+        get(5)..get(6)
     }
 
     /// Index buffers up to this size are snapshotted into video memory when
@@ -1203,6 +1407,20 @@ pub mod tune {
     #[inline]
     pub fn label_latency() -> std::time::Duration {
         std::time::Duration::from_micros(get(84))
+    }
+
+    /// The words a draw's texture picks were made from are compared a run of them at a time
+    /// (`Reader::picks_unchanged`); 0: each looked up by itself (for A/B).
+    #[inline]
+    pub fn picks_span() -> bool {
+        get(205) != 0
+    }
+
+    /// Stages with tables of textures or null ones bind them from their thread's memos like
+    /// other images (`exec::table_hits`); 0: under the image cache's lock (for A/B).
+    #[inline]
+    pub fn table_views() -> bool {
+        get(206) != 0
     }
 
     /// Pipelines made ahead from learned specs (`gpu::precompile`): 1 learns
@@ -2321,6 +2539,7 @@ pub mod particles;
 pub mod forward;
 pub mod hscensus;
 pub mod par;
+mod parstale;
 pub mod prio;
 pub mod precache;
 pub mod fe2;
@@ -2343,6 +2562,7 @@ pub mod reconv;
 pub mod trcache;
 pub mod pool;
 pub mod lodstats;
+pub mod tablelearn;
 #[cfg_attr(gpu_metal, path = "off/pstats.rs")]
 pub mod pstats;
 pub mod ranges;
@@ -2350,6 +2570,7 @@ pub mod homes;
 pub mod resident;
 #[cfg(gpu_vulkan)]
 pub mod slab;
+mod segreserve;
 pub mod timeline;
 pub mod titlestamps;
 pub mod replay;
@@ -2438,6 +2659,7 @@ pub mod images;
 pub mod png;
 pub mod track;
 pub mod shaders;
+mod still;
 pub mod swizzle_tables;
 pub mod tiling;
 #[cfg_attr(gpu_metal, path = "hal/metal/upscale.rs")]
@@ -3131,7 +3353,7 @@ fn worker(q: &'static Queue, name: &str) {
             }
         }
         timeline::end(&format!("{name} subs"), tl_sub, || format!("sub {} run", batch.index));
-        while let Some((s, buf, addr)) = cp.take_rewind_sub() {
+        while let Some((s, buf, addr, end)) = cp.take_rewind_sub() {
             let Some(k) = kept.iter().position(|x| x.index == s) else {
                 crate::error!("gpu[{name}]: a stretch past a label wait or run was dropped but submission {s} is not kept; going on");
                 break;
@@ -3144,7 +3366,7 @@ fn worker(q: &'static Queue, name: &str) {
             }
             let again: Vec<Kept> = kept[k..].to_vec();
             for (j, x) in again.iter().enumerate() {
-                let from = if j == 0 { Some((buf, addr)) } else { None };
+                let from = if j == 0 { Some((buf, addr, end)) } else { None };
                 run_kept(&mut cp, x, from, name);
                 if cp.rewind_sub_pending() {
                     break;
@@ -3181,13 +3403,13 @@ struct Kept {
 
 /// Runs a kept submission again, from buffer `from.0` at address `from.1`
 /// (a stretch past a label wait was dropped), or whole.
-fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, name: &str) {
+fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64, u64)>, name: &str) {
     cp.submitted_at = Some(k.at);
     cp.sub_index = k.index;
     cp.new_submission();
     let nbufs = k.bufs.len();
     let (mut i, mut at) = match from {
-        Some((b, a)) => (b, Some(a)),
+        Some((b, a, e)) => (b, Some((a, e))),
         None => (0, None),
     };
     while i < nbufs {
@@ -3195,12 +3417,11 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, name: &str) {
         cp.next_in_submission = i + 1 < nbufs;
         cp.cur_buf = i;
         match at.take() {
-            // (Its end too: a run gone past that ended there, nothing left
-            // of the buffer to run; taken for outside, the buffer ran again
-            // from its start.)
-            Some(a) if a >= addr && a <= addr + 4 * size as u64 => cp.run(a, size - ((a - addr) / 4) as u32),
-            Some(a) => {
-                crate::error!("gpu[{name}]: rewind to {a:#x} outside its command buffer {addr:#x}");
+            // (From the place to its region's end, the buffer's or one it chained to
+            // (`Cp::region`); the end itself too: a run gone past that ended there.)
+            Some((a, e)) if a <= e => cp.run(a, ((e - a) / 4) as u32),
+            Some((a, e)) => {
+                crate::error!("gpu[{name}]: rewind to {a:#x} past its region's end {e:#x}");
                 cp.run(addr, size)
             }
             None => cp.run(addr, size),
@@ -3208,9 +3429,9 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, name: &str) {
         if cp.rewind_sub_pending() {
             return;
         }
-        if let Some((j, a)) = cp.take_rewind() {
+        if let Some((j, a, e)) = cp.take_rewind() {
             i = j;
-            at = Some(a);
+            at = Some((a, e));
             continue;
         }
         i += 1;
@@ -3226,7 +3447,7 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, name: &str) {
     // (Recording past a parallel run may go back to an earlier buffer of
     // the submission: `Cp::take_rewind`.)
     let mut i = 0usize;
-    let mut from: Option<u64> = None;
+    let mut from: Option<(u64, u64)> = None;
     {
         while i < nbufs {
             let (addr, size) = batch.bufs[i];
@@ -3248,15 +3469,20 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, name: &str) {
                 }
             }
             match from.take() {
-                Some(a) => cp.run(a, size - ((a - addr) / 4) as u32),
+                // (From the place to its region's end: `Cp::region`.)
+                Some((a, e)) if a <= e => cp.run(a, ((e - a) / 4) as u32),
+                Some((a, e)) => {
+                    crate::error!("gpu[{name}]: rewind to {a:#x} past its region's end {e:#x}");
+                    cp.run(addr, size)
+                }
                 None => cp.run(addr, size),
             }
             if cp.rewind_sub_pending() {
                 return;
             }
-            if let Some((j, a)) = cp.take_rewind() {
+            if let Some((j, a, e)) = cp.take_rewind() {
                 i = j;
-                from = Some(a);
+                from = Some((a, e));
                 continue;
             }
             if let Some(&h) = batch.hashes.get(i) {
@@ -4015,6 +4241,28 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&exec::status());
     s.push_str(&pagetable::status());
     s.push_str(&dmempool::line());
+    s.push_str(&segreserve::line());
+    s.push_str(&still::line());
+    let odd = shaders::ODD_NULLS.load(std::sync::atomic::Ordering::Relaxed);
+    let open = exec::OPEN_WRITTEN.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if open != [0; 2] {
+        s.push_str(&format!("    buffers whose length the GPU reads, written: {} counted up to their length, {} as bound (GPU work still writing the length) (`tune open_lengths`)\n", open[0], open[1]));
+    }
+    let grown = shaders::OPEN_GROWN.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if grown != [0; 2] {
+        s.push_str(&format!("    buffers whose length the GPU reads, longer than they are bound: {} bound up to their length (`tune open_grow`), {} of a length past belief left as they were\n", grown[0], grown[1]));
+    }
+    let merged = exec::ADDRESS_MERGES.load(Ordering::Relaxed);
+    if merged != 0 {
+        s.push_str(&format!("    shadows merged before a program that reads memory at addresses of its own: {merged} times\n"));
+    }
+    let capped = shaders::COUNT_CAPPED.load(Ordering::Relaxed);
+    if capped != 0 {
+        s.push_str(&format!("    buffers whose count in memory was all ones, bound with 64 MiB (`tune count_cap`): {capped}\n"));
+    }
+    if odd != 0 {
+        s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
+    }
     s.push_str(&markers::line());
     s.push_str(&gpures::status());
     s.push_str(&profile_summary());

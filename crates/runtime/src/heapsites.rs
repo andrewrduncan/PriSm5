@@ -316,7 +316,7 @@ pub fn report() {
     }
     #[cfg(target_os = "linux")]
     out.push_str(&c_heap());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     out.push_str(&mi_lines());
     crate::info!("{out}");
 }

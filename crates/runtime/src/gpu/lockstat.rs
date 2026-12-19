@@ -88,10 +88,11 @@ pub fn reset_stats() {
         s.reset();
     }
     super::images::reset_holds();
+    crate::memlock::reset();
 }
 
 /// One status line.
 pub fn status() -> String {
     let parts: Vec<String> = ALL.iter().map(|s| s.part()).collect();
-    format!("    contended global locks (waits, time waited): {}{}\n", parts.join(", "), super::images::holds_part())
+    format!("    contended global locks (waits, time waited): {}{}\n", parts.join(", "), super::images::holds_part()) + &crate::memlock::status()
 }

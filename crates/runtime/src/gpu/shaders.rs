@@ -20,6 +20,71 @@ struct Program {
 static PROGRAMS: Mutex<Option<HashMap<u64, Program>>> = Mutex::new(None);
 static PLANS: Mutex<Option<HashMap<u64, Arc<Plan>>>> = Mutex::new(None);
 static TRANSLATIONS: Mutex<Option<HashMap<(u64, u64), Arc<Translated>>>> = Mutex::new(None);
+
+/// The plans being made now (`plan_once`), with their maker if it is a precompile thread.
+static PLANNING: Mutex<Option<HashMap<u64, Option<isize>>>> = Mutex::new(None);
+static PLANNED: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// The plan `key` of `PLANS`, made by `make` when it is not there: by one thread, the others that
+/// want it meanwhile wait for it. (Several preparations of a new program start together; each
+/// analysed it, for up to half a second: 26 to 41 of the ~280 large programs of GTA VI's opening.)
+/// `make` takes no lock. A waiter raises a precompile thread making it (`precompile::boost`), as
+/// for pipelines: it runs at the lowest priority.
+fn plan_once(key: u64, make: impl FnOnce() -> Plan) -> Arc<Plan> {
+    struct Making(u64);
+    impl Drop for Making {
+        fn drop(&mut self) {
+            if let Some(m) = PLANNING.lock().as_mut() {
+                m.remove(&self.0);
+            }
+            PLANNED.notify_all();
+        }
+    }
+    let mut g = PLANNING.lock();
+    loop {
+        // (With `PLANNING` held: a plan is kept before its maker leaves the set.)
+        if let Some(p) = PLANS.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
+            return p;
+        }
+        match g.get_or_insert_with(HashMap::new).entry(key) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(super::precompile::boostable_thread());
+                break;
+            }
+            std::collections::hash_map::Entry::Occupied(o) => {
+                if let Some(h) = *o.get() {
+                    super::precompile::boost(h);
+                }
+            }
+        }
+        PLANNED.wait(&mut g);
+    }
+    drop(g);
+    let _making = Making(key);
+    let p = Arc::new(make());
+    PLANS.lock().get_or_insert_with(HashMap::new).insert(key, p.clone());
+    p
+}
+
+#[cfg(test)]
+#[test]
+fn a_plan_is_made_once() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    // (A key no program has in the tests.)
+    const KEY: u64 = 0x9137_0000_0000_0001;
+    let made = AtomicU32::new(0);
+    let make = || {
+        made.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        Plan::default()
+    };
+    let plans: Vec<Arc<Plan>> = std::thread::scope(|s| (0..4).map(|_| s.spawn(|| plan_once(KEY, make))).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect());
+    assert_eq!(made.load(Ordering::Relaxed), 1);
+    assert!(plans.iter().all(|p| Arc::ptr_eq(p, &plans[0])));
+    // One that fails leaves the next to make it.
+    assert!(std::panic::catch_unwind(|| plan_once(KEY + 1, || panic!("a test's"))).is_err());
+    plan_once(KEY + 1, Plan::default);
+}
 /// Translations at least this large are logged with their program saved
 /// (`prepare`), once per program address.
 const BIG_SPIRV_WORDS: usize = 40_000;
@@ -623,6 +688,9 @@ pub struct Reader<'a> {
     span_gen: u64,
     /// This preparation's memo of forwarding (`tune::fast_read`).
     fwd: super::forward::Memo,
+    /// What the records of this preparation's tables were read from so far (`PickGroup`; None: not
+    /// asked for, or a table's answer is not to be kept).
+    walked: Option<(Vec<(u64, u64)>, Vec<u32>)>,
 }
 
 thread_local! {
@@ -641,6 +709,9 @@ fn next_tmpl_id() -> u64 {
         v
     })
 }
+
+/// The most records looked at for a draw's table (`Reader::record_picks`).
+const RECORDS: u32 = 1024;
 
 impl<'a> Reader<'a> {
     pub fn new(code_base: u64) -> Reader<'a> {
@@ -661,6 +732,7 @@ impl<'a> Reader<'a> {
             chain_vals: pool::addrs(0),
             span_gen: u64::MAX,
             fwd: super::forward::Memo::new(),
+            walked: None,
         }
     }
 
@@ -678,6 +750,7 @@ impl<'a> Reader<'a> {
             chain_vals: Vec::new(),
             span_gen: u64::MAX,
             fwd: super::forward::Memo::new(),
+            walked: None,
         }
     }
 
@@ -877,14 +950,19 @@ impl<'a> Reader<'a> {
             Prov::PtrHi(ptr, b) => Some(((self.ptr(ptr, user)? + *b as u64) >> 32) as u32),
             // A value the shader computes before using it (`rdna::analysis::Expr`): its leaves
             // and loads read through this reader, so they are tracked like the other words.
-            Prov::Expr(e) => e.eval(&mut ExprReader { rd: self, user, record: 0 }),
-            Prov::Record(_) => rdna::analysis::ExprEnv::leaf(&mut ExprReader { rd: self, user, record: 0 }, p),
+            Prov::Expr(e) => e.eval(&mut ExprReader { rd: self, user, record: FIRST_RECORD }),
+            Prov::Record(_) => rdna::analysis::ExprEnv::leaf(&mut ExprReader { rd: self, user, record: FIRST_RECORD }, p),
             Prov::Unknown | Prov::Table(..) => None,
         }
     }
 }
 
 impl<'a> Reader<'a> {
+    /// The records that `l` may read its offset from.
+    fn record_count(&mut self, l: &'a rdna::analysis::BufLoad, user: &[u32]) -> u32 {
+        l.reg.record().and_then(|w| Some(w.count(self.eval(&w.word1, user)?, self.eval(&w.records, user)?, self.eval(&w.from, user)?))).unwrap_or(0)
+    }
+
     /// The offsets into a table of T#s that the records of a draw's buffer name
     /// (`Plan::table_picks`), in rising order, each once: at most as many as a table binds. An
     /// offset whose T# does not lie in the table is left out.
@@ -893,10 +971,8 @@ impl<'a> Reader<'a> {
     /// stands while every word it was made from does (`RecordPicks`).
     fn record_picks(&mut self, id: (u64, u32), l: &'a rdna::analysis::BufLoad, user: &[u32]) -> Vec<u32> {
         use std::sync::atomic::Ordering::Relaxed;
-        /// The most records looked at for a draw.
-        const RECORDS: u32 = 1024;
         let len = rdna::translate::IMAGE_TABLE_LEN as usize;
-        let n = l.reg.record().and_then(|w| Some(w.count(self.eval(&w.word1, user)?, self.eval(&w.records, user)?))).unwrap_or(0).min(RECORDS);
+        let n = self.record_count(l, user).min(RECORDS);
         let mut env = RecordReader { rd: self, user, record: 0, leaves: Vec::new(), records: Vec::new() };
         let key = env.same_for_all(l).map(|mut k| {
             k.extend([id.0, id.1 as u64, n as u64]);
@@ -910,12 +986,16 @@ impl<'a> Reader<'a> {
         PICK_STATS[0].fetch_add(1, Relaxed);
         if let Some(k) = &key {
             let known = picks_get(hash).filter(|m| m.key == *k).and_then(|m| {
-                if !env.rd.unchanged(&m.reads, &m.words) {
+                if !env.rd.picks_unchanged(&m) {
                     PICK_STATS[2].fetch_add(1, Relaxed);
                     return None;
                 }
                 env.rd.reads.extend_from_slice(&m.reads);
                 env.rd.words.extend_from_slice(&m.words);
+                if let Some((reads, words)) = &mut env.rd.walked {
+                    reads.extend_from_slice(&m.reads);
+                    words.extend_from_slice(&m.words);
+                }
                 Some(m.picks.clone())
             });
             if let Some(p) = known {
@@ -950,10 +1030,95 @@ impl<'a> Reader<'a> {
         let words = std::mem::replace(&mut self.words, before.1);
         self.reads.extend_from_slice(&reads);
         self.words.extend_from_slice(&words);
+        match &mut self.walked {
+            Some((r, w)) if whole && key.is_some() => {
+                r.extend_from_slice(&reads);
+                w.extend_from_slice(&words);
+            }
+            w => *w = None,
+        }
         if let Some(key) = key.filter(|_| whole) {
-            picks_put(hash, RecordPicks { key, reads, words, picks: v.clone() });
+            let runs = read_runs(&reads);
+            picks_put(hash, RecordPicks { key, reads, words, runs, picks: v.clone() });
         }
         v
+    }
+
+    /// What decides the picks of all of a stage's tables beside the records' words (`PickGroup`):
+    /// its leaves' values. None: one cannot be read.
+    fn group_key(&mut self, g: &'a PickGroup, plan_key: u64, user: &[u32]) -> Option<Vec<u64>> {
+        let unread = self.unread.len();
+        let mut k = Vec::with_capacity(g.leaves.len() + 1);
+        k.push(plan_key);
+        for l in &g.leaves {
+            let v = match l {
+                PickLeaf::Word(p) => self.eval(p, user).map(u64::from),
+                PickLeaf::Ptr(p) => self.ptr(p, user),
+            };
+            let Some(v) = v else {
+                // (Perhaps of a branch no record takes: not a read that failed.)
+                self.unread.truncate(unread);
+                return None;
+            };
+            k.push(v);
+        }
+        Some(k)
+    }
+
+    /// The answer kept for a stage's tables under `key` while every word it was made from stands;
+    /// its reads are this preparation's then.
+    fn group_known(&mut self, key: &Vec<u64>, hash: u64) -> Option<Arc<GroupPicks>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        group_note(0);
+        let m = GROUP_PICKS[(hash >> 60) as usize].lock().map.get(&hash).cloned()?;
+        if m.read.key != *key {
+            return None;
+        }
+        if !self.picks_unchanged(&m.read) {
+            GROUP_STATS[2].fetch_add(1, Relaxed);
+            return None;
+        }
+        self.reads.extend_from_slice(&m.read.reads);
+        self.words.extend_from_slice(&m.read.words);
+        // (Written once a frame and entry: the line is shared.)
+        let frame = super::FRAMES.load(Relaxed) as u32;
+        if m.used.load(Relaxed) != frame {
+            m.used.store(frame, Relaxed);
+        }
+        group_note(1);
+        Some(m)
+    }
+
+    /// Whether the words `m` was made from are still the same (`unchanged`), each run of them
+    /// looked up once (`tune picks_span`): draws of GTA VI name their textures in ~150 words
+    /// apart from each other, and asking for each was a sixth of its graphics thread.
+    fn picks_unchanged(&mut self, m: &RecordPicks) -> bool {
+        if !super::tune::picks_span() || super::tune::fast_read() != 1 {
+            return self.unchanged(&m.reads, &m.words);
+        }
+        let (mut at, mut words) = (0, &m.words[..]);
+        for r in &m.runs {
+            let reads = &m.reads[at..r.end];
+            at = r.end;
+            let n: usize = reads.iter().map(|r| (r.1 / 4) as usize).sum();
+            let clear = self.readable(r.lo, r.hi - r.lo) && self.fwd.clear_of(r.lo, r.hi);
+            let same = clear.then(|| same_words(reads, words));
+            // (A copy recorded meanwhile: asked word by word.)
+            match same {
+                Some(rest) if self.fwd.clear_of(r.lo, r.hi) => match rest {
+                    Some(rest) => words = rest,
+                    None => return false,
+                },
+                _ => {
+                    let Some((want, after)) = words.split_at_checked(n) else { return false };
+                    if !self.unchanged(reads, want) {
+                        return false;
+                    }
+                    words = after;
+                }
+            }
+        }
+        true
     }
 
     /// Whether the words at `reads` are still `words`, as this reader would take them.
@@ -965,22 +1130,14 @@ impl<'a> Reader<'a> {
     /// The dwords of a descriptor read whole from a buffer at one run-time offset
     /// (`rdna::analysis::BufLoad`), that offset evaluated once; false: not of that form, or not
     /// readable.
-    fn picked(&mut self, dwords: &'a [Prov], user: &[u32], out: &mut [u32]) -> bool {
-        fn load(p: &Prov) -> Option<&rdna::analysis::BufLoad> {
-            match p {
-                Prov::Expr(e) => match &**e {
-                    rdna::analysis::Expr::Buf(l) => Some(l),
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
-        let Some(first) = load(&dwords[0]) else { return false };
-        let same = |(k, p): (usize, &Prov)| load(p).is_some_and(|l| l.at == first.at.wrapping_add(4 * k as u32) && l.base == first.base && l.reg == first.reg);
-        if !dwords.iter().enumerate().all(same) {
+    ///
+    /// `whole`: that the descriptor is of that form (`picked_whole`), when known.
+    fn picked(&mut self, dwords: &'a [Prov], whole: Option<bool>, user: &[u32], out: &mut [u32]) -> bool {
+        if !whole.unwrap_or_else(|| picked_whole(dwords)) {
             return false;
         }
-        match first.place(4 * dwords.len() as u32, &mut ExprReader { rd: self, user, record: 0 }) {
+        let Some(first) = buf_load(&dwords[0]) else { return false };
+        match first.place(4 * dwords.len() as u32, &mut ExprReader { rd: self, user, record: FIRST_RECORD }) {
             Some(Some(at)) => self.ptr(&first.base, user).is_some_and(|b| self.read_into(b + at as u64, out)),
             Some(None) => {
                 out.fill(0);
@@ -989,6 +1146,59 @@ impl<'a> Reader<'a> {
             None => false,
         }
     }
+}
+
+/// The buffer load a descriptor's dword is.
+fn buf_load(p: &Prov) -> Option<&rdna::analysis::BufLoad> {
+    match p {
+        Prov::Expr(e) => match &**e {
+            rdna::analysis::Expr::Buf(l) => Some(l),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether a descriptor's dwords are read one after the other at one run-time offset
+/// (`Reader::picked`).
+fn picked_whole(dwords: &[Prov]) -> bool {
+    let Some(first) = dwords.first().and_then(buf_load) else { return false };
+    dwords.iter().enumerate().all(|(k, p)| buf_load(p).is_some_and(|l| l.at == first.at.wrapping_add(4 * k as u32) && l.base == first.base && l.reg == first.reg))
+}
+
+/// `ExprReader::record`: the one each word names as read (`RecordWord::first`).
+const FIRST_RECORD: u32 = u32::MAX;
+
+/// Resource `i`'s descriptor words, one by one through `rd` (when not read as one block): the
+/// full path's rules, shared with the lean path's for words it has no rule of its own for
+/// (`shaders_lean`, `DS_LEAN_EXPR`). `whole`: `picked_whole` of it, when known. Err: the word that
+/// could not be resolved.
+pub(super) fn resource_words<'a>(rd: &mut Reader<'a>, plan: &'a rdna::analysis::Plan, i: usize, whole: Option<bool>, user: &[u32], w: &mut [u32; 8]) -> Result<(), usize> {
+    let res = &plan.resources[i];
+    let n = res.dwords.len().min(8);
+    // (A T# picked from an array by the draw's constants: its offset worked out once.)
+    let picked = res.kind == ResKind::Image && matches!(res.dwords[0], Prov::Expr(_));
+    if picked && rd.picked(&res.dwords, whole, user, &mut w[..n]) {
+        return Ok(());
+    }
+    for (k, p) in res.dwords.iter().enumerate() {
+        match rd.eval(p, user) {
+            Some(v) => w[k] = v,
+            // A buffer the program only reaches through a branch, behind a pointer to
+            // nothing: this draw does not take the branch (on the console the read
+            // would fault), so a null descriptor serves.
+            None if plan.conditional.get(i).copied().unwrap_or(false) && matches!(res.kind, ResKind::Buffer | ResKind::Global | ResKind::Sampler) => {
+                *w = [0; 8];
+                break;
+            }
+            None if picked => {
+                *w = [0; 8];
+                break;
+            }
+            None => return Err(k),
+        }
+    }
+    Ok(())
 }
 
 /// `Reader` as the environment of draw-time expressions.
@@ -1003,8 +1213,9 @@ impl<'a> rdna::analysis::ExprEnv<'a> for ExprReader<'_, 'a, '_> {
     fn leaf(&mut self, p: &'a Prov) -> Option<u32> {
         let Prov::Record(w) = p else { return self.rd.eval(p, self.user) };
         // (Past the last record a read gives 0.)
-        let (word1, records) = (self.rd.eval(&w.word1, self.user)?, self.rd.eval(&w.records, self.user)?);
-        let Some(at) = w.place(self.record, word1, records) else { return Some(0) };
+        let (word1, records, from) = (self.rd.eval(&w.word1, self.user)?, self.rd.eval(&w.records, self.user)?, self.rd.eval(&w.from, self.user)?);
+        let record = if self.record == FIRST_RECORD { self.rd.eval(&w.first, self.user)? } else { self.record };
+        let Some(at) = w.place(record, word1, records, from) else { return Some(0) };
         let b = self.rd.ptr(&w.base, self.user)?;
         self.rd.u32(b + at)
     }
@@ -1033,6 +1244,7 @@ struct RecordWords {
     base: u64,
     word1: u32,
     records: u32,
+    from: u32,
     /// The bytes known to be readable.
     span: (u64, u64),
 }
@@ -1045,6 +1257,8 @@ struct RecordPicks {
     key: Vec<u64>,
     reads: Vec<(u64, u64)>,
     words: Vec<u32>,
+    /// `read_runs` of `reads`.
+    runs: Vec<ReadRun>,
     picks: Vec<u32>,
 }
 
@@ -1058,6 +1272,79 @@ impl RecordPicks {
 /// four of it) before it starts again: kept by count only, Demon's Souls' grew by ~8 MiB a minute
 /// for good (their words: tables of thousands of records; leak1 2026-12-19).
 const PICKS_BYTES: usize = 16 << 20;
+
+/// Neighbouring ranges of a list of reads: the span they lie in and where they end in the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadRun {
+    lo: u64,
+    hi: u64,
+    end: usize,
+}
+
+/// `reads` as runs of ranges at most 64 KiB apart: whether a run may be read is asked once.
+fn read_runs(reads: &[(u64, u64)]) -> Vec<ReadRun> {
+    const GAP: u64 = 64 << 10;
+    let mut v: Vec<ReadRun> = Vec::new();
+    for (i, &(a, n)) in reads.iter().enumerate() {
+        match v.last_mut() {
+            Some(r) if a + n + GAP >= r.lo && a <= r.hi + GAP => {
+                r.lo = r.lo.min(a);
+                r.hi = r.hi.max(a + n);
+                r.end = i + 1;
+            }
+            _ => v.push(ReadRun { lo: a, hi: a + n, end: i + 1 }),
+        }
+    }
+    v
+}
+
+/// Whether guest memory holds `words` at `reads` (all of it readable); the words left over.
+fn same_words<'w>(reads: &[(u64, u64)], words: &'w [u32]) -> Option<&'w [u32]> {
+    let mut rest = words;
+    for &(a, n) in reads {
+        let (want, after) = rest.split_at_checked((n / 4) as usize)?;
+        for (j, &w) in want.iter().enumerate() {
+            // SAFETY: readable, as the caller checked.
+            if unsafe { std::ptr::read_volatile((a + 4 * j as u64) as *const u32) } != w {
+                return None;
+            }
+        }
+        rest = after;
+    }
+    Some(rest)
+}
+
+#[cfg(test)]
+mod read_run_tests {
+    use super::*;
+
+    #[test]
+    fn ranges_near_each_other_are_one_run() {
+        let far = 0x100_0000;
+        let v = read_runs(&[(0x1000, 4), (0x1040, 4), (0x800, 8), (far, 4), (far + 64, 4)]);
+        assert_eq!(v, [ReadRun { lo: 0x800, hi: 0x1044, end: 3 }, ReadRun { lo: far, hi: far + 68, end: 5 }]);
+        assert!(read_runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_changed_word_is_seen_wherever_it_lies() {
+        let mut mem: Vec<u32> = (0..64).collect();
+        let at = |m: &Vec<u32>, i: usize| m.as_ptr() as u64 + 4 * i as u64;
+        let reads = [(at(&mem, 0), 8), (at(&mem, 20), 4), (at(&mem, 40), 12)];
+        let words = [0, 1, 20, 40, 41, 42];
+        assert_eq!(same_words(&reads, &words), Some(&[][..]));
+        for i in [1, 20, 42] {
+            let was = std::mem::replace(&mut mem[i], 99);
+            assert_eq!(same_words(&reads, &words), None);
+            mem[i] = was;
+        }
+        // (A word nobody read may change.)
+        mem[21] = 7;
+        assert_eq!(same_words(&reads, &words), Some(&[][..]));
+        // Fewer words than the ranges hold: not the same.
+        assert_eq!(same_words(&reads, &words[..5]), None);
+    }
+}
 
 thread_local! {
     static RECORD_PICKS: std::cell::RefCell<HashMap<u64, Arc<RecordPicks>, std::hash::BuildHasherDefault<super::fx::FxHasher>>> = std::cell::RefCell::new(HashMap::default());
@@ -1112,6 +1399,177 @@ fn picks_put(hash: u64, m: RecordPicks) {
     });
 }
 
+/// What the records' words do not decide of the textures that all tables of a stage name
+/// (`Plan::table_picks`): where the records lie and how many there are, each value once. GTA VI's
+/// materials pick from one table of every texture, through other words of the same few records for
+/// each kind of texture: up to 27 tables a stage, and each read the same descriptors, took a lock
+/// and compared its words (~10 us a pixel stage, 2026-12-19).
+struct PickGroup {
+    leaves: Vec<PickLeaf>,
+}
+
+#[derive(Debug, PartialEq)]
+enum PickLeaf {
+    Word(Prov),
+    Ptr(Ptr),
+}
+
+impl PickGroup {
+    /// None: fewer than two such tables, or a value nothing here reads.
+    fn of(plan: &Plan) -> Option<PickGroup> {
+        let mut pcs: Vec<u32> = plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable && !r.written).filter_map(|r| r.table).filter(|pc| plan.table_picks.contains_key(pc)).collect();
+        pcs.sort_unstable();
+        pcs.dedup();
+        if pcs.len() < 2 {
+            return None;
+        }
+        let mut leaves: Vec<PickLeaf> = Vec::new();
+        let mut known = true;
+        for l in pcs.iter().map(|pc| &plan.table_picks[pc]) {
+            let mut put = |l: PickLeaf| {
+                if !leaves.contains(&l) {
+                    leaves.push(l);
+                }
+            };
+            let mut word = |p: &Prov| match p {
+                Prov::Const(_) => {}
+                Prov::Unknown | Prov::Table(..) | Prov::Expr(_) | Prov::Record(_) => known = false,
+                p => put(PickLeaf::Word(p.clone())),
+            };
+            let mut ptrs: Vec<Ptr> = Vec::new();
+            word(&l.word1);
+            word(&l.records);
+            l.reg.visit(&mut |p, q| {
+                match p {
+                    Some(Prov::Record(w)) => {
+                        word(&w.word1);
+                        word(&w.records);
+                        word(&w.from);
+                        ptrs.push(w.base.clone());
+                    }
+                    Some(p) => word(p),
+                    None => {}
+                }
+                ptrs.extend(q.cloned());
+            });
+            ptrs.into_iter().for_each(|p| put(PickLeaf::Ptr(p)));
+        }
+        known.then_some(PickGroup { leaves })
+    }
+}
+
+/// The picks of all of a stage's tables and what they were read from.
+struct GroupPicks {
+    /// (Its `picks` are empty.)
+    read: RecordPicks,
+    tables: Vec<TablePicks>,
+    /// The frame of its last use.
+    used: std::sync::atomic::AtomicU32,
+}
+
+/// A table by its load: the records its offset may come from, and the offsets they name.
+struct TablePicks {
+    load: u32,
+    records: u32,
+    picks: Vec<u32>,
+}
+
+impl GroupPicks {
+    fn table(&self, load: u32) -> Option<&TablePicks> {
+        self.tables.iter().find(|t| t.load == load)
+    }
+
+    /// About what it takes of memory.
+    fn bytes(&self) -> usize {
+        let r = &self.read;
+        std::mem::size_of::<Self>() + 8 * r.key.len() + 16 * r.reads.len() + 4 * r.words.len() + 24 * r.runs.len() + self.tables.iter().map(|t| std::mem::size_of::<TablePicks>() + 4 * t.picks.len()).sum::<usize>()
+    }
+}
+
+/// A shard of `GROUP_PICKS` and the bytes its entries take.
+struct GroupShard {
+    map: std::collections::BTreeMap<u64, Arc<GroupPicks>>,
+    bytes: usize,
+}
+
+/// What a shard holds at most (32 MiB in all).
+const GROUP_SHARD_BYTES: usize = 2 << 20;
+
+impl GroupShard {
+    /// Adds an entry. A full shard first drops what no draw asked for in the last frames (a title
+    /// that writes its records at a new place each frame leaves the old ones behind), and is
+    /// emptied when that frees less than half of it.
+    fn put(&mut self, hash: u64, m: Arc<GroupPicks>, frame: u32, most: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = m.bytes();
+        if self.bytes + n > most {
+            self.map.retain(|_, e| frame.wrapping_sub(e.used.load(Relaxed)) <= 3);
+            self.bytes = self.map.values().map(|e| e.bytes()).sum();
+            if self.bytes + n > most / 2 {
+                self.map.clear();
+                self.bytes = 0;
+            }
+        }
+        if let Some(old) = self.map.insert(hash, m) {
+            self.bytes -= old.bytes();
+        }
+        self.bytes += n;
+    }
+}
+
+/// `GroupPicks` of every recording thread, in shards by hash.
+static GROUP_PICKS: [Mutex<GroupShard>; 16] = [const { Mutex::new(GroupShard { map: std::collections::BTreeMap::new(), bytes: 0 }) }; 16];
+
+/// [stages asked for, answered as before, not for a changed word, kept, tables that differed from
+/// their own answer (`tune group_picks` 2)].
+static GROUP_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// One more for `GROUP_STATS[k]` (0 or 1), added by the thread in sixty-fours: all recording
+/// threads count here, a few thousand times a frame.
+fn group_note(k: usize) {
+    thread_local! {
+        static N: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+    }
+    N.with(|c| {
+        let mut n = c.get();
+        n[k] += 1;
+        if n[k] == 64 {
+            GROUP_STATS[k].fetch_add(64, std::sync::atomic::Ordering::Relaxed);
+            n[k] = 0;
+        }
+        c.set(n);
+    });
+}
+
+fn group_put(key: Vec<u64>, hash: u64, walked: (Vec<(u64, u64)>, Vec<u32>), tables: Vec<TablePicks>) {
+    let Some((reads, words)) = each_word_once(&walked.0, &walked.1) else { return };
+    let runs = read_runs(&reads);
+    let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed) as u32;
+    let m = Arc::new(GroupPicks { read: RecordPicks { key, reads, words, runs, picks: Vec::new() }, tables, used: std::sync::atomic::AtomicU32::new(frame) });
+    GROUP_PICKS[(hash >> 60) as usize].lock().put(hash, m, frame, GROUP_SHARD_BYTES);
+    GROUP_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Ranges of words read, in rising order, each word once. None: a word was read twice and
+/// changed in between.
+fn each_word_once(reads: &[(u64, u64)], words: &[u32]) -> Option<(Vec<(u64, u64)>, Vec<u32>)> {
+    let at = reads.iter().flat_map(|&(a, n)| (a..a + n).step_by(4));
+    let mut v: Vec<(u64, u32)> = at.zip(words.iter().copied()).collect();
+    v.sort_unstable();
+    v.dedup();
+    if v.windows(2).any(|w| w[0].0 == w[1].0) {
+        return None;
+    }
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for &(a, _) in &v {
+        match ranges.last_mut() {
+            Some(r) if r.0 + r.1 == a => r.1 += 4,
+            _ => ranges.push((a, 4)),
+        }
+    }
+    Some((ranges, v.into_iter().map(|x| x.1).collect()))
+}
+
 /// [draws asked for, answered as before, not for a changed word, records walked].
 static PICK_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
@@ -1121,7 +1579,12 @@ pub(crate) fn record_picks_line() -> String {
     if asked == 0 {
         return String::new();
     }
-    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked\n")
+    let [stages, whole, moved, put, differ] = [0, 1, 2, 3, 4].map(|i| GROUP_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
+    let (held, bytes) = GROUP_PICKS.iter().fold((0, 0), |(n, b), g| {
+        let g = g.lock();
+        (n + g.map.len(), b + g.bytes)
+    });
+    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked; all tables of a stage at once (`tune group_picks`): {stages} stages, {whole} as the last time, {moved} with a changed word, {put} kept, {held} of them now ({} MiB), {differ} tables different from their own answer\n", bytes >> 20)
 }
 
 impl<'a> RecordReader<'_, 'a, '_> {
@@ -1142,6 +1605,7 @@ impl<'a> RecordReader<'_, 'a, '_> {
                     let r = self.record_words(w);
                     put(r.map(|r| r.base));
                     put(r.map(|r| (r.word1 as u64) << 32 | r.records as u64));
+                    put(r.map(|r| r.from as u64));
                 }
                 Some(p) => put(self.leaf(p).map(u64::from)),
                 None => {}
@@ -1165,12 +1629,12 @@ impl<'a> RecordReader<'_, 'a, '_> {
             return v;
         }
         let v = (|| {
-            let (word1, records) = (self.rd.eval(&w.word1, self.user)?, self.rd.eval(&w.records, self.user)?);
+            let (word1, records, from) = (self.rd.eval(&w.word1, self.user)?, self.rd.eval(&w.records, self.user)?, self.rd.eval(&w.from, self.user)?);
             let base = self.rd.ptr(&w.base, self.user)?;
             // (Asked for the whole buffer at once; a part of it alone: word by word.)
             let end = base.saturating_add(records as u64 * ((word1 >> 16 & 0x3FFF) as u64).max(1));
             let span = if end > base && base % 4 == 0 && self.rd.readable(base, end - base) { (base, end) } else { (0, 0) };
-            Some(RecordWords { base, word1, records, span })
+            Some(RecordWords { base, word1, records, from, span })
         })();
         self.records.push((w, v));
         v
@@ -1185,7 +1649,7 @@ impl<'a> rdna::analysis::ExprEnv<'a> for RecordReader<'_, 'a, '_> {
             Prov::Record(w) => {
                 let r = self.record_words(w)?;
                 // (Past the last record a read gives 0.)
-                let Some(at) = w.place(self.record, r.word1, r.records) else { return Some(0) };
+                let Some(at) = w.place(self.record, r.word1, r.records, r.from) else { return Some(0) };
                 let a = r.base + at;
                 if a % 4 == 0 && a >= r.span.0 && a + 4 <= r.span.1 {
                     Some(self.rd.word(a))
@@ -1217,13 +1681,13 @@ fn records_name_their_textures_as_read_one_by_one() {
     let mut mem: Vec<u32> = (0..400u32).map(|i| if i % 4 == 1 { i * 7 % 45 } else { 0xFFFF_FFFF }).collect();
     let base = mem.as_ptr() as u64;
     let user = [base as u32, (base >> 32) as u32, 16 << 16, 100];
-    let number = Prov::Record(Box::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 4, step: 0 }));
+    let number = Prov::Record(rdna::analysis::Shared::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 4, step: 0, from: Prov::Const(0), first: Prov::Const(0) }));
     let l = BufLoad {
         base: Ptr::User(0),
         word1: Prov::Const(32 << 16),
         records: Prov::Const(40),
         at: 0,
-        reg: Expr::Bin(BinOp::Shl, Box::new(Expr::Leaf(number)), Box::new(Expr::Leaf(Prov::Const(5)))),
+        reg: Expr::Bin(BinOp::Shl, rdna::analysis::Shared::new(Expr::Leaf(number)), rdna::analysis::Shared::new(Expr::Leaf(Prov::Const(5)))),
     };
     let reader = || {
         let mut rd = Reader::new(0);
@@ -1250,6 +1714,77 @@ fn records_name_their_textures_as_read_one_by_one() {
         unsafe { std::ptr::write_volatile(mem.as_mut_ptr().add(4 * k + 1), 3) };
     }
     assert_eq!(reader().record_picks((1, 2), &l, &user), [3 * 32]);
+}
+
+#[cfg(test)]
+#[test]
+fn a_stages_tables_are_answered_together() {
+    use rdna::analysis::{BinOp, BufLoad, Expr, RecordWord, Shared};
+    // 50 records of 16 bytes: words 1 and 2 of each are textures' numbers in a table of 40 T#s.
+    let mut mem: Vec<u32> = (0..200u32).map(|i| i * 7 % 37).collect();
+    let base = mem.as_mut_ptr();
+    let user = [base as u64 as u32, (base as u64 >> 32) as u32, 16 << 16, 50];
+    let load = |at: u32| {
+        let w = Prov::Record(Shared::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at, step: 0, from: Prov::Const(0), first: Prov::Const(0) }));
+        BufLoad { base: Ptr::User(0), word1: Prov::Const(32 << 16), records: Prov::Const(40), at: 0, reg: Expr::Bin(BinOp::Shl, Shared::new(Expr::Leaf(w)), Shared::new(Expr::Leaf(Prov::Const(5)))) }
+    };
+    let loads = [load(4), load(8)];
+    let group = PickGroup { leaves: vec![PickLeaf::Word(Prov::User(2)), PickLeaf::Word(Prov::User(3)), PickLeaf::Ptr(Ptr::User(0))] };
+    let reader = || {
+        let mut rd = Reader::new(0);
+        rd.spans[0] = (base as u64, base as u64 + 800);
+        rd
+    };
+    let mut rd = reader();
+    let key = rd.group_key(&group, 0x9_0001, &user).unwrap();
+    assert_eq!(key, [0x9_0001, 16 << 16, 50, base as u64]);
+    let hash = 0x1234_5678_9ABC_DEF0;
+    assert!(rd.group_known(&key, hash).is_none());
+    rd.walked = Some(Default::default());
+    let picks: Vec<Vec<u32>> = (0..2).map(|i| rd.record_picks((0x9_0001, i as u32), &loads[i], &user)).collect();
+    let tables = picks.iter().enumerate().map(|(i, p)| TablePicks { load: i as u32, records: 50, picks: p.clone() }).collect();
+    group_put(key.clone(), hash, rd.walked.take().unwrap(), tables);
+    let mut again = reader();
+    let m = again.group_known(&key, hash).expect("nothing changed");
+    assert_eq!((0..2).map(|i| m.table(i).unwrap().picks.clone()).collect::<Vec<_>>(), picks);
+    assert!(m.table(2).is_none());
+    // The two words of each record are one range.
+    assert_eq!((again.reads.len(), again.words.len()), (50, 100));
+    assert!(reader().group_known(&key[..3].to_vec(), hash).is_none());
+    // A number another record names now; a word no table reads does not matter.
+    unsafe { std::ptr::write_volatile(base.add(4 * 7), 99) };
+    assert!(reader().group_known(&key, hash).is_some());
+    unsafe { std::ptr::write_volatile(base.add(4 * 7 + 2), 99) };
+    assert!(reader().group_known(&key, hash).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn a_full_shard_keeps_what_is_in_use() {
+    let entry = |frame: u32| Arc::new(GroupPicks { read: RecordPicks { key: vec![1], reads: Vec::new(), words: vec![0; 64], runs: Vec::new(), picks: Vec::new() }, tables: Vec::new(), used: std::sync::atomic::AtomicU32::new(frame) });
+    let one = entry(0).bytes();
+    let mut g = GroupShard { map: Default::default(), bytes: 0 };
+    for h in 0..10u64 {
+        // (The first seven are of old frames.)
+        g.put(h, entry(if h < 7 { 1 } else { 100 }), 100, 10 * one);
+    }
+    assert_eq!((g.map.len(), g.bytes), (10, 10 * one));
+    g.put(10, entry(100), 101, 10 * one);
+    assert_eq!((g.map.keys().copied().collect::<Vec<_>>(), g.bytes), (vec![7, 8, 9, 10], 4 * one));
+    g.put(10, entry(101), 101, 10 * one);
+    assert_eq!((g.map.len(), g.bytes), (4, 4 * one));
+    // All of it in use: emptied.
+    (11..17).for_each(|h| g.put(h, entry(101), 101, 10 * one));
+    g.put(20, entry(101), 101, 10 * one);
+    assert_eq!((g.map.len(), g.bytes), (1, one));
+}
+
+#[cfg(test)]
+#[test]
+fn words_read_twice_are_kept_once() {
+    let r = [(0x100, 8), (0x40, 4), (0x104, 8)];
+    assert_eq!(each_word_once(&r, &[1, 2, 9, 2, 3]), Some((vec![(0x40, 4), (0x100, 12)], vec![9, 1, 2, 3])));
+    assert_eq!(each_word_once(&r, &[1, 2, 9, 7, 3]), None);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1568,7 +2103,7 @@ fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
         ps_ctx.extend((0..8).map(|m| CB_COLOR0_INFO + 0x3C * m));
         // (The clip and viewport state `pos_xform` reads: without it every vertex stage prepared
         // from a snapshot missed, and no draw's pipeline was ever made ahead, 2026-12-17.)
-        let vs_ctx: Vec<u32> = vec![VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C];
+        let vs_ctx: Vec<u32> = vec![VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C, PA_CL_VS_OUT_CNTL];
         let cs_sh: Vec<u32> = [CS_PGM_LO, CS_PGM_LO + 1, CS_RSRC2, CS_NUM_THREAD, CS_NUM_THREAD + 1, CS_NUM_THREAD + 2].into_iter().chain(CS_USER_DATA..CS_USER_DATA + 16).collect();
         let mut v = [(vs_sh, vs_ctx), (ps_sh, ps_ctx), (cs_sh, Vec::new())];
         for (sh, ctx) in v.iter_mut() {
@@ -1771,7 +2306,43 @@ fn unbatch_tess_morph_interior() -> bool {
 }
 
 fn cs_batch_enabled(requested: bool, code_hash: u64, unbatch_morph: bool) -> bool {
-    requested && !(unbatch_morph && code_hash == TESS_MORPH_INTERIOR_HASH)
+    requested && !(unbatch_morph && code_hash == TESS_MORPH_INTERIOR_HASH) && !picks_buffer(code_hash)
+}
+
+/// Programs (by code hash) that write a buffer whose V# a record names
+/// (`rdna::analysis::Resource::picked`). Each dispatch binds the V# its own first job names, which
+/// a batch, recorded with its first command's descriptors, does not: they are not batched.
+static PICKS_BUFFER: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static PICKS_BUFFER_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn picks_buffer(code_hash: u64) -> bool {
+    PICKS_BUFFER_N.load(std::sync::atomic::Ordering::Relaxed) != 0 && PICKS_BUFFER.lock().contains(&code_hash)
+}
+
+/// Notes a program of `PICKS_BUFFER`, and logs the first buffers bound for it.
+fn note_picked(code_hash: u64, addr: u64, i: usize, v: &Vsharp) {
+    static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    thread_local! {
+        /// The program this thread noted last.
+        static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    if LAST.with(|l| l.replace(code_hash)) != code_hash && !picks_buffer(code_hash) {
+        let mut g = PICKS_BUFFER.lock();
+        if !g.contains(&code_hash) {
+            g.push(code_hash);
+            PICKS_BUFFER_N.store(g.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    if FULL.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock();
+    FULL.store(seen.len() >= 48, std::sync::atomic::Ordering::Relaxed);
+    if seen.len() < 48 && !seen.contains(&(addr, v.base)) {
+        seen.push((addr, v.base));
+        crate::info!("shaders: {addr:#x} writes buffer {i} as its first job names it: {:#x} stride {} records {} format {}", v.base, v.stride, v.num_records, v.format);
+    }
 }
 
 #[cfg(test)]
@@ -2128,6 +2699,11 @@ fn tmpl_key(spec: &Spec) -> u64 {
     s.code_base = 0;
     let mut h = super::fx::FxHasher::default();
     s.hash(&mut h);
+    // (Which programs trace is known in `prepare` only: without this a program met before a live
+    // switch of `rt_hw` would keep the translation it had.)
+    if bvh_hw() {
+        h.write_u32(0x4256_4857);
+    }
     h.finish() | 1
 }
 
@@ -2150,7 +2726,7 @@ pub(crate) fn seed_formats(code: u64, specs: &[&[ResSpec]]) {
         let mut multi = false;
         for s in specs {
             if let Some(ResSpec::Buffer { format, dst_sel }) = s.get(i) {
-                if *format != 0 && *format != translate::FORMAT_RT {
+                if translate::rt_format_entry(*format as u16) != 0 {
                     let v = (*format as u32) << 16 | *dst_sel as u32;
                     match one {
                         None => one = Some(v),
@@ -2191,6 +2767,27 @@ pub fn with_fmt_rt<T>(f: impl FnOnce() -> T) -> T {
     r
 }
 
+thread_local! {
+    /// Set while `with_scanned` runs.
+    static FMT_SCANNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, a preparation from registers scanned ahead of execution, without noting the formats
+/// it meets (`single_format`): its tables may not be written yet. GTA VI's were not, and what they
+/// held made every formatted buffer of its deferred programs one of several formats, so that the
+/// dispatches themselves decoded formats at run time, in this run and (learned) in the next.
+pub(crate) fn with_scanned<T>(f: impl FnOnce() -> T) -> T {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            FMT_SCANNED.with(|c| c.set(false));
+        }
+    }
+    FMT_SCANNED.with(|c| c.set(true));
+    let _off = Off;
+    f()
+}
+
 /// Whether resource `res` of the program with code `code` can be specialized
 /// to `format` and `dst_sel`: the first pair seen for it, or the same as
 /// before; a different one makes it run-time from now on (every thread). A
@@ -2207,6 +2804,9 @@ fn single_format(code: u64, res: usize, format: u8, dst_sel: u16) -> bool {
     }
     let want = (format as u32) << 16 | dst_sel as u32;
     let key = (code, res);
+    if FMT_SCANNED.with(|c| c.get()) {
+        return FMT_SEEN.read().as_ref().and_then(|m| m.get(&key).copied()).is_none_or(|v| v == want);
+    }
     let local = FMT_LOCAL.with(|l| l.borrow().get(&key).copied());
     let seen = match local {
         Some(v) => v,
@@ -2242,6 +2842,49 @@ fn single_format(code: u64, res: usize, format: u8, dst_sel: u16) -> bool {
 /// in the background (`fmt_later`), by (plan key, spec hash); their count.
 /// Until then their preparations take the run-time variant (`fmt_run_time`).
 static FMT_PENDING: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+/// `DS_BVH_MISS=1` (GTA 6 trick, gta-vo): ray tracing off. Every ray-node test
+/// (`image_bvh*_intersect_ray`, emulated in arithmetic: `rdna::translate::bvh`) answers "nothing
+/// hit" (`Spec::bvh_miss`), so the programs that trace end their walk at once and write their
+/// no-hit results; their outputs stay well defined, where skipping the programs (`DS_SKIP_CS`)
+/// left stale tiles. GTA's three tracing passes cost ~107 ms of GPU time per frame (v104d).
+/// A list of program addresses in hex (`DS_BVH_MISS=1071ddd200,1071e2b800`) does so for those
+/// alone: the rays that light the scene go on while the dearest passes are off. With every ray
+/// missing, GTA's surfaces get no bounced light: rooms and faces out of the sun are black.
+fn bvh_miss(addr: u64) -> bool {
+    static MISS: std::sync::OnceLock<BvhMiss> = std::sync::OnceLock::new();
+    match MISS.get_or_init(|| BvhMiss::parse(&std::env::var("DS_BVH_MISS").unwrap_or_default())) {
+        BvhMiss::All => true,
+        BvhMiss::Of(list) => list.contains(&addr),
+    }
+}
+
+/// What `DS_BVH_MISS` names.
+#[derive(Debug, PartialEq)]
+enum BvhMiss {
+    All,
+    Of(Vec<u64>),
+}
+
+impl BvhMiss {
+    fn parse(v: &str) -> Self {
+        match v.trim() {
+            "1" => BvhMiss::All,
+            v => BvhMiss::Of(v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).filter(|&a| a != 0).collect()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bvh_miss_names_programs() {
+    assert_eq!(BvhMiss::parse("1"), BvhMiss::All);
+    assert_eq!(BvhMiss::parse(""), BvhMiss::Of(vec![]));
+    assert_eq!(BvhMiss::parse("0"), BvhMiss::Of(vec![]));
+    assert_eq!(BvhMiss::parse("0x1071ddd200, 1071e2b800"), BvhMiss::Of(vec![0x10_71dd_d200, 0x10_71e2_b800]));
+}
+
+/// Written null T#s bound as null storage views (`prepare`).
+static NULL_STORES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FMT_PENDING_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Keys whose background making failed: made in place from then on (which
 /// reports the error).
@@ -2870,6 +3513,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         mip_views: super::tune::mip_views(),
         lod_stats: matches!(super::tune::lod_stats(), 3 | 4),
         lod_lean: super::tune::lod_stats() == 4,
+        learn: translate::Learn::No,
         early_tests: false,
         early_ok: false,
         depth_side: Default::default(),
@@ -2880,6 +3524,8 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_miss: false,
+        bvh_hw: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Compute)),
         addresses: batched,
@@ -3025,6 +3671,44 @@ const SG_WAVE_PROGRAMS: &[(u64, &str)] = &[
     (0x7f89_1d6a_4856_4598, "GI reinsert cs 0x10089f4d00"),
 ];
 
+/// The programs that test rays against a tree (`image_bvh*_intersect_ray`), by code hash.
+static TRACING: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+
+thread_local! {
+    /// `TRACING` as this thread has seen it: every full preparation asks.
+    static LOCAL_TRACING: std::cell::RefCell<super::fx::Map<u64, bool>> = std::cell::RefCell::new(super::fx::Map::default());
+}
+
+/// Whether a program tests rays against a tree; noted for `apply_modes`.
+pub(crate) fn traces(code_hash: u64, insts: &[rdna::Inst]) -> bool {
+    LOCAL_TRACING.with(|c| {
+        *c.borrow_mut().entry(code_hash).or_insert_with(|| {
+            *TRACING.lock().get_or_insert_with(HashMap::default).entry(code_hash).or_insert_with(|| insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
+        })
+    })
+}
+
+/// Whether a program is known to test rays (`traces` was asked before, on any thread).
+fn known_to_trace(code_hash: u64) -> bool {
+    LOCAL_TRACING.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(&t) = c.get(&code_hash) {
+            return t;
+        }
+        let t = TRACING.lock().as_ref().and_then(|m| m.get(&code_hash).copied());
+        if let Some(t) = t {
+            c.insert(code_hash, t);
+        }
+        t == Some(true)
+    })
+}
+
+/// Whether ray tests run as the device's instruction (`Spec::bvh_hw`): the device offers it
+/// (`Translation::bvh_intersect_ray`; `DS_RT_HW=0` keeps the arithmetic).
+pub(crate) fn bvh_hw() -> bool {
+    crate::gpu::hal::translation().bvh_intersect_ray && super::tune::rt_hw()
+}
+
 /// A compute program's translation modes as this device takes them (`plain_modes`): per lane
 /// (with its lane votes), without lockstep, as subgroup waves, with per-subgroup appends. Also for
 /// the specs earlier sessions kept (`precompile::exact_work`): a preparation on a device whose modes
@@ -3047,6 +3731,7 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     // Where the device's subgroups can be a program's waves, programs that would need lockstep
     // run each wave as one (the translator decides per program).
     spec.wave_sg64 = spec.stage == rdna::translate::Stage::Compute && crate::gpu::hal::translation().wave64_compute;
+    spec.bvh_hw = !spec.bvh_miss && bvh_hw() && known_to_trace(code_hash);
 }
 
 /// Whether every compute program runs in the mode the translator picks from its code alone, the
@@ -3176,6 +3861,7 @@ fn note_append(addr: u64, insts: &[rdna::Inst], hash: u64) {
 /// fog scatter per lane, the GI reinsert as subgroup waves: the largest, 1-5 s compiles) never
 /// matched a dispatch.
 pub(crate) fn note_program(code: &[u32], insts: &[rdna::Inst], hash: u64) {
+    traces(hash, insts);
     note_per_lane(0, code, hash);
     note_append(0, insts, hash);
 }
@@ -3316,15 +4002,23 @@ fn touch_test_wanted() -> bool {
     marks_wanted() && super::fe2::wanted()
 }
 
-/// Resolves and translates the pixel shader bound on `cp`.
+/// `DS_PROFILE_PS_TESTS=1` with `DS_PROFILE_GPU=1` (diagnosis): when each draw's depth tests run
+/// (`exec::note_ps_tests`). Its pixel stages are prepared the long way, under one lock: a profile
+/// with it says nothing of what preparing them takes.
+fn ps_tests_census() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::exec::profiling_on() && std::env::var("DS_PROFILE_PS_TESTS").ok().as_deref() == Some("1"))
+}
+
 /// `DS_MRTZ_CENSUS=1` (diagnosis; `prepare_ps`).
 fn mrtz_census() -> bool {
     static MRTZ_CENSUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MRTZ_CENSUS.get_or_init(|| std::env::var("DS_MRTZ_CENSUS").ok().as_deref() == Some("1"))
 }
 
+/// Resolves and translates the pixel shader bound on `cp`.
 pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
-    if super::tune::r2() && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && !super::exec::profiling_on() && !mrtz_census() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
+    if super::tune::r2() && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && !ps_tests_census() && !mrtz_census() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
         return prepare_ps_r2(cp);
     }
     prep_warm(|| prepare_ps(cp));
@@ -3356,8 +4050,8 @@ pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         }
     }
     let mut spec = ps_spec(addr, rsrc2, &ctx);
-    // Profile (`DS_PROFILE_GPU=1`): when the draw's depth tests run.
-    if super::exec::profiling_on() {
+    // `DS_PROFILE_PS_TESTS=1` (profiles): when the draw's depth tests run.
+    if ps_tests_census() {
         let class = if spec.early_tests {
             0
         } else if translate::writes_memory(&insts) {
@@ -3381,8 +4075,8 @@ pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
 
 /// The pixel stage's registers its specialization depends on (`ps_spec`), in
 /// a fixed order (R2's template key): SPI_PS_IN_CONTROL, its inputs'
-/// SPI_PS_INPUT_CNTL_n, SPI_SHADER_COL_FORMAT, the CB_COLORn_INFO number
-/// types, SPI_PS_INPUT_ADDR and `early_ok`'s depth and stencil state.
+/// SPI_PS_INPUT_CNTL_n, SPI_SHADER_COL_FORMAT, the CB_COLORn_INFO formats,
+/// number types and component swaps, SPI_PS_INPUT_ADDR and `early_ok`'s depth and stencil state.
 const PS_KEY_MAX: usize = 52;
 
 fn ps_key<R: RegRead + ?Sized>(cp: &R, k: &mut [u32; PS_KEY_MAX]) -> usize {
@@ -3396,7 +4090,12 @@ fn ps_key<R: RegRead + ?Sized>(cp: &R, k: &mut [u32; PS_KEY_MAX]) -> usize {
     k[n] = cp.ctx(SPI_SHADER_COL_FORMAT);
     n += 1;
     for m in 0..8u32 {
-        k[n] = cp.ctx(CB_COLOR0_INFO + 0x3C * m) & (7 << 8);
+        // FORMAT, NUMBER_TYPE and COMP_SWAP: the class and the channel order of its exports
+        // (`MrtSpec::swizzle`, `images::cb_perm`). (Checked: with the number type alone, GTA VI's
+        // interface programs drawing both to its RGBA layer and to an R8 clip mask with ALT_REV
+        // reused the layer's order, the mask took red instead of alpha, and every clipped list
+        // in the settings menus was blank.)
+        k[n] = cp.ctx(CB_COLOR0_INFO + 0x3C * m) & (0x1F << 2 | 7 << 8 | 3 << 11);
         n += 1;
     }
     for a in [SPI_PS_INPUT_ADDR, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_STENCIL_CONTROL, DB_ALPHA_TO_MASK] {
@@ -3611,6 +4310,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         mip_views: super::tune::mip_views(),
         lod_stats: matches!(super::tune::lod_stats(), 3 | 4),
         lod_lean: super::tune::lod_stats() == 4,
+        learn: translate::Learn::No,
         early_tests: ctx(DB_SHADER_CONTROL) & (1 << 12) != 0,
         early_ok: early_ok(ctx),
         depth_side: depth_side(ctx),
@@ -3621,6 +4321,8 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_miss: false,
+        bvh_hw: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Fragment)),
         addresses: batched,
@@ -3837,7 +4539,7 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
     prep_lap(1);
-    let pos_xform = super::exec::draw::pos_xform(cp.ctx(0x28818), cp.ctx(0x28810), cp.ctx(0x2843C));
+    let pos_xform = vertex_xform(cp);
     let mut spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform);
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
@@ -3862,7 +4564,7 @@ struct NggTmpl {
     tune_gen: u64,
     regs: u64,
     /// `Spec::pos_xform` of the draw it was made for.
-    pos_xform: u8,
+    pos_xform: u32,
     insts: Option<Arc<Local<Vec<rdna::Inst>>>>,
     code_hash: u64,
     spec: Option<Box<Spec>>,
@@ -3893,7 +4595,7 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let regs = crate::hle::libs::agc::shader_registrations();
     // (The window transform's part the stage applies: PA_CL_VTE_CNTL, PA_CL_CLIP_CNTL, the
     // viewport's X scale.)
-    let pos_xform = super::exec::draw::pos_xform(cp.ctx(0x28818), cp.ctx(0x28810), cp.ctx(0x2843C));
+    let pos_xform = vertex_xform(cp);
     let set = ((addr >> 8) ^ (addr >> 19)) as usize & (NGG_TMPL_SLOTS / TMPL_WAYS - 1);
     let slot = NGG_TMPLS.with(|t| {
         let t = t.borrow();
@@ -4001,8 +4703,26 @@ fn mesh_wanted(addr: u64, n: usize) -> bool {
     on
 }
 
-fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform: u8) -> Spec {
+/// The vertices' exports beside the position: point size, layer, distances.
+const PA_CL_VS_OUT_CNTL: u32 = 0x2881C;
+
+/// `Spec::pos_xform` for the state of `cp`: the window transform's part, and the distances that
+/// clip or cull (`translate::clip_bits`) where the device has both.
+fn vertex_xform<R: RegRead + ?Sized>(cp: &R) -> u32 {
+    let x = super::exec::draw::pos_xform(cp.ctx(0x28818), cp.ctx(0x28810), cp.ctx(0x2843C));
+    let clip = translate::clip_bits(cp.ctx(PA_CL_VS_OUT_CNTL));
+    if clip != 0 && CLIP_DISTANCES.load(std::sync::atomic::Ordering::Relaxed) { x | clip } else { x }
+}
+
+/// Whether the device takes clip and cull distances (set when it is made; `DS_CLIP_DISTANCES=0`:
+/// off).
+pub static CLIP_DISTANCES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform: u32) -> Spec {
     let user_sgprs = user_count(rsrc2);
+    // (The distances only for a program that exports more than its position.)
+    let more = insts.iter().any(|i| i.enc == rdna::Enc::Exp && matches!(i.exp_target(), 13..=15));
+    let pos_xform = if more { pos_xform } else { pos_xform & 0xFF };
     let (ps_inputs, resources) = spec_vecs();
     let mut spec = Spec {
         stage: Stage::Vertex,
@@ -4032,6 +4752,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         mip_views: super::tune::mip_views(),
         lod_stats: matches!(super::tune::lod_stats(), 3 | 4),
         lod_lean: super::tune::lod_stats() == 4,
+        learn: translate::Learn::No,
         early_tests: false,
         early_ok: false,
         depth_side: Default::default(),
@@ -4042,6 +4763,8 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_miss: false,
+        bvh_hw: false,
         base_instance_sgpr: BASE_INSTANCE.with(|c| c.get()).map(|k| 8 + k),
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Vertex)),
         addresses: batched_draw_now(),
@@ -4089,6 +4812,43 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
 /// Program address of the pixel shader in a register view.
 pub fn ps_addr_of<R: RegRead + ?Sized>(r: &R) -> u64 {
     ((r.sh(PS_PGM_LO) as u64) | ((r.sh(PS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8
+}
+
+/// Whether a draw with these registers runs its pixel stage: it writes a color (CB_TARGET_MASK,
+/// CB_SHADER_MASK), or DB_SHADER_CONTROL says that the program exports depth, stencil or a sample
+/// mask (bits 0-2, 8), can kill (6) or cover (7), or runs though nothing comes of it (9
+/// EXEC_ON_HIER_FAIL, 10 EXEC_ON_NOOP: set for programs that write memory), or alpha makes the
+/// coverage. Otherwise the hardware leaves the stage out, and the program registers may still hold
+/// the pass before's: GTA VI marks a room's pixels in the stencil with no program of its own, and
+/// where the one left over discarded, the room lost its lamps.
+fn ps_runs(target_mask: u32, shader_mask: u32, db_shader: u32, alpha_to_mask: u32) -> bool {
+    target_mask & shader_mask != 0 || db_shader & 0x7C7 != 0 || alpha_to_mask & 1 != 0
+}
+
+/// Program address of the pixel shader a draw with these registers runs (0: none, `ps_runs`).
+pub fn ps_addr_run<R: RegRead + ?Sized>(r: &R) -> u64 {
+    if super::tune::noop_ps() && !ps_runs(r.ctx(0x28238), r.ctx(0x2823C), r.ctx(DB_SHADER_CONTROL), r.ctx(DB_ALPHA_TO_MASK)) {
+        return 0;
+    }
+    ps_addr_of(r)
+}
+
+#[cfg(test)]
+mod noop_ps_tests {
+    /// The registers of GTA VI's draws: the room's stencil pass with a discarding program left
+    /// over, the light binning that writes memory, a depth export, alpha-tested depth, color.
+    #[test]
+    fn a_draw_nothing_comes_of_runs_no_pixel_stage() {
+        use super::ps_runs;
+        assert!(!ps_runs(0, 0, 0, 0xAA00));
+        assert!(!ps_runs(0xF, 0, 0x10, 0xAA00), "the order of the tests is no reason");
+        assert!(ps_runs(0, 0, 0x20600, 0xAA00));
+        assert!(ps_runs(0, 0, 0x1410, 0xAA00));
+        assert!(ps_runs(0, 0, 1, 0xAA00));
+        assert!(ps_runs(0, 0, 0x50, 0xAA00));
+        assert!(ps_runs(0xF, 0xF, 0, 0xAA00));
+        assert!(ps_runs(0, 0, 0, 0xAA01));
+    }
 }
 
 /// Program address of the NGG (vertex) shader in a register view.
@@ -4183,6 +4943,23 @@ pub fn gpu_chain_ranges(code_base: u64, plan: &Plan, spec: &Spec, user: &[u32], 
     }
     reads.extend_from_slice(&rd.reads);
     Ok(())
+}
+
+/// The records of buffer `i`, whose length the program of `p` reads itself (`Plan::lengths`), by the
+/// words there now, and where those lie.
+pub(crate) fn open_length(p: &Prepared, plan: &Plan, i: usize) -> Option<(u32, Vec<(u64, u64)>)> {
+    open_length_at(p.addr, plan, i, &p.user)
+}
+
+/// `open_length` of the program at `addr` with the user data `user`.
+fn open_length_at(addr: u64, plan: &Plan, i: usize, user: &[u32]) -> Option<(u32, Vec<(u64, u64)>)> {
+    let lengths = plan.lengths.get(i).filter(|l| !l.is_empty())?;
+    let mut rd = Reader::new(addr);
+    let mut most = 0;
+    for l in lengths {
+        most = most.max(rd.eval(l, user)?);
+    }
+    Some((most, rd.reads))
 }
 
 pub fn read_sources(p: &Prepared) -> Vec<(String, u64, u64)> {
@@ -4326,6 +5103,8 @@ fn user_deps(plan: &rdna::analysis::Plan) -> u32 {
                 walk_ptr(&w.base, m);
                 walk(&w.word1, m);
                 walk(&w.records, m);
+                walk(&w.from, m);
+                walk(&w.first, m);
             }
             Prov::Mem(ptr, _) | Prov::PtrLo(ptr, _) | Prov::PtrHi(ptr, _) => walk_ptr(ptr, m),
             Prov::Expr(e) => e.visit(&mut |leaf, ptr| {
@@ -4516,10 +5295,11 @@ thread_local! {
 /// resource, all past 64). Other buffers keep them out of their spec: one
 /// translation whatever the title's descriptors hold there (and a spec a
 /// shader object alone can give, `guess_compute_spec`).
+///
+/// (Until 2026-12-18 a program of more than 64 resources had every buffer marked. GTA VI's
+/// deferred programs have 96 to 135: whatever the format bits of their raw buffers held, unwritten
+/// tables' words included, keyed another 700k-word pipeline, up to 25 of one program in a run.)
 fn format_resources(insts: &[rdna::Inst], plan: &Plan) -> u64 {
-    if plan.resources.len() > 64 {
-        return u64::MAX;
-    }
     let mut m = 0u64;
     for i in insts {
         let Some(n) = i.name() else { continue };
@@ -4542,8 +5322,11 @@ fn format_resources(insts: &[rdna::Inst], plan: &Plan) -> u64 {
 pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resources: &mut [ResSpec]) {
     let d3 = d3_resources(insts, plan);
     let (only2d, only2da) = if dim_by_instructions() { d2_resources(insts, plan) } else { (0, 0) };
+    let formats = format_resources(insts, plan);
     for (i, r) in resources.iter_mut().enumerate() {
         match *r {
+            // (A raw buffer's format is not read: specs learned when it was kept.)
+            ResSpec::Buffer { .. } if formats & (1 << i.min(63)) == 0 => *r = ResSpec::Buffer { format: 0, dst_sel: 0 },
             // (A program's one format kept, as preparations keep it:
             // `seed_formats` from its learned specs.)
             ResSpec::Buffer { format, dst_sel } if format != 0 && format != translate::FORMAT_RT && translate::rt_format_entry(format as u16) != 0 => {
@@ -4568,8 +5351,13 @@ pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resource
 /// cube or 2D-array instructions, 1D images by 1D ones. Stores written before 2026-12-17 hold specs
 /// taken from reused descriptor tables (`compile::run_batched_rt`), and the driver's compiler
 /// crashed on a program made for one.
+///
+/// Nor can a buffer whose format is read have one that does not exist: GTA VI's dispatches scanned
+/// ahead of execution (`compile::run`) find their tables not written yet.
 pub(crate) fn learned_fits(insts: &[rdna::Inst], plan: &Plan, resources: &[ResSpec]) -> bool {
-    insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).all(|i| {
+    let formats = format_resources(insts, plan);
+    let known = |f: u8| f == 0 || f == translate::FORMAT_RT || rdna::format::gfx10(f as u16).is_some();
+    resources.iter().enumerate().all(|(i, r)| !matches!(r, ResSpec::Buffer { format, .. } if formats & (1 << i.min(63)) != 0 && !known(*format))) && insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).all(|i| {
         let Some(&(r, _)) = plan.inst_res.get(&i.pc) else { return true };
         match resources.get(r) {
             Some(ResSpec::Image { dim, .. }) if plan.resources.get(r).is_some_and(|x| x.kind == ResKind::Image) => dim_fits(i.mimg_dim(), *dim),
@@ -4578,13 +5366,70 @@ pub(crate) fn learned_fits(insts: &[rdna::Inst], plan: &Plan, resources: &[ResSp
     })
 }
 
+/// `learned_fits` of a compute stage prepared from registers scanned ahead.
+pub(crate) fn scanned_fits(p: &Prepared, user_sgprs: u16) -> bool {
+    stage_plan(p.addr, user_sgprs, 0).map_or(true, |(insts, plan, _)| {
+        // (No format but a swizzle: no null V#, and none a title makes.)
+        let odd = p.tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: 0, dst_sel } if *dst_sel != 0));
+        !odd && learned_fits(&insts, &plan, &p.tr.spec.resources)
+    })
+}
+
+#[test]
+fn scans_leave_formats_alone() {
+    let code = 0x5CA4_0001;
+    assert!(with_scanned(|| single_format(code, 0, 109, 568)), "nothing seen yet");
+    assert!(single_format(code, 0, 20, 516), "the dispatch's is the first");
+    assert!(!with_scanned(|| single_format(code, 0, 109, 568)));
+    assert!(single_format(code, 0, 20, 516), "and stays the one");
+    assert!(!single_format(code, 0, 5, 4) && !single_format(code, 0, 20, 516), "a dispatch's second one counts");
+}
+
+#[test]
+fn raw_buffers_keep_no_format_past_64_resources() {
+    use rdna::analysis::{analyze, Prov, Resource};
+    // `buffer_load_dword` and `buffer_load_format_x` of two V#s in user data.
+    let words = [0xe030_2000u32, 0x8000_0000, 0xe000_2000, 0x8001_0100, 0xbf81_0000];
+    let insts = rdna::decode_program(&words).unwrap();
+    let mut plan = analyze(&insts, 8, 0);
+    assert!(plan.errors.is_empty() && plan.resources.len() == 2, "{:?}", plan.errors);
+    assert_eq!(format_resources(&insts, &plan), 0b10);
+    let more: Vec<Resource> = (0..70).map(|k| Resource { dwords: vec![Prov::Const(k)], ..plan.resources[0].clone() }).collect();
+    plan.resources.extend(more);
+    assert_eq!(format_resources(&insts, &plan), 0b10, "the same with 72 resources");
+    let buffer = |format, dst_sel| ResSpec::Buffer { format, dst_sel };
+    let mut keyed = vec![buffer(109, 568), buffer(0, 0)];
+    key_learned(1, &insts, &plan, &mut keyed);
+    assert_eq!(keyed, [buffer(0, 0), buffer(0, 0)]);
+    assert!(learned_fits(&insts, &plan, &[buffer(109, 568), buffer(20, 516)]), "the raw one's is not read");
+    assert!(!learned_fits(&insts, &plan, &[buffer(0, 0), buffer(109, 568)]), "no such format");
+    assert_eq!((low_bit(63), low_bit(64), low_bit(120)), (1 << 63, 0, 0));
+}
+
 /// `learned_fits` for an instruction's DIM field.
 fn dim_fits(inst: u32, dim: ImageDim) -> bool {
     match dim {
-        ImageDim::Cube => matches!(inst, 3 | 5),
+        ImageDim::Cube | ImageDim::CubeArray => matches!(inst, 3 | 5),
+        ImageDim::D2Msaa | ImageDim::D2MsaaArray => matches!(inst, 6 | 7),
         ImageDim::D1 | ImageDim::D1Array => matches!(inst, 0 | 4),
         _ => true,
     }
+}
+
+/// The first image bound as a kind its instructions cannot address sensibly (resource, DIM field,
+/// kind): 2D instructions on a cube, 3D or 1D image, or 3D ones on anything but 3D and 2D.
+fn odd_image(insts: &[rdna::Inst], plan: &Plan, resources: &[ResSpec]) -> Option<(usize, u32, ImageDim)> {
+    insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).find_map(|i| {
+        let &(r, _) = plan.inst_res.get(&i.pc)?;
+        let Some(ResSpec::Image { dim, .. }) = resources.get(r) else { return None };
+        let inst = i.mimg_dim();
+        let odd = match inst {
+            1 | 5 => matches!(dim, ImageDim::D3 | ImageDim::D1 | ImageDim::D1Array) || inst == 1 && matches!(dim, ImageDim::Cube | ImageDim::CubeArray),
+            2 => !matches!(dim, ImageDim::D3 | ImageDim::D2 | ImageDim::D3OrD2),
+            _ => false,
+        };
+        odd.then_some((r, inst, *dim))
+    })
 }
 
 #[test]
@@ -4592,8 +5437,16 @@ fn learned_images_fit_their_instructions() {
     assert!(dim_fits(3, ImageDim::Cube) && dim_fits(5, ImageDim::Cube), "a cube, and its faces as an array");
     assert!(!dim_fits(1, ImageDim::Cube), "2D coordinates name no face: the crash of 2026-12-17");
     assert!(!dim_fits(1, ImageDim::D1) && !dim_fits(2, ImageDim::D1Array));
+    assert!(!dim_fits(1, ImageDim::CubeArray) && !dim_fits(1, ImageDim::D2MsaaArray) && dim_fits(7, ImageDim::D2MsaaArray));
     assert!(dim_fits(0, ImageDim::D1) && dim_fits(4, ImageDim::D1Array));
     assert!([ImageDim::D2, ImageDim::D2Array, ImageDim::D3].iter().all(|&d| (0..6).all(|i| dim_fits(i, d))), "left to the translation, as before");
+}
+
+/// (The preparation's and the lean preparation's bit of resource `i` in these masks and
+/// `d3_resources`'s: none past 64. They took resource 63's for all of those until 2026-12-18, so a
+/// 2D array there was bound as its first layer wherever resource 63 was a 2D texture.)
+fn low_bit(i: usize) -> u64 {
+    if i < 64 { 1 << i } else { 0 }
 }
 
 /// The resources of `plan` its image instructions address only as 2D, and those they address
@@ -4631,6 +5484,125 @@ fn open_bytes() -> u32 {
     *N.get_or_init(|| std::env::var("DS_OPEN_BUFFER_KIB").ok().and_then(|v| v.parse().ok()).unwrap_or(4096u32).clamp(4, 1 << 18) << 10)
 }
 
+/// Buffers whose length their program reads, longer than `open_bytes` by the words in memory:
+/// [bound up to that length, of a length past `OPEN_MOST`] (status).
+pub(crate) static OPEN_GROWN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The longest such buffer believed: memory not written yet may name any length.
+const OPEN_MOST: u64 = 64 << 20;
+
+/// The records buffer `i`, whose length the program reads itself (`Resource::open`), is bound with:
+/// `open_bytes` of them, or its length by the words in memory now where that is more. GTA VI
+/// refits trees of 5 and 6 MB: bound with 4 MiB, the end of their lists of triangles was never
+/// written, and the program that walks those lists up to a mark on the last entry did not end.
+/// (The words are no read of the stage's: work that still writes them is not waited for. They can
+/// only make the binding longer.)
+fn open_records(addr: u64, plan: &Plan, i: usize, user: &[u32], stride: u32) -> u32 {
+    let least = open_bytes() / stride.max(1);
+    let there = if super::tune::open_grow() { open_length_at(addr, plan, i, user).map_or(0, |l| l.0) } else { 0 };
+    let n = grown_records(least, there, stride);
+    if there > least {
+        OPEN_GROWN[(n == least) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    n
+}
+
+/// V#s bound with `OPEN_MOST` because their count, a word of memory, was all ones (status).
+pub(crate) static COUNT_CAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The records of a V# (resource `i`) with a count of all ones: `OPEN_MOST`'s worth where the
+/// program built the V# and took the count from memory, else as it is. GTA VI's ray tracing library
+/// makes V#s whose stride it knows and whose count stands in a tree's header: with all ones there,
+/// each reached to the end of the mapping, and the mirror backed 2 GB of video memory for it, again
+/// each time it had been trimmed (v159a-c, 2026-12-19). A V# loaded whole, or with that count as a
+/// constant (a compiler's pointer without bounds) or made of the draw's own words, keeps it.
+/// `tune count_cap 0`: all do.
+#[cold]
+fn believed_count(addr: u64, plan: &Plan, i: usize, user: &[u32], v: &Vsharp) -> u32 {
+    let whole = plan.blocks.get(i).copied().unwrap_or(false);
+    let Some(count) = plan.resources[i].dwords.get(2).filter(|p| !whole && from_memory(p)) else { return v.num_records };
+    if v.stride == 0 || !super::tune::count_cap() {
+        return v.num_records;
+    }
+    let nth = COUNT_CAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // (Once per program and resource, whether the card still writes that word: then the count was
+    // read too early. And each time it does, up to 40.)
+    static TOLD: Mutex<Option<HashMap<(u64, usize), ()>>> = Mutex::new(None);
+    static EARLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // (Looked at for the first 4096, then one in 64: later programs are still named.)
+    if nth >= 4096 && nth % 64 != 0 {
+        return (OPEN_MOST / v.stride as u64) as u32;
+    }
+    let first = TOLD.lock().get_or_insert_with(HashMap::new).insert((addr, i), ()).is_none();
+    let early = EARLY.load(std::sync::atomic::Ordering::Relaxed) < 40;
+    if first || early {
+        let mut rd = Reader::new(addr);
+        let now = rd.eval(count, user);
+        let busy = rd.reads.iter().find_map(|&(a, n)| super::exec::pending_writes(a, n));
+        if busy.is_some() {
+            EARLY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if !first {
+            return (OPEN_MOST / v.stride as u64) as u32;
+        }
+        crate::info!(
+            "shaders: program {addr:#x} resource {i} at {:#x}, stride {}: its count in memory is all ones (read again: {now:x?}, from {:x?}; {}): bound with {} MiB",
+            v.base,
+            v.stride,
+            rd.reads.last(),
+            busy.map_or("no submitted batch writes it, one being recorded may".to_string(), |s| format!("batch {s} still writes it")),
+            OPEN_MOST >> 20
+        );
+    }
+    (OPEN_MOST / v.stride as u64) as u32
+}
+
+/// Whether a word comes from memory: not from the program's constants and the draw's words alone.
+fn from_memory(p: &Prov) -> bool {
+    match p {
+        Prov::Mem(..) => true,
+        Prov::Expr(e) => {
+            let mut mem = false;
+            e.visit(&mut |leaf, ptr| mem |= ptr.is_some() || matches!(leaf, Some(Prov::Mem(..))));
+            mem
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_counts_from_memory_are_doubted() {
+    use rdna::analysis::{BinOp, Expr, Shared};
+    let with = |p: Prov| {
+        let c = Expr::Leaf(Prov::Const(2));
+        Prov::Expr(Shared::new(Expr::Bin(BinOp::Shr, Shared::new(Expr::Leaf(p)), Shared::new(c))))
+    };
+    let count = || Prov::Mem(Ptr::Pair(4, 5, 0), 88);
+    assert!(from_memory(&count()));
+    assert!(from_memory(&with(count())));
+    assert!(!from_memory(&Prov::Const(u32::MAX)));
+    assert!(!from_memory(&Prov::User(2)));
+    assert!(!from_memory(&with(Prov::User(2))));
+}
+
+/// `least` records, or `there` (by the words in memory) where that is more and to be believed.
+fn grown_records(least: u32, there: u32, stride: u32) -> u32 {
+    if there > least && there as u64 * stride.max(1) as u64 <= OPEN_MOST { there } else { least }
+}
+
+#[cfg(test)]
+#[test]
+fn a_buffer_longer_than_the_least_is_bound_whole() {
+    // (The lists of GTA VI's two large trees, 8 bytes an entry.)
+    assert_eq!(grown_records(524_288, 0x9a5a0, 8), 0x9a5a0);
+    assert_eq!(grown_records(524_288, 0xc2b3e, 8), 0xc2b3e);
+    // A short one, and a word not written yet.
+    assert_eq!(grown_records(524_288, 270, 8), 524_288);
+    assert_eq!(grown_records(524_288, 0xbe2d_8000, 8), 524_288);
+    assert_eq!(grown_records(4 << 20, 64 << 20, 0), 64 << 20);
+    assert_eq!(grown_records(4 << 20, (64 << 20) + 1, 0), 4 << 20);
+}
+
 /// Why the program of `plan` cannot run, if it cannot: what its analysis could not resolve, or a
 /// write through a V# that is only known when the program runs (`Resource::runtime`). The
 /// executor learns of no such write, so nothing orders the dispatches that read it after it and
@@ -4642,9 +5614,114 @@ fn refused(plan: &Plan) -> Option<String> {
     if !plan.errors.is_empty() {
         return Some(plan.errors.join("; "));
     }
+    // `DS_PICKED_WRITES=1` (GTA VI): programs run that write a buffer whose V# they pick from a
+    // list, through the first one only, the stores through any other dropped
+    // (`Resource::picked`). Right where each draw has one such buffer; a dispatch whose jobs each
+    // have their own would lose all but the first one's.
+    static PICKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(i) = plan.resources.iter().position(|r| r.picked)
+        && !*PICKED.get_or_init(|| std::env::var("DS_PICKED_WRITES").is_ok_and(|v| v == "1"))
+    {
+        return Some(format!("resource {i} is written through a descriptor picked from a list (DS_PICKED_WRITES)"));
+    }
     let i = plan.resources.iter().position(|r| r.runtime && r.written)?;
     let on = *WRITES.get_or_init(|| std::env::var("DS_RUNTIME_BUFFER_WRITES").is_ok_and(|v| v == "1"));
     (!on).then(|| format!("resource {i} is written through a descriptor only known when the program runs"))
+}
+
+/// An image table's key by its instructions (`dim_by_instructions`): the dimension when they
+/// address it only as 2D or only as a 2D array, and whether they only sample it (then it is
+/// declared float, and textures of integer formats read 0). GTA 6's bindless tables hold 2D
+/// textures, 2D arrays, cubes and integer textures side by side; keyed by their first usable
+/// entry, its 13-18K-instruction compute programs (600K+ SPIR-V words, 1-2 s each to compile)
+/// came in a new translation nearly every launch and the stored pipelines never served
+/// (2026-12-18). Cached per plan.
+fn table_keyed(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> (Option<ImageDim>, bool) {
+    thread_local! {
+        static KEYED: std::cell::RefCell<HashMap<(u64, usize), (Option<ImageDim>, bool), std::hash::BuildHasherDefault<super::fx::FxHasher>>> = std::cell::RefCell::new(HashMap::default());
+    }
+    if !dim_by_instructions() {
+        return (None, false);
+    }
+    if let Some(k) = KEYED.with(|m| m.borrow().get(&(plan_key, r)).copied()) {
+        return k;
+    }
+    let (mut d2, mut d2a, mut other, mut sampled, mut any) = (false, false, false, true, false);
+    for i in insts.iter().filter(|i| i.enc == rdna::Enc::Mimg) {
+        if plan.inst_res.get(&i.pc).is_none_or(|&(x, _)| x != r) {
+            continue;
+        }
+        any = true;
+        match i.mimg_dim() {
+            1 => d2 = true,
+            5 => d2a = true,
+            _ => other = true,
+        }
+        let n = i.name().unwrap_or("");
+        sampled &= n.starts_with("image_sample") || n.starts_with("image_gather");
+    }
+    let dim = match (d2, d2a, other) {
+        (true, false, false) => Some(ImageDim::D2),
+        (false, true, false) => Some(ImageDim::D2Array),
+        _ => None,
+    };
+    let k = (dim, any && sampled);
+    KEYED.with(|m| m.borrow_mut().insert((plan_key, r), k));
+    k
+}
+
+thread_local! {
+    static TABLE_DIMS: std::cell::RefCell<HashMap<(u64, usize), ImageDim, std::hash::BuildHasherDefault<super::fx::FxHasher>>> = std::cell::RefCell::new(HashMap::default());
+}
+
+/// `table_dim`, found once per plan and resource on a thread: it looks through the whole program.
+fn table_dim_kept(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
+    if let Some(d) = table_dim_known(plan_key, r) {
+        return d;
+    }
+    let d = table_dim(insts, plan, r);
+    TABLE_DIMS.with(|m| m.borrow_mut().insert((plan_key, r), d));
+    d
+}
+
+/// What `table_dim_kept` found before on this thread.
+fn table_dim_known(plan_key: u64, r: usize) -> Option<ImageDim> {
+    TABLE_DIMS.with(|m| m.borrow().get(&(plan_key, r)).copied())
+}
+
+/// `DS_ODD_NULL=1` (GTA VI): descriptors that cannot be what the program means do not make
+/// variants of it. Its material programs load every descriptor a material may have, at places that
+/// hold other data for most materials, and use those the material has. Each random format and type
+/// was a variant of its own: 322 programs of up to 14,000 instructions learned 2,050 new variants in
+/// one run, at 1 to 7 s each, and draws and dispatches waited for them. With it a sampled texture of
+/// a shape its instructions cannot address, or of no format, is bound as none (`no_texture_of`,
+/// `table_keyed`; integer textures are left alone: gathers read stencil and masks so), and
+/// compute programs of `MANY_RESOURCES` decode their buffers' formats as they run.
+fn odd_null() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_ODD_NULL").is_ok_and(|v| v == "1"))
+}
+const MANY_RESOURCES: usize = 32;
+/// Textures bound as none by `odd_null`.
+pub static ODD_NULLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether instructions that address `inst` cannot mean a texture of dimension `t`. (2D and its
+/// arrays, cubes and their arrays, and 2D for 3D are combinations titles use. `table_dim` gives
+/// 2D for multisampled instructions too.)
+fn no_texture_of(inst: ImageDim, t: ImageDim) -> bool {
+    use ImageDim::*;
+    match inst {
+        D2 | D2Array | Cube | CubeArray => matches!(t, D1 | D1Array | D3),
+        D3 | D3OrD2 => matches!(t, D1 | D1Array | D2Msaa | D2MsaaArray),
+        _ => false,
+    }
+}
+
+#[test]
+fn shapes_no_instruction_means() {
+    use ImageDim::*;
+    assert!(no_texture_of(D2, D1Array) && no_texture_of(D2Array, D3) && no_texture_of(D3, D2MsaaArray));
+    assert!(!no_texture_of(D2, D2Array) && !no_texture_of(D3, D2) && !no_texture_of(Cube, D2Array) && !no_texture_of(D1, D1) && !no_texture_of(D2, D2Msaa));
 }
 
 /// The dimension the image instructions of resource `r` address (their DIM field), for an image
@@ -4903,6 +5980,10 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
     for w in &out.warnings {
         crate::warn!("{:?} shader {addr:#x}: {w}", spec.stage);
     }
+    if let Some((r, inst, dim)) = odd_image(insts, plan, &key_spec.resources) {
+        // (A binding the program cannot mean: often a descriptor table read after its reuse.)
+        crate::warn!("{:?} shader {addr:#x} (flip {}): resource {r} is bound as {dim:?}, its instructions address DIM {inst}: {:?}", spec.stage, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), key_spec.resources);
+    }
     pc_census(addr, spec.stage, &insts);
     let t = Arc::new(translated(insts, out, plan, plan_key, spec_hash, key_spec));
     TRANSLATIONS.lock().get_or_insert_with(HashMap::new).insert((plan_key, spec_hash), t.clone());
@@ -5067,8 +6148,7 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Sp
         Some(p) => p,
         None => {
             let i = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-            let p = Arc::new(rdna::analysis::analyze_opts(&i, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), gpu_lengths()));
-            PLANS.lock().get_or_insert_with(HashMap::new).insert(plan_key, p.clone());
+            let p = plan_once(plan_key, || rdna::analysis::analyze_opts(&i, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), gpu_lengths()));
             insts = Some(i);
             p
         }
@@ -5118,11 +6198,7 @@ pub(crate) fn stage_plan(addr: u64, user_sgprs: u16, user_base: u16) -> Result<(
     let cached = PLANS.lock().as_ref().and_then(|m| m.get(&plan_key).cloned());
     let plan = match cached {
         Some(p) => p,
-        None => {
-            let p = Arc::new(rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, salted(plan_key, code_hash, user_sgprs, user_base), gpu_lengths()));
-            PLANS.lock().get_or_insert_with(HashMap::new).insert(plan_key, p.clone());
-            p
-        }
+        None => plan_once(plan_key, || rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, salted(plan_key, code_hash, user_sgprs, user_base), gpu_lengths())),
     };
     if let Some(why) = refused(&plan) {
         return Err(why);
@@ -5482,7 +6558,7 @@ fn guess_image_class(insts: &[rdna::Inst], plan: &Plan, r: usize) -> NumClass {
 /// program at `addr` drawn with these registers and descriptors, under the
 /// current switches (None while vertex dumps are on: they depend on the
 /// code).
-pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instance_sgpr: Option<u16>, resources: Vec<ResSpec>, pos_xform: u8) -> Option<Spec> {
+pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instance_sgpr: Option<u16>, resources: Vec<ResSpec>, pos_xform: u32) -> Option<Spec> {
     if super::capture::vs_dump().is_some() || super::capture::vs_dump_for(addr).is_some() {
         return None;
     }
@@ -5512,6 +6588,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         mip_views: super::tune::mip_views(),
         lod_stats: matches!(super::tune::lod_stats(), 3 | 4),
         lod_lean: super::tune::lod_stats() == 4,
+        learn: translate::Learn::No,
         early_tests: false,
         early_ok: false,
         depth_side: Default::default(),
@@ -5522,6 +6599,8 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_miss: false,
+        bvh_hw: false,
         base_instance_sgpr,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Vertex)),
         addresses: false,
@@ -5580,6 +6659,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         mip_views: super::tune::mip_views(),
         lod_stats: lod,
         lod_lean: lod && super::tune::lod_stats() == 4,
+        learn: translate::Learn::No,
         early_tests,
         early_ok,
         depth_side,
@@ -5590,6 +6670,8 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_miss: false,
+        bvh_hw: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Fragment)),
         addresses: false,
@@ -5667,6 +6749,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         mip_views: super::tune::mip_views(),
         lod_stats: matches!(super::tune::lod_stats(), 3 | 4),
         lod_lean: super::tune::lod_stats() == 4,
+        learn: translate::Learn::No,
         early_tests: false,
         early_ok: false,
         depth_side: Default::default(),
@@ -5677,6 +6760,8 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_miss: false,
+        bvh_hw: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Compute)),
         addresses: batched,
@@ -5724,9 +6809,44 @@ struct PlanRec {
     /// `d2_resources` (2D-addressed, 2D-array-addressed).
     dim2: Option<(u64, u64)>,
     cmp: Option<u64>,
+    /// The resources of `picked_whole` (a bit each, the first 64).
+    whole: Option<u64>,
+    /// `PickGroup::of`.
+    group: Option<Option<std::rc::Rc<PickGroup>>>,
     last_tr: Option<Arc<Local<Translated>>>,
     /// The stage template number `last_tr`'s spec came from (0: unknown).
     last_tmpl: u64,
+    /// `image_facts` by resource, as they were asked for.
+    images: Vec<Option<ImageFacts>>,
+}
+
+/// What a plan alone says of an image or image table: worked out once and kept in its record, as
+/// GTA VI's materials ask for each of theirs at each draw.
+#[derive(Clone, Copy)]
+struct ImageFacts {
+    /// `table_keyed`.
+    keyed: Option<ImageDim>,
+    sampled: bool,
+    /// `table_dim`.
+    dim: ImageDim,
+    /// Another resource reads the same table in another dimension.
+    mixed: bool,
+}
+
+fn image_facts(rec: Option<&mut PlanRec>, plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageFacts {
+    if let Some(f) = rec.as_ref().and_then(|x| x.images.get(r).copied().flatten()) {
+        return f;
+    }
+    let (keyed, sampled) = table_keyed(plan_key, insts, plan, r);
+    let res = &plan.resources[r];
+    let mixed = res.kind == ResKind::ImageTable
+        && plan.resources.iter().any(|x| x.kind == ResKind::ImageTable && x.table == res.table && x.dwords == res.dwords && x.layout == res.layout && x.dim != res.dim);
+    let f = ImageFacts { keyed, sampled, dim: table_dim_kept(plan_key, insts, plan, r), mixed };
+    if let Some(x) = rec {
+        x.images.resize(plan.resources.len(), None);
+        x.images[r] = Some(f);
+    }
+    f
 }
 
 const PLAN_REC_SLOTS: usize = 2048;
@@ -5863,7 +6983,19 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
 
 fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64) -> Result<Prepared, String> {
     let (insts, code_hash) = link_calls(addr, insts, code_hash, user, spec);
-        let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ShaderPrepare);
+    // (Only the programs that trace: every other key stays as it was.)
+    let tracing = traces(code_hash, &insts);
+    // (`DS_BVH_MISS`: the answer is "nothing hit", whoever would have tested.)
+    spec.bvh_miss = tracing && bvh_miss(addr);
+    spec.bvh_hw = tracing && !spec.bvh_miss && bvh_hw();
+    if tracing {
+        // (Named once each way: the profile's lines give programs by address.)
+        static NAMED: Mutex<std::collections::BTreeSet<(u64, bool, bool)>> = Mutex::new(std::collections::BTreeSet::new());
+        if NAMED.lock().insert((addr, spec.bvh_hw, spec.bvh_miss)) {
+            crate::info!("gpu: {:?} program {addr:#x} (code {code_hash:#x}) tests rays: {}", spec.stage, if spec.bvh_miss { "not at all, nothing is hit" } else if spec.bvh_hw { "the card's instruction" } else { "in arithmetic" });
+        }
+    }
+    let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ShaderPrepare);
     // Diagnostics (DS_PROFILE_GPU with DS_PROFILE_REPEATS=1: hashing every
     // word read and a global set per preparation inflate the prepare times
     // the profile reports): the inputs that would key a cached preparation.
@@ -5892,13 +7024,15 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     let plan = match cached {
         Some(p) => p,
         None => {
-            let t0 = std::time::Instant::now();
-            let p = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), gpu_lengths()));
-            let ms = t0.elapsed().as_millis();
-            if ms >= 100 {
-                crate::info!("{:?} shader {addr:#x}: analysis took {ms} ms ({} instructions)", spec.stage, insts.len());
-            }
-            PLANS.lock().get_or_insert_with(HashMap::new).insert(plan_key, p.clone());
+            let p = plan_once(plan_key, || {
+                let t0 = std::time::Instant::now();
+                let p = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), gpu_lengths());
+                let ms = t0.elapsed().as_millis();
+                if ms >= 100 {
+                    crate::info!("{:?} shader {addr:#x}: analysis took {ms} ms ({} instructions)", spec.stage, insts.len());
+                }
+                p
+            });
             let p = std::rc::Rc::new(p);
             LOCAL_PLANS.with(|c| c.borrow_mut().insert(plan_key, p.clone()));
             p
@@ -5924,6 +7058,16 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         Some(r) if r.hints_known => r.hints,
         _ => READ_HINTS.with(|h| h.borrow().get(&plan_key).copied().unwrap_or([0; 3])),
     };
+    // All its tables' picks at once (`PickGroup`): asked for at the first table that needs its own.
+    let group = match rec.get_mut() {
+        Some(r) if super::tune::group_picks() > 0 && !plan.table_picks.is_empty() => r.group.get_or_insert_with(|| PickGroup::of(&plan).map(std::rc::Rc::new)).clone(),
+        _ => None,
+    };
+    let mut group_key: Option<Option<(Vec<u64>, u64)>> = None;
+    let mut group_had: Option<Arc<GroupPicks>> = None;
+    let mut group_new: Vec<TablePicks> = Vec::new();
+    // (The last table's V#, where it lies: a stage's tables are mostly the same one.)
+    let mut table_at: Option<(u64, [u32; 8])> = None;
     let mut rd = Reader::with_sizes(addr, sizes);
     if rec.get().is_some() {
         rd.load_spans();
@@ -5945,6 +7089,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     let mut specialized = 0u64;
     // The offsets of the entries of picked tables, by resource (`translate::pick_info_offset`).
     let mut picks: Vec<(usize, Vec<u32>)> = Vec::new();
+    // Tables with more entries than are bound: the offsets learned (`tablelearn`) and the table's
+    // number; and the offsets of those bound whole, which `Spec::learn` lists too.
+    let mut learned: Vec<(usize, Vec<u32>, u32)> = Vec::new();
+    let mut bound_whole: Vec<usize> = Vec::new();
+    spec.learn = translate::Learn::No;
+    let many = plan.resources.len() >= MANY_RESOURCES && odd_null();
     for (i, res) in plan.resources.iter().enumerate() {
         let mut w = [0u32; 8];
         let src = match res.dwords.first() {
@@ -5954,33 +7104,42 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         res_addrs.push(src);
         // A descriptor in consecutive words: one block read.
         let n = res.dwords.len().min(8);
-        let block = plan.blocks.get(i).copied().unwrap_or(false) && src.is_some_and(|b| rd.read_into(b, &mut w[..n]));
-        // (A T# picked from an array by the draw's constants: its offset worked out once.)
-        let picked = res.kind == ResKind::Image && matches!(res.dwords[0], Prov::Expr(_));
-        if !block && !(picked && rd.picked(&res.dwords, user, &mut w[..n])) {
-            for (k, p) in res.dwords.iter().enumerate() {
-                match rd.eval(p, user) {
-                    Some(v) => w[k] = v,
-                    // A buffer the program only reaches through a branch, behind a pointer to
-                    // nothing: this draw does not take the branch (on the console the read
-                    // would fault), so a null descriptor serves.
-                    None if plan.conditional.get(i).copied().unwrap_or(false) && matches!(res.kind, ResKind::Buffer | ResKind::Global | ResKind::Sampler) => {
-                        w = [0; 8];
-                        break;
-                    }
-                    None if picked => {
-                        w = [0; 8];
-                        break;
-                    }
-                    None => return Err(format!("{:?} shader {addr:#x}: resource {i} dword {k} unresolvable ({p:?})", spec.stage)),
+        let table = res.kind == ResKind::ImageTable && n == 4;
+        let block = plan.blocks.get(i).copied().unwrap_or(false)
+            && src.is_some_and(|b| {
+                if let Some((_, v)) = table_at.filter(|&(a, _)| table && a == b) {
+                    w = v;
+                    return true;
                 }
+                let ok = rd.read_into(b, &mut w[..n]);
+                if ok && table {
+                    table_at = Some((b, w));
+                }
+                ok
+            });
+        // (A T# picked from an array by the draw's constants, `resource_words`.)
+        let picked = res.kind == ResKind::Image && matches!(res.dwords[0], Prov::Expr(_));
+        let whole = if !picked || low_bit(i) == 0 {
+            None
+        } else {
+            // (Fixed for a plan: comparing the dwords' expressions cost each draw more than the read.)
+            rec.get_mut().map(|r| *r.whole.get_or_insert_with(|| plan.resources.iter().enumerate().filter(|(_, r)| picked_whole(&r.dwords)).fold(0, |m, (k, _)| m | low_bit(k))) & low_bit(i) != 0)
+        };
+        if !block {
+            if let Err(k) = resource_words(&mut rd, &plan, i, whole, user, &mut w) {
+                return Err(format!("{:?} shader {addr:#x}: resource {i} dword {k} unresolvable ({:?})", spec.stage, res.dwords[k]));
             }
         }
         match res.kind {
             ResKind::Buffer => {
                 let mut v = Vsharp::decode(&w);
+                if res.picked {
+                    note_picked(code_hash, addr, i, &v);
+                }
                 if res.open {
-                    v.num_records = open_bytes() / (v.stride as u32).max(1);
+                    v.num_records = open_records(addr, &plan, i, user, v.stride as u32);
+                } else if v.num_records == u32::MAX {
+                    v.num_records = believed_count(addr, &plan, i, user, &v);
                 }
                 // Raw accesses do not read the format and swizzle (see
                 // `format_resources`).
@@ -5994,6 +7153,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     if res.formatted { (translate::FORMAT_RT, 0) } else { (0, 0) }
                 } else if fmt_mask & (1 << i.min(63)) == 0 {
                     (0, 0)
+                } else if many && spec.stage == Stage::Compute && (v.format == 0 || v.format > 77 || translate::rt_format_entry(v.format as u16) != 0) {
+                    // (Format 0 and those past 77, images' alone, have no entry in the decoder's
+                    // table: they read 0.)
+                    (translate::FORMAT_RT, 0)
                 } else if spec.stage == Stage::Compute && translate::rt_format_entry(v.format as u16) != 0 {
                     if fmt_census_on() {
                         fmt_census_note(code_hash, addr, i, v.format as u16, v.dst_sel as u16);
@@ -6021,15 +7184,50 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
             ResKind::Image => {
                 let mut t = Tsharp::decode(&w);
-                // A material without this texture names none, or one the program does not reach:
-                // a null T#, which reads 0, with its instructions' dimension.
-                if picked && !res.written && (t.base == 0 || super::images::vk_format(t.format).is_none() || ImageDim::from_type(t.ty, t.depth).is_none()) {
+                // A null T# (no address, or a type that is no image's: an unused slot the title
+                // left zero) reads 0, as on the hardware; it is bound with its instructions'
+                // dimension. So is any entry picked from a table that the program does not reach
+                // (a material without this texture), whatever its words. Written images still
+                // need a real one.
+                let null = t.base == 0 || ImageDim::from_type(t.ty, t.depth).is_none();
+                if !res.written && (null || picked && super::images::vk_format(t.format).is_none()) {
                     t = Tsharp::decode(&[0; 8]);
-                    spec.resources.push(ResSpec::Image { dim: table_dim(&insts, &plan, i), class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                    spec.resources.push(ResSpec::Image { dim: image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim, class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                    resources.push(Resolved::Image(t));
+                    continue;
+                }
+                // A written null T# drops its stores on the hardware (GTA 6's scene resolve,
+                // cs 0x1075ec7a00, leaves an optional output slot zero): bound as a null storage
+                // view where null descriptors are allowed (robustness2), with its instructions'
+                // dimension. Refused before, the whole dispatch was skipped and the frame after
+                // it went black.
+                if res.written && null && super::hal::caps().robust_null {
+                    if NULL_STORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                        crate::info!("shaders: {:?} shader {addr:#x} writes image resource {i} through a null T# (type {}): bound as a null storage view, its stores dropped", spec.stage, t.ty);
+                    }
+                    t = Tsharp::decode(&[0; 8]);
+                    spec.resources.push(ResSpec::Image { dim: image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim, class: rdna::translate::NumClass::Float, depth: true, order: 0 });
                     resources.push(Resolved::Image(t));
                     continue;
                 }
                 let dim = ImageDim::from_type(t.ty, t.depth).ok_or_else(|| format!("{:?} shader {addr:#x}: image resource {i} has type {}", spec.stage, t.ty))?;
+                // (Every image, where `d2_resources` knows the first 64.)
+                let mut by_inst = None;
+                if !res.written && odd_null() {
+                    let ImageFacts { keyed, dim: inst, .. } = image_facts(rec.get_mut(), plan_key, &insts, &plan, i);
+                    let shape = match keyed {
+                        Some(_) => matches!(dim, ImageDim::D2 | ImageDim::D2Array),
+                        None => !no_texture_of(inst, dim),
+                    };
+                    if !shape || super::images::vk_format(t.format).is_none() {
+                        ODD_NULLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        spec.resources.push(ResSpec::Image { dim: inst, class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                        resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
+                        continue;
+                    }
+                    by_inst = keyed;
+                }
+                let dim = by_inst.unwrap_or(dim);
                 // (Compute: addressed as 3D by its instructions, sampled, a
                 // 2D or 3D texture: one translation for both, FINDINGS.md
                 // 2026-11-02 evening.)
@@ -6039,7 +7237,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     && match rec.get_mut() {
                         Some(r) => *r.dim3.get_or_insert_with(|| LOCAL_DIM3.with(|c| *c.borrow_mut().entry(plan_key).or_insert_with(|| d3_resources(&insts, &plan)))),
                         None => LOCAL_DIM3.with(|c| *c.borrow_mut().entry(plan_key).or_insert_with(|| d3_resources(&insts, &plan))),
-                    } & (1 << i.min(63))
+                    } & low_bit(i)
                         != 0
                 {
                     ImageDim::D3OrD2
@@ -6053,7 +7251,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         Some(r) => *r.dim2.get_or_insert_with(|| LOCAL_DIM2.with(|c| *c.borrow_mut().entry(plan_key).or_insert_with(|| d2_resources(&insts, &plan)))),
                         None => LOCAL_DIM2.with(|c| *c.borrow_mut().entry(plan_key).or_insert_with(|| d2_resources(&insts, &plan))),
                     };
-                    let bit = 1u64 << i.min(63);
+                    let bit = low_bit(i);
                     if only2da & bit != 0 {
                         ImageDim::D2Array
                     } else if only2d & bit != 0 {
@@ -6074,6 +7272,45 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 spec.resources.push(ResSpec::Sampler);
                 resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
             }
+            // A table that is written: the views of the image that its list's first record names, and
+            // no others (the words past the list's end would name textures this program does not
+            // write). GTA VI's terrain clears and moves the levels of its page table so, a level
+            // per workgroup layer.
+            ResKind::ImageTable if res.written => {
+                let l = res.table.and_then(|pc| plan.table_picks.get(&pc)).ok_or_else(|| format!("{:?} shader {addr:#x}: image table {i} is written without a list of its entries", spec.stage))?;
+                let tbase = Vsharp::decode(&w).base;
+                let mut at = rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user);
+                let lead = match l.place(32, &mut ExprReader { rd: &mut rd, user, record: FIRST_RECORD }) {
+                    Some(Some(p)) => p,
+                    _ => return Err(format!("{:?} shader {addr:#x}: written image table {i} names no entry", spec.stage)),
+                };
+                let mut load = |p: u32| {
+                    let mut d = [0u32; 8];
+                    rd.read_into(tbase + p as u64 + res.layout.first() as u64, &mut d).then(|| Tsharp::decode(&d))
+                };
+                let t0 = load(lead).filter(|t| t.base != 0 && super::images::vk_format(t.format).is_some()).ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has no usable T#", spec.stage))?;
+                let dim = ImageDim::from_type(t0.ty, t0.depth).ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has type {}", spec.stage, t0.ty))?;
+                let named = at.len();
+                let mut entries = Vec::with_capacity(at.len());
+                at.retain(|&p| match load(p) {
+                    Some(t) if (t.base, t.format, t.ty, t.dst_sel) == (t0.base, t0.format, t0.ty, t0.dst_sel) => {
+                        entries.push(Some(t));
+                        true
+                    }
+                    _ => false,
+                });
+                static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+                let mut seen = SEEN.lock();
+                if !seen.contains(&addr) {
+                    seen.push(addr);
+                    let levels: Vec<u32> = entries.iter().flatten().map(|t: &Tsharp| t.base_level).collect();
+                    crate::info!("shaders: {addr:#x} writes image table {i}: {:#x} {}x{} format {}, levels {levels:?} of {named} entries named", t0.base, t0.width, t0.height, t0.format);
+                }
+                drop(seen);
+                spec.resources.push(ResSpec::Image { dim, class: num_class(t0.format), depth: false, order: super::images::shader_order(t0.format, t0.dst_sel) });
+                resources.push(Resolved::ImageTable(entries));
+                picks.push((i, at));
+            }
             ResKind::ImageTable => {
                 // Entries of 32 bytes (T#s) from the table's base: a V#'s
                 // range, or from a pointer (a T#-sized s_load at a run-time
@@ -6082,6 +7319,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // (at most 32: the title's waterfall loops select entries by
                 // a 32-bit mask).
                 let len = rdna::translate::IMAGE_TABLE_LEN as u64;
+                // More entries than are bound: the last one bound stands for all past it
+                // (`table_index`), which are other textures.
+                let mut cut = false;
                 let (tbase, n, stop) = if res.dwords.len() == 2 {
                     let b = w[0] as u64 | ((w[1] as u64) << 32);
                     match res.extent {
@@ -6093,13 +7333,70 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     let l = &res.layout;
                     // Entries whose whole T# lies in the V#'s range.
                     let n = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
-                    (v.base, n.min(l.count.map_or(len, |c| c as u64)).min(len), false)
+                    let n = n.min(l.count.map_or(u64::MAX, |c| c as u64));
+                    cut = n > len;
+                    (v.base, n.min(len), false)
                 };
                 let (mut tbase, tstride) = (tbase + res.layout.start as u64, res.layout.stride as u64);
                 // Entries that a draw's records name, wherever they lie in the table (a title's
                 // thousands of textures).
                 let pick = res.table.and_then(|pc| plan.table_picks.get(&pc));
-                let picked = pick.map(|l| rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user));
+                // (The offset of entry `k` as the program's load has it; none: before any of its.)
+                let l = &res.layout;
+                let offset = |k: u64| u32::try_from(l.start as i64 + l.stride as i64 * k as i64 - l.first() as i32 as i64).ok();
+                // A table with no more entries than are bound is listed whole: what its records
+                // name may be more than was followed (records the GPU writes, or too many).
+                let whole = res.dwords.len() == 4 && !res.written && !cut;
+                let load = res.table.unwrap_or(0);
+                if let (Some(g), Some(_), false, None) = (&group, pick, whole, &group_key) {
+                    let k = rd.group_key(g, plan_key, user).map(|k| {
+                        let mut h = super::fx::FxHasher::default();
+                        k.hash(&mut h);
+                        (k, h.finish())
+                    });
+                    group_had = k.as_ref().and_then(|(k, h)| rd.group_known(k, *h));
+                    rd.walked = (k.is_some() && group_had.is_none()).then(Default::default);
+                    group_key = Some(k);
+                }
+                let had = group_had.as_ref().and_then(|g| g.table(load));
+                // (Of more records than are looked at: those the program was seen to read.)
+                let pool = !whole
+                    && super::tune::learn_tables() > 1
+                    && translate::learned_table(&plan, i, translate::Learn::Pools)
+                    && pick.is_some_and(|l| had.map_or_else(|| rd.record_count(l, user), |t| t.records) > RECORDS);
+                let picked = pick.filter(|_| !pool).map(|l| match whole {
+                    true => (0..n).filter_map(offset).collect(),
+                    false => match had {
+                        Some(t) if super::tune::group_picks() < 2 => t.picks.clone(),
+                        _ => {
+                            let p = rd.record_picks((plan_key, load), l, user);
+                            if had.is_some_and(|t| t.picks != p) {
+                                GROUP_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if rd.walked.is_some() && !group_new.iter().any(|t| t.load == load) {
+                                group_new.push(TablePicks { load, records: rd.record_count(l, user), picks: p.clone() });
+                            }
+                            p
+                        }
+                    },
+                });
+                let learn = translate::learned_table(&plan, i, translate::Learn::Tables);
+                let mut number = 0;
+                let picked = match picked {
+                    None if pool || cut && learn && super::tune::learn_tables() > 0 => {
+                        let v = Vsharp::decode(&w);
+                        let entries = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
+                        let (k, p) = super::tablelearn::list((plan_key, i as u32), v.base + l.first() as u64, v.extent().saturating_sub(l.first() as u64), (entries, offset));
+                        number = k;
+                        if pool {
+                            spec.learn = translate::Learn::Pools;
+                        } else if spec.learn == translate::Learn::No {
+                            spec.learn = translate::Learn::Tables;
+                        }
+                        Some(p)
+                    }
+                    p => p,
+                };
                 let n = picked.as_ref().map_or(n, |p| p.len() as u64);
                 if picked.is_some() {
                     tbase = Vsharp::decode(&w).base;
@@ -6107,6 +7404,17 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let mut entries = Vec::with_capacity(n as usize);
                 let mut first: Option<(ImageDim, u16)> = None;
                 let mut null = true;
+                // (Keyed by its instructions where they address it only as 2D or only as a 2D
+                // array, `table_keyed`: 2D textures and 2D arrays both serve, in the keyed view.)
+                let ImageFacts { keyed, sampled, dim: inst, mixed } = image_facts(rec.get_mut(), plan_key, &insts, &plan, i);
+                let want_class = sampled.then_some(rdna::translate::NumClass::Float);
+                // `mixed`: a table read in several dimensions (lights' projected textures, cubes and
+                // 2D ones): this resource's instructions take theirs, the others' stay null here.
+                let of_kind = |d: ImageDim| match res.dim {
+                    3 => matches!(d, ImageDim::Cube | ImageDim::CubeArray),
+                    2 => matches!(d, ImageDim::D3 | ImageDim::D3OrD2),
+                    _ => !matches!(d, ImageDim::Cube | ImageDim::CubeArray | ImageDim::D3 | ImageDim::D3OrD2),
+                };
                 for k in 0..n {
                     let a = match &picked {
                         // (The second T# of a load of two, `TableLayout::of`.)
@@ -6121,8 +7429,18 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         super::lodstats::note(&t.raw);
                     }
                     let dim = ImageDim::from_type(t.ty, t.depth);
-                    let usable = ok && t.base != 0 && super::images::vk_format(t.format).is_some() && dim.is_some() && first.is_none_or(|(fd, _)| Some(fd) == dim);
-                    if !usable && stop {
+                    let fits = match keyed {
+                        Some(_) => matches!(dim, Some(ImageDim::D2 | ImageDim::D2Array)),
+                        None => first.is_none_or(|(fd, _)| Some(fd) == dim) && (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d))),
+                    };
+                    let class_fits = match (want_class, first) {
+                        (Some(c), _) => num_class(t.format) == c,
+                        (None, Some((_, f))) => num_class(t.format) == num_class(f),
+                        (None, None) => true,
+                    };
+                    let image = ok && t.base != 0 && super::images::vk_format(t.format).is_some() && dim.is_some();
+                    let usable = image && fits && class_fits;
+                    if !usable && stop && !(mixed && image) {
                         break;
                     }
                     if usable && first.is_none() {
@@ -6130,20 +7448,50 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     }
                     entries.push(usable.then_some(t));
                 }
-                let (dim, class) = match first {
-                    Some((dim, format)) => (dim, num_class(format)),
+                // An index past the bound entries reads 0 and not the last one's texture. (GTA VI's
+                // people, with entry 63 of its array a depth image of two channels, had yellow
+                // arms.)
+                if cut && picked.is_none() {
+                    if let Some(last) = entries.last_mut() {
+                        *last = None;
+                    }
+                }
+                let (dim, class) = match (keyed, first) {
+                    (Some(k), Some((_, format))) => (k, want_class.unwrap_or(num_class(format))),
+                    (Some(k), None) => (k, want_class.unwrap_or(rdna::translate::NumClass::Float)),
+                    (None, Some((dim, format))) => (dim, num_class(format)),
                     // Nothing but null T#s, which read 0 (records without a texture, such as
                     // lights that project none): the dimension is the instructions'.
-                    None if null || picked.is_some() => (table_dim(&insts, &plan, i), rdna::translate::NumClass::Float),
-                    None => return Err(format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage)),
+                    (None, None) if null || mixed || picked.is_some() => (inst, rdna::translate::NumClass::Float),
+                    (_, None) => return Err(format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage)),
                 };
                 spec.resources.push(ResSpec::Image { dim, class, depth: false, order: 0 });
                 resources.push(Resolved::ImageTable(entries));
-                if let Some(p) = picked {
-                    picks.push((i, p));
+                match picked {
+                    Some(p) if learn || pool => learned.push((i, p, number)),
+                    Some(p) => picks.push((i, p)),
+                    None if learn => bound_whole.push(i),
+                    None => {}
                 }
             }
         }
+    }
+    if spec.learn != translate::Learn::No {
+        for (i, p) in picks.iter().filter(|(i, _)| translate::learned_table(&plan, *i, spec.learn)) {
+            learned.push((*i, p.clone(), 0));
+        }
+        for i in bound_whole {
+            let l = &plan.resources[i].layout;
+            let Some(Resolved::ImageTable(e)) = resources.get_mut(i) else { continue };
+            // (Entries before the first that a load can reach have no offset.)
+            let at = |k: usize| l.start as i64 + l.stride as i64 * k as i64 - l.first() as i32 as i64;
+            let from = (0..e.len()).find(|&k| at(k) >= 0).unwrap_or(e.len());
+            learned.push((i, (from..e.len()).map(|k| at(k) as u32).collect(), 0));
+            e.drain(..from);
+        }
+    }
+    if let (Some(Some((key, hash))), Some(walked), false) = (group_key, rd.walked.take(), group_new.is_empty()) {
+        group_put(key, hash, walked, group_new);
     }
     prep_lap(5);
     let res_reads = rd.reads.len();
@@ -6163,18 +7511,16 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
         }
         if cmp_images != 0 {
-            super::images::with(|im| {
-                for (i, (r, s)) in resources.iter().zip(spec.resources.iter_mut()).enumerate() {
-                    if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
-                        if i < 64 && cmp_images & (1 << i) != 0 {
-                            *depth = im.depth_view(t);
-                            if *depth {
-                                cmp_depth |= 1 << i;
-                            }
+            for (i, (r, s)) in resources.iter().zip(spec.resources.iter_mut()).enumerate() {
+                if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
+                    if i < 64 && cmp_images & (1 << i) != 0 {
+                        *depth = super::images::depth_view(t);
+                        if *depth {
+                            cmp_depth |= 1 << i;
                         }
                     }
                 }
-            });
+            }
         }
     }
     prep_lap(6);
@@ -6195,7 +7541,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             .as_ref()
             .filter(|t| {
                 if tmpl != 0 && r.last_tmpl == tmpl {
-                    let same = t.spec.resources == spec.resources;
+                    let same = t.spec.resources == spec.resources && t.spec.learn == spec.learn;
                     if r2_check() {
                         R2_CHECKS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if same != (t.spec == *spec) && R2_CHECKS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
@@ -6336,6 +7682,22 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         // (Past the last one: never at or below an offset.)
         list.fill(u32::MAX);
         list[..p.len()].copy_from_slice(p);
+    }
+    if spec.learn != translate::Learn::No {
+        sgpr_data.resize((translate::sgpr_data_dwords(&tr.plan) + translate::learn_dwords(&tr.plan, spec.learn)) as usize, 0);
+        for (r, p, number) in &learned {
+            let Some(at) = translate::learn_info_offset(&tr.plan, *r, spec.learn) else { continue };
+            let list = &mut sgpr_data[at as usize..][..translate::IMAGE_TABLE_LEN as usize + 1];
+            list.fill(u32::MAX);
+            list[..p.len()].copy_from_slice(p);
+            list[translate::IMAGE_TABLE_LEN as usize] = *number;
+        }
+    }
+    // (The V#s bound for those the program picks.)
+    for (k, r) in resources.iter().enumerate() {
+        if let (Some(at), Resolved::Buffer(v)) = (translate::picked_info_offset(&tr.plan, k), r) {
+            sgpr_data[at as usize..at as usize + 2].copy_from_slice(&v.raw[..2]);
+        }
     }
     // LOD information of the sampled images (hardware LOD statistics).
     for (k, r) in resources.iter().enumerate() {

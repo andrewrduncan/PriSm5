@@ -136,6 +136,11 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         // RDNA_LOD_STATS=1: with the LOD-statistics instrumentation (validation).
         lod_stats: std::env::var_os("RDNA_LOD_STATS").is_some(),
         lod_lean: std::env::var_os("RDNA_LOD_LEAN").is_some(),
+        learn: match std::env::var("RDNA_LEARN").ok().as_deref() {
+            None => crate::translate::Learn::No,
+            Some("2") => crate::translate::Learn::Pools,
+            Some(_) => crate::translate::Learn::Tables,
+        },
         early_tests: false,
         early_ok: false,
         depth_side: Default::default(),
@@ -150,6 +155,9 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         known_active: std::env::var("RDNA_KNOWN_ACTIVE").ok().as_deref() != Some("0"),
         // RDNA_HW_BOUNDS=1: scalar buffer loads unchecked (the device's robustness).
         hw_bounds: std::env::var("RDNA_HW_BOUNDS").ok().as_deref() == Some("1"),
+        bvh_miss: false,
+        // RDNA_BVH_HW=1: ray tests as the device's instruction.
+        bvh_hw: std::env::var("RDNA_BVH_HW").ok().as_deref() == Some("1"),
         base_instance_sgpr: None,
         // RDNA_SGPR_PC=1: SGPR data at a push-constant offset (validation).
         sgpr_pc: std::env::var_os("RDNA_SGPR_PC").is_some().then(|| crate::translate::sgpr_pc_offset(u.stage)),

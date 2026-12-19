@@ -50,4 +50,23 @@ fn main() {
     let mp3 = tp.join("minimp3");
     println!("cargo:rerun-if-changed={}", mp3.join("ds_mp3.c").display());
     cc::Build::new().file(mp3.join("ds_mp3.c")).include(&mp3).warnings(false).opt_level(2).compile("dsmp3");
+    // libopus, the decoder only (third_party/libopus/PRISM5-CHANGES.md). Its scratch memory is a
+    // global block, not the stack: it runs on the title's threads (`hle::libs::ajm`, `OPUS`).
+    let opus = tp.join("libopus");
+    let mut b = cc::Build::new();
+    b.define("OPUS_BUILD", None).define("NONTHREADSAFE_PSEUDOSTACK", None).define("HAVE_LRINT", None).define("HAVE_LRINTF", None);
+    b.warnings(false).opt_level(2);
+    for d in ["include", "celt", "silk", "."] {
+        b.include(opus.join(d));
+    }
+    println!("cargo:rerun-if-changed={}", opus.display());
+    for d in ["src", "celt", "silk", "."] {
+        for f in std::fs::read_dir(opus.join(d)).expect("libopus sources") {
+            let p = f.unwrap().path();
+            if p.extension().is_some_and(|e| e == "c") {
+                b.file(p);
+            }
+        }
+    }
+    b.compile("dsopus");
 }

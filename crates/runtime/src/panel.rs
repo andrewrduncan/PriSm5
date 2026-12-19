@@ -13,6 +13,13 @@
 //! Navigation: up and down choose a setting, left and right change its value, Cross / A (Enter)
 //! applies the changes, Circle / B (Esc) closes and drops changes not applied. The selected
 //! setting's description (the catalog's tooltip) shows under the list.
+//!
+//! Tabs: Quit Game and Settings, L1 / R1 (LB / RB, Tab on the keyboard, or a click on the tab)
+//! between them. The panel opens on Quit Game (the PS button, View and Menu, F2), or on Settings
+//! when Settings… opened it. Quit Game asks once more (Cross again quits, Circle goes back), then
+//! the session ends as when the window is closed (`quit::REQUESTED`: the saves being written are
+//! waited for). Started from PriSm5 OS (`PRISM5_LAUNCHED_BY=prism5-os`), the item reads Quit to
+//! PriSm5 OS: the session's end brings PriSm5 OS back.
 
 // (Windows draws the panel as the system box's list, `textbox::render`: the SDL window's layout
 // and mouse below go unused there.)
@@ -94,6 +101,49 @@ pub enum Nav {
     Right,
     Apply,
     Close,
+    /// L1 / LB: the tab to the left (the tabs wrap round).
+    PrevTab,
+    /// R1 / RB: the tab to the right.
+    NextTab,
+}
+
+/// The panel's tabs, left to right.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tab {
+    Quit,
+    Settings,
+}
+
+pub const TABS: [Tab; 2] = [Tab::Quit, Tab::Settings];
+
+impl Tab {
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Quit => "Quit Game",
+            Tab::Settings => "Settings",
+        }
+    }
+}
+
+/// The Quit Game tab's items: quit (asks once more), or back to the game.
+pub const QUIT_ITEMS: usize = 2;
+
+/// Who started this session: PriSm5 OS sets `PRISM5_LAUNCHED_BY=prism5-os` (`os::launch`).
+pub fn launched_by_os() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PRISM5_LAUNCHED_BY").is_ok_and(|v| v == "prism5-os"))
+}
+
+/// The Quit Game tab's items as shown: (label, description).
+pub fn quit_items(os: bool) -> [(&'static str, &'static str); QUIT_ITEMS] {
+    [
+        if os {
+            ("Quit to PriSm5", "Ends the game and goes back to your games. Progress since the game's last save is lost.")
+        } else {
+            ("Quit Game", "Ends the game and closes its window. Progress since the game's last save is lost.")
+        },
+        ("Return to Game", "Closes this panel; the game goes on."),
+    ]
 }
 
 /// A value to apply: the setting, its new value and how both read.
@@ -117,6 +167,8 @@ pub enum Outcome {
     Apply(Vec<Change>),
     /// The panel closes; changes not applied are dropped.
     Close,
+    /// Quit Game confirmed: the session ends.
+    Quit,
 }
 
 /// The panel's state: the rows, the selected one and the first in view.
@@ -129,6 +181,12 @@ pub struct Panel {
     pub visible: usize,
     /// The line under the description: what was applied last.
     pub status: String,
+    /// The tab shown.
+    pub tab: Tab,
+    /// The Quit Game tab's selected item (`quit_items`).
+    pub quit_sel: usize,
+    /// Quit Game chosen once: the next Apply quits, Close goes back.
+    pub confirm: bool,
 }
 
 /// The rows in view at most (the list scrolls past them).
@@ -136,7 +194,35 @@ pub const VISIBLE: usize = 9;
 
 impl Panel {
     pub fn new(rows: Vec<Row>) -> Self {
-        Panel { rows, sel: 0, top: 0, visible: VISIBLE, status: String::new() }
+        Panel { rows, sel: 0, top: 0, visible: VISIBLE, status: String::new(), tab: Tab::Settings, quit_sel: 0, confirm: false }
+    }
+
+    /// Shows `tab` (a confirmation not given is dropped).
+    pub fn show(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.confirm = false;
+    }
+
+    /// The Quit Game tab's step.
+    fn nav_quit(&mut self, n: Nav) -> Outcome {
+        match n {
+            Nav::Close if self.confirm => {
+                self.confirm = false;
+                Outcome::Moved
+            }
+            Nav::Close => Outcome::Close,
+            Nav::Up | Nav::Down if !self.confirm => {
+                self.quit_sel = (self.quit_sel + 1) % QUIT_ITEMS;
+                Outcome::Moved
+            }
+            Nav::Apply if self.confirm => Outcome::Quit,
+            Nav::Apply if self.quit_sel == 0 => {
+                self.confirm = true;
+                Outcome::Moved
+            }
+            Nav::Apply => Outcome::Close,
+            _ => Outcome::Same,
+        }
     }
 
     /// The rows whose shown value is not applied yet.
@@ -161,6 +247,13 @@ impl Panel {
     pub fn nav(&mut self, n: Nav) -> Outcome {
         let len = self.rows.len();
         match n {
+            Nav::PrevTab | Nav::NextTab => {
+                let i = TABS.iter().position(|t| *t == self.tab).unwrap_or(0);
+                let by = if n == Nav::NextTab { 1 } else { TABS.len() - 1 };
+                self.show(TABS[(i + by) % TABS.len()]);
+                Outcome::Moved
+            }
+            _ if self.tab == Tab::Quit => self.nav_quit(n),
             Nav::Close => Outcome::Close,
             _ if len == 0 => Outcome::Same,
             // (Up and down wrap round, as the system's save list does.)
@@ -263,15 +356,21 @@ pub fn active() -> bool {
     OPEN.load(Relaxed)
 }
 
-/// Opens the panel (`how`: what opened it, for the log).
+/// Opens the panel on Quit Game (`how`: what opened it, for the log).
 pub fn open(how: &str) {
+    open_on(Tab::Quit, how);
+}
+
+/// Opens the panel on `tab`.
+pub fn open_on(tab: Tab, how: &str) {
     let mut g = PANEL.lock();
     if g.is_some() {
         return;
     }
     STORE_SEEN.store(crate::pcsettings::store::GENERATION.load(Relaxed), Relaxed);
-    let p = Panel::new(rows_now());
-    crate::info!("panel: Advanced Settings open ({how}): {}", p.rows.iter().map(|r| format!("{} {}", r.label, r.text(r.value))).collect::<Vec<_>>().join(", "));
+    let mut p = Panel::new(rows_now());
+    p.show(tab);
+    crate::info!("panel: open on {} ({how}): {}", tab.title(), p.rows.iter().map(|r| format!("{} {}", r.label, r.text(r.value))).collect::<Vec<_>>().join(", "));
     *g = Some(p);
     OPEN.store(true, Relaxed);
     EDITS.fetch_add(1, Relaxed);
@@ -290,6 +389,23 @@ pub fn toggle(how: &str) {
     if active() { close(how) } else { open(how) }
 }
 
+/// Settings… (the app menu, ⌘,): the panel on its Settings tab; already open, Settings shown.
+pub fn toggle_settings(how: &str) {
+    if !active() {
+        return open_on(Tab::Settings, how);
+    }
+    let mut g = PANEL.lock();
+    if let Some(p) = g.as_mut()
+        && p.tab != Tab::Settings
+    {
+        p.show(Tab::Settings);
+        EDITS.fetch_add(1, Relaxed);
+        return;
+    }
+    drop(g);
+    close(how);
+}
+
 /// A navigation step (from the pad, the keys, the mouse or the control channel); false when
 /// the panel is not open.
 pub fn nav(n: Nav, how: &str) -> bool {
@@ -303,6 +419,12 @@ pub fn nav(n: Nav, how: &str) -> bool {
         Outcome::Close => {
             drop(g);
             close(how);
+        }
+        Outcome::Quit => {
+            drop(g);
+            close(how);
+            crate::info!("panel: Quit Game confirmed ({how}): the session ends");
+            crate::quit::REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         Outcome::Apply(changes) => {
             p.applied(&changes);
@@ -349,6 +471,8 @@ fn commit(changes: Vec<Change>) {
 pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
     const A: u32 = 1 << 0;
     const B: u32 = 1 << 1;
+    const LB: u32 = 1 << 4;
+    const RB: u32 = 1 << 5;
     const VIEW: u32 = 1 << 10;
     const MENU: u32 = 1 << 11;
     const UP: u32 = 1 << 12;
@@ -402,7 +526,11 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
     if !active() {
         return false;
     }
-    if pressed & A != 0 {
+    if pressed & LB != 0 {
+        nav(Nav::PrevTab, "pad");
+    } else if pressed & RB != 0 {
+        nav(Nav::NextTab, "pad");
+    } else if pressed & A != 0 {
         nav(Nav::Apply, "pad");
     } else if pressed & B != 0 {
         nav(Nav::Close, "pad");
@@ -455,7 +583,7 @@ pub const HOTKEY_VK: u8 = 0x71;
 
 /// A key pressed in the game's window (Windows' virtual-key code): true when the panel takes
 /// it (F2 always; every key while the panel is open). Up and Down (W, S) choose, Left and Right
-/// (A, D) change, Enter (Space, E) applies, Esc (Backspace) closes.
+/// (A, D) change, Enter (Space, E) applies, Esc (Backspace) closes, Tab (Q, R) changes the tab.
 pub fn key_down(vk: u8, repeat: bool) -> bool {
     if vk == HOTKEY_VK {
         if !repeat {
@@ -474,6 +602,8 @@ pub fn key_down(vk: u8, repeat: bool) -> bool {
         0x27 | 0x44 => Some(Nav::Right),
         0x0D | 0x20 | 0x45 if !repeat => Some(Nav::Apply),
         0x1B | 0x08 if !repeat => Some(Nav::Close),
+        0x09 | 0x52 if !repeat => Some(Nav::NextTab),
+        0x51 if !repeat => Some(Nav::PrevTab),
         _ => None,
     };
     if let Some(n) = n {
@@ -511,6 +641,26 @@ pub fn click(x: i32, y: i32, left: bool) {
     let (px, py, s, geo) = placed;
     let (ux, uy) = ((x - px as i32) as f32 / s, (y - py as i32) as f32 / s);
     match geo.hit(ux, uy) {
+        Some(Hit::Tab(t)) => {
+            let mut g = PANEL.lock();
+            if let Some(p) = g.as_mut()
+                && p.tab != TABS[t]
+            {
+                p.show(TABS[t]);
+                EDITS.fetch_add(1, Relaxed);
+            }
+        }
+        Some(Hit::Row(i, _)) if PANEL.lock().as_ref().is_some_and(|p| p.tab == Tab::Quit) => {
+            let mut g = PANEL.lock();
+            let Some(p) = g.as_mut() else { return };
+            if i >= QUIT_ITEMS || p.confirm {
+                return;
+            }
+            p.quit_sel = i;
+            EDITS.fetch_add(1, Relaxed);
+            drop(g);
+            nav(Nav::Apply, "click");
+        }
         Some(Hit::Row(i, side)) => {
             let mut g = PANEL.lock();
             let Some(p) = g.as_mut() else { return };
@@ -540,7 +690,7 @@ pub fn click(x: i32, y: i32, left: bool) {
 }
 
 /// Control channel `panel ...` (tests without a controller): open, close, toggle, up, down,
-/// left, right, apply, back, state.
+/// left, right, apply, back, prev-tab, next-tab, state.
 pub fn control(arg: &str) -> Result<(), String> {
     match arg {
         "open" => open("control"),
@@ -551,7 +701,10 @@ pub fn control(arg: &str) -> Result<(), String> {
             match g.as_ref() {
                 None => crate::info!("panel: closed"),
                 Some(p) => crate::info!(
-                    "panel: open, row {} of {} selected, {} not applied: {}",
+                    "panel: open on {}{}, quit item {}, row {} of {} selected, {} not applied: {}",
+                    p.tab.title(),
+                    if p.confirm { " (quit asked)" } else { "" },
+                    p.quit_sel + 1,
                     p.sel + 1,
                     p.rows.len(),
                     p.pending(),
@@ -567,7 +720,9 @@ pub fn control(arg: &str) -> Result<(), String> {
                 "right" => Nav::Right,
                 "apply" => Nav::Apply,
                 "back" => Nav::Close,
-                _ => return Err(format!("panel: '{arg}': open, close, toggle, up, down, left, right, apply, back or state")),
+                "prev-tab" => Nav::PrevTab,
+                "next-tab" => Nav::NextTab,
+                _ => return Err(format!("panel: '{arg}': open, close, toggle, up, down, left, right, apply, back, prev-tab, next-tab or state")),
             };
             if !nav(n, "control") {
                 return Err("panel: not open".into());
@@ -611,7 +766,15 @@ enum Hit {
     Row(usize, i32),
     Apply,
     Close,
+    /// A tab (its place in `TABS`).
+    Tab(usize),
 }
+
+/// The tabs' places in the header: (x, width), design units.
+fn tab_rect(i: usize) -> (f32, f32, f32, f32) {
+    (SIDE + i as f32 * (TAB_W + 18.0), 16.0, TAB_W, 50.0)
+}
+const TAB_W: f32 = 200.0;
 
 impl Geometry {
     fn rows_end(&self) -> f32 {
@@ -635,6 +798,9 @@ impl Geometry {
     }
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         let inside = |r: (f32, f32, f32, f32)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3;
+        if let Some(t) = (0..TABS.len()).find(|&t| inside(tab_rect(t))) {
+            return Some(Hit::Tab(t));
+        }
         if inside(self.button(true)) {
             return Some(Hit::Apply);
         }
@@ -690,11 +856,25 @@ pub fn wrap(text: &str, max: f32, lines: usize, measure: impl Fn(&str) -> f32) -
     out
 }
 
-/// The panel's buttons and keys, named as the controller in use shows them.
-fn hints() -> [String; 2] {
-    let (ok, back) = if crate::input::pad_is_playstation() { ("Cross", "Circle") } else { ("A", "B") };
+/// The panel's buttons and keys for what `p` shows, named as the controller in use shows them.
+fn hints(p: &Panel) -> [String; 2] {
+    let ps = crate::input::pad_is_playstation();
+    let (ok, back) = if ps { ("Cross", "Circle") } else { ("A", "B") };
+    let tabs = if ps { "L1/R1" } else { "LB/RB" };
     let menu = if cfg!(target_os = "macos") { "F2 or Cmd+," } else { "F2" };
-    [format!("Up/Down Choose    Left/Right Change    {ok} Apply    {back} Close"), format!("Keys: arrows, Enter applies, Esc closes; {menu} opens and closes")]
+    match (p.tab, p.confirm) {
+        (Tab::Quit, true) => [format!("{ok} Quit    {back} Back"), "Keys: Enter quits, Esc goes back".into()],
+        (Tab::Quit, false) => [format!("Up/Down Choose    {ok} Select    {back} Close    {tabs} Tabs"), format!("Keys: arrows, Enter selects, Esc closes, Tab changes tab; {menu} opens and closes")],
+        (Tab::Settings, _) => [format!("Up/Down Choose    Left/Right Change    {ok} Apply    {back} Close    {tabs} Tabs"), format!("Keys: arrows, Enter applies, Esc closes, Tab changes tab; {menu} opens and closes")],
+    }
+}
+
+/// The rows the panel shows (the Quit Game tab's items, or the settings), for the layout.
+fn rows_shown(p: &Panel) -> usize {
+    match p.tab {
+        Tab::Quit => QUIT_ITEMS,
+        Tab::Settings => p.rows.len().min(p.visible),
+    }
 }
 
 /// The panel drawn, its key and size.
@@ -755,8 +935,8 @@ pub fn placed(x: u32, y: u32) {
 #[cfg(unix)]
 fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
     use crate::platform::text::{Align, Canvas};
-    let shown = p.rows.len().min(p.visible);
-    let geo = Geometry { rows: shown, scroll: p.rows.len() > p.visible };
+    let shown = rows_shown(p);
+    let geo = Geometry { rows: shown, scroll: p.tab == Tab::Settings && p.rows.len() > p.visible };
     let (w, h) = ((W * s).round() as u32, (geo.height() * s).round() as u32);
     const BACK: [u8; 3] = [14, 13, 16];
     const BRONZE: [u8; 3] = [150, 134, 104];
@@ -770,7 +950,15 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
     c.fill((0.0, hd - 2.0, W, 2.0), BRONZE);
     c.fill((0.0, 0.0, 2.0, hd), BRONZE);
     c.fill((W - 2.0, 0.0, 2.0, hd), BRONZE);
-    c.label("Advanced Settings", (SIDE, 18.0, 560.0, 44.0), 34.0, [236, 226, 200], Align::Left);
+    // The tabs: the one shown lit and underlined.
+    for (i, t) in TABS.iter().enumerate() {
+        let r = tab_rect(i);
+        let on = *t == p.tab;
+        c.label(t.title(), (r.0, r.1, r.2, r.3 - 6.0), 32.0, if on { [236, 226, 200] } else { MUTED }, Align::Left);
+        if on {
+            c.fill((r.0, r.1 + r.3 - 4.0, c.label_width(t.title(), 32.0).min(r.2), 3.0), BRONZE);
+        }
+    }
     let platform = match crate::pcsettings::Platform::this() {
         crate::pcsettings::Platform::Windows => "Windows",
         crate::pcsettings::Platform::MacOS => "macOS",
@@ -778,6 +966,10 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
     };
     c.label(&format!("PriSm5 \u{00B7} {platform}"), (W - SIDE - 300.0, 24.0, 300.0, 32.0), 21.0, MUTED, Align::Right);
     c.fill((SIDE, 72.0, W - 2.0 * SIDE, 1.0), [66, 61, 52]);
+    if p.tab == Tab::Quit {
+        render_quit(p, &mut c, &geo);
+        return (c.pixels, w, h, geo);
+    }
     for (i, r) in p.rows.iter().skip(p.top).take(shown).enumerate() {
         let top = ROW_TOP + i as f32 * ROW_PITCH;
         let selected = p.top + i == p.sel;
@@ -825,7 +1017,7 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
     let ft = geo.footer_top();
     c.fill((SIDE, ft - 6.0, W - 2.0 * SIDE, 1.0), [66, 61, 52]);
     let hint_w = geo.button(true).0 - SIDE - 16.0;
-    for (i, line) in hints().iter().enumerate() {
+    for (i, line) in hints(p).iter().enumerate() {
         c.label(line, (SIDE + 4.0, ft + 4.0 + i as f32 * HINT_LINE, hint_w, HINT_LINE), 19.0, [168, 160, 146], Align::Left);
     }
     for (apply, text) in [(true, "Apply"), (false, "Close")] {
@@ -838,12 +1030,76 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
     (c.pixels, w, h, geo)
 }
 
+/// The Quit Game tab under the header: its items, the selected one's description (or the
+/// question once Quit was chosen), the hints and the buttons (Select / Close, Quit / Back).
+#[cfg(unix)]
+fn render_quit(p: &Panel, c: &mut crate::platform::text::Canvas, geo: &Geometry) {
+    use crate::platform::text::Align;
+    const BRONZE: [u8; 3] = [150, 134, 104];
+    const INK: [u8; 3] = [226, 216, 194];
+    const WARN: [u8; 3] = [236, 196, 110];
+    let items = quit_items(launched_by_os());
+    for (i, (label, _)) in items.iter().enumerate() {
+        let top = ROW_TOP + i as f32 * ROW_PITCH;
+        let selected = i == p.quit_sel;
+        let (back, ink) = if selected { (BRONZE, [12, 11, 10]) } else { ([24, 23, 26], INK) };
+        c.fill((SIDE, top, W - 2.0 * SIDE, ROW_H), back);
+        c.label(label, (SIDE + 18.0, top, W - 2.0 * SIDE - 36.0, ROW_H), 26.0, ink, Align::Left);
+    }
+    let desc_top = geo.desc_top();
+    c.fill((SIDE, desc_top - 8.0, W - 2.0 * SIDE, 1.0), [66, 61, 52]);
+    let max = W - 2.0 * SIDE - 8.0;
+    let (text, color) = if p.confirm {
+        let (ok, back) = if crate::input::pad_is_playstation() { ("Cross", "Circle") } else { ("A", "B") };
+        (format!("Quit now? Progress since the game's last save is lost. {ok} or Enter quits, {back} or Esc goes back."), WARN)
+    } else {
+        (items[p.quit_sel.min(QUIT_ITEMS - 1)].1.to_string(), [206, 198, 182])
+    };
+    for (i, line) in wrap(&text, max, DESC_LINES, |t| c.label_width(t, 23.0)).iter().enumerate() {
+        c.label(line, (SIDE + 4.0, desc_top + i as f32 * DESC_LINE, max, DESC_LINE), 23.0, color, Align::Left);
+    }
+    let ft = geo.footer_top();
+    c.fill((SIDE, ft - 6.0, W - 2.0 * SIDE, 1.0), [66, 61, 52]);
+    let hint_w = geo.button(true).0 - SIDE - 16.0;
+    for (i, line) in hints(p).iter().enumerate() {
+        c.label(line, (SIDE + 4.0, ft + 4.0 + i as f32 * HINT_LINE, hint_w, HINT_LINE), 19.0, [168, 160, 146], Align::Left);
+    }
+    let (ok_text, back_text) = if p.confirm { ("Quit", "Back") } else { ("Select", "Close") };
+    for (apply, text) in [(true, ok_text), (false, back_text)] {
+        let b = geo.button(apply);
+        let lit = apply && p.confirm;
+        c.fill(b, if lit { BRONZE } else { [66, 61, 52] });
+        c.fill((b.0 + 2.0, b.1 + 2.0, b.2 - 4.0, b.3 - 4.0), if lit { BRONZE } else { [28, 27, 30] });
+        c.label(text, b, 23.0, if lit { [12, 11, 10] } else { INK }, Align::Center);
+    }
+}
+
 /// The panel at scale `s` on Windows: the system box's list (`textbox::render`, GDI) with a row
 /// a setting, its value at the right and the selected one's description under it.
 #[cfg(windows)]
 fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
-    let shown = p.rows.len().min(p.visible);
-    let geo = Geometry { rows: shown, scroll: p.rows.len() > p.visible };
+    let shown = rows_shown(p);
+    let geo = Geometry { rows: shown, scroll: p.tab == Tab::Settings && p.rows.len() > p.visible };
+    let [pad, keys] = hints(p);
+    let other = TABS.iter().filter(|t| **t != p.tab).map(|t| t.title()).collect::<Vec<_>>().join(", ");
+    let frame_h = (s * 1080.0).round() as u32;
+    if p.tab == Tab::Quit {
+        let items = quit_items(launched_by_os());
+        let rows = items.iter().enumerate().map(|(i, (label, desc))| (label.to_string(), String::new(), if i == p.quit_sel { desc.to_string() } else { String::new() })).collect();
+        let position = if p.confirm { "Quit now? Progress since the game's last save is lost.".to_string() } else { format!("Also: {other}") };
+        let content = crate::textbox::Content {
+            title: "Quit Game".into(),
+            text: String::new(),
+            placeholder: String::new(),
+            max_len: 0,
+            caret: false,
+            hint: format!("{pad}\n{keys}"),
+            keys: None,
+            list: Some(crate::textbox::List { rows, selected: p.quit_sel, above: false, below: false, position }),
+        };
+        let (px, w, h) = crate::textbox::render(&content, frame_h);
+        return (px, w, h, geo);
+    }
     let rows = p
         .rows
         .iter()
@@ -857,9 +1113,8 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
         .collect();
     let pending = p.pending();
     let status = if pending > 0 { format!("{pending} not applied") } else { p.status.clone() };
-    let [pad, keys] = hints();
     let content = crate::textbox::Content {
-        title: "Advanced Settings".into(),
+        title: "Settings".into(),
         text: String::new(),
         placeholder: String::new(),
         max_len: 0,
@@ -868,7 +1123,6 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
         keys: None,
         list: Some(crate::textbox::List { rows, selected: p.sel - p.top, above: p.top > 0, below: p.top + shown < p.rows.len(), position: status }),
     };
-    let frame_h = (s * 1080.0).round() as u32;
     let (px, w, h) = crate::textbox::render(&content, frame_h);
     (px, w, h, geo)
 }
@@ -977,6 +1231,69 @@ mod tests {
     }
 
     #[test]
+    fn l1_and_r1_change_the_tab_and_wrap() {
+        let mut p = sample();
+        p.show(Tab::Quit);
+        assert_eq!(p.nav(Nav::NextTab), Outcome::Moved);
+        assert_eq!(p.tab, Tab::Settings);
+        assert_eq!(p.nav(Nav::NextTab), Outcome::Moved);
+        assert_eq!(p.tab, Tab::Quit);
+        assert_eq!(p.nav(Nav::PrevTab), Outcome::Moved);
+        assert_eq!(p.tab, Tab::Settings);
+        // (The settings tab moves as before.)
+        assert_eq!(p.nav(Nav::Down), Outcome::Moved);
+        assert_eq!(p.sel, 1);
+    }
+
+    #[test]
+    fn quit_asks_once_more_and_back_is_back() {
+        let mut p = sample();
+        p.show(Tab::Quit);
+        assert_eq!(p.nav(Nav::Left), Outcome::Same, "no values on the Quit Game tab");
+        assert_eq!(p.nav(Nav::Apply), Outcome::Moved);
+        assert!(p.confirm);
+        assert_eq!(p.nav(Nav::Down), Outcome::Same, "the question holds the selection");
+        assert_eq!(p.nav(Nav::Close), Outcome::Moved, "Circle while asked: back, not closed");
+        assert!(!p.confirm);
+        assert_eq!(p.nav(Nav::Apply), Outcome::Moved);
+        assert_eq!(p.nav(Nav::Apply), Outcome::Quit);
+        // A tab change drops the question.
+        let mut p = sample();
+        p.show(Tab::Quit);
+        p.nav(Nav::Apply);
+        p.nav(Nav::NextTab);
+        p.nav(Nav::PrevTab);
+        assert!(!p.confirm);
+        assert_eq!(p.nav(Nav::Close), Outcome::Close);
+    }
+
+    #[test]
+    fn return_to_game_closes() {
+        let mut p = sample();
+        p.show(Tab::Quit);
+        assert_eq!(p.nav(Nav::Down), Outcome::Moved);
+        assert_eq!(p.quit_sel, 1);
+        assert_eq!(p.nav(Nav::Apply), Outcome::Close);
+        assert_eq!(p.nav(Nav::Up), Outcome::Moved);
+        assert_eq!(p.quit_sel, 0);
+    }
+
+    #[test]
+    fn the_quit_item_names_prism5_os_when_it_started_the_game() {
+        assert_eq!(quit_items(false)[0].0, "Quit Game");
+        assert_eq!(quit_items(true)[0].0, "Quit to PriSm5");
+    }
+
+    #[test]
+    fn clicks_find_the_tabs() {
+        let g = Geometry { rows: 2, scroll: false };
+        let t = tab_rect(1);
+        assert_eq!(g.hit(t.0 + 10.0, t.1 + 10.0), Some(Hit::Tab(1)));
+        let t = tab_rect(0);
+        assert_eq!(g.hit(t.0 + 10.0, t.1 + 10.0), Some(Hit::Tab(0)));
+    }
+
+    #[test]
     fn sliders_step_on_their_grid() {
         let r = Row { key: "k".into(), label: "k".into(), tooltip: String::new(), values: Values::Slider { min: 0.1, max: 3.0, step: 0.1 }, value: 1.0f32.to_bits(), pending: 1.0f32.to_bits() };
         let up = f32::from_bits(r.step(r.pending, 1));
@@ -997,7 +1314,7 @@ mod tests {
         assert_eq!(offered(win), crate::pcsettings::PANEL_IDS);
         // (A monitor list of one: no row.)
         assert!(!panel_offers("Monitor", 1, win));
-        assert_eq!(panel_option_count("WindowMode", 3, Platform::MacOS), 2);
+        assert_eq!(panel_option_count("WindowMode", 3, Platform::MacOS), 3);
         assert_eq!(panel_option_count("WindowMode", 3, Platform::Linux), 2);
         assert_eq!(panel_option_count("WindowMode", 3, Platform::Windows), 3);
         assert_eq!(panel_option_count("FrameRateLimit", 4, Platform::MacOS), 4);
@@ -1035,9 +1352,14 @@ mod tests {
     fn draws_readably_at_1080p_to_4k() {
         let mut p = sample();
         p.nav(Nav::Left);
+        let mut quit = sample();
+        quit.show(Tab::Quit);
+        let mut asked = quit.clone();
+        asked.nav(Nav::Apply);
+        for (name, p) in [("settings", &p), ("quit", &quit), ("asked", &asked)] {
         for (pw, ph) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
             let s = scale_for(pw, ph);
-            let (px, w, h, geo) = render(&p, s);
+            let (px, w, h, geo) = render(p, s);
             assert_eq!(px.len(), (w * h * 4) as usize);
             assert!(w <= pw && h <= ph, "{w}x{h} in {pw}x{ph}");
             assert_eq!(h, (geo.height() * s).round() as u32);
@@ -1045,8 +1367,9 @@ mod tests {
             assert!(px.chunks_exact(4).filter(|q| q[0] > 180 && q[1] > 180 && q[2] > 180).count() > 500, "{pw}x{ph}");
             if let Some(dir) = std::env::var_os("PRISM5_PANEL_PNG") {
                 let rgba: Vec<u8> = px.chunks_exact(4).flat_map(|q| [q[2], q[1], q[0], 255]).collect();
-                std::fs::write(std::path::Path::new(&dir).join(format!("panel-{ph}.png")), crate::gpu::png::encode(w, h, &rgba)).unwrap();
+                std::fs::write(std::path::Path::new(&dir).join(format!("panel-{name}-{ph}.png")), crate::gpu::png::encode(w, h, &rgba)).unwrap();
             }
+        }
         }
     }
 }

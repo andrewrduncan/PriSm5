@@ -24,13 +24,14 @@ use std::sync::Arc;
 /// Pointer chain nodes a compiled plan holds at most (plans with more take the full path).
 const MAX_NODES: usize = 48;
 
-/// Where a pointer or word comes from: a user-data pair, a chain node's value, or a
-/// program-relative address.
+/// Where a pointer or word comes from: a user-data pair, a chain node's value, a
+/// program-relative address, or two user-data words with bits cleared (`Ptr::Pair`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Root {
     User(u16),
     Node(u16),
     Pc(u64),
+    Pair(u16, u16, u32),
 }
 
 /// A pointer read at `off` from `from` (one structurally distinct `Ptr::Mem` of the plan).
@@ -65,6 +66,15 @@ struct Res {
     written: bool,
     /// Globals: the bytes their constant-offset loads read (`Resource::extent`).
     extent: Option<u64>,
+    /// A buffer whose V# the program takes from its registers when it runs (`Resource::runtime`;
+    /// read-only here: written ones are refused by the full path); `formatted`: read with format
+    /// conversion (the translation's run-time format then).
+    runtime: Option<bool>,
+    /// Some word has no rule here (a draw-time expression, a record's word, a table entry): the
+    /// words are resolved by the full path's rules (`shaders::resource_words`, `DS_LEAN_EXPR=1`).
+    delegate: bool,
+    /// `super::picked_whole` of its words.
+    whole: bool,
 }
 
 /// A scalar load: `dwords` at `off` from `from`; `data`: `Plan::load_data`.
@@ -101,6 +111,8 @@ pub(super) struct LeanPlan {
     cmp: u64,
     /// The plan supports the lean path (no image tables, no errors).
     ok: bool,
+    /// Why not (`WHY_NAMES`), the first reason found.
+    why: u8,
     hints: Cell<[u32; 3]>,
     trs: RefCell<Vec<TrEntry>>,
     /// The next entry `learn` replaces when `trs` is full.
@@ -111,7 +123,41 @@ pub(super) struct LeanPlan {
     /// Per buffer resource: the format and swizzle `single_format` last answered for, with
     /// the thread's format-memo generation and the answer.
     single: RefCell<Vec<Option<(u32, u64, bool)>>>,
+    /// The analysis plan, for the words resolved by the full path's rules (`Res::delegate`).
+    plan: Arc<Plan>,
 }
+
+/// `DS_LEAN_EXPR=1`: a resource with words of draw-time expressions, records or table entries
+/// takes the lean path, those words resolved by the full path's rules (`shaders::resource_words`).
+/// Off: the whole preparation takes the full path. STAR WARS Galactic Racer: ~1M preparations a
+/// run (about a quarter of them) fell back so.
+fn lean_expr() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LEAN_EXPR").ok().as_deref() == Some("1"))
+}
+
+/// `DS_LEAN_PAIR=1`: pointers made of two user-data words (`Ptr::Pair`) are roots of the lean
+/// path's chains and loads; off: their plans take the full path ("scalar loads", "pointer chain").
+fn lean_pair() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LEAN_PAIR").ok().as_deref() == Some("1"))
+}
+
+fn lean_runtime() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LEAN_RUNTIME").ok().as_deref() == Some("1"))
+}
+
+/// Lean preparations that fell back as unreadable or unevaluable, by where: [a resource's
+/// descriptor pointer, a descriptor word, an image of no known dimension, an image table, a
+/// scalar load's pointer] (`FAIL_NAMES`).
+static FAIL_AT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const FAIL_NAMES: [&str; 5] = ["descriptor pointer", "descriptor word", "image dimension", "image table", "scalar load pointer"];
+
+/// Preparations left to the full path by the plan's reason: [-, plan errors, image table, runtime
+/// resource, open resource, pointer chain too deep, scalar loads not compiled, buffer picked from records].
+static WHY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const WHY_NAMES: [&str; 8] = ["-", "plan errors", "image table", "runtime resource", "open resource", "pointer chain", "scalar loads", "picked buffer"];
 
 /// Translations kept per plan (round robin).
 const TRS_PER_PLAN: usize = 16;
@@ -145,6 +191,8 @@ fn root_of(p: &Ptr, nodes: &mut Vec<(Ptr, Node)>) -> Option<Root> {
     match p {
         Ptr::User(k) => Some(Root::User(*k)),
         Ptr::Pc(o) => Some(Root::Pc(*o)),
+        // (`DS_LEAN_PAIR=1`: the low and high halves from two user-data words, as `Reader::ptr`.)
+        Ptr::Pair(lo, hi, clear) if lean_pair() => Some(Root::Pair(*lo, *hi, *clear)),
         Ptr::Pair(..) => None,
         Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
             if let Some(i) = nodes.iter().position(|(q, _)| q == p) {
@@ -192,14 +240,24 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     let mut nodes: Vec<(Ptr, Node)> = Vec::new();
     let mut res = Vec::with_capacity(plan.resources.len());
     let mut ok = plan.errors.is_empty();
+    let mut why: u8 = if ok { 0 } else { 1 };
     for (i, r) in plan.resources.iter().enumerate() {
-        if r.kind == ResKind::ImageTable || r.runtime || r.open {
+        // (`DS_LEAN_RUNTIME=1`: read-only runtime buffers take the lean path.
+        // Wolverine: 90% of the preparations left to the full path, 2.3 us there vs 0.9 here.)
+        let runtime_ok = r.runtime && r.kind == ResKind::Buffer && !r.written && lean_runtime();
+        if r.kind == ResKind::ImageTable || (r.runtime && !runtime_ok) || r.open || r.picked {
+            if ok {
+                why = if r.kind == ResKind::ImageTable { 2 } else if r.picked { 7 } else if r.runtime { 3 } else { 4 };
+            }
             ok = false;
         }
         let first = match r.dwords.first() {
             Some(Prov::Mem(p, off)) => match root_of(p, &mut nodes) {
                 Some(rt) => Some((rt, *off)),
                 None => {
+                    if ok {
+                        why = 5;
+                    }
                     ok = false;
                     None
                 }
@@ -210,9 +268,16 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         for (k, p) in r.dwords.iter().take(8).enumerate() {
             words[k] = word_of(p, &mut nodes);
         }
-        res.push(Res { kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64) });
+        // (Only words without a rule here for a reason other than a pointer chain too deep: those
+        // the full path resolves through chains this plan does not hold.)
+        let no_rule = |p: &Prov| matches!(p, Prov::Unknown | Prov::Table(..) | Prov::Expr(_) | Prov::Record(_));
+        let delegate = lean_expr() && r.dwords.len() <= 8 && r.dwords.iter().any(no_rule) && r.dwords.iter().zip(&words).all(|(p, w)| !matches!(w, Word::Bad) || no_rule(p));
+        res.push(Res { kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, whole: delegate && super::picked_whole(&r.dwords) });
     }
     if compile_loads(&plan, &mut nodes).is_none() {
+        if ok {
+            why = 6;
+        }
         ok = false;
     }
     let has_buffers = plan.resources.iter().any(|r| r.kind == ResKind::Buffer);
@@ -232,11 +297,13 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         dim2,
         cmp,
         ok,
+        why,
         hints: Cell::new(super::READ_HINTS.with(|h| h.borrow().get(&key).copied().unwrap_or([0; 3]))),
         trs: RefCell::new(Vec::new()),
         next: Cell::new(0),
         last: RefCell::new((Vec::new(), Vec::new(), 0)),
         single: RefCell::new(vec![None; n]),
+        plan,
     });
     PLANS.with(|t| {
         let mut t = t.borrow_mut();
@@ -279,6 +346,7 @@ fn root_val(r: Root, lp: &LeanPlan, nodes: &[(Ptr, Node)], vals: &mut Vals, rd: 
     match r {
         Root::User(k) => Some((*user.get(k as usize)? as u64) | ((*user.get(k as usize + 1)? as u64) << 32)),
         Root::Pc(o) => Some(code_base + o),
+        Root::Pair(lo, hi, clear) => Some((*user.get(lo as usize)? & !clear) as u64 | (*user.get(hi as usize)? as u64 & 0xFFFF) << 32),
         Root::Node(i) => node_val(i as usize, lp, nodes, vals, rd, user, code_base),
     }
 }
@@ -418,6 +486,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let lp = plan_for(plan_key, insts, stage)?;
     if !lp.ok {
         STATS[1].fetch_add(1, Ordering::Relaxed);
+        WHY[lp.why as usize & 7].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
@@ -447,6 +516,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             Some((root, off)) => match root_val(root, &lp, nodes, &mut vals, &mut rd, user, code_base) {
                 Some(b) => Some(b + off as u64),
                 None => {
+                    FAIL_AT[0].fetch_add(1, Ordering::Relaxed);
                     fail(resources, res_addrs);
                     return None;
                 }
@@ -456,11 +526,18 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         res_addrs.push(src);
         let n = r.n as usize;
         let block = r.block && src.is_some_and(|b| rd.read_into(b, &mut w[..n]));
-        if !block {
+        if !block && r.delegate {
+            if super::resource_words(&mut rd, &lp.plan, i, Some(r.whole), user, &mut w).is_err() {
+                FAIL_AT[1].fetch_add(1, Ordering::Relaxed);
+                fail(resources, res_addrs);
+                return None;
+            }
+        } else if !block {
             for k in 0..n {
                 match eval_word(r.words[k], &lp, nodes, &mut vals, &mut rd, user, code_base) {
                     Some(x) => w[k] = x,
                     None => {
+                        FAIL_AT[1].fetch_add(1, Ordering::Relaxed);
                         fail(resources, res_addrs);
                         return None;
                     }
@@ -469,8 +546,14 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         }
         match r.kind {
             ResKind::Buffer => {
-                let v = Vsharp::decode(&w);
-                let (format, dst_sel) = if lp.fmt_mask & (1 << i.min(63)) == 0 {
+                let mut v = Vsharp::decode(&w);
+                if v.num_records == u32::MAX {
+                    v.num_records = super::believed_count(addr, &lp.plan, i, user, &v);
+                }
+                let (format, dst_sel) = if let Some(formatted) = r.runtime {
+                    // (As the full path: its V# is in the program's registers, format included.)
+                    if formatted { (translate::FORMAT_RT, 0) } else { (0, 0) }
+                } else if lp.fmt_mask & (1 << i.min(63)) == 0 {
                     (0, 0)
                 } else if compute && translate::rt_format_entry(v.format as u16) != 0 {
                     let want = (v.format as u32) << 16 | v.dst_sel as u32;
@@ -505,13 +588,32 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             }
             ResKind::Image => {
                 let t = Tsharp::decode(&w);
-                let Some(dim) = ImageDim::from_type(t.ty, t.depth) else {
+                // (A picked T# naming no usable texture is a null image with its instructions'
+                // dimension on the full path: left to it.)
+                if r.delegate && !r.written && matches!(lp.plan.resources[i].dwords[0], Prov::Expr(_)) && (t.base == 0 || super::super::images::vk_format(t.format).is_none() || ImageDim::from_type(t.ty, t.depth).is_none()) {
+                    FAIL_AT[2].fetch_add(1, Ordering::Relaxed);
                     fail(resources, res_addrs);
                     return None;
-                };
-                let dim = if compute && matches!(t.ty, 9 | 10) && !r.written && lp.dim3 & (1 << i.min(63)) != 0 { ImageDim::D3OrD2 } else { dim };
+                }
+                // (None bound, as the full path has it: `ResKind::Image` in `prepare`. The
+                // dimension is known once that path met such a slot of this program.)
+                let dim = ImageDim::from_type(t.ty, t.depth).filter(|_| t.base != 0);
+                let none = dim.is_none() || !r.written && super::odd_null() && super::super::images::vk_format(t.format).is_none();
+                if none {
+                    let known = if !r.written || super::super::hal::caps().robust_null { super::table_dim_known(lp.key, i) } else { None };
+                    let Some(dim) = known else {
+                        FAIL_AT[2].fetch_add(1, Ordering::Relaxed);
+                        fail(resources, res_addrs);
+                        return None;
+                    };
+                    specs.push(ResSpec::Image { dim, class: translate::NumClass::Float, depth: true, order: 0 });
+                    resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
+                    continue;
+                }
+                let Some(dim) = dim else { unreachable!("an image without a type is none") };
+                let dim = if compute && matches!(t.ty, 9 | 10) && !r.written && lp.dim3 & super::low_bit(i) != 0 { ImageDim::D3OrD2 } else { dim };
                 let dim = if matches!(dim, ImageDim::D2 | ImageDim::D2Array) && !r.written && super::dim_by_instructions() {
-                    let bit = 1u64 << i.min(63);
+                    let bit = super::low_bit(i);
                     if lp.dim2.1 & bit != 0 {
                         ImageDim::D2Array
                     } else if lp.dim2.0 & bit != 0 {
@@ -531,6 +633,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
             }
             ResKind::ImageTable => {
+                FAIL_AT[3].fetch_add(1, Ordering::Relaxed);
                 fail(resources, res_addrs);
                 return None;
             }
@@ -548,18 +651,16 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             }
         }
         if cmp_images != 0 {
-            super::super::images::with(|im| {
-                for (i, (r, s)) in resources.iter().zip(specs.iter_mut()).enumerate() {
-                    if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
-                        if i < 64 && cmp_images & (1 << i) != 0 {
-                            *depth = im.depth_view(t);
-                            if *depth {
-                                cmp_depth |= 1 << i;
-                            }
+            for (i, (r, s)) in resources.iter().zip(specs.iter_mut()).enumerate() {
+                if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
+                    if i < 64 && cmp_images & (1 << i) != 0 {
+                        *depth = super::super::images::depth_view(t);
+                        if *depth {
+                            cmp_depth |= 1 << i;
                         }
                     }
                 }
-            });
+            }
         }
     }
     // The translation by template and resource specializations.
@@ -591,6 +692,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             drop(trs);
             pool::put_words(sgpr_data);
             pool::put_loads(data_loads);
+            FAIL_AT[4].fetch_add(1, Ordering::Relaxed);
             fail(resources, res_addrs);
             return None;
         };
@@ -745,6 +847,11 @@ fn jroot(r: Root, nodes: &[(Ptr, Node)], s: &mut JNodes, rd: &mut Reader, code_b
             Some(((lo as u64) | ((hi as u64) << 32), eq))
         }
         Root::Pc(o) => Some((code_base + o, true)),
+        Root::Pair(lo, hi, clear) => {
+            let (l, h) = (*s.user.get(lo as usize)?, *s.user.get(hi as usize)?);
+            let eq = s.first.user.get(lo as usize) == Some(&l) && s.first.user.get(hi as usize) == Some(&h);
+            Some(((l & !clear) as u64 | (h as u64 & 0xFFFF) << 32, eq))
+        }
         Root::Node(i) => {
             let same = jnode(i as usize, nodes, s, rd, code_base)?;
             Some((s.vals[i as usize], same))
@@ -885,7 +992,10 @@ fn join_items_in(addr: u64, lp: &LeanPlan, nodes: &[(Ptr, Node)], te: &TrEntry, 
             }
         }
         if r.kind == ResKind::Buffer {
-            let v = Vsharp::decode(&w);
+            let mut v = Vsharp::decode(&w);
+            if v.num_records == u32::MAX {
+                v.num_records = super::believed_count(addr, &lp.plan, i, &s.user[..], &v);
+            }
             if lp.fmt_mask & (1 << i) != 0 {
                 match first.resources.get(i) {
                     Some(Resolved::Buffer(f)) if f.format == v.format && f.dst_sel == v.dst_sel => {}
@@ -1047,8 +1157,12 @@ pub fn status() -> String {
     if s.iter().all(|&x| x == 0) {
         return timing;
     }
+    let why: Vec<String> = (1..8).map(|k| format!("{} {}", WHY_NAMES[k], WHY[k].load(Ordering::Relaxed))).collect();
     format!(
-        "    lean stage preparations (`tune lean`): {} made here, left to the full path: {} unsupported plans, {} translations not in the table, {} unreadable or unevaluable, {} diagnoses; checked {}, differing {} (equal at a second lean read {}, still differing {})\n",
-        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8]
+        "    lean stage preparations (`tune lean`; unsupported by reason: {}): {} made here, left to the full path: {} unsupported plans, {} translations not in the table, {} unreadable or unevaluable ({}), {} diagnoses; checked {}, differing {} (equal at a second lean read {}, still differing {})\n",
+        why.join(", "),
+        s[0], s[1], s[2], s[3],
+        FAIL_NAMES.iter().zip(&FAIL_AT).map(|(n, c)| format!("{n} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", "),
+        s[4], s[5], s[6], s[7], s[8]
     ) + &timing
 }

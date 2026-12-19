@@ -98,6 +98,9 @@ pub mod text;
 pub mod fpu;
 
 #[cfg(target_os = "linux")]
+#[path = "linux/cpusample.rs"]
+pub mod cpusample;
+#[cfg(target_os = "linux")]
 #[path = "linux/write_watch.rs"]
 pub mod write_watch;
 #[cfg(target_os = "macos")]

@@ -270,7 +270,45 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
             let p = e(tr.b.composite_construct(tr.t.v4f, None, cs))?;
             ok(tr.b.store(var, p, None, []))?;
         }
-        13..=15 => tr.warn(format!("export to pos{} ignored", tgt - 12)),
+        13..=15 => {
+            let x = tr.spec.pos_xform;
+            let Some(first) = crate::translate::clip_export(x, tgt - 12) else {
+                tr.warn(format!("export to pos{} ignored", tgt - 12));
+                return Ok(());
+            };
+            for (k, (cap, builtin)) in [(spirv::Capability::ClipDistance, BuiltIn::ClipDistance), (spirv::Capability::CullDistance, BuiltIn::CullDistance)].into_iter().enumerate() {
+                let used = x >> (8 + 8 * k) & 0xFF;
+                if used == 0 {
+                    continue;
+                }
+                let var = match tr.out_clip[k] {
+                    Some(v) => v,
+                    None => {
+                        tr.b.capability(cap);
+                        let n = tr.u(used.count_ones());
+                        let ty = tr.b.type_array(f, n);
+                        let v = tr.output(ty, Some(builtin), None);
+                        tr.out_clip[k] = Some(v);
+                        v
+                    }
+                };
+                for c in 0..4 {
+                    let d = first + c;
+                    if used >> d & 1 == 0 {
+                        continue;
+                    }
+                    // (A thread without a vertex: dropped, as its position is. A component left
+                    // out of the export: nothing cut.)
+                    let v = if en >> c & 1 != 0 { tr.to_f(vals[c as usize])? } else { tr.f(0.0) };
+                    let out = tr.f(-1.0);
+                    let v = e(tr.b.select(f, None, act, v, out))?;
+                    let i = tr.u((used & ((1 << d) - 1)).count_ones());
+                    let pt = tr.b.type_pointer(None, spirv::StorageClass::Output, f);
+                    let p = e(tr.b.access_chain(pt, None, var, [i]))?;
+                    ok(tr.b.store(p, v, None, []))?;
+                }
+            }
+        }
         32..=63 => {
             let p = tgt - 32;
             let var = match tr.out_params.get(&p) {

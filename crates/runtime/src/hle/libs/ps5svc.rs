@@ -260,6 +260,10 @@ fn next_id() -> i32 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// What the text-to-speech library returns while it is not available (its error facility; the
+/// exact code is unconfirmed, any error makes a title leave speech out).
+const TTS_ERROR_NOT_AVAILABLE: i32 = 0x80AE_0001_u32 as i32;
+
 sysv! {
     fn sceHttp2Init(net_id: i32, ssl_id: i32, pool_size: u64, max_requests: i32) -> i32 {
         let id = next_id();
@@ -570,6 +574,21 @@ sysv! {
         if !code.is_null() { std::ptr::write_bytes(code, 0, 4); }
         NP_ERROR_SIGNED_OUT
     }
+    // The console's search over installed content and its deletion of add-on content (GTA 6
+    // starts both at boot): ready, with nothing installed beyond the game to find or delete.
+    fn sceContentSearchInit(param: *const u8, a1: u64, a2: u32) -> i32 { 0 }
+    fn sceContentSearchTerm() -> i32 { 0 }
+    fn sceContentDeleteInitialize(param: *const u8, a1: u64, a2: u32) -> i32 { 0 }
+    fn sceContentDeleteTerminate() -> i32 { 0 }
+
+    // Text to speech (the console's screen narration, used by accessibility options): not
+    // available here. GTA 6 checks `sceTextToSpeech2Initialize` and leaves speech out when it
+    // fails, so the library reports that and the other calls never come.
+    fn sceTextToSpeech2Initialize(param: *const u8) -> i32 {
+        crate::info!("sceTextToSpeech2Initialize: text to speech is not available");
+        TTS_ERROR_NOT_AVAILABLE
+    }
+
     // Asked with a request id, the user and an output (SAROS); signed out, nothing written.
     fn sceNpGetAccountAge(req: i32, user: i32, age: *mut u8) -> i32 { NP_ERROR_SIGNED_OUT }
     fn sceNpGetAccountLanguage2(req: i32, user: i32, lang: *mut u8) -> i32 { NP_ERROR_SIGNED_OUT }
@@ -619,6 +638,9 @@ sysv! {
 
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceHttp2", [sceHttp2Init, sceHttp2Term]);
+    reg!(r, "libSceTextToSpeech2", [sceTextToSpeech2Initialize]);
+    reg!(r, "libSceContentSearch", [sceContentSearchInit, sceContentSearchTerm]);
+    reg!(r, "libSceContentDelete", [sceContentDeleteInitialize, sceContentDeleteTerminate]);
     reg!(r, "libSceNpWebApi2", [
         sceNpWebApi2Initialize, sceNpWebApi2Terminate, sceNpWebApi2CreateUserContext, sceNpWebApi2DeleteUserContext,
         sceNpWebApi2CreateRequest, sceNpWebApi2AddHttpRequestHeader, sceNpWebApi2SendRequest, sceNpWebApi2ReadData,

@@ -366,8 +366,10 @@ const FINGERPRINT_SAMPLE: u64 = 127;
 /// written 3D images as 2D, `shaders::guess_d3_variant`, 2026-11-13; 8: compute images bound
 /// 2D or as 2D arrays keyed by their instructions' dimension, `shaders::d2_resources`, and every
 /// combination of up to three compared images' depth views, 2026-11-15; 9: programs noted in
-/// the special-mode lists before their guess, `shaders::note_program`, 2026-11-15 night).
-pub(crate) const PREPARATION_RULES: u32 = 9;
+/// the special-mode lists before their guess, `shaders::note_program`, 2026-11-15 night; 10: the
+/// spec flag word's bits from 40 up as they are now, `Learn::Pools` 41 and `bvh_hw` 42, after
+/// branches had used them otherwise, 2026-12-19).
+pub(crate) const PREPARATION_RULES: u32 = 10;
 
 /// The translation fingerprint of the prepared shaders: a sample of the game's compute
 /// programs (`FINGERPRINT_SAMPLE`) translated as `precompile_all` translates them, their
@@ -1467,6 +1469,7 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
         // keeps the formats the learned dispatches had instead of the
         // run-time decode, `FORMAT_RT`: what specializing them would save.)
         if let Ok(insts) = rdna::decode_program(code) {
+            spec.bvh_hw = !spec.bvh_miss && super::shaders::bvh_hw() && super::shaders::traces(*h, &insts);
             let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false, false);
             let learned = spec.resources.clone();
             super::shaders::key_learned(*h, &insts, &plan, &mut spec.resources);

@@ -36,6 +36,10 @@ mimalloc = { version = "0.1", default-features = false }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "instr_info", "fast_fmt", "code_asm"] }
 openh264 = "0.9.10"
 
+[dev-dependencies]
+# The synthetic PS5 package for the test of a game mounted from a `.pkg` (hle::kernel::fs).
+ps5pkg = { path = "../ps5pkg", features = ["testpkg"] }
+
 [build-dependencies]
 cc = "1"
 

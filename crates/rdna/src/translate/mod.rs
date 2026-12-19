@@ -283,6 +283,17 @@ impl DepthSide {
     }
 }
 
+/// Which image tables bind the entries their program was seen to use (`Spec::learn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Learn {
+    No,
+    /// Those read at offsets nothing lists.
+    Tables,
+    /// Those too whose offsets come from any record of a buffer: a pool of thousands, of which a
+    /// program that shades what its rays hit reads a few.
+    Pools,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
     pub stage: Stage,
@@ -364,6 +375,11 @@ pub struct Spec {
     /// the statistics cost the vista 4% of its GPU time as one min and one
     /// add on one address per bank and subgroup (FINDINGS.md 2026-10-30).
     pub lod_lean: bool,
+    /// Image tables with more entries than are bound and no list of records to pick them
+    /// ([`learned_table`]) bind the entries the program was seen to use: each has the list of
+    /// their offsets ([`learn_info_offset`]), and a lane that finds its own missing reads the
+    /// last entry (none) and notes the offset in `BindingKind::Missed`.
+    pub learn: Learn,
     /// Pixel stage: the depth and stencil tests run before the shader
     /// (DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER, D3D's [earlydepthstencil]), so
     /// fragments that fail them do not run it and its image and buffer stores
@@ -439,6 +455,14 @@ pub struct Spec {
     /// binds such a buffer to end where the checks did, and an empty or
     /// unmapped resource as a null descriptor.
     pub hw_bounds: bool,
+    /// Every `image_bvh*_intersect_ray` answers "nothing hit" without reading the tree
+    /// (the runtime's `DS_BVH_MISS`, a trick that switches ray tracing off: the program's walk
+    /// ends at its first node, and what it writes is its no-hit result).
+    pub bvh_miss: bool,
+    /// Every `image_bvh*_intersect_ray` runs as the device's own instruction ([`BVH_SET`]) instead
+    /// of the test in arithmetic: the device offers it and reads nodes in the console's format.
+    /// Set only for programs that test rays, so every other translation keeps its key.
+    pub bvh_hw: bool,
     /// Vertex stage of a draw whose arguments the GPU reads (indexed
     /// indirect draws, see the runtime's `DrawArgs::gpu_args`): this SGPR
     /// receives the start instance (`gl_BaseInstance`), as the command
@@ -585,7 +609,9 @@ pub struct Spec {
     /// Vertex stage: what the console's clipper and viewport transform do with the exported
     /// position that the host's fixed ones do not, applied to the position (`POS_*` bits; 0
     /// none). The draw sets the host viewport to match (`gpu::exec::draw::window_transform`).
-    pub pos_xform: u8,
+    ///
+    /// From bit 8 on: the clip and cull distances among its exports ([`clip_bits`]).
+    pub pos_xform: u32,
     /// Vertex stage: an NGG primitive shader that makes its own primitives (it asks for its
     /// output with GS_ALLOC_REQ and exports them), run as a mesh stage ([`mesh::ngg_to_mesh`])
     /// for point-list draws. The program runs as the console's subgroup does, a workgroup of
@@ -597,23 +623,56 @@ pub struct Spec {
 /// `Spec::pos_xform`: clip-space z from -w to w (PA_CL_CLIP_CNTL.DX_CLIP_SPACE_DEF clear) moved
 /// to the host's 0..w: z' = (z + w) / 2. The viewport's depth range then spans
 /// [offset - scale, offset + scale].
-pub const POS_GL_Z: u8 = 1;
+pub const POS_GL_Z: u32 = 1;
 /// `Spec::pos_xform`: a negative viewport X scale (a mirrored viewport; host viewports have
 /// positive widths): x' = -x, the viewport then |scale| wide. The mirrored screen-space winding
 /// is the console's.
-pub const POS_NEG_X: u8 = 2;
+pub const POS_NEG_X: u32 = 2;
 /// `Spec::pos_xform`: pre-transformed X and Y (PA_CL_VTE_CNTL without the X and Y scale and
 /// offset): x / w and y / w are already screen coordinates. The host viewport is
 /// [`SCREEN_EXTENT`] square from the origin: x' = 2x / SCREEN_EXTENT - w.
-pub const POS_SCREEN: u8 = 4;
+pub const POS_SCREEN: u32 = 4;
 /// `Spec::pos_xform` with [`POS_SCREEN`]: VTX_XY_FMT, X and Y not divided by w either:
 /// x' = w (2x / SCREEN_EXTENT - 1).
-pub const POS_XY_RAW: u8 = 8;
+pub const POS_XY_RAW: u32 = 8;
 /// `Spec::pos_xform`: VTX_Z_FMT, z not divided by w: z' = z w (before [`POS_GL_Z`]).
-pub const POS_Z_RAW: u8 = 16;
+pub const POS_Z_RAW: u32 = 16;
+/// The part of `Spec::pos_xform` that PA_CL_VS_OUT_CNTL gives: which of the eight distances clip
+/// (bits 0..8 of the register) and cull (8..16), and the vectors exported beside the position
+/// (21: point size, layer and viewport; 22 and 23: distances 0..4 and 4..8). 0 without any
+/// distance in use.
+pub fn clip_bits(vs_out_cntl: u32) -> u32 {
+    let vectors = vs_out_cntl >> 22 & 3;
+    let exported = (vectors & 1) * 0x0F0F | (vectors >> 1) * 0xF0F0;
+    match vs_out_cntl & exported {
+        0 => 0,
+        used => (used | vs_out_cntl & 0xE0_0000) << 8,
+    }
+}
+
+/// For position export `n` (1..4) under `Spec::pos_xform` `x`: the first of the four distances it
+/// holds, None when it holds something else.
+fn clip_export(x: u32, n: u32) -> Option<u32> {
+    let has = |bit: u32| x >> (8 + bit) & 1;
+    let at = n.checked_sub(1 + has(21))?;
+    match (has(22), has(23), at) {
+        (1, _, 0) => Some(0),
+        (0, 1, 0) | (1, 1, 1) => Some(4),
+        _ => None,
+    }
+}
+
 /// The host viewport's side for [`POS_SCREEN`] (a power of two: the scaling is exact; at least
 /// any target's size, so the host's viewport clipping cuts nothing a target holds).
 pub const SCREEN_EXTENT: f32 = 16384.0;
+
+/// The extended instruction set of RADV's experimental VK_MESAX_shader_bvh_intersect_ray
+/// (`drivers/radv-bvh`), whose one instruction, [`BVH_INTERSECT_RAY`], is the hardware's
+/// `image_bvh64_intersect_ray` (`Spec::bvh_hw`).
+pub const BVH_SET: &str = "SPV_MESAX_shader_bvh_intersect_ray";
+/// `BvhIntersectRayMESAX`: descriptor (uvec4, one for the subgroup), node pointer (uvec2), extent,
+/// origin, direction, inverse direction; the four result dwords (uvec4).
+pub const BVH_INTERSECT_RAY: u32 = 1;
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
 /// `gpu_res`): per 4 KiB page of [PT_BASE, PT_END) a u64, the device address
@@ -657,8 +716,10 @@ pub const PT_REGIONS: u64 = 64;
 pub const PT_DIR: u64 = PT_FEEDBACK + 256;
 /// Guest memory a directory entry covers (log2).
 pub const PT_DIR_SHIFT: u32 = 21;
-/// The end of the guest addresses the directory covers.
-pub const PT_SPACE: u64 = 1 << 40;
+/// The end of the guest addresses the directory covers (its size: 32 MiB). GTA VI maps its
+/// streamed memory from 0x400_0000_0000 up: with an end of 1 << 40 no program could read it, each
+/// read gave 0 whatever was imported, and its culling programs left every mesh out (2026-12-18).
+pub const PT_SPACE: u64 = 1 << 43;
 
 /// The largest SGPR data a uniform-buffer binding holds (`Spec::sgpr_ubo`;
 /// Vulkan guarantees maxUniformBufferRange >= 16 KiB).
@@ -795,7 +856,10 @@ impl std::hash::Hash for Spec {
         }
         // (Only when set: translations without one keep their keys.)
         if self.pos_xform != 0 {
-            (0x7057_0000_u32 | self.pos_xform as u32).hash(state);
+            (0x7057_0000_u32 | self.pos_xform & 0xFF).hash(state);
+            if self.pos_xform > 0xFF {
+                (self.pos_xform >> 8).hash(state);
+            }
         }
         self.stage.hash(state);
         self.user_sgprs.hash(state);
@@ -819,6 +883,9 @@ impl std::hash::Hash for Spec {
         self.mip_views.hash(state);
         self.lod_stats.hash(state);
         self.lod_lean.hash(state);
+        if self.learn != Learn::No {
+            (0x4C45_4151u32 + self.learn as u32).hash(state);
+        }
         self.early_tests.hash(state);
         if self.early_ok {
             0x4541_524Cu32.hash(state);
@@ -836,6 +903,12 @@ impl std::hash::Hash for Spec {
         }
         if self.hw_bounds {
             0x4842_4E44u32.hash(state);
+        }
+        if self.bvh_miss {
+            0x4256_484Du32.hash(state);
+        }
+        if self.bvh_hw {
+            0x4256_4857u32.hash(state);
         }
         if self.dom_nest {
             0x444F_4D4Eu32.hash(state);
@@ -941,6 +1014,8 @@ pub const PRIVATE_BASE: u32 = 0x7000_0000;
 
 /// Entries of an image table bound as one array of sampled images
 /// (`ResKind::ImageTable`); later entries are not reachable.
+/// Of a table with more, the last bound one is left empty for all past it (63 textures): an entry
+/// more for that would change every translation.
 pub const IMAGE_TABLE_LEN: u32 = 64;
 
 /// Views bound for a storage image whose program selects mip levels
@@ -957,6 +1032,16 @@ pub const LOD_COUNT_SLOTS: u32 = 8;
 /// counts of sampling lanes (dwords 256 + 256 * slot + bank; slot 0 alone
 /// without `Spec::lod_lean`).
 pub const LOD_STATS_DWORDS: u32 = 256 + 256 * LOD_COUNT_SLOTS;
+/// Slots of the binding for table entries found missing (`Spec::learn`).
+pub const MISSED_SLOTS: u32 = 1024;
+/// Its dwords: the number of notes since the CPU last looked, one unused, then per slot the
+/// table's number and the offset.
+pub const MISSED_DWORDS: u32 = 2 + 2 * MISSED_SLOTS;
+
+/// The slot a note goes to (the CPU drops one found in another: half of it is another note's).
+pub fn missed_slot(table: u32, off: u32) -> u32 {
+    ((off >> 2).wrapping_mul(0x9E37_79B1) ^ table.wrapping_mul(0x85EB_CA6B)) >> 22
+}
 /// LOD information of a sampled image, filled from its T# when binding
 /// (resource info dword 0 of an image; one dword per entry of an image
 /// table from [`lod_info_offset`]): counting enabled (T# word 5 bit 25,
@@ -1039,6 +1124,9 @@ pub enum BindingKind {
     StorageImageMips(usize),
     /// IMAGE_TABLE_LEN sampled images: the entries of an image table.
     ImageArray(usize),
+    /// IMAGE_TABLE_LEN storage images: the entries of an image table that is written, those its
+    /// list of records names (levels of one image; `table_listed`).
+    StorageImageArray(usize),
     /// A sampler resource's S# for its instructions without depth comparison.
     Sampler(usize),
     /// The same S# with depth comparison enabled, for its depth-compare
@@ -1053,6 +1141,8 @@ pub enum BindingKind {
     Watchdog,
     /// u32 array of LOD_STATS_DWORDS: the LOD statistics (`Spec::lod_stats`).
     LodStats,
+    /// u32 array of MISSED_DWORDS: offsets of table entries not bound (`Spec::learn`).
+    Missed,
     /// A buffer resource read through its device address (`Spec::addresses`):
     /// no descriptor (its `binding` is unused); the runtime places it as a
     /// `Buffer` and writes the address block.
@@ -1265,7 +1355,7 @@ impl Binding {
     /// Plan resource index of a resource binding.
     pub fn kind_resource(&self) -> Option<usize> {
         match self.kind {
-            BindingKind::Buffer(i) | BindingKind::Address(i) | BindingKind::Image(i) | BindingKind::ImageAlt(i) | BindingKind::CubeFaces(i) | BindingKind::StorageImage(i) | BindingKind::StorageImageMips(i) | BindingKind::ImageArray(i) | BindingKind::Sampler(i) | BindingKind::CompareSampler(i) => Some(i),
+            BindingKind::Buffer(i) | BindingKind::Address(i) | BindingKind::Image(i) | BindingKind::ImageAlt(i) | BindingKind::CubeFaces(i) | BindingKind::StorageImage(i) | BindingKind::StorageImageMips(i) | BindingKind::ImageArray(i) | BindingKind::StorageImageArray(i) | BindingKind::Sampler(i) | BindingKind::CompareSampler(i) => Some(i),
             _ => None,
         }
     }
@@ -1418,9 +1508,39 @@ pub fn thread_limit_offset(plan: &Plan) -> u32 {
 /// programs of 5600 instructions with which Marvel's Wolverine shades what its rays hit.
 const FRESH_HEADER_INSTS: usize = 3000;
 
+/// Dword offset of the first two words of the V# bound for buffer resource `r`, one the program
+/// picks (`Resource::picked`): after the thread limits. None for other resources.
+pub fn picked_info_offset(plan: &Plan, r: usize) -> Option<u32> {
+    plan.resources[r].picked.then(|| thread_limit_offset(plan) + 3 + 2 * plan.resources[..r].iter().filter(|x| x.picked).count() as u32)
+}
+
 /// Total dwords of the SGPR data buffer.
 pub fn sgpr_data_dwords(plan: &Plan) -> u32 {
-    thread_limit_offset(plan) + 3
+    thread_limit_offset(plan) + 3 + 2 * plan.resources.iter().filter(|x| x.picked).count() as u32
+}
+
+/// Whether the entries of image table resource `r` are learned under `Spec::learn`: a table in a
+/// V#'s range that is read at offsets nothing lists, and with `Learn::Pools` one whose records may
+/// be any of a buffer's (`RecordWord::from` and `first` are 0).
+pub fn learned_table(plan: &Plan, r: usize, learn: Learn) -> bool {
+    let x = &plan.resources[r];
+    let table = learn != Learn::No && x.kind == ResKind::ImageTable && !x.written && x.dwords.len() == 4 && x.layout.count.is_none();
+    let pool = || {
+        let w = x.table.and_then(|pc| plan.table_picks.get(&pc)).and_then(|l| l.reg.record());
+        w.is_some_and(|w| w.from == crate::analysis::Prov::Const(0) && w.first == crate::analysis::Prov::Const(0))
+    };
+    table && (!picked_table(plan, x) || learn == Learn::Pools && pool())
+}
+
+/// Dword offset of learned table `r`'s list under `Spec::learn`: IMAGE_TABLE_LEN offsets as
+/// `pick_info_offset`'s, then the table's number (0: its misses are not noted). After all else.
+pub fn learn_info_offset(plan: &Plan, r: usize, learn: Learn) -> Option<u32> {
+    learned_table(plan, r, learn).then(|| sgpr_data_dwords(plan) + (IMAGE_TABLE_LEN + 1) * (0..r).filter(|&k| learned_table(plan, k, learn)).count() as u32)
+}
+
+/// Dwords of the lists of `learn_info_offset`.
+pub fn learn_dwords(plan: &Plan, learn: Learn) -> u32 {
+    (IMAGE_TABLE_LEN + 1) * (0..plan.resources.len()).filter(|&k| learned_table(plan, k, learn)).count() as u32
 }
 
 pub(crate) struct Types {
@@ -1522,6 +1642,8 @@ pub(crate) struct T<'a> {
     /// (private) and GS_ALLOC_REQ's M0 (workgroup), named for `mesh::ngg_to_mesh`.
     pub ngg: Option<[Word; 3]>,
     pub out_pos: Option<Word>,
+    /// The clip and the cull distances (`clip_bits`), arrays of those in use.
+    pub out_clip: [Option<Word>; 2],
     pub out_params: HashMap<u32, Word>,
     pub out_mrt: HashMap<u32, (Word, Word)>,
     /// `Output::guest_reads`: decided from the code before translation ([`guest_access`]).
@@ -1701,6 +1823,7 @@ pub(crate) struct T<'a> {
     pub dump_buf: Option<Word>,
     /// The LOD-statistics binding (`Spec::lod_stats`).
     pub lod_stats_var: Option<Word>,
+    pub missed_var: Option<Word>,
     /// gl_HelperInvocation (fragment LOD statistics skip helper lanes).
     pub helper_var: Option<Word>,
     pub wg_id: Option<Word>,
@@ -1731,6 +1854,8 @@ pub(crate) struct T<'a> {
     pub zero_addr: Option<Word>,
     /// The ray intersection function, once an instruction calls it (`bvh`).
     pub bvh_fn: Option<bvh::BvhFn>,
+    /// [`BVH_SET`]'s import, once an instruction uses it.
+    pub bvh_set: Option<Word>,
     /// `Spec::batched`: this workgroup's x within its command, and its
     /// WorkgroupId as loaded (loaded once in the entry block).
     pub batch_wg: Option<(Word, Word)>,
@@ -3683,6 +3808,14 @@ fn linear_interps(code: &[Inst], spec: &Spec) -> (BTreeSet<u32>, BTreeSet<u32>, 
                 }
                 kill(&mut origin, ins.vdst(), 1);
             }
+            Enc::Vop3 if ins.interp16().is_some() => {
+                // (Its i or j is SRC1. The location is read per vertex whatever the pair.)
+                let o = ins.src(1).checked_sub(256).and_then(|v| origin[v as usize & 255]);
+                if o.is_some_and(|o| (4..=6).contains(&bit_of[o as usize])) {
+                    pcs.insert(ins.pc);
+                }
+                kill(&mut origin, ins.vdst(), 1);
+            }
             Enc::Vop1 if name == "v_mov_b32" && ins.src(0) >= 256 => {
                 origin[ins.vdst() as usize] = origin[(ins.src(0) - 256) as usize];
             }
@@ -3747,6 +3880,8 @@ fn per_vertex_locations(code: &[Inst], spec: &Spec) -> BTreeSet<u32> {
         }
     }
     out.extend(kinds.into_iter().filter(|(_, (f, s))| *f && *s).map(|(l, _)| l));
+    // (Packed 16-bit attributes, `mem::interp16`: each vertex's halves unpacked, then weighted.)
+    out.extend(code.iter().filter_map(|i| i.interp16()).filter_map(|(a, _, _)| attr_location(spec, a)).filter(|(_, flat)| !flat).map(|(l, _)| l));
     out
 }
 
@@ -3759,6 +3894,11 @@ fn bary_gs_io(code: &[Inst], spec: &Spec, pv: &BTreeSet<u32>) -> Option<gs::Bary
     let mut used: u32 = if spec.batched { 1 << BATCH_VARYING } else { 0 };
     for i in code.iter().filter(|i| i.enc == Enc::Vintrp) {
         if let Some((loc, _)) = attr_location(spec, i.intrp_attr()) {
+            used |= 1u32.checked_shl(loc).unwrap_or(0);
+        }
+    }
+    for (a, _, _) in code.iter().filter_map(|i| i.interp16()) {
+        if let Some((loc, _)) = attr_location(spec, a) {
             used |= 1u32.checked_shl(loc).unwrap_or(0);
         }
     }
@@ -3879,6 +4019,7 @@ impl Spec {
             mip_views: true,
             lod_stats: false,
             lod_lean: false,
+            learn: Learn::No,
             early_tests: false,
             early_ok: false,
             depth_side: DepthSide::Any,
@@ -3889,6 +4030,8 @@ impl Spec {
             sg_appends: false,
             known_active: false,
             hw_bounds: false,
+            bvh_miss: false,
+            bvh_hw: false,
             base_instance_sgpr: None,
             sgpr_pc: None,
             addresses: false,
@@ -4249,6 +4392,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         next_binding: 0,
         ngg: None,
         out_pos: None,
+        out_clip: [None; 2],
         out_params: HashMap::default(),
         out_mrt: HashMap::default(),
         guest_access,
@@ -4334,6 +4478,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         stop_at: None,
         dump_buf: None,
         lod_stats_var: None,
+        missed_var: None,
         helper_var: None,
         wg_id: None,
         vertex_ids: None,
@@ -4348,6 +4493,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         volatile_data: false,
         zero_addr: None,
         bvh_fn: None,
+        bvh_set: None,
         batch_wg: None,
         pt_addr: None,
         mirror_addr: None,
@@ -4400,7 +4546,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.warn(format!("{pc:#x}: lane-0 election of a wave-aggregated atomic taken by every lane (each appends itself)"));
     }
     // SGPR data buffer (binding base + 0).
-    let sgpr_dwords = sgpr_data_dwords(plan);
+    let sgpr_dwords = sgpr_data_dwords(plan) + learn_dwords(plan, spec.learn);
     let window = spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
     let ubo = window || (spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
     let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
@@ -4443,6 +4589,12 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         let bnd = tr.alloc_binding(BindingKind::LodStats);
         tr.decorate_binding(v, bnd);
         tr.lod_stats_var = Some(v);
+    }
+    if (0..plan.resources.len()).any(|r| learned_table(plan, r, spec.learn)) {
+        let v = tr.sb_var();
+        let bnd = tr.alloc_binding(BindingKind::Missed);
+        tr.decorate_binding(v, bnd);
+        tr.missed_var = Some(v);
     }
     // Images whose instructions select a mip level (bound one view per level
     // when they are storage images).
@@ -4509,8 +4661,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
             (ResKind::Image, Some(ResSpec::Image { dim, class, depth, .. })) => {
                 let (dim, class, depth) = (*dim, *class, *depth);
                 // (A float image with 32-bit atomics: its raw bits, `image_atomic_float_res`.)
-                let class = if class == NumClass::Float && r.written && i < 64 && atomic_float & (1 << i) != 0 { NumClass::Uint } else { class };
-                let wide = i < 64 && atomic64 & (1 << i) != 0 && class != NumClass::Float;
+                // (And one with 64-bit atomics: its texel's two dwords, `image_atomic64_res`. GTA VI's
+                // hair keeps the nearest strand's motion vectors by a 64-bit umax on a 32_32_FLOAT
+                // image.)
+                let class = if class == NumClass::Float && r.written && i < 64 && (atomic_float | atomic64) & (1 << i) != 0 { NumClass::Uint } else { class };
+                let wide = i < 64 && atomic64 & (1 << i) != 0;
                 let sampled_ty = match class {
                     _ if wide => {
                         tr.b.extension("SPV_EXT_shader_image_int64");
@@ -4575,8 +4730,16 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                 tr.sampler_res.insert(i);
             }
             (ResKind::ImageTable, Some(ResSpec::Image { dim, class, .. })) => {
-                if r.written {
-                    return Err(format!("image table {i} is written (storage tables unsupported)"));
+                // (Written, its entries are storage images: those records name, so that an index
+                // that is none of theirs is known and writes nothing.)
+                let storage = r.written;
+                if storage && (pick_info_offset(&tr.plan, i).is_none() || atomic_res.contains(&i)) {
+                    return Err(format!("image table {i} is written (storage tables without a list of entries, or with atomics, unsupported)"));
+                }
+                // (Its entries are storage images of one level each.)
+                let other = |x: &&Inst| x.enc == Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|u| u.0 == i) && !matches!(x.base_name(), Some("image_store" | "image_load" | "image_get_resinfo"));
+                if let Some(x) = code.iter().find(other).filter(|_| storage) {
+                    return Err(format!("image table {i} is written, and {:#x}: {} cannot use a storage table", x.pc, x.name().unwrap_or("?")));
                 }
                 let (dim, class) = (*dim, *class);
                 let sampled_ty = match class {
@@ -4593,15 +4756,15 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                 };
                 tr.b.extension("SPV_EXT_descriptor_indexing");
                 tr.b.capability(Capability::ShaderNonUniform);
-                tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);
-                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, 1, spirv::ImageFormat::Unknown, None);
+                tr.b.capability(if storage { Capability::StorageImageArrayNonUniformIndexing } else { Capability::SampledImageArrayNonUniformIndexing });
+                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
                 let n = tr.u(IMAGE_TABLE_LEN);
                 let arr = tr.b.type_array(img_ty, n);
                 let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, arr);
                 let v = tr.global_var(pt, StorageClass::UniformConstant);
-                let bnd = tr.alloc_binding(BindingKind::ImageArray(i));
+                let bnd = tr.alloc_binding(if storage { BindingKind::StorageImageArray(i) } else { BindingKind::ImageArray(i) });
                 tr.decorate_binding(v, bnd);
-                tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false });
+                tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage, depth: false, mips: false });
                 tr.image_tables.insert(i, r.table.ok_or("image table without its load")?);
             }
             (ResKind::Image | ResKind::ImageTable, _) => return Err(format!("image resource {i} has no specialization")),
@@ -4649,7 +4812,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         let z = tr.u(0);
         tr.probe_var = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
     }
-    let mut table_pcs: Vec<u32> = tr.image_tables.values().copied().collect();
+    let mut table_pcs: Vec<u32> = tr.image_tables.values().chain(tr.plan.inst_tables.values()).copied().collect();
     table_pcs.sort();
     table_pcs.dedup();
     for pc in table_pcs {
@@ -7087,6 +7250,7 @@ fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
             alu::scalar(tr, ins)?;
             own_lane_exec(tr, ins)
         }
+        Enc::Vop3 if ins.interp16().is_some() => mem::interp16(tr, ins),
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => alu::vector(tr, ins),
         Enc::Smem => mem::smem(tr, ins),
         Enc::Vintrp => mem::interp(tr, ins),
@@ -7134,6 +7298,7 @@ impl Spec {
             mip_views,
             lod_stats,
             lod_lean,
+            learn,
             early_tests,
             early_ok,
             depth_side,
@@ -7144,6 +7309,8 @@ impl Spec {
             sg_appends,
             known_active,
             hw_bounds,
+            bvh_miss,
+            bvh_hw,
             base_instance_sgpr,
             sgpr_pc,
             addresses,
@@ -7208,6 +7375,12 @@ impl Spec {
             *marks_lean,
             *depth_side == DepthSide::Less,
             *depth_side == DepthSide::Greater,
+            *bvh_miss,
+            *learn == Learn::Tables,
+            // Bit 40: `bvh_hw` on the gta-rt branch, whose spec files are in use.
+            false,
+            *learn == Learn::Pools,
+            *bvh_hw,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -7462,6 +7635,7 @@ impl Spec {
             mip_views: f(8),
             lod_stats: f(9),
             lod_lean: f(10),
+            learn: if f(41) { Learn::Pools } else if f(39) { Learn::Tables } else { Learn::No },
             early_tests: f(11),
             early_ok: f(12),
             depth_side: DepthSide::of(f(36) as u32 | (f(37) as u32) << 1),
@@ -7472,6 +7646,8 @@ impl Spec {
             sg_appends: f(17),
             known_active: f(18),
             hw_bounds: f(19),
+            bvh_miss: f(38),
+            bvh_hw: f(42),
             base_instance_sgpr,
             sgpr_pc,
             addresses: f(20),
@@ -7543,6 +7719,7 @@ pub(crate) mod tests {
         s.mip_views = b();
         s.lod_stats = b();
         s.lod_lean = b();
+        s.learn = Learn::Pools;
         s.early_tests = b();
         s.early_ok = b();
         s.per_lane = b();
@@ -7552,6 +7729,8 @@ pub(crate) mod tests {
         s.sg_appends = b();
         s.known_active = b();
         s.hw_bounds = b();
+        s.bvh_miss = b();
+        s.bvh_hw = true;
         s.base_instance_sgpr = Some(6);
         s.sgpr_pc = Some(0x140);
         s.addresses = b();
@@ -7575,12 +7754,19 @@ pub(crate) mod tests {
         s.marks_lean = b();
         s.depth_side = DepthSide::Greater;
         s.outlier = Some((11, 0xabc));
-        s.pos_xform = POS_GL_Z | POS_NEG_X;
+        s.pos_xform = POS_GL_Z | POS_NEG_X | clip_bits(0x60_0301);
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
         let d = cs_spec([8, 8, 1]);
         assert_eq!(Spec::from_words(&d.to_words()).as_ref(), Some(&d));
+        for learn in [Learn::No, Learn::Tables, Learn::Pools] {
+            let one = Spec { learn, ..cs_spec([64, 1, 1]) };
+            assert_eq!(Spec::from_words(&one.to_words()).as_ref(), Some(&one));
+        }
+        for one in [Spec { bvh_hw: true, ..cs_spec([64, 1, 1]) }, Spec { bvh_miss: true, ..cs_spec([64, 1, 1]) }] {
+            assert_eq!(Spec::from_words(&one.to_words()).as_ref(), Some(&one));
+        }
         assert!(Spec::from_words("s1 c 2").is_none());
         assert!(Spec::from_words(&format!("{w} extra")).is_none());
     }
@@ -8398,6 +8584,173 @@ pub(crate) mod tests {
         }
     }
 
+    /// Every instruction dimension on every bound image kind translates (or is refused) and gives a
+    /// valid module: a scan ahead translates for descriptor tables the title has not written yet,
+    /// and a driver handed an invalid module may crash. (Checked where `spirv-val` is installed.)
+    #[test]
+    fn every_image_kind_under_every_instruction_is_valid() {
+        use crate::tables::*;
+        let names = [
+            "image_sample", "image_sample_l", "image_sample_lz", "image_sample_b", "image_sample_d", "image_sample_c_lz", "image_sample_lz_o", "image_gather4_lz", "image_gather4_l",
+            "image_gather4_c_lz", "image_gather4_lz_o", "image_load", "image_load_mip", "image_store", "image_store_mip", "image_get_resinfo", "image_get_lod", "image_atomic_add",
+        ];
+        use ImageDim::*;
+        let mut bad = Vec::new();
+        let mut made = 0;
+        for name in names {
+            let Some(op) = MIMG.iter().find(|(_, x)| x.split('/').next() == Some(name)) else { continue };
+            for inst in 0..8u32 {
+                for dim in [D1, D2, D3, Cube, D1Array, D2Array, D2Msaa, D2MsaaArray, CubeArray] {
+                    for class in [NumClass::Float, NumClass::Uint] {
+                        for pixel in [false, true] {
+                            let words = [(0x3C << 26) | ((op.0 as u32) << 18) | (1 << 8) | (inst << 3), 4 << 8 | 2 << 21, 0xBF81_0000];
+                            let Ok(code) = crate::decode_program(&words) else { continue };
+                            let plan = crate::analysis::analyze(&code, 12, 0);
+                            let mut spec = cs_spec([64, 1, 1]);
+                            if pixel {
+                                spec.stage = Stage::Fragment;
+                            }
+                            spec.user_sgprs = 12;
+                            spec.resources = plan.resources.iter().map(|r| match r.kind {
+                                ResKind::Image => ResSpec::Image { dim, class, depth: false, order: 0 },
+                                _ => ResSpec::Sampler,
+                            }).collect();
+                            let Ok(out) = translate(&code, &plan, &spec) else { continue };
+                            made += 1;
+                            if let Err(e) = spirv_val(&out.spirv) {
+                                bad.push(format!("{name} DIM {inst} on {dim:?} {class:?} pixel {pixel}: {}", e.lines().next().unwrap_or("")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(made > 1000, "{made} modules");
+        assert!(bad.is_empty(), "{} of {made} invalid:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    /// Samples with gradients take the level a cube's name, and keep to a finest level given.
+    #[test]
+    fn gradients_of_cubes_and_their_clamp() {
+        use crate::tables::*;
+        for (name, dim, rdim, grad, exp2) in [
+            ("image_sample_d", 3, ImageDim::Cube, false, 0),
+            ("image_sample_d_cl", 3, ImageDim::Cube, false, 0),
+            ("image_sample_d", 1, ImageDim::D2, true, 0),
+            ("image_sample_d_cl", 1, ImageDim::D2, true, 1),
+            ("image_sample_d_cl", 2, ImageDim::D2, true, 1),
+        ] {
+            let g = MIMG.iter().find(|(_, x)| x.split('/').next() == Some(name)).unwrap().0 as u32;
+            let words = [(0x3C << 26) | (g << 18) | (0xF << 8) | (dim << 3), 4 << 8 | 2 << 21, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 12, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 12;
+            spec.resources = plan.resources.iter().map(|r| match r.kind {
+                ResKind::Image => ResSpec::Image { dim: rdim, class: NumClass::Float, depth: false, order: 0 },
+                _ => ResSpec::Sampler,
+            }).collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{name} {rdim:?}: {:?}", out.warnings);
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let s = m.all_inst_iter().find(|i| i.class.opcode == spirv::Op::ImageSampleExplicitLod).unwrap();
+            let has = |x: spirv::ImageOperands| s.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::ImageOperands(y) if y.contains(x)));
+            assert_eq!((has(spirv::ImageOperands::GRAD), has(spirv::ImageOperands::LOD)), (grad, !grad), "{name} {rdim:?}");
+            // (GLSL.std.450 29: Exp2.)
+            let n = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ExtInst && matches!(i.operands[1], rspirv::dr::Operand::LiteralExtInstInteger(29))).count();
+            assert_eq!(n, exp2, "{name} {rdim:?}");
+        }
+    }
+
+    /// The exports after the position that PA_CL_VS_OUT_CNTL calls distances clip or cull, in a
+    /// vertex stage and in a mesh stage; others are left out.
+    #[test]
+    fn exported_distances_clip_and_cull() {
+        assert_eq!(clip_bits(0x20_0000), 0);
+        assert_eq!(clip_bits(0x00_0001), 0, "enabled but not exported");
+        assert_eq!((clip_export(clip_bits(0x40_0001), 1), clip_export(clip_bits(0x60_0001), 1), clip_export(clip_bits(0x60_0001), 2)), (Some(0), None, Some(0)));
+        assert_eq!((clip_export(clip_bits(0x80_0010), 1), clip_export(clip_bits(0xC0_0011), 2)), (Some(4), Some(4)));
+        // s_mov_b32 m0, 0x1003; s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3;
+        // exp pos1 v4, v5, off, off done; s_endpgm
+        let words = [0xBEFC03FF, 0x0000_1003, 0xBF900009, 0xF8000941, 0x0000_0000, 0xF80000CF, 0x0302_0100, 0xF80008D3, 0x0000_0504, 0xBF810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let module = |cntl: u32, mesh: bool| {
+            let mut spec = cs_spec(if mesh { [mesh::NGG_THREADS, 1, 1] } else { [1, 1, 1] });
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.ngg_mesh = mesh;
+            spec.pos_xform = clip_bits(cntl);
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let builtin = |b| m.annotations.iter().any(|a| a.operands.contains(&rspirv::dr::Operand::BuiltIn(b)));
+            (builtin(BuiltIn::ClipDistance), builtin(BuiltIn::CullDistance), out.warnings.len())
+        };
+        for mesh in [false, true] {
+            assert_eq!(module(0, mesh), (false, false, 1));
+            assert_eq!(module(0x40_0001, mesh), (true, false, 0));
+            assert_eq!(module(0x40_0100, mesh), (false, true, 0));
+            assert_eq!(module(0x40_0102, mesh), (true, true, 0));
+        }
+    }
+
+    /// Gathers on a 3D image, which SPIR-V has not, give 0 and a valid module.
+    #[test]
+    fn gather_on_a_3d_image_is_valid() {
+        use crate::tables::*;
+        for name in ["image_gather4_lz", "image_gather4_c_lz", "image_gather4_l"] {
+            let g = MIMG.iter().find(|(_, x)| x.split('/').next() == Some(name)).unwrap().0 as u32;
+            let words = [(0x3C << 26) | (g << 18) | (1 << 8) | (1 << 3), 4 << 8 | 2 << 21, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 12, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 12;
+            spec.resources = plan.resources.iter().map(|r| match r.kind {
+                ResKind::Image => ResSpec::Image { dim: ImageDim::D3, class: NumClass::Float, depth: false, order: 0 },
+                _ => ResSpec::Sampler,
+            }).collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.iter().any(|w| w.contains("on a 3D or integer image")), "{name}: {:?}", out.warnings);
+            spirv_val(&out.spirv).unwrap();
+        }
+    }
+
+    /// Stores to cubes and cube arrays take three coordinates (x, y, face) by 2D, cube and
+    /// 2D-array instructions alike; 2D ones write the first face.
+    #[test]
+    fn cube_stores_take_a_face() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let store = MIMG.iter().find(|(_, x)| x.split('/').next() == Some("image_store")).unwrap().0 as u32;
+        for dim in [1, 3, 5] {
+            for res in [ImageDim::Cube, ImageDim::CubeArray] {
+                let words = [(0x3C << 26) | (store << 18) | (0xF << 8) | (dim << 3), 4 << 8, 0xBF81_0000];
+                let code = crate::decode_program(&words).unwrap();
+                let plan = crate::analysis::analyze(&code, 8, 0);
+                let mut spec = cs_spec([64, 1, 1]);
+                spec.user_sgprs = 8;
+                spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: res, class: NumClass::Float, depth: false, order: 0 }).collect();
+                let out = translate(&code, &plan, &spec).unwrap();
+                assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+                let m = rspirv::dr::load_words(&out.spirv).unwrap();
+                let insts: Vec<_> = m.types_global_values.iter().chain(m.functions.iter().flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter()))).collect();
+                let def = |id| *insts.iter().find(|i| i.result_id == Some(id)).unwrap();
+                let write = insts.iter().find(|i| i.class.opcode == Op::ImageWrite).unwrap();
+                let coord = def(write.operands[1].unwrap_id_ref());
+                assert_eq!(coord.operands.len(), 3, "DIM {dim} on {res:?}");
+                let face = def(coord.operands[2].unwrap_id_ref());
+                if dim == 1 {
+                    assert_eq!((face.class.opcode, face.operands[0].unwrap_literal_bit32()), (Op::Constant, 0));
+                } else {
+                    assert_ne!(face.class.opcode, Op::Constant);
+                }
+                spirv_val(&out.spirv).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn cube_fetch_alias_does_not_change_following_cube_sample() {
         use crate::tables::*;
@@ -8836,6 +9189,21 @@ pub(crate) mod tests {
         let module = loader.module();
         assert_eq!(module.functions.len(), 2);
         assert_eq!(module.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::FunctionCall).count(), 4);
+
+        // With the device's own instruction (`Spec::bvh_hw`) each is that one; the function stays
+        // for nodes that lie across two pages. (The set is unknown to spirv-val.)
+        let out = translate(&code, &plan, &Spec { bvh_hw: true, ..cs_spec([64, 1, 1]) }).unwrap();
+        assert!(out.guest_reads && out.warnings.is_empty(), "{:?}", out.warnings);
+        gaps_dump("ray_intersection_hw.spv", &out);
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+        let module = loader.module();
+        let sets: Vec<_> = module.ext_inst_imports.iter().filter(|i| i.operands[0] == rspirv::dr::Operand::LiteralString(BVH_SET.into())).collect();
+        assert_eq!(sets.len(), 1);
+        let set = rspirv::dr::Operand::IdRef(sets[0].result_id.unwrap());
+        let tests = module.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ExtInst && i.operands[0] == set);
+        assert_eq!(tests.map(|i| i.operands.len()).collect::<Vec<_>>(), [2 + 6; 4]);
+        assert_eq!(module.functions.len(), 2);
     }
 
     /// A look for a hook at a fixed address, as the title's libraries make it, is told from
@@ -8945,6 +9313,75 @@ pub(crate) mod tests {
         assert!(plan.errors.is_empty() && plan.resources.iter().any(|r| r.runtime && r.written), "{:?}", plan.resources);
         spec.resources.resize(plan.resources.len(), ResSpec::Buffer { format: 0, dst_sel: 0 });
         assert!(translate(&code, &plan, &spec).unwrap().warnings.is_empty());
+    }
+
+    /// An image table that is written: storage images, those a list of records names, each store
+    /// made only where its offset is one of the list's.
+    #[test]
+    fn written_tables_store_to_listed_entries_only() {
+        // buffer_load_dword v8, v14, s[0:3], 0 offset:8 idxen; v_readfirstlane_b32 s12, v8; s_lshl_b32 s12, s12, 5;
+        // s_buffer_load_dwordx8 s[20:27], s[4:7], s12; image_load (or image_store) v30, [v38], s[20:27]; s_endpgm
+        let module = |image: u32| {
+            let words = [0xe030_2008, 0x8000_080e, 0x7e18_0508, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000, image, 0x0005_1e26, 0xbf81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 8, 0);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 8;
+            spec.resources = plan
+                .resources
+                .iter()
+                .map(|r| match r.kind {
+                    ResKind::ImageTable => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false, order: 0 },
+                    _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+                })
+                .collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            let stored = out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImageArray(_)));
+            let sampled = out.bindings.iter().any(|b| matches!(b.kind, BindingKind::ImageArray(_)));
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let count = |op| m.all_inst_iter().filter(|i| i.class.opcode == op).count();
+            (stored, sampled, count(spirv::Op::ImageWrite), count(spirv::Op::IEqual))
+        };
+        let (load, store) = (module(0xf000_0708), module(0xf020_0708));
+        assert_eq!((load.0, load.1, load.2), (false, true, 0));
+        assert_eq!((store.0, store.1, store.2), (true, false, 1));
+        assert!(store.3 > load.3, "the store's offset is compared with the list: {load:?} {store:?}");
+    }
+
+    /// Under `Spec::learn` a table without a list compares the offset with the learned ones and
+    /// notes one it does not find; without it, nothing changes.
+    #[test]
+    fn tables_learn_the_entries_they_miss() {
+        // v_readfirstlane_b32 s12, v8; s_lshl_b32 s12, s12, 5; s_buffer_load_dwordx8 s[20:27], s[4:7], s12;
+        // image_load v30, [v38], s[20:27]; s_endpgm
+        let words = [0x7e18_0508, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000, 0xf000_0708, 0x0005_1e26, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
+        assert_eq!(learn_info_offset(&plan, r, Learn::Tables), Some(sgpr_data_dwords(&plan)));
+        assert_eq!((learn_dwords(&plan, Learn::Tables), learn_dwords(&plan, Learn::No)), (IMAGE_TABLE_LEN + 1, 0));
+        // buffer_load_dword v8, v14, s[0:3], 8 idxen before: records name the entry.
+        let picked = [&[0xe030_2008, 0x8000_080e][..], &words].concat();
+        let module = |words: &[u32], learn: Learn| {
+            let code = crate::decode_program(words).unwrap();
+            let plan = crate::analysis::analyze(&code, 8, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 8;
+            spec.learn = learn;
+            let of = |k: &ResKind| if *k == ResKind::ImageTable { ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 } } else { ResSpec::Buffer { format: 0, dst_sel: 0 } };
+            spec.resources = plan.resources.iter().map(|r| of(&r.kind)).collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let count = |op| m.all_inst_iter().filter(|i| i.class.opcode == op).count();
+            (out.bindings.iter().any(|b| b.kind == BindingKind::Missed), count(spirv::Op::AtomicIAdd))
+        };
+        assert_eq!(module(&words, Learn::No), (false, 0));
+        assert_eq!(module(&words, Learn::Tables), (true, 1));
+        assert_eq!(module(&picked, Learn::Tables), (false, 0));
+        assert_eq!(module(&picked, Learn::Pools), (true, 1));
     }
 
     /// `RDNA_TRY_DIR=<dir>` (development): every compute program `*.bin` there analysed with
@@ -9249,7 +9686,7 @@ pub(crate) mod tests {
             }
         }
         let leaf = |id: u32| leaves.get(&id).copied();
-        let at = |x: u8| {
+        let at = |x: u32| {
             let mut s = spec.clone();
             s.pos_xform = x;
             let out = stored_position(&translate(&code, &plan, &s).unwrap().spirv, &leaf);
@@ -9392,6 +9829,40 @@ pub(crate) mod tests {
         let (_, only2, mixed2) = linear_interps(&code2, &spec);
         assert!(only2.is_empty());
         assert_eq!(mixed2.into_iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+
+    /// The 16-bit interpolations: with LINEAR_CENTER (i, j) they are weighted in screen space, a
+    /// CLAMP holds, and a flat attribute is an ordinary flat input.
+    #[test]
+    fn packed_interpolation_knows_linear_clamp_and_flat() {
+        // v_interp_p1ll_f16 vD, attrA.x, vI; v_interp_p2_f16 vD, attrA.x, vJ, vD (clamp)
+        let pair = |d: u32, a: u32, i: u32, clamp: u32| [0xd742_0000 | d, a | (256 + i) << 9, 0xd75a_0000 | clamp << 15 | d, a | (256 + i + 1) << 9 | (256 + d) << 18];
+        // attr0 with v2-v3 (linear), clamped; attr1 with v0-v1; exp mrt0 v4, v5, v4, v5 done vm; s_endpgm
+        let words = [&pair(4, 0, 2, 1)[..], &pair(5, 1, 0, 0), &[0xf800_180f, 0x0504_0504, 0xbf81_0000]].concat();
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code.iter().filter_map(|i| i.interp16()).collect::<Vec<_>>(), [(0, 0, false), (0, 0, false), (1, 0, false), (1, 0, false)]);
+        let mut spec = ps_spec(&[(0, false), (1, false)]);
+        spec.ps_input_addr = 0x22;
+        assert_eq!(linear_interps(&code, &spec).0.into_iter().collect::<Vec<_>>(), [0, 8]);
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(input_locations(&out.spirv), vec![(0, true, false), (1, true, false)]);
+        let clamps = |s: &[u32]| {
+            let (mut i, mut n) = (5, 0);
+            while i < s.len() {
+                // (OpExtInst NClamp.)
+                n += (s[i] & 0xFFFF == 12 && s[i + 4] == 81) as u32;
+                i += (s[i] >> 16) as usize;
+            }
+            n
+        };
+        let plain = [&pair(4, 0, 2, 0)[..], &words[4..]].concat();
+        let plain = translate(&crate::decode_program(&plain).unwrap(), &plan, &spec).unwrap();
+        assert_eq!(clamps(&out.spirv), clamps(&plain.spirv) + 1);
+        let mut spec = ps_spec(&[(0, true), (1, false)]);
+        spec.ps_input_addr = 0x22;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(input_locations(&out.spirv), vec![(0, false, true), (1, true, false)]);
     }
 
     /// The same program without fragment barycentrics (`Spec::bary_gs`): each
@@ -10010,6 +10481,9 @@ pub(crate) mod tests {
         assert_eq!(v1.get(), 0x1234_3C00);
     }
 
+    /// Held by the tests that set the process-wide `set_image_int64_atomics`.
+    static INT64_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// 64-bit image atomics (umax dmask 0x3, swap, cmpswap dmask 0xF; a visibility buffer's
     /// depth-and-id max) with `image_int64_atomics`: an R64ui image, 64-bit texel pointers and
     /// atomics, loads and stores of 64-bit texels, valid SPIR-V; without it, the 32-bit form as
@@ -10035,6 +10509,7 @@ pub(crate) mod tests {
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 8;
         spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false, order: 0 }).collect();
+        let _switch = INT64_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
         set_image_int64_atomics(true);
         let o = translate(&code, &plan, &spec);
         let mask = image_atomic64_res(&code, &plan);
@@ -10053,6 +10528,39 @@ pub(crate) mod tests {
         assert!(caps.contains(&(rspirv::spirv::Capability::Int64ImageEXT as u32)));
         spirv_val(&o.spirv).unwrap();
         gaps_dump("image_atomics64.spv", &o);
+    }
+
+    /// A 64-bit umax on a float image (32_32_FLOAT: motion vectors kept by a depth in the high
+    /// dword): the same R64ui image and atomic as on an integer one, none left out.
+    #[test]
+    fn image_atomic64_on_a_float_image() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let umax = MIMG.iter().find(|(_, x)| x.split('/').next() == Some("image_atomic_umax")).unwrap().0 as u32;
+        let words = [(0x3C << 26) | (umax << 18) | (3 << 8) | (1 << 3), 4 << 8, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        assert!(is_image_atomic64(&code[0]));
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 }).collect();
+        let _switch = INT64_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+        set_image_int64_atomics(true);
+        let o = translate(&code, &plan, &spec);
+        set_image_int64_atomics(false);
+        let o = o.unwrap();
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        let (mut r64, mut umaxes) = (false, 0);
+        let mut i = 5;
+        while i < o.spirv.len() {
+            let op = o.spirv[i] & 0xFFFF;
+            r64 |= op == Op::TypeImage as u32 && o.spirv[i + 8] == rspirv::spirv::ImageFormat::R64ui as u32;
+            umaxes += (op == Op::AtomicUMax as u32) as u32;
+            i += ((o.spirv[i] >> 16) as usize).max(1);
+        }
+        assert!(r64, "the image is not declared R64ui");
+        assert_eq!(umaxes, 1);
+        spirv_val(&o.spirv).unwrap();
     }
 
     /// D16 formatted buffer loads and stores (two 16-bit halves per VGPR; `_hi` the high half of
@@ -10095,6 +10603,36 @@ pub(crate) mod tests {
             assert!(o.warnings.is_empty(), "format {format}: {:?}", o.warnings);
             spirv_val(&o.spirv).unwrap();
         }
+    }
+
+    /// The V#'s swizzle applies to buffer_load_format, not to tbuffer_load_format (its format is
+    /// the instruction's): through a V# of swizzle (x, 0, 0, 0) a typed load still gives y.
+    #[test]
+    fn typed_buffer_loads_ignore_the_swizzle() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // Format 24 (16_16 SNORM), v1 = index, v[2:3] = data, s[0:3] = V#.
+        let data = 1 | 2 << 8 | 0x80 << 24;
+        let mtbuf = [(0x3A << 26) | (24 << 19) | (op(MTBUF, "tbuffer_load_format_xy") << 16) | (1 << 13), data];
+        let mubuf = [(0x38 << 26) | (op(MUBUF, "buffer_load_format_xy") << 18) | (1 << 13), data];
+        let spirv = |words: [u32; 2], name: &str, dst_sel: u16| {
+            // The data kept live: stored raw through the same V#.
+            let store = [(0x38 << 26) | (op(MUBUF, "buffer_store_dwordx2") << 18) | (1 << 13), data];
+            let code = crate::decode_program(&[words[0], words[1], store[0], store[1], 0xBF81_0000]).unwrap();
+            assert_eq!(code[0].base_name(), Some(name));
+            let plan = crate::analysis::analyze(&code, 4, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 4;
+            spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 24, dst_sel }).collect();
+            let o = translate(&code, &plan, &spec).unwrap();
+            assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+            o.spirv
+        };
+        let t = |sel| spirv(mtbuf, "tbuffer_load_format_xy", sel);
+        let m = |sel| spirv(mubuf, "buffer_load_format_xy", sel);
+        assert_eq!(t(0x4), t(0xFAC), "a typed load is swizzled");
+        assert_ne!(m(0x4), m(0xFAC), "a formatted load is not swizzled");
+        assert_eq!(t(0xFAC), m(0xFAC), "the same format reads the same");
     }
 
     /// Buffer loads with LDS (the dword goes to LDS at M0 + offset + lane * 4) and with TFE (a

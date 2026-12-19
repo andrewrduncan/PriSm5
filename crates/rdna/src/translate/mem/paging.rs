@@ -50,7 +50,7 @@ pub(in crate::translate) fn zero_page(tr: &mut T) -> R<Word> {
 /// through the page table of host import windows, across PCIe).
 ///
 /// A page flagged [`crate::translate::PT_IN_MIRROR`] is read in the mirror.
-pub(super) fn pt_translate(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Word)> {
+pub(in crate::translate) fn pt_translate(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Word)> {
     let (home, mirrored, ok_) = pt_lookup(tr, a, linear)?;
     let dev = match mirrored {
         Some((flag, m)) => e(tr.b.select(tr.t.u64, None, flag, m, home))?,
@@ -61,7 +61,7 @@ pub(super) fn pt_translate(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Wor
 
 /// The values `f` gives where `cond` holds, else those `g` gives (of the types `tys`), each computed
 /// in a block of its own.
-pub(super) fn either(tr: &mut T, cond: Word, tys: &[Word], f: &mut dyn FnMut(&mut T) -> R<Vec<Word>>, g: &mut dyn FnMut(&mut T) -> R<Vec<Word>>) -> R<Vec<Word>> {
+pub(in crate::translate) fn either(tr: &mut T, cond: Word, tys: &[Word], f: &mut dyn FnMut(&mut T) -> R<Vec<Word>>, g: &mut dyn FnMut(&mut T) -> R<Vec<Word>>) -> R<Vec<Word>> {
     let (merge, yes, no) = (tr.b.id(), tr.b.id(), tr.b.id());
     ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
     ok(tr.b.branch_conditional(cond, yes, no, []))?;
