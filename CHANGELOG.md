@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Cards with little video memory (8 GB): Demon's Souls could draw a ruined picture in 0.3.0, as images
+  were left out for want of memory. Video memory and the system memory the card uses now each keep a
+  reserve of their own, and what has not been used for a while is given back first.
+- Linux: the GPU is set up at the game's first GPU work again, not at the start, which took more
+  video memory.
+
 ## 0.3.0
 
 ### One app
