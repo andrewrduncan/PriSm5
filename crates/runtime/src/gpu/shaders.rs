@@ -4408,6 +4408,43 @@ pub fn ps_addr_of<R: RegRead + ?Sized>(r: &R) -> u64 {
     ((r.sh(PS_PGM_LO) as u64) | ((r.sh(PS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8
 }
 
+/// Whether a draw with these registers runs its pixel stage: it writes a color (CB_TARGET_MASK,
+/// CB_SHADER_MASK), or DB_SHADER_CONTROL says that the program exports depth, stencil or a sample
+/// mask (bits 0-2, 8), can kill (6) or cover (7), or runs though nothing comes of it (9
+/// EXEC_ON_HIER_FAIL, 10 EXEC_ON_NOOP: set for programs that write memory), or alpha makes the
+/// coverage. Otherwise the hardware leaves the stage out, and the program registers may still hold
+/// the pass before's: GTA VI marks a room's pixels in the stencil with no program of its own, and
+/// where the one left over discarded, the room lost its lamps.
+fn ps_runs(target_mask: u32, shader_mask: u32, db_shader: u32, alpha_to_mask: u32) -> bool {
+    target_mask & shader_mask != 0 || db_shader & 0x7C7 != 0 || alpha_to_mask & 1 != 0
+}
+
+/// Program address of the pixel shader a draw with these registers runs (0: none, `ps_runs`).
+pub fn ps_addr_run<R: RegRead + ?Sized>(r: &R) -> u64 {
+    if super::tune::noop_ps() && !ps_runs(r.ctx(0x28238), r.ctx(0x2823C), r.ctx(DB_SHADER_CONTROL), r.ctx(DB_ALPHA_TO_MASK)) {
+        return 0;
+    }
+    ps_addr_of(r)
+}
+
+#[cfg(test)]
+mod noop_ps_tests {
+    /// The registers of GTA VI's draws: the room's stencil pass with a discarding program left
+    /// over, the light binning that writes memory, a depth export, alpha-tested depth, color.
+    #[test]
+    fn a_draw_nothing_comes_of_runs_no_pixel_stage() {
+        use super::ps_runs;
+        assert!(!ps_runs(0, 0, 0, 0xAA00));
+        assert!(!ps_runs(0xF, 0, 0x10, 0xAA00), "the order of the tests is no reason");
+        assert!(ps_runs(0, 0, 0x20600, 0xAA00));
+        assert!(ps_runs(0, 0, 0x1410, 0xAA00));
+        assert!(ps_runs(0, 0, 1, 0xAA00));
+        assert!(ps_runs(0, 0, 0x50, 0xAA00));
+        assert!(ps_runs(0xF, 0xF, 0, 0xAA00));
+        assert!(ps_runs(0, 0, 0, 0xAA01));
+    }
+}
+
 /// Program address of the NGG (vertex) shader in a register view.
 pub fn ngg_addr_of<R: RegRead + ?Sized>(r: &R) -> u64 {
     ((r.sh(ES_PGM_LO) as u64) | ((r.sh(ES_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8

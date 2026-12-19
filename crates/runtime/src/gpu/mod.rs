@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 214] = [
+    static ALL: [Tunable; 215] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -261,6 +261,7 @@ pub mod tune {
         Tunable { name: "gpu_clock", env: "DS_GPU_CLOCK", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "rt_hw", env: "DS_RT_HW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_still", env: "DS_MIRROR_STILL", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "noop_ps", env: "DS_NOOP_PS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -426,10 +427,18 @@ pub mod tune {
         get(MIRROR_STILL) != 0
     }
 
+    /// Draws nothing comes of the pixel stage of run none (`shaders::ps_addr_run`); 0: whatever
+    /// program the registers hold runs.
+    #[inline]
+    pub fn noop_ps() -> bool {
+        get(NOOP_PS) != 0
+    }
+
     /// Their places in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
     const GPU_CLOCK: usize = 211;
     const RT_HW: usize = 212;
     const MIRROR_STILL: usize = 213;
+    const NOOP_PS: usize = 214;
 
     #[cfg(test)]
     #[test]
@@ -437,6 +446,7 @@ pub mod tune {
         assert_eq!(ALL[GPU_CLOCK].name, "gpu_clock");
         assert_eq!(ALL[RT_HW].name, "rt_hw");
         assert_eq!(ALL[MIRROR_STILL].name, "mirror_still");
+        assert_eq!(ALL[NOOP_PS].name, "noop_ps");
     }
 
     /// Label promises (`Cp::wait`).
