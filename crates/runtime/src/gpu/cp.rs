@@ -4505,8 +4505,12 @@ impl Cp {
         lap.mark(10);
         super::par::RUNS.fetch_add(1, Ordering::Relaxed);
         super::par::CHUNKS.fetch_add(starts.len() as u64, Ordering::Relaxed);
-        if let Some(e) = self.exec.as_mut().filter(|_| !held_run) {
-            e.par_writes = Some(run.writes.clone());
+        if let Some(e) = self.exec.as_mut() {
+            // (Diagnosis, `gpu::parstale`: what it wrote before this run is not the run's.)
+            e.stale_writes.clear();
+            if !held_run {
+                e.par_writes = Some(run.writes.clone());
+            }
         }
         let buf = self.cur_buf;
         self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None });
