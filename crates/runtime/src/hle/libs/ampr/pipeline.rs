@@ -211,8 +211,8 @@ impl Prepared {
 /// Called under the original queue lock, with the active submission's
 /// barrier eligibility. Only submission prefixes are staged here; a worker
 /// stages later runs after it has actually executed their preceding barriers.
-pub(super) fn prepare_pending(pending: &mut VecDeque<Submission>, active_barrier: bool) {
-    if !enabled() || active_barrier { return; }
+pub(super) fn prepare_pending(pending: &mut VecDeque<Submission>, active_barrier: bool, ahead: bool) {
+    if !ahead || active_barrier { return; }
     for submission in pending.iter_mut().take(32) {
         if !submission.file { break; }
         if !submission.prepared.prefix_started {
@@ -254,6 +254,33 @@ mod tests {
         let mut terminal = first;
         terminal.extend(fixed_rec(op::WRITE_ADDR, 0, 0, 0x20000, 1));
         assert!(crosses_submission(&terminal));
+    }
+
+    #[test]
+    fn queued_barrier_blocks_later_submission_prefixes() {
+        let make = |id, records: Vec<u8>| Submission {
+            id, cb: 0, result: 0, at: std::time::Instant::now(), file: true,
+            crosses: crosses_submission(&records), records, prepared: Default::default(),
+        };
+        let terminal = fixed_rec(op::WRITE_ADDR, 0, 0, 0x20000, 1).to_vec();
+        let wait = fixed_rec(op::WAIT_ADDR, 0, 0, 0x20000, 1).to_vec();
+        let mut pending = VecDeque::from([
+            make(1, terminal.clone()),
+            make(2, wait),
+            make(3, terminal),
+        ]);
+        prepare_pending(&mut pending, true, true);
+        assert!(pending.iter().all(|s| !s.prepared.prefix_started));
+        prepare_pending(&mut pending, false, true);
+        assert!(pending[0].prepared.prefix_started);
+        assert!(pending[1].prepared.prefix_started);
+        assert!(!pending[2].prepared.prefix_started);
+        pending.pop_front();
+        let barrier = pending.pop_front().unwrap();
+        prepare_pending(&mut pending, !barrier.crosses, true);
+        assert!(!pending[0].prepared.prefix_started);
+        prepare_pending(&mut pending, false, true);
+        assert!(pending[0].prepared.prefix_started);
     }
 
     #[test]

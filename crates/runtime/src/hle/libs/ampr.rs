@@ -454,7 +454,7 @@ fn enqueue(q: &Queue, s: Submission) {
     let mut state = q.state.lock();
     state.pending.push_back(s);
     let barrier = state.active_barrier;
-    pipeline::prepare_pending(&mut state.pending, barrier);
+    pipeline::prepare_pending(&mut state.pending, barrier, pipeline::enabled());
     q.cv.notify_one();
 }
 
@@ -471,7 +471,7 @@ fn worker(n: usize, q: &'static Queue) {
             // previously blocked prefix may now begin read-ahead.
             g.active_barrier = false;
             loop {
-                pipeline::prepare_pending(&mut g.pending, false);
+                pipeline::prepare_pending(&mut g.pending, false, pipeline::enabled());
                 if let Some(s) = g.pending.pop_front() {
                     g.active_barrier = !s.crosses;
                     break s;
