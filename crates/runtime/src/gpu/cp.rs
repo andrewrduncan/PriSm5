@@ -4898,6 +4898,20 @@ impl Cp {
         if unheld {
             return self.unheld_collect(&run, i, from, to, done, taken);
         }
+        // An earlier chunk of the run filled metadata this one names: recorded again here from its
+        // start (the registers are the chunk before's end), the rest of the run cancelled.
+        if done.held.as_deref().is_some_and(|h| self.exec.as_ref().is_some_and(|e| e.chunk_missed_fill(h, &run.held_fills))) {
+            note_why(&HELD_DROPS, "metadata an earlier chunk filled");
+            if let Some(w) = self.past_wait.as_deref_mut() {
+                w.segs.push(HeldSeg::Cp(marker));
+            }
+            if self.par.is_some() {
+                self.par_cancel();
+            } else {
+                self.held_cancelled();
+            }
+            return from;
+        }
         let failed = done.held.is_none();
         if let Some(w) = self.past_wait.as_deref_mut() {
             w.segs.push(HeldSeg::Cp(marker));
@@ -4949,6 +4963,8 @@ impl Cp {
             if let (Some(u), Some(e)) = (u, self.exec.as_mut()) {
                 verdict = if h.reads.iter().any(|&(a, n)| u.writes.overlaps(a, n)) {
                     Err("read what other queues wrote")
+                } else if super::exec::metas_filled(&h.metas, &u.writes) {
+                    Err("metadata other queues wrote, of no image known")
                 } else if !h.keys.is_empty() && super::images::any_pending() && {
                     let keys: Vec<super::images::ImageKey> = h.keys.iter().copied().collect();
                     super::images::with(|im| im.clears_pending(&keys) || im.overwrites_pending(&keys))
@@ -5292,6 +5308,8 @@ impl Cp {
             Some("shutdown")
         } else if conflict {
             Some("read what other queues wrote")
+        } else if super::exec::metas_filled(e.held_metas(), &writes) {
+            Some("metadata other queues wrote, of no image known")
         } else if !e.held_keys().is_empty() && super::images::any_pending() && {
             let keys: Vec<super::images::ImageKey> = e.held_keys().iter().copied().collect();
             super::images::with(|im| im.clears_pending(&keys) || im.overwrites_pending(&keys))
@@ -5515,6 +5533,8 @@ impl Cp {
             Some("end state")
         } else if writes.overlaps_any(e.held_reads()) {
             Some("read the run's writes")
+        } else if super::exec::metas_filled(e.held_metas(), &writes) {
+            Some("metadata the run wrote, of no image known")
         } else if !e.held_keys().is_empty() && super::images::any_pending() && {
             let keys: Vec<super::images::ImageKey> = e.held_keys().iter().copied().collect();
             super::images::with(|im| im.clears_pending(&keys) || im.overwrites_pending(&keys))

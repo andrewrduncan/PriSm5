@@ -12056,11 +12056,24 @@ pub struct HeldChunk {
     pub clears: HashMap<super::images::ImageKey, super::images::PendingClear>,
     pub over: HashSet<super::images::ImageKey>,
     pub fills: Vec<super::images::HeldFill>,
+    /// The metadata its commands' textures and targets name.
+    pub metas: HashSet<u64>,
     /// Front end 2: the ranges its checks placed, the pages its batches upload, the oldest
     /// epoch its checks wanted (`Exec::past_current_for`).
     pub ranges: Vec<(u64, u64)>,
     pub up: HashSet<u64>,
     pub want_min: u32,
+}
+
+/// Whether `writes` reach metadata in `metas` that no image is known to have: work recorded ahead
+/// of them used an image its metadata alone may have cleared. (Of the images known, the pending
+/// clears tell.) The image cache is asked only about metadata written.
+pub fn metas_filled(metas: &HashSet<u64>, writes: &super::ranges::Ranges) -> bool {
+    if writes.is_empty() {
+        return false;
+    }
+    let hit: Vec<u64> = metas.iter().copied().filter(|&m| writes.overlaps(m, 4)).collect();
+    !hit.is_empty() && super::images::with(|im| im.metas_unknown(&hit))
 }
 
 /// Held runs' chunks stopped by a CPU read of held work before them (`Exec::held_run_writes`)
@@ -15113,6 +15126,8 @@ pub struct Exec {
     held_over: HashSet<super::images::ImageKey>,
     /// Its fills of blocks no image was known to have as metadata.
     held_fills: Vec<super::images::HeldFill>,
+    /// The metadata its commands' textures and targets name (`metas_filled`).
+    held_metas: HashSet<u64>,
     /// `clear_on_gpu`'s buffers with their sizes.
     clear_bufs: Vec<(hal::Buffer, u64)>,
     /// `reload_on_gpu`'s buffers with their sizes: the tiled bytes', the rows', the gate's.
@@ -16974,6 +16989,7 @@ impl Exec {
                 held_clears: HashMap::new(),
                 held_over: HashSet::new(),
                 held_fills: Vec::new(),
+                held_metas: HashSet::new(),
                 clear_bufs: Vec::new(),
                 reload_bufs: Default::default(),
                 held_keys: HashSet::new(),
@@ -23956,6 +23972,7 @@ impl Exec {
         self.held_clears.clear();
         self.held_over.clear();
         self.held_fills.clear();
+        self.held_metas.clear();
         self.held_promises.clear();
         self.held_reads.clear();
         self.held_kinds.clear();
@@ -23976,6 +23993,7 @@ impl Exec {
         self.held_clears.clear();
         self.held_over.clear();
         self.held_fills.clear();
+        self.held_metas.clear();
         self.held_keys.clear();
         self.held_extra.clear();
         self.past_stale.clear();
@@ -24018,6 +24036,7 @@ impl Exec {
             clears: std::mem::take(&mut self.held_clears),
             over: std::mem::take(&mut self.held_over),
             fills: std::mem::take(&mut self.held_fills),
+            metas: std::mem::take(&mut self.held_metas),
             ranges: std::mem::take(&mut self.past_ranges),
             up: std::mem::take(&mut self.past_up),
             want_min: std::mem::replace(&mut self.past_want_min, u32::MAX),
@@ -24049,6 +24068,7 @@ impl Exec {
             super::images::merge_pending(&mut self.held_clears, *k, e);
         }
         self.held_over.extend(h.over.iter().copied());
+        self.held_metas.extend(h.metas.iter().copied());
         for &f in &h.fills {
             super::images::HeldFill::add(&mut self.held_fills, f);
         }
@@ -24083,8 +24103,29 @@ impl Exec {
 
     /// Whether the block at `meta` was filled in this held stretch or in the held work before its
     /// run, with no image known to have it as metadata: an image's use with it waits for the commit.
-    fn held_filled(&self, meta: u64) -> bool {
-        self.held && (self.held_fills.iter().any(|f| f.base == meta) || self.held_run_fills.as_ref().is_some_and(|f| f.contains(&meta)))
+    /// (Asked at such a use, which stops the stretch: the fill is marked `waited`.)
+    fn held_filled(&mut self, meta: u64) -> bool {
+        if !self.held {
+            return false;
+        }
+        self.held_metas.insert(meta);
+        let mut own = false;
+        for f in self.held_fills.iter_mut().filter(|f| f.base == meta) {
+            f.waited = true;
+            own = true;
+        }
+        own || self.held_run_fills.as_ref().is_some_and(|f| f.contains(&meta))
+    }
+
+    /// Whether a chunk of a held run names metadata that an earlier chunk of the run filled
+    /// (neither saw the other; `before`: the fills of the work before the run, which it saw).
+    pub fn chunk_missed_fill(&self, h: &HeldChunk, before: &[u64]) -> bool {
+        !h.metas.is_empty() && self.held_fills.iter().any(|f| h.metas.contains(&f.base) && !before.contains(&f.base))
+    }
+
+    /// The metadata this held executor's commands named.
+    pub fn held_metas(&self) -> &HashSet<u64> {
+        &self.held_metas
     }
 
     /// The pages this held executor's stretch uploads (its own batches' and the held runs'
@@ -24145,7 +24186,7 @@ impl Exec {
             (c, o, fill.filter(|&((base, len), _)| im.fill_is_loose(base, len)))
         });
         if let Some(((base, len), word)) = loose {
-            super::images::HeldFill::add(&mut self.held_fills, super::images::HeldFill { base, len, word, doubted: false });
+            super::images::HeldFill::add(&mut self.held_fills, super::images::HeldFill { base, len, word, doubted: false, waited: false });
         }
         for (k, meta, v, layers) in clears {
             super::images::merge_clear(&mut self.held_clears, k, meta, v, layers);
@@ -24164,7 +24205,7 @@ impl Exec {
             (c, o, if zero { im.zero_fill_targets(base, len) } else { Vec::new() }, im.plane_fills(base, len, v), im.fill_is_loose(base, len))
         });
         if loose {
-            super::images::HeldFill::add(&mut self.held_fills, super::images::HeldFill { base, len, word: v, doubted: false });
+            super::images::HeldFill::add(&mut self.held_fills, super::images::HeldFill { base, len, word: v, doubted: false, waited: false });
         }
         for (k, meta, v, layers) in clears {
             super::images::merge_clear(&mut self.held_clears, k, meta, v, layers);

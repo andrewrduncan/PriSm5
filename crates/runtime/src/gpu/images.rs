@@ -279,6 +279,8 @@ pub struct HeldFill {
     pub word: u32,
     /// As `LooseFill::doubted`.
     pub doubted: bool,
+    /// The stretch stopped at a use of the block's image: nothing it recorded came after.
+    pub waited: bool,
 }
 
 impl HeldFill {
@@ -299,7 +301,7 @@ impl HeldFill {
 #[cfg(test)]
 #[test]
 fn a_held_stretch_keeps_its_last_fill_of_each_block() {
-    let f = |base, word| HeldFill { base, len: 0x1000, word, doubted: false };
+    let f = |base, word| HeldFill { base, len: 0x1000, word, doubted: false, waited: false };
     let mut v = Vec::new();
     HeldFill::add(&mut v, f(0x10000, 0));
     HeldFill::add(&mut v, f(0x20000, 0));
@@ -9765,13 +9767,19 @@ impl Images {
         base & 0xFFF == 0 && (0x1000..=128 << 20).contains(&len) && !self.meta_of.contains_key(&base)
     }
 
+    /// Whether one of `metas` is of no image known (the pending clears by image say nothing of it).
+    pub fn metas_unknown(&self, metas: &[u64]) -> bool {
+        metas.iter().any(|m| !self.meta_of.contains_key(m))
+    }
+
     /// Notes the fills a held executor kept (`HeldFill`) once its batches go to the GPU, with
     /// `apply_held`: until 2026-12-19 they were noted by no one, and the clear was lost. `used`:
     /// the images its commands used. One of them bound with the metadata since was drawn into
-    /// after the fill, if it was the metadata's then: no clear is made pending over that.
+    /// after the fill, if it was the metadata's then: no clear is made pending over that (but
+    /// where the stretch stopped at that use, `waited`).
     pub fn apply_held_fills(&mut self, fills: &[HeldFill], used: &std::collections::HashSet<ImageKey>) {
         for f in fills {
-            if self.meta_reach(f.base, f.base.saturating_add(f.len), true).iter().any(|(_, k, _)| used.contains(k)) {
+            if !f.waited && self.meta_reach(f.base, f.base.saturating_add(f.len), true).iter().any(|(_, k, _)| used.contains(k)) {
                 continue;
             }
             self.note_meta_fill(f.base, f.len, f.word);
