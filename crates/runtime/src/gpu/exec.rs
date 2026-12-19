@@ -7933,7 +7933,7 @@ fn flush_for_line(flips: u64) -> String {
             format!("{} for {who} {:.2} ms ({:.2}; last {:#x}+{:#x})", if why.is_empty() { "sync" } else { why }, per(x[1]) / 1e6, per(x[0]), x[2], x[3])
         })
         .collect();
-    format!("    waits for own batches per flip by what for: {}\n", parts.join(", ")) + &span_import_line() + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh; waited for on the CPU, by why not: registers take its words {}, an instance offset slot {}, capture or check {}, no index size {}, the executor {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_REFUSED[0].load(Ordering::Relaxed), ARGS_REFUSED[1].load(Ordering::Relaxed), ARGS_REFUSED[2].load(Ordering::Relaxed), ARGS_REFUSED[3].load(Ordering::Relaxed), ARGS_REFUSED[4].load(Ordering::Relaxed))
+    format!("    waits for own batches per flip by what for: {}\n", parts.join(", ")) + &span_import_line() + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh; waited for on the CPU, by why not: registers take its words {}, an instance offset slot {}, capture or check {}, no index size {}, the executor {} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch, open or closed {:?})\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_REFUSED[0].load(Ordering::Relaxed), ARGS_REFUSED[1].load(Ordering::Relaxed), ARGS_REFUSED[2].load(Ordering::Relaxed), ARGS_REFUSED[3].load(Ordering::Relaxed), ARGS_REFUSED[4].load(Ordering::Relaxed), ARGS_REFUSED_BY.each_ref().map(|c| c.load(Ordering::Relaxed)))
 }
 
 fn flush_site_lines(flips: u64) -> String {
@@ -8667,6 +8667,13 @@ pub(super) static ARGS_ON_GPU: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3]
 /// shader has an instance offset slot, a capture or argument check, no index size, the executor
 /// (held, past a label wait, a deferred run's open batch, the path off, outside the mirror).
 pub(super) static ARGS_REFUSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Of those the executor refused: held, past a label wait, a batch_c batch, the path off or outside
+/// the mirror, a deferred run's batch (open, or closed and not submitted).
+pub(super) static ARGS_REFUSED_BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+thread_local! {
+    /// Why `Exec::args_pending` last refused (an index of `ARGS_REFUSED_BY`).
+    pub(super) static ARGS_WHY: std::cell::Cell<usize> = const { std::cell::Cell::new(4) };
+}
 
 fn args_on_gpu() -> bool {
     super::tune::draw_args_gpu() && super::fe2::on() && super::resident::mirror_address() != 0 && !verify::enabled() && !sync_mode() && !DEVICE_LOST.load(Ordering::Relaxed)
@@ -20669,7 +20676,21 @@ impl Exec {
     /// GPU work, and the draw may take them on the GPU.
     pub fn args_pending(&mut self, a: u64, n: u64) -> bool {
         let r = [(a, n)];
-        if self.held || self.past_grow || self.batch_c || !args_on_gpu() || !super::fe2::in_span(a, n) || super::homes::overlaps(a, n) {
+        // (Why not, for `ARGS_REFUSED_BY`: held, past a label wait, a batch_c batch, the path off or
+        // outside the mirror, a deferred run's open batch.)
+        let why = if self.held {
+            0
+        } else if self.past_grow {
+            1
+        } else if self.batch_c {
+            2
+        } else if !args_on_gpu() || !super::fe2::in_span(a, n) || super::homes::overlaps(a, n) {
+            3
+        } else {
+            4
+        };
+        ARGS_WHY.with(|c| c.set(why));
+        if why < 4 {
             return false;
         }
         let open = self.pending.overlaps_any(&r);

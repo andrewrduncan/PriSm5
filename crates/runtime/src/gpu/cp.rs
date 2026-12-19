@@ -7627,6 +7627,9 @@ impl Cp {
                         let n = if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 };
                         if self.exec.as_mut().is_some_and(|e| e.writes_pending(&[(a, n)])) {
                             super::exec::ARGS_REFUSED[refused - 1].fetch_add(1, Ordering::Relaxed);
+                            if refused == 5 {
+                                super::exec::ARGS_REFUSED_BY[super::exec::ARGS_WHY.with(|c| c.get())].fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         self.sync_reads(&[(a, if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 })]);
                         idraw_part(0, laps);
