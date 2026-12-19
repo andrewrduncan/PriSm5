@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 219] = [
+    static ALL: [Tunable; 222] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -266,6 +266,9 @@ pub mod tune {
         Tunable { name: "par_wake", env: "DS_PAR_WAKE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_hold_run", env: "DS_SUBMIT_HOLD_RUN", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_cut", env: "DS_PAR_CUT", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "gfx_handshakes", env: "DS_GFX_HANDSHAKES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "skip_free", env: "DS_SKIP_FREE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "eop_marker", env: "DS_EOP_MARKER", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -474,6 +477,26 @@ pub mod tune {
         get(PAR_CUT) != 0
     }
 
+    /// The graphics queue's parallel runs go on through its own label handshakes, acquires and
+    /// flushes (`cp::gfx_handshakes`).
+    #[inline]
+    pub fn gfx_handshakes() -> bool {
+        get(GFX_HANDSHAKES) != 0
+    }
+
+    /// The title's barriers before dispatches they guard nothing for are left out
+    /// (`Exec::skip_free`).
+    #[inline]
+    pub fn skip_free() -> bool {
+        get(SKIP_FREE) != 0
+    }
+
+    /// End-of-pipe labels written by the GPU's own end-of-pipe event (`exec::eop_marker`).
+    #[inline]
+    pub fn eop_marker() -> bool {
+        get(EOP_MARKER) != 0
+    }
+
     /// Their places in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
     const GPU_CLOCK: usize = 211;
     const RT_HW: usize = 212;
@@ -483,6 +506,9 @@ pub mod tune {
     const PAR_WAKE: usize = 216;
     const SUBMIT_HOLD_RUN: usize = 217;
     const PAR_CUT: usize = 218;
+    const GFX_HANDSHAKES: usize = 219;
+    const SKIP_FREE: usize = 220;
+    const EOP_MARKER: usize = 221;
 
     #[cfg(test)]
     #[test]
@@ -495,6 +521,9 @@ pub mod tune {
         assert_eq!(ALL[PAR_WAKE].name, "par_wake");
         assert_eq!(ALL[SUBMIT_HOLD_RUN].name, "submit_hold_run");
         assert_eq!(ALL[PAR_CUT].name, "par_cut");
+        assert_eq!(ALL[GFX_HANDSHAKES].name, "gfx_handshakes");
+        assert_eq!(ALL[SKIP_FREE].name, "skip_free");
+        assert_eq!(ALL[EOP_MARKER].name, "eop_marker");
     }
 
     /// Label promises (`Cp::wait`).

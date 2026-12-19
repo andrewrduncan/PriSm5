@@ -5859,26 +5859,17 @@ fn dispatch_barrier_diag() -> u64 {
     *M.get_or_init(|| std::env::var("DS_DISPATCH_BARRIER").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// `DS_WAIT_LAZY=1`: a wait on a label this batch writes asks for the barrier ([`lazy_barriers`])
-/// instead of recording it at once.
+/// `DS_WAIT_LAZY=1` (or `tune skip_free`): a wait on a label this batch writes asks for the
+/// barrier ([`lazy_barriers`]) instead of recording it at once.
 fn wait_lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| skip_free() || std::env::var("DS_WAIT_LAZY").ok().as_deref() == Some("1"))
+    super::tune::skip_free() || *ON.get_or_init(|| std::env::var("DS_WAIT_LAZY").ok().as_deref() == Some("1"))
 }
 
-/// `DS_EOP_MARKER=1`: end-of-pipe labels after dispatches are written with
+/// `tune eop_marker`: end-of-pipe labels after dispatches are written with
 /// VK_AMD_buffer_marker where the driver has it.
 fn eop_marker() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_EOP_MARKER").ok().as_deref() == Some("1") && super::vk::ctx().marker.is_some())
-}
-
-/// `DS_SKIP_FREE=1`: the title's barrier before a dispatch that touches nothing the work since the
-/// last full barrier wrote, and writes nothing it read (`Exec::dispatch_hazard`), is not recorded.
-/// It stays wanted: every later command is checked the same way, or records it.
-fn skip_free() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_SKIP_FREE").ok().as_deref() == Some("1"))
+    super::tune::eop_marker() && super::vk::ctx().marker.is_some()
 }
 
 fn lazy_barriers() -> bool {
@@ -14309,6 +14300,11 @@ pub struct Exec {
     /// computes addresses, commands appended without their reads, an earlier batch part whose
     /// barrier may be cut).
     since_unknown: bool,
+    /// `tune skip_free` as it was when the batch began (its lists are whole then): the title's
+    /// barrier before a dispatch that touches nothing the work since the last full barrier wrote,
+    /// and writes nothing it read (`dispatch_hazard`), is not recorded. It stays wanted: every
+    /// later command is checked the same way, or records it.
+    skip_free: bool,
     /// `DS_JOB_CENSUS`: what the open batch's dispatches read, the programs among them reaching
     /// memory their bindings do not list, and the reports of the last batches submitted, with what they write (`job_census`).
     job_reads: Vec<(u64, u64)>,
@@ -16087,6 +16083,7 @@ impl Exec {
                 since_img_w: Vec::new(),
                 since_gds: false,
                 since_unknown: false,
+                skip_free: false,
                 job_reads: Vec::new(),
                 job_unknown: Vec::new(),
                 job_reports: Default::default(),
@@ -16441,6 +16438,7 @@ impl Exec {
             (true, true) => 8,
         };
         self.batch_lists = !self.held && super::defer::wanted(class);
+        self.skip_free = super::tune::skip_free();
         if self.batch_lists {
             super::defer::claim([self.slots[self.cur].cmd, self.slots[self.cur].pre]);
         }
@@ -26009,11 +26007,11 @@ impl Exec {
         }
         if lazy_barriers() && self.barrier_wanted {
             let mut free = false;
-            if profiling() || skip_free() {
+            if profiling() || self.skip_free {
                 let class = if self.deferred { 3 } else if self.name == "gpu-acb0x50" { 2 } else if self.compute_cp { 1 } else { 0 };
                 let hazard = self.dispatch_hazard(&bound, &writes_here, indirect, unknown);
                 TITLE_BARRIERS[class][hazard].fetch_add(1, Ordering::Relaxed);
-                free = hazard == 0 && skip_free() && !self.deferred;
+                free = hazard == 0 && self.skip_free && !self.deferred;
             }
             if free {
                 TITLE_BARRIERS_FREE.fetch_add(1, Ordering::Relaxed);
@@ -26028,7 +26026,7 @@ impl Exec {
         if unordered_diag() {
             self.note_unordered_mirror(&bound, p.addr);
         }
-        if profiling() || unordered_diag() || skip_free() {
+        if profiling() || unordered_diag() || self.skip_free {
             self.note_since_reads(&bound, indirect);
             self.since_unknown |= unknown;
         }

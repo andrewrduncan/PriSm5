@@ -639,6 +639,8 @@ struct PlanScan {
     cpu_args: bool,
     args: Vec<(u64, u64)>,
     passed: Vec<(u64, u64, bool)>,
+    /// The run's timestamps (`RUN_PASS_TS`): addresses.
+    stamps: Vec<u64>,
     own_waits: Vec<u64>,
     cp_writes: Vec<(u64, u64, u64)>,
     sync: bool,
@@ -1117,7 +1119,82 @@ pub fn run_passed_line() -> String {
     if v.iter().all(|&x| x == 0) {
         return String::new();
     }
-    format!("; runs' held packets: label waits passed when planned {}, timestamps recorded by workers {}, label waits passed by workers {}, CP writes performed by workers {} (chunks stopped reading an earlier chunk's {}); batches of labels and stamps kept open into a run {}", v[1], v[2], v[3], v[0], super::exec::RUN_WRITE_STOPS.load(Ordering::Relaxed), PRE_RUN_KEPT.load(Ordering::Relaxed)) + &plan_ahead_part()
+    format!("; runs' held packets: label waits passed when planned {}, timestamps recorded by workers {}, label waits passed by workers {}, CP writes performed by workers {} (chunks stopped reading an earlier chunk's {}); batches of labels and stamps kept open into a run {}", v[1], v[2], v[3], v[0], super::exec::RUN_WRITE_STOPS.load(Ordering::Relaxed), PRE_RUN_KEPT.load(Ordering::Relaxed)) + &plan_ahead_part() + &gfx_handshakes_part()
+}
+
+/// `tune gfx_handshakes` (off by default): the graphics queue's runs go on through
+/// its own handshakes, as the compute queues' do (`par_event`, `Cp::compute_pass`): a wait for
+/// a plain label the run itself writes before it (a worker orders its later work after that
+/// write, as `Cp::wait` does on the recording batch's own value), acquires, partial flushes
+/// and cache actions (`gfx_run_event`). GTA 6 follows nearly every compute job on its graphics
+/// queue with RELEASE_MEM of a counter, a wait for that value and an acquire: ~300 a flip,
+/// each of which ended a run, most runs there one to three commands long.
+///
+/// What such a handshake is for on the console comes after it: the command processor reading
+/// what the job wrote, an indirect draw's arguments above all. A chunk that read them before
+/// the job's chunk had its turn is dropped at its own (`par::commit`), and so would be every
+/// later chunk of the run that reads them. So a run ends before an indirect draw whose
+/// arguments lie on a page such a read was found on before (`HS_ARG_PAGES`), once it holds a
+/// dispatch: the next run starts with the job submitted, and its draws take the arguments on
+/// the GPU while that work is unfinished (`Exec::args_pending`) or wait for it.
+fn gfx_handshakes() -> bool {
+    super::tune::gfx_handshakes() && super::fe2::on()
+}
+
+/// A packet a graphics run holds with `gfx_handshakes`: an acquire, a partial flush or a cache
+/// action (`w0`: its first word, `n` its length). Each orders GPU work, which barriers do
+/// here, and a later CP write after it (`Cp::fence_pending`, taken over at the chunk's
+/// collection). Not the occlusion counters' dumps: the CPU writes those, each greater than
+/// the one before, in the order the packets are met.
+fn gfx_run_event(op: u32, n: u64, w0: u32) -> bool {
+    match op {
+        op::ACQUIRE_MEM => gfx_handshakes(),
+        op::EVENT_WRITE => !(matches!(w0 & 0x3F, ZPASS_DONE | PIXEL_PIPE_STAT_DUMP) && n >= 3) && gfx_handshakes(),
+        _ => false,
+    }
+}
+
+/// `gfx_handshakes`: the pages of indirect draws' arguments that the CPU read while work of
+/// the graphics queue recorded before the draw, and not yet done, was to write them.
+static HS_ARG_PAGES: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+/// How many `HS_ARG_PAGES` holds (read without the lock).
+static HS_ARG_COUNT: AtomicU64 = AtomicU64::new(0);
+const HS_ARG_PAGES_MAX: usize = 256;
+/// `gfx_handshakes`: own-label waits held in runs when planned, passed by workers, not passed
+/// by a worker (its chunk stopped there); acquires and events held in runs when planned; runs
+/// ended before an indirect draw at known arguments.
+static HS_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Notes the page of an indirect draw's arguments at `a` (`HS_ARG_PAGES`).
+fn hs_arg_learn(a: u64) {
+    if !gfx_handshakes() {
+        return;
+    }
+    let mut g = HS_ARG_PAGES.lock();
+    for page in [a >> 12, (a + 19) >> 12] {
+        if g.len() < HS_ARG_PAGES_MAX && !g.contains(&page) {
+            g.push(page);
+        }
+    }
+    HS_ARG_COUNT.store(g.len() as u64, Ordering::Relaxed);
+}
+
+/// Whether an indirect draw's arguments at `a` lie on a page of `HS_ARG_PAGES`.
+fn hs_arg_known(a: u64) -> bool {
+    if HS_ARG_COUNT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let g = HS_ARG_PAGES.lock();
+    g.contains(&(a >> 12)) || g.contains(&((a + 19) >> 12))
+}
+
+/// The runs' status line's part for `gfx_handshakes` (empty while it is off).
+fn gfx_handshakes_part() -> String {
+    if !gfx_handshakes() {
+        return String::new();
+    }
+    let v: Vec<u64> = HS_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    format!("; graphics runs through handshakes (`DS_GFX_HANDSHAKES`): own-label waits held when planned {}, passed by workers {}, not passed by a worker {}; acquires and events held {}; runs ended before an indirect draw at arguments read too early before {} ({} pages known)", v[0], v[1], v[2], v[3], v[4], HS_ARG_COUNT.load(Ordering::Relaxed))
 }
 
 /// The runs' status line's part for `PLAN_AHEAD` (empty while none was made).
@@ -1138,6 +1215,21 @@ pub static CMDBUF_MERGED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 fn is_command(op: u32) -> bool {
     matches!(op, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT)
+}
+
+/// Whether the label wait `opc` with the words `p` is for the value its run wrote last to that
+/// label (`labels`: address, value, bytes; `gfx_handshakes`).
+fn own_label_wait(opc: u32, p: &dyn Fn(u64) -> u32, labels: &[(u64, u64, u8)]) -> bool {
+    let (c, a, wide) = (p(0), addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64);
+    if (c >> 4) & 3 != 1 {
+        return false;
+    }
+    let Some(&(_, v, bytes)) = labels.iter().find(|l| l.0 == a) else { return false };
+    if wide && bytes < 8 {
+        return false;
+    }
+    let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
+    compare(c & 7, (if wide { v } else { v & 0xFFFF_FFFF }) & mask, reference & mask)
 }
 
 /// Packets that leave a run open (state only; see `Cp::scan_commands`).
@@ -3141,7 +3233,7 @@ impl Cp {
             let kept = if self.compute { matches!(opcode, op::WRITE_DATA | op::WAIT_REG_MEM | op::WAIT_REG_MEM64) } else { matches!(opcode, op::RELEASE_MEM | op::WAIT_REG_MEM | op::WAIT_REG_MEM64) };
             // (Multi-draws: in a run only where it holds them, `run_multi`.)
             let multi = matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && !self.compute;
-            if next > to || !valid(cur, 4 * (n + 1)) || !(is_command(opcode) || is_state(opcode) || opcode == op::NOP || par_event(opcode, self.compute) || kept || multi) {
+            if next > to || !valid(cur, 4 * (n + 1)) || !(is_command(opcode) || is_state(opcode) || opcode == op::NOP || par_event(opcode, self.compute) || kept || multi || (!self.compute && gfx_run_event(opcode, n, f.rd(cur + 4)))) {
                 return Some(cur);
             }
             PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -3224,17 +3316,6 @@ impl Cp {
     /// hardware, so no dependency inside the run comes with them. A census of
     /// a vista frame: these ended a third of its serial runs.
     fn run_pass(&mut self, opc: u32, p: &dyn Fn(u64) -> u32) -> Option<u8> {
-        // (A run's timestamp is written now, by its planner, in stream
-        // order: its values stay monotonic; its chunk passes it.)
-        if opc == op::RELEASE_MEM && !self.compute && self.main_gfx {
-            let c = p(1);
-            if (c >> 29) & 7 == 3 && matches!((c >> 24) & 7, 0 | 3) {
-                let a = addr64(p(2) & !3, p(3));
-                if let (Some(t), Some(e)) = (cpu_timestamp(a), self.exec.as_ref()) {
-                    e.title_stamp(a, t, true);
-                }
-            }
-        }
         if matches!(opc, op::WAIT_REG_MEM | op::WAIT_REG_MEM64) && !self.compute && self.main_gfx {
             // (Read as `wait` reads it.)
             let a = addr64(p(1), p(2));
@@ -3312,6 +3393,35 @@ impl Cp {
         }
         let (a, wide) = (addr64(p(1), p(2)), opcode == op::WAIT_REG_MEM64);
         let v = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
+        // A wait for a label this chunk's batch writes (`gfx_handshakes`; the label's packet
+        // and the wait lie between the same two commands, so in one chunk): as `wait` passes
+        // on the recording batch's own value, the work after it ordered after that write. A
+        // label the batch no longer holds open, or another value: the chunk stops here.
+        if !self.compute && gfx_handshakes() {
+            let c = p(0);
+            let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
+            let pass = |x: u64| compare(c & 7, x & mask, reference & mask);
+            let Some(e) = self.exec.as_mut() else { return false };
+            if e.label_is_late(a) {
+                e.write_late_labels();
+            }
+            match e.open_promise(a) {
+                Some((own, bytes)) if !(wide && bytes < 8) && pass(if wide { own } else { own & 0xFFFF_FFFF }) => {
+                    e.order_after_open_writes();
+                    HS_STATS[1].fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                Some(_) => {
+                    HS_STATS[2].fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                None if !pass(v) => {
+                    HS_STATS[2].fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                None => {}
+            }
+        }
         if let Some(e) = self.exec.as_mut() {
             e.xq_label(a, wide, v);
         }
@@ -3648,6 +3758,12 @@ impl Cp {
         if e.closed_uploads_over(writes) {
             Some("uploads over earlier writes")
         } else if e.chunk_reads_over(writes) {
+            if gfx_handshakes() && !self.compute {
+                // (Indirect draws' arguments, by their size: `HS_ARG_PAGES`.)
+                for &(a, _) in e.chunk_reads.iter().filter(|r| matches!(r.1, 16 | 20) && writes.overlaps(r.0, r.1)) {
+                    hs_arg_learn(a);
+                }
+            }
             Some("CPU reads of earlier writes")
         } else {
             None
@@ -3898,8 +4014,9 @@ impl Cp {
     }
 
     /// The planner's scan of the run at `from` (`par_plan`, `plan_ahead`): its commands up to
-    /// the first packet a run cannot hold. Label waits' reads are prepared and runs'
-    /// timestamps written as it passes them (`run_pass`).
+    /// the first packet a run cannot hold. Label waits' reads are prepared as it passes them
+    /// (`run_pass`); runs' timestamps are only noted (`PlanScan::stamps`): the run may be cut
+    /// shorter, or not be split at all.
     fn plan_scan(&mut self, f: &Fetched, from: u64, end: u64, max: usize) -> PlanScan {
         // The run's commands, its end and the indirect arguments read in it.
         let mut ends: Vec<u64> = Vec::new();
@@ -3924,11 +4041,19 @@ impl Cp {
         // a write earlier in the run meets (`compute_pass`): packets; its
         // CP writes: label, value, bytes (labels) and packet, address, bytes.
         let mut passed: Vec<(u64, u64, bool)> = Vec::new();
+        let mut stamps: Vec<u64> = Vec::new();
         let mut own_waits: Vec<u64> = Vec::new();
         let mut cwrites: Vec<(u64, u64, u8)> = Vec::new();
         let mut cp_writes: Vec<(u64, u64, u64)> = Vec::new();
         // (The labels it writes: `RUN_PASS_LABEL`.)
         let mut labels: Vec<u64> = Vec::new();
+        // `gfx_handshakes` (not for work held past a wait or a run): the plain labels the run
+        // writes with their last values and sizes, the events and acquires it holds, and
+        // whether it holds a dispatch (whose work may write a later draw's arguments).
+        let gfx_hs = !self.compute && self.main_gfx && self.held.is_none() && self.past.is_none() && self.past_wait.is_none() && gfx_handshakes();
+        let mut label_values: Vec<(u64, u64, u8)> = Vec::new();
+        let mut hs_events = 0u64;
+        let mut dispatched = false;
         let run_end = loop {
             if c >= end || !valid(c, 4) {
                 break c;
@@ -3966,6 +4091,14 @@ impl Cp {
             let at = c;
             let p = |i: u64| f.rd(at + 4 * (1 + i));
             if is_command(opc) || self.run_multi(opc) {
+                // (`gfx_handshakes`: arguments read before the work writing them was done,
+                // some time before; the run ends before the draw, `HS_ARG_PAGES`.)
+                if gfx_hs && dispatched && matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && hs_arg_known(draw_base + p(0) as u64) {
+                    HS_STATS[4].fetch_add(1, Ordering::Relaxed);
+                    why = 0x134;
+                    break c;
+                }
+                dispatched |= matches!(opc, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT);
                 ends.push(next);
                 match opc {
                     op::DRAW_INDIRECT => args.push((draw_base + p(0) as u64, 16)),
@@ -4012,11 +4145,25 @@ impl Cp {
                 }
             } else if par_event(opc, self.compute) {
                 sync = true;
+            } else if gfx_hs && gfx_run_event(opc, n, p(0)) {
+                sync = true;
+                hs_events += 1;
+            } else if gfx_hs && matches!(opc, op::WAIT_REG_MEM | op::WAIT_REG_MEM64) && own_label_wait(opc, &p, &label_values) {
+                // (A wait for the value the run wrote there last: its chunk passes it on
+                // its batch's own write, `chunk_pass`.)
+                own_waits.push(at);
             } else if let Some(k) = self.run_pass(opc, &p) {
+                if k == RUN_PASS_TS {
+                    stamps.push(addr64(p(2) & !3, p(3)));
+                }
                 if k == RUN_PASS_LABEL {
                     let a = addr64(p(2) & !3, p(3)) & !7;
                     if !labels.contains(&a) {
                         labels.push(a);
+                    }
+                    if let Some(l) = plain_label(&p).filter(|_| gfx_hs) {
+                        label_values.retain(|x| x.0 & !7 != l.0 & !7);
+                        label_values.push(l);
                     }
                 }
                 // (A wait for a label the run writes: after the run.)
@@ -4050,7 +4197,11 @@ impl Cp {
             }
             c = next;
         };
-        PlanScan { ends, args, cpu_args, passed, own_waits, cp_writes, sync, sig, why, run_end }
+        if gfx_hs {
+            HS_STATS[0].fetch_add(own_waits.len() as u64, Ordering::Relaxed);
+            HS_STATS[3].fetch_add(hs_events, Ordering::Relaxed);
+        }
+        PlanScan { ends, args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end }
     }
 
     /// A split run's chunks (`par_plan`, `plan_ahead`) and the walks of the command stream for
@@ -4226,7 +4377,7 @@ impl Cp {
         let scan = self.plan_scan(f, from, end, PAR_MAX);
         let n = scan.ends.len();
         let par_min = super::par::graphics_min();
-        let chunk_min = (par_min / 3).clamp(super::tune::par_chunk(), PAR_CHUNK_MIN);
+        let chunk_min = (par_min / 3).clamp(super::tune::par_chunk().min(PAR_CHUNK_MIN), PAR_CHUNK_MIN);
         let chunks = ((super::par::workers() + 1) * super::par::split()).min(n / chunk_min);
         if n < par_min || chunks < 2 {
             self.par_skip = (end, scan.run_end);
@@ -4297,11 +4448,11 @@ impl Cp {
             }
         }
         let whole = self.main_gfx && !self.compute && !held_run && super::par::whole_run() && scan.pure_direct();
-        let PlanScan { ends, mut args, cpu_args, passed, own_waits, cp_writes, sync, sig, why, run_end } = scan;
+        let PlanScan { ends, mut args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
         let n = ends.len();
         super::par::note_run(n, why, self.compute);
         let par_min = if self.compute { (super::tune::par_min_compute() as usize).max(super::par::floor()) } else { super::par::graphics_min() };
-        let chunk_min = (par_min / 3).clamp(super::tune::par_chunk(), PAR_CHUNK_MIN);
+        let chunk_min = (par_min / 3).clamp(super::tune::par_chunk().min(PAR_CHUNK_MIN), PAR_CHUNK_MIN);
         let chunks = ((k + 1) * super::par::split()).min(n / chunk_min);
         // (A held run's parts within its stretch's share: `fe2::RUN_CHUNKS`.)
         let chunks = if held_run { chunks.min((super::fe2::RUN_CHUNKS as usize).saturating_sub(self.past_wait.as_deref().map_or(0, |w| w.part as usize) + 2)) } else { chunks };
@@ -4340,6 +4491,13 @@ impl Cp {
             }
         }
         lap.mark(2);
+        // (A run's timestamps are written now, by its planner, in stream order: their values
+        // stay monotonic; its chunks pass them.)
+        for a in stamps {
+            if let (Some(t), Some(e)) = (cpu_timestamp(a), self.exec.as_ref()) {
+                e.title_stamp(a, t, true);
+            }
+        }
         // The label waits the run holds take their effect on this queue's
         // view now, as each would when reached (`end_copy_scope_after_wait`):
         // the run's commands before one are checked as of a view no older
@@ -4361,6 +4519,16 @@ impl Cp {
                 }
             }
             RUN_PASSED[1].fetch_add(1, Ordering::Relaxed);
+        }
+        // (`gfx_handshakes`: the waits for labels the run writes, as `end_copy_scope_after_wait`
+        // leaves one passed on the recording batch's own write: no epoch ends, the label's
+        // history of values passed on starts again.)
+        if !self.compute && !own_waits.is_empty() {
+            for &pk in &own_waits {
+                let a = addr64(f.rd(pk + 8), f.rd(pk + 12));
+                self.passed.remove(&(a & !7));
+            }
+            self.fe2_adopt_epoch(0);
         }
         // Pending fast clears are applied now (a worker cannot apply one at
         // the image's first use in program order, so each stopped its chunk:
