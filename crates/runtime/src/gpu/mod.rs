@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 222] = [
+    static ALL: [Tunable; 223] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -269,6 +269,7 @@ pub mod tune {
         Tunable { name: "gfx_handshakes", env: "DS_GFX_HANDSHAKES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "skip_free", env: "DS_SKIP_FREE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "eop_marker", env: "DS_EOP_MARKER", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "group_picks", env: "DS_GROUP_PICKS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -497,6 +498,13 @@ pub mod tune {
         get(EOP_MARKER) != 0
     }
 
+    /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
+    /// 0: each table's own answer, 2: both, compared (the status line counts differences).
+    #[inline]
+    pub fn group_picks() -> u64 {
+        get(GROUP_PICKS)
+    }
+
     /// Their places in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
     const GPU_CLOCK: usize = 211;
     const RT_HW: usize = 212;
@@ -509,6 +517,7 @@ pub mod tune {
     const GFX_HANDSHAKES: usize = 219;
     const SKIP_FREE: usize = 220;
     const EOP_MARKER: usize = 221;
+    const GROUP_PICKS: usize = 222;
 
     #[cfg(test)]
     #[test]
@@ -524,6 +533,7 @@ pub mod tune {
         assert_eq!(ALL[GFX_HANDSHAKES].name, "gfx_handshakes");
         assert_eq!(ALL[SKIP_FREE].name, "skip_free");
         assert_eq!(ALL[EOP_MARKER].name, "eop_marker");
+        assert_eq!(ALL[GROUP_PICKS].name, "group_picks");
     }
 
     /// Label promises (`Cp::wait`).

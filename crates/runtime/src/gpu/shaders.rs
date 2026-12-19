@@ -688,6 +688,9 @@ pub struct Reader<'a> {
     span_gen: u64,
     /// This preparation's memo of forwarding (`tune::fast_read`).
     fwd: super::forward::Memo,
+    /// What the records of this preparation's tables were read from so far (`PickGroup`; None: not
+    /// asked for, or a table's answer is not to be kept).
+    walked: Option<(Vec<(u64, u64)>, Vec<u32>)>,
 }
 
 thread_local! {
@@ -729,6 +732,7 @@ impl<'a> Reader<'a> {
             chain_vals: pool::addrs(0),
             span_gen: u64::MAX,
             fwd: super::forward::Memo::new(),
+            walked: None,
         }
     }
 
@@ -746,6 +750,7 @@ impl<'a> Reader<'a> {
             chain_vals: Vec::new(),
             span_gen: u64::MAX,
             fwd: super::forward::Memo::new(),
+            walked: None,
         }
     }
 
@@ -987,6 +992,10 @@ impl<'a> Reader<'a> {
                 }
                 env.rd.reads.extend_from_slice(&m.reads);
                 env.rd.words.extend_from_slice(&m.words);
+                if let Some((reads, words)) = &mut env.rd.walked {
+                    reads.extend_from_slice(&m.reads);
+                    words.extend_from_slice(&m.words);
+                }
                 Some(m.picks.clone())
             });
             if let Some(p) = known {
@@ -1021,11 +1030,58 @@ impl<'a> Reader<'a> {
         let words = std::mem::replace(&mut self.words, before.1);
         self.reads.extend_from_slice(&reads);
         self.words.extend_from_slice(&words);
+        match &mut self.walked {
+            Some((r, w)) if whole && key.is_some() => {
+                r.extend_from_slice(&reads);
+                w.extend_from_slice(&words);
+            }
+            w => *w = None,
+        }
         if let Some(key) = key.filter(|_| whole) {
             let runs = read_runs(&reads);
             picks_put(hash, RecordPicks { key, reads, words, runs, picks: v.clone() });
         }
         v
+    }
+
+    /// What decides the picks of all of a stage's tables beside the records' words (`PickGroup`):
+    /// its leaves' values. None: one cannot be read.
+    fn group_key(&mut self, g: &'a PickGroup, plan_key: u64, user: &[u32]) -> Option<Vec<u64>> {
+        let unread = self.unread.len();
+        let mut k = Vec::with_capacity(g.leaves.len() + 1);
+        k.push(plan_key);
+        for l in &g.leaves {
+            let v = match l {
+                PickLeaf::Word(p) => self.eval(p, user).map(u64::from),
+                PickLeaf::Ptr(p) => self.ptr(p, user),
+            };
+            let Some(v) = v else {
+                // (Perhaps of a branch no record takes: not a read that failed.)
+                self.unread.truncate(unread);
+                return None;
+            };
+            k.push(v);
+        }
+        Some(k)
+    }
+
+    /// The answer kept for a stage's tables under `key` while every word it was made from stands;
+    /// its reads are this preparation's then.
+    fn group_known(&mut self, key: &Vec<u64>, hash: u64) -> Option<Arc<GroupPicks>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        GROUP_STATS[0].fetch_add(1, Relaxed);
+        let m = GROUP_PICKS[(hash >> 60) as usize].lock().as_ref()?.get(&hash).cloned()?;
+        if m.read.key != *key {
+            return None;
+        }
+        if !self.picks_unchanged(&m.read) {
+            GROUP_STATS[2].fetch_add(1, Relaxed);
+            return None;
+        }
+        self.reads.extend_from_slice(&m.read.reads);
+        self.words.extend_from_slice(&m.read.words);
+        GROUP_STATS[1].fetch_add(1, Relaxed);
+        Some(m)
     }
 
     /// Whether the words `m` was made from are still the same (`unchanged`), each run of them
@@ -1313,6 +1369,125 @@ fn picks_put(hash: u64, m: RecordPicks) {
     });
 }
 
+/// What the records' words do not decide of the textures that all tables of a stage name
+/// (`Plan::table_picks`): where the records lie and how many there are, each value once. GTA VI's
+/// materials pick from one table of every texture, through other words of the same few records for
+/// each kind of texture: up to 27 tables a stage, and each read the same descriptors, took a lock
+/// and compared its words (~10 us a pixel stage, 2026-12-19).
+struct PickGroup {
+    leaves: Vec<PickLeaf>,
+}
+
+#[derive(Debug, PartialEq)]
+enum PickLeaf {
+    Word(Prov),
+    Ptr(Ptr),
+}
+
+impl PickGroup {
+    /// None: fewer than two such tables, or a value nothing here reads.
+    fn of(plan: &Plan) -> Option<PickGroup> {
+        let mut pcs: Vec<u32> = plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable && !r.written).filter_map(|r| r.table).filter(|pc| plan.table_picks.contains_key(pc)).collect();
+        pcs.sort_unstable();
+        pcs.dedup();
+        if pcs.len() < 2 {
+            return None;
+        }
+        let mut leaves: Vec<PickLeaf> = Vec::new();
+        let mut known = true;
+        for l in pcs.iter().map(|pc| &plan.table_picks[pc]) {
+            let mut put = |l: PickLeaf| {
+                if !leaves.contains(&l) {
+                    leaves.push(l);
+                }
+            };
+            let mut word = |p: &Prov| match p {
+                Prov::Const(_) => {}
+                Prov::Unknown | Prov::Table(..) | Prov::Expr(_) | Prov::Record(_) => known = false,
+                p => put(PickLeaf::Word(p.clone())),
+            };
+            let mut ptrs: Vec<Ptr> = Vec::new();
+            word(&l.word1);
+            word(&l.records);
+            l.reg.visit(&mut |p, q| {
+                match p {
+                    Some(Prov::Record(w)) => {
+                        word(&w.word1);
+                        word(&w.records);
+                        word(&w.from);
+                        ptrs.push(w.base.clone());
+                    }
+                    Some(p) => word(p),
+                    None => {}
+                }
+                ptrs.extend(q.cloned());
+            });
+            ptrs.into_iter().for_each(|p| put(PickLeaf::Ptr(p)));
+        }
+        known.then_some(PickGroup { leaves })
+    }
+}
+
+/// The picks of all of a stage's tables and what they were read from.
+struct GroupPicks {
+    /// (Its `picks` are empty.)
+    read: RecordPicks,
+    tables: Vec<TablePicks>,
+}
+
+/// A table by its load: the records its offset may come from, and the offsets they name.
+struct TablePicks {
+    load: u32,
+    records: u32,
+    picks: Vec<u32>,
+}
+
+impl GroupPicks {
+    fn table(&self, load: u32) -> Option<&TablePicks> {
+        self.tables.iter().find(|t| t.load == load)
+    }
+}
+
+/// `GroupPicks` of every recording thread, in shards by hash.
+static GROUP_PICKS: [Mutex<Option<HashMap<u64, Arc<GroupPicks>, std::hash::BuildHasherDefault<super::fx::FxHasher>>>>; 16] = [const { Mutex::new(None) }; 16];
+
+/// [stages asked for, answered as before, not for a changed word, kept, tables that differed from
+/// their own answer (`tune group_picks` 2)].
+static GROUP_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn group_put(key: Vec<u64>, hash: u64, walked: (Vec<(u64, u64)>, Vec<u32>), tables: Vec<TablePicks>) {
+    let Some((reads, words)) = each_word_once(&walked.0, &walked.1) else { return };
+    let runs = read_runs(&reads);
+    let m = Arc::new(GroupPicks { read: RecordPicks { key, reads, words, runs, picks: Vec::new() }, tables });
+    let mut g = GROUP_PICKS[(hash >> 60) as usize].lock();
+    let c = g.get_or_insert_with(HashMap::default);
+    if c.len() >= 2048 {
+        c.clear();
+    }
+    c.insert(hash, m);
+    GROUP_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Ranges of words read, in rising order, each word once. None: a word was read twice and
+/// changed in between.
+fn each_word_once(reads: &[(u64, u64)], words: &[u32]) -> Option<(Vec<(u64, u64)>, Vec<u32>)> {
+    let at = reads.iter().flat_map(|&(a, n)| (a..a + n).step_by(4));
+    let mut v: Vec<(u64, u32)> = at.zip(words.iter().copied()).collect();
+    v.sort_unstable();
+    v.dedup();
+    if v.windows(2).any(|w| w[0].0 == w[1].0) {
+        return None;
+    }
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for &(a, _) in &v {
+        match ranges.last_mut() {
+            Some(r) if r.0 + r.1 == a => r.1 += 4,
+            _ => ranges.push((a, 4)),
+        }
+    }
+    Some((ranges, v.into_iter().map(|x| x.1).collect()))
+}
+
 /// [draws asked for, answered as before, not for a changed word, records walked].
 static PICK_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
@@ -1322,7 +1497,8 @@ pub(crate) fn record_picks_line() -> String {
     if asked == 0 {
         return String::new();
     }
-    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked\n")
+    let [stages, whole, moved, put, differ] = [0, 1, 2, 3, 4].map(|i| GROUP_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
+    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked; all tables of a stage at once (`tune group_picks`): {stages} stages, {whole} as the last time, {moved} with a changed word, {put} kept, {differ} tables different from their own answer\n")
 }
 
 impl<'a> RecordReader<'_, 'a, '_> {
@@ -1452,6 +1628,56 @@ fn records_name_their_textures_as_read_one_by_one() {
         unsafe { std::ptr::write_volatile(mem.as_mut_ptr().add(4 * k + 1), 3) };
     }
     assert_eq!(reader().record_picks((1, 2), &l, &user), [3 * 32]);
+}
+
+#[cfg(test)]
+#[test]
+fn a_stages_tables_are_answered_together() {
+    use rdna::analysis::{BinOp, BufLoad, Expr, RecordWord, Shared};
+    // 50 records of 16 bytes: words 1 and 2 of each are textures' numbers in a table of 40 T#s.
+    let mut mem: Vec<u32> = (0..200u32).map(|i| i * 7 % 37).collect();
+    let base = mem.as_mut_ptr();
+    let user = [base as u64 as u32, (base as u64 >> 32) as u32, 16 << 16, 50];
+    let load = |at: u32| {
+        let w = Prov::Record(Shared::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at, step: 0, from: Prov::Const(0), first: Prov::Const(0) }));
+        BufLoad { base: Ptr::User(0), word1: Prov::Const(32 << 16), records: Prov::Const(40), at: 0, reg: Expr::Bin(BinOp::Shl, Shared::new(Expr::Leaf(w)), Shared::new(Expr::Leaf(Prov::Const(5)))) }
+    };
+    let loads = [load(4), load(8)];
+    let group = PickGroup { leaves: vec![PickLeaf::Word(Prov::User(2)), PickLeaf::Word(Prov::User(3)), PickLeaf::Ptr(Ptr::User(0))] };
+    let reader = || {
+        let mut rd = Reader::new(0);
+        rd.spans[0] = (base as u64, base as u64 + 800);
+        rd
+    };
+    let mut rd = reader();
+    let key = rd.group_key(&group, 0x9_0001, &user).unwrap();
+    assert_eq!(key, [0x9_0001, 16 << 16, 50, base as u64]);
+    let hash = 0x1234_5678_9ABC_DEF0;
+    assert!(rd.group_known(&key, hash).is_none());
+    rd.walked = Some(Default::default());
+    let picks: Vec<Vec<u32>> = (0..2).map(|i| rd.record_picks((0x9_0001, i as u32), &loads[i], &user)).collect();
+    let tables = picks.iter().enumerate().map(|(i, p)| TablePicks { load: i as u32, records: 50, picks: p.clone() }).collect();
+    group_put(key.clone(), hash, rd.walked.take().unwrap(), tables);
+    let mut again = reader();
+    let m = again.group_known(&key, hash).expect("nothing changed");
+    assert_eq!((0..2).map(|i| m.table(i).unwrap().picks.clone()).collect::<Vec<_>>(), picks);
+    assert!(m.table(2).is_none());
+    // The two words of each record are one range.
+    assert_eq!((again.reads.len(), again.words.len()), (50, 100));
+    assert!(reader().group_known(&key[..3].to_vec(), hash).is_none());
+    // A number another record names now; a word no table reads does not matter.
+    unsafe { std::ptr::write_volatile(base.add(4 * 7), 99) };
+    assert!(reader().group_known(&key, hash).is_some());
+    unsafe { std::ptr::write_volatile(base.add(4 * 7 + 2), 99) };
+    assert!(reader().group_known(&key, hash).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn words_read_twice_are_kept_once() {
+    let r = [(0x100, 8), (0x40, 4), (0x104, 8)];
+    assert_eq!(each_word_once(&r, &[1, 2, 9, 2, 3]), Some((vec![(0x40, 4), (0x100, 12)], vec![9, 1, 2, 3])));
+    assert_eq!(each_word_once(&r, &[1, 2, 9, 7, 3]), None);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -6315,6 +6541,8 @@ struct PlanRec {
     cmp: Option<u64>,
     /// The resources of `picked_whole` (a bit each, the first 64).
     whole: Option<u64>,
+    /// `PickGroup::of`.
+    group: Option<Option<std::rc::Rc<PickGroup>>>,
     last_tr: Option<Arc<Local<Translated>>>,
     /// The stage template number `last_tr`'s spec came from (0: unknown).
     last_tmpl: u64,
@@ -6560,6 +6788,16 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         Some(r) if r.hints_known => r.hints,
         _ => READ_HINTS.with(|h| h.borrow().get(&plan_key).copied().unwrap_or([0; 3])),
     };
+    // All its tables' picks at once (`PickGroup`): asked for at the first table that needs its own.
+    let group = match rec.get_mut() {
+        Some(r) if super::tune::group_picks() > 0 && !plan.table_picks.is_empty() => r.group.get_or_insert_with(|| PickGroup::of(&plan).map(std::rc::Rc::new)).clone(),
+        _ => None,
+    };
+    let mut group_key: Option<Option<(Vec<u64>, u64)>> = None;
+    let mut group_had: Option<Arc<GroupPicks>> = None;
+    let mut group_new: Vec<TablePicks> = Vec::new();
+    // (The last table's V#, where it lies: a stage's tables are mostly the same one.)
+    let mut table_at: Option<(u64, [u32; 8])> = None;
     let mut rd = Reader::with_sizes(addr, sizes);
     if rec.get().is_some() {
         rd.load_spans();
@@ -6596,7 +6834,19 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         res_addrs.push(src);
         // A descriptor in consecutive words: one block read.
         let n = res.dwords.len().min(8);
-        let block = plan.blocks.get(i).copied().unwrap_or(false) && src.is_some_and(|b| rd.read_into(b, &mut w[..n]));
+        let table = res.kind == ResKind::ImageTable && n == 4;
+        let block = plan.blocks.get(i).copied().unwrap_or(false)
+            && src.is_some_and(|b| {
+                if let Some((_, v)) = table_at.filter(|&(a, _)| table && a == b) {
+                    w = v;
+                    return true;
+                }
+                let ok = rd.read_into(b, &mut w[..n]);
+                if ok && table {
+                    table_at = Some((b, w));
+                }
+                ok
+            });
         // (A T# picked from an array by the draw's constants, `resource_words`.)
         let picked = res.kind == ResKind::Image && matches!(res.dwords[0], Prov::Expr(_));
         let whole = if !picked || low_bit(i) == 0 {
@@ -6825,14 +7075,38 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // A table with no more entries than are bound is listed whole: what its records
                 // name may be more than was followed (records the GPU writes, or too many).
                 let whole = res.dwords.len() == 4 && !res.written && !cut;
+                let load = res.table.unwrap_or(0);
+                if let (Some(g), Some(_), false, None) = (&group, pick, whole, &group_key) {
+                    let k = rd.group_key(g, plan_key, user).map(|k| {
+                        let mut h = super::fx::FxHasher::default();
+                        k.hash(&mut h);
+                        (k, h.finish())
+                    });
+                    group_had = k.as_ref().and_then(|(k, h)| rd.group_known(k, *h));
+                    rd.walked = (k.is_some() && group_had.is_none()).then(Default::default);
+                    group_key = Some(k);
+                }
+                let had = group_had.as_ref().and_then(|g| g.table(load));
                 // (Of more records than are looked at: those the program was seen to read.)
                 let pool = !whole
                     && super::tune::learn_tables() > 1
                     && translate::learned_table(&plan, i, translate::Learn::Pools)
-                    && pick.is_some_and(|l| rd.record_count(l, user) > RECORDS);
+                    && pick.is_some_and(|l| had.map_or_else(|| rd.record_count(l, user), |t| t.records) > RECORDS);
                 let picked = pick.filter(|_| !pool).map(|l| match whole {
                     true => (0..n).filter_map(offset).collect(),
-                    false => rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user),
+                    false => match had {
+                        Some(t) if super::tune::group_picks() < 2 => t.picks.clone(),
+                        _ => {
+                            let p = rd.record_picks((plan_key, load), l, user);
+                            if had.is_some_and(|t| t.picks != p) {
+                                GROUP_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if rd.walked.is_some() && !group_new.iter().any(|t| t.load == load) {
+                                group_new.push(TablePicks { load, records: rd.record_count(l, user), picks: p.clone() });
+                            }
+                            p
+                        }
+                    },
                 });
                 let learn = translate::learned_table(&plan, i, translate::Learn::Tables);
                 let mut number = 0;
@@ -6943,6 +7217,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             learned.push((i, (from..e.len()).map(|k| at(k) as u32).collect(), 0));
             e.drain(..from);
         }
+    }
+    if let (Some(Some((key, hash))), Some(walked), false) = (group_key, rd.walked.take(), group_new.is_empty()) {
+        group_put(key, hash, walked, group_new);
     }
     prep_lap(5);
     let res_reads = rd.reads.len();
