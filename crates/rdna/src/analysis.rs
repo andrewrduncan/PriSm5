@@ -574,6 +574,10 @@ pub struct ScalarLoad {
     pub dwords: u32,
 }
 
+/// The pseudo user SGPR index of the user-data address a merged stage starts with in s[0:1]
+/// (`Prov::User(USER_ADDR)`, `USER_ADDR + 1`): loads through it are `Plan::user_reloads`.
+pub const USER_ADDR: u16 = 0x7FF0;
+
 #[derive(Default, Clone, Debug)]
 pub struct Plan {
     pub resources: Vec<Resource>,
@@ -582,6 +586,10 @@ pub struct Plan {
     pub loads: Vec<ScalarLoad>,
     /// Instruction pc -> index into `loads` for s_load_dword* instructions.
     pub inst_load: HashMap<u32, usize>,
+    /// s_load_dword* instructions that read the stage's own user SGPRs back through the
+    /// user-data address a merged stage starts with in s[0:1] ([`USER_ADDR`]): pc -> the first
+    /// user SGPR read.
+    pub user_reloads: HashMap<u32, u32>,
     /// Problems found (unresolvable descriptors etc.).
     pub errors: Vec<String>,
     /// Fallbacks taken that leave the program translatable (reported as translation warnings).
@@ -1662,6 +1670,13 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
             *s = Prov::User(i);
         }
     }
+    // A merged stage (user SGPRs from s8) starts with SPI_SHADER_USER_DATA_ADDR in s[0:1]: where
+    // the user SGPRs are kept in memory, which a fused pair's back half reloads them from
+    // (sceAgcFuseShaderHalves; the front half reuses their registers).
+    if user_base == 8 {
+        init.s[0] = Prov::User(USER_ADDR);
+        init.s[1] = Prov::User(USER_ADDR + 1);
+    }
     let n = code.len();
     if n == 0 {
         return Plan::default();
@@ -2604,6 +2619,19 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             let off_expr = off_expr.filter(|e| name.starts_with("s_buffer") || e.record().is_none());
             if name.starts_with("s_load") {
                 match (st.ptr(ins.smem_sbase()), off) {
+                    (Some((Ptr::User(USER_ADDR), 0)), Some(o)) if o % 4 == 0 => {
+                        // The user SGPRs read back (`Plan::user_reloads`).
+                        plan.user_reloads.insert(ins.pc, o / 4);
+                        for k in 0..n {
+                            let u = o / 4 + k;
+                            st.set(d + k as u16, if u < 32 { Prov::User(u as u16) } else { Prov::Unknown });
+                        }
+                    }
+                    (Some((Ptr::User(USER_ADDR), _)), _) => {
+                        for k in 0..n {
+                            st.set(d + k as u16, Prov::Unknown);
+                        }
+                    }
                     (Some((p, bias)), Some(o)) if !force.contains(&ins.pc) => {
                         let o = o.wrapping_add(bias);
                         let idx = plan.loads.iter().position(|l| l.ptr == p && l.offset == o && l.dwords == n).unwrap_or_else(|| {
@@ -3277,6 +3305,21 @@ mod tests {
         let table = plan.resources.iter().find_map(|r| r.table).expect("a table");
         let pick = plan.table_picks.get(&table).expect("picked by the records");
         assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0x4C, step: 512, from: Prov::Const(0), first: Prov::Const(0) }));
+    }
+
+    /// A merged stage's back half reloads its user SGPRs through the user-data address in
+    /// s[0:1] after its front half reused their registers: the reload gives the user SGPRs.
+    #[test]
+    fn user_sgprs_reloaded_through_the_user_data_address() {
+        // s_mov_b32 s8, 0; s_load_dwordx4 s[8:11], s[0:1], 0x0; buffer_load_dword v1, v0, s[8:11], 0 offen; s_endpgm
+        let words = [0xbe88_0380, 0xf408_0200, 0xfa00_0000, 0xe030_1000, 0x8002_0100, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = analyze(&code, 4, 8);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.user_reloads.get(&code[1].pc), Some(&0));
+        assert!(plan.resources.iter().any(|r| r.dwords[0] == Prov::User(0) && r.dwords[3] == Prov::User(3)), "{:?}", plan.resources);
+        // Not for a stage whose user SGPRs start at s0.
+        assert!(analyze(&code, 4, 0).user_reloads.is_empty());
     }
 
     /// A V# used only behind a branch is `conditional` (the program may end without it); one
