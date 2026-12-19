@@ -3968,7 +3968,7 @@ mod tests {
         let mut cases: Vec<f32> = vec![
             65504.0, 65519.0, 65520.0, 65535.0, 70000.0, 1e6, f32::MAX, -65519.0, -65520.0, -70000.0, -1e6,
             f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -f32::NAN, 0.0, -0.0, 1.0, -1.0, 1.9999, 2.0, -1.9999,
-            0.1, -0.1, 1.0 / 3.0, 3.14159, 1000.7, 6.0e-5, 6.1e-5, 5.96e-8, 3.0e-8, 1.0e-7, -1.0e-7, 1.0e-40,
+            0.1, -0.1, 1.0 / 3.0, f32::from_bits(0x4049_0fd0), 1000.7, 6.0e-5, 6.1e-5, 5.96e-8, 3.0e-8, 1.0e-7, -1.0e-7, 1.0e-40,
             f32::from_bits(0x3880_1fff), f32::from_bits(0x3880_1000), f32::from_bits(0x3880_3000),
         ];
         // And a sweep of bit patterns across the half range and past it.

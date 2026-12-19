@@ -64,7 +64,7 @@ mod tests {
         // Bind page 1, unbind page 0, then rebind page 0: the result must end with page 0 bound.
         let v = [page(65536, 1, 65536), page(0, 0, 0), page(0, 1, 0)];
         let out = coalesce(&v);
-        let last_for_page0 = out.iter().rev().find(|b| b.resource_offset <= 0 && 0 < b.resource_offset + b.size).unwrap();
+        let last_for_page0 = out.iter().rev().find(|b| b.resource_offset == 0 && b.size > 0).unwrap();
         assert_eq!(last_for_page0.memory.as_raw(), 1);
         assert_eq!(out.iter().map(|b| b.size).sum::<u64>(), 3 * 65536);
     }

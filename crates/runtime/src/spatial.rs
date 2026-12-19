@@ -216,9 +216,9 @@ impl Renderer {
         let left: f32 = match self.layout {
             // Each ear path's gain at DC: (b0 + b1) / (1 + a1).
             Layout::Headphones => s.iter().zip(&self.ears).map(|(v, e)| v * (e[0].b0 + e[0].b1) / (1.0 + e[0].a1)).sum(),
-            _ => s.iter().zip(&self.pans).map(|(v, p)| v * p[0]).sum::<f32>() + s.iter().zip(&self.pans).map(|(v, p)| v * p.get(2).copied().unwrap_or(0.0) * 0.7071).sum::<f32>(),
+            _ => s.iter().zip(&self.pans).map(|(v, p)| v * p[0]).sum::<f32>() + s.iter().zip(&self.pans).map(|(v, p)| v * p.get(2).copied().unwrap_or(0.0) * crate::audio::HALF_POWER_GAIN).sum::<f32>(),
         };
-        if left.abs() > 1e-6 { 0.7071 / left } else { 1.0 }
+        if left.abs() > 1e-6 { crate::audio::HALF_POWER_GAIN / left } else { 1.0 }
     }
 
     /// Adds `n` frames of the field (`acn[k]`: ACN channel k's samples, None when silent) into
@@ -323,7 +323,7 @@ fn pan(layout: Layout, az: f32, el: f32) -> Vec<f32> {
             let (mut a, mut g) = (a, 1.0f32);
             if a.abs() > 90.0 {
                 a = a.signum() * (180.0 - a.abs());
-                g = 0.7071;
+                g = crate::audio::HALF_POWER_GAIN;
             }
             // Within +-30 degrees between the speakers (tangent law), beyond at the speaker; the
             // far channel at least -12 dB.

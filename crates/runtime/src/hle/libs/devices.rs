@@ -45,7 +45,7 @@ unsafe fn to_stereo(p: &Port, ptr: *const u8) -> Vec<f32> {
     };
     let vol = |c: usize| p.volume[c.min(7)] as f32 / 32768.0;
     let mut out = Vec::with_capacity(2 * frames);
-    const K: f32 = 0.7071;
+    const K: f32 = crate::audio::HALF_POWER_GAIN;
     for f in 0..frames {
         let b = f * ch;
         let (l, r) = match ch {

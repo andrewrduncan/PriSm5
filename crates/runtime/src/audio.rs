@@ -14,6 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const RATE: u32 = 48_000;
 
+/// The existing four-decimal half-power mix coefficient. Keep its exact
+/// value so downmixing and spatial normalization produce the same samples.
+#[allow(clippy::approx_constant)]
+pub(crate) const HALF_POWER_GAIN: f32 = 0.7071;
+
 /// The output's channels (2, 6 or 8; the AudioOut2 renderer sets it, the output thread opens
 /// its client with it), and the output device's own (its mix format; 0 before it opened).
 pub static OUT_CHANNELS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
@@ -360,8 +365,8 @@ fn add_frame(o: &mut [f32], och: usize, g: &[f32], gch: usize) {
         }
     } else if gch == 1 {
         if och == 2 {
-            o[0] += g[0] * 0.7071;
-            o[1] += g[0] * 0.7071;
+            o[0] += g[0] * HALF_POWER_GAIN;
+            o[1] += g[0] * HALF_POWER_GAIN;
         } else {
             o[2] += g[0];
         }

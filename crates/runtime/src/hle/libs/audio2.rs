@@ -781,8 +781,8 @@ unsafe fn mix_port_body(p: &Port, n: usize, out: &mut [f32], och: usize) {
             1 => {
                 let v = sample(base) * p.gains[0];
                 if och == 2 {
-                    o[0] += v * 0.7071;
-                    o[1] += v * 0.7071;
+                    o[0] += v * crate::audio::HALF_POWER_GAIN;
+                    o[1] += v * crate::audio::HALF_POWER_GAIN;
                 } else {
                     o[2] += v;
                 }
@@ -801,8 +801,8 @@ unsafe fn mix_port_body(p: &Port, n: usize, out: &mut [f32], och: usize) {
                     o[4] += g(6);
                     o[5] += g(7);
                 } else {
-                    o[4] += g(4) + 0.7071 * g(6);
-                    o[5] += g(5) + 0.7071 * g(7);
+                    o[4] += g(4) + crate::audio::HALF_POWER_GAIN * g(6);
+                    o[5] += g(5) + crate::audio::HALF_POWER_GAIN * g(7);
                 }
             }
             _ => {
@@ -811,11 +811,11 @@ unsafe fn mix_port_body(p: &Port, n: usize, out: &mut [f32], och: usize) {
                 let mut l = sample(base) * p.gains[0];
                 let mut r = sample(base + 1) * p.gains[1];
                 if ch >= 8 {
-                    let c = sample(base + 2) * p.gains[2] * 0.7071;
+                    let c = sample(base + 2) * p.gains[2] * crate::audio::HALF_POWER_GAIN;
                     let (sl, sr) = (sample(base + 4) * p.gains[4], sample(base + 5) * p.gains[5]);
                     let (bl, br) = (sample(base + 6) * p.gains[6], sample(base + 7) * p.gains[7]);
-                    l += c + 0.7071 * (sl + bl);
-                    r += c + 0.7071 * (sr + br);
+                    l += c + crate::audio::HALF_POWER_GAIN * (sl + bl);
+                    r += c + crate::audio::HALF_POWER_GAIN * (sr + br);
                 }
                 o[0] += l;
                 o[1] += r;

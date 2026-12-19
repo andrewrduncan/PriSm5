@@ -80,6 +80,10 @@ fn shared_parts_are_their_values() {
 }
 
 /// Source of a 64-bit pointer used by scalar loads.
+// PartialEq compares the same variant and fields as the derived Hash, but
+// checks offsets first to avoid traversing unequal chains. Shared hashes
+// the pointed-to value, so distinct allocations compare and hash alike.
+#[allow(clippy::derived_hash_with_manual_eq)]
 #[derive(Clone, Debug, Eq, Hash)]
 pub enum Ptr {
     /// User-data SGPR pair (lo index).
@@ -114,6 +118,39 @@ impl PartialEq for Ptr {
             _ => false,
         }
     }
+}
+
+#[test]
+fn ptr_structural_equality_matches_hash() {
+    use std::hash::{Hash, Hasher};
+    let make = || {
+        let root = Ptr::Pair(1, 2, 3);
+        let mem = Ptr::Mem(Shared::new(root.clone()), 16);
+        vec![Ptr::User(1), root, mem.clone(), Ptr::Base(Shared::new(mem), 32), Ptr::Pc(64)]
+    };
+    let (a, b) = (make(), make());
+    let hash = |p: &Ptr| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        p.hash(&mut h);
+        h.finish()
+    };
+    for (i, p) in a.iter().enumerate() {
+        assert_eq!(p, &b[i]);
+        assert_eq!(hash(p), hash(&b[i]));
+        assert_eq!(hash(p), hash(&p.clone()));
+        for (j, q) in b.iter().enumerate() {
+            assert_eq!(p == q, i == j);
+        }
+    }
+    assert_ne!(Ptr::User(1), Ptr::User(2));
+    for different in [Ptr::Pair(2, 2, 3), Ptr::Pair(1, 3, 3), Ptr::Pair(1, 2, 4)] {
+        assert_ne!(a[1], different);
+    }
+    assert_ne!(a[2], Ptr::Mem(Shared::new(a[1].clone()), 20));
+    assert_ne!(a[2], Ptr::Mem(Shared::new(Ptr::User(1)), 16));
+    assert_ne!(a[3], Ptr::Base(Shared::new(a[2].clone()), 36));
+    assert_ne!(a[3], Ptr::Base(Shared::new(Ptr::User(1)), 32));
+    assert_ne!(a[4], Ptr::Pc(65));
 }
 
 /// Provenance of one SGPR dword.
