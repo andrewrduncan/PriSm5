@@ -46,6 +46,11 @@ impl Mem {
         self.slab == SYS
     }
 
+    /// The slab it is a range of, if any.
+    pub fn slab(&self) -> Option<u32> {
+        (self.slab != OWN && self.slab != SYS).then_some(self.slab)
+    }
+
     /// Its size, bytes.
     pub fn bytes(&self) -> u64 {
         self.size
@@ -383,6 +388,11 @@ fn system(req: vk::MemoryRequirements) -> Option<Mem> {
     super::vk::SYSTEM_PEAK.fetch_max(now, Relaxed);
     super::vk::SYSTEM_COUNT.fetch_add(1, Relaxed);
     Some(Mem { memory, offset: 0, size: req.size, slab: SYS, ty: NO_TYPE })
+}
+
+/// The largest image a slab takes, bytes (None: no slabs).
+pub fn largest() -> Option<u64> {
+    on().then(|| slab_size() / 8)
 }
 
 /// Memory for an image with requirements `req` (bound at `offset` of `memory`); with
