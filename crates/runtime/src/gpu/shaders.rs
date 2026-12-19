@@ -2691,7 +2691,7 @@ fn lean_now() -> bool {
 /// translations by address).
 fn tmpl_key(spec: &Spec) -> u64 {
     static BY_ADDRESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *BY_ADDRESS.get_or_init(|| std::env::var_os("DS_WAVEMASK").is_some() || std::env::var_os("DS_LOCKSTEP_OFF").is_some()) {
+    if *BY_ADDRESS.get_or_init(|| std::env::var_os("DS_WAVEMASK").is_some() || std::env::var_os("DS_LOCKSTEP_OFF").is_some() || std::env::var_os("DS_TR_PICK").is_some()) {
         return 0;
     }
     let mut s = spec.clone();
@@ -3530,7 +3530,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
-        tr_set: super::tune::tr_set(),
+        tr_set: tr_set_in_force(),
         sg_waves: false,
         sg_appends: false,
         known_active: true,
@@ -4001,6 +4001,30 @@ fn marks_held_wanted() -> bool {
     marks_wanted() && super::fe2::c5_wanted()
 }
 
+/// The translation switches specs are made with (`tune tr_set`, `Spec::tr_set`): what was asked
+/// for less what the session cannot give. Without fixed addresses (no `DS_FIXED_ADDRS=1` at the
+/// start, or the device offers none) their bit goes and with it scalar reads', which without them
+/// spill registers by the thousand. Each new pair is logged once, so a comparison's log says what
+/// its two sides were.
+fn tr_set_in_force() -> u32 {
+    use rdna::translate::tr_set as bit;
+    let asked = super::tune::tr_set();
+    let mut set = asked;
+    if set & bit::GIVEN == 0 {
+        return 0;
+    }
+    if !rdna::translate::has_fixed_addresses() {
+        set &= !(bit::FIXED_ADDRS | bit::SCALAR_READS);
+    }
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let pair = (asked as u64) << 32 | set as u64;
+    if SAID.swap(pair, std::sync::atomic::Ordering::Relaxed) != pair {
+        let floats = if set & bit::NATIVE_FLOAT != 0 { "all native float parts" } else { "the default native float parts" };
+        crate::info!("translation set: tr_set {asked} asked for, {set} in force ({floats}{})", if set != asked { "; no fixed addresses in this session: their bit and scalar reads' are off" } else { "" });
+    }
+    set
+}
+
 /// Each lane marks for itself (`Spec::marks_lean`, `tune marks_lean`).
 fn marks_lean_wanted() -> bool {
     marks_wanted() && super::tune::marks_lean()
@@ -4328,7 +4352,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
-        tr_set: super::tune::tr_set(),
+        tr_set: tr_set_in_force(),
         sg_waves: false,
         sg_appends: false,
         known_active: true,
@@ -4771,7 +4795,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
-        tr_set: super::tune::tr_set(),
+        tr_set: tr_set_in_force(),
         sg_waves: false,
         sg_appends: false,
         known_active: true,
@@ -6779,7 +6803,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
-        tr_set: super::tune::tr_set(),
+        tr_set: tr_set_in_force(),
         sg_waves: false,
         sg_appends: false,
         known_active: true,
@@ -6851,7 +6875,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
-        tr_set: super::tune::tr_set(),
+        tr_set: tr_set_in_force(),
         sg_waves: false,
         sg_appends: false,
         known_active: true,
@@ -6942,7 +6966,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
-        tr_set: super::tune::tr_set(),
+        tr_set: tr_set_in_force(),
         sg_waves: false,
         sg_appends: false,
         known_active: true,
@@ -7718,7 +7742,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     // translate::code_base_offset): copies of a program share one, and its
     // pipeline (the Vulkan pipeline cache finds it again in the next run).
     static BY_ADDRESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let by_address = *BY_ADDRESS.get_or_init(|| std::env::var_os("DS_WAVEMASK").is_some() || std::env::var_os("DS_LOCKSTEP_OFF").is_some());
+    let by_address = *BY_ADDRESS.get_or_init(|| std::env::var_os("DS_WAVEMASK").is_some() || std::env::var_os("DS_LOCKSTEP_OFF").is_some() || std::env::var_os("DS_TR_PICK").is_some());
     let base = spec.code_base;
     if !by_address {
         spec.code_base = 0;
