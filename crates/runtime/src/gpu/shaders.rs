@@ -96,6 +96,8 @@ thread_local! {
     /// Vertex stages prepared inside `without_mesh`: never a mesh stage (`Spec::ngg_mesh` is
     /// for point-list draws).
     static NO_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Stages prepared for a pass of a tessellated draw (`with_tess_pass`): `Spec::tess`.
+    static TESS_PASS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Draw stages prepared while a `BatchedDraw` guard is held: translated
     /// batched (`Spec::batched`, buffers by device address).
     static BATCHED_DRAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3561,7 +3563,7 @@ pub fn prep_parts_line() -> String {
 }
 
 pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepared, String> {
-    if super::tune::r2() && matches!(super::tune::gpu_chains(), 0 | 3) && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && FORCE_BATCHED.with(|f| f.get()) == 0 {
+    if super::tune::r2() && matches!(super::tune::gpu_chains(), 0 | 3) && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && FORCE_BATCHED.with(|f| f.get()) == 0 && tess_pass() == 0 {
         return prepare_compute_r2(cp, wave64);
     }
     prep_warm(|| prepare_compute(cp, wave64));
@@ -3575,6 +3577,7 @@ pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prep
     let (insts, code_hash) = program_local(addr)?;
     prep_lap(1);
     let mut spec = cs_spec(addr, rsrc2, local, wave64, code_hash);
+    tess_spec(&mut spec);
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
@@ -3897,6 +3900,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         pos_xform: 0,
         ngg_mesh: false,
         fused_back: 0,
+        tess: 0,
     };
     spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);
@@ -4753,6 +4757,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         pos_xform: 0,
         ngg_mesh: false,
         fused_back: 0,
+        tess: 0,
     };
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(1) {
@@ -4929,10 +4934,38 @@ const GS_RSRC2: u32 = 0x8B;
 const GS_USER_DATA: u32 = 0x8C;
 const VGT_SHADER_STAGES_EN: u32 = 0x28B54;
 
+/// The pass of a tessellated draw being prepared (`Spec::tess`, 0: none).
+pub fn tess_pass() -> u64 {
+    TESS_PASS.with(|c| c.get())
+}
+
+/// Runs `f` with the stages it prepares made for pass `tess` of a tessellated draw
+/// (`rdna::translate::tess`).
+pub fn with_tess_pass<T>(tess: u64, f: impl FnOnce() -> T) -> T {
+    let old = TESS_PASS.with(|c| c.replace(tess));
+    let r = f();
+    TESS_PASS.with(|c| c.set(old));
+    r
+}
+
+/// A spec made for the pass of a tessellated draw being prepared (`with_tess_pass`): its
+/// parameter SGPRs follow the program's user SGPRs, at s8 on (the merged stages' user data);
+/// never batched, never a mesh stage.
+fn tess_spec(spec: &mut Spec) {
+    let v = tess_pass();
+    let Some(t) = rdna::translate::tess::Tess::unpack(v) else { return };
+    let params = if t.mode == rdna::translate::tess::MODE_HS { rdna::translate::tess::HS_PARAMS } else { rdna::translate::tess::DS_PARAMS };
+    spec.tess = v;
+    spec.user_base = 8;
+    spec.user_sgprs = (t.param_sgpr - 8 + params) as u16;
+    spec.batched = false;
+    spec.ngg_mesh = false;
+}
+
 /// Resolves and translates the NGG (vertex) shader bound on `cp`.
 pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     // (A fused pair takes the full path: its program is two halves.)
-    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() && fused_back_addr(cp).is_none() {
+    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() && fused_back_addr(cp).is_none() && tess_pass() == 0 {
         let addr = ngg_addr_of(cp);
         if super::capture::vs_dump_for(addr).is_none() {
             return prepare_ngg_r2(cp);
@@ -4955,6 +4988,7 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     if back != 0 && spec.ngg_mesh {
         spec.pos_xform |= translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL));
     }
+    tess_spec(&mut spec);
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
@@ -5313,6 +5347,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         pos_xform,
         ngg_mesh: false,
         fused_back: 0,
+        tess: 0,
     };
     // A primitive shader making its own primitives (Nanite's raster): a mesh stage where the
     // device has them, a workgroup of the console's subgroup with its LDS (`Spec::ngg_mesh`).
@@ -7519,6 +7554,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         pos_xform,
         ngg_mesh: false,
         fused_back: 0,
+        tess: 0,
     })
 }
 
@@ -7593,6 +7629,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         pos_xform: 0,
         ngg_mesh: false,
         fused_back: 0,
+        tess: 0,
     }
 }
 
@@ -7686,6 +7723,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         pos_xform: 0,
         ngg_mesh: false,
         fused_back: 0,
+        tess: 0,
     };
     spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);

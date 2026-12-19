@@ -6943,6 +6943,121 @@ impl Cp {
             if let Some(address) = args.gpu { digest.u64(address); }
             self.guest_work_record("draw", state, digest);
         }
+        // A patch list with the hull stage on: a tessellated draw (`draw_tess`).
+        if self.reg(Space::Uc, 0x242) & 0x3F == 9 && self.reg(Space::Ctx, 0x2D5) & 4 != 0 && tess_on() {
+            return self.draw_tess(args);
+        }
+        self.draw_plain(args)
+    }
+
+    /// A tessellated draw (`rdna::translate::tess`), in passes of up to `tess_tgs()`
+    /// threadgroups: the merged LS-HS program as a dispatch (one workgroup per threadgroup of
+    /// VGT_LS_HS_CONFIG.NUM_PATCHES patches), then the domain program over the pass's patches
+    /// as a triangle list at tessellation factor 1. The registers both read are set for the
+    /// pass and put back after it.
+    fn draw_tess(&mut self, args: super::exec::DrawArgs) {
+        use rdna::translate::tess::{self, Tess};
+        let ls_hs = self.reg(Space::Ctx, 0x2D6);
+        let tf = self.reg(Space::Ctx, 0x2DB);
+        let stages = self.reg(Space::Ctx, 0x2D5);
+        let (ppt, in_cp, out_cp) = (ls_hs & 0xFF, (ls_hs >> 8) & 0x3F, (ls_hs >> 14) & 0x3F);
+        let domain = tf & 3;
+        let topology = (tf >> 5) & 7;
+        let user_n = |rsrc2: u32| ((rsrc2 >> 1) & 0x1F) | ((rsrc2 >> 27) & 1) << 5;
+        let hs_rsrc2 = self.reg(Space::Sh, 0x10B);
+        let hs_user = user_n(hs_rsrc2);
+        let ds_user = user_n(self.reg(Space::Sh, 0x8B));
+        let why = if ppt == 0 || in_cp == 0 || out_cp == 0 {
+            Some(format!("VGT_LS_HS_CONFIG {ls_hs:#x}"))
+        } else if args.gpu.is_some() {
+            Some("indirect arguments".into())
+        } else if domain == tess::DOMAIN_ISOLINE {
+            Some("isoline domain".into())
+        } else if hs_user + tess::HS_PARAMS > 16 || ds_user + tess::DS_PARAMS > 32 {
+            Some(format!("user SGPRs: HS {hs_user}, DS {ds_user}"))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            TESS_REFUSED.fetch_add(1, Ordering::Relaxed);
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::warn!("gpu[{}]: tessellated draw skipped ({why}; LS_HS_CONFIG {ls_hs:#x}, TF_PARAM {tf:#x})", self.name);
+            }
+            return;
+        }
+        let patches = args.count / in_cp;
+        if patches == 0 {
+            return;
+        }
+        if args.instances > 1 {
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::warn!("gpu[{}]: tessellated draw of {} instances: the first drawn", self.name, args.instances);
+            }
+        }
+        let tf_bytes = if domain == tess::DOMAIN_TRI { 16 } else { 24 };
+        let slot_log2 = tess_slot_log2();
+        let base = Tess { mode: 0, ppt, in_cp, out_cp, domain, index_size: args.index.map_or(0, |(_, s)| s), param_sgpr: 0, slot_log2, tf_bytes, ccw: topology == 3 };
+        let hs = Tess { mode: tess::MODE_HS, param_sgpr: 8 + hs_user, ..base };
+        let ds = Tess { mode: tess::MODE_DS, param_sgpr: 8 + ds_user, ..base };
+        {
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::info!("gpu[{}]: tessellated draw: {patches} patches of {in_cp} control points (out {out_cp}), {ppt} a threadgroup, domain {domain}, topology {topology}, TF_PARAM {tf:#x}, HS user SGPRs {hs_user}, DS {ds_user}, off-chip slots of {} bytes", self.name, 1u32 << slot_log2);
+            }
+        }
+        TESS_DRAWS.fetch_add(1, Ordering::Relaxed);
+        // The HS as a compute stage: its program (the merged one starts at the LS front half),
+        // resources, user data and parameters in the compute registers.
+        let wave = if (stages >> 21) & 1 != 0 { 32 } else { 64 };
+        let threads = hs.threads(wave);
+        let cs_regs: Vec<u32> = (0x204..0x250).collect();
+        let saved_cs: Vec<u32> = cs_regs.iter().map(|&r| self.reg(Space::Sh, r)).collect();
+        let ds_param_reg = 0x8C + ds_user;
+        let saved_ds = self.reg(Space::Sh, ds_param_reg);
+        let saved_prim = self.reg(Space::Uc, 0x242);
+        let (index_lo, index_hi) = args.index.map_or((0, 0), |(a, _)| (a as u32, (a >> 32) as u32));
+        let base_vertex = args.base_vertex.unwrap_or_else(|| (self.reg(Space::Uc, 0x24A).wrapping_add(self.reg(Space::Ctx, 0x102))) as i32);
+        let tgs_all = patches.div_ceil(ppt);
+        let per_pass = tess_tgs();
+        let mut tg = 0;
+        while tg < tgs_all {
+            let tgs = per_pass.min(tgs_all - tg);
+            let first = tg * ppt;
+            let n = (tgs * ppt).min(patches - first);
+            self.set_reg(Space::Sh, 0x20C, self.reg(Space::Sh, 0x148));
+            self.set_reg(Space::Sh, 0x20D, self.reg(Space::Sh, 0x149));
+            self.set_reg(Space::Sh, 0x212, self.reg(Space::Sh, 0x10A));
+            // RSRC2: scratch as the HS's, no user SGPRs or workgroup ids of the compute layout
+            // (the spec places them), LDS of 48 KiB (the translator's most).
+            self.set_reg(Space::Sh, 0x213, (hs_rsrc2 & 1) | 96 << 15);
+            self.set_reg(Space::Sh, 0x207, threads);
+            self.set_reg(Space::Sh, 0x208, 1);
+            self.set_reg(Space::Sh, 0x209, 1);
+            for i in 0..hs_user {
+                self.set_reg(Space::Sh, 0x240 + i, self.reg(Space::Sh, 0x10C + i));
+            }
+            for (k, v) in [first, n, index_lo, index_hi, base_vertex as u32].into_iter().enumerate() {
+                self.set_reg(Space::Sh, 0x240 + hs_user + k as u32, v);
+            }
+            let initiator = 1 | if wave == 32 { 1 << 15 } else { 0 };
+            super::shaders::with_tess_pass(hs.pack(), || self.dispatch([tgs, 1, 1], initiator));
+            for (r, v) in cs_regs.iter().zip(&saved_cs) {
+                self.set_reg(Space::Sh, *r, *v);
+            }
+            // The DS over the pass's patches.
+            self.set_reg(Space::Sh, ds_param_reg, first);
+            self.set_reg(Space::Uc, 0x242, (saved_prim & !0x3F) | 4);
+            let dargs = super::exec::DrawArgs { count: n * ds.verts_per_patch(), instances: 1, index: None, base_vertex: Some(0), first_instance: 0, base_inst: None, gpu: None };
+            super::shaders::with_tess_pass(ds.pack(), || self.draw_plain(dargs));
+            self.set_reg(Space::Sh, ds_param_reg, saved_ds);
+            self.set_reg(Space::Uc, 0x242, saved_prim);
+            tg += tgs;
+        }
+    }
+
+    fn draw_plain(&mut self, args: super::exec::DrawArgs) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Draw);
         let _detail = super::timeline::detail("record: draw wrapper");
         if super::frameprobe::on() && self.name == "gpu-gfx" {
@@ -10824,4 +10939,27 @@ mod ir_check_tests {
         cp.ir_check.as_mut().unwrap().begin(ir::decode(0x1000, 3 << 30 | 4 << 16 | op::DRAW_INDEX_2 << 8, 5, &read), &read);
         cp.draw(crate::gpu::exec::DrawArgs { count: 5, instances: 1, index: Some((0x1_0000_5000, 4)), base_vertex: None, first_instance: 0, base_inst: None, gpu: None });
     }
+}
+/// Tessellated draws drawn (`Cp::draw_tess`) and refused.
+pub static TESS_DRAWS: AtomicU64 = AtomicU64::new(0);
+pub static TESS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Tessellated draws are drawn (`DS_TESS=0`: skipped, as before).
+fn tess_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TESS").ok().as_deref() != Some("0"))
+}
+
+/// log2 of the hull stage's off-chip slot (`DS_TESS_SLOT_LOG2`, default 15: 32 KiB, where
+/// GT7's hull program writes its patch constants from the slot's end).
+fn tess_slot_log2() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_TESS_SLOT_LOG2").ok().and_then(|v| v.parse().ok()).filter(|v| (8..=20).contains(v)).unwrap_or(15))
+}
+
+/// Threadgroups per pass of a tessellated draw (`DS_TESS_TGS`, default 128: 4 MiB of off-chip
+/// slots at 32 KiB, within the rings titles allocate).
+fn tess_tgs() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_TESS_TGS").ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0).unwrap_or(128))
 }
