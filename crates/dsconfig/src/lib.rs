@@ -1,7 +1,10 @@
 //! What the port's runtime (`prism5`) and its launcher share: where the port keeps its files
 //! (`paths`), the game folder's checks (`game`), what the player
-//! owns (`owned`), the import of saves made elsewhere (`saves`).
+//! owns (`owned`), the import of saves made elsewhere (`saves`), the game read in place from a
+//! `.zar` archive or `.pkg` package (`zar`) and the conversion of a folder or package into a
+//! `.zar` (`convert`).
 
+pub mod convert;
 pub mod display;
 pub mod game;
 pub mod owned;

@@ -13,7 +13,7 @@ The port **does not add content to the game**:
 
 Where players set translation variables:
 
-- **The setup app** picks the defaults for a game build.
+- **The PriSm5 app** picks the defaults for a game build (Settings > Display settings).
 - **Advanced Settings**, in the game's window (the app menu's Settings…, ⌘, on macOS, F2, the controller's PS / Guide button, or View and Menu held together), changes them while the game runs. It is drawn by the port as a window panel, never into the game's own UI.
 - **Fullscreen**: F11, Alt+Enter, ⌘F on macOS or Ctrl+F on Linux and Windows.
 

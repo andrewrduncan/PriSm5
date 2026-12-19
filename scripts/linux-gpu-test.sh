@@ -26,7 +26,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 if [[ -z "$game_dir" ]]; then
-    printf 'Set DS_GAME_DIR to your game folder or .zar archive, or pass --app /path/to/PPSA01341-app0.\n' >&2
+    printf 'Set DS_GAME_DIR to your game folder, .zar archive or .pkg package, or pass --app /path/to/PPSA01341-app0.\n' >&2
     exit 2
 fi
 # Extra read-only trees are supplied by the caller; the game source is always protected.

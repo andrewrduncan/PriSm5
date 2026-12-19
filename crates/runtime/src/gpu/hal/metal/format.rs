@@ -167,7 +167,8 @@ mod tests {
         let mut made = 0;
         for f in Format::ALL {
             let Some((p, _)) = pixel_format(*f) else {
-                assert_eq!(*f, Format::UNDEFINED);
+                // (No 64-bit one-channel pixel format on Metal.)
+                assert!(matches!(*f, Format::UNDEFINED | Format::R64_UINT | Format::R64_SINT), "{f:?}");
                 continue;
             };
             let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(p, 8, 8, false) };
@@ -183,6 +184,6 @@ mod tests {
             assert!(dev.newTextureWithDescriptor(&d).is_some(), "{f:?} as {p:?}");
             made += 1;
         }
-        assert_eq!(made, Format::ALL.len() - 1);
+        assert_eq!(made, Format::ALL.len() - 3);
     }
 }

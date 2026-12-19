@@ -41,13 +41,15 @@ impl FileExt for std::fs::File {
     }
 }
 
-/// Linux archive creation follows the runtime's read-only game-source rule.
+/// Linux archive creation follows the runtime's read-only game-source rule. `src` is the game's
+/// folder, or its archive file (a `.pkg` converted: nothing goes inside a file, and the
+/// protected trees still apply).
 #[cfg(unix)]
 pub fn archive_output(src: &Path, out: &Path) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     let root = src.canonicalize()?;
     let mut forbidden = vec![root.clone()];
-    let mut dirs = vec![root];
+    let mut dirs = if root.is_dir() { vec![root] } else { Vec::new() };
     while let Some(dir) = dirs.pop() {
         for e in std::fs::read_dir(dir)? {
             let e = e?;
@@ -79,7 +81,7 @@ pub fn archive_output(src: &Path, out: &Path) -> std::io::Result<()> {
         for name in tail.into_iter().rev() { resolved.push(name); }
         Ok(resolved)
     };
-    for p in [out.to_path_buf(), out.with_extension("zar.partial")] {
+    for p in [out.to_path_buf(), crate::zar::partial_path(out)] {
         let real = resolve(&p)?;
         if forbidden.iter().any(|f| real.starts_with(f)) {
             return Err(Error::new(ErrorKind::PermissionDenied, "archive output is in a read-only tree"));

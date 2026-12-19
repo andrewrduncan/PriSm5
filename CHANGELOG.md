@@ -1,5 +1,116 @@
 # Changelog
 
+## Unreleased
+
+### Ray tracing
+
+- On AMD cards under RADV with the patch in `drivers/radv-bvh`, PS5 ray tests run as the card's
+  own instruction (`VK_MESAX_shader_bvh_intersect_ray`) instead of arithmetic: Galactic Racer
+  +2.5 to +3.9 % on a Radeon 8060S, GTA 6's ray-traced scenes +14 % on an RX 9070 XT (RDNA 4).
+  Without the patched driver nothing changes. `DS_RT_HW=0` or `tune rt_hw 0` turns it off;
+  `prism5 --bvh-check N` compares both ways on random rays. See docs/ray-tracing.md.
+
+### Games and the shared layer
+
+- Queues start in the clear-state context; null texture records read zero on every path.
+- The PS5's `_a` image samples and gathers, and the VOP3 16-bit interpolations, are translated.
+- Draws take the vertex index offset from GE_INDX_OFFSET too.
+- MP3 sound decodes without an initialize job; the command processor submits before a REWIND
+  stall; programs with more than 64 resources and pixel stages by target format share fewer
+  translations wrongly; precompiled translations take less memory.
+- A draw whose pixel stage does nothing runs without one, whatever pixel program the registers
+  still hold (`tune noop_ps 0`: as before).
+- A buffer a program writes through two views at once is written in place, so one view's copy no
+  longer undoes the other's stores. Words a program reads beside the ones it writes count for the
+  barriers.
+- Image tables picked by records and pools, written image tables, 64-bit image atomics on float
+  images, clip and cull distances, gathers on 3D images and stores to cube images are translated.
+- Opus sound decodes (libopus); the audio convolution (ACM) runs FFT and reverb jobs.
+- Faster recording: textures of a stage looked up together, per-draw questions answered from each
+  thread's own memo, program analysis that shares its parts and is made once per program.
+- Video memory: batch-start copies go back while it is short. Buffers whose length only the GPU
+  knows are bound up to that length.
+- Grand Theft Auto VI's support is in: the shared layer's part is always on, its own workarounds only
+  when asked for (`DS_GTA_SLOT_FIX=1` avoids a crash at its title screen). See docs/compatibility.md.
+
+### The app and packages
+
+- The app is called PriSm5 now (it was PriSm5 OS), with a new icon. On a Mac it is PriSm5.app:
+  delete the old PriSm5 OS.app, and add games again that you had added to Steam without
+  installing them, as those entries start the old app. Program names, settings, saves and
+  prepared shaders stay where they are.
+- The controller acts only while PriSm5 has the focus; `--games` no longer replaces the saved
+  games folder; a saves folder inside the games folder is refused (games could not start).
+- Moving the shader cache folder and Uninstall PriSm5 wait for every running game, also one
+  started from Steam or the Start menu, and never touch the games folder or installed games.
+  Uninstall asks again before it deletes saves, and takes PriSm5's own Steam entries out.
+- Saves in a folder you chose yourself are never removed: Uninstall PriSm5 keeps them and says where
+  they are, and an installed game is not uninstalled while saves are kept in its folder.
+- "Stop using per-game folders" asks first, and Settings can turn them on again.
+- `--play` (what Steam entries run) says why a game did not start, and a crash is no longer
+  reported as success. Windows: PriSm5 has its icon, a Monitor choice, and prints in a terminal.
+- Packages read in order are read ahead fully, for several files at once; a damaged package with
+  a huge block count is refused instead of stopping a debug build.
+
+## 0.3.0
+
+### PriSm5 OS is PriSm5's one app
+
+- PriSm5 OS takes in the setup app and, on Windows, the launcher: every package now holds
+  PriSm5 OS and the game (`prism5-os.exe` and `prism5.exe` on Windows, PriSm5 OS.app on macOS,
+  `prism5-os` and `prism5` on Linux). `prism5-setup` and `prism5-launcher.exe` are gone.
+- A game's options: **Install as an app** (a Mac app, a Linux app-menu entry or a Windows
+  Start menu entry, with its own copy of the game, Compact or Folder copy), **Add to Steam**
+  (a non-Steam game with the game's icon and background; it starts the installed app, or plays
+  the copy in place with `prism5-os --play`; Steam is closed and reopened for it after asking),
+  **Prepare shaders** (progress, stop and resume, threads, level tour, prepare after an update),
+  **Saves** (restore backups, import, open the folders) and ownership of add-on content.
+- Settings: the saves folder shared by every way of playing, **Display settings** (window mode,
+  resolution and refresh rate, upscaler, render resolution, frame rate cap, settings suggested
+  for this computer, reset), **This computer**, Open logs. On Windows also the NVIDIA DLSS
+  download, moving the shader cache folder, and Uninstall PriSm5.
+- Lists move with the controller and keyboard: choices change with left and right.
+- Windows: PriSm5 OS starts games (with `--app`), reads controllers through SDL3 and comes back
+  to the front when a game ends.
+- Command line: `--play`, `--check`, `--prepare`, `--convert`.
+
+## 0.2.0
+
+### PriSm5 OS
+
+- In the release packages: PriSm5 OS.app beside PriSm5.app on macOS, `prism5-os` beside the game
+  on Linux (not yet on Windows, where the game does not take `--app`). CI builds and tests it on
+  all three.
+- One copy at a time: starting it again brings the open one to the front.
+- The game row fills the screen before it scrolls, with arrows and a count when there are more
+  games than fit.
+- `.pkg` games (debug, "fake" packages of a full game) are listed with their art and play in
+  place, and a folder or `.pkg` game can be converted to a `.zar` (Triangle, then Convert to
+  .zar), checked byte for byte, with the choice to keep or delete the original.
+- When a game started from PriSm5 OS ends, PriSm5 OS comes back to the front (macOS too).
+- Start games fullscreen only chooses how a game opens: its Window Mode setting still changes it.
+
+### In the game
+
+- The in-game menu opens on a Quit tab (Quit Game, or Quit to PriSm5 OS, and Return to Game,
+  with a confirmation); L1 and R1 switch to Settings.
+- macOS: Window Mode offers Fullscreen (the display taken directly, no Space) beside Borderless
+  Fullscreen and Windowed.
+- `.pkg` packages are read in place everywhere a `.zar` is: the setup app, its check, and the
+  game (`prism5-setup --convert` makes a `.zar` from a folder or package). The package reader is
+  PriSm5's own, in Rust (crates/ps5pkg); its sources are credited in THIRD_PARTY.md.
+
+### Games and the shared layer
+
+- Movies: H.264 with B-frames, levels above 5.2, and movies named relative to the engine's
+  folder.
+- Functions and imports newer games need (GTA 6, SAROS), sound queue and AJM fixes, and PlayGo
+  chunks read from the package.
+- GPU: many command processor, memory and texture fixes and speedups; Metal draws NGG primitive
+  shaders as mesh pipelines. Linux builds can use profile-guided optimization.
+- Progress in SAROS, Ghost of Yotei, Marvel's Wolverine and STAR WARS Galactic Racer: see the
+  compatibility list.
+
 ## 0.1.0
 
 The first release of PriSm5. It runs PS5 games natively: on Linux and Windows through Vulkan,
@@ -22,6 +133,13 @@ tested on Windows hardware.
 - Saves page: saves by game, backups, restore, import, and where the saves are kept.
 - Prepare shaders: compiles a game's shaders in the background, with progress, time left, Stop
   and resume, so play starts without compile stutter.
+
+### PriSm5 OS
+
+- A console-style home screen for all your games (`prism5-os`, Linux first): a row of tiles with
+  each game's own icon and background from your copy, recently played first, Play and the game's
+  options with a controller, Settings for the games folder, a saves folder of each game's own,
+  and the PriSm5 program. The other way to play stays the setup app's one app per game.
 
 ### In the game
 

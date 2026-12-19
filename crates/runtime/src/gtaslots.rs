@@ -1,4 +1,4 @@
-//! GTA 6 trick (on for its executable, `DS_GTA_SLOT_FIX=0`: off): a lookup of a streamed item that
+//! GTA 6 trick (`DS_GTA_SLOT_FIX=1`; off without it, as it edits the title's code): a lookup of a streamed item that
 //! is not there returns.
 //!
 //! eboot+0x25c5770 (PPSA38500 v01.002.001) finds entry (edi >> 16) of slot (edi & 0xffff) in a
@@ -32,11 +32,11 @@ fn edit(image: &mut [u8]) -> bool {
 }
 
 pub fn apply(image: &mut [u8]) {
-    if std::env::var("DS_GTA_SLOT_FIX").is_ok_and(|v| v == "0") {
+    if !std::env::var("DS_GTA_SLOT_FIX").is_ok_and(|v| v == "1") {
         return;
     }
     if edit(image) {
-        crate::info!("GTA slot lookup (eboot+0x25c5770): a missing streamed item returns instead of crashing (DS_GTA_SLOT_FIX=0: as it was)");
+        crate::info!("GTA slot lookup (eboot+0x25c5770): a missing streamed item returns instead of crashing (DS_GTA_SLOT_FIX)");
     }
 }
 

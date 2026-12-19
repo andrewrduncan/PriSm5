@@ -15,6 +15,9 @@
 //!   stage must have been translated with `rdna::translate::BARY_MESH` (per-primitive inputs).
 //!   A draw becomes a mesh dispatch of 32 triangles per threadgroup, with the draw's description
 //!   and index buffer in the mesh stage's argument buffer (`vertex_to_mesh` documents both).
+//! - An NGG primitive shader that makes its own primitives (`rdna::translate::mesh::ngg_to_mesh`,
+//!   a mesh stage the core sends alone with its pixel stage): a mesh pipeline of the stage's own
+//!   workgroup size, drawn by `draw_mesh_tasks` (`draw_mesh`), as Vulkan's VK_EXT_mesh_shader.
 //! Tessellation stages are refused.
 //!
 //! **Render passes.** `begin_rendering` opens a render encoder (load actions clear, load or
@@ -61,6 +64,8 @@ pub(super) enum Route {
     /// A mesh stage made from the vertex stage; its draw description and index words at these
     /// bindings of its argument buffer.
     Mesh { draw_binding: u32 },
+    /// An NGG primitive shader's mesh stage, `threads` a threadgroup (`draw_mesh`).
+    Ngg { threads: u32 },
 }
 
 /// A graphics pipeline.
@@ -322,14 +327,21 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
     if b.patches || find(StageKind::TessControl).is_some() || find(StageKind::TessEval).is_some() {
         return Err("tessellation stages are not supported on Metal (the per-vertex route uses a mesh stage)".into());
     }
-    if let Some(m) = find(StageKind::Mesh) {
-        return Err(format!("mesh stage {}: send the vertex stage and the generated per-vertex geometry stage; the Metal backend makes the mesh stage", m.name));
+    // (A mesh stage comes alone with its pixel stage: an NGG primitive shader. For per-vertex
+    // values the core sends the vertex stage and the generated geometry stage; this backend makes
+    // that mesh stage itself.)
+    let ngg = find(StageKind::Mesh);
+    if let Some(m) = ngg {
+        if find(StageKind::Vertex).is_some() || find(StageKind::Geometry).is_some() {
+            return Err(format!("mesh stage {}: with a vertex or geometry stage (send the vertex stage and the generated per-vertex geometry stage; the Metal backend makes that mesh stage)", m.name));
+        }
     }
-    let vs = find(StageKind::Vertex).ok_or("graphics pipeline without a vertex stage")?;
+    let vs = ngg.or_else(|| find(StageKind::Vertex)).ok_or("graphics pipeline without a vertex stage")?;
     let fs = find(StageKind::Fragment);
     let route_gs = find(StageKind::Geometry);
     // The vertex (or mesh) function.
     let (route, vmsl) = match route_gs {
+        _ if ngg.is_some() => (Route::Ngg { threads: mesh_threads(vs.spirv)? }, msl(vs.spirv)?),
         None => (Route::Vertex, msl(vs.spirv)?),
         Some(gs) if is_rect_list(gs.spirv)? => {
             let mut m = msl(vs.spirv)?;
@@ -391,14 +403,17 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
     let state_desc = format!("{:?}", (b.colors, b.blend, b.depth, b.topology_class, route, MESH_THREADS));
     let pkey = super::super::super::store::hash_bytes(&[vmsl.source.as_bytes(), vmsl.entry.as_bytes(), fsrc.as_bytes(), fentry.as_bytes(), state_desc.as_bytes()]);
     let state = match route {
-        Route::Mesh { .. } => {
+        Route::Mesh { .. } | Route::Ngg { .. } => {
             let d = MTLMeshRenderPipelineDescriptor::new();
             unsafe { d.setMeshFunction(Some(&vf)) };
             unsafe { d.setFragmentFunction(ff.as_deref()) };
             colors(&|i| unsafe { d.colorAttachments().objectAtIndexedSubscript(i) });
             d.setDepthAttachmentPixelFormat(dpf);
             d.setStencilAttachmentPixelFormat(spf);
-            d.setMaxTotalThreadsPerMeshThreadgroup(MESH_THREADS);
+            d.setMaxTotalThreadsPerMeshThreadgroup(match route {
+                Route::Ngg { threads } => threads as usize,
+                _ => MESH_THREADS,
+            });
             store.mesh_pipeline(pkey, &d)?
         }
         _ => {
@@ -421,6 +436,17 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
     let g = Arc::new(Gfx { state, route, vlayout: vmsl.layout, vpush: vmsl.push_constants, flayout, fpush, class: b.topology_class, depth_clamp: b.depth_clamp, fill: b.fill });
     CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Cached(g.clone()));
     Ok(g)
+}
+
+/// A mesh stage's workgroup size (its LocalSize, x × y × z).
+fn mesh_threads(spirv: &[u32]) -> Result<u32, String> {
+    let m = rspirv::dr::load_words(spirv).map_err(|e| format!("mesh stage: {e}"))?;
+    m.execution_modes
+        .iter()
+        .find(|i| i.operands.get(1) == Some(&Operand::ExecutionMode(ExecutionMode::LocalSize)))
+        .map(|i| i.operands[2..5].iter().map(|o| o.unwrap_literal_bit32()).product())
+        .filter(|&n: &u32| (1..=1024).contains(&n))
+        .ok_or_else(|| "mesh stage without a workgroup size of 1 to 1024 threads".to_string())
 }
 
 // ---- dynamic state -----------------------------------------------------------------------------
@@ -1057,7 +1083,7 @@ fn note_route(route: &Route, call: &Call) {
     static S: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
     static LAST: AtomicU64 = AtomicU64::new(0);
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
-    let k = match route { Route::Vertex => 0, Route::Rect => 3, Route::Mesh { .. } => 6 };
+    let k = match route { Route::Vertex => 0, Route::Rect => 3, Route::Mesh { .. } | Route::Ngg { .. } => 6 };
     match *call {
         Call::Direct { count, instances, .. } => {
             S[k].fetch_add(1, Relaxed);
@@ -1226,6 +1252,10 @@ pub(super) fn draw(r: &mut Rec, call: Call) {
     if let Route::Mesh { draw_binding } = g.route {
         return mesh_draw(r, &g, call, topology, draw_binding);
     }
+    if let Route::Ngg { .. } = g.route {
+        once!("metal: a vertex draw of an NGG mesh pipeline (drawn by draw_mesh_tasks); skipped");
+        return;
+    }
     let indexed = match call {
         Call::Direct { indexed, .. } | Call::Indirect { indexed, .. } => indexed,
     };
@@ -1380,6 +1410,69 @@ fn mesh_restart_draw(r: &mut Rec, g: &Gfx, draw_binding: u32, topo: u32, [count,
     let groups = prims.div_ceil(rdna::translate::mesh::TRIS_PER_GROUP);
     let one = MTLSize { width: 1, height: 1, depth: 1 };
     e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(MTLSize { width: groups as usize, height: instances as usize, depth: 1 }, one, MTLSize { width: MESH_THREADS, height: 1, depth: 1 });
+}
+
+/// How `draw_mesh` gets its threadgroup counts.
+pub(super) enum MeshCall {
+    Direct([u32; 3]),
+    /// `count` records of (x, y, z) words, `stride` bytes apart, at this buffer's offset.
+    Indirect { args: (Buffer, u64), count: u32, stride: u32 },
+}
+
+/// A draw of an NGG mesh pipeline (`Route::Ngg`): (x, y, z) threadgroups of the stage's size.
+pub(super) fn draw_mesh(r: &mut Rec, call: MeshCall) {
+    let Some(g) = r.gfx.pipeline.clone() else {
+        once!("metal: mesh draw without a graphics pipeline; skipped");
+        return;
+    };
+    let Route::Ngg { threads } = g.route else {
+        once!("metal: mesh draw of a {:?} pipeline; skipped", g.route);
+        return;
+    };
+    if r.pass.is_none() {
+        once!("metal: mesh draw outside a render pass; skipped");
+        return;
+    }
+    if r.gfx.cull == CullMode::FrontAndBack {
+        return;
+    }
+    if r.gfx.discard {
+        once!("metal: draws with rasterizer discard are skipped (Metal bakes it into the pipeline)");
+        return;
+    }
+    if route_stats_on() {
+        let n = match call {
+            MeshCall::Direct([x, y, z]) => Call::Direct { count: x * y * z, instances: 1, first: 0, vertex_offset: 0, first_instance: 0, indexed: false },
+            MeshCall::Indirect { count, .. } => Call::Indirect { args: (Buffer::default(), 0), stride: 0, max: count, count: None, indexed: false },
+        };
+        note_route(&g.route, &n);
+    }
+    let tg = MTLSize { width: threads as usize, height: 1, depth: 1 };
+    let one = MTLSize { width: 1, height: 1, depth: 1 };
+    match call {
+        MeshCall::Direct([x, y, z]) => {
+            if x == 0 || y == 0 || z == 0 {
+                return;
+            }
+            let Some(e) = open(r) else { return };
+            apply(r, &e, &g);
+            bind_args(r, &g, &[]);
+            e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(MTLSize { width: x as usize, height: y as usize, depth: z as usize }, one, tg);
+        }
+        MeshCall::Indirect { args, count, stride } => {
+            let a = buffer_gpu_address(args.0);
+            if a == 0 || count == 0 {
+                return;
+            }
+            let Some(e) = open(r) else { return };
+            apply(r, &e, &g);
+            bind_args(r, &g, &[]);
+            // (VK_EXT_mesh_shader's records are Metal's: three threadgroup counts.)
+            for i in 0..count as u64 {
+                e.drawMeshThreadgroupsWithIndirectBuffer_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(a + args.1 + i * stride as u64, one, tg);
+            }
+        }
+    }
 }
 
 /// A draw of a mesh pipeline: mesh threadgroups of 32 triangles, one instance per Y.

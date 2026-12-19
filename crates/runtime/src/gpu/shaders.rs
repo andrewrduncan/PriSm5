@@ -5492,10 +5492,51 @@ fn open_records(addr: u64, plan: &Plan, i: usize, user: &[u32], stride: u32) -> 
     n
 }
 
-/// V#s bound with `OPEN_MOST` because their count, a word of memory, was all ones (status).
+/// V#s bound with `OPEN_MOST` because their count, from a word of memory, was past belief (status).
 pub(crate) static COUNT_CAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The records of a V# (resource `i`) with a count of all ones: `OPEN_MOST`'s worth where the
+/// From this length on a V#'s count is looked at (`count_in_doubt`).
+const COUNT_LOOK: u64 = 256 << 20;
+/// No buffer whose V# a program builds itself is believed to be this long, whatever is mapped.
+const COUNT_MOST: u64 = 1 << 30;
+
+/// Whether `v` is so long that its count is looked at (`believed_count`). GTA VI's copy of a tree
+/// takes its records from the header, (size - 0x100) / 16: of a header not written yet that is
+/// 4 GiB less 256 bytes, and the mirror backed 2.1 GB of video memory for two such dispatches,
+/// 0.4 s of one frame (v163k, v165h1, 2026-12-19).
+#[inline]
+pub(super) fn count_in_doubt(v: &Vsharp) -> bool {
+    v.num_records as u64 * v.stride as u64 > COUNT_LOOK
+}
+
+/// Whether a buffer of `len` bytes from `base` can be one, `end` where the memory mapped
+/// from its base on ends (looked for up to its own end): a real one lies inside its memory. (A header may hold any other word too: one
+/// of those two dispatches named 2 GB, all of it mapped.)
+fn length_possible(base: u64, len: u64, end: u64) -> bool {
+    len < COUNT_MOST && base.saturating_add(len) <= end
+}
+
+#[cfg(test)]
+#[test]
+fn lengths_past_belief_are_looked_at() {
+    let v = |num_records: u32, stride: u32| {
+        let v = Vsharp::decode(&[0, stride << 16, num_records, 0]);
+        assert_eq!((v.num_records, v.stride as u32), (num_records, stride));
+        count_in_doubt(&v)
+    };
+    let tree = |size: u32| size.wrapping_sub(0x100) >> 4;
+    assert!(v(tree(0), 16), "a header not written yet");
+    assert!(!v(tree(6 << 20), 16) && !v(tree(200 << 20), 16));
+    assert!(v(u32::MAX, 1) && v(u32::MAX, 88));
+    assert!(!v(u32::MAX, 0), "a raw buffer's bytes: as before");
+    let (base, end) = (0x10_9697_7000, 0x11_53a0_0000);
+    assert!(length_possible(base, 300 << 20, end), "a large pool inside its memory keeps its length");
+    assert!(!length_possible(base, 300 << 20, base + (299 << 20)), "past its memory");
+    assert!(!length_possible(base, 0x7f81_0000, end), "2 GB of another word");
+    assert!(!length_possible(base, 300 << 20, base));
+}
+
+/// The records of a V# (resource `i`) with a count in doubt: `OPEN_MOST`'s worth where the
 /// program built the V# and took the count from memory, else as it is. GTA VI's ray tracing library
 /// makes V#s whose stride it knows and whose count stands in a tree's header: with all ones there,
 /// each reached to the end of the mapping, and the mirror backed 2 GB of video memory for it, again
@@ -5507,6 +5548,10 @@ fn believed_count(addr: u64, plan: &Plan, i: usize, user: &[u32], v: &Vsharp) ->
     let whole = plan.blocks.get(i).copied().unwrap_or(false);
     let Some(count) = plan.resources[i].dwords.get(2).filter(|p| !whole && from_memory(p)) else { return v.num_records };
     if v.stride == 0 || !super::tune::count_cap() {
+        return v.num_records;
+    }
+    let len = v.num_records as u64 * v.stride as u64;
+    if len < COUNT_MOST && length_possible(v.base, len, crate::mem::readable_to(v.base, v.base.saturating_add(len))) {
         return v.num_records;
     }
     let nth = COUNT_CAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5530,9 +5575,10 @@ fn believed_count(addr: u64, plan: &Plan, i: usize, user: &[u32], v: &Vsharp) ->
             return (OPEN_MOST / v.stride as u64) as u32;
         }
         crate::info!(
-            "shaders: program {addr:#x} resource {i} at {:#x}, stride {}: its count in memory is all ones (read again: {now:x?}, from {:x?}; {}): bound with {} MiB",
+            "shaders: program {addr:#x} resource {i} at {:#x}, stride {}: its count from memory is {:#x}, past belief (read again: {now:x?}, from {:x?}; {}): bound with {} MiB",
             v.base,
             v.stride,
+            v.num_records,
             rd.reads.last(),
             busy.map_or("no submitted batch writes it, one being recorded may".to_string(), |s| format!("batch {s} still writes it")),
             OPEN_MOST >> 20
@@ -6008,33 +6054,61 @@ pub(crate) static RELEASED: [std::sync::atomic::AtomicU64; 2] = [const { std::sy
 /// translation leaves `TRANSLATIONS`, and its first use, if one comes, loads it from the
 /// translation store. (GTA VI creates thousands of shader objects at its start, few of which
 /// run: their packed SPIR-V was 6.8 GB of the heap after a minute, 2026-12-18.) Only one the
-/// store's file holds and nothing else uses; one still being written is looked at again by
-/// later calls.
+/// store's file holds and nothing else uses; one still being written goes once it is
+/// (`release_written`).
 pub(crate) fn release_unused(t: Arc<Translated>) {
-    use std::sync::atomic::Ordering::Relaxed;
-    static WAITING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
     let key = kept_key(&t);
     drop(t);
-    if super::trcache::written(key.0, key.1).is_none() {
+    match super::trcache::written(key.0, key.1) {
+        None => {}
+        Some(true) => let_go(&key),
+        Some(false) => {
+            let mut g = RELEASE_WAITING.lock();
+            g.push_back(key);
+            RELEASED[1].store(g.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Stages handed to a live pipeline by the precompile (`keep_live`). A pipeline keeps only its
+/// stages' keys, so another recipe sharing such a stage must not let it go: the live pipeline's
+/// first draw would read it back from the store on the recording thread (MB-16).
+static LIVE_STAGES: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+
+/// `t` is a stage of a live pipeline: `release_unused` keeps it.
+pub(crate) fn keep_live(t: &Translated) {
+    LIVE_STAGES.lock().get_or_insert_with(Default::default).insert(kept_key(t));
+}
+
+/// Translations `release_unused` was asked to let go before their file was written.
+static RELEASE_WAITING: Mutex<std::collections::VecDeque<(u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// After the translation store wrote a file (`trcache::writer`): the first few that wait are let go
+/// if theirs is there, else put at the back (files are written about in the order asked for; one
+/// that never could be costs a look now and then).
+pub(super) fn release_written() {
+    for _ in 0..4 {
+        let Some(key) = RELEASE_WAITING.lock().pop_front() else { break };
+        if super::trcache::written(key.0, key.1) == Some(true) {
+            let_go(&key);
+        } else {
+            RELEASE_WAITING.lock().push_back(key);
+        }
+    }
+    RELEASED[1].store(RELEASE_WAITING.lock().len() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Takes a translation nothing else uses out of `TRANSLATIONS`.
+fn let_go(key: &(u64, u64)) {
+    if LIVE_STAGES.lock().as_ref().is_some_and(|l| l.contains(key)) {
         return;
     }
-    let mut w = std::mem::take(&mut *WAITING.lock());
-    w.push(key);
-    w.retain(|k| {
-        if super::trcache::written(k.0, k.1) != Some(true) {
-            return true;
-        }
-        // (Nobody can take it while the map is locked: the map's own reference is the last.)
-        let gone = {
-            let mut g = TRANSLATIONS.lock();
-            g.as_mut().and_then(|m| if m.get(k).is_some_and(|t| Arc::strong_count(t) == 1) { m.remove(k) } else { None })
-        };
-        RELEASED[0].fetch_add(gone.is_some() as u64, Relaxed);
-        false
-    });
-    let mut g = WAITING.lock();
-    g.append(&mut w);
-    RELEASED[1].store(g.len() as u64, Relaxed);
+    // (Nobody can take it while the map is locked: the map's own reference is the last.)
+    let gone = {
+        let mut g = TRANSLATIONS.lock();
+        g.as_mut().and_then(|m| if m.get(key).is_some_and(|t| Arc::strong_count(t) == 1) { m.remove(key) } else { None })
+    };
+    RELEASED[0].fetch_add(gone.is_some() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[test]
@@ -7092,7 +7166,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 }
                 if res.open {
                     v.num_records = open_records(addr, &plan, i, user, v.stride as u32);
-                } else if v.num_records == u32::MAX {
+                } else if count_in_doubt(&v) {
                     v.num_records = believed_count(addr, &plan, i, user, &v);
                 }
                 // Raw accesses do not read the format and swizzle (see

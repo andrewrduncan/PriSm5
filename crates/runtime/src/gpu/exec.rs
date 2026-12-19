@@ -5990,9 +5990,18 @@ fn wait_lazy() -> bool {
 }
 
 /// `tune eop_marker`: end-of-pipe labels after dispatches are written with
-/// VK_AMD_buffer_marker where the driver has it.
+/// VK_AMD_buffer_marker where the driver has it (Vulkan only: Metal has no buffer marker).
 fn eop_marker() -> bool {
-    super::tune::eop_marker() && super::vk::ctx().marker.is_some()
+    super::tune::eop_marker() && eop_marker_device()
+}
+
+#[cfg(gpu_vulkan)]
+fn eop_marker_device() -> bool {
+    super::vk::ctx().marker.is_some()
+}
+#[cfg(not(gpu_vulkan))]
+fn eop_marker_device() -> bool {
+    false
 }
 
 fn lazy_barriers() -> bool {
@@ -6078,6 +6087,7 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
         super::pagetable::pending_for(seq, XQ_SUBMITTED.load(Ordering::Acquire))?
     };
     super::images::flush_uploads();
+    note_unstamped(seq, table.is_some());
     SUBMIT_KIND.with(|k| k.set(if xpre.is_some() { 1 } else if wait > 0 { 2 } else { 0 }));
     let tl = hal::timelines();
     let mut wait = wait;
@@ -6494,6 +6504,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 }
             };
             super::images::flush_uploads();
+            note_unstamped(specs[i].0, table.is_some());
             let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
             let cmds: Vec<hal::CmdBuffer> = match group_pre {
                 Some(p) => table.into_iter().chain(p).chain([first_cmd]).collect(),
@@ -6530,6 +6541,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         // (Texture uploads recorded batched ahead of them, as `submit_batch`
         // has them: the batches may use those images.)
         super::images::flush_uploads();
+        note_unstamped(specs[i].0, table.is_some());
         let mut cmds: Vec<Vec<hal::CmdBuffer>> = specs[i..j].iter().map(|(_, s)| s.pre.into_iter().chain([s.cmd]).collect()).collect();
         if let Some(t) = table {
             cmds[0].insert(0, t);
@@ -8231,18 +8243,33 @@ static FED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// With `left` submitted batches unfinished: the microseconds an open batch records before it is
 /// sent to keep the GPU running (None: there is work enough). Sending one costs some 20 us here;
 /// left open until `tune label_latency`, batches of 2 ms were recorded with the GPU idle.
+/// `DS_FEED_AFTER=<idle us>,<one batch left us>` sets the two (defaults 50 and 300).
 fn feed_after(left: u64) -> Option<u64> {
+    static AFTER: std::sync::OnceLock<[u64; 2]> = std::sync::OnceLock::new();
+    let after = AFTER.get_or_init(|| {
+        let v: Vec<u64> = std::env::var("DS_FEED_AFTER").unwrap_or_default().split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        match v[..] {
+            [a, b] => [a, b],
+            _ => [50, 300],
+        }
+    });
     match left {
-        0 => Some(50),
-        1 => Some(300),
+        0 => Some(after[0]),
+        1 => Some(after[1]),
         _ => None,
     }
 }
 
-/// `DS_FEED_GPU=0`: batches end only at labels, waits and limits, as before 2026-12-17.
+/// Whether an open batch goes to a GPU about to run dry: where batches are cheap
+/// (`hal::Caps::cheap_batches`). `DS_FEED_GPU=0` or `=1` decides instead; with 0 batches end
+/// only at labels, waits and limits, as before 2026-12-17.
 fn feed_gpu() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_FEED_GPU").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| match std::env::var("DS_FEED_GPU").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => hal::caps().cheap_batches,
+    })
 }
 
 /// Images whose reload or fast clear is recorded in a batch not submitted yet, with the owning
@@ -13633,6 +13660,53 @@ fn gap_kind(subs: &std::collections::VecDeque<(u64, u64)>, prev: u64, seq: u64, 
 /// ([`gap_lead`]): [ns, gaps] of each. The driver and the kernel take some of that time themselves.
 static IDLE_LEADS: Mutex<[[u64; 2]; GAP_LEADS.len() + 1]> = Mutex::new([[0; 2]; GAP_LEADS.len() + 1]);
 
+/// What is in the gaps (`gap_parts`): ns in prologues; then [ns, gaps] of the rest where page table
+/// updates or texture uploads went ahead of the batch, which have no timestamps; then by length
+/// (`GAP_REST`) where nothing did: there the card had nothing of ours to do.
+static IDLE_PARTS: Mutex<(u64, [u64; 2], [[u64; 2]; GAP_REST.len() + 1])> = Mutex::new((0, [0; 2], [[0; 2]; GAP_REST.len() + 1]));
+
+/// The ends of `IDLE_PARTS`' classes of empty gaps, us.
+const GAP_REST: [u64; 4] = [20, 50, 150, 500];
+
+/// Batches page table updates or texture uploads went ahead of, of late (profiling).
+static UNSTAMPED: Mutex<std::collections::VecDeque<u64>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Uploads or page table updates went to the main queue on their own since the last batch did.
+static UNSTAMPED_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Work that is no batch's goes to the main queue now (`note_unstamped` of the next batch).
+pub(super) fn sent_unstamped() {
+    UNSTAMPED_SENT.store(true, Ordering::Relaxed);
+}
+
+/// Batch `seq` is next on the main queue: work without timestamps goes ahead of it if `any`, or
+/// if some was sent since the batch before (`sent_unstamped`).
+fn note_unstamped(seq: u64, any: bool) {
+    if (UNSTAMPED_SENT.swap(false, Ordering::Relaxed) || any) && profiling() {
+        let mut g = UNSTAMPED.lock();
+        if g.len() >= 4096 {
+            g.pop_front();
+        }
+        g.push_back(seq);
+    }
+}
+
+/// The ticks of the gap from `end` to `start` its batch's prologue ran in, and those left.
+fn gap_parts(end: u64, start: u64, pre: Option<[u64; 2]>) -> (u64, u64) {
+    let all = start.saturating_sub(end);
+    let in_pre = pre.map_or(0, |p| p[1].min(start).saturating_sub(p[0].max(end)));
+    (in_pre, all - in_pre)
+}
+
+#[cfg(test)]
+#[test]
+fn a_gap_is_split_at_its_prologue() {
+    assert_eq!(gap_parts(100, 400, Some([150, 350])), (200, 100));
+    assert_eq!(gap_parts(100, 400, Some([50, 390])), (290, 10), "begun under the batch before");
+    assert_eq!(gap_parts(100, 400, Some([20, 90])), (0, 300), "over before the gap");
+    assert_eq!(gap_parts(100, 400, None), (0, 300));
+}
+
 /// The ends of `IDLE_LEADS`' classes, us.
 const GAP_LEADS: [u64; 4] = [100, 300, 1000, 3000];
 
@@ -13798,6 +13872,17 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
                 }
                 kinds.1[k][0] += ns;
                 kinds.1[k][1] += 1;
+                let (in_pre, rest) = gap_parts(g.0, be[0], (got_pre && pre[0] != 0).then_some(pre));
+                let rest = (rest as f64 * period) as u64;
+                let mut parts = IDLE_PARTS.lock();
+                parts.0 += (in_pre as f64 * period) as u64;
+                let e = if UNSTAMPED.lock().contains(&seq) {
+                    &mut parts.1
+                } else {
+                    &mut parts.2[GAP_REST.iter().position(|&e| rest < e * 1000).unwrap_or(GAP_REST.len())]
+                };
+                e[0] += rest;
+                e[1] += 1;
             }
         }
         if be[1] > g.0 {
@@ -13944,6 +14029,7 @@ pub fn reset_shader_profile() {
     IDLE_KINDS.lock().1 = [[0; 2]; 4];
     *IDLE_LEADS.lock() = Default::default();
     *IDLE_WAITS.lock() = Default::default();
+    *IDLE_PARTS.lock() = Default::default();
     *STARVED.lock() = None;
     *SUBMIT_WHY.lock() = None;
 }
@@ -14055,6 +14141,19 @@ pub fn shader_profile() -> String {
             })
             .collect();
         s.push_str(&format!("    those handed over in time, by what they still had to wait for then: {}\n", list.join(", ")));
+        let (pre, extra, rest) = *IDLE_PARTS.lock();
+        let each = |x: &[u64; 2]| format!("{} ms ({} gaps, {:.1} us each)", x[0] / 1_000_000, x[1], x[0] as f64 / x[1].max(1) as f64 / 1000.0);
+        let list: Vec<String> = rest
+            .iter()
+            .enumerate()
+            .map(|(c, x)| format!("{} {}", GAP_REST.get(c).map_or_else(|| format!("{} us or more", GAP_REST[c - 1]), |e| format!("under {e} us")), each(x)))
+            .collect();
+        s.push_str(&format!(
+            "    what those gaps hold: prologues {} ms; the rest where page table updates or texture uploads (no timestamps) went ahead {}; the rest where nothing did, by length: {}\n",
+            pre / 1_000_000,
+            each(&extra),
+            list.join(", ")
+        ));
     }
     s.push_str(&phases_line("draw", &DRAW_PHASES, ["prepare and shader-read waits", "textures, targets, pipeline", "bindings"]));
     s.push_str(&draw_steps_line());
@@ -22043,7 +22142,10 @@ impl Exec {
             if eop_marker() && !after_scatter && !self.since_draws && (1..=2).contains(&data.len()) && from.is_none() && !super::zk::clears(a, bytes) {
                 for (b, at) in [Some((buffer, a - start)), fe2_mirror].into_iter().flatten() {
                     for (k, &v) in data.iter().enumerate().rev() {
+                        #[cfg(gpu_vulkan)]
                         super::vk::defer::write_marker(cmd, b, at + 4 * k as u64, v);
+                        #[cfg(not(gpu_vulkan))]
+                        let _ = (cmd, b, at, k, v);
                     }
                 }
                 EOP_LIGHT[1].fetch_add(1, Ordering::Relaxed);

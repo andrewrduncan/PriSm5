@@ -145,7 +145,7 @@ fn kernels() -> Result<Kernels, String> {
 
 fn make(w: u32, h: u32) -> Result<Img, String> {
     let usage = hal::ImageUsage::SAMPLED | hal::ImageUsage::STORAGE | hal::ImageUsage::COLOR_TARGET | hal::ImageUsage::TRANSFER_SRC | hal::ImageUsage::TRANSFER_DST;
-    let d = hal::ImageDesc { format: FORMAT, dim: hal::ImageDim::D2, width: w, height: h, depth_or_layers: 1, levels: 1, usage, cube: false, mutable_format: false };
+    let d = hal::ImageDesc { format: FORMAT, dim: hal::ImageDim::D2, width: w, height: h, depth_or_layers: 1, levels: 1, usage, cube: false, mutable_format: false, block_views: false };
     let (image, memory, _) = hal::B::create_image(&d, false)?;
     let vd = hal::ViewDesc {
         format: FORMAT,

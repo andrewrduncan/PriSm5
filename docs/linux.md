@@ -20,8 +20,9 @@ target/release/prism5 --app /path/to/PPSA01341-app0
 ```
 
 The second command starts a resizable window with real audio. Alternatively, export
-`DS_GAME_DIR` and run `target/release/prism5`. `--app` also accepts a `.zar` archive, read
-without extraction into the game tree. Plain ELF files and SELF containers with decrypted
+`DS_GAME_DIR` and run `target/release/prism5`. `--app` also accepts a `.zar` archive or a
+debug (fake) `.pkg` package, read without extraction into the game tree (read-only, as a
+folder). Retail packages and patch images are not supported. Plain ELF files and SELF containers with decrypted
 segments work in folders or archives; encrypted or compressed SELF segments are unsupported.
 NVIDIA is preferred when several GPUs are available. SDL selects Wayland or X11;
 `SDL_VIDEO_DRIVER=wayland` or `SDL_VIDEO_DRIVER=x11` selects one explicitly.
@@ -166,7 +167,7 @@ every shader the game's translation store knows (`--precompile-all` in a child, 
 each invocation, what the store holds skipped in moments); `--prepare-tour` (the wrapper passes
 it) adds the new game and the level tour, for games whose profile has one. `--prepare-root DIR`
 keeps the state elsewhere, and `<root>/status.txt` names the running stage and its progress
-file (the setup app's Shaders page uses both).
+file (the app's Shaders page uses both).
 
 Progress and checkpoints are in `prepare/linux-full` under the cache directory. Stage health
 files, not exit 0 alone, confirm completion of `newgame`, `compile` and the three tour parts.
@@ -236,7 +237,6 @@ check runs every 2 s; a game may read the status only at its start.
 
 ## Unsupported or pending
 
-- Windows graphical launcher and archive-creation UI; use the Linux CLI.
 - DLSS, XeSS, Streamline and FSR **upscaling**, exclusive display modes and compositor VRR
   control. Native FSR3 **frame generation** is a separate experimental feature.
 - WDDM cross-process VRAM/process accounting. Image eviction still uses Vulkan memory budgets.

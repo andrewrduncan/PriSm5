@@ -3921,6 +3921,7 @@ impl Batched {
     fn submit_open(&mut self) {
         let Some((cmd, fence, held, bytes)) = self.open.take() else { return };
         hal::end(cmd).ok();
+        super::exec::sent_unstamped();
         match hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)) {
             Ok(()) => {
                 self.inflight.push_back((cmd, fence, held, bytes));
@@ -4115,6 +4116,73 @@ thread_local! {
     static UPLOAD_STORAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The cause of the re-upload in progress (`ZERO_CENSUS`).
     static REUPLOAD_CAUSE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Where an upload's time went: the longest of its steps, for the line of a long flip
+/// (`hitch::note_since`). Uploads of 256 KiB and less stood for 2.2 of 3.4 s of the uploads named
+/// there, some with nothing to copy and 77 ms long: what they waited for was not said (v165h1,
+/// 2026-12-19).
+#[derive(Clone, Copy)]
+struct Steps {
+    last: std::time::Instant,
+    longest: (std::time::Duration, &'static str),
+}
+
+impl Steps {
+    fn new(now: std::time::Instant) -> Steps {
+        Steps { last: now, longest: (std::time::Duration::ZERO, "") }
+    }
+
+    /// The step `name` ended now; the next begins.
+    fn end(&mut self, now: std::time::Instant, name: &'static str) {
+        let d = now.saturating_duration_since(self.last);
+        if d > self.longest.0 {
+            self.longest = (d, name);
+        }
+        self.last = now;
+    }
+
+    /// ", 44 ms of it in ..." for one of a millisecond or more.
+    fn text(&self) -> String {
+        match self.longest.0.as_millis() {
+            0 => String::new(),
+            ms => format!(", {ms} ms of it in {}", self.longest.1),
+        }
+    }
+}
+
+thread_local! {
+    static UPLOAD_STEPS: std::cell::Cell<Option<Steps>> = const { std::cell::Cell::new(None) };
+}
+
+fn steps_begin(now: std::time::Instant) {
+    UPLOAD_STEPS.with(|s| s.set(Some(Steps::new(now))));
+}
+
+fn step_ends(now: std::time::Instant, name: &'static str) {
+    UPLOAD_STEPS.with(|c| {
+        if let Some(mut s) = c.get() {
+            s.end(now, name);
+            c.set(Some(s));
+        }
+    });
+}
+
+fn steps_text() -> String {
+    UPLOAD_STEPS.with(|c| c.get()).map_or(String::new(), |s| s.text())
+}
+
+#[cfg(test)]
+#[test]
+fn an_uploads_longest_step_is_named() {
+    let t = std::time::Instant::now();
+    let at = |ms: u64| t + std::time::Duration::from_millis(ms);
+    let mut s = Steps::new(t);
+    assert_eq!(s.text(), "");
+    s.end(at(2), "a");
+    s.end(at(46), "b");
+    s.end(at(50), "c");
+    assert_eq!(s.text(), ", 44 ms of it in b");
 }
 
 /// Status part: `ZERO_CENSUS` ("" when off).
@@ -5088,6 +5156,7 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     // textures on those pages are told (`precache::take_written_for`).
     let mut written: Vec<(u64, u64)> = Vec::new();
     let t_take = std::time::Instant::now();
+    step_ends(t_take, "what comes before the choice");
     let precise = precise && {
         let mut pages = Vec::new();
         let ok = super::precache::take_written_for(t.base, size, &mut pages, region, 4).is_some();
@@ -5109,6 +5178,7 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     // not take the table's), and again with the operating system only
     // when a mapping changed in between (`mem::table_view_held`).
     let t_detile = std::time::Instant::now();
+    step_ends(t_detile, "taking the write marks");
     let g0 = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
     let table_whole = super::cp::valid(t.base, size) && crate::mem::host_readable(t.base, size);
     let n_parts = key.levels as usize * layers as usize;
@@ -5176,8 +5246,10 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
         }
     }
     let t_table = std::time::Instant::now();
+    step_ends(t_table, "asking what is mapped");
     let readers = crate::mem::guest_readers();
     let t_locked = std::time::Instant::now();
+    step_ends(t_locked, "waiting for a mapping change");
     let held_all = crate::mem::table_view_held(g0);
     let held = held_all || crate::mem::table_view_held_for(g0, t.base, t.base + size);
     UPLOAD_TABLE[usize::from(!held)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5283,6 +5355,7 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     }
     UPLOAD_SPLIT[3].fetch_add(t_query.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let t_chosen = std::time::Instant::now();
+    step_ends(t_chosen, "comparing the parts");
     let wanted = |mip: usize, layer: u32| want[mip * layers as usize + layer as usize];
     if upload_check() {
         let now: Vec<u64> = (0..key.levels as usize)
@@ -6152,6 +6225,7 @@ pub fn stream_status() -> String {
 fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     use std::sync::atomic::Ordering::Relaxed;
     let t0 = std::time::Instant::now();
+    steps_begin(t0);
     let supersede = job.wait.background && remap_supersede();
     let mut coalesced = false;
     if supersede {
@@ -6181,8 +6255,10 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
             return Ok(());
         }
     }
+    step_ends(std::time::Instant::now(), "waiting for the image cache");
     REUPLOAD_CAUSE.with(|c| c.set(job.cause));
     let prepared = prepare_reupload(&job);
+    step_ends(std::time::Instant::now(), "the end of the preparation");
     REUPLOAD_CAUSE.with(|c| c.set(0));
     // Hashed once the bytes were read, outside the guest-reader lock (their
     // page checks take the mapping table's).
@@ -6193,9 +6269,10 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
         REMAP_SUPERSEDE[2].fetch_add(1, Relaxed);
     }
     let hashes = (prepared.is_ok() && !no_hash).then(|| all_hashes(job.range.0, job.range.1));
+    step_ends(std::time::Instant::now(), "the texture's hash");
     if let Ok(p) = &prepared {
         let (key, n) = (job.key, p.copy.as_ref().map_or(0, |c| c.2));
-        super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("{}x{}x{}{} {:?} {} KiB", key.width, key.height, key.layers, if key.ty3d { " 3D" } else { "" }, key.format, n >> 10));
+        super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("{}x{}x{}{} {:?} {} KiB{}", key.width, key.height, key.layers, if key.ty3d { " 3D" } else { "" }, key.format, n >> 10, steps_text()));
     }
     if zero_census() {
         ZERO_CENSUS[(job.cause as usize).min(6)][4].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
@@ -6232,10 +6309,12 @@ fn prepare_reupload(job: &RefreshJob) -> Result<Prepared, String> {
     let src = unsafe { std::slice::from_raw_parts(job.t.base as *const u8, end as usize) };
     let dst = unsafe { std::slice::from_raw_parts_mut(st.ptr, total) };
     let t_alloc = std::time::Instant::now();
+    step_ends(t_alloc, "getting staging memory");
     detile_parts(&lay, src, &parts, dst);
     to_host_bits(job.t.format, &mut dst[..zero_off]);
     dst[zero_off..].fill(0);
     let t_detiled = std::time::Instant::now();
+    step_ends(t_detiled, "detiling");
     // A first upload's sums (for later partial re-uploads), as `upload_inner`
     // makes them.
     if sums_on && job.first {
@@ -6614,6 +6693,7 @@ impl Images {
             usage: hal::ImageUsage::SAMPLED | hal::ImageUsage::TRANSFER_DST | hal::ImageUsage::TRANSFER_SRC,
             cube: false,
             mutable_format: true,
+            block_views: false,
         };
         let t0 = std::time::Instant::now();
         let Some((image, mem, at, whole)) = hal::metal::backend::create_image_without_top(&d, drop)? else { return Ok(None) };
@@ -6784,6 +6864,7 @@ impl Images {
             f(cmd);
             stamp(cmd, qp, 1);
             hal::end(cmd).ok();
+            super::exec::sent_unstamped();
             let r = match wait {
                 Some((sem, v)) => hal::submit(hal::Queue::Main, &[cmd], &[(sem, v, hal::Wait::All)], &[], Some(fence)),
                 None => hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)),
@@ -6826,6 +6907,7 @@ impl Images {
             f(self.cmd);
             stamp(self.cmd, self.qp, 1);
             hal::end(self.cmd).ok();
+            super::exec::sent_unstamped();
             let r = match wait {
                 Some((sem, v)) => hal::submit(hal::Queue::Main, &[self.cmd], &[(sem, v, hal::Wait::All)], &[], Some(self.fence)),
                 None => hal::submit(hal::Queue::Main, &[self.cmd], &[], &[], Some(self.fence)),
@@ -7482,7 +7564,9 @@ impl Images {
     /// overlap.
     fn upload_parts(&mut self, image: hal::Image, key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool) -> Result<(u64, u64), String> {
         let t0 = std::time::Instant::now();
+        steps_begin(t0);
         let r = self.upload_inner(image, key, t, only, all);
+        step_ends(std::time::Instant::now(), "what follows the choice");
         if zero_census() {
             let cause = REUPLOAD_CAUSE.with(|c| c.get()) as usize;
             ZERO_CENSUS[cause.min(6)][4].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -7527,7 +7611,7 @@ impl Images {
                     REUPLOAD_CAUSE.with(|c| c.get()), UPLOAD_STORAGE.with(|c| c.get()), covered * 100 / (*n).max(1)
                 );
             }
-            super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("{}x{}x{}{} {:?} {} KiB", key.width, key.height, key.layers, if key.ty3d { " 3D" } else { "" }, key.format, n >> 10));
+            super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("{}x{}x{}{} {:?} {} KiB{}", key.width, key.height, key.layers, if key.ty3d { " 3D" } else { "" }, key.format, n >> 10, steps_text()));
         }
         self.upload_ns += t0.elapsed().as_nanos() as u64;
         r

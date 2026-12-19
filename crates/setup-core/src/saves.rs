@@ -81,7 +81,8 @@ pub fn list(saves: &Path) -> Vec<Save> {
             continue;
         }
         for title in subdirs(&user) {
-            for save in subdirs(&title) {
+            // (Hidden folders, such as the game's `.staging` for a save being written, are not saves.)
+            for save in subdirs(&title).into_iter().filter(|d| !name(d).starts_with('.')) {
                 let changed = newest_time(&save, 4).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| dsconfig::stamp_of(d.as_secs() as i64));
                 v.push(Save { title: name(&title), name: name(&save), dir: save, changed });
             }
@@ -160,6 +161,10 @@ pub fn choose_location(paths: &Paths, to: Option<&Path>) -> std::io::Result<Move
     }
     if new != old && (new.starts_with(&old) || old.starts_with(&new)) {
         return Err(std::io::Error::other("the new folder is inside the save folder in use, or holds it"));
+    }
+    // (Prepared shaders and logs: moved to another drive, and removed by Uninstall.)
+    if to.is_some() && paths.cache != paths.user && new.starts_with(&paths.cache) {
+        return Err(std::io::Error::other("the folder is the one for prepared shaders and logs, or inside it"));
     }
     let mut moved = Moved { saves: new.clone(), copied: Vec::new(), kept: Vec::new(), files: 0 };
     if new != old {
@@ -247,6 +252,7 @@ mod tests {
         std::fs::write(save.join("USR-DATA"), "now").unwrap();
         std::fs::write(save.join("later.bin"), "x").unwrap();
         std::fs::create_dir_all(saves.join("notes")).unwrap();
+        std::fs::create_dir_all(saves.join("1").join("PPSA01341").join(".staging")).unwrap();
         let bk = backups_root(&saves).join("1").join("PPSA01341").join("SAVEDATA0PlayerProfile0");
         std::fs::create_dir_all(bk.join("20261101-100000")).unwrap();
         std::fs::write(bk.join("20261101-100000").join("USR-DATA"), "old").unwrap();
@@ -291,7 +297,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let user = tmp.join("user");
         std::fs::create_dir_all(&user).unwrap();
-        let p = Paths { layout: dsconfig::paths::Layout::Portable, exe_dir: tmp.clone(), user: user.clone(), cache: tmp.clone(), root: None };
+        let p = Paths { layout: dsconfig::paths::Layout::Portable, exe_dir: tmp.clone(), user: user.clone(), cache: user.clone(), root: None };
         let put = |dir: &Path, text: &str| {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join("USR-DATA"), text).unwrap();
@@ -324,6 +330,9 @@ mod tests {
 
         // A folder inside the one in use is refused.
         assert!(choose_location(&p, Some(&p.saves().join("u"))).is_err());
+        // So is the folder of prepared shaders, and one in it.
+        let q = Paths { cache: tmp.join("cache"), ..p.clone() };
+        assert!(choose_location(&q, Some(&q.cache)).is_err() && choose_location(&q, Some(&q.cache.join("mine"))).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

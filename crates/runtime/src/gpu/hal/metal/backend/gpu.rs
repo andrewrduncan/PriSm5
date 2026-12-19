@@ -1921,6 +1921,12 @@ impl GpuBackend for Metal {
     fn draw_indirect(cmd: Cmd, buf: Buffer, offset: u64, count: u32, stride: u32) {
         render::draw(&mut rec(cmd), render::Call::Indirect { args: (buf, offset), stride, max: count, count: None, indexed: false });
     }
+    fn draw_mesh_tasks(cmd: Cmd, x: u32, y: u32, z: u32) {
+        render::draw_mesh(&mut rec(cmd), render::MeshCall::Direct([x, y, z]));
+    }
+    fn draw_mesh_tasks_indirect(cmd: Cmd, buf: Buffer, offset: u64, count: u32, stride: u32) {
+        render::draw_mesh(&mut rec(cmd), render::MeshCall::Indirect { args: (buf, offset), count, stride });
+    }
     fn draw_indexed_indirect(cmd: Cmd, buf: Buffer, offset: u64, count: u32, stride: u32) {
         render::draw(&mut rec(cmd), render::Call::Indirect { args: (buf, offset), stride, max: count, count: None, indexed: true });
     }

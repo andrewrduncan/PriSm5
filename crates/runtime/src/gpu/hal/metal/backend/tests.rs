@@ -71,7 +71,8 @@ fn buffers_of_every_placement() {
             assert!(!b.buffer.is_null());
             let shared = !matches!(p, Placement::Device | Placement::DeviceAddressed);
             assert_eq!(!b.ptr.is_null(), shared, "{p:?} mapping");
-            let addressed = p == Placement::DeviceAddressed || usage.contains(BufUsage::ADDRESS);
+            // (Every buffer reports its GPU address, as on Vulkan: `create_buffer`, since 2026-12-08.)
+            let addressed = true;
             assert_eq!(b.address != 0, addressed, "{p:?} {usage:?} address");
             assert_eq!(Metal::buffer_address(b.buffer), b.address);
             let obj = alloc_of_buffer(b.buffer);
@@ -188,7 +189,7 @@ fn import_alignment_is_the_process_page() {
 }
 
 fn img(format: Format, dim: ImageDim, w: u32, h: u32, n: u32, levels: u32, usage: ImageUsage, cube: bool, mutable_format: bool) -> ImageDesc {
-    ImageDesc { format, dim, width: w, height: h, depth_or_layers: n, levels, usage, cube, mutable_format }
+    ImageDesc { format, dim, width: w, height: h, depth_or_layers: n, levels, usage, cube, mutable_format, block_views: false }
 }
 
 fn view(format: Format, dim: ViewDim, aspects: Aspects, levels: (u32, u32), layers: (u32, u32), usage: ViewUsage, swizzle: [Swizzle; 4]) -> ViewDesc {
@@ -384,8 +385,10 @@ fn format_caps_hold() {
     let (mut n, mut stored, mut rendered, mut depth, mut filtered) = (0, 0, 0, 0, 0);
     for &f in Format::ALL {
         let caps = Metal::format_caps(f);
-        if f == Format::UNDEFINED {
-            assert!(caps.is_empty());
+        // (Metal has no 64-bit one-channel pixel format: the R64 views of 64-bit image atomics,
+        // which translations here never ask for, `rdna::translate::image_int64_atomics`.)
+        if matches!(f, Format::UNDEFINED | Format::R64_UINT | Format::R64_SINT) {
+            assert!(caps.is_empty(), "{f:?}");
             continue;
         }
         assert!(caps.contains(FormatCaps::SAMPLED), "{f:?}");
