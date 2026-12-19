@@ -93,7 +93,7 @@ fn norm(p: &Path) -> String {
 }
 
 /// Whether `a` is `b` or inside it.
-fn inside(a: &Path, b: &Path) -> bool {
+pub(crate) fn inside(a: &Path, b: &Path) -> bool {
     let (a, b) = (norm(a), norm(b));
     a == b || a.strip_prefix(&b).is_some_and(|r| r.starts_with(std::path::MAIN_SEPARATOR))
 }

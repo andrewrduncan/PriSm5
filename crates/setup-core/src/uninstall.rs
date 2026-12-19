@@ -238,6 +238,22 @@ fn update_leftovers(install: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// The folders of saves the player chose a place for, which are never removed nor moved along,
+/// wherever they lie: the saves folder picked in Settings with its backups, and the per-game
+/// folders in `per_game` (os.txt's), also where that is PriSm5's own folder.
+pub fn chosen_save_folders(paths: &Paths, per_game: &[PathBuf]) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(s) = paths.chosen_saves() {
+        v.extend(s.parent().map(|p| p.join("save-backups")));
+        v.push(s);
+    }
+    for root in per_game {
+        v.push(root.clone());
+        v.extend(std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.join("saves").is_dir()));
+    }
+    v
+}
+
 /// What Uninstall did.
 #[derive(Debug, Default)]
 pub struct Outcome {
@@ -252,8 +268,8 @@ pub struct Outcome {
 }
 
 /// Uninstalls this copy (`offered`): the saves too when `delete_saves`. The running program's
-/// file is left (`Outcome::left`). `games` (the games folder, the games installed as apps, the
-/// per-game saves folder) are never touched. Refused while a game runs, however it was started: it has these files open.
+/// file is left (`Outcome::left`). `games` (the games folder, the games installed as apps,
+/// `chosen_save_folders`) are never touched. Refused while a game runs, however it was started: it has these files open.
 pub fn uninstall(paths: &Paths, delete_saves: bool, games: &[PathBuf]) -> Result<Outcome, String> {
     if crate::launch::game_running() {
         return Err(crate::launch::GAME_RUNS.into());
@@ -446,6 +462,33 @@ mod tests {
         std::fs::create_dir_all(root.join("user")).unwrap();
         std::fs::write(root.join("user/save-folder.txt"), b"x").unwrap();
         assert!(!any_found(&save_places(&paths, &[])));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Saves the player keeps in PriSm5's own folders by their own choice stay: the folder picked
+    /// in Settings in the cache folder, and per-game folders directly in the settings folder.
+    #[test]
+    fn chosen_saves_stay_wherever_they_are() {
+        let root = std::env::temp_dir().join(format!("prism5-uninstall-saves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = dsconfig::paths::APP_FOLDER;
+        let paths = Paths { layout: Layout::Installed, exe_dir: root.join("bin"), user: root.join("roaming").join(app), cache: root.join("local").join(app), root: None };
+        let put = |f: PathBuf| {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        };
+        let (save, backup, game) = (paths.cache.join("saves/u/T/S/DATA"), paths.cache.join("save-backups/u/T/S/1/DATA"), paths.user.join("A Game/saves/u/T/S/DATA"));
+        for f in [&save, &backup, &game, &paths.cache.join("shaders/a.bin"), &paths.user.join("pcsettings.txt")] {
+            put(f.clone());
+        }
+        std::fs::write(paths.save_location_record(), format!("{}\n", paths.cache.display())).unwrap();
+        let keep = chosen_save_folders(&paths, std::slice::from_ref(&paths.user));
+        for delete_saves in [false, true] {
+            let o = perform(&paths, &[], delete_saves, None, &keep);
+            assert!(o.failed.is_empty(), "{:?}", o.failed);
+            assert!(save.is_file() && backup.is_file() && game.is_file(), "saves removed ({delete_saves})");
+        }
+        assert!(!paths.cache.join("shaders").exists() && !paths.user.join("pcsettings.txt").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

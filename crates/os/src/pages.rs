@@ -716,7 +716,7 @@ impl App {
             "uninstall" => self.go(Screen::UninstallConfirm),
             "uninstall-yes" => {
                 if let Some((i, _)) = self.installed.clone() {
-                    match inst::uninstall(&i, &self.places) {
+                    match inst::uninstall(&i, &self.places, &setup_core::uninstall::chosen_save_folders(&self.paths, &self.per_game_saves())) {
                         Ok(()) => {
                             self.toast(format!("{} is uninstalled.", i.name));
                             self.remove_installed_from_steam(&i);
