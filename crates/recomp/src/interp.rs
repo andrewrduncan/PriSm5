@@ -292,6 +292,9 @@ thread_local! {
     /// Set when the guest reads the clock or asks what the CPU is: what follows can't be
     /// compared with another process (or with Rosetta, whose CPU is another).
     pub static READ_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Bytes written whose value Rosetta leaves undefined (`fxsave`'s and `fnstenv`'s
+    /// last-instruction pointers: it doesn't write them): set by those instructions, for tests.
+    pub static UNDEFINED: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub fn exec(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
@@ -318,6 +321,7 @@ pub fn exec(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
             let mut b = [0u8; 416];
             b[0..160].copy_from_slice(&cpu.x87);
             b[6..24].fill(0);
+            UNDEFINED.with(|u| u.borrow_mut().push((a + 6, a + 24)));
             b[24..28].copy_from_slice(&cpu.mxcsr.to_le_bytes());
             b[28..32].copy_from_slice(&0xffffu32.to_le_bytes());
             for (k, x) in cpu.xmm.iter().enumerate() {
@@ -654,6 +658,7 @@ pub fn exec(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
             e[4..6].copy_from_slice(&x.fsw.to_le_bytes());
             e[8..10].copy_from_slice(&x.full_tags().to_le_bytes());
             wr(addr, &e);
+            UNDEFINED.with(|u| u.borrow_mut().push((addr + 12, addr + 28)));
             x.fcw |= 0x3f;
             x.f = x.fsw & fl::C1;
         }

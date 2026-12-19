@@ -53,10 +53,44 @@ mod oracle {
     /// got home only with what was kept here).
     pub const CLOBBERED: i32 = 0x100;
 
+    unsafe extern "C" {
+        /// Sets the thread's `gs` base (its pthread TSD base, on macOS).
+        fn _thread_set_tsd_base(base: *mut libc::c_void);
+    }
+    /// This thread's own `gs` base (set once), and the called code's while it runs (0: none).
+    static HOST_GS: AtomicU64 = AtomicU64::new(0);
+    static GUEST_GS: AtomicU64 = AtomicU64::new(0);
+
+    /// The thread's TSD base: where a pthread key's value is, less the key's slot.
+    fn find_host_gs() -> u64 {
+        unsafe {
+            let mut k: libc::pthread_key_t = 0;
+            assert_eq!(libc::pthread_key_create(&mut k, None), 0);
+            const MARK: u64 = 0x5eed_0bad_c0de_1234;
+            libc::pthread_setspecific(k, MARK as *const _);
+            let me = libc::pthread_self() as *const u64;
+            let i = (0..4096).find(|&i| *me.add(i) == MARK).expect("finding the thread's TSD");
+            libc::pthread_setspecific(k, std::ptr::null());
+            me.add(i) as u64 - 8 * k as u64
+        }
+    }
+
+    fn set_gs(b: u64) {
+        unsafe { _thread_set_tsd_base(b as *mut _) };
+    }
+
     /// A signal in a called function: recorded, and the function left through the way back.
     extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+        // (The host's own `gs` first: the called code may have had its thread pointer there.)
+        let guest_gs = GUEST_GS.load(Ordering::SeqCst);
+        if guest_gs != 0 {
+            set_gs(HOST_GS.load(Ordering::SeqCst));
+        }
         // A first write to the module's data: noted, and done.
         if (sig == libc::SIGSEGV || sig == libc::SIGBUS) && recomp::dirty::on_fault(unsafe { (*info).si_addr } as u64) {
+            if guest_gs != 0 {
+                set_gs(guest_gs);
+            }
             return;
         }
         if !RUNNING.load(Ordering::SeqCst) {
@@ -86,12 +120,14 @@ mod oracle {
                 *(HOST_RSP as *mut u64) = rsp;
                 *(HOST_MXCSR as *mut u32) = GOOD_MXCSR.load(Ordering::SeqCst) as u32;
                 STOPPED_BY.fetch_or(CLOBBERED, Ordering::SeqCst);
+                GUEST_GS.store(0, Ordering::SeqCst);
                 (*mc).__ss.__rip = BACK;
                 return;
             }
             STOPPED_BY.store(sig, Ordering::SeqCst);
             STOPPED_AT.store((*mc).__ss.__rip, Ordering::SeqCst);
             FAULT_ADDR.store((*info).si_addr as u64, Ordering::SeqCst);
+            GUEST_GS.store(0, Ordering::SeqCst);
             (*mc).__ss.__rip = BACK;
         }
     }
@@ -203,6 +239,7 @@ mod oracle {
             let p = libc::mmap(TEST_MEM as *mut _, SPAN, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED, -1, 0);
             assert_eq!(p as u64, TEST_MEM, "mapping the test window");
         }
+        HOST_GS.store(find_host_gs(), Ordering::SeqCst);
         let (entry, back) = stubs();
         let put = |at: u64, b: &[u8]| unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), at as *mut u8, b.len()) };
         put(STUB, &entry);
@@ -326,7 +363,17 @@ mod oracle {
                     recomp::dirty::arm();
                     RUNNING.store(true, Ordering::SeqCst);
                     set_timer(timeout_ms);
+                    // The call's thread pointer in `gs` (the image has `gs:` for `fs:`).
+                    let tp = u64::from_le_bytes(c[off::FS_BASE as usize..off::FS_BASE as usize + 8].try_into().unwrap());
+                    if tp != 0 {
+                        GUEST_GS.store(tp, Ordering::SeqCst);
+                        set_gs(tp);
+                    }
                     run();
+                    if tp != 0 {
+                        GUEST_GS.store(0, Ordering::SeqCst);
+                        set_gs(HOST_GS.load(Ordering::SeqCst));
+                    }
                     set_timer(0);
                     RUNNING.store(false, Ordering::SeqCst);
                     if STOPPED_BY.load(Ordering::SeqCst) & CLOBBERED == 0 {

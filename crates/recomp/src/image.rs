@@ -20,6 +20,10 @@ pub struct Image {
     pub relocs: Vec<Reloc>,
     /// The module's defined symbols with a value: (name, address).
     pub symbols: Vec<(String, u64)>,
+    /// The module's initialization and finalization functions (`DT_INIT`, `DT_FINI`).
+    pub init: Vec<u64>,
+    /// The functions, where given rather than read from `.eh_frame` (code built in tests).
+    pub function_list: Option<Vec<(u64, u64)>>,
 }
 
 /// A relocation: the 64-bit word at `offset` becomes `addend` plus the image's base
@@ -76,8 +80,9 @@ impl Image {
                 _ => {}
             }
         }
-        let (mut relocs, mut symbols) = (Vec::new(), Vec::new());
+        let (mut relocs, mut symbols, mut init) = (Vec::new(), Vec::new(), Vec::new());
         if let Ok(d) = m.dynamic() {
+            init.extend(d.init.iter().chain(d.fini.iter()).copied());
             for r in d.relas.iter().chain(d.plt_relas.iter()) {
                 use sce_elf::reloc;
                 let sym = d.symbols.get(r.sym());
@@ -94,11 +99,14 @@ impl Image {
                 }
             }
         }
-        Ok(Image { bytes: img, code, entry: m.ehdr.e_entry, eh_frame_hdr: eh, writable, relocs, symbols })
+        Ok(Image { bytes: img, code, entry: m.ehdr.e_entry, eh_frame_hdr: eh, writable, relocs, symbols, init, function_list: None })
     }
 
     /// The functions `.eh_frame` describes, `[start, end)` each, sorted.
     pub fn functions(&self) -> Result<Vec<(u64, u64)>, String> {
+        if let Some(f) = &self.function_list {
+            return Ok(f.clone());
+        }
         let Some(hdr) = self.eh_frame_hdr else { return Ok(Vec::new()) };
         let view = crate::ehframe::Image { base: 0, bytes: &self.bytes };
         let mut f = crate::ehframe::function_ranges(&view, hdr)?;

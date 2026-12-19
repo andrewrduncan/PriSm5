@@ -12,7 +12,7 @@ use crate::exec::run_at;
 use crate::image::Image;
 use crate::state::{Cpu, FN_EXIT, FN_IMAGE, FN_IMPORT, FN_WINDOW, FN_WINDOW_SIZE, TEST_MEM};
 use crate::translate::{Translation, translate};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 unsafe extern "C" {
 }
@@ -89,64 +89,49 @@ pub fn load(img: Image, oracle: &mut Oracle) -> Result<Loaded, String> {
     map(page, 0x4000, libc::PROT_READ | libc::PROT_WRITE, 0);
     unsafe { std::ptr::copy_nonoverlapping([0x0fu8, 0x0b].as_ptr(), FN_IMPORT as *mut u8, 2) };
     crate::rt::unregister(FN_IMAGE);
-    crate::rt::register(crate::rt::Loaded { base: FN_IMAGE, span: tr.blob_offset, code: code_at, entries: tr.entries.clone(), code_len: 4 * tr.code.len() as u64, stubs: tr.stubs });
+    crate::rt::register(crate::rt::Loaded { base: FN_IMAGE, span: tr.blob_offset, code: code_at, entries: tr.entries.clone(), code_len: 4 * tr.code.len() as u64, stubs: tr.stubs, pcmap: tr.pcmap.clone() });
     crate::rt::special(FN_EXIT, code_at + 4 * tr.stubs.exit as u64);
     crate::exec::add_guest_code(code_at, code_at + code_len as u64);
     crate::dirty::track(&img.writable.iter().map(|&(a, b)| (FN_IMAGE + a, FN_IMAGE + b)).collect::<Vec<_>>());
-    oracle.load_image(&bytes, &img.writable).map_err(|e| format!("oracle: {e}"))?;
+    let mut for_oracle = bytes.clone();
+    fs_as_gs(&img, &mut for_oracle);
+    oracle.load_image(&for_oracle, &img.writable).map_err(|e| format!("oracle: {e}"))?;
     // (Code reading past its image reads the translation here: the same there.)
     let blob: Vec<u8> = tr.code.iter().flat_map(|w| w.to_le_bytes()).collect();
     oracle.mirror(code_at, &blob).map_err(|e| format!("oracle: {e}"))?;
     Ok(Loaded { img, tr, pristine: bytes, lookup: crate::rt::new_lookup() })
 }
 
-/// Functions whose code, or the code they call directly, uses `fs` (thread-local storage):
-/// the oracle can't give them a thread pointer.
-fn uses_fs(img: &Image) -> HashSet<u64> {
-    use iced_x86::{FlowControl, Register};
-    let funcs = img.functions().unwrap_or_default();
-    // Pointers the loader puts in the image (calls through them, `call [rip+X]`, are followed).
-    let slots: HashMap<u64, u64> = img.relocs.iter().filter_map(|r| match r.symbol {
-        None => Some((r.offset, r.addend as u64)),
-        Some(Some(a)) => Some((r.offset, a.wrapping_add(r.addend as u64))),
-        _ => None,
-    }).collect();
-    let mut calls: HashMap<u64, Vec<u64>> = HashMap::new();
-    let mut tainted = HashSet::new();
-    for &(s, e) in &funcs {
+/// The image as the oracle runs it: every `fs:` prefix made `gs:` (the same length). macOS
+/// gives an x86 process no way to set `fs`, but the oracle can point `gs` at the call's thread
+/// pointer (`Cpu::fs_base`) while the call runs.
+fn fs_as_gs(img: &Image, bytes: &mut [u8]) {
+    use iced_x86::Register;
+    for (s, e) in img.functions().unwrap_or_default() {
         let mut d = iced_x86::Decoder::with_ip(64, &img.bytes[s as usize..e as usize], s, iced_x86::DecoderOptions::NONE);
-        let mut out = Vec::new();
         while d.can_decode() {
             let i = d.decode();
-            if i.segment_prefix() == Register::FS || i.memory_segment() == Register::FS {
-                tainted.insert(s);
+            if i.segment_prefix() != Register::FS {
+                continue;
             }
-            if matches!(i.flow_control(), FlowControl::IndirectCall | FlowControl::IndirectBranch) && i.is_ip_rel_memory_operand() {
-                if let Some(&t) = slots.get(&i.memory_displacement64()) {
-                    out.push(t);
+            // The legacy prefixes come first (REX, VEX or the opcode after them).
+            for k in i.ip()..i.next_ip() {
+                match bytes[k as usize] {
+                    0x64 => {
+                        bytes[k as usize] = 0x65;
+                        break;
+                    }
+                    0x26 | 0x2e | 0x36 | 0x3e | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3 => {}
+                    _ => break,
                 }
             }
-            if matches!(i.flow_control(), FlowControl::Call | FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch) {
-                let t = i.near_branch_target();
-                if t < s || t >= e {
-                    out.push(t);
-                }
-            }
-        }
-        calls.insert(s, out);
-    }
-    loop {
-        let before = tainted.len();
-        for (f, cs) in &calls {
-            if !tainted.contains(f) && cs.iter().any(|c| tainted.contains(c)) {
-                tainted.insert(*f);
-            }
-        }
-        if tainted.len() == before {
-            return tainted;
         }
     }
 }
+
+/// Where the thread pointer of a call is (`fs:0` holds it): in the window's second half, under
+/// the stack, with room below it for static TLS.
+const TP: u64 = FN_WINDOW + 0x1_4000;
 
 /// A random state for a call: arguments that are pointers into the window, small numbers or
 /// anything; the window random with zeros sprinkled (strings end); the stack in the window's top
@@ -175,6 +160,9 @@ fn arrange(rng: &mut Rng) -> (Cpu, Vec<u8>) {
             *b = 0;
         }
     }
+    cpu.fs_base = TP;
+    let o = (TP - FN_WINDOW) as usize;
+    w[o..o + 8].copy_from_slice(&TP.to_le_bytes());
     let rsp = FN_WINDOW + FN_WINDOW_SIZE as u64 - 0x800 - 8;
     cpu.gpr[4] = rsp;
     let o = (rsp - FN_WINDOW) as usize;
@@ -242,7 +230,6 @@ fn compare(end: End, want: &Cpu, got: &Cpu, ww: &[u8], gw: &[u8], wh: u64, gh: u
 #[derive(Default)]
 pub struct Report {
     pub functions: usize,
-    pub skipped_fs: usize,
     pub calls: usize,
     /// Calls that ended the same way in both with the same state, by how they ended.
     pub same: BTreeMap<String, usize>,
@@ -269,7 +256,9 @@ pub struct Report {
 /// A new oracle with the module loaded as [`load`] loads it.
 fn restart(l: &Loaded, oracle: &mut Oracle, base_ms: i64) -> Result<(), String> {
     oracle.respawn().map_err(|e| e.to_string())?;
-    oracle.load_image(&l.pristine, &l.img.writable).map_err(|e| e.to_string())?;
+    let mut for_oracle = l.pristine.clone();
+    fs_as_gs(&l.img, &mut for_oracle);
+    oracle.load_image(&for_oracle, &l.img.writable).map_err(|e| e.to_string())?;
     let blob: Vec<u8> = l.tr.code.iter().flat_map(|w| w.to_le_bytes()).collect();
     oracle.mirror(FN_IMAGE + l.tr.blob_offset, &blob).map_err(|e| e.to_string())?;
     oracle.set_timeout(base_ms as u64).map_err(|e| e.to_string())
@@ -294,15 +283,10 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, skip: usize, limit: usize, state
     }
     let mut rep = Report::default();
     let mut shown = 0;
-    let fs = uses_fs(&l.img);
     let names: HashMap<u64, &str> = l.img.symbols.iter().map(|(n, a)| (*a, n.as_str())).collect();
     let funcs = l.img.functions().unwrap_or_default();
     let window = unsafe { std::slice::from_raw_parts_mut(FN_WINDOW as *mut u8, FN_WINDOW_SIZE) };
     for &(f, _) in funcs.iter().filter(|f| only.is_none_or(|o| o == f.0)).skip(skip).take(limit) {
-        if fs.contains(&f) {
-            rep.skipped_fs += 1;
-            continue;
-        }
         rep.functions += 1;
         // (Each function's states from the seed and its address: one can be rerun alone.)
         let mut rng = Rng((seed.wrapping_mul(0xd1b5_4a32_d192_ed03) ^ f.wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1);
@@ -365,6 +349,7 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, skip: usize, limit: usize, state
             unsafe { libc::setitimer(libc::ITIMER_REAL, &t, std::ptr::null_mut()) };
             crate::f80::ROSETTA_DIFFERS.set(false);
             crate::interp::READ_HOST.set(false);
+            crate::interp::UNDEFINED.with(|u| u.borrow_mut().clear());
             let t1 = std::time::Instant::now();
             crate::dirty::arm();
             let r = run_at(&mut got, FN_IMAGE + l.tr.blob_offset + 4 * l.tr.stubs.enter as u64);
@@ -464,6 +449,16 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, skip: usize, limit: usize, state
                 }
                 continue;
             }
+            // (Bytes Rosetta doesn't write, taken as x86 left them.)
+            crate::interp::UNDEFINED.with(|u| {
+                for &(a, b) in u.borrow().iter() {
+                    let (lo, hi) = (a.max(FN_WINDOW), b.min(FN_WINDOW + FN_WINDOW_SIZE as u64));
+                    if lo < hi {
+                        let (lo, hi) = ((lo - FN_WINDOW) as usize, (hi - FN_WINDOW) as usize);
+                        window[lo..hi].copy_from_slice(&ww[lo..hi]);
+                    }
+                }
+            });
             let d = if matches!(wend, End::Returned | End::Import) { compare(wend, &want, &got, &ww, window, wh, gh) } else { Vec::new() };
             // Where we did something Rosetta is known to get wrong, a difference is its.
             if !d.is_empty() && crate::f80::ROSETTA_DIFFERS.get() {
@@ -476,6 +471,10 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, skip: usize, limit: usize, state
                 eprintln!("  stack {:02x?}", &w[(cpu.gpr[4] - FN_WINDOW) as usize..(cpu.gpr[4] - FN_WINDOW) as usize + 40]);
                 eprintln!("x86:  rflags {:#x} x87 {:02x?}", want.rflags, &want.x87[0..8]);
                 eprintln!("ours: rflags {:#x} x87 {:02x?}", got.rflags, &got.x87[0..8]);
+                if let Some(p) = ww.iter().zip(window.iter()).position(|(a, b)| a != b) {
+                    let (a, b) = (p & !15, (p + 48).min(ww.len()));
+                    eprintln!("  window at {:#x}\n  x86  {:02x?}\n  ours {:02x?}", FN_WINDOW + a as u64, &ww[a..b], &window[a..b]);
+                }
             }
             if d.is_empty() {
                 *rep.same.entry(format!("{wend:?}")).or_default() += 1;

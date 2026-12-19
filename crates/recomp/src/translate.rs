@@ -85,6 +85,9 @@ pub struct Stubs {
     pub exit: u32,
     /// A trap: what an address no translation covers resolves to.
     pub fail: u32,
+    /// A `ret` whose guest address isn't the one its host-stack pair expects: T0 = the guest
+    /// address returned to, T1 = it xor the pair's.
+    pub ret_miss: u32,
 }
 
 #[derive(Default, Debug)]
@@ -173,17 +176,78 @@ fn writer(f: &mut InstructionInfoFactory, insns: &[Instruction], from: usize, r:
     (from.saturating_sub(n)..from).rev().find(|&m| writes(f, &insns[m], r))
 }
 
+/// The instructions whose write of `r` reaches `insns[at]` along the unit's control flow
+/// (direct branches, falling through, and the jump-table edges `tables` known, (jump,
+/// target) positions), or None when the register may also hold what it held on entering the
+/// unit (an instruction nothing known leads to is reached), or more than `limit` instructions
+/// are walked.
+fn reaching(f: &mut InstructionInfoFactory, insns: &[Instruction], at: usize, r: Register, limit: usize, tables: &[(usize, usize)]) -> Option<Vec<usize>> {
+    let pos: HashMap<u64, usize> = insns.iter().enumerate().map(|(k, i)| (i.ip(), k)).collect();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); insns.len()];
+    for (k, i) in insns.iter().enumerate() {
+        if k + 1 < insns.len() && can_fall_through(i) {
+            preds[k + 1].push(k);
+        }
+        if matches!(i.flow_control(), FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch)
+            && let Some(&t) = pos.get(&i.near_branch_target())
+        {
+            preds[t].push(k);
+        }
+    }
+    for &(j, t) in tables {
+        preds[t].push(j);
+    }
+    let mut seen = vec![false; insns.len()];
+    let mut work: Vec<usize> = preds[at].clone();
+    let mut out = Vec::new();
+    let mut walked = 0;
+    if at == 0 {
+        return None;
+    }
+    while let Some(n) = work.pop() {
+        if std::mem::replace(&mut seen[n], true) {
+            continue;
+        }
+        walked += 1;
+        if walked > limit {
+            return None;
+        }
+        if writes(f, &insns[n], r) {
+            out.push(n);
+            continue;
+        }
+        if n == 0 {
+            return None;
+        }
+        if preds[n].is_empty() {
+            // (Alignment padding falling into code is reached from nowhere: dead.)
+            if matches!(insns[n].mnemonic(), Mnemonic::Nop | Mnemonic::Int3) {
+                continue;
+            }
+            return None;
+        }
+        work.extend_from_slice(&preds[n]);
+    }
+    Some(out)
+}
+
 /// A jump table's targets, for the indirect jump `insns[k]`: the shapes compilers emit,
 /// position-independent (`lea b, [rip+T]` ... `movsxd x, [b+i*4]; add x, b; jmp x`, either
 /// register the sum) or absolute (`jmp [T+i*8]`, `mov x, [b+i*8]; jmp x`, entries relocated).
 /// The bound comes from the `cmp i, N; ja` guarding it; without one, entries are read while
 /// they land on instructions. Every target must start an instruction of the unit.
-fn jump_table(insns: &[Instruction], k: usize, img: &Image, relative: &HashMap<u64, u64>, is_insn: &dyn Fn(u64) -> bool) -> Option<Vec<u64>> {
+///
+/// `any`: where the table's address can't be told, every table the unit could mean (each
+/// address it loads into the register): the addresses the jump may go to, not a table.
+fn jump_table(insns: &[Instruction], k: usize, img: &Image, relative: &HashMap<u64, u64>, is_insn: &dyn Fn(u64) -> bool, edges: &[(usize, usize)], any: bool) -> Option<Vec<u64>> {
     let f = &mut InstructionInfoFactory::new();
     let j = &insns[k];
     let same = |a: Register, b: Register| a != Register::None && b != Register::None && a.full_register() == b.full_register();
     // The load from the table: (its position, table register or None, index register, scale,
     // displacement, entries relative to the table).
+    // (And, for `movsxd x, [b+i*4]; add x, c`: c and where it is added, which must hold b's
+    // value.)
+    let mut addend: Option<(usize, Register)> = None;
     let load: (usize, Register, Register, u32, u64, bool) = if j.op0_kind() == OpKind::Memory {
         if j.memory_index() == Register::None || j.memory_index_scale() != 8 || j.is_ip_rel_memory_operand() {
             return None;
@@ -199,8 +263,11 @@ fn jump_table(insns: &[Instruction], k: usize, img: &Image, relative: &HashMap<u
             for (l, b) in [(x, r), (r, x)] {
                 if let Some(q) = writer(f, insns, w, l, 16) {
                     let m = &insns[q];
-                    if m.mnemonic() == Mnemonic::Movsxd && m.op1_kind() == OpKind::Memory && m.memory_index_scale() == 4 && same(m.memory_base(), b) {
-                        found = Some((q, b, m.memory_index(), 4, m.memory_displacement64(), true));
+                    if m.mnemonic() == Mnemonic::Movsxd && m.op1_kind() == OpKind::Memory && m.memory_index_scale() == 4 && m.memory_base() != Register::None && !m.is_ip_rel_memory_operand() {
+                        if !same(m.memory_base(), b) {
+                            addend = Some((w, b));
+                        }
+                        found = Some((q, m.memory_base(), m.memory_index(), 4, m.memory_displacement64(), true));
                         break;
                     }
                 }
@@ -213,17 +280,6 @@ fn jump_table(insns: &[Instruction], k: usize, img: &Image, relative: &HashMap<u
         }
     };
     let (at, base, index, scale, disp, pic) = load;
-    // The table's address.
-    let table = if base == Register::None {
-        disp
-    } else {
-        let w = writer(f, insns, at, base, 256)?;
-        let p = &insns[w];
-        if p.mnemonic() != Mnemonic::Lea || !p.is_ip_rel_memory_operand() {
-            return None;
-        }
-        p.memory_displacement64().wrapping_add(disp)
-    };
     // The bound: a compare of the index (or a register it was copied from) with an immediate,
     // and the jump past the table on it.
     let mut count = None;
@@ -257,39 +313,115 @@ fn jump_table(insns: &[Instruction], k: usize, img: &Image, relative: &HashMap<u
             idx.push(p.op1_register());
         }
     }
-    let entry = |n: u64| -> Option<u64> {
-        let at = table.checked_add(n * scale as u64)?;
-        if pic {
-            let b = img.bytes.get(at as usize..at as usize + 4)?;
-            Some(table.wrapping_add(i32::from_le_bytes(b.try_into().unwrap()) as i64 as u64))
-        } else {
-            relative.get(&at).copied()
-        }
-    };
-    let mut out = Vec::new();
-    match count {
-        Some(n) if n <= 1 << 16 => {
-            for e in 0..n {
-                let t = entry(e)?;
-                if !is_insn(t) {
+    // The table at `table`: its targets.
+    let targets = |table: u64| -> Option<Vec<u64>> {
+        let entry = |n: u64| -> Option<u64> {
+            let at = table.checked_add(n * scale as u64)?;
+            if pic {
+                let b = img.bytes.get(at as usize..at as usize + 4)?;
+                Some(table.wrapping_add(i32::from_le_bytes(b.try_into().unwrap()) as i64 as u64))
+            } else {
+                relative.get(&at).copied()
+            }
+        };
+        let mut out = Vec::new();
+        match count {
+            Some(n) if n <= 1 << 16 => {
+                for e in 0..n {
+                    let t = entry(e)?;
+                    if !is_insn(t) {
+                        return None;
+                    }
+                    out.push(t);
+                }
+            }
+            _ => {
+                for e in 0..4096 {
+                    match entry(e) {
+                        Some(t) if is_insn(t) => out.push(t),
+                        _ => break,
+                    }
+                }
+                if out.is_empty() {
                     return None;
                 }
-                out.push(t);
             }
         }
-        _ => {
-            for e in 0..4096 {
-                match entry(e) {
-                    Some(t) if is_insn(t) => out.push(t),
-                    _ => break,
-                }
-            }
-            if out.is_empty() {
-                return None;
-            }
+        Some(out)
+    };
+    if base == Register::None {
+        return targets(disp);
+    }
+    let value = |f: &mut InstructionInfoFactory, at: usize, r: Register, extra: &[(usize, usize)]| value_of(f, insns, at, r, extra, 4);
+    let checked = |f: &mut InstructionInfoFactory, b: u64, extra: &[(usize, usize)]| -> bool {
+        addend.is_none_or(|(w, c)| value(f, w, c, extra) == Some(b))
+    };
+    // The table's address in a register: the `lea r, [rip+T]` every write of it reaching the
+    // load is (set before a loop, say, or on each path; copied through other registers).
+    match value(f, at, base, edges) {
+        Some(b) if checked(f, b, edges) => return targets(b.wrapping_add(disp)),
+        Some(_) => return None,
+        None => {}
+    }
+    let lea_of = |p: &Instruction| (p.mnemonic() == Mnemonic::Lea && p.is_ip_rel_memory_operand()).then(|| p.memory_displacement64());
+    // Code the known flow doesn't reach on the way (reached through this very table, in a
+    // loop; or a landing pad, or a jump not resolved). Each address the unit loads into the
+    // register, tried: its table is the one if, with the table's own edges, the register holds
+    // that address at the load.
+    let loads: Vec<u64> = insns.iter().filter(|p| writes(f, p, base)).filter_map(lea_of).collect();
+    if any {
+        let mut all: Vec<u64> = loads.iter().filter_map(|&c| targets(c.wrapping_add(disp))).flatten().collect();
+        all.sort_unstable();
+        all.dedup();
+        return (!all.is_empty()).then_some(all);
+    }
+    let mut tried = HashSet::new();
+    for c in loads {
+        if !tried.insert(c) {
+            continue;
+        }
+        let Some(out) = targets(c.wrapping_add(disp)) else { continue };
+        let pos = |g: u64| insns.binary_search_by_key(&g, |x| x.ip()).ok();
+        let mut with: Vec<(usize, usize)> = edges.to_vec();
+        with.extend(out.iter().filter_map(|&g| pos(g)).map(|p| (k, p)));
+        if value(f, at, base, &with) == Some(c) && checked(f, c, &with) {
+            return Some(out);
         }
     }
-    Some(out)
+    // Else (the flow still not known) the nearest write before it in the code, as compilers
+    // place it.
+    let b = lea_of(&insns[writer(f, insns, at, base, 256)?])?;
+    if addend.is_some_and(|(w, c)| !same(c, base) && writer(f, insns, w, c, 256).and_then(|v| lea_of(&insns[v]).or_else(|| copy_of(&insns[v]).and_then(|r| writer(f, insns, v, r, 256).and_then(|u| lea_of(&insns[u]))))) != Some(b)) {
+        return None;
+    }
+    targets(b.wrapping_add(disp))
+}
+
+/// `mov r, s` (64-bit registers): s.
+fn copy_of(p: &Instruction) -> Option<Register> {
+    (p.mnemonic() == Mnemonic::Mov && p.op0_kind() == OpKind::Register && p.op1_kind() == OpKind::Register && p.op0_register().is_gpr64() && p.op1_register().is_gpr64()).then(|| p.op1_register())
+}
+
+/// The address register `r` holds at `insns[at]`: the `lea r, [rip+T]` (or a 64-bit copy of
+/// a register holding it, `depth` copies deep) every write of it reaching there is.
+fn value_of(f: &mut InstructionInfoFactory, insns: &[Instruction], at: usize, r: Register, edges: &[(usize, usize)], depth: u32) -> Option<u64> {
+    let ws = reaching(f, insns, at, r, 1 << 16, edges)?;
+    let mut t = None;
+    for w in ws {
+        let p = &insns[w];
+        let a = if p.mnemonic() == Mnemonic::Lea && p.is_ip_rel_memory_operand() {
+            p.memory_displacement64()
+        } else if let Some(s) = copy_of(p).filter(|_| depth > 0) {
+            value_of(f, insns, w, s, edges, depth - 1)?
+        } else {
+            return None;
+        };
+        if t.is_some_and(|t| t != a) {
+            return None;
+        }
+        t = Some(a);
+    }
+    t
 }
 
 /// One unit's analysis: its instructions, the flags live after each, its jump tables.
@@ -297,18 +429,32 @@ struct Analysed {
     insns: Vec<Instruction>,
     live_out: Vec<u64>,
     tables: HashMap<usize, Vec<u64>>,
+    /// Where the indirect jumps not resolved may go (each table the unit could mean): entry
+    /// points, for `dispatch` to find.
+    maybe: Vec<u64>,
 }
 
 fn analyse(insns: Vec<Instruction>, img: &Image, relative: &HashMap<u64, u64>, starts: &HashSet<u64>) -> Analysed {
     let n = insns.len();
     let pos = |ip: u64| insns.binary_search_by_key(&ip, |x| x.ip()).ok();
     let is_insn = |ip: u64| pos(ip).is_some();
-    let mut tables = HashMap::new();
-    for k in 0..n {
-        if insns[k].flow_control() == FlowControl::IndirectBranch {
-            if let Some(t) = jump_table(&insns, k, img, relative, &is_insn) {
+    // (Again while more are found: code reached only through one table can hold another's
+    // base.)
+    let mut tables: HashMap<usize, Vec<u64>> = HashMap::new();
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    loop {
+        let before = tables.len();
+        for k in 0..n {
+            if insns[k].flow_control() == FlowControl::IndirectBranch
+                && !tables.contains_key(&k)
+                && let Some(t) = jump_table(&insns, k, img, relative, &is_insn, &edges, false)
+            {
+                edges.extend(t.iter().filter_map(|&g| pos(g)).map(|p| (k, p)));
                 tables.insert(k, t);
             }
+        }
+        if tables.len() == before {
+            break;
         }
     }
     let uses: Vec<(u64, u64)> = insns.iter().map(flag_use).collect();
@@ -349,7 +495,16 @@ fn analyse(insns: Vec<Instruction>, img: &Image, relative: &HashMap<u64, u64>, s
             break;
         }
     }
-    Analysed { insns, live_out, tables }
+    let mut maybe = Vec::new();
+    for k in 0..n {
+        if insns[k].flow_control() == FlowControl::IndirectBranch
+            && !tables.contains_key(&k)
+            && let Some(t) = jump_table(&insns, k, img, relative, &is_insn, &edges, true)
+        {
+            maybe.extend(t);
+        }
+    }
+    Analysed { insns, live_out, tables, maybe }
 }
 
 /// Decodes from `seed` along every path (outside the functions `inside` covers): code reached
@@ -589,6 +744,7 @@ fn stubs(e: &mut Emitter) -> Stubs {
 
     // ret_miss: T0 = the guest address returned to, T1 = it xor the popped pair's.
     a.bind(e.ret_miss);
+    let ret_miss = a.len() as u32;
     let scan = a.label();
     a.eor(true, T1, T1, T0);
     a.add_imm(true, T2, T1, 1);
@@ -635,7 +791,7 @@ fn stubs(e: &mut Emitter) -> Stubs {
 
     let fail = a.len() as u32;
     a.brk(0x5e);
-    Stubs { dispatch, enter, exit, fail }
+    Stubs { dispatch, enter, exit, fail, ret_miss }
 }
 
 /// Translates every function of `img`.
@@ -719,6 +875,21 @@ pub fn translate(img: &Image) -> Result<Translation, String> {
             units.push(Unit::Range(s, end));
         }
     }
+    // Where the module can be entered from outside its code (its entry, init and fini, its
+    // symbols, the code addresses in its data): translated, as entry points, also where no
+    // function holds them.
+    let roots: Vec<u64> = std::iter::once(img.entry)
+        .chain(img.init.iter().copied())
+        .chain(img.symbols.iter().map(|s| s.1))
+        .chain(relative.values().copied())
+        .filter(|&r| in_code(r))
+        .collect();
+    for r in roots {
+        entries.insert(r);
+        if !inside(r) {
+            outside.push(r);
+        }
+    }
     let mut seen = HashSet::new();
     while let Some(t) = outside.pop() {
         let list = descend(img, t, &inside, &mut seen);
@@ -741,11 +912,6 @@ pub fn translate(img: &Image) -> Result<Translation, String> {
         if !kept.is_empty() {
             stats.extra_regions += 1;
             units.push(Unit::List(kept));
-        }
-    }
-    for r in relative.values() {
-        if in_code(*r) {
-            entries.insert(*r);
         }
     }
 
@@ -781,6 +947,10 @@ pub fn translate(img: &Image) -> Result<Translation, String> {
             for &t in ts {
                 em.label(t);
             }
+        }
+        for &t in &an.maybe {
+            table_entries.push(t);
+            em.label(t);
         }
         for (k, i) in an.insns.iter().enumerate() {
             if i.flow_control() == FlowControl::IndirectBranch && !an.tables.contains_key(&k) && i.is_ip_rel_memory_operand() {
