@@ -873,7 +873,9 @@ pub fn tsc() -> u64 {
         unsafe {
             std::arch::asm!("isb", "mrs {c}, cntvct_el0", "mrs {f}, cntfrq_el0", c = out(reg) cnt, f = out(reg) frq);
         }
-        ((cnt as u128 * 1_000_000_000) / frq as u128) as u64
+        // (The runtime's `hostarch::cycles` on ARM: the same formula, so the two clocks agree.)
+        let k = ((1_000_000_000u128 << 32) / frq as u128) as u64;
+        ((cnt as u128 * k as u128) >> 32) as u64
     }
     #[cfg(not(target_arch = "aarch64"))]
     {

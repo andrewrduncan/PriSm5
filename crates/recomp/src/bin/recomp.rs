@@ -115,6 +115,21 @@ fn dis(a: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `guestpc <game> <module> <hex offset>...`: the guest address each offset of the module's
+/// translated code (from the image base, as loaded: a host pc minus the base) comes from.
+fn guestpc(a: &[String]) -> Result<(), String> {
+    let img = recomp::image::Image::from_file(read_module(Path::new(&a[0]), &a[1])?)?;
+    let tr = recomp::translate::translate(&img)?;
+    for v in &a[2..] {
+        let o = u64::from_str_radix(v.trim_start_matches("0x"), 16).map_err(|e| e.to_string())?;
+        match o.checked_sub(tr.blob_offset).map(|c| tr.guest_of((c / 4) as u32)) {
+            Some(Some(g)) => println!("{o:#x}: guest {g:#x} (code +{:#x})", o - tr.blob_offset),
+            _ => println!("{o:#x}: not in the translated code"),
+        }
+    }
+    Ok(())
+}
+
 /// `hostdis <game> <module> <hexaddr> [count]`: the translation of `count` guest instructions
 /// from the address, each followed by its arm64 (through clang and llvm-objdump).
 fn hostdis(a: &[String]) -> Result<(), String> {
@@ -180,6 +195,7 @@ fn main() {
         Some("translate") if a.len() >= 2 => translate(&a[1..]),
         Some("dis") if a.len() >= 4 => dis(&a[1..]),
         Some("hostdis") if a.len() >= 4 => hostdis(&a[1..]),
+        Some("guestpc") if a.len() >= 4 => guestpc(&a[1..]),
         Some("relocs") if a.len() >= 3 => {
             let img = recomp::image::Image::from_file(read_module(Path::new(&a[1]), &a[2]).unwrap()).unwrap();
             let at = a.get(3).and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
@@ -200,6 +216,7 @@ fn main() {
             "       recomp fntest <game> [--module M] [--skip N] [--limit N] [--states N] [--seed N] [--only ADDR]",
             "       recomp dis <game> <module> <hex address> [count] [back]",
             "       recomp hostdis <game> <module> <hex address> [count]",
+            "       recomp guestpc <game> <module> <hex offset of translated code>...",
             "       recomp relocs <game> <module> [hex offset]",
             "env: RECOMP_DUMP, RECOMP_TIME, RECOMP_TIMEOUT_MS, RECOMP_PROGRESS (fntest); RECOMP_X87_SEED (difftest)",
         ]

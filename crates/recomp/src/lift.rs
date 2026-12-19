@@ -8,7 +8,9 @@
 //! not write are kept even where the arm64 code would disturb them.
 //!
 //! Memory order: guest loads are `ldapr` and stores `stlr` (x86's order), except accesses
-//! through `rsp`, which are the thread's own stack.
+//! through `rsp`, which are the thread's own stack. Accesses with no ordered form (vectors,
+//! x87 and others done by the interpreter) take barriers instead: `dmb ishst` before a store
+//! (after the stores before it), `dmb ishld` after a load (before the accesses after it).
 
 use crate::a64::{AtomicOp, Asm, Cond, Shift, Size, ZR};
 use crate::state::{flag, host, off};
@@ -468,14 +470,59 @@ impl<'a> Lifter<'a> {
         self.a.rmif(T4, 28, mask);
     }
 
+    /// Whether `i` has a vector register operand (`lift_vector`'s: its memory accesses are
+    /// plain).
+    fn is_vector(i: &Instruction) -> bool {
+        (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Register && { let r = i.op_register(k); r.is_xmm() || r.is_ymm() || r.is_mm() })
+    }
+
+    /// Whether `i` reads and writes memory other than the stack's (`rsp`-based) in accesses
+    /// that are not ordered themselves (`is_vector`'s, or the interpreter's).
+    fn unordered_access(i: &Instruction) -> (bool, bool) {
+        let mem = (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory);
+        if !mem || i.mnemonic() == Mnemonic::Lea || matches!(i.mnemonic(), Mnemonic::Prefetchnta | Mnemonic::Prefetcht0 | Mnemonic::Prefetcht1 | Mnemonic::Prefetcht2 | Mnemonic::Prefetchw) {
+            return (false, false);
+        }
+        if i.memory_base() == Register::RSP && i.memory_index() == Register::None && i.segment_prefix() != Register::FS && i.segment_prefix() != Register::GS {
+            return (false, false);
+        }
+        thread_local! {
+            static INFO: std::cell::RefCell<iced_x86::InstructionInfoFactory> = std::cell::RefCell::new(iced_x86::InstructionInfoFactory::new());
+        }
+        INFO.with(|f| {
+            let mut f = f.borrow_mut();
+            let (mut r, mut w) = (false, false);
+            for m in f.info(i).used_memory() {
+                use iced_x86::OpAccess as A;
+                match m.access() {
+                    A::Read | A::CondRead => r = true,
+                    A::Write | A::CondWrite => w = true,
+                    A::ReadWrite | A::ReadCondWrite => {
+                        r = true;
+                        w = true;
+                    }
+                    _ => {}
+                }
+            }
+            (r, w)
+        })
+    }
+
     // --- Instructions -------------------------------------------------------------------
 
     /// Translates one instruction (not a branch, call or return).
     pub fn lift(&mut self, i: &Instruction) -> R<()> {
         use Mnemonic as M;
         if crate::interp::supports(i) {
+            let (reads, writes) = Self::unordered_access(i);
+            if writes {
+                self.a.dmb_ishst();
+            }
             let pc = self.guest_pc;
             crate::glue::call_host_with(self.a, off::INTERP, |a| guest_addr(a, 1, i.ip(), pc));
+            if reads {
+                self.a.dmb_ishld();
+            }
             return Ok(());
         }
         if Self::is_string(i) {
@@ -487,7 +534,14 @@ impl<'a> Lifter<'a> {
         if i.has_lock_prefix() || (i.mnemonic() == M::Xchg && i.op_kind(0) == OpKind::Memory) || (i.mnemonic() == M::Xchg && i.op_kind(1) == OpKind::Memory) {
             return self.atomic(i);
         }
+        let (reads, writes) = if Self::is_vector(i) { Self::unordered_access(i) } else { (false, false) };
+        if writes {
+            self.a.dmb_ishst();
+        }
         if let Some(r) = self.lift_vector(i) {
+            if reads && r.is_ok() {
+                self.a.dmb_ishld();
+            }
             return r;
         }
         match i.mnemonic() {

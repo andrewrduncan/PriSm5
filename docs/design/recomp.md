@@ -282,10 +282,12 @@ back (`glue::call_host`, the path HLE bridges will use too).
      the host with 8 arguments, a double, and nested calls back); the loader translating each
      module as it loads it, placed above 1 TiB; imports bound to bridges; `call_guest` and
      guest threads through `native::call`, a `Cpu` each with `fs_base` the thread pointer;
-     unaligned accesses and register views in the signal handler; fibers. Demon's Souls runs
-     natively through its startup to rendering (485 flips in the first 20 s), then its GPU
-     queues wait on each other (to find: a GPU label not written).
-   - Next: the translation cached on disk per title; translating code reached at run time
+     unaligned accesses and register views in the signal handler; fibers; `rdtsc` and the
+     runtime's cycle counter one clock (the generic timer in nanoseconds: the title had been
+     told the counter's 24 MHz while reading nanoseconds, and its GPU queues deadlocked).
+     **Demon's Souls reaches gameplay natively** (`run-to-gameplay.py`, 108 s), rendering
+     right, at 9 fps (x86 under Rosetta: 27).
+   - Next: performance (profile where native time goes); the translation cached on disk per title; translating code reached at run time
      that the analysis missed; `pthread_exit`; guest exceptions; variadic HLE functions. The
      title-specific hooks (`titlefix`, the `sysv64` register-snapshot hooks) stay x86-only.
 5. **Demon's Souls to gameplay natively**, then performance.

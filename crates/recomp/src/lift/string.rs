@@ -2,8 +2,9 @@
 //!
 //! The direction flag lives in the `Cpu` block (it changes rarely: cld/std), so each
 //! instruction reads it for its step. A repeated instruction loops with rcx counting down;
-//! its accesses are not ordered among themselves (x86's fast strings are not either), with a
-//! barrier after the loop for the stores.
+//! its accesses are not ordered among themselves (x86's fast strings are not either), with
+//! barriers around the loop: before it for the stores before it, after it for the accesses
+//! after it.
 
 use super::{Addr, Lifter, R, T0, T1, T2, T5, gpr, unsupported};
 use crate::a64::{Cond, Size};
@@ -38,6 +39,10 @@ impl Lifter<'_> {
         self.a.sub(true, T5, T2, T5);
         let top = self.a.label();
         let done = self.a.label();
+        let stores = !compare && !matches!(m, M::Lodsb | M::Lodsw | M::Lodsd | M::Lodsq);
+        if rep && stores {
+            self.a.dmb_ishst();
+        }
         self.a.bind(top);
         if rep {
             self.a.cbz(true, rcx, done);
@@ -99,8 +104,11 @@ impl Lifter<'_> {
             }
             self.a.b(top);
             self.a.bind(done);
-            if !compare && !matches!(m, M::Lodsb | M::Lodsw | M::Lodsd | M::Lodsq) {
+            // (Stos only stores: its stores before later ones. The others also load.)
+            if matches!(m, M::Stosb | M::Stosw | M::Stosd | M::Stosq) {
                 self.a.dmb_ishst();
+            } else {
+                self.a.dmb_ish();
             }
         } else {
             self.a.bind(done);
