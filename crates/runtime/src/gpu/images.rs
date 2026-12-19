@@ -153,6 +153,13 @@ fn a_memo_for_one_call_misses_apart_from_generation_moves() {
     assert_eq!(m.miss(&t, 6, false), 2);
 }
 
+/// Memos of views onto a GPU-written image at the T#'s address under another key hold like the
+/// image's own (`DS_MEMO_GPU_ALIAS=0`: made for one call, as before).
+fn memo_gpu_alias() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_MEMO_GPU_ALIAS").ok().as_deref() != Some("0"))
+}
+
 /// `DS_CMP_ALWAYS=1` (diagnosis): comparison samplers always pass (`ImageCache::sampler`).
 fn cmp_always() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -12855,7 +12862,13 @@ impl Images {
         let found = key.and_then(|k| self.lookup(&k, false)).and_then(|(k, _)| self.map.get(&k)).filter(|i| i.image == r.1);
         let region = found.and_then(|i| i.source_gen);
         let live = found.is_some_and(|i| self.rewritten.get(&i.key).is_some_and(|w| w.live(frame)));
-        let stale = live || found.is_none() || region.is_some() && !region.zip(region_before).is_some_and(|(a, b)| std::ptr::eq(a, b));
+        // A view onto a GPU-written image at the T#'s own address under another key (a format
+        // alias of a render target): no region to watch, and none needed, as for the GPU-written
+        // image's own key; the memo keeps to GPU_IMAGES_GEN and the address's `base_gen`, which
+        // every change of such an image moves. (Made for one call before: ~215 full lookups a
+        // flip under the lock in GTA VI, bud1.)
+        let gpu_alias = found.is_none() && memo_gpu_alias() && self.by_base.get(&t.base).is_some_and(|ks| ks.iter().any(|k| self.map.get(k).is_some_and(|i| i.image == r.1 && i.gpu_written)));
+        let stale = live || (found.is_none() && !gpu_alias) || region.is_some() && !region.zip(region_before).is_some_and(|(a, b)| std::ptr::eq(a, b));
         let m = ViewMemo { frame, gpu_gen, base_gen: bgen, region, region_gen: rgen, stale, view: r.0, image: r.1, used: r.2 };
         if self.view_memo.len() >= MEMO_CAP {
             self.view_memo.clear();
