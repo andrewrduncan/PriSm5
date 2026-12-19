@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 216] = [
+    static ALL: [Tunable; 217] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -263,6 +263,7 @@ pub mod tune {
         Tunable { name: "mirror_still", env: "DS_MIRROR_STILL", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "noop_ps", env: "DS_NOOP_PS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_chunk", env: "DS_PAR_CHUNK", default: 16, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_wake", env: "DS_PAR_WAKE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -442,12 +443,22 @@ pub mod tune {
         (get(PAR_CHUNK) as usize).clamp(2, 64)
     }
 
+    /// A parallel run wakes the one thread its step is for (`par::Run::direct`): the worker
+    /// whose chunk's turn came, each on a word of its own, and the command processor only for
+    /// a chunk it has to act on (one that stopped, or the run's last). 0: every step wakes all
+    /// the run's waiters through its condition variable, one after another. Read once a run.
+    #[inline]
+    pub fn par_wake() -> bool {
+        get(PAR_WAKE) != 0
+    }
+
     /// Their places in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
     const GPU_CLOCK: usize = 211;
     const RT_HW: usize = 212;
     const MIRROR_STILL: usize = 213;
     const NOOP_PS: usize = 214;
     const PAR_CHUNK: usize = 215;
+    const PAR_WAKE: usize = 216;
 
     #[cfg(test)]
     #[test]
@@ -457,6 +468,7 @@ pub mod tune {
         assert_eq!(ALL[MIRROR_STILL].name, "mirror_still");
         assert_eq!(ALL[NOOP_PS].name, "noop_ps");
         assert_eq!(ALL[PAR_CHUNK].name, "par_chunk");
+        assert_eq!(ALL[PAR_WAKE].name, "par_wake");
     }
 
     /// Label promises (`Cp::wait`).

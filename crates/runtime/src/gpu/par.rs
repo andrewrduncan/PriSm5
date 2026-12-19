@@ -31,7 +31,7 @@
 
 use super::cp::{ChunkState, Cp};
 use parking_lot::{Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Whole synchronization-free graphics runs on workers, including their first chunk.
@@ -219,6 +219,26 @@ pub struct Run {
     pub stale_writes: Mutex<Vec<super::parstale::Write>>,
     /// A held run's chunks recorded (posted in any order: `collect_held`).
     recorded: Vec<AtomicBool>,
+    /// Its steps wake the thread they are for (`tune par_wake`, as it was when the run was
+    /// made): chunk i's worker sleeps on `gates[i]`, moved when its turn comes or the run is
+    /// cancelled, the command processor on `main_gate`, moved when a chunk it has to act on is
+    /// posted. (Through the condition variable every post and every turn woke all the run's
+    /// sleepers, each behind the one before it on the run's lock: the worker whose turn it was
+    /// woke last as often as first, and the command processor once a chunk.)
+    direct: bool,
+    gates: Vec<AtomicU32>,
+    main_gate: AtomicU32,
+}
+
+/// Sleeps while `word` is `seen` (at most `ms`): false when the time ran out.
+fn sleep_on(word: &AtomicU32, seen: u32, ms: u32) -> bool {
+    unsafe { crate::platform::os::Win32::System::Threading::WaitOnAddress(word as *const AtomicU32 as *const core::ffi::c_void, &seen as *const u32 as *const core::ffi::c_void, 4, ms) != 0 }
+}
+
+/// Moves `word` and wakes its sleepers (`sleep_on`).
+fn wake_on(word: &AtomicU32) {
+    word.fetch_add(1, Ordering::AcqRel);
+    unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll(word as *const AtomicU32 as *const core::ffi::c_void) };
 }
 
 /// Run ids (`Run::id`; 0: none).
@@ -258,6 +278,27 @@ impl Run {
             writes: Default::default(),
             stale_writes: Default::default(),
             recorded: (0..n).map(|_| AtomicBool::new(false)).collect(),
+            direct: super::tune::par_wake(),
+            gates: (0..n).map(|_| AtomicU32::new(0)).collect(),
+            main_gate: AtomicU32::new(0),
+        }
+    }
+
+    /// The command processor's sleep until `ready` (`direct`): a wait of more than 3 s is
+    /// reported by `stuck`, once.
+    fn main_sleep(&self, ready: impl Fn() -> bool, stuck: impl Fn()) {
+        let t = std::time::Instant::now();
+        let mut logged = false;
+        loop {
+            let seen = self.main_gate.load(Ordering::Acquire);
+            if ready() {
+                return;
+            }
+            sleep_on(&self.main_gate, seen, 3000);
+            if !logged && t.elapsed() > std::time::Duration::from_secs(3) && !ready() {
+                logged = true;
+                stuck();
+            }
         }
     }
 
@@ -275,12 +316,17 @@ impl Run {
                 std::hint::spin_loop();
                 spins += 1;
             }
-            let mut g = self.lock.lock();
-            let mut logged = false;
-            while !ready() {
-                if self.cv.wait_for(&mut g, std::time::Duration::from_secs(3)).timed_out() && !logged && !ready() {
-                    logged = true;
-                    crate::warn!("gpu: waiting > 3 s for chunk {i} of a held run of {} chunks: taken {}, workers on it {}, cancelled {}", self.chunks.len(), self.next.load(Ordering::Acquire), self.active.load(Ordering::Acquire), self.cancelled.load(Ordering::Acquire));
+            let stuck = || crate::warn!("gpu: waiting > 3 s for chunk {i} of a held run of {} chunks: taken {}, workers on it {}, cancelled {}", self.chunks.len(), self.next.load(Ordering::Acquire), self.active.load(Ordering::Acquire), self.cancelled.load(Ordering::Acquire));
+            if self.direct {
+                self.main_sleep(ready, stuck);
+            } else {
+                let mut g = self.lock.lock();
+                let mut logged = false;
+                while !ready() {
+                    if self.cv.wait_for(&mut g, std::time::Duration::from_secs(3)).timed_out() && !logged && !ready() {
+                        logged = true;
+                        stuck();
+                    }
                 }
             }
             t.elapsed().as_nanos() as u64
@@ -297,7 +343,7 @@ impl Run {
 
     /// Waits until `ready` holds (spinning briefly first: the chunks of a run
     /// are handed over within microseconds of each other); how long (ns).
-    fn wait_until(&self, ready: impl Fn() -> bool) -> u64 {
+    fn wait_until(&self, i: usize, ready: impl Fn() -> bool) -> u64 {
         if ready() {
             return 0;
         }
@@ -308,7 +354,16 @@ impl Run {
             std::hint::spin_loop();
             spins += 1;
         }
-        if !ready() {
+        if self.direct {
+            // (Chunk `i`'s worker, on the chunk's own word.)
+            loop {
+                let seen = self.gates[i].load(Ordering::Acquire);
+                if ready() {
+                    break;
+                }
+                sleep_on(&self.gates[i], seen, crate::platform::os::Win32::System::Threading::INFINITE);
+            }
+        } else if !ready() {
             let mut g = self.lock.lock();
             while !ready() {
                 self.cv.wait(&mut g);
@@ -317,11 +372,22 @@ impl Run {
         t.elapsed().as_nanos() as u64
     }
 
+    /// Chunk `i`'s turn came (`direct`): wakes its worker if it sleeps for it.
+    fn wake_chunk(&self, i: usize) {
+        if let Some(g) = self.gates.get(i) {
+            wake_on(g);
+        }
+    }
+
     /// Chunk `i` may submit (the main command processor's work before it went
     /// to the GPU).
     pub fn grant(&self, i: usize) {
         if self.turn.fetch_max(i + 1, Ordering::AcqRel) <= i {
-            self.notify();
+            if self.direct {
+                self.wake_chunk(i);
+            } else {
+                self.notify();
+            }
         }
     }
 
@@ -340,20 +406,27 @@ impl Run {
                 std::hint::spin_loop();
                 spins += 1;
             }
-            let mut g = self.lock.lock();
-            let mut logged = false;
-            while !ready() {
-                if self.cv.wait_for(&mut g, std::time::Duration::from_secs(3)).timed_out() && !logged && !ready() {
-                    logged = true;
-                    crate::warn!(
-                        "gpu: waiting > 3 s for chunk {i} of a parallel run of {} chunks: posted {}, turn {}, taken {}, workers on it {}, cancelled {}",
-                        self.chunks.len(),
-                        self.posted.load(Ordering::Acquire),
-                        self.turn.load(Ordering::Acquire),
-                        self.next.load(Ordering::Acquire),
-                        self.active.load(Ordering::Acquire),
-                        self.cancelled.load(Ordering::Acquire)
-                    );
+            let stuck = || {
+                crate::warn!(
+                    "gpu: waiting > 3 s for chunk {i} of a parallel run of {} chunks: posted {}, turn {}, taken {}, workers on it {}, cancelled {}",
+                    self.chunks.len(),
+                    self.posted.load(Ordering::Acquire),
+                    self.turn.load(Ordering::Acquire),
+                    self.next.load(Ordering::Acquire),
+                    self.active.load(Ordering::Acquire),
+                    self.cancelled.load(Ordering::Acquire)
+                )
+            };
+            if self.direct {
+                self.main_sleep(ready, stuck);
+            } else {
+                let mut g = self.lock.lock();
+                let mut logged = false;
+                while !ready() {
+                    if self.cv.wait_for(&mut g, std::time::Duration::from_secs(3)).timed_out() && !logged && !ready() {
+                        logged = true;
+                        stuck();
+                    }
                 }
             }
             t.elapsed().as_nanos() as u64
@@ -367,6 +440,11 @@ impl Run {
     /// workers; returns once every worker left it.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        if self.direct {
+            for g in &self.gates {
+                wake_on(g);
+            }
+        }
         self.notify();
         let t = std::time::Instant::now();
         let mut logged = false;
@@ -690,7 +768,7 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         if !ready() {
             let tl = super::timeline::mark();
             let c0 = if census { super::threadcpu::own_cycles() } else { 0 };
-            TURN_NS.fetch_add(run.wait_until(ready), Ordering::Relaxed);
+            TURN_NS.fetch_add(run.wait_until(i, ready), Ordering::Relaxed);
             if census {
                 IDLE[k][3].fetch_add(super::threadcpu::own_cycles().wrapping_sub(c0), Ordering::Relaxed);
             }
@@ -751,7 +829,20 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         // The next chunk follows this one's end directly.
         run.turn.fetch_max(i + 2, Ordering::AcqRel);
     }
-    run.notify();
+    if run.direct {
+        if ended {
+            run.wake_chunk(i + 1);
+        }
+        // (The command processor takes the chunks in order and has nothing to do between two
+        // that ran to their ends but to take them: it is woken for one that stopped, which it
+        // goes on from, and for the last. A chunk that ended has given the next its turn, so
+        // one of those two follows every chunk it is not woken for.)
+        if !ended || i + 1 == run.chunks.len() {
+            wake_on(&run.main_gate);
+        }
+    } else {
+        run.notify();
+    }
     lap4(&mut t);
 }
 
@@ -780,7 +871,11 @@ fn post_held(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopp
     drop(cp);
     run.results.lock()[i] = Some(done);
     run.recorded[i].store(true, Ordering::Release);
-    run.notify();
+    if run.direct {
+        wake_on(&run.main_gate);
+    } else {
+        run.notify();
+    }
     lap4(&mut t);
 }
 
