@@ -5509,11 +5509,11 @@ pub(super) fn count_in_doubt(v: &Vsharp) -> bool {
     v.num_records as u64 * v.stride as u64 > COUNT_LOOK
 }
 
-/// Whether a buffer of `len` bytes from `base` can be one, `end` the end of the memory mapped
-/// around its base: a real one lies inside its memory. (A header may hold any other word too: one
+/// Whether a buffer of `len` bytes from `base` can be one, `end` where the memory mapped
+/// from its base on ends (looked for up to its own end): a real one lies inside its memory. (A header may hold any other word too: one
 /// of those two dispatches named 2 GB, all of it mapped.)
-fn length_possible(base: u64, len: u64, end: Option<u64>) -> bool {
-    len < COUNT_MOST && end.is_some_and(|e| base.saturating_add(len) <= e)
+fn length_possible(base: u64, len: u64, end: u64) -> bool {
+    len < COUNT_MOST && base.saturating_add(len) <= end
 }
 
 #[cfg(test)]
@@ -5529,11 +5529,11 @@ fn lengths_past_belief_are_looked_at() {
     assert!(!v(tree(6 << 20), 16) && !v(tree(200 << 20), 16));
     assert!(v(u32::MAX, 1) && v(u32::MAX, 88));
     assert!(!v(u32::MAX, 0), "a raw buffer's bytes: as before");
-    let (base, end) = (0x10_9697_7000, Some(0x11_53a0_0000));
+    let (base, end) = (0x10_9697_7000, 0x11_53a0_0000);
     assert!(length_possible(base, 300 << 20, end), "a large pool inside its memory keeps its length");
-    assert!(!length_possible(base, 300 << 20, Some(base + (299 << 20))), "past its memory");
+    assert!(!length_possible(base, 300 << 20, base + (299 << 20)), "past its memory");
     assert!(!length_possible(base, 0x7f81_0000, end), "2 GB of another word");
-    assert!(!length_possible(base, 300 << 20, None));
+    assert!(!length_possible(base, 300 << 20, base));
 }
 
 /// The records of a V# (resource `i`) with a count in doubt: `OPEN_MOST`'s worth where the
@@ -5551,7 +5551,7 @@ fn believed_count(addr: u64, plan: &Plan, i: usize, user: &[u32], v: &Vsharp) ->
         return v.num_records;
     }
     let len = v.num_records as u64 * v.stride as u64;
-    if len < COUNT_MOST && length_possible(v.base, len, crate::mem::MEM.lock().committed_span(v.base).map(|(_, e)| e)) {
+    if len < COUNT_MOST && length_possible(v.base, len, crate::mem::readable_to(v.base, v.base.saturating_add(len))) {
         return v.num_records;
     }
     let nth = COUNT_CAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
