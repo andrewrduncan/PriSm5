@@ -72,7 +72,11 @@ page table 90 to 280, a formatted load 100.
 | `DS_BUF_RUNS=3` | loads through one run-time V# at constant offsets from the same registers look their pages up once (bit 1 vector loads, bit 2 scalar ones) |
 
 `DS_SCALAR_READS` moves values into scalar registers, and more of them spill. It belongs together
-with `DS_FIXED_ADDRS`, which keeps the addresses out of registers.
+with `DS_FIXED_ADDRS`, which keeps the addresses out of registers. Of 100 compute programs of 800
+to 2,309 guest instructions (under the 3,000 where the header is read fresh), 50 spill scalar
+registers by default, one of them 1,950 (a wave64 program of 1,907 instructions; the next 244);
+with those two switches alone 58 spill and that one 2,921; with all eight switches 21 spill, the
+highest 54, and that one none. The pair is not to be run without the rest.
 
 `DS_NATIVE_WAVES` must refuse what a lane cannot know from its own bit: masks or EXEC counted,
 computed with, stored, or made from a pattern of lanes. The conformance case "lanes swapped" found a
