@@ -279,6 +279,8 @@ pub struct HeldFill {
     pub word: u32,
     /// As `LooseFill::doubted`.
     pub doubted: bool,
+    /// The stretch stopped at a use of the block's image: nothing it recorded came after.
+    pub waited: bool,
 }
 
 impl HeldFill {
@@ -299,7 +301,7 @@ impl HeldFill {
 #[cfg(test)]
 #[test]
 fn a_held_stretch_keeps_its_last_fill_of_each_block() {
-    let f = |base, word| HeldFill { base, len: 0x1000, word, doubted: false };
+    let f = |base, word| HeldFill { base, len: 0x1000, word, doubted: false, waited: false };
     let mut v = Vec::new();
     HeldFill::add(&mut v, f(0x10000, 0));
     HeldFill::add(&mut v, f(0x20000, 0));
@@ -4149,6 +4151,22 @@ fn staging_class(size: u64) -> Option<usize> {
     (k < STAGING_CLASSES).then_some(k)
 }
 
+/// The class a buffer for class `k` comes from: its own, else one or two above, rather than one
+/// made in the middle of play (2 and 4 MiB took the kernel 0.9 and 2.0 s in GTA VI's boat drive,
+/// with system memory fragmented). None: none free there.
+fn staging_from(k: usize, free: impl Fn(usize) -> bool) -> Option<usize> {
+    (k..(k + 3).min(STAGING_CLASSES)).find(|&c| free(c))
+}
+
+#[cfg(test)]
+#[test]
+fn a_larger_staging_buffer_serves_when_none_of_its_class_is_free() {
+    assert_eq!(staging_from(5, |_| true), Some(5));
+    assert_eq!(staging_from(5, |c| c == 7), Some(7));
+    assert_eq!(staging_from(5, |c| c == 8 || c < 5), None);
+    assert_eq!(staging_from(STAGING_CLASSES - 1, |c| c < STAGING_CLASSES - 1), None);
+}
+
 /// A mapped staging buffer of at least `size` bytes for an upload's copy
 /// source: a free one of its class from the pool, or made (`staging_free`
 /// gives it back).
@@ -4162,15 +4180,16 @@ fn staging_take(size: u64) -> Result<Staging, String> {
     let hit = {
         let mut g = STAGING_POOL.lock();
         let p = g.get_or_insert_with(|| StagingPool { free: Default::default(), bytes: 0, owned: HashMap::default() });
-        let e = p.free[k].pop();
-        if e.is_some() {
-            p.bytes -= 64 << 10 << k;
+        let from = staging_from(k, |c| !p.free[c].is_empty());
+        let e = from.and_then(|c| p.free[c].pop().map(|b| (c, b)));
+        if let Some((c, _)) = e {
+            p.bytes -= 64 << 10 << c;
         }
         e
     };
-    if let Some((buf, mem, ptr)) = hit {
+    if let Some((c, (buf, mem, ptr))) = hit {
         STAGING_STATS[0].fetch_add(1, Relaxed);
-        return Ok(Staging { buf, mem, ptr: ptr as *mut u8, cap: 64 << 10 << k });
+        return Ok(Staging { buf, mem, ptr: ptr as *mut u8, cap: 64 << 10 << c });
     }
     STAGING_STATS[1].fetch_add(1, Relaxed);
     let (buf, mem, ptr) = hal::host_buffer(64 << 10 << k, hal::BufUsage::TRANSFER_SRC)?;
@@ -9748,13 +9767,19 @@ impl Images {
         base & 0xFFF == 0 && (0x1000..=128 << 20).contains(&len) && !self.meta_of.contains_key(&base)
     }
 
+    /// Whether one of `metas` is of no image known (the pending clears by image say nothing of it).
+    pub fn metas_unknown(&self, metas: &[u64]) -> bool {
+        metas.iter().any(|m| !self.meta_of.contains_key(m))
+    }
+
     /// Notes the fills a held executor kept (`HeldFill`) once its batches go to the GPU, with
     /// `apply_held`: until 2026-12-19 they were noted by no one, and the clear was lost. `used`:
     /// the images its commands used. One of them bound with the metadata since was drawn into
-    /// after the fill, if it was the metadata's then: no clear is made pending over that.
+    /// after the fill, if it was the metadata's then: no clear is made pending over that (but
+    /// where the stretch stopped at that use, `waited`).
     pub fn apply_held_fills(&mut self, fills: &[HeldFill], used: &std::collections::HashSet<ImageKey>) {
         for f in fills {
-            if self.meta_reach(f.base, f.base.saturating_add(f.len), true).iter().any(|(_, k, _)| used.contains(k)) {
+            if !f.waited && self.meta_reach(f.base, f.base.saturating_add(f.len), true).iter().any(|(_, k, _)| used.contains(k)) {
                 continue;
             }
             self.note_meta_fill(f.base, f.len, f.word);
@@ -10668,6 +10693,9 @@ impl Images {
         // [images, MiB, of them written over since, MiB] per age.
         let mut t = [[0u64; 4]; AGES.len()];
         let mut rest = [0u64; 2];
+        // Those unused the longest: what they are, and whether the title still has their memory
+        // mapped (one whose memory is gone cannot be read again as it is).
+        let mut old: Vec<(u64, u64, &ImageKey, bool)> = Vec::new();
         for (k, i) in self.map.iter().filter(|(_, i)| i.bytes >= RETIRE_FROM) {
             if !i.gpu_written {
                 rest[0] += 1;
@@ -10677,6 +10705,10 @@ impl Images {
             let b = &mut t[AGES.iter().position(|&a| frame.saturating_sub(i.used.get()) <= a).unwrap_or(AGES.len() - 1)];
             b[0] += 1;
             b[1] += i.bytes;
+            let unused = frame.saturating_sub(i.used.get());
+            if unused > AGES[3] {
+                old.push((i.bytes, unused, k, crate::mem::mapped(k.base, if i.span > 0 { i.span } else { i.bytes })));
+            }
             if over.contains(k) {
                 b[2] += 1;
                 b[3] += i.bytes;
@@ -10685,7 +10717,15 @@ impl Images {
         let names = ["2 flips", "10", "30", "120", "longer"];
         let parts: Vec<String> =
             names.iter().zip(t).map(|(n, b)| format!("{n}: {} ({} MiB; written over since {}, {} MiB)", b[0], b[1] >> 20, b[2], b[3] >> 20)).collect();
-        format!("large GPU-written images by last use within {}; other large images {} ({} MiB)", parts.join(", "), rest[0], rest[1] >> 20)
+        old.sort_unstable_by_key(|o| std::cmp::Reverse(o.0));
+        let gone = old.iter().filter(|o| !o.3).fold((0u64, 0u64), |a, o| (a.0 + 1, a.1 + o.0));
+        let most: Vec<String> = old
+            .iter()
+            .take(8)
+            .map(|(b, f, k, m)| format!("{:#x} {}x{}x{} {:?} {} MiB {f} flips{}", k.base, k.width, k.height, k.layers, k.format, b >> 20, if *m { "" } else { " unmapped" }))
+            .collect();
+        let most = if most.is_empty() { String::new() } else { format!("; of the longest unused {} ({} MiB) no longer mapped, the largest: {}", gone.0, gone.1 >> 20, most.join(", ")) };
+        format!("large GPU-written images by last use within {}{most}; other large images {} ({} MiB)", parts.join(", "), rest[0], rest[1] >> 20)
     }
 
     /// `superseded` by images written since, and unused for `age` flips.

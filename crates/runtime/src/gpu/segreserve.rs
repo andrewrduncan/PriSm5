@@ -93,10 +93,15 @@ fn fill(want: u64) {
 /// A buffer of `kind` (`SEGS` bytes, mapped), its slot's from here on: one set aside, or made now.
 pub(super) fn take(kind: usize) -> Result<(hal::Buffer, hal::Memory, *mut u8), String> {
     start();
-    let got = FREE[kind].lock().pop();
+    let (got, left) = {
+        let mut f = FREE[kind].lock();
+        let got = f.pop();
+        (got, f.len())
+    };
     let u = &USES[kind];
     if let Some((b, m, p)) = got {
         u[0].fetch_add(1, Ordering::Relaxed);
+        top_up(kind, left);
         return Ok((b, m, p as *mut u8));
     }
     let t = std::time::Instant::now();
@@ -108,12 +113,92 @@ pub(super) fn take(kind: usize) -> Result<(hal::Buffer, hal::Memory, *mut u8), S
     Ok((b, m, p as *mut u8))
 }
 
+/// A top-up of a kind running (`top_up`).
+static TOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// By kind: buffers the top-ups made.
+static TOPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A filled reserve of `kind` with `left` buffers, under an eighth of the switch's count (at least
+/// 8): another quarter (at least 16) is made on the reserve's thread, while the host heap keeps
+/// `KEEP_FREE`. Rings are one a batch slot and stay with it, and the slots grow while driving
+/// (GTA 6 boat3, 2026-12-19: 445 rings for 384 set aside; 62 made at their use on the command
+/// processors, one of them 468 ms at 741 s): made here while some are left, no command
+/// processor waits for the call.
+fn top_up(kind: usize, left: usize) {
+    let Some(n) = top_up_count(super::tune::seg_reserve() as usize, left) else { return };
+    if FILL[0].load(Ordering::Relaxed) != 2 || TOPPING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("gpu-reserve".into()).spawn(move || {
+        for _ in 0..n {
+            let room = !super::shutting_down() && !super::exec::DEVICE_LOST.load(Ordering::Relaxed) && hal::host_budget().is_none_or(|(used, budget)| budget.saturating_sub(used) >= KEEP_FREE);
+            match room.then(|| make(kind)) {
+                Some(Ok(s)) => {
+                    FREE[kind].lock().push(s);
+                    TOPPED[kind].fetch_add(1, Ordering::Relaxed);
+                }
+                _ => break,
+            }
+        }
+        TOPPING.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        TOPPING.store(false, Ordering::Release);
+    }
+}
+
+/// How many buffers a top-up makes for a reserve of `want` with `left` (`top_up`), if one is due.
+fn top_up_count(want: usize, left: usize) -> Option<usize> {
+    (want != 0 && left < (want / 8).max(8)).then(|| (want / 4).max(16))
+}
+
+#[cfg(test)]
+#[test]
+fn a_reserve_is_topped_up_below_an_eighth() {
+    assert_eq!(top_up_count(0, 0), None);
+    assert_eq!(top_up_count(384, 48), None);
+    assert_eq!(top_up_count(384, 47), Some(96));
+    assert_eq!(top_up_count(40, 8), None);
+    assert_eq!(top_up_count(40, 7), Some(16));
+}
+
+/// Snapshot segments of other sizes than `SEGS[SNAPS]`, given back: (bytes, segment).
+static BIG: Mutex<Vec<(u64, Seg)>> = Mutex::new(Vec::new());
+/// Of `take_big`: [given back ones taken, made at their use, ns making those, the longest].
+static BIG_USES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A snapshot segment of `size` bytes, for one snapshot too large for the usual: one given back, or
+/// made now.
+pub(super) fn take_big(size: u64) -> Result<(hal::Buffer, hal::Memory, *mut u8), String> {
+    let got = {
+        let mut g = BIG.lock();
+        g.iter().position(|b| b.0 == size).map(|i| g.swap_remove(i).1)
+    };
+    if let Some((b, m, p)) = got {
+        BIG_USES[0].fetch_add(1, Ordering::Relaxed);
+        return Ok((b, m, p as *mut u8));
+    }
+    let t = std::time::Instant::now();
+    let made = hal::upload_buffer(size, hal::BufUsage::STORAGE | hal::BufUsage::INDEX)?;
+    let ns = t.elapsed().as_nanos() as u64;
+    BIG_USES[1].fetch_add(1, Ordering::Relaxed);
+    BIG_USES[2].fetch_add(ns, Ordering::Relaxed);
+    BIG_USES[3].fetch_max(ns, Ordering::Relaxed);
+    Ok(made)
+}
+
+/// A snapshot segment of `size` bytes from `take` or `take_big` that no batch uses any more.
+pub(super) fn give(seg: Seg, size: u64) {
+    if size == SEGS[SNAPS] { FREE[SNAPS].lock().push(seg) } else { BIG.lock().push((size, seg)) }
+}
+
 /// Status part (always: with the switch off it tells what the calls cost).
 pub(super) fn line() -> String {
     let part = |kind: usize| {
         let v = USES[kind].each_ref().map(|c| c.load(Ordering::Relaxed));
-        format!("{} taken from the reserve ({} left), {} made at their use in {} ms (longest {} ms)", v[0], FREE[kind].lock().len(), v[1], v[2] / 1_000_000, v[3] / 1_000_000)
+        format!("{} taken from the reserve ({} left), {} made at their use in {} ms (longest {} ms), {} made ahead by top-ups", v[0], FREE[kind].lock().len(), v[1], v[2] / 1_000_000, v[3] / 1_000_000, TOPPED[kind].load(Ordering::Relaxed))
     };
+    let big = BIG_USES.each_ref().map(|c| c.load(Ordering::Relaxed));
     let state = ["off", "being filled", "filled", "ended early"][FILL[0].load(Ordering::Relaxed).min(3) as usize];
-    format!("    slots' system memory (`tune seg_reserve`, {state}, {} ms, {} staging buffers): snapshot segments {}; rings {}\n", FILL[1].load(Ordering::Relaxed), FILL[2].load(Ordering::Relaxed), part(SNAPS), part(RINGS))
+    format!("    slots' system memory (`tune seg_reserve`, {state}, {} ms, {} staging buffers): snapshot segments {}; rings {}; larger snapshot segments {} taken again, {} made at their use in {} ms (longest {} ms)\n", FILL[1].load(Ordering::Relaxed), FILL[2].load(Ordering::Relaxed), part(SNAPS), part(RINGS), big[0], big[1], big[2] / 1_000_000, big[3] / 1_000_000)
 }

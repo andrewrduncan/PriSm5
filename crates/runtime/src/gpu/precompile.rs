@@ -1413,6 +1413,60 @@ thread_local! {
 const DIMS: [ImageDim; 10] = [ImageDim::D1, ImageDim::D2, ImageDim::D3, ImageDim::Cube, ImageDim::D1Array, ImageDim::D2Array, ImageDim::D2Msaa, ImageDim::D2MsaaArray, ImageDim::CubeArray, ImageDim::D3OrD2];
 const CLASSES: [NumClass; 3] = [NumClass::Float, NumClass::Sint, NumClass::Uint];
 
+/// The shapes empty texture slots keep (`shaders::null_shape`), kept across runs next to the
+/// learned specs: which texture a slot meets first differs from run to run, and another choice is
+/// another key for every program with that slot empty, whose stored pipelines then do not fit.
+fn shapes_path() -> Option<std::path::PathBuf> {
+    STORE.get().map(|p| p.with_extension("shapes"))
+}
+
+/// One such choice: `<plan key> <resource> <dimension> <class>`.
+fn shape_line(key: u64, r: usize, (dim, class): (ImageDim, NumClass)) -> String {
+    let d = DIMS.iter().position(|d| *d == dim).unwrap_or(1);
+    let c = CLASSES.iter().position(|c| *c == class).unwrap_or(0);
+    format!("{key:016x} {r} {d} {c}\n")
+}
+
+fn parse_shape(line: &str) -> Option<((u64, usize), (ImageDim, NumClass))> {
+    let w: Vec<&str> = line.split(' ').collect();
+    let [key, r, d, c] = w[..] else { return None };
+    // (A line cut short by a power loss names another program.)
+    if key.len() != 16 {
+        return None;
+    }
+    Some(((u64::from_str_radix(key, 16).ok()?, r.parse().ok()?), (*DIMS.get(d.parse::<usize>().ok()?)?, *CLASSES.get(c.parse::<usize>().ok()?)?)))
+}
+
+/// The kept choices, the first of each slot.
+pub(crate) fn stored_shapes() -> HashMap<(u64, usize), (ImageDim, NumClass)> {
+    let mut m = HashMap::new();
+    let Some(text) = shapes_path().and_then(|p| std::fs::read(p).ok()) else { return m };
+    for (k, s) in String::from_utf8_lossy(&text).lines().filter_map(parse_shape) {
+        m.entry(k).or_insert(s);
+    }
+    m
+}
+
+pub(crate) fn keep_shape(key: u64, r: usize, shape: (ImageDim, NumClass)) {
+    let Some(p) = shapes_path() else { return };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = f.write_all(shape_line(key, r, shape).as_bytes());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn kept_shapes_are_read_back() {
+    for d in [ImageDim::D1, ImageDim::D2, ImageDim::D3, ImageDim::D1Array, ImageDim::D2Array] {
+        for c in CLASSES {
+            assert_eq!(parse_shape(shape_line(0x12_3456_789a, 71, (d, c)).trim_end()), Some(((0x12_3456_789a, 71), (d, c))));
+        }
+    }
+    assert_eq!(parse_shape("00000012 3 1 0"), None);
+    assert_eq!(parse_shape("000000123456789a 3 1"), None);
+    assert_eq!(parse_shape("000000123456789a 3 99 0"), None);
+}
+
 /// One store line: code hash, RSRC2, thread-group size, wave64, then the
 /// resources (`b<format>/<dst_sel>`, `g`, `s`, `i<dim>/<class>/<depth>`).
 fn format_line(code_hash: u64, s: &Seen) -> String {
