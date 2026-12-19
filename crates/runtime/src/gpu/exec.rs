@@ -25226,10 +25226,15 @@ impl Exec {
         // (Read first: the few that run pay for nothing more.)
         let g = std::array::from_fn(|k| unsafe { std::ptr::read_volatile((args + 4 * k as u64) as *const u32) });
         let r = [(args, 12)];
-        no_groups(g) && !self.run_writes.iter().any(|w| w.0 < args + 12 && args < w.0 + w.1) && !self.overlaps_pending(&r) && self.resident_args(args).is_none() && INFLIGHT.latest(&r).is_none() && CP_WRITES.latest(&r).is_none() && {
+        let none = no_groups(g) && !self.run_writes.iter().any(|w| w.0 < args + 12 && args < w.0 + w.1) && !self.overlaps_pending(&r) && self.resident_args(args).is_none() && INFLIGHT.latest(&r).is_none() && CP_WRITES.latest(&r).is_none() && {
             // (A writer that completed between the read and the checks: its values.)
             no_groups(std::array::from_fn(|k| unsafe { std::ptr::read_volatile((args + 4 * k as u64) as *const u32) }))
+        };
+        if none {
+            // (An earlier chunk that did write them has this one recorded again: `worker_stale`.)
+            self.chunk_reads.push((args, 12));
         }
+        none
     }
 
     /// `indirect`: the arguments' guest address (the GPU reads the group
