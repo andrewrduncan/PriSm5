@@ -2089,6 +2089,22 @@ pub static EPOCH_GPU_WAITS: AtomicU64 = AtomicU64::new(0);
 pub static QUIET_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub static MDI_DRAWS: AtomicU64 = AtomicU64::new(0);
 pub static MDI_COUNT_FROM_MEMORY: AtomicU64 = AtomicU64::new(0);
+/// Profiled multi-draw packets by argument dependencies. Bits 0..4: base
+/// vertex SGPR, start instance SGPR, draw index SGPR, count from memory,
+/// non-indexed. The three counters are packets, requested records, and
+/// time spent waiting for the records at the packet itself. The parallel
+/// planner's earlier waits are accounted separately in the CP profile.
+static MDI_SHAPE: [[AtomicU64; 3]; 32] = [const { [const { AtomicU64::new(0) }; 3] }; 32];
+
+pub(super) fn mdi_shape_line() -> String {
+    let shapes: Vec<_> = MDI_SHAPE.iter().enumerate().filter_map(|(mask, counters)| {
+        let values = counters.each_ref().map(|v| v.load(Ordering::Relaxed));
+        (values[0] != 0).then(|| format!("{mask:#04x}:{values:?}"))
+    }).collect();
+    if shapes.is_empty() { return String::new(); }
+    format!("    multi-draw shape (bits base vertex / start instance / draw index / memory count / non-indexed, [packets, records, packet wait us]): {}\n", shapes.join(", "))
+}
+
 /// Indexed indirect draws whose arguments ran past the bound index buffer
 /// (`Cp::checked_index_args`): [dropped, drawn as read again].
 pub static ARGS_BEYOND: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -6775,6 +6791,17 @@ impl Cp {
             count_src = format!("max {count}, memory {ca:#x} = {mem:?}");
             count = mem.map_or(0, |m| count.min(m));
         }
+        let shape = super::exec::profiling().then(|| {
+            let mask = (vtx_loc != 0) as usize
+                | ((inst_loc != 0) as usize) << 1
+                | (draw_index_reg(p(3), 0).is_some() as usize) << 2
+                | ((p(3) & (1 << 30) != 0) as usize) << 3
+                | ((!indexed) as usize) << 4;
+            let c = &MDI_SHAPE[mask];
+            c[0].fetch_add(1, Ordering::Relaxed);
+            c[1].fetch_add(count.min(1 << 16) as u64, Ordering::Relaxed);
+            c
+        });
         let capturing = super::capture::capturing();
         let mut subs: Vec<String> = Vec::new();
         let rec = if indexed { 20 } else { 16 };
@@ -6790,7 +6817,12 @@ impl Cp {
         // So may the arguments.
         if count > 0 {
             let first = self.draw_indirect_base + p(0) as u64;
-            self.sync_reads(&[(first, (count.min(1 << 16) as u64 - 1) * stride + rec)]);
+            let t = shape.map(|_| Instant::now());
+            if self.sync_reads(&[(first, (count.min(1 << 16) as u64 - 1) * stride + rec)]) {
+                if let (Some(c), Some(t)) = (shape, t) {
+                    c[2].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+            }
         }
         let size = if indexed { self.index_size() } else { Some(0) };
         let Some(sz) = size else {

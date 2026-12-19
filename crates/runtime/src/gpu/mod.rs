@@ -4205,6 +4205,9 @@ pub fn status_ex(with_stacks: bool) -> String {
             }
         }
     }
+    if exec::profiling() {
+        s.push_str(&cp::mdi_shape_line());
+    }
     let hidden = present::hidden_line();
     if !hidden.is_empty() {
         s.push_str(&format!("    {hidden}
