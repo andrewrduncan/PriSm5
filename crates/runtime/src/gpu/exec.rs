@@ -6610,6 +6610,46 @@ const POOL_TYPES: [hal::DescKind; 5] = [hal::DescKind::StorageBuffer, hal::DescK
 /// `DS_TRACE_CS=<hex address>[,...]`: logs those compute shaders' scalar-load
 /// values and resources whenever the loads change (diagnosing data-dependent
 /// hangs, inputs of passes that frame captures miss).
+/// Snapshot of the CPU-visible bytes, for tracing only. The GPU or title may
+/// still be writing them. Retain offsets even when a word cannot be sampled.
+fn trace_wait_words(range: (u64, u64)) -> Vec<String> {
+    let _readers = crate::mem::guest_readers_recursive();
+    trace_wait_words_with(range, |a| {
+        if !super::cp::valid(a, 4) || !crate::mem::os_readable(a, 4)
+            || crate::hosted::armed(a) || crate::hosted::armed(a + 3)
+        {
+            return None;
+        }
+        // Byte reads do not require dword alignment. Avoid trapping on a
+        // held page and waiting for GPU work from inside the diagnostic.
+        Some(u32::from_le_bytes(std::array::from_fn(|i| unsafe {
+            std::ptr::read_volatile((a + i as u64) as *const u8)
+        })))
+    })
+}
+
+fn trace_wait_words_with(range: (u64, u64), mut read: impl FnMut(u64) -> Option<u32>) -> Vec<String> {
+    (0..(range.1 / 4).min(16)).map(|k| {
+        let a = range.0.saturating_add(4 * k);
+        match read(a) {
+            Some(v) => format!("{a:#x}:{v:08x}"),
+            None => format!("{a:#x}:unreadable"),
+        }
+    }).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn trace_wait_word_offsets() {
+    // The first word is unaligned; the next straddles an unavailable page.
+    let bytes = [1u8, 2, 3, 4, 5, 6];
+    let words = trace_wait_words_with((0xff9, 12), |a| {
+        let off = (a - 0xff9) as usize;
+        Some(u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?))
+    });
+    assert_eq!(words, ["0xff9:04030201", "0xffd:unreadable", "0x1001:unreadable"]);
+}
+
 /// A traced wait for a read of `c`: which loads or descriptors of `stages`
 /// read it (their programs are saved to the run directory once).
 pub(super) fn explain_wait(queue: &str, c: (u64, u64), stages: &[&Prepared]) {
@@ -6623,7 +6663,7 @@ pub(super) fn explain_wait(queue: &str, c: (u64, u64), stages: &[&Prepared]) {
             super::capture::save_program(p.addr);
         }
         // The colliding bytes as they are now (the wait completed the writer).
-        let words: Vec<String> = (0..(c.1 / 4).min(16)).map(|k| c.0 + 4 * k).filter(|&a| super::cp::guest_readable(a, 4)).map(|a| format!("{:08x}", unsafe { std::ptr::read_volatile(a as *const u32) })).collect();
+        let words = trace_wait_words(c);
         crate::info!("gpu[{queue}]:   read by {:?} shader {:#x}: {} = [{}]", p.stage, p.addr, hits.join("; "), words.join(" "));
     }
 }
@@ -21318,8 +21358,8 @@ impl Exec {
                 let fwd = format!(" [{}]", super::forward::describe(r.0, r.1));
                 // (The words as the CPU finds them before the wait: beside the "= [...]" of
                 // `explain_wait`, after it, whether the work waited for changed them.)
-                let before: Vec<String> = (0..(r.1 / 4).min(4)).map(|k| r.0 + 4 * k).filter(|&a| super::cp::guest_readable(a, 4)).map(|a| format!("{:08x}", unsafe { std::ptr::read_volatile(a as *const u32) })).collect();
-                Some((r, format!("{who}{cp}{last}{fwd} [before the wait: {}]", before.join(" "))))
+                let before = trace_wait_words(r);
+                Some((r, format!("{who}{cp}{last}{fwd} [before the wait, unsynchronized: {}]", before.join(" "))))
             })
         } else {
             None
