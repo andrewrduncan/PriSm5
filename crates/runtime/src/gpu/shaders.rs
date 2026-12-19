@@ -1069,8 +1069,8 @@ impl<'a> Reader<'a> {
     /// its reads are this preparation's then.
     fn group_known(&mut self, key: &Vec<u64>, hash: u64) -> Option<Arc<GroupPicks>> {
         use std::sync::atomic::Ordering::Relaxed;
-        GROUP_STATS[0].fetch_add(1, Relaxed);
-        let m = GROUP_PICKS[(hash >> 60) as usize].lock().as_ref()?.get(&hash).cloned()?;
+        group_note(0);
+        let m = GROUP_PICKS[(hash >> 60) as usize].lock().map.get(&hash).cloned()?;
         if m.read.key != *key {
             return None;
         }
@@ -1080,7 +1080,12 @@ impl<'a> Reader<'a> {
         }
         self.reads.extend_from_slice(&m.read.reads);
         self.words.extend_from_slice(&m.read.words);
-        GROUP_STATS[1].fetch_add(1, Relaxed);
+        // (Written once a frame and entry: the line is shared.)
+        let frame = super::FRAMES.load(Relaxed) as u32;
+        if m.used.load(Relaxed) != frame {
+            m.used.store(frame, Relaxed);
+        }
+        group_note(1);
         Some(m)
     }
 
@@ -1433,6 +1438,8 @@ struct GroupPicks {
     /// (Its `picks` are empty.)
     read: RecordPicks,
     tables: Vec<TablePicks>,
+    /// The frame of its last use.
+    used: std::sync::atomic::AtomicU32,
 }
 
 /// A table by its load: the records its offset may come from, and the offsets they name.
@@ -1446,25 +1453,75 @@ impl GroupPicks {
     fn table(&self, load: u32) -> Option<&TablePicks> {
         self.tables.iter().find(|t| t.load == load)
     }
+
+    /// About what it takes of memory.
+    fn bytes(&self) -> usize {
+        let r = &self.read;
+        std::mem::size_of::<Self>() + 8 * r.key.len() + 16 * r.reads.len() + 4 * r.words.len() + 24 * r.runs.len() + self.tables.iter().map(|t| std::mem::size_of::<TablePicks>() + 4 * t.picks.len()).sum::<usize>()
+    }
+}
+
+/// A shard of `GROUP_PICKS` and the bytes its entries take.
+struct GroupShard {
+    map: std::collections::BTreeMap<u64, Arc<GroupPicks>>,
+    bytes: usize,
+}
+
+/// What a shard holds at most (32 MiB in all).
+const GROUP_SHARD_BYTES: usize = 2 << 20;
+
+impl GroupShard {
+    /// Adds an entry. A full shard first drops what no draw asked for in the last frames (a title
+    /// that writes its records at a new place each frame leaves the old ones behind), and is
+    /// emptied when that frees less than half of it.
+    fn put(&mut self, hash: u64, m: Arc<GroupPicks>, frame: u32, most: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = m.bytes();
+        if self.bytes + n > most {
+            self.map.retain(|_, e| frame.wrapping_sub(e.used.load(Relaxed)) <= 3);
+            self.bytes = self.map.values().map(|e| e.bytes()).sum();
+            if self.bytes + n > most / 2 {
+                self.map.clear();
+                self.bytes = 0;
+            }
+        }
+        if let Some(old) = self.map.insert(hash, m) {
+            self.bytes -= old.bytes();
+        }
+        self.bytes += n;
+    }
 }
 
 /// `GroupPicks` of every recording thread, in shards by hash.
-static GROUP_PICKS: [Mutex<Option<HashMap<u64, Arc<GroupPicks>, std::hash::BuildHasherDefault<super::fx::FxHasher>>>>; 16] = [const { Mutex::new(None) }; 16];
+static GROUP_PICKS: [Mutex<GroupShard>; 16] = [const { Mutex::new(GroupShard { map: std::collections::BTreeMap::new(), bytes: 0 }) }; 16];
 
 /// [stages asked for, answered as before, not for a changed word, kept, tables that differed from
 /// their own answer (`tune group_picks` 2)].
 static GROUP_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// One more for `GROUP_STATS[k]` (0 or 1), added by the thread in sixty-fours: all recording
+/// threads count here, a few thousand times a frame.
+fn group_note(k: usize) {
+    thread_local! {
+        static N: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+    }
+    N.with(|c| {
+        let mut n = c.get();
+        n[k] += 1;
+        if n[k] == 64 {
+            GROUP_STATS[k].fetch_add(64, std::sync::atomic::Ordering::Relaxed);
+            n[k] = 0;
+        }
+        c.set(n);
+    });
+}
+
 fn group_put(key: Vec<u64>, hash: u64, walked: (Vec<(u64, u64)>, Vec<u32>), tables: Vec<TablePicks>) {
     let Some((reads, words)) = each_word_once(&walked.0, &walked.1) else { return };
     let runs = read_runs(&reads);
-    let m = Arc::new(GroupPicks { read: RecordPicks { key, reads, words, runs, picks: Vec::new() }, tables });
-    let mut g = GROUP_PICKS[(hash >> 60) as usize].lock();
-    let c = g.get_or_insert_with(HashMap::default);
-    if c.len() >= 2048 {
-        c.clear();
-    }
-    c.insert(hash, m);
+    let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed) as u32;
+    let m = Arc::new(GroupPicks { read: RecordPicks { key, reads, words, runs, picks: Vec::new() }, tables, used: std::sync::atomic::AtomicU32::new(frame) });
+    GROUP_PICKS[(hash >> 60) as usize].lock().put(hash, m, frame, GROUP_SHARD_BYTES);
     GROUP_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -1498,7 +1555,11 @@ pub(crate) fn record_picks_line() -> String {
         return String::new();
     }
     let [stages, whole, moved, put, differ] = [0, 1, 2, 3, 4].map(|i| GROUP_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
-    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked; all tables of a stage at once (`tune group_picks`): {stages} stages, {whole} as the last time, {moved} with a changed word, {put} kept, {differ} tables different from their own answer\n")
+    let (held, bytes) = GROUP_PICKS.iter().fold((0, 0), |(n, b), g| {
+        let g = g.lock();
+        (n + g.map.len(), b + g.bytes)
+    });
+    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked; all tables of a stage at once (`tune group_picks`): {stages} stages, {whole} as the last time, {moved} with a changed word, {put} kept, {held} of them now ({} MiB), {differ} tables different from their own answer\n", bytes >> 20)
 }
 
 impl<'a> RecordReader<'_, 'a, '_> {
@@ -1670,6 +1731,27 @@ fn a_stages_tables_are_answered_together() {
     assert!(reader().group_known(&key, hash).is_some());
     unsafe { std::ptr::write_volatile(base.add(4 * 7 + 2), 99) };
     assert!(reader().group_known(&key, hash).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn a_full_shard_keeps_what_is_in_use() {
+    let entry = |frame: u32| Arc::new(GroupPicks { read: RecordPicks { key: vec![1], reads: Vec::new(), words: vec![0; 64], runs: Vec::new(), picks: Vec::new() }, tables: Vec::new(), used: std::sync::atomic::AtomicU32::new(frame) });
+    let one = entry(0).bytes();
+    let mut g = GroupShard { map: Default::default(), bytes: 0 };
+    for h in 0..10u64 {
+        // (The first seven are of old frames.)
+        g.put(h, entry(if h < 7 { 1 } else { 100 }), 100, 10 * one);
+    }
+    assert_eq!((g.map.len(), g.bytes), (10, 10 * one));
+    g.put(10, entry(100), 101, 10 * one);
+    assert_eq!((g.map.keys().copied().collect::<Vec<_>>(), g.bytes), (vec![7, 8, 9, 10], 4 * one));
+    g.put(10, entry(101), 101, 10 * one);
+    assert_eq!((g.map.len(), g.bytes), (4, 4 * one));
+    // All of it in use: emptied.
+    (11..17).for_each(|h| g.put(h, entry(101), 101, 10 * one));
+    g.put(20, entry(101), 101, 10 * one);
+    assert_eq!((g.map.len(), g.bytes), (1, one));
 }
 
 #[cfg(test)]
