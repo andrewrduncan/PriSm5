@@ -11033,7 +11033,8 @@ fn main_unfinished() -> usize {
     g.len()
 }
 
-/// `tune submit_hold`: while the main queue has two or more unfinished submissions (the GPU
+/// `tune submit_hold`: while the main queue has two or more unfinished submissions (`tune
+/// submit_behind`; the GPU
 /// starts these batches only after them anyway), the jobs taken wait for more to come, up to
 /// `max` in all, for at most `submit_hold` microseconds; then they are submitted together
 /// (fused, `submit_specs`). A thread waiting for one of them (`wait_done`) ends the hold.
@@ -11043,6 +11044,7 @@ fn hold_for_more(jobs: &mut Vec<(u64, SubmitJob)>, max: usize) {
         return;
     }
     let first = jobs[0].0;
+    let depth = super::tune::submit_behind();
     let t = std::time::Instant::now();
     let limit = std::time::Duration::from_micros(hold);
     let mut held = false;
@@ -11054,7 +11056,7 @@ fn hold_for_more(jobs: &mut Vec<(u64, SubmitJob)>, max: usize) {
     let why = loop {
         let behind = main_unfinished();
         let run_due = behind == 1 && !run_limit.is_zero() && t.elapsed() < run_limit && super::par::parts_due();
-        if behind < 2 && !run_due {
+        if behind < depth && !run_due {
             if let Some(t0) = for_run {
                 // (The last chunk's batch is queued before the chunk is posted.)
                 let mut q = SUBMIT_Q.lock();
@@ -27677,10 +27679,11 @@ pub fn status() -> String {
             FUSED[2].load(Ordering::Relaxed)
         )
         + &format!(
-            "    submission holds (`tune submit_hold` {} us): {} holds with {} batches; ended by the main queue down to one unfinished submission {}, a waiter {}, the time limit {}, the group's size {}; {} ms held in all; for a parallel run's parts behind one submission (`tune submit_hold_run` {} us): {} holds, {} ms\n",
+            "    submission holds (`tune submit_hold` {} us): {} holds with {} batches; ended by the main queue down to under {} unfinished submissions (`tune submit_behind`) {}, a waiter {}, the time limit {}, the group's size {}; {} ms held in all; for a parallel run's parts behind one submission (`tune submit_hold_run` {} us): {} holds, {} ms\n",
             super::tune::submit_hold(),
             HOLDS[0].load(Ordering::Relaxed),
             HOLDS[1].load(Ordering::Relaxed),
+            super::tune::submit_behind(),
             HOLDS[2].load(Ordering::Relaxed),
             HOLDS[3].load(Ordering::Relaxed),
             HOLDS[4].load(Ordering::Relaxed),

@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 227] = [
+    static ALL: [Tunable; 228] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -274,6 +274,7 @@ pub mod tune {
         Tunable { name: "seg_reserve", env: "DS_SEG_RESERVE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "count_cap", env: "DS_COUNT_CAP", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "rays", env: "DS_RAYS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "submit_behind", env: "DS_SUBMIT_BEHIND", default: 2, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -554,6 +555,17 @@ pub mod tune {
     const COUNT_CAP: usize = 225;
 
     const RAYS: usize = 226;
+    const SUBMIT_BEHIND: usize = 227;
+
+    /// How many submissions of the main queue must be unfinished for `submit_hold` to hold jobs
+    /// back (`exec::hold_for_more`). 2: the next ones go to Vulkan as the GPU begins its last one.
+    /// In GTA VI 72 % of the holds ended so, and the GPU then stood still for 0.26 ms before a
+    /// submission it had been given 1-3 ms earlier, ~80 times a flip (36 us where it had been given
+    /// 3 ms or more earlier; v166p, v170p, 2026-12-19). More: it has one more waiting meanwhile.
+    #[inline]
+    pub fn submit_behind() -> usize {
+        (get(SUBMIT_BEHIND) as usize).clamp(2, 16)
+    }
 
     /// What ray tests answer, live: 0 as `DS_BVH_MISS` says, 1 the scene's hits (rays on), 2
     /// nothing hit in any program. Switching translates the programs that trace anew.
@@ -580,6 +592,7 @@ pub mod tune {
         assert_eq!(ALL[SEG_RESERVE].name, "seg_reserve");
         assert_eq!(ALL[COUNT_CAP].name, "count_cap");
         assert_eq!(ALL[RAYS].name, "rays");
+        assert_eq!(ALL[SUBMIT_BEHIND].name, "submit_behind");
     }
 
     #[cfg(test)]
