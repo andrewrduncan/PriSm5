@@ -5955,11 +5955,11 @@ fn dispatch_barrier_diag() -> u64 {
     *M.get_or_init(|| std::env::var("DS_DISPATCH_BARRIER").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// `DS_WAIT_LAZY=1` (or `tune skip_free` 1, or 2 on the graphics queue): a wait on a label this batch writes asks for the
+/// `DS_WAIT_LAZY=1` (or `tune skip_free` 1 or 4, or 2 on the graphics queue): a wait on a label this batch writes asks for the
 /// barrier ([`lazy_barriers`]) instead of recording it at once.
 fn wait_lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    super::tune::skip_free() == 1 || *ON.get_or_init(|| std::env::var("DS_WAIT_LAZY").ok().as_deref() == Some("1"))
+    matches!(super::tune::skip_free(), 1 | 4) || *ON.get_or_init(|| std::env::var("DS_WAIT_LAZY").ok().as_deref() == Some("1"))
 }
 
 /// `tune eop_marker`: end-of-pipe labels after dispatches are written with
@@ -9921,6 +9921,10 @@ fn xq_tracking() -> bool {
     super::tune::async_compute() != 0 || hal::timelines().compute.is_some()
 }
 
+/// Stages before which the batch's shadows were merged because their program reads memory at
+/// addresses of its own (status).
+pub(super) static ADDRESS_MERGES: AtomicU64 = AtomicU64::new(0);
+
 /// Whether a program reaches guest memory at addresses it computes. Not for one that only looks for
 /// a hook at fixed addresses with no memory there (`Output::hook_loads`; `DS_HOOK_LOADS=0`: for it
 /// too).
@@ -13568,6 +13572,20 @@ fn gap_kind(subs: &std::collections::VecDeque<(u64, u64)>, prev: u64, seq: u64, 
     }
 }
 
+/// `gap_kind`'s gaps of kind 1 by how long before the gap the later submission was handed over
+/// ([`gap_lead`]): [ns, gaps] of each. The driver and the kernel take some of that time themselves.
+static IDLE_LEADS: Mutex<[[u64; 2]; GAP_LEADS.len() + 1]> = Mutex::new([[0; 2]; GAP_LEADS.len() + 1]);
+
+/// The ends of `IDLE_LEADS`' classes, us.
+const GAP_LEADS: [u64; 4] = [100, 300, 1000, 3000];
+
+/// The class in `IDLE_LEADS` of a gap that began at `ended` before batch `seq`, handed over before.
+fn gap_lead(subs: &std::collections::VecDeque<(u64, u64)>, seq: u64, ended: u64) -> Option<usize> {
+    let &(_, at) = subs.get(subs.partition_point(|&(last, _)| last < seq))?;
+    let lead = ended.checked_sub(at)?;
+    Some(GAP_LEADS.iter().position(|&e| lead < e).unwrap_or(GAP_LEADS.len()))
+}
+
 #[cfg(test)]
 #[test]
 fn gaps_lie_within_or_between_submissions() {
@@ -13579,6 +13597,12 @@ fn gaps_lie_within_or_between_submissions() {
     assert_eq!(gap_kind(&subs, 13, 14, None), 3);
     assert_eq!(gap_kind(&subs, 9, 10, Some(250)), 3);
     assert_eq!(gap_kind(&subs, 14, 15, Some(950)), 3);
+    // Handed over 50 us, 100 us and long before; after; not known.
+    assert_eq!(gap_lead(&subs, 11, 250), Some(0));
+    assert_eq!(gap_lead(&subs, 11, 300), Some(1));
+    assert_eq!(gap_lead(&subs, 11, 9000), Some(4));
+    assert_eq!(gap_lead(&subs, 14, 800), None);
+    assert_eq!(gap_lead(&subs, 15, 800), None);
 }
 
 /// Batch GPU time by the batch's most frequent command (DS_PROFILE_GPU with
@@ -13699,7 +13723,14 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
                 e[2] += (ns >= 1_000_000) as u64;
                 let ended = super::hitch::gpu_us(g.0);
                 let mut kinds = IDLE_KINDS.lock();
-                let k = gap_kind(&SUBMITTED_AT.lock(), kinds.0, seq, ended);
+                let subs = SUBMITTED_AT.lock();
+                let k = gap_kind(&subs, kinds.0, seq, ended);
+                if let (1, Some(c)) = (k, ended.and_then(|t| gap_lead(&subs, seq, t))) {
+                    let mut leads = IDLE_LEADS.lock();
+                    leads[c][0] += ns;
+                    leads[c][1] += 1;
+                }
+                drop(subs);
                 kinds.1[k][0] += ns;
                 kinds.1[k][1] += 1;
             }
@@ -13846,6 +13877,7 @@ pub fn reset_shader_profile() {
     BATCH_NS.store(0, Ordering::Relaxed);
     IDLE.lock().1 = None;
     IDLE_KINDS.lock().1 = [[0; 2]; 4];
+    *IDLE_LEADS.lock() = Default::default();
     *STARVED.lock() = None;
     *SUBMIT_WHY.lock() = None;
 }
@@ -13935,6 +13967,16 @@ pub fn shader_profile() -> String {
         let names = ["within a submission", "to one handed over in time", "to one handed over late", "not known"];
         let list: Vec<String> = IDLE_KINDS.lock().1.iter().zip(names).map(|(x, n)| format!("{n} {} ms ({} gaps, {:.1} us each)", x[0] / 1_000_000, x[1], x[0] as f64 / x[1].max(1) as f64 / 1000.0)).collect();
         s.push_str(&format!("    gpu idle between batches by kind (prologues and the batches' first and last barriers included): {}\n", list.join(", ")));
+        let list: Vec<String> = IDLE_LEADS
+            .lock()
+            .iter()
+            .enumerate()
+            .map(|(c, x)| {
+                let of = GAP_LEADS.get(c).map_or_else(|| format!("{} us or more", GAP_LEADS[c - 1]), |e| format!("under {e} us"));
+                format!("{of} {} ms ({} gaps, {:.1} us each)", x[0] / 1_000_000, x[1], x[0] as f64 / x[1].max(1) as f64 / 1000.0)
+            })
+            .collect();
+        s.push_str(&format!("    those handed over in time, by how long before the gap: {}\n", list.join(", ")));
     }
     s.push_str(&phases_line("draw", &DRAW_PHASES, ["prepare and shader-read waits", "textures, targets, pipeline", "bindings"]));
     s.push_str(&draw_steps_line());
@@ -16649,7 +16691,7 @@ impl Exec {
         };
         self.batch_lists = !self.held && super::defer::wanted(class);
         self.skip_free = match super::tune::skip_free() {
-            0 => false,
+            0 | 4 => false,
             2 => !self.compute_cp && self.name != "gpu-acb0x50",
             _ => true,
         };
@@ -23666,6 +23708,13 @@ impl Exec {
                 // (`Spec::pt_linear`: the mirror's device address, which GPU-resolved scalar
                 // loads read at guest offsets; else the guest page table's.)
                 let pt = if found.tr.spec.pt_linear { super::resident::mirror_address() } else { super::pagetable::address() };
+                // (What it reads is known only to the program: guest memory gets the data of every
+                // shadow still kept for the batch first. A buffer's binding does so for its range.
+                // Not where it reads the mirror alone: shadows are of memory outside it.)
+                if reaches && !found.tr.spec.pt_linear && !self.resident.is_empty() {
+                    ADDRESS_MERGES.fetch_add(1, Ordering::Relaxed);
+                    self.flush_resident(None)?;
+                }
                 if !found.tr.spec.pt_linear {
                     note_table_reader(p.addr, &found.tr);
                 }

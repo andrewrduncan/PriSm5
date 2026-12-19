@@ -48,6 +48,16 @@ static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// Blocks a read needs before its decompression is shared out (2 MiB).
 const PAR_MIN: u64 = 32;
 
+/// What archive reads cost since the start, over all threads: ns in reads of stored bytes, those
+/// bytes, ns decompressing (or copying blocks kept as they were), bytes that came out of it.
+pub static COSTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn cost(k: usize, t: std::time::Instant, bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    COSTS[k].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+    COSTS[k + 1].fetch_add(bytes as u64, Relaxed);
+}
+
 /// How many threads decompress one large read's blocks (1: the reading thread alone).
 pub fn set_threads(n: usize) {
     THREADS.store(n.clamp(1, 16), std::sync::atomic::Ordering::Relaxed);
@@ -116,6 +126,13 @@ thread_local! {
 
 /// A block's stored bytes into `out` (64 KiB): copied when kept as it was, else decompressed.
 fn decode(stored: &[u8], out: &mut [u8]) -> io::Result<()> {
+    let t = std::time::Instant::now();
+    let r = decode_block(stored, out);
+    cost(2, t, out.len());
+    r
+}
+
+fn decode_block(stored: &[u8], out: &mut [u8]) -> io::Result<()> {
     if stored.len() == BLOCK {
         out.copy_from_slice(stored);
         return Ok(());
@@ -338,13 +355,16 @@ impl Archive {
         out
     }
 
-    fn with_handle<T>(&self, f: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
+    /// `f` with a handle of the archive, as a read of `bytes` stored bytes (`COSTS`).
+    fn with_handle<T>(&self, bytes: usize, f: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
         let h = self.handles.lock().unwrap().pop();
         let h = match h {
             Some(h) => h,
             None => File::open(&self.path)?,
         };
+        let t = std::time::Instant::now();
         let r = f(&h);
+        cost(0, t, bytes);
         let mut pool = self.handles.lock().unwrap();
         if pool.len() < HANDLES {
             pool.push(h);
@@ -369,10 +389,10 @@ impl Archive {
         let (off, stored) = self.block_at(i)?;
         let at = self.data_off + off;
         if stored == BLOCK {
-            return self.with_handle(|h| SeekReadExact::seek_read_exact(h, out, at));
+            return self.with_handle(BLOCK, |h| SeekReadExact::seek_read_exact(h, out, at));
         }
         let mut src = vec![0u8; stored];
-        self.with_handle(|h| SeekReadExact::seek_read_exact(h, &mut src, at))?;
+        self.with_handle(stored, |h| SeekReadExact::seek_read_exact(h, &mut src, at))?;
         decode(&src, out)
     }
 
@@ -396,7 +416,7 @@ impl Archive {
         STORED.with(|b| -> io::Result<()> {
             let mut src = b.borrow_mut();
             src.resize(len, 0);
-            self.with_handle(|h| SeekReadExact::seek_read_exact(h, &mut src[..len], self.data_off + start))?;
+            self.with_handle(len, |h| SeekReadExact::seek_read_exact(h, &mut src[..len], self.data_off + start))?;
             let src = &src[..len];
             let threads = THREADS.load(std::sync::atomic::Ordering::Relaxed).min(count.div_ceil(PAR_MIN / 2) as usize);
             if threads <= 1 || count < PAR_MIN {

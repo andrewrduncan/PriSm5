@@ -546,7 +546,10 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         }
         match r.kind {
             ResKind::Buffer => {
-                let v = Vsharp::decode(&w);
+                let mut v = Vsharp::decode(&w);
+                if v.num_records == u32::MAX {
+                    v.num_records = super::believed_count(addr, &lp.plan, i, user, &v);
+                }
                 let (format, dst_sel) = if let Some(formatted) = r.runtime {
                     // (As the full path: its V# is in the program's registers, format included.)
                     if formatted { (translate::FORMAT_RT, 0) } else { (0, 0) }
@@ -989,7 +992,10 @@ fn join_items_in(addr: u64, lp: &LeanPlan, nodes: &[(Ptr, Node)], te: &TrEntry, 
             }
         }
         if r.kind == ResKind::Buffer {
-            let v = Vsharp::decode(&w);
+            let mut v = Vsharp::decode(&w);
+            if v.num_records == u32::MAX {
+                v.num_records = super::believed_count(addr, &lp.plan, i, &s.user[..], &v);
+            }
             if lp.fmt_mask & (1 << i) != 0 {
                 match first.resources.get(i) {
                     Some(Resolved::Buffer(f)) if f.format == v.format && f.dst_sel == v.dst_sel => {}

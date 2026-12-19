@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 226] = [
+    static ALL: [Tunable; 227] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -272,6 +272,7 @@ pub mod tune {
         Tunable { name: "group_picks", env: "DS_GROUP_PICKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "open_grow", env: "DS_OPEN_GROW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "seg_reserve", env: "DS_SEG_RESERVE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "count_cap", env: "DS_COUNT_CAP", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "rays", env: "DS_RAYS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
@@ -492,7 +493,9 @@ pub mod tune {
     /// (`Exec::skip_free`). 1: every queue's, and a wait on a label of the batch's own asks for
     /// the barrier instead of recording it (recorded, it is what most of the barriers that guard
     /// nothing come right after); 2: the same on the graphics queue alone; 3: every queue's, such
-    /// waits as without the switch. (1 at GTA VI's prison window: 2.4 flips/s instead of
+    /// waits as without the switch; 4: every queue's such waits ask for the barrier, as the title's
+    /// own flushes do, and none is left out: the order stays, only two barriers in a row with no
+    /// work between them become one. (1 at GTA VI's prison window: 2.4 flips/s instead of
     /// 12.3, its ray tracing trees built from arguments not there yet, on the compute queues.)
     #[inline]
     pub fn skip_free() -> u64 {
@@ -543,7 +546,14 @@ pub mod tune {
         get(OPEN_GROW) != 0
     }
     const SEG_RESERVE: usize = 224;
-    const RAYS: usize = 225;
+    /// A V# the program built with a count of all ones from memory is bound with 64 MiB
+    /// (`shaders::believed_count`); 0: to the end of the mapping.
+    pub fn count_cap() -> bool {
+        get(COUNT_CAP) != 0
+    }
+    const COUNT_CAP: usize = 225;
+
+    const RAYS: usize = 226;
 
     /// What ray tests answer, live: 0 as `DS_BVH_MISS` says, 1 the scene's hits (rays on), 2
     /// nothing hit in any program. Switching translates the programs that trace anew.
@@ -568,6 +578,7 @@ pub mod tune {
         assert_eq!(ALL[GROUP_PICKS].name, "group_picks");
         assert_eq!(ALL[OPEN_GROW].name, "open_grow");
         assert_eq!(ALL[SEG_RESERVE].name, "seg_reserve");
+        assert_eq!(ALL[COUNT_CAP].name, "count_cap");
         assert_eq!(ALL[RAYS].name, "rays");
     }
 
@@ -4241,6 +4252,14 @@ pub fn status_ex(with_stacks: bool) -> String {
     let grown = shaders::OPEN_GROWN.each_ref().map(|c| c.load(Ordering::Relaxed));
     if grown != [0; 2] {
         s.push_str(&format!("    buffers whose length the GPU reads, longer than they are bound: {} bound up to their length (`tune open_grow`), {} of a length past belief left as they were\n", grown[0], grown[1]));
+    }
+    let merged = exec::ADDRESS_MERGES.load(Ordering::Relaxed);
+    if merged != 0 {
+        s.push_str(&format!("    shadows merged before a program that reads memory at addresses of its own: {merged} times\n"));
+    }
+    let capped = shaders::COUNT_CAPPED.load(Ordering::Relaxed);
+    if capped != 0 {
+        s.push_str(&format!("    buffers whose count in memory was all ones, bound with 64 MiB (`tune count_cap`): {capped}\n"));
     }
     if odd != 0 {
         s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
