@@ -1969,6 +1969,23 @@ struct Backing {
 }
 
 impl Backing {
+    /// The free page at the list's end: its memory, offset and block.
+    fn take_free(&mut self) -> Option<(PageMem, u64, usize)> {
+        let (b, off) = self.free.pop()?;
+        self.block_used[b] += 1;
+        Some((self.mems[b], off, b))
+    }
+
+    /// A block in system memory, all its pages free. (Never the block being filled, `cur`: video
+    /// memory with room again is taken before the rest of it.)
+    fn add_system(&mut self, mem: PageMem, page: u64) {
+        let b = self.mems.len();
+        self.mems.push(mem);
+        self.block_used.push(0);
+        self.system.push(b);
+        self.free.splice(0..0, (0..BLOCK / page).rev().map(|i| (b, i * page)));
+    }
+
     /// Page `off` of block `b`, unbound: free again.
     fn give_page(&mut self, b: usize, off: u64) {
         self.block_used[b] -= 1;
@@ -2121,17 +2138,17 @@ type PageMem = vk::DeviceMemory;
 /// A page of device memory for a sparse bind: a mirror page (freed pages
 /// first) or, with `marks`, a bit page of the written-bit maps.
 fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Result<(PageMem, u64, usize), String> {
-    if !marks {
-        if let Some((b, off)) = g.free.pop() {
-            g.block_used[b] += 1;
-            return Ok((g.mems[b], off, b));
+    // (Free pages of blocks in system memory, at the list's start, only once video memory has
+    // none: below.)
+    if !marks && g.free.last().is_some_and(|f| !g.system.contains(&f.0)) {
+        if let Some(p) = g.take_free() {
+            return Ok(p);
         }
     }
     let open = if marks { g.mark_cur } else { g.cur.map(|b| (b, g.next)) };
     let (b, off) = match open {
         Some((b, off)) if off + m.page <= BLOCK => (b, off),
         _ => {
-            let mut system = false;
             // (The spare block first, made outside this lock: `refill_spare`.)
             let mem = if let Some(mem) = g.spare.take() {
                 SPARE_EMPTY.store(true, Ordering::Release);
@@ -2146,14 +2163,18 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
                 return Err(SPARE_BUSY.into());
             } else {
                 let ta = std::time::Instant::now();
-                // (Refused: the block in system memory, slower to read, the data right. Without one
+                // (Refused: a page in system memory, slower to read, the data right. Without one
                 // the placement is bound as zeros: GTA VI's prologue on a 16 GB card, 2026-12-19,
                 // 210 placements in seconds with 2.4 GiB of the GTT to spare. The maps' bit pages,
                 // which every writing shader marks and which stay bound, only from video memory.)
                 let mem = match alloc_block_now(m) {
                     Err(e) if !marks => {
-                        system = true;
-                        alloc_system_block(m).ok_or(e)?
+                        if g.free.is_empty() {
+                            let mem = alloc_system_block(m).ok_or(e)?;
+                            g.add_system(mem, m.page);
+                        }
+                        *alloc_ns += ta.elapsed().as_nanos() as u64;
+                        return g.take_free().ok_or_else(|| "no page in system memory".to_string());
                     }
                     r => r?,
                 };
@@ -2162,9 +2183,6 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
             };
             g.mems.push(mem);
             g.block_used.push(0);
-            if system {
-                g.system.push(g.mems.len() - 1);
-            }
             (g.mems.len() - 1, 0)
         }
     };
