@@ -2162,6 +2162,14 @@ fn empty_index_args(w: &[u32; 5]) -> bool {
     w[0] == 0
 }
 
+/// Whether such records are dropped at once (`DS_DROP_EMPTY_ARGS=0`: read again, as before). A
+/// record read before this frame's culling wrote it is last frame's (review R2-7): the switch
+/// tells such a lost draw from others in one run.
+fn drop_empty_args() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_DROP_EMPTY_ARGS").map_or(true, |v| v != "0"))
+}
+
 fn promises_on() -> bool {
     super::tune::promises()
 }
@@ -3876,7 +3884,7 @@ impl Cp {
     }
 
     /// A held run's chunk begins on this worker (`Exec::held_chunk_begin`).
-    pub fn held_chunk_begin(&mut self, writes: Arc<super::ranges::Ranges>, keys: Arc<HashMap<super::images::ImageKey, u8>>, fills: Arc<[u64]>) {
+    pub fn held_chunk_begin(&mut self, writes: Arc<super::ranges::Ranges>, keys: Arc<HashMap<super::images::ImageKey, u8>>, fills: Arc<[(u64, u64)]>) {
         if let Some(e) = self.exec.as_mut() {
             e.held_chunk_begin(writes, keys, fills);
         }
@@ -6820,7 +6828,7 @@ impl Cp {
         if !self.index_args_past(&w) {
             return Some(w);
         }
-        if empty_index_args(&w) {
+        if drop_empty_args() && empty_index_args(&w) {
             ARGS_BEYOND[2].fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -7716,16 +7724,32 @@ impl Cp {
                         });
                         // Arguments that GPU work is still to write stay on the GPU: no
                         // shader register takes a word of them here.
-                        if p(1) == 0 && self.instance_offset_loc() == 0 && !super::capture::capturing() && !super::verify::args_check_on() {
+                        // (Why not, counted when GPU work still writes them: `ARGS_REFUSED`.)
+                        let mut refused = if p(1) != 0 {
+                            1
+                        } else if self.instance_offset_loc() != 0 {
+                            2
+                        } else if super::capture::capturing() || super::verify::args_check_on() {
+                            3
+                        } else {
+                            0
+                        };
+                        if refused == 0 {
                             let indexed = opcode == op::DRAW_INDEX_INDIRECT;
                             let size = if indexed { self.index_size().filter(|_| self.index_count != 0) } else { Some(0) };
+                            refused = 4;
                             if let Some(sz) = size {
+                                refused = 5;
                                 if self.exec.as_mut().is_some_and(|e| e.args_pending(a, if indexed { 20 } else { 16 })) {
                                     let index = indexed.then_some((self.index_base, sz));
                                     let count = if indexed { self.index_count } else { 3 };
                                     break 'args Some(super::exec::DrawArgs { count, instances: 1, index, base_vertex: Some(0), first_instance: 0, base_inst: None, gpu: Some(a) });
                                 }
                             }
+                        }
+                        let n = if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 };
+                        if self.exec.as_mut().is_some_and(|e| e.writes_pending(&[(a, n)])) {
+                            super::exec::ARGS_REFUSED[refused - 1].fetch_add(1, Ordering::Relaxed);
                         }
                         self.sync_reads(&[(a, if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 })]);
                         idraw_part(0, laps);
@@ -9554,13 +9578,15 @@ fn draw_index_reg(word: u32, i: u32) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    /// A new queue's context holds the clear-state values: colour writes in normal mode
-    /// (CB_COLOR_CONTROL 0x202) before any packet sets them.
     /// An emptied indexed indirect record (no index, its first index past the buffer: GTA's
     /// culling) is dropped at once, counted apart; one that draws inside the buffer is drawn.
     #[test]
     fn an_empty_indexed_record_past_its_buffer_is_dropped_at_once() {
         use std::sync::atomic::Ordering;
+        if !super::drop_empty_args() {
+            assert!(super::empty_index_args(&[0, 1, 0x7fff_ffff, 0, 0]));
+            return;
+        }
         let mut cp = super::Cp::new("test-gfx", false);
         cp.index_count = 717_312;
         let before = super::ARGS_BEYOND[2].load(Ordering::Relaxed);
@@ -9571,6 +9597,8 @@ mod tests {
         assert_eq!(cp.checked_index_args(0, [36, 1, 600, 0, 0]), Some([36, 1, 600, 0, 0]));
     }
 
+    /// A new queue's context holds the clear-state values: colour writes in normal mode
+    /// (CB_COLOR_CONTROL 0x202) before any packet sets them.
     #[test]
     fn a_new_queue_starts_in_the_clear_state() {
         let cp = super::Cp::new("test-gfx", false);

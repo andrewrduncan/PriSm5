@@ -6953,6 +6953,57 @@ thread_local! {
     pub(crate) static RESOLVE_SITE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("?") };
 }
 
+/// The binding that sent a stage's bindings under the image cache's lock (`Exec::bind_stage`):
+/// the memo loop stops at the first one it cannot take from this thread's memos.
+#[derive(Clone, Copy)]
+enum LockedBind {
+    View,
+    Dummy,
+    Sampler,
+    Table,
+    Storage,
+    Cube,
+    Array,
+    Floor,
+}
+
+/// By `LockedBind`: stages bound under the image cache's lock.
+static LOCKED_BINDS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// The census of `LOCKED_BINDS`, for the status.
+pub fn locked_binds_line() -> String {
+    let v = LOCKED_BINDS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    format!(
+        "    stages bound under the image cache's lock, by the first binding the memos missed: sampled view {}, null view {}, sampler {}, texture table {}, storage image {}, cube faces {}, other image array {}, floored samplers {}\n",
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]
+    )
+}
+
+/// Whether a fill of [base, base + len) (`f`) covers the first dword of the metadata at `meta`:
+/// one fill of an allocation may give several images' metadata their clear (Codex C9).
+fn fill_covers(f: (u64, u64), meta: u64) -> bool {
+    meta >= f.0 && meta.saturating_add(4) <= f.0.saturating_add(f.1)
+}
+
+/// Whether metadata in `metas` (a chunk's) lies in one of `fills` (another chunk's) and in none of
+/// `before` (the fills the work before the run made, which every chunk saw).
+fn missed_fill(mut fills: impl Iterator<Item = (u64, u64)>, metas: &HashSet<u64>, before: &[(u64, u64)]) -> bool {
+    !metas.is_empty() && fills.any(|f| metas.iter().any(|&m| fill_covers(f, m) && !before.iter().any(|&b| fill_covers(b, m))))
+}
+
+#[cfg(test)]
+#[test]
+fn a_fill_covers_every_metadata_inside_it() {
+    let f = (0x1000, 0x4000);
+    assert!(fill_covers(f, 0x1000) && fill_covers(f, 0x3000) && fill_covers(f, 0x4ffc));
+    assert!(!fill_covers(f, 0xffc) && !fill_covers(f, 0x4ffd) && !fill_covers(f, 0x5000));
+    // C9: one fill of [M, M+0x4000), a chunk binds a target whose metadata is M+0x2000.
+    let metas: HashSet<u64> = [0x3000].into_iter().collect();
+    assert!(missed_fill([f].into_iter(), &metas, &[]));
+    assert!(!missed_fill([f].into_iter(), &metas, &[(0x3000, 0x100)]), "the work before the run filled it");
+    assert!(!missed_fill([(0x8000, 0x100)].into_iter(), &metas, &[]));
+}
+
 impl Exec {
     fn tap_cs(&mut self, p: &Prepared, bound: &Bound) {
         let list = tap_list();
@@ -8191,7 +8242,7 @@ fn flush_for_line(flips: u64) -> String {
             format!("{} for {who} {:.2} ms ({:.2}; last {:#x}+{:#x})", if why.is_empty() { "sync" } else { why }, per(x[1]) / 1e6, per(x[0]), x[2], x[3])
         })
         .collect();
-    format!("    waits for own batches per flip by what for: {}\n", parts.join(", ")) + &span_import_line() + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed))
+    format!("    waits for own batches per flip by what for: {}\n", parts.join(", ")) + &span_import_line() + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh; waited for on the CPU, by why not: registers take its words {}, an instance offset slot {}, capture or check {}, no index size {}, the executor {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_REFUSED[0].load(Ordering::Relaxed), ARGS_REFUSED[1].load(Ordering::Relaxed), ARGS_REFUSED[2].load(Ordering::Relaxed), ARGS_REFUSED[3].load(Ordering::Relaxed), ARGS_REFUSED[4].load(Ordering::Relaxed))
 }
 
 fn flush_site_lines(flips: u64) -> String {
@@ -8965,6 +9016,11 @@ fn clamp_pipe() -> Result<&'static MergePipe, String> {
 const ARGS_SLOTS: u64 = 1 << 15;
 /// Indirect draws that took their arguments on the GPU: plain, indexed, mesh.
 pub(super) static ARGS_ON_GPU: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Single indirect draws that waited on the CPU for GPU work still writing their arguments, by why
+/// they did not take them on the GPU: the draw's registers take words of them (`p(1)`), its vertex
+/// shader has an instance offset slot, a capture or argument check, no index size, the executor
+/// (held, past a label wait, a deferred run's open batch, the path off, outside the mirror).
+pub(super) static ARGS_REFUSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn args_on_gpu() -> bool {
     super::tune::draw_args_gpu() && super::fe2::on() && super::resident::mirror_address() != 0 && !verify::enabled() && !sync_mode() && !DEVICE_LOST.load(Ordering::Relaxed)
@@ -15275,7 +15331,7 @@ pub struct Exec {
     held_run_writes: Option<std::sync::Arc<super::ranges::Ranges>>,
     held_run_keys: Option<std::sync::Arc<HashMap<super::images::ImageKey, u8>>>,
     /// And the blocks that work filled (`held_fills`).
-    held_run_fills: Option<std::sync::Arc<[u64]>>,
+    held_run_fills: Option<std::sync::Arc<[(u64, u64)]>>,
     /// The metadata the held run's fast-cleared images were bound with, and the images, found
     /// at the chunk's first use (`claim_meta`: once a chunk, not a draw).
     held_run_metas: Option<Vec<(u64, super::images::ImageKey)>>,
@@ -22647,6 +22703,11 @@ impl Exec {
         self.pending.overlaps_any(reads) || self.inflight.latest(reads, done_seq()).is_some() || self.closed_overlap(reads)
     }
 
+    /// Whether recorded or unfinished work of this executor writes into `reads` (no wait).
+    pub(super) fn writes_pending(&mut self, reads: &[(u64, u64)]) -> bool {
+        self.overlaps_pending(reads)
+    }
+
     fn overlaps_pending(&mut self, reads: &[(u64, u64)]) -> bool {
         let done = done_seq();
         self.inflight.prune(done);
@@ -24219,7 +24280,7 @@ impl Exec {
     /// command processor's held executor past a label wait does (its image notes its own, its
     /// CPU reads, placed ranges and uploaded pages kept for the stretch's checks), and stops on
     /// a CPU read of `writes` or a use of an image in `keys` (the held work before the run).
-    pub fn held_chunk_begin(&mut self, writes: std::sync::Arc<super::ranges::Ranges>, keys: std::sync::Arc<HashMap<super::images::ImageKey, u8>>, fills: std::sync::Arc<[u64]>) {
+    pub fn held_chunk_begin(&mut self, writes: std::sync::Arc<super::ranges::Ranges>, keys: std::sync::Arc<HashMap<super::images::ImageKey, u8>>, fills: std::sync::Arc<[(u64, u64)]>) {
         self.held = true;
         self.past_grow = true;
         self.held_reset();
@@ -24310,9 +24371,10 @@ impl Exec {
         self.held_clears.keys().map(|k| (*k, 0)).chain(self.held_over.iter().map(|k| (*k, 1))).collect()
     }
 
-    /// The blocks it filled that no image was known to have as metadata (`par::Run::held_fills`).
-    pub fn held_fill_blocks(&self) -> std::sync::Arc<[u64]> {
-        self.held_fills.iter().map(|f| f.base).collect()
+    /// The blocks it filled that no image was known to have as metadata (`par::Run::held_fills`):
+    /// [base, base + len) each, as one fill may cover several images' metadata (Codex C9).
+    pub fn held_fill_blocks(&self) -> std::sync::Arc<[(u64, u64)]> {
+        self.held_fills.iter().map(|f| (f.base, f.len)).collect()
     }
 
     /// Whether the block at `meta` was filled in this held stretch or in the held work before its
@@ -24324,17 +24386,17 @@ impl Exec {
         }
         self.held_metas.insert(meta);
         let mut own = false;
-        for f in self.held_fills.iter_mut().filter(|f| f.base == meta) {
+        for f in self.held_fills.iter_mut().filter(|f| fill_covers((f.base, f.len), meta)) {
             f.waited = true;
             own = true;
         }
-        own || self.held_run_fills.as_ref().is_some_and(|f| f.contains(&meta))
+        own || self.held_run_fills.as_ref().is_some_and(|f| f.iter().any(|&r| fill_covers(r, meta)))
     }
 
     /// Whether a chunk of a held run names metadata that an earlier chunk of the run filled
     /// (neither saw the other; `before`: the fills of the work before the run, which it saw).
-    pub fn chunk_missed_fill(&self, h: &HeldChunk, before: &[u64]) -> bool {
-        !h.metas.is_empty() && self.held_fills.iter().any(|f| h.metas.contains(&f.base) && !before.contains(&f.base))
+    pub fn chunk_missed_fill(&self, h: &HeldChunk, before: &[(u64, u64)]) -> bool {
+        missed_fill(self.held_fills.iter().map(|f| (f.base, f.len)), &h.metas, before)
     }
 
     /// The metadata this held executor's commands named.
@@ -25442,6 +25504,7 @@ impl Exec {
         // Sampled images and samplers from this thread's memos when every
         // one of them is there (no lock); else one image-cache lock for all.
         // Into the recycled vectors (only images and samplers fill them).
+        let mut cause = LockedBind::View;
         let memo = {
             let mut all = true;
             let tables = super::tune::table_views();
@@ -25459,6 +25522,7 @@ impl Exec {
                         Some(v) => bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(v))),
                         None => {
                             all = false;
+                            cause = LockedBind::Dummy;
                             break;
                         }
                     },
@@ -25472,6 +25536,7 @@ impl Exec {
                         }
                         None => {
                             all = false;
+                            cause = LockedBind::View;
                             break;
                         }
                     },
@@ -25479,6 +25544,7 @@ impl Exec {
                         Some(smp) => bound.imgs.push((b.binding, hal::DescKind::Sampler, hal::sampler_binding(smp))),
                         None => {
                             all = false;
+                            cause = LockedBind::Sampler;
                             break;
                         }
                     },
@@ -25496,11 +25562,17 @@ impl Exec {
                         }
                         None => {
                             all = false;
+                            cause = LockedBind::Table;
                             break;
                         }
                     },
                     (BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::StorageImageArray(_), _) => {
                         all = false;
+                        cause = match b.kind {
+                            BindingKind::CubeFaces(_) => LockedBind::Cube,
+                            BindingKind::ImageArray(_) => LockedBind::Array,
+                            _ => LockedBind::Storage,
+                        };
                         break;
                     }
                     _ => {}
@@ -25508,8 +25580,15 @@ impl Exec {
             }
             // (Textures without their top levels, `images::dropped`: their samplers keep off those
             // levels; a texel read of one goes the long way, which makes it whole.)
-            all && (!super::images::dropping() || floor_samplers(&found.tr.out, &found.resources, &mut bound, None).unwrap_or(false))
+            let floored = !all || !super::images::dropping() || floor_samplers(&found.tr.out, &found.resources, &mut bound, None).unwrap_or(false);
+            if all && !floored {
+                cause = LockedBind::Floor;
+            }
+            all && floored
         };
+        if !memo {
+            LOCKED_BINDS[cause as usize].fetch_add(1, Ordering::Relaxed);
+        }
         self.bind_note = Some((gens, memo));
         if memo {
             return Ok(bound);

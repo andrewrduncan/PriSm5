@@ -365,8 +365,12 @@ fn run() -> Result<(), String> {
     info!("decrypted eboot SHA-256 {hash}; tested fingerprint match {}", game.profile.is_some_and(|p| hash == p.tested_eboot));
     cpucheck::check();
     mem::reserve_guest_range()?;
-    crate::heap::linux::start_after_reserve();
-    info!("host heap: {}", crate::heap::linux::name());
+    // (Linux's own host heap; macOS keeps the system's, GH-39.)
+    #[cfg(target_os = "linux")]
+    {
+        crate::heap::linux::start_after_reserve();
+        info!("host heap: {}", crate::heap::linux::name());
+    }
     // (Spans of the guest range the host refused, macOS's own reservation: entered as taken.)
     mem::note_host_holes();
     gpu::resident::init_linux_faults();
