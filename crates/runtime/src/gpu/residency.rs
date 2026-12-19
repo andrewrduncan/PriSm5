@@ -38,6 +38,64 @@ pub fn keep_flips(keep: u64, short: [u64; 2], long: Option<[u64; 2]>, most: u64)
     };
     k.clamp(KEEP_FLIPS, most)
 }
+/// The textures the age rule dropped (`Class::Rewritten`, `Unused`: not what the title unmapped or
+/// superseded, nor what went for the driver), in cohorts of `KEEP_EVERY_MS` by when they went:
+/// [start ms, dropped, made again within `AGAIN_MS`, counted for a rise]. A return is put to the
+/// cohort its drop was in (Codex C32): a cohort tells whether to keep longer as soon as half of it
+/// is back, and whether to keep shorter only once all of it had `AGAIN_MS` to come back.
+pub struct Cohorts(std::collections::VecDeque<[u64; 4]>);
+
+impl Cohorts {
+    pub const fn new() -> Self {
+        Self(std::collections::VecDeque::new())
+    }
+
+    /// A texture the age rule dropped at `ms`.
+    pub fn dropped(&mut self, ms: u64) {
+        let start = ms - ms % KEEP_EVERY_MS;
+        match self.0.back_mut() {
+            Some(c) if c[0] == start => c[1] += 1,
+            _ => self.0.push_back([start, 1, 0, 0]),
+        }
+    }
+
+    /// One dropped at `at` made again at `now`.
+    pub fn back(&mut self, at: u64, now: u64) {
+        if now.saturating_sub(at) > AGAIN_MS {
+            return;
+        }
+        let start = at - at % KEEP_EVERY_MS;
+        if let Some(c) = self.0.iter_mut().find(|c| c[0] == start) {
+            c[2] += 1;
+        }
+    }
+
+    /// At `now`: [dropped, back] of the cohorts not yet counted for a rise in which half or more
+    /// are back already (`keep_flips`' `short`), and of the cohorts whose returns are all in,
+    /// which are forgotten (its `long`, None without any).
+    pub fn verdict(&mut self, now: u64) -> ([u64; 2], Option<[u64; 2]>) {
+        let mut early = [0, 0];
+        for c in self.0.iter().filter(|c| c[3] == 0) {
+            early = [early[0] + c[1], early[1] + c[2]];
+        }
+        let mut long = None::<[u64; 2]>;
+        while let Some(c) = self.0.front().filter(|c| now >= c[0] + KEEP_EVERY_MS + AGAIN_MS) {
+            let l = long.get_or_insert([0, 0]);
+            *l = [l[0] + c[1], l[1] + c[2]];
+            self.0.pop_front();
+        }
+        (early, long)
+    }
+
+    /// The cohorts `verdict` counted made the keep longer: not counted for a rise again.
+    pub fn risen(&mut self) {
+        self.0.iter_mut().for_each(|c| c[3] = 1);
+    }
+}
+
+/// The age rule's cohorts (`Cohorts`), kept by `images::stream` and its drops.
+pub static COHORTS: parking_lot::Mutex<Cohorts> = parking_lot::Mutex::new(Cohorts::new());
+
 /// How long textures merely unused are kept once `churning`, ms; then tried again.
 pub const CHURN_PAUSE_MS: u64 = 60_000;
 /// Times `churning` began a pause (the log).
@@ -243,6 +301,41 @@ mod tests {
         assert_eq!(keep_flips(40, [0, 0], Some([0, 0]), 600), 40, "nothing dropped: held (rs2-on-8g eased back to 6 so)");
         assert_eq!(keep_flips(40, [100, 30], Some([100, 30]), 600), 40, "between");
         assert_eq!(keep_flips(3, [4, 4], None, 600), 3, "too few to tell");
+    }
+
+    /// Codex C32: drops late in a window, returns after it, returns with no new drops.
+    #[test]
+    fn returns_count_for_the_cohort_they_were_dropped_in() {
+        let mut c = Cohorts::new();
+        (0..100).for_each(|_| c.dropped(1_950));
+        assert_eq!(c.verdict(2_000), ([100, 0], None), "none back yet: no verdict to keep shorter");
+        (0..90).for_each(|_| c.back(1_950, 3_000));
+        let (early, long) = c.verdict(4_000);
+        assert_eq!((early, long), ([100, 90], None), "back with no new drops: theirs");
+        assert_eq!(keep_flips(10, early, long, 600), 20);
+        c.risen();
+        assert_eq!(c.verdict(6_000).0, [0, 0], "counted for one rise only");
+        c.back(1_950, 13_000);
+        assert_eq!(c.verdict(11_999).1, None, "not all of it in before 12 s");
+        assert_eq!(c.verdict(12_000).1, Some([100, 90]), "then whole, and forgotten");
+        assert_eq!(c.verdict(14_000), ([0, 0], None));
+    }
+
+    #[test]
+    fn a_cohort_that_did_not_come_back_keeps_shorter_once_matured() {
+        let mut c = Cohorts::new();
+        (0..50).for_each(|_| c.dropped(5_000));
+        c.back(5_000, 5_500);
+        let (early, long) = c.verdict(9_000);
+        assert_eq!(keep_flips(40, early, long, 600), 40, "young: held");
+        let (early, long) = c.verdict(16_000);
+        assert_eq!(long, Some([50, 1]));
+        assert_eq!(keep_flips(40, early, long, 600), 30);
+        c.back(5_000, 30_000);
+    }
+
+    #[test]
+    fn churning_is_kept_as_long_as_may_be_and_still_back() {
         assert!(churning(600, 600, [20, 14]), "at most and most back");
         assert!(!churning(300, 600, [20, 14]), "may still be kept longer");
         assert!(!churning(600, 600, [20, 4]), "few back");

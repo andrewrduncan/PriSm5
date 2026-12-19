@@ -3767,8 +3767,22 @@ fn make_room(frame: u64, ms: u64) {
     room.going = Some(super::exec::quiet_ticket());
 }
 
-/// Images `stream` dropped lately and when (`residency::AGAIN_MS`), and how many those are.
-static DROPPED_LATELY: Mutex<Option<HashMap<ImageKey, u64>>> = Mutex::new(None);
+/// Images `stream` dropped lately: when (`residency::AGAIN_MS`), and whether by the age rule
+/// (`residency::Cohorts`); and how many those are.
+static DROPPED_LATELY: Mutex<Option<HashMap<ImageKey, (u64, bool)>>> = Mutex::new(None);
+
+/// `stream` dropped `key` at `ms`, by the age rule with `aged`: marked under the cache's lock, as
+/// part of the drop, so that a lookup making it again at once is counted (Codex C32).
+fn note_dropped(key: ImageKey, ms: u64, aged: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut m = DROPPED_LATELY.lock();
+    let m = m.get_or_insert_with(Default::default);
+    m.insert(key, (ms, aged));
+    STREAMED_LEN.store(m.len() as u64, Relaxed);
+    if aged {
+        super::residency::COHORTS.lock().dropped(ms);
+    }
+}
 static STREAMED_LEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `key`'s image was made (`create_in`).
@@ -3781,8 +3795,12 @@ fn note_streamed(key: &ImageKey, made: Option<&(hal::Image, hal::ImageMemory, u6
         return;
     }
     if let Some(m) = DROPPED_LATELY.lock().as_mut() {
-        if m.remove(key).is_some_and(|at| pressure_clock_ms().saturating_sub(at) <= super::residency::AGAIN_MS) {
+        let now = pressure_clock_ms();
+        if let Some((at, aged)) = m.remove(key).filter(|(at, _)| now.saturating_sub(*at) <= super::residency::AGAIN_MS) {
             super::residency::AGAIN.fetch_add(1, Relaxed);
+            if aged {
+                super::residency::COHORTS.lock().back(at, now);
+            }
         }
         STREAMED_LEN.store(m.len() as u64, Relaxed);
     }
@@ -3810,10 +3828,6 @@ struct Streaming {
     /// looked at, and the drops and returns counted then.
     keep: u64,
     kept_at: u64,
-    seen: [u64; 2],
-    /// The same every `residency::AGAIN_MS`, for easing back.
-    long_at: u64,
-    long_seen: [u64; 2],
     /// Until when textures merely unused are kept (`residency::CHURN_PAUSE_MS`).
     churn_until: u64,
 }
@@ -3826,7 +3840,7 @@ fn stream() {
     use std::sync::atomic::Ordering::Relaxed;
     static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static ST: Mutex<Streaming> =
-        Mutex::new(Streaming { flip: 0, flip_at: 0, flip_ms: 33, rate: rs::Rate::new(), walked: 0, list: Vec::new(), held: [0; 5], in_use: [0; 5], said: 0, going: None, next: 0, keep: 3, kept_at: 0, seen: [0; 2], long_at: 0, long_seen: [0; 2], churn_until: 0 });
+        Mutex::new(Streaming { flip: 0, flip_at: 0, flip_ms: 33, rate: rs::Rate::new(), walked: 0, list: Vec::new(), held: [0; 5], in_use: [0; 5], said: 0, going: None, next: 0, keep: 3, kept_at: 0, churn_until: 0 });
     let on = super::tune::residency();
     if !on && !*LOG.get_or_init(|| std::env::var("DS_RESIDENCY_LOG").is_ok_and(|v| v.trim() == "1")) {
         return;
@@ -3880,13 +3894,12 @@ fn stream() {
             let ages = [a, b, c, secs(d), secs(e)];
             // (Kept longer while what goes comes back: `residency::keep_flips`.)
             if ms >= st.kept_at + rs::KEEP_EVERY_MS {
-                let seen = [rs::DROPPED[1..].iter().map(|c| c.load(Relaxed)).sum::<u64>(), rs::AGAIN.load(Relaxed)];
-                let short = [seen[0] - st.seen[0], seen[1] - st.seen[1]];
-                let long = (ms >= st.long_at + rs::AGAIN_MS).then(|| [seen[0] - st.long_seen[0], seen[1] - st.long_seen[1]]);
-                if long.is_some() {
-                    (st.long_at, st.long_seen) = (ms, seen);
-                }
+                // (By the age rule's cohorts, each return put to its drop's: `residency::Cohorts`.)
+                let (short, long) = rs::COHORTS.lock().verdict(ms);
                 let keep = rs::keep_flips(st.keep, short, long, secs(rs::KEEP_MOST_S));
+                if keep > st.keep || rs::churning(keep, secs(rs::KEEP_MOST_S), short) {
+                    rs::COHORTS.lock().risen();
+                }
                 // (Kept as long as may be and still half come back: the set used does not fit, so
                 // dropping what is merely unused only uploads it again; kept for a while instead,
                 // new textures going to system memory (`note_pressure`) as without the switch.)
@@ -3898,9 +3911,9 @@ fn stream() {
                     st.churn_until = ms + rs::CHURN_PAUSE_MS;
                 }
                 if keep != st.keep && (keep > 2 * rs::KEEP_FLIPS || st.keep > 2 * rs::KEEP_FLIPS) {
-                    crate::info!("residency: textures go after {keep} flips unused (were {}; {} dropped, {} made again in {} s)", st.keep, seen[0] - st.seen[0], seen[1] - st.seen[1], rs::KEEP_EVERY_MS / 1000);
+                    crate::info!("residency: textures go after {keep} flips unused (were {}; of the drops not yet counted {} of {} back; of those all in {:?})", st.keep, short[1], short[0], long);
                 }
-                (st.keep, st.kept_at, st.seen) = (keep, ms, seen);
+                (st.keep, st.kept_at) = (keep, ms);
             }
             (st.list, st.held, st.in_use) = im.streamable(frame, secs(rs::REWRITTEN_S).max(st.keep), st.keep, ms >= st.churn_until, ages);
         }
@@ -3910,6 +3923,7 @@ fn stream() {
             for key in im.free_for_driver(frame, &st.list, short) {
                 if let Some((e, bytes, _)) = im.drop_image(&key) {
                     freed += bytes;
+                    note_dropped(key, ms, false);
                     gone.push(key);
                     out.push(e);
                 }
@@ -3936,6 +3950,7 @@ fn stream() {
                     freed += bytes;
                 }
                 rs::DROPPED[class as usize].fetch_add(1, Relaxed);
+                note_dropped(key, ms, matches!(class, rs::Class::Rewritten | rs::Class::Unused));
                 gone.push(key);
                 out.push(e);
             }
@@ -3984,9 +3999,8 @@ fn stream() {
             let mut m = DROPPED_LATELY.lock();
             let m = m.get_or_insert_with(Default::default);
             if walk {
-                m.retain(|_, at| ms.saturating_sub(*at) <= rs::AGAIN_MS);
+                m.retain(|_, (at, _)| ms.saturating_sub(*at) <= rs::AGAIN_MS);
             }
-            m.extend(gone.into_iter().map(|k| (k, ms)));
             STREAMED_LEN.store(m.len() as u64, Relaxed);
         }
         // (Not a flip that stopped at `A_FLIP_IMAGES` with more to go.)
