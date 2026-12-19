@@ -576,6 +576,11 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
             crate::platform::loader_hooks::patch_main(&mut p, &ranges);
         }
     }
+    // (Native arm64: what the title's translation patches use, readied.)
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if m.is_main {
+        crate::native::title_init(m.base, p.image);
+    }
     let tramp_used = p.tramp_used;
     // Protections. Segments can share a page (PS5: the end of .bss and the
     // no-access dynamic-link data), so each page gets the union of the

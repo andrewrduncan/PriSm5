@@ -11,6 +11,10 @@
 //!   cores to itself; here it shares them): `spin-idle` where a look found nothing, `spin-work`
 //!   where it found some. The runtime backs a thread off (sleeps it) after a streak of idle
 //!   looks, and ends the streak at work.
+//! - `hook`: a runtime function (`handler`, by name: the runtime's table of them) called with
+//!   the title's registers, which it may change, before the instruction at `at`. For settings
+//!   the player chooses that the title has no way to take (its render size: a port's Render
+//!   Scale), never to change what the title does.
 //!
 //! The format, line by line (`#` starts a comment):
 //!
@@ -40,6 +44,7 @@ pub enum Kind {
     Relaxed,
     SpinIdle,
     SpinWork,
+    Hook,
 }
 
 impl Kind {
@@ -48,6 +53,7 @@ impl Kind {
             "relaxed" => Kind::Relaxed,
             "spin-idle" => Kind::SpinIdle,
             "spin-work" => Kind::SpinWork,
+            "hook" => Kind::Hook,
             _ => return None,
         })
     }
@@ -58,6 +64,8 @@ impl Kind {
 pub mod event {
     pub const IDLE: u64 = 1;
     pub const WORK: u64 = 2;
+    /// A `hook`: the runtime calls the patch's handler.
+    pub const HOOK: u64 = 3;
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +79,8 @@ pub struct Patch {
     /// The length and FNV-1a hash of the module's bytes at `at`.
     pub expect: (u64, u64),
     pub why: String,
+    /// A `hook`'s runtime function.
+    pub handler: Option<String>,
     /// Its line in the file.
     pub line: usize,
 }
@@ -117,7 +127,13 @@ pub fn parse(file: &str, text: &str) -> Result<Title, String> {
             _ => return Err(err("`expect` is a length and a hash")),
         };
         let (why, module) = (get("why")?.clone(), get("module")?.clone());
-        t.patches.push(Patch { name: name.clone(), module, kind, at, end, expect, why, line });
+        let handler = match (kind, f.get("handler")) {
+            (Kind::Hook, Some(h)) => Some(h.clone()),
+            (Kind::Hook, None) => return Err(err("`hook` needs `handler`")),
+            (_, Some(_)) => return Err(err("only `hook` takes `handler`")),
+            (_, None) => None,
+        };
+        t.patches.push(Patch { name: name.clone(), module, kind, at, end, expect, why, handler, line });
         Ok(())
     };
     for (n, raw) in text.lines().enumerate() {
@@ -139,7 +155,7 @@ pub fn parse(file: &str, text: &str) -> Result<Title, String> {
                 _ => return Err(format!("{file}:{line}: `{k}` before the first patch")),
             },
             Some((_, _, f)) => {
-                if !matches!(k, "module" | "kind" | "at" | "end" | "expect" | "why") {
+                if !matches!(k, "module" | "kind" | "at" | "end" | "expect" | "why" | "handler") {
                     return Err(format!("{file}:{line}: unknown key `{k}`"));
                 }
                 if f.insert(k.into(), v.into()).is_some() {
@@ -194,10 +210,15 @@ impl Applied {
                 report.push(format!("patch [{}] ({}:{}): {file}+{:#x} is not in its code: not applied", p.name, title.file, p.line, p.at));
                 continue;
             }
+            if p.kind != Kind::Relaxed && a.points.contains_key(&p.at) {
+                report.push(format!("patch [{}] ({}:{}): another patch's call is at {file}+{:#x}: not applied", p.name, title.file, p.line, p.at));
+                continue;
+            }
             match p.kind {
                 Kind::Relaxed => a.relaxed.push((p.at, p.end)),
                 Kind::SpinIdle => _ = a.points.insert(p.at, event::IDLE | (k as u64) << 8),
                 Kind::SpinWork => _ = a.points.insert(p.at, event::WORK | (k as u64) << 8),
+                Kind::Hook => _ = a.points.insert(p.at, event::HOOK | (k as u64) << 8),
             }
             report.push(format!("patch [{}] at {file}+{:#x} ({:?}): {}", p.name, p.at, p.kind, p.why));
         }

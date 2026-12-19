@@ -29,3 +29,88 @@ kind spin-work
 at 0x83b570   # `mov rdi,rbx`, before the worker loop calls the job it took
 expect 3 0x4ac19f19ced3307f
 why the worker runs a job: its idle streak ends
+
+# The render size (a port's Render Scale, `DS_RENDER_SIZE`, `DS_DISPLAY_MODE`; the output size,
+# `DS_OUTPUT_SIZE`): the title renders at its display mode's size (2560x1440 at the gate) and
+# takes no other. The same hooks as the x86 build's title fixes (runtime `dispmode`); with no
+# setting chosen they leave the title as it is.
+
+[display mode held (render resolution)]
+module eboot.bin
+kind hook
+at 0x9fe6a8
+expect 5 0x64be9b4d9841022e
+handler dispmode::hook_display
+why the title's render resolution follows its options (2560x1440 at the gate) and no PC setting
+
+[display mode held (effective mode)]
+module eboot.bin
+kind hook
+at 0xb2606e
+expect 5 0x64be9b4d9841022e
+handler dispmode::hook_rax
+why the effective mode follows the options
+
+[display mode held (UI scale)]
+module eboot.bin
+kind hook
+at 0xde88c0
+expect 6 0x009edbe6ece0abb9
+handler dispmode::hook_r15
+why the UI's scale follows the options' mode (4K for modes 3-5)
+
+[display mode held (frame settings)]
+module eboot.bin
+kind hook
+at 0xa4f2e9
+expect 5 0x5019e61086cedfec
+handler dispmode::hook_snapshot
+why the frame's copy of the settings keeps the options' mode
+
+[render size]
+module eboot.bin
+kind hook
+at 0x90a6fc
+expect 7 0x1ff36c6035ccf317
+handler dispmode::hook_render_size
+why the title renders at its mode's size (2560x1440 at the gate) and no PC setting
+
+[output size (constructor)]
+module eboot.bin
+kind hook
+at 0x90b278
+expect 6 0x2247b521bcdead6b
+handler dispmode::hook_ctor_sizes
+why the title outputs 3840x2160 whatever the display
+
+[output size (display target 0)]
+module eboot.bin
+kind hook
+at 0x90af7e
+expect 5 0x5019e61086cedfec
+handler dispmode::hook_targets
+why the display targets are made at 3840x2160
+
+[output size (display target 1)]
+module eboot.bin
+kind hook
+at 0x90b06b
+expect 5 0x5019e61086cedfec
+handler dispmode::hook_targets
+why the display targets are made at 3840x2160
+
+[output size (size getter)]
+module eboot.bin
+kind hook
+at 0x90ac57
+expect 8 0xe366030876dbf04d
+handler dispmode::hook_size_getter
+why the mode's sizes come from per-mode tables (the UI's target among their users)
+
+[output size (UI canvas)]
+module eboot.bin
+kind hook
+at 0xde85db
+expect 7 0xa7e4cfea432e97d5
+handler dispmode::hook_ui_canvas
+why the UI is laid out on a 3840x2160 canvas in modes 3-5

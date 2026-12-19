@@ -70,18 +70,86 @@ pub fn set_title(id: &str) {
     if let (Some(t), Ok(off)) = (&mut t, std::env::var("PRISM5_PATCHES_OFF")) {
         t.patches.retain(|p| !off.split(',').any(|x| !x.is_empty() && p.name.contains(x)));
     }
+    // (Each `hook`'s handler found by name; a patch whose handler isn't one is left out.)
+    let mut hooks = Vec::new();
+    if let Some(t) = &mut t {
+        t.patches.retain(|p| match &p.handler {
+            Some(h) if hook_named(h).is_none() => {
+                crate::warn!("{id}: patch [{}] ({}:{}): no runtime function {h}: left out", p.name, t.file, p.line);
+                false
+            }
+            _ => true,
+        });
+        hooks = t.patches.iter().map(|p| p.handler.as_deref().and_then(hook_named)).collect();
+    }
     match &t {
         Some(t) => crate::info!("{id}: {} translation patches ({})", t.patches.len(), t.file),
         None => crate::info!("{id}: no translation patches"),
     }
+    let _ = HOOKS.set(hooks);
     let _ = TITLE.set(t);
 }
 
-/// What a title's patch calls (`Cpu::patch`): `arg`'s low byte is a `recomp::patches::event`.
-extern "C" fn patch_event(_cpu: *mut Cpu, arg: u64) {
+/// A runtime function a title's `hook` patch calls: the title's 16 general registers in
+/// encoding order (rax, rcx, ..., r15), which it may change, and the patch's index.
+type Hook = guest_ty!(fn(*const u64, u32));
+
+/// Each patch's hook (by its index in the title's file), and the part of the runtime it
+/// belongs to.
+static HOOKS: std::sync::OnceLock<Vec<Option<(Hook, &'static str)>>> = std::sync::OnceLock::new();
+
+/// The runtime functions title patches may name (`handler`), with the part of the runtime
+/// each belongs to (`title_init` readies the parts a title's patches use).
+fn hook_named(name: &str) -> Option<(Hook, &'static str)> {
+    use crate::dispmode as d;
+    let f: Hook = match name {
+        "dispmode::hook_display" => d::hook_display,
+        "dispmode::hook_rax" => d::hook_rax,
+        "dispmode::hook_r15" => d::hook_r15,
+        "dispmode::hook_snapshot" => d::hook_snapshot,
+        "dispmode::hook_render_size" => d::hook_render_size,
+        "dispmode::hook_ctor_sizes" => d::hook_ctor_sizes,
+        "dispmode::hook_targets" => d::hook_targets,
+        "dispmode::hook_size_getter" => d::hook_size_getter,
+        "dispmode::hook_ui_canvas" => d::hook_ui_canvas,
+        _ => return None,
+    };
+    // (All of them `dispmode`'s so far.)
+    Some((f, "dispmode"))
+}
+
+/// Readies the parts of the runtime the title's `hook` patches use, once its main module is
+/// loaded at `base` (`image` its bytes as loaded).
+pub fn title_init(base: u64, image: &[u8]) {
+    let parts: std::collections::BTreeSet<&str> = HOOKS.get().into_iter().flatten().flatten().map(|h| h.1).collect();
+    for part in parts {
+        match part {
+            "dispmode" => {
+                crate::pcsettings::convar::init(base, image);
+                crate::dispmode::init();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a title's patch calls (`Cpu::patch`): `arg`'s low byte is a `recomp::patches::event`,
+/// the patch's index above it.
+extern "C" fn patch_event(cpu: *mut Cpu, arg: u64) {
     match arg & 0xff {
         recomp::patches::event::IDLE => crate::jobidle::idle(),
         recomp::patches::event::WORK => crate::jobidle::work(),
+        recomp::patches::event::HOOK => {
+            let Some(Some((f, _))) = HOOKS.get().and_then(|h| h.get((arg >> 8) as usize)) else { return };
+            let cpu = unsafe { &mut *cpu };
+            // (As the x86 build's hooks have them, `patch::Patcher::hook`: rsp as its trampoline
+            // saw it, 0xD8 below the title's.)
+            let mut regs = cpu.gpr;
+            regs[4] = cpu.gpr[4].wrapping_sub(0xd8);
+            f(regs.as_ptr(), (arg >> 8) as u32);
+            regs[4] = cpu.gpr[4];
+            cpu.gpr = regs;
+        }
         _ => {}
     }
 }
