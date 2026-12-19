@@ -36,6 +36,27 @@ pub enum Class {
     Unused = 3,
 }
 
+/// Render and storage targets have no stand-in (`images::standin`): the headroom keeps the
+/// largest made within `TARGET_MS` free for them, `TARGET_MAX` at most.
+const TARGET_MS: u64 = 60_000;
+const TARGET_MAX: u64 = 256 * MIB;
+/// [the largest target made lately, bytes; when, ms].
+static TARGET: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A render or storage target of `bytes` was made at `ms`.
+pub fn target_made(bytes: u64, ms: u64) {
+    let at = TARGET[1].load(Relaxed);
+    if bytes >= TARGET[0].load(Relaxed) || ms > at + TARGET_MS {
+        TARGET[0].store(bytes.min(TARGET_MAX), Relaxed);
+        TARGET[1].store(ms, Relaxed);
+    }
+}
+
+/// The room kept for targets at `ms` (`target_made`), bytes.
+pub fn target_reserve(ms: u64) -> u64 {
+    if ms <= TARGET[1].load(Relaxed) + TARGET_MS { TARGET[0].load(Relaxed) } else { 0 }
+}
+
 /// The headroom for `busiest` bytes of images made in a second, when a dropped image's memory
 /// comes free after `free_ms`, of `budget` bytes: twice what is made in that time.
 pub fn headroom(busiest: u64, free_ms: u64, budget: u64) -> u64 {
@@ -178,6 +199,19 @@ pub static HELD_US: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_targets_room_is_the_largest_of_the_last_minute() {
+        // (The only test of `TARGET`: its times are its own.)
+        target_made(64 * MIB, 1_000);
+        target_made(32 * MIB, 2_000);
+        assert_eq!(target_reserve(2_000), 64 * MIB);
+        target_made(1 << 40, 3_000);
+        assert_eq!(target_reserve(3_000), TARGET_MAX);
+        assert_eq!(target_reserve(3_000 + TARGET_MS + 1), 0);
+        target_made(8 * MIB, 3_000 + TARGET_MS + 1);
+        assert_eq!(target_reserve(3_000 + TARGET_MS + 1), 8 * MIB);
+    }
 
     #[test]
     fn headroom_follows_the_rate_within_bounds() {

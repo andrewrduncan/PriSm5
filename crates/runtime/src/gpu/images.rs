@@ -3789,7 +3789,8 @@ fn stream() {
     st.flip_ms = (st.flip_ms * 7 + ms.saturating_sub(st.flip_at) / (frame - st.flip).max(1)) / 8;
     (st.flip, st.flip_at) = (frame, ms);
     let busiest = st.rate.busiest(ms);
-    let headroom = rs::headroom(busiest, rs::free_ms(st.flip_ms), budget);
+    // (With room kept for the largest target made lately: targets have no stand-in.)
+    let headroom = rs::headroom(busiest, rs::free_ms(st.flip_ms), budget) + if on { rs::target_reserve(ms) } else { 0 };
     #[cfg(gpu_vulkan)]
     let holds = super::slab::room_for(rs::size());
     #[cfg(not(gpu_vulkan))]
@@ -6977,6 +6978,9 @@ impl Images {
             }
         }
         let r = self.create_in(key, big_on_small_card(&key) || pressure);
+        if let (Ok((_, _, bytes)), true) = (&r, storage) {
+            super::residency::target_made(*bytes, pressure_clock_ms());
+        }
         if r.is_ok() || storage || !super::tune::residency() {
             return r;
         }
@@ -11748,6 +11752,7 @@ impl Images {
             k
         } else {
             let (image, mem, bytes) = self.create_in(key, big_on_small_card(&key))?;
+            super::residency::target_made(bytes, pressure_clock_ms());
             let first = self.first_depth(s);
             self.to_general_as(image, key.format, first);
             self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
