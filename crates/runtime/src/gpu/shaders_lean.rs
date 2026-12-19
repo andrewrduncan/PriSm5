@@ -606,7 +606,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                         fail(resources, res_addrs);
                         return None;
                     };
-                    specs.push(ResSpec::Image { dim, class: translate::NumClass::Float, depth: true, order: 0 });
+                    let class = if r.written { translate::NumClass::Float } else { super::null_class(lp.key, i) };
+                    specs.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                     resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
                     continue;
                 }
