@@ -395,6 +395,35 @@ fn indexed_indirect_fan_and_instanced_draws() {
         M::draw_indexed(c, 4, 1, 0, 8, 0);
     });
     assert!(right(&b) && !left(&b), "indexed fan");
+    // Indirect fans (arguments a kernel rewrites): without indices, with them, and two indexed
+    // draws (left by vertex offset 4, right by 8) with a count of 1.
+    let fans = host(256);
+    put(&fans, 0, &[4u32, 1, 4, 0]);
+    put(&fans, 64, &[4u32, 1, 0, 8, 0]);
+    put(&fans, 128, &[4u32, 1, 0, 4, 0, 0, 0, 0, 4, 1, 0, 8, 0]);
+    let b = run(&|c| {
+        M::set_topology(c, Topology::TriangleFan);
+        M::draw_indirect(c, fans.buffer, 0, 1, 16);
+    });
+    assert!(left(&b) && !right(&b), "indirect fan");
+    let b = run(&|c| {
+        M::set_topology(c, Topology::TriangleFan);
+        M::bind_index_buffer(c, idx.buffer, 64, IndexType::U32);
+        M::draw_indexed_indirect(c, fans.buffer, 64, 1, 20);
+    });
+    assert!(right(&b) && !left(&b), "indexed indirect fan");
+    let b = run(&|c| {
+        M::set_topology(c, Topology::TriangleFan);
+        M::bind_index_buffer(c, idx.buffer, 64, IndexType::U32);
+        M::draw_indexed_indirect(c, fans.buffer, 128, 2, 32);
+    });
+    assert!(right(&b) && left(&b), "two indexed indirect fans");
+    let b = run(&|c| {
+        M::set_topology(c, Topology::TriangleFan);
+        M::bind_index_buffer(c, idx.buffer, 64, IndexType::U32);
+        M::draw_indexed_indirect_count(c, fans.buffer, 128, cnt.buffer, 0, 2, 32);
+    });
+    assert!(left(&b) && !right(&b), "indexed indirect fans with a count");
     // Two instances: the second moved right by the push constant's offset.
     let b = run(&|c| {
         M::bind_index_buffer(c, idx.buffer, 0, IndexType::U16);
@@ -447,23 +476,34 @@ fn rect_lists() {
     let v = vertices(&[([-1.0, 1.0, 0.5], [0.5, 0.0, 0.0, 1.0]), ([0.0, 1.0, 0.5], [0.5, 0.5, 0.0, 1.0]), ([-1.0, 0.0, 0.5], [0.5, 0.0, 0.5, 1.0])]);
     let idx = host(64);
     put(&idx, 0, &[0u16, 1, 2, 0]);
+    // Indirect arguments: one rect without indices, one with; a count of 0.
+    let ind = host(128);
+    put(&ind, 0, &[3u32, 1, 0, 0]);
+    put(&ind, 64, &[3u32, 1, 0, 0, 0]);
+    let zero = host(16);
+    put(&zero, 0, &[0u32]);
     let mut outs = Vec::new();
-    for indexed in [false, true] {
+    for (indexed, indirect, counted) in [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (true, true, true)] {
         let mut out = None;
         one_shot(|c| {
             color_pass(c, &color, [0.0, 0.0, 0.0, 0.0], None);
             bind_draw(c, &p, &v, w, h);
             if indexed {
                 M::bind_index_buffer(c, idx.buffer, 0, IndexType::U16);
-                M::draw_indexed(c, 3, 1, 0, 0, 0);
-            } else {
-                M::draw(c, 3, 1, 0, 0);
+            }
+            match (indexed, indirect, counted) {
+                (_, _, true) => M::draw_indexed_indirect_count(c, ind.buffer, 64, zero.buffer, 0, 1, 20),
+                (true, true, _) => M::draw_indexed_indirect(c, ind.buffer, 64, 1, 20),
+                (false, true, _) => M::draw_indirect(c, ind.buffer, 0, 1, 16),
+                (true, false, _) => M::draw_indexed(c, 3, 1, 0, 0, 0),
+                (false, false, _) => M::draw(c, 3, 1, 0, 0),
             }
             M::end_rendering(c);
             out = Some(color.read_back(c, Aspects::COLOR, 4));
         });
         outs.push(read::<u8>(&out.unwrap()));
     }
+    assert_eq!(outs.pop().unwrap().chunks(4).filter(|p| p[3] != 0).count(), 0, "indirect with a count of 0");
     for b in &outs {
         let covered = b.chunks(4).filter(|p| p[3] != 0).count();
         assert_eq!(covered, 16 * 16, "the top-left quarter, all four corners");
@@ -472,6 +512,7 @@ fn rect_lists() {
         assert!(p[0].abs_diff(128) <= 4 && p[1].abs_diff(120) <= 12 && p[2].abs_diff(120) <= 12, "{p:?}");
     }
     assert_eq!(outs[0], outs[1], "indexed and not");
+    assert_eq!((&outs[0], &outs[1]), (&outs[2], &outs[3]), "indirect as direct");
     // The same rect with its right angle at the second corner (top left, top right, bottom
     // right) and at the third: the same texels covered.
     for c in [[[-1.0f32, 1.0], [0.0, 1.0], [0.0, 0.0]], [[-1.0, 0.0], [0.0, 1.0], [-1.0, 1.0]]] {
@@ -664,6 +705,40 @@ fn clip_distances_in_both_routes() {
         let drawn = |x: u32, y: u32| px[((y * w + x) * 4 + 3) as usize] != -7.0;
         let (left, right) = ((0..h).filter(|&y| (0..w / 2 - 1).any(|x| drawn(x, y))).count(), (0..h).filter(|&y| (w / 2 + 1..w).all(|x| drawn(x, y))).count());
         assert_eq!((left, right), (0, h as usize), "{name}: rows drawn left of x = 0, rows drawn whole right of it");
+    }
+}
+
+/// The same clip distance through the rect-list route: a full-screen rect (three corners and the
+/// derived fourth, whose distance is derived as its other outputs are) has its left half cut.
+#[test]
+fn clip_distances_in_rect_lists() {
+    let (w, h) = (32, 32);
+    let f = Format::R8G8B8A8_UNORM;
+    let color = target(f, w, h);
+    let (vs, fs) = (words(CLIP_VS), words(RECT_FS));
+    let gs = rdna::translate::gs::rect_list_gs(0b11, 0b11);
+    let b = [BindingDesc { binding: 0, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::VERTEX }];
+    let p = gfx(&[(StageKind::Vertex, &vs), (StageKind::Geometry, &gs), (StageKind::Fragment, &fs)], &[f], &[no_blend()], Format::UNDEFINED, &b, 0);
+    let v = vertices(&[([-1.0, 1.0, 0.5], WHITE), ([1.0, 1.0, 0.5], WHITE), ([-1.0, -1.0, 0.5], WHITE)]);
+    let mut out = None;
+    one_shot(|c| {
+        color_pass(c, &color, [0.0, 0.0, 0.0, 0.0], None);
+        M::bind_pipeline(c, BindPoint::Graphics, p.pipeline);
+        M::push_bindings(c, BindPoint::Graphics, p.layout, &[(0, DescKind::StorageBuffer, M::buffer_range(v.buffer, 0, v.size))], &[]);
+        M::set_viewport(c, Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 });
+        M::set_scissor(c, Rect { x: 0, y: 0, width: w, height: h });
+        M::draw(c, 3, 1, 0, 0);
+        M::end_rendering(c);
+        out = Some(color.read_back(c, Aspects::COLOR, 4));
+    });
+    let b = read::<u8>(&out.unwrap());
+    for y in 0..h {
+        for x in 0..w {
+            let drawn = px(&b, w, x, y)[3] != 0;
+            if x < w / 2 - 1 || x > w / 2 {
+                assert_eq!(drawn, x > w / 2, "texel ({x}, {y})");
+            }
+        }
     }
 }
 
