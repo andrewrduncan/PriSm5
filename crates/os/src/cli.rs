@@ -76,11 +76,12 @@ pub fn convert(args: &mut impl Iterator<Item = String>, optimise: bool) -> ExitC
     }
     let out = out.unwrap_or_else(|| if optimise && !cv::convertible(&src) { src.path().to_path_buf() } else { cv::zar_beside(src.path()) });
     if optimise {
+        eprintln!("Experimental GDeflate profile: current GTA measurements show slower CPU streaming than v1 zstd. Keep the original for comparison.");
         match dsconfig::zar::inspect_source(&src) {
             Ok(l) => {
                 println!("Archive {:?}, profile {:?}, stored {} / zstd {} / GDeflate {}, up to {} temporary room", l.kind, l.profile, setup_core::gb(l.codecs.stored), setup_core::gb(l.codecs.zstd), setup_core::gb(l.codecs.gdeflate), setup_core::gb(l.temporary_bytes));
                 if l.matches_preferred && src.path().canonicalize().ok() == out.canonicalize().ok() {
-                    println!("Archive is up to date.");
+                    println!("Archive already uses the experimental GDeflate profile.");
                     return ExitCode::SUCCESS;
                 }
             }

@@ -471,6 +471,9 @@ impl App {
         let fname = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match (self.screen, self.conversion.as_ref(), self.games.get(self.sel)) {
             (Screen::ConvertAsk, _, Some(g)) => {
+                let Some(profile) = dsconfig::zar::Profile::recommended() else {
+                    return "Archive optimisation is paused. v1 zstd is currently recommended for streaming.".into();
+                };
                 let out = if g.e.convertible() { dsconfig::convert::zar_beside(&g.e.path) } else { g.e.path.clone() };
                 let space = g.e.layout.as_ref().map(|l| {
                     let total = l.codecs.total();
@@ -481,8 +484,7 @@ impl App {
                     format!("{codecs} Up to {} temporary room; {} of logical read/verify work.", setup_core::gb(l.temporary_bytes), setup_core::gb(l.work_bytes))
                 }).unwrap_or_default();
                 let free = setup_core::install::free_space(&out).map(|f| format!(" Free on that drive: {}.", setup_core::gb(f))).unwrap_or_default();
-                let profile = dsconfig::zar::Profile::preferred().version();
-                format!("Writes {} using profile {profile}: GDeflate for large sequential files, zstd for smaller files, or stored blocks if compression does not shrink them. It is checked byte for byte before publishing; the original is kept. Streaming CPU savings have yet to be measured.{space}{free}", fname(&out))
+                format!("Writes {} using profile {}: GDeflate for large sequential files, zstd for smaller files, or stored blocks if compression does not shrink them. It is checked byte for byte before publishing; the original is kept.{space}{free}", fname(&out), profile.version())
             }
             (Screen::Converted, Some(c), _) => format!("{} is ready and was checked byte for byte against the original ({}). Keep the original, or delete it to free its space?", fname(&c.out), c.source.as_ref().unwrap_or(&c.entry).display()),
             (Screen::DeleteConfirm, Some(c), _) => format!("Delete {}? This cannot be undone. Its .zar, {}, stays.", c.source.as_ref().unwrap_or(&c.entry).display(), fname(&c.out)),
@@ -492,6 +494,10 @@ impl App {
 
     /// Converts the chosen game into a `.zar` beside it, on a thread of its own.
     pub(crate) fn start_convert(&mut self, ctx: &egui::Context) {
+        let Some(profile) = dsconfig::zar::Profile::recommended() else {
+            self.toast("Archive optimisation is paused. v1 zstd is currently recommended for streaming.");
+            return;
+        };
         if self.prepared_now() {
             self.toast("This game's shaders are being prepared from this copy. Stop that first (the game's options, Prepare shaders).");
             return;
@@ -510,7 +516,7 @@ impl App {
         let (p2, s2, r2, e2, o2, c2) = (progress.clone(), stop.clone(), result.clone(), entry.clone(), out.clone(), ctx.clone());
         let thread = std::thread::spawn(move || {
             let r = library::source(&e2).and_then(|src| {
-                dsconfig::convert::rearchive(&src, &o2, dsconfig::zar::Profile::preferred(), dsconfig::convert::default_threads(), &|phase, done, total| {
+                dsconfig::convert::rearchive(&src, &o2, profile, dsconfig::convert::default_threads(), &|phase, done, total| {
                     *p2.lock().unwrap() = (phase, done, total);
                     c2.request_repaint_after(Duration::from_millis(100));
                     !s2.load(Ordering::Relaxed)

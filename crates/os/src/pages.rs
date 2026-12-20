@@ -185,17 +185,23 @@ impl App {
         rows.push(Row::action("shaders", "Prepare shaders").value(prep).enabled(ok));
         rows.push(Row::action("saves", "Saves").enabled(has_id));
         if let Some(layout) = layout {
-            if layout.matches_preferred {
-                rows.push(Row::info("Archive", "Up to date"));
+            use dsconfig::zar::{LayoutKind, Profile};
+            let kind = match layout.kind {
+                LayoutKind::Folder => "Folder".to_string(),
+                LayoutKind::Package => ".pkg".to_string(),
+                LayoutKind::ZarV1 => "v1 zstd (recommended)".to_string(),
+                LayoutKind::ZarV2 if layout.codecs.gdeflate != 0 => "v2 GDeflate (experimental)".to_string(),
+                LayoutKind::ZarV2 => "v2 zstd/stored".to_string(),
+            };
+            if let Some(profile) = Profile::recommended() {
+                if layout.matches_preferred {
+                    rows.push(Row::info("Archive", format!("{kind} (up to date)")));
+                } else {
+                    rows.push(Row::info("Archive", format!("{kind} → profile {}", profile.version())));
+                    rows.push(Row::action("convert", "Optimise").enabled(ok && owned));
+                }
             } else {
-                let kind = match layout.kind {
-                    dsconfig::zar::LayoutKind::Folder => "folder".to_string(),
-                    dsconfig::zar::LayoutKind::Package => ".pkg".to_string(),
-                    dsconfig::zar::LayoutKind::ZarV1 => "v1 zstd".to_string(),
-                    dsconfig::zar::LayoutKind::ZarV2 => layout.profile.map_or("v2 unversioned".into(), |p| format!("v2 profile {p}")),
-                };
-                rows.push(Row::info("Archive", format!("Can be optimised ({kind} → preferred v2)")));
-                rows.push(Row::action("convert", "Optimise").enabled(ok && owned));
+                rows.push(Row::info("Archive", kind));
             }
         } else {
             rows.push(Row::info("Archive", "Layout unavailable"));
@@ -779,7 +785,7 @@ impl App {
                 let d = sv::import_dir(&self.paths);
                 self.open(&d);
             }
-            "convert" => self.go(Screen::ConvertAsk),
+            "convert" if dsconfig::zar::Profile::recommended().is_some() => self.go(Screen::ConvertAsk),
             "convert-go" => self.start_convert(ctx),
             "convert-keep" => {
                 self.conversion = None;
@@ -988,7 +994,7 @@ impl App {
 
     fn convert_page(&self) -> Page {
         let rows = match self.screen {
-            Screen::ConvertAsk => vec![Row::action("convert-go", "Optimise").enabled(self.games.get(self.sel).is_some_and(|g| g.owned && g.e.layout.as_ref().is_some_and(|l| !l.matches_preferred))), Row::action("back", "Cancel")],
+            Screen::ConvertAsk => vec![Row::action("convert-go", "Optimise").enabled(dsconfig::zar::Profile::recommended().is_some() && self.games.get(self.sel).is_some_and(|g| g.owned && g.e.layout.as_ref().is_some_and(|l| !l.matches_preferred))), Row::action("back", "Cancel")],
             Screen::Converted => vec![Row::action("convert-keep", "Keep the original"), Row::action("convert-delete", "Delete the original")],
             _ => vec![Row::action("back", "Cancel"), Row::action("delete-yes", "Delete it")],
         };

@@ -30,16 +30,14 @@ Triangle (or Tab) on a game opens its options. The note at the top shows the res
 - **Add to Steam** / **Remove from Steam**: see [Steam](#steam).
 - **Prepare shaders**: compiles the game's shaders ahead, so they don't stutter the first time they are needed. It runs in the background with its progress shown and can be stopped and resumed. The page offers the number of compiler threads, a level tour where the game supports one, and **Prepare automatically after an update**.
 - **Saves**: the game's saves and their backups. Restore a backup (after a confirmation), import saves from another folder, and open the saves, backups or PS5 saves folders.
-- **Archive** shows whether the copy uses the preferred archive profile. Choose **Optimise** for a folder, package, or older archive.
+- **Archive** shows the archive format. The v1 zstd layout is recommended for streaming. GDeflate v2 is experimental, and the app's Optimise action is paused until measurements show it is at least as good as v1.
 - **I own this game** and **I own its add-on content**.
 
-### Optimise an archive
+### Experimental archive conversion
 
-The game's options show the archive status. **Optimise** uses the preferred version-2 profile, with GDeflate for full blocks in files of at least 2 MiB, zstd for smaller files and boundary blocks, and stored blocks where compression does not shrink them. The CPU/GPU streaming crossover and savings have yet to be measured.
+The explicit CLI option `--rearchive` writes the experimental version-2 profile, with GDeflate for full blocks in files of at least 2 MiB, zstd for smaller files and boundary blocks, and stored blocks where compression does not shrink them. The GTA A/B on 2026-12-20 found substantially higher CPU decompression cost for GDeflate v2 than v1 zstd, with comparable frame rates. Keep existing v1 archives for gameplay.
 
-A folder or package becomes a `<name>.zar` beside the original. An older `.zar` is rewritten at the same path, retaining the old bytes as `<name>.zar.original` (a numbered suffix is used if needed). The new archive is checked byte for byte before it gets its name. The confirmation shows codec shares, a conservative temporary-space estimate and free space. While it runs, Circle or **Stop** cancels it and removes the unfinished archive.
-
-When verification succeeds, PriSm5 asks whether to keep the original or delete it, with a second confirmation before deletion. Keeping an old archive allows restoration by renaming the backup to `.zar` after moving the new archive out of the way. The new archive keeps the game's save stem and recent-game selection. Quit during optimisation to stop and clean up the partial archive.
+A folder or package becomes a `<name>.zar` beside the original. A `.zar` rewritten at the same path retains the old bytes as `<name>.zar.original` (a numbered suffix is used if needed). The new archive is checked byte for byte before it gets its name. The CLI leaves the original in place, and interruption cleans up the partial archive. To restore an original, move the new archive out of the way and rename the retained copy to `.zar`.
 
 ## Install
 

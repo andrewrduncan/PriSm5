@@ -56,7 +56,15 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// The experimental profile used by explicit --rearchive requests.
+    /// Keep this API and its on-disk version for existing archive readers.
     pub const fn preferred() -> Self { Self { version: 1 } }
+
+    /// The setup app may offer a profile only after it is demonstrated to
+    /// improve streaming. The GTA A/B (2026-12-20) found GDeflate v2 slower
+    /// than v1 zstd, so no rearchive profile is recommended yet.
+    pub const fn recommended() -> Option<Self> { None }
+
     pub const fn version(self) -> u32 { self.version }
     pub fn large_file(self, bytes: u64) -> bool { bytes >= LARGE_FILE_MIN }
 }
