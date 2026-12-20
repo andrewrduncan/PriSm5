@@ -7,22 +7,37 @@
 use super::os;
 use crate::gpu::ranges::Ranges;
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
-use ::platform::write_watch::{AsyncWriteWatch, scan_fd as platform_scan_fd};
+use ::platform::write_watch::{DirtyJournal, WatchHooks, scan_fd as platform_scan_fd};
 use std::sync::{OnceLock, atomic::{AtomicU64, Ordering::Relaxed}};
 
 const PAGE: u64 = 4096;
 fn error(op: &str) -> String { format!("{op}: {}", std::io::Error::last_os_error()) }
 
-#[derive(Clone, Copy)]
-struct Region { end: u64, committed: bool, registered: bool }
-struct Watch {
-    kernel: AsyncWriteWatch,
-    regions: BTreeMap<u64, Region>,
-    dirty: Ranges,
-    // Overlapping writes and identical nested announcements retain separate counts.
-    writers: BTreeMap<(u64, u64), u32>,
+type Watch = ::platform::write_watch::Watch<Ranges, RuntimeWatchHooks>;
+
+impl DirtyJournal for Ranges {
+    fn insert(&mut self, a: u64, n: u64) { Ranges::insert(self, a, n); }
+    fn remove(&mut self, a: u64, n: u64) { Ranges::remove(self, a, n); }
+    fn intersect(&self, a: u64, n: u64) -> Vec<(u64, u64)> { Ranges::intersect(self, a, n) }
+    fn len(&self) -> usize { Ranges::len(self) }
 }
+
+struct RuntimeWatchHooks;
+
+impl WatchHooks for RuntimeWatchHooks {
+    fn query(p: u64) -> Result<(u64, bool), String> {
+        let mut info = unsafe { std::mem::zeroed::<os::MEMORY_BASIC_INFORMATION>() };
+        if unsafe { os::VirtualQuery(p as _, &mut info, size_of_val(&info)) } == 0 { return Err(error("query write-watch mapping")); }
+        let end = (info.BaseAddress as u64 + info.RegionSize as u64).min(crate::mem::GUEST_END);
+        let committed = info.State == os::MEM_COMMIT && info.Protect & 0xff != os::PAGE_NOACCESS;
+        Ok((end, committed))
+    }
+
+    fn registered() { STATS[4].fetch_add(1, Relaxed); }
+    fn note_scan(at: u64, walk_end: u64, n: i32, us: u64) { note_scan(at, walk_end, n, us); }
+    fn fatal(err: &str) -> ! { crate::fatal_exit(1, err) }
+}
+
 static WATCH: OnceLock<Option<Mutex<Watch>>> = OnceLock::new();
 // takes, scans, dirty pages, ns taking (including lock), registrations, failures, host writes
 static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
@@ -52,126 +67,6 @@ pub fn initialize() {
     if !enabled() { crate::info!("Linux write watch: mprotect"); }
 }
 
-impl Watch {
-    fn new() -> Result<Self, String> {
-        Ok(Self { kernel: AsyncWriteWatch::new()?, regions: BTreeMap::new(), dirty: Ranges::new(), writers: BTreeMap::new() })
-    }
-
-    fn register(&self, a: u64, e: u64) -> Result<(), String> {
-        self.kernel.register(a, e)?;
-        STATS[4].fetch_add(1, Relaxed);
-        Ok(())
-    }
-
-    fn ensure(&mut self, lo: u64, hi: u64) -> Result<(), String> {
-        let mut p = lo;
-        while p < hi {
-            if let Some((_, r)) = self.regions.range(..=p).next_back().filter(|(_, r)| r.end > p) {
-                p = r.end;
-                continue;
-            }
-            let mut info = unsafe { std::mem::zeroed::<os::MEMORY_BASIC_INFORMATION>() };
-            if unsafe { os::VirtualQuery(p as _, &mut info, size_of_val(&info)) } == 0 { return Err(error("query write-watch mapping")); }
-            let end = (info.BaseAddress as u64 + info.RegionSize as u64).min(crate::mem::GUEST_END);
-            // Register the remainder of this mapping once, but never overlap a cached part.
-            let end = self.regions.range(p..).next().map_or(end, |(&a, _)| end.min(a));
-            if end <= p { return Err("write-watch region made no progress".into()); }
-            let committed = info.State == os::MEM_COMMIT && info.Protect & 0xff != os::PAGE_NOACCESS;
-            if committed { self.register(p, end)?; }
-            self.regions.insert(p, Region { end, committed, registered: committed });
-            p = end;
-        }
-        Ok(())
-    }
-
-    /// The bookkeeping half of a take, under the watch mutex: registers what the range needs,
-    /// and returns the committed parts to scan plus the journal's dirty pages over the range
-    /// (removed from the journal: this take reports them). The kernel scans happen after the
-    /// mutex is released (`scan_fd`): PAGEMAP_SCAN is safe to run concurrently, and the
-    /// caller's mapping guard keeps remaps (`forget`) out while it runs.
-    fn plan(&mut self, lo: u64, hi: u64, parts: &mut Vec<(u64, u64)>, dirty: &mut Vec<(u64, u64)>) -> Result<(), String> {
-        self.ensure(lo, hi)?;
-        // A syscall/host write can use an untracked alias, or span this take. Announced
-        // writes remain conservatively dirty until end, which journals them once again.
-        dirty.extend(self.dirty.intersect(lo, hi-lo));
-        for (&(a, e), _) in &self.writers {
-            if a < hi && e > lo { dirty.push((a.max(lo), e.min(hi)-a.max(lo))); }
-        }
-        for (&a, r) in self.regions.range(..hi).rev().take_while(|(_, r)| r.end > lo) {
-            if r.committed { push_part(parts, a.max(lo), r.end.min(hi)); }
-        }
-        self.dirty.remove(lo, hi-lo);
-        Ok(())
-    }
-
-    fn scan(&self, lo: u64, hi: u64, out: &mut Vec<u64>) -> Result<(), String> {
-        scan_fd(self.kernel.pagemap_fd(), lo, hi, out)
-    }
-
-    fn take(&mut self, lo: u64, hi: u64, out: &mut Vec<u64>) -> Result<(), String> {
-        self.ensure(lo, hi)?;
-        // A syscall/host write can use an untracked alias, or span this take. Announced
-        // writes remain conservatively dirty until end, which journals them once again.
-        let mut dirty = self.dirty.intersect(lo, hi-lo);
-        for (&(a, e), _) in &self.writers {
-            if a < hi && e > lo { dirty.push((a.max(lo), e.min(hi)-a.max(lo))); }
-        }
-        let first = out.len();
-        for (&a, r) in self.regions.range(..hi).rev().take_while(|(_, r)| r.end > lo) {
-            if !r.committed { continue; }
-            let (a, e) = (a.max(lo), r.end.min(hi));
-            self.scan(a, e, out)?;
-            for &(d, n) in &dirty {
-                out.extend((a.max(d)..e.min(d+n)).step_by(PAGE as usize));
-            }
-        }
-        out[first..].sort_unstable();
-        // Adjacent kernel runs don't overlap; the explicit host journal can.
-        let mut write = first;
-        for read in first..out.len() {
-            if write == first || out[read] != out[write-1] { out[write] = out[read]; write += 1; }
-        }
-        out.truncate(write);
-        self.dirty.remove(lo, hi-lo);
-        Ok(())
-    }
-
-    fn forget(&mut self, lo: u64, hi: u64) {
-        let old: Vec<_> = self.regions.range(..hi).rev().take_while(|(_, r)| r.end > lo).map(|(&a, &r)| (a, r)).collect();
-        for (a, r) in old {
-            let (start, end) = (a.max(lo), r.end.min(hi));
-            if r.registered {
-                // mmap/munmap already dropped registration; mprotect may have retained it.
-                if let Err(err) = self.kernel.unregister(start, end) {
-                    // Do not silently keep stale PTE tracking after a remap.
-                    crate::fatal_exit(1, &err);
-                }
-            }
-            self.regions.remove(&a);
-            if a < lo { self.regions.insert(a, Region { end: lo, ..r }); }
-            if r.end > hi { self.regions.insert(hi, r); }
-        }
-        self.dirty.remove(lo, hi-lo);
-    }
-}
-
-/// Adds [a, e) to the parts a take scans, which come from the highest address down. One touching
-/// the part before joins it: a scan goes over any number of registered mappings, and each costs
-/// the kernel its set-up (titles map their memory 64 KiB to a few MiB at a time: four scans a
-/// take). Only across a hole or an unregistered mapping does another one begin.
-fn push_part(parts: &mut Vec<(u64, u64)>, a: u64, e: u64) {
-    match parts.last_mut() {
-        Some(l) if l.0 == e && join_scans() => l.0 = a,
-        _ => parts.push((a, e)),
-    }
-}
-
-/// `DS_LINUX_WW_JOIN=0`: a scan per mapping, as before 2026-12-17.
-fn join_scans() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LINUX_WW_JOIN").ok().as_deref() != Some("0"))
-}
-
 static SCAN_LOGGED: AtomicU64 = AtomicU64::new(0);
 
 /// Scans by the kind of thread that made them: [scans, pages walked] per kind (`status`).
@@ -190,17 +85,19 @@ fn scan_kind() -> usize {
     })
 }
 fn scan_fd(fd: i32, lo: u64, hi: u64, out: &mut Vec<u64>) -> Result<(), String> {
-    platform_scan_fd(fd, lo, hi, out, |at, walk_end, n, us| {
-        // (A scan waits for the mm's lock behind a mapping change, which waits for the
-        // scans before it: long ones are logged, 2026-11-26.)
-        if us >= 5_000 && SCAN_LOGGED.fetch_add(1, Relaxed) < 100 {
-            crate::info!("pagemap scan {at:#x}..{:#x} ({} pages walked, {n} regions) took {us} us", walk_end, (walk_end.max(at) - at) / PAGE);
-        }
-        STATS[1].fetch_add(1, Relaxed);
-        let kind = &SCANS_BY[scan_kind()];
-        kind[0].fetch_add(1, Relaxed);
-        kind[1].fetch_add((walk_end.max(at) - at) / PAGE, Relaxed);
-    })
+    platform_scan_fd(fd, lo, hi, out, note_scan)
+}
+
+fn note_scan(at: u64, walk_end: u64, n: i32, us: u64) {
+    // (A scan waits for the mm's lock behind a mapping change, which waits for the
+    // scans before it: long ones are logged, 2026-11-26.)
+    if us >= 5_000 && SCAN_LOGGED.fetch_add(1, Relaxed) < 100 {
+        crate::info!("pagemap scan {at:#x}..{:#x} ({} pages walked, {n} regions) took {us} us", walk_end, (walk_end.max(at) - at) / PAGE);
+    }
+    STATS[1].fetch_add(1, Relaxed);
+    let kind = &SCANS_BY[scan_kind()];
+    kind[0].fetch_add(1, Relaxed);
+    kind[1].fetch_add((walk_end.max(at) - at) / PAGE, Relaxed);
 }
 
 /// Whether takes scan outside the watch mutex (default; DS_LINUX_WW_UNLOCKED_SCAN=0: the
@@ -236,11 +133,11 @@ fn take_unlocked(base: u64, size: u64, out: &mut Vec<u64>) -> Option<()> {
             let mut w = watch.lock();
             let lock_ns = if sampled { t.elapsed().as_nanos() as u64 } else { 0 };
             if let Err(e) = w.plan(lo, hi, parts, dirty) {
-                w.dirty.insert(lo, hi-lo);
+                w.mark_dirty(lo, hi-lo);
                 if STATS[5].fetch_add(1, Relaxed) < 8 { crate::warn!("Linux async write watch: {lo:#x}..{hi:#x}: {e}"); }
                 return None;
             }
-            (w.kernel.pagemap_fd(), lock_ns, [w.regions.len(), w.dirty.len(), w.writers.len()])
+            (w.pagemap_fd(), lock_ns, w.gauges())
         };
         let first = out.len();
         for &(a, e) in parts.iter() {
@@ -248,7 +145,7 @@ fn take_unlocked(base: u64, size: u64, out: &mut Vec<u64>) -> Option<()> {
                 // A partial scan can already have reset dirty bits: keep the whole request
                 // dirty for the next attempt; callers treat None conservatively now.
                 out.truncate(first);
-                watch.lock().dirty.insert(lo, hi-lo);
+                watch.lock().mark_dirty(lo, hi-lo);
                 if STATS[5].fetch_add(1, Relaxed) < 8 { crate::warn!("Linux async write watch: {lo:#x}..{hi:#x}: {err}"); }
                 return None;
             }
@@ -298,7 +195,7 @@ pub fn take(base: u64, size: u64, out: &mut Vec<u64>) -> Option<()> {
         // A partial scan can already have reset dirty bits. Keep the whole request dirty
         // for the next attempt too; callers treat None conservatively on this attempt.
         out.truncate(first);
-        w.dirty.insert(lo, hi-lo);
+        w.mark_dirty(lo, hi-lo);
         if STATS[5].fetch_add(1, Relaxed) < 8 { crate::warn!("Linux async write watch: {lo:#x}..{hi:#x}: {e}"); }
         return None;
     }
@@ -310,7 +207,7 @@ pub fn take(base: u64, size: u64, out: &mut Vec<u64>) -> Option<()> {
         for (i, value) in [1, mapping_ns, lock_ns, total_ns.saturating_sub(lock_ns)].into_iter().enumerate() {
             DETAIL[i].fetch_add(value, Relaxed);
         }
-        for (i, value) in [w.regions.len(), w.dirty.len(), w.writers.len()].into_iter().enumerate() {
+        for (i, value) in w.gauges().into_iter().enumerate() {
             DETAIL[i+4].store(value as u64, Relaxed);
         }
     }
@@ -327,13 +224,9 @@ pub fn host_write(base: u64, size: u64, begin: bool) {
     let Some(Some(w)) = WATCH.get() else { return };
     let (a, e) = (base & !(PAGE-1), base.saturating_add(size).next_multiple_of(PAGE));
     let mut w = w.lock();
-    w.dirty.insert(a, e-a);
+    w.host_write(a, e, begin);
     if begin {
-        *w.writers.entry((a, e)).or_default() += 1;
         STATS[6].fetch_add(1, Relaxed);
-    } else if let Some(n) = w.writers.get_mut(&(a, e)) {
-        *n -= 1;
-        if *n == 0 { w.writers.remove(&(a, e)); }
     }
 }
 
@@ -581,8 +474,7 @@ mod tests {
         let a = p as u64;
         let alias = unsafe { libc::mmap(std::ptr::null_mut(), n as usize, 3, libc::MAP_SHARED, fd.as_raw_fd(), 0) };
         assert_ne!(alias, libc::MAP_FAILED);
-        w.register(a, a+n).unwrap();
-        w.regions.insert(a, Region { end: a+n, committed: true, registered: true });
+        w.register_committed(a, a+n).unwrap();
         let mut out = Vec::new();
         w.take(a, a+n, &mut out).unwrap();
         assert_eq!(out.len(), 1024, "unpopulated pages are initially dirty and protected");
@@ -600,10 +492,10 @@ mod tests {
         w.take(a, a+n, &mut out).unwrap(); assert_eq!(out, [a+PAGE]);
         // An explicit alias-write announcement is conservatively dirty across takes.
         out.clear();
-        w.writers.insert((a, a+PAGE), 1);
+        w.host_write(a, a+PAGE, true);
         w.take(a, a+n, &mut out).unwrap(); assert_eq!(out, [a]);
         out.clear(); w.take(a, a+n, &mut out).unwrap(); assert_eq!(out, [a]);
-        w.writers.clear(); w.dirty.insert(a, PAGE);
+        w.host_write(a, a+PAGE, false);
         out.clear(); w.take(a, a+n, &mut out).unwrap(); assert_eq!(out, [a]);
         out.clear(); w.take(a, a+n, &mut out).unwrap(); assert!(out.is_empty());
         // Race a scan against first writes on another CPU. Each write must be
@@ -626,14 +518,14 @@ mod tests {
         w.forget(a+PAGE, a+2*PAGE);
         unsafe { std::ptr::write_volatile(a as *mut u64, 7); }
         w.scan(a, a+PAGE, &mut out).unwrap(); assert_eq!(out, [a]);
-        w.register(a+PAGE, a+2*PAGE).unwrap();
+        w.register_committed(a+PAGE, a+2*PAGE).unwrap();
         out.clear(); w.scan(a+PAGE, a+2*PAGE, &mut out).unwrap(); assert_eq!(out, [a+PAGE]);
         // No protected bit may leak from an old mapping into a fresh incarnation.
         assert_eq!(unsafe { libc::munmap(p, n as usize) }, 0);
         w.forget(a, a+n);
         let new = unsafe { libc::mmap(p, n as usize, 3, libc::MAP_SHARED | crate::platform::sys::MAP_FIXED_NOREPLACE, fd.as_raw_fd(), 0) };
         assert_eq!(new, p);
-        w.register(a, a+n).unwrap();
+        w.register_committed(a, a+n).unwrap();
         out.clear(); w.scan(a, a+n, &mut out).unwrap(); assert_eq!(out.len(), 1024);
         unsafe { libc::munmap(new, n as usize); libc::munmap(alias, n as usize); }
     }
@@ -746,19 +638,5 @@ mod tests {
                 .output().unwrap();
             assert!(out.status.success(), "{mode}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         }
-    }
-}
-
-#[cfg(test)]
-mod join_tests {
-    use super::*;
-
-    #[test]
-    fn touching_mappings_take_one_scan() {
-        let mut parts = Vec::new();
-        for (a, e) in [(0x9000, 0xa000), (0x5000, 0x9000), (0x4000, 0x5000), (0x1000, 0x3000), (0, 0x1000)] {
-            push_part(&mut parts, a, e);
-        }
-        assert_eq!(parts, [(0x4000, 0xa000), (0, 0x3000)]);
     }
 }
