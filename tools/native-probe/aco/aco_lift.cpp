@@ -690,19 +690,21 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
    // Relative VGPR arrays have no named bound, so scattered repacks refuse them.
    unsigned guest_vgprs = 0;
    bool indexed_vgprs = false;
-   for (const Line& line : code) {
-      indexed_vgprs |= line.mn.rfind("v_movrel", 0) == 0;
-      for (const auto& token : line.ops) {
-         if (token.empty())
-            continue;
-         std::stringstream list(token.front() == '[' && token.back() == ']' ?
-                                token.substr(1, token.size() - 2) : token);
-         std::string name;
-         while (std::getline(list, name, ',')) {
-            RegTok r;
-            Mods m;
-            if (parse_reg(strip_mods(trim(name), &m), &r) && r.vgpr)
-               guest_vgprs = std::max(guest_vgprs, r.reg.reg() - 256 + r.dwords);
+   if (std::any_of(code.begin(), code.end(), [](const Line& line) { return line.mn.rfind("image_bvh", 0) == 0; })) {
+      for (const Line& line : code) {
+         indexed_vgprs |= line.mn.rfind("v_movrel", 0) == 0;
+         for (const auto& token : line.ops) {
+            if (token.empty())
+               continue;
+            std::stringstream list(token.front() == '[' && token.back() == ']' ?
+                                   token.substr(1, token.size() - 2) : token);
+            std::string name;
+            while (std::getline(list, name, ',')) {
+               RegTok r;
+               Mods m;
+               if (parse_reg(strip_mods(trim(name), &m), &r) && r.vgpr)
+                  guest_vgprs = std::max(guest_vgprs, r.reg.reg() - 256 + r.dwords);
+            }
          }
       }
    }
