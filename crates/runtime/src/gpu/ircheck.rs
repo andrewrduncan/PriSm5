@@ -6,6 +6,9 @@
 //! those the command processor read. A difference panics. (That a node says what its packet's
 //! words say was checked against the command processor's own decoding while it had one: the
 //! commit that introduced this file.)
+//!
+//! `DS_IR_CHECK=2` builds the lists alike but leaves out the comparison of states, which reads every
+//! register bank at every command: for what building costs without it in the caches.
 
 use super::cp::{ChunkState, Space};
 use super::exec::DrawArgs;
@@ -14,9 +17,22 @@ use guest_gpu::registers::{Bank, ControlState, Registers};
 use guest_gpu::worklist::{Builder, NotApplied, WorkList};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+fn mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("DS_IR_CHECK").ok().as_deref() {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
 pub fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_IR_CHECK").ok().as_deref() == Some("1"))
+    mode() != 0
+}
+
+/// Whether the states are compared (the tests do, with the check off elsewhere).
+fn comparing() -> bool {
+    mode() != 2
 }
 
 pub fn bank(space: Space) -> Bank {
@@ -28,6 +44,7 @@ pub fn bank(space: Space) -> Bank {
 }
 
 /// What was compared, for the log: a run that never met a kind has not checked it.
+/// (With `DS_IR_CHECK=2` the states are only counted, and the line says so.)
 const KINDS: [&str; 6] = ["states at commands", "direct draws", "draws left to the GPU", "indirect records", "indirect draws", "register loads"];
 static CHECKED: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];
 
@@ -47,14 +64,17 @@ pub fn line() -> String {
     let mean = |ns: f64, n: f64| if n > 0.0 { ns / n - clock_ns() } else { 0.0 };
     let (work_ns, state_ns, each) = (mean(work_ns, work_n), mean(state_ns, state_n), state_n / work_n.max(1.0));
     format!(
-        "{}; all matched; {lists} work lists sealed ({}; of up to 1, 16, 256, 4096 and more nodes: {}), {work} nodes, {} bytes a node, {runs} runs of {commands} draws and dispatches ({long} in runs of 64 or more), {versions} versions (context changed in {ctx}, shader {sh}, uconfig {uc}); building them {:.0} ns a work node (1 push in {SAMPLE} timed: its own push {work_ns:.0} ns, {each:.1} state packets at {state_ns:.0} ns; medians {:.0} and {:.0})",
+        "{}; {}; {lists} work lists sealed ({}; of up to 1, 16, 256, 4096 and more nodes: {}), {work} nodes, {} bytes a node, {runs} runs of {commands} draws and dispatches ({long} in runs of 64 or more), {versions} versions (context changed in {ctx}, shader {sh}, uconfig {uc}); building them {:.0} ns a work node (1 push in {SAMPLE} timed: its own push {work_ns:.0} ns, {each:.1} state packets at {state_ns:.0} ns; medians {:.0} and {:.0}), sealing one {:.0} ns (median {:.0})",
         v.join(", "),
+        if comparing() { "all matched" } else { "states NOT COMPARED (DS_IR_CHECK=2), the rest matched" },
         SEALS.iter().zip(&SEALED).map(|(k, c)| format!("{k} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", "),
         LENGTHS.iter().map(|c| c.load(Ordering::Relaxed).to_string()).collect::<Vec<_>>().join(", "),
         bytes / work.max(1),
         work_ns + each * state_ns,
         median(0),
-        median(1)
+        median(1),
+        mean(SEAL_NS.load(Ordering::Relaxed) as f64, lists as f64),
+        median(2)
     )
 }
 
@@ -70,9 +90,12 @@ const SAMPLE: u32 = 61;
 /// The timed pushes: work nodes' ns and count, state packets' ns and count.
 static PUSHES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// The timed pushes of work nodes and of state packets by their time, in steps of 4 ns (the last:
+/// Taking sealed lists from the builder, each timed.
+static SEAL_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The timed pushes of work nodes and of state packets, and the seals, by their time, in steps of 4 ns (the last:
 /// more): a thread preempted in one moves the mean, not the median.
-static TIMES: [[AtomicU64; 256]; 2] = [const { [const { AtomicU64::new(0) }; 256] }; 2];
+static TIMES: [[AtomicU64; 256]; 3] = [const { [const { AtomicU64::new(0) }; 256] }; 3];
 
 fn median(kind: usize) -> f64 {
     let n: Vec<u64> = TIMES[kind].iter().map(|c| c.load(Ordering::Relaxed)).collect();
@@ -200,7 +223,12 @@ impl IrCheck {
         if self.builder.list().is_empty() {
             return;
         }
-        let (list, _) = self.builder.take(self.spare.take());
+        let spare = self.spare.take();
+        let t = std::time::Instant::now();
+        let (list, _) = self.builder.take(spare);
+        let ns = t.elapsed().as_nanos() as u64;
+        SEAL_NS.fetch_add(ns, Ordering::Relaxed);
+        TIMES[2][(ns as usize / 4).min(255)].fetch_add(1, Ordering::Relaxed);
         let n = list.work().len();
         for (c, n) in LISTS.iter().zip([1, n, list.bytes()]) {
             c.fetch_add(n as u64, Ordering::Relaxed);
@@ -244,6 +272,9 @@ impl IrCheck {
     #[cold]
     #[inline(never)]
     pub fn compare_state(&self, queue: &str, regs: &super::cp::Regs, control: ControlState) {
+        if !comparing() {
+            return count(0);
+        }
         let list = self.builder.list();
         let state = list.work()[self.work.expect("a command is work") as usize].state;
         for (bank, legacy) in [(Bank::Context, &regs.ctx), (Bank::Shader, &regs.sh), (Bank::Uconfig, &regs.uc)] {
