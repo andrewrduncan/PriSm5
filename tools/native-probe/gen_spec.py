@@ -138,6 +138,7 @@ def main():
                 raise SystemExit('pointer table SGPR pair outside user data: ' + kind)
             table = user[sgpr] | (user[sgpr + 1] << 32)
             at, va = table + int(lhs, 16), int(rhs, 16)
+            ranges.append((at & ~(PAGE - 1), (at + 8 + PAGE - 1) & ~(PAGE - 1), 'table'))
             ranges.append((va & ~(PAGE - 1), (va & ~(PAGE - 1)) + 0x10000, 'data'))
             patches.append(dict(va=at, guest=[va & 0xffffffff, va >> 32], host=[va & 0xffffffff, va >> 32]))
         elif kind == 'set':

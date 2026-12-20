@@ -77,6 +77,7 @@ fn fill(buf: &mut [u8], seed: u64) {
 struct EmuMem {
     regions: Vec<(u64, Vec<u8>)>,
     unmapped_reads: u64,
+    prt_reads: u64,
     prt: Vec<(u64, u64)>,
 }
 
@@ -97,7 +98,7 @@ impl rdna::emu::Env for EmuMem {
             // PRT raw loads read zero, but BVH sees a nonresident node (miss),
             // distinguish it from a real zero-filled box in the interpreter.
             out.fill(0);
-            self.unmapped_reads += 1;
+            self.prt_reads += 1;
             return false;
         }
         match self.find(addr, out.len()) {
@@ -203,8 +204,67 @@ struct Mapped {
     cpu: *mut u8,
 }
 
+// Must match the fixed-address replay's e2_ref_hash in runtime/gpu/rundispatch.rs.
+fn ref_hash(hash: &mut u64, data: &[u8]) {
+    for &byte in data {
+        *hash = (*hash ^ byte as u64).wrapping_mul(0x100000001b3);
+    }
+}
+
+fn initial_hash(spec: &Spec, mem: &EmuMem) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    ref_hash(&mut hash, &spec.code_va.to_le_bytes());
+    for word in [spec.rsrc1, spec.rsrc2, spec.initiator].into_iter().chain(spec.groups).chain(spec.threads)
+        .chain([spec.user.len() as u32]).chain(spec.user.iter().copied()) {
+        ref_hash(&mut hash, &word.to_le_bytes());
+    }
+    for (va, bytes) in &mem.regions {
+        ref_hash(&mut hash, &va.to_le_bytes());
+        ref_hash(&mut hash, &(bytes.len() as u64).to_le_bytes());
+        ref_hash(&mut hash, bytes);
+    }
+    hash
+}
+
+/// A reference must have exactly the expected set of regions (in spec order)
+/// and be tied to the initial guest memory and launch, plus its own dump bytes.
+fn read_reference(path: &str, spec: &Spec, input_hash: u64) -> Result<Vec<Vec<u8>>, String> {
+    let d = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let meta_path = std::path::Path::new(path).with_extension("meta");
+    let meta = std::fs::read_to_string(&meta_path).map_err(|e| format!("{}: {e}", meta_path.display()))?;
+    let mut output_hash = 0xcbf29ce484222325u64;
+    ref_hash(&mut output_hash, &d);
+    if meta.trim() != format!("E2REF1 {input_hash:016x} {output_hash:016x}") {
+        return Err(format!("{path}: reference identity or dump checksum mismatch"));
+    }
+    let mut rest = d.as_slice();
+    let mut result = Vec::new();
+    for r in &spec.regions {
+        let head = rest.get(..16).ok_or("reference: missing region header")?;
+        let va = u64::from_le_bytes(head[..8].try_into().unwrap());
+        let size = u64::from_le_bytes(head[8..].try_into().unwrap());
+        if va != r.va || size != r.size {
+            return Err(format!("reference: unexpected region {va:#x}+{size:#x}, expected {:#x}+{:#x}", r.va, r.size));
+        }
+        let size = usize::try_from(size).map_err(|_| "reference size overflow")?;
+        let bytes = rest[16..].get(..size).ok_or("reference: truncated region")?;
+        result.push(bytes.to_vec());
+        rest = &rest[16 + size..];
+    }
+    if !rest.is_empty() {
+        return Err("reference: trailing bytes or duplicate regions".into());
+    }
+    Ok(result)
+}
+
 pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     let spec: Spec = serde_json::from_str(&std::fs::read_to_string(spec_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    if spec.initiator != 0x41 || spec.groups.contains(&0) || spec.threads.contains(&0) || spec.user.len() > 16 {
+        return Err("E2 requires an ordinary wave64 dispatch (initiator 0x41, nonzero dimensions, at most 16 user SGPRs)".into());
+    }
+    if !(1..=255).contains(&small_regions().1) {
+        return Err("E2_SMALL_MAX must be in 1..=255".into());
+    }
     let gpu = crate::vk::Gpu::new()?;
     println!("device: {} / {}", gpu.name, gpu.driver);
     let (amd, _myfd, _devfd) = Amd::open(gpu.render_minor)?;
@@ -265,7 +325,7 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     };
     // Emulator copy (guest descriptors), taken before the host descriptors go in.
     let mut emu = EmuMem {
-        regions: Vec::new(), unmapped_reads: 0,
+        regions: Vec::new(), unmapped_reads: 0, prt_reads: 0,
         prt: spec.regions.iter().filter(|r| r.kind == "prt").map(|r| (r.va, r.size)).collect(),
     };
     for m in &maps {
@@ -289,6 +349,7 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     }
     skip.push((spec.code_va, host_code.len().max(guest_code.len()) as u64));
 
+    let translated = std::env::var("E2_VK").ok().map(|path| read_reference(&path, &spec, initial_hash(&spec, &emu))).transpose()?;
     // 2. Reference: rdna::emu over every workgroup (E2_NO_EMU=1: none; image programs, whose
     // texels the emulator's memory does not model: the translated path's memory is the reference)
     let no_emu = std::env::var("E2_NO_EMU").is_ok();
@@ -335,34 +396,33 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
             println!("emu region {va:#x} ({}): {n} bytes differ from the initial fill", spec.regions[ri].kind);
         }
     }
-    println!("emu: {} groups in {:.2} s ({} unmapped reads)", spec.groups.iter().product::<u32>(), t0.elapsed().as_secs_f64(), emu.unmapped_reads);
+    println!("emu: {} groups in {:.2} s ({} unmapped reads, {} expected PRT reads)", spec.groups.iter().product::<u32>(), t0.elapsed().as_secs_f64(), emu.unmapped_reads, emu.prt_reads);
+    if emu.unmapped_reads != 0 {
+        return Err("emulator read unmapped memory; refusing native dispatch".into());
+    }
 
     // E2_VK=<spec>.vk.bin (prism5 --e2-spec): the translated path's memory after its first run,
     // compared with rdna::emu's (both hold the guest descriptors and the guest program)
-    if let (false, Ok(f)) = (no_emu, std::env::var("E2_VK")) {
-        let d = std::fs::read(&f).map_err(|e| format!("{f}: {e}"))?;
-        let (mut i, mut differ, mut total, mut first) = (0usize, 0usize, 0usize, None);
-        while i + 16 <= d.len() {
-            let va = u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
-            let size = u64::from_le_bytes(d[i + 8..i + 16].try_into().unwrap()) as usize;
-            let vk = &d[i + 16..i + 16 + size];
-            i += 16 + size;
-            let Some((b, o)) = emu.find(va, size) else { return Err(format!("{f}: region {va:#x} not in the spec")) };
-            for (k, (x, y)) in vk.iter().zip(b[o..o + size].iter()).enumerate() {
+    let mut translated_mismatch = false;
+    if let (false, Some(reference)) = (no_emu, &translated) {
+        let (mut differ, mut total, mut first) = (0usize, 0usize, None);
+        for ((va, expected), vk) in emu.regions.iter().zip(reference) {
+            for (k, (x, y)) in vk.iter().zip(expected).enumerate() {
                 total += 1;
                 if x != y {
                     differ += 1;
-                    first.get_or_insert((va + k as u64, *x, *y));
+                    first.get_or_insert((*va + k as u64, *x, *y));
                 }
             }
         }
+        translated_mismatch = differ != 0;
         match first {
             None => println!("translated (Vulkan) path: {total} bytes, 0 differ from rdna::emu: TRANSLATED PASS"),
             Some((a, x, y)) => println!("translated (Vulkan) path: {differ} of {total} bytes differ from rdna::emu (first at {a:#x}: vulkan {x:#04x} emu {y:#04x}): TRANSLATED FAIL"),
         }
     }
     if std::env::var("E2_EMU_ONLY").is_ok() {
-        return Ok(());
+        return if translated_mismatch { Err("translated reference differs from emulator".into()) } else { Ok(()) };
     }
     // 3. Native: our own compute context, an IB in an ALWAYS_VALID BO.
     let ib_va = 0x7f0_1000_0000u64;
@@ -460,21 +520,13 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     let fault1 = amd.fault();
     // Without the emulator the reference is the translated path's memory after its first run
     // (E2_VK, `prism5 --e2-spec`): same inputs, its own execution of the guest program.
-    let mut checked = !no_emu;
+    let checked = !no_emu || translated.is_some();
     if no_emu {
-        if let Ok(f) = std::env::var("E2_VK") {
-            let d = std::fs::read(&f).map_err(|e| format!("{f}: {e}"))?;
-            let mut i = 0usize;
-            while i + 16 <= d.len() {
-                let va = u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
-                let size = u64::from_le_bytes(d[i + 8..i + 16].try_into().unwrap()) as usize;
-                if let Some((b, o)) = emu.find(va, size) {
-                    b[o..o + size].copy_from_slice(&d[i + 16..i + 16 + size]);
-                }
-                i += 16 + size;
+        if let Some(reference) = translated {
+            for ((_, bytes), vk) in emu.regions.iter_mut().zip(reference) {
+                *bytes = vk;
             }
-            checked = true;
-            println!("reference: the translated (Vulkan) path's memory ({f})");
+            println!("reference: validated translated (Vulkan) memory");
         } else {
             println!("reference: none (E2_NO_EMU without E2_VK): timing only");
         }
@@ -531,8 +583,9 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         if diff_bytes > 0 { format!(" ({first_diff})") } else { String::new() },
         if fault_new { format!("; NEW VM FAULT {:?}", fault1) } else { "; no VM fault".into() }
     );
-    if fault_new {
-        return Err("new VM fault; stopping before timing repeats".into());
+    if fault_new || (checked && (diff_bytes != 0 || changed_bytes == 0)) {
+        println!("E2 FAIL");
+        return Err("reference comparison or VM fault; stopping before timing repeats".into());
     }
     // 5. Timing: repeated submissions (the program is re-run on its own output; time only).
     let mut t: Vec<f64> = (0..reps).map(|_| submit(&amd)).collect::<Result<_, _>>()?;
