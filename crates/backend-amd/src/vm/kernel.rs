@@ -71,7 +71,50 @@ fn free_bo(dev: &Device, bo: Bo) {
     unpin(bo);
 }
 
+/// Validates freshly imported chunks with a no-op submit naming only them, in the import worker:
+/// the kernel's first validation of an imported BO is costly (the first native submit over DeS's
+/// 277 chunks spent 484-618 ms in the CS ioctl, and guest VA operations wait for a running CS's
+/// VM work in the kernel). Done chunk by chunk as they come, it never piles up (`DS_NATIVE_WARM=0`:
+/// off).
+pub struct Warmer {
+    q: crate::queue::Queue,
+    gfx12: bool,
+    /// Chunks warmed, and the longest warm-up ioctl (us).
+    pub n: u64,
+    pub longest_us: u64,
+}
+
+impl Warmer {
+    pub fn new(dev: &Arc<Device>) -> Option<Warmer> {
+        if std::env::var("DS_NATIVE_WARM").ok().as_deref() == Some("0") {
+            return None;
+        }
+        let q = crate::queue::Queue::new(dev, crate::sync::QueueId(14), crate::queue::Engine::Compute { ring: 0 }).ok()?;
+        Some(Warmer { q, gfx12: dev.info.gfx.is_some_and(|g| g.is_gfx12()), n: 0, longest_us: 0 })
+    }
+
+    pub fn warm(&mut self, dev: &Device, p: &Prepared) {
+        let mut entry = [drm::BoListEntry { bo_handle: p.kms, bo_priority: 0 }];
+        let mut h = 0;
+        // SAFETY: valid entry array and out pointer.
+        if unsafe { (dev.drm.f.amdgpu_bo_list_create_raw)(dev.dev, 1, entry.as_mut_ptr(), &mut h) } != 0 {
+            return;
+        }
+        let t = std::time::Instant::now();
+        let mut ib = crate::pm4::Ib::new(self.gfx12);
+        let _ = self.q.submit(&mut ib, &[], h);
+        self.longest_us = self.longest_us.max(t.elapsed().as_micros() as u64);
+        self.n += 1;
+        // SAFETY: our list; the kernel resolved it during the submit.
+        unsafe { (dev.drm.f.amdgpu_bo_list_destroy_raw)(dev.dev, h) };
+    }
+}
+
 impl Importer {
+    pub fn device(&self) -> &Arc<Device> {
+        &self.dev
+    }
+
     pub fn prepare(&self, chunk: ChunkId, off: u64, len: u64) -> Result<Prepared, String> {
         let mut out = Err(String::new());
         let mut f = || out = self.prepare_pinned(chunk, off, len);
@@ -125,6 +168,8 @@ pub struct DrmKernel {
     /// Bumped whenever the BO set changes; the BO list is rebuilt lazily.
     generation: u64,
     list: Option<(u64, u32)>,
+    /// Lists replaced while a submit outside the VM lock may still name them (`free_lists`).
+    old_lists: Vec<u32>,
     udmabuf: Arc<OwnedFd>,
     /// Chunks imported ahead (`Importer`), adopted at their first map.
     ready: HashMap<ChunkId, Prepared>,
@@ -162,7 +207,7 @@ impl DrmKernel {
             return Err(format!("/dev/udmabuf: {} (load the udmabuf module and give this user access)", std::io::Error::last_os_error()));
         }
         let udmabuf = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
-        Ok(DrmKernel { dev, files, bos: HashMap::new(), next: 0, generation: 0, list: None, udmabuf, ready: HashMap::new(), failed: Default::default(), reserved: Vec::new() })
+        Ok(DrmKernel { dev, files, bos: HashMap::new(), next: 0, generation: 0, list: None, old_lists: Vec::new(), udmabuf, ready: HashMap::new(), failed: Default::default(), reserved: Vec::new() })
     }
 
     pub fn importer(&self) -> Importer {
@@ -223,8 +268,9 @@ impl DrmKernel {
             if g == self.generation {
                 return Ok(h);
             }
-            // The kernel resolves a list at submit time: dropping the old one is safe.
-            unsafe { (self.dev.drm.f.amdgpu_bo_list_destroy_raw)(self.dev.dev, h) };
+            // A submit running outside the VM lock may be about to name it: kept until
+            // `free_lists` (the kernel resolves a list at submit time and holds its BOs).
+            self.old_lists.push(h);
             self.list = None;
         }
         if self.bos.is_empty() {
@@ -239,6 +285,14 @@ impl DrmKernel {
         }
         self.list = Some((self.generation, h));
         Ok(h)
+    }
+
+    /// Destroys replaced lists: call only when no submit can still name them.
+    pub fn free_lists(&mut self) {
+        for h in self.old_lists.drain(..) {
+            // SAFETY: a list handle we created and nothing names any more.
+            unsafe { (self.dev.drm.f.amdgpu_bo_list_destroy_raw)(self.dev.dev, h) };
+        }
     }
 
     /// KMS handles of every imported chunk (for callers that build their own lists).
@@ -288,6 +342,7 @@ impl Kernel for DrmKernel {
 
 impl Drop for DrmKernel {
     fn drop(&mut self) {
+        self.free_lists();
         if let Some((_, h)) = self.list.take() {
             unsafe { (self.dev.drm.f.amdgpu_bo_list_destroy_raw)(self.dev.dev, h) };
         }

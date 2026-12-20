@@ -272,7 +272,7 @@ mod linux {
             b.dispatch(&d);
             b.release(notes.va + 8, None, false, false);
             b.release(notes.va + 16, Some(1), false, true);
-            let t = vm.with_bo_list(|l| q.submit(&mut b, &[], l))?.map_err(|e| format!("{e:?}"))?;
+            let t = vm.with_bo_list(|| {}, |l| q.submit(&mut b, &[], l))?.map_err(|e| format!("{e:?}"))?;
             if !q.wait(t.seq, Duration::from_secs(10)).map_err(|e| format!("{e:?}"))? {
                 return Err("dispatch did not complete in 10 s".into());
             }

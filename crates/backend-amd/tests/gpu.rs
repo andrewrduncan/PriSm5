@@ -175,7 +175,7 @@ fn shared_vm_and_vm_manager() {
     b.write_data(va + 0x100, &[0xC0FFEE]);
     b.write_data(va + 3 * MB, &[0xBEEF]); // second chunk
     b.release(va + 0x200, Some(0x1234_5678_9abc), true, true);
-    let t = vm.with_bo_list(|l| qa.submit(&mut b, &[], l)).unwrap().expect("submit");
+    let t = vm.with_bo_list(|| {}, |l| qa.submit(&mut b, &[], l)).unwrap().expect("submit");
     assert!(qa.wait(t.seq, wait).unwrap(), "first submit did not complete");
     no_fault("first submit");
     assert_eq!(u32::from_le_bytes((notes.read_u64(0x900) as u32).to_le_bytes()), 0x5eed, "GPU read of the guest VA");
@@ -190,7 +190,7 @@ fn shared_vm_and_vm_manager() {
     let mut b = ib(&dev);
     b.write_data(alias + 0x300, &[0xA11A5]);
     b.release(notes.va + 0x800, Some(1), false, true);
-    let t = vm.with_bo_list(|l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
+    let t = vm.with_bo_list(|| {}, |l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
     assert!(qa.wait(t.seq, wait).unwrap());
     no_fault("alias");
     assert_eq!(mem.u32_at(30 * MB + 0x300), 0xA11A5);
@@ -200,14 +200,16 @@ fn shared_vm_and_vm_manager() {
     let mut b = ib(&dev);
     gate.arm(&mut b);
     b.write_data(va + 0x400, &[0x7AB]);
-    let t = vm.with_bo_list(|l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
+    let t = vm.with_bo_list(|| {}, |l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
     vm.unmapping(va, 4 * MB, || sub([&qa, &qb]));
-    assert_eq!(vm.retire(&done([&qa, &qb])), 0, "retired while the gated ticket is pending");
+    vm.retire(&done([&qa, &qb]));
+    assert!(vm.pending().is_some(), "retired while the gated ticket is pending");
     gate.open();
     assert!(qa.wait(t.seq, wait).unwrap());
     no_fault("write into a tombstone");
     assert_eq!(mem.u32_at(30 * MB + 0x400), 0x7AB);
-    assert!(vm.retire(&done([&qa, &qb])) > 0);
+    vm.retire(&done([&qa, &qb]));
+    assert!(vm.pending().is_none(), "tombstone not retired after its ticket");
     assert!(!vm.gpu_live(va, 4 * MB));
     eprintln!("3. tombstone kept until its ticket: PASS");
 
@@ -217,12 +219,12 @@ fn shared_vm_and_vm_manager() {
     let mut b = ib(&dev);
     gate.arm(&mut b);
     b.write_data(va2 + 0x10, &[1]);
-    let t_old = vm.with_bo_list(|l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
+    let t_old = vm.with_bo_list(|| {}, |l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
     vm.unmapping(va2, MB, || sub([&qa, &qb]));
     vm.mapped(va2, MB, Some((Section(0), 8 * MB)), || sub([&qa, &qb]));
     let mut b = ib(&dev);
     b.write_data(va2 + 0x20, &[2]);
-    let t_new = vm.with_bo_list(|l| qb.submit(&mut b, &[], l)).unwrap().unwrap();
+    let t_new = vm.with_bo_list(|| {}, |l| qb.submit(&mut b, &[], l)).unwrap().unwrap();
     // The kernel applies the REPLACE once work already running on the VM finished, and later
     // submissions wait for that update (15:10Z: queue b held behind the gated job until the
     // lockup reset). So open the gate before waiting for queue b; va_ops_vs_inflight_work
@@ -250,10 +252,10 @@ fn shared_vm_and_vm_manager() {
     let mut b = ib(&dev);
     gate.arm(&mut b);
     b.write_data(va2 + 0x30, &[0xA]);
-    let ta = vm.with_bo_list(|l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
+    let ta = vm.with_bo_list(|| {}, |l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
     let mut b = ib(&dev);
     b.write_data(va2 + 0x34, &[0xB]);
-    let tb = vm.with_bo_list(|l| qb.submit(&mut b, &[(qa.syncobj(), ta.seq)], l)).unwrap().unwrap();
+    let tb = vm.with_bo_list(|| {}, |l| qb.submit(&mut b, &[(qa.syncobj(), ta.seq)], l)).unwrap().unwrap();
     std::thread::sleep(Duration::from_millis(50));
     assert!(qb.completed() < tb.seq, "queue b ran before the ticket it waits for");
     assert_eq!(mem.u32_at(8 * MB + 0x34), 0);
@@ -268,6 +270,7 @@ fn shared_vm_and_vm_manager() {
     vm.unmapping(GUEST.0, GUEST.1 - GUEST.0, || sub([&qa, &qb]));
     vm.retire(&done([&qa, &qb]));
     let mut s = String::new();
+    vm.settle();
     vm.status(&mut s);
     eprintln!("{s}");
     assert!(s.starts_with("vm: 0 chunks"), "{s}");
@@ -330,7 +333,7 @@ fn bridge_dispatch() {
     b.acquire_inv();
     b.dispatch(&d);
     b.release(out + 0x8_0000, Some(1), false, true);
-    let t = vm.with_bo_list(|l| q.submit(&mut b, &[], l)).unwrap().expect("submit");
+    let t = vm.with_bo_list(|| {}, |l| q.submit(&mut b, &[], l)).unwrap().expect("submit");
     assert!(q.wait(t.seq, Duration::from_secs(5)).unwrap(), "dispatch did not complete");
     assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
     assert_eq!(mem.u32_at(0x8_0000), 1, "end label missing");
@@ -512,14 +515,14 @@ fn va_ops_vs_inflight_work() {
         let mut b = ib(&dev);
         gate.arm(&mut b);
         b.write_data(base + 0x40, &[gate.point.get() + 1]);
-        let ta = vm.with_bo_list(|l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
+        let ta = vm.with_bo_list(|| {}, |l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
         std::thread::sleep(Duration::from_millis(5));
         let t0 = std::time::Instant::now();
         op(&all(qa, qb));
         let op_us = t0.elapsed().as_micros();
         let mut b = ib(&dev);
         b.write_data(notes.va, &[ta.seq as u32]);
-        let tb = vm.with_bo_list(|l| qb.submit(&mut b, &[], l)).unwrap().unwrap();
+        let tb = vm.with_bo_list(|| {}, |l| qb.submit(&mut b, &[], l)).unwrap().unwrap();
         std::thread::sleep(Duration::from_millis(200));
         let held = qb.completed() < tb.seq;
         gate.open();

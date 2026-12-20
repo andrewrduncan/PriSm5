@@ -10,12 +10,13 @@ pub use manager::VmManager;
 
 #[cfg(target_os = "linux")]
 mod manager {
-    use super::kernel::{DrmKernel, Importer, SectionFiles};
-    use super::table::{ChunkId, Section, Stats, Table};
+    use super::kernel::{DrmKernel, Importer, SectionFiles, Warmer};
+    use super::table::{Section, Stats, Table};
     use crate::device::Device;
     use crate::sync::TicketSet;
     use std::collections::VecDeque;
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
     /// Section offset space per imported BO (`DS_NATIVE_CHUNK_MB`, default 32: under udmabuf's
     /// default 64 MiB size limit).
@@ -24,102 +25,71 @@ mod manager {
         mb << 20
     }
 
-    /// One guest event not yet applied (seq order is queue order).
+    /// One guest event not yet applied (queue order is the guest's order).
     enum Ev {
         Map(u64, u64, Option<(Section, u64)>, TicketSet),
         Unmap(u64, u64, TicketSet),
         Retire(TicketSet),
     }
 
-    struct Inner {
+    /// The event queue: what guest calls touch. Its lock is held only to push or pop.
+    struct Events {
+        q: VecDeque<Ev>,
+        /// Events ever queued.
+        queued: u64,
+        max: usize,
+        stop: bool,
+    }
+
+    /// The table and the kernel: what the worker and submits touch.
+    struct State {
         t: Table,
         k: DrmKernel,
-        /// Events waiting for chunk imports, in order. While it is not empty every new event
-        /// joins it, so the table sees the stream in order.
-        queue: VecDeque<Ev>,
-        /// Chunks the queue's head needs, for the import worker.
-        want: Vec<ChunkId>,
-        stop: bool,
-        deferred: u64,
-        deferred_max: usize,
-        /// Events ever queued and ever applied from the queue (`current` waits on these).
-        queued: u64,
+        /// Events ever applied (in queue order).
         applied: u64,
         /// Chunks imported ahead that nothing took, freed.
         discarded: u64,
+        /// Chunks the worker validated ahead (`Warmer`), and its longest such submit (us).
+        warmed: (u64, u64),
     }
 
-    impl Inner {
-        /// Chunks `src` bytes need that are neither imported nor imported ahead.
-        fn needs(&self, src: Option<(Section, u64)>, len: u64) -> Vec<ChunkId> {
-            match src {
-                Some((sec, off)) => self.t.missing(sec, off, len).into_iter().filter(|c| !self.k.is_ready(c)).collect(),
-                None => Vec::new(),
-            }
-        }
-
-        fn push(&mut self, ev: Ev) {
-            self.queue.push_back(ev);
-            self.queued += 1;
-        }
-
-        /// Whether a queued map still needs `c`.
-        fn queue_needs(&self, c: ChunkId) -> bool {
-            let size = self.t.chunk_size();
-            self.queue.iter().any(|ev| match *ev {
-                Ev::Map(_, len, Some((sec, off)), _) => sec == c.sec && off < (c.index + 1) * size && c.index * size < off + len,
-                _ => false,
-            })
-        }
-
-        fn apply(&mut self, ev: Ev) {
+    impl State {
+        fn apply(&mut self, ev: Ev) -> u64 {
             match ev {
-                Ev::Map(va, len, src, sub) => {
-                    self.t.mapped(&mut self.k, va, len, src, &sub);
+                Ev::Map(va, len, src, sub) => self.t.mapped(&mut self.k, va, len, src, &sub),
+                Ev::Unmap(va, len, sub) => {
+                    self.t.unmapping(va, len, &sub);
+                    0
                 }
-                Ev::Unmap(va, len, sub) => self.t.unmapping(va, len, &sub),
-                Ev::Retire(done) => {
-                    self.t.retire(&mut self.k, &done);
-                }
+                Ev::Retire(done) => self.t.retire(&mut self.k, &done) as u64,
             }
-        }
-
-        /// Applies queued events in order. `wait`: import inline whatever is missing (a submit or
-        /// query needs the table current); otherwise stop at the first event still waiting for a
-        /// chunk and ask the worker for it.
-        fn drain(&mut self, wait: bool) {
-            while let Some(ev) = self.queue.front() {
-                if !wait {
-                    if let Ev::Map(_, len, src, _) = ev {
-                        let need = self.needs(*src, *len);
-                        if !need.is_empty() {
-                            self.want = need;
-                            return;
-                        }
-                    }
-                }
-                let ev = self.queue.pop_front().unwrap();
-                self.apply(ev);
-                self.applied += 1;
-            }
-            self.want.clear();
-            // Whatever was imported ahead and not taken is no longer needed.
-            self.discarded += self.k.discard_ready() as u64;
         }
     }
 
-    /// The table and the kernel behind one lock (the VM lock: a leaf below guestmem's table
-    /// lock, never held across a fence wait or a chunk import the worker can do).
+    struct Shared {
+        ev: Mutex<Events>,
+        /// Wakes the worker.
+        ev_cv: Condvar,
+        st: Mutex<State>,
+        /// Signalled when `applied` moves.
+        st_cv: Condvar,
+    }
+
+    /// Guest memory in the GPU VM. Lock order: `ev` before `st`; neither is held across a fence
+    /// wait.
     ///
-    /// A guest map that needs a chunk not yet imported does not import in the guest's call (an
-    /// import pins 32 MiB: 3.5-5 ms on the EVO, a 173 ms burst in DeS's boot): the event is
-    /// queued and the import worker imports outside the lock, then applies the queue in order.
-    /// Anything that needs the GPU view current (a submit's BO list, queries) applies the queue
-    /// first, importing inline what is still missing, so "mapped before the next submit" holds.
-    /// `DS_NATIVE_VM_DEFER=0` imports in the guest's call instead.
+    /// With the worker (the default), a guest call only samples tickets and queues its event
+    /// (ARCH-SPEC §12 F4): every kernel VA operation and chunk import runs in the
+    /// "native-vm-import" thread. That matters beyond imports: a guest VA ioctl can wait in the
+    /// kernel for a running CS's VM work, and for a job naming the chunk (the EVO with
+    /// DS_NATIVE_VM_CHECK: 127-229 ms when they ran in the guest's call). Anything that needs
+    /// the GPU view current (a submit's BO list, queries) waits until every event queued before
+    /// it is applied. `DS_NATIVE_VM_DEFER=0`: events are applied in the guest's call instead.
     pub struct VmManager {
-        inner: Arc<(Mutex<Inner>, Condvar)>,
+        sh: Arc<Shared>,
         worker: Option<std::thread::JoinHandle<()>>,
+        /// Submits between their BO list and the end of their ioctl (outside the locks).
+        in_ioctl: AtomicUsize,
     }
 
     fn defer_on() -> bool {
@@ -132,98 +102,119 @@ mod manager {
             let mut k = DrmKernel::new(dev, files)?;
             k.reserve(guest.0, guest.1 - guest.0)?;
             let importer = k.importer();
-            let inner = Arc::new((
-                Mutex::new(Inner { t: Table::new(chunk_bytes()), k, queue: VecDeque::new(), want: Vec::new(), stop: false, deferred: 0, deferred_max: 0, queued: 0, applied: 0, discarded: 0 }),
-                Condvar::new(),
-            ));
+            let sh = Arc::new(Shared {
+                ev: Mutex::new(Events { q: VecDeque::new(), queued: 0, max: 0, stop: false }),
+                ev_cv: Condvar::new(),
+                st: Mutex::new(State { t: Table::new(chunk_bytes()), k, applied: 0, discarded: 0, warmed: (0, 0) }),
+                st_cv: Condvar::new(),
+            });
             let worker = if defer_on() {
-                let i2 = inner.clone();
-                Some(std::thread::Builder::new().name("native-vm-import".into()).spawn(move || worker(i2, importer)).map_err(|e| e.to_string())?)
+                let s2 = sh.clone();
+                Some(std::thread::Builder::new().name("native-vm-import".into()).spawn(move || worker(s2, importer)).map_err(|e| e.to_string())?)
             } else {
                 None
             };
-            Ok(VmManager { inner, worker })
+            Ok(VmManager { sh, worker, in_ioctl: AtomicUsize::new(0) })
         }
 
-        fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-            self.inner.0.lock().unwrap()
-        }
-
-        /// The table current: every event queued before the call applied. With the worker the
-        /// caller waits for it (the VM lock is free meanwhile: guest calls never wait for an
-        /// import); without it, it imports inline.
-        fn current(&self) -> std::sync::MutexGuard<'_, Inner> {
-            let mut g = self.lock();
-            if g.queue.is_empty() {
-                return g;
-            }
+        /// Queues `ev` with the tickets `sample` gives (under the queue lock: ordered with
+        /// `with_bo_list`'s publication), or applies it at once without the worker.
+        fn event(&self, make: impl FnOnce(TicketSet) -> Ev, sample: impl FnOnce() -> TicketSet) -> u64 {
             if self.worker.is_none() {
-                g.drain(true);
-                return g;
+                let mut st = self.sh.st.lock().unwrap();
+                let ev = make(sample());
+                return st.apply(ev);
             }
-            let target = g.queued;
-            while g.applied < target {
-                self.inner.1.notify_all();
-                g = self.inner.1.wait(g).unwrap();
-            }
-            g
+            let mut e = self.sh.ev.lock().unwrap();
+            let ev = make(sample());
+            e.q.push_back(ev);
+            e.queued += 1;
+            e.max = e.max.max(e.q.len());
+            drop(e);
+            self.sh.ev_cv.notify_one();
+            0
         }
 
-        /// A guest mapping was committed (seq order, exactly once). Never waits for GPU work or
-        /// (with deferral) a chunk import. Returns the bytes the GPU cannot reach (private
-        /// memory or a failed import/map); 0 for a deferred map (failures then show in stats).
-        /// `submitted` is sampled under the VM lock: every submit that built its BO list before
-        /// this event has published its ticket by then (`with_bo_list`), and every later one sees
-        /// the event.
+        /// A guest mapping was committed (seq order, exactly once). Never waits for GPU work, a
+        /// kernel VA operation or a chunk import. `submitted` is sampled in queue order with every
+        /// submit's ticket publication (`with_bo_list`). Returns the bytes the GPU cannot reach
+        /// (private memory, a failed import or map) when applied at once; 0 when queued
+        /// (failures then show in `status`).
         pub fn mapped(&self, va: u64, len: u64, src: Option<(Section, u64)>, submitted: impl FnOnce() -> TicketSet) -> u64 {
-            let mut g = self.lock();
-            let submitted = &submitted();
-            if self.worker.is_some() && (!g.queue.is_empty() || !g.needs(src, len).is_empty()) {
-                g.push(Ev::Map(va, len, src, *submitted));
-                g.deferred += 1;
-                g.deferred_max = g.deferred_max.max(g.queue.len());
-                if g.want.is_empty() {
-                    let need = g.needs(src, len);
-                    g.want = need;
-                }
-                self.inner.1.notify_one();
-                return 0;
-            }
-            let Inner { t, k, .. } = &mut *g;
-            t.mapped(k, va, len, src, submitted)
+            self.event(|t| Ev::Map(va, len, src, t), submitted)
         }
 
-        /// A guest mapping is going: it stays on the GPU until `submitted` completes.
-        /// `submitted` is sampled under the VM lock, as for `mapped`.
+        /// A guest mapping is going: it stays on the GPU until `submitted` (sampled as for
+        /// `mapped`) completes.
         pub fn unmapping(&self, va: u64, len: u64, submitted: impl FnOnce() -> TicketSet) {
-            let mut g = self.lock();
-            let submitted = &submitted();
-            if !g.queue.is_empty() {
-                g.push(Ev::Unmap(va, len, *submitted));
-            } else {
-                g.t.unmapping(va, len, submitted);
-            }
+            self.event(|t| Ev::Unmap(va, len, t), submitted);
         }
 
-        /// Retires tombstones and chunks `completed` allows (the retire thread). Behind queued
-        /// events it is queued too (the worker runs it in order) and returns 0.
+        /// Retires tombstones and chunks `completed` allows, in queue order. Returns the number
+        /// retired when applied at once; 0 when queued.
         pub fn retire(&self, completed: &TicketSet) -> usize {
-            let mut g = self.lock();
-            if !g.queue.is_empty() {
-                g.push(Ev::Retire(*completed));
-                return 0;
-            }
-            let Inner { t, k, .. } = &mut *g;
-            t.retire(k, completed)
+            let c = *completed;
+            self.event(|_| Ev::Retire(c), || TicketSet::EMPTY) as usize
         }
 
-        /// Runs `f` with the BO list handle under the VM lock, so no chunk can be released and
-        /// no mapping change slip between building the list and the submit that uses it. `f`
-        /// must publish the submit's ticket (where `mapped`/`unmapping`'s samplers read it)
-        /// before it returns, and must not wait for the GPU.
-        pub fn with_bo_list<R>(&self, f: impl FnOnce(u32) -> R) -> Result<R, String> {
-            let mut g = self.current();
-            let h = g.k.bo_list()?;
+        /// The state with every event queued before `target` applied.
+        fn applied(&self, target: u64) -> MutexGuard<'_, State> {
+            let mut st = self.sh.st.lock().unwrap();
+            while st.applied < target {
+                self.sh.ev_cv.notify_one();
+                st = self.sh.st_cv.wait(st).unwrap();
+            }
+            st
+        }
+
+        /// The state with every event queued so far applied.
+        fn current(&self) -> MutexGuard<'_, State> {
+            if self.worker.is_none() {
+                return self.sh.st.lock().unwrap();
+            }
+            let target = self.sh.ev.lock().unwrap().queued;
+            self.applied(target)
+        }
+
+        /// A submit's BO list. `publish` must publish the ticket the submit will get (the
+        /// queue's next timeline point) where `mapped`/`unmapping`'s samplers read it; it runs in
+        /// queue order with them. The submit then waits until every event queued before it is
+        /// applied, takes the list, and `f` submits outside every lock: the CS ioctl validates
+        /// the list's BOs and does VM work the kernel deferred to it, which guest calls must not
+        /// wait for. Safe because an unmapping sampled before `publish` is applied before the
+        /// list is taken, and one sampled after keeps the range until the ticket completes; the
+        /// kernel list holds its BOs, so a chunk released meanwhile stays valid for the submit;
+        /// a replaced list handle is destroyed only when no submit is between its list and the
+        /// end of its ioctl. If the submit fails, the queue's next submit signals the published
+        /// point (later than needed, never early). `f` must not wait for the GPU.
+        pub fn with_bo_list<R>(&self, publish: impl FnOnce(), f: impl FnOnce(u32) -> R) -> Result<R, String> {
+            let h = {
+                let mut st = if self.worker.is_none() {
+                    let st = self.sh.st.lock().unwrap();
+                    publish();
+                    st
+                } else {
+                    let target = {
+                        let e = self.sh.ev.lock().unwrap();
+                        publish();
+                        e.queued
+                    };
+                    self.applied(target)
+                };
+                if self.in_ioctl.load(Ordering::Acquire) == 0 {
+                    st.k.free_lists();
+                }
+                let h = st.k.bo_list()?;
+                self.in_ioctl.fetch_add(1, Ordering::AcqRel);
+                h
+            };
+            struct Out<'a>(&'a AtomicUsize);
+            impl Drop for Out<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _out = Out(&self.in_ioctl);
             Ok(f(h))
         }
 
@@ -239,70 +230,89 @@ mod manager {
             self.current().t.pending()
         }
 
-        /// Waits until the import worker has applied every queued event (tests, reports).
+        /// Waits until the worker has applied every queued event (tests, reports).
         pub fn settle(&self) {
             drop(self.current());
         }
 
         pub fn status(&self, out: &mut String) {
-            let g = self.lock();
-            let s: Stats = g.t.stats();
-            let (n, bytes) = g.t.imported();
+            let (queued, now, max) = {
+                let e = self.sh.ev.lock().unwrap();
+                (e.queued, e.q.len(), e.max)
+            };
+            let st = self.sh.st.lock().unwrap();
+            let s: Stats = st.t.stats();
+            let (n, bytes) = st.t.imported();
             out.push_str(&format!(
-                "vm: {n} chunks ({} MiB pinned), maps {} replaces {} clears {} imports {} releases {} failures {} map-over-live {}, deferred maps {} (queue now {}, max {}; queued events not yet on the GPU), chunks imported ahead and discarded {}, stale after a failed CLEAR {} bytes",
-                bytes >> 20, s.maps, s.replaces, s.clears, s.imports, s.releases, s.failures, s.map_over_live, g.deferred, g.queue.len(), g.deferred_max, g.discarded, g.t.stale_bytes()
+                "vm: {n} chunks ({} MiB pinned), maps {} replaces {} clears {} imports {} releases {} failures {} map-over-live {}, events queued {queued} (waiting now {now}, max {max}; not yet on the GPU until applied), chunks imported ahead and discarded {}, stale after a failed CLEAR {} bytes, chunks validated ahead {} (longest {:.1} ms)",
+                bytes >> 20, s.maps, s.replaces, s.clears, s.imports, s.releases, s.failures, s.map_over_live, st.discarded, st.t.stale_bytes(), st.warmed.0, st.warmed.1 as f64 / 1e3
             ));
         }
     }
 
     impl Drop for VmManager {
         fn drop(&mut self) {
-            self.lock().stop = true;
-            self.inner.1.notify_all();
+            self.sh.ev.lock().unwrap().stop = true;
+            self.sh.ev_cv.notify_all();
             if let Some(w) = self.worker.take() {
                 let _ = w.join();
             }
         }
     }
 
-    /// Imports what the queue's head needs without the VM lock, then applies the queue in order.
-    fn worker(inner: Arc<(Mutex<Inner>, Condvar)>, importer: Importer) {
-        let (m, cv) = &*inner;
+    /// Applies queued events in order: imports what a map needs without any lock (and validates
+    /// it ahead), then applies the event under the state lock.
+    fn worker(sh: Arc<Shared>, importer: Importer) {
+        let mut warmer = Warmer::new(importer.device());
         loop {
-            let (want, chunk) = {
-                let mut g = m.lock().unwrap();
-                loop {
-                    if !g.queue.is_empty() {
-                        g.drain(false);
-                        cv.notify_all();
-                    }
-                    if !g.want.is_empty() {
-                        break;
-                    }
-                    if g.stop {
-                        return;
-                    }
-                    g = cv.wait(g).unwrap();
+            let batch: Vec<Ev> = {
+                let mut e = sh.ev.lock().unwrap();
+                while e.q.is_empty() && !e.stop {
+                    e = sh.ev_cv.wait(e).unwrap();
                 }
-                (std::mem::take(&mut g.want), g.t.chunk_size())
+                if e.q.is_empty() {
+                    return;
+                }
+                e.q.drain(..).collect()
             };
-            let done: Vec<_> = want.into_iter().map(|c| (c, importer.prepare(c, c.index * chunk, chunk))).collect();
-            let mut g = m.lock().unwrap();
-            for (c, r) in done {
-                match r {
-                    // Kept only for a queued map that still needs it and the table lacks.
-                    Ok(p) if g.queue_needs(c) && !g.t.missing(c.sec, c.index * chunk, 1).is_empty() => g.k.adopt(c, p),
-                    Ok(p) => {
-                        g.k.discard(p);
-                        g.discarded += 1;
+            for ev in batch {
+                if let Ev::Map(_, len, Some((sec, off)), _) = ev {
+                    let (missing, chunk) = {
+                        let st = sh.st.lock().unwrap();
+                        let m: Vec<_> = st.t.missing(sec, off, len).into_iter().filter(|c| !st.k.is_ready(c)).collect();
+                        (m, st.t.chunk_size())
+                    };
+                    let done: Vec<_> = missing.into_iter().map(|c| (c, importer.prepare(c, c.index * chunk, chunk))).collect();
+                    if let Some(w) = warmer.as_mut() {
+                        for (_, r) in &done {
+                            if let Ok(p) = r {
+                                w.warm(importer.device(), p);
+                            }
+                        }
                     }
-                    // The table's import of it then fails at once (it counts the failure and
-                    // makes the range unbacked) and the queue moves on.
-                    Err(_) => g.k.import_failed(c),
+                    let mut st = sh.st.lock().unwrap();
+                    if let Some(w) = &warmer {
+                        st.warmed = (w.n, w.longest_us);
+                    }
+                    for (c, r) in done {
+                        match r {
+                            Ok(p) => st.k.adopt(c, p),
+                            // The table's import of it then fails at once (counted, unbacked).
+                            Err(_) => st.k.import_failed(c),
+                        }
+                    }
+                    st.apply(ev);
+                    // Whatever the map did not take (imported meanwhile by nothing else: only
+                    // this thread imports) is freed.
+                    st.discarded += st.k.discard_ready() as u64;
+                    st.applied += 1;
+                } else {
+                    let mut st = sh.st.lock().unwrap();
+                    st.apply(ev);
+                    st.applied += 1;
                 }
+                sh.st_cv.notify_all();
             }
-            g.drain(false);
-            cv.notify_all();
         }
     }
 }

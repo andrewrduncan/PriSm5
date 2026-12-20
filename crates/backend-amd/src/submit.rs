@@ -220,17 +220,12 @@ impl Queues {
         let mut last: Option<Ticket> = None;
         let mut waits: Vec<(u32, u64)> = Vec::new();
         let flush = |ib: &mut Ib, effect: Option<u64>, queue: &mut Queue, last: &mut Option<Ticket>, waits: &mut Vec<(u32, u64)>| -> Result<(), QueueError> {
-            // The arena wait happens here, outside the VM lock; under it the ticket is published
-            // before the lock goes (a guest unmapping samples it there).
+            // The arena wait happens here, outside the VM lock. Under it the ticket this submit
+            // will get is published (a guest unmapping samples it there); the ioctl runs after.
             let r = queue.reserve(ib)?;
-            let t = s
-                .vm
-                .with_bo_list(|l| {
-                    let t = queue.submit_reserved(r, waits, l)?;
-                    lane.submitted.store(t.seq, Ordering::Release);
-                    Ok::<_, QueueError>(t)
-                })
-                .map_err(QueueError::Submit)??;
+            let next = queue.submitted() + 1;
+            let t = s.vm.with_bo_list(|| lane.submitted.store(next, Ordering::Release), |l| queue.submit_reserved(r, waits, l)).map_err(QueueError::Submit)??;
+            debug_assert_eq!(t.seq, next);
             waits.clear();
             if let Some(seq) = effect {
                 lane.effects.lock().unwrap().push_back((t.seq, seq));
