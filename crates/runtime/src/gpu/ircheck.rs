@@ -1,8 +1,8 @@
 //! `DS_IR_CHECK=1`: the work IR against the command processor, packet by packet (ARCH-SPEC §12,
 //! M4's first gate). The command processor executes nodes (`guest_gpu::ir`); here each node alone
 //! advances a second copy of the guest state in a work list (`guest_gpu::worklist`), and at every
-//! draw and dispatch the version the list holds for it must be the command processor's state, as must the draws the node and that state ask for and those
-//! handed to the executor. Both read one copy of the packet's words, and values from memory are
+//! draw and dispatch the version the list holds for it must be the command processor's state, as
+//! must the draws the node and that state ask for and those handed to the executor. Both read one copy of the packet's words, and values from memory are
 //! those the command processor read. A difference panics. (That a node says what its packet's
 //! words say was checked against the command processor's own decoding while it had one: the
 //! commit that introduced this file.)
@@ -11,7 +11,7 @@ use super::cp::{ChunkState, Space};
 use super::exec::DrawArgs;
 use guest_gpu::ir::{Draw, Memory, Node, Op, State};
 use guest_gpu::registers::{Bank, ControlState, Registers};
-use guest_gpu::worklist::{Builder, WorkList};
+use guest_gpu::worklist::{Builder, NotApplied, WorkList};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub fn on() -> bool {
@@ -41,7 +41,31 @@ fn count(kind: usize) {
 pub fn line() -> String {
     let v: Vec<String> = KINDS.iter().zip(&CHECKED).map(|(k, c)| format!("{k} {}", c.load(Ordering::Relaxed))).collect();
     let [lists, work, bytes] = [0, 1, 2].map(|k| LISTS[k].load(Ordering::Relaxed));
-    format!("{}; all matched; {lists} work lists sealed, {work} nodes, {} bytes a node", v.join(", "), bytes / work.max(1))
+    let [versions, ctx, sh, uc] = [0, 1, 2, 3].map(|k| VERSIONS[k].load(Ordering::Relaxed));
+    let [work_ns, work_n, state_ns, state_n] = [0, 1, 2, 3].map(|k| PUSHES[k].load(Ordering::Relaxed) as f64);
+    let mean = |ns: f64, n: f64| if n > 0.0 { ns / n - clock_ns() } else { 0.0 };
+    let (work_ns, state_ns, each) = (mean(work_ns, work_n), mean(state_ns, state_n), state_n / work_n.max(1.0));
+    format!(
+        "{}; all matched; {lists} work lists sealed, {work} nodes, {} bytes a node, {versions} versions (context changed in {ctx}, shader {sh}, uconfig {uc}); building them {:.0} ns a work node (1 push in {SAMPLE} timed: its own push {work_ns:.0} ns, {each:.1} state packets at {state_ns:.0} ns)",
+        v.join(", "),
+        bytes / work.max(1),
+        work_ns + each * state_ns
+    )
+}
+
+/// State versions of the sealed lists, and how many of them changed the context, shader and
+/// uconfig banks.
+static VERSIONS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// One push to the builder in this many is timed (a prime: packets come in patterns).
+const SAMPLE: u32 = 61;
+/// The timed pushes: work nodes' ns and count, state packets' ns and count.
+static PUSHES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What timing nothing reads.
+fn clock_ns() -> f64 {
+    static NS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *NS.get_or_init(|| (0..1000).map(|_| std::time::Instant::now().elapsed().as_nanos() as f64).sum::<f64>() / 1000.0)
 }
 
 /// The record the command processor read for the indirect draw being run.
@@ -66,11 +90,28 @@ pub struct IrCheck {
     work: Option<u32>,
     node: Option<Node>,
     record: Option<Record>,
+    pushes: u32,
 }
 
 impl IrCheck {
     pub fn new(context: usize, shader: usize, uconfig: usize, defaults: &'static [(u32, u32)]) -> Self {
-        Self { builder: Builder::new(context, shader, uconfig, defaults), spare: None, work: None, node: None, record: None }
+        Self { builder: Builder::new(context, shader, uconfig, defaults), spare: None, work: None, node: None, record: None, pushes: 0 }
+    }
+
+    fn push(&mut self, node: Node, read: &impl Fn(u64) -> u32) -> Result<Option<u32>, NotApplied> {
+        self.pushes = self.pushes.wrapping_add(1);
+        if self.pushes % SAMPLE != 0 {
+            return self.builder.push(node, read);
+        }
+        let t = std::time::Instant::now();
+        let r = self.builder.push(node, read);
+        let ns = t.elapsed().as_nanos() as u64;
+        // (NOPs are neither.)
+        if let Some(k) = if matches!(node.op, Op::State(_)) { Some(2) } else { r.as_ref().is_ok_and(Option::is_some).then_some(0) } {
+            PUSHES[k].fetch_add(ns, Ordering::Relaxed);
+            PUSHES[k + 1].fetch_add(1, Ordering::Relaxed);
+        }
+        r
     }
 
     /// The state replaced by a whole one (a chunk's start, a walk gone back).
@@ -96,9 +137,13 @@ impl IrCheck {
                 for (c, n) in LISTS.iter().zip([1, list.work().len(), list.bytes()]) {
                     c.fetch_add(n as u64, Ordering::Relaxed);
                 }
+                let (n, banks) = list.versions();
+                for (c, n) in VERSIONS.iter().zip([n, banks[0], banks[1], banks[2]]) {
+                    c.fetch_add(n as u64, Ordering::Relaxed);
+                }
                 self.spare = Some(list);
             }
-            self.work = self.builder.push(node, read).expect("only state can be refused");
+            self.work = self.push(node, read).ok().expect("only state can be refused");
         }
         self.node.replace(node)
     }
@@ -106,7 +151,7 @@ impl IrCheck {
     pub fn end(&mut self, read: &impl Fn(u64) -> u32, outer: Option<Node>) {
         if let Some(node @ Node { op: Op::State(_), .. }) = self.node {
             // (A pop without a push: the command processor leaves its state too.)
-            let _ = self.builder.push(node, read);
+            let _ = self.push(node, read);
         }
         self.node = outer;
         self.record = None;

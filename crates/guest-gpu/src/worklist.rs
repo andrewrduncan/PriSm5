@@ -138,6 +138,12 @@ impl WorkList {
         &self.arena.deferred[at as usize..][..n as usize]
     }
 
+    /// State versions, and how many of them changed each bank (each copies the bank's root).
+    pub fn versions(&self) -> (usize, [usize; 3]) {
+        let v = &self.arena.versions;
+        (v.len(), [0, 1, 2].map(|k| v.windows(2).filter(|w| w[0].roots[k] != w[1].roots[k]).count()))
+    }
+
     /// Bytes the list holds (its size, not its capacity).
     pub fn bytes(&self) -> usize {
         let a = &self.arena;
