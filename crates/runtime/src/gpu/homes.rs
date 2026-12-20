@@ -819,6 +819,8 @@ fn create_with(b: u64, n: u64, watched: bool, args: bool, what: &str) -> bool {
         guest_words(b, v.len(), &mut v);
         v
     });
+    #[cfg(gpu_vulkan)]
+    super::vk::defer::digest::register_guest_buffer(buf, "home", b, n, None);
     g.push(Home { base: b, size: n, buf: Arc::new(HomeBuf { buf, mem, size: n }), shared, dirty, stale: Ranges::default(), snap, resnap: Ranges::default() });
     ANY.store(true, Ordering::Relaxed);
     publish_watched(&g);

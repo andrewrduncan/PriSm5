@@ -3452,6 +3452,7 @@ impl Ctx {
             let t1 = std::time::Instant::now();
             let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
             let r = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
+            if r.is_ok() { defer::digest::submitted(2, cmds, !waits.is_empty() || !signals.is_empty()); }
             drop(q);
             note_submit("vkQueueSubmit2 (copy queue)", t0, t1);
             return r;
@@ -3462,6 +3463,7 @@ impl Ctx {
             let t1 = std::time::Instant::now();
             let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
             let r = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2 (compute queue): {e}"));
+            if r.is_ok() { defer::digest::submitted(1, cmds, !waits.is_empty() || !signals.is_empty()); }
             drop(q);
             note_submit("vkQueueSubmit2 (compute queue)", t0, t1);
             return r;
@@ -3492,6 +3494,7 @@ impl Ctx {
         let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
         let infos: Vec<vk::SubmitInfo2> = px.iter().map(|(c, s)| vk::SubmitInfo2::default().command_buffer_infos(std::slice::from_ref(c)).signal_semaphore_infos(std::slice::from_ref(s))).chain([si]).collect();
         let r = unsafe { self.device.queue_submit2(*q, &infos, fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
+        if r.is_ok() { defer::digest::submitted(0, cmds, !waits.is_empty() || !signals.is_empty() || !px.is_empty()); }
         drop(q);
         note_submit("vkQueueSubmit2", t0, t1);
         if log && t0.elapsed().as_micros() >= 2000 {
@@ -3563,6 +3566,11 @@ impl Ctx {
             .chain((0..batches.len()).map(|k| vk::SubmitInfo2::default().command_buffer_infos(&cbs[k]).wait_semaphore_infos(&ws[k]).signal_semaphore_infos(&ss[k])))
             .collect();
         let r = unsafe { self.device.queue_submit2(*q, &infos, fence) }.map_err(|e| format!("vkQueueSubmit2 ({} batches): {e}", batches.len()));
+        if r.is_ok() {
+            for batch in batches {
+                defer::digest::submitted(0, batch.0, true);
+            }
+        }
         drop(q);
         note_submit("vkQueueSubmit2 (batches)", t0, t1);
         r
@@ -3614,7 +3622,9 @@ impl Ctx {
         let q = self.queue.lock();
         ss.extend(self.progress_signal());
         let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
-        unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"))
+        let result = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
+        if result.is_ok() { defer::digest::submitted(0, cmds, !wait.is_empty() || !signal.is_empty()); }
+        result
     }
 }
 

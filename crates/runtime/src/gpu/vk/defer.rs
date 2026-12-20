@@ -23,6 +23,8 @@
 //! recording (PROVENANCE.md); claims and replaced device functions are this
 //! port's.
 
+pub(crate) mod digest;
+
 use ash::vk;
 use ash::vk::Handle;
 use parking_lot::Mutex;
@@ -269,6 +271,15 @@ fn claimed(cb: vk::CommandBuffer) -> Option<usize> {
 #[inline(always)]
 fn record(cb: vk::CommandBuffer, f: impl FnOnce(&mut List)) -> bool {
     let Some(i) = claimed(cb) else {
+        if digest::active() {
+            // Encode direct commands from the same typed arguments. This
+            // scratch list has just this command, so no deferred merging occurs.
+            let mut list = List::default();
+            f(&mut list);
+            for op in &list.ops {
+                digest::emitted(cb, op, &list, 0);
+            }
+        }
         return false;
     };
     LISTS.with(|l| {
@@ -300,10 +311,46 @@ fn check_direct(cb: vk::CommandBuffer) {
 /// thread's lists are replayed in place (`flush`) and it goes to the driver.
 #[cold]
 fn unheld(what: &str) {
+    digest::unsupported("unsupported recording path");
     if STATS[S_UNHELD].fetch_add(1, Ordering::Relaxed) == 0 {
         crate::warn!("record_defer: {what} (the batch goes on through the driver)");
     }
     flush();
+}
+
+unsafe extern "system" fn destroy_pipeline(device: vk::Device, pipeline: vk::Pipeline, allocator: *const vk::AllocationCallbacks<'_>) {
+    digest::forget_pipeline(pipeline);
+    unsafe { (real().fp_v1_0().destroy_pipeline)(device, pipeline, allocator) }
+}
+
+unsafe extern "system" fn destroy_pipeline_layout(device: vk::Device, layout: vk::PipelineLayout, allocator: *const vk::AllocationCallbacks<'_>) {
+    digest::forget_layout(layout);
+    unsafe { (real().fp_v1_0().destroy_pipeline_layout)(device, layout, allocator) }
+}
+
+unsafe extern "system" fn destroy_descriptor_set_layout(device: vk::Device, layout: vk::DescriptorSetLayout, allocator: *const vk::AllocationCallbacks<'_>) {
+    digest::forget_set(layout);
+    unsafe { (real().fp_v1_0().destroy_descriptor_set_layout)(device, layout, allocator) }
+}
+
+unsafe extern "system" fn destroy_buffer(device: vk::Device, buffer: vk::Buffer, allocator: *const vk::AllocationCallbacks<'_>) {
+    digest::forget_buffer(buffer);
+    unsafe { (real().fp_v1_0().destroy_buffer)(device, buffer, allocator) }
+}
+
+unsafe extern "system" fn destroy_image(device: vk::Device, image: vk::Image, allocator: *const vk::AllocationCallbacks<'_>) {
+    digest::forget_image(image);
+    unsafe { (real().fp_v1_0().destroy_image)(device, image, allocator) }
+}
+
+unsafe extern "system" fn destroy_image_view(device: vk::Device, view: vk::ImageView, allocator: *const vk::AllocationCallbacks<'_>) {
+    digest::forget_view(view);
+    unsafe { (real().fp_v1_0().destroy_image_view)(device, view, allocator) }
+}
+
+unsafe extern "system" fn destroy_sampler(device: vk::Device, sampler: vk::Sampler, allocator: *const vk::AllocationCallbacks<'_>) {
+    digest::forget_sampler(sampler);
+    unsafe { (real().fp_v1_0().destroy_sampler)(device, sampler, allocator) }
 }
 
 /// The device to record with: `device` with its command functions replaced
@@ -314,6 +361,15 @@ pub fn install(device: ash::Device) -> ash::Device {
     }
     CHECK.store(std::env::var("DS_RECORD_CHECK").is_ok_and(|v| v.trim() == "1"), Ordering::Relaxed);
     let (mut f0, mut f1, mut f2, mut f3) = (device.fp_v1_0().clone(), device.fp_v1_1().clone(), device.fp_v1_2().clone(), device.fp_v1_3().clone());
+    if crate::gpu::replay::digest_enabled() {
+        f0.destroy_pipeline = destroy_pipeline;
+        f0.destroy_pipeline_layout = destroy_pipeline_layout;
+        f0.destroy_descriptor_set_layout = destroy_descriptor_set_layout;
+        f0.destroy_buffer = destroy_buffer;
+        f0.destroy_image = destroy_image;
+        f0.destroy_image_view = destroy_image_view;
+        f0.destroy_sampler = destroy_sampler;
+    }
     f0.begin_command_buffer = begin_command_buffer;
     f0.end_command_buffer = end_command_buffer;
     f0.cmd_bind_pipeline = bind_pipeline;
@@ -609,12 +665,14 @@ unsafe fn light_barrier(cb: vk::CommandBuffer) {
     let mb = vk::MemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
         .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE);
+    digest::light_barrier(cb, st, &mb);
     unsafe { (real().fp_v1_0().cmd_pipeline_barrier)(cb, st, st, vk::DependencyFlags::BY_REGION, 1, &mb, 0, null(), 0, null()) };
 }
 
 /// Fusion's end: the first batch's buffer ended after the last batch's
 /// commands.
 pub fn end_fused(cb: vk::CommandBuffer) {
+    digest::fused_end(cb);
     unsafe {
         let _ = (real().fp_v1_0().end_command_buffer)(cb);
     }
@@ -953,6 +1011,7 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 continue;
             }
         }
+        digest::emitted(cb, op, l, skip);
         let class = if profile { record_class(op) } else { 0 };
         let sampled = profile && k & 63 == phase;
         let start = sampled.then(|| (std::time::Instant::now(), crate::platform::thread_times::own_ns()));
@@ -1099,6 +1158,13 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
 /// Host code that records into `cb` itself (a library given the command buffer): kept in
 /// `cb`'s list when this thread claimed it, run at replay in the commands' order; else run now.
 pub fn external(cb: vk::CommandBuffer, f: ExternalFn) {
+    // The direct callback owns its captures. A diagnostic scratch list must
+    // never take ownership of it before the genuine direct invocation.
+    if claimed(cb).is_none() {
+        digest::unsupported("direct external recording callback");
+        f(cb);
+        return;
+    }
     let mut f = Some(f);
     let kept = record(cb, |l| {
         let i = l.externals.len() as u32;
@@ -1106,6 +1172,7 @@ pub fn external(cb: vk::CommandBuffer, f: ExternalFn) {
         l.ops.push(Op::External(i));
     });
     if !kept {
+        digest::unsupported("direct external recording callback");
         if let Some(f) = f.take() {
             f(cb);
         }
@@ -1116,7 +1183,7 @@ pub fn external(cb: vk::CommandBuffer, f: ExternalFn) {
 /// (`Ctx::push_descriptors`).
 pub fn push_descriptors(cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, set: u32, writes: &[vk::WriteDescriptorSet<'_>]) -> bool {
     use vk::DescriptorType as T;
-    if claimed(cb).is_none() {
+    if claimed(cb).is_none() && !digest::active() {
         return false;
     }
     let kind = |t: T| match t {
@@ -1126,7 +1193,11 @@ pub fn push_descriptors(cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout
         _ => 0,
     };
     if writes.iter().any(|w| !w.p_next.is_null() || kind(w.descriptor_type) == 0) {
-        unheld("push descriptors of a kind the lists do not hold");
+        if claimed(cb).is_some() {
+            unheld("push descriptors of a kind the lists do not hold");
+        } else {
+            digest::unsupported("unsupported direct push descriptors");
+        }
         return false;
     }
     record(cb, |l| {
@@ -1343,6 +1414,9 @@ shim!(set_primitive_restart_enable, fp_v1_3.cmd_set_primitive_restart_enable, (e
 
 unsafe extern "system" fn begin_command_buffer(cb: vk::CommandBuffer, info: *const vk::CommandBufferBeginInfo<'_>) -> vk::Result {
     let flags = unsafe { (*info).flags };
+    if digest::active() && unsafe { !(*info).p_next.is_null() || !(*info).p_inheritance_info.is_null() } {
+        digest::unsupported("command buffer begin extension or inheritance");
+    }
     if record(cb, |l| l.ops.push(Op::Begin(flags))) {
         return vk::Result::SUCCESS;
     }
@@ -1525,6 +1599,16 @@ unsafe extern "system" fn pipeline_barrier(
     inn: u32,
     ib: *const vk::ImageMemoryBarrier<'_>,
 ) {
+    if digest::active() {
+        let has_extension = unsafe {
+            (0..mn as usize).any(|i| !(*mb.add(i)).p_next.is_null())
+                || (0..bn as usize).any(|i| !(*bb.add(i)).p_next.is_null())
+                || (0..inn as usize).any(|i| !(*ib.add(i)).p_next.is_null())
+        };
+        if has_extension {
+            digest::unsupported("barrier extension");
+        }
+    }
     if !record(cb, |l| {
         // Right after another barrier (nothing recorded between), both of
         // global memory barriers only and the same dependency flags: one
@@ -1589,8 +1673,12 @@ unsafe extern "system" fn push_constants(cb: vk::CommandBuffer, layout: vk::Pipe
 
 unsafe extern "system" fn begin_rendering(cb: vk::CommandBuffer, ri: *const vk::RenderingInfo<'_>) {
     let r = unsafe { &*ri };
-    if claimed(cb).is_some() && !r.p_next.is_null() {
-        unheld("a rendering pass with a pNext chain");
+    if !r.p_next.is_null() {
+        if claimed(cb).is_some() {
+            unheld("a rendering pass with a pNext chain");
+        } else {
+            digest::unsupported("direct rendering extension");
+        }
     }
     if !record(cb, |l| {
         let colors = l.put(r.p_color_attachments, r.color_attachment_count);
