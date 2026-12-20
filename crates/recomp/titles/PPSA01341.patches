@@ -145,3 +145,103 @@ at 0x6fa40
 end 0x6faa4
 expect 100 0x07cc19682d3b058b
 why bzero's fill stores in no order anyone can see
+
+# The x86 build's title fixes (`runtime/src/titlefix.rs`) that keep the title running right,
+# as hooks of its translation: the same handlers at the same instructions. (Its diagnosis,
+# benchmark and engine-map fixes are left out.)
+
+[frame step follows the frames shown]
+module eboot.bin
+kind hook
+at 0xb27f7c   # `mov rax,[rbx+28E8h]`, after the application's frame step returned
+expect 7 0x6aae3b529a211d65
+handler gamestep::after_step
+why the title steps its game (and its audio mixing) by 1/59.94 s a frame whatever the frames' real spacing: at 30 fps the sound ran at half speed and the output ran dry
+
+[culling results read after the GPU's writes, held over their clear]
+module eboot.bin
+kind hook
+at 0xad91de
+expect 5 0x0731273bf58b8b71
+handler cullread::hold_hook
+why the CPU read the counts while the GPU's culling was still landing; a visible object then missed the depth pre-pass
+
+[view masks walked after the GPU's writes (culls)]
+module eboot.bin
+kind hook
+at 0xa1f560
+expect 5 0xa4d780dd637582e9
+handler cullread::mask_wait_cull
+why the culls walked the GPU's frustum culling masks while our GPU's writes were still landing
+
+[view masks walked after the GPU's writes (reads)]
+module eboot.bin
+kind hook
+at 0xa1f020
+expect 6 0x82d75a35aabe38aa
+handler cullread::mask_wait_read
+why the culling reads walked the GPU's frustum culling masks before our GPU's writes landed
+
+[view masks walked after the GPU's writes (draws)]
+module eboot.bin
+kind hook
+at 0xa1f290
+expect 6 0x7658a7ca3bc5a22c
+handler cullread::mask_wait_draw
+why the draws walked the GPU's frustum culling masks before our GPU's writes landed
+
+[decal masks walked after the GPU's writes]
+module eboot.bin
+kind hook
+at 0xa20cae
+expect 6 0xa7d2d964b481f8b4
+handler cullread::decal_mask_wait
+why the static decals' draws walked the GPU's decal visibility mask before our GPU's writes landed
+
+[VG spawning held after scene resets (per frame)]
+module eboot.bin
+kind hook
+at 0xa553c7
+expect 13 0x9cb16a09a6dccd4c
+handler vgdiag::list_hook
+why a held spawn enable goes back once the scene has kept its numbering for a few frames
+
+[VG spawning held after scene resets (reset)]
+module eboot.bin
+kind hook
+at 0xa656dc
+expect 11 0xeb41e0551ea737db
+handler vgdiag::reset_hook
+why plants spawned with a scene numbering a reset replaces a frame later keep the old model numbers
+
+[VG spawning held after scene resets (enable)]
+module eboot.bin
+kind hook
+at 0xa66b93
+expect 11 0xda3d353d8164bd25
+handler vgdiag::enable_hook
+why spawning waits until the scene's model numbering has held for a few frames
+
+[stereo movie sound on both front speakers]
+module eboot.bin
+kind hook
+at 0x1e4b340
+expect 8 0x3933a16e8590f353
+handler devices::rad_speaker_hook
+why a stereo movie track routed like a 5.1 movie's mono tracks keeps only its left channel
+
+[collision mesh unload keeps a slot index]
+module eboot.bin
+kind hook
+at 0xd5376   # `cmp r12,[rbx+270h]`, rcx the component moved back to the pending list
+expect 7 0xc2ae560a2e49c833
+handler titlefix::cmesh_unload_hook
+why components the collision mesh unload returns to the pending list lose their slot index
+
+[VG instance pool raised]
+module eboot.bin
+kind hook
+at 0xa54223
+expect 5 0x0b5567a3b0018a0b
+handler vgdiag::pool_hook
+why the views' plant capacities overran the 147,456-instance pool near a level view (leaves vanished as the camera tilted)

@@ -112,9 +112,21 @@ fn hook_named(name: &str) -> Option<(Hook, &'static str)> {
         "dispmode::hook_targets" => d::hook_targets,
         "dispmode::hook_size_getter" => d::hook_size_getter,
         "dispmode::hook_ui_canvas" => d::hook_ui_canvas,
+        // (The x86 build's title fixes, `titlefix`, as hooks.)
+        "gamestep::after_step" => return Some((crate::gamestep::after_step, "gamestep")),
+        "cullread::hold_hook" => return Some((crate::cullread::hold_hook, "cullread")),
+        "cullread::mask_wait_cull" => return Some((crate::cullread::mask_wait_cull, "cullread")),
+        "cullread::mask_wait_read" => return Some((crate::cullread::mask_wait_read, "cullread")),
+        "cullread::mask_wait_draw" => return Some((crate::cullread::mask_wait_draw, "cullread")),
+        "cullread::decal_mask_wait" => return Some((crate::cullread::decal_mask_wait, "cullread")),
+        "vgdiag::list_hook" => return Some((crate::vgdiag::list_hook, "vgdiag")),
+        "vgdiag::reset_hook" => return Some((crate::vgdiag::reset_hook, "vgdiag")),
+        "vgdiag::enable_hook" => return Some((crate::vgdiag::enable_hook, "vgdiag")),
+        "vgdiag::pool_hook" => return Some((crate::vgdiag::pool_hook, "vgdiag")),
+        "devices::rad_speaker_hook" => return Some((crate::hle::libs::devices::rad_speaker_hook, "devices")),
+        "titlefix::cmesh_unload_hook" => return Some((crate::titlefix::cmesh_unload_hook, "titlefix")),
         _ => return None,
     };
-    // (All of them `dispmode`'s so far.)
     Some((f, "dispmode"))
 }
 
@@ -128,6 +140,7 @@ pub fn title_init(base: u64, image: &[u8]) {
                 crate::pcsettings::convar::init(base, image);
                 crate::dispmode::init();
             }
+            "gamestep" => crate::gamestep::init(base),
             _ => {}
         }
     }
