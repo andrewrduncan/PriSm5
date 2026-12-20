@@ -1194,6 +1194,50 @@ pub fn key_hit(t: &Tsharp, storage: bool) -> Option<Option<ImageKey>> {
     r
 }
 
+/// Whether a stage makes the import windows of the new large textures it binds before it takes
+/// the image cache's lock (`preimport`; `DS_TEX_PREIMPORT=0`: inside it, at their upload).
+fn preimport_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TEX_PREIMPORT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Before a stage's lock for its images (`Exec::bind_stage`): a texture this thread has not
+/// bound since its memo was last cleared (`key_hit`), large enough to be detiled on the GPU
+/// (`choose_2d`: `tune gpu_detile` MiB, a host layout the same and a swizzle pattern), has the
+/// import windows over its bytes made now (`exec::import_window`, cached for every thread), so
+/// that its first upload under the lock finds them. At the office (cw2, 2026-12-20) 4096x4096
+/// BC1 first uploads held the lock 9-27 ms each, 7-24 ms of it in those imports, 13 ms a flip,
+/// while the other recorders, the remap uploaders and the texture scrubber waited for it
+/// (30 ms a flip). The upload itself is unchanged: it asks for the same windows.
+pub fn preimport(t: &Tsharp) {
+    let wb = super::exec::window_bytes();
+    let threshold = super::tune::gpu_detile();
+    if threshold == 0 || !preimport_on() || t.base == 0 {
+        return;
+    }
+    if tls(|m| m.keys.get(&(memo_raw(t), false)).is_some_and(|e| e.1 == GPU_IMAGES_GEN.load(std::sync::atomic::Ordering::Acquire) && e.2 == base_gen(t.base).load(std::sync::atomic::Ordering::Acquire))) {
+        return;
+    }
+    let Some(key) = Images::key_of(t) else { return };
+    if key.ty3d || !host_bits_same(t.format) {
+        return;
+    }
+    let Some(el) = elem_log2(t.format) else { return };
+    let Some(lay) = tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)) else { return };
+    let size = lay.size(key.layers);
+    if size < threshold << 20 || tiling::pattern(lay.sw, lay.elem_log2).is_none() || !super::cp::guest_readable(t.base, 1) {
+        return;
+    }
+    let (mut x, end) = (t.base, t.base.saturating_add(size));
+    while x < end {
+        let e = ((x & !(wb - 1)) + wb).min(end);
+        match super::exec::import_window(x, e - x) {
+            Some((_, ws, we)) if ws <= x && e <= we => x = we.min(end),
+            _ => break,
+        }
+    }
+}
+
 /// `Images::target`, from this thread's memo when it holds.
 pub fn target(s: &Surface) -> Result<Target, String> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ImageLookup);
