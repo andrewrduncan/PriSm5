@@ -13,7 +13,7 @@
 //! decoded and counted but not rendered yet.
 
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
-use guest_gpu::pm4::{DispatchIndirectAddress, Header, PacketType};
+use guest_gpu::pm4::{compare, DirectDraw, DispatchIndirectAddress, Header, PacketType, WaitAddress, WaitComparison};
 use guest_gpu::registers::{Bank, RegisterState};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1259,16 +1259,16 @@ fn is_command(op: u32) -> bool {
 /// Whether the label wait `opc` with the words `p` is for the value its run wrote last to that
 /// label (`labels`: address, value, bytes; `gfx_handshakes`).
 fn own_label_wait(opc: u32, p: &dyn Fn(u64) -> u32, labels: &[(u64, u64, u8)]) -> bool {
-    let (c, a, wide) = (p(0), addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64);
-    if (c >> 4) & 3 != 1 {
+    let wait = WaitAddress::decode(opc == op::WAIT_REG_MEM64, p);
+    let (a, wide) = (wait.address, wait.wide);
+    if !wait.compares_memory() {
         return false;
     }
     let Some(&(_, v, bytes)) = labels.iter().find(|l| l.0 == a) else { return false };
     if wide && bytes < 8 {
         return false;
     }
-    let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
-    compare(c & 7, (if wide { v } else { v & 0xFFFF_FFFF }) & mask, reference & mask)
+    wait.comparison(p).satisfied(if wide { v } else { v & 0xFFFF_FFFF })
 }
 
 /// Packets that leave a run open (state only; see `Cp::scan_commands`).
@@ -1518,18 +1518,6 @@ impl Fetched {
     }
 }
 
-fn compare(func: u32, value: u64, reference: u64) -> bool {
-    match func & 7 {
-        0 => true,
-        1 => value < reference,
-        2 => value <= reference,
-        3 => value == reference,
-        4 => value != reference,
-        5 => value >= reference,
-        6 => value > reference,
-        _ => false,
-    }
-}
 
 /// Last GPU write to each label-sized address: (queue, value, packet address)
 /// for wait diagnostics.
@@ -3507,13 +3495,14 @@ impl Cp {
                 (super::exec::late_labels_on() && plain_label(p).is_some()).then_some(RUN_PASS_LABEL)
             }
             op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
-                let (c, a, wide) = (p(0), addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64);
-                if (c >> 4) & 3 != 1 || !valid(a, 8) {
+                let wait = WaitAddress::decode(opc == op::WAIT_REG_MEM64, p);
+                let (a, wide) = (wait.address, wait.wide);
+                if !wait.compares_memory() || !valid(a, 8) {
                     return None;
                 }
-                let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
+                let comparison = wait.comparison(p);
                 let v = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
-                compare(c & 7, v & mask, reference & mask).then_some(RUN_PASS_WAIT)
+                comparison.satisfied(v).then_some(RUN_PASS_WAIT)
             }
             _ => None,
         }
@@ -3553,9 +3542,8 @@ impl Cp {
         // on the recording batch's own value, the work after it ordered after that write. A
         // label the batch no longer holds open, or another value: the chunk stops here.
         if !self.compute && gfx_handshakes() {
-            let c = p(0);
-            let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
-            let pass = |x: u64| compare(c & 7, x & mask, reference & mask);
+            let comparison = WaitComparison::decode(wide, p(0), p);
+            let pass = |x: u64| comparison.satisfied(x);
             let Some(e) = self.exec.as_mut() else { return false };
             if e.label_is_late(a) {
                 e.write_late_labels();
@@ -3657,20 +3645,20 @@ impl Cp {
                 (matches!(dst, 1 | 2 | 5) && (1..=16).contains(&count) && a % 4 == 0 && valid(a, 4 * count)).then_some(COMPUTE_PASS_WRITE)
             }
             op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
-                let (c, a, wide) = (p(0), addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64);
-                if (c >> 4) & 3 != 1 || !valid(a, 8) {
+                let wait = WaitAddress::decode(opc == op::WAIT_REG_MEM64, p);
+                let (a, wide) = (wait.address, wait.wide);
+                if !wait.compares_memory() || !valid(a, 8) {
                     return None;
                 }
-                let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
-                let func = c & 7;
+                let comparison = wait.comparison(p);
                 // A write earlier in the run decides it (the last one there).
                 if let Some(&(_, v, bytes)) = writes.iter().rev().find(|w| w.0 == a) {
                     let v = if wide && bytes < 8 { return None } else if wide { v } else { v & 0xFFFF_FFFF };
-                    return compare(func, v & mask, reference & mask).then_some(RUN_PASS_WAIT_OWN);
+                    return comparison.satisfied(v).then_some(RUN_PASS_WAIT_OWN);
                 }
                 self.before_fetch(a, 8);
                 let v = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
-                compare(func, v & mask, reference & mask).then_some(RUN_PASS_WAIT)
+                comparison.satisfied(v).then_some(RUN_PASS_WAIT)
             }
             _ => None,
         }
@@ -7864,9 +7852,17 @@ impl Cp {
                 let mut multi: Option<String> = None;
                 let mut indirect: Option<String> = None;
                 let args = match opcode {
-                    op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None, gpu: None }),
-                    op::DRAW_INDEX_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(3), instances, index: Some((addr64(p(1), p(2)), sz)), base_vertex: None, first_instance: 0, base_inst: None, gpu: None }),
-                    op::DRAW_INDEX_OFFSET_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(2), instances, index: Some((self.index_base + p(1) as u64 * sz as u64, sz)), base_vertex: None, first_instance: 0, base_inst: None, gpu: None }),
+                    op::DRAW_INDEX_AUTO | op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 => {
+                        let direct = match opcode {
+                            op::DRAW_INDEX_AUTO => Some(DirectDraw::auto(p)),
+                            op::DRAW_INDEX_2 => self.index_size().map(|sz| DirectDraw::indexed(p, sz)),
+                            _ => self.index_size().map(|sz| DirectDraw::offset(p, self.index_base, sz)),
+                        };
+                        direct.map(|draw| super::exec::DrawArgs {
+                            count: draw.count, instances, index: draw.index, base_vertex: None,
+                            first_instance: 0, base_inst: None, gpu: None,
+                        })
+                    }
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => 'args: {
                         // Arguments may have been written by earlier GPU work.
                         let a = self.draw_indirect_base + p(0) as u64;
@@ -8289,24 +8285,14 @@ impl Cp {
             op::COPY_DATA => self.copy_data(p),
             op::DMA_DATA => self.dma_data(p),
             op::RELEASE_MEM => self.release_mem(p),
-            op::WAIT_REG_MEM => {
+            op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
                 if !super::tune::lazy_wait_submit() && self.held.is_none() {
                     self.submit_gpu("wait");
                 }
-                let c = p(0);
-                let a = addr64(p(1), p(2));
-                let flow = self.wait(c, a, false, p(3) as u64, p(4) as u64, at);
-                self.end_copy_scope_after_wait(a, false);
-                return flow;
-            }
-            op::WAIT_REG_MEM64 => {
-                if !super::tune::lazy_wait_submit() && self.held.is_none() {
-                    self.submit_gpu("wait");
-                }
-                let c = p(0);
-                let a = addr64(p(1), p(2));
-                let flow = self.wait(c, a, true, addr64(p(3), p(4)), addr64(p(5), p(6)), at);
-                self.end_copy_scope_after_wait(a, true);
+                let wait = WaitAddress::decode(opcode == op::WAIT_REG_MEM64, p);
+                let comparison = wait.comparison(p);
+                let flow = self.wait(wait.control, wait.address, wait.wide, comparison.reference, comparison.mask, at);
+                self.end_copy_scope_after_wait(wait.address, wait.wide);
                 return flow;
             }
             op::COND_EXEC => {
