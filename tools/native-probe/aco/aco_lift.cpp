@@ -1,7 +1,7 @@
 /*
  * E3: ACO as the back end of the native re-encoder.
  *
- * aco_lift <gfx11|gfx1151|gfx12|gfx1201|gfx103> <in.s> <out.bin> [--keep-waits] [--no-delay-alu]
+ * aco_lift <gfx11|gfx1151|gfx12|gfx1201|gfx103> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX]
  *
  * Reads a guest compute program as llvm-mc text (after reencode.py's ISA-level rewrites: SDWA,
  * v_mad/v_mac, labels), builds a post-RA aco::Program from it (one aco::Instruction per guest
@@ -227,6 +227,14 @@ parse_reg(std::string t, RegTok* r)
       *r = {m0, 1, false};
       return true;
    }
+   if (t.rfind("ttmp", 0) == 0) {
+      int64_t index;
+      if (parse_int(t.substr(4), &index) && index >= 0 && index <= 15) {
+         /* GFX9+ trap temporaries start at scalar encoding 108. */
+         *r = {PhysReg{108u + (unsigned)index}, 1, false};
+         return true;
+      }
+   }
    if (t == "null") {
       *r = {sgpr_null, 1, false};
       return true;
@@ -319,14 +327,25 @@ int
 main(int argc, char** argv)
 {
    if (argc < 4)
-      die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu]");
+      die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX]");
    std::string target = argv[1];
    bool keep_waits = false, delay_alu = true;
+   bool compute_abi = false;
+   uint32_t compute_rsrc2 = 0;
    for (int i = 4; i < argc; i++) {
       if (!strcmp(argv[i], "--keep-waits"))
          keep_waits = true;
       else if (!strcmp(argv[i], "--no-delay-alu"))
          delay_alu = false;
+      else if (!strncmp(argv[i], "--compute-rsrc2=", 16)) {
+         int64_t n;
+         if (!parse_int(argv[i] + 16, &n) || n < 0 || n > UINT32_MAX)
+            die("invalid COMPUTE_PGM_RSRC2");
+         compute_rsrc2 = (uint32_t)n;
+         compute_abi = true;
+      } else {
+         die(std::string("unknown option ") + argv[i]);
+      }
    }
    amd_gfx_level gfx;
    radeon_family fam;
@@ -392,6 +411,45 @@ main(int argc, char** argv)
          code.erase(code.begin() + i);
          i--;
       }
+   }
+
+   /* Guest compute entry ABI. Workgroup IDs are ordinary SGPRs until gfx12,
+    * where X comes from TTMP9 and Y/Z are packed in TTMP7. gfx11+ supplies
+    * local IDs packed in v0. Keep the original entry label on the guest code
+    * so a branch back to guest PC 0 does not rerun the entry moves. */
+   if (compute_abi) {
+      if (compute_rsrc2 & 1)
+         die("compute entry ABI with scratch is not implemented");
+      std::vector<Line> prologue;
+      auto emit = [&](const char* mn, std::vector<std::string> ops) {
+         prologue.push_back(Line{{}, mn, std::move(ops), {}});
+      };
+      if (gfx >= GFX12) {
+         unsigned user = (compute_rsrc2 >> 1) & 31;
+         unsigned ids = (compute_rsrc2 >> 7) & 7;
+         unsigned dst = user;
+         auto sgpr = [](unsigned s) { return "s" + std::to_string(s); };
+         unsigned count = !!(ids & 1) + !!(ids & 2) + !!(ids & 4);
+         if ((compute_rsrc2 & (1 << 10)) && count)
+            emit("s_mov_b32", {sgpr(user + count), sgpr(user)}); // TG_SIZE follows guest IDs
+         if (ids & 1)
+            emit("s_mov_b32", {sgpr(dst++), "ttmp9"});
+         if (ids & 2)
+            emit("s_and_b32", {sgpr(dst++), "ttmp7", "0xffff"});
+         if (ids & 4)
+            emit("s_lshr_b32", {sgpr(dst++), "ttmp7", "16"});
+      }
+      if (gfx >= GFX11) {
+         unsigned local = (compute_rsrc2 >> 11) & 3;
+         if (local > 2)
+            die("invalid TIDIG_COMP_CNT");
+         if (local >= 2)
+            emit("v_bfe_u32", {"v2", "v0", "20", "10"});
+         if (local >= 1)
+            emit("v_bfe_u32", {"v1", "v0", "10", "10"});
+         emit("v_and_b32", {"v0", "0x3ff", "v0"});
+      }
+      code.insert(code.begin(), prologue.begin(), prologue.end());
    }
 
    /* blocks: leaders at labels, after branches and s_endpgm */
