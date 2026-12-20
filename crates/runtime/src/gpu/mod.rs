@@ -3087,6 +3087,7 @@ pub(crate) mod dmempool;
 pub(crate) mod markers;
 pub mod gpures;
 pub mod drawcensus;
+pub mod native_gfx;
 pub mod itemcensus;
 pub mod particles;
 pub mod forward;

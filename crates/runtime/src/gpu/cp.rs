@@ -7967,6 +7967,9 @@ impl Cp {
                         e.add_args_check(aa, &w, vs);
                     }
                 }
+                if super::native_gfx::on() {
+                    super::native_gfx::draw(self);
+                }
                 if super::capture::capturing() {
                     let what = match opcode {
                         op::DRAW_INDEX_2 => format!(
