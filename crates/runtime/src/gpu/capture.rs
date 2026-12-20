@@ -255,7 +255,7 @@ fn save_buffer(a: u64, n: u64) -> Option<std::path::PathBuf> {
     std::fs::write(&path, bytes).ok().map(|_| path)
 }
 
-fn scan_to_endpgm(a: u64) -> usize {
+pub(crate) fn scan_to_endpgm(a: u64) -> usize {
     for i in 0..0x4000u64 {
         if !crate::gpu::cp::guest_readable(a + 4 * i, 4) {
             return 0;

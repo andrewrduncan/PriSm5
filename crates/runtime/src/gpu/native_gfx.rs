@@ -4,9 +4,18 @@
 //! `Report::admit`. The verdict is cached per distinct state. Every 300 flips one line gives the
 //! sampled draws admitted and the refusal reasons by count. Nothing is submitted; the
 //! translated path is unchanged.
+//!
+//! Programs: the draw's NGG (ES) and pixel programs also go through
+//! `rdna::reenc::prepare_graphics` (no lift), host gfx11. Their descriptor dwords are read from
+//! guest memory at the draw: the user data, guest memory and pending CP writes, as the
+//! translated path reads them. The verdict is cached per (stage, code address, RSRC1/2,
+//! descriptor words). At most 64 new preparations run per sampled flip; draws beyond that
+//! count as "pending". A draw is fully admitted when its state and both programs are.
 
 use super::cp::{Cp, Space};
 use backend_amd::pm4::reemit::State;
+use rdna::analysis::{Prov, Ptr, ResKind};
+use rdna::reenc::{self, DescriptorSnapshots, Descriptors, GraphicsLaunch, GraphicsPlan, GraphicsStage, NativeGfx};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 
@@ -23,6 +32,135 @@ struct Census {
     admitted: u64,
     refused: HashMap<String, u64>,
     last_flip: u64,
+    /// (stage, code address, rsrc1, rsrc2, descriptor words hash) -> verdict (None: prepared).
+    programs: HashMap<(u8, u64, u32, u32, u64), Option<String>>,
+    /// Guest code address -> code words (once read).
+    code: HashMap<u64, std::sync::Arc<Vec<u32>>>,
+    /// (stage, code address, rsrc1, rsrc2, wave) -> the plan's resources (kind, dword
+    /// provenance), or why the plan was refused.
+    resources: HashMap<(u8, u64, u32, u32, u8), Result<std::sync::Arc<Vec<(ResKind, Vec<Prov>)>>, String>>,
+    new_this_flip: u32,
+    full: u64,
+    pending: u64,
+    prog_refused: HashMap<String, u64>,
+}
+
+fn read_u32(a: u64) -> Option<u32> {
+    if a & 3 != 0 || !super::cp::guest_readable(a, 4) {
+        return None;
+    }
+    let mut w = [unsafe { std::ptr::read_volatile(a as *const u32) }];
+    super::forward::overlay(a, &mut w);
+    Some(w[0])
+}
+
+fn ptr(p: &Ptr, user: &[u32], code_base: u64) -> Option<u64> {
+    let u = |i: u16| user.get(i as usize).copied();
+    match p {
+        Ptr::User(i) => Some(u(*i)? as u64 | (u(*i + 1)? as u64) << 32),
+        Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
+            let b = ptr(inner, user, code_base)? + *off as u64;
+            let v = read_u32(b)? as u64 | (read_u32(b + 4)? as u64) << 32;
+            Some(if matches!(p, Ptr::Base(..)) { v & 0xFFFF_FFFF_FFFF } else { v })
+        }
+        Ptr::Pair(lo, hi, clear) => Some((u(*lo)? & !clear) as u64 | (u(*hi)? as u64 & 0xFFFF) << 32),
+        Ptr::Pc(o) => Some(code_base + o),
+    }
+}
+
+/// A descriptor dword at the draw; None for provenances the census does not evaluate (tables,
+/// computed values): the preparation then has no proof for that resource and says so.
+fn word(p: &Prov, user: &[u32], code_base: u64) -> Option<u32> {
+    match p {
+        Prov::Const(c) => Some(*c),
+        Prov::User(i) => user.get(*i as usize).copied(),
+        Prov::Mem(q, off) => read_u32(ptr(q, user, code_base)? + *off as u64),
+        Prov::PtrLo(q, b) => Some((ptr(q, user, code_base)? + *b as u64) as u32),
+        Prov::PtrHi(q, b) => Some(((ptr(q, user, code_base)? + *b as u64) >> 32) as u32),
+        _ => None,
+    }
+}
+
+impl Census {
+    /// One stage of the draw: `lo` is the SH index of SPI_SHADER_PGM_LO, `rsrc`/`user` of its
+    /// RSRC1 and USER_DATA_0. None: prepared.
+    fn program(&mut self, cp: &Cp, stage: GraphicsStage, lo: u32, rsrc: u32, user_at: u32, wave: u8) -> Result<(), String> {
+        let sh = |i: u32| cp.reg(Space::Sh, i);
+        let code_base = (sh(lo) as u64) << 8 | (sh(lo + 1) as u64 & 0xFF) << 40;
+        let (rsrc1, rsrc2) = (sh(rsrc), sh(rsrc + 1));
+        if code_base == 0 {
+            return Err("no program".into());
+        }
+        let words = match self.code.get(&code_base) {
+            Some(w) => w.clone(),
+            None => {
+                let size = crate::hle::libs::agc::shader_code_size(code_base).unwrap_or_else(|| super::capture::scan_to_endpgm(code_base));
+                if size == 0 || !super::cp::guest_readable(code_base, size as u64) {
+                    return Err("program code not readable".into());
+                }
+                let b = unsafe { std::slice::from_raw_parts(code_base as *const u8, size & !3) };
+                let w = std::sync::Arc::new(b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>());
+                self.code.insert(code_base, w.clone());
+                w
+            }
+        };
+        let user: Vec<u32> = (0..32).map(|i| sh(user_at + i)).collect();
+        let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host: NativeGfx::Gfx11, stage };
+        let resources = self
+            .resources
+            .entry((stage as u8, code_base, rsrc1, rsrc2, wave))
+            .or_insert_with(|| {
+                GraphicsPlan::new(&words, launch)
+                    .map(|p| std::sync::Arc::new(p.resources().resources.iter().map(|r| (r.kind, r.dwords.clone())).collect()))
+                    .map_err(|e| e.0)
+            })
+            .clone()?;
+        let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (i, r) in resources.iter().enumerate() {
+            let Some(d) = r.1.iter().map(|p| word(p, &user, code_base)).collect::<Option<Vec<u32>>>() else { continue };
+            std::hash::Hash::hash(&(i, &d), &mut h);
+            match r.0 {
+                ResKind::Buffer => buffers[i] = d.try_into().ok(),
+                ResKind::Sampler => samplers[i] = d.try_into().ok(),
+                ResKind::Image => images[i] = d.try_into().ok(),
+                _ => {}
+            }
+        }
+        let key = (stage as u8, code_base, rsrc1, rsrc2, std::hash::Hasher::finish(&h));
+        if let Some(v) = self.programs.get(&key) {
+            return v.clone().map_or(Ok(()), Err);
+        }
+        if self.new_this_flip >= 64 {
+            return Err("pending".into());
+        }
+        self.new_this_flip += 1;
+        let plan = GraphicsPlan::new(&words, launch).map_err(|e| e.0)?;
+        let snapshots = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+        let v = reenc::prepare_graphics(&plan, Descriptors::Guest(snapshots)).err().map(|e| e.0);
+        self.programs.insert(key, v.clone());
+        v.map_or(Ok(()), Err)
+    }
+}
+
+/// A refusal reason without its numbers (addresses, indices), so equal causes count together.
+fn reason_class(stage: &str, why: &str) -> String {
+    let mut s = String::with_capacity(why.len() + 4);
+    s.push_str(stage);
+    s.push_str(": ");
+    let mut digits = false;
+    for ch in why.chars().take(90) {
+        if ch.is_ascii_hexdigit() && (digits || ch.is_ascii_digit()) {
+            if !digits {
+                s.push('#');
+            }
+            digits = true;
+        } else {
+            digits = false;
+            s.push(ch);
+        }
+    }
+    s
 }
 
 static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
@@ -34,7 +172,19 @@ pub fn draw(cp: &Cp) {
     let c = g.get_or_insert_with(Census::default);
     if flip != c.last_flip {
         c.last_flip = flip;
+        c.new_this_flip = 0;
         if flip % 300 == 0 && c.draws > 0 {
+            let mut p: Vec<_> = c.prog_refused.iter().collect();
+            p.sort_by(|a, b| b.1.cmp(a.1));
+            let top: Vec<String> = p.iter().take(8).map(|(r, n)| format!("{n}x {r}")).collect();
+            crate::info!(
+                "native gfx census (flip {flip}): {} of {} sampled draws fully admitted (state and both programs), {} pending, {} distinct programs; program refusals: {}",
+                c.full,
+                c.draws,
+                c.pending,
+                c.programs.len(),
+                if top.is_empty() { "none".into() } else { top.join("; ") }
+            );
             let mut reasons: Vec<_> = c.refused.iter().collect();
             reasons.sort_by(|a, b| b.1.cmp(a.1));
             let top: Vec<String> = reasons.iter().take(6).map(|(r, n)| format!("{n}x {r}")).collect();
@@ -71,8 +221,32 @@ pub fn draw(cp: &Cp) {
         })
         .clone();
     c.draws += 1;
+    let state_ok = verdict.is_none();
     match verdict {
         None => c.admitted += 1,
         Some(why) => *c.refused.entry(why).or_default() += 1,
+    }
+    // Programs: NGG primitive (ES registers: PGM_LO_ES 0xC8; RSRC and user data in the GS ones,
+    // 0x8A and 0x8C) and pixel (0x08, 0x0A, 0x0C). Wave32 bits: VGT_SHADER_STAGES_EN.GS_W32_EN,
+    // SPI_PS_IN_CONTROL.PS_W32_EN.
+    let ctx = |a: u32| cp.reg(Space::Ctx, (a - 0x28000) / 4);
+    let gs_wave = if ctx(0x28B54) & 1 << 22 != 0 { 32 } else { 64 };
+    let ps_wave = if ctx(0x286D8) & 1 << 15 != 0 { 32 } else { 64 };
+    let es = c.program(cp, GraphicsStage::Primitive, 0xC8, 0x8A, 0x8C, gs_wave);
+    let ps = c.program(cp, GraphicsStage::Pixel, 0x08, 0x0A, 0x0C, ps_wave);
+    let mut pending = false;
+    for (name, r) in [("es", &es), ("ps", &ps)] {
+        if let Err(why) = r {
+            if why == "pending" {
+                pending = true;
+            } else {
+                *c.prog_refused.entry(reason_class(name, why)).or_default() += 1;
+            }
+        }
+    }
+    if pending {
+        c.pending += 1;
+    } else if state_ok && es.is_ok() && ps.is_ok() {
+        c.full += 1;
     }
 }
