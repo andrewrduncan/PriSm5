@@ -289,7 +289,7 @@ unsafe fn copy_disjoint(src: *const u8, dst: *mut u8, n: usize) {
 /// expanded by doubling (instead of a dependency chain of byte copies).
 #[inline]
 fn copy_match(out: &mut [u8], start: usize, len: usize, dist: usize) {
-    debug_assert!(dist > 0 && dist <= start && len <= out.len() - start);
+    assert!(dist > 0 && dist <= start && start <= out.len() && len <= out.len() - start);
     if dist == 1 {
         let byte = out[start - 1];
         out[start..start + len].fill(byte);
