@@ -215,7 +215,7 @@ fn step(st: &mut State, ins: &Inst, m: Masks) -> bool {
             }
             // (A constant lane mask sliced at each lane, `native::exec_constant_slice`: this
             // lane's bit not known after it.)
-            if !m.whole && super::native::slices_exec_constant(ins) {
+            if !m.whole && super::native::slices_exec_constant(ins, m.wide) {
                 st[OP_EXEC_LO as usize] = V { b0: Tri::U, rest: Tri::Z };
                 st[OP_EXEC_HI as usize] = ZERO;
                 return true;
@@ -252,7 +252,7 @@ fn step(st: &mut State, ins: &Inst, m: Masks) -> bool {
                 return true;
             }
             // (A constant lane field sliced at each lane, as above.)
-            if !m.whole && super::native::slices_exec_constant(ins) {
+            if !m.whole && super::native::slices_exec_constant(ins, m.wide) {
                 st[OP_EXEC_LO as usize] = V { b0: Tri::U, rest: Tri::Z };
                 st[OP_EXEC_HI as usize] = ZERO;
                 return true;

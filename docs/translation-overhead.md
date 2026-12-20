@@ -103,6 +103,54 @@ flag bit merged into each pixel's word), and the later compare ran first: a whol
 wrong flag. A scalar instruction now stays behind such a read. `DS_NATIVE_MASKS_PARTS` (1 ballot
 masks, 2 bits read by inverse ballots, 4 the long guards) splits the switch for diagnosis.
 
+That fault was real but not the deck's: masks alone stayed blocky on the rig with the fix
+(2026-12-19, v183), so `DS_NATIVE_MASKS` stays out of the set. What is known since:
+`conformance::masks` generates programs of compares, scalar mask code, selects, the condition code
+read by vector code, EXEC narrowed and given back, branches, a waterfall, a loop lanes leave,
+buffer loads and stores under EXEC, float compares with NaNs, counts, ranks and first lanes of
+masks, in a random order from a seed, and checks a card against the interpreter. On the evo's
+card (RADV, Strix Halo) every case translated with whole masks passes with masks alone and with
+native waves and masks (302 of 302 in one wave, 302 of 302 in two; the switch changes every one
+of those translations). So the deck's fault needs a construct the generator lacks (image
+instructions, the ray instruction, which a long guard now holds, far longer programs) or the
+rig's card; the rig owes the split by `DS_NATIVE_MASKS_PARTS` and the generator's run on its card.
+
+The generator found two gaps of the default translation, both in the analysis that decides
+whether a program reads lane masks as values (and so needs whole masks), both closed:
+the condition code of a mask operation taken as data (`s_and_b64 s, mask, exec` then
+`s_cselect` or `v_mov_b32 v, scc`: a lane alone has its own bit's, the wave's is of all lanes;
+`DS_SCC_VALUES=0` is the old way; none of GTA VI's programs changes), and a mask counted after a
+saveexec made it EXEC (`DS_EXEC_VALUES`, now on by default; the card's standing conformance
+passes whole for the first time, 53 of 53; four small GTA VI programs change plan). What it
+still shows wrong is known and left: a branch on VCC or the condition code over vector code is
+taken by each lane for itself where a wave takes it as one (19 of 302 uncounted cases).
+The lockstep census counts such branches (`wave_branches=`: on VCC or the condition code, lane
+dependent to `uniform`): 610 of GTA VI's 1,023 learned compute programs have one, 133 of them
+translated per lane. Read by hand they are of two forms, both right per lane: VCC is the EXEC
+just narrowed (`s_cselect_b64 s32, exec, 0; s_mov_b64 vcc, s32; s_mov_b64 exec, s32;
+s_cbranch_vccz`: the lane that leaves is off in the wave too), or the compare is of values every
+lane holds alike though they sit in vector registers (a loop's counter, `v_cmp_ge_f32 vcc, s20,
+v9; s_cbranch_vccz`). The generator's form, lanes that differ and vector code behind that all of
+them run, no compiler's output had.
+
+Review C30 (native waves: an EXEC widened in one block is forgotten in the next) is written as
+`DS_WIDE_EXEC_BLOCKS` and off: closing it by pattern sends 350 (strict) or 239 (moves trusted as
+restores) of GTA VI's 1,021 programs out of the native plan, 18 or 11 of the 45 heaviest. Their
+loops set EXEC whole at the merge points of lane-dependent branches with first-lane reads behind;
+no fault is known from it.
+
+Three faults of the default translation in waves of 64, from the review (C33, C24, C34), each
+with a conformance case that fails on a card without the fix (2026-12-20):
+a 32-bit constant written to one half of EXEC (`s_mov_b32 exec_hi, 0`) changed all lanes or none
+per lane (now sliced by half; `DS_EXEC_CONSTS=0` shows the fault);
+`s_ff1` + `v_readlane` was taken for "the first lane of a mask" by shape, also of a plain number
+(now the register must be proved a lane mask on every path, `ff1_of_masks`; `DS_FF1_PROVED=0`;
+none of GTA VI's programs has one the proof refuses);
+and a compute program in several waves of 64 read lanes within subgroups of 32, lane 63 as lane
+31 of the reader's half (now translated again asking for subgroups of 64 where the device has
+them; `DS_WAVE_SG_READS=0`). The last changes two GTA VI programs, one an f16 sum over a wave
+that came out as twice its lower half's: their consumers' picture is not yet seen on the rig.
+
 `DS_TR_PICK=<lo>-<hi>,...` (hex program addresses) finds the one program a switch breaks: of a
 given set only the programs in the ranges keep native waves, native masks and the float
 conversions (`DS_TR_PICK_BITS`: other bits), and translations are keyed by address meanwhile.

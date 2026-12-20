@@ -298,6 +298,10 @@ pub fn conformance() -> i32 {
                 for x in diffs {
                     println!("  {x}");
                 }
+                // (`DS_CONF_DUMP=1`: the case's code, for a disassembler.)
+                if std::env::var("DS_CONF_DUMP").is_ok_and(|v| v == "1") {
+                    println!("  code {}", case.code.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" "));
+                }
             }
             Err(e) => {
                 failed += 1;

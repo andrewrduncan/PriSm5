@@ -656,7 +656,7 @@ pub(crate) fn reads_sgpr(i: &Inst, r: u16) -> bool {
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
             let implicit_vcc = i.enc == Enc::Vop2 && (n.starts_with("v_cndmask") || n.contains("_co_ci") || n.contains("addc") || n.contains("subb"));
             (0..valu_sources(i)).any(|k| near(i.src(k)))
-                || matches!(i.ext, Ext::Sdwa(d) if crate::bits(d, 23, 1) != 0 && near(crate::bits(d, 0, 8) as u16))
+                || sdwa_scalars(i).into_iter().flatten().any(near)
                 || implicit_vcc && (r == OP_VCC_LO || r == OP_VCC_LO + 1)
                 || r == OP_EXEC_LO
                 || r == OP_EXEC_LO + 1
@@ -679,12 +679,21 @@ pub(crate) fn reads_sgpr(i: &Inst, r: u16) -> bool {
     }
 }
 
+/// The scalar operands an SDWA form names in place of its VGPR sources (the extension's S0 and
+/// S1 bits; source 1 is the instruction's own VSRC1 field, which [`Inst::src`] reads as a VGPR).
+fn sdwa_scalars(i: &Inst) -> [Option<u16>; 2] {
+    let Ext::Sdwa(d) = i.ext else { return [None, None] };
+    let s0 = (crate::bits(d, 23, 1) != 0).then(|| crate::bits(d, 0, 8) as u16);
+    let s1 = (i.enc != Enc::Vop1 && crate::bits(d, 31, 1) != 0).then(|| crate::bits(i.w0, 9, 8) as u16);
+    [s0, s1]
+}
+
 /// Whether the vector instruction `i` reads the special operand `op` ([`crate::OP_SCC`],
 /// [`crate::OP_VCCZ`], [`crate::OP_EXECZ`]) as a source; one without a name counts.
 pub(crate) fn reads_special(i: &Inst, op: u16) -> bool {
     match i.enc {
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
-            i.base_name().is_none() || (0..valu_sources(i)).any(|k| i.src(k) == op) || matches!(i.ext, Ext::Sdwa(d) if crate::bits(d, 23, 1) != 0 && crate::bits(d, 0, 8) as u16 == op)
+            i.base_name().is_none() || (0..valu_sources(i)).any(|k| i.src(k) == op) || sdwa_scalars(i).into_iter().flatten().any(|o| o == op)
         }
         _ => false,
     }

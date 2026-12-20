@@ -400,6 +400,9 @@ pub(super) fn all() -> Vec<Case> {
     let mut v = vec![swizzle(false), swizzle(true), writelane(), packed_constant(), compare_lg(), formatted_store(), early_end(), scratch()];
     v.extend([append_of_several_waves(false), append_of_several_waves(true), lds_between_waves(false), lds_between_waves(true)]);
     v.extend([scattered_stores(false), scattered_stores(true)]);
+    v.push(exec_halves());
+    v.extend([first_bit_of_a_number(false), first_bit_of_a_number(true)]);
+    v.extend([lanes_of_both_halves(false), lanes_of_both_halves(true)]);
     v.extend([spills_and_waterfall(false), spills_and_waterfall(true)]);
     v.extend([relative_reads(false), relative_reads(true), scalars_between(false), scalars_between(true)]);
     for waves in [1, 4] {
@@ -582,6 +585,74 @@ pub(super) fn sized() -> Vec<(Case, u32)> {
 /// dwords from its neighbour's: over several pages, across the ends of pages and of groups of 32
 /// dwords. Whoever tracks what a program wrote must miss none of it, and the dwords between stay
 /// as they were.
+/// A wave of 64 whose EXEC is written a half at a time with no lane or all (review C33): each
+/// 32-bit write changes its half's lanes alone. After each write every lane on stores its input.
+fn exec_halves() -> Case {
+    let mut a = Asm::new();
+    prologue(&mut a);
+    let (lo, hi) = (crate::OP_EXEC_LO, crate::OP_EXEC_HI);
+    // (register, value, the halves on after it: bit 0 the lower.)
+    let stages = [(lo, 0, 2), (hi, 0, 0), (lo, -1, 1), (hi, -1, 3), (hi, 0, 1), (lo, 0, 0), (hi, -1, 2)];
+    let input: Vec<u32> = (100..164).collect();
+    let mut expect = unwritten(stages.len() as u32, 64);
+    for (slot, (reg, value, halves)) in stages.into_iter().enumerate() {
+        a.sop1("s_mov_b32", reg, I(value));
+        store(&mut a, 2, slot as u32, 64);
+        for lane in 0..64 {
+            if halves & (1 << (lane / 32)) != 0 {
+                expect[slot * 64 + lane] = input[lane];
+            }
+        }
+    }
+    a.end();
+    Case { name: "EXEC of a wave of 64 written a half at a time".into(), wave64: true, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
+}
+
+/// The first bit of a number as a lane (review C24): `s_ff1` of 32 is 5, of 0x900 is 8, and
+/// every lane reads that lane's value; not the first lane of a mask, whatever the shape.
+fn first_bit_of_a_number(wave64: bool) -> Case {
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let mut a = Asm::new();
+    prologue(&mut a);
+    for (slot, number) in [32, 0x900].into_iter().enumerate() {
+        a.sop1("s_mov_b32", 8, L(number));
+        a.sop1("s_ff1_i32_b32", 9, S(8));
+        a.vop3("v_readlane_b32", 10, &[V(2), S(9)], Mods::default());
+        a.vop1("v_mov_b32", 3, S(10));
+        store(&mut a, 3, slot as u32, lanes);
+    }
+    a.end();
+    let input: Vec<u32> = (0..lanes).map(|l| 1000 + l).collect();
+    let expect = [vec![1005; lanes as usize], vec![1008; lanes as usize]].concat();
+    Case { name: format!("the first bit of a number as a lane, wave{lanes}"), wave64, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
+}
+
+/// Four waves of 64, each lane reading lanes 0, 31, 32 and 63 of its own wave (review C34);
+/// `apart`: in a block the second wave's lanes do not run (its input is 0), so the workgroup's
+/// invocations part and no exchange between barriers serves the reads.
+fn lanes_of_both_halves(apart: bool) -> Case {
+    let threads = 256u32;
+    let input: Vec<u32> = (0..threads).map(|l| if apart && (64..128).contains(&l) { 0 } else { 1000 + l }).collect();
+    let mut block = Asm::new();
+    let mut expect = Vec::new();
+    for (slot, lane) in [0u32, 31, 32, 63].into_iter().enumerate() {
+        block.vop3("v_readlane_b32", 8, &[V(2), I(lane as i32)], Mods::default());
+        block.vop1("v_mov_b32", 3, S(8));
+        store(&mut block, 3, slot as u32, threads);
+        expect.extend((0..threads).map(|l| if apart && (64..128).contains(&l) { UNWRITTEN } else { input[((l & !63) + lane) as usize] }));
+    }
+    let block = block.words();
+    let mut a = Asm::new();
+    prologue(&mut a);
+    if apart {
+        a.vopc("v_cmpx_lt_u32", I(0), 2);
+        a.sopp("s_cbranch_execz", block.len() as u16);
+    }
+    a.raw(&block);
+    a.end();
+    Case { name: format!("lanes of both halves of a wave of 64 read, four waves{}", if apart { ", one not there" } else { "" }), wave64: true, waves: 4, lds: 0, code: a.words(), input, expect, slots: vec![] }
+}
+
 fn scattered_stores(wave64: bool) -> Case {
     const STRIDE: u32 = 29;
     let lanes: u32 = if wave64 { 64 } else { 32 };

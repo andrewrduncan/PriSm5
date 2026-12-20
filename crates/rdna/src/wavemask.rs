@@ -415,9 +415,9 @@ fn effects_opts(ins: &Inst, wave64: bool, partial: bool) -> Fx {
     fx
 }
 
-/// The effects as far as reads of mask *values* go: branches, EXEC updates
-/// (saveexec) and SCC tests of masks are left out (lane-by-lane emulation
-/// keeps them right: each invocation follows its own lane).
+/// The effects as far as reads of mask *values* go: branches and EXEC updates
+/// (saveexec) are left out (lane-by-lane emulation keeps them right: each
+/// invocation follows its own lane).
 fn value_effects(ins: &Inst, wave64: bool) -> Fx {
     let mut fx = effects(ins, wave64);
     let name = ins.base_name().unwrap_or("");
@@ -425,9 +425,21 @@ fn value_effects(ins: &Inst, wave64: bool) -> Fx {
     if matches!(ins.enc, Enc::Sopp | Enc::Sopc) || exec_update {
         fx.whole.clear();
     }
-    fx.whole.retain(|&r| r != SCC);
-    fx.prop.retain(|&(_, d)| d != SCC);
+    // (The condition code of a mask operation taken as data, by a select, a sum with a carry
+    // or a vector instruction's operand, is a value read: each lane alone has its own bit's,
+    // the wave's is of all lanes. Branches stay left out. `DS_SCC_VALUES=0`: left out too, as
+    // before 2026-12-19; generated cases, `conformance::masks`, found it: 111 of 130 that
+    // failed on a card pass.)
+    if !scc_values() {
+        fx.whole.retain(|&r| r != SCC);
+        fx.prop.retain(|&(_, d)| d != SCC);
+    }
     fx
+}
+
+fn scc_values() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("DS_SCC_VALUES").ok().as_deref() != Some("0"))
 }
 
 /// Masks spilled to a lane of a VGPR (`v_writelane_b32 v20, s7, 27`) and read back
@@ -498,7 +510,7 @@ fn follow_slots(code: &[Inst], fx: &mut [Fx]) {
 /// - `s_ff1_i32` of a mask whose result only picks the lane of lane reads done as the first lane
 ///   of that mask ([`crate::translate::first_lane_reads`]: waterfall loops).
 /// - `s_getpc_b64`, which has no source.
-fn not_values(code: &[Inst], fx: &mut [Fx]) {
+fn not_values(code: &[Inst], fx: &mut [Fx], wave64: bool) {
     let cfg = Cfg::new(code);
     let (nb, exit) = (cfg.starts.len(), cfg.exit());
     let reads = crate::wavered::slot_reads(code);
@@ -551,7 +563,7 @@ fn not_values(code: &[Inst], fx: &mut [Fx]) {
             break;
         }
     }
-    let firsts = crate::translate::first_lane_reads(code);
+    let firsts = crate::translate::first_lane_reads(code, wave64);
     for b in 0..nb {
         let Some(mut st) = entry[b] else { continue };
         for k in cfg.starts[b]..cfg.end(b) {
@@ -600,10 +612,10 @@ fn not_values(code: &[Inst], fx: &mut [Fx]) {
 /// [`value_effects`] for a program run on the device's EXEC (`translate::native_waves`): masks
 /// followed through spill slots and through EXEC (a compare's mask made EXEC by a saveexec and
 /// counted there is read as a value as much as from its register), reads that are none taken out.
-fn native_effects(code: &[Inst], fx: &mut [Fx]) {
+fn native_effects(code: &[Inst], fx: &mut [Fx], wave64: bool) {
     exec_props(code, fx);
     follow_slots(code, fx);
-    not_values(code, fx);
+    not_values(code, fx, wave64);
 }
 
 /// Masks followed through EXEC: a saveexec makes EXEC of its source and of EXEC, lane by lane,
@@ -622,15 +634,15 @@ fn exec_props(code: &[Inst], fx: &mut [Fx]) {
     }
 }
 
-/// `DS_EXEC_VALUES=1` (part of every program's key): a mask counts as read as a value also where
-/// it is read so after a saveexec made it EXEC (`s_and_saveexec_b64 s0, vcc` then
-/// `s_bcnt1_i32_b64 s1, exec`), and so does the EXEC a program starts with
-/// ([`starts_exec_value`]). Without it such a program runs with each lane holding its own bit
-/// alone and counts 1 (the conformance case "scalars between vector code"). Off until a census
-/// says which programs it moves into lockstep.
+/// A mask counts as read as a value also where it is read so after a saveexec made it EXEC
+/// (`s_and_saveexec_b64 s0, vcc` then `s_bcnt1_i32_b64 s1, exec`), and so does the EXEC a program
+/// starts with ([`starts_exec_value`]). `DS_EXEC_VALUES=0` (part of a program's key): not, as
+/// before 2026-12-19; such a program then runs with each lane holding its own bit alone and
+/// counts 1 (the conformance case "scalars between vector code"). Of GTA VI's 1,021 learned
+/// compute programs four change, none of its 45 heaviest.
 pub(crate) fn exec_values() -> bool {
     static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *W.get_or_init(|| std::env::var("DS_EXEC_VALUES").ok().as_deref() == Some("1"))
+    *W.get_or_init(|| std::env::var("DS_EXEC_VALUES").ok().as_deref() != Some("0"))
 }
 
 /// With [`exec_values`]: whether the EXEC a program starts with may be read as a value (counted,
@@ -650,7 +662,7 @@ pub(crate) fn starts_exec_value(code: &[Inst], wave64: bool) -> bool {
 /// among [`mask_value_writes`].)
 pub(crate) fn reads_first_exec(code: &[Inst], wave64: bool) -> bool {
     let mut fx: Vec<Fx> = code.iter().map(|i| value_effects(i, wave64)).collect();
-    native_effects(code, &mut fx);
+    native_effects(code, &mut fx, wave64);
     let (_, start) = live_defs(code, &fx, false, &|_| false);
     start[EXEC] || start[EXEC + 1]
 }
@@ -841,6 +853,10 @@ pub fn lane_pattern_at(code: &[Inst], wave64: bool) -> Option<u32> {
     }
 }
 
+pub(crate) fn written_lane_mask(ins: &Inst) -> Option<u16> {
+    written_mask(ins)
+}
+
 /// The register a VALU instruction writes a lane mask to: a compare's, a carry's (not EXEC).
 fn written_mask(ins: &Inst) -> Option<u16> {
     let name = ins.base_name().unwrap_or("");
@@ -851,6 +867,10 @@ fn written_mask(ins: &Inst) -> Option<u16> {
         Enc::Vop3 if crate::vop3_kind(ins.op) == crate::Vop3Kind::FromVopc && !name.starts_with("v_cmpx") => Some(ins.vdst()),
         _ => None,
     }
+}
+
+pub(crate) fn scalar_writes_of(ins: &Inst, wave64: bool) -> Vec<u16> {
+    scalar_writes(ins, wave64)
 }
 
 /// SGPRs an instruction other than SOP1, SOP2 and SOPK writes.
@@ -886,7 +906,7 @@ fn analyze(code: &[Inst], wave64: bool, values_only: bool, partial: bool) -> Has
     }
     let mut fx: Vec<Fx> = code.iter().map(|i| if values_only { value_effects(i, wave64) } else { effects_opts(i, wave64, partial) }).collect();
     if values_only && crate::translate::native_waves() {
-        native_effects(code, &mut fx);
+        native_effects(code, &mut fx, wave64);
     } else if values_only && exec_values() {
         exec_props(code, &mut fx);
     }
@@ -1083,7 +1103,7 @@ pub fn mask_value_reads(code: &[Inst], wave64: bool) -> Vec<(u32, Option<u32>)> 
     let flagged = mask_value_writes(code, wave64);
     let mut fx: Vec<Fx> = code.iter().map(|i| value_effects(i, wave64)).collect();
     if crate::translate::native_waves() {
-        native_effects(code, &mut fx);
+        native_effects(code, &mut fx, wave64);
     }
     let cfg = Cfg::new(code);
     let nb = cfg.starts.len();
