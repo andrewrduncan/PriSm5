@@ -24,6 +24,9 @@ def rule(ok, text):
 for shared in ("guest-gpu", "gpu-backend", "platform", "prism-util", "gpu-hal"):
     if shared in ws:
         rule(not (reach(shared) & BACKENDS), f"{shared} depends on a backend: {sorted(reach(shared) & BACKENDS)}")
+if "platform" in ws:
+    rule(not (reach("platform") & {"guest-gpu", "gpu-backend"}), "platform depends on GPU vocabulary")
+rule(not any("prism5" in reach(n) for n in ws if n != "prism5"), "a workspace crate depends on prism5")
 if "gpu-backend" in ws:
     rule(reach("gpu-backend") <= {"guest-gpu", "prism-util"}, f"gpu-backend depends beyond guest-gpu: {sorted(reach('gpu-backend') - {'guest-gpu', 'prism-util'})}")
 for n in ("guest-gpu", "gpu-backend", "platform", "backend-amd"):
