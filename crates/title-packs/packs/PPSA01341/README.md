@@ -17,7 +17,7 @@ Gains (each against the pack without it): job-worker patches 10 -> 22 fps; rende
 hook is what keeps game and audio time at real time when the title runs below 60 fps (without it,
 both run at half speed at 30 fps).
 
-Turn off for a comparison: `PRISM5_PATCHES=0` (all), `PRISM5_PATCHES_OFF=<name part>,...`.
+Turn off for a comparison: `PRISM5_PATCHES=0` (all), `PRISM5_PATCHES_OFF=<name part>,...` (read by the runtime's `native::set_title` on the `mac-recomp-v0` build; on `mac/recomp` the runtime doesn't apply packs until mac-requests.md §2 lands).
 
 ## gpu.patches
 

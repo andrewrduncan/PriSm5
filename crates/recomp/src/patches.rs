@@ -12,7 +12,9 @@
 //!   where it found some. The runtime backs a thread off (sleeps it) after a streak of idle
 //!   looks, and ends the streak at work.
 //! - `hook`: a runtime function (`handler`, by name: the runtime's table of them) called with
-//!   the title's registers, which it may change, before the instruction at `at`. For settings
+//!   the title's 16 general registers, which it may change, before the instruction at `at`.
+//!   Not its flags: the translator computes only the flags later code reads, so a handler would
+//!   see stale ones (the call saves and restores them around it). For settings
 //!   the player chooses that the title has no way to take (its render size: a port's Render
 //!   Scale), never to change what the title does.
 //!
@@ -117,13 +119,21 @@ pub fn parse(file: &str, text: &str) -> Result<Title, String> {
             (Kind::Relaxed, Some(e)) => number(e).filter(|&e| e > at).ok_or_else(|| err("`end` is not a number past `at`"))?,
             (Kind::Relaxed, None) => return Err(err("`relaxed` needs `end`")),
             (_, Some(_)) => return Err(err("only `relaxed` takes `end`")),
-            (_, None) => at + 1,
+            (_, None) => at.checked_add(1).ok_or_else(|| err("`at` is past the address space"))?,
         };
         let e: Vec<&str> = get("expect")?.split_whitespace().collect();
         let expect = match e[..] {
             [n, h] => (number(n).filter(|&n| n > 0).ok_or_else(|| err("bad `expect` length"))?, number(h).ok_or_else(|| err("bad `expect` hash"))?),
             _ => return Err(err("`expect` is a length and a hash")),
         };
+        if at.checked_add(expect.0).is_none() {
+            return Err(err("`expect` runs past the address space"));
+        }
+        // (A relaxed range's bytes are all checked: a version that changed any of them keeps
+        // its order.)
+        if kind == Kind::Relaxed && expect.0 != end - at {
+            return Err(err(&format!("a `relaxed` range's `expect` covers all of it: length {}", end - at)));
+        }
         let (why, module) = (get("why")?.clone(), get("module")?.clone());
         let handler = match (kind, f.get("handler")) {
             (Kind::Hook, Some(h)) => Some(h.clone()),
@@ -199,7 +209,7 @@ impl Applied {
         let mut a = Applied::default();
         let mut report = Vec::new();
         for (k, p) in title.patches.iter().enumerate().filter(|(_, p)| p.module == file) {
-            let bytes = img.bytes.get(p.at as usize..(p.at + p.expect.0) as usize);
+            let bytes = img.bytes.get(p.at as usize..p.at.saturating_add(p.expect.0) as usize);
             if bytes.map(fnv1a) != Some(p.expect.1) {
                 report.push(format!("patch [{}] ({}:{}): other bytes at {file}+{:#x} (another version of the title?): not applied", p.name, title.file, p.line, p.at));
                 continue;
@@ -210,6 +220,10 @@ impl Applied {
             }
             if p.kind != Kind::Relaxed && a.points.contains_key(&p.at) {
                 report.push(format!("patch [{}] ({}:{}): another patch's call is at {file}+{:#x}: not applied", p.name, title.file, p.line, p.at));
+                continue;
+            }
+            if p.kind == Kind::Relaxed && a.relaxed.iter().any(|r| p.at < r.1 && r.0 < p.end) {
+                report.push(format!("patch [{}] ({}:{}): overlaps another relaxed range in {file}: not applied", p.name, title.file, p.line));
                 continue;
             }
             match p.kind {
@@ -228,7 +242,7 @@ impl Applied {
         self.relaxed.is_empty() && self.points.is_empty()
     }
 
-    /// The instruction at `ip` is in `relaxed` code.
+    /// The instruction at `ip` is in `relaxed` code. (The ranges don't overlap: `for_module`.)
     pub fn relaxed(&self, ip: u64) -> bool {
         let k = self.relaxed.partition_point(|r| r.0 <= ip);
         k > 0 && ip < self.relaxed[k - 1].1
@@ -265,15 +279,24 @@ mod tests {
     fn a_file_reads() {
         let t = parse(
             "T.patches",
-            "title T\nids PPSA0 PPSA1\n\n[a] # c\nmodule eboot.bin\nkind relaxed\nat 0x10\nend 0x20\nexpect 2 0x5\nwhy w\n[b]\nmodule eboot.bin\nkind spin-idle\nat 16\nexpect 1 5\nwhy x\n",
+            "title T\nids PPSA0 PPSA1\n\n[a] # c\nmodule eboot.bin\nkind relaxed\nat 0x10\nend 0x20\nexpect 16 0x5\nwhy w\n[b]\nmodule eboot.bin\nkind spin-idle\nat 16\nexpect 1 5\nwhy x\n",
         )
         .unwrap();
         assert_eq!(t.ids, ["PPSA0", "PPSA1"]);
-        assert_eq!((t.patches[0].kind, t.patches[0].at, t.patches[0].end, t.patches[0].expect), (Kind::Relaxed, 0x10, 0x20, (2, 5)));
+        assert_eq!((t.patches[0].kind, t.patches[0].at, t.patches[0].end, t.patches[0].expect), (Kind::Relaxed, 0x10, 0x20, (16, 5)));
         assert_eq!((t.patches[1].kind, t.patches[1].end), (Kind::SpinIdle, 17));
         assert!(parse("T", "ids A\n[a]\nmodule m\nkind relaxed\nat 1\nexpect 1 1\nwhy w\n").is_err(), "relaxed without end");
         assert!(parse("T", "ids A\n[a]\nmodule m\nkind spin\nat 1\nexpect 1 1\nwhy w\n").is_err(), "unknown kind");
         assert!(parse("T", "ids A\n[a]\nmodule m\nkind spin-idle\nat 1\nwhy w\n").is_err(), "no expect");
+    }
+
+    #[test]
+    fn bad_patches_are_refused() {
+        let one = |body: &str| parse("T.patches", &format!("title T\nids PPSA0\n[a]\nmodule m\nwhy w\n{body}"));
+        assert!(one("kind relaxed\nat 0x100\nend 0x200\nexpect 1 5").is_err(), "a relaxed range checked by one byte");
+        assert!(one("kind spin-idle\nat 0xffffffffffffffff\nexpect 1 5").is_err(), "at + 1 overflows");
+        assert!(one("kind spin-idle\nat 0x10\nexpect 0xffffffffffffffff 5").is_err(), "expect overflows");
+        assert!(one("kind relaxed\nat 0x100\nend 0x200\nexpect 256 5").is_ok());
     }
 
     #[test]

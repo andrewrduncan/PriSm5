@@ -1,6 +1,7 @@
 # Title packs: per-game CPU and GPU patches for the Mac side
 
-Status: CPU half built (`crates/title-packs`, read by `recomp::patches`); GPU half designed here,
+Status: CPU half built (`crates/title-packs`, read by `recomp::patches`); the runtime applies it on
+the `mac-recomp-v0` build only, until mac-requests.md §2 lands on main. GPU half designed here,
 nothing reads it yet. Follows docs/design/opt-in-plugins.md and the per-game patch policy
 (2026-12-19: per-game patches allowed to run a title correctly or efficiently, organised per
 title ID, never changing the title's files).

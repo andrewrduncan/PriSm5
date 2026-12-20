@@ -135,7 +135,19 @@ fn patches(a: &[String]) -> Result<(), String> {
         };
     };
     let mut bad = 0;
-    for m in game_modules(src)? {
+    let modules = game_modules(src)?;
+    // (A module the patches name that the game doesn't have: none of its patches checked.)
+    let mut named: Vec<&str> = t.patches.iter().map(|p| p.module.as_str()).collect();
+    named.sort_unstable();
+    named.dedup();
+    for n in named {
+        if !modules.iter().any(|m| module_file(m) == n) {
+            let k = t.patches.iter().filter(|p| p.module == n).count();
+            bad += k;
+            println!("  {n}: not in the game: its {k} patches not checked");
+        }
+    }
+    for m in modules {
         if !t.patches.iter().any(|p| p.module == module_file(&m)) {
             continue;
         }

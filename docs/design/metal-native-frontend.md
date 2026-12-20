@@ -43,7 +43,7 @@ To reach 60 fps, `gpu-gfx` must produce a frame in under ~16 ms, so ~11 ms of it
   write-back self-test refuses imports not aligned to 16 KiB. Apple pages are 16 KiB, guest
   pages 4 KiB. Tracking needs its own design here, for example card marking in the native
   translator's stores, which are ours.
-- **Per-title patches** (`crates/recomp/titles/*.patches`) may hook the title's code to run it
+- **Per-title patches** (`crates/title-packs/packs/*/cpu.patches`) may hook the title's code to run it
   efficiently without changing its features.
 
 ## Work, in order

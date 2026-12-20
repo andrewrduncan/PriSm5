@@ -318,7 +318,7 @@ back (`glue::call_host`, the path HLE bridges will use too).
 Some of what a title's code needs here the translator can't see for itself: where x86 and arm64
 differ (x86 orders every memory access for free, arm64 pays for it) and loops that poll for work
 on cores a console gives the title to itself. Those go in one file per title,
-`crates/recomp/titles/<first title ID>.patches` (built in: the translator's key covers them, and
+`crates/title-packs/packs/<first title ID>/cpu.patches` (built in: the translator's key covers them, and
 `recomp::patches` documents the format), applied while its modules are translated. They change
 only how the title's code runs, never what it does.
 
@@ -328,7 +328,7 @@ only how the title's code runs, never what it does.
 - Every patch is guarded by the bytes it expects (`expect`; another version of the title is
   left alone and reported). `recomp expect` prints a guard, `recomp patches <game> <ID>` checks
   a title's file against the game, `recomp translate --title ID` shows what was placed.
-- `PRISM5_PATCHES=0` leaves them out, `PRISM5_PATCHES_OFF=<name part>,...` some of them; the
+- (read by the runtime's `native::set_title` on the `mac-recomp-v0` build; on `mac/recomp` the runtime doesn't apply packs until mac-requests.md §2 lands): `PRISM5_PATCHES=0` leaves them out, `PRISM5_PATCHES_OFF=<name part>,...` some of them; the
   patches applied are part of a translation's cache key.
 
 Demon's Souls (`PPSA01341.patches`): its 13 job workers' failed takes and empty waits back off,
