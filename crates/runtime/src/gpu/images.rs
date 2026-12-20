@@ -5587,6 +5587,15 @@ impl NativeDepthRequest {
     }
 }
 
+/// The full data ranges and currently known metadata extents of a reserved
+/// native handoff. A missing metadata extent is not a complete mapping ticket.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeImageLeaseRanges {
+    pub planes: Vec<(u64, u64)>,
+    pub metadata: Vec<(u64, Option<u64>)>,
+}
+
 /// A routing preflight may run this without holding or acquiring IMAGES.
 #[cfg(target_os = "linux")]
 pub fn native_image_ranges_conflict(ranges: &[(u64, u64)]) -> bool { lease::planes_conflict(ranges) }
@@ -5677,6 +5686,7 @@ pub struct DrawLease {
     ranges: Vec<super::vk::image_export::ExternalRange>,
     reservation: Option<lease::Reservation>,
     guarded: bool,
+    #[cfg(test)]
     complete_color_span: bool,
     key: ImageKey,
     span: u64,
@@ -5713,10 +5723,10 @@ impl std::ops::Deref for Export {
 
 /// An externally owned image reservation without the cache mutex. The routing
 /// owner excludes overlapping accesses for the lifetime of this handoff.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub struct DetachedExport { data: DrawLease }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 impl std::ops::Deref for DetachedExport {
     type Target = DrawLease;
     fn deref(&self) -> &DrawLease { &self.data }
@@ -5861,6 +5871,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
     let image = img.image;
     // A render target initially has no guest layout. Its first page is known; the
     // routing owner must exclude remaps of the rest until a full span is available.
+    #[cfg(test)]
     let complete_color_span = img.span != 0 || guest_span != 0;
     let span = img.span.max(guest_span).max(crate::mem::PAGE);
     if crate::mem::repaged_since(key.base, key.base.saturating_add(span), repage) { return None; }
@@ -6132,7 +6143,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         }
     };
     super::vk::image_export::note_export();
-    Some(Export { data: DrawLease { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, reservation: Some(reservation), guarded: true, complete_color_span, key, span, repage, finished: false }, cache })
+    Some(Export { data: DrawLease { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, reservation: Some(reservation), guarded: true, #[cfg(test)] complete_color_span, key, span, repage, finished: false }, cache })
 }
 
 #[cfg(target_os = "linux")]
@@ -6238,10 +6249,10 @@ impl std::ops::Deref for ComputeExport {
     fn deref(&self) -> &ComputeLease { &self.data }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub struct DetachedComputeExport { data: ComputeLease }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 impl std::ops::Deref for DetachedComputeExport {
     type Target = ComputeLease;
     fn deref(&self) -> &ComputeLease { &self.data }
@@ -6300,6 +6311,8 @@ unsafe fn export_compute_storage_inner(requests: &[PreparedNativeStorage], allow
 
 #[cfg(target_os = "linux")]
 impl ComputeLease {
+    pub fn guest_ranges(&self) -> Option<NativeImageLeaseRanges> { self.reservation.as_ref()?.guest_ranges() }
+
     fn acquire(&self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
         if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed) { return Err("device lost during compute image handoff".into()); }
         super::vk::image_export::acquire_many(super::vk::ctx(), &self.ranges, syncobj, point)
@@ -6332,6 +6345,7 @@ impl ComputeExport {
     /// Release the global cache guard, keeping the per-image reservation.
     /// # Safety
     /// Satisfy the same routing and mapping exclusions as Export::detach.
+    #[cfg(test)]
     pub unsafe fn detach(self) -> DetachedComputeExport {
         let ComputeExport { mut data, cache } = self;
         data.guarded = false;
@@ -6358,7 +6372,7 @@ impl ComputeExport {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 impl DetachedComputeExport {
     pub unsafe fn cancel(mut self) -> Result<(), String> {
         self.data.acquire(self.data.ready.0.try_clone().map_err(|e| e.to_string())?, self.data.ready.1)?;
@@ -6396,6 +6410,8 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
 
 #[cfg(target_os = "linux")]
 impl DrawLease {
+    pub fn guest_ranges(&self) -> Option<NativeImageLeaseRanges> { self.reservation.as_ref()?.guest_ranges() }
+
     fn complete(&mut self, im: &mut Images) -> Result<NativeWriteOutcome, String> {
         drop(self.reservation.take());
         self.discard_remapped_samples(im);
@@ -6537,6 +6553,7 @@ impl Export {
     /// recording. Guest mapping exclusion is still required for all leased ranges.
     /// Serialize the preflight with image reservation acquisition, and never wait
     /// for a retire notification while holding IMAGES or a lock it needs.
+    #[cfg(test)]
     pub unsafe fn detach(self) -> Result<DetachedExport, Export> {
         // A legacy export can know only the first page of a target. It cannot
         // provide a complete reservation for disjoint routing in that case.
@@ -6562,7 +6579,7 @@ impl Export {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 impl DetachedExport {
     /// Return ownership on the native image-completion worker after submission.
     /// Do not call this from the raw-buffer retire thread.
@@ -16487,6 +16504,7 @@ mod export_lease_tests {
         let draw = unsafe { export_with_span(color, 0x100000).unwrap().detach().ok().unwrap() };
         assert!(IMAGES.try_lock().is_some());
         assert!(native_image_ranges_conflict(&[(color, crate::mem::PAGE)]));
+        assert_eq!(draw.guest_ranges().unwrap().planes, vec![(color, 0x100000)]);
         assert!(!native_image_ranges_conflict(&[(other.base, crate::mem::PAGE)]));
         with(|im| { assert!(im.drop_image(&color_key).is_none()); });
         assert!(unsafe { export(color) }.is_none(), "overlapping image reservation");
@@ -16494,6 +16512,7 @@ mod export_lease_tests {
         let compute = unsafe { export_compute_storage(&[storage_request]).unwrap().detach() };
         assert!(IMAGES.try_lock().is_some());
         assert!(native_image_ranges_conflict(&[(storage_tex.base, crate::mem::PAGE)]));
+        assert_eq!(compute.guest_ranges().unwrap().planes, vec![(storage_tex.base, guest_size(&storage_tex).unwrap())]);
         with(|im| { assert!(im.drop_image(&storage_key).is_none()); });
         let image = with(|im| im.map[&other_key].image);
         let mut exec = super::super::exec::Exec::new("disjoint-native-image-test").unwrap();

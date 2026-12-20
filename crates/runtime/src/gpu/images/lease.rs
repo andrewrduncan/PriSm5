@@ -88,6 +88,12 @@ impl Reservation {
         Some(size)
     }
 
+    pub(super) fn guest_ranges(&self) -> Option<super::NativeImageLeaseRanges> {
+        let registry = REGISTRY.lock();
+        let footprint = &registry.records.iter().find(|r| r.id == self.0)?.footprint;
+        Some(super::NativeImageLeaseRanges { planes: footprint.planes.clone(), metadata: footprint.metadata.clone() })
+    }
+
     pub(super) fn metadata_span(&self, base: u64) -> Option<u64> {
         let registry = REGISTRY.lock();
         registry.records.iter().find(|r| r.id == self.0)?.footprint.metadata.iter().find(|(start, _)| *start == base)?.1
