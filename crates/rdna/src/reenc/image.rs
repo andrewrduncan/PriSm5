@@ -14,6 +14,11 @@ pub struct TsharpUse {
     pub pc: u32,
     pub guest_format: u16,
     pub host: NativeGfx,
+    /// On gfx12, preserve the guest's 256-byte row alignment using a custom pitch.
+    /// The caller proves plain single-level, non-array, linear storage and that
+    /// all dynamic formats have this uncompressed texel byte size. Otherwise the
+    /// caller proves that the host's default storage layout matches the backing.
+    pub guest_pitch_bpe: Option<u8>,
 }
 
 fn host_image_format(guest: u16) -> Option<u32> {
@@ -74,7 +79,22 @@ pub fn linear_image_uses(
         if i.base_name() == Some("image_atomic_or") && guest_format != 20 {
             return Err(Refusal(format!("{:#x}: atomic image format is not R32_UINT", i.pc)));
         }
-        uses.push(TsharpUse { pc: i.pc, guest_format, host });
+        let mut guest_pitch_bpe = None;
+        if host == NativeGfx::Gfx12 && words[3] & 0x000f_f000 == 0 && words[5] & 0xf0 == 0 {
+            if let Some(format) = crate::format::gfx10(guest_format) {
+                let width = ((words[2] & 0xfff) << 2 | words[1] >> 30) + 1;
+                let height = ((words[2] >> 14) & 0x3fff) + 1;
+                let block = if format.block { 4 } else { 1 };
+                let row_bytes = width.div_ceil(block) * format.bytes();
+                if height > block && row_bytes.next_multiple_of(128) != row_bytes.next_multiple_of(256) {
+                    if format.block || !matches!(format.bytes(), 1 | 2 | 4 | 8 | 16) {
+                        return Err(Refusal(format!("{:#x}: unequal linear image pitches need a host layout view", i.pc)));
+                    }
+                    guest_pitch_bpe = Some(format.bytes() as u8);
+                }
+            }
+        }
+        uses.push(TsharpUse { pc: i.pc, guest_format, host, guest_pitch_bpe });
     }
     Ok(uses)
 }
@@ -87,6 +107,14 @@ pub(super) fn image_prefix(
     let pc = use_info.pc;
     if source + 8 > OP_VCC_LO {
         return Err(Refusal(format!("{pc:#x}: T# exceeds general-purpose SGPRs")));
+    }
+    if let Some(bpe) = use_info.guest_pitch_bpe {
+        let matches_format = crate::format::gfx10(use_info.guest_format)
+            .is_some_and(|format| !format.block && format.bytes() == bpe as u32);
+        if use_info.host != NativeGfx::Gfx12 || !matches!(bpe, 1 | 2 | 4 | 8 | 16) ||
+            (!matches_format && !(dynamic_formats && use_info.guest_format == 0)) {
+            return Err(Refusal(format!("{pc:#x}: unsupported custom image pitch class")));
+        }
     }
     let static_format = if dynamic_formats { None } else {
         Some(host_image_format(use_info.guest_format).ok_or_else(|| Refusal(format!("{pc:#x}: unsupported image format")))?)
@@ -153,6 +181,17 @@ pub(super) fn image_prefix(
             // No compression or metadata addresses. Maximum uncompressed block 256B.
             a.sop2("s_or_b32", desc + 6, S(min_lod), L(1 << 15));
             a.sop1("s_mov_b32", desc + 7, I(0));
+            if let Some(bpe) = use_info.guest_pitch_bpe {
+                // Guest WIDTH-1 spans word1[31:30] and word2[11:0]. For a
+                // power-of-two texel size, rounding the width up to 256 bytes
+                // then subtracting one is an OR with alignment-in-texels-1.
+                // gfx12 stores the custom pitch minus one in word4[15:0].
+                a.sop2("s_bfe_u32", temp, S(source + 2), L(0x000c_0000));
+                a.sop2("s_lshl_b32", temp, S(temp), I(2));
+                a.sop2("s_lshr_b32", desc + 4, S(source + 1), I(30));
+                a.sop2("s_or_b32", desc + 4, S(desc + 4), S(temp));
+                a.sop2("s_or_b32", desc + 4, S(desc + 4), I(256 / bpe as i32 - 1));
+            }
         }
     }
     a.sopc("s_cmp_lg_u32", S(saved_scc), I(0));

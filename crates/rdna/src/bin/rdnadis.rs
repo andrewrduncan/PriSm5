@@ -175,12 +175,21 @@ fn main() {
                     buffers.push(rdna::reenc::VsharpUse { pc, guest_format: Some(u8::try_from(guest_format).expect("V# format fits in u8")) });
                     continue;
                 }
-                if let Some(sampler) = fields.next() {
-                    assert_eq!(sampler, "s", "expected pc:format[:s]");
+                let mut sampler = false;
+                let mut guest_pitch_bpe = None;
+                for field in fields {
+                    if field == "s" && !sampler {
+                        sampler = true;
+                    } else if let Some(bpe) = field.strip_prefix('p').filter(|_| guest_pitch_bpe.is_none()) {
+                        guest_pitch_bpe = Some(bpe.parse().expect("guest pitch texel byte size"));
+                    } else {
+                        panic!("expected pc:format[:s][:pBPE]");
+                    }
+                }
+                if sampler {
                     samplers.push(rdna::reenc::SamplerUse { pc, host });
                 }
-                assert!(fields.next().is_none(), "expected pc:format[:s]");
-                images.push(rdna::reenc::TsharpUse { pc, guest_format, host });
+                images.push(rdna::reenc::TsharpUse { pc, guest_format, host, guest_pitch_bpe });
             }
             assert!(!images.is_empty(), "at least one T# shim PC required");
             rdna::reenc::common_subset_with_image_uses(
