@@ -1132,6 +1132,7 @@ pub static VMA_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::at
 /// table has not changed since (`tune vma_cache`: the GPU executors look up
 /// every range of a GPU-resolved command's chains and every unsized
 /// binding, and the table's lock is shared with the title's threads).
+/// Uses the process-wide guest mapping cache and generation. Pass the singleton guest memory manager.
 pub fn vma_bounds<H: GuestMemoryHooks>(a: u64, mem: &crate::memlock::Lock<GuestMemory<H>>, observer: &impl VmObserver) -> Option<(u64, u64)> {
     let generation = MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
     let hit = VMAS.with(|c| {
@@ -1247,6 +1248,8 @@ thread_local! {
     static SPAN_CALLS_LOCAL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// Looks up a readable mapping run using the process-wide caches and generation.
+/// Pass the singleton guest memory manager. With `wait=false`, a contended cache miss returns None.
 #[track_caller]
 pub fn readable_span_with<H: GuestMemoryHooks>(a: u64, wait: bool, mem: &crate::memlock::Lock<GuestMemory<H>>, observer: &impl VmObserver) -> Option<(u64, u64)> {
     SPAN_CALLS_LOCAL.with(|n| {

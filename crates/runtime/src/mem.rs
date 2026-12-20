@@ -352,6 +352,7 @@ pub fn try_mapping_read() -> Option<MappingRead> {
     MEM.try_lock().map(MappingRead::new)
 }
 
+/// Bounds of the non-reserved guest mapping containing this address, cached by generation.
 pub fn vma_bounds(a: u64) -> Option<(u64, u64)> {
     ::platform::guestmem::vma_bounds(a, &MEM, &VM_OBSERVER)
 }
