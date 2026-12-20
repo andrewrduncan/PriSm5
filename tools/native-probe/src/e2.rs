@@ -179,6 +179,12 @@ struct CsFence {
 const CHUNK_ID_IB: u32 = 1;
 const HW_IP_COMPUTE: u32 = 1;
 
+#[repr(C)]
+struct BoListEntry {
+    bo_handle: u32,
+    bo_priority: u32,
+}
+
 struct Mapped {
     va: u64,
     size: u64,
@@ -195,9 +201,34 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
 
     // 1. Guest memory: one BO per region at the guest's own GPU address; code executable.
     let mut maps: Vec<Mapped> = Vec::new();
+    let imported_backing = std::env::var("E2_IMPORT").is_ok();
+    let mut bo_list_entries = Vec::<BoListEntry>::new();
+    let mut vk_imports = Vec::new();
     for (i, r) in spec.regions.iter().enumerate() {
         let size = (r.size + 0xffff) & !0xffff;
-        let (bo, cpu) = amd.alloc(size, drm::DOMAIN_GTT, drm::CREATE_VM_ALWAYS_VALID)?;
+        let (bo, cpu) = if imported_backing && matches!(r.kind.as_str(), "data" | "table") {
+            let (memfd, dbuf, cpu) = crate::udmabuf(size)?;
+            let vkfd = unsafe { libc::dup(dbuf) };
+            if vkfd < 0 {
+                return Err("dup dma-buf fd".into());
+            }
+            vk_imports.push(gpu.import_dmabuf(vkfd, size)?);
+            let mut import = drm::BoImportResult { buf_handle: std::ptr::null_mut(), alloc_size: 0 };
+            let r = unsafe { (amd.drm.amdgpu_bo_import)(amd.dev, drm::HANDLE_DMA_BUF_FD, dbuf as u32, &mut import) };
+            unsafe { libc::close(dbuf); libc::close(memfd); }
+            if r != 0 {
+                return Err(format!("import E2 dma-buf: {r}"));
+            }
+            let mut handle = 0;
+            let r = unsafe { (amd.drm.amdgpu_bo_export)(import.buf_handle, drm::HANDLE_KMS, &mut handle) };
+            if r != 0 {
+                return Err(format!("export E2 KMS handle: {r}"));
+            }
+            bo_list_entries.push(BoListEntry { bo_handle: handle, bo_priority: 0 });
+            (import.buf_handle, cpu)
+        } else {
+            amd.alloc(size, drm::DOMAIN_GTT, drm::CREATE_VM_ALWAYS_VALID)?
+        };
         let flags = drm::PAGE_READABLE | drm::PAGE_WRITEABLE | if r.kind == "code" { drm::PAGE_EXECUTABLE } else { 0 };
         if r.kind == "prt" {
             // Keep a zero-filled CPU-side copy for the oracle while the GPU VA is a null PRT map.
@@ -348,6 +379,15 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     let ib_bytes = (ib.0.len() * 4) as u32;
     unsafe { std::ptr::copy_nonoverlapping(ib.0.as_ptr() as *const u8, ib_cpu, ib_bytes as usize) };
 
+    let mut bo_list = 0;
+    if !bo_list_entries.is_empty() {
+        let r = unsafe { (amd.drm.amdgpu_bo_list_create_raw)(amd.dev, bo_list_entries.len() as u32,
+            bo_list_entries.as_mut_ptr().cast(), &mut bo_list) };
+        if r != 0 {
+            return Err(format!("E2 BO list create: {r}"));
+        }
+        println!("E2 dma-buf backing: {} Vulkan imports and native CS BO list", vk_imports.len());
+    }
     let mut ctx = std::ptr::null_mut();
     let r = unsafe { (amd.drm.amdgpu_cs_ctx_create2)(amd.dev, 0, &mut ctx) };
     if r != 0 {
@@ -359,7 +399,7 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         let mut cib = ChunkIb { _pad: 0, flags: 0, va_start: ib_va, ib_bytes, ip_type: HW_IP_COMPUTE, ip_instance: 0, ring: 0 };
         let mut chunk = CsChunk { chunk_id: CHUNK_ID_IB, length_dw: (std::mem::size_of::<ChunkIb>() / 4) as u32, chunk_data: &mut cib as *mut _ as u64 };
         let mut seq = 0u64;
-        let r = unsafe { (amd.drm.amdgpu_cs_submit_raw2)(amd.dev, ctx, 0, 1, &mut chunk as *mut _ as *mut c_void, &mut seq) };
+        let r = unsafe { (amd.drm.amdgpu_cs_submit_raw2)(amd.dev, ctx, bo_list, 1, &mut chunk as *mut _ as *mut c_void, &mut seq) };
         if r != 0 {
             return Err(format!("submit {r}"));
         }
@@ -388,7 +428,7 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         let mut cib = ChunkIb { _pad: 0, flags: 0, va_start: ib_va + 0x4000, ib_bytes: (nb.0.len() * 4) as u32, ip_type: HW_IP_COMPUTE, ip_instance: 0, ring: 0 };
         let mut chunk = CsChunk { chunk_id: CHUNK_ID_IB, length_dw: (std::mem::size_of::<ChunkIb>() / 4) as u32, chunk_data: &mut cib as *mut _ as u64 };
         let mut seq = 0u64;
-        let r = unsafe { (amd.drm.amdgpu_cs_submit_raw2)(amd.dev, ctx, 0, 1, &mut chunk as *mut _ as *mut c_void, &mut seq) };
+        let r = unsafe { (amd.drm.amdgpu_cs_submit_raw2)(amd.dev, ctx, bo_list, 1, &mut chunk as *mut _ as *mut c_void, &mut seq) };
         let mut f = CsFence { context: ctx, ip_type: HW_IP_COMPUTE, ip_instance: 0, ring: 0, fence: seq };
         let mut expired = 0u32;
         let w = unsafe { (amd.drm.amdgpu_cs_query_fence_status)(&mut f as *mut _ as *mut c_void, 3_000_000_000, 0, &mut expired) };
@@ -487,7 +527,12 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         println!("native GPU time over {reps} submissions: median {:.1} us, min {:.1} us, max {:.1} us", t[t.len() / 2] / 1000.0, t[0] / 1000.0, t[t.len() - 1] / 1000.0);
     }
     println!("E2 {}", if !checked { if fault_new { "FAIL (fault)" } else { "UNCHECKED (ran, no reference)" } } else if diff_bytes == 0 && !fault_new && changed_bytes > 0 { "PASS" } else { "FAIL" });
-    unsafe { (amd.drm.amdgpu_cs_ctx_free)(ctx) };
+    unsafe {
+        (amd.drm.amdgpu_cs_ctx_free)(ctx);
+        if bo_list != 0 {
+            (amd.drm.amdgpu_bo_list_destroy_raw)(amd.dev, bo_list);
+        }
+    }
     if checked && (diff_bytes != 0 || changed_bytes == 0) {
         Err("E2 reference comparison failed".into())
     } else {
