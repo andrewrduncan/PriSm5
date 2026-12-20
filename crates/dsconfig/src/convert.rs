@@ -14,6 +14,33 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// The free bytes for this user on the drive of `p` (its nearest existing folder).
+pub fn free_space(p: &Path) -> Option<u64> {
+    let mut d = if p.as_os_str().is_empty() { Path::new(".") } else { p };
+    while !d.exists() {
+        d = d.parent()?;
+        if d.as_os_str().is_empty() { d = Path::new("."); }
+    }
+    os_free(d)
+}
+
+#[cfg(unix)]
+fn os_free(d: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(d.as_os_str().as_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+}
+
+#[cfg(windows)]
+fn os_free(d: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let w: Vec<u16> = d.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut free = 0u64;
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
 /// What a conversion is doing, for its progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -94,6 +121,115 @@ pub fn convert_with_gdeflate(src: &Source, out: &Path, threads: usize, gdeflate:
         }
     }
 }
+
+/// The verified new archive and the untouched original, which the caller may
+/// offer to delete only after the player explicitly chooses to do so.
+pub struct Rearchived {
+    pub written: Written,
+    pub archive: PathBuf,
+    pub original: PathBuf,
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".original");
+    let first = path.with_file_name(&name);
+    if !first.exists() { return first; }
+    for i in 1u64.. {
+        let mut next = name.clone();
+        next.push(format!(".{i}"));
+        let candidate = path.with_file_name(next);
+        if !candidate.exists() { return candidate; }
+    }
+    unreachable!()
+}
+
+/// Write the chosen profile, compare the entire source, then publish the
+/// archive. An in-place update keeps the previous archive at a backup name.
+/// The old archive is never removed by this routine.
+pub fn rearchive(src: &Source, out: &Path, profile: zar::Profile, threads: usize,
+    progress: &dyn Fn(Phase, u64, u64) -> bool) -> io::Result<Rearchived>
+{
+    let src = src.archive_root();
+    let report = zar::inspect_source(&src)?;
+    let replacing = !convertible(&src) && src.path().canonicalize()? == out.canonicalize().unwrap_or_else(|_| out.to_path_buf());
+    if out.exists() && !replacing {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", out.display())));
+    }
+    if replacing && std::fs::symlink_metadata(out)?.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the archive path is a symbolic link"));
+    }
+    let partial = zar::partial_path(out);
+    #[cfg(unix)]
+    crate::files::archive_output(src.path(), if replacing { &partial } else { out })?;
+    let free = free_space(out).ok_or_else(|| io::Error::other("cannot determine free space on the archive drive"))?;
+    if free < report.temporary_bytes {
+        return Err(io::Error::other(format!("need up to {} temporary bytes; {} bytes free", report.temporary_bytes, free)));
+    }
+    let before = if replacing { Some(std::fs::metadata(out)?) } else { None };
+    let original = if replacing { backup_path(out) } else { src.path().to_path_buf() };
+    if replacing && original.exists() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is an existing original; keep or move it before rearchiving again", original.display())));
+    }
+    #[cfg(unix)]
+    if replacing { crate::files::archive_output(src.path(), &original)?; }
+    if !progress(Phase::Writing, 0, report.logical_bytes) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+    }
+    let written = zar::write_profile_into(&src, &partial, profile, threads, &|d,t| progress(Phase::Writing,d,t))?;
+    let result = (|| {
+        verify(&src, &partial, &|d,t| progress(Phase::Verifying,d,t))?;
+        if !progress(Phase::Verifying, report.logical_bytes, report.logical_bytes) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        if let Some(before) = before {
+            let now = std::fs::metadata(out)?;
+            if before.len() != now.len() || before.modified()? != now.modified()? {
+                return Err(io::Error::other("original archive changed during rearchiving"));
+            }
+            // A hard link keeps the original inode at the backup name even
+            // when the verified partial atomically replaces the live name.
+            // On filesystems without hard links, keep a synced copy instead.
+            if let Err(link_error) = std::fs::hard_link(out, &original) {
+                if original.exists() { return Err(link_error); }
+                if free_space(out).is_none_or(|n| n < before.len()) {
+                    return Err(io::Error::other("not enough room to retain the original on a drive without hard links"));
+                }
+                let mut input = std::fs::File::open(out)?;
+                let mut backup = std::fs::File::create_new(&original)?;
+                let copied = io::copy(&mut input, &mut backup).and_then(|n| {
+                    if n != before.len() { return Err(io::Error::other("original archive changed while keeping it")); }
+                    backup.sync_all()
+                });
+                drop(backup);
+                if let Err(e) = copied { let _ = std::fs::remove_file(&original); return Err(e); }
+            }
+            if let Err(e) = std::fs::rename(&partial, out) {
+                let _ = std::fs::remove_file(&original);
+                return Err(e);
+            }
+        } else {
+            // A link publishes the verified bytes without overwriting a file
+            // that appeared concurrently. For drives without hard links,
+            // reserve the name exclusively, then replace our reservation.
+            if let Err(e) = std::fs::hard_link(&partial, out) {
+                if out.exists() { return Err(e); }
+                let reservation = std::fs::File::create_new(out)?;
+                drop(reservation);
+                if let Err(e) = std::fs::rename(&partial, out) {
+                    let _ = std::fs::remove_file(out);
+                    return Err(e);
+                }
+            } else {
+                let _ = std::fs::remove_file(&partial);
+            }
+        }
+        Ok(Rearchived { written, archive: out.to_path_buf(), original })
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&partial); }
+    result
+}
+
 
 /// Compares every file of `src` with the archive `zar`: the same paths, the same bytes.
 /// `progress(done, total)` is told the bytes compared and returns false to stop.
@@ -191,6 +327,53 @@ mod tests {
             std::fs::write(full, d).unwrap();
         }
         files
+    }
+
+    #[test]
+    fn preferred_layout_and_rearchive() {
+        let d = tmp("rearchive");
+        let app = d.join("Game");
+        std::fs::create_dir_all(&app).unwrap();
+        let data = vec![23u8; 3 * 1024 * 1024];
+        std::fs::write(app.join("large.bin"), &data).unwrap();
+        std::fs::write(app.join("small.bin"), b"small").unwrap();
+        let folder = Source::open(&app).unwrap();
+        let report = zar::inspect(&app).unwrap();
+        assert_eq!(report.kind, zar::LayoutKind::Folder);
+        assert!(!report.matches_preferred);
+        let out = d.join("Game.zar");
+        convert(&folder, &out, 2, &|_,_,_| true).unwrap();
+        let report = zar::inspect(&out).unwrap();
+        assert_eq!(report.kind, zar::LayoutKind::ZarV1);
+        assert!(report.codecs.zstd > 0 && report.codecs.gdeflate == 0);
+        assert!(!report.matches_preferred);
+        let old = std::fs::read(&out).unwrap();
+        let source = Source::open(&out).unwrap();
+        for phase in [Phase::Writing, Phase::Verifying] {
+            let err = rearchive(&source, &out, zar::Profile::preferred(), 2, &|p,d,_| p != phase || d == 0).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+            assert_eq!(std::fs::read(&out).unwrap(), old);
+            assert!(!zar::partial_path(&out).exists());
+            assert!(!backup_path(&out).exists());
+        }
+        let made = rearchive(&source, &out, zar::Profile::preferred(), 2, &|_,_,_| true).unwrap();
+        assert_eq!(std::fs::read(&made.original).unwrap(), old);
+        let report = zar::inspect(&out).unwrap();
+        assert_eq!(report.kind, zar::LayoutKind::ZarV2);
+        assert_eq!(report.profile, Some(zar::Profile::preferred().version()));
+        assert!(report.matches_preferred);
+        assert!(report.codecs.gdeflate > 0 && report.codecs.zstd > 0);
+        verify(&folder, &out, &|_,_| true).unwrap();
+        // Old opened readers remain bound to the original archive.
+        assert_eq!(source.read("large.bin").unwrap(), data);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn preferred_profile_threshold() {
+        let profile = zar::Profile::preferred();
+        assert!(!profile.large_file(zar::LARGE_FILE_MIN - 1));
+        assert!(profile.large_file(zar::LARGE_FILE_MIN));
     }
 
     #[test]

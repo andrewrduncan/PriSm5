@@ -154,31 +154,7 @@ pub fn data_in(target: &Path, format: Format) -> PathBuf {
 /// The file in every install that marks it as one (Uninstall removes only a folder that has it).
 pub const MARKER: &str = "prism5-install.txt";
 
-/// The free bytes for this user on the drive of `p` (its nearest existing folder).
-pub fn free_space(p: &Path) -> Option<u64> {
-    let mut d = p;
-    while !d.exists() {
-        d = d.parent()?;
-    }
-    os_free(d)
-}
-
-#[cfg(unix)]
-fn os_free(d: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(d.as_os_str().as_bytes()).ok()?;
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
-}
-
-#[cfg(windows)]
-fn os_free(d: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    let w: Vec<u16> = d.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let mut free = 0u64;
-    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
-    (ok != 0).then_some(free)
-}
+pub use dsconfig::convert::free_space;
 
 /// The program files an install takes from beside the app: the game's program, and on Windows
 /// its `upscalers` folder, on Linux its `lib` folder (SDL), when there.

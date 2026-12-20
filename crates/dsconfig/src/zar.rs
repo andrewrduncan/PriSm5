@@ -17,7 +17,7 @@
 //! in the data and its size, 48 bits each (the size's top 16 bits in the last word's upper half,
 //! the offset's in its lower half); for a directory its first child's index and its child
 //! count, the children sorted by name with ASCII letters folded to lower case. Then two empty
-//! meta sections. Last a 144-byte footer: the six sections' offsets and sizes (data, offset
+//! meta sections (v2 may store a PriSm5 profile marker in meta data). Last a 144-byte footer: the six sections' offsets and sizes (data, offset
 //! records, names, tree, meta directory, meta data), the SHA-256 of the whole file with this
 //! hash zeroed, the file's size, the version 0x61BF3A01 or 0x61BF3A02 and the magic 0x169F52D6.
 
@@ -44,6 +44,52 @@ const RECORD_BYTES_V2: usize = RECORD_BYTES + PER_RECORD;
 const STORED_CODEC: u8 = 0;
 const ZSTD_CODEC: u8 = 1;
 const GDEFLATE_CODEC: u8 = 2;
+const PROFILE_MAGIC: &[u8; 8] = b"P5ZPROF\0";
+/// Initial threshold proposed in design/gpu-decompression §3.2 (2 MiB).
+/// GTA io1 showed bursty large reads; the optimal GPU crossover is unmeasured.
+pub const LARGE_FILE_MIN: u64 = 2 * 1024 * 1024;
+
+/// The versioned policy for writing new optimised archives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Profile {
+    version: u32,
+}
+
+impl Profile {
+    pub const fn preferred() -> Self { Self { version: 1 } }
+    pub const fn version(self) -> u32 { self.version }
+    pub fn large_file(self, bytes: u64) -> bool { bytes >= LARGE_FILE_MIN }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutKind { Folder, Package, ZarV1, ZarV2 }
+
+/// Stored bytes by codec, excluding the archive index and alignment padding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodecBytes {
+    pub stored: u64,
+    pub zstd: u64,
+    pub gdeflate: u64,
+}
+impl CodecBytes {
+    pub fn total(self) -> u64 { self.stored + self.zstd + self.gdeflate }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutReport {
+    pub kind: LayoutKind,
+    pub profile: Option<u32>,
+    pub codecs: CodecBytes,
+    pub block_size: Option<usize>,
+    pub matches_preferred: bool,
+    pub files: u64,
+    pub logical_bytes: u64,
+    /// Upper estimate of temporary space: all blocks stored, plus index/name/tree.
+    pub temporary_bytes: u64,
+    /// Logical bytes read to write and then compare both copies.
+    pub work_bytes: u64,
+}
+
 /// A batch decoder for full GDeflate tiles, in archive order.
 pub type GDeflateBatch<'a> = dyn Fn(&[&[u8]], &mut [u8]) -> io::Result<()> + 'a;
 type OffsetRecord = (u64, [u16; PER_RECORD], [u8; PER_RECORD]);
@@ -106,10 +152,14 @@ pub struct ZarArchive {
     size: u64,
     /// The archive file's write time (its entries' own: the format keeps none).
     modified: Option<std::time::SystemTime>,
+    // Keep an anchor to the opened inode across atomic archive replacement.
+    anchor: File,
     handles: Mutex<Vec<File>>,
     data_off: u64,
     data_size: u64,
     records: Vec<OffsetRecord>,
+    version: u32,
+    profile: Option<u32>,
     names: Vec<u8>,
     tree: Vec<Entry>,
     /// Every node by its path from the root (lower case, `/` between names; the root is "").
@@ -287,14 +337,21 @@ impl ZarArchive {
                 queue.push_back((c as u32, cp));
             }
         }
+        let profile = if version == VERSION2 && sec[5].1 == 12 {
+            let marker = read(sec[5], 12)?;
+            (marker[..8] == *PROFILE_MAGIC).then(|| be32(&marker[8..]))
+        } else { None };
         Ok(ZarArchive {
             path: path.to_path_buf(),
             size,
             modified: md.modified().ok(),
+            anchor: f.try_clone()?,
             handles: Mutex::new(vec![f]),
             data_off: sec[0].0,
             data_size: sec[0].1,
             records,
+            version,
+            profile,
             names,
             tree,
             by_path,
@@ -362,11 +419,28 @@ impl ZarArchive {
         out
     }
 
+    #[cfg(unix)]
+    fn reopen(&self) -> io::Result<File> {
+        // Unix positional reads do not alter the shared file position.
+        self.anchor.try_clone()
+    }
+
+    #[cfg(windows)]
+    fn reopen(&self) -> io::Result<File> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{ReOpenFile, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_DELETE};
+        // Independent synchronous handle to the same file, even after rename.
+        let handle = unsafe { ReOpenFile(self.anchor.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0) };
+        if handle == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
     fn with_handle<T>(&self, f: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
         let h = self.handles.lock().unwrap().pop();
         let h = match h {
             Some(h) => h,
-            None => File::open(&self.path)?,
+            None => self.reopen()?,
         };
         let r = f(&h);
         let mut pool = self.handles.lock().unwrap();
@@ -762,6 +836,13 @@ pub fn is_archive_path(p: &Path) -> bool {
 }
 
 impl Source {
+    pub(crate) fn archive_root(&self) -> Self {
+        match self {
+            Source::Zar { archive, .. } if !archive.is_pkg() => Self::Zar { archive: archive.clone(), base: String::new() },
+            _ => self.clone(),
+        }
+    }
+
     /// The game at `path`: an archive (`.zar` or `.pkg`, the game in its root or in a folder of
     /// it that holds `sce_sys/param.json`) or a folder.
     pub fn open(path: &Path) -> io::Result<Source> {
@@ -1051,6 +1132,9 @@ fn folder_tree(src: &Path) -> io::Result<Tree> {
         for e in std::fs::read_dir(&dir)? {
             let e = e?;
             let md = e.metadata()?;
+            if e.file_type()?.is_symlink() {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "archive source contains a symlink"));
+            }
             let name = e.file_name().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{}: a name that is not Unicode", e.path().display())))?;
             ents.push((name, e.path(), md.is_dir(), md.len()));
         }
@@ -1096,6 +1180,69 @@ fn archive_tree(a: &Arc<Archive>, base: &str) -> io::Result<Tree> {
     Ok((nodes, files))
 }
 
+/// Inspect only the index/tree, without decoding game contents.
+pub fn inspect(path: &Path) -> io::Result<LayoutReport> {
+    inspect_source(&Source::open(path)?)
+}
+
+pub fn inspect_source(src: &Source) -> io::Result<LayoutReport> {
+    // A rearranged .zar must retain every entry, even if its playable game
+    // starts in a subfolder. Package conversion still selects the game root.
+    let root = src.archive_root();
+    let src = &root;
+    let (nodes, files) = match src {
+        Source::Dir(dir) => folder_tree(dir)?,
+        Source::Zar { archive, base } => archive_tree(archive, base)?,
+    };
+    let logical_bytes = files.iter().try_fold(0u64, |n, f| n.checked_add(f.2).ok_or_else(|| bad("file sizes overflow")))?;
+    let blocks = logical_bytes.div_ceil(BLOCK as u64).max(1);
+    let temporary_bytes = blocks.saturating_mul(BLOCK as u64)
+        .saturating_add(blocks.div_ceil(PER_RECORD as u64).saturating_mul(RECORD_BYTES_V2 as u64))
+        .saturating_add(nodes.iter().map(|n| (n.name.len() + 2 + ENTRY_BYTES) as u64).sum::<u64>())
+        .saturating_add((FOOTER_BYTES + 12 + 7) as u64);
+    let mut report = LayoutReport {
+        kind: LayoutKind::Folder, profile: None, codecs: CodecBytes::default(),
+        block_size: None, matches_preferred: false, files: files.len() as u64,
+        logical_bytes, temporary_bytes, work_bytes: logical_bytes.saturating_mul(3),
+    };
+    if let Source::Zar { archive, base } = src {
+        match &**archive {
+            Archive::Pkg(_) => report.kind = LayoutKind::Package,
+            Archive::Zar(a) => {
+                report.kind = if a.version == VERSION2 { LayoutKind::ZarV2 } else { LayoutKind::ZarV1 };
+                report.profile = a.profile;
+                report.block_size = Some(BLOCK);
+                // Inspect each actual block once; records pad their last group to sixteen.
+                let end = a.tree.iter().filter(|e| e.file).map(|e| e.a + e.b).max().unwrap_or(0);
+                let used = end.div_ceil(BLOCK as u64).max(1);
+                let preferred = Profile::preferred();
+                let mut ranges: Vec<_> = a.tree.iter().filter(|e| e.file && preferred.large_file(e.b))
+                    .map(|e| (e.a.div_ceil(BLOCK as u64), (e.a + e.b) / BLOCK as u64)).collect();
+                ranges.sort_unstable();
+                let mut ranges = ranges.into_iter().peekable();
+                let mut layout_ok = true;
+                for i in 0..used {
+                    while ranges.peek().is_some_and(|r| r.1 <= i) { ranges.next(); }
+                    let large = ranges.peek().is_some_and(|r| r.0 <= i && i < r.1);
+                    let (_, bytes, codec) = a.block_at(i)?;
+                    match codec {
+                        STORED_CODEC => {
+                            if bytes != BLOCK { return Err(bad("invalid stored block size")); }
+                            report.codecs.stored += bytes as u64;
+                        }
+                        ZSTD_CODEC => { report.codecs.zstd += bytes as u64; layout_ok &= !large; }
+                        GDEFLATE_CODEC => { report.codecs.gdeflate += bytes as u64; layout_ok &= large; }
+                        _ => return Err(bad("unknown block codec")),
+                    }
+                }
+                report.matches_preferred = base.is_empty() && a.version == VERSION2
+                    && (a.profile == Some(preferred.version()) || (a.profile.is_none() && preferred.version() == 1)) && layout_ok;
+            }
+        }
+    }
+    Ok(report)
+}
+
 /// Writes `out` from folder `src` (its tree as it is, files sorted by path): `level` is zstd's
 /// level (the format's own writer uses 6), `threads` the compressing threads. `progress(done,
 /// total)` is told the input bytes read and returns false to stop (the partial file is removed,
@@ -1106,7 +1253,7 @@ pub fn write_folder(src: &Path, out: &Path, level: i32, threads: usize, progress
     crate::files::archive_output(src, out)?;
     let tree = folder_tree(src)?;
     let partial = partial_path(out);
-    let r = write_tree(tree, &partial, level, threads, false, progress);
+    let r = write_tree(tree, &partial, level, threads, None, progress);
     finish(r, &partial, out)
 }
 
@@ -1138,11 +1285,15 @@ pub(crate) fn write_source_into(src: &Source, file: &Path, level: i32, threads: 
         Source::Dir(d) => folder_tree(d),
         Source::Zar { archive, base } => archive_tree(archive, base),
     };
-    let r = tree.and_then(|t| write_tree(t, file, level, threads, gdeflate, progress));
-    if r.is_err() {
-        let _ = std::fs::remove_file(file);
-    }
-    r
+    tree.and_then(|t| write_tree(t, file, level, threads, gdeflate.then(Profile::preferred), progress))
+}
+
+pub(crate) fn write_profile_into(src: &Source, file: &Path, profile: Profile, threads: usize, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
+    let tree = match src {
+        Source::Dir(d) => folder_tree(d),
+        Source::Zar { archive, base } => archive_tree(archive, base),
+    }?;
+    write_tree(tree, file, LEVEL, threads, Some(profile), progress)
 }
 
 /// A finished write: the partial file renamed to `out`, or removed on an error.
@@ -1155,22 +1306,25 @@ fn finish(r: io::Result<Written>, partial: &Path, out: &Path) -> io::Result<Writ
                 Err(e)
             }
         },
-        Err(e) => {
-            let _ = std::fs::remove_file(partial);
-            Err(e)
-        }
+        Err(e) => Err(e),
     }
 }
 
 /// Writes the archive of `tree` into `partial` (left there, whole or not, for the caller).
-fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, gdeflate: bool, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
+fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, profile: Option<Profile>, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
+    let file = File::create_new(partial)?;
+    let result = write_tree_inner(tree, file, level, threads, profile, progress);
+    if result.is_err() { let _ = std::fs::remove_file(partial); }
+    result
+}
+
+fn write_tree_inner(tree: Tree, file: File, level: i32, threads: usize, profile: Option<Profile>, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
     let (mut nodes, mut files) = tree;
     // (Files in the order their folders were read, so a folder's files lie together.)
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let total: u64 = files.iter().map(|f| f.2).sum();
     (|| -> io::Result<Written> {
         let threads = threads.clamp(1, 64);
-        let file = File::create(partial)?;
         // The data: the blocks numbered in reading order, compressed on `threads` threads (each
         // with its own compressor) while this thread reads on, and written in that order by a
         // writer thread that hashes them. (One after another, the whole game took 300 s on the
@@ -1242,7 +1396,7 @@ fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, gdeflate: 
                 for (node, input, size) in &files {
                     let mut f = input.reader()?;
                     let start = offset;
-                    let gpu = gdeflate && *size >= 2 * 1024 * 1024;
+                    let gpu = profile.is_some_and(|p| p.large_file(*size));
                     let first_full = start.div_ceil(BLOCK as u64);
                     loop {
                         let n = f.read(&mut buf)?;
@@ -1301,7 +1455,7 @@ fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, gdeflate: 
                 r[8 + 2 * i..10 + 2 * i].copy_from_slice(&s.to_be_bytes());
             }
             emit(&mut w, &mut sha, &r, &mut written)?;
-            if gdeflate { emit(&mut w, &mut sha, tags, &mut written)?; }
+            if profile.is_some() { emit(&mut w, &mut sha, tags, &mut written)?; }
         }
         let rec = (rec_at, written - rec_at);
         // The names, each once.
@@ -1359,17 +1513,23 @@ fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, gdeflate: 
             emit(&mut w, &mut sha, &e, &mut written)?;
         }
         let tree = (tree_at, written - tree_at);
-        let meta = (written, 0u64);
+        let meta_dir = (written, 0u64);
+        let meta_at = written;
+        if let Some(profile) = profile {
+            emit(&mut w, &mut sha, PROFILE_MAGIC, &mut written)?;
+            emit(&mut w, &mut sha, &profile.version().to_be_bytes(), &mut written)?;
+        }
+        let meta_data = (meta_at, written - meta_at);
         // The footer, hashed with its hash zeroed.
         let footer = |hash: &[u8; 32], total_size: u64| -> [u8; FOOTER_BYTES] {
             let mut f = [0u8; FOOTER_BYTES];
-            for (i, (o, s)) in [data, rec, names, tree, meta, meta].iter().enumerate() {
+            for (i, (o, s)) in [data, rec, names, tree, meta_dir, meta_data].iter().enumerate() {
                 f[i * 16..i * 16 + 8].copy_from_slice(&o.to_be_bytes());
                 f[i * 16 + 8..i * 16 + 16].copy_from_slice(&s.to_be_bytes());
             }
             f[96..128].copy_from_slice(hash);
             f[128..136].copy_from_slice(&total_size.to_be_bytes());
-            f[136..140].copy_from_slice(&(if gdeflate { VERSION2 } else { VERSION1 }).to_be_bytes());
+            f[136..140].copy_from_slice(&(if profile.is_some() { VERSION2 } else { VERSION1 }).to_be_bytes());
             f[140..144].copy_from_slice(&MAGIC.to_be_bytes());
             f
         };
@@ -1459,6 +1619,24 @@ mod tests {
     }
 
     #[test]
+    fn open_archive_survives_replacement() {
+        let d = tmp("replace-open");
+        let src = d.join("game");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("data"), vec![17; BLOCK]).unwrap();
+        let out = d.join("game.zar");
+        write_folder(&src, &out, 1, 1, &|_,_| true).unwrap();
+        let old = ZarArchive::open(&out).unwrap();
+        std::fs::write(src.join("data"), vec![29; BLOCK]).unwrap();
+        let new = d.join("new.zar");
+        write_folder(&src, &new, 1, 1, &|_,_| true).unwrap();
+        std::fs::rename(&new, &out).unwrap();
+        old.handles.lock().unwrap().clear();
+        assert_eq!(old.read_all(old.lookup("data").unwrap()).unwrap(), vec![17; BLOCK]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn gdeflate_batch_and_cpu_fallback() {
         let d = tmp("gdeflate-batch");
         let src = d.join("game");
@@ -1481,6 +1659,8 @@ mod tests {
         assert!(zar.records.iter().any(|(_, _, tags)| tags.contains(&GDEFLATE_CODEC)));
         assert!(zar.records.iter().any(|(_, _, tags)| tags.contains(&STORED_CODEC)));
         assert!(zar.records.iter().any(|(_, _, tags)| tags.contains(&ZSTD_CODEC)));
+        let layout = inspect(&out).unwrap();
+        assert!(layout.matches_preferred && layout.codecs.stored > 0 && layout.codecs.zstd > 0 && layout.codecs.gdeflate > 0);
         let calls = std::cell::Cell::new(0);
         let batch = |tiles: &[&[u8]], out: &mut [u8]| {
             calls.set(calls.get() + 1);
