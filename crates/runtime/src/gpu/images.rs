@@ -5240,6 +5240,9 @@ pub struct NativeDepthRequest {
 /// The native importer must also verify the BO's Z_X/plain depth metadata before submission.
 #[cfg(target_os = "linux")]
 pub struct NativeDepthExport {
+    /// Complete guest plane ranges, including any cache-known padding. The caller
+    /// must cover these ranges with its pre-held mapping exclusion before native submit.
+    pub guest: NativeDepthRequest,
     pub backing: super::vk::image_export::SampledBacking,
     pub vk_format: ash::vk::Format,
     pub extent: [u32; 2],
@@ -5476,7 +5479,7 @@ pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[
         let aspects = ash::vk::ImageAspectFlags::DEPTH | if stencil { ash::vk::ImageAspectFlags::STENCIL } else { ash::vk::ImageAspectFlags::empty() };
         ranges.push(super::vk::image_export::ExternalRange { image: img.image, levels: 1, layers: 1, aspects });
         img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
-        (Some(NativeDepthExport { backing: backed, vk_format: hal::vulkan::format(dk.format), extent: [dk.width, dk.height], depth_descriptor: depth_desc, stencil_descriptor: stencil_desc, stencil_offset }), Some(DepthLease { key: dk, request }))
+        (Some(NativeDepthExport { guest: request, backing: backed, vk_format: hal::vulkan::format(dk.format), extent: [dk.width, dk.height], depth_descriptor: depth_desc, stencil_descriptor: stencil_desc, stencil_offset }), Some(DepthLease { key: dk, request }))
     } else { (None, None) };
     super::vk::image_export::set_active(true);
     let ready = match super::vk::image_export::release_many(c, &ranges) {
@@ -14366,6 +14369,7 @@ mod export_lease_tests {
             if stencil_base != 0 {
                 let short = NativeDepthRequest { stencil_span: 1, ..request };
                 let lease = unsafe { export_draw_with_depth(color, crate::mem::PAGE, &[], Some(short)) }.unwrap();
+                assert!(lease.depth.as_ref().unwrap().guest.stencil_span > 2 * crate::mem::PAGE);
                 ::platform::guestmem::repaged(stencil_base + 2 * crate::mem::PAGE, crate::mem::PAGE);
                 unsafe { lease.cancel() }.unwrap();
                 assert!(IMAGES.lock().as_ref().unwrap().by_base.get(&base).is_none_or(|keys| keys.is_empty()));
