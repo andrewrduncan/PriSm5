@@ -29,12 +29,31 @@ pub struct Amd {
     pub dev: Dev,
 }
 
+/// Linux exposes a DRM-file (client) identifier in fdinfo. Match it to a render
+/// fd already opened by Vulkan before creating our own libdrm handle.
+fn drm_client(fd: i32) -> Option<u64> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
+    info.lines().find_map(|line| line.strip_prefix("drm-client-id:").and_then(|v| v.trim().parse().ok()))
+}
+
+fn existing_render_clients(node: &str) -> Vec<u64> {
+    let Ok(fds) = std::fs::read_dir("/proc/self/fd") else { return Vec::new() };
+    fds.flatten().filter_map(|entry| {
+        if std::fs::read_link(entry.path()).ok()?.as_os_str() != std::ffi::OsStr::new(node) {
+            return None;
+        }
+        drm_client(entry.file_name().to_str()?.parse().ok()?)
+    }).collect()
+}
+
 impl Amd {
     /// Opens the render node and initialises libdrm_amdgpu. Call after the Vulkan device exists, so
     /// libdrm hands back RADV's device (same drm_file, same GPU VM).
     pub fn open(render_minor: i64) -> Result<(Amd, i32, i32), String> {
         let drm = Drm::load()?;
-        let node = std::ffi::CString::new(format!("/dev/dri/renderD{render_minor}")).unwrap();
+        let node_path = format!("/dev/dri/renderD{render_minor}");
+        let previous = existing_render_clients(&node_path);
+        let node = std::ffi::CString::new(node_path).unwrap();
         let fd = unsafe { libc::open(node.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
         if fd < 0 {
             return Err(format!("open renderD{render_minor}: {}", std::io::Error::last_os_error()));
@@ -45,8 +64,15 @@ impl Amd {
             return Err(format!("amdgpu_device_initialize {r}"));
         }
         let devfd = unsafe { (drm.amdgpu_device_get_fd)(dev) };
-        if devfd == fd {
+        if let Some(client) = drm_client(devfd).filter(|_| !previous.is_empty()) {
+            if !previous.contains(&client) {
+                return Err("libdrm's DRM client id differs from RADV's; shared GPU VM unverified".into());
+            }
+            println!("shared DRM client verified: {client}");
+        } else if devfd == fd {
             return Err("libdrm did not deduplicate to RADV's device; shared GPU VM unverified".into());
+        } else {
+            println!("DRM client id unavailable; shared VM must be confirmed with E1 BDA probe");
         }
         Ok((Amd { drm, dev }, fd, devfd))
     }
