@@ -128,6 +128,9 @@ pub struct DrmKernel {
     udmabuf: Arc<OwnedFd>,
     /// Chunks imported ahead (`Importer`), adopted at their first map.
     ready: HashMap<ChunkId, Prepared>,
+    /// Chunks whose import ahead failed: the next import of each fails at once (no import under
+    /// the VM lock) and forgets it, so a later map asks the worker again.
+    failed: std::collections::HashSet<ChunkId>,
     /// Guest-range reservation in libdrm's VA allocator (so it never hands these VAs out).
     reserved: Vec<drm::VaHandle>,
 }
@@ -159,7 +162,7 @@ impl DrmKernel {
             return Err(format!("/dev/udmabuf: {} (load the udmabuf module and give this user access)", std::io::Error::last_os_error()));
         }
         let udmabuf = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
-        Ok(DrmKernel { dev, files, bos: HashMap::new(), next: 0, generation: 0, list: None, udmabuf, ready: HashMap::new(), reserved: Vec::new() })
+        Ok(DrmKernel { dev, files, bos: HashMap::new(), next: 0, generation: 0, list: None, udmabuf, ready: HashMap::new(), failed: Default::default(), reserved: Vec::new() })
     }
 
     pub fn importer(&self) -> Importer {
@@ -178,8 +181,24 @@ impl DrmKernel {
         free_bo(&self.dev, p.bo);
     }
 
+    /// Imported ahead, or its import ahead failed: either way the worker has nothing to do.
     pub fn is_ready(&self, chunk: &ChunkId) -> bool {
-        self.ready.contains_key(chunk)
+        self.ready.contains_key(chunk) || self.failed.contains(chunk)
+    }
+
+    /// The import worker could not import `chunk`.
+    pub fn import_failed(&mut self, chunk: ChunkId) {
+        self.failed.insert(chunk);
+    }
+
+    /// Frees every chunk imported ahead that no map took (nothing queued needs them any more).
+    pub fn discard_ready(&mut self) -> usize {
+        let n = self.ready.len();
+        for (_, p) in self.ready.drain() {
+            free_bo(&self.dev, p.bo);
+        }
+        self.failed.clear();
+        n
     }
 
     /// Reserves `[base, base + size)` in libdrm's VA allocator (the general, low range).
@@ -236,6 +255,9 @@ impl DrmKernel {
 
 impl Kernel for DrmKernel {
     fn import(&mut self, chunk: ChunkId, off: u64, len: u64) -> Result<BoId, String> {
+        if self.failed.remove(&chunk) {
+            return Err(format!("import of chunk {chunk:?} failed in the import worker"));
+        }
         let p = match self.ready.remove(&chunk) {
             Some(p) => p,
             None => self.importer().prepare(chunk, off, len)?,

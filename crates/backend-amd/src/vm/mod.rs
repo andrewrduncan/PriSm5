@@ -42,6 +42,11 @@ mod manager {
         stop: bool,
         deferred: u64,
         deferred_max: usize,
+        /// Events ever queued and ever applied from the queue (`current` waits on these).
+        queued: u64,
+        applied: u64,
+        /// Chunks imported ahead that nothing took, freed.
+        discarded: u64,
     }
 
     impl Inner {
@@ -51,6 +56,20 @@ mod manager {
                 Some((sec, off)) => self.t.missing(sec, off, len).into_iter().filter(|c| !self.k.is_ready(c)).collect(),
                 None => Vec::new(),
             }
+        }
+
+        fn push(&mut self, ev: Ev) {
+            self.queue.push_back(ev);
+            self.queued += 1;
+        }
+
+        /// Whether a queued map still needs `c`.
+        fn queue_needs(&self, c: ChunkId) -> bool {
+            let size = self.t.chunk_size();
+            self.queue.iter().any(|ev| match *ev {
+                Ev::Map(_, len, Some((sec, off)), _) => sec == c.sec && off < (c.index + 1) * size && c.index * size < off + len,
+                _ => false,
+            })
         }
 
         fn apply(&mut self, ev: Ev) {
@@ -81,8 +100,11 @@ mod manager {
                 }
                 let ev = self.queue.pop_front().unwrap();
                 self.apply(ev);
+                self.applied += 1;
             }
             self.want.clear();
+            // Whatever was imported ahead and not taken is no longer needed.
+            self.discarded += self.k.discard_ready() as u64;
         }
     }
 
@@ -111,7 +133,7 @@ mod manager {
             k.reserve(guest.0, guest.1 - guest.0)?;
             let importer = k.importer();
             let inner = Arc::new((
-                Mutex::new(Inner { t: Table::new(chunk_bytes()), k, queue: VecDeque::new(), want: Vec::new(), stop: false, deferred: 0, deferred_max: 0 }),
+                Mutex::new(Inner { t: Table::new(chunk_bytes()), k, queue: VecDeque::new(), want: Vec::new(), stop: false, deferred: 0, deferred_max: 0, queued: 0, applied: 0, discarded: 0 }),
                 Condvar::new(),
             ));
             let worker = if defer_on() {
@@ -127,11 +149,22 @@ mod manager {
             self.inner.0.lock().unwrap()
         }
 
-        /// The table current: every queued event applied.
+        /// The table current: every event queued before the call applied. With the worker the
+        /// caller waits for it (the VM lock is free meanwhile: guest calls never wait for an
+        /// import); without it, it imports inline.
         fn current(&self) -> std::sync::MutexGuard<'_, Inner> {
             let mut g = self.lock();
-            if !g.queue.is_empty() {
+            if g.queue.is_empty() {
+                return g;
+            }
+            if self.worker.is_none() {
                 g.drain(true);
+                return g;
+            }
+            let target = g.queued;
+            while g.applied < target {
+                self.inner.1.notify_all();
+                g = self.inner.1.wait(g).unwrap();
             }
             g
         }
@@ -146,7 +179,7 @@ mod manager {
             let mut g = self.lock();
             let submitted = &submitted();
             if self.worker.is_some() && (!g.queue.is_empty() || !g.needs(src, len).is_empty()) {
-                g.queue.push_back(Ev::Map(va, len, src, *submitted));
+                g.push(Ev::Map(va, len, src, *submitted));
                 g.deferred += 1;
                 g.deferred_max = g.deferred_max.max(g.queue.len());
                 if g.want.is_empty() {
@@ -166,7 +199,7 @@ mod manager {
             let mut g = self.lock();
             let submitted = &submitted();
             if !g.queue.is_empty() {
-                g.queue.push_back(Ev::Unmap(va, len, *submitted));
+                g.push(Ev::Unmap(va, len, *submitted));
             } else {
                 g.t.unmapping(va, len, submitted);
             }
@@ -177,7 +210,7 @@ mod manager {
         pub fn retire(&self, completed: &TicketSet) -> usize {
             let mut g = self.lock();
             if !g.queue.is_empty() {
-                g.queue.push_back(Ev::Retire(*completed));
+                g.push(Ev::Retire(*completed));
                 return 0;
             }
             let Inner { t, k, .. } = &mut *g;
@@ -216,8 +249,8 @@ mod manager {
             let s: Stats = g.t.stats();
             let (n, bytes) = g.t.imported();
             out.push_str(&format!(
-                "vm: {n} chunks ({} MiB pinned), maps {} replaces {} clears {} imports {} releases {} failures {} map-over-live {}, deferred maps {} (queue now {}, max {})",
-                bytes >> 20, s.maps, s.replaces, s.clears, s.imports, s.releases, s.failures, s.map_over_live, g.deferred, g.queue.len(), g.deferred_max
+                "vm: {n} chunks ({} MiB pinned), maps {} replaces {} clears {} imports {} releases {} failures {} map-over-live {}, deferred maps {} (queue now {}, max {}; queued events not yet on the GPU), chunks imported ahead and discarded {}",
+                bytes >> 20, s.maps, s.replaces, s.clears, s.imports, s.releases, s.failures, s.map_over_live, g.deferred, g.queue.len(), g.deferred_max, g.discarded
             ));
         }
     }
@@ -241,6 +274,7 @@ mod manager {
                 loop {
                     if !g.queue.is_empty() {
                         g.drain(false);
+                        cv.notify_all();
                     }
                     if !g.want.is_empty() {
                         break;
@@ -252,28 +286,23 @@ mod manager {
                 }
                 (std::mem::take(&mut g.want), g.t.chunk_size())
             };
-            let mut done = Vec::new();
-            for c in want {
-                match importer.prepare(c, c.index * chunk, chunk) {
-                    Ok(p) => done.push((c, p)),
-                    // Leave it to the table's own import (it counts the failure, makes the range
-                    // unbacked): apply the event inline now.
-                    Err(_) => {
-                        let mut g = m.lock().unwrap();
-                        if let Some(ev) = g.queue.pop_front() {
-                            g.apply(ev);
-                        }
-                    }
-                }
-            }
+            let done: Vec<_> = want.into_iter().map(|c| (c, importer.prepare(c, c.index * chunk, chunk))).collect();
             let mut g = m.lock().unwrap();
-            for (c, p) in done {
-                if g.t.missing(c.sec, c.index * chunk, 1).is_empty() {
-                    g.k.discard(p); // a submit imported it inline meanwhile
-                } else {
-                    g.k.adopt(c, p);
+            for (c, r) in done {
+                match r {
+                    // Kept only for a queued map that still needs it and the table lacks.
+                    Ok(p) if g.queue_needs(c) && !g.t.missing(c.sec, c.index * chunk, 1).is_empty() => g.k.adopt(c, p),
+                    Ok(p) => {
+                        g.k.discard(p);
+                        g.discarded += 1;
+                    }
+                    // The table's import of it then fails at once (it counts the failure and
+                    // makes the range unbacked) and the queue moves on.
+                    Err(_) => g.k.import_failed(c),
                 }
             }
+            g.drain(false);
+            cv.notify_all();
         }
     }
 }
