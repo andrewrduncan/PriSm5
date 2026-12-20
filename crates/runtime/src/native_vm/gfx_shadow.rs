@@ -394,9 +394,17 @@ pub fn replace(d: DrawIn) -> bool {
         }
         Err(e) => {
             let stop = e.starts_with("STOP");
-            static NOTES: AtomicU64 = AtomicU64::new(0);
-            if stop || NOTES.fetch_add(1, Relaxed) < 16 {
-                crate::info!("native gfx replace: translated instead: {e}");
+            // The first 4 of each reason (its text up to the first '(' or digit run).
+            static NOTES: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+            let class: String = e.split('(').next().unwrap_or("").chars().filter(|c| !c.is_ascii_hexdigit() || c.is_alphabetic() && !matches!(c, 'a'..='f')).collect();
+            let seen = {
+                let mut g = NOTES.lock();
+                let n = g.get_or_insert_with(Default::default).entry(class).or_insert(0);
+                *n += 1;
+                *n
+            };
+            if stop || seen <= 4 || seen.is_power_of_two() {
+                crate::info!("native gfx replace: translated instead ({seen}x): {e}");
             }
             if stop {
                 STOPPED.store(true, Relaxed);

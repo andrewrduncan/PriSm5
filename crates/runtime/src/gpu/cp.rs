@@ -8059,7 +8059,8 @@ impl Cp {
                     let Some(e) = self.exec.as_mut() else { return false };
                     e.flush();
                     let Some(s) = surface else { return false };
-                    let Ok(t) = super::images::target(&s) else { return false };
+                    // (MEM's entry: the ordinary target bookkeeping without the TLS memo.)
+                    let Ok(t) = super::images::prepare_native_dcc_target(&s) else { return false };
                     e.claim_meta(t.key, s.meta, s.clear);
                     d.meta_idle = e.meta_idle(s.meta) || s.meta == 0;
                     crate::native_vm::gfx_shadow::replace(d)
