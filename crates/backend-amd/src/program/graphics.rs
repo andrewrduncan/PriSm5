@@ -262,11 +262,15 @@ pub struct RadvImageView<'a> {
     pub alignment: u64,
 }
 
-fn radv_texture_words(bytes: &[u8]) -> Option<[u32; 8]> {
+fn radv_descriptor_words(bytes: &[u8]) -> Option<[u32; 8]> {
     if !matches!(bytes.len(), 32 | 64) || bytes[32..].iter().any(|&b| b != 0) {
         return None;
     }
-    let words = std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+    Some(std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())))
+}
+
+fn radv_texture_words(bytes: &[u8]) -> Option<[u32; 8]> {
+    let words = radv_descriptor_words(bytes)?;
     // Ordinary non-MSAA image types. No sparse, big-page, DCC or auxiliary
     // metadata addressing; these would need more than a base relocation.
     if !matches!(words[3] >> 28, 8..=13) || words[1] & (1 << 15) != 0
@@ -283,15 +287,19 @@ fn radv_texture_words(bytes: &[u8]) -> Option<[u32; 8]> {
 /// base view catches descriptors that point at a different allocation offset.
 /// GFX12 compression/page-table semantics require a separate proof.
 pub fn relocate_radv_image_view(gfx: GfxLevel, view: RadvImageView<'_>) -> Option<[u32; 8]> {
-    if !matches!(gfx, GfxLevel::Gfx11 | GfxLevel::Gfx11_5)
-        || view.alignment < 4096 || !view.alignment.is_power_of_two()
+    if !matches!(gfx, GfxLevel::Gfx11 | GfxLevel::Gfx11_5) {
+        return None;
+    }
+    relocate_radv_words(view, 4096, radv_texture_words(view.descriptor)?, radv_texture_words(view.allocation_descriptor)?)
+}
+
+fn relocate_radv_words(view: RadvImageView<'_>, min_alignment: u64, mut descriptor: [u32; 8], base: [u32; 8]) -> Option<[u32; 8]> {
+    if view.alignment < min_alignment || !view.alignment.is_power_of_two()
         || view.va == 0 || view.va % view.alignment != 0 || !matches!(view.va >> 48, 0 | 0xffff)
         || view.size == 0 || view.va.checked_add(view.size).is_none()
     {
         return None;
     }
-    let mut descriptor = radv_texture_words(view.descriptor)?;
-    let base = radv_texture_words(view.allocation_descriptor)?;
     let address = |t: &[u32; 8]| ((u64::from(t[1] & 0xff) << 32) | u64::from(t[0])) << 8;
     let source = address(&descriptor);
     if source == 0 || source % view.alignment != 0 || source != address(&base) {
@@ -300,6 +308,34 @@ pub fn relocate_radv_image_view(gfx: GfxLevel, view: RadvImageView<'_>) -> Optio
     descriptor[0] = (view.va >> 8) as u32;
     descriptor[1] = (descriptor[1] & !0xff) | ((view.va >> 40) as u32 & 0xff);
     Some(descriptor)
+}
+
+/// Relocate the GFX12 read-only BC1_UNORM, 2D SW_MODE 1 class calibrated by
+/// the stock RADV native-queue sample of three exported mip views. The caller
+/// proves the dedicated OPAQUE_FD import retains the originating BO's GFX12
+/// compression PTE semantics, and that this view is used only for sampling.
+/// There is no separate metadata pointer: preserve the actual compression
+/// configuration and all view fields. Other GFX12 classes need their own proof.
+pub fn relocate_gfx12_sampled_radv_image_view(view: RadvImageView<'_>) -> Option<[u32; 8]> {
+    let words = |bytes: &[u8]| -> Option<[u32; 8]> {
+        let t = radv_descriptor_words(bytes)?;
+        // GFX12 FORMAT BC1_UNORM (109), TYPE 2D (9), SW_MODE 1.
+        // The actual hardware descriptor uses compression PTEs for reads,
+        // with no write compression or alternative compression access mode.
+        if (t[1] >> 17) & 0xff != 109 || t[3] >> 28 != 9 || (t[3] >> 20) & 31 != 1
+            || t[6] & (1 << 21) == 0 || t[6] & ((1 << 20) | (3 << 22) | (0xff << 24)) != 0
+            || t[7] != 0
+        {
+            return None;
+        }
+        Some(t)
+    };
+    let descriptor = words(view.descriptor)?;
+    let base = words(view.allocation_descriptor)?;
+    if (base[1] >> 25) & 31 != 0 || descriptor[6] != base[6] {
+        return None;
+    }
+    relocate_radv_words(view, 256, descriptor, base)
 }
 
 #[cfg(test)]
@@ -342,6 +378,30 @@ mod tests {
         assert_eq!(relocate_radv_image_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &auxiliary, ..view }), Some(expected));
         auxiliary[32] = 1;
         assert!(relocate_radv_image_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &auxiliary, ..view }).is_none());
+    }
+
+    #[test]
+    fn gfx12_sampled_bc1_relocation_preserves_compression_and_mips() {
+        // Actual 6866d656 gfx1201 native-queue BC1 stock view calibration.
+        let base = [0x01000400u32, 0xc0da2080, 0x0001c001, 0x90100fac, 0, 0x00400000, 0x00248000, 0];
+        let mut mip = base;
+        mip[1] = 0xc4da2080;
+        mip[3] = 0x90110fac;
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let base_bytes = bytes(base);
+        let mip_bytes = bytes(mip);
+        let view = RadvImageView { descriptor: &mip_bytes, allocation_descriptor: &base_bytes, va: 0xffff8000_01000000, size: 768, alignment: 256 };
+        let mut expected = mip;
+        expected[0] = (view.va >> 8) as u32;
+        expected[1] = (expected[1] & !0xff) | ((view.va >> 40) as u32 & 0xff);
+        assert_eq!(relocate_gfx12_sampled_radv_image_view(view), Some(expected));
+        assert!(relocate_radv_image_view(GfxLevel::Gfx12, view).is_none());
+        assert!(relocate_gfx12_sampled_radv_image_view(RadvImageView { va: view.va + 1, ..view }).is_none());
+        for (word, bits) in [(0, 16), (1, 1 << 17), (3, 1 << 20), (6, 1 << 20), (6, 1 << 21), (6, 1 << 22), (7, 1)] {
+            let mut bad = mip;
+            bad[word] ^= bits;
+            assert!(relocate_gfx12_sampled_radv_image_view(RadvImageView { descriptor: &bytes(bad), ..view }).is_none());
+        }
     }
 
     #[test]
