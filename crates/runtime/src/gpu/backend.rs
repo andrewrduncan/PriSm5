@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use super::{dmempool, exec, present};
 
 pub(super) mod immediate;
+#[cfg(target_os = "linux")]
+pub(crate) mod native;
 
 /// Immediate recording is statically dispatched on every command. The concrete queue also
 /// owns the Vulkan recording strategy (held work, promises, deferred submissions).
@@ -34,11 +36,58 @@ impl VulkanBackend {
 }
 
 static VULKAN: VulkanBackend = VulkanBackend::new();
+/// The process's backend once one other than Vulkan was selected (`native::select`).
+static ACTIVE: OnceLock<&'static dyn Backend> = OnceLock::new();
 
-/// Runtime startup validates DS_BACKEND before launching any guest code. Vulkan is the only
-/// available engine at M5. This also serves memory notifications before the GPU is opened.
+/// The process's backend: Vulkan unless `DS_BACKEND` selected another at start (after the Vulkan
+/// device exists, before the title's GPU work). Vulkan also serves memory notifications before.
 #[inline]
-pub fn active() -> &'static dyn Backend { &VULKAN }
+pub fn active() -> &'static dyn Backend {
+    match ACTIVE.get() {
+        Some(b) => *b,
+        None => &VULKAN,
+    }
+}
+
+/// The backend another than Vulkan when one was selected (`on_backend!`).
+#[inline]
+pub fn installed() -> Option<&'static dyn Backend> {
+    ACTIVE.get().copied()
+}
+
+/// The Vulkan backend as its own type: calls on it are direct (`on_backend!`).
+#[inline]
+pub fn vulkan() -> &'static VulkanBackend {
+    &VULKAN
+}
+
+/// `on_backend!(b => b.host_wrote(r))`: the call on the process's backend, with the default
+/// (Vulkan) called directly rather than through the trait object, for hot call sites.
+macro_rules! on_backend {
+    ($b:ident => $e:expr) => {
+        match $crate::gpu::backend::installed() {
+            Some($b) => $e,
+            None => {
+                let $b = $crate::gpu::backend::vulkan();
+                $e
+            }
+        }
+    };
+}
+pub(crate) use on_backend;
+
+/// Whether the native backend runs this process.
+pub fn native() -> bool {
+    ACTIVE.get().is_some_and(|b| b.caps().backend == BackendKind::Native)
+}
+
+/// Makes `b` the process's backend, once.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn install(b: &'static dyn Backend) {
+    if ACTIVE.set(b).is_err() {
+        panic!("the GPU backend was selected twice");
+    }
+}
 
 impl Backend for VulkanBackend {
     fn caps(&self) -> &Caps {

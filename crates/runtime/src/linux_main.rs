@@ -116,10 +116,10 @@ unsafe impl std::alloc::GlobalAlloc for Counted {
 static ALLOCATOR: Counted = Counted;
 
 fn main() {
-    // Until the native engine is installed, auto and Vulkan preserve the existing path.
-    // An explicit native request must fail before any guest initialization.
-    if let Err(e) = gpu_backend::select(std::env::var("DS_BACKEND").ok().as_deref(), None) {
-        eprintln!("{e}");
+    // DS_BACKEND: checked here, before any guest initialization; the native backend is opened
+    // once the Vulkan device exists (`gpu::backend::native::select`), before the title's GPU work.
+    if let Some(v) = std::env::var("DS_BACKEND").ok().filter(|v| !matches!(v.as_str(), "vulkan" | "native" | "auto")) {
+        eprintln!("invalid DS_BACKEND={v}, expected vulkan, native or auto");
         std::process::exit(1);
     }
     // Before any thread is pinned: the process's CPUs (`os::launch_cpu_mask`).
@@ -429,11 +429,27 @@ fn run() -> Result<(), String> {
     info!("Linux whole-run recording: {}", gpu::par::whole_run());
     info!("Linux recording quick wins: tsc={} static_bind={}", gpu::record_opts::tsc(), gpu::record_opts::static_bind());
     if offscreen { gpu::tune::set("headless_present", 0); }
+    if (headless || load_only) && std::env::var("DS_BACKEND").ok().as_deref() == Some("native") {
+        eprintln!("DS_BACKEND=native: needs the GPU (not --headless or a load-only run)");
+        std::process::exit(3);
+    }
     if !headless && !load_only {
         // SDL instance extensions and surfaces must be obtained on this thread, before HLE
         // workers can initialize Vulkan. Offscreen flips use the same GPU image readback as
         // Windows captures; they never acquire a hidden Wayland swapchain image.
         crate::gpu::hal::init()?;
+        crate::native_vm::init();
+        let backend = std::env::var("DS_BACKEND").ok();
+        let harness = run_dispatch.is_some() || conformance || e2_spec.is_some() || compile_bench.is_some() || pb_check.is_some();
+        if harness && backend.as_deref() == Some("native") {
+            // (These run through the Vulkan executor directly; the native harness is `--e2-spec`
+            // with DS_E2_NATIVE=1.)
+            eprintln!("DS_BACKEND=native: not for --run-dispatch, --conformance, --e2-spec, --compile-bench or the pipeline check");
+            std::process::exit(3);
+        }
+        if !harness {
+            crate::gpu::backend::native::select(backend.as_deref());
+        }
         start_freeze_watch();
         if !offscreen { gpu::present::init("PriSm5 - Demon's Souls")?; }
         else {

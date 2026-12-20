@@ -21,7 +21,8 @@ const LONGEST: usize = 1 << 12;
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if std::env::var("DS_WORK_LISTS").ok().as_deref() != Some("1") {
+        // (The native backend runs on work lists only, ARCH-SPEC §13.)
+        if std::env::var("DS_WORK_LISTS").ok().as_deref() != Some("1") && !super::backend::native() {
             return false;
         }
         let b = super::backend::active();
