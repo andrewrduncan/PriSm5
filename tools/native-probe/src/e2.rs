@@ -113,6 +113,10 @@ fn fill(buf: &mut [u8], seed: u64) {
 struct EmuMem {
     regions: Vec<(u64, Vec<u8>)>,
     unmapped_reads: u64,
+    unmapped_writes: u64,
+    unsupported_texels: u64,
+    writes_to_patched_data: u64,
+    skip: Vec<(u64, u64)>,
     prt_reads: u64,
     prt: Vec<(u64, u64)>,
 }
@@ -150,17 +154,25 @@ impl rdna::emu::Env for EmuMem {
         }
     }
     fn write(&mut self, addr: u64, data: &[u8]) {
+        if self.skip.iter().any(|&(va, size)| addr < va + size && va < addr.saturating_add(data.len() as u64)) {
+            self.writes_to_patched_data += 1;
+        }
         if self.prt.iter().any(|&(va, size)| addr < va + size && va < addr.saturating_add(data.len() as u64)) {
             return;
         }
         if let Some((b, o)) = self.find(addr, data.len()) {
             b[o..o + data.len()].copy_from_slice(data);
+        } else {
+            self.unmapped_writes += 1;
         }
     }
     fn texel(&mut self, _t: &[u32; 8], _x: u32, _y: u32, _z: u32, _l: u32) -> Option<[u32; 4]> {
+        self.unsupported_texels += 1;
         None
     }
-    fn store_texel(&mut self, _t: &[u32; 8], _x: u32, _y: u32, _z: u32, _l: u32, _raw: [u32; 4]) {}
+    fn store_texel(&mut self, _t: &[u32; 8], _x: u32, _y: u32, _z: u32, _l: u32, _raw: [u32; 4]) {
+        self.unsupported_texels += 1;
+    }
 }
 
 // PM4
@@ -364,7 +376,8 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     };
     // Emulator copy (guest descriptors), taken before the host descriptors go in.
     let mut emu = EmuMem {
-        regions: Vec::new(), unmapped_reads: 0, prt_reads: 0,
+        regions: Vec::new(), unmapped_reads: 0, unmapped_writes: 0,
+        unsupported_texels: 0, writes_to_patched_data: 0, skip: Vec::new(), prt_reads: 0,
         prt: spec.regions.iter().filter(|r| r.kind == "prt").map(|r| (r.va, r.size)).collect(),
     };
     for m in &maps {
@@ -385,11 +398,31 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         b[o..o + guest_code.len()].copy_from_slice(&guest_code);
     }
     skip.push((spec.code_va, host_code.len().max(guest_code.len()) as u64));
+    emu.skip = skip.clone();
+    // Host descriptors and executable bytes differ from the guest encoding, but must
+    // remain unchanged during the checked dispatch. Save final host patch bytes.
+    let host_patched: Vec<Vec<u8>> = skip.iter().map(|&(va, len)| unsafe {
+        std::slice::from_raw_parts(at(va, len as usize), len as usize).to_vec()
+    }).collect();
 
     let translated = std::env::var("E2_VK").ok().map(|path| read_reference(&path, &spec, initial_hash(&spec, &emu))).transpose()?;
     // 2. Reference: rdna::emu over every workgroup (E2_NO_EMU=1: none; image programs, whose
     // texels the emulator's memory does not model: the translated path's memory is the reference)
     let no_emu = std::env::var("E2_NO_EMU").is_ok();
+    if let (true, Some(reference)) = (no_emu, &translated) {
+        for ((va, initial), output) in emu.regions.iter().zip(reference) {
+            for &(start, len) in &skip {
+                let lo = start.max(*va);
+                let hi = (start + len).min(*va + initial.len() as u64);
+                if lo < hi {
+                    let range = (lo - *va) as usize..(hi - *va) as usize;
+                    if initial[range.clone()] != output[range] {
+                        return Err(format!("Vulkan reference writes patched descriptor or code range {lo:#x}..{hi:#x}; equivalence unproven"));
+                    }
+                }
+            }
+        }
+    }
     let words: Vec<u32> = guest_code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let insts = rdna::decode_program(&words).map_err(|e| format!("decode: {e:?}"))?;
     let t0 = std::time::Instant::now();
@@ -434,8 +467,8 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         }
     }
     println!("emu: {} groups in {:.2} s ({} unmapped reads, {} expected PRT reads)", spec.groups.iter().product::<u32>(), t0.elapsed().as_secs_f64(), emu.unmapped_reads, emu.prt_reads);
-    if emu.unmapped_reads != 0 {
-        return Err("emulator read unmapped memory; refusing native dispatch".into());
+    if emu.unmapped_reads != 0 || emu.unmapped_writes != 0 || emu.unsupported_texels != 0 || emu.writes_to_patched_data != 0 {
+        return Err(format!("incomplete emulator oracle: {} unmapped reads, {} unmapped writes, {} unsupported texel accesses, {} writes to patched data/code; refusing native dispatch", emu.unmapped_reads, emu.unmapped_writes, emu.unsupported_texels, emu.writes_to_patched_data));
     }
 
     // E2_VK=<spec>.vk.bin (prism5 --e2-spec): the translated path's memory after its first run,
@@ -555,6 +588,12 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     }
     let first = submit(&amd)?;
     let fault1 = amd.fault();
+    for (&(va, len), initial) in skip.iter().zip(&host_patched) {
+        let now = unsafe { std::slice::from_raw_parts(at(va, len as usize), len as usize) };
+        if now != initial {
+            return Err(format!("native dispatch changed patched descriptor or code bytes at {va:#x}; stopping before repeats"));
+        }
+    }
     // Without the emulator the reference is the translated path's memory after its first run
     // (E2_VK, `prism5 --e2-spec`): same inputs, its own execution of the guest program.
     let checked = !no_emu || translated.is_some();
