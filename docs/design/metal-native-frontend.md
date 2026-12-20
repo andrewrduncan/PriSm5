@@ -143,3 +143,37 @@ The savings overlap; 1 + 3 + 4 together are the route to ~16 ms.
   write. Going through them needs those reads served from the planned values (a symbolic label
   map) for every read kind, not only WAIT_REG_MEM. Revisit after steps 3/4 shrink per-command
   cost.
+
+## How DeS builds its frame (census `DS_CB_STRUCTURE=1`, branch `recomp-cbs-census`, 2026-12-20)
+
+Per gameplay frame (three frames, nearly identical):
+
+- **Graphics queue:** 22 separate `sceAgcDriverSubmitDcb` submissions, ~6460 draws and ~3060
+  dispatches in all.
+  - Each submission is built mostly by one job thread (CPU1, CPU3, CPU5, CPU6, ...); the
+    submits themselves come from job threads.
+  - The big ones hold 1719, 1378, 1016, 652, 456, 407 and 359 draws, plus one with 1793
+    dispatches.
+- **Compute rings 0x20-0x50:** 3-4 submissions each, all self-contained in register state.
+  0x50 holds 1192 dispatches.
+- **State crossing graphics submissions** is small and fixed:
+  - ~70 registers: SH 0xA0-0xAB (every draw), SH 0x244-0x24F (every dispatch), UC 0x24A;
+  - no submission begins with a full state block.
+- **Labels:** within a submission 3-5 waits and a few flushes (event 0x7 / 0x10). Per frame,
+  ~290 waits are on labels written in the same submission and ~80-140 on labels written in
+  another submission or on another queue.
+
+So the frame is about 22 large, mostly independent pieces, each built on its own thread.
+What links them is a small inherited register block and ~100 cross-piece label waits.
+
+**Direction: submission-parallel translation.**
+- Each submission is translated to Metal on its own worker as soon as it is submitted. Its
+  inherited registers come from the previous submission's walked end state, checked at its
+  turn, as `par::commit` checks chunks today.
+- Waits on labels the same submission wrote become in-order GPU barriers (one queue).
+- Waits on labels from other submissions or queues become GPU-side waits (Metal events signalled
+  by the writer's promise), not CPU stalls.
+- Only packets whose values the CP itself must read (COND_EXEC, indirect arguments not resolved
+  on the GPU, CP reads of labels) keep a CPU-side dependency.
+- Per-title knowledge, if needed: which inherited registers are frame-constant, from the
+  title's frame setup code (hook).
