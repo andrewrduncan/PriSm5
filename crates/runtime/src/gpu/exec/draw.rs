@@ -2232,7 +2232,7 @@ fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, pu
     let p = graphics_pipeline(key, hkey, vs, ps, push_mode)?;
     // What a later session makes ahead when the title creates these
     // shaders' objects (`gpu::precompile`).
-    if super::super::tune::precompile() > 0 {
+    if super::super::tune::precompile() > 0 || super::super::precompile::tr_ahead_wanted() {
         let state = GfxState { rect: key.rect_gs.is_some(), colors: key.colors, blend: key.blend, masks: key.masks, depth: key.depth, topology_class: key.topology_class, depth_clamp: key.depth_clamp, fill: key.fill };
         super::super::precompile::learn_gfx(vs, ps, &state);
     }

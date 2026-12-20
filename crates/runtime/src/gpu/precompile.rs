@@ -247,6 +247,13 @@ static TR_AHEAD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// the store is new or not): on, GTA VI's boot (v191z, c191) translated 2,650 compute programs
 /// in 234 s of the workers and queued 1.2 GB of store writes while the title loaded, and its
 /// loading screen lasted ~55 s longer; translations ahead need their writes paced first.
+/// `DS_TR_AHEAD` set (1 or 2): graphics pipelines are learned with their programs' code also
+/// while `precompile` is 0 (`exec::draw`), for the translations ahead of a later new store.
+pub fn tr_ahead_wanted() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| matches!(std::env::var("DS_TR_AHEAD").ok().as_deref(), Some("1" | "2")))
+}
+
 pub fn translate_ahead() {
     let env = std::env::var("DS_TR_AHEAD").ok();
     let on = match env.as_deref() {
@@ -1119,10 +1126,12 @@ pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&sup
     if new {
         STATS[LEARNT].fetch_add(1, Ordering::Relaxed);
         store_line(&format_gfx(&r));
-        keep_code(vs.1, vs_hash);
-        if let Some(p) = ps {
-            keep_code(p.1, ps_hash);
-        }
+    }
+    // (A recipe learned before its programs' code was kept, GTA VI's 2,396 of them, keeps it
+    // now: `translate_ahead` and `early` make only recipes whose code is there.)
+    keep_code(vs.1, vs_hash);
+    if let Some(p) = ps {
+        keep_code(p.1, ps_hash);
     }
 }
 
