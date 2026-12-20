@@ -770,6 +770,12 @@ pub fn shutdown(code: i32) -> ! {
 
 
 fn main() {
+    // Until the native engine is installed, auto and Vulkan preserve the existing path.
+    // An explicit native request must fail before any guest initialization.
+    if let Err(e) = gpu_backend::select(std::env::var("DS_BACKEND").ok().as_deref(), None) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
     // `--probe-streamline <dir>`: a start's separate check that Streamline loads (`gpu::upscale::
     // probe_streamline`), before anything else: no log, no window, no error popups.
     {

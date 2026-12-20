@@ -150,3 +150,29 @@ mod tests {
         assert_eq!(set.tickets(), &[Ticket { queue: QueueId(1), seq: 6 }, Ticket { queue: QueueId(2), seq: 7 }]);
     }
 }
+
+/// Whole-process selection before a guest starts. Mixed routing needs shared GPU addresses
+/// and is deliberately deferred to M7a. The M5 native engine is unavailable.
+pub fn select(request: Option<&str>, native: Option<&Caps>) -> Result<BackendKind, String> {
+    match request.unwrap_or("auto") {
+        "vulkan" => Ok(BackendKind::Vulkan),
+        "auto" => Ok(if native.is_some_and(|c| c.available) { BackendKind::Native } else { BackendKind::Vulkan }),
+        "native" if native.is_some_and(|c| c.available) => Ok(BackendKind::Native),
+        "native" => Err("DS_BACKEND=native: native AMD backend is not available in this build".into()),
+        value => Err(format!("invalid DS_BACKEND={value}, expected vulkan, native or auto")),
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_native_refuses_explicit_selection() {
+        assert_eq!(select(None, None), Ok(BackendKind::Vulkan));
+        assert_eq!(select(Some("auto"), None), Ok(BackendKind::Vulkan));
+        assert_eq!(select(Some("vulkan"), None), Ok(BackendKind::Vulkan));
+        assert!(select(Some("native"), None).is_err());
+        assert!(select(Some("unknown"), None).is_err());
+    }
+}
