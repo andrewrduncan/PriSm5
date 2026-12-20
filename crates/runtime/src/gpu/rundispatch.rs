@@ -488,7 +488,13 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
     let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let num = |v: &serde_json::Value| v.as_u64().ok_or_else(|| format!("not a number: {v}"));
     let arr = |k: &str| j[k].as_array().cloned().ok_or_else(|| format!("spec: no {k}"));
-    let unhex = |s: &str| -> Vec<u8> { (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or(0)).collect() };
+    let unhex = |s: &str| -> Result<Vec<u8>, String> {
+        if !s.is_ascii() || s.len() % 2 != 0 {
+            return Err("spec: code must consist of hex byte pairs".into());
+        }
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16)
+            .map_err(|_| "spec: invalid hex byte".to_owned())).collect()
+    };
     let code_va = num(&j["code_va"])?;
     let rsrc1 = num(&j["rsrc1"])? as u32;
     let rsrc2 = num(&j["rsrc2"])? as u32;
@@ -496,10 +502,21 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
     let user: Vec<u32> = arr("user")?.iter().map(|v| num(v).map(|x| x as u32)).collect::<Result<_, _>>()?;
     let groups: Vec<u32> = arr("groups")?.iter().map(|v| num(v).map(|x| x as u32)).collect::<Result<_, _>>()?;
     let threads: Vec<u32> = arr("threads")?.iter().map(|v| num(v).map(|x| x as u32)).collect::<Result<_, _>>()?;
+    if groups.len() != 3 || threads.len() != 3 || user.len() > 16 {
+        return Err("spec: expected three group and thread dimensions and at most 16 user words".into());
+    }
+    let small_max = std::env::var("E2_SMALL_MAX").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(16);
+    if !(1..=255).contains(&small_max) {
+        return Err("E2_SMALL_MAX must be in 1..=255".into());
+    }
     let mut regions: Vec<(u64, u64)> = Vec::new();
     let prot = mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
     for (i, r) in arr("regions")?.iter().enumerate() {
         let (va, size) = (num(&r["va"])?, num(&r["size"])?);
+        let end = va.checked_add(size).ok_or("spec: region end overflow")?;
+        if size == 0 || size > isize::MAX as u64 || regions.iter().any(|&(lo, len)| va < lo + len && lo < end) {
+            return Err(format!("spec: invalid or overlapping region {va:#x}+{size:#x}"));
+        }
         mem::MEM.lock().map(va, size, mem::VmaKind::Internal, prot, 0, 0, "e2-spec region").map_err(|e| format!("region {va:#x}+{size:#x}: {e:?}"))?;
         let s = unsafe { std::slice::from_raw_parts_mut(va as *mut u8, size as usize) };
         if r["kind"].as_str() == Some("code") {
@@ -509,12 +526,21 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
         }
         regions.push((va, size));
     }
+    let mapped = |va: u64, len: usize| {
+        va.checked_add(len as u64).is_some_and(|end| regions.iter().any(|&(lo, size)| va >= lo && end <= lo + size))
+    };
     for p in arr("patches")? {
         let va = num(&p["va"])?;
         let w: Vec<u32> = p["guest"].as_array().ok_or("patch without guest words")?.iter().map(|v| num(v).map(|x| x as u32)).collect::<Result<_, _>>()?;
+        if va % 4 != 0 || !mapped(va, w.len() * 4) {
+            return Err(format!("spec: patch outside a mapped region or unaligned at {va:#x}"));
+        }
         unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), va as *mut u32, w.len()) };
     }
-    let code = unhex(j["guest_code"].as_str().ok_or("spec: no guest_code")?);
+    let code = unhex(j["guest_code"].as_str().ok_or("spec: no guest_code")?)?;
+    if code.is_empty() || code.len() % 4 != 0 || code_va % 256 != 0 || !mapped(code_va, code.len()) {
+        return Err("spec: invalid guest program address or length".into());
+    }
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), code_va as *mut u8, code.len()) };
     // (Programs read tables and pointers at addresses they compute: every page in the guest page
     // table, as a title's pages get there once a read misses.)

@@ -278,6 +278,9 @@ fn run() -> Result<(), String> {
     if precompile.is_some() && (headless || load_only || relay) { return Err("--precompile-all requires the GPU and cannot be combined with --headless, --load-only or --relay-newgame".into()); }
     if compile_bench.is_some() && (headless || load_only || relay || precompile.is_some()) { return Err("--compile-bench requires the GPU and runs alone".into()); }
     if (run_dispatch.is_some() || conformance || bvh_check.is_some() || dispatch_bench) && (headless || load_only || relay || precompile.is_some() || compile_bench.is_some()) { return Err("--run-dispatch, --conformance, --bvh-check and --dispatch-bench require the GPU and run alone".into()); }
+    if e2_spec.is_some() && (headless || load_only || relay || precompile.is_some() || pb_check.is_some() || compile_bench.is_some() || run_dispatch.is_some() || conformance || bvh_check.is_some() || dispatch_bench) {
+        return Err("--e2-spec requires the GPU and runs alone".into());
+    }
     if precompile.is_some() || pb_check.is_some() || compile_bench.is_some() || run_dispatch.is_some() || conformance || e2_spec.is_some() || bvh_check.is_some() || dispatch_bench { offscreen = true; }
     if offscreen && headless { return Err("--offscreen and --headless are mutually exclusive".into()); }
     if offscreen { unsafe { std::env::set_var("DS_LINUX_HIDDEN", "1"); } }
