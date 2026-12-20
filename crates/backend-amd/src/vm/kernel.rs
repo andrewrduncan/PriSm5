@@ -38,8 +38,51 @@ pub struct Importer {
     udmabuf: Arc<OwnedFd>,
 }
 
+/// Section pages imported chunks pin, by BO: (section, offset, length). A leaf lock. The process
+/// reads it before it punches holes in section files (`pinned_ranges`): a pinned page punched out
+/// would stay the GPU's while the CPU gets a new one.
+type Pins = HashMap<usize, (Section, u64, u64)>;
+static PINNED: std::sync::Mutex<Option<Pins>> = std::sync::Mutex::new(None);
+/// Runs an import (the pinning and its entry in `PINNED`) with the process's hole punching shut
+/// out (`set_pin_guard`); by default it just runs it.
+static PIN_GUARD: std::sync::OnceLock<fn(&mut dyn FnMut())> = std::sync::OnceLock::new();
+
+/// Section ranges imported chunks pin now (and any import in progress has finished first if the
+/// caller holds what `set_pin_guard`'s function takes).
+pub fn pinned_ranges() -> Vec<(Section, u64, u64)> {
+    PINNED.lock().unwrap().as_ref().map_or_else(Vec::new, |m| m.values().copied().collect())
+}
+
+/// `guard(f)` must run `f` while the process does not punch holes in section files.
+pub fn set_pin_guard(guard: fn(&mut dyn FnMut())) {
+    let _ = PIN_GUARD.set(guard);
+}
+
+fn unpin(bo: Bo) {
+    if let Some(m) = PINNED.lock().unwrap().as_mut() {
+        m.remove(&(bo as usize));
+    }
+}
+
+/// Frees an imported chunk's BO and its pin entry.
+fn free_bo(dev: &Device, bo: Bo) {
+    // SAFETY: the caller owns the BO and nothing maps it any more.
+    unsafe { (dev.drm.f.amdgpu_bo_free)(bo) };
+    unpin(bo);
+}
+
 impl Importer {
     pub fn prepare(&self, chunk: ChunkId, off: u64, len: u64) -> Result<Prepared, String> {
+        let mut out = Err(String::new());
+        let mut f = || out = self.prepare_pinned(chunk, off, len);
+        match PIN_GUARD.get() {
+            Some(g) => g(&mut f),
+            None => f(),
+        }
+        out
+    }
+
+    fn prepare_pinned(&self, chunk: ChunkId, off: u64, len: u64) -> Result<Prepared, String> {
         let memfd = self.files.fd(chunk.sec).ok_or_else(|| format!("no file for section {:?}", chunk.sec))?;
         let len = len.min(self.files.size(chunk.sec).saturating_sub(off));
         if len == 0 {
@@ -59,6 +102,7 @@ impl Importer {
             unsafe { (self.dev.drm.f.amdgpu_bo_free)(res.buf_handle) };
             return Err(format!("KMS handle of chunk {chunk:?}: {}", drm::errno_text(r)));
         }
+        PINNED.lock().unwrap().get_or_insert_with(HashMap::new).insert(res.buf_handle as usize, (chunk.sec, off, len));
         Ok(Prepared { bo: res.buf_handle, kms })
     }
 }
@@ -125,13 +169,13 @@ impl DrmKernel {
     /// Hands a chunk imported ahead to the kernel; its first map adopts it.
     pub fn adopt(&mut self, chunk: ChunkId, p: Prepared) {
         if let Some(old) = self.ready.insert(chunk, p) {
-            unsafe { (self.dev.drm.f.amdgpu_bo_free)(old.bo) };
+            free_bo(&self.dev, old.bo);
         }
     }
 
     /// Frees a chunk imported ahead that is no longer wanted (imported inline meanwhile).
     pub fn discard(&mut self, p: Prepared) {
-        unsafe { (self.dev.drm.f.amdgpu_bo_free)(p.bo) };
+        free_bo(&self.dev, p.bo);
     }
 
     pub fn is_ready(&self, chunk: &ChunkId) -> bool {
@@ -204,8 +248,8 @@ impl Kernel for DrmKernel {
 
     fn release(&mut self, bo: BoId) {
         if let Some(b) = self.bos.remove(&bo) {
-            // SAFETY: no mapping uses it (the table's rule); in-flight submits hold kernel refs.
-            unsafe { (self.dev.drm.f.amdgpu_bo_free)(b.bo) };
+            // No mapping uses it (the table's rule); in-flight submits hold kernel refs.
+            free_bo(&self.dev, b.bo);
             self.generation += 1;
         }
     }
@@ -226,10 +270,10 @@ impl Drop for DrmKernel {
             unsafe { (self.dev.drm.f.amdgpu_bo_list_destroy_raw)(self.dev.dev, h) };
         }
         for (_, b) in self.bos.drain() {
-            unsafe { (self.dev.drm.f.amdgpu_bo_free)(b.bo) };
+            free_bo(&self.dev, b.bo);
         }
         for (_, p) in self.ready.drain() {
-            unsafe { (self.dev.drm.f.amdgpu_bo_free)(p.bo) };
+            free_bo(&self.dev, p.bo);
         }
         for h in self.reserved.drain(..) {
             unsafe { (self.dev.drm.f.amdgpu_va_range_free)(h) };

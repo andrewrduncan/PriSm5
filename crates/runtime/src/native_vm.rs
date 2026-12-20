@@ -81,7 +81,28 @@ pub fn init() {
     crate::info!("native VM mirror: started; {n} existing mappings mirrored in {:.1} ms ({unbacked} bytes unbacked); {s}", t0.elapsed().as_secs_f64() * 1e3);
 }
 
+/// The section ranges the mirror's chunks pin, as (device, inode, from, to) of the section files:
+/// `give_back` must not punch them out (the GPU would keep the old pages).
+pub fn pins() -> Vec<(u64, u64, u64, u64)> {
+    if !matches!(MIRROR.get(), Some(Some(_))) {
+        return Vec::new();
+    }
+    let id = |s: Section| {
+        let fd = Sections.fd(s)?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: valid fd and out pointer.
+        (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev as u64, st.st_ino as u64))
+    };
+    let ids = [id(Section(0)), id(Section(1))];
+    backend_amd::vm::kernel::pinned_ranges()
+        .into_iter()
+        .filter_map(|(s, off, len)| ids.get(s.0 as usize).copied().flatten().map(|(d, i)| (d, i, off, off + len)))
+        .collect()
+}
+
 fn start() -> Result<Mirror, String> {
+    // Chunk imports pin section pages: shut out `give_back` while they do.
+    backend_amd::vm::kernel::set_pin_guard(crate::gpu::vk::hostmem::dmabuf::with_pinning);
     if !crate::sections::on() {
         return Err("sections are off (guest memory is not file-backed)".into());
     }
@@ -167,5 +188,6 @@ pub fn status() -> String {
         STATS[4].load(Relaxed)
     );
     m.vm.status(&mut s);
+    s.push_str(&format!("; {} chunks pinned against give_back", backend_amd::vm::kernel::pinned_ranges().len()));
     s
 }
