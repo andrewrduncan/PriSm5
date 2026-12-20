@@ -135,6 +135,31 @@ pub trait VmObserver: Send + Sync {
     fn write_epoch(&self) -> u64;
     fn frame(&self) -> u64;
 
+    // Runtime live tuning remains the source of these policies during the R-equal move.
+    fn readability_map(&self) -> bool;
+    fn mapping_range_cache(&self) -> bool;
+    fn check_readability_map(&self) -> bool;
+    fn note_readability_check(&self, base: u64, len: u64, map: bool, table: bool);
+    fn probe_write_watch(&self) -> bool;
+    fn repaged_check_first(&self) -> bool;
+
+    /// Legacy mixed-view copy-out wait. Returns the batch that timed out, if any.
+    /// This remains outside synchronous mapping-event delivery.
+    fn wait_private_copy(&self, base: u64, len: u64) -> Option<u64>;
+
+    type Timer;
+    fn timer_start(&self) -> Self::Timer;
+    fn timer_elapsed(&self, timer: &Self::Timer) -> std::time::Duration;
+    fn placement_probe_start(&self) -> Option<std::time::Instant>;
+    fn placement_probe_end(&self, started: Option<std::time::Instant>);
+    fn traced(&self, start: u64, end: u64) -> Option<u64>;
+    fn trace_event(&self, page: u64, message: &str);
+    fn note_memory_hitch(&self, started: std::time::Instant, message: impl FnOnce() -> String);
+    fn note_reader_wait(&self, us: u64, at: &'static std::panic::Location<'static>);
+    fn log_device_memory(&self);
+    fn view_census(&self) -> String;
+    fn describe_tracking(&self, base: u64, len: u64) -> String;
+
     fn mapped(&self, event: MapEvent<'_>);
     fn unmapping(&self, event: MapEvent<'_>);
     fn unmapped(&self, event: UnmapEvent);

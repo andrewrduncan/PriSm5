@@ -138,6 +138,74 @@ impl VmObserver for RuntimeVmObserver {
         crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    #[inline]
+    fn readability_map(&self) -> bool { crate::gpu::tune::r2() }
+
+    #[inline]
+    fn mapping_range_cache(&self) -> bool { crate::gpu::tune::map_ranges() }
+
+    #[inline]
+    fn check_readability_map(&self) -> bool { crate::gpu::shaders::r2_check() }
+
+    fn note_readability_check(&self, a: u64, len: u64, b: bool, old: bool) {
+        use std::sync::atomic::Ordering;
+        crate::gpu::shaders::R2_CHECKS[0].fetch_add(1, Ordering::Relaxed);
+        if old != b && crate::gpu::shaders::R2_CHECKS[1].fetch_add(1, Ordering::Relaxed) < 40 {
+            crate::info!("r2 check: readability map says {b} for {a:#x}+{len:#x}, the table {old}");
+        }
+    }
+
+    #[inline]
+    fn probe_write_watch(&self) -> bool { crate::gpu::tune::ww_probe() }
+
+    #[inline]
+    fn repaged_check_first(&self) -> bool { crate::gpu::record_opts::repaged_load() }
+
+    fn wait_private_copy(&self, base: u64, len: u64) -> Option<u64> {
+        let seq = crate::gpu::exec::pending_writes(base, len)?;
+        (!crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_secs(2))).then_some(seq)
+    }
+
+    type Timer = crate::gpu::record_opts::Timer;
+
+    #[inline]
+    fn timer_start(&self) -> Self::Timer { crate::gpu::record_opts::Timer::start() }
+
+    #[inline]
+    fn timer_elapsed(&self, timer: &Self::Timer) -> std::time::Duration { timer.elapsed() }
+
+    #[inline]
+    fn placement_probe_start(&self) -> Option<std::time::Instant> {
+        (crate::gpu::fe2::slow_place_us() != 0).then(std::time::Instant::now)
+    }
+
+    #[inline]
+    fn placement_probe_end(&self, started: Option<std::time::Instant>) {
+        crate::gpu::fe2::probe_ns(crate::gpu::fe2::P_MEMLOCK_NS, started);
+    }
+
+    #[inline]
+    fn traced(&self, start: u64, end: u64) -> Option<u64> { crate::gpu::fe2::traced(start, end) }
+
+    fn trace_event(&self, page: u64, message: &str) { crate::gpu::fe2::trace_event(page, message); }
+
+    fn note_memory_hitch(&self, started: std::time::Instant, message: impl FnOnce() -> String) {
+        crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Mirror, started, message);
+    }
+
+    fn note_reader_wait(&self, us: u64, at: &'static std::panic::Location<'static>) {
+        crate::gpu::timeline::span_ago(us, || format!("wait: guest readers ({}:{})", at.file().rsplit('/').next().unwrap_or(""), at.line()));
+    }
+
+    fn log_device_memory(&self) {
+        if crate::gpu::hal::ready() {
+            crate::info!("{}", crate::gpu::hal::memory_status_lines()[3]);
+        }
+    }
+
+    fn view_census(&self) -> String { crate::gpu::resident::view_census() }
+    fn describe_tracking(&self, base: u64, len: u64) -> String { crate::gpu::resident::describe(base, len) }
+
     fn mapped(&self, event: MapEvent<'_>) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Mapped(event.into()));
