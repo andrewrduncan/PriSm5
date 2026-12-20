@@ -46,12 +46,14 @@ pub fn line() -> String {
     let mean = |ns: f64, n: f64| if n > 0.0 { ns / n - clock_ns() } else { 0.0 };
     let (work_ns, state_ns, each) = (mean(work_ns, work_n), mean(state_ns, state_n), state_n / work_n.max(1.0));
     format!(
-        "{}; all matched; {lists} work lists sealed ({}; of up to 1, 16, 256, 4096 and more nodes: {}), {work} nodes, {} bytes a node, {versions} versions (context changed in {ctx}, shader {sh}, uconfig {uc}); building them {:.0} ns a work node (1 push in {SAMPLE} timed: its own push {work_ns:.0} ns, {each:.1} state packets at {state_ns:.0} ns)",
+        "{}; all matched; {lists} work lists sealed ({}; of up to 1, 16, 256, 4096 and more nodes: {}), {work} nodes, {} bytes a node, {versions} versions (context changed in {ctx}, shader {sh}, uconfig {uc}); building them {:.0} ns a work node (1 push in {SAMPLE} timed: its own push {work_ns:.0} ns, {each:.1} state packets at {state_ns:.0} ns; medians {:.0} and {:.0})",
         v.join(", "),
         SEALS.iter().zip(&SEALED).map(|(k, c)| format!("{k} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", "),
         LENGTHS.iter().map(|c| c.load(Ordering::Relaxed).to_string()).collect::<Vec<_>>().join(", "),
         bytes / work.max(1),
-        work_ns + each * state_ns
+        work_ns + each * state_ns,
+        median(0),
+        median(1)
     )
 }
 
@@ -63,6 +65,21 @@ static VERSIONS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 const SAMPLE: u32 = 61;
 /// The timed pushes: work nodes' ns and count, state packets' ns and count.
 static PUSHES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The timed pushes of work nodes and of state packets by their time, in steps of 4 ns (the last:
+/// more): a thread preempted in one moves the mean, not the median.
+static TIMES: [[AtomicU64; 256]; 2] = [const { [const { AtomicU64::new(0) }; 256] }; 2];
+
+fn median(kind: usize) -> f64 {
+    let n: Vec<u64> = TIMES[kind].iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let half = n.iter().sum::<u64>() / 2;
+    let mut seen = 0;
+    let at = n.iter().position(|&c| {
+        seen += c;
+        seen > half
+    });
+    at.map_or(0.0, |k| k as f64 * 4.0 + 2.0 - clock_ns())
+}
 
 /// What timing nothing reads.
 fn clock_ns() -> f64 {
@@ -131,6 +148,7 @@ impl IrCheck {
         // (NOPs are neither.)
         if let Some(k) = if matches!(node.op, Op::State(_)) { Some(2) } else { r.as_ref().is_ok_and(Option::is_some).then_some(0) } {
             PUSHES[k].fetch_add(ns, Ordering::Relaxed);
+            TIMES[k / 2][(ns as usize / 4).min(255)].fetch_add(1, Ordering::Relaxed);
             PUSHES[k + 1].fetch_add(1, Ordering::Relaxed);
         }
         r
