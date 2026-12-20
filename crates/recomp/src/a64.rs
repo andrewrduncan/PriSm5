@@ -766,6 +766,23 @@ impl Asm {
     pub fn frsqrte_v(&mut self, q: bool, dbl: bool, d: u32, n: u32) {
         self.v2(0x2ea1_d800 | Self::fsz(dbl), q, 0, d, n);
     }
+    /// `frecps`/`frsqrts`: a Newton-Raphson step's factor for `frecpe`/`frsqrte`.
+    pub fn frecps_v(&mut self, q: bool, dbl: bool, d: u32, n: u32, m: u32) {
+        self.v3(0x0e20_fc00 | Self::fsz(dbl), q, 0, d, n, m);
+    }
+    pub fn frsqrts_v(&mut self, q: bool, dbl: bool, d: u32, n: u32, m: u32) {
+        self.v3(0x0ea0_fc00 | Self::fsz(dbl), q, 0, d, n, m);
+    }
+    pub fn frecps_s(&mut self, dbl: bool, d: u32, n: u32, m: u32) {
+        self.emit(0x5e20_fc00 | (dbl as u32) << 22 | m << 16 | n << 5 | d);
+    }
+    pub fn frsqrts_s(&mut self, dbl: bool, d: u32, n: u32, m: u32) {
+        self.emit(0x5ea0_fc00 | (dbl as u32) << 22 | m << 16 | n << 5 | d);
+    }
+    /// `ins d.s[0], n.s[0]`: element 0 (32 bits) copied, the others kept.
+    pub fn ins_s0(&mut self, d: u32, n: u32) {
+        self.emit(0x6e04_0400 | n << 5 | d);
+    }
     pub fn fneg_v(&mut self, q: bool, dbl: bool, d: u32, n: u32) {
         self.v2(0x2ea0_f800 | Self::fsz(dbl), q, 0, d, n);
     }
