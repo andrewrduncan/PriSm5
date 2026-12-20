@@ -7426,6 +7426,10 @@ impl Images {
             *LAST_IMAGE_FAIL.lock() = Some(key);
             note_refused(key);
         } else {
+            #[cfg(gpu_vulkan)]
+            if let Ok((image, _, _)) = &r {
+                super::vk::defer::digest::register_guest_image(*image, key);
+            }
             note_made(&key);
         }
         r
