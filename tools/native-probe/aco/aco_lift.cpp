@@ -913,12 +913,14 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       unsigned param_count = 0;
       std::vector<Line> positions;
       std::array<bool, 256> position_regs{};
+      std::array<bool, 256> overwritten_position_regs{};
       bool in_export_tail = false;
       const Line* skip_params = nullptr;
       const std::string position_label = "native_attr_position";
       // GFX11 attribute-ring wait bug: finish attribute stores before the
       // position export. Move only a provably straight-line export tail;
-      // any redefinition of a position source or EXEC change is refused.
+      // Copy position sources that the remaining tail overwrites at the
+      // original export point. EXEC changes still cannot cross a moved export.
       for (const Line& line : code) {
          std::string target = export_target(line);
          if (target.rfind("pos", 0) == 0) {
@@ -965,7 +967,7 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             continue;
          }
          for (unsigned i=def.reg.reg()-256; i<def.reg.reg()-256+def.dwords; ++i)
-            if (position_regs[i]) die("attribute export tail overwrites a position source");
+            if (position_regs[i]) overwritten_position_regs[i] = true;
       }
       if (positions.empty() || !param_count || code.back().mn!="s_endpgm" ||
           std::count_if(code.begin(),code.end(),[](const Line& l){return l.mn=="s_endpgm";})!=1)
@@ -982,9 +984,31 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       emit("s_bfe_u32", {wave,"s3","0x40018"});
       emit("s_lshl_b32", {wave,wave,wave_size==64?"6":"5"});
       emit("s_cmp_lg_u32", {saved_scc,"0"});
+      positions.clear();
+      unsigned position_temp = regs.highest_v + 5;
       for (const Line& line : code) {
          std::string target=export_target(line);
-         if (target.rfind("pos",0)==0) continue;
+         if (target.rfind("pos",0)==0) {
+            Line saved = line;
+            std::istringstream first(line.ops[0]);
+            std::string name, arg;
+            first >> name >> arg;
+            std::array<std::string, 4> operands = {arg, line.ops[1], line.ops[2], line.ops[3]};
+            for (auto& operand : operands) {
+               if (operand == "off") continue;
+               RegTok reg;
+               if (!parse_reg(operand, &reg) || !reg.vgpr || reg.dwords != 1)
+                  die("invalid position export source");
+               if (!overwritten_position_regs[reg.reg.reg() - 256]) continue;
+               if (position_temp >= 256) die("position export snapshot needs unused VGPRs");
+               std::string copy = "v" + std::to_string(position_temp++);
+               emit("v_mov_b32_e32", {copy, operand});
+               operand = std::move(copy);
+            }
+            saved.ops = {name + " " + operands[0], operands[1], operands[2], operands[3]};
+            positions.push_back(std::move(saved));
+            continue;
+         }
          if (target.rfind("param",0)==0) {
             unsigned slot=std::stoul(target.substr(5));
             std::istringstream first(line.ops[0]);std::string name,arg;first>>name>>arg;

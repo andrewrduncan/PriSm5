@@ -126,6 +126,13 @@ def decode(data, wave, lib, counts, packed, gfx):
                     if canonical1 != word1:
                         struct.pack_into("<I", buf, pc+4, canonical1)
                         normalized += 1
+                if gfx == "gfx1151" and word0 >> 26 in (0x38, 0x3a) and not word1 & (3 << 22):
+                    # GFX11 MUBUF/MTBUF VADDR is disabled when both OFFEN
+                    # and IDXEN are zero. Mesa can encode an undefined
+                    # register there; LLVM reassembles the printed "off" as 0.
+                    if word1 & 255:
+                        struct.pack_into("<I", buf, pc+4, word1 & ~255)
+                        normalized += 1
             size = lib.LLVMDisasmInstruction(ctx, ptr, len(data) - pc, pc, out, len(out))
             if not size and pc + 8 <= len(data) and canonicalize_unused_sources(buf, pc, counts, packed):
                 size = lib.LLVMDisasmInstruction(ctx, ptr, len(data) - pc, pc, out, len(out))
