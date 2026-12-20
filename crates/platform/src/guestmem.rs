@@ -80,7 +80,13 @@ pub enum ChangeKind {
 /// Synchronous guest-memory observer for the R-equal M3(b) extraction. Mapping-event methods
 /// are serialized by the existing table lock. They must not reacquire the table (including a
 /// MappingRead guard), acquire the remap guard, recursively map/unmap, or wait on GPU work.
-/// All successful events are delivered before the guest mapping operation returns.
+/// All successful events are delivered before the guest mapping operation returns. Maps are
+/// delivered after VMA insertion and readability refresh, before the existing final generation
+/// bump. Successful protection changes are delivered per VMA before the final readability refresh.
+/// The current R-equal protection path can fail after changing its table protection and some host
+/// pieces. It reports no committed event for the failed VMA, as before, and earlier successful
+/// pieces retain their events. The native/two-phase implementation must resolve that partial
+/// failure before publishing committed state; restoring the old table entry alone is insufficient.
 pub trait VmObserver: Send + Sync {
     /// The runtime protection/remap guard. The associated type keeps the existing guard on the
     /// stack rather than allocating an erased guard on every mapping change.

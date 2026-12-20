@@ -3904,6 +3904,54 @@ use ::platform::guestmem::{ChangeKind, EventStamp, MapEvent, UnmapEvent, VmObser
 struct RuntimeVmObserver;
 static VM_OBSERVER: RuntimeVmObserver = RuntimeVmObserver;
 
+#[cfg(test)]
+#[derive(Debug)]
+struct RecordedMapping {
+    stamp: EventStamp,
+    mapping: Vma,
+    backing: Option<(crate::sections::Sec, u64)>,
+}
+
+#[cfg(test)]
+impl From<MapEvent<'_>> for RecordedMapping {
+    fn from(event: MapEvent<'_>) -> Self {
+        Self { stamp: event.stamp, mapping: event.mapping.clone(), backing: event.backing }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+enum RecordedEvent {
+    Mapped(RecordedMapping),
+    Unmapping(RecordedMapping),
+    Unmapped(UnmapEvent),
+    Protected(RecordedMapping, u32),
+}
+
+#[cfg(test)]
+impl RecordedEvent {
+    fn stamp(&self) -> EventStamp {
+        match self {
+            Self::Mapped(e) | Self::Unmapping(e) | Self::Protected(e, _) => e.stamp,
+            Self::Unmapped(e) => e.stamp,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECORDED_EVENTS: std::cell::RefCell<Option<Vec<RecordedEvent>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record_mapping_event(event: impl FnOnce() -> RecordedEvent) {
+    RECORDED_EVENTS.with(|events| {
+        if let Some(events) = events.borrow_mut().as_mut() {
+            events.push(event());
+        }
+    });
+}
+
 impl VmObserver for RuntimeVmObserver {
     #[cfg(unix)]
     type ChangeGuard = crate::gpu::resident::RemapGuard;
@@ -3929,6 +3977,8 @@ impl VmObserver for RuntimeVmObserver {
     }
 
     fn mapped(&self, event: MapEvent<'_>) {
+        #[cfg(test)]
+        record_mapping_event(|| RecordedEvent::Mapped(event.into()));
         let v = event.mapping;
         if v.kind == VmaKind::Direct && v.prot != 0 {
             crate::gpu::dmempool::mapped(v.start, v.size, v.phys);
@@ -3936,6 +3986,8 @@ impl VmObserver for RuntimeVmObserver {
     }
 
     fn unmapping(&self, event: MapEvent<'_>) {
+        #[cfg(test)]
+        record_mapping_event(|| RecordedEvent::Unmapping(event.into()));
         let v = event.mapping;
         if matches!(v.kind, VmaKind::Direct | VmaKind::Flexible) {
             unmapped_with_gpu_writes(v);
@@ -3943,10 +3995,14 @@ impl VmObserver for RuntimeVmObserver {
     }
 
     fn unmapped(&self, event: UnmapEvent) {
+        #[cfg(test)]
+        record_mapping_event(|| RecordedEvent::Unmapped(event));
         crate::gpu::dmempool::unmapped(event.start, event.end);
     }
 
     fn protected(&self, event: MapEvent<'_>, old_prot: u32) {
+        #[cfg(test)]
+        record_mapping_event(|| RecordedEvent::Protected(event.into(), old_prot));
         let v = event.mapping;
         if opens_direct(v.kind, old_prot, v.prot) {
             crate::gpu::dmempool::mapped(v.start, v.size, v.phys);
@@ -4397,23 +4453,67 @@ pub fn arena_cstr(s: &str) -> u64 {
 mod tests {
     use super::*;
 
+    /// Record the actual synchronous observer deliveries for a partial replacement, a
+    /// protection change and a failed new mapping after unmapping the old pieces.
+    #[cfg(unix)]
     #[test]
-    fn mapping_notifications_have_no_sequence_gaps() {
-        let a = 0x7EF_5000_0000u64;
+    fn mapping_notifications_preserve_order_and_identity() {
+        const CHILD: &str = "PRISM5_MAPPING_OBSERVER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mem::tests::mapping_notifications_preserve_order_and_identity", "--nocapture"])
+                .env(CHILD, "1")
+                .env("DS_SECTIONS", "1")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            assert!(stdout.contains("1 passed"), "mapping observer child did not run: {stdout}");
+            return;
+        }
+        use crate::sections::Sec;
+        reserve_guest_range().unwrap();
+        assert!(crate::sections::on());
+        let a = MMAP_BASE;
         let mut st = MEM.lock();
-        assert!(st.find(a).is_none());
+        let physical = st.dmem_allocate(0, DMEM_SIZE, 3 * PAGE, PAGE, 3).unwrap();
         let seq = st.observer_seq;
-        assert_eq!(st.map(a, 0, VmaKind::Reserved, 0, 0, 0, "observer-test"), Err(MemError::Invalid));
-        assert_eq!(st.observer_seq, seq);
-        st.map(a, 3 * PAGE, VmaKind::Reserved, 0, 0, 0, "observer-test").unwrap();
-        assert_eq!(st.observer_seq, seq + 1);
-        // A partial replacement splits the old range. The removed piece emits pre-unmap,
-        // committed unmap, then the newly committed mapping, with no gaps.
-        st.map(a + PAGE, PAGE, VmaKind::Reserved, 0, 0, 0, "observer-test").unwrap();
-        assert_eq!(st.observer_seq, seq + 4);
-        st.unmap_range(a, a + 3 * PAGE);
-        assert_eq!(st.observer_seq, seq + 8); // Three removed pieces and one committed unmap.
+        RECORDED_EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
+        assert_eq!(st.map(a, 0, VmaKind::Reserved, 0, 0, 0, "invalid"), Err(MemError::Invalid));
+        st.map(a, 3 * PAGE, VmaKind::Direct, 3, physical, 3, "observer-direct").unwrap();
+        st.protect(a + PAGE, a + 2 * PAGE, PROT_CPU_READ).unwrap();
+        st.map(a + PAGE, PAGE, VmaKind::Flexible, 3, 0, 0, "observer-flex").unwrap();
+        // The anonymous section cannot allocate more than ANON_SIZE. The old range is
+        // already unmapped when the new map fails; its committed unmap must still be delivered.
+        assert_eq!(st.map(a, ANON_SIZE + PAGE, VmaKind::Flexible, 3, 0, 0, "observer-no-space"), Err(MemError::NoSpace));
         assert!(st.find(a).is_none());
+        let events = RECORDED_EVENTS.with(|events| events.borrow_mut().take().unwrap());
+        assert_eq!(st.observer_seq, seq + 9);
+        assert_eq!(events.len(), 9);
+        for (i, event) in events.iter().enumerate() {
+            assert_eq!(event.stamp().seq, seq + i as u64 + 1);
+        }
+        let RecordedEvent::Mapped(direct) = &events[0] else { panic!("first direct map: {:?}", events[0]) };
+        assert_eq!((direct.mapping.start, direct.mapping.size, direct.mapping.prot, direct.mapping.mtype), (a, 3 * PAGE, 3, 3));
+        assert_eq!(direct.backing, Some((Sec::Dmem, physical)));
+        let RecordedEvent::Protected(protected, old_prot) = &events[1] else { panic!("protected middle: {:?}", events[1]) };
+        assert_eq!((*old_prot, protected.mapping.prot, protected.mapping.start, protected.mapping.size), (3, PROT_CPU_READ, a + PAGE, PAGE));
+        assert_eq!(protected.backing, Some((Sec::Dmem, physical + PAGE)));
+        let RecordedEvent::Unmapping(old) = &events[2] else { panic!("old middle: {:?}", events[2]) };
+        assert_eq!((old.mapping.start, old.mapping.size, old.mapping.prot), (a + PAGE, PAGE, PROT_CPU_READ));
+        assert_eq!(old.backing, Some((Sec::Dmem, physical + PAGE)));
+        let RecordedEvent::Unmapped(unmapped) = &events[3] else { panic!("committed unmap: {:?}", events[3]) };
+        assert_eq!((unmapped.start, unmapped.end), (a + PAGE, a + 2 * PAGE));
+        let RecordedEvent::Mapped(flexible) = &events[4] else { panic!("new flexible map: {:?}", events[4]) };
+        assert_eq!(flexible.mapping.kind, VmaKind::Flexible);
+        assert_eq!((flexible.mapping.start, flexible.mapping.size), (a + PAGE, PAGE));
+        assert_eq!(flexible.backing, Some((Sec::Anon, flexible.mapping.off)));
+        for (i, backing) in [Some((Sec::Dmem, physical)), flexible.backing, Some((Sec::Dmem, physical + 2 * PAGE))].into_iter().enumerate() {
+            let RecordedEvent::Unmapping(old) = &events[5 + i] else { panic!("failed replacement old piece: {:?}", events[5 + i]) };
+            assert_eq!((old.mapping.start, old.mapping.size, old.backing), (a + i as u64 * PAGE, PAGE, backing));
+        }
+        let RecordedEvent::Unmapped(last) = &events[8] else { panic!("failed replacement unmap: {:?}", events[8]) };
+        assert_eq!((last.start, last.end), (a, a + ANON_SIZE + PAGE));
+        st.dmem_release(physical, 3 * PAGE);
     }
 
     /// Cached readable runs survive mapping changes that do not touch them.
