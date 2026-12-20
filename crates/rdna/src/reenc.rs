@@ -10,8 +10,8 @@
 //! again, so the reference interpreter (`emu`) runs both forms and must find the same registers
 //! and memory, and the encoder for a host only has to re-encode, not to rewrite.
 //!
-//! Temporaries are VGPRs above the highest the program names (no stored GTA VI program names one
-//! past v239). A program the rewrites cannot keep exact is refused with its reason: it stays on
+//! Temporaries are VGPRs above the highest the program names. Indexed VGPR addressing needs
+//! allocation metadata and is refused. A program the rewrites cannot keep exact is refused with its reason: it stays on
 //! the Vulkan engine.
 
 use crate::{bits, Enc, Ext, Inst, OP_LITERAL, OP_VCC_LO, OP_VGPR0};
@@ -244,12 +244,24 @@ pub struct Opts {
     /// ([`first_free_vgpr`]), since a callee's temporaries must not be registers its caller
     /// holds values in. None: above this code's own.
     pub temps_from: Option<u16>,
+    /// Guest PGM_RSRC1.FLOAT_MODE. Unfused MAD lowering requires f32 input/output FTZ.
+    /// A linked set must use this mode throughout every member.
+    pub float_mode: Option<u8>,
 }
 
 /// The VGPR after the highest `words` name.
 pub fn first_free_vgpr(words: &[u32]) -> Result<u16, Refusal> {
     let code = crate::decode_program(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+    require_direct_vgprs(&code)?;
     Ok(highest_vgpr(&code).map_or(0, |v| v + 1))
+}
+
+/// Named registers alone do not bound the range of M0-indexed VGPR arrays.
+fn require_direct_vgprs(code: &[Inst]) -> Result<(), Refusal> {
+    if let Some(i) = code.iter().find(|i| i.base_name().is_some_and(|n| n.starts_with("v_movrel"))) {
+        return Err(Refusal(format!("{:#x}: indexed VGPR allocation is unknown", i.pc)));
+    }
+    Ok(())
 }
 
 /// Take an aligned group of dead general-purpose SGPRs from a scratch mask.
@@ -480,6 +492,20 @@ pub fn common_subset_with_image_uses(
 ) -> Result<(Vec<u32>, Stats), Refusal> {
     let code_base = opts.code_base;
     let code = crate::decode_program(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+    require_direct_vgprs(&code)?;
+    let has_mad = code.iter().any(|i| is_mul_add(i.base_name().unwrap_or("")));
+    if has_mad && !opts.float_mode.is_some_and(|mode| mode & 0x30 == 0) {
+        return Err(Refusal("unfused MAD lowering requires proved f32 input/output FTZ".into()));
+    }
+    if has_mad || opts.calls {
+        if code.iter().any(|i| match i.base_name() {
+            Some("s_denorm_mode") => true,
+            Some("s_setreg_b32" | "s_setreg_imm32_b32") => i.simm16() & 0x3f == 1,
+            _ => false,
+        }) {
+            return Err(Refusal("unfused MAD with dynamic MODE writes".into()));
+        }
+    }
     let mut st = Stats { insts: code.len() as u32, ..Stats::default() };
     let shim_uses: crate::HashMap<_, _> = shims.iter().map(|&use_info| (use_info.pc, use_info)).collect();
     if shim_uses.len() != shims.len() {
@@ -916,6 +942,37 @@ pub fn common_subset_with_image_uses(
 
 #[cfg(test)]
 mod tests {
+    fn common_ftz(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>, Stats), Refusal> {
+        common_subset_with(words, &Opts { code_base, float_mode: Some(0xc0), ..Opts::default() })
+    }
+
+    #[test]
+    fn native_requires_known_vgpr_bounds_and_ftz_for_mad() {
+        let mut a = Asm::new();
+        a.vop1("v_movrels_b32", 1, V(0));
+        a.end();
+        assert!(first_free_vgpr(&a.words()).is_err());
+        assert!(common_ftz(&a.words(), None).is_err());
+
+        let mut a = Asm::new();
+        a.vop3("v_mad_f32", 3, &[V(1), V(2), V(3)], Default::default());
+        a.end();
+        let words = a.words();
+        assert!(common_subset(&words, None).is_err());
+        for mode in [0x10, 0x20, 0x30] {
+            assert!(common_subset_with(&words, &Opts { float_mode: Some(mode), ..Opts::default() }).is_err());
+        }
+        assert!(common_ftz(&words, None).is_ok());
+        let mut a = Asm::new();
+        a.vop3("v_mad_f32", 3, &[V(1), V(2), V(3)], Default::default());
+        let mut words = a.words();
+        words.push(0xbf80_0000 | (crate::asm::opcode(crate::tables::SOPP, "s_denorm_mode") as u32) << 16);
+        let mut a = Asm::new();
+        a.end();
+        words.extend(a.words());
+        assert!(common_ftz(&words, None).is_err());
+    }
+
     use super::*;
     use crate::asm::{Asm, Src::{L, V}};
     use crate::emu::{Env, Group, Launch};
@@ -1390,7 +1447,7 @@ mod tests {
         a.end();
         words.extend(a.words());
         assert_eq!(first_free_vgpr(&words).unwrap(), 2);
-        let (out, _) = common_subset(&words, None).unwrap();
+        let (out, _) = common_ftz(&words, None).unwrap();
         let code = crate::decode_program(&out).unwrap();
         assert_eq!(code[0].base_name(), Some("v_xor_b32"));
         assert_eq!(code[0].vop3_neg(), 0);
@@ -1481,7 +1538,7 @@ mod tests {
         a.end();
         w.extend(a.words());
 
-        let (out, st) = common_subset(&w, Some(0x10_7000_0000)).unwrap();
+        let (out, st) = common_ftz(&w, Some(0x10_7000_0000)).unwrap();
         assert_eq!(st.mul_adds, 13);
         assert_eq!(st.mul_add_temps, 6, "the v_mac's and the two with the addend in the destination");
         assert_eq!((st.sdwa_plain, st.sdwa_parts, st.sdwa_dst_parts, st.getpcs), (9, 6, 5, 1));
@@ -1548,12 +1605,12 @@ mod tests {
         let target = guest + callee_at as u64;
         let (s0, v0) = run_code(&link(&main, &callee, callee_at), 8, guest, vec![target as u32, (target >> 32) as u32]);
 
-        assert!(common_subset(&main, Some(guest)).is_err(), "a call is refused unless the set is said to be linked");
+        assert!(common_ftz(&main, Some(guest)).is_err(), "a call is refused unless the set is said to be linked");
         let temps_from = first_free_vgpr(&main).unwrap().max(first_free_vgpr(&callee).unwrap());
         assert_eq!(temps_from, 8);
-        let (main2, st) = common_subset_with(&main, &Opts { code_base: Some(guest), calls: true, temps_from: Some(temps_from) }).unwrap();
+        let (main2, st) = common_subset_with(&main, &Opts { code_base: Some(guest), calls: true, temps_from: Some(temps_from), float_mode: Some(0xc0) }).unwrap();
         assert_eq!((st.calls, st.mul_adds, st.static_jumps), (1, 2, 0));
-        let (callee2, st) = common_subset_with(&callee, &Opts { code_base: Some(target), calls: true, temps_from: Some(temps_from) }).unwrap();
+        let (callee2, st) = common_subset_with(&callee, &Opts { code_base: Some(target), calls: true, temps_from: Some(temps_from), float_mode: Some(0xc0) }).unwrap();
         assert_eq!((st.calls, st.mul_adds, st.static_jumps, st.getpcs), (0, 2, 1, 1));
         assert_eq!(st.vgprs, 9, "one temporary, above the caller's v7");
         // Elsewhere: the program at another address, its callee at another distance.
@@ -1600,7 +1657,7 @@ mod tests {
         a.end();
         w.extend(a.words());
         assert!(back.unsigned_abs() < 32000, "the guest's own branch reaches");
-        let (out, st) = common_subset(&w, None).unwrap();
+        let (out, st) = common_ftz(&w, None).unwrap();
         assert_eq!(st.mul_adds, 12_000);
         assert!(st.relays >= 1, "{st:?}");
         assert!(out.len() > 48_000);
@@ -1619,7 +1676,7 @@ mod tests {
         let mut sum = Stats::default();
         for mut case in crate::conformance::cases() {
             let want = crate::conformance::run_emu(&case);
-            let (out, st) = match common_subset(&case.code, Some(0)) {
+            let (out, st) = match common_ftz(&case.code, Some(0)) {
                 Ok(x) => x,
                 Err(e) => {
                     refused.push(format!("{}: {}", case.name, e.0));
@@ -1666,7 +1723,7 @@ mod tests {
         a.vop2("v_add_f32", 1, V(0), 0);
         a.end();
         let w = a.words();
-        let (out, st) = common_subset(&w, None).unwrap();
+        let (out, st) = common_ftz(&w, None).unwrap();
         assert_eq!(out, w);
         assert_eq!((st.insts, st.out_insts, st.mul_adds), (2, 2, 0));
     }
@@ -1688,7 +1745,7 @@ mod tests {
         }
         a.end();
         let words = a.words();
-        let (out, stats) = common_subset(&words, None).unwrap();
+        let (out, stats) = common_ftz(&words, None).unwrap();
         assert_eq!(stats.cmpk_lowered, 36);
         assert_eq!(run(&out, 1), run(&words, 1));
         assert!(!crate::decode_program(&out).unwrap().iter().any(|i| i.base_name().is_some_and(|name| name.starts_with("s_cmpk_"))));
@@ -1712,7 +1769,7 @@ mod tests {
             n += 1;
             // (As one of a linked set: what a program with calls needs. Its callees are not in the
             // store, so the temporaries are above its own registers here.)
-            match common_subset_with(&words, &Opts { code_base: Some(0x10_7000_0000), calls: true, temps_from: None }) {
+            match common_subset_with(&words, &Opts { code_base: Some(0x10_7000_0000), calls: true, temps_from: None, float_mode: Some(0xc0) }) {
                 Ok((out, st)) => {
                     ok += 1;
                     sum.calls += st.calls;
