@@ -15360,10 +15360,13 @@ mod export_lease_tests {
             unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x80, span as usize) };
             textures.push(tex);
         }
-        let lease = (0..6).find_map(|_| {
-            let samples = textures.iter().map(|tex| prepare_native_sample(tex, None)).collect::<Option<Vec<_>>>();
+        let lease = (0..8).find_map(|_| {
+            // Resolve every texture on each attempt so their initial tracked uploads
+            // settle together, even while an earlier texture is still unavailable.
+            let samples: Vec<_> = textures.iter().filter_map(|tex| prepare_native_sample(tex, None)).collect();
             with(|im| im.one_shot(|_| {}));
-            unsafe { export_draw(target, crate::mem::PAGE, &samples?) }
+            if samples.len() != textures.len() { return None; }
+            unsafe { export_draw(target, crate::mem::PAGE, &samples) }
         }).expect("three title RGBA8 views");
         assert_eq!(lease.sampled_backings.len(), 3);
         for (i, view) in lease.sampled_views.iter().enumerate() {
