@@ -11,3 +11,6 @@ publish = false
 # Added as code moves in (an empty crate's dependencies are warned unused). Intended, per
 # ARCH-SPEC §2 and checked by tools/check-crate-deps.py once present:
 # prism-util = { path = "../prism-util" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
