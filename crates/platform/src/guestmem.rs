@@ -165,3 +165,200 @@ pub trait VmObserver: Send + Sync {
     fn unmapped(&self, event: UnmapEvent);
     fn protected(&self, event: MapEvent<'_>, old_prot: u32);
 }
+
+pub const PAGE: u64 = 0x4000; // PS5 page size
+pub const PROT_CPU_READ: u32 = 0x1;
+pub const PROT_CPU_WRITE: u32 = 0x2;
+pub const PROT_CPU_EXEC: u32 = 0x4;
+pub const PROT_GPU_READ: u32 = 0x10;
+pub const PROT_GPU_WRITE: u32 = 0x20;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemError {
+    NoSpace,
+    Invalid,
+    Busy,
+    HostFailure(u32),
+}
+
+pub fn align_up(v: u64, a: u64) -> u64 {
+    if a <= 1 { v } else { (v + a - 1) & !(a - 1) }
+}
+pub fn align_down(v: u64, a: u64) -> u64 {
+    if a <= 1 { v } else { v & !(a - 1) }
+}
+
+pub fn win_prot(prot: u32) -> u32 {
+    use crate::os::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_READ, PAGE_READWRITE, PAGE_READONLY, PAGE_NOACCESS};
+    let cpu = prot & 7;
+    let gpu_rw = prot & (PROT_GPU_READ | PROT_GPU_WRITE) != 0;
+    let exec = cpu & PROT_CPU_EXEC != 0;
+    let write = cpu & PROT_CPU_WRITE != 0 || gpu_rw;
+    let read = cpu != 0 || gpu_rw;
+    match (read, write, exec) {
+        (_, true, true) => PAGE_EXECUTE_READWRITE,
+        (_, false, true) => PAGE_EXECUTE_READ,
+        (_, true, false) => PAGE_READWRITE,
+        (true, false, false) => PAGE_READONLY,
+        (false, false, false) => PAGE_NOACCESS,
+    }
+}
+
+
+/// Guest virtual and physical memory bookkeeping. The caller serializes mutations and
+/// performs host mapping changes with the observer at the existing transaction boundaries.
+pub struct MappingTable {
+    pub vmas: std::collections::BTreeMap<u64, Vma>,
+    pub dmem: std::collections::BTreeMap<u64, DmemBlock>,
+    pub flexible_used: u64,
+}
+
+impl MappingTable {
+    pub const fn new() -> Self {
+        Self { vmas: std::collections::BTreeMap::new(), dmem: std::collections::BTreeMap::new(), flexible_used: 0 }
+    }
+
+    /// Finds a free, aligned range of `size` bytes at or above `hint`.
+    pub fn find_free(&self, hint: u64, size: u64, align: u64, limit: u64) -> Option<u64> {
+        let align = align.max(PAGE);
+        let mut cand = align_up(hint, align);
+        for (_, v) in self.vmas.range(..) {
+            if v.end() <= cand {
+                continue;
+            }
+            if v.start >= cand + size {
+                break;
+            }
+            cand = align_up(v.end(), align);
+        }
+        if cand + size <= limit { Some(cand) } else { None }
+    }
+
+    /// The mappings overlapping [a, e), ascending.
+    #[inline]
+    pub fn vmas_over(&self, a: u64, e: u64) -> impl Iterator<Item = &Vma> {
+        let first = self.find(a).map_or(a, |v| v.start);
+        self.vmas.range(first..e.max(first)).map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn find(&self, addr: u64) -> Option<&Vma> {
+        self.vmas.range(..=addr).next_back().map(|(_, v)| v).filter(|v| addr < v.end())
+    }
+
+    pub fn overlapping(&self, start: u64, end: u64) -> Vec<Vma> {
+        let mut out = Vec::new();
+        if let Some((_, v)) = self.vmas.range(..start).next_back() {
+            if v.end() > start {
+                out.push(v.clone());
+            }
+        }
+        for (_, v) in self.vmas.range(start..end) {
+            out.push(v.clone());
+        }
+        out
+    }
+
+    /// Maximal run of adjacent committed direct/flexible mappings containing
+    /// `addr`: [start, end).
+    pub fn committed_span(&self, addr: u64) -> Option<(u64, u64)> {
+        let usable = |v: &Vma| matches!(v.kind, VmaKind::Direct | VmaKind::Flexible);
+        let v = self.find(addr).filter(|v| usable(v))?;
+        let (mut start, mut end) = (v.start, v.end());
+        while let Some(p) = self.vmas.range(..start).next_back().map(|(_, p)| p).filter(|p| p.end() == start && usable(p)) {
+            start = p.start;
+        }
+        while let Some(n) = self.vmas.get(&end).filter(|n| usable(n)) {
+            end = n.end();
+        }
+        Some((start, end))
+    }
+
+    /// Whether [a, a + len) lies in mappings whose host pages are committed and readable.
+    pub fn host_readable(&self, a: u64, len: u64) -> bool {
+        use crate::os::Win32::System::Memory::PAGE_NOACCESS;
+        let end = a.saturating_add(len.max(1));
+        let mut p = a;
+        while p < end {
+            match self.find(p) {
+                Some(v) if v.kind != VmaKind::Reserved && win_prot(v.prot) != PAGE_NOACCESS => p = v.end(),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    pub fn dmem_used(&self) -> u64 {
+        self.dmem.values().map(|b| b.size).sum()
+    }
+
+    /// Largest free direct-memory block within [start, end).
+    pub fn dmem_largest_free(&self, start: u64, end: u64) -> (u64, u64) {
+        let end = end.min(DMEM_SIZE);
+        let mut best = (0u64, 0u64);
+        let mut cursor = start;
+        for (&s, b) in self.dmem.iter() {
+            if s + b.size <= cursor {
+                continue;
+            }
+            if s > cursor && s.min(end) > cursor {
+                let len = s.min(end) - cursor;
+                if len > best.1 {
+                    best = (cursor, len);
+                }
+            }
+            cursor = cursor.max(s + b.size);
+            if cursor >= end {
+                break;
+            }
+        }
+        if end > cursor && end - cursor > best.1 {
+            best = (cursor, end - cursor);
+        }
+        best
+    }
+
+    pub fn dmem_allocate(&mut self, search_start: u64, search_end: u64, len: u64, align: u64, mtype: i32) -> Option<u64> {
+        let align = align.max(PAGE);
+        let end_limit = search_end.min(DMEM_SIZE);
+        let mut cand = align_up(search_start, align);
+        for (&s, b) in self.dmem.iter() {
+            if s + b.size <= cand {
+                continue;
+            }
+            if s >= cand + len {
+                break;
+            }
+            cand = align_up(s + b.size, align);
+        }
+        if cand + len > end_limit {
+            return None;
+        }
+        self.dmem.insert(cand, DmemBlock { size: len, mtype });
+        Some(cand)
+    }
+
+    pub fn dmem_release(&mut self, start: u64, len: u64) -> Vec<(u64, u64)> {
+        let end = start + len;
+        let keys: Vec<u64> = self.dmem.range(..end).filter(|(s, b)| **s + b.size > start).map(|(s, _)| *s).collect();
+        for s in keys {
+            let b = self.dmem.remove(&s).unwrap();
+            if s < start {
+                self.dmem.insert(s, DmemBlock { size: start - s, mtype: b.mtype });
+            }
+            if s + b.size > end {
+                self.dmem.insert(end, DmemBlock { size: s + b.size - end, mtype: b.mtype });
+            }
+        }
+        // Return virtual ranges of released physical memory for the caller to unmap.
+        self
+            .vmas
+            .values()
+            .filter(|v| v.kind == VmaKind::Direct && v.phys < end && start < v.phys + v.size)
+            .map(|v| {
+                let s = v.start + start.saturating_sub(v.phys);
+                let e = v.start + (end.min(v.phys + v.size) - v.phys);
+                (s, e)
+            })
+            .collect()
+    }
+}
