@@ -1126,8 +1126,10 @@ fn run_gfx(i: usize, keep_ok: bool) {
     let t = std::time::Instant::now();
     let live = LIVE_ONLY.load(Ordering::Relaxed);
     // (A primitive shader making its own primitives is a mesh stage, `Spec::ngg_mesh`, made
-    // at its first draw: its key needs the draw's GS registers.)
-    let mesh = crate::gpu::hal::caps().mesh_shader && code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i)));
+    // at its first draw: its key needs the draw's GS registers. Only for point lists (topology
+    // class 0, `exec::draw`'s `mesh_draw`): drawn otherwise it is a vertex stage, made here; GTA
+    // VI's 1,188 recipes were all left to their draws, pa2.)
+    let mesh = crate::gpu::hal::caps().mesh_shader && r.state.topology_class == 0 && code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i)));
     if live && mesh {
         LIVE[9].fetch_add(1, Ordering::Relaxed);
         return;
