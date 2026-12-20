@@ -289,9 +289,9 @@ pub fn host_image_2d_descriptor(gfx: GfxLevel, view: HostImage2d) -> Option<[u32
 }
 
 /// Stock RADV hardware descriptors for a view and its allocation-base view.
-/// The caller proves they describe the same dedicated, single-plane,
-/// shareable, non-sparse, same-format allocation with no tile XOR or NBC
-/// reinterpretation. `va` is the imported allocation base (binding offset 0),
+/// The caller proves they describe the same dedicated, shareable, non-sparse
+/// allocation with no tile XOR or NBC reinterpretation. Each relocation entry
+/// point specifies the permitted format and plane ownership. `va` is the imported allocation base (binding offset 0),
 /// `size` is its actual imported byte size, and `alignment` is the Vulkan
 /// image allocation alignment. The cache lease must cover every native use.
 #[derive(Clone, Copy, Debug)]
@@ -326,12 +326,43 @@ fn radv_texture_words(bytes: &[u8]) -> Option<[u32; 8]> {
 /// Relocate a verified actual RADV image view into the native VM, preserving
 /// its original format, mip levels, swizzle, and array/3D layout. The separate
 /// base view catches descriptors that point at a different allocation offset.
-/// GFX12 compression/page-table semantics require a separate proof.
+/// The caller proves a single-plane, same-format allocation. GFX12
+/// compression/page-table semantics require a separate proof.
 pub fn relocate_radv_image_view(gfx: GfxLevel, view: RadvImageView<'_>) -> Option<[u32; 8]> {
     if !matches!(gfx, GfxLevel::Gfx11 | GfxLevel::Gfx11_5) {
         return None;
     }
     relocate_radv_words(view, 4096, radv_texture_words(view.descriptor)?, radv_texture_words(view.allocation_descriptor)?)
+}
+
+/// Relocate the captured gfx1151 D32_SFLOAT_S8_UINT 2560x1440 depth-aspect
+/// sampled view. The caller proves the actual dedicated OPAQUE_FD allocation
+/// contains both depth and stencil planes, both are leased through completion,
+/// and the view is read-only with no attachment feedback. The canonical base
+/// descriptor is the same allocation's identity depth-aspect view.
+pub fn relocate_gfx11_sampled_radv_depth_view(gfx: GfxLevel, view: RadvImageView<'_>) -> Option<[u32; 8]> {
+    if gfx != GfxLevel::Gfx11_5 || view.size < 19_660_800 {
+        return None;
+    }
+    let words = |bytes: &[u8]| -> Option<[u32; 8]> {
+        let t = radv_texture_words(bytes)?;
+        // The actual depth plane is R32_FLOAT, D2, SW_MODE 24, mip0,
+        // width 2560, height 1440, no auxiliary metadata or pitch override.
+        // Preserve only calibrated identity or replicated-depth swizzles.
+        if t[1] & !0xff != 0xc1600000 || t[2] != 0x0167c27f
+            || t[3] & !0xfff != 0x93800000 || !matches!(t[3] & 0xfff, 0x204 | 0x924)
+            || t[4] != 0 || t[5] != 0x00400000 || t[6] != 0
+        {
+            return None;
+        }
+        Some(t)
+    };
+    let descriptor = words(view.descriptor)?;
+    let base = words(view.allocation_descriptor)?;
+    if base[3] & 0xfff != 0x204 {
+        return None;
+    }
+    relocate_radv_words(view, 65536, descriptor, base)
 }
 
 fn relocate_radv_words(view: RadvImageView<'_>, min_alignment: u64, mut descriptor: [u32; 8], base: [u32; 8]) -> Option<[u32; 8]> {
@@ -425,6 +456,34 @@ mod tests {
         assert_eq!(relocate_radv_image_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &auxiliary, ..view }), Some(expected));
         auxiliary[32] = 1;
         assert!(relocate_radv_image_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &auxiliary, ..view }).is_none());
+    }
+
+    #[test]
+    fn gfx11_sampled_depth_relocation_preserves_view_swizzle() {
+        // Actual gfx1151 D32S8 OPAQUE_FD depth-aspect descriptor.
+        let base = [0x01002000u32, 0xc1600080, 0x0167c27f, 0x93800204, 0, 0x00400000, 0, 0];
+        let mut replicated = base;
+        replicated[3] = 0x93800924;
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let base_bytes = bytes(base);
+        let view_bytes = bytes(replicated);
+        let view = RadvImageView { descriptor: &view_bytes, allocation_descriptor: &base_bytes, va: 0xffff8000_01000000, size: 19_660_800, alignment: 65536 };
+        let mut expected = replicated;
+        expected[0] = (view.va >> 8) as u32;
+        expected[1] = (expected[1] & !0xff) | ((view.va >> 40) as u32 & 0xff);
+        assert_eq!(relocate_gfx11_sampled_radv_depth_view(GfxLevel::Gfx11_5, view), Some(expected));
+        assert!(relocate_gfx11_sampled_radv_depth_view(GfxLevel::Gfx12, view).is_none());
+        assert!(relocate_gfx11_sampled_radv_depth_view(GfxLevel::Gfx11, view).is_none());
+        assert!(relocate_gfx11_sampled_radv_depth_view(GfxLevel::Gfx11_5, RadvImageView { va: view.va + 4096, ..view }).is_none());
+        assert!(relocate_gfx11_sampled_radv_depth_view(GfxLevel::Gfx11_5, RadvImageView { size: view.size - 1, ..view }).is_none());
+        assert!(relocate_gfx11_sampled_radv_depth_view(GfxLevel::Gfx11_5, RadvImageView { allocation_descriptor: &view_bytes, ..view }).is_none());
+        for (word, bits) in [(0, 256), (1, 1 << 20), (2, 1), (3, 1 << 20), (3, 1 << 12), (3, 1), (4, 1), (6, 1 << 21), (7, 1)] {
+            let mut bad = replicated;
+            bad[word] ^= bits;
+            assert!(relocate_gfx11_sampled_radv_depth_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &bytes(bad), ..view }).is_none());
+        }
+        expected[3] = base[3];
+        assert_eq!(relocate_gfx11_sampled_radv_depth_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &base_bytes, ..view }), Some(expected));
     }
 
     #[test]
