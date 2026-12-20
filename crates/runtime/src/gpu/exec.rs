@@ -25812,6 +25812,14 @@ impl Exec {
         // (This stage's own: a view another stage of the command also took is noted again, a
         // duplicate in `bound.images` and nothing else; review of 96d21e37.)
         let mut seen_in_lock = SeenViews::default();
+        // (New large textures' import windows, before the lock: `images::preimport`.)
+        for b in &found.tr.out.bindings {
+            if let (BindingKind::Image(_) | BindingKind::ImageAlt(_), Some(Resolved::Image(t))) = (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
+                if t.raw != [0; 8] {
+                    super::images::preimport(t);
+                }
+            }
+        }
         super::images::defer_refreshes();
         let r: Result<(), String> = super::images::with(|im| {
             for b in &found.tr.out.bindings {
