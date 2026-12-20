@@ -8907,6 +8907,39 @@ fn only_plain_clears_reach_an_image_read() {
     assert!(!clearable(&ImageKey { format: hal::Format::D32_SFLOAT, ..key }, &t), "a depth image");
 }
 
+/// A new depth or stencil plane's first value from its guest memory when one 32-bit word covers it
+/// all (`Images::first_depth`; `DS_DEPTH_FROM_GUEST=0`: never). Planes of at most 256 MiB whose
+/// memory is mapped and readable; the scan stops at the first other word. Zero is the default
+/// already, so None for it. A plane that is not uniform is noted (its first 64, logged): its
+/// contents start as zero here, the guest's on the console.
+fn guest_plane_word(base: u64, t: PlaneTiling, width: u32, height: u32, levels: u32, layers: u32, stencil: bool) -> Option<(f32, u32)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_DEPTH_FROM_GUEST").ok().as_deref() != Some("0")) || base == 0 {
+        return None;
+    }
+    let size = tiling::layout(t.sw, t.elem_log2, width, height, levels, false)?.size(layers);
+    if size < 4 || size % 4 != 0 || size > 256 << 20 || !crate::mem::host_readable(base, size) {
+        return None;
+    }
+    let words = unsafe { std::slice::from_raw_parts(base as *const u32, (size / 4) as usize) };
+    let first = words[0];
+    let same = words.iter().position(|&w| w != first).is_none();
+    static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !same || first != 0 {
+        if NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            crate::info!(
+                "images: new {} plane {base:#x} {width}x{height}: guest memory {}",
+                if stencil { "stencil" } else { "depth" },
+                if same { format!("all {first:#010x}: the plane starts with it") } else { format!("not uniform (first word {first:#010x}): the plane starts at zero") }
+            );
+        }
+    }
+    if !same || first == 0 {
+        return None;
+    }
+    super::planes::plane_value(stencil, t.elem_log2, first)
+}
+
 /// Whether the guest memory of T# `t`'s whole image is mapped and readable.
 fn guest_mapped(k: &ImageKey, t: &Tsharp) -> bool {
     guest_size(t).is_some_and(|n| n > 0 && super::cp::valid(k.base, n) && crate::mem::host_readable(k.base, n))
@@ -14193,7 +14226,12 @@ impl Images {
             let size = tiling::layout(t.sw, t.elem_log2, s.width, s.height, s.levels, false)?.size(s.layers);
             if f.len < size { None } else { super::planes::plane_value(i == 1, t.elem_log2, f.word) }
         };
-        (value(s.base, 0).map_or(0.0, |v| v.0), value(s.stencil_base, 1).map_or(0, |v| v.1))
+        // (No fill seen in the last frame: the guest memory's own word, where one word covers the
+        // whole plane. The console's surface starts with what its memory holds; a title may fill
+        // it once, long before, and never clear it: GT7's 4352^2 shadow maps, drawn with LESS
+        // and never cleared, read back as 0 and the race was black.)
+        let guest = |base: u64, i: usize| value(base, i).or_else(|| guest_plane_word(base, s.planes[i]?, s.width, s.height, s.levels, s.layers, i == 1));
+        (guest(s.base, 0).map_or(0.0, |v| v.0), guest(s.stencil_base, 1).map_or(0, |v| v.1))
     }
 
     /// Evicts uploaded images not used for EVICT_AGE frames, least recently
