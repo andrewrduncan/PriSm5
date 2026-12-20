@@ -426,6 +426,37 @@ fn relocate_radv_words(view: RadvImageView<'_>, min_alignment: u64, mut descript
     Some(descriptor)
 }
 
+/// Read-only sampling of the GFX12 D32_SFLOAT_S8_UINT 2560x1440
+/// optimal depth aspect calibrated on gfx1201. The caller proves the
+/// dedicated OPAQUE_FD import retains its originating compression PTE
+/// semantics and leases both depth and stencil planes through retirement.
+/// The canonical allocation descriptor is the identity depth-aspect view;
+/// no stencil sampling or attachment feedback is admitted.
+pub fn relocate_gfx12_sampled_radv_depth_view(view: RadvImageView<'_>) -> Option<[u32; 8]> {
+    if view.size < 19_660_800 {
+        return None;
+    }
+    let words = |bytes: &[u8]| -> Option<[u32; 8]> {
+        let t = radv_descriptor_words(bytes)?;
+        // Actual R32_FLOAT, D2 SW_MODE 3, mip0, 2560x1440, no pitch
+        // override or separate metadata. Preserve COMP_EN and its exact
+        // calibrated read-only compression configuration.
+        if t[1] & !0xff != 0xc02c0000 || t[2] != 0x0167c27f
+            || t[3] & !0xfff != 0x92300000 || !matches!(t[3] & 0xfff, 0x204 | 0x924)
+            || t[4] != 0 || t[5] != 0x00400000 || t[6] != 0x00208000 || t[7] != 0
+        {
+            return None;
+        }
+        Some(t)
+    };
+    let descriptor = words(view.descriptor)?;
+    let base = words(view.allocation_descriptor)?;
+    if base[3] & 0xfff != 0x204 {
+        return None;
+    }
+    relocate_radv_words(view, 65536, descriptor, base)
+}
+
 /// Relocate the GFX12 read-only BC1_UNORM/SRGB, BC4_UNORM, BC7_UNORM/SRGB
 /// 2D SW_MODE 1 and RGBA8_UNORM 3D SW_MODE 0 classes calibrated by stock
 /// RADV native-queue samples of
@@ -575,6 +606,32 @@ mod tests {
         bad[4] = 1; // Explicit pitch override has no calibration.
         let bad_bytes = bytes(bad);
         assert!(relocate_gfx11_sampled_radv_colour_modifier_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &bad_bytes, allocation_descriptor: &bad_bytes, ..view }, 0).is_none());
+    }
+
+    #[test]
+    fn gfx12_sampled_depth_relocation_preserves_read_compression_and_swizzle() {
+        // Actual gfx1201 92ef09dc native queue identity/RRRR sample proof.
+        let base = [0x01002000u32, 0xc02c0080, 0x0167c27f, 0x92300204, 0, 0x00400000, 0x00208000, 0];
+        let mut replicated = base;
+        replicated[3] = 0x92300924;
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        let base_bytes = bytes(base);
+        let view_bytes = bytes(replicated);
+        let view = RadvImageView { descriptor: &view_bytes, allocation_descriptor: &base_bytes, va: 0xffff8000_01000000, size: 19_660_800, alignment: 65536 };
+        let mut expected = replicated;
+        expected[0] = (view.va >> 8) as u32;
+        expected[1] = (expected[1] & !0xff) | ((view.va >> 40) as u32 & 0xff);
+        assert_eq!(relocate_gfx12_sampled_radv_depth_view(view), Some(expected));
+        assert!(relocate_gfx12_sampled_radv_depth_view(RadvImageView { size: view.size - 1, ..view }).is_none());
+        assert!(relocate_gfx12_sampled_radv_depth_view(RadvImageView { va: view.va + 4096, ..view }).is_none());
+        assert!(relocate_gfx12_sampled_radv_depth_view(RadvImageView { allocation_descriptor: &view_bytes, ..view }).is_none());
+        for (word, bits) in [(0, 256), (1, 1 << 17), (2, 1), (3, 1 << 20), (3, 1 << 12), (3, 1), (4, 1), (6, 1 << 20), (6, 1 << 21), (7, 1)] {
+            let mut bad = replicated;
+            bad[word] ^= bits;
+            assert!(relocate_gfx12_sampled_radv_depth_view(RadvImageView { descriptor: &bytes(bad), ..view }).is_none());
+        }
+        expected[3] = base[3];
+        assert_eq!(relocate_gfx12_sampled_radv_depth_view(RadvImageView { descriptor: &base_bytes, ..view }), Some(expected));
     }
 
     #[test]
