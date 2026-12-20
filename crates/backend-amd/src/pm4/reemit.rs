@@ -47,6 +47,15 @@ pub struct Report {
 /// and draw 8917 is exact with them dropped (G3b).
 const UNKNOWN_DROPPABLE: [(u32, &str); 2] = [(0x283ac, "observed in every DeS/Yotei set, G3b exact without"), (0x283b0, "as 0x283ac")];
 
+/// PA_CL_OBJPRIM_ID_CNTL (gfx10.1, gone in gfx10.3 and gfx11; Ghost of Yotei writes 1 = OBJ_ID_SEL)
+/// only picks where the object ID comes from. It is dropped when nothing consumes the ID: the
+/// converted state has neither PA_CL_VS_OUT_CNTL.USE_VTX_SHD_OBJPRIM_ID nor
+/// VGT_DRAW_PAYLOAD_CNTL.OBJPRIM_ID_EN, and no user clip plane is enabled (PA_CL_CLIP_CNTL.UCP_ENA_0..5).
+fn objprim_id_unused(host: &State) -> bool {
+    let r = |a| host.regs.get(&a).copied().unwrap_or(0);
+    r(0x2881c) & 1 << 26 == 0 && r(0x28a98) & 1 == 0 && r(0x28810) & 0x3f == 0
+}
+
 /// Whether lost bits of guest register `a` are harmless for a native draw: performance hints, or
 /// fields State::overlay replaces (colour-target DCC, CMASK and FMASK), or state the host takes
 /// from another register (VGT_GS_ONCHIP_CNTL: GE_MAX_OUTPUT_PER_SUBGROUP).
@@ -68,8 +77,9 @@ impl Report {
     /// list and every lost field is harmless; otherwise the reason (the draw stays translated).
     /// (Dropped registers are table decisions and need no check here; DB_SHADER_CONTROL's
     /// EXEC_IF_OVERLAPPED, for one, is refused through its lost bits.)
-    pub fn admit(&self) -> Result<(), String> {
-        if let Some(&(a, v)) = self.unknown.iter().find(|(a, _)| !UNKNOWN_DROPPABLE.iter().any(|(u, _)| u == a)) {
+    pub fn admit(&self, host: &State) -> Result<(), String> {
+        let droppable = |a: u32| UNKNOWN_DROPPABLE.iter().any(|(u, _)| *u == a) || (a == 0x28834 && objprim_id_unused(host));
+        if let Some(&(a, v)) = self.unknown.iter().find(|(a, _)| !droppable(*a)) {
             return Err(format!("unknown guest register {a:#x} = {v:#x}"));
         }
         if let Some(&(a, v, lost)) = self.lost.iter().find(|&&(a, _, lost)| !lost_ok(a, lost)) {
@@ -257,13 +267,19 @@ mod tests {
     #[test]
     fn admission() {
         // Draw 8917's set is admitted (its lost and unknown registers are all on the lists).
-        let (_, r) = State::from_guest([(0x28c70, 0x1004_0730), (0x283ac, 0xff00_ff00), (0x28830, 0x21), (0x3096c, 0x8040)]);
-        assert_eq!(r.admit(), Ok(()));
+        let (s, r) = State::from_guest([(0x28c70, 0x1004_0730), (0x283ac, 0xff00_ff00), (0x28830, 0x21), (0x3096c, 0x8040)]);
+        assert_eq!(r.admit(&s), Ok(()));
         // POPS overlap (DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED) and an unknown register refuse.
-        let (_, r) = State::from_guest([(0x2880c, 0x0002_0600)]);
-        assert!(r.admit().unwrap_err().contains("0x2880c"));
-        let (_, r) = State::from_guest([(0x28834, 1)]);
-        assert!(r.admit().unwrap_err().contains("unknown"));
+        let (s, r) = State::from_guest([(0x2880c, 0x0002_0600)]);
+        assert!(r.admit(&s).unwrap_err().contains("0x2880c"));
+        let (s, r) = State::from_guest([(0xb648, 1)]);
+        assert!(r.admit(&s).unwrap_err().contains("unknown"));
+        // Yotei's object-ID select is dropped while nothing consumes the ID, refused when a user
+        // clip plane is on.
+        let (s, r) = State::from_guest([(0x28834, 1), (0x28810, 0x0108_0000)]);
+        assert_eq!(r.admit(&s), Ok(()));
+        let (s, r) = State::from_guest([(0x28834, 1), (0x28810, 0x0108_0001)]);
+        assert!(r.admit(&s).is_err());
     }
 
     #[test]

@@ -10,8 +10,8 @@ fn main() {
         let text = std::fs::read_to_string(&args[1]).expect("regsets file");
         let mut id = 0;
         while let Some(g) = backend_amd::pm4::reemit::parse_regset(&text, id) {
-            let (_, r) = backend_amd::pm4::reemit::State::from_guest(g);
-            println!("set {id}: {}", r.admit().map(|_| "admitted".to_string()).unwrap_or_else(|e| e));
+            let (s, r) = backend_amd::pm4::reemit::State::from_guest(g);
+            println!("set {id}: {}", r.admit(&s).map(|_| "admitted".to_string()).unwrap_or_else(|e| e));
             id += 1;
         }
         return;
