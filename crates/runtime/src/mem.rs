@@ -1058,6 +1058,12 @@ pub fn readable(a: u64, len: u64) -> bool {
     if crate::gpu::tune::r2() && rg_readable(a, len) == Some(true) {
         return true;
     }
+    // (A mixed granule's pages: "readable" stands as the granule's does. Their checks waited for
+    // the table's lock behind the title's unmaps, 10.6 s of 150 s at GTA VI's cutscene, mh1
+    // 2026-12-20; "unreadable" still asks the table, as before.)
+    if rg_page_readable(a, len) == Some(true) {
+        return true;
+    }
     let end = a.saturating_add(len.max(1));
     match readable_span(a) {
         Some((_, e)) if end <= e => true,
