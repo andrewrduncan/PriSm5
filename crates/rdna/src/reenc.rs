@@ -432,7 +432,7 @@ pub fn common_subset_with_descriptor_uses(
     common_subset_with_image_uses(words, opts, shims, samplers, &[], reserved_sgprs)
 }
 
-/// Re-encode selected V#, S# and (gfx11 linear 2D) T# uses. A sampled image can
+/// Re-encode selected V#, S# and linear 2D T# uses. A sampled image can
 /// have both its descriptors converted, with separate scratch register groups.
 pub fn common_subset_with_image_uses(
     words: &[u32], opts: &Opts, shims: &[VsharpUse], samplers: &[SamplerUse], images: &[TsharpUse], reserved_sgprs: u128,
@@ -1091,7 +1091,7 @@ mod tests {
 
     #[test]
     fn sampler_copy_converts_fields_and_preserves_scc() {
-        use crate::asm::Src::{I, L, S};
+        use crate::asm::Src::{I, L};
         let guest = [0x1234_5678, 0xa973_4567, 0x2567_89ab, 0xc000_0abc];
         for host in [NativeGfx::Gfx11, NativeGfx::Gfx12] {
             for scc in [0, 1] {
@@ -1159,26 +1159,37 @@ mod tests {
         use crate::asm::Src::{I, L};
         let min_lod = 0xab3;
         let guest = [0x1234_5678, 0x8000_0012 | (56 << 20) | (min_lod << 8), 0x807f_003f,
-            0x9001_0fac, 0, 0x0071_2330, 0x0008_0000, 0x1234];
-        let use_info = TsharpUse { pc: 0, guest_format: 56 };
-        let mut a = Asm::new();
-        for (idx, word) in guest.into_iter().enumerate() {
-            a.sop1("s_mov_b32", 8 + idx as u16, L(word));
+            0x9003_2fac, 0, 0x0071_2330, 0x0008_0000, 0x1234];
+        for host in [NativeGfx::Gfx11, NativeGfx::Gfx12] {
+            let use_info = TsharpUse { pc: 0, guest_format: 56, host };
+            let mut a = Asm::new();
+            for (idx, word) in guest.into_iter().enumerate() {
+                a.sop1("s_mov_b32", 8 + idx as u16, L(word));
+            }
+            a.sopc("s_cmp_lg_u32", I(1), I(0));
+            let (prefix, desc) = image::image_prefix(8, 0xffff_ffff_0000, use_info).unwrap();
+            a.raw(&prefix);
+            a.sop2("s_cselect_b32", 47, I(1), I(0));
+            a.end();
+            let (sgprs, _) = run(&a.words(), 1);
+            let mut expected = guest;
+            if host == NativeGfx::Gfx11 {
+                expected[1] = 0x8000_0012 | (42 << 20) | (3 << 16);
+                expected[2] &= 0x7fff_ffff;
+                expected[5] = (guest[5] & 0x00ff_ff0f) | ((min_lod & 31) << 27);
+                expected[6] |= min_lod >> 5;
+            } else {
+                expected[1] = 0x8000_0012 | (42 << 17) | (3 << 12) | (2 << 25);
+                expected[2] &= 0x0fff_cfff;
+                expected[3] = (guest[3] & 0xfff0_0fff) | (3 << 15);
+                expected[5] = 0x0070_0000 | (0x123 << 5) | ((min_lod & 63) << 26);
+                expected[6] = 0x8000 | (min_lod >> 6);
+                expected[7] = 0;
+            }
+            assert_eq!(&sgprs[8..16], &guest);
+            assert_eq!(&sgprs[desc as usize..desc as usize + 8], &expected);
+            assert_eq!(sgprs[47], 1);
         }
-        a.sopc("s_cmp_lg_u32", I(1), I(0));
-        let (prefix, desc) = image::image_prefix(8, 0xffff_ffff_0000, use_info).unwrap();
-        a.raw(&prefix);
-        a.sop2("s_cselect_b32", 47, I(1), I(0));
-        a.end();
-        let (sgprs, _) = run(&a.words(), 1);
-        let mut expected = guest;
-        expected[1] = 0x8000_0012 | (42 << 20) | (3 << 16);
-        expected[2] &= 0x7fff_ffff;
-        expected[5] = (guest[5] & 0x00ff_ff0f) | ((min_lod & 31) << 27);
-        expected[6] |= min_lod >> 5;
-        assert_eq!(&sgprs[8..16], &guest);
-        assert_eq!(&sgprs[desc as usize..desc as usize + 8], &expected);
-        assert_eq!(sgprs[47], 1);
     }
 
     #[test]
@@ -1190,7 +1201,7 @@ mod tests {
         let mut snapshots = vec![None; plan.resources.len()];
         let good = [0, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
         snapshots[resource] = Some(good);
-        let images = linear_image_uses(&code, &plan, &snapshots).unwrap();
+        let images = linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx11).unwrap();
         let samplers = [SamplerUse { pc: 0, host: NativeGfx::Gfx11 }];
         let (out, stats) = common_subset_with_image_uses(&words, &Opts::default(), &[], &samplers, &images, 0xfff).unwrap();
         assert_eq!((stats.tsharp_shims, stats.sampler_shims), (1, 1));
@@ -1204,10 +1215,17 @@ mod tests {
         let mut bad = good;
         bad[3] |= 1 << 20; // tiled
         snapshots[resource] = Some(bad);
-        assert!(linear_image_uses(&code, &plan, &snapshots).is_err());
+        assert!(linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx11).is_err());
         snapshots[resource] = Some(good);
         let samplers = [SamplerUse { pc: 0, host: NativeGfx::Gfx12 }];
         assert!(common_subset_with_image_uses(&words, &Opts::default(), &[], &samplers, &images, 0xfff).is_err());
+        let images = linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx12).unwrap();
+        let (out, stats) = common_subset_with_image_uses(&words, &Opts::default(), &[], &samplers, &images, 0xfff).unwrap();
+        assert_eq!((stats.tsharp_shims, stats.sampler_shims), (1, 1));
+        let instructions = crate::decode_program(&out).unwrap();
+        let sample = instructions.iter().find(|i| i.enc == Enc::Mimg).unwrap();
+        let (image, sampler) = (sample.mimg_srsrc(), sample.mimg_ssamp());
+        assert!(image + 8 <= sampler || sampler + 4 <= image);
     }
 
     #[test]

@@ -84,8 +84,8 @@ fn main() {
     // --common-vsharp <file> <out> <hex address> <pc[:guest format]>... [--reserved=<hex mask>]
     // Plain descriptor uses with the optional format proved by the caller.
     // --common-sampler <file> <out> <hex address> gfx11|gfx12 <pc>... [--reserved=<hex mask>]
-    // --common-image <file> <out> <hex address> <pc:decimal format[:s]>... [--reserved=MASK]
-    // Linear gfx11 T# conversions; :s also converts the sampler at that PC.
+    // --common-image <file> <out> <hex address> [gfx11|gfx12] <pc:decimal format[:s]>... [--reserved=MASK]
+    // Linear T# conversions (gfx11 default); :s also converts the sampler at that PC.
     if files.first().is_some_and(|f| matches!(f.as_str(), "--common" | "--common-vsharp" | "--common-sampler" | "--common-image")) && files.len() >= 3 {
         let mut bytes = std::fs::read(&files[1]).expect("read shader");
         if let Some(at) = bytes.windows(4).position(|w| w == b"sl00") {
@@ -145,7 +145,12 @@ fn main() {
             let mut images = Vec::new();
             let mut samplers = Vec::new();
             let mut reserved = 0;
-            for arg in files.iter().skip(4) {
+            let (host, start) = match files.get(4).map(String::as_str) {
+                Some("gfx11") => (rdna::reenc::NativeGfx::Gfx11, 5),
+                Some("gfx12") => (rdna::reenc::NativeGfx::Gfx12, 5),
+                _ => (rdna::reenc::NativeGfx::Gfx11, 4),
+            };
+            for arg in files.iter().skip(start) {
                 if let Some(mask) = arg.strip_prefix("--reserved=") {
                     reserved = u128::from_str_radix(mask.trim_start_matches("0x"), 16).expect("hex SGPR mask");
                     continue;
@@ -156,10 +161,10 @@ fn main() {
                 let guest_format = fields.next().expect("guest format").parse().expect("decimal guest format");
                 if let Some(sampler) = fields.next() {
                     assert_eq!(sampler, "s", "expected pc:format[:s]");
-                    samplers.push(rdna::reenc::SamplerUse { pc, host: rdna::reenc::NativeGfx::Gfx11 });
+                    samplers.push(rdna::reenc::SamplerUse { pc, host });
                 }
                 assert!(fields.next().is_none(), "expected pc:format[:s]");
-                images.push(rdna::reenc::TsharpUse { pc, guest_format });
+                images.push(rdna::reenc::TsharpUse { pc, guest_format, host });
             }
             assert!(!images.is_empty(), "at least one T# shim PC required");
             rdna::reenc::common_subset_with_image_uses(

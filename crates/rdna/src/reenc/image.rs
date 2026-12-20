@@ -1,4 +1,4 @@
-//! Copy a proved linear 2D guest image view to the gfx11 descriptor layout.
+//! Copy a proved linear 2D guest image view to the gfx11/12 descriptor layout.
 //!
 //! Address and image storage are shared with the guest only when the memory owner
 //! has established layout equivalence. Tiled/metadata-backed images need a host
@@ -8,11 +8,12 @@ use super::{host_vsharp_format, sampler, take_sgprs, NativeGfx, Refusal, Sampler
 use crate::{Enc, Inst, OP_VCC_LO};
 use crate::asm::{Asm, Src::{I, L, S}};
 
-/// A selected image access to a proved, linear, uncompressed 2D view on gfx11.
+/// A selected image access to a proved, linear, uncompressed 2D view.
 #[derive(Clone, Copy, Debug)]
 pub struct TsharpUse {
     pub pc: u32,
     pub guest_format: u16,
+    pub host: NativeGfx,
 }
 
 fn host_image_format(guest: u16) -> Option<u32> {
@@ -38,7 +39,7 @@ fn image_user(i: &Inst) -> bool {
 /// also prove the linear host storage layout at the guest VA, including mip pitch.
 /// This does not admit descriptor tables or views that can be picked dynamically.
 pub fn linear_image_uses(
-    code: &[Inst], plan: &crate::analysis::Plan, descriptors: &[Option<[u32; 8]>],
+    code: &[Inst], plan: &crate::analysis::Plan, descriptors: &[Option<[u32; 8]>], host: NativeGfx,
 ) -> Result<Vec<TsharpUse>, Refusal> {
     let mut uses = Vec::new();
     for i in code.iter().filter(|i| i.enc == Enc::Mimg) {
@@ -73,7 +74,7 @@ pub fn linear_image_uses(
         if i.base_name() == Some("image_atomic_or") && guest_format != 20 {
             return Err(Refusal(format!("{:#x}: atomic image format is not R32_UINT", i.pc)));
         }
-        uses.push(TsharpUse { pc: i.pc, guest_format });
+        uses.push(TsharpUse { pc: i.pc, guest_format, host });
     }
     Ok(uses)
 }
@@ -98,20 +99,49 @@ pub(super) fn image_prefix(
     for offset in (0..8).step_by(2) {
         a.sop1("s_mov_b64", desc + offset, S(source + offset));
     }
-    // Word1 MIN_LOD -> words5/6; word5 MAX_MIP -> word1.
+    // Both hosts move word1 MIN_LOD into words5/6 and word5 MAX_MIP into word1.
     a.sop2("s_bfe_u32", min_lod, S(desc + 1), L((12 << 16) | 8));
     a.sop2("s_bfe_u32", temp, S(desc + 5), L((4 << 16) | 4));
-    a.sop2("s_lshl_b32", temp, S(temp), I(16));
     a.sop2("s_and_b32", desc + 1, S(desc + 1), L(0xc000_00ff));
-    a.sop2("s_or_b32", desc + 1, S(desc + 1), L(format << 20));
-    a.sop2("s_or_b32", desc + 1, S(desc + 1), S(temp));
-    a.sop2("s_and_b32", desc + 2, S(desc + 2), L(0x7fff_ffff));
-    a.sop2("s_lshl_b32", temp, S(min_lod), I(27));
-    a.sop2("s_and_b32", desc + 5, S(desc + 5), L(0x00ff_ff0f));
-    a.sop2("s_or_b32", desc + 5, S(desc + 5), S(temp));
-    a.sop2("s_lshr_b32", min_lod, S(min_lod), I(5));
-    a.sop2("s_and_b32", desc + 6, S(desc + 6), L(0xffff_fc00));
-    a.sop2("s_or_b32", desc + 6, S(desc + 6), S(min_lod));
+    match use_info.host {
+        NativeGfx::Gfx11 => {
+            a.sop2("s_lshl_b32", temp, S(temp), I(16));
+            a.sop2("s_or_b32", desc + 1, S(desc + 1), L(format << 20));
+            a.sop2("s_or_b32", desc + 1, S(desc + 1), S(temp));
+            a.sop2("s_and_b32", desc + 2, S(desc + 2), L(0x7fff_ffff));
+            a.sop2("s_lshl_b32", temp, S(min_lod), I(27));
+            a.sop2("s_and_b32", desc + 5, S(desc + 5), L(0x00ff_ff0f));
+            a.sop2("s_or_b32", desc + 5, S(desc + 5), S(temp));
+            a.sop2("s_lshr_b32", min_lod, S(min_lod), I(5));
+            a.sop2("s_and_b32", desc + 6, S(desc + 6), L(0xffff_fc00));
+            a.sop2("s_or_b32", desc + 6, S(desc + 6), S(min_lod));
+        }
+        NativeGfx::Gfx12 => {
+            a.sop2("s_lshl_b32", temp, S(temp), I(12));
+            a.sop2("s_or_b32", desc + 1, S(desc + 1), L(format << 17));
+            a.sop2("s_or_b32", desc + 1, S(desc + 1), S(temp));
+            // BASE_LEVEL moved from word3 into word1, and LAST_LEVEL moved down one bit.
+            a.sop2("s_bfe_u32", temp, S(source + 3), L((4 << 16) | 12));
+            a.sop2("s_lshl_b32", temp, S(temp), I(25));
+            a.sop2("s_or_b32", desc + 1, S(desc + 1), S(temp));
+            a.sop2("s_and_b32", desc + 2, S(desc + 2), L(0x0fff_cfff));
+            a.sop2("s_bfe_u32", temp, S(source + 3), L((4 << 16) | 16));
+            a.sop2("s_lshl_b32", temp, S(temp), I(15));
+            a.sop2("s_and_b32", desc + 3, S(desc + 3), L(0xfff0_0fff));
+            a.sop2("s_or_b32", desc + 3, S(desc + 3), S(temp));
+            // MIN_LOD_WARN moved three bits lower, MIN_LOD is now split 6+7 bits.
+            a.sop2("s_bfe_u32", temp, S(source + 5), L((12 << 16) | 8));
+            a.sop2("s_lshl_b32", temp, S(temp), I(5));
+            a.sop2("s_and_b32", desc + 5, S(desc + 5), L(0x00f0_0000));
+            a.sop2("s_or_b32", desc + 5, S(desc + 5), S(temp));
+            a.sop2("s_lshl_b32", temp, S(min_lod), I(26));
+            a.sop2("s_or_b32", desc + 5, S(desc + 5), S(temp));
+            a.sop2("s_lshr_b32", min_lod, S(min_lod), I(6));
+            // No compression or metadata addresses. Maximum uncompressed block 256B.
+            a.sop2("s_or_b32", desc + 6, S(min_lod), L(1 << 15));
+            a.sop1("s_mov_b32", desc + 7, I(0));
+        }
+    }
     a.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
     Ok((a.words(), desc))
 }
@@ -123,8 +153,8 @@ pub(super) fn image_shim(i: &Inst, raw: &[u32], use_info: TsharpUse, samp: Optio
     if i.base_name() == Some("image_atomic_or") && use_info.guest_format != 20 {
         return Err(Refusal(format!("{:#x}: atomic image format is not R32_UINT", i.pc)));
     }
-    if samp.is_some_and(|s| s.host != NativeGfx::Gfx11) {
-        return Err(Refusal(format!("{:#x}: T# conversion currently requires gfx11", i.pc)));
+    if samp.is_some_and(|s| s.host != use_info.host) {
+        return Err(Refusal(format!("{:#x}: T# and S# host generations differ", i.pc)));
     }
     let (mut out, desc) = image_prefix(i.mimg_srsrc(), free, use_info)?;
     let mut raw = raw.to_vec();
