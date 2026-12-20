@@ -135,13 +135,37 @@ fn main() {
         let launch = GraphicsLaunch { code_base: hex(&files[2]), rsrc1: hex(&files[3]) as u32, rsrc2: hex(&files[4]) as u32, wave: files[5].parse().expect("wave size"), host, stage };
         match GraphicsPlan::new(&words, launch).and_then(|p| {
             let compatible = files[8..].iter().any(|a| a == "--vulkan-sample-a");
-            let prepare = if compatible { rdna::reenc::prepare_graphics_vulkan_compatible } else { rdna::reenc::prepare_graphics };
+            let passthrough = files[8..].iter().any(|a| a == "--gfx12-preallocated-passthrough");
+            assert!(!(passthrough && compatible), "passthrough and sample normalization are separate modes");
+            let prepare = if passthrough { rdna::reenc::prepare_gfx12_preallocated_passthrough } else if compatible { rdna::reenc::prepare_graphics_vulkan_compatible } else { rdna::reenc::prepare_graphics };
             if files[0] == "--native-prepare-graphics-host" {
-                assert!(files[8..].iter().all(|a| a == "--vulkan-sample-a"), "host-patched fixture takes no guest snapshots");
+                assert!(files[8..].iter().all(|a| matches!(a.as_str(), "--vulkan-sample-a" | "--gfx12-preallocated-passthrough")), "host-patched fixture takes no guest snapshots");
                 prepare(&p, Descriptors::HostPatched)
             } else {
-                with_native_snapshots(&files[8..], p.resources().resources.len(), |proof|
-                    prepare(&p, Descriptors::Guest(proof)))
+                with_native_snapshots(&files[8..], p.resources().resources.len(), |proof| {
+                    if let Some(indices) = files[8..].iter().find_map(|a| a.strip_prefix("--host-image-table=")) {
+                        let mut resources = vec![false; p.resources().resources.len()];
+                        for index in indices.split(',') { resources[index.parse::<usize>().expect("image resource index")] = true; }
+                        let ps_system_sgprs = files[8..].iter().find_map(|a| a.strip_prefix("--ps-system-sgprs="))
+                            .expect("proved pixel system SGPR count").parse().expect("system SGPR count");
+                        let mut writable_resources = vec![false; resources.len()];
+                        if let Some(indices) = files[8..].iter().find_map(|a| a.strip_prefix("--host-image-writable=")) {
+                            for index in indices.split(',') {
+                                writable_resources[index.parse::<usize>().expect("writable image resource index")] = true;
+                            }
+                        }
+                        let table = rdna::reenc::HostImageTableProof { resources: &resources, writable_resources: &writable_resources, ps_system_sgprs };
+                        let result = if compatible {
+                            rdna::reenc::prepare_graphics_host_images_vulkan_compatible(&p, proof, table)?
+                        } else {
+                            rdna::reenc::prepare_graphics_host_images(&p, proof, table)?
+                        };
+                        eprintln!("host image table user slot {} host user SGPRs {} slots {}", result.table_user_sgpr, result.host_user_sgprs, result.table_slots);
+                        Ok(result.prepared)
+                    } else {
+                        prepare(&p, Descriptors::Guest(proof))
+                    }
+                })
             }
         }) {
             Ok(prepared) => { eprintln!("decoder {} {:?}", prepared.decoder_id, prepared.stats); print!("{}", prepared.listing); }
@@ -200,6 +224,8 @@ fn main() {
         let dynamic_image_formats = files.iter().position(|s| s == "--dynamic-image-formats").map(|i| files.remove(i)).is_some();
         let guest_vgprs = files.iter().position(|s| s.starts_with("--guest-vgprs="))
             .map(|i| files.remove(i).trim_start_matches("--guest-vgprs=").parse().expect("guest VGPR allocation"));
+        let guest_wave = files.iter().position(|s| s.starts_with("--guest-wave="))
+            .map(|i| files.remove(i).trim_start_matches("--guest-wave=").parse().expect("guest wave size"));
         let float_mode = files.iter().position(|s| s.starts_with("--float-mode="))
             .map(|i| u8::from_str_radix(files.remove(i).trim_start_matches("--float-mode=").trim_start_matches("0x"), 16).expect("hex FLOAT_MODE"))
             .unwrap_or(0xc0);
@@ -212,7 +238,7 @@ fn main() {
             code.pop();
         }
         let base = files.get(3).and_then(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok());
-        let opts = rdna::reenc::Opts { code_base: base, float_mode: Some(float_mode), dynamic_vsharp_formats, dynamic_image_formats, guest_vgprs, ..Default::default() };
+        let opts = rdna::reenc::Opts { code_base: base, float_mode: Some(float_mode), dynamic_vsharp_formats, dynamic_image_formats, guest_vgprs, guest_wave, ..Default::default() };
         let result = if files[0] == "--common-vsharp" {
             let mut shims = Vec::new();
             let mut reserved = 0;
@@ -231,7 +257,7 @@ fn main() {
                         }
                     });
                     assert!(fields.next().is_none(), "expected pc[:format]");
-                    shims.push(rdna::reenc::VsharpUse { pc, guest_format });
+                    shims.push(rdna::reenc::VsharpUse { pc, guest_format, scalar_byte_stride: false });
                 }
             }
             assert!(!shims.is_empty(), "at least one V# shim PC required");
@@ -280,7 +306,7 @@ fn main() {
                 let guest_format = fields.next().expect("guest format").parse().expect("decimal guest format");
                 if buffer.is_some() {
                     assert!(fields.next().is_none(), "expected v:pc:format");
-                    buffers.push(rdna::reenc::VsharpUse { pc, guest_format: Some(u8::try_from(guest_format).expect("V# format fits in u8")) });
+                    buffers.push(rdna::reenc::VsharpUse { pc, guest_format: Some(u8::try_from(guest_format).expect("V# format fits in u8")), scalar_byte_stride: false });
                     continue;
                 }
                 let mut sampler = false;

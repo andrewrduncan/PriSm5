@@ -28,6 +28,17 @@ pub(crate) fn is_vmovrel(name: &str) -> bool {
 /// following its definitions back through straight-line code (no merge point crossed). None:
 /// the register files stay arrays.
 pub(crate) fn m0_sets(code: &[Inst]) -> Option<HashMap<u32, Vec<u32>>> {
+    m0_sets_with(code, &HashMap::new())
+}
+
+/// The native path can also prove the M0 chosen by a lane-selection
+/// loop. The loop is kept; each indexed move still executes with its guest EXEC.
+pub(crate) fn m0_sets_native(code: &[Inst], wave: Option<u8>) -> Option<HashMap<u32, Vec<u32>>> {
+    let waterfall = match wave { Some(wave @ (32 | 64)) => waterfall_sets(code, wave), _ => HashMap::new() };
+    m0_sets_with(code, &waterfall)
+}
+
+fn m0_sets_with(code: &[Inst], waterfall: &HashMap<u32, Vec<u32>>) -> Option<HashMap<u32, Vec<u32>>> {
     let names: Vec<&str> = code.iter().map(|i| i.name().unwrap_or("")).collect();
     // (Jumps to computed addresses could enter any block: every block's predecessors must be
     // known.)
@@ -40,10 +51,134 @@ pub(crate) fn m0_sets(code: &[Inst]) -> Option<HashMap<u32, Vec<u32>>> {
         if !is_vmovrel(n) {
             continue;
         }
-        let set = value_before(code, &names, &targets, k, OP_M0, 0)?;
+        let set = value_before(code, &names, &targets, k, OP_M0, 0).or_else(|| waterfall.get(&code[k].pc).cloned())?;
         out.insert(code[k].pc, set);
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// A lane-selection loop partitions a saved EXEC by an unchanged
+/// vector index. Its readfirstlane result is one of the index's values on
+/// entry: the backedge only restores the remaining lanes of that same mask.
+fn waterfall_sets(code: &[Inst], wave: u8) -> HashMap<u32, Vec<u32>> {
+    let mut out = HashMap::new();
+    for k in 0..code.len() {
+        if let Some((sites, values)) = waterfall_set(code, k, wave) {
+            for pc in sites {
+                out.insert(pc, values.clone());
+            }
+        }
+    }
+    out
+}
+
+fn waterfall_set(code: &[Inst], k: usize, wave: u8) -> Option<(Vec<u32>, Vec<u32>)> {
+    use crate::{Enc, Ext, OP_EXEC_HI, OP_EXEC_LO, OP_VGPR0};
+    let wide = wave == 64;
+    let mask_mov = if wide { "s_mov_b64" } else { "s_mov_b32" };
+    let mask_andn = if wide { "s_andn2_b64" } else { "s_andn2_b32" };
+    let head = &code[k];
+    if head.base_name()? != "v_readfirstlane_b32" || head.enc != Enc::Vop1 || head.ext != Ext::None || head.vdst() > 105 || head.src(0) < OP_VGPR0 {
+        return None;
+    }
+    let (dst, index) = (head.vdst(), head.src(0));
+    let mut body = (k + 1..code.len()).filter(|&j| !matches!(code[j].base_name(), Some("s_waitcnt" | "s_nop")));
+    let cmp = &code[body.next()?];
+    if cmp.base_name()? != "v_cmpx_eq_u32" || cmp.enc != Enc::Vopc || cmp.ext != Ext::None || (cmp.src(0), cmp.src(1)) != (dst, index) {
+        return None;
+    }
+    let mov = &code[body.next()?];
+    if mov.base_name()? != "s_mov_b32" || (mov.sdst(), mov.ssrc0()) != (OP_M0, dst) {
+        return None;
+    }
+    let mut sites = Vec::new();
+    let mut left = body.next()?;
+    while code[left].base_name()? == "v_movrels_b32" {
+        let read = &code[left];
+        if read.enc != Enc::Vop1 || read.ext != Ext::None || read.src(0) < OP_VGPR0 || read.vdst() == index - OP_VGPR0 {
+            return None;
+        }
+        sites.push(read.pc);
+        left = body.next()?;
+    }
+    let left = &code[left];
+    let rem = left.sdst();
+    if sites.is_empty() || left.base_name()? != mask_andn || rem > 105 || wide && (rem % 2 != 0 || rem == 105 || rem + 1 == dst) || rem == dst || (left.ssrc0(), left.ssrc1()) != (rem, OP_EXEC_LO) {
+        return None;
+    }
+    let exec = &code[body.next()?];
+    if exec.base_name()? != mask_mov || (exec.sdst(), exec.ssrc0()) != (OP_EXEC_LO, rem) {
+        return None;
+    }
+    let back = body.next()?;
+    if code[back].base_name()? != "s_cbranch_scc1" {
+        return None;
+    }
+    // A backedge may land on the wait/nop prefix of readfirstlane.
+    let loop_pc = code[back].branch_target()?;
+    let loop_head = (0..=k).rev().find(|&j| code[j].pc == loop_pc)?;
+    if code[loop_head..k].iter().any(|i| !matches!(i.base_name(), Some("s_waitcnt" | "s_nop"))) {
+        return None;
+    }
+    // Every vector definition in the proof must run under the exact saved
+    // EXEC. No jumps into the preheader or loop except this backedge.
+    let start = (k.saturating_sub(MAX_SCAN)..k).rev().find(|&j| {
+        let i = &code[j];
+        i.base_name() == Some(mask_mov) && (i.sdst(), i.ssrc0()) == (rem, OP_EXEC_LO)
+    })?;
+    if loop_head <= start {
+        return None;
+    }
+    for i in &code[start + 1..k] {
+        let name = i.base_name()?;
+        if super::may_write_sgpr(i, OP_EXEC_LO) || super::may_write_sgpr(i, rem) || wide && (super::may_write_sgpr(i, OP_EXEC_HI) || super::may_write_sgpr(i, rem + 1)) || name.starts_with("v_cmpx") || name.contains("wrexec") || name.starts_with("s_setreg") || name.starts_with("v_swap") || name.contains("movrel") || i.branch_target().is_some() {
+            return None;
+        }
+    }
+    if code.iter().enumerate().any(|(j, i)| j != back && i.branch_target().is_some_and(|pc| pc > code[start].pc && pc <= code[back].pc)) {
+        return None;
+    }
+    let values = vector_values(code, start + 1, k, index, 0)?;
+    Some((sites, values))
+}
+
+/// Finite integer values of an active lane's VGPR in a straight-line region
+/// with unchanged EXEC. Only operations whose integer semantics are explicit
+/// here can supply a definition; every other writer stops the proof.
+fn vector_values(code: &[Inst], start: usize, at: usize, operand: u16, depth: u32) -> Option<Vec<u32>> {
+    use crate::{Enc, Ext, OP_VGPR0, bits};
+    if operand < OP_VGPR0 || depth > MAX_DEPTH {
+        return None;
+    }
+    let v = operand - OP_VGPR0;
+    let k = (start..at).rev().find(|&j| crate::wavered::vgpr_rw(&code[j], v).1)?;
+    let i = &code[k];
+    let name = i.base_name()?;
+    if i.vdst() != v || !matches!(i.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3) {
+        return None;
+    }
+    let value = |op| constant(i, op).map(|c| vec![c]).or_else(|| vector_values(code, start, k, op, depth + 1));
+    let source = |n| value(i.src(n));
+    // The SDWA form admits only whole-dword integer selects with no
+    // modifiers, as in the guest's ordinary index construction.
+    if let Ext::Sdwa(x) = i.ext {
+        if name != "v_cndmask_b32" || i.enc != Enc::Vop2 || bits(x, 8, 8) != 6 || bits(x, 16, 8) != 0x86 || bits(x, 24, 8) != 0x86 {
+            return None;
+        }
+        return fit(value(bits(x, 0, 8) as u16)?.into_iter().chain(value(bits(i.w0, 9, 8) as u16)?));
+    }
+    if i.ext != Ext::None || i.enc == Enc::Vop3 && (bits(i.w0, 8, 8) != 0 || bits(i.w1, 27, 5) != 0) {
+        return None;
+    }
+    match name {
+        "v_mov_b32" => source(0),
+        "v_cndmask_b32" => fit(source(0)?.into_iter().chain(source(1)?)),
+        "v_or_b32" => combine(source(0)?, source(1)?, |a, b| a | b),
+        "v_and_b32" => combine(source(0)?, source(1)?, |a, b| a & b),
+        "v_ffbl_b32" => fit(source(0)?.into_iter().map(|x| if x == 0 { u32::MAX } else { x.trailing_zeros() })),
+        "v_lshl_add_u32" => combine(combine(source(0)?, source(1)?, |a, b| a << (b & 31))?, source(2)?, u32::wrapping_add),
+        _ => None,
+    }
 }
 
 /// Selects a program's relative reads may emit in all before its register files become arrays.
