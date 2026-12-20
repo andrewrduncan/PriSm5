@@ -13,10 +13,17 @@
 //! decoded and counted but not rendered yet.
 
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
+use guest_gpu::pm4::{compare, DirectDraw, DispatchIndirectAddress, Header, PacketType, WaitAddress, WaitComparison};
+use guest_gpu::registers::{Bank, ControlPacket, ControlState, RegisterState, RegisterWrite};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+fn ir_check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_IR_CHECK").ok().as_deref() == Some("1"))
+}
 
 pub const CTX_BASE: u32 = 0x28000;
 pub const SH_BASE: u32 = 0xB000;
@@ -301,6 +308,8 @@ pub struct Cp {
     same_run: u32,
     pub compute: bool,
     pub regs: Regs,
+    ir_shadow: Option<RegisterState>,
+    ir_observing_write: bool,
     index_base: u64,
     index_count: u32,
     num_instances: u32,
@@ -1251,16 +1260,16 @@ fn is_command(op: u32) -> bool {
 /// Whether the label wait `opc` with the words `p` is for the value its run wrote last to that
 /// label (`labels`: address, value, bytes; `gfx_handshakes`).
 fn own_label_wait(opc: u32, p: &dyn Fn(u64) -> u32, labels: &[(u64, u64, u8)]) -> bool {
-    let (c, a, wide) = (p(0), addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64);
-    if (c >> 4) & 3 != 1 {
+    let wait = WaitAddress::decode(opc == op::WAIT_REG_MEM64, p);
+    let (a, wide) = (wait.address, wait.wide);
+    if !wait.compares_memory() {
         return false;
     }
     let Some(&(_, v, bytes)) = labels.iter().find(|l| l.0 == a) else { return false };
     if wide && bytes < 8 {
         return false;
     }
-    let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
-    compare(c & 7, (if wide { v } else { v & 0xFFFF_FFFF }) & mask, reference & mask)
+    wait.comparison(p).satisfied(if wide { v } else { v & 0xFFFF_FFFF })
 }
 
 /// Packets that leave a run open (state only; see `Cp::scan_commands`).
@@ -1510,18 +1519,6 @@ impl Fetched {
     }
 }
 
-fn compare(func: u32, value: u64, reference: u64) -> bool {
-    match func & 7 {
-        0 => true,
-        1 => value < reference,
-        2 => value <= reference,
-        3 => value == reference,
-        4 => value != reference,
-        5 => value >= reference,
-        6 => value > reference,
-        _ => false,
-    }
-}
 
 /// Last GPU write to each label-sized address: (queue, value, packet address)
 /// for wait diagnostics.
@@ -3042,6 +3039,8 @@ impl Cp {
             same_run: 0,
             compute,
             regs: Regs::new(),
+            ir_shadow: ir_check_on().then(|| RegisterState::new(CTX_DWORDS, SH_DWORDS, UC_DWORDS)),
+            ir_observing_write: false,
             index_base: 0,
             index_count: 0,
             num_instances: 1,
@@ -3172,6 +3171,18 @@ impl Cp {
         copy_prefix(&mut self.regs.ctx, &s.regs.ctx, high(Space::Ctx, CTX_DWORDS));
         copy_prefix(&mut self.regs.sh, &s.regs.sh, high(Space::Sh, SH_DWORDS));
         copy_prefix(&mut self.regs.uc, &s.regs.uc, high(Space::Uc, UC_DWORDS));
+        if let Some(shadow) = &mut self.ir_shadow {
+            shadow.replace(Bank::Context, &s.regs.ctx);
+            shadow.replace(Bank::Shader, &s.regs.sh);
+            shadow.replace(Bank::Uconfig, &s.regs.uc);
+            shadow.control = ControlState {
+                index_base: s.index_base,
+                index_count: s.index_count,
+                num_instances: s.num_instances,
+                draw_indirect_base: s.draw_indirect_base,
+                dispatch_indirect_base: s.dispatch_indirect_base,
+            };
+        }
         self.index_base = s.index_base;
         self.index_count = s.index_count;
         self.num_instances = s.num_instances;
@@ -3354,16 +3365,17 @@ impl Cp {
                 return Some(cur);
             }
             let h = f.rd(cur);
-            match h >> 30 {
-                3 => {}
-                2 => {
+            let header = Header::new(h);
+            match header.packet_type() {
+                PacketType::Type3 => {}
+                PacketType::Type2 => {
                     cur += 4;
                     continue;
                 }
                 _ => return Some(cur),
             }
-            let count = (h >> 16) & 0x3FFF;
-            let opcode = (h >> 8) & 0xFF;
+            let count = header.count_field();
+            let opcode = header.opcode();
             if count == 0x3FFF {
                 cur += 4;
                 continue;
@@ -3492,13 +3504,14 @@ impl Cp {
                 (super::exec::late_labels_on() && plain_label(p).is_some()).then_some(RUN_PASS_LABEL)
             }
             op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
-                let (c, a, wide) = (p(0), addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64);
-                if (c >> 4) & 3 != 1 || !valid(a, 8) {
+                let wait = WaitAddress::decode(opc == op::WAIT_REG_MEM64, p);
+                let (a, wide) = (wait.address, wait.wide);
+                if !wait.compares_memory() || !valid(a, 8) {
                     return None;
                 }
-                let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
+                let comparison = wait.comparison(p);
                 let v = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
-                compare(c & 7, v & mask, reference & mask).then_some(RUN_PASS_WAIT)
+                comparison.satisfied(v).then_some(RUN_PASS_WAIT)
             }
             _ => None,
         }
@@ -3538,9 +3551,8 @@ impl Cp {
         // on the recording batch's own value, the work after it ordered after that write. A
         // label the batch no longer holds open, or another value: the chunk stops here.
         if !self.compute && gfx_handshakes() {
-            let c = p(0);
-            let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
-            let pass = |x: u64| compare(c & 7, x & mask, reference & mask);
+            let comparison = WaitComparison::decode(wide, p(0), p);
+            let pass = |x: u64| comparison.satisfied(x);
             let Some(e) = self.exec.as_mut() else { return false };
             if e.label_is_late(a) {
                 e.write_late_labels();
@@ -3642,20 +3654,20 @@ impl Cp {
                 (matches!(dst, 1 | 2 | 5) && (1..=16).contains(&count) && a % 4 == 0 && valid(a, 4 * count)).then_some(COMPUTE_PASS_WRITE)
             }
             op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
-                let (c, a, wide) = (p(0), addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64);
-                if (c >> 4) & 3 != 1 || !valid(a, 8) {
+                let wait = WaitAddress::decode(opc == op::WAIT_REG_MEM64, p);
+                let (a, wide) = (wait.address, wait.wide);
+                if !wait.compares_memory() || !valid(a, 8) {
                     return None;
                 }
-                let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
-                let func = c & 7;
+                let comparison = wait.comparison(p);
                 // A write earlier in the run decides it (the last one there).
                 if let Some(&(_, v, bytes)) = writes.iter().rev().find(|w| w.0 == a) {
                     let v = if wide && bytes < 8 { return None } else if wide { v } else { v & 0xFFFF_FFFF };
-                    return compare(func, v & mask, reference & mask).then_some(RUN_PASS_WAIT_OWN);
+                    return comparison.satisfied(v).then_some(RUN_PASS_WAIT_OWN);
                 }
                 self.before_fetch(a, 8);
                 let v = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
-                compare(func, v & mask, reference & mask).then_some(RUN_PASS_WAIT)
+                comparison.satisfied(v).then_some(RUN_PASS_WAIT)
             }
             _ => None,
         }
@@ -4111,23 +4123,24 @@ impl Cp {
         let mut n = 0u64;
         while c < end && valid(c, 4) {
             let h = f.rd(c);
-            match h >> 30 {
-                3 => {}
-                2 => {
+            let header = Header::new(h);
+            match header.packet_type() {
+                PacketType::Type3 => {}
+                PacketType::Type2 => {
                     c += 4;
                     continue;
                 }
                 _ => break,
             }
-            let count = (h >> 16) & 0x3FFF;
+            let count = header.count_field();
             if count == 0x3FFF {
                 c += 4;
                 continue;
             }
-            if h & 1 != 0 {
+            if header.predicated() {
                 break;
             }
-            let opc = (h >> 8) & 0xFF;
+            let opc = header.opcode();
             let len = count as u64 + 1;
             let next = c + 4 * (len + 1);
             if next > end || !valid(c, 4 * (len + 1)) {
@@ -4199,25 +4212,26 @@ impl Cp {
                 break c;
             }
             let h = f.rd(c);
+            let header = Header::new(h);
             sig = (sig ^ h as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            match h >> 30 {
-                3 => {}
-                2 => {
+            match header.packet_type() {
+                PacketType::Type3 => {}
+                PacketType::Type2 => {
                     c += 4;
                     continue;
                 }
                 _ => break c,
             }
-            let count = (h >> 16) & 0x3FFF;
+            let count = header.count_field();
             if count == 0x3FFF {
                 c += 4;
                 continue;
             }
-            if h & 1 != 0 {
+            if header.predicated() {
                 why = 0x133;
                 break c;
             }
-            let opc = (h >> 8) & 0xFF;
+            let opc = header.opcode();
             let n = count as u64 + 1;
             let next = c + 4 * (n + 1);
             if next > end || !valid(c, 4 * (n + 1)) {
@@ -4264,7 +4278,8 @@ impl Cp {
                     op::DISPATCH_INDIRECT if gpu_dispatch_args => {}
                     op::DISPATCH_INDIRECT => {
                         cpu_args = true;
-                        args.push((if n >= 3 { addr64(p(0), p(1)) } else { disp_base + p(0) as u64 }, 12))
+                        let address = DispatchIndirectAddress::decode(n, &p);
+                        args.push((address.resolve(disp_base), 12))
                     }
                     _ => {}
                 }
@@ -4384,18 +4399,19 @@ impl Cp {
         for &s in &starts {
             while c < s {
                 let h = f.rd(c);
-                if h >> 30 == 2 {
+                let header = Header::new(h);
+                if header.packet_type() == PacketType::Type2 {
                     c += 4;
                     continue;
                 }
-                let count = (h >> 16) & 0x3FFF;
+                let count = header.count_field();
                 if count == 0x3FFF {
                     c += 4;
                     continue;
                 }
                 let n = count as u64 + 1;
                 let at = c;
-                let opc = (h >> 8) & 0xFF;
+                let opc = header.opcode();
                 // Register ranges in one copy (most of a run's packets).
                 let regs = match opc {
                     op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => Some((Space::Ctx, CTX_DWORDS)),
@@ -4453,18 +4469,19 @@ impl Cp {
             let mut c = c;
             while c < run_end {
                 let h = f.rd(c);
-                if h >> 30 == 2 {
+                let header = Header::new(h);
+                if header.packet_type() == PacketType::Type2 {
                     c += 4;
                     continue;
                 }
-                let count = (h >> 16) & 0x3FFF;
+                let count = header.count_field();
                 if count == 0x3FFF {
                     c += 4;
                     continue;
                 }
                 let n = count as u64 + 1;
                 let at = c;
-                let opc = (h >> 8) & 0xFF;
+                let opc = header.opcode();
                 let p = |i: u64| f.rd(at + 4 * (1 + i));
                 if matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) {
                     let (vtx_loc, inst_loc) = (p(1) & 0xFFFF, p(1) >> 16);
@@ -5354,11 +5371,12 @@ impl Cp {
                     let mut c = w.at;
                     while c < at && seq.len() < 24 && valid(c, 4) {
                         let h = unsafe { rd32(c) };
-                        if h >> 30 != 3 {
+                        let header = Header::new(h);
+                        if header.packet_type() != PacketType::Type3 {
                             break;
                         }
-                        let n = ((h >> 16) & 0x3FFF) as u64 + 1;
-                        let o = (h >> 8) & 0xFF;
+                        let n = header.count_field() as u64 + 1;
+                        let o = header.opcode();
                         seq.push(if o == op::WRITE_DATA && valid(c + 8, 8) { format!("WRITE_DATA->{:#x}", addr64(unsafe { rd32(c + 8) }, unsafe { rd32(c + 12) })) } else { op_name(o) });
                         c += 4 * (n + 1);
                     }
@@ -5834,15 +5852,16 @@ impl Cp {
                 return (n, "the buffer's end".into());
             }
             let h = unsafe { rd32(cur) };
-            match h >> 30 {
-                3 => {}
-                2 => {
+            let header = Header::new(h);
+            match header.packet_type() {
+                PacketType::Type3 => {}
+                PacketType::Type2 => {
                     cur += 4;
                     continue;
                 }
                 _ => return (n, "a header".into()),
             }
-            let count = (h >> 16) & 0x3FFF;
+            let count = header.count_field();
             if count == 0x3FFF {
                 cur += 4;
                 continue;
@@ -5854,7 +5873,7 @@ impl Cp {
             }
             let at = cur;
             let p = |i: u64| unsafe { rd32(at + 4 * (1 + i)) };
-            let opcode = (h >> 8) & 0xFF;
+            let opcode = header.opcode();
             match opcode {
                 op::SET_SH_REG | op::SET_SH_REG_INDEX => {
                     let first = p(0) & 0xFFFF;
@@ -5947,9 +5966,10 @@ impl Cp {
                 break;
             }
             let h = f.rd(cur);
-            match h >> 30 {
-                3 => {}
-                2 => {
+            let header = Header::new(h);
+            match header.packet_type() {
+                PacketType::Type3 => {}
+                PacketType::Type2 => {
                     cur += 4;
                     continue;
                 }
@@ -5958,17 +5978,17 @@ impl Cp {
                     break;
                 }
             }
-            let count = (h >> 16) & 0x3FFF;
+            let count = header.count_field();
             if count == 0x3FFF {
                 cur += 4;
                 continue;
             }
             // Predicated packets may be skipped at execution.
-            if h & 1 != 0 {
+            if header.predicated() {
                 why = END_PREDICATED;
                 break;
             }
-            let opcode = (h >> 8) & 0xFF;
+            let opcode = header.opcode();
             let n = count as u64 + 1;
             let next = cur + 4 * (n + 1);
             if next > end || !valid(cur, 4 * (n + 1)) {
@@ -6510,6 +6530,9 @@ impl Cp {
     /// for ordinary draws).
     fn clear_context(&mut self) {
         self.regs.ctx.fill(0);
+        if let Some(shadow) = &mut self.ir_shadow {
+            shadow.replace(Bank::Context, &[]);
+        }
         self.ctx_dirty = true;
         for &(i, val) in context_defaults() {
             self.set_reg(Space::Ctx, i, val);
@@ -6537,20 +6560,21 @@ impl Cp {
                 return Err("outside guest memory");
             }
             let h = f.rd(cur);
-            match h >> 30 {
-                3 => {}
-                2 => {
+            let header = Header::new(h);
+            match header.packet_type() {
+                PacketType::Type3 => {}
+                PacketType::Type2 => {
                     cur += 4;
                     continue;
                 }
-                0 => {
-                    cur += 4 * (((h >> 16) & 0x3FFF) as u64 + 2);
+                PacketType::Type0 => {
+                    cur += 4 * (header.count_field() as u64 + 2);
                     continue;
                 }
                 _ => return Err("bad packet header"),
             }
-            let count = (h >> 16) & 0x3FFF;
-            let opcode = (h >> 8) & 0xFF;
+            let count = header.count_field();
+            let opcode = header.opcode();
             if count == 0x3FFF {
                 cur += 4;
                 continue;
@@ -7150,6 +7174,16 @@ impl Cp {
                 self.ps_dirty = true;
             }
             v[index as usize] = value;
+            if !self.ir_observing_write {
+                if let Some(shadow) = &mut self.ir_shadow {
+                    let bank = match space {
+                        Space::Ctx => Bank::Context,
+                        Space::Sh => Bank::Shader,
+                        Space::Uc => Bank::Uconfig,
+                    };
+                    shadow.write(bank, index as usize, value);
+                }
+            }
             note_high(space, index as usize);
         }
     }
@@ -7301,15 +7335,16 @@ impl Cp {
                 break;
             }
             let h = f.rd(cur);
-            match h >> 30 {
-                3 => {}
-                2 => {
+            let header = Header::new(h);
+            match header.packet_type() {
+                PacketType::Type3 => {}
+                PacketType::Type2 => {
                     cur += 4;
                     continue;
                 }
-                0 => {
+                PacketType::Type0 => {
                     // Type-0: base register + (count + 1) values.
-                    let n = ((h >> 16) & 0x3FFF) as u64 + 1;
+                    let n = header.count_field() as u64 + 1;
                     cur += 4 * (n + 1);
                     self.note("type-0 packet skipped");
                     continue;
@@ -7319,8 +7354,8 @@ impl Cp {
                     break;
                 }
             }
-            let count = (h >> 16) & 0x3FFF;
-            let opcode = (h >> 8) & 0xFF;
+            let count = header.count_field();
+            let opcode = header.opcode();
             if count == 0x3FFF {
                 cur += 4; // header-only NOP
                 continue;
@@ -7501,7 +7536,7 @@ impl Cp {
                     9
                 } else if self.past_wait.is_some() {
                     10
-                } else if h & 1 != 0 {
+                } else if header.predicated() {
                     11
                 } else if self.held.is_some() {
                     12
@@ -7674,7 +7709,60 @@ impl Cp {
         // (Timeline only: the open batch's time by packet, `packet_clock_top`.)
         // (Not an indirect buffer: its packets count themselves.)
         let clock = (opcode != op::INDIRECT_BUFFER && super::timeline::on()).then(std::time::Instant::now);
-        let flow = self.packet_counted(opcode, h, at, n, p);
+        let bank = if self.ir_shadow.is_some() {
+            match opcode {
+                op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => Some(Bank::Context),
+                op::SET_SH_REG | op::SET_SH_REG_INDEX => Some(Bank::Shader),
+                op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => Some(Bank::Uconfig),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let control = if self.ir_shadow.is_some() {
+            match opcode {
+                op::INDEX_BASE => Some(ControlPacket::IndexBase),
+                op::INDEX_BUFFER_SIZE => Some(ControlPacket::IndexCount),
+                op::NUM_INSTANCES => Some(ControlPacket::Instances),
+                op::SET_BASE => Some(ControlPacket::SetBase),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let flow = if bank.is_some() || control.is_some() {
+            let observed = std::cell::RefCell::new(vec![None; n as usize]);
+            let read = |i| {
+                let word = p(i);
+                if let Some(value) = observed.borrow_mut().get_mut(i as usize) {
+                    if let Some(previous) = *value {
+                        assert_eq!(word, previous, "IR register packet changed during execution");
+                    }
+                    *value = Some(word);
+                }
+                word
+            };
+            self.ir_observing_write = bank.is_some();
+            let flow = self.packet_counted(opcode, h, at, n, &read);
+            self.ir_observing_write = false;
+            let observed = observed.into_inner();
+            let shadow = self.ir_shadow.as_mut().expect("IR shadow");
+            if let Some(bank) = bank {
+                let payload: Vec<u32> = observed.into_iter().map(|word| {
+                    word.expect("IR register packet payload was not observed")
+                }).collect();
+                if let Some(write) = RegisterWrite::decode(bank, &payload) {
+                    shadow.apply(&write);
+                }
+            } else if let Some(control) = control {
+                shadow.control.apply(control, h, &|i| {
+                    observed[i as usize].expect("IR control packet payload was not observed")
+                });
+            }
+            flow
+        } else {
+            self.packet_counted(opcode, h, at, n, p)
+        };
         if let Some(t) = clock {
             let ns = t.elapsed().as_nanos() as u64;
             PACKET_NS.with(|c| {
@@ -7686,6 +7774,28 @@ impl Cp {
     }
 
     fn packet_counted(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+        if let Some(shadow) = &self.ir_shadow {
+            if is_command(opcode) || matches!(opcode, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO) {
+                for (bank, legacy) in [(Bank::Context, &self.regs.ctx), (Bank::Shader, &self.regs.sh), (Bank::Uconfig, &self.regs.uc)] {
+                    if let Some((index, actual, expected)) = shadow.first_mismatch(bank, legacy) {
+                        panic!("IR shadow mismatch [{}] packet {at:#x} {bank:?} register {index:#x}: snapshot {actual:#x}, legacy {expected:#x}", self.name);
+                    }
+                }
+                let legacy = ControlState {
+                    index_base: self.index_base,
+                    index_count: self.index_count,
+                    num_instances: self.num_instances,
+                    draw_indirect_base: self.draw_indirect_base,
+                    dispatch_indirect_base: self.dispatch_indirect_base,
+                };
+                assert_eq!(shadow.control, legacy, "IR shadow control mismatch [{}] packet {at:#x}", self.name);
+                static CHECKED: AtomicU64 = AtomicU64::new(0);
+                let count = CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
+                if count.is_power_of_two() {
+                    crate::info!("IR shadow register banks: {count} commands checked, all matched");
+                }
+            }
+        }
         let dispatch = matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT);
         let draw = matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
         // (`DS_MARKER_CENSUS`: the command's recording time under its pass's markers.)
@@ -7814,9 +7924,17 @@ impl Cp {
                 let mut multi: Option<String> = None;
                 let mut indirect: Option<String> = None;
                 let args = match opcode {
-                    op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None, gpu: None }),
-                    op::DRAW_INDEX_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(3), instances, index: Some((addr64(p(1), p(2)), sz)), base_vertex: None, first_instance: 0, base_inst: None, gpu: None }),
-                    op::DRAW_INDEX_OFFSET_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(2), instances, index: Some((self.index_base + p(1) as u64 * sz as u64, sz)), base_vertex: None, first_instance: 0, base_inst: None, gpu: None }),
+                    op::DRAW_INDEX_AUTO | op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 => {
+                        let direct = match opcode {
+                            op::DRAW_INDEX_AUTO => Some(DirectDraw::auto(p)),
+                            op::DRAW_INDEX_2 => self.index_size().map(|sz| DirectDraw::indexed(p, sz)),
+                            _ => self.index_size().map(|sz| DirectDraw::offset(p, self.index_base, sz)),
+                        };
+                        direct.map(|draw| super::exec::DrawArgs {
+                            count: draw.count, instances, index: draw.index, base_vertex: None,
+                            first_instance: 0, base_inst: None, gpu: None,
+                        })
+                    }
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => 'args: {
                         // Arguments may have been written by earlier GPU work.
                         let a = self.draw_indirect_base + p(0) as u64;
@@ -8062,7 +8180,9 @@ impl Cp {
                     // Graphics ring: [offset from the SET_BASE base, initiator];
                     // compute queues: [address lo, address hi, initiator] (the
                     // form sceAgcAcbDispatchIndirect emits).
-                    let (a, initiator) = if n >= 3 { (addr64(p(0), p(1)), p(2)) } else { (self.dispatch_indirect_base + p(0) as u64, p(1)) };
+                    let address = DispatchIndirectAddress::decode(n, p);
+                    let a = address.resolve(self.dispatch_indirect_base);
+                    let initiator = p(address.initiator_index());
                     // Arguments that GPU work still writes: the GPU reads them
                     // (captures and interpreter checks need the group counts).
                     let gpu = valid(a, 12) && !super::capture::capturing() && !super::nan_probe::early_on() && !(super::exec::enabled() && super::emucheck::wanted(self)) && self.dispatch_gpu_indirect(a, initiator);
@@ -8237,24 +8357,14 @@ impl Cp {
             op::COPY_DATA => self.copy_data(p),
             op::DMA_DATA => self.dma_data(p),
             op::RELEASE_MEM => self.release_mem(p),
-            op::WAIT_REG_MEM => {
+            op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
                 if !super::tune::lazy_wait_submit() && self.held.is_none() {
                     self.submit_gpu("wait");
                 }
-                let c = p(0);
-                let a = addr64(p(1), p(2));
-                let flow = self.wait(c, a, false, p(3) as u64, p(4) as u64, at);
-                self.end_copy_scope_after_wait(a, false);
-                return flow;
-            }
-            op::WAIT_REG_MEM64 => {
-                if !super::tune::lazy_wait_submit() && self.held.is_none() {
-                    self.submit_gpu("wait");
-                }
-                let c = p(0);
-                let a = addr64(p(1), p(2));
-                let flow = self.wait(c, a, true, addr64(p(3), p(4)), addr64(p(5), p(6)), at);
-                self.end_copy_scope_after_wait(a, true);
+                let wait = WaitAddress::decode(opcode == op::WAIT_REG_MEM64, p);
+                let comparison = wait.comparison(p);
+                let flow = self.wait(wait.control, wait.address, wait.wide, comparison.reference, comparison.mask, at);
+                self.end_copy_scope_after_wait(wait.address, wait.wide);
                 return flow;
             }
             op::COND_EXEC => {
@@ -9577,6 +9687,9 @@ impl Cp {
                 1 => self.ctx_stack.push(self.regs.ctx.clone()),
                 2 => match self.ctx_stack.pop() {
                     Some(c) => {
+                        if let Some(shadow) = &mut self.ir_shadow {
+                            shadow.replace(Bank::Context, &c);
+                        }
                         self.regs.ctx = c;
                         self.ctx_dirty = true;
                     }
@@ -9590,6 +9703,9 @@ impl Cp {
             },
             pop::ACB_RESET => {
                 self.regs.sh.fill(0);
+                if let Some(shadow) = &mut self.ir_shadow {
+                    shadow.replace(Bank::Shader, &[]);
+                }
             }
             pop::PUSH_MARKER | pop::SET_MARKER => {
                 let mut bytes = Vec::new();

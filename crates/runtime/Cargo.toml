@@ -21,6 +21,7 @@ metal = []
 
 [dependencies]
 platform = { path = "../platform" }
+guest-gpu = { path = "../guest-gpu" }
 sce-elf = { path = "../sce-elf" }
 dsconfig = { path = "../dsconfig" }
 rdna = { path = "../rdna" }
