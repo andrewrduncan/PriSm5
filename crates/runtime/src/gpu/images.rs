@@ -5632,8 +5632,15 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
             if super::vk::image_export::descriptor_address(&desc)? != super::vk::image_export::descriptor_address(&allocation_descriptor)?
                 || mode(&desc)? != 24 { return None; }
         }
+        if c.gfx11_image_export && matches!(sample.key.format, hal::Format::R8_UNORM | hal::Format::R8G8_UNORM | hal::Format::BC5_UNORM_BLOCK) {
+            let backing = &sampled_backings[index];
+            let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
+            let address = super::vk::image_export::descriptor_address(&desc)?;
+            if address != super::vk::image_export::descriptor_address(&allocation_descriptor)? || address % backing.alignment != 0
+                || mode(&desc)? != mode(&allocation_descriptor)? { return None; }
+        }
         if let Some(modifier) = sampled_backings[index].modifier {
-            let expected_mode = if modifier == 0 { 0 } else { 27 };
+            let expected_mode = ((modifier >> 8) & 31) as u32;
             let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
             let address = super::vk::image_export::descriptor_address(&desc)?;
             if address != super::vk::image_export::descriptor_address(&allocation_descriptor)?
@@ -14948,6 +14955,17 @@ mod export_lease_tests {
         let target = prepare();
         let surface = Surface { base: 0x9000_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
         let key = with(|im| im.surface_image(&surface)).unwrap();
+        with(|im| {
+            let image = im.map[&key].image;
+            let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+            im.one_shot(|cmd| {
+                let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.5, 0.25, 1.0, 0.0]), &[range]);
+                let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+            });
+        });
         let mut tex = Tsharp::decode(&[0; 8]);
         tex.base = surface.base;
         tex.format = 71;
@@ -14971,6 +14989,10 @@ mod export_lease_tests {
         let point = lease.ready.1;
         assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
         assert_eq!(with(|im| im.map[&key].write_gen), before);
+        let (read_key, data) = with(|im| im.diagnostic_read(key, 0, 0, true, false)).unwrap();
+        assert_eq!(read_key, key);
+        assert_eq!(data.len(), 3840 * 2160 * 8);
+        assert!(data.chunks_exact(8).all(|pixel| pixel == [0, 0x38, 0, 0x34, 0, 0x3c, 0, 0]));
     }
 
     #[test]
@@ -14979,7 +15001,7 @@ mod export_lease_tests {
         crate::mem::reserve_guest_range().unwrap();
         let target = prepare();
         let mut textures = Vec::new();
-        for (i, format, dim, last, mode) in [(0, 1, 16, 0, 0), (1, 14, 16, 0, 0), (2, 177, 2048, 11, 27), (3, 1, 64, 2, 9), (4, 14, 64, 2, 9)] {
+        for (i, format, dim, last, mode) in [(0, 1, 16, 0, 0), (1, 14, 16, 0, 0), (2, 177, 2048, 11, 9), (3, 1, 64, 2, 9), (4, 14, 64, 2, 9)] {
             let mut tex = Tsharp::decode(&[0; 8]);
             tex.base = crate::mem::GUEST_BASE + 0x0100_0000 + i * 0x0200_0000;
             tex.format = format;
@@ -14997,18 +15019,28 @@ mod export_lease_tests {
             unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x5a, span as usize) };
             textures.push(tex);
         }
+        let mut views = textures.clone();
+        for tex in textures.iter().filter(|tex| tex.last_level > 0) {
+            views.push(Tsharp { base_level: 1, ..*tex });
+        }
         let lease = (0..6).find_map(|attempt| {
-            let samples = textures.iter().filter_map(|tex| prepare_native_sample(tex, None)).collect::<Vec<_>>();
-            with(|im| im.reap(0, 0));
-            if samples.len() != textures.len() {
+            let samples = views.iter().filter_map(|tex| prepare_native_sample(tex, None)).collect::<Vec<_>>();
+            with(|im| im.one_shot(|_| {}));
+            if samples.len() != views.len() {
                 eprintln!("CPU sample attempt {attempt}: {} settled textures", samples.len());
                 return None;
             }
             unsafe { export_draw(target, crate::mem::PAGE, &samples) }
         }).expect("all five CPU texture leases");
         assert_eq!(lease.sampled_backings.len(), textures.len());
-        for (tex, view) in textures.iter().zip(&lease.sampled_views) {
-            assert_eq!(lease.sampled_backings[view.backing].modifier, None);
+        for (tex, view) in views.iter().zip(&lease.sampled_views) {
+            let backing = &lease.sampled_backings[view.backing];
+            assert_eq!(backing.modifier, None);
+            let addr = super::super::vk::image_export::descriptor_address(&view.descriptor).unwrap();
+            assert_eq!(addr, super::super::vk::image_export::descriptor_address(&view.allocation_descriptor).unwrap());
+            assert_eq!(addr % backing.alignment, 0);
+            let mode = |bytes: &[u8]| (u32::from_le_bytes(bytes[12..16].try_into().unwrap()) >> 20) & 31;
+            assert_eq!(mode(&view.descriptor), mode(&view.allocation_descriptor));
             eprintln!("sample format {} {}x{} last {} descriptor {:02x?}, size {}", tex.format, tex.width, tex.height, tex.last_level, view.descriptor, lease.sampled_backings[view.backing].size);
         }
         unsafe { lease.cancel() }.unwrap();
