@@ -228,6 +228,61 @@ pub fn host_image_2d_descriptor(gfx: GfxLevel, view: HostImage2d) -> Option<[u32
     ])
 }
 
+/// Stock RADV hardware descriptors for a view and its allocation-base view.
+/// The caller proves they describe the same dedicated, single-plane,
+/// shareable, non-sparse, same-format allocation with no tile XOR or NBC
+/// reinterpretation. `va` is the imported allocation base (binding offset 0),
+/// `size` is its actual imported byte size, and `alignment` is the Vulkan
+/// image allocation alignment. The cache lease must cover every native use.
+#[derive(Clone, Copy, Debug)]
+pub struct RadvImageView<'a> {
+    pub descriptor: &'a [u8],
+    pub allocation_descriptor: &'a [u8],
+    pub va: u64,
+    pub size: u64,
+    pub alignment: u64,
+}
+
+fn radv_texture_words(bytes: &[u8]) -> Option<[u32; 8]> {
+    if !matches!(bytes.len(), 32 | 64) || bytes[32..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let words = std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+    // Ordinary non-MSAA image types. No sparse, big-page, DCC or auxiliary
+    // metadata addressing; these would need more than a base relocation.
+    if !matches!(words[3] >> 28, 8..=13) || words[1] & (1 << 15) != 0
+        || words[5] & (1 << 26) != 0 || words[6] & ((3 << 20) | (0xff << 24)) != 0
+        || words[7] != 0
+    {
+        return None;
+    }
+    Some(words)
+}
+
+/// Relocate a verified actual RADV image view into the native VM, preserving
+/// its original format, mip levels, swizzle, and array/3D layout. The separate
+/// base view catches descriptors that point at a different allocation offset.
+/// GFX12 compression/page-table semantics require a separate proof.
+pub fn relocate_radv_image_view(gfx: GfxLevel, view: RadvImageView<'_>) -> Option<[u32; 8]> {
+    if !matches!(gfx, GfxLevel::Gfx11 | GfxLevel::Gfx11_5)
+        || view.alignment < 4096 || !view.alignment.is_power_of_two()
+        || view.va == 0 || view.va % view.alignment != 0 || !matches!(view.va >> 48, 0 | 0xffff)
+        || view.size == 0 || view.va.checked_add(view.size).is_none()
+    {
+        return None;
+    }
+    let mut descriptor = radv_texture_words(view.descriptor)?;
+    let base = radv_texture_words(view.allocation_descriptor)?;
+    let address = |t: &[u32; 8]| ((u64::from(t[1] & 0xff) << 32) | u64::from(t[0])) << 8;
+    let source = address(&descriptor);
+    if source == 0 || source % view.alignment != 0 || source != address(&base) {
+        return None;
+    }
+    descriptor[0] = (view.va >> 8) as u32;
+    descriptor[1] = (descriptor[1] & !0xff) | ((view.va >> 40) as u32 & 0xff);
+    Some(descriptor)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,6 +294,46 @@ mod tests {
             assert!(validate_pixel_memory_state(false, control).is_ok());
         }
         assert!(validate_pixel_memory_state(true, 0x610).is_ok());
+    }
+
+    #[test]
+    fn radv_bc_mip_view_relocates_only_allocation_base() {
+        // Stock gfx1151 descriptor_buffer extraction for 8x8 BC1, three mips.
+        let base = [0x01000400u32, 0xc6d20080, 0x0001c001, 0x91600fac, 0, 0x00400000, 0, 0];
+        let mut mip = base;
+        mip[3] = 0x91622fac;
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let base_bytes = bytes(base);
+        let mip_bytes = bytes(mip);
+        let view = RadvImageView { descriptor: &mip_bytes, allocation_descriptor: &base_bytes, va: 0xffff8000_01000000, size: 4096, alignment: 4096 };
+        let mut expected = mip;
+        expected[0] = (view.va >> 8) as u32;
+        expected[1] = (expected[1] & !0xff) | ((view.va >> 40) as u32 & 0xff);
+        assert_eq!(relocate_radv_image_view(GfxLevel::Gfx11_5, view), Some(expected));
+        assert!(relocate_radv_image_view(GfxLevel::Gfx12, view).is_none());
+        assert!(relocate_radv_image_view(GfxLevel::Gfx11_5, RadvImageView { va: view.va + 256, ..view }).is_none());
+        assert!(relocate_radv_image_view(GfxLevel::Gfx11_5, RadvImageView { va: 0, ..view }).is_none());
+        for (word, bits) in [(0, 16), (3, 7 << 28), (5, 1 << 26), (6, 1 << 21), (7, 1)] {
+            let mut bad = mip;
+            bad[word] ^= bits;
+            assert!(relocate_radv_image_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &bytes(bad), ..view }).is_none());
+        }
+        let mut auxiliary = mip_bytes.clone();
+        auxiliary.resize(64, 0);
+        assert_eq!(relocate_radv_image_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &auxiliary, ..view }), Some(expected));
+        auxiliary[32] = 1;
+        assert!(relocate_radv_image_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &auxiliary, ..view }).is_none());
+    }
+
+    #[test]
+    fn radv_volume_view_keeps_mip_and_depth() {
+        let base = [0x01000400u32, 0xc2a20080, 0x0000c000, 0xa1500fac, 3, 0x00400000, 0, 0];
+        let mut mip = base;
+        mip[3] = 0xa1511fac;
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let view = RadvImageView { descriptor: &bytes(mip), allocation_descriptor: &bytes(base), va: 0xffff8000_01000000, size: 4096, alignment: 4096 };
+        let relocated = relocate_radv_image_view(GfxLevel::Gfx11_5, view).unwrap();
+        assert_eq!(&relocated[2..], &mip[2..]);
     }
 
     #[test]
