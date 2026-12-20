@@ -290,6 +290,7 @@ pub fn rg_readable_end(from: u64, end: u64) -> Option<u64> {
 
 /// The whole granules [a, a + len) lies in: readable as a whole when `rg_readable` said so for
 /// it.
+#[inline]
 pub fn rg_span(a: u64, len: u64) -> (u64, u64) {
     let end = a.saturating_add(len.max(1));
     (a & !(RG_GRAN - 1), (end - 1) / RG_GRAN * RG_GRAN + RG_GRAN)

@@ -205,6 +205,16 @@ impl VmObserver for RuntimeVmObserver {
         }
     }
 
+    fn prepare_kernel_io(&self, base: u64, len: u64, into_guest: bool) {
+        crate::platform::file_hooks::prepare_kernel_io(base, len, into_guest);
+    }
+
+    fn note_kernel_read(&self, base: u64, len: u64, offset: u64, result: &std::io::Result<usize>, what: &dyn Fn() -> String) {
+        crate::platform::file_hooks::note_kernel_read(base, len, offset, result, what);
+    }
+
+    fn describe_host(&self, base: u64, len: u64) -> String { crate::mem::describe_host(base, len) }
+
     fn log_device_memory(&self) {
         if crate::gpu::hal::ready() {
             crate::info!("{}", crate::gpu::hal::memory_status_lines()[3]);

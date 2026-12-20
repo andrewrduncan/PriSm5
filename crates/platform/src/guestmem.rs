@@ -158,6 +158,9 @@ pub trait VmObserver: Send + Sync {
     fn note_reader_wait(&self, us: u64, at: &'static std::panic::Location<'static>);
     fn log_device_memory(&self);
     fn log_memory(&self, level: MemoryLogLevel, message: std::fmt::Arguments<'_>);
+    fn prepare_kernel_io(&self, base: u64, len: u64, into_guest: bool);
+    fn note_kernel_read(&self, base: u64, len: u64, offset: u64, result: &std::io::Result<usize>, what: &dyn Fn() -> String);
+    fn describe_host(&self, base: u64, len: u64) -> String;
     fn view_census(&self) -> String;
     fn describe_tracking(&self, base: u64, len: u64) -> String;
 
@@ -181,13 +184,16 @@ pub enum MemError {
     HostFailure(u32),
 }
 
+#[inline]
 pub fn align_up(v: u64, a: u64) -> u64 {
     if a <= 1 { v } else { (v + a - 1) & !(a - 1) }
 }
+#[inline]
 pub fn align_down(v: u64, a: u64) -> u64 {
     if a <= 1 { v } else { v & !(a - 1) }
 }
 
+#[inline]
 pub fn win_prot(prot: u32) -> u32 {
     use crate::os::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_READ, PAGE_READWRITE, PAGE_READONLY, PAGE_NOACCESS};
     let cpu = prot & 7;
@@ -204,10 +210,11 @@ pub fn win_prot(prot: u32) -> u32 {
     }
 }
 
-
 /// Guest virtual and physical memory bookkeeping. The caller serializes mutations and
 /// performs host mapping changes with the observer at the existing transaction boundaries.
 pub struct MappingTable {
+    // Runtime legacy inspectors and boot/test initialization still use these fields. Guest
+    // mapping mutations must go through GuestMemory to emit events and refresh readability.
     pub vmas: std::collections::BTreeMap<u64, Vma>,
     pub dmem: std::collections::BTreeMap<u64, DmemBlock>,
     pub flexible_used: u64,
@@ -219,6 +226,7 @@ impl MappingTable {
     }
 
     /// Finds a free, aligned range of `size` bytes at or above `hint`.
+    #[inline]
     pub fn find_free(&self, hint: u64, size: u64, align: u64, limit: u64) -> Option<u64> {
         let align = align.max(PAGE);
         let mut cand = align_up(hint, align);
@@ -261,6 +269,7 @@ impl MappingTable {
 
     /// Maximal run of adjacent committed direct/flexible mappings containing
     /// `addr`: [start, end).
+    #[inline]
     pub fn committed_span(&self, addr: u64) -> Option<(u64, u64)> {
         let usable = |v: &Vma| matches!(v.kind, VmaKind::Direct | VmaKind::Flexible);
         let v = self.find(addr).filter(|v| usable(v))?;
@@ -275,6 +284,7 @@ impl MappingTable {
     }
 
     /// Whether [a, a + len) lies in mappings whose host pages are committed and readable.
+    #[inline]
     pub fn host_readable(&self, a: u64, len: u64) -> bool {
         use crate::os::Win32::System::Memory::PAGE_NOACCESS;
         let end = a.saturating_add(len.max(1));
@@ -318,7 +328,7 @@ impl MappingTable {
         best
     }
 
-    pub fn dmem_allocate(&mut self, search_start: u64, search_end: u64, len: u64, align: u64, mtype: i32) -> Option<u64> {
+    fn dmem_allocate(&mut self, search_start: u64, search_end: u64, len: u64, align: u64, mtype: i32) -> Option<u64> {
         let align = align.max(PAGE);
         let end_limit = search_end.min(DMEM_SIZE);
         let mut cand = align_up(search_start, align);
@@ -338,7 +348,7 @@ impl MappingTable {
         Some(cand)
     }
 
-    pub fn dmem_release(&mut self, start: u64, len: u64) -> Vec<(u64, u64)> {
+    fn dmem_release(&mut self, start: u64, len: u64) -> Vec<(u64, u64)> {
         let end = start + len;
         let keys: Vec<u64> = self.dmem.range(..end).filter(|(s, b)| **s + b.size > start).map(|(s, _)| *s).collect();
         for s in keys {
@@ -949,4 +959,109 @@ pub fn section_split(observer: &impl VmObserver, hooks: crate::sections::Section
     if let Err(e) = r {
         observer.log_memory(MemoryLogLevel::Error, format_args!("mem: splitting the view {:#x}+{:#x} at {at:#x}: {e}", v.start, v.size));
     }
+}
+
+/// Windows' kernel-copy memory errors or Unix EFAULT (the guest-page fault handler cannot
+/// service a kernel-mode copy directly).
+pub fn is_memory_fault(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    { e.raw_os_error() == Some(libc::EFAULT) }
+    #[cfg(windows)]
+    { matches!(e.raw_os_error(), Some(998 | 1784)) }
+}
+
+/// Keep a Linux section split/decommit from replacing the kernel's destination mid-copy.
+/// Release the gate before kernel_io logs/retries (they may consult the table). Windows keeps
+/// the existing retry-only path. The copy operation must not acquire the mapping table.
+pub fn with_kernel_io_pages<T>(observer: &impl VmObserver, base: u64, len: u64, into_guest: bool, op: impl FnOnce() -> T) -> T {
+    #[cfg(unix)]
+    let _pages = GUEST_READERS.read_recursive();
+    observer.prepare_kernel_io(base, len, into_guest);
+    op()
+}
+
+/// Kernel-mode accesses of guest memory that failed and were retried
+/// (`kernel_io`): [calls, retries, calls that failed for good].
+pub static KERNEL_IO: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Runs `op`, one kernel-mode access of guest [base, base+len) (a file read
+/// into it: `into_guest`, or a file write from it). Such accesses cannot
+/// fault into our exception handler: a page inaccessible for a moment (a
+/// section view being split, `sections::wait_split`; a page armed for write
+/// tracking) fails them with os error 998 or 1784 instead, and the title
+/// sees a failed read (the 8-1 load of tour 20261015-151613 never ended).
+/// They are run again after the split (pages disarmed again), a few times,
+/// with what the range looked like logged.
+pub fn kernel_io<T>(observer: &impl VmObserver, what: &dyn Fn() -> String, base: u64, len: u64, into_guest: bool, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    // Mirror mode: no-access pages with GPU-written dwords first.
+    observer.before_host_access(base, len);
+    const TRIES: u32 = 8;
+    let mut tries = 0;
+    let traced = observer.traced(base & !4095, base.saturating_add(len));
+    loop {
+        if let Some(p) = traced {
+            observer.trace_event(p, &format!("kernel I/O over it begins (try {tries}, into guest {into_guest}): {} ({base:#x}+{len:#x})", what()));
+        }
+        let r = with_kernel_io_pages(observer, base, len, into_guest, &mut op);
+        if let Some(p) = traced {
+            observer.trace_event(p, &format!("kernel I/O over it ended (try {tries}): {}", if r.is_ok() { "ok".to_string() } else { format!("{:?}", r.as_ref().err().and_then(|e| e.raw_os_error())) }));
+        }
+        match &r {
+            Err(e) if is_memory_fault(e) && tries < TRIES => {
+                if tries == 0 && KERNEL_IO[0].fetch_add(1, Relaxed) < 32 {
+                    observer.log_memory(MemoryLogLevel::Warn, format_args!("{}: {e}; retrying ({})", what(), observer.describe_host(base, len)));
+                }
+                tries += 1;
+                KERNEL_IO[1].fetch_add(1, Relaxed);
+                crate::sections::wait_split_range(base, base.saturating_add(len));
+                // Pages armed through the host (`hosted`; reads from no-access pages also
+                // fail) and held write-back words released before retrying the kernel copy.
+                observer.recover_kernel_io(base, len, into_guest);
+                std::thread::sleep(std::time::Duration::from_millis(1 << tries.min(5)));
+                continue;
+            }
+            Err(e) if tries > 0 => {
+                KERNEL_IO[2].fetch_add(1, Relaxed);
+                observer.log_memory(MemoryLogLevel::Warn, format_args!("{}: still failing after {tries} retries: {e} ({})", what(), observer.describe_host(base, len)));
+            }
+            Ok(_) if tries > 0 && KERNEL_IO[0].load(Relaxed) <= 32 => observer.log_memory(MemoryLogLevel::Info, format_args!("{}: succeeded on retry {tries}", what())),
+            _ => {}
+        }
+        return r;
+    }
+}
+
+/// [positive short syscalls, EOF results, terminal read errors].
+pub static KERNEL_READ_STATUS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A positional file read into guest memory. Short successful reads advance both the
+/// destination and file offset; EFAULT retries repeat only the unfinished suffix. EOF is
+/// returned as a short total (APR requires the full total; ordinary reads may return EOF).
+pub fn kernel_read_at(observer: &impl VmObserver, what: &dyn Fn(u64) -> String, buf: &mut [u8], offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>) -> std::io::Result<usize> {
+    let mut done = 0;
+    while done < buf.len() {
+        let at = offset.checked_add(done as u64).ok_or_else(|| std::io::Error::other("file offset overflow"))?;
+        let base = buf.as_ptr() as u64 + done as u64;
+        let len = buf.len() - done;
+        let label = || what(done as u64);
+        let result = kernel_io(observer, &label, base, len as u64, true, || read(&mut buf[done..], at));
+        observer.note_kernel_read(base, len as u64, at, &result, &label);
+        match result {
+            Ok(0) => { KERNEL_READ_STATUS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed); break; }
+            Ok(n) if n <= len => {
+                if n < len { KERNEL_READ_STATUS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+                done += n;
+            }
+            Ok(_) => return Err(std::io::Error::other("file read exceeded destination")),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                KERNEL_READ_STATUS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                observer.log_memory(MemoryLogLevel::Warn, format_args!("{}: file read failed after {done} of {} bytes: {e}", what(done as u64), buf.len()));
+                return Err(e);
+            }
+        }
+    }
+    Ok(done)
 }

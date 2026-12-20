@@ -75,7 +75,7 @@ pub use ::platform::guestmem::PROT_CPU_EXEC;
 pub use ::platform::guestmem::PROT_GPU_READ;
 pub use ::platform::guestmem::PROT_GPU_WRITE;
 
-pub use ::platform::guestmem::{DmemBlock, Vma, VmaKind};
+pub use ::platform::guestmem::{Vma, VmaKind};
 
 /// The anonymous section's size (`sections`): flexible memory, modules and
 /// runtime-owned guest memory.
@@ -508,9 +508,9 @@ fn share_run(run: (u64, u64, bool), generation: u64) {
 
 // The lock-free guest readability map lives in platform. Runtime wrappers preserve live tuning
 // and the optional cross-check against the mapping table.
-use ::platform::readability::{RG_SHIFT, rg_clear};
+use ::platform::readability::RG_SHIFT;
 #[cfg(test)]
-use ::platform::readability::{RG_GRAN, RG_PAGES_VALID, rg_set_pages, rg_set_range};
+use ::platform::readability::{RG_GRAN, RG_PAGES_VALID, rg_clear, rg_set_pages, rg_set_range};
 pub use ::platform::readability::rg_span;
 
 #[inline]
@@ -611,7 +611,6 @@ fn rg_checked(a: u64, len: u64, end: u64, b: bool) -> Option<bool> {
     }
     Some(b)
 }
-
 
 thread_local! {
     /// This thread's recently confirmed runs: [start, end) and whether they
@@ -2723,90 +2722,15 @@ pub fn os_regions(a: u64, len: u64, max: usize) -> String {
     out.join(", ")
 }
 
-/// Kernel-mode accesses of guest memory that failed and were retried
-/// (`kernel_io`): [calls, retries, calls that failed for good].
-pub static KERNEL_IO: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub use ::platform::guestmem::{KERNEL_IO, KERNEL_READ_STATUS};
 
-/// Runs `op`, one kernel-mode access of guest [base, base+len) (a file read
-/// into it: `into_guest`, or a file write from it). Such accesses cannot
-/// fault into our exception handler: a page inaccessible for a moment (a
-/// section view being split, `sections::wait_split`; a page armed for write
-/// tracking) fails them with os error 998 or 1784 instead, and the title
-/// sees a failed read (the 8-1 load of tour 20261015-151613 never ended).
-/// They are run again after the split (pages disarmed again), a few times,
-/// with what the range looked like logged.
-pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: bool, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    use std::sync::atomic::Ordering::Relaxed;
-    // Mirror mode: no-access pages with GPU-written dwords first.
-    VM_OBSERVER.before_host_access(base, len);
-    const TRIES: u32 = 8;
-    let mut tries = 0;
-    let traced = VM_OBSERVER.traced(base & !4095, base.saturating_add(len));
-    loop {
-        if let Some(p) = traced {
-            VM_OBSERVER.trace_event(p, &format!("kernel I/O over it begins (try {tries}, into guest {into_guest}): {} ({base:#x}+{len:#x})", what()));
-        }
-        let r = crate::platform::file_hooks::with_kernel_io_pages(base, len, into_guest, &mut op);
-        if let Some(p) = traced {
-            VM_OBSERVER.trace_event(p, &format!("kernel I/O over it ended (try {tries}): {}", if r.is_ok() { "ok".to_string() } else { format!("{:?}", r.as_ref().err().and_then(|e| e.raw_os_error())) }));
-        }
-        match &r {
-            Err(e) if crate::platform::file_hooks::is_memory_fault(e) && tries < TRIES => {
-                if tries == 0 && KERNEL_IO[0].fetch_add(1, Relaxed) < 32 {
-                    crate::warn!("{}: {e}; retrying ({})", what(), describe_host(base, len));
-                }
-                tries += 1;
-                KERNEL_IO[1].fetch_add(1, Relaxed);
-                crate::sections::wait_split_range(base, base.saturating_add(len));
-                // Pages armed through the host (`hosted`; reads from no-access pages also
-                // fail) and held write-back words released before retrying the kernel copy.
-                VM_OBSERVER.recover_kernel_io(base, len, into_guest);
-                std::thread::sleep(std::time::Duration::from_millis(1 << tries.min(5)));
-                continue;
-            }
-            Err(e) if tries > 0 => {
-                KERNEL_IO[2].fetch_add(1, Relaxed);
-                crate::warn!("{}: still failing after {tries} retries: {e} ({})", what(), describe_host(base, len));
-            }
-            Ok(_) if tries > 0 && KERNEL_IO[0].load(Relaxed) <= 32 => crate::info!("{}: succeeded on retry {tries}", what()),
-            _ => {}
-        }
-        return r;
-    }
+pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: bool, op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    ::platform::guestmem::kernel_io(&VM_OBSERVER, what, base, len, into_guest, op)
 }
 
-/// [positive short syscalls, EOF results, terminal read errors].
-pub static KERNEL_READ_STATUS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
-/// A positional file read into guest memory. Short successful reads advance both the
-/// destination and file offset; EFAULT retries repeat only the unfinished suffix. EOF is
-/// returned as a short total (APR requires the full total; ordinary reads may return EOF).
 pub fn kernel_read_at(what: &dyn Fn(u64) -> String, buf: &mut [u8], offset: u64,
-    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>) -> std::io::Result<usize> {
-    let mut done = 0;
-    while done < buf.len() {
-        let at = offset.checked_add(done as u64).ok_or_else(|| std::io::Error::other("file offset overflow"))?;
-        let base = buf.as_ptr() as u64 + done as u64;
-        let len = buf.len() - done;
-        let label = || what(done as u64);
-        let result = kernel_io(&label, base, len as u64, true, || read(&mut buf[done..], at));
-        crate::platform::file_hooks::note_kernel_read(base, len as u64, at, &result, &label);
-        match result {
-            Ok(0) => { KERNEL_READ_STATUS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed); break; }
-            Ok(n) if n <= len => {
-                if n < len { KERNEL_READ_STATUS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
-                done += n;
-            }
-            Ok(_) => return Err(std::io::Error::other("file read exceeded destination")),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                KERNEL_READ_STATUS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                crate::warn!("{}: file read failed after {done} of {} bytes: {e}", what(done as u64), buf.len());
-                return Err(e);
-            }
-        }
-    }
-    Ok(done)
+    read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>) -> std::io::Result<usize> {
+    ::platform::guestmem::kernel_read_at(&VM_OBSERVER, what, buf, offset, read)
 }
 
 /// What guest [base, base+len) looks like now (diagnostics): its mappings,
