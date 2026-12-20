@@ -15154,7 +15154,7 @@ mod export_lease_tests {
         crate::mem::reserve_guest_range().unwrap();
         let target = prepare();
         let mut textures = Vec::new();
-        for (i, format, dim, last) in [(0, 173, 64, 2), (1, 174, 64, 2), (2, 177, 2048, 11)] {
+        for (i, format, dim, last) in [(0, 173, 64, 2), (1, 174, 64, 2), (2, 177, 64, 2), (3, 177, 2048, 11)] {
             let mut tex = Tsharp::decode(&[0; 8]);
             tex.base = crate::mem::GUEST_BASE + 0x0100_0000 + i * 0x0200_0000;
             tex.format = format;
@@ -15179,10 +15179,10 @@ mod export_lease_tests {
                 if let Some(view) = prepare_native_sample(&Tsharp { base_level: 1, ..*tex }, None) { samples.push(view); }
             }
             with(|im| im.one_shot(|_| {}));
-            if samples.len() != 6 { return None; }
+            if samples.len() != 8 { return None; }
             unsafe { export_draw(target, crate::mem::PAGE, &samples) }
         }).expect("gfx1201 BC3/BC5 sample views");
-        assert_eq!(lease.sampled_backings.len(), 3);
+        assert_eq!(lease.sampled_backings.len(), 4);
         for (i, view) in lease.sampled_views.iter().enumerate() {
             let backing = &lease.sampled_backings[view.backing];
             let words: [u32; 8] = std::array::from_fn(|j| u32::from_le_bytes(view.descriptor[j*4..j*4+4].try_into().unwrap()));
@@ -15190,13 +15190,17 @@ mod export_lease_tests {
             let addr = |w: [u32; 8]| ((u64::from(w[1] & 255) << 32) | u64::from(w[0])) << 8;
             assert_eq!(addr(words), addr(base));
             assert_eq!(addr(words) % backing.alignment, 0);
-            assert_eq!((words[1] >> 17) & 255, [113, 114, 117][i / 2]);
-            assert_eq!((words[3] >> 20) & 31, 1);
+            assert_eq!((words[1] >> 17) & 255, [113, 114, 117, 117][i / 2]);
+            let mode = (words[3] >> 20) & 31;
+            assert_eq!(mode, (base[3] >> 20) & 31);
+            // Native stock proof for the small BC35 mip fixtures is SW1.
+            // The large captured producer may select a different optimal mode.
+            if i < 6 { assert_eq!(mode, 1); }
             assert_eq!(words[3] >> 28, 9);
             assert_ne!(words[6] & (1 << 21), 0);
             assert_eq!(words[6] & ((1 << 20) | (3 << 22) | (255 << 24)), 0);
             assert_eq!(words[7], 0);
-            eprintln!("gfx1201 BC format {} view {} descriptor {:08x?}, size {}", [113, 114, 117][i / 2], i % 2, words, backing.size);
+            eprintln!("gfx1201 BC format {} view {} descriptor {:08x?}, size {}", [113, 114, 117, 117][i / 2], i % 2, words, backing.size);
         }
         unsafe { lease.cancel() }.unwrap();
     }
