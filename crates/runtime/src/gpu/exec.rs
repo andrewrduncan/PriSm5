@@ -4681,6 +4681,8 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
                 return None;
             }
             hal::note_gpu_range(buffer, va, end - start, || format!("guest import {start:#x}..{end:#x}"));
+            #[cfg(gpu_vulkan)]
+            super::vk::defer::digest::register_guest_buffer(buffer, "import", start, end - start, Some(SPAN_GEN.load(Ordering::Acquire)));
             let ms = ns / 1_000_000;
             if import_log() {
                 crate::info!("gpu: imported {start:#x}..{end:#x} ({} MiB) in {} us", (end - start) >> 20, ns / 1000);

@@ -333,6 +333,26 @@ unsafe extern "system" fn destroy_descriptor_set_layout(device: vk::Device, layo
     unsafe { (real().fp_v1_0().destroy_descriptor_set_layout)(device, layout, allocator) }
 }
 
+unsafe extern "system" fn destroy_buffer(device: vk::Device, buffer: vk::Buffer, allocator: *const vk::AllocationCallbacks<'_>) {
+    digest::forget_buffer(buffer);
+    unsafe { (real().fp_v1_0().destroy_buffer)(device, buffer, allocator) }
+}
+
+unsafe extern "system" fn destroy_image(device: vk::Device, image: vk::Image, allocator: *const vk::AllocationCallbacks<'_>) {
+    digest::forget_image(image);
+    unsafe { (real().fp_v1_0().destroy_image)(device, image, allocator) }
+}
+
+unsafe extern "system" fn destroy_image_view(device: vk::Device, view: vk::ImageView, allocator: *const vk::AllocationCallbacks<'_>) {
+    digest::forget_view(view);
+    unsafe { (real().fp_v1_0().destroy_image_view)(device, view, allocator) }
+}
+
+unsafe extern "system" fn destroy_sampler(device: vk::Device, sampler: vk::Sampler, allocator: *const vk::AllocationCallbacks<'_>) {
+    digest::forget_sampler(sampler);
+    unsafe { (real().fp_v1_0().destroy_sampler)(device, sampler, allocator) }
+}
+
 /// The device to record with: `device` with its command functions replaced
 /// by the ones here (`DS_RECORD_SHIMS=0`: `device` as loaded).
 pub fn install(device: ash::Device) -> ash::Device {
@@ -345,6 +365,10 @@ pub fn install(device: ash::Device) -> ash::Device {
         f0.destroy_pipeline = destroy_pipeline;
         f0.destroy_pipeline_layout = destroy_pipeline_layout;
         f0.destroy_descriptor_set_layout = destroy_descriptor_set_layout;
+        f0.destroy_buffer = destroy_buffer;
+        f0.destroy_image = destroy_image;
+        f0.destroy_image_view = destroy_image_view;
+        f0.destroy_sampler = destroy_sampler;
     }
     f0.begin_command_buffer = begin_command_buffer;
     f0.end_command_buffer = end_command_buffer;

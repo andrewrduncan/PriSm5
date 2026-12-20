@@ -818,7 +818,9 @@ impl super::Backend for Vulkan {
         let ci = if restrict.is_some() { ci.push_next(&mut usage) } else { ci };
         let mut ml = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(d.min_lod);
         let ci = with_view_min_lod(ci, &mut ml, crate::gpu::vk::ctx().view_min_lod);
-        unsafe { crate::gpu::vk::ctx().device.create_image_view(&ci, None) }.map_err(|e| format!("image view: {e}"))
+        let view = unsafe { crate::gpu::vk::ctx().device.create_image_view(&ci, None) }.map_err(|e| format!("image view: {e}"))?;
+        crate::gpu::vk::defer::digest::register_view(view, image, d);
+        Ok(view)
     }
 
     fn destroy_view(v: vk::ImageView) {
@@ -826,7 +828,9 @@ impl super::Backend for Vulkan {
     }
 
     fn create_sampler(d: &SamplerDesc) -> Result<vk::Sampler, String> {
-        create_sampler(d)
+        let sampler = create_sampler(d)?;
+        crate::gpu::vk::defer::digest::register_sampler(sampler, d);
+        Ok(sampler)
     }
 
     fn destroy_sampler(s: vk::Sampler) {
