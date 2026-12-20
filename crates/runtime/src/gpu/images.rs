@@ -5677,6 +5677,7 @@ pub struct DrawLease {
     ranges: Vec<super::vk::image_export::ExternalRange>,
     reservation: Option<lease::Reservation>,
     guarded: bool,
+    complete_color_span: bool,
     key: ImageKey,
     span: u64,
     repage: u64,
@@ -5860,6 +5861,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
     let image = img.image;
     // A render target initially has no guest layout. Its first page is known; the
     // routing owner must exclude remaps of the rest until a full span is available.
+    let complete_color_span = img.span != 0 || guest_span != 0;
     let span = img.span.max(guest_span).max(crate::mem::PAGE);
     if crate::mem::repaged_since(key.base, key.base.saturating_add(span), repage) { return None; }
     img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
@@ -6130,7 +6132,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         }
     };
     super::vk::image_export::note_export();
-    Some(Export { data: DrawLease { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, reservation: Some(reservation), guarded: true, key, span, repage, finished: false }, cache })
+    Some(Export { data: DrawLease { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, reservation: Some(reservation), guarded: true, complete_color_span, key, span, repage, finished: false }, cache })
 }
 
 #[cfg(target_os = "linux")]
@@ -6535,7 +6537,10 @@ impl Export {
     /// recording. Guest mapping exclusion is still required for all leased ranges.
     /// Serialize the preflight with image reservation acquisition, and never wait
     /// for a retire notification while holding IMAGES or a lock it needs.
-    pub unsafe fn detach(self) -> DetachedExport {
+    pub unsafe fn detach(self) -> Result<DetachedExport, Export> {
+        // A legacy export can know only the first page of a target. It cannot
+        // provide a complete reservation for disjoint routing in that case.
+        if !self.complete_color_span { return Err(self); }
         let Export { mut data, cache } = self;
         data.guarded = false;
         // Invalidate memoized image handles before permitting disjoint recording.
@@ -6543,7 +6548,7 @@ impl Export {
         GPU_IMAGES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         super::vk::image_export::set_active(false);
         drop(cache);
-        DetachedExport { data }
+        Ok(DetachedExport { data })
     }
 
     /// Return ownership before any native GPU work was submitted.
@@ -6559,7 +6564,8 @@ impl Export {
 
 #[cfg(target_os = "linux")]
 impl DetachedExport {
-    /// Return the image ownership on the retire thread after native submission.
+    /// Return ownership on the native image-completion worker after submission.
+    /// Do not call this from the raw-buffer retire thread.
     pub fn native_wrote(mut self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<NativeWriteOutcome, String> {
         self.data.acquire(syncobj, point)?;
         let mut cache = IMAGES.lock();
@@ -16452,6 +16458,25 @@ mod export_lease_tests {
 
     #[test]
     #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn detached_colour_lease_requires_full_guest_span() {
+        let color = prepare();
+        let key = with(|im| im.by_base[&color][0]);
+        assert_eq!(with(|im| im.map[&key].span), 0);
+        let lease = unsafe { export(color) }.unwrap();
+        let lease = match unsafe { lease.detach() } {
+            Err(guarded) => guarded,
+            Ok(detached) => {
+                unsafe { detached.cancel() }.unwrap();
+                panic!("detached lease accepted unknown guest extent");
+            }
+        };
+        assert!(IMAGES.try_lock().is_none());
+        unsafe { lease.cancel() }.unwrap();
+        assert!(!native_image_ranges_conflict(&[(color, crate::mem::PAGE)]));
+    }
+
+    #[test]
+    #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
     fn disjoint_image_leases_allow_translated_work() {
         crate::mem::reserve_guest_range().unwrap();
         let color = prepare();
@@ -16459,7 +16484,7 @@ mod export_lease_tests {
         let other = Surface { base: 0x7b00_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
         let other_key = with(|im| im.surface_image(&other)).unwrap();
         let (storage_key, storage_tex) = storage_fixture(0x7d00_0000, 64, 64);
-        let draw = unsafe { export_with_span(color, 0x100000).unwrap().detach() };
+        let draw = unsafe { export_with_span(color, 0x100000).unwrap().detach().ok().unwrap() };
         assert!(IMAGES.try_lock().is_some());
         assert!(native_image_ranges_conflict(&[(color, crate::mem::PAGE)]));
         assert!(!native_image_ranges_conflict(&[(other.base, crate::mem::PAGE)]));
