@@ -405,6 +405,85 @@ pub fn decode(tiles: &[&[u8]], out: &mut [u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Benchmark real GDB1 tile samples with four synchronized APR-like
+    /// workers, including collector copies and CPU fallbacks. Process CPU
+    /// time includes the collector and Vulkan driver threads; output equality
+    /// is checked outside the measured interval.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Vulkan, DS_GPU_DECODE=1 DS_GDEFLATE_BATCH_SMALL=1 and DS_GDEFLATE_CORPUS=path"]
+    fn sampled_small_read_cost() {
+        use std::sync::Barrier;
+        use std::time::Instant;
+        fn cpu_ms() -> f64 {
+            let mut clock = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut clock) }, 0);
+            clock.tv_sec as f64 * 1000.0 + clock.tv_nsec as f64 / 1e6
+        }
+        let corpus = std::fs::read(std::env::var_os("DS_GDEFLATE_CORPUS").unwrap()).unwrap();
+        assert_eq!(&corpus[..4], b"GDB1");
+        let count = u32::from_le_bytes(corpus[4..8].try_into().unwrap()) as usize;
+        let mut rest = &corpus[8..];
+        let mut tiles = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            tiles.push(&rest[4..4 + len]);
+            rest = &rest[4 + len..];
+        }
+        assert!(rest.is_empty() && count >= 128 && count % 128 == 0);
+        super::super::init().unwrap();
+        assert!(enabled() && small_batch_enabled() && !verify());
+        // Warm the pipeline outside the measurements.
+        dispatch(&tiles[..4], &mut vec![0; BLOCK * 4], true).unwrap();
+        let mut expected = vec![0; count * BLOCK];
+        let mut output = vec![0; count * BLOCK];
+        let worker_tiles = count / 4;
+        for request_tiles in [1, 4, 8, 32] {
+            for gpu in [false, true] {
+                let target = if gpu { &mut output } else { &mut expected };
+                let barrier = Barrier::new(4);
+                let before = small_batch::status();
+                let start_cpu = cpu_ms();
+                let start = Instant::now();
+                let offloaded: usize = std::thread::scope(|scope| {
+                    let mut workers = Vec::new();
+                    for (input, out) in tiles.chunks_exact(worker_tiles).zip(target.chunks_exact_mut(worker_tiles * BLOCK)) {
+                        let barrier = &barrier;
+                        workers.push(scope.spawn(move || {
+                            let mut offloaded = 0;
+                            for (batch, dest) in input.chunks_exact(request_tiles).zip(out.chunks_exact_mut(request_tiles * BLOCK)) {
+                                barrier.wait();
+                                let handled = gpu && if request_tiles == 32 {
+                                    dispatch(batch, dest, false).is_ok()
+                                } else {
+                                    decode(batch, dest).is_ok()
+                                };
+                                if handled {
+                                    offloaded += batch.len();
+                                } else {
+                                    for (tile, chunk) in batch.iter().zip(dest.chunks_exact_mut(BLOCK)) {
+                                        dsconfig::gdeflate::decode(tile, chunk).unwrap();
+                                    }
+                                }
+                            }
+                            offloaded
+                        }));
+                    }
+                    workers.into_iter().map(|worker| worker.join().unwrap()).sum()
+                });
+                let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+                let process_ms = cpu_ms() - start_cpu;
+                let after = small_batch::status();
+                println!("sampled tiles={count} request_tiles={request_tiles} gpu={gpu} wall_ms={wall_ms:.2} cpu_ms={process_ms:.2} offloaded={offloaded} batches={} collector_tiles={} fallbacks={}", after.0 - before.0, after.1 - before.1, after.2 - before.2);
+                if gpu {
+                    assert_eq!(output, expected);
+                    assert!(offloaded > 0);
+                    assert_eq!(after.3, 0);
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires Vulkan async compute queue; run under GPU lock with DS_GPU_DECODE=1"]
     fn gpu_cpu_equality() {
