@@ -28,6 +28,7 @@ pub fn on() -> bool {
         assert!(b.caps().work_lists, "DS_WORK_LISTS=1: the {:?} backend takes no work lists", b.caps().backend);
         // The runtime retire singleton installs itself as the selected backend's sink.
         retire::sink();
+        crate::info!("DS_WORK_LISTS=1: frame capture, replay and immediate CP probes are unavailable");
         true
     })
 }
@@ -86,7 +87,14 @@ impl Host for Guest {
         true
     }
     fn passes(&self, w: &Wait) -> bool {
-        let passed = !cp::guest_readable(w.at.address, if w.at.wide { 8 } else { 4 }) || self.backend.satisfied(self.queue, w);
+        let range = GuestRange { start: w.at.address, size: if w.at.wide { 8 } else { 4 } };
+        let passed = if cp::guest_readable(range.start, range.size) {
+            // A rare stale home may require a write-back. The poll itself remains nonblocking.
+            self.backend.make_current(self.queue, range, true);
+            self.backend.satisfied(self.queue, w)
+        } else {
+            true
+        };
         // Guest submitters must be able to submit the work that releases this queue's label.
         self.wait_flag.store(!passed, Ordering::SeqCst);
         passed

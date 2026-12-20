@@ -157,6 +157,11 @@ impl Cp {
                 }
                 _ => self.packet_counted(&work.node, &|i| packet_word(&list, work, i)),
             };
+            if matches!(flow, Flow::Stop) && crate::gpu::shutting_down() {
+                self.list_completion.take();
+                self.submit_gpu("work list shutdown");
+                return self.exec.as_ref().map_or(0, |e| e.last_submitted());
+            }
             assert!(matches!(flow, Flow::Next), "control flow in Vulkan work list");
             assert!(self.list_completion.is_none(), "work-list completion item was not consumed");
         }
@@ -167,7 +172,14 @@ impl Cp {
 
     /// Writes the stale parts of guest [a, a+bytes) back from their homes and waits for that.
     pub(in crate::gpu) fn write_back(&mut self, a: u64, bytes: u64) {
-        if let Some(e) = self.exec.as_mut() { e.flush_if_writes(&[(a, bytes)]); }
+        // A different queue may have made the home stale before this queue records its first
+        // dispatch. The guest-memory read still needs the copy back.
+        if self.exec.is_none() {
+            let e = crate::gpu::backend::VulkanQueue::new(&self.name)
+                .unwrap_or_else(|e| panic!("Vulkan work-list readback for {} failed: {e}", self.name));
+            self.exec = Some(Box::new(e));
+        }
+        self.exec.as_mut().unwrap().flush_if_writes(&[(a, bytes)]);
     }
 
     /// Test a front-end memory barrier without speculative recording. A satisfied submitted
@@ -184,9 +196,9 @@ impl Cp {
         self.last_wait_func = test.function;
         let n = if at.wide { 8 } else { 4 };
         if !super::valid(a, n) { return false; }
-        // A label may be in a stale Vulkan home. Keep the same visibility rule as the
-        // immediate path; ordinary polling does not wait on a ticket.
-        self.before_fetch(a, n);
+        // make_current has put any home contents back first. If it became stale again,
+        // the caller will run make_current on the next poll instead of reading old bytes.
+        if crate::gpu::homes::any_stale(&[(a, n)]) { return false; }
         let mut observed = None;
         if super::guest_readable(a, n) {
             let value = if at.wide { unsafe { super::rd64(a) } } else { (unsafe { super::rd32(a) }) as u64 };

@@ -185,6 +185,8 @@ pub trait Backend: Send + Sync {
     fn gpu_wrote(&self, range: GuestRange, by: &TicketSet);
     /// May block at M5. A single call consumes the entire list in queue order.
     fn submit(&self, q: QueueId, list: WorkList) -> Ticket;
+    /// Poll a condition without waiting for submitted work. The front end first makes a
+    /// memory condition's range current if the backend keeps a newer copy elsewhere.
     fn satisfied(&self, q: QueueId, cond: &WaitCond) -> bool;
     fn pending_writer(&self, range: GuestRange) -> Option<TicketSet>;
     /// The front end of `q` reads `range` next, as command words or as data: contents the backend

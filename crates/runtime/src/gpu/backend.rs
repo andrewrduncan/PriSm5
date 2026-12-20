@@ -108,7 +108,7 @@ impl Backend for VulkanBackend {
     }
 
     fn make_current(&self, q: QueueId, range: GuestRange, commands: bool) {
-        if range.size == 0 { return; }
+        if range.size == 0 || !super::cp::valid(range.start, range.size) { return; }
         // (As `Cp::before_fetch`: no home is made over pages that hold commands.)
         if commands { super::homes::note_cp_code(range.start, range.size); }
         if super::homes::any_stale(&[(range.start, range.size)]) {
