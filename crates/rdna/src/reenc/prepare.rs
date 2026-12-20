@@ -1,0 +1,157 @@
+//! Standalone compute program preparation for the native runtime. Descriptor
+//! proof remains with the memory owner, which can establish what is valid at
+//! every dynamic use. This module shares the existing common-stage admission
+//! and rewrite paths used by the E2 diagnostics.
+
+use super::{common_subset_with_image_uses, linear_image_uses, listing, listing_decoder_id, plain_sampler_uses, plain_vsharp_uses, NativeGfx, Opts, Refusal, Stats};
+use crate::{analysis, Inst};
+
+#[derive(Clone, Copy, Debug)]
+pub struct ComputeLaunch {
+    pub code_base: u64,
+    pub rsrc1: u32,
+    pub rsrc2: u32,
+    pub wave: u8,
+    pub host: NativeGfx,
+}
+
+/// The plan's resource indices are the indices used by descriptor snapshots.
+/// Hold the original code, execution mode, and analysis together so snapshots
+/// cannot accidentally be applied to a different program's plan.
+pub struct ComputePlan<'a> {
+    words: &'a [u32],
+    code: Vec<Inst>,
+    launch: ComputeLaunch,
+    plan: analysis::Plan,
+}
+
+impl<'a> ComputePlan<'a> {
+    pub fn new(words: &'a [u32], launch: ComputeLaunch) -> Result<Self, Refusal> {
+        if !matches!(launch.wave, 32 | 64) || launch.rsrc2 & 1 != 0 || (launch.rsrc2 >> 11) & 3 == 3 {
+            return Err(Refusal("unsupported compute entry ABI".into()));
+        }
+        let code = crate::decode_words(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+        if code.iter().any(crate::pcflow::is_pc_op) {
+            return Err(Refusal("native linked call preparation requires a linked-set proof".into()));
+        }
+        let user = ((launch.rsrc2 >> 1) & 31) as u16;
+        let plan = analysis::analyze(&code, user, 0);
+        Ok(Self { words, code, launch, plan })
+    }
+
+    pub fn resources(&self) -> &analysis::Plan {
+        &self.plan
+    }
+}
+
+/// Snapshots in Plan resource order, with the required layout and lifetime
+/// proofs supplied by the caller. The image backing at its guest VA must have
+/// the host linear layout, and every use must retain the admitted descriptor
+/// class (including after GPU writes). Dynamic formats require the stronger
+/// proof described by the corresponding Opts; each selected layout is still
+/// checked by the existing admission functions.
+#[derive(Default)]
+pub struct DescriptorSnapshots<'a> {
+    pub buffers: &'a [Option<[u32; 4]>],
+    pub samplers: &'a [Option<[u32; 4]>],
+    pub images: &'a [Option<[u32; 8]>],
+    pub same_border_palette: bool,
+    pub bvh_layout_proved: bool,
+    pub dynamic_vsharp_formats: bool,
+    pub dynamic_image_formats: bool,
+}
+
+pub enum ComputeDescriptors<'a> {
+    Guest(DescriptorSnapshots<'a>),
+    /// E2 diagnostic fixtures for which the caller has already proved and
+    /// installed the host descriptors. This is not an implicit fallback for
+    /// absent guest descriptor proofs.
+    HostPatched,
+}
+
+pub struct Prepared {
+    pub common_words: Vec<u32>,
+    pub listing: String,
+    pub stats: Stats,
+    pub decoder_id: &'static str,
+}
+
+/// On gfx11 the verified scalar loads use the guest V#'s unchanged base,
+/// stride and record count. The original scalar descriptor can be used in
+/// place when the caller has proved a plain aligned layout and nonnegative
+/// immediate. The gfx12 guest scalar descriptor path remains unproved.
+fn scalar_buffer_use(program: &ComputePlan<'_>, i: &Inst, proof: &DescriptorSnapshots<'_>) -> Result<(), Refusal> {
+    let refuse = || Refusal(format!("{:#x}: guest scalar buffer layout is unproved", i.pc));
+    if program.launch.host != NativeGfx::Gfx11 || !i.base_name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) || i.w1 & (1 << 20) != 0 {
+        return Err(refuse());
+    }
+    let &(index, _) = program.plan.inst_res.get(&i.pc).ok_or_else(refuse)?;
+    let resource = program.plan.resources.get(index).ok_or_else(refuse)?;
+    let words = proof.buffers.get(index).and_then(|w| *w).ok_or_else(refuse)?;
+    if resource.kind != analysis::ResKind::Buffer || resource.runtime || resource.picked || words[1] & 0xc000_0000 != 0 || words[0] & 3 != 0 || words[3] & ((1 << 23) | (3 << 30)) != 0 {
+        return Err(refuse());
+    }
+    Ok(())
+}
+
+/// Prepare a standalone compute program in-process. The caller must include
+/// the launch mode, guest address, descriptor class proofs, common words,
+/// decoder ID and ACO build identity in its native store identity.
+pub fn prepare(program: &ComputePlan<'_>, descriptors: ComputeDescriptors<'_>) -> Result<Prepared, Refusal> {
+    let launch = program.launch;
+    let user = (launch.rsrc2 >> 1) & 31;
+    let system = ((launch.rsrc2 >> 7) & 7).count_ones() + u32::from(launch.rsrc2 & (1 << 10) != 0);
+    let reserved = (1u128 << (user + system)) - 1;
+    let granule = if launch.wave == 32 { 8 } else { 4 };
+    let mut opts = Opts {
+        code_base: Some(launch.code_base),
+        float_mode: Some(((launch.rsrc1 >> 12) & 255) as u8),
+        guest_vgprs: Some((((launch.rsrc1 & 63) + 1) * granule).min(256) as u16),
+        ..Opts::default()
+    };
+    let (buffers, samplers, images) = match descriptors {
+        ComputeDescriptors::HostPatched => (Vec::new(), Vec::new(), Vec::new()),
+        ComputeDescriptors::Guest(proof) => {
+            if !program.plan.errors.is_empty() {
+                return Err(Refusal(format!("resource analysis: {}", program.plan.errors.join("; "))));
+            }
+            for i in &program.code {
+                let name = i.base_name().unwrap_or("");
+                if name.starts_with("s_buffer_") {
+                    scalar_buffer_use(program, i, &proof)?;
+                }
+                if name.starts_with("image_bvh") && !proof.bvh_layout_proved {
+                    return Err(Refusal(format!("{:#x}: BVH backing layout is unproved", i.pc)));
+                }
+            }
+            opts.dynamic_vsharp_formats = proof.dynamic_vsharp_formats;
+            opts.dynamic_image_formats = proof.dynamic_image_formats;
+            (
+                plain_vsharp_uses(&program.code, &program.plan, proof.buffers)?,
+                plain_sampler_uses(&program.code, &program.plan, proof.samplers, launch.host, proof.same_border_palette)?,
+                linear_image_uses(&program.code, &program.plan, proof.images, launch.host)?,
+            )
+        }
+    };
+    let (common_words, stats) = common_subset_with_image_uses(program.words, &opts, &buffers, &samplers, &images, reserved)?;
+    let listing = listing(&common_words, launch.code_base, launch.wave)?;
+    Ok(Prepared { common_words, listing, stats, decoder_id: listing_decoder_id()? })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_preparation_requires_explicit_descriptor_proof() {
+        // buffer_load_dword v1, v0, s[0:3], 0 idxen; s_endpgm
+        let opcode = crate::asm::opcode(crate::tables::MUBUF, "buffer_load_dword") as u32;
+        let words = [(0x38 << 26) | (opcode << 18) | (1 << 13), 1 << 8 | 0x80 << 24, 0xbf810000];
+        let launch = ComputeLaunch { code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, rsrc2: 8, wave: 64, host: NativeGfx::Gfx11 };
+        let program = ComputePlan::new(&words, launch).unwrap();
+        assert_eq!(program.resources().resources.len(), 1);
+        assert!(prepare(&program, ComputeDescriptors::Guest(DescriptorSnapshots::default())).is_err());
+        assert!(ComputePlan::new(&words, ComputeLaunch { rsrc2: 9, ..launch }).is_err());
+        assert!(ComputePlan::new(&words, ComputeLaunch { wave: 16, ..launch }).is_err());
+    }
+}
