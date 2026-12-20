@@ -27,7 +27,7 @@ pub use llvm_listing::{listing, listing_decoder_id};
 #[cfg(target_os = "linux")]
 mod prepare;
 #[cfg(target_os = "linux")]
-pub use prepare::{prepare, ComputeDescriptors, ComputeLaunch, ComputePlan, DescriptorSnapshots, Prepared};
+pub use prepare::{prepare, prepare_graphics, ComputeDescriptors, ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, GraphicsLaunch, GraphicsPlan, GraphicsStage, Prepared};
 
 /// Why a program is not rewritten.
 #[derive(Debug, Clone, PartialEq)]
@@ -329,6 +329,14 @@ pub fn listing_with(
                 return Err(Refusal(format!("{:#x}: inconsistent branch listing", i.pc)));
             }
             writeln!(listing, "  {name} L{target:x}").unwrap();
+        } else if name == "v_interp_p2_f16" {
+            // LLVM gfx1013 omits the destination half bit. The ACO graphics
+            // lift uses this raw metadata to preserve the other half of Vdst.
+            write!(listing, "  {text} dst_half:{}", (i.w0 >> 14) & 1).unwrap();
+            if i.w0 & (1 << 15) != 0 && !text.split_whitespace().any(|part| part == "clamp") {
+                write!(listing, " clamp").unwrap();
+            }
+            writeln!(listing).unwrap();
         } else {
             writeln!(listing, "  {text}").unwrap();
         }
@@ -1310,6 +1318,17 @@ mod tests {
         let words = crate::laneloop::example();
         assert!(first_free_vgpr(&words).is_err());
         assert!(common_subset_with(&words, &Opts::default()).is_err());
+    }
+
+    #[test]
+    fn listing_preserves_packed_interpolation_destination_half() {
+        let words = [0xd75ac00e, 0x041602c4, 0xbf810000];
+        let listing = listing_with(&words, |pc, _| Ok(if pc == 0 {
+            (8, "v_interp_p2_f16 v14, v1, attr4.w, v5".into())
+        } else {
+            (4, "s_endpgm".into())
+        })).unwrap();
+        assert_eq!(listing, "  v_interp_p2_f16 v14, v1, attr4.w, v5 dst_half:1 clamp\n  s_endpgm\n");
     }
 
     #[test]

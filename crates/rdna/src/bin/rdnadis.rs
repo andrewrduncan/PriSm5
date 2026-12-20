@@ -52,6 +52,35 @@ fn print_native_plan(code: &[rdna::Inst], plan: &rdna::analysis::Plan) {
         plan.errors.len(), resources.join(","), uses.join(","));
 }
 
+#[cfg(target_os = "linux")]
+fn with_native_snapshots<T>(args: &[String], count: usize, f: impl FnOnce(rdna::reenc::DescriptorSnapshots<'_>) -> T) -> T {
+    let mut buffers = vec![None; count];
+    let mut samplers = vec![None; count];
+    let mut images = vec![None; count];
+    for arg in args {
+        if arg.starts_with("--") { continue; }
+        let mut fields = arg.splitn(3, ':');
+        let kind = fields.next().expect("descriptor kind b/s/t");
+        let index: usize = fields.next().expect("resource index").parse().expect("decimal index");
+        let values: Vec<u32> = fields.next().expect("descriptor words").split(',')
+            .map(|w| u32::from_str_radix(w.trim_start_matches("0x"), 16).expect("hex descriptor word")).collect();
+        match kind {
+            "b" => buffers[index] = Some(values.try_into().expect("four V# words")),
+            "s" => samplers[index] = Some(values.try_into().expect("four S# words")),
+            "t" => images[index] = Some(values.try_into().expect("eight T# words")),
+            _ => panic!("descriptor kind b/s/t"),
+        }
+    }
+    let flag = |name| args.iter().any(|a| a == name);
+    f(rdna::reenc::DescriptorSnapshots {
+        buffers: &buffers, samplers: &samplers, images: &images,
+        same_border_palette: flag("--same-border-palette"),
+        bvh_layout_proved: flag("--bvh-layout"),
+        dynamic_vsharp_formats: flag("--dynamic-vsharp-formats"),
+        dynamic_image_formats: flag("--dynamic-image-formats"),
+    })
+}
+
 fn main() {
     // RDNA_NATIVE_FLOAT=1: for a device whose float instructions are the console's (AMD).
     if std::env::var("RDNA_NATIVE_FLOAT").ok().as_deref() == Some("1") {
@@ -95,8 +124,32 @@ fn main() {
         return;
     }
     #[cfg(target_os = "linux")]
+    if files.first().is_some_and(|f| matches!(f.as_str(), "--native-prepare-graphics-host" | "--native-prepare-graphics-guest")) && files.len() >= 8 {
+        use rdna::reenc::{Descriptors, GraphicsLaunch, GraphicsPlan, GraphicsStage, NativeGfx};
+        let mut bytes = std::fs::read(&files[1]).expect("read guest shader");
+        if let Some(at) = bytes.windows(4).position(|w| w == b"sl00") { bytes.truncate(at); }
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let hex = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex value");
+        let host = match files[6].as_str() { "gfx11" => NativeGfx::Gfx11, "gfx12" => NativeGfx::Gfx12, _ => panic!("host gfx11 or gfx12") };
+        let stage = match files[7].as_str() { "ps" => GraphicsStage::Pixel, "ngg" => GraphicsStage::Primitive, _ => panic!("stage ps or ngg") };
+        let launch = GraphicsLaunch { code_base: hex(&files[2]), rsrc1: hex(&files[3]) as u32, rsrc2: hex(&files[4]) as u32, wave: files[5].parse().expect("wave size"), host, stage };
+        match GraphicsPlan::new(&words, launch).and_then(|p| {
+            if files[0] == "--native-prepare-graphics-host" {
+                assert_eq!(files.len(), 8, "host-patched fixture takes no guest snapshots");
+                rdna::reenc::prepare_graphics(&p, Descriptors::HostPatched)
+            } else {
+                with_native_snapshots(&files[8..], p.resources().resources.len(), |proof|
+                    rdna::reenc::prepare_graphics(&p, Descriptors::Guest(proof)))
+            }
+        }) {
+            Ok(prepared) => { eprintln!("decoder {} {:?}", prepared.decoder_id, prepared.stats); print!("{}", prepared.listing); }
+            Err(e) => { eprintln!("refused: {}", e.0); std::process::exit(1); }
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
     if files.first().is_some_and(|f| matches!(f.as_str(), "--native-prepare-host" | "--native-prepare-guest")) && files.len() >= 7 {
-        use rdna::reenc::{ComputeLaunch, ComputePlan, ComputeDescriptors, DescriptorSnapshots, NativeGfx};
+        use rdna::reenc::{ComputeLaunch, ComputePlan, ComputeDescriptors, NativeGfx};
         let mut bytes = std::fs::read(&files[1]).expect("read guest shader");
         if let Some(at) = bytes.windows(4).position(|w| w == b"sl00") {
             bytes.truncate(at);
@@ -114,32 +167,8 @@ fn main() {
                 assert_eq!(files.len(), 7, "host-patched fixture takes no guest snapshots");
                 return rdna::reenc::prepare(&program, ComputeDescriptors::HostPatched);
             }
-            let count = program.resources().resources.len();
-            let mut buffers = vec![None; count];
-            let mut samplers = vec![None; count];
-            let mut images = vec![None; count];
-            for arg in &files[7..] {
-                if arg.starts_with("--") { continue; }
-                let mut fields = arg.splitn(3, ':');
-                let kind = fields.next().expect("descriptor kind b/s/t");
-                let index: usize = fields.next().expect("resource index").parse().expect("decimal index");
-                let values: Vec<u32> = fields.next().expect("descriptor words").split(',').map(|w| hex(w) as u32).collect();
-                match kind {
-                    "b" => buffers[index] = Some(values.try_into().expect("four V# words")),
-                    "s" => samplers[index] = Some(values.try_into().expect("four S# words")),
-                    "t" => images[index] = Some(values.try_into().expect("eight T# words")),
-                    _ => panic!("descriptor kind b/s/t"),
-                }
-            }
-            let flag = |name| files[7..].iter().any(|a| a == name);
-            let proof = DescriptorSnapshots {
-                buffers: &buffers, samplers: &samplers, images: &images,
-                same_border_palette: flag("--same-border-palette"),
-                bvh_layout_proved: flag("--bvh-layout"),
-                dynamic_vsharp_formats: flag("--dynamic-vsharp-formats"),
-                dynamic_image_formats: flag("--dynamic-image-formats"),
-            };
-            rdna::reenc::prepare(&program, ComputeDescriptors::Guest(proof))
+            with_native_snapshots(&files[7..], program.resources().resources.len(), |proof|
+                rdna::reenc::prepare(&program, ComputeDescriptors::Guest(proof)))
         });
         match result {
             Ok(prepared) => {

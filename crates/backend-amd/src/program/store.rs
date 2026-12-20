@@ -14,7 +14,7 @@
 //! `~/.cache/prism5/native-programs`. `DS_NATIVE_STORE=off` turns the store off (every lookup misses,
 //! nothing is written).
 
-use super::aco::Lifted;
+use super::aco::{AttributeRing, Lifted};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -25,6 +25,8 @@ use std::time::Instant;
 
 /// Bumped when the entry layout changes; old entries then miss and are rewritten.
 const FORMAT: u32 = 2;
+// Graphics entries carry attribute-ring ABI metadata; keep compute files at format 2.
+const FORMAT_GRAPHICS: u32 = 3;
 const MAGIC: &[u8; 8] = b"P5NPROG\0";
 
 /// Program stage, as the store records it.
@@ -195,11 +197,17 @@ impl Store {
         let Some(p) = self.path(&id) else { return };
         let ok = (|| -> std::io::Result<()> {
             fs::create_dir_all(p.parent().unwrap())?;
-            let tmp = p.with_extension(format!("tmp{}", std::process::id()));
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(&encode(key, prog))?;
-            f.sync_data()?;
-            fs::rename(&tmp, &p)
+            static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+            let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let tmp = p.with_extension(format!("tmp{}-{serial}", std::process::id()));
+            let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            let result = (|| {
+                f.write_all(&encode(key, prog))?;
+                f.sync_data()?;
+                fs::rename(&tmp, &p)
+            })();
+            if result.is_err() { let _ = fs::remove_file(&tmp); }
+            result
         })();
         match ok {
             Ok(()) => self.c.writes.fetch_add(1, Ordering::Relaxed),
@@ -272,12 +280,13 @@ impl Store {
 }
 
 // Entry: MAGIC, FORMAT, key length, key bytes, vgprs, code dwords, code, log length, log, checksum of
-// everything before it.
+// everything before it. Graphics format 3 appends the attribute-ring metadata before the checksum.
 fn encode(key: &Key, p: &Lifted) -> Vec<u8> {
     let k = key.encode();
     let mut b = Vec::with_capacity(32 + k.len() + p.code.len() * 4 + p.log.len());
     b.extend_from_slice(MAGIC);
-    b.extend_from_slice(&FORMAT.to_le_bytes());
+    let format = if key.stage == Stage::Compute { FORMAT } else { FORMAT_GRAPHICS };
+    b.extend_from_slice(&format.to_le_bytes());
     b.extend_from_slice(&(k.len() as u32).to_le_bytes());
     b.extend_from_slice(&k);
     b.extend_from_slice(&p.vgprs.to_le_bytes());
@@ -287,6 +296,12 @@ fn encode(key: &Key, p: &Lifted) -> Vec<u8> {
     }
     b.extend_from_slice(&(p.log.len() as u32).to_le_bytes());
     b.extend_from_slice(p.log.as_bytes());
+    if format == FORMAT_GRAPHICS {
+        let fields = p.attribute_ring.map_or([u32::MAX, 0, 0], |ring| [ring.user_sgpr, ring.host_user_sgprs, ring.param_exports]);
+        for field in fields {
+            b.extend_from_slice(&field.to_le_bytes());
+        }
+    }
     let sum = hash64(&b, 0x5eed);
     b.extend_from_slice(&sum.to_le_bytes());
     b
@@ -307,7 +322,8 @@ fn decode(b: &[u8], key: &Key) -> Result<Option<Lifted>, ()> {
         *at += 4;
         Ok(u32::from_le_bytes(v.try_into().unwrap()))
     };
-    if u32_at(&mut at)? != FORMAT {
+    let format = if key.stage == Stage::Compute { FORMAT } else { FORMAT_GRAPHICS };
+    if u32_at(&mut at)? != format {
         return Ok(None);
     }
     let kl = u32_at(&mut at)? as usize;
@@ -322,10 +338,26 @@ fn decode(b: &[u8], key: &Key) -> Result<Option<Lifted>, ()> {
     at += n * 4;
     let ll = u32_at(&mut at)? as usize;
     let log = String::from_utf8_lossy(body.get(at..at + ll).ok_or(())?).into_owned();
-    if at + ll != body.len() {
+    at += ll;
+    let attribute_ring = if format == FORMAT_GRAPHICS {
+        let user_sgpr = u32_at(&mut at)?;
+        let host_user_sgprs = u32_at(&mut at)?;
+        let param_exports = u32_at(&mut at)?;
+        let guest_user_sgprs = ((key.rsrc2 >> 1) & 31) | (((key.rsrc2 >> 27) & 1) << 5);
+        match user_sgpr {
+            u32::MAX if host_user_sgprs == 0 && param_exports == 0 => None,
+            0..=28 if key.stage == Stage::Geometry && user_sgpr == guest_user_sgprs.next_multiple_of(4) &&
+                host_user_sgprs == user_sgpr + 4 && (1..=32).contains(&param_exports) =>
+                Some(AttributeRing { user_sgpr, host_user_sgprs, param_exports }),
+            _ => return Err(()),
+        }
+    } else {
+        None
+    };
+    if at != body.len() {
         return Err(());
     }
-    Ok(Some(Lifted { code, vgprs, log }))
+    Ok(Some(Lifted { code, vgprs, log, attribute_ring }))
 }
 
 #[cfg(test)]
@@ -343,7 +375,41 @@ mod tests {
     }
 
     fn prog() -> Lifted {
-        Lifted { code: vec![0xbfb00000, 1, 2], vgprs: 24, log: "ok".into() }
+        Lifted { code: vec![0xbfb00000, 1, 2], vgprs: 24, log: "ok".into(), attribute_ring: None }
+    }
+
+    #[test]
+    fn graphics_attribute_ring_roundtrips_without_changing_compute_format() {
+        let compute = key(&[1, 2, 3]);
+        let bytes = encode(&compute, &prog());
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), FORMAT);
+        assert_eq!(decode(&bytes, &compute).unwrap().unwrap().attribute_ring, None);
+        let mut graphics = compute;
+        graphics.stage = Stage::Geometry;
+        let mut lifted = prog();
+        lifted.attribute_ring = Some(AttributeRing { user_sgpr: 8, host_user_sgprs: 12, param_exports: 3 });
+        let bytes = encode(&graphics, &lifted);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), FORMAT_GRAPHICS);
+        let stored = decode(&bytes, &graphics).unwrap().unwrap();
+        assert_eq!(stored.code, lifted.code);
+        assert_eq!(stored.attribute_ring, lifted.attribute_ring);
+        lifted.attribute_ring.as_mut().unwrap().host_user_sgprs = 10;
+        assert!(decode(&encode(&graphics, &lifted), &graphics).is_err());
+    }
+
+    #[test]
+    fn concurrent_writes_keep_a_complete_entry() {
+        let d = dir("concurrent");
+        let store = Store::open(Some(d.clone()));
+        let k = key(b"same-shader");
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| store.put(&k, &prog()));
+            }
+        });
+        assert_eq!(store.get(&k).unwrap().code, prog().code);
+        assert_eq!(store.c.write_errors.load(Ordering::Relaxed), 0);
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
