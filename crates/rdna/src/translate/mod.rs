@@ -6725,7 +6725,16 @@ pub(crate) fn ff1_of_masks(code: &[Inst], wave64: bool) -> crate::HashSet<u32> {
             {
                 let (a, b) = (i.ssrc0(), i.ssrc1());
                 let hi_of = |st: &[Held], s: u16| if s < 127 { of(st, s + 1) } else { of(st, s) };
-                let (lo, hi) = (join(of(st, a), of(st, b)), join(hi_of(st, a), hi_of(st, b)));
+                // (A mask narrowed by anything is a part of that mask, lanes only: `m & (m - 1)`
+                // in a loop over a mask's lanes, a mask and a number of bits. `a & !b` by its
+                // first operand alone.)
+                let op = name.strip_suffix("_b64").or_else(|| name.strip_suffix("_b32"));
+                let meet = |x: Held, y: Held| match op {
+                    Some("s_and") if x == Mask || y == Mask => Mask,
+                    Some("s_andn2") if x == Mask => Mask,
+                    _ => join(x, y),
+                };
+                let (lo, hi) = (meet(of(st, a), of(st, b)), meet(hi_of(st, a), hi_of(st, b)));
                 put(st, i.sdst(), lo, hi);
             }
             // (A compare into EXEC writes no other mask, `wavemask::scalar_writes`.)
@@ -6745,6 +6754,10 @@ pub(crate) fn ff1_of_masks(code: &[Inst], wave64: bool) -> crate::HashSet<u32> {
             Enc::Sopc | Enc::Sopp | Enc::Vop3p | Enc::Ds | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch | Enc::Exp | Enc::Vintrp => {}
             // (The registers written, each word for itself: `may_write_sgpr` also names the
             // word below, a pair's other half.)
+            // (A constant of 16 bits: a pair's upper word in a wave of 32 as `s_mov_b32 s, 0` is.)
+            Enc::Sopk if name == "s_movk_i32" => {
+                st[i.sdst().min(127) as usize] = Const;
+            }
             Enc::Sop2 | Enc::Sopk => {
                 let d = i.sdst();
                 let two = name.ends_with("64") && !name.starts_with("s_cmp");
@@ -11823,6 +11836,29 @@ pub(crate) mod tests {
             a.sop1("s_mov_b32", 8, S(7));
         });
         assert_eq!(r.len(), 1, "{r:?}");
+        // A mask's lanes taken one at a time, `m &= m - 1`: still that mask's lanes. Its upper
+        // word a constant of 16 bits: one in a wave of 32.
+        let r = number(&|a| {
+            a.sop1("s_mov_b32", 8, S(crate::OP_EXEC_LO));
+            a.sop2("s_add_u32", 7, S(8), I(-1));
+            a.sop2("s_and_b32", 8, S(8), S(7));
+        });
+        assert_eq!(r.len(), 1, "{r:?}");
+        let r = scan(
+            &|a| {
+                a.sop1("s_mov_b32", 8, S(crate::OP_EXEC_LO));
+                a.sopk("s_movk_i32", 9, 0);
+            },
+            "s_ff1_i32_b64",
+            false,
+        );
+        assert_eq!(r.len(), 1, "{r:?}");
+        // A number narrowed by a number, and a mask widened by one: not one.
+        assert!(number(&|a| a.sop2("s_and_b32", 8, S(4), S(5))).is_empty());
+        let r = number(&|a| {
+            a.sop2("s_or_b32", 8, S(crate::OP_EXEC_LO), S(4));
+        });
+        assert!(r.is_empty(), "{r:?}");
         // Mixed on two paths (a number on one): not one.
         let r = number(&|a| {
             a.vopc("v_cmp_lt_u32", I(3), 2);
