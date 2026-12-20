@@ -3804,7 +3804,7 @@ fn walk_worker(q: &'static Queue, name: &str) {
     } else {
         prio::set_compute(q.id);
     }
-    let mut front = front::Front::new(name);
+    let mut front = front::Front::new(name, &q.cp_waiting);
     loop {
         prio::apply();
         let batch = {
@@ -4585,6 +4585,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     }
     s.push_str(&snap_line());
     s.push_str(&pm4_census_line());
+    backend::active().describe(&mut s);
     backend::active().status(&mut s);
     s.push_str(&exec::pool_chain_line());
     s.push_str(&pagetable::status());

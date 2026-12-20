@@ -12,7 +12,7 @@ use guest_gpu::state::GuestState;
 use guest_gpu::walk::{Host, Item, Problem, Range, Seal, Stop, Walk, Walked};
 use guest_gpu::worklist::{Builder, TrackedRegisters};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Work nodes of a list at most: work reaches the GPU only once its list is sealed.
@@ -50,6 +50,7 @@ struct Guest {
     queue: QueueId,
     backend: &'static dyn Backend,
     last: Option<Ticket>,
+    wait_flag: &'static AtomicBool,
 }
 
 struct View<'a>(&'a GuestState<TrackedRegisters>);
@@ -85,7 +86,10 @@ impl Host for Guest {
         true
     }
     fn passes(&self, w: &Wait) -> bool {
-        !cp::guest_readable(w.at.address, if w.at.wide { 8 } else { 4 }) || self.backend.satisfied(self.queue, w)
+        let passed = !cp::guest_readable(w.at.address, if w.at.wide { 8 } else { 4 }) || self.backend.satisfied(self.queue, w);
+        // Guest submitters must be able to submit the work that releases this queue's label.
+        self.wait_flag.store(!passed, Ordering::SeqCst);
+        passed
     }
     fn shown(&self, handle: i32, buffer: i32) -> bool {
         crate::hle::libs::videoout::buffer_busy(handle, buffer)
@@ -100,11 +104,7 @@ impl Host for Guest {
                 Effect::Interrupt { context: r.context }
             }
             Op::Frame(Frame::Flip { handle, buffer, argument, .. }) => match videoout::reserve_flip(handle, buffer, argument) {
-                Ok(ticket) => {
-                    super::FRAMES.fetch_add(1, Ordering::Relaxed);
-                    cp::note_flip_clock();
-                    Effect::Flip { ticket }
-                }
+                Ok(ticket) => Effect::Flip { ticket },
                 Err(videoout::ERR_FLIP_QUEUE_FULL) => return Item::Later,
                 Err(e) => {
                     crate::warn!("gpu[{}]: flip of buffer {buffer} (handle {handle:#x}) failed ({e:#x})", self.name);
@@ -121,7 +121,12 @@ impl Host for Guest {
     fn submit(&mut self, list: WorkList, why: Seal) -> Option<WorkList> {
         SEALED[why as usize].fetch_add(1, Ordering::Relaxed);
         NODES.fetch_add(list.work().len() as u64, Ordering::Relaxed);
+        let ends_frame = list.work().last().is_some_and(|w| matches!(w.node.op, Op::Frame(Frame::Flip { .. })));
         self.last = Some(self.backend.submit(self.queue, list));
+        if ends_frame {
+            super::FRAMES.fetch_add(1, Ordering::Relaxed);
+            cp::note_flip_clock();
+        }
         None
     }
     fn problem(&mut self, p: Problem) {
@@ -139,9 +144,9 @@ pub struct Front {
 }
 
 impl Front {
-    pub fn new(name: &str) -> Self {
+    pub fn new(name: &str, wait_flag: &'static AtomicBool) -> Self {
         let builder = Builder::new(cp::CTX_DWORDS, cp::SH_DWORDS, cp::UC_DWORDS, cp::context_defaults());
-        let guest = Guest { name: name.into(), queue: QueueId(cp::eop_source(name)), backend: super::backend::active(), last: None };
+        let guest = Guest { name: name.into(), queue: QueueId(cp::eop_source(name)), backend: super::backend::active(), last: None, wait_flag };
         Self { walk: Walk::new(builder, LONGEST), guest }
     }
 
@@ -153,8 +158,12 @@ impl Front {
         let mut waiting: Option<((Stop, Option<Ticket>), Instant, u32)> = None;
         let mut said = false;
         loop {
-            let Walked::Stopped(stop) = self.walk.run(&mut self.guest) else { return true };
+            let Walked::Stopped(stop) = self.walk.run(&mut self.guest) else {
+                self.guest.wait_flag.store(false, Ordering::SeqCst);
+                return true;
+            };
             if super::shutting_down() {
+                self.guest.wait_flag.store(false, Ordering::SeqCst);
                 return false;
             }
             let polls = match &mut waiting {

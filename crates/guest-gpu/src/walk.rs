@@ -379,6 +379,11 @@ impl Walk {
             Item::Later => panic!("an interrupt always has a number"),
         }
         self.effects(host, node, by, read);
+        // The next work belongs to the next frame. The host advances its frame accounting
+        // after submitting the list that actually contains the flip, never during decode.
+        if matches!(node.op, Op::Frame(Frame::Flip { .. })) {
+            self.seal(host, Seal::Display);
+        }
         Go::Next
     }
 
@@ -683,6 +688,8 @@ mod tests {
         let list = &h.lists[1].0;
         assert!(matches!(list.work()[0].node.op, Op::Frame(Frame::Flip { buffer: 3, argument: 77, .. })));
         assert_eq!(list.items(), [(0, 1)]);
+        assert_eq!(list.work().len(), 1, "the flip ends its own list");
+        assert_eq!(h.seals(), [(1, Seal::Display), (1, Seal::Display), (1, Seal::BufferEnd)]);
     }
 
     #[test]
