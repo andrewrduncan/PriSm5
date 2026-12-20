@@ -15154,7 +15154,7 @@ mod export_lease_tests {
         crate::mem::reserve_guest_range().unwrap();
         let target = prepare();
         let mut textures = Vec::new();
-        for (i, format, dim, last) in [(0, 173, 64, 2), (1, 174, 64, 2), (2, 177, 64, 2), (3, 177, 2048, 11)] {
+        for (i, format, dim, last) in [(0, 173, 8, 2), (1, 174, 8, 2), (2, 177, 8, 2), (3, 177, 2048, 11)] {
             let mut tex = Tsharp::decode(&[0; 8]);
             tex.base = crate::mem::GUEST_BASE + 0x0100_0000 + i * 0x0200_0000;
             tex.format = format;
