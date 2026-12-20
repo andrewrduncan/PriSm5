@@ -498,6 +498,7 @@ pub(super) struct Rendering {
 }
 
 /// Arguments of one draw packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrawArgs {
     /// Vertices (non-indexed) or indices.
     pub count: u32,

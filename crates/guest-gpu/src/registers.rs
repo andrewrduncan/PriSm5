@@ -158,6 +158,10 @@ impl RegisterBank {
     }
 }
 
+/// One bank of a [`RegisterState`], saved whole.
+#[derive(Clone)]
+pub struct SavedBank(Bank, RegisterBank);
+
 /// A snapshot is cheap to clone: it holds references to immutable blocks.
 #[derive(Clone)]
 pub struct RegisterState {
@@ -189,6 +193,22 @@ impl RegisterState {
 
     pub fn replace(&mut self, bank: Bank, words: &[u32]) {
         self.banks[bank.index()].replace(words);
+    }
+
+    /// A register's value; 0 past the bank's end, as the CP reads it.
+    #[inline]
+    pub fn read(&self, bank: Bank, index: usize) -> u32 {
+        let b = &self.banks[bank.index()];
+        if index < b.len { b.blocks[index / BLOCK_WORDS].words[index % BLOCK_WORDS] } else { 0 }
+    }
+
+    /// The whole bank as it is now (shared blocks), to be put back by `restore`.
+    pub fn save(&self, bank: Bank) -> SavedBank {
+        SavedBank(bank, self.banks[bank.index()].clone())
+    }
+
+    pub fn restore(&mut self, saved: SavedBank) {
+        self.banks[saved.0.index()] = saved.1;
     }
 
     pub fn first_mismatch(&self, bank: Bank, legacy: &[u32]) -> Option<(usize, u32, u32)> {

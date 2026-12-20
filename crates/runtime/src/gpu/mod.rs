@@ -14,6 +14,7 @@ pub mod capture;
 pub mod nan_probe;
 pub mod planes;
 pub mod cp;
+pub mod ircheck;
 pub mod labelhold;
 pub mod pace;
 pub mod desc;
