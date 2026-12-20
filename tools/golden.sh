@@ -2,8 +2,8 @@
 # The reorganisation's golden checks (ARCH-SPEC M0; overhaul/M0/PLAN.md).
 #
 #   golden.sh tierA <prism5> <game folder> <out dir> [dispatch corpus dir]
-#       Deterministic checks, no play: --conformance, --translation-corpus, and --run-dispatch
-#       over a request corpus. Takes /data/games/gpu.lock unless GPU_LOCKED=1. The suites
+#       Deterministic checks, no play: --conformance, --translation-corpus, and a dispatch
+#       corpus with an executable run.sh. Takes /data/games/gpu.lock unless GPU_LOCKED=1. The suites
 #       (cargo test) run separately in the build container; put their summary in <out>/tests.txt.
 #       A corpus with its own run.sh takes the lock itself: do not call tierA with a corpus from
 #       inside an outer flock.
@@ -27,7 +27,14 @@ tierA() {
         if [ -e "$out/$f" ]; then echo "Use a fresh tier A output directory: $out/$f" >&2; return 1; fi
     done
     local run=(nice -n 19 "$bin" --app "$app")
-    if [ -n "$corpus" ] && [ -x "$corpus/run.sh" ]; then
+    if [ -n "$corpus" ]; then
+        # --run-dispatch is a request server: it waits for a stop file and
+        # consumes requests. A fixture runner owns termination and the output
+        # manifest; invoking that server directly here would hang the GPU lock.
+        if [ ! -x "$corpus/run.sh" ]; then
+            echo "Dispatch corpus requires an executable run.sh: $corpus" >&2
+            return 1
+        fi
         # (A corpus with its own runner, overhaul/M0/corpus/dispatch: it prints the memory hashes;
         # it takes the GPU lock itself, so before ours.)
         if [ "${GPU_LOCKED:-0}" = 1 ]; then echo "Dispatch runner requires its own GPU lock" >&2; return 1; fi
@@ -35,6 +42,16 @@ tierA() {
         test -s "$out/dispatch-run"
         if grep -qvE '^[^[:space:]]+ [0-9a-f]{64}$' "$out/dispatch-run"; then
             echo "Dispatch runner reported an invalid result" >&2; return 1
+        fi
+        if [ -n "$(awk '{print $1}' "$out/dispatch-run" | sort | uniq -d)" ]; then
+            echo "Dispatch runner reported duplicate fixture names" >&2; return 1
+        fi
+        # The current reference runner lists its fixtures in env.txt.
+        # Compare names, including count, before accepting a result.
+        if [ -f "$corpus/env.txt" ]; then
+            if ! diff -u <(awk 'NF && $1 !~ /^#/ {print $1}' "$corpus/env.txt" | sort) <(awk '{print $1}' "$out/dispatch-run" | sort); then
+                echo "Dispatch runner result set differs from fixture manifest" >&2; return 1
+            fi
         fi
         sort "$out/dispatch-run" >"$out/dispatch.txt"
     fi
@@ -45,15 +62,6 @@ tierA() {
     # (Result lines only, without times.)
     grep -E '^(PASS |FAIL |conformance: [0-9]+ of [0-9]+ cases pass)' "$out/conformance.log" | sort >"$out/conformance.txt"
     grep -q '^PASS ' "$out/conformance.txt"
-    if [ -n "$corpus" ] && [ ! -x "$corpus/run.sh" ]; then
-        if [ -n "$(find "$corpus" -name '*.out*' -type f -print -quit)" ]; then
-            echo "Dispatch corpus contains stale output files: $corpus" >&2; return 1
-        fi
-        "${run[@]}" --run-dispatch "$corpus" >"$out/dispatch.log" 2>&1
-        # (Output buffers' hashes per request, as rundispatch writes them beside each request.)
-        find "$corpus" -name '*.out*' -type f -print0 | sort -z | xargs -0r sha256sum | sed "s#$corpus/##" >"$out/dispatch.txt"
-        test -s "$out/dispatch.txt"
-    fi
     if [ -n "$corpus" ]; then echo 'dispatch checked' >"$out/tierA.complete"; else echo 'dispatch pending' >"$out/tierA.complete"; fi
     echo "tier A done: $out"; ls -l "$out"
 }
