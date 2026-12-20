@@ -397,11 +397,34 @@ fn retain_native_fd() -> bool {
     *ON.get_or_init(|| crate::mem::env_is("DS_NATIVE_VK_RESIDENCY", "1"))
 }
 
+/// Pick a memory type usable by the ordinary Vulkan storage/import windows
+/// when the native VM is the first owner of a chunk.
+fn native_chunk_memory_bits(c: &Ctx) -> Result<u32, String> {
+    static BITS: OnceLock<Result<u32, String>> = OnceLock::new();
+    BITS.get_or_init(|| {
+        let mut external = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER
+            | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        if c.device_addresses {
+            usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        }
+        let create = c.shared(vk::BufferCreateInfo::default().size(4096).usage(usage)).push_next(&mut external);
+        unsafe {
+            let buffer = c.device.create_buffer(&create, None).map_err(|e| format!("shared chunk buffer requirements: {e}"))?;
+            let bits = c.device.get_buffer_memory_requirements(buffer).memory_type_bits;
+            c.device.destroy_buffer(buffer, None);
+            Ok(bits)
+        }
+    }).clone()
+}
+
 /// Acquires one reference to the same section chunk ordinary Vulkan import
 /// windows use. The returned fd names that exact dma-buf; the native VM must
 /// keep the memory reference until its last mapping/ticket retires.
 /// Called under PINNING by the native VM importer.
-pub(crate) fn share_native_chunk(section_fd: i32, off: u64, len: u64) -> Result<(OwnedFd, vk::DeviceMemory), String> {
+pub(crate) fn share_native_chunk(section_fd: i32, off: u64, len: u64) -> Result<(OwnedFd, vk::DeviceMemory, u32), String> {
     let cb = chunk_bytes();
     if cb == 0 || off % cb != 0 || len == 0 || len > cb {
         return Err("native and Vulkan section chunk boundaries disagree".into());
@@ -416,21 +439,26 @@ pub(crate) fn share_native_chunk(section_fd: i32, off: u64, len: u64) -> Result<
     }
     let key = (st.st_dev as u64, st.st_ino as u64, off / cb);
     let c = super::super::ctx();
+    let bits = native_chunk_memory_bits(c)?;
     let asked = std::time::Instant::now();
     let mut g = CHUNKS.lock();
     let locked = std::time::Instant::now();
     let chunks = g.get_or_insert_with(Chunks::default);
-    if !chunk_make(c, chunks, key, section_fd, off, len, u32::MAX, ((off, off + len), asked, locked), true)? {
+    if !chunk_make(c, chunks, key, section_fd, off, len, bits, ((off, off + len), asked, locked), true)? {
         return Err("no Vulkan memory type for shared native section chunk".into());
     }
     let ch = chunks.by_key.get_mut(&key).expect("chunk just made or found");
+    if ch.len != len {
+        return Err("existing Vulkan section chunk length has changed".into());
+    }
     let fd = ch.native_fd.as_ref().ok_or("existing Vulkan chunk has no retained dma-buf fd")?;
     let fd = fd.try_clone();
     ch.refs += 1;
     let mem = ch.mem;
+    let ty = ch.ty;
     drop(g);
     match fd {
-        Ok(fd) => Ok((fd, mem)),
+        Ok(fd) => Ok((fd, mem, ty)),
         Err(e) => {
             use super::super::FreeTracked;
             unsafe { c.device.free_tracked(mem, None) };

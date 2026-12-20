@@ -134,7 +134,7 @@ impl Drop for VulkanResidency {
 }
 
 fn import_vulkan_residency(section_fd: RawFd, off: u64, len: u64) -> Result<(OwnedFd, Box<dyn Send>), String> {
-    let (fd, mem) = crate::gpu::vk::hostmem::dmabuf::share_native_chunk(section_fd, off, len)?;
+    let (fd, mem, _) = crate::gpu::vk::hostmem::dmabuf::share_native_chunk(section_fd, off, len)?;
     Ok((fd, Box::new(VulkanResidency(mem))))
 }
 
@@ -591,7 +591,7 @@ mod residency_tests {
         // allocation, not create another BO with the same section pages.
         use crate::gpu::vk::hostmem::dmabuf;
         let census = dmabuf::chunk_census();
-        let (fd, mem) = dmabuf::share_native_chunk(raw, 0, BYTES).unwrap();
+        let (fd, mem, ty) = dmabuf::share_native_chunk(raw, 0, BYTES).unwrap();
         let ordinary = VulkanResidency(mem);
         let chunk = dmabuf::chunk_bytes();
         let vm = VmManager::with_residency(dev.clone(), file.clone(), (GUEST_BASE, GUEST_END), Some(tracked_import), Some(chunk)).unwrap();
@@ -613,6 +613,8 @@ mod residency_tests {
             let buffer = d.create_buffer(&vk::BufferCreateInfo::default().size(BYTES)
                 .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
                 .push_next(&mut external), None).unwrap();
+            let req = d.get_buffer_memory_requirements(buffer);
+            assert!(req.size <= BYTES && req.memory_type_bits & (1 << ty) != 0);
             d.bind_buffer_memory(buffer, mem, 0).unwrap();
             let alias = d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
             assert_ne!(alias, 0);
@@ -681,7 +683,7 @@ mod residency_tests {
         vm.mapped(va, BYTES, Some((Section(0), 0)), || TicketSet::EMPTY);
         assert!(vm.gpu_live(va, BYTES));
         assert_eq!(dmabuf::chunk_census(), (census.0 + 1, census.1 + 1, census.2 + BYTES));
-        let (fd, mem) = dmabuf::share_native_chunk(raw, 0, BYTES).unwrap();
+        let (fd, mem, _) = dmabuf::share_native_chunk(raw, 0, BYTES).unwrap();
         drop(fd);
         let ordinary = VulkanResidency(mem);
         assert_eq!(dmabuf::chunk_census(), (census.0 + 1, census.1 + 2, census.2 + BYTES));
