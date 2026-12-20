@@ -722,9 +722,7 @@ pub struct HostWrite(Option<u64>, u64, u64);
 
 impl Drop for HostWrite {
     fn drop(&mut self) {
-        super::homes::cpu_written(self.1, self.2);
-        super::resident::host_write_end(self.1, self.2);
-        super::fe2::host_write_end(self.1, self.2);
+        super::backend::active().host_wrote(gpu_backend::GuestRange { start: self.1, size: self.2 });
         // (A texture first uploaded during the read is marked too: it was not there at its start.)
         let mark = self.2 != 0 && !protected() && super::tune::read_mark_end() && may_have_region(self.1, self.2);
         if self.0.is_some() || mark {

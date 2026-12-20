@@ -1451,6 +1451,9 @@ dependencies = [
 [[package]]
 name = "gpu-backend"
 version = "0.1.0"
+dependencies = [
+ "guest-gpu",
+]
 
 [[package]]
 name = "gpu-hal"
@@ -2663,6 +2666,8 @@ dependencies = [
  "dsconfig",
  "fontdue",
  "getrandom",
+ "gpu-backend",
+ "guest-gpu",
  "iced-x86",
  "libc",
  "mimalloc",

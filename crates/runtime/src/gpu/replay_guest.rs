@@ -95,6 +95,11 @@ impl PacketReads {
         Self { seen: RefCell::new(BTreeMap::new()), inconsistent: std::cell::Cell::new(false) }
     }
 
+    /// The packet's words could not be read: the stream is partial.
+    pub(super) fn unread(&self) {
+        self.inconsistent.set(true);
+    }
+
     pub(super) fn note(&self, index: u64, value: u32) {
         let mut seen = self.seen.borrow_mut();
         match seen.entry(index) {

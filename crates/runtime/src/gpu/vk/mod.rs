@@ -80,6 +80,10 @@ pub struct Ctx {
     pub image_export: bool,
     #[cfg(target_os = "linux")]
     pub sampled_export_size: usize,
+    #[cfg(target_os = "linux")]
+    pub storage_export_size: usize,
+    #[cfg(target_os = "linux")]
+    pub gfx11_image_export: bool,
     /// Markers read back after a device loss (DS_GPU_CHECKPOINTS=1, `markers`).
     pub checkpoints: Option<markers::Markers>,
     /// VK_AMD_buffer_marker: a word written when the work before it has ended, holding nothing
@@ -1236,16 +1240,17 @@ fn init_inner() -> Result<(), String> {
         #[cfg(target_os = "linux")]
         let mut descriptor_export_features = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
         #[cfg(target_os = "linux")]
-        let sampled_export_size = if image_export && props.device_id == 0x1586 && device_addresses && dev_has(ash::ext::descriptor_buffer::NAME) {
+        let (sampled_export_size, storage_export_size) = if image_export && props.device_id == 0x1586 && device_addresses && dev_has(ash::ext::descriptor_buffer::NAME) {
             instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut descriptor_export_features));
             let mut dp = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
             instance.get_physical_device_properties2(pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut dp));
             if descriptor_export_features.descriptor_buffer != 0 && matches!(dp.sampled_image_descriptor_size, 32 | 64) {
                 descriptor_export_features = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
                 dexts.push(ash::ext::descriptor_buffer::NAME.as_ptr());
-                dp.sampled_image_descriptor_size
-            } else { 0 }
-        } else { 0 };
+                let storage = if matches!(dp.storage_image_descriptor_size, 32 | 64) { dp.storage_image_descriptor_size } else { 0 };
+                (dp.sampled_image_descriptor_size, storage)
+            } else { (0, 0) }
+        } else { (0, 0) };
         let draw_indirect_count = f12_supported.draw_indirect_count != 0;
         let host_query_reset = f12_supported.host_query_reset != 0;
         // (The title's samplers use the mirror-once address mode; without the feature they take
@@ -1616,6 +1621,10 @@ fn init_inner() -> Result<(), String> {
             image_export,
             #[cfg(target_os = "linux")]
             sampled_export_size,
+            #[cfg(target_os = "linux")]
+            storage_export_size,
+            #[cfg(target_os = "linux")]
+            gfx11_image_export: sampled_export_size != 0 && props.vendor_id == 0x1002 && props.device_id == 0x1586,
             checkpoints: if ckpt_nv {
                 Some(markers::Markers::Nv(ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)))
             } else {
@@ -1751,23 +1760,35 @@ impl Ctx {
 }
 
 impl Ctx {
-    /// The two heaps' usage by this process and budgets, bytes, as the driver reports them
-    /// (VK_EXT_memory_budget): the largest device-local heap (its budget at most `vram_cap` and
-    /// `DS_SIM_VRAM_MIB`) and the largest other one (`DS_SIM_HOST_MIB`); and the heaps' sizes.
-    fn heap_budgets(&self) -> Option<(Option<(u64, u64)>, Option<(u64, u64)>, u64)> {
-        if !self.memory_budget {
-            return None;
-        }
+    /// A single driver query for heap properties and budget counters.
+    fn memory_budget_snapshot(&self) -> Option<(vk::PhysicalDeviceMemoryProperties, vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'static>)> {
+        if !self.memory_budget { return None; }
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
         unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut p2) };
         let props = p2.memory_properties;
+        Some((props, budget))
+    }
+
+    /// Driver-reported budget and usage for every heap, in the driver's heap order.
+    pub(super) fn backend_budget(&self) -> gpu_backend::MemBudget {
+        let Some((props, budget)) = self.memory_budget_snapshot() else { return gpu_backend::MemBudget::default(); };
+        let heaps = (0..props.memory_heap_count as usize).map(|i| gpu_backend::HeapBudget {
+            budget: budget.heap_budget[i], usage: budget.heap_usage[i],
+        }).collect();
+        gpu_backend::MemBudget { heaps }
+    }
+
+    /// The two heaps' usage by this process and budgets, bytes, as the driver reports them
+    /// (VK_EXT_memory_budget): the largest device-local heap (its budget at most `vram_cap` and
+    /// `DS_SIM_VRAM_MIB`) and the largest other one (`DS_SIM_HOST_MIB`); and the heaps' sizes.
+    fn heap_budgets(&self) -> Option<(Option<(u64, u64)>, Option<(u64, u64)>, u64)> {
+        let (props, budget) = self.memory_budget_snapshot()?;
         let n = props.memory_heap_count as usize;
         let local = |i: &usize| props.memory_heaps[*i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
         let d = (0..n).filter(local).max_by_key(|&i| props.memory_heaps[i].size);
         let h = (0..n).filter(|i| !local(i)).max_by_key(|&i| props.memory_heaps[i].size);
         let sizes = d.map_or(0, |i| props.memory_heaps[i].size) + h.map_or(0, |i| props.memory_heaps[i].size);
-        drop(p2);
         let dev = d.map(|i| (budget.heap_usage[i].saturating_sub(sim_system_bytes()), budget.heap_budget[i].min(vram_cap()).min(sim_vram_limit().unwrap_or(u64::MAX))));
         let host = h.map(|i| (budget.heap_usage[i], budget.heap_budget[i].min(sim_host_limit().unwrap_or(u64::MAX))));
         // (Linux: within what the card has free for every process, `kernel_free`.)
