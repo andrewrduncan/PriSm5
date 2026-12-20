@@ -22,6 +22,7 @@ metal = []
 [dependencies]
 platform = { path = "../platform" }
 guest-gpu = { path = "../guest-gpu" }
+prism-util = { path = "../prism-util" }
 gpu-backend = { path = "../gpu-backend" }
 sce-elf = { path = "../sce-elf" }
 dsconfig = { path = "../dsconfig" }

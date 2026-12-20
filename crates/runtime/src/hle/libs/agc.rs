@@ -213,63 +213,11 @@ static DEFAULTS_PTR: Mutex<(u64, u64)> = Mutex::new((0, 0));
 // u16 special_sizes, u8 type, u8 num_cx_registers, u8 num_sh_registers}.
 // Pointers are stored self-relative until sceAgcCreateShader relocates them.
 
-/// Shader programs created by the title: program address -> (stage, code
-/// bytes, instance-offset user-data slot, registration number).
-static SHADERS: Mutex<std::collections::BTreeMap<u64, (u8, usize, Option<u8>, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+pub use guest_gpu::shader_metadata::{shader_code_size, shader_registration, shader_registrations};
 
-/// Shader objects created so far (`sceAgcCreateShader`): caches of decoded
-/// programs stay valid while it is unchanged.
-static REGISTRATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Bumped after each insert into SHADERS: the recording threads' copies of
-/// instance-offset slots (`instance_offset_slot`) hold while it is unchanged.
-static SHADERS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Code size of the program at `addr` (from its shader object), if known.
-pub fn shader_code_size(addr: u64) -> Option<usize> {
-    SHADERS.lock().get(&addr).map(|&(_, n, _, _)| n).filter(|&n| n > 0 && n < 1 << 20)
-}
-
-/// User-data slot (counted from the stage's first user SGPR) in which the
-/// program at `addr` expects a draw's start instance, if it has one.
+#[inline]
 pub fn instance_offset_slot(addr: u64) -> Option<u32> {
-    // From this thread's copy: indirect draws ask for every draw, and the
-    // registry's lock is shared by all recording threads. Consecutive draws
-    // mostly keep their shader: the last answer is checked first (the map
-    // lookup was ~10% of the graphics CP's busy time at a vista).
-    thread_local! {
-        static LAST: std::cell::Cell<(u64, u64, Option<u32>)> = const { std::cell::Cell::new((u64::MAX, u64::MAX, None)) };
-        static MEMO: std::cell::RefCell<(u64, crate::platform::graphics::Map<u64, Option<u32>>)> = std::cell::RefCell::new((u64::MAX, Default::default()));
-    }
-    let g = SHADERS_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let (lg, la, lv) = LAST.get();
-    if lg == g && la == addr && crate::platform::graphics::plan_fast() {
-        return lv;
-    }
-    let v = MEMO.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.0 != g {
-            m.0 = g;
-            m.1.clear();
-        }
-        if let Some(&v) = m.1.get(&addr) {
-            return v;
-        }
-        let v = SHADERS.lock().get(&addr).and_then(|&(_, _, s, _)| s).map(u32::from);
-        m.1.insert(addr, v);
-        v
-    });
-    LAST.set((g, addr, v));
-    v
-}
-
-/// How many shader objects have been created (changes with every creation).
-pub fn shader_registrations() -> u64 {
-    REGISTRATIONS.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// The registration number of the shader object whose program is at `addr`.
-pub fn shader_registration(addr: u64) -> Option<u64> {
-    SHADERS.lock().get(&addr).map(|&(_, _, _, r)| r)
+    guest_gpu::shader_metadata::instance_offset_slot(addr, crate::gpu::tune::plan_fast)
 }
 
 /// Draw-modifier bit of primitive shaders that take an instance offset in
@@ -559,9 +507,7 @@ sysv! {
                 if rd32(e) == lo_reg {
                     let addr = ((rd32(e + 4) as u64) << 8) | (((rd32(e + 12) & 0xFF) as u64) << 40);
                     let size = (code + rd32(h + SHADER_SIZE) as u64).saturating_sub(addr);
-                    let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-                    SHADERS.lock().insert(addr, (stage, size as usize, instance_offset_slot_of(h, stage), r));
-                    SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    guest_gpu::shader_metadata::register_shader(addr, stage, size as usize, || instance_offset_slot_of(h, stage));
                     if matches!(stage, 1 | 2) && crate::platform::graphics::precompile() > 0 {
                         crate::platform::graphics::created_graphics(addr);
                     }
