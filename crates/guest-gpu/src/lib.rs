@@ -3,3 +3,4 @@
 //! tiling and swizzle tables. No host GPU API types. Empty until M4 (M2 skeleton, 2026-12-20).
 
 pub mod pm4;
+pub mod registers;

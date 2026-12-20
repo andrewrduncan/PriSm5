@@ -14,10 +14,16 @@
 
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use guest_gpu::pm4::{DispatchIndirectAddress, Header, PacketType};
+use guest_gpu::registers::{Bank, RegisterState};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+fn ir_check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_IR_CHECK").ok().as_deref() == Some("1"))
+}
 
 pub const CTX_BASE: u32 = 0x28000;
 pub const SH_BASE: u32 = 0xB000;
@@ -302,6 +308,7 @@ pub struct Cp {
     same_run: u32,
     pub compute: bool,
     pub regs: Regs,
+    ir_shadow: Option<RegisterState>,
     index_base: u64,
     index_count: u32,
     num_instances: u32,
@@ -3043,6 +3050,7 @@ impl Cp {
             same_run: 0,
             compute,
             regs: Regs::new(),
+            ir_shadow: ir_check_on().then(|| RegisterState::new(CTX_DWORDS, SH_DWORDS, UC_DWORDS)),
             index_base: 0,
             index_count: 0,
             num_instances: 1,
@@ -3173,6 +3181,11 @@ impl Cp {
         copy_prefix(&mut self.regs.ctx, &s.regs.ctx, high(Space::Ctx, CTX_DWORDS));
         copy_prefix(&mut self.regs.sh, &s.regs.sh, high(Space::Sh, SH_DWORDS));
         copy_prefix(&mut self.regs.uc, &s.regs.uc, high(Space::Uc, UC_DWORDS));
+        if let Some(shadow) = &mut self.ir_shadow {
+            shadow.replace(Bank::Context, &s.regs.ctx);
+            shadow.replace(Bank::Shader, &s.regs.sh);
+            shadow.replace(Bank::Uconfig, &s.regs.uc);
+        }
         self.index_base = s.index_base;
         self.index_count = s.index_count;
         self.num_instances = s.num_instances;
@@ -6520,6 +6533,9 @@ impl Cp {
     /// for ordinary draws).
     fn clear_context(&mut self) {
         self.regs.ctx.fill(0);
+        if let Some(shadow) = &mut self.ir_shadow {
+            shadow.replace(Bank::Context, &[]);
+        }
         self.ctx_dirty = true;
         for &(i, val) in context_defaults() {
             self.set_reg(Space::Ctx, i, val);
@@ -7161,6 +7177,14 @@ impl Cp {
                 self.ps_dirty = true;
             }
             v[index as usize] = value;
+            if let Some(shadow) = &mut self.ir_shadow {
+                let bank = match space {
+                    Space::Ctx => Bank::Context,
+                    Space::Sh => Bank::Shader,
+                    Space::Uc => Bank::Uconfig,
+                };
+                shadow.write(bank, index as usize, value);
+            }
             note_high(space, index as usize);
         }
     }
@@ -7698,6 +7722,20 @@ impl Cp {
     }
 
     fn packet_counted(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+        if let Some(shadow) = &self.ir_shadow {
+            if is_command(opcode) || matches!(opcode, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO) {
+                for (bank, legacy) in [(Bank::Context, &self.regs.ctx), (Bank::Shader, &self.regs.sh), (Bank::Uconfig, &self.regs.uc)] {
+                    if let Some((index, actual, expected)) = shadow.first_mismatch(bank, legacy) {
+                        panic!("IR shadow mismatch [{}] packet {at:#x} {bank:?} register {index:#x}: snapshot {actual:#x}, legacy {expected:#x}", self.name);
+                    }
+                }
+                static CHECKED: AtomicU64 = AtomicU64::new(0);
+                let count = CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
+                if count.is_power_of_two() {
+                    crate::info!("IR shadow register banks: {count} commands checked, all matched");
+                }
+            }
+        }
         let dispatch = matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT);
         let draw = matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
         // (`DS_MARKER_CENSUS`: the command's recording time under its pass's markers.)
@@ -9591,6 +9629,9 @@ impl Cp {
                 1 => self.ctx_stack.push(self.regs.ctx.clone()),
                 2 => match self.ctx_stack.pop() {
                     Some(c) => {
+                        if let Some(shadow) = &mut self.ir_shadow {
+                            shadow.replace(Bank::Context, &c);
+                        }
                         self.regs.ctx = c;
                         self.ctx_dirty = true;
                     }
@@ -9604,6 +9645,9 @@ impl Cp {
             },
             pop::ACB_RESET => {
                 self.regs.sh.fill(0);
+                if let Some(shadow) = &mut self.ir_shadow {
+                    shadow.replace(Bank::Shader, &[]);
+                }
             }
             pop::PUSH_MARKER | pop::SET_MARKER => {
                 let mut bytes = Vec::new();
