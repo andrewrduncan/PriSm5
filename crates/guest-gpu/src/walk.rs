@@ -84,7 +84,8 @@ pub enum Problem {
     TooDeep { at: u64, target: u64 },
     UnreadablePairs { at: u64, address: u64, pairs: u32 },
     ContextState { at: u64 },
-    /// COPY_DATA to a register outside the shader bank from something only known once it runs.
+    /// COPY_DATA to a register outside the shader bank from GDS, a clock or another register: the
+    /// list does not have its value.
     UnknownRegister { at: u64, register: u32 },
 }
 
@@ -340,6 +341,12 @@ impl Walk {
                     return Go::Stop(Stop::Rewind(at));
                 }
             }
+            // (A shader register's value may stay open, `Deferred`; another's the list must hold.)
+            Op::Memory(Memory::Copy { source: 1 | 2, destination: 0, from, to, .. }) if matches!(register_at(to as u32), Some((Bank::Context | Bank::Uconfig, _))) => {
+                if let Some(stop) = self.current(host, Range { start: from, bytes: 4 }, Seal::Load) {
+                    return Go::Stop(stop);
+                }
+            }
             Op::Frame(Frame::WaitSafe { handle, buffer }) if host.shown(handle, buffer) => {
                 self.seal(host, Seal::Display);
                 return Go::Stop(Stop::Buffer { handle, buffer });
@@ -408,6 +415,7 @@ impl Walk {
                 (None, _) => {}
                 (Some((bank, index)), 5) => self.builder.write(bank, index, from as u32),
                 (Some((Bank::Shader, index)), _) => self.builder.defer(by, &[index]),
+                (Some((bank, index)), 1 | 2) if host.readable(Range { start: from, bytes: 4 }) => self.builder.write(bank, index, host.word(from)),
                 (Some(_), _) => host.problem(Problem::UnknownRegister { at: node.source.address, register: to as u32 }),
             },
             Op::Memory(Memory::Dma(d)) if d.destination() != 1 && !d.to_register() => writes(d.to, if d.to_fixed() { 4 } else { d.bytes() }),
@@ -631,6 +639,25 @@ mod tests {
             let list = &h.lists[1].0;
             assert_eq!(list.register(list.work()[0].state, Bank::Shader, 0x8c), 2);
         }
+    }
+
+    #[test]
+    fn registers_the_cp_copies_are_read_or_left_open() {
+        let copy = |source: u32, register: u32| packet(op::COPY_DATA, &[source, DATA as u32, 0, register, 0]);
+        let (mut w, mut h) = (walk(), Fake::default());
+        let source = Range { start: DATA, bytes: 4 };
+        h.pending = vec![source];
+        start(&mut w, &mut h, &[draw(), copy(1, 0xb000 + 4 * 0x90), draw(), copy(1, 0x28000 + 4 * 0x200), draw(), copy(3, 0x28000), draw()]);
+        // (The shader register does not stop the walk.)
+        assert_eq!(w.run(&mut h), Walked::Stopped(Stop::Memory(source)));
+        let first = &h.lists[0].0;
+        assert_eq!(first.deferred(first.work()[2].state), [Deferred { register: 0x90, by: 1 }]);
+        h.pending.clear();
+        h.put(DATA, &[42]);
+        assert_eq!(w.run(&mut h), Walked::Done);
+        let next = &h.lists[1].0;
+        assert_eq!(next.register(next.work()[1].state, Bank::Context, 0x200), 42);
+        assert!(matches!(h.problems[..], [Problem::UnknownRegister { register: 0x28000, .. }]));
     }
 
     #[test]
