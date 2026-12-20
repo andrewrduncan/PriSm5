@@ -3733,6 +3733,21 @@ thread_local! {
     static RELEASES_LATER: (std::cell::Cell<bool>, std::cell::RefCell<Vec<(u64, u64, u8, bool, u64)>>) = const { (std::cell::Cell::new(false), std::cell::RefCell::new(Vec::new())) };
 }
 
+/// Before an unmap of [va, va+size) takes the memory table's lock: drops the page table entries
+/// of the section views there, so that the unmap inside the lock has none to clear (`os::
+/// drop_view_pages`). The contents stay in the sections; a reader before the unmap faults them
+/// back. GTA VI's streaming unmaps spent 17.2-18.4 s of 150 s inside the lock in that unmap
+/// ('release: view', mh4/mh5 2026-12-20), every reader of the table waiting. `DS_VIEW_PAGES_EARLY=0`:
+/// not.
+pub fn drop_view_pages_early(va: u64, size: u64) {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| env_is("DS_VIEW_PAGES_EARLY", "0")) || !crate::sections::on() {
+        return;
+    }
+    #[cfg(unix)]
+    crate::platform::os::drop_view_pages(va as usize, va.saturating_add(size) as usize);
+}
+
 /// Until the guard drops, this thread's mapping releases leave their alias references and
 /// anonymous pages (`alias_unref`'s kernel call when a view has no reference left, `anon_free`)
 /// for its drop: taken before the table's lock, it drops after it. GTA VI's streaming unmaps
