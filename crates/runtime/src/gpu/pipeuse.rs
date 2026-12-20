@@ -31,6 +31,22 @@ struct State {
     recent: HashSet<u64>,
     /// The keys each world used in its last `keep_visits` visiting sessions.
     by_world: HashMap<String, HashSet<u64>>,
+    /// The keys the last `ahead_sessions` sessions used, with their place in the order of first
+    /// use in the last of those that used them (`ahead_rank`).
+    latest: HashMap<u64, u32>,
+}
+
+/// Sessions whose pipelines a session's start makes ahead (`precompile::pipelines_ahead`):
+/// `DS_PIPE_AHEAD_SESSIONS`, default 2.
+fn ahead_sessions() -> u64 {
+    std::env::var("DS_PIPE_AHEAD_SESSIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
+}
+
+/// The place of the pipeline of `key` in the order in which one of the last sessions first
+/// used its pipelines (the file's lines are appended as they are first used), None when none
+/// of them used it.
+pub fn ahead_rank(key: u64) -> Option<u32> {
+    state().latest.get(&key).copied()
 }
 
 /// The worlds the title loaded this session (their ids: index + 1) and the current one's id (0:
@@ -98,6 +114,9 @@ fn state() -> &'static State {
         let mut world_last: HashMap<String, HashMap<u64, u64>> = HashMap::new();
         let mut top = 0u64;
         let mut lines = 0u64;
+        // Each key's last session and its place among that session's lines.
+        let mut placed: HashMap<u64, (u64, u32)> = HashMap::new();
+        let mut places: HashMap<u64, u32> = HashMap::new();
         if let Some(text) = PATH.get().and_then(|p| std::fs::read_to_string(p).ok()) {
             for l in text.lines() {
                 let mut it = l.split_whitespace();
@@ -106,6 +125,12 @@ fn state() -> &'static State {
                 top = top.max(s);
                 let e = last.entry(k).or_insert(0);
                 *e = (*e).max(s);
+                let n = places.entry(s).or_insert(0);
+                let e = placed.entry(k).or_insert((s, *n));
+                if s > e.0 {
+                    *e = (s, *n);
+                }
+                *n += 1;
                 if let Some(w) = it.next() {
                     visits.entry(w.to_string()).or_default().insert(s);
                     let e = world_last.entry(w.to_string()).or_default().entry(k).or_insert(0);
@@ -167,7 +192,8 @@ fn state() -> &'static State {
             std::thread::sleep(std::time::Duration::from_secs(10));
             flush();
         });
-        State { session, recent, by_world }
+        let latest: HashMap<u64, u32> = placed.into_iter().filter(|&(_, (s, _))| s + ahead_sessions() >= session).map(|(k, (_, n))| (k, n)).collect();
+        State { session, recent, by_world, latest }
     })
 }
 

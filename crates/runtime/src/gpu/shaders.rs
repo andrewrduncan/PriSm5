@@ -6516,6 +6516,15 @@ pub(crate) fn program_code(addr: u64) -> Result<(Vec<u32>, u64), String> {
 /// The translation of stored program words (`gpu::precompile`, before the
 /// title has loaded the program) for `key_spec`, kept where `prepare`
 /// looks for it (translations do not depend on the program's address).
+/// The key (`Translated::key`) of program `code_hash`'s translation for `key_spec`, without
+/// making it: `translate_code_for_spec`'s.
+pub(crate) fn key_for_spec(code_hash: u64, key_spec: &Spec) -> u64 {
+    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key_spec.hash(&mut h);
+    plan_key ^ h.finish().rotate_left(1)
+}
+
 pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Arc<Translated>, String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
@@ -7992,7 +8001,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             FMT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if !pending {
                 let queued = fmt_later(FmtJob { addr, insts: insts.0.clone(), plan: (*plan).clone(), plan_key, spec_hash, spec: spec.clone(), key_spec: ks.clone() });
-                if queued && super::tune::precompile() > 0 {
+                if queued && super::precompile::learning() {
                     super::precompile::first_translation(addr, &insts, &plan, code_hash, ks);
                 }
             }
@@ -8002,7 +8011,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         let t = match (cached, run_time) {
             (Some(t), _) | (None, Some(t)) => t,
             (None, None) => {
-                if spec.stage == Stage::Compute && super::tune::precompile() > 0 {
+                if spec.stage == Stage::Compute && super::precompile::learning() {
                     if let Some(ks) = &key_spec {
                         super::precompile::first_translation(addr, &insts, &plan, code_hash, ks);
                     }

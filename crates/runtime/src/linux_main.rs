@@ -406,6 +406,7 @@ fn run() -> Result<(), String> {
     crate::native::set_cache_dir(shaders.join("code").join(&game.id));
     gpu::precompile::set_store(shaders.join("shader-specs.txt"));
     gpu::precompile::translate_ahead();
+    gpu::precompile::pipelines_ahead();
     gpu::capture::init_from_env();
     info!("Linux whole-run recording: {}", gpu::par::whole_run());
     info!("Linux recording quick wins: tsc={} static_bind={}", gpu::record_opts::tsc(), gpu::record_opts::static_bind());

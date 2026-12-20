@@ -11,6 +11,14 @@
 //! environment is set (`TRANSLATOR_ENV`); `DS_TRCACHE=0`: off.
 //! `DS_TRCACHE_VERIFY=1`: each translation loaded is made again and compared
 //! (status line).
+//!
+//! Loads ahead of use ([`preload`]): a load is a file read, an inflate and a decode of up to
+//! 3.7 MiB of SPIR-V, 1 to 12 ms on the thread that records the draw (GTA VI's frame
+//! breakdown of 2026-12-20: ~2,200 loads a run, 11.6 ms each in game). Each run writes the
+//! names it loads, in order (`order.new`, `order.lst` at the next start); the next run's
+//! `trcache-preload` threads decode them in that order from startup on, keeping at most
+//! `DS_TRCACHE_PRELOAD_MB` (256) decoded and not yet taken, and [`load`] takes a decoded one
+//! in microseconds. `DS_TRCACHE_PRELOAD=0`: off.
 
 use parking_lot::{Condvar, Mutex};
 use rdna::translate::{Binding, BindingKind, Output};
@@ -88,6 +96,123 @@ pub fn translator_switch() -> Option<&'static str> {
     TRANSLATOR_ENV.iter().copied().find(|v| std::env::var_os(v).is_some())
 }
 
+/// Translations decoded ahead of their use, by file name, and their size; the names taken
+/// or loaded directly this run (never decoded ahead after that).
+#[derive(Default)]
+struct Ready {
+    map: std::collections::HashMap<String, Output>,
+    bytes: usize,
+    used: std::collections::HashSet<String>,
+}
+
+static READY: Mutex<Option<Ready>> = Mutex::new(None);
+static TAKEN: Condvar = Condvar::new();
+/// This run's loads in order, appended to `order.new`.
+static ORDER: Mutex<Option<std::fs::File>> = Mutex::new(None);
+/// [decoded ahead, taken from those, their decode ns, names in last run's list].
+static DECODED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn preload_mb() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| match std::env::var("DS_TRCACHE_PRELOAD").ok().as_deref() {
+        Some("0") => 0,
+        _ => std::env::var("DS_TRCACHE_PRELOAD_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(256),
+    })
+}
+
+/// (plan key, spec hash) of a store file's name.
+fn keys_of(name: &str) -> Option<(u64, u64)> {
+    let stem = name.strip_suffix(".tr")?;
+    let mut it = stem.split('-');
+    Some((u64::from_str_radix(it.next()?, 16).ok()?, u64::from_str_radix(it.next()?, 16).ok()?))
+}
+
+/// Starts the loads ahead of use (module notes): last run's list becomes `order.lst` (a list
+/// much shorter than the one kept, a run that ended early, is dropped), this run's begins,
+/// and the threads decode the kept list in order.
+fn preload(dir: &std::path::Path) {
+    if preload_mb() == 0 {
+        return;
+    }
+    let (new, kept) = (dir.join("order.new"), dir.join("order.lst"));
+    let lines = |p: &std::path::Path| std::fs::read_to_string(p).map(|s| s.lines().filter(|l| keys_of(l).is_some()).map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
+    let (last, old) = (lines(&new), lines(&kept));
+    let list = if last.len() * 2 >= old.len() && !last.is_empty() {
+        let _ = std::fs::rename(&new, &kept);
+        last
+    } else {
+        old
+    };
+    let _ = std::fs::remove_file(&new);
+    *ORDER.lock() = std::fs::OpenOptions::new().create(true).append(true).open(&new).ok();
+    *READY.lock() = Some(Ready::default());
+    // (A name once: a list may repeat one a run loaded for two programs.)
+    let mut seen = std::collections::HashSet::new();
+    let list: std::sync::Arc<Vec<String>> = std::sync::Arc::new(list.into_iter().filter(|n| seen.insert(n.clone())).collect());
+    DECODED[3].store(list.len() as u64, Ordering::Relaxed);
+    if list.is_empty() {
+        return;
+    }
+    let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let budget = preload_mb() << 20;
+    for t in 0..2 {
+        let (list, next, dir) = (list.clone(), next.clone(), dir.to_path_buf());
+        let _ = std::thread::Builder::new().name(format!("trcache-preload-{t}")).spawn(move || {
+            loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                let Some(name) = list.get(k) else { return };
+                {
+                    // (Room first: what was decoded waits to be taken.)
+                    let mut r = READY.lock();
+                    while r.as_ref().is_some_and(|r| r.bytes >= budget) {
+                        TAKEN.wait_for(&mut r, std::time::Duration::from_millis(500));
+                    }
+                    if r.as_ref().is_none_or(|r| r.used.contains(name)) {
+                        continue;
+                    }
+                }
+                let Some((plan_key, spec_hash)) = keys_of(name) else { continue };
+                let t0 = std::time::Instant::now();
+                // (The bytes the read-ahead holds, `read_file`, else the file.)
+                let Ok(z) = read_file(&dir.join(name)) else { continue };
+                let Some(out) = miniz_oxide::inflate::decompress_to_vec(&z).ok().and_then(|b| decode(&b, plan_key, spec_hash)) else { continue };
+                let size = out.spirv.len() * 4;
+                let mut r = READY.lock();
+                let Some(r) = r.as_mut() else { return };
+                if !r.used.contains(name) {
+                    r.bytes += size;
+                    r.map.insert(name.clone(), out);
+                    DECODED[0].fetch_add(1, Ordering::Relaxed);
+                    DECODED[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+}
+
+/// Notes a load of the file `name` for the next run's list and takes its translation if it
+/// was decoded ahead.
+fn take_ahead(name: &str) -> Option<Output> {
+    if let Some(f) = ORDER.lock().as_mut() {
+        use std::io::Write;
+        let _ = writeln!(f, "{name}");
+    }
+    let mut r = READY.lock();
+    let r = r.as_mut()?;
+    r.used.insert(name.to_string());
+    let out = r.map.remove(name)?;
+    r.bytes = r.bytes.saturating_sub(out.spirv.len() * 4);
+    TAKEN.notify_all();
+    Some(out)
+}
+
+/// Whether a load or the decoding ahead has had the store file `p` already (the read-ahead
+/// then does not hold its bytes).
+fn had(p: &std::path::Path) -> bool {
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else { return false };
+    READY.lock().as_ref().is_some_and(|r| r.used.contains(name) || r.map.contains_key(name))
+}
+
 /// Whether this translator's store was made in this session (a translator of another source
 /// hash made the earlier ones: every program is translated again).
 static FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -112,6 +237,7 @@ pub fn set_dir(base: PathBuf) {
     if std::fs::create_dir_all(&dir).is_err() || DIR.set(dir.clone()).is_err() {
         return;
     }
+    preload(&dir);
     let _ = std::thread::Builder::new().name("trcache-prune".into()).spawn(move || {
         let mut removed = 0;
         if let Ok(rd) = std::fs::read_dir(&base) {
@@ -128,6 +254,10 @@ pub fn set_dir(base: PathBuf) {
                 // (A write a run did not finish: its temporary file.)
                 if e.path().extension().is_some_and(|x| x == "tmp") {
                     let _ = std::fs::remove_file(e.path());
+                    continue;
+                }
+                // (The lists of loads, `preload`, are not translations.)
+                if e.path().extension().is_none_or(|x| x != "tr") {
                     continue;
                 }
                 if let Ok(m) = e.metadata() {
@@ -216,6 +346,10 @@ pub fn read_ahead(what: &str, dir: &std::path::Path, exts: &[&str], budget: u64)
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(f) = files.get(i) else { break };
+                    // (One decoded ahead or loaded meanwhile: its bytes would be held for nobody.)
+                    if had(&f.2) {
+                        continue;
+                    }
                     if let Ok(b) = std::fs::read(&f.2) {
                         bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
                         AHEAD_STATS[1].fetch_add(b.len() as u64, Ordering::Relaxed);
@@ -270,6 +404,12 @@ pub fn verify() -> bool {
 pub fn load(plan_key: u64, spec_hash: u64) -> Option<Output> {
     let p = path(plan_key, spec_hash)?;
     let t = std::time::Instant::now();
+    if let Some(out) = p.file_name().and_then(|n| n.to_str()).and_then(take_ahead) {
+        STATS[0].fetch_add(1, Ordering::Relaxed);
+        STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        DECODED[1].fetch_add(1, Ordering::Relaxed);
+        return Some(out);
+    }
     let Ok(z) = read_file(&p) else {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -369,6 +509,13 @@ pub fn status() -> String {
     }
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let verified = if verify() { format!("; verified {} equal, {} different", s[6], s[7]) } else { String::new() };
+    let a: Vec<u64> = DECODED.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let verified = if preload_mb() == 0 {
+        verified
+    } else {
+        let waiting = READY.lock().as_ref().map_or(0, |r| r.bytes >> 20);
+        format!("{verified}; ahead of use: {} of last run's {} decoded ({:.0} us each), {} taken, {waiting} MiB waiting", a[0], a[3], a[2] as f64 / a[0].max(1) as f64 / 1000.0, a[1])
+    };
     format!(
         "    translation store: {} loaded ({:.0} us each, {:.0} of them reading the file; {} over 5 ms; files read ahead: {} used, {} MiB held), {} stored ({} MiB), {} not stored yet, {} unreadable{verified}; {} let go after their pipelines went to the store only ({} wait for their file)\n",
         s[0],
