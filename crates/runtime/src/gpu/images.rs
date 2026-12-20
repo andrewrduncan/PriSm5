@@ -4985,6 +4985,9 @@ fn the_stepped_hashes_are_the_hashes() {
     }
 }
 
+/// Uploads whose parts the readability map alone called readable (`choose_2d`).
+static MAP_ONLY_PARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn all_hashes(base: u64, size: u64) -> [u64; SLICES] {
     std::array::from_fn(|s| slice_hash(base, size, s))
 }
@@ -5897,7 +5900,18 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
                 which.push(i);
             }
         }
-        if super::cp::valid(t.base, size) {
+        // (Every part asked readable by the readability map alone: no need of the memory
+        // manager's lock, which GTA VI's streaming holds through its kernel calls 213 times a
+        // flip at the office. Not on the narrow path, which leaves parts out of `ask`.)
+        let all_known = !narrow && !ask.is_empty() && ask.iter().all(|&(a, n)| crate::mem::map_readable(a, n));
+        if all_known {
+            let mut parts = vec![false; n_parts];
+            for &i in &which {
+                parts[i] = true;
+            }
+            MAP_ONLY_PARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (false, parts)
+        } else if super::cp::valid(t.base, size) {
             let (whole, known) = crate::mem::host_readable_parts(t.base, size, &ask);
             let mut parts = Vec::new();
             if whole {
@@ -13531,7 +13545,7 @@ impl Images {
         let o: Vec<u64> = REFRESH_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let f: Vec<u64> = FIRST_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let gpu = if o[0] + o[3] + f[0] > 0 {
-            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms; textures hashed after their uploads {} ({} ms in readability checks, {} ms reading)", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[0].load(std::sync::atomic::Ordering::Relaxed), HASH_NS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[2].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000) + &refresh_causes()
+            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms; textures hashed after their uploads {} ({} ms in readability checks, {} ms reading); uploads whose parts the readability map alone answered {}", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[0].load(std::sync::atomic::Ordering::Relaxed), HASH_NS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[2].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, MAP_ONLY_PARTS.load(std::sync::atomic::Ordering::Relaxed)) + &refresh_causes()
         } else {
             gpu
         };
