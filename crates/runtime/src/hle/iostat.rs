@@ -184,8 +184,8 @@ fn window_status() -> String {
     }
     #[cfg(gpu_vulkan)]
     if crate::gpu::vk::gdeflate::small_batch_enabled() {
-        let (batches, tiles, fallbacks, pending) = crate::gpu::vk::gdeflate::small_batch_status();
-        s.push_str(&format!("    GDeflate small batches: {batches} batches, {tiles} tiles, {:.1} tiles/batch, {fallbacks} CPU fallbacks, {pending} pending tiles (cumulative)\n", tiles as f64 / batches.max(1) as f64));
+        let (batches, tiles, fallbacks, pending, mean_wait) = crate::gpu::vk::gdeflate::small_batch_status();
+        s.push_str(&format!("    GDeflate small batches: {batches} batches, {tiles} tiles, {:.1} tiles/batch, {fallbacks} CPU fallbacks, {pending} pending tiles, {mean_wait:.3} ms mean collection wait (cumulative)\n", tiles as f64 / batches.max(1) as f64));
     }
     s
 }

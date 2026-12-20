@@ -13,7 +13,7 @@ pub fn small_batch_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DS_GDEFLATE_BATCH_SMALL").ok().as_deref() == Some("1"))
 }
 
-pub fn small_batch_status() -> (u64, u64, u64, usize) {
+pub fn small_batch_status() -> (u64, u64, u64, usize, f64) {
     small_batch::status()
 }
 
@@ -480,19 +480,28 @@ mod tests {
         let a = Archive::open(&archive).unwrap();
         let node = a.lookup("asset.bin").unwrap();
         let Archive::Zar(zar) = &a else { panic!("expected .zar") };
-        let at = (3 * BLOCK + 123) as u64;
-        assert!(zar.has_gdeflate_data(node, at, 8192));
-        assert!(!zar.has_gdeflate_blocks(node, at, 8192));
+        let at = (3 * BLOCK) as u64;
+        assert!(zar.has_gdeflate_blocks(node, at, 2 * BLOCK));
         dsconfig::zar::take_thread_costs();
-        let mut out = vec![0; 8192];
+        let mut out = vec![0; 2 * BLOCK];
         assert_eq!(crate::hle::kernel::fs::read_archive_apr_host(&a, node, &mut out, at).unwrap(), out.len());
         assert_eq!(out, expected[at as usize..at as usize + out.len()]);
         let gpu_bytes: u64 = dsconfig::zar::take_thread_costs().iter().map(|(_, costs)| costs[9]).sum();
-        assert_eq!(gpu_bytes, BLOCK as u64);
-        // Second read in that block must hit the decompressed cache.
+        assert_eq!(gpu_bytes, 2 * BLOCK as u64);
+        // A lone partial tile falls back immediately, then its cache entry
+        // serves the next slice without another CPU or GPU decode.
+        let at = (6 * BLOCK + 123) as u64;
+        assert!(zar.has_gdeflate_data(node, at, 8192));
+        assert!(!zar.has_gdeflate_blocks(node, at, 8192));
+        let mut out = vec![0; 8192];
+        assert_eq!(crate::hle::kernel::fs::read_archive_apr_host(&a, node, &mut out, at).unwrap(), out.len());
+        assert_eq!(out, expected[at as usize..at as usize + out.len()]);
+        let costs = dsconfig::zar::take_thread_costs();
+        assert_eq!(costs.iter().map(|(_, c)| c[7]).sum::<u64>(), BLOCK as u64);
         assert_eq!(crate::hle::kernel::fs::read_archive_apr_host(&a, node, &mut out, at + 1).unwrap(), out.len());
         assert_eq!(out, expected[at as usize + 1..at as usize + 1 + out.len()]);
-        assert_eq!(dsconfig::zar::take_thread_costs().iter().map(|(_, costs)| costs[9]).sum::<u64>(), 0);
+        let costs = dsconfig::zar::take_thread_costs();
+        assert_eq!(costs.iter().map(|(_, c)| c[7] + c[9]).sum::<u64>(), 0);
         drop(a);
         std::fs::remove_dir_all(dir).unwrap();
     }

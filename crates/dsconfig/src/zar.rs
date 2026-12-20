@@ -632,7 +632,8 @@ impl ZarArchive {
         })
     }
 
-    /// Block `i` through the cache.
+    /// Block `i` through the cache. Concurrent misses may decode the same
+    /// block twice; never hold the cache lock while waiting for a GPU batch.
     fn cached_block(&self, i: u64, gpu: Option<&GDeflateBatch<'_>>) -> io::Result<Arc<Vec<u8>>> {
         {
             let mut c = self.cache.lock().unwrap();

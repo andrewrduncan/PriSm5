@@ -13,9 +13,12 @@ static PENDING: AtomicUsize = AtomicUsize::new(0);
 static BATCHES: AtomicU64 = AtomicU64::new(0);
 static TILES: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static JOBS: AtomicU64 = AtomicU64::new(0);
+static WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn status() -> (u64, u64, u64, usize) {
-    (BATCHES.load(Relaxed), TILES.load(Relaxed), FALLBACKS.load(Relaxed), PENDING.load(Relaxed))
+pub(super) fn status() -> (u64, u64, u64, usize, f64) {
+    let mean_wait_ms = WAIT_NS.load(Relaxed) as f64 / JOBS.load(Relaxed).max(1) as f64 / 1e6;
+    (BATCHES.load(Relaxed), TILES.load(Relaxed), FALLBACKS.load(Relaxed), PENDING.load(Relaxed), mean_wait_ms)
 }
 
 struct Reservation(usize);
@@ -43,9 +46,12 @@ struct Job {
     tiles: Vec<Vec<u8>>,
     result: mpsc::Sender<Result<Output, String>>,
     reservation: Reservation,
+    queued: Instant,
 }
 
 fn run_batch(jobs: Vec<Job>, count: usize) {
+    JOBS.fetch_add(jobs.len() as u64, Relaxed);
+    WAIT_NS.fetch_add(jobs.iter().map(|j| j.queued.elapsed().as_nanos() as u64).sum(), Relaxed);
     let tiles: Vec<&[u8]> = jobs.iter().flat_map(|job| job.tiles.iter().map(Vec::as_slice)).collect();
     let mut bytes = Vec::new();
     let result = bytes.try_reserve_exact(count * BLOCK).map_err(|e| e.to_string()).and_then(|_| {
@@ -89,7 +95,16 @@ fn worker(rx: mpsc::Receiver<Job>) {
         let mut jobs = vec![first];
         let deadline = Instant::now() + WAIT;
         while count < MAX_TILES {
-            let Ok(job) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else { break };
+            // Drain ready companions immediately. Wait at most 1 ms only
+            // if another reader has reserved work but has not sent it yet.
+            let job = match rx.try_recv() {
+                Ok(job) => job,
+                Err(mpsc::TryRecvError::Empty) if PENDING.load(Relaxed) > count => {
+                    let Ok(job) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else { break };
+                    job
+                }
+                Err(_) => break,
+            };
             if count + job.tiles.len() > MAX_TILES {
                 next = Some(job);
                 break;
@@ -97,7 +112,15 @@ fn worker(rx: mpsc::Receiver<Job>) {
             count += job.tiles.len();
             jobs.push(job);
         }
-        run_batch(jobs, count);
+        if count == 1 {
+            // A lone tile cannot amortize a GPU submission. The caller
+            // immediately retries with its CPU decoder.
+            FALLBACKS.fetch_add(1, Relaxed);
+            let job = jobs.pop().unwrap();
+            let _ = job.result.send(Err("single GDeflate tile without a batch companion".into()));
+        } else {
+            run_batch(jobs, count);
+        }
     }
 }
 
@@ -125,7 +148,7 @@ pub(super) fn submit(tiles: &[&[u8]], out: &mut [u8]) -> io::Result<()> {
         Ok(bytes)
     }).collect::<io::Result<Vec<_>>>()?;
     let (result, rx) = mpsc::channel();
-    let job = Job { tiles: packed, result, reservation };
+    let job = Job { tiles: packed, result, reservation, queued: Instant::now() };
     if sender().is_none_or(|tx| tx.try_send(job).is_err()) {
         FALLBACKS.fetch_add(1, Relaxed);
         return Err(io::Error::new(io::ErrorKind::WouldBlock, "GDeflate small batch unavailable"));
@@ -150,7 +173,7 @@ mod tests {
             let raw = vec![i; BLOCK];
             let tile = dsconfig::gdeflate::encode(&raw).unwrap();
             let (result, reply) = mpsc::channel();
-            tx.send(Job { tiles: vec![tile], result, reservation: Reservation::take(1).unwrap() }).ok().unwrap();
+            tx.send(Job { tiles: vec![tile], result, reservation: Reservation::take(1).unwrap(), queued: Instant::now() }).ok().unwrap();
             results.push((reply, raw));
         }
         drop(tx);
