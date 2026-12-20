@@ -59,3 +59,14 @@ pub mod thread;
 #[cfg(windows)]
 #[path = "thread_windows.rs"]
 pub mod thread;
+
+#[cfg(unix)]
+#[path = "fpu_unix.rs"]
+pub mod fpu;
+
+#[cfg(unix)]
+#[path = "thread_times_unix.rs"]
+pub mod thread_times;
+#[cfg(windows)]
+#[path = "thread_times_windows.rs"]
+pub mod thread_times;
