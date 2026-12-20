@@ -1,0 +1,526 @@
+//! The re-encoder's first stage (native AMD engine, `native-session/REENCODER.md`): a guest
+//! program rewritten into the instructions every host generation has, still in the guest's own
+//! encoding.
+//!
+//! gfx11 and gfx12 have no unfused multiply-add (`v_mad_f32`, `v_mac_f32`, `v_madak_f32`,
+//! `v_madmk_f32`) and no SDWA operands. Those are one instruction in six and one in fourteen of
+//! GTA VI's code. Here each becomes instructions all hosts have (`v_mul_f32` + `v_add_f32`; the
+//! VOP3 form with a `v_bfe` in front where a part of a source was selected), and nothing else
+//! changes: registers, order, masks stay the guest compiler's. The result is a gfx10 program
+//! again, so the reference interpreter (`emu`) runs both forms and must find the same registers
+//! and memory, and the encoder for a host only has to re-encode, not to rewrite.
+//!
+//! Temporaries are VGPRs above the highest the program names (no stored GTA VI program names one
+//! past v239). A program the rewrites cannot keep exact is refused with its reason: it stays on
+//! the Vulkan engine.
+
+use crate::{bits, Enc, Ext, Inst, OP_LITERAL, OP_VCC_LO, OP_VGPR0};
+
+/// Why a program is not rewritten.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refusal(pub String);
+
+/// What the rewriting did to a program.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Stats {
+    /// Guest instructions.
+    pub insts: u32,
+    /// Instructions of the result.
+    pub out_insts: u32,
+    /// Multiply-adds made a multiply and an add, and those of them that took the temporary.
+    pub mul_adds: u32,
+    pub mul_add_temps: u32,
+    /// SDWA instructions that select no part (their VOP3 form) and the part selects of sources
+    /// (a `v_bfe` each).
+    pub sdwa_plain: u32,
+    pub sdwa_parts: u32,
+    /// SDWA instructions writing a part of their destination (two to four instructions after).
+    pub sdwa_dst_parts: u32,
+    /// SDWA instructions with a result of 16 bits (the register's other half zeroed after).
+    pub sdwa_halves: u32,
+    /// `s_getpc_b64` made the guest's address.
+    pub getpcs: u32,
+    /// VGPRs taken above the program's highest.
+    pub temps: u32,
+}
+
+/// One vector instruction as its VOP3 form holds it.
+struct Valu {
+    name: &'static str,
+    /// The VOP3 opcode.
+    op3: u16,
+    /// A VGPR's number, or the SGPR a compare writes.
+    dst: u16,
+    /// 9-bit operand codes.
+    srcs: [u16; 3],
+    n: usize,
+    abs: u32,
+    neg: u32,
+    clamp: bool,
+    omod: u32,
+    lit: Option<u32>,
+    /// The SGPR a carry goes to (VOP3B: in the place of the absolute-value bits).
+    carry: Option<u16>,
+}
+
+fn vop3_words(v: &Valu) -> Vec<u32> {
+    let c = |i: usize| if i < v.n { v.srcs[i] as u32 } else { 0 };
+    let mut w = vec![
+        0xD400_0000 | (v.op3 as u32) << 16 | (v.clamp as u32) << 15 | v.carry.map_or(v.abs & 7, |c| c as u32 & 0x7F) << 8 | v.dst as u32 & 0xFF,
+        (v.neg & 7) << 29 | (v.omod & 3) << 27 | c(2) << 18 | c(1) << 9 | c(0),
+    ];
+    if v.srcs[..v.n].contains(&OP_LITERAL) {
+        w.push(v.lit.unwrap_or(0));
+    }
+    w
+}
+
+fn promoted(enc: Enc, op: u16) -> u16 {
+    match enc {
+        Enc::Vop2 => 0x100 + op,
+        Enc::Vop1 => 0x180 + op,
+        _ => op,
+    }
+}
+
+/// Instructions whose result is 16 bits wide (halves and 16-bit integers).
+fn result_of_16_bits(name: &str) -> bool {
+    match name.strip_prefix("v_cvt_") {
+        Some(rest) => ["f16", "u16", "i16"].iter().any(|t| rest.starts_with(t)),
+        None => name.ends_with("16"),
+    }
+}
+
+fn is_mul_add(name: &str) -> bool {
+    matches!(name, "v_mad_f32" | "v_mac_f32" | "v_madak_f32" | "v_madmk_f32")
+}
+
+/// Instructions whose VOP2 form reads or writes VCC by itself: their VOP3 form names the
+/// register, which this stage does not write yet.
+fn implicit_carry(name: &str) -> bool {
+    name.contains("_co_") || name.contains("_ci_") || name.starts_with("v_addc") || name.starts_with("v_subb")
+}
+
+/// The highest VGPR `code` names, None if none.
+fn highest_vgpr(code: &[Inst]) -> Option<u16> {
+    (0..256u16).rev().find(|&v| code.iter().any(|i| crate::wavered::touches_vgpr(i, v)))
+}
+
+/// The guest program `words` as instructions every host has ([`Stats`] says what changed);
+/// the words themselves when nothing needed changing.
+///
+/// `code_base`: the guest address the program was read at. With it `s_getpc_b64` becomes the
+/// address the guest's instruction gave (two moves of constants): what the program computes from
+/// it, the addresses of tables after its code, stays right wherever the result is put, because
+/// guest memory is at its own addresses on the device. Without it such a program is refused.
+/// Jumps and calls through registers are refused either way: their targets are guest code.
+pub fn common_subset(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>, Stats), Refusal> {
+    let code = crate::decode_program(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+    let mut st = Stats { insts: code.len() as u32, ..Stats::default() };
+    let wanted = |i: &Inst| {
+        let name = i.base_name().unwrap_or("");
+        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name == "s_getpc_b64"
+    };
+    if !code.iter().any(wanted) {
+        st.out_insts = st.insts;
+        return Ok((words.to_vec(), st));
+    }
+    if let Some(i) = code.iter().find(|i| matches!(i.base_name(), Some("s_setpc_b64" | "s_swappc_b64" | "s_call_b64")) || i.is_debug_branch()) {
+        return Err(Refusal(format!("{:#x}: {} (a jump through a register or a call)", i.pc, i.base_name().unwrap_or("?"))));
+    }
+    if code_base.is_none() && code.iter().any(|i| i.base_name() == Some("s_getpc_b64")) {
+        return Err(Refusal("s_getpc_b64 without the program's address".into()));
+    }
+    let top = highest_vgpr(&code).map_or(0, |v| v + 1);
+    if top + 4 > 256 {
+        return Err(Refusal("no VGPR free above the program's".into()));
+    }
+    let (t_mul, t_part, t_res) = (top, [top + 1, top + 2], top + 3);
+    let vop2 = |name: &str| promoted(Enc::Vop2, crate::asm::opcode(crate::tables::VOP2, name));
+    let (shl, shr, sar, and, or) = (vop2("v_lshlrev_b32"), vop2("v_lshrrev_b32"), vop2("v_ashrrev_i32"), vop2("v_and_b32"), vop2("v_or_b32"));
+    let mut used = 0u32;
+    let mul = promoted(Enc::Vop2, crate::asm::opcode(crate::tables::VOP2, "v_mul_f32"));
+    let add = promoted(Enc::Vop2, crate::asm::opcode(crate::tables::VOP2, "v_add_f32"));
+    let (bfe_u, bfe_i) = (crate::asm::vop3_opcode("v_bfe_u32"), crate::asm::vop3_opcode("v_bfe_i32"));
+    // Each instruction's words in the result; its index in `chunks` is its index in `code`.
+    let mut chunks: Vec<Vec<u32>> = Vec::with_capacity(code.len());
+    for i in &code {
+        let at = (i.pc / 4) as usize;
+        let raw = words[at..at + i.len as usize].to_vec();
+        let name = i.base_name().unwrap_or("");
+        if !wanted(i) {
+            chunks.push(raw);
+            st.out_insts += 1;
+            continue;
+        }
+        let mut out: Vec<u32> = Vec::new();
+        let mut n_out = 0u32;
+        if name == "s_getpc_b64" {
+            // (The address after the guest's instruction, as the guest's gave it.)
+            let at = code_base.unwrap_or(0) + i.pc as u64 + 4;
+            let mut a = crate::asm::Asm::new();
+            a.sop1("s_mov_b32", i.sdst(), crate::asm::Src::L(at as u32));
+            a.sop1("s_mov_b32", i.sdst() + 1, crate::asm::Src::L((at >> 32) as u32));
+            chunks.push(a.words());
+            st.out_insts += 2;
+            st.getpcs += 1;
+            continue;
+        }
+        // (A part of the destination written, SDWA: the result goes to a temporary first.)
+        let mut dst_part: Option<(u32, u32, u32)> = None;
+        // The instruction as its VOP3 form holds it.
+        let mut v = match (i.enc, i.ext) {
+            (Enc::Vop3, Ext::None) => Valu { name, op3: i.op, dst: i.vdst(), srcs: [i.src(0), i.src(1), i.src(2)], n: 3, abs: i.vop3_abs(), neg: i.vop3_neg(), clamp: i.vop3_clamp(), omod: i.vop3_omod(), lit: i.lit, carry: None },
+            (Enc::Vop2, Ext::None) => Valu { name, op3: promoted(i.enc, i.op), dst: i.vdst(), srcs: [i.src(0), i.src(1), 0], n: 2, abs: 0, neg: 0, clamp: false, omod: 0, lit: i.lit, carry: None },
+            (Enc::Vop1 | Enc::Vop2 | Enc::Vopc, Ext::Sdwa(d)) => {
+                let compare = i.enc == Enc::Vopc;
+                let float = ["_f16", "_f32", "_f64"].iter().any(|t| name.contains(t));
+                let (dst_sel, clamp, omod) = if compare { (6, false, 0) } else { (bits(d, 8, 3), bits(d, 13, 1) != 0, bits(d, 14, 2)) };
+                // (A result of 16 bits: the SDWA form writes the whole register, zeros above the
+                // result, where the VOP3 form keeps the other half: as a low word with the rest
+                // zero.)
+                let half = !compare && result_of_16_bits(name);
+                if half && dst_sel == 6 {
+                    dst_part = Some((0, 16, 0));
+                    st.sdwa_halves += 1;
+                } else if half {
+                    return Err(Refusal(format!("{:#x}: {name} writes a part of its destination (SDWA) in a form not rewritten", i.pc)));
+                }
+                if dst_sel != 6 {
+                    if dst_sel > 5 || is_mul_add(name) || implicit_carry(name) {
+                        return Err(Refusal(format!("{:#x}: {name} writes a part of its destination (SDWA) in a form not rewritten", i.pc)));
+                    }
+                    let (off, width) = if dst_sel < 4 { (8 * dst_sel, 8) } else { (16 * (dst_sel - 4), 16) };
+                    dst_part = Some((off, width, bits(d, 11, 2)));
+                }
+                let n = if i.enc == Enc::Vop1 { 1 } else { 2 };
+                let s0 = bits(d, 0, 8) as u16 + if bits(d, 23, 1) != 0 { 0 } else { OP_VGPR0 };
+                let s1 = bits(i.w0, 9, 8) as u16 + if bits(d, 31, 1) != 0 { 0 } else { OP_VGPR0 };
+                let mut srcs = [s0, s1, 0];
+                let (abs, neg) = (bits(d, 21, 1) | bits(d, 29, 1) << 1, bits(d, 20, 1) | bits(d, 28, 1) << 1);
+                let (abs, neg) = if n == 1 { (abs & 1, neg & 1) } else { (abs, neg) };
+                // (Moves and selects take the modifiers on the sign bit, in both forms.)
+                if (abs | neg) != 0 && !float && !matches!(name, "v_mov_b32" | "v_cndmask_b32") {
+                    return Err(Refusal(format!("{:#x}: {name} with a sign modifier on an integer (SDWA)", i.pc)));
+                }
+                // A selected part of a source: taken out first.
+                let mut parts = 0;
+                for k in 0..n {
+                    let (sel, sext) = (bits(d, 16 + 8 * k as u32, 3), bits(d, 19 + 8 * k as u32, 1) != 0);
+                    let (off, width) = match sel {
+                        0..=3 => (8 * sel, 8),
+                        4 | 5 => (16 * (sel - 4), 16),
+                        6 => continue,
+                        _ => return Err(Refusal(format!("{:#x}: {name} with SDWA select {sel}", i.pc))),
+                    };
+                    if srcs[k] == OP_LITERAL {
+                        return Err(Refusal(format!("{:#x}: {name} selects a part of a literal (SDWA)", i.pc)));
+                    }
+                    let t = t_part[k];
+                    let b = Valu { name: "v_bfe", op3: if sext { bfe_i } else { bfe_u }, dst: t, srcs: [srcs[k], 128 + off as u16, 128 + width as u16], n: 3, abs: 0, neg: 0, clamp: false, omod: 0, lit: None, carry: None };
+                    out.extend(vop3_words(&b));
+                    n_out += 1;
+                    srcs[k] = OP_VGPR0 + t;
+                    used = used.max(2 + k as u32);
+                    parts += 1;
+                }
+                st.sdwa_parts += parts;
+                st.sdwa_plain += (parts == 0) as u32;
+                let dst = if compare { if bits(d, 15, 1) != 0 { bits(d, 8, 7) as u16 } else { OP_VCC_LO } } else { i.vdst() };
+                let mut v = Valu { name, op3: promoted(i.enc, i.op), dst, srcs, n, abs, neg, clamp, omod, lit: i.lit, carry: None };
+                if name == "v_cndmask_b32" {
+                    v.srcs[2] = OP_VCC_LO;
+                    v.n = 3;
+                }
+                // (The carry: out to VCC, and in from VCC where the instruction takes one.)
+                if implicit_carry(name) {
+                    v.carry = Some(OP_VCC_LO);
+                    if name.starts_with("v_addc") || name.starts_with("v_subb") {
+                        v.srcs[2] = OP_VCC_LO;
+                        v.n = 3;
+                    }
+                    if (abs | neg) != 0 {
+                        return Err(Refusal(format!("{:#x}: {name} with a sign modifier (SDWA)", i.pc)));
+                    }
+                }
+                if dst_part.is_some() {
+                    v.dst = t_res;
+                }
+                v
+            }
+            _ => return Err(Refusal(format!("{:#x}: {name} in a form not rewritten (DPP)", i.pc))),
+        };
+        if is_mul_add(name) {
+            // dst = a * b + c, the product rounded before the add. (`mul d, a, b` reads a and b
+            // before it writes d, so only an addend in d needs the temporary.)
+            let d = OP_VGPR0 + v.dst;
+            let (a, b, c, c_mods): (u16, u16, u16, u32) = match name {
+                "v_mad_f32" => (v.srcs[0], v.srcs[1], v.srcs[2], 4),
+                "v_mac_f32" => (v.srcs[0], v.srcs[1], d, 0),
+                "v_madak_f32" => (v.srcs[0], v.srcs[1], OP_LITERAL, 0),
+                _ => (v.srcs[0], OP_LITERAL, v.srcs[1], 2),
+            };
+            // (One literal serves all of an instruction's operands: the same in both halves.)
+            let to = if c == d { t_mul } else { v.dst };
+            if c == d {
+                used = used.max(1);
+                st.mul_add_temps += 1;
+            }
+            // (The multiplier's modifiers: sources 0 and 1 of the guest's; `v_madmk`'s second
+            // factor is its literal, which has none.)
+            let (ab_abs, ab_neg) = if name == "v_madmk_f32" { (v.abs & 1, v.neg & 1) } else { (v.abs & 3, v.neg & 3) };
+            let m = Valu { name: "v_mul_f32", op3: mul, dst: to, srcs: [a, b, 0], n: 2, abs: ab_abs, neg: ab_neg, clamp: false, omod: 0, lit: v.lit, carry: None };
+            let c_bit = |x: u32| if c_mods != 0 && x & c_mods != 0 { 2 } else { 0 };
+            let s = Valu { name: "v_add_f32", op3: add, dst: v.dst, srcs: [OP_VGPR0 + to, c, 0], n: 2, abs: c_bit(v.abs), neg: c_bit(v.neg), clamp: v.clamp, omod: v.omod, lit: v.lit, carry: None };
+            out.extend(vop3_words(&m));
+            out.extend(vop3_words(&s));
+            n_out += 2;
+            st.mul_adds += 1;
+        } else {
+            v.name = name;
+            out.extend(vop3_words(&v));
+            n_out += 1;
+        }
+        if let Some((off, width, unused)) = dst_part {
+            // The low `width` bits of the result at `off`; the rest zero (0), the sign above
+            // and zero below (1), or kept (2).
+            let (t, d) = (OP_VGPR0 + t_res, i.vdst());
+            let k = |x: u32| 128 + x as u16;
+            let sh = |op3: u16, dst: u16, by: u32, src: u16| Valu { name: "shift", op3, dst, srcs: [k(by), src, 0], n: 2, abs: 0, neg: 0, clamp: false, omod: 0, lit: None, carry: None };
+            out.extend(vop3_words(&sh(shl, t_res, 32 - width, t)));
+            n_out += 1;
+            match unused {
+                2 => {
+                    out.extend(vop3_words(&sh(shr, t_res, 32 - width - off, t)));
+                    let keep = !((((1u64 << width) - 1) as u32) << off);
+                    out.extend(vop3_words(&Valu { name: "v_and_b32", op3: and, dst: d, srcs: [OP_LITERAL, OP_VGPR0 + d, 0], n: 2, abs: 0, neg: 0, clamp: false, omod: 0, lit: Some(keep), carry: None }));
+                    out.extend(vop3_words(&Valu { name: "v_or_b32", op3: or, dst: d, srcs: [t, OP_VGPR0 + d, 0], n: 2, abs: 0, neg: 0, clamp: false, omod: 0, lit: None, carry: None }));
+                    n_out += 3;
+                }
+                1 => {
+                    out.extend(vop3_words(&sh(sar, d, 32 - width - off, t)));
+                    n_out += 1;
+                }
+                _ => {
+                    out.extend(vop3_words(&sh(shr, d, 32 - width - off, t)));
+                    n_out += 1;
+                }
+            }
+            used = 4;
+            st.sdwa_dst_parts += (dst_part != Some((0, 16, 0)) || !result_of_16_bits(name)) as u32;
+        }
+        st.out_insts += n_out;
+        chunks.push(out);
+    }
+    st.temps = used;
+    // Branches: to where their targets are now.
+    let mut new_pc = Vec::with_capacity(code.len() + 1);
+    let mut at = 0u32;
+    for c in &chunks {
+        new_pc.push(at);
+        at += 4 * c.len() as u32;
+    }
+    new_pc.push(at);
+    let index: crate::HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.pc, k)).collect();
+    let end_pc = code.last().map_or(0, |i| i.pc + 4 * i.len as u32);
+    for (k, i) in code.iter().enumerate() {
+        let Some(t) = i.branch_target() else { continue };
+        let to = if t == end_pc { code.len() } else { *index.get(&t).ok_or_else(|| Refusal(format!("{:#x}: a branch into an instruction", i.pc)))? };
+        let off = (new_pc[to] as i64 - new_pc[k] as i64 - 4) / 4;
+        if off < i16::MIN as i64 || off > i16::MAX as i64 {
+            return Err(Refusal(format!("{:#x}: a branch longer than the instruction holds", i.pc)));
+        }
+        chunks[k][0] = chunks[k][0] & 0xFFFF_0000 | (off as i16 as u16) as u32;
+    }
+    Ok((chunks.concat(), st))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asm::{Asm, Src::{L, V}};
+    use crate::emu::{Env, Group, Launch};
+
+    struct NoMem;
+    impl Env for NoMem {
+        fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
+            false
+        }
+        fn write(&mut self, _: u64, _: &[u8]) {}
+        fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> {
+            None
+        }
+        fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+    }
+
+    /// The registers a program leaves (SGPRs, and VGPRs `0..vgprs` of 32 lanes), by the reference
+    /// interpreter.
+    fn run(words: &[u32], vgprs: usize) -> (Vec<u32>, Vec<[u32; 64]>) {
+        let code = crate::decode_program(words).unwrap();
+        let last = std::rc::Rc::new(std::cell::RefCell::new((Vec::new(), Vec::new())));
+        let mut env = NoMem;
+        let launch = Launch { wave64: false, local_size: [32, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base: 0x10_7000_0000, float_mode: 0xC0, probe: None };
+        {
+            let mut g = Group::new(&code, &mut env, launch);
+            let l = last.clone();
+            g.trace = Some(Box::new(move |_, _, s, v| *l.borrow_mut() = (s.to_vec(), v[..vgprs].to_vec())));
+            g.run(100_000).unwrap();
+        }
+        let r = last.borrow().clone();
+        r
+    }
+
+    fn vop2_raw(name: &str, dst: u32, src0: u32, vsrc1: u32) -> u32 {
+        (crate::asm::opcode(crate::tables::VOP2, name) as u32) << 25 | dst << 17 | vsrc1 << 9 | src0
+    }
+
+    #[test]
+    fn multiply_adds_and_sdwa_leave_the_same_registers() {
+        // (Built by hand: the assembler has no literal multiply-adds and no SDWA.)
+        let mut w: Vec<u32> = Vec::new();
+        let mut a = Asm::new();
+        a.vop1("v_cvt_f32_u32", 1, V(0));
+        a.vop2("v_mul_f32", 1, L(0.37f32.to_bits()), 1);
+        a.vop2("v_sub_f32", 2, L(5.25f32.to_bits()), 1);
+        a.vop2("v_mul_f32", 3, V(2), 1);
+        a.vop2("v_mul_f32", 4, L(1.0e-30f32.to_bits()), 3);
+        a.vop2("v_mul_f32", 4, L(1.0e-9f32.to_bits()), 4);
+        a.vop3("v_mul_lo_u32", 5, &[L(0x9E37_79B9), V(0)], Default::default());
+        a.vop2("v_xor_b32", 5, L(0x8040_C0F1), 5);
+        a.vop1("v_mov_b32", 6, L(f32::INFINITY.to_bits()));
+        a.vop1("v_mov_b32", 7, L(f32::NAN.to_bits()));
+        a.vop1("v_mov_b32", 8, V(1));
+        a.vop1("v_mov_b32", 9, V(2));
+        a.vop1("v_mov_b32", 10, V(3));
+        a.vop1("v_mov_b32", 11, V(4));
+        w.extend(a.words());
+        // v_mac_f32 v8, v2, v3 (v8 += v2 * v3); then with an SGPR-free literal factor.
+        w.push(vop2_raw("v_mac_f32", 8, 256 + 2, 3));
+        w.extend([vop2_raw("v_mac_f32", 9, 255, 1), 1.5f32.to_bits()]);
+        // v_madak_f32 v12, v1, v2, K ; v_madmk_f32 v13, v1, K, v3 ; v_madmk_f32 v10, v2, K, v10.
+        w.extend([vop2_raw("v_madak_f32", 12, 256 + 1, 2), (-0.75f32).to_bits()]);
+        w.extend([vop2_raw("v_madmk_f32", 13, 256 + 1, 3), 3.0f32.to_bits()]);
+        w.extend([vop2_raw("v_madmk_f32", 10, 256 + 2, 10), 0.125f32.to_bits()]);
+        let mut a = Asm::new();
+        // v_mad_f32 with modifiers, the addend in the destination, a denormal product, inf and NaN.
+        let m = crate::asm::Mods { abs: 0b100, neg: 0b011, clamp: false, omod: 1, opsel: 0 };
+        a.vop3("v_mad_f32", 14, &[V(1), V(2), V(3)], m);
+        a.vop3("v_mad_f32", 11, &[V(1), V(3), V(11)], crate::asm::Mods { neg: 0b100, clamp: true, ..Default::default() });
+        a.vop3("v_mad_f32", 15, &[V(4), V(4), V(1)], Default::default());
+        a.vop3("v_mad_f32", 16, &[V(6), V(1), V(2)], Default::default());
+        a.vop3("v_mad_f32", 17, &[V(7), V(1), V(2)], Default::default());
+        a.vop3("v_mad_f32", 18, &[V(1), L(2.5f32.to_bits()), V(2)], Default::default());
+        w.extend(a.words());
+        // A forward branch over rewritten instructions, never taken twice: s_branch +N then the
+        // skipped part, to see offsets follow.
+        let skipped = [vop2_raw("v_mac_f32", 8, 256 + 1, 1), vop2_raw("v_mac_f32", 9, 256 + 1, 1)];
+        let mut b = Asm::new();
+        b.sopp("s_branch", skipped.len() as u16);
+        w.extend(b.words());
+        w.extend(skipped);
+        // SDWA: v_add_u32 v19 = byte 1 of v5 + word 1 of v5 (zero-extended); v_add_f32 with |v1| and
+        // -v2 and no part; v_cmp_lt_u32 of bytes into VCC and a v_cndmask_b32 by it; a sign-extended byte.
+        let sdwa = |src0: u32, s0_sel: u32, sext0: u32, neg0: u32, abs0: u32, s1_sel: u32, sext1: u32, neg1: u32, abs1: u32| src0 | 6 << 8 | s0_sel << 16 | sext0 << 19 | neg0 << 20 | abs0 << 21 | s1_sel << 24 | sext1 << 27 | neg1 << 28 | abs1 << 29;
+        w.extend([vop2_raw("v_add_u32", 19, 249, 5), sdwa(5, 1, 0, 0, 0, 5, 0, 0, 0)]);
+        w.extend([vop2_raw("v_add_f32", 20, 249, 2), sdwa(1, 6, 0, 0, 1, 6, 0, 1, 0)]);
+        w.extend([vop2_raw("v_add_u32", 21, 249, 5), sdwa(5, 3, 1, 0, 0, 4, 1, 0, 0)]);
+        let vopc = 0x7C00_0000 | (crate::asm::opcode(crate::tables::VOPC, "v_cmp_lt_u32") as u32) << 17 | 5 << 9 | 249;
+        w.extend([vopc, 5 | 0 << 16 | 2 << 24]);
+        w.extend([vop2_raw("v_cndmask_b32", 22, 249, 2), sdwa(1, 6, 0, 0, 0, 6, 0, 0, 0)]);
+        // Parts of the destination: byte 2 of v23 with the rest zero, word 1 sign-extended above
+        // and zero below, byte 1 with the rest of v25 kept.
+        let dsel = |sel: u32, unused: u32| 5 | sel << 8 | unused << 11 | 6 << 16 | 6 << 24;
+        w.extend([vop2_raw("v_add_u32", 23, 249, 0), dsel(2, 0)]);
+        w.extend([vop2_raw("v_add_u32", 24, 249, 0), dsel(5, 1)]);
+        let mut a = Asm::new();
+        a.vop1("v_mov_b32", 25, V(5));
+        w.extend(a.words());
+        w.extend([vop2_raw("v_add_u32", 25, 249, 0), dsel(1, 2)]);
+        // A carry in and out with SDWA (no part): v26 = v5 + v0 + VCC's bit (the compare's above).
+        w.extend([vop2_raw("v_addc_co_u32", 26, 249, 0), dsel(6, 0)]);
+        // A half from a float with SDWA: the whole of v27 written (it held v5's bits).
+        let mut a = Asm::new();
+        a.vop1("v_mov_b32", 27, V(5));
+        w.extend(a.words());
+        let vop1 = 0x7E00_0000 | 27 << 17 | (crate::asm::opcode(crate::tables::VOP1, "v_cvt_f16_f32") as u32) << 9 | 249;
+        w.extend([vop1, 1 | 6 << 8 | 6 << 16 | 6 << 24]);
+        // The program's address: s_getpc_b64 s10 (and what the guest computes from it).
+        let mut a = Asm::new();
+        a.sop1("s_getpc_b64", 10, crate::asm::Src::I(0));
+        a.sop2("s_add_u32", 12, crate::asm::Src::S(10), L(0x96e8));
+        a.end();
+        w.extend(a.words());
+
+        let (out, st) = common_subset(&w, Some(0x10_7000_0000)).unwrap();
+        assert_eq!(st.mul_adds, 13);
+        assert_eq!(st.mul_add_temps, 6, "the v_mac's and the two with the addend in the destination");
+        assert_eq!((st.sdwa_plain, st.sdwa_parts, st.sdwa_dst_parts, st.getpcs), (7, 6, 3, 1));
+        assert_eq!(st.sdwa_halves, 1);
+        assert_eq!(st.temps, 4);
+        // Nothing of the guest's two classes is left.
+        for i in crate::decode_program(&out).unwrap() {
+            assert!(!is_mul_add(i.base_name().unwrap_or("")) && !matches!(i.ext, Ext::Sdwa(_)), "{:#x}: {:?}", i.pc, i.base_name());
+        }
+        let (s0, v0) = run(&w, 28);
+        let (s1, v1) = run(&out, 28);
+        assert_eq!(s0, s1, "SGPRs");
+        for r in 0..28 {
+            assert_eq!(v0[r][..32], v1[r][..32], "v{r}");
+        }
+        // (And the test's values do exercise the cases: a NaN and an infinity came out.)
+        assert!(v0[17][..32].iter().all(|&x| f32::from_bits(x).is_nan()));
+        assert!(v0[16][1..32].iter().all(|&x| f32::from_bits(x).is_infinite()));
+    }
+
+    #[test]
+    fn a_program_without_either_is_returned_as_it_is() {
+        let mut a = Asm::new();
+        a.vop2("v_add_f32", 1, V(0), 0);
+        a.end();
+        let w = a.words();
+        let (out, st) = common_subset(&w, None).unwrap();
+        assert_eq!(out, w);
+        assert_eq!((st.insts, st.out_insts, st.mul_adds), (2, 2, 0));
+    }
+
+    /// (Measure over a store's programs, `/target/ff1-progs.bin`: what is rewritten, what refused.)
+    #[test]
+    #[ignore]
+    fn census_of_a_store() {
+        let Ok(b) = std::fs::read("/target/ff1-progs.bin") else { return };
+        let (mut o, mut n, mut ok) = (0usize, 0u32, 0u32);
+        let mut sum = Stats::default();
+        let mut why: std::collections::BTreeMap<String, u32> = Default::default();
+        let mut temps = [0u32; 5];
+        while o + 12 <= b.len() {
+            let k = u32::from_le_bytes(b[o + 8..o + 12].try_into().unwrap()) as usize;
+            o += 12;
+            let words: Vec<u32> = b[o..o + 4 * k].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            o += 4 * k;
+            n += 1;
+            match common_subset(&words, Some(0x10_7000_0000)) {
+                Ok((out, st)) => {
+                    ok += 1;
+                    assert!(crate::decode_program(&out).is_ok());
+                    sum.insts += st.insts;
+                    sum.out_insts += st.out_insts;
+                    sum.mul_adds += st.mul_adds;
+                    sum.mul_add_temps += st.mul_add_temps;
+                    sum.sdwa_plain += st.sdwa_plain;
+                    sum.sdwa_parts += st.sdwa_parts;
+                    sum.sdwa_dst_parts += st.sdwa_dst_parts;
+                    sum.sdwa_halves += st.sdwa_halves;
+                    sum.getpcs += st.getpcs;
+                    temps[st.temps as usize] += 1;
+                }
+                Err(Refusal(r)) => {
+                    let r = r.split_once(": ").map_or(r.clone(), |x| x.1.to_string());
+                    let r = r.split(' ').filter(|w| !w.starts_with("v_") && !w.starts_with("s_")).collect::<Vec<_>>().join(" ");
+                    *why.entry(r).or_default() += 1;
+                }
+            }
+        }
+        println!("CENSUS {n} programs, {ok} rewritten: {sum:?}; programs by temporaries taken {temps:?}");
+        println!("CENSUS refused: {why:#?}");
+    }
+}
