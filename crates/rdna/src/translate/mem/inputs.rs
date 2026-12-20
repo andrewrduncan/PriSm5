@@ -154,13 +154,32 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                     s += 1;
                 }
             }
+            let idx = e(tr.b.load(tr.t.u32, None, lidx, None, []))?;
             if tr.spec.cs_rsrc2 & (1 << 10) != 0 {
-                // TG_SIZE: wave id in group [5:0], wave count [11:6]
-                // (single-lane waves: report one wave).
-                let v = tr.u(1 << 6);
+                // Guest RDNA1 TG_SIZE: wave count [5:0], ordered append term
+                // [17:6], first-wave flag [31]. For ordinary workgroups the
+                // ordered term is the guest wave's position in the group.
+                // A host subgroup can be a different size from a guest wave.
+                let shift = if tr.spec.wave64 { 6 } else { 5 };
+                let threads: u32 = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+                let count = threads.div_ceil(1 << shift);
+                let v = if count == 1 {
+                    tr.u(0x80000001)
+                } else {
+                    let wave_shift = tr.u(shift);
+                    let wave = e(tr.b.shift_right_logical(tr.t.u32, None, idx, wave_shift))?;
+                    let six = tr.u(6);
+                    let ordered = e(tr.b.shift_left_logical(tr.t.u32, None, wave, six))?;
+                    let count = tr.u(count & 0x3f);
+                    let zero = tr.u(0);
+                    let flag = tr.u(0x80000000);
+                    let first = e(tr.b.i_equal(tr.t.bool_, None, wave, zero))?;
+                    let first = e(tr.b.select(tr.t.u32, None, first, flag, zero))?;
+                    let value = e(tr.b.bitwise_or(tr.t.u32, None, count, ordered))?;
+                    e(tr.b.bitwise_or(tr.t.u32, None, value, first))?
+                };
                 tr.set_sreg(s, v)?;
             }
-            let idx = e(tr.b.load(tr.t.u32, None, lidx, None, []))?;
             tr.local_index = Some(idx);
             // (Subgroup waves: lanes numbered within the subgroup, `T::lane`.)
             if !tr.sg_waves {
