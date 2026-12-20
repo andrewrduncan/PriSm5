@@ -2,12 +2,12 @@
 //! kept across runs so a second run of a title starts warm, plus the quarantine list of programs pinned
 //! off native.
 //!
-//! An entry is keyed by everything that decides the host code: the guest code itself and its address,
-//! RSRC1, stage, wave size, host gfx level, re-encoder version, listing decoder, the ACO bridge's build
-//! id, the lift inputs (flags, compute RSRC2) and the preparer's `extra` bytes. The file name is a
-//! hash of that key. The entry holds the full key, the guest code bytes included, and a hit is taken
-//! only when all of it matches, so hash quality never decides correctness: a collision or a stale entry
-//! is a miss. Entries are written to a temporary file and renamed into
+//! An entry is keyed by everything that decides the host code: the guest code itself, stage, wave size,
+//! host gfx level, re-encoder version, the ACO bridge's build id, guest load address, RSRC1/2,
+//! the exact prepared instruction words and listing, decoder identity, and graphics draw-state
+//! extra bytes. The file name is a hash of that key. The entry holds the full key, the guest code bytes
+//! included, and a hit is taken only when all of it matches, so hash quality never decides correctness:
+//! a collision or a stale entry is a miss. Entries are written to a temporary file and renamed into
 //! place, so readers never see a partial entry, and a damaged entry (bad magic, length or checksum) is
 //! counted, removed and treated as a miss.
 //!
@@ -15,7 +15,7 @@
 //! `~/.cache/prism5/native-programs`. `DS_NATIVE_STORE=off` turns the store off (every lookup misses,
 //! nothing is written).
 
-use super::aco::Lifted;
+use super::aco::{AttributeRing, Lifted};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -26,6 +26,8 @@ use std::time::Instant;
 
 /// Bumped when the entry layout changes; old entries then miss and are rewritten.
 const FORMAT: u32 = 2;
+// Graphics entries carry attribute-ring ABI metadata; keep compute files at format 2.
+const FORMAT_GRAPHICS: u32 = 3;
 const MAGIC: &[u8; 8] = b"P5NPROG\0";
 
 /// Program stage, as the store records it.
@@ -40,15 +42,27 @@ pub enum Stage {
 }
 
 /// Everything that decides a lift's output.
+///
+/// The current graphics lift takes stage, wave, guest user SGPR count (from
+/// RSRC2), host gfx, and the exact listing. It does not take interpolation or
+/// export context registers: SPI_PS_INPUT_ENA/ADDR, SPI_PS_INPUT_CNTL,
+/// SPI_SHADER_COL_FORMAT/Z_FORMAT and NGG passthrough configuration are applied
+/// by the draw re-emitter. They must match the guest shader ABI at submission.
+/// If a future lift specializes on these registers, include its exact input
+/// state here (or encode that specialization in `listing` before lifting).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Key {
     /// The guest program's bytes (to its end as the re-encoder found it).
     pub code: Vec<u8>,
-    /// The guest code's address: position-dependent code (folded s_getpc results) lifts differently
-    /// at another address.
-    pub code_va: u64,
-    /// Guest RSRC1 (register and float-mode allocation the lift reads).
+    /// Guest address used when folding GETPC and launch allocation/float mode.
+    pub code_base: u64,
     pub rsrc1: u32,
+    /// Exact output of the admitted common rewrite, including the selected
+    /// descriptor conversion and all scratch register assignments.
+    pub common_words: Vec<u32>,
+    /// Exact assembler input and identity of the decoder that produced it.
+    pub listing: String,
+    pub decoder: String,
     pub stage: Stage,
     pub wave: u8,
     /// Host gfx number (`aco::gfx_number`).
@@ -60,8 +74,6 @@ pub struct Key {
     /// Lift flags and compute RSRC2 (`aco::Bridge::lift` inputs).
     pub flags: u32,
     pub rsrc2: u32,
-    /// The listing decoder's identity (`reenc::listing_decoder_id`).
-    pub decoder: String,
     /// Anything else the lift's output depends on (descriptor classes and formats, a graphics
     /// stage's interface), as the preparer encodes it.
     pub extra: Vec<u8>,
@@ -69,18 +81,30 @@ pub struct Key {
 
 impl Key {
     fn encode(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(32 + self.code.len() + self.bridge.len());
+        let mut b = Vec::with_capacity(64 + self.code.len() + self.common_words.len() * 4 + self.listing.len() + self.decoder.len() + self.bridge.len());
         b.extend_from_slice(&[self.stage as u8, self.wave]);
-        for v in [self.gfx, self.reenc, self.flags, self.rsrc2, self.rsrc1] {
+        for v in [self.gfx, self.reenc, self.flags, self.rsrc1, self.rsrc2] {
             b.extend_from_slice(&v.to_le_bytes());
         }
-        b.extend_from_slice(&self.code_va.to_le_bytes());
-        for s in [self.bridge.as_bytes(), self.decoder.as_bytes(), &self.extra] {
-            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            b.extend_from_slice(s);
+        b.extend_from_slice(&self.code_base.to_le_bytes());
+        b.extend_from_slice(&(self.bridge.len() as u32).to_le_bytes());
+        b.extend_from_slice(self.bridge.as_bytes());
+        b.extend_from_slice(&(self.decoder.len() as u32).to_le_bytes());
+        b.extend_from_slice(self.decoder.as_bytes());
+        b.extend_from_slice(&(self.listing.len() as u32).to_le_bytes());
+        b.extend_from_slice(self.listing.as_bytes());
+        b.extend_from_slice(&(self.common_words.len() as u32).to_le_bytes());
+        for &word in &self.common_words {
+            b.extend_from_slice(&word.to_le_bytes());
         }
         b.extend_from_slice(&(self.code.len() as u32).to_le_bytes());
         b.extend_from_slice(&self.code);
+        // Keep the established compute key bytes identical when no extension
+        // was supplied. Graphics callers supply canonical graphics_extra.
+        if !self.extra.is_empty() {
+            b.extend_from_slice(&(self.extra.len() as u32).to_le_bytes());
+            b.extend_from_slice(&self.extra);
+        }
         b
     }
 
@@ -191,11 +215,17 @@ impl Store {
         let Some(p) = self.path(&id) else { return };
         let ok = (|| -> std::io::Result<()> {
             fs::create_dir_all(p.parent().unwrap())?;
-            let tmp = p.with_extension(format!("tmp{}", std::process::id()));
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(&encode(key, prog))?;
-            f.sync_data()?;
-            fs::rename(&tmp, &p)
+            static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+            let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let tmp = p.with_extension(format!("tmp{}-{serial}", std::process::id()));
+            let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            let result = (|| {
+                f.write_all(&encode(key, prog))?;
+                f.sync_data()?;
+                fs::rename(&tmp, &p)
+            })();
+            if result.is_err() { let _ = fs::remove_file(&tmp); }
+            result
         })();
         match ok {
             Ok(()) => self.c.writes.fetch_add(1, Ordering::Relaxed),
@@ -211,6 +241,9 @@ impl Store {
         key: &Key,
         lift: impl FnOnce() -> Result<Lifted, String>,
     ) -> Result<(Lifted, Source, u64), String> {
+        if let Some(reason) = self.quarantined(key) {
+            return Err(format!("native program {} is quarantined: {reason}", key.id()));
+        }
         let t = Instant::now();
         if let Some(l) = self.get(key) {
             let us = t.elapsed().as_micros() as u64;
@@ -265,12 +298,13 @@ impl Store {
 }
 
 // Entry: MAGIC, FORMAT, key length, key bytes, vgprs, code dwords, code, log length, log, checksum of
-// everything before it.
+// everything before it. Graphics format 3 appends the attribute-ring metadata before the checksum.
 fn encode(key: &Key, p: &Lifted) -> Vec<u8> {
     let k = key.encode();
     let mut b = Vec::with_capacity(32 + k.len() + p.code.len() * 4 + p.log.len());
     b.extend_from_slice(MAGIC);
-    b.extend_from_slice(&FORMAT.to_le_bytes());
+    let format = if key.stage == Stage::Compute { FORMAT } else { FORMAT_GRAPHICS };
+    b.extend_from_slice(&format.to_le_bytes());
     b.extend_from_slice(&(k.len() as u32).to_le_bytes());
     b.extend_from_slice(&k);
     b.extend_from_slice(&p.vgprs.to_le_bytes());
@@ -280,6 +314,12 @@ fn encode(key: &Key, p: &Lifted) -> Vec<u8> {
     }
     b.extend_from_slice(&(p.log.len() as u32).to_le_bytes());
     b.extend_from_slice(p.log.as_bytes());
+    if format == FORMAT_GRAPHICS {
+        let fields = p.attribute_ring.map_or([u32::MAX, 0, 0], |ring| [ring.user_sgpr, ring.host_user_sgprs, ring.param_exports]);
+        for field in fields {
+            b.extend_from_slice(&field.to_le_bytes());
+        }
+    }
     let sum = hash64(&b, 0x5eed);
     b.extend_from_slice(&sum.to_le_bytes());
     b
@@ -300,7 +340,8 @@ fn decode(b: &[u8], key: &Key) -> Result<Option<Lifted>, ()> {
         *at += 4;
         Ok(u32::from_le_bytes(v.try_into().unwrap()))
     };
-    if u32_at(&mut at)? != FORMAT {
+    let format = if key.stage == Stage::Compute { FORMAT } else { FORMAT_GRAPHICS };
+    if u32_at(&mut at)? != format {
         return Ok(None);
     }
     let kl = u32_at(&mut at)? as usize;
@@ -315,10 +356,26 @@ fn decode(b: &[u8], key: &Key) -> Result<Option<Lifted>, ()> {
     at += n * 4;
     let ll = u32_at(&mut at)? as usize;
     let log = String::from_utf8_lossy(body.get(at..at + ll).ok_or(())?).into_owned();
-    if at + ll != body.len() {
+    at += ll;
+    let attribute_ring = if format == FORMAT_GRAPHICS {
+        let user_sgpr = u32_at(&mut at)?;
+        let host_user_sgprs = u32_at(&mut at)?;
+        let param_exports = u32_at(&mut at)?;
+        let guest_user_sgprs = ((key.rsrc2 >> 1) & 31) | (((key.rsrc2 >> 27) & 1) << 5);
+        match user_sgpr {
+            u32::MAX if host_user_sgprs == 0 && param_exports == 0 => None,
+            0..=28 if key.stage == Stage::Geometry && user_sgpr == guest_user_sgprs.next_multiple_of(4) &&
+                host_user_sgprs == user_sgpr + 4 && (1..=32).contains(&param_exports) =>
+                Some(AttributeRing { user_sgpr, host_user_sgprs, param_exports }),
+            _ => return Err(()),
+        }
+    } else {
+        None
+    };
+    if at != body.len() {
         return Err(());
     }
-    Ok(Some(Lifted { code, vgprs, log }))
+    Ok(Some(Lifted { code, vgprs, log, attribute_ring }))
 }
 
 /// Guest registers outside the code that a graphics lift's output can depend on, by stage (R2
@@ -383,20 +440,7 @@ mod tests {
     }
 
     fn key(code: &[u8]) -> Key {
-        Key {
-            code: code.to_vec(),
-            code_va: 0x10_0000,
-            rsrc1: 0x2c0040,
-            stage: Stage::Compute,
-            wave: 64,
-            gfx: 1150,
-            reenc: 3,
-            bridge: "b1".into(),
-            flags: 1,
-            rsrc2: 0x8c,
-            decoder: "llvm-c 22".into(),
-            extra: vec![],
-        }
+        Key { code: code.to_vec(), code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, common_words: vec![1, 2, 3], listing: "s_endpgm".into(), decoder: "test-llvm".into(), stage: Stage::Compute, wave: 64, gfx: 1150, reenc: 3, bridge: "b1".into(), flags: 1, rsrc2: 0x8c, extra: Vec::new() }
     }
 
     fn dir(name: &str) -> PathBuf {
@@ -406,7 +450,41 @@ mod tests {
     }
 
     fn prog() -> Lifted {
-        Lifted { code: vec![0xbfb00000, 1, 2], vgprs: 24, log: "ok".into() }
+        Lifted { code: vec![0xbfb00000, 1, 2], vgprs: 24, log: "ok".into(), attribute_ring: None }
+    }
+
+    #[test]
+    fn graphics_attribute_ring_roundtrips_without_changing_compute_format() {
+        let compute = key(&[1, 2, 3]);
+        let bytes = encode(&compute, &prog());
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), FORMAT);
+        assert_eq!(decode(&bytes, &compute).unwrap().unwrap().attribute_ring, None);
+        let mut graphics = compute;
+        graphics.stage = Stage::Geometry;
+        let mut lifted = prog();
+        lifted.attribute_ring = Some(AttributeRing { user_sgpr: 8, host_user_sgprs: 12, param_exports: 3 });
+        let bytes = encode(&graphics, &lifted);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), FORMAT_GRAPHICS);
+        let stored = decode(&bytes, &graphics).unwrap().unwrap();
+        assert_eq!(stored.code, lifted.code);
+        assert_eq!(stored.attribute_ring, lifted.attribute_ring);
+        lifted.attribute_ring.as_mut().unwrap().host_user_sgprs = 10;
+        assert!(decode(&encode(&graphics, &lifted), &graphics).is_err());
+    }
+
+    #[test]
+    fn concurrent_writes_keep_a_complete_entry() {
+        let d = dir("concurrent");
+        let store = Store::open(Some(d.clone()));
+        let k = key(b"same-shader");
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| store.put(&k, &prog()));
+            }
+        });
+        assert_eq!(store.get(&k).unwrap().code, prog().code);
+        assert_eq!(store.c.write_errors.load(Ordering::Relaxed), 0);
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -427,7 +505,22 @@ mod tests {
         other.code[0] ^= 1;
         assert!(s2.get(&other).is_none());
         let mut other = k.clone();
-        other.code_va += 0x100;
+        other.code_base += 256;
+        assert!(s2.get(&other).is_none());
+        let mut other = k.clone();
+        other.rsrc1 ^= 1;
+        assert!(s2.get(&other).is_none());
+        let mut other = k.clone();
+        other.common_words[0] ^= 1;
+        assert!(s2.get(&other).is_none());
+        let mut other = k.clone();
+        other.listing.push_str("\ns_nop 0");
+        assert!(s2.get(&other).is_none());
+        let mut other = k.clone();
+        other.decoder.push('2');
+        assert!(s2.get(&other).is_none());
+        let mut other = k.clone();
+        other.wave = 32;
         assert!(s2.get(&other).is_none());
         let mut other = k.clone();
         other.extra = vec![1];
@@ -462,6 +555,7 @@ mod tests {
         s.quarantine(&k, "fault in\nlist 3");
         let s2 = Store::open(Some(d.clone()));
         assert_eq!(s2.quarantined(&k).as_deref(), Some("fault in list 3"));
+        assert!(s2.get_or_lift(&k, || panic!("quarantined program must not lift")).is_err());
         assert!(s2.quarantined(&key(b"yy")).is_none());
         let _ = fs::remove_dir_all(&d);
     }

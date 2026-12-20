@@ -22,6 +22,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -38,7 +39,10 @@ unsigned emit_program(Program* program, std::vector<uint32_t>& code,
                       std::vector<struct aco_symbol>* symbols, bool append_endpgm);
 } // namespace aco
 
+enum class LiftStage { Compute, Pixel, Primitive };
+
 struct LiftIn {
+   LiftStage stage = LiftStage::Compute;
    std::string target;
    std::string listing;
    bool keep_waits = false;
@@ -47,12 +51,16 @@ struct LiftIn {
    bool print_ir = false;
    uint32_t compute_rsrc2 = 0;
    unsigned wave_size = 64;
+   unsigned ngg_user_sgprs = UINT_MAX;
 };
 
 struct LiftOut {
    std::vector<uint32_t> code;
    unsigned vgprs = 0;
    unsigned sgprs = 0;
+   unsigned attr_ring_user_sgpr = UINT_MAX;
+   unsigned host_user_sgprs = 0;
+   unsigned param_exports = 0;
    std::string ir;
 };
 
@@ -77,6 +85,35 @@ struct Line {
    std::vector<std::string> mods;
    unsigned barrier_waits = barrier_all;
 };
+
+struct GraphicsRegisters {
+   // GFX11+ allocates s0..s105 normally; s106/s107 are VCC.
+   std::array<bool, 106> used_s{};
+   unsigned highest_v = 0;
+};
+
+static GraphicsRegisters
+graphics_registers(const std::vector<Line>& code, unsigned reserved_s)
+{
+   GraphicsRegisters regs;
+   std::fill(regs.used_s.begin(), regs.used_s.begin() + std::min<unsigned>(reserved_s, regs.used_s.size()), true);
+   std::regex registers(R"(\b([sv])(?:\[([0-9]+):([0-9]+)\]|([0-9]+)\b))");
+   for (const Line& line : code) {
+      if (line.mn.rfind("s_movrel", 0) == 0 || line.mn.rfind("v_movrel", 0) == 0 ||
+          line.mn.rfind("s_set_gpr_idx", 0) == 0)
+         die("graphics lowering requires provably unused registers");
+      for (const auto& token : line.ops) {
+         for (std::sregex_iterator it(token.begin(), token.end(), registers), end; it != end; ++it) {
+            const auto& m = *it;
+            unsigned lo = std::stoul(m[2].matched ? m[2].str() : m[4].str());
+            unsigned hi = m[3].matched ? std::stoul(m[3].str()) : lo;
+            if (m[1].str()[0] == 'v') regs.highest_v = std::max(regs.highest_v, hi + 1);
+            else for (unsigned r = lo; r <= hi && r < regs.used_s.size(); ++r) regs.used_s[r] = true;
+         }
+      }
+   }
+   return regs;
+}
 
 static unsigned
 guest_barrier_wait(const Line& line)
@@ -226,7 +263,9 @@ lookup(const OpcodeMap& opcode_by_name, std::string mn, bool* vop3, bool* e32)
       mn = a->second;
    /* ACO keeps the VOP3-only forms of old VOP2 opcodes (v_mbcnt_*, v_bcnt_*, v_bfm_b32, ...) as
     * separate "_e64" opcodes; llvm prints those without a suffix */
-   if (!*e32 && opcode_by_name.count(mn + "_e64")) {
+   // Packed RTZ conversion uses the promoted VOP2 encoding on GFX10+;
+   // Mesa retains the separate _e64 opcode only for older targets.
+   if (!*e32 && mn != "v_cvt_pkrtz_f16_f32" && opcode_by_name.count(mn + "_e64")) {
       *vop3 = true;
       mn += "_e64";
    }
@@ -394,7 +433,8 @@ definition(const std::string& t)
  * register range in the final position. ACO models each independently encoded
  * address register as its own operand, with a contiguous tail if necessary. */
 static std::vector<Operand>
-image_addresses(const std::string& token, const Program* program, bool sampled)
+image_addresses(const std::string& token, const Program* program, bool sampled,
+                Builder& bld, unsigned temporary_base)
 {
    std::vector<std::string> names;
    if (!token.empty() && token.front() == '[' && token.back() == ']') {
@@ -408,8 +448,8 @@ image_addresses(const std::string& token, const Program* program, bool sampled)
    unsigned max_addresses = program->dev.max_nsa_vgprs;
    if (program->gfx_level >= GFX11)
       max_addresses += 1 + (program->gfx_level >= GFX12 && !sampled);
-   if (names.empty() || names.size() > max_addresses)
-      die("image address list exceeds target NSA encoding: " + token);
+   if (names.empty())
+      die("empty image address list");
    std::vector<Operand> operands;
    for (unsigned i = 0; i < names.size(); i++) {
       RegTok r;
@@ -417,6 +457,21 @@ image_addresses(const std::string& token, const Program* program, bool sampled)
           (i + 1 < names.size() && r.dwords != 1))
          die("unsupported image address register: " + names[i]);
       operands.emplace_back(r.reg, rc_of(r));
+   }
+   if (names.size() > max_addresses) {
+      // A contiguous VADDR vector is encodable without NSA. Copy the
+      // scattered guest registers in order above all named registers.
+      unsigned width = 0;
+      for (const Operand& src : operands) width += src.size();
+      if (temporary_base == UINT_MAX || width > 16 || temporary_base + width > 256)
+         die("image address list exceeds target NSA encoding: " + token);
+      unsigned next = temporary_base;
+      for (const Operand& src : operands) {
+         for (unsigned i = 0; i < src.size(); ++i)
+            bld.vop1(aco_opcode::v_mov_b32, Definition(PhysReg{256 + next++}, v1),
+                     Operand(PhysReg{src.physReg().reg() + i}, v1));
+      }
+      operands = {Operand(PhysReg{256 + temporary_base}, RegClass(RegType::vgpr, width))};
    }
    return operands;
 }
@@ -603,7 +658,13 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
    info.wave_size = wave_size;
    ac_shader_config config = {};
    std::unique_ptr<Program> program(new Program);
-   init_program(program.get(), compute_cs, &info, &options, &config);
+   const Stage stage = in.stage == LiftStage::Pixel ? fragment_fs :
+                       in.stage == LiftStage::Primitive ? vertex_ngg : compute_cs;
+   if (in.compute_abi && in.stage != LiftStage::Compute)
+      die("compute entry ABI cannot be used for a graphics shader");
+   if (in.stage != LiftStage::Compute && gfx < GFX11)
+      die("graphics lift requires gfx11 or newer");
+   init_program(program.get(), stage, &info, &options, &config);
    program->workgroup_size = UINT_MAX;
    calc_min_waves(program.get());
    program->debug.func = nullptr;
@@ -731,6 +792,254 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       code.insert(code.begin(), prologue.begin(), prologue.end());
    }
 
+   // GFX11+ interpolation loads one vertex parameter per lane. Expand
+   // EXEC to whole quads for the load and interpolation, then restore the
+   // exact guest mask before writing its destination. The temporary result
+   // must not overwrite registers in lanes disabled by the guest instruction.
+   if (in.stage == LiftStage::Pixel && gfx >= GFX11 &&
+       std::any_of(code.begin(), code.end(), [](const Line& l) { return l.mn.rfind("v_interp_", 0) == 0; })) {
+      auto regs = graphics_registers(code, 32);
+      auto& used_s = regs.used_s;
+      unsigned highest_v = regs.highest_v;
+      if (highest_v > 254)
+         die("interpolation requires two unused VGPRs");
+      unsigned save = used_s.size();
+      for (unsigned i = 32; i + 1 < used_s.size(); i += 2) {
+         if (!used_s[i] && !used_s[i + 1]) { save = i; used_s[i] = used_s[i + 1] = true; break; }
+      }
+      auto spare = std::find(used_s.begin() + 32, used_s.end(), false);
+      if (save == used_s.size() || spare == used_s.end())
+         die("interpolation requires unused SGPRs for EXEC and SCC");
+      std::string saved_scc = "s" + std::to_string(spare - used_s.begin());
+      std::string saved_exec = wave_size == 32 ? "s" + std::to_string(save) :
+         "s[" + std::to_string(save) + ":" + std::to_string(save + 1) + "]";
+      std::string exec_name = wave_size == 32 ? "exec_lo" : "exec";
+      std::string bits = wave_size == 32 ? "b32" : "b64";
+      std::string param = "v" + std::to_string(highest_v);
+      std::string result = "v" + std::to_string(highest_v + 1);
+      std::vector<Line> lowered;
+      for (const Line& line : code) {
+         if (line.mn.rfind("v_interp_", 0) != 0) { lowered.push_back(line); continue; }
+         bool p1_half = line.mn == "v_interp_p1ll_f16";
+         bool p2_half = line.mn == "v_interp_p2_f16";
+         bool high = false, clamp = false;
+         int dst_half = -1;
+         for (const auto& mod : line.mods) {
+            if ((p1_half || p2_half) && mod == "high") high = true;
+            else if (p2_half && mod == "clamp") clamp = true;
+            else if (p2_half && (mod == "dst_half:0" || mod == "dst_half:1")) dst_half = mod.back() - '0';
+            else die("unsupported interpolation modifier " + mod);
+         }
+         if (line.ops.size() != (p2_half ? 4u : 3u) || (p2_half && dst_half < 0))
+            die("unsupported interpolation form " + line.mn);
+         bool mov = line.mn.rfind("v_interp_mov_f32", 0) == 0;
+         bool p1 = line.mn.rfind("v_interp_p1_f32", 0) == 0;
+         bool p2 = line.mn.rfind("v_interp_p2_f32", 0) == 0;
+         if (!mov && !p1 && !p2 && !p1_half && !p2_half)
+            die("unsupported interpolation type " + line.mn);
+         auto emit = [&](std::string mn, std::vector<std::string> ops, std::vector<std::string> mods = {}) {
+            lowered.push_back(Line{{}, std::move(mn), std::move(ops), std::move(mods)});
+         };
+         size_t first = lowered.size();
+         emit("s_mov_" + bits, {saved_exec, exec_name});
+         emit("s_cselect_b32", {saved_scc, "1", "0"});
+         emit("s_wqm_" + bits, {exec_name, exec_name});
+         emit("lds_param_load", {param, line.ops[2]});
+         if (mov) {
+            unsigned vertex = line.ops[1] == "p0" ? 0 : line.ops[1] == "p10" ? 1 : line.ops[1] == "p20" ? 2 : 3;
+            if (vertex == 3) die("unknown interpolation vertex " + line.ops[1]);
+            std::string v = std::to_string(vertex);
+            emit("v_mov_b32_dpp", {result, param}, {"quad_perm:["+v+","+v+","+v+","+v+"]", "row_mask:0xf", "bank_mask:0xf"});
+         } else if (p1_half || p2_half) {
+            std::vector<std::string> mods;
+            if (high) mods.push_back(p1_half ? "op_sel:[1,0,1,0]" : "op_sel:[1,0,0,0]");
+            if (clamp) mods.push_back("clamp");
+            emit(p1_half ? "v_interp_p10_f16_f32_inreg" : "v_interp_p2_f16_f32_inreg",
+                 {result, param, line.ops[1], p1_half ? param : line.ops[3]}, std::move(mods));
+         } else {
+            emit(p1 ? "v_interp_p10_f32_inreg" : "v_interp_p2_f32_inreg",
+                 {result, param, line.ops[1], p1 ? param : line.ops[0]});
+         }
+         emit("s_mov_" + bits, {exec_name, saved_exec});
+         if (p2_half) {
+            if (dst_half) emit("v_lshlrev_b32_e64", {result, "16", result});
+            emit("v_bfi_b32", {line.ops[0], dst_half ? "0xffff0000" : "0xffff", result, line.ops[0]});
+         } else {
+            emit("v_mov_b32_e32", {line.ops[0], result});
+         }
+         emit("s_cmp_lg_u32", {saved_scc, "0"});
+         lowered[first].labels = line.labels;
+      }
+      code = std::move(lowered);
+   }
+
+   // Parameter exports become indexed attribute-ring stores on GFX11+.
+   // The backend owns the swizzled V# and supplies it as additional user data.
+   // Preserve the hardware system inputs before guest code reuses s3/s5.
+   auto export_target = [](const Line& line) {
+      if (line.mn != "exp" || line.ops.empty()) return std::string();
+      return line.ops[0].substr(0, line.ops[0].find(' '));
+   };
+   if (in.stage == LiftStage::Primitive &&
+       std::any_of(code.begin(), code.end(), [&](const Line& l) { return export_target(l).rfind("param", 0) == 0; })) {
+      if (in.ngg_user_sgprs == UINT_MAX)
+         die("NGG parameter exports require explicit attribute-ring user data");
+      unsigned user_slot = (in.ngg_user_sgprs + 3) & ~3u;
+      if (user_slot + 4 > 32)
+         die("NGG attribute ring exceeds the hardware user SGPR count");
+      unsigned incoming = 8 + user_slot;
+      auto regs = graphics_registers(code, incoming + 4);
+      if (regs.highest_v > 251)
+         die("NGG attribute stores require five unused VGPRs");
+      unsigned descriptor = regs.used_s.size();
+      for (unsigned s = 32; s + 3 < regs.used_s.size(); s += 4) {
+         if (std::none_of(regs.used_s.begin()+s, regs.used_s.begin()+s+4, [](bool used){return used;})) {
+            descriptor = s;
+            std::fill(regs.used_s.begin()+s, regs.used_s.begin()+s+4, true);
+            break;
+         }
+      }
+      if (descriptor == regs.used_s.size()) die("NGG attribute ring needs four unused SGPRs");
+      std::vector<unsigned> temps;
+      for (unsigned s = 32; s < regs.used_s.size() && temps.size() < 3; ++s)
+         if (!regs.used_s[s]) { temps.push_back(s); regs.used_s[s] = true; }
+      if (temps.size() != 3) die("NGG attribute ring needs three temporary SGPRs");
+      auto sgpr = [](unsigned s) { return "s" + std::to_string(s); };
+      auto pair = [](unsigned s) { return "s[" + std::to_string(s) + ":" + std::to_string(s+1) + "]"; };
+      std::string saved_scc = sgpr(temps[0]), offset = sgpr(temps[1]), wave = sgpr(temps[2]);
+      std::string index = "v" + std::to_string(regs.highest_v);
+      std::string data = "v[" + std::to_string(regs.highest_v+1) + ":" + std::to_string(regs.highest_v+4) + "]";
+      std::string resource = "s[" + std::to_string(descriptor) + ":" + std::to_string(descriptor+3) + "]";
+      unsigned param_count = 0;
+      std::vector<Line> positions;
+      std::array<bool, 256> position_regs{};
+      std::array<bool, 256> overwritten_position_regs{};
+      bool in_export_tail = false;
+      const Line* skip_params = nullptr;
+      const std::string position_label = "native_attr_position";
+      // GFX11 attribute-ring wait bug: finish attribute stores before the
+      // position export. Move only a provably straight-line export tail;
+      // Copy position sources that the remaining tail overwrites at the
+      // original export point. EXEC changes still cannot cross a moved export.
+      for (const Line& line : code) {
+         std::string target = export_target(line);
+         if (target.rfind("pos", 0) == 0) {
+            if (line.ops.size()!=4 || !line.labels.empty() || skip_params) die("position export tail has an entry label or bypass");
+            in_export_tail = true;
+            std::istringstream first(line.ops[0]); std::string name, arg; first >> name >> arg;
+            std::array<std::string,4> names={arg,line.ops[1],line.ops[2],line.ops[3]};
+            for (const auto& n : names) {
+               if (n=="off") continue;
+               RegTok reg; if (!parse_reg(n,&reg) || !reg.vgpr || reg.dwords!=1) die("invalid position export source");
+               position_regs[reg.reg.reg()-256]=true;
+            }
+            positions.push_back(line);
+            continue;
+         }
+         if (target.rfind("param",0)==0) {
+            int64_t slot;
+            if (!in_export_tail || !line.labels.empty() || line.ops.size()!=4 || !line.mods.empty() ||
+                !parse_int(target.substr(5), &slot) || slot<0 || slot>31)
+               die("attribute export is outside a simple position/parameter tail");
+            param_count=std::max(param_count,(unsigned)slot+1);
+            continue;
+         }
+         if (!in_export_tail || line.mn=="s_endpgm") continue;
+         // A scalar branch may skip the remaining parameter stores but must
+         // still execute the position exports moved below them. Redirect only
+         // this branch; earlier whole-tail bypasses retain the terminal label.
+         if (!skip_params && line.labels.empty() && line.ops.size() == 1 &&
+             (line.mn == "s_cbranch_scc0" || line.mn == "s_cbranch_scc1") &&
+             std::find(code.back().labels.begin(), code.back().labels.end(), line.ops[0]) != code.back().labels.end()) {
+            skip_params = &line;
+            continue;
+         }
+         if (!line.labels.empty() || line.mn.rfind("v_",0)!=0 || line.mn.rfind("v_cmpx",0)==0 || line.ops.empty())
+            die("attribute export tail contains control flow or EXEC changes");
+         RegTok def;
+         if (!parse_reg(line.ops[0], &def))
+            die("attribute export tail has an unproved definition");
+         if (!def.vgpr) {
+            // Non-X VALU compares only set the named scalar condition mask.
+            // They do not change EXEC or any position VGPR.
+            if (line.mn.rfind("v_cmp", 0) != 0 || def.reg == exec)
+               die("attribute export tail has an unproved scalar definition");
+            continue;
+         }
+         for (unsigned i=def.reg.reg()-256; i<def.reg.reg()-256+def.dwords; ++i)
+            if (position_regs[i]) overwritten_position_regs[i] = true;
+      }
+      if (positions.empty() || !param_count || code.back().mn!="s_endpgm" ||
+          std::count_if(code.begin(),code.end(),[](const Line& l){return l.mn=="s_endpgm";})!=1)
+         die("unsupported NGG attribute export control flow");
+      std::vector<Line> lowered;
+      auto emit = [&](std::string mn, std::vector<std::string> ops, std::vector<std::string> mods = {}) {
+         lowered.push_back(Line{{}, std::move(mn), std::move(ops), std::move(mods)});
+      };
+      emit("s_cselect_b32", {saved_scc,"1","0"});
+      emit("s_mov_b64", {pair(descriptor), pair(incoming)});
+      emit("s_mov_b64", {pair(descriptor+2), pair(incoming+2)});
+      emit("s_bfe_u32", {offset,"s5","0xf0000"});
+      emit("s_lshl_b32", {offset,offset,"9"});
+      emit("s_bfe_u32", {wave,"s3","0x40018"});
+      emit("s_lshl_b32", {wave,wave,wave_size==64?"6":"5"});
+      emit("s_cmp_lg_u32", {saved_scc,"0"});
+      positions.clear();
+      unsigned position_temp = regs.highest_v + 5;
+      for (const Line& line : code) {
+         std::string target=export_target(line);
+         if (target.rfind("pos",0)==0) {
+            Line saved = line;
+            std::istringstream first(line.ops[0]);
+            std::string name, arg;
+            first >> name >> arg;
+            std::array<std::string, 4> operands = {arg, line.ops[1], line.ops[2], line.ops[3]};
+            for (auto& operand : operands) {
+               if (operand == "off") continue;
+               RegTok reg;
+               if (!parse_reg(operand, &reg) || !reg.vgpr || reg.dwords != 1)
+                  die("invalid position export source");
+               if (!overwritten_position_regs[reg.reg.reg() - 256]) continue;
+               if (position_temp >= 256) die("position export snapshot needs unused VGPRs");
+               std::string copy = "v" + std::to_string(position_temp++);
+               emit("v_mov_b32_e32", {copy, operand});
+               operand = std::move(copy);
+            }
+            saved.ops = {name + " " + operands[0], operands[1], operands[2], operands[3]};
+            positions.push_back(std::move(saved));
+            continue;
+         }
+         if (target.rfind("param",0)==0) {
+            unsigned slot=std::stoul(target.substr(5));
+            std::istringstream first(line.ops[0]);std::string name,arg;first>>name>>arg;
+            std::array<std::string,4> names={arg,line.ops[1],line.ops[2],line.ops[3]};
+            emit("v_mbcnt_lo_u32_b32_e64", {index,"-1",wave});
+            if (wave_size==64) emit("v_mbcnt_hi_u32_b32_e64", {index,"-1",index});
+            for (unsigned i=0;i<4;++i)
+               emit("v_mov_b32_e32", {"v"+std::to_string(regs.highest_v+1+i), names[i]=="off"?"0":names[i]});
+            emit("buffer_store_dwordx4", {data,index,resource,offset}, {"idxen","offset:"+std::to_string(slot*16),"glc"});
+            continue;
+         }
+         if (&line == skip_params) {
+            lowered.push_back(line);
+            lowered.back().ops[0] = position_label;
+            continue;
+         }
+         if (line.mn=="s_endpgm") {
+            // Preserve labels on END_PGM itself: earlier branches which
+            // skipped the guest export tail must skip the moved tail too.
+            emit("s_attr_ring_wait", {});
+            if (skip_params) lowered.back().labels.push_back(position_label);
+            lowered.insert(lowered.end(),positions.begin(),positions.end());
+         }
+         lowered.push_back(line);
+      }
+      code=std::move(lowered);
+      result.attr_ring_user_sgpr=user_slot;
+      result.host_user_sgprs=user_slot+4;
+      result.param_exports=param_count;
+   }
+
    // For BVH repacking, no named register in the program may overlap copies.
    // Relative VGPR arrays have no named bound, so scattered repacks refuse them.
    unsigned guest_vgprs = 0;
@@ -752,6 +1061,19 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             }
          }
       }
+   }
+
+   unsigned image_temporary_base = UINT_MAX;
+   if (in.stage != LiftStage::Compute && gfx >= GFX11 &&
+       std::any_of(code.begin(), code.end(), [&](const Line& line) {
+          if (line.mn.rfind("image_", 0) != 0 || line.mn.rfind("image_bvh", 0) == 0 || line.ops.size() < 3)
+             return false;
+          const bool sampled = line.ops.size() > 3 || line.mn == "image_msaa_load";
+          unsigned max_addresses = program->dev.max_nsa_vgprs + 1 + (gfx >= GFX12 && !sampled);
+          return std::count(line.ops[1].begin(), line.ops[1].end(), ',') + 1 > max_addresses;
+       })) {
+      image_temporary_base = graphics_registers(code, 0).highest_v;
+      if (guest_vgprs) image_temporary_base = std::max(image_temporary_base, guest_vgprs);
    }
 
    /* blocks: leaders at labels, after branches and s_endpgm */
@@ -784,6 +1106,12 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             bld.sopp(aco_opcode::s_endpgm);
             continue;
          }
+         if (l.mn == "s_attr_ring_wait") {
+            wait_imm wait;
+            wait.vs = 0;
+            wait.build_waitcnt(bld);
+            continue;
+         }
          if (l.mn == "s_barrier") {
             // The guest can use this as the workgroup rendezvous after its
             // own waitcnts. Preserve an uninterrupted, recognized sequence of
@@ -809,6 +1137,82 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
                wait.build_waitcnt(bld);
                bld.sopp(aco_opcode::s_barrier);
             }
+            continue;
+         }
+         if (l.mn == "exp") {
+            if (in.stage == LiftStage::Compute || l.ops.size() != 4)
+               die("invalid graphics export form");
+            std::istringstream first(l.ops[0]);
+            std::string target, source;
+            first >> target >> source;
+            if (source.empty())
+               die("missing first export operand");
+            unsigned dest;
+            if (target == "null")
+               dest = gfx >= GFX11 ? 0 : 9;
+            else if (target == "mrtz")
+               dest = 8;
+            else if (target == "prim")
+               dest = 20;
+            else if (target.rfind("mrt", 0) == 0 || target.rfind("pos", 0) == 0 ||
+                     target.rfind("param", 0) == 0) {
+               const bool param = target.rfind("param", 0) == 0;
+               const bool pos = target.rfind("pos", 0) == 0;
+               int64_t index;
+               if (!parse_int(target.substr(param ? 5 : 3), &index) || index < 0 ||
+                   index > (param ? 31 : pos ? 3 : 7))
+                  die("invalid export target " + target);
+               if (param && gfx >= GFX11)
+                  die("NGG parameter export requires attribute-ring lowering");
+               dest = (param ? 32 : pos ? 12 : 0) + index;
+            } else {
+               die("unknown export target " + target);
+            }
+            if ((in.stage == LiftStage::Pixel && dest > 9) ||
+                (in.stage == LiftStage::Primitive && dest < 12))
+               die("export target does not belong to the shader stage");
+            std::array<std::string, 4> names = {source, l.ops[1], l.ops[2], l.ops[3]};
+            bool done = false, compressed = false, vm = false;
+            for (const std::string& mod : l.mods) {
+               if (mod == "done") done = true;
+               else if (mod == "compr") compressed = true;
+               else if (mod == "vm") vm = true;
+               else die("unknown guest export modifier " + mod);
+            }
+            if (compressed && dest > 8)
+               die("compressed non-pixel export");
+            // LLVM prints a compressed pair twice. On GFX11+ the packed
+            // pair lives in one export operand and the pair's mask is one bit.
+            if (compressed && gfx >= GFX11) {
+               if (names[0] != names[1] || names[2] != names[3])
+                  die("partial compressed export pair is unsupported");
+               names = {names[0], names[2], "off", "off"};
+               compressed = false;
+            }
+            Instruction* exp = create_instruction(aco_opcode::exp, Format::EXP, 4, 0);
+            unsigned mask = 0;
+            for (unsigned channel = 0; channel < 4; ++channel) {
+               if (names[channel] == "off") {
+                  exp->operands[channel] = Operand(v1);
+               } else {
+                  Mods mods;
+                  exp->operands[channel] = operand(names[channel], 4, &mods);
+                  if (exp->operands[channel].isConstant() ||
+                      exp->operands[channel].physReg() < 256)
+                     die("export operand is not a VGPR");
+                  mask |= 1 << channel;
+               }
+            }
+            exp->exp().dest = dest;
+            exp->exp().enabled_mask = mask;
+            exp->exp().done = done;
+            exp->exp().compressed = compressed;
+            exp->exp().valid_mask = vm;
+            if (in.stage == LiftStage::Pixel)
+               program->has_color_exports = true;
+            if (done && (in.stage == LiftStage::Pixel || (dest >= 12 && dest <= 15)))
+               block.kind |= block_kind_export_end;
+            block.instructions.emplace_back(exp);
             continue;
          }
          if (is_branch(l.mn)) {
@@ -843,6 +1247,26 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             fmt = (Format)((uint32_t)fmt | (uint32_t)Format::DPP16);
          instr_class cls = instr_info.classes[(int)op];
          (void)cls;
+         if (fmt == Format::LDSDIR) {
+            if (in.stage != LiftStage::Pixel || l.mn != "lds_param_load" || l.ops.size() != 2)
+               die("unsupported LDS parameter load form");
+            unsigned attr;
+            char component, trailing;
+            if (sscanf(l.ops[1].c_str(), "attr%u.%c%c", &attr, &component, &trailing) != 2 || attr >= 64)
+               die("invalid interpolation attribute " + l.ops[1]);
+            const char* channels = "xyzw";
+            const char* channel = strchr(channels, component);
+            if (!channel) die("invalid interpolation channel");
+            Instruction* load = create_instruction(op, Format::LDSDIR, 1, 1);
+            load->operands[0] = Operand(m0, s1);
+            load->definitions[0] = definition(l.ops[0]);
+            load->ldsdir().attr = attr;
+            load->ldsdir().attr_chan = channel - channels;
+            load->ldsdir().wait_vdst = 0;
+            load->ldsdir().wait_vsrc = 0;
+            block.instructions.emplace_back(load);
+            continue;
+         }
          if (fmt == Format::SMEM) {
             /* s_load_dwordxN sdst, sbase, offset   |   s_buffer_load sdst, srsrc, soffset|imm [offset:N] */
             bool has_def = l.mn.find("load") != std::string::npos;
@@ -898,7 +1322,7 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             bool sampled = l.ops.size() > 3 || op == aco_opcode::image_msaa_load;
             bool bvh = l.mn.rfind("image_bvh", 0) == 0;
             auto addresses = bvh ? bvh_addresses(l, program.get(), bld, guest_vgprs, indexed_vgprs)
-                                 : image_addresses(l.ops[1], program.get(), sampled);
+                                 : image_addresses(l.ops[1], program.get(), sampled, bld, image_temporary_base);
             Instruction* in = create_instruction(op, Format::MIMG, 3 + addresses.size(), def ? 1 : 0);
             in->operands[0] = operand(l.ops[2], 32, &mm);
             in->operands[1] = l.ops.size() > 3 ? operand(l.ops[3], 16, &mm) : Operand(s4);
@@ -1105,8 +1529,14 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          if (fmt == Format::SOPP) {
             /* s_nop N, s_inst_prefetch/s_set_inst_prefetch_distance, s_sleep ... */
             int64_t v = 0;
-            if (!l.ops.empty())
-               parse_int(l.ops[0], &v);
+            if (!l.ops.empty()) {
+               if (in.stage == LiftStage::Primitive && op == aco_opcode::s_sendmsg &&
+                   l.ops[0] == "sendmsg(MSG_GS_ALLOC_REQ)") {
+                  v = sendmsg_gs_alloc_req;
+               } else if (!parse_int(l.ops[0], &v) && in.stage != LiftStage::Compute) {
+                  die("unknown graphics SOPP operand " + l.ops[0]);
+               }
+            }
             if (op == aco_opcode::s_inst_prefetch)
                continue;
             bld.sopp(op, (uint32_t)v);
@@ -1241,6 +1671,20 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
                   }
                   p += 2;
                }
+            } else if (m.rfind("neg_lo:[", 0) == 0 || m.rfind("neg_hi:[", 0) == 0) {
+               if (!in->isVOP3P()) die("packed negation on non-VOP3P " + l.mn);
+               const bool high = m[4] == 'h';
+               if (m.back() != ']') die("bad packed negation " + m);
+               std::stringstream values(m.substr(8, m.size() - 9));
+               std::string bit;
+               unsigned k = 0;
+               while (std::getline(values, bit, ',')) {
+                  if (k >= 3 || (bit != "0" && bit != "1")) die("bad packed negation " + m);
+                  if (high) in->valu().neg_hi[k] = bit == "1";
+                  else in->valu().neg_lo[k] = bit == "1";
+                  ++k;
+               }
+               if (!k) die("empty packed negation " + m);
             } else if (dpp && m.rfind("row_shr:", 0) == 0) {
                in->dpp16().dpp_ctrl = 0x110 | strtoul(m.c_str() + 8, nullptr, 0);
             } else if (dpp && m.rfind("row_shl:", 0) == 0) {
@@ -1360,6 +1804,11 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       if ((block.kind & block_kind_loop_latch) && !(block.kind & block_kind_loop_header))
          block.kind &= ~block_kind_loop_latch;
    }
+   if (in.stage == LiftStage::Primitive &&
+       std::none_of(program->blocks.begin(), program->blocks.end(), [](const Block& block) {
+          return block.kind & block_kind_export_end;
+       }))
+      die("NGG shader lacks a completed position export");
    unsigned exec_size = emit_program(program.get(), result.code, nullptr, false);
    result.vgprs = max_v;
    result.sgprs = program->config->num_sgprs;
@@ -1426,7 +1875,7 @@ main(int argc, char** argv)
 {
    try {
       if (argc < 4)
-         die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX] [--wave-size=32|64]");
+         die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX] [--wave-size=32|64] [--stage=cs|ps|ngg] [--ngg-user-sgprs=N]");
       LiftIn in;
       in.target = argv[1];
       in.print_ir = getenv("ACO_LIFT_PRINT") != nullptr;
@@ -1435,10 +1884,21 @@ main(int argc, char** argv)
             in.keep_waits = true;
          else if (!strcmp(argv[i], "--no-delay-alu"))
             in.delay_alu = false;
+         else if (!strcmp(argv[i], "--stage=ps"))
+            in.stage = LiftStage::Pixel;
+         else if (!strcmp(argv[i], "--stage=ngg"))
+            in.stage = LiftStage::Primitive;
+         else if (!strcmp(argv[i], "--stage=cs"))
+            in.stage = LiftStage::Compute;
          else if (!strcmp(argv[i], "--wave-size=32"))
             in.wave_size = 32;
          else if (!strcmp(argv[i], "--wave-size=64"))
             in.wave_size = 64;
+         else if (!strncmp(argv[i], "--ngg-user-sgprs=", 17)) {
+            int64_t n;
+            if (!parse_int(argv[i]+17,&n) || n<0 || n>32) die("invalid NGG guest user SGPR count");
+            in.ngg_user_sgprs=(unsigned)n;
+         }
          else if (!strncmp(argv[i], "--compute-rsrc2=", 16)) {
             int64_t n;
             if (!parse_int(argv[i] + 16, &n) || n < 0 || n > UINT32_MAX)
@@ -1468,6 +1928,8 @@ main(int argc, char** argv)
       if (!code.write(reinterpret_cast<const char*>(out.code.data()), out.code.size() * sizeof(uint32_t)))
          die("cannot write output");
       printf("vgprs %u\n", out.vgprs);
+      if (out.attr_ring_user_sgpr != UINT_MAX)
+         printf("attr_ring_user_sgpr %u host_user_sgprs %u param_exports %u\n", out.attr_ring_user_sgpr, out.host_user_sgprs, out.param_exports);
       return 0;
    } catch (const std::exception& e) {
       fprintf(stderr, "aco_lift: %s\n", e.what());
