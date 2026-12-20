@@ -5277,6 +5277,7 @@ pub struct Export {
     depth_lease: Option<DepthLease>,
     sampled: Vec<SampledLease>,
     dcc_meta: Option<u64>,
+    pending_release: Option<super::vk::image_export::PendingRelease>,
     ranges: Vec<super::vk::image_export::ExternalRange>,
     cache: parking_lot::MutexGuard<'static, Option<Images>>,
     key: ImageKey,
@@ -5343,7 +5344,7 @@ pub unsafe fn export_with_span(guest_va: u64, guest_span: u64) -> Option<Export>
 /// imports until the handback completes. Keep the lease on this thread.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample]) -> Option<Export> {
-    unsafe { export_draw_with_depth(guest_va, guest_span, samples, None) }
+    unsafe { export_draw_inner(guest_va, guest_span, samples, None, None) }
 }
 
 /// As export_draw, with an optional single-layer depth/stencil target sharing the transaction.
@@ -5353,6 +5354,33 @@ pub unsafe fn export_draw(guest_va: u64, guest_span: u64, samples: &[PreparedNat
 /// The native side must validate the exported BO's plain depth layout and both plane offsets.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], depth_request: Option<NativeDepthRequest>) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, depth_request, None) }
+}
+
+/// Like export_draw, but the caller has sealed all earlier work and proven its final
+/// batch point was submitted to the main Vulkan queue. The returned ready point may
+/// still be unsignalled. The native submission must wait on it before accessing images.
+///
+/// # Safety
+/// The same routing exclusion as export_draw is required, including presentation. No
+/// new Vulkan recording or submission may start until cancel/native_wrote completes.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_queued(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], submitted_point: u64) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, None, Some(submitted_point)) }
+}
+
+/// Queued release with optional depth/stencil sharing the same ownership transaction.
+///
+/// # Safety
+/// Satisfy the routing and native layout contracts of both export_draw_queued and
+/// export_draw_with_depth, including the full guest depth and stencil ranges.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_with_depth_queued(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], depth_request: Option<NativeDepthRequest>, submitted_point: u64) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, depth_request, Some(submitted_point)) }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Option<Export> {
     use std::sync::atomic::Ordering;
     use hal::Backend;
     let c = super::vk::try_ctx()?;
@@ -5360,8 +5388,10 @@ pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[
         return None;
     }
     let point = super::exec::next_seq().saturating_sub(1);
-    if super::exec::completed_seq() < point {
-        return None;
+    match queued {
+        Some(submitted) if submitted == point && super::exec::queued_image_handoff_ready(point) => {},
+        None if super::exec::completed_seq() >= point => {},
+        _ => return None,
     }
     let repage = crate::mem::repage_seq();
     let cache = IMAGES.try_lock_for(std::time::Duration::from_millis(5))?;
@@ -5379,7 +5409,7 @@ pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[
         return None;
     }
     // Image-cache uploads outside batch completion must also be finished.
-    if im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)) || super::exec::next_seq().saturating_sub(1) != point {
+    if im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)) || super::exec::next_seq().saturating_sub(1) != point || super::exec::DEVICE_LOST.load(Ordering::Relaxed) {
         return None;
     }
     let backing = super::vk::image_export::backing(c, img.image, img.mem)?;
@@ -5494,8 +5524,14 @@ pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[
         (Some(NativeDepthExport { guest: request, backing: backed, vk_format: hal::vulkan::format(dk.format), extent: [dk.width, dk.height], depth_descriptor: depth_desc, stencil_descriptor: stencil_desc, stencil_offset }), Some(DepthLease { key: dk, request }))
     } else { (None, None) };
     super::vk::image_export::set_active(true);
-    let ready = match super::vk::image_export::release_many(c, &ranges) {
-        Ok(fd) => (fd, 1),
+    let release = if queued.is_some() {
+        let wait = if super::exec::completed_seq() < point { point } else { 0 };
+        super::vk::image_export::release_many_queued(c, &ranges, wait).map(|(fd, pending)| (fd, Some(pending)))
+    } else {
+        super::vk::image_export::release_many(c, &ranges).map(|fd| (fd, None))
+    };
+    let (ready, pending_release) = match release {
+        Ok((fd, pending)) => ((fd, 1), pending),
         Err(e) => {
             super::vk::image_export::set_active(false);
             crate::warn!("image export: release failed: {e}");
@@ -5503,7 +5539,7 @@ pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[
         }
     };
     super::vk::image_export::note_export();
-    Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, depth, depth_lease, sampled, dcc_meta: None, ranges, cache, key, span, repage, finished: false })
+    Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, key, span, repage, finished: false })
 }
 
 /// Outcome of a completed native write. In either case the external acquire is finished.
@@ -5597,10 +5633,12 @@ impl Export {
         true
     }
 
-    fn acquire(&self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
+    fn acquire(&mut self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
         use std::sync::atomic::Ordering;
         if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost during image handoff".into()); }
-        super::vk::image_export::acquire_many(super::vk::ctx(), &self.ranges, syncobj, point)?;
+        let c = super::vk::ctx();
+        super::vk::image_export::acquire_many(c, &self.ranges, syncobj, point)?;
+        if let Some(release) = self.pending_release.take() { release.finish(c)?; }
         Ok(())
     }
 
@@ -14565,6 +14603,64 @@ mod export_lease_tests {
         assert!(!super::super::vk::image_export::active());
         assert_ne!(filled_slot(surface.meta).load(std::sync::atomic::Ordering::Acquire), surface.meta);
         assert!(IMAGES.lock().as_ref().unwrap().metas_unknown(&[surface.meta]));
+    }
+
+    #[test]
+    #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn queued_release_does_not_wait_for_gpu_completion() {
+        use ash::vk;
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        let c = super::super::vk::ctx();
+        let (image, format) = with(|im| {
+            let key = im.by_base[&target][0];
+            (im.map[&key].image, key.format)
+        });
+        let mut exec = super::super::exec::Exec::new("native-release-test").unwrap();
+        exec.record_queued_handoff_test_clear(image, format);
+        let before = super::super::exec::next_seq().saturating_sub(1);
+        let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let blocker = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) }.unwrap();
+        c.submit_timeline(false, &[], &[(blocker, 1, vk::PipelineStageFlags2::ALL_COMMANDS)], &[], vk::Fence::null()).unwrap();
+        exec.submit_for("native-release-test");
+        let point = super::super::exec::next_seq().saturating_sub(1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while super::super::exec::submitted_seq() < point && std::time::Instant::now() < deadline { std::thread::yield_now(); }
+        let submitted_outstanding = point > before && super::super::exec::submitted_seq() >= point && super::super::exec::completed_seq() < point;
+        // The real translated batch cannot finish until this thread signals blocker.
+        let lease = if submitted_outstanding {
+            unsafe { export_draw_queued(target, crate::mem::PAGE, &[], point) }
+        } else { None };
+        unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(blocker).value(1)) }.unwrap();
+        assert!(submitted_outstanding, "actual submitted, incomplete batch");
+        let lease = lease.expect("queued release before prior queue work completes");
+        assert!(lease.pending_release.is_some());
+        unsafe { lease.cancel() }.unwrap();
+        unsafe { c.device.destroy_semaphore(blocker, None) };
+        super::super::exec::wait_done(point);
+        assert!(!super::super::vk::image_export::active());
+        assert!(IMAGES.try_lock().is_some());
+
+        // A real batch with a deferred CPU effect must not take the queued path, even
+        // when its GPU commands have already been handed to Vulkan.
+        let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let blocker = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) }.unwrap();
+        c.submit_timeline(false, &[], &[(blocker, 1, vk::PipelineStageFlags2::ALL_COMMANDS)], &[], vk::Fence::null()).unwrap();
+        exec.record_queued_handoff_test_clear(image, format);
+        let effect = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed = effect.clone();
+        let point = exec.after_gpu(Box::new(move || completed.store(true, std::sync::atomic::Ordering::Release)), None, false).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while super::super::exec::submitted_seq() < point && std::time::Instant::now() < deadline { std::thread::yield_now(); }
+        let submitted_outstanding = super::super::exec::submitted_seq() >= point && super::super::exec::completed_seq() < point;
+        let unexpected = unsafe { export_draw_queued(target, crate::mem::PAGE, &[], point) };
+        let refused = unexpected.is_none();
+        unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(blocker).value(1)) }.unwrap();
+        if let Some(lease) = unexpected { unsafe { lease.cancel() }.unwrap(); }
+        super::super::exec::wait_done(point);
+        unsafe { c.device.destroy_semaphore(blocker, None) };
+        assert!(submitted_outstanding && refused);
+        assert!(effect.load(std::sync::atomic::Ordering::Acquire));
     }
 
 }
