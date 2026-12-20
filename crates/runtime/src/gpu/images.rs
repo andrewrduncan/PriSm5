@@ -14209,8 +14209,10 @@ mod export_lease_tests {
         crate::mem::reserve_guest_range().unwrap();
         let target = prepare();
         let mut samples = Vec::new();
+        let mut mappings = Vec::new();
         // Captured DeS material textures: 2048x2048, 12 mips, including a BC7 base-mip-3 view.
-        for (i, format) in [170, 175, 181, 182].into_iter().enumerate() {
+        let formats = [(170, hal::Format::BC1_RGBA_SRGB_BLOCK, 110), (175, hal::Format::BC4_UNORM_BLOCK, 115), (181, hal::Format::BC7_UNORM_BLOCK, 121), (182, hal::Format::BC7_SRGB_BLOCK, 122)];
+        for (i, (format, expected, _)) in formats.into_iter().enumerate() {
             let mut tex = Tsharp::decode(&[0; 8]);
             tex.base = crate::mem::GUEST_BASE + 0x0200_0000 + i as u64 * 0x0100_0000;
             tex.format = format;
@@ -14225,29 +14227,45 @@ mod export_lease_tests {
             let size = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(tex.base, size, crate::mem::VmaKind::Internal, prot, 0, 0, "native BC format fixture").unwrap();
+            mappings.push((tex.base, size));
             unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x40, size as usize) };
             assert!(prepare_native_sample(&tex, None).is_none());
             let first = prepare_native_sample(&tex, None).expect("whole-chain CPU sample");
             tex.base_level = 3;
             let mip = prepare_native_sample(&tex, None).expect("captured nonzero base-mip view");
             assert_eq!(first.id, mip.id);
+            assert_eq!(first.key.format, expected);
+            assert_eq!(mip.key.format, expected);
             samples.extend([first, mip]);
         }
         let lease = unsafe { export_draw(target, crate::mem::PAGE, &samples) }.unwrap();
-        assert_eq!(lease.sampled_backings.len(), 4);
-        assert_eq!(lease.sampled_views.len(), 8);
+        let allocations = lease.sampled_backings.len();
+        let views: Vec<_> = lease.sampled_views.iter().map(|v| (v.backing, v.descriptor.clone(), v.allocation_descriptor.clone())).collect();
+        unsafe { lease.cancel() }.unwrap();
+        for (base, size) in mappings {
+            crate::mem::MEM.lock().unmap_range(base, base + size);
+        }
+        assert!(!super::super::vk::image_export::active());
+        assert_eq!(allocations, 4);
+        assert_eq!(views.len(), 8);
         let words = |bytes: &[u8]| -> [u32; 8] { std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap())) };
-        for pair in lease.sampled_views.chunks_exact(2) {
-            assert_eq!(pair[0].backing, pair[1].backing);
-            let a = words(&pair[0].descriptor);
-            let b = words(&pair[1].descriptor);
+        // SQ_IMG_RSRC_WORD1/2/3 fields in Mesa's gfx11-rsrc.json.
+        for (pair, (_, _, hardware_format)) in views.chunks_exact(2).zip(formats) {
+            assert_eq!(pair[0].0, pair[1].0);
+            let a = words(&pair[0].1);
+            let b = words(&pair[1].1);
+            for (d, first_mip) in [(a, 0), (b, 3)] {
+                assert_eq!((d[1] >> 20) & 0xff, hardware_format);
+                assert_eq!(((d[1] >> 30) | ((d[2] & 0xfff) << 2)) + 1, 2048);
+                assert_eq!(((d[2] >> 14) & 0x3fff) + 1, 2048);
+                assert_eq!((d[3] >> 12) & 0xf, first_mip);
+                assert_eq!((d[3] >> 16) & 0xf, 11);
+            }
             assert_eq!(a[0], b[0]);
             assert_eq!(a[1] & 0xff, b[1] & 0xff);
-            assert_ne!(a, b);
-            assert_eq!(pair[0].allocation_descriptor, pair[1].allocation_descriptor);
-            eprintln!("BC sampled allocation {}: {:?}, mip3 {:?}", pair[0].backing, a, b);
+            assert_eq!(pair[0].2, pair[1].2);
+            eprintln!("BC sampled allocation {}: {:08x?}, mip3 {:08x?}", pair[0].0, a, b);
         }
-        unsafe { lease.cancel() }.unwrap();
     }
 
 }
