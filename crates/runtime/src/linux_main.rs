@@ -162,6 +162,7 @@ fn run() -> Result<(), String> {
     let mut compile_bench: Option<Vec<String>> = None;
     let mut run_dispatch: Option<PathBuf> = None;
     let mut conformance = false;
+    let mut translation_corpus: Option<PathBuf> = None;
     let mut bvh_check = None;
     let mut dispatch_bench = false;
     let mut prepare = None;
@@ -188,6 +189,7 @@ fn run() -> Result<(), String> {
                 compile_bench = Some(v);
             }
             Some("--conformance") => conformance = true,
+            Some("--translation-corpus") => translation_corpus = Some(PathBuf::from(args.next().ok_or("--translation-corpus needs an output file")?)),
             Some("--dispatch-bench") => dispatch_bench = true,
             Some("--bvh-check") => bvh_check = Some(args.next().and_then(|s| s.to_str().and_then(|s| s.parse::<u32>().ok())).filter(|&n| n > 0 && n <= 10_000).ok_or("--bvh-check needs 1..10000 rounds")?),
             Some("--run-dispatch") => run_dispatch = Some(PathBuf::from(args.next().ok_or("--run-dispatch needs a request directory")?)),
@@ -225,7 +227,7 @@ fn run() -> Result<(), String> {
             Some("--write-watch-check") => write_watch_check = true,
             Some("--load-only") => load_only = true,
             Some("--help" | "-h") => {
-                println!("prism5 --app <game-folder> [--offscreen | --headless] [--load-only]\n--offscreen renders and captures game flips without a visible window, swapchain or audio.\n--headless disables GPU execution and audio. Set DSPORT_HOME outside the game tree.\n--run-seconds N bounds execution; --relay-newgame enables isolated self-play; --relay-continue loads its existing saves.\n--prepare-shaders N compiles every shader the translation store knows on N threads (resumable; status in <root>/status.txt).\n--prepare-tour adds the isolated new game and the full level tour (games whose profile has one).\n--prepare-seconds N bounds that invocation (default 14400); --prepare-root DIR keeps its state (default <cache>/prepare/linux-full); rerun to resume interrupted work.\n--pb-check write|read|probe checks cross-process pipeline store reuse.\n--precompile-all N compiles known shader specs without self-play.\n--compile-bench MIN MAX times the learned compute programs\' translations and pipeline compiles (DS_CB_* switches).\n--run-dispatch DIR runs single compute dispatches through the GPU path from request files in DIR (external conformance suites; gpu::rundispatch).\n--conformance runs PriSm5's conformance cases (rdna::conformance) on the GPU.\n--bvh-check N compares ray tests by the card's instruction, in arithmetic and interpreted, N rounds of random rays (rdna::conformance::rays).\n--platform-check tests a hidden SDL/Vulkan surface; --audio-check queues silence.\n--write-watch-check exercises exact CPU dirty tracking without a GPU.\n--scatter-check <local-fixture> <output-dir> runs only the isolated fog shader diagnostic.\n--control <file> runs the control lines appended to the file; --rpc <socket> (or DS_LINUX_RPC) serves them and queries as JSON-RPC 2.0 (docs/linux-control.md).");
+                println!("prism5 --app <game-folder> [--offscreen | --headless] [--load-only]\n--offscreen renders and captures game flips without a visible window, swapchain or audio.\n--headless disables GPU execution and audio. Set DSPORT_HOME outside the game tree.\n--run-seconds N bounds execution; --relay-newgame enables isolated self-play; --relay-continue loads its existing saves.\n--prepare-shaders N compiles every shader the translation store knows on N threads (resumable; status in <root>/status.txt).\n--prepare-tour adds the isolated new game and the full level tour (games whose profile has one).\n--prepare-seconds N bounds that invocation (default 14400); --prepare-root DIR keeps its state (default <cache>/prepare/linux-full); rerun to resume interrupted work.\n--pb-check write|read|probe checks cross-process pipeline store reuse.\n--precompile-all N compiles known shader specs without self-play.\n--compile-bench MIN MAX times the learned compute programs\' translations and pipeline compiles (DS_CB_* switches).\n--run-dispatch DIR runs single compute dispatches through the GPU path from request files in DIR (external conformance suites; gpu::rundispatch).\n--conformance runs PriSm5's conformance cases (rdna::conformance) on the GPU.\n--translation-corpus FILE translates every learned shader spec afresh and writes their SPIR-V hashes, sorted (the reorganisation's golden check).\n--bvh-check N compares ray tests by the card's instruction, in arithmetic and interpreted, N rounds of random rays (rdna::conformance::rays).\n--platform-check tests a hidden SDL/Vulkan surface; --audio-check queues silence.\n--write-watch-check exercises exact CPU dirty tracking without a GPU.\n--scatter-check <local-fixture> <output-dir> runs only the isolated fog shader diagnostic.\n--control <file> runs the control lines appended to the file; --rpc <socket> (or DS_LINUX_RPC) serves them and queries as JSON-RPC 2.0 (docs/linux-control.md).");
                 return Ok(());
             }
             _ => return Err(format!("unknown argument {}", arg.to_string_lossy())),
@@ -272,7 +274,8 @@ fn run() -> Result<(), String> {
     if precompile.is_some() && (headless || load_only || relay) { return Err("--precompile-all requires the GPU and cannot be combined with --headless, --load-only or --relay-newgame".into()); }
     if compile_bench.is_some() && (headless || load_only || relay || precompile.is_some()) { return Err("--compile-bench requires the GPU and runs alone".into()); }
     if (run_dispatch.is_some() || conformance || bvh_check.is_some() || dispatch_bench) && (headless || load_only || relay || precompile.is_some() || compile_bench.is_some()) { return Err("--run-dispatch, --conformance, --bvh-check and --dispatch-bench require the GPU and run alone".into()); }
-    if precompile.is_some() || pb_check.is_some() || compile_bench.is_some() || run_dispatch.is_some() || conformance || bvh_check.is_some() || dispatch_bench { offscreen = true; }
+    if translation_corpus.is_some() && (headless || load_only || relay || precompile.is_some() || compile_bench.is_some() || run_dispatch.is_some() || conformance) { return Err("--translation-corpus requires the GPU and runs alone".into()); }
+    if precompile.is_some() || pb_check.is_some() || compile_bench.is_some() || run_dispatch.is_some() || conformance || bvh_check.is_some() || dispatch_bench || translation_corpus.is_some() { offscreen = true; }
     if offscreen && headless { return Err("--offscreen and --headless are mutually exclusive".into()); }
     if offscreen { unsafe { std::env::set_var("DS_LINUX_HIDDEN", "1"); } }
     if relay {
@@ -405,6 +408,12 @@ fn run() -> Result<(), String> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     crate::native::set_cache_dir(shaders.join("code").join(&game.id));
     gpu::precompile::set_store(shaders.join("shader-specs.txt"));
+    // `--translation-corpus <file>` (ARCH-SPEC M0): every learned spec translated afresh, before
+    // anything starts making pipelines ahead.
+    if let Some(out) = &translation_corpus {
+        crate::gpu::hal::init()?;
+        shutdown(gpu::precompile::translation_corpus(out));
+    }
     gpu::precompile::translate_ahead();
     gpu::precompile::pipelines_ahead();
     gpu::capture::init_from_env();

@@ -2220,3 +2220,67 @@ mod tests {
         assert!(parse_gfx(line.trim_end().strip_prefix("G ").unwrap()).unwrap() == nops);
     }
 }
+
+/// `--translation-corpus <file>`: the golden translation check of the reorganisation (ARCH-SPEC
+/// M0, tier A4). Every learned compute spec and graphics recipe whose code the store keeps is
+/// translated afresh (`shaders::translate_code_unkept`: no translation store, no pipeline), one
+/// line each, sorted:
+/// `c <code hash> <spec digest> <SPIR-V hash>` and
+/// `g <vs hash> <ps hash> <specs digest> <vs SPIR-V hash> <ps SPIR-V hash or ->`;
+/// a translation that fails gives `ERR:<reason>` in place of its hash. Two builds' files differ
+/// exactly where their translations do (same device: specs depend on its features). Returns the
+/// process's exit code.
+pub(crate) fn translation_corpus(out: &std::path::Path) -> i32 {
+    load();
+    // (A stable digest: the spec's fields as written, FNV-1a.)
+    let fnv = |s: &str| s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |a, b| (a ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    let tr = |code: &[u32], h: u64, spec: Spec| match super::shaders::translate_code_unkept(code, h, spec) {
+        Ok(t) => format!("{:016x}", super::shaders::hash_words(&t.spirv())),
+        Err(e) => format!("ERR:{}", e.split_whitespace().collect::<Vec<_>>().join("_")),
+    };
+    let t0 = std::time::Instant::now();
+    let mut lines: Vec<String> = Vec::new();
+    let (compute, _) = learned_work();
+    for (h, code, specs) in &compute {
+        for s in specs {
+            lines.push(format!("c {h:016x} {:016x} {}", fnv(&format!("{s:?}")), tr(code, *h, s.clone())));
+        }
+    }
+    let n_compute = lines.len();
+    let recipes: Vec<GfxRecipe> = gfx_learned(|g| g.recipes.iter().map(|e| e.1.clone()).collect());
+    for r in &recipes {
+        let Some(vs_code) = code_of(r.vs) else { continue };
+        let ps_code = if r.ps == 0 { None } else { code_of(r.ps) };
+        if r.ps != 0 && ps_code.is_none() {
+            continue;
+        }
+        let Some((vs_spec, ps_spec)) = gfx_specs(r, 0, 0) else {
+            lines.push(format!("g {:016x} {:016x} - ERR:no_spec -", r.vs, r.ps));
+            continue;
+        };
+        let digest = fnv(&format!("{vs_spec:?}|{ps_spec:?}|{:?}", r.state));
+        let vs = tr(&vs_code, r.vs, vs_spec);
+        let ps = match (ps_spec, ps_code) {
+            (Some(s), Some(c)) => tr(&c, r.ps, s),
+            _ => "-".into(),
+        };
+        lines.push(format!("g {:016x} {:016x} {digest:016x} {vs} {ps}", r.vs, r.ps));
+    }
+    lines.sort_unstable();
+    lines.dedup();
+    let errors = lines.iter().filter(|l| l.contains("ERR:")).count();
+    let mut text = lines.join("\n");
+    text.push('\n');
+    if let Err(e) = std::fs::write(out, text) {
+        crate::error!("translation corpus: {}: {e}", out.display());
+        return 1;
+    }
+    crate::info!(
+        "translation corpus: {} lines ({n_compute} compute specs, {} graphics recipes; {errors} failed translations) in {:.1} s -> {}",
+        lines.len(),
+        lines.len() - n_compute.min(lines.len()),
+        t0.elapsed().as_secs_f64(),
+        out.display()
+    );
+    0
+}
