@@ -792,6 +792,62 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       code.insert(code.begin(), prologue.begin(), prologue.end());
    }
 
+   // An explicit pixel-only host image table supplies native T#s at draw
+   // time. Its appended user pointer shifts the primitive mask and any other
+   // proved system inputs. Save the pointer and restore their guest numbering
+   // before executing the original shader. Decorated MIMG instructions load
+   // the selected descriptor into a never-used scalar register group.
+   if (!code.empty() && code.front().mn == "native_ps_image_table") {
+      const Line& header = code.front();
+      int64_t guest_user, system_count;
+      if (in.stage != LiftStage::Pixel || gfx < GFX11 || !header.labels.empty() ||
+          header.ops.size() != 2 || !header.mods.empty() || !parse_int(header.ops[0], &guest_user) ||
+          !parse_int(header.ops[1], &system_count) || guest_user < 0 || guest_user > 30 ||
+          system_count < 1 || system_count > 8)
+         die("invalid pixel host image table ABI");
+      unsigned slot = ((unsigned)guest_user + 1) & ~1u;
+      unsigned host_user = slot + 2;
+      if (host_user > 32) die("host image table exceeds user SGPR allocation");
+      auto regs = graphics_registers(code, std::max(32u, host_user + (unsigned)system_count));
+      auto unused = [&](unsigned count, unsigned align) {
+         for (unsigned s = 32; s + count <= regs.used_s.size(); s += align) {
+            if (std::none_of(regs.used_s.begin()+s, regs.used_s.begin()+s+count, [](bool used){return used;})) {
+               std::fill(regs.used_s.begin()+s, regs.used_s.begin()+s+count, true);
+               return s;
+            }
+         }
+         die("host image table requires unused scalar registers");
+      };
+      unsigned descriptor = unused(8, 4);
+      unsigned pointer = unused(2, 2);
+      auto sgpr = [](unsigned s) { return "s" + std::to_string(s); };
+      auto range = [](unsigned s, unsigned count) { return "s[" + std::to_string(s) + ":" + std::to_string(s+count-1) + "]"; };
+      std::string table = range(pointer, 2), resource = range(descriptor, 8);
+      std::vector<Line> lowered;
+      lowered.push_back(Line{{}, "s_mov_b64", {table, range(slot,2)}, {}});
+      for (unsigned i = 0; i < (unsigned)system_count; ++i)
+         lowered.push_back(Line{{}, "s_mov_b32", {sgpr((unsigned)guest_user+i), sgpr(host_user+i)}, {}});
+      unsigned loads = 0;
+      for (size_t i = 1; i < code.size(); ++i) {
+         Line line = code[i];
+         if (line.mn.rfind("image_", 0) == 0) {
+            auto mod = std::find_if(line.mods.begin(), line.mods.end(), [](const std::string& m) { return m.rfind("host_image_table:",0)==0; });
+            int64_t offset;
+            if (line.mn.rfind("image_bvh",0)==0 || line.ops.size()<3 || mod==line.mods.end() ||
+                !parse_int(mod->substr(17), &offset) || offset<0 || offset>0xfffff || offset%32)
+               die("missing or invalid host image table offset");
+            line.mods.erase(mod);
+            lowered.push_back(Line{std::move(line.labels), "s_load_dwordx8", {resource, table, std::to_string(offset)}, {}});
+            line.labels.clear();
+            line.ops[2] = resource;
+            ++loads;
+         }
+         lowered.push_back(std::move(line));
+      }
+      if (!loads) die("pixel host image table has no image loads");
+      code = std::move(lowered);
+   }
+
    // GFX11+ interpolation loads one vertex parameter per lane. Expand
    // EXEC to whole quads for the load and interpolation, then restore the
    // exact guest mask before writing its destination. The temporary result

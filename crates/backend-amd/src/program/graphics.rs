@@ -28,6 +28,41 @@ pub fn prepare_cached(
     descriptors: Descriptors<'_>,
     read_guest_register: impl Fn(u32) -> u32,
 ) -> Result<PreparedGraphics, String> {
+    validate_host(gfx, launch)?;
+    let start = Instant::now();
+    let plan = GraphicsPlan::new(words, launch).map_err(|e| e.0)?;
+    let prepared = reenc::prepare_graphics(&plan, descriptors).map_err(|e| e.0)?;
+    lookup_prepared(store, bridge, gfx, words, launch, plan.user_sgprs(), prepared, start, read_guest_register)
+}
+
+/// Shader code plus the draw-time table ABI. The caller owns the table and
+/// the host image view lifetimes through GPU completion.
+pub struct PreparedHostImageGraphics {
+    pub graphics: PreparedGraphics,
+    pub table_user_sgpr: u16,
+    pub host_user_sgprs: u16,
+    pub table_slots: usize,
+}
+
+pub fn prepare_host_images_cached(
+    store: &store::Store,
+    bridge: &aco::Bridge,
+    gfx: GfxLevel,
+    words: &[u32],
+    launch: GraphicsLaunch,
+    descriptors: reenc::DescriptorSnapshots<'_>,
+    proof: reenc::HostImageTableProof<'_>,
+    read_guest_register: impl Fn(u32) -> u32,
+) -> Result<PreparedHostImageGraphics, String> {
+    validate_host(gfx, launch)?;
+    let start = Instant::now();
+    let plan = GraphicsPlan::new(words, launch).map_err(|e| e.0)?;
+    let result = reenc::prepare_graphics_host_images(&plan, descriptors, proof).map_err(|e| e.0)?;
+    let graphics = lookup_prepared(store, bridge, gfx, words, launch, plan.user_sgprs(), result.prepared, start, read_guest_register)?;
+    Ok(PreparedHostImageGraphics { graphics, table_user_sgpr: result.table_user_sgpr, host_user_sgprs: result.host_user_sgprs, table_slots: result.table_slots })
+}
+
+fn validate_host(gfx: GfxLevel, launch: GraphicsLaunch) -> Result<(), String> {
     let host = match gfx {
         GfxLevel::Gfx11 | GfxLevel::Gfx11_5 => NativeGfx::Gfx11,
         GfxLevel::Gfx12 => NativeGfx::Gfx12,
@@ -36,12 +71,23 @@ pub fn prepare_cached(
     if launch.host != host {
         return Err("graphics launch host does not match selected device".into());
     }
-    let start = Instant::now();
-    let plan = GraphicsPlan::new(words, launch).map_err(|e| e.0)?;
-    let prepared = reenc::prepare_graphics(&plan, descriptors).map_err(|e| e.0)?;
+    Ok(())
+}
+
+fn lookup_prepared(
+    store: &store::Store,
+    bridge: &aco::Bridge,
+    gfx: GfxLevel,
+    words: &[u32],
+    launch: GraphicsLaunch,
+    user_sgprs: u16,
+    prepared: reenc::Prepared,
+    start: Instant,
+    read_guest_register: impl Fn(u32) -> u32,
+) -> Result<PreparedGraphics, String> {
     let (stage, lift_stage) = match launch.stage {
         GraphicsStage::Pixel => (store::Stage::Pixel, aco::GraphicsStage::Pixel),
-        GraphicsStage::Primitive => (store::Stage::Geometry, aco::GraphicsStage::Primitive { guest_user_sgprs: plan.user_sgprs() as u8 }),
+        GraphicsStage::Primitive => (store::Stage::Geometry, aco::GraphicsStage::Primitive { guest_user_sgprs: user_sgprs as u8 }),
     };
     let key = store::Key {
         code: words.iter().flat_map(|word| word.to_le_bytes()).collect(),

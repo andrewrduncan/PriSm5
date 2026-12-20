@@ -154,7 +154,7 @@ pub fn prepare(program: &ComputePlan<'_>, descriptors: ComputeDescriptors<'_>) -
     let user = (launch.rsrc2 >> 1) & 31;
     let system = ((launch.rsrc2 >> 7) & 7).count_ones() + u32::from(launch.rsrc2 & (1 << 10) != 0);
     let reserved = (1u128 << (user + system)) - 1;
-    prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, false)
+    prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, false, false)
 }
 
 /// Graphics preparation uses the same descriptor proof and common rewrite as
@@ -180,11 +180,85 @@ fn prepare_graphics_impl(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_
         GraphicsStage::Primitive => 32.max(8 + user.next_multiple_of(4) + 4),
     };
     let reserved = (1u128 << reserved_count) - 1;
-    prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, sample_a_base_ops)
+    prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, sample_a_base_ops, false)
+}
+
+/// Proof supplied by the image owner for a per-draw table of host T#s. Each
+/// true entry refers to the exact host view for that resource index, including
+/// base address, layout, compression metadata and subresource. The table has
+/// one 32-byte slot per resource index, including unused holes.
+/// `ps_system_sgprs` is the proved number of system SGPRs after guest user data
+/// that must be remapped when appending the table pointer.
+pub struct HostImageTableProof<'a> {
+    pub resources: &'a [bool],
+    pub ps_system_sgprs: u8,
+}
+
+pub struct PreparedHostImages {
+    pub prepared: Prepared,
+    pub table_user_sgpr: u16,
+    pub host_user_sgprs: u16,
+    pub table_slots: usize,
+}
+
+/// Prepare static sampled/read-only pixel image uses from a host descriptor
+/// table. The caller installs the current host T#s at draw time; no host image
+/// virtual address is embedded into the cached code. Buffer/sampler proofs
+/// remain required. Dynamic or writable image views and NGG are not admitted.
+pub fn prepare_graphics_host_images(program: &GraphicsPlan<'_>, descriptors: DescriptorSnapshots<'_>, proof: HostImageTableProof<'_>) -> Result<PreparedHostImages, Refusal> {
+    let launch = program.launch;
+    if !matches!(launch.stage, GraphicsStage::Pixel) || !(1..=8).contains(&proof.ps_system_sgprs) {
+        return Err(Refusal("host image table requires proved pixel system inputs".into()));
+    }
+    let slot = program.user.next_multiple_of(2);
+    let host_user = slot + 2;
+    if host_user > 32 {
+        return Err(Refusal("host image table pointer exceeds user SGPR allocation".into()));
+    }
+    let mut offsets = Vec::new();
+    let mut table_slots = 0usize;
+    for i in program.code.iter().filter(|i| i.enc == crate::Enc::Mimg) {
+        let name = i.base_name().unwrap_or("");
+        if !(name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather4") || matches!(name, "image_get_lod" | "image_get_resinfo")) {
+            return Err(Refusal(format!("{:#x}: host table image instruction is not admitted", i.pc)));
+        }
+        let &(index, _) = program.plan.inst_res.get(&i.pc).ok_or_else(|| Refusal(format!("{:#x}: no host image provenance", i.pc)))?;
+        let resource = program.plan.resources.get(index).ok_or_else(|| Refusal("host image resource is outside the plan".into()))?;
+        if resource.kind != analysis::ResKind::Image || resource.runtime || resource.picked || resource.written || !proof.resources.get(index).copied().unwrap_or(false) {
+            return Err(Refusal(format!("{:#x}: host image view is unproved", i.pc)));
+        }
+        let offset = index.checked_mul(32).filter(|&o| o <= 0xfffff).ok_or_else(|| Refusal("host image table offset overflow".into()))?;
+        table_slots = table_slots.max(index + 1);
+        offsets.push(offset);
+    }
+    if offsets.is_empty() {
+        return Err(Refusal("host image table contains no image uses".into()));
+    }
+    let reserved_count = 32.max(u32::from(host_user) + u32::from(proof.ps_system_sgprs));
+    let reserved = (1u128 << reserved_count) - 1;
+    let mut prepared = prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), false, true)?;
+    // Common rewriting preserves MIMG order. Attach the resource offset to
+    // each resulting MIMG listing; ACO turns it into a scalar T# table load.
+    use std::fmt::Write;
+    let mut listing = format!("native_ps_image_table {}, {}\n", program.user, proof.ps_system_sgprs);
+    let mut offsets = offsets.into_iter();
+    for line in prepared.listing.lines() {
+        if line.trim_start().starts_with("image_") {
+            let offset = offsets.next().ok_or_else(|| Refusal("host image listing gained a MIMG instruction".into()))?;
+            writeln!(listing, "{line} host_image_table:{offset}").unwrap();
+        } else {
+            writeln!(listing, "{line}").unwrap();
+        }
+    }
+    if offsets.next().is_some() {
+        return Err(Refusal("host image listing lost a MIMG instruction".into()));
+    }
+    prepared.listing = listing;
+    Ok(PreparedHostImages { prepared, table_user_sgpr: slot, host_user_sgprs: host_user, table_slots })
 }
 
 fn prepare_common(words: &[u32], code: &[Inst], plan: &analysis::Plan, code_base: u64, rsrc1: u32,
-                  wave: u8, host: NativeGfx, reserved: u128, descriptors: Descriptors<'_>, sample_a_base_ops: bool) -> Result<Prepared, Refusal> {
+                  wave: u8, host: NativeGfx, reserved: u128, descriptors: Descriptors<'_>, sample_a_base_ops: bool, host_images: bool) -> Result<Prepared, Refusal> {
     let granule = if wave == 32 { 8 } else { 4 };
     let mut opts = Opts {
         code_base: Some(code_base),
@@ -212,7 +286,7 @@ fn prepare_common(words: &[u32], code: &[Inst], plan: &analysis::Plan, code_base
             (
                 plain_vsharp_uses(code, plan, proof.buffers)?,
                 plain_sampler_uses(code, plan, proof.samplers, host, proof.same_border_palette)?,
-                linear_image_uses(code, plan, proof.images, host)?,
+                if host_images { Vec::new() } else { linear_image_uses(code, plan, proof.images, host)? },
             )
         }
     };
@@ -262,6 +336,25 @@ mod tests {
         assert!(prepare_graphics(&program, Descriptors::Guest(DescriptorSnapshots::default())).is_err());
         assert!(GraphicsPlan::new(&words, GraphicsLaunch { rsrc2: 9, ..launch }).is_err());
         assert!(GraphicsPlan::new(&words, GraphicsLaunch { rsrc2: 8 | (1 << 28), ..launch }).is_err());
+    }
+
+    #[test]
+    fn host_image_table_requires_static_read_view_and_system_inputs() {
+        // image_load v[4:7], v[0:1], s[0:7] dmask:0xf; s_endpgm.
+        let opcode = crate::asm::opcode(crate::tables::MIMG, "image_load") as u32;
+        let words = [(0x3c << 26) | (opcode << 18) | (0xf << 8) | (1 << 3), 4 << 8, 0xbf810000];
+        let launch = GraphicsLaunch { code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, rsrc2: 16, wave: 64, host: NativeGfx::Gfx11, stage: GraphicsStage::Pixel };
+        let program = GraphicsPlan::new(&words, launch).unwrap();
+        let prepare_table = |resources: &[bool], ps_system_sgprs| {
+            prepare_graphics_host_images(&program, DescriptorSnapshots::default(), HostImageTableProof { resources, ps_system_sgprs })
+        };
+        assert!(prepare_table(&[false], 1).is_err());
+        assert!(prepare_table(&[true], 0).is_err());
+        let prepared = prepare_table(&[true], 1).unwrap();
+        assert_eq!((prepared.table_user_sgpr, prepared.host_user_sgprs, prepared.table_slots), (8, 10, 1));
+        assert!(prepared.prepared.listing.starts_with("native_ps_image_table 8, 1\n"));
+        assert!(prepared.prepared.listing.contains("host_image_table:0"));
+        assert!(prepare_graphics(&program, Descriptors::Guest(DescriptorSnapshots::default())).is_err());
     }
 
     #[test]
