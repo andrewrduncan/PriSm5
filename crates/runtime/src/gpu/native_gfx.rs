@@ -54,7 +54,9 @@ struct Census {
     code: HashMap<u64, std::sync::Arc<Vec<u32>>>,
     /// (stage, code address, rsrc1, rsrc2, wave) -> the plan's resources (kind, dword
     /// provenance), colour-only replacement proof, or why the plan was refused.
-    resources: HashMap<(u8, u64, u32, u32, u8), Result<(std::sync::Arc<Vec<(ResKind, Vec<Prov>)>>, bool), String>>,
+    resources: HashMap<(u8, u64, u32, u32, u8), Result<(std::sync::Arc<Vec<(ResKind, Vec<Prov>)>>, bool, bool), String>>,
+    /// Pixel programs (by `programs` key) admitted through the host image table (replace mode).
+    host_tables: std::collections::HashSet<(u8, u64, u32, u32, u64)>,
     new_this_flip: u32,
     full: u64,
     pending: u64,
@@ -124,18 +126,27 @@ impl Census {
         };
         let user: Vec<u32> = (0..32).map(|i| sh(user_at + i)).collect();
         let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host: NativeGfx::Gfx11, stage };
-        let (resources, color_only) = self
+        let (resources, color_only, host_ok) = self
             .resources
             .entry((stage as u8, code_base, rsrc1, rsrc2, wave))
             .or_insert_with(|| {
                 let plan = GraphicsPlan::new(&words, launch).map_err(|e| e.0)?;
                 let code = rdna::decode_words(&words).map_err(|e| e.0)?;
                 let resources = &plan.resources().resources;
-                let color_only = !rdna::translate::writes_memory(&code) && resources.iter().all(|resource| {
-                    resource.kind == ResKind::Buffer && !resource.written && !resource.runtime && !resource.picked
-                        && resource.dwords.iter().all(|word| matches!(word, Prov::User(_) | Prov::Const(_)))
+                let fixed = |resource: &rdna::analysis::Resource| !resource.written && !resource.runtime && !resource.picked
+                    && resource.dwords.iter().all(|word| matches!(word, Prov::User(_) | Prov::Const(_)));
+                let no_stores = !rdna::translate::writes_memory(&code);
+                let color_only = no_stores && resources.iter().all(|resource| resource.kind == ResKind::Buffer && fixed(resource));
+                // As colour-only, plus read-only images and samplers with fixed descriptors: the
+                // host image table route (its views are leased with the draw's target).
+                // Image and sampler descriptors may come from guest memory: the draw-time snapshot
+                // (resolved below, else refused) is what the translated draw's lookup reads too.
+                let host_ok = no_stores && resources.iter().all(|resource| match resource.kind {
+                    ResKind::Buffer => fixed(resource),
+                    ResKind::Image | ResKind::Sampler => !resource.written && !resource.runtime && !resource.picked,
+                    _ => false,
                 });
-                Ok((std::sync::Arc::new(resources.iter().map(|r| (r.kind, r.dwords.clone())).collect()), color_only))
+                Ok((std::sync::Arc::new(resources.iter().map(|r| (r.kind, r.dwords.clone())).collect()), color_only, host_ok))
             })
             .clone()?;
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
@@ -151,7 +162,8 @@ impl Census {
             }
         }
         let key = (stage as u8, code_base, rsrc1, rsrc2, std::hash::Hasher::finish(&h));
-        let input = || StageIn { words: words.clone(), launch, user: user.clone(), buffers: buffers.clone(), samplers: samplers.clone(), images: images.clone(), color_only };
+        let host = self.host_tables.contains(&key);
+        let input = || StageIn { words: words.clone(), launch, user: user.clone(), buffers: buffers.clone(), samplers: samplers.clone(), images: images.clone(), color_only: color_only || host, host_images: host };
         if let Some(v) = self.programs.get(&key) {
             return v.clone().map_or_else(|| Ok(input()), Err);
         }
@@ -161,8 +173,37 @@ impl Census {
         self.new_this_flip += 1;
         let plan = GraphicsPlan::new(&words, launch).map_err(|e| e.0)?;
         let snapshots = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
-        let v = reenc::prepare_graphics(&plan, Descriptors::Guest(snapshots)).err().map(|e| e.0);
+        let mut v = reenc::prepare_graphics(&plan, Descriptors::Guest(snapshots)).err().map(|e| e.0);
+        // Replace mode: a pixel program refused for its images' host layout, with read-only
+        // fixed descriptors and no scratch (one PS system SGPR, the primitive mask), takes the
+        // host image table instead.
+        if replace() && matches!(stage, GraphicsStage::Pixel) && host_ok && rsrc2 & 1 == 0 && v.as_deref().is_some_and(|e| e.contains("host image layout") || e.contains("unsupported image instruction")) {
+            let resolved = resources.iter().enumerate().all(|(i, r)| match r.0 {
+                ResKind::Image => images[i].is_some(),
+                ResKind::Sampler => samplers[i].is_some(),
+                _ => true,
+            });
+            let views: Vec<bool> = resources.iter().enumerate().map(|(i, r)| resolved && r.0 == ResKind::Image && images[i].is_some()).collect();
+            let writable = vec![false; resources.len()];
+            let proof = reenc::HostImageTableProof { resources: &views, writable_resources: &writable, ps_system_sgprs: 1 };
+            let snapshots = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+            match reenc::prepare_graphics_host_images(&plan, snapshots, proof) {
+                Ok(_) => {
+                    v = None;
+                    self.host_tables.insert(key);
+                }
+                Err(e) => {
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                        crate::info!("native gfx replace: host table refused PS {code_base:#x}: {}", e.0);
+                    }
+                    v = Some(format!("{} (host table: {})", v.unwrap_or_default(), e.0));
+                }
+            }
+        }
         self.programs.insert(key, v.clone());
+        let host = self.host_tables.contains(&key);
+        let input = || StageIn { words: words.clone(), launch, user: user.clone(), buffers: buffers.clone(), samplers: samplers.clone(), images: images.clone(), color_only: color_only || host, host_images: host };
         v.map_or_else(|| Ok(input()), Err)
     }
 }
@@ -310,7 +351,7 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
                 &[(i, info, ..)] if info & (1 << 28) != 0 => (ctx(0x28C94 + 0x3C * i) as u64) << 8 | (ctx(0x28EA0 + 4 * i) as u64 & 0xFF) << 40,
                 _ => 0,
             };
-            let d = DrawIn { regs: words, es, ps, targets, depth, count: a.count, instances: a.instances, index, dcc_meta, meta_idle: false };
+            let d = DrawIn { regs: words, es, ps, targets, depth, count: a.count, instances: a.instances, index, dcc_meta, meta_idle: false, samples: Vec::new(), sample_slots: Vec::new() };
             drop(g);
             if replace() {
                 // Refuse known unsupported work before flushing Vulkan.

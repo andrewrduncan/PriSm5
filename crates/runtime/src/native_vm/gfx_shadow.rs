@@ -32,6 +32,9 @@ pub struct StageIn {
     /// Read-only guest buffers whose descriptor words are already fixed in
     /// captured user SGPRs or shader constants, and no other memory effects.
     pub color_only: bool,
+    /// A pixel program whose images come from the host image table (read-only views leased
+    /// with the draw's colour target).
+    pub host_images: bool,
 }
 
 /// The draw: guest registers (nonzero ctx/SH/UCONFIG), stages, colour targets (index, INFO,
@@ -53,6 +56,11 @@ pub struct DrawIn {
     /// Set by the caller after its flush and the translated path's own target bookkeeping
     /// (`images::target`, `claim_meta`): no held work and no pending fast clear on the metadata.
     pub meta_idle: bool,
+    /// Host table: (table slot = resource index, prepared sampled view), set by the caller before
+    /// its flush for a `host_images` pixel program.
+    pub samples: Vec<crate::gpu::images::PreparedNativeSample>,
+    /// The table slot (resource index) of each of `samples`.
+    pub sample_slots: Vec<usize>,
 }
 
 struct Shadow {
@@ -62,6 +70,8 @@ struct Shadow {
     label: GpuBuf,
     /// Shadow targets by size in bytes.
     rts: Vec<GpuBuf>,
+    /// The host image table (one draw at a time: each replacement waits for its completion).
+    table: GpuBuf,
     done: u32,
 }
 
@@ -200,12 +210,27 @@ pub fn wanted() -> bool {
 }
 
 fn stage(m: &Mirror, s: &StageIn, regs: &[(u32, u32)]) -> Result<aco::Lifted, String> {
+    stage_host(m, s, regs).map(|(p, _)| p)
+}
+
+/// The host image table ABI of a pixel program: (table pointer user SGPR, host user SGPRs,
+/// table slots).
+type HostAbi = (u16, u16, usize);
+
+fn stage_host(m: &Mirror, s: &StageIn, regs: &[(u32, u32)]) -> Result<(aco::Lifted, Option<HostAbi>), String> {
     let gfx = m.dev.info.gfx.ok_or("no gfx level")?;
     let bridge = aco::bridge().map_err(|e| format!("STOP ACO bridge: {e}"))?;
     let snap = DescriptorSnapshots { buffers: &s.buffers, samplers: &s.samplers, images: &s.images, ..Default::default() };
     let read = |a: u32| regs.iter().find(|r| r.0 == a).map_or(0, |r| r.1);
+    if s.host_images {
+        let views: Vec<bool> = s.images.iter().map(Option::is_some).collect();
+        let writable = vec![false; s.images.len()];
+        let proof = rdna::reenc::HostImageTableProof { resources: &views, writable_resources: &writable, ps_system_sgprs: 1 };
+        let p = graphics::prepare_host_images_cached(e2_prepare::program_store(), bridge, gfx, &s.words, s.launch, snap, proof, read)?;
+        return Ok((p.graphics.program, Some((p.table_user_sgpr, p.host_user_sgprs, p.table_slots))));
+    }
     let p = graphics::prepare_cached(e2_prepare::program_store(), bridge, gfx, &s.words, s.launch, Descriptors::Guest(snap), read)?;
-    Ok(p.program)
+    Ok((p.program, None))
 }
 
 /// Runs one shadow draw; the line it logs says what happened.
@@ -318,6 +343,12 @@ fn build(sh: &Shadow, d: &DrawIn, es: &Program, ps: &Program, targets: &[Option<
 
 /// Programs placed and their user data: (ES, PS) for the overlay.
 fn place(sh: &Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted) -> Result<(Program, Program), String> {
+    place_host(sh, d, es, ps, None)
+}
+
+/// As `place`; with a host table ABI the PS gets `host_user_sgprs` user SGPRs and the table
+/// pointer (`table_va`) at its slot.
+fn place_host(sh: &Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, host: Option<(HostAbi, u64)>) -> Result<(Program, Program), String> {
     let ring_info = es.attribute_ring.ok_or("NGG program without an attribute ring")?;
     let bytes = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
     let tail = [0x00u8, 0x00, 0x9f, 0xbf].repeat(64); // s_code_end
@@ -336,9 +367,19 @@ fn place(sh: &Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted) -> Result<
     ring_desc[1] |= (ring_info.param_exports * 16) << 16;
     es_user.extend_from_slice(&ring_desc);
     let ps_n = ((d.ps.launch.rsrc2 >> 1) & 31) as usize;
+    let (ps_rsrc2, ps_user) = match host {
+        None => (d.ps.launch.rsrc2, d.ps.user[..ps_n].to_vec()),
+        Some(((slot, n, _), table)) => {
+            let mut u = d.ps.user[..ps_n].to_vec();
+            u.resize(n as usize, 0);
+            u[slot as usize] = table as u32;
+            u[slot as usize + 1] = (table >> 32) as u32;
+            (user_sgprs(d.ps.launch.rsrc2, n as u32), u)
+        }
+    };
     Ok((
         Program { va: sh.code.va, rsrc1: (d.es.launch.rsrc1 & !0x3f) | granule(es.vgprs, d.es.launch.wave), rsrc2: user_sgprs(d.es.launch.rsrc2, ring_info.host_user_sgprs), user: es_user },
-        Program { va: sh.code.va + 0x10000, rsrc1: (d.ps.launch.rsrc1 & !0x3f) | granule(ps.vgprs, d.ps.launch.wave), rsrc2: d.ps.launch.rsrc2, user: d.ps.user[..ps_n].to_vec() },
+        Program { va: sh.code.va + 0x10000, rsrc1: (d.ps.launch.rsrc1 & !0x3f) | granule(ps.vgprs, d.ps.launch.wave), rsrc2: ps_rsrc2, user: ps_user },
     ))
 }
 
@@ -353,6 +394,7 @@ fn shadow_state(m: &Mirror) -> Result<parking_lot::MutexGuard<'static, Option<Sh
             ring: GpuBuf::new(&m.dev, ATTR_RING_BYTES.next_multiple_of(2 << 20), false, false)?,
             label: GpuBuf::new(&m.dev, 4096, false, false)?,
             rts: Vec::new(),
+            table: GpuBuf::new(&m.dev, 64 << 10, false, false)?,
             done: 0,
         });
     }
@@ -446,10 +488,18 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let sw = (attrib3 >> 14) & 31;
     let span = tiling::layout(sw, b.trailing_zeros(), w, h, 1, false).ok_or("guest colour tiling")?.size(1);
     let es = stage(m, &d.es, &d.regs)?;
-    let ps = stage(m, &d.ps, &d.regs)?;
+    let (ps, host) = stage_host(m, &d.ps, &d.regs)?;
+    if host.is_some() != d.ps.host_images || (host.is_some() && d.samples.len() != d.ps.images.iter().filter(|t| t.is_some()).count()) {
+        return Err("host image table: views not prepared".into());
+    }
+    if let Some((_, _, slots)) = host
+        && (slots * 32 > 64 << 10 || d.sample_slots.iter().any(|&i| i >= slots))
+    {
+        return Err("host image table: slot outside the table".into());
+    }
     let mut g = shadow_state(m)?;
     let sh = g.as_mut().unwrap();
-    let (es_p, ps_p) = place(sh, d, &es, &ps)?;
+    let (es_p, ps_p) = place_host(sh, d, &es, &ps, host.map(|h| (h, sh.table.va)))?;
 
     // Hold the guest mapping stable through the native completion and external
     // acquire. A busy mapping or cache means this draw stays on Vulkan.
@@ -459,7 +509,8 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     }
     // SAFETY: CP sealed and flushed earlier Vulkan work, async work is refused
     // by export, and this guard prevents guest remapping through handback.
-    let lease = unsafe { images::export_with_span(base, span) }.ok_or_else(|| format!("target {i} {base:#x}: no exportable image"))?;
+    // The colour target and every sampled view in one lease.
+    let lease = unsafe { images::export_draw(base, span, &d.samples) }.ok_or_else(|| format!("target {i} {base:#x}: no exportable image{}", if d.samples.is_empty() { String::new() } else { format!(" with {} sampled views", d.samples.len()) }))?;
     let prepare = || -> Result<_, String> {
         if lease.extent != [w, h, 1] || lease.mips != 1 || lease.layers != 1
             || lease.vk_format != hal::vulkan::format(format)
@@ -475,12 +526,28 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             return Err("exported colour plane is outside imported allocation".into());
         }
         let sync = backend_amd::queue::ImportedSyncobj::import(&m.dev, lease.ready.0.as_raw_fd())?;
+        // Sampled views: import each backing once, relocate RADV's own view descriptor into
+        // the import, and put it in the table slot of its resource.
+        if lease.sampled_views.len() != d.samples.len() {
+            return Err(format!("{} sampled views leased for {} requested", lease.sampled_views.len(), d.samples.len()));
+        }
+        let mut sampled: Vec<backend_amd::queue::ImportedBuf> = Vec::with_capacity(lease.sampled_backings.len());
+        for b in &lease.sampled_backings {
+            sampled.push(backend_amd::queue::ImportedBuf::import(&m.dev, b.fd.as_raw_fd())?);
+        }
+        let gfx = m.dev.info.gfx.ok_or("no gfx level")?;
+        for (v, &slot) in lease.sampled_views.iter().zip(&d.sample_slots) {
+            let (b, imported) = (&lease.sampled_backings[v.backing], &sampled[v.backing]);
+            let view = graphics::RadvImageView { descriptor: &v.descriptor, allocation_descriptor: &v.allocation_descriptor, va: imported.va, size: b.size, alignment: b.alignment };
+            let t = graphics::relocate_radv_image_view(gfx, view).ok_or_else(|| format!("table slot {slot}: RADV view descriptor not relocatable"))?;
+            sh.table.write(slot as u64 * 32, &t.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+        }
         let mut targets = [None; 8];
         targets[i as usize] = Some(ColorTarget { va: buf.va + lease.backing.offset, attrib3: host_attrib3 });
         let ib = build(sh, d, &es_p, &ps_p, &targets)?;
-        Ok((buf, sync, ib, host_attrib3))
+        Ok((buf, sync, sampled, ib, host_attrib3))
     };
-    let (buf, sync, mut ib, host_attrib3) = match prepare() {
+    let (buf, sync, sampled, mut ib, host_attrib3) = match prepare() {
         Ok(v) => v,
         Err(e) => {
             // SAFETY: no native GPU commands have been submitted.
@@ -488,7 +555,7 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             return Err(e);
         }
     };
-    let note = format!("{} {}x{}, target {i} {base:#x} modifier {:#x} attrib3 {host_attrib3:#x}", if d.index.is_some() { "indexed" } else { "auto" }, d.count, d.instances.max(1), lease.backing.modifier);
+    let note = format!("{} {}x{}, target {i} {base:#x} modifier {:#x} attrib3 {host_attrib3:#x}, {} sampled views", if d.index.is_some() { "indexed" } else { "auto" }, d.count, d.instances.max(1), lease.backing.modifier, d.samples.len());
     // Verify: save the image ahead of the draw (CP_SYNC holds the draw until the copy is done).
     let plane = (lease.backing.offset, buf.size - lease.backing.offset);
     let verify = verify_n() > 0 && {
@@ -522,7 +589,8 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let waits = [(sync.handle, lease.ready.1)];
     // Mapping exclusion extends through completion, so no release can sample
     // the GFX ticket until it is published below.
-    let submit = match m.vm.with_bo_list_plus(&[buf.kms], || {}, |l| sh.q.submit(&mut ib, &waits, l)) {
+    let kms: Vec<u32> = std::iter::once(buf.kms).chain(sampled.iter().map(|b| b.kms)).collect();
+    let submit = match m.vm.with_bo_list_plus(&kms, || {}, |l| sh.q.submit(&mut ib, &waits, l)) {
         Ok(submit) => submit,
         Err(e) => {
             // BO list creation failed before the submit callback.
@@ -569,12 +637,12 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         Err(e) => {
             // The submission may have reached the kernel. Keep its mappings
             // alive until process exit; dropping the unfinished lease stops Vulkan.
-            std::mem::forget((buf, sync));
+            std::mem::forget((buf, sync, sampled));
             return Err(e);
         }
     };
     let outcome = images::native_wrote(lease, fd, point).map_err(|e| format!("STOP handback: {e}"))?;
-    drop((buf, sync, mapping));
+    drop((buf, sync, sampled, mapping));
     if outcome != images::NativeWriteOutcome::Current {
         crate::gpu::exec::lose_device();
         return Err("STOP colour target remapped within guarded handoff".into());

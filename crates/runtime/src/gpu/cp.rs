@@ -8049,6 +8049,24 @@ impl Cp {
                 // natively instead (not predicated draws): the translated queue is flushed first.
                 let native = if super::native_gfx::on() && h & 1 == 0 { super::native_gfx::draw(self, args.as_ref()) } else { None };
                 let replaced = native.is_some_and(|mut d| {
+                    // Host image table: the exact sampled views, prepared through the translated
+                    // view lookup before the batch is sealed (`images::prepare_native_sample`).
+                    if d.ps.host_images {
+                        for (slot, t) in d.ps.images.iter().enumerate() {
+                            let Some(words) = t else { continue };
+                            let t = super::desc::Tsharp::decode(words);
+                            let Some(p) = super::images::prepare_native_sample(&t, None) else {
+                                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                if n <= 8 || n.is_power_of_two() {
+                                    crate::info!("native gfx replace: translated instead ({n}x): sampled view not preparable (T# {:#x} {}x{} format {} type {})", t.base, t.width, t.height, t.format, t.ty);
+                                }
+                                return false;
+                            };
+                            d.samples.push(p);
+                            d.sample_slots.push(slot);
+                        }
+                    }
                     // The translated draw's target bookkeeping, in its order (`images::target`,
                     // then `Exec::claim_meta`), after the flush: fills and clears it moves to the
                     // image then make the export refuse, and the translated draw runs instead.
