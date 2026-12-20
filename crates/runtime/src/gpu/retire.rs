@@ -156,4 +156,49 @@ mod tests {
         }
         assert_eq!(of(q.0), (0..100).map(|ticket| Effect::Flip { ticket }).collect::<Vec<_>>());
     }
+
+    /// Four threads take turns on one queue's items while each also reports a queue of its own:
+    /// every queue's items happen in the order reported. Every shared item is reported twice at
+    /// once and happens once.
+    #[test]
+    fn reporters_on_several_threads_keep_each_queue_s_order() {
+        const THREADS: u64 = 4;
+        const ITEMS: u64 = 400;
+        for (own_thread, base) in [(false, 0x910), (true, 0x920)] {
+            let (r, shared) = (retire(own_thread), QueueId(base));
+            let items: Vec<Item> = (0..ITEMS).map(|ticket| r.item(shared, Effect::Flip { ticket })).collect();
+            let turn = AtomicU64::new(0);
+            std::thread::scope(|s| {
+                for t in 0..THREADS {
+                    let (items, turn) = (&items, &turn);
+                    s.spawn(move || {
+                        let own = QueueId(base + 1 + t as u32);
+                        for k in 0..ITEMS {
+                            if k % THREADS == t {
+                                while turn.load(Ordering::Acquire) != k {
+                                    std::thread::yield_now();
+                                }
+                                std::thread::scope(|s| {
+                                    s.spawn(|| r.reached(shared, items[k as usize].seq));
+                                    r.reached(shared, items[k as usize].seq);
+                                });
+                                turn.store(k + 1, Ordering::Release);
+                            }
+                            r.item(own, Effect::Interrupt { context: k as u32 }).reached();
+                        }
+                    });
+                }
+            });
+            let t = std::time::Instant::now();
+            while (0..=THREADS as u32).any(|q| of(base + q).len() < ITEMS as usize) && t.elapsed().as_secs() < 10 {
+                std::thread::yield_now();
+            }
+            assert_eq!(of(base), (0..ITEMS).map(|ticket| Effect::Flip { ticket }).collect::<Vec<_>>());
+            for q in 1..=THREADS as u32 {
+                assert_eq!(of(base + q), (0..ITEMS).map(|k| Effect::Interrupt { context: k as u32 }).collect::<Vec<_>>());
+            }
+            drop(items);
+            assert!(r.waiting.lock().is_empty());
+        }
+    }
 }
