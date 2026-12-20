@@ -5766,6 +5766,7 @@ impl ComputeExport {
         self.acquire(syncobj, point)?;
         let im = self.cache.as_mut().ok_or("image cache absent")?;
         if complete_native_storage(im, &self.storage, &self.storage_backings)? {
+            // A submitted dispatch may have other side effects. Never replay it after a remap.
             return Err("native compute write lost a guest mapping".into());
         }
         super::vk::image_export::note_native_write();
@@ -15113,7 +15114,16 @@ mod export_lease_tests {
             assert!(img.source.is_none() && img.native_source_gen.is_none());
             assert!(img.write_gen > 0 && img.mip_gens == [img.write_gen]);
         });
-        assert!(prepare_native_storage(&tex).unwrap().0.source.is_none());
+        let request = prepare_native_storage(&tex).unwrap();
+        assert!(request.0.source.is_none());
+        let lease = unsafe { export_compute_storage(&[request]) }.unwrap();
+        ::platform::guestmem::repaged(tex.base + size - crate::mem::PAGE, crate::mem::PAGE);
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        assert!(lease.native_wrote(ready, point).is_err());
+        assert!(super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!super::super::vk::image_export::active());
+        assert!(IMAGES.lock().as_ref().unwrap().map.get(&key).is_none());
     }
 
     #[test]

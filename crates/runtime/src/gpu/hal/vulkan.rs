@@ -915,6 +915,8 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, storage: 
     {
         return Err(format!("image {}x{}x{} {:?}: video memory ran out moments ago (refused with no driver call)", d.width, d.height, d.depth_or_layers, d.format));
     }
+    // Rg16Float first bound for storage needs an optimal layout. Images first bound as
+    // colour targets retain their existing modifier backing and fall back for native storage.
     #[cfg(target_os = "linux")]
     if guest && storage && c.storage_export_size != 0 && c.compute.is_none() && !system_first
         && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
