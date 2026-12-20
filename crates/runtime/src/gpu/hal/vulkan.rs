@@ -897,6 +897,13 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool) -> Result
             return Ok(result);
         }
     }
+    #[cfg(target_os = "linux")]
+    if guest && c.sampled_export_size != 0 && c.compute.is_none() && !system_first && !d.block_views && d.usage.contains(super::ImageUsage::SAMPLED)
+        && (matches!(d.format, super::Format::BC1_RGBA_UNORM_BLOCK | super::Format::BC1_RGBA_SRGB_BLOCK) || (d.dim == super::ImageDim::D3 && d.format == super::Format::R8G8B8A8_UNORM)) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
     #[cfg(not(target_os = "linux"))]
     let _ = guest;
     unsafe {

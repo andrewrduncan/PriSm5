@@ -133,7 +133,7 @@ fn create_inner(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Result<(vk::Image, Mem
     let image = unsafe { c.device.create_image(&info, None) }.map_err(|e| format!("modifier image: {e}"))?;
     let req = unsafe { c.device.get_image_memory_requirements(image) };
     c.note_image_bits(req.memory_type_bits);
-    let memory = match slab::alloc_export(image, req) {
+    let memory = match slab::alloc_export(image, req, vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT) {
         Ok(mem) => mem,
         Err(e) => {
             unsafe { c.device.destroy_image(image, None) };
@@ -146,6 +146,73 @@ fn create_inner(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Result<(vk::Image, Mem
         return Err(format!("bind export image: {e}"));
     }
     Ok((image, memory, modifier))
+}
+
+/// Ordinary optimal-tiling sampled images use a dedicated OPAQUE_FD allocation. RADV's
+/// hardware view descriptor, not a guessed pitch or swizzle, describes this backing.
+pub fn create_opaque(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Option<(vk::Image, Mem, u64)> {
+    let handle = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+    let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle);
+    let info = vk::PhysicalDeviceImageFormatInfo2::default().format(ci.format).ty(ci.image_type).tiling(ci.tiling).usage(ci.usage).flags(ci.flags).push_next(&mut external);
+    let mut props = vk::ExternalImageFormatProperties::default();
+    let mut out = vk::ImageFormatProperties2::default().push_next(&mut props);
+    if unsafe { c.instance.get_physical_device_image_format_properties2(c.pdev, &info, &mut out) }.is_err() {
+        return None;
+    }
+    let limits = out.image_format_properties;
+    if !props.external_memory_properties.external_memory_features.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+        || !props.external_memory_properties.compatible_handle_types.contains(handle)
+        || limits.max_extent.width < ci.extent.width || limits.max_extent.height < ci.extent.height || limits.max_extent.depth < ci.extent.depth
+        || limits.max_array_layers < ci.array_layers || limits.max_mip_levels < ci.mip_levels || !limits.sample_counts.contains(ci.samples) {
+        return None;
+    }
+    let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle);
+    let image = unsafe { c.device.create_image(&(*ci).push_next(&mut external), None) }.ok()?;
+    let req = unsafe { c.device.get_image_memory_requirements(image) };
+    c.note_image_bits(req.memory_type_bits);
+    let mem = match slab::alloc_export(image, req, handle) {
+        Ok(mem) => mem,
+        Err(_) => {
+            unsafe { c.device.destroy_image(image, None) };
+            return None;
+        }
+    };
+    if unsafe { c.device.bind_image_memory(image, mem.memory, 0) }.is_err() {
+        unsafe { c.device.destroy_image(image, None) };
+        slab::free(mem);
+        return None;
+    }
+    static OPAQUE_MADE: AtomicU64 = AtomicU64::new(0);
+    if OPAQUE_MADE.fetch_add(1, Relaxed) < 8 {
+        crate::info!("image export: opaque sampled image {:?} {:?}, {} levels, {} layers, {} bytes", ci.format, ci.extent, ci.mip_levels, ci.array_layers, req.size);
+    }
+    Some((image, mem, req.size))
+}
+
+pub struct SampledBacking {
+    pub fd: OwnedFd,
+    pub size: u64,
+    pub alignment: u64,
+    pub id: u64,
+}
+
+pub fn sampled_backing(c: &Ctx, memory: Mem) -> Option<SampledBacking> {
+    let id = memory.export_id()?;
+    if memory.export_alignment() < 4096 || !memory.export_alignment().is_power_of_two() { return None; }
+    let handle = memory.export_handle();
+    if handle != vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD { return None; }
+    let fd = unsafe { c.ext_fd.as_ref()?.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory.memory).handle_type(handle)) }.ok()?;
+    Some(SampledBacking { fd: unsafe { OwnedFd::from_raw_fd(fd) }, size: memory.bytes(), alignment: memory.export_alignment(), id })
+}
+
+/// The exact descriptor RADV would sample through this Vulkan view.
+pub fn sampled_descriptor(c: &Ctx, view: vk::ImageView) -> Option<Vec<u8>> {
+    if !matches!(c.sampled_export_size, 32 | 64) { return None; }
+    let ext = ash::ext::descriptor_buffer::Device::new(&c.instance, &c.device);
+    let info = vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL);
+    let mut bytes = vec![0; c.sampled_export_size];
+    unsafe { ext.get_descriptor(&vk::DescriptorGetInfoEXT::default().ty(vk::DescriptorType::SAMPLED_IMAGE).data(vk::DescriptorDataEXT { p_sampled_image: &info }), &mut bytes) };
+    Some(bytes)
 }
 
 /// Physical backing information for a single-plane image. The dma-buf is owned by the caller.
@@ -161,6 +228,7 @@ pub struct Backing {
 
 pub fn backing(c: &Ctx, image: vk::Image, memory: Mem) -> Option<Backing> {
     let id = memory.export_id()?;
+    if memory.export_handle() != vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT { return None; }
     let drm = ash::ext::image_drm_format_modifier::Device::new(&c.instance, &c.device);
     let mut prop = vk::ImageDrmFormatModifierPropertiesEXT::default();
     unsafe { drm.get_image_drm_format_modifier_properties(image, &mut prop) }.ok()?;
@@ -173,9 +241,28 @@ pub fn backing(c: &Ctx, image: vk::Image, memory: Mem) -> Option<Backing> {
     Some(Backing { fd, size: memory.bytes(), offset: layout.offset, row_pitch: layout.row_pitch, array_pitch: layout.array_pitch, modifier: prop.drm_format_modifier, id })
 }
 
+/// All subresources of an image share its allocation and ownership transfer.
+#[derive(Clone, Copy)]
+pub struct ExternalRange {
+    pub image: vk::Image,
+    pub levels: u32,
+    pub layers: u32,
+    pub aspects: vk::ImageAspectFlags,
+}
+
+impl ExternalRange {
+    pub fn colour(image: vk::Image, levels: u32, layers: u32) -> Self {
+        Self { image, levels, layers, aspects: vk::ImageAspectFlags::COLOR }
+    }
+}
+
 /// Release from the graphics queue to the native driver, keeping the actual image layout GENERAL.
 /// The exported timeline is signalled by that GPU submission, not by a host notification.
 pub fn release(c: &Ctx, image: vk::Image) -> Result<OwnedFd, String> {
+    release_many(c, &[ExternalRange::colour(image, 1, 1)])
+}
+
+pub fn release_many(c: &Ctx, ranges: &[ExternalRange]) -> Result<OwnedFd, String> {
     let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
     let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
     let sem = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind).push_next(&mut export), None) }.map_err(|e| format!("image release semaphore: {e}"))?;
@@ -188,7 +275,7 @@ pub fn release(c: &Ctx, image: vk::Image) -> Result<OwnedFd, String> {
             return Err(format!("image release fd: {e}"));
         }
     };
-    let result = transfer(c, image, true, sem, 1);
+    let result = transfer(c, ranges, true, sem, 1);
     if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
         unsafe { c.device.destroy_semaphore(sem, None) };
     }
@@ -197,6 +284,10 @@ pub fn release(c: &Ctx, image: vk::Image) -> Result<OwnedFd, String> {
 
 /// Import the native submission's completion and acquire the image back on the graphics queue.
 pub fn acquire(c: &Ctx, image: vk::Image, fd: OwnedFd, point: u64) -> Result<(), String> {
+    acquire_many(c, &[ExternalRange::colour(image, 1, 1)], fd, point)
+}
+
+pub fn acquire_many(c: &Ctx, ranges: &[ExternalRange], fd: OwnedFd, point: u64) -> Result<(), String> {
     use std::os::fd::{AsRawFd, IntoRawFd};
     let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
     let sem = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) }.map_err(|e| format!("native image semaphore: {e}"))?;
@@ -207,7 +298,7 @@ pub fn acquire(c: &Ctx, image: vk::Image, fd: OwnedFd, point: u64) -> Result<(),
         return Err(format!("native image semaphore import: {e}"));
     }
     let _ = fd.into_raw_fd();
-    let result = transfer(c, image, false, sem, point);
+    let result = transfer(c, ranges, false, sem, point);
     if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
         unsafe { c.device.destroy_semaphore(sem, None) };
     }
@@ -216,7 +307,7 @@ pub fn acquire(c: &Ctx, image: vk::Image, fd: OwnedFd, point: u64) -> Result<(),
 
 /// Initial handoff is synchronous and one colour subresource at a time. A failed submitted
 /// transfer stops the run; its command pool/fence/semaphore must stay alive until device teardown.
-fn transfer(c: &Ctx, image: vk::Image, release: bool, sem: vk::Semaphore, point: u64) -> Result<(), String> {
+fn transfer(c: &Ctx, ranges: &[ExternalRange], release: bool, sem: vk::Semaphore, point: u64) -> Result<(), String> {
     let device = &c.device;
     let pool = unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None) }.map_err(|e| format!("image handoff pool: {e}"))?;
     let fence = match unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) } {
@@ -231,16 +322,16 @@ fn transfer(c: &Ctx, image: vk::Image, release: bool, sem: vk::Semaphore, point:
         unsafe { device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }.map_err(|e| format!("image handoff begin: {e}"))?;
         let all = vk::PipelineStageFlags2::ALL_COMMANDS;
         let access = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
-        let barrier = vk::ImageMemoryBarrier2::default()
+        let barriers: Vec<_> = ranges.iter().map(|r| vk::ImageMemoryBarrier2::default()
             .src_stage_mask(if release { all } else { vk::PipelineStageFlags2::NONE })
             .src_access_mask(if release { access } else { vk::AccessFlags2::NONE })
             .dst_stage_mask(if release { vk::PipelineStageFlags2::NONE } else { all })
             .dst_access_mask(if release { vk::AccessFlags2::NONE } else { access })
             .src_queue_family_index(if release { c.queue_family } else { vk::QUEUE_FAMILY_EXTERNAL })
             .dst_queue_family_index(if release { vk::QUEUE_FAMILY_EXTERNAL } else { c.queue_family })
-            .old_layout(vk::ImageLayout::GENERAL).new_layout(vk::ImageLayout::GENERAL).image(image)
-            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1));
-        unsafe { device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&[barrier])) };
+            .old_layout(vk::ImageLayout::GENERAL).new_layout(vk::ImageLayout::GENERAL).image(r.image)
+            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(r.aspects).level_count(r.levels).layer_count(r.layers))).collect();
+        unsafe { device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&barriers)) };
         unsafe { device.end_command_buffer(cmd) }.map_err(|e| format!("image handoff end: {e}"))?;
         let submitted = if release {
             c.submit_timeline(false, &[cmd], &[], &[(sem, point)], fence)
@@ -346,7 +437,7 @@ mod tests {
         hal::B::destroy_image(image, mem);
         let array = hal::ImageDesc { depth_or_layers: 4, ..desc };
         let (image, mem, _) = hal::B::create_guest_image(&array, false).unwrap();
-        assert!(mem.export_id().is_none(), "array export must wait for per-layer proof");
+        assert_ne!(mem.export_handle(), vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, "array colour export must wait for per-layer proof");
         hal::B::destroy_image(image, mem);
     }
 
