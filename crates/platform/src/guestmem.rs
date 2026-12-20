@@ -69,11 +69,35 @@ pub struct UnmapEvent {
     pub end: u64,
 }
 
-/// Synchronous mapping observer for the first M3(b) extraction. Calls are serialized by the
-/// existing guest mapping table lock. Implementations must not reacquire the table (including
-/// a MappingRead guard), acquire the remap guard, recursively map/unmap, or wait on GPU work.
+/// Why the host mapping's tracking state is changing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Commit,
+    Decommit,
+    Protect,
+}
+
+/// Synchronous guest-memory observer for the R-equal M3(b) extraction. Mapping-event methods
+/// are serialized by the existing table lock. They must not reacquire the table (including a
+/// MappingRead guard), acquire the remap guard, recursively map/unmap, or wait on GPU work.
 /// All successful events are delivered before the guest mapping operation returns.
 pub trait VmObserver: Send + Sync {
+    /// The runtime protection/remap guard. The associated type keeps the existing guard on the
+    /// stack rather than allocating an erased guard on every mapping change.
+    type ChangeGuard;
+
+    /// Mark prior tracking state invalid at its existing call site, before a host change.
+    fn track_remapped(&self, base: u64, len: u64, kind: ChangeKind);
+
+    /// Enter the existing remap bracket, preserving the caller and its guard lifetime.
+    /// The later two-phase VM implementation moves kernel mmap-lock work out of this bracket.
+    #[track_caller]
+    fn changing(&self, base: u64, len: u64) -> Self::ChangeGuard;
+
+    /// Reset page states after the host change, before the change guard is released.
+    /// This includes forgetting held write-back data and clearing hashes for the old mapping.
+    fn settled(&self, base: u64, len: u64);
+
     fn mapped(&self, event: MapEvent<'_>);
     fn unmapping(&self, event: MapEvent<'_>);
     fn unmapped(&self, event: UnmapEvent);

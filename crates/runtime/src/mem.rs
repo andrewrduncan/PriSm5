@@ -2358,13 +2358,13 @@ fn mixed_views_make(addr: u64, size: u64, phys: u64, prot: u32) -> u64 {
                 continue;
             }
         };
-        let _arm = crate::gpu::resident::remap_guard_for(w, win);
+        let _arm = VM_OBSERVER.changing(w, win);
         match sec::map_new_view(w, win, Sec::Dmem, off, win_prot(prot)) {
             Ok(()) => {
                 VIEW_SLOTS.lock().insert(w, slot);
                 VIEWS_ON.store(true, Ordering::Release);
                 set_view(w, true);
-                crate::gpu::resident::settled(w, win);
+                VM_OBSERVER.settled(w, win);
                 VIEW_STATS[0].fetch_add(1, Ordering::Relaxed);
                 made += 1;
             }
@@ -2384,12 +2384,12 @@ fn mixed_view_release(w: u64) {
     let win = mixed_window();
     {
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard_for(w, win);
+        let _arm = VM_OBSERVER.changing(w, win);
         if let Err(e) = crate::sections::unmap_view(w) {
             crate::warn!("mem: {e}");
         }
         set_view(w, false);
-        crate::gpu::resident::settled(w, win);
+        VM_OBSERVER.settled(w, win);
     }
     if let Some(slot) = VIEW_SLOTS.lock().remove(&w) {
         crate::sections::alias_unref(w, win, slot, crate::gpu::imports_may_cover);
@@ -2413,7 +2413,7 @@ fn mixed_view_privatize(w: u64, prot: u32) {
     let mut copy = vec![0u8; win as usize];
     {
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard_for(w, win);
+        let _arm = VM_OBSERVER.changing(w, win);
         // (Readable first: the guest's protection may forbid our reads.)
         let _ = vm::protect(w, win, PAGE_READONLY);
         unsafe { std::ptr::copy_nonoverlapping(w as *const u8, copy.as_mut_ptr(), win as usize) };
@@ -2421,20 +2421,20 @@ fn mixed_view_privatize(w: u64, prot: u32) {
             crate::warn!("mem: {e}");
         }
         set_view(w, false);
-        crate::gpu::resident::settled(w, win);
+        VM_OBSERVER.settled(w, win);
     }
     if let Some(slot) = VIEW_SLOTS.lock().remove(&w) {
         crate::sections::alias_unref(w, win, slot, crate::gpu::imports_may_cover);
     }
     let ok = mixed_make(w, w + win).is_ok() && {
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard_for(w, win);
+        let _arm = VM_OBSERVER.changing(w, win);
         let committed = vm::commit(w, win, PAGE_READWRITE).is_ok();
         if committed {
             unsafe { std::ptr::copy_nonoverlapping(copy.as_ptr(), w as *mut u8, win as usize) };
             let _ = vm::protect(w, win, win_prot(prot));
         }
-        crate::gpu::resident::settled(w, win);
+        VM_OBSERVER.settled(w, win);
         committed
     };
     let n = VIEW_STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -3015,7 +3015,7 @@ fn commit_retry(a: u64, n: u64, prot: u32) -> bool {
 
 fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     let t0 = std::time::Instant::now();
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_COMMIT);
+    VM_OBSERVER.track_remapped(addr, size, ChangeKind::Commit);
     repaged(addr, size);
     if mixed() {
         mixed_make(addr, addr + size).map_err(MemError::HostFailure)?;
@@ -3043,7 +3043,7 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     // protection.)
     crate::gpu::fe2::c4_release_sync(addr, size, false);
     let t = std::time::Instant::now();
-    let _arm = crate::gpu::resident::remap_guard_for(addr, size);
+    let _arm = VM_OBSERVER.changing(addr, size);
     note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x} waiting for armings"));
     // Pages armed through the host read-write first: whether committing
     // already committed pages resets their protection is not ours to rely
@@ -3062,7 +3062,7 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     }
     note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x}: VirtualAlloc"));
     let t = std::time::Instant::now();
-    crate::gpu::resident::settled(addr, size);
+    VM_OBSERVER.settled(addr, size);
     note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x}: its pages' states reset"));
     note_host_call(0, t0);
     if !ok { Err(MemError::HostFailure(last_error())) } else { Ok(()) }
@@ -3139,14 +3139,14 @@ pub fn retry_deferred() {
             continue;
         }
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard_for(a, e - a);
+        let _arm = VM_OBSERVER.changing(a, e - a);
         for (a, e) in host_pieces(a, e) {
             let _ = vm::decommit(a, e - a);
         }
         // Their page states go with them, armed bits too: decommitted pages
         // still marked armed made a disarm over them and their armed
         // neighbours fail (FINDINGS.md 2026-10-27 night).
-        crate::gpu::resident::settled(a, e - a);
+        VM_OBSERVER.settled(a, e - a);
         DEFERRED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     *d = keep;
@@ -3410,7 +3410,7 @@ fn host_decommit(addr: u64, size: u64) {
     let t0 = std::time::Instant::now();
     // (Front end 4's held pages there: dropped, their pending words dead.)
     crate::gpu::fe2::c4_drop_sync(addr, size);
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_DECOMMIT);
+    VM_OBSERVER.track_remapped(addr, size, ChangeKind::Decommit);
     repaged(addr, size);
     // View windows go now (their guest views: imports are of their aliases),
     // the private parts as below.
@@ -3440,11 +3440,11 @@ fn host_decommit(addr: u64, size: u64) {
             continue;
         }
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard_for(addr, size);
+        let _arm = VM_OBSERVER.changing(addr, size);
         for (a, e) in host_pieces(addr, addr + size) {
             let _ = vm::decommit(a, e - a);
         }
-        crate::gpu::resident::settled(addr, size);
+        VM_OBSERVER.settled(addr, size);
         decommitted = true;
     }
     // (Counted as before: deferred decommits are counted apart.)
@@ -3460,9 +3460,9 @@ pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     // front end 4's held pages likewise (released first).
     crate::gpu::resident::release_range(addr, size);
     crate::gpu::fe2::c4_release_sync(addr, size, false);
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_PROTECT);
+    VM_OBSERVER.track_remapped(addr, size, ChangeKind::Protect);
     let _readers_out = GUEST_READERS.write();
-    let _arm = crate::gpu::resident::remap_guard_for(addr, size);
+    let _arm = VM_OBSERVER.changing(addr, size);
     let (mut failed, mut done) = (None, addr);
     for (a, e) in host_pieces(addr, addr + size) {
         if let Err(e) = vm::protect(a, e - a, win_prot(prot)) {
@@ -3473,7 +3473,7 @@ pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     }
     // After the change (a failed one left armed pages armed).
     if done > addr {
-        crate::gpu::resident::settled(addr, done - addr);
+        VM_OBSERVER.settled(addr, done - addr);
     }
     note_host_call(5, t0);
     match failed { Some(e) => Err(MemError::HostFailure(e)), None => Ok(()) }
@@ -3595,7 +3595,7 @@ fn private_host(kind: VmaKind) -> bool {
 
 fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> Result<(u8, u64), MemError> {
     use crate::sections::{self as sec, Sec};
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_COMMIT);
+    VM_OBSERVER.track_remapped(addr, size, ChangeKind::Commit);
     repaged(addr, size);
     let (which, off) = if kind == VmaKind::Direct { (Sec::Dmem, phys) } else { (Sec::Anon, sec::anon_alloc(size).ok_or(MemError::NoSpace)?) };
     mapped_over_gpu_writes(addr, size, which == Sec::Dmem, off);
@@ -3608,7 +3608,7 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
     let alias = sec::map_alias(addr, size, which, off);
     let alias_us = t.elapsed().as_micros();
     crate::memlock::step(&mut step, "commit: alias");
-    let _arm = crate::gpu::resident::remap_guard_for(addr, size);
+    let _arm = VM_OBSERVER.changing(addr, size);
     crate::memlock::step(&mut step, "commit: arming guard");
     let t0 = std::time::Instant::now();
     let z0 = sec::zeroed_bytes();
@@ -3632,7 +3632,7 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
             0
         }
     };
-    crate::gpu::resident::settled(addr, size);
+    VM_OBSERVER.settled(addr, size);
     crate::memlock::step(&mut step, "commit: settled");
     let total = t0.elapsed();
     if total.as_micros() >= 5_000 && COMMIT_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
@@ -3644,19 +3644,19 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
 /// Unmaps the views of mapping `v` (`sections`): its guest view now, its
 /// alias once nothing maps through it and no GPU import may use it.
 fn section_release(v: &Vma) {
-    crate::gpu::track::remapped(v.start, v.size, crate::gpu::track::REMAP_DECOMMIT);
+    VM_OBSERVER.track_remapped(v.start, v.size, ChangeKind::Decommit);
     repaged(v.start, v.size);
     let mut t = crate::memlock::begin();
     {
         let _readers_out = GUEST_READERS.write();
         crate::memlock::step(&mut t, "release: readers out");
-        let _arm = crate::gpu::resident::remap_guard_for(v.start, v.size);
+        let _arm = VM_OBSERVER.changing(v.start, v.size);
         crate::memlock::step(&mut t, "release: arming guard");
         if let Err(e) = crate::sections::unmap_view(v.start) {
             crate::warn!("mem: {e}");
         }
         crate::memlock::step(&mut t, "release: view");
-        crate::gpu::resident::settled(v.start, v.size);
+        VM_OBSERVER.settled(v.start, v.size);
         crate::memlock::step(&mut t, "release: settled");
     }
     let later = (v.start, v.size, v.slots, v.kind != VmaKind::Direct, v.off);
@@ -3882,16 +3882,16 @@ fn section_split(v: &Vma, at: u64, why: usize) {
         return;
     }
     let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
-    crate::gpu::track::remapped(v.start, v.size, crate::gpu::track::REMAP_PROTECT);
+    VM_OBSERVER.track_remapped(v.start, v.size, ChangeKind::Protect);
     let _readers_out = GUEST_READERS.write();
-    let _arm = crate::gpu::resident::remap_guard_for(v.start, v.size);
+    let _arm = VM_OBSERVER.changing(v.start, v.size);
     sec::split_begin(v.start, v.end(), why);
     let lo = at - v.start;
     let r = sec::unmap_view(v.start)
         .and_then(|_| sec::map_view(v.start, lo, which, off, win_prot(v.prot)))
         .and_then(|_| sec::map_view(at, v.end() - at, which, off + lo, win_prot(v.prot)));
     sec::split_end();
-    crate::gpu::resident::settled(v.start, v.size);
+    VM_OBSERVER.settled(v.start, v.size);
     if let Err(e) = r {
         crate::error!("mem: splitting the view {:#x}+{:#x} at {at:#x}: {e}", v.start, v.size);
     }
@@ -3899,12 +3899,35 @@ fn section_split(v: &Vma, at: u64, why: usize) {
 
 // Synchronous mapping notifications during M3(b). The runtime implements this platform hook
 // while the mapping table still lives here. The order of the old GPU calls is unchanged.
-use ::platform::guestmem::{EventStamp, MapEvent, UnmapEvent, VmObserver};
+use ::platform::guestmem::{ChangeKind, EventStamp, MapEvent, UnmapEvent, VmObserver};
 
 struct RuntimeVmObserver;
 static VM_OBSERVER: RuntimeVmObserver = RuntimeVmObserver;
 
 impl VmObserver for RuntimeVmObserver {
+    #[cfg(unix)]
+    type ChangeGuard = crate::gpu::resident::RemapGuard;
+    #[cfg(windows)]
+    type ChangeGuard = parking_lot::RwLockWriteGuard<'static, ()>;
+
+    fn track_remapped(&self, base: u64, len: u64, kind: ChangeKind) {
+        let kind = match kind {
+            ChangeKind::Commit => crate::gpu::track::REMAP_COMMIT,
+            ChangeKind::Decommit => crate::gpu::track::REMAP_DECOMMIT,
+            ChangeKind::Protect => crate::gpu::track::REMAP_PROTECT,
+        };
+        crate::gpu::track::remapped(base, len, kind);
+    }
+
+    #[track_caller]
+    fn changing(&self, base: u64, len: u64) -> Self::ChangeGuard {
+        crate::gpu::resident::remap_guard_for(base, len)
+    }
+
+    fn settled(&self, base: u64, len: u64) {
+        crate::gpu::resident::settled(base, len);
+    }
+
     fn mapped(&self, event: MapEvent<'_>) {
         let v = event.mapping;
         if v.kind == VmaKind::Direct && v.prot != 0 {
