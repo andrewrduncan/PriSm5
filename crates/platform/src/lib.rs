@@ -52,3 +52,10 @@ pub mod memlock;
 pub mod write_watch;
 
 pub mod legacy_memory;
+
+#[cfg(unix)]
+#[path = "thread_unix.rs"]
+pub mod thread;
+#[cfg(windows)]
+#[path = "thread_windows.rs"]
+pub mod thread;

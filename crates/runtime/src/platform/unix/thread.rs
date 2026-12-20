@@ -33,24 +33,7 @@ pub fn apply_power_optout(_on: bool) {
 pub fn sampler_priority() {
     crate::warn!("Linux sampler priority elevation is not implemented");
 }
-pub fn short_sleep(d: std::time::Duration) {
-    if d.is_zero() { std::thread::yield_now(); } else { std::thread::sleep(d); }
-}
-
-pub struct Waker { signaled: Mutex<bool>, cv: Condvar }
-impl Waker {
-    pub fn new() -> Self { Self { signaled: Mutex::new(false), cv: Condvar::new() } }
-    pub fn wake(&self) { *self.signaled.lock() = true; self.cv.notify_one(); }
-}
-pub fn sleep_or_wake(d: std::time::Duration, waker: &Waker) -> bool {
-    let deadline = std::time::Instant::now() + d;
-    let mut signaled = waker.signaled.lock();
-    while !*signaled {
-        if waker.cv.wait_until(&mut signaled, deadline).timed_out() && !*signaled { return false; }
-    }
-    *signaled = false;
-    true
-}
+pub use ::platform::thread::{short_sleep, sleep_or_wake, Waker};
 
 /// Starts a thread that runs guest code on a stack below 1 TiB, as on the console, where titles
 /// see their threads' stacks in their address space (ChakraCore indexes a bitmap covering the
@@ -192,22 +175,14 @@ fn reap_guest_stacks() {
 }
 
 pub fn spawn_host(name: &str, stack_size: usize, f: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
-    std::thread::Builder::new().name(name.into()).stack_size(stack_size).spawn(move || {
+    ::platform::thread::spawn_host(name, stack_size, move || {
         let _signals = crate::platform::signals::SignalStack::new().expect("guest signal stack");
         f();
-    }).map(|_| ())
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn wake_before_sleep_is_retained_and_auto_reset() {
-        let w = super::Waker::new();
-        w.wake();
-        assert!(super::sleep_or_wake(std::time::Duration::ZERO, &w));
-        assert!(!super::sleep_or_wake(std::time::Duration::from_millis(1), &w));
-    }
-
     #[test]
     fn native_guest_thread_tls_join_and_exit() {
         use crate::thread;
