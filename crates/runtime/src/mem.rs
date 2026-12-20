@@ -1041,27 +1041,6 @@ pub fn take_repaged() -> Vec<(u64, u64)> {
 /// Whether guest [a, a+len) is covered by accessible mappings (from the
 /// mapping table: VirtualQuery walks page tables and is very slow on the
 /// title's multi-GiB mappings).
-/// The usable runs of guest [a, end) (mapped, not reserved, some access: what `readable`,
-/// `readable_span` and `mapped` call accessible), under the table's lock once. Valid as long as
-/// `table_view_held_for` says so for the range at the `MAP_GEN` read before this call, with
-/// `GUEST_READERS` held (`gpu::images::all_hashes_stepped`).
-pub fn usable_runs(a: u64, end: u64) -> Vec<(u64, u64)> {
-    let st = MEM.lock();
-    let first = st.vmas.range(..=a).next_back().map_or(a, |(&k, _)| k);
-    let mut out: Vec<(u64, u64)> = Vec::new();
-    for (_, v) in st.vmas.range(first..end) {
-        if v.end() <= a || v.kind == VmaKind::Reserved || v.prot == 0 {
-            continue;
-        }
-        let (s, e) = (v.start.max(a), v.end().min(end));
-        match out.last_mut() {
-            Some(r) if r.1 == s => r.1 = e,
-            _ => out.push((s, e)),
-        }
-    }
-    out
-}
-
 pub fn mapped(a: u64, len: u64) -> bool {
     let st = MEM.lock();
     let end = a.saturating_add(len.max(1));
