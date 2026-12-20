@@ -158,6 +158,12 @@ impl Front {
         Self { walk: Walk::new(builder, LONGEST), guest }
     }
 
+    /// The boundary between title submissions may carry CPU writes, even when the preceding
+    /// submission left a queue idle. Announce it before walking its first command buffer.
+    pub fn begin_submission(&self, index: u64, submitted_at: Instant) {
+        self.guest.backend.begin_submission(self.guest.queue, index, submitted_at);
+    }
+
     /// Walks a submitted command buffer to its end, waiting where the queue has to. False: the
     /// process is shutting down.
     pub fn run(&mut self, address: u64, words: u32) -> bool {

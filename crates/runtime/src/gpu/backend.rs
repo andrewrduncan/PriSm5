@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 use parking_lot::Mutex;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{dmempool, exec, present};
 
@@ -88,6 +88,10 @@ impl Backend for VulkanBackend {
 
     fn gpu_wrote(&self, _range: GuestRange, _by: &TicketSet) {
         panic!("cross-backend GPU writes require same-VA Vulkan mode");
+    }
+
+    fn begin_submission(&self, q: QueueId, index: u64, submitted_at: Instant) {
+        self.queue(q).lock().begin_work_submission(index, submitted_at);
     }
 
     fn submit(&self, q: QueueId, list: WorkList) -> Ticket {

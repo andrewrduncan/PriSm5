@@ -1,7 +1,7 @@
 //! Guest work interface between the front end and GPU engines (ARCH-SPEC §10).
 //! All arguments are expressed in guest terms; concrete API handles stay in the engine.
 
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, time::{Duration, Instant}};
 
 pub use guest_gpu::{ir::Wait as WaitCond, worklist::WorkList};
 
@@ -183,6 +183,9 @@ pub trait Backend: Send + Sync {
     fn unmapping(&self, ev: &UnmapEvent<'_>);
     fn host_wrote(&self, range: GuestRange);
     fn gpu_wrote(&self, range: GuestRange, by: &TicketSet);
+    /// The guest submitted a new IB chain on this queue. CPU writes between title submissions
+    /// become visible before the backend consumes any of this submission's lists.
+    fn begin_submission(&self, q: QueueId, index: u64, submitted_at: Instant);
     /// May block at M5. A single call consumes the entire list in queue order.
     fn submit(&self, q: QueueId, list: WorkList) -> Ticket;
     /// Poll a condition without waiting for submitted work. The front end first makes a

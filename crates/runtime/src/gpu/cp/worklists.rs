@@ -134,6 +134,14 @@ impl Cp {
         cp
     }
 
+    /// Match the immediate executor's title-submission boundary, not every work list. CPU writes
+    /// between submissions invalidate old copy scopes and advance the residency view.
+    pub(in crate::gpu) fn begin_work_submission(&mut self, index: u64, submitted_at: std::time::Instant) {
+        self.sub_index = index;
+        self.submitted_at = Some(submitted_at);
+        self.new_submission();
+    }
+
     /// Execute the immutable list once, on this queue's recorder. Memory-dependent control
     /// barriers are handled by the front end before they can enter a list.
     pub(in crate::gpu) fn execute_work_list(&mut self, queue: QueueId, list: WorkList, sink: &Arc<dyn CompletionSink>) -> u64 {
@@ -216,6 +224,12 @@ impl Cp {
                 self.last_wait_epoch = epoch;
                 return true;
             }
+        }
+        if let Some(value) = observed.filter(|_| self.submitted_at.is_some_and(|since| super::missed_write(a, at.wide, test.function, test.mask, test.reference, since))) {
+            super::MISSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.last_wait_kind = b'M';
+            if let Some(e) = self.exec.as_mut() { e.xq_label(a, at.wide, value); }
+            return true;
         }
         if let Some(value) = observed.filter(|_| super::counter_passed(a, at.wide, test.function, test.mask, test.reference, false)) {
             super::COUNTER_PASSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

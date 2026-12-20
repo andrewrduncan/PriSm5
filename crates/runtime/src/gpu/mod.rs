@@ -3823,6 +3823,7 @@ fn walk_worker(q: &'static Queue, name: &str) {
                 if q.id == GFX {
                     pace::started(batch.at.elapsed());
                 }
+                front.begin_submission(batch.index, batch.at);
                 if !batch.bufs.iter().all(|&(address, words)| front.run(address, words)) {
                     return;
                 }
