@@ -383,6 +383,69 @@ image_addresses(const std::string& token, const Program* program, bool sampled)
    return operands;
 }
 
+/* BVH NSA encodes five logical groups on GFX11+ rather than one address
+ * byte per VGPR. Flatten the guest address list, preserve groups already
+ * contiguous, and copy only scattered groups above the guest's named VGPRs. */
+static std::vector<Operand>
+bvh_addresses(const Line& line, Program* program, Builder& bld, unsigned temporary_base,
+              bool indexed_vgprs)
+{
+   const bool wide = line.mn == "image_bvh64_intersect_ray";
+   if (!wide && line.mn != "image_bvh_intersect_ray")
+      die("unsupported BVH opcode " + line.mn);
+   if (std::find(line.mods.begin(), line.mods.end(), "a16") != line.mods.end())
+      die("packed A16 BVH address grouping is not proved");
+   const std::string& token = line.ops[1];
+   if (token.empty())
+      die("missing BVH address list");
+   std::vector<std::string> names;
+   if (token.front() == '[' && token.back() == ']') {
+      std::stringstream list(token.substr(1, token.size() - 2));
+      std::string name;
+      while (std::getline(list, name, ','))
+         names.push_back(trim(name));
+   } else {
+      names.push_back(token);
+   }
+   std::vector<unsigned> registers;
+   for (const auto& name : names) {
+      RegTok r;
+      if (!parse_reg(name, &r) || !r.vgpr)
+         die("invalid BVH address register " + name);
+      for (unsigned i = 0; i < r.dwords; i++)
+         registers.push_back(r.reg.reg() + i);
+   }
+   const unsigned node_width = wide ? 2 : 1;
+   if (registers.size() != node_width + 10)
+      die("incorrect BVH address size " + token);
+   std::vector<Operand> addresses;
+   if (program->gfx_level < GFX11) {
+      for (unsigned reg : registers)
+         addresses.emplace_back(PhysReg{reg}, v1);
+      return addresses;
+   }
+   unsigned offset = 0, next_temp = temporary_base;
+   for (unsigned width : {node_width, 1u, 3u, 3u, 3u}) {
+      unsigned first = registers[offset];
+      bool contiguous = true;
+      for (unsigned i = 1; i < width; i++)
+         contiguous &= registers[offset + i] == first + i;
+      if (!contiguous) {
+         if (indexed_vgprs || next_temp + width > 256)
+            die("BVH scattered address needs proved free VGPRs");
+         first = 256 + next_temp;
+         for (unsigned i = 0; i < width; i++) {
+            bld.vop1(aco_opcode::v_mov_b32, Definition(PhysReg{first + i}, v1),
+                     Operand(PhysReg{registers[offset + i]}, v1));
+         }
+         next_temp += width;
+      }
+      addresses.emplace_back(PhysReg{first}, RegClass(RegType::vgpr, width));
+      offset += width;
+   }
+   return addresses;
+}
+
 static unsigned
 type_bytes(const aco_type& t, unsigned wave)
 {
@@ -623,6 +686,27 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       code.insert(code.begin(), prologue.begin(), prologue.end());
    }
 
+   // For BVH repacking, no named register in the program may overlap copies.
+   // Relative VGPR arrays have no named bound, so scattered repacks refuse them.
+   unsigned guest_vgprs = 0;
+   bool indexed_vgprs = false;
+   for (const Line& line : code) {
+      indexed_vgprs |= line.mn.rfind("v_movrel", 0) == 0;
+      for (const auto& token : line.ops) {
+         if (token.empty())
+            continue;
+         std::stringstream list(token.front() == '[' && token.back() == ']' ?
+                                token.substr(1, token.size() - 2) : token);
+         std::string name;
+         while (std::getline(list, name, ',')) {
+            RegTok r;
+            Mods m;
+            if (parse_reg(strip_mods(trim(name), &m), &r) && r.vgpr)
+               guest_vgprs = std::max(guest_vgprs, r.reg.reg() - 256 + r.dwords);
+         }
+      }
+   }
+
    /* blocks: leaders at labels, after branches and s_endpgm */
    auto is_branch = [](const std::string& mn) {
       return mn.rfind("s_cbranch_", 0) == 0 || mn == "s_branch";
@@ -736,7 +820,9 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             bool def = !store && !(atomic && !glc);
             Mods mm;
             bool sampled = l.ops.size() > 3 || op == aco_opcode::image_msaa_load;
-            auto addresses = image_addresses(l.ops[1], program.get(), sampled);
+            bool bvh = l.mn.rfind("image_bvh", 0) == 0;
+            auto addresses = bvh ? bvh_addresses(l, program.get(), bld, guest_vgprs, indexed_vgprs)
+                                 : image_addresses(l.ops[1], program.get(), sampled);
             Instruction* in = create_instruction(op, Format::MIMG, 3 + addresses.size(), def ? 1 : 0);
             in->operands[0] = operand(l.ops[2], 32, &mm);
             in->operands[1] = l.ops.size() > 3 ? operand(l.ops[3], 16, &mm) : Operand(s4);
@@ -746,7 +832,7 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             if (def)
                in->definitions[0] = definition(l.ops[0]);
             MIMG_instruction& mi = in->mimg();
-            if (l.mn.rfind("image_bvh", 0) == 0) {
+            if (bvh) {
                // LLVM omits these fixed fields when printing BVH opcodes.
                mi.dmask = 0xf;
                mi.unrm = true;
