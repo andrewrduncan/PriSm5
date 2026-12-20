@@ -1374,3 +1374,122 @@ pub fn readable_span_with<H: GuestMemoryHooks>(a: u64, wait: bool, mem: &crate::
     });
     ok.then_some((start, end))
 }
+
+/// Where the accessible memory that holds `from` ends, looked for up to `end` (at most `end`;
+/// `from` itself when it lies in none): `readable_span` without its limit of 64 mappings. Whole
+/// granules by the readability map, a word of 64 at a time and without the table's lock; where the
+/// map does not say "readable", the table decides.
+#[track_caller]
+pub fn readable_to<H: GuestMemoryHooks>(from: u64, end: u64, mem: &crate::memlock::Lock<GuestMemory<H>>, observer: &impl VmObserver) -> u64 {
+    let mut a = from;
+    while a < end {
+        let g = a >> crate::readability::RG_SHIFT;
+        let n = crate::readability::readable_granules(a);
+        if n != 0 {
+            a = (g + n) << crate::readability::RG_SHIFT;
+            continue;
+        }
+        match readable_span_with(a, true, mem, observer) {
+            Some((_, e)) if e > a => a = e,
+            _ => break,
+        }
+    }
+    a.min(end)
+}
+
+/// `rg_readable`'s decided answer `b` (`DS_R2_CHECK=1`: checked against the
+/// table's: `readable_span`, else `mapped`).
+fn rg_checked<H: GuestMemoryHooks>(a: u64, len: u64, end: u64, b: bool, mem: &crate::memlock::Lock<GuestMemory<H>>, observer: &impl VmObserver) -> Option<bool> {
+    // (Only "readable" is used: `readable`, `Reader::readable`.)
+    if b && observer.check_readability_map() {
+        let old = match readable_span_with(a, true, mem, observer) {
+            Some((_, e)) if end <= e => true,
+            Some(_) => mapped(a, len, mem),
+            None => false,
+        };
+        observer.note_readability_check(a, len, b, old);
+    }
+    Some(b)
+}
+
+#[inline]
+pub fn rg_readable<H: GuestMemoryHooks>(a: u64, len: u64, mem: &crate::memlock::Lock<GuestMemory<H>>, observer: &impl VmObserver) -> Option<bool> {
+    crate::readability::rg_readable(a, len, |a, len, end, b| rg_checked(a, len, end, b, mem, observer))
+}
+
+/// Whether guest [a, a+len) is accessible (`readable_span`, else `mapped`).
+#[track_caller]
+pub fn readable<H: GuestMemoryHooks>(a: u64, len: u64, mem: &crate::memlock::Lock<GuestMemory<H>>, observer: &impl VmObserver) -> bool {
+    // (R2: the map's "readable" stands; any other answer goes the table's
+    // way, which waits for a change in progress.)
+    if observer.readability_map() && rg_readable(a, len, mem, observer) == Some(true) {
+        return true;
+    }
+    // (A mixed granule's pages: "readable" stands as the granule's does. Their checks waited for
+    // the table's lock behind the title's unmaps, 10.6 s of 150 s at GTA VI's cutscene, mh1
+    // 2026-12-20; "unreadable" still asks the table, as before.)
+    if observer.readability_map() && crate::readability::rg_page_readable(a, len) == Some(true) {
+        return true;
+    }
+    let end = a.saturating_add(len.max(1));
+    match readable_span_with(a, true, mem, observer) {
+        Some((_, e)) if end <= e => true,
+        Some(_) => mapped(a, len, mem),
+        None => false,
+    }
+}
+
+/// Whether guest [a, a+len) is covered by accessible mappings (from the
+/// mapping table: VirtualQuery walks page tables and is very slow on the
+/// title's multi-GiB mappings).
+#[track_caller]
+pub fn mapped<H: GuestMemoryHooks>(a: u64, len: u64, mem: &crate::memlock::Lock<GuestMemory<H>>) -> bool {
+    let st = mem.lock();
+    let end = a.saturating_add(len.max(1));
+    let mut p = a;
+    while p < end {
+        match st.find(p) {
+            Some(v) if v.kind != VmaKind::Reserved && v.prot != 0 => p = v.end(),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether the mapping table holds [a, a+len) in mappings whose host pages
+/// are committed and readable (`win_prot` not PAGE_NOACCESS): what
+/// `os_readable` asks the operating system, from the table (bulk readers
+/// under `GUEST_READERS` use it from before the lock: `table_view_held`).
+pub fn host_readable<H: GuestMemoryHooks>(a: u64, len: u64, mem: &crate::memlock::Lock<GuestMemory<H>>, observer: &impl VmObserver) -> bool {
+    // (The map's "readable" stands, as for `readable`: any access bit makes the host's pages
+    // readable, `win_prot`.)
+    map_readable(a, len, mem, observer) || mem.lock().host_readable(a, len)
+}
+
+/// Whether the readability map alone calls [a, a + len) readable (no lock; false: ask the table).
+pub fn map_readable<H: GuestMemoryHooks>(a: u64, len: u64, mem: &crate::memlock::Lock<GuestMemory<H>>, observer: &impl VmObserver) -> bool {
+    observer.readability_map() && rg_readable(a, len, mem, observer) == Some(true)
+}
+
+/// `host_readable` of [a, a + len) and, when that is not readable as a whole, of each of `parts`
+/// (address, bytes): the table's lock is taken once at most, for what the readability map does
+/// not call readable. Changes hold that lock through the kernel's calls, and GTA VI maps and
+/// unmaps its streamed memory all the time: taking the lock for each of a texture's dozen parts,
+/// the slow uploads spent 13 ms on average here (154 of them in four minutes, 2026-12-19).
+pub fn host_readable_parts<H: GuestMemoryHooks>(a: u64, len: u64, parts: &[(u64, u64)], mem: &crate::memlock::Lock<GuestMemory<H>>, observer: &impl VmObserver) -> (bool, Vec<bool>) {
+    let mut known: Vec<bool> = parts.iter().map(|&(a, n)| map_readable(a, n, mem, observer)).collect();
+    let st = mem.lock();
+    if st.host_readable(a, len) {
+        return (true, Vec::new());
+    }
+    for (k, &(a, n)) in known.iter_mut().zip(parts) {
+        *k = *k || st.host_readable(a, n);
+    }
+    (false, known)
+}
+
+/// The mapped, readable mapping containing `a` as [start, end), if any.
+pub fn mapped_span<H: GuestMemoryHooks>(a: u64, mem: &crate::memlock::Lock<GuestMemory<H>>) -> Option<(u64, u64)> {
+    let st = mem.lock();
+    st.find(a).filter(|v| v.kind != VmaKind::Reserved && v.prot != 0).map(|v| (v.start, v.end()))
+}

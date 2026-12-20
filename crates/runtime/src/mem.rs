@@ -359,6 +359,7 @@ pub fn vma_bounds(a: u64) -> Option<(u64, u64)> {
 
 // The lock-free guest readability map lives in platform. Runtime wrappers preserve live tuning
 // and the optional cross-check against the mapping table.
+#[cfg(test)]
 use ::platform::readability::RG_SHIFT;
 #[cfg(test)]
 use ::platform::readability::{RG_GRAN, RG_PAGES_VALID, rg_clear, rg_set_pages, rg_set_range};
@@ -372,7 +373,7 @@ pub fn rg_page_readable(a: u64, len: u64) -> Option<bool> {
 
 #[inline]
 pub fn rg_readable(a: u64, len: u64) -> Option<bool> {
-    ::platform::readability::rg_readable(a, len, rg_checked)
+    ::platform::guestmem::rg_readable(a, len, &MEM, &VM_OBSERVER)
 }
 
 #[inline]
@@ -410,26 +411,10 @@ fn a_granule_span_holds_the_read() {
     assert_eq!(rg_span(0x3_0002_0000, 0x1_0000), (0x3_0002_0000, 0x3_0003_0000), "exactly one");
 }
 
-/// Where the accessible memory that holds `from` ends, looked for up to `end` (at most `end`;
-/// `from` itself when it lies in none): `readable_span` without its limit of 64 mappings. Whole
-/// granules by the readability map, a word of 64 at a time and without the table's lock; where the
-/// map does not say "readable", the table decides.
+/// End of the accessible guest run, up to `end`.
 #[track_caller]
 pub fn readable_to(from: u64, end: u64) -> u64 {
-    let mut a = from;
-    while a < end {
-        let g = a >> RG_SHIFT;
-        let n = ::platform::readability::readable_granules(a);
-        if n != 0 {
-            a = (g + n) << RG_SHIFT;
-            continue;
-        }
-        match readable_span(a) {
-            Some((_, e)) if e > a => a = e,
-            _ => break,
-        }
-    }
-    a.min(end)
+    ::platform::guestmem::readable_to(from, end, &MEM, &VM_OBSERVER)
 }
 
 #[test]
@@ -446,21 +431,6 @@ fn a_readable_run_passes_any_number_of_mappings() {
     assert_eq!(readable_to(base, whole), base + 300 * RG_GRAN, "up to a hole");
     assert_eq!(readable_to(base + 300 * RG_GRAN, whole), base + 300 * RG_GRAN, "none at the hole");
     rg_set_range(g, g + 800, false, false);
-}
-
-/// `rg_readable`'s decided answer `b` (`DS_R2_CHECK=1`: checked against the
-/// table's: `readable_span`, else `mapped`).
-fn rg_checked(a: u64, len: u64, end: u64, b: bool) -> Option<bool> {
-    // (Only "readable" is used: `readable`, `Reader::readable`.)
-    if b && VM_OBSERVER.check_readability_map() {
-        let old = match readable_span(a) {
-            Some((_, e)) if end <= e => true,
-            Some(_) => mapped(a, len),
-            None => false,
-        };
-        VM_OBSERVER.note_readability_check(a, len, b, old);
-    }
-    Some(b)
 }
 
 /// The run of adjacent accessible mappings containing `a` as [start, end)
@@ -483,26 +453,10 @@ pub fn readable_span_nowait(a: u64) -> Option<(u64, u64)> {
     ::platform::guestmem::readable_span_with(a, false, &MEM, &VM_OBSERVER)
 }
 
-/// Whether guest [a, a+len) is accessible (`readable_span`, else `mapped`).
+/// Whether the guest range is accessible.
 #[track_caller]
 pub fn readable(a: u64, len: u64) -> bool {
-    // (R2: the map's "readable" stands; any other answer goes the table's
-    // way, which waits for a change in progress.)
-    if VM_OBSERVER.readability_map() && rg_readable(a, len) == Some(true) {
-        return true;
-    }
-    // (A mixed granule's pages: "readable" stands as the granule's does. Their checks waited for
-    // the table's lock behind the title's unmaps, 10.6 s of 150 s at GTA VI's cutscene, mh1
-    // 2026-12-20; "unreadable" still asks the table, as before.)
-    if rg_page_readable(a, len) == Some(true) {
-        return true;
-    }
-    let end = a.saturating_add(len.max(1));
-    match readable_span(a) {
-        Some((_, e)) if end <= e => true,
-        Some(_) => mapped(a, len),
-        None => false,
-    }
+    ::platform::guestmem::readable(a, len, &MEM, &VM_OBSERVER)
 }
 
 pub use ::platform::guestmem::{repage_seq, repaged_since};
@@ -512,59 +466,26 @@ pub fn take_repaged() -> Vec<(u64, u64)> {
     ::platform::guestmem::take_repaged(VM_OBSERVER.repaged_check_first())
 }
 
-/// Whether guest [a, a+len) is covered by accessible mappings (from the
-/// mapping table: VirtualQuery walks page tables and is very slow on the
-/// title's multi-GiB mappings).
+/// Whether the mapping table covers the guest range with accessible mappings.
 #[track_caller]
 pub fn mapped(a: u64, len: u64) -> bool {
-    let st = MEM.lock();
-    let end = a.saturating_add(len.max(1));
-    let mut p = a;
-    while p < end {
-        match st.find(p) {
-            Some(v) if v.kind != VmaKind::Reserved && v.prot != 0 => p = v.end(),
-            _ => return false,
-        }
-    }
-    true
+    ::platform::guestmem::mapped(a, len, &MEM)
 }
 
-/// Whether the mapping table holds [a, a+len) in mappings whose host pages
-/// are committed and readable (`win_prot` not PAGE_NOACCESS): what
-/// `os_readable` asks the operating system, from the table (bulk readers
-/// under `GUEST_READERS` use it from before the lock: `table_view_held`).
 pub fn host_readable(a: u64, len: u64) -> bool {
-    // (The map's "readable" stands, as for `readable`: any access bit makes the host's pages
-    // readable, `win_prot`.)
-    map_readable(a, len) || MEM.lock().host_readable(a, len)
+    ::platform::guestmem::host_readable(a, len, &MEM, &VM_OBSERVER)
 }
 
-/// Whether the readability map alone calls [a, a + len) readable (no lock; false: ask the table).
 pub fn map_readable(a: u64, len: u64) -> bool {
-    VM_OBSERVER.readability_map() && rg_readable(a, len) == Some(true)
+    ::platform::guestmem::map_readable(a, len, &MEM, &VM_OBSERVER)
 }
 
-/// `host_readable` of [a, a + len) and, when that is not readable as a whole, of each of `parts`
-/// (address, bytes): the table's lock is taken once at most, for what the readability map does
-/// not call readable. Changes hold that lock through the kernel's calls, and GTA VI maps and
-/// unmaps its streamed memory all the time: taking the lock for each of a texture's dozen parts,
-/// the slow uploads spent 13 ms on average here (154 of them in four minutes, 2026-12-19).
 pub fn host_readable_parts(a: u64, len: u64, parts: &[(u64, u64)]) -> (bool, Vec<bool>) {
-    let mut known: Vec<bool> = parts.iter().map(|&(a, n)| map_readable(a, n)).collect();
-    let st = MEM.lock();
-    if st.host_readable(a, len) {
-        return (true, Vec::new());
-    }
-    for (k, &(a, n)) in known.iter_mut().zip(parts) {
-        *k = *k || st.host_readable(a, n);
-    }
-    (false, known)
+    ::platform::guestmem::host_readable_parts(a, len, parts, &MEM, &VM_OBSERVER)
 }
 
-/// The mapped, readable mapping containing `a` as [start, end), if any.
 pub fn mapped_span(a: u64) -> Option<(u64, u64)> {
-    let st = MEM.lock();
-    st.find(a).filter(|v| v.kind != VmaKind::Reserved && v.prot != 0).map(|v| (v.start, v.end()))
+    ::platform::guestmem::mapped_span(a, &MEM)
 }
 
 pub static MEM: crate::memlock::Lock<MemState> = crate::memlock::Lock::with_wait_trace(
@@ -2271,65 +2192,12 @@ pub fn guest_readers_recursive() -> parking_lot::RwLockReadGuard<'static, ()> {
 
 pub use ::platform::guestmem::{table_view_held, table_view_held_for};
 
-/// Whether every page of [a, a+len) is committed and readable now (operating
-/// system query; takes none of our locks).
 pub fn os_readable(a: u64, len: u64) -> bool {
-    use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
-    let end = a.saturating_add(len.max(1));
-    let mut p = a;
-    while p < end {
-        let Some(mbi) = vm::query(p as u64) else {
-            return false;
-        };
-        if mbi.state != MEM_COMMIT || mbi.protect == 0 || mbi.protect & PAGE_GUARD != 0 {
-            return false;
-        }
-        let next = mbi.base + mbi.size;
-        if next <= p {
-            return false;
-        }
-        // (No-access pages armed through the host read as readable: an
-        // access is answered there, or waits for the page's words when it is
-        // held: `hosted::hold`.)
-        if mbi.protect & PAGE_NOACCESS != 0 && !(p & !4095..next.min(end)).step_by(4096).all(|page| VM_OBSERVER.hosted_armed(page)) {
-            return false;
-        }
-        p = next;
-    }
-    true
+    ::platform::vm::os_readable(a, len, vm::query, |page| VM_OBSERVER.hosted_armed(page))
 }
 
-/// The operating system's regions over [a, a+len): one clause each
-/// (state, protection, type), at most `max` (diagnostics of failed imports).
 pub fn os_regions(a: u64, len: u64, max: usize) -> String {
-    let end = a.saturating_add(len.max(1));
-    let mut p = a;
-    let mut out = Vec::new();
-    while p < end && out.len() < max {
-        let Some(mbi) = vm::query(p as u64) else {
-            out.push(format!("{p:#x}: query failed"));
-            break;
-        };
-        let next = (mbi.base + mbi.size).min(end);
-        let state = match mbi.state {
-            0x1000 => "commit",
-            0x2000 => "reserve",
-            0x10000 => "free",
-            _ => "?",
-        };
-        let ty = match mbi.kind {
-            0x20000 => "private",
-            0x40000 => "mapped",
-            0x1000000 => "image",
-            _ => "-",
-        };
-        out.push(format!("{p:#x}+{:#x} {state} prot {:#x} {ty}", next - p, mbi.protect));
-        if next <= p {
-            break;
-        }
-        p = next;
-    }
-    out.join(", ")
+    ::platform::vm::os_regions(a, len, max, vm::query)
 }
 
 pub use ::platform::guestmem::{KERNEL_IO, KERNEL_READ_STATUS};
