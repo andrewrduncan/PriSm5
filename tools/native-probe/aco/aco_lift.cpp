@@ -816,13 +816,28 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
                return s;
             }
          }
-         die("host image table requires unused scalar registers");
+         return (unsigned)regs.used_s.size();
       };
+      unsigned limit = regs.used_s.size();
+      bool has_interp = std::any_of(code.begin(), code.end(), [](const Line& l) { return l.mn.rfind("v_interp_",0)==0; });
       unsigned descriptor = unused(8, 4);
-      unsigned pointer = unused(2, 2);
+      unsigned pointer = descriptor == limit ? limit : unused(2, 2);
+      unsigned interp_save = has_interp && pointer != limit ? unused(2, 2) : limit;
+      if (pointer == limit || (has_interp && interp_save == limit)) {
+         // A persistent pointer must still be globally unused. Only the
+         // descriptor may borrow registers dead at an individual MIMG.
+         regs = graphics_registers(code, std::max(32u, host_user + (unsigned)system_count));
+         descriptor = limit;
+         pointer = unused(2, 2);
+         if (pointer == limit) die("host image table requires unused scalar pointer registers");
+         if (has_interp) {
+            interp_save = unused(2, 2);
+            if (interp_save == limit) die("host image table requires unused interpolation save registers");
+         }
+      }
       auto sgpr = [](unsigned s) { return "s" + std::to_string(s); };
       auto range = [](unsigned s, unsigned count) { return "s[" + std::to_string(s) + ":" + std::to_string(s+count-1) + "]"; };
-      std::string table = range(pointer, 2), resource = range(descriptor, 8);
+      std::string table = range(pointer, 2);
       std::vector<Line> lowered;
       lowered.push_back(Line{{}, "s_mov_b64", {table, range(slot,2)}, {}});
       for (unsigned i = 0; i < (unsigned)system_count; ++i)
@@ -837,6 +852,25 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
                 !parse_int(mod->substr(17), &offset) || offset<0 || offset>0xfffff || offset%32)
                die("missing or invalid host image table offset");
             line.mods.erase(mod);
+            auto scratch = std::find_if(line.mods.begin(), line.mods.end(), [](const std::string& m) { return m.rfind("host_image_scratch:",0)==0; });
+            int64_t octets = 0;
+            if (scratch != line.mods.end()) {
+               if (!parse_int(scratch->substr(19), &octets) || octets < 0 || octets > UINT32_MAX)
+                  die("invalid host image scratch mask");
+               line.mods.erase(scratch);
+            }
+            unsigned local = descriptor;
+            if (local == limit) {
+               for (unsigned s = 32; s + 8 <= limit; s += 4) {
+                  if (!(octets & (1u << (s / 4)))) continue;
+                  if (s < pointer + 2 && pointer < s + 8) continue;
+                  if (s < interp_save + 2 && interp_save < s + 8) continue;
+                  local = s;
+                  break;
+               }
+               if (local == limit) die("host image table has no dead scalar descriptor octet");
+            }
+            std::string resource = range(local, 8);
             lowered.push_back(Line{std::move(line.labels), "s_load_dwordx8", {resource, table, std::to_string(offset)}, {}});
             line.labels.clear();
             line.ops[2] = resource;

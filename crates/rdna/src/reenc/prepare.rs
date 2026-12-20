@@ -248,17 +248,30 @@ pub fn prepare_graphics_host_images(program: &GraphicsPlan<'_>, descriptors: Des
     // Common rewriting preserves MIMG order. Attach the resource offset to
     // each resulting MIMG listing; ACO turns it into a scalar T# table load.
     use std::fmt::Write;
+    // Recompute scalar liveness after the common rewrites: original guest
+    // masks do not account for sampler shims or temporary V# registers.
+    // If this analysis refuses, the existing globally unused T# path remains.
+    let common = crate::decode_words(&prepared.common_words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+    let image_pcs: Vec<_> = common.iter().filter(|i| i.enc == crate::Enc::Mimg).map(|i| i.pc).collect();
+    let scratch = super::scratch_sgprs_before_with_relative(&common, &image_pcs, &crate::HashSet::default(), true).ok();
+    let mut candidates = image_pcs.into_iter().map(|pc| {
+        let free = scratch.as_ref().and_then(|m| m.get(&pc)).copied().unwrap_or(0);
+        (32..=98).step_by(4).fold(0u32, |mask, s| {
+            mask | (u32::from((free >> s) & 255 == 255) << (s / 4))
+        })
+    });
     let mut listing = format!("native_ps_image_table {}, {}\n", program.user, proof.ps_system_sgprs);
     let mut offsets = offsets.into_iter();
     for line in prepared.listing.lines() {
         if line.trim_start().starts_with("image_") {
             let offset = offsets.next().ok_or_else(|| Refusal("host image listing gained a MIMG instruction".into()))?;
-            writeln!(listing, "{line} host_image_table:{offset}").unwrap();
+            let octets = candidates.next().ok_or_else(|| Refusal("host image listing gained a scratch entry".into()))?;
+            writeln!(listing, "{line} host_image_scratch:{octets:#x} host_image_table:{offset}").unwrap();
         } else {
             writeln!(listing, "{line}").unwrap();
         }
     }
-    if offsets.next().is_some() {
+    if offsets.next().is_some() || candidates.next().is_some() {
         return Err(Refusal("host image listing lost a MIMG instruction".into()));
     }
     prepared.listing = listing;
@@ -364,6 +377,24 @@ mod tests {
         assert!(prepared.prepared.listing.starts_with("native_ps_image_table 8, 1\n"));
         assert!(prepared.prepared.listing.contains("host_image_table:0"));
         assert!(prepare_graphics(&program, Descriptors::Guest(DescriptorSnapshots::default())).is_err());
+    }
+
+    #[test]
+    fn host_image_table_scratch_excludes_values_live_at_each_image() {
+        let opcode = crate::asm::opcode(crate::tables::MIMG, "image_load") as u32;
+        let image = [(0x3c << 26) | (opcode << 18) | (0xf << 8) | (1 << 3), 4 << 8];
+        let mut init = crate::asm::Asm::new();
+        init.sop1("s_mov_b32", 40, crate::asm::Src::I(1));
+        let mut read = crate::asm::Asm::new();
+        read.sop1("s_mov_b32", 10, crate::asm::Src::S(40));
+        let words = [&init.words(), image.as_slice(), &read.words(), image.as_slice(), &[0xbf810000]].concat();
+        let launch = GraphicsLaunch { code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, rsrc2: 16, wave: 64, host: NativeGfx::Gfx11, stage: GraphicsStage::Pixel };
+        let program = GraphicsPlan::new(&words, launch).unwrap();
+        let prepared = prepare_graphics_host_images(&program, DescriptorSnapshots::default(), HostImageTableProof { resources: &[true], writable_resources: &[], ps_system_sgprs: 1 }).unwrap();
+        let masks: Vec<_> = prepared.prepared.listing.split_whitespace().filter_map(|word| word.strip_prefix("host_image_scratch:0x")).map(|word| u32::from_str_radix(word,16).unwrap()).collect();
+        assert_eq!(masks.len(), 2);
+        assert_eq!(masks[0] & (1 << 10), 0);
+        assert_ne!(masks[1] & (1 << 10), 0);
     }
 
     #[test]
