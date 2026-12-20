@@ -376,7 +376,7 @@ fn unpack(fmt: u16, raw: &[u32; 4]) -> Option<([u32; 4], usize)> {
     Some((out, fm.components()))
 }
 
-fn pack(fmt: u16, vals: &[u32; 4]) -> Option<([u32; 4], u32)> {
+fn pack(fmt: u16, vals: &[u32; 4], image_store: bool) -> Option<([u32; 4], u32)> {
     let fm = format::gfx10(fmt).filter(|f| !f.block && f.components() > 0)?;
     let mut raw = [0u32; 4];
     let mut bo = 0u32;
@@ -385,7 +385,13 @@ fn pack(fmt: u16, vals: &[u32; 4]) -> Option<([u32; 4], u32)> {
         if w == 0 {
             break;
         }
-        let x = to_component(vals[c], w, fm.num);
+        // The hardware image store converts f32 to half toward zero.
+        // Keep the formatted-buffer and VALU conversion rules separate.
+        let x = if image_store && w == 16 && matches!(fm.num, Num::Float) {
+            u32::from(f32_to_half_rtz(f(vals[c])))
+        } else {
+            to_component(vals[c], w, fm.num)
+        };
         raw[(bo / 32) as usize] |= x << (bo % 32);
         bo += w;
     }
@@ -2347,7 +2353,7 @@ impl<'a, E: Env> Group<'a, E> {
                             *x = self.sdata(w, vd + k, l);
                         }
                     }
-                    let (raw, nbytes) = pack(fmt, &vals).ok_or_else(|| format!("{:#x}: buffer format {fmt} not emulated", ins.pc))?;
+                    let (raw, nbytes) = pack(fmt, &vals, false).ok_or_else(|| format!("{:#x}: buffer format {fmt} not emulated", ins.pc))?;
                     let bytes: Vec<u8> = raw.iter().flat_map(|x| x.to_le_bytes()).take(nbytes as usize).collect();
                     self.env.write(a, &bytes);
                 } else {
@@ -2695,7 +2701,7 @@ impl<'a, E: Env> Group<'a, E> {
                     if x >= t.width || y >= t.height {
                         continue;
                     }
-                    let (raw, _) = pack(t.format, &vals).ok_or_else(|| format!("{:#x}: image format {} not emulated", ins.pc, t.format))?;
+                    let (raw, _) = pack(t.format, &vals, true).ok_or_else(|| format!("{:#x}: image format {} not emulated", ins.pc, t.format))?;
                     self.env.store_texel(&tw, x, y, z, t.base_level + mip, raw);
                 }
                 n if n.starts_with("image_gather4") => {
@@ -3070,6 +3076,19 @@ mod volume_tests {
             code_base: 0,
             float_mode: 0xC0,
             probe: None,
+        }
+    }
+
+    #[test]
+    fn half_image_store_rounds_toward_zero() {
+        // The two values are exactly halfway between adjacent half values.
+        let values = [0x3f003000, 0xbf003000, 0, 0];
+        assert_eq!(pack(29, &values, true).unwrap().0[0], 0xb8013801);
+        assert_eq!(pack(29, &values, false).unwrap().0[0], 0xb8023802);
+        assert_eq!(f32_to_half(f32::from_bits(values[0])), 0x3802);
+        // Subnormal halfway threshold, overflow and infinity.
+        for (bits, expected) in [(0x33000001, 0), (0x47800000, 0x7bff), (0x7f800000, 0x7c00)] {
+            assert_eq!(pack(13, &[bits, 0, 0, 0], true).unwrap().0[0], expected);
         }
     }
 
