@@ -393,6 +393,11 @@ fn reserve_with(base: u64, size: u64, dmem_size: u64, anon_size: u64, guest: boo
             }
         }
         let mut state = STATE.lock();
+        // Early reservation may run in the allocator itself. Invalidate the lazy
+        // view descriptor before replacing State, without allocating. Readers which
+        // already loaded the old descriptor still have valid process-lifetime views.
+        #[cfg(unix)]
+        PHYSICAL_SECTIONS.store(std::ptr::null_mut(), Ordering::Release);
         *state = Some(State {
             dmem,
             #[cfg(unix)]
@@ -411,10 +416,6 @@ fn reserve_with(base: u64, size: u64, dmem_size: u64, anon_size: u64, guest: boo
             #[cfg(target_os = "linux")]
             untouched: BTreeMap::new(),
         });
-        // Early reservation may run in the allocator itself. Reset the lazy view
-        // descriptor here without allocating; the first physical access initializes it.
-        #[cfg(unix)]
-        PHYSICAL_SECTIONS.store(std::ptr::null_mut(), Ordering::Release);
     }
     if guest {
         ON.store(true, Ordering::Release);
@@ -669,6 +670,8 @@ fn published_physical_sections() -> Option<&'static [PhysicalSection; 2]> {
     unsafe { pair.as_ref() }
 }
 
+/// First-use initialization may allocate. Call after guest reservation, outside the allocator
+/// and outside the section-state lock.
 #[cfg(unix)]
 fn physical_section(sec: Sec) -> Option<&'static PhysicalSection> {
     let pair = if let Some(pair) = published_physical_sections() {

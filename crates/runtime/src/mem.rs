@@ -313,6 +313,7 @@ use ::platform::guestmem::CHANGES_KEEP;
 #[cfg(test)]
 use ::platform::guestmem::revalidate;
 
+#[cfg(test)]
 fn bump_gen(start: u64, end: u64) {
     ::platform::guestmem::bump_with_observer(&VM_OBSERVER, start, end);
 }
@@ -2176,7 +2177,9 @@ pub fn retry_deferred() {
     ::platform::legacy_memory::retry_deferred(&VM_OBSERVER, &RuntimeMemoryHooks, &MEM);
 }
 
-pub use ::platform::guestmem::{GUEST_READERS, GUEST_READER_WAITS};
+pub use ::platform::guestmem::GUEST_READERS;
+#[cfg(unix)]
+pub use ::platform::guestmem::GUEST_READER_WAITS;
 
 #[track_caller]
 #[inline]
@@ -2200,7 +2203,9 @@ pub fn os_regions(a: u64, len: u64, max: usize) -> String {
     ::platform::vm::os_regions(a, len, max, vm::query)
 }
 
-pub use ::platform::guestmem::{KERNEL_IO, KERNEL_READ_STATUS};
+pub use ::platform::guestmem::KERNEL_IO;
+#[cfg(unix)]
+pub use ::platform::guestmem::KERNEL_READ_STATUS;
 
 pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: bool, op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     ::platform::guestmem::kernel_io(&VM_OBSERVER, what, base, len, into_guest, op)
