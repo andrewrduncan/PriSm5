@@ -992,6 +992,9 @@ fn run_gfx(i: usize, keep_ok: bool) {
         }
         let Some(vs_spec) = super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone(), v.pos_xform) else { return Ok(None) };
         let vs_spec = Spec { learn: v.learn, ..vs_spec };
+        if TR_ONLY.load(Ordering::Relaxed) {
+            super::trcache::wait_backlog(32);
+        }
         let vs_tr = stage(r.vs, vs_addr, vs_spec)?;
         let ps_spec = |p: &StageSeen, measure: bool| Spec {
             learn: p.learn,
@@ -1320,6 +1323,7 @@ fn run_code(h: u64) {
             #[cfg(gpu_metal)]
             let _ = n;
             if TR_ONLY.load(Ordering::Relaxed) {
+                super::trcache::wait_backlog(32);
                 if let Ok(tr) = super::shaders::translate_code_for_spec(&code, h, spec) {
                     super::shaders::release_unused(tr);
                     TR_AHEAD[0].fetch_add(1, Ordering::Relaxed);

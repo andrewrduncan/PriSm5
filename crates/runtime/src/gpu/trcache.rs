@@ -280,6 +280,15 @@ pub fn load(plan_key: u64, spec_hash: u64) -> Option<Output> {
     out
 }
 
+/// Waits while more than `n` translations wait for the `trcache-write` thread: a producer that
+/// can outrun the disk (`precompile::translate_ahead`: 1.2 GB queued during GTA VI's boot)
+/// paces itself so.
+pub fn wait_backlog(n: u64) {
+    while PENDING.load(Ordering::Acquire) > n {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Whether the store's file of this translation is written (None: the store is off).
 pub fn written(plan_key: u64, spec_hash: u64) -> Option<bool> {
     path(plan_key, spec_hash).map(|p| p.exists())
