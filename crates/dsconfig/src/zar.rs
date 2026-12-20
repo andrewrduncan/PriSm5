@@ -261,6 +261,13 @@ fn decode(stored: &[u8], codec: u8, out: &mut [u8]) -> io::Result<()> {
     result
 }
 
+fn decode_gpu(gpu: &GDeflateBatch<'_>, tiles: &[&[u8]], out: &mut [u8]) -> bool {
+    let begun = std::time::Instant::now();
+    let result = gpu(tiles, out);
+    cost(8, begun, if result.is_ok() { out.len() } else { 0 });
+    result.is_ok()
+}
+
 fn decode_block(stored: &[u8], codec: u8, out: &mut [u8]) -> io::Result<()> {
     if codec == STORED_CODEC {
         if stored.len() != BLOCK { return Err(bad("invalid stored block size")); }
@@ -566,7 +573,7 @@ impl ZarArchive {
     }
 
     /// Block `i` of the data, decompressed, into `out` (64 KiB).
-    fn load_block(&self, i: u64, out: &mut [u8]) -> io::Result<()> {
+    fn load_block(&self, i: u64, out: &mut [u8], gpu: Option<&GDeflateBatch<'_>>) -> io::Result<()> {
         let (off, stored, codec) = self.block_at(i)?;
         let at = self.data_off + off;
         if codec == STORED_CODEC && stored == BLOCK {
@@ -574,22 +581,25 @@ impl ZarArchive {
         }
         let mut src = vec![0u8; stored];
         self.with_handle(stored, |h| SeekReadExact::seek_read_exact(h, &mut src, at))?;
+        if let Some(gpu) = gpu.filter(|_| codec == GDEFLATE_CODEC) {
+            if decode_gpu(gpu, &[src.as_slice()], out) { return Ok(()); }
+        }
         decode(&src, codec, out)
     }
 
     /// Blocks `first..first + count` decompressed into `out` (`count` blocks long): their stored
     /// bytes, which lie together, taken with one read, then decompressed straight into `out` (on
     /// several threads for a large read: `set_threads`).
-    fn load_run(&self, first: u64, count: u64, out: &mut [u8], gpu: Option<&GDeflateBatch<'_>>) -> io::Result<()> {
+    fn load_run(&self, first: u64, count: u64, out: &mut [u8], gpu: Option<&GDeflateBatch<'_>>, small: bool) -> io::Result<()> {
         if count == 1 {
-            return self.load_block(first, out);
+            return self.load_block(first, out, gpu.filter(|_| small));
         }
         let spans: Vec<(u64, usize, u8)> = (first..first + count).map(|i| self.block_at(i)).collect::<io::Result<_>>()?;
         let start = spans[0].0;
         if !spans.windows(2).all(|w| w[0].0 + w[0].1 as u64 == w[1].0) {
             // (Not one after another, as another writer may store them: block by block.)
             for (k, chunk) in out.chunks_mut(BLOCK).enumerate() {
-                self.load_block(first + k as u64, chunk)?;
+                self.load_block(first + k as u64, chunk, gpu.filter(|_| small))?;
             }
             return Ok(());
         }
@@ -608,10 +618,7 @@ impl ZarArchive {
                     let output = &mut out[i * BLOCK..end * BLOCK];
                     if gdeflate {
                         let tiles: Vec<_> = run.iter().map(|&(o, s, _)| &src[(o - start) as usize..(o - start) as usize + s]).collect();
-                        let begun = std::time::Instant::now();
-                        let result = gpu(&tiles, output);
-                        cost(8, begun, if result.is_ok() { output.len() } else { 0 });
-                        if result.is_ok() {
+                        if decode_gpu(gpu, &tiles, output) {
                             i = end;
                             continue;
                         }
@@ -625,8 +632,9 @@ impl ZarArchive {
         })
     }
 
-    /// Block `i` through the cache.
-    fn cached_block(&self, i: u64) -> io::Result<Arc<Vec<u8>>> {
+    /// Block `i` through the cache. Concurrent misses may decode the same
+    /// block twice; never hold the cache lock while waiting for a GPU batch.
+    fn cached_block(&self, i: u64, gpu: Option<&GDeflateBatch<'_>>) -> io::Result<Arc<Vec<u8>>> {
         {
             let mut c = self.cache.lock().unwrap();
             c.clock += 1;
@@ -637,7 +645,7 @@ impl ZarArchive {
             }
         }
         let mut v = vec![0u8; BLOCK];
-        self.load_block(i, &mut v)?;
+        self.load_block(i, &mut v, gpu)?;
         let v = Arc::new(v);
         let mut c = self.cache.lock().unwrap();
         if c.blocks.len() >= CACHE_BLOCKS {
@@ -659,11 +667,22 @@ impl ZarArchive {
     /// Whether a range contains a complete GDeflate block that the GPU
     /// batch path could decode. Partial blocks continue through the CPU cache.
     pub fn has_gdeflate_blocks(&self, node: u32, off: u64, len: usize) -> bool {
+        self.has_gdeflate_range(node, off, len, false)
+    }
+
+    /// Any GDeflate block intersecting a range, including a partial block
+    /// that can be decoded in full into the cache by the small-read batcher.
+    pub fn has_gdeflate_data(&self, node: u32, off: u64, len: usize) -> bool {
+        self.has_gdeflate_range(node, off, len, true)
+    }
+
+    fn has_gdeflate_range(&self, node: u32, off: u64, len: usize, partial: bool) -> bool {
         let Some(e) = self.tree.get(node as usize).filter(|e| e.file) else { return false };
-        if off >= e.b { return false; }
+        if off >= e.b || len == 0 { return false; }
         let begin = e.a + off;
         let end = begin + (e.b - off).min(len as u64);
-        (begin.div_ceil(BLOCK as u64)..end / BLOCK as u64).any(|i| {
+        let mut range = if partial { begin / BLOCK as u64..end.div_ceil(BLOCK as u64) } else { begin.div_ceil(BLOCK as u64)..end / BLOCK as u64 };
+        range.any(|i| {
             let (r, k) = ((i / PER_RECORD as u64) as usize, (i % PER_RECORD as u64) as usize);
             self.records.get(r).is_some_and(|(_, _, tags)| tags[k] == GDEFLATE_CODEC)
         })
@@ -672,6 +691,16 @@ impl ZarArchive {
     /// APR may provide a GPU decoder for large reads. Partial blocks and CPU
     /// callers retain the cache and normal decoder.
     pub fn read_at_with_gdeflate(&self, node: u32, off: u64, buf: &mut [u8], gpu: Option<&GDeflateBatch<'_>>) -> io::Result<usize> {
+        self.read_at_gdeflate(node, off, buf, gpu, false)
+    }
+
+    /// Opt-in small-read batching includes single blocks and cache misses
+    /// for partial blocks. The callback coalesces work across APR readers.
+    pub fn read_at_with_gdeflate_small(&self, node: u32, off: u64, buf: &mut [u8], gpu: &GDeflateBatch<'_>) -> io::Result<usize> {
+        self.read_at_gdeflate(node, off, buf, Some(gpu), true)
+    }
+
+    fn read_at_gdeflate(&self, node: u32, off: u64, buf: &mut [u8], gpu: Option<&GDeflateBatch<'_>>, small: bool) -> io::Result<usize> {
         let e = *self.tree.get(node as usize).filter(|e| e.file).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not a file in the archive"))?;
         if off >= e.b {
             return Ok(0);
@@ -686,12 +715,12 @@ impl ZarArchive {
                 // (Whole blocks: straight into the caller's buffer, a run of them at once.)
                 let run = (((n - done) / BLOCK) as u64).min(MAX_RUN);
                 let bytes = run as usize * BLOCK;
-                self.load_run(blk, run, &mut buf[done..done + bytes], gpu)?;
+                self.load_run(blk, run, &mut buf[done..done + bytes], gpu, small)?;
                 done += bytes;
                 pos += bytes as u64;
                 continue;
             }
-            let b = self.cached_block(blk)?;
+            let b = self.cached_block(blk, gpu.filter(|_| small))?;
             buf[done..done + step].copy_from_slice(&b[within..within + step]);
             done += step;
             pos += step as u64;
@@ -1656,6 +1685,19 @@ mod tests {
         };
         assert_eq!(zar.read_at_with_gdeflate(node, 0, &mut got, Some(&failing)).unwrap(), data.len());
         assert_eq!(got, data);
+        // A sub-block read previously used only the CPU cache. Select a fresh
+        // whole GDeflate block in the interior and read a small slice of it.
+        let off = 3 * BLOCK + 123;
+        assert!(zar.has_gdeflate_data(node, off as u64, 100));
+        assert!(!zar.has_gdeflate_blocks(node, off as u64, 100));
+        let before = calls.get();
+        let mut partial = [0; 100];
+        assert_eq!(zar.read_at_with_gdeflate_small(node, off as u64, &mut partial, &batch).unwrap(), partial.len());
+        assert_eq!(&partial, &data[off..off + partial.len()]);
+        assert_eq!(calls.get(), before + 1);
+        // A second slice in the same block is served by the cache.
+        assert_eq!(zar.read_at_with_gdeflate_small(node, off as u64 + 1, &mut partial, &batch).unwrap(), partial.len());
+        assert_eq!(calls.get(), before + 1);
         std::fs::remove_dir_all(d).unwrap();
     }
 

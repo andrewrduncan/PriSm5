@@ -221,6 +221,11 @@ fn window_status() -> String {
         let (workers, busy, peak_busy) = dsconfig::zar::decode_pool_status();
         s.push_str(&format!("    APR pipeline: {bytes} bytes in flight, peak {peak}; {readers} read-ahead workers busy; archive decode pool {busy}/{workers} busy, peak {peak_busy}\n"));
     }
+    #[cfg(gpu_vulkan)]
+    if crate::gpu::vk::gdeflate::small_batch_enabled() {
+        let (batches, tiles, fallbacks, pending, mean_wait) = crate::gpu::vk::gdeflate::small_batch_status();
+        s.push_str(&format!("    GDeflate small batches: {batches} batches, {tiles} tiles, {:.1} tiles/batch, {fallbacks} CPU fallbacks, {pending} pending tiles, {mean_wait:.3} ms mean collection wait (cumulative)\n", tiles as f64 / batches.max(1) as f64));
+    }
     s
 }
 

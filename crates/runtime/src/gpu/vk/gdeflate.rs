@@ -6,6 +6,16 @@ use dsconfig::zar::BLOCK;
 use std::{io, sync::OnceLock};
 
 const STRIDE: usize = BLOCK + 4;
+mod small_batch;
+
+pub fn small_batch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_GDEFLATE_BATCH_SMALL").ok().as_deref() == Some("1"))
+}
+
+pub fn small_batch_status() -> (u64, u64, u64, usize, f64) {
+    small_batch::status()
+}
 
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -166,14 +176,15 @@ impl Drop for Batch {
     }
 }
 
+fn valid_batch(tiles: &[&[u8]], out: &[u8]) -> bool {
+    !tiles.is_empty()
+        && tiles.len() <= 256
+        && out.len() == tiles.len() * BLOCK
+        && tiles.iter().all(|t| t.len() >= 128 && t.len() <= BLOCK * 2 && t.len() % 4 == 0)
+}
+
 fn dispatch(tiles: &[&[u8]], out: &mut [u8], check: bool) -> Result<(), String> {
-    if tiles.is_empty()
-        || tiles.len() > 256
-        || out.len() != tiles.len() * BLOCK
-        || tiles
-            .iter()
-            .any(|t| t.len() < 128 || t.len() > BLOCK * 2 || t.len() % 4 != 0)
-    {
+    if !valid_batch(tiles, out) {
         return Err("invalid GDeflate batch".into());
     }
     // All APR readers submit to the same compute queue. Finish one private
@@ -382,6 +393,9 @@ fn dispatch(tiles: &[&[u8]], out: &mut [u8], check: bool) -> Result<(), String> 
 }
 
 pub fn decode(tiles: &[&[u8]], out: &mut [u8]) -> io::Result<()> {
+    if small_batch_enabled() && tiles.len() <= small_batch::MAX_TILES {
+        return small_batch::submit(tiles, out);
+    }
     dispatch(tiles, out, verify()).map_err(|e| {
         crate::warn!("GDeflate GPU batch failed, retrying on CPU: {e}");
         io::Error::other(e)
@@ -444,6 +458,50 @@ mod tests {
         assert_eq!(out, expected);
         let gpu_bytes: u64 = dsconfig::zar::take_thread_costs().iter().map(|(_, costs)| costs[9]).sum();
         assert!(gpu_bytes > 0, "no GDeflate GPU output was recorded");
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+
+    #[test]
+    #[ignore = "requires Vulkan async compute, DS_GPU_DECODE=1 DS_GDEFLATE_BATCH_SMALL=1 DS_IO_DETAIL=1"]
+    fn apr_small_archive_reads_use_gpu() {
+        use dsconfig::zar::{Archive, Source};
+        super::super::init().unwrap();
+        assert!(small_batch_enabled());
+        let dir = std::env::temp_dir().join(format!("apr-small-gdeflate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("game");
+        std::fs::create_dir_all(&src).unwrap();
+        let expected: Vec<_> = (0..40 * BLOCK).map(|i| ((i / 64) ^ (i % 16)) as u8).collect();
+        std::fs::write(src.join("asset.bin"), &expected).unwrap();
+        let archive = dir.join("game.zar");
+        dsconfig::convert::convert_with_gdeflate(&Source::open(&src).unwrap(), &archive, 2, true, &|_, _, _| true).unwrap();
+        let a = Archive::open(&archive).unwrap();
+        let node = a.lookup("asset.bin").unwrap();
+        let Archive::Zar(zar) = &a else { panic!("expected .zar") };
+        let at = (3 * BLOCK) as u64;
+        assert!(zar.has_gdeflate_blocks(node, at, 2 * BLOCK));
+        dsconfig::zar::take_thread_costs();
+        let mut out = vec![0; 2 * BLOCK];
+        assert_eq!(crate::hle::kernel::fs::read_archive_apr_host(&a, node, &mut out, at).unwrap(), out.len());
+        assert_eq!(out, expected[at as usize..at as usize + out.len()]);
+        let gpu_bytes: u64 = dsconfig::zar::take_thread_costs().iter().map(|(_, costs)| costs[9]).sum();
+        assert_eq!(gpu_bytes, 2 * BLOCK as u64);
+        // A lone partial tile falls back immediately, then its cache entry
+        // serves the next slice without another CPU or GPU decode.
+        let at = (6 * BLOCK + 123) as u64;
+        assert!(zar.has_gdeflate_data(node, at, 8192));
+        assert!(!zar.has_gdeflate_blocks(node, at, 8192));
+        let mut out = vec![0; 8192];
+        assert_eq!(crate::hle::kernel::fs::read_archive_apr_host(&a, node, &mut out, at).unwrap(), out.len());
+        assert_eq!(out, expected[at as usize..at as usize + out.len()]);
+        let costs = dsconfig::zar::take_thread_costs();
+        assert_eq!(costs.iter().map(|(_, c)| c[7]).sum::<u64>(), BLOCK as u64);
+        assert_eq!(crate::hle::kernel::fs::read_archive_apr_host(&a, node, &mut out, at + 1).unwrap(), out.len());
+        assert_eq!(out, expected[at as usize + 1..at as usize + 1 + out.len()]);
+        let costs = dsconfig::zar::take_thread_costs();
+        assert_eq!(costs.iter().map(|(_, c)| c[7] + c[9]).sum::<u64>(), 0);
         drop(a);
         std::fs::remove_dir_all(dir).unwrap();
     }
