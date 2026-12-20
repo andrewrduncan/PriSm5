@@ -26,19 +26,59 @@ impl Ticket {
     pub const fn global(seq: u64) -> Self { Self { queue: QueueId::GLOBAL, seq } }
 }
 
-/// Completion points on independent queues, keeping only the latest on each queue.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TicketSet(Vec<Ticket>);
+/// Completion points on independent queues, keeping only the latest on each queue. Most
+/// waits (including Vulkan's global completion prefix) need one ticket and allocate nothing.
+#[derive(Clone, Debug)]
+pub struct TicketSet(TicketStorage);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TicketStorage {
+    Inline { len: usize, tickets: [Ticket; 4] },
+    Heap(Vec<Ticket>),
+}
+
+impl PartialEq for TicketSet {
+    fn eq(&self, other: &Self) -> bool { self.tickets() == other.tickets() }
+}
+impl Eq for TicketSet {}
+
+impl Default for TicketSet {
+    fn default() -> Self {
+        Self(TicketStorage::Inline { len: 0, tickets: [Ticket::global(0); 4] })
+    }
+}
 
 impl TicketSet {
     pub fn insert(&mut self, ticket: Ticket) {
-        match self.0.binary_search_by_key(&ticket.queue, |t| t.queue) {
-            Ok(i) => self.0[i].seq = self.0[i].seq.max(ticket.seq),
-            Err(i) => self.0.insert(i, ticket),
+        let at = self.tickets().binary_search_by_key(&ticket.queue, |t| t.queue);
+        match &mut self.0 {
+            TicketStorage::Inline { len, tickets } => match at {
+                Ok(i) => tickets[i].seq = tickets[i].seq.max(ticket.seq),
+                Err(i) if *len < tickets.len() => {
+                    tickets.copy_within(i..*len, i + 1);
+                    tickets[i] = ticket;
+                    *len += 1;
+                }
+                Err(i) => {
+                    let mut heap = Vec::with_capacity(2 * tickets.len());
+                    heap.extend_from_slice(&tickets[..*len]);
+                    heap.insert(i, ticket);
+                    self.0 = TicketStorage::Heap(heap);
+                }
+            },
+            TicketStorage::Heap(tickets) => match at {
+                Ok(i) => tickets[i].seq = tickets[i].seq.max(ticket.seq),
+                Err(i) => tickets.insert(i, ticket),
+            },
         }
     }
 
-    pub fn tickets(&self) -> &[Ticket] { &self.0 }
+    pub fn tickets(&self) -> &[Ticket] {
+        match &self.0 {
+            TicketStorage::Inline { len, tickets } => &tickets[..*len],
+            TicketStorage::Heap(tickets) => tickets,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +205,15 @@ mod tests {
         }
         assert_eq!(set.tickets(), &[Ticket { queue: QueueId(1), seq: 6 }, Ticket { queue: QueueId(2), seq: 7 }]);
     }
+    #[test]
+    fn ticket_set_spills_without_losing_queue_order() {
+        let mut set = TicketSet::default();
+        for queue in (0..8).rev() { set.insert(Ticket { queue: QueueId(queue), seq: u64::from(queue) }); }
+        set.insert(Ticket { queue: QueueId(2), seq: 100 });
+        assert_eq!(set.tickets().iter().map(|t| t.queue.0).collect::<Vec<_>>(), (0..8).collect::<Vec<_>>());
+        assert_eq!(set.tickets()[2].seq, 100);
+    }
+
 }
 
 /// Whole-process selection before a guest starts. Mixed routing needs shared GPU addresses
