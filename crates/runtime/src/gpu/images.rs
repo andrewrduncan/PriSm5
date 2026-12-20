@@ -5313,7 +5313,10 @@ fn native_sample_depth_planes(im: &Images, img: &Image, span: u64) -> Option<Nat
 #[cfg(target_os = "linux")]
 fn native_sample_current(img: &Image) -> bool {
     !img.overwritten && (img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD || native_sample_colour_current(img))
-        && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0 && img.mip_gens.is_empty()
+        && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0
+        && (img.mip_gens.is_empty() || (img.gpu_written && img.source.is_none() && img.key.format == hal::Format::R8G8_UNORM
+            && img.key.levels == 1 && img.key.layers == 1 && !img.key.ty3d && !img.key.cube && img.mip_gens.len() == 1 && img.mip_gens[0] != 0
+            && super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export)))
 }
 
 #[cfg(target_os = "linux")]
@@ -15001,7 +15004,7 @@ mod export_lease_tests {
         crate::mem::reserve_guest_range().unwrap();
         let target = prepare();
         let mut textures = Vec::new();
-        for (i, format, dim, last, mode) in [(0, 1, 16, 0, 0), (1, 14, 16, 0, 0), (2, 177, 2048, 11, 9), (3, 1, 64, 2, 9), (4, 14, 64, 2, 9)] {
+        for (i, format, dim, last, mode) in [(0, 1, 16, 0, 0), (1, 14, 16, 0, 0), (2, 177, 2048, 11, 9), (3, 1, 64, 2, 9), (4, 14, 64, 2, 9), (5, 177, 32, 0, 9)] {
             let mut tex = Tsharp::decode(&[0; 8]);
             tex.base = crate::mem::GUEST_BASE + 0x0100_0000 + i * 0x0200_0000;
             tex.format = format;
@@ -15012,7 +15015,7 @@ mod export_lease_tests {
             tex.sw_mode = mode;
             tex.max_mip = last;
             tex.last_level = last;
-            tex.dst_sel = 0xfac;
+            tex.dst_sel = if format == 177 { 0x22c } else { 0xfac };
             let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native sample coverage test").unwrap();
@@ -15031,7 +15034,7 @@ mod export_lease_tests {
                 return None;
             }
             unsafe { export_draw(target, crate::mem::PAGE, &samples) }
-        }).expect("all five CPU texture leases");
+        }).expect("all CPU texture leases");
         assert_eq!(lease.sampled_backings.len(), textures.len());
         for (tex, view) in views.iter().zip(&lease.sampled_views) {
             let backing = &lease.sampled_backings[view.backing];
@@ -15044,6 +15047,56 @@ mod export_lease_tests {
             eprintln!("sample format {} {}x{} last {} descriptor {:02x?}, size {}", tex.format, tex.width, tex.height, tex.last_level, view.descriptor, lease.sampled_backings[view.backing].size);
         }
         unsafe { lease.cancel() }.unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn sampled_rg8_gpu_storage_outputs() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        for (base, width, height) in [(crate::mem::GUEST_BASE + 0x0040_0000, 160, 90), (crate::mem::GUEST_BASE + 0x0200_0000, 2560, 1440)] {
+            let mut tex = Tsharp::decode(&[0; 8]);
+            tex.base = base;
+            tex.format = 14;
+            tex.ty = 9;
+            tex.width = width;
+            tex.height = height;
+            tex.depth = 1;
+            tex.sw_mode = 27;
+            tex.dst_sel = 0xfac;
+            let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
+            let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+            crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native RG8 storage output test").unwrap();
+            unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+            let key = Images::key_of(&tex).unwrap();
+            let generation = with(|im| {
+                let (_, image, _) = im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+                im.reap(0, 0);
+                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+                im.one_shot(|cmd| {
+                    let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([1.0, 0.0, 0.0, 0.0]), &[range]);
+                    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                });
+                assert!(im.map[&key].gpu_written && im.map[&key].source.is_none());
+                assert_eq!(im.map[&key].mip_gens, [im.map[&key].write_gen]);
+                im.map[&key].write_gen
+            });
+            let sample = prepare_native_sample(&tex, None).unwrap();
+            assert!(sample.source.is_none());
+            let lease = unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.unwrap();
+            assert_eq!(lease.sampled_backings[0].modifier, None);
+            eprintln!("sample RG8 storage output {width}x{height} descriptor {:02x?}, size {}", lease.sampled_views[0].descriptor, lease.sampled_backings[0].size);
+            let ready = lease.ready.0.try_clone().unwrap();
+            let point = lease.ready.1;
+            assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
+            assert_eq!(with(|im| im.map[&key].write_gen), generation);
+            let (_, bytes) = with(|im| im.diagnostic_read(key, 0, 0, true, false)).unwrap();
+            assert_eq!(bytes.len(), width as usize * height as usize * 2);
+            assert!(bytes.chunks_exact(2).all(|pixel| pixel == [255, 0]));
+        }
     }
 
     #[test]

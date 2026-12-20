@@ -925,12 +925,14 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
             return Ok(result);
         }
     }
-    // A CPU-origin R8/RG8 texture can also be a colour attachment. Prefer its
-    // optimal sampled backing for an initial texture lookup only.
+    // R8/RG8 textures can also be colour attachments. Prefer the optimal sampled
+    // backing for initial texture lookup, and for RG8 storage output.
     #[cfg(target_os = "linux")]
-    if guest && purpose == super::GuestImageUse::Texture && c.gfx11_image_export && c.compute.is_none() && !system_first
+    if guest && c.gfx11_image_export && c.compute.is_none() && !system_first
         && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.depth_or_layers == 1
-        && matches!(d.format, super::Format::R8_UNORM | super::Format::R8G8_UNORM) && d.usage.contains(super::ImageUsage::SAMPLED) {
+        && (purpose == super::GuestImageUse::Texture && matches!(d.format, super::Format::R8_UNORM | super::Format::R8G8_UNORM)
+            || purpose == super::GuestImageUse::Storage && d.format == super::Format::R8G8_UNORM && d.usage.contains(super::ImageUsage::STORAGE))
+        && d.usage.contains(super::ImageUsage::SAMPLED) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
             return Ok(result);
         }
