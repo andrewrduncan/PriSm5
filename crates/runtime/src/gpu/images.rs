@@ -5712,6 +5712,11 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
         (Some(NativeDepthExport { guest: request, backing: backed, vk_format: hal::vulkan::format(dk.format), extent: [dk.width, dk.height], depth_descriptor: depth_desc, stencil_descriptor: stencil_desc, stencil_offset }), Some(DepthLease { key: dk, request }))
     } else { (None, None) };
+    // A newly created target or sampled image may have its initialization/upload
+    // in the shared open cache command buffer, outside im.inflight. Submit it
+    // ahead of the main-queue release while the routing/cache exclusion is held.
+    flush_uploads();
+    if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return None; }
     if queued.is_some() && !super::exec::queued_image_handoff_ready(point) { return None; }
     super::vk::image_export::set_active(true);
     let release = if queued.is_some() {
@@ -5825,6 +5830,9 @@ pub unsafe fn export_compute_storage(requests: &[PreparedNativeStorage]) -> Opti
         || super::exec::next_seq().saturating_sub(1) != point || super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return None; }
     let mut ranges = Vec::new();
     let StorageExports { backings, views, leases } = collect_native_storage(c, im, requests, &[], &mut ranges)?;
+    // Storage initialization can also have been batched outside im.inflight.
+    flush_uploads();
+    if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return None; }
     super::vk::image_export::set_active(true);
     let ready = match super::vk::image_export::release_many(c, &ranges) {
         Ok(fd) => (fd, 1),
@@ -14677,6 +14685,24 @@ mod export_lease_tests {
         let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0, 0] };
         with(|im| im.surface_image(&surface)).unwrap();
         base
+    }
+
+    #[test]
+    #[ignore = "requires RADV GPU, DS_IMAGE_EXPORT=1 and DS_UPLOAD_BATCH=1; run under GPU lock"]
+    fn image_release_submits_pending_target_initialization() {
+        let target = prepare();
+        assert!(BATCHED.lock().as_ref().is_some_and(|b| b.open.is_some()), "fresh target initialization was recorded as a batched upload");
+        let lease = unsafe { export(target) }.expect("fresh colour handoff");
+        assert!(BATCHED.lock().as_ref().is_none_or(|b| b.open.is_none()), "release must submit the open upload batch");
+        unsafe { lease.cancel() }.unwrap();
+        let base = 0x7a20_0000;
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0, 0] };
+        with(|im| im.surface_image(&surface)).unwrap();
+        assert!(BATCHED.lock().as_ref().is_some_and(|b| b.open.is_some()));
+        let point = super::super::exec::next_seq().saturating_sub(1);
+        let lease = unsafe { export_draw_queued(base, crate::mem::PAGE, &[], point) }.expect("fresh queued colour handoff");
+        assert!(BATCHED.lock().as_ref().is_none_or(|b| b.open.is_none()));
+        unsafe { lease.cancel() }.unwrap();
     }
 
     #[test]
