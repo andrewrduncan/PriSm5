@@ -151,7 +151,12 @@ fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, i: &Inst, proof: &D
     // GFX12 repurposes reserved guest fields as stride scale and compression.
     // Convert a separate descriptor at the use; preserve live guest words.
     if host == NativeGfx::Gfx12 {
-        if i.smem_soffset() != crate::OP_NULL || i.smem_sbase() % 4 != 0 || i.smem_sbase() + 4 > crate::OP_VCC_LO {
+        let stride = (words[1] >> 16) & 0x3fff;
+        // RDNA4 scalar buffers require dword-aligned stride and byte extent.
+        // A byte-stride guest descriptor needs a separate bounds conversion.
+        if stride % 4 != 0 || (stride == 0 && words[2] % 4 != 0)
+            || i.smem_soffset() != crate::OP_NULL || i.smem_sbase() % 4 != 0
+            || i.smem_sbase() + 4 > crate::OP_VCC_LO {
             return Err(refuse());
         }
         return Ok(Some(super::VsharpUse { pc: i.pc, guest_format: None }));
@@ -445,6 +450,11 @@ mod tests {
         assert_eq!(load.smem_sbase() % 4, 0);
         assert_eq!(load.sdst(), crate::OP_VCC_LO);
         assert_eq!(load.w1, words[1]);
+        let byte_stride = [Some([0x76b1f3c0, 0x00010010, 112, 0x01005204])];
+        let raw_unaligned = [Some([0x76b1f3c0, 0x00000010, 113, 0x01005204])];
+        for buffers in [&byte_stride, &raw_unaligned] {
+            assert!(prepare(&program, Descriptors::Guest(DescriptorSnapshots { buffers, ..DescriptorSnapshots::default() })).is_err());
+        }
         let dynamic_offset = [words[0], 4 << 25, words[2]];
         let dynamic = ComputePlan::new(&dynamic_offset, launch).unwrap();
         assert!(prepare(&dynamic, proof()).is_err());
