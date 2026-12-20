@@ -215,6 +215,16 @@ pub fn sampled_descriptor(c: &Ctx, view: vk::ImageView) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// The actual RADV storage descriptor, which differs from a sampled view descriptor.
+pub fn storage_descriptor(c: &Ctx, view: vk::ImageView) -> Option<Vec<u8>> {
+    if !matches!(c.storage_export_size, 32 | 64) { return None; }
+    let ext = ash::ext::descriptor_buffer::Device::new(&c.instance, &c.device);
+    let info = vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL);
+    let mut bytes = vec![0; c.storage_export_size];
+    unsafe { ext.get_descriptor(&vk::DescriptorGetInfoEXT::default().ty(vk::DescriptorType::STORAGE_IMAGE).data(vk::DescriptorDataEXT { p_storage_image: &info }), &mut bytes) };
+    Some(bytes)
+}
+
 /// Address of the allocation plane named by an actual gfx11 RADV texture descriptor.
 /// Auxiliary/compressed/PRT/big-page descriptors are refused, matching the native consumer.
 pub fn descriptor_address(bytes: &[u8]) -> Option<u64> {
