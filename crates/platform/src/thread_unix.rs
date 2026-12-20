@@ -64,6 +64,17 @@ pub fn spawn_host(name: &str, stack_size: usize, f: impl FnOnce() + Send + 'stat
 #[cfg(test)]
 mod tests {
     #[test]
+    fn spawned_host_thread_has_an_alternate_signal_stack() {
+        let (send, receive) = std::sync::mpsc::channel();
+        super::spawn_host("signal-stack-test", 1 << 20, move || {
+            let mut stack: libc::stack_t = unsafe { std::mem::zeroed() };
+            let result = unsafe { libc::sigaltstack(std::ptr::null(), &mut stack) };
+            send.send(result == 0 && stack.ss_flags & libc::SS_DISABLE == 0 && stack.ss_size == 256 * 1024).unwrap();
+        }).unwrap();
+        assert!(receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+    }
+
+    #[test]
     fn wake_before_sleep_is_retained_and_auto_reset() {
         let w = super::Waker::new();
         w.wake();
