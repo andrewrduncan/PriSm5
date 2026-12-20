@@ -781,6 +781,20 @@ impl<'a, E: Env> Group<'a, E> {
                 wv.set_s(d, x);
                 wv.scc = x != 0;
             }
+            // A call or a jump through a register pair: to the instruction at that address (the
+            // program's and its linked callees' are at `code_base` plus their pcs); a call
+            // leaves the address after itself.
+            "s_swappc_b64" | "s_setpc_b64" => {
+                let to = self.sop64(w, ins, s)?;
+                let next = self.code.get(self.waves[w].pc).map(|i| i.pc).unwrap_or(ins.pc + 4);
+                let pc = to.wrapping_sub(self.launch.code_base) as u32;
+                let i = *self.index.get(&pc).ok_or_else(|| format!("{:#x}: {name} to {to:#x}, no instruction of the program", ins.pc))?;
+                if name == "s_swappc_b64" {
+                    let back = self.launch.code_base.wrapping_add(next as u64);
+                    self.waves[w].set_s64(d, back);
+                }
+                self.waves[w].pc = i;
+            }
             "s_getpc_b64" => {
                 let next = self.code.get(self.waves[w].pc).map(|i| i.pc).unwrap_or(ins.pc + 4);
                 let a = self.launch.code_base + next as u64;

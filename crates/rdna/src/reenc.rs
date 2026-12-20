@@ -38,6 +38,12 @@ pub struct Stats {
     pub sdwa_dst_parts: u32,
     /// SDWA instructions with a result of 16 bits (the register's other half zeroed after).
     pub sdwa_halves: u32,
+    /// `s_swappc_b64` calls (kept: their targets come from the user data).
+    pub calls: u32,
+    /// Jumps through a register to a known place in the code, made branches.
+    pub static_jumps: u32,
+    /// The first VGPR above the rewritten code's (its own and the temporaries).
+    pub vgprs: u32,
     /// Relays put in for branches that no longer reached.
     pub relays: u32,
     /// A debugger's branches (`s_cbranch_cdbg*`) made no-ops.
@@ -110,6 +116,35 @@ fn highest_vgpr(code: &[Inst]) -> Option<u16> {
     (0..256u16).rev().find(|&v| code.iter().any(|i| crate::wavered::touches_vgpr(i, v)))
 }
 
+/// How a program is rewritten.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Opts {
+    /// The guest address the code was read at (see [`common_subset`]).
+    pub code_base: Option<u64>,
+    /// The code is one of a linked set, a program and the subroutines it calls (`s_swappc_b64`,
+    /// returns by `s_setpc_b64`): calls and returns stay as they are. A call's target is an
+    /// address the title gives in the user data, so whoever starts the program gives the address
+    /// of the callee's rewritten code there (`analysis`'s `calls` name the words); the return
+    /// address is the host's own. A jump whose target `s_getpc_b64` plus a constant gives becomes
+    /// a branch. Each code of the set is rewritten on its own, with the same `temps_from`.
+    pub calls: bool,
+    /// The first VGPR for temporaries: above the highest of every code of a linked set
+    /// ([`first_free_vgpr`]), since a callee's temporaries must not be registers its caller
+    /// holds values in. None: above this code's own.
+    pub temps_from: Option<u16>,
+}
+
+/// The VGPR after the highest `words` name.
+pub fn first_free_vgpr(words: &[u32]) -> Result<u16, Refusal> {
+    let code = crate::decode_program(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+    Ok(highest_vgpr(&code).map_or(0, |v| v + 1))
+}
+
+/// [`common_subset_with`] for a program without calls.
+pub fn common_subset(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>, Stats), Refusal> {
+    common_subset_with(words, &Opts { code_base, ..Opts::default() })
+}
+
 /// The guest program `words` as instructions every host has ([`Stats`] says what changed);
 /// the words themselves when nothing needed changing.
 ///
@@ -117,25 +152,62 @@ fn highest_vgpr(code: &[Inst]) -> Option<u16> {
 /// address the guest's instruction gave (two moves of constants): what the program computes from
 /// it, the addresses of tables after its code, stays right wherever the result is put, because
 /// guest memory is at its own addresses on the device. Without it such a program is refused.
-/// Jumps and calls through registers are refused either way: their targets are guest code.
-pub fn common_subset(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>, Stats), Refusal> {
+/// Jumps and calls through registers are refused unless [`Opts::calls`] says how they are met.
+pub fn common_subset_with(words: &[u32], opts: &Opts) -> Result<(Vec<u32>, Stats), Refusal> {
+    let code_base = opts.code_base;
     let code = crate::decode_program(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
     let mut st = Stats { insts: code.len() as u32, ..Stats::default() };
+    st.calls = code.iter().filter(|i| i.base_name() == Some("s_swappc_b64")).count() as u32;
+    // Jumps through a register to a place in this code that is known now.
+    let static_jumps: crate::HashMap<u32, u32> = crate::pcflow::PcFlow::of(&code).map(|f| f.static_jumps.into_iter().collect()).unwrap_or_default();
     let wanted = |i: &Inst| {
         let name = i.base_name().unwrap_or("");
-        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name == "s_getpc_b64" || i.is_debug_branch()
+        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc)
     };
-    if !code.iter().any(wanted) {
+    if !code.iter().any(wanted) && !code.iter().any(crate::pcflow::is_pc_op) {
         st.out_insts = st.insts;
         return Ok((words.to_vec(), st));
     }
     if let Some(i) = code.iter().find(|i| matches!(i.base_name(), Some("s_setpc_b64" | "s_swappc_b64" | "s_call_b64"))) {
-        return Err(Refusal(format!("{:#x}: {} (a jump through a register or a call)", i.pc, i.base_name().unwrap_or("?"))));
+        if !opts.calls || i.base_name() == Some("s_call_b64") {
+            return Err(Refusal(format!("{:#x}: {} (a jump through a register or a call)", i.pc, i.base_name().unwrap_or("?"))));
+        }
+    }
+    // A jump through a register that is not known now must be a return (the address a call
+    // left, the host's own). One through an address made from `s_getpc_b64` (a table of jumps)
+    // would go to the guest's code: refused, by the registers the address may have reached.
+    if opts.calls {
+        let mut from_pc = [false; 128];
+        for _ in 0..2 {
+            for i in &code {
+                let name = i.base_name().unwrap_or("");
+                let d = i.sdst() as usize;
+                if name == "s_getpc_b64" && d < 127 {
+                    (from_pc[d], from_pc[d + 1]) = (true, true);
+                } else if matches!(i.enc, Enc::Sop1 | Enc::Sop2) && d < 127 && !crate::pcflow::is_pc_op(i) {
+                    let reads = |r: u16| (r as usize) < 128 && from_pc[r as usize];
+                    let any = reads(i.ssrc0()) || i.enc == Enc::Sop2 && reads(i.ssrc1()) || name.ends_with("64") && (reads(i.ssrc0() + 1) || i.enc == Enc::Sop2 && reads(i.ssrc1() + 1));
+                    if any {
+                        from_pc[d] = true;
+                        if name.ends_with("64") {
+                            from_pc[d + 1] = true;
+                        }
+                    }
+                }
+            }
+        }
+        for i in &code {
+            let r = i.ssrc0() as usize;
+            if i.base_name() == Some("s_setpc_b64") && !static_jumps.contains_key(&i.pc) && (r >= 127 || from_pc[r] || from_pc[r + 1]) {
+                return Err(Refusal(format!("{:#x}: s_setpc_b64 through an address computed from the code's own", i.pc)));
+            }
+        }
     }
     if code_base.is_none() && code.iter().any(|i| i.base_name() == Some("s_getpc_b64")) {
         return Err(Refusal("s_getpc_b64 without the program's address".into()));
     }
-    let top = highest_vgpr(&code).map_or(0, |v| v + 1);
+    let own_top = highest_vgpr(&code).map_or(0, |v| v + 1);
+    let top = opts.temps_from.map_or(own_top, |t| t.max(own_top));
     if top + 4 > 256 {
         return Err(Refusal("no VGPR free above the program's".into()));
     }
@@ -167,6 +239,15 @@ pub fn common_subset(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>,
             chunks.push(a.words());
             st.out_insts += 1;
             st.debug_branches += 1;
+            continue;
+        }
+        if static_jumps.contains_key(&i.pc) {
+            // (Its target is put in with the branches' below.)
+            let mut a = crate::asm::Asm::new();
+            a.sopp("s_branch", 0);
+            chunks.push(a.words());
+            st.out_insts += 1;
+            st.static_jumps += 1;
             continue;
         }
         if name == "s_getpc_b64" {
@@ -327,6 +408,7 @@ pub fn common_subset(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>,
         chunks.push(out);
     }
     st.temps = used;
+    st.vgprs = top as u32 + used;
     // Branches: to where their targets are now. One that no longer reaches (16 bits of words)
     // goes by a relay: an `s_branch` put after an instruction nothing falls out of (another
     // `s_branch`, the program's end), which is on no path of its own.
@@ -340,11 +422,11 @@ pub fn common_subset(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>,
     }
     let mut branches: Vec<(At, At)> = Vec::new();
     for (k, i) in code.iter().enumerate() {
-        let Some(t) = i.branch_target() else { continue };
+        let Some(t) = i.branch_target().or_else(|| static_jumps.get(&i.pc).copied()) else { continue };
         let to = if t == end_pc { code.len() } else { *index.get(&t).ok_or_else(|| Refusal(format!("{:#x}: a branch into an instruction", i.pc)))? };
         branches.push((At::Inst(k), At::Inst(to)));
     }
-    let dead_end = |k: usize| code[k].is_endpgm() || code[k].base_name() == Some("s_branch");
+    let dead_end = |k: usize| code[k].is_endpgm() || matches!(code[k].base_name(), Some("s_branch" | "s_setpc_b64"));
     // Relays: the instruction each stands after.
     let mut relays: Vec<usize> = Vec::new();
     let reach = i16::MAX as i64 - 8;
@@ -433,12 +515,16 @@ mod tests {
     /// The registers a program leaves (SGPRs, and VGPRs `0..vgprs` of 32 lanes), by the reference
     /// interpreter.
     fn run(words: &[u32], vgprs: usize) -> (Vec<u32>, Vec<[u32; 64]>) {
-        let code = crate::decode_program(words).unwrap();
+        run_code(&crate::decode_program(words).unwrap(), vgprs, 0x10_7000_0000, vec![])
+    }
+
+    /// The same for decoded (linked) code at `code_base` with `user` in the first SGPRs.
+    fn run_code(code: &[Inst], vgprs: usize, code_base: u64, user: Vec<u32>) -> (Vec<u32>, Vec<[u32; 64]>) {
         let last = std::rc::Rc::new(std::cell::RefCell::new((Vec::new(), Vec::new())));
         let mut env = NoMem;
-        let launch = Launch { wave64: false, local_size: [32, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base: 0x10_7000_0000, float_mode: 0xC0, probe: None };
+        let launch = Launch { wave64: false, local_size: [32, 1, 1], rsrc2: (user.len() as u32) << 1, user, group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base, float_mode: 0xC0, probe: None };
         {
-            let mut g = Group::new(&code, &mut env, launch);
+            let mut g = Group::new(code, &mut env, launch);
             let l = last.clone();
             g.trace = Some(Box::new(move |_, _, s, v| *l.borrow_mut() = (s.to_vec(), v[..vgprs].to_vec())));
             g.run(10_000_000).unwrap();
@@ -554,6 +640,72 @@ mod tests {
         assert!(v0[16][1..32].iter().all(|&x| f32::from_bits(x).is_infinite()));
     }
 
+    /// A program that calls a subroutine at an address from its user data; the subroutine jumps
+    /// within itself through `s_getpc_b64` plus a constant and returns. Each rewritten on its
+    /// own and put elsewhere, with the rewritten subroutine's address in the user data, they
+    /// leave the registers the guest's leave (but the pair that held the return address).
+    #[test]
+    fn a_call_through_the_user_data_and_a_jump_within_the_callee() {
+        use crate::asm::Src::{I, S};
+        let (guest, callee_at) = (0x10_7000_0000u64, 0x1000u32);
+        let mut main: Vec<u32> = Vec::new();
+        let mut a = Asm::new();
+        a.vop1("v_cvt_f32_u32", 1, V(0));
+        a.vop1("v_mov_b32", 2, L(0.5f32.to_bits()));
+        a.vop1("v_mov_b32", 3, L(1.0f32.to_bits()));
+        // (A value the caller keeps across the call, in the register after the callee's highest.)
+        a.vop1("v_mov_b32", 7, L(77));
+        main.extend(a.words());
+        main.push(vop2_raw("v_mac_f32", 3, 256 + 1, 2));
+        let mut a = Asm::new();
+        a.sop1("s_swappc_b64", 0, S(0));
+        main.extend(a.words());
+        main.push(vop2_raw("v_mac_f32", 3, 256 + 1, 2));
+        let mut a = Asm::new();
+        a.end();
+        main.extend(a.words());
+
+        let mut callee: Vec<u32> = Vec::new();
+        callee.push(vop2_raw("v_mac_f32", 3, 256 + 2, 2));
+        let mut a = Asm::new();
+        a.sop1("s_getpc_b64", 4, I(0));
+        a.sop2("s_add_u32", 4, S(4), I(16));
+        a.sop2("s_addc_u32", 5, S(5), I(0));
+        a.sop1("s_setpc_b64", 0, S(4));
+        // (Jumped over.)
+        a.vop1("v_mov_b32", 3, V(0));
+        a.vop2("v_add_f32", 6, V(3), 1);
+        callee.extend(a.words());
+        // (v6 again from itself, with the temporary: v_mac v6, v6, v2.)
+        callee.push(vop2_raw("v_mac_f32", 6, 256 + 6, 2));
+        let mut a = Asm::new();
+        a.sop1("s_setpc_b64", 0, S(0));
+        callee.extend(a.words());
+
+        let link = |main: &[u32], callee: &[u32], at: u32| crate::pcflow::link(&crate::decode_program(main).unwrap(), &[(at as i64, callee)]).unwrap();
+        let target = guest + callee_at as u64;
+        let (s0, v0) = run_code(&link(&main, &callee, callee_at), 8, guest, vec![target as u32, (target >> 32) as u32]);
+
+        assert!(common_subset(&main, Some(guest)).is_err(), "a call is refused unless the set is said to be linked");
+        let temps_from = first_free_vgpr(&main).unwrap().max(first_free_vgpr(&callee).unwrap());
+        assert_eq!(temps_from, 8);
+        let (main2, st) = common_subset_with(&main, &Opts { code_base: Some(guest), calls: true, temps_from: Some(temps_from) }).unwrap();
+        assert_eq!((st.calls, st.mul_adds, st.static_jumps), (1, 2, 0));
+        let (callee2, st) = common_subset_with(&callee, &Opts { code_base: Some(target), calls: true, temps_from: Some(temps_from) }).unwrap();
+        assert_eq!((st.calls, st.mul_adds, st.static_jumps, st.getpcs), (0, 2, 1, 1));
+        assert_eq!(st.vgprs, 9, "one temporary, above the caller's v7");
+        // Elsewhere: the program at another address, its callee at another distance.
+        let (host, callee_host) = (0x20_0000_0000u64, 0x4000u32);
+        let to = host + callee_host as u64;
+        let (s1, v1) = run_code(&link(&main2, &callee2, callee_host), 8, host, vec![to as u32, (to >> 32) as u32]);
+        assert_eq!(s0[2..], s1[2..]);
+        assert_eq!(v0, v1);
+        assert_eq!(v0[7][5], 77);
+        // (The callee ran, and the instruction jumped over did not.)
+        assert_eq!(f32::from_bits(v0[3][4]), 1.0 + 2.0 + 0.25 + 2.0);
+        assert_ne!(v0[6][4], 0);
+    }
+
     /// A loop whose backward branch and a forward branch over it no longer reach once 12,000
     /// multiply-adds are two instructions each: both go by relays, and the program runs the same.
     #[test]
@@ -666,15 +818,22 @@ mod tests {
         let mut sum = Stats::default();
         let mut why: std::collections::BTreeMap<String, u32> = Default::default();
         let mut temps = [0u32; 5];
+        let (mut with_calls, mut top) = (0u32, 0u32);
         while o + 12 <= b.len() {
             let k = u32::from_le_bytes(b[o + 8..o + 12].try_into().unwrap()) as usize;
             o += 12;
             let words: Vec<u32> = b[o..o + 4 * k].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             o += 4 * k;
             n += 1;
-            match common_subset(&words, Some(0x10_7000_0000)) {
+            // (As one of a linked set: what a program with calls needs. Its callees are not in the
+            // store, so the temporaries are above its own registers here.)
+            match common_subset_with(&words, &Opts { code_base: Some(0x10_7000_0000), calls: true, temps_from: None }) {
                 Ok((out, st)) => {
                     ok += 1;
+                    sum.calls += st.calls;
+                    with_calls += (st.calls > 0) as u32;
+                    sum.static_jumps += st.static_jumps;
+                    top = top.max(st.vgprs);
                     assert!(crate::decode_program(&out).is_ok());
                     sum.insts += st.insts;
                     sum.out_insts += st.out_insts;
@@ -696,7 +855,7 @@ mod tests {
                 }
             }
         }
-        println!("CENSUS {n} programs, {ok} rewritten: {sum:?}; programs by temporaries taken {temps:?}");
+        println!("CENSUS {n} programs, {ok} rewritten ({with_calls} with calls; most VGPRs {top}): {sum:?}; programs by temporaries taken {temps:?}");
         println!("CENSUS refused: {why:#?}");
     }
 }
