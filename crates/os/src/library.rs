@@ -149,8 +149,6 @@ impl ArchiveCache {
         if !metadata.is_file() {
             return None;
         }
-        let mut key = DefaultHasher::new();
-        path.hash(&mut key);
         let mut stamp = DefaultHasher::new();
         metadata.len().hash(&mut stamp);
         metadata.modified().ok()?.hash(&mut stamp);
@@ -163,7 +161,7 @@ impl ArchiveCache {
             metadata.ctime().hash(&mut stamp);
             metadata.ctime_nsec().hash(&mut stamp);
         }
-        Some(Self { dir: cache.join(format!("{:016x}", key.finish())), stamp: stamp.finish() })
+        Some(Self { dir: cache.join(cache_key(path)), stamp: stamp.finish() })
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -197,6 +195,26 @@ impl ArchiveCache {
         };
         if write().is_err() {
             let _ = std::fs::remove_file(tmp);
+        }
+    }
+}
+
+/// The cache folder name of the archive at `path`.
+fn cache_key(path: &Path) -> String {
+    let mut key = DefaultHasher::new();
+    path.hash(&mut key);
+    format!("{:016x}", key.finish())
+}
+
+/// Removes cached artwork of archives no longer in the games folder (moved, renamed or deleted).
+/// Only folders named like the cache's own are touched.
+fn prune(cache: &Path, games: &[PathBuf]) {
+    let Ok(rd) = std::fs::read_dir(cache) else { return };
+    let keep: std::collections::HashSet<String> = games.iter().map(|p| cache_key(p)).collect();
+    for d in rd.flatten() {
+        let name = d.file_name().to_string_lossy().into_owned();
+        if name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit()) && !keep.contains(&name) {
+            let _ = std::fs::remove_dir_all(d.path());
         }
     }
 }
@@ -262,12 +280,14 @@ pub fn background(path: &Path, cache: &Path) -> Option<Rgba> {
 pub fn scan(dir: PathBuf, cache: PathBuf, wake: impl Fn() + Send + 'static) -> mpsc::Receiver<Option<Entry>> {
     let (tx, rx) = mpsc::sync_channel(4);
     std::thread::spawn(move || {
-        for p in candidates(&dir) {
-            if tx.send(Some(read_entry(&p, Some(&cache), true, false))).is_err() {
+        let games = candidates(&dir);
+        for p in &games {
+            if tx.send(Some(read_entry(p, Some(&cache), true, false))).is_err() {
                 return;
             }
             wake();
         }
+        prune(&cache, &games);
         let _ = tx.send(None);
         wake();
     });
@@ -328,6 +348,11 @@ mod tests {
         let mut reader = LibraryReader::new(&path, Some(&cache));
         assert_eq!(reader.read("sce_sys/param.json", MAX_PARAM_BYTES), Some(param));
         assert!(reader.opened.is_none(), "cached metadata did not reopen the package");
+        let stale = cache.join("0123456789abcdef");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(cache.join("not-ours")).unwrap();
+        prune(&cache, std::slice::from_ref(&path));
+        assert!(!stale.exists() && cache.join("not-ours").exists() && cache.join(cache_key(&path)).exists());
         std::fs::write(&path, b"changed package").unwrap();
         let mut reader = LibraryReader::new(&path, Some(&cache));
         assert!(reader.read("sce_sys/param.json", MAX_PARAM_BYTES).is_none());
