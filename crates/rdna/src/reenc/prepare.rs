@@ -155,7 +155,7 @@ fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, i: &Inst, proof: &D
         // RDNA4 scalar buffers require dword-aligned stride and byte extent.
         // A byte-stride guest descriptor needs a separate bounds conversion.
         if stride % 4 != 0 || (stride == 0 && words[2] % 4 != 0)
-            || i.smem_soffset() != crate::OP_NULL || i.smem_sbase() % 4 != 0
+            || i.smem_offset() % 4 != 0 || i.smem_soffset() != crate::OP_NULL || i.smem_sbase() % 4 != 0
             || i.smem_sbase() + 4 > crate::OP_VCC_LO {
             return Err(refuse());
         }
@@ -455,6 +455,9 @@ mod tests {
         for buffers in [&byte_stride, &raw_unaligned] {
             assert!(prepare(&program, Descriptors::Guest(DescriptorSnapshots { buffers, ..DescriptorSnapshots::default() })).is_err());
         }
+        let unaligned_offset = [words[0], words[1] | 1, words[2]];
+        let unaligned = ComputePlan::new(&unaligned_offset, launch).unwrap();
+        assert!(prepare(&unaligned, proof()).is_err());
         let dynamic_offset = [words[0], 4 << 25, words[2]];
         let dynamic = ComputePlan::new(&dynamic_offset, launch).unwrap();
         assert!(prepare(&dynamic, proof()).is_err());

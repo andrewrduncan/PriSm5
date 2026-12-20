@@ -595,7 +595,7 @@ fn scalar_vsharp_shim(i: &Inst, mut free: u128) -> Result<Vec<u32>, Refusal> {
     use crate::asm::{Asm, Src::{I, L, S}};
     let source = i.smem_sbase();
     if !i.base_name().is_some_and(|name| name.starts_with("s_buffer_load_dword"))
-        || i.smem_soffset() != crate::OP_NULL || i.smem_offset() < 0
+        || i.smem_soffset() != crate::OP_NULL || i.smem_offset() < 0 || i.smem_offset() % 4 != 0
         || source % 4 != 0 || source + 4 > OP_VCC_LO
     {
         return Err(Refusal(format!("{:#x}: unsupported scalar buffer descriptor", i.pc)));
