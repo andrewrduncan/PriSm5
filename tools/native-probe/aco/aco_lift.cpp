@@ -335,10 +335,13 @@ operand(const std::string& t, unsigned bytes, Mods* m)
       return Operand(r.reg, rc_of(r));
    int64_t v;
    uint32_t bits;
+   /* Every supported target is GFX10.3 or newer, so the common inline
+    * constants include 1/(2*pi). Preserve the exact value without a literal
+    * dword that LLVM would canonicalize away on reassembly. */
    if (parse_float_bits(s, &bits))
-      return bytes == 8 ? Operand::c64(bits) : Operand::c32(bits);
+      return Operand::get_const(GFX10_3, bits, bytes == 8 ? 8 : 4);
    if (parse_int(s, &v))
-      return bytes == 8 ? Operand::c64((uint64_t)v) : Operand::c32((uint32_t)v);
+      return Operand::get_const(GFX10_3, bytes == 8 ? (uint64_t)v : (uint32_t)v, bytes == 8 ? 8 : 4);
    die("bad operand " + t);
    return Operand();
 }
