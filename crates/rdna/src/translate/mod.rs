@@ -6186,25 +6186,31 @@ pub fn whole_wave_pcs(code: &[Inst]) -> crate::HashSet<u32> {
             }
         }
     }
-    if wide_exec_blocks() {
-        widened_past_block(code, &mut out);
+    // (2, a candidate: a move from an SGPR or VCC is taken for a restore without proof, as
+    // within the block; what lasts past the block is `s_mov exec, -1` and the like.)
+    match wide_exec_blocks() {
+        0 => {}
+        mode => widened_past_block(code, mode == 2, &mut out),
     }
     out
 }
 
-/// `DS_WIDE_EXEC_BLOCKS=1` (off): [`whole_wave_pcs`] follows a widened EXEC past its block
-/// ([`widened_past_block`], review C30). As written it knows a waterfall's kept mask and a mask
-/// given back after an inner branch, and no more of the loops compilers write (`s_mov exec, s`
-/// after a loop left by `s_cbranch_scc1`, `s_mov exec, vcc`): 350 of GTA VI's 1,021 learned
-/// compute programs leave the native plan with it (census 2026-12-19), and no fault is known
-/// from the hole, so it waits for proofs of those forms.
-fn wide_exec_blocks() -> bool {
+/// `DS_WIDE_EXEC_BLOCKS` (off): [`whole_wave_pcs`] follows a widened EXEC past its block
+/// ([`widened_past_block`], review C30). 1: a mask moved back to EXEC must be proved the lanes'
+/// own (taken after the branches, or a waterfall's kept mask); 2: a move from an SGPR or VCC is
+/// taken for a restore, as within the block, and only `s_mov exec, -1` and the like last. Both
+/// count only branches that depend on the lane ([`crate::uniform`]). With them 350 and 239 of
+/// GTA VI's 1,021 learned compute programs leave the native plan (census 2026-12-20; 18 and 11
+/// of its 45 heaviest): their loops set EXEC whole at the merge points of branches the analysis
+/// takes for lane-dependent, with first-lane reads behind. No fault is known from the hole, so
+/// it is off until the lanes present are followed as a set, block by block.
+fn wide_exec_blocks() -> u32 {
     #[cfg(test)]
     if WIDE_EXEC_HERE.with(|c| c.get()) {
-        return true;
+        return 1;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_WIDE_EXEC_BLOCKS").is_ok_and(|v| v == "1"))
+    static ON: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_WIDE_EXEC_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -6220,17 +6226,31 @@ thread_local! {
 /// taken after those branches (`s_or` or `s_xor exec, exec, s` or a move from `s`, `s` written last by a
 /// saveexec, a move from EXEC or a compare, with no way into the code between that passes the
 /// taking by): the lanes it turns on were on after the branches, so they are there.
-fn widened_past_block(code: &[Inst], out: &mut crate::HashSet<u32>) {
+fn widened_past_block(code: &[Inst], moves_restore: bool, out: &mut crate::HashSet<u32>) {
     let is_exec = |r: u16| r == crate::OP_EXEC_LO || r == crate::OP_EXEC_HI;
     // (from, to, loop): a forward branch at `from` to `to` (the code between is skipped), or a
     // loop from its head `from` to the instruction after its backward branch.
     let mut regions: Vec<(u32, u32, bool)> = Vec::new();
+    // (Only a branch that depends on the lane parts them, `crate::uniform`: one on a compare of
+    // scalars, `s_cmp_lt_u32 s3, s2; s_cbranch_scc0`, sends every lane the same way. A loop
+    // parts them when its backward branch does or such a branch leaves it; a jump over an else
+    // part when such a branch comes into that part.)
+    let divergent = crate::uniform::analyze(code).divergent_branches;
     for (k, i) in code.iter().enumerate() {
         let Some(t) = i.branch_target() else { continue };
+        let next = code.get(k + 1).map_or(i.pc + 4, |n| n.pc);
+        let parts = if t > i.pc {
+            divergent.contains(&i.pc) || i.base_name() == Some("s_branch") && code.iter().any(|b| divergent.contains(&b.pc) && b.branch_target().is_some_and(|bt| i.pc < bt && bt < t))
+        } else {
+            divergent.contains(&i.pc) || code.iter().any(|b| divergent.contains(&b.pc) && t <= b.pc && b.pc < next && b.branch_target().is_some_and(|bt| bt < t || bt >= next))
+        };
+        if !parts {
+            continue;
+        }
         if t > i.pc {
             regions.push((i.pc, t, false));
         } else {
-            regions.push((t, code.get(k + 1).map_or(i.pc + 4, |n| n.pc), true));
+            regions.push((t, next, true));
         }
     }
     if regions.is_empty() {
@@ -6300,7 +6320,8 @@ fn widened_past_block(code: &[Inst], out: &mut crate::HashSet<u32>) {
             let straight = code.iter().all(|b| b.branch_target().is_none_or(|t| !(w.pc < t && t <= i.pc) || w.pc < b.pc && b.pc < i.pc) || back_of_kept(b));
             of_exec && left_at.is_none_or(|l| w.pc > l) && straight
         });
-        if given_back {
+        let restores = moves_restore && matches!(n, "s_mov_b64" | "s_mov_b32") && i.ssrc0() <= crate::OP_VCC_LO + 1;
+        if given_back || restores {
             continue;
         }
         let from = around.iter().filter(|r| r.2).map(|r| r.0).min().map_or(i.pc + 1, |h| h.min(i.pc + 1));
@@ -10731,22 +10752,23 @@ pub(crate) mod tests {
     #[test]
     fn a_widened_exec_lasts_until_the_lanes_come_back() {
         WIDE_EXEC_HERE.with(|c| c.set(true));
-        let wide = |words: &[u32]| whole_wave_pcs(&crate::decode_program(words).unwrap());
+        // (Each after v_cmp_lg_u32 0, v0: the branches depend on the lane.)
+        let wide = |words: &[u32]| whole_wave_pcs(&crate::decode_program(&[&[0x7d8a0080], words].concat()).unwrap());
         // s_and_saveexec_b64 s0, vcc; s_cbranch_execz done; s_mov_b64 exec, -1; s_branch x;
         // x: v_mov_b32 v1, v2; done: s_endpgm
         let words = [0xbe80246a, 0xbf880003, 0xbefe04c1, 0xbf820000, 0x7e020302, 0xbf810000];
         let names: Vec<_> = crate::decode_program(&words).unwrap().iter().filter_map(|i| i.name().map(str::to_string)).collect();
         assert_eq!(names, ["s_and_saveexec_b64", "s_cbranch_execz", "s_mov_b64", "s_branch", "v_mov_b32", "s_endpgm"]);
         let w = wide(&words);
-        assert!(w.contains(&12) && w.contains(&16) && !w.contains(&20), "the block after the widening is whole-wave code too: {w:?}");
+        assert!(w.contains(&16) && w.contains(&20) && !w.contains(&24), "the block after the widening is whole-wave code too: {w:?}");
         // A move from a mask saved before the branch widens as well: s_mov_b64 exec, s0.
         let w = wide(&[0xbe80246a, 0xbf880003, 0xbefe0400, 0xbf820000, 0x7e020302, 0xbf810000]);
-        assert!(w.contains(&16), "{w:?}");
+        assert!(w.contains(&20), "{w:?}");
         // An inner if gives back the mask it took inside the outer one: s_and_saveexec_b64 s0, vcc;
         // s_cbranch_execz end0; s_and_saveexec_b64 s2, vcc; s_cbranch_execz end1; v_mov_b32;
         // end1: s_or_b64 exec, exec, s2; s_branch next; next: v_mov_b32; end0: s_or_b64 exec, exec, s0
         let w = wide(&[0xbe80246a, 0xbf880006, 0xbe82246a, 0xbf880001, 0x7e020302, 0x88fe027e, 0xbf820000, 0x7e020302, 0x88fe007e, 0xbf810000]);
-        assert!(w.contains(&24) && !w.contains(&28), "{w:?}");
+        assert!(w.contains(&28) && !w.contains(&32), "{w:?}");
     }
 
     /// A waterfall loop keeps its lanes in a mask taken before it: the mask given back to EXEC
