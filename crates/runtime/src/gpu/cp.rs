@@ -6486,9 +6486,10 @@ impl Cp {
         d
     }
 
-    fn guest_work_record(&self, digest: super::replay::Digest) {
+    fn guest_work_record(&self, kind: &'static str, state: u64, digest: super::replay::Digest) {
         super::replay_guest::work(
-            &self.name, digest,
+            &self.name,
+            super::replay_guest::WorkObservation { packet: self.cur_packet, kind, state, work: digest.finish() },
             self.held.is_some() || self.past.is_some() || self.past_wait.is_some(),
         );
     }
@@ -6496,9 +6497,10 @@ impl Cp {
     fn guest_indirect_dispatch(&self, args: u64, initiator: u32) {
         if super::replay_guest::active() {
             let mut digest = self.guest_work_digest(b"dispatch-indirect");
+            let state = digest.value();
             digest.u64(args);
             digest.u32(initiator);
-            self.guest_work_record(digest);
+            self.guest_work_record("dispatch-indirect", state, digest);
         }
     }
 
@@ -6530,9 +6532,10 @@ impl Cp {
     fn dispatch(&mut self, groups: [u32; 3], initiator: u32) {
         if super::replay_guest::active() {
             let mut digest = self.guest_work_digest(b"dispatch");
+            let state = digest.value();
             digest.words(&groups);
             digest.u32(initiator);
-            self.guest_work_record(digest);
+            self.guest_work_record("dispatch", state, digest);
         }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Dispatch);
         let _detail = super::timeline::detail("record: dispatch wrapper");
@@ -6725,6 +6728,7 @@ impl Cp {
     fn draw(&mut self, args: super::exec::DrawArgs) {
         if super::replay_guest::active() {
             let mut digest = self.guest_work_digest(b"draw");
+            let state = digest.value();
             digest.u32(args.count);
             digest.u32(args.instances);
             digest.u32(u32::from(args.index.is_some()));
@@ -6739,7 +6743,7 @@ impl Cp {
             if let Some(instance) = args.base_inst { digest.u32(u32::from(instance)); }
             digest.u32(u32::from(args.gpu.is_some()));
             if let Some(address) = args.gpu { digest.u64(address); }
-            self.guest_work_record(digest);
+            self.guest_work_record("draw", state, digest);
         }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Draw);
         let _detail = super::timeline::detail("record: draw wrapper");

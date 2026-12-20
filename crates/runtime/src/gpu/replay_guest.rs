@@ -10,12 +10,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static QUEUES: Mutex<Option<BTreeMap<String, Queue>>> = Mutex::new(None);
+static FIRST_WORK: Mutex<BTreeMap<String, Vec<WorkObservation>>> = Mutex::new(BTreeMap::new());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WorkObservation {
+    pub packet: u64,
+    pub kind: &'static str,
+    pub state: u64,
+    pub work: u64,
+}
+
 
 struct Queue {
     packets: Digest,
     work: Digest,
     packet_count: u64,
     work_count: u64,
+    work_observations: Vec<WorkObservation>,
     incomplete: BTreeSet<&'static str>,
 }
 
@@ -26,6 +37,7 @@ impl Default for Queue {
             work: Digest::new(),
             packet_count: 0,
             work_count: 0,
+            work_observations: Vec::new(),
             incomplete: BTreeSet::new(),
         }
     }
@@ -41,10 +53,23 @@ pub(super) fn begin() {
     ACTIVE.store(true, Ordering::Release);
 }
 
-pub(super) fn end(iteration: u32, completed: bool) {
+pub(super) fn end(iteration: u32, completed: bool, last: bool) {
     ACTIVE.store(false, Ordering::Release);
     let Some(queues) = QUEUES.lock().take() else { return };
+    let mut first_work = FIRST_WORK.lock();
+    if iteration == 1 {
+        first_work.clear();
+    }
     for (name, mut q) in queues {
+        if iteration == 1 {
+            first_work.insert(name.clone(), std::mem::take(&mut q.work_observations));
+        } else if let Some(first) = first_work.get(&name) {
+            let current = &q.work_observations;
+            let difference = first.iter().zip(current).position(|(a, b)| a != b);
+            if let Some(at) = difference.or_else(|| (first.len() != current.len()).then_some(first.len().min(current.len()))) {
+                crate::info!("guest replay first work difference iteration {iteration} {name}: observation {at}, first {:?}, current {:?}, counts {}/{}", first.get(at), current.get(at), first.len(), current.len());
+            }
+        }
         if !completed { q.incomplete.insert("iteration incomplete"); }
         let reasons = q.incomplete.into_iter().collect::<Vec<_>>().join(", ");
         crate::info!(
@@ -52,6 +77,9 @@ pub(super) fn end(iteration: u32, completed: bool) {
             q.packets.finish(), q.packet_count, q.work.finish(), q.work_count,
             if reasons.is_empty() { "" } else { ", partial: " }, reasons,
         );
+    }
+    if last || !completed {
+        first_work.clear();
     }
 }
 
@@ -100,12 +128,13 @@ impl PacketReads {
     }
 }
 
-pub(super) fn work(name: &str, digest: Digest, speculative: bool) {
+pub(super) fn work(name: &str, observation: WorkObservation, speculative: bool) {
     let mut queues = QUEUES.lock();
     let Some(queues) = queues.as_mut() else { return };
     let q = queues.entry(name.into()).or_default();
     q.work_count += 1;
-    q.work.u64(digest.finish());
+    q.work.u64(observation.work);
+    q.work_observations.push(observation);
     if speculative { q.incomplete.insert("speculative work"); }
     if name.contains("-par") { q.incomplete.insert("parallel worker stream"); }
 }

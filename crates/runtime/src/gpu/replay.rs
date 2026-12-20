@@ -142,7 +142,6 @@ impl Digest {
         self.0
     }
 
-    #[cfg(gpu_vulkan)]
     pub(super) fn value(&self) -> u64 {
         self.0
     }
@@ -665,7 +664,7 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
         let done = quiesce(Duration::from_secs(60));
         let s1 = sample();
         if digest_enabled() {
-            super::replay_guest::end(i + 1, done);
+            super::replay_guest::end(i + 1, done, i + 1 == iterations);
         }
         #[cfg(gpu_vulkan)]
         if digest_enabled() {
