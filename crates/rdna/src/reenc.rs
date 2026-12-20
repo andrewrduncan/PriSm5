@@ -16,6 +16,11 @@
 
 use crate::{bits, Enc, Ext, Inst, OP_LITERAL, OP_VCC_LO, OP_VGPR0};
 
+mod sampler;
+pub use sampler::{plain_sampler_uses, NativeGfx, SamplerUse};
+mod image;
+pub use image::{linear_image_uses, TsharpUse};
+
 /// Why a program is not rewritten.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Refusal(pub String);
@@ -52,6 +57,10 @@ pub struct Stats {
     pub getpcs: u32,
     /// Buffer accesses with a copied native-layout V#.
     pub vsharp_shims: u32,
+    /// Sampled image accesses with a copied native-layout S#.
+    pub sampler_shims: u32,
+    /// Image accesses with a copied native-layout T#.
+    pub tsharp_shims: u32,
     /// VGPRs taken above the program's highest.
     pub temps: u32,
 }
@@ -262,21 +271,78 @@ fn host_vsharp_format(guest: u8) -> Option<u32> {
     })
 }
 
+/// Identify a MUBUF descriptor user (true for formatted operations). Cache-control
+/// instructions and other encodings have no V# conversion in this pass.
+fn vsharp_user(i: &Inst) -> Result<Option<bool>, Refusal> {
+    if i.enc != Enc::Mubuf {
+        return Ok(None);
+    }
+    let name = i.base_name().unwrap_or("");
+    if matches!(name, "buffer_gl0_inv" | "buffer_gl1_inv") {
+        return Ok(None);
+    }
+    if bits(i.w1, 23, 1) != 0 {
+        return Err(Refusal(format!("{:#x}: V# status-return form is not supported", i.pc)));
+    }
+    if name.starts_with("buffer_load_format_") || name.starts_with("buffer_store_format_") {
+        Ok(Some(true))
+    } else if name.starts_with("buffer_load_") || name.starts_with("buffer_store_") || name.starts_with("buffer_atomic_") {
+        Ok(Some(false))
+    } else {
+        Err(Refusal(format!("{:#x}: unsupported MUBUF instruction", i.pc)))
+    }
+}
+
+/// Select plain MUBUF conversions from proven descriptor snapshots, indexed by
+/// `Plan::resources`. The caller establishes that the flags and format in each
+/// snapshot hold at every dynamic use, including after any GPU writes. Base and
+/// count are never baked into the shader. Other resource encoding classes need
+/// their own admission checks. A missing or run-time-picked descriptor is refused.
+pub fn plain_vsharp_uses(
+    code: &[Inst], plan: &crate::analysis::Plan, descriptors: &[Option<[u32; 4]>],
+) -> Result<Vec<VsharpUse>, Refusal> {
+    let mut uses = Vec::new();
+    for i in code {
+        let Some(formatted) = vsharp_user(i)? else { continue };
+        let Some(&(resource, _)) = plan.inst_res.get(&i.pc) else {
+            return Err(Refusal(format!("{:#x}: MUBUF use has no descriptor provenance", i.pc)));
+        };
+        let Some(r) = plan.resources.get(resource) else {
+            return Err(Refusal(format!("{:#x}: MUBUF descriptor index is outside the plan", i.pc)));
+        };
+        if r.kind != crate::analysis::ResKind::Buffer || r.runtime || r.picked {
+            return Err(Refusal(format!("{:#x}: V# is not a single provable buffer resource", i.pc)));
+        }
+        let Some(words) = descriptors.get(resource).and_then(|words| *words) else {
+            return Err(Refusal(format!("{:#x}: V# has no valid descriptor snapshot", i.pc)));
+        };
+        if words[1] & 0xc000_0000 != 0 || words[3] & ((1 << 23) | (3 << 30)) != 0 {
+            return Err(Refusal(format!("{:#x}: V# is not a plain unswizzled buffer", i.pc)));
+        }
+        let guest_format = bits(words[3], 12, 7) as u8;
+        if formatted && host_vsharp_format(guest_format).is_none() {
+            return Err(Refusal(format!("{:#x}: V# format {guest_format} has no corresponding host format", i.pc)));
+        }
+        uses.push(VsharpUse { pc: i.pc, guest_format: Some(guest_format) });
+    }
+    Ok(uses)
+}
+
 /// Copy a plain descriptor into dead scalar registers and convert its layout. The
 /// native gfx1011 and gfx1036 bounds probes agree with gfx11's end checks, so the
 /// guest OOB_SELECT bits and the hardware memory instruction remain intact.
 fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>, Refusal> {
     use crate::asm::Asm;
     use crate::asm::Src::{I, L, S};
-    let name = i.base_name().unwrap_or("");
-    let formatted = name.starts_with("buffer_load_format_") || name.starts_with("buffer_store_format_");
-    let raw = !formatted && (name.starts_with("buffer_load_") || name.starts_with("buffer_store_") || name.starts_with("buffer_atomic_"));
-    let host_format = if raw {
+    let Some(formatted) = vsharp_user(i)? else {
+        return Err(Refusal(format!("{:#x}: instruction has no MUBUF descriptor to convert", i.pc)));
+    };
+    let host_format = if !formatted {
         if use_info.guest_format.is_some_and(|format| format >= 128) {
             return Err(Refusal(format!("{:#x}: guest V# format exceeds its field", i.pc)));
         }
         use_info.guest_format.map(|guest| (guest, if guest == 0 { 0 } else { 20 }))
-    } else if formatted {
+    } else {
         let Some(guest) = use_info.guest_format else {
             return Err(Refusal(format!("{:#x}: formatted V# needs a proved guest format", i.pc)));
         };
@@ -284,12 +350,7 @@ fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>
             return Err(Refusal(format!("{:#x}: formatted V# has no corresponding host format", i.pc)));
         };
         Some((guest, host))
-    } else {
-        return Err(Refusal(format!("{:#x}: unsupported V# instruction", i.pc)));
     };
-    if i.enc != Enc::Mubuf || bits(i.w1, 23, 1) != 0 {
-        return Err(Refusal(format!("{:#x}: unsupported plain V# shim shape", i.pc)));
-    }
     let source = i.buf_srsrc();
     if source + 4 > OP_VCC_LO {
         return Err(Refusal(format!("{:#x}: V# exceeds general-purpose SGPRs", i.pc)));
@@ -360,6 +421,22 @@ pub struct VsharpUse {
 pub fn common_subset_with_vsharp_uses(
     words: &[u32], opts: &Opts, shims: &[VsharpUse], reserved_sgprs: u128,
 ) -> Result<(Vec<u32>, Stats), Refusal> {
+    common_subset_with_descriptor_uses(words, opts, shims, &[], reserved_sgprs)
+}
+
+/// Re-encode selected buffer and sampler descriptor uses, with scratch registers shared
+/// by the two conversions. Every selected use must have its descriptor layout proved.
+pub fn common_subset_with_descriptor_uses(
+    words: &[u32], opts: &Opts, shims: &[VsharpUse], samplers: &[SamplerUse], reserved_sgprs: u128,
+) -> Result<(Vec<u32>, Stats), Refusal> {
+    common_subset_with_image_uses(words, opts, shims, samplers, &[], reserved_sgprs)
+}
+
+/// Re-encode selected V#, S# and linear 2D T# uses. A sampled image can
+/// have both its descriptors converted, with separate scratch register groups.
+pub fn common_subset_with_image_uses(
+    words: &[u32], opts: &Opts, shims: &[VsharpUse], samplers: &[SamplerUse], images: &[TsharpUse], reserved_sgprs: u128,
+) -> Result<(Vec<u32>, Stats), Refusal> {
     let code_base = opts.code_base;
     let code = crate::decode_program(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
     let mut st = Stats { insts: code.len() as u32, ..Stats::default() };
@@ -367,13 +444,23 @@ pub fn common_subset_with_vsharp_uses(
     if shim_uses.len() != shims.len() {
         return Err(Refusal("duplicate buffer V# shim PC".into()));
     }
-    let scratch = if shims.is_empty() {
+    let sampler_uses: crate::HashMap<_, _> = samplers.iter().map(|&use_info| (use_info.pc, use_info)).collect();
+    if sampler_uses.len() != samplers.len() || sampler_uses.keys().any(|pc| shim_uses.contains_key(pc)) {
+        return Err(Refusal("duplicate descriptor shim PC".into()));
+    }
+    let image_uses: crate::HashMap<_, _> = images.iter().map(|&use_info| (use_info.pc, use_info)).collect();
+    if image_uses.len() != images.len() || image_uses.keys().any(|pc| shim_uses.contains_key(pc)) {
+        return Err(Refusal("duplicate image descriptor shim PC".into()));
+    }
+    let scratch = if shims.is_empty() && samplers.is_empty() && images.is_empty() {
         crate::HashMap::default()
     } else {
-        let pcs: Vec<_> = shims.iter().map(|use_info| use_info.pc).collect();
+        let mut pcs: Vec<_> = shim_uses.keys().chain(sampler_uses.keys()).chain(image_uses.keys()).copied().collect();
+        pcs.sort_unstable();
+        pcs.dedup();
         let masks = scratch_sgprs_before(&code, &pcs)?;
-        if masks.len() != shims.len() {
-            return Err(Refusal("buffer V# shim PC outside the program".into()));
+        if masks.len() != pcs.len() {
+            return Err(Refusal("descriptor shim PC outside the program".into()));
         }
         masks
     };
@@ -382,7 +469,7 @@ pub fn common_subset_with_vsharp_uses(
     let static_jumps: crate::HashMap<u32, u32> = crate::pcflow::PcFlow::of(&code).map(|f| f.static_jumps.into_iter().collect()).unwrap_or_default();
     let wanted = |i: &Inst| {
         let name = i.base_name().unwrap_or("");
-        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc)
+        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc) || image_uses.contains_key(&i.pc)
     };
     if !code.iter().any(wanted) && !code.iter().any(crate::pcflow::is_pc_op) {
         st.out_insts = st.insts;
@@ -456,6 +543,22 @@ pub fn common_subset_with_vsharp_uses(
             let rewritten = vsharp_shim(i, use_info, scratch[&i.pc] & !reserved_sgprs)?;
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("V# shim decode: {}", e.0)))?.len() as u32;
             st.vsharp_shims += 1;
+            chunks.push(rewritten);
+            continue;
+        }
+        if let Some(&use_info) = image_uses.get(&i.pc) {
+            let sampler = sampler_uses.get(&i.pc).copied();
+            let rewritten = image::image_shim(i, &raw, use_info, sampler, scratch[&i.pc] & !reserved_sgprs)?;
+            st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("T# shim decode: {}", e.0)))?.len() as u32;
+            st.tsharp_shims += 1;
+            st.sampler_shims += sampler.is_some() as u32;
+            chunks.push(rewritten);
+            continue;
+        }
+        if let Some(&use_info) = sampler_uses.get(&i.pc) {
+            let rewritten = sampler::sampler_shim(i, &raw, use_info, scratch[&i.pc] & !reserved_sgprs)?;
+            st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("S# shim decode: {}", e.0)))?.len() as u32;
+            st.sampler_shims += 1;
             chunks.push(rewritten);
             continue;
         }
@@ -933,6 +1036,38 @@ mod tests {
     }
 
     #[test]
+    fn vsharp_admission_checks_snapshots_and_formatted_values() {
+        use crate::asm::Src::I;
+        let mut a = Asm::new();
+        a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, false, true);
+        a.mubuf("buffer_store_dword", 1, 0, 4, I(0), 0, true, false);
+        a.end();
+        let code = crate::decode_program(&a.words()).unwrap();
+        let plan = crate::analysis::analyze_opts(&code, 8, 0, false, false);
+        assert!(plan.errors.is_empty());
+        let mut words = vec![Some(crate::conformance::raw_buffer(0x1000, 64)); plan.resources.len()];
+        let uses = plain_vsharp_uses(&code, &plan, &words).unwrap();
+        assert_eq!(uses.len(), 2);
+        assert!(uses.iter().all(|u| u.guest_format == Some(22)));
+        let input = plan.inst_res[&code[0].pc].0;
+        let good = words[input].unwrap();
+        let mut bad = good;
+        bad[1] |= 1 << 31;
+        words[input] = Some(bad);
+        assert!(plain_vsharp_uses(&code, &plan, &words).is_err());
+        bad = good;
+        bad[3] = (good[3] & !(0x7f << 12)) | (30 << 12);
+        words[input] = Some(bad);
+        assert!(plain_vsharp_uses(&code, &plan, &words).is_err());
+        words[input] = None;
+        assert!(plain_vsharp_uses(&code, &plan, &words).is_err());
+        words[input] = Some(good);
+        let (out, st) = common_subset_with_vsharp_uses(&a.words(), &Opts::default(), &plain_vsharp_uses(&code, &plan, &words).unwrap(), 0xff).unwrap();
+        assert!(crate::decode_program(&out).is_ok());
+        assert_eq!(st.vsharp_shims, 2);
+    }
+
+    #[test]
     fn scalar_scratch_respects_branch_uses_and_definite_writes() {
         use crate::asm::Src::{I, S, V};
         let mut a = Asm::new();
@@ -952,6 +1087,145 @@ mod tests {
         assert!(!free(0, 31));
         assert!(!free(3, 20));
         assert!(free(5, 12));
+    }
+
+    #[test]
+    fn sampler_copy_converts_fields_and_preserves_scc() {
+        use crate::asm::Src::{I, L};
+        let guest = [0x1234_5678, 0xa973_4567, 0x2567_89ab, 0xc000_0abc];
+        for host in [NativeGfx::Gfx11, NativeGfx::Gfx12] {
+            for scc in [0, 1] {
+                let mut a = Asm::new();
+                for (idx, word) in guest.into_iter().enumerate() {
+                    a.sop1("s_mov_b32", 8 + idx as u16, L(word));
+                }
+                a.sopc("s_cmp_lg_u32", I(scc), I(0));
+                let (prefix, desc) = sampler::sampler_prefix(8, 0xffff_0000, host, 0).unwrap();
+                let border_mask = crate::decode_program(&prefix).unwrap().into_iter().find(|i| {
+                    i.base_name() == Some("s_and_b32") && i.sdst() == desc + 3
+                }).unwrap();
+                assert_eq!(border_mask.ssrc1(), 245);
+                assert_eq!(border_mask.len, 1);
+                a.raw(&prefix);
+                a.sop2("s_cselect_b32", 31, I(1), I(0));
+                a.end();
+                let (sgprs, _) = run(&a.words(), 1);
+                let mut expected = guest;
+                expected[3] = 0xc000_0000 | (0xabc << 18);
+                if host == NativeGfx::Gfx12 {
+                    expected[1] = 0xa000_0567 | (0x734 << 13);
+                    expected[2] = 0x6567_89ab;
+                    expected[3] |= 2;
+                }
+                assert_eq!(&sgprs[8..12], &guest);
+                assert_eq!(&sgprs[desc as usize..desc as usize + 4], &expected);
+                assert_eq!(sgprs[31], scc as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn sampler_admission_and_rewrite_preserve_image_operands() {
+        // image_sample v5, v[20:21], s[0:7], s[8:11]; s_endpgm
+        let words = [0xf080_0f08, 0x0040_0514, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze_opts(&code, 12, 0, false, false);
+        let resource = plan.inst_res[&0].1.unwrap();
+        let mut snapshots = vec![None; plan.resources.len()];
+        snapshots[resource] = Some([0, 0, 0, 0xc000_0001]);
+        assert!(plain_sampler_uses(&code, &plan, &snapshots, NativeGfx::Gfx11, false).is_err());
+        let uses = plain_sampler_uses(&code, &plan, &snapshots, NativeGfx::Gfx11, true).unwrap();
+        let (out, stats) = common_subset_with_descriptor_uses(&words, &Opts::default(), &[], &uses, 0xfff).unwrap();
+        assert_eq!(stats.sampler_shims, 1);
+        let instructions = crate::decode_program(&out).unwrap();
+        let sample = instructions.iter().find(|i| i.enc == Enc::Mimg).unwrap();
+        assert_ne!(sample.mimg_ssamp(), 8);
+        assert_eq!(sample.w0, words[0]);
+        assert_eq!(sample.w1 & !(0x1f << 21), words[1] & !(0x1f << 21));
+        snapshots[resource] = Some([0, 0, 1 << 28, 0]);
+        assert!(plain_sampler_uses(&code, &plan, &snapshots, NativeGfx::Gfx11, true).is_err());
+        // The Vulkan analysis may substitute zero for an unresolvable border word.
+        // Such a snapshot cannot prove the actual guest sampler for the native path.
+        let approximate = crate::analysis::analyze_opts(&code, 11, 0, false, false);
+        let resource = approximate.inst_res[&0].1.unwrap();
+        assert!(approximate.approximate_samplers.contains(&resource));
+        let mut snapshots = vec![None; approximate.resources.len()];
+        snapshots[resource] = Some([0; 4]);
+        assert!(plain_sampler_uses(&code, &approximate, &snapshots, NativeGfx::Gfx11, true).is_err());
+    }
+
+    #[test]
+    fn linear_image_copy_preserves_fields_and_scc() {
+        use crate::asm::Src::{I, L};
+        let min_lod = 0xab3;
+        let guest = [0x1234_5678, 0x8000_0012 | (56 << 20) | (min_lod << 8), 0x807f_003f,
+            0x9003_2fac, 0, 0x0071_2330, 0x0008_0000, 0x1234];
+        for host in [NativeGfx::Gfx11, NativeGfx::Gfx12] {
+            let use_info = TsharpUse { pc: 0, guest_format: 56, host };
+            let mut a = Asm::new();
+            for (idx, word) in guest.into_iter().enumerate() {
+                a.sop1("s_mov_b32", 8 + idx as u16, L(word));
+            }
+            a.sopc("s_cmp_lg_u32", I(1), I(0));
+            let (prefix, desc) = image::image_prefix(8, 0xffff_ffff_0000, use_info).unwrap();
+            a.raw(&prefix);
+            a.sop2("s_cselect_b32", 47, I(1), I(0));
+            a.end();
+            let (sgprs, _) = run(&a.words(), 1);
+            let mut expected = guest;
+            if host == NativeGfx::Gfx11 {
+                expected[1] = 0x8000_0012 | (42 << 20) | (3 << 16);
+                expected[2] &= 0x7fff_ffff;
+                expected[5] = (guest[5] & 0x00ff_ff0f) | ((min_lod & 31) << 27);
+                expected[6] |= min_lod >> 5;
+            } else {
+                expected[1] = 0x8000_0012 | (42 << 17) | (3 << 12) | (2 << 25);
+                expected[2] &= 0x0fff_cfff;
+                expected[3] = (guest[3] & 0xfff0_0fff) | (3 << 15);
+                expected[5] = 0x0070_0000 | (0x123 << 5) | ((min_lod & 63) << 26);
+                expected[6] = 0x8000 | (min_lod >> 6);
+                expected[7] = 0;
+            }
+            assert_eq!(&sgprs[8..16], &guest);
+            assert_eq!(&sgprs[desc as usize..desc as usize + 8], &expected);
+            assert_eq!(sgprs[47], 1);
+        }
+    }
+
+    #[test]
+    fn combined_image_and_sampler_use_separate_registers() {
+        let words = [0xf080_0f08, 0x0040_0514, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze_opts(&code, 12, 0, false, false);
+        let resource = plan.inst_res[&0].0;
+        let mut snapshots = vec![None; plan.resources.len()];
+        let good = [0, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
+        snapshots[resource] = Some(good);
+        let images = linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx11).unwrap();
+        let samplers = [SamplerUse { pc: 0, host: NativeGfx::Gfx11 }];
+        let (out, stats) = common_subset_with_image_uses(&words, &Opts::default(), &[], &samplers, &images, 0xfff).unwrap();
+        assert_eq!((stats.tsharp_shims, stats.sampler_shims), (1, 1));
+        let instructions = crate::decode_program(&out).unwrap();
+        let sample = instructions.iter().find(|i| i.enc == Enc::Mimg).unwrap();
+        let (image, sampler) = (sample.mimg_srsrc(), sample.mimg_ssamp());
+        assert!(image >= 12 && sampler >= 12);
+        assert!(image + 8 <= sampler || sampler + 4 <= image);
+        assert_eq!(sample.w0, words[0]);
+        assert_eq!(sample.w1 & !(0x3ff << 16), words[1] & !(0x3ff << 16));
+        let mut bad = good;
+        bad[3] |= 1 << 20; // tiled
+        snapshots[resource] = Some(bad);
+        assert!(linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx11).is_err());
+        snapshots[resource] = Some(good);
+        let samplers = [SamplerUse { pc: 0, host: NativeGfx::Gfx12 }];
+        assert!(common_subset_with_image_uses(&words, &Opts::default(), &[], &samplers, &images, 0xfff).is_err());
+        let images = linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx12).unwrap();
+        let (out, stats) = common_subset_with_image_uses(&words, &Opts::default(), &[], &samplers, &images, 0xfff).unwrap();
+        assert_eq!((stats.tsharp_shims, stats.sampler_shims), (1, 1));
+        let instructions = crate::decode_program(&out).unwrap();
+        let sample = instructions.iter().find(|i| i.enc == Enc::Mimg).unwrap();
+        let (image, sampler) = (sample.mimg_srsrc(), sample.mimg_ssamp());
+        assert!(image + 8 <= sampler || sampler + 4 <= image);
     }
 
     #[test]

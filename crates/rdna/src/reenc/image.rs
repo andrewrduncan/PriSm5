@@ -1,0 +1,170 @@
+//! Copy a proved linear 2D guest image view to the gfx11/12 descriptor layout.
+//!
+//! Address and image storage are shared with the guest only when the memory owner
+//! has established layout equivalence. Tiled/metadata-backed images need a host
+//! layout view or a shadow and are deliberately excluded by this first conversion.
+
+use super::{host_vsharp_format, sampler, take_sgprs, NativeGfx, Refusal, SamplerUse};
+use crate::{Enc, Inst, OP_VCC_LO};
+use crate::asm::{Asm, Src::{I, L, S}};
+
+/// A selected image access to a proved, linear, uncompressed 2D view.
+#[derive(Clone, Copy, Debug)]
+pub struct TsharpUse {
+    pub pc: u32,
+    pub guest_format: u16,
+    pub host: NativeGfx,
+}
+
+fn host_image_format(guest: u16) -> Option<u32> {
+    // Mesa gfx10/11-rsrc.json: ordinary typed formats, small sRGB formats and BC1-7.
+    // Other image-specific formats need additional layout/packing proofs.
+    match guest {
+        1..=77 => host_vsharp_format(guest as u8),
+        128..=130 => Some(guest as u32 - 64),
+        169..=182 => Some(guest as u32 - 60),
+        _ => None,
+    }
+}
+
+fn image_user(i: &Inst) -> bool {
+    i.enc == Enc::Mimg && i.mimg_dim() == 1 && i.base_name().is_some_and(|name| {
+        name.starts_with("image_load") || name.starts_with("image_store") ||
+        name.starts_with("image_sample") || name.starts_with("image_gather4") ||
+        matches!(name, "image_get_lod" | "image_get_resinfo" | "image_atomic_or")
+    })
+}
+
+/// Prove each selected T# from the Plan's resource snapshot. The memory owner must
+/// also prove the linear host storage layout at the guest VA, including mip pitch.
+/// This does not admit descriptor tables or views that can be picked dynamically.
+pub fn linear_image_uses(
+    code: &[Inst], plan: &crate::analysis::Plan, descriptors: &[Option<[u32; 8]>], host: NativeGfx,
+) -> Result<Vec<TsharpUse>, Refusal> {
+    let mut uses = Vec::new();
+    for i in code.iter().filter(|i| i.enc == Enc::Mimg) {
+        if i.base_name().is_some_and(|name| name.starts_with("image_bvh")) {
+            continue;
+        }
+        if !image_user(i) {
+            return Err(Refusal(format!("{:#x}: unsupported image instruction", i.pc)));
+        }
+        let Some(&(resource, _)) = plan.inst_res.get(&i.pc) else {
+            return Err(Refusal(format!("{:#x}: image has no descriptor provenance", i.pc)));
+        };
+        let Some(r) = plan.resources.get(resource) else {
+            return Err(Refusal(format!("{:#x}: image resource is outside the plan", i.pc)));
+        };
+        if r.kind != crate::analysis::ResKind::Image || r.runtime || r.picked {
+            return Err(Refusal(format!("{:#x}: T# is not a single provable view", i.pc)));
+        }
+        let Some(words) = descriptors.get(resource).and_then(|words| *words) else {
+            return Err(Refusal(format!("{:#x}: T# has no valid descriptor snapshot", i.pc)));
+        };
+        // TYPE=2D, SW_MODE=linear, no array/pitch overrides, PRT or LOD counter,
+        // cache overrides, sample pattern, or write/read compression.
+        if words[3] >> 28 != 9 || words[3] & (31 << 20) != 0 || words[4] != 0 ||
+            words[5] & (0xff00_000f) != 0 || words[6] & (0x0030_7fff) != 0 {
+            return Err(Refusal(format!("{:#x}: T# requires a nontrivial host image layout", i.pc)));
+        }
+        let guest_format = ((words[1] >> 20) & 0x1ff) as u16;
+        if host_image_format(guest_format).is_none() {
+            return Err(Refusal(format!("{:#x}: T# format {guest_format} has no admitted host equivalent", i.pc)));
+        }
+        if i.base_name() == Some("image_atomic_or") && guest_format != 20 {
+            return Err(Refusal(format!("{:#x}: atomic image format is not R32_UINT", i.pc)));
+        }
+        uses.push(TsharpUse { pc: i.pc, guest_format, host });
+    }
+    Ok(uses)
+}
+
+/// Copy the image descriptor and convert the displaced fields. The base, size,
+/// mip levels and selectors remain in the shader's original dynamic values.
+pub(super) fn image_prefix(
+    source: u16, mut free: u128, use_info: TsharpUse,
+) -> Result<(Vec<u32>, u16), Refusal> {
+    let pc = use_info.pc;
+    if source + 8 > OP_VCC_LO {
+        return Err(Refusal(format!("{pc:#x}: T# exceeds general-purpose SGPRs")));
+    }
+    let format = host_image_format(use_info.guest_format).ok_or_else(|| Refusal(format!("{pc:#x}: unsupported image format")))?;
+    let unavailable = || Refusal(format!("{pc:#x}: no scalar scratch registers for T# shim"));
+    let desc = take_sgprs(&mut free, 8, 4).ok_or_else(unavailable)?;
+    let saved_scc = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
+    let min_lod = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
+    let temp = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
+    let mut a = Asm::new();
+    a.sop2("s_cselect_b32", saved_scc, I(1), I(0));
+    for offset in (0..8).step_by(2) {
+        a.sop1("s_mov_b64", desc + offset, S(source + offset));
+    }
+    // Both hosts move word1 MIN_LOD into words5/6 and word5 MAX_MIP into word1.
+    a.sop2("s_bfe_u32", min_lod, S(desc + 1), L((12 << 16) | 8));
+    a.sop2("s_bfe_u32", temp, S(desc + 5), L((4 << 16) | 4));
+    a.sop2("s_and_b32", desc + 1, S(desc + 1), L(0xc000_00ff));
+    match use_info.host {
+        NativeGfx::Gfx11 => {
+            a.sop2("s_lshl_b32", temp, S(temp), I(16));
+            a.sop2("s_or_b32", desc + 1, S(desc + 1), L(format << 20));
+            a.sop2("s_or_b32", desc + 1, S(desc + 1), S(temp));
+            a.sop2("s_and_b32", desc + 2, S(desc + 2), L(0x7fff_ffff));
+            a.sop2("s_lshl_b32", temp, S(min_lod), I(27));
+            a.sop2("s_and_b32", desc + 5, S(desc + 5), L(0x00ff_ff0f));
+            a.sop2("s_or_b32", desc + 5, S(desc + 5), S(temp));
+            a.sop2("s_lshr_b32", min_lod, S(min_lod), I(5));
+            a.sop2("s_and_b32", desc + 6, S(desc + 6), L(0xffff_fc00));
+            a.sop2("s_or_b32", desc + 6, S(desc + 6), S(min_lod));
+        }
+        NativeGfx::Gfx12 => {
+            a.sop2("s_lshl_b32", temp, S(temp), I(12));
+            a.sop2("s_or_b32", desc + 1, S(desc + 1), L(format << 17));
+            a.sop2("s_or_b32", desc + 1, S(desc + 1), S(temp));
+            // BASE_LEVEL moved from word3 into word1, and LAST_LEVEL moved down one bit.
+            a.sop2("s_bfe_u32", temp, S(source + 3), L((4 << 16) | 12));
+            a.sop2("s_lshl_b32", temp, S(temp), I(25));
+            a.sop2("s_or_b32", desc + 1, S(desc + 1), S(temp));
+            a.sop2("s_and_b32", desc + 2, S(desc + 2), L(0x0fff_cfff));
+            a.sop2("s_bfe_u32", temp, S(source + 3), L((4 << 16) | 16));
+            a.sop2("s_lshl_b32", temp, S(temp), I(15));
+            a.sop2("s_and_b32", desc + 3, S(desc + 3), L(0xfff0_0fff));
+            a.sop2("s_or_b32", desc + 3, S(desc + 3), S(temp));
+            // MIN_LOD_WARN moved three bits lower, MIN_LOD is now split 6+7 bits.
+            a.sop2("s_bfe_u32", temp, S(source + 5), L((12 << 16) | 8));
+            a.sop2("s_lshl_b32", temp, S(temp), I(5));
+            a.sop2("s_and_b32", desc + 5, S(desc + 5), L(0x00f0_0000));
+            a.sop2("s_or_b32", desc + 5, S(desc + 5), S(temp));
+            a.sop2("s_lshl_b32", temp, S(min_lod), I(26));
+            a.sop2("s_or_b32", desc + 5, S(desc + 5), S(temp));
+            a.sop2("s_lshr_b32", min_lod, S(min_lod), I(6));
+            // No compression or metadata addresses. Maximum uncompressed block 256B.
+            a.sop2("s_or_b32", desc + 6, S(min_lod), L(1 << 15));
+            a.sop1("s_mov_b32", desc + 7, I(0));
+        }
+    }
+    a.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
+    Ok((a.words(), desc))
+}
+
+pub(super) fn image_shim(i: &Inst, raw: &[u32], use_info: TsharpUse, samp: Option<SamplerUse>, free: u128) -> Result<Vec<u32>, Refusal> {
+    if !image_user(i) || raw.len() < 2 {
+        return Err(Refusal(format!("{:#x}: instruction has no admitted image to convert", i.pc)));
+    }
+    if i.base_name() == Some("image_atomic_or") && use_info.guest_format != 20 {
+        return Err(Refusal(format!("{:#x}: atomic image format is not R32_UINT", i.pc)));
+    }
+    if samp.is_some_and(|s| s.host != use_info.host) {
+        return Err(Refusal(format!("{:#x}: T# and S# host generations differ", i.pc)));
+    }
+    let (mut out, desc) = image_prefix(i.mimg_srsrc(), free, use_info)?;
+    let mut raw = raw.to_vec();
+    raw[1] = (raw[1] & !(0x1f << 16)) | (desc as u32 / 4) << 16;
+    if let Some(use_info) = samp {
+        // The sampler copy may reuse the T# prefix's temporary registers, but not
+        // the converted octet that the MIMG still needs.
+        out.extend(sampler::sampler_shim(i, &raw, use_info, free & !(0xffu128 << desc))?);
+    } else {
+        out.extend(raw);
+    }
+    Ok(out)
+}
