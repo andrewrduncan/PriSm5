@@ -50,8 +50,6 @@ struct Job {
 }
 
 fn run_batch(jobs: Vec<Job>, count: usize) {
-    JOBS.fetch_add(jobs.len() as u64, Relaxed);
-    WAIT_NS.fetch_add(jobs.iter().map(|j| j.queued.elapsed().as_nanos() as u64).sum(), Relaxed);
     let tiles: Vec<&[u8]> = jobs.iter().flat_map(|job| job.tiles.iter().map(Vec::as_slice)).collect();
     let mut bytes = Vec::new();
     let result = bytes.try_reserve_exact(count * BLOCK).map_err(|e| e.to_string()).and_then(|_| {
@@ -112,6 +110,8 @@ fn worker(rx: mpsc::Receiver<Job>) {
             count += job.tiles.len();
             jobs.push(job);
         }
+        JOBS.fetch_add(jobs.len() as u64, Relaxed);
+        WAIT_NS.fetch_add(jobs.iter().map(|j| j.queued.elapsed().as_nanos() as u64).sum(), Relaxed);
         if count == 1 {
             // A lone tile cannot amortize a GPU submission. The caller
             // immediately retries with its CPU decoder.
