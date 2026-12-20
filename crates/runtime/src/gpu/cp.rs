@@ -1638,6 +1638,14 @@ struct Fetched {
 }
 
 impl Fetched {
+    /// The packet at `at` of header `h` and `n` payload words, for a census (the walks decode in
+    /// place).
+    #[cold]
+    #[inline(never)]
+    fn node(&self, at: u64, h: u32, n: u64) -> Node {
+        ir::decode(at, h, n, &|i: u64| self.rd(at + 4 * (1 + i)))
+    }
+
     fn new(base: u64, size: u32) -> Fetched {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| std::env::var("DS_CP_FETCH").ok().as_deref() != Some("0"));
@@ -2371,6 +2379,8 @@ fn promised(addr: u64, wide: bool, func: u32, mask: u64, reference: u64) -> Opti
 /// promised value does not meet the condition. ARCH-SPEC F1 makes the second a barrier.
 static EARLY_PASSES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+#[cold]
+#[inline(never)]
 fn note_early_pass(addr: u64, wide: bool, func: u32, mask: u64, reference: u64) {
     let count = |k: usize| EARLY_PASSES[k].fetch_add(1, Ordering::Relaxed);
     count(0);
@@ -7335,9 +7345,7 @@ impl Cp {
             }
             PACKETS.fetch_add(1, Ordering::Relaxed);
             if self.main_gfx && !self.compute && self.par.is_none() && op_census_on() {
-                let at = cur;
-                let node = ir::decode(cur, h, n, &|i: u64| f.rd(at + 4 * (1 + i)));
-                op_census(opcode, self.depth, self.held_refuses(&node));
+                op_census(opcode, self.depth, self.held_refuses(&f.node(cur, h, n)));
             }
             // (The packets between state: commands, and what orders them with its words.)
             if !is_state(opcode) && opcode != op::NOP && self.shape() {
@@ -7350,8 +7358,7 @@ impl Cp {
             }
             self.cur_opcode = opcode;
             if self.main_gfx && !self.compute && super::hscensus::on() {
-                let q = |i: u64| f.rd(cur + 4 * (1 + i));
-                self.hs_census_packet(&ir::decode(cur, h, n, &q));
+                self.hs_census_packet(&f.node(cur, h, n));
             }
             // The packet as the CP fetches it on reaching it, before it
             // executes: handlers that wait (for GPU work, a label, a display
@@ -7663,6 +7670,8 @@ impl Cp {
     }
 
     /// `packet_counted` with the node followed by the check (`gpu::ircheck`).
+    #[cold]
+    #[inline(never)]
     fn packet_checked(&mut self, node: &Node, p: &dyn Fn(u64) -> u32) -> Flow {
         // (One copy of the packet's words for both: a live buffer may change.)
         let words: Vec<u32> = (0..node.payload()).map(p).collect();

@@ -136,6 +136,7 @@ pub struct IrCheck {
     pushes: u32,
 }
 
+// (Cold and out of line: the command processor's hot functions hold only the test that it is on.)
 impl IrCheck {
     pub fn new(context: usize, shader: usize, uconfig: usize, defaults: &'static [(u32, u32)]) -> Self {
         Self { builder: Builder::new(context, shader, uconfig, defaults), spare: None, work: None, node: None, record: None, pushes: 0 }
@@ -173,6 +174,8 @@ impl IrCheck {
 
     /// A packet starts: the node of the packet it is in, to hand to `end` (an indirect buffer's
     /// packets run inside it).
+    #[cold]
+    #[inline(never)]
     pub fn begin(&mut self, node: Node, read: &impl Fn(u64) -> u32) -> Option<Node> {
         self.record = None;
         if !matches!(node.op, Op::State(_)) {
@@ -191,6 +194,8 @@ impl IrCheck {
     }
 
     /// The list ends here; nothing if it is empty.
+    #[cold]
+    #[inline(never)]
     pub fn seal(&mut self, why: Seal) {
         if self.builder.list().is_empty() {
             return;
@@ -217,6 +222,8 @@ impl IrCheck {
         self.spare = Some(list);
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn end(&mut self, read: &impl Fn(u64) -> u32, outer: Option<Node>) {
         match self.node.map(|n| n.op) {
             Some(Op::Control(Control::Branch { .. })) => self.seal(Seal::Branch),
@@ -234,6 +241,8 @@ impl IrCheck {
 
     /// The states before a command, as its work list holds it and as the command processor does:
     /// registers, index, instance and base state.
+    #[cold]
+    #[inline(never)]
     pub fn compare_state(&self, queue: &str, regs: &super::cp::Regs, control: ControlState) {
         let list = self.builder.list();
         let state = list.work()[self.work.expect("a command is work") as usize].state;
@@ -247,6 +256,8 @@ impl IrCheck {
     }
 
     /// LOAD_*_REG's range, and the pairs read there.
+    #[cold]
+    #[inline(never)]
     pub fn load(&mut self, space: Space, address: u64, pairs: u32) {
         let want = Op::State(State::Load { bank: bank(space), address, pairs });
         assert_eq!(self.node.map(|n| n.op), Some(want), "IR check: register pairs");
@@ -256,6 +267,8 @@ impl IrCheck {
     /// The command processor wrote a register. State packets apply themselves (`end`); a load's
     /// pairs and a draw's user data take the values it read from memory, the registers are the
     /// node's to name.
+    #[cold]
+    #[inline(never)]
     pub fn register_written(&mut self, space: Space, index: u32, value: u32) {
         let b = bank(space);
         match self.node.map(|n| n.op) {
@@ -284,6 +297,8 @@ impl IrCheck {
     }
 
     /// The argument record the command processor read at `address` for the draw it makes next.
+    #[cold]
+    #[inline(never)]
     pub fn indirect_record(&mut self, address: u64, words: [u32; 5], shader_location: u32) {
         let base = self.builder.state().registers.control().draw_indirect_base;
         let (first, number, locations) = match self.node.map(|n| n.op) {
@@ -304,6 +319,8 @@ impl IrCheck {
     }
 
     /// A draw as handed to the executor.
+    #[cold]
+    #[inline(never)]
     pub fn draw(&self, a: &DrawArgs) {
         let Some(Op::Draw(d)) = self.node.map(|n| n.op) else { panic!("IR check: {a:x?} drawn by {:x?}", self.node) };
         let c = self.builder.state().registers.control();
