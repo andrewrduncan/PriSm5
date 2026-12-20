@@ -349,6 +349,8 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         return Err(format!("ctx create {r}"));
     }
     let submit = |amd: &Amd| -> Result<f64, String> {
+        // Clear the EOP timestamps so a reset cannot look like a completed repeat.
+        unsafe { std::ptr::write_bytes(ib_cpu.add(0x8000), 0, 24) };
         let mut cib = ChunkIb { _pad: 0, flags: 0, va_start: ib_va, ib_bytes, ip_type: HW_IP_COMPUTE, ip_instance: 0, ring: 0 };
         let mut chunk = CsChunk { chunk_id: CHUNK_ID_IB, length_dw: (std::mem::size_of::<ChunkIb>() / 4) as u32, chunk_data: &mut cib as *mut _ as u64 };
         let mut seq = 0u64;
@@ -363,7 +365,14 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
             return Err(format!("fence wait r={r} expired={expired}"));
         }
         let ts = unsafe { std::slice::from_raw_parts(ib_cpu.add(0x8000) as *const u64, 2) };
-        Ok((ts[1].wrapping_sub(ts[0])) as f64 * gpu.ts_period_ns as f64)
+        let fault = amd.fault();
+        if fault.is_some() && fault != fault0 {
+            return Err(format!("new VM fault: {fault:?}"));
+        }
+        if ts[0] == 0 || ts[1] < ts[0] || unsafe { std::ptr::read_volatile(ib_cpu.add(0x8010) as *const u64) } == 0 {
+            return Err("dispatch timestamps missing or unordered".into());
+        }
+        Ok((ts[1] - ts[0]) as f64 * gpu.ts_period_ns as f64)
     };
     // Pre-flight: the submission path alone (two timestamps, no dispatch).
     {
@@ -380,7 +389,8 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         let w = unsafe { (amd.drm.amdgpu_cs_query_fence_status)(&mut f as *mut _ as *mut c_void, 3_000_000_000, 0, &mut expired) };
         let ts = unsafe { std::slice::from_raw_parts(ib_cpu.add(0x8040) as *const u64, 2) };
         println!("pre-flight (timestamps only): submit {r} wait {w} done {expired} ts {:#x} {:#x} fault {:?}", ts[0], ts[1], amd.fault());
-        if r != 0 || w != 0 || expired == 0 || ts[0] == 0 {
+        let fault = amd.fault();
+        if r != 0 || w != 0 || expired == 0 || ts[0] == 0 || ts[1] < ts[0] || (fault.is_some() && fault != fault0) {
             return Err("pre-flight failed: not dispatching".into());
         }
     }
@@ -438,13 +448,16 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
             }
         }
     }
-    let fault_new = matches!((fault0, fault1), (Some(a), Some(b)) if a.addr != b.addr || a.status != b.status);
+    let fault_new = fault1.is_some() && fault1 != fault0;
     println!(
         "native: first run {:.1} us; emu wrote {changed_bytes} bytes; {diff_bytes} bytes differ{}{}",
         first / 1000.0,
         if diff_bytes > 0 { format!(" ({first_diff})") } else { String::new() },
         if fault_new { format!("; NEW VM FAULT {:?}", fault1) } else { "; no VM fault".into() }
     );
+    if fault_new {
+        return Err("new VM fault; stopping before timing repeats".into());
+    }
     // 5. Timing: repeated submissions (the program is re-run on its own output; time only).
     let mut t: Vec<f64> = (0..reps).map(|_| submit(&amd)).collect::<Result<_, _>>()?;
     t.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -453,5 +466,9 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     }
     println!("E2 {}", if !checked { if fault_new { "FAIL (fault)" } else { "UNCHECKED (ran, no reference)" } } else if diff_bytes == 0 && !fault_new && changed_bytes > 0 { "PASS" } else { "FAIL" });
     unsafe { (amd.drm.amdgpu_cs_ctx_free)(ctx) };
-    Ok(())
+    if checked && (diff_bytes != 0 || changed_bytes == 0) {
+        Err("E2 reference comparison failed".into())
+    } else {
+        Ok(())
+    }
 }

@@ -24,7 +24,7 @@ pub struct BoImportResult {
 }
 
 #[repr(C)]
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuvmFault {
     pub addr: u64,
     pub status: u32,

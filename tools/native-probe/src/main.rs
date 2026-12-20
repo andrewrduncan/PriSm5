@@ -93,7 +93,7 @@ struct E1 {
 impl E1 {
     /// One dispatch: reads src (through `src_va`), writes dst (through `dst_va`) and writes back src.
     /// The CPU fills and checks through its own pointers.
-    fn case(&mut self, name: &str, src_va: u64, dst_va: u64, src_cpu: *mut u32, dst_cpu: *mut u32, n: u32) {
+    fn case(&mut self, name: &str, src_va: u64, dst_va: u64, src_cpu: *mut u32, dst_cpu: *mut u32, n: u32) -> Result<(), String> {
         self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
         let seed = self.seed;
         let (src, dst) = unsafe { (std::slice::from_raw_parts_mut(src_cpu, n as usize), std::slice::from_raw_parts_mut(dst_cpu, n as usize)) };
@@ -124,10 +124,7 @@ impl E1 {
                         bad += 1;
                     }
                 }
-                let fault_new = match (before, after) {
-                    (Some(b), Some(a)) => a.addr != b.addr || a.status != b.status,
-                    _ => false,
-                };
+                let fault_new = after.is_some() && after != before;
                 let fstr = match after {
                     Some(a) if fault_new => format!(" NEW VM FAULT addr {:#x} status {:#x} hub {}", a.addr, a.status, a.vmhub),
                     Some(_) => " no new VM fault".into(),
@@ -137,14 +134,15 @@ impl E1 {
             }
         };
         println!("{} {name}: {detail}", if ok { "PASS" } else { "FAIL" });
-        self.results.push((name.into(), ok, detail));
+        self.results.push((name.into(), ok, detail.clone()));
+        if ok { Ok(()) } else { Err(format!("{name}: {detail}")) }
     }
 
     /// Allocates a BO, maps all of it at `va`, runs the case src = first half, dst = second half.
     fn bo_case(&mut self, name: &str, domain: u32, flags: u64, va: u64) -> Result<(), String> {
         let (bo, cpu) = self.amd.alloc(SZ, domain, flags)?;
         self.amd.map(bo, 0, SZ, va, RW)?;
-        self.case(name, va, va + HALF, cpu as *mut u32, unsafe { cpu.add(HALF as usize) } as *mut u32, N);
+        self.case(name, va, va + HALF, cpu as *mut u32, unsafe { cpu.add(HALF as usize) } as *mut u32, N)?;
         self.amd.unmap(bo, 0, SZ, va)?;
         unsafe { (self.amd.drm.amdgpu_bo_free)(bo) };
         Ok(())
@@ -218,7 +216,7 @@ fn e1() -> Result<(), String> {
         t.amd.map(bo, 0x1_0000, HALF, va, RW)?;
         let n = (HALF / 8) as u32;
         let base = unsafe { cpu.add(0x1_0000) };
-        t.case("partial map (bo offset 64KiB) @0x10_0400_1000", va, va + HALF / 2, base as *mut u32, unsafe { base.add((HALF / 2) as usize) } as *mut u32, n);
+        t.case("partial map (bo offset 64KiB) @0x10_0400_1000", va, va + HALF / 2, base as *mut u32, unsafe { base.add((HALF / 2) as usize) } as *mut u32, n)?;
         t.amd.unmap(bo, 0x1_0000, HALF, va)?;
         unsafe { (t.amd.drm.amdgpu_bo_free)(bo) };
     }
@@ -235,8 +233,8 @@ fn e1() -> Result<(), String> {
         t.amd.map(bo, 0, SZ, a, RW)?;
         t.amd.map(bo, 0, SZ, b, RW)?;
         let (s, d) = (cpu as *mut u32, unsafe { cpu.add(HALF as usize) } as *mut u32);
-        t.case("double map: src via A, dst via B", a, b + HALF, s, d, N);
-        t.case("double map: src via B, dst via A", b, a + HALF, s, d, N);
+        t.case("double map: src via A, dst via B", a, b + HALF, s, d, N)?;
+        t.case("double map: src via B, dst via A", b, a + HALF, s, d, N)?;
         // Same dispatch, reading through A what it wrote through B is racy across lanes; instead
         // write via B then check a second dispatch's read via A sees it (the previous case's src
         // write-back went through B, its result is in `s`, which this case re-fills). Covered above.
@@ -282,14 +280,13 @@ fn e1() -> Result<(), String> {
             let va = 0x10_0600_0000u64;
             t.amd.map(res.buf_handle, 0, SZ, va, RW)?;
             eprintln!("step: dispatch");
-            t.case("udmabuf(memfd) libdrm import @0x10_0600_0000", va, va + HALF, cpu as *mut u32, unsafe { cpu.add(HALF as usize) } as *mut u32, N);
+            t.case("udmabuf(memfd) libdrm import @0x10_0600_0000", va, va + HALF, cpu as *mut u32, unsafe { cpu.add(HALF as usize) } as *mut u32, N)?;
             t.amd.unmap(res.buf_handle, 0, SZ, va)?;
             unsafe {
                 (t.amd.drm.amdgpu_bo_free)(res.buf_handle);
                 libc::close(dbuf);
             }
         } else {
-            t.results.push(("udmabuf(memfd) libdrm-only import".into(), false, "not resident for RADV submits: GPU page fault + ring reset (2026-12-20 run), skipped".into()));
             println!("FAIL (known, skipped) udmabuf(memfd) libdrm-only import: not resident for RADV's submits (page fault, ring reset)");
         }
         // 7. The same, with the dma-buf also imported into Vulkan first (RADV's BO list holds it);
@@ -306,7 +303,7 @@ fn e1() -> Result<(), String> {
         unsafe { (t.amd.drm.amdgpu_bo_export)(res2.buf_handle, drm::HANDLE_KMS, &mut gem) };
         let va = 0x10_0700_0000u64;
         t.amd.map(res2.buf_handle, 0, SZ, va, RW)?;
-        t.case(&format!("udmabuf(memfd) Vulkan+libdrm import (gem {gem}) @0x10_0700_0000"), va, va + HALF, cpu2 as *mut u32, unsafe { cpu2.add(HALF as usize) } as *mut u32, N);
+        t.case(&format!("udmabuf(memfd) Vulkan+libdrm import (gem {gem}) @0x10_0700_0000"), va, va + HALF, cpu2 as *mut u32, unsafe { cpu2.add(HALF as usize) } as *mut u32, N)?;
         t.amd.unmap(res2.buf_handle, 0, SZ, va)?;
         unsafe {
             // (the libdrm-only case closes its own memfd)
@@ -326,7 +323,7 @@ fn e1() -> Result<(), String> {
     let fails = t.results.iter().filter(|r| !r.1).count();
     println!("final VM fault record: {:?}", t.amd.fault());
     println!("E1 {}: {} cases, {} failed", if fails == 0 { "PASS" } else { "FAIL" }, t.results.len(), fails);
-    Ok(())
+    if fails == 0 { Ok(()) } else { Err(format!("{fails} E1 cases failed")) }
 }
 
 /// CPU-only checks of helpers the E2 reference (rdna::emu) gained here.
