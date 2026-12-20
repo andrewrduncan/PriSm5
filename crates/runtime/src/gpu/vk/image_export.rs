@@ -215,6 +215,18 @@ pub fn sampled_descriptor(c: &Ctx, view: vk::ImageView) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Address of the allocation plane named by an actual gfx11 RADV texture descriptor.
+/// Auxiliary/compressed/PRT/big-page descriptors are refused, matching the native consumer.
+pub fn descriptor_address(bytes: &[u8]) -> Option<u64> {
+    if !matches!(bytes.len(), 32 | 64) || bytes[32..].iter().any(|&b| b != 0) { return None; }
+    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+    if !matches!(words[3] >> 28, 8..=13) || words[1] & (1 << 15) != 0 || words[5] & (1 << 26) != 0 || words[6] & ((3 << 20) | (0xff << 24)) != 0 || words[7] != 0 {
+        return None;
+    }
+    let addr = ((u64::from(words[1] & 0xff) << 32) | u64::from(words[0])) << 8;
+    (addr != 0).then_some(addr)
+}
+
 /// Physical backing information for a single-plane image. The dma-buf is owned by the caller.
 pub struct Backing {
     pub fd: OwnedFd,
