@@ -3701,7 +3701,7 @@ impl Drop for ReleasesAfter {
     }
 }
 
-pub use crate::vm_observer::PENDING_STATS;
+pub use crate::gpu::dmempool::PENDING_STATS;
 
 /// Alias views mapped by `bridge_aliases`.
 pub static BRIDGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
