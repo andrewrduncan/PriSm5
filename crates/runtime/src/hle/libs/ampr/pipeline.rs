@@ -100,7 +100,7 @@ fn read(job: Job) {
             use crate::hle::kernel::fs::Found;
             match &file.at {
                 Found::Zar(archive, node) => {
-                    if archive.read_at(*node, request.offset, &mut bytes).ok()? != size { return None; }
+                    if crate::hle::kernel::fs::read_archive_apr_host(archive, *node, &mut bytes, request.offset).ok()? != size { return None; }
                 }
                 Found::Host(_) => {
                     let handle = open_handle(&file).ok()?;

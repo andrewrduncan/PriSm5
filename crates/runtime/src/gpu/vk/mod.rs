@@ -9,6 +9,7 @@ pub mod framewatch;
 pub mod pbin;
 pub mod present;
 pub mod sharpen;
+pub mod gdeflate;
 /// (The window is the backend's neutral `gpu::window`; Vulkan code still names it here.)
 pub use super::window;
 
@@ -640,7 +641,7 @@ fn init_inner() -> Result<(), String> {
             None
         };
         // A compute-only family (ordered async compute).
-        let compute_family = if async_compute_boot() {
+        let compute_family = if async_compute_boot() || gdeflate::requested() {
             instance
                 .get_physical_device_queue_family_properties(pdev)
                 .iter()
@@ -660,8 +661,9 @@ fn init_inner() -> Result<(), String> {
         if let Some(f) = copy_family {
             qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio));
         }
+        let compute_prio = [if async_compute_boot() { 1.0f32 } else { 0.25f32 }];
         if let Some(f) = compute_family {
-            qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio));
+            qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&compute_prio));
         }
         let host_import = instance
             .enumerate_device_extension_properties(pdev)
@@ -1514,8 +1516,8 @@ fn init_inner() -> Result<(), String> {
         let g_progress = if compute.is_some() { timeline()? } else { vk::Semaphore::null() };
         if let Some(c) = &compute {
             crate::info!("Vulkan: compute queue in family {} (ordered async compute: the compute queues' batches beside the main queue)", c.family);
-        } else if async_compute_boot() {
-            crate::warn!("Vulkan: no compute-only queue family: ordered async compute off");
+        } else if async_compute_boot() || gdeflate::requested() {
+            crate::warn!("Vulkan: no compute-only queue family: async compute and GPU decompression unavailable");
         }
         let mut families = vec![qf];
         for f in [copy_family, compute_family].into_iter().flatten() {

@@ -132,11 +132,11 @@ fn window(secs: f64, costs: [u64; 4], steps: [Timing; 3]) -> String {
     )
 }
 
-fn thread_lines(secs: f64, mut threads: Vec<(String, [u64; 6])>) -> String {
+fn thread_lines(secs: f64, mut threads: Vec<(String, [u64; 10])>) -> String {
     let secs = secs.max(0.001);
     // Scoped decode workers are created for individual large reads; group
     // their completed lifetimes by role rather than flooding status with IDs.
-    let (mut helpers, mut helper_count) = ([0u64; 6], 0);
+    let (mut helpers, mut helper_count) = ([0u64; 10], 0);
     threads.retain(|(name, costs)| {
         if !name.starts_with("zar-decode ") { return true; }
         helper_count += 1;
@@ -144,12 +144,12 @@ fn thread_lines(secs: f64, mut threads: Vec<(String, [u64; 6])>) -> String {
         false
     });
     if helper_count != 0 { threads.push((format!("zar-decode ({helper_count} scoped threads)"), helpers)); }
-    threads.sort_by_key(|(_, c)| std::cmp::Reverse(c[0] + c[2] + c[4]));
+    threads.sort_by_key(|(_, c)| std::cmp::Reverse(c[0] + c[2] + c[4] + c[6] + c[8]));
     let ms = |ns: u64| ns as f64 / 1e6 / secs;
     let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64 / secs;
     let mut s = String::new();
     for (name, c) in threads {
-        s.push_str(&format!("    archive thread {name}: read {:.2} ms/s {:.2} MiB/s; zstd {:.2} ms/s {:.2} MiB/s out; stored copy {:.2} ms/s {:.2} MiB/s\n", ms(c[0]), mib(c[1]), ms(c[2]), mib(c[3]), ms(c[4]), mib(c[5])));
+        s.push_str(&format!("    archive thread {name}: read {:.2} ms/s {:.2} MiB/s; zstd {:.2} ms/s {:.2} MiB/s out; stored copy {:.2} ms/s {:.2} MiB/s; GDeflate CPU {:.2} ms/s {:.2} MiB/s; GPU batch {:.2} ms/s {:.2} MiB/s\n", ms(c[0]), mib(c[1]), ms(c[2]), mib(c[3]), ms(c[4]), mib(c[5]), ms(c[6]), mib(c[7]), ms(c[8]), mib(c[9])));
     }
     s
 }
@@ -239,8 +239,9 @@ mod tests {
         assert!(s.contains("archive 1.0 MiB/s stored, 4.0 MiB/s decompressed"), "{s}");
         assert!(s.contains("2.0 ms in reads, 10.0 ms decompressing"), "{s}");
         assert!(s.contains("queued 2 times, 0.50 ms each, longest 0.9 ms"), "{s}");
-        let s = thread_lines(2.0, vec![("apr0 ThreadId(1)".into(), [4_000_000, 2<<20, 20_000_000, 8<<20, 2_000_000, 1<<20]), ("zar-decode ThreadId(2)".into(), [0, 0, 4_000_000, 2<<20, 0, 0]), ("zar-decode ThreadId(3)".into(), [0, 0, 6_000_000, 4<<20, 0, 0])]);
+        let s = thread_lines(2.0, vec![("apr0 ThreadId(1)".into(), [4_000_000, 2<<20, 20_000_000, 8<<20, 2_000_000, 1<<20, 4_000_000, 2<<20, 8_000_000, 4<<20]), ("zar-decode ThreadId(2)".into(), [0, 0, 4_000_000, 2<<20, 0, 0, 0, 0, 0, 0]), ("zar-decode ThreadId(3)".into(), [0, 0, 6_000_000, 4<<20, 0, 0, 0, 0, 0, 0])]);
         assert!(s.contains("apr0 ThreadId(1): read 2.00 ms/s 1.00 MiB/s; zstd 10.00 ms/s 4.00 MiB/s out; stored copy 1.00 ms/s 0.50 MiB/s"));
+        assert!(s.contains("GDeflate CPU 2.00 ms/s 1.00 MiB/s; GPU batch 4.00 ms/s 2.00 MiB/s"));
         assert!(s.contains("zar-decode (2 scoped threads): read 0.00 ms/s 0.00 MiB/s; zstd 5.00 ms/s 3.00 MiB/s out"));
     }
 }

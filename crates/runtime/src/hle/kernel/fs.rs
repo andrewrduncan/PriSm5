@@ -613,12 +613,69 @@ fn open_in_archive(path: &str, flags: i32, a: &Arc<Archive>, p: &str) -> i32 {
 /// Reads an archive file into guest memory (`buf`), as the kernel would a host file: the
 /// decompression writes the title's pages, made writable first (`track::host_write`).
 pub fn read_archive_into(path: &str, a: &Archive, node: u32, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    read_archive_into_apr(path, a, node, buf, off, false)
+}
+
+/// The GPU decoder is only eligible for whole GDeflate blocks in large
+/// APR reads. Plain reads and v1/zstd-only ranges use the original CPU path.
+fn archive_gpu_eligible(a: &Archive, node: u32, off: u64, len: usize) -> bool {
+    #[cfg(gpu_vulkan)]
+    if len >= 2 * 1024 * 1024 && crate::gpu::vk::gdeflate::enabled() {
+        if let Archive::Zar(zar) = a {
+            return zar.has_gdeflate_blocks(node, off, len);
+        }
+    }
+    let _ = (a, node, off, len);
+    false
+}
+
+/// APR read into private, initialized host storage. Both read-ahead and
+/// direct GPU reads use this choice. The guest pages are untouched here.
+pub fn read_archive_apr_host(a: &Archive, node: u32, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    #[cfg(gpu_vulkan)]
+    if archive_gpu_eligible(a, node, off, buf.len()) {
+        if let Archive::Zar(zar) = a {
+            return zar.read_at_with_gdeflate(node, off, buf, Some(&crate::gpu::vk::gdeflate::decode));
+        }
+    }
+    a.read_at(node, off, buf)
+}
+
+/// APR alone opts into GPU tile decoding. Read private chunks before
+/// acquiring guest write guards: kernel-I/O retries must only retry the copy,
+/// never submit a second GPU batch. Limit scratch to one archive run.
+pub fn read_archive_into_apr(path: &str, a: &Archive, node: u32, buf: &mut [u8], off: u64, apr: bool) -> std::io::Result<usize> {
+    if apr && archive_gpu_eligible(a, node, off, buf.len()) {
+        let size = buf.len().min(16 << 20);
+        let mut staged = Vec::new();
+        if staged.try_reserve_exact(size).is_ok() {
+            staged.resize(size, 0);
+            let mut done = 0;
+            for dest in buf.chunks_mut(size) {
+                let at = off.checked_add(done as u64).ok_or_else(|| std::io::Error::other("archive offset overflow"))?;
+                let n = read_archive_apr_host(a, node, &mut staged[..dest.len()], at)?;
+                if n == 0 { break; }
+                archive_guest_io(path, &mut dest[..n], at, |out| {
+                    out.copy_from_slice(&staged[..n]);
+                    Ok(n)
+                })?;
+                done += n;
+                if n < dest.len() { break; }
+            }
+            return Ok(done);
+        }
+    }
+    // Allocation failure or ineligible range keeps the original CPU path.
+    archive_guest_io(path, buf, off, |out| a.read_at(node, off, out))
+}
+
+fn archive_guest_io(path: &str, buf: &mut [u8], off: u64, mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>) -> std::io::Result<usize> {
     let base = buf.as_ptr() as u64;
     let len = buf.len() as u64;
     let _w = crate::platform::file_hooks::host_write(base, len);
     crate::platform::file_hooks::trace_writes(|| format!("archive read of '{path}' [{off:#x}]"), base, len);
     let what = || format!("read of '{path}' [{off:#x}] into {base:#x} (archive)");
-    let r = crate::mem::kernel_io(&what, base, len, true, || a.read_at(node, off, &mut *buf));
+    let r = crate::mem::kernel_io(&what, base, len, true, || read(buf));
     crate::platform::file_hooks::note_kernel_read(base, len, off, &r, &what);
     if let Err(e) = &r {
         crate::warn!("read of '{path}' [{off:#x}+{len:#x}] from the archive failed: {e}");
