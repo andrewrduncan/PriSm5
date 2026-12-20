@@ -38,6 +38,8 @@ pub struct Stats {
     pub sdwa_dst_parts: u32,
     /// SDWA instructions with a result of 16 bits (the register's other half zeroed after).
     pub sdwa_halves: u32,
+    /// Relays put in for branches that no longer reached.
+    pub relays: u32,
     /// A debugger's branches (`s_cbranch_cdbg*`) made no-ops.
     pub debug_branches: u32,
     /// `s_getpc_b64` made the guest's address.
@@ -325,26 +327,89 @@ pub fn common_subset(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>,
         chunks.push(out);
     }
     st.temps = used;
-    // Branches: to where their targets are now.
-    let mut new_pc = Vec::with_capacity(code.len() + 1);
-    let mut at = 0u32;
-    for c in &chunks {
-        new_pc.push(at);
-        at += 4 * c.len() as u32;
-    }
-    new_pc.push(at);
+    // Branches: to where their targets are now. One that no longer reaches (16 bits of words)
+    // goes by a relay: an `s_branch` put after an instruction nothing falls out of (another
+    // `s_branch`, the program's end), which is on no path of its own.
     let index: crate::HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.pc, k)).collect();
     let end_pc = code.last().map_or(0, |i| i.pc + 4 * i.len as u32);
+    // (A place: instruction `k`'s first word, or relay `r`.)
+    #[derive(Clone, Copy, PartialEq)]
+    enum At {
+        Inst(usize),
+        Relay(usize),
+    }
+    let mut branches: Vec<(At, At)> = Vec::new();
     for (k, i) in code.iter().enumerate() {
         let Some(t) = i.branch_target() else { continue };
         let to = if t == end_pc { code.len() } else { *index.get(&t).ok_or_else(|| Refusal(format!("{:#x}: a branch into an instruction", i.pc)))? };
-        let off = (new_pc[to] as i64 - new_pc[k] as i64 - 4) / 4;
-        if off < i16::MIN as i64 || off > i16::MAX as i64 {
-            return Err(Refusal(format!("{:#x}: a branch longer than the instruction holds", i.pc)));
-        }
-        chunks[k][0] = chunks[k][0] & 0xFFFF_0000 | (off as i16 as u16) as u32;
+        branches.push((At::Inst(k), At::Inst(to)));
     }
-    Ok((chunks.concat(), st))
+    let dead_end = |k: usize| code[k].is_endpgm() || code[k].base_name() == Some("s_branch");
+    // Relays: the instruction each stands after.
+    let mut relays: Vec<usize> = Vec::new();
+    let reach = i16::MAX as i64 - 8;
+    let offsets = loop {
+        // Where everything is, in words.
+        let mut after = vec![0u32; code.len() + 1];
+        for &k in &relays {
+            after[k] += 1;
+        }
+        let mut pos = Vec::with_capacity(code.len() + 1);
+        let mut at = 0i64;
+        for (k, c) in chunks.iter().enumerate() {
+            pos.push(at);
+            at += c.len() as i64 + after[k] as i64;
+        }
+        pos.push(at);
+        // (Relays after one instruction stand in the order they were made.)
+        let relay_pos = |r: usize| pos[relays[r]] + chunks[relays[r]].len() as i64 + relays[..r].iter().filter(|&&k| k == relays[r]).count() as i64;
+        let place = |a: At| match a {
+            At::Inst(k) => pos[k],
+            At::Relay(r) => relay_pos(r),
+        };
+        let far = branches.iter().position(|&(from, to)| (place(to) - place(from) - 1).abs() > reach);
+        let Some(b) = far else {
+            break branches.iter().map(|&(from, to)| (from, place(to) - place(from) - 1)).collect::<Vec<_>>();
+        };
+        let (from, to) = branches[b];
+        let (p0, p1) = (place(from), place(to));
+        // The dead end farthest along the way that the branch still reaches.
+        let fits = |k: usize| {
+            let p = pos[k] + chunks[k].len() as i64 + after[k] as i64;
+            (p - p0 - 1).abs() <= reach - 64 && (p > p0.min(p1) && p < p0.max(p1))
+        };
+        let site = if p1 > p0 { (0..code.len()).rev().find(|&k| dead_end(k) && fits(k)) } else { (0..code.len()).find(|&k| dead_end(k) && fits(k)) };
+        let Some(k) = site else {
+            return Err(Refusal("a branch longer than the instruction holds, and no place for a relay".into()));
+        };
+        relays.push(k);
+        let r = relays.len() - 1;
+        branches[b].1 = At::Relay(r);
+        branches.push((At::Relay(r), to));
+        st.relays += 1;
+        if relays.len() > 4096 {
+            return Err(Refusal("a branch longer than the instruction holds (relays without end)".into()));
+        }
+    };
+    let jump = {
+        let mut a = crate::asm::Asm::new();
+        a.sopp("s_branch", 0);
+        a.words()[0]
+    };
+    let mut relay_words = vec![jump; relays.len()];
+    for (from, off) in offsets {
+        let w = match from {
+            At::Inst(k) => &mut chunks[k][0],
+            At::Relay(r) => &mut relay_words[r],
+        };
+        *w = *w & 0xFFFF_0000 | (off as i16 as u16) as u32;
+    }
+    let mut out = Vec::new();
+    for (k, c) in chunks.iter().enumerate() {
+        out.extend_from_slice(c);
+        out.extend(relays.iter().enumerate().filter(|&(_, &at)| at == k).map(|(r, _)| relay_words[r]));
+    }
+    Ok((out, st))
 }
 
 #[cfg(test)]
@@ -376,7 +441,7 @@ mod tests {
             let mut g = Group::new(&code, &mut env, launch);
             let l = last.clone();
             g.trace = Some(Box::new(move |_, _, s, v| *l.borrow_mut() = (s.to_vec(), v[..vgprs].to_vec())));
-            g.run(100_000).unwrap();
+            g.run(10_000_000).unwrap();
         }
         let r = last.borrow().clone();
         r
@@ -489,6 +554,49 @@ mod tests {
         assert!(v0[16][1..32].iter().all(|&x| f32::from_bits(x).is_infinite()));
     }
 
+    /// A loop whose backward branch and a forward branch over it no longer reach once 12,000
+    /// multiply-adds are two instructions each: both go by relays, and the program runs the same.
+    #[test]
+    fn branches_that_no_longer_reach_go_by_relays() {
+        let mut w: Vec<u32> = Vec::new();
+        let mut a = Asm::new();
+        a.vop1("v_cvt_f32_u32", 1, V(0));
+        a.vop1("v_mov_b32", 2, L(0.5f32.to_bits()));
+        a.vop1("v_mov_b32", 3, L(1.0f32.to_bits()));
+        a.sop1("s_mov_b32", 4, crate::asm::Src::I(2));
+        w.extend(a.words());
+        let top = w.len();
+        // The body: groups of 100 multiply-adds, each group ended by a branch over one no-op
+        // (the dead ends relays can stand after).
+        for _ in 0..120 {
+            w.extend(std::iter::repeat_n(vop2_raw("v_mac_f32", 3, 256 + 1, 2), 100));
+            let mut b = Asm::new();
+            b.sopp("s_branch", 1);
+            b.sopp("s_nop", 0);
+            w.extend(b.words());
+        }
+        // s4 -= 1; again while it is not zero (a branch back over the whole body).
+        let mut a = Asm::new();
+        a.sop2("s_sub_u32", 4, crate::asm::Src::S(4), crate::asm::Src::I(1));
+        a.sopc("s_cmp_lg_u32", crate::asm::Src::S(4), crate::asm::Src::I(0));
+        w.extend(a.words());
+        let back = top as i64 - (w.len() as i64 + 1);
+        let mut a = Asm::new();
+        a.sopp("s_cbranch_scc1", back as i16 as u16);
+        a.end();
+        w.extend(a.words());
+        assert!(back.unsigned_abs() < 32000, "the guest's own branch reaches");
+        let (out, st) = common_subset(&w, None).unwrap();
+        assert_eq!(st.mul_adds, 12_000);
+        assert!(st.relays >= 1, "{st:?}");
+        assert!(out.len() > 48_000);
+        let (s0, v0) = run(&w, 4);
+        let (s1, v1) = run(&out, 4);
+        assert_eq!(s0, s1);
+        assert_eq!(v0, v1);
+        assert!(f32::from_bits(v0[3][3]) > 100.0, "the loop ran twice over its body");
+    }
+
     #[test]
     fn a_program_without_either_is_returned_as_it_is() {
         let mut a = Asm::new();
@@ -528,6 +636,7 @@ mod tests {
                     sum.sdwa_dst_parts += st.sdwa_dst_parts;
                     sum.sdwa_halves += st.sdwa_halves;
                     sum.debug_branches += st.debug_branches;
+                    sum.relays += st.relays;
                     sum.getpcs += st.getpcs;
                     temps[st.temps as usize] += 1;
                 }
