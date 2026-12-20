@@ -13,9 +13,9 @@
 //! decoded and counted but not rendered yet.
 
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
-use guest_gpu::pm4::{compare, DispatchIndirectAddress, Header, PacketType, WaitAddress};
+use guest_gpu::pm4::{compare, Header, PacketType};
 use guest_gpu::ir::{self, Control, ContextStack, Dispatch, Draw, Frame, Marker, Memory, Node, Op, State, Sync as IrSync};
-use guest_gpu::registers::ControlState;
+use guest_gpu::registers::{Bank, ControlState};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -207,8 +207,7 @@ pub enum Space {
 
 impl Space {
     #[inline]
-    fn of(bank: guest_gpu::registers::Bank) -> Space {
-        use guest_gpu::registers::Bank;
+    fn of(bank: Bank) -> Space {
         match bank {
             Bank::Context => Space::Ctx,
             Bank::Shader => Space::Sh,
@@ -630,6 +629,49 @@ impl ChunkState {
             num_instances: self.num_instances,
             draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: self.dispatch_indirect_base,
+        }
+    }
+
+    /// A register bank, its name here and its size.
+    #[inline]
+    fn bank(&mut self, bank: Bank) -> (&mut Vec<u32>, Space, usize) {
+        match bank {
+            Bank::Context => (&mut self.regs.ctx, Space::Ctx, CTX_DWORDS),
+            Bank::Shader => (&mut self.regs.sh, Space::Sh, SH_DWORDS),
+            Bank::Uconfig => (&mut self.regs.uc, Space::Uc, UC_DWORDS),
+        }
+    }
+
+    /// Whether indexed draws are drawn: 16- and 32-bit indices are, 8-bit ones not.
+    fn index_drawn(&self) -> bool {
+        matches!(self.regs.uc.get(crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE as usize).map(|t| t & 3), Some(0 | 1))
+    }
+
+    /// The user SGPRs an indirect draw sets from its record at `a` (readable), and `number`: the
+    /// register its draw index goes to, with the index.
+    fn draw_registers(&mut self, indexed: bool, a: u64, locations: ir::Locations, number: Option<(u32, u32)>) {
+        let k = if indexed { 3 } else { 2 };
+        let (bv, si) = unsafe { (rd32(a + 4 * k), rd32(a + 4 * (k + 1))) };
+        let inst_loc = start_instance_register(locations.start_instance, &self.regs.sh, &self.regs.ctx);
+        for (loc, v) in [(locations.base_vertex, bv), (inst_loc, si), number.unwrap_or((0, 0))] {
+            if loc != 0 {
+                put_reg(&mut self.regs.sh, Space::Sh, SH_DWORDS, loc as usize, v);
+            }
+        }
+    }
+
+    /// Adds the user SGPRs `draw` sets from its arguments (memory GPU work may write) to `unknown`.
+    fn note_unknown(&self, draw: &Draw, unknown: &mut Vec<u32>) {
+        let (locations, number) = match *draw {
+            Draw::Indirect { locations, .. } => (locations, None),
+            Draw::IndirectMulti { locations, draw_index, .. } => (locations, draw_index.register(0)),
+            _ => return,
+        };
+        let inst_loc = start_instance_register(locations.start_instance, &self.regs.sh, &self.regs.ctx);
+        for r in [locations.base_vertex, inst_loc, number.map_or(0, |n| n.0)] {
+            if r != 0 && !unknown.contains(&r) {
+                unknown.push(r);
+            }
         }
     }
 }
@@ -1155,13 +1197,6 @@ fn plain_label(r: &ir::Release) -> Option<(u64, u64, u8)> {
     r.plain_label().filter(|l| valid(l.0, 8))
 }
 
-/// The RELEASE_MEM whose payload words `p` reads (a planner's walk).
-fn release_of(p: &dyn Fn(u64) -> u32) -> Option<ir::Release> {
-    match ir::decode(0, 3 << 30 | 6 << 16 | op::RELEASE_MEM << 8, 7, &p).op {
-        Op::Release(r) => Some(r),
-        _ => None,
-    }
-}
 /// Runs' held packets (`Cp::run_pass`, `Cp::compute_pass`): CP writes
 /// workers performed, label waits passed by split runs (their effect
 /// applied when planned), timestamps and label waits workers recorded in
@@ -1272,19 +1307,32 @@ fn is_command(op: u32) -> bool {
     matches!(op, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT)
 }
 
-/// Whether the label wait `opc` with the words `p` is for the value its run wrote last to that
+/// Whether the label wait `w` is for the value its run wrote last to that
 /// label (`labels`: address, value, bytes; `gfx_handshakes`).
-fn own_label_wait(opc: u32, p: &dyn Fn(u64) -> u32, labels: &[(u64, u64, u8)]) -> bool {
-    let wait = WaitAddress::decode(opc == op::WAIT_REG_MEM64, p);
-    let (a, wide) = (wait.address, wait.wide);
-    if !wait.compares_memory() {
+fn own_label_wait(w: &ir::Wait, labels: &[(u64, u64, u8)]) -> bool {
+    let (a, wide) = (w.at.address, w.at.wide);
+    if !w.at.compares_memory() {
         return false;
     }
     let Some(&(_, v, bytes)) = labels.iter().find(|l| l.0 == a) else { return false };
     if wide && bytes < 8 {
         return false;
     }
-    wait.comparison(p).satisfied(if wide { v } else { v & 0xFFFF_FFFF })
+    w.test.satisfied(if wide { v } else { v & 0xFFFF_FFFF })
+}
+
+/// The operation of a private packet other than a debug marker (`p`: its payload words).
+fn private_op(node: &Node, p: &dyn Fn(u64) -> u32) -> Option<u32> {
+    (node.opcode() == op::NOP && !matches!(node.op, Op::Nop | Op::Marker(_))).then(|| p(1))
+}
+
+/// The SH register an indirect draw's start instance goes to: the one its packet names, else the
+/// bound vertex program's own (0: none).
+fn start_instance_register(named: u32, sh: &[u32], ctx: &[u32]) -> u32 {
+    if named != 0 {
+        return named;
+    }
+    crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&ScanRegs { sh, ctx })).map_or(0, |s| 0x8C + s)
 }
 
 /// Packets that leave a run open (state only; see `Cp::scan_commands`).
@@ -3253,33 +3301,29 @@ impl Cp {
     /// Packets recording into held batches does not execute: what it cannot
     /// do before the work it comes after is done (a flip, a display buffer
     /// still shown, CP effects other than label writes, branches on memory).
-    fn held_refuses(&self, opcode: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Option<&'static str> {
-        match opcode {
-            op::NOP if n >= 2 && p(0) == DS_MAGIC => match p(1) {
-                pop::FLIP => Some("next flip"),
-                pop::WAIT_SAFE_FOR_RENDERING if n >= 4 => crate::hle::libs::videoout::buffer_busy(p(2) as i32, p(3) as i32).then_some("display buffer wait"),
-                pop::LOD_STATS => Some("LOD statistics"),
-                pop::BRANCH => Some("branch"),
-                _ => None,
-            },
-            op::DMA_DATA => Some("DMA_DATA"),
-            op::COPY_DATA => Some("COPY_DATA"),
+    fn held_refuses(&self, node: &Node) -> Option<&'static str> {
+        match node.op {
+            Op::Frame(Frame::Flip { .. }) => Some("next flip"),
+            Op::Frame(Frame::WaitSafe { handle, buffer }) => crate::hle::libs::videoout::buffer_busy(handle, buffer).then_some("display buffer wait"),
+            Op::Memory(Memory::LodStats { .. }) => Some("LOD statistics"),
+            // (Also COND_INDIRECT_BUFFER, sceAgcCbBranch's form.)
+            Op::Control(Control::Branch { .. }) => Some("branch"),
+            Op::Memory(Memory::Dma(_)) => Some("DMA_DATA"),
+            Op::Memory(Memory::Copy { .. }) => Some("COPY_DATA"),
             // (Past a run or a wait, a REWIND whose packets the CPU has already marked valid runs
             // as at the main command processor: a synchronization scope ends, nothing waits. GTA
             // VI's stretches past label waits ended at 248 of them in 25 s, 5 ms each, show4.
             // `DS_HELD_REWIND=0`: every REWIND stops.)
-            op::REWIND if (self.past.is_some() || self.past_wait.is_some()) && held_rewind() && (p(0) & (1 << 31) != 0 || unsafe { rd32(at + 4) } & (1 << 31) != 0) => None,
-            op::REWIND => Some("REWIND"),
-            op::COND_EXEC => Some("COND_EXEC"),
-            // (COND_INDIRECT_BUFFER, sceAgcCbBranch's form: a branch on memory, as `pop::BRANCH`.)
-            op::INDIRECT_BUFFER if n >= 13 => Some("branch"),
+            Op::Control(Control::Rewind { valid }) if (self.past.is_some() || self.past_wait.is_some()) && held_rewind() && (valid || unsafe { rd32(node.source.address + 4) } & (1 << 31) != 0) => None,
+            Op::Control(Control::Rewind { .. }) => Some("REWIND"),
+            Op::Control(Control::Conditional { .. }) => Some("COND_EXEC"),
             // (Past a label wait at depth 1, a chained buffer is followed: it replaces the rest of
             // the region, `Flow::Chain`, and a drop rewinds by buffer and region as across buffers,
             // `past_wait_settle`. GTA VI's segments end in one: after REWINDs passed, 252 of 490
             // stretches stopped there after 1.8 commands, rw1. Calls still stop. `DS_HELD_CHAIN=0`:
             // every indirect buffer stops.)
-            op::INDIRECT_BUFFER if self.past_wait.is_some() && self.past.is_none() && self.depth == 1 && n >= 3 && p(2) & (1 << 20) != 0 && held_chain() => None,
-            op::INDIRECT_BUFFER if self.past.is_some() || self.past_wait.is_some() => Some("indirect buffer"),
+            Op::Control(Control::Buffer { chain: true, .. }) if self.past_wait.is_some() && self.past.is_none() && self.depth == 1 && held_chain() => None,
+            Op::Control(Control::Buffer { .. }) if self.past.is_some() || self.past_wait.is_some() => Some("indirect buffer"),
             _ => None,
         }
     }
@@ -3477,15 +3521,14 @@ impl Cp {
     /// Neither orders the run's later commands after its earlier ones on the
     /// hardware, so no dependency inside the run comes with them. A census of
     /// a vista frame: these ended a third of its serial runs.
-    fn run_pass(&mut self, opc: u32, p: &dyn Fn(u64) -> u32) -> Option<u8> {
-        if matches!(opc, op::WAIT_REG_MEM | op::WAIT_REG_MEM64) && !self.compute && self.main_gfx {
+    fn run_pass(&mut self, op: &Op) -> Option<u8> {
+        if let Op::Wait(w) = op {
             // (Read as `wait` reads it.)
-            let a = addr64(p(1), p(2));
-            if valid(a, 8) {
-                self.before_fetch(a, 8);
+            if !self.compute && self.main_gfx && valid(w.at.address, 8) {
+                self.before_fetch(w.at.address, 8);
             }
         }
-        self.run_pass_here(opc, p)
+        self.run_pass_here(op)
     }
 
     /// Whether a graphics run holds a multi-draw packet (since 2026-11-07
@@ -3500,28 +3543,25 @@ impl Cp {
     }
 
     /// `run_pass` without preparing the label's read (the scan ahead).
-    fn run_pass_here(&self, opc: u32, p: &dyn Fn(u64) -> u32) -> Option<u8> {
+    fn run_pass_here(&self, op: &Op) -> Option<u8> {
         if self.compute || !self.main_gfx {
             return None;
         }
-        match opc {
-            op::RELEASE_MEM => {
-                let c = p(1);
-                if (c >> 29) & 7 == 3 && matches!((c >> 24) & 7, 0 | 3) {
+        match op {
+            Op::Release(r) => {
+                if r.data_kind() == 3 && !r.raises() {
                     return Some(RUN_PASS_TS);
                 }
                 // (Its chunk's batch writes it: `Cp::plain_label_late`.)
-                (super::exec::late_labels_on() && release_of(p).is_some_and(|r| plain_label(&r).is_some())).then_some(RUN_PASS_LABEL)
+                (super::exec::late_labels_on() && plain_label(r).is_some()).then_some(RUN_PASS_LABEL)
             }
-            op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
-                let wait = WaitAddress::decode(opc == op::WAIT_REG_MEM64, p);
-                let (a, wide) = (wait.address, wait.wide);
-                if !wait.compares_memory() || !valid(a, 8) {
+            Op::Wait(w) => {
+                let a = w.at.address;
+                if !w.at.compares_memory() || !valid(a, 8) {
                     return None;
                 }
-                let comparison = wait.comparison(p);
-                let v = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
-                comparison.satisfied(v).then_some(RUN_PASS_WAIT)
+                let v = if w.at.wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
+                w.test.satisfied(v).then_some(RUN_PASS_WAIT)
             }
             _ => None,
         }
@@ -3604,7 +3644,8 @@ impl Cp {
     /// command processor at each packet): a packet a run through cache
     /// actions, partial flushes and label handshakes would still end at ends
     /// the stretch; a serial command is a segment of its own.
-    fn hs_census_packet(&mut self, opcode: u32, p: &dyn Fn(u64) -> u32, n: u64) {
+    fn hs_census_packet(&mut self, node: &Node) {
+        let opcode = node.opcode();
         let multi = matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
         let pass = is_state(opcode)
             || is_command(opcode)
@@ -3624,8 +3665,8 @@ impl Cp {
                     | op::WAIT_REG_MEM
                     | op::WAIT_REG_MEM64
             )
-            || (opcode == op::EVENT_WRITE && matches!(p(0) & 0x3F, 7 | 0x10))
-            || (opcode == op::NOP && !(n >= 2 && p(0) == DS_MAGIC && !matches!(p(1), pop::PUSH_MARKER | pop::SET_MARKER | pop::POP_MARKER)));
+            || matches!(node.op, Op::Nop | Op::Marker(_))
+            || matches!(node.op, Op::Sync(IrSync::Event { event, .. }) if matches!(event & 0x3F, 7 | 0x10));
         if !pass {
             super::hscensus::boundary();
         }
@@ -3653,32 +3694,27 @@ impl Cp {
     /// promised when its batch is submitted), `RUN_PASS_WAIT` a label wait
     /// that holds in guest memory now or on a value a WRITE_DATA earlier in
     /// the run writes (`writes`: label, value, bytes).
-    fn compute_pass(&mut self, opc: u32, n: u64, p: &dyn Fn(u64) -> u32, writes: &[(u64, u64, u8)]) -> Option<u8> {
+    fn compute_pass(&mut self, op: &Op, writes: &[(u64, u64, u8)]) -> Option<u8> {
         if !self.compute || !super::fe2::on() {
             return None;
         }
-        match opc {
-            op::WRITE_DATA => {
-                let c = p(0);
-                let (dst, count) = ((c >> 8) & 0xF, n.saturating_sub(3));
-                let a = addr64(p(1), p(2));
-                (matches!(dst, 1 | 2 | 5) && (1..=16).contains(&count) && a % 4 == 0 && valid(a, 4 * count)).then_some(COMPUTE_PASS_WRITE)
+        match *op {
+            Op::Memory(Memory::Write { destination, address: a, data, .. }) => {
+                (matches!(destination, 1 | 2 | 5) && (1..=16).contains(&data.count) && a % 4 == 0 && valid(a, 4 * data.count as u64)).then_some(COMPUTE_PASS_WRITE)
             }
-            op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
-                let wait = WaitAddress::decode(opc == op::WAIT_REG_MEM64, p);
-                let (a, wide) = (wait.address, wait.wide);
-                if !wait.compares_memory() || !valid(a, 8) {
+            Op::Wait(ir::Wait { at, test }) => {
+                let (a, wide) = (at.address, at.wide);
+                if !at.compares_memory() || !valid(a, 8) {
                     return None;
                 }
-                let comparison = wait.comparison(p);
                 // A write earlier in the run decides it (the last one there).
                 if let Some(&(_, v, bytes)) = writes.iter().rev().find(|w| w.0 == a) {
                     let v = if wide && bytes < 8 { return None } else if wide { v } else { v & 0xFFFF_FFFF };
-                    return comparison.satisfied(v).then_some(RUN_PASS_WAIT_OWN);
+                    return test.satisfied(v).then_some(RUN_PASS_WAIT_OWN);
                 }
                 self.before_fetch(a, 8);
                 let v = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
-                comparison.satisfied(v).then_some(RUN_PASS_WAIT)
+                test.satisfied(v).then_some(RUN_PASS_WAIT)
             }
             _ => None,
         }
@@ -3986,7 +4022,6 @@ impl Cp {
         self.exec.as_mut().and_then(|e| e.submit_closed_first(n))
     }
 
-    /// Applies a state packet of a run to `st` as `packet` would.
     /// Whether `apply_state` changes anything for packets of `opcode` (its match's arms; the
     /// planner's walk calls it for these only).
     #[inline]
@@ -4014,109 +4049,59 @@ impl Cp {
         )
     }
 
-    fn apply_state(st: &mut ChunkState, opcode: u32, h: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+    /// Applies a state packet of a run to `st` as `packet` would.
+    fn apply_state(st: &mut ChunkState, node: &Node, p: &dyn Fn(u64) -> u32) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::StateChange);
-        let set = |v: &mut Vec<u32>, space: Space, cap: usize, first: u32| {
-            for i in 1..n {
-                put_reg(v, space, cap, (first + (i - 1) as u32) as usize, p(i));
-            }
-        };
-        let load = |v: &mut Vec<u32>, space: Space, cap: usize, a: u64, count: u32| {
-            if count == 0 || !valid(a, 8 * count as u64) {
-                return;
-            }
-            for i in 0..count as u64 {
-                let (o, val) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
-                put_reg(v, space, cap, (o & 0xFFFF) as usize, val);
-            }
-        };
-        match opcode {
-            op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => set(&mut st.regs.ctx, Space::Ctx, CTX_DWORDS, p(0) & 0xFFFF),
-            op::SET_SH_REG | op::SET_SH_REG_INDEX => set(&mut st.regs.sh, Space::Sh, SH_DWORDS, p(0) & 0xFFFF),
-            op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => set(&mut st.regs.uc, Space::Uc, UC_DWORDS, p(0) & 0xFFFF),
-            op::LOAD_CONTEXT_REG_INDEX => load(&mut st.regs.ctx, Space::Ctx, CTX_DWORDS, addr64(p(0), p(1)), p(2)),
-            op::LOAD_SH_REG_INDEX => load(&mut st.regs.sh, Space::Sh, SH_DWORDS, addr64(p(0), p(1)), p(2)),
-            op::LOAD_UCONFIG_REG => load(&mut st.regs.uc, Space::Uc, UC_DWORDS, addr64(p(0), p(1)), p(2)),
-            op::INDEX_TYPE => put_reg(&mut st.regs.uc, Space::Uc, UC_DWORDS, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE as usize, p(0)),
-            op::INDEX_BASE => st.index_base = addr64(p(0), p(1)),
-            op::INDEX_BUFFER_SIZE => st.index_count = p(0),
-            op::NUM_INSTANCES => st.num_instances = p(0).max(1),
-            op::SET_BASE => {
-                let base = addr64(p(1), p(2));
-                if set_base_dispatch(h, p(0)) {
-                    st.dispatch_indirect_base = base
-                } else {
-                    st.draw_indirect_base = base
+        match node.op {
+            Op::State(state) => match state {
+                State::Set { bank, first, values } => {
+                    let (v, space, cap) = st.bank(bank);
+                    for i in 0..values.count {
+                        put_reg(v, space, cap, (first + i) as usize, p(values.word(i)));
+                    }
+                }
+                State::Load { bank, address: a, pairs } => {
+                    if pairs == 0 || !valid(a, 8 * pairs as u64) {
+                        return;
+                    }
+                    let (v, space, cap) = st.bank(bank);
+                    for i in 0..pairs as u64 {
+                        let (o, val) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
+                        put_reg(v, space, cap, (o & 0xFFFF) as usize, val);
+                    }
+                }
+                State::IndexType(v) => put_reg(&mut st.regs.uc, Space::Uc, UC_DWORDS, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE as usize, v),
+                State::IndexBase(a) => st.index_base = a,
+                State::IndexCount(n) => st.index_count = n,
+                State::Instances(n) => st.num_instances = n,
+                State::DrawIndirectBase(a) => st.draw_indirect_base = a,
+                State::DispatchIndirectBase(a) => st.dispatch_indirect_base = a,
+                // (No run holds these; `walk_state` does them itself.)
+                State::ClearContext | State::Context(_) | State::ResetShader | State::ContextControl => {}
+            },
+            // The base vertex, start instance and draw index a draw hands to user SGPRs: a
+            // multi-draw's of its last record, up to the first unreadable one, of its count (from
+            // memory); with 8-bit indices none.
+            Op::Draw(Draw::Indirect { indexed, offset, locations }) => {
+                let a = st.draw_indirect_base + offset as u64;
+                if valid(a, Draw::record_bytes(indexed)) && (!indexed || st.index_drawn()) {
+                    st.draw_registers(indexed, a, locations, None);
                 }
             }
-            op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => {
-                // The base vertex and start instance the packet hands to user SGPRs.
-                let a = st.draw_indirect_base + p(0) as u64;
-                let (bytes, k) = if opcode == op::DRAW_INDEX_INDIRECT { (20, 3) } else { (16, 2) };
-                if !valid(a, bytes) {
+            Op::Draw(Draw::IndirectMulti { indexed, offset, locations, draw_index, max_count, count_address, stride }) => {
+                if indexed && !st.index_drawn() {
                     return;
                 }
-                let index_ok = opcode == op::DRAW_INDIRECT || matches!(st.regs.uc.get(crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE as usize).map(|t| t & 3), Some(0 | 1));
-                if !index_ok {
-                    return;
-                }
-                let (bv, si) = unsafe { (rd32(a + 4 * k), rd32(a + 4 * (k + 1))) };
-                let (vtx_loc, inst_loc) = (p(1) & 0xFFFF, p(1) >> 16);
-                let inst_loc = if inst_loc != 0 {
-                    inst_loc
-                } else {
-                    let r = ScanRegs { sh: &st.regs.sh, ctx: &st.regs.ctx };
-                    crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&r)).map_or(0, |s| 0x8C + s)
-                };
-                if vtx_loc != 0 {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, vtx_loc as usize, bv);
-                }
-                if inst_loc != 0 {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, inst_loc as usize, si);
-                }
-            }
-            op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI => {
-                // As `draw_indirect_multi` leaves them: each record of the
-                // count (from memory) sets the user SGPRs the packet names in
-                // turn, up to the first unreadable one; 8-bit indices none.
-                let indexed = opcode == op::DRAW_INDEX_INDIRECT_MULTI;
-                if indexed && !matches!(st.regs.uc.get(crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE as usize).map(|t| t & 3), Some(0 | 1)) {
-                    return;
-                }
-                let (vtx_loc, inst_loc) = (p(1) & 0xFFFF, p(2) & 0xFFFF);
-                let mut count = p(4);
-                if p(3) & (1 << 30) != 0 {
-                    let ca = addr64(p(5), p(6));
+                let mut count = max_count;
+                if let Some(ca) = count_address {
                     count = if valid(ca, 4) { count.min(unsafe { rd32(ca) }) } else { 0 };
                 }
-                let rec: u64 = if indexed { 20 } else { 16 };
-                let stride = if p(7) != 0 { p(7) as u64 } else { rec };
-                let first = st.draw_indirect_base + p(0) as u64;
-                let mut last = None;
-                for i in 0..count.min(1 << 16) {
-                    if !valid(first + i as u64 * stride, rec) {
-                        break;
-                    }
-                    last = Some(i);
-                }
-                let Some(i) = last else { return };
-                let a = first + i as u64 * stride;
-                let (bv, si) = unsafe { if indexed { (rd32(a + 12), rd32(a + 16)) } else { (rd32(a + 8), rd32(a + 12)) } };
-                let inst_loc = if inst_loc != 0 {
-                    inst_loc
-                } else {
-                    let r = ScanRegs { sh: &st.regs.sh, ctx: &st.regs.ctx };
-                    crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&r)).map_or(0, |s| 0x8C + s)
-                };
-                if vtx_loc != 0 {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, vtx_loc as usize, bv);
-                }
-                if inst_loc != 0 {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, inst_loc as usize, si);
-                }
-                if let Some((loc, v)) = draw_index_reg(p(3), i) {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, loc as usize, v);
-                }
+                let rec = Draw::record_bytes(indexed);
+                let stride = if stride != 0 { stride as u64 } else { rec };
+                let first = st.draw_indirect_base + offset as u64;
+                let readable = (0..count.min(1 << 16)).take_while(|&i| valid(first + i as u64 * stride, rec)).last();
+                let Some(i) = readable else { return };
+                st.draw_registers(indexed, first + i as u64 * stride, locations, draw_index.register(i));
             }
             _ => {}
         }
@@ -4159,7 +4144,7 @@ impl Cp {
             if is_command(opc) {
                 n += 1;
             } else if opc == op::NOP {
-                if len >= 2 && f.rd(c + 4) == DS_MAGIC && !matches!(f.rd(c + 8), pop::PUSH_MARKER | pop::SET_MARKER | pop::POP_MARKER) {
+                if !matches!(ir::decode(c, h, len, &|i: u64| f.rd(c + 4 * (1 + i))).op, Op::Nop | Op::Marker(_)) {
                     break;
                 }
             } else if !(opc == op::SET_BASE || is_state(opc) || matches!(opc, op::EVENT_WRITE | op::ACQUIRE_MEM | op::WAIT_REG_MEM | op::WAIT_REG_MEM64) || (opc == op::WRITE_DATA && len <= 4)) {
@@ -4254,42 +4239,41 @@ impl Cp {
             }
             let at = c;
             let p = |i: u64| f.rd(at + 4 * (1 + i));
+            let node = ir::decode(at, h, n, &p);
             if is_command(opc) || self.run_multi(opc) {
                 // (`gfx_handshakes`: arguments read before the work writing them was done,
                 // some time before; the run ends before the draw, `HS_ARG_PAGES`.)
-                if gfx_hs && dispatched && matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && hs_arg_known(draw_base + p(0) as u64) {
+                if gfx_hs && dispatched && matches!(node.op, Op::Draw(Draw::Indirect { offset, .. } | Draw::IndirectMulti { offset, .. }) if hs_arg_known(draw_base + offset as u64)) {
                     HS_STATS[4].fetch_add(1, Ordering::Relaxed);
                     why = 0x134;
                     break c;
                 }
-                dispatched |= matches!(opc, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT);
+                dispatched |= matches!(node.op, Op::Dispatch(_));
                 ends.push(next);
-                match opc {
-                    op::DRAW_INDIRECT => args.push((draw_base + p(0) as u64, 16)),
-                    op::DRAW_INDEX_INDIRECT => args.push((draw_base + p(0) as u64, 20)),
-                    op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI => {
+                match node.op {
+                    Op::Draw(Draw::Indirect { indexed, offset, .. }) => args.push((draw_base + offset as u64, Draw::record_bytes(indexed))),
+                    Op::Draw(Draw::IndirectMulti { indexed, offset, max_count, count_address, stride, .. }) => {
                         cpu_args = true;
                         // Its count (from memory) and its records at their
                         // largest count.
-                        if p(3) & (1 << 30) != 0 {
-                            args.push((addr64(p(5), p(6)), 4));
+                        if let Some(ca) = count_address {
+                            args.push((ca, 4));
                         }
-                        let rec = if opc == op::DRAW_INDEX_INDIRECT_MULTI { 20 } else { 16 };
-                        let stride = if p(7) != 0 { p(7) as u64 } else { rec };
-                        let most = p(4).min(1 << 16) as u64;
+                        let rec = Draw::record_bytes(indexed);
+                        let stride = if stride != 0 { stride as u64 } else { rec };
+                        let most = max_count.min(1 << 16) as u64;
                         if most > 0 {
-                            args.push((draw_base + p(0) as u64, (most - 1) * stride + rec));
+                            args.push((draw_base + offset as u64, (most - 1) * stride + rec));
                         }
                     }
                     // Dispatch arguments the chunks let the GPU read
                     // (`Exec::dispatch_gpu_indirect`) need no wait here
                     // (one per run start cost queue 0x50's runs a GPU round
                     // trip of ~2.5 ms, twice per flip with parallel runs).
-                    op::DISPATCH_INDIRECT if gpu_dispatch_args => {}
-                    op::DISPATCH_INDIRECT => {
+                    Op::Dispatch(Dispatch::Indirect { .. }) if gpu_dispatch_args => {}
+                    Op::Dispatch(Dispatch::Indirect { arguments, .. }) => {
                         cpu_args = true;
-                        let address = DispatchIndirectAddress::decode(n, &p);
-                        args.push((address.resolve(disp_base), 12))
+                        args.push((arguments.resolve(disp_base), 12))
                     }
                     _ => {}
                 }
@@ -4298,60 +4282,55 @@ impl Cp {
                     break next;
                 }
             } else if opc == op::NOP {
-                if n >= 2 && p(0) == DS_MAGIC && !matches!(p(1), pop::PUSH_MARKER | pop::SET_MARKER | pop::POP_MARKER) {
-                    why = 0x100 + (p(1) as usize).min(0x2F);
+                if let Some(private) = private_op(&node, &p) {
+                    why = 0x100 + (private as usize).min(0x2F);
                     break c;
                 }
-            } else if opc == op::SET_BASE {
-                if set_base_dispatch(h, p(0)) {
-                    disp_base = addr64(p(1), p(2));
-                } else {
-                    draw_base = addr64(p(1), p(2));
-                }
+            } else if let Op::State(State::DispatchIndirectBase(base)) = node.op {
+                disp_base = base;
+            } else if let Op::State(State::DrawIndirectBase(base)) = node.op {
+                draw_base = base;
             } else if par_event(opc, self.compute) {
                 sync = true;
             } else if gfx_hs && gfx_run_event(opc, n, p(0)) {
                 sync = true;
                 hs_events += 1;
-            } else if gfx_hs && matches!(opc, op::WAIT_REG_MEM | op::WAIT_REG_MEM64) && own_label_wait(opc, &p, &label_values) {
+            } else if gfx_hs && matches!(node.op, Op::Wait(w) if own_label_wait(&w, &label_values)) {
                 // (A wait for the value the run wrote there last: its chunk passes it on
                 // its batch's own write, `chunk_pass`.)
                 own_waits.push(at);
-            } else if let Some(k) = self.run_pass(opc, &p) {
-                if k == RUN_PASS_TS {
-                    stamps.push(addr64(p(2) & !3, p(3)));
-                }
-                if k == RUN_PASS_LABEL {
-                    let a = addr64(p(2) & !3, p(3)) & !7;
-                    if !labels.contains(&a) {
-                        labels.push(a);
+            } else if let Some(k) = self.run_pass(&node.op) {
+                match node.op {
+                    Op::Release(r) if k == RUN_PASS_TS => stamps.push(r.address),
+                    Op::Release(r) => {
+                        let a = r.address & !7;
+                        if !labels.contains(&a) {
+                            labels.push(a);
+                        }
+                        if let Some(l) = plain_label(&r).filter(|_| gfx_hs) {
+                            label_values.retain(|x| x.0 & !7 != l.0 & !7);
+                            label_values.push(l);
+                        }
                     }
-                    if let Some(l) = release_of(&p).and_then(|r| plain_label(&r)).filter(|_| gfx_hs) {
-                        label_values.retain(|x| x.0 & !7 != l.0 & !7);
-                        label_values.push(l);
+                    // (A wait for a label the run writes: after the run.)
+                    Op::Wait(w) if labels.contains(&(w.at.address & !7)) => {
+                        why = opc as usize;
+                        break c;
                     }
+                    Op::Wait(w) => passed.push((at, w.at.address, w.at.wide)),
+                    _ => {}
                 }
-                // (A wait for a label the run writes: after the run.)
-                if k == RUN_PASS_WAIT && labels.contains(&(addr64(p(1), p(2)) & !7)) {
-                    why = opc as usize;
-                    break c;
-                }
-                if k == RUN_PASS_WAIT {
-                    passed.push((at, addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64));
-                }
-            } else if let Some(k) = self.compute_pass(opc, n, &p, &cwrites) {
-                match k {
-                    COMPUTE_PASS_WRITE => {
-                        let (c0, a) = (p(0), addr64(p(1), p(2)));
-                        let (no_incr, count) = ((c0 >> 16) & 1 != 0, n - 3);
-                        match (count, no_incr) {
-                            (1, _) => cwrites.push((a, p(3) as u64, 4)),
-                            (2, false) => cwrites.push((a, p(3) as u64 | (p(4) as u64) << 32, 8)),
+            } else if let Some(k) = self.compute_pass(&node.op, &cwrites) {
+                match node.op {
+                    Op::Memory(Memory::Write { fixed_address, address: a, data, .. }) => {
+                        match (data.count, fixed_address) {
+                            (1, _) => cwrites.push((a, p(data.word(0)) as u64, 4)),
+                            (2, false) => cwrites.push((a, addr64(p(data.word(0)), p(data.word(1))), 8)),
                             _ => {}
                         }
-                        cp_writes.push((at, a, if no_incr { 4 } else { 4 * count }));
+                        cp_writes.push((at, a, if fixed_address { 4 } else { 4 * data.count as u64 }));
                     }
-                    RUN_PASS_WAIT => passed.push((at, addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64)),
+                    Op::Wait(w) if k == RUN_PASS_WAIT => passed.push((at, w.at.address, w.at.wide)),
                     _ => own_waits.push(at),
                 }
             } else if !is_state(opc) {
@@ -4422,6 +4401,7 @@ impl Cp {
                 let n = count as u64 + 1;
                 let at = c;
                 let opc = header.opcode();
+                let p = |i: u64| f.rd(at + 4 * (1 + i));
                 // Register ranges in one copy (most of a run's packets).
                 let regs = match opc {
                     op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => Some((Space::Ctx, CTX_DWORDS)),
@@ -4440,19 +4420,19 @@ impl Cp {
                     }
                     _ if timing && matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) => {
                         let t = Instant::now();
-                        Self::apply_state(&mut st, opc, f.rd(at), n, &|i: u64| f.rd(at + 4 * (1 + i)));
+                        Self::apply_state(&mut st, &ir::decode(at, h, n, &p), &p);
                         PLAN_WALK[1].fetch_add(1, Ordering::Relaxed);
                         PLAN_WALK[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                     // (Draws, dispatches, NOPs and events change no chunk state.)
-                    _ if Self::acts_on_state(opc) => Self::apply_state(&mut st, opc, f.rd(at), n, &|i: u64| f.rd(at + 4 * (1 + i))),
+                    _ if Self::acts_on_state(opc) => Self::apply_state(&mut st, &ir::decode(at, h, n, &p), &p),
                     _ => {}
                 }
                 if timing {
                     PLAN_WALK[0].fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some(st2) = check.as_mut() {
-                    Self::apply_state(st2, opc, f.rd(at), n, &|i: u64| f.rd(at + 4 * (1 + i)));
+                    Self::apply_state(st2, &ir::decode(at, h, n, &p), &p);
                 }
                 c += 4 * (n + 1);
             }
@@ -4491,37 +4471,12 @@ impl Cp {
                 }
                 let n = count as u64 + 1;
                 let at = c;
-                let opc = header.opcode();
                 let p = |i: u64| f.rd(at + 4 * (1 + i));
-                if matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) {
-                    let (vtx_loc, inst_loc) = (p(1) & 0xFFFF, p(1) >> 16);
-                    let inst_loc = if inst_loc != 0 {
-                        inst_loc
-                    } else {
-                        let r = ScanRegs { sh: &st.regs.sh, ctx: &st.regs.ctx };
-                        crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&r)).map_or(0, |s| 0x8C + s)
-                    };
-                    for r in [vtx_loc, inst_loc] {
-                        if r != 0 && !end_unknown.contains(&r) {
-                            end_unknown.push(r);
-                        }
-                    }
+                let node = ir::decode(at, h, n, &p);
+                if let Op::Draw(draw) = node.op {
+                    st.note_unknown(&draw, &mut end_unknown);
                 }
-                if matches!(opc, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) {
-                    let (vtx_loc, inst_loc, id_loc) = (p(1) & 0xFFFF, p(2) & 0xFFFF, p(3) & 0xFFFF);
-                    let inst_loc = if inst_loc != 0 {
-                        inst_loc
-                    } else {
-                        let r = ScanRegs { sh: &st.regs.sh, ctx: &st.regs.ctx };
-                        crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&r)).map_or(0, |s| 0x8C + s)
-                    };
-                    for r in [vtx_loc, inst_loc, if p(3) & (1 << 31) != 0 { id_loc } else { 0 }] {
-                        if r != 0 && !end_unknown.contains(&r) {
-                            end_unknown.push(r);
-                        }
-                    }
-                }
-                Self::apply_state(&mut st, opc, h, n, &p);
+                Self::apply_state(&mut st, &node, &p);
                 c += 4 * (n + 1);
             }
             st
@@ -5890,33 +5845,33 @@ impl Cp {
             let at = cur;
             let p = |i: u64| unsafe { rd32(at + 4 * (1 + i)) };
             let opcode = header.opcode();
-            match opcode {
-                op::SET_SH_REG | op::SET_SH_REG_INDEX => {
-                    let first = p(0) & 0xFFFF;
-                    for i in 1..words {
-                        match first + (i - 1) as u32 {
-                            0x20C => lo = p(i),
-                            0x20D => hi = p(i),
+            let node = ir::decode(at, h, words, &p);
+            match node.op {
+                Op::State(State::Set { bank: Bank::Shader, first, values }) => {
+                    for i in 0..values.count {
+                        match first + i {
+                            0x20C => lo = p(values.word(i)),
+                            0x20D => hi = p(values.word(i)),
                             _ => {}
                         }
                     }
                 }
-                op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
+                Op::Dispatch(dispatch) => {
                     let a = ((lo as u64) | ((hi as u64 & 0xFF) << 32)) << 8;
                     if a != addr {
                         return (n, format!("a dispatch of cs {a:#x}"));
                     }
-                    if opcode == op::DISPATCH_DIRECT {
-                        let g = p(0) as u64 * p(1) as u64 * p(2) as u64;
+                    if let Dispatch::Direct { groups: g, .. } = dispatch {
+                        let g = g[0] as u64 * g[1] as u64 * g[2] as u64;
                         if g > 0 && g <= small {
                             n += 1;
                         }
                     }
                 }
-                op::LOAD_SH_REG_INDEX => {
+                Op::State(State::Load { bank: Bank::Shader, address: a, pairs }) => {
                     // As `load_pairs`: memory holds {offset, value} pairs
                     // (the title loads each dispatch's user data this way).
-                    let (a, count) = (addr64(p(0), p(1)), p(2) as u64);
+                    let count = pairs as u64;
                     if count > 0 && !valid(a, 8 * count) {
                         return (n, "a register load's pairs".into());
                     }
@@ -5929,8 +5884,12 @@ impl Cp {
                         }
                     }
                 }
-                op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::INDIRECT_BUFFER => return (n, format!("opcode {opcode:#x}")),
-                op::NOP if words >= 2 && p(0) == DS_MAGIC && !matches!(p(1), pop::PUSH_MARKER | pop::SET_MARKER | pop::POP_MARKER) => return (n, format!("private packet {:#x}", p(1))),
+                _ if opcode == op::NOP => {
+                    if let Some(private) = private_op(&node, &p) {
+                        return (n, format!("private packet {private:#x}"));
+                    }
+                }
+                Op::Draw(Draw::Auto { .. } | Draw::Indexed { .. } | Draw::IndexOffset { .. } | Draw::Indirect { .. }) | Op::Control(Control::Buffer { .. } | Control::Branch { .. }) => return (n, format!("opcode {opcode:#x}")),
                 _ => {}
             }
             cur = next;
@@ -6013,10 +5972,11 @@ impl Cp {
             }
             let at = cur;
             let p = |i: u64| f.rd(at + 4 * (1 + i));
-            let set = |v: &mut Vec<u32>, first: u32| {
-                for i in 1..n {
-                    if let Some(r) = v.get_mut((first + (i - 1) as u32) as usize) {
-                        *r = p(i);
+            let node = ir::decode(at, h, n, &p);
+            let set = |v: &mut Vec<u32>, first: u32, values: ir::Body| {
+                for i in 0..values.count {
+                    if let Some(r) = v.get_mut((first + i) as usize) {
+                        *r = p(values.word(i));
                     }
                 }
             };
@@ -6027,19 +5987,19 @@ impl Cp {
             let mut base_inst: Option<u16> = None;
             let mut wave64 = true;
             let mut sync = false;
-            match opcode {
-                op::NOP => {
+            match node.op {
+                Op::Nop | Op::Marker(_) => {}
+                _ if opcode == op::NOP => {
                     // Private packets (flips, branches, draws, state) end
                     // the scan; debug markers do not. A graphics scan
                     // (`want_gfx`) follows the context-state stack and passes
                     // the display-buffer wait and workload notes, as
                     // `walk_state` does (its scans ended at them after 9-33
                     // commands with 3-13 KiB of their buffer left, 2026-11-19).
-                    if n >= 2 && p(0) == DS_MAGIC && !matches!(p(1), pop::PUSH_MARKER | pop::SET_MARKER | pop::POP_MARKER) {
-                        let passed = want_gfx
-                            && match p(1) {
-                                pop::WAIT_SAFE_FOR_RENDERING | pop::WORKLOADS_ACTIVE | pop::WORKLOAD_COMPLETE | pop::LOD_STATS => true,
-                                pop::CONTEXT_STATE if n >= 3 => {
+                    let passed = want_gfx
+                        && match node.op {
+                            Op::Frame(Frame::WaitSafe { .. } | Frame::Workload) | Op::Memory(Memory::LodStats { .. }) => true,
+                            Op::State(State::Context(operation)) => {
                                     let clear = |c: &mut Vec<u32>| {
                                         c.fill(0);
                                         for &(i, val) in context_defaults() {
@@ -6048,62 +6008,60 @@ impl Cp {
                                             }
                                         }
                                     };
-                                    match p(2) {
-                                        0 => {
-                                            clear(&mut ctx);
-                                            true
-                                        }
-                                        1 => {
-                                            stack.push(ctx.clone());
-                                            true
-                                        }
-                                        2 => match stack.pop() {
-                                            Some(c) => {
-                                                ctx = c;
-                                                true
-                                            }
-                                            None => false,
-                                        },
-                                        3 => {
-                                            stack.push(ctx.clone());
-                                            clear(&mut ctx);
-                                            true
-                                        }
-                                        _ => false,
+                                match operation {
+                                    ContextStack::Clear => {
+                                        clear(&mut ctx);
+                                        true
                                     }
+                                    ContextStack::Push => {
+                                        stack.push(ctx.clone());
+                                        true
+                                    }
+                                    ContextStack::Pop => match stack.pop() {
+                                        Some(c) => {
+                                            ctx = c;
+                                            true
+                                        }
+                                        None => false,
+                                    },
+                                    ContextStack::PushClear => {
+                                        stack.push(ctx.clone());
+                                        clear(&mut ctx);
+                                        true
+                                    }
+                                    ContextStack::Unknown(_) => false,
                                 }
-                                _ => false,
-                            };
-                        if !passed {
-                            why = 0x100 + (p(1) as usize).min(0x2F);
-                            break;
-                        }
+                            }
+                            _ => false,
+                        };
+                    if !passed {
+                        why = 0x100 + (p(1) as usize).min(0x2F);
+                        break;
                     }
                 }
                 // GPU-side synchronization, CP writes and label waits:
                 // passed (they end synchronization-free runs).
                 // (Those a run holds, `run_pass`, `run_multi`, leave it open.)
-                op::RELEASE_MEM | op::WAIT_REG_MEM | op::WAIT_REG_MEM64 if self.run_pass_here(opcode, &p).is_some() => {}
-                op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI if self.run_multi(opcode) => {}
-                op::EVENT_WRITE | op::ACQUIRE_MEM | op::RELEASE_MEM | op::WRITE_DATA | op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => sync = true,
-                op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => {
+                Op::Release(_) | Op::Wait(_) if self.run_pass_here(&node.op).is_some() => {}
+                Op::Draw(Draw::IndirectMulti { .. }) if self.run_multi(opcode) => {}
+                Op::Sync(IrSync::Event { .. } | IrSync::Acquire { .. }) | Op::Release(_) | Op::Wait(_) | Op::Memory(Memory::Write { .. }) => sync = true,
+                Op::State(State::Set { bank: Bank::Uconfig, first, values }) => {
                     // (VGT_PRIMITIVE_TYPE: the draws' baked state, `want_gfx`.)
-                    let first = p(0) & 0xFFFF;
-                    if n >= 2 && (first..first + (n as u32 - 1)).contains(&0x242) {
-                        prim = p(1 + (0x242 - first) as u64);
+                    if (first..first + values.count).contains(&0x242) {
+                        prim = p(values.word(0x242 - first));
                     }
                 }
-                op::LOAD_UCONFIG_REG | op::INDEX_TYPE | op::INDEX_BASE | op::INDEX_BUFFER_SIZE | op::NUM_INSTANCES | op::CONTEXT_CONTROL => {}
-                op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => set(&mut ctx, p(0) & 0xFFFF),
-                op::SET_SH_REG | op::SET_SH_REG_INDEX => set(&mut sh, p(0) & 0xFFFF),
-                op::LOAD_CONTEXT_REG_INDEX | op::LOAD_SH_REG_INDEX => {
+                Op::State(State::Set { bank, first, values }) => set(if bank == Bank::Context { &mut ctx } else { &mut sh }, first, values),
+                Op::State(State::Load { bank: Bank::Uconfig, .. } | State::IndexType(_) | State::IndexBase(_) | State::IndexCount(_) | State::Instances(_) | State::ContextControl | State::DispatchIndirectBase(_)) => {}
+                Op::State(State::DrawIndirectBase(base)) => draw_base = base,
+                Op::State(State::Load { bank, address: a, pairs }) => {
                     // As `load_pairs`: memory holds {offset, value} pairs.
-                    let (a, count) = (addr64(p(0), p(1)), p(2) as u64);
+                    let count = pairs as u64;
                     if count > 0 && !valid(a, 8 * count) {
                         why = END_ARGS;
                         break;
                     }
-                    let v = if opcode == op::LOAD_CONTEXT_REG_INDEX { &mut ctx } else { &mut sh };
+                    let v = if bank == Bank::Context { &mut ctx } else { &mut sh };
                     for i in 0..count {
                         let (o, val) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
                         if let Some(r) = v.get_mut((o & 0xFFFF) as usize) {
@@ -6111,26 +6069,20 @@ impl Cp {
                         }
                     }
                 }
-                op::SET_BASE => {
-                    if !set_base_dispatch(h, p(0)) {
-                        draw_base = addr64(p(1), p(2));
-                    }
-                }
-                op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => {
-                    if matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) {
+                Op::Draw(draw @ (Draw::Auto { .. } | Draw::Indexed { .. } | Draw::IndexOffset { .. } | Draw::Indirect { .. })) => {
+                    if let Draw::Indirect { indexed, offset, locations } = draw {
                         // As `packet` does: the base vertex and start instance
                         // go to the user SGPRs the packet names.
-                        let a = draw_base + p(0) as u64;
-                        let (bytes, k) = if opcode == op::DRAW_INDEX_INDIRECT { (20, 3) } else { (16, 2) };
-                        if !valid(a, bytes) {
+                        let a = draw_base + offset as u64;
+                        let k = if indexed { 3 } else { 2 };
+                        if !valid(a, Draw::record_bytes(indexed)) {
                             why = END_ARGS;
                             break;
                         }
                         let (bv, si) = unsafe { (rd32(a + 4 * k), rd32(a + 4 * (k + 1))) };
-                        let (vtx_loc, inst_loc) = (p(1) & 0xFFFF, p(1) >> 16);
-                        let ngg = super::shaders::ngg_addr_of(&ScanRegs { sh: &sh, ctx: &ctx });
-                        let inst_loc = if inst_loc != 0 { inst_loc } else { crate::hle::libs::agc::instance_offset_slot(ngg).map_or(0, |s| 0x8C + s) };
-                        if want_gfx && opcode == op::DRAW_INDEX_INDIRECT && vtx_loc == 0 && (0x8C..0x8C + 32).contains(&inst_loc) && super::tune::cpu_args_base() && (super::hal::ready() && super::hal::caps().draw_parameters) && !super::shaders::cpu_args_program(ngg) {
+                        let vtx_loc = locations.base_vertex;
+                        let inst_loc = start_instance_register(locations.start_instance, &sh, &ctx);
+                        if want_gfx && indexed && vtx_loc == 0 && (0x8C..0x8C + 32).contains(&inst_loc) && super::tune::cpu_args_base() && (super::hal::ready() && super::hal::caps().draw_parameters) && !super::shaders::cpu_args_program(super::shaders::ngg_addr_of(&ScanRegs { sh: &sh, ctx: &ctx })) {
                             base_inst = Some((inst_loc - 0x8C) as u16);
                         }
                         if vtx_loc != 0 {
@@ -6154,10 +6106,12 @@ impl Cp {
                         gfx = Some(super::exec::GfxRegs::capture(&|a| ctx.get(((a - 0x28000) / 4) as usize).copied().unwrap_or(0), prim).with_base_inst(base_inst));
                     }
                 }
-                op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
-                    let initiator = if opcode == op::DISPATCH_DIRECT { p(3) } else if n >= 3 { p(2) } else { p(1) };
+                Op::Dispatch(dispatch) => {
+                    let (initiator, groups) = match dispatch {
+                        Dispatch::Direct { groups: g, initiator } => (initiator, g[0] as u64 * g[1] as u64 * g[2] as u64),
+                        Dispatch::Indirect { initiator, .. } => (initiator, 0),
+                    };
                     wave64 = initiator & (1 << 15) == 0;
-                    let groups = if opcode == op::DISPATCH_DIRECT { p(0) as u64 * p(1) as u64 * p(2) as u64 } else { 0 };
                     if super::tune::batch_cs() && groups > 0 && groups <= super::exec::BATCH_SMALL {
                         let a = ((sh.get(0x20C).copied().unwrap_or(0) as u64) | ((sh.get(0x20D).copied().unwrap_or(0) as u64 & 0xFF) << 32)) << 8;
                         streak = if streak.0 == a { (a, streak.1 + 1) } else { (a, 1) };
@@ -6598,71 +6552,51 @@ impl Cp {
             }
             let at = cur;
             let p = |i: u64| f.rd(at + 4 * (1 + i));
-            match opcode {
-                op::NOP if n >= 2 && p(0) == DS_MAGIC => match p(1) {
-                    pop::FLIP => {
-                        w.flip = Some((at, 4 * (n + 1)));
-                        return Ok(true);
-                    }
-                    pop::CONTEXT_STATE if n >= 3 => match p(2) {
-                        0 => walk_clear(&mut w.st),
-                        1 => w.stack.push(w.st.regs.ctx.clone()),
-                        2 => match w.stack.pop() {
-                            Some(c) => w.st.regs.ctx = c,
-                            None => return Err("context state pop without push"),
-                        },
-                        3 => {
-                            w.stack.push(w.st.regs.ctx.clone());
-                            walk_clear(&mut w.st);
+            let node = ir::decode(at, h, n, &p);
+            match node.op {
+                Op::Frame(Frame::Flip { .. }) => {
+                    w.flip = Some((at, 4 * (n + 1)));
+                    return Ok(true);
+                }
+                Op::State(State::ClearContext | State::Context(ContextStack::Clear)) => walk_clear(&mut w.st),
+                Op::State(State::Context(ContextStack::Push)) => w.stack.push(w.st.regs.ctx.clone()),
+                Op::State(State::Context(ContextStack::Pop)) => match w.stack.pop() {
+                    Some(c) => w.st.regs.ctx = c,
+                    None => return Err("context state pop without push"),
+                },
+                Op::State(State::Context(ContextStack::PushClear)) => {
+                    w.stack.push(w.st.regs.ctx.clone());
+                    walk_clear(&mut w.st);
+                }
+                Op::State(State::Context(ContextStack::Unknown(_))) => return Err("unknown context state operation"),
+                Op::Memory(Memory::Write { destination, fixed_address, address: a, data }) => match destination {
+                    0 => return Err("WRITE_DATA to registers"),
+                    1 | 2 | 5 if data.count > 0 => {
+                        let v = |i: u32| p(data.word(i));
+                        match (data.count, fixed_address) {
+                            (1, _) => w.labels.push((a, v(0) as u64, 4)),
+                            (2, false) => w.labels.push((a, addr64(v(0), v(1)), 8)),
+                            (count, true) => w.labels.push((a, v(count - 1) as u64, 4)),
+                            (count, false) => w.labels.extend((0..count).map(|i| (a + 4 * i as u64, v(i) as u64, 4u8))),
                         }
-                        _ => return Err("unknown context state operation"),
-                    },
+                    }
                     _ => {}
                 },
-                op::CLEAR_STATE => walk_clear(&mut w.st),
-                op::WRITE_DATA => {
-                    let c = p(0);
-                    let (dst, no_incr, count) = ((c >> 8) & 0xF, (c >> 16) & 1 != 0, n.saturating_sub(3));
-                    let a = addr64(p(1), p(2));
-                    match dst {
-                        0 => return Err("WRITE_DATA to registers"),
-                        1 | 2 | 5 if count > 0 => match (count, no_incr) {
-                            (1, _) => w.labels.push((a, p(3) as u64, 4)),
-                            (2, false) => w.labels.push((a, p(3) as u64 | (p(4) as u64) << 32, 8)),
-                            (_, true) => w.labels.push((a, p(2 + count) as u64, 4)),
-                            _ => w.labels.extend((0..count).map(|i| (a + 4 * i, p(3 + i) as u64, 4u8))),
-                        },
-                        _ => {}
+                Op::Release(r) => match r.data_kind() {
+                    1 => w.labels.push((r.address, r.data & 0xFFFF_FFFF, 4)),
+                    2 => w.labels.push((r.address, r.data, 8)),
+                    3 | 4 => w.labels.push((r.address, 0, 0)),
+                    _ => {}
+                },
+                Op::Memory(Memory::Copy { destination: 0, .. }) => return Err("COPY_DATA to a register"),
+                Op::Control(Control::Conditional { .. }) => return Err("COND_EXEC"),
+                _ if opcode == op::INDIRECT_BUFFER => return Err("indirect buffer"),
+                _ => {
+                    if let Op::Draw(draw @ Draw::Indirect { .. }) = node.op {
+                        w.st.note_unknown(&draw, &mut w.unknown);
                     }
+                    Self::apply_state(&mut w.st, &node, &p);
                 }
-                op::RELEASE_MEM => {
-                    let a = addr64(p(2) & !3, p(3));
-                    match (p(1) >> 29) & 7 {
-                        1 => w.labels.push((a, p(4) as u64, 4)),
-                        2 => w.labels.push((a, addr64(p(4), p(5)), 8)),
-                        3 | 4 => w.labels.push((a, 0, 0)),
-                        _ => {}
-                    }
-                }
-                op::COPY_DATA if (p(0) >> 8) & 0xF == 0 => return Err("COPY_DATA to a register"),
-                op::COND_EXEC => return Err("COND_EXEC"),
-                op::INDIRECT_BUFFER => return Err("indirect buffer"),
-                op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => {
-                    let (vtx_loc, inst_loc) = (p(1) & 0xFFFF, p(1) >> 16);
-                    let inst_loc = if inst_loc != 0 {
-                        inst_loc
-                    } else {
-                        let r = ScanRegs { sh: &w.st.regs.sh, ctx: &w.st.regs.ctx };
-                        crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&r)).map_or(0, |s| 0x8C + s)
-                    };
-                    for r in [vtx_loc, inst_loc] {
-                        if r != 0 && !w.unknown.contains(&r) {
-                            w.unknown.push(r);
-                        }
-                    }
-                    Self::apply_state(&mut w.st, opcode, h, n, &p);
-                }
-                _ => Self::apply_state(&mut w.st, opcode, h, n, &p),
             }
             cur = at + 4 * (n + 1);
         }
@@ -7419,8 +7353,8 @@ impl Cp {
             PACKETS.fetch_add(1, Ordering::Relaxed);
             if self.main_gfx && !self.compute && self.par.is_none() && op_census_on() {
                 let at = cur;
-                let p = |i: u64| f.rd(at + 4 * (1 + i));
-                op_census(opcode, self.depth, self.held_refuses(opcode, cur, n, &p));
+                let node = ir::decode(cur, h, n, &|i: u64| f.rd(at + 4 * (1 + i)));
+                op_census(opcode, self.depth, self.held_refuses(&node));
             }
             // (The packets between state: commands, and what orders them with its words.)
             if !is_state(opcode) && opcode != op::NOP && self.shape() {
@@ -7434,7 +7368,7 @@ impl Cp {
             self.cur_opcode = opcode;
             if self.main_gfx && !self.compute && super::hscensus::on() {
                 let q = |i: u64| f.rd(cur + 4 * (1 + i));
-                self.hs_census_packet(opcode, &q, n);
+                self.hs_census_packet(&ir::decode(cur, h, n, &q));
             }
             // The packet as the CP fetches it on reaching it, before it
             // executes: handlers that wait (for GPU work, a label, a display
@@ -7591,7 +7525,7 @@ impl Cp {
             }
             let node = ir::decode(cur, h, n, &p);
             if self.held.is_some() {
-                if let Some(why) = self.held_refuses(opcode, cur, n, &p) {
+                if let Some(why) = self.held_refuses(&node) {
                     self.held_stop(why, cur);
                     // Past a run or a wait: the packet runs once what was
                     // recorded past it is settled.
@@ -9681,9 +9615,6 @@ const ZPASS_DONE: u32 = 0x15;
 /// every counter's valid bit, and waited forever when only ZPASS_DONE dumped).
 const PIXEL_PIPE_STAT_DUMP: u32 = 0x39;
 
-/// Whether a SET_BASE packet (header `h`, first payload word `w0`) sets the
-/// dispatch-indirect base: base index 1 with the header's shader type compute
-/// (bit 1; the hardware form), or index 2 (our Agc emitter's form).
 fn trace_load_later() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_TRACE_LOAD_LATER").ok().as_deref() == Some("1"))
@@ -9692,11 +9623,6 @@ fn trace_load_later() -> bool {
 fn trace_set_base() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_TRACE_SET_BASE").ok().as_deref() == Some("1"))
-}
-
-fn set_base_dispatch(h: u32, w0: u32) -> bool {
-    let index = w0 & 0xF;
-    index == 2 || (index == 1 && h & 2 != 0)
 }
 
 /// Draws and dispatches predication skipped.
@@ -9723,16 +9649,6 @@ enum Flow {
     Skip(u32),
     Chain(u64, u32),
     Stop,
-}
-
-/// The SH register draw `i` of a multi-draw packet finds its number in, and the number (`word`:
-/// the packet's DRAW_INDEX_LOC [15:0], DRAW_INDEX_ENABLE bit 31). It counts from 0 in each packet.
-/// Each draw's registers are taken with this one set, whether the draw is recorded alone or joins
-/// a batched run; the host's draw index will not do in its place: it counts over a run, which may
-/// hold the draws of several packets.
-fn draw_index_reg(word: u32, i: u32) -> Option<(u32, u32)> {
-    let loc = word & 0xFFFF;
-    (word & (1 << 31) != 0 && loc != 0).then_some((loc, i))
 }
 
 #[cfg(test)]
@@ -9773,7 +9689,7 @@ mod tests {
         let mut rows: Vec<Vec<u32>> = Vec::new();
         for n in [3u32, 2] {
             for i in 0..n {
-                let (loc, v) = draw_index_reg(word, i).unwrap();
+                let (loc, v) = ir::DrawIndex(word).register(i).unwrap();
                 sh[loc as usize] = v;
                 assert_eq!(sh[0x8C + 20], i, "a draw of its own");
                 rows.push(sh[0x8C..0x8C + 21].to_vec());
@@ -9783,8 +9699,8 @@ mod tests {
         assert_eq!(by_host_index, [0, 1, 2, 0, 1], "a batched run's rows");
         assert!(rows.iter().all(|r| r[..20].iter().all(|&x| x == 0)), "no other register");
         // Not enabled, or no register named: none written.
-        assert_eq!(draw_index_reg(0x8C + 20, 1), None);
-        assert_eq!(draw_index_reg(1 << 31, 1), None);
+        assert_eq!(ir::DrawIndex(0x8C + 20).register(1), None);
+        assert_eq!(ir::DrawIndex(1 << 31).register(1), None);
     }
 
     use super::*;
