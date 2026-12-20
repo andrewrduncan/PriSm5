@@ -41,6 +41,26 @@ fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
 
+/// Regions filled with small values (E2_SMALL=<va hex>[,<va hex>...]: each dword below E2_SMALL_MAX, default
+/// 16): constant buffers whose fields are counts, divisors and offsets, so the program does its work.
+fn small_regions() -> (Vec<u64>, u32) {
+    let v = std::env::var("E2_SMALL").unwrap_or_default();
+    let m = std::env::var("E2_SMALL_MAX").ok().and_then(|x| x.parse().ok()).unwrap_or(16);
+    (v.split(',').filter_map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok()).collect(), m)
+}
+
+fn fill_region(buf: &mut [u8], seed: u64, va: u64) {
+    fill(buf, seed);
+    let (small, max) = small_regions();
+    if small.contains(&va) {
+        // every byte in 1..=max: fields packed in bytes (counts, divisors) and whole dwords stay
+        // non-zero and bounded
+        for b in buf.iter_mut() {
+            *b = 1 + (*b as u32 % max) as u8;
+        }
+    }
+}
+
 /// Seeded fill: xorshift words, so emu and GPU start from identical bytes.
 fn fill(buf: &mut [u8], seed: u64) {
     let mut x = seed | 1;
@@ -177,7 +197,7 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         if r.kind == "code" {
             s.fill(0);
         } else {
-            fill(s, 0x9E37_79B9_7F4A_7C15 ^ (i as u64 + 1).wrapping_mul(0x1000_0001));
+            fill_region(s, 0x9E37_79B9_7F4A_7C15 ^ (i as u64 + 1).wrapping_mul(0x1000_0001), r.va);
         }
         maps.push(Mapped { va: r.va, size: r.size, bo, cpu });
     }
@@ -212,13 +232,15 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     }
     skip.push((spec.code_va, host_code.len().max(guest_code.len()) as u64));
 
-    // 2. Reference: rdna::emu over every workgroup.
+    // 2. Reference: rdna::emu over every workgroup (E2_NO_EMU=1: none; image programs, whose
+    // texels the emulator's memory does not model: the translated path's memory is the reference)
+    let no_emu = std::env::var("E2_NO_EMU").is_ok();
     let words: Vec<u32> = guest_code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let insts = rdna::decode_program(&words).map_err(|e| format!("decode: {e:?}"))?;
     let t0 = std::time::Instant::now();
     let lds_bytes = ((spec.rsrc2 >> 15) & 0x1ff) * 512;
     let float_mode = (spec.rsrc1 >> 12) & 0xff;
-    for gz in 0..spec.groups[2] {
+    for gz in 0..if no_emu { 0 } else { spec.groups[2] } {
         for gy in 0..spec.groups[1] {
             for gx in 0..spec.groups[0] {
                 let launch = rdna::emu::Launch {
@@ -234,12 +256,57 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
                     probe: None,
                 };
                 let mut g = rdna::emu::Group::new(&insts, &mut emu, launch);
+                // E2_TRACE=1: group 0's first wave, per instruction: pc, exec and s[0:23]
+                if gx == 0 && gy == 0 && gz == 0 && std::env::var("E2_TRACE").is_ok() {
+                    g.trace = Some(Box::new(|wave: u32, ins: &rdna::Inst, s: &[u32; 128], _v: &[[u32; 64]]| {
+                        if wave == 0 {
+                            eprintln!("{:#06x} exec {:08x}{:08x} s0-23 {:x?} v1 {:x?} v3 {:x?}", ins.pc, s[127], s[126], &s[..24], &_v[1][..4], &_v[3][..4]);
+                        }
+                    }));
+                }
                 g.run(1 << 24).map_err(|e| format!("emu group {gx},{gy},{gz}: {e}"))?;
             }
         }
     }
+    if std::env::var("E2_EMU_ONLY").is_ok() {
+        for (ri, (va, e)) in emu.regions.iter().enumerate() {
+            let mut orig = vec![0u8; e.len()];
+            if spec.regions[ri].kind != "code" {
+                fill_region(&mut orig, 0x9E37_79B9_7F4A_7C15 ^ (ri as u64 + 1).wrapping_mul(0x1000_0001), *va);
+            }
+            let n = e.iter().zip(orig.iter()).filter(|(a, b)| a != b).count();
+            println!("emu region {va:#x} ({}): {n} bytes differ from the initial fill", spec.regions[ri].kind);
+        }
+    }
     println!("emu: {} groups in {:.2} s ({} unmapped reads)", spec.groups.iter().product::<u32>(), t0.elapsed().as_secs_f64(), emu.unmapped_reads);
 
+    // E2_VK=<spec>.vk.bin (prism5 --e2-spec): the translated path's memory after its first run,
+    // compared with rdna::emu's (both hold the guest descriptors and the guest program)
+    if let (false, Ok(f)) = (no_emu, std::env::var("E2_VK")) {
+        let d = std::fs::read(&f).map_err(|e| format!("{f}: {e}"))?;
+        let (mut i, mut differ, mut total, mut first) = (0usize, 0usize, 0usize, None);
+        while i + 16 <= d.len() {
+            let va = u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
+            let size = u64::from_le_bytes(d[i + 8..i + 16].try_into().unwrap()) as usize;
+            let vk = &d[i + 16..i + 16 + size];
+            i += 16 + size;
+            let Some((b, o)) = emu.find(va, size) else { return Err(format!("{f}: region {va:#x} not in the spec")) };
+            for (k, (x, y)) in vk.iter().zip(b[o..o + size].iter()).enumerate() {
+                total += 1;
+                if x != y {
+                    differ += 1;
+                    first.get_or_insert((va + k as u64, *x, *y));
+                }
+            }
+        }
+        match first {
+            None => println!("translated (Vulkan) path: {total} bytes, 0 differ from rdna::emu: TRANSLATED PASS"),
+            Some((a, x, y)) => println!("translated (Vulkan) path: {differ} of {total} bytes differ from rdna::emu (first at {a:#x}: vulkan {x:#04x} emu {y:#04x}): TRANSLATED FAIL"),
+        }
+    }
+    if std::env::var("E2_EMU_ONLY").is_ok() {
+        return Ok(());
+    }
     // 3. Native: our own compute context, an IB in an ALWAYS_VALID BO.
     let ib_va = 0x7f0_1000_0000u64;
     let (ib_bo, ib_cpu) = amd.alloc(1 << 16, drm::DOMAIN_GTT, drm::CREATE_VM_ALWAYS_VALID)?;
@@ -313,6 +380,27 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     }
     let first = submit(&amd)?;
     let fault1 = amd.fault();
+    // Without the emulator the reference is the translated path's memory after its first run
+    // (E2_VK, `prism5 --e2-spec`): same inputs, its own execution of the guest program.
+    let mut checked = !no_emu;
+    if no_emu {
+        if let Ok(f) = std::env::var("E2_VK") {
+            let d = std::fs::read(&f).map_err(|e| format!("{f}: {e}"))?;
+            let mut i = 0usize;
+            while i + 16 <= d.len() {
+                let va = u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
+                let size = u64::from_le_bytes(d[i + 8..i + 16].try_into().unwrap()) as usize;
+                if let Some((b, o)) = emu.find(va, size) {
+                    b[o..o + size].copy_from_slice(&d[i + 16..i + 16 + size]);
+                }
+                i += 16 + size;
+            }
+            checked = true;
+            println!("reference: the translated (Vulkan) path's memory ({f})");
+        } else {
+            println!("reference: none (E2_NO_EMU without E2_VK): timing only");
+        }
+    }
 
     // 4. Compare every region byte (descriptors and code excepted: host and guest forms differ).
     let mut diff_bytes = 0u64;
@@ -323,7 +411,7 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         let mut orig = vec![0u8; m.size as usize];
         let ri = spec.regions.iter().position(|r| r.va == m.va).unwrap();
         if spec.regions[ri].kind != "code" {
-            fill(&mut orig, 0x9E37_79B9_7F4A_7C15 ^ (ri as u64 + 1).wrapping_mul(0x1000_0001));
+            fill_region(&mut orig, 0x9E37_79B9_7F4A_7C15 ^ (ri as u64 + 1).wrapping_mul(0x1000_0001), m.va);
         }
         for i in 0..m.size as usize {
             let a = m.va + i as u64;
@@ -354,7 +442,7 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     if !t.is_empty() {
         println!("native GPU time over {reps} submissions: median {:.1} us, min {:.1} us, max {:.1} us", t[t.len() / 2] / 1000.0, t[0] / 1000.0, t[t.len() - 1] / 1000.0);
     }
-    println!("E2 {}", if diff_bytes == 0 && !fault_new && changed_bytes > 0 { "PASS" } else { "FAIL" });
+    println!("E2 {}", if !checked { if fault_new { "FAIL (fault)" } else { "UNCHECKED (ran, no reference)" } } else if diff_bytes == 0 && !fault_new && changed_bytes > 0 { "PASS" } else { "FAIL" });
     unsafe { (amd.drm.amdgpu_cs_ctx_free)(ctx) };
     Ok(())
 }

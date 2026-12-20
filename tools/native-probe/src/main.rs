@@ -12,6 +12,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let r = match args.get(1).map(|s| s.as_str()) {
         Some("e1") => e1(),
+        Some("selftest") => selftest(),
         Some("e2") if args.len() >= 3 => e2::run(&args[2], args.get(3).and_then(|x| x.parse().ok()).unwrap_or(21)),
         _ => Err("usage: native-probe e1 | e2 <spec.json> [reps]".into()),
     };
@@ -325,5 +326,27 @@ fn e1() -> Result<(), String> {
     let fails = t.results.iter().filter(|r| !r.1).count();
     println!("final VM fault record: {:?}", t.amd.fault());
     println!("E1 {}: {} cases, {} failed", if fails == 0 { "PASS" } else { "FAIL" }, t.results.len(), fails);
+    Ok(())
+}
+
+/// CPU-only checks of helpers the E2 reference (rdna::emu) gained here.
+fn selftest() -> Result<(), String> {
+    use rdna::emu::{f32_to_half, f64_to_half, half_to_f32};
+    for h in 0u16..0x7C00 {
+        for s in [0u16, 0x8000] {
+            let x = half_to_f32(h | s) as f64;
+            if f64_to_half(x) != h | s {
+                return Err(format!("f64_to_half({x}) {:#x} != {:#x}", f64_to_half(x), h | s));
+            }
+            let mid = (x + half_to_f32((h + 1) | s) as f64) / 2.0;
+            if f64_to_half(mid) != f32_to_half(mid as f32) {
+                return Err(format!("mid {h:#x}: {:#x} vs f32 path {:#x}", f64_to_half(mid), f32_to_half(mid as f32)));
+            }
+        }
+    }
+    if f64_to_half(65520.0) != 0x7C00 || f64_to_half(65519.0) != 0x7BFF {
+        return Err("overflow edge".into());
+    }
+    println!("selftest PASS: f64_to_half on all f16 values and midpoints");
     Ok(())
 }

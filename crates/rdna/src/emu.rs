@@ -175,7 +175,7 @@ fn bfe(x: u32, off: u32, w: u32, signed: bool) -> u32 {
     }
 }
 
-pub(crate) fn half_to_f32(h: u16) -> f32 {
+pub fn half_to_f32(h: u16) -> f32 {
     let s = ((h >> 15) & 1) as u32;
     let e = ((h >> 10) & 0x1F) as i32;
     let m = (h & 0x3FF) as u32;
@@ -200,7 +200,7 @@ pub(crate) fn half_to_f32(h: u16) -> f32 {
     f32::from_bits(bits_)
 }
 
-pub(crate) fn f32_to_half(x: f32) -> u16 {
+pub fn f32_to_half(x: f32) -> u16 {
     // Round to nearest even.
     let b = x.to_bits();
     let s = ((b >> 16) & 0x8000) as u16;
@@ -237,6 +237,45 @@ pub(crate) fn f32_to_half(x: f32) -> u16 {
 
 /// f32 -> f16 rounding toward zero (v_cvt_pkrtz_f16_f32): finite values past
 /// the half range give the largest finite half, never infinity.
+/// f64 -> f16, round to nearest even, f16 denormals kept, overflow to infinity.
+pub fn f64_to_half(x: f64) -> u16 {
+    let sign = if x.is_sign_negative() { 0x8000u16 } else { 0 };
+    if x.is_nan() {
+        return 0x7E00;
+    }
+    let a = x.abs();
+    if a.is_infinite() || a >= 65520.0 {
+        return sign | 0x7C00;
+    }
+    // units of the smallest denormal (2^-24), or of the value's own ulp for normals
+    let e = if a < f64::powi(2.0, -14) { -14 } else { ((a.to_bits() >> 52) & 0x7FF) as i32 - 1023 };
+    let ulp = f64::powi(2.0, e - 10);
+    let q = (a / ulp).round_ties_even(); // exact: a / ulp has at most 53 significant bits
+    let (e, q) = if q >= 2048.0 { (e + 1, q / 2.0) } else { (e, q) };
+    if e > 15 {
+        return sign | 0x7C00;
+    }
+    let bits = if q < 1024.0 { q as u16 } else { (((e + 15) as u16) << 10) | (q as u16 - 1024) };
+    sign | bits
+}
+
+#[cfg(test)]
+#[test]
+fn f64_to_half_matches_f32_path() {
+    // every f16 value and the midpoints between neighbours (ties to even), against f32_to_half
+    for h in 0u16..0x7C00 {
+        for s in [0u16, 0x8000] {
+            let x = half_to_f32(h | s) as f64;
+            assert_eq!(f64_to_half(x), h | s, "{h:#x}");
+            let y = half_to_f32((h + 1) | s) as f64;
+            let mid = (x + y) / 2.0;
+            assert_eq!(f64_to_half(mid), f32_to_half(mid as f32), "mid {h:#x}");
+        }
+    }
+    assert_eq!(f64_to_half(65520.0), 0x7C00);
+    assert_eq!(f64_to_half(65519.0), 0x7BFF);
+}
+
 pub fn f32_to_half_rtz(x: f32) -> u16 {
     let b = x.to_bits();
     let s = ((b >> 16) & 0x8000) as u16;
@@ -1706,6 +1745,35 @@ impl<'a, E: Env> Group<'a, E> {
                     }
                 }
                 "v_cvt_f32_f16" => Self::fres(&v, half_to_f32(us(0)? as u16)),
+                // f16 arithmetic: exact in f64 (11-bit significands, exponents within 2^-24..2^16), one
+                // rounding to f16; the destination's other half is kept (the high half with op_sel[3]).
+                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_min_f16" | "v_max_f16" => {
+                    let a = self.fsrc16(w, ins, &v, 0, l)? as f64;
+                    let b = self.fsrc16(w, ins, &v, 1, l)? as f64;
+                    let x = match name {
+                        "v_add_f16" => a + b,
+                        "v_sub_f16" => a - b,
+                        "v_subrev_f16" => b - a,
+                        "v_mul_f16" => a * b,
+                        "v_fma_f16" => a * b + self.fsrc16(w, ins, &v, 2, l)? as f64,
+                        "v_min_f16" => if b.is_nan() || a < b { a } else { b },
+                        _ => if b.is_nan() || a > b { a } else { b },
+                    };
+                    let mut r = f64_to_half(x);
+                    if v.clamp {
+                        r = f64_to_half(half_to_f32(r).clamp(0.0, 1.0) as f64);
+                    }
+                    let r = r as u32;
+                    let old = self.waves[w].v[(v.dst & 255) as usize][l];
+                    if v.sdwa.is_some() {
+                        r
+                    } else if v.opsel & 8 != 0 {
+                        (old & 0xFFFF) | (r << 16)
+                    } else {
+                        (old & 0xFFFF_0000) | r
+                    }
+                }
+
                 "v_cvt_pkrtz_f16_f32" => f32_to_half_rtz(fs(0)?) as u32 | ((f32_to_half_rtz(fs(1)?) as u32) << 16),
                 "v_cvt_pk_i16_i32" => {
                     let s = |x: u32| (x as i32).clamp(-32768, 32767) as u32 & 0xFFFF;
@@ -2176,8 +2244,21 @@ impl<'a, E: Env> Group<'a, E> {
                     let (vals, _) = unpack(fmt, &raw).ok_or_else(|| format!("{:#x}: buffer format {fmt} not emulated", ins.pc))?;
                     let float = fm.is_some_and(|f| f.num.is_float());
                     let vals = if oob { [0; 4] } else if ins.enc == Enc::Mtbuf { vals } else { swizzle(&vals, vs.dst_sel, float) };
-                    for k in 0..ncomp {
-                        self.waves[w].v[vd + k][l] = vals[k];
+                    if name.contains("_d16_") {
+                        // packed: two components a VGPR (x/z low, y/w high), f16 for float and normalized
+                        // formats, the low 16 bits for integer ones; d16_hi_x writes the high half; the
+                        // halves not written are kept
+                        let hi = name.contains("_d16_hi_");
+                        for k in 0..ncomp {
+                            let x = if float { f32_to_half(f32::from_bits(vals[k])) as u32 } else { vals[k] & 0xFFFF };
+                            let half = (k & 1 == 1) || hi;
+                            let r = &mut self.waves[w].v[vd + k / 2][l];
+                            *r = if half { (*r & 0xFFFF) | (x << 16) } else { (*r & 0xFFFF_0000) | x };
+                        }
+                    } else {
+                        for k in 0..ncomp {
+                            self.waves[w].v[vd + k][l] = vals[k];
+                        }
                     }
                 } else {
                     let (n, signed) = elem(name);
@@ -2198,8 +2279,18 @@ impl<'a, E: Env> Group<'a, E> {
                 }
                 if typed {
                     let mut vals = [0u32; 4];
-                    for (k, x) in vals.iter_mut().enumerate().take(ncomp) {
-                        *x = self.sdata(w, vd + k, l);
+                    if name.contains("_d16_") {
+                        let float = fm.is_some_and(|f| f.num.is_float());
+                        let hi = name.contains("_d16_hi_");
+                        for (k, x) in vals.iter_mut().enumerate().take(ncomp) {
+                            let r = self.sdata(w, vd + k / 2, l);
+                            let h = if (k & 1 == 1) || hi { r >> 16 } else { r & 0xFFFF };
+                            *x = if float { half_to_f32(h as u16).to_bits() } else { h };
+                        }
+                    } else {
+                        for (k, x) in vals.iter_mut().enumerate().take(ncomp) {
+                            *x = self.sdata(w, vd + k, l);
+                        }
                     }
                     let (raw, nbytes) = pack(fmt, &vals).ok_or_else(|| format!("{:#x}: buffer format {fmt} not emulated", ins.pc))?;
                     let bytes: Vec<u8> = raw.iter().flat_map(|x| x.to_le_bytes()).take(nbytes as usize).collect();

@@ -108,8 +108,10 @@ def convert(insts):
                     sels[k] = v
                 else:
                     keep.append(md)
-            if sels.get('dst_sel', 'DWORD') != 'DWORD':
-                raise SystemExit('dst_sel %s unsupported: %s %s' % (sels['dst_sel'], mn, ops))
+            dsel = sels.get('dst_sel', 'DWORD')
+            dunused = sels.get('dst_unused', 'UNUSED_PAD')
+            if dsel != 'DWORD' and dunused == 'UNUSED_SEXT':
+                raise SystemExit('dst_unused SEXT unsupported: %s %s' % (mn, ops))
             is_cmp = base.startswith('v_cmp')
             nsrc0 = 1 if is_cmp else 1  # index of src0 in opl
             srcs = opl[1:]
@@ -127,6 +129,28 @@ def convert(insts):
                 pre.append('  %s %s, %s, %d, %d' % ('v_bfe_i32' if sext else 'v_bfe_u32', tv, reg, sh, w))
                 srcs[si] = neg + tv + abs_
             used_tmp = max(used_tmp, t)
+            if dsel != 'DWORD':
+                # sub-dword destination: the result into a temp, then shifted into its field and merged
+                # (UNUSED_PRESERVE: v_bfi_b32 keeps the other bits of the destination; UNUSED_PAD: zeros)
+                sh, w = SEL_SHIFT[dsel]
+                mask = ((1 << w) - 1) << sh
+                rv = 'v%d' % (tmp0 + t)
+                used_tmp = max(used_tmp, t + 1)
+                out.extend(pre)
+                d = opl[0]
+                if base == 'v_mov_b32':
+                    val = srcs[0]
+                else:
+                    out.append('  %s_e64 %s%s' % (base, ', '.join([rv] + srcs), (' ' + ' '.join(keep)) if keep else ''))
+                    val = rv
+                if sh:
+                    out.append('  v_lshlrev_b32_e64 %s, %d, %s' % (rv, sh, val))
+                    val = rv
+                if dunused == 'UNUSED_PRESERVE':
+                    out.append('  v_bfi_b32 %s, 0x%x, %s, %s' % (d, mask, val, d))
+                else:
+                    out.append('  v_and_b32_e64 %s, 0x%x, %s' % (d, mask, val))
+                continue
             if base == 'v_mov_b32' and pre:
                 # the select is the whole operation
                 out.extend(p.replace(' v%d,' % tmp0, ' %s,' % opl[0], 1) if j == len(pre) - 1 else p for j, p in enumerate(pre))

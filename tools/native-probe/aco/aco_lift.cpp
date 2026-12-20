@@ -158,6 +158,12 @@ lookup(std::string mn, bool* vop3, bool* e32)
    auto a = alias.find(mn);
    if (a != alias.end())
       mn = a->second;
+   /* ACO keeps the VOP3-only forms of old VOP2 opcodes (v_mbcnt_*, v_bcnt_*, v_bfm_b32, ...) as
+    * separate "_e64" opcodes; llvm prints those without a suffix */
+   if (!*e32 && opcode_by_name.count(mn + "_e64")) {
+      *vop3 = true;
+      mn += "_e64";
+   }
    auto it = opcode_by_name.find(mn);
    if (it == opcode_by_name.end())
       die("unknown opcode " + mn);
@@ -435,10 +441,17 @@ main(int argc, char** argv)
             continue;
          }
          bool vop3, e32;
-         aco_opcode op = lookup(l.mn, &vop3, &e32);
+         /* DPP16 (gfx10 and gfx11 share it): "v_add_f16_dpp vD, vA, vB row_shr:1 row_mask:0xf ..." */
+         std::string mn = l.mn;
+         bool dpp = mn.size() > 4 && mn.compare(mn.size() - 4, 4, "_dpp") == 0;
+         if (dpp)
+            mn.resize(mn.size() - 4);
+         aco_opcode op = lookup(mn, &vop3, &e32);
          Format fmt = instr_info.format[(int)op];
          if (vop3)
             fmt = (fmt == Format::VOP3 || fmt == Format::VOP3P) ? fmt : asVOP3(fmt);
+         if (dpp)
+            fmt = (Format)((uint32_t)fmt | (uint32_t)Format::DPP16);
          instr_class cls = instr_info.classes[(int)op];
          (void)cls;
          if (fmt == Format::SMEM) {
@@ -469,6 +482,100 @@ main(int argc, char** argv)
             for (auto& m : l.mods)
                if (m == "glc")
                   in->smem().cache.value |= ac_glc;
+            block.instructions.emplace_back(in);
+            continue;
+         }
+         if (fmt == Format::MIMG) {
+            /* image_*: vdata, vaddr, srsrc [, ssamp]  dmask:N dim:SQ_RSRC_IMG_* [unorm glc dlc a16 d16 r128 tfe lwe] */
+            bool store = l.mn.rfind("image_store", 0) == 0;
+            bool atomic = instr_info.is_atomic[(int)op];
+            bool glc = false;
+            for (auto& m : l.mods)
+               if (m == "glc")
+                  glc = true;
+            bool def = !store && !(atomic && !glc);
+            Mods mm;
+            Instruction* in = create_instruction(op, Format::MIMG, 4, def ? 1 : 0);
+            in->operands[0] = operand(l.ops[2], 32, &mm);
+            in->operands[1] = l.ops.size() > 3 ? operand(l.ops[3], 16, &mm) : Operand(s4);
+            in->operands[2] = def ? Operand(v1) : operand(l.ops[0], 4, &mm);
+            in->operands[3] = operand(l.ops[1], 4, &mm);
+            if (def)
+               in->definitions[0] = definition(l.ops[0]);
+            MIMG_instruction& mi = in->mimg();
+            static const char* dims[] = {"SQ_RSRC_IMG_1D", "SQ_RSRC_IMG_2D", "SQ_RSRC_IMG_3D", "SQ_RSRC_IMG_CUBE",
+                                         "SQ_RSRC_IMG_1D_ARRAY", "SQ_RSRC_IMG_2D_ARRAY", "SQ_RSRC_IMG_2D_MSAA",
+                                         "SQ_RSRC_IMG_2D_MSAA_ARRAY"};
+            for (auto& m : l.mods) {
+               if (m.rfind("dmask:", 0) == 0)
+                  mi.dmask = strtoul(m.c_str() + 6, nullptr, 0);
+               else if (m.rfind("dim:", 0) == 0) {
+                  unsigned d = 0;
+                  while (d < 8 && m.substr(4) != dims[d])
+                     d++;
+                  if (d == 8)
+                     die("unknown dim " + m);
+                  mi.dim = d;
+               } else if (m == "unorm")
+                  mi.unrm = true;
+               else if (m == "glc")
+                  mi.cache.value |= ac_glc;
+               else if (m == "dlc")
+                  mi.cache.value |= ac_dlc;
+               else if (m == "slc")
+                  mi.cache.value |= ac_slc;
+               else if (m == "a16")
+                  mi.a16 = true;
+               else if (m == "d16")
+                  mi.d16 = true;
+               else if (m == "r128")
+                  mi.r128 = true;
+               else if (m == "tfe")
+                  mi.tfe = true;
+               else if (m == "lwe")
+                  mi.lwe = true;
+               else
+                  die("unknown image modifier " + m);
+            }
+            mi.sync = memory_sync_info(storage_image, atomic ? semantic_atomicrmw : semantic_none);
+            block.instructions.emplace_back(in);
+            continue;
+         }
+         if (fmt == Format::DS) {
+            /* ds_*: [vdst,] [addr,] [data0[, data1]]  offset:N | offset0:N offset1:N  [gds]
+             * addtid: no address (LDS base from M0 + offset + lane * 4) */
+            bool addtid = l.mn.find("addtid") != std::string::npos;
+            bool def = l.mn.find("read") != std::string::npos || l.mn.find("_rtn_") != std::string::npos ||
+                       l.mn.find("swizzle") != std::string::npos || l.mn.find("permute") != std::string::npos ||
+                       l.mn.find("ds_load") != std::string::npos;
+            Mods mm;
+            std::vector<Operand> ops;
+            unsigned t = def ? 1 : 0;
+            if (addtid)
+               ops.push_back(Operand(v1));
+            for (; t < l.ops.size(); t++)
+               ops.push_back(operand(l.ops[t], 4, &mm));
+            if (addtid)
+               ops.push_back(Operand(PhysReg{124}, s1)); /* m0 */
+            Instruction* in = create_instruction(op, Format::DS, ops.size(), def ? 1 : 0);
+            for (unsigned k = 0; k < ops.size(); k++)
+               in->operands[k] = ops[k];
+            if (def)
+               in->definitions[0] = definition(l.ops[0]);
+            DS_instruction& d = in->ds();
+            for (auto& m : l.mods) {
+               if (m.rfind("offset:", 0) == 0)
+                  d.offset0 = strtoul(m.c_str() + 7, nullptr, 0);
+               else if (m.rfind("offset0:", 0) == 0)
+                  d.offset0 = strtoul(m.c_str() + 8, nullptr, 0);
+               else if (m.rfind("offset1:", 0) == 0)
+                  d.offset1 = strtoul(m.c_str() + 8, nullptr, 0);
+               else if (m == "gds")
+                  d.gds = true;
+               else
+                  die("unknown ds modifier " + m);
+            }
+            d.sync = memory_sync_info(storage_shared);
             block.instructions.emplace_back(in);
             continue;
          }
@@ -539,6 +646,12 @@ main(int argc, char** argv)
          const aco_alu_opcode_info& ai = instr_info.alu_opcode_infos[(int)op];
          unsigned nd = ai.num_defs, no = ai.num_operands;
          Instruction* in = create_instruction(op, fmt, no, nd);
+         if (dpp) {
+            in->dpp16().row_mask = 0xf;
+            in->dpp16().bank_mask = 0xf;
+            in->dpp16().fetch_inactive = 0;
+            in->dpp16().bound_ctrl = false;
+         }
          size_t tok = 0;
          for (unsigned d = 0; d < nd; d++) {
             switch (ai.def_fixed_reg[d]) {
@@ -599,6 +712,34 @@ main(int argc, char** argv)
                   }
                   p += 2;
                }
+            } else if (dpp && m.rfind("row_shr:", 0) == 0) {
+               in->dpp16().dpp_ctrl = 0x110 | strtoul(m.c_str() + 8, nullptr, 0);
+            } else if (dpp && m.rfind("row_shl:", 0) == 0) {
+               in->dpp16().dpp_ctrl = 0x100 | strtoul(m.c_str() + 8, nullptr, 0);
+            } else if (dpp && m.rfind("row_ror:", 0) == 0) {
+               in->dpp16().dpp_ctrl = 0x120 | strtoul(m.c_str() + 8, nullptr, 0);
+            } else if (dpp && m.rfind("quad_perm:[", 0) == 0) {
+               unsigned a, b, c, d;
+               if (sscanf(m.c_str(), "quad_perm:[%u,%u,%u,%u]", &a, &b, &c, &d) != 4)
+                  die("bad " + m);
+               in->dpp16().dpp_ctrl = a | b << 2 | c << 4 | d << 6;
+            } else if (dpp && m == "row_mirror") {
+               in->dpp16().dpp_ctrl = 0x140;
+            } else if (dpp && m == "row_half_mirror") {
+               in->dpp16().dpp_ctrl = 0x141;
+            } else if (dpp && m.rfind("row_share:", 0) == 0) {
+               in->dpp16().dpp_ctrl = 0x150 | strtoul(m.c_str() + 10, nullptr, 0);
+            } else if (dpp && m.rfind("row_xmask:", 0) == 0) {
+               in->dpp16().dpp_ctrl = 0x160 | strtoul(m.c_str() + 10, nullptr, 0);
+            } else if (dpp && m.rfind("row_mask:", 0) == 0) {
+               in->dpp16().row_mask = strtoul(m.c_str() + 9, nullptr, 0);
+            } else if (dpp && m.rfind("bank_mask:", 0) == 0) {
+               in->dpp16().bank_mask = strtoul(m.c_str() + 10, nullptr, 0);
+            } else if (dpp && (m == "bound_ctrl:1" || m == "bound_ctrl:0")) {
+               /* llvm prints the encoding bit set as bound_ctrl:1 (gfx10+: BOUND_CTRL=1 reads 0 for invalid lanes) */
+               in->dpp16().bound_ctrl = true;
+            } else if (dpp && m == "fi:1") {
+               in->dpp16().fetch_inactive = 1;
             } else {
                die("unknown modifier " + m + " on " + l.mn);
             }

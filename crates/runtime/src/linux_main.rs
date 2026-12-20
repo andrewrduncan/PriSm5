@@ -162,6 +162,7 @@ fn run() -> Result<(), String> {
     let mut compile_bench: Option<Vec<String>> = None;
     let mut run_dispatch: Option<PathBuf> = None;
     let mut conformance = false;
+    let mut e2_spec: Option<(PathBuf, u32)> = None;
     let mut bvh_check = None;
     let mut dispatch_bench = false;
     let mut prepare = None;
@@ -188,6 +189,11 @@ fn run() -> Result<(), String> {
                 compile_bench = Some(v);
             }
             Some("--conformance") => conformance = true,
+            Some("--e2-spec") => {
+                let p = PathBuf::from(args.next().ok_or("--e2-spec needs a spec file")?);
+                let n = args.next().and_then(|x| x.to_str().and_then(|s| s.parse().ok())).ok_or("--e2-spec <spec> <reps>")?;
+                e2_spec = Some((p, n));
+            }
             Some("--dispatch-bench") => dispatch_bench = true,
             Some("--bvh-check") => bvh_check = Some(args.next().and_then(|s| s.to_str().and_then(|s| s.parse::<u32>().ok())).filter(|&n| n > 0 && n <= 10_000).ok_or("--bvh-check needs 1..10000 rounds")?),
             Some("--run-dispatch") => run_dispatch = Some(PathBuf::from(args.next().ok_or("--run-dispatch needs a request directory")?)),
@@ -272,7 +278,7 @@ fn run() -> Result<(), String> {
     if precompile.is_some() && (headless || load_only || relay) { return Err("--precompile-all requires the GPU and cannot be combined with --headless, --load-only or --relay-newgame".into()); }
     if compile_bench.is_some() && (headless || load_only || relay || precompile.is_some()) { return Err("--compile-bench requires the GPU and runs alone".into()); }
     if (run_dispatch.is_some() || conformance || bvh_check.is_some() || dispatch_bench) && (headless || load_only || relay || precompile.is_some() || compile_bench.is_some()) { return Err("--run-dispatch, --conformance, --bvh-check and --dispatch-bench require the GPU and run alone".into()); }
-    if precompile.is_some() || pb_check.is_some() || compile_bench.is_some() || run_dispatch.is_some() || conformance || bvh_check.is_some() || dispatch_bench { offscreen = true; }
+    if precompile.is_some() || pb_check.is_some() || compile_bench.is_some() || run_dispatch.is_some() || conformance || e2_spec.is_some() || bvh_check.is_some() || dispatch_bench { offscreen = true; }
     if offscreen && headless { return Err("--offscreen and --headless are mutually exclusive".into()); }
     if offscreen { unsafe { std::env::set_var("DS_LINUX_HIDDEN", "1"); } }
     if relay {
@@ -450,6 +456,9 @@ fn run() -> Result<(), String> {
     }
     if conformance {
         shutdown(gpu::rundispatch::conformance());
+    }
+    if let Some((p, n)) = &e2_spec {
+        shutdown(gpu::rundispatch::e2_spec(p, *n));
     }
     #[cfg(gpu_vulkan)]
     if dispatch_bench {
