@@ -100,6 +100,9 @@ pub struct Table {
     retiring: BTreeSet<u64>,
     chunks: HashMap<ChunkId, Chunk>,
     orphans: Vec<Orphan>,
+    /// Ranges the kernel would not CLEAR after a remap to private memory or a failed map: they
+    /// may still show their old pages. `retire` tries again on the parts no mapping covers.
+    reclear: Vec<(u64, u64)>,
     stats: Stats,
 }
 
@@ -107,7 +110,7 @@ impl Table {
     /// `chunk`: bytes of section offset space per imported BO (a multiple of PAGE).
     pub fn new(chunk: u64) -> Table {
         assert!(chunk >= PAGE && chunk % PAGE == 0, "chunk must be a multiple of {PAGE}");
-        Table { chunk, ivs: BTreeMap::new(), retiring: BTreeSet::new(), chunks: HashMap::new(), orphans: Vec::new(), stats: Stats::default() }
+        Table { chunk, ivs: BTreeMap::new(), retiring: BTreeSet::new(), chunks: HashMap::new(), orphans: Vec::new(), reclear: Vec::new(), stats: Stats::default() }
     }
 
     pub fn stats(&self) -> Stats {
@@ -250,11 +253,15 @@ impl Table {
             occupied.push((s, iv.end));
             self.orphans.push(Orphan { until, src: iv.src.expect("mapped interval has backing"), len: iv.end - s });
         }
+        // (A range a failed CLEAR left may still map old pages: mapping there must replace them.)
+        occupied.extend(self.reclear.iter().filter(|&&(s, e)| s < end && va < e).map(|&(s, e)| (s.max(va), e.min(end))));
         let overlaps = |a: u64, b: u64| occupied.iter().any(|&(s, e)| s < b && a < e);
         let mut unbacked = 0;
         let Some((sec, off0)) = src else {
             for &(s, e) in &occupied {
-                let _ = self.clear(k, s, e - s);
+                if !self.clear(k, s, e - s) {
+                    self.reclear.push((s, e));
+                }
             }
             self.insert(va, Iv { end, state: State::Unbacked, src: None });
             return len;
@@ -282,7 +289,9 @@ impl Table {
                     self.stats.failures += 1;
                     if replace {
                         // The old backing must not stay visible at a range the guest remapped.
-                        let _ = self.clear(k, at, piece);
+                        if !self.clear(k, at, piece) {
+                            self.reclear.push((at, at + piece));
+                        }
                     }
                     self.insert(at, Iv { end: at + piece, state: State::Unbacked, src: None });
                     // A chunk imported for this piece alone has no references: release it.
@@ -343,6 +352,7 @@ impl Table {
             .copied()
             .filter(|s| matches!(self.ivs[s].state, State::Retiring(u) if u.done_by(completed)))
             .collect();
+        self.retry_clears(k);
         let mut retired = 0;
         for &s in &due {
             // A tombstone the kernel would not unmap may still be read through: it keeps its chunk
@@ -365,6 +375,38 @@ impl Table {
             }
         }
         retired
+    }
+
+    /// CLEARs again what is left of the ranges a CLEAR failed on: only parts no live or retiring
+    /// interval covers now (a later map there replaced the old pages anyway).
+    fn retry_clears(&mut self, k: &mut impl Kernel) {
+        for (a, e) in std::mem::take(&mut self.reclear) {
+            let mut gaps = Vec::new();
+            let mut at = a;
+            let first = self.ivs.range(..a).next_back().filter(|(_, iv)| iv.end > a).map(|(&s, _)| s).unwrap_or(a);
+            for (&s, iv) in self.ivs.range(first..e) {
+                if iv.state == State::Unbacked {
+                    continue;
+                }
+                if s > at {
+                    gaps.push((at, s.min(e)));
+                }
+                at = at.max(iv.end);
+            }
+            if at < e {
+                gaps.push((at, e));
+            }
+            for (x, y) in gaps {
+                if !self.clear(k, x, y - x) {
+                    self.reclear.push((x, y));
+                }
+            }
+        }
+    }
+
+    /// Ranges a failed CLEAR left possibly showing old pages (bytes), for `status()`.
+    pub fn stale_bytes(&self) -> u64 {
+        self.reclear.iter().map(|(a, e)| e - a).sum()
     }
 
     /// The earliest point at which `retire` has something to do (the join of every pending
@@ -573,6 +615,26 @@ mod tests {
         k.fail_clear = false;
         assert_eq!(t.retire(&mut k, &ts(1, 3)), 1);
         assert!(k.pages.is_empty() && k.bos.is_empty());
+        agree(&t, &k);
+    }
+
+    #[test]
+    fn failed_clear_on_remap_is_retried_where_nothing_maps() {
+        let (mut t, mut k) = (Table::new(4 * MB), FakeVm::default());
+        let a = 0x10_0000_0000;
+        t.mapped(&mut k, a, 2 * MB, Some((D, 0)), &TicketSet::EMPTY);
+        t.unmapping(a, 2 * MB, &ts(1, 1));
+        // Remapped as private memory while the kernel refuses CLEARs: the old pages stay.
+        k.fail_clear = true;
+        assert_eq!(t.mapped(&mut k, a, 2 * MB, None, &TicketSet::EMPTY), 2 * MB);
+        assert_eq!(t.stale_bytes(), 2 * MB);
+        // The second MiB gets a real mapping meanwhile; the retry must leave it alone.
+        k.fail_clear = false;
+        t.mapped(&mut k, a + MB, MB, Some((D, 8 * MB)), &TicketSet::EMPTY);
+        t.retire(&mut k, &ts(1, 1));
+        assert_eq!(t.stale_bytes(), 0);
+        assert!(!k.pages.contains_key(&a), "stale page still mapped");
+        assert!(k.pages.contains_key(&(a + MB)), "retry cleared a live mapping");
         agree(&t, &k);
     }
 

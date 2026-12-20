@@ -249,8 +249,8 @@ mod manager {
             let s: Stats = g.t.stats();
             let (n, bytes) = g.t.imported();
             out.push_str(&format!(
-                "vm: {n} chunks ({} MiB pinned), maps {} replaces {} clears {} imports {} releases {} failures {} map-over-live {}, deferred maps {} (queue now {}, max {}; queued events not yet on the GPU), chunks imported ahead and discarded {}",
-                bytes >> 20, s.maps, s.replaces, s.clears, s.imports, s.releases, s.failures, s.map_over_live, g.deferred, g.queue.len(), g.deferred_max, g.discarded
+                "vm: {n} chunks ({} MiB pinned), maps {} replaces {} clears {} imports {} releases {} failures {} map-over-live {}, deferred maps {} (queue now {}, max {}; queued events not yet on the GPU), chunks imported ahead and discarded {}, stale after a failed CLEAR {} bytes",
+                bytes >> 20, s.maps, s.replaces, s.clears, s.imports, s.releases, s.failures, s.map_over_live, g.deferred, g.queue.len(), g.deferred_max, g.discarded, g.t.stale_bytes()
             ));
         }
     }
