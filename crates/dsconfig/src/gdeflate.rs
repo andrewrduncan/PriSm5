@@ -314,7 +314,7 @@ fn finish_match(
 /// immediately. A match reserves its output range and the same lane supplies
 /// its distance next round, before a later match can read that range. This
 /// avoids staging and replaying every literal through two 32-lane arrays.
-#[inline]
+#[inline(always)]
 fn compressed(
     r: &mut Reader<'_>,
     out: &mut [u8],
@@ -324,31 +324,55 @@ fn compressed(
 ) -> io::Result<()> {
     let lit_mask = lit.len() - 1;
     let dist_mask = dist.len() - 1;
-    let mut ranges = [(0usize, 0usize); LANES];
+    // Both match offsets and lengths fit in 16 bits for a legal tile:
+    // a match at position zero cannot have a preceding source.
+    let mut ranges = [0u32; LANES];
+    let mut position = *pos;
     let mut pending = 0u32;
     let mut lane = 0usize;
     loop {
         let bit = 1u32 << lane;
         if pending & bit != 0 {
-            let (start, len) = ranges[lane];
-            finish_match(r, lane, dist, dist_mask, out, start, len)?;
+            let range = ranges[lane];
+            finish_match(
+                r,
+                lane,
+                dist,
+                dist_mask,
+                out,
+                (range >> 16) as usize,
+                (range & 65535) as usize,
+            )?;
             pending ^= bit;
         } else {
-            let (entry, value) = take_token(r, lane, lit, lit_mask)?;
+            // Literals have no extra bits. Avoid the variable shifts and mask
+            // used by matches on this common path.
+            let bits = r.bits[lane];
+            let entry = lit[bits as usize & lit_mask];
+            if entry == 0 {
+                return Err(invalid());
+            }
+            let code_bits = ((entry >> 16) & 31) as u8;
+            let base = (entry & 65535) as usize;
             if entry & MATCH != 0 {
-                if value > out.len() - *pos {
+                let extra_bits = ((entry >> 21) & 31) as u8;
+                let value = base + ((bits >> code_bits) as usize & ((1 << extra_bits) - 1));
+                if position == 0 || value > out.len() - position {
                     return Err(invalid());
                 }
-                ranges[lane] = (*pos, value);
+                r.consume_token(lane, code_bits + extra_bits)?;
+                ranges[lane] = ((position as u32) << 16) | value as u32;
                 pending |= bit;
-                *pos += value;
-            } else if value == 256 {
-                lane = (lane + 1) & (LANES - 1);
-                break;
+                position += value;
             } else {
-                let dst = out.get_mut(*pos).ok_or_else(invalid)?;
-                *dst = value as u8;
-                *pos += 1;
+                r.consume_token(lane, code_bits)?;
+                if base == 256 {
+                    lane = (lane + 1) & (LANES - 1);
+                    break;
+                }
+                let dst = out.get_mut(position).ok_or_else(invalid)?;
+                *dst = base as u8;
+                position += 1;
             }
         }
         lane = (lane + 1) & (LANES - 1);
@@ -358,11 +382,20 @@ fn compressed(
     while pending != 0 {
         let skip = pending.rotate_right(lane as u32).trailing_zeros() as usize;
         lane = (lane + skip) & (LANES - 1);
-        let (start, len) = ranges[lane];
-        finish_match(r, lane, dist, dist_mask, out, start, len)?;
+        let range = ranges[lane];
+        finish_match(
+            r,
+            lane,
+            dist,
+            dist_mask,
+            out,
+            (range >> 16) as usize,
+            (range & 65535) as usize,
+        )?;
         pending &= !(1u32 << lane);
         lane = (lane + 1) & (LANES - 1);
     }
+    *pos = position;
     Ok(())
 }
 
