@@ -11,6 +11,8 @@
 #   golden.sh band <counters>...                -> min/max per counter of three or more baseline runs
 #   golden.sh compare <golden dir> <new dir>    -> tier A diffs, then counters against the band;
 #                                                  exit 1 on any difference
+#   golden.sh replay [--require-ab] <replay log> [candidate log]
+#       Packet diagnostics; --require-ab requires one interleaved A/B session. Work/HAL diagnostic only.
 #
 # Run dirs are the stw.sh / proof-route ones (prism5.log inside). Counters are per-flip and
 # per-second rates from the last 'Linux heartbeat' line, and the run's fps line where present;
@@ -18,7 +20,7 @@
 # thousand flips: by at least 2). The front end's last diagnostics block adds the CP counters
 # (held runs, runs and label waits gone past, parallel runs, stale stretches, end-of-pipe labels).
 set -euo pipefail
-cmd=${1:?usage: golden.sh tierA|collect|band|compare ...}; shift
+cmd=${1:?usage: golden.sh tierA|collect|band|compare|replay ...}; shift
 
 tierA() {
     local bin=${1:?prism5} app=${2:?game folder} out=${3:?out dir} corpus=${4:-}
@@ -150,6 +152,10 @@ for k in sorted(vals):
 PY
 }
 
+replay() {
+    python3 "$(dirname -- "${BASH_SOURCE[0]}")/golden-replay.py" "$@"
+}
+
 compare() {
     local g=${1:?golden dir} n=${2:?new dir} bad=0 checked=0
     if [ -s "$g/errors.txt" ] || [ -s "$n/errors.txt" ]; then echo "Tier A recorded errors"; bad=1; fi
@@ -165,6 +171,12 @@ compare() {
                 echo "same $f ($(wc -l <"$g/$f") lines)"
             fi
         done
+    fi
+    if [ -e "$g/replay-digest.txt" ] || [ -e "$n/replay-digest.txt" ]; then
+        checked=1
+        # The gate is an interleaved old/new check within the candidate's captured replay,
+        # not equality between independently captured sessions.
+        replay --require-ab "$n/replay-digest.txt" || bad=1
     fi
     for b in "$g"/band-*.txt; do
         [ -f "$b" ] || continue
@@ -202,5 +214,6 @@ case $cmd in
     collect) collect "$@" ;;
     band) band "$@" ;;
     compare) compare "$@" ;;
+    replay) replay "$@" ;;
     *) echo "unknown subcommand $cmd" >&2; exit 2 ;;
 esac
