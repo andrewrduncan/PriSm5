@@ -113,7 +113,6 @@ sysv! {
         match load(&p) { Ok(m) => m.handle, Err(e) => sce(e) }
     }
     fn sceKernelStartModule(handle: i32, argc: u64, argv: u64, flags: u32, opt: u64, res: *mut i32) -> i32 {
-        let _g = LOADING.lock();
         let Some(m) = loader::MODULES.read().iter().find(|m| m.handle == handle).cloned() else { return sce(ESRCH) };
         let mut r = 0i32;
         let first = mark_started(handle);
@@ -131,7 +130,6 @@ sysv! {
     /// The address of `name`'s export in the module (any of its libraries).
     fn sceKernelDlsym(handle: i32, name: *const u8, out: *mut u64) -> i32 {
         if name.is_null() || out.is_null() { return sce(EFAULT); }
-        let _g = LOADING.lock();
         let n = cstr(name);
         let nid = sce_elf::nid::nid_for_name(n);
         let mods = loader::MODULES.read();
