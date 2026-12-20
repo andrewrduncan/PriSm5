@@ -616,13 +616,17 @@ pub fn read_archive_into(path: &str, a: &Archive, node: u32, buf: &mut [u8], off
     read_archive_into_apr(path, a, node, buf, off, false)
 }
 
-/// The GPU decoder is only eligible for whole GDeflate blocks in large
-/// APR reads. Plain reads and v1/zstd-only ranges use the original CPU path.
+/// The default GPU policy selects whole GDeflate blocks in large APR
+/// reads. Opt-in small-read batching also selects partial GDeflate blocks.
+/// Plain reads and v1/zstd-only ranges use the original CPU path.
 fn archive_gpu_eligible(a: &Archive, node: u32, off: u64, len: usize) -> bool {
     #[cfg(gpu_vulkan)]
-    if len >= 2 * 1024 * 1024 && crate::gpu::vk::gdeflate::enabled() {
+    if crate::gpu::vk::gdeflate::enabled() {
         if let Archive::Zar(zar) = a {
-            return zar.has_gdeflate_blocks(node, off, len);
+            if crate::gpu::vk::gdeflate::small_batch_enabled() {
+                return zar.has_gdeflate_data(node, off, len);
+            }
+            return len >= 2 * 1024 * 1024 && zar.has_gdeflate_blocks(node, off, len);
         }
     }
     let _ = (a, node, off, len);
@@ -635,6 +639,9 @@ pub fn read_archive_apr_host(a: &Archive, node: u32, buf: &mut [u8], off: u64) -
     #[cfg(gpu_vulkan)]
     if archive_gpu_eligible(a, node, off, buf.len()) {
         if let Archive::Zar(zar) = a {
+            if crate::gpu::vk::gdeflate::small_batch_enabled() {
+                return zar.read_at_with_gdeflate_small(node, off, buf, &crate::gpu::vk::gdeflate::decode);
+            }
             return zar.read_at_with_gdeflate(node, off, buf, Some(&crate::gpu::vk::gdeflate::decode));
         }
     }
