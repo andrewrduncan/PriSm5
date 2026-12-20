@@ -3209,7 +3209,7 @@ impl Cp {
     /// Packets recording into held batches does not execute: what it cannot
     /// do before the work it comes after is done (a flip, a display buffer
     /// still shown, CP effects other than label writes, branches on memory).
-    fn held_refuses(&self, opcode: u32, n: u64, p: &dyn Fn(u64) -> u32) -> Option<&'static str> {
+    fn held_refuses(&self, opcode: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Option<&'static str> {
         match opcode {
             op::NOP if n >= 2 && p(0) == DS_MAGIC => match p(1) {
                 pop::FLIP => Some("next flip"),
@@ -3220,6 +3220,11 @@ impl Cp {
             },
             op::DMA_DATA => Some("DMA_DATA"),
             op::COPY_DATA => Some("COPY_DATA"),
+            // (Past a run or a wait, a REWIND whose packets the CPU has already marked valid runs
+            // as at the main command processor: a synchronization scope ends, nothing waits. GTA
+            // VI's stretches past label waits ended at 248 of them in 25 s, 5 ms each, show4.
+            // `DS_HELD_REWIND=0`: every REWIND stops.)
+            op::REWIND if (self.past.is_some() || self.past_wait.is_some()) && held_rewind() && (p(0) & (1 << 31) != 0 || unsafe { rd32(at + 4) } & (1 << 31) != 0) => None,
             op::REWIND => Some("REWIND"),
             op::COND_EXEC => Some("COND_EXEC"),
             // (COND_INDIRECT_BUFFER, sceAgcCbBranch's form: a branch on memory, as `pop::BRANCH`.)
@@ -7328,7 +7333,7 @@ impl Cp {
             if self.main_gfx && !self.compute && self.par.is_none() && op_census_on() {
                 let at = cur;
                 let p = |i: u64| f.rd(at + 4 * (1 + i));
-                op_census(opcode, self.depth, self.held_refuses(opcode, n, &p));
+                op_census(opcode, self.depth, self.held_refuses(opcode, cur, n, &p));
             }
             // (The packets between state: commands, and what orders them with its words.)
             if !is_state(opcode) && opcode != op::NOP && self.shape() {
@@ -7498,7 +7503,7 @@ impl Cp {
                 self.compile_ctx.set(Some((f.base, next, end)));
             }
             if self.held.is_some() {
-                if let Some(why) = self.held_refuses(opcode, n, &p) {
+                if let Some(why) = self.held_refuses(opcode, cur, n, &p) {
                     self.held_stop(why, cur);
                     // Past a run or a wait: the packet runs once what was
                     // recorded past it is settled.
@@ -9992,4 +9997,11 @@ fn float_mode_census(cp: &Cp, stage: &'static str, rsrc1: u32) {
     if SEEN.lock().get_or_insert_with(Default::default).insert(key) {
         crate::info!("float mode census: {stage} FLOAT_MODE {:#04x} DX10_CLAMP {} IEEE_MODE {} (RSRC1 {r:#010x})", key.1, key.2, key.3);
     }
+}
+
+/// A REWIND already marked valid passes in a stretch past a run or a wait (`Cp::held_refuses`;
+/// `DS_HELD_REWIND=0`: it stops the stretch, as before 2026-12-20).
+fn held_rewind() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HELD_REWIND").ok().as_deref() != Some("0"))
 }
