@@ -125,3 +125,21 @@ The savings overlap; 1 + 3 + 4 together are the route to ~16 ms.
 - `gfx_handshakes` without the FE2 gate: 35.0 / 33.8 fps against 34.9; runs end at WRITE_DATA.
 - `DS_FE2=1` native: front end 2 refuses to start (16 KiB import alignment); 26 fps.
 - PAR tunables (`DS_PAR_MIN`, `DS_PAR_FLOOR`, `DS_PAR_WAKE`): no gain.
+
+## Step 1 attempts (2026-12-19 night): shelved
+
+- 4cc6d6dc (branch `recomp-hs-codex`): graphics runs hold WRITE_DATA labels and own-label
+  waits on Metal (`DS_GFX_HANDSHAKES=1`).
+  - Runs under 32 commands fell from ~370k to ~117k.
+  - But 14k worker chunks stopped on CPU reads of an earlier chunk's writes, and half the
+    stretches past runs were dropped.
+  - 27.0 / 24.1 fps against 32.6 / 28.7 off, with heavy flicker.
+- 8f2a1656 (branch `recomp-hs-codex2`): conservative fix. Labels and waits go back to the main
+  CP; only GPU-only flushes stay in runs, each ending the render pass with a barrier.
+  - Runs then all end at 0x9F / 0x63 (<192 commands); parallel recording nearly stops.
+  - 23.3 / 24.0 fps against 34.9 / 33.0.
+- Lesson: on Metal a held flush costs a render-pass end. The handshake reads are the CP's own
+  reads of labels and descriptors, which a worker cannot see before the earlier chunk's GPU
+  write. Going through them needs those reads served from the planned values (a symbolic label
+  map) for every read kind, not only WAIT_REG_MEM. Revisit after steps 3/4 shrink per-command
+  cost.
