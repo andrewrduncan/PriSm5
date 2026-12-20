@@ -205,6 +205,14 @@ pub fn read_ahead(what: &str, dir: &std::path::Path, exts: &[&str], budget: u64)
         for k in 0..8 {
             let (files, next, bytes) = (&files, &next, &bytes);
             let _ = std::thread::Builder::new().name(format!("readahead{k}")).spawn_scoped(sc, move || {
+                // (The lowest best-effort disk priority: the title's own loading reads first. A
+                // cold read-ahead took 16 + 38 s of the boot on the rig, c191b.)
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+                    const BEST_EFFORT_LOWEST: libc::c_long = (2 << 13) | 7;
+                    libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0 as libc::c_long, BEST_EFFORT_LOWEST);
+                }
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(f) = files.get(i) else { break };
