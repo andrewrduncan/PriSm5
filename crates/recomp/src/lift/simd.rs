@@ -266,9 +266,11 @@ impl Lifter<'_> {
                 a.fmul_v(true, false, d, V3, V4);
             }),
             M::Vrsqrtps => self.unop(i, |a, d, x| {
+                // (x * e first, not e * e: for x near 2^127 e*e is subnormal, flushed to 0 under
+                // the title's FTZ, and the step would scale by 1.5. x * e ~ sqrt(x) is in range.)
                 a.frsqrte_v(true, false, V3, x);
-                a.fmul_v(true, false, V4, V3, V3);
-                a.frsqrts_v(true, false, V4, x, V4);
+                a.fmul_v(true, false, V4, x, V3);
+                a.frsqrts_v(true, false, V4, V4, V3);
                 a.fmul_v(true, false, d, V3, V4);
             }),
             // Logic (any element type).
@@ -344,8 +346,8 @@ impl Lifter<'_> {
             }),
             M::Vrsqrtss => self.scalar1(i, |a, d, x| {
                 a.frsqrte_s(false, V3, x);
-                a.fmul_v(false, false, V4, V3, V3);
-                a.frsqrts_s(false, V4, x, V4);
+                a.fmul_v(false, false, V4, x, V3);
+                a.frsqrts_s(false, V4, V4, V3);
                 a.fmul_v(false, false, V3, V3, V4);
                 a.ins_s0(d, V3);
             }),
