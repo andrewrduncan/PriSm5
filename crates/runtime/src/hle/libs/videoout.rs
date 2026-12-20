@@ -908,48 +908,11 @@ fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
 /// the buffer's address (`DS_GPU=1`), else a black frame of the buffer's size
 /// (never raw guest memory, which is tiled).
 fn present_buffer(b: &DisplayBuffer) {
-    if !crate::gpu::present::ready() {
-        return;
-    }
-    if crate::gpu::exec::enabled() {
-        let size = registered_size(b);
-        if let Some((image, format, width, height)) = crate::gpu::images::with(|im| im.rendered_at(b.addr, size)) {
-            // Diagnosis: the image each buffer presents, logged when it changes.
-            static LAST: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-            let id = crate::gpu::hal::AsRaw::as_raw(image);
-            let changed = {
-                let mut last = LAST.lock();
-                match last.iter_mut().find(|(a, _)| *a == b.addr) {
-                    Some(e) if e.1 == id => false,
-                    Some(e) => {
-                        e.1 = id;
-                        true
-                    }
-                    None => {
-                        last.push((b.addr, id));
-                        true
-                    }
-                }
-            };
-            if changed {
-                let all = crate::gpu::images::with(|im| im.at_base_report(b.addr));
-                crate::info!("present: buffer {:#x} shows {format:?} {width}x{height} (registered {size:?}); images there: {all}", b.addr);
-            }
-            // HDR display buffers: the format's color space bits (0x0704: PQ-encoded BT.2020, what
-            // the title registers while the output is reported as HDR; SDR has none).
-            let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
-            crate::gpu::present::image(image, format, width, height, hdr, b.addr);
-            return;
-        }
-    }
-    let (w, h) = PORT
-        .lock()
-        .as_ref()
-        .and_then(|p| p.sets.get(b.set as usize).copied().flatten())
-        .map(|a| (a.width.clamp(1, 8192), a.height.clamp(1, 8192)))
-        .unwrap_or((1920, 1080));
-    let data = vec![0u8; (w * h * 4) as usize];
-    crate::gpu::present::pixels(data, w, h);
+    crate::gpu::present::guest_buffer(
+        b.addr,
+        || registered_size(b),
+        || PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format)),
+    );
 }
 
 /// Screenshot requested through the control channel (file name stem).

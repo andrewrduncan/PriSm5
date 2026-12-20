@@ -30,6 +30,46 @@ pub fn pixels(data: Vec<u8>, width: u32, height: u32) {
     super::vk::present::present(super::vk::present::Source::Pixels { data, width, height });
 }
 
+/// Resolves a guest display buffer in the backend, retaining the existing image-selection
+/// diagnostics and black fallback. Query the guest registration at the same points as before:
+/// the buffer's size before image lookup (or before the fallback), HDR only for a rendered image.
+pub fn guest_buffer(buffer: u64, registered_size: impl Fn() -> Option<(u32, u32)>, hdr: impl FnOnce() -> bool) {
+    if !ready() {
+        return;
+    }
+    if super::exec::enabled() {
+        let size = registered_size();
+        if let Some((image, format, width, height)) = super::images::with(|im| im.rendered_at(buffer, size)) {
+            static LAST: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+            let id = hal::AsRaw::as_raw(image);
+            let changed = {
+                let mut last = LAST.lock();
+                match last.iter_mut().find(|(a, _)| *a == buffer) {
+                    Some(e) if e.1 == id => false,
+                    Some(e) => {
+                        e.1 = id;
+                        true
+                    }
+                    None => {
+                        last.push((buffer, id));
+                        true
+                    }
+                }
+            };
+            if changed {
+                let all = super::images::with(|im| im.at_base_report(buffer));
+                crate::info!("present: buffer {buffer:#x} shows {format:?} {width}x{height} (registered {size:?}); images there: {all}");
+            }
+            self::image(image, format, width, height, hdr(), buffer);
+            return;
+        }
+    }
+    let (w, h) = registered_size()
+        .map(|(w, h)| (w.clamp(1, 8192), h.clamp(1, 8192)))
+        .unwrap_or((1920, 1080));
+    pixels(vec![0u8; (w * h * 4) as usize], w, h);
+}
+
 /// Where a `sw`x`sh` frame goes in a `dw`x`dh` target: (x, y, width, height), as large as fits
 /// with its aspect kept, centred; the whole target when the aspects differ by under 1%.
 pub fn fit(sw: u32, sh: u32, dw: u32, dh: u32) -> (u32, u32, u32, u32) {
