@@ -3132,85 +3132,8 @@ mod replay_guest;
 pub mod retire;
 pub mod threadcpu;
 
-/// Fast non-cryptographic hashing for maps on the command processors' hot
-/// paths (the image cache). Lookups compare keys, so a collision costs time
-/// only; keys that stand for content (translation and pipeline hashes) keep
-/// SipHash.
-pub mod fx {
-    use std::hash::{BuildHasherDefault, Hasher};
+pub use prism_util::fx;
 
-    #[derive(Default, Clone, Copy)]
-    pub struct FxHasher(u64);
-
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-
-    impl FxHasher {
-        #[inline]
-        fn add(&mut self, w: u64) {
-            self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(K);
-        }
-    }
-
-    impl Hasher for FxHasher {
-        fn write(&mut self, bytes: &[u8]) {
-            for c in bytes.chunks(8) {
-                let mut b = [0u8; 8];
-                b[..c.len()].copy_from_slice(c);
-                self.add(u64::from_le_bytes(b));
-            }
-        }
-        fn write_u8(&mut self, i: u8) {
-            self.add(i as u64)
-        }
-        fn write_u16(&mut self, i: u16) {
-            self.add(i as u64)
-        }
-        fn write_u32(&mut self, i: u32) {
-            self.add(i as u64)
-        }
-        fn write_u64(&mut self, i: u64) {
-            self.add(i)
-        }
-        fn write_usize(&mut self, i: usize) {
-            self.add(i as u64)
-        }
-        /// Finished by a rotation (as rustc-hash 2 finishes, since
-        /// 2026-11-01): the multiply keeps a key's trailing zero bits in the
-        /// product's low bits, which hashbrown takes for a key's first
-        /// bucket, so aligned addresses (guest pages, image bases, program
-        /// addresses) all began probing at a few buckets.
-        fn finish(&self) -> u64 {
-            self.0.rotate_left(26)
-        }
-    }
-
-    pub type Map<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<FxHasher>>;
-    pub type Set<T> = std::collections::HashSet<T, BuildHasherDefault<FxHasher>>;
-
-    #[cfg(test)]
-    mod tests {
-        use super::FxHasher;
-        use std::hash::Hasher;
-
-        /// Page-aligned keys reach most buckets of a table once finished
-        /// (unfinished, 4,096 of them began at two of 8,192).
-        #[test]
-        fn aligned_keys_spread() {
-            let starts = |rotate: bool| {
-                let mut s = std::collections::HashSet::new();
-                for i in 0..4096u64 {
-                    let mut h = FxHasher::default();
-                    h.write_u64(0x10_0000_0000 + i * 4096);
-                    let v = if rotate { h.0.rotate_left(26) } else { h.0 };
-                    s.insert(v & 8191);
-                }
-                s.len()
-            };
-            assert!(starts(false) <= 2, "{}", starts(false));
-            assert!(starts(true) > 3000, "{}", starts(true));
-        }
-    }
-}
 pub mod images;
 pub mod png;
 pub mod track;
@@ -3360,7 +3283,7 @@ pub(crate) fn cpu_threads() -> Vec<(&'static str, u32)> {
 /// Whether one of the command buffers (address, dwords) holds a flip (the
 /// private FLIP packet) in its top level.
 pub(crate) fn has_flip(bufs: &[(u64, u32)]) -> bool {
-    use crate::hle::libs::agc_cmd::{pop, DS_MAGIC};
+    use guest_gpu::opcodes::{pop, DS_MAGIC};
     bufs.iter().any(|&(addr, size)| {
         let mut i = 0u64;
         while i < size as u64 {
@@ -3477,7 +3400,7 @@ fn pm4_summary(w: &[u32]) -> String {
         let p = |k: usize| w.get(i + 1 + k).copied().unwrap_or(0);
         let a64 = |k: usize| p(k) as u64 | (p(k + 1) as u64) << 32;
         let s = match (h >> 8) & 0xFF {
-            0x10 if p(0) == crate::hle::libs::agc_cmd::DS_MAGIC => format!("mk{}", p(1)),
+            0x10 if p(0) == guest_gpu::opcodes::DS_MAGIC => format!("mk{}", p(1)),
             0x93 => format!("wait64[{:#x}]>={:#x}", a64(1), a64(3)),
             0x3C => format!("wait[{:#x}]={:#x}", a64(1), p(3)),
             0x37 => format!("wd[{:#x}]={:#x}", a64(1), p(3)),
@@ -4040,7 +3963,7 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
         // packets of the first one and of ones with other sizes.
         static LISTED: AtomicU64 = AtomicU64::new(0);
         if let Some(w) = copies.first() {
-            let bink = w.len() > 3 && w[1] == crate::hle::libs::agc_cmd::DS_MAGIC && w[2] == crate::hle::libs::agc_cmd::pop::PUSH_MARKER && w.get(4) == Some(&u32::from_le_bytes(*b"Bink"));
+            let bink = w.len() > 3 && w[1] == guest_gpu::opcodes::DS_MAGIC && w[2] == guest_gpu::opcodes::pop::PUSH_MARKER && w.get(4) == Some(&u32::from_le_bytes(*b"Bink"));
             if bink && (w.len() != 277 || LISTED.load(Ordering::Relaxed) == 0) && LISTED.fetch_add(1, Ordering::Relaxed) < 10 {
                 crate::info!("submit trace: #{index} packets: {}", pm4_summary(w));
             }

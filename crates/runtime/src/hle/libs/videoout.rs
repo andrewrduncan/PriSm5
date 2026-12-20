@@ -543,9 +543,7 @@ fn port<R>(handle: i32, f: impl FnOnce(&mut Port) -> R) -> Result<R, i32> {
     }
 }
 
-/// The flip count the last queued flip will be shown as (`p.count` then; diagnosis traces name
-/// the flip the work they record belongs to by it: the next one).
-pub static QUEUED_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub use guest_gpu::QUEUED_FLIP;
 
 /// Queues a flip of `index` (-1 = blank). Used by sceVideoOutSubmitFlip and by
 /// GPU flips (sceAgcDcbSetFlip) when the command processor reaches them.
