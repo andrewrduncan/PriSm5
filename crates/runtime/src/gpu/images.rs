@@ -5201,8 +5201,8 @@ pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<P
     })
 }
 
-/// Exact whole mip-0 storage view for a GPU-owned R32_UINT array or Rg16Float image.
-/// Rg16Float can also start from a fully write-tracked and freshly uploaded CPU source.
+/// Exact whole mip-0 storage view for a GPU-owned R32_UINT array or single-layer R16/Rg16Float image.
+/// R16/Rg16Float can also start from a fully write-tracked and freshly uploaded CPU source.
 /// Preparing it does not announce a GPU write; only successful handback does.
 #[cfg(target_os = "linux")]
 pub struct PreparedNativeStorage(PreparedNativeSample);
@@ -5218,7 +5218,7 @@ pub fn prepare_native_storage(t: &Tsharp) -> Option<PreparedNativeStorage> {
     let key = Images::key_of(t)?;
     let dim = match (t.ty, key.format, key.layers) {
         (13, hal::Format::R32_UINT, 4) => hal::ViewDim::D2Array,
-        (9, hal::Format::R16G16_SFLOAT, 1) => hal::ViewDim::D2,
+        (9, hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT, 1) => hal::ViewDim::D2,
         _ => return None,
     };
     if storage_order(key.format, t.dst_sel) != Ok(key.format) { return None; }
@@ -5227,9 +5227,9 @@ pub fn prepare_native_storage(t: &Tsharp) -> Option<PreparedNativeStorage> {
     with(|im| {
         let original = im.map.get(&key);
         if original.is_some_and(|img| !native_storage_current(img)) || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) { return None; }
-        // Initial CPU-sourced Rg16Float needs a settled tracked full upload. Other
+        // Initial CPU-sourced half-float images need a settled tracked full upload. Other
         // classes retain their previously GPU-owned requirement.
-        if original.is_none() && (key.format != hal::Format::R16G16_SFLOAT || !super::track::protected() || poison_first(&key).is_some()) { return None; }
+        if original.is_none() && (!matches!(key.format, hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT) || !super::track::protected() || poison_first(&key).is_some()) { return None; }
         let original_image = original.map(|img| img.image);
         let (view, image, _) = im.view_full_mode(t, true, super::FRAMES.load(Ordering::Relaxed), Some(dim), None, false).ok()?;
         let img = im.map.get(&key)?;
@@ -5239,7 +5239,7 @@ pub fn prepare_native_storage(t: &Tsharp) -> Option<PreparedNativeStorage> {
         let span = span.max(img.span);
         let source = match img.source {
             None if img.gpu_written => None,
-            Some(region) if !img.gpu_written && key.format == hal::Format::R16G16_SFLOAT && super::track::protected() => {
+            Some(region) if !img.gpu_written && matches!(key.format, hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT) && super::track::protected() => {
                 if im.refreshing.contains_key(&key) { return None; }
                 let generation = super::track::settled_gen(region)?;
                 let source = Some((region, generation));
@@ -5261,8 +5261,8 @@ pub fn prepare_native_storage(t: &Tsharp) -> Option<PreparedNativeStorage> {
 #[cfg(target_os = "linux")]
 fn native_storage_current(img: &Image) -> bool {
     let k = img.key;
-    matches!((k.format, k.layers), (hal::Format::R32_UINT, 4) | (hal::Format::R16G16_SFLOAT, 1)) && !k.ty3d && !k.cube && k.levels == 1
-        && ((img.gpu_written && img.source.is_none()) || (!img.gpu_written && k.format == hal::Format::R16G16_SFLOAT && img.source.is_some()))
+    matches!((k.format, k.layers), (hal::Format::R32_UINT, 4) | (hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT, 1)) && !k.ty3d && !k.cube && k.levels == 1
+        && ((img.gpu_written && img.source.is_none()) || (!img.gpu_written && matches!(k.format, hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT) && img.source.is_some()))
         && !img.overwritten && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
         && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0 && img.mip_gens.len() <= 1
 }
@@ -15070,13 +15070,23 @@ mod export_lease_tests {
     #[test]
     #[ignore = "requires RADV GPU, DS_IMAGE_EXPORT=1 and DS_TRACK=1; run under GPU lock"]
     fn compute_rg16_initial_cpu_storage_handoff() {
+        compute_half_float_initial_cpu_storage_handoff(29, 262144);
+    }
+
+    #[test]
+    #[ignore = "requires RADV GPU, DS_IMAGE_EXPORT=1 and DS_TRACK=1; run under GPU lock"]
+    fn compute_r16_initial_cpu_storage_handoff() {
+        compute_half_float_initial_cpu_storage_handoff(13, 131072);
+    }
+
+    fn compute_half_float_initial_cpu_storage_handoff(format: u16, expected_size: u64) {
         assert!(super::super::track::protected());
         crate::mem::reserve_guest_range().unwrap();
         crate::hle::kernel::time::init();
         super::super::vk::init().unwrap();
         let mut tex = Tsharp::decode(&[0; 8]);
         tex.base = crate::mem::GUEST_BASE + 0x0040_0000;
-        tex.format = 29;
+        tex.format = format;
         tex.ty = 9;
         tex.width = 256;
         tex.height = 256;
@@ -15098,6 +15108,8 @@ mod export_lease_tests {
         assert_eq!(with(|im| im.map[&key].native_source_gen), Some((region, generation)));
         assert!(!with(|im| im.map[&key].gpu_written));
         let lease = unsafe { export_compute_storage(std::slice::from_ref(&request)) }.unwrap();
+        assert_eq!(lease.storage_backings[0].size, expected_size);
+        eprintln!("native initial storage format {format}: descriptor {:02x?}, size {}", lease.storage_views[0].descriptor, lease.storage_backings[0].size);
         unsafe { lease.cancel() }.unwrap();
         assert_eq!(with(|im| im.map[&key].source), Some(region));
         assert_eq!(with(|im| im.map[&key].write_gen), 0);
