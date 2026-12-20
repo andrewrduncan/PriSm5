@@ -380,7 +380,23 @@ struct Vsharp {
     dst_sel: u32,
     format: u16,
     add_tid: bool,
+    swizzle: bool,
     oob: u32,
+}
+
+impl Vsharp {
+    /// GFX10 vector buffer bounds for an unswizzled descriptor. GFX11+ checks the
+    /// payload end in modes 0 and 3 instead of its start (Mesa ac_descriptors.c,
+    /// ac_set_buf_desc_word3). Keep the guest predicate in the reference.
+    fn plain_vector_oob(&self, index: u32, offset: u64) -> bool {
+        match self.oob {
+            0 => index >= self.num_records || offset >= self.stride as u64,
+            1 => index >= self.num_records,
+            2 => self.num_records == 0,
+            3 => index as u64 * self.stride as u64 + offset >= self.num_records as u64,
+            _ => unreachable!(),
+        }
+    }
 }
 
 fn vsharp(w: &[u32]) -> Vsharp {
@@ -391,6 +407,7 @@ fn vsharp(w: &[u32]) -> Vsharp {
         dst_sel: bits(w[3], 0, 12),
         format: bits(w[3], 12, 7) as u16,
         add_tid: bits(w[3], 23, 1) != 0,
+        swizzle: bits(w[1], 31, 1) != 0,
         oob: bits(w[3], 28, 2),
     }
 }
@@ -2167,12 +2184,18 @@ impl<'a, E: Env> Group<'a, E> {
             }
             let voff = if offen { self.waves[w].v[va + idxen as usize][l] } else { 0 };
             let offset = ins.buf_offset() as u64 + soff as u64 + voff as u64;
-            let oob = match vs.oob {
-                3 => false,
-                _ if idxen && vs.stride != 0 => index >= vs.num_records || (vs.oob == 0 && offset + esize > vs.stride as u64),
-                _ => {
-                    let size = if vs.stride == 0 { vs.num_records as u64 } else { vs.num_records as u64 * vs.stride as u64 };
-                    index as u64 * vs.stride as u64 + offset + esize > size
+            let oob = if !vs.swizzle {
+                vs.plain_vector_oob(index, offset)
+            } else {
+                // Swizzled addresses are not modelled by the interpreter yet. Retain
+                // the existing approximation for those descriptors.
+                match vs.oob {
+                    3 => false,
+                    _ if idxen && vs.stride != 0 => index >= vs.num_records || (vs.oob == 0 && offset + esize > vs.stride as u64),
+                    _ => {
+                        let size = if vs.stride == 0 { vs.num_records as u64 } else { vs.num_records as u64 * vs.stride as u64 };
+                        index as u64 * vs.stride as u64 + offset + esize > size
+                    }
                 }
             };
             let a = vs.base + index as u64 * vs.stride as u64 + offset;
@@ -2880,6 +2903,26 @@ fn cube(name: &str, x: f32, y: f32, z: f32) -> f32 {
             _ => 2.0 * x,
         }
     }
+}
+
+#[test]
+fn guest_plain_vector_buffer_bounds() {
+    let desc = |stride: u32, records: u32, mode: u32| vsharp(&[0, stride << 16, records, mode << 28]);
+    let offsets = [0, 4, 8, 12];
+    // A four-byte payload starting at offset 4 of a six-byte range is allowed by gfx10.
+    let cases = [
+        (desc(6, 1, 0), [false, false, true, true]),
+        (desc(6, 1, 1), [false, false, false, false]),
+        (desc(0, 1, 2), [false, false, false, false]),
+        (desc(0, 0, 2), [true, true, true, true]),
+        (desc(0, 6, 3), [false, false, true, true]),
+    ];
+    for (v, expected) in cases {
+        assert_eq!(offsets.map(|offset| v.plain_vector_oob(0, offset)), expected);
+    }
+    assert!(desc(6, 1, 0).plain_vector_oob(1, 0));
+    assert!(desc(6, 1, 1).plain_vector_oob(1, 0));
+    assert!(desc(6, 6, 3).plain_vector_oob(1, 0));
 }
 
 #[cfg(test)]
