@@ -14,7 +14,7 @@
 
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use guest_gpu::pm4::{compare, DirectDraw, DispatchIndirectAddress, Header, PacketType, WaitAddress, WaitComparison};
-use guest_gpu::registers::{Bank, RegisterState};
+use guest_gpu::registers::{Bank, RegisterState, RegisterWrite};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -309,6 +309,7 @@ pub struct Cp {
     pub compute: bool,
     pub regs: Regs,
     ir_shadow: Option<RegisterState>,
+    ir_observing_write: bool,
     index_base: u64,
     index_count: u32,
     num_instances: u32,
@@ -3039,6 +3040,7 @@ impl Cp {
             compute,
             regs: Regs::new(),
             ir_shadow: ir_check_on().then(|| RegisterState::new(CTX_DWORDS, SH_DWORDS, UC_DWORDS)),
+            ir_observing_write: false,
             index_base: 0,
             index_count: 0,
             num_instances: 1,
@@ -7165,13 +7167,15 @@ impl Cp {
                 self.ps_dirty = true;
             }
             v[index as usize] = value;
-            if let Some(shadow) = &mut self.ir_shadow {
-                let bank = match space {
-                    Space::Ctx => Bank::Context,
-                    Space::Sh => Bank::Shader,
-                    Space::Uc => Bank::Uconfig,
-                };
-                shadow.write(bank, index as usize, value);
+            if !self.ir_observing_write {
+                if let Some(shadow) = &mut self.ir_shadow {
+                    let bank = match space {
+                        Space::Ctx => Bank::Context,
+                        Space::Sh => Bank::Shader,
+                        Space::Uc => Bank::Uconfig,
+                    };
+                    shadow.write(bank, index as usize, value);
+                }
             }
             note_high(space, index as usize);
         }
@@ -7698,7 +7702,41 @@ impl Cp {
         // (Timeline only: the open batch's time by packet, `packet_clock_top`.)
         // (Not an indirect buffer: its packets count themselves.)
         let clock = (opcode != op::INDIRECT_BUFFER && super::timeline::on()).then(std::time::Instant::now);
-        let flow = self.packet_counted(opcode, h, at, n, p);
+        let bank = if self.ir_shadow.is_some() {
+            match opcode {
+                op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => Some(Bank::Context),
+                op::SET_SH_REG | op::SET_SH_REG_INDEX => Some(Bank::Shader),
+                op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => Some(Bank::Uconfig),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let flow = if let Some(bank) = bank {
+            let observed = std::cell::RefCell::new(vec![None; n as usize]);
+            let read = |i| {
+                let word = p(i);
+                if let Some(value) = observed.borrow_mut().get_mut(i as usize) {
+                    if let Some(previous) = *value {
+                        assert_eq!(word, previous, "IR register packet changed during execution");
+                    }
+                    *value = Some(word);
+                }
+                word
+            };
+            self.ir_observing_write = true;
+            let flow = self.packet_counted(opcode, h, at, n, &read);
+            self.ir_observing_write = false;
+            let payload: Vec<u32> = observed.into_inner().into_iter().map(|word| {
+                word.expect("IR register packet payload was not observed")
+            }).collect();
+            if let Some(write) = RegisterWrite::decode(bank, &payload) {
+                self.ir_shadow.as_mut().expect("IR shadow").apply(&write);
+            }
+            flow
+        } else {
+            self.packet_counted(opcode, h, at, n, p)
+        };
         if let Some(t) = clock {
             let ns = t.elapsed().as_nanos() as u64;
             PACKET_NS.with(|c| {

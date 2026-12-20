@@ -23,6 +23,20 @@ impl Bank {
     }
 }
 
+/// SET_*_REG state payload decoded from the packet's observed words.
+pub struct RegisterWrite {
+    pub bank: Bank,
+    pub first: u32,
+    pub words: Vec<u32>,
+}
+
+impl RegisterWrite {
+    pub fn decode(bank: Bank, payload: &[u32]) -> Option<Self> {
+        let (&address, words) = payload.split_first()?;
+        Some(Self { bank, first: address & 0xffff, words: words.to_vec() })
+    }
+}
+
 #[derive(Clone)]
 struct Block {
     words: [u32; BLOCK_WORDS],
@@ -121,6 +135,12 @@ impl RegisterState {
         self.banks[bank.index()].write(index, value);
     }
 
+    pub fn apply(&mut self, write: &RegisterWrite) {
+        for (i, &word) in write.words.iter().enumerate() {
+            self.write(write.bank, write.first as usize + i, word);
+        }
+    }
+
     pub fn replace(&mut self, bank: Bank, words: &[u32]) {
         self.banks[bank.index()].replace(words);
     }
@@ -137,6 +157,17 @@ impl RegisterState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn register_write_decodes_index_bits_and_clips_to_bank() {
+        let mut state = RegisterState::new(4, 4, 4);
+        let write = RegisterWrite::decode(Bank::Shader, &[0x2000_0002, 1, 2, 3]).unwrap();
+        assert_eq!(write.first, 2);
+        state.apply(&write);
+        assert_eq!(state.first_mismatch(Bank::Shader, &[0, 0, 1, 2]), None);
+        assert_eq!(state.first_mismatch(Bank::Context, &[]), None);
+        assert!(RegisterWrite::decode(Bank::Context, &[]).is_none());
+    }
 
     #[test]
     fn snapshots_share_unchanged_blocks_and_keep_old_values() {
