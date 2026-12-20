@@ -945,27 +945,14 @@ fn des8917_reemitted_at(ib: &mut Ib, a: &TriAddrs, d: &Draw8917, attrib3: u32) {
     let guest = reemit::parse_regset(include_str!("data/des-2809-regset15.txt"), 15).expect("regset 15");
     let (mut s, r) = reemit::State::from_guest(guest);
     eprintln!("reemit: {} host writes, {} dropped, {} compute, unknown {:x?}, lost {:x?}", r.written, r.dropped, r.compute, r.unknown, r.lost);
-    // Programs, resources and user data from the lift.
-    s.set(0xb320, &[a.es_lo]);
-    s.set(0xb228, &[d.es_rsrc1, d.es_rsrc2]);
-    s.set(0xb020, &[a.ps_lo, a.ps_hi, d.ps_rsrc1, d.ps_rsrc2]);
-    s.set(0xb230, &d.es_user);
-    s.set(0xb030, &d.ps_user);
-    // Colour target 0: the shadow (base, no DCC, the caller's swizzle mode, 2D); the guest's INFO
-    // (format, number type, round mode) and size stay.
-    s.set(0x28c60, &[a.cb_lo]);
-    s.set(0x28e40, &[a.cb_hi]);
-    s.set(0x28c94, &[0]);
-    s.set(0x28ea0, &[0]);
-    s.set(0x28c6c, &[0]);
-    s.set(0x28c74, &[0]);
-    s.set(0x28c78, &[0x448]); // CB_COLOR0_FDCC_CONTROL as RADV sets it without DCC
-    s.set(0x28ee0, &[attrib3]);
+    // The backend-owned part: lifted programs and user data, colour target 0 as the shadow (the
+    // guest's INFO and size stay), the other targets and depth off.
+    let es = reemit::Program { va: (a.es_lo as u64) << 8, rsrc1: d.es_rsrc1, rsrc2: d.es_rsrc2, user: d.es_user.to_vec() };
+    let ps = reemit::Program { va: (a.ps_lo as u64) << 8 | (a.ps_hi as u64) << 40, rsrc1: d.ps_rsrc1, rsrc2: d.ps_rsrc2, user: d.ps_user.to_vec() };
+    let mut targets = [None; 8];
+    targets[0] = Some(reemit::ColorTarget { va: (a.cb_lo as u64) << 8 | (a.cb_hi as u64) << 40, attrib3 });
+    s.overlay(&es, &ps, &targets);
     assert_eq!(s.regs[&0x28ec0], d.cb_attrib2, "guest target size");
-    for i in 1..8 {
-        s.set(0x28c70 + 0x3c * i, &[0]); // CB_COLORi_INFO: no other targets
-    }
-    s.set(0x28040, &[0, 0]); // DB_Z_INFO, DB_STENCIL_INFO: no depth or stencil
     for (a, want) in [(0x2843c, d.viewport[0]), (0x28444, d.viewport[2]), (0x3096c, 0x1f80_8040), (0x28b54, 0x0201_2010)] {
         assert_eq!(s.regs.get(&a), Some(&want), "{a:#x}");
     }

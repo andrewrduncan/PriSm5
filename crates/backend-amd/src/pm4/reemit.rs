@@ -114,6 +114,64 @@ impl State {
     }
 }
 
+/// A lifted program as the backend places it: code address, resources, user data.
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub va: u64,
+    pub rsrc1: u32,
+    pub rsrc2: u32,
+    pub user: Vec<u32>,
+}
+
+/// A colour target in host memory: base address and CB_COLORn_ATTRIB3 (swizzle mode, 2D). Size,
+/// format and number type stay the guest's (ATTRIB2 and INFO from the guest state).
+#[derive(Clone, Copy, Debug)]
+pub struct ColorTarget {
+    pub va: u64,
+    pub attrib3: u32,
+}
+
+/// CB_COLORn_ATTRIB3 for an image with AMD DRM format modifier `m` (drm_fourcc.h AMD_FMT_MOD):
+/// vendor 2, TILE_VERSION gfx11 (4), COLOR_SW_MODE = TILE, RESOURCE_TYPE 2D. None for other vendors
+/// or versions and for DCC modifiers (not supported yet).
+pub fn attrib3_from_modifier(m: u64) -> Option<u32> {
+    if m == 0 {
+        return Some(1 << 24); // DRM_FORMAT_MOD_LINEAR
+    }
+    let (vendor, version, tile, dcc) = (m >> 56, m & 0xff, (m >> 8) & 0x1f, (m >> 13) & 1);
+    (vendor == 2 && version == 4 && dcc == 0).then_some((tile as u32) << 14 | 1 << 24)
+}
+
+impl State {
+    /// The backend-owned part of a native draw over the converted guest state: the NGG (ES) and
+    /// pixel programs, colour targets (`None`: that target off), no depth or stencil. The guest's
+    /// compute SH registers were never taken; its DCC and CMASK settings are replaced.
+    pub fn overlay(&mut self, es: &Program, ps: &Program, targets: &[Option<ColorTarget>; 8]) {
+        self.set(0xb320, &[(es.va >> 8) as u32]); // SPI_SHADER_PGM_LO_ES (HI from the preamble's code window)
+        self.set(0xb228, &[es.rsrc1, es.rsrc2]);
+        self.set(0xb230, &es.user);
+        self.set(0xb020, &[(ps.va >> 8) as u32, (ps.va >> 40) as u32 & 0xff, ps.rsrc1, ps.rsrc2]);
+        self.set(0xb030, &ps.user);
+        for (i, t) in targets.iter().enumerate() {
+            let r = 0x3c * i as u32;
+            match t {
+                Some(t) => {
+                    self.set(0x28c60 + r, &[(t.va >> 8) as u32]); // CB_COLORn_BASE
+                    self.set(0x28e40 + 4 * i as u32, &[(t.va >> 40) as u32 & 0xff]); // BASE_EXT
+                    self.set(0x28c94 + r, &[0]); // DCC_BASE
+                    self.set(0x28ea0 + 4 * i as u32, &[0]); // DCC_BASE_EXT
+                    self.set(0x28c6c + r, &[0]); // VIEW
+                    self.set(0x28c74 + r, &[0]); // ATTRIB
+                    self.set(0x28c78 + r, &[0x448]); // FDCC_CONTROL as RADV sets it without DCC
+                    self.set(0x28ee0 + 4 * i as u32, &[t.attrib3]);
+                }
+                None => self.set(0x28c70 + r, &[0]), // INFO: target off
+            }
+        }
+        self.set(0x28040, &[0, 0]); // DB_Z_INFO, DB_STENCIL_INFO: no depth or stencil
+    }
+}
+
 /// Parses register set `id` of a DS_CAPTURE_REGS `regsets-<flip>.txt` (`regset <id> (...)` then
 /// `  <addr> <value>` lines).
 pub fn parse_regset(text: &str, id: usize) -> Option<Vec<(u32, u32)>> {
@@ -157,5 +215,22 @@ mod tests {
         assert_eq!(ib.w[0], super::super::pkt3(0x76, 1)); // SET_SH_REG
         assert!(ib.w.windows(3).any(|w| w == [super::super::pkt3(0x7a, 1), ((0x30908 - 0x30000) / 4) | (1 << 28), 4]));
         assert!(parse_regset(text, 7).is_none());
+    }
+
+    #[test]
+    fn modifier_attrib3_and_overlay() {
+        // G3c's RGBA16F modifier: gfx11, 64KB_R_X, no DCC.
+        assert_eq!(attrib3_from_modifier(0x0200_0000_1860_1b04), Some(27 << 14 | 1 << 24));
+        assert_eq!(attrib3_from_modifier(0), Some(1 << 24));
+        assert_eq!(attrib3_from_modifier(0x0200_0000_1860_3b04), None); // DCC
+        let mut s = State::default();
+        let p = Program { va: 0x1_2345_6700, rsrc1: 1, rsrc2: 2, user: vec![7, 8] };
+        let mut t = [None; 8];
+        t[0] = Some(ColorTarget { va: 0x80_0000_0000, attrib3: 1 << 24 });
+        s.overlay(&p, &p, &t);
+        assert_eq!(s.regs[&0x28c60], 0x8000_0000);
+        assert_eq!(s.regs[&0x28e40], 0);
+        assert_eq!(s.regs[&0x28cac], 0); // CB_COLOR1_INFO off
+        assert_eq!((s.regs[&0xb020], s.regs[&0xb024], s.regs[&0xb234]), (0x0123_4567, 0, 8));
     }
 }
