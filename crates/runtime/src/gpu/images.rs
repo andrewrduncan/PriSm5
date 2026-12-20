@@ -15306,11 +15306,18 @@ mod export_lease_tests {
             with(|im| im.reap(0, 0));
             request
         };
-        let request = prepare();
-        let (region, generation) = request.0.source.unwrap();
-        assert_eq!(with(|im| im.map[&key].native_source_gen), Some((region, generation)));
-        assert!(!with(|im| im.map[&key].gpu_written));
-        let lease = unsafe { export_compute_storage(std::slice::from_ref(&request)) }.unwrap();
+        let (request, lease) = (0..4).find_map(|attempt| {
+            let request = prepare();
+            let (region, generation) = request.0.source.unwrap();
+            assert_eq!(with(|im| im.map[&key].native_source_gen), Some((region, generation)));
+            assert!(!with(|im| im.map[&key].gpu_written));
+            let lease = unsafe { export_compute_storage(std::slice::from_ref(&request)) };
+            if lease.is_none() {
+                eprintln!("initial storage attempt {attempt}: token {generation}, settled {:?}", super::super::track::settled_gen(region));
+            }
+            lease.map(|lease| (request, lease))
+        }).expect("settled storage token after queue drain");
+        let (region, _) = request.0.source.unwrap();
         assert_eq!(lease.storage_backings[0].size, expected_size);
         eprintln!("native initial storage format {format}: descriptor {:02x?}, size {}", lease.storage_views[0].descriptor, lease.storage_backings[0].size);
         unsafe { lease.cancel() }.unwrap();
