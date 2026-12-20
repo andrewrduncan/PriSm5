@@ -37,8 +37,44 @@ pub struct Spec {
     pub patches: Vec<Patch>,
 }
 
-fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+fn unhex(s: &str) -> Result<Vec<u8>, String> {
+    if !s.is_ascii() || s.len() % 2 != 0 {
+        return Err("code must consist of hex byte pairs".into());
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16)
+        .map_err(|_| "invalid hex code byte".to_owned())).collect()
+}
+
+/// Reject malformed fixtures before creating a GPU VM mapping or submitting an IB.
+fn validate_spec(spec: &Spec, guest: &[u8], host: &[u8]) -> Result<(), String> {
+    if spec.initiator != 0x41 || spec.groups.contains(&0) || spec.threads.contains(&0)
+        || spec.user.len() > 16 || ((spec.rsrc2 >> 1) & 31) as usize > spec.user.len()
+        || !(1..=256).contains(&spec.host_vgprs) {
+        return Err("invalid E2 launch (ordinary wave64 dispatch with nonzero dimensions and valid user/VGPR counts required)".into());
+    }
+    if guest.is_empty() || host.is_empty() || guest.len() % 4 != 0 || host.len() % 4 != 0 || spec.code_va % 256 != 0 {
+        return Err("invalid guest or host code address/length".into());
+    }
+    for (i, r) in spec.regions.iter().enumerate() {
+        let end = r.va.checked_add(r.size).ok_or("region end overflow")?;
+        if r.va % 4096 != 0 || r.size % 4096 != 0 || r.size == 0 || end > (1u64 << 47)
+            || !matches!(r.kind.as_str(), "data" | "table" | "zero" | "prt" | "code")
+            || spec.regions[..i].iter().any(|p| r.va < p.va + p.size && p.va < end) {
+            return Err(format!("invalid or overlapping E2 region {:#x}+{:#x}", r.va, r.size));
+        }
+    }
+    let contains = |r: &Region, va: u64, len: u64| va >= r.va && va.checked_add(len).is_some_and(|end| end <= r.va + r.size);
+    let padded_len = (guest.len().max(host.len()) as u64).checked_add(0x2000).ok_or("code size overflow")?;
+    if !spec.regions.iter().any(|r| r.kind == "code" && contains(r, spec.code_va, padded_len)) {
+        return Err("code must reside in an executable region with 8 KiB prefetch padding".into());
+    }
+    for p in &spec.patches {
+        if p.guest.len() != p.host.len() || p.va % 4 != 0
+            || !spec.regions.iter().any(|r| r.kind != "prt" && contains(r, p.va, p.host.len() as u64 * 4)) {
+            return Err(format!("invalid E2 patch at {:#x}", p.va));
+        }
+    }
+    Ok(())
 }
 
 /// Regions filled with small values (E2_SMALL=<va hex>[,<va hex>...]: each dword below E2_SMALL_MAX, default
@@ -262,9 +298,9 @@ fn decode_reference(spec: &Spec, mut rest: &[u8]) -> Result<Vec<Vec<u8>>, String
 
 pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     let spec: Spec = serde_json::from_str(&std::fs::read_to_string(spec_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    if spec.initiator != 0x41 || spec.groups.contains(&0) || spec.threads.contains(&0) || spec.user.len() > 16 {
-        return Err("E2 requires an ordinary wave64 dispatch (initiator 0x41, nonzero dimensions, at most 16 user SGPRs)".into());
-    }
+    let guest_code = unhex(&spec.guest_code)?;
+    let host_code = unhex(&spec.host_code)?;
+    validate_spec(&spec, &guest_code, &host_code)?;
     if !(1..=255).contains(&small_regions().1) {
         return Err("E2_SMALL_MAX must be in 1..=255".into());
     }
@@ -344,9 +380,7 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         unsafe { std::ptr::copy_nonoverlapping(hb.as_ptr(), at(p.va, hb.len()), hb.len()) };
         skip.push((p.va, hb.len() as u64));
     }
-    let host_code = unhex(&spec.host_code);
     unsafe { std::ptr::copy_nonoverlapping(host_code.as_ptr(), at(spec.code_va, host_code.len()), host_code.len()) };
-    let guest_code = unhex(&spec.guest_code);
     if let Some((b, o)) = emu.find(spec.code_va, guest_code.len()) {
         b[o..o + guest_code.len()].copy_from_slice(&guest_code);
     }
