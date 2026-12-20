@@ -24,6 +24,7 @@ pub mod format;
 mod laneloop;
 pub mod kernels;
 pub mod pcflow;
+pub mod reenc;
 pub mod translate;
 pub mod tables;
 pub mod subvote;
@@ -762,7 +763,7 @@ pub fn decode_program(code: &[u32]) -> Result<Vec<Inst>, DecodeError> {
 }
 
 /// [`decode_program`] without its rewriting of loops over the lanes ([`laneloop`]).
-pub(crate) fn decode_words(code: &[u32]) -> Result<Vec<Inst>, DecodeError> {
+pub fn decode_words(code: &[u32]) -> Result<Vec<Inst>, DecodeError> {
     let mut out: Vec<Inst> = Vec::new();
     let mut i = 0usize;
     let mut max_target = 0usize;

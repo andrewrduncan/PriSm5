@@ -261,12 +261,16 @@ impl VmObserver for RuntimeVmObserver {
     fn mapped(&self, event: MapEvent<'_>) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Mapped(event.into()));
+        #[cfg(target_os = "linux")]
+        crate::native_vm::mapped(&event);
         crate::gpu::backend::active().mapped(&backend_mapping(event));
     }
 
     fn unmapping(&self, event: MapEvent<'_>) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Unmapping(event.into()));
+        #[cfg(target_os = "linux")]
+        crate::native_vm::unmapping(&event);
         crate::gpu::backend::active().unmapping(&gpu_backend::UnmapEvent { mapping: backend_mapping(event) });
     }
 

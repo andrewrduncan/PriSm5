@@ -175,7 +175,7 @@ fn bfe(x: u32, off: u32, w: u32, signed: bool) -> u32 {
     }
 }
 
-pub(crate) fn half_to_f32(h: u16) -> f32 {
+pub fn half_to_f32(h: u16) -> f32 {
     let s = ((h >> 15) & 1) as u32;
     let e = ((h >> 10) & 0x1F) as i32;
     let m = (h & 0x3FF) as u32;
@@ -200,7 +200,7 @@ pub(crate) fn half_to_f32(h: u16) -> f32 {
     f32::from_bits(bits_)
 }
 
-pub(crate) fn f32_to_half(x: f32) -> u16 {
+pub fn f32_to_half(x: f32) -> u16 {
     // Round to nearest even.
     let b = x.to_bits();
     let s = ((b >> 16) & 0x8000) as u16;
@@ -237,6 +237,45 @@ pub(crate) fn f32_to_half(x: f32) -> u16 {
 
 /// f32 -> f16 rounding toward zero (v_cvt_pkrtz_f16_f32): finite values past
 /// the half range give the largest finite half, never infinity.
+/// f64 -> f16, round to nearest even, f16 denormals kept, overflow to infinity.
+pub fn f64_to_half(x: f64) -> u16 {
+    let sign = if x.is_sign_negative() { 0x8000u16 } else { 0 };
+    if x.is_nan() {
+        return 0x7E00;
+    }
+    let a = x.abs();
+    if a.is_infinite() || a >= 65520.0 {
+        return sign | 0x7C00;
+    }
+    // units of the smallest denormal (2^-24), or of the value's own ulp for normals
+    let e = if a < f64::powi(2.0, -14) { -14 } else { ((a.to_bits() >> 52) & 0x7FF) as i32 - 1023 };
+    let ulp = f64::powi(2.0, e - 10);
+    let q = (a / ulp).round_ties_even(); // exact: a / ulp has at most 53 significant bits
+    let (e, q) = if q >= 2048.0 { (e + 1, q / 2.0) } else { (e, q) };
+    if e > 15 {
+        return sign | 0x7C00;
+    }
+    let bits = if q < 1024.0 { q as u16 } else { (((e + 15) as u16) << 10) | (q as u16 - 1024) };
+    sign | bits
+}
+
+#[cfg(test)]
+#[test]
+fn f64_to_half_matches_f32_path() {
+    // every f16 value and the midpoints between neighbours (ties to even), against f32_to_half
+    for h in 0u16..0x7C00 {
+        for s in [0u16, 0x8000] {
+            let x = half_to_f32(h | s) as f64;
+            assert_eq!(f64_to_half(x), h | s, "{h:#x}");
+            let y = half_to_f32((h + 1) | s) as f64;
+            let mid = (x + y) / 2.0;
+            assert_eq!(f64_to_half(mid), f32_to_half(mid as f32), "mid {h:#x}");
+        }
+    }
+    assert_eq!(f64_to_half(65520.0), 0x7C00);
+    assert_eq!(f64_to_half(65519.0), 0x7BFF);
+}
+
 pub fn f32_to_half_rtz(x: f32) -> u16 {
     let b = x.to_bits();
     let s = ((b >> 16) & 0x8000) as u16;
@@ -380,7 +419,26 @@ struct Vsharp {
     dst_sel: u32,
     format: u16,
     add_tid: bool,
+    swizzle: bool,
     oob: u32,
+}
+
+impl Vsharp {
+    /// Plain vector buffer bounds. AMD's RDNA ISA §8.1.5 describes payload checks and
+    /// per-dword untyped accesses. Native gfx1011 and gfx1036 probes confirm end checks
+    /// in modes 0 and 3, despite the older Mesa GFX10 comment.
+    fn plain_vector_oob(&self, index: u32, offset: u64, soffset: u32, payload: u64) -> bool {
+        if self.format == 0 {
+            return true;
+        }
+        match self.oob {
+            0 => index >= self.num_records || offset + payload > self.stride as u64,
+            1 => index >= self.num_records,
+            2 => self.num_records == 0,
+            3 => offset + soffset as u64 + payload > self.num_records as u64,
+            _ => unreachable!(),
+        }
+    }
 }
 
 fn vsharp(w: &[u32]) -> Vsharp {
@@ -391,6 +449,7 @@ fn vsharp(w: &[u32]) -> Vsharp {
         dst_sel: bits(w[3], 0, 12),
         format: bits(w[3], 12, 7) as u16,
         add_tid: bits(w[3], 23, 1) != 0,
+        swizzle: bits(w[1], 31, 1) != 0,
         oob: bits(w[3], 28, 2),
     }
 }
@@ -442,8 +501,10 @@ impl<'a, E: Env> Group<'a, E> {
                 }
             }
             if launch.rsrc2 & (1 << 10) != 0 {
-                // TG_SIZE: wave id [5:0], wave count [11:6].
-                wave.s[sp] = w | (nw << 6);
+                // RDNA1 initial compute SGPR: count [5:0], ordered append term
+                // [17:6], first-wave flag [31]. In ordinary dispatches without
+                // ordered append, the term is the wave's position in the group.
+                wave.s[sp] = (nw & 0x3f) | ((w & 0xfff) << 6) | ((w == 0) as u32) << 31;
             }
             let [sx, sy, sz] = launch.local_size.map(|x| x.max(1));
             let mut exec = 0u64;
@@ -781,6 +842,20 @@ impl<'a, E: Env> Group<'a, E> {
                 wv.set_s(d, x);
                 wv.scc = x != 0;
             }
+            // A call or a jump through a register pair: to the instruction at that address (the
+            // program's and its linked callees' are at `code_base` plus their pcs); a call
+            // leaves the address after itself.
+            "s_swappc_b64" | "s_setpc_b64" => {
+                let to = self.sop64(w, ins, s)?;
+                let next = self.code.get(self.waves[w].pc).map(|i| i.pc).unwrap_or(ins.pc + 4);
+                let pc = to.wrapping_sub(self.launch.code_base) as u32;
+                let i = *self.index.get(&pc).ok_or_else(|| format!("{:#x}: {name} to {to:#x}, no instruction of the program", ins.pc))?;
+                if name == "s_swappc_b64" {
+                    let back = self.launch.code_base.wrapping_add(next as u64);
+                    self.waves[w].set_s64(d, back);
+                }
+                self.waves[w].pc = i;
+            }
             "s_getpc_b64" => {
                 let next = self.code.get(self.waves[w].pc).map(|i| i.pc).unwrap_or(ins.pc + 4);
                 let a = self.launch.code_base + next as u64;
@@ -1035,9 +1110,8 @@ impl<'a, E: Env> Group<'a, E> {
             }
         } else if name.starts_with("s_buffer_load_dword") {
             let v = vsharp(&self.waves[w].s[sb..sb + 4]);
-            // Bytes the descriptor covers (records x stride when strided;
-            // OOB_SELECT 2 checks nothing), as the runtime binds it.
-            let limit = if v.oob == 2 { u64::MAX } else if v.stride == 0 { v.num_records as u64 } else { v.num_records as u64 * v.stride as u64 };
+            // SMEM uses the descriptor's base, stride and num_records only (RDNA ISA §7.2.1).
+            let limit = if v.stride == 0 { v.num_records as u64 } else { v.num_records as u64 * v.stride as u64 };
             for k in 0..n {
                 let o = (off as u64 & !3) + 4 * k as u64;
                 let x = if o + 4 <= limit {
@@ -1706,6 +1780,35 @@ impl<'a, E: Env> Group<'a, E> {
                     }
                 }
                 "v_cvt_f32_f16" => Self::fres(&v, half_to_f32(us(0)? as u16)),
+                // f16 arithmetic: exact in f64 (11-bit significands, exponents within 2^-24..2^16), one
+                // rounding to f16; the destination's other half is kept (the high half with op_sel[3]).
+                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_min_f16" | "v_max_f16" => {
+                    let a = self.fsrc16(w, ins, &v, 0, l)? as f64;
+                    let b = self.fsrc16(w, ins, &v, 1, l)? as f64;
+                    let x = match name {
+                        "v_add_f16" => a + b,
+                        "v_sub_f16" => a - b,
+                        "v_subrev_f16" => b - a,
+                        "v_mul_f16" => a * b,
+                        "v_fma_f16" => a * b + self.fsrc16(w, ins, &v, 2, l)? as f64,
+                        "v_min_f16" => if b.is_nan() || a < b { a } else { b },
+                        _ => if b.is_nan() || a > b { a } else { b },
+                    };
+                    let mut r = f64_to_half(x);
+                    if v.clamp {
+                        r = f64_to_half(half_to_f32(r).clamp(0.0, 1.0) as f64);
+                    }
+                    let r = r as u32;
+                    let old = self.waves[w].v[(v.dst & 255) as usize][l];
+                    if v.sdwa.is_some() {
+                        r
+                    } else if v.opsel & 8 != 0 {
+                        (old & 0xFFFF) | (r << 16)
+                    } else {
+                        (old & 0xFFFF_0000) | r
+                    }
+                }
+
                 "v_cvt_pkrtz_f16_f32" => f32_to_half_rtz(fs(0)?) as u32 | ((f32_to_half_rtz(fs(1)?) as u32) << 16),
                 "v_cvt_pk_i16_i32" => {
                     let s = |x: u32| (x as i32).clamp(-32768, 32767) as u32 & 0xFFFF;
@@ -2152,15 +2255,26 @@ impl<'a, E: Env> Group<'a, E> {
                 index = index.wrapping_add(l as u32);
             }
             let voff = if offen { self.waves[w].v[va + idxen as usize][l] } else { 0 };
-            let offset = ins.buf_offset() as u64 + soff as u64 + voff as u64;
-            let oob = match vs.oob {
-                3 => false,
-                _ if idxen && vs.stride != 0 => index >= vs.num_records || (vs.oob == 0 && offset + esize > vs.stride as u64),
-                _ => {
-                    let size = if vs.stride == 0 { vs.num_records as u64 } else { vs.num_records as u64 * vs.stride as u64 };
-                    index as u64 * vs.stride as u64 + offset + esize > size
+            // SOFFSET contributes to the address and the raw bound, but not the structured
+            // offset bound. The hardware's VGPR + immediate offset is a 32-bit sum.
+            let voffset = voff.wrapping_add(ins.buf_offset()) as u64;
+            let offset = if vs.swizzle { voff as u64 + ins.buf_offset() as u64 } else { voffset } + soff as u64;
+            let oob_at = |delta: u64, payload: u64| {
+                if !vs.swizzle {
+                    vs.plain_vector_oob(index, voffset + delta, soff, payload)
+                } else {
+                    // Swizzled addresses retain the interpreter's earlier approximation.
+                    match vs.oob {
+                        3 => false,
+                        _ if idxen && vs.stride != 0 => index >= vs.num_records || (vs.oob == 0 && offset + esize > vs.stride as u64),
+                        _ => {
+                            let size = if vs.stride == 0 { vs.num_records as u64 } else { vs.num_records as u64 * vs.stride as u64 };
+                            index as u64 * vs.stride as u64 + offset + esize > size
+                        }
+                    }
                 }
             };
+            let oob = oob_at(0, esize);
             let a = vs.base + index as u64 * vs.stride as u64 + offset;
             if name.starts_with("buffer_load") || name.starts_with("tbuffer_load") {
                 if typed {
@@ -2173,18 +2287,36 @@ impl<'a, E: Env> Group<'a, E> {
                             raw[k] = u32::from_le_bytes(x);
                         }
                     }
-                    let (vals, _) = unpack(fmt, &raw).ok_or_else(|| format!("{:#x}: buffer format {fmt} not emulated", ins.pc))?;
+                    let vals = if oob { [0; 4] } else {
+                        unpack(fmt, &raw).ok_or_else(|| format!("{:#x}: buffer format {fmt} not emulated", ins.pc))?.0
+                    };
                     let float = fm.is_some_and(|f| f.num.is_float());
-                    let vals = if oob { [0; 4] } else if ins.enc == Enc::Mtbuf { vals } else { swizzle(&vals, vs.dst_sel, float) };
-                    for k in 0..ncomp {
-                        self.waves[w].v[vd + k][l] = vals[k];
+                    let vals = if ins.enc == Enc::Mtbuf || vs.format == 0 { vals } else { swizzle(&vals, vs.dst_sel, float) };
+                    if name.contains("_d16_") {
+                        // packed: two components a VGPR (x/z low, y/w high), f16 for float and normalized
+                        // formats, the low 16 bits for integer ones; d16_hi_x writes the high half; the
+                        // halves not written are kept
+                        let hi = name.contains("_d16_hi_");
+                        for k in 0..ncomp {
+                            let x = if float { f32_to_half(f32::from_bits(vals[k])) as u32 } else { vals[k] & 0xFFFF };
+                            let half = (k & 1 == 1) || hi;
+                            let r = &mut self.waves[w].v[vd + k / 2][l];
+                            *r = if half { (*r & 0xFFFF) | (x << 16) } else { (*r & 0xFFFF_0000) | x };
+                        }
+                    } else {
+                        for k in 0..ncomp {
+                            self.waves[w].v[vd + k][l] = vals[k];
+                        }
                     }
                 } else {
                     let (n, signed) = elem(name);
                     if n >= 4 {
-                        let b = if oob { vec![0u8; n] } else { self.rd(a, n) };
                         for k in 0..n / 4 {
-                            self.waves[w].v[vd + k][l] = u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
+                            let delta = 4 * k as u64;
+                            let x = if oob_at(delta, 4) { 0 } else {
+                                u32::from_le_bytes(self.rd(a + delta, 4)[..4].try_into().unwrap())
+                            };
+                            self.waves[w].v[vd + k][l] = x;
                         }
                     } else {
                         let b = if oob { vec![0u8; n] } else { self.rd(a, n) };
@@ -2193,25 +2325,41 @@ impl<'a, E: Env> Group<'a, E> {
                     }
                 }
             } else if name.starts_with("buffer_store") || name.starts_with("tbuffer_store") {
-                if oob {
-                    continue;
-                }
                 if typed {
+                    if oob { continue; }
                     let mut vals = [0u32; 4];
-                    for (k, x) in vals.iter_mut().enumerate().take(ncomp) {
-                        *x = self.sdata(w, vd + k, l);
+                    if name.contains("_d16_") {
+                        let float = fm.is_some_and(|f| f.num.is_float());
+                        let hi = name.contains("_d16_hi_");
+                        for (k, x) in vals.iter_mut().enumerate().take(ncomp) {
+                            let r = self.sdata(w, vd + k / 2, l);
+                            let h = if (k & 1 == 1) || hi { r >> 16 } else { r & 0xFFFF };
+                            *x = if float {
+                                half_to_f32(h as u16).to_bits()
+                            } else if fm.is_some_and(|f| f.num == Num::Sint) {
+                                sext(h, 16)
+                            } else {
+                                h
+                            };
+                        }
+                    } else {
+                        for (k, x) in vals.iter_mut().enumerate().take(ncomp) {
+                            *x = self.sdata(w, vd + k, l);
+                        }
                     }
                     let (raw, nbytes) = pack(fmt, &vals).ok_or_else(|| format!("{:#x}: buffer format {fmt} not emulated", ins.pc))?;
                     let bytes: Vec<u8> = raw.iter().flat_map(|x| x.to_le_bytes()).take(nbytes as usize).collect();
                     self.env.write(a, &bytes);
                 } else {
                     let (n, _) = elem(name);
-                    let mut bytes = Vec::new();
                     for k in 0..n.div_ceil(4) {
-                        bytes.extend_from_slice(&self.sdata(w, vd + k, l).to_le_bytes());
+                        let delta = 4 * k as u64;
+                        let width = (n - 4 * k).min(4);
+                        if !oob_at(delta, width as u64) {
+                            let bytes = self.sdata(w, vd + k, l).to_le_bytes();
+                            self.env.write(a + delta, &bytes[..width]);
+                        }
                     }
-                    bytes.truncate(n);
-                    self.env.write(a, &bytes);
                 }
             } else if let Some(op) = name.strip_prefix("buffer_atomic_") {
                 if oob {
@@ -2868,6 +3016,28 @@ fn cube(name: &str, x: f32, y: f32, z: f32) -> f32 {
     }
 }
 
+#[test]
+fn guest_plain_vector_buffer_bounds() {
+    let desc = |stride: u32, records: u32, mode: u32| vsharp(&[0, stride << 16, records, (20 << 12) | (mode << 28)]);
+    let offsets = [0, 4, 8, 12];
+    let cases = [
+        (desc(6, 1, 0), [false, true, true, true]),
+        (desc(6, 1, 1), [false, false, false, false]),
+        (desc(0, 1, 2), [false, false, false, false]),
+        (desc(0, 0, 2), [true, true, true, true]),
+        (desc(0, 6, 3), [false, true, true, true]),
+    ];
+    for (v, expected) in cases {
+        assert_eq!(offsets.map(|offset| v.plain_vector_oob(0, offset, 0, 4)), expected);
+    }
+    assert!(desc(6, 1, 0).plain_vector_oob(1, 0, 0, 4));
+    assert!(desc(6, 1, 1).plain_vector_oob(1, 0, 0, 4));
+    assert!(!desc(6, 1, 0).plain_vector_oob(0, 0, 4, 4));
+    assert!(desc(0, 6, 3).plain_vector_oob(0, 0, 4, 4));
+    assert!(!desc(6, 6, 3).plain_vector_oob(1, 0, 0, 4));
+    assert!(vsharp(&[0, 0, 64, 2 << 28]).plain_vector_oob(0, 0, 0, 4));
+}
+
 #[cfg(test)]
 mod volume_tests {
     use super::*;
@@ -2900,6 +3070,25 @@ mod volume_tests {
             code_base: 0,
             float_mode: 0xC0,
             probe: None,
+        }
+    }
+
+    #[test]
+    fn tg_size_initial_sgpr_contains_wave_count_order_and_first_wave() {
+        let mut env = Volume { nan: false };
+        for (wave64, size, count) in [(true, 128, 2), (false, 96, 3)] {
+            let mut l = launch();
+            l.wave64 = wave64;
+            l.local_size = [size, 1, 1];
+            l.user = vec![1, 2];
+            l.group = [7, 8, 9];
+            l.rsrc2 = 4 | (1 << 7) | (1 << 9) | (1 << 10);
+            let g = Group::new(&[], &mut env, l);
+            assert_eq!(g.waves.len(), count as usize);
+            for (i, wave) in g.waves.iter().enumerate() {
+                assert_eq!(&wave.s[..4], &[1, 2, 7, 9]);
+                assert_eq!(wave.s[4], count | ((i as u32) << 6) | ((i == 0) as u32) << 31);
+            }
         }
     }
     fn ins(enc: Enc, w0: u32, w1: u32) -> Inst {
@@ -3032,6 +3221,36 @@ mod volume_tests {
         for (l, src) in [(0, 19), (1, 16), (4, 23), (5, 4), (16, 3), (17, 0)] {
             assert_eq!(r[l], 1000 + src, "lane {l}");
         }
+    }
+
+    #[test]
+    fn packed_d16_signed_stores_sign_extend_each_half() {
+        struct BufferStore(Vec<u8>);
+        impl Env for BufferStore {
+            fn read(&mut self, _: u64, _: &mut [u8]) -> bool { false }
+            fn write(&mut self, _: u64, bytes: &[u8]) { self.0.extend_from_slice(bytes); }
+            fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> { None }
+            fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+        }
+        let mut env = BufferStore(Vec::new());
+        let mut g = Group::new(&[], &mut env, launch());
+        g.waves[0].set_exec(1);
+        let store = ins(Enc::Mubuf, 0, (128 << 24) | (3 << 8)); // soffset=0, vdata=v3, srsrc=s[0:3]
+        for (fmt, value, name) in [
+            (6, 0x0000ffff, "buffer_store_format_d16_x"),  // -1 -> R8_SINT
+            (6, 0x80000000, "buffer_store_format_d16_hi_x"), // -32768 -> R8_SINT saturates -128
+            (12, 0x00008000, "buffer_store_format_d16_x"), // -32768 -> R16_SINT
+            (21, 0xffff0000, "buffer_store_format_d16_hi_x"), // -1 -> R32_SINT
+            (28, 0x7fffff80, "buffer_store_format_d16_xy"), // -128, 32767 -> R16G16_SINT
+            (5, 0x0000ffff, "buffer_store_format_d16_x"), // UINT retains zero extension/saturates
+        ] {
+            // A raw byte-bounded view: mode 0 with stride 0 rejects even offset-zero payloads.
+            g.waves[0].s[..4].copy_from_slice(&[0, 0, 64, (fmt << 12) | 0x31000000]);
+            g.waves[0].v[3][0] = value;
+            g.buffer(0, &store, name).unwrap();
+        }
+        drop(g);
+        assert_eq!(env.0, [0xff, 0x80, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff, 0x80, 0xff, 0xff, 0x7f, 0xff]);
     }
 
     /// Formatted-store components: integers saturate to the width, scaled formats store as

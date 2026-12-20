@@ -1,0 +1,1830 @@
+//! On-GPU checks of the native backend's core (DESIGN.md §7), on the EVO under
+//! `flock /data/games/gpu.lock`. Ignored by default: build with `cargo test --no-run`, then run
+//! the test binary on the host with `--ignored --test-threads 1`.
+//!
+//! No guest programs run here: CP packets (WRITE_DATA, WAIT_REG_MEM, RELEASE_MEM) read and write
+//! guest memory at guest addresses, which exercises the shared VM, the VM manager's imports,
+//! tombstones and REPLACE, submission, tickets and cross-queue syncobj waits.
+#![cfg(target_os = "linux")]
+
+use ash::vk;
+use backend_amd::device::Device;
+use backend_amd::pm4::Ib;
+use backend_amd::queue::{completed, submitted, Engine, GpuBuf, Queue};
+use backend_amd::sync::{QueueId, TicketSet};
+use backend_amd::vm::kernel::SectionFiles;
+use backend_amd::vm::table::Section;
+use backend_amd::vm::VmManager;
+use std::os::fd::RawFd;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// RADV's instance and device, kept alive for the test (RADV owns the libdrm device we share).
+struct Radv {
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    pd: vk::PhysicalDevice,
+    device: ash::Device,
+    minor: i64,
+    name: String,
+}
+
+impl Drop for Radv {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+fn radv() -> Radv {
+    radv_with(&[])
+}
+
+/// RADV with device extensions `exts`.
+fn radv_with(exts: &[&std::ffi::CStr]) -> Radv {
+    let entry = unsafe { ash::Entry::load() }.expect("libvulkan");
+    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
+    let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }.expect("instance");
+    let pds = unsafe { instance.enumerate_physical_devices() }.unwrap();
+    for pd in pds {
+        let props = unsafe { instance.get_physical_device_properties(pd) };
+        if props.vendor_id != 0x1002 {
+            continue;
+        }
+        let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
+        unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
+        if drm.has_render == 0 {
+            continue;
+        }
+        let prio = [1.0f32];
+        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&prio)];
+        let names: Vec<*const std::ffi::c_char> = exts.iter().map(|e| e.as_ptr()).collect();
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        let device = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&names).push_next(&mut v12), None) }.expect("device");
+        let name = props.device_name_as_c_str().unwrap().to_string_lossy().into_owned();
+        return Radv { _entry: entry, instance, pd, device, minor: drm.render_minor, name };
+    }
+    panic!("no AMD Vulkan device with a render node");
+}
+
+/// One sealed memfd standing in for a platform section.
+struct Memfd {
+    fd: RawFd,
+    size: u64,
+    cpu: *mut u8,
+}
+unsafe impl Send for Memfd {}
+unsafe impl Sync for Memfd {}
+
+impl Memfd {
+    fn new(size: u64) -> Memfd {
+        unsafe {
+            let fd = libc::memfd_create(c"native-test".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
+            assert!(fd >= 0);
+            assert_eq!(libc::ftruncate(fd, size as i64), 0);
+            assert_eq!(libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK), 0);
+            let p = libc::mmap(std::ptr::null_mut(), size as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+            assert_ne!(p, libc::MAP_FAILED);
+            Memfd { fd, size, cpu: p as *mut u8 }
+        }
+    }
+    fn u32_at(&self, off: u64) -> u32 {
+        unsafe { std::ptr::read_volatile(self.cpu.add(off as usize) as *const u32) }
+    }
+    fn set_u32(&self, off: u64, v: u32) {
+        unsafe { std::ptr::write_volatile(self.cpu.add(off as usize) as *mut u32, v) }
+    }
+}
+
+impl SectionFiles for Memfd {
+    fn fd(&self, sec: Section) -> Option<RawFd> {
+        (sec == Section(0)).then_some(self.fd)
+    }
+    fn size(&self, _: Section) -> u64 {
+        self.size
+    }
+}
+
+const GUEST: (u64, u64) = (0x3_0000_0000, 0x800_0000_0000);
+const MB: u64 = 1 << 20;
+
+fn ib(dev: &Device) -> Ib {
+    Ib::new(dev.info.gfx.is_some_and(|g| g.is_gfx12()))
+}
+
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn shared_vm_and_vm_manager() {
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    eprintln!("device: {} renderD{} gfx {:?} client {:?} compute rings {}", radv.name, radv.minor, dev.info.gfx, dev.info.client, dev.info.compute_rings);
+    assert!(dev.info.gfx.is_some_and(|g| g.admitted()), "host gfx level not admitted");
+    let mem = Arc::new(Memfd::new(64 * MB));
+    let vm = VmManager::new(dev.clone(), mem.clone(), GUEST).expect("VM manager");
+    let mut qa = Queue::new(&dev, QueueId(0), Engine::Compute { ring: 0 }).expect("queue a");
+    // Queue b is on the gfx engine: amdgpu balances compute contexts over the HW compute queues,
+    // so a second compute context can land behind queue a's gated poll (15:02Z: queue b's job
+    // stalled there until the 2 s compute lockup reset).
+    let mut qb = Queue::new(&dev, QueueId(1), Engine::Gfx).expect("queue b");
+    // Gated work polls a word the CPU writes (WAIT_REG_MEM) on an uncached page the GPU never
+    // writes. (14:54Z: a gate on a write-combined page the GPU had written kept a stale GL2 line,
+    // the poll never saw the CPU's write, one compute ring reset.) GPU-written results go to
+    // `notes`. Whatever happens, the gate is opened before the queues go.
+    let notes = GpuBuf::new(&dev, 4096, false, false).unwrap();
+    struct Gate {
+        buf: GpuBuf,
+        point: std::cell::Cell<u32>,
+    }
+    impl Gate {
+        /// Makes `b` wait for the next opening.
+        fn arm(&self, b: &mut Ib) {
+            b.wait_mem(self.buf.va, self.point.get() + 1, !0, backend_amd::pm4::Cmp::GreaterEqual);
+        }
+        fn open(&self) {
+            let p = self.point.get() + 1;
+            self.buf.write(0, &p.to_le_bytes());
+            self.point.set(p);
+        }
+    }
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            self.buf.write(0, &u32::MAX.to_le_bytes());
+        }
+    }
+    let gate = Gate { buf: GpuBuf::with(&dev, 4096, false, false, true).unwrap(), point: std::cell::Cell::new(0) };
+    let wait = Duration::from_secs(5);
+    let no_fault = |what: &str| assert!(dev.new_fault().is_none(), "VM fault after {what}: {:?}", dev.new_fault());
+    let sub = |qs: [&Queue; 2]| {
+        let mut t = TicketSet::EMPTY;
+        for q in qs {
+            t = t.join(&submitted(std::slice::from_ref(q)));
+        }
+        t
+    };
+    let done = |qs: [&Queue; 2]| {
+        let mut t = TicketSet::EMPTY;
+        for q in qs {
+            t = t.join(&completed(std::slice::from_ref(q)));
+        }
+        t
+    };
+
+    // 1. A guest mapping across two chunks (chunk 32 MiB by default: offset 30 MiB, 4 MiB).
+    let va = 0x10_0000_0000u64;
+    mem.set_u32(30 * MB, 0x5eed);
+    assert_eq!(vm.mapped(va, 4 * MB, Some((Section(0), 30 * MB)), || sub([&qa, &qb])), 0);
+    assert!(vm.gpu_live(va, 4 * MB));
+    let mut b = ib(&dev);
+    b.acquire_inv();
+    b.copy_data(va, notes.va + 0x900, false); // reads the CPU's value at the guest VA
+    b.write_data(va + 0x100, &[0xC0FFEE]);
+    b.write_data(va + 3 * MB, &[0xBEEF]); // second chunk
+    b.release(va + 0x200, Some(0x1234_5678_9abc), true, true);
+    let t = vm.with_bo_list(|| {}, |l| qa.submit(&mut b, &[], l)).unwrap().expect("submit");
+    assert!(qa.wait(t.seq, wait).unwrap(), "first submit did not complete");
+    no_fault("first submit");
+    assert_eq!(u32::from_le_bytes((notes.read_u64(0x900) as u32).to_le_bytes()), 0x5eed, "GPU read of the guest VA");
+    assert_eq!(mem.u32_at(30 * MB + 0x100), 0xC0FFEE);
+    assert_eq!(mem.u32_at(33 * MB), 0xBEEF);
+    assert_eq!((mem.u32_at(30 * MB + 0x200), mem.u32_at(30 * MB + 0x204)), (0x5678_9abc, 0x1234));
+    eprintln!("1. same-VA map across chunks: PASS");
+
+    // 2. An alias: the same section bytes at a second guest VA.
+    let alias = 0x20_0000_0000u64;
+    assert_eq!(vm.mapped(alias, MB, Some((Section(0), 30 * MB)), || sub([&qa, &qb])), 0);
+    let mut b = ib(&dev);
+    b.write_data(alias + 0x300, &[0xA11A5]);
+    b.release(notes.va + 0x800, Some(1), false, true);
+    let t = vm.with_bo_list(|| {}, |l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
+    assert!(qa.wait(t.seq, wait).unwrap());
+    no_fault("alias");
+    assert_eq!(mem.u32_at(30 * MB + 0x300), 0xA11A5);
+    eprintln!("2. alias: PASS");
+
+    // 3. Unmapping while gated work is queued: the mapping stays until the ticket completes.
+    let mut b = ib(&dev);
+    gate.arm(&mut b);
+    b.write_data(va + 0x400, &[0x7AB]);
+    let t = vm.with_bo_list(|| {}, |l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
+    vm.unmapping(va, 4 * MB, || sub([&qa, &qb]));
+    vm.retire(&done([&qa, &qb]));
+    assert!(vm.pending().is_some(), "retired while the gated ticket is pending");
+    gate.open();
+    assert!(qa.wait(t.seq, wait).unwrap());
+    no_fault("write into a tombstone");
+    assert_eq!(mem.u32_at(30 * MB + 0x400), 0x7AB);
+    vm.retire(&done([&qa, &qb]));
+    assert!(vm.pending().is_none(), "tombstone not retired after its ticket");
+    assert!(!vm.gpu_live(va, 4 * MB));
+    eprintln!("3. tombstone kept until its ticket: PASS");
+
+    // 4. Remap over a tombstone: REPLACE at once; later work sees the new backing.
+    let va2 = 0x30_0000_0000u64;
+    vm.mapped(va2, MB, Some((Section(0), 0)), || sub([&qa, &qb]));
+    let mut b = ib(&dev);
+    gate.arm(&mut b);
+    b.write_data(va2 + 0x10, &[1]);
+    let t_old = vm.with_bo_list(|| {}, |l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
+    vm.unmapping(va2, MB, || sub([&qa, &qb]));
+    vm.mapped(va2, MB, Some((Section(0), 8 * MB)), || sub([&qa, &qb]));
+    let mut b = ib(&dev);
+    b.write_data(va2 + 0x20, &[2]);
+    let t_new = vm.with_bo_list(|| {}, |l| qb.submit(&mut b, &[], l)).unwrap().unwrap();
+    // The kernel applies the REPLACE once work already running on the VM finished, and later
+    // submissions wait for that update (15:10Z: queue b held behind the gated job until the
+    // lockup reset). So open the gate before waiting for queue b; va_ops_vs_inflight_work
+    // measures which VA operations do this.
+    std::thread::sleep(Duration::from_millis(50));
+    let held = qb.completed() < t_new.seq;
+    gate.open();
+    assert!(qa.wait(t_old.seq, wait).unwrap());
+    assert!(qb.wait(t_new.seq, wait).unwrap());
+    assert_eq!(mem.u32_at(8 * MB + 0x20), 2, "new backing not seen after the remap");
+    assert_eq!(mem.u32_at(0x20), 0);
+    // Queued before the remap: which backing it wrote depends on when the kernel applied the update.
+    let old_saw = match (mem.u32_at(0x10), mem.u32_at(8 * MB + 0x10)) {
+        (1, 0) => "old",
+        (0, 1) => "new",
+        other => panic!("queued-before-remap write landed nowhere or twice: {other:?}"),
+    };
+    eprintln!("   remap: later job held behind the running one: {held}; the running job wrote the {old_saw} backing");
+    vm.retire(&done([&qa, &qb]));
+    assert!(vm.gpu_live(va2, MB), "retiring the old mapping removed the new one");
+    no_fault("remap");
+    eprintln!("4. remap REPLACE: PASS");
+
+    // 5. Cross-queue: queue b waits in the kernel for queue a's gated ticket.
+    let mut b = ib(&dev);
+    gate.arm(&mut b);
+    b.write_data(va2 + 0x30, &[0xA]);
+    let ta = vm.with_bo_list(|| {}, |l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
+    let mut b = ib(&dev);
+    b.write_data(va2 + 0x34, &[0xB]);
+    let tb = vm.with_bo_list(|| {}, |l| qb.submit(&mut b, &[(qa.syncobj(), ta.seq)], l)).unwrap().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(qb.completed() < tb.seq, "queue b ran before the ticket it waits for");
+    assert_eq!(mem.u32_at(8 * MB + 0x34), 0);
+    gate.open();
+    assert!(qb.wait(tb.seq, wait).unwrap());
+    assert!(qa.completed() >= ta.seq);
+    assert_eq!((mem.u32_at(8 * MB + 0x30), mem.u32_at(8 * MB + 0x34)), (0xA, 0xB));
+    no_fault("cross-queue wait");
+    eprintln!("5. cross-queue syncobj wait: PASS");
+
+    // 6. Everything unmapped and retired: no chunk left.
+    vm.unmapping(GUEST.0, GUEST.1 - GUEST.0, || sub([&qa, &qb]));
+    vm.retire(&done([&qa, &qb]));
+    let mut s = String::new();
+    vm.settle();
+    vm.status(&mut s);
+    eprintln!("{s}");
+    assert!(s.starts_with("vm: 0 chunks"), "{s}");
+    assert!(vm.pending().is_none());
+    no_fault("teardown");
+    drop(gate);
+    drop((qa, qb, vm, notes));
+    drop(dev);
+    drop(radv);
+}
+
+/// A guest program through the whole native path: the ACO bridge lifts it for the host, the code
+/// goes to an executable buffer, the dispatch writes guest memory at its guest address through
+/// the VM manager. Needs DS_NATIVE_ACO (drivers/aco-bridge/build.sh).
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock, with DS_NATIVE_ACO"]
+fn bridge_dispatch() {
+    use backend_amd::pm4::Dispatch;
+    use backend_amd::program::aco::Bridge;
+    let bridge = Bridge::load(&std::env::var("DS_NATIVE_ACO").expect("DS_NATIVE_ACO")).expect("bridge");
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    let gfx = dev.info.gfx.expect("gfx level");
+    // Guest gfx10 wave64: s[0:1] = output pointer (user data), v0 = local id x. Each lane stores
+    // its id + 0x100 * group at out[group * 64 + id].
+    let rsrc2 = (2 << 1) | (1 << 7); // USER_SGPR 2, TGID_X_EN (s2 = group id), TIDIG_COMP_CNT 0
+    let listing = "\
+        s_lshl_b32 s3, s2, 8\n\
+        v_add_nc_u32 v1, s3, v0\n\
+        s_lshl_b32 s4, s2, 6\n\
+        v_add_nc_u32 v2, s4, v0\n\
+        v_lshlrev_b32 v2, 2, v2\n\
+        global_store_dword v2, v1, s[0:1]\n\
+        s_endpgm\n";
+    let lifted = bridge.lift(gfx, listing, Some(rsrc2), 0).unwrap_or_else(|e| panic!("{e}"));
+    eprintln!("bridge {}: {} host dwords, {} VGPRs", bridge.build_id, lifted.code.len(), lifted.vgprs);
+    let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
+    let bytes: Vec<u8> = lifted.code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    code.write(0, &bytes);
+
+    let mem = Arc::new(Memfd::new(64 * MB));
+    let vm = VmManager::new(dev.clone(), mem.clone(), GUEST).expect("VM manager");
+    let mut q = Queue::new(&dev, QueueId(0), Engine::Compute { ring: 0 }).unwrap();
+    let out = 0x10_0000_0000u64;
+    vm.mapped(out, MB, Some((Section(0), 0)), || TicketSet::EMPTY);
+    let groups = 4u32;
+    let vgpr_granule = (lifted.vgprs.max(1) - 1) / 4; // RSRC1.VGPRS, wave64 granule (as E2 ran on gfx1151/gfx1201)
+    let d = Dispatch {
+        code_va: code.va,
+        rsrc1: vgpr_granule | (0xC0 << 12) | (1 << 25), // FLOAT_MODE denormals on, MEM_ORDERED
+        rsrc2,
+        rsrc3: 0,
+        threads: [64, 1, 1],
+        groups: [groups, 1, 1],
+        tmpring: 0,
+        user: vec![out as u32, (out >> 32) as u32],
+        initiator: 1,
+    };
+    let mut b = ib(&dev);
+    b.acquire_inv();
+    b.dispatch(&d);
+    b.release(out + 0x8_0000, Some(1), false, true);
+    let t = vm.with_bo_list(|| {}, |l| q.submit(&mut b, &[], l)).unwrap().expect("submit");
+    assert!(q.wait(t.seq, Duration::from_secs(5)).unwrap(), "dispatch did not complete");
+    assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
+    assert_eq!(mem.u32_at(0x8_0000), 1, "end label missing");
+    let mut wrong = 0;
+    for g in 0..groups {
+        for i in 0..64u32 {
+            let at = ((g * 64 + i) * 4) as u64;
+            if mem.u32_at(at) != g * 0x100 + i {
+                wrong += 1;
+            }
+        }
+    }
+    assert_eq!(wrong, 0, "{wrong} of {} words wrong (first: {:#x})", groups * 64, mem.u32_at(0));
+    eprintln!("bridge dispatch: {} words exact, no fault: PASS", groups * 64);
+    drop((q, vm, code));
+}
+
+/// The submission layer: items cut at CPU-visible effects, the retire thread's sink calls in queue
+/// order after guest memory holds each label (§10's label rule), a GPU-side LabelWait across
+/// queues, and VM tombstones retired by the retire thread with no caller involvement.
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn queues_sink_and_retire() {
+    use backend_amd::pm4::Cmp;
+    use backend_amd::submit::{CompletionSink, Entry, Item, Queues, When};
+    use std::sync::Mutex;
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    let mem = Arc::new(Memfd::new(64 * MB));
+    let vm = Arc::new(VmManager::new(dev.clone(), mem.clone(), GUEST).expect("VM manager"));
+    // The free-running queue 0 on gfx, the waiting queue 1 on compute: see the note on queue b in
+    // shared_vm_and_vm_manager (a GPU poll can block another compute context's HW queue).
+    let qs = Queues::new(&dev, vm.clone(), &[Engine::Gfx, Engine::Compute { ring: 0 }]).expect("queues");
+    let va = 0x40_0000_0000u64;
+    assert_eq!(vm.mapped(va, 8 * MB, Some((Section(0), 0)), || qs.submitted()), 0);
+
+    // What the sink saw: (queue, item seq, the label word in guest memory at that moment).
+    struct Seen {
+        mem: Arc<Memfd>,
+        log: Mutex<Vec<(u8, u64, u32)>>,
+    }
+    impl CompletionSink for Seen {
+        fn reached(&self, q: QueueId, item_seq: u64) {
+            let label = self.mem.u32_at(0x100 + 4 * item_seq);
+            self.log.lock().unwrap().push((q.0, item_seq, label));
+        }
+    }
+    let seen = Arc::new(Seen { mem: mem.clone(), log: Mutex::new(Vec::new()) });
+    qs.set_sink(seen.clone());
+
+    // The guest reader for CPU-resolved waits: the test's section at `va`.
+    let m2 = mem.clone();
+    qs.set_guest_reader(Arc::new(move |a: u64| (a >= va && a + 4 <= va + 8 * MB).then(|| m2.u32_at(a - va))));
+
+    // Queue 1 waits, with no known writer, for a word queue 0 writes last: resolved on the CPU
+    // (the submitting thread blocks), then writes its own label.
+    let qs = Arc::new(qs);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let qs1 = qs.clone();
+    let waiter = std::thread::spawn(move || {
+        let wait = vec![
+            Entry { item_seq: 1, item: Item::LabelWait { va: va + 0x80, reference: 0xF00D, mask: !0, cmp: Cmp::Equal, writer: None } },
+            Entry { item_seq: 9, item: Item::LabelWrite { va: va + 0x100 + 36, value: 0xB2, wide: false, when: When::EndOfPipe, cpu_visible: true } },
+        ];
+        tx.send(qs1.submit(QueueId(1), &wait).expect("submit q1")).unwrap();
+    });
+    let mut list = Vec::new();
+    for s in 1..=6u64 {
+        list.push(Entry { item_seq: 10 + s, item: Item::WriteData { va: va + 0x1000 + 4 * s, data: vec![s as u32] } });
+        list.push(Entry { item_seq: s, item: Item::LabelWrite { va: va + 0x100 + 4 * s, value: 0xA0 + s, wide: false, when: When::EndOfPipe, cpu_visible: s % 2 == 0 } });
+        if s == 3 {
+            list.push(Entry { item_seq: 20, item: Item::Barrier });
+        }
+    }
+    list.push(Entry { item_seq: 7, item: Item::Notify });
+    let t0 = qs.submit(QueueId(0), &list).expect("submit q0");
+    assert!(qs.wait(t0, Duration::from_secs(5)).unwrap(), "q0 list");
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(rx.try_recv().is_err(), "q1 submitted past its LabelWait");
+    let t0b = qs.submit(QueueId(0), &[Entry { item_seq: 8, item: Item::WriteData { va: va + 0x80, data: vec![0xF00D] } }]).unwrap();
+    let t1 = rx.recv_timeout(Duration::from_secs(5)).expect("q1 released by the label");
+    waiter.join().unwrap();
+    assert!(qs.wait(t0b, Duration::from_secs(5)).unwrap() && qs.wait(t1, Duration::from_secs(5)).unwrap(), "q1 after the label");
+    // A hinted cross-queue wait: a kernel syncobj edge on queue 0's ticket, then the value check.
+    let tw = qs.submit(QueueId(0), &[Entry { item_seq: 40, item: Item::WriteData { va: va + 0x84, data: vec![0xBEEF] } }]).unwrap();
+    let th = qs
+        .submit(QueueId(1), &[
+            Entry { item_seq: 41, item: Item::LabelWait { va: va + 0x84, reference: 0xBEEF, mask: !0, cmp: Cmp::Equal, writer: Some(tw) } },
+            Entry { item_seq: 42, item: Item::WriteData { va: va + 0x88, data: vec![0xCAFE] } },
+        ])
+        .unwrap();
+    assert!(qs.wait(th, Duration::from_secs(5)).unwrap());
+    assert_eq!(mem.u32_at(0x88), 0xCAFE, "hinted wait");
+    for s in 1..=6u64 {
+        assert_eq!(mem.u32_at(0x1000 + 4 * s), s as u32);
+        assert_eq!(mem.u32_at(0x100 + 4 * s), 0xA0 + s as u32);
+    }
+    // The retire thread delivers shortly after the points signal.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while seen.log.lock().unwrap().len() < 5 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let log = seen.log.lock().unwrap().clone();
+    eprintln!("sink: {log:x?}");
+    let q0: Vec<(u64, u32)> = log.iter().filter(|e| e.0 == 0).map(|e| (e.1, e.2)).collect();
+    assert_eq!(q0, vec![(2, 0xA2), (4, 0xA4), (6, 0xA6), (7, mem.u32_at(0x100 + 28))], "queue 0 effects, in order, labels in memory");
+    let q1: Vec<(u64, u32)> = log.iter().filter(|e| e.0 == 1).map(|e| (e.1, e.2)).collect();
+    assert_eq!(q1, vec![(9, 0xB2)], "queue 1 effect after its label");
+    eprintln!("1. items, effects, cross-queue LabelWait: PASS ({})", { let mut s = String::new(); qs.status(&mut s); s });
+
+    // Unmap: the tombstone is retired by the retire thread once later work completes.
+    vm.unmapping(va, 8 * MB, || qs.submitted());
+    let t = qs.submit(QueueId(0), &[Entry { item_seq: 30, item: Item::Notify }]).unwrap();
+    assert!(qs.wait(t, Duration::from_secs(5)).unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while vm.pending().is_some() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(vm.pending().is_none(), "retire thread retired the tombstone");
+    assert!(qs.device_lost().is_none());
+    eprintln!("2. retire thread retires VM tombstones: PASS");
+    drop(qs);
+}
+
+#[test]
+fn wait_compare() {
+    use backend_amd::pm4::Cmp;
+    use backend_amd::submit::holds;
+    assert!(holds(0x1F, 0xF, 0xF, Cmp::Equal));
+    assert!(!holds(3, 4, !0, Cmp::GreaterEqual) && holds(4, 4, !0, Cmp::GreaterEqual));
+    assert!(holds(0, 1, !0, Cmp::Less) && holds(5, 0, 0, Cmp::Equal) && holds(1, 0, !0, Cmp::NotEqual));
+}
+
+/// A WAIT_REG_MEM gate on an uncached page the CPU writes and the GPU only reads.
+struct UcGate {
+    buf: GpuBuf,
+    point: std::cell::Cell<u32>,
+}
+impl UcGate {
+    fn arm(&self, b: &mut Ib) {
+        b.wait_mem(self.buf.va, self.point.get() + 1, !0, backend_amd::pm4::Cmp::GreaterEqual);
+    }
+    fn open(&self) {
+        let p = self.point.get() + 1;
+        self.buf.write(0, &p.to_le_bytes());
+        self.point.set(p);
+    }
+}
+impl Drop for UcGate {
+    fn drop(&mut self) {
+        self.buf.write(0, &u32::MAX.to_le_bytes());
+    }
+}
+
+/// Which VA operations make later, independent submissions wait for work already running on the
+/// VM. One compute job is held on a gate (opened after 200 ms, far inside the 2 s lockup); a VA
+/// operation runs; then an independent gfx job is submitted with the VM's BO list. Reports, per
+/// operation, whether that job was held until the gated one finished.
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn va_ops_vs_inflight_work() {
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    let mem = Arc::new(Memfd::new(256 * MB));
+    let vm = VmManager::new(dev.clone(), mem.clone(), GUEST).expect("VM manager");
+    let mut qa = Queue::new(&dev, QueueId(0), Engine::Compute { ring: 0 }).unwrap();
+    let mut qb = Queue::new(&dev, QueueId(1), Engine::Gfx).unwrap();
+    let notes = GpuBuf::new(&dev, 4096, false, false).unwrap();
+    let gate = UcGate { buf: GpuBuf::with(&dev, 4096, false, false, true).unwrap(), point: std::cell::Cell::new(0) };
+    let base = 0x50_0000_0000u64;
+    // The gated job's own range (chunk 0).
+    assert_eq!(vm.mapped(base, MB, Some((Section(0), 0)), || TicketSet::EMPTY), 0);
+    let all = |qa: &Queue, qb: &Queue| {
+        let mut t = submitted(std::slice::from_ref(qa));
+        t = t.join(&submitted(std::slice::from_ref(qb)));
+        t
+    };
+    let case = |name: &str, qa: &mut Queue, qb: &mut Queue, op: &mut dyn FnMut(&TicketSet)| {
+        let mut b = ib(&dev);
+        gate.arm(&mut b);
+        b.write_data(base + 0x40, &[gate.point.get() + 1]);
+        let ta = vm.with_bo_list(|| {}, |l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let t0 = std::time::Instant::now();
+        op(&all(qa, qb));
+        let op_us = t0.elapsed().as_micros();
+        let mut b = ib(&dev);
+        b.write_data(notes.va, &[ta.seq as u32]);
+        let tb = vm.with_bo_list(|| {}, |l| qb.submit(&mut b, &[], l)).unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let held = qb.completed() < tb.seq;
+        gate.open();
+        assert!(qa.wait(ta.seq, Duration::from_secs(5)).unwrap(), "{name}: gated job");
+        assert!(qb.wait(tb.seq, Duration::from_secs(5)).unwrap(), "{name}: independent job");
+        assert!(dev.new_fault().is_none(), "{name}: VM fault");
+        eprintln!("{name:44} op {op_us:>6} us; independent gfx job {}", if held { "HELD until the gated job finished" } else { "ran at once" });
+        held
+    };
+    let control = case("control (no VA operation)", &mut qa, &mut qb, &mut |_| {});
+    // Ranges prepared outside the timed window.
+    let unrelated = base + 0x1_0000_0000;
+    assert_eq!(vm.mapped(unrelated, MB, Some((Section(0), 64 * MB)), || TicketSet::EMPTY), 0);
+    vm.unmapping(unrelated, MB, || TicketSet::EMPTY);
+    let clear = case("CLEAR of an unrelated idle tombstone", &mut qa, &mut qb, &mut |_| {
+        vm.retire(&TicketSet::from_seqs([u64::MAX; 16]));
+    });
+    let map_new = case("MAP of an unrelated range, existing chunk", &mut qa, &mut qb, &mut |_| {
+        assert_eq!(vm.mapped(unrelated + 0x1000_0000, MB, Some((Section(0), 2 * MB)), || TicketSet::EMPTY), 0);
+    });
+    let map_import = case("MAP of an unrelated range, new chunk import", &mut qa, &mut qb, &mut |_| {
+        assert_eq!(vm.mapped(unrelated + 0x2000_0000, MB, Some((Section(0), 128 * MB)), || TicketSet::EMPTY), 0);
+    });
+    let replace = case("REPLACE of the gated job's own range", &mut qa, &mut qb, &mut |now| {
+        vm.unmapping(base, MB, || *now);
+        assert_eq!(vm.mapped(base, MB, Some((Section(0), 8 * MB)), || *now), 0);
+    });
+    let buf = case("new ALWAYS_VALID buffer (alloc + MAP)", &mut qa, &mut qb, &mut |_| {
+        std::mem::forget(GpuBuf::new(&dev, 1 << 20, false, false).unwrap());
+    });
+    eprintln!("summary: control {control} clear {clear} map {map_new} map+import {map_import} replace {replace} buffer {buf}");
+    assert!(!control, "the control job was held: the probe itself is broken");
+    vm.unmapping(GUEST.0, GUEST.1 - GUEST.0, || all(&qa, &qb));
+    assert!(qa.wait(qa.submitted(), Duration::from_secs(5)).unwrap());
+    vm.retire(&all(&qa, &qb));
+    drop((qa, qb, notes));
+}
+
+/// G1 (DESIGN.md §9.1): native draws on our own GFX queue. RADV's gfx1151 programs for a fullscreen
+/// triangle (NGG passthrough from gl_VertexIndex; a constant-colour or an interpolated-colour PS) and its
+/// register state for the draw (native-engine-session/g1: tri.c under RADV_DEBUG=dumpibs, genmain.py),
+/// placed and pointed at our own buffers. The 64x64 linear R8G8B8A8 target must equal RADV's output byte
+/// for byte (G1_REF: RADV's tri output; without it the const test checks every pixel is 0x336699cc).
+#[derive(Clone, Copy)]
+struct TriAddrs {
+    es_lo: u32,
+    ps_lo: u32,
+    ps_hi: u32,
+    cb_lo: u32,
+    cb_hi: u32,
+}
+
+/// Runs one triangle; returns the target's bytes.
+fn run_triangle(ngg: &[u32], ps: &[u32], state: fn(&mut Ib, &TriAddrs)) -> Vec<u8> {
+    run_triangle_at(ngg, ps, state, 64, 64, 4)
+}
+
+/// `run_triangle` with a `w` x `h` target of `bpp` bytes per pixel.
+fn run_triangle_at(ngg: &[u32], ps: &[u32], state: fn(&mut Ib, &TriAddrs), width: u64, height: u64, bpp: u64) -> Vec<u8> {
+    use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
+    let w = |off: u64, ws: &[u32]| code.write(off, &ws.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+    let ps_at = (ngg.len() as u64 * 4 + 0x400).next_multiple_of(0x400);
+    w(0, ngg);
+    w(ngg.len() as u64 * 4, &[0xbf9f0000; 64]);
+    w(ps_at, ps);
+    // Instruction prefetch past s_endpgm: s_code_end padding, like ACO's tail.
+    w(ps_at + ps.len() as u64 * 4, &[0xbf9f0000; 64]);
+    let ring = GpuBuf::new(&dev, ATTR_RING_BYTES.next_multiple_of(2 << 20), false, false).unwrap();
+    // The ring-offsets table NGG programs read through s[0:1] (SPI_SHADER_PGM_LO/HI_GS on gfx11):
+    // RADV's layout, the attribute ring descriptor at 0xa0 (RING_PS_ATTR).
+    let table = code.va + 0x8000;
+    let desc = attr_ring_descriptor(ring.va, ATTR_RING_BYTES as u32);
+    w(0x8000 + 0xa0, &desc);
+    let bytes = width * height * bpp;
+    let rt = GpuBuf::new(&dev, bytes + (64 << 10), false, false).unwrap();
+    rt.write(0, &vec![0u8; bytes as usize]);
+    let (es_va, ps_va, cb) = (code.va, code.va + ps_at, rt.va);
+    assert_eq!(es_va >> 40, ps_va >> 40);
+    let a = TriAddrs {
+        es_lo: (es_va >> 8) as u32,
+        ps_lo: (ps_va >> 8) as u32,
+        ps_hi: (ps_va >> 40) as u32 & 0xff,
+        cb_lo: (cb >> 8) as u32,
+        cb_hi: (cb >> 40) as u32 & 0xff,
+    };
+    let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).expect("gfx queue");
+    let mut ib = ib(&dev);
+    preamble_gfx11(&mut ib, code.va, ring.va);
+    ib.sh_gfx(0xB220, &[table as u32, (table >> 32) as u32]); // SPI_SHADER_PGM_LO/HI_GS: ring-offsets table
+    state(&mut ib, &a);
+    let label = rt.va + bytes;
+    ib.release(label, Some(1), false, true);
+    let t = q.submit(&mut ib, &[], 0).expect("submit");
+    assert!(q.wait(t.seq, Duration::from_secs(5)).unwrap(), "draw did not complete");
+    assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
+    assert_eq!(rt.read_u64(bytes) as u32, 1, "end label missing");
+    let got = unsafe { std::slice::from_raw_parts(rt.cpu, bytes as usize) }.to_vec();
+    drop((q, code, ring, rt));
+    got
+}
+
+fn check_triangle(name: &str, got: &[u8], default: Option<Vec<u8>>) {
+    let want = match std::env::var("G1_REF") {
+        Ok(p) => std::fs::read(p).expect("G1_REF"),
+        Err(_) => default.expect("G1_REF (RADV's tri output) needed for this test"),
+    };
+    let diff = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+    eprintln!("gfx triangle {name}: pixel(0,0) {:02x?} pixel(63,63) {:02x?}, {diff} bytes differ from RADV", &got[..4], &got[got.len() - 4..]);
+    assert_eq!(diff, 0, "native triangle differs from RADV's");
+    eprintln!("gfx triangle ({name}) byte-exact vs RADV: PASS");
+}
+
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_triangle_const() {
+    // RADV ISA (g1/const.txt disasm).
+    const NGG: [u32; 37] = [
+        0xbfb50003, 0x99000380, 0xbf870009, 0x947e00c1, 0xbfa50015, 0x4a0a0a08, 0x7e040280, 0x7e0602f2, 0xbf870123,
+        0x30020a81, 0x360a0a82, 0x36020282, 0xd5850005, 0x0a010105, 0xbf870122, 0xd5850001, 0x0a010101, 0x060a0af3,
+        0x060202f3, 0xf80008cf, 0x03020501, 0xbfb50000, 0xbd7c0000, 0xbf800000, 0xbf800000, 0xbfb50002, 0x84038803,
+        0xbf89fff0, 0xbf870009, 0x947e03c1, 0xbfa50005, 0xf8000941, 0x80808000, 0xbfb50000, 0xbf800000, 0xbf800000,
+        0xbfb00000,
+    ];
+    const PS: [u32; 11] =
+        [0xbfb50002, 0x7e0002ff, 0x36663266, 0x7e0202ff, 0x3a6638cc, 0xf8000803, 0x80800100, 0xbfb50000, 0xbf800000, 0xbf800000, 0xbfb00000];
+    let got = run_triangle(&NGG, &PS, tri_state_const);
+    check_triangle("const colour", &got, Some([0x33u8, 0x66, 0x99, 0xcc].repeat(64 * 64)));
+}
+
+/// Interpolated colour: the NGG program writes the attribute through the gfx11 attribute ring
+/// (buffer_store via the ring-offsets table), the PS reads it with lds_param_load + v_interp.
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_triangle_interp() {
+    // RADV ISA (g1/interp.txt disasm).
+    const NGG: [u32; 67] = [
+        0xbfb50003, 0x99020380, 0xbf870499, 0x947e02c1, 0xbe86017e, 0x4a0a0a08, 0xbf870121, 0x36020a82, 0x300a0a81,
+        0x7e020b01, 0x360a0a82, 0xbf8700b2, 0x101202f0, 0xd6130001, 0x03ce02f4, 0x7e0a0b05, 0xd6130002, 0x03ce0af4,
+        0x10100af0, 0x84028803, 0xbf870009, 0x947e02c1, 0xbfa50007, 0xf8000941, 0x80808000, 0xbfb50000, 0xbd7c0000,
+        0xbf800000, 0xbf800000, 0xbfb50002, 0xbe81108e, 0xf4080200, 0xf80000a0, 0x80008703, 0xbf870499, 0x8b00c800,
+        0x99000080, 0xbf89fff0, 0xbf870009, 0x947e00c1, 0xbfa5000f, 0x9303ff03, 0x00040018, 0xbf8700c9, 0x84038603,
+        0x8b05ff05, 0x00007fff, 0xd71f0000, 0x020006c1, 0x84058905, 0xd7200000, 0x020200c1, 0xbf89fc07, 0xbe891294,
+        0xe0740000, 0x05820800, 0xbefe0106, 0xbfa50008, 0x7e000280, 0x7e0602f2, 0xbc7c0000, 0xf80008cf, 0x03000102,
+        0xbfb50000, 0xbf800000, 0xbf800000, 0xbfb00000,
+    ];
+    const PS: [u32; 24] = [
+        0xbfb50002, 0xbefe1d7e, 0xbefd0002, 0xce0f0102, 0xce0f0003, 0x7e0802ff, 0x3c003400, 0xcd000105, 0x040a0102,
+        0xcd000000, 0x040e0103, 0xbf870002, 0xcc220006, 0x041602fa, 0xff04aa02, 0xcc210006, 0x040202fa, 0xff04aa03,
+        0xf8000803, 0x80800406, 0xbfb50000, 0xbf800000, 0xbf800000, 0xbfb00000,
+    ];
+    let got = run_triangle(&NGG, &PS, tri_state_interp);
+    check_triangle("interpolated colour", &got, None);
+}
+
+/// RADV's draw registers for the const-colour triangle (g1/genmain.py const.ib.txt.regs.json).
+fn tri_state_const(ib: &mut Ib, a: &TriAddrs) {
+    use backend_amd::pm4::pkt3;
+    let TriAddrs { es_lo, ps_lo, ps_hi, cb_lo, cb_hi } = *a;
+    ib.ctx(0x28204, &[0x00000000, 0x00400040]); // PA_SC_WINDOW_SCISSOR_TL PA_SC_WINDOW_SCISSOR_BR
+    ib.ctx(0x28034, &[0x00400040]); // PA_SC_SCREEN_SCISSOR_BR
+    ib.ctx(0x28c6c, &[0x00000000, 0x0002800a, 0x00000000, 0x00000448]); // CB_COLOR0_VIEW..
+    ib.ctx(0x28c60, &[cb_lo]); // CB_COLOR0_BASE
+    ib.ctx(0x28e40, &[cb_hi]); // CB_COLOR0_BASE_EXT
+    ib.ctx(0x28c94, &[0x00000000]); // CB_COLOR0_DCC_BASE
+    ib.ctx(0x28ea0, &[0x00000000]); // CB_COLOR0_DCC_BASE_EXT
+    ib.ctx(0x28ec0, &[0x000fc03f]); // CB_COLOR0_ATTRIB2
+    ib.ctx(0x28ee0, &[0x01000000]); // CB_COLOR0_ATTRIB3
+    ib.ctx(0x28cac, &[0x00000000]); // CB_COLOR1_INFO
+    ib.ctx(0x28ce8, &[0x00000000]); // CB_COLOR2_INFO
+    ib.ctx(0x28d24, &[0x00000000]); // CB_COLOR3_INFO
+    ib.ctx(0x28d60, &[0x00000000]); // CB_COLOR4_INFO
+    ib.ctx(0x28d9c, &[0x00000000]); // CB_COLOR5_INFO
+    ib.ctx(0x28dd8, &[0x00000000]); // CB_COLOR6_INFO
+    ib.ctx(0x28e14, &[0x00000000]); // CB_COLOR7_INFO
+    ib.ctx(0x28044, &[0x00000000]); // DB_STENCIL_INFO
+    ib.ctx(0x28000, &[0x00000000]); // DB_RENDER_CONTROL
+    ib.ctx(0x28010, &[0x08000000]); // DB_RENDER_OVERRIDE2
+    ib.ctx(0x28754, &[0x00000005, 0x00000006, 0x00000000]); // SX_PS_DOWNCONVERT SX_BLEND_OPT_EPSILON SX_BLEND_OPT_CONTROL
+    ib.ctx(0x28004, &[0x00000000]); // DB_COUNT_CONTROL
+    ib.ctx(0x28c44, &[0x19fc0130]); // PA_SC_BINNER_CNTL_0
+    ib.sh_gfx(0x0b320, &[es_lo]); // SPI_SHADER_PGM_LO_ES
+    ib.sh_gfx(0x0b228, &[0x022c0002, 0x00000004]); // SPI_SHADER_PGM_RSRC1_GS SPI_SHADER_PGM_RSRC2_GS
+    ib.sh_gfx(0x0b204, &[0x01bf0001]); // SPI_SHADER_PGM_RSRC4_GS
+    ib.ctx(0x2881c, &[0x00000000]); // PA_CL_VS_OUT_CNTL
+    ib.ctx(0x28b90, &[0x00000004]); // VGT_GS_INSTANCE_CNT
+    ib.ctx(0x28a84, &[0x00000000]); // VGT_PRIMITIVEID_EN
+    ib.ctx(0x28708, &[0x00000001, 0x00000004]); // SPI_SHADER_IDX_FORMAT SPI_SHADER_POS_FORMAT
+    ib.ctx(0x286c4, &[0x00000080]); // SPI_VS_OUT_CONFIG
+    ib.ctx(0x287fc, &[0x00000080]); // GE_MAX_OUTPUT_PER_SUBGROUP
+    ib.ctx(0x28b4c, &[0x00000001]); // GE_NGG_SUBGRP_CNTL
+    ib.uconfig(0x3096c, &[0x1f810080]); // GE_CNTL
+    ib.sh_gfx(0x0b21c, &[0x003ffffd]); // SPI_SHADER_PGM_RSRC3_GS
+    ib.uconfig(0x30980, &[0x000001ff]); // GE_PC_ALLOC
+    ib.sh_gfx(0x0b234, &[0x00000000]); // SPI_SHADER_USER_DATA_GS_1
+    ib.sh_gfx(0x0b020, &[ps_lo, ps_hi, 0x022c0002, 0x00000004]); // SPI_SHADER_PGM_LO_PS..
+    ib.sh_gfx(0x0b004, &[0x00020000]); // SPI_SHADER_PGM_RSRC4_PS
+    ib.ctx(0x286d0, &[0x00000080]); // SPI_PS_INPUT_ADDR
+    ib.ctx(0x286d8, &[0x00000000]); // SPI_PS_IN_CONTROL
+    ib.ctx(0x28b54, &[0x06012010]); // VGT_SHADER_STAGES_EN
+    ib.ctx(0x28a98, &[0x00000040]); // VGT_DRAW_PAYLOAD_CNTL
+    ib.ctx(0x2823c, &[0x0000000f]); // CB_SHADER_MASK
+    ib.ctx(0x28710, &[0x00000000, 0x00000004]); // SPI_SHADER_Z_FORMAT SPI_SHADER_COL_FORMAT
+    ib.ctx(0x28be8, &[0x44800000, 0x3f800000, 0x44800000, 0x3f800000]); // PA_CL_GB_VERT_CLIP_ADJ..
+    ib.ctx(0x28234, &[0x00020002]); // PA_SU_HARDWARE_SCREEN_OFFSET
+    ib.ctx(0x2880c, &[0x00000010]); // DB_SHADER_CONTROL
+    ib.ctx(0x2820c, &[0x0000ffff]); // PA_SC_CLIPRECT_RULE
+    ib.ctx(0x2843c, &[0x42000000, 0x42000000, 0x42000000, 0x42000000, 0x3f800000, 0x00000000]); // PA_CL_VPORT_XSCALE..
+    ib.ctx(0x282d0, &[0x00000000, 0x3f800000]); // PA_SC_VPORT_ZMIN_0 PA_SC_VPORT_ZMAX_0
+    ib.ctx(0x2800c, &[0x00000000]); // DB_RENDER_OVERRIDE
+    ib.ctx(0x28250, &[0x80000000, 0x00400040]); // PA_SC_VPORT_SCISSOR_0_TL PA_SC_VPORT_SCISSOR_0_BR
+    ib.uconfig_index(0x30908, 1, 0x00000004); // VGT_PRIMITIVE_TYPE
+    ib.uconfig(0x30998, &[0x00000002]); // VGT_GS_OUT_PRIM_TYPE
+    ib.ctx(0x28a08, &[0x00000008]); // PA_SU_LINE_CNTL
+    ib.ctx(0x28a0c, &[0x40ff0000]); // PA_SC_LINE_STIPPLE
+    ib.ctx(0x28bdc, &[0x00000000]); // PA_SC_LINE_CNTL
+    ib.ctx(0x28810, &[0x01080000]); // PA_CL_CLIP_CNTL
+    ib.ctx(0x28814, &[0x00000240]); // PA_SU_SC_MODE_CNTL
+    ib.ctx(0x28b7c, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // PA_SU_POLY_OFFSET_CLAMP..
+    ib.ctx(0x28b78, &[0x00000000]); // PA_SU_POLY_OFFSET_DB_FMT_CNTL
+    ib.ctx(0x28800, &[0x00700770]); // DB_DEPTH_CONTROL
+    ib.ctx(0x28780, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // CB_BLEND0_CONTROL..
+    ib.ctx(0x28760, &[0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600]); // SX_MRT0_BLEND_OPT..
+    ib.ctx(0x28238, &[0x0000000f]); // CB_TARGET_MASK
+    ib.ctx(0x28808, &[0x00cc0010]); // CB_COLOR_CONTROL
+    ib.ctx(0x28c38, &[0xffffffff, 0xffffffff]); // PA_SC_AA_MASK_X0Y0_X1Y0 PA_SC_AA_MASK_X0Y1_X1Y1
+    ib.ctx(0x28be0, &[0x00000000]); // PA_SC_AA_CONFIG
+    ib.ctx(0x28a48, &[0x00000022]); // PA_SC_MODE_CNTL_0
+    ib.ctx(0x28b70, &[0x00018700]); // DB_ALPHA_TO_MASK
+    ib.ctx(0x28804, &[0x00130000]); // DB_EQAA
+    ib.ctx(0x28c4c, &[0x00100000]); // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL
+    ib.ctx(0x28040, &[0x00000000]); // DB_Z_INFO
+    ib.uconfig(0x3098c, &[0x00000000]); // GE_VRS_RATE
+    ib.ctx(0x28848, &[0x00000000]); // PA_CL_VRS_CNTL
+    ib.ctx(0x28bf8, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0
+    ib.ctx(0x28c08, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0
+    ib.ctx(0x28c18, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0
+    ib.ctx(0x28c28, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0
+    ib.ctx(0x2882c, &[0xc0000000]); // PA_SU_PRIM_FILTER_CNTL
+    ib.ctx(0x28bd4, &[0x00000000, 0x00000000]); // PA_SC_CENTROID_PRIORITY_0 PA_SC_CENTROID_PRIORITY_1
+    ib.ctx(0x286e0, &[0x00000000]); // SPI_BARYC_CNTL
+    ib.ctx(0x28a4c, &[0x760201bc]); // PA_SC_MODE_CNTL_1
+    ib.ctx(0x283d0, &[0x00000051]); // PA_SC_VRS_OVERRIDE_CNTL
+    ib.ctx(0x286cc, &[0x00000080]); // SPI_PS_INPUT_ENA
+    ib.sh_gfx(0x0b230, &[0x00000000]); // SPI_SHADER_USER_DATA_GS_0
+    ib.draw_auto(3, 1);
+    ib.w.extend_from_slice(&[pkt3(0x46, 0), 0x0000002e]); // EVENT_WRITE
+    ib.w.extend_from_slice(&[pkt3(0x49, 6), 0x8040052d, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // RELEASE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x58, 6), 0x00022000, 0xffffffff, 0x01ffffff, 0x00000000, 0x00000000, 0x80000000, 0x00010000]); // ACQUIRE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x42, 0), 0x00000000]); // PFP_SYNC_ME
+}
+
+/// RADV's draw registers for the interpolated-colour triangle (g1/genmain.py interp.ib.txt.regs.json).
+fn tri_state_interp(ib: &mut Ib, a: &TriAddrs) {
+    use backend_amd::pm4::pkt3;
+    let TriAddrs { es_lo, ps_lo, ps_hi, cb_lo, cb_hi } = *a;
+    ib.ctx(0x28204, &[0x00000000, 0x00400040]); // PA_SC_WINDOW_SCISSOR_TL PA_SC_WINDOW_SCISSOR_BR
+    ib.ctx(0x28034, &[0x00400040]); // PA_SC_SCREEN_SCISSOR_BR
+    ib.ctx(0x28c6c, &[0x00000000, 0x0002800a, 0x00000000, 0x00000448]); // CB_COLOR0_VIEW..
+    ib.ctx(0x28c60, &[cb_lo]); // CB_COLOR0_BASE
+    ib.ctx(0x28e40, &[cb_hi]); // CB_COLOR0_BASE_EXT
+    ib.ctx(0x28c94, &[0x00000000]); // CB_COLOR0_DCC_BASE
+    ib.ctx(0x28ea0, &[0x00000000]); // CB_COLOR0_DCC_BASE_EXT
+    ib.ctx(0x28ec0, &[0x000fc03f]); // CB_COLOR0_ATTRIB2
+    ib.ctx(0x28ee0, &[0x01000000]); // CB_COLOR0_ATTRIB3
+    ib.ctx(0x28cac, &[0x00000000]); // CB_COLOR1_INFO
+    ib.ctx(0x28ce8, &[0x00000000]); // CB_COLOR2_INFO
+    ib.ctx(0x28d24, &[0x00000000]); // CB_COLOR3_INFO
+    ib.ctx(0x28d60, &[0x00000000]); // CB_COLOR4_INFO
+    ib.ctx(0x28d9c, &[0x00000000]); // CB_COLOR5_INFO
+    ib.ctx(0x28dd8, &[0x00000000]); // CB_COLOR6_INFO
+    ib.ctx(0x28e14, &[0x00000000]); // CB_COLOR7_INFO
+    ib.ctx(0x28044, &[0x00000000]); // DB_STENCIL_INFO
+    ib.ctx(0x28000, &[0x00000000]); // DB_RENDER_CONTROL
+    ib.ctx(0x28010, &[0x08000000]); // DB_RENDER_OVERRIDE2
+    ib.ctx(0x28754, &[0x00000005, 0x00000006, 0x00000000]); // SX_PS_DOWNCONVERT SX_BLEND_OPT_EPSILON SX_BLEND_OPT_CONTROL
+    ib.ctx(0x28004, &[0x00000000]); // DB_COUNT_CONTROL
+    ib.ctx(0x28c44, &[0x19fc0130]); // PA_SC_BINNER_CNTL_0
+    ib.sh_gfx(0x0b320, &[es_lo]); // SPI_SHADER_PGM_LO_ES
+    ib.sh_gfx(0x0b228, &[0x022c0002, 0x00000004]); // SPI_SHADER_PGM_RSRC1_GS SPI_SHADER_PGM_RSRC2_GS
+    ib.sh_gfx(0x0b204, &[0x023f0001]); // SPI_SHADER_PGM_RSRC4_GS
+    ib.ctx(0x2881c, &[0x00000000]); // PA_CL_VS_OUT_CNTL
+    ib.ctx(0x28b90, &[0x00000004]); // VGT_GS_INSTANCE_CNT
+    ib.ctx(0x28a84, &[0x00000000]); // VGT_PRIMITIVEID_EN
+    ib.ctx(0x28708, &[0x00000001, 0x00000004]); // SPI_SHADER_IDX_FORMAT SPI_SHADER_POS_FORMAT
+    ib.ctx(0x286c4, &[0x00000000]); // SPI_VS_OUT_CONFIG
+    ib.ctx(0x287fc, &[0x00000080]); // GE_MAX_OUTPUT_PER_SUBGROUP
+    ib.ctx(0x28b4c, &[0x00000001]); // GE_NGG_SUBGRP_CNTL
+    ib.uconfig(0x3096c, &[0x1f810080]); // GE_CNTL
+    ib.sh_gfx(0x0b21c, &[0x003ffffd]); // SPI_SHADER_PGM_RSRC3_GS
+    ib.uconfig(0x30980, &[0x000001ff]); // GE_PC_ALLOC
+    ib.sh_gfx(0x0b234, &[0x00000000]); // SPI_SHADER_USER_DATA_GS_1
+    ib.sh_gfx(0x0b020, &[ps_lo, ps_hi, 0x022cc002, 0x00000004]); // SPI_SHADER_PGM_LO_PS..
+    ib.sh_gfx(0x0b004, &[0x00030000]); // SPI_SHADER_PGM_RSRC4_PS
+    ib.ctx(0x286d0, &[0x00000002]); // SPI_PS_INPUT_ADDR
+    ib.ctx(0x286d8, &[0x00000001]); // SPI_PS_IN_CONTROL
+    ib.ctx(0x28644, &[0x00000000]); // SPI_PS_INPUT_CNTL_0
+    ib.ctx(0x28b54, &[0x06012010]); // VGT_SHADER_STAGES_EN
+    ib.ctx(0x28a98, &[0x00000040]); // VGT_DRAW_PAYLOAD_CNTL
+    ib.ctx(0x2823c, &[0x0000000f]); // CB_SHADER_MASK
+    ib.ctx(0x28710, &[0x00000000, 0x00000004]); // SPI_SHADER_Z_FORMAT SPI_SHADER_COL_FORMAT
+    ib.ctx(0x28be8, &[0x44800000, 0x3f800000, 0x44800000, 0x3f800000]); // PA_CL_GB_VERT_CLIP_ADJ..
+    ib.ctx(0x28234, &[0x00020002]); // PA_SU_HARDWARE_SCREEN_OFFSET
+    ib.ctx(0x2880c, &[0x00000010]); // DB_SHADER_CONTROL
+    ib.ctx(0x2820c, &[0x0000ffff]); // PA_SC_CLIPRECT_RULE
+    ib.ctx(0x2843c, &[0x42000000, 0x42000000, 0x42000000, 0x42000000, 0x3f800000, 0x00000000]); // PA_CL_VPORT_XSCALE..
+    ib.ctx(0x282d0, &[0x00000000, 0x3f800000]); // PA_SC_VPORT_ZMIN_0 PA_SC_VPORT_ZMAX_0
+    ib.ctx(0x2800c, &[0x00000000]); // DB_RENDER_OVERRIDE
+    ib.ctx(0x28250, &[0x80000000, 0x00400040]); // PA_SC_VPORT_SCISSOR_0_TL PA_SC_VPORT_SCISSOR_0_BR
+    ib.uconfig_index(0x30908, 1, 0x00000004); // VGT_PRIMITIVE_TYPE
+    ib.uconfig(0x30998, &[0x00000002]); // VGT_GS_OUT_PRIM_TYPE
+    ib.ctx(0x28a08, &[0x00000008]); // PA_SU_LINE_CNTL
+    ib.ctx(0x28a0c, &[0x40ff0000]); // PA_SC_LINE_STIPPLE
+    ib.ctx(0x28bdc, &[0x00000000]); // PA_SC_LINE_CNTL
+    ib.ctx(0x28810, &[0x01080000]); // PA_CL_CLIP_CNTL
+    ib.ctx(0x28814, &[0x00000240]); // PA_SU_SC_MODE_CNTL
+    ib.ctx(0x28b7c, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // PA_SU_POLY_OFFSET_CLAMP..
+    ib.ctx(0x28b78, &[0x00000000]); // PA_SU_POLY_OFFSET_DB_FMT_CNTL
+    ib.ctx(0x28800, &[0x00700770]); // DB_DEPTH_CONTROL
+    ib.ctx(0x28780, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // CB_BLEND0_CONTROL..
+    ib.ctx(0x28760, &[0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600]); // SX_MRT0_BLEND_OPT..
+    ib.ctx(0x28238, &[0x0000000f]); // CB_TARGET_MASK
+    ib.ctx(0x28808, &[0x00cc0010]); // CB_COLOR_CONTROL
+    ib.ctx(0x28c38, &[0xffffffff, 0xffffffff]); // PA_SC_AA_MASK_X0Y0_X1Y0 PA_SC_AA_MASK_X0Y1_X1Y1
+    ib.ctx(0x28be0, &[0x00000000]); // PA_SC_AA_CONFIG
+    ib.ctx(0x28a48, &[0x00000022]); // PA_SC_MODE_CNTL_0
+    ib.ctx(0x28b70, &[0x00018700]); // DB_ALPHA_TO_MASK
+    ib.ctx(0x28804, &[0x00130000]); // DB_EQAA
+    ib.ctx(0x28c4c, &[0x00100000]); // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL
+    ib.ctx(0x28040, &[0x00000000]); // DB_Z_INFO
+    ib.uconfig(0x3098c, &[0x00000000]); // GE_VRS_RATE
+    ib.ctx(0x28848, &[0x00000000]); // PA_CL_VRS_CNTL
+    ib.ctx(0x28bf8, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0
+    ib.ctx(0x28c08, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0
+    ib.ctx(0x28c18, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0
+    ib.ctx(0x28c28, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0
+    ib.ctx(0x2882c, &[0xc0000000]); // PA_SU_PRIM_FILTER_CNTL
+    ib.ctx(0x28bd4, &[0x00000000, 0x00000000]); // PA_SC_CENTROID_PRIORITY_0 PA_SC_CENTROID_PRIORITY_1
+    ib.ctx(0x286e0, &[0x00000000]); // SPI_BARYC_CNTL
+    ib.ctx(0x28a4c, &[0x760201bc]); // PA_SC_MODE_CNTL_1
+    ib.ctx(0x283d0, &[0x00000000]); // PA_SC_VRS_OVERRIDE_CNTL
+    ib.ctx(0x286cc, &[0x00000002]); // SPI_PS_INPUT_ENA
+    ib.sh_gfx(0x0b230, &[0x00000000]); // SPI_SHADER_USER_DATA_GS_0
+    ib.draw_auto(3, 1);
+    ib.w.extend_from_slice(&[pkt3(0x46, 0), 0x0000002e]); // EVENT_WRITE
+    ib.w.extend_from_slice(&[pkt3(0x49, 6), 0x8040052d, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // RELEASE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x58, 6), 0x00022000, 0xffffffff, 0x01ffffff, 0x00000000, 0x00000000, 0x80000000, 0x00010000]); // ACQUIRE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x42, 0), 0x00000000]); // PFP_SYNC_ME
+}
+
+/// The per-draw values `des8917_state` takes.
+struct Draw8917 {
+    es_rsrc1: u32,
+    es_rsrc2: u32,
+    ps_rsrc1: u32,
+    ps_rsrc2: u32,
+    es_user: [u32; 12],
+    ps_user: [u32; 4],
+    viewport: [u32; 6],
+    cb_info: u32,
+    cb_attrib2: u32,
+    count: u32,
+}
+
+/// G3a (DESIGN.md §9.1): DeS capture draw #8917 (capture-2809, a 273x78 rectangle in a 1920x540 RGBA16F
+/// target) run natively. NATIVE's lifted ES (NGG, GS_ALLOC_REQ, attribute ring through user SGPRs
+/// 8..11) and PS from the guest programs; the guest's input buffers at their guest addresses through
+/// the VM manager (GTASPEED's draw-8917-input.json payloads); RADV's gfx1151 NGG state for a 1920x540
+/// R16G16B16A16_SFLOAT target (g1/big.ib.txt) in the guest's NGG mode (VGT_SHADER_STAGES_EN 0x2002000:
+/// passthrough that still sends GS_ALLOC_REQ; GE_CNTL 64/64) with the guest's viewport, user data and
+/// program resources. (17:58Z: non-passthrough with 2-wave subgroups hung the ring: v0 then holds raw
+/// vertex indices and every wave sends its own GS_ALLOC_REQ.) The target starts as a sentinel; the guest draw writes
+/// zeros, so exactly the 273x78 rectangle must become zero and nothing else may change (the CPU
+/// geometry from the captured vertices; a translated-path reference replaces this with G2).
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_des_draw_8917() {
+    des_draw_8917("000000000000000000000000000000000000000000000000", [0; 8], des8917_state);
+}
+
+/// G3b: draw 8917 with the host state from the re-emitter (pm4::reemit), not RADV: the captured
+/// guest register set of the draw (tests/data/des-2809-regset15.txt, DS_CAPTURE_REGS) converted
+/// through the register map, over CLEAR_STATE and the preamble. The backend overlays only what it
+/// owns: the lifted programs and their resources, user data (host V#s, attribute ring), the
+/// colour target redirected to a linear 1920x540 shadow, depth and the other colour targets off.
+/// The guest blends ONE/ZERO, so the expected pixels are the same as G3a's.
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_des_draw_8917_reemit() {
+    des_draw_8917("000000000000000000000000000000000000000000000000", [0; 8], des8917_reemitted);
+}
+
+/// G3b with the colour attribute (as gfx_des_draw_8917_colour).
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_des_draw_8917_reemit_colour() {
+    let half = |v: f32| f16_rtz(v).to_le_bytes();
+    let c = [16f32, 32.0, 64.0, 128.0].map(|x| x / 255.0);
+    let want: Vec<u8> = c.iter().flat_map(|&v| half(v)).collect();
+    des_draw_8917(&"10204080".repeat(6), want.try_into().unwrap(), des8917_reemitted);
+}
+
+fn des8917_reemitted(ib: &mut Ib, a: &TriAddrs, d: &Draw8917) {
+    des8917_reemitted_at(ib, a, d, 0x0100_0000); // linear, RESOURCE_TYPE 2D
+}
+
+/// The re-emitted draw with the colour target's CB_COLOR0_ATTRIB3 (its swizzle mode).
+fn des8917_reemitted_at(ib: &mut Ib, a: &TriAddrs, d: &Draw8917, attrib3: u32) {
+    use backend_amd::pm4::{pkt3, reemit};
+    let guest = reemit::parse_regset(include_str!("data/des-2809-regset15.txt"), 15).expect("regset 15");
+    let (mut s, r) = reemit::State::from_guest(guest);
+    eprintln!("reemit: {} host writes, {} dropped, {} compute, unknown {:x?}, lost {:x?}", r.written, r.dropped, r.compute, r.unknown, r.lost);
+    // The backend-owned part: lifted programs and user data, colour target 0 as the shadow (the
+    // guest's INFO and size stay), the other targets and depth off.
+    let es = reemit::Program { va: (a.es_lo as u64) << 8, rsrc1: d.es_rsrc1, rsrc2: d.es_rsrc2, user: d.es_user.to_vec() };
+    let ps = reemit::Program { va: (a.ps_lo as u64) << 8 | (a.ps_hi as u64) << 40, rsrc1: d.ps_rsrc1, rsrc2: d.ps_rsrc2, user: d.ps_user.to_vec() };
+    let mut targets = [None; 8];
+    targets[0] = Some(reemit::ColorTarget { va: (a.cb_lo as u64) << 8 | (a.cb_hi as u64) << 40, attrib3 });
+    s.overlay(&es, &ps, &targets);
+    assert_eq!(s.regs[&0x28ec0], d.cb_attrib2, "guest target size");
+    for (a, want) in [(0x2843c, d.viewport[0]), (0x28444, d.viewport[2]), (0x3096c, 0x1f80_8040), (0x28b54, 0x0201_2010)] {
+        assert_eq!(s.regs.get(&a), Some(&want), "{a:#x}");
+    }
+    s.emit(ib);
+    ib.draw_auto(d.count, 1);
+    ib.w.extend_from_slice(&[pkt3(0x46, 0), 0x0000002e]); // EVENT_WRITE
+    ib.w.extend_from_slice(&[pkt3(0x49, 6), 0x8040052d, 0, 0, 0, 0, 0, 0]); // RELEASE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x58, 6), 0x00022000, 0xffffffff, 0x01ffffff, 0, 0, 0x80000000, 0x00010000]); // ACQUIRE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x42, 0), 0]); // PFP_SYNC_ME
+}
+
+/// Draw 8917 with every vertex's colour attribute 0x80402010 (8_8_8_8_UNORM: 16, 32, 64, 128 / 255),
+/// the same for all six vertices, so interpolation gives it exactly: the PS multiplies RGB by the
+/// constant 1.0 and exports RGBA as f16 with round-toward-zero (v_cvt_pk_rtz_f16_f32). Exercises the
+/// lifted attribute-ring store and the PS interpolation, which the captured zero colour does not.
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_des_draw_8917_colour() {
+    let half = |v: f32| f16_rtz(v).to_le_bytes();
+    let c = [16f32, 32.0, 64.0, 128.0].map(|x| x / 255.0);
+    let want: Vec<u8> = c.iter().flat_map(|&v| half(v)).collect();
+    des_draw_8917(&"10204080".repeat(6), want.try_into().unwrap(), des8917_state);
+}
+
+/// G3c (DESIGN.md §9.4 proposal A): draw 8917 rendered natively into a **Vulkan image**, as native
+/// draws would render into the translated path's host images. RADV creates a 1920x540 RGBA16F image
+/// with an explicit DRM format modifier (64KB_R_X, gfx11, no DCC: a layout the modifier fixes, no
+/// bank swizzle), clears it to the sentinel and exports its memory as a dma-buf; backend-amd imports
+/// it (ImportedBuf) and renders the draw with the re-emitted guest state, the colour target
+/// described as the host image (swizzle mode 27). Vulkan then copies the image to a linear buffer,
+/// and the exact rectangle must appear (zero, or the colour variant), nothing else. The inputs sit
+/// in a plain buffer with the V# bases relocated (the v6 programs take every V# from user data).
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_des_draw_8917_vkimage() {
+    des_draw_8917_vkimage("10204080".repeat(6).as_str(), true, false);
+}
+
+/// G3c with GPU-side sync instead of CPU waits between the APIs: the Vulkan clear signals a timeline
+/// semaphore (exported as a drm syncobj, imported by backend-amd), the native submit waits on it and
+/// signals its queue's timeline syncobj (exported, imported by Vulkan as a timeline semaphore), and
+/// the Vulkan copy waits on that point. The CPU waits only for the copy at the end.
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_des_draw_8917_vkimage_sync() {
+    des_draw_8917_vkimage("10204080".repeat(6).as_str(), true, true);
+}
+
+fn des_draw_8917_vkimage(attr_hex: &str, colour: bool, gpu_sync: bool) {
+    use ash::{ext, khr};
+    use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
+    use backend_amd::queue::ImportedBuf;
+    let radv = radv_with(&[khr::external_memory_fd::NAME, ext::external_memory_dma_buf::NAME, ext::image_drm_format_modifier::NAME, khr::external_semaphore_fd::NAME]);
+    let (vkd, inst) = (&radv.device, &radv.instance);
+    let fmt = vk::Format::R16G16B16A16_SFLOAT;
+    let (w, h, bpp) = (1920u32, 540u32, 8u64);
+    // The modifier: AMD vendor (2 << 56), TILE_VERSION gfx11 (4), TILE 64KB_R_X (27), no DCC (bit 13).
+    let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
+    unsafe { inst.get_physical_device_format_properties2(radv.pd, fmt, &mut vk::FormatProperties2::default().push_next(&mut list)) };
+    let mut props = vec![vk::DrmFormatModifierPropertiesEXT::default(); list.drm_format_modifier_count as usize];
+    let mut list = vk::DrmFormatModifierPropertiesListEXT::default().drm_format_modifier_properties(&mut props);
+    unsafe { inst.get_physical_device_format_properties2(radv.pd, fmt, &mut vk::FormatProperties2::default().push_next(&mut list)) };
+    let mods: Vec<u64> = props.iter().map(|p| p.drm_format_modifier).collect();
+    let m = *mods.iter().find(|&&m| m >> 56 == 2 && m & 0xff == 4 && (m >> 8) & 0x1f == 27 && (m >> 13) & 1 == 0).unwrap_or_else(|| panic!("no 64KB_R_X non-DCC modifier in {mods:x?}"));
+    eprintln!("modifier {m:#x} (of {} for RGBA16F)", mods.len());
+    let mods1 = [m];
+    let mut ext_img = vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut mod_list = vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&mods1);
+    let image = unsafe {
+        vkd.create_image(
+            &vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(fmt)
+                .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
+                .push_next(&mut ext_img)
+                .push_next(&mut mod_list),
+            None,
+        )
+    }
+    .expect("modifier image");
+    let req = unsafe { vkd.get_image_memory_requirements(image) };
+    let mem_type = req.memory_type_bits.trailing_zeros();
+    let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let memory = unsafe { vkd.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mem_type).push_next(&mut export).push_next(&mut dedicated), None) }.unwrap();
+    unsafe { vkd.bind_image_memory(image, memory, 0) }.unwrap();
+    let layout = unsafe { vkd.get_image_subresource_layout(image, vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::MEMORY_PLANE_0_EXT, mip_level: 0, array_layer: 0 }) };
+    eprintln!("image: {} bytes, plane 0 offset {} row pitch {} size {}", req.size, layout.offset, layout.row_pitch, layout.size);
+
+    // Vulkan: clear to the sentinel (half 1, 2, 3, 4), then hand the image to the native draw.
+    let pool = unsafe { vkd.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(0), None) }.unwrap();
+    let vq = unsafe { vkd.get_device_queue(0, 0) };
+    let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+    // Vulkan submit, optionally waiting on and signalling timeline semaphores; waits idle after
+    // unless `gpu_sync` (then only the last submit is waited for, by the caller).
+    let run_sync = |record: &dyn Fn(vk::CommandBuffer), wait: Option<(vk::Semaphore, u64)>, signal: Option<(vk::Semaphore, u64)>| unsafe {
+        let cb = vkd.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
+        vkd.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).unwrap();
+        record(cb);
+        vkd.end_command_buffer(cb).unwrap();
+        let (ws, wv): (Vec<_>, Vec<_>) = wait.into_iter().unzip();
+        let (ss, sv): (Vec<_>, Vec<_>) = signal.into_iter().unzip();
+        let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; ws.len()];
+        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
+        let cbs = [cb];
+        let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws).wait_dst_stage_mask(&stages).signal_semaphores(&ss).push_next(&mut tl);
+        vkd.queue_submit(vq, &[si], vk::Fence::null()).unwrap();
+        if !gpu_sync {
+            vkd.queue_wait_idle(vq).unwrap();
+        }
+    };
+    let sem_fd = khr::external_semaphore_fd::Device::new(inst, vkd);
+    let timeline = |export: bool| unsafe {
+        let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+        let mut ex = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+        let mut ci = vk::SemaphoreCreateInfo::default().push_next(&mut ty);
+        if export {
+            ci = ci.push_next(&mut ex);
+        }
+        vkd.create_semaphore(&ci, None).unwrap()
+    };
+    let cleared = timeline(true);
+    let barrier = |cb: vk::CommandBuffer, old: vk::ImageLayout, new: vk::ImageLayout| unsafe {
+        let b = vk::ImageMemoryBarrier::default()
+            .image(image)
+            .subresource_range(range)
+            .old_layout(old)
+            .new_layout(new)
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+        vkd.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
+    };
+    run_sync(
+        &|cb| unsafe {
+            barrier(cb, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            vkd.cmd_clear_color_image(cb, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [1.0, 2.0, 3.0, 4.0] }, &[range]);
+            barrier(cb, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+        },
+        None,
+        Some((cleared, 1)),
+    );
+    let fd = unsafe { khr::external_memory_fd::Device::new(inst, vkd).get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)) }.expect("dma-buf");
+
+    // Native: import, then the draw with the re-emitted state and the target as the host image.
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    let img = ImportedBuf::import(&dev, fd).expect("import");
+    unsafe { libc::close(fd) };
+    let census = "/data/games/wt/native-session/graphics/census/des";
+    let es = std::fs::read(format!("{census}/es/3fbf65ee5974eae50e8a275c99c2b25f46d2a746019f405cb2a6b1bb14f83608/gfx1151-v6.bin")).expect("ES");
+    let ps = std::fs::read(format!("{census}/ps/ede58826b70e8a26935b26aabf05b447d1f8ea149b94a716c1403bbdff7e907d/gfx1151-v6.bin")).expect("PS");
+    let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
+    code.write(0, &es);
+    code.write(es.len() as u64, &[0x00, 0x00, 0x9f, 0xbf].repeat(64));
+    code.write(0x1000, &ps);
+    code.write(0x1000 + ps.len() as u64, &[0x00, 0x00, 0x9f, 0xbf].repeat(64));
+    let ring = GpuBuf::new(&dev, ATTR_RING_BYTES.next_multiple_of(2 << 20), false, false).unwrap();
+    // Inputs: positions at +0, attributes at +0x100, the PS constant at +0x200 of a plain buffer.
+    let inputs = GpuBuf::new(&dev, 64 << 10, false, false).unwrap();
+    let hex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
+    inputs.write(0, &hex("000080bf610b363f00000000000080bf0000803f00000000333337bf610b363f00000000333337bf0000803f00000000333337bf610b363f00000000000080bf0000803f00000000"));
+    inputs.write(0x100, &hex(attr_hex));
+    inputs.write(0x200, &hex("0000803f000000000000000000000000"));
+    let label = GpuBuf::new(&dev, 64 << 10, false, false).unwrap();
+    let vsharp = |va: u64, w1: u32| [va as u32, (w1 & !0xffff) | (va >> 32) as u32 & 0xffff];
+    let (p0, p1, k) = (vsharp(inputs.va, 786436), vsharp(inputs.va + 0x100, 262148), vsharp(inputs.va + 0x200, 1048579));
+    let mut ring_desc = attr_ring_descriptor(ring.va, ATTR_RING_BYTES as u32);
+    ring_desc[1] |= 16 << 16;
+    let granule = |v: u32| (v.max(1) - 1) / 4;
+    let d = Draw8917 {
+        es_rsrc1: (0x622c0082 & !0x3f) | granule(14),
+        es_rsrc2: (0x00030010 & !0x3e) | (12 << 1),
+        ps_rsrc1: (0x022c0001 & !0x3f) | granule(7),
+        ps_rsrc2: 0x8,
+        es_user: [p0[0], p0[1], 3072, 246700, p1[0], p1[1], 3072, 176044, ring_desc[0], ring_desc[1], ring_desc[2], ring_desc[3]],
+        ps_user: [k[0], k[1], 1, 319404],
+        viewport: [960f32, 960.0, -270.0, 270.0, 1.0, 0.0].map(f32::to_bits),
+        cb_info: 0,
+        cb_attrib2: 0x01dfc21b,
+        count: 6,
+    };
+    let (es_va, ps_va, cb) = (code.va, code.va + 0x1000, img.va + layout.offset);
+    let a = TriAddrs { es_lo: (es_va >> 8) as u32, ps_lo: (ps_va >> 8) as u32, ps_hi: (ps_va >> 40) as u32 & 0xff, cb_lo: (cb >> 8) as u32, cb_hi: (cb >> 40) as u32 & 0xff };
+    let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).expect("gfx queue");
+    let mut ib = ib(&dev);
+    backend_amd::pm4::reemit::clear_state(&mut ib);
+    preamble_gfx11(&mut ib, code.va, ring.va);
+    ib.acquire_inv();
+    des8917_reemitted_at(&mut ib, &a, &d, 27 << 14 | 1 << 24); // COLOR_SW_MODE 64KB_R_X, RESOURCE_TYPE 2D
+    ib.release(label.va, Some(1), false, true);
+    let cleared_fd = unsafe { sem_fd.get_semaphore_fd(&vk::SemaphoreGetFdInfoKHR::default().semaphore(cleared).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)) }.expect("semaphore fd");
+    let cleared_obj = backend_amd::queue::ImportedSyncobj::import(&dev, cleared_fd).expect("import semaphore");
+    unsafe { libc::close(cleared_fd) };
+    let t = q.submit(&mut ib, &[(cleared_obj.handle, 1)], img.bo_list()).unwrap();
+    // Vulkan waits on the native queue's timeline at the draw's point.
+    let drawn = timeline(false);
+    let q_fd = q.handle().export_fd().expect("export queue syncobj");
+    unsafe { sem_fd.import_semaphore_fd(&vk::ImportSemaphoreFdInfoKHR::default().semaphore(drawn).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD).fd(q_fd)) }.expect("import queue syncobj");
+    if !gpu_sync {
+        assert!(q.wait(t.seq, Duration::from_secs(5)).unwrap(), "draw did not complete");
+        assert_eq!(label.read_u64(0) as u32, 1, "end label missing");
+    }
+
+    // Vulkan reads the image back through its own linear copy.
+    let n = (w as u64 * h as u64 * bpp) as usize;
+    let buf = unsafe { vkd.create_buffer(&vk::BufferCreateInfo::default().size(n as u64).usage(vk::BufferUsageFlags::TRANSFER_DST), None) }.unwrap();
+    let breq = unsafe { vkd.get_buffer_memory_requirements(buf) };
+    let mp = unsafe { inst.get_physical_device_memory_properties(radv.pd) };
+    let host = (0..mp.memory_type_count)
+        .find(|&i| breq.memory_type_bits >> i & 1 == 1 && mp.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT))
+        .unwrap();
+    let bmem = unsafe { vkd.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(breq.size).memory_type_index(host), None) }.unwrap();
+    unsafe { vkd.bind_buffer_memory(buf, bmem, 0) }.unwrap();
+    let copied = timeline(false);
+    run_sync(
+        &|cb| unsafe {
+            barrier(cb, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+            vkd.cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+        },
+        Some((drawn, t.seq)),
+        Some((copied, 1)),
+    );
+    if gpu_sync {
+        let sems = [copied];
+        let vals = [1u64];
+        unsafe { vkd.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 5_000_000_000) }.expect("copy did not complete");
+        assert_eq!(label.read_u64(0) as u32, 1, "end label missing");
+    }
+    assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
+    let p = unsafe { vkd.map_memory(bmem, 0, n as u64, vk::MemoryMapFlags::empty()) }.unwrap() as *const u8;
+    let got = unsafe { std::slice::from_raw_parts(p, n) };
+    let sentinel = [0x00u8, 0x3c, 0x00, 0x40, 0x00, 0x42, 0x00, 0x44];
+    let inside: [u8; 8] = if colour {
+        let c = [16f32, 32.0, 64.0, 128.0].map(|x| x / 255.0);
+        c.iter().flat_map(|&v| f16_rtz(v).to_le_bytes()).collect::<Vec<u8>>().try_into().unwrap()
+    } else {
+        [0; 8]
+    };
+    let (mut ok_in, mut wrong_in, mut changed_out, mut first_bad) = (0u64, 0u64, 0u64, None);
+    for y in 0..h as u64 {
+        for x in 0..w as u64 {
+            let px = &got[((y * w as u64 + x) * bpp) as usize..][..bpp as usize];
+            if x < 273 && y < 78 {
+                if px == inside { ok_in += 1 } else { wrong_in += 1; first_bad.get_or_insert((x, y, px.to_vec())); }
+            } else if px != sentinel {
+                changed_out += 1;
+                first_bad.get_or_insert((x, y, px.to_vec()));
+            }
+        }
+    }
+    eprintln!("DeS draw 8917 into a Vulkan image: {ok_in} of 21294 rectangle pixels {inside:02x?}, {wrong_in} not, {changed_out} changed outside (first odd: {first_bad:02x?})");
+    unsafe {
+        vkd.unmap_memory(bmem);
+        vkd.destroy_buffer(buf, None);
+        vkd.free_memory(bmem, None);
+    }
+    drop((q, img, code, ring, inputs, label, cleared_obj));
+    unsafe {
+        vkd.queue_wait_idle(vq).unwrap();
+        for sem in [cleared, drawn, copied] {
+            vkd.destroy_semaphore(sem, None);
+        }
+        vkd.destroy_command_pool(pool, None);
+        vkd.destroy_image(image, None);
+        vkd.free_memory(memory, None);
+    }
+    assert!(wrong_in == 0 && changed_out == 0 && ok_in == 21294, "draw 8917 in the Vulkan image differs from the captured geometry");
+    eprintln!("DeS draw 8917 native into a Vulkan host image, exact: PASS");
+}
+
+/// f32 -> f16 rounding toward zero (normal range; what v_cvt_pk_rtz_f16_f32 gives there).
+fn f16_rtz(v: f32) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+    assert!((1..31).contains(&exp), "f16_rtz: {v} outside the normal range");
+    sign | ((exp as u16) << 10) | ((b >> 13) & 0x3ff) as u16
+}
+
+/// Optional in-process preparation of the exact captured shader programs.
+/// Uses the original descriptor snapshots and the same guest state as G3b.
+fn prepare_des8917() -> (backend_amd::program::aco::Lifted, backend_amd::program::aco::Lifted) {
+    use backend_amd::device::GfxLevel;
+    use backend_amd::program::{aco, graphics, store};
+    use rdna::reenc::{Descriptors, DescriptorSnapshots, GraphicsLaunch, GraphicsStage, NativeGfx};
+    let input = std::env::var("DES8917_INPUT").unwrap_or_else(|_| "/data/games/wt/gta-speed-session/work/graphics-corpus-01/DeS/draw-8917-input.json".into());
+    let fixture: serde_json::Value = serde_json::from_slice(&std::fs::read(input).expect("capture input")).unwrap();
+    let regs: std::collections::HashMap<_, _> = backend_amd::pm4::reemit::parse_regset(include_str!("data/des-2809-regset15.txt"), 15).unwrap().into_iter().collect();
+    let bridge = aco::bridge().expect("graphics ACO bridge");
+    let store = store::Store::open(store::Store::default_dir());
+    let prepare = |name: &str, stage: GraphicsStage, buffers: &[Option<[u32; 4]>]| {
+        let src = &fixture["draw"]["programs"][name];
+        let n = |key: &str| src[key].as_u64().unwrap();
+        let mut bytes = std::fs::read(src["shader"].as_str().unwrap()).unwrap();
+        if let Some(i) = bytes.windows(4).position(|w| w == b"sl00") { bytes.truncate(i); }
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let launch = GraphicsLaunch { code_base: n("va"), rsrc1: n("rsrc1") as u32, rsrc2: n("rsrc2") as u32,
+            wave: n("wave") as u8, host: NativeGfx::Gfx11, stage };
+        let proof = DescriptorSnapshots { buffers, ..Default::default() };
+        let p = graphics::prepare_cached(&store, bridge, GfxLevel::Gfx11_5, &words, launch, Descriptors::Guest(proof), |r| regs.get(&r).copied().unwrap_or(0)).unwrap();
+        eprintln!("DeS8917 {name}: {:?} key {}, prepare {}us, lookup/lift {}us, {} bytes", p.source, p.key.id(), p.prepare_us, p.lookup_or_lift_us, p.program.code.len() * 4);
+        p.program
+    };
+    let es = prepare("es", GraphicsStage::Primitive, &[Some([3354804896, 786436, 3072, 304044]), Some([3354804976, 262148, 3072, 233388])]);
+    let ps = prepare("ps", GraphicsStage::Pixel, &[Some([247988112, 1048579, 1, 319404])]);
+    assert_eq!(es.attribute_ring, Some(aco::AttributeRing { user_sgpr: 8, host_user_sgprs: 12, param_exports: 1 }));
+    assert_eq!(ps.attribute_ring, None);
+    (es, ps)
+}
+
+fn des_draw_8917(attr_hex: &str, inside: [u8; 8], state: fn(&mut Ib, &TriAddrs, &Draw8917)) {
+    use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
+    let census = "/data/games/wt/native-session/graphics/census/des";
+    let es_bin = std::env::var("DES8917_ES").unwrap_or(format!("{census}/es/3fbf65ee5974eae50e8a275c99c2b25f46d2a746019f405cb2a6b1bb14f83608/gfx1151-v6.bin"));
+    let ps_bin = std::env::var("DES8917_PS").unwrap_or(format!("{census}/ps/ede58826b70e8a26935b26aabf05b447d1f8ea149b94a716c1403bbdff7e907d/gfx1151-v6.bin"));
+    let guest_prepare = std::env::var("DS_NATIVE_GFX_PREPARE").as_deref() == Ok("1");
+    let (es, ps, es_vgprs, ps_vgprs) = if guest_prepare {
+        let (es, ps) = prepare_des8917();
+        let bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        (bytes(&es.code), bytes(&ps.code), es.vgprs, ps.vgprs)
+    } else {
+        (std::fs::read(&es_bin).expect("ES binary"), std::fs::read(&ps_bin).expect("PS binary"), 14u32, 7u32)
+    };
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
+    code.write(0, &es);
+    code.write(0x1000, &ps);
+    code.write(0x1000 + ps.len() as u64, &[0x00, 0x00, 0x9f, 0xbf].repeat(64)); // s_code_end tail
+    code.write(es.len() as u64, &[0x00, 0x00, 0x9f, 0xbf].repeat(64));
+    let ring = GpuBuf::new(&dev, ATTR_RING_BYTES.next_multiple_of(2 << 20), false, false).unwrap();
+    let (w, h, bpp) = (1920u64, 540u64, 8u64);
+    let rt = GpuBuf::new(&dev, w * h * bpp + (64 << 10), false, false).unwrap();
+    let sentinel = [0x00u8, 0x3c, 0x00, 0x40, 0x00, 0x42, 0x00, 0x44]; // half 1, 2, 3, 4
+    rt.write(0, &sentinel.repeat((w * h) as usize));
+
+    // Guest memory: the three input payloads at their guest addresses (one 64 KiB mapping each).
+    let mem = Arc::new(Memfd::new(4 * MB));
+    let vm = VmManager::new(dev.clone(), mem.clone(), GUEST).expect("VM manager");
+    let inputs: [(u64, &str); 3] = [
+        (0x4c7f642a0, "000080bf610b363f00000000000080bf0000803f00000000333337bf610b363f00000000333337bf0000803f00000000333337bf610b363f00000000000080bf0000803f00000000"),
+        (0x4c7f642f0, attr_hex),
+        (0x30ec7ff90, "0000803f000000000000000000000000"),
+    ];
+    let mut off = 0u64;
+    let mut mapped: Vec<u64> = Vec::new();
+    for (va, hex) in inputs {
+        let page = va & !0xffff;
+        let base = if let Some(i) = mapped.iter().position(|&p| p == page) {
+            i as u64 * 0x10000
+        } else {
+            vm.mapped(page, 0x10000, Some((Section(0), off)), || TicketSet::EMPTY);
+            mapped.push(page);
+            off += 0x10000;
+            off - 0x10000
+        };
+        let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mem.cpu.add((base + (va - page)) as usize), bytes.len()) };
+    }
+
+    // ES user data: GTASPEED/NATIVE host V# words (gfx11 formats) in 0..7, the attribute ring V#
+    // (stride 16 x 1 parameter) in 8..11.
+    let mut ring_desc = attr_ring_descriptor(ring.va, ATTR_RING_BYTES as u32);
+    ring_desc[1] |= 16 << 16;
+    let es_user = [3354804896, 786436, 3072, if guest_prepare { 304044 } else { 246700 },
+        3354804976, 262148, 3072, if guest_prepare { 233388 } else { 176044 }, ring_desc[0], ring_desc[1], ring_desc[2], ring_desc[3]];
+    let granule = |v: u32| (v.max(1) - 1) / 4; // wave64 VGPR granule
+    let d = Draw8917 {
+        es_rsrc1: (0x622c0082 & !0x3f) | granule(es_vgprs),
+        es_rsrc2: (0x00030010 & !0x3e) | (12 << 1), // the guest's, USER_SGPR 12
+        ps_rsrc1: (0x022c0001 & !0x3f) | granule(ps_vgprs),
+        ps_rsrc2: 0x8,
+        es_user,
+        ps_user: [247988112, 1048579, 1, 319404],
+        viewport: [960f32, 960.0, -270.0, 270.0, 1.0, 0.0].map(f32::to_bits),
+        cb_info: 0x0006070c,     // RADV: R16G16B16A16_SFLOAT, linear
+        cb_attrib2: 0x01dfc21b,  // 1920x540
+        count: 6,
+    };
+    let (es_va, ps_va, cb) = (code.va, code.va + 0x1000, rt.va);
+    let a = TriAddrs { es_lo: (es_va >> 8) as u32, ps_lo: (ps_va >> 8) as u32, ps_hi: (ps_va >> 40) as u32 & 0xff, cb_lo: (cb >> 8) as u32, cb_hi: (cb >> 40) as u32 & 0xff };
+    let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).expect("gfx queue");
+    let mut ib = ib(&dev);
+    backend_amd::pm4::reemit::clear_state(&mut ib);
+    preamble_gfx11(&mut ib, code.va, ring.va);
+    ib.acquire_inv();
+    state(&mut ib, &a, &d);
+    let label = rt.va + w * h * bpp;
+    ib.release(label, Some(1), false, true);
+    let t = vm.with_bo_list(|| {}, |l| q.submit(&mut ib, &[], l)).unwrap().expect("submit");
+    assert!(q.wait(t.seq, Duration::from_secs(5)).unwrap(), "draw did not complete");
+    assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
+    assert_eq!(rt.read_u64(w * h * bpp) as u32, 1, "end label missing");
+    let got = unsafe { std::slice::from_raw_parts(rt.cpu, (w * h * bpp) as usize) };
+    if let Ok(path) = std::env::var("DES8917_REF") {
+        let reference = std::fs::read(path).expect("Vulkan reference");
+        assert_eq!(got.len(), reference.len());
+        let diff = got.iter().zip(&reference).filter(|(a,b)| a != b).count();
+        eprintln!("DeS8917 native vs Vulkan: {} bytes compared, {diff} differ", got.len());
+        assert_eq!(diff, 0);
+    }
+    let (mut zero_in, mut wrong_in, mut changed_out) = (0u64, 0u64, 0u64);
+    let mut first_bad = None;
+    for y in 0..h {
+        for x in 0..w {
+            let p = &got[((y * w + x) * bpp) as usize..][..bpp as usize];
+            if x < 273 && y < 78 {
+                if p == inside { zero_in += 1 } else { wrong_in += 1; first_bad.get_or_insert((x, y, p.to_vec())); }
+            } else if p != sentinel {
+                changed_out += 1;
+                first_bad.get_or_insert((x, y, p.to_vec()));
+            }
+        }
+    }
+    eprintln!("DeS draw 8917 native: {zero_in} of 21294 rectangle pixels {inside:02x?}, {wrong_in} not, {changed_out} changed outside (first odd: {first_bad:02x?})");
+    assert!(wrong_in == 0 && changed_out == 0 && zero_in == 21294, "draw 8917 coverage differs from the captured geometry");
+    eprintln!("DeS draw 8917 native, exact against the captured geometry: PASS");
+    drop((q, vm, code, ring, rt));
+}
+
+/// RADV's NGG draw state for a 1920x540 RGBA16F target (g1/big.ib.txt), with the guest's NGG mode
+/// (passthrough with GS_ALLOC_REQ, one wave64 per subgroup) and the draw's programs, user data,
+/// viewport and target.
+fn des8917_state(ib: &mut Ib, a: &TriAddrs, d: &Draw8917) {
+    use backend_amd::pm4::pkt3;
+    let TriAddrs { es_lo, ps_lo, ps_hi, cb_lo, cb_hi } = *a;
+    ib.ctx(0x28204, &[0x00000000, 0x021c0780]); // PA_SC_WINDOW_SCISSOR_TL PA_SC_WINDOW_SCISSOR_BR
+    ib.ctx(0x28034, &[0x021c0780]); // PA_SC_SCREEN_SCISSOR_BR
+    ib.ctx(0x28c6c, &[0x00000000, d.cb_info, 0x00000000, 0x00000448]); // CB_COLOR0_VIEW..
+    ib.ctx(0x28c60, &[cb_lo]); // CB_COLOR0_BASE
+    ib.ctx(0x28e40, &[cb_hi]); // CB_COLOR0_BASE_EXT
+    ib.ctx(0x28c94, &[0x00000000]); // CB_COLOR0_DCC_BASE
+    ib.ctx(0x28ea0, &[0x00000000]); // CB_COLOR0_DCC_BASE_EXT
+    ib.ctx(0x28ec0, &[d.cb_attrib2]); // CB_COLOR0_ATTRIB2
+    ib.ctx(0x28ee0, &[0x01000000]); // CB_COLOR0_ATTRIB3
+    ib.ctx(0x28cac, &[0x00000000]); // CB_COLOR1_INFO
+    ib.ctx(0x28ce8, &[0x00000000]); // CB_COLOR2_INFO
+    ib.ctx(0x28d24, &[0x00000000]); // CB_COLOR3_INFO
+    ib.ctx(0x28d60, &[0x00000000]); // CB_COLOR4_INFO
+    ib.ctx(0x28d9c, &[0x00000000]); // CB_COLOR5_INFO
+    ib.ctx(0x28dd8, &[0x00000000]); // CB_COLOR6_INFO
+    ib.ctx(0x28e14, &[0x00000000]); // CB_COLOR7_INFO
+    ib.ctx(0x28044, &[0x00000000]); // DB_STENCIL_INFO
+    ib.ctx(0x28000, &[0x00000000]); // DB_RENDER_CONTROL
+    ib.ctx(0x28010, &[0x08000000]); // DB_RENDER_OVERRIDE2
+    ib.ctx(0x28754, &[0x00000001, 0x00000000, 0x00000000]); // SX_PS_DOWNCONVERT SX_BLEND_OPT_EPSILON SX_BLEND_OPT_CONTROL
+    ib.ctx(0x28004, &[0x00000000]); // DB_COUNT_CONTROL
+    ib.ctx(0x28c44, &[0x19fc0120]); // PA_SC_BINNER_CNTL_0
+    ib.sh_gfx(0x0b320, &[es_lo]); // SPI_SHADER_PGM_LO_ES
+    ib.sh_gfx(0x0b228, &[d.es_rsrc1, d.es_rsrc2]); // SPI_SHADER_PGM_RSRC1_GS SPI_SHADER_PGM_RSRC2_GS
+    ib.sh_gfx(0x0b204, &[0x06e40001]); // SPI_SHADER_PGM_RSRC4_GS
+    ib.ctx(0x2881c, &[0x00000000]); // PA_CL_VS_OUT_CNTL
+    ib.ctx(0x28b90, &[0x00000004]); // VGT_GS_INSTANCE_CNT
+    ib.ctx(0x28a84, &[0x00000000]); // VGT_PRIMITIVEID_EN
+    ib.ctx(0x28708, &[0x00000001, 0x00000004]); // SPI_SHADER_IDX_FORMAT SPI_SHADER_POS_FORMAT
+    ib.ctx(0x286c4, &[0x00000000]); // SPI_VS_OUT_CONFIG
+    ib.ctx(0x287fc, &[0x00000040]); // GE_MAX_OUTPUT_PER_SUBGROUP
+    ib.ctx(0x28b4c, &[0x00000001]); // GE_NGG_SUBGRP_CNTL
+    ib.uconfig(0x3096c, &[0x1f808040 /* the guest's 64 prims, 64 verts per subgroup */]); // GE_CNTL
+    ib.sh_gfx(0x0b21c, &[0x003ffffd]); // SPI_SHADER_PGM_RSRC3_GS
+    ib.uconfig(0x30980, &[0x000003ff]); // GE_PC_ALLOC
+    ib.sh_gfx(0x0b020, &[ps_lo, ps_hi, d.ps_rsrc1, d.ps_rsrc2]); // SPI_SHADER_PGM_LO_PS..
+    ib.sh_gfx(0x0b004, &[0x00030000]); // SPI_SHADER_PGM_RSRC4_PS
+    ib.ctx(0x286d0, &[0x00000002]); // SPI_PS_INPUT_ADDR
+    ib.ctx(0x286d8, &[0x00000001]); // SPI_PS_IN_CONTROL
+    ib.ctx(0x28644, &[0x00000000]); // SPI_PS_INPUT_CNTL_0
+    ib.ctx(0x28b54, &[0x02012010 /* the guest's mode: PRIMGEN_PASSTHRU_EN, GS_ALLOC_REQ sent */]); // VGT_SHADER_STAGES_EN
+    ib.ctx(0x28a98, &[0x00000040]); // VGT_DRAW_PAYLOAD_CNTL
+    ib.ctx(0x2823c, &[0x0000000f]); // CB_SHADER_MASK
+    ib.ctx(0x28710, &[0x00000000, 0x00000004]); // SPI_SHADER_Z_FORMAT SPI_SHADER_COL_FORMAT
+    ib.ctx(0x28be8, &[0x42f29f4a, 0x3f800000, 0x42088889, 0x3f800000]); // PA_CL_GB_VERT_CLIP_ADJ..
+    ib.ctx(0x28234, &[0x0010003c]); // PA_SU_HARDWARE_SCREEN_OFFSET
+    ib.ctx(0x2880c, &[0x00000010]); // DB_SHADER_CONTROL
+    ib.ctx(0x2820c, &[0x0000ffff]); // PA_SC_CLIPRECT_RULE
+    ib.ctx(0x2843c, &d.viewport); // PA_CL_VPORT_XSCALE..
+    ib.ctx(0x282d0, &[0x00000000, 0x3f800000]); // PA_SC_VPORT_ZMIN_0 PA_SC_VPORT_ZMAX_0
+    ib.ctx(0x2800c, &[0x00000000]); // DB_RENDER_OVERRIDE
+    ib.ctx(0x28250, &[0x80000000, 0x021c0780]); // PA_SC_VPORT_SCISSOR_0_TL PA_SC_VPORT_SCISSOR_0_BR
+    ib.uconfig_index(0x30908, 1, 0x00000004); // VGT_PRIMITIVE_TYPE
+    ib.uconfig(0x30998, &[0x00000002]); // VGT_GS_OUT_PRIM_TYPE
+    ib.ctx(0x28a08, &[0x00000008]); // PA_SU_LINE_CNTL
+    ib.ctx(0x28a0c, &[0x40ff0000]); // PA_SC_LINE_STIPPLE
+    ib.ctx(0x28bdc, &[0x00000000]); // PA_SC_LINE_CNTL
+    ib.ctx(0x28810, &[0x01080000]); // PA_CL_CLIP_CNTL
+    ib.ctx(0x28814, &[0x00000240]); // PA_SU_SC_MODE_CNTL
+    ib.ctx(0x28b7c, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // PA_SU_POLY_OFFSET_CLAMP..
+    ib.ctx(0x28b78, &[0x00000000]); // PA_SU_POLY_OFFSET_DB_FMT_CNTL
+    ib.ctx(0x28800, &[0x00700770]); // DB_DEPTH_CONTROL
+    ib.ctx(0x28780, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // CB_BLEND0_CONTROL..
+    ib.ctx(0x28760, &[0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600]); // SX_MRT0_BLEND_OPT..
+    ib.ctx(0x28238, &[0x0000000f]); // CB_TARGET_MASK
+    ib.ctx(0x28808, &[0x00cc0010]); // CB_COLOR_CONTROL
+    ib.ctx(0x28c38, &[0xffffffff, 0xffffffff]); // PA_SC_AA_MASK_X0Y0_X1Y0 PA_SC_AA_MASK_X0Y1_X1Y1
+    ib.ctx(0x28be0, &[0x00000000]); // PA_SC_AA_CONFIG
+    ib.ctx(0x28a48, &[0x00000022]); // PA_SC_MODE_CNTL_0
+    ib.ctx(0x28b70, &[0x00018700]); // DB_ALPHA_TO_MASK
+    ib.ctx(0x28804, &[0x00130000]); // DB_EQAA
+    ib.ctx(0x28c4c, &[0x00100000]); // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL
+    ib.ctx(0x28040, &[0x00000000]); // DB_Z_INFO
+    ib.uconfig(0x3098c, &[0x00000000]); // GE_VRS_RATE
+    ib.ctx(0x28848, &[0x00000000]); // PA_CL_VRS_CNTL
+    ib.ctx(0x28bf8, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0
+    ib.ctx(0x28c08, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0
+    ib.ctx(0x28c18, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0
+    ib.ctx(0x28c28, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0
+    ib.ctx(0x2882c, &[0xc0000000]); // PA_SU_PRIM_FILTER_CNTL
+    ib.ctx(0x28bd4, &[0x00000000, 0x00000000]); // PA_SC_CENTROID_PRIORITY_0 PA_SC_CENTROID_PRIORITY_1
+    ib.ctx(0x286e0, &[0x00000000]); // SPI_BARYC_CNTL
+    ib.ctx(0x28a4c, &[0x760201bc]); // PA_SC_MODE_CNTL_1
+    ib.ctx(0x283d0, &[0x00000000]); // PA_SC_VRS_OVERRIDE_CNTL
+    ib.ctx(0x286cc, &[0x00000002]); // SPI_PS_INPUT_ENA
+    ib.sh_gfx(0xB230, &d.es_user); // SPI_SHADER_USER_DATA_GS_0..
+    ib.sh_gfx(0xB030, &d.ps_user); // SPI_SHADER_USER_DATA_PS_0..
+    ib.draw_auto(d.count, 1);
+    ib.w.extend_from_slice(&[pkt3(0x46, 0), 0x0000002e]); // EVENT_WRITE
+    ib.w.extend_from_slice(&[pkt3(0x49, 6), 0x8040052d, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // RELEASE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x58, 6), 0x00022000, 0xffffffff, 0x01ffffff, 0x00000000, 0x00000000, 0x80000000, 0x00010000]); // ACQUIRE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x42, 0), 0x00000000]); // PFP_SYNC_ME
+}
+
+/// Non-passthrough NGG (RADV_PERFTEST=nggc: the culling shader, GS_ALLOC_REQ and LDS) at 1920x540 with
+/// an RGBA16F target: RADV's programs and state (g1/big.ib.txt), the register set later draws build on.
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_triangle_nggc_1920() {
+    const NGG: [u32; 362] = [
+        0xbfb50003, 0xbefe01c1, 0x8b04ff02, 0x7c000000, 0x99070380, 0x4a040a08, 0x7e06d700, 0x32000090, 0x9806808b,
+        0x941007c1, 0x8b06060a, 0x30080481, 0x36040482, 0xbf870122, 0x36080882, 0xd5850002, 0x0a010102, 0xd5850004,
+        0x0a010104, 0x060e04f3, 0xbf870002, 0x060c08f3, 0xbfa10108, 0x9304ff03, 0x00040018, 0xbf870499, 0x84068604,
+        0xd71f0002, 0x02000cc1, 0xbf870091, 0xd7200002, 0x020204c1, 0x1608049c, 0xbefe0110, 0x7e1002f2, 0x7e120280,
+        0xd8340010, 0x00000804, 0xd8380201, 0x00070604, 0xd8780014, 0x00000904, 0xbf88ffe3, 0xbfbd0000, 0x84068803,
+        0xbf870499, 0x947e06c1, 0xbe86017e, 0xbfa50081, 0x1606069c, 0x1600009c, 0xd6590001, 0x0202029c, 0xd8d80010,
+        0x08000003, 0xd8d80010, 0x09000000, 0xd8d80010, 0x0a000001, 0xd8dc0201, 0x0c000003, 0xd8dc0201, 0x0e000000,
+        0xd8dc0201, 0x10000001, 0xbf0d800a, 0xbf8704a9, 0x989280c1, 0xbf0d810a, 0x989480c1, 0xbf0d820a, 0xbf870009,
+        0x989680c1, 0xbf89fc57, 0x7c281080, 0xbf89fc47, 0xd4140018, 0x02021280, 0xbf89fc37, 0xd61c0009, 0x04221509,
+        0xbf89fc17, 0x08161b0f, 0x08241d0c, 0xbf89fc07, 0x08261910, 0x0828230d, 0x8d9a6a18, 0x8c986a18, 0x7c281480,
+        0x10261713, 0x8d9a1a6a, 0x8c98186a, 0x7c2c1280, 0xd6130012, 0x244e2912, 0xbf870091, 0xd5010012, 0x406a2512,
+        0xd411001a, 0x02022480, 0x9096161a, 0xbf8704a9, 0x8b921216, 0x91941614, 0x8c921412, 0xd4120014, 0x02022480,
+        0x8c921412, 0xd4140214, 0x020224ff, 0x7f800000, 0x8b921412, 0xbf870499, 0x8f92126a, 0xbe922112, 0xbfa50037,
+        0xd6190008, 0x0432210e, 0xd61c000e, 0x0432210e, 0xd6190009, 0x0436230f, 0xd61c000f, 0x0436230f, 0xbf870122,
+        0x20161308, 0x1e141f0e, 0xd4110014, 0x020216f2, 0x7c2814f3, 0x8c946a14, 0xbf0d830a, 0xbfa1001b, 0xd6130008,
+        0x0036100b, 0xd613000e, 0x00361c0b, 0x860a980a, 0xd6130009, 0x003a120c, 0xd613000f, 0x003a1e0c, 0xd71c000a,
+        0x020014f2, 0xbf870241, 0x08101508, 0x061c150e, 0x08121509, 0x061e150f, 0x7e104708, 0x7e1c470e, 0x7e124709,
+        0x7e1e470f, 0xbf870113, 0x7c241d08, 0xd412000a, 0x02021f09, 0x8c8a0a6a, 0xbf870009, 0x8c940a14, 0xbf870499,
+        0x928a1418, 0xbe8c210a, 0x7e100281, 0xd8780014, 0x00000803, 0xd8780014, 0x00000800, 0xd8780014, 0x00000801,
+        0xbefe010c, 0xbf870009, 0x8b8a7e0a, 0xbefe0112, 0x4a020284, 0x4a060684, 0x4a000084, 0x8b8a7e0a, 0xbf88ffe3,
+        0xbfbd0000, 0xbefe0110, 0xd8e80014, 0x08000004, 0xbf89fc07, 0x7c8a1080, 0x8b8c7e6a, 0xbefe0181, 0xbe89190c,
+        0x7e120204, 0x7e100209, 0xd8780000, 0x00000809, 0xbf88ffe3, 0xbfbd0000, 0x7e140280, 0xd8d80000, 0x0a00000a,
+        0xbefe01c1, 0xd71f0008, 0x020100c1, 0xbf870091, 0xd7200008, 0x020210c1, 0xd60a0008, 0x02619108, 0xbf89fc07,
+        0xd65b000a, 0x0201010a, 0xbf870092, 0xd5190008, 0x0201ff08, 0x01010101, 0xcc17400a, 0x1a02110a, 0xbf870001,
+        0xd760000e, 0x0200090a, 0x818e090e, 0x850f9c03, 0xd71f0009, 0x02001c0c, 0x800fc10f, 0x9302ff02, 0x00090016,
+        0xd760000f, 0x02001f0a, 0xd7200009, 0x0202120d, 0xbf00800f, 0xbf870009, 0x989080c1, 0x98020280, 0x91861006,
+        0xbf008004, 0xbfa10004, 0x84028c02, 0xbf870499, 0x8c7d0f02, 0xbfb60009, 0xbefe010c, 0xbfa5000f, 0xd6440008,
+        0x03fe1308, 0x07060500, 0xd72c0009, 0x0202129c, 0x7e1402f2, 0x7e160280, 0xd8780015, 0x00000804, 0xd8380201,
+        0x00070609, 0xd8380403, 0x000a0b09, 0xd8340018, 0x00000509, 0xbefe01c1, 0xbf88ffe3, 0xbfbd0000, 0x7d88040f,
+        0xbe90017e, 0xbfa50004, 0xd8dc0201, 0x06000004, 0xd8d80018, 0x05000004, 0xbefe010a, 0xbfa5000d, 0xd8e80011,
+        0x03000003, 0xd8e80011, 0x00000000, 0xd8e80011, 0x01000001, 0xbf89fc17, 0xd6560000, 0x040d1500, 0xbf89fc07,
+        0xbf870001, 0xd6560001, 0x04012901, 0x91fe7ec1, 0x7e0202ff, 0x80000000, 0xbefe01c1, 0xbfa00013, 0x8b04ff03,
+        0x0f000000, 0xbfa20009, 0x9304ff02, 0x00090016, 0xbf8704a9, 0x84048c04, 0x9302ff02, 0x0009000c, 0x8c7d0204,
+        0xbf870009, 0xbfb60009, 0xd6560000, 0x040d1500, 0x84028803, 0xbf870099, 0x940602c1, 0xd6560001, 0x04012901,
+        0xbe821910, 0xbf89fc07, 0x4a0a0a08, 0xbefe0106, 0xbfa50007, 0xf8000941, 0x80808001, 0xbfb50000, 0xbd7c0000,
+        0xbf800000, 0xbf800000, 0xbfb50002, 0xbe81108e, 0xf4080200, 0xf80000a0, 0x80028702, 0xbf870499, 0x8b02c802,
+        0x99020280, 0xbf89fff0, 0xbf870009, 0x947e02c1, 0xbfa50016, 0x9303ff03, 0x00040018, 0x30020a81, 0x360a0a82,
+        0x84038603, 0x8b05ff05, 0x00007fff, 0xd71f0000, 0x020006c1, 0x36020282, 0x84058905, 0xd5850009, 0x1a010105,
+        0xbf870003, 0xd7200000, 0x020200c1, 0xd5850008, 0x1a010101, 0xbf89fc07, 0xbe891294, 0xe0740000, 0x05820800,
+        0xbefe0110, 0xbfa50008, 0x7e000280, 0x7e0202f2, 0xbc7c0000, 0xf80008cf, 0x01000706, 0xbfb50000, 0xbf800000,
+        0xbf800000, 0xbfb00000,
+    ];
+    const PS: [u32; 24] = [
+        0xbfb50002, 0xbefe1d7e, 0xbefd0002, 0xce0f0102, 0xce0f0003, 0x7e0802ff, 0x3c003400, 0xcd000105, 0x040a0102,
+        0xcd000000, 0x040e0103, 0xbf870002, 0xcc220006, 0x041602fa, 0xff04aa02, 0xcc210006, 0x040202fa, 0xff04aa03,
+        0xf8000803, 0x80800406, 0xbfb50000, 0xbf800000, 0xbf800000, 0xbfb00000,
+    ];
+    let got = run_triangle_at(&NGG, &PS, tri_state_nggc_1920, 1920, 540, 8);
+    check_triangle("non-passthrough NGG, 1920x540 RGBA16F", &got, None);
+}
+
+/// RADV's draw registers for the nggc 1920x540 RGBA16F triangle (g1/genmain.py big.ib.txt.regs.json).
+fn tri_state_nggc_1920(ib: &mut Ib, a: &TriAddrs) {
+    use backend_amd::pm4::pkt3;
+    let TriAddrs { es_lo, ps_lo, ps_hi, cb_lo, cb_hi } = *a;
+    ib.ctx(0x28204, &[0x00000000, 0x021c0780]); // PA_SC_WINDOW_SCISSOR_TL PA_SC_WINDOW_SCISSOR_BR
+    ib.ctx(0x28034, &[0x021c0780]); // PA_SC_SCREEN_SCISSOR_BR
+    ib.ctx(0x28c6c, &[0x00000000, 0x0006070c, 0x00000000, 0x00000448]); // CB_COLOR0_VIEW..
+    ib.ctx(0x28c60, &[cb_lo]); // CB_COLOR0_BASE
+    ib.ctx(0x28e40, &[cb_hi]); // CB_COLOR0_BASE_EXT
+    ib.ctx(0x28c94, &[0x00000000]); // CB_COLOR0_DCC_BASE
+    ib.ctx(0x28ea0, &[0x00000000]); // CB_COLOR0_DCC_BASE_EXT
+    ib.ctx(0x28ec0, &[0x01dfc21b]); // CB_COLOR0_ATTRIB2
+    ib.ctx(0x28ee0, &[0x01000000]); // CB_COLOR0_ATTRIB3
+    ib.ctx(0x28cac, &[0x00000000]); // CB_COLOR1_INFO
+    ib.ctx(0x28ce8, &[0x00000000]); // CB_COLOR2_INFO
+    ib.ctx(0x28d24, &[0x00000000]); // CB_COLOR3_INFO
+    ib.ctx(0x28d60, &[0x00000000]); // CB_COLOR4_INFO
+    ib.ctx(0x28d9c, &[0x00000000]); // CB_COLOR5_INFO
+    ib.ctx(0x28dd8, &[0x00000000]); // CB_COLOR6_INFO
+    ib.ctx(0x28e14, &[0x00000000]); // CB_COLOR7_INFO
+    ib.ctx(0x28044, &[0x00000000]); // DB_STENCIL_INFO
+    ib.ctx(0x28000, &[0x00000000]); // DB_RENDER_CONTROL
+    ib.ctx(0x28010, &[0x08000000]); // DB_RENDER_OVERRIDE2
+    ib.ctx(0x28754, &[0x00000001, 0x00000000, 0x00000000]); // SX_PS_DOWNCONVERT SX_BLEND_OPT_EPSILON SX_BLEND_OPT_CONTROL
+    ib.ctx(0x28004, &[0x00000000]); // DB_COUNT_CONTROL
+    ib.ctx(0x28c44, &[0x19fc0120]); // PA_SC_BINNER_CNTL_0
+    ib.sh_gfx(0x0b320, &[es_lo]); // SPI_SHADER_PGM_LO_ES
+    ib.sh_gfx(0x0b228, &[0x222c0005, 0x0040000e]); // SPI_SHADER_PGM_RSRC1_GS SPI_SHADER_PGM_RSRC2_GS
+    ib.sh_gfx(0x0b204, &[0x06e40001]); // SPI_SHADER_PGM_RSRC4_GS
+    ib.ctx(0x2881c, &[0x00000000]); // PA_CL_VS_OUT_CNTL
+    ib.ctx(0x28b90, &[0x00000004]); // VGT_GS_INSTANCE_CNT
+    ib.ctx(0x28a84, &[0x00000000]); // VGT_PRIMITIVEID_EN
+    ib.ctx(0x28708, &[0x00000001, 0x00000004]); // SPI_SHADER_IDX_FORMAT SPI_SHADER_POS_FORMAT
+    ib.ctx(0x286c4, &[0x00000000]); // SPI_VS_OUT_CONFIG
+    ib.ctx(0x287fc, &[0x00000080]); // GE_MAX_OUTPUT_PER_SUBGROUP
+    ib.ctx(0x28b4c, &[0x00000001]); // GE_NGG_SUBGRP_CNTL
+    ib.uconfig(0x3096c, &[0x1f810080]); // GE_CNTL
+    ib.sh_gfx(0x0b21c, &[0x003ffffd]); // SPI_SHADER_PGM_RSRC3_GS
+    ib.uconfig(0x30980, &[0x000003ff]); // GE_PC_ALLOC
+    ib.sh_gfx(0x0b234, &[0x00000e04]); // SPI_SHADER_USER_DATA_GS_1
+    ib.sh_gfx(0x0b020, &[ps_lo, ps_hi, 0x022cc002, 0x00000004]); // SPI_SHADER_PGM_LO_PS..
+    ib.sh_gfx(0x0b004, &[0x00030000]); // SPI_SHADER_PGM_RSRC4_PS
+    ib.ctx(0x286d0, &[0x00000002]); // SPI_PS_INPUT_ADDR
+    ib.ctx(0x286d8, &[0x00000001]); // SPI_PS_IN_CONTROL
+    ib.ctx(0x28644, &[0x00000000]); // SPI_PS_INPUT_CNTL_0
+    ib.ctx(0x28b54, &[0x00012010]); // VGT_SHADER_STAGES_EN
+    ib.ctx(0x28a98, &[0x00000040]); // VGT_DRAW_PAYLOAD_CNTL
+    ib.ctx(0x2823c, &[0x0000000f]); // CB_SHADER_MASK
+    ib.ctx(0x28710, &[0x00000000, 0x00000004]); // SPI_SHADER_Z_FORMAT SPI_SHADER_COL_FORMAT
+    ib.ctx(0x28be8, &[0x42f29f4a, 0x3f800000, 0x42088889, 0x3f800000]); // PA_CL_GB_VERT_CLIP_ADJ..
+    ib.ctx(0x28234, &[0x0010003c]); // PA_SU_HARDWARE_SCREEN_OFFSET
+    ib.ctx(0x2880c, &[0x00000010]); // DB_SHADER_CONTROL
+    ib.ctx(0x2820c, &[0x0000ffff]); // PA_SC_CLIPRECT_RULE
+    ib.ctx(0x2843c, &[0x44700000, 0x44700000, 0x43870000, 0x43870000, 0x3f800000, 0x00000000]); // PA_CL_VPORT_XSCALE..
+    ib.ctx(0x282d0, &[0x00000000, 0x3f800000]); // PA_SC_VPORT_ZMIN_0 PA_SC_VPORT_ZMAX_0
+    ib.ctx(0x2800c, &[0x00000000]); // DB_RENDER_OVERRIDE
+    ib.ctx(0x28250, &[0x80000000, 0x021c0780]); // PA_SC_VPORT_SCISSOR_0_TL PA_SC_VPORT_SCISSOR_0_BR
+    ib.uconfig_index(0x30908, 1, 0x00000004); // VGT_PRIMITIVE_TYPE
+    ib.uconfig(0x30998, &[0x00000002]); // VGT_GS_OUT_PRIM_TYPE
+    ib.ctx(0x28a08, &[0x00000008]); // PA_SU_LINE_CNTL
+    ib.ctx(0x28a0c, &[0x40ff0000]); // PA_SC_LINE_STIPPLE
+    ib.ctx(0x28bdc, &[0x00000000]); // PA_SC_LINE_CNTL
+    ib.ctx(0x28810, &[0x01080000]); // PA_CL_CLIP_CNTL
+    ib.ctx(0x28814, &[0x00000240]); // PA_SU_SC_MODE_CNTL
+    ib.ctx(0x28b7c, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // PA_SU_POLY_OFFSET_CLAMP..
+    ib.ctx(0x28b78, &[0x00000000]); // PA_SU_POLY_OFFSET_DB_FMT_CNTL
+    ib.ctx(0x28800, &[0x00700770]); // DB_DEPTH_CONTROL
+    ib.ctx(0x28780, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // CB_BLEND0_CONTROL..
+    ib.ctx(0x28760, &[0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600]); // SX_MRT0_BLEND_OPT..
+    ib.ctx(0x28238, &[0x0000000f]); // CB_TARGET_MASK
+    ib.ctx(0x28808, &[0x00cc0010]); // CB_COLOR_CONTROL
+    ib.ctx(0x28c38, &[0xffffffff, 0xffffffff]); // PA_SC_AA_MASK_X0Y0_X1Y0 PA_SC_AA_MASK_X0Y1_X1Y1
+    ib.ctx(0x28be0, &[0x00000000]); // PA_SC_AA_CONFIG
+    ib.ctx(0x28a48, &[0x00000022]); // PA_SC_MODE_CNTL_0
+    ib.ctx(0x28b70, &[0x00018700]); // DB_ALPHA_TO_MASK
+    ib.ctx(0x28804, &[0x00130000]); // DB_EQAA
+    ib.ctx(0x28c4c, &[0x00100000]); // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL
+    ib.ctx(0x28040, &[0x00000000]); // DB_Z_INFO
+    ib.uconfig(0x3098c, &[0x00000000]); // GE_VRS_RATE
+    ib.ctx(0x28848, &[0x00000000]); // PA_CL_VRS_CNTL
+    ib.ctx(0x28bf8, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0
+    ib.ctx(0x28c08, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0
+    ib.ctx(0x28c18, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0
+    ib.ctx(0x28c28, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0
+    ib.ctx(0x2882c, &[0xc0000000]); // PA_SU_PRIM_FILTER_CNTL
+    ib.ctx(0x28bd4, &[0x00000000, 0x00000000]); // PA_SC_CENTROID_PRIORITY_0 PA_SC_CENTROID_PRIORITY_1
+    ib.ctx(0x286e0, &[0x00000000]); // SPI_BARYC_CNTL
+    ib.ctx(0x28a4c, &[0x760201bc]); // PA_SC_MODE_CNTL_1
+    ib.ctx(0x283d0, &[0x00000000]); // PA_SC_VRS_OVERRIDE_CNTL
+    ib.ctx(0x286cc, &[0x00000002]); // SPI_PS_INPUT_ENA
+    ib.sh_gfx(0x0b238, &[0xf800000c]); // SPI_SHADER_USER_DATA_GS_2
+    ib.sh_gfx(0x0b23c, &[0x44700000, 0x43870000, 0x44700000, 0x43870000]); // SPI_SHADER_USER_DATA_GS_3..
+    ib.sh_gfx(0x0b230, &[0x00000000]); // SPI_SHADER_USER_DATA_GS_0
+    ib.draw_auto(3, 1);
+    ib.w.extend_from_slice(&[pkt3(0x46, 0), 0x0000002e]); // EVENT_WRITE
+    ib.w.extend_from_slice(&[pkt3(0x49, 6), 0x8040052d, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // RELEASE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x58, 6), 0x00022000, 0xffffffff, 0x01ffffff, 0x00000000, 0x00000000, 0x80000000, 0x00010000]); // ACQUIRE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x42, 0), 0x00000000]); // PFP_SYNC_ME
+}
+
+/// Step B before guest NGG programs (DESIGN.md §9.1): the guest's NGG pattern, passthrough mode that still
+/// sends GS_ALLOC_REQ (gfx10.3 VGT_SHADER_STAGES_EN.PRIMGEN_PASSTHRU_EN without NO_MSG), one wave64 per
+/// subgroup (guest GE_CNTL 64/64): the vertex and primitive counts from s3, exp prim of v0 as the
+/// hardware packs it, exp pos0 from the vertex id. With RADV's const-colour PS it must give RADV's const
+/// triangle. (17:58Z: the same program pattern in non-passthrough mode with 2-wave subgroups hung the
+/// GFX ring.)
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_ngg_passthrough_msg() {
+    // g1/stepb.s (llvm-mc gfx1151 wave64).
+    const NGG: [u32; 29] = [
+        0x936bff03, 0x00080008, 0x8b00ff03, 0x000000ff, 0x846a8c6b, 0x8c7d6a00, 0xbf800000, 0xbfb60009, 0x81ea6bc0,
+        0x85fe6ac1, 0xf8000941, 0x00000000, 0x81ea00c0, 0xbf89fff0, 0x85fe6ac1, 0x30020a81, 0x36020282, 0x36040a82,
+        0x7e020b01, 0x7e040b02, 0xd6130001, 0x03cde901, 0xd6130002, 0x03cde902, 0x7e060280, 0x7e0802f2, 0xf80008cf,
+        0x04030201, 0xbfb00000,
+    ];
+    const PS: [u32; 11] =
+        [0xbfb50002, 0x7e0002ff, 0x36663266, 0x7e0202ff, 0x3a6638cc, 0xf8000803, 0x80800100, 0xbfb50000, 0xbf800000, 0xbf800000, 0xbfb00000];
+    let got = run_triangle(&NGG, &PS, tri_state_passthrough_msg);
+    check_triangle("guest NGG pattern, passthrough with GS_ALLOC_REQ", &got, Some([0x33u8, 0x66, 0x99, 0xcc].repeat(64 * 64)));
+}
+
+fn tri_state_passthrough_msg(ib: &mut Ib, a: &TriAddrs) {
+    use backend_amd::pm4::pkt3;
+    let TriAddrs { es_lo, ps_lo, ps_hi, cb_lo, cb_hi } = *a;
+    ib.ctx(0x28204, &[0x00000000, 0x00400040]); // PA_SC_WINDOW_SCISSOR_TL PA_SC_WINDOW_SCISSOR_BR
+    ib.ctx(0x28034, &[0x00400040]); // PA_SC_SCREEN_SCISSOR_BR
+    ib.ctx(0x28c6c, &[0x00000000, 0x0002800a, 0x00000000, 0x00000448]); // CB_COLOR0_VIEW..
+    ib.ctx(0x28c60, &[cb_lo]); // CB_COLOR0_BASE
+    ib.ctx(0x28e40, &[cb_hi]); // CB_COLOR0_BASE_EXT
+    ib.ctx(0x28c94, &[0x00000000]); // CB_COLOR0_DCC_BASE
+    ib.ctx(0x28ea0, &[0x00000000]); // CB_COLOR0_DCC_BASE_EXT
+    ib.ctx(0x28ec0, &[0x000fc03f]); // CB_COLOR0_ATTRIB2
+    ib.ctx(0x28ee0, &[0x01000000]); // CB_COLOR0_ATTRIB3
+    ib.ctx(0x28cac, &[0x00000000]); // CB_COLOR1_INFO
+    ib.ctx(0x28ce8, &[0x00000000]); // CB_COLOR2_INFO
+    ib.ctx(0x28d24, &[0x00000000]); // CB_COLOR3_INFO
+    ib.ctx(0x28d60, &[0x00000000]); // CB_COLOR4_INFO
+    ib.ctx(0x28d9c, &[0x00000000]); // CB_COLOR5_INFO
+    ib.ctx(0x28dd8, &[0x00000000]); // CB_COLOR6_INFO
+    ib.ctx(0x28e14, &[0x00000000]); // CB_COLOR7_INFO
+    ib.ctx(0x28044, &[0x00000000]); // DB_STENCIL_INFO
+    ib.ctx(0x28000, &[0x00000000]); // DB_RENDER_CONTROL
+    ib.ctx(0x28010, &[0x08000000]); // DB_RENDER_OVERRIDE2
+    ib.ctx(0x28754, &[0x00000005, 0x00000006, 0x00000000]); // SX_PS_DOWNCONVERT SX_BLEND_OPT_EPSILON SX_BLEND_OPT_CONTROL
+    ib.ctx(0x28004, &[0x00000000]); // DB_COUNT_CONTROL
+    ib.ctx(0x28c44, &[0x19fc0130]); // PA_SC_BINNER_CNTL_0
+    ib.sh_gfx(0x0b320, &[es_lo]); // SPI_SHADER_PGM_LO_ES
+    ib.sh_gfx(0x0b228, &[0x022c0002, 0x00000004]); // SPI_SHADER_PGM_RSRC1_GS SPI_SHADER_PGM_RSRC2_GS
+    ib.sh_gfx(0x0b204, &[0x01bf0001]); // SPI_SHADER_PGM_RSRC4_GS
+    ib.ctx(0x2881c, &[0x00000000]); // PA_CL_VS_OUT_CNTL
+    ib.ctx(0x28b90, &[0x00000004]); // VGT_GS_INSTANCE_CNT
+    ib.ctx(0x28a84, &[0x00000000]); // VGT_PRIMITIVEID_EN
+    ib.ctx(0x28708, &[0x00000001, 0x00000004]); // SPI_SHADER_IDX_FORMAT SPI_SHADER_POS_FORMAT
+    ib.ctx(0x286c4, &[0x00000080]); // SPI_VS_OUT_CONFIG
+    ib.ctx(0x287fc, &[0x00000040]); // GE_MAX_OUTPUT_PER_SUBGROUP
+    ib.ctx(0x28b4c, &[0x00000001]); // GE_NGG_SUBGRP_CNTL
+    ib.uconfig(0x3096c, &[0x1f808040 /* 64 prims, 64 verts per subgroup: one wave64 */]); // GE_CNTL
+    ib.sh_gfx(0x0b21c, &[0x003ffffd]); // SPI_SHADER_PGM_RSRC3_GS
+    ib.uconfig(0x30980, &[0x000001ff]); // GE_PC_ALLOC
+    ib.sh_gfx(0x0b234, &[0x00000000]); // SPI_SHADER_USER_DATA_GS_1
+    ib.sh_gfx(0x0b020, &[ps_lo, ps_hi, 0x022c0002, 0x00000004]); // SPI_SHADER_PGM_LO_PS..
+    ib.sh_gfx(0x0b004, &[0x00020000]); // SPI_SHADER_PGM_RSRC4_PS
+    ib.ctx(0x286d0, &[0x00000080]); // SPI_PS_INPUT_ADDR
+    ib.ctx(0x286d8, &[0x00000000]); // SPI_PS_IN_CONTROL
+    ib.ctx(0x28b54, &[0x02012010 /* PRIMGEN_PASSTHRU_EN, GS_ALLOC_REQ still sent */]); // VGT_SHADER_STAGES_EN
+    ib.ctx(0x28a98, &[0x00000040]); // VGT_DRAW_PAYLOAD_CNTL
+    ib.ctx(0x2823c, &[0x0000000f]); // CB_SHADER_MASK
+    ib.ctx(0x28710, &[0x00000000, 0x00000004]); // SPI_SHADER_Z_FORMAT SPI_SHADER_COL_FORMAT
+    ib.ctx(0x28be8, &[0x44800000, 0x3f800000, 0x44800000, 0x3f800000]); // PA_CL_GB_VERT_CLIP_ADJ..
+    ib.ctx(0x28234, &[0x00020002]); // PA_SU_HARDWARE_SCREEN_OFFSET
+    ib.ctx(0x2880c, &[0x00000010]); // DB_SHADER_CONTROL
+    ib.ctx(0x2820c, &[0x0000ffff]); // PA_SC_CLIPRECT_RULE
+    ib.ctx(0x2843c, &[0x42000000, 0x42000000, 0x42000000, 0x42000000, 0x3f800000, 0x00000000]); // PA_CL_VPORT_XSCALE..
+    ib.ctx(0x282d0, &[0x00000000, 0x3f800000]); // PA_SC_VPORT_ZMIN_0 PA_SC_VPORT_ZMAX_0
+    ib.ctx(0x2800c, &[0x00000000]); // DB_RENDER_OVERRIDE
+    ib.ctx(0x28250, &[0x80000000, 0x00400040]); // PA_SC_VPORT_SCISSOR_0_TL PA_SC_VPORT_SCISSOR_0_BR
+    ib.uconfig_index(0x30908, 1, 0x00000004); // VGT_PRIMITIVE_TYPE
+    ib.uconfig(0x30998, &[0x00000002]); // VGT_GS_OUT_PRIM_TYPE
+    ib.ctx(0x28a08, &[0x00000008]); // PA_SU_LINE_CNTL
+    ib.ctx(0x28a0c, &[0x40ff0000]); // PA_SC_LINE_STIPPLE
+    ib.ctx(0x28bdc, &[0x00000000]); // PA_SC_LINE_CNTL
+    ib.ctx(0x28810, &[0x01080000]); // PA_CL_CLIP_CNTL
+    ib.ctx(0x28814, &[0x00000240]); // PA_SU_SC_MODE_CNTL
+    ib.ctx(0x28b7c, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // PA_SU_POLY_OFFSET_CLAMP..
+    ib.ctx(0x28b78, &[0x00000000]); // PA_SU_POLY_OFFSET_DB_FMT_CNTL
+    ib.ctx(0x28800, &[0x00700770]); // DB_DEPTH_CONTROL
+    ib.ctx(0x28780, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // CB_BLEND0_CONTROL..
+    ib.ctx(0x28760, &[0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600]); // SX_MRT0_BLEND_OPT..
+    ib.ctx(0x28238, &[0x0000000f]); // CB_TARGET_MASK
+    ib.ctx(0x28808, &[0x00cc0010]); // CB_COLOR_CONTROL
+    ib.ctx(0x28c38, &[0xffffffff, 0xffffffff]); // PA_SC_AA_MASK_X0Y0_X1Y0 PA_SC_AA_MASK_X0Y1_X1Y1
+    ib.ctx(0x28be0, &[0x00000000]); // PA_SC_AA_CONFIG
+    ib.ctx(0x28a48, &[0x00000022]); // PA_SC_MODE_CNTL_0
+    ib.ctx(0x28b70, &[0x00018700]); // DB_ALPHA_TO_MASK
+    ib.ctx(0x28804, &[0x00130000]); // DB_EQAA
+    ib.ctx(0x28c4c, &[0x00100000]); // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL
+    ib.ctx(0x28040, &[0x00000000]); // DB_Z_INFO
+    ib.uconfig(0x3098c, &[0x00000000]); // GE_VRS_RATE
+    ib.ctx(0x28848, &[0x00000000]); // PA_CL_VRS_CNTL
+    ib.ctx(0x28bf8, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0
+    ib.ctx(0x28c08, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0
+    ib.ctx(0x28c18, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0
+    ib.ctx(0x28c28, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0
+    ib.ctx(0x2882c, &[0xc0000000]); // PA_SU_PRIM_FILTER_CNTL
+    ib.ctx(0x28bd4, &[0x00000000, 0x00000000]); // PA_SC_CENTROID_PRIORITY_0 PA_SC_CENTROID_PRIORITY_1
+    ib.ctx(0x286e0, &[0x00000000]); // SPI_BARYC_CNTL
+    ib.ctx(0x28a4c, &[0x760201bc]); // PA_SC_MODE_CNTL_1
+    ib.ctx(0x283d0, &[0x00000051]); // PA_SC_VRS_OVERRIDE_CNTL
+    ib.ctx(0x286cc, &[0x00000080]); // SPI_PS_INPUT_ENA
+    ib.sh_gfx(0x0b230, &[0x00000000]); // SPI_SHADER_USER_DATA_GS_0
+    ib.draw_auto(3, 1);
+    ib.w.extend_from_slice(&[pkt3(0x46, 0), 0x0000002e]); // EVENT_WRITE
+    ib.w.extend_from_slice(&[pkt3(0x49, 6), 0x8040052d, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // RELEASE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x58, 6), 0x00022000, 0xffffffff, 0x01ffffff, 0x00000000, 0x00000000, 0x80000000, 0x00010000]); // ACQUIRE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x42, 0), 0x00000000]); // PFP_SYNC_ME
+}
+
+/// Depth targets for native draws (DESIGN §9.4 'Next' 2): RADV puts no depth image on a DRM
+/// modifier. Does an exported depth image's BO carry its layout? Creates D32 and D32S8 images
+/// with external memory (each handle type RADV admits), exports and imports them, and prints the
+/// BO's tiling flags and RADV's UMD metadata. No GPU work is submitted.
+#[test]
+#[ignore = "GPU: RADV device"]
+fn depth_export_probe() {
+    use ash::{ext, khr};
+    use backend_amd::queue::ImportedBuf;
+    use std::os::fd::AsRawFd;
+    let radv = radv_with(&[khr::external_memory_fd::NAME, ext::external_memory_dma_buf::NAME]);
+    let (vkd, inst) = (&radv.device, &radv.instance);
+    let dev = Arc::new(Device::open(radv.minor).expect("device"));
+    let fd_ext = khr::external_memory_fd::Device::new(inst, vkd);
+    for fmt in [vk::Format::D32_SFLOAT, vk::Format::D32_SFLOAT_S8_UINT, vk::Format::D16_UNORM] {
+        for ht in [vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD] {
+            let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
+            let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(ht);
+            let info = vk::PhysicalDeviceImageFormatInfo2::default().format(fmt).ty(vk::ImageType::TYPE_2D).tiling(vk::ImageTiling::OPTIMAL).usage(usage).push_next(&mut ext_info);
+            let mut ext_props = vk::ExternalImageFormatProperties::default();
+            let mut out = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
+            if let Err(e) = unsafe { inst.get_physical_device_image_format_properties2(radv.pd, &info, &mut out) } {
+                eprintln!("{fmt:?} {ht:?}: not supported ({e})");
+                continue;
+            }
+            let feats = ext_props.external_memory_properties.external_memory_features;
+            let mut ext_img = vk::ExternalMemoryImageCreateInfo::default().handle_types(ht);
+            let image = unsafe {
+                vkd.create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(fmt)
+                        .extent(vk::Extent3D { width: 1920, height: 1080, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(usage)
+                        .push_next(&mut ext_img),
+                    None,
+                )
+            }
+            .expect("depth image");
+            let req = unsafe { vkd.get_image_memory_requirements(image) };
+            let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(ht);
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let memory = unsafe { vkd.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(req.memory_type_bits.trailing_zeros()).push_next(&mut export).push_next(&mut dedicated), None) }.unwrap();
+            unsafe { vkd.bind_image_memory(image, memory, 0) }.unwrap();
+            let fd = unsafe { fd_ext.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(ht)) }.expect("memory fd");
+            let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+            match ImportedBuf::import(&dev, fd.as_raw_fd()) {
+                Ok(b) => {
+                    let (tiling, umd) = b.metadata().expect("metadata");
+                    eprintln!(
+                        "{fmt:?} {ht:?} (features {feats:?}): {} bytes; tiling {tiling:#x} (swizzle mode {}, dcc offset {:#x}); umd metadata {} dwords: {:08x?}",
+                        req.size,
+                        tiling & 0x1f,
+                        ((tiling >> 5) & 0xff_ffff) << 8,
+                        umd.len(),
+                        umd
+                    );
+                }
+                Err(e) => eprintln!("{fmt:?} {ht:?}: import failed: {e}"),
+            }
+            unsafe {
+                vkd.destroy_image(image, None);
+                vkd.free_memory(memory, None);
+            }
+        }
+    }
+}

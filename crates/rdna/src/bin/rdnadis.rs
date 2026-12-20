@@ -3,6 +3,84 @@
 
 use std::collections::BTreeMap;
 
+/// Descriptor inputs for the native assembler. Memory provenance describes a set of candidate
+/// scalar loads, not a proof that an in-place rewrite preserves non-descriptor uses.
+fn print_native_plan(code: &[rdna::Inst], plan: &rdna::analysis::Plan) {
+    use rdna::analysis::Prov;
+    use rdna::Enc;
+
+    let number = |v: Option<u32>| v.map_or_else(|| "null".into(), |n| n.to_string());
+    let mut load_sites: Vec<(u32, usize)> = plan.inst_load.iter().map(|(&pc, &index)| (pc, index)).collect();
+    load_sites.sort_unstable();
+    let dword = |p: &Prov| match p {
+        Prov::User(s) => format!(r#"{{"kind":"user","sgpr":{s}}}"#),
+        Prov::Const(v) => format!(r#"{{"kind":"constant","value":{v}}}"#),
+        Prov::Table(pc, word) => format!(r#"{{"kind":"table","pc":{pc},"dword":{word}}}"#),
+        Prov::Mem(ptr, offset) => {
+            let sites: Vec<_> = load_sites.iter().filter_map(|&(pc, index)| {
+                let load = &plan.loads[index];
+                let byte = offset.checked_sub(load.offset)?;
+                (&load.ptr == ptr && byte % 4 == 0 && byte / 4 < load.dwords)
+                    .then(|| format!(r#"{{"pc":{pc},"dword":{}}}"#, byte / 4))
+            }).collect();
+            format!(r#"{{"kind":"memory","candidate_loads":[{}]}}"#, sites.join(","))
+        }
+        _ => r#"{"kind":"unresolved"}"#.into(),
+    };
+    let resources: Vec<_> = plan.resources.iter().enumerate().map(|(index, r)| {
+        let words: Vec<_> = r.dwords.iter().map(&dword).collect();
+        format!(r#"{{"kind":"{:?}","read":{},"written":{},"formatted":{},"runtime":{},"open":{},"picked":{},"approximate_sampler":{},"table_pc":{},"dwords":[{}]}}"#,
+            r.kind, r.read, r.written, r.formatted, r.runtime, r.open, r.picked, plan.approximate_samplers.contains(&index), number(r.table), words.join(","))
+    }).collect();
+    let pcs: Vec<_> = code.iter().filter(|i| plan.inst_res.contains_key(&i.pc)).map(|i| i.pc).collect();
+    let scratch = rdna::reenc::scratch_sgprs_before(code, &pcs).ok();
+    let uses: Vec<_> = code.iter().filter_map(|i| {
+        let &(resource, sampler) = plan.inst_res.get(&i.pc)?;
+        let base = match i.enc {
+            Enc::Mubuf | Enc::Mtbuf => Some(i.buf_srsrc()),
+            Enc::Smem => Some(i.smem_sbase()),
+            Enc::Mimg => Some(i.mimg_srsrc()),
+            Enc::Global | Enc::Scratch | Enc::Flat => Some(i.flat_saddr()),
+            _ => None,
+        };
+        let sampler_base = sampler.filter(|_| i.enc == Enc::Mimg).map(|_| i.mimg_ssamp() as u32);
+        let mask = scratch.as_ref().and_then(|m| m.get(&i.pc)).map_or_else(|| "null".into(), |m| format!(r#""{m:032x}""#));
+        Some(format!(r#"{{"pc":{},"resource":{resource},"sgpr_base":{},"sampler":{},"sampler_base":{},"scratch_sgprs":{mask}}}"#,
+            i.pc, number(base.map(u32::from)), number(sampler.map(|s| s as u32)), number(sampler_base)))
+    }).collect();
+    println!(r#"{{"version":1,"analysis_errors":{},"resources":[{}],"uses":[{}]}}"#,
+        plan.errors.len(), resources.join(","), uses.join(","));
+}
+
+#[cfg(target_os = "linux")]
+fn with_native_snapshots<T>(args: &[String], count: usize, f: impl FnOnce(rdna::reenc::DescriptorSnapshots<'_>) -> T) -> T {
+    let mut buffers = vec![None; count];
+    let mut samplers = vec![None; count];
+    let mut images = vec![None; count];
+    for arg in args {
+        if arg.starts_with("--") { continue; }
+        let mut fields = arg.splitn(3, ':');
+        let kind = fields.next().expect("descriptor kind b/s/t");
+        let index: usize = fields.next().expect("resource index").parse().expect("decimal index");
+        let values: Vec<u32> = fields.next().expect("descriptor words").split(',')
+            .map(|w| u32::from_str_radix(w.trim_start_matches("0x"), 16).expect("hex descriptor word")).collect();
+        match kind {
+            "b" => buffers[index] = Some(values.try_into().expect("four V# words")),
+            "s" => samplers[index] = Some(values.try_into().expect("four S# words")),
+            "t" => images[index] = Some(values.try_into().expect("eight T# words")),
+            _ => panic!("descriptor kind b/s/t"),
+        }
+    }
+    let flag = |name| args.iter().any(|a| a == name);
+    f(rdna::reenc::DescriptorSnapshots {
+        buffers: &buffers, samplers: &samplers, images: &images,
+        same_border_palette: flag("--same-border-palette"),
+        bvh_layout_proved: flag("--bvh-layout"),
+        dynamic_vsharp_formats: flag("--dynamic-vsharp-formats"),
+        dynamic_image_formats: flag("--dynamic-image-formats"),
+    })
+}
+
 fn main() {
     // RDNA_NATIVE_FLOAT=1: for a device whose float instructions are the console's (AMD).
     if std::env::var("RDNA_NATIVE_FLOAT").ok().as_deref() == Some("1") {
@@ -29,16 +107,268 @@ fn main() {
         println!("{}", loader.module().disassemble());
         return;
     }
+    #[cfg(target_os = "linux")]
+    if files.first().is_some_and(|f| f == "--native-listing") && (3..=4).contains(&files.len()) {
+        let bytes = std::fs::read(&files[1]).expect("read common shader");
+        assert_eq!(bytes.len() % 4, 0, "whole instruction words");
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let wave = files[2].parse().expect("wave size 32 or 64");
+        let base = files.get(3).map_or(0, |s| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex code address"));
+        match rdna::reenc::listing(&words, base, wave) {
+            Ok(listing) => print!("{listing}"),
+            Err(e) => {
+                eprintln!("refused: {}", e.0);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if files.first().is_some_and(|f| matches!(f.as_str(), "--native-prepare-graphics-host" | "--native-prepare-graphics-guest")) && files.len() >= 8 {
+        use rdna::reenc::{Descriptors, GraphicsLaunch, GraphicsPlan, GraphicsStage, NativeGfx};
+        let mut bytes = std::fs::read(&files[1]).expect("read guest shader");
+        if let Some(at) = bytes.windows(4).position(|w| w == b"sl00") { bytes.truncate(at); }
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let hex = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex value");
+        let host = match files[6].as_str() { "gfx11" => NativeGfx::Gfx11, "gfx12" => NativeGfx::Gfx12, _ => panic!("host gfx11 or gfx12") };
+        let stage = match files[7].as_str() { "ps" => GraphicsStage::Pixel, "ngg" => GraphicsStage::Primitive, _ => panic!("stage ps or ngg") };
+        let launch = GraphicsLaunch { code_base: hex(&files[2]), rsrc1: hex(&files[3]) as u32, rsrc2: hex(&files[4]) as u32, wave: files[5].parse().expect("wave size"), host, stage };
+        match GraphicsPlan::new(&words, launch).and_then(|p| {
+            let compatible = files[8..].iter().any(|a| a == "--vulkan-sample-a");
+            let prepare = if compatible { rdna::reenc::prepare_graphics_vulkan_compatible } else { rdna::reenc::prepare_graphics };
+            if files[0] == "--native-prepare-graphics-host" {
+                assert!(files[8..].iter().all(|a| a == "--vulkan-sample-a"), "host-patched fixture takes no guest snapshots");
+                prepare(&p, Descriptors::HostPatched)
+            } else {
+                with_native_snapshots(&files[8..], p.resources().resources.len(), |proof|
+                    prepare(&p, Descriptors::Guest(proof)))
+            }
+        }) {
+            Ok(prepared) => { eprintln!("decoder {} {:?}", prepared.decoder_id, prepared.stats); print!("{}", prepared.listing); }
+            Err(e) => { eprintln!("refused: {}", e.0); std::process::exit(1); }
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if files.first().is_some_and(|f| matches!(f.as_str(), "--native-prepare-host" | "--native-prepare-guest")) && files.len() >= 7 {
+        use rdna::reenc::{ComputeLaunch, ComputePlan, ComputeDescriptors, NativeGfx};
+        let mut bytes = std::fs::read(&files[1]).expect("read guest shader");
+        if let Some(at) = bytes.windows(4).position(|w| w == b"sl00") {
+            bytes.truncate(at);
+        }
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let hex = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex value");
+        let host = match files[6].as_str() {
+            "gfx11" => NativeGfx::Gfx11,
+            "gfx12" => NativeGfx::Gfx12,
+            _ => panic!("host gfx11 or gfx12"),
+        };
+        let launch = ComputeLaunch { code_base: hex(&files[2]), rsrc1: hex(&files[3]) as u32, rsrc2: hex(&files[4]) as u32, wave: files[5].parse().expect("wave size"), host };
+        let result = ComputePlan::new(&words, launch).and_then(|program| {
+            if files[0] == "--native-prepare-host" {
+                assert_eq!(files.len(), 7, "host-patched fixture takes no guest snapshots");
+                return rdna::reenc::prepare(&program, ComputeDescriptors::HostPatched);
+            }
+            with_native_snapshots(&files[7..], program.resources().resources.len(), |proof|
+                rdna::reenc::prepare(&program, ComputeDescriptors::Guest(proof)))
+        });
+        match result {
+            Ok(prepared) => {
+                eprintln!("decoder {} {:?}", prepared.decoder_id, prepared.stats);
+                print!("{}", prepared.listing);
+            }
+            Err(e) => {
+                eprintln!("refused: {}", e.0);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    // --common <file> <out> [hex address]: the program as the instructions every host generation
+    // has (`rdna::reenc::common_subset`), written as little-endian words; the address is where the
+    // guest's code was read (for its `s_getpc_b64`). The code ends at the file's `sl00` footer.
+    // --common-vsharp <file> <out> <hex address> <pc[:guest format]>... [--reserved=<hex mask>]
+    // Plain descriptor uses with the optional format proved by the caller.
+    // --common-sampler <file> <out> <hex address> gfx11|gfx12 <pc>... [--reserved=<hex mask>]
+    // --common-image <file> <out> <hex address> [gfx11|gfx12] <pc:decimal format[:s]>... [--reserved=MASK]
+    // Linear T# conversions (gfx11 default); :s also converts the sampler at that PC.
+    // Optional v:pc:decimal_format arguments convert V# uses in the same rewrite.
+    if files.first().is_some_and(|f| matches!(f.as_str(), "--common" | "--common-vsharp" | "--common-sampler" | "--common-image")) && files.len() >= 3 {
+        // Historical diagnostic invocations use the fixture mode 0xc0. Production code
+        // must pass actual PGM_RSRC1.FLOAT_MODE to the library.
+        let dynamic_vsharp_formats = files.iter().position(|s| s == "--dynamic-vsharp-formats").map(|i| files.remove(i)).is_some();
+        let dynamic_image_formats = files.iter().position(|s| s == "--dynamic-image-formats").map(|i| files.remove(i)).is_some();
+        let guest_vgprs = files.iter().position(|s| s.starts_with("--guest-vgprs="))
+            .map(|i| files.remove(i).trim_start_matches("--guest-vgprs=").parse().expect("guest VGPR allocation"));
+        let float_mode = files.iter().position(|s| s.starts_with("--float-mode="))
+            .map(|i| u8::from_str_radix(files.remove(i).trim_start_matches("--float-mode=").trim_start_matches("0x"), 16).expect("hex FLOAT_MODE"))
+            .unwrap_or(0xc0);
+        let mut bytes = std::fs::read(&files[1]).expect("read shader");
+        if let Some(at) = bytes.windows(4).position(|w| w == b"sl00") {
+            bytes.truncate(at);
+        }
+        let mut code: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        while code.last() == Some(&0) {
+            code.pop();
+        }
+        let base = files.get(3).and_then(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok());
+        let opts = rdna::reenc::Opts { code_base: base, float_mode: Some(float_mode), dynamic_vsharp_formats, dynamic_image_formats, guest_vgprs, ..Default::default() };
+        let result = if files[0] == "--common-vsharp" {
+            let mut shims = Vec::new();
+            let mut reserved = 0;
+            for arg in files.iter().skip(4) {
+                if let Some(mask) = arg.strip_prefix("--reserved=") {
+                    reserved = u128::from_str_radix(mask.trim_start_matches("0x"), 16).expect("hex SGPR mask");
+                } else {
+                    let mut fields = arg.split(':');
+                    let pc = fields.next().expect("hex pc");
+                    let pc = u32::from_str_radix(pc.trim_start_matches("0x"), 16).expect("hex pc");
+                    let guest_format = fields.next().map(|s| {
+                        if let Some(hex) = s.strip_prefix("0x") {
+                            u8::from_str_radix(hex, 16).expect("hex guest format")
+                        } else {
+                            s.parse().expect("decimal guest format")
+                        }
+                    });
+                    assert!(fields.next().is_none(), "expected pc[:format]");
+                    shims.push(rdna::reenc::VsharpUse { pc, guest_format });
+                }
+            }
+            assert!(!shims.is_empty(), "at least one V# shim PC required");
+            rdna::reenc::common_subset_with_vsharp_uses(
+                &code, &opts, &shims, reserved,
+            )
+        } else if files[0] == "--common-sampler" {
+            let host = match files[4].as_str() {
+                "gfx11" => rdna::reenc::NativeGfx::Gfx11,
+                "gfx12" => rdna::reenc::NativeGfx::Gfx12,
+                _ => panic!("sampler host must be gfx11 or gfx12"),
+            };
+            let mut samplers = Vec::new();
+            let mut reserved = 0;
+            for arg in files.iter().skip(5) {
+                if let Some(mask) = arg.strip_prefix("--reserved=") {
+                    reserved = u128::from_str_radix(mask.trim_start_matches("0x"), 16).expect("hex SGPR mask");
+                } else {
+                    let pc = u32::from_str_radix(arg.trim_start_matches("0x"), 16).expect("hex pc");
+                    samplers.push(rdna::reenc::SamplerUse { pc, host });
+                }
+            }
+            assert!(!samplers.is_empty(), "at least one S# shim PC required");
+            rdna::reenc::common_subset_with_descriptor_uses(
+                &code, &opts, &[], &samplers, reserved,
+            )
+        } else if files[0] == "--common-image" {
+            let mut buffers = Vec::new();
+            let mut images = Vec::new();
+            let mut samplers = Vec::new();
+            let mut reserved = 0;
+            let (host, start) = match files.get(4).map(String::as_str) {
+                Some("gfx11") => (rdna::reenc::NativeGfx::Gfx11, 5),
+                Some("gfx12") => (rdna::reenc::NativeGfx::Gfx12, 5),
+                _ => (rdna::reenc::NativeGfx::Gfx11, 4),
+            };
+            for arg in files.iter().skip(start) {
+                if let Some(mask) = arg.strip_prefix("--reserved=") {
+                    reserved = u128::from_str_radix(mask.trim_start_matches("0x"), 16).expect("hex SGPR mask");
+                    continue;
+                }
+                let buffer = arg.strip_prefix("v:");
+                let mut fields = buffer.unwrap_or(arg).split(':');
+                let pc = fields.next().expect("hex pc");
+                let pc = u32::from_str_radix(pc.trim_start_matches("0x"), 16).expect("hex pc");
+                let guest_format = fields.next().expect("guest format").parse().expect("decimal guest format");
+                if buffer.is_some() {
+                    assert!(fields.next().is_none(), "expected v:pc:format");
+                    buffers.push(rdna::reenc::VsharpUse { pc, guest_format: Some(u8::try_from(guest_format).expect("V# format fits in u8")) });
+                    continue;
+                }
+                let mut sampler = false;
+                let mut guest_pitch_bpe = None;
+                for field in fields {
+                    if field == "s" && !sampler {
+                        sampler = true;
+                    } else if let Some(bpe) = field.strip_prefix('p').filter(|_| guest_pitch_bpe.is_none()) {
+                        guest_pitch_bpe = Some(bpe.parse().expect("guest pitch texel byte size"));
+                    } else {
+                        panic!("expected pc:format[:s][:pBPE]");
+                    }
+                }
+                if sampler {
+                    samplers.push(rdna::reenc::SamplerUse { pc, host });
+                }
+                images.push(rdna::reenc::TsharpUse { pc, guest_format, host, guest_pitch_bpe });
+            }
+            assert!(!images.is_empty(), "at least one T# shim PC required");
+            rdna::reenc::common_subset_with_image_uses(
+                &code, &opts, &buffers, &samplers, &images, reserved,
+            )
+        } else {
+            rdna::reenc::common_subset_with(&code, &opts)
+        };
+        match result {
+            Ok((out, st)) => {
+                let b: Vec<u8> = out.iter().flat_map(|w| w.to_le_bytes()).collect();
+                std::fs::write(&files[2], b).expect("write");
+                println!("{st:?}");
+            }
+            Err(e) => {
+                eprintln!("refused: {}", e.0);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    // --scratch-sgprs <file> [hex pc...]: scratch mask before each requested instruction
+    // (default: descriptor users). Bit N represents general-purpose SGPR N.
+    if files.first().is_some_and(|f| f == "--scratch-sgprs") && files.len() >= 2 {
+        let mut bytes = std::fs::read(&files[1]).expect("read shader");
+        if let Some(at) = bytes.windows(4).position(|w| w == b"sl00") {
+            bytes.truncate(at);
+        }
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let code = rdna::decode_words(&words).expect("decode");
+        let pcs: Vec<u32> = if files.len() > 2 {
+            files[2..].iter().map(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex pc")).collect()
+        } else {
+            code.iter().filter(|i| matches!(i.enc, rdna::Enc::Mubuf | rdna::Enc::Mtbuf | rdna::Enc::Mimg)
+                || i.enc == rdna::Enc::Smem && i.base_name().is_some_and(|name| name.starts_with("s_buffer_")))
+                .map(|i| i.pc).collect()
+        };
+        match rdna::reenc::scratch_sgprs_before(&code, &pcs) {
+            Ok(masks) => {
+                for pc in pcs {
+                    let mask = masks.get(&pc).expect("instruction pc");
+                    println!("{pc:#x} {mask:#034x}");
+                }
+            }
+            Err(e) => {
+                eprintln!("refused: {}", e.0);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     // --plan <file> [user sgprs] [user base]: resources and scalar loads with provenance
     // (--plan-gpu: with data-only loads read on the GPU, see analysis::analyze_opts).
-    if files.first().is_some_and(|f| f == "--plan" || f == "--plan-gpu") && files.len() >= 2 {
+    // --plan-json: descriptor provenance and scratch masks for native code generation.
+    if files.first().is_some_and(|f| f == "--plan" || f == "--plan-gpu" || f == "--plan-json") && files.len() >= 2 {
         let gpu = files[0] == "--plan-gpu";
-        let bytes = std::fs::read(&files[1]).expect("read shader");
+        let mut bytes = std::fs::read(&files[1]).expect("read shader");
+        if files[0] == "--plan-json" {
+            if let Some(at) = bytes.windows(4).position(|w| w == b"sl00") {
+                bytes.truncate(at);
+            }
+        }
         let code: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        let insts = rdna::decode_program(&code).expect("decode");
+        let insts = if files[0] == "--plan-json" { rdna::decode_words(&code) } else { rdna::decode_program(&code) }.expect("decode");
         let users: u16 = files.get(2).and_then(|x| x.parse().ok()).unwrap_or(32);
         let base: u16 = files.get(3).and_then(|x| x.parse().ok()).unwrap_or(0);
         let plan = rdna::analysis::analyze_opts(&insts, users, base, gpu, false);
+        if files[0] == "--plan-json" {
+            print_native_plan(&insts, &plan);
+            return;
+        }
         for (i, r) in plan.resources.iter().enumerate() {
             println!("resource {i}: {:?} read {} written {}", r.kind, r.read, r.written);
             if r.picked {

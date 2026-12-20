@@ -71,7 +71,7 @@ pub mod gs;
 pub mod mesh;
 mod mem;
 pub mod native;
-mod relative;
+pub(crate) mod relative;
 #[cfg(test)]
 mod wellformed;
 

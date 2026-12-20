@@ -1,0 +1,301 @@
+//! Guest register state -> host register writes for one draw (DESIGN.md §9.2).
+//!
+//! The guest state is the draw's nonzero context, SH and UCONFIG registers (what the capture's
+//! register sets hold). Each goes through [`regmap::convert`]. The host IB starts with
+//! [`clear_state`] and then the graphics preamble, so a register the guest leaves at zero keeps the
+//! host's golden or preamble value. Host-owned registers whose guest values mean nothing on the
+//! host (CU masks, instruction prefetch, parameter-cache allocation) come from [`HOST_GFX1151`]. The
+//! caller then overlays what the backend owns: program addresses and resources from the lift,
+//! user data, rings, and render targets and depth redirected to host-layout shadows.
+
+use super::regmap::{self, Unknown};
+use super::Ib;
+use std::collections::BTreeMap;
+
+/// Host-owned registers RADV writes for an NGG + PS pipeline on gfx11.5 whose guest counterparts
+/// (CU masks, gfx10.3 field layouts, the PS5 OS's parameter-cache setup) do not carry over:
+/// RSRC4_PS (INST_PREF_SIZE 3), RSRC4_GS (CU_EN, INST_PREF_SIZE), RSRC3_GS (CU mask, wave limit),
+/// GE_PC_ALLOC (late-alloc parameter-cache lines; the guest never writes it).
+pub const HOST_GFX1151: [(u32, u32); 4] = [(0xb004, 0x0003_0000), (0xb204, 0x06e4_0001), (0xb21c, 0x003f_fffd), (0x30980, 0x0000_03ff)];
+
+/// CLEAR_STATE: every context register to the kernel's golden value. Goes before the preamble.
+pub fn clear_state(ib: &mut Ib) {
+    ib.w.extend_from_slice(&[super::pkt3(0x12, 0), 0]);
+}
+
+/// The host register state for one draw, by byte address.
+#[derive(Default, Clone, Debug)]
+pub struct State {
+    pub regs: BTreeMap<u32, u32>,
+}
+
+/// What the conversion did with the guest registers.
+#[derive(Default, Debug)]
+pub struct Report {
+    pub written: usize,
+    pub dropped: usize,
+    /// Compute SH registers (0xB800..0xBFFF) in the guest set: the compute side's, not the draw's.
+    pub compute: usize,
+    /// (guest address, guest value, lost bits): guest fields the host register lacks.
+    pub lost: Vec<(u32, u32, u32)>,
+    /// Guest registers the map does not know (address, value).
+    pub unknown: Vec<(u32, u32)>,
+}
+
+/// Unknown guest registers a native draw may drop: (address, why). 0x283ac/0x283b0 are written
+/// by every DeS and Ghost of Yotei register set (0xff00ff00, 0x10000); Mesa does not know them,
+/// and draw 8917 is exact with them dropped (G3b).
+const UNKNOWN_DROPPABLE: [(u32, &str); 2] = [(0x283ac, "observed in every DeS/Yotei set, G3b exact without"), (0x283b0, "as 0x283ac")];
+
+/// PA_CL_OBJPRIM_ID_CNTL (gfx10.1, gone in gfx10.3 and gfx11; Ghost of Yotei writes 1 = OBJ_ID_SEL)
+/// only picks where the object ID comes from. It is dropped when nothing consumes the ID: the
+/// converted state has neither PA_CL_VS_OUT_CNTL.USE_VTX_SHD_OBJPRIM_ID nor
+/// VGT_DRAW_PAYLOAD_CNTL.OBJPRIM_ID_EN, and no user clip plane is enabled (PA_CL_CLIP_CNTL.UCP_ENA_0..5).
+fn objprim_id_unused(host: &State) -> bool {
+    let r = |a| host.regs.get(&a).copied().unwrap_or(0);
+    r(0x2881c) & 1 << 26 == 0 && r(0x28a98) & 1 == 0 && r(0x28810) & 0x3f == 0
+}
+
+/// Whether lost bits of guest register `a` are harmless for a native draw: performance hints, or
+/// fields State::overlay replaces (colour-target DCC, CMASK and FMASK), or state the host takes
+/// from another register (VGT_GS_ONCHIP_CNTL: GE_MAX_OUTPUT_PER_SUBGROUP).
+fn lost_ok(a: u32, lost: u32) -> bool {
+    match a {
+        0x28038 => true,                          // DB_DFSM_CONTROL: punchout/POPS-DFSM hints
+        0x28424 => lost & !0x0000_00ff == 0,      // CB_DCC_CONTROL overwrite-combiner hints
+        0x28830 => lost == 1 << 5,                // PA_SU_SMALL_PRIM_FILTER_CNTL bit 5 (guest-only hint)
+        0x28a44 => true,                          // VGT_GS_ONCHIP_CNTL
+        0x28c70..=0x28e1c => true,                // CB_COLORn_*: DCC, CMASK, FMASK (replaced by overlay)
+        0x28ee0..=0x28efc => true,                // CB_COLORn_ATTRIB3 FMASK/CMASK/level (replaced)
+        0x3096c => true,                          // GE_CNTL (semantic converter)
+        _ => false,
+    }
+}
+
+impl Report {
+    /// Whether the converted state may run natively: every unknown register is on the droppable
+    /// list and every lost field is harmless; otherwise the reason (the draw stays translated).
+    /// (Dropped registers are table decisions and need no check here; DB_SHADER_CONTROL's
+    /// EXEC_IF_OVERLAPPED, for one, is refused through its lost bits.)
+    pub fn admit(&self, host: &State) -> Result<(), String> {
+        let droppable = |a: u32| UNKNOWN_DROPPABLE.iter().any(|(u, _)| *u == a) || (a == 0x28834 && objprim_id_unused(host));
+        if let Some(&(a, v)) = self.unknown.iter().find(|(a, _)| !droppable(*a)) {
+            return Err(format!("unknown guest register {a:#x} = {v:#x}"));
+        }
+        if let Some(&(a, v, lost)) = self.lost.iter().find(|&&(a, _, lost)| !lost_ok(a, lost)) {
+            return Err(format!("guest register {a:#x} = {v:#x} sets fields the host lacks ({lost:#x})"));
+        }
+        Ok(())
+    }
+}
+
+impl State {
+    /// The host state of a guest register set (nonzero registers by byte address).
+    pub fn from_guest(guest: impl IntoIterator<Item = (u32, u32)>) -> (Self, Report) {
+        let mut s = State::default();
+        let mut r = Report::default();
+        for (a, v) in guest {
+            if (0xb800..0xc000).contains(&a) {
+                r.compute += 1;
+                continue;
+            }
+            match regmap::convert(a, v) {
+                Ok(Some(w)) => {
+                    if w.lost != 0 {
+                        r.lost.push((a, v, w.lost));
+                    }
+                    s.regs.insert(w.addr, w.value);
+                    r.written += 1;
+                }
+                Ok(None) => r.dropped += 1,
+                Err(Unknown(a)) => r.unknown.push((a, v)),
+            }
+        }
+        for (a, v) in HOST_GFX1151 {
+            s.regs.insert(a, v);
+        }
+        (s, r)
+    }
+
+    pub fn set(&mut self, addr: u32, vals: &[u32]) {
+        for (i, &v) in vals.iter().enumerate() {
+            self.regs.insert(addr + 4 * i as u32, v);
+        }
+    }
+
+    /// Every register in address runs: SET_CONTEXT_REG, SET_SH_REG (gfx) and SET_UCONFIG_REG,
+    /// with VGT_PRIMITIVE_TYPE through SET_UCONFIG_REG_INDEX (index 1) as gfx9+ requires.
+    pub fn emit(&self, ib: &mut Ib) {
+        let mut run: Vec<u32> = Vec::new();
+        let mut start = 0u32;
+        let flush = |ib: &mut Ib, start: u32, run: &mut Vec<u32>| {
+            if run.is_empty() {
+                return;
+            }
+            match start {
+                0x28000..=0x28fff => ib.ctx(start, run),
+                0xb000..=0xbfff => ib.sh_gfx(start, run),
+                0x30000..=0x3ffff => ib.uconfig(start, run),
+                _ => panic!("reemit: register {start:#x} outside the context, SH and UCONFIG spaces"),
+            }
+            run.clear();
+        };
+        let space = |a: u32| match a {
+            0x28000..=0x28fff => 0,
+            0xb000..=0xbfff => 1,
+            _ => 2,
+        };
+        for (&a, &v) in &self.regs {
+            if a == 0x30908 {
+                flush(ib, start, &mut run);
+                ib.uconfig_index(a, 1, v);
+                continue;
+            }
+            if run.is_empty() || a != start + 4 * run.len() as u32 || space(a) != space(start) {
+                flush(ib, start, &mut run);
+                start = a;
+            }
+            run.push(v);
+        }
+        flush(ib, start, &mut run);
+    }
+}
+
+/// A lifted program as the backend places it: code address, resources, user data.
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub va: u64,
+    pub rsrc1: u32,
+    pub rsrc2: u32,
+    pub user: Vec<u32>,
+}
+
+/// A colour target in host memory: base address and CB_COLORn_ATTRIB3 (swizzle mode, 2D). Size,
+/// format and number type stay the guest's (ATTRIB2 and INFO from the guest state).
+#[derive(Clone, Copy, Debug)]
+pub struct ColorTarget {
+    pub va: u64,
+    pub attrib3: u32,
+}
+
+/// CB_COLORn_ATTRIB3 for an image with AMD DRM format modifier `m` (drm_fourcc.h AMD_FMT_MOD):
+/// vendor 2, TILE_VERSION gfx11 (4), COLOR_SW_MODE = TILE, RESOURCE_TYPE 2D. None for other vendors
+/// or versions and for DCC modifiers (not supported yet).
+pub fn attrib3_from_modifier(m: u64) -> Option<u32> {
+    if m == 0 {
+        return Some(1 << 24); // DRM_FORMAT_MOD_LINEAR
+    }
+    let (vendor, version, tile, dcc) = (m >> 56, m & 0xff, (m >> 8) & 0x1f, (m >> 13) & 1);
+    (vendor == 2 && version == 4 && dcc == 0).then_some((tile as u32) << 14 | 1 << 24)
+}
+
+impl State {
+    /// The backend-owned part of a native draw over the converted guest state: the NGG (ES) and
+    /// pixel programs, colour targets (`None`: that target off), no depth or stencil. The guest's
+    /// compute SH registers were never taken; its DCC and CMASK settings are replaced.
+    pub fn overlay(&mut self, es: &Program, ps: &Program, targets: &[Option<ColorTarget>; 8]) {
+        self.set(0xb320, &[(es.va >> 8) as u32]); // SPI_SHADER_PGM_LO_ES (HI from the preamble's code window)
+        self.set(0xb228, &[es.rsrc1, es.rsrc2]);
+        self.set(0xb230, &es.user);
+        self.set(0xb020, &[(ps.va >> 8) as u32, (ps.va >> 40) as u32 & 0xff, ps.rsrc1, ps.rsrc2]);
+        self.set(0xb030, &ps.user);
+        for (i, t) in targets.iter().enumerate() {
+            let r = 0x3c * i as u32;
+            match t {
+                Some(t) => {
+                    self.set(0x28c60 + r, &[(t.va >> 8) as u32]); // CB_COLORn_BASE
+                    self.set(0x28e40 + 4 * i as u32, &[(t.va >> 40) as u32 & 0xff]); // BASE_EXT
+                    self.set(0x28c94 + r, &[0]); // DCC_BASE
+                    self.set(0x28ea0 + 4 * i as u32, &[0]); // DCC_BASE_EXT
+                    self.set(0x28c6c + r, &[0]); // VIEW
+                    self.set(0x28c74 + r, &[0]); // ATTRIB
+                    self.set(0x28c78 + r, &[0x448]); // FDCC_CONTROL as RADV sets it without DCC
+                    self.set(0x28ee0 + 4 * i as u32, &[t.attrib3]);
+                }
+                None => self.set(0x28c70 + r, &[0]), // INFO: target off
+            }
+        }
+        self.set(0x28040, &[0, 0]); // DB_Z_INFO, DB_STENCIL_INFO: no depth or stencil
+    }
+}
+
+/// Parses register set `id` of a DS_CAPTURE_REGS `regsets-<flip>.txt` (`regset <id> (...)` then
+/// `  <addr> <value>` lines).
+pub fn parse_regset(text: &str, id: usize) -> Option<Vec<(u32, u32)>> {
+    let mut on = false;
+    let mut found = false;
+    let mut out = Vec::new();
+    for l in text.lines() {
+        if let Some(rest) = l.strip_prefix("regset ") {
+            on = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) == Some(id);
+            found |= on;
+            continue;
+        }
+        if on {
+            let mut it = l.split_whitespace();
+            let (Some(a), Some(v)) = (it.next(), it.next()) else { continue };
+            let p = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+            out.push((p(a)?, p(v)?));
+        }
+    }
+    found.then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regset_to_runs() {
+        let text = "regset 0 (3 registers)\n  0x28b54 0x02002000\n  0x3096c 0x00008040\n  0x0b830 0x03088812\nregset 1 (1 registers)\n  0x28a44 0x10020040\n  0x30908 0x00000004\n";
+        let g = parse_regset(text, 0).unwrap();
+        let (s, r) = State::from_guest(g);
+        assert_eq!(s.regs[&0x28b54], 0x02012010);
+        assert_eq!(s.regs[&0x3096c], 0x1f808040);
+        assert_eq!((r.written, r.dropped, r.compute, r.unknown.len()), (2, 0, 1, 0));
+        assert!(!s.regs.contains_key(&0xb830));
+        let (s1, r1) = State::from_guest(parse_regset(text, 1).unwrap());
+        assert_eq!(r1.dropped, 1);
+        let mut ib = Ib::new(false);
+        s1.emit(&mut ib);
+        // The host SH registers (two runs), GE_PC_ALLOC, then VGT_PRIMITIVE_TYPE indexed.
+        assert_eq!(ib.w[0], super::super::pkt3(0x76, 1)); // SET_SH_REG
+        assert!(ib.w.windows(3).any(|w| w == [super::super::pkt3(0x7a, 1), ((0x30908 - 0x30000) / 4) | (1 << 28), 4]));
+        assert!(parse_regset(text, 7).is_none());
+    }
+
+    #[test]
+    fn admission() {
+        // Draw 8917's set is admitted (its lost and unknown registers are all on the lists).
+        let (s, r) = State::from_guest([(0x28c70, 0x1004_0730), (0x283ac, 0xff00_ff00), (0x28830, 0x21), (0x3096c, 0x8040)]);
+        assert_eq!(r.admit(&s), Ok(()));
+        // POPS overlap (DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED) and an unknown register refuse.
+        let (s, r) = State::from_guest([(0x2880c, 0x0002_0600)]);
+        assert!(r.admit(&s).unwrap_err().contains("0x2880c"));
+        let (s, r) = State::from_guest([(0xb648, 1)]);
+        assert!(r.admit(&s).unwrap_err().contains("unknown"));
+        // Yotei's object-ID select is dropped while nothing consumes the ID, refused when a user
+        // clip plane is on.
+        let (s, r) = State::from_guest([(0x28834, 1), (0x28810, 0x0108_0000)]);
+        assert_eq!(r.admit(&s), Ok(()));
+        let (s, r) = State::from_guest([(0x28834, 1), (0x28810, 0x0108_0001)]);
+        assert!(r.admit(&s).is_err());
+    }
+
+    #[test]
+    fn modifier_attrib3_and_overlay() {
+        // G3c's RGBA16F modifier: gfx11, 64KB_R_X, no DCC.
+        assert_eq!(attrib3_from_modifier(0x0200_0000_1860_1b04), Some(27 << 14 | 1 << 24));
+        assert_eq!(attrib3_from_modifier(0), Some(1 << 24));
+        assert_eq!(attrib3_from_modifier(0x0200_0000_1860_3b04), None); // DCC
+        let mut s = State::default();
+        let p = Program { va: 0x1_2345_6700, rsrc1: 1, rsrc2: 2, user: vec![7, 8] };
+        let mut t = [None; 8];
+        t[0] = Some(ColorTarget { va: 0x80_0000_0000, attrib3: 1 << 24 });
+        s.overlay(&p, &p, &t);
+        assert_eq!(s.regs[&0x28c60], 0x8000_0000);
+        assert_eq!(s.regs[&0x28e40], 0);
+        assert_eq!(s.regs[&0x28cac], 0); // CB_COLOR1_INFO off
+        assert_eq!((s.regs[&0xb020], s.regs[&0xb024], s.regs[&0xb234]), (0x0123_4567, 0, 8));
+    }
+}

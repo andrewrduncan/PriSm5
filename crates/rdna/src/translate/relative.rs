@@ -87,8 +87,12 @@ fn jumps(code: &[Inst]) -> Jumps {
 /// The instruction run just before `code[k]`: the one before it, or the branch to it, when
 /// that is the block's only way in (a merge or a loop's head has two or more).
 fn pred(code: &[Inst], names: &[&str], targets: &Jumps, k: usize) -> Option<usize> {
+    // Entry may be reached directly from launch even when it has a backedge.
+    if k == 0 {
+        return None;
+    }
     let jumps = targets.get(&code[k].pc).map_or(&[][..], |v| &v[..]);
-    let fall = k > 0 && !matches!(names[k - 1], "s_branch" | "s_endpgm");
+    let fall = !matches!(names[k - 1], "s_branch" | "s_endpgm");
     match (jumps, fall) {
         ([], true) => Some(k - 1),
         ([j], false) => Some(*j),

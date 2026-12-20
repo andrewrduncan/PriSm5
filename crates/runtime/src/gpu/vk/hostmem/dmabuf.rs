@@ -189,6 +189,12 @@ static PINNING: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 static ALONE: parking_lot::Mutex<std::collections::BTreeMap<u64, Vec<(u64, u64, u64, u64)>>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 static ALONE_LIVE: AtomicU64 = AtomicU64::new(0);
 
+/// Runs `f` with `give_back` shut out (the native VM manager's chunk imports pin pages in it).
+pub fn with_pinning(f: &mut dyn FnMut()) {
+    let _pinning = PINNING.read();
+    f();
+}
+
 /// `sections::give_back`, with the pages dma-bufs pin kept, in steps of `STEP`: imports wait only
 /// for one step (MB-14). Nothing while host-pointer imports are in use (what those pin is not
 /// listed here), or while a page is being pinned: at its next turn.
@@ -206,6 +212,9 @@ pub fn give_back(most: u64) -> u64 {
         }
         let t = std::time::Instant::now();
         let mut held: Vec<(u64, u64, u64, u64)> = ALONE.lock().values().flatten().copied().collect();
+        // The native VM mirror's chunks (DS_NATIVE_VM): its imports run under `PINNING` too.
+        #[cfg(target_os = "linux")]
+        held.extend(crate::native_vm::pins());
         let cb = chunk_bytes();
         if let Some(c) = CHUNKS.lock().as_ref() {
             held.extend(c.by_key.iter().map(|(&(d, i, k), ch)| (d, i, k * cb, k * cb + ch.len)));

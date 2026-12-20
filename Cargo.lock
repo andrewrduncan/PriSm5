@@ -420,6 +420,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "backend-amd"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "libc",
+ "rdna",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "backend-vulkan"
 version = "0.1.0"
 
@@ -2649,6 +2660,7 @@ dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
  "ash",
+ "backend-amd",
  "block2 0.6.2",
  "cc",
  "dsconfig",
@@ -2809,6 +2821,7 @@ dependencies = [
 name = "rdna"
 version = "0.1.0"
 dependencies = [
+ "libloading",
  "rspirv",
 ]
 

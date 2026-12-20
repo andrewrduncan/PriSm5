@@ -581,6 +581,9 @@ pub struct Plan {
     pub errors: Vec<String>,
     /// Fallbacks taken that leave the program translatable (reported as translation warnings).
     pub notes: Vec<String>,
+    /// Samplers whose provenance was replaced by a Vulkan translation approximation.
+    /// Native descriptor admission must not treat those words as proven constants.
+    pub approximate_samplers: HashSet<usize>,
     /// s_buffer_load pc -> provenance of the V# it reads through.
     pub table_loads: HashMap<u32, Vec<Prov>>,
     /// Per such load: its immediate offset, its whole offset when constant, and a number its
@@ -1763,6 +1766,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
             // (An S#'s last word is the border colour: unknown, it leaves the filters and
             // addressing of the other three as they are.)
             if r.kind == ResKind::Sampler && r.dwords[..3].iter().all(known) {
+                plan.approximate_samplers.insert(i);
                 r.dwords[3] = Prov::Const(0);
                 continue;
             }
@@ -1772,6 +1776,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
                 // wrap, the whole LOD range: the title's usual one) rather than refusing the
                 // program, which drops its draws. Filtering and addressing may differ.
                 plan.notes.push(format!("sampler resource {i} unresolvable ({:?}): a default linear, wrapping S# used", r.dwords));
+                plan.approximate_samplers.insert(i);
                 r.dwords = DEFAULT_SAMPLER.iter().map(|&w| Prov::Const(w)).collect();
                 continue;
             }

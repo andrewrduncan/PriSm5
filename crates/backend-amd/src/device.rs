@@ -1,0 +1,202 @@
+//! The shared device (DESIGN.md §2): RADV's amdgpu device, found through the render node of the
+//! Vulkan physical device, and checked to be the same drm_file (so the same GPU VM).
+
+use crate::drm::{self, Dev, Drm};
+use std::ffi::c_void;
+
+/// Host graphics levels the native backend knows. Only `admitted()` ones run guest code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GfxLevel {
+    Gfx10_1,
+    Gfx10_3,
+    Gfx11,
+    Gfx11_5,
+    Gfx12,
+}
+
+impl GfxLevel {
+    /// From the kernel's family id and external revision (as Mesa's ac_gpu_info does).
+    pub fn from_family(family: u32, external_rev: u32) -> Option<GfxLevel> {
+        Some(match family {
+            143 if external_rev >= 0x28 => GfxLevel::Gfx10_3, // AMDGPU_FAMILY_NV: Sienna Cichlid on
+            143 => GfxLevel::Gfx10_1,
+            144 | 146 | 149 | 151 => GfxLevel::Gfx10_3, // VGH, YC, GC_10_3_6, GC_10_3_7
+            145 | 148 => GfxLevel::Gfx11,                // GC_11_0_0, GC_11_0_1
+            150 => GfxLevel::Gfx11_5,                    // GC_11_5_0 (Strix, Strix Halo: gfx1150/1151)
+            152 => GfxLevel::Gfx12,                      // GC_12_0_0 (RX 9000: gfx1200/1201)
+            _ => return None,
+        })
+    }
+
+    /// Proved on hardware by E1-E3 (gfx1151 on the EVO, gfx1201 on the rig). gfx10.3 lifts
+    /// offline but has not run; gfx10.1 has no ray tracing and is not a target.
+    pub fn admitted(self) -> bool {
+        matches!(self, GfxLevel::Gfx11 | GfxLevel::Gfx11_5 | GfxLevel::Gfx12)
+    }
+
+    pub fn is_gfx12(self) -> bool {
+        self == GfxLevel::Gfx12
+    }
+}
+
+/// What the device is.
+#[derive(Clone, Debug)]
+pub struct Info {
+    pub device_id: u32,
+    pub family: u32,
+    pub external_rev: u32,
+    pub gfx: Option<GfxLevel>,
+    pub compute_rings: u32,
+    pub gfx_rings: u32,
+    pub ib_start_alignment: u32,
+    pub ib_size_alignment: u32,
+    /// The DRM client id shared with RADV, when the kernel reports it.
+    pub client: Option<u64>,
+}
+
+pub struct Device {
+    pub drm: Drm,
+    pub dev: Dev,
+    pub info: Info,
+    fault0: Option<drm::GpuvmFault>,
+}
+
+// SAFETY: libdrm_amdgpu's device handle is thread-safe (it locks internally, as RADV relies on).
+unsafe impl Send for Device {}
+unsafe impl Sync for Device {}
+
+/// The DRM client id of an open DRM fd (/proc/self/fdinfo, kernel 5.19+).
+fn drm_client(fd: i32) -> Option<u64> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
+    info.lines().find_map(|l| l.strip_prefix("drm-client-id:").and_then(|v| v.trim().parse().ok()))
+}
+
+/// Client ids of this process's open fds on `node`.
+fn clients_on(node: &str) -> Vec<u64> {
+    let Ok(fds) = std::fs::read_dir("/proc/self/fd") else { return Vec::new() };
+    fds.flatten()
+        .filter_map(|e| {
+            if std::fs::read_link(e.path()).ok()?.as_os_str() != std::ffi::OsStr::new(node) {
+                return None;
+            }
+            drm_client(e.file_name().to_str()?.parse().ok()?)
+        })
+        .collect()
+}
+
+impl Device {
+    /// Opens the render node of the Vulkan device RADV already created and initialises
+    /// libdrm_amdgpu on it. Refuses unless libdrm deduplicated to RADV's device: the DRM client
+    /// id of libdrm's fd must be one RADV's fds have.
+    pub fn open(render_minor: i64) -> Result<Device, String> {
+        let drm = Drm::load()?;
+        if !drm.was_loaded {
+            return Err("libdrm_amdgpu was not loaded before the native backend: RADV must create its device first (a second library instance would make a second GPU VM)".into());
+        }
+        let node = format!("/dev/dri/renderD{render_minor}");
+        let before = clients_on(&node);
+        if before.is_empty() {
+            return Err(format!("no open fd on {node}: the Vulkan device is not on this render node"));
+        }
+        let cnode = std::ffi::CString::new(node.clone()).unwrap();
+        // SAFETY: open(2) with a valid path.
+        let fd = unsafe { libc::open(cnode.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(format!("open {node}: {}", std::io::Error::last_os_error()));
+        }
+        let (mut maj, mut min, mut dev) = (0u32, 0u32, std::ptr::null_mut());
+        // SAFETY: valid fd and out pointers.
+        let r = unsafe { (drm.f.amdgpu_device_initialize)(fd, &mut maj, &mut min, &mut dev) };
+        if r != 0 {
+            unsafe { libc::close(fd) };
+            return Err(format!("amdgpu_device_initialize: {}", drm::errno_text(r)));
+        }
+        // SAFETY: dev is a valid device handle.
+        let devfd = unsafe { (drm.f.amdgpu_device_get_fd)(dev) };
+        let client = drm_client(devfd);
+        // libdrm dups the fd of a device it creates and ignores ours when it deduplicates, so
+        // ours is never needed (and fd inequality proves nothing: the client id decides).
+        unsafe { libc::close(fd) };
+        if !client.is_some_and(|c| before.contains(&c)) {
+            unsafe { (drm.f.amdgpu_device_deinitialize)(dev) };
+            return Err(match client {
+                Some(c) => format!("libdrm's device (DRM client {c}) is not RADV's ({before:?}): the GPU VM would not be shared"),
+                None => "the kernel reports no DRM client ids (fdinfo): the shared GPU VM cannot be verified".into(),
+            });
+        }
+        let info = query(&drm, dev, client)?;
+        let mut d = Device { drm, dev, info, fault0: None };
+        d.fault0 = d.fault();
+        Ok(d)
+    }
+
+    /// The VM's last recorded GPU page fault (kernel 6.9+), None if unsupported.
+    pub fn fault(&self) -> Option<drm::GpuvmFault> {
+        let mut f = drm::GpuvmFault::default();
+        // SAFETY: the buffer is the struct the query fills.
+        let r = unsafe {
+            (self.drm.f.amdgpu_query_info)(self.dev, drm::INFO_GPUVM_FAULT, std::mem::size_of::<drm::GpuvmFault>() as u32, (&mut f as *mut drm::GpuvmFault).cast())
+        };
+        (r == 0).then_some(f)
+    }
+
+    /// A fault recorded since the device was opened (or since `fault_seen`).
+    pub fn new_fault(&self) -> Option<drm::GpuvmFault> {
+        self.fault().filter(|f| Some(*f) != self.fault0 && f.addr != 0)
+    }
+
+    pub fn fault_seen(&mut self) {
+        self.fault0 = self.fault();
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        // SAFETY: drops our reference; RADV keeps its own.
+        unsafe { (self.drm.f.amdgpu_device_deinitialize)(self.dev) };
+    }
+}
+
+fn query(drm: &Drm, dev: Dev, client: Option<u64>) -> Result<Info, String> {
+    // struct drm_amdgpu_info_device: device_id, chip_rev, external_rev, pci_rev, family, ...
+    let mut buf = [0u32; 128];
+    // SAFETY: the buffer is larger than the struct; the kernel copies at most the size given.
+    let r = unsafe { (drm.f.amdgpu_query_info)(dev, drm::INFO_DEV_INFO, std::mem::size_of_val(&buf) as u32, buf.as_mut_ptr() as *mut c_void) };
+    if r != 0 {
+        return Err(format!("AMDGPU_INFO_DEV_INFO: {}", drm::errno_text(r)));
+    }
+    let ip = |ty: u32| {
+        let mut i = drm::HwIpInfo::default();
+        // SAFETY: valid out pointer.
+        let r = unsafe { (drm.f.amdgpu_query_hw_ip_info)(dev, ty, 0, &mut i) };
+        if r == 0 { i } else { drm::HwIpInfo::default() }
+    };
+    let (comp, gfx) = (ip(drm::HW_IP_COMPUTE), ip(drm::HW_IP_GFX));
+    Ok(Info {
+        device_id: buf[0],
+        external_rev: buf[2],
+        family: buf[4],
+        gfx: GfxLevel::from_family(buf[4], buf[2]),
+        compute_rings: comp.available_rings.count_ones(),
+        gfx_rings: gfx.available_rings.count_ones(),
+        ib_start_alignment: comp.ib_start_alignment.max(gfx.ib_start_alignment).max(256),
+        ib_size_alignment: comp.ib_size_alignment.max(gfx.ib_size_alignment).max(4),
+        client,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn families() {
+        assert_eq!(GfxLevel::from_family(150, 0), Some(GfxLevel::Gfx11_5));
+        assert_eq!(GfxLevel::from_family(152, 0), Some(GfxLevel::Gfx12));
+        assert_eq!(GfxLevel::from_family(143, 0x28), Some(GfxLevel::Gfx10_3));
+        assert_eq!(GfxLevel::from_family(143, 0x01), Some(GfxLevel::Gfx10_1));
+        assert!(!GfxLevel::Gfx10_1.admitted() && !GfxLevel::Gfx10_3.admitted());
+        assert!(GfxLevel::Gfx11_5.admitted() && GfxLevel::Gfx12.admitted());
+        assert_eq!(GfxLevel::from_family(141, 0), None);
+    }
+}
