@@ -136,6 +136,112 @@ impl Drop for GpuBuf {
     }
 }
 
+/// Memory from another driver or API (a Vulkan image's dma-buf) imported and mapped at a GPU VA of
+/// ours. Not VM_ALWAYS_VALID: a submit that uses it names it in its BO list ([`ImportedBuf::bo_list`]
+/// or the `kms` handle in a larger list). No CPU mapping (the memory may be VRAM).
+pub struct ImportedBuf {
+    dev: Arc<Device>,
+    bo: Bo,
+    va_handle: drm::VaHandle,
+    pub va: u64,
+    pub size: u64,
+    /// The BO's KMS handle on our device, for BO lists.
+    pub kms: u32,
+    list: u32,
+}
+
+// SAFETY: plain shared GPU memory; users synchronise through the exporter's and our fences.
+unsafe impl Send for ImportedBuf {}
+unsafe impl Sync for ImportedBuf {}
+
+impl ImportedBuf {
+    /// Imports dma-buf `fd` (the caller keeps and closes its fd) and maps all of it read-write.
+    pub fn import(dev: &Arc<Device>, fd: std::os::fd::RawFd) -> Result<ImportedBuf, String> {
+        let f = &dev.drm.f;
+        let mut res = drm::BoImportResult { buf_handle: std::ptr::null_mut(), alloc_size: 0 };
+        // SAFETY: valid device and out pointer; the fd is the caller's open dma-buf.
+        let r = unsafe { (f.amdgpu_bo_import)(dev.dev, drm::HANDLE_DMA_BUF_FD, fd as u32, &mut res) };
+        if r != 0 {
+            return Err(format!("amdgpu_bo_import: {}", drm::errno_text(r)));
+        }
+        let (bo, size) = (res.buf_handle, res.alloc_size.next_multiple_of(1 << 16));
+        let mut kms = 0u32;
+        let (mut va, mut va_handle) = (0u64, std::ptr::null_mut());
+        // SAFETY: the imported BO and out pointers.
+        let r = unsafe { (f.amdgpu_bo_export)(bo, drm::HANDLE_KMS, &mut kms) };
+        let r = if r == 0 { unsafe { (f.amdgpu_va_range_alloc)(dev.dev, drm::VA_RANGE_GENERAL, size, 1 << 16, 0, &mut va, &mut va_handle, drm::VA_RANGE_HIGH as u64) } } else { r };
+        if r != 0 {
+            unsafe { (f.amdgpu_bo_free)(bo) };
+            return Err(format!("imported BO handle or VA range: {}", drm::errno_text(r)));
+        }
+        let r = unsafe { (f.amdgpu_bo_va_op_raw)(dev.dev, bo, 0, size, va, drm::PAGE_READABLE | drm::PAGE_WRITEABLE, drm::VA_OP_MAP) };
+        if r != 0 {
+            unsafe {
+                (f.amdgpu_va_range_free)(va_handle);
+                (f.amdgpu_bo_free)(bo);
+            }
+            return Err(format!("mapping an imported {size:#x} BO: {}", drm::errno_text(r)));
+        }
+        let mut entry = [drm::BoListEntry { bo_handle: kms, bo_priority: 0 }];
+        let mut list = 0u32;
+        let r = unsafe { (f.amdgpu_bo_list_create_raw)(dev.dev, 1, entry.as_mut_ptr(), &mut list) };
+        if r != 0 {
+            unsafe {
+                (f.amdgpu_bo_va_op_raw)(dev.dev, bo, 0, size, va, 0, drm::VA_OP_UNMAP);
+                (f.amdgpu_va_range_free)(va_handle);
+                (f.amdgpu_bo_free)(bo);
+            }
+            return Err(format!("amdgpu_bo_list_create_raw: {}", drm::errno_text(r)));
+        }
+        Ok(ImportedBuf { dev: dev.clone(), bo, va_handle, va, size, kms, list })
+    }
+
+    /// A BO list naming only this buffer (for submits whose other memory is VM_ALWAYS_VALID).
+    pub fn bo_list(&self) -> u32 {
+        self.list
+    }
+}
+
+impl Drop for ImportedBuf {
+    fn drop(&mut self) {
+        let f = &self.dev.drm.f;
+        // SAFETY: owners drop only after the work using the buffer completed.
+        unsafe {
+            (f.amdgpu_bo_list_destroy_raw)(self.dev.dev, self.list);
+            (f.amdgpu_bo_va_op_raw)(self.dev.dev, self.bo, 0, self.size, self.va, 0, drm::VA_OP_UNMAP);
+            (f.amdgpu_va_range_free)(self.va_handle);
+            (f.amdgpu_bo_free)(self.bo);
+        }
+    }
+}
+
+/// A drm syncobj from another driver or API (a Vulkan timeline semaphore exported as OPAQUE_FD),
+/// imported for submit waits: `(handle, point)` in [`Queue::submit`]'s `waits`.
+pub struct ImportedSyncobj {
+    dev: Arc<Device>,
+    pub handle: u32,
+}
+
+impl ImportedSyncobj {
+    /// Imports syncobj fd `fd` (the caller keeps and closes its fd).
+    pub fn import(dev: &Arc<Device>, fd: std::os::fd::RawFd) -> Result<ImportedSyncobj, String> {
+        let mut handle = 0u32;
+        // SAFETY: valid device, the caller's open syncobj fd, out pointer.
+        let r = unsafe { (dev.drm.f.amdgpu_cs_import_syncobj)(dev.dev, fd, &mut handle) };
+        if r != 0 {
+            return Err(format!("amdgpu_cs_import_syncobj: {}", drm::errno_text(r)));
+        }
+        Ok(ImportedSyncobj { dev: dev.clone(), handle })
+    }
+}
+
+impl Drop for ImportedSyncobj {
+    fn drop(&mut self) {
+        // SAFETY: our handle; owners drop after the submits waiting on it were made.
+        unsafe { (self.dev.drm.f.amdgpu_cs_destroy_syncobj)(self.dev.dev, self.handle) };
+    }
+}
+
 /// Which hardware engine a guest queue runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
@@ -199,6 +305,18 @@ unsafe impl Sync for QueueHandle {}
 impl QueueHandle {
     pub fn syncobj(&self) -> u32 {
         self.syncobj
+    }
+
+    /// The queue's timeline syncobj as an fd (drm syncobj; Vulkan imports it as a timeline
+    /// semaphore with OPAQUE_FD on RADV). The caller owns and closes the fd.
+    pub fn export_fd(&self) -> Result<std::os::fd::RawFd, String> {
+        let mut fd = -1;
+        // SAFETY: our syncobj and an out pointer.
+        let r = unsafe { (self.dev.drm.f.amdgpu_cs_export_syncobj)(self.dev.dev, self.syncobj, &mut fd) };
+        if r != 0 {
+            return Err(format!("amdgpu_cs_export_syncobj: {}", drm::errno_text(r)));
+        }
+        Ok(fd)
     }
 
     /// The signalled point of the timeline (failed work signals too).

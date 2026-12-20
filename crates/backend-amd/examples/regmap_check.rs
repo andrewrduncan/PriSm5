@@ -1,10 +1,21 @@
-//! regmap_check <regsets-N.txt> <set id>: one captured guest register set (DS_CAPTURE_REGS) through
+//! regmap_check <regsets-N.txt> <set id | admit>: one captured guest register set (DS_CAPTURE_REGS) through
 //! the re-emitter's register map, as host writes `addr value [lost bits]`, plus unknown and dropped
 //! registers. For diffing against a host state that is known to work.
 use backend_amd::pm4::regmap::{convert, Unknown};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args[2] == "admit" {
+        // Every set of the file: admitted for a native draw, or why not.
+        let text = std::fs::read_to_string(&args[1]).expect("regsets file");
+        let mut id = 0;
+        while let Some(g) = backend_amd::pm4::reemit::parse_regset(&text, id) {
+            let (_, r) = backend_amd::pm4::reemit::State::from_guest(g);
+            println!("set {id}: {}", r.admit().map(|_| "admitted".to_string()).unwrap_or_else(|e| e));
+            id += 1;
+        }
+        return;
+    }
     let (path, id) = (&args[1], &args[2]);
     let text = std::fs::read_to_string(path).expect("regsets file");
     let mut on = false;
