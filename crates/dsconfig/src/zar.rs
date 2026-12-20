@@ -1312,7 +1312,13 @@ fn finish(r: io::Result<Written>, partial: &Path, out: &Path) -> io::Result<Writ
 
 /// Writes the archive of `tree` into `partial` (left there, whole or not, for the caller).
 fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, profile: Option<Profile>, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
-    let file = File::create_new(partial)?;
+    let file = File::create_new(partial).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::new(e.kind(), format!("{} already exists. If no conversion is running and a previous conversion crashed, remove this unfinished file and try again.", partial.display()))
+        } else {
+            e
+        }
+    })?;
     let result = write_tree_inner(tree, file, level, threads, profile, progress);
     if result.is_err() { let _ = std::fs::remove_file(partial); }
     result
