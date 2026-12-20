@@ -195,6 +195,7 @@ syms!("libdrm_amdgpu.so.1", Amdgpu {
     amdgpu_va_range_alloc: fn(Dev, u32, u64, u64, u64, *mut u64, *mut VaHandle, u64) -> c_int;
     amdgpu_va_range_free: fn(VaHandle) -> c_int;
     amdgpu_bo_import: fn(Dev, u32, u32, *mut BoImportResult) -> c_int;
+    amdgpu_bo_query_info: fn(Bo, *mut BoInfo) -> c_int;
     amdgpu_bo_export: fn(Bo, u32, *mut u32) -> c_int;
     amdgpu_create_bo_from_user_mem: fn(Dev, *mut c_void, u64, *mut Bo) -> c_int;
     amdgpu_query_info: fn(Dev, u32, u32, *mut c_void) -> c_int;
@@ -213,6 +214,20 @@ syms!("libdrm_amdgpu.so.1", Amdgpu {
     amdgpu_cs_export_syncobj: fn(Dev, u32, *mut c_int) -> c_int;
     amdgpu_cs_import_syncobj: fn(Dev, c_int, *mut u32) -> c_int;
 });
+
+/// libdrm's `amdgpu_bo_info` with its `amdgpu_bo_metadata`: the tiling flags and the UMD metadata
+/// the exporter (RADV: `radv_image_bo_set_metadata`) stored on a shared BO.
+#[repr(C)]
+pub struct BoInfo {
+    pub alloc_size: u64,
+    pub phys_alignment: u64,
+    pub preferred_heap: u32,
+    pub alloc_flags: u64,
+    pub metadata_flags: u64,
+    pub tiling_info: u64,
+    pub size_metadata: u32,
+    pub umd_metadata: [u32; 64],
+}
 
 /// The loaded library and whether RADV (or anyone) had loaded it before us.
 pub struct Drm {

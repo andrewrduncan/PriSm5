@@ -197,6 +197,20 @@ impl ImportedBuf {
     }
 
     /// A BO list naming only this buffer (for submits whose other memory is VM_ALWAYS_VALID).
+    /// The exporter's BO metadata: (tiling flags, UMD metadata dwords). Gfx9+ tiling flags:
+    /// SWIZZLE_MODE bits 0..4, DCC_OFFSET_256B 5..28, DCC_PITCH_MAX 29..42, DCC_INDEPENDENT_64B
+    /// 43, DCC_INDEPENDENT_128B 44, SCANOUT 63.
+    pub fn metadata(&self) -> Result<(u64, Vec<u32>), String> {
+        // SAFETY: zeroed plain C struct as out parameter.
+        let mut info: drm::BoInfo = unsafe { std::mem::zeroed() };
+        let r = unsafe { (self.dev.drm.f.amdgpu_bo_query_info)(self.bo, &mut info) };
+        if r != 0 {
+            return Err(format!("amdgpu_bo_query_info: {}", drm::errno_text(r)));
+        }
+        let n = ((info.size_metadata as usize) / 4).min(64);
+        Ok((info.tiling_info, info.umd_metadata[..n].to_vec()))
+    }
+
     pub fn bo_list(&self) -> u32 {
         self.list
     }

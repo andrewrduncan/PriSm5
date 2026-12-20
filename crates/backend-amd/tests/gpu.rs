@@ -1756,3 +1756,75 @@ fn tri_state_passthrough_msg(ib: &mut Ib, a: &TriAddrs) {
     ib.w.extend_from_slice(&[pkt3(0x58, 6), 0x00022000, 0xffffffff, 0x01ffffff, 0x00000000, 0x00000000, 0x80000000, 0x00010000]); // ACQUIRE_MEM
     ib.w.extend_from_slice(&[pkt3(0x42, 0), 0x00000000]); // PFP_SYNC_ME
 }
+
+/// Depth targets for native draws (DESIGN §9.4 'Next' 2): RADV puts no depth image on a DRM
+/// modifier. Does an exported depth image's BO carry its layout? Creates D32 and D32S8 images
+/// with external memory (each handle type RADV admits), exports and imports them, and prints the
+/// BO's tiling flags and RADV's UMD metadata. No GPU work is submitted.
+#[test]
+#[ignore = "GPU: RADV device"]
+fn depth_export_probe() {
+    use ash::{ext, khr};
+    use backend_amd::queue::ImportedBuf;
+    use std::os::fd::AsRawFd;
+    let radv = radv_with(&[khr::external_memory_fd::NAME, ext::external_memory_dma_buf::NAME]);
+    let (vkd, inst) = (&radv.device, &radv.instance);
+    let dev = Arc::new(Device::open(radv.minor).expect("device"));
+    let fd_ext = khr::external_memory_fd::Device::new(inst, vkd);
+    for fmt in [vk::Format::D32_SFLOAT, vk::Format::D32_SFLOAT_S8_UINT, vk::Format::D16_UNORM] {
+        for ht in [vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD] {
+            let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
+            let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(ht);
+            let info = vk::PhysicalDeviceImageFormatInfo2::default().format(fmt).ty(vk::ImageType::TYPE_2D).tiling(vk::ImageTiling::OPTIMAL).usage(usage).push_next(&mut ext_info);
+            let mut ext_props = vk::ExternalImageFormatProperties::default();
+            let mut out = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
+            if let Err(e) = unsafe { inst.get_physical_device_image_format_properties2(radv.pd, &info, &mut out) } {
+                eprintln!("{fmt:?} {ht:?}: not supported ({e})");
+                continue;
+            }
+            let feats = ext_props.external_memory_properties.external_memory_features;
+            let mut ext_img = vk::ExternalMemoryImageCreateInfo::default().handle_types(ht);
+            let image = unsafe {
+                vkd.create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(fmt)
+                        .extent(vk::Extent3D { width: 1920, height: 1080, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(usage)
+                        .push_next(&mut ext_img),
+                    None,
+                )
+            }
+            .expect("depth image");
+            let req = unsafe { vkd.get_image_memory_requirements(image) };
+            let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(ht);
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let memory = unsafe { vkd.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(req.memory_type_bits.trailing_zeros()).push_next(&mut export).push_next(&mut dedicated), None) }.unwrap();
+            unsafe { vkd.bind_image_memory(image, memory, 0) }.unwrap();
+            let fd = unsafe { fd_ext.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(ht)) }.expect("memory fd");
+            let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+            match ImportedBuf::import(&dev, fd.as_raw_fd()) {
+                Ok(b) => {
+                    let (tiling, umd) = b.metadata().expect("metadata");
+                    eprintln!(
+                        "{fmt:?} {ht:?} (features {feats:?}): {} bytes; tiling {tiling:#x} (swizzle mode {}, dcc offset {:#x}); umd metadata {} dwords: {:08x?}",
+                        req.size,
+                        tiling & 0x1f,
+                        ((tiling >> 5) & 0xff_ffff) << 8,
+                        umd.len(),
+                        umd
+                    );
+                }
+                Err(e) => eprintln!("{fmt:?} {ht:?}: import failed: {e}"),
+            }
+            unsafe {
+                vkd.destroy_image(image, None);
+                vkd.free_memory(memory, None);
+            }
+        }
+    }
+}
