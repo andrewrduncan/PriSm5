@@ -14410,7 +14410,7 @@ mod export_lease_tests {
     fn captured_bc_format_mip_views_share_allocations() {
         crate::mem::reserve_guest_range().unwrap();
         let target = prepare();
-        let mut samples = Vec::new();
+        let mut textures = Vec::new();
         let mut mappings = Vec::new();
         // Captured DeS material textures: 2048x2048, 12 mips, including a BC7 base-mip-3 view.
         let formats = [(170, hal::Format::BC1_RGBA_SRGB_BLOCK, 110), (175, hal::Format::BC4_UNORM_BLOCK, 115), (181, hal::Format::BC7_UNORM_BLOCK, 121), (182, hal::Format::BC7_SRGB_BLOCK, 122)];
@@ -14431,42 +14431,41 @@ mod export_lease_tests {
             crate::mem::MEM.lock().map(tex.base, size, crate::mem::VmaKind::Internal, prot, 0, 0, "native BC format fixture").unwrap();
             mappings.push((tex.base, size));
             unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x40, size as usize) };
-            assert!(prepare_native_sample(&tex, None).is_none());
-            let retry = |tex: &Tsharp| {
-                (0..3).find_map(|attempt| {
-                    let result = prepare_native_sample(tex, None);
-                    if result.is_none() {
-                        with(|im| {
-                            let key = Images::key_of(tex).unwrap();
-                            let img = &im.map[&key];
-                            let source = img.source.map(|r| (r, super::super::track::range(r), super::super::track::settled_gen(r), super::super::track::armed_gen(r)));
-                            eprintln!("sample format {} mip {} retry {}: source {:?}, proven {:?}, guest span {} vs {}, flags GPU={} overwritten={} parts={}/{}/{} block={}, views {:?}, refreshing={}", tex.format, tex.base_level, attempt, source, img.native_source_gen, img.span, guest_size(tex).unwrap(), img.gpu_written, img.overwritten, img.gpu_parts.len(), img.part_gens.len(), img.mip_gens.len(), img.block_gen, img.views.keys().collect::<Vec<_>>(), im.refreshing.contains_key(&key));
-                        });
-                    }
-                    result
-                })
-            };
-            let first = retry(&tex).unwrap_or_else(|| panic!("whole-chain CPU sample format {format}"));
-            tex.base_level = 3;
-            let mip = retry(&tex).unwrap_or_else(|| panic!("captured base-mip view format {format}"));
-            assert_eq!(first.id, mip.id);
-            assert_eq!(first.key.format, expected);
-            assert_eq!(mip.key.format, expected);
-            samples.extend([first, mip]);
+            textures.push((tex, expected));
         }
-        // The producer requires the routing owner to seal and drain translated work
-        // after preparing views. Large uploads can still be in flight at this point.
-        with(|im| im.one_shot(|_| {}));
-        let lease = unsafe { export_draw(target, crate::mem::PAGE, &samples) }.unwrap_or_else(|| {
-            with(|im| {
-                eprintln!("material lease refused: pending uploads {}, completed/next batch {}/{}", im.inflight.iter().filter(|&&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)).count(), super::super::exec::completed_seq(), super::super::exec::next_seq());
-                for sample in &samples {
-                    let img = &im.map[&sample.key];
-                    eprintln!("material {:?}: generation proof {:?}, token {:?}, settled {:?}, repage {}", sample.key.format, img.native_source_gen, sample.source, img.source.and_then(super::super::track::settled_gen), crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample.span), sample.repage));
+        // Complete the fixture's CPU writes before preparing a whole draw. Linux write-watch
+        // can report a delayed mark while another texture is uploaded; the lease must refuse
+        // that entire attempt. Simulate subsequent draws rather than retaining stale tokens.
+        for (tex, _) in &textures { assert!(prepare_native_sample(tex, None).is_none()); }
+        let lease = (0..6).find_map(|attempt| {
+            let mut samples = Vec::new();
+            for &(tex, expected) in &textures {
+                let first = prepare_native_sample(&tex, None);
+                let mip = prepare_native_sample(&Tsharp { base_level: 3, ..tex }, None);
+                if let (Some(first), Some(mip)) = (first, mip) {
+                    assert_eq!(first.id, mip.id);
+                    assert_eq!(first.key.format, expected);
+                    assert_eq!(mip.key.format, expected);
+                    samples.extend([first, mip]);
                 }
-            });
-            panic!("material lease after translated queue drain");
-        });
+            }
+            // The material route seals and drains translated texture uploads before leasing.
+            with(|im| im.one_shot(|_| {}));
+            if samples.len() != 8 {
+                eprintln!("material draw attempt {attempt}: {} settled views", samples.len());
+                return None;
+            }
+            let lease = unsafe { export_draw(target, crate::mem::PAGE, &samples) };
+            if lease.is_none() {
+                with(|im| {
+                    for sample in &samples {
+                        let img = &im.map[&sample.key];
+                        eprintln!("material draw {attempt} {:?}: generation proof {:?}, token {:?}, settled {:?}", sample.key.format, img.native_source_gen, sample.source, img.source.and_then(super::super::track::settled_gen));
+                    }
+                });
+            }
+            lease
+        }).expect("all captured material formats settled in the same draw");
         let allocations = lease.sampled_backings.len();
         let views: Vec<_> = lease.sampled_views.iter().map(|v| (v.backing, v.descriptor.clone(), v.allocation_descriptor.clone())).collect();
         unsafe { lease.cancel() }.unwrap();
