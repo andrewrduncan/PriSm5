@@ -5912,14 +5912,16 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
                 which.push(i);
             }
         }
-        // (Every part asked readable by the readability map alone: no need of the memory
+        // (Every part asked decided by the readability map alone: no need of the memory
         // manager's lock, which GTA VI's streaming holds through its kernel calls 213 times a
         // flip at the office. Not on the narrow path, which leaves parts out of `ask`.)
-        let all_known = !narrow && !ask.is_empty() && ask.iter().all(|&(a, n)| crate::mem::map_readable(a, n));
-        if all_known {
+        // (Page by page: a partly resident texture's parts lie in mixed granules,
+        // `mem::rg_page_readable`; a part being changed leaves it to the table.)
+        let decided: Option<Vec<bool>> = if narrow || ask.is_empty() { None } else { ask.iter().map(|&(a, n)| crate::mem::rg_page_readable(a, n)).collect() };
+        if let Some(known) = decided {
             let mut parts = vec![false; n_parts];
-            for &i in &which {
-                parts[i] = true;
+            for (&i, k) in which.iter().zip(known) {
+                parts[i] = k;
             }
             MAP_ONLY_PARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             (false, parts)
