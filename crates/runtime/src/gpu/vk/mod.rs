@@ -82,6 +82,8 @@ pub struct Ctx {
     pub sampled_export_size: usize,
     #[cfg(target_os = "linux")]
     pub storage_export_size: usize,
+    #[cfg(target_os = "linux")]
+    pub gfx11_image_export: bool,
     /// Markers read back after a device loss (DS_GPU_CHECKPOINTS=1, `markers`).
     pub checkpoints: Option<markers::Markers>,
     /// VK_AMD_buffer_marker: a word written when the work before it has ended, holding nothing
@@ -1621,6 +1623,8 @@ fn init_inner() -> Result<(), String> {
             sampled_export_size,
             #[cfg(target_os = "linux")]
             storage_export_size,
+            #[cfg(target_os = "linux")]
+            gfx11_image_export: sampled_export_size != 0 && props.vendor_id == 0x1002 && props.device_id == 0x1586,
             checkpoints: if ckpt_nv {
                 Some(markers::Markers::Nv(ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)))
             } else {
