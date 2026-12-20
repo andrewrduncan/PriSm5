@@ -487,3 +487,238 @@ pub fn table_view_held_for(g0: u64, start: u64, end: u64) -> bool {
     }
     !c.iter().rev().take_while(|&&(g, _, _)| g > g0).any(|&(_, s, e)| s < end && start < e)
 }
+
+/// Name of reserved ranges occupied by the host before guest address-space setup.
+pub const HOST_HOLE_NAME: &str = "held by the host at the start";
+
+#[derive(Clone, Copy)]
+pub struct MapRequest<'a> {
+    pub addr: u64,
+    pub size: u64,
+    pub kind: VmaKind,
+    pub prot: u32,
+    pub phys: u64,
+    pub mtype: i32,
+    pub name: &'a str,
+}
+
+/// Host operations used by the shared guest-memory transactions. The runtime supplies its
+/// current legacy implementation during M3(c); a native Linux implementation can later replace
+/// those operations while keeping the same mapping table, event order and reader gates.
+/// Hooks run under the mapping table lock and retain the old remap/host call ordering.
+pub trait GuestMemoryHooks {
+    type Observer: VmObserver;
+    fn observer(&self) -> &Self::Observer;
+    fn section_backed(&self, kind: VmaKind) -> bool;
+    fn split_host_mapping(&self, v: &Vma, addr: u64, why: usize);
+    fn trace_map(&self, op: &str, start: u64, end: u64, detail: std::fmt::Arguments<'_>);
+    fn note_unmap(&self, table: &MappingTable, op: &'static str, start: u64, end: u64);
+    fn before_replacement(&self, request: MapRequest<'_>, existing: &[Vma]);
+    fn commit_host_mapping(&self, request: MapRequest<'_>) -> Result<(u8, u64), MemError>;
+    fn note_committed_mapping(&self, table: &MappingTable, request: MapRequest<'_>);
+    fn release_host_mapping(&self, v: &Vma);
+    fn protect_host_mapping(&self, base: u64, len: u64, prot: u32) -> Result<(), MemError>;
+    fn physical_allocated(&self, start: u64, len: u64);
+    fn physical_released(&self, start: u64, len: u64);
+}
+
+/// Guest-memory mapping manager. The caller owns the existing serialized mapping lock.
+/// Host operations and observer implementations are typed to avoid dispatch or heap allocation
+/// on each mapping query or protection/remap guard.
+pub struct GuestMemory<H: GuestMemoryHooks> {
+    table: MappingTable,
+    hooks: H,
+    internal_cursor: u64,
+    observer_seq: u64,
+}
+
+impl<H: GuestMemoryHooks> GuestMemory<H> {
+    pub const fn new(internal_cursor: u64, hooks: H) -> Self {
+        Self { table: MappingTable::new(), hooks, internal_cursor, observer_seq: 0 }
+    }
+
+    pub fn observer_sequence(&self) -> u64 { self.observer_seq }
+
+    pub fn rg_update(&self, start: u64, end: u64) {
+        crate::readability::update(&self.table, start, end);
+    }
+}
+
+impl<H: GuestMemoryHooks> std::ops::Deref for GuestMemory<H> {
+    type Target = MappingTable;
+    #[inline]
+    fn deref(&self) -> &Self::Target { &self.table }
+}
+
+impl<H: GuestMemoryHooks> std::ops::DerefMut for GuestMemory<H> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.table }
+}
+
+pub fn bump_with_observer(observer: &impl VmObserver, start: u64, end: u64) {
+    let generation = bump_generation(start, end);
+    if let Some(p) = observer.traced(start, end) {
+        observer.trace_event(p, &format!("a mapping change over it: {start:#x}..{end:#x} (generation {generation})"));
+    }
+}
+
+fn observer_stamp(seq: &mut u64) -> EventStamp {
+    *seq += 1;
+    EventStamp {
+        seq: *seq,
+        // Snapshot at the existing notification point, under the table lock. The generation
+        // bumps remain where readers depend on them; stream order comes solely from seq.
+        generation: MAP_GEN.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+fn observer_map_event<'a>(seq: &mut u64, hooks: &impl GuestMemoryHooks, v: &'a Vma) -> MapEvent<'a> {
+    use crate::sections::Sec;
+    let backing = if hooks.section_backed(v.kind) {
+        Some(if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) })
+    } else {
+        None
+    };
+    MapEvent { stamp: observer_stamp(seq), mapping: v, backing }
+}
+
+impl<H: GuestMemoryHooks> GuestMemory<H> {
+    /// Ensures a VMA boundary exists at `addr`.
+    fn split_at(&mut self, addr: u64, why: usize) {
+        let Some(v) = self.vmas.range(..addr).next_back().map(|(_, v)| v.clone()) else { return };
+        if addr > v.start && addr < v.end() {
+            self.hooks.split_host_mapping(&v, addr, why);
+            let mut lo = v.clone();
+            lo.size = addr - v.start;
+            let mut hi = v;
+            hi.size = hi.end() - addr;
+            if hi.kind == VmaKind::Direct {
+                hi.phys += lo.size;
+            } else {
+                hi.off += lo.size;
+            }
+            hi.start = addr;
+            self.table.vmas.insert(lo.start, lo);
+            self.table.vmas.insert(hi.start, hi);
+        }
+    }
+
+    /// Removes mappings in [start, end), decommitting host pages. Reserved ranges
+    /// are left reserved only if `keep_reserved`.
+    pub fn unmap_range(&mut self, start: u64, end: u64) {
+        self.unmap_range_for(start, end, crate::sections::SPLIT_UNMAP);
+    }
+
+    /// `unmap_range`; `why` names the cause of view splits (diagnostics).
+    fn unmap_range_for(&mut self, start: u64, end: u64, why: usize) {
+        self.hooks.trace_map("unmap", start, end, format_args!(""));
+        self.hooks.note_unmap(&self.table, "unmap", start, end);
+        crate::readability::rg_clear(start, end);
+        bump_with_observer(self.hooks.observer(), start, end);
+        self.split_at(start, why);
+        self.split_at(end, why);
+        let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
+        for k in keys {
+            let v = self.table.vmas.remove(&k).unwrap();
+            self.hooks.observer().unmapping(observer_map_event(&mut self.observer_seq, &self.hooks, &v));
+            self.hooks.release_host_mapping(&v);
+            if v.kind == VmaKind::Flexible {
+                self.table.flexible_used = self.table.flexible_used.saturating_sub(v.size);
+            }
+        }
+        self.rg_update(start, end);
+        self.hooks.observer().unmapped(UnmapEvent { stamp: observer_stamp(&mut self.observer_seq), start, end });
+    }
+
+    /// Maps [addr, addr+size). For fixed mappings any existing mapping there is replaced.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map(
+        &mut self,
+        addr: u64,
+        size: u64,
+        kind: VmaKind,
+        prot: u32,
+        phys: u64,
+        mtype: i32,
+        name: &str,
+    ) -> Result<u64, MemError> {
+        if addr < GUEST_BASE || addr + size > GUEST_END || size == 0 {
+            return Err(MemError::Invalid);
+        }
+        let existing = self.overlapping(addr, addr + size);
+        // (A window other memory of the process held at the start is never mapped over: its
+        // window cannot be made, `mixed_make`; the review of 2026-11-25 night.)
+        if existing.iter().any(|v| v.kind == VmaKind::Reserved && v.name == HOST_HOLE_NAME) {
+            return Err(MemError::Busy);
+        }
+        let request = MapRequest { addr, size, kind, prot, phys, mtype, name };
+        self.hooks.before_replacement(request, &existing);
+        if !existing.is_empty() {
+            self.unmap_range_for(addr, addr + size, crate::sections::SPLIT_MAP_OVER);
+        }
+        let (slots, off) = self.hooks.commit_host_mapping(request)?;
+        self.hooks.note_committed_mapping(&self.table, request);
+        if kind == VmaKind::Flexible {
+            self.table.flexible_used += size;
+        }
+        self.table.vmas.insert(addr, Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string(), slots, off, born: self.hooks.observer().frame() });
+        self.rg_update(addr, addr + size);
+        let v = self.table.vmas.get(&addr).expect("mapping just inserted");
+        self.hooks.observer().mapped(observer_map_event(&mut self.observer_seq, &self.hooks, v));
+        bump_with_observer(self.hooks.observer(), addr, addr + size);
+        self.hooks.trace_map("map", addr, addr + size, format_args!("{kind:?} prot {prot:#x} phys {phys:#x} '{name}'"));
+        Ok(addr)
+    }
+
+    pub fn protect(&mut self, start: u64, end: u64, prot: u32) -> Result<(), MemError> {
+        self.hooks.trace_map("protect", start, end, format_args!("prot {prot:#x}"));
+        if prot & 7 == 0 {
+            self.hooks.note_unmap(&self.table, "protect none", start, end);
+        }
+        self.split_at(start, crate::sections::SPLIT_PROTECT);
+        self.split_at(end, crate::sections::SPLIT_PROTECT);
+        crate::readability::rg_clear(start, end);
+        // Before the pages change too: a bulk reader that checked the table
+        // before taking `GUEST_READERS` sees the generation move
+        // (`table_view_held`).
+        bump_with_observer(self.hooks.observer(), start, end);
+        let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
+        for k in keys {
+            let v = self.table.vmas.get_mut(&k).unwrap();
+            if v.kind == VmaKind::Reserved {
+                continue;
+            }
+            let old_prot = v.prot;
+            v.prot = prot;
+            self.hooks.protect_host_mapping(v.start, v.size, prot)?;
+            // (Mapped without access, it has no entries in the guest page table yet.)
+            self.hooks.observer().protected(observer_map_event(&mut self.observer_seq, &self.hooks, v), old_prot);
+        }
+        self.rg_update(start, end);
+        bump_with_observer(self.hooks.observer(), start, end);
+        Ok(())
+    }
+
+    pub fn dmem_allocate(&mut self, search_start: u64, search_end: u64, len: u64, align: u64, mtype: i32) -> Option<u64> {
+        let cand = self.table.dmem_allocate(search_start, search_end, len, align, mtype)?;
+        self.hooks.physical_allocated(cand, len);
+        Some(cand)
+    }
+
+    pub fn dmem_release(&mut self, start: u64, len: u64) {
+        let vas = self.table.dmem_release(start, len);
+        for (s, e) in vas {
+            self.unmap_range(s, e);
+        }
+        self.hooks.physical_released(start, len);
+    }
+
+    /// Allocates runtime-owned guest-visible memory (stub code, HLE data objects).
+    pub fn alloc_internal(&mut self, size: u64, prot: u32, name: &str) -> Result<u64, MemError> {
+        let size = align_up(size, PAGE);
+        let addr = self.find_free(self.internal_cursor, size, PAGE, GUEST_END).ok_or(MemError::NoSpace)?;
+        self.map(addr, size, VmaKind::Internal, prot, 0, 0, name)?;
+        self.internal_cursor = addr + size;
+        Ok(addr)
+    }
+}

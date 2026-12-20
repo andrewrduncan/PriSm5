@@ -81,24 +81,8 @@ pub use ::platform::guestmem::{DmemBlock, Vma, VmaKind};
 /// runtime-owned guest memory.
 const ANON_SIZE: u64 = 4 << 30;
 
-/// Runtime mapping lock still owns the table while the host mutation paths move. Pure table
-/// storage and lookups are implemented by platform::guestmem.
-pub struct MemState {
-    table: ::platform::guestmem::MappingTable,
-    internal_cursor: u64,
-    observer_seq: u64,
-}
-
-impl std::ops::Deref for MemState {
-    type Target = ::platform::guestmem::MappingTable;
-    #[inline]
-    fn deref(&self) -> &Self::Target { &self.table }
-}
-
-impl std::ops::DerefMut for MemState {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.table }
-}
+/// The shared platform mapping manager with the current runtime's host-operation hooks.
+pub type MemState = ::platform::guestmem::GuestMemory<RuntimeMemoryHooks>;
 
 /// Direct-memory mappings whose contents live with the physical pages on the
 /// console but with the virtual pages here (diagnostics): `in_place` maps the
@@ -337,10 +321,7 @@ use ::platform::guestmem::CHANGES_KEEP;
 use ::platform::guestmem::revalidate;
 
 fn bump_gen(start: u64, end: u64) {
-    let generation = ::platform::guestmem::bump_generation(start, end);
-    if let Some(p) = VM_OBSERVER.traced(start, end) {
-        VM_OBSERVER.trace_event(p, &format!("a mapping change over it: {start:#x}..{end:#x} (generation {generation})"));
-    }
+    ::platform::guestmem::bump_with_observer(&VM_OBSERVER, start, end);
 }
 
 /// A mapping change of [start, end) noted as a change does (tests of its readers); the
@@ -631,11 +612,6 @@ fn rg_checked(a: u64, len: u64, end: u64, b: bool) -> Option<bool> {
     Some(b)
 }
 
-impl MemState {
-    fn rg_update(&self, start: u64, end: u64) {
-        ::platform::readability::update(&self.table, start, end);
-    }
-}
 
 thread_local! {
     /// This thread's recently confirmed runs: [start, end) and whether they
@@ -906,11 +882,11 @@ pub fn mapped_span(a: u64) -> Option<(u64, u64)> {
     st.find(a).filter(|v| v.kind != VmaKind::Reserved && v.prot != 0).map(|v| (v.start, v.end()))
 }
 
-pub static MEM: crate::memlock::Lock<MemState> = crate::memlock::Lock::with_wait_trace(MemState {
-    table: ::platform::guestmem::MappingTable::new(),
-    internal_cursor: INTERNAL_BASE,
-    observer_seq: 0,
-}, crate::memlock::timeline_on, crate::memlock::note_wait);
+pub static MEM: crate::memlock::Lock<MemState> = crate::memlock::Lock::with_wait_trace(
+    MemState::new(INTERNAL_BASE, RuntimeMemoryHooks),
+    crate::memlock::timeline_on,
+    crate::memlock::note_wait,
+);
 
 pub use ::platform::guestmem::{MemError, align_up, align_down};
 
@@ -1395,7 +1371,7 @@ static HOLE_OCC_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// At most this many windows are left out (4 GiB of 64 MiB windows): more is no stray block.
 const MAX_HOLE_WINDOWS: usize = 64;
 /// The guest map's name for a window left out (`note_host_holes`; `map` never replaces one).
-const HOST_HOLE_NAME: &str = "held by the host at the start";
+use ::platform::guestmem::HOST_HOLE_NAME;
 /// The main module's fixed place (`MODULE_BASE`, its image and trampolines): a held window there
 /// fails the reservation as before (status 10 naming the region) instead of the module's load.
 const MODULE_SPAN: u64 = 256 << 20;
@@ -3023,7 +2999,7 @@ fn unmap_frames() -> bool {
 /// Notes an unmap (or a protection change to no access) for fault reports
 /// (`unmaps_covering`): the title's level changes free memory that jobs
 /// still read in a share of loads (FINDINGS.md 2026-10-19).
-fn note_unmap(st: &MemState, op: &'static str, start: u64, end: u64) {
+fn note_unmap(st: &::platform::guestmem::MappingTable, op: &'static str, start: u64, end: u64) {
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let t = std::time::Instant::now();
     let ms = T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
@@ -3343,124 +3319,44 @@ fn section_split(v: &Vma, at: u64, why: usize) {
     }
 }
 
-// Synchronous mapping notifications during M3(b). The runtime implements this platform hook
-// while the mapping table still lives here. The order of the old GPU calls is unchanged.
-use ::platform::guestmem::{ChangeKind, EventStamp, MapEvent, UnmapEvent, VmObserver};
-use crate::vm_observer::VM_OBSERVER;
+// Runtime-specific host operations and diagnostics retained during M3(c)'s pure move.
+use ::platform::guestmem::{ChangeKind, GuestMemoryHooks, MappingTable, MapRequest, VmObserver};
+use crate::vm_observer::{RuntimeVmObserver, VM_OBSERVER};
 #[cfg(test)]
 use crate::vm_observer::{RECORDED_EVENTS, RecordedEvent};
 
-fn observer_stamp(seq: &mut u64) -> EventStamp {
-    *seq += 1;
-    EventStamp {
-        seq: *seq,
-        // Snapshot at the old notification point, under MEM. MAP_GEN's existing bumps remain
-        // where readers depend on them; stream ordering comes solely from seq.
-        generation: MAP_GEN.load(std::sync::atomic::Ordering::Relaxed),
+pub struct RuntimeMemoryHooks;
+
+impl GuestMemoryHooks for RuntimeMemoryHooks {
+    type Observer = RuntimeVmObserver;
+
+    #[inline]
+    fn observer(&self) -> &Self::Observer { &VM_OBSERVER }
+
+    fn section_backed(&self, kind: VmaKind) -> bool {
+        crate::sections::on() && kind != VmaKind::Reserved && !private_host(kind)
     }
-}
 
-fn observer_map_event<'a>(seq: &mut u64, v: &'a Vma) -> MapEvent<'a> {
-    use crate::sections::Sec;
-    let backing = if crate::sections::on() && v.kind != VmaKind::Reserved && !private_host(v.kind) {
-        Some(if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) })
-    } else {
-        None
-    };
-    MapEvent { stamp: observer_stamp(seq), mapping: v, backing }
-}
-
-impl MemState {
-    /// Ensures a VMA boundary exists at `addr`.
-    fn split_at(&mut self, addr: u64, why: usize) {
-        let Some(v) = self.vmas.range(..addr).next_back().map(|(_, v)| v.clone()) else { return };
-        if addr > v.start && addr < v.end() {
-            if view_window(addr) && addr & (mixed_window() - 1) != 0 {
-                mixed_view_privatize(addr & !(mixed_window() - 1), v.prot);
-            }
-            // (Mappings kept in private memory have no views to split: `private_host`.)
-            if crate::sections::on() && v.kind != VmaKind::Reserved && !private_host(v.kind) {
-                section_split(&v, addr, why);
-            }
-            let mut lo = v.clone();
-            lo.size = addr - v.start;
-            let mut hi = v;
-            hi.size = hi.end() - addr;
-            if hi.kind == VmaKind::Direct {
-                hi.phys += lo.size;
-            } else {
-                hi.off += lo.size;
-            }
-            hi.start = addr;
-            self.vmas.insert(lo.start, lo);
-            self.vmas.insert(hi.start, hi);
+    fn split_host_mapping(&self, v: &Vma, addr: u64, why: usize) {
+        if view_window(addr) && addr & (mixed_window() - 1) != 0 {
+            mixed_view_privatize(addr & !(mixed_window() - 1), v.prot);
+        }
+        // (Mappings kept in private memory have no views to split: `private_host`.)
+        if crate::sections::on() && v.kind != VmaKind::Reserved && !private_host(v.kind) {
+            section_split(v, addr, why);
         }
     }
 
-    /// Removes mappings in [start, end), decommitting host pages. Reserved ranges
-    /// are left reserved only if `keep_reserved`.
-    pub fn unmap_range(&mut self, start: u64, end: u64) {
-        self.unmap_range_for(start, end, crate::sections::SPLIT_UNMAP);
+    fn trace_map(&self, op: &str, start: u64, end: u64, detail: std::fmt::Arguments<'_>) {
+        trace_map(op, start, end, detail);
     }
 
-    /// `unmap_range`; `why` names the cause of view splits (diagnostics).
-    fn unmap_range_for(&mut self, start: u64, end: u64, why: usize) {
-        trace_map("unmap", start, end, format_args!(""));
-        note_unmap(self, "unmap", start, end);
-        rg_clear(start, end);
-        bump_gen(start, end);
-        self.split_at(start, why);
-        self.split_at(end, why);
-        let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
-        for k in keys {
-            let v = self.vmas.remove(&k).unwrap();
-            VM_OBSERVER.unmapping(observer_map_event(&mut self.observer_seq, &v));
-            if v.kind == VmaKind::Direct {
-                let mut r = REMAP.lock();
-                if r.released.len() > 1 << 16 {
-                    r.released.clear();
-                }
-                r.released.insert(v.phys, (v.start, v.size));
-            }
-            if v.kind == VmaKind::Direct && phys_carry() && !crate::sections::on() {
-                park(v.start, v.phys, v.size);
-            }
-            if v.kind != VmaKind::Reserved {
-                if crate::sections::on() && !private_host(v.kind) {
-                    section_release(&v);
-                } else {
-                    host_decommit(v.start, v.size);
-                }
-            }
-            if v.kind == VmaKind::Flexible {
-                self.flexible_used = self.flexible_used.saturating_sub(v.size);
-            }
-        }
-        self.rg_update(start, end);
-        VM_OBSERVER.unmapped(UnmapEvent { stamp: observer_stamp(&mut self.observer_seq), start, end });
+    fn note_unmap(&self, table: &MappingTable, op: &'static str, start: u64, end: u64) {
+        note_unmap(table, op, start, end);
     }
 
-    /// Maps [addr, addr+size). For fixed mappings any existing mapping there is replaced.
-    #[allow(clippy::too_many_arguments)]
-    pub fn map(
-        &mut self,
-        addr: u64,
-        size: u64,
-        kind: VmaKind,
-        prot: u32,
-        phys: u64,
-        mtype: i32,
-        name: &str,
-    ) -> Result<u64, MemError> {
-        if addr < GUEST_BASE || addr + size > GUEST_END || size == 0 {
-            return Err(MemError::Invalid);
-        }
-        let existing = self.overlapping(addr, addr + size);
-        // (A window other memory of the process held at the start is never mapped over: its
-        // window cannot be made, `mixed_make`; the review of 2026-11-25 night.)
-        if existing.iter().any(|v| v.kind == VmaKind::Reserved && v.name == HOST_HOLE_NAME) {
-            return Err(MemError::Busy);
-        }
+    fn before_replacement(&self, request: MapRequest<'_>, existing: &[Vma]) {
+        let MapRequest { addr, size, kind, phys, name, .. } = request;
         // (Section-backed memory keeps contents with the physical pages, as the console does:
         // nothing to report then.)
         if kind == VmaKind::Direct && !crate::sections::on() {
@@ -3496,9 +3392,10 @@ impl MemState {
                 }
             }
         }
-        if !existing.is_empty() {
-            self.unmap_range_for(addr, addr + size, crate::sections::SPLIT_MAP_OVER);
-        }
+    }
+
+    fn commit_host_mapping(&self, request: MapRequest<'_>) -> Result<(u8, u64), MemError> {
+        let MapRequest { addr, size, kind, prot, phys, name, .. } = request;
         let (mut slots, mut off) = (0u8, 0);
         if kind == VmaKind::Direct && size >= 64 << 20 {
             // (What `DS_MIXED_VIEWS` rules name.)
@@ -3530,6 +3427,11 @@ impl MemState {
         if kind == VmaKind::Direct && phys_carry() && !crate::sections::on() {
             unpark(addr, phys, size, prot);
         }
+        Ok((slots, off))
+    }
+
+    fn note_committed_mapping(&self, table: &MappingTable, request: MapRequest<'_>) {
+        let MapRequest { addr, size, kind, phys, name, .. } = request;
         if kind != VmaKind::Reserved {
             // Alignment of mappings (64 KiB: what section views may need);
             // direct ones counted with their physical offset.
@@ -3540,7 +3442,7 @@ impl MemState {
         if kind == VmaKind::Direct {
             // Diagnostics: physical memory mapped without an allocation
             // (with sections it shows whatever those pages hold).
-            let covered: u64 = self.dmem.range(..phys + size).filter(|(s, b)| **s + b.size > phys).map(|(s, b)| (s + b.size).min(phys + size) - (*s).max(phys)).sum();
+            let covered: u64 = table.dmem.range(..phys + size).filter(|(s, b)| **s + b.size > phys).map(|(s, b)| (s + b.size).min(phys + size) - (*s).max(phys)).sum();
             if covered < size {
                 static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
@@ -3549,7 +3451,7 @@ impl MemState {
             }
         }
         if kind == VmaKind::Direct && !crate::sections::on() {
-            for v in self.vmas.values() {
+            for v in table.vmas.values() {
                 if v.kind == VmaKind::Direct && phys < v.phys + v.size && v.phys < phys + size {
                     crate::warn!(
                         "direct memory aliasing: phys {:#x}+{:#x} already mapped at {:#x} (new va {:#x}); contents are NOT shared",
@@ -3562,76 +3464,45 @@ impl MemState {
                 }
             }
         }
-        if kind == VmaKind::Flexible {
-            self.flexible_used += size;
-        }
-        self.vmas.insert(addr, Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string(), slots, off, born: VM_OBSERVER.frame() });
-        self.rg_update(addr, addr + size);
-        let v = self.table.vmas.get(&addr).expect("mapping just inserted");
-        VM_OBSERVER.mapped(observer_map_event(&mut self.observer_seq, v));
-        bump_gen(addr, addr + size);
-        trace_map("map", addr, addr + size, format_args!("{kind:?} prot {prot:#x} phys {phys:#x} '{name}'"));
-        Ok(addr)
     }
 
-    pub fn protect(&mut self, start: u64, end: u64, prot: u32) -> Result<(), MemError> {
-        trace_map("protect", start, end, format_args!("prot {prot:#x}"));
-        if prot & 7 == 0 {
-            note_unmap(self, "protect none", start, end);
-        }
-        self.split_at(start, crate::sections::SPLIT_PROTECT);
-        self.split_at(end, crate::sections::SPLIT_PROTECT);
-        rg_clear(start, end);
-        // Before the pages change too: a bulk reader that checked the table
-        // before taking `GUEST_READERS` sees the generation move
-        // (`table_view_held`).
-        bump_gen(start, end);
-        let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
-        for k in keys {
-            let v = self.table.vmas.get_mut(&k).unwrap();
-            if v.kind == VmaKind::Reserved {
-                continue;
+    fn release_host_mapping(&self, v: &Vma) {
+        if v.kind == VmaKind::Direct {
+            let mut r = REMAP.lock();
+            if r.released.len() > 1 << 16 {
+                r.released.clear();
             }
-            let old_prot = v.prot;
-            v.prot = prot;
-            host_protect(v.start, v.size, prot)?;
-            // (Mapped without access, it has no entries in the guest page table yet.)
-            VM_OBSERVER.protected(observer_map_event(&mut self.observer_seq, v), old_prot);
+            r.released.insert(v.phys, (v.start, v.size));
         }
-        self.rg_update(start, end);
-        bump_gen(start, end);
-        Ok(())
+        if v.kind == VmaKind::Direct && phys_carry() && !crate::sections::on() {
+            park(v.start, v.phys, v.size);
+        }
+        if v.kind != VmaKind::Reserved {
+            if crate::sections::on() && !private_host(v.kind) {
+                section_release(v);
+            } else {
+                host_decommit(v.start, v.size);
+            }
+        }
     }
 
-    pub fn dmem_allocate(&mut self, search_start: u64, search_end: u64, len: u64, align: u64, mtype: i32) -> Option<u64> {
-        let cand = self.table.dmem_allocate(search_start, search_end, len, align, mtype)?;
+    fn protect_host_mapping(&self, base: u64, len: u64, prot: u32) -> Result<(), MemError> {
+        host_protect(base, len, prot)
+    }
+
+    fn physical_allocated(&self, start: u64, len: u64) {
         if crate::sections::on() || (mixed() && crate::sections::ready()) {
-            crate::sections::dmem_allocated(cand, len);
+            crate::sections::dmem_allocated(start, len);
         }
-        Some(cand)
     }
 
-    pub fn dmem_release(&mut self, start: u64, len: u64) {
-        let end = start + len;
-        let vas = self.table.dmem_release(start, len);
-        for (s, e) in vas {
-            self.unmap_range(s, e);
-        }
+    fn physical_released(&self, start: u64, len: u64) {
         if phys_carry() {
-            drop_parked(start, end);
+            drop_parked(start, start + len);
         }
         if crate::sections::on() || (mixed() && crate::sections::ready()) {
             crate::sections::dmem_released(start, len);
         }
-    }
-
-    /// Allocates runtime-owned guest-visible memory (stub code, HLE data objects).
-    pub fn alloc_internal(&mut self, size: u64, prot: u32, name: &str) -> Result<u64, MemError> {
-        let size = align_up(size, PAGE);
-        let addr = self.find_free(self.internal_cursor, size, PAGE, GUEST_END).ok_or(MemError::NoSpace)?;
-        self.map(addr, size, VmaKind::Internal, prot, 0, 0, name)?;
-        self.internal_cursor = addr + size;
-        Ok(addr)
     }
 }
 
@@ -3697,7 +3568,7 @@ mod tests {
         let a = MMAP_BASE;
         let mut st = MEM.lock();
         let physical = st.dmem_allocate(0, DMEM_SIZE, 3 * PAGE, PAGE, 3).unwrap();
-        let seq = st.observer_seq;
+        let seq = st.observer_sequence();
         RECORDED_EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
         assert_eq!(st.map(a, 0, VmaKind::Reserved, 0, 0, 0, "invalid"), Err(MemError::Invalid));
         st.map(a, 3 * PAGE, VmaKind::Direct, 3, physical, 3, "observer-direct").unwrap();
@@ -3708,7 +3579,7 @@ mod tests {
         assert_eq!(st.map(a, ANON_SIZE + PAGE, VmaKind::Flexible, 3, 0, 0, "observer-no-space"), Err(MemError::NoSpace));
         assert!(st.find(a).is_none());
         let events = RECORDED_EVENTS.with(|events| events.borrow_mut().take().unwrap());
-        assert_eq!(st.observer_seq, seq + 9);
+        assert_eq!(st.observer_sequence(), seq + 9);
         assert_eq!(events.len(), 9);
         for (i, event) in events.iter().enumerate() {
             assert_eq!(event.stamp().seq, seq + i as u64 + 1);

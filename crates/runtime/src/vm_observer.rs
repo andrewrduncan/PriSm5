@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 #[cfg(test)]
 use ::platform::guestmem::EventStamp;
 
-pub(crate) struct RuntimeVmObserver;
+pub struct RuntimeVmObserver;
 pub(crate) static VM_OBSERVER: RuntimeVmObserver = RuntimeVmObserver;
 
 #[cfg(test)]
