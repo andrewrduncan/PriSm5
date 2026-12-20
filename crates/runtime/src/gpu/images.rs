@@ -5402,6 +5402,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         tex.used.stamp(super::FRAMES.load(Ordering::Relaxed));
         sampled_views.push(NativeSampledView { backing: index, descriptor: desc, allocation_descriptor });
     }
+    if queued.is_some() && !super::exec::queued_image_handoff_ready(point) { return None; }
     super::vk::image_export::set_active(true);
     let release = if queued.is_some() {
         let wait = if super::exec::completed_seq() < point { point } else { 0 };
