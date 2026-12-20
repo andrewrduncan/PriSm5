@@ -4787,7 +4787,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&format!("    {}\n", throttle_status()));
     s.push_str(&snap_line());
     s.push_str(&pm4_census_line());
-    s.push_str(&exec::status());
+    backend::active().status(&mut s);
     s.push_str(&exec::pool_chain_line());
     s.push_str(&pagetable::status());
     s.push_str(&dmempool::line());

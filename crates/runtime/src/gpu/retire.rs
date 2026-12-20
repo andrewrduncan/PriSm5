@@ -12,7 +12,7 @@
 use gpu_backend::{CompletionSink, QueueId};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
@@ -108,8 +108,12 @@ fn perform(queue: QueueId, effect: Effect) {
 
 /// The front end's sink.
 pub fn sink() -> &'static Retire {
-    static SINK: OnceLock<Retire> = OnceLock::new();
-    SINK.get_or_init(|| Retire::new(perform, std::env::var("DS_RETIRE_THREAD").ok().as_deref() == Some("1")))
+    static SINK: OnceLock<Arc<Retire>> = OnceLock::new();
+    SINK.get_or_init(|| {
+        let sink = Arc::new(Retire::new(perform, std::env::var("DS_RETIRE_THREAD").ok().as_deref() == Some("1")));
+        super::backend::active().set_sink(sink.clone());
+        sink
+    }).as_ref()
 }
 
 #[cfg(test)]

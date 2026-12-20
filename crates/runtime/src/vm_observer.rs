@@ -189,8 +189,15 @@ impl VmObserver for RuntimeVmObserver {
     fn repaged_check_first(&self) -> bool { crate::gpu::record_opts::repaged_load() }
 
     fn wait_private_copy(&self, base: u64, len: u64) -> Option<u64> {
-        let seq = crate::gpu::exec::pending_writes(base, len)?;
-        (!crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_secs(2))).then_some(seq)
+        let backend = crate::gpu::backend::active();
+        let pending = backend.pending_writer(gpu_backend::GuestRange { start: base, size: len })?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for &ticket in pending.tickets() {
+            if backend.wait(ticket, deadline.saturating_duration_since(std::time::Instant::now())) != gpu_backend::WaitResult::Complete {
+                return Some(ticket.seq);
+            }
+        }
+        None
     }
 
     type Timer = crate::gpu::record_opts::Timer;
@@ -236,13 +243,13 @@ impl VmObserver for RuntimeVmObserver {
     fn mapped(&self, event: MapEvent<'_>) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Mapped(event.into()));
-        crate::gpu::dmempool::mapped_event(&backend_mapping(event));
+        crate::gpu::backend::active().mapped(&backend_mapping(event));
     }
 
     fn unmapping(&self, event: MapEvent<'_>) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Unmapping(event.into()));
-        crate::gpu::dmempool::unmapping_event(&gpu_backend::UnmapEvent { mapping: backend_mapping(event) });
+        crate::gpu::backend::active().unmapping(&gpu_backend::UnmapEvent { mapping: backend_mapping(event) });
     }
 
     fn unmapped(&self, event: UnmapEvent) {
@@ -256,7 +263,7 @@ impl VmObserver for RuntimeVmObserver {
         record_mapping_event(|| RecordedEvent::Protected(event.into(), old_prot));
         let v = event.mapping;
         if opens_direct(v.kind, old_prot, v.prot) {
-            crate::gpu::dmempool::mapped_event(&backend_mapping(event));
+            crate::gpu::backend::active().mapped(&backend_mapping(event));
         }
     }
 }
@@ -265,4 +272,35 @@ impl VmObserver for RuntimeVmObserver {
 /// the GPU's table has to lead to it, as `map` sees to for memory mapped with access.
 pub(crate) fn opens_direct(kind: VmaKind, old: u32, new: u32) -> bool {
     kind == VmaKind::Direct && old == 0 && new != 0
+}
+
+#[cfg(test)]
+mod backend_event_tests {
+    use super::*;
+    use gpu_backend::{Backing, GuestRange, MappingKind};
+    use crate::sections::Sec;
+
+    #[test]
+    fn backend_mapping_retains_old_identity() {
+        for (kind, backend_kind, backing, expected_backing) in [
+            (VmaKind::Reserved, MappingKind::Reserved, None, None),
+            (VmaKind::Direct, MappingKind::Direct, Some((Sec::Dmem, 0x4000)), Some((Backing::Direct, 0x4000))),
+            (VmaKind::Flexible, MappingKind::Flexible, Some((Sec::Anon, 0x8000)), Some((Backing::Anonymous, 0x8000))),
+            (VmaKind::Module, MappingKind::Module, None, None),
+            (VmaKind::Internal, MappingKind::Internal, None, None),
+        ] {
+            let old = Vma {
+                start: 0x3_0000_0000, size: 0x4000, kind, prot: 3, phys: 0x4000,
+                mtype: 7, name: "old backing".into(), slots: 0, off: 0x8000, born: 10,
+            };
+            let stamp = EventStamp { seq: 19, generation: 23 };
+            let event = backend_mapping(MapEvent { stamp, mapping: &old, backing });
+            assert_eq!(event.range, GuestRange { start: old.start, size: old.size });
+            assert_eq!((event.seq, event.generation), (stamp.seq, stamp.generation));
+            assert_eq!(event.kind, backend_kind);
+            assert_eq!((event.protection, event.memory_type, event.physical, event.section_offset), (old.prot, old.mtype, old.phys, old.off));
+            assert_eq!(event.backing, expected_backing);
+            assert_eq!(event.name, old.name);
+        }
+    }
 }
