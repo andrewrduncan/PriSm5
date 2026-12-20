@@ -2857,7 +2857,20 @@ mod tests {
         assert_eq!(st.map(a, 0, VmaKind::Reserved, 0, 0, 0, "invalid"), Err(MemError::Invalid));
         st.map(a, 3 * PAGE, VmaKind::Direct, 3, physical, 3, "observer-direct").unwrap();
         st.protect(a + PAGE, a + 2 * PAGE, PROT_CPU_READ).unwrap();
+        assert_eq!(st.phys_run(a, 3 * PAGE), Some(vec![(Sec::Dmem, physical, 3 * PAGE)]), "protection split retains contiguous backing");
         st.map(a + PAGE, PAGE, VmaKind::Flexible, 3, 0, 0, "observer-flex").unwrap();
+        let anon = st.find(a + PAGE).unwrap().off;
+        assert_eq!(st.phys_run(a, 3 * PAGE), Some(vec![
+            (Sec::Dmem, physical, PAGE),
+            (Sec::Anon, anon, PAGE),
+            (Sec::Dmem, physical + 2 * PAGE, PAGE),
+        ]));
+        assert_eq!(st.phys_run(a + 8, PAGE), Some(vec![
+            (Sec::Dmem, physical + 8, PAGE - 8),
+            (Sec::Anon, anon, 8),
+        ]));
+        assert_eq!(st.phys_run(a, 4 * PAGE), None, "unmapped suffix");
+        assert_eq!(st.phys_run(u64::MAX, 2), None, "overflow");
         // The anonymous section cannot allocate more than ANON_SIZE. The old range is
         // already unmapped when the new map fails; its committed unmap must still be delivered.
         assert_eq!(st.map(a, ANON_SIZE + PAGE, VmaKind::Flexible, 3, 0, 0, "observer-no-space"), Err(MemError::NoSpace));

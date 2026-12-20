@@ -550,6 +550,28 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
 
     pub fn observer_sequence(&self) -> u64 { self.observer_seq }
 
+    /// Physical section spans of the entire guest interval, in VA order. A gap, reservation
+    /// or private mapping makes the entire lookup fail. Adjacent contiguous backing coalesces.
+    /// The caller must keep the mapping lock or independently retain the backing before use.
+    pub fn phys_run(&self, base: u64, len: u64) -> Option<Vec<(crate::sections::Sec, u64, u64)>> {
+        let end = base.checked_add(len)?;
+        let mut at = base;
+        let mut runs: Vec<(crate::sections::Sec, u64, u64)> = Vec::new();
+        while at < end {
+            let v = self.table.find(at)?;
+            let (sec, off) = section_backing(&self.hooks, v)?;
+            let off = off.checked_add(at - v.start)?;
+            let count = v.end().min(end) - at;
+            if let Some(last) = runs.last_mut().filter(|last| last.0 == sec && last.1.checked_add(last.2) == Some(off)) {
+                last.2 += count;
+            } else {
+                runs.push((sec, off, count));
+            }
+            at += count;
+        }
+        Some(runs)
+    }
+
     pub fn rg_update(&self, start: u64, end: u64) {
         crate::readability::update(&self.table, start, end);
     }
@@ -583,14 +605,16 @@ fn observer_stamp(seq: &mut u64) -> EventStamp {
     }
 }
 
-fn observer_map_event<'a>(seq: &mut u64, hooks: &impl GuestMemoryHooks, v: &'a Vma) -> MapEvent<'a> {
+fn section_backing(hooks: &impl GuestMemoryHooks, v: &Vma) -> Option<(crate::sections::Sec, u64)> {
     use crate::sections::Sec;
-    let backing = if hooks.section_backed(v.kind) {
-        Some(if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) })
-    } else {
-        None
-    };
-    MapEvent { stamp: observer_stamp(seq), mapping: v, backing }
+    if !hooks.section_backed(v.kind) {
+        return None;
+    }
+    Some(if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) })
+}
+
+fn observer_map_event<'a>(seq: &mut u64, hooks: &impl GuestMemoryHooks, v: &'a Vma) -> MapEvent<'a> {
+    MapEvent { stamp: observer_stamp(seq), mapping: v, backing: section_backing(hooks, v) }
 }
 
 impl<H: GuestMemoryHooks> GuestMemory<H> {
@@ -1075,6 +1099,12 @@ impl<'a, H: GuestMemoryHooks> MappingRead<'a, H> {
     #[inline]
     pub fn new(guard: crate::memlock::Guard<'a, GuestMemory<H>>) -> Self {
         Self(guard)
+    }
+
+    /// Resolve backing while this read guard keeps guest mappings stable.
+    #[inline]
+    pub fn phys_run(&self, base: u64, len: u64) -> Option<Vec<(crate::sections::Sec, u64, u64)>> {
+        self.0.phys_run(base, len)
     }
 
     #[inline]

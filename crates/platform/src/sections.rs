@@ -609,6 +609,16 @@ fn handle(sec: Sec) -> Option<HANDLE> {
     })
 }
 
+/// Independent descriptor for a backing section, suitable for a backend import.
+#[cfg(unix)]
+pub fn section_fd(sec: Sec) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::BorrowedFd;
+    let h = handle(sec).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "sections not set up"))?;
+    // SAFETY: the section's file stays open for the process's life.
+    let fd = unsafe { BorrowedFd::borrow_raw(h as usize as i32 - 1) };
+    fd.try_clone_to_owned()
+}
+
 #[cfg(unix)]
 static DMEM_VIEW: std::sync::OnceLock<Result<u64, String>> = std::sync::OnceLock::new();
 
@@ -617,16 +627,11 @@ static DMEM_VIEW: std::sync::OnceLock<Result<u64, String>> = std::sync::OnceLock
 /// of `gpu::dmempool` failed, 2026-12-18).
 #[cfg(unix)]
 pub fn dmem_view_piece(a: u64, n: u64) -> Option<(std::sync::Arc<std::os::fd::OwnedFd>, u64)> {
-    use std::os::fd::{BorrowedFd, OwnedFd};
+    use std::os::fd::OwnedFd;
     static FD: std::sync::OnceLock<Option<std::sync::Arc<OwnedFd>>> = std::sync::OnceLock::new();
     let base = *DMEM_VIEW.get()?.as_ref().ok()?;
     let off = a.checked_sub(base).filter(|o| o.checked_add(n).is_some_and(|e| e <= crate::guestmem::DMEM_SIZE))?;
-    let fd = FD.get_or_init(|| {
-        let h = handle(Sec::Dmem)?;
-        // SAFETY: the section's file stays open for the process's life.
-        let fd = unsafe { BorrowedFd::borrow_raw(h as usize as i32 - 1) };
-        fd.try_clone_to_owned().ok().map(std::sync::Arc::new)
-    });
+    let fd = FD.get_or_init(|| section_fd(Sec::Dmem).ok().map(std::sync::Arc::new));
     Some((fd.clone()?, off))
 }
 
