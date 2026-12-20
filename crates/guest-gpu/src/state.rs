@@ -12,6 +12,47 @@ pub struct GuestState<R: Registers = RegisterState> {
     defaults: &'static [(u32, u32)],
 }
 
+fn clear_context<R: Registers>(registers: &mut R, defaults: &[(u32, u32)]) {
+    registers.replace(Bank::Context, &[]);
+    for &(i, v) in defaults {
+        registers.write(Bank::Context, i as usize, v);
+    }
+}
+
+/// Applies a state node to a register file and its saved contexts; `read` gives its packet's
+/// payload words, `defaults` the context bank's clear state where it is not 0. A `Load`'s pairs
+/// are in memory: whoever reads them applies them. False: a pop without a push, or an operation
+/// the node does not define; the state is unchanged.
+pub fn apply<R: Registers>(registers: &mut R, contexts: &mut Vec<R::Saved>, defaults: &[(u32, u32)], state: &State, read: &(impl Fn(u64) -> u32 + ?Sized)) -> bool {
+    match *state {
+        State::Set { bank, first, values } => {
+            for i in 0..values.count {
+                registers.write(bank, (first + i) as usize, read(values.word(i)));
+            }
+        }
+        State::Load { .. } | State::ContextControl => {}
+        State::IndexType(v) => registers.write(Bank::Uconfig, REG_VGT_INDEX_TYPE as usize, v),
+        State::IndexBase(a) => registers.control_mut().index_base = a,
+        State::IndexCount(n) => registers.control_mut().index_count = n,
+        State::Instances(n) => registers.control_mut().num_instances = n,
+        State::DrawIndirectBase(a) => registers.control_mut().draw_indirect_base = a,
+        State::DispatchIndirectBase(a) => registers.control_mut().dispatch_indirect_base = a,
+        State::ClearContext | State::Context(ContextStack::Clear) => clear_context(registers, defaults),
+        State::Context(ContextStack::Push) => contexts.push(registers.save_context()),
+        State::Context(ContextStack::PushClear) => {
+            contexts.push(registers.save_context());
+            clear_context(registers, defaults);
+        }
+        State::Context(ContextStack::Pop) => match contexts.pop() {
+            Some(c) => registers.restore_context(c),
+            None => return false,
+        },
+        State::Context(ContextStack::Unknown(_)) => return false,
+        State::ResetShader => registers.replace(Bank::Shader, &[]),
+    }
+    true
+}
+
 /// A draw's arguments in guest units: what a direct draw's packet and the state before it say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectArguments {
@@ -31,49 +72,13 @@ impl<R: Registers> GuestState<R> {
     /// The clear state over `registers`, all 0.
     pub fn over(registers: R, defaults: &'static [(u32, u32)]) -> Self {
         let mut s = Self { registers, contexts: Vec::new(), defaults };
-        s.clear_context();
+        clear_context(&mut s.registers, defaults);
         s
     }
 
-    fn clear_context(&mut self) {
-        self.registers.replace(Bank::Context, &[]);
-        for &(i, v) in self.defaults {
-            self.registers.write(Bank::Context, i as usize, v);
-        }
-    }
-
-    /// Applies a state node; `read` gives its packet's payload words. A `Load`'s pairs are in
-    /// memory: whoever reads them applies them (`load`). False: a pop without a push, or an
-    /// operation the node does not define; the state is unchanged.
+    /// `apply` on this state and its saved contexts.
     pub fn apply(&mut self, state: &State, read: &impl Fn(u64) -> u32) -> bool {
-        let control = self.registers.control_mut();
-        match *state {
-            State::Set { bank, first, values } => {
-                for i in 0..values.count {
-                    self.registers.write(bank, (first + i) as usize, read(values.word(i)));
-                }
-            }
-            State::Load { .. } | State::ContextControl => {}
-            State::IndexType(v) => self.registers.write(Bank::Uconfig, REG_VGT_INDEX_TYPE as usize, v),
-            State::IndexBase(a) => control.index_base = a,
-            State::IndexCount(n) => control.index_count = n,
-            State::Instances(n) => control.num_instances = n,
-            State::DrawIndirectBase(a) => control.draw_indirect_base = a,
-            State::DispatchIndirectBase(a) => control.dispatch_indirect_base = a,
-            State::ClearContext | State::Context(ContextStack::Clear) => self.clear_context(),
-            State::Context(ContextStack::Push) => self.contexts.push(self.registers.save(Bank::Context)),
-            State::Context(ContextStack::PushClear) => {
-                self.contexts.push(self.registers.save(Bank::Context));
-                self.clear_context();
-            }
-            State::Context(ContextStack::Pop) => match self.contexts.pop() {
-                Some(c) => self.registers.restore(c),
-                None => return false,
-            },
-            State::Context(ContextStack::Unknown(_)) => return false,
-            State::ResetShader => self.registers.replace(Bank::Shader, &[]),
-        }
-        true
+        apply(&mut self.registers, &mut self.contexts, self.defaults, state, read)
     }
 
     /// One pair of a `State::Load`, as read from memory: {offset, value}.
@@ -85,12 +90,12 @@ impl<R: Registers> GuestState<R> {
     /// The saved contexts replaced by whole banks (a walk that goes back to an earlier point).
     pub fn set_contexts(&mut self, banks: &[Vec<u32>]) {
         self.contexts.clear();
-        let now = self.registers.save(Bank::Context);
+        let now = self.registers.save_context();
         for b in banks {
             self.registers.replace(Bank::Context, b);
-            self.contexts.push(self.registers.save(Bank::Context));
+            self.contexts.push(self.registers.save_context());
         }
-        self.registers.restore(now);
+        self.registers.restore_context(now);
     }
 
     /// Bytes of one index. 8-bit indices have none here: no backend draws them.

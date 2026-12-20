@@ -160,15 +160,15 @@ impl RegisterBank {
 
 /// A store of the three register banks and the control state, as `state::GuestState` drives it.
 pub trait Registers {
-    /// One bank, saved whole.
+    /// The context bank, saved whole.
     type Saved: Clone;
     fn read(&self, bank: Bank, index: usize) -> u32;
     /// Writes past the bank's end are dropped, as the CP drops them.
     fn write(&mut self, bank: Bank, index: usize, value: u32);
     /// The bank becomes `words`, 0 past their end.
     fn replace(&mut self, bank: Bank, words: &[u32]);
-    fn save(&self, bank: Bank) -> Self::Saved;
-    fn restore(&mut self, saved: Self::Saved);
+    fn save_context(&self) -> Self::Saved;
+    fn restore_context(&mut self, saved: Self::Saved);
     fn control(&self) -> &ControlState;
     fn control_mut(&mut self) -> &mut ControlState;
 }
@@ -186,11 +186,11 @@ impl Registers for RegisterState {
     fn replace(&mut self, bank: Bank, words: &[u32]) {
         Self::replace(self, bank, words);
     }
-    fn save(&self, bank: Bank) -> SavedBank {
-        Self::save(self, bank)
+    fn save_context(&self) -> SavedBank {
+        self.save(Bank::Context)
     }
-    fn restore(&mut self, saved: SavedBank) {
-        Self::restore(self, saved);
+    fn restore_context(&mut self, saved: SavedBank) {
+        self.restore(saved);
     }
     #[inline]
     fn control(&self) -> &ControlState {

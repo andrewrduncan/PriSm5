@@ -220,7 +220,7 @@ pub struct TrackedRegisters {
 }
 
 impl Registers for TrackedRegisters {
-    type Saved = (Bank, Box<[u32]>);
+    type Saved = Box<[u32]>;
     #[inline]
     fn read(&self, bank: Bank, index: usize) -> u32 {
         let b = &self.banks[bank.index()];
@@ -233,11 +233,11 @@ impl Registers for TrackedRegisters {
     fn replace(&mut self, bank: Bank, words: &[u32]) {
         self.banks[bank.index()].replace(words);
     }
-    fn save(&self, bank: Bank) -> Self::Saved {
-        (bank, self.banks[bank.index()].trimmed().into())
+    fn save_context(&self) -> Self::Saved {
+        self.banks[Bank::Context.index()].trimmed().into()
     }
-    fn restore(&mut self, (bank, words): Self::Saved) {
-        self.banks[bank.index()].replace(&words);
+    fn restore_context(&mut self, words: Self::Saved) {
+        self.banks[Bank::Context.index()].replace(&words);
     }
     #[inline]
     fn control(&self) -> &ControlState {

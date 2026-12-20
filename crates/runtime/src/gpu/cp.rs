@@ -15,7 +15,7 @@
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use guest_gpu::pm4::{compare, Framing, Header, PacketType};
 use guest_gpu::ir::{self, Control, ContextStack, Dispatch, Draw, Frame, Marker, Memory, Node, Op, State, Sync as IrSync};
-use guest_gpu::registers::{Bank, ControlState};
+use guest_gpu::registers::{Bank, ControlState, Registers};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -153,7 +153,7 @@ fn plan_check_states(a: &ChunkState, b: &ChunkState, at: u64) {
             }
         }
     }
-    let other = (a.index_base, a.index_count, a.num_instances, a.draw_indirect_base, a.dispatch_indirect_base) != (b.index_base, b.index_count, b.num_instances, b.draw_indirect_base, b.dispatch_indirect_base);
+    let other = a.control != b.control;
     if !diff.is_empty() || other {
         if BAD.fetch_add(1, Ordering::Relaxed) < 20 {
             crate::warn!("gpu: plan_check: chunk start at {at:#x}: {} (other fields differ: {other})", diff.join(", "));
@@ -558,14 +558,6 @@ fn trace_ctx_write(cp: &str, index: u32, value: u32, packet: u64) {
     }
 }
 
-/// `clear_context` on a walked state.
-fn walk_clear(st: &mut ChunkState) {
-    st.regs.ctx.fill(0);
-    for &(i, val) in context_defaults() {
-        put_reg(&mut st.regs.ctx, Space::Ctx, CTX_DWORDS, i as usize, val);
-    }
-}
-
 /// A command processor's state as `Cp::walk_state` follows it.
 #[derive(Clone)]
 pub struct WalkState {
@@ -598,12 +590,7 @@ impl WalkState {
                 }
             }
         }
-        let fields = self.st.index_base == other.st.index_base
-            && self.st.index_count == other.st.index_count
-            && self.st.num_instances == other.st.num_instances
-            && self.st.draw_indirect_base == other.st.draw_indirect_base
-            && self.st.dispatch_indirect_base == other.st.dispatch_indirect_base
-            && self.stack.len() == other.stack.len();
+        let fields = self.st.control == other.st.control && self.stack.len() == other.stack.len();
         (out, fields)
     }
 }
@@ -613,24 +600,46 @@ impl WalkState {
 #[derive(Clone)]
 pub struct ChunkState {
     pub(super) regs: Regs,
-    index_base: u64,
-    index_count: u32,
-    num_instances: u32,
-    draw_indirect_base: u64,
-    dispatch_indirect_base: u64,
+    pub(super) control: ControlState,
+}
+
+/// (A bank holds only what is below its high-water mark: registers past it are 0, and writes
+/// grow it.)
+impl Registers for ChunkState {
+    type Saved = Vec<u32>;
+    fn read(&self, bank: Bank, index: usize) -> u32 {
+        let v = match bank {
+            Bank::Context => &self.regs.ctx,
+            Bank::Shader => &self.regs.sh,
+            Bank::Uconfig => &self.regs.uc,
+        };
+        v.get(index).copied().unwrap_or(0)
+    }
+    #[inline]
+    fn write(&mut self, bank: Bank, index: usize, value: u32) {
+        let (v, space, cap) = self.bank(bank);
+        put_reg(v, space, cap, index, value);
+    }
+    fn replace(&mut self, bank: Bank, words: &[u32]) {
+        let (v, _, cap) = self.bank(bank);
+        v.clear();
+        v.extend_from_slice(&words[..words.len().min(cap)]);
+    }
+    fn save_context(&self) -> Vec<u32> {
+        self.regs.ctx.clone()
+    }
+    fn restore_context(&mut self, saved: Vec<u32>) {
+        self.regs.ctx = saved;
+    }
+    fn control(&self) -> &ControlState {
+        &self.control
+    }
+    fn control_mut(&mut self) -> &mut ControlState {
+        &mut self.control
+    }
 }
 
 impl ChunkState {
-    pub(super) fn control(&self) -> ControlState {
-        ControlState {
-            index_base: self.index_base,
-            index_count: self.index_count,
-            num_instances: self.num_instances,
-            draw_indirect_base: self.draw_indirect_base,
-            dispatch_indirect_base: self.dispatch_indirect_base,
-        }
-    }
-
     /// A register bank, its name here and its size.
     #[inline]
     fn bank(&mut self, bank: Bank) -> (&mut Vec<u32>, Space, usize) {
@@ -1167,11 +1176,7 @@ fn chunk_states_equal(a: &ChunkState, b: &ChunkState, sh_skip: &[u32]) -> bool {
     same(&a.regs.ctx, &b.regs.ctx)
         && sh
         && same(&a.regs.uc, &b.regs.uc)
-        && a.index_base == b.index_base
-        && a.index_count == b.index_count
-        && a.num_instances == b.num_instances
-        && a.draw_indirect_base == b.draw_indirect_base
-        && a.dispatch_indirect_base == b.dispatch_indirect_base
+        && a.control == b.control
 }
 
 /// Commands per chunk at least (a third of `tune par_min`, the commands a
@@ -3243,11 +3248,7 @@ impl Cp {
         let (c, s, u) = if super::tune::lean_regs() { (high(Space::Ctx, CTX_DWORDS), high(Space::Sh, SH_DWORDS), high(Space::Uc, UC_DWORDS)) } else { (CTX_DWORDS, SH_DWORDS, UC_DWORDS) };
         ChunkState {
             regs: Regs { ctx: self.regs.ctx[..c].to_vec(), sh: self.regs.sh[..s].to_vec(), uc: self.regs.uc[..u].to_vec() },
-            index_base: self.index_base,
-            index_count: self.index_count,
-            num_instances: self.num_instances,
-            draw_indirect_base: self.draw_indirect_base,
-            dispatch_indirect_base: self.dispatch_indirect_base,
+            control: self.control_state(),
         }
     }
 
@@ -3261,11 +3262,11 @@ impl Cp {
         if let Some(c) = &mut self.ir_check {
             c.set_state(s);
         }
-        self.index_base = s.index_base;
-        self.index_count = s.index_count;
-        self.num_instances = s.num_instances;
-        self.draw_indirect_base = s.draw_indirect_base;
-        self.dispatch_indirect_base = s.dispatch_indirect_base;
+        self.index_base = s.control.index_base;
+        self.index_count = s.control.index_count;
+        self.num_instances = s.control.num_instances;
+        self.draw_indirect_base = s.control.draw_indirect_base;
+        self.dispatch_indirect_base = s.control.dispatch_indirect_base;
     }
 
     /// Gives this (worker) command processor a deferred executor.
@@ -4068,48 +4069,34 @@ impl Cp {
         )
     }
 
-    /// Applies a state packet of a run to `st` as `packet` would.
-    fn apply_state(st: &mut ChunkState, node: &Node, p: &dyn Fn(u64) -> u32) {
+    /// Applies a packet's state effects to `st` and its saved contexts as `packet` would: the
+    /// state packets, and the user SGPRs an indirect draw sets. False: a context pop without a
+    /// push, or an unknown context operation.
+    fn apply_state(st: &mut ChunkState, contexts: &mut Vec<Vec<u32>>, node: &Node, p: &dyn Fn(u64) -> u32) -> bool {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::StateChange);
         match node.op {
-            Op::State(state) => match state {
-                State::Set { bank, first, values } => {
-                    let (v, space, cap) = st.bank(bank);
-                    for i in 0..values.count {
-                        put_reg(v, space, cap, (first + i) as usize, p(values.word(i)));
-                    }
+            Op::State(State::Load { bank, address: a, pairs }) => {
+                if pairs == 0 || !valid(a, 8 * pairs as u64) {
+                    return true;
                 }
-                State::Load { bank, address: a, pairs } => {
-                    if pairs == 0 || !valid(a, 8 * pairs as u64) {
-                        return;
-                    }
-                    let (v, space, cap) = st.bank(bank);
-                    for i in 0..pairs as u64 {
-                        let (o, val) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
-                        put_reg(v, space, cap, (o & 0xFFFF) as usize, val);
-                    }
+                for i in 0..pairs as u64 {
+                    let (o, val) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
+                    st.write(bank, (o & 0xFFFF) as usize, val);
                 }
-                State::IndexType(v) => put_reg(&mut st.regs.uc, Space::Uc, UC_DWORDS, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE as usize, v),
-                State::IndexBase(a) => st.index_base = a,
-                State::IndexCount(n) => st.index_count = n,
-                State::Instances(n) => st.num_instances = n,
-                State::DrawIndirectBase(a) => st.draw_indirect_base = a,
-                State::DispatchIndirectBase(a) => st.dispatch_indirect_base = a,
-                // (No run holds these; `walk_state` does them itself.)
-                State::ClearContext | State::Context(_) | State::ResetShader | State::ContextControl => {}
-            },
+            }
+            Op::State(state) => return guest_gpu::state::apply(st, contexts, context_defaults(), &state, p),
             // The base vertex, start instance and draw index a draw hands to user SGPRs: a
             // multi-draw's of its last record, up to the first unreadable one, of its count (from
             // memory); with 8-bit indices none.
             Op::Draw(Draw::Indirect { indexed, offset, locations }) => {
-                let a = st.draw_indirect_base + offset as u64;
+                let a = st.control.draw_indirect_base + offset as u64;
                 if valid(a, Draw::record_bytes(indexed)) && (!indexed || st.index_drawn()) {
                     st.draw_registers(indexed, a, locations, None);
                 }
             }
             Op::Draw(Draw::IndirectMulti { indexed, offset, locations, draw_index, max_count, count_address, stride }) => {
                 if indexed && !st.index_drawn() {
-                    return;
+                    return true;
                 }
                 let mut count = max_count;
                 if let Some(ca) = count_address {
@@ -4117,13 +4104,14 @@ impl Cp {
                 }
                 let rec = Draw::record_bytes(indexed);
                 let stride = if stride != 0 { stride as u64 } else { rec };
-                let first = st.draw_indirect_base + offset as u64;
+                let first = st.control.draw_indirect_base + offset as u64;
                 let readable = (0..count.min(1 << 16)).take_while(|&i| valid(first + i as u64 * stride, rec)).last();
-                let Some(i) = readable else { return };
+                let Some(i) = readable else { return true };
                 st.draw_registers(indexed, first + i as u64 * stride, locations, draw_index.register(i));
             }
             _ => {}
         }
+        true
     }
 
     /// Census (`HS_CENSUS`): from `from`, the stretch a compute queue's run
@@ -4389,6 +4377,8 @@ impl Cp {
         // The state at each chunk's start.
         let mut st = self.chunk_state();
         let mut states: Vec<Box<ChunkState>> = Vec::new();
+        // (No run holds context operations: `is_state`.)
+        let mut contexts = Vec::new();
         let mut c = from;
         // (`tune plan_check`: the same a register at a time.)
         let mut check = super::tune::plan_check().then(|| self.chunk_state());
@@ -4421,19 +4411,21 @@ impl Cp {
                     }
                     _ if timing && matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) => {
                         let t = Instant::now();
-                        Self::apply_state(&mut st, &ir::decode(at, h, n, &p), &p);
+                        Self::apply_state(&mut st, &mut contexts, &ir::decode(at, h, n, &p), &p);
                         PLAN_WALK[1].fetch_add(1, Ordering::Relaxed);
                         PLAN_WALK[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                     // (Draws, dispatches, NOPs and events change no chunk state.)
-                    _ if Self::acts_on_state(opc) => Self::apply_state(&mut st, &ir::decode(at, h, n, &p), &p),
+                    _ if Self::acts_on_state(opc) => {
+                        Self::apply_state(&mut st, &mut contexts, &ir::decode(at, h, n, &p), &p);
+                    }
                     _ => {}
                 }
                 if timing {
                     PLAN_WALK[0].fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some(st2) = check.as_mut() {
-                    Self::apply_state(st2, &ir::decode(at, h, n, &p), &p);
+                    Self::apply_state(st2, &mut contexts, &ir::decode(at, h, n, &p), &p);
                 }
                 c += 4 * (n + 1);
             }
@@ -4471,7 +4463,7 @@ impl Cp {
                 if let Op::Draw(draw) = node.op {
                     st.note_unknown(&draw, &mut end_unknown);
                 }
-                Self::apply_state(&mut st, &node, &p);
+                Self::apply_state(&mut st, &mut contexts, &node, &p);
                 c += 4 * (n + 1);
             }
             st
@@ -6535,17 +6527,6 @@ impl Cp {
                     w.flip = Some((at, 4 * (n + 1)));
                     return Ok(true);
                 }
-                Op::State(State::ClearContext | State::Context(ContextStack::Clear)) => walk_clear(&mut w.st),
-                Op::State(State::Context(ContextStack::Push)) => w.stack.push(w.st.regs.ctx.clone()),
-                Op::State(State::Context(ContextStack::Pop)) => match w.stack.pop() {
-                    Some(c) => w.st.regs.ctx = c,
-                    None => return Err("context state pop without push"),
-                },
-                Op::State(State::Context(ContextStack::PushClear)) => {
-                    w.stack.push(w.st.regs.ctx.clone());
-                    walk_clear(&mut w.st);
-                }
-                Op::State(State::Context(ContextStack::Unknown(_))) => return Err("unknown context state operation"),
                 Op::Memory(Memory::Write { destination, fixed_address, address: a, data }) => match destination {
                     0 => return Err("WRITE_DATA to registers"),
                     1 | 2 | 5 if data.count > 0 => {
@@ -6572,7 +6553,9 @@ impl Cp {
                     if let Op::Draw(draw @ Draw::Indirect { .. }) = node.op {
                         w.st.note_unknown(&draw, &mut w.unknown);
                     }
-                    Self::apply_state(&mut w.st, &node, &p);
+                    if !Self::apply_state(&mut w.st, &mut w.stack, &node, &p) {
+                        return Err("context state pop without push, or an unknown context state operation");
+                    }
                 }
             }
             cur = at + 4 * (n + 1);
@@ -10016,6 +9999,48 @@ mod ir_check_tests {
         cp.set_chunk_state(&state);
         packet(&mut cp, op::DRAW_INDEX_2, &[6, 0x5000, 1, 6, 0]);
         assert_eq!(cp.regs.ctx[0x10..0x13], [1, 2, 3]);
+    }
+
+    /// The planner's and the walk's state (`Cp::apply_state`) is the command processor's after
+    /// every packet of a random stream that only builds state.
+    #[test]
+    fn a_walked_state_follows_the_command_processor() {
+        let mut cp = Cp::new("test-walk", false);
+        let (mut st, mut contexts) = (cp.chunk_state(), cp.ctx_stack.clone());
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let mut next = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as u32 % n
+        };
+        for k in 0..4000 {
+            let mut range = |dwords: usize| {
+                let first = if next(8) == 0 { dwords as u32 - 1 } else { next(dwords as u32) };
+                let mut w = vec![first];
+                (0..1 + next(6)).for_each(|_| w.push(next(u32::MAX)));
+                w
+            };
+            let (opcode, words) = match k % 13 {
+                0 | 1 => (op::SET_CONTEXT_REG, range(CTX_DWORDS)),
+                2 | 3 => (op::SET_SH_REG, range(SH_DWORDS)),
+                4 => (op::SET_UCONFIG_REG, range(UC_DWORDS.min(0x1_0000))),
+                5 => (op::INDEX_TYPE, vec![next(4)]),
+                6 => (op::INDEX_BASE, vec![next(u32::MAX) & !1, next(0x100)]),
+                7 => (op::INDEX_BUFFER_SIZE, vec![next(u32::MAX)]),
+                8 => (op::NUM_INSTANCES, vec![next(5)]),
+                9 => (op::SET_BASE, vec![1 + next(2), next(u32::MAX) & !7, next(0x100)]),
+                10 if next(6) == 0 => (op::CLEAR_STATE, vec![0]),
+                11 if next(6) == 0 => (op::NOP, vec![DS_MAGIC, pop::ACB_RESET, 0]),
+                _ => (op::NOP, vec![DS_MAGIC, pop::CONTEXT_STATE, next(6)]),
+            };
+            packet(&mut cp, opcode, &words);
+            let p = |i: u64| words.get(i as usize).copied().unwrap_or(0);
+            let h = 3 << 30 | (words.len() as u32 - 1) << 16 | opcode << 8;
+            Cp::apply_state(&mut st, &mut contexts, &ir::decode(0x1000, h, words.len() as u64, &p), &p);
+            assert!(chunk_states_equal(&cp.chunk_state(), &st, &[]), "packet {k}: opcode {opcode:#x} {words:x?}");
+            assert_eq!(cp.ctx_stack.len(), contexts.len(), "packet {k}");
+        }
     }
 
     #[test]

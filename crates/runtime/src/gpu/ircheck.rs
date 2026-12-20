@@ -79,7 +79,7 @@ impl IrCheck {
         r.replace(Bank::Context, &s.regs.ctx);
         r.replace(Bank::Shader, &s.regs.sh);
         r.replace(Bank::Uconfig, &s.regs.uc);
-        *r.control_mut() = s.control();
+        *r.control_mut() = s.control;
     }
 
     pub fn set_contexts(&mut self, banks: &[Vec<u32>]) {
