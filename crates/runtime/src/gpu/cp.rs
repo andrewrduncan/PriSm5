@@ -6470,6 +6470,38 @@ impl Cp {
         }
     }
 
+    fn guest_work_digest(&self, tag: &[u8]) -> super::replay::Digest {
+        let mut d = super::replay::Digest::new();
+        d.bytes(tag);
+        d.u64(self.cur_packet);
+        for regs in [&self.regs.ctx, &self.regs.sh, &self.regs.uc] {
+            let used = regs.iter().rposition(|&word| word != 0).map_or(0, |i| i + 1);
+            d.words(&regs[..used]);
+        }
+        d.u64(self.index_base);
+        d.u32(self.index_count);
+        d.u32(self.num_instances);
+        d.u64(self.draw_indirect_base);
+        d.u64(self.dispatch_indirect_base);
+        d
+    }
+
+    fn guest_work_record(&self, digest: super::replay::Digest) {
+        super::replay_guest::work(
+            &self.name, digest,
+            self.held.is_some() || self.past.is_some() || self.past_wait.is_some(),
+        );
+    }
+
+    fn guest_indirect_dispatch(&self, args: u64, initiator: u32) {
+        if super::replay_guest::active() {
+            let mut digest = self.guest_work_digest(b"dispatch-indirect");
+            digest.u64(args);
+            digest.u32(initiator);
+            self.guest_work_record(digest);
+        }
+    }
+
     /// Executes a dispatch (when GPU execution is enabled).
     /// An indirect dispatch with the GPU reading its arguments (see
     /// `Exec::dispatch_gpu_indirect`); false: not taken.
@@ -6480,6 +6512,7 @@ impl Cp {
         let Some(mut e) = self.exec.take() else { return false };
         let taken = e.dispatch_gpu_indirect_as(self, args, initiator, true);
         self.exec = Some(e);
+        if taken { self.guest_indirect_dispatch(args, initiator); }
         taken
     }
 
@@ -6490,10 +6523,17 @@ impl Cp {
         let Some(mut e) = self.exec.take() else { return false };
         let taken = e.dispatch_gpu_indirect(self, args, initiator);
         self.exec = Some(e);
+        if taken { self.guest_indirect_dispatch(args, initiator); }
         taken
     }
 
     fn dispatch(&mut self, groups: [u32; 3], initiator: u32) {
+        if super::replay_guest::active() {
+            let mut digest = self.guest_work_digest(b"dispatch");
+            digest.words(&groups);
+            digest.u32(initiator);
+            self.guest_work_record(digest);
+        }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Dispatch);
         let _detail = super::timeline::detail("record: dispatch wrapper");
         if super::frameprobe::on() && self.name == "gpu-gfx" {
@@ -6683,6 +6723,24 @@ impl Cp {
     }
 
     fn draw(&mut self, args: super::exec::DrawArgs) {
+        if super::replay_guest::active() {
+            let mut digest = self.guest_work_digest(b"draw");
+            digest.u32(args.count);
+            digest.u32(args.instances);
+            digest.u32(u32::from(args.index.is_some()));
+            if let Some((address, size)) = args.index {
+                digest.u64(address);
+                digest.u32(size);
+            }
+            digest.u32(u32::from(args.base_vertex.is_some()));
+            if let Some(vertex) = args.base_vertex { digest.u32(vertex as u32); }
+            digest.u32(args.first_instance);
+            digest.u32(u32::from(args.base_inst.is_some()));
+            if let Some(instance) = args.base_inst { digest.u32(u32::from(instance)); }
+            digest.u32(u32::from(args.gpu.is_some()));
+            if let Some(address) = args.gpu { digest.u64(address); }
+            self.guest_work_record(digest);
+        }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Draw);
         let _detail = super::timeline::detail("record: draw wrapper");
         if super::frameprobe::on() && self.name == "gpu-gfx" {
@@ -7693,7 +7751,26 @@ impl Cp {
         // (Timeline only: the open batch's time by packet, `packet_clock_top`.)
         // (Not an indirect buffer: its packets count themselves.)
         let clock = (opcode != op::INDIRECT_BUFFER && super::timeline::on()).then(std::time::Instant::now);
-        let flow = self.packet_counted(opcode, h, at, n, p);
+        let flow = if super::replay_guest::active() {
+            let reads = super::replay_guest::PacketReads::new();
+            let speculative = self.held.is_some() || self.past.is_some() || self.past_wait.is_some();
+            let observed = |i| {
+                let value = p(i);
+                reads.note(i, value);
+                value
+            };
+            let flow = self.packet_counted(opcode, h, at, n, &observed);
+            let result = match flow {
+                Flow::Next => (0, 0, 0),
+                Flow::Skip(words) => (1, u64::from(words), 0),
+                Flow::Chain(address, words) => (2, address, words),
+                Flow::Stop => (3, 0, 0),
+            };
+            reads.record(&self.name, h, at, n, result, speculative);
+            flow
+        } else {
+            self.packet_counted(opcode, h, at, n, p)
+        };
         if let Some(t) = clock {
             let ns = t.elapsed().as_nanos() as u64;
             PACKET_NS.with(|c| {

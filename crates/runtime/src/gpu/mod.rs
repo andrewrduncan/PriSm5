@@ -3137,6 +3137,7 @@ mod segreserve;
 pub mod timeline;
 pub mod titlestamps;
 pub mod replay;
+mod replay_guest;
 pub mod threadcpu;
 
 /// Fast non-cryptographic hashing for maps on the command processors' hot
