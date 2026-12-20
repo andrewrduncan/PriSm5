@@ -215,6 +215,16 @@ pub fn sampled_descriptor(c: &Ctx, view: vk::ImageView) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// The actual RADV storage descriptor, which differs from a sampled view descriptor.
+pub fn storage_descriptor(c: &Ctx, view: vk::ImageView) -> Option<Vec<u8>> {
+    if !matches!(c.storage_export_size, 32 | 64) { return None; }
+    let ext = ash::ext::descriptor_buffer::Device::new(&c.instance, &c.device);
+    let info = vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL);
+    let mut bytes = vec![0; c.storage_export_size];
+    unsafe { ext.get_descriptor(&vk::DescriptorGetInfoEXT::default().ty(vk::DescriptorType::STORAGE_IMAGE).data(vk::DescriptorDataEXT { p_storage_image: &info }), &mut bytes) };
+    Some(bytes)
+}
+
 /// Address of the allocation plane named by an actual gfx11 RADV texture descriptor.
 /// Auxiliary/compressed/PRT/big-page descriptors are refused, matching the native consumer.
 pub fn descriptor_address(bytes: &[u8]) -> Option<u64> {
@@ -275,6 +285,41 @@ pub fn release(c: &Ctx, image: vk::Image) -> Result<OwnedFd, String> {
 }
 
 pub fn release_many(c: &Ctx, ranges: &[ExternalRange]) -> Result<OwnedFd, String> {
+    let (fd, release) = release_many_queued(c, ranges, 0)?;
+    release.finish(c)?;
+    Ok(fd)
+}
+
+/// Resources used by an ownership release that has been submitted to the main queue.
+/// Native submission waits on its exported syncobj. Retain until the acquire completes.
+#[must_use]
+pub(in crate::gpu) struct PendingRelease {
+    sem: vk::Semaphore,
+    transfer: SubmittedTransfer,
+    finished: bool,
+}
+
+impl PendingRelease {
+    pub(in crate::gpu) fn finish(mut self, c: &Ctx) -> Result<(), String> {
+        self.transfer.finish(c)?;
+        if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+            unsafe { c.device.destroy_semaphore(self.sem, None); }
+        }
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for PendingRelease {
+    fn drop(&mut self) {
+        if !self.finished {
+            // The queue can still refer to these resources. Keep them alive until teardown.
+            crate::gpu::exec::lose_device();
+        }
+    }
+}
+
+pub(in crate::gpu) fn release_many_queued(c: &Ctx, ranges: &[ExternalRange], batch_point: u64) -> Result<(OwnedFd, PendingRelease), String> {
     let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
     let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
     let sem = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind).push_next(&mut export), None) }.map_err(|e| format!("image release semaphore: {e}"))?;
@@ -287,11 +332,15 @@ pub fn release_many(c: &Ctx, ranges: &[ExternalRange]) -> Result<OwnedFd, String
             return Err(format!("image release fd: {e}"));
         }
     };
-    let result = transfer(c, ranges, true, sem, 1);
-    if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
-        unsafe { c.device.destroy_semaphore(sem, None) };
+    match submit_transfer(c, ranges, true, sem, 1, batch_point) {
+        Ok(transfer) => Ok((fd, PendingRelease { sem, transfer, finished: false })),
+        Err(e) => {
+            if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+                unsafe { c.device.destroy_semaphore(sem, None); }
+            }
+            Err(e)
+        }
     }
-    result.map(|_| fd)
 }
 
 /// Import the native submission's completion and acquire the image back on the graphics queue.
@@ -317,9 +366,30 @@ pub fn acquire_many(c: &Ctx, ranges: &[ExternalRange], fd: OwnedFd, point: u64) 
     result
 }
 
-/// Initial handoff is synchronous and one colour subresource at a time. A failed submitted
-/// transfer stops the run; its command pool/fence/semaphore must stay alive until device teardown.
 fn transfer(c: &Ctx, ranges: &[ExternalRange], release: bool, sem: vk::Semaphore, point: u64) -> Result<(), String> {
+    submit_transfer(c, ranges, release, sem, point, 0)?.finish(c)
+}
+
+struct SubmittedTransfer {
+    pool: vk::CommandPool,
+    fence: vk::Fence,
+}
+
+impl SubmittedTransfer {
+    fn finish(&self, c: &Ctx) -> Result<(), String> {
+        if crate::gpu::exec::DEVICE_LOST.load(Relaxed) { return Err("device lost during image handoff".into()); }
+        let device = &c.device;
+        if let Err(e) = unsafe { device.wait_for_fences(&[self.fence], true, 10_000_000_000) } {
+            crate::gpu::exec::lose_device();
+            return Err(format!("image handoff completion: {e}"));
+        }
+        unsafe { device.destroy_fence(self.fence, None); device.destroy_command_pool(self.pool, None); }
+        Ok(())
+    }
+}
+
+/// A failed submitted transfer may still be in flight. Retain its resources until teardown.
+fn submit_transfer(c: &Ctx, ranges: &[ExternalRange], release: bool, sem: vk::Semaphore, point: u64, batch_point: u64) -> Result<SubmittedTransfer, String> {
     let device = &c.device;
     let pool = unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None) }.map_err(|e| format!("image handoff pool: {e}"))?;
     let fence = match unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) } {
@@ -329,7 +399,7 @@ fn transfer(c: &Ctx, ranges: &[ExternalRange], release: bool, sem: vk::Semaphore
             return Err(format!("image handoff fence: {e}"));
         }
     };
-    let result = (|| -> Result<(), String> {
+    let result = (|| -> Result<SubmittedTransfer, String> {
         let cmd = unsafe { device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)) }.map_err(|e| format!("image handoff command: {e}"))?[0];
         unsafe { device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }.map_err(|e| format!("image handoff begin: {e}"))?;
         let all = vk::PipelineStageFlags2::ALL_COMMANDS;
@@ -346,7 +416,9 @@ fn transfer(c: &Ctx, ranges: &[ExternalRange], release: bool, sem: vk::Semaphore
         unsafe { device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&barriers)) };
         unsafe { device.end_command_buffer(cmd) }.map_err(|e| format!("image handoff end: {e}"))?;
         let submitted = if release {
-            c.submit_timeline(false, &[cmd], &[], &[(sem, point)], fence)
+            let previous = [(c.batches, batch_point, all)];
+            let waits = if batch_point != 0 { previous.as_slice() } else { &[] };
+            c.submit_timeline(false, &[cmd], waits, &[(sem, point)], fence)
         } else {
             c.submit_timeline(false, &[cmd], &[(sem, point, all)], &[], fence)
         };
@@ -354,13 +426,9 @@ fn transfer(c: &Ctx, ranges: &[ExternalRange], release: bool, sem: vk::Semaphore
             crate::gpu::exec::lose_device();
             return Err(e);
         }
-        if let Err(e) = unsafe { device.wait_for_fences(&[fence], true, 10_000_000_000) } {
-            crate::gpu::exec::lose_device();
-            return Err(format!("image handoff completion: {e}"));
-        }
-        Ok(())
+        Ok(SubmittedTransfer { fence, pool })
     })();
-    if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+    if result.is_err() && !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
         unsafe { device.destroy_fence(fence, None); device.destroy_command_pool(pool, None); }
     }
     result

@@ -6661,6 +6661,54 @@ fn note_run_order(seams: &[super::defer::Seams]) {
 /// The last main-queue batch handed to Vulkan (`submit_specs`): the queue
 /// is idle while the batch timeline is there.
 static LAST_MAIN_SUBMITTED: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static LAST_MAIN_COPY_WAIT: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static LAST_MAIN_CPU_WAIT: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static LAST_NATIVE_HANDOFF_EFFECT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+fn note_native_handoff_effect(seq: u64) {
+    if super::vk::try_ctx().is_some_and(|c| c.image_export) {
+        LAST_NATIVE_HANDOFF_EFFECT.fetch_max(seq, Ordering::Release);
+    }
+}
+
+fn native_handoff_tracks(_writes: &super::ranges::Ranges) -> bool {
+    #[cfg(target_os = "linux")]
+    if super::vk::try_ctx().is_some_and(|c| c.image_export) {
+        return _writes.iter().any(|(a, n)| super::track::may_have_region(a, n));
+    }
+    false
+}
+
+fn publish_main_submission(last: u64, _copy_wait: u64, _cpu_wait: u64) {
+    #[cfg(target_os = "linux")]
+    if super::vk::try_ctx().is_some_and(|c| c.image_export) {
+        if _copy_wait != 0 { LAST_MAIN_COPY_WAIT.fetch_max(_copy_wait, Ordering::Relaxed); }
+        if _cpu_wait != 0 { LAST_MAIN_CPU_WAIT.fetch_max(_cpu_wait, Ordering::Relaxed); }
+    }
+    LAST_MAIN_SUBMITTED.fetch_max(last, Ordering::Release);
+}
+
+/// A queued image release holds the cache guard until acquire, so earlier GPU work
+/// must have no outstanding dependency on CPU effects or a separate copy queue.
+/// The external release also waits explicitly on the submitted main batch timeline.
+#[cfg(target_os = "linux")]
+pub(super) fn queued_image_handoff_ready(point: u64) -> bool {
+    if DEVICE_LOST.load(Ordering::Acquire) { return false; }
+    if completed_seq() >= point { return true; }
+    if submitted_seq() < point { return false; }
+    // A batch can perform CPU write-back/labels or re-announce texture writes
+    // after its GPU signal. Native guest-memory consumers must see those effects.
+    if completed_seq() < LAST_NATIVE_HANDOFF_EFFECT.load(Ordering::Acquire) { return false; }
+    let t = hal::timelines();
+    let copy = LAST_MAIN_COPY_WAIT.load(Ordering::Relaxed);
+    let cpu = LAST_MAIN_CPU_WAIT.load(Ordering::Relaxed);
+    t.compute.is_none() && (copy == 0 || t.copied.is_some_and(|s| hal::timeline_value(s) >= copy))
+        && (cpu == 0 || hal::timeline_value(t.cpu_done) >= cpu)
+}
 
 /// The status line of the card's clock (`vk::clocks`; Linux).
 fn clock_line() -> String {
@@ -6672,7 +6720,7 @@ fn clock_line() -> String {
 
 /// The last batch submitted to the graphics queue.
 pub fn submitted_seq() -> u64 {
-    LAST_MAIN_SUBMITTED.load(Ordering::Relaxed)
+    LAST_MAIN_SUBMITTED.load(Ordering::Acquire)
 }
 
 // Linux FG snapshot retirement uses the sequence of already-numbered driver replay.
@@ -6738,9 +6786,10 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             let waits = waits_open(s.xwait, s.wait, s.cpu_wait);
             if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
                 fail(e, &s.name);
+                return;
             }
             if !s.on_c {
-                LAST_MAIN_SUBMITTED.fetch_max(*seq, Ordering::Relaxed);
+                publish_main_submission(*seq, s.wait.max(if s.xpre.is_some() { *seq } else { 0 }), s.cpu_wait);
                 note_main_submission(*seq, waits);
             }
             i = j;
@@ -6756,8 +6805,9 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             let waits = waits_open(s.xwait, s.wait, s.cpu_wait);
             if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
                 fail(e, &s.name);
+                return;
             }
-            LAST_MAIN_SUBMITTED.fetch_max(*seq, Ordering::Relaxed);
+            publish_main_submission(*seq, s.wait.max(if s.xpre.is_some() { *seq } else { 0 }), s.cpu_wait);
             note_main_submission(*seq, waits);
             FUSED[2].fetch_add(1, Ordering::Relaxed);
             i += 1;
@@ -6805,7 +6855,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 fail(e, &specs[i].1.name);
                 return;
             }
-            LAST_MAIN_SUBMITTED.fetch_max(last, Ordering::Relaxed);
+            publish_main_submission(last, wait, 0);
             note_main_submission(last, waits);
             i = j;
             continue;
@@ -6851,7 +6901,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 fail(e, &specs[i].1.name);
                 return;
             }
-            LAST_MAIN_SUBMITTED.fetch_max(last, Ordering::Relaxed);
+            publish_main_submission(last, wait, 0);
             note_main_submission(last, waits);
             i = j;
             continue;
@@ -6865,7 +6915,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             fail(e, &specs[i].1.name);
             return;
         }
-        LAST_MAIN_SUBMITTED.fetch_max(specs[j - 1].0, Ordering::Relaxed);
+        publish_main_submission(specs[j - 1].0, specs[i..j].iter().map(|(_, s)| s.wait).max().unwrap_or(0), 0);
         note_main_submission(specs[j - 1].0, waits);
         i = j;
     }
@@ -9660,6 +9710,8 @@ static TRACK_DONE: Mutex<Vec<(u64, Vec<(u64, u64)>)>> = Mutex::new(Vec::new());
 fn note_track_writes(seq: u64, writes: impl Iterator<Item = (u64, u64)>) {
     let v: Vec<(u64, u64)> = writes.filter(|&(a, n)| super::track::may_have_region(a, n)).collect();
     if !v.is_empty() {
+        #[cfg(target_os = "linux")]
+        note_native_handoff_effect(seq);
         TRACK_DONE.lock().push((seq, v));
     }
 }
@@ -11254,7 +11306,7 @@ pub fn wait_done(seq: u64) {
 /// Queues a batch: `submit` runs (the vkQueueSubmit) under the queue lock so
 /// sequence order is submission order.
 #[allow(clippy::too_many_arguments)]
-fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, actions: Vec<Action>, checks: Vec<verify::Check>, shaders: Vec<u64>, name: &str, gpu_labels: Vec<(u64, u64, u8)>, ops: [u64; OPS], segs: Vec<SegMark>, reset: Option<SlotReset>, on_c: bool, xq: Option<XqBatch>, submit: impl FnOnce(u64) -> Option<SubmitSpec> + Send + 'static) -> u64 {
+fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, actions: Vec<Action>, checks: Vec<verify::Check>, shaders: Vec<u64>, name: &str, gpu_labels: Vec<(u64, u64, u8)>, ops: [u64; OPS], segs: Vec<SegMark>, reset: Option<SlotReset>, on_c: bool, xq: Option<XqBatch>, _native_tracked_effect: bool, submit: impl FnOnce(u64) -> Option<SubmitSpec> + Send + 'static) -> u64 {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         crate::thread::spawn_host("gpu-complete", 1 << 20, Box::new(completion_thread)).expect("gpu completion thread");
@@ -11264,6 +11316,10 @@ fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, ac
     });
     let mut q = BATCHES.lock();
     let seq = NEXT_SEQ.fetch_add(1, Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    if _native_tracked_effect || !actions.is_empty() || !checks.is_empty() || !gpu_labels.is_empty() {
+        note_native_handoff_effect(seq);
+    }
     if let Some(r) = &reset {
         r.state.store(seq, Ordering::Release);
     }
@@ -18263,7 +18319,7 @@ impl Exec {
         }
         // (Pushed and its writes noted under the note gate: `NOTE_GATE`.)
         let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
-        let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, move |seq| {
+        let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, native_handoff_tracks(&self.pending), move |seq| {
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 return None;
             }
@@ -18637,6 +18693,11 @@ impl Exec {
         self.barrier_wanted = false;
         self.dispatched = false;
         crate::info!("gpu[{}]: homes written back and dropped (tune homes 0)", self.name);
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn record_queued_handoff_test_clear(&mut self, image: hal::Image, format: hal::Format) {
+        self.clear_images(&[ImageClear::zeros(image, format)]);
     }
 
     /// Clears images in the batch being recorded (after the fill of
@@ -22009,7 +22070,7 @@ impl Exec {
             Some(self.last_seq)
         } else if self.last_seq > done_seq() {
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
-            let seq = push_batch(hal::Fence::default(), hal::QueryPool::default(), hal::QueryPool::default(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, |_| None);
+            let seq = push_batch(hal::Fence::default(), hal::QueryPool::default(), hal::QueryPool::default(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, false, |_| None);
             self.last_seq = seq;
             self.last_action_seq = seq;
             self.cpu_action_seq = seq;
@@ -24898,7 +24959,7 @@ impl Exec {
                 let (up, gens) = (b.fe2_up.clone(), self.fe2_gens.clone());
                 acts.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
             }
-            let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, move |_| {
+            let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, native_handoff_tracks(&b.writes), move |_| {
                 if DEVICE_LOST.load(Ordering::Relaxed) {
                     return None;
                 }

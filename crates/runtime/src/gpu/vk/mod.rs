@@ -80,6 +80,8 @@ pub struct Ctx {
     pub image_export: bool,
     #[cfg(target_os = "linux")]
     pub sampled_export_size: usize,
+    #[cfg(target_os = "linux")]
+    pub storage_export_size: usize,
     /// Markers read back after a device loss (DS_GPU_CHECKPOINTS=1, `markers`).
     pub checkpoints: Option<markers::Markers>,
     /// VK_AMD_buffer_marker: a word written when the work before it has ended, holding nothing
@@ -1236,16 +1238,17 @@ fn init_inner() -> Result<(), String> {
         #[cfg(target_os = "linux")]
         let mut descriptor_export_features = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
         #[cfg(target_os = "linux")]
-        let sampled_export_size = if image_export && props.device_id == 0x1586 && device_addresses && dev_has(ash::ext::descriptor_buffer::NAME) {
+        let (sampled_export_size, storage_export_size) = if image_export && props.device_id == 0x1586 && device_addresses && dev_has(ash::ext::descriptor_buffer::NAME) {
             instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut descriptor_export_features));
             let mut dp = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
             instance.get_physical_device_properties2(pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut dp));
             if descriptor_export_features.descriptor_buffer != 0 && matches!(dp.sampled_image_descriptor_size, 32 | 64) {
                 descriptor_export_features = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
                 dexts.push(ash::ext::descriptor_buffer::NAME.as_ptr());
-                dp.sampled_image_descriptor_size
-            } else { 0 }
-        } else { 0 };
+                let storage = if matches!(dp.storage_image_descriptor_size, 32 | 64) { dp.storage_image_descriptor_size } else { 0 };
+                (dp.sampled_image_descriptor_size, storage)
+            } else { (0, 0) }
+        } else { (0, 0) };
         let draw_indirect_count = f12_supported.draw_indirect_count != 0;
         let host_query_reset = f12_supported.host_query_reset != 0;
         // (The title's samplers use the mirror-once address mode; without the feature they take
@@ -1616,6 +1619,8 @@ fn init_inner() -> Result<(), String> {
             image_export,
             #[cfg(target_os = "linux")]
             sampled_export_size,
+            #[cfg(target_os = "linux")]
+            storage_export_size,
             checkpoints: if ckpt_nv {
                 Some(markers::Markers::Nv(ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)))
             } else {

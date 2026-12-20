@@ -842,6 +842,30 @@ impl super::Backend for Vulkan {
     }
 }
 
+/// Host formats and dimensions with native sampled-view layout proof.
+#[cfg(target_os = "linux")]
+fn opaque_sample_format(format: Format, dim: super::ImageDim, layers: u32) -> bool {
+    matches!(format, Format::BC1_RGBA_UNORM_BLOCK | Format::BC1_RGBA_SRGB_BLOCK)
+        || (dim == super::ImageDim::D2 && layers == 1 && matches!(format, Format::BC4_UNORM_BLOCK | Format::BC7_UNORM_BLOCK | Format::BC7_SRGB_BLOCK))
+        || (dim == super::ImageDim::D3 && format == Format::R8G8B8A8_UNORM)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn opaque_sample_format_admission() {
+    use super::ImageDim::{D2, D3};
+    assert!(opaque_sample_format(Format::BC7_UNORM_BLOCK, D2, 1));
+    assert!(opaque_sample_format(Format::BC7_SRGB_BLOCK, D2, 1));
+    assert!(opaque_sample_format(Format::BC4_UNORM_BLOCK, D2, 1));
+    assert!(opaque_sample_format(Format::BC1_RGBA_UNORM_BLOCK, D2, 2));
+    assert!(opaque_sample_format(Format::R8G8B8A8_UNORM, D3, 4));
+    assert!(!opaque_sample_format(Format::BC7_UNORM_BLOCK, D2, 2));
+    assert!(!opaque_sample_format(Format::BC7_UNORM_BLOCK, D3, 4));
+    for format in [Format::BC3_UNORM_BLOCK, Format::BC4_SNORM_BLOCK, Format::BC5_UNORM_BLOCK, Format::BC6H_UFLOAT_BLOCK] {
+        assert!(!opaque_sample_format(format, D2, 1));
+    }
+}
+
 /// An image and its memory (from a slab, or an allocation of its own), within the budget gates.
 fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
     let c = crate::gpu::vk::ctx();
@@ -899,13 +923,21 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool) -> Result
     }
     #[cfg(target_os = "linux")]
     if guest && c.sampled_export_size != 0 && c.compute.is_none() && !system_first && !d.block_views && d.usage.contains(super::ImageUsage::SAMPLED)
-        && (matches!(d.format, super::Format::BC1_RGBA_UNORM_BLOCK | super::Format::BC1_RGBA_SRGB_BLOCK) || (d.dim == super::ImageDim::D3 && d.format == super::Format::R8G8B8A8_UNORM)) {
+        && opaque_sample_format(d.format, d.dim, d.depth_or_layers) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
             return Ok(result);
         }
     }
     #[cfg(target_os = "linux")]
     if guest && c.sampled_export_size != 0 && c.compute.is_none() && !system_first && d.dim == super::ImageDim::D2 && d.levels == 1 && d.depth_or_layers == 1 && d.usage.contains(super::ImageUsage::DEPTH_TARGET | super::ImageUsage::SAMPLED) && matches!(d.format, super::Format::D16_UNORM | super::Format::D32_SFLOAT | super::Format::D32_SFLOAT_S8_UINT) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if guest && c.storage_export_size != 0 && c.compute.is_none() && !system_first
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 4
+        && d.format == super::Format::R32_UINT && d.usage.contains(super::ImageUsage::STORAGE) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
             return Ok(result);
         }
