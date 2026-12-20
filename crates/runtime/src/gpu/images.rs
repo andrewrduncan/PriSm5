@@ -14279,8 +14279,10 @@ mod export_lease_tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while super::super::exec::submitted_seq() < point && std::time::Instant::now() < deadline { std::thread::yield_now(); }
         let submitted_outstanding = super::super::exec::submitted_seq() >= point && super::super::exec::completed_seq() < point;
-        let refused = unsafe { export_draw_queued(target, crate::mem::PAGE, &[], point) }.is_none();
+        let unexpected = unsafe { export_draw_queued(target, crate::mem::PAGE, &[], point) };
+        let refused = unexpected.is_none();
         unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(blocker).value(1)) }.unwrap();
+        if let Some(lease) = unexpected { unsafe { lease.cancel() }.unwrap(); }
         super::super::exec::wait_done(point);
         unsafe { c.device.destroy_semaphore(blocker, None) };
         assert!(submitted_outstanding && refused);

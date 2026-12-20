@@ -18679,14 +18679,14 @@ impl Exec {
         crate::info!("gpu[{}]: homes written back and dropped (tune homes 0)", self.name);
     }
 
-    /// Clears images in the batch being recorded (after the fill of
-    /// their memory recorded just before: `Images::zero_filled`,
-    /// `Images::plane_fills`), between barriers.
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn record_queued_handoff_test_clear(&mut self, image: hal::Image, format: hal::Format) {
         self.clear_images(&[ImageClear::zeros(image, format)]);
     }
 
+    /// Clears images in the batch being recorded (after the fill of
+    /// their memory recorded just before: `Images::zero_filled`,
+    /// `Images::plane_fills`), between barriers.
     fn clear_images(&mut self, clears: &[ImageClear]) {
         self.begin();
         self.end_rendering();
