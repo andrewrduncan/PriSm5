@@ -5424,7 +5424,7 @@ pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[
         tex.used.stamp(super::FRAMES.load(Ordering::Relaxed));
         sampled_views.push(NativeSampledView { backing: index, descriptor: desc, allocation_descriptor });
     }
-    let (depth, depth_lease) = if let Some(request) = depth_request {
+    let (depth, depth_lease) = if let Some(mut request) = depth_request {
         let depth_key = im.by_base.get(&request.depth_base)?.iter().copied().filter(|k| is_depth(k.format)).collect::<Vec<_>>();
         if depth_key.len() != 1 || request.depth_span == 0 { return None; }
         let dk = depth_key[0];
@@ -5433,12 +5433,18 @@ pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[
             || !matches!(dk.format, hal::Format::D16_UNORM | hal::Format::D32_SFLOAT | hal::Format::D32_SFLOAT_S8_UINT)
             || img.mem.export_handle() != ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
             || im.refreshing.contains_key(&dk) || im.pending_clears.contains_key(&dk) { return None; }
+        request.depth_span = request.depth_span.max(img.span);
         let stencil = has_stencil(dk.format);
         if stencil != (request.stencil_base != 0) || (stencil && (request.stencil_span == 0 || im.stencil_of.get(&request.stencil_base) != Some(&dk))) { return None; }
         if crate::mem::repaged_since(request.depth_base, request.depth_base.checked_add(request.depth_span)?, repage)
             || (stencil && crate::mem::repaged_since(request.stencil_base, request.stencil_base.checked_add(request.stencil_span)?, repage)) { return None; }
-        if ranges.iter().any(|r| r.image == img.image) { return None; }
-        let backed = super::vk::image_export::sampled_backing(c, img.image, img.mem)?;
+        let overlaps = |base, bytes| native_overlap(base, bytes, request.depth_base, request.depth_span)
+            || (stencil && native_overlap(base, bytes, request.stencil_base, request.stencil_span));
+        if (stencil && native_overlap(request.depth_base, request.depth_span, request.stencil_base, request.stencil_span))
+            || overlaps(key.base, span)
+            || sampled.iter().any(|s| overlaps(s.key.base, s.span))
+            || ranges.iter().any(|r| r.image == img.image) { return None; }
+        let backed = super::vk::image_export::sampled_backing(c, img.mem)?;
         let descriptor = |aspect| {
             let desc = hal::ViewDesc { format: dk.format, dim: hal::ViewDim::D2, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A], range: hal::Subresources { aspects: aspect, base_level: 0, levels: 1, base_layer: 0, layers: 1 }, usage: hal::ViewUsage::Sampled, min_lod: 0.0 };
             let view = hal::B::create_view(img.image, &desc).ok()?;
@@ -5504,8 +5510,13 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
         mark_native_written(im, lease.key, lease.backing.id)?;
     }
     super::vk::image_export::note_native_write();
+    // Replaying the whole draw after just one attachment was discarded could blend or
+    // update depth twice. The caller holds the mapping exclusion; a violation is fatal.
+    if lease.depth_lease.is_some() && (color_changed || depth_changed) {
+        return Err("native multi-attachment write lost a guest mapping".into());
+    }
     lease.finished = true;
-    Ok(if color_changed || depth_changed { NativeWriteOutcome::Discarded } else { NativeWriteOutcome::Current })
+    Ok(if color_changed { NativeWriteOutcome::Discarded } else { NativeWriteOutcome::Current })
 }
 
 #[cfg(target_os = "linux")]
