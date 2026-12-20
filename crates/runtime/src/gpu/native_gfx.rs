@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| matches!(std::env::var("DS_NATIVE_GFX").ok().as_deref(), Some("census" | "shadow")))
+    *ON.get_or_init(|| matches!(std::env::var("DS_NATIVE_GFX").ok().as_deref(), Some("census" | "shadow" | "replace")))
 }
 
 /// `DS_NATIVE_GFX=shadow`: the census, plus G4a shadow draws of fully admitted draws
@@ -30,6 +30,14 @@ pub fn on() -> bool {
 fn shadow() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_GFX").ok().as_deref() == Some("shadow"))
+}
+
+/// `DS_NATIVE_GFX=replace`: fully admitted direct draws are handed back to the CP
+/// (`native_vm::gfx_shadow::replace`), which runs them natively into the translated path's own
+/// images instead of drawing them. Every draw is examined, not only on sampled flips.
+fn replace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GFX").ok().as_deref() == Some("replace"))
 }
 
 #[derive(Default)]
@@ -176,8 +184,9 @@ fn reason_class(stage: &str, why: &str) -> String {
 
 static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
 
-/// One draw (called with the CP state at the draw packet).
-pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) {
+/// One draw (called with the CP state at the draw packet). Replace mode: the draw to run
+/// natively instead of the translated one, if it qualifies.
+pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
     let flip = super::capture::flips();
     let mut g = CENSUS.lock();
     let c = g.get_or_insert_with(Census::default);
@@ -212,8 +221,8 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) {
             );
         }
     }
-    if flip % 30 != 0 {
-        return;
+    if flip % 30 != 0 && !(replace() && crate::native_vm::gfx_shadow::replace_wanted()) {
+        return None;
     }
     let mut words: Vec<(u32, u32)> = Vec::with_capacity(512);
     for (space, base, n) in [(Space::Ctx, 0x28000u32, 0x2000u32), (Space::Sh, 0xB000, 0x400), (Space::Uc, 0x30000, 0x4000)] {
@@ -270,17 +279,30 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) {
         e.1 += is_direct as u64;
         // G4a: a direct draw (no GPU-written arguments, no base vertex or first instance).
         let direct = args.filter(|a| a.gpu.is_none() && a.base_vertex.unwrap_or(0) == 0 && a.first_instance == 0 && a.base_inst.is_none());
-        if let (true, Some(a), Ok(es), Ok(ps)) = (shadow(), direct, es, ps) {
-            if crate::native_vm::gfx_shadow::wanted() {
-                let mask = ctx(0x28238);
-                let targets: Vec<(u32, u32, u32)> = (0..8u32)
-                    .filter(|i| (ctx(0x28C70 + 0x3C * i) >> 2) & 0x1F != 0 && (mask >> (4 * i)) & 0xF != 0)
-                    .map(|i| (i, ctx(0x28C70 + 0x3C * i), ctx(0x28EC0 + 4 * i)))
-                    .collect();
-                let index = a.index.map(|(va, sz)| (va, sz, a.count));
-                drop(g);
-                crate::native_vm::gfx_shadow::draw(DrawIn { regs: &words, es, ps, targets, count: a.count, instances: a.instances, index });
+        if let (true, Some(a), Ok(es), Ok(ps)) = (shadow() || replace(), direct, es, ps) {
+            let mask = ctx(0x28238);
+            let targets: Vec<(u32, u32, u32, u64, u32)> = (0..8u32)
+                .filter(|i| (ctx(0x28C70 + 0x3C * i) >> 2) & 0x1F != 0 && (mask >> (4 * i)) & 0xF != 0)
+                .map(|i| {
+                    let base = (ctx(0x28C60 + 0x3C * i) as u64) << 8 | (ctx(0x28E40 + 4 * i) as u64 & 0xFF) << 40;
+                    (i, ctx(0x28C70 + 0x3C * i), ctx(0x28EC0 + 4 * i), base, ctx(0x28C6C + 0x3C * i))
+                })
+                .collect();
+            let index = a.index.map(|(va, sz)| (va, sz, a.count));
+            // A depth or stencil test that can act: a surface (DB_Z_INFO.FORMAT,
+            // DB_STENCIL_INFO.FORMAT) and Z_ENABLE or STENCIL_ENABLE. Without a surface the test
+            // passes (DeS's draw 8917 enables both with ALWAYS and no depth target).
+            let depth = (ctx(0x28040) & 3 != 0 || ctx(0x28044) & 1 != 0) && ctx(0x28800) & 3 != 0;
+            let d = DrawIn { regs: words, es, ps, targets, depth, count: a.count, instances: a.instances, index };
+            drop(g);
+            if replace() {
+                return Some(d);
             }
+            if crate::native_vm::gfx_shadow::wanted() {
+                crate::native_vm::gfx_shadow::draw(d);
+            }
+            return None;
         }
     }
+    None
 }

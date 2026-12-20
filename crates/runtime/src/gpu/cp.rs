@@ -8045,10 +8045,17 @@ impl Cp {
                 }
                 self.last_draw = multi.take().map_or(std::borrow::Cow::Borrowed("not executed"), std::borrow::Cow::Owned);
                 let args_checked = self.args_checked.take();
-                if super::native_gfx::on() {
-                    super::native_gfx::draw(self, args.as_ref());
-                }
+                // DS_NATIVE_GFX: census/shadow draws; replace mode hands back a draw to run
+                // natively instead (not predicated draws): the translated queue is flushed first.
+                let native = if super::native_gfx::on() && h & 1 == 0 { super::native_gfx::draw(self, args.as_ref()) } else { None };
+                let replaced = native.is_some_and(|d| {
+                    if let Some(e) = self.exec.as_mut() {
+                        e.flush();
+                    }
+                    crate::native_vm::gfx_shadow::replace(d)
+                });
                 match args {
+                    Some(_) if replaced => {}
                     Some(a) => {
                         self.draw(a);
                         if super::capture::draw_dumps() || super::capture::watching() || super::capture::listed_draw(self) {

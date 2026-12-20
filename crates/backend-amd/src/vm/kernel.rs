@@ -288,6 +288,20 @@ impl DrmKernel {
         Ok(h)
     }
 
+    /// A one-off list: the mapped BOs and `extra` handles. Kept with the replaced lists, so
+    /// `free_lists` destroys it once no submit can still name it.
+    pub fn bo_list_plus(&mut self, extra: &[u32]) -> Result<u32, String> {
+        let mut entries: Vec<drm::BoListEntry> = self.bos.values().map(|b| b.kms).chain(extra.iter().copied()).map(|bo_handle| drm::BoListEntry { bo_handle, bo_priority: 0 }).collect();
+        let mut h = 0;
+        // SAFETY: valid entry array and out pointer.
+        let r = unsafe { (self.dev.drm.f.amdgpu_bo_list_create_raw)(self.dev.dev, entries.len() as u32, entries.as_mut_ptr(), &mut h) };
+        if r != 0 {
+            return Err(format!("amdgpu_bo_list_create_raw ({} BOs): {}", entries.len(), drm::errno_text(r)));
+        }
+        self.old_lists.push(h);
+        Ok(h)
+    }
+
     /// Destroys replaced lists: call only when no submit can still name them.
     pub fn free_lists(&mut self) {
         for h in self.old_lists.drain(..) {

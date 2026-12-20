@@ -188,6 +188,13 @@ mod manager {
         /// end of its ioctl. If the submit fails, the queue's next submit signals the published
         /// point (later than needed, never early). `f` must not wait for the GPU.
         pub fn with_bo_list<R>(&self, publish: impl FnOnce(), f: impl FnOnce(u32) -> R) -> Result<R, String> {
+            self.with_bo_list_plus(&[], publish, f)
+        }
+
+        /// `with_bo_list` with `extra` KMS handles (imported BOs, such as another process's or
+        /// driver's images) in the list as well. A list with extras is made for this submit only
+        /// and destroyed like a replaced list.
+        pub fn with_bo_list_plus<R>(&self, extra: &[u32], publish: impl FnOnce(), f: impl FnOnce(u32) -> R) -> Result<R, String> {
             let h = {
                 let mut st = if self.worker.is_none() {
                     let st = self.sh.st.lock().unwrap();
@@ -204,7 +211,7 @@ mod manager {
                 if self.in_ioctl.load(Ordering::Acquire) == 0 {
                     st.k.free_lists();
                 }
-                let h = st.k.bo_list()?;
+                let h = if extra.is_empty() { st.k.bo_list()? } else { st.k.bo_list_plus(extra)? };
                 self.in_ioctl.fetch_add(1, Ordering::AcqRel);
                 h
             };
