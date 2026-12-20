@@ -96,6 +96,8 @@ pub const CREATE_NO_CPU_ACCESS: u64 = 1 << 1;
 pub const CREATE_CPU_GTT_USWC: u64 = 1 << 2;
 pub const CREATE_VM_ALWAYS_VALID: u64 = 1 << 6;
 pub const CREATE_EXPLICIT_SYNC: u64 = 1 << 7;
+/// Coherent across devices: the GPU maps it MTYPE_UC (no GL2 caching).
+pub const CREATE_UNCACHED: u64 = 1 << 14;
 
 pub const VA_OP_MAP: u32 = 1;
 pub const VA_OP_UNMAP: u32 = 2;
@@ -105,6 +107,8 @@ pub const PAGE_READABLE: u64 = 1 << 1;
 pub const PAGE_WRITEABLE: u64 = 1 << 2;
 pub const PAGE_EXECUTABLE: u64 = 1 << 3;
 pub const PAGE_PRT: u64 = 1 << 4;
+/// `AMDGPU_VM_MTYPE_UC`: uncached in the GPU's caches.
+pub const PAGE_MTYPE_UC: u64 = 4 << 5;
 
 /// `amdgpu_gpu_va_range`: the general (low) range; RADV allocates only in the high one.
 pub const VA_RANGE_GENERAL: u32 = 0;

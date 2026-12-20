@@ -12,6 +12,7 @@ pub const DISPATCH_INDIRECT: u32 = 0x16;
 pub const WRITE_DATA: u32 = 0x37;
 pub const WAIT_REG_MEM: u32 = 0x3C;
 pub const COPY_DATA: u32 = 0x40;
+pub const EVENT_WRITE: u32 = 0x46;
 pub const RELEASE_MEM: u32 = 0x49;
 pub const ACQUIRE_MEM: u32 = 0x58;
 pub const SET_SH_REG: u32 = 0x76;
@@ -102,6 +103,13 @@ impl Ib {
             Some(v) => (if wide { 2 } else { 1 }, v),
         };
         self.w.extend_from_slice(&[pkt3(RELEASE_MEM, 6), ev, sel << 29, va as u32, (va >> 32) as u32, v as u32, (v >> 32) as u32, 0]);
+    }
+
+    /// Waits for earlier dispatches on this queue to finish (CS_PARTIAL_FLUSH): with
+    /// `acquire_inv` after it, the barrier between dependent dispatches.
+    pub fn cs_partial_flush(&mut self) {
+        // EVENT_TYPE 7 = CS_PARTIAL_FLUSH, EVENT_INDEX 4
+        self.w.extend_from_slice(&[pkt3(EVENT_WRITE, 0), 7 | (4 << 8)]);
     }
 
     /// WRITE_DATA of dwords to memory, confirmed before later packets (WR_CONFIRM).

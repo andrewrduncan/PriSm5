@@ -28,13 +28,22 @@ unsafe impl Sync for GpuBuf {}
 impl GpuBuf {
     /// `exec`: the CP fetches IBs from it (or shaders run from it).
     pub fn new(dev: &Arc<Device>, size: u64, exec: bool, uswc: bool) -> Result<GpuBuf, String> {
+        GpuBuf::with(dev, size, exec, uswc, false)
+    }
+
+    /// `uncached`: the GPU reads and writes memory directly (MTYPE_UC), never a stale GL2 line:
+    /// for words the CPU writes and the GPU polls.
+    pub fn with(dev: &Arc<Device>, size: u64, exec: bool, uswc: bool, uncached: bool) -> Result<GpuBuf, String> {
         let f = &dev.drm.f;
         let size = size.next_multiple_of(1 << 16);
         let mut req = drm::BoAllocRequest {
             alloc_size: size,
             phys_alignment: 1 << 16,
             preferred_heap: drm::DOMAIN_GTT,
-            flags: drm::CREATE_VM_ALWAYS_VALID | drm::CREATE_EXPLICIT_SYNC | if uswc { drm::CREATE_CPU_GTT_USWC } else { 0 },
+            flags: drm::CREATE_VM_ALWAYS_VALID
+                | drm::CREATE_EXPLICIT_SYNC
+                | if uswc { drm::CREATE_CPU_GTT_USWC } else { 0 }
+                | if uncached { drm::CREATE_UNCACHED } else { 0 },
         };
         let mut bo = std::ptr::null_mut();
         // SAFETY: valid request and out pointer.
@@ -48,7 +57,10 @@ impl GpuBuf {
             unsafe { (f.amdgpu_bo_free)(bo) };
             return Err(format!("amdgpu_va_range_alloc: {}", drm::errno_text(r)));
         }
-        let flags = drm::PAGE_READABLE | drm::PAGE_WRITEABLE | if exec { drm::PAGE_EXECUTABLE } else { 0 };
+        let flags = drm::PAGE_READABLE
+            | drm::PAGE_WRITEABLE
+            | if exec { drm::PAGE_EXECUTABLE } else { 0 }
+            | if uncached { drm::PAGE_MTYPE_UC } else { 0 };
         let r = unsafe { (f.amdgpu_bo_va_op_raw)(dev.dev, bo, 0, size, va, flags, drm::VA_OP_MAP) };
         let mut cpu: *mut c_void = std::ptr::null_mut();
         let r = if r == 0 { unsafe { (f.amdgpu_bo_cpu_map)(bo, &mut cpu) } } else { r };
@@ -60,6 +72,29 @@ impl GpuBuf {
             return Err(format!("mapping a {size:#x} buffer: {}", drm::errno_text(r)));
         }
         Ok(GpuBuf { dev: dev.clone(), bo, va_handle, va, cpu: cpu as *mut u8, size })
+    }
+
+    /// A buffer at a fixed GPU VA (inside a range reserved in libdrm's allocator by the caller,
+    /// such as the code window or the guest range in tests).
+    pub fn at(dev: &Arc<Device>, va: u64, size: u64, exec: bool) -> Result<GpuBuf, String> {
+        let f = &dev.drm.f;
+        let size = size.next_multiple_of(1 << 16);
+        let mut req = drm::BoAllocRequest { alloc_size: size, phys_alignment: 1 << 16, preferred_heap: drm::DOMAIN_GTT, flags: drm::CREATE_VM_ALWAYS_VALID | drm::CREATE_EXPLICIT_SYNC };
+        let mut bo = std::ptr::null_mut();
+        // SAFETY: valid request and out pointer.
+        let r = unsafe { (f.amdgpu_bo_alloc)(dev.dev, &mut req, &mut bo) };
+        if r != 0 {
+            return Err(format!("amdgpu_bo_alloc {size:#x}: {}", drm::errno_text(r)));
+        }
+        let flags = drm::PAGE_READABLE | drm::PAGE_WRITEABLE | if exec { drm::PAGE_EXECUTABLE } else { 0 };
+        let r = unsafe { (f.amdgpu_bo_va_op_raw)(dev.dev, bo, 0, size, va, flags, drm::VA_OP_MAP) };
+        let mut cpu: *mut c_void = std::ptr::null_mut();
+        let r = if r == 0 { unsafe { (f.amdgpu_bo_cpu_map)(bo, &mut cpu) } } else { r };
+        if r != 0 {
+            unsafe { (f.amdgpu_bo_free)(bo) };
+            return Err(format!("mapping a {size:#x} buffer at {va:#x}: {}", drm::errno_text(r)));
+        }
+        Ok(GpuBuf { dev: dev.clone(), bo, va_handle: std::ptr::null_mut(), va, cpu: cpu as *mut u8, size })
     }
 
     /// Reads a u64 the GPU writes (volatile: the CPU must see each new value).
@@ -83,7 +118,9 @@ impl Drop for GpuBuf {
         unsafe {
             (f.amdgpu_bo_cpu_unmap)(self.bo);
             (f.amdgpu_bo_va_op_raw)(self.dev.dev, self.bo, 0, self.size, self.va, 0, drm::VA_OP_UNMAP);
-            (f.amdgpu_va_range_free)(self.va_handle);
+            if !self.va_handle.is_null() {
+                (f.amdgpu_va_range_free)(self.va_handle);
+            }
             (f.amdgpu_bo_free)(self.bo);
         }
     }
@@ -125,7 +162,74 @@ pub struct Queue {
 // SAFETY: the context is used only through &mut self (submit) or read-only syncobj queries.
 unsafe impl Send for Queue {}
 
+/// The thread-safe, read-only side of a queue: its timeline and reset state. The retire thread and
+/// waiters use it without the queue's submit lock.
+#[derive(Clone)]
+pub struct QueueHandle {
+    dev: Arc<Device>,
+    ctx: Ctx,
+    syncobj: u32,
+}
+
+// SAFETY: only reset-state and syncobj queries/waits go through it (thread-safe ioctls); the
+// context and syncobj outlive every handle (the owner joins its users before dropping the queue).
+unsafe impl Send for QueueHandle {}
+unsafe impl Sync for QueueHandle {}
+
+impl QueueHandle {
+    pub fn syncobj(&self) -> u32 {
+        self.syncobj
+    }
+
+    /// The signalled point of the timeline (failed work signals too).
+    pub fn point(&self) -> u64 {
+        let (mut h, mut p) = (self.syncobj, 0u64);
+        // SAFETY: valid handle and out pointer.
+        let r = unsafe { (self.dev.drm.f.amdgpu_cs_syncobj_query)(self.dev.dev, &mut h, &mut p, 1) };
+        if r == 0 { p } else { 0 }
+    }
+
+    /// The context's reset state, if it was reset.
+    pub fn lost(&self) -> Option<QueueError> {
+        let mut flags = 0u64;
+        // SAFETY: valid context and out pointer.
+        let r = unsafe { (self.dev.drm.f.amdgpu_cs_query_reset_state2)(self.ctx, &mut flags) };
+        (r == 0 && flags & drm::CTX_QUERY2_FLAGS_RESET != 0).then_some(QueueError::Lost {
+            guilty: flags & drm::CTX_QUERY2_FLAGS_GUILTY != 0,
+            vram_lost: flags & drm::CTX_QUERY2_FLAGS_VRAMLOST != 0,
+        })
+    }
+
+    /// Waits until the timeline reaches `seq` or `timeout` passed. `Ok(true)` reached.
+    pub fn wait(&self, seq: u64, timeout: Duration) -> Result<bool, QueueError> {
+        wait_any(&self.dev, &[(self.syncobj, seq)], timeout).map(|r| r.is_some())
+    }
+}
+
+/// Waits until any of the (syncobj, point) pairs is reached (`Some(index)`), or `timeout`
+/// (`None`). Failed work reaches its points too: callers check reset state.
+pub fn wait_any(dev: &Device, points: &[(u32, u64)], timeout: Duration) -> Result<Option<usize>, QueueError> {
+    if points.is_empty() {
+        return Ok(None);
+    }
+    let deadline = monotonic_ns() + timeout.as_nanos().min(i64::MAX as u128 / 2) as i64;
+    let mut h: Vec<u32> = points.iter().map(|p| p.0).collect();
+    let mut p: Vec<u64> = points.iter().map(|p| p.1).collect();
+    let mut first = 0u32;
+    // SAFETY: valid arrays of equal length; absolute CLOCK_MONOTONIC timeout; no WAIT_ALL = any.
+    let r = unsafe { (dev.drm.f.amdgpu_cs_syncobj_timeline_wait)(dev.dev, h.as_mut_ptr(), p.as_mut_ptr(), h.len() as u32, deadline, drm::SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &mut first) };
+    match r {
+        0 => Ok(Some(first as usize)),
+        r if r == -libc::ETIME || r == -libc::ETIMEDOUT => Ok(None),
+        r => Err(QueueError::Submit(format!("syncobj wait: {}", drm::errno_text(r)))),
+    }
+}
+
 impl Queue {
+    pub fn handle(&self) -> QueueHandle {
+        QueueHandle { dev: self.dev.clone(), ctx: self.ctx, syncobj: self.syncobj }
+    }
+
     pub fn new(dev: &Arc<Device>, id: QueueId, engine: Engine) -> Result<Queue, String> {
         let f = &dev.drm.f;
         let mut ctx = std::ptr::null_mut();
@@ -168,10 +272,7 @@ impl Queue {
             // Failed work counts as done (ARCH-SPEC §10 4.5).
             return self.seq.max(f);
         }
-        let (mut h, mut p) = (self.syncobj, 0u64);
-        // SAFETY: valid handle and out pointer.
-        let r = unsafe { (self.dev.drm.f.amdgpu_cs_syncobj_query)(self.dev.dev, &mut h, &mut p, 1) };
-        if r == 0 { p } else { 0 }
+        self.handle().point()
     }
 
     pub fn failed(&self, seq: u64) -> bool {
@@ -179,32 +280,19 @@ impl Queue {
     }
 
     /// Waits until `seq` completed or `timeout` passed. `Ok(true)` done, `Ok(false)` timed out.
+    /// A reset signals the timeline too: done only if the context was not lost.
     pub fn wait(&self, seq: u64, timeout: Duration) -> Result<bool, QueueError> {
         if self.failed(seq) {
             return Ok(true);
         }
-        let deadline = monotonic_ns() + timeout.as_nanos().min(i64::MAX as u128 / 2) as i64;
-        let (mut h, mut p, mut first) = (self.syncobj, seq, 0u32);
-        // SAFETY: valid pointers; the timeout is absolute CLOCK_MONOTONIC.
-        let r = unsafe { (self.dev.drm.f.amdgpu_cs_syncobj_timeline_wait)(self.dev.dev, &mut h, &mut p, 1, deadline, drm::SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &mut first) };
-        match r {
-            0 => Ok(true),
-            r if r == -libc::ETIME || r == -libc::ETIMEDOUT => {
-                self.lost().map_or(Ok(false), Err)
-            }
-            r => Err(QueueError::Submit(format!("syncobj wait: {}", drm::errno_text(r)))),
-        }
+        let h = self.handle();
+        let r = h.wait(seq, timeout)?;
+        h.lost().map_or(Ok(r), Err)
     }
 
     /// The context's reset state, if it was reset.
     pub fn lost(&self) -> Option<QueueError> {
-        let mut flags = 0u64;
-        // SAFETY: valid context and out pointer.
-        let r = unsafe { (self.dev.drm.f.amdgpu_cs_query_reset_state2)(self.ctx, &mut flags) };
-        (r == 0 && flags & drm::CTX_QUERY2_FLAGS_RESET != 0).then_some(QueueError::Lost {
-            guilty: flags & drm::CTX_QUERY2_FLAGS_GUILTY != 0,
-            vram_lost: flags & drm::CTX_QUERY2_FLAGS_VRAMLOST != 0,
-        })
+        self.handle().lost()
     }
 
     /// Marks every ticket from `seq` on failed (after a reset): `completed` reports them done.

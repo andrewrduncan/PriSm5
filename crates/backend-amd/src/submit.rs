@@ -1,0 +1,332 @@
+//! Submission and completion (DESIGN.md §5, §6; ARCH-SPEC §10 on B4 and 4.5).
+//!
+//! One `Lane` per guest queue: its amdgpu context and timeline (`queue::Queue`), the submitted
+//! and completed points, and the CPU-visible effects still owed. A list of items becomes host PM4
+//! on that lane; every item with a CPU-visible effect (`Notify`, a `LabelWrite` the CPU must see)
+//! ends a kernel submission, so its timeline point is the item's completion: item granularity
+//! without polling. The kernel's fence after the IB runs after the IB's end-of-pipe writes, so
+//! when the point signals, guest memory holds the label (§10's label rule).
+//!
+//! One retire thread waits on every lane's next point, and when lanes advance it calls the sink
+//! for their effects in queue order and retires VM tombstones (§10 B3). A context reset fails the
+//! lane's outstanding tickets: they count as done and their effects are still delivered, logged
+//! "after device loss" (4.5).
+//!
+//! The item vocabulary here is the subset of ARCH-SPEC §3.2 the native compute path executes
+//! today, in host terms; it is replaced by `gpu-backend`'s `WorkList` when M5 lands.
+use crate::device::Device;
+use crate::pm4::{Cmp, Dispatch, Ib};
+use crate::queue::{self, Engine, Queue, QueueError, QueueHandle};
+use crate::sync::{QueueId, Ticket, TicketSet, MAX_QUEUES};
+use crate::vm::VmManager;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// Called for every item with a CPU-visible effect, in queue order, after the item completed
+/// (ARCH-SPEC §10 on B4).
+pub trait CompletionSink: Send + Sync {
+    fn reached(&self, q: QueueId, item_seq: u64);
+}
+
+/// When a label write lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    /// When the CP reaches it (WRITE_DATA): earlier dispatches may still run.
+    Immediate,
+    /// After all earlier work on the queue finished, caches written back (RELEASE_MEM).
+    EndOfPipe,
+}
+
+#[derive(Clone, Debug)]
+pub enum Item {
+    Dispatch(Dispatch),
+    /// Earlier dispatches finish and their writes are visible to later ones (a guest
+    /// CS_PARTIAL_FLUSH + ACQUIRE_MEM pair).
+    Barrier,
+    WriteData { va: u64, data: Vec<u32> },
+    LabelWrite { va: u64, value: u64, wide: bool, when: When, cpu_visible: bool },
+    /// The GPU waits until `(mem[va] & mask) cmp reference`, then invalidates its caches.
+    LabelWait { va: u64, reference: u32, mask: u32, cmp: Cmp },
+    /// A guest-visible CPU effect at this point of the queue (EOP interrupt, HLE event).
+    Notify,
+}
+
+impl Item {
+    fn effect(&self) -> bool {
+        matches!(self, Item::Notify | Item::LabelWrite { cpu_visible: true, .. })
+    }
+}
+
+/// One item and the front end's sequence number for it (what the sink reports).
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub item_seq: u64,
+    pub item: Item,
+}
+
+struct Lane {
+    q: Mutex<Queue>,
+    h: QueueHandle,
+    submitted: AtomicU64,
+    completed: AtomicU64,
+    /// (timeline point, item seq) of effects not yet delivered, in order.
+    effects: Mutex<VecDeque<(u64, u64)>>,
+    /// Every ticket from here on failed (0: none).
+    failed_from: AtomicU64,
+}
+
+struct Shared {
+    dev: Arc<Device>,
+    vm: Arc<VmManager>,
+    lanes: Vec<Lane>,
+    sink: Mutex<Option<Arc<dyn CompletionSink>>>,
+    stop: AtomicBool,
+    kick: (Mutex<u64>, Condvar),
+    lost_logged: AtomicBool,
+}
+
+/// The native backend's queues, their completion and their retire thread.
+pub struct Queues {
+    s: Arc<Shared>,
+    retire: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Queues {
+    /// One lane per engine in `engines` (QueueId = index).
+    pub fn new(dev: &Arc<Device>, vm: Arc<VmManager>, engines: &[Engine]) -> Result<Queues, String> {
+        if engines.len() > MAX_QUEUES {
+            return Err(format!("{} queues, at most {MAX_QUEUES}", engines.len()));
+        }
+        let mut lanes = Vec::new();
+        for (i, &e) in engines.iter().enumerate() {
+            let q = Queue::new(dev, QueueId(i as u8), e)?;
+            let h = q.handle();
+            lanes.push(Lane {
+                q: Mutex::new(q),
+                h,
+                submitted: AtomicU64::new(0),
+                completed: AtomicU64::new(0),
+                effects: Mutex::new(VecDeque::new()),
+                failed_from: AtomicU64::new(0),
+            });
+        }
+        let s = Arc::new(Shared {
+            dev: dev.clone(),
+            vm,
+            lanes,
+            sink: Mutex::new(None),
+            stop: AtomicBool::new(false),
+            kick: (Mutex::new(0), Condvar::new()),
+            lost_logged: AtomicBool::new(false),
+        });
+        let s2 = s.clone();
+        let retire = std::thread::Builder::new().name("native-retire".into()).spawn(move || s2.retire_loop()).map_err(|e| e.to_string())?;
+        Ok(Queues { s, retire: Some(retire) })
+    }
+
+    pub fn set_sink(&self, sink: Arc<dyn CompletionSink>) {
+        *self.s.sink.lock().unwrap() = Some(sink);
+    }
+
+    pub fn vm(&self) -> &Arc<VmManager> {
+        &self.s.vm
+    }
+
+    /// The submitted point of every queue: the guard VM tombstones are retired on.
+    pub fn submitted(&self) -> TicketSet {
+        let mut t = TicketSet::EMPTY;
+        for (i, l) in self.s.lanes.iter().enumerate() {
+            t.add(Ticket { queue: QueueId(i as u8), seq: l.submitted.load(Ordering::Acquire) });
+        }
+        t
+    }
+
+    /// The completed point of every queue as the retire thread last saw it.
+    pub fn completed(&self) -> TicketSet {
+        self.s.completed()
+    }
+
+    pub fn done(&self, t: Ticket) -> bool {
+        let l = &self.s.lanes[t.queue.0 as usize];
+        t.seq <= l.completed.load(Ordering::Acquire) || t.seq <= l.h.point()
+    }
+
+    /// Waits for `t` (`Ok(true)`: done, failed work included; `Ok(false)`: timed out).
+    pub fn wait(&self, t: Ticket, timeout: Duration) -> Result<bool, QueueError> {
+        let l = &self.s.lanes[t.queue.0 as usize];
+        let ff = l.failed_from.load(Ordering::Acquire);
+        if ff != 0 && t.seq >= ff {
+            return Ok(true);
+        }
+        l.h.wait(t.seq, timeout)
+    }
+
+    /// The first lane reset, if any.
+    pub fn device_lost(&self) -> Option<QueueError> {
+        self.s.lanes.iter().find_map(|l| l.h.lost())
+    }
+
+    /// Runs `list` on queue `q`; returns the ticket of its last kernel submission (the list's
+    /// completion). May block for IB-arena room (back-pressure).
+    pub fn submit(&self, q: QueueId, list: &[Entry]) -> Result<Ticket, QueueError> {
+        let s = &self.s;
+        let lane = s.lanes.get(q.0 as usize).ok_or_else(|| QueueError::Submit(format!("no queue {q:?}")))?;
+        let gfx12 = s.dev.info.gfx.is_some_and(|g| g.is_gfx12());
+        let mut queue = lane.q.lock().unwrap();
+        let fresh = |gfx12| {
+            let mut ib = Ib::new(gfx12);
+            ib.acquire_inv();
+            ib
+        };
+        let mut ib = fresh(gfx12);
+        let mut body = false;
+        let mut last: Option<Ticket> = None;
+        let flush = |ib: &mut Ib, effect: Option<u64>, queue: &mut Queue, last: &mut Option<Ticket>| -> Result<(), QueueError> {
+            let t = s.vm.with_bo_list(|l| queue.submit(ib, &[], l)).map_err(QueueError::Submit)??;
+            if let Some(seq) = effect {
+                lane.effects.lock().unwrap().push_back((t.seq, seq));
+            }
+            lane.submitted.store(t.seq, Ordering::Release);
+            *last = Some(t);
+            Ok(())
+        };
+        for e in list {
+            match &e.item {
+                Item::Dispatch(d) => ib.dispatch(d),
+                Item::Barrier => {
+                    ib.cs_partial_flush();
+                    ib.acquire_inv();
+                }
+                Item::WriteData { va, data } => ib.write_data(*va, data),
+                Item::LabelWrite { va, value, wide, when, .. } => match when {
+                    When::EndOfPipe => ib.release(*va, Some(*value), *wide, true),
+                    When::Immediate if *wide => ib.write_data(*va, &[*value as u32, (*value >> 32) as u32]),
+                    When::Immediate => ib.write_data(*va, &[*value as u32]),
+                },
+                Item::LabelWait { va, reference, mask, cmp } => {
+                    ib.wait_mem(*va, *reference, *mask, *cmp);
+                    ib.acquire_inv();
+                }
+                Item::Notify => {}
+            }
+            body = true;
+            if e.item.effect() {
+                flush(&mut ib, Some(e.item_seq), &mut queue, &mut last)?;
+                ib = fresh(gfx12);
+                body = false;
+            }
+        }
+        if body || last.is_none() {
+            flush(&mut ib, None, &mut queue, &mut last)?;
+        }
+        drop(queue);
+        let (m, cv) = &s.kick;
+        *m.lock().unwrap() += 1;
+        cv.notify_one();
+        Ok(last.expect("at least one submission"))
+    }
+
+    pub fn status(&self, out: &mut String) {
+        use std::fmt::Write;
+        for (i, l) in self.s.lanes.iter().enumerate() {
+            let _ = write!(out, "q{i}: submitted {} completed {}; ", l.submitted.load(Ordering::Relaxed), l.completed.load(Ordering::Relaxed));
+        }
+        self.s.vm.status(out);
+    }
+}
+
+impl Shared {
+    fn completed(&self) -> TicketSet {
+        let mut t = TicketSet::EMPTY;
+        for (i, l) in self.lanes.iter().enumerate() {
+            t.add(Ticket { queue: QueueId(i as u8), seq: l.completed.load(Ordering::Acquire) });
+        }
+        t
+    }
+
+    fn retire_loop(&self) {
+        loop {
+            let stopping = self.stop.load(Ordering::Acquire);
+            let pending: Vec<(u32, u64)> = self
+                .lanes
+                .iter()
+                .filter(|l| l.submitted.load(Ordering::Acquire) > l.completed.load(Ordering::Acquire))
+                .map(|l| (l.h.syncobj(), l.completed.load(Ordering::Acquire) + 1))
+                .collect();
+            if pending.is_empty() {
+                if stopping {
+                    return;
+                }
+                let (m, cv) = &self.kick;
+                let g = m.lock().unwrap();
+                let _ = cv.wait_timeout(g, Duration::from_millis(50)).unwrap();
+            } else {
+                // Errors (an invalid point after a reset) fall through to the re-read below.
+                let _ = queue::wait_any(&self.dev, &pending, Duration::from_millis(50));
+            }
+            self.advance();
+            if stopping && self.lanes.iter().all(|l| l.submitted.load(Ordering::Acquire) <= l.completed.load(Ordering::Acquire)) {
+                return;
+            }
+        }
+    }
+
+    /// Reads every lane's point, delivers the effects now complete in queue order, retires VM
+    /// tombstones.
+    fn advance(&self) {
+        let mut moved = false;
+        for (i, l) in self.lanes.iter().enumerate() {
+            let old = l.completed.load(Ordering::Acquire);
+            let mut p = l.h.point().min(l.submitted.load(Ordering::Acquire));
+            if p <= old && l.failed_from.load(Ordering::Acquire) == 0 {
+                if let Some(QueueError::Lost { guilty, vram_lost }) = l.h.lost() {
+                    // The context is gone: nothing after `old` will run (4.5).
+                    l.failed_from.store(old + 1, Ordering::Release);
+                    l.q.lock().unwrap().fail_from(old + 1);
+                    if !self.lost_logged.swap(true, Ordering::AcqRel) {
+                        eprintln!("[native] queue {i}: context reset (guilty {guilty}, vram lost {vram_lost}); tickets after {old} failed, their effects delivered after device loss");
+                    }
+                }
+            }
+            if l.failed_from.load(Ordering::Acquire) != 0 {
+                p = l.submitted.load(Ordering::Acquire);
+            }
+            if p <= old {
+                continue;
+            }
+            l.completed.store(p, Ordering::Release);
+            moved = true;
+            let due: Vec<u64> = {
+                let mut e = l.effects.lock().unwrap();
+                let mut due = Vec::new();
+                while e.front().is_some_and(|&(pt, _)| pt <= p) {
+                    due.push(e.pop_front().unwrap().1);
+                }
+                due
+            };
+            if !due.is_empty() {
+                let sink = self.sink.lock().unwrap().clone();
+                if let Some(sink) = sink {
+                    for seq in due {
+                        sink.reached(QueueId(i as u8), seq);
+                    }
+                }
+            }
+        }
+        if moved {
+            self.vm.retire(&self.completed());
+        }
+    }
+}
+
+impl Drop for Queues {
+    fn drop(&mut self) {
+        self.s.stop.store(true, Ordering::Release);
+        self.s.kick.1.notify_one();
+        if let Some(t) = self.retire.take() {
+            let _ = t.join();
+        }
+    }
+}

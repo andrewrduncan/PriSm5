@@ -17,5 +17,7 @@ pub mod pm4;
 pub mod program;
 #[cfg(target_os = "linux")]
 pub mod queue;
+#[cfg(target_os = "linux")]
+pub mod submit;
 pub mod sync;
 pub mod vm;
