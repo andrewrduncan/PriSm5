@@ -511,8 +511,14 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
     let user: Vec<u32> = arr("user")?.iter().map(num32).collect::<Result<_, _>>()?;
     let groups: Vec<u32> = arr("groups")?.iter().map(num32).collect::<Result<_, _>>()?;
     let threads: Vec<u32> = arr("threads")?.iter().map(num32).collect::<Result<_, _>>()?;
-    if initiator != 0x41 {
-        return Err(format!("spec: unsupported dispatch initiator {initiator:#x} (only ordinary wave64 dispatches supported)"));
+    #[cfg(target_os = "linux")]
+    let native_e2 = crate::mem::env_is("DS_E2_NATIVE", "1");
+    #[cfg(not(target_os = "linux"))]
+    let native_e2 = false;
+    // The native queue preserves USE_THREAD_DIMENSIONS and CS_W32_EN from
+    // the captured packet, as the strict native-probe fixtures do.
+    if initiator != 0x41 && !(native_e2 && matches!(initiator, 0x61 | 0x8041 | 0x8061)) {
+        return Err(format!("spec: unsupported dispatch initiator {initiator:#x}"));
     }
     if groups.len() != 3 || threads.len() != 3 || user.len() > 16 || groups.contains(&0) || threads.contains(&0) {
         return Err("spec: expected three group and thread dimensions and at most 16 user words".into());
@@ -571,7 +577,7 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
         e2_ref_hash(&mut input_hash, unsafe { std::slice::from_raw_parts(va as *const u8, size as usize) });
     }
     #[cfg(target_os = "linux")]
-    if crate::mem::env_is("DS_E2_NATIVE", "1") {
+    if native_e2 {
         return crate::native_vm::e2_native(path, &j, &regions, code_va, rsrc1, rsrc2, initiator, &groups, &threads, &user, reps);
     }
     // (Programs read tables and pointers at addresses they compute: every page in the guest page
