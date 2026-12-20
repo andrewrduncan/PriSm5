@@ -11,7 +11,8 @@
 #   golden.sh band <counters>...                -> min/max per counter of three or more baseline runs
 #   golden.sh compare <golden dir> <new dir>    -> tier A diffs, then counters against the band;
 #                                                  exit 1 on any difference
-#   golden.sh replay <reference log> [candidate log] -> Tier C packet check; work/HAL diagnostic
+#   golden.sh replay [--require-ab] <replay log> [candidate log]
+#       Packet diagnostics; --require-ab requires one interleaved A/B session. Work/HAL diagnostic only.
 #
 # Run dirs are the stw.sh / proof-route ones (prism5.log inside). Counters are per-flip and
 # per-second rates from the last 'Linux heartbeat' line, and the run's fps line where present;
@@ -173,7 +174,9 @@ compare() {
     fi
     if [ -e "$g/replay-digest.txt" ] || [ -e "$n/replay-digest.txt" ]; then
         checked=1
-        replay "$g/replay-digest.txt" "$n/replay-digest.txt" || bad=1
+        # The gate is an interleaved old/new check within the candidate's captured replay,
+        # not equality between independently captured sessions.
+        replay --require-ab "$n/replay-digest.txt" || bad=1
     fi
     for b in "$g"/band-*.txt; do
         [ -f "$b" ] || continue

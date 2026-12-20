@@ -45,7 +45,7 @@ def add(levels, key, iteration, value, coverage):
 def report(label, records, comparable=True, observed_packet=False):
     values = {value for value, _ in records}
     partial = sorted({coverage for _, coverage in records
-                      if not coverage.startswith("complete")
+                      if coverage != "complete"
                       and not (observed_packet and coverage == "observed packet/work")})
     if len(values) != 1:
         print(f"DIFF {label}: {len(values)} distinct observations")
@@ -65,24 +65,33 @@ def interleaved(modes):
     return len(names) == 1 and all(a != b for a, b in zip(modes, modes[1:]))
 
 
-def compare(old, new):
+def compare(old, new, require_ab=False):
     old_input, old_levels, old_iterations, old_modes = read_capture(old)
     new_input, new_levels, new_iterations, _ = read_capture(new)
     same_session = pathlib.Path(old).samefile(new)
     full_input = report("replay input", [old_input, new_input])
     comparable = full_input or same_session
+    if same_session and not full_input:
+        print("Input identity is from the same captured replay; full input coverage is NOT CHECKED")
     packet_passed = False
     for level in ("packet", "work", "HAL"):
         keys = sorted(key for key in old_levels.keys() | new_levels.keys() if key[0] == level)
         level_passed = bool(keys)
         if not keys:
             print(f"NOT CHECKED {level}: no recorded queues")
+        if level == "packet" and ("packet", "gpu-gfx") not in keys:
+            print("NOT CHECKED packet: graphics queue gpu-gfx missing")
+            level_passed = False
         for key in keys:
             label = " ".join(key)
             a = old_levels.get(key, {})
             b = new_levels.get(key, {})
             if a.keys() != old_iterations or b.keys() != new_iterations:
                 print(f"NOT CHECKED {label}: queue missing one or more iterations")
+                level_passed = False
+                continue
+            if level == "packet" and any(int(value[1]) == 0 for value, _ in [*a.values(), *b.values()]):
+                print(f"NOT CHECKED {label}: zero observed packets")
                 level_passed = False
                 continue
             level_passed &= report(label, [*a.values(), *b.values()], comparable,
@@ -92,19 +101,26 @@ def compare(old, new):
             print("packet level: PASS" if level_passed else "packet level: NOT PASSED")
         else:
             print(f"{level} level: diagnostic ({'stable' if level_passed else 'unstable or incomplete'})")
-    if packet_passed and same_session and interleaved(old_modes):
-        print("packet A/B equality: PASS (" + ", ".join(sorted(set(old_modes))) + ")")
+    ab_passed = packet_passed and same_session and interleaved(old_modes)
+    if ab_passed:
+        print("packet A/B equality: PASS (same-session observed packet coverage; " + ", ".join(sorted(set(old_modes))) + ")")
     elif packet_passed:
-        print("packet self-repeatability: PASS; interleaved A/B gate NOT CHECKED")
-    return packet_passed
+        label = "self-repeatability" if same_session else "cross-session equality"
+        print(f"packet {label}: PASS; interleaved A/B gate NOT CHECKED")
+    print("DS_IR_CHECK same-packet shadow gate is separate")
+    return ab_passed if require_ab else packet_passed
 
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) not in (2, 3):
-            raise ValueError("usage: golden-replay.py <replay log> [candidate replay log]")
-        old = sys.argv[1]
-        ok = compare(old, sys.argv[2] if len(sys.argv) == 3 else old)
+        args = sys.argv[1:]
+        require_ab = bool(args and args[0] == "--require-ab")
+        if require_ab:
+            args = args[1:]
+        if len(args) not in (1, 2):
+            raise ValueError("usage: golden-replay.py [--require-ab] <replay log> [candidate replay log]")
+        old = args[0]
+        ok = compare(old, args[1] if len(args) == 2 else old, require_ab)
     except (OSError, ValueError) as error:
         print(f"NOT CHECKED replay: {error}")
         ok = False
