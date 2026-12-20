@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The Metal backend, moved out of the runtime for the Mac agent (ARCH-SPEC M1): not built here.
+exclude = ["crates/backend-metal"]
 
 [workspace.package]
 version = "0.3.0"

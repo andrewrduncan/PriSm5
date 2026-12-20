@@ -60,20 +60,12 @@ pub use sync::*;
 pub mod vulkan;
 #[cfg(gpu_vulkan)]
 mod vulkan_gpu;
-#[cfg(target_os = "macos")]
-pub mod metal;
 
 #[cfg(gpu_vulkan)]
 pub use vulkan as backend;
 /// The selected backend (`Backend` implementation).
 #[cfg(gpu_vulkan)]
 pub type B = backend::Vulkan;
-
-#[cfg(gpu_metal)]
-pub use metal::backend;
-/// The selected backend (`Backend` implementation).
-#[cfg(gpu_metal)]
-pub type B = backend::Metal;
 
 mod cmd;
 pub use cmd::*;

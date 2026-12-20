@@ -15,8 +15,8 @@ name = "prism5"
 path = "src/main.rs"
 
 [features]
-# macOS: the native Metal backend in place of Vulkan (MoltenVK). In bring-up: the core is still
-# being moved onto `gpu::hal`, so this builds the Metal backend under the same core.
+# No effect since the Metal backend moved to crates/backend-metal (ARCH-SPEC M1, 2026-12-20);
+# kept so scripts/package-unix.sh's macOS line still parses until the Mac agent wires its crate.
 metal = []
 
 [dependencies]

@@ -3091,8 +3091,6 @@ pub mod pagetable;
 pub mod fixedva;
 pub mod defer;
 pub mod present;
-#[cfg(gpu_metal)]
-mod present_metal;
 pub(crate) mod dmempool;
 pub(crate) mod markers;
 pub mod gpures;
@@ -3118,15 +3116,12 @@ pub mod exec;
 pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
     exec::imports_may_cover(base, len)
 }
-#[cfg_attr(gpu_metal, path = "off/pcache.rs")]
 pub mod pcache;
-#[cfg_attr(gpu_metal, path = "off/reconv.rs")]
 pub mod reconv;
 pub mod trcache;
 pub mod pool;
 pub mod lodstats;
 pub mod tablelearn;
-#[cfg_attr(gpu_metal, path = "off/pstats.rs")]
 pub mod pstats;
 pub mod ranges;
 pub mod homes;
@@ -3225,15 +3220,11 @@ pub mod shaders;
 mod still;
 pub mod swizzle_tables;
 pub mod tiling;
-#[cfg_attr(gpu_metal, path = "hal/metal/upscale.rs")]
 #[cfg_attr(all(unix, not(gpu_metal)), path = "../platform/unix/upscale.rs")]
 pub mod upscale;
-#[cfg_attr(gpu_metal, path = "hal/metal/upmerge.rs")]
 pub mod upmerge;
-#[cfg_attr(gpu_metal, path = "hal/metal/upcomp.rs")]
 pub mod upcomp;
 pub mod passmap;
-#[cfg_attr(gpu_metal, path = "hal/metal/uiscale.rs")]
 pub mod uiscale;
 pub mod verify;
 #[cfg(all(unix, gpu_vulkan))]
@@ -4858,7 +4849,4 @@ pub const fn title_va(noted: u64) -> u64 {
 
 #[cfg(all(unix, gpu_vulkan))]
 #[path = "../platform/unix/framegen.rs"]
-pub mod framegen;
-#[cfg(gpu_metal)]
-#[path = "hal/metal/framegen.rs"]
 pub mod framegen;
