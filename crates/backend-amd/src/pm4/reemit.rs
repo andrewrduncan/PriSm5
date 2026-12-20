@@ -42,6 +42,43 @@ pub struct Report {
     pub unknown: Vec<(u32, u32)>,
 }
 
+/// Unknown guest registers a native draw may drop: (address, why). 0x283ac/0x283b0 are written
+/// by every DeS and Ghost of Yotei register set (0xff00ff00, 0x10000); Mesa does not know them,
+/// and draw 8917 is exact with them dropped (G3b).
+const UNKNOWN_DROPPABLE: [(u32, &str); 2] = [(0x283ac, "observed in every DeS/Yotei set, G3b exact without"), (0x283b0, "as 0x283ac")];
+
+/// Whether lost bits of guest register `a` are harmless for a native draw: performance hints, or
+/// fields State::overlay replaces (colour-target DCC, CMASK and FMASK), or state the host takes
+/// from another register (VGT_GS_ONCHIP_CNTL: GE_MAX_OUTPUT_PER_SUBGROUP).
+fn lost_ok(a: u32, lost: u32) -> bool {
+    match a {
+        0x28038 => true,                          // DB_DFSM_CONTROL: punchout/POPS-DFSM hints
+        0x28424 => lost & !0x0000_00ff == 0,      // CB_DCC_CONTROL overwrite-combiner hints
+        0x28830 => lost == 1 << 5,                // PA_SU_SMALL_PRIM_FILTER_CNTL bit 5 (guest-only hint)
+        0x28a44 => true,                          // VGT_GS_ONCHIP_CNTL
+        0x28c70..=0x28e1c => true,                // CB_COLORn_*: DCC, CMASK, FMASK (replaced by overlay)
+        0x28ee0..=0x28efc => true,                // CB_COLORn_ATTRIB3 FMASK/CMASK/level (replaced)
+        0x3096c => true,                          // GE_CNTL (semantic converter)
+        _ => false,
+    }
+}
+
+impl Report {
+    /// Whether the converted state may run natively: every unknown register is on the droppable
+    /// list and every lost field is harmless; otherwise the reason (the draw stays translated).
+    /// (Dropped registers are table decisions and need no check here; DB_SHADER_CONTROL's
+    /// EXEC_IF_OVERLAPPED, for one, is refused through its lost bits.)
+    pub fn admit(&self) -> Result<(), String> {
+        if let Some(&(a, v)) = self.unknown.iter().find(|(a, _)| !UNKNOWN_DROPPABLE.iter().any(|(u, _)| u == a)) {
+            return Err(format!("unknown guest register {a:#x} = {v:#x}"));
+        }
+        if let Some(&(a, v, lost)) = self.lost.iter().find(|&&(a, _, lost)| !lost_ok(a, lost)) {
+            return Err(format!("guest register {a:#x} = {v:#x} sets fields the host lacks ({lost:#x})"));
+        }
+        Ok(())
+    }
+}
+
 impl State {
     /// The host state of a guest register set (nonzero registers by byte address).
     pub fn from_guest(guest: impl IntoIterator<Item = (u32, u32)>) -> (Self, Report) {
@@ -215,6 +252,18 @@ mod tests {
         assert_eq!(ib.w[0], super::super::pkt3(0x76, 1)); // SET_SH_REG
         assert!(ib.w.windows(3).any(|w| w == [super::super::pkt3(0x7a, 1), ((0x30908 - 0x30000) / 4) | (1 << 28), 4]));
         assert!(parse_regset(text, 7).is_none());
+    }
+
+    #[test]
+    fn admission() {
+        // Draw 8917's set is admitted (its lost and unknown registers are all on the lists).
+        let (_, r) = State::from_guest([(0x28c70, 0x1004_0730), (0x283ac, 0xff00_ff00), (0x28830, 0x21), (0x3096c, 0x8040)]);
+        assert_eq!(r.admit(), Ok(()));
+        // POPS overlap (DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED) and an unknown register refuse.
+        let (_, r) = State::from_guest([(0x2880c, 0x0002_0600)]);
+        assert!(r.admit().unwrap_err().contains("0x2880c"));
+        let (_, r) = State::from_guest([(0x28834, 1)]);
+        assert!(r.admit().unwrap_err().contains("unknown"));
     }
 
     #[test]
