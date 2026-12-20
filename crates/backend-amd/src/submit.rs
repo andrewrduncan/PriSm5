@@ -58,6 +58,9 @@ pub enum Item {
     LabelWait { va: u64, reference: u32, mask: u32, cmp: Cmp, writer: Option<Ticket> },
     /// A guest-visible CPU effect at this point of the queue (EOP interrupt, HLE event).
     Notify,
+    /// The GPU's 64-bit clock at `va` once earlier work is done (RELEASE_MEM's timestamp; the
+    /// host clock, 100 MHz on RDNA like the console's).
+    Timestamp { va: u64 },
 }
 
 impl Item {
@@ -198,6 +201,11 @@ impl Queues {
         l.h.wait(t.seq, timeout)
     }
 
+    /// A lane's timeline point now (0 for a lane that does not exist).
+    pub fn point(&self, q: QueueId) -> u64 {
+        self.s.lanes.get(q.0 as usize).map_or(0, |l| l.h.point())
+    }
+
     /// The first lane reset, if any.
     pub fn device_lost(&self) -> Option<QueueError> {
         self.s.lanes.iter().find_map(|l| l.h.lost())
@@ -273,6 +281,7 @@ impl Queues {
                     }
                 },
                 Item::Notify => {}
+                Item::Timestamp { va } => ib.release(*va, None, false, true),
             }
             body = true;
             if e.item.effect() {

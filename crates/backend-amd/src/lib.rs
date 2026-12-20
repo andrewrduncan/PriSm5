@@ -13,6 +13,8 @@
 pub mod device;
 #[cfg(target_os = "linux")]
 pub mod drm;
+#[cfg(target_os = "linux")]
+pub mod engine;
 pub mod pm4;
 pub mod program;
 #[cfg(target_os = "linux")]

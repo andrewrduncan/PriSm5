@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use super::{dmempool, exec, present};
 
 pub(super) mod immediate;
+#[cfg(target_os = "linux")]
+pub(crate) mod native;
 
 /// Immediate recording is statically dispatched on every command. The concrete queue also
 /// owns the Vulkan recording strategy (held work, promises, deferred submissions).
@@ -34,11 +36,31 @@ impl VulkanBackend {
 }
 
 static VULKAN: VulkanBackend = VulkanBackend::new();
+/// The process's backend once one other than Vulkan was selected (`native::select`).
+static ACTIVE: OnceLock<&'static dyn Backend> = OnceLock::new();
 
-/// Runtime startup validates DS_BACKEND before launching any guest code. Vulkan is the only
-/// available engine at M5. This also serves memory notifications before the GPU is opened.
+/// The process's backend: Vulkan unless `DS_BACKEND` selected another at start (after the Vulkan
+/// device exists, before the title's GPU work). Vulkan also serves memory notifications before.
 #[inline]
-pub fn active() -> &'static dyn Backend { &VULKAN }
+pub fn active() -> &'static dyn Backend {
+    match ACTIVE.get() {
+        Some(b) => *b,
+        None => &VULKAN,
+    }
+}
+
+/// Whether the native backend runs this process.
+pub fn native() -> bool {
+    ACTIVE.get().is_some_and(|b| b.caps().backend == BackendKind::Native)
+}
+
+/// Makes `b` the process's backend, once.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn install(b: &'static dyn Backend) {
+    if ACTIVE.set(b).is_err() {
+        panic!("the GPU backend was selected twice");
+    }
+}
 
 impl Backend for VulkanBackend {
     fn caps(&self) -> &Caps {

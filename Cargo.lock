@@ -424,6 +424,8 @@ name = "backend-amd"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "gpu-backend",
+ "guest-gpu",
  "libc",
  "rdna",
  "serde",

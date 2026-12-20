@@ -30,7 +30,7 @@ static MIRROR: OnceLock<Option<Mirror>> = OnceLock::new();
 /// mapped events, unmapping events, ns inside them, the slowest one (ns), unbacked bytes.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-struct Sections;
+pub(crate) struct Sections;
 
 impl SectionFiles for Sections {
     fn fd(&self, s: Section) -> Option<RawFd> {
@@ -150,7 +150,7 @@ fn start() -> Result<Mirror, String> {
 /// every kind but Reserved is section-backed). Protection is not looked at: the mirror maps every
 /// section-backed mapping read-write whatever the guest's CPU protection (no `protected` hook),
 /// so a later change of protection needs no event.
-fn backing(v: &platform::guestmem::Vma) -> Option<(crate::sections::Sec, u64)> {
+pub(crate) fn backing(v: &platform::guestmem::Vma) -> Option<(crate::sections::Sec, u64)> {
     use platform::guestmem::VmaKind;
     match v.kind {
         VmaKind::Reserved => None,
