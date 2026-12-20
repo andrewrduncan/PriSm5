@@ -191,6 +191,10 @@ fn prepare_graphics_impl(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_
 /// that must be remapped when appending the table pointer.
 pub struct HostImageTableProof<'a> {
     pub resources: &'a [bool],
+    /// Exact host views additionally proved suitable for storage writes,
+    /// including write-back visibility and their lifetime through completion.
+    /// A resource not marked here remains read-only even if it has a table slot.
+    pub writable_resources: &'a [bool],
     pub ps_system_sgprs: u8,
 }
 
@@ -201,10 +205,11 @@ pub struct PreparedHostImages {
     pub table_slots: usize,
 }
 
-/// Prepare static sampled/read-only pixel image uses from a host descriptor
+/// Prepare static pixel image uses from a host descriptor
 /// table. The caller installs the current host T#s at draw time; no host image
 /// virtual address is embedded into the cached code. Buffer/sampler proofs
-/// remain required. Dynamic or writable image views and NGG are not admitted.
+/// remain required. Ordinary stores require an explicit writable-view proof;
+/// dynamically selected images, atomics and NGG are not admitted.
 pub fn prepare_graphics_host_images(program: &GraphicsPlan<'_>, descriptors: DescriptorSnapshots<'_>, proof: HostImageTableProof<'_>) -> Result<PreparedHostImages, Refusal> {
     let launch = program.launch;
     if !matches!(launch.stage, GraphicsStage::Pixel) || !(1..=8).contains(&proof.ps_system_sgprs) {
@@ -219,13 +224,16 @@ pub fn prepare_graphics_host_images(program: &GraphicsPlan<'_>, descriptors: Des
     let mut table_slots = 0usize;
     for i in program.code.iter().filter(|i| i.enc == crate::Enc::Mimg) {
         let name = i.base_name().unwrap_or("");
-        if !(name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather4") || matches!(name, "image_get_lod" | "image_get_resinfo")) {
+        if !(name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather4") || matches!(name, "image_get_lod" | "image_get_resinfo" | "image_store")) {
             return Err(Refusal(format!("{:#x}: host table image instruction is not admitted", i.pc)));
         }
         let &(index, _) = program.plan.inst_res.get(&i.pc).ok_or_else(|| Refusal(format!("{:#x}: no host image provenance", i.pc)))?;
         let resource = program.plan.resources.get(index).ok_or_else(|| Refusal("host image resource is outside the plan".into()))?;
-        if resource.kind != analysis::ResKind::Image || resource.runtime || resource.picked || resource.written || !proof.resources.get(index).copied().unwrap_or(false) {
+        if resource.kind != analysis::ResKind::Image || resource.runtime || resource.open || resource.picked || !proof.resources.get(index).copied().unwrap_or(false) {
             return Err(Refusal(format!("{:#x}: host image view is unproved", i.pc)));
+        }
+        if resource.written && !proof.writable_resources.get(index).copied().unwrap_or(false) {
+            return Err(Refusal(format!("{:#x}: writable host image view is unproved", i.pc)));
         }
         let offset = index.checked_mul(32).filter(|&o| o <= 0xfffff).ok_or_else(|| Refusal("host image table offset overflow".into()))?;
         table_slots = table_slots.max(index + 1);
@@ -346,7 +354,7 @@ mod tests {
         let launch = GraphicsLaunch { code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, rsrc2: 16, wave: 64, host: NativeGfx::Gfx11, stage: GraphicsStage::Pixel };
         let program = GraphicsPlan::new(&words, launch).unwrap();
         let prepare_table = |resources: &[bool], ps_system_sgprs| {
-            prepare_graphics_host_images(&program, DescriptorSnapshots::default(), HostImageTableProof { resources, ps_system_sgprs })
+            prepare_graphics_host_images(&program, DescriptorSnapshots::default(), HostImageTableProof { resources, writable_resources: &[], ps_system_sgprs })
         };
         assert!(prepare_table(&[false], 1).is_err());
         assert!(prepare_table(&[true], 0).is_err());
@@ -355,6 +363,27 @@ mod tests {
         assert!(prepared.prepared.listing.starts_with("native_ps_image_table 8, 1\n"));
         assert!(prepared.prepared.listing.contains("host_image_table:0"));
         assert!(prepare_graphics(&program, Descriptors::Guest(DescriptorSnapshots::default())).is_err());
+    }
+
+    #[test]
+    fn host_image_table_requires_writable_view_for_a_store() {
+        let load = crate::asm::opcode(crate::tables::MIMG, "image_load") as u32;
+        let store = crate::asm::opcode(crate::tables::MIMG, "image_store") as u32;
+        let words = [(0x3c << 26) | (load << 18) | (0xf << 8) | (1 << 3), 4 << 8,
+                     (0x3c << 26) | (store << 18) | (0xf << 8) | (1 << 3), 4 << 8, 0xbf810000];
+        let launch = GraphicsLaunch { code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, rsrc2: 16, wave: 64, host: NativeGfx::Gfx11, stage: GraphicsStage::Pixel };
+        let program = GraphicsPlan::new(&words, launch).unwrap();
+        assert_eq!(program.resources().resources.len(), 1);
+        assert!(program.resources().resources[0].written);
+        let prepare_table = |writable_resources: &[bool]| {
+            prepare_graphics_host_images(&program, DescriptorSnapshots::default(), HostImageTableProof { resources: &[true], writable_resources, ps_system_sgprs: 1 })
+        };
+        assert!(prepare_table(&[]).is_err());
+        assert!(prepare_table(&[false]).is_err());
+        let p = prepare_table(&[true]).unwrap();
+        assert_eq!(p.table_slots, 1);
+        assert_eq!(p.prepared.listing.matches("host_image_table:0").count(), 2);
+        assert!(p.prepared.listing.lines().any(|line| line.contains("image_store") && line.ends_with("host_image_table:0")));
     }
 
     #[test]
