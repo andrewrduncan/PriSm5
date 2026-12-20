@@ -20,6 +20,59 @@ struct Imported {
     kms: u32,
 }
 
+/// A chunk imported ahead of use, outside the VM lock (`Importer`), waiting for the table to adopt
+/// it at its first map.
+pub struct Prepared {
+    bo: Bo,
+    kms: u32,
+}
+
+// SAFETY: a libdrm BO handle, used by one owner at a time.
+unsafe impl Send for Prepared {}
+
+/// Imports chunks without the VM lock (udmabuf creation pins the pages: milliseconds per chunk).
+#[derive(Clone)]
+pub struct Importer {
+    dev: Arc<Device>,
+    files: Arc<dyn SectionFiles>,
+    udmabuf: Arc<OwnedFd>,
+}
+
+impl Importer {
+    pub fn prepare(&self, chunk: ChunkId, off: u64, len: u64) -> Result<Prepared, String> {
+        let memfd = self.files.fd(chunk.sec).ok_or_else(|| format!("no file for section {:?}", chunk.sec))?;
+        let len = len.min(self.files.size(chunk.sec).saturating_sub(off));
+        if len == 0 {
+            return Err(format!("chunk {chunk:?} past the end of its section"));
+        }
+        let dmabuf = udmabuf(self.udmabuf.as_raw_fd(), memfd, off, len)?;
+        let mut res = drm::BoImportResult { buf_handle: std::ptr::null_mut(), alloc_size: 0 };
+        // SAFETY: valid dma-buf fd and out pointer; the BO keeps its own reference to the buffer.
+        let r = unsafe { (self.dev.drm.f.amdgpu_bo_import)(self.dev.dev, drm::HANDLE_DMA_BUF_FD, dmabuf.as_raw_fd() as u32, &mut res) };
+        if r != 0 {
+            return Err(format!("importing chunk {chunk:?}: {}", drm::errno_text(r)));
+        }
+        let mut kms = 0;
+        // SAFETY: valid BO.
+        let r = unsafe { (self.dev.drm.f.amdgpu_bo_export)(res.buf_handle, drm::HANDLE_KMS, &mut kms) };
+        if r != 0 {
+            unsafe { (self.dev.drm.f.amdgpu_bo_free)(res.buf_handle) };
+            return Err(format!("KMS handle of chunk {chunk:?}: {}", drm::errno_text(r)));
+        }
+        Ok(Prepared { bo: res.buf_handle, kms })
+    }
+}
+
+fn udmabuf(dev: RawFd, memfd: RawFd, off: u64, len: u64) -> Result<OwnedFd, String> {
+    let mut c = UdmabufCreate { memfd: memfd as u32, flags: UDMABUF_FLAGS_CLOEXEC, offset: off, size: len };
+    // SAFETY: the ioctl reads the struct.
+    let fd = unsafe { libc::ioctl(dev, UDMABUF_CREATE as _, &mut c) };
+    if fd < 0 {
+        return Err(format!("udmabuf {off:#x}+{len:#x}: {}", std::io::Error::last_os_error()));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 pub struct DrmKernel {
     dev: Arc<Device>,
     files: Arc<dyn SectionFiles>,
@@ -28,7 +81,9 @@ pub struct DrmKernel {
     /// Bumped whenever the BO set changes; the BO list is rebuilt lazily.
     generation: u64,
     list: Option<(u64, u32)>,
-    udmabuf: Option<OwnedFd>,
+    udmabuf: Arc<OwnedFd>,
+    /// Chunks imported ahead (`Importer`), adopted at their first map.
+    ready: HashMap<ChunkId, Prepared>,
     /// Guest-range reservation in libdrm's VA allocator (so it never hands these VAs out).
     reserved: Vec<drm::VaHandle>,
 }
@@ -56,11 +111,31 @@ impl DrmKernel {
     pub fn new(dev: Arc<Device>, files: Arc<dyn SectionFiles>) -> Result<DrmKernel, String> {
         // SAFETY: open(2) with a valid path.
         let fd = unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-        let udmabuf = if fd >= 0 { Some(unsafe { OwnedFd::from_raw_fd(fd) }) } else { None };
-        if udmabuf.is_none() {
+        if fd < 0 {
             return Err(format!("/dev/udmabuf: {} (load the udmabuf module and give this user access)", std::io::Error::last_os_error()));
         }
-        Ok(DrmKernel { dev, files, bos: HashMap::new(), next: 0, generation: 0, list: None, udmabuf, reserved: Vec::new() })
+        let udmabuf = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        Ok(DrmKernel { dev, files, bos: HashMap::new(), next: 0, generation: 0, list: None, udmabuf, ready: HashMap::new(), reserved: Vec::new() })
+    }
+
+    pub fn importer(&self) -> Importer {
+        Importer { dev: self.dev.clone(), files: self.files.clone(), udmabuf: self.udmabuf.clone() }
+    }
+
+    /// Hands a chunk imported ahead to the kernel; its first map adopts it.
+    pub fn adopt(&mut self, chunk: ChunkId, p: Prepared) {
+        if let Some(old) = self.ready.insert(chunk, p) {
+            unsafe { (self.dev.drm.f.amdgpu_bo_free)(old.bo) };
+        }
+    }
+
+    /// Frees a chunk imported ahead that is no longer wanted (imported inline meanwhile).
+    pub fn discard(&mut self, p: Prepared) {
+        unsafe { (self.dev.drm.f.amdgpu_bo_free)(p.bo) };
+    }
+
+    pub fn is_ready(&self, chunk: &ChunkId) -> bool {
+        self.ready.contains_key(chunk)
     }
 
     /// Reserves `[base, base + size)` in libdrm's VA allocator (the general, low range).
@@ -76,17 +151,6 @@ impl DrmKernel {
         }
         self.reserved.push(h);
         Ok(())
-    }
-
-    fn udmabuf(&self, memfd: RawFd, off: u64, len: u64) -> Result<OwnedFd, String> {
-        let mut c = UdmabufCreate { memfd: memfd as u32, flags: UDMABUF_FLAGS_CLOEXEC, offset: off, size: len };
-        let dev = self.udmabuf.as_ref().unwrap().as_raw_fd();
-        // SAFETY: the ioctl reads the struct.
-        let fd = unsafe { libc::ioctl(dev, UDMABUF_CREATE as _, &mut c) };
-        if fd < 0 {
-            return Err(format!("udmabuf {off:#x}+{len:#x}: {}", std::io::Error::last_os_error()));
-        }
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
     /// The kernel BO list handle covering every imported chunk (rebuilt when the set changed).
@@ -128,27 +192,12 @@ impl DrmKernel {
 
 impl Kernel for DrmKernel {
     fn import(&mut self, chunk: ChunkId, off: u64, len: u64) -> Result<BoId, String> {
-        let memfd = self.files.fd(chunk.sec).ok_or_else(|| format!("no file for section {:?}", chunk.sec))?;
-        let len = len.min(self.files.size(chunk.sec).saturating_sub(off));
-        if len == 0 {
-            return Err(format!("chunk {chunk:?} past the end of its section"));
-        }
-        let dmabuf = self.udmabuf(memfd, off, len)?;
-        let mut res = drm::BoImportResult { buf_handle: std::ptr::null_mut(), alloc_size: 0 };
-        // SAFETY: valid dma-buf fd and out pointer; the BO keeps its own reference to the buffer.
-        let r = unsafe { (self.dev.drm.f.amdgpu_bo_import)(self.dev.dev, drm::HANDLE_DMA_BUF_FD, dmabuf.as_raw_fd() as u32, &mut res) };
-        if r != 0 {
-            return Err(format!("importing chunk {chunk:?}: {}", drm::errno_text(r)));
-        }
-        let mut kms = 0;
-        // SAFETY: valid BO.
-        let r = unsafe { (self.dev.drm.f.amdgpu_bo_export)(res.buf_handle, drm::HANDLE_KMS, &mut kms) };
-        if r != 0 {
-            unsafe { (self.dev.drm.f.amdgpu_bo_free)(res.buf_handle) };
-            return Err(format!("KMS handle of chunk {chunk:?}: {}", drm::errno_text(r)));
-        }
+        let p = match self.ready.remove(&chunk) {
+            Some(p) => p,
+            None => self.importer().prepare(chunk, off, len)?,
+        };
         self.next += 1;
-        self.bos.insert(self.next, Imported { bo: res.buf_handle, kms });
+        self.bos.insert(self.next, Imported { bo: p.bo, kms: p.kms });
         self.generation += 1;
         Ok(self.next)
     }
@@ -178,6 +227,9 @@ impl Drop for DrmKernel {
         }
         for (_, b) in self.bos.drain() {
             unsafe { (self.dev.drm.f.amdgpu_bo_free)(b.bo) };
+        }
+        for (_, p) in self.ready.drain() {
+            unsafe { (self.dev.drm.f.amdgpu_bo_free)(p.bo) };
         }
         for h in self.reserved.drain(..) {
             unsafe { (self.dev.drm.f.amdgpu_va_range_free)(h) };

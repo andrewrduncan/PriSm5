@@ -143,6 +143,26 @@ impl Table {
         self.ivs.range(first..end).filter(|(_, iv)| iv.state == State::Unbacked).map(|(&s, iv)| (s.max(va), iv.end.min(end))).collect()
     }
 
+    /// The chunks section bytes `[off, off + len)` need that are not imported yet.
+    pub fn missing(&self, sec: Section, off: u64, len: u64) -> Vec<ChunkId> {
+        let mut out = Vec::new();
+        if len == 0 {
+            return out;
+        }
+        let (first, last) = (off / self.chunk, (off + len - 1) / self.chunk);
+        for index in first..=last {
+            let id = ChunkId { sec, index };
+            if !self.chunks.contains_key(&id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    pub fn chunk_size(&self) -> u64 {
+        self.chunk
+    }
+
     fn chunk_of(&self, sec: Section, off: u64) -> ChunkId {
         ChunkId { sec, index: off / self.chunk }
     }
