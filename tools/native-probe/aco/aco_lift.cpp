@@ -429,9 +429,10 @@ main(int argc, char** argv)
          unsigned ids = (compute_rsrc2 >> 7) & 7;
          unsigned dst = user;
          auto sgpr = [](unsigned s) { return "s" + std::to_string(s); };
-         unsigned count = !!(ids & 1) + !!(ids & 2) + !!(ids & 4);
-         if ((compute_rsrc2 & (1 << 10)) && count)
-            emit("s_mov_b32", {sgpr(user + count), sgpr(user)}); // TG_SIZE follows guest IDs
+         // GFX12 does not supply TG_SIZE as a guest-compatible SGPR. Its wave
+         // index is in TTMP8[29:25]; the rest needs workgroup-size metadata.
+         if (compute_rsrc2 & (1 << 10))
+            die("gfx12 TG_SIZE synthesis is not implemented");
          if (ids & 1)
             emit("s_mov_b32", {sgpr(dst++), "ttmp9"});
          if (ids & 2)
