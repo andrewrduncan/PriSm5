@@ -29,6 +29,9 @@ pub struct StageIn {
     pub buffers: Vec<Option<[u32; 4]>>,
     pub samplers: Vec<Option<[u32; 4]>>,
     pub images: Vec<Option<[u32; 8]>>,
+    /// Read-only guest buffers whose descriptor words are already fixed in
+    /// captured user SGPRs or shader constants, and no other memory effects.
+    pub color_only: bool,
 }
 
 /// The draw: guest registers (nonzero ctx/SH/UCONFIG), stages, colour targets (index, INFO,
@@ -39,7 +42,7 @@ pub struct DrawIn {
     pub ps: StageIn,
     /// (index, CB_COLOR_INFO, ATTRIB2, guest base, CB_COLOR_VIEW).
     pub targets: Vec<(u32, u32, u32, u64, u32)>,
-    /// Depth or stencil test enabled (DB_DEPTH_CONTROL): a replacement draw refuses it.
+    /// A bound depth or stencil plane has a test or clear enabled: replacement refuses it.
     pub depth: bool,
     pub count: u32,
     pub instances: u32,
@@ -287,94 +290,124 @@ pub fn replace(d: DrawIn) -> bool {
             if stop {
                 STOPPED.store(true, Relaxed);
             }
-            false
+            // An abandoned post-submit lease marks the device lost. Never
+            // execute the same draw on Vulkan after uncertain native writes.
+            crate::gpu::exec::DEVICE_LOST.load(Relaxed)
         }
     }
 }
 
 fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
+    use crate::gpu::{hal, images, tiling};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     if d.depth {
-        return Err("depth or stencil test".into());
+        return Err("depth or stencil operation".into());
     }
-    // One exported image at a time (the image cache's lease): one colour target.
     let &[(i, info, attrib2, base, view)] = d.targets.as_slice() else {
-        return Err(format!("{} colour targets (one taken)", d.targets.len()));
+        return Err("replacement requires one colour target".into());
     };
-    if view != 0 {
-        return Err(format!("target {i}: view {view:#x}"));
+    let attrib3 = d.regs.iter().find(|r| r.0 == 0x28ee0 + 4 * i).map_or(0, |r| r.1);
+    if base == 0 || view != 0 || attrib2 >> 28 != 0 || attrib3 & 0x1fff != 0 || (attrib3 >> 24) & 3 != 1
+        || info & ((1 << 28) | (1 << 13)) != 0
+    {
+        return Err("replacement target must be single-mip, single-layer, non-DCC colour without fast clear".into());
     }
-    let (h, w) = ((attrib2 & 0x3fff) + 1, ((attrib2 >> 14) & 0x3fff) + 1); // ATTRIB2: MIP0_HEIGHT 0..13, MIP0_WIDTH 14..27
+    if !d.es.color_only || !d.ps.color_only {
+        return Err("replacement requires read-only user/constant buffer descriptors".into());
+    }
+    let (h, w) = ((attrib2 & 0x3fff) + 1, ((attrib2 >> 14) & 0x3fff) + 1);
     let b = bpp((info >> 2) & 0x1f).ok_or("colour format")?;
-    // Programs before the lease: the lease holds the image cache.
+    let format = images::cb_format((info >> 2) & 0x1f, (info >> 8) & 7, (info >> 11) & 3).ok_or("host colour format")?;
+    let sw = (attrib3 >> 14) & 31;
+    let span = tiling::layout(sw, b.trailing_zeros(), w, h, 1, false).ok_or("guest colour tiling")?.size(1);
     let es = stage(m, &d.es, &d.regs)?;
     let ps = stage(m, &d.ps, &d.regs)?;
     let mut g = shadow_state(m)?;
     let sh = g.as_mut().unwrap();
     let (es_p, ps_p) = place(sh, d, &es, &ps)?;
 
-    // SAFETY: the caller flushed the translated queue and holds the CP thread, so no
-    // translated recording or remap happens until the lease is returned below, on this thread.
-    let lease = unsafe { crate::gpu::images::export(base) }.ok_or_else(|| format!("target {i} {base:#x}: no exportable image"))?;
-    // Refusals from here hand the image back with cancel (nothing submitted).
-    let check = || -> Result<u32, String> {
-        if lease.extent[0] != w || lease.extent[1] != h || lease.mips != 1 || lease.layers != 1 {
-            return Err(format!("target {i}: image {:?} x{} mips x{} layers, guest {w}x{h}", lease.extent, lease.mips, lease.layers));
+    // Hold the guest mapping stable through the native completion and external
+    // acquire. A busy mapping or cache means this draw stays on Vulkan.
+    let mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
+    if mapping.phys_run(base, span).is_none() {
+        return Err("guest colour target span is not mapped".into());
+    }
+    // SAFETY: CP sealed and flushed earlier Vulkan work, async work is refused
+    // by export, and this guard prevents guest remapping through handback.
+    let lease = unsafe { images::export_with_span(base, span) }.ok_or_else(|| format!("target {i} {base:#x}: no exportable image"))?;
+    let prepare = || -> Result<_, String> {
+        if lease.extent != [w, h, 1] || lease.mips != 1 || lease.layers != 1
+            || lease.vk_format != hal::vulkan::format(format)
+        {
+            return Err(format!("target {i}: exported view does not match guest {w}x{h} {format:?}"));
         }
-        let attrib3 = reemit::attrib3_from_modifier(lease.backing.modifier).ok_or_else(|| format!("target {i}: modifier {:#x}", lease.backing.modifier))?;
+        let host_attrib3 = reemit::attrib3_from_modifier(lease.backing.modifier).ok_or_else(|| format!("target {i}: modifier {:#x}", lease.backing.modifier))?;
         if lease.backing.modifier == 0 && lease.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
             return Err(format!("target {i}: linear row pitch {} for {w} x {b} B", lease.backing.row_pitch));
         }
-        Ok(attrib3)
-    };
-    let prepared = check().and_then(|attrib3| {
         let buf = backend_amd::queue::ImportedBuf::import(&m.dev, lease.backing.fd.as_raw_fd())?;
+        if lease.backing.offset >= buf.size || buf.va.checked_add(lease.backing.offset).is_none() {
+            return Err("exported colour plane is outside imported allocation".into());
+        }
         let sync = backend_amd::queue::ImportedSyncobj::import(&m.dev, lease.ready.0.as_raw_fd())?;
         let mut targets = [None; 8];
-        targets[i as usize] = Some(ColorTarget { va: buf.va + lease.backing.offset, attrib3 });
+        targets[i as usize] = Some(ColorTarget { va: buf.va + lease.backing.offset, attrib3: host_attrib3 });
         let ib = build(sh, d, &es_p, &ps_p, &targets)?;
-        Ok((buf, sync, ib, attrib3))
-    });
-    let (buf, sync, mut ib, attrib3) = match prepared {
-        Ok(p) => p,
+        Ok((buf, sync, ib, host_attrib3))
+    };
+    let (buf, sync, mut ib, host_attrib3) = match prepare() {
+        Ok(v) => v,
         Err(e) => {
-            // SAFETY: nothing was submitted for this lease.
-            unsafe { lease.cancel() }.map_err(|c| format!("STOP cancel after '{e}': {c}"))?;
+            // SAFETY: no native GPU commands have been submitted.
+            unsafe { lease.cancel() }.map_err(|why| format!("STOP cancelling colour lease: {why}"))?;
             return Err(e);
         }
     };
+    let note = format!("{} {}x{}, target {i} {base:#x} modifier {:#x} attrib3 {host_attrib3:#x}", if d.index.is_some() { "indexed" } else { "auto" }, d.count, d.instances.max(1), lease.backing.modifier);
     sh.done += 1;
     let n = sh.done as u64;
     sh.label.write(0, &[0u8; 8]);
     ib.release(sh.label.va, Some(n), false, true);
     let waits = [(sync.handle, lease.ready.1)];
-    let submitted = m.vm.with_bo_list_plus(&[buf.kms], || {}, |l| sh.q.submit(&mut ib, &waits, l));
-    let t = match submitted {
-        Ok(Ok(t)) => t,
-        Ok(Err(e)) => {
-            unsafe { lease.cancel() }.map_err(|c| format!("STOP cancel after a failed submit: {c}"))?;
-            return Err(format!("STOP submit: {e:?}"));
-        }
+    // Mapping exclusion extends through completion, so no release can sample
+    // the GFX ticket until it is published below.
+    let submit = match m.vm.with_bo_list_plus(&[buf.kms], || {}, |l| sh.q.submit(&mut ib, &waits, l)) {
+        Ok(submit) => submit,
         Err(e) => {
-            unsafe { lease.cancel() }.map_err(|c| format!("STOP cancel after a failed BO list: {c}"))?;
-            return Err(format!("STOP bo list: {e}"));
+            // BO list creation failed before the submit callback.
+            unsafe { lease.cancel() }.map_err(|why| format!("STOP cancelling colour lease: {why}"))?;
+            return Err(format!("bo list: {e}"));
         }
     };
-    GFX_SUBMITTED.store(t.seq, std::sync::atomic::Ordering::Release);
-    // Hand the image back on the native completion (native_wrote waits for it); a hang or
-    // fault then fails the handback, which the lease turns into a lost device.
-    let fd = sh.q.handle().export_fd().map_err(|e| format!("STOP queue syncobj: {e}"))?;
-    // SAFETY: a fresh descriptor from export_fd.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let t1 = Instant::now();
-    let outcome = crate::gpu::images::native_wrote(lease, fd, t.seq).map_err(|e| format!("STOP handback: {e}"))?;
-    let gpu_us = t1.elapsed().as_micros();
-    if let Some(f) = m.dev.new_fault() {
-        return Err(format!("STOP VM fault {f:?}"));
+    let submitted = (|| -> Result<(OwnedFd, u64), String> {
+        let t = submit.map_err(|e| format!("STOP submit: {e:?}"))?;
+        GFX_SUBMITTED.store(t.seq, std::sync::atomic::Ordering::Release);
+        if !sh.q.wait(t.seq, Duration::from_secs(2)).map_err(|e| format!("STOP wait: {e:?}"))? {
+            return Err(format!("STOP replacement draw did not complete in 2 s ({} indices)", d.count));
+        }
+        if let Some(f) = m.dev.new_fault() {
+            return Err(format!("STOP VM fault {f:?}"));
+        }
+        if sh.label.read_u64(0) != n {
+            return Err("STOP end label missing".into());
+        }
+        let fd = sh.q.handle().export_fd().map_err(|e| format!("STOP queue syncobj: {e}"))?;
+        Ok((unsafe { OwnedFd::from_raw_fd(fd) }, t.seq))
+    })();
+    let (fd, point) = match submitted {
+        Ok(done) => done,
+        Err(e) => {
+            // The submission may have reached the kernel. Keep its mappings
+            // alive until process exit; dropping the unfinished lease stops Vulkan.
+            std::mem::forget((buf, sync));
+            return Err(e);
+        }
+    };
+    let outcome = images::native_wrote(lease, fd, point).map_err(|e| format!("STOP handback: {e}"))?;
+    drop((buf, sync, mapping));
+    if outcome != images::NativeWriteOutcome::Current {
+        crate::gpu::exec::lose_device();
+        return Err("STOP colour target remapped within guarded handoff".into());
     }
-    if sh.label.read_u64(0) != n {
-        return Err("STOP end label missing".into());
-    }
-    drop((buf, sync));
-    Ok(format!("{} {}x{}, target {base:#x} attrib3 {attrib3:#x}, {outcome:?}, wait {gpu_us} us", if d.index.is_some() { "indexed" } else { "auto" }, d.count, d.instances.max(1)))
+    Ok(note)
 }
