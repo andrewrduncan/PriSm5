@@ -3223,7 +3223,8 @@ mod volume_tests {
             (28, 0x7fffff80, "buffer_store_format_d16_xy"), // -128, 32767 -> R16G16_SINT
             (5, 0x0000ffff, "buffer_store_format_d16_x"), // UINT retains zero extension/saturates
         ] {
-            g.waves[0].s[..4].copy_from_slice(&[0, 0, 64, (fmt << 12) | 0x1000000]);
+            // A raw byte-bounded view: mode 0 with stride 0 rejects even offset-zero payloads.
+            g.waves[0].s[..4].copy_from_slice(&[0, 0, 64, (fmt << 12) | 0x31000000]);
             g.waves[0].v[3][0] = value;
             g.buffer(0, &store, name).unwrap();
         }
