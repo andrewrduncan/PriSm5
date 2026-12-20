@@ -17869,6 +17869,9 @@ impl Exec {
         }
         self.begun_at = std::time::Instant::now();
         self.begun_mark = super::timeline::mark();
+        if self.begun_mark.is_some() {
+            super::cp::packet_clock_reset();
+        }
         self.begun_cycles = if self.begun_mark.is_some() { super::threadcpu::own_cycles() } else { 0 };
         if self.begun_mark.is_some() {
             self.begun_usage = super::threadcpu::own_usage();
@@ -18235,7 +18238,11 @@ impl Exec {
             crate::info!("watch batch #{seq} [{}]: {}", self.name, std::mem::take(&mut self.watch_tags).join("; "));
         }
         let cpu = self.span_cpu();
-        super::timeline::end(&self.name, self.begun_mark.take(), || format!("batch #{seq}, {commands} commands ({why}{cpu})"));
+        super::timeline::end(&self.name, self.begun_mark.take(), || {
+            // (A batch taking long: its time by packet kind, `cp::packet_clock_top`.)
+            let top = super::cp::packet_clock_top();
+            format!("batch #{seq}, {commands} commands ({why}{cpu}{}{top})", if top.is_empty() { "" } else { "; in packets: " })
+        });
         if cpu_wait > 0 {
             let mut l = CPU_WAIT_LOG.lock();
             if l.len() >= 64 {

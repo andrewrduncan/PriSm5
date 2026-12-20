@@ -2453,6 +2453,28 @@ fn acb_op_end(opcode: u32, t: Option<(Instant, u64)>) {
     c[2].fetch_add(waited, Ordering::Relaxed);
 }
 
+thread_local! {
+    /// This thread's time in packets by opcode since `packet_clock_reset` (timeline only).
+    static PACKET_NS: std::cell::RefCell<[u64; 256]> = const { std::cell::RefCell::new([0; 256]) };
+}
+
+/// Starts the open batch's packet clock (`Exec`, as a batch begins).
+pub(super) fn packet_clock_reset() {
+    PACKET_NS.with(|c| *c.borrow_mut() = [0; 256]);
+}
+
+/// The open batch's three costliest packet kinds, for a batch whose wall time the timeline names
+/// slow: compute queues' 1-command label batches took 5-14 ms on 0.03 ms of CPU with no span
+/// naming their block (GTA VI's cutscene, cw6, the graphics queue waiting on them meanwhile).
+pub(super) fn packet_clock_top() -> String {
+    PACKET_NS.with(|c| {
+        let c = c.borrow();
+        let mut v: Vec<(u64, usize)> = c.iter().enumerate().filter(|e| *e.1 >= 100_000).map(|(k, &ns)| (ns, k)).collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v.iter().take(3).map(|&(ns, k)| format!("{} {:.1} ms", op_name(k as u32), ns as f64 / 1e6)).collect::<Vec<_>>().join(", ")
+    })
+}
+
 fn op_name(opcode: u32) -> String {
     let n = match opcode {
         op::NOP => "NOP",
@@ -7643,6 +7665,21 @@ impl Cp {
     pub(crate) fn packet_address(&self) -> u64 { self.cur_packet }
 
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+        // (Timeline only: the open batch's time by packet, `packet_clock_top`.)
+        // (Not an indirect buffer: its packets count themselves.)
+        let clock = (opcode != op::INDIRECT_BUFFER && super::timeline::on()).then(std::time::Instant::now);
+        let flow = self.packet_counted(opcode, h, at, n, p);
+        if let Some(t) = clock {
+            let ns = t.elapsed().as_nanos() as u64;
+            PACKET_NS.with(|c| {
+                let mut c = c.borrow_mut();
+                c[(opcode & 0xff) as usize] += ns;
+            });
+        }
+        flow
+    }
+
+    fn packet_counted(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
         let dispatch = matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT);
         let draw = matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
         // (`DS_MARKER_CENSUS`: the command's recording time under its pass's markers.)
