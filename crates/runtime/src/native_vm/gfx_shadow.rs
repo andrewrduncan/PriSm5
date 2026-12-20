@@ -50,6 +50,7 @@ pub struct DrawIn {
 struct Shadow {
     q: Queue,
     code: GpuBuf,
+    code_slots: graphics::CodeSlots,
     ring: GpuBuf,
     label: GpuBuf,
     /// Shadow targets by size in bytes.
@@ -156,6 +157,7 @@ fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     sh.label.write(0, &[0u8; 8]);
     ib.release(sh.label.va, Some(n), false, true);
     let t = m.vm.with_bo_list(|| {}, |l| sh.q.submit(&mut ib, &[], l)).map_err(|e| format!("bo list: {e:?}"))?.map_err(|e| format!("submit: {e:?}"))?;
+    sh.code_slots.submitted();
     GFX_SUBMITTED.store(t.seq, std::sync::atomic::Ordering::Release);
     let t1 = Instant::now();
     let done = sh.q.wait(t.seq, Duration::from_secs(2)).map_err(|e| format!("STOP wait: {e:?}"))?;
@@ -196,7 +198,10 @@ fn build(sh: &Shadow, d: &DrawIn, es: &Program, ps: &Program, targets: &[Option<
     let mut ib = Ib::new(false);
     reemit::clear_state(&mut ib);
     preamble_gfx11(&mut ib, sh.code.va, sh.ring.va);
-    ib.acquire_inv();
+    ib.acquire_cache(backend_amd::pm4::CacheInvalidate {
+        instruction: sh.code_slots.instruction_invalidate(),
+        ..backend_amd::pm4::CacheInvalidate::CONSERVATIVE
+    });
     s.emit(&mut ib);
     match d.index {
         Some((va, size, max)) => ib.draw_indexed(va, max, d.count, size, d.instances.max(1)),
@@ -207,17 +212,21 @@ fn build(sh: &Shadow, d: &DrawIn, es: &Program, ps: &Program, targets: &[Option<
 }
 
 /// Programs placed and their user data: (ES, PS) for the overlay.
-fn place(sh: &Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted) -> Result<(Program, Program), String> {
+fn place(sh: &mut Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted) -> Result<(Program, Program), String> {
     let ring_info = es.attribute_ring.ok_or("NGG program without an attribute ring")?;
     let bytes = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
     let tail = [0x00u8, 0x00, 0x9f, 0xbf].repeat(64); // s_code_end
     if es.code.len() * 4 + 256 > 0x10000 || ps.code.len() * 4 + 256 > 0x10000 {
         return Err("program over 64 KiB".into());
     }
-    sh.code.write(0, &bytes(&es.code));
-    sh.code.write(es.code.len() as u64 * 4, &tail);
-    sh.code.write(0x10000, &bytes(&ps.code));
-    sh.code.write(0x10000 + ps.code.len() as u64 * 4, &tail);
+    if sh.code_slots.update(0, &es.code) {
+        sh.code.write(0, &bytes(&es.code));
+        sh.code.write(es.code.len() as u64 * 4, &tail);
+    }
+    if sh.code_slots.update(1, &ps.code) {
+        sh.code.write(0x10000, &bytes(&ps.code));
+        sh.code.write(0x10000 + ps.code.len() as u64 * 4, &tail);
+    }
     let granule = |v: u32, wave: u8| (v.max(1) - 1) / if wave == 32 { 8 } else { 4 };
     let user_sgprs = |rsrc2: u32, n: u32| (rsrc2 & !(0x3e | 1 << 27)) | (n & 31) << 1 | (n >> 5 & 1) << 27;
     let mut es_user = d.es.user.clone();
@@ -239,7 +248,8 @@ fn shadow_state(m: &Mirror) -> Result<parking_lot::MutexGuard<'static, Option<Sh
         let _ = GFX_HANDLE.set(q.handle());
         *g = Some(Shadow {
             q,
-            code: GpuBuf::new(&m.dev, 256 << 10, true, false)?,
+            code: GpuBuf::shader_data(&m.dev, 256 << 10, true)?,
+            code_slots: graphics::CodeSlots::default(),
             ring: GpuBuf::new(&m.dev, ATTR_RING_BYTES.next_multiple_of(2 << 20), false, false)?,
             label: GpuBuf::new(&m.dev, 4096, false, false)?,
             rts: Vec::new(),
@@ -360,6 +370,7 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             return Err(format!("STOP bo list: {e}"));
         }
     };
+    sh.code_slots.submitted();
     GFX_SUBMITTED.store(t.seq, std::sync::atomic::Ordering::Release);
     // Hand the image back on the native completion (native_wrote waits for it); a hang or
     // fault then fails the handback, which the lease turns into a lost device.

@@ -4506,6 +4506,16 @@ pub fn status_ex(with_stacks: bool) -> String {
             }
         )
     ));
+    #[cfg(target_os = "linux")]
+    {
+        let native = backend_amd::queue::native_submits();
+        if native != 0 {
+            let gl2 = backend_amd::queue::gl2_invalidates();
+            let flips = FRAMES.load(Ordering::Relaxed);
+            s.push_str(&format!("    native cache: {gl2} GL2 invalidates in {native} IBs, {:.2} GL2 invalidates a flip\n",
+                gl2 as f64 / flips.max(1) as f64));
+        }
+    }
     s.push_str(&format!("    {}\n", throttle_status()));
     if front::on() {
         s.push_str(&format!("    {}\n", front::status()));
