@@ -6824,7 +6824,7 @@ impl Cp {
         {
             static LOGGED: AtomicU64 = AtomicU64::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
-                crate::info!("gpu[{}]: tessellated draw: {patches} patches of {in_cp} control points (out {out_cp}), {ppt} a threadgroup, domain {domain}, topology {topology}, TF_PARAM {tf:#x}, HS user SGPRs {hs_user}, DS {ds_user}, off-chip slots of {} bytes; USER_DATA_ADDR HS {:#x}:{:#x} GS {:#x}:{:#x}", self.name, 1u32 << slot_log2, self.reg(Space::Sh, 0x103), self.reg(Space::Sh, 0x102), self.reg(Space::Sh, 0x83), self.reg(Space::Sh, 0x82));
+                crate::info!("gpu[{}]: tessellated draw: {patches} patches of {in_cp} control points (out {out_cp}), {ppt} a threadgroup, domain {domain}, topology {topology}, TF_PARAM {tf:#x}, HS user SGPRs {hs_user}, DS {ds_user}, off-chip slots of {} bytes; drawn at tessellation factor 1 (the patch corners only: pictures and timings with DS_TESS=1 are of that; without it the draws are skipped); USER_DATA_ADDR HS {:#x}:{:#x} GS {:#x}:{:#x}", self.name, 1u32 << slot_log2, self.reg(Space::Sh, 0x103), self.reg(Space::Sh, 0x102), self.reg(Space::Sh, 0x83), self.reg(Space::Sh, 0x82));
             }
         }
         TESS_DRAWS.fetch_add(1, Ordering::Relaxed);
@@ -10481,10 +10481,12 @@ mod ir_check_tests {
 pub static TESS_DRAWS: AtomicU64 = AtomicU64::new(0);
 pub static TESS_REFUSED: AtomicU64 = AtomicU64::new(0);
 
-/// Tessellated draws are drawn (`Cp::draw_tess`; `DS_TESS=0`: skipped, as before).
+/// `DS_TESS=1`: tessellated draws are drawn (`Cp::draw_tess`); otherwise skipped. Opt-in while
+/// the domain pass's positions are wrong (GT7's race, 2026-12-20: patches come out as huge quads
+/// over the camera, the cockpit seen without them).
 fn tess_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_TESS").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| std::env::var("DS_TESS").ok().as_deref() == Some("1"))
 }
 
 /// log2 of the hull stage's off-chip slot (`DS_TESS_SLOT_LOG2`, default 15: 32 KiB, where
