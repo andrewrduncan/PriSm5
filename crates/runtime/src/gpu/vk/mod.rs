@@ -1720,23 +1720,35 @@ impl Ctx {
 }
 
 impl Ctx {
-    /// The two heaps' usage by this process and budgets, bytes, as the driver reports them
-    /// (VK_EXT_memory_budget): the largest device-local heap (its budget at most `vram_cap` and
-    /// `DS_SIM_VRAM_MIB`) and the largest other one (`DS_SIM_HOST_MIB`); and the heaps' sizes.
-    fn heap_budgets(&self) -> Option<(Option<(u64, u64)>, Option<(u64, u64)>, u64)> {
-        if !self.memory_budget {
-            return None;
-        }
+    /// A single driver query for heap properties and budget counters.
+    fn memory_budget_snapshot(&self) -> Option<(vk::PhysicalDeviceMemoryProperties, vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'static>)> {
+        if !self.memory_budget { return None; }
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
         unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut p2) };
         let props = p2.memory_properties;
+        Some((props, budget))
+    }
+
+    /// Driver-reported budget and usage for every heap, in the driver's heap order.
+    pub(super) fn backend_budget(&self) -> gpu_backend::MemBudget {
+        let Some((props, budget)) = self.memory_budget_snapshot() else { return gpu_backend::MemBudget::default(); };
+        let heaps = (0..props.memory_heap_count as usize).map(|i| gpu_backend::HeapBudget {
+            budget: budget.heap_budget[i], usage: budget.heap_usage[i],
+        }).collect();
+        gpu_backend::MemBudget { heaps }
+    }
+
+    /// The two heaps' usage by this process and budgets, bytes, as the driver reports them
+    /// (VK_EXT_memory_budget): the largest device-local heap (its budget at most `vram_cap` and
+    /// `DS_SIM_VRAM_MIB`) and the largest other one (`DS_SIM_HOST_MIB`); and the heaps' sizes.
+    fn heap_budgets(&self) -> Option<(Option<(u64, u64)>, Option<(u64, u64)>, u64)> {
+        let (props, budget) = self.memory_budget_snapshot()?;
         let n = props.memory_heap_count as usize;
         let local = |i: &usize| props.memory_heaps[*i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
         let d = (0..n).filter(local).max_by_key(|&i| props.memory_heaps[i].size);
         let h = (0..n).filter(|i| !local(i)).max_by_key(|&i| props.memory_heaps[i].size);
         let sizes = d.map_or(0, |i| props.memory_heaps[i].size) + h.map_or(0, |i| props.memory_heaps[i].size);
-        drop(p2);
         let dev = d.map(|i| (budget.heap_usage[i].saturating_sub(sim_system_bytes()), budget.heap_budget[i].min(vram_cap()).min(sim_vram_limit().unwrap_or(u64::MAX))));
         let host = h.map(|i| (budget.heap_usage[i], budget.heap_budget[i].min(sim_host_limit().unwrap_or(u64::MAX))));
         // (Linux: within what the card has free for every process, `kernel_free`.)

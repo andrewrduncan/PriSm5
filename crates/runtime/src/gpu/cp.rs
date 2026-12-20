@@ -21,12 +21,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod worklists;
+
 pub const CTX_BASE: u32 = 0x28000;
 pub const SH_BASE: u32 = 0xB000;
 pub const UC_BASE: u32 = 0x30000;
-const CTX_DWORDS: usize = 0x2000;
-const SH_DWORDS: usize = 0x400;
-const UC_DWORDS: usize = 0x4000;
+pub(super) const CTX_DWORDS: usize = 0x2000;
+pub(super) const SH_DWORDS: usize = 0x400;
+pub(super) const UC_DWORDS: usize = 0x4000;
 
 pub static DRAWS: AtomicU64 = AtomicU64::new(0);
 pub static DISPATCHES: AtomicU64 = AtomicU64::new(0);
@@ -316,6 +318,8 @@ pub struct Cp {
     pub regs: Regs,
     /// `DS_IR_CHECK=1`: the work IR's own state and node beside this one's (`gpu::ircheck`).
     ir_check: Option<Box<super::ircheck::IrCheck>>,
+    list_mode: bool,
+    list_completion: Option<worklists::ListCompletion>,
     index_base: u64,
     index_count: u32,
     num_instances: u32,
@@ -337,7 +341,7 @@ pub struct Cp {
     /// Vulkan executor (created on the first dispatch when enabled).
     /// Boxed: commands take it out of the processor and put it back (one
     /// pointer moved per draw and dispatch, not the whole executor).
-    exec: Option<Box<super::exec::Exec>>,
+    exec: Option<Box<super::backend::VulkanQueue>>,
     exec_failed: bool,
     /// Front end 2's view of this queue (`fe2::views_on`; the graphics
     /// queue's and its workers' with `fe2::gfx_views`): advanced at its
@@ -510,7 +514,7 @@ fn cost_firsts(costs: &[f32], main_n: usize, n: usize, m: usize, min: usize) -> 
 
 /// The context registers' clear-state values: zero, except the registers
 /// with a non-zero Agc register default (see `Cp::clear_context`).
-fn context_defaults() -> &'static [(u32, u32)] {
+pub(super) fn context_defaults() -> &'static [(u32, u32)] {
     static DEFAULTS: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
     DEFAULTS.get_or_init(|| {
         let mut v = Vec::new();
@@ -1632,7 +1636,7 @@ fn clock_start() -> Instant {
 /// `gpu_clock` unscaled at the last flip (`DS_GPU_TIME_DIV`).
 static FLIP_CLOCK: AtomicU64 = AtomicU64::new(0);
 
-fn note_flip_clock() {
+pub(super) fn note_flip_clock() {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("DS_GPU_TIME_DIV").is_some()) {
         // (From the scaled clock, real time goes on: never backwards.)
@@ -3243,6 +3247,8 @@ impl Cp {
             compute,
             regs: Regs::new(),
             ir_check: super::ircheck::on().then(|| Box::new(super::ircheck::IrCheck::new(CTX_DWORDS, SH_DWORDS, UC_DWORDS, context_defaults()))),
+            list_mode: false,
+            list_completion: None,
             index_base: 0,
             index_count: 0,
             num_instances: 1,
@@ -3381,7 +3387,7 @@ impl Cp {
 
     /// Gives this (worker) command processor a deferred executor.
     pub fn make_worker_exec(&mut self) -> Result<(), String> {
-        let mut e = super::exec::Exec::new(&self.name)?;
+        let mut e = super::backend::VulkanQueue::new(&self.name)?;
         e.set_deferred();
         e.set_par_worker();
         self.exec = Some(Box::new(e));
@@ -6264,7 +6270,7 @@ impl Cp {
 
     /// `record`: the GPU's form of a write of [dst, dst + bytes), taken where the write would wait
     /// for earlier GPU work.
-    fn gpu_dma(&mut self, dst: u64, bytes: u64, record: impl FnOnce(&mut super::exec::Exec) -> bool) -> bool {
+    fn gpu_dma(&mut self, dst: u64, bytes: u64, record: impl FnOnce(&mut super::backend::VulkanQueue) -> bool) -> bool {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if self.held.is_some() || *OFF.get_or_init(|| std::env::var("DS_GPU_DMA").ok().as_deref() == Some("0")) {
             return false;
@@ -6553,7 +6559,7 @@ impl Cp {
             return;
         }
         if self.exec.is_none() {
-            match super::exec::Exec::new(&self.name) {
+            match super::backend::VulkanQueue::new(&self.name) {
                 Ok(e) => self.exec = Some(Box::new(e)),
                 Err(e) => {
                     crate::error!("gpu[{}]: no executor: {e}", self.name);
@@ -6735,7 +6741,7 @@ impl Cp {
             return;
         }
         if self.exec.is_none() {
-            match super::exec::Exec::new(&self.name) {
+            match super::backend::VulkanQueue::new(&self.name) {
                 Ok(e) => self.exec = Some(Box::new(e)),
                 Err(e) => {
                     crate::error!("gpu[{}]: no executor: {e}", self.name);
@@ -8079,6 +8085,7 @@ impl Cp {
                         ),
                         Draw::Auto { count } => format!("DRAW_INDEX_AUTO count {count} instances {}", self.num_instances),
                         Draw::IndexOffset { count, first } => format!("DRAW_INDEX_OFFSET_2 count {count} offset {first} base {:#x}", self.index_base),
+                        Draw::MultiAuto if self.list_mode => format!("multi-auto draw opcode {opcode:#x}"),
                         _ => format!("indirect draw opcode {opcode:#x} offset {:#x} base {:#x}{}", p(0), self.draw_indirect_base, indirect.take().map(|s| format!(" {s}")).unwrap_or_default()),
                     };
                     let what = match (h & 1 != 0).then(|| self.pred_value()) {
@@ -8410,8 +8417,12 @@ impl Cp {
             Op::Unknown { private: Some(other) } => crate::warn!("gpu[{}]: unknown private packet op {other} at {at:#x}", self.name),
             Op::Unknown { private: None } => {
                 if self.unknown_seen.insert(opcode) {
-                    let words: Vec<String> = (0..n.min(8)).map(|i| format!("{:08x}", p(i))).collect();
-                    crate::warn!("gpu[{}]: unhandled PM4 opcode {opcode:#04x} (header {h:#010x}, {n} dwords: {}) at {at:#x}", self.name, words.join(" "));
+                    if self.list_mode {
+                        crate::warn!("gpu[{}]: unhandled PM4 opcode {opcode:#04x} (header {h:#010x}, {n} dwords) at {at:#x}", self.name);
+                    } else {
+                        let words: Vec<String> = (0..n.min(8)).map(|i| format!("{:08x}", p(i))).collect();
+                        crate::warn!("gpu[{}]: unhandled PM4 opcode {opcode:#04x} (header {h:#010x}, {n} dwords: {}) at {at:#x}", self.name, words.join(" "));
+                    }
                 }
             }
         }
@@ -9042,12 +9053,18 @@ impl Cp {
             return;
         }
         let source = self.eop_source;
+        let interrupt = r.raises();
+        let raise = interrupt.then(|| {
+            if self.list_mode {
+                worklists::Completion::List(self.list_completion.take().expect("release interrupt missing its work-list completion item"))
+            } else {
+                worklists::Completion::Immediate(super::retire::sink().item(gpu_backend::QueueId(source), super::retire::Effect::Interrupt { context: ctx }))
+            }
+        });
         let seq = self.effect(
             true,
             write.then_some((a, 8)),
             {
-                let interrupt = r.raises();
-                let raise = interrupt.then(|| super::retire::sink().item(gpu_backend::QueueId(source), super::retire::Effect::Interrupt { context: ctx }));
                 let perform = move || {
                     if write {
                         match data_sel {
@@ -9492,6 +9509,17 @@ impl Cp {
     }
 
     fn flip(&mut self, handle: i32, index: i32, arg: i64, at: u64, n: u64, p: &dyn Fn(u64) -> u32) {
+        // The front end reserved and counted this flip before submitting the list. The
+        // recorder only orders its completion after the preceding GPU writes.
+        if self.list_mode {
+            if self.is_main_gfx() {
+                if let Some(e) = self.exec.as_mut() { e.promote_written(); }
+            }
+            if let Some(shown) = self.list_completion.take() {
+                self.effect(true, None, Box::new(move || shown.reached()));
+            }
+            return;
+        }
         // A replayed frame (`gpu::replay`) is not presented (its work
         // completes here as for a flip).
         if super::replay::replaying() {
@@ -10064,7 +10092,7 @@ fn gds_write(off: u64, v: u32) {
 /// runs (or works for): 0 for graphics ("gpu-gfx"), the queue id for a
 /// compute queue ("gpu-acb0x48": 0x48), as titles add them with
 /// `sceAgcDriverAddEqEvent`.
-fn eop_source(name: &str) -> u32 {
+pub(super) fn eop_source(name: &str) -> u32 {
     name.strip_prefix("gpu-acb0x")
         .map(|r| r.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap_or(""))
         .and_then(|h| u32::from_str_radix(h, 16).ok())
