@@ -53,6 +53,25 @@ pub fn prepare_cached(
     lookup_prepared(store, bridge, gfx, words, launch, plan.user_sgprs(), plan.pixel_writes_memory(), prepared, start, read_guest_register)
 }
 
+/// Prepare a preallocated GFX12 vertex-only passthrough draw. The caller
+/// establishes the fixed hardware allocation and vertex-input ABI described
+/// by `rdna::reenc::prepare_gfx12_preallocated_passthrough` before calling.
+pub fn prepare_gfx12_passthrough_cached(
+    store: &store::Store,
+    bridge: &aco::Bridge,
+    words: &[u32],
+    launch: GraphicsLaunch,
+    descriptors: Descriptors<'_>,
+    read_guest_register: impl Fn(u32) -> u32,
+) -> Result<PreparedGraphics, String> {
+    let gfx = GfxLevel::Gfx12;
+    validate_host(gfx, launch)?;
+    let start = Instant::now();
+    let plan = GraphicsPlan::new(words, launch).map_err(|e| e.0)?;
+    let prepared = reenc::prepare_gfx12_preallocated_passthrough(&plan, descriptors).map_err(|e| e.0)?;
+    lookup_prepared(store, bridge, gfx, words, launch, plan.user_sgprs(), plan.pixel_writes_memory(), prepared, start, read_guest_register)
+}
+
 /// Shader code plus the draw-time table ABI. The caller owns the table and
 /// the host image view lifetimes through GPU completion.
 pub struct PreparedHostImageGraphics {

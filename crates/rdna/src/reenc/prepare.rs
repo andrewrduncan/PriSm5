@@ -182,6 +182,60 @@ pub fn prepare_graphics(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>
     prepare_graphics_impl(program, descriptors, false)
 }
 
+/// Prepare the proven GFX12 vertex-only passthrough ABI. The draw owner must
+/// establish that the host preallocates the vertices and primitives, forwards
+/// the packed primitive in v0, places the vertex ID in v3, and that the guest
+/// body consumes no other incoming VGPRs or the allocation message's M0.
+/// This is deliberately separate from general NGG preparation.
+pub fn prepare_gfx12_preallocated_passthrough(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>) -> Result<Prepared, Refusal> {
+    if program.launch.host != NativeGfx::Gfx12 || program.launch.wave != 64 || !matches!(program.launch.stage, GraphicsStage::Primitive) {
+        return Err(Refusal("preallocated passthrough requires GFX12 wave64 NGG".into()));
+    }
+    let mut prepared = prepare_graphics(program, descriptors)?;
+    prepared.listing = gfx12_preallocated_passthrough_listing(&prepared.listing)?;
+    Ok(prepared)
+}
+
+fn gfx12_preallocated_passthrough_listing(listing: &str) -> Result<String, Refusal> {
+    // Match the complete straight-line guest prologue. In particular no branch
+    // may enter between the two EXEC masks or into the removed allocation setup.
+    const PROLOGUE: &[&str] = &[
+        "s_bfe_u32 vcc_hi, s3, 0x80008",
+        "s_and_b32 s0, s3, 0xff",
+        "s_lshl_b32 vcc_lo, vcc_hi, 12",
+        "s_or_b32 m0, s0, vcc_lo",
+        "s_nop 0",
+        "s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)",
+        "s_sub_i32 vcc_lo, 64, vcc_hi",
+        "s_lshr_b64 exec, -1, vcc_lo",
+        "exp prim v0, off, off, off done",
+        "s_sub_i32 vcc_lo, 64, s0",
+        "s_waitcnt expcnt(0)",
+        "s_lshr_b64 exec, -1, vcc_lo",
+    ];
+    let mut lines = listing.lines();
+    for expected in PROLOGUE {
+        if lines.next().map(str::trim) != Some(*expected) {
+            return Err(Refusal("unproved GFX12 passthrough allocation and EXEC prologue".into()));
+        }
+    }
+    let mut output = String::new();
+    use std::fmt::Write;
+    for line in PROLOGUE[..2].iter().chain(&PROLOGUE[6..]) {
+        writeln!(output, "  {line}").unwrap();
+    }
+    // The incoming hardware EXEC is not known to cover every vertex. Copy
+    // only after the guest establishes the vertex mask, before its first use.
+    output.push_str("  v_mov_b32_e32 v5, v3\n");
+    for line in lines {
+        if line.contains("MSG_GS_ALLOC_REQ") {
+            return Err(Refusal("multiple NGG allocation messages".into()));
+        }
+        writeln!(output, "{line}").unwrap();
+    }
+    Ok(output)
+}
+
 /// Diagnostic comparison to the existing Vulkan translator, which treats
 /// the PS5 `_a` image sample/gather opcodes as their base forms. The hardware
 /// filtering difference is unknown. The ordinary graphics path preserves the
@@ -374,6 +428,15 @@ mod tests {
         assert_eq!(normalize_sample_a(&mut words).unwrap(), 1);
         assert_eq!(words, [0xf0940308, 0x0002040d, 0xbf810000]);
         assert_eq!(normalize_sample_a(&mut words).unwrap(), 0);
+    }
+
+    #[test]
+    fn gfx12_passthrough_copies_vertex_id_after_vertex_exec() {
+        let guest = "  s_bfe_u32 vcc_hi, s3, 0x80008\n  s_and_b32 s0, s3, 0xff\n  s_lshl_b32 vcc_lo, vcc_hi, 12\n  s_or_b32 m0, s0, vcc_lo\n  s_nop 0\n  s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)\n  s_sub_i32 vcc_lo, 64, vcc_hi\n  s_lshr_b64 exec, -1, vcc_lo\n  exp prim v0, off, off, off done\n  s_sub_i32 vcc_lo, 64, s0\n  s_waitcnt expcnt(0)\n  s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v1, v5\n  s_endpgm\n";
+        let host = gfx12_preallocated_passthrough_listing(guest).unwrap();
+        assert!(!host.contains("MSG_GS_ALLOC_REQ"));
+        assert!(host.contains("s_waitcnt expcnt(0)\n  s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v5, v3\n  v_mov_b32_e32 v1, v5"));
+        assert!(gfx12_preallocated_passthrough_listing(&guest.replace("  s_waitcnt expcnt(0)", "L20:\n  s_waitcnt expcnt(0)")).is_err());
     }
 
     #[test]

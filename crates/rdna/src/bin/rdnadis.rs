@@ -135,9 +135,11 @@ fn main() {
         let launch = GraphicsLaunch { code_base: hex(&files[2]), rsrc1: hex(&files[3]) as u32, rsrc2: hex(&files[4]) as u32, wave: files[5].parse().expect("wave size"), host, stage };
         match GraphicsPlan::new(&words, launch).and_then(|p| {
             let compatible = files[8..].iter().any(|a| a == "--vulkan-sample-a");
-            let prepare = if compatible { rdna::reenc::prepare_graphics_vulkan_compatible } else { rdna::reenc::prepare_graphics };
+            let passthrough = files[8..].iter().any(|a| a == "--gfx12-preallocated-passthrough");
+            assert!(!(passthrough && compatible), "passthrough and sample normalization are separate modes");
+            let prepare = if passthrough { rdna::reenc::prepare_gfx12_preallocated_passthrough } else if compatible { rdna::reenc::prepare_graphics_vulkan_compatible } else { rdna::reenc::prepare_graphics };
             if files[0] == "--native-prepare-graphics-host" {
-                assert!(files[8..].iter().all(|a| a == "--vulkan-sample-a"), "host-patched fixture takes no guest snapshots");
+                assert!(files[8..].iter().all(|a| matches!(a.as_str(), "--vulkan-sample-a" | "--gfx12-preallocated-passthrough")), "host-patched fixture takes no guest snapshots");
                 prepare(&p, Descriptors::HostPatched)
             } else {
                 with_native_snapshots(&files[8..], p.resources().resources.len(), |proof| {
