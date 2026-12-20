@@ -148,6 +148,11 @@ fn highest_vgpr(code: &[Inst]) -> Option<u16> {
 
 /// Whether `i` may read or write VGPR `v`, including SDWA scalar-source operands.
 fn touches_vgpr(i: &Inst, v: u16) -> bool {
+    if i.interp16().is_some() {
+        // The VOP3 SRC0 field encodes attribute, channel and high-half
+        // selection, not a VGPR. The other fields are ordinary operands.
+        return i.vdst() == v || (1..3).any(|k| i.src(k) == OP_VGPR0 + v);
+    }
     let (read, written) = crate::wavered::vgpr_rw(i, v);
     read || written
 }
@@ -282,6 +287,8 @@ pub struct Opts {
     /// Actual entry VGPR allocation in addressable registers (at most 256).
     /// Required for bounded relative VGPR moves. Scratch starts above it.
     pub guest_vgprs: Option<u16>,
+    /// Actual guest wave size, needed to prove lane-selection loops.
+    pub guest_wave: Option<u8>,
 }
 
 /// The VGPR after the highest `words` name.
@@ -375,7 +382,7 @@ fn relative_moves(code: &[Inst], opts: &Opts) -> Result<crate::HashMap<u32, Vec<
     if opts.calls || highest_vgpr(code).is_some_and(|v| v >= allocation) {
         return Err(Refusal("relative VGPR allocation does not cover the program".into()));
     }
-    let sets = crate::translate::relative::m0_sets(code).ok_or_else(|| Refusal("relative VGPR index set is unproved".into()))?;
+    let sets = crate::translate::relative::m0_sets_native(code, opts.guest_wave).ok_or_else(|| Refusal("relative VGPR index set is unproved".into()))?;
     let mut result = crate::HashMap::default();
     for i in relative {
         let name = i.base_name().unwrap_or("");
@@ -435,6 +442,10 @@ fn relative_move(i: &Inst, moves: &[RelativeMove], mut free: u128) -> Result<Vec
         exits.push(a.words().len());
         a.sopp("s_branch", 0);
     }
+    // A proved waterfall may enter with EXEC == 0. READFIRSTLANE then
+    // supplies a stale index outside the active-lane set. The default arm
+    // must remain an ordinary EXEC-masked move using a proved in-range
+    // register, so an empty wave cannot write or jump out of the program.
     emit_move(&mut a, *moves.last().unwrap(), Some(saved_scc));
     let restore = a.words().len();
     a.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
@@ -1335,6 +1346,130 @@ mod tests {
     }
 
     #[test]
+    fn packed_interpolation_attribute_bits_are_not_vgprs() {
+        // v_interp_p1ll_f16 with attribute 3, channel 3, high half.
+        let words = [0xd7420004, (3 | 3 << 6 | 1 << 8) | (256 + 1) << 9, 0xbf810000];
+        assert_eq!(first_free_vgpr(&words).unwrap(), 5);
+    }
+
+    #[test]
+    fn native_wave32_waterfall_proves_multiple_relative_reads() {
+        use crate::asm::{Mods, Src::{Code, I, L, S, V}};
+        let mut a = Asm::new();
+        for v in 6..18 {
+            a.vop1("v_mov_b32", v, I(v as i32 + 10));
+        }
+        a.sop1("s_mov_b32", crate::OP_VCC_LO, L(0xaaaaaaaa));
+        a.sop1("s_mov_b32", 19, Code(crate::OP_EXEC_LO));
+        a.sop1("s_mov_b32", 17, Code(crate::OP_EXEC_LO));
+        a.vop3("v_cndmask_b32", 25, &[I(8), I(15), Code(crate::OP_VCC_LO)], Mods::default());
+        a.vop1("v_ffbl_b32", 23, V(25));
+        a.vop3("v_lshl_add_u32", 26, &[V(23), I(1), V(23)], Mods::default());
+        let head = a.words().len();
+        a.vop1("v_readfirstlane_b32", 18, V(26));
+        a.vopc("v_cmpx_eq_u32", S(18), 26);
+        a.sop1("s_mov_b32", crate::OP_M0, S(18));
+        a.vop1("v_movrels_b32", 24, V(6));
+        a.vop1("v_movrels_b32", 30, V(7));
+        a.sop2("s_andn2_b32", 17, S(17), Code(crate::OP_EXEC_LO));
+        a.sop1("s_mov_b32", crate::OP_EXEC_LO, S(17));
+        let back = head as i32 - a.words().len() as i32 - 1;
+        a.sopp("s_cbranch_scc1", back as i16 as u16);
+        a.sop1("s_mov_b32", crate::OP_EXEC_LO, S(19));
+        a.sop2("s_cselect_b32", 2, I(1), I(0));
+        a.end();
+        let words = a.words();
+        let code = crate::decode_words(&words).unwrap();
+        let proof = crate::translate::relative::m0_sets_native(&code, Some(32)).unwrap();
+        assert_eq!(proof.len(), 2);
+        assert!(proof.values().all(|values| values == &[0, 3, 6, 9]));
+        let opts = Opts { guest_vgprs: Some(32), guest_wave: Some(32), ..Opts::default() };
+        let (host, stats) = common_subset_with(&words, &opts).unwrap();
+        assert_eq!(stats.relative_moves, 2);
+        let (gs, gv) = run(&words, 32);
+        let (hs, hv) = run(&host, 32);
+        assert_eq!(gv, hv);
+        assert_eq!(gs[2], hs[2]);
+        assert!(common_subset_with(&words, &Opts { guest_wave: Some(64), ..opts }).is_err());
+    }
+
+    #[test]
+    fn relative_default_arm_is_an_exec_masked_move() {
+        use crate::asm::Src::{Code, I, V};
+        let mut guest = Asm::new();
+        guest.vop1("v_movrels_b32", 24, V(6));
+        let code = crate::decode_words(&guest.words()).unwrap();
+        let moves = [RelativeMove { m0: 0, dst: 24, src: OP_VGPR0 + 6 },
+                     RelativeMove { m0: 9, dst: 24, src: OP_VGPR0 + 15 }];
+        let words = relative_move(&code[0], &moves, 1 << 10).unwrap();
+        let mut sequence = words.clone();
+        sequence.push(0xbf810000);
+        let lowered = crate::decode_words(&sequence).unwrap();
+        let default = &lowered[lowered.len() - 3];
+        assert_eq!(default.base_name(), Some("v_mov_b32"));
+        assert_eq!((default.vdst(), default.src(0)), (24, OP_VGPR0 + 15));
+        assert!(lowered.iter().any(|i| i.base_name() == Some("s_cbranch_scc0") && i.branch_target() == Some(default.pc)));
+
+        let mut a = Asm::new();
+        a.vop1("v_mov_b32", 24, I(55));
+        a.vop1("v_mov_b32", 15, I(99));
+        a.sop1("s_mov_b32", 19, Code(crate::OP_EXEC_LO));
+        a.sop1("s_mov_b32", crate::OP_EXEC_LO, I(0));
+        a.sop1("s_mov_b32", crate::OP_M0, I(63));
+        a.sopc("s_cmp_eq_u32", I(1), I(1));
+        a.raw(&words);
+        a.sop1("s_mov_b32", crate::OP_EXEC_LO, crate::asm::Src::S(19));
+        a.sop2("s_cselect_b32", 2, I(1), I(0));
+        a.end();
+        let (sgprs, vgprs) = run(&a.words(), 32);
+        assert!(vgprs[24][..32].iter().all(|&value| value == 55));
+        assert_eq!(sgprs[2], 1);
+    }
+
+    #[test]
+    fn native_wave64_waterfall_proves_wait_prefixed_relative_reads() {
+        use crate::asm::{Mods, Src::{Code, I, L, S, V}};
+        let mut a = Asm::new();
+        for v in 6..18 {
+            a.vop1("v_mov_b32", v, I(v as i32 + 10));
+        }
+        a.sop1("s_mov_b32", crate::OP_VCC_LO, L(0xaaaaaaaa));
+        a.sop1("s_mov_b32", crate::OP_VCC_HI, L(0x55555555));
+        a.sop1("s_mov_b64", 20, Code(crate::OP_EXEC_LO));
+        a.sop1("s_mov_b64", 16, Code(crate::OP_EXEC_LO));
+        a.vop3("v_cndmask_b32", 25, &[I(8), I(15), Code(crate::OP_VCC_LO)], Mods::default());
+        a.vop1("v_ffbl_b32", 23, V(25));
+        a.vop3("v_lshl_add_u32", 26, &[V(23), I(1), V(23)], Mods::default());
+        let head = a.words().len();
+        a.sopp("s_nop", 0);
+        a.vop1("v_readfirstlane_b32", 18, V(26));
+        a.vopc("v_cmpx_eq_u32", S(18), 26);
+        a.sop1("s_mov_b32", crate::OP_M0, S(18));
+        a.vop1("v_movrels_b32", 24, V(6));
+        a.vop1("v_movrels_b32", 30, V(7));
+        a.sop2("s_andn2_b64", 16, S(16), Code(crate::OP_EXEC_LO));
+        a.sop1("s_mov_b64", crate::OP_EXEC_LO, S(16));
+        let back = head as i32 - a.words().len() as i32 - 1;
+        a.sopp("s_cbranch_scc1", back as i16 as u16);
+        a.sop1("s_mov_b64", crate::OP_EXEC_LO, S(20));
+        a.sop2("s_cselect_b32", 2, I(1), I(0));
+        a.end();
+        let words = a.words();
+        let code = crate::decode_words(&words).unwrap();
+        let proof = crate::translate::relative::m0_sets_native(&code, Some(64)).unwrap();
+        assert_eq!(proof.len(), 2);
+        assert!(proof.values().all(|values| values == &[0, 3, 6, 9]));
+        let opts = Opts { guest_vgprs: Some(32), guest_wave: Some(64), ..Opts::default() };
+        let (host, stats) = common_subset_with(&words, &opts).unwrap();
+        assert_eq!(stats.relative_moves, 2);
+        let (gs, gv) = run_code_wave(&code, 32, 0x10_7000_0000, vec![], true);
+        let (hs, hv) = run_code_wave(&crate::decode_words(&host).unwrap(), 32, 0x10_7000_0000, vec![], true);
+        assert_eq!(gv, hv);
+        assert_eq!(gs[2], hs[2]);
+        assert!(common_subset_with(&words, &Opts { guest_wave: Some(32), ..opts }).is_err());
+    }
+
+    #[test]
     fn listing_checks_lengths_and_labels_from_encoded_branches() {
         let mut a = Asm::new();
         a.sopp("s_cbranch_scc0", 1);
@@ -1430,9 +1565,13 @@ mod tests {
 
     /// The same for decoded (linked) code at `code_base` with `user` in the first SGPRs.
     fn run_code(code: &[Inst], vgprs: usize, code_base: u64, user: Vec<u32>) -> (Vec<u32>, Vec<[u32; 64]>) {
+        run_code_wave(code, vgprs, code_base, user, false)
+    }
+
+    fn run_code_wave(code: &[Inst], vgprs: usize, code_base: u64, user: Vec<u32>, wave64: bool) -> (Vec<u32>, Vec<[u32; 64]>) {
         let last = std::rc::Rc::new(std::cell::RefCell::new((Vec::new(), Vec::new())));
         let mut env = NoMem;
-        let launch = Launch { wave64: false, local_size: [32, 1, 1], rsrc2: (user.len() as u32) << 1, user, group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base, float_mode: 0xC0, probe: None };
+        let launch = Launch { wave64, local_size: [if wave64 { 64 } else { 32 }, 1, 1], rsrc2: (user.len() as u32) << 1, user, group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base, float_mode: 0xC0, probe: None };
         {
             let mut g = Group::new(code, &mut env, launch);
             let l = last.clone();

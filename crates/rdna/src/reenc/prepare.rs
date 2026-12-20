@@ -264,6 +264,7 @@ fn prepare_common(words: &[u32], code: &[Inst], plan: &analysis::Plan, code_base
         code_base: Some(code_base),
         float_mode: Some(((rsrc1 >> 12) & 255) as u8),
         guest_vgprs: Some((((rsrc1 & 63) + 1) * granule).min(256) as u16),
+        guest_wave: Some(wave),
         ..Opts::default()
     };
     let (buffers, samplers, images) = match descriptors {
