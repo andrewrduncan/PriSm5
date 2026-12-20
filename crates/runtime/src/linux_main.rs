@@ -664,6 +664,7 @@ fn run() -> Result<(), String> {
                 info!("{}", gpu::shaders::atomic64_status());
                 info!("{}", platform::sparse::status());
                 info!("{}", audio::status());
+                info!("{}", hle::libs::audio2::status());
                 info!("attachment metadata rebindings: {}", gpu::images::METADATA_REBINDS.load(std::sync::atomic::Ordering::Relaxed));
             }
         }).map_err(|e| e.to_string())?;

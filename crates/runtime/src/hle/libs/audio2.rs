@@ -366,13 +366,17 @@ static ENERGY_OBJ: Mutex<Option<HashMap<(u32, u8), (f64, u64, u64)>>> = Mutex::n
 
 /// Mixed signal by port type: RMS over the session and grains with signal
 /// (object ports 0x1xx counted together).
+/// Pushes and the time they spent blocked in the queue (us), for the status line.
+static PUSH_TIMES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 pub fn status() -> String {
+    let pt = format!("    AudioOut2 pushes {} ({} ms blocked on the queue)\n", PUSH_TIMES[0].load(Ordering::Relaxed), PUSH_TIMES[1].load(Ordering::Relaxed) / 1000);
     let g = ENERGY.lock();
     let Some(m) = g.as_ref() else { return String::new() };
     let mut v: Vec<_> = m.iter().collect();
     v.sort_by_key(|e| *e.0);
     let parts: Vec<String> = v.iter().map(|(t, (e, n, gr))| format!("type {:#x}: rms {:.4} ({} grains with signal)", t, (e / (*n).max(1) as f64).sqrt(), gr)).collect();
-    let mut out = format!("    AudioOut2 mixed signal by port type: {}\n", parts.join(", "));
+    let mut out = pt + &format!("    AudioOut2 mixed signal by port type: {}\n", parts.join(", "));
     if let Some(m) = UNSET.lock().as_ref().filter(|m| !m.is_empty()) {
         let mut v: Vec<_> = m.iter().map(|(t, n)| (*t, *n)).collect();
         v.sort();
@@ -1006,7 +1010,10 @@ sysv! {
             }
         }
         // Blocks while `depth` grains are queued (the title's pacing).
+        let t = std::time::Instant::now();
         crate::audio::push_stream_ch(stream, mix, och, depth as usize);
+        PUSH_TIMES[0].fetch_add(1, Ordering::Relaxed);
+        PUSH_TIMES[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         0
     }
     /// The title's own view: at most its depth queued, room until the depth and the PC's slack
