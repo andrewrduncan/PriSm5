@@ -161,10 +161,10 @@ fn touches_vgpr(i: &Inst, v: u16) -> bool {
 /// The mask excludes special registers and SCC. An inserted sequence must preserve SCC separately.
 /// Only standalone compute programs with complete direct control flow are supported.
 pub fn scratch_sgprs_before(code: &[Inst], pcs: &[u32]) -> Result<crate::HashMap<u32, u128>, Refusal> {
-    scratch_sgprs_before_with_relative(code, pcs, &crate::HashSet::default())
+    scratch_sgprs_before_with_relative(code, pcs, &crate::HashSet::default(), false)
 }
 
-fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relative: &crate::HashSet<u32>) -> Result<crate::HashMap<u32, u128>, Refusal> {
+fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relative: &crate::HashSet<u32>, replace_image_resources: bool) -> Result<crate::HashMap<u32, u128>, Refusal> {
     const GENERAL: u128 = (1u128 << OP_VCC_LO) - 1;
     let known_pcs: crate::HashSet<u32> = code.iter().map(|i| i.pc).collect();
     let end = code.last().map_or(0, |i| i.pc + 4 * i.len as u32);
@@ -192,6 +192,11 @@ fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relativ
             // The proved VOP1 move addresses VGPRs through M0, never SGPR
             // arrays. Its only possible ordinary scalar read is fixed SRC0.
             range(i.src(0), 1)
+        } else if replace_image_resources && i.enc == Enc::Mimg {
+            // The host-table lowering replaces every MIMG T# operand, and
+            // only that operand. Preserve any overlapping sampler and any
+            // ordinary scalar reads of the original register group.
+            range(i.mimg_ssamp(), 4)
         } else {
             (0..OP_VCC_LO).fold(0u128, |mask, r| {
                 mask | ((crate::wavered::reads_sgpr(i, r) as u128) << r)
@@ -220,6 +225,21 @@ fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relativ
         let written = match name {
             "s_mov_b32" | "s_movk_i32" => range(i.sdst(), 1),
             "s_mov_b64" => range(i.sdst(), 2),
+            // Scalar loads execute uniformly, including EXEC=0, and define
+            // the entire destination tuple. This more precise kill rule is
+            // used only by the host-table scratch fallback; ACO inserts the
+            // corresponding physical-register memory wait dependencies.
+            _ if replace_image_resources && i.enc == Enc::Smem => {
+                let width = match name {
+                    "s_load_dword" | "s_buffer_load_dword" => 1,
+                    "s_load_dwordx2" | "s_buffer_load_dwordx2" => 2,
+                    "s_load_dwordx4" | "s_buffer_load_dwordx4" => 4,
+                    "s_load_dwordx8" | "s_buffer_load_dwordx8" => 8,
+                    "s_load_dwordx16" | "s_buffer_load_dwordx16" => 16,
+                    _ => 0,
+                };
+                range(i.sdst(), width)
+            }
             _ => 0,
         };
         uses.push(read);
@@ -838,7 +858,7 @@ pub fn common_subset_with_image_uses(
         let mut pcs: Vec<_> = shim_uses.keys().chain(sampler_uses.keys()).chain(image_uses.keys()).chain(relative.keys()).copied().chain(bvh_pcs.iter().copied()).collect();
         pcs.sort_unstable();
         pcs.dedup();
-        let masks = scratch_sgprs_before_with_relative(&code, &pcs, &relative.keys().copied().collect())?;
+        let masks = scratch_sgprs_before_with_relative(&code, &pcs, &relative.keys().copied().collect(), false)?;
         if masks.len() != pcs.len() {
             return Err(Refusal("descriptor shim PC outside the program".into()));
         }
@@ -1694,6 +1714,26 @@ mod tests {
         let (out, _) = common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[use_info], 0xff).unwrap();
         case.code = out;
         assert_eq!(run_emu(&case).unwrap(), case.expect);
+    }
+
+    #[test]
+    fn host_table_scratch_keeps_sampler_and_other_live_inputs() {
+        // MIMG T# s[32:39] overlaps S# s[36:39]. A later scalar load
+        // unconditionally defines s[48:55] before the scalar consumer.
+        let mut words = vec![0xf09c0108, 0x0128070c, 0xf40c0c04, 0xfa000000];
+        let mut tail = Asm::new();
+        tail.sop1("s_mov_b32", 10, crate::asm::Src::S(48));
+        tail.end();
+        words.extend(tail.words());
+        let code = crate::decode_words(&words).unwrap();
+        assert_eq!((code[0].mimg_srsrc(), code[0].mimg_ssamp(), code[1].sdst()), (32, 36, 48));
+        let ordinary = scratch_sgprs_before(&code, &[0]).unwrap()[&0];
+        let replaced = scratch_sgprs_before_with_relative(&code, &[0], &crate::HashSet::default(), true).unwrap()[&0];
+        assert_eq!(ordinary & (15u128 << 32), 0);
+        assert_eq!(replaced & (15u128 << 32), 15u128 << 32);
+        assert_eq!(replaced & (15u128 << 36), 0);
+        assert_eq!(ordinary & (1u128 << 48), 0);
+        assert_eq!(replaced & (255u128 << 48), 255u128 << 48);
     }
 
     #[test]
