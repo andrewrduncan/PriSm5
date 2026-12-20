@@ -4704,10 +4704,11 @@ fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         let sg64 = std::mem::take(&mut s.wave_sg64);
         let mut out = translate(code, plan, &s)?;
         let wrapped = out.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"));
-        if sg64 && wave_sg_reads() && s.wave64 && wrapped && !FORCE_WAVE_SG.with(|c| c.get()) {
-            FORCE_WAVE_SG.with(|c| c.set(true));
+        // (Subgroups of 64, each lane for itself: `FORCE_WAVE_SG` 2.)
+        if sg64 && wave_sg_reads() != 0 && s.wave64 && wrapped && FORCE_WAVE_SG.with(|c| c.get()) == 0 {
+            FORCE_WAVE_SG.with(|c| c.set(2));
             let again = translate(code, plan, &s);
-            FORCE_WAVE_SG.with(|c| c.set(false));
+            FORCE_WAVE_SG.with(|c| c.set(0));
             out = again?;
         }
         out.spirv = mesh::ngg_to_mesh(&out.spirv)?;
@@ -6615,10 +6616,14 @@ fn first_lane_reads_as(code: &[Inst], wave64: bool, prove: bool) -> HashMap<u32,
     out
 }
 
-/// `DS_FF1_PROVED=0`: [`first_lane_reads`] by shape alone, as before 2026-12-20.
+/// [`first_lane_reads`] by shape alone (as before 2026-12-20) unless `DS_FF1_PROVED=1`: with
+/// the proof GTA VI's first cutscene took ~1.6x the GPU time per frame (diner, GPU busy p50 160 /
+/// 146 ms against 93 / 88 one commit before; 19 programs translated otherwise; bisect of
+/// 2026-12-20 04:2xZ), where no first-lane read of its is refused. Off until it costs nothing
+/// where it proves the shape.
 fn ff1_proved() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_FF1_PROVED").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| std::env::var("DS_FF1_PROVED").ok().as_deref() == Some("1"))
 }
 
 /// Pcs of the `s_ff1_i32_b64` / `_b32` whose source is a lane mask on every path: a compare's
@@ -11775,20 +11780,20 @@ pub(crate) mod tests {
         let code = crate::decode_program(&words).unwrap();
         let names: Vec<_> = code.iter().map(|i| i.base_name().unwrap_or("?")).collect();
         assert_eq!(names, ["s_mov_b64", "s_ff1_i32_b64", "v_readlane_b32", "v_cmp_eq_u32", "s_and_saveexec_b64", "s_endpgm"]);
-        let r = first_lane_reads(&code, true);
+        let r = first_lane_reads_as(&code, true, true);
         assert_eq!(r.get(&0x08), Some(&2), "{r:?}");
-        assert_eq!(first_lane_reads(&code, false).len(), 1);
+        assert_eq!(first_lane_reads_as(&code, false, true).len(), 1);
         // s_mov_b32 vcc_lo, 5 between the s_ff1 and the read: no longer the mask's first lane.
         let w2 = [0xBE82_047E, 0xBEEA_1402, 0xBEEA_0385, 0xD760_006B, 0x0000_D507, 0xBF81_0000];
         let code2 = crate::decode_program(&w2).unwrap();
         assert_eq!(code2[2].base_name(), Some("s_mov_b32"));
-        assert!(first_lane_reads(&code2, true).is_empty());
+        assert!(first_lane_reads_as(&code2, true, true).is_empty());
         // A constant lane (a spill slot): not one.
         let w3 = [0xD760_006B, 0x0001_0707, 0xBF81_0000];
-        assert!(first_lane_reads(&crate::decode_program(&w3).unwrap(), true).is_empty());
+        assert!(first_lane_reads_as(&crate::decode_program(&w3).unwrap(), true, true).is_empty());
         // The scanned register a number (user data as the program got it, a constant, a sum):
         // the read is of that number's lane (review C24).
-        assert!(first_lane_reads(&code[1..], true).is_empty());
+        assert!(first_lane_reads_as(&code[1..], true, true).is_empty());
         use crate::asm::{Asm, Mods, Src::*};
         let scan = |f: &dyn Fn(&mut Asm), name: &str, wave64: bool| {
             let mut a = Asm::new();
@@ -11796,7 +11801,7 @@ pub(crate) mod tests {
             a.sop1(name, 9, S(8));
             a.vop3("v_readlane_b32", 10, &[V(2), S(9)], Mods::default());
             a.end();
-            first_lane_reads(&crate::decode_program(&a.words()).unwrap(), wave64)
+            first_lane_reads_as(&crate::decode_program(&a.words()).unwrap(), wave64, true)
         };
         let number = |f: &dyn Fn(&mut Asm)| scan(f, "s_ff1_i32_b32", false);
         // A wave of 32 scanning a pair, its upper word a constant: one. Half of a wave of 64's
