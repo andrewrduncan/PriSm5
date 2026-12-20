@@ -47,4 +47,3 @@ pub fn local_time(unix: i64) -> String {
     }
     format!("{:04}-{:02}-{:02} {:02}:{:02}", local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute)
 }
-
