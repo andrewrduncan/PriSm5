@@ -27,7 +27,7 @@ pub use llvm_listing::{listing, listing_decoder_id};
 #[cfg(target_os = "linux")]
 mod prepare;
 #[cfg(target_os = "linux")]
-pub use prepare::{prepare, prepare_graphics, ComputeDescriptors, ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, GraphicsLaunch, GraphicsPlan, GraphicsStage, Prepared};
+pub use prepare::{prepare, prepare_graphics, prepare_graphics_vulkan_compatible, ComputeDescriptors, ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, GraphicsLaunch, GraphicsPlan, GraphicsStage, Prepared};
 
 /// Why a program is not rewritten.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +79,9 @@ pub struct Stats {
     pub cmpk_lowered: u32,
     /// VGPRs taken above the program's highest.
     pub temps: u32,
+    /// PS5 `_a` samples/gathers deliberately normalized to the Vulkan translator's
+    /// base opcode, for capture diagnostics. Zero in strict preparation.
+    pub sample_a_base_ops: u32,
 }
 
 /// One vector instruction as its VOP3 form holds it.

@@ -134,12 +134,14 @@ fn main() {
         let stage = match files[7].as_str() { "ps" => GraphicsStage::Pixel, "ngg" => GraphicsStage::Primitive, _ => panic!("stage ps or ngg") };
         let launch = GraphicsLaunch { code_base: hex(&files[2]), rsrc1: hex(&files[3]) as u32, rsrc2: hex(&files[4]) as u32, wave: files[5].parse().expect("wave size"), host, stage };
         match GraphicsPlan::new(&words, launch).and_then(|p| {
+            let compatible = files[8..].iter().any(|a| a == "--vulkan-sample-a");
+            let prepare = if compatible { rdna::reenc::prepare_graphics_vulkan_compatible } else { rdna::reenc::prepare_graphics };
             if files[0] == "--native-prepare-graphics-host" {
-                assert_eq!(files.len(), 8, "host-patched fixture takes no guest snapshots");
-                rdna::reenc::prepare_graphics(&p, Descriptors::HostPatched)
+                assert!(files[8..].iter().all(|a| a == "--vulkan-sample-a"), "host-patched fixture takes no guest snapshots");
+                prepare(&p, Descriptors::HostPatched)
             } else {
                 with_native_snapshots(&files[8..], p.resources().resources.len(), |proof|
-                    rdna::reenc::prepare_graphics(&p, Descriptors::Guest(proof)))
+                    prepare(&p, Descriptors::Guest(proof)))
             }
         }) {
             Ok(prepared) => { eprintln!("decoder {} {:?}", prepared.decoder_id, prepared.stats); print!("{}", prepared.listing); }

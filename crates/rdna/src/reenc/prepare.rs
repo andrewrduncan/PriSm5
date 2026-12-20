@@ -154,13 +154,25 @@ pub fn prepare(program: &ComputePlan<'_>, descriptors: ComputeDescriptors<'_>) -
     let user = (launch.rsrc2 >> 1) & 31;
     let system = ((launch.rsrc2 >> 7) & 7).count_ones() + u32::from(launch.rsrc2 & (1 << 10) != 0);
     let reserved = (1u128 << (user + system)) - 1;
-    prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors)
+    prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, false)
 }
 
 /// Graphics preparation uses the same descriptor proof and common rewrite as
 /// compute, with the graphics user/system register layout reserved. Hardware
 /// stage input remapping and draw state remain the backend's responsibility.
 pub fn prepare_graphics(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>) -> Result<Prepared, Refusal> {
+    prepare_graphics_impl(program, descriptors, false)
+}
+
+/// Diagnostic comparison to the existing Vulkan translator, which treats
+/// the PS5 `_a` image sample/gather opcodes as their base forms. The hardware
+/// filtering difference is unknown. The ordinary graphics path preserves the
+/// opcode and refuses when the host decoder cannot interpret it.
+pub fn prepare_graphics_vulkan_compatible(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>) -> Result<Prepared, Refusal> {
+    prepare_graphics_impl(program, descriptors, true)
+}
+
+fn prepare_graphics_impl(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>, sample_a_base_ops: bool) -> Result<Prepared, Refusal> {
     let launch = program.launch;
     let user = u32::from(program.user);
     let reserved_count = match launch.stage {
@@ -168,11 +180,11 @@ pub fn prepare_graphics(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>
         GraphicsStage::Primitive => 32.max(8 + user.next_multiple_of(4) + 4),
     };
     let reserved = (1u128 << reserved_count) - 1;
-    prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors)
+    prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, sample_a_base_ops)
 }
 
 fn prepare_common(words: &[u32], code: &[Inst], plan: &analysis::Plan, code_base: u64, rsrc1: u32,
-                  wave: u8, host: NativeGfx, reserved: u128, descriptors: Descriptors<'_>) -> Result<Prepared, Refusal> {
+                  wave: u8, host: NativeGfx, reserved: u128, descriptors: Descriptors<'_>, sample_a_base_ops: bool) -> Result<Prepared, Refusal> {
     let granule = if wave == 32 { 8 } else { 4 };
     let mut opts = Opts {
         code_base: Some(code_base),
@@ -204,14 +216,39 @@ fn prepare_common(words: &[u32], code: &[Inst], plan: &analysis::Plan, code_base
             )
         }
     };
-    let (common_words, stats) = common_subset_with_image_uses(words, &opts, &buffers, &samplers, &images, reserved)?;
+    let (mut common_words, mut stats) = common_subset_with_image_uses(words, &opts, &buffers, &samplers, &images, reserved)?;
+    if sample_a_base_ops {
+        stats.sample_a_base_ops = normalize_sample_a(&mut common_words)?;
+    }
     let listing = listing(&common_words, code_base, wave)?;
     Ok(Prepared { common_words, listing, stats, decoder_id: listing_decoder_id()? })
+}
+
+fn normalize_sample_a(words: &mut [u32]) -> Result<u32, Refusal> {
+    let mut count = 0;
+    for i in crate::decode_words(words).map_err(|e| Refusal(format!("decode: {}", e.0)))? {
+        if i.enc == crate::Enc::Mimg {
+            let raw_op = (((i.w0 >> 18) & 0x7f) | ((i.w0 & 1) << 7)) as u16;
+            if crate::mimg_base_op(raw_op) != raw_op {
+                words[i.pc as usize / 4] &= !1;
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_a_normalization_changes_only_the_known_extended_opcode() {
+        let mut words = [0xf0940309, 0x0002040d, 0xbf810000];
+        assert_eq!(normalize_sample_a(&mut words).unwrap(), 1);
+        assert_eq!(words, [0xf0940308, 0x0002040d, 0xbf810000]);
+        assert_eq!(normalize_sample_a(&mut words).unwrap(), 0);
+    }
 
     #[test]
     fn graphics_resource_plan_uses_merged_user_base() {
