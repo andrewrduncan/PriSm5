@@ -2641,6 +2641,9 @@ checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 [[package]]
 name = "prism-util"
 version = "0.1.0"
+dependencies = [
+ "parking_lot",
+]
 
 [[package]]
 name = "prism5"
@@ -2666,6 +2669,7 @@ dependencies = [
  "openh264",
  "parking_lot",
  "platform",
+ "prism-util",
  "ps5pkg",
  "rdna",
  "recomp",
