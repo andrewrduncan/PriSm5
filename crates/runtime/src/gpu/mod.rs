@@ -14,6 +14,7 @@ pub mod capture;
 pub mod nan_probe;
 pub mod planes;
 pub mod cp;
+pub mod ircheck;
 pub mod labelhold;
 pub mod pace;
 pub mod desc;
@@ -3124,6 +3125,7 @@ pub mod timeline;
 pub mod titlestamps;
 pub mod replay;
 mod replay_guest;
+pub mod retire;
 pub mod threadcpu;
 
 /// Fast non-cryptographic hashing for maps on the command processors' hot
@@ -4762,7 +4764,7 @@ pub fn status_ex(with_stacks: bool) -> String {
         cp::DROP_CHECKS.each_ref().map(|c| c.load(Ordering::Relaxed)),
         cp::DISPATCHES.load(Ordering::Relaxed),
         cp::ABSURD_SKIPPED.load(Ordering::Relaxed),
-        cp::EOP_INTERRUPTS.load(Ordering::Relaxed),
+        retire::INTERRUPTS.load(Ordering::Relaxed),
         FRAMES.load(Ordering::Relaxed),
         cp::LATCHED.load(Ordering::Relaxed),
         cp::SAMPLER_LATCHED.load(Ordering::Relaxed),

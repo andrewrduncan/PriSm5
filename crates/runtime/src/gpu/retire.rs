@@ -1,0 +1,204 @@
+//! What the guest is told once GPU work is done: end-of-pipe interrupts and flips (ARCH-SPEC §10
+//! B4). The command processor registers each as an item in queue order; the executor reports it
+//! reached (`CompletionSink`) after the work before it and the values it writes, and it happens
+//! here. An item whose work is dropped (a stretch recorded again, a lost batch) is forgotten.
+//!
+//! Label values are not items: later batches are ordered after the CPU's label writes
+//! (`Exec::depend_on`), so the executor performs those itself before it reports anything.
+//!
+//! Items happen on the thread that reports them. `DS_RETIRE_THREAD=1`: on a thread of their own,
+//! in the order reported.
+
+use gpu_backend::{CompletionSink, QueueId};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// RELEASE_MEM's interrupt with its context id.
+    Interrupt { context: u32 },
+    /// A flip reserved when its packet was met (`videoout::reserve_flip`).
+    Flip { ticket: u64 },
+}
+
+/// The end-of-pipe interrupts raised.
+pub static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+
+pub struct Retire {
+    next: AtomicU64,
+    waiting: Mutex<HashMap<(QueueId, u64), Effect>>,
+    perform: fn(QueueId, Effect),
+    thread: Option<Mutex<Sender<(QueueId, Effect)>>>,
+}
+
+impl Retire {
+    fn new(perform: fn(QueueId, Effect), own_thread: bool) -> Self {
+        let thread = own_thread.then(|| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let run = move || {
+                crate::log::set_thread_name("gpu-retire");
+                for (queue, effect) in receive {
+                    perform(queue, effect);
+                }
+            };
+            crate::thread::spawn_host("gpu-retire", 1 << 20, Box::new(run)).expect("gpu retire thread");
+            Mutex::new(send)
+        });
+        Self { next: AtomicU64::new(1), waiting: Mutex::new(HashMap::new()), perform, thread }
+    }
+
+    /// Registers the effect of the packet `queue`'s command processor is at.
+    pub fn item(&'static self, queue: QueueId, effect: Effect) -> Item {
+        let seq = self.next.fetch_add(1, Ordering::Relaxed);
+        self.waiting.lock().insert((queue, seq), effect);
+        Item { retire: self, queue, seq }
+    }
+}
+
+impl CompletionSink for Retire {
+    fn reached(&self, queue: QueueId, item: u64) {
+        // (The sender's lock is held from before the item is taken: items go to the retire thread in
+        // the order they are reported, whichever threads report them.)
+        let thread = self.thread.as_ref().map(|t| t.lock());
+        let Some(effect) = self.waiting.lock().remove(&(queue, item)) else { return };
+        // (Not for a replayed frame, `gpu::replay`: the title is held. Judged now: the replay may be
+        // over when the retire thread gets to it.)
+        if matches!(effect, Effect::Interrupt { .. }) && super::replay::replaying() {
+            return;
+        }
+        match thread {
+            Some(t) => t.send((queue, effect)).expect("the gpu retire thread is gone: guest interrupts and flips would be lost"),
+            None => (self.perform)(queue, effect),
+        }
+    }
+}
+
+/// A registered item, owned by the work it follows. Dropped with that work: it never happens.
+pub struct Item {
+    retire: &'static Retire,
+    queue: QueueId,
+    seq: u64,
+}
+
+impl Item {
+    pub fn reached(self) {
+        self.retire.reached(self.queue, self.seq);
+    }
+}
+
+impl Drop for Item {
+    fn drop(&mut self) {
+        // (Reached: nothing is left to remove.)
+        self.retire.waiting.lock().remove(&(self.queue, self.seq));
+    }
+}
+
+fn perform(queue: QueueId, effect: Effect) {
+    match effect {
+        Effect::Interrupt { context } => {
+            INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+            crate::hle::libs::agcdriver::raise_eop(context, queue.0);
+        }
+        Effect::Flip { ticket } => crate::hle::libs::videoout::commit_flip(ticket),
+    }
+}
+
+/// The front end's sink.
+pub fn sink() -> &'static Retire {
+    static SINK: OnceLock<Retire> = OnceLock::new();
+    SINK.get_or_init(|| Retire::new(perform, std::env::var("DS_RETIRE_THREAD").ok().as_deref() == Some("1")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static SEEN: Mutex<Vec<(u32, Effect)>> = Mutex::new(Vec::new());
+
+    fn seen(queue: QueueId, effect: Effect) {
+        SEEN.lock().push((queue.0, effect));
+    }
+
+    fn of(queue: u32) -> Vec<Effect> {
+        SEEN.lock().iter().filter(|s| s.0 == queue).map(|s| s.1).collect()
+    }
+
+    fn retire(own_thread: bool) -> &'static Retire {
+        Box::leak(Box::new(Retire::new(seen, own_thread)))
+    }
+
+    #[test]
+    fn items_happen_when_reached_and_never_when_dropped() {
+        let (r, q) = (retire(false), QueueId(0x901));
+        let [a, b, c] = [1, 2, 3].map(|context| r.item(q, Effect::Interrupt { context }));
+        assert!(of(q.0).is_empty(), "registered, not reached");
+        a.reached();
+        drop(b);
+        c.reached();
+        assert_eq!(of(q.0), [1, 3].map(|context| Effect::Interrupt { context }));
+        assert!(r.waiting.lock().is_empty());
+        r.reached(q, 1);
+        assert_eq!(of(q.0).len(), 2, "an item happens once");
+    }
+
+    #[test]
+    fn the_retire_thread_keeps_the_order() {
+        let (r, q) = (retire(true), QueueId(0x902));
+        for ticket in 0..100 {
+            r.item(q, Effect::Flip { ticket }).reached();
+        }
+        let t = std::time::Instant::now();
+        while of(q.0).len() < 100 && t.elapsed().as_secs() < 10 {
+            std::thread::yield_now();
+        }
+        assert_eq!(of(q.0), (0..100).map(|ticket| Effect::Flip { ticket }).collect::<Vec<_>>());
+    }
+
+    /// Four threads take turns on one queue's items while each also reports a queue of its own:
+    /// every queue's items happen in the order reported. Every shared item is reported twice at
+    /// once and happens once.
+    #[test]
+    fn reporters_on_several_threads_keep_each_queue_s_order() {
+        const THREADS: u64 = 4;
+        const ITEMS: u64 = 400;
+        for (own_thread, base) in [(false, 0x910), (true, 0x920)] {
+            let (r, shared) = (retire(own_thread), QueueId(base));
+            let items: Vec<Item> = (0..ITEMS).map(|ticket| r.item(shared, Effect::Flip { ticket })).collect();
+            let turn = AtomicU64::new(0);
+            std::thread::scope(|s| {
+                for t in 0..THREADS {
+                    let (items, turn) = (&items, &turn);
+                    s.spawn(move || {
+                        let own = QueueId(base + 1 + t as u32);
+                        for k in 0..ITEMS {
+                            if k % THREADS == t {
+                                while turn.load(Ordering::Acquire) != k {
+                                    std::thread::yield_now();
+                                }
+                                std::thread::scope(|s| {
+                                    s.spawn(|| r.reached(shared, items[k as usize].seq));
+                                    r.reached(shared, items[k as usize].seq);
+                                });
+                                turn.store(k + 1, Ordering::Release);
+                            }
+                            r.item(own, Effect::Interrupt { context: k as u32 }).reached();
+                        }
+                    });
+                }
+            });
+            let t = std::time::Instant::now();
+            while (0..=THREADS as u32).any(|q| of(base + q).len() < ITEMS as usize) && t.elapsed().as_secs() < 10 {
+                std::thread::yield_now();
+            }
+            assert_eq!(of(base), (0..ITEMS).map(|ticket| Effect::Flip { ticket }).collect::<Vec<_>>());
+            for q in 1..=THREADS as u32 {
+                assert_eq!(of(base + q), (0..ITEMS).map(|k| Effect::Interrupt { context: k as u32 }).collect::<Vec<_>>());
+            }
+            drop(items);
+            assert!(r.waiting.lock().is_empty());
+        }
+    }
+}
