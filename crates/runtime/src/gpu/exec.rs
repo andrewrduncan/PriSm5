@@ -17,7 +17,6 @@ use super::cp::{Cp, Space};
 use super::planes::ImageClear;
 use super::shaders::{self, Prepared, Resolved};
 use super::verify;
-#[cfg(gpu_vulkan)]
 use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
@@ -3731,11 +3730,8 @@ fn import_cap() -> usize {
     let fixed = *CAP.get_or_init(|| std::env::var("DS_IMPORT_MAX").ok().and_then(|v| v.trim().parse().ok()));
     // (Windows sharing dma-buf chunks share their memory objects: the count of windows is no
     // longer the count of buffers in each submission, `dmabuf::chunk_bytes`.)
-    #[cfg(gpu_vulkan)]
     let default = super::vk::hostmem::default_import_cap();
     // (Metal imports guest memory as no-copy buffers a submission does not list: no cap.)
-    #[cfg(gpu_metal)]
-    let default = 0;
     fixed.unwrap_or(default)
 }
 
@@ -3753,9 +3749,9 @@ pub static COUNT_EVICTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 fn import_trim_flips() -> u32 {
     static F: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let set = *F.get_or_init(|| std::env::var("DS_IMPORT_TRIM").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|f| if f == 0 { 0 } else { f.max(EVICT_COLD_FLIPS) }));
-    #[cfg(all(gpu_vulkan, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     let aged = || if super::vk::hostmem::dmabuf::active() { flips_in(TRIM_SECS).map_or(0, |f| (f as u32).max(EVICT_COLD_FLIPS)) } else { 0 };
-    #[cfg(not(all(gpu_vulkan, target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
     let aged = || 0;
     set.unwrap_or_else(aged)
 }
@@ -3792,7 +3788,7 @@ fn note_trim_reimport(base: u64, end: u64, took: std::time::Duration) {
 /// out a step at a time and holds up this thread). On machines with memory to spare they stay, as
 /// pages made again at the next use cost a recording thread ~21 ms per 256 MiB (MB-15).
 fn give_back_guest() {
-    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    #[cfg(target_os = "linux")]
     {
         // Host-pointer imports are not tracked in the dma-buf pin lists.
         if !super::vk::try_ctx().is_some_and(|c| c.hostmem) {
@@ -5810,7 +5806,6 @@ pub fn pipeline_test(capture: &str) -> i32 {
 /// before), and one descriptor set bound; the dispatches are recorded, not
 /// executed. The shader: the given one, else the buffers-only compute
 /// shader with the most bindings. (Vulkan only: push descriptors are what it measures.)
-#[cfg(gpu_vulkan)]
 pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
     if let Err(e) = crate::gpu::hal::init() {
         crate::error!("record bench: Vulkan: {e}");
@@ -6224,13 +6219,8 @@ fn eop_marker() -> bool {
     super::tune::eop_marker() && eop_marker_device()
 }
 
-#[cfg(gpu_vulkan)]
 fn eop_marker_device() -> bool {
     super::vk::ctx().marker.is_some()
-}
-#[cfg(not(gpu_vulkan))]
-fn eop_marker_device() -> bool {
-    false
 }
 
 fn lazy_barriers() -> bool {
@@ -6670,9 +6660,9 @@ static LAST_MAIN_SUBMITTED: AtomicU64 = AtomicU64::new(0);
 
 /// The status line of the card's clock (`vk::clocks`; Linux).
 fn clock_line() -> String {
-    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    #[cfg(target_os = "linux")]
     return super::vk::clocks::status();
-    #[cfg(not(all(target_os = "linux", gpu_vulkan)))]
+    #[cfg(not(target_os = "linux"))]
     String::new()
 }
 
@@ -9038,7 +9028,7 @@ fn shadow_writes() -> bool {
     *ON.get_or_init(|| match std::env::var("DS_GPU_SHADOW").ok().as_deref() {
         Some("0") => false,
         Some(_) => true,
-        None => !cfg!(gpu_metal),
+        None => true,
     })
 }
 
@@ -23220,10 +23210,7 @@ impl Exec {
             if eop_marker() && !after_scatter && !self.since_draws && (1..=2).contains(&data.len()) && from.is_none() && !super::zk::clears(a, bytes) {
                 for (b, at) in [Some((buffer, a - start)), fe2_mirror].into_iter().flatten() {
                     for (k, &v) in data.iter().enumerate().rev() {
-                        #[cfg(gpu_vulkan)]
                         super::vk::defer::write_marker(cmd, b, at + 4 * k as u64, v);
-                        #[cfg(not(gpu_vulkan))]
-                        let _ = (cmd, b, at, k, v);
                     }
                 }
                 EOP_LIGHT[1].fetch_add(1, Ordering::Relaxed);

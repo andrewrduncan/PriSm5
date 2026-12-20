@@ -197,19 +197,12 @@ pub fn graphics_items() -> Vec<Item> {
         },
         toggle("Bloom", "Bloom", "The glow around bright lights.", true),
         toggle("Vignette", "Vignette", "The darkening toward the image's edges.", true),
-        #[cfg(all(unix, not(gpu_metal)))]
+        #[cfg(unix)]
         Item {
             id: s("FrameGeneration"),
             label: s("Frame Generation (Experimental)"),
             tooltip: s("FSR3 inserts an intermediate frame at native resolution. Adds latency. Requires the optional Linux FSR3 library and a restart after installing it."),
             kind: ItemKind::Choice(vec![s("Off"), s("FSR3 2x")], 0),
-        },
-        #[cfg(gpu_metal)]
-        Item {
-            id: s("FrameGeneration"),
-            label: s("Frame Generation"),
-            tooltip: s("MetalFX inserts an interpolated frame between the game's frames: about twice the frames on screen for about a tenth of the game's frame rate. Controls respond at the game's own rate."),
-            kind: ItemKind::Choice(vec![s("Off"), s("MetalFX 2x")], FG_DEFAULT),
         },
         #[cfg(windows)]
         Item {
@@ -724,7 +717,7 @@ mod frame_generation_tests {
     /// Linux keeps its FSR3 row whatever the Streamline side says (`gpu::framegen`; the 0.1.10
     /// merge's filter hid it, and the bench replays ran without frame generation).
     #[test]
-    #[cfg(all(unix, not(gpu_metal)))]
+    #[cfg(unix)]
     fn linux_keeps_its_fsr3_row() {
         let rows: Vec<_> = super::graphics_items().into_iter().filter(|i| i.id == "FrameGeneration").collect();
         assert_eq!(rows.len(), 1);

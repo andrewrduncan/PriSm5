@@ -1,0 +1,10 @@
+[package]
+name = "prism-util"
+version = "0.1.0"
+description = "PriSm5's small shared utilities: logging macros, timeline marks, tune switches (ARCH-SPEC A4)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]

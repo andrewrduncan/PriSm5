@@ -619,7 +619,6 @@ pub fn read_archive_into(path: &str, a: &Archive, node: u32, buf: &mut [u8], off
 /// The GPU decoder is only eligible for whole GDeflate blocks in large
 /// APR reads. Plain reads and v1/zstd-only ranges use the original CPU path.
 fn archive_gpu_eligible(a: &Archive, node: u32, off: u64, len: usize) -> bool {
-    #[cfg(gpu_vulkan)]
     if len >= 2 * 1024 * 1024 && crate::gpu::vk::gdeflate::enabled() {
         if let Archive::Zar(zar) = a {
             return zar.has_gdeflate_blocks(node, off, len);
@@ -632,7 +631,6 @@ fn archive_gpu_eligible(a: &Archive, node: u32, off: u64, len: usize) -> bool {
 /// APR read into private, initialized host storage. Both read-ahead and
 /// direct GPU reads use this choice. The guest pages are untouched here.
 pub fn read_archive_apr_host(a: &Archive, node: u32, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
-    #[cfg(gpu_vulkan)]
     if archive_gpu_eligible(a, node, off, buf.len()) {
         if let Archive::Zar(zar) = a {
             return zar.read_at_with_gdeflate(node, off, buf, Some(&crate::gpu::vk::gdeflate::decode));

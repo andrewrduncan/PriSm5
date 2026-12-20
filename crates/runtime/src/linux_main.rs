@@ -251,13 +251,7 @@ fn run() -> Result<(), String> {
             let game = dsconfig::game::check(app).map_err(|e| e.to_string())?;
             platform::files::protect_game(&game.app).map_err(|e| e.to_string())?;
         }
-        #[cfg(gpu_vulkan)]
         gpu::scatter_check::run(&input, &output)?;
-        #[cfg(gpu_metal)]
-        let _ = (input, output);
-        #[cfg(gpu_metal)]
-        return Err("--scatter-check is a Vulkan driver test".into());
-        #[cfg(gpu_vulkan)]
         return Ok(());
     }
     if platform_check {
@@ -419,7 +413,6 @@ fn run() -> Result<(), String> {
         start_freeze_watch();
         if !offscreen { gpu::present::init("PriSm5 - Demon's Souls")?; }
         else {
-            #[cfg(gpu_vulkan)]
             {
             let c = gpu::vk::ctx();
             // Exercise the real SDL surface without creating/acquiring a swapchain. Hidden
@@ -451,13 +444,8 @@ fn run() -> Result<(), String> {
     if conformance {
         shutdown(gpu::rundispatch::conformance());
     }
-    #[cfg(gpu_vulkan)]
     if dispatch_bench {
         shutdown(gpu::dispbench::run());
-    }
-    #[cfg(not(gpu_vulkan))]
-    if dispatch_bench {
-        return Err("--dispatch-bench needs the Vulkan build".into());
     }
     if let Some(rounds) = bvh_check {
         shutdown(gpu::rundispatch::bvh_check(rounds));
@@ -533,7 +521,6 @@ fn run() -> Result<(), String> {
                 if let Some(l) = session_stalled() { warn!("{l}"); }
                 info!("Linux GPU snapshot:\n{}\n{}\n{}\n{}\n{}", gpu::status_ex(false), gpu::track::status(), gpu::resident::status(), gpu::fe2::status(), gpu::present::stats_line());
                 info!("{}", gpu::resident::linux_fault_timing());
-                #[cfg(gpu_vulkan)]
                 if let Some(l) = gpu::vk::combined_line() { info!("{l}"); }
                 if hosted::on() { info!("{}", hosted::status()); }
                 info!("{}", platform::write_watch::status());
@@ -626,7 +613,6 @@ fn run() -> Result<(), String> {
         if seconds != watch_second {
             watch_second = seconds;
             crate::gtawatch::tick();
-            #[cfg(gpu_vulkan)]
             gpu::vk::clocks::follow();
         }
         if seconds / heartbeat_period > reported {

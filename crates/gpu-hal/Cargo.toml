@@ -1,0 +1,13 @@
+[package]
+name = "gpu-hal"
+version = "0.1.0"
+description = "Today's gpu::hal types and command layer, used by backend-vulkan (ARCH-SPEC A4)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# Added as code moves in (an empty crate's dependencies are warned unused). Intended, per
+# ARCH-SPEC §2 and checked by tools/check-crate-deps.py once present:
+# prism-util = { path = "../prism-util" }

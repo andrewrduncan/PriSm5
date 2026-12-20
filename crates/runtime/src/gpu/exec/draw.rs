@@ -383,25 +383,10 @@ impl DynCache {
     }
 }
 
-/// Records a draw's state, then the depth/stencil clear it asked for; true: the draw is the clear
-/// alone (nothing more to record). Metal takes the whole block when it changed and applies it its
-/// own way.
-#[cfg(gpu_metal)]
-fn emit_state(cmd: hal::CmdBuffer, dc: &mut DynCache, st: &hal::DrawState, clear: Option<hal::ClearAttachment>, no_colors: bool) -> bool {
-    if dc.state.as_ref() != Some(st) {
-        hal::Cmd::raw(cmd).draw_state(st);
-        dc.state = Some(*st);
-    }
-    if let Some(ca) = clear {
-        hal::Cmd::raw(cmd).clear_attachments(&[ca], &[st.scissor]);
-        return no_colors;
-    }
-    false
-}
 
-/// Vulkan: the dynamic-state setters, each only when its value changed (`DynCache`), in the
-/// order the core always recorded them.
-#[cfg(not(gpu_metal))]
+/// Records a draw's state, then the depth/stencil clear it asked for; true: the draw is the clear
+/// alone (nothing more to record). The dynamic-state setters, each only when its value changed
+/// (`DynCache`), in the order the core always recorded them.
 fn emit_state(cmd: hal::CmdBuffer, dc: &mut DynCache, st: &hal::DrawState, clear: Option<hal::ClearAttachment>, no_colors: bool) -> bool {
     let vp = st.viewport;
     let vpw = [vp.x.to_bits(), vp.y.to_bits(), vp.width.to_bits(), vp.height.to_bits(), vp.min_depth.to_bits(), vp.max_depth.to_bits()];
