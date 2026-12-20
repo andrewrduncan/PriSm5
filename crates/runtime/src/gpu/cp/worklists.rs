@@ -165,6 +165,11 @@ impl Cp {
         self.exec.as_ref().map_or(0, |e| e.last_submitted())
     }
 
+    /// Writes the stale parts of guest [a, a+bytes) back from their homes and waits for that.
+    pub(in crate::gpu) fn write_back(&mut self, a: u64, bytes: u64) {
+        if let Some(e) = self.exec.as_mut() { e.flush_if_writes(&[(a, bytes)]); }
+    }
+
     /// Test a front-end memory barrier without speculative recording. A satisfied submitted
     /// promise orders this queue's subsequent GPU work through the existing Exec dependency.
     pub(in crate::gpu) fn work_wait_satisfied(&mut self, wait: &WaitCond) -> bool {

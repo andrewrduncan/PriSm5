@@ -64,6 +64,9 @@ impl super::shaders::RegRead for View<'_> {
 }
 
 impl Host for Guest {
+    fn entering(&self, r: Range) {
+        self.backend.make_current(self.queue, GuestRange { start: r.start, size: r.bytes }, true);
+    }
     fn readable(&self, r: Range) -> bool {
         cp::guest_readable(r.start, r.bytes)
     }
@@ -72,7 +75,9 @@ impl Host for Guest {
         unsafe { std::ptr::read_volatile(at as *const u32) }
     }
     fn pending(&self, r: Range) -> bool {
-        self.backend.pending_writer(GuestRange { start: r.start, size: r.bytes }).is_some()
+        let range = GuestRange { start: r.start, size: r.bytes };
+        self.backend.make_current(self.queue, range, false);
+        self.backend.pending_writer(range).is_some()
     }
     fn shaders_write(&self, _: &WorkList, _: Range) -> bool {
         // (What a shader writes is known only once the backend has read its descriptors.)

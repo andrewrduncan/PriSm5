@@ -3794,6 +3794,11 @@ fn worker(q: &'static Queue, name: &str) {
 
 /// The queue's thread on the front end's own path (`front`).
 fn walk_worker(q: &'static Queue, name: &str) {
+    // (The Vulkan consumer records on this thread: what its immediate path sets for it.)
+    if q.id == GFX || forward::compute_reads() {
+        forward::enable_here();
+    }
+    shaders::set_compute_queue(q.id != GFX);
     if q.id == GFX {
         prio::set_main();
     } else {

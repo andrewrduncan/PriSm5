@@ -99,6 +99,9 @@ pub enum Item {
 
 /// The walk's view of the process: guest memory, the backend's answers, and where lists go.
 pub trait Host {
+    /// The walk reads command words from `r` next: a backend that keeps newer contents elsewhere
+    /// (video memory) puts them back first (`Backend::make_current`).
+    fn entering(&self, r: Range);
     fn readable(&self, r: Range) -> bool;
     /// A word of readable guest memory.
     fn word(&self, at: u64) -> u32;
@@ -136,6 +139,7 @@ struct Buffer {
 impl Buffer {
     fn new<H: Host>(host: &H, address: u64, words: u32) -> Self {
         let bytes = 4 * u64::from(words);
+        host.entering(Range { start: address, bytes });
         let small = words <= PREFETCH && host.readable(Range { start: address, bytes });
         let mut copy = Vec::new();
         if small {
@@ -510,6 +514,7 @@ mod tests {
         items: u64,
         lists: Vec<(WorkList, Seal)>,
         problems: Vec<Problem>,
+        entered: std::cell::RefCell<Vec<Range>>,
     }
 
     impl Fake {
@@ -524,6 +529,9 @@ mod tests {
     }
 
     impl Host for Fake {
+        fn entering(&self, r: Range) {
+            self.entered.borrow_mut().push(r);
+        }
         fn readable(&self, r: Range) -> bool {
             r.start >= 0x1000 && r.start + r.bytes < 1 << 32
         }
@@ -713,6 +721,9 @@ mod tests {
         h.pending.clear();
         assert_eq!(w.run(&mut h), Walked::Done);
         assert_eq!(h.seals(), [(1, Seal::Branch), (2, Seal::BufferEnd)]);
+        // (Announced before its words are read: the submitted buffer, then the target.)
+        assert_eq!(h.entered.borrow().len(), 2);
+        assert_eq!(h.entered.borrow()[1], target);
     }
 
     /// A register an indirect draw writes is unknown in the next list as well, until it is set.
@@ -882,6 +893,7 @@ mod tests {
     fn walk_cost() {
         struct Flat(Vec<u32>, Option<WorkList>, usize, usize);
         impl Host for Flat {
+            fn entering(&self, _: Range) {}
             fn readable(&self, r: Range) -> bool {
                 r.start >= A && r.start + r.bytes <= A + 4 * self.0.len() as u64
             }

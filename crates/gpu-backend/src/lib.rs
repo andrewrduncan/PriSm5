@@ -187,6 +187,10 @@ pub trait Backend: Send + Sync {
     fn submit(&self, q: QueueId, list: WorkList) -> Ticket;
     fn satisfied(&self, q: QueueId, cond: &WaitCond) -> bool;
     fn pending_writer(&self, range: GuestRange) -> Option<TicketSet>;
+    /// The front end of `q` reads `range` next, as command words or as data: contents the backend
+    /// keeps elsewhere are in guest memory on return. May block. (Writes still to come are
+    /// `pending_writer`'s.)
+    fn make_current(&self, q: QueueId, range: GuestRange, commands: bool);
     fn done(&self, t: Ticket) -> bool;
     fn wait(&self, t: Ticket, timeout: Duration) -> WaitResult;
     fn present(&self, flip: &FlipItem, after: Ticket) -> PresentResult;

@@ -107,6 +107,15 @@ impl Backend for VulkanBackend {
         Some(tickets)
     }
 
+    fn make_current(&self, q: QueueId, range: GuestRange, commands: bool) {
+        if range.size == 0 { return; }
+        // (As `Cp::before_fetch`: no home is made over pages that hold commands.)
+        if commands { super::homes::note_cp_code(range.start, range.size); }
+        if super::homes::any_stale(&[(range.start, range.size)]) {
+            self.queue(q).lock().write_back(range.start, range.size);
+        }
+    }
+
     fn done(&self, t: Ticket) -> bool {
         exec::completed_seq() >= t.seq || exec::DEVICE_LOST.load(Ordering::Acquire)
     }
