@@ -11,7 +11,7 @@
 //! and memory, and the encoder for a host only has to re-encode, not to rewrite.
 //!
 //! Temporaries are VGPRs above the highest the program names. Indexed VGPR addressing needs
-//! allocation metadata and is refused. A program the rewrites cannot keep exact is refused with its reason: it stays on
+//! allocation metadata and a proved small M0 value set. A program the rewrites cannot keep exact is refused with its reason: it stays on
 //! the Vulkan engine.
 
 use crate::{bits, Enc, Ext, Inst, OP_LITERAL, OP_VCC_LO, OP_VGPR0};
@@ -45,6 +45,8 @@ pub struct Stats {
     pub sdwa_halves: u32,
     /// `s_swappc_b64` calls (kept: their targets come from the user data).
     pub calls: u32,
+    /// Relative VGPR moves rewritten to direct, proved register selections.
+    pub relative_moves: u32,
     /// Jumps through a register to a known place in the code, made branches.
     pub static_jumps: u32,
     /// The first VGPR above the rewritten code's (its own and the temporaries).
@@ -143,6 +145,10 @@ fn touches_vgpr(i: &Inst, v: u16) -> bool {
 /// The mask excludes special registers and SCC. An inserted sequence must preserve SCC separately.
 /// Only standalone compute programs with complete direct control flow are supported.
 pub fn scratch_sgprs_before(code: &[Inst], pcs: &[u32]) -> Result<crate::HashMap<u32, u128>, Refusal> {
+    scratch_sgprs_before_with_relative(code, pcs, &crate::HashSet::default())
+}
+
+fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relative: &crate::HashSet<u32>) -> Result<crate::HashMap<u32, u128>, Refusal> {
     const GENERAL: u128 = (1u128 << OP_VCC_LO) - 1;
     let known_pcs: crate::HashSet<u32> = code.iter().map(|i| i.pc).collect();
     let end = code.last().map_or(0, |i| i.pc + 4 * i.len as u32);
@@ -166,9 +172,15 @@ pub fn scratch_sgprs_before(code: &[Inst], pcs: &[u32]) -> Result<crate::HashMap
         let name = i.base_name().unwrap_or("");
         // Reuse the existing conservative operand analysis. Additional ranges cover scalar
         // buffer descriptors, pair-valued VALU operands and conditional scalar destinations.
-        let mut read = (0..OP_VCC_LO).fold(0u128, |mask, r| {
-            mask | ((crate::wavered::reads_sgpr(i, r) as u128) << r)
-        });
+        let mut read = if proven_relative.contains(&i.pc) {
+            // The proved VOP1 move addresses VGPRs through M0, never SGPR
+            // arrays. Its only possible ordinary scalar read is fixed SRC0.
+            range(i.src(0), 1)
+        } else {
+            (0..OP_VCC_LO).fold(0u128, |mask, r| {
+                mask | ((crate::wavered::reads_sgpr(i, r) as u128) << r)
+            })
+        };
         match i.enc {
             Enc::Smem => read |= range(i.smem_sbase(), 4),
             Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
@@ -256,6 +268,9 @@ pub struct Opts {
     /// Convert current T# FORMAT within a proved linear image layout and format class.
     /// Atomic image uses still require the singleton R32_UINT class.
     pub dynamic_image_formats: bool,
+    /// Actual entry VGPR allocation in addressable registers (at most 256).
+    /// Required for bounded relative VGPR moves. Scratch starts above it.
+    pub guest_vgprs: Option<u16>,
 }
 
 /// The VGPR after the highest `words` name.
@@ -271,6 +286,96 @@ fn require_direct_vgprs(code: &[Inst]) -> Result<(), Refusal> {
         return Err(Refusal(format!("{:#x}: indexed VGPR allocation is unknown", i.pc)));
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct RelativeMove {
+    m0: u32,
+    dst: u16,
+    src: u16,
+}
+
+/// Only admit relative access when the existing M0 analysis proves all possible
+/// values and every addressed register is inside the guest's actual allocation.
+fn relative_moves(code: &[Inst], opts: &Opts) -> Result<crate::HashMap<u32, Vec<RelativeMove>>, Refusal> {
+    let relative: Vec<_> = code.iter().filter(|i| i.base_name().is_some_and(|n| n.starts_with("v_movrel"))).collect();
+    if relative.is_empty() {
+        return Ok(crate::HashMap::default());
+    }
+    let Some(allocation) = opts.guest_vgprs.filter(|&n| n > 0 && n <= 256) else {
+        return Err(Refusal(format!("{:#x}: indexed VGPR allocation is unknown", relative[0].pc)));
+    };
+    if opts.calls || highest_vgpr(code).is_some_and(|v| v >= allocation) {
+        return Err(Refusal("relative VGPR allocation does not cover the program".into()));
+    }
+    let sets = crate::translate::relative::m0_sets(code).ok_or_else(|| Refusal("relative VGPR index set is unproved".into()))?;
+    let mut result = crate::HashMap::default();
+    for i in relative {
+        let name = i.base_name().unwrap_or("");
+        let source_relative = name == "v_movrels_b32";
+        if !matches!(name, "v_movrels_b32" | "v_movreld_b32") || i.enc != Enc::Vop1 || !matches!(i.ext, Ext::None) {
+            return Err(Refusal(format!("{:#x}: unsupported relative move form", i.pc)));
+        }
+        let src = i.src(0);
+        if source_relative && src < OP_VGPR0 {
+            return Err(Refusal(format!("{:#x}: relative source is not a VGPR", i.pc)));
+        }
+        let values = sets.get(&i.pc).filter(|v| !v.is_empty()).ok_or_else(|| Refusal(format!("{:#x}: relative VGPR index set is unproved", i.pc)))?;
+        let mut moves = Vec::with_capacity(values.len());
+        for &m0 in values {
+            if m0 >= allocation as u32 {
+                return Err(Refusal(format!("{:#x}: relative VGPR index exceeds allocation", i.pc)));
+            }
+            let dst = i.vdst() as u32 + if source_relative { 0 } else { m0 };
+            let source = src as u32 + if source_relative { m0 } else { 0 };
+            if dst >= allocation as u32 || source_relative && source >= OP_VGPR0 as u32 + allocation as u32 {
+                return Err(Refusal(format!("{:#x}: relative VGPR index exceeds allocation", i.pc)));
+            }
+            moves.push(RelativeMove { m0, dst: dst as u16, src: source as u16 });
+        }
+        result.insert(i.pc, moves);
+    }
+    Ok(result)
+}
+
+/// M0 is wave-uniform. Dispatch a proved small set of values via scalar branches
+/// and ordinary vector moves, so the host's hazard passes see every real VGPR.
+fn relative_move(i: &Inst, moves: &[RelativeMove], mut free: u128) -> Result<Vec<u32>, Refusal> {
+    use crate::asm::Src::{Code, I, L, S};
+    let mut a = crate::asm::Asm::new();
+    let emit_move = |a: &mut crate::asm::Asm, mv: RelativeMove, saved_scc: Option<u16>| {
+        let src = match (mv.src, saved_scc) {
+            (OP_LITERAL, _) => L(i.lit.unwrap()),
+            (crate::OP_SCC, Some(reg)) => S(reg),
+            (src, _) => Code(src),
+        };
+        a.vop1("v_mov_b32", mv.dst, src);
+    };
+    if moves.len() == 1 {
+        emit_move(&mut a, moves[0], None);
+        return Ok(a.words());
+    }
+    let saved_scc = take_sgprs(&mut free, 1, 1).ok_or_else(|| Refusal(format!("{:#x}: no scalar scratch for relative move", i.pc)))?;
+    a.sop2("s_cselect_b32", saved_scc, I(1), I(0));
+    let mut exits = Vec::new();
+    for &mv in &moves[..moves.len() - 1] {
+        a.sopc("s_cmp_eq_u32", Code(crate::OP_M0), I(mv.m0 as i32));
+        let mut selected = crate::asm::Asm::new();
+        emit_move(&mut selected, mv, Some(saved_scc));
+        let selected = selected.words();
+        a.sopp("s_cbranch_scc0", selected.len() as u16 + 1);
+        a.raw(&selected);
+        exits.push(a.words().len());
+        a.sopp("s_branch", 0);
+    }
+    emit_move(&mut a, *moves.last().unwrap(), Some(saved_scc));
+    let restore = a.words().len();
+    a.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
+    let mut words = a.words();
+    for at in exits {
+        words[at] |= (restore - at - 1) as u32;
+    }
+    Ok(words)
 }
 
 /// Take an aligned group of dead general-purpose SGPRs from a scratch mask.
@@ -589,7 +694,7 @@ pub fn common_subset_with_image_uses(
 ) -> Result<(Vec<u32>, Stats), Refusal> {
     let code_base = opts.code_base;
     let code = crate::decode_program(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
-    require_direct_vgprs(&code)?;
+    let relative = relative_moves(&code, opts)?;
     let has_mad = code.iter().any(|i| is_mul_add(i.base_name().unwrap_or("")));
     if has_mad && !opts.float_mode.is_some_and(|mode| mode & 0x30 == 0) {
         return Err(Refusal("unfused MAD lowering requires proved f32 input/output FTZ".into()));
@@ -620,13 +725,13 @@ pub fn common_subset_with_image_uses(
     if bvh_pcs.iter().any(|pc| shim_uses.contains_key(pc) || sampler_uses.contains_key(pc) || image_uses.contains_key(pc)) {
         return Err(Refusal("BVH resource cannot use an ordinary descriptor shim".into()));
     }
-    let scratch = if shims.is_empty() && samplers.is_empty() && images.is_empty() && bvh_pcs.is_empty() {
+    let scratch = if shims.is_empty() && samplers.is_empty() && images.is_empty() && bvh_pcs.is_empty() && relative.is_empty() {
         crate::HashMap::default()
     } else {
-        let mut pcs: Vec<_> = shim_uses.keys().chain(sampler_uses.keys()).chain(image_uses.keys()).copied().chain(bvh_pcs.iter().copied()).collect();
+        let mut pcs: Vec<_> = shim_uses.keys().chain(sampler_uses.keys()).chain(image_uses.keys()).chain(relative.keys()).copied().chain(bvh_pcs.iter().copied()).collect();
         pcs.sort_unstable();
         pcs.dedup();
-        let masks = scratch_sgprs_before(&code, &pcs)?;
+        let masks = scratch_sgprs_before_with_relative(&code, &pcs, &relative.keys().copied().collect())?;
         if masks.len() != pcs.len() {
             return Err(Refusal("descriptor shim PC outside the program".into()));
         }
@@ -637,7 +742,7 @@ pub fn common_subset_with_image_uses(
     let static_jumps: crate::HashMap<u32, u32> = crate::pcflow::PcFlow::of(&code).map(|f| f.static_jumps.into_iter().collect()).unwrap_or_default();
     let wanted = |i: &Inst| {
         let name = i.base_name().unwrap_or("");
-        matches!(i.ext, Ext::Sdwa(_)) || is_bvh_use(i) || is_mul_add(name) || name.starts_with("s_cmpk_") || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc) || image_uses.contains_key(&i.pc)
+        matches!(i.ext, Ext::Sdwa(_)) || is_bvh_use(i) || is_mul_add(name) || name.starts_with("s_cmpk_") || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc) || image_uses.contains_key(&i.pc) || relative.contains_key(&i.pc)
     };
     if !code.iter().any(wanted) && !code.iter().any(crate::pcflow::is_pc_op) {
         st.out_insts = st.insts;
@@ -681,7 +786,7 @@ pub fn common_subset_with_image_uses(
     if code_base.is_none() && code.iter().any(|i| i.base_name() == Some("s_getpc_b64")) {
         return Err(Refusal("s_getpc_b64 without the program's address".into()));
     }
-    let own_top = highest_vgpr(&code).map_or(0, |v| v + 1);
+    let own_top = if relative.is_empty() { highest_vgpr(&code).map_or(0, |v| v + 1) } else { opts.guest_vgprs.unwrap() };
     let top = opts.temps_from.map_or(own_top, |t| t.max(own_top));
     if top + 4 > 256 {
         let at = code.iter().find(|i| own_top > 0 && touches_vgpr(i, own_top - 1)).map_or(String::new(), |i| format!(" (v{} at {:#x}, {})", own_top - 1, i.pc, i.base_name().unwrap_or("?")));
@@ -717,6 +822,13 @@ pub fn common_subset_with_image_uses(
         }
         let mut out: Vec<u32> = Vec::new();
         let mut n_out = 0u32;
+        if let Some(moves) = relative.get(&i.pc) {
+            let rewritten = relative_move(i, moves, scratch[&i.pc] & !reserved_sgprs)?;
+            st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("relative move decode: {}", e.0)))?.len() as u32;
+            st.relative_moves += 1;
+            chunks.push(rewritten);
+            continue;
+        }
         if is_bvh_use(i) {
             let mut rewritten = bvh_shim(i, &raw, scratch[&i.pc] & !reserved_sgprs)?;
             let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
@@ -1071,6 +1183,68 @@ mod tests {
             let (s, _) = run_code(&code, 1, 0, vec![(guest as u32) << 12 | 0x30000204]);
             assert_eq!(s[host], host_vsharp_format(guest).unwrap_or(0) << 12, "format {guest}");
         }
+    }
+
+    #[test]
+    fn proved_relative_vgpr_moves_preserve_registers_and_scc() {
+        use crate::asm::Src::{Code, I, S, V};
+        let mut a = Asm::new();
+        for v in 4..8 {
+            a.vop1("v_mov_b32", v, I(v as i32 + 10));
+        }
+        a.sop2("s_and_b32", crate::OP_M0, S(0), I(3));
+        a.sopc("s_cmp_eq_u32", S(1), I(1));
+        a.vop1("v_movrels_b32", 8, V(4));
+        a.vop1("v_movreld_b32", 12, V(8));
+        a.vop1("v_movreld_b32", 16, Code(crate::OP_SCC));
+        a.sop2("s_cselect_b32", 2, I(1), I(0));
+        a.end();
+        let words = a.words();
+        let guest = crate::decode_program(&words).unwrap();
+        let opts = Opts { guest_vgprs: Some(20), ..Opts::default() };
+        let (out, stats) = common_subset_with(&words, &opts).unwrap();
+        assert_eq!(stats.relative_moves, 3);
+        let host = crate::decode_program(&out).unwrap();
+        assert!(host.iter().all(|i| !i.base_name().is_some_and(|n| n.starts_with("v_movrel"))));
+        for index in 0..4 {
+            for scc in 0..2 {
+                let user = vec![index, scc];
+                let (gs, gv) = run_code(&guest, 20, 0, user.clone());
+                let (hs, hv) = run_code(&host, 20, 0, user);
+                assert_eq!(gv, hv, "index {index}");
+                assert_eq!(gs[2], hs[2], "index {index}, SCC {scc}");
+            }
+        }
+        assert!(common_subset_with(&words, &Opts { guest_vgprs: Some(15), ..opts }).is_err());
+
+        let mut unknown = Asm::new();
+        unknown.sop1("s_mov_b32", crate::OP_M0, S(0));
+        unknown.vop1("v_movrels_b32", 1, V(0));
+        unknown.end();
+        assert!(common_subset_with(&unknown.words(), &opts).is_err());
+
+        let mut entry_loop = Asm::new();
+        entry_loop.vop1("v_movrels_b32", 1, V(0));
+        entry_loop.sop1("s_mov_b32", crate::OP_M0, I(2));
+        entry_loop.sopp("s_branch", (-3i16) as u16);
+        entry_loop.end();
+        assert!(common_subset_with(&entry_loop.words(), &opts).is_err());
+
+        let mut out_of_range = Asm::new();
+        out_of_range.sop1("s_mov_b32", crate::OP_M0, I(20));
+        out_of_range.vop1("v_movrels_b32", 1, V(0));
+        out_of_range.end();
+        assert!(common_subset_with(&out_of_range.words(), &opts).is_err());
+
+        let mut constant = Asm::new();
+        constant.sop1("s_mov_b32", crate::OP_M0, I(2));
+        constant.vop1("v_mov_b32", 2, I(42));
+        constant.vop1("v_movrels_b32", 1, V(0));
+        constant.sopc("s_cmp_eq_u32", Code(crate::OP_M0), I(2));
+        constant.end();
+        let (out, s) = common_subset_with(&constant.words(), &opts).unwrap();
+        assert_eq!(s.relative_moves, 1);
+        assert_eq!(run(&constant.words(), 16), run(&out, 16));
     }
 
     #[test]
