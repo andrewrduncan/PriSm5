@@ -75,54 +75,18 @@ pub const PROT_CPU_EXEC: u32 = 0x4;
 pub const PROT_GPU_READ: u32 = 0x10;
 pub const PROT_GPU_WRITE: u32 = 0x20;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VmaKind {
-    Reserved,
-    Direct,
-    Flexible,
-    Module,
-    Internal,
-}
+pub use ::platform::guestmem::{DmemBlock, Vma, VmaKind};
 
-#[derive(Clone, Debug)]
-pub struct Vma {
-    pub start: u64,
-    pub size: u64,
-    pub kind: VmaKind,
-    pub prot: u32,
-    pub phys: u64,
-    pub mtype: i32,
-    pub name: String,
-    /// Section-backed memory (`sections`): the alias slots holding alias
-    /// views of its pages that it references (bit per slot: the slot its
-    /// mapping took, and slots `bridge_aliases` added) and, for memory other
-    /// than direct, its offset in the anonymous section.
-    pub slots: u8,
-    pub off: u64,
-    /// The flip it was mapped at (diagnostics; its pieces keep it).
-    pub born: u64,
-}
 /// The anonymous section's size (`sections`): flexible memory, modules and
 /// runtime-owned guest memory.
 const ANON_SIZE: u64 = 4 << 30;
-
-impl Vma {
-    pub fn end(&self) -> u64 {
-        self.start + self.size
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct DmemBlock {
-    pub size: u64,
-    pub mtype: i32,
-}
 
 pub struct MemState {
     pub vmas: BTreeMap<u64, Vma>,
     pub dmem: BTreeMap<u64, DmemBlock>,
     pub flexible_used: u64,
     internal_cursor: u64,
+    observer_seq: u64,
 }
 
 /// Direct-memory mappings whose contents live with the physical pages on the
@@ -379,8 +343,8 @@ fn bump_gen(start: u64, end: u64) {
     }
     c.push_back((generation, start, end));
     drop(c);
-    if let Some(p) = crate::gpu::fe2::traced(start, end) {
-        crate::gpu::fe2::trace_event(p, &format!("a mapping change over it: {start:#x}..{end:#x} (generation {generation})"));
+    if let Some(p) = VM_OBSERVER.traced(start, end) {
+        VM_OBSERVER.trace_event(p, &format!("a mapping change over it: {start:#x}..{end:#x} (generation {generation})"));
     }
 }
 
@@ -430,7 +394,7 @@ const VMA_CACHED: usize = 256;
 /// emptied at every change, as before 2026-12-03).
 fn vma_revalidate() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_VMA_REVALIDATE").ok().as_deref() != Some("0")) && crate::gpu::tune::map_ranges()
+    *ON.get_or_init(|| std::env::var("DS_VMA_REVALIDATE").ok().as_deref() != Some("0")) && VM_OBSERVER.mapping_range_cache()
 }
 
 /// `vma_bounds`: [cache hits, lookups under the mapping table's lock].
@@ -576,7 +540,7 @@ fn share_run(run: (u64, u64, bool), generation: u64) {
     let mut sh = SHARED_RUNS.write();
     if sh.0 != generation {
         let from = sh.0;
-        if !crate::gpu::tune::map_ranges() || !revalidate(&mut sh.1, from, generation) {
+        if !VM_OBSERVER.mapping_range_cache() || !revalidate(&mut sh.1, from, generation) {
             sh.1.clear();
         }
         sh.0 = generation;
@@ -656,7 +620,7 @@ fn rg_set_pages(g: u64, bits: u32) {
 /// texture, 8.2 s a run, behind the title's streaming).
 pub fn rg_page_readable(a: u64, len: u64) -> Option<bool> {
     use std::sync::atomic::Ordering;
-    if !crate::gpu::tune::r2() {
+    if !VM_OBSERVER.readability_map() {
         return None;
     }
     let end = a.checked_add(len.max(1))?;
@@ -836,7 +800,7 @@ pub fn rg_readable(a: u64, len: u64) -> Option<bool> {
 /// behind the title's unmaps (mh6/mh7, 2026-12-20).
 pub fn rg_readable_end(from: u64, end: u64) -> Option<u64> {
     use std::sync::atomic::Ordering;
-    if !crate::gpu::tune::r2() || from >= end || from < GUEST_BASE || end > GUEST_END {
+    if !VM_OBSERVER.readability_map() || from >= end || from < GUEST_BASE || end > GUEST_END {
         return None;
     }
     let per = RG_LEAF_GRANULES as u64;
@@ -880,7 +844,7 @@ pub fn rg_readable_end(from: u64, end: u64) -> Option<u64> {
 
 #[test]
 fn a_readable_end_is_found_by_granules_and_pages() {
-    if !crate::gpu::tune::r2() {
+    if !VM_OBSERVER.readability_map() {
         return;
     }
     // (Granules far from what other tests map.)
@@ -960,17 +924,13 @@ fn a_readable_run_passes_any_number_of_mappings() {
 /// table's: `readable_span`, else `mapped`).
 fn rg_checked(a: u64, len: u64, end: u64, b: bool) -> Option<bool> {
     // (Only "readable" is used: `readable`, `Reader::readable`.)
-    if b && crate::gpu::shaders::r2_check() {
-        use std::sync::atomic::Ordering;
+    if b && VM_OBSERVER.check_readability_map() {
         let old = match readable_span(a) {
             Some((_, e)) if end <= e => true,
             Some(_) => mapped(a, len),
             None => false,
         };
-        crate::gpu::shaders::R2_CHECKS[0].fetch_add(1, Ordering::Relaxed);
-        if old != b && crate::gpu::shaders::R2_CHECKS[1].fetch_add(1, Ordering::Relaxed) < 40 {
-            crate::info!("r2 check: readability map says {b} for {a:#x}+{len:#x}, the table {old}");
-        }
+        VM_OBSERVER.note_readability_check(a, len, b, old);
     }
     Some(b)
 }
@@ -1107,7 +1067,7 @@ fn readable_span_with(a: u64, wait: bool) -> Option<(u64, u64)> {
         let mut c = c.borrow_mut();
         if c.0 != generation {
             let from = c.0;
-            if !crate::gpu::tune::map_ranges() || !revalidate(&mut c.1, from, generation) {
+            if !VM_OBSERVER.mapping_range_cache() || !revalidate(&mut c.1, from, generation) {
                 c.1.clear();
             }
             c.0 = generation;
@@ -1124,7 +1084,7 @@ fn readable_span_with(a: u64, wait: bool) -> Option<(u64, u64)> {
         SPAN_SHARED_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let (start, end, ok) = match found { Some(r) => r, None => {
-        let pl = (crate::gpu::fe2::slow_place_us() != 0).then(std::time::Instant::now);
+        let pl = VM_OBSERVER.placement_probe_start();
         let st = if wait {
             MEM.lock()
         } else {
@@ -1133,7 +1093,7 @@ fn readable_span_with(a: u64, wait: bool) -> Option<(u64, u64)> {
                 None => return None,
             }
         };
-        crate::gpu::fe2::probe_ns(crate::gpu::fe2::P_MEMLOCK_NS, pl);
+        VM_OBSERVER.placement_probe_end(pl);
         // (Unchanged while the lock is held: changes bump it inside.)
         let now = MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
         let usable = |v: &Vma| v.kind != VmaKind::Reserved && v.prot != 0;
@@ -1190,7 +1150,7 @@ fn readable_span_with(a: u64, wait: bool) -> Option<(u64, u64)> {
 pub fn readable(a: u64, len: u64) -> bool {
     // (R2: the map's "readable" stands; any other answer goes the table's
     // way, which waits for a change in progress.)
-    if crate::gpu::tune::r2() && rg_readable(a, len) == Some(true) {
+    if VM_OBSERVER.readability_map() && rg_readable(a, len) == Some(true) {
         return true;
     }
     // (A mixed granule's pages: "readable" stands as the granule's does. Their checks waited for
@@ -1265,7 +1225,7 @@ fn repaged(addr: u64, size: u64) {
 pub fn take_repaged() -> Vec<(u64, u64)> {
     // `DS_REC_REPAGED_LOAD=1`: a plain load first (every recorder's span lookup asks; the swap
     // wrote the shared flag's cache line each time, almost always false).
-    if crate::gpu::record_opts::repaged_load() && !REPAGED_PENDING.load(std::sync::atomic::Ordering::Relaxed) {
+    if VM_OBSERVER.repaged_check_first() && !REPAGED_PENDING.load(std::sync::atomic::Ordering::Relaxed) {
         return Vec::new();
     }
     if !REPAGED_PENDING.swap(false, std::sync::atomic::Ordering::Acquire) {
@@ -1303,7 +1263,7 @@ pub fn host_readable(a: u64, len: u64) -> bool {
 
 /// Whether the readability map alone calls [a, a + len) readable (no lock; false: ask the table).
 pub fn map_readable(a: u64, len: u64) -> bool {
-    crate::gpu::tune::r2() && rg_readable(a, len) == Some(true)
+    VM_OBSERVER.readability_map() && rg_readable(a, len) == Some(true)
 }
 
 /// `host_readable` of [a, a + len) and, when that is not readable as a whole, of each of `parts`
@@ -1334,6 +1294,7 @@ pub static MEM: crate::memlock::Lock<MemState> = crate::memlock::Lock::new(MemSt
     dmem: BTreeMap::new(),
     flexible_used: 0,
     internal_cursor: INTERNAL_BASE,
+    observer_seq: 0,
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1351,11 +1312,8 @@ pub fn align_down(v: u64, a: u64) -> u64 {
     if a <= 1 { v } else { v & !(a - 1) }
 }
 
-/// Whether a protection change gives direct memory mapped without access its first: from then on
-/// the GPU's table has to lead to it, as `map` sees to for memory mapped with access.
-fn opens_direct(kind: VmaKind, old: u32, new: u32) -> bool {
-    kind == VmaKind::Direct && old == 0 && new != 0
-}
+#[cfg(test)]
+use crate::vm_observer::opens_direct;
 
 #[cfg(test)]
 #[test]
@@ -1806,9 +1764,7 @@ pub fn start_commit_census() {
     let _ = std::thread::Builder::new().name("mem-census".into()).spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(120));
         crate::info!("{}", commit_census());
-        if crate::gpu::hal::ready() {
-            crate::info!("{}", crate::gpu::hal::memory_status_lines()[3]);
-        }
+        VM_OBSERVER.log_device_memory();
     });
 }
 
@@ -2205,8 +2161,8 @@ fn mixed_make(a: u64, e: u64) -> Result<(), u32> {
                 let i = ((w - GUEST_BASE) >> mixed_shift()) as usize;
                 MIXED_MADE[i / 64].fetch_or(1 << (i % 64), Ordering::AcqRel);
                 MIXED_STATS[0].fetch_add(1, Ordering::Relaxed);
-                if let Some(p) = crate::gpu::fe2::traced(w, w + win) {
-                    crate::gpu::fe2::trace_event(p, &format!("its mixed window {w:#x} made"));
+                if let Some(p) = VM_OBSERVER.traced(w, w + win) {
+                    VM_OBSERVER.trace_event(p, &format!("its mixed window {w:#x} made"));
                 }
             }
         }
@@ -2383,7 +2339,7 @@ fn mixed_views_make(addr: u64, size: u64, phys: u64, prot: u32) -> u64 {
             continue;
         }
         let off = phys + (w - addr);
-        mapped_over_gpu_writes(w, win, true, off);
+        VM_OBSERVER.before_map_reuse(w, win, true, off);
         // (The alias first, outside the guard, as in `section_commit`.)
         let slot = match sec::map_alias(w, win, Sec::Dmem, off) {
             Ok(slot) => slot,
@@ -2393,13 +2349,13 @@ fn mixed_views_make(addr: u64, size: u64, phys: u64, prot: u32) -> u64 {
                 continue;
             }
         };
-        let _arm = crate::gpu::resident::remap_guard_for(w, win);
+        let _arm = VM_OBSERVER.changing(w, win);
         match sec::map_new_view(w, win, Sec::Dmem, off, win_prot(prot)) {
             Ok(()) => {
                 VIEW_SLOTS.lock().insert(w, slot);
                 VIEWS_ON.store(true, Ordering::Release);
                 set_view(w, true);
-                crate::gpu::resident::settled(w, win);
+                VM_OBSERVER.settled(w, win);
                 VIEW_STATS[0].fetch_add(1, Ordering::Relaxed);
                 made += 1;
             }
@@ -2419,15 +2375,15 @@ fn mixed_view_release(w: u64) {
     let win = mixed_window();
     {
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard_for(w, win);
+        let _arm = VM_OBSERVER.changing(w, win);
         if let Err(e) = crate::sections::unmap_view(w) {
             crate::warn!("mem: {e}");
         }
         set_view(w, false);
-        crate::gpu::resident::settled(w, win);
+        VM_OBSERVER.settled(w, win);
     }
     if let Some(slot) = VIEW_SLOTS.lock().remove(&w) {
-        crate::sections::alias_unref(w, win, slot, crate::gpu::imports_may_cover);
+        crate::sections::alias_unref(w, win, slot, |a, n| VM_OBSERVER.import_in_use(a, n));
     }
     VIEW_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -2440,15 +2396,13 @@ fn mixed_view_release(w: u64) {
 fn mixed_view_privatize(w: u64, prot: u32) {
     use std::sync::atomic::Ordering;
     let win = mixed_window();
-    if let Some(seq) = crate::gpu::exec::pending_writes(w, win) {
-        if !crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_secs(2)) {
-            crate::warn!("mem: view window {w:#x} made private while batch {seq} may still write it");
-        }
+    if let Some(seq) = VM_OBSERVER.wait_private_copy(w, win) {
+        crate::warn!("mem: view window {w:#x} made private while batch {seq} may still write it");
     }
     let mut copy = vec![0u8; win as usize];
     {
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard_for(w, win);
+        let _arm = VM_OBSERVER.changing(w, win);
         // (Readable first: the guest's protection may forbid our reads.)
         let _ = vm::protect(w, win, PAGE_READONLY);
         unsafe { std::ptr::copy_nonoverlapping(w as *const u8, copy.as_mut_ptr(), win as usize) };
@@ -2456,20 +2410,20 @@ fn mixed_view_privatize(w: u64, prot: u32) {
             crate::warn!("mem: {e}");
         }
         set_view(w, false);
-        crate::gpu::resident::settled(w, win);
+        VM_OBSERVER.settled(w, win);
     }
     if let Some(slot) = VIEW_SLOTS.lock().remove(&w) {
-        crate::sections::alias_unref(w, win, slot, crate::gpu::imports_may_cover);
+        crate::sections::alias_unref(w, win, slot, |a, n| VM_OBSERVER.import_in_use(a, n));
     }
     let ok = mixed_make(w, w + win).is_ok() && {
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard_for(w, win);
+        let _arm = VM_OBSERVER.changing(w, win);
         let committed = vm::commit(w, win, PAGE_READWRITE).is_ok();
         if committed {
             unsafe { std::ptr::copy_nonoverlapping(copy.as_ptr(), w as *mut u8, win as usize) };
             let _ = vm::protect(w, win, win_prot(prot));
         }
-        crate::gpu::resident::settled(w, win);
+        VM_OBSERVER.settled(w, win);
         committed
     };
     let n = VIEW_STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -2494,7 +2448,7 @@ fn views_state() -> String {
         v[4],
         v[6] as f64 / v[4].max(1) as f64 / 1000.0,
         v[5],
-        crate::gpu::resident::view_census()
+        VM_OBSERVER.view_census()
     )
 }
 
@@ -2629,7 +2583,7 @@ pub fn take_written(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Opt
     // (Pages found written lose their zero-known bits before the next zero store over them:
     // the take resets what the store's own query would see.)
     if out.len() > first {
-        crate::gpu::zk::cpu_written(&out[first..]);
+        VM_OBSERVER.host_wrote_pages(&out[first..]);
     }
     r
 }
@@ -2698,7 +2652,7 @@ struct WwCensus {
 static WW_CENSUS: Mutex<Option<WwCensus>> = Mutex::new(None);
 
 fn ww_census(pages: &[u64]) {
-    let ep = crate::gpu::precache::epoch();
+    let ep = VM_OBSERVER.write_epoch();
     let mut g = WW_CENSUS.lock();
     let c = g.get_or_insert_with(|| WwCensus { by_window: Default::default(), by_mib: Default::default(), epoch: ep, epoch_windows: Default::default(), epoch_pages: 0, closed: [0; 3], hist: [0; 5], pages_in_epochs: Vec::new() });
     if c.epoch != ep {
@@ -2737,7 +2691,7 @@ pub fn ww_census_lines() -> String {
     }
     let g = WW_CENSUS.lock();
     let Some(c) = g.as_ref() else { return String::new() };
-    let flips = crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64;
+    let flips = VM_OBSERVER.frame().max(1) as f64;
     let mut w: Vec<(u64, u64)> = c.by_window.iter().map(|(&k, &v)| (k, v)).collect();
     w.sort_by(|a, b| b.1.cmp(&a.1));
     let total: u64 = w.iter().map(|x| x.1).sum();
@@ -2782,7 +2736,7 @@ pub fn ww_census_lines() -> String {
 /// restarted ("EmulateForward on a synchronous exception" ends the process), so there sections
 /// give shared memory only and writes are found by sampled hashes (`take_written`: None).
 pub fn write_faults_usable() -> bool {
-    !cfg!(target_os = "macos") && !crate::gpu::images::forced_hash_tracking()
+    !cfg!(target_os = "macos") && !VM_OBSERVER.force_hash_tracking()
 }
 
 fn take_written_census(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Option<()> {
@@ -2792,9 +2746,9 @@ fn take_written_census(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> 
             return None;
         }
         let inflight = InFlight::new();
-        let t = crate::gpu::record_opts::Timer::start();
-        let r = crate::gpu::resident::take_written(base, size, out);
-        let ns = t.elapsed().as_nanos() as u64;
+        let t = VM_OBSERVER.timer_start();
+        let r = VM_OBSERVER.take_written(base, size, out);
+        let ns = VM_OBSERVER.timer_elapsed(&t).as_nanos() as u64;
         ww_note(who, size.div_ceil(4096), ns, out.is_empty(), inflight.others);
         WRITE_WATCH_STATS[0].fetch_add(1, Relaxed);
         WRITE_WATCH_STATS[1].fetch_add(ns, Relaxed);
@@ -2825,11 +2779,11 @@ fn take_written_inner(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
                 if view_window(a) {
                     // (Views have no write watching: their pages are armed
                     // through the host and faults tell their writes.)
-                    let (first, t) = (out.len(), crate::gpu::record_opts::Timer::start());
-                    crate::gpu::resident::take_written(a, e - a, out)?;
+                    let (first, t) = (out.len(), VM_OBSERVER.timer_start());
+                    VM_OBSERVER.take_written(a, e - a, out)?;
                     VIEW_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     VIEW_STATS[5].fetch_add((out.len() - first) as u64, std::sync::atomic::Ordering::Relaxed);
-                    VIEW_STATS[6].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    VIEW_STATS[6].fetch_add(VM_OBSERVER.timer_elapsed(&t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 } else if mixed_made(a) {
                     take_written_query(a, e, out, who)?;
                 }
@@ -2883,15 +2837,15 @@ pub fn query_written(lo: u64, hi: u64) -> Option<(u64, u64)> {
 fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Option<()> {
     use std::sync::atomic::Ordering::Relaxed;
     let inflight = InFlight::new();
-    let t = crate::gpu::record_opts::Timer::start();
+    let t = VM_OBSERVER.timer_start();
     let mut addrs = [0u64; 256];
     let mut at = lo;
-    if crate::gpu::tune::ww_probe() {
+    if VM_OBSERVER.probe_write_watch() {
         // Clean ranges (most takes) end with one query that resets nothing;
         // otherwise the resetting queries start at the first written page.
         let r = vm::written(lo, hi - lo, false, &mut addrs[..1]);
         if r == Ok(0) {
-            let ns = t.elapsed().as_nanos() as u64;
+            let ns = VM_OBSERVER.timer_elapsed(&t).as_nanos() as u64;
             ww_note(who, (hi - lo) / 4096, ns, true, inflight.others);
             WRITE_WATCH_STATS[0].fetch_add(1, Relaxed);
             WRITE_WATCH_STATS[1].fetch_add(ns, Relaxed);
@@ -2911,7 +2865,7 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
         // More than fit: continue after the last page reported.
         at = addrs[count - 1] + 4096;
     }
-    let ns = t.elapsed().as_nanos() as u64;
+    let ns = VM_OBSERVER.timer_elapsed(&t).as_nanos() as u64;
     ww_note(who, (hi - lo) / 4096, ns, false, inflight.others);
     WRITE_WATCH_STATS[0].fetch_add(1, Relaxed);
     WRITE_WATCH_STATS[1].fetch_add(ns, Relaxed);
@@ -2985,7 +2939,7 @@ fn note_host_call(k: usize, t0: std::time::Instant) {
     HOST_CALLS[k + 1].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
     // (A long one, its waits for the guest memory's readers and armings
     // included, is a hitch cause.)
-    crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Mirror, t0, || ["a commit", "", "a decommit", "", "", "a protection change", "", "an unmap note"].get(k).copied().unwrap_or("a host memory call").to_string());
+    VM_OBSERVER.note_memory_hitch(t0, || ["a commit", "", "a decommit", "", "", "a protection change", "", "an unmap note"].get(k).copied().unwrap_or("a host memory call").to_string());
 }
 
 /// This process's page faults so far.
@@ -3050,7 +3004,7 @@ fn commit_retry(a: u64, n: u64, prot: u32) -> bool {
 
 fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     let t0 = std::time::Instant::now();
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_COMMIT);
+    VM_OBSERVER.track_remapped(addr, size, ChangeKind::Commit);
     repaged(addr, size);
     if mixed() {
         mixed_make(addr, addr + size).map_err(MemError::HostFailure)?;
@@ -3059,11 +3013,10 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     // contents: a new mapping starts zeroed, as after a decommit.
     let stale = cancel_deferred(addr, addr + size);
     // (Its parts, when long, are hitch causes of their own: `gpu::hitch`.)
-    use crate::gpu::hitch::{note_since, Kind::Mirror};
     if !stale.is_empty() {
         let t = std::time::Instant::now();
         let _readers_out = GUEST_READERS.write();
-        note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x} waiting for the guest memory's readers"));
+        VM_OBSERVER.note_memory_hitch(t, || format!("a commit of {addr:#x}+{size:#x} waiting for the guest memory's readers"));
         let t = std::time::Instant::now();
         for &(a, e) in &stale {
             for (a, e) in host_pieces(a, e).filter(|&(a, _)| !view_window(a)) {
@@ -3072,20 +3025,20 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
                 }
             }
         }
-        note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x} zeroing {} bytes left by deferred decommits", stale.iter().map(|r| r.1 - r.0).sum::<u64>()));
+        VM_OBSERVER.note_memory_hitch(t, || format!("a commit of {addr:#x}+{size:#x} zeroing {} bytes left by deferred decommits", stale.iter().map(|r| r.1 - r.0).sum::<u64>()));
     }
     // (Front end 4's held pages there released first: a commit resets their
     // protection.)
-    crate::gpu::fe2::c4_release_sync(addr, size, false);
+    VM_OBSERVER.release_held(addr, size);
     let t = std::time::Instant::now();
-    let _arm = crate::gpu::resident::remap_guard_for(addr, size);
-    note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x} waiting for armings"));
+    let _arm = VM_OBSERVER.changing(addr, size);
+    VM_OBSERVER.note_memory_hitch(t, || format!("a commit of {addr:#x}+{size:#x} waiting for armings"));
     // Pages armed through the host read-write first: whether committing
     // already committed pages resets their protection is not ours to rely
     // on, and `settled` only clears their bits.
     let t = std::time::Instant::now();
-    crate::hosted::disarm(addr, size);
-    note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x}: its disarm"));
+    VM_OBSERVER.disarm_hosted(addr, size);
+    VM_OBSERVER.note_memory_hitch(t, || format!("a commit of {addr:#x}+{size:#x}: its disarm"));
     let t = std::time::Instant::now();
     let mut ok = true;
     // (View windows are committed with their views.)
@@ -3095,10 +3048,10 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
             break;
         }
     }
-    note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x}: VirtualAlloc"));
+    VM_OBSERVER.note_memory_hitch(t, || format!("a commit of {addr:#x}+{size:#x}: VirtualAlloc"));
     let t = std::time::Instant::now();
-    crate::gpu::resident::settled(addr, size);
-    note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x}: its pages' states reset"));
+    VM_OBSERVER.settled(addr, size);
+    VM_OBSERVER.note_memory_hitch(t, || format!("a commit of {addr:#x}+{size:#x}: its pages' states reset"));
     note_host_call(0, t0);
     if !ok { Err(MemError::HostFailure(last_error())) } else { Ok(()) }
 }
@@ -3155,11 +3108,11 @@ fn cancel_deferred(start: u64, end: u64) -> Vec<(u64, u64)> {
 /// completion thread, after freeing dropped imports).
 pub fn retry_deferred() {
     if crate::sections::on() {
-        crate::sections::retry_deferred(crate::gpu::imports_may_cover);
+        crate::sections::retry_deferred(|a, n| VM_OBSERVER.import_in_use(a, n));
         return;
     }
     if views_on() {
-        crate::sections::retry_deferred(crate::gpu::imports_may_cover);
+        crate::sections::retry_deferred(|a, n| VM_OBSERVER.import_in_use(a, n));
     }
     if DEFERRED_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return;
@@ -3169,19 +3122,19 @@ pub fn retry_deferred() {
     let mut d = DEFERRED.lock();
     let mut keep = Vec::new();
     for &(a, e) in d.iter() {
-        if crate::gpu::imports_may_cover(a, e - a) {
+        if VM_OBSERVER.import_in_use(a, e - a) {
             keep.push((a, e));
             continue;
         }
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard_for(a, e - a);
+        let _arm = VM_OBSERVER.changing(a, e - a);
         for (a, e) in host_pieces(a, e) {
             let _ = vm::decommit(a, e - a);
         }
         // Their page states go with them, armed bits too: decommitted pages
         // still marked armed made a disarm over them and their armed
         // neighbours fail (FINDINGS.md 2026-10-27 night).
-        crate::gpu::resident::settled(a, e - a);
+        VM_OBSERVER.settled(a, e - a);
         DEFERRED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     *d = keep;
@@ -3225,7 +3178,7 @@ fn guest_readers_slow(recursive: bool, at: &'static std::panic::Location<'static
     GUEST_READER_WAITS[0].fetch_add(1, Relaxed);
     GUEST_READER_WAITS[1].fetch_add(us, Relaxed);
     if us >= 20 {
-        crate::gpu::timeline::span_ago(us, || format!("wait: guest readers ({}:{})", at.file().rsplit('/').next().unwrap_or(""), at.line()));
+        VM_OBSERVER.note_reader_wait(us, at);
     }
     g
 }
@@ -3279,7 +3232,7 @@ pub fn os_readable(a: u64, len: u64) -> bool {
         // (No-access pages armed through the host read as readable: an
         // access is answered there, or waits for the page's words when it is
         // held: `hosted::hold`.)
-        if mbi.protect & PAGE_NOACCESS != 0 && !(p & !4095..next.min(end)).step_by(4096).all(crate::hosted::armed) {
+        if mbi.protect & PAGE_NOACCESS != 0 && !(p & !4095..next.min(end)).step_by(4096).all(|page| VM_OBSERVER.hosted_armed(page)) {
             return false;
         }
         p = next;
@@ -3335,17 +3288,17 @@ pub static KERNEL_IO: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::at
 pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: bool, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     use std::sync::atomic::Ordering::Relaxed;
     // Mirror mode: no-access pages with GPU-written dwords first.
-    crate::gpu::resident::release_range(base, len);
+    VM_OBSERVER.before_host_access(base, len);
     const TRIES: u32 = 8;
     let mut tries = 0;
-    let traced = crate::gpu::fe2::traced(base & !4095, base.saturating_add(len));
+    let traced = VM_OBSERVER.traced(base & !4095, base.saturating_add(len));
     loop {
         if let Some(p) = traced {
-            crate::gpu::fe2::trace_event(p, &format!("kernel I/O over it begins (try {tries}, into guest {into_guest}): {} ({base:#x}+{len:#x})", what()));
+            VM_OBSERVER.trace_event(p, &format!("kernel I/O over it begins (try {tries}, into guest {into_guest}): {} ({base:#x}+{len:#x})", what()));
         }
         let r = crate::platform::file_hooks::with_kernel_io_pages(base, len, into_guest, &mut op);
         if let Some(p) = traced {
-            crate::gpu::fe2::trace_event(p, &format!("kernel I/O over it ended (try {tries}): {}", if r.is_ok() { "ok".to_string() } else { format!("{:?}", r.as_ref().err().and_then(|e| e.raw_os_error())) }));
+            VM_OBSERVER.trace_event(p, &format!("kernel I/O over it ended (try {tries}): {}", if r.is_ok() { "ok".to_string() } else { format!("{:?}", r.as_ref().err().and_then(|e| e.raw_os_error())) }));
         }
         match &r {
             Err(e) if crate::platform::file_hooks::is_memory_fault(e) && tries < TRIES => {
@@ -3355,15 +3308,9 @@ pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: 
                 tries += 1;
                 KERNEL_IO[1].fetch_add(1, Relaxed);
                 crate::sections::wait_split_range(base, base.saturating_add(len));
-                if into_guest {
-                    crate::gpu::resident::disarm_for_host(base, len);
-                }
-                // Pages armed through the host (`hosted`; reads from
-                // no-access pages fail too); front end 4's held pages
-                // released first.
-                crate::hostcensus::release(base, len);
-                crate::gpu::fe2::c4_release_sync(base, len, false);
-                crate::hosted::disarm(base, len);
+                // Pages armed through the host (`hosted`; reads from no-access pages also
+                // fail) and held write-back words released before retrying the kernel copy.
+                VM_OBSERVER.recover_kernel_io(base, len, into_guest);
                 std::thread::sleep(std::time::Duration::from_millis(1 << tries.min(5)));
                 continue;
             }
@@ -3437,15 +3384,15 @@ pub fn describe_host(base: u64, len: u64) -> String {
         p = m.base + m.size;
         n += 1;
     }
-    out += &format!(" {}; {}", crate::gpu::resident::describe(base, len), crate::sections::split_line());
+    out += &format!(" {}; {}", VM_OBSERVER.describe_tracking(base, len), crate::sections::split_line());
     out
 }
 
 fn host_decommit(addr: u64, size: u64) {
     let t0 = std::time::Instant::now();
     // (Front end 4's held pages there: dropped, their pending words dead.)
-    crate::gpu::fe2::c4_drop_sync(addr, size);
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_DECOMMIT);
+    VM_OBSERVER.drop_held(addr, size);
+    VM_OBSERVER.track_remapped(addr, size, ChangeKind::Decommit);
     repaged(addr, size);
     // View windows go now (their guest views: imports are of their aliases),
     // the private parts as below.
@@ -3465,7 +3412,7 @@ fn host_decommit(addr: u64, size: u64) {
     let mut decommitted = false;
     for (addr, end) in parts {
         let size = end - addr;
-        if defer_decommits() && crate::gpu::imports_may_cover(addr, size) {
+        if defer_decommits() && VM_OBSERVER.import_in_use(addr, size) {
             let mut d = DEFERRED.lock();
             d.push((addr, addr + size));
             DEFERRED_LEN.store(d.len(), std::sync::atomic::Ordering::Release);
@@ -3475,11 +3422,11 @@ fn host_decommit(addr: u64, size: u64) {
             continue;
         }
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard_for(addr, size);
+        let _arm = VM_OBSERVER.changing(addr, size);
         for (a, e) in host_pieces(addr, addr + size) {
             let _ = vm::decommit(a, e - a);
         }
-        crate::gpu::resident::settled(addr, size);
+        VM_OBSERVER.settled(addr, size);
         decommitted = true;
     }
     // (Counted as before: deferred decommits are counted apart.)
@@ -3493,11 +3440,11 @@ pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     // Mirror mode: GPU-written dwords reach guest memory before its
     // protection changes (their pages' protections are restored first);
     // front end 4's held pages likewise (released first).
-    crate::gpu::resident::release_range(addr, size);
-    crate::gpu::fe2::c4_release_sync(addr, size, false);
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_PROTECT);
+    VM_OBSERVER.before_host_access(addr, size);
+    VM_OBSERVER.release_held(addr, size);
+    VM_OBSERVER.track_remapped(addr, size, ChangeKind::Protect);
     let _readers_out = GUEST_READERS.write();
-    let _arm = crate::gpu::resident::remap_guard_for(addr, size);
+    let _arm = VM_OBSERVER.changing(addr, size);
     let (mut failed, mut done) = (None, addr);
     for (a, e) in host_pieces(addr, addr + size) {
         if let Err(e) = vm::protect(a, e - a, win_prot(prot)) {
@@ -3508,7 +3455,7 @@ pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     }
     // After the change (a failed one left armed pages armed).
     if done > addr {
-        crate::gpu::resident::settled(addr, done - addr);
+        VM_OBSERVER.settled(addr, done - addr);
     }
     note_host_call(5, t0);
     match failed { Some(e) => Err(MemError::HostFailure(e)), None => Ok(()) }
@@ -3551,7 +3498,7 @@ fn note_unmap(st: &MemState, op: &'static str, start: u64, end: u64) {
         end,
         op,
         ms,
-        flip: crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed),
+        flip: VM_OBSERVER.frame(),
         thread: crate::log::thread_name(),
         // Guest frames checked against the memory map (the caller holds
         // it), not by an operating-system query per frame: that took ~10 ms
@@ -3630,10 +3577,10 @@ fn private_host(kind: VmaKind) -> bool {
 
 fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> Result<(u8, u64), MemError> {
     use crate::sections::{self as sec, Sec};
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_COMMIT);
+    VM_OBSERVER.track_remapped(addr, size, ChangeKind::Commit);
     repaged(addr, size);
     let (which, off) = if kind == VmaKind::Direct { (Sec::Dmem, phys) } else { (Sec::Anon, sec::anon_alloc(size).ok_or(MemError::NoSpace)?) };
-    mapped_over_gpu_writes(addr, size, which == Sec::Dmem, off);
+    VM_OBSERVER.before_map_reuse(addr, size, which == Sec::Dmem, off);
     // The alias first, outside the mapping guard: it maps the same section bytes at another
     // address, which no take, check or arming covers, and nothing uses it before this
     // returns its slot. (Under the guard its mmap held every reader of the range 3-12 ms
@@ -3643,7 +3590,7 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
     let alias = sec::map_alias(addr, size, which, off);
     let alias_us = t.elapsed().as_micros();
     crate::memlock::step(&mut step, "commit: alias");
-    let _arm = crate::gpu::resident::remap_guard_for(addr, size);
+    let _arm = VM_OBSERVER.changing(addr, size);
     crate::memlock::step(&mut step, "commit: arming guard");
     let t0 = std::time::Instant::now();
     let z0 = sec::zeroed_bytes();
@@ -3667,7 +3614,7 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
             0
         }
     };
-    crate::gpu::resident::settled(addr, size);
+    VM_OBSERVER.settled(addr, size);
     crate::memlock::step(&mut step, "commit: settled");
     let total = t0.elapsed();
     if total.as_micros() >= 5_000 && COMMIT_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
@@ -3679,19 +3626,19 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
 /// Unmaps the views of mapping `v` (`sections`): its guest view now, its
 /// alias once nothing maps through it and no GPU import may use it.
 fn section_release(v: &Vma) {
-    crate::gpu::track::remapped(v.start, v.size, crate::gpu::track::REMAP_DECOMMIT);
+    VM_OBSERVER.track_remapped(v.start, v.size, ChangeKind::Decommit);
     repaged(v.start, v.size);
     let mut t = crate::memlock::begin();
     {
         let _readers_out = GUEST_READERS.write();
         crate::memlock::step(&mut t, "release: readers out");
-        let _arm = crate::gpu::resident::remap_guard_for(v.start, v.size);
+        let _arm = VM_OBSERVER.changing(v.start, v.size);
         crate::memlock::step(&mut t, "release: arming guard");
         if let Err(e) = crate::sections::unmap_view(v.start) {
             crate::warn!("mem: {e}");
         }
         crate::memlock::step(&mut t, "release: view");
-        crate::gpu::resident::settled(v.start, v.size);
+        VM_OBSERVER.settled(v.start, v.size);
         crate::memlock::step(&mut t, "release: settled");
     }
     let later = (v.start, v.size, v.slots, v.kind != VmaKind::Direct, v.off);
@@ -3708,7 +3655,7 @@ fn section_release(v: &Vma) {
 fn release_alias_and_pages((start, size, slots, anon, off): (u64, u64, u8, bool, u64)) {
     for slot in 0..crate::sections::ALIAS_SLOTS as u8 {
         if slots & (1 << slot) != 0 {
-            crate::sections::alias_unref(start, size, slot, crate::gpu::imports_may_cover);
+            crate::sections::alias_unref(start, size, slot, |a, n| VM_OBSERVER.import_in_use(a, n));
         }
     }
     if anon {
@@ -3754,77 +3701,7 @@ impl Drop for ReleasesAfter {
     }
 }
 
-/// Guest mappings unmapped while unfinished GPU work writes them: their
-/// physical pages (section offset) and the batch: with section-backed memory
-/// those writes land in the pages wherever they are mapped next
-/// (`section_commit` waits for the batch with `DS_PHYS_WAIT=1`). Counts:
-/// [unmapped with writes pending, of them direct, mapped again while
-/// pending, waits that ended in time].
-static PENDING_REUSE: Mutex<Vec<(bool, u64, u64, u64, u64)>> = Mutex::new(Vec::new());
-pub static PENDING_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-fn phys_wait() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_is("DS_PHYS_WAIT", "1"))
-}
-
-fn unmapped_with_gpu_writes(v: &Vma) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let Some(seq) = crate::gpu::exec::pending_writes(v.start, v.size) else { return };
-    let direct = v.kind == VmaKind::Direct;
-    let n = PENDING_STATS[0].fetch_add(1, Relaxed);
-    if direct {
-        PENDING_STATS[1].fetch_add(1, Relaxed);
-    }
-    if n < 16 {
-        crate::info!(
-            "mem: {:?} {:#x}+{:#x} '{}' unmapped while batch {seq} (completed up to {}) writes it",
-            v.kind,
-            v.start,
-            v.size,
-            v.name,
-            crate::gpu::exec::completed_seq()
-        );
-    }
-    if crate::sections::on() {
-        let off = if direct { v.phys } else { v.off };
-        let mut g = PENDING_REUSE.lock();
-        let done = crate::gpu::exec::completed_seq();
-        g.retain(|e| e.3 > done);
-        if g.len() < 4096 {
-            g.push((direct, off, v.size, seq, v.start));
-        }
-    }
-}
-
-/// A new mapping of section pages [off, off+size) (`direct`: direct memory,
-/// else anonymous): GPU work still writing them through an earlier mapping
-/// is counted, and waited for with `DS_PHYS_WAIT=1` (at most 250 ms).
-fn mapped_over_gpu_writes(addr: u64, size: u64, direct: bool, off: u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let hit = {
-        let mut g = PENDING_REUSE.lock();
-        if g.is_empty() {
-            return;
-        }
-        let done = crate::gpu::exec::completed_seq();
-        g.retain(|e| e.3 > done);
-        g.iter().filter(|e| e.0 == direct && e.1 < off + size && off < e.1 + e.2).max_by_key(|e| e.3).copied()
-    };
-    let Some((_, o, n, seq, va)) = hit else { return };
-    let k = PENDING_STATS[2].fetch_add(1, Relaxed);
-    let waited = phys_wait() && crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_millis(250));
-    if waited {
-        PENDING_STATS[3].fetch_add(1, Relaxed);
-    }
-    if k < 16 {
-        crate::info!(
-            "mem: {} {off:#x}+{size:#x} mapped at {addr:#x} while batch {seq} still writes {o:#x}+{n:#x} through its previous mapping at {va:#x}{}",
-            if direct { "direct memory" } else { "anonymous memory" },
-            if phys_wait() { if waited { " (waited for it)" } else { " (wait timed out)" } } else { "" }
-        );
-    }
-}
+pub use crate::vm_observer::PENDING_STATS;
 
 /// Alias views mapped by `bridge_aliases`.
 pub static BRIDGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3917,19 +3794,46 @@ fn section_split(v: &Vma, at: u64, why: usize) {
         return;
     }
     let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
-    crate::gpu::track::remapped(v.start, v.size, crate::gpu::track::REMAP_PROTECT);
+    VM_OBSERVER.track_remapped(v.start, v.size, ChangeKind::Protect);
     let _readers_out = GUEST_READERS.write();
-    let _arm = crate::gpu::resident::remap_guard_for(v.start, v.size);
+    let _arm = VM_OBSERVER.changing(v.start, v.size);
     sec::split_begin(v.start, v.end(), why);
     let lo = at - v.start;
     let r = sec::unmap_view(v.start)
         .and_then(|_| sec::map_view(v.start, lo, which, off, win_prot(v.prot)))
         .and_then(|_| sec::map_view(at, v.end() - at, which, off + lo, win_prot(v.prot)));
     sec::split_end();
-    crate::gpu::resident::settled(v.start, v.size);
+    VM_OBSERVER.settled(v.start, v.size);
     if let Err(e) = r {
         crate::error!("mem: splitting the view {:#x}+{:#x} at {at:#x}: {e}", v.start, v.size);
     }
+}
+
+// Synchronous mapping notifications during M3(b). The runtime implements this platform hook
+// while the mapping table still lives here. The order of the old GPU calls is unchanged.
+use ::platform::guestmem::{ChangeKind, EventStamp, MapEvent, UnmapEvent, VmObserver};
+use crate::vm_observer::VM_OBSERVER;
+#[cfg(test)]
+use crate::vm_observer::{RECORDED_EVENTS, RecordedEvent};
+
+fn observer_stamp(seq: &mut u64) -> EventStamp {
+    *seq += 1;
+    EventStamp {
+        seq: *seq,
+        // Snapshot at the old notification point, under MEM. MAP_GEN's existing bumps remain
+        // where readers depend on them; stream ordering comes solely from seq.
+        generation: MAP_GEN.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+fn observer_map_event<'a>(seq: &mut u64, v: &'a Vma) -> MapEvent<'a> {
+    use crate::sections::Sec;
+    let backing = if crate::sections::on() && v.kind != VmaKind::Reserved && !private_host(v.kind) {
+        Some(if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) })
+    } else {
+        None
+    };
+    MapEvent { stamp: observer_stamp(seq), mapping: v, backing }
 }
 
 impl MemState {
@@ -4015,9 +3919,7 @@ impl MemState {
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
         for k in keys {
             let v = self.vmas.remove(&k).unwrap();
-            if matches!(v.kind, VmaKind::Direct | VmaKind::Flexible) {
-                unmapped_with_gpu_writes(&v);
-            }
+            VM_OBSERVER.unmapping(observer_map_event(&mut self.observer_seq, &v));
             if v.kind == VmaKind::Direct {
                 let mut r = REMAP.lock();
                 if r.released.len() > 1 << 16 {
@@ -4040,7 +3942,7 @@ impl MemState {
             }
         }
         self.rg_update(start, end);
-        crate::gpu::dmempool::unmapped(start, end);
+        VM_OBSERVER.unmapped(UnmapEvent { stamp: observer_stamp(&mut self.observer_seq), start, end });
     }
 
     /// Maps [addr, addr+size). For fixed mappings any existing mapping there is replaced.
@@ -4168,11 +4070,10 @@ impl MemState {
         if kind == VmaKind::Flexible {
             self.flexible_used += size;
         }
-        self.vmas.insert(addr, Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string(), slots, off, born: crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) });
+        self.vmas.insert(addr, Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string(), slots, off, born: VM_OBSERVER.frame() });
         self.rg_update(addr, addr + size);
-        if kind == VmaKind::Direct && prot != 0 {
-            crate::gpu::dmempool::mapped(addr, size, phys);
-        }
+        let v = self.vmas.get(&addr).expect("mapping just inserted");
+        VM_OBSERVER.mapped(observer_map_event(&mut self.observer_seq, v));
         bump_gen(addr, addr + size);
         trace_map("map", addr, addr + size, format_args!("{kind:?} prot {prot:#x} phys {phys:#x} '{name}'"));
         Ok(addr)
@@ -4211,13 +4112,11 @@ impl MemState {
             if v.kind == VmaKind::Reserved {
                 continue;
             }
-            let opened = opens_direct(v.kind, v.prot, prot).then_some((v.start, v.size, v.phys));
+            let old_prot = v.prot;
             v.prot = prot;
             host_protect(v.start, v.size, prot)?;
             // (Mapped without access, it has no entries in the guest page table yet.)
-            if let Some((a, n, phys)) = opened {
-                crate::gpu::dmempool::mapped(a, n, phys);
-            }
+            VM_OBSERVER.protected(observer_map_event(&mut self.observer_seq, v), old_prot);
         }
         self.rg_update(start, end);
         bump_gen(start, end);
@@ -4360,6 +4259,69 @@ pub fn arena_cstr(s: &str) -> u64 {
 mod tests {
     use super::*;
 
+    /// Record the actual synchronous observer deliveries for a partial replacement, a
+    /// protection change and a failed new mapping after unmapping the old pieces.
+    #[cfg(unix)]
+    #[test]
+    fn mapping_notifications_preserve_order_and_identity() {
+        const CHILD: &str = "PRISM5_MAPPING_OBSERVER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mem::tests::mapping_notifications_preserve_order_and_identity", "--nocapture"])
+                .env(CHILD, "1")
+                .env("DS_SECTIONS", "1")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            assert!(stdout.contains("1 passed"), "mapping observer child did not run: {stdout}");
+            return;
+        }
+        use crate::sections::Sec;
+        reserve_guest_range().unwrap();
+        assert!(crate::sections::on());
+        let a = MMAP_BASE;
+        let mut st = MEM.lock();
+        let physical = st.dmem_allocate(0, DMEM_SIZE, 3 * PAGE, PAGE, 3).unwrap();
+        let seq = st.observer_seq;
+        RECORDED_EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
+        assert_eq!(st.map(a, 0, VmaKind::Reserved, 0, 0, 0, "invalid"), Err(MemError::Invalid));
+        st.map(a, 3 * PAGE, VmaKind::Direct, 3, physical, 3, "observer-direct").unwrap();
+        st.protect(a + PAGE, a + 2 * PAGE, PROT_CPU_READ).unwrap();
+        st.map(a + PAGE, PAGE, VmaKind::Flexible, 3, 0, 0, "observer-flex").unwrap();
+        // The anonymous section cannot allocate more than ANON_SIZE. The old range is
+        // already unmapped when the new map fails; its committed unmap must still be delivered.
+        assert_eq!(st.map(a, ANON_SIZE + PAGE, VmaKind::Flexible, 3, 0, 0, "observer-no-space"), Err(MemError::NoSpace));
+        assert!(st.find(a).is_none());
+        let events = RECORDED_EVENTS.with(|events| events.borrow_mut().take().unwrap());
+        assert_eq!(st.observer_seq, seq + 9);
+        assert_eq!(events.len(), 9);
+        for (i, event) in events.iter().enumerate() {
+            assert_eq!(event.stamp().seq, seq + i as u64 + 1);
+        }
+        let RecordedEvent::Mapped(direct) = &events[0] else { panic!("first direct map: {:?}", events[0]) };
+        assert_eq!((direct.mapping.start, direct.mapping.size, direct.mapping.prot, direct.mapping.mtype), (a, 3 * PAGE, 3, 3));
+        assert_eq!(direct.backing, Some((Sec::Dmem, physical)));
+        let RecordedEvent::Protected(protected, old_prot) = &events[1] else { panic!("protected middle: {:?}", events[1]) };
+        assert_eq!((*old_prot, protected.mapping.prot, protected.mapping.start, protected.mapping.size), (3, PROT_CPU_READ, a + PAGE, PAGE));
+        assert_eq!(protected.backing, Some((Sec::Dmem, physical + PAGE)));
+        let RecordedEvent::Unmapping(old) = &events[2] else { panic!("old middle: {:?}", events[2]) };
+        assert_eq!((old.mapping.start, old.mapping.size, old.mapping.prot), (a + PAGE, PAGE, PROT_CPU_READ));
+        assert_eq!(old.backing, Some((Sec::Dmem, physical + PAGE)));
+        let RecordedEvent::Unmapped(unmapped) = &events[3] else { panic!("committed unmap: {:?}", events[3]) };
+        assert_eq!((unmapped.start, unmapped.end), (a + PAGE, a + 2 * PAGE));
+        let RecordedEvent::Mapped(flexible) = &events[4] else { panic!("new flexible map: {:?}", events[4]) };
+        assert_eq!(flexible.mapping.kind, VmaKind::Flexible);
+        assert_eq!((flexible.mapping.start, flexible.mapping.size), (a + PAGE, PAGE));
+        assert_eq!(flexible.backing, Some((Sec::Anon, flexible.mapping.off)));
+        for (i, backing) in [Some((Sec::Dmem, physical)), flexible.backing, Some((Sec::Dmem, physical + 2 * PAGE))].into_iter().enumerate() {
+            let RecordedEvent::Unmapping(old) = &events[5 + i] else { panic!("failed replacement old piece: {:?}", events[5 + i]) };
+            assert_eq!((old.mapping.start, old.mapping.size, old.backing), (a + i as u64 * PAGE, PAGE, backing));
+        }
+        let RecordedEvent::Unmapped(last) = &events[8] else { panic!("failed replacement unmap: {:?}", events[8]) };
+        assert_eq!((last.start, last.end), (a, a + ANON_SIZE + PAGE));
+        st.dmem_release(physical, 3 * PAGE);
+    }
+
     /// Cached readable runs survive mapping changes that do not touch them.
     #[test]
     fn positional_read_eof_and_error_are_not_full_completion() {
@@ -4447,7 +4409,7 @@ mod tests {
             st.rg_update(g, g + RG_GRAN);
             bump_gen(g, g + RG_GRAN);
         }
-        if !crate::gpu::tune::r2() {
+        if !VM_OBSERVER.readability_map() {
             return;
         }
         assert_eq!(rg_readable(g, 256), None, "the granule map: mixed");

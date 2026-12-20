@@ -55,6 +55,38 @@ mod tests {
     /// VirtualFree's MEM_COALESCE_PLACEHOLDERS (not named by windows-sys).
     const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
+    /// Exercise the facade with the actual runtime query and split callbacks in an isolated
+    /// process, since reserving sections changes process-wide state.
+    #[test]
+    fn platform_facade_maps_sections() {
+        const CHILD: &str = "PRISM5_SECTION_FACADE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "sections::tests::platform_facade_maps_sections", "--nocapture"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            assert!(stdout.contains("1 passed"), "section facade child did not run: {stdout}");
+            return;
+        }
+        let base = if cfg!(target_os = "linux") { 0x3000_0000_0000u64 } else { 0x6000_0000_0000u64 };
+        let k = 0x10000u64;
+        reserve(base, 1 << 30, 64 << 20, 64 << 20).unwrap();
+        map_view(base, 2 * k, Sec::Dmem, 0, PAGE_READWRITE).unwrap();
+        unsafe { *((base + k) as *mut u32) = 0x5EED };
+        let slot = map_alias(base, 2 * k, Sec::Dmem, 0).unwrap();
+        assert_eq!(unsafe { *((alias_of(base, slot) + k) as *const u32) }, 0x5EED);
+        #[cfg(unix)]
+        let generation = split_generation();
+        split_begin(base, base + 2 * k, SPLIT_UNMAP);
+        split_end();
+        #[cfg(unix)]
+        assert_eq!(split_generation(), generation + 2);
+        unmap_view(base).unwrap();
+        alias_unref(base, 2 * k, slot, |_, _| false);
+    }
+
     /// A mixed guest range (FINDINGS.md 2026-10-29): placeholders replaced
     /// by private memory that keeps write watching beside a section view and
     /// its alias, so that mappings GPU work writes and the CPU leaves alone

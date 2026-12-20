@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::os::Win32::Foundation::HANDLE;
 use crate::os::Win32::System::Memory::{MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
-// (The host's address-space calls: `platform::guestvm`, ARCH-SPEC M3.)
+// (The host's address-space calls: `platform::vm`, ARCH-SPEC M3.)
 use crate::vm;
 
 /// Alias slots and their distance from the guest addresses they mirror. A slot is address space
