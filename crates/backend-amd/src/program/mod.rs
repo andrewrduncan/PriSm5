@@ -2,3 +2,4 @@
 
 #[cfg(target_os = "linux")]
 pub mod aco;
+pub mod store;
