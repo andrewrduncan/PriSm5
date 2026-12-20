@@ -8,3 +8,6 @@ rust-version.workspace = true
 
 [dependencies]
 rspirv = "0.13"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8"
