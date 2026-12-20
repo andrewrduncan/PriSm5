@@ -397,8 +397,21 @@ fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>
         prefix.sop2("s_or_b32", word3, S(word3), format);
     }
     prefix.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
+    // Gfx12 SOFFSET can name a scalar register or zero. Keep nonzero guest
+    // inline offsets in the scalar operand rather than folding into OFFSET:
+    // structured mode 0 excludes SOFFSET from its payload bound.
+    let scalar_offset = i.buf_soffset();
+    let scalar_offset = match scalar_offset {
+        0..=128 => scalar_offset,
+        129..=208 | 240..=248 => {
+            let reg = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
+            prefix.sop1("s_mov_b32", reg, crate::asm::Src::Code(scalar_offset));
+            reg
+        }
+        _ => return Err(Refusal(format!("{:#x}: unsupported V# scalar offset operand", i.pc))),
+    };
     let mut out = prefix.words();
-    out.extend([i.w0, (i.w1 & !(0x1f << 16)) | (descriptor as u32 / 4) << 16]);
+    out.extend([i.w0, (i.w1 & !((0x1f << 16) | (0xff << 24))) | (descriptor as u32 / 4) << 16 | (scalar_offset as u32) << 24]);
     Ok(out)
 }
 
@@ -1149,6 +1162,24 @@ mod tests {
         snapshots[resource] = Some(invalid);
         let code = crate::decode_program(&words).unwrap();
         assert!(plain_vsharp_uses(&code, &plan, &snapshots).is_err());
+    }
+
+    #[test]
+    fn vsharp_materializes_nonzero_inline_scalar_offset_without_folding_it() {
+        use crate::asm::Src::I;
+        let mut a = Asm::new();
+        a.mubuf("buffer_load_dword", 1, 0, 0, I(4), 2, false, false);
+        a.end();
+        let words = a.words();
+        let uses = [VsharpUse { pc: 0, guest_format: Some(20) }];
+        let (out, _) = common_subset_with_vsharp_uses(&words, &Opts::default(), &uses, 0xf).unwrap();
+        let code = crate::decode_program(&out).unwrap();
+        let mem = code.iter().position(|i| i.enc == Enc::Mubuf).unwrap();
+        let offset = code[mem].buf_soffset();
+        assert!(offset < OP_VCC_LO && offset >= 4);
+        assert_eq!(code[mem].buf_offset(), 2);
+        assert_eq!(code[mem - 1].base_name(), Some("s_mov_b32"));
+        assert_eq!((code[mem - 1].sdst(), code[mem - 1].ssrc0()), (offset, 132));
     }
 
     #[test]
