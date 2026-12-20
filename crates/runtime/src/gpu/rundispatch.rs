@@ -445,3 +445,188 @@ pub fn run(dir: &Path) -> i32 {
         }
     }
 }
+
+/// `prism5 --app <game> --e2-spec <spec.json> [reps]`: the native experiment's dispatch (E2,
+/// `tools/native-probe`) through today's translated path, for its native-vs-translated GPU time.
+/// The spec's memory regions are mapped at their own guest addresses and filled as
+/// `native-probe e2` fills them (seeded xorshift; `E2_SMALL` / `E2_SMALL_MAX` the same), its
+/// guest-format descriptor patches written, and the guest program put at its address; the
+/// dispatch then goes through the command buffer writers, the command processor, the translation
+/// and the backend `reps` times (warm: the first run translates and compiles). After the first run
+/// the regions are written to `<spec>.vk.bin` (per region: va, size, bytes) for `native-probe e2`
+/// (`E2_VK=<file>`) to compare with rdna::emu. With `DS_PROFILE_GPU=1` the dispatch's GPU time per
+/// run (the stamps around the command, and around its shadow copies) is printed.
+pub fn e2_spec(path: &Path, reps: u32) -> i32 {
+    match e2_spec_run(path, reps.max(1)) {
+        Ok(()) => 0,
+        Err(e) => {
+            println!("e2-spec: {e}");
+            1
+        }
+    }
+}
+
+fn e2_fill(buf: &mut [u8], seed: u64, va: u64) {
+    let mut x = seed | 1;
+    for c in buf.chunks_mut(4) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let w = (x as u32).to_le_bytes();
+        c.copy_from_slice(&w[..c.len()]);
+    }
+    let small: Vec<u64> = std::env::var("E2_SMALL").unwrap_or_default().split(',').filter_map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok()).collect();
+    let max: u32 = std::env::var("E2_SMALL_MAX").ok().and_then(|x| x.parse().ok()).unwrap_or(16);
+    if small.contains(&va) {
+        for b in buf.iter_mut() {
+            *b = 1 + (*b as u32 % max) as u8;
+        }
+    }
+}
+
+fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
+    let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let num = |v: &serde_json::Value| v.as_u64().ok_or_else(|| format!("not a number: {v}"));
+    let arr = |k: &str| j[k].as_array().cloned().ok_or_else(|| format!("spec: no {k}"));
+    let unhex = |s: &str| -> Result<Vec<u8>, String> {
+        if !s.is_ascii() || s.len() % 2 != 0 {
+            return Err("spec: code must consist of hex byte pairs".into());
+        }
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16)
+            .map_err(|_| "spec: invalid hex byte".to_owned())).collect()
+    };
+    let code_va = num(&j["code_va"])?;
+    let rsrc1 = num(&j["rsrc1"])? as u32;
+    let rsrc2 = num(&j["rsrc2"])? as u32;
+    let initiator = num(&j["initiator"])? as u32;
+    let user: Vec<u32> = arr("user")?.iter().map(|v| num(v).map(|x| x as u32)).collect::<Result<_, _>>()?;
+    let groups: Vec<u32> = arr("groups")?.iter().map(|v| num(v).map(|x| x as u32)).collect::<Result<_, _>>()?;
+    let threads: Vec<u32> = arr("threads")?.iter().map(|v| num(v).map(|x| x as u32)).collect::<Result<_, _>>()?;
+    if groups.len() != 3 || threads.len() != 3 || user.len() > 16 {
+        return Err("spec: expected three group and thread dimensions and at most 16 user words".into());
+    }
+    let small_max = std::env::var("E2_SMALL_MAX").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(16);
+    if !(1..=255).contains(&small_max) {
+        return Err("E2_SMALL_MAX must be in 1..=255".into());
+    }
+    let mut regions: Vec<(u64, u64)> = Vec::new();
+    let prot = mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
+    for (i, r) in arr("regions")?.iter().enumerate() {
+        let (va, size) = (num(&r["va"])?, num(&r["size"])?);
+        let end = va.checked_add(size).ok_or("spec: region end overflow")?;
+        if size == 0 || size > isize::MAX as u64 || regions.iter().any(|&(lo, len)| va < lo + len && lo < end) {
+            return Err(format!("spec: invalid or overlapping region {va:#x}+{size:#x}"));
+        }
+        mem::MEM.lock().map(va, size, mem::VmaKind::Internal, prot, 0, 0, "e2-spec region").map_err(|e| format!("region {va:#x}+{size:#x}: {e:?}"))?;
+        let s = unsafe { std::slice::from_raw_parts_mut(va as *mut u8, size as usize) };
+        if r["kind"].as_str() == Some("code") {
+            s.fill(0);
+        } else {
+            e2_fill(s, 0x9E37_79B9_7F4A_7C15 ^ (i as u64 + 1).wrapping_mul(0x1000_0001), va);
+        }
+        regions.push((va, size));
+    }
+    let mapped = |va: u64, len: usize| {
+        va.checked_add(len as u64).is_some_and(|end| regions.iter().any(|&(lo, size)| va >= lo && end <= lo + size))
+    };
+    for p in arr("patches")? {
+        let va = num(&p["va"])?;
+        let w: Vec<u32> = p["guest"].as_array().ok_or("patch without guest words")?.iter().map(|v| num(v).map(|x| x as u32)).collect::<Result<_, _>>()?;
+        if va % 4 != 0 || !mapped(va, w.len() * 4) {
+            return Err(format!("spec: patch outside a mapped region or unaligned at {va:#x}"));
+        }
+        unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), va as *mut u32, w.len()) };
+    }
+    let code = unhex(j["guest_code"].as_str().ok_or("spec: no guest_code")?)?;
+    if code.is_empty() || code.len() % 4 != 0 || code_va % 256 != 0 || !mapped(code_va, code.len()) {
+        return Err("spec: invalid guest program address or length".into());
+    }
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), code_va as *mut u8, code.len()) };
+    // (Programs read tables and pointers at addresses they compute: every page in the guest page
+    // table, as a title's pages get there once a read misses.)
+    if super::pagetable::address() != 0 {
+        for &(va, size) in &regions {
+            for page in (va..va + size).step_by(0x1000) {
+                super::exec::import_missed(page);
+            }
+        }
+    }
+
+    let label = guest(mem::PAGE, "e2-spec label")?;
+    let cb_len = 64 * 1024u64;
+    let cb_mem = guest(cb_len, "e2-spec command buffer")?;
+    let mut cb = [cb_mem, cb_mem + cb_len, cb_mem, cb_mem + cb_len, 0, 0, 0u64, 0];
+    let cbp = cb.as_mut_ptr() as u64;
+    let set = |offset: u32, values: &[u32]| unsafe { agc_cmd::sceAgcCbSetShRegisterRangeDirect(cbp, offset, values.as_ptr(), values.len() as u32) };
+    let mut ok = set(NUM_THREAD_X, &threads) != 0;
+    ok &= set(PGM_LO, &[(code_va >> 8) as u32, (code_va >> 40) as u32]) != 0;
+    ok &= set(PGM_RSRC1, &[rsrc1, rsrc2]) != 0;
+    ok &= set(RESOURCE_LIMITS, &[0]) != 0;
+    ok &= set(USER_DATA_0, &user) != 0;
+    ok &= unsafe { agc_cmd::sceAgcCbDispatch(cbp, groups[0], groups[1], groups[2], initiator & 0x8000) } != 0;
+    ok &= unsafe { agc_cmd::sceAgcCbReleaseMem(cbp, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) } != 0;
+    if !ok {
+        return Err("command buffer writers failed".into());
+    }
+    let dwords = ((unsafe { std::ptr::read_volatile((cbp + 16) as *const u64) } - cb_mem) / 4) as u32;
+    let key = |t: &[(u64, [u64; 4])]| t.iter().filter(|(k, _)| k & 0x0000_FFFF_FFFF_FFFF == code_va).fold([0u64; 4], |a, (_, v)| [a[0] + v[0], a[1] + v[1], a[2] + v[2], a[3] + v[3]]);
+    let mut per: Vec<[u64; 3]> = Vec::new();
+    let mut last = key(&super::exec::shader_times());
+    for rep in 0..reps {
+        unsafe { std::ptr::write_volatile(label as *mut u32, 0) };
+        super::submit(super::GFX, vec![(cb_mem, dwords)]);
+        super::enqueue(super::GFX, Vec::new(), Some(super::Ctl::Finish));
+        wait_label(label, cb_mem, dwords)?;
+        if rep == 0 {
+            let mut out = Vec::new();
+            for &(va, size) in &regions {
+                out.extend_from_slice(&va.to_le_bytes());
+                out.extend_from_slice(&size.to_le_bytes());
+                out.extend_from_slice(unsafe { std::slice::from_raw_parts(va as *const u8, size as usize) });
+            }
+            let dump = path.with_extension("vk.bin");
+            std::fs::write(&dump, out).map_err(|e| e.to_string())?;
+            println!("e2-spec: first run done; memory in {}", dump.display());
+        }
+        // (The stamps are read when the batch is released, a little after the label.)
+        if super::exec::profiling_on() {
+            let t0 = Instant::now();
+            loop {
+                let now = key(&super::exec::shader_times());
+                if now[0] > last[0] {
+                    let n = now[0] - last[0];
+                    for _ in 0..n {
+                        per.push([(now[1] - last[1]) / n, (now[2] - last[2]) / n, (now[3] - last[3]) / n]);
+                    }
+                    last = now;
+                    break;
+                }
+                if t0.elapsed() > Duration::from_secs(2) {
+                    println!("e2-spec: run {rep}: no stamps for {code_va:#x}");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    if per.is_empty() {
+        println!("e2-spec: {reps} runs (DS_PROFILE_GPU=1 times them)");
+        return Ok(());
+    }
+    let med = |k: usize, skip: usize| {
+        let mut v: Vec<u64> = per.iter().skip(skip).map(|x| x[k]).collect();
+        v.sort();
+        v.get(v.len() / 2).copied().unwrap_or(0) as f64 / 1000.0
+    };
+    let list: Vec<String> = per.iter().map(|x| format!("{:.1}", x[0] as f64 / 1000.0)).collect();
+    println!("e2-spec: translated GPU time per run (us): {}", list.join(" "));
+    println!(
+        "e2-spec: translated GPU time, runs 2..{}: median dispatch {:.1} us, shadow copies in {:.1} / out {:.1} us; first run {:.1} us",
+        per.len(),
+        med(0, 1),
+        med(1, 1),
+        med(2, 1),
+        per[0][0] as f64 / 1000.0
+    );
+    Ok(())
+}
