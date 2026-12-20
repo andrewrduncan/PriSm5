@@ -21,6 +21,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod worklists;
+
 pub const CTX_BASE: u32 = 0x28000;
 pub const SH_BASE: u32 = 0xB000;
 pub const UC_BASE: u32 = 0x30000;
@@ -316,6 +318,8 @@ pub struct Cp {
     pub regs: Regs,
     /// `DS_IR_CHECK=1`: the work IR's own state and node beside this one's (`gpu::ircheck`).
     ir_check: Option<Box<super::ircheck::IrCheck>>,
+    list_mode: bool,
+    list_completion: Option<worklists::ListCompletion>,
     index_base: u64,
     index_count: u32,
     num_instances: u32,
@@ -3224,6 +3228,8 @@ impl Cp {
             compute,
             regs: Regs::new(),
             ir_check: super::ircheck::on().then(|| Box::new(super::ircheck::IrCheck::new(CTX_DWORDS, SH_DWORDS, UC_DWORDS, context_defaults()))),
+            list_mode: false,
+            list_completion: None,
             index_base: 0,
             index_count: 0,
             num_instances: 1,
@@ -7971,6 +7977,7 @@ impl Cp {
                         ),
                         Draw::Auto { count } => format!("DRAW_INDEX_AUTO count {count} instances {}", self.num_instances),
                         Draw::IndexOffset { count, first } => format!("DRAW_INDEX_OFFSET_2 count {count} offset {first} base {:#x}", self.index_base),
+                        Draw::MultiAuto if self.list_mode => format!("multi-auto draw opcode {opcode:#x}"),
                         _ => format!("indirect draw opcode {opcode:#x} offset {:#x} base {:#x}{}", p(0), self.draw_indirect_base, indirect.take().map(|s| format!(" {s}")).unwrap_or_default()),
                     };
                     let what = match (h & 1 != 0).then(|| self.pred_value()) {
@@ -8302,8 +8309,12 @@ impl Cp {
             Op::Unknown { private: Some(other) } => crate::warn!("gpu[{}]: unknown private packet op {other} at {at:#x}", self.name),
             Op::Unknown { private: None } => {
                 if self.unknown_seen.insert(opcode) {
-                    let words: Vec<String> = (0..n.min(8)).map(|i| format!("{:08x}", p(i))).collect();
-                    crate::warn!("gpu[{}]: unhandled PM4 opcode {opcode:#04x} (header {h:#010x}, {n} dwords: {}) at {at:#x}", self.name, words.join(" "));
+                    if self.list_mode {
+                        crate::warn!("gpu[{}]: unhandled PM4 opcode {opcode:#04x} (header {h:#010x}, {n} dwords) at {at:#x}", self.name);
+                    } else {
+                        let words: Vec<String> = (0..n.min(8)).map(|i| format!("{:08x}", p(i))).collect();
+                        crate::warn!("gpu[{}]: unhandled PM4 opcode {opcode:#04x} (header {h:#010x}, {n} dwords: {}) at {at:#x}", self.name, words.join(" "));
+                    }
                 }
             }
         }
@@ -8934,12 +8945,18 @@ impl Cp {
             return;
         }
         let source = self.eop_source;
+        let interrupt = r.raises();
+        let raise = interrupt.then(|| {
+            if self.list_mode {
+                worklists::Completion::List(self.list_completion.take().expect("release interrupt missing its work-list completion item"))
+            } else {
+                worklists::Completion::Immediate(super::retire::sink().item(gpu_backend::QueueId(source), super::retire::Effect::Interrupt { context: ctx }))
+            }
+        });
         let seq = self.effect(
             true,
             write.then_some((a, 8)),
             {
-                let interrupt = r.raises();
-                let raise = interrupt.then(|| super::retire::sink().item(gpu_backend::QueueId(source), super::retire::Effect::Interrupt { context: ctx }));
                 let perform = move || {
                     if write {
                         match data_sel {
@@ -9388,7 +9405,7 @@ impl Cp {
         // completes here as for a flip).
         if super::replay::replaying() {
             self.sync();
-        } else if super::tune::flip_async() {
+        } else if self.list_mode || super::tune::flip_async() {
             if super::itemcensus::on() && self.is_main_gfx() {
                 super::itemcensus::flip();
             }
@@ -9402,26 +9419,32 @@ impl Cp {
             // completed (as the hardware's CP queues it) instead of the
             // command processor waiting for that work here.
             let len = 4 * (n + 1);
-            let mut r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
-            if r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) {
-                // (The open batch submitted first: the flips filling the queue commit once
-                // the batches holding them complete, and one may be this one: see below.)
-                if let Some(e) = self.exec.as_mut() {
-                    e.submit_for("flip slot wait");
-                }
-                set_state(&self.name, format!("flip of buffer {index}: waiting for a free flip slot"));
-                while r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() {
-                    std::thread::sleep(Duration::from_micros(500));
-                    r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
-                }
-                set_state(&self.name, "running".into());
-            }
-            match r {
-                Ok(ticket) => {
-                    let shown = super::retire::sink().item(gpu_backend::QueueId(self.eop_source), super::retire::Effect::Flip { ticket });
+            if self.list_mode {
+                if let Some(shown) = self.list_completion.take() {
                     self.effect(true, None, Box::new(move || shown.reached()));
                 }
-                Err(e) => crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})", self.name),
+            } else {
+                let mut r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
+                if r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) {
+                    // (The open batch submitted first: the flips filling the queue commit once
+                    // the batches holding them complete, and one may be this one: see below.)
+                    if let Some(e) = self.exec.as_mut() {
+                        e.submit_for("flip slot wait");
+                    }
+                    set_state(&self.name, format!("flip of buffer {index}: waiting for a free flip slot"));
+                    while r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() {
+                        std::thread::sleep(Duration::from_micros(500));
+                        r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
+                    }
+                    set_state(&self.name, "running".into());
+                }
+                match r {
+                    Ok(ticket) => {
+                        let shown = super::retire::sink().item(gpu_backend::QueueId(self.eop_source), super::retire::Effect::Flip { ticket });
+                        self.effect(true, None, Box::new(move || shown.reached()));
+                    }
+                    Err(e) => crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})", self.name),
+                }
             }
             self.recheck_dropped();
             let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;

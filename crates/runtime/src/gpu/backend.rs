@@ -2,7 +2,9 @@
 //! queue records the decoded nodes directly, retaining its existing recording strategy.
 
 use gpu_backend::*;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
+use parking_lot::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -15,11 +17,17 @@ pub use super::exec::Exec as VulkanQueue;
 pub struct VulkanBackend {
     caps: OnceLock<Caps>,
     sink: RwLock<Option<Arc<dyn CompletionSink>>>,
+    queues: OnceLock<Mutex<HashMap<QueueId, Arc<Mutex<super::cp::Cp>>>>>,
 }
 
 impl VulkanBackend {
     const fn new() -> Self {
-        Self { caps: OnceLock::new(), sink: RwLock::new(None) }
+        Self { caps: OnceLock::new(), sink: RwLock::new(None), queues: OnceLock::new() }
+    }
+
+    fn queue(&self, id: QueueId) -> Arc<Mutex<super::cp::Cp>> {
+        let mut queues = self.queues.get_or_init(|| Mutex::new(HashMap::new())).lock();
+        Arc::clone(queues.entry(id).or_insert_with(|| Arc::new(Mutex::new(super::cp::Cp::new_work_queue(id)))))
     }
 }
 
@@ -74,14 +82,14 @@ impl Backend for VulkanBackend {
         panic!("cross-backend GPU writes require same-VA Vulkan mode");
     }
 
-    fn submit(&self, _q: QueueId, _list: WorkList) -> Ticket {
-        panic!("Vulkan work-list consumer is not installed yet");
+    fn submit(&self, q: QueueId, list: WorkList) -> Ticket {
+        let sink = self.sink.read().unwrap().clone().expect("work-list submission requires a completion sink");
+        let seq = self.queue(q).lock().execute_work_list(q, list, &sink);
+        Ticket { queue: q, seq }
     }
 
-    fn satisfied(&self, _q: QueueId, _cond: &WaitCond) -> bool {
-        // The immediate CP still owns queue-local promises and ordering. Moving waits separately
-        // would lose those dependencies; the list consumer must install its own queue state.
-        panic!("Vulkan work-list wait is not installed yet");
+    fn satisfied(&self, q: QueueId, cond: &WaitCond) -> bool {
+        self.queue(q).lock().work_wait_satisfied(cond)
     }
 
     fn pending_writer(&self, range: GuestRange) -> Option<TicketSet> {
