@@ -706,6 +706,18 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
    if (code.empty() || std::none_of(code.begin(), code.end(), [](const Line& line) { return line.mn == "s_endpgm"; }))
       die("listing lacks a program end");
 
+   // Preserve an explicit compute table header while constructing the guest
+   // entry prologue. The table setup is inserted first, so shifted ordinary
+   // system inputs are restored before that prologue uses guest numbering.
+   Line compute_image_header;
+   const bool compute_image_table = !code.empty() && code.front().mn == "native_cs_image_table";
+   if (compute_image_table) {
+      compute_image_header = std::move(code.front());
+      code.erase(code.begin());
+      if (!in.compute_abi || in.stage != LiftStage::Compute)
+         die("compute host image table requires guest compute entry ABI");
+   }
+
    /* Guest compute entry ABI. Workgroup IDs are ordinary SGPRs until gfx12,
     * where X comes from TTMP9 and Y/Z are packed in TTMP7. gfx11+ supplies
     * local IDs packed in v0. Keep the original entry label on the guest code
@@ -792,22 +804,32 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       code.insert(code.begin(), prologue.begin(), prologue.end());
    }
 
-   // An explicit pixel-only host image table supplies native T#s at draw
-   // time. Its appended user pointer shifts the primitive mask and any other
-   // proved system inputs. Save the pointer and restore their guest numbering
+   if (compute_image_table)
+      code.insert(code.begin(), std::move(compute_image_header));
+
+   // An explicit host image table supplies native T#s at draw/dispatch
+   // time. Its appended user pointer shifts ordinary system inputs. Save
+   // the pointer and restore their guest numbering
    // before executing the original shader. Decorated MIMG instructions load
    // the selected descriptor into a never-used scalar register group.
-   if (!code.empty() && code.front().mn == "native_ps_image_table") {
+   if (!code.empty() && (code.front().mn == "native_ps_image_table" || code.front().mn == "native_cs_image_table")) {
       const Line& header = code.front();
       int64_t guest_user, system_count;
-      if (in.stage != LiftStage::Pixel || gfx < GFX11 || !header.labels.empty() ||
-          header.ops.size() != 2 || !header.mods.empty() || !parse_int(header.ops[0], &guest_user) ||
-          !parse_int(header.ops[1], &system_count) || guest_user < 0 || guest_user > 30 ||
-          system_count < 1 || system_count > 8)
+      if (gfx < GFX11 || !header.labels.empty() || header.ops.size() != 2 || !header.mods.empty() ||
+          !parse_int(header.ops[0], &guest_user) || !parse_int(header.ops[1], &system_count) || guest_user < 0 || guest_user > 30)
+         die("invalid host image table ABI");
+      if (compute_image_table) {
+         unsigned expected_system = !!(compute_rsrc2 & (1 << 10));
+         if (gfx < GFX12)
+            expected_system += __builtin_popcount((compute_rsrc2 >> 7) & 7);
+         if (guest_user != ((compute_rsrc2 >> 1) & 31) || system_count != expected_system)
+            die("compute host image table system inputs disagree with guest RSRC2");
+      } else if (in.stage != LiftStage::Pixel || system_count < 1 || system_count > 8) {
          die("invalid pixel host image table ABI");
+      }
       unsigned slot = ((unsigned)guest_user + 1) & ~1u;
       unsigned host_user = slot + 2;
-      if (host_user > 32) die("host image table exceeds user SGPR allocation");
+      if (host_user > (compute_image_table ? 16u : 32u)) die("host image table exceeds user SGPR allocation");
       auto regs = graphics_registers(code, std::max(32u, host_user + (unsigned)system_count));
       auto unused = [&](unsigned count, unsigned align) {
          for (unsigned s = 32; s + count <= regs.used_s.size(); s += align) {
@@ -878,7 +900,7 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          }
          lowered.push_back(std::move(line));
       }
-      if (!loads) die("pixel host image table has no image loads");
+      if (!loads) die("host image table has no image loads");
       code = std::move(lowered);
    }
 

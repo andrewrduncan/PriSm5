@@ -216,8 +216,21 @@ fn main() {
                 assert_eq!(files.len(), 7, "host-patched fixture takes no guest snapshots");
                 return rdna::reenc::prepare(&program, ComputeDescriptors::HostPatched);
             }
-            with_native_snapshots(&files[7..], program.resources().resources.len(), |proof|
-                rdna::reenc::prepare(&program, ComputeDescriptors::Guest(proof)))
+            with_native_snapshots(&files[7..], program.resources().resources.len(), |proof| {
+                if let Some(indices) = files[7..].iter().find_map(|a| a.strip_prefix("--host-image-table=")) {
+                    let mut resources = vec![false; program.resources().resources.len()];
+                    for index in indices.split(',') { resources[index.parse::<usize>().expect("image resource index")] = true; }
+                    let mut writable_resources = vec![false; resources.len()];
+                    if let Some(indices) = files[7..].iter().find_map(|a| a.strip_prefix("--host-image-writable=")) {
+                        for index in indices.split(',') { writable_resources[index.parse::<usize>().expect("writable image resource index")] = true; }
+                    }
+                    let result = rdna::reenc::prepare_compute_host_images(&program, proof, rdna::reenc::ComputeHostImageTableProof { resources: &resources, writable_resources: &writable_resources })?;
+                    eprintln!("compute host image table user slot {} host RSRC2 {:#x} slots {}", result.table_user_sgpr, result.host_rsrc2, result.table_slots);
+                    Ok(result.prepared)
+                } else {
+                    rdna::reenc::prepare(&program, ComputeDescriptors::Guest(proof))
+                }
+            })
         });
         match result {
             Ok(prepared) => {

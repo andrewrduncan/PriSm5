@@ -1828,3 +1828,57 @@ fn depth_export_probe() {
         }
     }
 }
+
+/// The appended compute table must not displace guest workgroup IDs. Every
+/// pixel contains its unique 2D index, with the unused allocation tail intact.
+#[test]
+#[ignore = "GPU: GFX11 host image table on the compute ring, serialize under GPU lock"]
+fn compute_host_image_table_remaps_workgroup_inputs() {
+    use backend_amd::device::GfxLevel;
+    use backend_amd::pm4::Dispatch;
+    use backend_amd::program::aco;
+    use rdna::reenc::{self, ComputeHostImageTableProof, ComputeLaunch, ComputePlan, DescriptorSnapshots, NativeGfx};
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    assert_eq!(dev.info.gfx, Some(GfxLevel::Gfx11_5));
+    // Guest gfx1030: combine 8x8 local and workgroup X/Y, store y*64+x+1.
+    let guest = [0xd7460000, 0x04010608, 0xd7460001, 0x04050609, 0xd7460002, 0x04010d01, 0x4a040481, 0xf0201108, 0x00000200, 0xbf810000];
+    let launch = ComputeLaunch { code_base: 0x10_0000_0000, rsrc1: 0x402c0000, rsrc2: 0x990, wave: 64, host: NativeGfx::Gfx11 };
+    let plan = ComputePlan::new(&guest, launch).unwrap();
+    let prepared = reenc::prepare_compute_host_images(&plan, DescriptorSnapshots::default(), ComputeHostImageTableProof { resources: &[true], writable_resources: &[true] }).unwrap();
+    assert_eq!((prepared.table_user_sgpr, prepared.host_rsrc2, prepared.table_slots), (8, 0x994, 1));
+    let bridge = aco::bridge().unwrap();
+    let lifted = bridge.lift_wave(GfxLevel::Gfx11_5, 64, &prepared.prepared.listing, Some(launch.rsrc2), 0).unwrap();
+    let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
+    let bytes: Vec<u8> = lifted.code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    code.write(0, &bytes);
+    let output = GpuBuf::new(&dev, 64 << 10, false, false).unwrap();
+    output.write(0, &vec![0xab; output.size as usize]);
+    // The same linear R32_UINT 64x64 layout as the byte-exact GFX11
+    // storage calibration, with row pitch 256 and no compression.
+    let descriptor = [(output.va >> 8) as u32, ((output.va >> 40) as u32 & 0xff) | (20 << 20) | (3 << 30), 15 | (63 << 14), 0x90000fac, 0, 0, 0, 0];
+    let table = code.va + 0x8000;
+    code.write(0x8000, &descriptor.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+    let mut user = vec![0; 8];
+    user.extend([table as u32, (table >> 32) as u32]);
+    let dispatch = Dispatch {
+        code_va: code.va, rsrc1: ((lifted.vgprs.max(1) - 1) / 4) | (0xC0 << 12) | (1 << 25), rsrc2: prepared.host_rsrc2, rsrc3: 0,
+        threads: [8, 8, 1], groups: [8, 8, 1], tmpring: 0, user, initiator: 1,
+    };
+    let mut queue = Queue::new(&dev, QueueId(0), Engine::Compute { ring: 0 }).unwrap();
+    let mut commands = ib(&dev);
+    commands.acquire_inv();
+    commands.dispatch(&dispatch);
+    commands.release(code.va + 0xc000, Some(1), false, true);
+    let ticket = queue.submit(&mut commands, &[], 0).unwrap();
+    if !matches!(queue.wait(ticket.seq, Duration::from_secs(5)), Ok(true)) {
+        eprintln!("compute host image table completion unknown");
+        std::process::exit(1);
+    }
+    assert!(dev.new_fault().is_none());
+    assert_eq!(code.read_u64(0xc000) as u32, 1);
+    let expected: Vec<u8> = (1..=4096u32).flat_map(u32::to_le_bytes).chain(std::iter::repeat_n(0xab, output.size as usize - 4096 * 4)).collect();
+    let actual = unsafe { std::slice::from_raw_parts(output.cpu, output.size as usize) };
+    assert_eq!(actual, expected.as_slice());
+    eprintln!("compute host image table: all {} bytes exact, 4096 unique pixels", expected.len());
+}

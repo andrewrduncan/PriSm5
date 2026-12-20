@@ -424,19 +424,72 @@ fn prepare_graphics_host_images_impl(program: &GraphicsPlan<'_>, descriptors: De
     if host_user > 32 {
         return Err(Refusal("host image table pointer exceeds user SGPR allocation".into()));
     }
+    let (offsets, table_slots) = host_image_table_offsets(&program.code, &program.plan, proof.resources, proof.writable_resources)?;
+    let reserved_count = 32.max(u32::from(host_user) + u32::from(proof.ps_system_sgprs));
+    let reserved = (1u128 << reserved_count) - 1;
+    let mut prepared = prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), sample_a_base_ops, true)?;
+    annotate_host_image_table(&mut prepared, offsets, format!("native_ps_image_table {}, {}\n", program.user, proof.ps_system_sgprs))?;
+    Ok(PreparedHostImages { prepared, table_user_sgpr: slot, host_user_sgprs: host_user, table_slots })
+}
+
+/// Compute dispatch host image table proof. The image owner supplies the
+/// exact current host view for every used resource and independently proves
+/// the ownership/write-back lifetime for storage writes.
+pub struct ComputeHostImageTableProof<'a> {
+    pub resources: &'a [bool],
+    pub writable_resources: &'a [bool],
+}
+
+pub struct PreparedComputeHostImages {
+    pub prepared: Prepared,
+    pub table_user_sgpr: u16,
+    /// Final host COMPUTE_PGM_RSRC2 (only USER_SGPR differs from guest).
+    /// Pass the ORIGINAL guest RSRC2 to ACO's compute entry ABI lowering.
+    pub host_rsrc2: u32,
+    pub table_slots: usize,
+}
+
+/// Static host-image uses for a standalone compute dispatch. The caller owns
+/// the table and every allocation through retirement, and appends its pointer
+/// to the actual host user-data snapshot at `table_user_sgpr`.
+pub fn prepare_compute_host_images(program: &ComputePlan<'_>, descriptors: DescriptorSnapshots<'_>, proof: ComputeHostImageTableProof<'_>) -> Result<PreparedComputeHostImages, Refusal> {
+    let launch = program.launch;
+    let user = ((launch.rsrc2 >> 1) & 31) as u16;
+    let slot = user.next_multiple_of(2);
+    let host_user = slot + 2;
+    // Compute's user-data allocation is limited to 16 SGPRs on these hosts.
+    if host_user > 16 {
+        return Err(Refusal("compute host image table exceeds user SGPR allocation".into()));
+    }
+    let tg_size = u32::from(launch.rsrc2 & (1 << 10) != 0);
+    let system_count = match launch.host {
+        NativeGfx::Gfx11 => ((launch.rsrc2 >> 7) & 7).count_ones() + tg_size,
+        // Workgroup IDs come from TTMP on GFX12. TG_SIZE, if enabled,
+        // is the only ordinary hardware system SGPR following user data.
+        NativeGfx::Gfx12 => tg_size,
+    };
+    let (offsets, table_slots) = host_image_table_offsets(&program.code, &program.plan, proof.resources, proof.writable_resources)?;
+    let reserved = (1u128 << 32) - 1;
+    let mut prepared = prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), false, true)?;
+    annotate_host_image_table(&mut prepared, offsets, format!("native_cs_image_table {user}, {system_count}\n"))?;
+    let host_rsrc2 = (launch.rsrc2 & !0x3e) | (u32::from(host_user) << 1);
+    Ok(PreparedComputeHostImages { prepared, table_user_sgpr: slot, host_rsrc2, table_slots })
+}
+
+fn host_image_table_offsets(code: &[Inst], plan: &analysis::Plan, resources: &[bool], writable_resources: &[bool]) -> Result<(Vec<usize>, usize), Refusal> {
     let mut offsets = Vec::new();
     let mut table_slots = 0usize;
-    for i in program.code.iter().filter(|i| i.enc == crate::Enc::Mimg) {
+    for i in code.iter().filter(|i| i.enc == crate::Enc::Mimg) {
         let name = i.base_name().unwrap_or("");
         if !(name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather4") || matches!(name, "image_get_lod" | "image_get_resinfo" | "image_store")) {
             return Err(Refusal(format!("{:#x}: host table image instruction is not admitted", i.pc)));
         }
-        let &(index, _) = program.plan.inst_res.get(&i.pc).ok_or_else(|| Refusal(format!("{:#x}: no host image provenance", i.pc)))?;
-        let resource = program.plan.resources.get(index).ok_or_else(|| Refusal("host image resource is outside the plan".into()))?;
-        if resource.kind != analysis::ResKind::Image || resource.runtime || resource.open || resource.picked || !proof.resources.get(index).copied().unwrap_or(false) {
+        let &(index, _) = plan.inst_res.get(&i.pc).ok_or_else(|| Refusal(format!("{:#x}: no host image provenance", i.pc)))?;
+        let resource = plan.resources.get(index).ok_or_else(|| Refusal("host image resource is outside the plan".into()))?;
+        if resource.kind != analysis::ResKind::Image || resource.runtime || resource.open || resource.picked || !resources.get(index).copied().unwrap_or(false) {
             return Err(Refusal(format!("{:#x}: host image view is unproved", i.pc)));
         }
-        if resource.written && !proof.writable_resources.get(index).copied().unwrap_or(false) {
+        if resource.written && !writable_resources.get(index).copied().unwrap_or(false) {
             return Err(Refusal(format!("{:#x}: writable host image view is unproved", i.pc)));
         }
         let offset = index.checked_mul(32).filter(|&o| o <= 0xfffff).ok_or_else(|| Refusal("host image table offset overflow".into()))?;
@@ -446,9 +499,10 @@ fn prepare_graphics_host_images_impl(program: &GraphicsPlan<'_>, descriptors: De
     if offsets.is_empty() {
         return Err(Refusal("host image table contains no image uses".into()));
     }
-    let reserved_count = 32.max(u32::from(host_user) + u32::from(proof.ps_system_sgprs));
-    let reserved = (1u128 << reserved_count) - 1;
-    let mut prepared = prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), sample_a_base_ops, true)?;
+    Ok((offsets, table_slots))
+}
+
+fn annotate_host_image_table(prepared: &mut Prepared, offsets: Vec<usize>, header: String) -> Result<(), Refusal> {
     // Common rewriting preserves MIMG order. Attach the resource offset to
     // each resulting MIMG listing; ACO turns it into a scalar T# table load.
     use std::fmt::Write;
@@ -464,7 +518,7 @@ fn prepare_graphics_host_images_impl(program: &GraphicsPlan<'_>, descriptors: De
             mask | (u32::from((free >> s) & 255 == 255) << (s / 4))
         })
     });
-    let mut listing = format!("native_ps_image_table {}, {}\n", program.user, proof.ps_system_sgprs);
+    let mut listing = header;
     let mut offsets = offsets.into_iter();
     for line in prepared.listing.lines() {
         if line.trim_start().starts_with("image_") {
@@ -479,7 +533,7 @@ fn prepare_graphics_host_images_impl(program: &GraphicsPlan<'_>, descriptors: De
         return Err(Refusal("host image listing lost a MIMG instruction".into()));
     }
     prepared.listing = listing;
-    Ok(PreparedHostImages { prepared, table_user_sgpr: slot, host_user_sgprs: host_user, table_slots })
+    Ok(())
 }
 
 fn prepare_common(words: &[u32], code: &[Inst], plan: &analysis::Plan, code_base: u64, rsrc1: u32,
@@ -644,6 +698,26 @@ mod tests {
         assert!(prepare_graphics(&program, Descriptors::Guest(DescriptorSnapshots::default())).is_err());
         assert!(GraphicsPlan::new(&words, GraphicsLaunch { rsrc2: 9, ..launch }).is_err());
         assert!(GraphicsPlan::new(&words, GraphicsLaunch { rsrc2: 8 | (1 << 28), ..launch }).is_err());
+    }
+
+    #[test]
+    fn compute_host_table_shifts_only_actual_hardware_system_inputs() {
+        let opcode = crate::asm::opcode(crate::tables::MIMG, "image_store") as u32;
+        let words = [(0x3c << 26) | (opcode << 18) | (1 << 8) | (1 << 3), 4 << 8, 0xbf810000];
+        let launch = ComputeLaunch { code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, rsrc2: 16 | (3 << 7) | (1 << 10), wave: 64, host: NativeGfx::Gfx11 };
+        let prepare = |host, writable: &[bool]| {
+            let program = ComputePlan::new(&words, ComputeLaunch { host, ..launch }).unwrap();
+            prepare_compute_host_images(&program, DescriptorSnapshots::default(), ComputeHostImageTableProof { resources: &[true], writable_resources: writable })
+        };
+        assert!(prepare(NativeGfx::Gfx11, &[false]).is_err());
+        let gfx11 = prepare(NativeGfx::Gfx11, &[true]).unwrap();
+        assert_eq!((gfx11.table_user_sgpr, gfx11.host_rsrc2, gfx11.table_slots), (8, (launch.rsrc2 & !0x3e) | 20, 1));
+        assert!(gfx11.prepared.listing.starts_with("native_cs_image_table 8, 3\n"));
+        assert!(gfx11.prepared.listing.contains("host_image_table:0"));
+        let gfx12 = prepare(NativeGfx::Gfx12, &[true]).unwrap();
+        assert!(gfx12.prepared.listing.starts_with("native_cs_image_table 8, 1\n"));
+        let program = ComputePlan::new(&words, ComputeLaunch { rsrc2: 30, ..launch }).unwrap();
+        assert!(prepare_compute_host_images(&program, DescriptorSnapshots::default(), ComputeHostImageTableProof { resources: &[true], writable_resources: &[true] }).is_err());
     }
 
     #[test]
