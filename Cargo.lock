@@ -1440,6 +1440,9 @@ dependencies = [
 [[package]]
 name = "gpu-backend"
 version = "0.1.0"
+dependencies = [
+ "guest-gpu",
+]
 
 [[package]]
 name = "gpu-hal"
