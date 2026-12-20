@@ -27,10 +27,10 @@ fn print_native_plan(code: &[rdna::Inst], plan: &rdna::analysis::Plan) {
         }
         _ => r#"{"kind":"unresolved"}"#.into(),
     };
-    let resources: Vec<_> = plan.resources.iter().map(|r| {
+    let resources: Vec<_> = plan.resources.iter().enumerate().map(|(index, r)| {
         let words: Vec<_> = r.dwords.iter().map(&dword).collect();
-        format!(r#"{{"kind":"{:?}","read":{},"written":{},"formatted":{},"runtime":{},"open":{},"picked":{},"table_pc":{},"dwords":[{}]}}"#,
-            r.kind, r.read, r.written, r.formatted, r.runtime, r.open, r.picked, number(r.table), words.join(","))
+        format!(r#"{{"kind":"{:?}","read":{},"written":{},"formatted":{},"runtime":{},"open":{},"picked":{},"approximate_sampler":{},"table_pc":{},"dwords":[{}]}}"#,
+            r.kind, r.read, r.written, r.formatted, r.runtime, r.open, r.picked, plan.approximate_samplers.contains(&index), number(r.table), words.join(","))
     }).collect();
     let pcs: Vec<_> = code.iter().filter(|i| plan.inst_res.contains_key(&i.pc)).map(|i| i.pc).collect();
     let scratch = rdna::reenc::scratch_sgprs_before(code, &pcs).ok();
@@ -83,7 +83,8 @@ fn main() {
     // guest's code was read (for its `s_getpc_b64`). The code ends at the file's `sl00` footer.
     // --common-vsharp <file> <out> <hex address> <pc[:guest format]>... [--reserved=<hex mask>]
     // Plain descriptor uses with the optional format proved by the caller.
-    if files.first().is_some_and(|f| f == "--common" || f == "--common-vsharp") && files.len() >= 3 {
+    // --common-sampler <file> <out> <hex address> gfx11|gfx12 <pc>... [--reserved=<hex mask>]
+    if files.first().is_some_and(|f| matches!(f.as_str(), "--common" | "--common-vsharp" | "--common-sampler")) && files.len() >= 3 {
         let mut bytes = std::fs::read(&files[1]).expect("read shader");
         if let Some(at) = bytes.windows(4).position(|w| w == b"sl00") {
             bytes.truncate(at);
@@ -117,6 +118,26 @@ fn main() {
             assert!(!shims.is_empty(), "at least one V# shim PC required");
             rdna::reenc::common_subset_with_vsharp_uses(
                 &code, &rdna::reenc::Opts { code_base: base, ..Default::default() }, &shims, reserved,
+            )
+        } else if files[0] == "--common-sampler" {
+            let host = match files[4].as_str() {
+                "gfx11" => rdna::reenc::NativeGfx::Gfx11,
+                "gfx12" => rdna::reenc::NativeGfx::Gfx12,
+                _ => panic!("sampler host must be gfx11 or gfx12"),
+            };
+            let mut samplers = Vec::new();
+            let mut reserved = 0;
+            for arg in files.iter().skip(5) {
+                if let Some(mask) = arg.strip_prefix("--reserved=") {
+                    reserved = u128::from_str_radix(mask.trim_start_matches("0x"), 16).expect("hex SGPR mask");
+                } else {
+                    let pc = u32::from_str_radix(arg.trim_start_matches("0x"), 16).expect("hex pc");
+                    samplers.push(rdna::reenc::SamplerUse { pc, host });
+                }
+            }
+            assert!(!samplers.is_empty(), "at least one S# shim PC required");
+            rdna::reenc::common_subset_with_descriptor_uses(
+                &code, &rdna::reenc::Opts { code_base: base, ..Default::default() }, &[], &samplers, reserved,
             )
         } else {
             rdna::reenc::common_subset(&code, base)

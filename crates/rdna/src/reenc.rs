@@ -16,6 +16,9 @@
 
 use crate::{bits, Enc, Ext, Inst, OP_LITERAL, OP_VCC_LO, OP_VGPR0};
 
+mod sampler;
+pub use sampler::{plain_sampler_uses, NativeGfx, SamplerUse};
+
 /// Why a program is not rewritten.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Refusal(pub String);
@@ -52,6 +55,8 @@ pub struct Stats {
     pub getpcs: u32,
     /// Buffer accesses with a copied native-layout V#.
     pub vsharp_shims: u32,
+    /// Sampled image accesses with a copied native-layout S#.
+    pub sampler_shims: u32,
     /// VGPRs taken above the program's highest.
     pub temps: u32,
 }
@@ -412,6 +417,14 @@ pub struct VsharpUse {
 pub fn common_subset_with_vsharp_uses(
     words: &[u32], opts: &Opts, shims: &[VsharpUse], reserved_sgprs: u128,
 ) -> Result<(Vec<u32>, Stats), Refusal> {
+    common_subset_with_descriptor_uses(words, opts, shims, &[], reserved_sgprs)
+}
+
+/// Re-encode selected buffer and sampler descriptor uses, with scratch registers shared
+/// by the two conversions. Every selected use must have its descriptor layout proved.
+pub fn common_subset_with_descriptor_uses(
+    words: &[u32], opts: &Opts, shims: &[VsharpUse], samplers: &[SamplerUse], reserved_sgprs: u128,
+) -> Result<(Vec<u32>, Stats), Refusal> {
     let code_base = opts.code_base;
     let code = crate::decode_program(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
     let mut st = Stats { insts: code.len() as u32, ..Stats::default() };
@@ -419,13 +432,17 @@ pub fn common_subset_with_vsharp_uses(
     if shim_uses.len() != shims.len() {
         return Err(Refusal("duplicate buffer V# shim PC".into()));
     }
-    let scratch = if shims.is_empty() {
+    let sampler_uses: crate::HashMap<_, _> = samplers.iter().map(|&use_info| (use_info.pc, use_info)).collect();
+    if sampler_uses.len() != samplers.len() || sampler_uses.keys().any(|pc| shim_uses.contains_key(pc)) {
+        return Err(Refusal("duplicate descriptor shim PC".into()));
+    }
+    let scratch = if shims.is_empty() && samplers.is_empty() {
         crate::HashMap::default()
     } else {
-        let pcs: Vec<_> = shims.iter().map(|use_info| use_info.pc).collect();
+        let pcs: Vec<_> = shims.iter().map(|use_info| use_info.pc).chain(samplers.iter().map(|use_info| use_info.pc)).collect();
         let masks = scratch_sgprs_before(&code, &pcs)?;
-        if masks.len() != shims.len() {
-            return Err(Refusal("buffer V# shim PC outside the program".into()));
+        if masks.len() != pcs.len() {
+            return Err(Refusal("descriptor shim PC outside the program".into()));
         }
         masks
     };
@@ -434,7 +451,7 @@ pub fn common_subset_with_vsharp_uses(
     let static_jumps: crate::HashMap<u32, u32> = crate::pcflow::PcFlow::of(&code).map(|f| f.static_jumps.into_iter().collect()).unwrap_or_default();
     let wanted = |i: &Inst| {
         let name = i.base_name().unwrap_or("");
-        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc)
+        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc)
     };
     if !code.iter().any(wanted) && !code.iter().any(crate::pcflow::is_pc_op) {
         st.out_insts = st.insts;
@@ -508,6 +525,13 @@ pub fn common_subset_with_vsharp_uses(
             let rewritten = vsharp_shim(i, use_info, scratch[&i.pc] & !reserved_sgprs)?;
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("V# shim decode: {}", e.0)))?.len() as u32;
             st.vsharp_shims += 1;
+            chunks.push(rewritten);
+            continue;
+        }
+        if let Some(&use_info) = sampler_uses.get(&i.pc) {
+            let rewritten = sampler::sampler_shim(i, &raw, use_info, scratch[&i.pc] & !reserved_sgprs)?;
+            st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("S# shim decode: {}", e.0)))?.len() as u32;
+            st.sampler_shims += 1;
             chunks.push(rewritten);
             continue;
         }
@@ -1036,6 +1060,66 @@ mod tests {
         assert!(!free(0, 31));
         assert!(!free(3, 20));
         assert!(free(5, 12));
+    }
+
+    #[test]
+    fn sampler_copy_converts_fields_and_preserves_scc() {
+        use crate::asm::Src::{I, L, S};
+        let guest = [0x1234_5678, 0xa973_4567, 0x2567_89ab, 0xc000_0abc];
+        for host in [NativeGfx::Gfx11, NativeGfx::Gfx12] {
+            for scc in [0, 1] {
+                let mut a = Asm::new();
+                for (idx, word) in guest.into_iter().enumerate() {
+                    a.sop1("s_mov_b32", 8 + idx as u16, L(word));
+                }
+                a.sopc("s_cmp_lg_u32", I(scc), I(0));
+                let (prefix, desc) = sampler::sampler_prefix(8, 0xffff_0000, host, 0).unwrap();
+                a.raw(&prefix);
+                a.sop2("s_cselect_b32", 31, I(1), I(0));
+                a.end();
+                let (sgprs, _) = run(&a.words(), 1);
+                let mut expected = guest;
+                expected[3] = 0xc000_0000 | (0xabc << 18);
+                if host == NativeGfx::Gfx12 {
+                    expected[1] = 0xa000_0567 | (0x734 << 13);
+                    expected[2] = 0x6567_89ab;
+                    expected[3] |= 2;
+                }
+                assert_eq!(&sgprs[8..12], &guest);
+                assert_eq!(&sgprs[desc as usize..desc as usize + 4], &expected);
+                assert_eq!(sgprs[31], scc as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn sampler_admission_and_rewrite_preserve_image_operands() {
+        // image_sample v5, v[20:21], s[0:7], s[8:11]; s_endpgm
+        let words = [0xf080_0f08, 0x0040_0514, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze_opts(&code, 12, 0, false, false);
+        let resource = plan.inst_res[&0].1.unwrap();
+        let mut snapshots = vec![None; plan.resources.len()];
+        snapshots[resource] = Some([0, 0, 0, 0xc000_0001]);
+        assert!(plain_sampler_uses(&code, &plan, &snapshots, NativeGfx::Gfx11, false).is_err());
+        let uses = plain_sampler_uses(&code, &plan, &snapshots, NativeGfx::Gfx11, true).unwrap();
+        let (out, stats) = common_subset_with_descriptor_uses(&words, &Opts::default(), &[], &uses, 0xfff).unwrap();
+        assert_eq!(stats.sampler_shims, 1);
+        let instructions = crate::decode_program(&out).unwrap();
+        let sample = instructions.iter().find(|i| i.enc == Enc::Mimg).unwrap();
+        assert_ne!(sample.mimg_ssamp(), 8);
+        assert_eq!(sample.w0, words[0]);
+        assert_eq!(sample.w1 & !(0x1f << 21), words[1] & !(0x1f << 21));
+        snapshots[resource] = Some([0, 0, 1 << 28, 0]);
+        assert!(plain_sampler_uses(&code, &plan, &snapshots, NativeGfx::Gfx11, true).is_err());
+        // The Vulkan analysis may substitute zero for an unresolvable border word.
+        // Such a snapshot cannot prove the actual guest sampler for the native path.
+        let approximate = crate::analysis::analyze_opts(&code, 11, 0, false, false);
+        let resource = approximate.inst_res[&0].1.unwrap();
+        assert!(approximate.approximate_samplers.contains(&resource));
+        let mut snapshots = vec![None; approximate.resources.len()];
+        snapshots[resource] = Some([0; 4]);
+        assert!(plain_sampler_uses(&code, &approximate, &snapshots, NativeGfx::Gfx11, true).is_err());
     }
 
     #[test]
