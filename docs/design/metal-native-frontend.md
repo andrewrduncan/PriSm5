@@ -177,3 +177,26 @@ What links them is a small inherited register block and ~100 cross-piece label w
   on the GPU, CP reads of labels) keep a CPU-side dependency.
 - Per-title knowledge, if needed: which inherited registers are frame-constant, from the
   title's frame setup code (hook).
+
+## Submission-parallel prototype (2026-12-20, branch `recomp-subpar-proto`, `DS_SUB_PAR=1`)
+
+Five Codex iterations, each A/B'd at 720p MetalFX in gameplay:
+
+| Commit | On (fps) | Off (fps) | What limited it |
+|---|---|---|---|
+| f40423f2 | 21.5 / 21.4 | 29.9 / 32.2 | RELEASE_MEM, context-state and indirect draws ended chunks (23 commands each) |
+| 7c7ce3fd | 11.8 / 11.7 | 33.5 | every CPU-read indirect draw a serial boundary; old par runs off |
+| bacc0d4f | 33.0 / 32.3 | 34.2 | parity; backoff hid failures; 0.7% worker use |
+| 3f732338 | 25.0 / 24.3 | 34.3 | 75% of commands in ~310-command chunks, but serialized |
+| b875b3ff | 24.5 / 24.0 | 32.7 | lookahead 7, past-wait recording, yet 0.94 chunks in flight on average |
+
+The last line is the finding. Even with a lookahead of 7 and recording past external waits,
+fewer than one chunk is in flight on average: more than one piece of work is rarely available
+at a time. The 22 submissions a frame do not queue up. They seem to arrive one by one as the
+title builds them, and the title waits on GPU results between them (its main thread waits 100%
+in an event flag).
+
+Next: measure the frame's critical path across threads (submission arrival, translation, GPU
+execution, the title's waits on labels) before more front-end work. If it is a
+title -> GPU -> title latency chain, translation latency per submission matters, not throughput
+across submissions.
