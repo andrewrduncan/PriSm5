@@ -81,6 +81,11 @@ fn with_native_snapshots<T>(args: &[String], count: usize, f: impl FnOnce(rdna::
     })
 }
 
+#[cfg(target_os = "linux")]
+fn prepare_gfx12_single_instance_diagnostic(plan: &rdna::reenc::GraphicsPlan<'_>, descriptors: rdna::reenc::Descriptors<'_>) -> Result<rdna::reenc::Prepared, rdna::reenc::Refusal> {
+    rdna::reenc::prepare_gfx12_preallocated_single_instance(plan, descriptors, 1, 0, None, &[])
+}
+
 fn main() {
     // RDNA_NATIVE_FLOAT=1: for a device whose float instructions are the console's (AMD).
     if std::env::var("RDNA_NATIVE_FLOAT").ok().as_deref() == Some("1") {
@@ -136,10 +141,19 @@ fn main() {
         match GraphicsPlan::new(&words, launch).and_then(|p| {
             let compatible = files[8..].iter().any(|a| a == "--vulkan-sample-a");
             let passthrough = files[8..].iter().any(|a| a == "--gfx12-preallocated-passthrough");
-            assert!(!(passthrough && compatible), "passthrough and sample normalization are separate modes");
-            let prepare = if passthrough { rdna::reenc::prepare_gfx12_preallocated_passthrough } else if compatible { rdna::reenc::prepare_graphics_vulkan_compatible } else { rdna::reenc::prepare_graphics };
+            let single_instance = files[8..].iter().any(|a| a == "--gfx12-preallocated-single-instance");
+            assert!(u8::from(compatible) + u8::from(passthrough) + u8::from(single_instance) <= 1, "graphics preparation modes are separate");
+            let prepare = if single_instance {
+                prepare_gfx12_single_instance_diagnostic
+            } else if passthrough {
+                rdna::reenc::prepare_gfx12_preallocated_passthrough
+            } else if compatible {
+                rdna::reenc::prepare_graphics_vulkan_compatible
+            } else {
+                rdna::reenc::prepare_graphics
+            };
             if files[0] == "--native-prepare-graphics-host" {
-                assert!(files[8..].iter().all(|a| matches!(a.as_str(), "--vulkan-sample-a" | "--gfx12-preallocated-passthrough")), "host-patched fixture takes no guest snapshots");
+                assert!(files[8..].iter().all(|a| matches!(a.as_str(), "--vulkan-sample-a" | "--gfx12-preallocated-passthrough" | "--gfx12-preallocated-single-instance")), "host-patched fixture takes no guest snapshots");
                 prepare(&p, Descriptors::HostPatched)
             } else {
                 with_native_snapshots(&files[8..], p.resources().resources.len(), |proof| {

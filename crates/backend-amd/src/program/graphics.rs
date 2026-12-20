@@ -72,6 +72,28 @@ pub fn prepare_gfx12_passthrough_cached(
     lookup_prepared(store, bridge, gfx, words, launch, plan.user_sgprs(), plan.pixel_writes_memory(), prepared, start, read_guest_register)
 }
 
+/// Cache a GFX12 preallocated draw whose resolved guest arguments prove one
+/// instance at zero. The guest instance VGPR is initialized after vertex EXEC.
+pub fn prepare_gfx12_single_instance_cached(
+    store: &store::Store,
+    bridge: &aco::Bridge,
+    words: &[u32],
+    launch: GraphicsLaunch,
+    descriptors: Descriptors<'_>,
+    instance_count: u32,
+    first_instance: u32,
+    start_instance_slot: Option<u16>,
+    user_data: &[u32],
+    read_guest_register: impl Fn(u32) -> u32,
+) -> Result<PreparedGraphics, String> {
+    let gfx = GfxLevel::Gfx12;
+    validate_host(gfx, launch)?;
+    let start = Instant::now();
+    let plan = GraphicsPlan::new(words, launch).map_err(|e| e.0)?;
+    let prepared = reenc::prepare_gfx12_preallocated_single_instance(&plan, descriptors, instance_count, first_instance, start_instance_slot, user_data).map_err(|e| e.0)?;
+    lookup_prepared(store, bridge, gfx, words, launch, plan.user_sgprs(), plan.pixel_writes_memory(), prepared, start, read_guest_register)
+}
+
 /// Shader code plus the draw-time table ABI. The caller owns the table and
 /// the host image view lifetimes through GPU completion.
 pub struct PreparedHostImageGraphics {
