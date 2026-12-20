@@ -243,11 +243,18 @@ static TR_AHEAD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// translation's code: most are made from their binaries). Each fail-forward build of the
 /// translator otherwise met every program first at its draw or dispatch, translated it on a
 /// recorder (sp1 on v189z: 1,860 programs, translation hitches up to 45 ms), and the runs
-/// judging it saw a cold first boot. `DS_TR_AHEAD=0`: not; `=1`: whether the store is new or
-/// not.
+/// judging it saw a cold first boot. Off unless `DS_TR_AHEAD=1` (a new store; `=2`: whether
+/// the store is new or not): on, GTA VI's boot (v191z, c191) translated 2,650 compute programs
+/// in 234 s of the workers and queued 1.2 GB of store writes while the title loaded, and its
+/// loading screen lasted ~55 s longer; translations ahead need their writes paced first.
 pub fn translate_ahead() {
     let env = std::env::var("DS_TR_AHEAD").ok();
-    if super::tune::precompile() != 0 || env.as_deref() == Some("0") || !(super::trcache::fresh() || env.as_deref() == Some("1")) {
+    let on = match env.as_deref() {
+        Some("1") => super::trcache::fresh(),
+        Some("2") => true,
+        _ => false,
+    };
+    if super::tune::precompile() != 0 || !on {
         return;
     }
     TR_ONLY.store(true, Ordering::Relaxed);
