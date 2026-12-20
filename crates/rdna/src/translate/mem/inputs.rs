@@ -435,6 +435,10 @@ pub(super) fn tess_hs_inputs(tr: &mut T, idx: Word, wg: Word, t: crate::translat
         let off = e(tr.b.u_convert(u64t, None, off))?;
         let a = e(tr.b.i_add(u64t, None, base, off))?;
         let m4 = tr.u64c(!3u64);
+        // (Threads past the threadgroup's input control points read the first index: past the
+        // last patch the index buffer may end at an unmapped page, a GPU fault in GT7's race.)
+        let inb = e(tr.b.u_less_than(b, None, idx, ls_n))?;
+        let a = e(tr.b.select(u64t, None, inb, a, base))?;
         let a4 = e(tr.b.bitwise_and(u64t, None, a, m4))?;
         let (ptr, _) = global::guest_ptr(tr, a4, u)?;
         let (ma, ops) = access::aligned(4);

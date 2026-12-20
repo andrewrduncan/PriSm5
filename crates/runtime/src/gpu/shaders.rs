@@ -2174,7 +2174,7 @@ pub enum StageKind {
 fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
     static LISTS: std::sync::OnceLock<[(Vec<u32>, Vec<u32>); 3]> = std::sync::OnceLock::new();
     let l = LISTS.get_or_init(|| {
-        let vs_sh: Vec<u32> = [ES_PGM_LO, ES_PGM_LO + 1, GS_PGM_LO, GS_PGM_LO + 1, GS_RSRC2].into_iter().chain(GS_USER_DATA..GS_USER_DATA + 32).collect();
+        let vs_sh: Vec<u32> = [ES_PGM_LO, ES_PGM_LO + 1, GS_PGM_LO, GS_PGM_LO + 1, GS_RSRC2, USER_DATA_ADDR_GS, USER_DATA_ADDR_GS + 1].into_iter().chain(GS_USER_DATA..GS_USER_DATA + 32).collect();
         let ps_sh: Vec<u32> = [PS_PGM_LO, PS_PGM_LO + 1, PS_RSRC2].into_iter().chain(PS_USER_DATA..PS_USER_DATA + 32).collect();
         // (The depth and stencil state `early_ok` and `ps_key` read: without them every pixel
         // stage prepared from a snapshot missed, 2026-11-19.)
@@ -2624,6 +2624,9 @@ const CS_NUM_THREAD: u32 = 0x207;
 const CS_USER_DATA: u32 = 0x240;
 /// The hull stage's program (a merged LS-HS pair's back half).
 const HS_PGM_LO: u32 = 0x108;
+/// The user-data addresses merged stages start with in s[0:1] (`rdna::analysis::USER_ADDR`).
+const USER_DATA_ADDR_HS: u32 = 0x102;
+const USER_DATA_ADDR_GS: u32 = 0x82;
 
 /// Resolves and translates the compute shader bound on `cp`. `wave64` comes
 /// from the dispatch initiator (CS_W32_EN clear).
@@ -3650,7 +3653,14 @@ pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prep
     let sh = |i: u32| cp.sh(i);
     let addr = ((sh(CS_PGM_LO) as u64) | ((sh(CS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
     let rsrc2 = sh(CS_RSRC2);
-    let user: [u32; 16] = std::array::from_fn(|i| sh(CS_USER_DATA + i as u32));
+    // (A tessellated draw's hull pass, a merged stage: USER_DATA_ADDR_HS after the 32 user
+    // words, `rdna::analysis::USER_ADDR`.)
+    let hs_pass = rdna::translate::tess::Tess::unpack(tess_pass()).is_some_and(|t| t.mode == rdna::translate::tess::MODE_HS);
+    let user: [u32; 34] = std::array::from_fn(|i| match i {
+        0..16 => sh(CS_USER_DATA + i as u32),
+        32 | 33 if hs_pass => sh(USER_DATA_ADDR_HS + i as u32 - 32),
+        _ => 0,
+    });
     let local = [sh(CS_NUM_THREAD) & 0xFFFF, sh(CS_NUM_THREAD + 1) & 0xFFFF, sh(CS_NUM_THREAD + 2) & 0xFFFF];
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
@@ -5185,7 +5195,8 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let stages = cp.ctx(VGT_SHADER_STAGES_EN);
     let addr = ((sh(ES_PGM_LO) as u64) | ((sh(ES_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
     let rsrc2 = sh(GS_RSRC2);
-    let user: [u32; 32] = std::array::from_fn(|i| sh(GS_USER_DATA + i as u32));
+    // (USER_DATA_ADDR_GS after the 32 user words: `rdna::analysis::USER_ADDR`.)
+    let user: [u32; 34] = std::array::from_fn(|i| if i < 32 { sh(GS_USER_DATA + i as u32) } else { sh(USER_DATA_ADDR_GS + i as u32 - 32) });
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
     let (insts, code_hash, back) = link_fused(fused_back_addr(cp), addr, insts, code_hash);
@@ -5259,7 +5270,6 @@ fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, 
     if !insts.iter().any(|i| i.name() == Some("s_setpc_b64") && i.ssrc0() == 6) {
         return (insts, code_hash, 0);
     }
-    let off = back.wrapping_sub(addr);
     let (back_insts, back_hash) = match program_local(back) {
         Ok(p) => p,
         Err(e) => {
@@ -5269,10 +5279,11 @@ fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, 
             return (insts, code_hash, 0);
         }
     };
+    let off = fused_offset(&insts, &back_insts, back.wrapping_sub(addr));
     let key = (code_hash, back_hash, off);
-    // (Salted: since 2026-12-20 the jump is a branch, `branch_to_back_half`; translations stored
-    // before stay unused.)
-    let hash = code_hash.rotate_left(11) ^ back_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ off.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x4252_414E_4348_0002;
+    // (Salted: the jump is a branch, `branch_to_back_half`, and the back half's user SGPRs come from memory,
+    // `USER_ADDR`; translations stored before stay unused.)
+    let hash = code_hash.rotate_left(11) ^ back_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ off.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x4252_414E_4348_0003;
     if let Some(v) = LINKED.with(|m| m.borrow().get(&key).cloned()) {
         return (Arc::new(Local(v)), hash, off as u32);
     }
@@ -5282,6 +5293,8 @@ fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, 
             rdna::pcflow::branch_to_back_half(&mut v, off as u32);
             if NOTED.lock().get_or_insert_with(Default::default).insert((addr, back)) {
                 crate::info!("fused shader {addr:#x}: back half {back:#x} ({} instructions) linked at +{off:#x}", back_insts.len());
+                let _ = super::capture::save_program(addr);
+                let _ = super::capture::save_program(back);
             }
             let v = Arc::new(v);
             LINKED.with(|m| {
@@ -5300,6 +5313,19 @@ fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, 
             (insts, code_hash, 0)
         }
     }
+}
+
+/// Where the back half is linked, from the front half's start: its own offset `real` when the
+/// front's jump reaches it as an `s_branch` (±128 KiB, `pcflow::branch_to_back_half`), else the first 256-byte
+/// boundary past the front half (GT7's race hull programs: back halves 5 MiB away), unless the
+/// back half reads its own address (`s_getpc_b64`), which only its real place keeps.
+fn fused_offset(front: &[rdna::Inst], back: &[rdna::Inst], real: u64) -> u64 {
+    let end = front.last().map_or(0, |i| i.pc as u64 + i.len as u64 * 4);
+    let reach = (real as i64 - end as i64).abs() < (1 << 17) - 64;
+    if reach || back.iter().any(|i| i.name() == Some("s_getpc_b64") || rdna::pcflow::is_pc_op(i) && i.name() != Some("s_setpc_b64")) {
+        return real;
+    }
+    (end + 255) & !255
 }
 
 /// R2: a vertex (NGG) stage's program and specialization template

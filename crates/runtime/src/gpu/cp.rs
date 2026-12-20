@@ -6920,6 +6920,30 @@ impl Cp {
             }
         }
         TESS_DRAWS.fetch_add(1, Ordering::Relaxed);
+        // (`DS_TESS_TRACE=1`, diagnosis: the hull stage's user data in its registers and at
+        // USER_DATA_ADDR_HS, which a fused back half reloads its user SGPRs from.)
+        if std::env::var_os("DS_TESS_TRACE").is_some() {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 6 {
+                let a = (self.reg(Space::Sh, 0x102) as u64) | (self.reg(Space::Sh, 0x103) as u64) << 32;
+                let regs: Vec<String> = (0..12).map(|i| format!("{:08x}", self.reg(Space::Sh, 0x10C + i))).collect();
+                let ls: Vec<String> = (0..12).map(|i| format!("{:08x}", self.reg(Space::Sh, 0x14C + i))).collect();
+                let mem: Vec<String> = if a >= 1 << 32 && crate::mem::mapped(a, 48) {
+                    (0..12).map(|i| format!("{:08x}", unsafe { std::ptr::read_volatile((a + 4 * i) as *const u32) })).collect()
+                } else {
+                    Vec::new()
+                };
+                crate::info!("gpu[{}]: tessellated draw: HS user regs {} | LS user regs {} | at USER_DATA_ADDR_HS {a:#x}: {}", self.name, regs.join(" "), ls.join(" "), mem.join(" "));
+                // (The ring table its words 2-3 name: 0x1200130000 in GT7, below the TF ring.)
+                if crate::mem::mapped(a, 16) {
+                    let t = unsafe { std::ptr::read_volatile((a + 8) as *const u64) };
+                    if t >= 1 << 32 && crate::mem::mapped(t, 256) {
+                        let w: Vec<String> = (0..64).map(|i| format!("{:08x}", unsafe { std::ptr::read_volatile((t + 4 * i) as *const u32) })).collect();
+                        crate::info!("gpu[{}]: tessellated draw: table {t:#x}: {}", self.name, w.join(" "));
+                    }
+                }
+            }
+        }
         // The HS as a compute stage: its program (the merged one starts at the LS front half),
         // resources, user data and parameters in the compute registers.
         let wave = if (stages >> 21) & 1 != 0 { 32 } else { 64 };
@@ -6954,7 +6978,9 @@ impl Cp {
                 self.set_reg(Space::Sh, 0x240 + hs_user + k as u32, v);
             }
             let initiator = 1 | if wave == 32 { 1 << 15 } else { 0 };
-            super::shaders::with_tess_pass(hs.pack(), || self.dispatch([tgs, 1, 1], initiator));
+            if tess_passes() & 1 != 0 {
+                super::shaders::with_tess_pass(hs.pack(), || self.dispatch([tgs, 1, 1], initiator));
+            }
             for (r, v) in cs_regs.iter().zip(&saved_cs) {
                 self.set_reg(Space::Sh, *r, *v);
             }
@@ -6962,7 +6988,9 @@ impl Cp {
             self.set_reg(Space::Sh, ds_param_reg, first);
             self.set_reg(Space::Uc, 0x242, (saved_prim & !0x3F) | 4);
             let dargs = super::exec::DrawArgs { count: n * ds.verts_per_patch(), instances: 1, index: None, base_vertex: Some(0), first_instance: 0, base_inst: None, gpu: None };
-            super::shaders::with_tess_pass(ds.pack(), || self.draw_plain(dargs));
+            if tess_passes() & 2 != 0 {
+                super::shaders::with_tess_pass(ds.pack(), || self.draw_plain(dargs));
+            }
             self.set_reg(Space::Sh, ds_param_reg, saved_ds);
             self.set_reg(Space::Uc, 0x242, saved_prim);
             tg += tgs;
@@ -10848,7 +10876,7 @@ mod memory_atomic_tests {
 pub static TESS_DRAWS: AtomicU64 = AtomicU64::new(0);
 pub static TESS_REFUSED: AtomicU64 = AtomicU64::new(0);
 
-/// Tessellated draws are drawn (`DS_TESS=0`: skipped, as before).
+/// Tessellated draws are drawn (`Cp::draw_tess`; `DS_TESS=0`: skipped, as before).
 fn tess_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_TESS").ok().as_deref() != Some("0"))
@@ -10866,4 +10894,11 @@ fn tess_slot_log2() -> u32 {
 fn tess_tgs() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("DS_TESS_TGS").ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0).unwrap_or(128))
+}
+
+/// `DS_TESS_PASSES` (diagnosis): the passes of a tessellated draw run, 1 the hull pass, 2 the
+/// domain pass (default 3, both).
+fn tess_passes() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_TESS_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
 }
