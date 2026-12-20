@@ -14678,44 +14678,67 @@ mod export_lease_tests {
         assert!(IMAGES.lock().as_ref().unwrap().metas_unknown(&[surface.meta]));
     }
 
-    #[test]
-    #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
-    fn storage_array_handoff_marks_writes_only_after_completion() {
-        let color = prepare();
-        let base = 0x7d00_0000;
-        let surface = Surface { base, format: hal::Format::R32_UINT, width: 64, height: 64, layers: 4, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+    fn storage_fixture(base: u64, width: u32, height: u32) -> (ImageKey, Tsharp) {
+        let surface = Surface { base, format: hal::Format::R32_UINT, width, height, layers: 4, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
         let key = with(|im| im.surface_image(&surface)).unwrap();
         let mut tex = Tsharp::decode(&[0; 8]);
         tex.base = base;
         tex.format = 20;
         tex.ty = 13;
-        tex.width = 64;
-        tex.height = 64;
+        tex.width = width;
+        tex.height = height;
         tex.depth = 4;
         tex.sw_mode = 27;
         tex.dst_sel = 0xfac;
         assert_eq!(Images::key_of(&tex), Some(key));
-        let before = with(|im| im.map[&key].write_gen);
-        let requests = [prepare_native_storage(&tex).unwrap(), prepare_native_storage(&tex).unwrap()];
-        assert_eq!(with(|im| im.map[&key].write_gen), before);
+        (key, tex)
+    }
+
+    #[test]
+    #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn storage_array_handoff_marks_writes_only_after_completion() {
+        let color = prepare();
+        for (base, width, height) in [(0x7d00_0000, 64, 64), (0x8d00_0000, 2560, 1440)] {
+            let (key, tex) = storage_fixture(base, width, height);
+            let before = with(|im| im.map[&key].write_gen);
+            let requests = [prepare_native_storage(&tex).unwrap(), prepare_native_storage(&tex).unwrap()];
+            assert_eq!(with(|im| im.map[&key].write_gen), before);
+            assert!(unsafe { export_draw_with_storage(color, base - color + crate::mem::PAGE, &[], &requests, None) }.is_none(), "attachment feedback");
+            let lease = unsafe { export_draw_with_storage(color, crate::mem::PAGE, &[], &requests, None) }.unwrap();
+            assert_eq!(lease.storage_backings.len(), 1);
+            assert_eq!(lease.storage_views.len(), 2);
+            assert_eq!(lease.storage_views[0].descriptor, lease.storage_views[1].descriptor);
+            eprintln!("native storage array {width}x{height} descriptor {:02x?}, size {}", lease.storage_views[0].descriptor, lease.storage_backings[0].size);
+            unsafe { lease.cancel() }.unwrap();
+            assert_eq!(with(|im| im.map[&key].write_gen), before);
+            let lease = unsafe { export_draw_with_storage(color, crate::mem::PAGE, &[], &requests, None) }.unwrap();
+            let ready = lease.ready.0.try_clone().unwrap();
+            let point = lease.ready.1;
+            assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
+            with(|im| {
+                assert!(im.map[&key].write_gen > before);
+                assert_eq!(im.map[&key].mip_gens, [im.map[&key].write_gen]);
+            });
+            let lease = unsafe { export_draw_with_storage(color, crate::mem::PAGE, &[], &requests, None) }.unwrap();
+            ::platform::guestmem::repaged(base + crate::mem::PAGE, crate::mem::PAGE);
+            unsafe { lease.cancel() }.unwrap();
+            assert!(IMAGES.lock().as_ref().unwrap().map.get(&key).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; deliberate fatal remap, run individually under GPU lock"]
+    fn storage_array_remap_stops_partial_draw_replay() {
+        let color = prepare();
+        let (key, tex) = storage_fixture(0x7d00_0000, 64, 64);
+        let requests = [prepare_native_storage(&tex).unwrap()];
         let lease = unsafe { export_draw_with_storage(color, crate::mem::PAGE, &[], &requests, None) }.unwrap();
-        assert_eq!(lease.storage_backings.len(), 1);
-        assert_eq!(lease.storage_views.len(), 2);
-        assert_eq!(lease.storage_views[0].descriptor, lease.storage_views[1].descriptor);
-        eprintln!("native storage array descriptor {:02x?}, size {}", lease.storage_views[0].descriptor, lease.storage_backings[0].size);
-        unsafe { lease.cancel() }.unwrap();
-        assert_eq!(with(|im| im.map[&key].write_gen), before);
-        let lease = unsafe { export_draw_with_storage(color, crate::mem::PAGE, &[], &requests, None) }.unwrap();
+        ::platform::guestmem::repaged(tex.base + crate::mem::PAGE, crate::mem::PAGE);
         let ready = lease.ready.0.try_clone().unwrap();
         let point = lease.ready.1;
-        assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
-        with(|im| {
-            assert!(im.map[&key].write_gen > before);
-            assert_eq!(im.map[&key].mip_gens, [im.map[&key].write_gen]);
-        });
-        let lease = unsafe { export_draw_with_storage(color, crate::mem::PAGE, &[], &requests, None) }.unwrap();
-        ::platform::guestmem::repaged(base + crate::mem::PAGE, crate::mem::PAGE);
-        unsafe { lease.cancel() }.unwrap();
+        assert!(native_wrote(lease, ready, point).is_err());
+        assert!(super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!super::super::vk::image_export::active());
         assert!(IMAGES.lock().as_ref().unwrap().map.get(&key).is_none());
     }
 
