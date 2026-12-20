@@ -1,7 +1,7 @@
 //! Runtime's implementation of the platform guest-memory observer. GPU retirement and
 //! tracking stay here during M3(b), so host mapping operations can move behind the platform
 //! interface while existing backend callbacks retain their behavior.
-use ::platform::guestmem::{ChangeKind, MapEvent, UnmapEvent, VmObserver, Vma, VmaKind};
+use ::platform::guestmem::{ChangeKind, MapEvent, MemoryLogLevel, UnmapEvent, VmObserver, Vma, VmaKind};
 use parking_lot::Mutex;
 #[cfg(test)]
 use ::platform::guestmem::EventStamp;
@@ -195,6 +195,14 @@ impl VmObserver for RuntimeVmObserver {
 
     fn note_reader_wait(&self, us: u64, at: &'static std::panic::Location<'static>) {
         crate::gpu::timeline::span_ago(us, || format!("wait: guest readers ({}:{})", at.file().rsplit('/').next().unwrap_or(""), at.line()));
+    }
+
+    fn log_memory(&self, level: MemoryLogLevel, message: std::fmt::Arguments<'_>) {
+        match level {
+            MemoryLogLevel::Info => crate::info!("{message}"),
+            MemoryLogLevel::Warn => crate::warn!("{message}"),
+            MemoryLogLevel::Error => crate::error!("{message}"),
+        }
     }
 
     fn log_device_memory(&self) {

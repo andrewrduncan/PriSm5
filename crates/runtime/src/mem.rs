@@ -760,71 +760,11 @@ pub fn readable(a: u64, len: u64) -> bool {
     }
 }
 
-/// Guest ranges whose host pages were committed or decommitted since the
-/// GPU executor last looked: its imports of guest memory pin the pages they
-/// were made with, so an import over a range that was remapped (even with
-/// identical bounds, as the title's sceKernelBatchMap streaming does) is stale.
-static REPAGED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-static REPAGED_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub use ::platform::guestmem::{repaged, repage_seq, repaged_since};
 
-/// Every repaged range with its sequence, the last `REPAGE_LOG` of them (`repaged_since`).
-static REPAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static REPAGE_RING: Mutex<std::collections::VecDeque<(u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
-const REPAGE_LOG: usize = 8192;
-
-/// The repage sequence now (`repaged_since`).
-pub fn repage_seq() -> u64 {
-    REPAGE_SEQ.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// Whether guest [lo, hi) had pages committed or decommitted after repage sequence `since`
-/// (true too when the log no longer reaches back that far). For the GPU's write-backs stored by
-/// the CPU after their batch (`gpu::fe2::release_unimported`): a page remapped meanwhile is
-/// another page.
-pub fn repaged_since(lo: u64, hi: u64, since: u64) -> bool {
-    let r = REPAGE_RING.lock();
-    if REPAGE_SEQ.load(std::sync::atomic::Ordering::Acquire) <= since {
-        return false;
-    }
-    if r.front().is_none_or(|&(first, _, _)| first > since + 1) {
-        return true;
-    }
-    r.iter().rev().take_while(|e| e.0 > since).any(|&(_, a, b)| a < hi && lo < b)
-}
-
-fn repaged(addr: u64, size: u64) {
-    {
-        let mut ring = REPAGE_RING.lock();
-        let seq = REPAGE_SEQ.load(std::sync::atomic::Ordering::Relaxed) + 1;
-        if ring.len() >= REPAGE_LOG {
-            ring.pop_front();
-        }
-        ring.push_back((seq, addr, addr + size));
-        REPAGE_SEQ.store(seq, std::sync::atomic::Ordering::Release);
-    }
-    let mut r = REPAGED.lock();
-    if r.len() >= 1024 {
-        // Nobody collected them (no GPU work in between): one covering range.
-        let (lo, hi) = r.iter().fold((addr, addr + size), |(a, b), &(s, e)| (a.min(s), b.max(e)));
-        r.clear();
-        r.push((lo, hi));
-    } else {
-        r.push((addr, addr + size));
-    }
-    REPAGED_PENDING.store(true, std::sync::atomic::Ordering::Release);
-}
-
-/// Takes the ranges whose pages changed since the last call ([start, end)).
+#[inline]
 pub fn take_repaged() -> Vec<(u64, u64)> {
-    // `DS_REC_REPAGED_LOAD=1`: a plain load first (every recorder's span lookup asks; the swap
-    // wrote the shared flag's cache line each time, almost always false).
-    if VM_OBSERVER.repaged_check_first() && !REPAGED_PENDING.load(std::sync::atomic::Ordering::Relaxed) {
-        return Vec::new();
-    }
-    if !REPAGED_PENDING.swap(false, std::sync::atomic::Ordering::Acquire) {
-        return Vec::new();
-    }
-    std::mem::take(&mut *REPAGED.lock())
+    ::platform::guestmem::take_repaged(VM_OBSERVER.repaged_check_first())
 }
 
 /// Whether guest [a, a+len) is covered by accessible mappings (from the
@@ -3074,8 +3014,6 @@ fn trace_map(op: &str, start: u64, end: u64, detail: std::fmt::Arguments) {
     }
 }
 
-static COMMIT_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Maps the views of a new mapping (`sections`): the guest view and its
 /// alias. Returns (alias slots, as `Vma::slots`; anonymous-section offset).
 /// Mappings kept in the process's private memory even when guest memory is section-backed:
@@ -3086,129 +3024,19 @@ fn private_host(kind: VmaKind) -> bool {
 }
 
 fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> Result<(u8, u64), MemError> {
-    use crate::sections::{self as sec, Sec};
-    VM_OBSERVER.track_remapped(addr, size, ChangeKind::Commit);
-    repaged(addr, size);
-    let (which, off) = if kind == VmaKind::Direct { (Sec::Dmem, phys) } else { (Sec::Anon, sec::anon_alloc(size).ok_or(MemError::NoSpace)?) };
-    VM_OBSERVER.before_map_reuse(addr, size, which == Sec::Dmem, off);
-    // The alias first, outside the mapping guard: it maps the same section bytes at another
-    // address, which no take, check or arming covers, and nothing uses it before this
-    // returns its slot. (Under the guard its mmap held every reader of the range 3-12 ms
-    // more, waiting for the kernel's mm lock.)
-    let t = std::time::Instant::now();
-    let mut step = crate::memlock::begin();
-    let alias = sec::map_alias(addr, size, which, off);
-    let alias_us = t.elapsed().as_micros();
-    crate::memlock::step(&mut step, "commit: alias");
-    let _arm = VM_OBSERVER.changing(addr, size);
-    crate::memlock::step(&mut step, "commit: arming guard");
-    let t0 = std::time::Instant::now();
-    let z0 = sec::zeroed_bytes();
-    if let Err(e) = sec::map_new_view(addr, size, which, off, win_prot(prot)) {
-        crate::warn!("mem: {e}");
-        if let Ok(slot) = alias {
-            sec::alias_unref(addr, size, slot, |_, _| false);
-        }
-        if which == Sec::Anon {
-            sec::anon_free(off, size);
-        }
-        return Err(MemError::HostFailure(0));
-    }
-    let t1 = std::time::Instant::now();
-    crate::memlock::step(&mut step, "commit: view");
-    let [iso, map, zero, protect] = sec::VIEW_PHASES.with(|p| p.get());
-    let slots = match alias {
-        Ok(s) => 1u8 << s,
-        Err(e) => {
-            crate::warn!("mem: {e} (the GPU cannot import it)");
-            0
-        }
-    };
-    VM_OBSERVER.settled(addr, size);
-    crate::memlock::step(&mut step, "commit: settled");
-    let total = t0.elapsed();
-    if total.as_micros() >= 5_000 && COMMIT_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-        crate::info!("section commit {addr:#x}+{size:#x}: {} us under the mapping guard (view {} us: isolate {iso}, map {map}, zero {zero} for {} bytes, protect {protect}; settling {} us; the alias before it {alias_us} us)", total.as_micros(), (t1 - t0).as_micros(), sec::zeroed_bytes() - z0, t1.elapsed().as_micros());
-    }
-    Ok((slots, if which == Sec::Anon { off } else { 0 }))
+    ::platform::guestmem::section_commit(&VM_OBSERVER, crate::sections::hooks(), addr, size, kind, prot, phys)
 }
 
-/// Unmaps the views of mapping `v` (`sections`): its guest view now, its
-/// alias once nothing maps through it and no GPU import may use it.
 fn section_release(v: &Vma) {
-    VM_OBSERVER.track_remapped(v.start, v.size, ChangeKind::Decommit);
-    repaged(v.start, v.size);
-    let mut t = crate::memlock::begin();
-    {
-        let _readers_out = GUEST_READERS.write();
-        crate::memlock::step(&mut t, "release: readers out");
-        let _arm = VM_OBSERVER.changing(v.start, v.size);
-        crate::memlock::step(&mut t, "release: arming guard");
-        if let Err(e) = crate::sections::unmap_view(v.start) {
-            crate::warn!("mem: {e}");
-        }
-        crate::memlock::step(&mut t, "release: view");
-        VM_OBSERVER.settled(v.start, v.size);
-        crate::memlock::step(&mut t, "release: settled");
-    }
-    let later = (v.start, v.size, v.slots, v.kind != VmaKind::Direct, v.off);
-    if RELEASES_LATER.with(|d| d.0.get()) {
-        RELEASES_LATER.with(|d| d.1.borrow_mut().push(later));
-        crate::memlock::step(&mut t, "release: alias left for after the lock");
-        return;
-    }
-    release_alias_and_pages(later);
-    crate::memlock::step(&mut t, "release: alias");
+    ::platform::guestmem::section_release(&VM_OBSERVER, v);
 }
 
-/// A released mapping's alias references and anonymous pages (`section_release`).
-fn release_alias_and_pages((start, size, slots, anon, off): (u64, u64, u8, bool, u64)) {
-    for slot in 0..crate::sections::ALIAS_SLOTS as u8 {
-        if slots & (1 << slot) != 0 {
-            crate::sections::alias_unref(start, size, slot, |a, n| VM_OBSERVER.import_in_use(a, n));
-        }
-    }
-    if anon {
-        crate::sections::anon_free(off, size);
-    }
-}
+pub use ::platform::guestmem::ReleasesAfter;
 
-thread_local! {
-    /// Whether this thread's releases leave their aliases and anonymous pages for after the
-    /// table's lock (`releases_after_the_lock`), and those left.
-    static RELEASES_LATER: (std::cell::Cell<bool>, std::cell::RefCell<Vec<(u64, u64, u8, bool, u64)>>) = const { (std::cell::Cell::new(false), std::cell::RefCell::new(Vec::new())) };
-}
-
-/// Until the guard drops, this thread's mapping releases leave their alias references and
-/// anonymous pages (`alias_unref`'s kernel call when a view has no reference left, `anon_free`)
-/// for its drop: taken before the table's lock, it drops after it. GTA VI's streaming unmaps
-/// held the lock 15.3 s of 150 s in those calls (mh1, 2026-12-20), every reader of the table
-/// waiting. In the gap the range is already reserved in the table, so nothing maps or imports
-/// through it; a commit meanwhile finds the old alias still referenced and takes another slot
-/// (`alias_maps` checks what an alias maps); the anonymous pages come free a moment later.
-/// `DS_RELEASE_IN_LOCK=1`: as before, inside the lock.
 pub fn releases_after_the_lock() -> ReleasesAfter {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = !*OFF.get_or_init(|| env_is("DS_RELEASE_IN_LOCK", "1")) && crate::sections::on();
-    let outer = RELEASES_LATER.with(|d| d.0.replace(on || d.0.get()));
-    ReleasesAfter { outer }
-}
-
-pub struct ReleasesAfter {
-    outer: bool,
-}
-
-impl Drop for ReleasesAfter {
-    fn drop(&mut self) {
-        RELEASES_LATER.with(|d| d.0.set(self.outer));
-        if self.outer {
-            return;
-        }
-        let list = RELEASES_LATER.with(|d| std::mem::take(&mut *d.1.borrow_mut()));
-        for r in list {
-            release_alias_and_pages(r);
-        }
-    }
+    ::platform::guestmem::releases_after_the_lock(on, |a, n| VM_OBSERVER.import_in_use(a, n))
 }
 
 pub use crate::vm_observer::PENDING_STATS;
@@ -3290,33 +3118,8 @@ pub fn alias_slot_current(start: u64, end: u64) -> Option<u8> {
     })
 }
 
-/// Splits the guest view of mapping `v` at `at` (`sections`): views cannot
-/// be unmapped in part, so it is unmapped and mapped again as two views of
-/// the same section pages (contents kept). Faults of other threads inside it
-/// meanwhile wait (`sections::wait_split`); the residency's protections of its
-/// pages are reset.
 fn section_split(v: &Vma, at: u64, why: usize) {
-    use crate::sections::{self as sec, Sec};
-    // Linux can give each half a distinct release boundary while retaining
-    // its actual pages, protections, write tracking and outstanding imports.
-    #[cfg(unix)]
-    if sec::try_split_in_place(v.start, at, v.end()) {
-        return;
-    }
-    let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
-    VM_OBSERVER.track_remapped(v.start, v.size, ChangeKind::Protect);
-    let _readers_out = GUEST_READERS.write();
-    let _arm = VM_OBSERVER.changing(v.start, v.size);
-    sec::split_begin(v.start, v.end(), why);
-    let lo = at - v.start;
-    let r = sec::unmap_view(v.start)
-        .and_then(|_| sec::map_view(v.start, lo, which, off, win_prot(v.prot)))
-        .and_then(|_| sec::map_view(at, v.end() - at, which, off + lo, win_prot(v.prot)));
-    sec::split_end();
-    VM_OBSERVER.settled(v.start, v.size);
-    if let Err(e) = r {
-        crate::error!("mem: splitting the view {:#x}+{:#x} at {at:#x}: {e}", v.start, v.size);
-    }
+    ::platform::guestmem::section_split(&VM_OBSERVER, crate::sections::hooks(), crate::log::elapsed_ms, crate::hosted::splitting, v, at, why);
 }
 
 // Runtime-specific host operations and diagnostics retained during M3(c)'s pure move.
