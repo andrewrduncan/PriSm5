@@ -1177,3 +1177,166 @@ pub fn vma_bounds<H: GuestMemoryHooks>(a: u64, mem: &crate::memlock::Lock<GuestM
     }
     found
 }
+
+/// `readable_span` calls and cache misses (diagnostics). Calls are counted
+/// per thread and added here every SPAN_CALLS_BATCH (one shared counter
+/// bumped by every recording thread ~2.3 million times per second was
+/// 0.5-1% of their busy samples, run 20261013-115322).
+pub static SPAN_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const SPAN_CALLS_BATCH: u32 = 1024;
+pub static SPAN_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Per-thread span caches found full by a miss (`readable_span`).
+pub static SPAN_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Cached runs per thread, all cleared when full (512 with one evicted at a
+/// time and a last-hit check were level in replay A/Bs: FINDINGS.md 2026-10-29).
+const READABLE_RUNS: usize = 64;
+
+/// The runs the threads' misses found (`readable_span`), shared: [start,
+/// end) and readability, sorted and disjoint, for one
+/// MAP_GEN value (carried over changes by `revalidate`, as the threads' own
+/// are). Written under the MEM lock; read without it, as a thread's own
+/// cache is (a change right after the generation was read is seen by the
+/// next call). Every recording thread misses the runs a change dropped, and
+/// each miss took the mapping table's lock for a walk of up to 64 mappings
+/// either side (~3% of the graphics CP, half of it contended: sampler
+/// -055047; in-run A/B: the graphics CP 0.4-0.6 ms a flip less, FINDINGS.md
+/// 2026-11-03 morning).
+static SHARED_RUNS: parking_lot::RwLock<(u64, Vec<(u64, u64, bool)>)> = parking_lot::RwLock::new((u64::MAX, Vec::new()));
+const SHARED_RUNS_MAX: usize = 4096;
+/// Misses `SHARED_RUNS` served (diagnostics).
+pub static SPAN_SHARED_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The shared run holding `a` if it is current for generation `generation`.
+fn shared_run(a: u64, generation: u64) -> Option<(u64, u64, bool)> {
+    let sh = SHARED_RUNS.read();
+    if sh.0 != generation {
+        return None;
+    }
+    let i = sh.1.partition_point(|r| r.0 <= a);
+    i.checked_sub(1).map(|i| sh.1[i]).filter(|r| a < r.1)
+}
+
+/// Adds a run found under the MEM lock (`generation`: MAP_GEN read there).
+fn share_run(run: (u64, u64, bool), generation: u64, observer: &impl VmObserver) {
+    let mut sh = SHARED_RUNS.write();
+    if sh.0 != generation {
+        let from = sh.0;
+        if !observer.mapping_range_cache() || !revalidate(&mut sh.1, from, generation) {
+            sh.1.clear();
+        }
+        sh.0 = generation;
+    }
+    let (start, end, _) = run;
+    sh.1.retain(|r| r.1 <= start || end <= r.0);
+    if sh.1.len() >= SHARED_RUNS_MAX {
+        sh.1.clear();
+    }
+    let i = sh.1.partition_point(|r| r.0 < start);
+    sh.1.insert(i, run);
+}
+
+thread_local! {
+    /// This thread's recently confirmed runs: [start, end) and whether they
+    /// are readable (unmapped gaps are kept too: descriptors of unbound
+    /// resources point there again and again), sorted by start and
+    /// disjoint; valid for one MAP_GEN value (`revalidate` carries them
+    /// over changes elsewhere).
+    static READABLE: std::cell::RefCell<(u64, Vec<(u64, u64, bool)>)> = const { std::cell::RefCell::new((u64::MAX, Vec::new())) };
+    /// This thread's `readable_span` calls not yet added to SPAN_CALLS.
+    static SPAN_CALLS_LOCAL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[track_caller]
+pub fn readable_span_with<H: GuestMemoryHooks>(a: u64, wait: bool, mem: &crate::memlock::Lock<GuestMemory<H>>, observer: &impl VmObserver) -> Option<(u64, u64)> {
+    SPAN_CALLS_LOCAL.with(|n| {
+        let k = n.get() + 1;
+        if k == SPAN_CALLS_BATCH {
+            SPAN_CALLS.fetch_add(k as u64, std::sync::atomic::Ordering::Relaxed);
+            n.set(0);
+        } else {
+            n.set(k);
+        }
+    });
+    let generation = MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let hit = READABLE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != generation {
+            let from = c.0;
+            if !observer.mapping_range_cache() || !revalidate(&mut c.1, from, generation) {
+                c.1.clear();
+            }
+            c.0 = generation;
+        }
+        let i = c.1.partition_point(|r| r.0 <= a);
+        i.checked_sub(1).map(|i| c.1[i]).filter(|r| a < r.1)
+    });
+    if let Some((s, e, ok)) = hit {
+        return ok.then_some((s, e));
+    }
+    SPAN_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let found = shared_run(a, generation);
+    if found.is_some() {
+        SPAN_SHARED_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let (start, end, ok) = match found { Some(r) => r, None => {
+        let pl = observer.placement_probe_start();
+        let st = if wait {
+            mem.lock()
+        } else {
+            match mem.try_lock() {
+                Some(g) => g,
+                None => return None,
+            }
+        };
+        observer.placement_probe_end(pl);
+        // (Unchanged while the lock is held: changes bump it inside.)
+        let now = MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let usable = |v: &Vma| v.kind != VmaKind::Reserved && v.prot != 0;
+        let run = match st.find(a) {
+            Some(v) if usable(v) => {
+                let (mut start, mut end) = (v.start, v.end());
+                for _ in 0..64 {
+                    match st.vmas.range(..start).next_back().map(|(_, p)| p).filter(|p| p.end() == start && usable(p)) {
+                        Some(p) => start = p.start,
+                        None => break,
+                    }
+                }
+                for _ in 0..64 {
+                    match st.vmas.get(&end).filter(|p| usable(p)) {
+                        Some(p) => end = p.end(),
+                        None => break,
+                    }
+                }
+                (start, end, true)
+            }
+            // Reserved or inaccessible: that mapping.
+            Some(v) => (v.start, v.end(), false),
+            // Between mappings: the gap.
+            None => {
+                let lo = st.vmas.range(..=a).next_back().map(|(_, p)| p.end()).filter(|&e| e <= a).unwrap_or(a);
+                let hi = st.vmas.range(a..).next().map(|(&k, _)| k).filter(|&k| k > a).unwrap_or(a + 1);
+                (lo, hi, false)
+            }
+        };
+        share_run(run, now, observer);
+        run
+    } };
+    READABLE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != generation {
+            c.0 = generation;
+            c.1.clear();
+        }
+        // Newer runs replace the ones they overlap.
+        c.1.retain(|r| r.1 <= start || end <= r.0);
+        let mut i = c.1.partition_point(|r| r.0 < start);
+        if c.1.len() >= READABLE_RUNS {
+            SPAN_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            c.1.clear();
+            i = 0;
+        }
+        c.1.insert(i, (start, end, ok));
+    });
+    ok.then_some((start, end))
+}
