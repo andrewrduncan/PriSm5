@@ -1147,6 +1147,9 @@ impl<'a, E: Env> Group<'a, E> {
         if matches!(name, "v_pk_add_i16" | "v_pk_add_u16" | "v_pk_sub_i16" | "v_pk_sub_u16") && bits(ins.w0, 15, 1) == 0 {
             return self.pk_add16(w, ins, name.starts_with("v_pk_sub"));
         }
+        if matches!(name, "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" | "v_pk_fma_f16") {
+            return self.pk_float16(w, ins, name);
+        }
         if !matches!(name, "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16") {
             return Err(format!("{:#x}: {name} (Vop3p) not emulated", ins.pc));
         }
@@ -1183,6 +1186,38 @@ impl<'a, E: Env> Group<'a, E> {
                 "v_fma_mixlo_f16" => (old & 0xFFFF_0000) | f32_to_half(r) as u32,
                 _ => (old & 0xFFFF) | ((f32_to_half(r) as u32) << 16),
             };
+        }
+        Ok(())
+    }
+
+    /// Packed half arithmetic independently selects the two source halves
+    /// and sign modifiers. Round each result once to the destination f16.
+    fn pk_float16(&mut self, w: usize, ins: &Inst, name: &str) -> R<()> {
+        let mut v = Vop { dst: ins.vdst(), src: [ins.src(0), ins.src(1), ins.src(2)], abs: 0, neg: 0, clamp: bits(ins.w0, 15, 1) != 0, omod: 0, opsel: 0, sdst: VCC as u16, vop3: true, sdwa: None, dpp16: None, dpp8: None, ftz: self.f32_flush() };
+        let select = [bits(ins.w0, 11, 3), bits(ins.w1, 27, 2) | (bits(ins.w0, 14, 1) << 2)];
+        let negate = [bits(ins.w1, 29, 3), bits(ins.w0, 8, 3)];
+        for lane in 0..self.lanes {
+            if !self.lane_writes(w, &v, lane) {
+                continue;
+            }
+            let mut result = 0;
+            for half in 0..2 {
+                v.opsel = select[half];
+                v.neg = negate[half];
+                let a = self.fsrc16(w, ins, &v, 0, lane)? as f64;
+                let b = self.fsrc16(w, ins, &v, 1, lane)? as f64;
+                let value = match name {
+                    "v_pk_add_f16" => a + b,
+                    "v_pk_mul_f16" => a * b,
+                    "v_pk_min_f16" => a.min(b),
+                    "v_pk_max_f16" => a.max(b),
+                    "v_pk_fma_f16" => a * b + self.fsrc16(w, ins, &v, 2, lane)? as f64,
+                    _ => unreachable!(),
+                };
+                let value = if v.clamp { if value.is_nan() { 0.0 } else { value.clamp(0.0, 1.0) } } else { value };
+                result |= u32::from(f64_to_half(value)) << (half * 16);
+            }
+            self.waves[w].v[(v.dst & 255) as usize][lane] = result;
         }
         Ok(())
     }
@@ -1788,10 +1823,12 @@ impl<'a, E: Env> Group<'a, E> {
                 "v_cvt_f32_f16" => Self::fres(&v, half_to_f32(us(0)? as u16)),
                 // f16 arithmetic: exact in f64 (11-bit significands, exponents within 2^-24..2^16), one
                 // rounding to f16; the destination's other half is kept (the high half with op_sel[3]).
-                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_min_f16" | "v_max_f16" => {
+                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_min_f16" | "v_max_f16" | "v_exp_f16" | "v_rcp_f16" => {
                     let a = self.fsrc16(w, ins, &v, 0, l)? as f64;
-                    let b = self.fsrc16(w, ins, &v, 1, l)? as f64;
+                    let b = if matches!(name, "v_exp_f16" | "v_rcp_f16") { 0.0 } else { self.fsrc16(w, ins, &v, 1, l)? as f64 };
                     let x = match name {
+                        "v_exp_f16" => a.exp2(),
+                        "v_rcp_f16" => a.recip(),
                         "v_add_f16" => a + b,
                         "v_sub_f16" => a - b,
                         "v_subrev_f16" => b - a,
@@ -1815,6 +1852,11 @@ impl<'a, E: Env> Group<'a, E> {
                     }
                 }
 
+                "v_pack_b32_f16" => {
+                    let low = (us(0)? >> (16 * (v.opsel & 1))) & 0xffff;
+                    let high = (us(1)? >> (16 * ((v.opsel >> 1) & 1))) & 0xffff;
+                    low | high << 16
+                }
                 "v_cvt_pkrtz_f16_f32" => f32_to_half_rtz(fs(0)?) as u32 | ((f32_to_half_rtz(fs(1)?) as u32) << 16),
                 "v_cvt_pk_i16_i32" => {
                     let s = |x: u32| (x as i32).clamp(-32768, 32767) as u32 & 0xFFFF;
@@ -3123,6 +3165,28 @@ mod volume_tests {
             nsa: [0; 12],
         }
     }
+    #[test]
+    fn packed_half_arithmetic_selects_and_negates_independent_sources() {
+        let mut env = Volume { nan: false };
+        let mut g = Group::new(&[], &mut env, launch());
+        g.waves[0].v[0] = [0x4000_3c00; 64]; // 2, 1
+        g.waves[0].v[1] = [0x4400_4200; 64]; // 4, 3
+        let packed = ins(Enc::Vop3p, 2 | (2 << 11) | (2 << 8), 256 | (257 << 9) | (1 << 27) | (1 << 29));
+        for (name, expected) in [
+            ("v_pk_max_f16", 0x4000_4400), // max(2,-3), max(-1,4)
+            ("v_pk_add_f16", 0xbc00_4200), // 2-3, -1+4
+            ("v_pk_mul_f16", 0xc600_c400), // 2*-3, -1*4
+        ] {
+            g.vop3p(0, &packed, name).unwrap();
+            assert_eq!(g.waves[0].v[2][0], expected);
+        }
+        g.waves[0].v[0] = [0x7d01_3c00; 64];
+        g.waves[0].v[1] = [0x8000_4200; 64];
+        let pack = ins(Enc::Vop3, 2 | (3 << 11), 256 | (257 << 9));
+        g.valu(0, &pack, "v_pack_b32_f16").unwrap();
+        assert_eq!(g.waves[0].v[2][0], 0x8000_7d01);
+    }
+
     #[test]
     fn volume_sampling_interpolates_depth_and_rejects_nan_history() {
         for nan in [false, true] {
