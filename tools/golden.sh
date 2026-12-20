@@ -27,7 +27,12 @@ tierA() {
     "${run[@]}" --conformance >"$out/conformance.log" 2>&1 || echo "conformance: exit $?" >>"$out/errors.txt"
     # (Result lines only, without times.)
     grep -E '(PASS|FAIL|pass|fail|mismatch|ok)' "$out/conformance.log" | sed -E 's/^\[[ 0-9.]+\]\[[^]]*\] //; s/[0-9.]+ ?(ms|us|s)\b/T/g' | sort >"$out/conformance.txt" || true
-    if [ -n "$corpus" ]; then
+    if [ -n "$corpus" ] && [ -x "$corpus/run.sh" ]; then
+        # (A corpus with its own runner, overhaul/M0/corpus/dispatch: it prints the memory hashes;
+        # under the lock taken here.)
+        GPU_LOCKED=1 "$corpus/run.sh" "$bin" "$out/dispatch-run" >"$out/dispatch.log" 2>&1 || echo "dispatch corpus: exit $?" >>"$out/errors.txt"
+        grep -E '^[0-9a-f]{64}|sha256|[0-9a-f]{64}' "$out/dispatch.log" | sed -E 's/^\[[ 0-9.]+\]\[[^]]*\] //' >"$out/dispatch.txt" || true
+    elif [ -n "$corpus" ]; then
         "${run[@]}" --run-dispatch "$corpus" >"$out/dispatch.log" 2>&1 || echo "run-dispatch: exit $?" >>"$out/errors.txt"
         # (Output buffers' hashes per request, as rundispatch writes them beside each request.)
         find "$corpus" -name '*.out*' -type f -print0 | sort -z | xargs -0r sha256sum | sed "s#$corpus/##" >"$out/dispatch.txt"
