@@ -596,6 +596,72 @@ mod tests {
     }
 
     #[test]
+    fn eob_with_pending_matches() {
+        let lit = Codes::new(&fixed_lengths()).unwrap();
+        let dist = Codes::new(&[5; LANES]).unwrap();
+        for count in 1..LANES {
+            let mut w = Writer::new();
+            w.put(0, 3, 3);
+            let mut expected: Vec<u8> = (0..LANES as u8).collect();
+            for lane in 0..LANES {
+                w.symbol(lane, &lit, lane, 0, 0);
+            }
+            for lane in 0..count {
+                let length = 3 + (lane * 73 + count * 19) % 256;
+                let code = (0..LENGTH_BASE.len()).rev().find(|&c| LENGTH_BASE[c] <= length).unwrap();
+                w.symbol(lane, &lit, code + 257, length - LENGTH_BASE[code], LENGTH_EXTRA[code]);
+                let distance = lane + 1;
+                for _ in 0..length {
+                    expected.push(expected[expected.len() - distance]);
+                }
+            }
+            w.symbol(count, &lit, 256, 0, 0);
+            for lane in 0..count {
+                let d = lane + 1;
+                let code = (0..LANES).rev().find(|&c| distance(c).0 <= d).unwrap();
+                let (base, extra) = distance(code);
+                w.symbol(lane, &dist, code, d - base, extra);
+            }
+            let packed: Vec<_> = w.words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let mut got = vec![0; expected.len()];
+            decode(&packed, &mut got).unwrap();
+            assert_eq!(got, expected, "{count} pending matches at EOB");
+        }
+    }
+
+    #[test]
+    fn randomized_match_round_trips() {
+        let mut seed = 0x971abf35u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        for size in [3, 31, 32, 33, 63, 127, 255, 258, 1023, 4097, 16385, 32769, 65535, 65536] {
+            for _ in 0..5 {
+                let mut input = Vec::with_capacity(size);
+                while input.len() < size {
+                    if input.is_empty() || next() % 3 == 0 {
+                        let n = (1 + next() % 127).min(size - input.len());
+                        input.extend((0..n).map(|_| next() as u8));
+                    } else {
+                        let distance = 1 + next() % input.len().min(32768);
+                        let n = (3 + next() % 256).min(size - input.len());
+                        for _ in 0..n {
+                            input.push(input[input.len() - distance]);
+                        }
+                    }
+                }
+                let reference = zstd::bulk::decompress(&zstd::bulk::compress(&input, 1).unwrap(), size).unwrap();
+                let mut got = vec![0; size];
+                decode(&encode(&input).unwrap(), &mut got).unwrap();
+                assert_eq!(got, reference, "size={size}");
+            }
+        }
+    }
+
+    #[test]
     fn reference_dynamic_tile() {
         let packed = include_bytes!("gdeflate-tests/reference-dynamic.tile");
         let expected: Vec<_> = (0..65536).map(|i| ((i / 64) ^ (i % 16)) as u8).collect();
