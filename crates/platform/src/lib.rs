@@ -17,3 +17,10 @@ pub mod os {
 pub mod vm;
 pub mod guestmem;
 pub mod sections;
+
+#[cfg(unix)]
+#[path = "files_unix.rs"]
+pub mod files;
+#[cfg(windows)]
+#[path = "files_windows.rs"]
+pub mod files;
