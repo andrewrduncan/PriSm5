@@ -331,29 +331,13 @@ pub fn remap_status() -> String {
     )
 }
 
-/// Incremented whenever guest mappings or their protections change (inside
-/// the MEM lock): per-thread caches of readable ranges are valid for one
-/// value (`readable_span`).
-pub static MAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub use ::platform::guestmem::MAP_GEN;
+#[cfg(test)]
+use ::platform::guestmem::CHANGES_KEEP;
+use ::platform::guestmem::revalidate;
 
-/// The latest mapping changes: (generation it made, start, end), oldest
-/// first. A thread's cached readable runs that no change since its
-/// generation touched stay valid: the title's texture streaming remaps
-/// 64 KiB pieces many times per second, and every change used to empty
-/// every command processor's cache (`readable_span` was ~12% of the
-/// graphics thread's busy samples, run 20261011-111123).
-static CHANGES: parking_lot::RwLock<std::collections::VecDeque<(u64, u64, u64)>> = parking_lot::RwLock::new(std::collections::VecDeque::new());
-const CHANGES_KEEP: usize = 256;
-
-/// Notes a mapping change of [start, end) (inside the MEM lock).
 fn bump_gen(start: u64, end: u64) {
-    let mut c = CHANGES.write();
-    let generation = MAP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    if c.len() >= CHANGES_KEEP {
-        c.pop_front();
-    }
-    c.push_back((generation, start, end));
-    drop(c);
+    let generation = ::platform::guestmem::bump_generation(start, end);
     if let Some(p) = VM_OBSERVER.traced(start, end) {
         VM_OBSERVER.trace_event(p, &format!("a mapping change over it: {start:#x}..{end:#x} (generation {generation})"));
     }
@@ -366,30 +350,6 @@ pub(crate) fn note_change_for_test(start: u64, end: u64) -> u64 {
     let _m = MEM.lock();
     bump_gen(start, end);
     MAP_GEN.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Brings a thread's cached runs from generation `from` to `to`: drops the
-/// runs a change in between touched; false when the changes are not all
-/// known any more (the caller empties the cache).
-fn revalidate(runs: &mut Vec<(u64, u64, bool)>, from: u64, to: u64) -> bool {
-    if from == u64::MAX {
-        return false;
-    }
-    // (Read by every recording thread after each change: shared, and only
-    // the entries after `from`, newest first: generations rise along it.)
-    let c = CHANGES.read();
-    if c.front().is_none_or(|&(g, _, _)| g > from + 1) {
-        return false;
-    }
-    for &(g, s, e) in c.iter().rev() {
-        if g <= from {
-            break;
-        }
-        if g <= to {
-            runs.retain(|&(rs, re, _)| e <= rs || re <= s);
-        }
-    }
-    true
 }
 
 thread_local! {
@@ -2770,76 +2730,21 @@ pub fn retry_deferred() {
     DEFERRED_LEN.store(d.len(), std::sync::atomic::Ordering::Release);
 }
 
-/// Bulk readers of guest memory on our threads (texture uploads) hold this
-/// shared while they check that pages are mapped and read them; decommits and
-/// protection changes take it exclusively. A title thread unmapped a layer of
-/// a streamed texture array during a level load while a queue thread
-/// detiled it (fatal access violation, run 20261012-082109). Holders must not
-/// take `MEM` (decommits hold it while they wait here): they check pages with
-/// `os_readable`, or with the mapping table before taking this and
-/// `table_view_held` after.
-pub static GUEST_READERS: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+pub use ::platform::guestmem::{GUEST_READERS, GUEST_READER_WAITS};
 
-/// Every wait of a `guest_readers`/`guest_readers_recursive` caller behind an exclusive
-/// holder (a decommit or protection change): [count, total us].
-pub static GUEST_READER_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// `GUEST_READERS` shared, its wait counted and put on the timeline.
 #[track_caller]
+#[inline]
 pub fn guest_readers() -> parking_lot::RwLockReadGuard<'static, ()> {
-    if let Some(g) = GUEST_READERS.try_read() { return g; }
-    guest_readers_slow(false, std::panic::Location::caller())
+    ::platform::guestmem::guest_readers(|us, at| VM_OBSERVER.note_reader_wait(us, at))
 }
 
-/// `guest_readers`, recursive (even while a writer waits).
 #[track_caller]
+#[inline]
 pub fn guest_readers_recursive() -> parking_lot::RwLockReadGuard<'static, ()> {
-    if let Some(g) = GUEST_READERS.try_read_recursive() { return g; }
-    guest_readers_slow(true, std::panic::Location::caller())
+    ::platform::guestmem::guest_readers_recursive(|us, at| VM_OBSERVER.note_reader_wait(us, at))
 }
 
-#[cold]
-fn guest_readers_slow(recursive: bool, at: &'static std::panic::Location<'static>) -> parking_lot::RwLockReadGuard<'static, ()> {
-    use std::sync::atomic::Ordering::Relaxed;
-    let t = std::time::Instant::now();
-    let g = if recursive { GUEST_READERS.read_recursive() } else { GUEST_READERS.read() };
-    let us = t.elapsed().as_micros() as u64;
-    GUEST_READER_WAITS[0].fetch_add(1, Relaxed);
-    GUEST_READER_WAITS[1].fetch_add(us, Relaxed);
-    if us >= 20 {
-        VM_OBSERVER.note_reader_wait(us, at);
-    }
-    g
-}
-
-/// Whether a view of the mapping table taken at generation `g0` (`MAP_GEN`
-/// read before the table checks) still holds now that `GUEST_READERS` is
-/// held: no mapping or protection change since. Unmaps and protection
-/// changes move the generation before they change pages, and wait for the
-/// readers, so ranges the table showed readable stay readable while the
-/// lock is held. (`VirtualQuery` sizes its region by walking page tables:
-/// thousands of checks per streamed texture array cost 0.5-0.6 s.)
-pub fn table_view_held(g0: u64) -> bool {
-    MAP_GEN.load(std::sync::atomic::Ordering::SeqCst) == g0
-}
-
-/// `table_view_held` for one range: no mapping or protection change since generation `g0`
-/// touched guest [start, end) (the latest changes are kept, `CHANGES`; when they no longer
-/// reach back to `g0`, as `table_view_held`). A change elsewhere leaves the range's table view
-/// and import windows as they were: arrivals map and unmap memory many times a second, and
-/// textures uploaded meanwhile (the 1-1 arrival's 138 and 184 MB arrays) fell back to the CPU's
-/// detiling on the recording threads (2026-11-21).
-pub fn table_view_held_for(g0: u64, start: u64, end: u64) -> bool {
-    if MAP_GEN.load(std::sync::atomic::Ordering::SeqCst) == g0 {
-        return true;
-    }
-    let c = CHANGES.read();
-    // (Every change after g0 still listed: generations rise by one along the list.)
-    if c.front().is_none_or(|&(g, _, _)| g > g0 + 1) {
-        return false;
-    }
-    !c.iter().rev().take_while(|&&(g, _, _)| g > g0).any(|&(_, s, e)| s < end && start < e)
-}
+pub use ::platform::guestmem::{table_view_held, table_view_held_for};
 
 /// Whether every page of [a, a+len) is committed and readable now (operating
 /// system query; takes none of our locks).
