@@ -9,11 +9,21 @@ pub use guest_gpu::{ir::Wait as WaitCond, worklist::WorkList};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct QueueId(pub u32);
 
+impl QueueId {
+    /// The legacy Vulkan executor retires a process-wide batch sequence in order. This
+    /// conservative completion point covers every queue through that sequence.
+    pub const GLOBAL: Self = Self(u32::MAX);
+}
+
 /// A completion point on one guest queue. Sequence numbers increase on that queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ticket {
     pub queue: QueueId,
     pub seq: u64,
+}
+
+impl Ticket {
+    pub const fn global(seq: u64) -> Self { Self { queue: QueueId::GLOBAL, seq } }
 }
 
 /// Completion points on independent queues, keeping only the latest on each queue.
@@ -66,22 +76,29 @@ pub struct GuestRange { pub start: u64, pub size: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backing { Direct, Anonymous }
 
-/// The platform's committed mapping event, stripped of host-specific types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MappingKind { Reserved, Direct, Flexible, Module, Internal }
+
+/// Mapping identity valid for the duration of a synchronous platform notification.
 #[derive(Clone, Copy, Debug)]
-pub struct MapEvent {
+pub struct MapEvent<'a> {
     pub range: GuestRange,
     pub generation: u64,
     pub seq: u64,
+    pub kind: MappingKind,
     pub protection: u32,
     pub memory_type: i32,
+    pub physical: u64,
+    pub section_offset: u64,
     pub backing: Option<(Backing, u64)>,
+    pub name: &'a str,
 }
 
+/// The old mapping, delivered before its host view is released. A range-wide
+/// post-unmap notification is a separate platform bookkeeping operation.
 #[derive(Clone, Copy, Debug)]
-pub struct UnmapEvent {
-    pub range: GuestRange,
-    pub generation: u64,
-    pub seq: u64,
+pub struct UnmapEvent<'a> {
+    pub mapping: MapEvent<'a>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,10 +106,9 @@ pub enum WaitResult { Complete, Timeout, Failed }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlipItem {
-    pub handle: i32,
-    pub buffer: i32,
-    pub mode: u32,
-    pub argument: i64,
+    /// Guest display buffer address, and the video-out attribute set still registered for it.
+    pub address: u64,
+    pub attribute_set: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,9 +136,9 @@ pub trait Backend: Send + Sync {
     fn describe(&self, out: &mut String);
     fn set_sink(&self, sink: Arc<dyn CompletionSink>);
     fn prepare(&self, p: &ProgramRef, why: Prepare) -> ProgramStatus;
-    fn mapped(&self, ev: &MapEvent);
+    fn mapped(&self, ev: &MapEvent<'_>);
     /// Retire host resources when their outstanding work completes, without blocking the guest.
-    fn unmapping(&self, ev: &UnmapEvent);
+    fn unmapping(&self, ev: &UnmapEvent<'_>);
     fn host_wrote(&self, range: GuestRange);
     fn gpu_wrote(&self, range: GuestRange, by: &TicketSet);
     /// May block at M5. A single call consumes the entire list in queue order.
@@ -148,5 +164,31 @@ mod tests {
             set.insert(Ticket { queue: QueueId(queue), seq });
         }
         assert_eq!(set.tickets(), &[Ticket { queue: QueueId(1), seq: 6 }, Ticket { queue: QueueId(2), seq: 7 }]);
+    }
+}
+
+/// Whole-process selection before a guest starts. Mixed routing needs shared GPU addresses
+/// and is deliberately deferred to M7a. The M5 native engine is unavailable.
+pub fn select(request: Option<&str>, native: Option<&Caps>) -> Result<BackendKind, String> {
+    match request.unwrap_or("vulkan") {
+        "vulkan" => Ok(BackendKind::Vulkan),
+        "auto" => Ok(if native.is_some_and(|c| c.available) { BackendKind::Native } else { BackendKind::Vulkan }),
+        "native" if native.is_some_and(|c| c.available) => Ok(BackendKind::Native),
+        "native" => Err("DS_BACKEND=native: native AMD backend is not available in this build".into()),
+        value => Err(format!("invalid DS_BACKEND={value}, expected vulkan, native or auto")),
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_native_refuses_explicit_selection() {
+        assert_eq!(select(None, None), Ok(BackendKind::Vulkan));
+        assert_eq!(select(Some("auto"), None), Ok(BackendKind::Vulkan));
+        assert_eq!(select(Some("vulkan"), None), Ok(BackendKind::Vulkan));
+        assert!(select(Some("native"), None).is_err());
+        assert!(select(Some("unknown"), None).is_err());
     }
 }
