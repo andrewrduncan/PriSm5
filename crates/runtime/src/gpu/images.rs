@@ -5168,16 +5168,22 @@ impl PreparedNativeSample {
 /// preserve the T#'s view dimension; nonzero LOD floors and unsupported aliases fail closed.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<PreparedNativeSample> {
+    prepare_native_sample_why(t, want).ok()
+}
+
+/// Report the first failed sampled view admission check.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Result<PreparedNativeSample, &'static str> {
     use std::sync::atomic::Ordering;
-    let c = super::vk::try_ctx()?;
-    if c.sampled_export_size == 0 || c.compute.is_some() || super::vk::image_export::active() || matches!(t.ty, 14 | 15) { return None; }
-    let key = Images::key_of(t)?;
-    let span = guest_size(t)?;
-    if key.format.is_depth() || span == 0 { return None; }
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    if c.sampled_export_size == 0 || c.compute.is_some() || super::vk::image_export::active() || matches!(t.ty, 14 | 15) { return Err("sample export disabled, busy or unsupported type"); }
+    let key = Images::key_of(t).ok_or("sample key")?;
+    let span = guest_size(t).ok_or("sample guest span")?;
+    if key.format.is_depth() || span == 0 { return Err("sample depth format or empty span"); }
     let repage = crate::mem::repage_seq();
     with(|im| {
         if let Some((depth_key, "depth of")) = im.lookup(&key, false) {
-            return prepare_native_depth_sample(im, c, t, key, depth_key, want, span, repage);
+            return prepare_native_depth_sample(im, c, t, key, depth_key, want, span, repage).ok_or("depth alias admission");
         }
         let requested = key;
         let key = match im.lookup(&requested, false) {
@@ -5186,37 +5192,40 @@ pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<P
                 && want.is_none_or(|dim| dim == hal::ViewDim::D2) => alias,
             _ => requested,
         };
-        if key != requested && !im.map.get(&key).is_some_and(|img| img.gpu_written && img.source.is_none()) { return None; }
+        if key != requested && !im.map.get(&key).is_some_and(|img| img.gpu_written && img.source.is_none()) { return Err("sample alias ownership"); }
         // A CPU-sourced texture must already have a settled version before lookup. A first
         // upload or dirty refresh can proceed on the translated draw; retry on a later draw.
         let before = im.map.get(&key).and_then(|img| img.source).and_then(|region| super::track::settled_gen(region).map(|g| (region, g)));
-        let (view, image, _) = im.view_full(t, false, super::FRAMES.load(Ordering::Relaxed), want, None).ok()?;
-        let img = im.map.get(&key)?;
-        if key != requested && im.lookup(&requested, false) != Some((key, "alias")) { return None; }
-        if img.image != image || !native_sample_current_for_view(img, title_r8_alias(requested, key)) || dropped(&key) != 0 || view_floor(view) != 0 { return None; }
-        let view_key = img.views.iter().find(|(k, v)| **v == view && k.0 == requested.format).map(|(k, _)| *k)?;
-        let id = img.mem.export_id()?;
+        let (view, image, _) = im.view_full(t, false, super::FRAMES.load(Ordering::Relaxed), want, None).ok().ok_or("sample view lookup")?;
+        let img = im.map.get(&key).ok_or("sample exact key missing")?;
+        if key != requested && im.lookup(&requested, false) != Some((key, "alias")) { return Err("sample alias changed"); }
+        if img.image != image { return Err("sample aliased image"); }
+        native_sample_current_why(img, title_r8_alias(requested, key))?;
+        if dropped(&key) != 0 { return Err("sample dropped"); }
+        if view_floor(view) != 0 { return Err("sample nonzero LOD floor"); }
+        let view_key = img.views.iter().find(|(k, v)| **v == view && k.0 == requested.format).map(|(k, _)| *k).ok_or("sample exact view missing")?;
+        let id = img.mem.export_id().ok_or("sample export id")?;
         let source = match img.source {
             Some(region) if !img.gpu_written && super::track::protected() && before.is_some_and(|(r, g)| r == region && super::track::settled_gen(region) == Some(g)) => before,
             None if img.gpu_written => None,
-            _ => return None,
+            _ => return Err("sample source generation or ownership"),
         };
         let span = span.max(img.span);
         if let Some((region, generation)) = source {
-            if im.refreshing.contains_key(&key) { return None; }
+            if im.refreshing.contains_key(&key) { return Err("sample refreshing"); }
             if img.native_source_gen != source {
                 // The ordinary synchronous first upload arms tracking after reading bytes.
                 // A failed refresh can also consume dirty marks. Prove this generation with a
                 // complete upload while tracking is armed, once per changed source version.
                 super::track::rearm(region);
-                if super::track::armed_gen(region) != Some(generation) { return None; }
-                let (base, size) = im.upload(image, key, t).ok()?;
-                if base != key.base || size < span || super::track::settled_gen(region) != Some(generation) { return None; }
-                let img = im.map.get_mut(&key)?;
+                if super::track::armed_gen(region) != Some(generation) { return Err("sample source not armed"); }
+                let (base, size) = im.upload(image, key, t).ok().ok_or("sample upload")?;
+                if base != key.base || size < span || super::track::settled_gen(region) != Some(generation) { return Err("sample upload span or generation"); }
+                let img = im.map.get_mut(&key).ok_or("sample lost after upload")?;
                 img.native_source_gen = source;
             }
         }
-        Some(PreparedNativeSample { key, view, view_key, id, span, repage, source, depth: None })
+        Ok(PreparedNativeSample { key, view, view_key, id, span, repage, source, depth: None })
     })
 }
 
@@ -5459,6 +5468,15 @@ fn native_sample_current_for_view(img: &Image, r8_alias: bool) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn native_sample_current_why(img: &Image, r8_alias: bool) -> Result<(), &'static str> {
+    if img.overwritten { return Err("sample overwritten"); }
+    if !(img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD || native_sample_colour_current(img)) { return Err("sample backing not exportable"); }
+    if !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0 { return Err("sample partial GPU ownership"); }
+    if !native_sample_current_for_view(img, r8_alias) { return Err("sample mip generations or uncalibrated alias"); }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn native_sample_colour_current(img: &Image) -> bool {
     let k = img.key;
     k.format == hal::Format::R16G16B16A16_SFLOAT && k.layers == 1 && k.levels == 1 && !k.ty3d && !k.cube
@@ -5609,6 +5627,14 @@ pub unsafe fn export_with_span(guest_va: u64, guest_span: u64) -> Option<Export>
 /// imports until the handback completes. Keep the lease on this thread.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample]) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, &[], None, None).ok() }
+}
+
+/// Report the first failed lease admission check.
+/// # Safety
+/// The same routing and lifetime requirements as `export_draw` apply.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_why(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample]) -> Result<Export, &'static str> {
     unsafe { export_draw_inner(guest_va, guest_span, samples, &[], None, None) }
 }
 
@@ -5619,6 +5645,14 @@ pub unsafe fn export_draw(guest_va: u64, guest_span: u64, samples: &[PreparedNat
 /// The native side must validate the exported BO's plain depth layout and both plane offsets.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], depth_request: Option<NativeDepthRequest>) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, &[], depth_request, None).ok() }
+}
+
+/// Report the first failed lease admission check.
+/// # Safety
+/// The same routing and lifetime requirements as `export_draw_with_depth` apply.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_with_depth_why(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], depth_request: Option<NativeDepthRequest>) -> Result<Export, &'static str> {
     unsafe { export_draw_inner(guest_va, guest_span, samples, &[], depth_request, None) }
 }
 
@@ -5631,6 +5665,14 @@ pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[
 /// new Vulkan recording or submission may start until cancel/native_wrote completes.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_queued(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], submitted_point: u64) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, &[], None, Some(submitted_point)).ok() }
+}
+
+/// Report the first failed lease admission check.
+/// # Safety
+/// The same routing and lifetime requirements as `export_draw_queued` apply.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_queued_why(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], submitted_point: u64) -> Result<Export, &'static str> {
     unsafe { export_draw_inner(guest_va, guest_span, samples, &[], None, Some(submitted_point)) }
 }
 
@@ -5641,6 +5683,14 @@ pub unsafe fn export_draw_queued(guest_va: u64, guest_span: u64, samples: &[Prep
 /// export_draw_with_depth, including the full guest depth and stencil ranges.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_with_depth_queued(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], depth_request: Option<NativeDepthRequest>, submitted_point: u64) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, &[], depth_request, Some(submitted_point)).ok() }
+}
+
+/// Report the first failed lease admission check.
+/// # Safety
+/// The same routing and lifetime requirements as `export_draw_with_depth_queued` apply.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_with_depth_queued_why(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], depth_request: Option<NativeDepthRequest>, submitted_point: u64) -> Result<Export, &'static str> {
     unsafe { export_draw_inner(guest_va, guest_span, samples, &[], depth_request, Some(submitted_point)) }
 }
 
@@ -5653,6 +5703,14 @@ pub unsafe fn export_draw_with_depth_queued(guest_va: u64, guest_span: u64, samp
 /// program must use the actual storage descriptors with only proved address relocation.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_with_storage(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, storage_requests, depth_request, None).ok() }
+}
+
+/// Report the first failed lease admission check.
+/// # Safety
+/// The same routing and lifetime requirements as `export_draw_with_storage` apply.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_with_storage_why(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>) -> Result<Export, &'static str> {
     unsafe { export_draw_inner(guest_va, guest_span, samples, storage_requests, depth_request, None) }
 }
 
@@ -5662,48 +5720,56 @@ pub unsafe fn export_draw_with_storage(guest_va: u64, guest_span: u64, samples: 
 /// Both export_draw_with_storage and export_draw_queued contracts apply.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_with_storage_queued(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, submitted_point: u64) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, storage_requests, depth_request, Some(submitted_point)).ok() }
+}
+
+/// Report the first failed lease admission check.
+/// # Safety
+/// The same routing and lifetime requirements as `export_draw_with_storage_queued` apply.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_with_storage_queued_why(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, submitted_point: u64) -> Result<Export, &'static str> {
     unsafe { export_draw_inner(guest_va, guest_span, samples, storage_requests, depth_request, Some(submitted_point)) }
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Option<Export> {
+unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<Export, &'static str> {
     use std::sync::atomic::Ordering;
     use hal::Backend;
-    let c = super::vk::try_ctx()?;
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
     if !c.image_export || c.compute.is_some() || super::exec::DEVICE_LOST.load(Ordering::Relaxed) || super::vk::image_export::active() {
-        return None;
+        return Err("target export disabled, busy or device lost");
     }
     let point = super::exec::next_seq().saturating_sub(1);
     match queued {
         Some(submitted) if submitted == point && super::exec::queued_image_handoff_ready(point) => {},
         None if super::exec::completed_seq() >= point => {},
-        _ => return None,
+        _ => return Err("translated batch not sealed or complete"),
     }
     let repage = crate::mem::repage_seq();
-    let cache = IMAGES.try_lock_for(std::time::Duration::from_millis(5))?;
-    let im = cache.as_ref()?;
-    let keys = im.by_base.get(&guest_va)?;
+    let cache = IMAGES.try_lock_for(std::time::Duration::from_millis(5)).ok_or("image cache busy")?;
+    let im = cache.as_ref().ok_or("cache uninitialized")?;
+    let keys = im.by_base.get(&guest_va).ok_or("target base missing")?;
     if keys.len() != 1 {
-        return None;
+        return Err("target base ambiguous");
     }
     let key = keys[0];
     if key.layers != 1 || key.levels != 1 || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
-        return None;
+        return Err("target layer/mip or pending refresh/clear");
     }
-    let img = im.map.get(&key)?;
+    let img = im.map.get(&key).ok_or("target key missing")?;
     if !img.gpu_written || img.overwritten || img.mem.export_id().is_none() {
-        return None;
+        return Err("target ownership or export id");
     }
     // Image-cache uploads outside batch completion must also be finished.
     if im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)) || super::exec::next_seq().saturating_sub(1) != point || super::exec::DEVICE_LOST.load(Ordering::Relaxed) {
-        return None;
+        return Err("image uploads pending or batch changed");
     }
-    let backing = super::vk::image_export::backing(c, img.image, img.mem)?;
+    let backing = super::vk::image_export::backing(c, img.image, img.mem).ok_or("target backing export")?;
     let image = img.image;
     // A render target initially has no guest layout. Its first page is known; the
     // routing owner must exclude remaps of the rest until a full span is available.
     let span = img.span.max(guest_span).max(crate::mem::PAGE);
-    if crate::mem::repaged_since(key.base, key.base.saturating_add(span), repage) { return None; }
+    if crate::mem::repaged_since(key.base, key.base.saturating_add(span), repage) { return Err("target remapped"); }
     img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
     let mut sampled_backings = Vec::new();
     let mut sampled_views = Vec::new();
@@ -5711,38 +5777,39 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
     let mut ranges = vec![super::vk::image_export::ExternalRange::colour(image, key.levels, key.layers)];
     let mut ids = HashMap::default();
     for sample in samples {
-        let tex = im.map.get(&sample.key)?;
+        let tex = im.map.get(&sample.key).ok_or("sample missing after prepare")?;
         let sample_span = tex.span.max(sample.span);
         let stencil = sample.depth.map(|d| (d.stencil_base, d.stencil_span));
         let overlaps = |base, span| native_overlap(sample.key.base, sample_span, base, span)
             || stencil.is_some_and(|(b, n)| native_overlap(b, n, base, span));
         if let Some(depth) = sample.depth {
-            if !(c.gfx11_image_export || c.sampled_export_gfx12 && tex.key.width == 2560 && tex.key.height == 1440) || native_sample_depth_planes(im, tex, sample.span)? != depth
-                || crate::mem::repaged_since(depth.stencil_base, depth.stencil_base.checked_add(depth.stencil_span)?, sample.repage) { return None; }
+            if !(c.gfx11_image_export || c.sampled_export_gfx12 && tex.key.width == 2560 && tex.key.height == 1440) || native_sample_depth_planes(im, tex, sample.span).ok_or("sample depth planes")? != depth
+                || crate::mem::repaged_since(depth.stencil_base, depth.stencil_base.checked_add(depth.stencil_span).ok_or("sample stencil overflow")?, sample.repage) { return Err("sample depth plane mismatch or remap"); }
         }
+        if tex.mem.export_id() != Some(sample.id) { return Err("sample changed backing"); }
+        if sample.id == backing.id { return Err("sample target backing feedback"); }
         let requested = ImageKey { format: sample.view_key.0, ..sample.key };
         let r8_alias = c.gfx11_image_export && title_r8_alias(requested, sample.key);
-        if tex.mem.export_id() != Some(sample.id) || sample.id == backing.id || !native_sample_current_for_view(tex, r8_alias)
-            || im.refreshing.contains_key(&sample.key) || im.pending_clears.contains_key(&sample.key)
-            || tex.views.get(&sample.view_key) != Some(&sample.view)
-            || dropped(&sample.key) != 0
-            || overlaps(key.base, span)
-            || im.map.values().any(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.span.max(i.bytes)))
-            || crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample_span), sample.repage) {
-            return None;
-        }
+        native_sample_current_why(tex, r8_alias)?;
+        if im.refreshing.contains_key(&sample.key) { return Err("sample refreshing"); }
+        if im.pending_clears.contains_key(&sample.key) { return Err("sample pending clear"); }
+        if tex.views.get(&sample.view_key) != Some(&sample.view) { return Err("sample view changed"); }
+        if dropped(&sample.key) != 0 { return Err("sample dropped"); }
+        if overlaps(key.base, span) { return Err("sample target guest overlap"); }
+        if im.map.values().any(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.span.max(i.bytes))) { return Err("sample overlaps another GPU owned image"); }
+        if crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample_span), sample.repage) { return Err("sample remapped"); }
         match sample.source {
             Some((region, generation)) if super::track::protected() && tex.source == Some(region) && tex.native_source_gen == sample.source && super::track::settled_gen(region) == Some(generation) => {},
             None if tex.gpu_written && tex.source.is_none() => {},
-            _ => return None,
+            _ => return Err("sample source changed"),
         }
-        let desc = super::vk::image_export::sampled_descriptor(c, sample.view)?;
+        let desc = super::vk::image_export::sampled_descriptor(c, sample.view).ok_or("sample descriptor")?;
         let (index, allocation_descriptor) = match ids.get(&sample.id) {
             Some((i, desc)) => (*i, Vec::<u8>::clone(desc)),
             None => {
                 let backed = if native_sample_colour_current(tex) {
-                    super::vk::image_export::sampled_colour_backing(c, tex.image, tex.mem, tex.key.width, tex.key.height)?
-                } else { super::vk::image_export::sampled_backing(c, tex.mem)? };
+                    super::vk::image_export::sampled_colour_backing(c, tex.image, tex.mem, tex.key.width, tex.key.height).ok_or("sample colour backing")?
+                } else { super::vk::image_export::sampled_backing(c, tex.mem).ok_or("sample opaque backing")? };
                 let key = sample.key;
                 let dim = if key.ty3d { hal::ViewDim::D3 } else if key.layers > 1 { hal::ViewDim::D2Array } else { hal::ViewDim::D2 };
                 let layers = if key.ty3d { 1 } else { key.layers };
@@ -5751,18 +5818,18 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
                     range: hal::Subresources { aspects: if sample.depth.is_some() { hal::Aspects::DEPTH } else { hal::Aspects::COLOR }, base_level: 0, levels: key.levels, base_layer: 0, layers },
                     usage: hal::ViewUsage::Sampled, min_lod: 0.0,
                 };
-                let view = hal::B::create_view(tex.image, &base).ok()?;
+                let view = hal::B::create_view(tex.image, &base).ok().ok_or("sample allocation view")?;
                 let base_desc = super::vk::image_export::sampled_descriptor(c, view);
                 hal::B::destroy_view(view);
-                let base_desc = base_desc?;
+                let base_desc = base_desc.ok_or("sample allocation descriptor")?;
                 if sample.depth.is_some() {
                     let depth_bytes = u64::from(key.width.div_ceil(128)) * u64::from(key.height.div_ceil(128)) * (64 << 10);
                     let stencil_bytes = u64::from(key.width.div_ceil(256)) * u64::from(key.height.div_ceil(256)) * (64 << 10);
-                    let address = depth_sample_descriptor_address(c, &base_desc)?;
+                    let address = depth_sample_descriptor_address(c, &base_desc).ok_or("sample allocation address")?;
                     let mode = if c.sampled_export_gfx12 { 3 } else { 24 };
-                    if backed.size != depth_bytes.checked_add(stencil_bytes)? || address % backed.alignment != 0
-                        || (c.sampled_export_gfx12 && (backed.alignment < 65536 || u32::from_le_bytes(base_desc[12..16].try_into().ok()?) & 0xfff != 0x204))
-                        || ((u32::from_le_bytes(base_desc[12..16].try_into().ok()?) >> 20) & 31) != mode { return None; }
+                    if backed.size != depth_bytes.checked_add(stencil_bytes).ok_or("depth size overflow")? || address % backed.alignment != 0
+                        || (c.sampled_export_gfx12 && (backed.alignment < 65536 || u32::from_le_bytes(base_desc[12..16].try_into().ok().ok_or("sample allocation mode")?) & 0xfff != 0x204))
+                        || ((u32::from_le_bytes(base_desc[12..16].try_into().ok().ok_or("sample allocation mode")?) >> 20) & 31) != mode { return Err("sample depth layout"); }
                 }
                 let i = sampled_backings.len();
                 ids.insert(sample.id, (i, base_desc.clone()));
@@ -5777,104 +5844,107 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         if sample.depth.is_some() {
             let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
             let expected_mode = if c.sampled_export_gfx12 { 3 } else { 24 };
-            if depth_sample_descriptor_address(c, &desc)? != depth_sample_descriptor_address(c, &allocation_descriptor)?
-                || mode(&desc)? != expected_mode { return None; }
+            if depth_sample_descriptor_address(c, &desc).ok_or("sample descriptor address")? != depth_sample_descriptor_address(c, &allocation_descriptor).ok_or("sample allocation address")?
+                || mode(&desc).ok_or("sample descriptor mode")? != expected_mode { return Err("sample depth mode or address mismatch"); }
         }
         if c.gfx11_image_export && (matches!(sample.key.format, hal::Format::R8_UNORM | hal::Format::R8G8_UNORM | hal::Format::BC5_UNORM_BLOCK)
             || matches!(sample.key.format, hal::Format::R16G16B16A16_SFLOAT | hal::Format::R8G8B8A8_SRGB | hal::Format::R32_UINT) && sampled_backings[index].modifier.is_none()) {
             let backing = &sampled_backings[index];
             let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
-            let address = super::vk::image_export::descriptor_address(&desc)?;
-            if address != super::vk::image_export::descriptor_address(&allocation_descriptor)? || address % backing.alignment != 0
-                || mode(&desc)? != mode(&allocation_descriptor)? { return None; }
+            let address = super::vk::image_export::descriptor_address(&desc).ok_or("sample descriptor address")?;
+            if address != super::vk::image_export::descriptor_address(&allocation_descriptor).ok_or("sample allocation address")? || address % backing.alignment != 0
+                || mode(&desc).ok_or("sample descriptor mode")? != mode(&allocation_descriptor).ok_or("sample allocation mode")? { return Err("sample backing address or mode mismatch"); }
         }
-        if c.sampled_export_gfx12 && matches!(sample.key.format, hal::Format::R8_UNORM | hal::Format::R8G8_UNORM) {
-            let backing = &sampled_backings[index];
-            let format = if sample.key.format == hal::Format::R8_UNORM { 1 } else { 14 };
-            let address = gfx12_title_sample_address(&desc, format, false)?;
-            if address != gfx12_title_sample_address(&allocation_descriptor, format, false)? || address % backing.alignment != 0 { return None; }
-        }
-        if r8_alias {
-            let backing = &sampled_backings[index];
-            if im.lookup(&requested, false) != Some((sample.key, "alias"))
-                || backing.modifier.is_some() || backing.size != 8_847_360 || backing.alignment < 65536 { return None; }
-            let words = |bytes: &[u8]| -> Option<[u32; 8]> {
-                super::vk::image_export::descriptor_address(bytes)?;
-                Some(std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap())))
-            };
-            let view = words(&desc)?;
-            let allocation = words(&allocation_descriptor)?;
-            if view[1] & !0xff != 0xc0100000 || allocation[1] & !0xff != 0xc0500000
-                || view[2..] != [0x021bc3bf, 0x93b00204, 0, 0x00400000, 0, 0]
-                || view[2..] != allocation[2..]
-                || super::vk::image_export::descriptor_address(&desc)? != super::vk::image_export::descriptor_address(&allocation_descriptor)?
-                || super::vk::image_export::descriptor_address(&desc)? % backing.alignment != 0 { return None; }
-        }
-        if c.gfx11_image_export && sampled_backings[index].modifier.is_none() && !sample.key.ty3d
-            && !tex.gpu_written && sample.source.is_some()
-            && matches!((sample.key.format, sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.cube),
-                (hal::Format::R8G8B8A8_UNORM, 4, 4, 1, 1, false)
-                    | (hal::Format::R8G8B8A8_SRGB, 128, 128, 1, 1, false)
-                    | (hal::Format::R8G8B8A8_SRGB, 3840, 2160, 1, 1, false)) {
-            let (format, extent_word, mode, size, alignment) = match (sample.key.format, sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.cube) {
-                (hal::Format::R8G8B8A8_UNORM, 4, 4, 1, 1, false) => (42, 0x0000c000, 22, 4096, 4096),
-                (hal::Format::R8G8B8A8_SRGB, 128, 128, 1, 1, false) => (66, 0x001fc01f, 27, 65536, 65536),
-                (hal::Format::R8G8B8A8_SRGB, 3840, 2160, 1, 1, false) => (66, 0x021bc3bf, 27, 33_423_360, 65536),
-                _ => return None,
-            };
-            let backing = &sampled_backings[index];
-            let check = |bytes: &[u8]| {
-                let address = super::vk::image_export::descriptor_address(bytes)?;
-                let w1 = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-                let w2 = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-                let w3 = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
-                ((w1 >> 20) & 0x1ff == format && w1 >> 30 == 3 && w2 == extent_word && (w3 >> 20) & 31 == mode && w3 >> 28 == 9).then_some(address)
-            };
-            let address = check(&desc)?;
-            if backing.size != size || backing.alignment < alignment || address % backing.alignment != 0 || address != check(&allocation_descriptor)? { return None; }
-        }
-        if c.gfx11_image_export && sample.key.format == hal::Format::R32_UINT && sampled_backings[index].modifier.is_none() {
-            let backing = &sampled_backings[index];
-            let class = |bytes: &[u8]| -> Option<u64> {
-                let address = super::vk::image_export::descriptor_address(bytes)?;
-                let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
-                (words[1] & !0xff == 0xc1400000 && words[2..] == [0x00164027, 0x93600204, 0, 0x00400000, 0, 0]).then_some(address)
-            };
-            let address = class(&desc)?;
-            if backing.size != 61440 || backing.alignment < 4096 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
-        }
-        // The captured five-layer sRGB allocation was proven only with the
-        // full array view (the native shader selects layer 2 itself).
-        if c.gfx11_image_export && sample.key.format == hal::Format::R8G8B8A8_SRGB
-            && sample.key.width == 4096 && sample.key.height == 4096 && sample.key.layers == 5 && sample.key.levels == 1 {
-            if sample.view_key.1 != hal::ViewDim::D2Array || sample.view_key.2 != 0 || sample.view_key.3 != 1
-                || sample.view_key.4 != 0 || sample.view_key.5 != 5 { return None; }
-            let backing = &sampled_backings[index];
-            let class = |bytes: &[u8]| -> Option<u64> {
-                let address = super::vk::image_export::descriptor_address(bytes)?;
-                let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
-                (words[1] & !0xff == 0xc4200000 && words[2..] == [0x03ffc3ff, 0xd1b00fac, 4, 0x00400000, 0, 0]).then_some(address)
-            };
-            let address = class(&desc)?;
-            if backing.modifier.is_some() || backing.size != 335_544_320 || backing.alignment < 65536
-                || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
-        }
-        if c.sampled_export_gfx12 && sample.key.format == hal::Format::R16G16B16A16_SFLOAT && sampled_backings[index].modifier.is_none()
-            && tex.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD && tex.gpu_written && tex.source.is_none()
-            && tex.mip_gens.len() == 1 && tex.mip_gens[0] != 0
-            && matches!((sample.key.width, sample.key.height), (1280, 720) | (2560, 1440)) {
-            let backing = &sampled_backings[index];
-            let (extent, size) = if sample.key.width == 1280 { (0x00b3c13f, 7_864_320) } else { (0x0167c27f, 30_146_560) };
-            let class = |bytes: &[u8]| -> Option<u64> {
-                if !matches!(bytes.len(), 32 | 64) || bytes[32..].iter().any(|&b| b != 0) { return None; }
-                let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
-                if words[1] & !0xff != 0xc0720000 || words[2..] != [extent, 0x90300fac, 0, 0x00400000, 0x00248000, 0] { return None; }
-                let address = ((u64::from(words[1] & 0xff) << 32) | u64::from(words[0])) << 8;
-                (address != 0).then_some(address)
-            };
-            let address = class(&desc)?;
-            if backing.size != size || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
-        }
+        (|| -> Option<()> {
+            if c.sampled_export_gfx12 && matches!(sample.key.format, hal::Format::R8_UNORM | hal::Format::R8G8_UNORM) {
+                let backing = &sampled_backings[index];
+                let format = if sample.key.format == hal::Format::R8_UNORM { 1 } else { 14 };
+                let address = gfx12_title_sample_address(&desc, format, false)?;
+                if address != gfx12_title_sample_address(&allocation_descriptor, format, false)? || address % backing.alignment != 0 { return None; }
+            }
+            if r8_alias {
+                let backing = &sampled_backings[index];
+                if im.lookup(&requested, false) != Some((sample.key, "alias"))
+                    || backing.modifier.is_some() || backing.size != 8_847_360 || backing.alignment < 65536 { return None; }
+                let words = |bytes: &[u8]| -> Option<[u32; 8]> {
+                    super::vk::image_export::descriptor_address(bytes)?;
+                    Some(std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap())))
+                };
+                let view = words(&desc)?;
+                let allocation = words(&allocation_descriptor)?;
+                if view[1] & !0xff != 0xc0100000 || allocation[1] & !0xff != 0xc0500000
+                    || view[2..] != [0x021bc3bf, 0x93b00204, 0, 0x00400000, 0, 0]
+                    || view[2..] != allocation[2..]
+                    || super::vk::image_export::descriptor_address(&desc)? != super::vk::image_export::descriptor_address(&allocation_descriptor)?
+                    || super::vk::image_export::descriptor_address(&desc)? % backing.alignment != 0 { return None; }
+            }
+            if c.gfx11_image_export && sampled_backings[index].modifier.is_none() && !sample.key.ty3d
+                && !tex.gpu_written && sample.source.is_some()
+                && matches!((sample.key.format, sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.cube),
+                    (hal::Format::R8G8B8A8_UNORM, 4, 4, 1, 1, false)
+                        | (hal::Format::R8G8B8A8_SRGB, 128, 128, 1, 1, false)
+                        | (hal::Format::R8G8B8A8_SRGB, 3840, 2160, 1, 1, false)) {
+                let (format, extent_word, mode, size, alignment) = match (sample.key.format, sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.cube) {
+                    (hal::Format::R8G8B8A8_UNORM, 4, 4, 1, 1, false) => (42, 0x0000c000, 22, 4096, 4096),
+                    (hal::Format::R8G8B8A8_SRGB, 128, 128, 1, 1, false) => (66, 0x001fc01f, 27, 65536, 65536),
+                    (hal::Format::R8G8B8A8_SRGB, 3840, 2160, 1, 1, false) => (66, 0x021bc3bf, 27, 33_423_360, 65536),
+                    _ => return None,
+                };
+                let backing = &sampled_backings[index];
+                let check = |bytes: &[u8]| {
+                    let address = super::vk::image_export::descriptor_address(bytes)?;
+                    let w1 = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+                    let w2 = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+                    let w3 = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+                    ((w1 >> 20) & 0x1ff == format && w1 >> 30 == 3 && w2 == extent_word && (w3 >> 20) & 31 == mode && w3 >> 28 == 9).then_some(address)
+                };
+                let address = check(&desc)?;
+                if backing.size != size || backing.alignment < alignment || address % backing.alignment != 0 || address != check(&allocation_descriptor)? { return None; }
+            }
+            if c.gfx11_image_export && sample.key.format == hal::Format::R32_UINT && sampled_backings[index].modifier.is_none() {
+                let backing = &sampled_backings[index];
+                let class = |bytes: &[u8]| -> Option<u64> {
+                    let address = super::vk::image_export::descriptor_address(bytes)?;
+                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                    (words[1] & !0xff == 0xc1400000 && words[2..] == [0x00164027, 0x93600204, 0, 0x00400000, 0, 0]).then_some(address)
+                };
+                let address = class(&desc)?;
+                if backing.size != 61440 || backing.alignment < 4096 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+            }
+            // The captured five-layer sRGB allocation was proven only with the
+            // full array view (the native shader selects layer 2 itself).
+            if c.gfx11_image_export && sample.key.format == hal::Format::R8G8B8A8_SRGB
+                && sample.key.width == 4096 && sample.key.height == 4096 && sample.key.layers == 5 && sample.key.levels == 1 {
+                if sample.view_key.1 != hal::ViewDim::D2Array || sample.view_key.2 != 0 || sample.view_key.3 != 1
+                    || sample.view_key.4 != 0 || sample.view_key.5 != 5 { return None; }
+                let backing = &sampled_backings[index];
+                let class = |bytes: &[u8]| -> Option<u64> {
+                    let address = super::vk::image_export::descriptor_address(bytes)?;
+                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                    (words[1] & !0xff == 0xc4200000 && words[2..] == [0x03ffc3ff, 0xd1b00fac, 4, 0x00400000, 0, 0]).then_some(address)
+                };
+                let address = class(&desc)?;
+                if backing.modifier.is_some() || backing.size != 335_544_320 || backing.alignment < 65536
+                    || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+            }
+            if c.sampled_export_gfx12 && sample.key.format == hal::Format::R16G16B16A16_SFLOAT && sampled_backings[index].modifier.is_none()
+                && tex.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD && tex.gpu_written && tex.source.is_none()
+                && tex.mip_gens.len() == 1 && tex.mip_gens[0] != 0
+                && matches!((sample.key.width, sample.key.height), (1280, 720) | (2560, 1440)) {
+                let backing = &sampled_backings[index];
+                let (extent, size) = if sample.key.width == 1280 { (0x00b3c13f, 7_864_320) } else { (0x0167c27f, 30_146_560) };
+                let class = |bytes: &[u8]| -> Option<u64> {
+                    if !matches!(bytes.len(), 32 | 64) || bytes[32..].iter().any(|&b| b != 0) { return None; }
+                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                    if words[1] & !0xff != 0xc0720000 || words[2..] != [extent, 0x90300fac, 0, 0x00400000, 0x00248000, 0] { return None; }
+                    let address = ((u64::from(words[1] & 0xff) << 32) | u64::from(words[0])) << 8;
+                    (address != 0).then_some(address)
+                };
+                let address = class(&desc)?;
+                if backing.size != size || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+            }
+            Some(())
+        })().ok_or("sample calibrated descriptor or backing layout")?;
         if let Some(modifier) = sampled_backings[index].modifier {
             let expected_mode = ((modifier >> 8) & 31) as u32;
             let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
@@ -5882,9 +5952,9 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
                 if modifier != 0 { return None; }
                 gfx12_title_sample_address(bytes, 57, true)
             } else { super::vk::image_export::descriptor_address(bytes) };
-            let address = address_of(&desc)?;
-            if address != address_of(&allocation_descriptor)?
-                || address % sampled_backings[index].alignment != 0 || mode(&desc)? != expected_mode || mode(&allocation_descriptor)? != expected_mode { return None; }
+            let address = address_of(&desc).ok_or("sample descriptor address")?;
+            if address != address_of(&allocation_descriptor).ok_or("sample allocation address")?
+                || address % sampled_backings[index].alignment != 0 || mode(&desc).ok_or("sample descriptor mode")? != expected_mode || mode(&allocation_descriptor).ok_or("sample allocation mode")? != expected_mode { return Err("sample modifier descriptor mismatch"); }
         }
         tex.used.stamp(super::FRAMES.load(Ordering::Relaxed));
         sampled_views.push(NativeSampledView { backing: index, descriptor: desc, allocation_descriptor });
@@ -5893,31 +5963,31 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         .chain(sampled.iter().map(|s| (s.key.base, s.span)))
         .chain(sampled.iter().filter_map(|s| s.depth.map(|d| (d.stencil_base, d.stencil_span))))
         .collect::<Vec<_>>();
-    let StorageExports { backings: storage_backings, views: storage_views, leases: storage } = collect_native_storage(c, im, storage_requests, &occupied, &mut ranges, false)?;
+    let StorageExports { backings: storage_backings, views: storage_views, leases: storage } = collect_native_storage(c, im, storage_requests, &occupied, &mut ranges, false).ok_or("storage admission")?;
     let (depth, depth_lease) = if let Some(mut request) = depth_request {
-        if !c.gfx11_image_export { return None; }
-        let depth_key = im.by_base.get(&request.depth_base)?.iter().copied().filter(|k| is_depth(k.format)).collect::<Vec<_>>();
-        if depth_key.len() != 1 || request.depth_span == 0 { return None; }
+        if !c.gfx11_image_export { return Err("depth export disabled"); }
+        let depth_key = im.by_base.get(&request.depth_base).ok_or("depth base missing")?.iter().copied().filter(|k| is_depth(k.format)).collect::<Vec<_>>();
+        if depth_key.len() != 1 || request.depth_span == 0 { return Err("depth ambiguous or empty"); }
         let dk = depth_key[0];
-        let img = im.map.get(&dk)?;
+        let img = im.map.get(&dk).ok_or("depth missing")?;
         if !img.gpu_written || img.overwritten || dk.layers != 1 || dk.levels != 1 || dk.ty3d
             || !matches!(dk.format, hal::Format::D16_UNORM | hal::Format::D32_SFLOAT | hal::Format::D32_SFLOAT_S8_UINT)
             || img.mem.export_handle() != ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
             || img.mem.offset != 0 || img.mem.slab().is_some()
-            || im.refreshing.contains_key(&dk) || im.pending_clears.contains_key(&dk) { return None; }
-        request.depth_span = request.depth_span.max(img.span).max(im.planes.span(request.depth_base, dk, false)?);
+            || im.refreshing.contains_key(&dk) || im.pending_clears.contains_key(&dk) { return Err("depth ownership or layout"); }
+        request.depth_span = request.depth_span.max(img.span).max(im.planes.span(request.depth_base, dk, false).ok_or("depth plane missing")?);
         let stencil = has_stencil(dk.format);
-        if stencil != (request.stencil_base != 0) || (stencil && (request.stencil_span == 0 || im.stencil_of.get(&request.stencil_base) != Some(&dk))) { return None; }
-        if stencil { request.stencil_span = request.stencil_span.max(im.planes.span(request.stencil_base, dk, true)?); }
-        if crate::mem::repaged_since(request.depth_base, request.depth_base.checked_add(request.depth_span)?, repage)
-            || (stencil && crate::mem::repaged_since(request.stencil_base, request.stencil_base.checked_add(request.stencil_span)?, repage)) { return None; }
+        if stencil != (request.stencil_base != 0) || (stencil && (request.stencil_span == 0 || im.stencil_of.get(&request.stencil_base) != Some(&dk))) { return Err("stencil plane mismatch"); }
+        if stencil { request.stencil_span = request.stencil_span.max(im.planes.span(request.stencil_base, dk, true).ok_or("stencil plane missing")?); }
+        if crate::mem::repaged_since(request.depth_base, request.depth_base.checked_add(request.depth_span).ok_or("depth span overflow")?, repage)
+            || (stencil && crate::mem::repaged_since(request.stencil_base, request.stencil_base.checked_add(request.stencil_span).ok_or("stencil span overflow")?, repage)) { return Err("depth or stencil remapped"); }
         let overlaps = |base, bytes| native_overlap(base, bytes, request.depth_base, request.depth_span)
             || (stencil && native_overlap(base, bytes, request.stencil_base, request.stencil_span));
         if (stencil && native_overlap(request.depth_base, request.depth_span, request.stencil_base, request.stencil_span))
             || overlaps(key.base, span)
             || sampled.iter().chain(storage.iter()).any(|s| overlaps(s.key.base, s.span) || s.depth.is_some_and(|d| overlaps(d.stencil_base, d.stencil_span)))
-            || ranges.iter().any(|r| r.image == img.image) { return None; }
-        let backed = super::vk::image_export::sampled_backing(c, img.mem)?;
+            || ranges.iter().any(|r| r.image == img.image) { return Err("depth attachment overlap"); }
+        let backed = super::vk::image_export::sampled_backing(c, img.mem).ok_or("depth backing export")?;
         let descriptor = |aspect| {
             let desc = hal::ViewDesc { format: dk.format, dim: hal::ViewDim::D2, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A], range: hal::Subresources { aspects: aspect, base_level: 0, levels: 1, base_layer: 0, layers: 1 }, usage: hal::ViewUsage::Sampled, min_lod: 0.0 };
             let view = hal::B::create_view(img.image, &desc).ok()?;
@@ -5925,23 +5995,23 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
             hal::B::destroy_view(view);
             bytes
         };
-        let depth_desc = descriptor(hal::Aspects::DEPTH)?;
+        let depth_desc = descriptor(hal::Aspects::DEPTH).ok_or("depth descriptor")?;
         // create_opaque binds the dedicated image allocation at zero; the consumer
         // independently admits only the proven plain Z_X BO layout.
-        let depth_addr = super::vk::image_export::descriptor_address(&depth_desc)?;
+        let depth_addr = super::vk::image_export::descriptor_address(&depth_desc).ok_or("depth descriptor address")?;
         let z_x = |bytes: &[u8]| ((u32::from_le_bytes(bytes[12..16].try_into().unwrap()) >> 20) & 0x1f) == 24;
-        if depth_addr % backed.alignment != 0 || !z_x(&depth_desc) { return None; }
+        if depth_addr % backed.alignment != 0 || !z_x(&depth_desc) { return Err("depth descriptor layout"); }
         // Gfx11 64 KiB Z_X block geometry. A plain exported depth image has precisely
         // these tiles and no room for HTILE. The imported BO metadata is checked again
         // by the consumer, which owns the native DB state.
         let tile_bytes = |width, height| u64::from(dk.width.div_ceil(width)) * u64::from(dk.height.div_ceil(height)) * (64 << 10);
         let depth_bytes = if dk.format == hal::Format::D16_UNORM { tile_bytes(256, 128) } else { tile_bytes(128, 128) };
         let stencil_bytes = if stencil { tile_bytes(256, 256) } else { 0 };
-        if backed.size != depth_bytes.checked_add(stencil_bytes)? { return None; }
+        if backed.size != depth_bytes.checked_add(stencil_bytes).ok_or("depth size overflow")? { return Err("depth backing size"); }
         let (stencil_desc, stencil_offset) = if stencil {
-            let bytes = descriptor(hal::Aspects::STENCIL)?;
-            let offset = super::vk::image_export::descriptor_address(&bytes)?.checked_sub(depth_addr)?;
-            if offset != depth_bytes || !z_x(&bytes) { return None; }
+            let bytes = descriptor(hal::Aspects::STENCIL).ok_or("stencil descriptor")?;
+            let offset = super::vk::image_export::descriptor_address(&bytes).ok_or("stencil descriptor address")?.checked_sub(depth_addr).ok_or("stencil offset underflow")?;
+            if offset != depth_bytes || !z_x(&bytes) { return Err("stencil descriptor layout"); }
             (Some(bytes), Some(offset))
         } else { (None, None) };
         let aspects = ash::vk::ImageAspectFlags::DEPTH | if stencil { ash::vk::ImageAspectFlags::STENCIL } else { ash::vk::ImageAspectFlags::empty() };
@@ -5953,8 +6023,8 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
     // in the shared open cache command buffer, outside im.inflight. Submit it
     // ahead of the main-queue release while the routing/cache exclusion is held.
     flush_uploads();
-    if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return None; }
-    if queued.is_some() && !super::exec::queued_image_handoff_ready(point) { return None; }
+    if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost or queued handoff no longer ready"); }
+    if queued.is_some() && !super::exec::queued_image_handoff_ready(point) { return Err("device lost or queued handoff no longer ready"); }
     super::vk::image_export::set_active(true);
     let release = if queued.is_some() {
         let wait = if super::exec::completed_seq() < point { point } else { 0 };
@@ -5967,11 +6037,11 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         Err(e) => {
             super::vk::image_export::set_active(false);
             crate::warn!("image export: release failed: {e}");
-            return None;
+            return Err("image release failed");
         }
     };
     super::vk::image_export::note_export();
-    Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, key, span, repage, finished: false })
+    Ok(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, key, span, repage, finished: false })
 }
 
 #[cfg(target_os = "linux")]
