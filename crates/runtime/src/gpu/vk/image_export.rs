@@ -124,6 +124,7 @@ fn create_inner(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Result<(vk::Image, Mem
     let formats = view_formats(format);
     let mut modifiers: Vec<_> = entries.iter().filter_map(|p| priority(p.drm_format_modifier, p.drm_format_modifier_plane_count).map(|rank| (rank, p.drm_format_modifier))).collect();
     modifiers.sort_unstable();
+    let tiled_candidates = modifiers.iter().filter(|(rank, _)| *rank == 0).count();
     let modifier = modifiers.into_iter().map(|(_, m)| m).find(|&m| supported(c, ci, m, &formats)).ok_or("no supported single-plane colour modifier")?;
     let mods = [modifier];
     let mut drm = vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&mods);
@@ -144,6 +145,9 @@ fn create_inner(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Result<(vk::Image, Mem
         unsafe { c.device.destroy_image(image, None) };
         slab::free(memory);
         return Err(format!("bind export image: {e}"));
+    }
+    if modifier == 0 && LINEAR.load(Relaxed) < 8 {
+        crate::info!("image export: linear colour {}x{} {:?}, usage {:?}, {tiled_candidates} recognized tiled candidates; none exportable for this image and view format list", ci.extent.width, ci.extent.height, ci.format, ci.usage);
     }
     Ok((image, memory, modifier))
 }
