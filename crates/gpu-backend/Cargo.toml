@@ -1,0 +1,13 @@
+[package]
+name = "gpu-backend"
+version = "0.1.0"
+description = "The Backend trait and the types the front end and backends share (ARCH-SPEC §4)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# Added as code moves in (an empty crate's dependencies are warned unused). Intended, per
+# ARCH-SPEC §2 and checked by tools/check-crate-deps.py once present:
+# guest-gpu = { path = "../guest-gpu" }

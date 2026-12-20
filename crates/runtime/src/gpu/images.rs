@@ -14,9 +14,7 @@ pub static VIEW_MIN_LOD_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 
 use super::planes::{ImageClear, PlaneTiling, Planes};
 use super::tiling;
-#[cfg(gpu_vulkan)]
 use super::vk::ctx;
-#[cfg(gpu_vulkan)]
 use ash::vk;
 use parking_lot::Mutex;
 use super::fx::Map as HashMap;
@@ -2778,7 +2776,7 @@ pub static PLACED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomi
 /// 2026-12-17).
 fn block_views_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| cfg!(gpu_vulkan) && std::env::var("DS_BLOCK_VIEWS").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("DS_BLOCK_VIEWS").map_or(true, |v| v != "0"))
 }
 
 /// Whether a texture's image is made to take block stores itself: a block-compressed 2D pool of one
@@ -3597,15 +3595,10 @@ pub fn past_budget_to_system() -> bool {
     TEXTURE_ALLOC.with(|t| t.get()) || hal::card_room() < SMALL_CARD || combined_room_short()
 }
 
-#[cfg(gpu_vulkan)]
 fn combined_room_short() -> bool {
     super::vk::combined_room_short()
 }
 
-#[cfg(not(gpu_vulkan))]
-fn combined_room_short() -> bool {
-    false
-}
 
 /// Whether the cached image of `key` was made without its top level (`TOP_OUT`).
 pub fn top_out(key: &ImageKey) -> bool {
@@ -3867,20 +3860,12 @@ const ROOM_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// The largest image that goes into an image slab (None: each has memory of its own).
 fn slab_share() -> Option<u64> {
-    #[cfg(gpu_vulkan)]
     return super::slab::largest();
-    #[cfg(not(gpu_vulkan))]
-    None
 }
 
 /// Whether an image's memory is a range of a slab.
-#[cfg(gpu_vulkan)]
 fn in_slab(m: &hal::ImageMemory) -> bool {
     m.slab().is_some()
-}
-#[cfg(not(gpu_vulkan))]
-fn in_slab(_m: &hal::ImageMemory) -> bool {
-    false
 }
 
 /// `key`'s image was not made (`create_in`).
@@ -4206,10 +4191,7 @@ fn age_out(frame: u64, ms: u64, filling: bool) {
     let set = *SECS.get_or_init(|| std::env::var("DS_IMAGE_AGE_S").ok().and_then(|v| v.trim().parse().ok()));
     let secs = set.unwrap_or(if filling { AGE_SECS } else if cfg!(target_os = "linux") { AGE_SECS_ROOMY } else { 0 });
     let age = if secs == 0 { None } else { super::exec::flips_in(secs).map(|f| f.max(EVICT_AGE)) };
-    #[cfg(gpu_vulkan)]
     let gtt = super::vk::gtt_short().filter(|_| hal::memory_stats().system_bytes > 0);
-    #[cfg(not(gpu_vulkan))]
-    let gtt: Option<u64> = None;
     if age.is_none() && gtt.is_none() {
         return;
     }
@@ -7293,7 +7275,6 @@ impl Images {
     /// the line of big images on what they take); bound on the main queue and waited for. None
     /// when the format takes no sparse images or every level sits in the mip tail (nothing to
     /// leave out).
-    #[cfg(gpu_vulkan)]
     fn create_top_out(&mut self, key: ImageKey, pressure: bool, drop: u32) -> Result<Option<(hal::Image, hal::ImageMemory, u64)>, String> {
         let c = ctx();
         let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED;
@@ -7435,42 +7416,6 @@ impl Images {
         }
     }
 
-    /// Metal's (`hal::metal::backend::create_image_without_top`): a placement-sparse texture whose
-    /// first `drop` levels have no memory; sampled through samplers that keep off them
-    /// (`sampler_floor`). Unified memory: `pressure` changes nothing.
-    #[cfg(gpu_metal)]
-    fn create_top_out(&mut self, key: ImageKey, _pressure: bool, drop: u32) -> Result<Option<(hal::Image, hal::ImageMemory, u64)>, String> {
-        let d = hal::ImageDesc {
-            format: key.format,
-            dim: hal::ImageDim::D2,
-            width: key.width,
-            height: key.height,
-            depth_or_layers: key.layers,
-            levels: key.levels,
-            usage: hal::ImageUsage::SAMPLED | hal::ImageUsage::TRANSFER_DST | hal::ImageUsage::TRANSFER_SRC,
-            cube: false,
-            mutable_format: true,
-            block_views: false,
-        };
-        let t0 = std::time::Instant::now();
-        let Some((image, mem, at, whole)) = hal::metal::backend::create_image_without_top(&d, drop)? else { return Ok(None) };
-        use std::sync::atomic::Ordering::Relaxed;
-        if TOP_OUT_STATS[0].fetch_add(1, Relaxed) == 0 {
-            crate::info!(
-                "images: textures of {MIP_DROP_MIN} texels or more a side made without their first {drop} level(s) (Texture Memory; the first: {}x{}x{} {:?}, {} of {} KiB)",
-                key.width,
-                key.height,
-                key.layers,
-                key.format,
-                at >> 10,
-                whole >> 10
-            );
-        }
-        TOP_OUT_STATS[1].fetch_add(at, Relaxed);
-        TOP_OUT_STATS[2].fetch_add(whole.saturating_sub(at), Relaxed);
-        super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("sparse mapping of a texture without its first levels {}x{} ({} KiB)", key.width, key.height, at >> 10));
-        Ok(Some((image, mem, at)))
-    }
 
     fn create_in(&mut self, key: ImageKey, system_first: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
         let r = self.create_inner(key, system_first);
@@ -12743,7 +12688,6 @@ impl Images {
 
     /// An upscaler's view of a resource (`gpu::upscale`): the image behind `t` as a binding
     /// finds it (GENERAL layout), with its format, size, usage and the aspect its view shows.
-    #[cfg(gpu_vulkan)]
     pub fn upscale_tex(&mut self, t: &Tsharp, storage: bool, frame: u64) -> Result<super::upscale::Tex, String> {
         let (view, image) = self.view(t, storage, frame)?;
         let key = self.map.values().find(|i| i.image == image).map(|i| i.key).ok_or("its image is not in the cache")?;
@@ -12777,23 +12721,6 @@ impl Images {
         })
     }
 
-    /// Metal: the image and its view for frame generation's copies (`gpu::framegen`; layouts
-    /// and usage are the Vulkan presenters' and unused here).
-    #[cfg(gpu_metal)]
-    pub fn upscale_tex(&mut self, t: &Tsharp, storage: bool, frame: u64) -> Result<super::upscale::Tex, String> {
-        let (view, image) = self.view(t, storage, frame)?;
-        let key = self.map.values().find(|i| i.image == image).map(|i| i.key).ok_or("its image is not in the cache")?;
-        let aspect = if is_depth(key.format) { ash::vk::ImageAspectFlags::DEPTH } else { ash::vk::ImageAspectFlags::COLOR };
-        Ok(super::upscale::Tex {
-            image,
-            view,
-            range: ash::vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 },
-            format: ash::vk::Format::from_raw(key.format.as_raw()),
-            size: (key.width, key.height),
-            usage: ash::vk::ImageUsageFlags::empty(),
-            layout: ash::vk::ImageLayout::GENERAL,
-        })
-    }
 
     /// Diagnosis (`imgpng <address> <name>`): the largest GPU-written color image at `base`
     /// (mip 0, layer 0) to `<dir>/<name>.png`; its description.
@@ -13645,13 +13572,8 @@ mod refresh_completion_tests {
     use std::time::{Duration, Instant};
 
     // CPU-only fixture. No operation in these error paths needs a Vulkan device.
-    #[cfg(gpu_vulkan)]
     fn test_memory() -> hal::ImageMemory {
         super::super::slab::Mem::test_empty()
-    }
-    #[cfg(gpu_metal)]
-    fn test_memory() -> hal::ImageMemory {
-        Default::default()
     }
 
     fn pending(base: u64) -> (Images, RefreshJob) {

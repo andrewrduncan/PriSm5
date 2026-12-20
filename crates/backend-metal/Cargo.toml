@@ -1,0 +1,10 @@
+[package]
+name = "backend-metal"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "The Metal backend (macOS), moved out of the runtime for the Mac agent (ARCH-SPEC M1). Not built yet: see README.md."
+
+[lib]
+path = "src/lib.rs"

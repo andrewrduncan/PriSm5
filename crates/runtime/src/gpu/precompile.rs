@@ -1531,10 +1531,7 @@ fn run_code(h: u64) {
             // (Under the validation layer its messages name the program and
             // its learned spec: `DS_CB_HASHES` / `DS_CB_SPEC` of the compile
             // bench.)
-            #[cfg(gpu_vulkan)]
             let _g = super::vk::creating(|| format!("cs {h:#018x} learned spec {n}"));
-            #[cfg(gpu_metal)]
-            let _ = n;
             if TR_ONLY.load(Ordering::Relaxed) {
                 super::trcache::wait_backlog(32);
                 if let Ok(tr) = super::shaders::translate_code_for_spec(&code, h, spec) {
