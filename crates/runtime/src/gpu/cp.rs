@@ -1392,6 +1392,70 @@ struct AheadCmd {
 }
 
 
+/// VGT_PRIMITIVE_TYPE, a uconfig register.
+const REG_PRIMITIVE_TYPE: u32 = 0x242;
+
+/// The state a scan ahead follows (`Cp::scan_commands`): the context and shader banks whole, of
+/// the uconfig bank the primitive type alone.
+struct ScanState {
+    sh: Vec<u32>,
+    ctx: Vec<u32>,
+    prim: u32,
+    control: ControlState,
+}
+
+impl Registers for ScanState {
+    type Saved = Vec<u32>;
+    fn read(&self, bank: Bank, index: usize) -> u32 {
+        match bank {
+            Bank::Context => self.ctx.get(index).copied().unwrap_or(0),
+            Bank::Shader => self.sh.get(index).copied().unwrap_or(0),
+            Bank::Uconfig => if index == REG_PRIMITIVE_TYPE as usize { self.prim } else { 0 },
+        }
+    }
+    #[inline]
+    fn write(&mut self, bank: Bank, index: usize, value: u32) {
+        let v = match bank {
+            Bank::Context => &mut self.ctx,
+            Bank::Shader => &mut self.sh,
+            Bank::Uconfig => {
+                if index == REG_PRIMITIVE_TYPE as usize {
+                    self.prim = value;
+                }
+                return;
+            }
+        };
+        if let Some(r) = v.get_mut(index) {
+            *r = value;
+        }
+    }
+    fn replace(&mut self, bank: Bank, words: &[u32]) {
+        let v = match bank {
+            Bank::Context => &mut self.ctx,
+            Bank::Shader => &mut self.sh,
+            Bank::Uconfig => {
+                self.prim = words.get(REG_PRIMITIVE_TYPE as usize).copied().unwrap_or(0);
+                return;
+            }
+        };
+        let n = words.len().min(v.len());
+        v[..n].copy_from_slice(&words[..n]);
+        v[n..].fill(0);
+    }
+    fn save_context(&self) -> Vec<u32> {
+        self.ctx.clone()
+    }
+    fn restore_context(&mut self, saved: Vec<u32>) {
+        self.ctx = saved;
+    }
+    fn control(&self) -> &ControlState {
+        &self.control
+    }
+    fn control_mut(&mut self) -> &mut ControlState {
+        &mut self.control
+    }
+}
+
 /// Register view of a scan ahead: the command processor's register files
 /// with the writes of the packets scanned so far.
 struct ScanRegs<'a> {
@@ -5896,10 +5960,8 @@ impl Cp {
         sh.extend_from_slice(&self.regs.sh);
         ctx.clear();
         ctx.extend_from_slice(&self.regs.ctx);
-        let mut draw_base = self.draw_indirect_base;
-        // VGT_PRIMITIVE_TYPE, for the draws' baked-state registers (`want_gfx`), and the
-        // context-state stack a graphics scan follows (`pop::CONTEXT_STATE`, as `walk_state`).
-        let mut prim = self.reg(Space::Uc, 0x242);
+        let mut st = ScanState { sh, ctx, prim: self.reg(Space::Uc, REG_PRIMITIVE_TYPE), control: self.control_state() };
+        // The context-state stack a graphics scan follows (`pop::CONTEXT_STATE`, as `walk_state`).
         let mut stack: Vec<Vec<u32>> = if want_gfx { self.ctx_stack.clone() } else { Vec::new() };
         let mut cmds: Vec<AheadCmd> = Vec::new();
         // The synchronization-free run being scanned: its first command's
@@ -5948,13 +6010,6 @@ impl Cp {
             let at = cur;
             let p = |i: u64| f.rd(at + 4 * (1 + i));
             let node = ir::decode(at, h, n, &p);
-            let set = |v: &mut Vec<u32>, first: u32, values: ir::Body| {
-                for i in 0..values.count {
-                    if let Some(r) = v.get_mut((first + i) as usize) {
-                        *r = p(values.word(i));
-                    }
-                }
-            };
             let mut command: Option<[Option<super::shaders::StageRegs>; 2]> = None;
             let mut gfx: Option<super::exec::GfxRegs> = None;
             // (An indexed indirect draw drawn with its start instance as Vulkan's first instance,
@@ -5974,39 +6029,7 @@ impl Cp {
                     let passed = want_gfx
                         && match node.op {
                             Op::Frame(Frame::WaitSafe { .. } | Frame::Workload) | Op::Memory(Memory::LodStats { .. }) => true,
-                            Op::State(State::Context(operation)) => {
-                                    let clear = |c: &mut Vec<u32>| {
-                                        c.fill(0);
-                                        for &(i, val) in context_defaults() {
-                                            if let Some(r) = c.get_mut(i as usize) {
-                                                *r = val;
-                                            }
-                                        }
-                                    };
-                                match operation {
-                                    ContextStack::Clear => {
-                                        clear(&mut ctx);
-                                        true
-                                    }
-                                    ContextStack::Push => {
-                                        stack.push(ctx.clone());
-                                        true
-                                    }
-                                    ContextStack::Pop => match stack.pop() {
-                                        Some(c) => {
-                                            ctx = c;
-                                            true
-                                        }
-                                        None => false,
-                                    },
-                                    ContextStack::PushClear => {
-                                        stack.push(ctx.clone());
-                                        clear(&mut ctx);
-                                        true
-                                    }
-                                    ContextStack::Unknown(_) => false,
-                                }
-                            }
+                            Op::State(state @ State::Context(_)) => guest_gpu::state::apply(&mut st, &mut stack, context_defaults(), &state, &p),
                             _ => false,
                         };
                     if !passed {
@@ -6020,15 +6043,10 @@ impl Cp {
                 Op::Release(_) | Op::Wait(_) if self.run_pass_here(&node.op).is_some() => {}
                 Op::Draw(Draw::IndirectMulti { .. }) if self.run_multi(opcode) => {}
                 Op::Sync(IrSync::Event { .. } | IrSync::Acquire { .. }) | Op::Release(_) | Op::Wait(_) | Op::Memory(Memory::Write { .. }) => sync = true,
-                Op::State(State::Set { bank: Bank::Uconfig, first, values }) => {
-                    // (VGT_PRIMITIVE_TYPE: the draws' baked state, `want_gfx`.)
-                    if (first..first + values.count).contains(&0x242) {
-                        prim = p(values.word(0x242 - first));
-                    }
+                Op::State(State::Load { bank: Bank::Uconfig, .. }) => {}
+                Op::State(state @ (State::Set { .. } | State::IndexType(_) | State::IndexBase(_) | State::IndexCount(_) | State::Instances(_) | State::ContextControl | State::DispatchIndirectBase(_) | State::DrawIndirectBase(_))) => {
+                    guest_gpu::state::apply(&mut st, &mut stack, context_defaults(), &state, &p);
                 }
-                Op::State(State::Set { bank, first, values }) => set(if bank == Bank::Context { &mut ctx } else { &mut sh }, first, values),
-                Op::State(State::Load { bank: Bank::Uconfig, .. } | State::IndexType(_) | State::IndexBase(_) | State::IndexCount(_) | State::Instances(_) | State::ContextControl | State::DispatchIndirectBase(_)) => {}
-                Op::State(State::DrawIndirectBase(base)) => draw_base = base,
                 Op::State(State::Load { bank, address: a, pairs }) => {
                     // As `load_pairs`: memory holds {offset, value} pairs.
                     let count = pairs as u64;
@@ -6036,19 +6054,16 @@ impl Cp {
                         why = END_ARGS;
                         break;
                     }
-                    let v = if bank == Bank::Context { &mut ctx } else { &mut sh };
                     for i in 0..count {
                         let (o, val) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
-                        if let Some(r) = v.get_mut((o & 0xFFFF) as usize) {
-                            *r = val;
-                        }
+                        st.write(bank, (o & 0xFFFF) as usize, val);
                     }
                 }
                 Op::Draw(draw @ (Draw::Auto { .. } | Draw::Indexed { .. } | Draw::IndexOffset { .. } | Draw::Indirect { .. })) => {
                     if let Draw::Indirect { indexed, offset, locations } = draw {
                         // As `packet` does: the base vertex and start instance
                         // go to the user SGPRs the packet names.
-                        let a = draw_base + offset as u64;
+                        let a = st.control.draw_indirect_base + offset as u64;
                         let k = if indexed { 3 } else { 2 };
                         if !valid(a, Draw::record_bytes(indexed)) {
                             why = END_ARGS;
@@ -6056,29 +6071,25 @@ impl Cp {
                         }
                         let (bv, si) = unsafe { (rd32(a + 4 * k), rd32(a + 4 * (k + 1))) };
                         let vtx_loc = locations.base_vertex;
-                        let inst_loc = start_instance_register(locations.start_instance, &sh, &ctx);
-                        if want_gfx && indexed && vtx_loc == 0 && (0x8C..0x8C + 32).contains(&inst_loc) && super::tune::cpu_args_base() && (super::hal::ready() && super::hal::caps().draw_parameters) && !super::shaders::cpu_args_program(super::shaders::ngg_addr_of(&ScanRegs { sh: &sh, ctx: &ctx })) {
+                        let inst_loc = start_instance_register(locations.start_instance, &st.sh, &st.ctx);
+                        if want_gfx && indexed && vtx_loc == 0 && (0x8C..0x8C + 32).contains(&inst_loc) && super::tune::cpu_args_base() && (super::hal::ready() && super::hal::caps().draw_parameters) && !super::shaders::cpu_args_program(super::shaders::ngg_addr_of(&ScanRegs { sh: &st.sh, ctx: &st.ctx })) {
                             base_inst = Some((inst_loc - 0x8C) as u16);
                         }
                         if vtx_loc != 0 {
-                            if let Some(r) = sh.get_mut(vtx_loc as usize) {
-                                *r = bv;
-                            }
+                            st.write(Bank::Shader, vtx_loc as usize, bv);
                         }
                         if inst_loc != 0 && base_inst.is_none() {
-                            if let Some(r) = sh.get_mut(inst_loc as usize) {
-                                *r = si;
-                            }
+                            st.write(Bank::Shader, inst_loc as usize, si);
                         }
                     }
-                    let view = ScanRegs { sh: &sh, ctx: &ctx };
+                    let view = ScanRegs { sh: &st.sh, ctx: &st.ctx };
                     let ps = super::shaders::ps_addr_run(&view);
                     command = Some([
                         Some(super::shaders::StageRegs::capture(super::shaders::StageKind::Vertex, &view)),
                         (ps != 0).then(|| super::shaders::StageRegs::capture(super::shaders::StageKind::Pixel, &view)),
                     ]);
                     if want_gfx {
-                        gfx = Some(super::exec::GfxRegs::capture(&|a| ctx.get(((a - 0x28000) / 4) as usize).copied().unwrap_or(0), prim).with_base_inst(base_inst));
+                        gfx = Some(super::exec::GfxRegs::capture(&|a| st.ctx.get(((a - 0x28000) / 4) as usize).copied().unwrap_or(0), st.prim).with_base_inst(base_inst));
                     }
                 }
                 Op::Dispatch(dispatch) => {
@@ -6088,17 +6099,17 @@ impl Cp {
                     };
                     wave64 = initiator & (1 << 15) == 0;
                     if super::tune::batch_cs() && groups > 0 && groups <= super::exec::BATCH_SMALL {
-                        let a = ((sh.get(0x20C).copied().unwrap_or(0) as u64) | ((sh.get(0x20D).copied().unwrap_or(0) as u64 & 0xFF) << 32)) << 8;
+                        let a = ((st.sh.get(0x20C).copied().unwrap_or(0) as u64) | ((st.sh.get(0x20D).copied().unwrap_or(0) as u64 & 0xFF) << 32)) << 8;
                         streak = if streak.0 == a { (a, streak.1 + 1) } else { (a, 1) };
                         if streak.1 == super::exec::BATCH_STREAK && !super::shaders::batch_marked(a) {
                             if super::shaders::mark_batchable(a) {
-                                let view = ScanRegs { sh: &sh, ctx: &ctx };
+                                let view = ScanRegs { sh: &st.sh, ctx: &st.ctx };
                                 super::compile::submit_batched(super::shaders::StageRegs::capture(super::shaders::StageKind::Compute, &view), wave64);
                             }
                             super::exec::BATCHABLE_AHEAD.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    let view = ScanRegs { sh: &sh, ctx: &ctx };
+                    let view = ScanRegs { sh: &st.sh, ctx: &st.ctx };
                     command = Some([Some(super::shaders::StageRegs::capture(super::shaders::StageKind::Compute, &view)), None]);
                 }
                 _ => {
@@ -6126,7 +6137,7 @@ impl Cp {
         if run_len >= par_min {
             cmds.truncate(run_first);
         }
-        *self.scan_regs.borrow_mut() = (sh, ctx);
+        *self.scan_regs.borrow_mut() = (st.sh, st.ctx);
         (cmds, why, t0.elapsed().as_nanos() as u64)
     }
 
@@ -10001,12 +10012,14 @@ mod ir_check_tests {
         assert_eq!(cp.regs.ctx[0x10..0x13], [1, 2, 3]);
     }
 
-    /// The planner's and the walk's state (`Cp::apply_state`) is the command processor's after
-    /// every packet of a random stream that only builds state.
+    /// The planner's and the walk's state (`Cp::apply_state`) and the scan ahead's are the command
+    /// processor's after every packet of a random stream that only builds state.
     #[test]
     fn a_walked_state_follows_the_command_processor() {
         let mut cp = Cp::new("test-walk", false);
         let (mut st, mut contexts) = (cp.chunk_state(), cp.ctx_stack.clone());
+        let mut scan = ScanState { sh: cp.regs.sh.clone(), ctx: cp.regs.ctx.clone(), prim: 0, control: cp.control_state() };
+        let mut scan_contexts = cp.ctx_stack.clone();
         let mut seed = 0x1234_5678_9ABC_DEF1u64;
         let mut next = |n: u32| {
             seed ^= seed << 13;
@@ -10024,6 +10037,7 @@ mod ir_check_tests {
             let (opcode, words) = match k % 13 {
                 0 | 1 => (op::SET_CONTEXT_REG, range(CTX_DWORDS)),
                 2 | 3 => (op::SET_SH_REG, range(SH_DWORDS)),
+                4 if k % 2 == 0 => (op::SET_UCONFIG_REG, vec![REG_PRIMITIVE_TYPE - 1, next(9), next(9)]),
                 4 => (op::SET_UCONFIG_REG, range(UC_DWORDS.min(0x1_0000))),
                 5 => (op::INDEX_TYPE, vec![next(4)]),
                 6 => (op::INDEX_BASE, vec![next(u32::MAX) & !1, next(0x100)]),
@@ -10037,7 +10051,13 @@ mod ir_check_tests {
             packet(&mut cp, opcode, &words);
             let p = |i: u64| words.get(i as usize).copied().unwrap_or(0);
             let h = 3 << 30 | (words.len() as u32 - 1) << 16 | opcode << 8;
-            Cp::apply_state(&mut st, &mut contexts, &ir::decode(0x1000, h, words.len() as u64, &p), &p);
+            let node = ir::decode(0x1000, h, words.len() as u64, &p);
+            Cp::apply_state(&mut st, &mut contexts, &node, &p);
+            if let Op::State(state) = node.op {
+                guest_gpu::state::apply(&mut scan, &mut scan_contexts, context_defaults(), &state, &p);
+            }
+            assert!(scan.sh == cp.regs.sh && scan.ctx == cp.regs.ctx && scan.control == cp.control_state(), "scan, packet {k}: opcode {opcode:#x} {words:x?}");
+            assert_eq!(scan.prim, cp.reg(Space::Uc, REG_PRIMITIVE_TYPE), "scan, packet {k}");
             assert!(chunk_states_equal(&cp.chunk_state(), &st, &[]), "packet {k}: opcode {opcode:#x} {words:x?}");
             assert_eq!(cp.ctx_stack.len(), contexts.len(), "packet {k}");
         }
