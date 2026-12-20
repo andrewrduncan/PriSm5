@@ -1564,12 +1564,7 @@ fn init_inner() -> Result<(), String> {
         };
         let batches = {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-            let ci = vk::SemaphoreCreateInfo::default().push_next(&mut tci);
-            #[cfg(target_os = "linux")]
-            let mut external = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
-            #[cfg(target_os = "linux")]
-            let ci = if image_export { ci.push_next(&mut external) } else { ci };
-            device.create_semaphore(&ci, None).map_err(|e| format!("batch timeline semaphore: {e}"))?
+            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(|e| format!("batch timeline semaphore: {e}"))?
         };
         let cpu_done = {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);

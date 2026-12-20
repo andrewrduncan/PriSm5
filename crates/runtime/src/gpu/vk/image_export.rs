@@ -4,12 +4,17 @@ use crate::gpu::slab::{self, Mem};
 use ash::vk;
 use std::ffi::{CStr, c_char};
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Release, Relaxed}};
 
 static MADE: AtomicU64 = AtomicU64::new(0);
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
 static EXPORTED: AtomicU64 = AtomicU64::new(0);
 static NATIVE_WRITES: AtomicU64 = AtomicU64::new(0);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static LINEAR: AtomicU64 = AtomicU64::new(0);
+
+pub fn active() -> bool { ACTIVE.load(Acquire) }
+pub fn set_active(value: bool) { ACTIVE.store(value, Release); }
 
 pub(super) fn device_extensions(instance: &ash::Instance, pdev: vk::PhysicalDevice, vendor: u32, has: &dyn Fn(&CStr) -> bool, enabled: &mut Vec<*const c_char>) -> bool {
     if vendor != 0x1002 || std::env::var("DS_IMAGE_EXPORT").ok().as_deref() != Some("1") {
@@ -57,14 +62,15 @@ fn priority(modifier: u64, planes: u32) -> Option<u32> {
     }
 }
 
-fn supported(c: &Ctx, ci: &vk::ImageCreateInfo<'_>, modifier: u64) -> bool {
+fn supported(c: &Ctx, ci: &vk::ImageCreateInfo<'_>, modifier: u64, formats: &[vk::Format]) -> bool {
     let families = [c.queue_family, c.compute.as_ref().map_or(c.queue_family, |q| q.family)];
     let mut drm = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default().drm_format_modifier(modifier).sharing_mode(ci.sharing_mode);
     if ci.sharing_mode == vk::SharingMode::CONCURRENT {
         drm = drm.queue_family_indices(&families);
     }
     let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-    let info = vk::PhysicalDeviceImageFormatInfo2::default().format(ci.format).ty(ci.image_type).tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT).usage(ci.usage).flags(ci.flags).push_next(&mut drm).push_next(&mut external);
+    let mut list = vk::ImageFormatListCreateInfo::default().view_formats(formats);
+    let info = vk::PhysicalDeviceImageFormatInfo2::default().format(ci.format).ty(ci.image_type).tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT).usage(ci.usage).flags(ci.flags).push_next(&mut drm).push_next(&mut external).push_next(&mut list);
     let mut props = vk::ExternalImageFormatProperties::default();
     let mut out = vk::ImageFormatProperties2::default().push_next(&mut props);
     if unsafe { c.instance.get_physical_device_image_format_properties2(c.pdev, &info, &mut out) }.is_err() {
@@ -83,6 +89,7 @@ pub fn create(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Option<(vk::Image, Mem, 
     match result {
         Ok((image, mem, modifier)) => {
             let count = MADE.fetch_add(1, Relaxed) + 1;
+            if modifier == 0 { LINEAR.fetch_add(1, Relaxed); }
             if count <= 8 {
                 crate::info!("image export: dedicated colour image {}x{}x{} {:?}, modifier {modifier:#x}, {} bytes", ci.extent.width, ci.extent.height, ci.array_layers, ci.format, mem.bytes());
             }
@@ -97,6 +104,12 @@ pub fn create(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Option<(vk::Image, Mem, 
     }
 }
 
+fn view_formats(format: crate::gpu::hal::Format) -> Vec<vk::Format> {
+    crate::gpu::hal::Format::ALL.iter().copied()
+        .filter(|f| crate::gpu::images::view_compatible(format, *f) && !f.is_compressed() && *f != crate::gpu::hal::Format::X8_D24_UNORM_PACK32)
+        .map(crate::gpu::hal::vulkan::format).collect()
+}
+
 fn create_inner(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Result<(vk::Image, Mem, u64), String> {
     let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
     unsafe { c.instance.get_physical_device_format_properties2(c.pdev, ci.format, &mut vk::FormatProperties2::default().push_next(&mut list)) };
@@ -105,13 +118,18 @@ fn create_inner(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Result<(vk::Image, Mem
     unsafe { c.instance.get_physical_device_format_properties2(c.pdev, ci.format, &mut vk::FormatProperties2::default().push_next(&mut list)) };
     let count = list.drm_format_modifier_count as usize;
     entries.truncate(count);
+    // Colour view compatibility follows the cache's uncompressed, same-texel-size rule.
+    // Make the compatible view set explicit for modifier images with MUTABLE_FORMAT.
+    let format = crate::gpu::hal::Format::from_raw(ci.format.as_raw());
+    let formats = view_formats(format);
     let mut modifiers: Vec<_> = entries.iter().filter_map(|p| priority(p.drm_format_modifier, p.drm_format_modifier_plane_count).map(|rank| (rank, p.drm_format_modifier))).collect();
     modifiers.sort_unstable();
-    let modifier = modifiers.into_iter().map(|(_, m)| m).find(|&m| supported(c, ci, m)).ok_or("no supported single-plane colour modifier")?;
+    let modifier = modifiers.into_iter().map(|(_, m)| m).find(|&m| supported(c, ci, m, &formats)).ok_or("no supported single-plane colour modifier")?;
     let mods = [modifier];
     let mut drm = vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&mods);
     let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-    let info = (*ci).tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT).push_next(&mut drm).push_next(&mut external);
+    let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
+    let info = (*ci).tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT).push_next(&mut drm).push_next(&mut external).push_next(&mut list);
     let image = unsafe { c.device.create_image(&info, None) }.map_err(|e| format!("modifier image: {e}"))?;
     let req = unsafe { c.device.get_image_memory_requirements(image) };
     c.note_image_bits(req.memory_type_bits);
@@ -155,16 +173,30 @@ pub fn backing(c: &Ctx, image: vk::Image, memory: Mem) -> Option<Backing> {
     Some(Backing { fd, size: memory.bytes(), offset: layout.offset, row_pitch: layout.row_pitch, array_pitch: layout.array_pitch, modifier: prop.drm_format_modifier, id })
 }
 
-/// The main graphics queue signals this timeline on the GPU, after its batch commands.
-pub fn ready_fd(c: &Ctx) -> Option<OwnedFd> {
+/// Release from the graphics queue to the native driver, keeping the actual image layout GENERAL.
+/// The exported timeline is signalled by that GPU submission, not by a host notification.
+pub fn release(c: &Ctx, image: vk::Image) -> Result<OwnedFd, String> {
+    let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+    let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+    let sem = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind).push_next(&mut export), None) }.map_err(|e| format!("image release semaphore: {e}"))?;
     let ext = ash::khr::external_semaphore_fd::Device::new(&c.instance, &c.device);
-    let fd = unsafe { ext.get_semaphore_fd(&vk::SemaphoreGetFdInfoKHR::default().semaphore(c.batches).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)) }.ok()?;
-    Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    // Obtain the fd before changing ownership: fd exhaustion must not strand the image.
+    let fd = match unsafe { ext.get_semaphore_fd(&vk::SemaphoreGetFdInfoKHR::default().semaphore(sem).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)) } {
+        Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) },
+        Err(e) => {
+            unsafe { c.device.destroy_semaphore(sem, None) };
+            return Err(format!("image release fd: {e}"));
+        }
+    };
+    let result = transfer(c, image, true, sem, 1);
+    if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+        unsafe { c.device.destroy_semaphore(sem, None) };
+    }
+    result.map(|_| fd)
 }
 
-/// First native write handoff waits synchronously before giving the image back to Vulkan.
-/// The fd is consumed by Vulkan only on successful import.
-pub fn wait_native(c: &Ctx, fd: OwnedFd, point: u64) -> Result<(), String> {
+/// Import the native submission's completion and acquire the image back on the graphics queue.
+pub fn acquire(c: &Ctx, image: vk::Image, fd: OwnedFd, point: u64) -> Result<(), String> {
     use std::os::fd::{AsRawFd, IntoRawFd};
     let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
     let sem = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) }.map_err(|e| format!("native image semaphore: {e}"))?;
@@ -175,33 +207,60 @@ pub fn wait_native(c: &Ctx, fd: OwnedFd, point: u64) -> Result<(), String> {
         return Err(format!("native image semaphore import: {e}"));
     }
     let _ = fd.into_raw_fd();
-    // A host wait alone does not express the memory dependency to the next Vulkan draw.
-    // Wait for the native point first with a bounded host wait, then submit the GPU wait
-    // to the same main queue that will resume using the shared surface.
-    if let Err(e) = unsafe { c.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[sem]).values(&[point]), 10_000_000_000) } {
+    let result = transfer(c, image, false, sem, point);
+    if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
         unsafe { c.device.destroy_semaphore(sem, None) };
-        return Err(format!("native image completion: {e}"));
     }
-    let fence = match unsafe { c.device.create_fence(&vk::FenceCreateInfo::default(), None) } {
+    result
+}
+
+/// Initial handoff is synchronous and one colour subresource at a time. A failed submitted
+/// transfer stops the run; its command pool/fence/semaphore must stay alive until device teardown.
+fn transfer(c: &Ctx, image: vk::Image, release: bool, sem: vk::Semaphore, point: u64) -> Result<(), String> {
+    let device = &c.device;
+    let pool = unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None) }.map_err(|e| format!("image handoff pool: {e}"))?;
+    let fence = match unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) } {
         Ok(fence) => fence,
         Err(e) => {
-            unsafe { c.device.destroy_semaphore(sem, None) };
-            return Err(format!("native image handoff fence: {e}"));
+            unsafe { device.destroy_command_pool(pool, None) };
+            return Err(format!("image handoff fence: {e}"));
         }
     };
-    let submit = c.submit_timeline(false, &[], &[(sem, point, vk::PipelineStageFlags2::ALL_COMMANDS)], &[], fence);
-    if submit.is_ok() {
-        if let Err(e) = unsafe { c.device.wait_for_fences(&[fence], true, 10_000_000_000) } {
-            // A submitted wait can still name these objects. Leave them alive on error;
-            // the caller must stop the failed handoff rather than resume rendering.
-            return Err(format!("native image GPU handoff: {e}"));
+    let result = (|| -> Result<(), String> {
+        let cmd = unsafe { device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)) }.map_err(|e| format!("image handoff command: {e}"))?[0];
+        unsafe { device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }.map_err(|e| format!("image handoff begin: {e}"))?;
+        let all = vk::PipelineStageFlags2::ALL_COMMANDS;
+        let access = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
+        let barrier = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(if release { all } else { vk::PipelineStageFlags2::NONE })
+            .src_access_mask(if release { access } else { vk::AccessFlags2::NONE })
+            .dst_stage_mask(if release { vk::PipelineStageFlags2::NONE } else { all })
+            .dst_access_mask(if release { vk::AccessFlags2::NONE } else { access })
+            .src_queue_family_index(if release { c.queue_family } else { vk::QUEUE_FAMILY_EXTERNAL })
+            .dst_queue_family_index(if release { vk::QUEUE_FAMILY_EXTERNAL } else { c.queue_family })
+            .old_layout(vk::ImageLayout::GENERAL).new_layout(vk::ImageLayout::GENERAL).image(image)
+            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1));
+        unsafe { device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&[barrier])) };
+        unsafe { device.end_command_buffer(cmd) }.map_err(|e| format!("image handoff end: {e}"))?;
+        let submitted = if release {
+            c.submit_timeline(false, &[cmd], &[], &[(sem, point)], fence)
+        } else {
+            c.submit_timeline(false, &[cmd], &[(sem, point, all)], &[], fence)
+        };
+        if let Err(e) = submitted {
+            crate::gpu::exec::lose_device();
+            return Err(e);
         }
+        if let Err(e) = unsafe { device.wait_for_fences(&[fence], true, 10_000_000_000) } {
+            crate::gpu::exec::lose_device();
+            return Err(format!("image handoff completion: {e}"));
+        }
+        Ok(())
+    })();
+    if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+        unsafe { device.destroy_fence(fence, None); device.destroy_command_pool(pool, None); }
     }
-    unsafe {
-        c.device.destroy_fence(fence, None);
-        c.device.destroy_semaphore(sem, None);
-    }
-    submit
+    result
 }
 
 pub fn note_export() { EXPORTED.fetch_add(1, Relaxed); }
@@ -209,7 +268,7 @@ pub fn note_native_write() { NATIVE_WRITES.fetch_add(1, Relaxed); }
 
 pub fn status_line() -> String {
     if !super::try_ctx().is_some_and(|c| c.image_export) { return String::new(); }
-    format!("    image export: {} dedicated, {} fallback, {} exported, {} native writes\n", MADE.load(Relaxed), FALLBACK.load(Relaxed), EXPORTED.load(Relaxed), NATIVE_WRITES.load(Relaxed))
+    format!("    image export: {} dedicated ({} linear), {} fallback, {} exported, {} native writes\n", MADE.load(Relaxed), LINEAR.load(Relaxed), FALLBACK.load(Relaxed), EXPORTED.load(Relaxed), NATIVE_WRITES.load(Relaxed))
 }
 
 #[cfg(test)]
@@ -221,6 +280,17 @@ mod tests {
         assert_eq!(priority(0x200000018601b04 | (1 << 13), 1), None);
         assert_eq!(priority(0, 1), Some(1));
         assert_eq!(priority(0, 2), None);
+    }
+
+    #[test]
+    fn mutable_colour_view_list_contains_base_and_aliases() {
+        use crate::gpu::hal::Format;
+        let formats = view_formats(Format::R16G16B16A16_SFLOAT);
+        assert!(formats.contains(&vk::Format::R16G16B16A16_SFLOAT));
+        assert!(formats.contains(&vk::Format::R16G16B16A16_UINT));
+        assert!(formats.contains(&vk::Format::R32G32_SFLOAT));
+        assert!(!formats.contains(&vk::Format::R32G32B32A32_SFLOAT));
+        assert!(!formats.contains(&vk::Format::D32_SFLOAT_S8_UINT));
     }
 
     #[test]
@@ -236,14 +306,14 @@ mod tests {
             dim: hal::ImageDim::D2,
             width: 256,
             height: 144,
-            depth_or_layers: 4,
+            depth_or_layers: 1,
             levels: 1,
             usage: hal::ImageUsage::COLOR_TARGET | hal::ImageUsage::SAMPLED | hal::ImageUsage::STORAGE | hal::ImageUsage::TRANSFER_SRC | hal::ImageUsage::TRANSFER_DST,
             cube: false,
             mutable_format: true,
             block_views: false,
         };
-        let (image, mem, bytes) = hal::vulkan::create_guest_image(&desc, false).unwrap();
+        let (image, mem, bytes) = hal::B::create_guest_image(&desc, false).unwrap();
         let exported = backing(c, image, mem).expect("guest colour image was not exportable");
         assert_eq!(exported.size, bytes);
         assert!(exported.row_pitch >= desc.width as u64 * 8);
@@ -252,12 +322,31 @@ mod tests {
         let fd2 = backing(c, image, mem).unwrap();
         assert_eq!(fd2.id, exported.id);
         assert_ne!(fd2.fd.as_raw_fd(), exported.fd.as_raw_fd());
-        wait_native(c, ready_fd(c).unwrap(), 0).unwrap();
+        // Initialize to GENERAL as the real image cache does before handoff.
+        let pool = unsafe { c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None) }.unwrap();
+        let cmd = unsafe { c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)) }.unwrap()[0];
+        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+        unsafe {
+            c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
+            let barrier = vk::ImageMemoryBarrier2::default().old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::GENERAL).dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_WRITE).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).image(image).subresource_range(range);
+            c.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&[barrier]));
+            c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [1.0, 2.0, 3.0, 4.0] }, &[range]);
+            c.device.end_command_buffer(cmd).unwrap();
+        }
+        let fence = unsafe { c.device.create_fence(&vk::FenceCreateInfo::default(), None) }.unwrap();
+        c.submit_timeline(false, &[cmd], &[], &[], fence).unwrap();
+        unsafe { c.device.wait_for_fences(&[fence], true, 10_000_000_000).unwrap(); c.device.destroy_fence(fence, None); c.device.destroy_command_pool(pool, None); }
+        let ready = release(c, image).unwrap();
+        acquire(c, image, ready, 1).unwrap();
         hal::B::destroy_image(image, mem);
         // A recreated image has a different allocation identity even if Vulkan recycles handles.
-        let (image, mem, _) = hal::vulkan::create_guest_image(&desc, false).unwrap();
+        let (image, mem, _) = hal::B::create_guest_image(&desc, false).unwrap();
         let recreated = backing(c, image, mem).unwrap();
         assert_ne!(recreated.id, exported.id);
+        hal::B::destroy_image(image, mem);
+        let array = hal::ImageDesc { depth_or_layers: 4, ..desc };
+        let (image, mem, _) = hal::B::create_guest_image(&array, false).unwrap();
+        assert!(mem.export_id().is_none(), "array export must wait for per-layer proof");
         hal::B::destroy_image(image, mem);
     }
 
