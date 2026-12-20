@@ -2864,7 +2864,11 @@ fn long_wait(waiter: &str, a: u64, wide: bool, func: u32, mask: u64, reference: 
     // graphics CP's next n.
     static TRACE_Q: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     static TRACED_Q: AtomicU64 = AtomicU64::new(0);
-    let traced = (TRACE_Q.get_or_init(|| std::env::var("DS_TRACE_WAITS").ok()).as_deref() == Some(waiter) && TRACED_Q.fetch_add(1, Ordering::Relaxed) < 200) || (waiter == "gpu-gfx" && super::tune::take_trace_waits());
+    // (`DS_TRACE_WAITS_AFTER=<seconds>`: only from that time of the run on, the first 200 of a
+    // cutscene's waits rather than the boot's.)
+    static TRACE_AFTER: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let after = *TRACE_AFTER.get_or_init(|| std::env::var("DS_TRACE_WAITS_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0));
+    let traced = (TRACE_Q.get_or_init(|| std::env::var("DS_TRACE_WAITS").ok()).as_deref() == Some(waiter) && crate::log::elapsed_ms() >= after * 1000.0 && TRACED_Q.fetch_add(1, Ordering::Relaxed) < 200) || (waiter == "gpu-gfx" && super::tune::take_trace_waits());
     if traced || LONG_WAITS_LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
         let promise = match p {
             None => "none".to_string(),
