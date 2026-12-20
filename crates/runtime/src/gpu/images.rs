@@ -5521,7 +5521,9 @@ pub enum NativeWriteOutcome {
 pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<NativeWriteOutcome, String> {
     lease.acquire(syncobj, point)?;
     lease.discard_remapped_samples();
-    if lease.dcc_meta.is_some_and(|meta| crate::mem::repaged_since(meta, meta.saturating_add(4), lease.repage)) {
+    if let Some(meta) = lease.dcc_meta.filter(|&m| crate::mem::repaged_since(m, m.saturating_add(4), lease.repage)) {
+        if let Some(im) = lease.cache.as_mut() { im.mark_native_dcc_unknown(lease.key, meta); }
+        // The colour write already landed; do not permit a translated replay into it.
         return Err("native DCC metadata mapping changed during handoff".into());
     }
     let color_changed = lease.mapping_changed();
@@ -5572,6 +5574,8 @@ impl Export {
     /// The caller has already run prepare_native_dcc_target, sealed the batch and
     /// checked Exec::meta_idle. On refusal, cancel before any native submission.
     /// The hardware draw must disable DCC and its base on the uncompressed backing.
+    /// The caller's pre-held mapping exclusion must cover the entire guest metadata
+    /// allocation, since this cache knows its first metadata word, not the full DCC span.
     pub fn admit_dcc_surface(&mut self, s: &Surface) -> bool {
         self.dcc_meta = None;
         let Some(im) = self.cache.as_ref() else { return false };
@@ -10492,6 +10496,7 @@ impl Images {
     /// the work before them.
     pub fn apply_held(&mut self, clears: &std::collections::HashMap<ImageKey, PendingClear>, over: &std::collections::HashSet<ImageKey>) {
         for (k, &e) in clears {
+            self.native_dcc_unknown.remove(&e.0);
             merge_pending(&mut self.pending_clears, *k, e);
             self.meta_watch.remove(k);
             self.pending_change += 1;
@@ -14541,6 +14546,25 @@ mod export_lease_tests {
             assert!(im.clear_known(surface.meta, 0).is_some());
         });
         assert!(unsafe { export(base) }.is_none(), "new pending clear must fall back");
+    }
+
+    #[test]
+    #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; deliberate device-stop, run alone under GPU lock"]
+    fn dcc_remap_invalidates_hints_and_stops_replay() {
+        let base = prepare();
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0x7a50_0000, cmask: false, clear: [0; 2] };
+        prepare_native_dcc_target(&surface).unwrap();
+        let mut lease = unsafe { export(base) }.unwrap();
+        assert!(lease.admit_dcc_surface(&surface));
+        mark_filled(surface.meta);
+        ::platform::guestmem::repaged(surface.meta, crate::mem::PAGE);
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        assert!(native_wrote(lease, ready, point).is_err());
+        assert!(super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!super::super::vk::image_export::active());
+        assert_ne!(filled_slot(surface.meta).load(std::sync::atomic::Ordering::Acquire), surface.meta);
+        assert!(IMAGES.lock().as_ref().unwrap().metas_unknown(&[surface.meta]));
     }
 
 }
