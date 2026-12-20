@@ -11204,11 +11204,28 @@ pub fn spans_guard() -> SpansGuard {
 pub fn wait_done(seq: u64) {
     let t = std::time::Instant::now();
     let mut logged = false;
-    if *SUBMITTED.lock() < seq {
+    let unsubmitted = *SUBMITTED.lock() < seq;
+    if unsubmitted {
         HOLD_BREAK.fetch_max(seq, Ordering::AcqRel);
         SUBMIT_CV.notify_one();
     }
+    // (Its own timeline span, with the caller: not every caller names its wait, and the compute
+    // queues' 1-command batches blocked 5-14 ms in such waits with nothing named, GTA VI's
+    // cutscene stalls, 2026-12-20. Declared before the lock, so that it ends after it.)
+    let mut span = Named(None, t, seq, unsubmitted);
     let mut d = DONE.lock();
+    span.0 = (*d < seq && super::timeline::on()).then(|| (std::panic::Location::caller(), *d));
+    struct Named(Option<(&'static std::panic::Location<'static>, u64)>, std::time::Instant, u64, bool);
+    impl Drop for Named {
+        fn drop(&mut self) {
+            let Some((at, done0)) = self.0 else { return };
+            let us = self.1.elapsed().as_micros() as u64;
+            if us >= 20 {
+                let (seq, unsubmitted) = (self.2, self.3);
+                super::timeline::span_ago(us, || format!("wait: batch #{seq} done ({}:{}; done #{done0} then{})", at.file().rsplit('/').next().unwrap_or(""), at.line(), if unsubmitted { "; not yet submitted" } else { "" }));
+            }
+        }
+    }
     while *d < seq {
         if super::shutting_down() {
             return;
