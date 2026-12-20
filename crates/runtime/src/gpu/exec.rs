@@ -19345,7 +19345,9 @@ impl Exec {
         // one usable mapping lies inside the run `readable_span` gives (it
         // reaches 64 mappings past the one holding `base`): its end, without
         // the table's lock.)
-        let hi = if super::tune::r2() && (end - 1) >> 16 <= (base >> 16) + 64 && crate::mem::rg_readable(base, size) == Some(true) {
+        // (Mixed granules too, page by page: `mem::rg_page_readable`. Their placements waited
+        // 3.0-3.3 s of 150 s for the table's lock behind GTA VI's unmaps, mh4/mh5 2026-12-20.)
+        let hi = if super::tune::r2() && (end - 1) >> 16 <= (base >> 16) + 64 && (crate::mem::rg_readable(base, size) == Some(true) || crate::mem::rg_page_readable(base, size) == Some(true)) {
             let hi = end.next_multiple_of(PAGE);
             if super::shaders::r2_check() {
                 let old = crate::mem::readable_span(base).map(|(_, e)| end.next_multiple_of(PAGE).min(e.next_multiple_of(PAGE)));
