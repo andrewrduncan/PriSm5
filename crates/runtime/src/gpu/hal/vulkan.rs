@@ -939,9 +939,10 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
     // R8/RG8 textures can also be colour attachments. Prefer the optimal sampled
     // backing for initial texture lookup, and for RG8 storage output.
     #[cfg(target_os = "linux")]
-    if guest && c.sampled_export_size != 0 && c.compute.is_none() && !system_first
+    if guest && (c.gfx11_image_export || c.sampled_export_gfx12 && c.sampled_export_size != 0) && c.compute.is_none() && !system_first
         && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.depth_or_layers == 1
         && (purpose == super::GuestImageUse::Texture && matches!(d.format, super::Format::R8_UNORM | super::Format::R8G8_UNORM)
+                && (c.gfx11_image_export || d.width == 8 && d.height == 8 && d.levels == 3)
             || purpose == super::GuestImageUse::Storage && d.format == super::Format::R8G8_UNORM && d.usage.contains(super::ImageUsage::STORAGE)
                 && (c.gfx11_image_export || c.sampled_export_gfx12 && d.width == 160 && d.height == 90 && d.levels == 1))
         && d.usage.contains(super::ImageUsage::SAMPLED) {
