@@ -14235,21 +14235,35 @@ mod export_lease_tests {
     #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
     fn queued_release_does_not_wait_for_gpu_completion() {
         use ash::vk;
+        crate::mem::reserve_guest_range().unwrap();
         let target = prepare();
         let c = super::super::vk::ctx();
-        let point = super::super::exec::next_seq().saturating_sub(1);
-        assert!(unsafe { export_draw_queued(target, crate::mem::PAGE, &[], point + 1) }.is_none());
+        let (image, format) = with(|im| {
+            let key = im.by_base[&target][0];
+            (im.map[&key].image, key.format)
+        });
+        let mut exec = super::super::exec::Exec::new("native-release-test").unwrap();
+        exec.record_queued_handoff_test_clear(image, format);
+        let before = super::super::exec::next_seq().saturating_sub(1);
         let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
         let blocker = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) }.unwrap();
         c.submit_timeline(false, &[], &[(blocker, 1, vk::PipelineStageFlags2::ALL_COMMANDS)], &[], vk::Fence::null()).unwrap();
-        // The earlier main-queue submission cannot finish until this thread signals blocker.
-        // Returning a lease first proves the producer did not wait for the release fence.
-        let lease = unsafe { export_draw_queued(target, crate::mem::PAGE, &[], point) };
+        exec.submit_for("native-release-test");
+        let point = super::super::exec::next_seq().saturating_sub(1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while super::super::exec::submitted_seq() < point && std::time::Instant::now() < deadline { std::thread::yield_now(); }
+        let submitted_outstanding = point > before && super::super::exec::submitted_seq() >= point && super::super::exec::completed_seq() < point;
+        // The real translated batch cannot finish until this thread signals blocker.
+        let lease = if submitted_outstanding {
+            unsafe { export_draw_queued(target, crate::mem::PAGE, &[], point) }
+        } else { None };
         unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(blocker).value(1)) }.unwrap();
+        assert!(submitted_outstanding, "actual submitted, incomplete batch");
         let lease = lease.expect("queued release before prior queue work completes");
         assert!(lease.pending_release.is_some());
         unsafe { lease.cancel() }.unwrap();
         unsafe { c.device.destroy_semaphore(blocker, None) };
+        super::super::exec::wait_done(point);
         assert!(!super::super::vk::image_export::active());
         assert!(IMAGES.try_lock().is_some());
     }
