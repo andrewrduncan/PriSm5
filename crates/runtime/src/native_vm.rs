@@ -1,0 +1,171 @@
+//! `DS_NATIVE_VM=1` (Linux, diagnostic): every section-backed guest mapping is mirrored into RADV's
+//! GPU VM at its guest address by backend-amd's VM manager (native-engine-session/DESIGN.md §3),
+//! next to the Vulkan path, which is unchanged. Nothing native is submitted. It runs the VM manager
+//! on a title's real map stream and reports what the native backend will meet: event rates, time
+//! spent inside the guest's calls (ARCH-SPEC §12 F4), chunk imports, REPLACEs, unbacked bytes and
+//! failures (a VA the Vulkan path already uses in RADV's VM shows up as a failed map).
+//!
+//! The mirror starts after the Vulkan device exists (backend-amd shares RADV's libdrm device) and
+//! first mirrors the mappings made before; events then arrive through `vm_observer`. With no native
+//! queues, nothing can still use an unmapped range on the GPU: tombstones retire at once.
+use backend_amd::device::Device;
+use backend_amd::sync::TicketSet;
+use backend_amd::vm::kernel::SectionFiles;
+use backend_amd::vm::table::Section;
+use backend_amd::vm::VmManager;
+use platform::guestmem::{MapEvent, GUEST_BASE, GUEST_END};
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
+
+struct Mirror {
+    vm: VmManager,
+    _dev: Arc<Device>,
+}
+
+static MIRROR: OnceLock<Option<Mirror>> = OnceLock::new();
+/// mapped events, unmapping events, ns inside them, the slowest one (ns), unbacked bytes.
+static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+struct Sections;
+
+impl SectionFiles for Sections {
+    fn fd(&self, s: Section) -> Option<RawFd> {
+        crate::sections::section_fd(if s.0 == 0 { crate::sections::Sec::Dmem } else { crate::sections::Sec::Anon })
+    }
+    fn size(&self, s: Section) -> u64 {
+        let Some(fd) = self.fd(s) else { return 0 };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: valid fd and out pointer.
+        if unsafe { libc::fstat(fd, &mut st) } == 0 { st.st_size as u64 } else { 0 }
+    }
+}
+
+fn section(sec: crate::sections::Sec) -> Section {
+    Section(match sec {
+        crate::sections::Sec::Dmem => 0,
+        crate::sections::Sec::Anon => 1,
+    })
+}
+
+fn on() -> bool {
+    crate::mem::env_is("DS_NATIVE_VM", "1")
+}
+
+/// Starts the mirror (after the Vulkan device exists), mirroring the mappings already made.
+pub fn init() {
+    if !on() {
+        return;
+    }
+    let m = MIRROR.get_or_init(|| match start() {
+        Ok(m) => Some(m),
+        Err(e) => {
+            crate::info!("native VM mirror: not started: {e}");
+            None
+        }
+    });
+    let Some(m) = m else { return };
+    let (mut n, mut unbacked) = (0u64, 0u64);
+    let t0 = std::time::Instant::now();
+    {
+        let table = crate::mem::mapping_read();
+        for v in table.all() {
+            if let Some(b) = backing(v) {
+                unbacked += m.vm.mapped(v.start, v.size, Some((section(b.0), b.1)), &TicketSet::EMPTY);
+                n += 1;
+            }
+        }
+    }
+    let mut s = String::new();
+    m.vm.status(&mut s);
+    crate::info!("native VM mirror: started; {n} existing mappings mirrored in {:.1} ms ({unbacked} bytes unbacked); {s}", t0.elapsed().as_secs_f64() * 1e3);
+}
+
+fn start() -> Result<Mirror, String> {
+    if !crate::sections::on() {
+        return Err("sections are off (guest memory is not file-backed)".into());
+    }
+    let mut last = String::from("no AMD render node held by the Vulkan device");
+    for minor in 128..136 {
+        match Device::open(minor) {
+            Ok(dev) => {
+                let dev = Arc::new(dev);
+                if !dev.info.gfx.is_some_and(|g| g.admitted()) {
+                    return Err(format!("host gfx level {:?} not admitted", dev.info.gfx));
+                }
+                let vm = VmManager::new(dev.clone(), Arc::new(Sections), (GUEST_BASE, GUEST_END))?;
+                crate::info!("native VM mirror: renderD{minor} {:?}, DRM client {:?} shared with RADV, guest range {GUEST_BASE:#x}..{GUEST_END:#x} reserved", dev.info.gfx, dev.info.client);
+                return Ok(Mirror { vm, _dev: dev });
+            }
+            Err(e) => last = format!("renderD{minor}: {e}"),
+        }
+    }
+    Err(last)
+}
+
+/// The section and offset behind a mapping, as `mem::observer_map_event` derives it (Linux:
+/// every kind but Reserved is section-backed), for mappings with access.
+fn backing(v: &platform::guestmem::Vma) -> Option<(crate::sections::Sec, u64)> {
+    use platform::guestmem::VmaKind;
+    match v.kind {
+        _ if v.prot == 0 => None,
+        VmaKind::Reserved => None,
+        VmaKind::Direct => Some((crate::sections::Sec::Dmem, v.phys)),
+        _ => Some((crate::sections::Sec::Anon, v.off)),
+    }
+}
+
+fn timed(f: impl FnOnce()) {
+    let t0 = std::time::Instant::now();
+    f();
+    let ns = t0.elapsed().as_nanos() as u64;
+    STATS[2].fetch_add(ns, Relaxed);
+    STATS[3].fetch_max(ns, Relaxed);
+}
+
+pub fn mapped(ev: &MapEvent<'_>) {
+    let Some(Some(m)) = MIRROR.get() else { return };
+    let v = ev.mapping;
+    let Some((sec, off)) = ev.backing.filter(|_| v.prot != 0) else { return };
+    STATS[0].fetch_add(1, Relaxed);
+    timed(|| {
+        let u = m.vm.mapped(v.start, v.size, Some((section(sec), off)), &TicketSet::EMPTY);
+        STATS[4].fetch_add(u, Relaxed);
+    });
+    report();
+}
+
+pub fn unmapping(ev: &MapEvent<'_>) {
+    let Some(Some(m)) = MIRROR.get() else { return };
+    let v = ev.mapping;
+    STATS[1].fetch_add(1, Relaxed);
+    timed(|| {
+        m.vm.unmapping(v.start, v.size, &TicketSet::EMPTY);
+        // No native queue can still use it: retire at once (CLEAR, chunk refs).
+        m.vm.retire(&TicketSet::EMPTY);
+    });
+    report();
+}
+
+/// One line every 4096 events.
+fn report() {
+    let n = STATS[0].load(Relaxed) + STATS[1].load(Relaxed);
+    if n % 4096 == 0 {
+        crate::info!("{}", status());
+    }
+}
+
+pub fn status() -> String {
+    let Some(Some(m)) = MIRROR.get() else { return "native VM mirror: off".into() };
+    let n = (STATS[0].load(Relaxed) + STATS[1].load(Relaxed)).max(1);
+    let mut s = format!(
+        "native VM mirror: {} maps, {} unmaps, {:.1} us per event (slowest {:.1} ms), {} bytes unbacked; ",
+        STATS[0].load(Relaxed),
+        STATS[1].load(Relaxed),
+        STATS[2].load(Relaxed) as f64 / n as f64 / 1e3,
+        STATS[3].load(Relaxed) as f64 / 1e6,
+        STATS[4].load(Relaxed)
+    );
+    m.vm.status(&mut s);
+    s
+}

@@ -2656,6 +2656,7 @@ dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
  "ash",
+ "backend-amd",
  "block2 0.6.2",
  "cc",
  "dsconfig",

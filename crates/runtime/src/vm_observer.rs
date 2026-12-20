@@ -209,6 +209,8 @@ impl VmObserver for RuntimeVmObserver {
     fn mapped(&self, event: MapEvent<'_>) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Mapped(event.into()));
+        #[cfg(target_os = "linux")]
+        crate::native_vm::mapped(&event);
         let v = event.mapping;
         if v.kind == VmaKind::Direct && v.prot != 0 {
             crate::gpu::dmempool::mapped(v.start, v.size, v.phys);
@@ -218,6 +220,8 @@ impl VmObserver for RuntimeVmObserver {
     fn unmapping(&self, event: MapEvent<'_>) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Unmapping(event.into()));
+        #[cfg(target_os = "linux")]
+        crate::native_vm::unmapping(&event);
         let v = event.mapping;
         if matches!(v.kind, VmaKind::Direct | VmaKind::Flexible) {
             unmapped_with_gpu_writes(v);

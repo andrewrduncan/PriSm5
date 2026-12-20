@@ -602,6 +602,13 @@ pub fn isolate(a: u64, n: u64, query: fn(u64) -> Option<vm::Region>) -> Result<(
     Ok(())
 }
 
+/// The file behind a section (open for the process's life; a memfd sealed against shrinking): what
+/// the native backend's VM manager imports section pages from (udmabuf).
+#[cfg(target_os = "linux")]
+pub fn section_fd(sec: Sec) -> Option<i32> {
+    handle(sec).map(|h| h as usize as i32 - 1)
+}
+
 fn handle(sec: Sec) -> Option<HANDLE> {
     STATE.lock().as_ref().map(|s| match sec {
         Sec::Dmem => s.dmem,

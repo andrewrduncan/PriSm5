@@ -428,6 +428,7 @@ fn run() -> Result<(), String> {
         // workers can initialize Vulkan. Offscreen flips use the same GPU image readback as
         // Windows captures; they never acquire a hidden Wayland swapchain image.
         crate::gpu::hal::init()?;
+        crate::native_vm::init();
         start_freeze_watch();
         if !offscreen { gpu::present::init("PriSm5 - Demon's Souls")?; }
         else {
