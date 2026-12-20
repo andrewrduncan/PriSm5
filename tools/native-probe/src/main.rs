@@ -13,9 +13,10 @@ fn main() {
     let r = match args.get(1).map(|s| s.as_str()) {
         Some("e1") => e1(),
         Some("e1-prt") => e1_prt(),
+        Some("mixed") if args.len() == 3 => e2::mixed(&args[2]),
         Some("selftest") => selftest(),
         Some("e2") if args.len() >= 3 => e2::run(&args[2], args.get(3).and_then(|x| x.parse().ok()).unwrap_or(21)),
-        _ => Err("usage: native-probe e1 | e1-prt | e2 <spec.json> [reps]".into()),
+        _ => Err("usage: native-probe e1 | e1-prt | e2 <spec.json> [reps] | mixed <host.bin>".into()),
     };
     if let Err(e) = r {
         eprintln!("error: {e}");

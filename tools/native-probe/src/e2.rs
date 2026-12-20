@@ -553,3 +553,143 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         Ok(())
     }
 }
+
+/// A native compute leg between two Vulkan BDA dispatches. The two inter-API edges
+/// are timeline syncobj waits/signals, with a CPU wait only after all three legs.
+pub fn mixed(host_path: &str) -> Result<(), String> {
+    let gpu = crate::vk::Gpu::new_with_timeline(true)?;
+    println!("device: {} / {}", gpu.name, gpu.driver);
+    let (amd, _, devfd) = Amd::open(gpu.render_minor)?;
+    let fault0 = amd.fault();
+    let k = gpu.kernel(crate::E1_SPV, 24)?;
+    let (timeline, timeline_fd) = gpu.timeline()?;
+    let lib = unsafe { libc::dlopen(c"libdrm.so.2".as_ptr(), libc::RTLD_NOW) };
+    if lib.is_null() {
+        return Err("dlopen libdrm.so.2".into());
+    }
+    let import = unsafe { libc::dlsym(lib, c"drmSyncobjFDToHandle".as_ptr()) };
+    let destroy = unsafe { libc::dlsym(lib, c"drmSyncobjDestroy".as_ptr()) };
+    if import.is_null() || destroy.is_null() {
+        return Err("libdrm syncobj functions unavailable".into());
+    }
+    let import: unsafe extern "C" fn(i32, i32, *mut u32) -> i32 = unsafe { std::mem::transmute(import) };
+    let destroy: unsafe extern "C" fn(i32, u32) -> i32 = unsafe { std::mem::transmute(destroy) };
+    let mut syncobj = 0;
+    let r = unsafe { import(devfd, timeline_fd, &mut syncobj) };
+    unsafe { libc::close(timeline_fd) };
+    if r != 0 {
+        return Err(format!("drmSyncobjFDToHandle: {r}"));
+    }
+
+    const WORDS: u32 = 16384;
+    const SPAN: u64 = WORDS as u64 * 4;
+    const BASE: u64 = 0x1100000000;
+    let (memfd, dbuf, cpu) = crate::udmabuf(SPAN * 4)?;
+    let vkfd = unsafe { libc::dup(dbuf) };
+    if vkfd < 0 { return Err("dup dma-buf fd".into()); }
+    let _vk_mem = gpu.import_dmabuf(vkfd, SPAN * 4)?;
+    let mut buf = drm::BoImportResult { buf_handle: std::ptr::null_mut(), alloc_size: 0 };
+    let r = unsafe { (amd.drm.amdgpu_bo_import)(amd.dev, drm::HANDLE_DMA_BUF_FD, dbuf as u32, &mut buf) };
+    unsafe { libc::close(dbuf); libc::close(memfd); }
+    if r != 0 { return Err(format!("mixed dma-buf import: {r}")); }
+    amd.map(buf.buf_handle, 0, SPAN * 4, BASE, drm::PAGE_READABLE | drm::PAGE_WRITEABLE)?;
+    {
+        let words = unsafe { std::slice::from_raw_parts_mut(cpu.cast::<u32>(), WORDS as usize * 4) };
+        for (i, v) in words[..WORDS as usize].iter_mut().enumerate() {
+            *v = (i as u32).wrapping_mul(2654435761) ^ 0x92c5b31d;
+        }
+        words[WORDS as usize..].fill(0xdeadbeef);
+    }
+    let mut gem = 0;
+    let r = unsafe { (amd.drm.amdgpu_bo_export)(buf.buf_handle, drm::HANDLE_KMS, &mut gem) };
+    if r != 0 { return Err(format!("mixed BO KMS handle: {r}")); }
+    let mut entry = BoListEntry { bo_handle: gem, bo_priority: 0 };
+    let mut list = 0;
+    let r = unsafe { (amd.drm.amdgpu_bo_list_create_raw)(amd.dev, 1, (&mut entry as *mut BoListEntry).cast(), &mut list) };
+    if r != 0 { return Err(format!("mixed BO list: {r}")); }
+
+    let code = std::fs::read(host_path).map_err(|e| format!("{host_path}: {e}"))?;
+    if code.is_empty() || code.len() % 4 != 0 || code.len() > 0x10000 - 0x2000 {
+        return Err("mixed host code size invalid".into());
+    }
+    let code_va = BASE + 5 * SPAN;
+    let ib_va = BASE + 6 * SPAN;
+    let (code_bo, code_cpu) = amd.alloc(SPAN, drm::DOMAIN_GTT, drm::CREATE_VM_ALWAYS_VALID)?;
+    amd.map(code_bo, 0, SPAN, code_va, drm::PAGE_READABLE | drm::PAGE_EXECUTABLE)?;
+    unsafe {
+        std::ptr::write_bytes(code_cpu, 0, SPAN as usize);
+        std::ptr::copy_nonoverlapping(code.as_ptr(), code_cpu, code.len());
+    }
+    let (ib_bo, ib_cpu) = amd.alloc(SPAN, drm::DOMAIN_GTT, drm::CREATE_VM_ALWAYS_VALID)?;
+    amd.map(ib_bo, 0, SPAN, ib_va, drm::PAGE_READABLE | drm::PAGE_WRITEABLE | drm::PAGE_EXECUTABLE)?;
+    let gfx12 = gpu.name.contains("GFX12");
+    let mut ib = Ib(Vec::new(), gfx12);
+    ib.acquire_inv();
+    ib.sh(0xB830, &[(code_va >> 8) as u32, (code_va >> 40) as u32]);
+    ib.sh(0xB848, &[0x402c0000, 0x90]); // 4 VGPRs, 8 user SGPRs + TGID_X
+    ib.sh(0xB8A0, &[0]);
+    ib.sh(0xB810, &[0, 0, 0, 64, 1, 1]);
+    ib.sh(0xB854, &[0, u32::MAX, u32::MAX, 0]);
+    ib.sh(0xB864, &[u32::MAX, u32::MAX]);
+    ib.sh(0xB8AC, &[0, 0, 0, 0]);
+    ib.sh(0xB8BC, &[64]);
+    ib.sh(0xB9F4, &[0]);
+    let sharp = |va: u64| [va as u32, ((va >> 32) as u32) | (4 << 16), WORDS, 0x5204];
+    let user = [sharp(BASE + SPAN), sharp(BASE + 2 * SPAN)].concat();
+    ib.sh(0xB900, &user);
+    ib.0.extend_from_slice(&[pkt3(DISPATCH_DIRECT, 3) | SHADER_TYPE_CS, WORDS / 64, 1, 1, 0x45]);
+    ib.timestamp(ib_va + 0x8000, true);
+    let ib_bytes = (ib.0.len() * 4) as u32;
+    unsafe {
+        std::ptr::write_bytes(ib_cpu, 0, SPAN as usize);
+        std::ptr::copy_nonoverlapping(ib.0.as_ptr().cast::<u8>(), ib_cpu, ib_bytes as usize);
+    }
+    let mut ctx = std::ptr::null_mut();
+    let r = unsafe { (amd.drm.amdgpu_cs_ctx_create2)(amd.dev, 0, &mut ctx) };
+    if r != 0 { return Err(format!("mixed ctx create: {r}")); }
+
+    let push = |src: u64, dst: u64| [src.to_le_bytes().as_slice(), dst.to_le_bytes().as_slice(),
+        WORDS.to_le_bytes().as_slice(), 3u32.to_le_bytes().as_slice()].concat();
+    // Vulkan A -> B, signal timeline 1. Native B -> C waits 1 and signals 2.
+    let cb1 = gpu.enqueue_timeline(&k, &push(BASE, BASE + SPAN), WORDS / 64, timeline, None, 1)?;
+    #[repr(C)]
+    struct TimelinePoint { handle: u32, flags: u32, point: u64 }
+    let mut wait = TimelinePoint { handle: syncobj, flags: 1 << 1, point: 1 };
+    let mut signal = TimelinePoint { handle: syncobj, flags: 1 << 1, point: 2 };
+    let mut cib = ChunkIb { _pad: 0, flags: 0, va_start: ib_va, ib_bytes, ip_type: HW_IP_COMPUTE, ip_instance: 0, ring: 0 };
+    let mut chunks = [
+        CsChunk { chunk_id: CHUNK_ID_IB, length_dw: (std::mem::size_of::<ChunkIb>() / 4) as u32, chunk_data: &mut cib as *mut _ as u64 },
+        CsChunk { chunk_id: 8, length_dw: 4, chunk_data: &mut wait as *mut _ as u64 },
+        CsChunk { chunk_id: 9, length_dw: 4, chunk_data: &mut signal as *mut _ as u64 },
+    ];
+    let mut seq = 0;
+    let r = unsafe { (amd.drm.amdgpu_cs_submit_raw2)(amd.dev, ctx, list, chunks.len() as i32, chunks.as_mut_ptr().cast(), &mut seq) };
+    if r != 0 { return Err(format!("mixed native submit: {r}")); }
+    // Vulkan C -> D waits native signal 2, then signals 3. CPU waits only here.
+    let cb2 = gpu.enqueue_timeline(&k, &push(BASE + 2 * SPAN, BASE + 3 * SPAN), WORDS / 64, timeline, Some(2), 3)?;
+    gpu.wait_timeline(timeline, 3)?;
+    let fault = amd.fault();
+    if fault.is_some() && fault != fault0 { return Err(format!("mixed new VM fault: {fault:?}")); }
+    if unsafe { std::ptr::read_volatile(ib_cpu.add(0x8000).cast::<u64>()) } == 0 {
+        return Err("mixed native completion timestamp missing".into());
+    }
+    let words = unsafe { std::slice::from_raw_parts(cpu.cast::<u32>(), WORDS as usize * 4) };
+    for i in 0..WORDS as usize {
+        let a = (i as u32).wrapping_mul(2654435761) ^ 0x92c5b31d;
+        let b = a.wrapping_mul(3).wrapping_add(i as u32);
+        let c = b.wrapping_mul(7);
+        let d = c.wrapping_mul(3).wrapping_add(i as u32);
+        let actual = [words[i], words[WORDS as usize + i], words[2 * WORDS as usize + i], words[3 * WORDS as usize + i]];
+        let expect = [a ^ 0xa5a5a5a5, b, c ^ 0xa5a5a5a5, d];
+        if actual != expect { return Err(format!("mixed word {i}: {actual:x?} != {expect:x?}")); }
+    }
+    unsafe {
+        gpu.device.free_command_buffers(gpu.pool, &[cb1, cb2]);
+        gpu.device.destroy_semaphore(timeline, None);
+        destroy(devfd, syncobj);
+        (amd.drm.amdgpu_cs_ctx_free)(ctx);
+        (amd.drm.amdgpu_bo_list_destroy_raw)(amd.dev, list);
+    }
+    println!("MIXED PASS: Vulkan -> native -> Vulkan, {} checked words, no intermediate CPU wait or new VM fault", WORDS * 4);
+    Ok(())
+}

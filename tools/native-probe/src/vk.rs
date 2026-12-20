@@ -28,6 +28,10 @@ fn vkerr(what: &str) -> impl Fn(vk::Result) -> String + '_ {
 
 impl Gpu {
     pub fn new() -> Result<Gpu, String> {
+        Self::new_with_timeline(false)
+    }
+
+    pub fn new_with_timeline(timeline: bool) -> Result<Gpu, String> {
         unsafe {
             let entry = ash::Entry::load().map_err(|e| format!("vulkan loader: {e}"))?;
             let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
@@ -72,9 +76,12 @@ impl Gpu {
                 .ok_or("no compute queue")? as u32;
             let prio = [1.0f32];
             let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfamily).queue_priorities(&prio)];
-            let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true).timeline_semaphore(timeline);
             let f10 = vk::PhysicalDeviceFeatures::default().shader_int64(true);
-            let exts = [ash::khr::external_memory_fd::NAME.as_ptr(), ash::ext::external_memory_dma_buf::NAME.as_ptr()];
+            let mut exts = vec![ash::khr::external_memory_fd::NAME.as_ptr(), ash::ext::external_memory_dma_buf::NAME.as_ptr()];
+            if timeline {
+                exts.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
+            }
             let dci = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&qci)
                 .enabled_features(&f10)
@@ -157,6 +164,59 @@ impl Gpu {
             d.destroy_query_pool(qp, None);
             d.free_command_buffers(self.pool, &cbs);
             Ok((ts[1] - ts[0]) as f64 * self.ts_period_ns as f64)
+        }
+    }
+
+    /// Export a timeline semaphore as an opaque DRM syncobj fd for the native CS queue.
+    pub fn timeline(&self) -> Result<(vk::Semaphore, i32), String> {
+        unsafe {
+            let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+            let semaphore = self.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind).push_next(&mut export), None)
+                .map_err(vkerr("create timeline semaphore"))?;
+            let ext = ash::khr::external_semaphore_fd::Device::new(&self.instance, &self.device);
+            let fd = ext.get_semaphore_fd(&vk::SemaphoreGetFdInfoKHR::default().semaphore(semaphore)
+                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)).map_err(vkerr("export timeline semaphore"))?;
+            Ok((semaphore, fd))
+        }
+    }
+
+    /// BDA dispatch ordered by a shared timeline. No CPU fence wait between APIs.
+    pub fn enqueue_timeline(&self, k: &Kernel, push: &[u8], groups: u32, semaphore: vk::Semaphore,
+                            wait: Option<u64>, signal: u64) -> Result<vk::CommandBuffer, String> {
+        unsafe {
+            let d = &self.device;
+            let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1))
+                .map_err(vkerr("timeline command buffer"))?[0];
+            d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).map_err(vkerr("timeline begin"))?;
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, k.pipeline);
+            d.cmd_push_constants(cb, k.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+            d.cmd_dispatch(cb, groups, 1, 1);
+            let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
+            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &mb, &[], &[]);
+            d.end_command_buffer(cb).map_err(vkerr("timeline end"))?;
+            let signals = [semaphore];
+            let values = [signal];
+            let waits = wait.map(|_| [semaphore]);
+            let wait_values = wait.map(|value| [value]);
+            let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+            let cbs = [cb];
+            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+            let mut submit = vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&signals);
+            if let (Some(waits), Some(wait_values)) = (&waits, &wait_values) {
+                timeline = timeline.wait_semaphore_values(wait_values);
+                submit = submit.wait_semaphores(waits).wait_dst_stage_mask(&stages);
+            }
+            submit = submit.push_next(&mut timeline);
+            d.queue_submit(self.queue, &[submit], vk::Fence::null()).map_err(vkerr("timeline submit"))?;
+            Ok(cb)
+        }
+    }
+
+    pub fn wait_timeline(&self, semaphore: vk::Semaphore, value: u64) -> Result<(), String> {
+        unsafe {
+            self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[semaphore]).values(&[value]), 10_000_000_000)
+                .map_err(vkerr("timeline wait"))
         }
     }
 
