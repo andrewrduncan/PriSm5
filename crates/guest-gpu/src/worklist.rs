@@ -3,9 +3,9 @@
 //!
 //! State is kept as versions in the list's own arena: blocks of 32 registers, groups of 16 blocks,
 //! one root of groups per bank. A version shares every block and group that did not change, so two
-//! states have the same registers in a group exactly when the group's id is the same: ids are
-//! given to a block or group only when something in it was changed since the version before. (A
-//! value that changes and changes back gets a new id: different ids do not prove different contents.)
+//! states of a list have the same registers in a group when the group's id is the same. A block or
+//! group gets a new id only when something in it was changed since the version before. (A value
+//! that changes and changes back does too: different ids do not prove different contents.)
 
 use crate::ir::{Control, Marker, Memory, Node, Op, Sync};
 use crate::registers::{Bank, ControlState, Registers};
@@ -105,6 +105,25 @@ impl WorkList {
     pub fn group(&self, state: StateId, bank: Bank, group: usize) -> Option<u32> {
         let k = bank.index();
         (group < self.arena.groups_of[k]).then(|| self.arena.roots[self.arena.versions[state.0 as usize].roots[k] as usize + group])
+    }
+
+    /// Whether `registers` are known to be the same in both states: nothing that was set from them
+    /// need be set again. Compares ids, 32 registers each, so false does not prove a difference;
+    /// false too when a draw of the list writes one of them (`deferred`).
+    pub fn unchanged(&self, a: StateId, b: StateId, bank: Bank, registers: std::ops::Range<usize>) -> bool {
+        if a == b || registers.is_empty() {
+            return true;
+        }
+        let written = |s| bank == Bank::Shader && self.deferred(s).iter().any(|d| registers.contains(&(d.register as usize)));
+        if written(a) || written(b) {
+            return false;
+        }
+        let (first, last) = (registers.start / BLOCK, (registers.end - 1) / BLOCK);
+        (first / GROUP..=last / GROUP).all(|g| {
+            let (Some(x), Some(y)) = (self.group(a, bank, g), self.group(b, bank, g)) else { return true };
+            let blocks = first.max(g * GROUP) - g * GROUP..=last.min(g * GROUP + GROUP - 1) - g * GROUP;
+            x == y || self.arena.groups[x as usize][blocks.clone()] == self.arena.groups[y as usize][blocks]
+        })
     }
 
     /// The first register of the bank that is not `words`' (0 past their end): its index, its
@@ -584,6 +603,37 @@ mod tests {
         for w in l.work() {
             assert_eq!(l.register(w.state, Bank::Shader, 4), 7);
         }
+    }
+
+    #[test]
+    fn a_list_can_be_handed_to_another_thread() {
+        fn send<T: Send>() {}
+        send::<WorkList>();
+    }
+
+    #[test]
+    fn compute_registers_are_unchanged_across_graphics_ones() {
+        let compute = 0x200..0x280;
+        let mut b = builder();
+        b.push(set(Bank::Shader, 0x240, 2), &|_| 7).unwrap();
+        b.push(draw(), &|_| 0).unwrap();
+        b.push(set(Bank::Shader, 0xcc, 2), &|_| 1).unwrap();
+        b.push(draw(), &|_| 0).unwrap();
+        b.push(set(Bank::Shader, 0x280, 1), &|_| 1).unwrap();
+        b.push(draw(), &|_| 0).unwrap();
+        b.push(set(Bank::Shader, 0x27f, 1), &|_| 1).unwrap();
+        let by = b.push(draw(), &|_| 0).unwrap().unwrap();
+        b.defer(by, &[0xcc]);
+        b.push(draw(), &|_| 0).unwrap();
+        let (l, _) = b.take(None);
+        let s: Vec<StateId> = l.work().iter().map(|w| w.state).collect();
+        let same = |i: usize, r: std::ops::Range<usize>| l.unchanged(s[i], s[i + 1], Bank::Shader, r);
+        // Another group; another block of the same group; its last register.
+        assert_eq!([0, 1, 2].map(|i| same(i, compute.clone())), [true, true, false]);
+        // Across both groups, past the bank, and none.
+        assert!(!same(0, 0xc0..0x280) && same(0, 0x400..0x800) && same(0, 5..5));
+        // A register the draw between them writes; the compute ones stay.
+        assert!(s[3] != s[4] && !same(3, 0xc0..0xd0) && same(3, compute.clone()));
     }
 
     #[test]
