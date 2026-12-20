@@ -484,9 +484,18 @@ fn e2_fill(buf: &mut [u8], seed: u64, va: u64) {
     }
 }
 
+// Stable, versioned diagnostic fingerprint; the dispatch corpus continues to hash
+// the raw memory dump itself. Include the guest launch and every initial byte.
+fn e2_ref_hash(hash: &mut u64, data: &[u8]) {
+    for &byte in data {
+        *hash = (*hash ^ byte as u64).wrapping_mul(0x100000001b3);
+    }
+}
+
 fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
     let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let num = |v: &serde_json::Value| v.as_u64().ok_or_else(|| format!("not a number: {v}"));
+    let num32 = |v: &serde_json::Value| u32::try_from(num(v)?).map_err(|_| "spec: u32 overflow".to_owned());
     let arr = |k: &str| j[k].as_array().cloned().ok_or_else(|| format!("spec: no {k}"));
     let unhex = |s: &str| -> Result<Vec<u8>, String> {
         if !s.is_ascii() || s.len() % 2 != 0 {
@@ -496,13 +505,16 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
             .map_err(|_| "spec: invalid hex byte".to_owned())).collect()
     };
     let code_va = num(&j["code_va"])?;
-    let rsrc1 = num(&j["rsrc1"])? as u32;
-    let rsrc2 = num(&j["rsrc2"])? as u32;
-    let initiator = num(&j["initiator"])? as u32;
-    let user: Vec<u32> = arr("user")?.iter().map(|v| num(v).map(|x| x as u32)).collect::<Result<_, _>>()?;
-    let groups: Vec<u32> = arr("groups")?.iter().map(|v| num(v).map(|x| x as u32)).collect::<Result<_, _>>()?;
-    let threads: Vec<u32> = arr("threads")?.iter().map(|v| num(v).map(|x| x as u32)).collect::<Result<_, _>>()?;
-    if groups.len() != 3 || threads.len() != 3 || user.len() > 16 {
+    let rsrc1 = num32(&j["rsrc1"])?;
+    let rsrc2 = num32(&j["rsrc2"])?;
+    let initiator = num32(&j["initiator"])?;
+    let user: Vec<u32> = arr("user")?.iter().map(num32).collect::<Result<_, _>>()?;
+    let groups: Vec<u32> = arr("groups")?.iter().map(num32).collect::<Result<_, _>>()?;
+    let threads: Vec<u32> = arr("threads")?.iter().map(num32).collect::<Result<_, _>>()?;
+    if initiator != 0x41 {
+        return Err(format!("spec: unsupported dispatch initiator {initiator:#x} (only ordinary wave64 dispatches supported)"));
+    }
+    if groups.len() != 3 || threads.len() != 3 || user.len() > 16 || groups.contains(&0) || threads.contains(&0) {
         return Err("spec: expected three group and thread dimensions and at most 16 user words".into());
     }
     let small_max = std::env::var("E2_SMALL_MAX").ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(16);
@@ -514,10 +526,16 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
     for (i, r) in arr("regions")?.iter().enumerate() {
         let (va, size) = (num(&r["va"])?, num(&r["size"])?);
         let end = va.checked_add(size).ok_or("spec: region end overflow")?;
-        if size == 0 || size > isize::MAX as u64 || regions.iter().any(|&(lo, len)| va < lo + len && lo < end) {
+        if size == 0 || size > isize::MAX as u64 || va % 4096 != 0 || size % 4096 != 0 || regions.iter().any(|&(lo, len)| va < lo + len && lo < end) {
             return Err(format!("spec: invalid or overlapping region {va:#x}+{size:#x}"));
         }
-        mem::MEM.lock().map(va, size, mem::VmaKind::Internal, prot, 0, 0, "e2-spec region").map_err(|e| format!("region {va:#x}+{size:#x}: {e:?}"))?;
+        {
+            let mut mem = mem::MEM.lock();
+            if mem.vmas_over(va, end).any(|v| v.kind != mem::VmaKind::Reserved) {
+                return Err(format!("spec: region overlaps existing live mapping {va:#x}+{size:#x}"));
+            }
+            mem.map(va, size, mem::VmaKind::Internal, prot, 0, 0, "e2-spec region").map_err(|e| format!("region {va:#x}+{size:#x}: {e:?}"))?;
+        }
         let s = unsafe { std::slice::from_raw_parts_mut(va as *mut u8, size as usize) };
         if r["kind"].as_str() == Some("code") {
             s.fill(0);
@@ -531,7 +549,7 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
     };
     for p in arr("patches")? {
         let va = num(&p["va"])?;
-        let w: Vec<u32> = p["guest"].as_array().ok_or("patch without guest words")?.iter().map(|v| num(v).map(|x| x as u32)).collect::<Result<_, _>>()?;
+        let w: Vec<u32> = p["guest"].as_array().ok_or("patch without guest words")?.iter().map(num32).collect::<Result<_, _>>()?;
         if va % 4 != 0 || !mapped(va, w.len() * 4) {
             return Err(format!("spec: patch outside a mapped region or unaligned at {va:#x}"));
         }
@@ -542,6 +560,16 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
         return Err("spec: invalid guest program address or length".into());
     }
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), code_va as *mut u8, code.len()) };
+    let mut input_hash = 0xcbf29ce484222325u64;
+    e2_ref_hash(&mut input_hash, &code_va.to_le_bytes());
+    for word in [rsrc1, rsrc2, initiator].into_iter().chain(groups.iter().copied()).chain(threads.iter().copied()).chain([user.len() as u32]).chain(user.iter().copied()) {
+        e2_ref_hash(&mut input_hash, &word.to_le_bytes());
+    }
+    for &(va, size) in &regions {
+        e2_ref_hash(&mut input_hash, &va.to_le_bytes());
+        e2_ref_hash(&mut input_hash, &size.to_le_bytes());
+        e2_ref_hash(&mut input_hash, unsafe { std::slice::from_raw_parts(va as *const u8, size as usize) });
+    }
     // (Programs read tables and pointers at addresses they compute: every page in the guest page
     // table, as a title's pages get there once a read misses.)
     if super::pagetable::address() != 0 {
@@ -563,7 +591,7 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
     ok &= set(PGM_RSRC1, &[rsrc1, rsrc2]) != 0;
     ok &= set(RESOURCE_LIMITS, &[0]) != 0;
     ok &= set(USER_DATA_0, &user) != 0;
-    ok &= unsafe { agc_cmd::sceAgcCbDispatch(cbp, groups[0], groups[1], groups[2], initiator & 0x8000) } != 0;
+    ok &= unsafe { agc_cmd::sceAgcCbDispatch(cbp, groups[0], groups[1], groups[2], initiator & 0xA038) } != 0;
     ok &= unsafe { agc_cmd::sceAgcCbReleaseMem(cbp, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) } != 0;
     if !ok {
         return Err("command buffer writers failed".into());
@@ -585,7 +613,10 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
                 out.extend_from_slice(unsafe { std::slice::from_raw_parts(va as *const u8, size as usize) });
             }
             let dump = path.with_extension("vk.bin");
+            let mut output_hash = 0xcbf29ce484222325u64;
+            e2_ref_hash(&mut output_hash, &out);
             std::fs::write(&dump, out).map_err(|e| e.to_string())?;
+            std::fs::write(dump.with_extension("meta"), format!("E2REF1 {input_hash:016x} {output_hash:016x}\n")).map_err(|e| e.to_string())?;
             println!("e2-spec: first run done; memory in {}", dump.display());
         }
         // (The stamps are read when the batch is released, a little after the label.)
