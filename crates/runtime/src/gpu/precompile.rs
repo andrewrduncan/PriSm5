@@ -260,10 +260,10 @@ pub fn pipelines_ahead() {
 }
 
 /// Whether first translations and created graphics pipelines are learned: `precompile` 1 and
-/// above, and with the last sessions' pipelines made ahead (`pipelines_ahead`), which reads
-/// them.
+/// above, with the last sessions' pipelines made ahead (`pipelines_ahead`), which reads
+/// them, and with `DS_TR_AHEAD` set (`tr_ahead_wanted`).
 pub(crate) fn learning() -> bool {
-    super::tune::precompile() > 0 || LIVE_ONLY.load(Ordering::Relaxed)
+    super::tune::precompile() > 0 || LIVE_ONLY.load(Ordering::Relaxed) || tr_ahead_wanted()
 }
 
 /// The jobs of `pipelines_ahead`: each program with an exact key spec, and each learned
@@ -319,6 +319,8 @@ fn live_code(h: u64) {
         if super::exec::compute_ahead_rank(super::shaders::key_for_spec(h, &spec)).is_none() {
             continue;
         }
+        // (With a new translation store each is a translation and a write: paced by the writer.)
+        super::trcache::wait_backlog(32);
         let t = std::time::Instant::now();
         let made = super::shaders::translate_code_for_spec(&code, h, spec).map(|tr| {
             let made = super::exec::compute_live_ahead(&tr);
@@ -357,11 +359,25 @@ static TR_AHEAD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// translation's code: most are made from their binaries). Each fail-forward build of the
 /// translator otherwise met every program first at its draw or dispatch, translated it on a
 /// recorder (sp1 on v189z: 1,860 programs, translation hitches up to 45 ms), and the runs
-/// judging it saw a cold first boot. `DS_TR_AHEAD=0`: not; `=1`: whether the store is new or
-/// not.
+/// judging it saw a cold first boot. Off unless `DS_TR_AHEAD=1` (a new store; `=2`: whether
+/// the store is new or not): on, GTA VI's boot (v191z, c191) translated 2,650 compute programs
+/// in 234 s of the workers and queued 1.2 GB of store writes while the title loaded, and its
+/// loading screen lasted ~55 s longer; translations ahead need their writes paced first.
+/// `DS_TR_AHEAD` set (1 or 2): graphics pipelines are learned with their programs' code also
+/// while `precompile` is 0 (`exec::draw`), for the translations ahead of a later new store.
+pub fn tr_ahead_wanted() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| matches!(std::env::var("DS_TR_AHEAD").ok().as_deref(), Some("1" | "2")))
+}
+
 pub fn translate_ahead() {
     let env = std::env::var("DS_TR_AHEAD").ok();
-    if super::tune::precompile() != 0 || env.as_deref() == Some("0") || !(super::trcache::fresh() || env.as_deref() == Some("1")) {
+    let on = match env.as_deref() {
+        Some("1") => super::trcache::fresh(),
+        Some("2") => true,
+        _ => false,
+    };
+    if super::tune::precompile() != 0 || !on {
         return;
     }
     TR_ONLY.store(true, Ordering::Relaxed);
@@ -1121,6 +1137,10 @@ fn run_gfx(i: usize, keep_ok: bool) {
             return Ok(None);
         }
         let Some((vs_spec, ps_spec)) = gfx_specs(&r, vs_addr, ps_addr) else { return Ok(None) };
+        // (With a new translation store each is a translation and a write: paced by the writer.)
+        if TR_ONLY.load(Ordering::Relaxed) || live {
+            super::trcache::wait_backlog(32);
+        }
         let vs_tr = stage(r.vs, vs_addr, vs_spec)?;
         let ps_tr = match ps_spec {
             Some(s) => Some((stage(r.ps, ps_addr, s)?, ps_addr)),
@@ -1260,10 +1280,12 @@ pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&sup
     if new {
         STATS[LEARNT].fetch_add(1, Ordering::Relaxed);
         store_line(&format_gfx(&r));
-        keep_code(vs.1, vs_hash);
-        if let Some(p) = ps {
-            keep_code(p.1, ps_hash);
-        }
+    }
+    // (A recipe learned before its programs' code was kept, GTA VI's 2,396 of them, keeps it
+    // now: `translate_ahead` and `early` make only recipes whose code is there.)
+    keep_code(vs.1, vs_hash);
+    if let Some(p) = ps {
+        keep_code(p.1, ps_hash);
     }
 }
 
@@ -1464,6 +1486,7 @@ fn run_code(h: u64) {
             #[cfg(gpu_metal)]
             let _ = n;
             if TR_ONLY.load(Ordering::Relaxed) {
+                super::trcache::wait_backlog(32);
                 if let Ok(tr) = super::shaders::translate_code_for_spec(&code, h, spec) {
                     super::shaders::release_unused(tr);
                     TR_AHEAD[0].fetch_add(1, Ordering::Relaxed);
