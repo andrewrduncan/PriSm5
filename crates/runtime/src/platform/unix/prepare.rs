@@ -234,10 +234,8 @@ fn policy_identity(mut switches: Vec<(String, String)>, settings: &str, display:
 fn stages(tour: bool, parts: usize, probe: bool) -> Vec<String> {
     if !tour { return vec!["compile".into()]; }
     let mut stages: Vec<String> = Vec::new();
-    if cfg!(gpu_vulkan) {
-        if probe { stages.push("check-probe".into()); }
-        stages.extend(["check-write".into(), "check-read".into()]);
-    }
+    if probe { stages.push("check-probe".into()); }
+    stages.extend(["check-write".into(), "check-read".into()]);
     stages.push("newgame".into());
     stages.push("compile".into());
     stages.extend((1..=parts).map(|i| format!("tour-{i}")));
@@ -568,8 +566,8 @@ mod tests {
         assert_eq!(stages(false, 3, true), ["compile"]);
         let t = stages(true, 3, false);
         assert_eq!(t[t.len() - 5..], ["newgame", "compile", "tour-1", "tour-2", "tour-3"]);
-        assert_eq!(t.iter().any(|s| s.starts_with("check-")), cfg!(gpu_vulkan));
-        assert_eq!(stages(true, 1, true).first().map(String::as_str), Some(if cfg!(gpu_vulkan) { "check-probe" } else { "newgame" }));
+        assert!(t.iter().any(|s| s.starts_with("check-")));
+        assert_eq!(stages(true, 1, true).first().map(String::as_str), Some("check-probe"));
     }
     #[test]
     fn status_file_is_key_value_lines() {
