@@ -551,6 +551,8 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
    }
 
    const OpcodeMap& opcode_by_name = opcode_names();
+   const int16_t* target_opcodes = gfx >= GFX12 ? &instr_info.opcode_gfx12[0] :
+                                  gfx >= GFX11 ? &instr_info.opcode_gfx11[0] : &instr_info.opcode_gfx10[0];
    radeon_info rad_info = {};
    rad_info.gfx_level = gfx;
    rad_info.family = fam;
@@ -739,6 +741,22 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             bld.sopp(aco_opcode::s_endpgm);
             continue;
          }
+         if (l.mn == "s_barrier") {
+            // The guest can use this as the workgroup rendezvous after its
+            // own waitcnts. We dropped those waits, so drain outstanding
+            // memory operations before the barrier on every participating wave.
+            wait_imm wait(0, 0, 0, 0);
+            if (gfx >= GFX12) {
+               wait.sample = wait.bvh = wait.km = 0;
+               wait.build_waitcnt(bld);
+               bld.sop1(aco_opcode::s_barrier_signal, Operand::c32(-1));
+               bld.sopp(aco_opcode::s_barrier_wait, UINT16_MAX);
+            } else {
+               wait.build_waitcnt(bld);
+               bld.sopp(aco_opcode::s_barrier);
+            }
+            continue;
+         }
          if (is_branch(l.mn)) {
             auto t = label_block.find(l.ops.at(0));
             if (t == label_block.end())
@@ -762,6 +780,8 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          if (dpp)
             mn.resize(mn.size() - 4);
          aco_opcode op = lookup(opcode_by_name, mn, &vop3, &e32);
+         if (target_opcodes[(int)op] < 0)
+            die("instruction unavailable on target: " + l.mn);
          Format fmt = instr_info.format[(int)op];
          if (vop3)
             fmt = (fmt == Format::VOP3 || fmt == Format::VOP3P) ? fmt : asVOP3(fmt);
