@@ -1,7 +1,7 @@
 //! `DS_IR_CHECK=1`: the work IR against the command processor, packet by packet (ARCH-SPEC §12,
 //! M4's first gate). The command processor executes nodes (`guest_gpu::ir`); here each node alone
-//! advances a second copy of the guest state (`guest_gpu::state`), and at every draw and dispatch
-//! the two states must be the same, as must the draws the node and that state ask for and those
+//! advances a second copy of the guest state in a work list (`guest_gpu::worklist`), and at every
+//! draw and dispatch the version the list holds for it must be the command processor's state, as must the draws the node and that state ask for and those
 //! handed to the executor. Both read one copy of the packet's words, and values from memory are
 //! those the command processor read. A difference panics. (That a node says what its packet's
 //! words say was checked against the command processor's own decoding while it had one: the
@@ -10,8 +10,8 @@
 use super::cp::{ChunkState, Space};
 use super::exec::DrawArgs;
 use guest_gpu::ir::{Draw, Memory, Node, Op, State};
-use guest_gpu::registers::{Bank, ControlState};
-use guest_gpu::state::GuestState;
+use guest_gpu::registers::{Bank, ControlState, Registers};
+use guest_gpu::worklist::{Builder, WorkList};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub fn on() -> bool {
@@ -40,7 +40,8 @@ fn count(kind: usize) {
 
 pub fn line() -> String {
     let v: Vec<String> = KINDS.iter().zip(&CHECKED).map(|(k, c)| format!("{k} {}", c.load(Ordering::Relaxed))).collect();
-    format!("{}; all matched", v.join(", "))
+    let [lists, work, bytes] = [0, 1, 2].map(|k| LISTS[k].load(Ordering::Relaxed));
+    format!("{}; all matched; {lists} work lists sealed, {work} nodes, {} bytes a node", v.join(", "), bytes / work.max(1))
 }
 
 /// The record the command processor read for the indirect draw being run.
@@ -53,53 +54,74 @@ struct Record {
     number: u32,
 }
 
+/// Work nodes of a list before it is sealed and the next one started.
+const LIST: usize = 4096;
+/// Lists sealed, their work nodes and their bytes.
+static LISTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 pub struct IrCheck {
-    state: GuestState,
+    builder: Builder,
+    spare: Option<WorkList>,
+    /// The work node of the packet being run.
+    work: Option<u32>,
     node: Option<Node>,
     record: Option<Record>,
 }
 
 impl IrCheck {
     pub fn new(context: usize, shader: usize, uconfig: usize, defaults: &'static [(u32, u32)]) -> Self {
-        Self { state: GuestState::new(context, shader, uconfig, defaults), node: None, record: None }
+        Self { builder: Builder::new(context, shader, uconfig, defaults), spare: None, work: None, node: None, record: None }
     }
 
     /// The state replaced by a whole one (a chunk's start, a walk gone back).
     pub fn set_state(&mut self, s: &ChunkState) {
-        let r = &mut self.state.registers;
+        let r = &mut self.builder.state_mut().registers;
         r.replace(Bank::Context, &s.regs.ctx);
         r.replace(Bank::Shader, &s.regs.sh);
         r.replace(Bank::Uconfig, &s.regs.uc);
-        r.control = s.control();
+        *r.control_mut() = s.control();
     }
 
     pub fn set_contexts(&mut self, banks: &[Vec<u32>]) {
-        self.state.set_contexts(banks);
+        self.builder.state_mut().set_contexts(banks);
     }
 
     /// A packet starts: the node of the packet it is in, to hand to `end` (an indirect buffer's
     /// packets run inside it).
-    pub fn begin(&mut self, node: Node) -> Option<Node> {
+    pub fn begin(&mut self, node: Node, read: &impl Fn(u64) -> u32) -> Option<Node> {
         self.record = None;
+        if !matches!(node.op, Op::State(_)) {
+            if self.builder.list().work().len() >= LIST {
+                let (list, _) = self.builder.take(self.spare.take());
+                for (c, n) in LISTS.iter().zip([1, list.work().len(), list.bytes()]) {
+                    c.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                self.spare = Some(list);
+            }
+            self.work = self.builder.push(node, read);
+        }
         self.node.replace(node)
     }
 
     pub fn end(&mut self, read: &impl Fn(u64) -> u32, outer: Option<Node>) {
-        if let Some(Node { op: Op::State(s), .. }) = self.node {
-            self.state.apply(&s, read);
+        if let Some(node @ Node { op: Op::State(_), .. }) = self.node {
+            self.builder.push(node, read);
         }
         self.node = outer;
         self.record = None;
     }
 
-    /// The states before a command: registers, index, instance and base state.
+    /// The states before a command, as its work list holds it and as the command processor does:
+    /// registers, index, instance and base state.
     pub fn compare_state(&self, queue: &str, regs: &super::cp::Regs, control: ControlState) {
+        let list = self.builder.list();
+        let state = list.work()[self.work.expect("a command is work") as usize].state;
         for (bank, legacy) in [(Bank::Context, &regs.ctx), (Bank::Shader, &regs.sh), (Bank::Uconfig, &regs.uc)] {
-            if let Some((index, ours, theirs)) = self.state.registers.first_mismatch(bank, legacy) {
+            if let Some((index, ours, theirs)) = list.first_mismatch(state, bank, legacy) {
                 panic!("IR check [{queue}] {:x?}: {bank:?} register {index:#x} is {ours:#x} in the IR's state, {theirs:#x} in the command processor's", self.node);
             }
         }
-        assert_eq!(self.state.registers.control, control, "IR check [{queue}] {:x?}: index and base state", self.node);
+        assert_eq!(*list.control(state), control, "IR check [{queue}] {:x?}: index and base state", self.node);
         count(0);
     }
 
@@ -118,7 +140,7 @@ impl IrCheck {
         match self.node.map(|n| n.op) {
             Some(Op::State(State::Load { bank, .. })) => {
                 assert_eq!(bank, b, "IR check: a load's register bank");
-                self.state.load(bank, (index, value));
+                self.builder.state_mut().load(bank, (index, value));
             }
             Some(Op::State(_)) => {}
             Some(Op::Draw(d)) => {
@@ -133,16 +155,16 @@ impl IrCheck {
                     || (r.start_instance != 0 && (index, value) == (r.start_instance, si))
                     || number == Some((index, value));
                 assert!(space == Space::Sh && named, "IR check: {d:x?} of {:x?} wrote {space:?} register {index:#x} = {value:#x}", r.words);
-                self.state.registers.write(b, index as usize, value);
+                self.builder.state_mut().registers.write(b, index as usize, value);
             }
-            Some(Op::Memory(Memory::Write { destination: 0, .. } | Memory::Copy { destination: 0, .. })) | None => self.state.registers.write(b, index as usize, value),
+            Some(Op::Memory(Memory::Write { destination: 0, .. } | Memory::Copy { destination: 0, .. })) | None => self.builder.state_mut().registers.write(b, index as usize, value),
             Some(other) => panic!("IR check: {other:x?} wrote {space:?} register {index:#x}"),
         }
     }
 
     /// The argument record the command processor read at `address` for the draw it makes next.
     pub fn indirect_record(&mut self, address: u64, words: [u32; 5], shader_location: u32) {
-        let base = self.state.registers.control.draw_indirect_base;
+        let base = self.builder.state().registers.control().draw_indirect_base;
         let (first, number, locations) = match self.node.map(|n| n.op) {
             Some(Op::Draw(Draw::Indirect { offset, locations, .. })) => (base + u64::from(offset), 0, locations),
             Some(Op::Draw(Draw::IndirectMulti { indexed, offset, locations, max_count, stride, .. })) => {
@@ -163,17 +185,17 @@ impl IrCheck {
     /// A draw as handed to the executor.
     pub fn draw(&self, a: &DrawArgs) {
         let Some(Op::Draw(d)) = self.node.map(|n| n.op) else { panic!("IR check: {a:x?} drawn by {:x?}", self.node) };
-        let c = &self.state.registers.control;
+        let c = self.builder.state().registers.control();
         let (indexed, offset) = match d {
             Draw::Auto { .. } | Draw::Indexed { .. } | Draw::IndexOffset { .. } => {
-                let ours = self.state.direct(&d).map(|r| DrawArgs { count: r.count, instances: r.instances, index: r.index, base_vertex: None, first_instance: 0, base_inst: None, gpu: None });
+                let ours = self.builder.state().direct(&d).map(|r| DrawArgs { count: r.count, instances: r.instances, index: r.index, base_vertex: None, first_instance: 0, base_inst: None, gpu: None });
                 assert_eq!(ours.as_ref(), Some(a), "IR check: {d:x?}");
                 return count(1);
             }
             Draw::Indirect { indexed, offset, .. } | Draw::IndirectMulti { indexed, offset, .. } => (indexed, offset),
             Draw::MultiAuto | Draw::MultiInstanced => panic!("IR check: {d:x?} drawn"),
         };
-        let size = if indexed { self.state.index_size().expect("IR check: an indexed draw of no index size") } else { 0 };
+        let size = if indexed { self.builder.state().index_size().expect("IR check: an indexed draw of no index size") } else { 0 };
         if let Some(address) = a.gpu {
             let ours = DrawArgs { count: if indexed { c.index_count } else { 3 }, instances: 1, index: indexed.then_some((c.index_base, size)), base_vertex: Some(0), first_instance: 0, base_inst: None, gpu: Some(c.draw_indirect_base + u64::from(offset)) };
             assert_eq!(&ours, a, "IR check: {d:x?} at {address:#x}");

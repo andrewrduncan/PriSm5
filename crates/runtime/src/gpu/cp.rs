@@ -7706,7 +7706,7 @@ impl Cp {
         let read = |i: u64| words.get(i as usize).copied().unwrap_or_else(|| p(i));
         let control = self.control_state();
         let c = self.ir_check.as_mut().expect("the IR check is on");
-        let outer = c.begin(*node);
+        let outer = c.begin(*node, &read);
         if matches!(node.op, Op::Draw(_) | Op::Dispatch(_)) {
             c.compare_state(&self.name, &self.regs, control);
         }
@@ -10089,7 +10089,7 @@ mod ir_check_tests {
         some_state(&mut cp);
         let words = [6, 0x5000, 1, 6, 0];
         let read = |i: u64| words[i as usize];
-        cp.ir_check.as_mut().unwrap().begin(ir::decode(0x1000, 3 << 30 | 4 << 16 | op::DRAW_INDEX_2 << 8, 5, &read));
+        cp.ir_check.as_mut().unwrap().begin(ir::decode(0x1000, 3 << 30 | 4 << 16 | op::DRAW_INDEX_2 << 8, 5, &read), &read);
         cp.draw(crate::gpu::exec::DrawArgs { count: 5, instances: 1, index: Some((0x1_0000_5000, 4)), base_vertex: None, first_instance: 0, base_inst: None, gpu: None });
     }
 }

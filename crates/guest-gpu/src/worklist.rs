@@ -106,6 +106,28 @@ impl WorkList {
         (group < self.arena.groups_of[k]).then(|| self.arena.roots[self.arena.versions[state.0 as usize].roots[k] as usize + group])
     }
 
+    /// The first register of the bank that is not `words`' (0 past their end): its index, its
+    /// value here and there.
+    pub fn first_mismatch(&self, state: StateId, bank: Bank, words: &[u32]) -> Option<(usize, u32, u32)> {
+        for g in 0.. {
+            let blocks = &self.arena.groups[self.group(state, bank, g)? as usize];
+            for (b, &block) in blocks.iter().enumerate() {
+                let at = g * GROUP_WORDS + b * BLOCK;
+                let ours = &self.arena.blocks[block as usize];
+                if words.get(at..at + BLOCK) == Some(&ours[..]) {
+                    continue;
+                }
+                for (i, &v) in ours.iter().enumerate() {
+                    let theirs = words.get(at + i).copied().unwrap_or(0);
+                    if v != theirs {
+                        return Some((at + i, v, theirs));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn control(&self, state: StateId) -> &ControlState {
         &self.arena.versions[state.0 as usize].control
     }
@@ -249,6 +271,16 @@ impl Builder {
     /// it was before that draw.
     pub fn state(&self) -> &GuestState<TrackedRegisters> {
         &self.state
+    }
+
+    /// For state that does not come from packets: a walk gone back, a register the CP wrote.
+    pub fn state_mut(&mut self) -> &mut GuestState<TrackedRegisters> {
+        &mut self.state
+    }
+
+    /// The list being built.
+    pub fn list(&self) -> &WorkList {
+        &self.list
     }
 
     /// Takes the next packet: state is applied, work is kept with the state before it. `read`
@@ -446,8 +478,12 @@ mod tests {
             for (w, m) in list.work().iter().zip(&want) {
                 assert_eq!(list.control(w.state), &m.control);
                 for bank in BANKS {
-                    let words: Vec<u32> = (0..SIZES[bank.index()]).map(|i| list.register(w.state, bank, i)).collect();
+                    let mut words: Vec<u32> = (0..SIZES[bank.index()]).map(|i| list.register(w.state, bank, i)).collect();
                     assert_eq!(m.first_mismatch(bank, &words), None);
+                    assert_eq!(list.first_mismatch(w.state, bank, &words), None);
+                    let (last, v) = (words.len() - 1, words[words.len() - 1]);
+                    words[last] = !v;
+                    assert_eq!(list.first_mismatch(w.state, bank, &words), Some((last, v, !v)));
                 }
             }
             versions += list.arena.versions.len();
