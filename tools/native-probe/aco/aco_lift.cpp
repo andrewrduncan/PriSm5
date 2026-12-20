@@ -906,12 +906,19 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          if (!line.labels.empty() || line.mn.rfind("v_",0)!=0 || line.mn.rfind("v_cmpx",0)==0 || line.ops.empty())
             die("attribute export tail contains control flow or EXEC changes");
          RegTok def;
-         if (!parse_reg(line.ops[0],&def) || !def.vgpr)
+         if (!parse_reg(line.ops[0], &def))
             die("attribute export tail has an unproved definition");
+         if (!def.vgpr) {
+            // Non-X VALU compares only set the named scalar condition mask.
+            // They do not change EXEC or any position VGPR.
+            if (line.mn.rfind("v_cmp", 0) != 0 || def.reg == exec)
+               die("attribute export tail has an unproved scalar definition");
+            continue;
+         }
          for (unsigned i=def.reg.reg()-256; i<def.reg.reg()-256+def.dwords; ++i)
             if (position_regs[i]) die("attribute export tail overwrites a position source");
       }
-      if (positions.empty() || !param_count || code.back().mn!="s_endpgm" || !code.back().labels.empty() ||
+      if (positions.empty() || !param_count || code.back().mn!="s_endpgm" ||
           std::count_if(code.begin(),code.end(),[](const Line& l){return l.mn=="s_endpgm";})!=1)
          die("unsupported NGG attribute export control flow");
       std::vector<Line> lowered;
@@ -941,6 +948,8 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             continue;
          }
          if (line.mn=="s_endpgm") {
+            // Preserve labels on END_PGM itself: earlier branches which
+            // skipped the guest export tail must skip the moved tail too.
             emit("s_attr_ring_wait", {});
             lowered.insert(lowered.end(),positions.begin(),positions.end());
          }
