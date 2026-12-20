@@ -60,9 +60,17 @@ impl Retire {
 
 impl CompletionSink for Retire {
     fn reached(&self, queue: QueueId, item: u64) {
+        // (The sender's lock is held from before the item is taken: items go to the retire thread in
+        // the order they are reported, whichever threads report them.)
+        let thread = self.thread.as_ref().map(|t| t.lock());
         let Some(effect) = self.waiting.lock().remove(&(queue, item)) else { return };
-        match &self.thread {
-            Some(t) => drop(t.lock().send((queue, effect))),
+        // (Not for a replayed frame, `gpu::replay`: the title is held. Judged now: the replay may be
+        // over when the retire thread gets to it.)
+        if matches!(effect, Effect::Interrupt { .. }) && super::replay::replaying() {
+            return;
+        }
+        match thread {
+            Some(t) => t.send((queue, effect)).expect("the gpu retire thread is gone: guest interrupts and flips would be lost"),
             None => (self.perform)(queue, effect),
         }
     }
@@ -90,8 +98,6 @@ impl Drop for Item {
 
 fn perform(queue: QueueId, effect: Effect) {
     match effect {
-        // (Not for a replayed frame, `gpu::replay`: the title is held.)
-        Effect::Interrupt { .. } if super::replay::replaying() => {}
         Effect::Interrupt { context } => {
             INTERRUPTS.fetch_add(1, Ordering::Relaxed);
             crate::hle::libs::agcdriver::raise_eop(context, queue.0);
