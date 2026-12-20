@@ -321,9 +321,66 @@ fn decode(b: &[u8], key: &Key) -> Result<Option<Lifted>, ()> {
     Ok(Some(Lifted { code, vgprs, log }))
 }
 
+/// Guest registers outside the code that a graphics lift's output can depend on, by stage (R2
+/// 18:17Z point 4). Pixel: which interpolants arrive in which VGPRs (SPI_PS_INPUT_ENA/ADDR,
+/// SPI_PS_IN_CONTROL, SPI_BARYC_CNTL), per-attribute modes (SPI_PS_INPUT_CNTL_0..31: FP16, flat,
+/// defaults), and the export formats and masks (SPI_SHADER_Z_FORMAT, SPI_SHADER_COL_FORMAT,
+/// CB_SHADER_MASK, DB_SHADER_CONTROL). Geometry (NGG): the NGG mode and subgroup sizes
+/// (VGT_SHADER_STAGES_EN, GE_CNTL, VGT_GS_ONCHIP_CNTL, GE_MAX_OUTPUT_PER_SUBGROUP, GE_NGG_SUBGRP_CNTL;
+/// passthrough or not decides what v0 holds), and the outputs (SPI_VS_OUT_CONFIG,
+/// SPI_SHADER_IDX_FORMAT, SPI_SHADER_POS_FORMAT, PA_CL_VS_OUT_CNTL, VGT_PRIMITIVEID_EN).
+pub fn graphics_key_regs(stage: Stage) -> &'static [u32] {
+    const PS: [u32; 41] = {
+        let mut r = [0u32; 41];
+        let fixed = [0x286cc, 0x286d0, 0x286d8, 0x286e0, 0x28710, 0x28714, 0x2823c, 0x2880c, 0x28644];
+        let mut i = 0;
+        while i < fixed.len() {
+            r[i] = fixed[i];
+            i += 1;
+        }
+        let mut k = 1;
+        while k < 32 {
+            r[8 + k] = 0x28644 + 4 * k as u32; // SPI_PS_INPUT_CNTL_1..31 (CNTL_0 is in `fixed`)
+            k += 1;
+        }
+        r
+    };
+    const NGG: [u32; 10] = [0x28b54, 0x3096c, 0x28a44, 0x287fc, 0x28b4c, 0x286c4, 0x28708, 0x2870c, 0x2881c, 0x28a84];
+    match stage {
+        Stage::Pixel => &PS,
+        Stage::Geometry => &NGG,
+        Stage::Compute | Stage::Hull => &[],
+    }
+}
+
+/// The canonical `Key::extra` bytes for a graphics lift: a version byte, then (address, value)
+/// of every [`graphics_key_regs`] register as read from the draw's guest state, little-endian.
+pub fn graphics_extra(stage: Stage, read: impl Fn(u32) -> u32) -> Vec<u8> {
+    let mut out = vec![1u8];
+    for &a in graphics_key_regs(stage) {
+        out.extend_from_slice(&a.to_le_bytes());
+        out.extend_from_slice(&read(a).to_le_bytes());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_key_registers() {
+        let ps = graphics_key_regs(Stage::Pixel);
+        let mut sorted = ps.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ps.len(), "no duplicates");
+        assert!(ps.contains(&0x286c0) && ps.contains(&0x28644) && ps.contains(&0x28714));
+        let a = graphics_extra(Stage::Geometry, |r| if r == 0x28b54 { 0x0200_2000 } else { 0 });
+        let b = graphics_extra(Stage::Geometry, |r| if r == 0x28b54 { 0x0000_2000 } else { 0 });
+        assert_ne!(a, b, "passthrough and non-passthrough NGG key differently");
+        assert_eq!(a.len(), 1 + 8 * 10);
+    }
 
     fn key(code: &[u8]) -> Key {
         Key {
