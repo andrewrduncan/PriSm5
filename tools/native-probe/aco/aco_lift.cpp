@@ -398,6 +398,41 @@ native_cache(amd_gfx_level gfx, ac_access_type access, unsigned guest)
    return result;
 }
 
+
+/* ACO stores legacy DFMT/NFMT and maps them to the target's combined FORMAT
+ * with Mesa ac_get_tbuffer_format. Admit only pairs that helper implements on
+ * all initial targets; other packed forms need a direct format representation. */
+static std::pair<unsigned, unsigned>
+typed_buffer_format(const std::string& token)
+{
+   const std::string prefix = "format:[BUF_FMT_";
+   if (token.rfind(prefix, 0) != 0 || token.back() != ']')
+      die("invalid MTBUF format " + token);
+   std::string name = token.substr(prefix.size(), token.size() - prefix.size() - 1);
+   size_t split = name.rfind('_');
+   static const std::map<std::string, unsigned> data_formats = {
+      {"8", 1}, {"16", 2}, {"8_8", 3}, {"32", 4}, {"16_16", 5}, {"10_11_11", 6},
+      {"2_10_10_10", 9}, {"8_8_8_8", 10}, {"32_32", 11}, {"16_16_16_16", 12},
+      {"32_32_32", 13}, {"32_32_32_32", 14},
+   };
+   static const std::map<std::string, unsigned> numeric_formats = {
+      {"UNORM", 0}, {"SNORM", 1}, {"USCALED", 2}, {"SSCALED", 3},
+      {"UINT", 4}, {"SINT", 5}, {"FLOAT", 7},
+   };
+   auto data = data_formats.find(name.substr(0, split));
+   auto numeric = numeric_formats.find(split == std::string::npos ? "" : name.substr(split + 1));
+   if (data == data_formats.end() || numeric == numeric_formats.end())
+      die("unsupported MTBUF format " + token);
+   unsigned d = data->second, n = numeric->second;
+   bool valid = ((d == 1 || d == 3 || d == 9 || d == 10) && n <= 5) ||
+                ((d == 2 || d == 5 || d == 12) && (n <= 5 || n == 7)) ||
+                ((d == 4 || d == 11 || d == 13 || d == 14) && (n == 4 || n == 5 || n == 7)) ||
+                (d == 6 && n == 7);
+   if (!valid)
+      die("unsupported MTBUF format " + token);
+   return {d, n};
+}
+
 int
 main(int argc, char** argv)
 {
@@ -778,14 +813,15 @@ main(int argc, char** argv)
             block.instructions.emplace_back(in);
             continue;
          }
-         if (fmt == Format::MUBUF) {
-            /* vdata, vaddr|off, srsrc, soffset [idxen offen offset:N glc slc dlc] */
+         if (fmt == Format::MUBUF || fmt == Format::MTBUF) {
+            /* vdata, vaddr|off, srsrc, soffset [format:... idxen offen offset:N glc slc dlc] */
             if (l.ops.size() != 4)
-               die("unsupported MUBUF operand form " + l.mn);
+               die("unsupported buffer operand form " + l.mn);
+            bool typed = fmt == Format::MTBUF;
             bool load = l.mn.find("load") != std::string::npos;
             bool atomic = instr_info.is_atomic[(int)op];
             bool glc = false, idxen = false, offen = false;
-            unsigned offset = 0, cache = 0;
+            unsigned offset = 0, cache = 0, dfmt = 0, nfmt = 0;
             for (auto& m : l.mods) {
                if (m == "glc") {
                   glc = true;
@@ -800,25 +836,43 @@ main(int argc, char** argv)
                   offen = true;
                else if (m.rfind("offset:", 0) == 0)
                   offset = strtoul(m.c_str() + 7, nullptr, 0);
-               else
-                  die("unsupported MUBUF modifier " + m);
+               else if (typed && m.rfind("format:", 0) == 0) {
+                  auto format = typed_buffer_format(m);
+                  dfmt = format.first;
+                  nfmt = format.second;
+               } else
+                  die("unsupported buffer modifier " + m);
             }
+            if (typed && !dfmt)
+               die("missing MTBUF instruction format");
             bool def = load || (atomic && glc);
             Mods mm;
-            Instruction* in = create_instruction(op, Format::MUBUF, load ? 3 : 4, def ? 1 : 0);
+            Operand soffset = operand(l.ops[3], 4, &mm);
+            if (gfx >= GFX12 && soffset.isConstant() && soffset.constantValue() != 0)
+               die("gfx12 buffer SOFFSET needs a scalar register");
+            Instruction* in = create_instruction(op, fmt, load ? 3 : 4, def ? 1 : 0);
             in->operands[0] = operand(l.ops[2], 16, &mm);
             in->operands[1] = l.ops[1] == "off" ? Operand(v1) : operand(l.ops[1], 4, &mm);
-            in->operands[2] = operand(l.ops[3], 4, &mm);
+            in->operands[2] = soffset;
             if (!load)
                in->operands[3] = operand(l.ops[0], 4, &mm);
             if (def)
                in->definitions[0] = definition(l.ops[0]);
-            MUBUF_instruction& mb = in->mubuf();
-            mb.offset = offset;
-            mb.idxen = idxen;
-            mb.offen = offen;
-            mb.sync = memory_sync_info(storage_buffer, atomic ? semantic_atomicrmw : semantic_none);
-            mb.cache = native_cache(gfx, atomic ? ac_access_type_atomic : load ? ac_access_type_load : ac_access_type_store, cache);
+            auto set_fields = [&](auto& buf) {
+               buf.offset = offset;
+               buf.idxen = idxen;
+               buf.offen = offen;
+               buf.sync = memory_sync_info(storage_buffer, atomic ? semantic_atomicrmw : semantic_none);
+               buf.cache = native_cache(gfx, atomic ? ac_access_type_atomic : load ? ac_access_type_load : ac_access_type_store, cache);
+            };
+            if (typed) {
+               MTBUF_instruction& mt = in->mtbuf();
+               set_fields(mt);
+               mt.dfmt = dfmt;
+               mt.nfmt = nfmt;
+            } else {
+               set_fields(in->mubuf());
+            }
             block.instructions.emplace_back(in);
             continue;
          }
