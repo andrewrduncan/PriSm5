@@ -1,6 +1,6 @@
 //! Runtime's implementation of the platform guest-memory observer. GPU retirement and
-//! tracking stay here during the M3(b) extraction, leaving the memory manager's host mapping
-//! operations independent of backend state.
+//! tracking stay here during M3(b), so host mapping operations can move behind the platform
+//! interface while existing backend callbacks retain their behavior.
 use ::platform::guestmem::{ChangeKind, MapEvent, UnmapEvent, VmObserver, Vma, VmaKind};
 use parking_lot::Mutex;
 #[cfg(test)]
@@ -87,6 +87,55 @@ impl VmObserver for RuntimeVmObserver {
 
     fn before_map_reuse(&self, base: u64, len: u64, direct: bool, off: u64) {
         mapped_over_gpu_writes(base, len, direct, off);
+    }
+
+    fn before_host_access(&self, base: u64, len: u64) {
+        crate::gpu::resident::release_range(base, len);
+    }
+
+    fn release_held(&self, base: u64, len: u64) {
+        crate::gpu::fe2::c4_release_sync(base, len, false);
+    }
+
+    fn drop_held(&self, base: u64, len: u64) {
+        crate::gpu::fe2::c4_drop_sync(base, len);
+    }
+
+    fn disarm_hosted(&self, base: u64, len: u64) {
+        crate::hosted::disarm(base, len);
+    }
+
+    fn hosted_armed(&self, page: u64) -> bool {
+        crate::hosted::armed(page)
+    }
+
+    fn recover_kernel_io(&self, base: u64, len: u64, into_guest: bool) {
+        if into_guest {
+            crate::gpu::resident::disarm_for_host(base, len);
+        }
+        crate::hostcensus::release(base, len);
+        self.release_held(base, len);
+        self.disarm_hosted(base, len);
+    }
+
+    fn take_written(&self, base: u64, len: u64, out: &mut Vec<u64>) -> Option<()> {
+        crate::gpu::resident::take_written(base, len, out)
+    }
+
+    fn host_wrote_pages(&self, pages: &[u64]) {
+        crate::gpu::zk::cpu_written(pages);
+    }
+
+    fn force_hash_tracking(&self) -> bool {
+        crate::gpu::images::forced_hash_tracking()
+    }
+
+    fn write_epoch(&self) -> u64 {
+        crate::gpu::precache::epoch()
+    }
+
+    fn frame(&self) -> u64 {
+        crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn mapped(&self, event: MapEvent<'_>) {

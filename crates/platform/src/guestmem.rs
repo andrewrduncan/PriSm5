@@ -108,9 +108,32 @@ pub trait VmObserver: Send + Sync {
     fn import_in_use(&self, base: u64, len: u64) -> bool;
 
     /// Legacy physical-reuse diagnostic before mapping section pages. DS_PHYS_WAIT can wait
-    /// here when explicitly enabled, independently of mapping-event delivery. Native memory
+    /// here under the table lock when explicitly enabled, independently of event delivery. Native memory
     /// will retire host resources through backend tickets instead.
     fn before_map_reuse(&self, base: u64, len: u64, direct: bool, off: u64);
+
+    /// Resolve GPU-owned guest pages before the CPU accesses them. Unlike mapping-event
+    /// delivery, this may require readback of already submitted writes.
+    fn before_host_access(&self, base: u64, len: u64);
+
+    /// Release or discard held write-back words at the existing protection-change boundaries.
+    fn release_held(&self, base: u64, len: u64);
+    fn drop_held(&self, base: u64, len: u64);
+
+    fn disarm_hosted(&self, base: u64, len: u64);
+    fn hosted_armed(&self, page: u64) -> bool;
+
+    /// Repair protected/held pages after a kernel copy failed with a memory-access error.
+    fn recover_kernel_io(&self, base: u64, len: u64, into_guest: bool);
+
+    /// Take dirty pages from the runtime's current write-tracking implementation.
+    fn take_written(&self, base: u64, len: u64, out: &mut Vec<u64>) -> Option<()>;
+
+    /// Tell the backend which pages a CPU write-watch take found written.
+    fn host_wrote_pages(&self, pages: &[u64]);
+    fn force_hash_tracking(&self) -> bool;
+    fn write_epoch(&self) -> u64;
+    fn frame(&self) -> u64;
 
     fn mapped(&self, event: MapEvent<'_>);
     fn unmapping(&self, event: MapEvent<'_>);
