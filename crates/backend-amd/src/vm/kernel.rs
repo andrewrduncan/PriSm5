@@ -15,16 +15,24 @@ pub trait SectionFiles: Send + Sync {
     fn size(&self, sec: Section) -> u64;
 }
 
-struct Imported {
-    bo: Bo,
-    kms: u32,
-}
+/// An optional second API's residency reference, owned for exactly as long as
+/// the native chunk. The consumer receives an independent dma-buf fd.
+pub type ResidencyImport = fn(OwnedFd, u64) -> Result<Box<dyn Send>, String>;
 
 /// A chunk imported ahead of use, outside the VM lock (`Importer`), waiting for the table to adopt
 /// it at its first map.
 pub struct Prepared {
     bo: Bo,
     kms: u32,
+    residency: Option<Box<dyn Send>>,
+}
+
+impl Prepared {
+    fn release(self, dev: &Device) {
+        // Release the second API's pin before removing the native pin entry.
+        drop(self.residency);
+        free_bo(dev, self.bo);
+    }
 }
 
 // SAFETY: a libdrm BO handle, used by one owner at a time.
@@ -36,6 +44,7 @@ pub struct Importer {
     dev: Arc<Device>,
     files: Arc<dyn SectionFiles>,
     udmabuf: Arc<OwnedFd>,
+    residency: Option<ResidencyImport>,
 }
 
 /// Section pages imported chunks pin, by BO: (section, offset, length). A leaf lock. The process
@@ -132,6 +141,10 @@ impl Importer {
             return Err(format!("chunk {chunk:?} past the end of its section"));
         }
         let dmabuf = udmabuf(self.udmabuf.as_raw_fd(), memfd, off, len)?;
+        let residency = match self.residency {
+            Some(import) => Some(import(dmabuf.try_clone().map_err(|e| e.to_string())?, len)?),
+            None => None,
+        };
         let mut res = drm::BoImportResult { buf_handle: std::ptr::null_mut(), alloc_size: 0 };
         // SAFETY: valid dma-buf fd and out pointer; the BO keeps its own reference to the buffer.
         let r = unsafe { (self.dev.drm.f.amdgpu_bo_import)(self.dev.dev, drm::HANDLE_DMA_BUF_FD, dmabuf.as_raw_fd() as u32, &mut res) };
@@ -146,7 +159,7 @@ impl Importer {
             return Err(format!("KMS handle of chunk {chunk:?}: {}", drm::errno_text(r)));
         }
         PINNED.lock().unwrap().get_or_insert_with(HashMap::new).insert(res.buf_handle as usize, (chunk.sec, off, len));
-        Ok(Prepared { bo: res.buf_handle, kms })
+        Ok(Prepared { bo: res.buf_handle, kms, residency })
     }
 }
 
@@ -163,7 +176,7 @@ fn udmabuf(dev: RawFd, memfd: RawFd, off: u64, len: u64) -> Result<OwnedFd, Stri
 pub struct DrmKernel {
     dev: Arc<Device>,
     files: Arc<dyn SectionFiles>,
-    bos: HashMap<BoId, Imported>,
+    bos: HashMap<BoId, Prepared>,
     next: BoId,
     /// Bumped whenever the BO set changes; the BO list is rebuilt lazily.
     generation: u64,
@@ -173,6 +186,7 @@ pub struct DrmKernel {
     udmabuf: Arc<OwnedFd>,
     /// Chunks imported ahead (`Importer`), adopted at their first map.
     ready: HashMap<ChunkId, Prepared>,
+    residency: Option<ResidencyImport>,
     /// Chunks whose import ahead failed: the next import of each fails at once (no import under
     /// the VM lock) and forgets it, so a later map asks the worker again.
     failed: std::collections::HashSet<ChunkId>,
@@ -201,30 +215,30 @@ const UDMABUF_FLAGS_CLOEXEC: u32 = 1;
 const GUEST_FLAGS: u64 = drm::PAGE_READABLE | drm::PAGE_WRITEABLE | drm::PAGE_EXECUTABLE;
 
 impl DrmKernel {
-    pub fn new(dev: Arc<Device>, files: Arc<dyn SectionFiles>) -> Result<DrmKernel, String> {
+    pub fn new(dev: Arc<Device>, files: Arc<dyn SectionFiles>, residency: Option<ResidencyImport>) -> Result<DrmKernel, String> {
         // SAFETY: open(2) with a valid path.
         let fd = unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
         if fd < 0 {
             return Err(format!("/dev/udmabuf: {} (load the udmabuf module and give this user access)", std::io::Error::last_os_error()));
         }
         let udmabuf = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
-        Ok(DrmKernel { dev, files, bos: HashMap::new(), next: 0, generation: 0, list: None, old_lists: Vec::new(), udmabuf, ready: HashMap::new(), failed: Default::default(), reserved: Vec::new() })
+        Ok(DrmKernel { dev, files, bos: HashMap::new(), next: 0, generation: 0, list: None, old_lists: Vec::new(), udmabuf, ready: HashMap::new(), residency, failed: Default::default(), reserved: Vec::new() })
     }
 
     pub fn importer(&self) -> Importer {
-        Importer { dev: self.dev.clone(), files: self.files.clone(), udmabuf: self.udmabuf.clone() }
+        Importer { dev: self.dev.clone(), files: self.files.clone(), udmabuf: self.udmabuf.clone(), residency: self.residency }
     }
 
     /// Hands a chunk imported ahead to the kernel; its first map adopts it.
     pub fn adopt(&mut self, chunk: ChunkId, p: Prepared) {
         if let Some(old) = self.ready.insert(chunk, p) {
-            free_bo(&self.dev, old.bo);
+            old.release(&self.dev);
         }
     }
 
     /// Frees a chunk imported ahead that is no longer wanted (imported inline meanwhile).
     pub fn discard(&mut self, p: Prepared) {
-        free_bo(&self.dev, p.bo);
+        p.release(&self.dev);
     }
 
     /// Imported ahead, or its import ahead failed: either way the worker has nothing to do.
@@ -241,7 +255,7 @@ impl DrmKernel {
     pub fn discard_ready(&mut self) -> usize {
         let n = self.ready.len();
         for (_, p) in self.ready.drain() {
-            free_bo(&self.dev, p.bo);
+            p.release(&self.dev);
         }
         self.failed.clear();
         n
@@ -332,7 +346,7 @@ impl Kernel for DrmKernel {
             None => self.importer().prepare(chunk, off, len)?,
         };
         self.next += 1;
-        self.bos.insert(self.next, Imported { bo: p.bo, kms: p.kms });
+        self.bos.insert(self.next, p);
         self.generation += 1;
         Ok(self.next)
     }
@@ -340,7 +354,7 @@ impl Kernel for DrmKernel {
     fn release(&mut self, bo: BoId) {
         if let Some(b) = self.bos.remove(&bo) {
             // No mapping uses it (the table's rule); in-flight submits hold kernel refs.
-            free_bo(&self.dev, b.bo);
+            b.release(&self.dev);
             self.generation += 1;
         }
     }
@@ -362,10 +376,10 @@ impl Drop for DrmKernel {
             unsafe { (self.dev.drm.f.amdgpu_bo_list_destroy_raw)(self.dev.dev, h) };
         }
         for (_, b) in self.bos.drain() {
-            free_bo(&self.dev, b.bo);
+            b.release(&self.dev);
         }
         for (_, p) in self.ready.drain() {
-            free_bo(&self.dev, p.bo);
+            p.release(&self.dev);
         }
         for h in self.reserved.drain(..) {
             unsafe { (self.dev.drm.f.amdgpu_va_range_free)(h) };
