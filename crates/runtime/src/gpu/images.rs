@@ -1266,7 +1266,10 @@ pub fn preimport(t: &Tsharp) {
 /// `Images::target`, from this thread's memo when it holds.
 pub fn target(s: &Surface) -> Result<Target, String> {
     #[cfg(target_os = "linux")]
-    if reserved_surface(s) { return Err("render target reserved by native image work".into()); }
+    if reserved_surface(s) {
+        super::exec::lose_device();
+        return Err("render target reserved by native image work".into());
+    }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ImageLookup);
     let k = surface_key(s);
     if let Some(t) = tls(|m| m.targets.get(&k).copied()) {
@@ -5202,7 +5205,7 @@ impl PreparedNativeSample {
 pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<PreparedNativeSample> {
     use std::sync::atomic::Ordering;
     let c = super::vk::try_ctx()?;
-    if c.sampled_export_size == 0 || c.compute.is_some() || super::vk::image_export::active() || matches!(t.ty, 14 | 15) { return None; }
+    if c.sampled_export_size == 0 || c.compute.is_some() || super::vk::image_export::active() || matches!(t.ty, 14 | 15) || reserved_texture(t) { return None; }
     let key = Images::key_of(t)?;
     let span = guest_size(t)?;
     if key.format.is_depth() || span == 0 { return None; }
@@ -5307,7 +5310,7 @@ pub fn prepare_native_storage_with_dcc(t: &Tsharp, metadata_span: u64) -> Option
 fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>) -> Option<PreparedNativeStorage> {
     use std::sync::atomic::Ordering;
     let c = super::vk::try_ctx()?;
-    if c.storage_export_size == 0 || c.compute.is_some() || super::vk::image_export::active()
+    if c.storage_export_size == 0 || c.compute.is_some() || super::vk::image_export::active() || reserved_texture(t)
         || t.base_level != 0 || t.last_level != 0 || t.max_mip != 0 || t.base_array != 0 {
         return None;
     }
@@ -5683,6 +5686,7 @@ impl std::ops::Deref for DetachedExport {
 /// another surface. The post-submit lease checks the exact binding again.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_dcc_target(s: &Surface) -> Result<Target, String> {
+    if reserved_surface(s) { return Err("DCC target reserved by native image work".into()); }
     with(|im| im.target(s))
 }
 
@@ -10745,6 +10749,8 @@ impl Images {
     /// not loaded: the caller says what it holds. None: the cache holds it in another way (the
     /// GPU's already, an alias, a reload under way); Some(false): no image could be made.
     fn take_for_gpu(&mut self, key: ImageKey, t: &Tsharp) -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        if reserved_texture(t) || lease::key_reserved(&key) { return None; }
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         match self.lookup(&key, true) {
             None => {
@@ -11232,6 +11238,12 @@ impl Images {
     /// GPU buffer writes: fast-clear metadata (`note_meta_writes`) and
     /// GPU-owned images overwritten (`note_overwrites`, the sized writes).
     pub fn note_writes(&mut self, writes: &[(u64, u64)], sized: &[(u64, u64)], marked: &[(u64, u64)]) {
+        #[cfg(target_os = "linux")]
+        if native_image_buffer_writes_conflict(writes) || native_image_buffer_writes_conflict(sized) {
+            crate::error!("Vulkan buffer write aliases an externally owned image");
+            super::exec::lose_device();
+            return;
+        }
         let lookup = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
         if let Some((w, s, g, n)) = &self.last_note {
             if *g == lookup && *n == self.note_gen && w == writes && s == sized {
@@ -11839,7 +11851,10 @@ impl Images {
     /// compatible size, or a texture uploaded from guest memory.
     fn image_for(&mut self, t: &Tsharp, frame: u64, storage: bool) -> Result<ImageKey, String> {
         #[cfg(target_os = "linux")]
-        if reserved_texture(t) { return Err("texture reserved by native image work".into()); }
+        if reserved_texture(t) {
+            super::exec::lose_device();
+            return Err("texture reserved by native image work".into());
+        }
         let key = Self::key_of(t).ok_or_else(|| format!("image format {} unsupported", t.format))?;
         // A texture without its top level (`TOP_OUT`) that the GPU is to write: made again whole
         // below (its top level then uploaded too).
@@ -11849,7 +11864,10 @@ impl Images {
         let timed = || holds_on().then(std::time::Instant::now);
         if let Some((k, how)) = self.lookup(&key, storage) {
             #[cfg(target_os = "linux")]
-            if lease::key_reserved(&k) { return Err("texture alias reserved by native image work".into()); }
+            if lease::key_reserved(&k) {
+                super::exec::lose_device();
+                return Err("texture alias reserved by native image work".into());
+            }
             if how == "exact" && !self.map[&k].gpu_written {
                 let ts = timed();
                 self.refresh(key, t, frame)?;
@@ -13430,7 +13448,10 @@ impl Images {
     /// a new zero-filled image. Marked GPU-written.
     fn surface_image(&mut self, s: &Surface) -> Result<ImageKey, String> {
         #[cfg(target_os = "linux")]
-        if reserved_surface(s) { return Err("surface reserved by native image work".into()); }
+        if reserved_surface(s) {
+            super::exec::lose_device();
+            return Err("surface reserved by native image work".into());
+        }
         let key = ImageKey { base: s.base, format: s.format, width: s.width, height: s.height, layers: s.layers.max(1), levels: s.levels.max(1), ty3d: s.ty3d, cube: false };
         let k = if self.map.contains_key(&key) {
             key
@@ -13888,6 +13909,12 @@ impl Images {
     /// it changes its display mode, and the larger image of the old size
     /// stays at the address, no longer drawn), else the largest.
     pub fn rendered_at(&self, base: u64, size: Option<(u32, u32)>) -> Option<(hal::Image, hal::Format, u32, u32)> {
+        #[cfg(target_os = "linux")]
+        if lease::base_reserved(base) {
+            crate::error!("presentation reached an externally owned image");
+            super::exec::lose_device();
+            return None;
+        }
         let at = || self.map.values().filter(|i| i.key.base == base && i.gpu_written && !is_depth(i.key.format));
         let area = |i: &&Image| i.key.width as u64 * i.key.height as u64;
         size.and_then(|(w, h)| at().filter(|i| (i.key.width, i.key.height) == (w, h)).max_by_key(area))
@@ -14008,6 +14035,8 @@ impl Images {
     /// Read an existing cache incarnation only: observing a draw must not create a new
     /// target, upload guest bytes or change alias ownership. Return the actual selected key.
     pub fn diagnostic_read(&mut self, wanted: ImageKey, level: u32, slice: u32, attachment: bool, storage: bool) -> Result<(ImageKey, Vec<u8>), String> {
+        #[cfg(target_os = "linux")]
+        if lease::key_reserved(&wanted) || lease::base_reserved(wanted.base) { return Err("image reserved by native work".into()); }
         let key = if attachment {
             if self.map.contains_key(&wanted) { Some(wanted) } else { self.alias(&wanted, false) }
         } else { self.lookup(&wanted, storage).map(|(k, _)| k) }.ok_or("no cached image (not created/uploaded yet)")?;
