@@ -5201,6 +5201,43 @@ pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<P
     })
 }
 
+/// Exact whole mip-0 storage view for a previously GPU-owned R32_UINT array.
+/// Preparing it does not announce a GPU write; only successful handback does.
+#[cfg(target_os = "linux")]
+pub struct PreparedNativeStorage(PreparedNativeSample);
+
+#[cfg(target_os = "linux")]
+pub fn prepare_native_storage(t: &Tsharp) -> Option<PreparedNativeStorage> {
+    use std::sync::atomic::Ordering;
+    let c = super::vk::try_ctx()?;
+    if c.storage_export_size == 0 || c.compute.is_some() || super::vk::image_export::active()
+        || t.ty != 13 || t.base_level != 0 || t.last_level != 0 || t.max_mip != 0 || t.base_array != 0 {
+        return None;
+    }
+    let key = Images::key_of(t)?;
+    let span = guest_size(t)?;
+    let repage = crate::mem::repage_seq();
+    with(|im| {
+        let original = im.map.get(&key)?;
+        if !native_storage_current(original) || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) { return None; }
+        let original_image = original.image;
+        let (view, image, _) = im.view_full_mode(t, true, super::FRAMES.load(Ordering::Relaxed), Some(hal::ViewDim::D2Array), None, false).ok()?;
+        let img = im.map.get(&key)?;
+        if image != original_image || image != img.image || !native_storage_current(img) || dropped(&key) != 0 { return None; }
+        let view_key = img.views.iter().find(|(k, v)| **v == view && **k == (key.format, hal::ViewDim::D2Array, 0, 1, 0, 4, [4, 5, 6, 7], 1)).map(|(k, _)| *k)?;
+        let id = img.mem.export_id()?;
+        Some(PreparedNativeStorage(PreparedNativeSample { key, view, view_key, id, span: span.max(img.span), repage, source: None }))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn native_storage_current(img: &Image) -> bool {
+    let k = img.key;
+    k.format == hal::Format::R32_UINT && !k.ty3d && !k.cube && k.levels == 1 && k.layers == 4
+        && img.gpu_written && !img.overwritten && img.source.is_none() && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+        && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0 && img.mip_gens.len() <= 1
+}
+
 #[cfg(target_os = "linux")]
 fn native_sample_current(img: &Image) -> bool {
     !img.overwritten && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
@@ -5273,6 +5310,9 @@ pub struct Export {
     pub ready: (std::os::fd::OwnedFd, u64),
     pub sampled_backings: Vec<super::vk::image_export::SampledBacking>,
     pub sampled_views: Vec<NativeSampledView>,
+    pub storage_backings: Vec<super::vk::image_export::SampledBacking>,
+    pub storage_views: Vec<NativeSampledView>,
+    storage: Vec<SampledLease>,
     pub depth: Option<NativeDepthExport>,
     depth_lease: Option<DepthLease>,
     sampled: Vec<SampledLease>,
@@ -5344,7 +5384,7 @@ pub unsafe fn export_with_span(guest_va: u64, guest_span: u64) -> Option<Export>
 /// imports until the handback completes. Keep the lease on this thread.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample]) -> Option<Export> {
-    unsafe { export_draw_inner(guest_va, guest_span, samples, None, None) }
+    unsafe { export_draw_inner(guest_va, guest_span, samples, &[], None, None) }
 }
 
 /// As export_draw, with an optional single-layer depth/stencil target sharing the transaction.
@@ -5354,7 +5394,7 @@ pub unsafe fn export_draw(guest_va: u64, guest_span: u64, samples: &[PreparedNat
 /// The native side must validate the exported BO's plain depth layout and both plane offsets.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], depth_request: Option<NativeDepthRequest>) -> Option<Export> {
-    unsafe { export_draw_inner(guest_va, guest_span, samples, depth_request, None) }
+    unsafe { export_draw_inner(guest_va, guest_span, samples, &[], depth_request, None) }
 }
 
 /// Like export_draw, but the caller has sealed all earlier work and proven its final
@@ -5366,7 +5406,7 @@ pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[
 /// new Vulkan recording or submission may start until cancel/native_wrote completes.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_queued(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], submitted_point: u64) -> Option<Export> {
-    unsafe { export_draw_inner(guest_va, guest_span, samples, None, Some(submitted_point)) }
+    unsafe { export_draw_inner(guest_va, guest_span, samples, &[], None, Some(submitted_point)) }
 }
 
 /// Queued release with optional depth/stencil sharing the same ownership transaction.
@@ -5376,11 +5416,32 @@ pub unsafe fn export_draw_queued(guest_va: u64, guest_span: u64, samples: &[Prep
 /// export_draw_with_depth, including the full guest depth and stencil ranges.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_with_depth_queued(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], depth_request: Option<NativeDepthRequest>, submitted_point: u64) -> Option<Export> {
-    unsafe { export_draw_inner(guest_va, guest_span, samples, depth_request, Some(submitted_point)) }
+    unsafe { export_draw_inner(guest_va, guest_span, samples, &[], depth_request, Some(submitted_point)) }
+}
+
+/// As export_draw_with_depth, with the exact previously prepared writable arrays.
+/// Their backing ownership is transferred with the other images, and the native
+/// writer's mip generation is updated only after the acquire completes.
+///
+/// # Safety
+/// Exclude translated access and remaps over all leased guest ranges. The native
+/// program must use the actual storage descriptors with only proved address relocation.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_with_storage(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, storage_requests, depth_request, None) }
+}
+
+/// The storage handoff using an already submitted main-queue batch point.
+///
+/// # Safety
+/// Both export_draw_with_storage and export_draw_queued contracts apply.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_with_storage_queued(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, submitted_point: u64) -> Option<Export> {
+    unsafe { export_draw_inner(guest_va, guest_span, samples, storage_requests, depth_request, Some(submitted_point)) }
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Option<Export> {
+unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Option<Export> {
     use std::sync::atomic::Ordering;
     use hal::Backend;
     let c = super::vk::try_ctx()?;
@@ -5469,6 +5530,39 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         tex.used.stamp(super::FRAMES.load(Ordering::Relaxed));
         sampled_views.push(NativeSampledView { backing: index, descriptor: desc, allocation_descriptor });
     }
+    let mut storage_backings = Vec::new();
+    let mut storage_views = Vec::new();
+    let mut storage: Vec<SampledLease> = Vec::new();
+    let mut storage_ids = HashMap::default();
+    for PreparedNativeStorage(request) in storage_requests {
+        let tex = im.map.get(&request.key)?;
+        let sample_span = tex.span.max(request.span);
+        if tex.mem.export_id() != Some(request.id) || !native_storage_current(tex)
+            || im.refreshing.contains_key(&request.key) || im.pending_clears.contains_key(&request.key)
+            || tex.views.get(&request.view_key) != Some(&request.view)
+            || native_overlap(request.key.base, sample_span, key.base, span)
+            || sampled.iter().any(|s| native_overlap(request.key.base, sample_span, s.key.base, s.span))
+            || im.map.values().any(|i| i.key != request.key && i.gpu_written && native_overlap(i.key.base, i.span.max(i.bytes), request.key.base, sample_span))
+            || crate::mem::repaged_since(request.key.base, request.key.base.saturating_add(sample_span), request.repage) {
+            return None;
+        }
+        let descriptor = super::vk::image_export::storage_descriptor(c, request.view)?;
+        // Whole, mip-zero storage view: the exact plain descriptor is also its allocation view.
+        super::vk::image_export::descriptor_address(&descriptor)?;
+        let index = if let Some(&i) = storage_ids.get(&request.id) {
+            i
+        } else {
+            if ranges.iter().any(|r| r.image == tex.image) { return None; }
+            let i = storage_backings.len();
+            storage_backings.push(super::vk::image_export::sampled_backing(c, tex.mem)?);
+            storage_ids.insert(request.id, i);
+            storage.push(SampledLease { key: request.key, span: sample_span, repage: request.repage });
+            ranges.push(super::vk::image_export::ExternalRange::colour(tex.image, 1, 4));
+            i
+        };
+        tex.used.stamp(super::FRAMES.load(Ordering::Relaxed));
+        storage_views.push(NativeSampledView { backing: index, allocation_descriptor: descriptor.clone(), descriptor });
+    }
     let (depth, depth_lease) = if let Some(mut request) = depth_request {
         let depth_key = im.by_base.get(&request.depth_base)?.iter().copied().filter(|k| is_depth(k.format)).collect::<Vec<_>>();
         if depth_key.len() != 1 || request.depth_span == 0 { return None; }
@@ -5489,7 +5583,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
             || (stencil && native_overlap(base, bytes, request.stencil_base, request.stencil_span));
         if (stencil && native_overlap(request.depth_base, request.depth_span, request.stencil_base, request.stencil_span))
             || overlaps(key.base, span)
-            || sampled.iter().any(|s| overlaps(s.key.base, s.span))
+            || sampled.iter().chain(storage.iter()).any(|s| overlaps(s.key.base, s.span))
             || ranges.iter().any(|r| r.image == img.image) { return None; }
         let backed = super::vk::image_export::sampled_backing(c, img.mem)?;
         let descriptor = |aspect| {
@@ -5540,7 +5634,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         }
     };
     super::vk::image_export::note_export();
-    Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, key, span, repage, finished: false })
+    Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, key, span, repage, finished: false })
 }
 
 /// Outcome of a completed native write. In either case the external acquire is finished.
@@ -5564,7 +5658,7 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
         return Err("native DCC metadata mapping changed during handoff".into());
     }
     let color_changed = lease.mapping_changed();
-    if lease.depth_lease.is_none() && color_changed {
+    if lease.depth_lease.is_none() && lease.storage.is_empty() && color_changed {
         lease.discard();
         return Ok(NativeWriteOutcome::Discarded);
     }
@@ -5577,6 +5671,21 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
             mark_native_written(im, depth.key, lease.depth.as_ref().unwrap().backing.id)?;
         }
     }
+    let mut storage_changed = false;
+    for (storage, backing) in lease.storage.iter().zip(&lease.storage_backings) {
+        if crate::mem::repaged_since(storage.key.base, storage.key.base.saturating_add(storage.span), storage.repage) {
+            storage_changed = true;
+            if let Some((img, _, _)) = im.drop_image(&storage.key) { super::exec::bury_images(vec![img]); }
+        } else {
+            mark_native_written(im, storage.key, backing.id)?;
+            im.write_seq += 1;
+            let generation = im.write_seq;
+            let img = im.map.get_mut(&storage.key).unwrap();
+            img.write_gen = generation;
+            img.mip_gens.resize(1, 0);
+            img.mip_gens[0] = generation;
+        }
+    }
     if color_changed {
         if let Some((img, _, _)) = im.drop_image(&lease.key) { super::exec::bury_images(vec![img]); }
     } else {
@@ -5586,7 +5695,7 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
     super::vk::image_export::note_native_write();
     // Replaying the whole draw after just one attachment was discarded could blend or
     // update depth twice. The caller holds the mapping exclusion; a violation is fatal.
-    if lease.depth_lease.is_some() && (color_changed || depth_changed) {
+    if (lease.depth_lease.is_some() || !lease.storage.is_empty()) && (color_changed || depth_changed || storage_changed) {
         return Err("native multi-attachment write lost a guest mapping".into());
     }
     lease.finished = true;
@@ -5686,6 +5795,13 @@ impl Export {
     pub unsafe fn cancel(mut self) -> Result<(), String> {
         self.acquire(self.ready.0.try_clone().map_err(|e| e.to_string())?, self.ready.1)?;
         self.discard_remapped_samples();
+        if let Some(im) = self.cache.as_mut() {
+            for storage in &self.storage {
+                if crate::mem::repaged_since(storage.key.base, storage.key.base.saturating_add(storage.span), storage.repage) {
+                    if let Some((img, _, _)) = im.drop_image(&storage.key) { super::exec::bury_images(vec![img]); }
+                }
+            }
+        }
         if self.depth_mapping_changed() {
             if let (Some(im), Some(depth)) = (self.cache.as_mut(), self.depth_lease.as_ref()) {
                 if let Some((img, _, _)) = im.drop_image(&depth.key) { super::exec::bury_images(vec![img]); }
@@ -13743,7 +13859,11 @@ impl Images {
     }
 
     fn view_full(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>, format: Option<hal::Format>) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
-        if storage {
+        self.view_full_mode(t, storage, frame, want, format, storage)
+    }
+
+    fn view_full_mode(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>, format: Option<hal::Format>, mark_storage: bool) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
+        if mark_storage {
             // DS_TRACE_IMAGE_WRITERS=<hex base> or <w>x<h>x<depth>: each
             // shader that binds such an image for writing, once.
             static WATCH: std::sync::OnceLock<Option<(u64, [u32; 3])>> = std::sync::OnceLock::new();
@@ -13835,22 +13955,22 @@ impl Images {
         // Part of the view key: the same image is bound with other clamps as its mips stream in.)
         let min_lod = if storage { 0 } else { t.min_lod };
         let vkey = (fmt, vt, t.base_level, levels.saturating_sub(t.base_level).max(1), base_layer, layer_count, swz, (storage as u32) | (stencil as u32) << 1 | (min_lod << 8));
-        if storage {
+        if mark_storage {
             self.write_seq += 1;
         }
         let seq = self.write_seq;
         let place = if self.placed.is_empty() && self.copied.is_empty() { None } else { self.place_of(&key, storage) };
-        if storage && self.newer_depth(&key).is_some() {
+        if mark_storage && self.newer_depth(&key).is_some() {
             // (Reads are of this view again, until the depth image takes these writes.)
             depth_side_changed(key.base);
         }
-        if storage && matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) && self.depth_feeds.insert(key.base) {
+        if mark_storage && matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) && self.depth_feeds.insert(key.base) {
             // A possible compute view of a depth plane: memos of
             // `depth_copies_possible` see it from now on.
             LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         let img = self.map.get_mut(&key).unwrap();
-        if storage {
+        if mark_storage {
             img.write_gen = seq;
             img.used.stamp_drawn(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             let m = t.base_level as usize;
@@ -14687,6 +14807,70 @@ mod export_lease_tests {
         unsafe { c.device.destroy_semaphore(blocker, None) };
         assert!(submitted_outstanding && refused);
         assert!(effect.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    fn storage_fixture(base: u64, width: u32, height: u32) -> (ImageKey, Tsharp) {
+        let surface = Surface { base, format: hal::Format::R32_UINT, width, height, layers: 4, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let key = with(|im| im.surface_image(&surface)).unwrap();
+        let mut tex = Tsharp::decode(&[0; 8]);
+        tex.base = base;
+        tex.format = 20;
+        tex.ty = 13;
+        tex.width = width;
+        tex.height = height;
+        tex.depth = 4;
+        tex.sw_mode = 27;
+        tex.dst_sel = 0xfac;
+        assert_eq!(Images::key_of(&tex), Some(key));
+        (key, tex)
+    }
+
+    #[test]
+    #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn storage_array_handoff_marks_writes_only_after_completion() {
+        let color = prepare();
+        for (base, width, height) in [(0x7d00_0000, 64, 64), (0x8d00_0000, 2560, 1440)] {
+            let (key, tex) = storage_fixture(base, width, height);
+            let before = with(|im| im.map[&key].write_gen);
+            let requests = [prepare_native_storage(&tex).unwrap(), prepare_native_storage(&tex).unwrap()];
+            assert_eq!(with(|im| im.map[&key].write_gen), before);
+            assert!(unsafe { export_draw_with_storage(color, base - color + crate::mem::PAGE, &[], &requests, None) }.is_none(), "attachment feedback");
+            let lease = unsafe { export_draw_with_storage(color, crate::mem::PAGE, &[], &requests, None) }.unwrap();
+            assert_eq!(lease.storage_backings.len(), 1);
+            assert_eq!(lease.storage_views.len(), 2);
+            assert_eq!(lease.storage_views[0].descriptor, lease.storage_views[1].descriptor);
+            eprintln!("native storage array {width}x{height} descriptor {:02x?}, size {}", lease.storage_views[0].descriptor, lease.storage_backings[0].size);
+            unsafe { lease.cancel() }.unwrap();
+            assert_eq!(with(|im| im.map[&key].write_gen), before);
+            let lease = unsafe { export_draw_with_storage(color, crate::mem::PAGE, &[], &requests, None) }.unwrap();
+            let ready = lease.ready.0.try_clone().unwrap();
+            let point = lease.ready.1;
+            assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
+            with(|im| {
+                assert!(im.map[&key].write_gen > before);
+                assert_eq!(im.map[&key].mip_gens, [im.map[&key].write_gen]);
+            });
+            let lease = unsafe { export_draw_with_storage(color, crate::mem::PAGE, &[], &requests, None) }.unwrap();
+            ::platform::guestmem::repaged(base + crate::mem::PAGE, crate::mem::PAGE);
+            unsafe { lease.cancel() }.unwrap();
+            assert!(IMAGES.lock().as_ref().unwrap().map.get(&key).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; deliberate fatal remap, run individually under GPU lock"]
+    fn storage_array_remap_stops_partial_draw_replay() {
+        let color = prepare();
+        let (key, tex) = storage_fixture(0x7d00_0000, 64, 64);
+        let requests = [prepare_native_storage(&tex).unwrap()];
+        let lease = unsafe { export_draw_with_storage(color, crate::mem::PAGE, &[], &requests, None) }.unwrap();
+        ::platform::guestmem::repaged(tex.base + crate::mem::PAGE, crate::mem::PAGE);
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        assert!(native_wrote(lease, ready, point).is_err());
+        assert!(super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!super::super::vk::image_export::active());
+        assert!(IMAGES.lock().as_ref().unwrap().map.get(&key).is_none());
     }
 
 }
