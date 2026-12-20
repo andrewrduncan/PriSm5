@@ -16,20 +16,86 @@ use std::sync::Arc;
 
 struct Host;
 
+/// Runs `f` holding the guest mapping table, so nothing is unmapped while it reads. The table is
+/// taken with `try` (a caller that holds it already, or a lock order this does not know, makes
+/// the read fail after 100 ms, which refuses the work, rather than deadlock).
+fn guarded<R>(f: impl FnOnce(&crate::mem::MappingRead) -> Option<R>) -> Option<R> {
+    let t0 = std::time::Instant::now();
+    loop {
+        if let Some(table) = crate::mem::try_mapping_read() {
+            return f(&table);
+        }
+        if t0.elapsed() > std::time::Duration::from_millis(100) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| crate::warn!("native backend: guest mapping table busy for 100 ms; a guest read failed"));
+            return None;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Whether `[a, a + len)` is covered by CPU-readable guest mappings (the table held).
+fn covered(table: &crate::mem::MappingRead, a: u64, len: u64) -> bool {
+    let Some(end) = a.checked_add(len) else { return false };
+    let mut at = a;
+    while at < end {
+        let Some(v) = table.find(at) else { return false };
+        if v.kind == platform::guestmem::VmaKind::Reserved || v.prot & crate::mem::PROT_CPU_READ == 0 {
+            return false;
+        }
+        at = v.start + v.size;
+    }
+    true
+}
+
+/// s_endpgm.
+const ENDPGM: u32 = 0xBF81_0000;
+/// The longest program looked for without a registered size.
+const PROGRAM_MAX: u64 = 0x10000;
+
 impl NativeHost for Host {
     fn read_u32(&self, va: u64) -> Option<u32> {
-        // (The GPU or the title may be writing it.)
-        crate::gpu::cp::guest_readable(va, 4).then(|| unsafe { std::ptr::read_volatile(va as *const u32) })
+        if va % 4 != 0 {
+            return None;
+        }
+        guarded(|table| {
+            // SAFETY: an aligned dword in a CPU-readable guest mapping, kept by the table's lock.
+            // (Volatile: the GPU or the title may be writing it.)
+            covered(table, va, 4).then(|| unsafe { std::ptr::read_volatile(va as *const u32) })
+        })
     }
 
     fn program(&self, code_base: u64) -> Option<Arc<[u32]>> {
-        let size = crate::hle::libs::agc::shader_code_size(code_base).unwrap_or_else(|| crate::gpu::capture::scan_to_endpgm(code_base));
-        if size < 4 || !crate::gpu::cp::guest_readable(code_base, size as u64) {
+        if code_base % 4 != 0 {
             return None;
         }
-        // SAFETY: readable guest memory, checked above.
-        let b = unsafe { std::slice::from_raw_parts(code_base as *const u8, size & !3) };
-        Some(b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+        // (The size registry's lock before the mapping table's, never inside it.)
+        let size = crate::hle::libs::agc::shader_code_size(code_base).map(|s| s as u64 & !3);
+        guarded(|table| {
+            let read = |i: u64| unsafe { std::ptr::read_volatile((code_base + 4 * i) as *const u32) };
+            match size {
+                Some(n) if n >= 4 && n <= 16 * PROGRAM_MAX => {
+                    // SAFETY: inside CPU-readable mappings, checked under the table's lock.
+                    covered(table, code_base, n).then(|| (0..n / 4).map(read).collect())
+                }
+                Some(_) => None,
+                None => {
+                    let mut words = Vec::new();
+                    for i in 0..PROGRAM_MAX / 4 {
+                        if !covered(table, code_base + 4 * i, 4) {
+                            return None;
+                        }
+                        // SAFETY: checked just above, under the table's lock.
+                        let w = read(i);
+                        words.push(w);
+                        if w == ENDPGM {
+                            return Some(words.into());
+                        }
+                    }
+                    None
+                }
+            }
+        })
     }
 
     fn present(&self, flip: &FlipItem) -> PresentResult {
@@ -51,8 +117,13 @@ impl NativeHost for Host {
 
     fn refuse(&self, reason: &str) -> ! {
         let title = crate::hle::libs::savedata::title_id();
-        crate::error!("DS_BACKEND=native: {title} needs what the native backend cannot run: {reason}. Run with DS_BACKEND=vulkan.");
-        eprintln!("DS_BACKEND=native: {title} needs what the native backend cannot run: {reason}. Run with DS_BACKEND=vulkan.");
+        let next = if std::env::var("DS_BACKEND").ok().as_deref() == Some("auto") {
+            "DS_BACKEND=auto uses Vulkan for it from the next start: run it again"
+        } else {
+            "Run with DS_BACKEND=vulkan (or auto)"
+        };
+        crate::error!("native backend: {title} needs what it cannot run: {reason}. The run stops. {next}.");
+        eprintln!("native backend: {title} needs what it cannot run: {reason}. The run stops. {next}.");
         record_refusal(&title, reason);
         let mut s = String::new();
         super::active().status(&mut s);
@@ -63,13 +134,20 @@ impl NativeHost for Host {
     }
 }
 
-/// `<program store>/refused-titles.txt`: title, bridge build id, reason, one per line.
+/// `<program store>/refused-titles.txt`: title, build (this binary and the ACO bridge), reason,
+/// one per line. A new prism5 build or bridge tries the title natively again.
 fn refusals() -> Option<std::path::PathBuf> {
     Store::default_dir().map(|d| d.join("refused-titles.txt"))
 }
 
 fn bridge_id() -> String {
-    backend_amd::program::aco::bridge().map(|b| b.build_id.clone()).unwrap_or_default()
+    let bridge = backend_amd::program::aco::bridge().map(|b| b.build_id.clone()).unwrap_or_default();
+    // The binary by size and modification time: the engine and re-encoder that refused.
+    let exe = std::env::current_exe().and_then(std::fs::metadata).map(|m| {
+        let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        format!("{:x}-{t:x}", m.len())
+    });
+    format!("{}+{bridge}", exe.unwrap_or_default())
 }
 
 fn record_refusal(title: &str, reason: &str) {
@@ -98,14 +176,19 @@ fn open() -> Result<NativeBackend, String> {
     }
     // Chunk imports pin section pages: shut out `give_back` while they do.
     backend_amd::vm::kernel::set_pin_guard(crate::gpu::vk::hostmem::dmabuf::with_pinning);
-    let mut last = String::from("no AMD render node held by the Vulkan device");
-    for minor in 128..136 {
-        match NativeBackend::open(minor, Arc::new(crate::native_vm::Sections), (crate::mem::GUEST_BASE, crate::mem::GUEST_END), Arc::new(Host)) {
-            Ok(b) => return Ok(b),
-            Err(e) => last = format!("renderD{minor}: {e}"),
-        }
+    // The render node of the device Vulkan chose (several AMD GPUs: the same one, or the VM
+    // and buffers would not be shared).
+    use ash::vk;
+    let c = crate::gpu::vk::try_ctx().ok_or("the Vulkan device is not open")?;
+    let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
+    // SAFETY: the context's live instance and physical device.
+    unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut props) };
+    if drm.has_render == vk::FALSE {
+        return Err("the Vulkan device has no DRM render node".into());
     }
-    Err(last)
+    let minor = drm.render_minor;
+    NativeBackend::open(minor, Arc::new(crate::native_vm::Sections), (crate::mem::GUEST_BASE, crate::mem::GUEST_END), Arc::new(Host)).map_err(|e| format!("renderD{minor}: {e}"))
 }
 
 /// Selects the process's backend (after the Vulkan device exists, before the title's GPU work).

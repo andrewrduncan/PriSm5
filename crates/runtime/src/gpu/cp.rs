@@ -8056,13 +8056,18 @@ impl Cp {
                 let args_checked = self.args_checked.take();
                 // DS_NATIVE_GFX: census/shadow draws; replace mode hands back a draw to run
                 // natively instead (not predicated draws): the translated queue is flushed first.
-                let native = if super::native_gfx::on() && h & 1 == 0 { super::native_gfx::draw(self, args.as_ref()) } else { None };
-                let replaced = native.is_some_and(|d| {
-                    if let Some(e) = self.exec.as_mut() {
-                        e.flush();
-                    }
-                    crate::native_vm::gfx_shadow::replace(d)
-                });
+                #[cfg(target_os = "linux")]
+                let replaced = {
+                    let native = if super::native_gfx::on() && h & 1 == 0 { super::native_gfx::draw(self, args.as_ref()) } else { None };
+                    native.is_some_and(|d| {
+                        if let Some(e) = self.exec.as_mut() {
+                            e.flush();
+                        }
+                        crate::native_vm::gfx_shadow::replace(d)
+                    })
+                };
+                #[cfg(not(target_os = "linux"))]
+                let replaced = false;
                 match args {
                     Some(_) if replaced => {}
                     Some(a) => {

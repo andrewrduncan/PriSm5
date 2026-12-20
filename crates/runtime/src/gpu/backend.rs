@@ -49,6 +49,33 @@ pub fn active() -> &'static dyn Backend {
     }
 }
 
+/// The backend another than Vulkan when one was selected (`on_backend!`).
+#[inline]
+pub fn installed() -> Option<&'static dyn Backend> {
+    ACTIVE.get().copied()
+}
+
+/// The Vulkan backend as its own type: calls on it are direct (`on_backend!`).
+#[inline]
+pub fn vulkan() -> &'static VulkanBackend {
+    &VULKAN
+}
+
+/// `on_backend!(b => b.host_wrote(r))`: the call on the process's backend, with the default
+/// (Vulkan) called directly rather than through the trait object, for hot call sites.
+macro_rules! on_backend {
+    ($b:ident => $e:expr) => {
+        match $crate::gpu::backend::installed() {
+            Some($b) => $e,
+            None => {
+                let $b = $crate::gpu::backend::vulkan();
+                $e
+            }
+        }
+    };
+}
+pub(crate) use on_backend;
+
 /// Whether the native backend runs this process.
 pub fn native() -> bool {
     ACTIVE.get().is_some_and(|b| b.caps().backend == BackendKind::Native)
