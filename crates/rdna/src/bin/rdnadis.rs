@@ -86,6 +86,7 @@ fn main() {
     // --common-sampler <file> <out> <hex address> gfx11|gfx12 <pc>... [--reserved=<hex mask>]
     // --common-image <file> <out> <hex address> [gfx11|gfx12] <pc:decimal format[:s]>... [--reserved=MASK]
     // Linear T# conversions (gfx11 default); :s also converts the sampler at that PC.
+    // Optional v:pc:decimal_format arguments convert V# uses in the same rewrite.
     if files.first().is_some_and(|f| matches!(f.as_str(), "--common" | "--common-vsharp" | "--common-sampler" | "--common-image")) && files.len() >= 3 {
         // Historical diagnostic invocations use the fixture mode 0xc0. Production code
         // must pass actual PGM_RSRC1.FLOAT_MODE to the library.
@@ -148,6 +149,7 @@ fn main() {
                 &code, &opts, &[], &samplers, reserved,
             )
         } else if files[0] == "--common-image" {
+            let mut buffers = Vec::new();
             let mut images = Vec::new();
             let mut samplers = Vec::new();
             let mut reserved = 0;
@@ -161,10 +163,16 @@ fn main() {
                     reserved = u128::from_str_radix(mask.trim_start_matches("0x"), 16).expect("hex SGPR mask");
                     continue;
                 }
-                let mut fields = arg.split(':');
+                let buffer = arg.strip_prefix("v:");
+                let mut fields = buffer.unwrap_or(arg).split(':');
                 let pc = fields.next().expect("hex pc");
                 let pc = u32::from_str_radix(pc.trim_start_matches("0x"), 16).expect("hex pc");
                 let guest_format = fields.next().expect("guest format").parse().expect("decimal guest format");
+                if buffer.is_some() {
+                    assert!(fields.next().is_none(), "expected v:pc:format");
+                    buffers.push(rdna::reenc::VsharpUse { pc, guest_format: Some(u8::try_from(guest_format).expect("V# format fits in u8")) });
+                    continue;
+                }
                 if let Some(sampler) = fields.next() {
                     assert_eq!(sampler, "s", "expected pc:format[:s]");
                     samplers.push(rdna::reenc::SamplerUse { pc, host });
@@ -174,7 +182,7 @@ fn main() {
             }
             assert!(!images.is_empty(), "at least one T# shim PC required");
             rdna::reenc::common_subset_with_image_uses(
-                &code, &opts, &[], &samplers, &images, reserved,
+                &code, &opts, &buffers, &samplers, &images, reserved,
             )
         } else {
             rdna::reenc::common_subset_with(&code, &opts)
