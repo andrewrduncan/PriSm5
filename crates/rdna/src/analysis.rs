@@ -569,9 +569,12 @@ pub struct ScalarLoad {
     pub dwords: u32,
 }
 
-/// The pseudo user SGPR index of the user-data address a merged stage starts with in s[0:1]
-/// (`Prov::User(USER_ADDR)`, `USER_ADDR + 1`): loads through it are `Plan::user_reloads`.
-pub const USER_ADDR: u16 = 0x7FF0;
+/// The user words holding the user-data address a merged stage starts with in s[0:1]
+/// (SPI_SHADER_USER_DATA_ADDR_LO/HI of its stage): `Prov::User(USER_ADDR)`, `USER_ADDR + 1`,
+/// after the 32 user SGPR words. A fused pair's back half loads its own user SGPRs through it
+/// (Gran Turismo 7: a table pointer and the driver's ring table); the runtime gives the two
+/// words there in the user words it resolves loads with.
+pub const USER_ADDR: u16 = 32;
 
 #[derive(Default, Clone, Debug)]
 pub struct Plan {
@@ -581,10 +584,6 @@ pub struct Plan {
     pub loads: Vec<ScalarLoad>,
     /// Instruction pc -> index into `loads` for s_load_dword* instructions.
     pub inst_load: HashMap<u32, usize>,
-    /// s_load_dword* instructions that read the stage's own user SGPRs back through the
-    /// user-data address a merged stage starts with in s[0:1] ([`USER_ADDR`]): pc -> the first
-    /// user SGPR read.
-    pub user_reloads: HashMap<u32, u32>,
     /// The program is a front half joined with its back half (`pcflow::joined`).
     pub joined: bool,
     /// Problems found (unresolvable descriptors etc.).
@@ -2555,19 +2554,6 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             let off_expr = off_expr.filter(|e| name.starts_with("s_buffer") || e.record().is_none());
             if name.starts_with("s_load") {
                 match (st.ptr(ins.smem_sbase()), off) {
-                    (Some((Ptr::User(USER_ADDR), 0)), Some(o)) if o % 4 == 0 => {
-                        // The user SGPRs read back (`Plan::user_reloads`).
-                        plan.user_reloads.insert(ins.pc, o / 4);
-                        for k in 0..n {
-                            let u = o / 4 + k;
-                            st.set(d + k as u16, if u < 32 { Prov::User(u as u16) } else { Prov::Unknown });
-                        }
-                    }
-                    (Some((Ptr::User(USER_ADDR), _)), _) => {
-                        for k in 0..n {
-                            st.set(d + k as u16, Prov::Unknown);
-                        }
-                    }
                     (Some((p, bias)), Some(o)) if !force.contains(&ins.pc) => {
                         let o = o.wrapping_add(bias);
                         let idx = plan.loads.iter().position(|l| l.ptr == p && l.offset == o && l.dwords == n).unwrap_or_else(|| {
@@ -3241,29 +3227,29 @@ mod tests {
     }
 
     /// A joined pair's back half reloads its user SGPRs through the user-data address in s[0:1]
-    /// after its front half reused their registers: the reload gives the user SGPRs, whether the
-    /// jump became a branch (near) or stayed (far). Nothing of it for programs that are not joined
+    /// after its front half reused their registers: a load through the two user words after the
+    /// 32 user SGPRs (`USER_ADDR`), whether the jump became a branch (near) or stayed (far). Nothing of it for programs that are not joined
     /// pairs: a merged stage alone, or both halves listed without the mark, are analyzed as before.
     #[test]
     fn a_joined_back_half_reloads_its_user_sgprs() {
         // front: s_mov_b32 s8, 0; s_setpc_b64 s[6:7]; back: s_load_dwordx4 s[8:11], s[0:1], 0x0;
         // buffer_load_dword v1, v0, s[8:11], 0 offen; s_endpgm
+        let reloads = |p: &Plan| p.resources.iter().any(|r| r.dwords[0] == Prov::Mem(Ptr::User(USER_ADDR), 0) && r.dwords[3] == Prov::Mem(Ptr::User(USER_ADDR), 12));
         let front = crate::decode_program(&[0xbe88_0380, 0xbe80_2006]).unwrap();
         assert_eq!(front[1].name(), Some("s_setpc_b64"));
         let back = crate::decode_program(&[0xf408_0200, 0xfa00_0000, 0xe030_1000, 0x8002_0100, 0xbf81_0000]).unwrap();
         for (at, branches, jump) in [(0x100u32, 1, None), (0x10_0000, 0, Some((1, 2)))] {
             let mut code = crate::pcflow::link_decoded(&front, &[(at as i64, &back[..])]).unwrap();
-            assert!(analyze(&code, 4, 8).user_reloads.is_empty(), "not marked");
+            assert!(!reloads(&analyze(&code, 4, 8)), "not marked");
             assert_eq!(crate::pcflow::branch_to_back_half(&mut code, at), branches);
             assert_eq!(fused_jump(&code, 8), jump);
             let plan = analyze(&code, 4, 8);
             assert!(plan.errors.is_empty(), "{at:#x}: {:?}", plan.errors);
-            assert_eq!(plan.user_reloads.get(&at), Some(&0), "{at:#x}: {plan:?}");
-            assert!(plan.resources.iter().any(|r| r.dwords[0] == Prov::User(0) && r.dwords[3] == Prov::User(3)), "{at:#x}: {:?}", plan.resources);
+            assert!(reloads(&plan), "{at:#x}: {:?}", plan.resources);
             // Not for a stage whose user SGPRs start at s0.
-            assert!(analyze(&code, 4, 0).user_reloads.is_empty());
+            assert!(!reloads(&analyze(&code, 4, 0)));
         }
-        assert!(analyze(&back, 4, 8).user_reloads.is_empty(), "a merged stage alone");
+        assert!(!reloads(&analyze(&back, 4, 8)), "a merged stage alone");
     }
 
     /// A V# used only behind a branch is `conditional` (the program may end without it); one
