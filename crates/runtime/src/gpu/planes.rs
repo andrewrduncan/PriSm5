@@ -125,6 +125,12 @@ impl Planes {
         self.at.get(&key.base).is_some_and(|v| v.iter().any(|p| p.key == *key && !p.stencil))
     }
 
+    /// The complete tracked guest byte range at this plane's current address.
+    #[cfg(target_os = "linux")]
+    pub(super) fn span(&self, base: u64, key: ImageKey, stencil: bool) -> Option<u64> {
+        self.at.get(&base)?.iter().find(|p| p.key == key && p.stencil == stencil)?.slice.checked_mul(u64::from(key.layers))
+    }
+
     /// The clears a fill of [base, base + len) with `word` makes: every whole layer of every
     /// plane in it.
     pub fn fills(&self, base: u64, len: u64, word: u32) -> Vec<PlaneFill> {
