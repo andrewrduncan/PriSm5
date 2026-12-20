@@ -14,7 +14,7 @@
 //! The directory is `DS_NATIVE_STORE`, else `$XDG_CACHE_HOME/prism5/native-programs`, else
 //! `~/.cache/prism5/native-programs`. `DS_NATIVE_STORE=off` turns the store off (every lookup misses,
 //! nothing is written). `DS_NATIVE_STORE_VERIFY=1` independently lifts every hit and
-//! refuses and quarantines a mismatch in code or VGPR requirements.
+//! refuses and quarantines a mismatch in code, VGPR requirements or graphics ABI metadata.
 
 use super::aco::{AttributeRing, Lifted};
 use std::collections::HashMap;
@@ -253,7 +253,7 @@ impl Store {
             self.c.hit_us.fetch_add(us, Ordering::Relaxed);
             if self.verify_hits {
                 let fresh = lift()?;
-                if fresh.code != l.code || fresh.vgprs != l.vgprs {
+                if fresh.code != l.code || fresh.vgprs != l.vgprs || fresh.attribute_ring != l.attribute_ring {
                     let reason = "fresh lift differs from stored native program";
                     self.quarantine(key, reason);
                     return Err(format!("native program {}: {reason}", key.id()));
@@ -552,6 +552,24 @@ mod tests {
         assert!(s.get_or_lift(&k, || Ok(other)).is_err());
         assert!(s.quarantined(&k).is_some());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn verified_graphics_hit_checks_attribute_ring_metadata() {
+        let d = dir("verify-graphics");
+        let mut s = Store::open(Some(d.clone()));
+        s.verify_hits = true;
+        let mut k = key(b"same graphics code");
+        k.stage = Stage::Geometry;
+        k.extra = graphics_extra(Stage::Geometry, |_| 0);
+        let mut original = prog();
+        original.attribute_ring = Some(AttributeRing { user_sgpr: 8, host_user_sgprs: 12, param_exports: 1 });
+        s.put(&k, &original);
+        let mut other = original.clone();
+        other.attribute_ring.as_mut().unwrap().param_exports = 2;
+        assert!(s.get_or_lift(&k, || Ok(other)).is_err());
+        assert!(s.quarantined(&k).is_some());
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
