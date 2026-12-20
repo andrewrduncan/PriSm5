@@ -39,6 +39,7 @@
 //! answers leave held pages alone; a disarm or mapping change clears their
 //! held bits too (counted: their words were not put back).
 
+use crate::platform::guestvm as vm;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Diagnostics::Debug::*;
@@ -418,12 +419,10 @@ fn arm_as(base: u64, len: u64, prot: u32, hold: bool) -> Result<(), String> {
         }
         // (One call per allocation of the mixed range: `mem::host_pieces`;
         // a failed one puts the pieces before it back.)
-        let mut old = 0u32;
         for (a, e) in crate::mem::host_pieces(lo, hi) {
-            if unsafe { VirtualProtect(a as _, (e - a) as usize, prot, &mut old) } == 0 {
-                let err = unsafe { GetLastError() };
+            if let Err(err) = vm::protect(a, e - a, prot) {
                 for (b, f) in crate::mem::host_pieces(lo, a) {
-                    unsafe { VirtualProtect(b as _, (f - b) as usize, PAGE_READWRITE, &mut old) };
+                    let _ = vm::protect(b, f - b, PAGE_READWRITE);
                 }
                 disarm_bits(s, lo, hi, Clear::Undo);
                 return Err(format!("VirtualProtect {a:#x}+{:#x}: error {err}", e - a));
@@ -548,20 +547,18 @@ pub fn disarm(base: u64, len: u64) {
             continue;
         }
         // Its run: armed pages up to the end of the host region holding it.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        let region_end = if unsafe { VirtualQuery(a as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0 { info.BaseAddress as u64 + info.RegionSize as u64 } else { a + PAGE };
+        let region_end = vm::query(a).map_or(a + PAGE, |region| region.base + region.size);
         let mut e = a + PAGE;
         let any_held = HELD_PAGES.load(Ordering::Relaxed) > 0;
         while e < hi && e < region_end && armed(e) && !(any_held && is_held(s, e)) {
             e += PAGE;
         }
-        let mut old = 0u32;
-        if unsafe { VirtualProtect(a as _, (e - a) as usize, PAGE_READWRITE, &mut old) } != 0 {
-            disarm_bits(s, a, e, Clear::Dropped);
-        } else {
-            let err = unsafe { GetLastError() };
-            if DISARM_FAILED.fetch_add(1, Ordering::Relaxed) < 8 {
-                crate::warn!("hosted: disarming {a:#x}+{:#x} failed (error {err}): its pages stay armed", e - a);
+        match vm::protect(a, e - a, PAGE_READWRITE) {
+            Ok(_) => disarm_bits(s, a, e, Clear::Dropped),
+            Err(err) => {
+                if DISARM_FAILED.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::warn!("hosted: disarming {a:#x}+{:#x} failed (error {err}): its pages stay armed", e - a);
+                }
             }
         }
         a = e;
@@ -763,13 +760,17 @@ pub fn release(base: u64, len: u64) -> Result<u64, String> {
         while e < hi && is_held(s, e) {
             e += PAGE;
         }
-        let mut old = 0u32;
         for (p, q) in crate::mem::host_pieces(a, e) {
-            if unsafe { VirtualProtect(p as _, (q - p) as usize, PAGE_READWRITE, &mut old) } != 0 {
-                disarm_bits(s, p, q, Clear::Released);
-                n += (q - p) / PAGE;
-            } else if failed.is_none() {
-                failed = Some(format!("VirtualProtect {p:#x}+{:#x}: error {}", q - p, unsafe { GetLastError() }));
+            match vm::protect(p, q - p, PAGE_READWRITE) {
+                Ok(_) => {
+                    disarm_bits(s, p, q, Clear::Released);
+                    n += (q - p) / PAGE;
+                }
+                Err(err) => {
+                    if failed.is_none() {
+                        failed = Some(format!("VirtualProtect {p:#x}+{:#x}: error {err}", q - p));
+                    }
+                }
             }
         }
         a = e;
