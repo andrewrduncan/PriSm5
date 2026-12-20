@@ -556,6 +556,89 @@ const RG_LEAVES: usize = (GUEST_END >> RG_LEAF_SHIFT) as usize;
 struct RgLeaf {
     ok: [std::sync::atomic::AtomicU64; RG_LEAF_WORDS],
     mixed: [std::sync::atomic::AtomicU64; RG_LEAF_WORDS],
+    /// A mixed granule's usable 4 KiB pages (bit k: page k), `RG_PAGES_VALID` set when they
+    /// hold (`rg_update`); 0 from `rg_clear` until the update after a change (`rg_page_readable`).
+    pages: [std::sync::atomic::AtomicU32; RG_LEAF_GRANULES],
+}
+
+/// `RgLeaf::pages`: the bits are the table's.
+const RG_PAGES_VALID: u32 = 1 << 16;
+
+fn rg_new_leaf() -> Box<RgLeaf> {
+    Box::new(RgLeaf {
+        ok: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS],
+        mixed: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS],
+        pages: [const { std::sync::atomic::AtomicU32::new(0) }; RG_LEAF_GRANULES],
+    })
+}
+
+/// A mixed granule's pages as the table had them (under the MEM lock, before the granule is
+/// marked mixed by `rg_set_range`).
+fn rg_set_pages(g: u64, bits: u32) {
+    use std::sync::atomic::Ordering;
+    let per = RG_LEAF_GRANULES as u64;
+    let li = (g / per) as usize;
+    if li >= RG_LEAVES {
+        return;
+    }
+    let mut p = RG[li].load(Ordering::Acquire);
+    if p.is_null() {
+        p = Box::into_raw(rg_new_leaf());
+        RG[li].store(p, Ordering::Release);
+    }
+    unsafe { &*p }.pages[(g % per) as usize].store(bits, Ordering::Release);
+}
+
+/// Whether guest [a, a + len) is accessible by the readability map, page by page in mixed
+/// granules too: Some when it decides, None when a page's granule is being changed (`rg_clear`)
+/// or the range lies outside the guest span (then the table decides). For callers whose answers
+/// need not wait for a change in progress to be seen through the table (a texture's hash, which
+/// only marks unreadable pieces: `gpu::images::slice_hash`; at GTA VI's office its pieces in
+/// partly resident textures' mixed granules took the table's lock thousands of times per
+/// texture, 8.2 s a run, behind the title's streaming).
+pub fn rg_page_readable(a: u64, len: u64) -> Option<bool> {
+    use std::sync::atomic::Ordering;
+    if !crate::gpu::tune::r2() {
+        return None;
+    }
+    let end = a.checked_add(len.max(1))?;
+    if a < GUEST_BASE || end > GUEST_END {
+        return None;
+    }
+    let per = RG_LEAF_GRANULES as u64;
+    let mut g = a >> RG_SHIFT;
+    let g1 = (end - 1) >> RG_SHIFT;
+    while g <= g1 {
+        let p = RG[(g / per) as usize].load(Ordering::Acquire);
+        if p.is_null() {
+            return Some(false);
+        }
+        let leaf = unsafe { &*p };
+        let i = (g % per) as usize;
+        let (w, b) = (i / 64, 1u64 << (i % 64));
+        if leaf.ok[w].load(Ordering::Acquire) & b == 0 {
+            if leaf.mixed[w].load(Ordering::Acquire) & b == 0 {
+                return Some(false);
+            }
+            let bits = leaf.pages[i].load(Ordering::Acquire);
+            if bits & RG_PAGES_VALID == 0 {
+                return None;
+            }
+            // (The pages of [a, end) in this granule.)
+            let gs = g << RG_SHIFT;
+            let (lo, hi) = ((a.max(gs) - gs) >> 12, ((end.min(gs + RG_GRAN) - 1) - gs) >> 12);
+            let mask = ((1u32 << (hi - lo + 1)) - 1) << lo;
+            if bits & mask != mask {
+                return Some(false);
+            }
+            // (Read again: a change between the two loads cleared it.)
+            if leaf.mixed[w].load(Ordering::Acquire) & b == 0 || leaf.pages[i].load(Ordering::Acquire) != bits {
+                return None;
+            }
+        }
+        g += 1;
+    }
+    Some(true)
 }
 
 static RG: [std::sync::atomic::AtomicPtr<RgLeaf>; RG_LEAVES] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; RG_LEAVES];
@@ -578,8 +661,7 @@ fn rg_set_range(g0: u64, g1: u64, ok: bool, mixed: bool) {
                 g = lend;
                 continue;
             }
-            let leaf = Box::new(RgLeaf { ok: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS], mixed: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS] });
-            p = Box::into_raw(leaf);
+            p = Box::into_raw(rg_new_leaf());
             RG[li].store(p, Ordering::Release);
         }
         let leaf = unsafe { &*p };
@@ -629,6 +711,10 @@ fn rg_clear(start: u64, end: u64) {
             let leaf = unsafe { &*p };
             let mut i = (g % per) as usize;
             let iend = (lend - (g / per) * per) as usize;
+            // (Mixed granules' pages: the table's way until the update after the change.)
+            for k in i..iend {
+                leaf.pages[k].store(0, Ordering::Release);
+            }
             while i < iend {
                 let w = i / 64;
                 let b0 = i % 64;
@@ -810,12 +896,18 @@ impl MemState {
             // granule: k such granules hold at most k mappings, which
             // `fe2_place_inner`'s run ends rely on).
             let (mut any_ok, mut any_bad) = (false, false);
+            let mut bits = 0u32;
             let mut p = gs;
             while p < ge {
                 match self.find(p) {
                     Some(v) => {
                         if usable(v) {
                             any_ok = true;
+                            // (Its pages in this granule: mappings are whole pages.)
+                            let (k0, k1) = ((p - gs) >> 12, ((v.end().min(ge) - gs + 4095) >> 12).min(16));
+                            for k in k0..k1 {
+                                bits |= 1 << k;
+                            }
                         } else {
                             any_bad = true;
                         }
@@ -828,6 +920,9 @@ impl MemState {
                 }
             }
             let _ = any_bad;
+            if any_ok {
+                rg_set_pages(g, RG_PAGES_VALID | bits);
+            }
             rg_set_range(g, g + 1, false, any_ok);
             g += 1;
         }
@@ -4204,6 +4299,47 @@ mod tests {
             bump_gen(a, end);
         }
         assert_eq!(readable_to(a, end), a, "gone again");
+    }
+
+    /// A mixed granule answers page by page from the map (`rg_page_readable`), and a change in
+    /// progress sends it to the table.
+    #[test]
+    fn a_mixed_granule_answers_by_its_pages() {
+        let g = 0x7F2_3000_0000u64;
+        let vma = |start: u64, size: u64, prot: u32| Vma { start, size, kind: VmaKind::Flexible, prot, phys: 0, mtype: 0, name: "test".into(), slots: 0, off: 0, born: 0 };
+        {
+            // Pages 0-2 usable, 3 without access, 4-5 a gap, 6-15 usable.
+            let mut st = MEM.lock();
+            st.vmas.insert(g, vma(g, 0x3000, 3));
+            st.vmas.insert(g + 0x3000, vma(g + 0x3000, 0x1000, 0));
+            st.vmas.insert(g + 0x6000, vma(g + 0x6000, 0xA000, 3));
+            st.rg_update(g, g + RG_GRAN);
+            bump_gen(g, g + RG_GRAN);
+        }
+        if !crate::gpu::tune::r2() {
+            return;
+        }
+        assert_eq!(rg_readable(g, 256), None, "the granule map: mixed");
+        assert_eq!(rg_page_readable(g, 256), Some(true));
+        assert_eq!(rg_page_readable(g + 0x2F00, 0x100), Some(true), "page 2's end");
+        assert_eq!(rg_page_readable(g + 0x2F00, 0x200), Some(false), "into page 3 (no access)");
+        assert_eq!(rg_page_readable(g + 0x4100, 256), Some(false), "a gap");
+        assert_eq!(rg_page_readable(g + 0x6000, 0xA000), Some(true), "pages 6-15");
+        assert_eq!(rg_page_readable(g + 0xF000, 0x2000), Some(false), "past the granule: nothing mapped");
+        for (a, n) in [(g, 256u64), (g + 0x2F00, 0x200), (g + 0x4100, 256), (g + 0x6000, 0xA000)] {
+            assert_eq!(rg_page_readable(a, n), Some(mapped(a, n)), "as the table: {a:#x}+{n:#x}");
+        }
+        rg_clear(g, g + RG_GRAN);
+        assert_eq!(rg_page_readable(g, 256), None, "a change in progress: the table's way");
+        {
+            let mut st = MEM.lock();
+            for k in [g, g + 0x3000, g + 0x6000] {
+                st.vmas.remove(&k);
+            }
+            st.rg_update(g, g + RG_GRAN);
+            bump_gen(g, g + RG_GRAN);
+        }
+        assert_eq!(rg_page_readable(g, 256), Some(false), "gone");
     }
 
     /// `vma_bounds` answers as the mapping table does, and a mapping change

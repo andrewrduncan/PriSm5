@@ -4917,12 +4917,24 @@ pub(super) fn hash_bytes(a: u64, n: usize) -> u64 {
 /// Sampled hash of one slice of a guest range: the first 256 bytes of every
 /// SLICES-th 4 KiB page starting at page `slice`. Unmapped pages count as
 /// a marker (partially resident textures map only some of their mips).
+/// Whether a texture's hash reads the piece [a, a + n) (else marks it unreadable): the
+/// readability map page by page, without the table's lock (`mem::rg_page_readable`), else the
+/// table (`cp::guest_readable`). Every texture hash asks this way, so stored and later hashes
+/// agree.
+#[inline]
+fn piece_readable(a: u64, n: u64) -> bool {
+    match crate::mem::rg_page_readable(a, n) {
+        Some(r) => r && super::cp::valid(a, n),
+        None => super::cp::guest_readable(a, n),
+    }
+}
+
 fn slice_hash(base: u64, size: u64, slice: usize) -> u64 {
     let mut h = 0u64;
     let mut a = base + 4096 * slice as u64;
     while a < base + size {
         let n = 256.min(base + size - a) as usize;
-        let v = if super::cp::guest_readable(a, n as u64) { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 };
+        let v = if piece_readable(a, n as u64) { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 };
         h = h.rotate_left(5) ^ v;
         a += 4096 * SLICES as u64;
     }
@@ -4956,7 +4968,7 @@ fn all_hashes_stepped(base: u64, size: u64) -> [u64; SLICES] {
         while a < base + size {
             let n = 256.min(base + size - a) as usize;
             let t0 = std::time::Instant::now();
-            let ok = super::cp::guest_readable(a, n as u64);
+            let ok = piece_readable(a, n as u64);
             let t1 = std::time::Instant::now();
             let v = if ok { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 };
             read_ns += t1.elapsed().as_nanos() as u64;
