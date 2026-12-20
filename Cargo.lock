@@ -2573,6 +2573,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "platform-macos"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2831,6 +2838,7 @@ dependencies = [
  "iced-x86",
  "libc",
  "sce-elf",
+ "title-packs",
 ]
 
 [[package]]
@@ -3471,6 +3479,10 @@ dependencies = [
  "weezl",
  "zune-jpeg",
 ]
+
+[[package]]
+name = "title-packs"
+version = "0.1.0"
 
 [[package]]
 name = "tokio"

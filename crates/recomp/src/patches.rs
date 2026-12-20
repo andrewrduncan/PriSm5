@@ -1,6 +1,6 @@
 //! Per-title patches of the translation: what a title's code needs that the translator can't
-//! see for itself, where x86 and arm64 differ. One file per title in `crates/recomp/titles/`
-//! (named by its first title ID; built in, so the translator's key covers them), applied while
+//! see for itself, where x86 and arm64 differ. The `cpu.patches` of each title's pack
+//! (`crates/title-packs/packs/<first title ID>/`; built in, so the translator's key covers them), applied while
 //! the title's modules are translated. They don't change what the title does, only how its
 //! code runs here:
 //!
@@ -36,8 +36,6 @@
 use crate::image::Image;
 use std::collections::HashMap;
 
-/// The title files, built in (`build.rs`): (file name, text).
-const FILES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/titles.rs"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -177,7 +175,7 @@ pub fn parse(file: &str, text: &str) -> Result<Title, String> {
 
 /// Every built-in title file.
 pub fn titles() -> Vec<Result<Title, String>> {
-    FILES.iter().map(|(f, s)| parse(f, s)).collect()
+    title_packs::named("cpu.patches").map(|f| parse(&format!("{}/{}", f.pack, f.name), f.text)).collect()
 }
 
 /// The patches of the title with this ID (none: the title has none, or its file doesn't read,
