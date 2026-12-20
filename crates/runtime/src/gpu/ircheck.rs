@@ -41,12 +41,13 @@ fn count(kind: usize) {
 pub fn line() -> String {
     let v: Vec<String> = KINDS.iter().zip(&CHECKED).map(|(k, c)| format!("{k} {}", c.load(Ordering::Relaxed))).collect();
     let [lists, work, bytes] = [0, 1, 2].map(|k| LISTS[k].load(Ordering::Relaxed));
+    let [runs, commands, long] = [0, 1, 2].map(|k| RUNS[k].load(Ordering::Relaxed));
     let [versions, ctx, sh, uc] = [0, 1, 2, 3].map(|k| VERSIONS[k].load(Ordering::Relaxed));
     let [work_ns, work_n, state_ns, state_n] = [0, 1, 2, 3].map(|k| PUSHES[k].load(Ordering::Relaxed) as f64);
     let mean = |ns: f64, n: f64| if n > 0.0 { ns / n - clock_ns() } else { 0.0 };
     let (work_ns, state_ns, each) = (mean(work_ns, work_n), mean(state_ns, state_n), state_n / work_n.max(1.0));
     format!(
-        "{}; all matched; {lists} work lists sealed ({}; of up to 1, 16, 256, 4096 and more nodes: {}), {work} nodes, {} bytes a node, {versions} versions (context changed in {ctx}, shader {sh}, uconfig {uc}); building them {:.0} ns a work node (1 push in {SAMPLE} timed: its own push {work_ns:.0} ns, {each:.1} state packets at {state_ns:.0} ns; medians {:.0} and {:.0})",
+        "{}; all matched; {lists} work lists sealed ({}; of up to 1, 16, 256, 4096 and more nodes: {}), {work} nodes, {} bytes a node, {runs} runs of {commands} draws and dispatches ({long} in runs of 64 or more), {versions} versions (context changed in {ctx}, shader {sh}, uconfig {uc}); building them {:.0} ns a work node (1 push in {SAMPLE} timed: its own push {work_ns:.0} ns, {each:.1} state packets at {state_ns:.0} ns; medians {:.0} and {:.0})",
         v.join(", "),
         SEALS.iter().zip(&SEALED).map(|(k, c)| format!("{k} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", "),
         LENGTHS.iter().map(|c| c.load(Ordering::Relaxed).to_string()).collect::<Vec<_>>().join(", "),
@@ -56,6 +57,9 @@ pub fn line() -> String {
         median(1)
     )
 }
+
+/// The sealed lists' runs, the draws and dispatches in them, and those in runs of 64 or more.
+static RUNS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// State versions of the sealed lists, and how many of them changed the context, shader and
 /// uconfig banks.
@@ -201,6 +205,13 @@ impl IrCheck {
         let (n, banks) = list.versions();
         for (c, n) in VERSIONS.iter().zip([n, banks[0], banks[1], banks[2]]) {
             c.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        for run in list.runs() {
+            let work = &list.work()[run.start as usize..run.end as usize];
+            let commands = work.iter().filter(|w| !matches!(w.node.op, Op::Marker(_))).count() as u64;
+            for (c, n) in RUNS.iter().zip([1, commands, if commands >= 64 { commands } else { 0 }]) {
+                c.fetch_add(n, Ordering::Relaxed);
+            }
         }
         self.work = None;
         self.spare = Some(list);

@@ -7,6 +7,8 @@
 //! group gets a new id only when something in it was changed since the version before. (A value
 //! that changes and changes back does too: different ids do not prove different contents.)
 
+use std::ops::Range;
+
 use crate::ir::{Control, Marker, Memory, Node, Op, Sync};
 use crate::registers::{Bank, ControlState, Registers};
 use crate::state::GuestState;
@@ -57,12 +59,13 @@ pub struct WorkList {
     arena: Arena,
     work: Vec<Work>,
     words: Vec<u32>,
+    runs: Vec<Range<u32>>,
 }
 
 impl WorkList {
     fn new(groups_of: [usize; 3]) -> Self {
         let arena = Arena { blocks: vec![[0; BLOCK]], groups: vec![[0; GROUP]], roots: Vec::new(), versions: Vec::new(), deferred: Vec::new(), groups_of };
-        Self { arena, work: Vec::new(), words: Vec::new() }
+        Self { arena, work: Vec::new(), words: Vec::new(), runs: Vec::new() }
     }
 
     /// Emptied, its allocations kept, to be handed back to a builder.
@@ -74,11 +77,19 @@ impl WorkList {
         self.arena.deferred.clear();
         self.work.clear();
         self.words.clear();
+        self.runs.clear();
         self
     }
 
     pub fn work(&self) -> &[Work] {
         &self.work
+    }
+
+    /// The stretches of `work` the guest put nothing between that orders it: from a draw or dispatch
+    /// to the last one before any other work (an event, a release, a wait, a memory write), markers
+    /// within. What a backend can also take along (a wait already met, say) is its own matter.
+    pub fn runs(&self) -> &[Range<u32>] {
+        &self.runs
     }
 
     pub fn is_empty(&self) -> bool {
@@ -110,7 +121,7 @@ impl WorkList {
     /// Whether `registers` are known to be the same in both states: nothing that was set from them
     /// need be set again. Compares ids, 32 registers each, so false does not prove a difference;
     /// false too when a draw of the list writes one of them (`deferred`).
-    pub fn unchanged(&self, a: StateId, b: StateId, bank: Bank, registers: std::ops::Range<usize>) -> bool {
+    pub fn unchanged(&self, a: StateId, b: StateId, bank: Bank, registers: Range<usize>) -> bool {
         if a == b || registers.is_empty() {
             return true;
         }
@@ -166,7 +177,7 @@ impl WorkList {
     /// Bytes the list holds (its size, not its capacity).
     pub fn bytes(&self) -> usize {
         let a = &self.arena;
-        size_of_val(&a.blocks[..]) + size_of_val(&a.groups[..]) + size_of_val(&a.roots[..]) + size_of_val(&a.versions[..]) + size_of_val(&a.deferred[..]) + size_of_val(&self.work[..]) + size_of_val(&self.words[..])
+        size_of_val(&a.blocks[..]) + size_of_val(&a.groups[..]) + size_of_val(&a.roots[..]) + size_of_val(&a.versions[..]) + size_of_val(&a.deferred[..]) + size_of_val(&self.work[..]) + size_of_val(&self.words[..]) + size_of_val(&self.runs[..])
     }
 }
 
@@ -302,6 +313,8 @@ pub struct Builder {
     groups: [Vec<u32>; 3],
     pending: Vec<Deferred>,
     pending_changed: bool,
+    /// The list's last run goes on.
+    in_run: bool,
 }
 
 impl Builder {
@@ -311,7 +324,7 @@ impl Builder {
         let groups = [0, 1, 2].map(|k| vec![0; banks[k].words.len() / GROUP_WORDS]);
         let groups_of = [0, 1, 2].map(|k| groups[k].len());
         let registers = TrackedRegisters { banks, control: ControlState::default() };
-        Self { state: GuestState::over(registers, defaults), list: WorkList::new(groups_of), groups, pending: Vec::new(), pending_changed: false }
+        Self { state: GuestState::over(registers, defaults), list: WorkList::new(groups_of), groups, pending: Vec::new(), pending_changed: false, in_run: false }
     }
 
     /// The state before the next packet. A register an earlier indirect draw is to write reads as
@@ -357,8 +370,20 @@ impl Builder {
                 if let Some(b) = body(&op) {
                     self.list.words.extend((0..b.count).map(|i| read(b.word(i))));
                 }
+                let index = self.list.work.len() as u32;
                 self.list.work.push(Work { node, state, words });
-                Ok(Some(self.list.work.len() as u32 - 1))
+                match op {
+                    Op::Draw(_) | Op::Dispatch(_) => match self.list.runs.last_mut().filter(|_| self.in_run) {
+                        Some(run) => run.end = index + 1,
+                        None => {
+                            self.list.runs.push(index..index + 1);
+                            self.in_run = true;
+                        }
+                    },
+                    Op::Marker(_) => {}
+                    _ => self.in_run = false,
+                }
+                Ok(Some(index))
             }
         }
     }
@@ -474,6 +499,7 @@ impl Builder {
             groups.fill(0);
         }
         self.pending_changed = false;
+        self.in_run = false;
         (std::mem::replace(&mut self.list, next), std::mem::take(&mut self.pending))
     }
 }
@@ -606,6 +632,23 @@ mod tests {
     }
 
     #[test]
+    fn runs_end_at_work_that_orders() {
+        let mut b = builder();
+        let (event, pop) = (node(Op::Sync(Sync::PfpSyncMe)), node(Op::Marker(Marker::Pop)));
+        let mut push = |nodes: &[Node]| {
+            for &n in nodes {
+                b.push(n, &|_| 1).unwrap();
+            }
+            b.take(None).0.runs().to_vec()
+        };
+        // State and markers do not end one; a marker at either end is not in it.
+        assert_eq!(push(&[pop, draw(), set(Bank::Shader, 4, 1), pop, draw(), pop, event, event, draw()]), [1..4, 7..8]);
+        // A list's end does, and a list without draws has none.
+        assert_eq!(push(&[draw(), event]), [0..1]);
+        assert_eq!(push(&[event, pop]), []);
+    }
+
+    #[test]
     fn a_list_can_be_handed_to_another_thread() {
         fn send<T: Send>() {}
         send::<WorkList>();
@@ -627,7 +670,7 @@ mod tests {
         b.push(draw(), &|_| 0).unwrap();
         let (l, _) = b.take(None);
         let s: Vec<StateId> = l.work().iter().map(|w| w.state).collect();
-        let same = |i: usize, r: std::ops::Range<usize>| l.unchanged(s[i], s[i + 1], Bank::Shader, r);
+        let same = |i: usize, r: Range<usize>| l.unchanged(s[i], s[i + 1], Bank::Shader, r);
         // Another group; another block of the same group; its last register.
         assert_eq!([0, 1, 2].map(|i| same(i, compute.clone())), [true, true, false]);
         // Across both groups, past the bank, and none.
