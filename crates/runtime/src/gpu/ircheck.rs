@@ -98,14 +98,15 @@ impl IrCheck {
                 }
                 self.spare = Some(list);
             }
-            self.work = self.builder.push(node, read);
+            self.work = self.builder.push(node, read).expect("only state can be refused");
         }
         self.node.replace(node)
     }
 
     pub fn end(&mut self, read: &impl Fn(u64) -> u32, outer: Option<Node>) {
         if let Some(node @ Node { op: Op::State(_), .. }) = self.node {
-            self.builder.push(node, read);
+            // (A pop without a push: the command processor leaves its state too.)
+            let _ = self.builder.push(node, read);
         }
         self.node = outer;
         self.record = None;
@@ -140,7 +141,7 @@ impl IrCheck {
         match self.node.map(|n| n.op) {
             Some(Op::State(State::Load { bank, .. })) => {
                 assert_eq!(bank, b, "IR check: a load's register bank");
-                self.builder.state_mut().load(bank, (index, value));
+                self.builder.load(bank, (index, value));
             }
             Some(Op::State(_)) => {}
             Some(Op::Draw(d)) => {
@@ -155,9 +156,9 @@ impl IrCheck {
                     || (r.start_instance != 0 && (index, value) == (r.start_instance, si))
                     || number == Some((index, value));
                 assert!(space == Space::Sh && named, "IR check: {d:x?} of {:x?} wrote {space:?} register {index:#x} = {value:#x}", r.words);
-                self.builder.state_mut().registers.write(b, index as usize, value);
+                self.builder.write(b, index, value);
             }
-            Some(Op::Memory(Memory::Write { destination: 0, .. } | Memory::Copy { destination: 0, .. })) | None => self.builder.state_mut().registers.write(b, index as usize, value),
+            Some(Op::Memory(Memory::Write { destination: 0, .. } | Memory::Copy { destination: 0, .. })) | None => self.builder.write(b, index, value),
             Some(other) => panic!("IR check: {other:x?} wrote {space:?} register {index:#x}"),
         }
     }

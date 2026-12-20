@@ -7,7 +7,7 @@
 //! given to a block or group only when its contents differ from the version before. (A value that
 //! changes and later changes back gets a new id: different ids do not prove different contents.)
 
-use crate::ir::{Marker, Memory, Node, Op, Sync};
+use crate::ir::{Control, Marker, Memory, Node, Op, Sync};
 use crate::registers::{Bank, ControlState, Registers};
 use crate::state::GuestState;
 
@@ -85,7 +85,8 @@ impl WorkList {
         self.work.is_empty()
     }
 
-    /// The words of `work`'s body (WRITE_DATA's data, ACQUIRE_MEM's actions, a marker's text).
+    /// The words of `work`'s body (WRITE_DATA's data, ACQUIRE_MEM's actions, a branch's arguments, a
+    /// marker's text).
     pub fn body(&self, work: &Work) -> &[u32] {
         let n = body(&work.node.op).map_or(0, |b| b.count);
         &self.words[work.words as usize..][..n as usize]
@@ -148,6 +149,7 @@ fn body(op: &Op) -> Option<crate::ir::Body> {
     match *op {
         Op::Memory(Memory::Write { data, .. }) => Some(data),
         Op::Sync(Sync::Acquire { words }) => Some(words),
+        Op::Control(Control::Branch { arguments, .. }) => Some(arguments),
         Op::Marker(Marker::Push { text } | Marker::Set { text }) => Some(text),
         _ => None,
     }
@@ -247,7 +249,20 @@ impl Registers for TrackedRegisters {
     }
 }
 
+/// A state packet that changed nothing: a context pop without a push, or an operation the decoder
+/// does not know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotApplied;
+
 /// Builds one queue's lists, one after another; the state carries over.
+///
+/// Packets change the state here in three ways, two of which are the caller's to hand in:
+/// - state packets, by `push`;
+/// - values read from memory (register loads, the registers an indirect draw writes), by `load`;
+/// - registers the CP writes while executing a work node (WRITE_DATA, COPY_DATA and DMA to a
+///   register), by `write`, before the next packet is pushed.
+///
+/// Only packets that execute are pushed: not one its predicate skips.
 pub struct Builder {
     state: GuestState<TrackedRegisters>,
     list: WorkList,
@@ -273,7 +288,8 @@ impl Builder {
         &self.state
     }
 
-    /// For state that does not come from packets: a walk gone back, a register the CP wrote.
+    /// For state that does not come from packets: a walk gone back to an earlier point. Registers
+    /// the CP writes go through `write`.
     pub fn state_mut(&mut self) -> &mut GuestState<TrackedRegisters> {
         &mut self.state
     }
@@ -287,11 +303,13 @@ impl Builder {
     /// gives the packet's payload words. Returns the work's index.
     /// A `State::Load` changes nothing by itself: the caller reads its pairs and hands them to
     /// `load`.
-    pub fn push(&mut self, node: Node, read: &impl Fn(u64) -> u32) -> Option<u32> {
+    pub fn push(&mut self, node: Node, read: &impl Fn(u64) -> u32) -> Result<Option<u32>, NotApplied> {
         match node.op {
-            Op::Nop => None,
+            Op::Nop => Ok(None),
             Op::State(s) => {
-                self.state.apply(&s, read);
+                if !self.state.apply(&s, read) {
+                    return Err(NotApplied);
+                }
                 if !self.pending.is_empty() {
                     match s {
                         crate::ir::State::Set { bank: Bank::Shader, first, values } => self.known(first..first.saturating_add(values.count)),
@@ -299,7 +317,7 @@ impl Builder {
                         _ => {}
                     }
                 }
-                None
+                Ok(None)
             }
             op => {
                 let state = self.version();
@@ -308,22 +326,27 @@ impl Builder {
                     self.list.words.extend((0..b.count).map(|i| read(b.word(i))));
                 }
                 self.list.work.push(Work { node, state, words });
-                Some(self.list.work.len() as u32 - 1)
+                Ok(Some(self.list.work.len() as u32 - 1))
             }
         }
     }
 
     /// One pair of a `State::Load`, read from memory by the caller.
     pub fn load(&mut self, bank: Bank, pair: (u32, u32)) {
-        self.state.load(bank, pair);
+        self.write(bank, pair.0 & 0xffff, pair.1);
+    }
+
+    /// A register the CP wrote.
+    pub fn write(&mut self, bank: Bank, index: u32, value: u32) {
+        self.state.registers.write(bank, index as usize, value);
         if bank == Bank::Shader && !self.pending.is_empty() {
-            let r = pair.0 & 0xffff;
-            self.known(r..r + 1);
+            self.known(index..index + 1);
         }
     }
 
     /// Work node `by` (an indirect draw) writes these shader registers when it is executed. 0s
-    /// name none.
+    /// name none: a start instance the packet leaves at 0 goes to the bound shader's own slot,
+    /// which the caller finds.
     pub fn defer(&mut self, by: u32, registers: &[u32]) {
         for &register in registers.iter().filter(|&&r| r != 0) {
             self.pending.retain(|d| d.register != register);
@@ -465,12 +488,14 @@ mod tests {
                 };
                 let salt = next(3) as u32;
                 let read = |i: u64| (i as u32 + salt) & 3;
+                let mut refused = false;
                 if let Op::State(s) = n.op {
-                    model.apply(&s, &read);
+                    refused = !model.apply(&s, &read);
                 } else {
                     want.push(model.registers.clone());
                 }
-                b.push(n, &read);
+                let pushed = b.push(n, &read);
+                assert_eq!(pushed.is_err(), refused);
             }
             let (list, deferred) = b.take(spare.take());
             assert!(deferred.is_empty());
@@ -495,18 +520,18 @@ mod tests {
     #[test]
     fn unchanged_state_is_shared() {
         let mut b = builder();
-        b.push(set(Bank::Shader, 4, 1), &|_| 7);
+        b.push(set(Bank::Shader, 4, 1), &|_| 7).unwrap();
         for _ in 0..2 {
-            b.push(draw(), &|_| 0);
+            b.push(draw(), &|_| 0).unwrap();
         }
         // Rewritten with the same value, and changed and changed back.
-        b.push(set(Bank::Shader, 4, 1), &|_| 7);
-        b.push(set(Bank::Context, 9, 1), &|_| 1);
-        b.push(set(Bank::Context, 9, 1), &|_| 0);
-        b.push(draw(), &|_| 0);
+        b.push(set(Bank::Shader, 4, 1), &|_| 7).unwrap();
+        b.push(set(Bank::Context, 9, 1), &|_| 1).unwrap();
+        b.push(set(Bank::Context, 9, 1), &|_| 0).unwrap();
+        b.push(draw(), &|_| 0).unwrap();
         let before = b.list.bytes();
-        b.push(set(Bank::Shader, 5, 1), &|_| 8);
-        b.push(draw(), &|_| 0);
+        b.push(set(Bank::Shader, 5, 1), &|_| 8).unwrap();
+        b.push(draw(), &|_| 0).unwrap();
         let added = b.list.bytes() - before;
         let (l, _) = b.take(None);
         let s: Vec<StateId> = l.work().iter().map(|w| w.state).collect();
@@ -521,13 +546,13 @@ mod tests {
     #[test]
     fn registers_a_draw_writes_are_deferred_until_set() {
         let mut b = builder();
-        let d = b.push(draw(), &|_| 0).unwrap();
+        let d = b.push(draw(), &|_| 0).unwrap().unwrap();
         b.defer(d, &[0x8c, 0, 0x8d]);
-        b.push(draw(), &|_| 0);
-        b.push(set(Bank::Shader, 0x8c, 1), &|_| 3);
-        b.push(draw(), &|_| 0);
+        b.push(draw(), &|_| 0).unwrap();
+        b.push(set(Bank::Shader, 0x8c, 1), &|_| 3).unwrap();
+        b.push(draw(), &|_| 0).unwrap();
         b.load(Bank::Shader, (0x8d, 4));
-        b.push(draw(), &|_| 0);
+        b.push(draw(), &|_| 0).unwrap();
         b.defer(3, &[0x90]);
         let (l, left) = b.take(None);
         let of = |i: usize| l.deferred(l.work()[i].state).iter().map(|d| d.register).collect::<Vec<_>>();
@@ -537,15 +562,43 @@ mod tests {
     }
 
     #[test]
+    fn registers_the_cp_writes_reach_the_next_work() {
+        let mut b = builder();
+        let write = node(Op::Memory(Memory::Write { destination: 0, fixed_address: false, address: 0xB000, data: Body { first: 3, count: 1 } }));
+        b.push(write, &|_| 7).unwrap();
+        b.defer(0, &[5]);
+        b.write(Bank::Shader, 0, 7);
+        b.write(Bank::Shader, 5, 8);
+        b.push(draw(), &|_| 0).unwrap();
+        let (l, _) = b.take(None);
+        let [before, after] = [0, 1].map(|i| l.work()[i].state);
+        assert_eq!([before, after].map(|s| l.register(s, Bank::Shader, 0)), [0, 7]);
+        assert_eq!((l.register(after, Bank::Shader, 5), l.deferred(after)), (8, &[][..]));
+    }
+
+    #[test]
+    fn a_pop_without_a_push_is_reported() {
+        let mut b = builder();
+        assert_eq!(b.push(node(Op::State(State::Context(ContextStack::Pop))), &|_| 0), Err(NotApplied));
+        assert_eq!(b.push(node(Op::State(State::Context(ContextStack::Push))), &|_| 0), Ok(None));
+        assert_eq!(b.push(node(Op::State(State::Context(ContextStack::Pop))), &|_| 0), Ok(None));
+    }
+
+    #[test]
     fn bodies_are_kept_with_the_list() {
         let mut b = builder();
         let data = Body { first: 3, count: 2 };
-        b.push(node(Op::Memory(Memory::Write { destination: 5, fixed_address: false, address: 0x40, data })), &|i| 100 + i as u32);
-        b.push(draw(), &|_| 0);
-        b.push(node(Op::Sync(Sync::Acquire { words: Body { first: 0, count: 1 } })), &|_| 9);
+        b.push(node(Op::Memory(Memory::Write { destination: 5, fixed_address: false, address: 0x40, data })), &|i| 100 + i as u32).unwrap();
+        b.push(draw(), &|_| 0).unwrap();
+        b.push(node(Op::Sync(Sync::Acquire { words: Body { first: 0, count: 1 } })), &|_| 9).unwrap();
+        let branch = |i: u64| i as u32 + 1;
+        b.push(crate::ir::decode(0x1000, 3 << 30 | 13 << 16 | crate::opcodes::op::INDIRECT_BUFFER << 8, 14, &branch), &branch).unwrap();
         let (l, _) = b.take(None);
         let bodies: Vec<&[u32]> = l.work().iter().map(|w| l.body(w)).collect();
-        assert_eq!(bodies, [&[103, 104][..], &[], &[9]]);
+        let Op::Control(Control::Branch { arguments }) = l.work()[3].node.op else { panic!("{:?}", l.work()[3]) };
+        assert!(arguments.count >= 13);
+        let want: Vec<u32> = (0..arguments.count).map(|i| branch(arguments.word(i))).collect();
+        assert_eq!(bodies, [&[103, 104][..], &[], &[9], &want]);
         assert!(b.take(Some(l)).0.is_empty());
     }
 
@@ -558,11 +611,11 @@ mod tests {
         let t = std::time::Instant::now();
         for _ in 0..20 {
             for i in 0..n {
-                b.push(set(Bank::Shader, 0xcc, 8), &|k| i + k as u32);
+                b.push(set(Bank::Shader, 0xcc, 8), &|k| i + k as u32).unwrap();
                 if i % 8 == 0 {
-                    b.push(set(Bank::Context, 0x200, 4), &|k| i + k as u32);
+                    b.push(set(Bank::Context, 0x200, 4), &|k| i + k as u32).unwrap();
                 }
-                b.push(draw(), &|_| 0);
+                b.push(draw(), &|_| 0).unwrap();
             }
             let (l, _) = b.take(spare.take());
             bytes = l.bytes();
