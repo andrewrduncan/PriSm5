@@ -61,6 +61,8 @@ pub struct Stats {
     pub sampler_shims: u32,
     /// Image accesses with a copied native-layout T#.
     pub tsharp_shims: u32,
+    /// BVH resource uses with guest-reserved host flags cleared.
+    pub bvh_shims: u32,
     /// Adjacent descriptor accesses using a copy that was already prepared.
     pub descriptor_reuses: u32,
     /// Immediate scalar compares expanded to SOPC (gfx12 removed SOPK compares).
@@ -247,6 +249,10 @@ pub struct Opts {
     /// Guest PGM_RSRC1.FLOAT_MODE. Unfused MAD lowering requires f32 input/output FTZ.
     /// A linked set must use this mode throughout every member.
     pub float_mode: Option<u8>,
+    /// Convert V# from its current guest format at the use site.
+    /// The caller proves all dynamic descriptors belong to the supported format/layout
+    /// class. Unmapped values become unbound descriptors (diagnostic suppression).
+    pub dynamic_vsharp_formats: bool,
 }
 
 /// The VGPR after the highest `words` name.
@@ -354,16 +360,44 @@ pub fn plain_vsharp_uses(
     Ok(uses)
 }
 
+/// Map a dynamic guest V# FORMAT to the identical host6-bit format, leaving an
+/// unsupported value invalid. The supported-class proof is required for native
+/// admission; an invalid resource suppresses the access rather than using a wrong format.
+fn dynamic_vsharp_format(a: &mut crate::asm::Asm, word: u16, free: &mut u128) -> Option<u16> {
+    use crate::asm::Src::{I, L, S};
+    let guest = take_sgprs(free, 1, 1)?;
+    let host = take_sgprs(free, 1, 1)?;
+    let index = take_sgprs(free, 1, 1)?;
+    let value = take_sgprs(free, 1, 1)?;
+    a.sop2("s_bfe_u32", guest, S(word), L(0x0007_000c));
+    // Formats 0..29 share their numerical encoding (0 means unbound).
+    a.sopc("s_cmp_le_u32", S(guest), I(29));
+    a.sop2("s_cselect_b32", host, S(guest), I(0));
+    a.sopc("s_cmp_eq_u32", S(guest), I(36));
+    a.sop2("s_cselect_b32", host, I(30), S(host));
+    // Unsigned subtraction lets one compare test each inclusive range.
+    for (first, last, delta) in [(43, 45, 12), (48, 77, 14)] {
+        a.sop2("s_sub_u32", index, S(guest), I(first));
+        a.sop2("s_sub_u32", value, S(guest), I(delta));
+        a.sopc("s_cmp_le_u32", S(index), I(last - first));
+        a.sop2("s_cselect_b32", host, S(value), S(host));
+    }
+    a.sop2("s_lshl_b32", host, S(host), I(12));
+    Some(host)
+}
+
 /// Copy a plain descriptor into dead scalar registers and convert its layout. The
 /// native gfx1011 and gfx1036 bounds probes agree with gfx11's end checks, so the
 /// guest OOB_SELECT bits and the hardware memory instruction remain intact.
-fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>, Refusal> {
+fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128, dynamic_formats: bool) -> Result<Vec<u32>, Refusal> {
     use crate::asm::Asm;
     use crate::asm::Src::{I, L, S};
     let Some(formatted) = vsharp_user(i)? else {
         return Err(Refusal(format!("{:#x}: instruction has no buffer descriptor to convert", i.pc)));
     };
-    let host_format = if !formatted {
+    let host_format = if dynamic_formats {
+        None
+    } else if !formatted {
         if use_info.guest_format.is_some_and(|format| format >= 128) {
             return Err(Refusal(format!("{:#x}: guest V# format exceeds its field", i.pc)));
         }
@@ -392,7 +426,11 @@ fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>
     // hardware OOB_SELECT and addressing fields are unchanged (Mesa gfx11/12-rsrc.json).
     let clear_host_fields: u32 = (3 << 18) | (0xf << 24);
     let word3 = descriptor + 3;
-    if host_format.is_some_and(|(guest, host)| guest as u32 == host) {
+    if formatted && dynamic_formats {
+        let format = dynamic_vsharp_format(&mut prefix, word3, &mut free).ok_or_else(unavailable)?;
+        prefix.sop2("s_and_b32", word3, S(word3), L(!(clear_host_fields | (0x3f << 12))));
+        prefix.sop2("s_or_b32", word3, S(word3), S(format));
+    } else if host_format.is_some_and(|(guest, host)| guest as u32 == host) {
         // The common formats have identical values; keep their six low bits.
         prefix.sop2("s_and_b32", word3, S(word3), L(!clear_host_fields));
     } else {
@@ -424,6 +462,36 @@ fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>
     };
     let mut out = prefix.words();
     out.extend([i.w0, (i.w1 & !((0x1f << 16) | (0xff << 24))) | (descriptor as u32 / 4) << 16 | (scalar_offset as u32) << 24]);
+    Ok(out)
+}
+
+fn is_bvh_use(i: &Inst) -> bool {
+    i.enc == Enc::Mimg && matches!(i.base_name(), Some("image_bvh_intersect_ray" | "image_bvh64_intersect_ray"))
+}
+
+/// PS5 QBVH nodes are read in place on newer RDNA. Only the resource bits
+/// reserved on the guest and repurposed on the host need clearing; the base,
+/// bounds, sort and return mode remain the guest's. Keep its descriptor intact.
+fn bvh_shim(i: &Inst, raw: &[u32], mut free: u128) -> Result<Vec<u32>, Refusal> {
+    use crate::asm::{Asm, Src::{I, L, S}};
+    let source = i.mimg_srsrc();
+    if raw.len() < 2 || source + 4 > OP_VCC_LO {
+        return Err(Refusal(format!("{:#x}: BVH descriptor exceeds general-purpose SGPRs", i.pc)));
+    }
+    let unavailable = || Refusal(format!("{:#x}: no scalar scratch registers for BVH descriptor", i.pc));
+    let descriptor = take_sgprs(&mut free, 4, 4).ok_or_else(unavailable)?;
+    let saved_scc = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
+    let mut a = Asm::new();
+    a.sop2("s_cselect_b32", saved_scc, I(1), I(0));
+    a.sop1("s_mov_b64", descriptor, S(source));
+    a.sop1("s_mov_b64", descriptor + 2, S(source + 2));
+    a.sop2("s_and_b32", descriptor + 1, S(descriptor + 1), L(!(7 << 20)));
+    a.sop2("s_and_b32", descriptor + 3, S(descriptor + 3), L(!(0x1f << 19)));
+    a.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
+    let mut out = a.words();
+    let mut inst = raw.to_vec();
+    inst[1] = (inst[1] & !(0x1f << 16)) | (descriptor as u32 / 4) << 16;
+    out.extend(inst);
     Ok(out)
 }
 
@@ -519,10 +587,14 @@ pub fn common_subset_with_image_uses(
     if image_uses.len() != images.len() || image_uses.keys().any(|pc| shim_uses.contains_key(pc)) {
         return Err(Refusal("duplicate image descriptor shim PC".into()));
     }
-    let scratch = if shims.is_empty() && samplers.is_empty() && images.is_empty() {
+    let bvh_pcs: Vec<_> = code.iter().filter(|i| is_bvh_use(i)).map(|i| i.pc).collect();
+    if bvh_pcs.iter().any(|pc| shim_uses.contains_key(pc) || sampler_uses.contains_key(pc) || image_uses.contains_key(pc)) {
+        return Err(Refusal("BVH resource cannot use an ordinary descriptor shim".into()));
+    }
+    let scratch = if shims.is_empty() && samplers.is_empty() && images.is_empty() && bvh_pcs.is_empty() {
         crate::HashMap::default()
     } else {
-        let mut pcs: Vec<_> = shim_uses.keys().chain(sampler_uses.keys()).chain(image_uses.keys()).copied().collect();
+        let mut pcs: Vec<_> = shim_uses.keys().chain(sampler_uses.keys()).chain(image_uses.keys()).copied().chain(bvh_pcs.iter().copied()).collect();
         pcs.sort_unstable();
         pcs.dedup();
         let masks = scratch_sgprs_before(&code, &pcs)?;
@@ -536,7 +608,7 @@ pub fn common_subset_with_image_uses(
     let static_jumps: crate::HashMap<u32, u32> = crate::pcflow::PcFlow::of(&code).map(|f| f.static_jumps.into_iter().collect()).unwrap_or_default();
     let wanted = |i: &Inst| {
         let name = i.base_name().unwrap_or("");
-        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name.starts_with("s_cmpk_") || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc) || image_uses.contains_key(&i.pc)
+        matches!(i.ext, Ext::Sdwa(_)) || is_bvh_use(i) || is_mul_add(name) || name.starts_with("s_cmpk_") || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc) || image_uses.contains_key(&i.pc)
     };
     if !code.iter().any(wanted) && !code.iter().any(crate::pcflow::is_pc_op) {
         st.out_insts = st.insts;
@@ -613,8 +685,18 @@ pub fn common_subset_with_image_uses(
         }
         let mut out: Vec<u32> = Vec::new();
         let mut n_out = 0u32;
+        if is_bvh_use(i) {
+            let mut rewritten = bvh_shim(i, &raw, scratch[&i.pc] & !reserved_sgprs)?;
+            let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
+            last_copy = Some(copy);
+            st.descriptor_reuses += reused as u32;
+            st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("BVH shim decode: {}", e.0)))?.len() as u32;
+            st.bvh_shims += 1;
+            chunks.push(rewritten);
+            continue;
+        }
         if let Some(&use_info) = shim_uses.get(&i.pc) {
-            let mut rewritten = vsharp_shim(i, use_info, scratch[&i.pc] & !reserved_sgprs)?;
+            let mut rewritten = vsharp_shim(i, use_info, scratch[&i.pc] & !reserved_sgprs, opts.dynamic_vsharp_formats)?;
             let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
             last_copy = Some(copy);
             st.descriptor_reuses += reused as u32;
@@ -944,6 +1026,43 @@ pub fn common_subset_with_image_uses(
 mod tests {
     fn common_ftz(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>, Stats), Refusal> {
         common_subset_with(words, &Opts { code_base, float_mode: Some(0xc0), ..Opts::default() })
+    }
+
+    #[test]
+    fn dynamic_vsharp_format_maps_all_guest_values() {
+        let mut a = Asm::new();
+        let mut free = 0xfffe;
+        let host = dynamic_vsharp_format(&mut a, 0, &mut free).unwrap() as usize;
+        a.end();
+        let code = crate::decode_program(&a.words()).unwrap();
+        for guest in 0..128u8 {
+            let (s, _) = run_code(&code, 1, 0, vec![(guest as u32) << 12 | 0x30000204]);
+            assert_eq!(s[host], host_vsharp_format(guest).unwrap_or(0) << 12, "format {guest}");
+        }
+    }
+
+    #[test]
+    fn bvh_copy_clears_only_guest_reserved_host_flags() {
+        let mut a = Asm::new();
+        a.vop1("v_mov_b32", 0, crate::asm::Src::I(5));
+        let mut words = a.words();
+        // image_bvh64_intersect_ray v[12:15], v[0:11], s[0:3]
+        words.extend([0xf19c_9f01, 0x0000_0c00]);
+        let mut a = Asm::new();
+        a.end();
+        words.extend(a.words());
+        let guest = vec![0x10000000, 0x80700000, 0xffff, 0x80f80000];
+        let (out, stats) = common_subset_with_vsharp_uses(&words, &Opts::default(), &[], 0xf).unwrap();
+        assert_eq!(stats.bvh_shims, 1);
+        let code = crate::decode_program(&out).unwrap();
+        let bvh = code.iter().find(|i| is_bvh_use(i)).unwrap();
+        let descriptor = bvh.mimg_srsrc() as usize;
+        assert_ne!(descriptor, 0);
+        let (original_s, original_v) = run_code(&crate::decode_program(&words).unwrap(), 16, 0, guest.clone());
+        let (s, v) = run_code(&code, 16, 0, guest.clone());
+        assert_eq!(&s[..4], &original_s[..4]);
+        assert_eq!(&s[descriptor..descriptor + 4], &[guest[0], guest[1] & !(7 << 20), guest[2], guest[3] & !(0x1f << 19)]);
+        assert_eq!(&v[12..16], &original_v[12..16]);
     }
 
     #[test]
@@ -1608,9 +1727,9 @@ mod tests {
         assert!(common_ftz(&main, Some(guest)).is_err(), "a call is refused unless the set is said to be linked");
         let temps_from = first_free_vgpr(&main).unwrap().max(first_free_vgpr(&callee).unwrap());
         assert_eq!(temps_from, 8);
-        let (main2, st) = common_subset_with(&main, &Opts { code_base: Some(guest), calls: true, temps_from: Some(temps_from), float_mode: Some(0xc0) }).unwrap();
+        let (main2, st) = common_subset_with(&main, &Opts { code_base: Some(guest), calls: true, temps_from: Some(temps_from), float_mode: Some(0xc0), ..Opts::default() }).unwrap();
         assert_eq!((st.calls, st.mul_adds, st.static_jumps), (1, 2, 0));
-        let (callee2, st) = common_subset_with(&callee, &Opts { code_base: Some(target), calls: true, temps_from: Some(temps_from), float_mode: Some(0xc0) }).unwrap();
+        let (callee2, st) = common_subset_with(&callee, &Opts { code_base: Some(target), calls: true, temps_from: Some(temps_from), float_mode: Some(0xc0), ..Opts::default() }).unwrap();
         assert_eq!((st.calls, st.mul_adds, st.static_jumps, st.getpcs), (0, 2, 1, 1));
         assert_eq!(st.vgprs, 9, "one temporary, above the caller's v7");
         // Elsewhere: the program at another address, its callee at another distance.
@@ -1769,7 +1888,7 @@ mod tests {
             n += 1;
             // (As one of a linked set: what a program with calls needs. Its callees are not in the
             // store, so the temporaries are above its own registers here.)
-            match common_subset_with(&words, &Opts { code_base: Some(0x10_7000_0000), calls: true, temps_from: None, float_mode: Some(0xc0) }) {
+            match common_subset_with(&words, &Opts { code_base: Some(0x10_7000_0000), calls: true, temps_from: None, float_mode: Some(0xc0), ..Opts::default() }) {
                 Ok((out, st)) => {
                     ok += 1;
                     sum.calls += st.calls;
