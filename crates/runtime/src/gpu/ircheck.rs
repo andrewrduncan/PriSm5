@@ -1,13 +1,15 @@
 //! `DS_IR_CHECK=1`: the work IR against the command processor, packet by packet (ARCH-SPEC §12,
-//! M4's first gate). Each packet is decoded into a node (`guest_gpu::ir`) and the node alone
-//! advances a second copy of the guest state; at every draw and dispatch the two states must be
-//! the same, and wherever the command processor has worked out what a packet asks for, the node
-//! must say the same. Both read one copy of the packet's words, and values from memory are those
-//! the command processor read, so nothing but the decoding can differ. A difference panics.
+//! M4's first gate). The command processor executes nodes (`guest_gpu::ir`); here each node alone
+//! advances a second copy of the guest state (`guest_gpu::state`), and at every draw and dispatch
+//! the two states must be the same, as must the draws the node and that state ask for and those
+//! handed to the executor. Both read one copy of the packet's words, and values from memory are
+//! those the command processor read. A difference panics. (That a node says what its packet's
+//! words say was checked against the command processor's own decoding while it had one: the
+//! commit that introduced this file.)
 
 use super::cp::{ChunkState, Space};
 use super::exec::DrawArgs;
-use guest_gpu::ir::{self, Control, Dispatch, Draw, Memory, Node, Op, State};
+use guest_gpu::ir::{Draw, Memory, Node, Op, State};
 use guest_gpu::registers::{Bank, ControlState};
 use guest_gpu::state::GuestState;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +28,7 @@ pub fn bank(space: Space) -> Bank {
 }
 
 /// What was compared, for the log: a run that never met a kind has not checked it.
-const KINDS: [&str; 12] = ["states at commands", "direct draws", "draws left to the GPU", "indirect records", "indirect draws", "dispatches", "indirect dispatches", "CP memory", "releases", "waits", "control", "register loads"];
+const KINDS: [&str; 6] = ["states at commands", "direct draws", "draws left to the GPU", "indirect records", "indirect draws", "register loads"];
 static CHECKED: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];
 
 fn count(kind: usize) {
@@ -101,34 +103,11 @@ impl IrCheck {
         count(0);
     }
 
-    /// The operation as the command processor read it from the packet's words.
-    pub fn same(&self, legacy: Op) {
-        let Some(node) = &self.node else { panic!("IR check: {legacy:x?} outside a packet") };
-        assert_eq!(node.op, legacy, "IR check: the packet at {:#x}", node.source.address);
-        count(match legacy {
-            Op::Dispatch(Dispatch::Direct { .. }) => 5,
-            Op::Dispatch(_) => 6,
-            Op::Memory(_) => 7,
-            Op::Release(_) => 8,
-            Op::Wait(_) => 9,
-            _ => 10,
-        });
-    }
-
-    /// A branch's words, from its own decoder.
-    pub fn same_branch(&self, legacy: ir::Branch, read: &impl Fn(u64) -> u32) {
-        // (The command processor's reader starts at the branch's first word.)
-        let Some(Node { op: Op::Control(Control::Branch { arguments }), .. }) = self.node else { panic!("IR check: a branch that {:x?} is not", self.node) };
-        let ours = ir::Branch::decode(arguments, &|i| read(i - u64::from(arguments.first)));
-        assert_eq!(ours, legacy, "IR check: a branch");
-        count(10);
-    }
-
     /// LOAD_*_REG's range, and the pairs read there.
     pub fn load(&mut self, space: Space, address: u64, pairs: u32) {
         let want = Op::State(State::Load { bank: bank(space), address, pairs });
         assert_eq!(self.node.map(|n| n.op), Some(want), "IR check: register pairs");
-        count(11);
+        count(5);
     }
 
     /// The command processor wrote a register. State packets apply themselves (`end`); a load's

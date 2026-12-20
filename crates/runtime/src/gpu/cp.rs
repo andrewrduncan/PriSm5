@@ -13,8 +13,8 @@
 //! decoded and counted but not rendered yet.
 
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
-use guest_gpu::pm4::{compare, DirectDraw, DispatchIndirectAddress, Header, PacketType, WaitAddress, WaitComparison};
-use guest_gpu::ir;
+use guest_gpu::pm4::{compare, DispatchIndirectAddress, Header, PacketType, WaitAddress};
+use guest_gpu::ir::{self, Control, ContextStack, Dispatch, Draw, Frame, Marker, Memory, Node, Op, State, Sync as IrSync};
 use guest_gpu::registers::ControlState;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -203,6 +203,18 @@ pub enum Space {
     Ctx,
     Sh,
     Uc,
+}
+
+impl Space {
+    #[inline]
+    fn of(bank: guest_gpu::registers::Bank) -> Space {
+        use guest_gpu::registers::Bank;
+        match bank {
+            Bank::Context => Space::Ctx,
+            Bank::Shader => Space::Sh,
+            Bank::Uconfig => Space::Uc,
+        }
+    }
 }
 
 /// Draws, those with the last draw's context registers on the same command
@@ -1139,19 +1151,14 @@ const RUN_PASS_LABEL: u8 = 5;
 /// The label a RELEASE_MEM writes (address, value, bytes) when it is plain: at the bottom of the
 /// pipe (event 0x28), with no cache action (GCR_CNTL) and no interrupt. Nothing but a wait on the
 /// label orders anything after it, and nothing waits for what the caches hold at it.
-fn plain_label(p: &dyn Fn(u64) -> u32) -> Option<(u64, u64, u8)> {
-    plain_label_words(p).filter(|l| valid(l.0, 8))
+fn plain_label(r: &ir::Release) -> Option<(u64, u64, u8)> {
+    r.plain_label().filter(|l| valid(l.0, 8))
 }
 
-fn plain_label_words(p: &dyn Fn(u64) -> u32) -> Option<(u64, u64, u8)> {
-    let (c0, c1) = (p(0), p(1));
-    if c0 & 0x3F != 0x28 || (c0 >> 12) & 0x1FFF != 0 || !matches!((c1 >> 24) & 7, 0 | 3) {
-        return None;
-    }
-    let a = addr64(p(2) & !3, p(3));
-    match (c1 >> 29) & 7 {
-        1 => Some((a, p(4) as u64, 4)),
-        2 => Some((a, addr64(p(4), p(5)), 8)),
+/// The RELEASE_MEM whose payload words `p` reads (a planner's walk).
+fn release_of(p: &dyn Fn(u64) -> u32) -> Option<ir::Release> {
+    match ir::decode(0, 3 << 30 | 6 << 16 | op::RELEASE_MEM << 8, 7, &p).op {
+        Op::Release(r) => Some(r),
         _ => None,
     }
 }
@@ -3396,17 +3403,10 @@ impl Cp {
             // A timestamp or label wait the run holds (`run_pass`); else it
             // and the rest go to the main command processor.
             if kept {
-                let ok = if self.ir_check.is_some() {
-                    let words: Vec<u32> = (0..n).map(p).collect();
-                    let read = |i: u64| words.get(i as usize).copied().unwrap_or_else(|| p(i));
-                    let outer = self.ir_begin(h, cur, n, &read);
-                    let ok = if opcode == op::WRITE_DATA { self.chunk_write_data(n, &read) } else { self.chunk_pass(opcode, cur, &read) };
-                    self.ir_check.as_mut().unwrap().end(&read, outer);
-                    ok
-                } else if opcode == op::WRITE_DATA {
-                    self.chunk_write_data(n, &p)
-                } else {
-                    self.chunk_pass(opcode, cur, &p)
+                let node = ir::decode(cur, h, n, &p);
+                let ok = match node.op {
+                    Op::Memory(Memory::Write { destination, fixed_address, address, data }) => self.chunk_write_data(destination, fixed_address, address, data, &p),
+                    op => self.chunk_pass(&op, cur),
                 };
                 if !ok {
                     super::par::COMMANDS.fetch_add(commands, Ordering::Relaxed);
@@ -3434,7 +3434,8 @@ impl Cp {
             if command && ((matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) && super::compile::at_first_uses()) || (matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && super::compile::gfx_ahead())) {
                 self.compile_ctx.set(Some((f.base, next, to)));
             }
-            let flow = self.packet(opcode, h, cur, n, &p);
+            let node = ir::decode(cur, h, n, &p);
+            let flow = self.packet(&node, &p);
             self.compile_ctx.set(None);
             if command {
                 for s in self.take_ahead().iter().flatten() {
@@ -3510,7 +3511,7 @@ impl Cp {
                     return Some(RUN_PASS_TS);
                 }
                 // (Its chunk's batch writes it: `Cp::plain_label_late`.)
-                (super::exec::late_labels_on() && plain_label(p).is_some()).then_some(RUN_PASS_LABEL)
+                (super::exec::late_labels_on() && release_of(p).is_some_and(|r| plain_label(&r).is_some())).then_some(RUN_PASS_LABEL)
             }
             op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
                 let wait = WaitAddress::decode(opc == op::WAIT_REG_MEM64, p);
@@ -3530,43 +3531,39 @@ impl Cp {
     /// a timestamp in its batch, or orders its batch after a passed label's
     /// writer. False: the chunk stops there (the main command processor goes
     /// on from it).
-    fn chunk_pass(&mut self, opcode: u32, at: u64, p: &dyn Fn(u64) -> u32) -> bool {
-        if opcode == op::RELEASE_MEM {
-            self.ir_release(p);
-            if let Some((a, v, n)) = plain_label(p) {
-                if self.plain_label_late(a, v, n) {
-                    return true;
+    fn chunk_pass(&mut self, op: &Op, at: u64) -> bool {
+        let (a, wide, test) = match op {
+            Op::Release(r) => {
+                if let Some((a, v, n)) = plain_label(r) {
+                    if self.plain_label_late(a, v, n) {
+                        return true;
+                    }
+                    let words = [v as u32, (v >> 32) as u32];
+                    return self.exec.as_mut().is_some_and(|e| e.gpu_cp_write(a, &words[..n as usize / 4], Some((v, n)), true));
                 }
-                let words = [v as u32, (v >> 32) as u32];
-                return self.exec.as_mut().is_some_and(|e| e.gpu_cp_write(a, &words[..n as usize / 4], Some((v, n)), true));
+                if r.data_kind() != 3 || r.raises() {
+                    return false;
+                }
+                // (Its planner wrote it: `run_pass`.)
+                let Some(e) = self.exec.as_mut() else { return false };
+                e.note_sync();
+                self.fence_pending = false;
+                RUN_PASSED[2].fetch_add(1, Ordering::Relaxed);
+                return true;
             }
-            let c = p(1);
-            if (c >> 29) & 7 != 3 || !matches!((c >> 24) & 7, 0 | 3) {
-                return false;
-            }
-            // (Its planner wrote it: `run_pass`.)
-            let Some(e) = self.exec.as_mut() else { return false };
-            e.note_sync();
-            self.fence_pending = false;
-            RUN_PASSED[2].fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
+            Op::Wait(w) => (w.at.address, w.at.wide, w.test),
+            _ => return false,
+        };
         if self.chunk_waits.binary_search(&at).is_err() {
             return false;
         }
-        let (a, wide) = (addr64(p(1), p(2)), opcode == op::WAIT_REG_MEM64);
-        self.ir_same(|| {
-            let at = WaitAddress { control: p(0), address: a, wide };
-            ir::Op::Wait(ir::Wait { at, test: at.comparison(p) })
-        });
         let v = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
         // A wait for a label this chunk's batch writes (`gfx_handshakes`; the label's packet
         // and the wait lie between the same two commands, so in one chunk): as `wait` passes
         // on the recording batch's own value, the work after it ordered after that write. A
         // label the batch no longer holds open, or another value: the chunk stops here.
         if !self.compute && gfx_handshakes() {
-            let comparison = WaitComparison::decode(wide, p(0), p);
-            let pass = |x: u64| comparison.satisfied(x);
+            let pass = |x: u64| test.satisfied(x);
             let Some(e) = self.exec.as_mut() else { return false };
             if e.label_is_late(a) {
                 e.write_late_labels();
@@ -3690,15 +3687,13 @@ impl Cp {
     /// A compute queue's worker performs a WRITE_DATA its run holds
     /// (`compute_pass`) on the GPU in its batch; false: the chunk stops
     /// there.
-    fn chunk_write_data(&mut self, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
-        let c = p(0);
-        let (dst, no_incr, count) = ((c >> 8) & 0xF, (c >> 16) & 1 != 0, n.saturating_sub(3));
-        let a = addr64(p(1), p(2));
-        self.ir_same(|| ir::Op::Memory(ir::Memory::Write { destination: dst, fixed_address: no_incr, address: a, data: ir::Body { first: 3, count: count as u32 } }));
+    fn chunk_write_data(&mut self, dst: u32, no_incr: bool, a: u64, data: ir::Body, p: &dyn Fn(u64) -> u32) -> bool {
+        let count = data.count as u64;
+        let p = |i: u64| p(data.first as u64 + i);
         if !matches!(dst, 1 | 2 | 5) || count == 0 || !valid(a, 4 * count) {
             return false;
         }
-        let vals: Vec<u32> = (0..count).map(|i| p(3 + i)).collect();
+        let vals: Vec<u32> = (0..count).map(|i| p(i)).collect();
         let label = match (count, no_incr) {
             (1, _) => Some((vals[0] as u64, 4u8)),
             (2, false) => Some((vals[0] as u64 | (vals[1] as u64) << 32, 8u8)),
@@ -4331,7 +4326,7 @@ impl Cp {
                     if !labels.contains(&a) {
                         labels.push(a);
                     }
-                    if let Some(l) = plain_label(&p).filter(|_| gfx_hs) {
+                    if let Some(l) = release_of(&p).and_then(|r| plain_label(&r)).filter(|_| gfx_hs) {
                         label_values.retain(|x| x.0 & !7 != l.0 & !7);
                         label_values.push(l);
                     }
@@ -6777,30 +6772,24 @@ impl Cp {
     /// repeat of that draw stays possible, `tune draw_repeat`): indexed
     /// indirect draws, plain NOPs, and register writes and loads and index
     /// or base settings that only write the values already there.
-    fn keeps_repeat(&self, opcode: u32, h: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
+    fn keeps_repeat(&self, node: &Node, p: &dyn Fn(u64) -> u32) -> bool {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::StateChange);
-        let same = |space: Space| {
-            let first = p(0) & 0xFFFF;
-            (1..n).all(|i| self.reg(space, first + (i - 1) as u32) == p(i))
-        };
-        // {offset, value} pairs in memory, as `load_pairs` reads them.
-        let same_pairs = |space: Space| {
-            let (a, k) = (addr64(p(0), p(1)), p(2) as u64);
-            k <= 4096 && valid(a, 8 * k.max(1)) && (0..k).all(|i| unsafe { self.reg(space, rd32(a + 8 * i) & 0xFFFF) == rd32(a + 8 * i + 4) })
-        };
-        match opcode {
-            op::DRAW_INDEX_INDIRECT => true,
-            op::NOP => !(n >= 2 && p(0) == DS_MAGIC),
-            op::SET_CONTEXT_REG => same(Space::Ctx),
-            op::SET_SH_REG => same(Space::Sh),
-            op::SET_UCONFIG_REG => same(Space::Uc),
-            op::LOAD_CONTEXT_REG_INDEX => same_pairs(Space::Ctx),
-            op::LOAD_SH_REG_INDEX => same_pairs(Space::Sh),
-            op::LOAD_UCONFIG_REG => same_pairs(Space::Uc),
-            op::INDEX_BASE => self.index_base == addr64(p(0), p(1)),
-            op::INDEX_BUFFER_SIZE => self.index_count == p(0),
-            op::NUM_INSTANCES => self.num_instances == p(0).max(1),
-            op::SET_BASE => (if set_base_dispatch(h, p(0)) { self.dispatch_indirect_base } else { self.draw_indirect_base }) == addr64(p(1), p(2)),
+        match node.op {
+            Op::Draw(Draw::Indirect { indexed: true, .. }) | Op::Nop => true,
+            // (The _INDEX forms end a repeat, whatever they write.)
+            Op::State(State::Set { bank, first, values }) => {
+                matches!(node.opcode(), op::SET_CONTEXT_REG | op::SET_SH_REG | op::SET_UCONFIG_REG) && (0..values.count).all(|i| self.reg(Space::of(bank), first + i) == p(values.word(i)))
+            }
+            // {offset, value} pairs in memory, as `load_pairs` reads them.
+            Op::State(State::Load { bank, address: a, pairs }) => {
+                let k = pairs as u64;
+                k <= 4096 && valid(a, 8 * k.max(1)) && (0..k).all(|i| unsafe { self.reg(Space::of(bank), rd32(a + 8 * i) & 0xFFFF) == rd32(a + 8 * i + 4) })
+            }
+            Op::State(State::IndexBase(a)) => self.index_base == a,
+            Op::State(State::IndexCount(n)) => self.index_count == n,
+            Op::State(State::Instances(n)) => self.num_instances == n,
+            Op::State(State::DispatchIndirectBase(a)) => self.dispatch_indirect_base == a,
+            Op::State(State::DrawIndirectBase(a)) => self.draw_indirect_base == a,
             _ => false,
         }
     }
@@ -7012,6 +7001,20 @@ impl Cp {
         None
     }
 
+    /// A direct draw's arguments from its node and the state before it; None for 8-bit indices.
+    fn direct_args(&self, draw: &Draw) -> Option<super::exec::DrawArgs> {
+        let (count, index) = match *draw {
+            Draw::Auto { count } => (count, None),
+            Draw::Indexed { count, address } => (count, Some((address, self.index_size()?))),
+            Draw::IndexOffset { count, first } => {
+                let sz = self.index_size()?;
+                (count, Some((self.index_base + first as u64 * sz as u64, sz)))
+            }
+            _ => return None,
+        };
+        Some(super::exec::DrawArgs { count, instances: self.num_instances, index, base_vertex: None, first_instance: 0, base_inst: None, gpu: None })
+    }
+
     /// DRAW_INDIRECT_MULTI / DRAW_INDEX_INDIRECT_MULTI: draws described by
     /// consecutive argument records. gfx9+ layout (Mesa radeonsi and the Agc
     /// builders emit it): data offset; BASE_VTX_LOC; START_INST_LOC;
@@ -7019,16 +7022,16 @@ impl Cp {
     /// enable; count; count address lo/hi; stride; initiator. Each draw gets
     /// its base vertex, start instance and draw index in the user SGPRs the
     /// packet names. Returns the outcome summary.
-    fn draw_indirect_multi(&mut self, indexed: bool, p: &dyn Fn(u64) -> u32) -> String {
-        let (vtx_loc, inst_loc) = (p(1) & 0xFFFF, p(2) & 0xFFFF);
+    #[allow(clippy::too_many_arguments)]
+    fn draw_indirect_multi(&mut self, indexed: bool, offset: u32, locations: ir::Locations, draw_index: ir::DrawIndex, max_count: u32, count_address: Option<u64>, stride: u32) -> String {
+        let (vtx_loc, inst_loc) = (locations.base_vertex, locations.start_instance);
         let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
-        let mut count = p(4);
+        let mut count = max_count;
         let mut count_src = format!("max {count}");
         MDI_PACKETS.fetch_add(1, Ordering::Relaxed);
-        if p(3) & (1 << 30) != 0 {
+        if let Some(ca) = count_address {
             MDI_COUNT_FROM_MEMORY.fetch_add(1, Ordering::Relaxed);
             // The count may have been written by earlier GPU work.
-            let ca = addr64(p(5), p(6));
             self.sync_reads(&[(ca, 4)]);
             let mem = if valid(ca, 4) { Some(unsafe { rd32(ca) }) } else { None };
             count_src = format!("max {count}, memory {ca:#x} = {mem:?}");
@@ -7036,10 +7039,10 @@ impl Cp {
         }
         let capturing = super::capture::capturing();
         let mut subs: Vec<String> = Vec::new();
-        let rec = if indexed { 20 } else { 16 };
-        let stride = if p(7) != 0 { p(7) as u64 } else { rec };
+        let rec = Draw::record_bytes(indexed);
+        let stride = if stride != 0 { stride as u64 } else { rec };
         {
-            let first = self.draw_indirect_base + p(0) as u64;
+            let first = self.draw_indirect_base + offset as u64;
             let ta = super::exec::draw::trace_args_addr();
             if ta != 0 && first & !0xFFF == ta & !0xFFF {
                 let w: Vec<u32> = (0..(count.min(4) as u64 * stride / 4).max(5)).map(|k| first + 4 * k).filter(|&x| valid(x, 4)).map(|x| unsafe { rd32(x) }).collect();
@@ -7048,7 +7051,7 @@ impl Cp {
         }
         // So may the arguments.
         if count > 0 {
-            let first = self.draw_indirect_base + p(0) as u64;
+            let first = self.draw_indirect_base + offset as u64;
             self.sync_reads(&[(first, (count.min(1 << 16) as u64 - 1) * stride + rec)]);
         }
         let size = if indexed { self.index_size() } else { Some(0) };
@@ -7058,7 +7061,7 @@ impl Cp {
         };
         let (mut drawn, mut outcome) = (0u32, String::new());
         for i in 0..count.min(1 << 16) {
-            let a = self.draw_indirect_base + p(0) as u64 + i as u64 * stride;
+            let a = self.draw_indirect_base + offset as u64 + i as u64 * stride;
             if !valid(a, rec) {
                 break;
             }
@@ -7088,7 +7091,7 @@ impl Cp {
                 self.set_reg(Space::Sh, inst_loc, si);
                 args.first_instance = 0;
             }
-            if let Some((loc, v)) = draw_index_reg(p(3), i) {
+            if let Some((loc, v)) = draw_index.register(i) {
                 self.set_reg(Space::Sh, loc, v);
             }
             if args.count == 0 || args.instances == 0 {
@@ -7586,6 +7589,7 @@ impl Cp {
             if command && !f.live && ((dispatch && super::compile::at_first_uses()) || (matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && super::compile::gfx_ahead())) {
                 self.compile_ctx.set(Some((f.base, next, end)));
             }
+            let node = ir::decode(cur, h, n, &p);
             if self.held.is_some() {
                 if let Some(why) = self.held_refuses(opcode, cur, n, &p) {
                     self.held_stop(why, cur);
@@ -7604,7 +7608,7 @@ impl Cp {
                 }
             }
             drop(decode);
-            let flow = self.packet(opcode, h, cur, n, &p);
+            let flow = self.packet(&node, &p);
             self.wait_ctx = None;
             self.compile_ctx.set(None);
             class_end(class, t);
@@ -7720,11 +7724,12 @@ impl Cp {
 
     pub(crate) fn packet_address(&self) -> u64 { self.cur_packet }
 
-    fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+    fn packet(&mut self, node: &Node, p: &dyn Fn(u64) -> u32) -> Flow {
+        let opcode = node.opcode();
         // (Timeline only: the open batch's time by packet, `packet_clock_top`.)
         // (Not an indirect buffer: its packets count themselves.)
         let clock = (opcode != op::INDIRECT_BUFFER && super::timeline::on()).then(std::time::Instant::now);
-        let flow = if self.ir_check.is_some() { self.packet_checked(opcode, h, at, n, p) } else { self.packet_counted(opcode, h, at, n, p) };
+        let flow = if self.ir_check.is_some() { self.packet_checked(node, p) } else { self.packet_counted(node, p) };
         if let Some(t) = clock {
             let ns = t.elapsed().as_nanos() as u64;
             PACKET_NS.with(|c| {
@@ -7735,28 +7740,20 @@ impl Cp {
         flow
     }
 
-    /// `packet_counted`, the packet decoded into an IR node beside it (`gpu::ircheck`): both from
-    /// one copy of its words.
-    fn packet_checked(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
-        let words: Vec<u32> = (0..n).map(p).collect();
+    /// `packet_counted` with the node followed by the check (`gpu::ircheck`).
+    fn packet_checked(&mut self, node: &Node, p: &dyn Fn(u64) -> u32) -> Flow {
+        // (One copy of the packet's words for both: a live buffer may change.)
+        let words: Vec<u32> = (0..node.payload()).map(p).collect();
         let read = |i: u64| words.get(i as usize).copied().unwrap_or_else(|| p(i));
-        let outer = self.ir_begin(h, at, n, &read);
-        let flow = self.packet_counted(opcode, h, at, n, &read);
-        self.ir_check.as_mut().unwrap().end(&read, outer);
-        flow
-    }
-
-    /// The node of the packet about to run becomes the check's; the states are compared before
-    /// draws and dispatches.
-    fn ir_begin(&mut self, h: u32, at: u64, n: u64, read: &impl Fn(u64) -> u32) -> Option<ir::Node> {
-        let node = ir::decode(at, h, n, read);
         let control = self.control_state();
         let c = self.ir_check.as_mut().expect("the IR check is on");
-        let outer = c.begin(node);
-        if matches!(node.op, ir::Op::Draw(_) | ir::Op::Dispatch(_)) {
+        let outer = c.begin(*node);
+        if matches!(node.op, Op::Draw(_) | Op::Dispatch(_)) {
             c.compare_state(&self.name, &self.regs, control);
         }
-        outer
+        let flow = self.packet_counted(node, &read);
+        self.ir_check.as_mut().unwrap().end(&read, outer);
+        flow
     }
 
     fn control_state(&self) -> ControlState {
@@ -7778,55 +7775,43 @@ impl Cp {
         }
     }
 
-    fn ir_release(&self, p: &dyn Fn(u64) -> u32) {
-        self.ir_same(|| {
-            let r = ir::Release { event: p(0), select: p(1), address: addr64(p(2) & !3, p(3)), data: addr64(p(4), p(5)), context: p(6) };
-            assert_eq!(r.plain_label(), plain_label_words(p), "IR check: a plain label");
-            ir::Op::Release(r)
-        });
-    }
-
-    /// What this command processor read from the packet's words, against its node.
-    #[inline]
-    fn ir_same(&self, legacy: impl FnOnce() -> ir::Op) {
-        if let Some(c) = &self.ir_check {
-            c.same(legacy());
-        }
-    }
-
-    fn packet_counted(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+    fn packet_counted(&mut self, node: &Node, p: &dyn Fn(u64) -> u32) -> Flow {
+        let opcode = node.opcode();
         let dispatch = matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT);
         let draw = matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
         // (`DS_MARKER_CENSUS`: the command's recording time under its pass's markers.)
         let census = ((draw || dispatch) && super::markers::on()).then(std::time::Instant::now);
-        let flow = self.packet_timed(opcode, h, at, n, p, draw, dispatch);
+        let flow = self.packet_timed(node, p, draw, dispatch);
         if let Some(t) = census {
             super::markers::record(&self.name, &self.markers, dispatch, t.elapsed().as_nanos() as u64);
         }
         flow
     }
 
-    fn packet_timed(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, draw: bool, dispatch: bool) -> Flow {
+    fn packet_timed(&mut self, node: &Node, p: &dyn Fn(u64) -> u32, draw: bool, dispatch: bool) -> Flow {
         let early = (draw || dispatch) && super::nan_probe::early(self, dispatch);
         if (draw || dispatch) && (super::nan_probe::active() || early) {
             // Capture disables parallel recording already. Complete this queue before and
             // after the operation so diagnostics distinguish inherited NaNs from new ones.
             self.sync();
             let sz = self.index_size().unwrap_or(4) as u64;
-            let index = match opcode {
-                op::DRAW_INDEX_2 => (addr64(p(1), p(2)), p(3) as u64 * sz),
-                op::DRAW_INDEX_OFFSET_2 => (self.index_base + p(1) as u64 * sz, p(2) as u64 * sz),
+            let index = match node.op {
+                Op::Draw(Draw::Indexed { count, address }) => (address, count as u64 * sz),
+                Op::Draw(Draw::IndexOffset { count, first }) => (self.index_base + first as u64 * sz, count as u64 * sz),
                 _ => (self.index_base, self.index_count as u64 * sz),
             };
-            let probe = super::nan_probe::before(self, dispatch, at, opcode, index, early);
-            let result = self.packet_inner(opcode, h, at, n, p);
+            let probe = super::nan_probe::before(self, dispatch, node.source.address, node.opcode(), index, early);
+            let result = self.packet_inner(node, p);
             self.sync();
             super::nan_probe::after(self, probe);
             result
-        } else { self.packet_inner(opcode, h, at, n, p) }
+        } else { self.packet_inner(node, p) }
     }
 
-    fn packet_inner(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+    /// Executes one node of the guest work IR. `p`: its packet's payload words, for what the node
+    /// names there (`ir::Body`) and for logs.
+    fn packet_inner(&mut self, node: &Node, p: &dyn Fn(u64) -> u32) -> Flow {
+        let (opcode, h, at, n) = (node.opcode(), node.header, node.source.address, node.payload());
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::PacketDispatch);
         let _detail = super::timeline::detail(if is_state(opcode) { "record: state tracking" }
             else if matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) { "record: draw" }
@@ -7838,112 +7823,72 @@ impl Cp {
                 op::INDIRECT_BUFFER => "record: indirect buffer", _ => "record: memory and control packet",
             } });
         crate::placement::note(&|| crate::log::thread_name());
-        if self.repeat_ok && !self.keeps_repeat(opcode, h, n, p) {
+        if self.repeat_ok && !self.keeps_repeat(node, p) {
             self.repeat_ok = false;
             REPEAT_ENDS[(opcode & 0xFF) as usize].fetch_add(1, Ordering::Relaxed);
         }
-        match opcode {
-            op::NOP => {
-                if n >= 2 && p(0) == DS_MAGIC {
-                    return self.private(p(1), at, n - 2, &|i| p(2 + i));
-                }
-            }
-            op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => self.set_range(Space::Ctx, p(0) & 0xFFFF, n, p),
-            op::SET_SH_REG | op::SET_SH_REG_INDEX => self.set_range(Space::Sh, p(0) & 0xFFFF, n, p),
-            op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
-            op::SET_CONFIG_REG => self.note("SET_CONFIG_REG ignored"),
-            op::SET_SH_REG_OFFSET => self.note("SET_SH_REG_OFFSET ignored"),
-            op::LOAD_CONTEXT_REG_INDEX => self.load_pairs(Space::Ctx, addr64(p(0), p(1)), p(2)),
-            op::LOAD_SH_REG_INDEX => self.load_pairs(Space::Sh, addr64(p(0), p(1)), p(2)),
-            op::LOAD_UCONFIG_REG => self.load_pairs(Space::Uc, addr64(p(0), p(1)), p(2)),
-            op::CLEAR_STATE => {
-                if !ctx_trace_list().is_empty() {
-                    crate::info!("CLEAR_STATE on {} (packet {:#x})", self.name, self.cur_packet);
-                }
-                self.clear_context()
-            }
-            op::CONTEXT_CONTROL | op::PFP_SYNC_ME => {}
+        match node.op {
+            Op::Nop => {}
+            Op::State(state) => self.state_node(&state, h, at, p),
+            Op::Unmodelled => self.note(if opcode == op::SET_CONFIG_REG { "SET_CONFIG_REG ignored" } else { "SET_SH_REG_OFFSET ignored" }),
+            Op::Sync(IrSync::PfpSyncMe) => {}
             // Partial flushes, cache actions and acquires order later work
             // after earlier work: GPU work is already ordered by barriers, so
             // only a following CP memory write has to wait (see `fence`).
-            op::EVENT_WRITE | op::ACQUIRE_MEM => {
-                if opcode == op::EVENT_WRITE && matches!(p(0) & 0x3F, ZPASS_DONE | PIXEL_PIPE_STAT_DUMP) && n >= 3 {
-                    zpass_dump(addr64(p(1) & !7, p(2)));
-                }
+            Op::Sync(sync) => {
                 self.fence_pending = true;
-                self.fence_kind = if opcode == op::ACQUIRE_MEM { 64 } else { (p(0) & 0x3F) as u8 };
+                self.fence_kind = match sync {
+                    IrSync::Event { event, counters } => {
+                        if let Some(a) = counters {
+                            zpass_dump(a);
+                        }
+                        (event & 0x3F) as u8
+                    }
+                    _ => 64,
+                };
                 if let Some(e) = self.exec.as_mut() {
                     e.note_sync();
                 }
             }
-            op::INDEX_TYPE => self.set_reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE, p(0)),
-            op::INDEX_BASE => self.index_base = addr64(p(0), p(1)),
-            op::INDEX_BUFFER_SIZE => self.index_count = p(0),
-            op::NUM_INSTANCES => self.num_instances = p(0).max(1),
-            op::SET_BASE => {
-                // Base index 1 = the indirect-arguments base, of dispatches when the
-                // header's shader type is compute (bit 1; the form Mesa and titles'
-                // own packet writers use), of draws otherwise; our Agc emitter writes
-                // index 2 for dispatches (`sceAgcDcbSetBaseIndirectArgs`).
-                let base = addr64(p(1), p(2));
-                // (Diagnosis, `DS_TRACE_SET_BASE=1`: the first 64 SET_BASE packets.)
-                if trace_set_base() {
-                    static N: AtomicU64 = AtomicU64::new(0);
-                    if N.fetch_add(1, Ordering::Relaxed) < 64 {
-                        crate::info!("gpu[{}]: SET_BASE header {h:#x} words {:#x} {:#x} {:#x} -> {} base {base:#x} (packet {:#x})", self.name, p(0), p(1), p(2), if set_base_dispatch(h, p(0)) { "dispatch" } else { "draw" }, self.packet_addr());
-                    }
-                }
-                if set_base_dispatch(h, p(0)) {
-                    self.dispatch_indirect_base = base
-                } else {
-                    self.draw_indirect_base = base
-                }
+            Op::Frame(Frame::Flip { handle, buffer, argument, .. }) => self.flip(handle, buffer, argument, at, n, p),
+            Op::Frame(Frame::WaitSafe { handle, buffer }) => return self.wait_safe(handle, buffer, at),
+            Op::Frame(Frame::Workload) => {}
+            Op::Marker(marker) => self.marker(marker, p),
+            Op::Memory(Memory::LodStats { buffer, size, flags }) => self.lod_stats(buffer, size as u64, flags),
+            Op::Draw(Draw::MultiInstanced) => {
+                DRAWS.fetch_add(1, Ordering::Relaxed);
+                self.note("multi-instanced draws are not rendered yet");
             }
-            _ if h & 1 != 0 && matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO | op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) && matches!(self.pred_value(), Some((false, _))) => {
+            Op::Draw(_) | Op::Dispatch(_) if node.predicated() && matches!(self.pred_value(), Some((false, _))) => {
                 // Predicated and the predicate says skip (SET_PREDICATION; occlusion results
                 // from `zpass_dump` always read visible, so only memory predicates skip).
                 PRED_SKIPS.fetch_add(1, Ordering::Relaxed);
                 self.note("a predicated draw or dispatch skipped");
             }
-            op::SET_PREDICATION => {
-                let ctl = p(0);
+            Op::Control(Control::Predication { control: ctl, address: addr, count }) => {
                 let pop = (ctl >> 16) & 7;
-                let addr = addr64(p(1), p(2));
-                self.ir_same(|| ir::Op::Control(ir::Control::Predication { control: ctl, address: addr, count: if n >= 4 { p(3) } else { 0 } }));
-                self.pred = (pop != 0).then_some(Pred { op: pop, cond: (ctl >> 8) & 1, addr, count: if n >= 4 { p(3) } else { 0 } });
+                self.pred = (pop != 0).then_some(Pred { op: pop, cond: (ctl >> 8) & 1, addr, count });
                 if super::capture::capturing() {
                     let what = self.pred_value().map(|(d, w)| format!("{w} -> {}", if d { "draw" } else { "skip" })).unwrap_or_else(|| "clear".into());
-                    super::capture::packet(self, &format!("SET_PREDICATION op {pop} cond {} wait {} addr {addr:#x} count {}: {what}", (ctl >> 8) & 1, (ctl >> 12) & 1, if n >= 4 { p(3) } else { 0 }));
+                    super::capture::packet(self, &format!("SET_PREDICATION op {pop} cond {} wait {} addr {addr:#x} count {}: {what}", (ctl >> 8) & 1, (ctl >> 12) & 1, count));
                 }
             }
-            op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT
-            | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO => {
+            Op::Draw(draw) => {
                 DRAWS.fetch_add(1, Ordering::Relaxed);
                 super::exec::draw::TRACE_DRAW.with(|c| c.set(false));
-                let instances = self.num_instances;
                 let mut multi: Option<String> = None;
                 let mut indirect: Option<String> = None;
-                let args = match opcode {
-                    op::DRAW_INDEX_AUTO | op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 => {
-                        let direct = match opcode {
-                            op::DRAW_INDEX_AUTO => Some(DirectDraw::auto(p)),
-                            op::DRAW_INDEX_2 => self.index_size().map(|sz| DirectDraw::indexed(p, sz)),
-                            _ => self.index_size().map(|sz| DirectDraw::offset(p, self.index_base, sz)),
-                        };
-                        direct.map(|draw| super::exec::DrawArgs {
-                            count: draw.count, instances, index: draw.index, base_vertex: None,
-                            first_instance: 0, base_inst: None, gpu: None,
-                        })
-                    }
-                    op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => 'args: {
+                let args = match draw {
+                    Draw::Auto { .. } | Draw::Indexed { .. } | Draw::IndexOffset { .. } => self.direct_args(&draw),
+                    Draw::Indirect { indexed, offset, locations } => 'args: {
                         // Arguments may have been written by earlier GPU work.
-                        let a = self.draw_indirect_base + p(0) as u64;
+                        let a = self.draw_indirect_base + offset as u64;
                         let ta = super::exec::draw::trace_args_addr();
                         let traced = ta != 0 && a & !0xFFF == ta & !0xFFF;
                         super::exec::draw::TRACE_DRAW.with(|c| c.set(traced));
                         if traced && valid(a, 20) {
                             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] };
-                            crate::info!("trace args {a:#x} [{}] for flip {}: {w:?} vs {:#x} ps {:#x} locs {:#x} repeat_ok {}", self.name, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, super::shaders::ngg_addr(self), super::shaders::ps_addr(self), p(1), self.repeat_ok);
+                            crate::info!("trace args {a:#x} [{}] for flip {}: {w:?} vs {:#x} ps {:#x} locs {:#x} repeat_ok {}", self.name, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, super::shaders::ngg_addr(self), super::shaders::ps_addr(self), locations.start_instance << 16 | locations.base_vertex, self.repeat_ok);
                         }
                         let laps = (!self.compute && super::tune::cp_classes()).then(|| {
                             IDRAW_GROUP.with(|g| g.set(if !self.main_gfx { 2 } else if self.past_wait.is_some() { 1 } else { 0 }));
@@ -7952,7 +7897,7 @@ impl Cp {
                         // Arguments that GPU work is still to write stay on the GPU: no
                         // shader register takes a word of them here.
                         // (Why not, counted when GPU work still writes them: `ARGS_REFUSED`.)
-                        let mut refused = if p(1) != 0 {
+                        let mut refused = if (locations.base_vertex, locations.start_instance) != (0, 0) {
                             1
                         } else if self.instance_offset_loc() != 0 {
                             2
@@ -7962,7 +7907,6 @@ impl Cp {
                             0
                         };
                         if refused == 0 {
-                            let indexed = opcode == op::DRAW_INDEX_INDIRECT;
                             let size = if indexed { self.index_size().filter(|_| self.index_count != 0) } else { Some(0) };
                             refused = 4;
                             if let Some(sz) = size {
@@ -7975,7 +7919,7 @@ impl Cp {
                             }
                         }
                         let t0 = super::exec::profiling().then(Instant::now);
-                        if self.sync_reads(&[(a, if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 })]) {
+                        if self.sync_reads(&[(a, Draw::record_bytes(indexed))]) {
                             if let Some(t0) = t0 {
                                 let us = t0.elapsed().as_micros() as u64;
                                 let c = &super::exec::ARGS_REFUSED[refused - 1];
@@ -7997,16 +7941,16 @@ impl Cp {
                         // the instance id VGPR then starts at 0. Our Agc
                         // packets name no locations: the start instance goes
                         // to the bound shader's instance-offset slot.
-                        let (vtx_loc, inst_loc) = (p(1) & 0xFFFF, p(1) >> 16);
+                        let (vtx_loc, inst_loc) = (locations.base_vertex, locations.start_instance);
                         let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
-                        let args = if opcode == op::DRAW_INDIRECT && valid(a, 16) {
+                        let args = if !indexed && valid(a, 16) {
                             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12)] };
                             self.ir_record(a, [w[0], w[1], w[2], w[3], 0]);
                             if super::capture::capturing() {
                                 indirect = Some(format!("args {w:?} locs {vtx_loc:#x}/{inst_loc:#x}"));
                             }
                             Some((super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, gpu: None }, w[2], w[3]))
-                        } else if let Some(w) = (opcode == op::DRAW_INDEX_INDIRECT && valid(a, 20)).then(|| unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] }).and_then(|w| self.checked_index_args(a, w)) {
+                        } else if let Some(w) = (indexed && valid(a, 20)).then(|| unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] }).and_then(|w| self.checked_index_args(a, w)) {
                             self.ir_record(a, w);
                             if super::verify::args_check_on() {
                                 self.args_checked = Some((a, w));
@@ -8048,8 +7992,8 @@ impl Cp {
                             a
                         })
                     }
-                    op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI => {
-                        multi = Some(self.draw_indirect_multi(opcode == op::DRAW_INDEX_INDIRECT_MULTI, p));
+                    Draw::IndirectMulti { indexed, offset, locations, draw_index, max_count, count_address, stride } => {
+                        multi = Some(self.draw_indirect_multi(indexed, offset, locations, draw_index, max_count, count_address, stride));
                         None
                     }
                     _ => {
@@ -8058,7 +8002,7 @@ impl Cp {
                     }
                 };
                 // (`DS_DRAW_RING`: direct draws too; the opcode stands in the arguments' column.)
-                if super::drawring::on() && matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_AUTO) {
+                if super::drawring::on() && matches!(draw, Draw::Auto { .. } | Draw::Indexed { .. } | Draw::IndexOffset { .. }) {
                     if let Some(a) = args.as_ref() {
                         super::drawring::note(super::shaders::ngg_addr(self), super::shaders::ps_addr(self), opcode as u64, [a.count, a.instances, 0, 0, 0], a.index.map_or(0, |i| i.0), self.index_count);
                     }
@@ -8075,7 +8019,7 @@ impl Cp {
                             }
                         }
                     }
-                    None if matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_INDIRECT) && self.index_size().is_none() => {
+                    None if matches!(draw, Draw::Indexed { .. } | Draw::IndexOffset { .. } | Draw::Indirect { indexed: true, .. }) && self.index_size().is_none() => {
                         self.note("draws with 8-bit indices are not rendered yet")
                     }
                     None => {}
@@ -8088,16 +8032,14 @@ impl Cp {
                     }
                 }
                 if super::capture::capturing() {
-                    let what = match opcode {
-                        op::DRAW_INDEX_2 => format!(
-                            "DRAW_INDEX_2 count {} index {:#x} type {} instances {}",
-                            p(3),
-                            addr64(p(1), p(2)),
+                    let what = match draw {
+                        Draw::Indexed { count, address } => format!(
+                            "DRAW_INDEX_2 count {count} index {address:#x} type {} instances {}",
                             self.reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE) & 3,
                             self.num_instances
                         ),
-                        op::DRAW_INDEX_AUTO => format!("DRAW_INDEX_AUTO count {} instances {}", p(0), self.num_instances),
-                        op::DRAW_INDEX_OFFSET_2 => format!("DRAW_INDEX_OFFSET_2 count {} offset {} base {:#x}", p(2), p(1), self.index_base),
+                        Draw::Auto { count } => format!("DRAW_INDEX_AUTO count {count} instances {}", self.num_instances),
+                        Draw::IndexOffset { count, first } => format!("DRAW_INDEX_OFFSET_2 count {count} offset {first} base {:#x}", self.index_base),
                         _ => format!("indirect draw opcode {opcode:#x} offset {:#x} base {:#x}{}", p(0), self.draw_indirect_base, indirect.take().map(|s| format!(" {s}")).unwrap_or_default()),
                     };
                     let what = match (h & 1 != 0).then(|| self.pred_value()) {
@@ -8107,22 +8049,20 @@ impl Cp {
                     };
                     super::capture::draw(self, &what);
                     // DS_CAPTURE_INDICES=1: an indexed draw's indices go to buffers/<addr>.bin.
-                    if opcode == op::DRAW_INDEX_OFFSET_2 {
+                    if let Draw::IndexOffset { count, first } = draw {
                         if let Some(sz) = self.index_size() {
-                            super::capture::save_indices(self.index_base + p(1) as u64 * sz as u64, p(2) as u64 * sz as u64);
+                            super::capture::save_indices(self.index_base + first as u64 * sz as u64, count as u64 * sz as u64);
                         }
                     }
                 }
             }
-            op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
+            Op::Dispatch(dispatch) => {
                 DISPATCHES.fetch_add(1, Ordering::Relaxed);
-                if opcode == op::DISPATCH_DIRECT {
-                    self.ir_same(|| ir::Op::Dispatch(ir::Dispatch::Direct { groups: [p(0), p(1), p(2)], initiator: p(3) }));
-                }
                 let mut indirect_groups = None;
                 let mut indirect_extra: Option<[u32; 2]> = None;
                 let mut gpu_read = false;
-                if opcode == op::DISPATCH_DIRECT {
+                match dispatch {
+                Dispatch::Direct { groups, initiator } => {
                     // DS_DELAY_CS=<shader>:<ms>: wait before that shader's
                     // dispatches (diagnosis of CPU/GPU data races).
                     static DELAY: std::sync::OnceLock<Option<(Vec<u64>, u64)>> = std::sync::OnceLock::new();
@@ -8136,8 +8076,8 @@ impl Cp {
                             std::thread::sleep(std::time::Duration::from_millis(*ms));
                         }
                     }
-                    super::emucheck::race_check(self, p(3));
-                    super::emucheck::res_hash(self, p(3));
+                    super::emucheck::race_check(self, initiator);
+                    super::emucheck::res_hash(self, initiator);
                     // `DS_SYNC_BEFORE=<shader>[,...]` (diagnosis): this queue's earlier GPU work and
                     // deferred effects complete before each dispatch of those shaders.
                     if super::emucheck::sync_before(self) {
@@ -8153,16 +8093,16 @@ impl Cp {
                             super::images::with(|im| im.one_shot_empty());
                         }
                     }
-                    super::emucheck::race_watch(self, p(3));
+                    super::emucheck::race_watch(self, initiator);
                     // DS_EMU_CHECK: interpret a sample of the groups first.
                     let check = if super::exec::enabled() && super::emucheck::wanted(self) {
                         self.sync();
-                        super::emucheck::prepare(self, [p(0), p(1), p(2)], p(3))
+                        super::emucheck::prepare(self, groups, initiator)
                     } else {
                         None
                     };
                     let after = super::emucheck::sync_after(self);
-                    self.dispatch([p(0), p(1), p(2)], p(3));
+                    self.dispatch(groups, initiator);
                     if after {
                         self.sync();
                         // (`DS_SYNC_AFTER_WAIT=1`: and waits for that work to complete.)
@@ -8181,14 +8121,11 @@ impl Cp {
                         self.sync();
                         super::emucheck::compare(c);
                     }
-                } else {
-                    // Graphics ring: [offset from the SET_BASE base, initiator];
-                    // compute queues: [address lo, address hi, initiator] (the
-                    // form sceAgcAcbDispatchIndirect emits).
-                    let address = DispatchIndirectAddress::decode(n, p);
-                    let a = address.resolve(self.dispatch_indirect_base);
-                    let initiator = p(address.initiator_index());
-                    self.ir_same(|| ir::Op::Dispatch(ir::Dispatch::Indirect { arguments: address, initiator }));
+                }
+                Dispatch::Indirect { arguments, initiator } => {
+                    // (Graphics ring: an offset from the SET_BASE base; compute queues: an
+                    // address, the form sceAgcAcbDispatchIndirect emits.)
+                    let a = arguments.resolve(self.dispatch_indirect_base);
                     // Arguments that GPU work still writes: the GPU reads them
                     // (captures and interpreter checks need the group counts).
                     let gpu = valid(a, 12) && !super::capture::capturing() && !super::nan_probe::early_on() && !(super::exec::enabled() && super::emucheck::wanted(self)) && self.dispatch_gpu_indirect(a, initiator);
@@ -8279,6 +8216,7 @@ impl Cp {
                         }
                     }
                 }
+                }
                 // DS_TRACE_CS=<shader>[,<shader>..]: the first 8 dispatches of
                 // each of those compute shaders log their resources and what
                 // the image cache holds for each image (diagnostics).
@@ -8359,23 +8297,19 @@ impl Cp {
             }
             // CP memory writes wait for shaders only after a partial flush or
             // acquire (titles synchronize with those or RELEASE_MEM first).
-            op::WRITE_DATA => self.write_data(n, p),
-            op::COPY_DATA => self.copy_data(p),
-            op::DMA_DATA => self.dma_data(p),
-            op::RELEASE_MEM => self.release_mem(p),
-            op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
+            Op::Memory(Memory::Write { destination, fixed_address, address, data }) => self.write_data(destination, fixed_address, address, data, p),
+            Op::Memory(Memory::Copy { source, destination, wide, from, to }) => self.copy_data(source, destination, wide, from, to),
+            Op::Memory(Memory::Dma(dma)) => self.dma_data(dma),
+            Op::Release(release) => self.release_mem(&release),
+            Op::Wait(ir::Wait { at: wait, test }) => {
                 if !super::tune::lazy_wait_submit() && self.held.is_none() {
                     self.submit_gpu("wait");
                 }
-                let wait = WaitAddress::decode(opcode == op::WAIT_REG_MEM64, p);
-                let comparison = wait.comparison(p);
-                self.ir_same(|| ir::Op::Wait(ir::Wait { at: wait, test: comparison }));
-                let flow = self.wait(wait.control, wait.address, wait.wide, comparison.reference, comparison.mask, at);
+                let flow = self.wait(wait.control, wait.address, wait.wide, test.reference, test.mask, at);
                 self.end_copy_scope_after_wait(wait.address, wait.wide);
                 return flow;
             }
-            op::COND_EXEC => {
-                let a = addr64(p(0), p(1));
+            Op::Control(Control::Conditional { address: a, words: skip }) => {
                 // `tune cond_narrow`: the console's command processor reads the word when it
                 // reaches the packet and waits for no shader; what must be in memory here is
                 // what the stream wrote there before: this queue's CP writes, performed by the
@@ -8401,8 +8335,6 @@ impl Cp {
                     // ahead on promises).
                     self.sync_reads(&[(a, 4)]);
                 }
-                let skip = p(3) & 0x3FFF;
-                self.ir_same(|| ir::Op::Control(ir::Control::Conditional { address: a, words: skip }));
                 // DS_TRACE_COND=1 (diagnosis): each COND_EXEC, its word and outcome.
                 static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 if *TRACE.get_or_init(|| std::env::var("DS_TRACE_COND").is_ok_and(|v| v == "1")) {
@@ -8413,19 +8345,14 @@ impl Cp {
                     return Flow::Skip(skip);
                 }
             }
-            // COND_INDIRECT_BUFFER: the same opcode with 13 payload dwords.
-            op::INDIRECT_BUFFER if n >= 13 => return self.branch(at, p),
-            op::INDIRECT_BUFFER => {
-                let a = addr64(p(0) & !3, p(1));
-                let c = p(2);
-                let size = c & 0xF_FFFF;
-                self.ir_same(|| ir::Op::Control(ir::Control::Buffer { address: a, words: size, chain: c & (1 << 20) != 0 }));
-                if c & (1 << 20) != 0 {
+            Op::Control(Control::Branch { arguments }) => return self.branch(at, ir::Branch::decode(arguments, &p)),
+            Op::Control(Control::Buffer { address: a, words: size, chain }) => {
+                if chain {
                     return Flow::Chain(a, size);
                 }
                 self.run(a, size);
             }
-            op::REWIND => {
+            Op::Control(Control::Rewind { valid }) => {
                 if !self.compute {
                     super::precache::end_scope(2);
                     self.fe2_sync(None);
@@ -8434,14 +8361,15 @@ impl Cp {
                 // to the GPU first, as at a wait: the CPU may mark it only after that work's
                 // labels (GTA 6 waits for a fence the work before the REWIND writes, then appends
                 // behind it; with the batch held open both sides waited for ever).
-                if p(0) & (1 << 31) == 0 && unsafe { rd32(at + 4) } & (1 << 31) == 0 {
+                if !valid && unsafe { rd32(at + 4) } & (1 << 31) == 0 {
                     if self.held.is_none() {
                         self.submit_gpu("rewind");
                     }
                     return self.poll_until(at, &format!("REWIND at {at:#x} (waiting for the valid bit)"), || unsafe { rd32(at + 4) } & (1 << 31) != 0);
                 }
             }
-            _ => {
+            Op::Unknown { private: Some(other) } => crate::warn!("gpu[{}]: unknown private packet op {other} at {at:#x}", self.name),
+            Op::Unknown { private: None } => {
                 if self.unknown_seen.insert(opcode) {
                     let words: Vec<String> = (0..n.min(8)).map(|i| format!("{:08x}", p(i))).collect();
                     crate::warn!("gpu[{}]: unhandled PM4 opcode {opcode:#04x} (header {h:#010x}, {n} dwords: {}) at {at:#x}", self.name, words.join(" "));
@@ -8462,18 +8390,12 @@ impl Cp {
     /// buffer whose first packet jumps back to the segment: run as a call, the buffer's older
     /// packets ran after the jump back (an earlier frame's draws, their constants freed: half the
     /// screen black, the other half streaks). `DS_BRANCH_CALL=1`: run as a call.
-    fn branch(&mut self, at: u64, a: &dyn Fn(u64) -> u32) -> Flow {
+    fn branch(&mut self, at: u64, b: ir::Branch) -> Flow {
             // (Only the work that writes what it compares, and below what it jumps to, is waited
             // for: every earlier command, as before 2026-12-16, left the GPU idle twice a frame.)
-            let ctl = a(0);
-            let cmp = addr64(a(1), a(2));
+            let (cmp, mask, reference) = (b.compare, b.mask, b.reference);
             self.sync_reads(&[(cmp, 8)]);
-            let mask = addr64(a(3), a(4));
-            let reference = addr64(a(5), a(6));
-            if let Some(c) = &self.ir_check {
-                c.same_branch(ir::Branch { function: (ctl >> 8) & 7, compare: cmp, mask, reference, then: (addr64(a(7), a(8)), a(9) & 0xF_FFFF), otherwise: (addr64(a(10), a(11)), a(12) & 0xF_FFFF) }, &|i| a(i));
-            }
-            let pass = valid(cmp, 8) && compare((ctl >> 8) & 7, unsafe { rd64(cmp) } & mask, reference & mask);
+            let pass = valid(cmp, 8) && compare(b.function, unsafe { rd64(cmp) } & mask, reference & mask);
             {
                 static LOGGED: AtomicU64 = AtomicU64::new(0);
                 static BAD: AtomicU64 = AtomicU64::new(0);
@@ -8482,19 +8404,17 @@ impl Cp {
                     crate::info!(
                         "gpu[{}]: BRANCH at {at:#x}: func {} [{cmp:#x}] = {v:#x} & {mask:#x} vs {reference:#x}: {}; then {:#x}/{} else {:#x}/{}{}",
                         self.name,
-                        (ctl >> 8) & 7,
+                        b.function,
                         if pass { "then" } else { "else" },
-                        addr64(a(7), a(8)),
-                        a(9) & 0xF_FFFF,
-                        addr64(a(10), a(11)),
-                        a(12) & 0xF_FFFF,
+                        b.then.0,
+                        b.then.1,
+                        b.otherwise.0,
+                        b.otherwise.1,
                         if valid(cmp, 8) { String::new() } else { words_around(at + 64) }
                     );
                 }
             }
-            let (lo, hi, s) = if pass { (a(7), a(8), a(9)) } else { (a(10), a(11), a(12)) };
-            let target = addr64(lo, hi);
-            let size = s & 0xF_FFFF;
+            let (target, size) = if pass { b.then } else { b.otherwise };
             if target != 0 && size != 0 {
                 self.sync_reads(&[(target, size as u64 * 4)]);
             }
@@ -8552,10 +8472,10 @@ impl Cp {
         crate::info!("list dump {n}: then {addr:#x} of {size} dwords at depth {}; registers {} context, {} shader, {} other", self.depth, self.regs.ctx.len(), self.regs.sh.len(), self.regs.uc.len());
     }
 
-    fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+    fn set_range(&mut self, space: Space, first: u32, values: ir::Body, p: &dyn Fn(u64) -> u32) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Registers);
-        for i in 1..n {
-            self.set_reg(space, first + (i - 1) as u32, p(i));
+        for i in 0..values.count {
+            self.set_reg(space, first + i, p(values.word(i)));
         }
     }
 
@@ -8615,17 +8535,13 @@ impl Cp {
         }
     }
 
-    fn write_data(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
-        let c = p(0);
-        let dst = (c >> 8) & 0xF;
-        let no_incr = (c >> 16) & 1 != 0;
-        let a = addr64(p(1), p(2));
-        let count = n.saturating_sub(3);
-        self.ir_same(|| ir::Op::Memory(ir::Memory::Write { destination: dst, fixed_address: no_incr, address: a, data: ir::Body { first: 3, count: count as u32 } }));
+    fn write_data(&mut self, dst: u32, no_incr: bool, a: u64, data: ir::Body, p: &dyn Fn(u64) -> u32) {
+        let count = data.count as u64;
+        let p = |i: u64| p(data.first as u64 + i);
         if dst == 3 {
             // To GDS: DST_ADDR is a byte offset in it.
             for i in 0..count {
-                gds_write(if no_incr { a } else { a + 4 * i }, p(3 + i));
+                gds_write(if no_incr { a } else { a + 4 * i }, p(i));
             }
             gds_note(&self.name, self.cur_packet, || format!("WRITE_DATA {count} dwords -> GDS {a:#x}"));
             return;
@@ -8639,7 +8555,7 @@ impl Cp {
                 if count == 0 {
                     return;
                 }
-                let vals: Vec<u32> = (0..count).map(|i| p(3 + i)).collect();
+                let vals: Vec<u32> = (0..count).map(|i| p(i)).collect();
                 let (name, at) = (self.name.clone(), self.cur_packet);
                 let len = if no_incr { 4 } else { 4 * count };
                 let label = match (count, no_incr) {
@@ -8683,13 +8599,13 @@ impl Cp {
             0 => {
                 for i in 0..count {
                     let r = (a as u32).wrapping_add(if no_incr { 0 } else { 4 * i as u32 });
-                    self.write_reg_addr(r, p(3 + i));
+                    self.write_reg_addr(r, p(i));
                 }
             }
             _ => {
                 if self.unknown_seen.insert(0x1_0000 | dst) {
-                    let words: Vec<String> = (0..n.min(6)).map(|i| format!("{:08x}", p(i))).collect();
-                    crate::warn!("gpu[{}]: WRITE_DATA with dst_sel {dst} ignored (addr {a:#x}; {})", self.name, words.join(" "));
+                    let words: Vec<String> = (0..count.min(3)).map(|i| format!("{:08x}", p(i))).collect();
+                    crate::warn!("gpu[{}]: WRITE_DATA with dst_sel {dst} ignored (addr {a:#x}; data {})", self.name, words.join(" "));
                 }
             }
         }
@@ -8706,15 +8622,8 @@ impl Cp {
         }
     }
 
-    fn copy_data(&mut self, p: &dyn Fn(u64) -> u32) {
-        let c = p(0);
-        let src = c & 0xF;
-        let dst = (c >> 8) & 0xF;
-        let wide = (c >> 16) & 1 != 0;
+    fn copy_data(&mut self, src: u32, dst: u32, wide: bool, src_v: u64, dst_a: u64) {
         COPY_KINDS[(src * 16 + dst) as usize].fetch_add(1, Ordering::Relaxed);
-        let src_v = addr64(p(1), p(2));
-        let dst_a = addr64(p(3), p(4));
-        self.ir_same(|| ir::Op::Memory(ir::Memory::Copy { source: src, destination: dst, wide, from: src_v, to: dst_a }));
         if matches!(src, 1 | 2) && !valid(src_v, 8) {
             crate::error!("gpu[{}]: COPY_DATA from {src_v:#x} outside guest memory", self.name);
             return;
@@ -8839,23 +8748,10 @@ impl Cp {
         false
     }
 
-    fn dma_data(&mut self, p: &dyn Fn(u64) -> u32) {
-        let c1 = p(0);
-        let c6 = p(5);
-        let src_sel = (c1 >> 29) & 3;
-        let dst_sel = (c1 >> 20) & 3;
-        let bytes = (c6 & 0x03FF_FFFF) as u64;
-        let sas = (c6 >> 26) & 1 != 0;
-        let das = (c6 >> 27) & 1 != 0;
-        let saic = (c6 >> 28) & 1 != 0;
-        let daic = (c6 >> 29) & 1 != 0;
-        let src = addr64(p(1), p(2));
-        let dst = addr64(p(3), p(4));
-        self.ir_same(|| {
-            let d = ir::Dma { control: c1, command: c6, from: src, to: dst };
-            assert_eq!((d.source(), d.destination(), d.bytes(), d.from_register(), d.to_register(), d.from_fixed(), d.to_fixed()), (src_sel, dst_sel, bytes, sas, das, saic, daic), "IR check: DMA_DATA's fields");
-            ir::Op::Memory(ir::Memory::Dma(d))
-        });
+    fn dma_data(&mut self, d: ir::Dma) {
+        let (src_sel, dst_sel, bytes) = (d.source(), d.destination(), d.bytes());
+        let (sas, das, saic, daic) = (d.from_register(), d.to_register(), d.from_fixed(), d.to_fixed());
+        let (src, dst) = (d.from, d.to);
         if bytes == 0 {
             return;
         }
@@ -9044,29 +8940,24 @@ impl Cp {
         true
     }
 
-    fn release_mem(&mut self, p: &dyn Fn(u64) -> u32) {
-        self.ir_release(p);
-        if let Some((a, v, n)) = plain_label(p) {
+    fn release_mem(&mut self, r: &ir::Release) {
+        let (int_sel, data_sel) = (r.interrupt(), r.data_kind());
+        if let Some((a, v, n)) = plain_label(r) {
             if self.plain_label_late(a, v, n) {
-                RELEASE_KINDS[((p(1) >> 29 & 7) * 8 + (p(1) >> 24 & 7)) as usize].fetch_add(1, Ordering::Relaxed);
+                RELEASE_KINDS[(data_sel * 8 + int_sel) as usize].fetch_add(1, Ordering::Relaxed);
                 return;
             }
         }
         if let Some(e) = self.exec.as_mut() {
             e.note_sync();
         }
-        let data_cntl = p(1);
-        let int_sel = (data_cntl >> 24) & 7;
-        let data_sel = (data_cntl >> 29) & 7;
         RELEASE_KINDS[(data_sel * 8 + int_sel) as usize].fetch_add(1, Ordering::Relaxed);
-        let a = addr64(p(2) & !3, p(3));
-        let data = addr64(p(4), p(5));
-        let ctx = p(6);
+        let (a, data, ctx) = (r.address, r.data, r.context);
         if data_sel == 5 {
             // GDS data to memory: DATA_LO's GDS_INDEX (dword index, bits 0-15) and NUM_DWORDS
             // (bits 16-31), copied now (the GDS writes before it have been done by then on our
             // queues, which run in order).
-            let (idx, num) = ((p(4) & 0xFFFF) as u64, ((p(4) >> 16) & 0xFFFF).max(1) as u64);
+            let (idx, num) = (data & 0xFFFF, ((data >> 16) & 0xFFFF).max(1));
             if !valid(a, 4 * num) {
                 crate::error!("gpu[{}]: RELEASE_MEM GDS data to {a:#x} outside guest memory", self.name);
                 return;
@@ -9556,205 +9447,216 @@ impl Cp {
         Flow::Next
     }
 
-    fn private(&mut self, operation: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
-        match operation {
-            // A replayed frame (`gpu::replay`) is not presented (its work
-            // completes here as for a flip).
-            pop::FLIP if super::replay::replaying() => self.sync(),
-            pop::FLIP if super::tune::flip_async() => {
-                if super::itemcensus::on() && self.is_main_gfx() {
-                    super::itemcensus::flip();
-                }
-                label_event(&self.name, b'F', 0, self.sub_index, 0, at);
-                if self.is_main_gfx() {
-                    if let Some(e) = self.exec.as_mut() {
-                        e.promote_written();
-                    }
-                }
-                // Queued now, shown once this queue's GPU work before it
-                // completed (as the hardware's CP queues it) instead of the
-                // command processor waiting for that work here.
-                let handle = a(0) as i32;
-                let index = a(1) as i32;
-                let arg = addr64(a(3), a(4)) as i64;
-                self.ir_same(|| ir::Op::Frame(ir::Frame::Flip { handle, buffer: index, mode: a(2), argument: arg }));
-                let len = 4 * (n + 3);
-                let mut r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
-                if r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) {
-                    // (The open batch submitted first: the flips filling the queue commit once
-                    // the batches holding them complete, and one may be this one: see below.)
-                    if let Some(e) = self.exec.as_mut() {
-                        e.submit_for("flip slot wait");
-                    }
-                    set_state(&self.name, format!("flip of buffer {index}: waiting for a free flip slot"));
-                    while r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() {
-                        std::thread::sleep(Duration::from_micros(500));
-                        r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
-                    }
-                    set_state(&self.name, "running".into());
-                }
-                match r {
-                    Ok(ticket) => {
-                        self.effect(true, None, Box::new(move || crate::hle::libs::videoout::commit_flip(ticket)));
-                    }
-                    Err(e) => crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})", self.name),
-                }
-                self.recheck_dropped();
-                let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-                if super::capture::needs_boundary_sync(n) { self.sync(); }
-                note_flip_clock();
-                super::capture::on_flip(n);
-                if !self.compute {
-                    super::note_run_ahead();
-                    if super::frameprobe::on() && self.name == "gpu-gfx" {
-                        super::frameprobe::flip([&self.regs.ctx, &self.regs.sh, &self.regs.uc]);
-                        super::frameprobe::flip_walk(self.walk_start(), at, len);
-                    }
-                    if self.name == "gpu-gfx" && super::runprobe::on() {
-                        super::runprobe::flip();
-                    }
+    fn flip(&mut self, handle: i32, index: i32, arg: i64, at: u64, n: u64, p: &dyn Fn(u64) -> u32) {
+        // A replayed frame (`gpu::replay`) is not presented (its work
+        // completes here as for a flip).
+        if super::replay::replaying() {
+            self.sync();
+        } else if super::tune::flip_async() {
+            if super::itemcensus::on() && self.is_main_gfx() {
+                super::itemcensus::flip();
+            }
+            label_event(&self.name, b'F', 0, self.sub_index, 0, at);
+            if self.is_main_gfx() {
+                if let Some(e) = self.exec.as_mut() {
+                    e.promote_written();
                 }
             }
-            pop::FLIP => {
-                self.sync();
-                label_event(&self.name, b'F', 0, self.sub_index, 0, at);
-                let handle = a(0) as i32;
-                let index = a(1) as i32;
-                let arg = addr64(a(3), a(4)) as i64;
-                self.ir_same(|| ir::Op::Frame(ir::Frame::Flip { handle, buffer: index, mode: a(2), argument: arg }));
-                // A full flip queue stalls the queue (as on hardware), which
-                // paces the title through its label waits.
-                let mut r = crate::hle::libs::videoout::submit_flip(handle, index, arg);
-                if r == crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL {
-                    set_state(&self.name, format!("flip of buffer {index}: waiting for a free flip slot"));
-                    while r == crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL && !crate::gpu::shutting_down() {
-                        std::thread::sleep(Duration::from_micros(500));
-                        r = crate::hle::libs::videoout::submit_flip(handle, index, arg);
+            // Queued now, shown once this queue's GPU work before it
+            // completed (as the hardware's CP queues it) instead of the
+            // command processor waiting for that work here.
+            let len = 4 * (n + 1);
+            let mut r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
+            if r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) {
+                // (The open batch submitted first: the flips filling the queue commit once
+                // the batches holding them complete, and one may be this one: see below.)
+                if let Some(e) = self.exec.as_mut() {
+                    e.submit_for("flip slot wait");
+                }
+                set_state(&self.name, format!("flip of buffer {index}: waiting for a free flip slot"));
+                while r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() {
+                    std::thread::sleep(Duration::from_micros(500));
+                    r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
+                }
+                set_state(&self.name, "running".into());
+            }
+            match r {
+                Ok(ticket) => {
+                    self.effect(true, None, Box::new(move || crate::hle::libs::videoout::commit_flip(ticket)));
+                }
+                Err(e) => crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})", self.name),
+            }
+            self.recheck_dropped();
+            let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            if super::capture::needs_boundary_sync(n) { self.sync(); }
+            note_flip_clock();
+            super::capture::on_flip(n);
+            if !self.compute {
+                super::note_run_ahead();
+                if super::frameprobe::on() && self.name == "gpu-gfx" {
+                    super::frameprobe::flip([&self.regs.ctx, &self.regs.sh, &self.regs.uc]);
+                    super::frameprobe::flip_walk(self.walk_start(), at, len);
+                }
+                if self.name == "gpu-gfx" && super::runprobe::on() {
+                    super::runprobe::flip();
+                }
+            }
+        } else {
+            self.sync();
+            label_event(&self.name, b'F', 0, self.sub_index, 0, at);
+            // A full flip queue stalls the queue (as on hardware), which
+            // paces the title through its label waits.
+            let mut r = crate::hle::libs::videoout::submit_flip(handle, index, arg);
+            if r == crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL {
+                set_state(&self.name, format!("flip of buffer {index}: waiting for a free flip slot"));
+                while r == crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL && !crate::gpu::shutting_down() {
+                    std::thread::sleep(Duration::from_micros(500));
+                    r = crate::hle::libs::videoout::submit_flip(handle, index, arg);
+                }
+                set_state(&self.name, "running".into());
+            }
+            if r != 0 {
+                // The packet as executed and as it is in memory now (a
+                // command buffer reused before execution shows here).
+                let words: Vec<String> = (2..n.min(11)).map(|k| format!("{:08x}", p(k))).collect();
+                let now: Vec<String> = (0..n.min(11) + 1).map(|k| at + 4 * k).filter(|&w| guest_readable(w, 4)).map(|w| format!("{:08x}", unsafe { rd32(w) })).collect();
+                crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({r:#x}); packet at {at:#x}: args {} (memory now: {}), submitted {} ms ago", self.name, words.join(" "), now.join(" "), self.submitted_at.map_or(0, |t| t.elapsed().as_millis()));
+            }
+            self.recheck_dropped();
+            let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            note_flip_clock();
+            super::capture::on_flip(n);
+        }
+    }
+
+    fn wait_safe(&mut self, handle: i32, index: i32, at: u64) -> Flow {
+        if crate::hle::libs::videoout::buffer_busy(handle, index) && !super::replay::replaying() {
+            // (The open batch submitted first. An asynchronous flip commits once the batch
+            // holding it completes (`effect`), and that batch can be this queue's own, still
+            // being recorded: the wait then waited for itself. A self-play part was found
+            // hung so on 2026-11-22 small hours: the GPU done through the last submission,
+            // this queue recording with the flip that queued the buffer in its batch.)
+            if let Some(e) = self.exec.as_mut() {
+                e.submit_for("display buffer wait");
+            }
+            let what = format!("WaitUntilSafeForRendering: display buffer {index} is displayed or queued");
+            let flow = self.poll_until(at, &what, || !crate::hle::libs::videoout::buffer_busy(handle, index));
+            crate::hle::libs::videoout::latency::mark(0);
+            return flow;
+        }
+        crate::hle::libs::videoout::latency::mark(0);
+        Flow::Next
+    }
+
+    fn lod_stats(&mut self, buf: u64, size: u64, flags: u32) {
+        // Hardware LOD statistics (texture streaming feedback): the
+        // title reads, per counter bank (T# word 6), the 8-byte entry
+        // at 0x40 + 8 * bank: bits 56..59 the finest mip sampled (15:
+        // none), bits 32..55 a count (eboot+0xac90b0).
+        let mode = super::tune::lod_stats();
+        if buf != 0 {
+            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = SEEN.fetch_add(1, Ordering::Relaxed);
+            let writable = size >= super::lodstats::BUFFER_BYTES && guest_readable(buf, super::lodstats::BUFFER_BYTES);
+            if matches!(mode, 3 | 4) && writable && self.exec.is_some() {
+                // Copied after the work recorded so far, written to the
+                // title's buffer once that completed (before the label
+                // writes behind it).
+                let e = self.exec.as_mut().unwrap();
+                let slot = super::lodstats::take_slot();
+                let reset = (flags >> 19) & 1 != 0;
+                e.lod_stats_copy(slot, reset);
+                // (The rotated draws' banks so far: `tune lod_late`.)
+                let carry = if self.name == "gpu-gfx" { super::lodstats::end_report(reset) } else { None };
+                let name = self.name.clone();
+                let log = n < 2 || n.is_power_of_two() || n % 1000 == 0;
+                let f: Box<dyn FnOnce() + Send> = Box::new(move || {
+                    let words = super::exec::lod_stats_words(slot);
+                    let (sampled, by_mip) = unsafe { super::lodstats::write_measured(buf, &words, slot, carry.as_ref()) };
+                    if log {
+                        let mips: Vec<String> = by_mip.iter().enumerate().filter(|&(_, &c)| c > 0).map(|(m, c)| format!("{m}:{c}")).collect();
+                        crate::info!("gpu[{name}]: GetLodStats #{n} (buffer {buf:#x}, flags {flags:#x}): {sampled} of 256 counter banks sampled (finest mip:banks {}; measured on the GPU)", mips.join(" "));
                     }
-                    set_state(&self.name, "running".into());
+                });
+                e.after_gpu(f, Some((buf, super::lodstats::BUFFER_BYTES)), false);
+            } else if mode != 0 && writable {
+                // Before the label write behind it (a deferred effect).
+                let sampled = unsafe { super::lodstats::report(buf, mode, (flags >> 19) & 1 != 0) };
+                if n < 2 || n.is_power_of_two() {
+                    crate::info!("gpu[{}]: GetLodStats #{n} (buffer {buf:#x}, flags {flags:#x}): {sampled} of 256 counter banks reported as sampled at mip 0 (mode {mode}; stand-in for the hardware counters)", self.name);
                 }
-                if r != 0 {
-                    // The packet as executed and as it is in memory now (a
-                    // command buffer reused before execution shows here).
-                    let words: Vec<String> = (0..n.min(9)).map(|k| format!("{:08x}", a(k))).collect();
-                    let now: Vec<String> = (0..n.min(9) + 3).map(|k| at + 4 * k).filter(|&w| guest_readable(w, 4)).map(|w| format!("{:08x}", unsafe { rd32(w) })).collect();
-                    crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({r:#x}); packet at {at:#x}: args {} (memory now: {}), submitted {} ms ago", self.name, words.join(" "), now.join(" "), self.submitted_at.map_or(0, |t| t.elapsed().as_millis()));
-                }
-                self.recheck_dropped();
-                let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-                note_flip_clock();
-                super::capture::on_flip(n);
-            }
-            pop::WAIT_SAFE_FOR_RENDERING => {
-                let (handle, index) = (a(0) as i32, a(1) as i32);
-                self.ir_same(|| ir::Op::Frame(ir::Frame::WaitSafe { handle, buffer: index }));
-                if crate::hle::libs::videoout::buffer_busy(handle, index) && !super::replay::replaying() {
-                    // (The open batch submitted first. An asynchronous flip commits once the batch
-                    // holding it completes (`effect`), and that batch can be this queue's own, still
-                    // being recorded: the wait then waited for itself. A self-play part was found
-                    // hung so on 2026-11-22 small hours: the GPU done through the last submission,
-                    // this queue recording with the flip that queued the buffer in its batch.)
-                    if let Some(e) = self.exec.as_mut() {
-                        e.submit_for("display buffer wait");
-                    }
-                    let what = format!("WaitUntilSafeForRendering: display buffer {index} is displayed or queued");
-                    let flow = self.poll_until(at, &what, || !crate::hle::libs::videoout::buffer_busy(handle, index));
-                    crate::hle::libs::videoout::latency::mark(0);
-                    return flow;
-                }
-                crate::hle::libs::videoout::latency::mark(0);
-            }
-            pop::LOD_STATS => {
-                // Hardware LOD statistics (texture streaming feedback): the
-                // title reads, per counter bank (T# word 6), the 8-byte entry
-                // at 0x40 + 8 * bank: bits 56..59 the finest mip sampled (15:
-                // none), bits 32..55 a count (eboot+0xac90b0).
-                let (buf, size, flags) = (addr64(a(0), a(1)), a(2) as u64, a(3));
-                self.ir_same(|| ir::Op::Memory(ir::Memory::LodStats { buffer: buf, size: a(2), flags }));
-                let mode = super::tune::lod_stats();
-                if buf != 0 {
-                    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    let n = SEEN.fetch_add(1, Ordering::Relaxed);
-                    let writable = size >= super::lodstats::BUFFER_BYTES && guest_readable(buf, super::lodstats::BUFFER_BYTES);
-                    if matches!(mode, 3 | 4) && writable && self.exec.is_some() {
-                        // Copied after the work recorded so far, written to the
-                        // title's buffer once that completed (before the label
-                        // writes behind it).
-                        let e = self.exec.as_mut().unwrap();
-                        let slot = super::lodstats::take_slot();
-                        let reset = (flags >> 19) & 1 != 0;
-                        e.lod_stats_copy(slot, reset);
-                        // (The rotated draws' banks so far: `tune lod_late`.)
-                        let carry = if self.name == "gpu-gfx" { super::lodstats::end_report(reset) } else { None };
-                        let name = self.name.clone();
-                        let log = n < 2 || n.is_power_of_two() || n % 1000 == 0;
-                        let f: Box<dyn FnOnce() + Send> = Box::new(move || {
-                            let words = super::exec::lod_stats_words(slot);
-                            let (sampled, by_mip) = unsafe { super::lodstats::write_measured(buf, &words, slot, carry.as_ref()) };
-                            if log {
-                                let mips: Vec<String> = by_mip.iter().enumerate().filter(|&(_, &c)| c > 0).map(|(m, c)| format!("{m}:{c}")).collect();
-                                crate::info!("gpu[{name}]: GetLodStats #{n} (buffer {buf:#x}, flags {flags:#x}): {sampled} of 256 counter banks sampled (finest mip:banks {}; measured on the GPU)", mips.join(" "));
-                            }
-                        });
-                        e.after_gpu(f, Some((buf, super::lodstats::BUFFER_BYTES)), false);
-                    } else if mode != 0 && writable {
-                        // Before the label write behind it (a deferred effect).
-                        let sampled = unsafe { super::lodstats::report(buf, mode, (flags >> 19) & 1 != 0) };
-                        if n < 2 || n.is_power_of_two() {
-                            crate::info!("gpu[{}]: GetLodStats #{n} (buffer {buf:#x}, flags {flags:#x}): {sampled} of 256 counter banks reported as sampled at mip 0 (mode {mode}; stand-in for the hardware counters)", self.name);
-                        }
-                    } else if n < 2 || n.is_power_of_two() {
-                        crate::warn!("gpu[{}]: GetLodStats #{n} (buffer {buf:#x} size {size:#x}, flags {flags:#x}) not written (mode {mode}): the title streams no high mips", self.name);
-                    }
-                }
-            }
-            pop::WORKLOADS_ACTIVE | pop::WORKLOAD_COMPLETE => {}
-            pop::CONTEXT_STATE => match a(0) {
-                0 => self.clear_context(),
-                1 => self.ctx_stack.push(self.regs.ctx.clone()),
-                2 => match self.ctx_stack.pop() {
-                    Some(c) => {
-                        self.regs.ctx = c;
-                        self.ctx_dirty = true;
-                    }
-                    None => crate::warn!("gpu[{}]: context state pop without push at {at:#x}", self.name),
-                },
-                3 => {
-                    self.ctx_stack.push(self.regs.ctx.clone());
-                    self.clear_context();
-                }
-                other => crate::warn!("gpu[{}]: unknown context state operation {other}", self.name),
-            },
-            pop::ACB_RESET => {
-                self.regs.sh.fill(0);
-            }
-            pop::PUSH_MARKER | pop::SET_MARKER => {
-                let mut bytes = Vec::new();
-                for i in 1..n {
-                    bytes.extend_from_slice(&a(i).to_le_bytes());
-                }
-                let s = String::from_utf8_lossy(&bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())]).into_owned();
-                if operation == pop::SET_MARKER {
-                    self.markers.pop();
-                }
-                self.markers.push(s);
-                if self.markers.len() > 64 {
-                    self.markers.remove(0);
-                }
-            }
-            pop::POP_MARKER => {
-                self.markers.pop();
-            }
-            pop::BRANCH => return self.branch(at, &a),
-            pop::DRAW_INDEX_MULTI_INSTANCED => {
-                DRAWS.fetch_add(1, Ordering::Relaxed);
-                self.note("multi-instanced draws are not rendered yet");
-            }
-            _ => {
-                crate::warn!("gpu[{}]: unknown private packet op {operation} at {at:#x}", self.name);
+            } else if n < 2 || n.is_power_of_two() {
+                crate::warn!("gpu[{}]: GetLodStats #{n} (buffer {buf:#x} size {size:#x}, flags {flags:#x}) not written (mode {mode}): the title streams no high mips", self.name);
             }
         }
-        Flow::Next
+    }
+
+    /// State packets: registers, index and base state, saved contexts.
+    fn state_node(&mut self, state: &State, h: u32, at: u64, p: &dyn Fn(u64) -> u32) {
+        match *state {
+            State::Set { bank, first, values } => self.set_range(Space::of(bank), first, values, p),
+            State::Load { bank, address, pairs } => self.load_pairs(Space::of(bank), address, pairs),
+            State::IndexType(v) => self.set_reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE, v),
+            State::IndexBase(a) => self.index_base = a,
+            State::IndexCount(n) => self.index_count = n,
+            State::Instances(n) => self.num_instances = n,
+            State::DrawIndirectBase(base) | State::DispatchIndirectBase(base) => {
+                let dispatch = matches!(state, State::DispatchIndirectBase(_));
+                // (Diagnosis, `DS_TRACE_SET_BASE=1`: the first 64 SET_BASE packets.)
+                if trace_set_base() {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 64 {
+                        crate::info!("gpu[{}]: SET_BASE header {h:#x} words {:#x} {:#x} {:#x} -> {} base {base:#x} (packet {:#x})", self.name, p(0), p(1), p(2), if dispatch { "dispatch" } else { "draw" }, self.packet_addr());
+                    }
+                }
+                if dispatch {
+                    self.dispatch_indirect_base = base
+                } else {
+                    self.draw_indirect_base = base
+                }
+            }
+            State::ClearContext => {
+                if !ctx_trace_list().is_empty() {
+                    crate::info!("CLEAR_STATE on {} (packet {:#x})", self.name, self.cur_packet);
+                }
+                self.clear_context()
+            }
+            State::Context(ContextStack::Clear) => self.clear_context(),
+            State::Context(ContextStack::Push) => self.ctx_stack.push(self.regs.ctx.clone()),
+            State::Context(ContextStack::Pop) => match self.ctx_stack.pop() {
+                Some(c) => {
+                    self.regs.ctx = c;
+                    self.ctx_dirty = true;
+                }
+                None => crate::warn!("gpu[{}]: context state pop without push at {at:#x}", self.name),
+            },
+            State::Context(ContextStack::PushClear) => {
+                self.ctx_stack.push(self.regs.ctx.clone());
+                self.clear_context();
+            }
+            State::Context(ContextStack::Unknown(other)) => crate::warn!("gpu[{}]: unknown context state operation {other}", self.name),
+            State::ResetShader => self.regs.sh.fill(0),
+            State::ContextControl => {}
+        }
+    }
+
+    fn marker(&mut self, marker: Marker, p: &dyn Fn(u64) -> u32) {
+        let text = match marker {
+            Marker::Push { text } => text,
+            Marker::Set { text } => {
+                self.markers.pop();
+                text
+            }
+            Marker::Pop => {
+                self.markers.pop();
+                return;
+            }
+        };
+        let bytes: Vec<u8> = (0..text.count).flat_map(|i| p(text.word(i)).to_le_bytes()).collect();
+        self.markers.push(String::from_utf8_lossy(&bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())]).into_owned());
+        if self.markers.len() > 64 {
+            self.markers.remove(0);
+        }
     }
 }
 
@@ -10145,19 +10047,6 @@ fn eop_source(name: &str) -> u32 {
 #[cfg(test)]
 mod eop_tests {
     #[test]
-    fn plain_labels() {
-        let l = |w: [u32; 7]| super::plain_label_words(&|i| w[i as usize]);
-        // Wolverine's trail of what it draws: 64 bits at the bottom of the pipe, nothing else.
-        assert_eq!(l([0x600_0528, 0x4001_0000, 0x6DE0, 0x12, 0x747_44EA, 8, 0]), Some((0x12_0000_6DE0, 0x8_0747_44EA, 8)));
-        assert_eq!(l([0x528, 0x2000_0000, 0x6DE0, 0x12, 7, 0, 0]), Some((0x12_0000_6DE0, 7, 4)));
-        // Its timestamps, a label with an interrupt, with a cache action, with the caches' flush.
-        assert_eq!(l([0x528, 0x6001_0000, 0x4B_6A80, 0x12, 0, 0, 0]), None);
-        assert_eq!(l([0x528, 0x4201_0000, 0x6DE0, 0x12, 7, 0, 0]), None);
-        assert_eq!(l([0x528 | 1 << 14, 0x4001_0000, 0x6DE0, 0x12, 7, 0, 0]), None);
-        assert_eq!(l([0x514, 0x4001_0000, 0x6DE0, 0x12, 7, 0, 0]), None);
-    }
-
-    #[test]
     fn eop_source_by_queue() {
         assert_eq!(super::eop_source("gpu-gfx"), 0);
         assert_eq!(super::eop_source("gpu-acb0x48"), 0x48);
@@ -10211,7 +10100,8 @@ mod ir_check_tests {
 
     fn packet(cp: &mut Cp, opcode: u32, words: &[u32]) {
         let h = 3 << 30 | (words.len() as u32 - 1) << 16 | opcode << 8;
-        cp.packet(opcode, h, 0x1000, words.len() as u64, &|i| words.get(i as usize).copied().unwrap_or(0));
+        let p = |i: u64| words.get(i as usize).copied().unwrap_or(0);
+        cp.packet(&ir::decode(0x1000, h, words.len() as u64, &p), &p);
     }
 
     fn some_state(cp: &mut Cp) {
@@ -10255,7 +10145,7 @@ mod ir_check_tests {
         some_state(&mut cp);
         let words = [6, 0x5000, 1, 6, 0];
         let read = |i: u64| words[i as usize];
-        cp.ir_begin(3 << 30 | 4 << 16 | op::DRAW_INDEX_2 << 8, 0x1000, 5, &read);
+        cp.ir_check.as_mut().unwrap().begin(ir::decode(0x1000, 3 << 30 | 4 << 16 | op::DRAW_INDEX_2 << 8, 5, &read));
         cp.draw(crate::gpu::exec::DrawArgs { count: 5, instances: 1, index: Some((0x1_0000_5000, 4)), base_vertex: None, first_instance: 0, base_inst: None, gpu: None });
     }
 }

@@ -331,6 +331,17 @@ pub struct Node {
 }
 
 impl Node {
+    #[inline]
+    pub const fn opcode(&self) -> u32 {
+        crate::pm4::Header::new(self.header).opcode()
+    }
+
+    /// Payload words: the packet without its header.
+    #[inline]
+    pub const fn payload(&self) -> u64 {
+        self.source.words as u64 - 1
+    }
+
     /// The header's predicate bit: the packet runs only if SET_PREDICATION's test says so.
     #[inline]
     pub const fn predicated(self) -> bool {
