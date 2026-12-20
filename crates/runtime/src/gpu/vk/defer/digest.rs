@@ -13,6 +13,175 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// Resource identities survive individual replay iterations. Pipeline creation
+/// may warm the store long before an iteration starts; record the source
+/// SPIR-V and layout at creation, even for a binary-cache hit.
+#[derive(Default)]
+struct Identities {
+    sets: HashMap<vk::DescriptorSetLayout, u64>,
+    layouts: HashMap<vk::PipelineLayout, u64>,
+    pipelines: HashMap<vk::Pipeline, u64>,
+}
+
+static IDENTITIES: Mutex<Option<Identities>> = Mutex::new(None);
+
+fn set_id(bindings: &[crate::gpu::hal::BindingDesc], push: bool) -> u64 {
+    let mut d = Digest::new();
+    d.bytes(b"descriptor-layout-v1");
+    d.u32(u32::from(push));
+    d.u64(bindings.len() as u64);
+    for b in bindings {
+        d.u32(b.binding);
+        d.u32(b.kind as u32);
+        d.u32(b.count);
+        d.u32(b.stages.bits());
+    }
+    d.finish()
+}
+
+fn layout_id(set: Option<u64>, ranges: &[crate::gpu::hal::PushRange]) -> u64 {
+    let mut d = Digest::new();
+    d.bytes(b"pipeline-layout-v1");
+    d.u32(u32::from(set.is_some()));
+    if let Some(set) = set { d.u64(set); }
+    d.u64(ranges.len() as u64);
+    for r in ranges {
+        d.u32(r.stages.bits());
+        d.u32(r.offset);
+        d.u32(r.size);
+    }
+    d.finish()
+}
+
+pub(crate) fn register_set(
+    handle: vk::DescriptorSetLayout,
+    bindings: &[crate::gpu::hal::BindingDesc],
+    push: bool,
+) {
+    if !crate::gpu::replay::digest_enabled() { return; }
+    IDENTITIES.lock().get_or_insert_with(Identities::default).sets.insert(handle, set_id(bindings, push));
+}
+
+pub(crate) fn register_layout(
+    handle: vk::PipelineLayout,
+    set: Option<vk::DescriptorSetLayout>,
+    ranges: &[crate::gpu::hal::PushRange],
+) {
+    if !crate::gpu::replay::digest_enabled() { return; }
+    let mut ids = IDENTITIES.lock();
+    let ids = ids.get_or_insert_with(Identities::default);
+    let set = match set {
+        Some(set) => match ids.sets.get(&set) {
+            Some(&id) => Some(id),
+            None => { ids.layouts.remove(&handle); return; }
+        },
+        None => None,
+    };
+    ids.layouts.insert(handle, layout_id(set, ranges));
+}
+
+pub(crate) fn register_compute(
+    built: &crate::gpu::hal::Built<vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout>,
+    b: &crate::gpu::hal::ComputeBuild<'_>,
+) {
+    if !crate::gpu::replay::digest_enabled() { return; }
+    let set = set_id(b.bindings, built.push);
+    let layout = layout_id(Some(set), b.push_constants);
+    let mut d = Digest::new();
+    d.bytes(b"compute-program-v1");
+    d.u64(layout);
+    d.words(&crate::gpu::exec::module_code(b.spirv));
+    d.u32(u32::from(b.cache_key.is_some()));
+    if let Some(key) = b.cache_key { d.u64(key); }
+    let mut ids = IDENTITIES.lock();
+    let ids = ids.get_or_insert_with(Identities::default);
+    ids.sets.insert(built.set_layout, set);
+    ids.layouts.insert(built.layout, layout);
+    ids.pipelines.insert(built.pipeline, d.finish());
+}
+
+pub(crate) fn register_graphics(
+    built: &crate::gpu::hal::Built<vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout>,
+    b: &crate::gpu::hal::GfxBuild<'_>,
+) {
+    if !crate::gpu::replay::digest_enabled() { return; }
+    let set = set_id(b.bindings, built.push);
+    let layout = layout_id(Some(set), b.push_constants);
+    let mut d = Digest::new();
+    d.bytes(b"graphics-program-v1");
+    d.u64(layout);
+    d.u64(b.cache_key);
+    d.u32(b.topology_class as u32);
+    d.u32(u32::from(b.patches));
+    d.u32(u32::from(b.depth_clamp));
+    d.u32(u32::from(b.viewport_clamp));
+    d.u32(u32::from(b.fill));
+    d.u32(b.depth.as_raw() as u32);
+    d.u64(b.colors.len() as u64);
+    for color in b.colors { d.u32(color.as_raw() as u32); }
+    d.u64(b.blend.len() as u64);
+    for blend in b.blend {
+        d.u32(u32::from(blend.enable));
+        d.u32(blend.src_color as u32);
+        d.u32(blend.dst_color as u32);
+        d.u32(blend.color_op as u32);
+        d.u32(blend.src_alpha as u32);
+        d.u32(blend.dst_alpha as u32);
+        d.u32(blend.alpha_op as u32);
+        d.u32(u32::from(blend.write_mask));
+    }
+    d.u64(b.stages.len() as u64);
+    for stage in b.stages {
+        d.u32(stage.kind as u32);
+        d.words(&crate::gpu::exec::module_code(stage.spirv));
+    }
+    let mut ids = IDENTITIES.lock();
+    let ids = ids.get_or_insert_with(Identities::default);
+    ids.sets.insert(built.set_layout, set);
+    ids.layouts.insert(built.layout, layout);
+    ids.pipelines.insert(built.pipeline, d.finish());
+}
+
+pub(crate) fn register_internal_compute(
+    pipeline: vk::Pipeline,
+    b: &crate::gpu::hal::ComputeDesc<'_, vk::PipelineLayout>,
+) {
+    if !crate::gpu::replay::digest_enabled() { return; }
+    let mut ids = IDENTITIES.lock();
+    let ids = ids.get_or_insert_with(Identities::default);
+    let Some(&layout) = ids.layouts.get(&b.layout) else {
+        ids.pipelines.remove(&pipeline);
+        return;
+    };
+    let mut d = Digest::new();
+    d.bytes(b"internal-compute-v1");
+    d.u64(layout);
+    d.words(b.spirv);
+    d.u32(u32::from(b.subgroup32));
+    d.u32(u32::from(b.dispatch_base));
+    ids.pipelines.insert(pipeline, d.finish());
+}
+
+pub(super) fn forget_pipeline(handle: vk::Pipeline) {
+    if let Some(ids) = IDENTITIES.lock().as_mut() { ids.pipelines.remove(&handle); }
+}
+
+pub(super) fn forget_layout(handle: vk::PipelineLayout) {
+    if let Some(ids) = IDENTITIES.lock().as_mut() { ids.layouts.remove(&handle); }
+}
+
+pub(super) fn forget_set(handle: vk::DescriptorSetLayout) {
+    if let Some(ids) = IDENTITIES.lock().as_mut() { ids.sets.remove(&handle); }
+}
+
+fn pipeline_id(handle: vk::Pipeline) -> Option<u64> {
+    IDENTITIES.lock().as_ref().and_then(|ids| ids.pipelines.get(&handle).copied())
+}
+
+fn pipeline_layout_id(handle: vk::PipelineLayout) -> Option<u64> {
+    IDENTITIES.lock().as_ref().and_then(|ids| ids.layouts.get(&handle).copied())
+}
+
 struct Stream {
     digest: Digest,
     commands: u64,
@@ -187,9 +356,13 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
     match *op {
         Op::Begin(flags) => tag!("Begin", flags.as_raw()),
         Op::End => tag!("End"),
-        Op::BindPipeline(point, _) => {
+        Op::BindPipeline(point, pipeline) => {
             tag!("BindPipeline", point.as_raw());
-            unresolved!("pipeline identity");
+            if let Some(id) = pipeline_id(pipeline) {
+                d.u64(id);
+            } else {
+                unresolved!("pipeline identity");
+            }
         }
         Op::Viewports(first, span) => {
             tag!("Viewports", first, span.n);
@@ -218,8 +391,10 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
         Op::StencilCompareMask(f, v) => tag!("StencilCompareMask", f.as_raw(), v),
         Op::StencilWriteMask(f, v) => tag!("StencilWriteMask", f.as_raw(), v),
         Op::StencilReference(f, v) => tag!("StencilReference", f.as_raw(), v),
-        Op::BindSets(bp, _, first, sets, offsets) => {
+        Op::BindSets(bp, layout, first, sets, offsets) => {
             tag!("BindSets", bp.as_raw(), first, sets.n, offsets.n);
+            if let Some(id) = pipeline_layout_id(layout) { d.u64(id); }
+            else { unresolved!("pipeline layout identity"); }
             d.words(items::<u32>(list, offsets));
             unresolved!("descriptor set identity");
         }
@@ -350,10 +525,11 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
             tag!("CopyQueryPoolResults", first, n, o, stride, flags.as_raw());
             unresolved!("query pool and buffer identity");
         }
-        Op::PushConstants(_, flags, offset, span) => {
+        Op::PushConstants(layout, flags, offset, span) => {
             tag!("PushConstants", flags.as_raw(), offset);
             d.bytes(items::<u8>(list, span));
-            unresolved!("pipeline layout identity");
+            if let Some(id) = pipeline_layout_id(layout) { d.u64(id); }
+            else { unresolved!("pipeline layout identity"); }
         }
         Op::BeginRendering(flags, area, layers, mask, colors, depth, stencil) => {
             tag!("BeginRendering", flags.as_raw(), area.offset.x, area.offset.y, area.extent.width,
@@ -375,8 +551,10 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
         Op::RasterizerDiscardEnable(v) => tag!("RasterizerDiscardEnable", v),
         Op::DepthBiasEnable(v) => tag!("DepthBiasEnable", v),
         Op::PrimitiveRestartEnable(v) => tag!("PrimitiveRestartEnable", v),
-        Op::PushDescriptors(bp, _, set, writes) => {
+        Op::PushDescriptors(bp, layout, set, writes) => {
             tag!("PushDescriptors", bp.as_raw(), set, writes.n);
+            if let Some(id) = pipeline_layout_id(layout) { d.u64(id); }
+            else { unresolved!("pipeline layout identity"); }
             for w in items::<vk::WriteDescriptorSet<'static>>(list, writes) {
                 d.u32(w.dst_binding);
                 d.u32(w.dst_array_element);

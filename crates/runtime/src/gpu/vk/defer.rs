@@ -318,6 +318,21 @@ fn unheld(what: &str) {
     flush();
 }
 
+unsafe extern "system" fn destroy_pipeline(device: vk::Device, pipeline: vk::Pipeline, allocator: *const vk::AllocationCallbacks<'_>) {
+    digest::forget_pipeline(pipeline);
+    unsafe { (real().fp_v1_0().destroy_pipeline)(device, pipeline, allocator) }
+}
+
+unsafe extern "system" fn destroy_pipeline_layout(device: vk::Device, layout: vk::PipelineLayout, allocator: *const vk::AllocationCallbacks<'_>) {
+    digest::forget_layout(layout);
+    unsafe { (real().fp_v1_0().destroy_pipeline_layout)(device, layout, allocator) }
+}
+
+unsafe extern "system" fn destroy_descriptor_set_layout(device: vk::Device, layout: vk::DescriptorSetLayout, allocator: *const vk::AllocationCallbacks<'_>) {
+    digest::forget_set(layout);
+    unsafe { (real().fp_v1_0().destroy_descriptor_set_layout)(device, layout, allocator) }
+}
+
 /// The device to record with: `device` with its command functions replaced
 /// by the ones here (`DS_RECORD_SHIMS=0`: `device` as loaded).
 pub fn install(device: ash::Device) -> ash::Device {
@@ -326,6 +341,11 @@ pub fn install(device: ash::Device) -> ash::Device {
     }
     CHECK.store(std::env::var("DS_RECORD_CHECK").is_ok_and(|v| v.trim() == "1"), Ordering::Relaxed);
     let (mut f0, mut f1, mut f2, mut f3) = (device.fp_v1_0().clone(), device.fp_v1_1().clone(), device.fp_v1_2().clone(), device.fp_v1_3().clone());
+    if crate::gpu::replay::digest_enabled() {
+        f0.destroy_pipeline = destroy_pipeline;
+        f0.destroy_pipeline_layout = destroy_pipeline_layout;
+        f0.destroy_descriptor_set_layout = destroy_descriptor_set_layout;
+    }
     f0.begin_command_buffer = begin_command_buffer;
     f0.end_command_buffer = end_command_buffer;
     f0.cmd_bind_pipeline = bind_pipeline;

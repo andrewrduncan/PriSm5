@@ -148,7 +148,7 @@ impl Digest {
     }
 }
 
-fn digest_enabled() -> bool {
+pub(super) fn digest_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_HAL_DIGEST").ok().as_deref() == Some("1"))
 }
