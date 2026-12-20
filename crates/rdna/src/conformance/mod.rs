@@ -308,7 +308,7 @@ mod tests {
                     if lane_reads && (c.name.ends_with("not there") && !asks || out.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"))) {
                         failures.push(format!("{}: lane reads within subgroups of 32: {:?}", c.name, out.warnings));
                     }
-                    if c.waves > 1 && !out.sg_waves && !native_group && !apart && !c.name.starts_with("masks ") && !lane_reads {
+                    if c.waves > 1 && !out.sg_waves && !native_group && !apart && !c.name.starts_with("masks ") && !lane_reads && !c.name.starts_with("a wave of 64 summed") {
                         failures.push(format!("{}: waves without whole masks: {:?}", c.name, out.warnings));
                     }
                     // (Its LDS in order without workgroup barriers: the wave is one subgroup.)

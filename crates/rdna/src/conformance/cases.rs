@@ -403,6 +403,7 @@ pub(super) fn all() -> Vec<Case> {
     v.push(exec_halves());
     v.extend([first_bit_of_a_number(false), first_bit_of_a_number(true)]);
     v.extend([lanes_of_both_halves(false), lanes_of_both_halves(true)]);
+    v.push(sum_of_a_wave_in_part());
     v.extend([spills_and_waterfall(false), spills_and_waterfall(true)]);
     v.extend([relative_reads(false), relative_reads(true), scalars_between(false), scalars_between(true)]);
     for waves in [1, 4] {
@@ -651,6 +652,42 @@ fn lanes_of_both_halves(apart: bool) -> Case {
     a.raw(&block);
     a.end();
     Case { name: format!("lanes of both halves of a wave of 64 read, four waves{}", if apart { ", one not there" } else { "" }), wave64: true, waves: 4, lds: 0, code: a.words(), input, expect, slots: vec![] }
+}
+
+/// Four waves of 64 each summing its lanes' inputs with EXEC widened (rows by DPP, across rows
+/// by a permlane, the halves read at lanes 31 and 63 and added by a vector instruction: no
+/// scalar result for `wavered`), some lanes off before: lanes 20-31 of the first wave (lane 31
+/// among them), the whole third, lanes 40-63 of the fourth (a last wave in part). The lanes
+/// that are off still relay the sums, as the hardware's do with EXEC widened (review C34).
+fn sum_of_a_wave_in_part() -> Case {
+    let threads = 256u32;
+    let off = |l: u32| matches!(l, 20..=31 | 128..=191 | 232..=255);
+    let input: Vec<u32> = (0..threads).map(|l| if off(l) { 0 } else { 1 + l * 3 }).collect();
+    let mut block = Asm::new();
+    block.sop1("s_orn2_saveexec_b64", crate::OP_VCC_LO, S(crate::OP_EXEC_LO));
+    block.vop2("v_cndmask_b32", 8, I(0), 2);
+    for shift in [1u32, 2, 4, 8] {
+        // v_add_u32 v8, dpp(v8, row_shr:shift), v8, every row and bank.
+        block.vop2("v_add_u32", 8, Code(250), 8);
+        block.raw(&[0xFF00_0000 | (0x110 | shift) << 8 | 8]);
+    }
+    block.vop3("v_permlanex16_b32", 3, &[V(8), I(-1), I(-1)], Mods { opsel: 2, ..Mods::default() });
+    block.vop2("v_add_u32", 8, V(8), 3);
+    block.sop1("s_mov_b64", crate::OP_EXEC_LO, S(crate::OP_VCC_LO));
+    block.vop3("v_readlane_b32", 8, &[V(8), I(31)], Mods::default());
+    block.vop3("v_readlane_b32", 9, &[V(8), I(63)], Mods::default());
+    block.vop1("v_mov_b32", 4, S(9));
+    block.vop2("v_add_u32", 3, S(8), 4);
+    store(&mut block, 3, 0, threads);
+    let block = block.words();
+    let mut a = Asm::new();
+    prologue(&mut a);
+    a.vopc("v_cmpx_lt_u32", I(0), 2);
+    a.sopp("s_cbranch_execz", block.len() as u16);
+    a.raw(&block);
+    a.end();
+    let expect = (0..threads).map(|l| if off(l) { UNWRITTEN } else { (l & !63..(l & !63) + 64).map(|k| input[k as usize]).sum() }).collect();
+    Case { name: "a wave of 64 summed with lanes off, four waves".into(), wave64: true, waves: 4, lds: 0, code: a.words(), input, expect, slots: vec![] }
 }
 
 fn scattered_stores(wave64: bool) -> Case {
