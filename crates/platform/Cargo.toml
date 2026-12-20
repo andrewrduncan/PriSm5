@@ -14,3 +14,7 @@ publish = false
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+parking_lot = "0.12"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_Security"] }

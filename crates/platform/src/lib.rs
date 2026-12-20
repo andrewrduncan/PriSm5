@@ -7,3 +7,11 @@
 pub mod sys;
 #[cfg(unix)]
 pub mod reservation;
+
+#[cfg(unix)]
+pub mod os;
+#[cfg(windows)]
+pub mod os {
+    pub use windows_sys::*;
+}
+pub mod vm;
