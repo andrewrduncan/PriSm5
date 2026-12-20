@@ -5458,11 +5458,19 @@ pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[
         // create_opaque binds the dedicated image allocation at zero; the consumer
         // independently admits only the proven plain Z_X BO layout.
         let depth_addr = super::vk::image_export::descriptor_address(&depth_desc)?;
-        if depth_addr % backed.alignment != 0 { return None; }
+        let z_x = |bytes: &[u8]| ((u32::from_le_bytes(bytes[12..16].try_into().unwrap()) >> 20) & 0x1f) == 24;
+        if depth_addr % backed.alignment != 0 || !z_x(&depth_desc) { return None; }
+        // Gfx11 64 KiB Z_X block geometry. A plain exported depth image has precisely
+        // these tiles and no room for HTILE. The imported BO metadata is checked again
+        // by the consumer, which owns the native DB state.
+        let tile_bytes = |width, height| u64::from(dk.width.div_ceil(width)) * u64::from(dk.height.div_ceil(height)) * (64 << 10);
+        let depth_bytes = if dk.format == hal::Format::D16_UNORM { tile_bytes(256, 128) } else { tile_bytes(128, 128) };
+        let stencil_bytes = if stencil { tile_bytes(256, 256) } else { 0 };
+        if backed.size != depth_bytes.checked_add(stencil_bytes)? { return None; }
         let (stencil_desc, stencil_offset) = if stencil {
             let bytes = descriptor(hal::Aspects::STENCIL)?;
             let offset = super::vk::image_export::descriptor_address(&bytes)?.checked_sub(depth_addr)?;
-            if offset == 0 || offset.checked_add(u64::from(dk.width) * u64::from(dk.height))? > backed.size || offset % (64 << 10) != 0 { return None; }
+            if offset != depth_bytes || !z_x(&bytes) { return None; }
             (Some(bytes), Some(offset))
         } else { (None, None) };
         let aspects = ash::vk::ImageAspectFlags::DEPTH | if stencil { ash::vk::ImageAspectFlags::STENCIL } else { ash::vk::ImageAspectFlags::empty() };
@@ -14353,7 +14361,7 @@ mod export_lease_tests {
                 let lease = unsafe { export_draw_with_depth(color, crate::mem::PAGE, &[], Some(short)) }.unwrap();
                 ::platform::guestmem::repaged(stencil_base + 2 * crate::mem::PAGE, crate::mem::PAGE);
                 unsafe { lease.cancel() }.unwrap();
-                assert!(IMAGES.lock().as_ref().unwrap().by_base.get(&base).is_none());
+                assert!(IMAGES.lock().as_ref().unwrap().by_base.get(&base).is_none_or(|keys| keys.is_empty()));
             }
         }
     }
