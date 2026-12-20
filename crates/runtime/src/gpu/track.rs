@@ -317,7 +317,7 @@ fn spans(base: u64, size: u64) -> Option<Vec<(u64, u64, u32)>> {
     let first = base & !(PAGE - 1);
     let end = (base + size).next_multiple_of(PAGE);
     let mut v = Vec::new();
-    let st = crate::mem::MEM.lock();
+    let st = crate::mem::mapping_read();
     let mut a = first;
     while a < end {
         let m = st.find(a)?;

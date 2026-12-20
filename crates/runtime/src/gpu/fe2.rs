@@ -2733,7 +2733,7 @@ fn hole_check(written: &[u64]) {
                 let n = HOLES.fetch_add(1, Ordering::Relaxed);
                 if n < 32 {
                     // (try_lock: the caller may hold the memory map.)
-                    let map = crate::mem::MEM.try_lock().map_or_else(|| "busy".into(), |m| m.find(p).map_or_else(|| "none".into(), |v| format!("{:#x}+{:#x} {:?} '{}'", v.start, v.size, v.kind, v.name)));
+                    let map = crate::mem::try_mapping_read().map_or_else(|| "busy".into(), |m| m.find(p).map_or_else(|| "none".into(), |v| format!("{:#x}+{:#x} {:?} '{}'", v.start, v.size, v.kind, v.name)));
                     crate::warn!("fe2: a take found page {p:#x} written while armed and taken since (no write fault; flip {}, thread {}; mapping {map})", super::FRAMES.load(Ordering::Relaxed), std::thread::current().name().unwrap_or("?"));
                 }
             }
@@ -2838,8 +2838,8 @@ pub fn fe3_scan_dry2() -> [u64; 22] {
     let mut out = [0u64; 22];
     // The title's rings: its mappings named 'batch' in the mirror's span.
     let rings: Vec<(u64, u64)> = {
-        let g = crate::mem::MEM.lock();
-        g.vmas.values().filter(|v| v.name == "batch" && v.start >= MIRROR_BASE && v.end() <= MIRROR_END).map(|v| (v.start, v.end())).collect()
+        let g = crate::mem::mapping_read();
+        g.all().filter(|v| v.name == "batch" && v.start >= MIRROR_BASE && v.end() <= MIRROR_END).map(|v| (v.start, v.end())).collect()
     };
     let in_ring = |a: u64| rings.iter().any(|&(s, e)| s <= a && a < e);
     // (Per ring: the first and last page written within 2 flips, and how
@@ -6119,7 +6119,7 @@ pub fn census_sample() {
         let a = rdna::translate::PT_BASE + (((k[7] - 1) as u64) << rdna::translate::PT_PAGE_SHIFT);
         crate::info!(
             "fe2: write-back lost page {a:#x} (the title's mapping now: {}; unmapped: {}; engine owner {}; its import window last used {}; a listed import over it now: {}; {} pages lost so far)",
-            crate::mem::MEM.try_lock().map_or("not known (the map busy)".to_string(), |st| st.find(a).map_or("none".to_string(), |v| format!("{:?} prot {:#x}, made at flip {}", v.kind, v.prot, v.born))),
+            crate::mem::try_mapping_read().map_or("not known (the map busy)".to_string(), |st| st.find(a).map_or("none".to_string(), |v| format!("{:?} prot {:#x}, made at flip {}", v.kind, v.prot, v.born))),
             crate::mem::unmaps_covering(a).first().cloned().unwrap_or_else(|| "no note".into()),
             crate::engine::owner(a),
             super::exec::window_age(a).map_or("never".to_string(), |n| format!("{n} flips ago")),
@@ -8738,7 +8738,7 @@ fn audit_thread() {
 }
 
 fn audit_report(p: u64, off: usize, flip: u64, words: &str) {
-    let (map, others) = match crate::mem::MEM.try_lock() {
+    let (map, others) = match crate::mem::try_mapping_read() {
         Some(m) => {
             let v = m.find(p);
             let map = v.map_or_else(|| "none".into(), |v| format!("{:#x}+{:#x} {:?} prot {:#x} phys {:#x} '{}' born flip {}", v.start, v.size, v.kind, v.prot, v.phys, v.name, v.born));
@@ -8746,8 +8746,7 @@ fn audit_report(p: u64, off: usize, flip: u64, words: &str) {
             let others: Vec<String> = match v.filter(|v| matches!(v.kind, crate::mem::VmaKind::Direct)) {
                 Some(v) => {
                     let ph = v.phys + (p - v.start);
-                    m.vmas
-                        .values()
+                    m.all()
                         .filter(|o| matches!(o.kind, crate::mem::VmaKind::Direct) && o.start != v.start && o.phys <= ph && ph < o.phys + o.size)
                         .map(|o| format!("{:#x} (in {:#x}+{:#x} '{}' born flip {})", o.start + (ph - o.phys), o.start, o.size, o.name, o.born))
                         .collect()

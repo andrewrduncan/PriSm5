@@ -62,8 +62,8 @@ pub fn reset() {
         return;
     }
     let (maps, mtypes): (Vec<_>, Vec<i32>) = {
-        let st = crate::mem::MEM.lock();
-        st.vmas.values().filter(|v| v.start < MIRROR_END && v.end() > MIRROR_BASE && v.kind != crate::mem::VmaKind::Reserved).map(|v| ((v.start, v.end(), v.kind, v.prot, v.name.clone()), v.mtype)).unzip()
+        let st = crate::mem::mapping_read();
+        st.all().filter(|v| v.start < MIRROR_END && v.end() > MIRROR_BASE && v.kind != crate::mem::VmaKind::Reserved).map(|v| ((v.start, v.end(), v.kind, v.prot, v.name.clone()), v.mtype)).unzip()
     };
     let mut w = WINDOW.write();
     for c in &COUNTS {

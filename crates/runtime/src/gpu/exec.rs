@@ -2238,7 +2238,7 @@ fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usize)> {
     use crate::mem::VmaKind;
     // (The mixed range's view windows and private memory apart.)
     let (lo, hi) = crate::mem::same_backing(addr, lo, hi);
-    let st = crate::mem::MEM.lock();
+    let st = crate::mem::mapping_read();
     let v = st.find(addr)?;
     if v.kind == VmaKind::Reserved {
         return None;
@@ -2246,7 +2246,7 @@ fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usize)> {
     let usable = |p: &crate::mem::Vma| p.kind != VmaKind::Reserved && p.prot != 0;
     let (mut start, mut end, mut n) = (v.start, v.end(), 1);
     while start > lo {
-        match st.vmas.range(..start).next_back().map(|(_, p)| p).filter(|p| p.end() == start && usable(p)) {
+        match st.before(start).filter(|p| p.end() == start && usable(p)) {
             Some(p) => {
                 start = p.start;
                 n += 1;
@@ -2255,7 +2255,7 @@ fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usize)> {
         }
     }
     while end < hi {
-        match st.vmas.get(&end).filter(|p| usable(p)) {
+        match st.starting_at(end).filter(|p| usable(p)) {
             Some(p) => {
                 end = p.end();
                 n += 1;
@@ -2282,7 +2282,7 @@ fn absent_buffers_are_told_once_whatever_their_size() {
 
 /// Why guest [base, base+size) cannot be imported (diagnostics).
 fn unmapped_reason(base: u64, size: u64) -> String {
-    let st = crate::mem::MEM.lock();
+    let st = crate::mem::mapping_read();
     let mut p = base;
     while p < base + size {
         match st.find(p) {
@@ -2416,7 +2416,7 @@ pub(super) fn import_missed(a: u64) -> Missed {
         return Missed::Window;
     }
     let lo = a & !0xFFFF;
-    let Some((v, why)) = crate::mem::MEM.lock().find(a).map(|v| ((v.start, v.end()), missed_unusable(v.kind, v.prot))) else { return Missed::Unmapped };
+    let Some((v, why)) = crate::mem::mapping_read().find(a).map(|v| ((v.start, v.end()), missed_unusable(v.kind, v.prot))) else { return Missed::Unmapped };
     if let Some(why) = why {
         return why;
     }
@@ -2630,11 +2630,11 @@ fn import_mappings(s: u64, e: u64, covered: &mut Vec<(u64, u64)>) -> (u64, u64) 
     while a < e {
         // The next usable mapping from `a` on.
         let next = {
-            let st = crate::mem::MEM.lock();
+            let st = crate::mem::mapping_read();
             let usable = |p: &crate::mem::Vma| p.kind != crate::mem::VmaKind::Reserved && p.prot != 0;
             match st.find(a) {
                 Some(v) if usable(v) => Some(a),
-                _ => st.vmas.range(a..e).map(|(_, p)| p).find(|p| usable(p)).map(|p| p.start),
+                _ => st.starting_in(a, e).find(|p| usable(p)).map(|p| p.start),
             }
         };
         let Some(b) = next else { break };
@@ -2822,7 +2822,7 @@ fn audit_round(buf: hal::Buffer, ptr: *mut u8, next: usize) -> usize {
                 let (s, e, _, pg, born) = picks[i];
                 let at = diff[0];
                 // (The guest's mapping there now: a remap the import outlived.)
-                let map = crate::mem::MEM.try_lock().map_or_else(|| "busy".into(), |g| g.find(pg).map_or_else(|| "none".into(), |v| format!("{:#x}+{:#x} {:?} '{}'", v.start, v.size, v.kind, v.name)));
+                let map = crate::mem::try_mapping_read().map_or_else(|| "busy".into(), |g| g.find(pg).map_or_else(|| "none".into(), |v| format!("{:#x}+{:#x} {:?} '{}'", v.start, v.size, v.kind, v.name)));
                 crate::warn!(
                     "gpu: import audit: import {s:#x}..{e:#x} (born at flip {born}, now {}) reads page {pg:#x} other than the CPU does: {} bytes the CPU had neither before nor after, the first at +{at:#x} (GPU {:02x?}, CPU after {:02x?}); mapping {map}",
                     super::FRAMES.load(Relaxed),
@@ -2902,7 +2902,7 @@ fn audit_mirror(buf: hal::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) ->
         let k = AUDIT[7].fetch_add(1, Relaxed);
         if k < 64 {
             let at = diff[0];
-            let map = crate::mem::MEM.try_lock().map_or_else(|| "busy".into(), |g| g.find(p).map_or_else(|| "none".into(), |v| format!("{:#x}+{:#x} {:?} '{}'", v.start, v.size, v.kind, v.name)));
+            let map = crate::mem::try_mapping_read().map_or_else(|| "busy".into(), |g| g.find(p).map_or_else(|| "none".into(), |v| format!("{:#x}+{:#x} {:?} '{}'", v.start, v.size, v.kind, v.name)));
             // Where the write-backs store this page (the guest page table's
             // entry as the GPU sees it) against the live imports over it.
             let live: Vec<u64> = spans_read().iter().filter(|s| s.start <= p && p < s.end).map(|s| hal::buffer_address(s.buffer) + (p - s.start)).collect();
@@ -3382,7 +3382,7 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
                     None if super::dmempool::phys_of(e).is_some() => {
                         pooled += 1;
                         let phys = super::dmempool::phys_of(e);
-                        let now = crate::mem::MEM.lock().find(guest).map(|v| (v.kind == crate::mem::VmaKind::Direct).then(|| v.phys + (guest - v.start)));
+                        let now = crate::mem::mapping_read().find(guest).map(|v| (v.kind == crate::mem::VmaKind::Direct).then(|| v.phys + (guest - v.start)));
                         match now {
                             Some(Some(p)) if Some(p) == phys => {}
                             None => {
@@ -4607,7 +4607,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
         // Diagnostics: how the title mapped memory the GPU uses
         // (`DS_IMPORT_LOG=1`: every import at info level, for a census of
         // the order of first uses).
-        let st = crate::mem::MEM.lock();
+        let st = crate::mem::mapping_read();
         if let Some(v) = st.find(base) {
             if import_log() {
                 let by = IMPORT_SITE.with(|c| c.get()).map_or(String::new(), |l| format!(" for {}:{}", l.file().rsplit(['/', '\\']).next().unwrap_or(l.file()), l.line()));
@@ -24239,7 +24239,7 @@ impl Exec {
                 runs.push((a, b));
                 if PAST_STALE_LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
                     // (try_lock: the caller may hold the memory map.)
-                    let map = crate::mem::MEM.try_lock().map_or_else(|| "busy".into(), |m| m.find(a).map_or_else(|| "none".into(), |v| format!("{:#x}+{:#x} {:?} '{}'", v.start, v.size, v.kind, v.name)));
+                    let map = crate::mem::try_mapping_read().map_or_else(|| "busy".into(), |m| m.find(a).map_or_else(|| "none".into(), |v| format!("{:#x}+{:#x} {:?} '{}'", v.start, v.size, v.kind, v.name)));
                     crate::info!("gpu[{}]: a stretch past a label wait read {a:#x}..{b:#x} ({} pages) of {lo:#x}..{hi:#x}, written since its check (needs epoch {need}, its checks {}; flip {}; mapping {map})", self.name, (b - a) / super::resident::PAGE, self.past_want_min, super::FRAMES.load(Ordering::Relaxed));
                 }
                 true

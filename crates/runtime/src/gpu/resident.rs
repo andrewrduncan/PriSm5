@@ -3874,7 +3874,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
     let (mut n_dw, mut n_pg, mut n_prot, mut n_skip, mut n_stale) = (0u64, 0u64, 0u64, 0u64, 0u64);
     // The memory manager's lock order: its table, guest readers, arming (it
     // holds the first across mapping changes, which take the others).
-    let st = crate::mem::MEM.lock();
+    let st = crate::mem::mapping_read();
     let _readers = crate::mem::guest_readers();
     let _arming = arm_read(false);
     for &(ra, rk) in &runs {
