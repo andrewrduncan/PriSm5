@@ -1,7 +1,7 @@
 //! What translated code needs from the host while it runs: the loaded translations and the
 //! resolver behind `dispatch` (guest address to translation), and a thread's lookup cache.
 
-use crate::state::{Cpu, LOOKUP_ENTRIES};
+use crate::state::{Cpu, lookup_entries};
 use crate::translate::Stubs;
 use std::sync::RwLock;
 
@@ -112,12 +112,12 @@ pub fn take_miss() -> Option<u64> {
 
 /// A thread's lookup cache, empty (every entry's guest address is one no code has).
 pub fn new_lookup() -> Box<[[u64; 2]]> {
-    vec![[!0u64, 0]; LOOKUP_ENTRIES].into_boxed_slice()
+    vec![[!0u64, 0]; lookup_entries()].into_boxed_slice()
 }
 
 /// The cache slot of guest address `g` (as `dispatch` computes it).
 pub fn slot(g: u64) -> usize {
-    ((g ^ (g >> 15)) as usize) & (LOOKUP_ENTRIES - 1)
+    ((g ^ (g >> 15)) as usize) & (lookup_entries() - 1)
 }
 
 /// The guest instruction host address `pc` (in a translation) belongs to. (Safe in a signal
@@ -159,7 +159,7 @@ pub unsafe extern "C" fn resolve(cpu: *mut Cpu, _: u64) {
     match find(g) {
         Some(h) => {
             if cpu.lookup != 0 {
-                let t = unsafe { std::slice::from_raw_parts_mut(cpu.lookup as *mut [u64; 2], LOOKUP_ENTRIES) };
+                let t = unsafe { std::slice::from_raw_parts_mut(cpu.lookup as *mut [u64; 2], lookup_entries()) };
                 t[slot(g)] = [g, h];
             }
             cpu.target = h;
@@ -167,7 +167,7 @@ pub unsafe extern "C" fn resolve(cpu: *mut Cpu, _: u64) {
         None => match more(g) {
             Some(h) => {
                 if cpu.lookup != 0 {
-                    let t = unsafe { std::slice::from_raw_parts_mut(cpu.lookup as *mut [u64; 2], LOOKUP_ENTRIES) };
+                    let t = unsafe { std::slice::from_raw_parts_mut(cpu.lookup as *mut [u64; 2], lookup_entries()) };
                     t[slot(g)] = [g, h];
                 }
                 cpu.target = h;

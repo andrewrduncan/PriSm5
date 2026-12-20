@@ -241,7 +241,10 @@ impl Module {
             bail!("not a SELF or ELF file (magic {magic:#010x})");
         };
 
-        let e = &bytes[elf_off..];
+        let e = bytes.get(elf_off..).ok_or_else(|| Error("embedded ELF offset outside file".into()))?;
+        if e.len() < 64 {
+            bail!("truncated ELF64 header");
+        }
         if rd::<4>(e, 0)? != ELF_MAGIC {
             bail!("embedded ELF magic missing at {elf_off:#x}");
         }
@@ -265,7 +268,7 @@ impl Module {
         }
         let mut phdrs = Vec::with_capacity(ehdr.e_phnum as usize);
         for i in 0..ehdr.e_phnum as usize {
-            let o = ehdr.e_phoff as usize + i * 56;
+            let o = usize::try_from(ehdr.e_phoff).ok().and_then(|p| p.checked_add(i * 56)).filter(|&p| p.checked_add(56).is_some_and(|end| end <= e.len())).ok_or_else(|| Error("program header outside file".into()))?;
             phdrs.push(Phdr {
                 p_type: u32_at(e, o)?,
                 p_flags: u32_at(e, o + 4)?,
@@ -278,6 +281,16 @@ impl Module {
             });
         }
 
+        for (i, p) in phdrs.iter().enumerate() {
+            if matches!(p.p_type, PT_LOAD | PT_SCE_RELRO) {
+                if p.p_filesz > p.p_memsz || p.p_vaddr.checked_add(p.p_memsz).is_none() {
+                    bail!("invalid loadable segment {i}: file size or virtual range");
+                }
+                if matches!(container, Container::RawElf) && p.p_filesz != 0 && p.p_offset.checked_add(p.p_filesz).is_none_or(|end| end > bytes.len() as u64) {
+                    bail!("loadable segment {i} extends outside the file");
+                }
+            }
+        }
         // Locate every program header's bytes.
         let mut sources = vec![None; phdrs.len()];
         match container {
@@ -344,7 +357,7 @@ impl Module {
     pub fn segment_data(&self, i: usize) -> Option<&[u8]> {
         let p = self.phdrs.get(i)?;
         let off = self.sources.get(i).copied().flatten()? as usize;
-        self.bytes.get(off..off + p.p_filesz as usize)
+        self.bytes.get(off..off.checked_add(usize::try_from(p.p_filesz).ok()?)?)
     }
 
     pub fn find_phdr(&self, p_type: u32) -> Option<usize> {
@@ -356,14 +369,16 @@ impl Module {
     }
 
     /// Size of the virtual image (max end of loadable segments), page aligned.
-    pub fn image_span(&self, page: u64) -> u64 {
+    pub fn image_span(&self, page: u64) -> Result<u64> {
+        if !page.is_power_of_two() { bail!("invalid image alignment"); }
         let mut end = 0u64;
         for p in &self.phdrs {
             if p.p_type == PT_LOAD || p.p_type == PT_SCE_RELRO {
-                end = end.max(align_up(p.p_vaddr + p.p_memsz, page));
+                let aligned = p.p_vaddr.checked_add(p.p_memsz).and_then(|v| v.checked_add(page - 1)).map(|v| v & !(page - 1)).ok_or_else(|| Error("image span overflow".into()))?;
+                end = end.max(aligned);
             }
         }
-        end
+        Ok(end)
     }
 
     pub fn dynamic(&self) -> Result<DynamicInfo> {

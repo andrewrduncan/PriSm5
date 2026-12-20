@@ -60,14 +60,18 @@ impl Image {
     pub fn from_file(bytes: Vec<u8>) -> Result<Image, String> {
         let bytes = if dsconfig::self_file::is_self(&bytes) { dsconfig::self_file::decrypted_elf(&bytes)? } else { bytes };
         let m = Module::parse(bytes).map_err(|e| format!("{e:?}"))?;
-        let mut img = vec![0u8; m.image_span(0x4000) as usize];
+        let size = usize::try_from(m.image_span(0x4000).map_err(|e| e.to_string())?).map_err(|_| "image too large")?;
+        let mut img = Vec::new();
+        img.try_reserve_exact(size).map_err(|e| format!("allocating the image: {e}"))?;
+        img.resize(size, 0u8);
         let (mut code, mut eh, mut writable) = ((0, 0), None, Vec::new());
         for (i, ph) in m.phdrs.iter().enumerate() {
             match ph.p_type {
                 PT_LOAD | PT_SCE_RELRO => {
                     if let Some(d) = m.segment_data(i) {
-                        let at = ph.p_vaddr as usize;
-                        img[at..at + d.len()].copy_from_slice(d);
+                        let at = usize::try_from(ph.p_vaddr).map_err(|_| "segment address too large")?;
+                        let end = at.checked_add(d.len()).ok_or("segment end overflow")?;
+                        img.get_mut(at..end).ok_or("segment outside image")?.copy_from_slice(d);
                     }
                     if ph.p_flags & PF_X != 0 {
                         code = (ph.p_vaddr, ph.p_vaddr + ph.p_memsz);

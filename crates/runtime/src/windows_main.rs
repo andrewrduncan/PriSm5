@@ -1200,8 +1200,9 @@ This happens when other software takes that range. Restart the PC and try again.
         stack as usize + (1 << 20),
         Box::new(move || {
             thread::enter(main_t);
+            hle::kernel::modules::mark_started(eboot2.handle);
             for m in loader::init_order(&eboot2, &libs).into_iter().map(|i| &libs[i]) {
-                if let Some(init) = m.init {
+                if hle::kernel::modules::mark_started(m.handle) && let Some(init) = m.init {
                     info!("starting module {} at {}", m.name, loader::describe_addr(init));
                     let r = thread::run_entry(main_t, init, 0, 0);
                     info!("module {} start returned {:#x}", m.name, r);

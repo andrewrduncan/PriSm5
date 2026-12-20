@@ -173,15 +173,17 @@ pub fn load_bytes(bytes: Vec<u8>, path: &Path, is_main: bool) -> Result<Arc<Load
     } else {
         bytes
     };
-    // (Native arm64: the module's code translated, placed after its image.)
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let translated = crate::native::translate(&bytes, &path.display().to_string())?;
     let m = Module::parse(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     let dynamic = m.dynamic().map_err(|e| format!("{}: {e}", path.display()))?;
-    let image_size = m.image_span(PAGE);
-    let size = image_size + TRAMPOLINE_SPACE;
+    let image_size = m.image_span(PAGE).map_err(|e| format!("{}: {e}", path.display()))?;
+    let size = image_size.checked_add(TRAMPOLINE_SPACE).ok_or("module span overflow")?;
+    if size > mem::MODULE_END - mem::MODULE_BASE { return Err("module exceeds the module address range".into()); }
+    // Validate the module's address range before allocating the translation image.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let translated = crate::native::translate(m.file_bytes(), &path.display().to_string())?;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let size = size.max(translated.span());
+    if size > mem::MODULE_END - mem::MODULE_BASE { return Err("module exceeds the module address range".into()); }
     let base = {
         let mut st = MEM.lock();
         let base = if is_main {
@@ -218,7 +220,7 @@ pub fn load_bytes(bytes: Vec<u8>, path: &Path, is_main: bool) -> Result<Arc<Load
         }
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    crate::native::place(base, &translated).map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::native::place(base, translated).map_err(|e| format!("{}: {e}", path.display()))?;
     let name = dynamic
         .module_info
         .as_ref()
@@ -241,8 +243,9 @@ pub fn load_bytes(bytes: Vec<u8>, path: &Path, is_main: bool) -> Result<Arc<Load
         let n = fp.len().min(20);
         fingerprint[..n].copy_from_slice(&fp[..n]);
     }
+    static NEXT_HANDLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
     let lm = Arc::new(LoadedModule {
-        handle: MODULES.read().len() as i32 + 1,
+        handle: NEXT_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
         name,
         base,
@@ -274,6 +277,17 @@ pub fn load_bytes(bytes: Vec<u8>, path: &Path, is_main: bool) -> Result<Arc<Load
     );
     MODULES.write().push(lm.clone());
     Ok(lm)
+}
+
+/// A dynamic module failed before being started or rebound into any running module.
+pub fn discard_failed_module(m: &LoadedModule) {
+    MODULES.write().retain(|loaded| loaded.handle != m.handle);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    recomp::rt::unregister(m.base);
+    if let Some(tls) = m.tls {
+        crate::tls::unregister_module(tls.index);
+    }
+    MEM.lock().unmap_range(m.base, m.base + m.size);
 }
 
 /// Finds the address and size of `.eh_frame` from the header's pointer.
@@ -448,7 +462,7 @@ pub fn relocate(m: &LoadedModule) -> Result<LinkStats, String> {
             let _ = writeln!(f, "{} {:#x} {nid} {lib}", m.name, r.offset);
         }
         let target = m.base + r.offset;
-        if r.offset >= m.image_size {
+        if r.offset.checked_add(8).is_none_or(|end| end > m.image_size) {
             return Err(format!("{}: relocation offset {:#x} outside image", m.name, r.offset));
         }
         let symval = |cache: &mut HashMap<usize, u64>, stats: &mut LinkStats| -> Result<u64, String> {
@@ -468,7 +482,7 @@ pub fn relocate(m: &LoadedModule) -> Result<LinkStats, String> {
             reloc::GLOB_DAT | reloc::JUMP_SLOT => symval(&mut cache, &mut stats)?,
             reloc::DTPMOD64 => {
                 if r.sym() != 0 {
-                    let sym = &m.dynamic.symbols[r.sym()];
+                    let sym = m.dynamic.symbols.get(r.sym()).ok_or_else(|| format!("{}: bad TLS symbol index {}", m.name, r.sym()))?;
                     let local = sym.bind() == sce_elf::STB_LOCAL || sym.name.is_empty();
                     if !sym.is_defined() && !local {
                         return Err(format!("{}: imported TLS module symbol {} unsupported", m.name, sym.name));
@@ -477,7 +491,7 @@ pub fn relocate(m: &LoadedModule) -> Result<LinkStats, String> {
                 own_tls
             }
             reloc::DTPOFF64 => {
-                let sv = if r.sym() != 0 { m.dynamic.symbols[r.sym()].value } else { 0 };
+                let sv = if r.sym() != 0 { m.dynamic.symbols.get(r.sym()).ok_or_else(|| format!("{}: bad TLS symbol index {}", m.name, r.sym()))?.value } else { 0 };
                 sv.wrapping_add(r.addend as u64)
             }
             reloc::TPOFF64 => {
@@ -485,7 +499,7 @@ pub fn relocate(m: &LoadedModule) -> Result<LinkStats, String> {
                 if t.offset == 0 {
                     return Err(format!("{}: TPOFF64 for dynamically allocated TLS", m.name));
                 }
-                let sv = if r.sym() != 0 { m.dynamic.symbols[r.sym()].value } else { 0 };
+                let sv = if r.sym() != 0 { m.dynamic.symbols.get(r.sym()).ok_or_else(|| format!("{}: bad TLS symbol index {}", m.name, r.sym()))?.value } else { 0 };
                 sv.wrapping_add(r.addend as u64).wrapping_sub(t.offset)
             }
             t => return Err(format!("{}: unsupported relocation type {t}", m.name)),

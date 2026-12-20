@@ -56,6 +56,14 @@ pub struct Cpu {
 /// Entries in a thread's lookup cache (a power of two).
 pub const LOOKUP_ENTRIES: usize = 1 << 16;
 
+/// Fixed for this process, so the emitted dispatch mask and all per-thread tables agree.
+/// The default is unchanged; smaller powers of two enable memory/performance measurements.
+pub fn lookup_entries() -> usize {
+    static ENTRIES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ENTRIES.get_or_init(|| std::env::var("DS_RECOMP_LOOKUP_ENTRIES").ok().and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| (1024..=LOOKUP_ENTRIES).contains(&n) && n.is_power_of_two()).unwrap_or(LOOKUP_ENTRIES))
+}
+
 impl Default for Cpu {
     fn default() -> Cpu {
         let mut x87 = [0u8; 160];

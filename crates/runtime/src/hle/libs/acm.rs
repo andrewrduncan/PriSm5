@@ -508,8 +508,8 @@ sysv! {
 
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceAcm", [sceAcmContextCreate, sceAcmContextDestroy, sceAcmBatchStartBuffers, sceAcmBatchWait, sceAcmBatchJobPriority]);
-    r.func_nid("libSceAcm", "u70oWo92SYQ", "sceAcm_ConvReverb_SharedInput (convolution job builder)", ds_acm_batch_convolution as *const () as u64);
-    r.func_nid("libSceAcm", "KovqaFbmtsM", "sceAcm_FFT (job builder)", ds_acm_batch_fft as *const () as u64);
+    r.func_nid_args("libSceAcm", "u70oWo92SYQ", "sceAcm_ConvReverb_SharedInput (convolution job builder)", ds_acm_batch_convolution as *const () as u64, 7);
+    r.func_nid_args("libSceAcm", "KovqaFbmtsM", "sceAcm_FFT (job builder)", ds_acm_batch_fft as *const () as u64, 8);
 }
 
 #[cfg(test)]

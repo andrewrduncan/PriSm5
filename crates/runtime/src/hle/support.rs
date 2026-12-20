@@ -40,7 +40,15 @@ macro_rules! sysv {
 #[macro_export]
 macro_rules! sysv {
     ( $( $(#[$m:meta])* fn $name:ident ( $( $arg:ident : $ty:ty ),* $(,)? ) $( -> $ret:ty )? $body:block )* ) => {
-        $( $crate::sysv_one! { { $(#[$m])* } $name { $( -> $ret )? } $body [] [] [] [] $( $arg : $ty , )* } )*
+        $(
+            #[allow(non_snake_case, dead_code)]
+            pub mod $name {
+                #[allow(unused_imports)]
+                use super::*;
+                pub const INTEGER_ARGS: usize = 0 $( + <$ty as $crate::hle::GuestReg>::INTEGER_ARGS )*;
+            }
+            $crate::sysv_one! { { $(#[$m])* } $name { $( -> $ret )? } $body [] [] [] [] $( $arg : $ty , )* }
+        )*
     };
 }
 
@@ -80,6 +88,7 @@ macro_rules! sysv_one {
 /// than 32 bits (or a bool) in a 32-bit one, narrowed in the function. Apple's arm64 convention
 /// has the caller extend such an argument to 32 bits, which System V doesn't ask of the guest.
 pub trait GuestReg: Sized {
+    const INTEGER_ARGS: usize = 1;
     type Reg;
     fn from_reg(r: Self::Reg) -> Self;
 }
@@ -98,7 +107,9 @@ impl GuestReg for bool {
 macro_rules! reg_self { ($($t:ty),*) => { $( impl GuestReg for $t { type Reg = $t; #[inline(always)] fn from_reg(r: $t) -> $t { r } } )* } }
 #[cfg(target_arch = "x86_64")]
 reg_self!(u8, u16, i8, i16, bool);
-reg_self!(u32, u64, usize, i32, i64, isize, f32, f64);
+reg_self!(u32, u64, usize, i32, i64, isize);
+macro_rules! reg_float { ($($t:ty),*) => { $( impl GuestReg for $t { const INTEGER_ARGS: usize = 0; type Reg = $t; #[inline(always)] fn from_reg(r: $t) -> $t { r } } )* } }
+reg_float!(f32, f64);
 impl<T> GuestReg for *const T {
     type Reg = *const T;
     #[inline(always)]
@@ -157,7 +168,15 @@ impl<T> GuestSlot for *mut T {
 #[macro_export]
 macro_rules! sysv_on_guest_stack {
     ( $( $(#[$m:meta])* fn $name:ident ( $( $arg:ident : $ty:ty ),* $(,)? ) $( -> $ret:ty )? $body:block )* ) => {
-        $( guest! {
+        $(
+            #[cfg(not(target_arch = "x86_64"))]
+            #[allow(non_snake_case, dead_code)]
+            pub mod $name {
+                #[allow(unused_imports)]
+                use super::*;
+                pub const INTEGER_ARGS: usize = 0 $( + <$ty as $crate::hle::GuestReg>::INTEGER_ARGS )*;
+            }
+            guest! {
             $(#[$m])*
             #[allow(non_snake_case, unused_variables, unused_unsafe, clippy::missing_safety_doc)]
             pub unsafe extern "sysv64" fn $name( $( $arg : $ty ),* ) $( -> $ret )? {
@@ -174,7 +193,12 @@ macro_rules! sysv_on_guest_stack {
 #[macro_export]
 macro_rules! reg {
     ($r:expr, $lib:expr, [ $( $f:ident ),* $(,)? ]) => {
-        $( $r.func($lib, stringify!($f), $f as *const () as usize as u64); )*
+        $(
+            #[cfg(target_arch = "x86_64")]
+            $r.func($lib, stringify!($f), $f as *const () as usize as u64);
+            #[cfg(not(target_arch = "x86_64"))]
+            $r.func_args($lib, stringify!($f), $f as *const () as usize as u64, $f::INTEGER_ARGS);
+        )*
     };
 }
 
@@ -336,7 +360,11 @@ pub fn stub_log(name: &'static str, ret: i64) {
 #[macro_export]
 macro_rules! fixed {
     ( $( $name:ident => $ret:expr ),* $(,)? ) => {
-        $( guest! {
+        $(
+            #[cfg(not(target_arch = "x86_64"))]
+            #[allow(non_snake_case, dead_code)]
+            pub mod $name { pub const INTEGER_ARGS: usize = 0; }
+            guest! {
             #[allow(non_snake_case)]
             pub extern "sysv64" fn $name() -> i64 {
                 let r = ($ret) as i64;

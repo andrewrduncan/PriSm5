@@ -978,6 +978,8 @@ fn backlog_census(oldest_open: u64, waiting: u64, now: std::time::Instant) {
 /// memory manager's lock only try them: `import_span` holds them while it
 /// takes that lock).
 pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
+    let generation = IMPORT_TRANSITION_GEN.load(Ordering::SeqCst);
+    if IMPORT_TRANSITIONS.load(Ordering::SeqCst) != 0 { return true; }
     let end = base.saturating_add(len);
     // (Imports in progress too: the driver pins their pages before they are
     // listed.)
@@ -999,11 +1001,41 @@ pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
     drop(gy);
     let Some(f) = FREEING.try_lock() else { return true };
     f.iter().any(|&(s, e)| s < end && base < e)
+        || IMPORT_TRANSITIONS.load(Ordering::SeqCst) != 0
+        || IMPORT_TRANSITION_GEN.load(Ordering::SeqCst) != generation
 }
 
 /// Dropped imports being freed outside the graveyard's lock (`reap_dead_spans`):
 /// their guest ranges, pinned until then.
 static FREEING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// A retirement publishes the pinned span in GRAVEYARD before ending the transition.
+/// Readers defer when one is active or a transition occurred during their scan. No new
+/// lock ordering is required between the memory manager and import lists.
+static IMPORT_TRANSITIONS: AtomicU64 = AtomicU64::new(0);
+static IMPORT_TRANSITION_GEN: AtomicU64 = AtomicU64::new(0);
+
+struct ImportTransition;
+impl ImportTransition {
+    fn begin() -> Self {
+        IMPORT_TRANSITIONS.fetch_add(1, Ordering::SeqCst);
+        IMPORT_TRANSITION_GEN.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for ImportTransition {
+    fn drop(&mut self) {
+        IMPORT_TRANSITION_GEN.fetch_add(1, Ordering::SeqCst);
+        IMPORT_TRANSITIONS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn retiring_imports_keep_guest_pages_pinned() {
+    let guard = ImportTransition::begin();
+    assert!(imports_may_cover(0x1000, 0x1000));
+    drop(guard);
+}
 
 /// Frees dropped imports and images no batch can use any more (completion
 /// thread), evicts images when video memory runs short, then decommits the
@@ -2332,6 +2364,7 @@ fn revalidate_spans() {
         return;
     }
     let mut g = SPANS.write();
+    let transition = ImportTransition::begin();
     let mut dead = Vec::new();
     let mut i = 0;
     while i < g.len() {
@@ -2379,6 +2412,7 @@ fn revalidate_spans() {
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
+    drop(transition);
     if ranges_dead.is_empty() {
         SPAN_GEN.fetch_add(1, Ordering::AcqRel);
         return;
@@ -3808,6 +3842,7 @@ fn evict_cold_imports() {
     chosen.sort_unstable_by(|a, b| b.cmp(a));
     // (A sparse window is in the group of each of its chunks.)
     chosen.dedup();
+    let transition = ImportTransition::begin();
     let dead: Vec<Span> = chosen.into_iter().map(|i| g.swap_remove(i)).collect();
     if dead.is_empty() {
         return;
@@ -3853,6 +3888,7 @@ fn evict_cold_imports() {
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
+    drop(transition);
     // (Cold, they are all left to their next use there; one used meanwhile is imported again.)
     reimport_dropped(ranges_dead, flips, false);
 }
@@ -4329,6 +4365,7 @@ fn retire_contained(mut g: parking_lot::RwLockWriteGuard<'static, Vec<Span>>, me
         return;
     }
     chosen.sort_unstable_by(|a, b| b.cmp(a));
+    let transition = ImportTransition::begin();
     let dead: Vec<Span> = chosen.into_iter().map(|i| g.swap_remove(i)).collect();
     // The windows still listed over a dropped one's pages (the new one among them) map them.
     let mut covers: Vec<Vec<(u64, u64)>> = Vec::with_capacity(dead.len());
@@ -4360,6 +4397,7 @@ fn retire_contained(mut g: parking_lot::RwLockWriteGuard<'static, Vec<Span>>, me
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
+    drop(transition);
     reimport_dropped(ranges_dead, REIMPORT_COLD_FLIPS, false);
 }
 

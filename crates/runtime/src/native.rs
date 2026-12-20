@@ -16,7 +16,7 @@ use std::cell::RefCell;
 pub struct Translated {
     tr: recomp::translate::Translation,
     /// The image, for code translated at run time (given to the loaded module).
-    more: std::sync::Mutex<Option<Box<recomp::translate::More>>>,
+    more: Box<recomp::translate::More>,
 }
 
 impl Translated {
@@ -49,7 +49,7 @@ pub fn set_cache_dir(dir: std::path::PathBuf) {
 fn translator_key() -> u64 {
     static KEY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *KEY.get_or_init(|| {
-        std::env::current_exe().and_then(std::fs::read).map(|b| recomp::cache::hash(&b, 0x7472)).unwrap_or_else(|e| {
+        std::env::current_exe().and_then(|p| recomp::cache::hash_file(&p, 0x7472 ^ recomp::state::lookup_entries() as u64)).unwrap_or_else(|e| {
             crate::warn!("translation cache: reading this executable: {e}");
             0
         })
@@ -66,21 +66,25 @@ pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
     if let Some(tr) = file.as_deref().and_then(|f| recomp::cache::load(f, key, recomp::translate::blob_offset(&img))) {
         crate::info!("{name}: translation loaded ({} KiB) in {:.2?}", 4 * tr.code.len() / 1024, t.elapsed());
         let more = recomp::translate::More::new(img).map_err(|e| format!("{name}: {e}"))?;
-        return Ok(Translated { tr, more: std::sync::Mutex::new(Some(Box::new(more))) });
+        return Ok(Translated { tr, more: Box::new(more) });
     }
     let tr = recomp::translate::translate(&img).map_err(|e| format!("{name}: translating: {e}"))?;
     if let Some(f) = &file {
-        // (Translations of this module by an earlier translator: gone.)
-        let prefix = format!("{}-", f.file_name().unwrap().to_string_lossy().rsplit_once('-').unwrap().0);
-        if let Ok(rd) = std::fs::read_dir(f.parent().unwrap()) {
-            for e in rd.flatten() {
-                if e.file_name().to_string_lossy().starts_with(&prefix) {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
         if let Err(e) = recomp::cache::save(f, key, &tr) {
             crate::warn!("{name}: keeping the translation: {e}");
+        } else {
+            let module = f.file_stem().unwrap().to_string_lossy();
+            let module = module.rsplit_once('-').unwrap().0;
+            if let Ok(rd) = std::fs::read_dir(f.parent().unwrap()) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if path != *f && path.extension().is_some_and(|ext| ext == "bin")
+                        && path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.rsplit_once('-')).is_some_and(|(stem, _)| stem == module)
+                    {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
         }
     }
     crate::info!(
@@ -92,12 +96,12 @@ pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
         t.elapsed()
     );
     let more = recomp::translate::More::new(img).map_err(|e| format!("{name}: {e}"))?;
-    Ok(Translated { tr, more: std::sync::Mutex::new(Some(Box::new(more))) })
+    Ok(Translated { tr, more: Box::new(more) })
 }
 
 /// Places a module's translation after its image at `base` (the loader has reserved
 /// [`Translated::span`] there) and makes it the code of `[base, base + blob offset)`.
-pub fn place(base: u64, t: &Translated) -> Result<(), String> {
+pub fn place(base: u64, t: Translated) -> Result<(), String> {
     let at = base + t.tr.blob_offset;
     let len = t.code_len();
     unsafe {
@@ -106,19 +110,20 @@ pub fn place(base: u64, t: &Translated) -> Result<(), String> {
         libc::munmap(at as *mut _, len as usize);
         let p = libc::mmap(at as *mut _, len as usize, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT, -1, 0);
         if p as u64 != at {
+            if p != libc::MAP_FAILED { libc::munmap(p, len as usize); }
             return Err(format!("the translation's place {at:#x} is taken ({p:?})"));
         }
         recomp::rt::write_code(at, &t.tr.code);
     }
     let code_len = 4 * t.tr.code.len() as u64;
-    let more = t.more.lock().unwrap().take();
-    recomp::rt::register(recomp::rt::Loaded { base, span: t.tr.blob_offset, code: at, entries: t.tr.entries.clone(), code_len, stubs: t.tr.stubs, pcmap: t.tr.pcmap.clone(), more, room: len - code_len });
+    let more = Some(t.more);
+    recomp::rt::register(recomp::rt::Loaded { base, span: t.tr.blob_offset, code: at, entries: t.tr.entries, code_len, stubs: t.tr.stubs, pcmap: t.tr.pcmap, more, room: len - code_len });
     Ok(())
 }
 
 /// Lets the title call host function `f` (at its own address).
-pub fn bind_host(f: u64) {
-    recomp::native::bind_host(f, f);
+pub fn bind_host(f: u64, integer_args: usize) {
+    recomp::native::bind_host(f, f, integer_args);
 }
 
 /// Binds every host function the HLE registry exports.
@@ -126,7 +131,7 @@ pub fn bind_hle() {
     let mut n = 0;
     for lib in crate::hle::registry().by_lib.values() {
         for e in lib.values().filter(|e| !e.is_data) {
-            bind_host(e.addr);
+            bind_host(e.addr, e.integer_args);
             n += 1;
         }
     }

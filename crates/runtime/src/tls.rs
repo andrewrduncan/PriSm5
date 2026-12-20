@@ -25,7 +25,7 @@ pub struct TlsModule {
     pub offset: u64,
 }
 
-static MODULES: RwLock<Vec<TlsModule>> = RwLock::new(Vec::new());
+static MODULES: RwLock<Vec<Option<TlsModule>>> = RwLock::new(Vec::new());
 static SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
 static THREADS_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -51,7 +51,7 @@ pub fn register_module(init_image: u64, init_size: u64, mem_size: u64, align: u6
     let offset = if THREADS_STARTED.load(Ordering::SeqCst) {
         0
     } else {
-        let prev = mods.iter().map(|m| m.offset).max().unwrap_or(0);
+        let prev = mods.iter().flatten().map(|m| m.offset).max().unwrap_or(0);
         let mut off = if prev == 0 {
             // calculate_first_tls_offset
             let mut res = (mem_size + align - 1) & !(align - 1);
@@ -69,12 +69,18 @@ pub fn register_module(init_image: u64, init_size: u64, mem_size: u64, align: u6
         off
     };
     let m = TlsModule { index, init_image, init_size, mem_size, align, offset };
-    mods.push(m);
+    mods.push(Some(m));
     m
 }
 
+pub fn unregister_module(index: u64) {
+    if let Some(slot) = MODULES.write().get_mut(index.wrapping_sub(1) as usize) {
+        *slot = None;
+    }
+}
+
 pub fn module(index: u64) -> Option<TlsModule> {
-    MODULES.read().get(index.wrapping_sub(1) as usize).copied()
+    MODULES.read().get(index.wrapping_sub(1) as usize).copied().flatten()
 }
 
 /// Allocates and initializes a guest TLS area; returns tp.
@@ -84,7 +90,7 @@ pub fn alloc_thread_area(thread_ptr: u64) -> u64 {
     let base = unsafe { alloc_zeroed(layout) } as u64;
     assert!(base != 0, "TLS area allocation failed");
     let tp = base + STATIC_TLS_SIZE;
-    for m in MODULES.read().iter() {
+    for m in MODULES.read().iter().flatten() {
         if m.offset == 0 || m.init_size == 0 {
             continue;
         }

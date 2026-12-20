@@ -9,6 +9,7 @@ pub struct Export {
     pub addr: u64,
     pub name: String,
     pub is_data: bool,
+    pub integer_args: usize,
 }
 
 #[derive(Default)]
@@ -18,24 +19,30 @@ pub struct Registry {
 
 impl Registry {
     pub fn func(&mut self, lib: &str, name: &str, addr: u64) {
+        self.func_args(lib, name, addr, 6);
+    }
+    pub fn func_args(&mut self, lib: &str, name: &str, addr: u64, integer_args: usize) {
         let nid = sce_elf::nid::nid_for_name(name);
         self.by_lib
             .entry(lib.to_string())
             .or_default()
-            .insert(nid, Export { addr, name: name.to_string(), is_data: false });
+            .insert(nid, Export { addr, name: name.to_string(), is_data: false, integer_args });
     }
     pub fn func_nid(&mut self, lib: &str, nid: &str, label: &str, addr: u64) {
+        self.func_nid_args(lib, nid, label, addr, 6);
+    }
+    pub fn func_nid_args(&mut self, lib: &str, nid: &str, label: &str, addr: u64, integer_args: usize) {
         self.by_lib
             .entry(lib.to_string())
             .or_default()
-            .insert(nid.to_string(), Export { addr, name: label.to_string(), is_data: false });
+            .insert(nid.to_string(), Export { addr, name: label.to_string(), is_data: false, integer_args });
     }
     pub fn data(&mut self, lib: &str, name: &str, addr: u64) {
         let nid = sce_elf::nid::nid_for_name(name);
         self.by_lib
             .entry(lib.to_string())
             .or_default()
-            .insert(nid, Export { addr, name: name.to_string(), is_data: true });
+            .insert(nid, Export { addr, name: name.to_string(), is_data: true, integer_args: 0 });
     }
 
     /// Libraries exported by the same system module share one HLE table; PS5

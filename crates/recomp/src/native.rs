@@ -55,7 +55,7 @@ struct Bridges {
     at: u64,
     used: u64,
     /// The shared part of every bridge.
-    shared: u64,
+    shared: [Option<u64>; 11],
 }
 
 const REGION: u64 = 1 << 20;
@@ -72,7 +72,7 @@ fn put(b: &mut Bridges, words: &[u32]) -> u64 {
 
 /// The shared bridge: x16 = the host function. Entered as a guest function is (`dispatch`
 /// branched here; the call's host-stack pair on top, lr its host return address).
-fn shared(ret_miss: u64, key: u64) -> Vec<u32> {
+fn shared(ret_miss: u64, key: u64, stack_args: usize) -> Vec<u32> {
     let mut a = Asm::new();
     let (rsp, cpu) = (host::gpr(4), host::CPU);
     // Frame: [0, 64) the stack arguments, [64, 128) x3 x4 x5 x12 x13 x14 x15 and the guest's
@@ -93,9 +93,11 @@ fn shared(ret_miss: u64, key: u64) -> Vec<u32> {
     // (The guest's stack arguments: the 7th and 8th go in x6 and x7, the rest on the host's
     // stack.)
     a.mov(true, 20, rsp);
-    for k in 0..4 {
-        a.ldp(17, 19, rsp, 24 + 16 * k);
-        a.stp(17, 19, SP, 16 * k);
+    // Only read stack arguments the host function actually accepts. A guest tail call may
+    // sit at the very end of its stack, with no mapped bytes beyond the return address.
+    for k in 0..stack_args.saturating_sub(2) {
+        a.ldr(Size::X, 17, rsp, 24 + 8 * k as i64);
+        a.str(Size::X, 17, SP, 8 * k as i64);
     }
     a.mov(true, 19, 16);
     a.mov(true, 16, host::gpr(1));
@@ -106,7 +108,8 @@ fn shared(ret_miss: u64, key: u64) -> Vec<u32> {
     a.mov(true, 3, 16);
     a.mov(true, 4, host::gpr(8));
     a.mov(true, 5, host::gpr(9));
-    a.ldp(6, 7, 20, 8);
+    if stack_args >= 1 { a.ldr(Size::X, 6, 20, 8); }
+    if stack_args >= 2 { a.ldr(Size::X, 7, 20, 16); }
     // (The host's FPCR: x28 holds it while guest code runs.)
     a.msr_fpcr(28);
     // (Barriers around the host function: its plain accesses of guest memory stay after the
@@ -148,20 +151,30 @@ fn shared(ret_miss: u64, key: u64) -> Vec<u32> {
 /// floating-point arguments, at most 16 integer ones) at guest address
 /// `guest` (normally `f` itself: what the loader binds the import to). At least one module's
 /// translation must be loaded ([`crate::rt::register`]).
-pub fn bind_host(guest: u64, f: u64) {
+pub fn bind_host(guest: u64, f: u64, integer_args: usize) {
+    assert!(integer_args <= 16, "too many integer arguments for the host bridge");
+    let stack_args = integer_args.saturating_sub(6);
     let mut g = BRIDGES.lock().unwrap();
     let b = g.get_or_insert_with(|| {
         let (code, stubs) = crate::rt::any_stubs().expect("a translation loaded before host bridges");
         let at = unsafe { libc::mmap(std::ptr::null_mut(), REGION as usize, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT, -1, 0) };
         assert!(at != libc::MAP_FAILED, "mapping the host bridges");
-        let mut b = Bridges { at: at as u64, used: 0, shared: 0 };
-        b.shared = put(&mut b, &shared(code + 4 * stubs.ret_miss as u64, cpu_key() as u64));
+        let b = Bridges { at: at as u64, used: 0, shared: [None; 11] };
         crate::rt::special(GUEST_EXIT, code + 4 * stubs.exit as u64);
         b
     });
+    let shared_at = match b.shared[stack_args] {
+        Some(at) => at,
+        None => {
+            let (code, stubs) = crate::rt::any_stubs().expect("a translation loaded before host bridges");
+            let at = put(b, &shared(code + 4 * stubs.ret_miss as u64, cpu_key() as u64, stack_args));
+            b.shared[stack_args] = Some(at);
+            at
+        }
+    };
     let mut a = Asm::new();
     a.mov_imm(true, 16, f);
-    a.mov_imm(true, 17, b.shared);
+    a.mov_imm(true, 17, shared_at);
     a.br(17);
     let stub = put(b, &a.code);
     crate::rt::special(guest, stub);
@@ -309,7 +322,11 @@ mod tests {
             c.add(eax, 1).unwrap();
             c.ret().unwrap();
         });
-        let funcs = vec![f0, f1, f2, f3, f4];
+        let f5 = put(0x600, &|c| {
+            c.mov(r11, slot(1)).unwrap();
+            c.jmp(qword_ptr(r11)).unwrap();
+        });
+        let funcs = vec![f0, f1, f2, f3, f4, f5];
         let img = Image { bytes: out, code: (0, 0x800), entry: 0, eh_frame_hdr: None, writable: vec![(0x800, 0x1000)], relocs: Vec::new(), symbols: Vec::new(), init: Vec::new(), function_list: Some(funcs.clone()) };
         (img, funcs)
     }
@@ -320,6 +337,8 @@ mod tests {
         let tr = crate::translate::translate(&img).unwrap();
         assert!(tr.entries.binary_search_by_key(&0x400, |e| e.0).is_err(), "0x400 found by the analysis");
         let more = crate::translate::More::new(module().0).unwrap();
+        let far = tr.blob_offset + 0x900_0000;
+        assert!(more.translate(0x400, far, tr.blob_offset + 4 * tr.stubs.dispatch as u64, tr.blob_offset + 4 * tr.stubs.ret_miss as u64, &|_| false).is_ok(), "runtime translation beyond the direct branch range");
         assert_eq!(tr.stats.untranslated_count(), 0);
         unsafe {
             let p = libc::mmap(BASE as *mut _, tr.blob_offset as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED, -1, 0);
@@ -336,9 +355,11 @@ mod tests {
             crate::rt::register(crate::rt::Loaded { base: BASE, span: tr.blob_offset, code, entries: tr.entries.clone(), code_len: 4 * tr.code.len() as u64, stubs: tr.stubs, pcmap: tr.pcmap.clone(), more: Some(Box::new(more)), room: len as u64 - 4 * tr.code.len() as u64 });
             let p = libc::mmap(STACK as *mut _, 0x10000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED, -1, 0);
             assert_eq!(p as u64, STACK);
+            let guard = libc::mmap((STACK + 0x10000) as *mut _, 0x4000, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED, -1, 0);
+            assert_eq!(guard as u64, STACK + 0x10000);
         }
-        for f in [mix as *const () as u64, scale as *const () as u64, back as *const () as u64] {
-            bind_host(f, f);
+        for (f, integer_args) in [(mix as *const () as u64, 8), (scale as *const () as u64, 1), (back as *const () as u64, 2)] {
+            bind_host(f, f, integer_args);
         }
         let mut lookup = crate::rt::new_lookup();
         let mut cpu = Cpu { lookup: lookup.as_mut_ptr() as u64, resolve: crate::rt::resolve as *const () as u64, interp: crate::interp::entry as *const () as u64, ..Default::default() };
@@ -360,6 +381,10 @@ mod tests {
         // Code the translation lacks, translated when reached: (7 + 42) + 1.
         assert_eq!(call_with(&mut cpu, BASE + 0x500, &[7], run), Ok(50));
         assert_eq!(crate::rt::MORE_CHUNKS.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // A SysV tail call has no stack arguments and the remainder beyond the stack is unmapped.
+        cpu.xmm[0] = [2.5f64.to_bits(), 0];
+        assert!(call_with(&mut cpu, BASE + 0x600, &[3], run).is_ok(), "valid tail call must not read beyond mapped guest stack");
+        assert_eq!(f64::from_bits(cpu.xmm[0][0]), 7.5);
         drop(lookup);
     }
 }

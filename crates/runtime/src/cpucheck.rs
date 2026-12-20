@@ -174,6 +174,7 @@ mod tests {
 
     /// The rewrite's machine code run natively: the destination's low quadword as `insertq`
     /// leaves it, its upper quadword, the other registers and the flags kept.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn insertq_code_runs() {
         use iced_x86::code_asm::*;

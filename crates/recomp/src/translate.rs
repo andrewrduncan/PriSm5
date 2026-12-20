@@ -23,7 +23,7 @@
 use crate::a64::{Asm, Cond, Label, Shift, Size, SP};
 use crate::image::Image;
 use crate::lift::{Lifter, cond_of, guest_addr, x86_flags};
-use crate::state::{LOOKUP_ENTRIES, flag, host, off};
+use crate::state::{lookup_entries, flag, host, off};
 use iced_x86::{ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -748,7 +748,7 @@ fn stubs(e: &mut Emitter) -> Stubs {
     let miss = a.label();
     a.ldr(Size::X, TB, CPU, off::LOOKUP as i64);
     a.eor_sh(true, TA, T0, T0, Shift::Lsr, 15);
-    a.and_imm(true, TA, TA, LOOKUP_ENTRIES as u64 - 1);
+    a.and_imm(true, TA, TA, lookup_entries() as u64 - 1);
     a.add_sh(true, TB, TB, TA, Shift::Lsl, 4);
     a.ldp(TA, TB, TB, 0);
     a.eor(true, TA, TA, T0);
@@ -855,7 +855,7 @@ impl More {
     /// The code reached from `seed` (an image offset) that the module's translation lacks,
     /// translated to go at image offset `at`: followed until it reaches code `known` says has
     /// a translation. `dispatch` and `ret_miss` are the module's stubs (image offsets); they
-    /// must be within a branch's reach (128 MiB) of `at`.
+    /// reached via a direct branch or a position-independent long branch.
     pub fn translate(&self, seed: u64, at: u64, dispatch: u64, ret_miss: u64, known: &dyn Fn(u64) -> bool) -> Result<Chunk, String> {
         let img = &self.img;
         if seed < img.code.0 || seed >= img.code.1 {
@@ -884,10 +884,17 @@ impl More {
         for (l, to) in [(dispatch_l, dispatch), (ret_miss_l, ret_miss)] {
             a.bind(l);
             let d = (to as i64 - (at + 4 * a.len() as u64) as i64) / 4;
-            if !(-(1 << 25)..1 << 25).contains(&d) {
-                return Err(format!("the stubs are out of a branch's reach of {at:#x}"));
+            if (-(1 << 25)..1 << 25).contains(&d) {
+                a.emit(0x1400_0000 | (d as u32 & 0x03ff_ffff));
+            } else {
+                let here = at + 4 * a.len() as u64;
+                let pages = (to >> 12) as i64 - (here >> 12) as i64;
+                if !(-(1 << 20)..1 << 20).contains(&pages) {
+                    return Err(format!("the stubs are out of ADRP reach of {at:#x}"));
+                }
+                guest_addr(&mut a, TA, to, Some(at));
+                a.br(TA);
             }
-            a.emit(0x1400_0000 | (d as u32 & 0x03ff_ffff));
         }
         let mut em = Emitter { a, blob: at, labels: HashMap::new(), dispatch: dispatch_l, ret_miss: ret_miss_l, stats: &mut stats, pcmap: Vec::new() };
         for &t in targets.iter().chain(entries.iter()) {

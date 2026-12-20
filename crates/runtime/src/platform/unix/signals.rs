@@ -728,6 +728,7 @@ mod tests {
 
     /// A real four-byte access crossing into a reservation must not manufacture a mapping.
     /// Temporary section holes are covered separately by readers_survive_section_split_races.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn reserved_boundary_access_is_not_a_lazy_commit() {
         if let Ok(kind) = std::env::var("PRISM5_RESERVED_FAULT_TEST") {

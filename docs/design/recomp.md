@@ -144,6 +144,8 @@ needs no relocation wherever the image is loaded.
   - A sentinel pair marks where the host entered guest code.
 - **Indirect branches** go through `dispatch`: a per-thread cache of 65,536 entries (guest
   address to host address) in front of `rt::resolve`, which searches the loaded modules.
+  `DS_RECOMP_LOOKUP_ENTRIES` selects a smaller power of two (1,024–65,536) for performance and
+  memory measurements; the translation cache key includes this setting.
 - **Jump tables** are found from the table's base (the last `lea rip` of the register) and
   bounded by the `cmp`/`ja` before the jump (through copies) or by an `and` mask. They become
   direct branches. DeS: 1,503 in eboot.bin, all of libc's 181. Jumps through pointer tables
