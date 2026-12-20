@@ -8068,6 +8068,12 @@ impl Cp {
                     Some(_) if replaced => {}
                     Some(a) => {
                         self.draw(a);
+                        if crate::native_vm::gfx_shadow::verify_pending() {
+                            if let Some(e) = self.exec.as_mut() {
+                                e.flush();
+                            }
+                            crate::native_vm::gfx_shadow::verify_after();
+                        }
                         if super::capture::draw_dumps() || super::capture::watching() || super::capture::listed_draw(self) {
                             // Per-draw target dumps: complete the draw first.
                             if let Some(e) = self.exec.as_mut() {

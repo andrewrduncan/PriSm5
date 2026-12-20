@@ -16,6 +16,7 @@ pub const DISPATCH_INDIRECT: u32 = 0x16;
 pub const WRITE_DATA: u32 = 0x37;
 pub const WAIT_REG_MEM: u32 = 0x3C;
 pub const COPY_DATA: u32 = 0x40;
+pub const DMA_DATA: u32 = 0x50;
 pub const EVENT_WRITE: u32 = 0x46;
 pub const RELEASE_MEM: u32 = 0x49;
 pub const ACQUIRE_MEM: u32 = 0x58;
@@ -131,6 +132,37 @@ impl Ib {
         // SRC_SEL 1 = memory, DST_SEL 5 = memory, COUNT_SEL (64-bit), WR_CONFIRM, ENGINE ME
         let ctrl = 1 | (5 << 8) | if wide { 1 << 16 } else { 0 } | (1 << 20);
         self.w.extend_from_slice(&[pkt3(COPY_DATA, 4), ctrl, src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32]);
+    }
+
+    /// CP DMA copy of `bytes` from `src` to `dst` through L2 (DMA_DATA, gfx11's 32 KiB less
+    /// a 32-byte alignment per packet). Each packet waits for earlier writes it may read
+    /// (RAW_WAIT); the last also holds later packets until the copy is done (CP_SYNC).
+    pub fn dma_copy(&mut self, src: u64, dst: u64, bytes: u64) {
+        const MAX: u64 = 32767 & !31;
+        let mut off = 0;
+        while off < bytes {
+            let n = (bytes - off).min(MAX);
+            let last = off + n == bytes;
+            let header = (3 << 20) | (3 << 29) | if last { 1 << 31 } else { 0 }; // DST_SEL, SRC_SEL: using L2
+            let (s, d) = (src + off, dst + off);
+            self.w.extend_from_slice(&[pkt3(DMA_DATA, 5), header, s as u32, (s >> 32) as u32, d as u32, (d >> 32) as u32, n as u32 | (1 << 30)]);
+            off += n;
+        }
+    }
+
+    /// CP DMA fill of `bytes` (a multiple of 4) at `dst` with the dword `value` (DMA_DATA with
+    /// SRC_SEL DATA), as `dma_copy`.
+    pub fn dma_fill(&mut self, dst: u64, bytes: u64, value: u32) {
+        const MAX: u64 = 32767 & !31;
+        let mut off = 0;
+        while off < bytes {
+            let n = (bytes - off).min(MAX);
+            let last = off + n == bytes;
+            let header = (3 << 20) | (2 << 29) | if last { 1 << 31 } else { 0 }; // DST_SEL L2, SRC_SEL DATA
+            let d = dst + off;
+            self.w.extend_from_slice(&[pkt3(DMA_DATA, 5), header, value, 0, d as u32, (d >> 32) as u32, n as u32 | (1 << 30)]);
+            off += n;
+        }
     }
 
     /// Waits until `(mem[va] & mask) cmp reference` (32-bit memory poll).

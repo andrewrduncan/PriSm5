@@ -70,6 +70,108 @@ static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 const SENTINEL: u8 = 0xAB;
 
 static SHADOW: Mutex<Option<Shadow>> = Mutex::new(None);
+
+/// DS_NATIVE_GFX_VERIFY=N: the first N replacement candidates of each (ES, PS) pair run
+/// natively into a copy, the image is restored, the translated draw runs, and the two results
+/// are compared byte for byte (`verify_after`).
+fn verify_n() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_GFX_VERIFY").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+/// DS_NATIVE_GFX_VERIFY_EVERY=K: verify every Kth candidate (of each pair and target), so the
+/// compares fall later in the title, where draws change the image.
+fn verify_every() -> u32 {
+    static K: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("DS_NATIVE_GFX_VERIFY_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1))
+}
+static VERIFIED: Mutex<Option<std::collections::HashMap<(u64, u64, u64), u32>>> = Mutex::new(None);
+/// DS_NATIVE_GFX_VERIFY_FILL=1: both runs start from the image filled with FILL (so a draw that
+/// rewrites its own previous output is compared over pixels it actually writes); the original
+/// is restored after the compare.
+fn verify_fill() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("DS_NATIVE_GFX_VERIFY_FILL").ok().as_deref() == Some("1"))
+}
+const FILL: u32 = 0x5a5a_a5a5;
+struct Verify {
+    base: u64,
+    span: u64,
+    /// (offset, bytes) of the image in its allocation.
+    plane: (u64, u64),
+    native: GpuBuf,
+    /// The image before the native run.
+    save: GpuBuf,
+    note: String,
+}
+static PENDING_VERIFY: Mutex<Option<Verify>> = Mutex::new(None);
+
+/// A verify draw is waiting for its translated run (the caller then flushes and calls
+/// `verify_after`).
+pub fn verify_pending() -> bool {
+    verify_n() > 0 && PENDING_VERIFY.lock().is_some()
+}
+
+/// After the translated draw ran and its batch completed: re-export the image, copy it, hand
+/// it back, and compare with the native result.
+pub fn verify_after() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let Some(v) = PENDING_VERIFY.lock().take() else { return };
+    let Some(Some(m)) = MIRROR.get() else { return };
+    let r = (|| -> Result<String, String> {
+        let mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
+        let lease = unsafe { crate::gpu::images::export_with_span(v.base, v.span) }.ok_or("no exportable image after the translated draw")?;
+        let mut g = SHADOW.lock();
+        let sh = g.as_mut().ok_or("no shadow state")?;
+        let buf = backend_amd::queue::ImportedBuf::import(&m.dev, lease.backing.fd.as_raw_fd());
+        let sync = backend_amd::queue::ImportedSyncobj::import(&m.dev, lease.ready.0.as_raw_fd());
+        let (buf, sync) = match (buf, sync) {
+            (Ok(b), Ok(s)) => (b, s),
+            (b, s) => {
+                unsafe { lease.cancel() }.map_err(|e| format!("STOP verify cancel: {e}"))?;
+                return Err(format!("verify import: {:?} {:?}", b.err(), s.err()));
+            }
+        };
+        let translated = GpuBuf::new(&m.dev, v.plane.1.next_multiple_of(1 << 16), false, false).map_err(|e| format!("verify buffer: {e}"));
+        let translated = match translated {
+            Ok(t) => t,
+            Err(e) => {
+                unsafe { lease.cancel() }.map_err(|c| format!("STOP verify cancel: {c}"))?;
+                return Err(e);
+            }
+        };
+        let mut ib = Ib::new(false);
+        ib.dma_copy(buf.va + v.plane.0, translated.va, v.plane.1);
+        if verify_fill() {
+            ib.dma_copy(v.save.va, buf.va + v.plane.0, v.plane.1);
+        }
+        sh.done += 1;
+        let n = sh.done as u64;
+        ib.release(sh.label.va, Some(n), false, true);
+        let waits = [(sync.handle, lease.ready.1)];
+        let t = m.vm.with_bo_list_plus(&[buf.kms], || {}, |l| sh.q.submit(&mut ib, &waits, l)).map_err(|e| format!("STOP verify bo list: {e}"))?.map_err(|e| format!("STOP verify submit: {e:?}"))?;
+        if !sh.q.wait(t.seq, Duration::from_secs(2)).map_err(|e| format!("STOP verify wait: {e:?}"))? || sh.label.read_u64(0) != n {
+            std::mem::forget((buf, sync));
+            return Err("STOP verify copy did not complete".into());
+        }
+        let fd = sh.q.handle().export_fd().map_err(|e| format!("STOP queue syncobj: {e}"))?;
+        crate::gpu::images::native_wrote(lease, unsafe { OwnedFd::from_raw_fd(fd) }, t.seq).map_err(|e| format!("STOP verify handback: {e}"))?;
+        drop((buf, sync, mapping));
+        let len = v.plane.1 as usize;
+        let (a, b) = unsafe { (std::slice::from_raw_parts(v.native.cpu, len), std::slice::from_raw_parts(translated.cpu, len)) };
+        let diff = a.iter().zip(b).filter(|(x, y)| x != y).count();
+        let first = a.iter().zip(b).position(|(x, y)| x != y);
+        Ok(format!("{}: {diff} of {len} bytes differ{}", v.note, first.map_or(String::new(), |o| format!(" (first at {o:#x}: native {:02x?} translated {:02x?})", &a[o..(o + 8).min(len)], &b[o..(o + 8).min(len)]))))
+    })();
+    match r {
+        Ok(s) => crate::info!("native gfx verify: {s}"),
+        Err(e) => {
+            crate::info!("native gfx verify: failed: {e}");
+            if e.starts_with("STOP") {
+                STOPPED.store(true, Relaxed);
+            }
+        }
+    }
+}
 static STOPPED: AtomicBool = AtomicBool::new(false);
 pub(super) const GFX_QUEUE: backend_amd::sync::QueueId = backend_amd::sync::QueueId(2);
 pub(super) static GFX_SUBMITTED: AtomicU64 = AtomicU64::new(0);
@@ -281,6 +383,10 @@ pub fn replace(d: DrawIn) -> bool {
     }
     let t0 = Instant::now();
     match replace_run(m, &d) {
+        Ok(note) if verify_pending() => {
+            crate::info!("native gfx verify: native run done ({note}); the translated draw runs next");
+            false
+        }
         Ok(note) => {
             let n = REPLACED.fetch_add(1, Relaxed) + 1;
             crate::info!("native gfx replace: draw {n}: {note}, {:.1} ms with handoff", t0.elapsed().as_secs_f64() * 1e3);
@@ -375,6 +481,32 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         }
     };
     let note = format!("{} {}x{}, target {i} {base:#x} modifier {:#x} attrib3 {host_attrib3:#x}", if d.index.is_some() { "indexed" } else { "auto" }, d.count, d.instances.max(1), lease.backing.modifier);
+    // Verify: save the image ahead of the draw (CP_SYNC holds the draw until the copy is done).
+    let plane = (lease.backing.offset, buf.size - lease.backing.offset);
+    let verify = verify_n() > 0 && {
+        let mut g = VERIFIED.lock();
+        let c = g.get_or_insert_with(Default::default).entry((d.es.launch.code_base, d.ps.launch.code_base, base)).or_insert(0);
+        *c += 1;
+        let k = verify_every();
+        *c % k == 0 && *c / k <= verify_n()
+    };
+    let scratch = if verify {
+        let mk = || GpuBuf::new(&m.dev, plane.1.next_multiple_of(1 << 16), false, false);
+        match (mk(), mk()) {
+            (Ok(a), Ok(b)) => Some((a, b)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some((save, _)) = &scratch {
+        let mut pre = Ib::new(false);
+        pre.dma_copy(buf.va + plane.0, save.va, plane.1);
+        if verify_fill() {
+            pre.dma_fill(buf.va + plane.0, plane.1 & !3, FILL);
+        }
+        ib.w.splice(0..0, pre.w);
+    }
     sh.done += 1;
     let n = sh.done as u64;
     sh.label.write(0, &[0u8; 8]);
@@ -402,8 +534,27 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         if sh.label.read_u64(0) != n {
             return Err("STOP end label missing".into());
         }
+        let mut seq = t.seq;
+        if let Some((save, native)) = &scratch {
+            // Verify: keep the native result and put the image back as it was.
+            let mut post = Ib::new(false);
+            post.dma_copy(buf.va + plane.0, native.va, plane.1);
+            if verify_fill() {
+                post.dma_fill(buf.va + plane.0, plane.1 & !3, FILL);
+            } else {
+                post.dma_copy(save.va, buf.va + plane.0, plane.1);
+            }
+            sh.done += 1;
+            let n2 = sh.done as u64;
+            post.release(sh.label.va, Some(n2), false, true);
+            let t2 = m.vm.with_bo_list_plus(&[buf.kms], || {}, |l| sh.q.submit(&mut post, &[], l)).map_err(|e| format!("STOP verify bo list: {e}"))?.map_err(|e| format!("STOP verify submit: {e:?}"))?;
+            if !sh.q.wait(t2.seq, Duration::from_secs(2)).map_err(|e| format!("STOP verify wait: {e:?}"))? || sh.label.read_u64(0) != n2 {
+                return Err("STOP verify restore did not complete".into());
+            }
+            seq = t2.seq;
+        }
         let fd = sh.q.handle().export_fd().map_err(|e| format!("STOP queue syncobj: {e}"))?;
-        Ok((unsafe { OwnedFd::from_raw_fd(fd) }, t.seq))
+        Ok((unsafe { OwnedFd::from_raw_fd(fd) }, seq))
     })();
     let (fd, point) = match submitted {
         Ok(done) => done,
@@ -419,6 +570,17 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     if outcome != images::NativeWriteOutcome::Current {
         crate::gpu::exec::lose_device();
         return Err("STOP colour target remapped within guarded handoff".into());
+    }
+    if let Some((save, native)) = scratch {
+        let len = plane.1 as usize;
+        let native_bytes = unsafe { std::slice::from_raw_parts(native.cpu, len) };
+        let changed = if verify_fill() {
+            native_bytes.chunks(4).filter(|w| *w != FILL.to_le_bytes()).count() * 4
+        } else {
+            unsafe { std::slice::from_raw_parts(save.cpu, len) }.iter().zip(native_bytes).filter(|(a, b)| a != b).count()
+        };
+        let note = format!("{note}, the draw changed {changed} bytes");
+        *PENDING_VERIFY.lock() = Some(Verify { base, span, plane, native, save, note: note.clone() });
     }
     Ok(note)
 }

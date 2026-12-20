@@ -1966,3 +1966,37 @@ fn depth_export_probe() {
         }
     }
 }
+
+/// CP DMA copies (Ib::dma_copy) of an odd-sized pattern over many packets, chained (a → b → c)
+/// in one IB: the second copy reads what the first wrote (RAW_WAIT, CP_SYNC).
+#[test]
+#[ignore = "GPU: gfx11 GFX ring"]
+fn gfx_dma_copy() {
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    let n: u64 = 3 * MB + 4100;
+    let pattern: Vec<u8> = (0..n).map(|i| (i * 2654435761 >> 13) as u8).collect();
+    let a = GpuBuf::new(&dev, 4 * MB, false, false).unwrap();
+    let b = GpuBuf::new(&dev, 4 * MB, false, false).unwrap();
+    let c = GpuBuf::new(&dev, 4 * MB, false, false).unwrap();
+    a.write(0, &pattern);
+    b.write(0, &vec![0u8; 4 * MB as usize]);
+    c.write(0, &vec![0u8; 4 * MB as usize]);
+    let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).expect("gfx queue");
+    let mut ib = ib(&dev);
+    ib.dma_copy(a.va, b.va, n);
+    ib.dma_copy(b.va, c.va, n);
+    ib.dma_fill(a.va + n.next_multiple_of(4), 64 << 10, 0x5a5a_a5a5);
+    ib.release(a.va + 4 * MB - 8, Some(1), false, true);
+    let t = q.submit(&mut ib, &[], 0).expect("submit");
+    assert!(q.wait(t.seq, Duration::from_secs(5)).unwrap(), "copy did not complete");
+    assert!(dev.new_fault().is_none(), "VM fault");
+    let got = |g: &GpuBuf| unsafe { std::slice::from_raw_parts(g.cpu, 4 * MB as usize) }.to_vec();
+    let (gb, gc) = (got(&b), got(&c));
+    assert!(gb[..n as usize] == pattern[..] && gb[n as usize..].iter().all(|&x| x == 0), "first copy differs");
+    assert!(gc[..n as usize] == pattern[..] && gc[n as usize..].iter().all(|&x| x == 0), "chained copy differs");
+    let ga = got(&a);
+    let f = n.next_multiple_of(4) as usize;
+    assert!(ga[f..f + (64 << 10)].chunks(4).all(|w| w == 0x5a5a_a5a5u32.to_le_bytes()) && ga[f + (64 << 10)..f + (64 << 10) + 4] == [0; 4], "fill differs");
+    eprintln!("dma_copy: {n} bytes over {} packets, chained, exact", n.div_ceil(32767 & !31) * 2);
+}
