@@ -106,7 +106,12 @@ for key, pat in pats.items():
     for i, l in enumerate(lines):
         m = re.search(pat, l)
         if m: hit = (i, m)
-    if not hit: continue
+    if not hit:
+        # The CP summary omits the stale-repair line when its counter is zero.
+        # Require the other CP summary lines so missing diagnostics remain missing.
+        if key == "stale_stretches" and "par_runs_per_kflip" in out and re.search(pats["eop_labels"], log):
+            out["stale_stretches_per_kflip"] = 0
+        continue
     i, m = hit
     f = flips
     for l in reversed(lines[:i]):
