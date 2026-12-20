@@ -6665,6 +6665,15 @@ static LAST_MAIN_SUBMITTED: AtomicU64 = AtomicU64::new(0);
 static LAST_MAIN_COPY_WAIT: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "linux")]
 static LAST_MAIN_CPU_WAIT: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static LAST_NATIVE_HANDOFF_EFFECT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+fn note_native_handoff_effect(seq: u64) {
+    if super::vk::try_ctx().is_some_and(|c| c.image_export) {
+        LAST_NATIVE_HANDOFF_EFFECT.fetch_max(seq, Ordering::Release);
+    }
+}
 
 fn publish_main_submission(last: u64, _copy_wait: u64, _cpu_wait: u64) {
     #[cfg(target_os = "linux")]
@@ -6683,6 +6692,9 @@ pub(super) fn queued_image_handoff_ready(point: u64) -> bool {
     if DEVICE_LOST.load(Ordering::Acquire) { return false; }
     if completed_seq() >= point { return true; }
     if submitted_seq() < point { return false; }
+    // A batch can perform CPU write-back/labels or re-announce texture writes
+    // after its GPU signal. Native guest-memory consumers must see those effects.
+    if completed_seq() < LAST_NATIVE_HANDOFF_EFFECT.load(Ordering::Acquire) { return false; }
     let t = hal::timelines();
     let copy = LAST_MAIN_COPY_WAIT.load(Ordering::Relaxed);
     let cpu = LAST_MAIN_CPU_WAIT.load(Ordering::Relaxed);
@@ -9690,6 +9702,8 @@ static TRACK_DONE: Mutex<Vec<(u64, Vec<(u64, u64)>)>> = Mutex::new(Vec::new());
 fn note_track_writes(seq: u64, writes: impl Iterator<Item = (u64, u64)>) {
     let v: Vec<(u64, u64)> = writes.filter(|&(a, n)| super::track::may_have_region(a, n)).collect();
     if !v.is_empty() {
+        #[cfg(target_os = "linux")]
+        note_native_handoff_effect(seq);
         TRACK_DONE.lock().push((seq, v));
     }
 }
@@ -11289,6 +11303,10 @@ fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, ac
     });
     let mut q = BATCHES.lock();
     let seq = NEXT_SEQ.fetch_add(1, Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    if !actions.is_empty() || !checks.is_empty() || !gpu_labels.is_empty() {
+        note_native_handoff_effect(seq);
+    }
     if let Some(r) = &reset {
         r.state.store(seq, Ordering::Release);
     }
