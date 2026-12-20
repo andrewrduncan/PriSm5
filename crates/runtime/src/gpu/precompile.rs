@@ -1016,6 +1016,12 @@ fn worker() {
     while !crate::gpu::hal::ready() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    // (And until the translator's addresses are set, where a session fixes them: they are part
+    // of every key made from here on. A session without GPU execution never sets them.)
+    let t = std::time::Instant::now();
+    while !super::fixedva::settled() && t.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     static EARLY_ONCE: std::sync::Once = std::sync::Once::new();
     EARLY_ONCE.call_once(early);
     loop {
