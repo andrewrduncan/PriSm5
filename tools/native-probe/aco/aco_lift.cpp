@@ -56,6 +56,14 @@ struct LiftOut {
    std::string ir;
 };
 
+enum BarrierWait : unsigned {
+   barrier_vm = 1 << 0,
+   barrier_exp = 1 << 1,
+   barrier_lgkm = 1 << 2,
+   barrier_vs = 1 << 3,
+   barrier_all = barrier_vm | barrier_exp | barrier_lgkm | barrier_vs,
+};
+
 [[noreturn]] static void
 die(const std::string& m)
 {
@@ -67,7 +75,34 @@ struct Line {
    std::string mn;
    std::vector<std::string> ops;
    std::vector<std::string> mods;
+   unsigned barrier_waits = barrier_all;
 };
+
+static unsigned
+guest_barrier_wait(const Line& line)
+{
+   if (!line.labels.empty())
+      return barrier_all;
+   if (line.mn == "s_waitcnt_vscnt" && line.ops.size() == 2 &&
+       line.ops[0] == "null" && (line.ops[1] == "0" || line.ops[1] == "0x0"))
+      return barrier_vs;
+   if (line.mn != "s_waitcnt")
+      return barrier_all;
+   unsigned counters = 0;
+   std::vector<std::string> tokens = line.ops;
+   tokens.insert(tokens.end(), line.mods.begin(), line.mods.end());
+   for (const std::string& token : tokens) {
+      if (token == "vmcnt(0)")
+         counters |= barrier_vm;
+      else if (token == "expcnt(0)")
+         counters |= barrier_exp;
+      else if (token == "lgkmcnt(0)")
+         counters |= barrier_lgkm;
+      else
+         return barrier_all;
+   }
+   return counters ? counters : barrier_all;
+}
 
 static std::string
 trim(const std::string& s)
@@ -579,10 +614,12 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
    /* drop guest waits (recomputed for the host) */
    std::vector<Line> code;
    unsigned dropped = 0;
+   unsigned preceding_waits = 0;
    for (Line& l : lines) {
       bool wait = l.mn.rfind("s_waitcnt", 0) == 0 || l.mn.rfind("s_wait_", 0) == 0;
       if (wait && !in.keep_waits) {
          dropped++;
+         preceding_waits |= guest_barrier_wait(l);
          if (!l.labels.empty()) {
             /* move the label to the next instruction */
             Line nop = l;
@@ -591,6 +628,9 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          }
          continue;
       }
+      if (l.mn == "s_barrier" && preceding_waits && l.labels.empty())
+         l.barrier_waits = preceding_waits;
+      preceding_waits = 0;
       code.push_back(l);
    }
    /* fold label-only placeholders onto their successors */
@@ -746,11 +786,22 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          }
          if (l.mn == "s_barrier") {
             // The guest can use this as the workgroup rendezvous after its
-            // own waitcnts. We dropped those waits, so drain outstanding
-            // memory operations before the barrier on every participating wave.
-            wait_imm wait(0, 0, 0, 0);
+            // own waitcnts. Preserve an uninterrupted, recognized sequence of
+            // zero waits. Otherwise conservatively drain all memory counters.
+            wait_imm wait;
+            if (l.barrier_waits & barrier_vm)
+               wait.vm = 0;
+            if (l.barrier_waits & barrier_exp)
+               wait.exp = 0;
+            if (l.barrier_waits & barrier_lgkm)
+               wait.lgkm = 0;
+            if (l.barrier_waits & barrier_vs)
+               wait.vs = 0;
             if (gfx >= GFX12) {
-               wait.sample = wait.bvh = wait.km = 0;
+               if (l.barrier_waits & barrier_vm)
+                  wait.sample = wait.bvh = 0;
+               if (l.barrier_waits & barrier_lgkm)
+                  wait.km = 0;
                wait.build_waitcnt(bld);
                bld.sop1(aco_opcode::s_barrier_signal, Operand::c32(-1));
                bld.sopp(aco_opcode::s_barrier_wait, UINT16_MAX);
