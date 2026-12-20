@@ -271,6 +271,15 @@ fn claimed(cb: vk::CommandBuffer) -> Option<usize> {
 #[inline(always)]
 fn record(cb: vk::CommandBuffer, f: impl FnOnce(&mut List)) -> bool {
     let Some(i) = claimed(cb) else {
+        if digest::active() {
+            // Encode direct commands from the same typed arguments. This
+            // scratch list has just this command, so no deferred merging occurs.
+            let mut list = List::default();
+            f(&mut list);
+            for op in &list.ops {
+                digest::emitted(cb, op, &list, 0);
+            }
+        }
         return false;
     };
     LISTS.with(|l| {
@@ -285,7 +294,6 @@ fn record(cb: vk::CommandBuffer, f: impl FnOnce(&mut List)) -> bool {
 /// another thread claimed `cb`).
 #[inline(always)]
 pub fn direct(cb: vk::CommandBuffer) {
-    digest::direct(cb);
     if CHECK.load(Ordering::Relaxed) {
         check_direct(cb);
     }
@@ -609,11 +617,11 @@ impl Lists {
 /// Seamless chunks' attachment-only barrier (`Cut::light`): earlier
 /// attachment writes before later attachment accesses, by region.
 unsafe fn light_barrier(cb: vk::CommandBuffer) {
-    digest::light_barrier(cb);
     let st = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
     let mb = vk::MemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
         .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE);
+    digest::light_barrier(cb, st, &mb);
     unsafe { (real().fp_v1_0().cmd_pipeline_barrier)(cb, st, st, vk::DependencyFlags::BY_REGION, 1, &mb, 0, null(), 0, null()) };
 }
 
@@ -1106,6 +1114,13 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
 /// Host code that records into `cb` itself (a library given the command buffer): kept in
 /// `cb`'s list when this thread claimed it, run at replay in the commands' order; else run now.
 pub fn external(cb: vk::CommandBuffer, f: ExternalFn) {
+    // The direct callback owns its captures. A diagnostic scratch list must
+    // never take ownership of it before the genuine direct invocation.
+    if claimed(cb).is_none() {
+        digest::unsupported("direct external recording callback");
+        f(cb);
+        return;
+    }
     let mut f = Some(f);
     let kept = record(cb, |l| {
         let i = l.externals.len() as u32;
@@ -1124,7 +1139,7 @@ pub fn external(cb: vk::CommandBuffer, f: ExternalFn) {
 /// (`Ctx::push_descriptors`).
 pub fn push_descriptors(cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, set: u32, writes: &[vk::WriteDescriptorSet<'_>]) -> bool {
     use vk::DescriptorType as T;
-    if claimed(cb).is_none() {
+    if claimed(cb).is_none() && !digest::active() {
         return false;
     }
     let kind = |t: T| match t {
@@ -1134,7 +1149,11 @@ pub fn push_descriptors(cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout
         _ => 0,
     };
     if writes.iter().any(|w| !w.p_next.is_null() || kind(w.descriptor_type) == 0) {
-        unheld("push descriptors of a kind the lists do not hold");
+        if claimed(cb).is_some() {
+            unheld("push descriptors of a kind the lists do not hold");
+        } else {
+            digest::unsupported("unsupported direct push descriptors");
+        }
         return false;
     }
     record(cb, |l| {
@@ -1351,10 +1370,12 @@ shim!(set_primitive_restart_enable, fp_v1_3.cmd_set_primitive_restart_enable, (e
 
 unsafe extern "system" fn begin_command_buffer(cb: vk::CommandBuffer, info: *const vk::CommandBufferBeginInfo<'_>) -> vk::Result {
     let flags = unsafe { (*info).flags };
+    if digest::active() && unsafe { !(*info).p_next.is_null() || !(*info).p_inheritance_info.is_null() } {
+        digest::unsupported("command buffer begin extension or inheritance");
+    }
     if record(cb, |l| l.ops.push(Op::Begin(flags))) {
         return vk::Result::SUCCESS;
     }
-    digest::direct_begin(cb);
     direct(cb);
     #[cfg(target_os = "macos")]
     pass_mark(cb, false);
@@ -1534,6 +1555,16 @@ unsafe extern "system" fn pipeline_barrier(
     inn: u32,
     ib: *const vk::ImageMemoryBarrier<'_>,
 ) {
+    if digest::active() {
+        let has_extension = unsafe {
+            (0..mn as usize).any(|i| !(*mb.add(i)).p_next.is_null())
+                || (0..bn as usize).any(|i| !(*bb.add(i)).p_next.is_null())
+                || (0..inn as usize).any(|i| !(*ib.add(i)).p_next.is_null())
+        };
+        if has_extension {
+            digest::unsupported("barrier extension");
+        }
+    }
     if !record(cb, |l| {
         // Right after another barrier (nothing recorded between), both of
         // global memory barriers only and the same dependency flags: one
@@ -1598,8 +1629,12 @@ unsafe extern "system" fn push_constants(cb: vk::CommandBuffer, layout: vk::Pipe
 
 unsafe extern "system" fn begin_rendering(cb: vk::CommandBuffer, ri: *const vk::RenderingInfo<'_>) {
     let r = unsafe { &*ri };
-    if claimed(cb).is_some() && !r.p_next.is_null() {
-        unheld("a rendering pass with a pNext chain");
+    if !r.p_next.is_null() {
+        if claimed(cb).is_some() {
+            unheld("a rendering pass with a pNext chain");
+        } else {
+            digest::unsupported("direct rendering extension");
+        }
     }
     if !record(cb, |l| {
         let colors = l.put(r.p_color_attachments, r.color_attachment_count);

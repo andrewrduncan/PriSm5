@@ -83,29 +83,17 @@ pub(super) fn unsupported(reason: &'static str) {
     }
 }
 
-pub(super) fn direct(cb: vk::CommandBuffer) {
-    if ACTIVE.load(Ordering::Acquire) {
-        if let Some(state) = STATE.lock().as_mut() {
-            state.buffers.entry(cb).or_default().incomplete.insert("direct recording path");
-        }
-    }
+#[inline]
+pub(super) fn active() -> bool {
+    ACTIVE.load(Ordering::Acquire)
 }
 
-pub(super) fn direct_begin(cb: vk::CommandBuffer) {
-    if ACTIVE.load(Ordering::Acquire) {
-        if let Some(state) = STATE.lock().as_mut() {
-            state.buffers.remove(&cb);
-        }
-    }
-}
-
-pub(super) fn light_barrier(cb: vk::CommandBuffer) {
-    if ACTIVE.load(Ordering::Acquire) {
-        if let Some(state) = STATE.lock().as_mut() {
-            let stream = state.buffers.entry(cb).or_default();
-            stream.digest.bytes(b"LightBarrier");
-            stream.commands += 1;
-        }
+pub(super) fn light_barrier(cb: vk::CommandBuffer, stages: vk::PipelineStageFlags, barrier: &vk::MemoryBarrier<'_>) {
+    if active() {
+        let mut list = List::default();
+        let memory = list.put(barrier, 1);
+        let empty = Span { at: 0, n: 0 };
+        emitted(cb, &Op::Barrier(stages, stages, vk::DependencyFlags::BY_REGION, memory, empty, empty), &list, 0);
     }
 }
 
