@@ -168,6 +168,9 @@ fn chunk_within(want: u64, limit: Option<u64>) -> u64 {
 }
 
 struct Chunk {
+    /// Retained only in shared native-residency mode, to import this exact BO
+    /// into the native VM even when Vulkan allocated it first.
+    native_fd: Option<OwnedFd>,
     mem: vk::DeviceMemory,
     ty: u32,
     refs: u64,
@@ -360,7 +363,7 @@ fn import_chunked(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> 
         let mut g = CHUNKS.lock();
         let locked = std::time::Instant::now();
         let chunks = g.get_or_insert_with(Chunks::default);
-        let made = match chunk_make(c, chunks, key, p.fd.as_raw_fd(), chunk_off, chunk_len, req.memory_type_bits, ((p.off, p.off + p.len), asked, locked)) {
+        let made = match chunk_make(c, chunks, key, p.fd.as_raw_fd(), chunk_off, chunk_len, req.memory_type_bits, ((p.off, p.off + p.len), asked, locked), retain_native_fd()) {
             Ok(m) => m,
             Err(e) => {
                 c.device.destroy_buffer(buf, None);
@@ -389,9 +392,56 @@ fn import_chunked(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> 
     }
 }
 
+fn retain_native_fd() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::mem::env_is("DS_NATIVE_VK_RESIDENCY", "1"))
+}
+
+/// Acquires one reference to the same section chunk ordinary Vulkan import
+/// windows use. The returned fd names that exact dma-buf; the native VM must
+/// keep the memory reference until its last mapping/ticket retires.
+/// Called under PINNING by the native VM importer.
+pub(crate) fn share_native_chunk(section_fd: i32, off: u64, len: u64) -> Result<(OwnedFd, vk::DeviceMemory), String> {
+    let cb = chunk_bytes();
+    if cb == 0 || off % cb != 0 || len == 0 || len > cb {
+        return Err("native and Vulkan section chunk boundaries disagree".into());
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(section_fd, &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let file_len = (st.st_size as u64) & !4095;
+    if len != cb.min(file_len.saturating_sub(off)) {
+        return Err("native and Vulkan section chunk lengths disagree".into());
+    }
+    let key = (st.st_dev as u64, st.st_ino as u64, off / cb);
+    let c = super::super::ctx();
+    let asked = std::time::Instant::now();
+    let mut g = CHUNKS.lock();
+    let locked = std::time::Instant::now();
+    let chunks = g.get_or_insert_with(Chunks::default);
+    if !chunk_make(c, chunks, key, section_fd, off, len, u32::MAX, ((off, off + len), asked, locked), true)? {
+        return Err("no Vulkan memory type for shared native section chunk".into());
+    }
+    let ch = chunks.by_key.get_mut(&key).expect("chunk just made or found");
+    let fd = ch.native_fd.as_ref().ok_or("existing Vulkan chunk has no retained dma-buf fd")?;
+    let fd = fd.try_clone();
+    ch.refs += 1;
+    let mem = ch.mem;
+    drop(g);
+    match fd {
+        Ok(fd) => Ok((fd, mem)),
+        Err(e) => {
+            use super::super::FreeTracked;
+            unsafe { c.device.free_tracked(mem, None) };
+            Err(e.to_string())
+        }
+    }
+}
+
 /// Makes the chunk `key` (`chunk_len` bytes of the section file `fd` from `chunk_off`) unless it is
 /// listed: false when no memory type of `bits` takes the dma-buf. Its refs are the caller's.
-fn chunk_make(c: &Ctx, chunks: &mut Chunks, key: ChunkKey, fd: i32, chunk_off: u64, chunk_len: u64, bits: u32, (window, asked, locked): ((u64, u64), std::time::Instant, std::time::Instant)) -> Result<bool, String> {
+fn chunk_make(c: &Ctx, chunks: &mut Chunks, key: ChunkKey, fd: i32, chunk_off: u64, chunk_len: u64, bits: u32, (window, asked, locked): ((u64, u64), std::time::Instant, std::time::Instant), keep_fd: bool) -> Result<bool, String> {
     if chunks.by_key.contains_key(&key) {
         return Ok(true);
     }
@@ -414,6 +464,7 @@ fn chunk_make(c: &Ctx, chunks: &mut Chunks, key: ChunkKey, fd: i32, chunk_off: u
             .or_else(|| c.memory_type(bits, hv))
             .or_else(|| c.memory_type(bits, vk::MemoryPropertyFlags::empty()));
         let Some(ty) = ty else { return Ok(false) };
+        let native_fd = if keep_fd { Some(fd.try_clone().map_err(|e| e.to_string())?) } else { None };
         let raw = fd.into_raw_fd();
         let mut imp = vk::ImportMemoryFdInfoKHR::default().handle_type(ht).fd(raw);
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
@@ -428,7 +479,7 @@ fn chunk_make(c: &Ctx, chunks: &mut Chunks, key: ChunkKey, fd: i32, chunk_off: u
         };
         track_mem(mem, Some("guest memory imports"), std::panic::Location::caller(), chunk_len, c.is_local(ty));
         chunks.by_mem.insert(vk::Handle::as_raw(mem), key);
-        chunks.by_key.insert(key, Chunk { mem, ty, refs: 0, len: chunk_len });
+        chunks.by_key.insert(key, Chunk { native_fd, mem, ty, refs: 0, len: chunk_len });
     }
     let made = CHUNK_STATS[0].fetch_add(1, Ordering::Relaxed);
     let ms = |a: std::time::Instant, b: std::time::Instant| b.saturating_duration_since(a).as_secs_f64() * 1e3;
@@ -538,7 +589,7 @@ fn import_sparse(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> R
                 let chunk_len = cb.min(file_len.saturating_sub(chunk_off));
                 let n = (chunk_off + chunk_len).min(end).saturating_sub(off);
                 let key: ChunkKey = (st.st_dev as u64, st.st_ino as u64, k);
-                let made = if n == 0 { Ok(false) } else { chunk_make(c, chunks, key, p.fd.as_raw_fd(), chunk_off, chunk_len, req.memory_type_bits, ((p.off, p.off + p.len), asked, locked)) };
+                let made = if n == 0 { Ok(false) } else { chunk_make(c, chunks, key, p.fd.as_raw_fd(), chunk_off, chunk_len, req.memory_type_bits, ((p.off, p.off + p.len), asked, locked), retain_native_fd()) };
                 let ch = match made {
                     Ok(true) => chunks.by_key.get_mut(&key).expect("chunk"),
                     other => {

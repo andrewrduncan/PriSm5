@@ -15,9 +15,10 @@ pub trait SectionFiles: Send + Sync {
     fn size(&self, sec: Section) -> u64;
 }
 
-/// An optional second API's residency reference, owned for exactly as long as
-/// the native chunk. The consumer receives an independent dma-buf fd.
-pub type ResidencyImport = fn(OwnedFd, u64) -> Result<Box<dyn Send>, String>;
+/// The other API supplies its section chunk's dma-buf fd and a residency
+/// reference. Both APIs therefore import one BO rather than pinning the
+/// same section pages in independent BOs.
+pub type ResidencyImport = fn(RawFd, u64, u64) -> Result<(OwnedFd, Box<dyn Send>), String>;
 
 /// A chunk imported ahead of use, outside the VM lock (`Importer`), waiting for the table to adopt
 /// it at its first map.
@@ -140,10 +141,12 @@ impl Importer {
         if len == 0 {
             return Err(format!("chunk {chunk:?} past the end of its section"));
         }
-        let dmabuf = udmabuf(self.udmabuf.as_raw_fd(), memfd, off, len)?;
-        let residency = match self.residency {
-            Some(import) => Some(import(dmabuf.try_clone().map_err(|e| e.to_string())?, len)?),
-            None => None,
+        let (dmabuf, residency) = match self.residency {
+            Some(import) => {
+                let (fd, owner) = import(memfd, off, len)?;
+                (fd, Some(owner))
+            }
+            None => (udmabuf(self.udmabuf.as_raw_fd(), memfd, off, len)?, None),
         };
         let mut res = drm::BoImportResult { buf_handle: std::ptr::null_mut(), alloc_size: 0 };
         // SAFETY: valid dma-buf fd and out pointer; the BO keeps its own reference to the buffer.
