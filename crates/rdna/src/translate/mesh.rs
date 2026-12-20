@@ -587,6 +587,23 @@ pub fn ngg_rsrc2(gs_rsrc2: u32) -> u32 {
     ((gs_rsrc2 >> 19) & 0xFF) << 15
 }
 
+/// LDS for an NGG program that uses it while its RSRC2 asks for none (512-byte units):
+/// [`NGG_LDS_DEFAULT_BYTES`]. GT7's fused text program (LDS_SIZE 0) keeps its export half's
+/// per-vertex outputs (44 bytes each) and its output counters (up to 0x3F78) there: the console
+/// gives it LDS that RSRC2 does not show, and without any every access was dropped.
+pub fn ngg_lds_rsrc2(gs_rsrc2: u32, code: &[crate::Inst]) -> u32 {
+    let asked = ngg_rsrc2(gs_rsrc2);
+    if asked == 0 && code.iter().any(|i| i.enc == crate::Enc::Ds) {
+        (NGG_LDS_DEFAULT_BYTES / 512) << 15
+    } else {
+        asked
+    }
+}
+
+/// [`ngg_lds_rsrc2`]'s default: 24 KiB, inside the 28 KiB a mesh workgroup may have on RADV
+/// (maxMeshSharedMemorySize) with room for the translation's own workgroup variables.
+pub const NGG_LDS_DEFAULT_BYTES: u32 = 24 << 10;
+
 /// The mesh stage for an NGG primitive shader translated as a compute stage of [`NGG_THREADS`]
 /// threads with `Spec::ngg_mesh`. Workgroup (x, y) is subgroup x of instance y; the draw pushes
 /// its first vertex, point count, first instance and points per subgroup (GE_CNTL.PRIM_GRP_SIZE,
@@ -1111,6 +1128,17 @@ mod tests {
 
     /// `MESH_SPV_IN=<dir of vertex-stage .spv>` `MESH_SPV_OUT=<dir>`: converts each and writes the
     /// mesh stages (for spirv-val, spirv-cross and the Metal compiler).
+    #[test]
+    fn lds_for_a_program_whose_rsrc2_asks_none() {
+        // ds_write_b32 v0, v1; s_endpgm
+        let ds = crate::decode_program(&[0xD834_0000, 0x0000_0100, 0xBF81_0000]).unwrap();
+        let none = crate::decode_program(&[0xBF81_0000]).unwrap();
+        assert_eq!(super::ngg_lds_rsrc2(0x0003_0010, &ds), (super::NGG_LDS_DEFAULT_BYTES / 512) << 15);
+        assert_eq!(super::ngg_lds_rsrc2(0x0003_0010, &none), 0);
+        // (Asked for: as asked.)
+        assert_eq!(super::ngg_lds_rsrc2(0x0003_0010 | 4 << 19, &ds), 4 << 15);
+    }
+
     #[test]
     fn convert_dumped_vertex_stages() {
         let (Ok(inp), Ok(out)) = (std::env::var("MESH_SPV_IN"), std::env::var("MESH_SPV_OUT")) else { return };
