@@ -50,7 +50,7 @@ pub struct Stats {
     pub debug_branches: u32,
     /// `s_getpc_b64` made the guest's address.
     pub getpcs: u32,
-    /// Buffer accesses with a copied native-layout V# and the guest bounds predicate.
+    /// Buffer accesses with a copied native-layout V#.
     pub vsharp_shims: u32,
     /// VGPRs taken above the program's highest.
     pub temps: u32,
@@ -250,31 +250,45 @@ fn take_sgprs(mask: &mut u128, count: u16, alignment: usize) -> Option<u16> {
     Some(start)
 }
 
-/// Use a copied descriptor with the host mode that omits the changed offset check.
-/// EXEC supplies the guest offset predicate; the host still performs the unchanged
-/// index or count-zero check. Zero the load's skipped lanes after its issue so a
-/// destination that overlaps VADDR cannot destroy an address needed by the load.
-fn vsharp_shim(i: &Inst, mode: VsharpMode, mut free: u128) -> Result<Vec<u32>, Refusal> {
+/// Buffer FORMAT values by common names in Mesa gfx10/11/12-rsrc.json. Both newer
+/// generations have the same six-bit buffer enumeration; unsupported formats have no match.
+fn host_vsharp_format(guest: u8) -> Option<u32> {
+    Some(match guest {
+        1..=29 => guest as u32,
+        36 => 30,
+        43..=45 => guest as u32 - 12,
+        48..=77 => guest as u32 - 14,
+        _ => return None,
+    })
+}
+
+/// Copy a plain descriptor into dead scalar registers and convert its layout. The
+/// native gfx1011 and gfx1036 bounds probes agree with gfx11's end checks, so the
+/// guest OOB_SELECT bits and the hardware memory instruction remain intact.
+fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>, Refusal> {
     use crate::asm::Asm;
-    use crate::asm::Src::{I, L, S, V};
+    use crate::asm::Src::{I, L, S};
     let name = i.base_name().unwrap_or("");
-    let registers = match name {
-        "buffer_load_dword" | "buffer_store_dword" => 1,
-        "buffer_load_dwordx2" | "buffer_store_dwordx2" => 2,
-        "buffer_load_dwordx3" | "buffer_store_dwordx3" => 3,
-        "buffer_load_dwordx4" | "buffer_store_dwordx4" => 4,
-        _ => 0,
+    let formatted = name.starts_with("buffer_load_format_") || name.starts_with("buffer_store_format_");
+    let raw = !formatted && (name.starts_with("buffer_load_") || name.starts_with("buffer_store_") || name.starts_with("buffer_atomic_"));
+    let host_format = if raw {
+        if use_info.guest_format.is_some_and(|format| format >= 128) {
+            return Err(Refusal(format!("{:#x}: guest V# format exceeds its field", i.pc)));
+        }
+        use_info.guest_format.map(|guest| (guest, if guest == 0 { 0 } else { 20 }))
+    } else if formatted {
+        let Some(guest) = use_info.guest_format else {
+            return Err(Refusal(format!("{:#x}: formatted V# needs a proved guest format", i.pc)));
+        };
+        let Some(host) = host_vsharp_format(guest) else {
+            return Err(Refusal(format!("{:#x}: formatted V# has no corresponding host format", i.pc)));
+        };
+        Some((guest, host))
+    } else {
+        return Err(Refusal(format!("{:#x}: unsupported V# instruction", i.pc)));
     };
-    let masked = matches!(mode, VsharpMode::Structured | VsharpMode::Raw);
-    if i.enc != Enc::Mubuf || registers == 0 || bits(i.w1, 23, 1) != 0
-        || (masked && (!i.buf_offen() || i.buf_soffset() != 128 || i.buf_offset() != 0))
-        || (mode == VsharpMode::Raw && i.buf_idxen())
-    {
+    if i.enc != Enc::Mubuf || bits(i.w1, 23, 1) != 0 {
         return Err(Refusal(format!("{:#x}: unsupported plain V# shim shape", i.pc)));
-    }
-    let offset = i.buf_vaddr() + i.buf_idxen() as u16;
-    if (masked && offset >= 256) || i.vdst() + registers > 256 {
-        return Err(Refusal(format!("{:#x}: buffer operand exceeds VGPR file", i.pc)));
     }
     let source = i.buf_srsrc();
     if source + 4 > OP_VCC_LO {
@@ -282,53 +296,34 @@ fn vsharp_shim(i: &Inst, mode: VsharpMode, mut free: u128) -> Result<Vec<u32>, R
     }
     let unavailable = || Refusal(format!("{:#x}: no scalar scratch registers for V# shim", i.pc));
     let descriptor = take_sgprs(&mut free, 4, 4).ok_or_else(unavailable)?;
-    let masks = if masked {
-        let saved_exec = take_sgprs(&mut free, 2, 2).ok_or_else(unavailable)?;
-        let compare = take_sgprs(&mut free, 2, 2).ok_or_else(unavailable)?;
-        Some((saved_exec, compare))
-    } else {
-        None
-    };
     let saved_scc = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
     let mut prefix = Asm::new();
     prefix.sop2("s_cselect_b32", saved_scc, I(1), I(0));
     prefix.sop1("s_mov_b64", descriptor, S(source));
     prefix.sop1("s_mov_b64", descriptor + 2, S(source + 2));
-    // Raw dword MUBUF instructions choose their data width themselves. Use the host
-    // 32_UINT format, clear the guest RESOURCE_LEVEL and gfx12 compression/stride-scale
-    // fields, and use the corresponding host OOB mode (Mesa gfx11/12-rsrc.json).
-    let host_mode = match mode {
-        VsharpMode::Structured | VsharpMode::IndexOnly => 1,
-        VsharpMode::Raw | VsharpMode::CountZero => 2,
-    };
-    let clear: u32 = (0xff << 12) | (0xf << 24) | (3 << 28);
-    prefix.sop2("s_and_b32", descriptor + 3, S(descriptor + 3), L(!clear));
-    prefix.sop2("s_or_b32", descriptor + 3, S(descriptor + 3), L((20 << 12) | (host_mode << 28)));
-    if let Some((saved_exec, compare)) = masks {
-        let limit = if mode == VsharpMode::Structured {
-            let stride = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
-            prefix.sop2("s_bfe_u32", stride, S(descriptor + 1), L(0x000e_0010));
-            stride
+    // Clear guest RESOURCE_LEVEL and gfx12 compression/stride-scale fields. The
+    // hardware OOB_SELECT and addressing fields are unchanged (Mesa gfx11/12-rsrc.json).
+    let clear_host_fields: u32 = (3 << 18) | (0xf << 24);
+    let word3 = descriptor + 3;
+    if host_format.is_some_and(|(guest, host)| guest as u32 == host) {
+        // The common formats have identical values; keep their six low bits.
+        prefix.sop2("s_and_b32", word3, S(word3), L(!clear_host_fields));
+    } else {
+        let format = if let Some((_, host)) = host_format {
+            L(host << 12)
         } else {
-            descriptor + 2
+            // Untyped MUBUF selects format by opcode, except INVALID means unbound.
+            let temp = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
+            prefix.sop2("s_bfe_u32", temp, S(word3), L(0x0007_000c));
+            prefix.sop2("s_cselect_b32", temp, L(20 << 12), I(0));
+            S(temp)
         };
-        prefix.vop3("v_cmp_lt_u32", compare, &[V(offset), S(limit)], Default::default());
-        prefix.sop1("s_and_saveexec_b64", saved_exec, S(compare));
+        prefix.sop2("s_and_b32", word3, S(word3), L(!(clear_host_fields | (0x3f << 12))));
+        prefix.sop2("s_or_b32", word3, S(word3), format);
     }
+    prefix.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
     let mut out = prefix.words();
     out.extend([i.w0, (i.w1 & !(0x1f << 16)) | (descriptor as u32 / 4) << 16]);
-    let mut suffix = Asm::new();
-    if let Some((saved_exec, compare)) = masks {
-        if name.starts_with("buffer_load") {
-            suffix.sop2("s_andn2_b64", crate::OP_EXEC_LO, S(saved_exec), S(compare));
-            for r in 0..registers {
-                suffix.vop1("v_mov_b32", i.vdst() + r, I(0));
-            }
-        }
-        suffix.sop1("s_mov_b64", crate::OP_EXEC_LO, S(saved_exec));
-    }
-    suffix.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
-    out.extend(suffix.words());
     Ok(out)
 }
 
@@ -346,42 +341,36 @@ pub fn common_subset(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>,
 /// guest memory is at its own addresses on the device. Without it such a program is refused.
 /// Jumps and calls through registers are refused unless [`Opts::calls`] says how they are met.
 pub fn common_subset_with(words: &[u32], opts: &Opts) -> Result<(Vec<u32>, Stats), Refusal> {
-    common_subset_with_vsharp_shims(words, opts, &[], 0)
+    common_subset_with_vsharp_uses(words, opts, &[], 0)
 }
 
-/// Guest vector buffer bounds modes used by the gfx11/12 V# shim.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VsharpMode {
-    /// OOB_SELECT 0: check index and start offset against the stride.
-    Structured,
-    /// OOB_SELECT 1: check index only.
-    IndexOnly,
-    /// OOB_SELECT 2: check NUM_RECORDS is nonzero.
-    CountZero,
-    /// OOB_SELECT 3: check the start offset against NUM_RECORDS.
-    Raw,
+/// One descriptor use selected by a caller that has proved its guest layout.
+#[derive(Clone, Copy, Debug)]
+pub struct VsharpUse {
+    pub pc: u32,
+    /// Required for formatted MUBUF operations; optional for untyped uses if proved by the caller.
+    pub guest_format: Option<u8>,
 }
 
-/// Re-encode a standalone wave64 compute program for gfx11/12 and convert V#s at selected
-/// untyped MUBUF dword load/store PCs. The caller proves each descriptor has the specified
-/// guest bounds mode, plain buffer type, no cache/address swizzle or ADD_TID, and (for Raw)
-/// zero stride. The shader copies each guest descriptor before converting it to host layout.
-/// `reserved_sgprs` excludes host ABI inputs. Modes 0/3 additionally require OFFEN, zero
-/// SOFFSET and zero immediate offset; unsupported shapes are refused for generic fallback.
-pub fn common_subset_with_vsharp_shims(
-    words: &[u32], opts: &Opts, shims: &[(u32, VsharpMode)], reserved_sgprs: u128,
+/// Re-encode a standalone compute program for gfx11/12 and convert V#s at selected MUBUF
+/// use PCs. The caller proves each descriptor is a plain buffer, without cache/address
+/// swizzle or ADD_TID. Formatted uses require a proved guest format with a host equivalent.
+/// The shader copies the guest descriptor before converting it to host layout, preserving
+/// all four bounds modes. `reserved_sgprs` excludes host ABI inputs.
+pub fn common_subset_with_vsharp_uses(
+    words: &[u32], opts: &Opts, shims: &[VsharpUse], reserved_sgprs: u128,
 ) -> Result<(Vec<u32>, Stats), Refusal> {
     let code_base = opts.code_base;
     let code = crate::decode_program(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
     let mut st = Stats { insts: code.len() as u32, ..Stats::default() };
-    let shim_modes: crate::HashMap<_, _> = shims.iter().copied().collect();
-    if shim_modes.len() != shims.len() {
+    let shim_uses: crate::HashMap<_, _> = shims.iter().map(|&use_info| (use_info.pc, use_info)).collect();
+    if shim_uses.len() != shims.len() {
         return Err(Refusal("duplicate buffer V# shim PC".into()));
     }
     let scratch = if shims.is_empty() {
         crate::HashMap::default()
     } else {
-        let pcs: Vec<_> = shims.iter().map(|&(pc, _)| pc).collect();
+        let pcs: Vec<_> = shims.iter().map(|use_info| use_info.pc).collect();
         let masks = scratch_sgprs_before(&code, &pcs)?;
         if masks.len() != shims.len() {
             return Err(Refusal("buffer V# shim PC outside the program".into()));
@@ -393,7 +382,7 @@ pub fn common_subset_with_vsharp_shims(
     let static_jumps: crate::HashMap<u32, u32> = crate::pcflow::PcFlow::of(&code).map(|f| f.static_jumps.into_iter().collect()).unwrap_or_default();
     let wanted = |i: &Inst| {
         let name = i.base_name().unwrap_or("");
-        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_modes.contains_key(&i.pc)
+        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc)
     };
     if !code.iter().any(wanted) && !code.iter().any(crate::pcflow::is_pc_op) {
         st.out_insts = st.insts;
@@ -463,8 +452,8 @@ pub fn common_subset_with_vsharp_shims(
         }
         let mut out: Vec<u32> = Vec::new();
         let mut n_out = 0u32;
-        if let Some(&mode) = shim_modes.get(&i.pc) {
-            let rewritten = vsharp_shim(i, mode, scratch[&i.pc] & !reserved_sgprs)?;
+        if let Some(&use_info) = shim_uses.get(&i.pc) {
+            let rewritten = vsharp_shim(i, use_info, scratch[&i.pc] & !reserved_sgprs)?;
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("V# shim decode: {}", e.0)))?.len() as u32;
             st.vsharp_shims += 1;
             chunks.push(rewritten);
@@ -799,30 +788,22 @@ mod tests {
     }
 
     #[test]
-    fn plain_bounds_shim_preserves_aliasing_load_exec_vcc_and_scc() {
+    fn plain_vsharp_shim_preserves_aliasing_load_exec_vcc_and_scc() {
         use crate::asm::Src::{I, S};
         use crate::conformance::{Case, run_emu};
-        for mode in [VsharpMode::Structured, VsharpMode::IndexOnly, VsharpMode::CountZero, VsharpMode::Raw] {
+        for mode in 0..4u32 {
             let mut a = Asm::new();
-            let guest_mode = match mode {
-                VsharpMode::Structured => 0,
-                VsharpMode::IndexOnly => 1,
-                VsharpMode::CountZero => 2,
-                VsharpMode::Raw => 3,
-            };
-            if matches!(mode, VsharpMode::Structured | VsharpMode::IndexOnly) {
+            if mode <= 1 {
                 a.sop2("s_or_b32", 1, S(1), L(6 << 16));
             }
-            a.sop1("s_mov_b32", 2, I(if mode == VsharpMode::Raw { 6 } else { 1 }));
+            a.sop1("s_mov_b32", 2, I(if mode == 3 { 6 } else { 1 }));
             a.sop2("s_and_b32", 3, S(3), L(0xcfff_ffff));
-            a.sop2("s_or_b32", 3, S(3), L(guest_mode << 28));
+            a.sop2("s_or_b32", 3, S(3), L(mode << 28));
             a.vop2("v_and_b32", 1, I(3), 0);
             a.vop2("v_lshlrev_b32", 1, I(2), 1);
             a.vop2("v_lshlrev_b32", 2, I(2), 0);
             a.sop1("s_mov_b64", OP_VCC_LO, I(-1));
             a.sopc("s_cmp_eq_u32", I(0), I(0));
-            // The result overwrites the address VGPR. All the invalid lanes must get zero,
-            // and the valid lanes must still load with their original offset.
             let pc = a.words().len() as u32 * 4;
             a.mubuf("buffer_load_dword", 1, 1, 0, I(0), 0, true, false);
             a.sop2("s_cselect_b32", 8, I(1), I(0));
@@ -831,16 +812,17 @@ mod tests {
             a.mubuf("buffer_store_dword", 1, 2, 4, I(0), 0, true, false);
             a.end();
             let mut case = Case {
-                name: "plain bounds shim".into(), wave64: true, waves: 1, lds: 0,
+                name: "plain V# shim".into(), wave64: true, waves: 1, lds: 0,
                 code: a.words(), input: vec![0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444],
-                expect: if matches!(mode, VsharpMode::Structured | VsharpMode::Raw) {
-                    [0x1111_1112, 0x2222_2223, 1, 1].repeat(16)
+                expect: if matches!(mode, 0 | 3) {
+                    [0x1111_1112, 1, 1, 1].repeat(16)
                 } else {
                     [0x1111_1112, 0x2222_2223, 0x3333_3334, 0x4444_4445].repeat(16)
                 }, slots: vec![],
             };
             assert_eq!(run_emu(&case).unwrap(), case.expect);
-            let (out, stats) = common_subset_with_vsharp_shims(&case.code, &Opts::default(), &[(pc, mode)], 0xff).unwrap();
+            let use_info = VsharpUse { pc, guest_format: None };
+            let (out, stats) = common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[use_info], 0xff).unwrap();
             assert_eq!(stats.vsharp_shims, 1);
             case.code = out;
             assert_eq!(run_emu(&case).unwrap(), case.expect);
@@ -848,17 +830,63 @@ mod tests {
     }
 
     #[test]
-    fn vsharp_shim_masks_multi_dword_stores_at_guest_start_bound() {
+    fn formatted_vsharp_shim_handles_index_only_addresses() {
+        use crate::asm::Src::{I, S};
+        use crate::conformance::{Case, run_emu};
+        assert_eq!(host_vsharp_format(20), Some(20));
+        assert_eq!(host_vsharp_format(36), Some(30));
+        assert_eq!(host_vsharp_format(45), Some(33));
+        assert_eq!(host_vsharp_format(69), Some(55));
+        assert_eq!(host_vsharp_format(77), Some(63));
+        assert_eq!(host_vsharp_format(30), None);
+        assert_eq!(host_vsharp_format(47), None);
+        let mut a = Asm::new();
+        a.sop2("s_or_b32", 1, S(1), L(4 << 16));
+        a.sop1("s_mov_b32", 2, I(4));
+        a.sop2("s_and_b32", 3, S(3), L(0xcfff_ffff));
+        let pc = 4 * a.words().len() as u32;
+        a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, false, true);
+        a.vop2("v_lshlrev_b32", 2, I(2), 0);
+        a.mubuf("buffer_store_dword", 1, 2, 4, I(0), 0, true, false);
+        a.end();
+        let input = vec![1.0f32.to_bits(), 2.0f32.to_bits(), 3.0f32.to_bits(), 4.0f32.to_bits()];
+        let mut expect = vec![0; 64];
+        expect[..4].copy_from_slice(&input);
+        let mut case = Case { name: "formatted V# shim".into(), wave64: true, waves: 1, lds: 0,
+            code: a.words(), input, expect, slots: vec![] };
+        assert_eq!(run_emu(&case).unwrap(), case.expect);
+        assert!(common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[VsharpUse { pc, guest_format: None }], 0xff).is_err());
+        let use_info = VsharpUse { pc, guest_format: Some(22) };
+        let (out, _) = common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[use_info], 0xff).unwrap();
+        case.code = out;
+        assert_eq!(run_emu(&case).unwrap(), case.expect);
+    }
+
+    #[test]
+    fn packed_d16_vsharp_shim_preserves_hardware_result_and_exec() {
+        use crate::asm::Src::I;
+        let mut a = Asm::new();
+        a.mubuf("buffer_load_format_d16_x", 1, 0, 0, I(0), 0, false, true);
+        a.end();
+        let use_info = VsharpUse { pc: 0, guest_format: Some(11) };
+        let (out, _) = common_subset_with_vsharp_uses(&a.words(), &Opts::default(), &[use_info], 0xf).unwrap();
+        let code = crate::decode_program(&out).unwrap();
+        assert_eq!(code.iter().filter(|i| i.base_name() == Some("buffer_load_format_d16_x")).count(), 1);
+        assert!(!code.iter().any(|i| matches!(i.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vopc)));
+    }
+
+    #[test]
+    fn vsharp_shim_keeps_per_dword_store_bounds() {
         use crate::asm::Src::{I, S};
         use crate::conformance::{Case, run_emu, UNWRITTEN};
-        for mode in [VsharpMode::Structured, VsharpMode::Raw] {
+        for mode in [0u32, 3] {
             let mut a = Asm::new();
-            if mode == VsharpMode::Structured {
-                a.sop2("s_or_b32", 5, S(5), L(10 << 16));
+            if mode == 0 {
+                a.sop2("s_or_b32", 5, S(5), L(12 << 16));
                 a.sop1("s_mov_b32", 6, I(1));
                 a.sop2("s_and_b32", 7, S(7), L(0xcfff_ffff));
             } else {
-                a.sop1("s_mov_b32", 6, I(10));
+                a.sop1("s_mov_b32", 6, I(12));
             }
             a.vop1("v_mov_b32", 1, L(0x1111_1111));
             a.vop1("v_mov_b32", 2, L(0x2222_2222));
@@ -870,11 +898,35 @@ mod tests {
             let mut case = Case {
                 name: "plain V# store shim".into(), wave64: true, waves: 1, lds: 0,
                 code: a.words(), input: vec![0],
-                expect: vec![0x1111_1111, 0x2222_2222, 0x1111_1111, 0x2222_2222, UNWRITTEN, UNWRITTEN, UNWRITTEN, UNWRITTEN],
+                expect: vec![0x1111_1111, 0x2222_2222, 0x1111_1111, UNWRITTEN, UNWRITTEN, UNWRITTEN, UNWRITTEN, UNWRITTEN],
                 slots: vec![],
             };
             assert_eq!(run_emu(&case).unwrap(), case.expect);
-            let (out, _) = common_subset_with_vsharp_shims(&case.code, &Opts::default(), &[(pc, mode)], 0xff).unwrap();
+            let use_info = VsharpUse { pc, guest_format: None };
+            let (out, _) = common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[use_info], 0xff).unwrap();
+            case.code = out;
+            assert_eq!(run_emu(&case).unwrap(), case.expect);
+        }
+    }
+
+    #[test]
+    fn raw_vsharp_shim_keeps_invalid_resource_unbound() {
+        use crate::asm::Src::{I, S};
+        use crate::conformance::{Case, run_emu};
+        let mut a = Asm::new();
+        a.sop2("s_and_b32", 3, S(3), L(!(0x7f << 12)));
+        let pc = 4 * a.words().len() as u32;
+        a.mubuf("buffer_load_dword", 1, 0, 0, I(0), 0, false, false);
+        a.vop2("v_lshlrev_b32", 2, I(2), 0);
+        a.mubuf("buffer_store_dword", 1, 2, 4, I(0), 0, true, false);
+        a.end();
+        let mut case = Case { name: "unbound V#".into(), wave64: true, waves: 1, lds: 0,
+            code: a.words(), input: vec![0x1111_1111], expect: vec![0;64], slots: vec![] };
+        assert_eq!(run_emu(&case).unwrap(), case.expect);
+        let original = case.code.clone();
+        for guest_format in [None, Some(0)] {
+            let use_info = VsharpUse { pc, guest_format };
+            let (out, _) = common_subset_with_vsharp_uses(&original, &Opts::default(), &[use_info], 0xff).unwrap();
             case.code = out;
             assert_eq!(run_emu(&case).unwrap(), case.expect);
         }

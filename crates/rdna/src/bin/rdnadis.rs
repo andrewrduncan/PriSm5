@@ -81,8 +81,8 @@ fn main() {
     // --common <file> <out> [hex address]: the program as the instructions every host generation
     // has (`rdna::reenc::common_subset`), written as little-endian words; the address is where the
     // guest's code was read (for its `s_getpc_b64`). The code ends at the file's `sl00` footer.
-    // --common-vsharp <file> <out> <hex address> <pc:0|1|2|3>... [--reserved=<hex mask>]
-    // Wave64 untyped, plain descriptor uses with the bounds mode proved by the caller.
+    // --common-vsharp <file> <out> <hex address> <pc[:guest format]>... [--reserved=<hex mask>]
+    // Plain descriptor uses with the optional format proved by the caller.
     if files.first().is_some_and(|f| f == "--common" || f == "--common-vsharp") && files.len() >= 3 {
         let mut bytes = std::fs::read(&files[1]).expect("read shader");
         if let Some(at) = bytes.windows(4).position(|w| w == b"sl00") {
@@ -100,20 +100,22 @@ fn main() {
                 if let Some(mask) = arg.strip_prefix("--reserved=") {
                     reserved = u128::from_str_radix(mask.trim_start_matches("0x"), 16).expect("hex SGPR mask");
                 } else {
-                    let (pc, mode) = arg.split_once(':').expect("hex pc:mode");
+                    let mut fields = arg.split(':');
+                    let pc = fields.next().expect("hex pc");
                     let pc = u32::from_str_radix(pc.trim_start_matches("0x"), 16).expect("hex pc");
-                    let mode = match mode {
-                        "0" => rdna::reenc::VsharpMode::Structured,
-                        "1" => rdna::reenc::VsharpMode::IndexOnly,
-                        "2" => rdna::reenc::VsharpMode::CountZero,
-                        "3" => rdna::reenc::VsharpMode::Raw,
-                        _ => panic!("bounds mode must be 0, 1, 2 or 3"),
-                    };
-                    shims.push((pc, mode));
+                    let guest_format = fields.next().map(|s| {
+                        if let Some(hex) = s.strip_prefix("0x") {
+                            u8::from_str_radix(hex, 16).expect("hex guest format")
+                        } else {
+                            s.parse().expect("decimal guest format")
+                        }
+                    });
+                    assert!(fields.next().is_none(), "expected pc[:format]");
+                    shims.push(rdna::reenc::VsharpUse { pc, guest_format });
                 }
             }
             assert!(!shims.is_empty(), "at least one V# shim PC required");
-            rdna::reenc::common_subset_with_vsharp_shims(
+            rdna::reenc::common_subset_with_vsharp_uses(
                 &code, &rdna::reenc::Opts { code_base: base, ..Default::default() }, &shims, reserved,
             )
         } else {
