@@ -92,6 +92,11 @@ impl<'a> GraphicsPlan<'a> {
     pub fn user_sgprs(&self) -> u16 {
         self.user
     }
+
+    /// Pixel memory side effects must execute even when depth or stencil rejects output.
+    pub fn pixel_writes_memory(&self) -> bool {
+        matches!(self.launch.stage, GraphicsStage::Pixel) && crate::translate::writes_memory(&self.code)
+    }
 }
 
 /// Snapshots in Plan resource order, with the required layout and lifetime
@@ -131,10 +136,11 @@ pub struct Prepared {
 /// On gfx11 the verified scalar loads use the guest V#'s unchanged base,
 /// stride and record count. The original scalar descriptor can be used in
 /// place when the caller has proved a plain aligned layout and nonnegative
-/// immediate. The gfx12 guest scalar descriptor path remains unproved.
-fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, i: &Inst, proof: &DescriptorSnapshots<'_>) -> Result<(), Refusal> {
+/// immediate. GFX12 uses a separate per-use descriptor for proved aligned
+/// layouts, including a closed byte-stride-one view with dword-aligned extent.
+fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, i: &Inst, proof: &DescriptorSnapshots<'_>) -> Result<Option<super::VsharpUse>, Refusal> {
     let refuse = || Refusal(format!("{:#x}: guest scalar buffer layout is unproved", i.pc));
-    if host != NativeGfx::Gfx11 || !i.base_name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) || i.w1 & (1 << 20) != 0 {
+    if !i.base_name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) || i.w1 & (1 << 20) != 0 {
         return Err(refuse());
     }
     let &(index, _) = plan.inst_res.get(&i.pc).ok_or_else(refuse)?;
@@ -143,7 +149,22 @@ fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, i: &Inst, proof: &D
     if resource.kind != analysis::ResKind::Buffer || resource.runtime || resource.picked || words[1] & 0xc000_0000 != 0 || words[0] & 3 != 0 || words[3] & ((1 << 23) | (3 << 30)) != 0 {
         return Err(refuse());
     }
-    Ok(())
+    // GFX12 repurposes reserved guest fields as stride scale and compression.
+    // Convert a separate descriptor at the use; preserve live guest words.
+    if host == NativeGfx::Gfx12 {
+        let stride = (words[1] >> 16) & 0x3fff;
+        // RDNA4 scalar buffers require dword-aligned stride and byte extent.
+        // A byte-stride guest descriptor needs a separate bounds conversion.
+        let byte_stride = stride == 1;
+        if (!byte_stride && stride % 4 != 0) || ((stride == 0 || byte_stride) && words[2] % 4 != 0)
+            || (byte_stride && resource.open)
+            || i.smem_offset() % 4 != 0 || i.smem_soffset() != crate::OP_NULL || i.smem_sbase() % 4 != 0
+            || i.smem_sbase() + 4 > crate::OP_VCC_LO {
+            return Err(refuse());
+        }
+        return Ok(Some(super::VsharpUse { pc: i.pc, guest_format: None, scalar_byte_stride: byte_stride }));
+    }
+    Ok(None)
 }
 
 /// Prepare a standalone compute program in-process. The caller must include
@@ -154,7 +175,7 @@ pub fn prepare(program: &ComputePlan<'_>, descriptors: ComputeDescriptors<'_>) -
     let user = (launch.rsrc2 >> 1) & 31;
     let system = ((launch.rsrc2 >> 7) & 7).count_ones() + u32::from(launch.rsrc2 & (1 << 10) != 0);
     let reserved = (1u128 << (user + system)) - 1;
-    prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, false)
+    prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, false, false)
 }
 
 /// Graphics preparation uses the same descriptor proof and common rewrite as
@@ -162,6 +183,178 @@ pub fn prepare(program: &ComputePlan<'_>, descriptors: ComputeDescriptors<'_>) -
 /// stage input remapping and draw state remain the backend's responsibility.
 pub fn prepare_graphics(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>) -> Result<Prepared, Refusal> {
     prepare_graphics_impl(program, descriptors, false)
+}
+
+/// Prepare the proven GFX12 vertex-only passthrough ABI. The draw owner must
+/// establish that the host preallocates the vertices and primitives, forwards
+/// the packed primitive in v0 and places the vertex ID in v3. The guest body
+/// is checked for other incoming VGPR or allocation-message M0 dependencies.
+/// This is deliberately separate from general NGG preparation.
+pub fn prepare_gfx12_preallocated_passthrough(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>) -> Result<Prepared, Refusal> {
+    prepare_gfx12_passthrough_impl(program, descriptors, Gfx12InstanceInput::Unused)
+}
+
+/// As for preallocated passthrough, with the additional draw-time proof that
+/// the original guest draw invokes exactly one instance at instance zero.
+/// The caller must supply the resolved draw's real arguments, including any
+/// start-instance offset. `start_instance_slot` comes from the guest shader
+/// metadata, and `user_data` is the final guest user-data snapshot emitted
+/// for the native draw. This mode requires no host instance-input VGPR.
+pub fn prepare_gfx12_preallocated_single_instance(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>, instance_count: u32, first_instance: u32, start_instance_slot: Option<u16>, user_data: &[u32]) -> Result<Prepared, Refusal> {
+    if instance_count != 1 || first_instance != 0 {
+        return Err(Refusal("GFX12 single-instance passthrough requires one instance at zero".into()));
+    }
+    if start_instance_slot.is_some_and(|slot| slot >= program.user_sgprs() || user_data.get(slot as usize) != Some(&first_instance)) {
+        return Err(Refusal("GFX12 passthrough guest start-instance user slot is unproved".into()));
+    }
+    prepare_gfx12_passthrough_impl(program, descriptors, Gfx12InstanceInput::Zero)
+}
+
+/// Resolved guest draw and final native packet values for the calibrated GFX12
+/// raw instance-ID input. `start_instance_slot` is the guest shader metadata
+/// index, relative to its user data. `user_data` is the actual emitted data.
+#[derive(Clone, Copy, Debug)]
+pub struct Gfx12InstanceProof<'a> {
+    pub instance_count: u32,
+    pub first_instance: u32,
+    pub start_instance_slot: Option<u16>,
+    pub user_data: &'a [u32],
+    pub host_instance_count: u32,
+    pub host_first_instance: u32,
+    pub host_es_vgpr_comp_cnt: u8,
+}
+
+/// The GFX12 stock instanced-vertex calibration established the physical v4
+/// instance ID is zero-based; the guest adds its start from a user SGPR.
+/// The native draw keeps the packet start zero and supplies the actual guest
+/// slot, preventing a second addition. Caller also proves preallocation.
+pub fn prepare_gfx12_preallocated_instanced(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>, proof: Gfx12InstanceProof<'_>) -> Result<Prepared, Refusal> {
+    if proof.instance_count == 0 || proof.host_instance_count != proof.instance_count || proof.host_first_instance != 0 || proof.host_es_vgpr_comp_cnt != 1 {
+        return Err(Refusal("GFX12 hardware instance input packet or VGPR allocation is unproved".into()));
+    }
+    match proof.start_instance_slot {
+        Some(slot) if slot < program.user_sgprs() && proof.user_data.get(slot as usize) == Some(&proof.first_instance) => {},
+        None if proof.first_instance == 0 => {},
+        _ => return Err(Refusal("GFX12 passthrough guest start-instance user slot is unproved".into())),
+    }
+    prepare_gfx12_passthrough_impl(program, descriptors, Gfx12InstanceInput::Hardware)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gfx12InstanceInput {
+    Unused,
+    Zero,
+    Hardware,
+}
+
+fn prepare_gfx12_passthrough_impl(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>, instance: Gfx12InstanceInput) -> Result<Prepared, Refusal> {
+    if program.launch.host != NativeGfx::Gfx12 || program.launch.wave != 64 || !matches!(program.launch.stage, GraphicsStage::Primitive) {
+        return Err(Refusal("preallocated passthrough requires GFX12 wave64 NGG".into()));
+    }
+    let mut prepared = prepare_graphics(program, descriptors)?;
+    prepared.listing = gfx12_preallocated_passthrough_listing(&prepared.listing, instance)?;
+    let mut common = crate::decode_words(&prepared.common_words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+    // The listing intentionally omits these non-executing hints. Count the
+    // same instructions so the body starts after the matched vertex mask.
+    common.retain(|i| !matches!(i.base_name(), Some("s_inst_prefetch" | "s_code_end")));
+    let body = common.get(GFX12_PASSTHROUGH_PROLOGUE.len()..).ok_or_else(|| Refusal("missing GFX12 passthrough body".into()))?;
+    prove_gfx12_passthrough_body(body, instance)?;
+    Ok(prepared)
+}
+
+// Match the complete straight-line guest prologue. In particular no branch
+// may enter between the two EXEC masks or into the removed allocation setup.
+const GFX12_PASSTHROUGH_PROLOGUE: &[&str] = &[
+        "s_bfe_u32 vcc_hi, s3, 0x80008",
+        "s_and_b32 s0, s3, 0xff",
+        "s_lshl_b32 vcc_lo, vcc_hi, 12",
+        "s_or_b32 m0, s0, vcc_lo",
+        "s_nop 0",
+        "s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)",
+        "s_sub_i32 vcc_lo, 64, vcc_hi",
+        "s_lshr_b64 exec, -1, vcc_lo",
+        "exp prim v0, off, off, off done",
+        "s_sub_i32 vcc_lo, 64, s0",
+        "s_waitcnt expcnt(0)",
+        "s_lshr_b64 exec, -1, vcc_lo",
+    ];
+
+fn gfx12_preallocated_passthrough_listing(listing: &str, instance: Gfx12InstanceInput) -> Result<String, Refusal> {
+    let mut lines = listing.lines();
+    for expected in GFX12_PASSTHROUGH_PROLOGUE {
+        if lines.next().map(str::trim) != Some(*expected) {
+            return Err(Refusal("unproved GFX12 passthrough allocation and EXEC prologue".into()));
+        }
+    }
+    let mut output = String::new();
+    use std::fmt::Write;
+    for line in GFX12_PASSTHROUGH_PROLOGUE[..2].iter().chain(&GFX12_PASSTHROUGH_PROLOGUE[6..]) {
+        writeln!(output, "  {line}").unwrap();
+    }
+    // The incoming hardware EXEC is not known to cover every vertex. Copy
+    // only after the guest establishes the vertex mask, before its first use.
+    output.push_str("  v_mov_b32_e32 v5, v3\n");
+    match instance {
+        Gfx12InstanceInput::Unused => {},
+        Gfx12InstanceInput::Zero => output.push_str("  v_mov_b32_e32 v8, 0\n"),
+        Gfx12InstanceInput::Hardware => output.push_str("  v_mov_b32_e32 v8, v4\n"),
+    }
+    for line in lines {
+        if line.contains("MSG_GS_ALLOC_REQ") {
+            return Err(Refusal("multiple NGG allocation messages".into()));
+        }
+        writeln!(output, "{line}").unwrap();
+    }
+    Ok(output)
+}
+
+// The known vertex mask remains fixed across the checked straight-line body.
+// Initially the remapped v5 and, in the proved instance modes, v8 are
+// defined. Other entry VGPRs are unknown, including v0 (primitive export only).
+fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> Result<(), Refusal> {
+    use crate::{Enc, Ext, OP_EXEC_LO, OP_M0};
+    let mut defined = (1u16 << 5) | (u16::from(instance != Gfx12InstanceInput::Unused) << 8);
+    let mut m0_defined = false;
+    for i in body {
+        let name = i.base_name().ok_or_else(|| Refusal(format!("{:#x}: unknown passthrough instruction", i.pc)))?;
+        let refuse = |reason| Refusal(format!("{:#x}: {reason}", i.pc));
+        if i.branch_target().is_some() || crate::pcflow::is_pc_op(i) || name.starts_with("s_cbranch") || name.starts_with("s_sendmsg")
+            || name.starts_with("v_cmpx") || name.contains("setreg") || name.contains("movrel")
+            || name.contains("readlane") || name.contains("readfirstlane") || name.contains("writelane") || name.contains("permlane")
+            || i.ext != Ext::None || crate::translate::may_write_sgpr(i, OP_EXEC_LO) || crate::translate::may_write_sgpr(i, OP_EXEC_LO + 1)
+        {
+            return Err(refuse("unproved control flow or lane operation in GFX12 passthrough body"));
+        }
+        // EXP has no M0 operand. The shared conservative scalar-read helper
+        // covers explicit M0 sources as well as DS and other implicit users.
+        if !m0_defined && i.enc != Enc::Exp && crate::wavered::reads_sgpr(i, OP_M0) {
+            return Err(refuse("GFX12 passthrough reads allocation M0"));
+        }
+        if i.sdst() == OP_M0 && (matches!(name, "s_mov_b32" | "s_movk_i32") || i.enc == Enc::Sop2 && !name.ends_with("64")) {
+            m0_defined = true;
+        }
+        // Only count proved full-dword writes. More complex VALU and
+        // partial memory results can use already-defined registers, but do
+        // not establish an unknown entry VGPR as initialized.
+        let full_valu_write = matches!(i.enc, Enc::Vop1 | Enc::Vop2) && (name.ends_with("_b32")
+            || name.ends_with("_f32") && !name.contains("cvt") || name.starts_with("v_cvt_f32_"))
+            || i.enc == Enc::Vop3 && matches!(name, "v_add_u32" | "v_sub_u32" | "v_subrev_u32"
+                | "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_fma_f32" | "v_bfe_u32" | "v_bfe_i32" | "v_cndmask_b32");
+        let definite_write = full_valu_write || matches!(i.enc, Enc::Mubuf | Enc::Mtbuf)
+            && matches!(name, "buffer_load_format_x" | "buffer_load_format_xy" | "buffer_load_format_xyz" | "buffer_load_format_xyzw"
+                | "buffer_load_dword" | "buffer_load_dwordx2" | "buffer_load_dwordx3" | "buffer_load_dwordx4")
+            && crate::bits(i.w1, 23, 1) == 0;
+        for v in 0..9 {
+            let (read, write) = crate::wavered::vgpr_rw(i, v);
+            if read && defined & (1 << v) == 0 {
+                return Err(Refusal(format!("{:#x}: GFX12 passthrough reads unproved entry v{v}", i.pc)));
+            }
+            if write && definite_write {
+                defined |= 1 << v;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Diagnostic comparison to the existing Vulkan translator, which treats
@@ -180,16 +373,177 @@ fn prepare_graphics_impl(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_
         GraphicsStage::Primitive => 32.max(8 + user.next_multiple_of(4) + 4),
     };
     let reserved = (1u128 << reserved_count) - 1;
-    prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, sample_a_base_ops)
+    prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, descriptors, sample_a_base_ops, false)
+}
+
+/// Proof supplied by the image owner for a per-draw table of host T#s. Each
+/// true entry refers to the exact host view for that resource index, including
+/// base address, layout, compression metadata and subresource. The table has
+/// one 32-byte slot per resource index, including unused holes.
+/// `ps_system_sgprs` is the proved number of system SGPRs after guest user data
+/// that must be remapped when appending the table pointer.
+pub struct HostImageTableProof<'a> {
+    pub resources: &'a [bool],
+    /// Exact host views additionally proved suitable for storage writes,
+    /// including write-back visibility and their lifetime through completion.
+    /// A resource not marked here remains read-only even if it has a table slot.
+    pub writable_resources: &'a [bool],
+    pub ps_system_sgprs: u8,
+}
+
+pub struct PreparedHostImages {
+    pub prepared: Prepared,
+    pub table_user_sgpr: u16,
+    pub host_user_sgprs: u16,
+    pub table_slots: usize,
+}
+
+/// Prepare static pixel image uses from a host descriptor
+/// table. The caller installs the current host T#s at draw time; no host image
+/// virtual address is embedded into the cached code. Buffer/sampler proofs
+/// remain required. Ordinary stores require an explicit writable-view proof;
+/// dynamically selected images, atomics and NGG are not admitted.
+pub fn prepare_graphics_host_images(program: &GraphicsPlan<'_>, descriptors: DescriptorSnapshots<'_>, proof: HostImageTableProof<'_>) -> Result<PreparedHostImages, Refusal> {
+    prepare_graphics_host_images_impl(program, descriptors, proof, false)
+}
+
+/// Explicit diagnostic matching the translated Vulkan path's existing
+/// sample_a opcode normalization, with the same host view proof. This does
+/// not claim the original extended sampling operation's hardware precision.
+pub fn prepare_graphics_host_images_vulkan_compatible(program: &GraphicsPlan<'_>, descriptors: DescriptorSnapshots<'_>, proof: HostImageTableProof<'_>) -> Result<PreparedHostImages, Refusal> {
+    prepare_graphics_host_images_impl(program, descriptors, proof, true)
+}
+
+fn prepare_graphics_host_images_impl(program: &GraphicsPlan<'_>, descriptors: DescriptorSnapshots<'_>, proof: HostImageTableProof<'_>, sample_a_base_ops: bool) -> Result<PreparedHostImages, Refusal> {
+    let launch = program.launch;
+    if !matches!(launch.stage, GraphicsStage::Pixel) || !(1..=8).contains(&proof.ps_system_sgprs) {
+        return Err(Refusal("host image table requires proved pixel system inputs".into()));
+    }
+    let slot = program.user.next_multiple_of(2);
+    let host_user = slot + 2;
+    if host_user > 32 {
+        return Err(Refusal("host image table pointer exceeds user SGPR allocation".into()));
+    }
+    let (offsets, table_slots) = host_image_table_offsets(&program.code, &program.plan, proof.resources, proof.writable_resources)?;
+    let reserved_count = 32.max(u32::from(host_user) + u32::from(proof.ps_system_sgprs));
+    let reserved = (1u128 << reserved_count) - 1;
+    let mut prepared = prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), sample_a_base_ops, true)?;
+    annotate_host_image_table(&mut prepared, offsets, format!("native_ps_image_table {}, {}\n", program.user, proof.ps_system_sgprs))?;
+    Ok(PreparedHostImages { prepared, table_user_sgpr: slot, host_user_sgprs: host_user, table_slots })
+}
+
+/// Compute dispatch host image table proof. The image owner supplies the
+/// exact current host view for every used resource and independently proves
+/// the ownership/write-back lifetime for storage writes.
+pub struct ComputeHostImageTableProof<'a> {
+    pub resources: &'a [bool],
+    pub writable_resources: &'a [bool],
+}
+
+pub struct PreparedComputeHostImages {
+    pub prepared: Prepared,
+    pub table_user_sgpr: u16,
+    /// Final host COMPUTE_PGM_RSRC2 (only USER_SGPR differs from guest).
+    /// Pass the ORIGINAL guest RSRC2 to ACO's compute entry ABI lowering.
+    pub host_rsrc2: u32,
+    pub table_slots: usize,
+}
+
+/// Static host-image uses for a standalone compute dispatch. The caller owns
+/// the table and every allocation through retirement, and appends its pointer
+/// to the actual host user-data snapshot at `table_user_sgpr`.
+pub fn prepare_compute_host_images(program: &ComputePlan<'_>, descriptors: DescriptorSnapshots<'_>, proof: ComputeHostImageTableProof<'_>) -> Result<PreparedComputeHostImages, Refusal> {
+    let launch = program.launch;
+    let user = ((launch.rsrc2 >> 1) & 31) as u16;
+    let slot = user.next_multiple_of(2);
+    let host_user = slot + 2;
+    // Compute's user-data allocation is limited to 16 SGPRs on these hosts.
+    if host_user > 16 {
+        return Err(Refusal("compute host image table exceeds user SGPR allocation".into()));
+    }
+    let tg_size = u32::from(launch.rsrc2 & (1 << 10) != 0);
+    let system_count = match launch.host {
+        NativeGfx::Gfx11 => ((launch.rsrc2 >> 7) & 7).count_ones() + tg_size,
+        // Workgroup IDs come from TTMP on GFX12. TG_SIZE, if enabled,
+        // is the only ordinary hardware system SGPR following user data.
+        NativeGfx::Gfx12 => tg_size,
+    };
+    let (offsets, table_slots) = host_image_table_offsets(&program.code, &program.plan, proof.resources, proof.writable_resources)?;
+    let reserved = (1u128 << 32) - 1;
+    let mut prepared = prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), false, true)?;
+    annotate_host_image_table(&mut prepared, offsets, format!("native_cs_image_table {user}, {system_count}\n"))?;
+    let host_rsrc2 = (launch.rsrc2 & !0x3e) | (u32::from(host_user) << 1);
+    Ok(PreparedComputeHostImages { prepared, table_user_sgpr: slot, host_rsrc2, table_slots })
+}
+
+fn host_image_table_offsets(code: &[Inst], plan: &analysis::Plan, resources: &[bool], writable_resources: &[bool]) -> Result<(Vec<usize>, usize), Refusal> {
+    let mut offsets = Vec::new();
+    let mut table_slots = 0usize;
+    for i in code.iter().filter(|i| i.enc == crate::Enc::Mimg) {
+        let name = i.base_name().unwrap_or("");
+        if !(name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather4") || matches!(name, "image_get_lod" | "image_get_resinfo" | "image_store")) {
+            return Err(Refusal(format!("{:#x}: host table image instruction is not admitted", i.pc)));
+        }
+        let &(index, _) = plan.inst_res.get(&i.pc).ok_or_else(|| Refusal(format!("{:#x}: no host image provenance", i.pc)))?;
+        let resource = plan.resources.get(index).ok_or_else(|| Refusal("host image resource is outside the plan".into()))?;
+        if resource.kind != analysis::ResKind::Image || resource.runtime || resource.open || resource.picked || !resources.get(index).copied().unwrap_or(false) {
+            return Err(Refusal(format!("{:#x}: host image view is unproved", i.pc)));
+        }
+        if resource.written && !writable_resources.get(index).copied().unwrap_or(false) {
+            return Err(Refusal(format!("{:#x}: writable host image view is unproved", i.pc)));
+        }
+        let offset = index.checked_mul(32).filter(|&o| o <= 0xfffff).ok_or_else(|| Refusal("host image table offset overflow".into()))?;
+        table_slots = table_slots.max(index + 1);
+        offsets.push(offset);
+    }
+    if offsets.is_empty() {
+        return Err(Refusal("host image table contains no image uses".into()));
+    }
+    Ok((offsets, table_slots))
+}
+
+fn annotate_host_image_table(prepared: &mut Prepared, offsets: Vec<usize>, header: String) -> Result<(), Refusal> {
+    // Common rewriting preserves MIMG order. Attach the resource offset to
+    // each resulting MIMG listing; ACO turns it into a scalar T# table load.
+    use std::fmt::Write;
+    // Recompute scalar liveness after the common rewrites: original guest
+    // masks do not account for sampler shims or temporary V# registers.
+    // If this analysis refuses, the existing globally unused T# path remains.
+    let common = crate::decode_words(&prepared.common_words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+    let image_pcs: Vec<_> = common.iter().filter(|i| i.enc == crate::Enc::Mimg).map(|i| i.pc).collect();
+    let scratch = super::scratch_sgprs_before_with_relative(&common, &image_pcs, &crate::HashSet::default(), true).ok();
+    let mut candidates = image_pcs.into_iter().map(|pc| {
+        let free = scratch.as_ref().and_then(|m| m.get(&pc)).copied().unwrap_or(0);
+        (32..=98).step_by(4).fold(0u32, |mask, s| {
+            mask | (u32::from((free >> s) & 255 == 255) << (s / 4))
+        })
+    });
+    let mut listing = header;
+    let mut offsets = offsets.into_iter();
+    for line in prepared.listing.lines() {
+        if line.trim_start().starts_with("image_") {
+            let offset = offsets.next().ok_or_else(|| Refusal("host image listing gained a MIMG instruction".into()))?;
+            let octets = candidates.next().ok_or_else(|| Refusal("host image listing gained a scratch entry".into()))?;
+            writeln!(listing, "{line} host_image_scratch:{octets:#x} host_image_table:{offset}").unwrap();
+        } else {
+            writeln!(listing, "{line}").unwrap();
+        }
+    }
+    if offsets.next().is_some() || candidates.next().is_some() {
+        return Err(Refusal("host image listing lost a MIMG instruction".into()));
+    }
+    prepared.listing = listing;
+    Ok(())
 }
 
 fn prepare_common(words: &[u32], code: &[Inst], plan: &analysis::Plan, code_base: u64, rsrc1: u32,
-                  wave: u8, host: NativeGfx, reserved: u128, descriptors: Descriptors<'_>, sample_a_base_ops: bool) -> Result<Prepared, Refusal> {
+                  wave: u8, host: NativeGfx, reserved: u128, descriptors: Descriptors<'_>, sample_a_base_ops: bool, host_images: bool) -> Result<Prepared, Refusal> {
     let granule = if wave == 32 { 8 } else { 4 };
     let mut opts = Opts {
         code_base: Some(code_base),
         float_mode: Some(((rsrc1 >> 12) & 255) as u8),
         guest_vgprs: Some((((rsrc1 & 63) + 1) * granule).min(256) as u16),
+        guest_wave: Some(wave),
         ..Opts::default()
     };
     let (buffers, samplers, images) = match descriptors {
@@ -198,10 +552,11 @@ fn prepare_common(words: &[u32], code: &[Inst], plan: &analysis::Plan, code_base
             if !plan.errors.is_empty() {
                 return Err(Refusal(format!("resource analysis: {}", plan.errors.join("; "))));
             }
+            let mut buffers = plain_vsharp_uses(code, plan, proof.buffers)?;
             for i in code {
                 let name = i.base_name().unwrap_or("");
                 if name.starts_with("s_buffer_") {
-                    scalar_buffer_use(host, plan, i, &proof)?;
+                    buffers.extend(scalar_buffer_use(host, plan, i, &proof)?);
                 }
                 if name.starts_with("image_bvh") && !proof.bvh_layout_proved {
                     return Err(Refusal(format!("{:#x}: BVH backing layout is unproved", i.pc)));
@@ -210,9 +565,9 @@ fn prepare_common(words: &[u32], code: &[Inst], plan: &analysis::Plan, code_base
             opts.dynamic_vsharp_formats = proof.dynamic_vsharp_formats;
             opts.dynamic_image_formats = proof.dynamic_image_formats;
             (
-                plain_vsharp_uses(code, plan, proof.buffers)?,
+                buffers,
                 plain_sampler_uses(code, plan, proof.samplers, host, proof.same_border_palette)?,
-                linear_image_uses(code, plan, proof.images, host)?,
+                if host_images { Vec::new() } else { linear_image_uses(code, plan, proof.images, host)? },
             )
         }
     };
@@ -251,6 +606,87 @@ mod tests {
     }
 
     #[test]
+    fn gfx12_passthrough_copies_vertex_id_after_vertex_exec() {
+        let guest = "  s_bfe_u32 vcc_hi, s3, 0x80008\n  s_and_b32 s0, s3, 0xff\n  s_lshl_b32 vcc_lo, vcc_hi, 12\n  s_or_b32 m0, s0, vcc_lo\n  s_nop 0\n  s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)\n  s_sub_i32 vcc_lo, 64, vcc_hi\n  s_lshr_b64 exec, -1, vcc_lo\n  exp prim v0, off, off, off done\n  s_sub_i32 vcc_lo, 64, s0\n  s_waitcnt expcnt(0)\n  s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v1, v5\n  s_endpgm\n";
+        let host = gfx12_preallocated_passthrough_listing(guest, Gfx12InstanceInput::Unused).unwrap();
+        assert!(!host.contains("MSG_GS_ALLOC_REQ"));
+        assert!(host.contains("s_waitcnt expcnt(0)\n  s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v5, v3\n  v_mov_b32_e32 v1, v5"));
+        assert!(gfx12_preallocated_passthrough_listing(&guest.replace("  s_waitcnt expcnt(0)", "L20:\n  s_waitcnt expcnt(0)"), Gfx12InstanceInput::Unused).is_err());
+    }
+
+    #[test]
+    fn gfx12_single_instance_initializes_v8_only_for_zero_instance_proof() {
+        use crate::asm::{Asm, Mods, Src::{I, V}};
+        let mut a = Asm::new();
+        // Actual captured ES computes an instance-indexed buffer address in
+        // v4 via a promoted full-width VOP3 add, then reads that address.
+        a.vop3("v_add_u32", 4, &[I(0), V(8)], Mods::default());
+        a.vop1("v_mov_b32", 9, V(4));
+        a.end();
+        let code = crate::decode_words(&a.words()).unwrap();
+        assert!(prove_gfx12_passthrough_body(&code, Gfx12InstanceInput::Unused).is_err());
+        assert!(prove_gfx12_passthrough_body(&code, Gfx12InstanceInput::Zero).is_ok());
+        let listing = GFX12_PASSTHROUGH_PROLOGUE.join("\n") + "\n  v_mov_b32_e32 v9, v8\n  s_endpgm\n";
+        let host = gfx12_preallocated_passthrough_listing(&listing, Gfx12InstanceInput::Zero).unwrap();
+        assert!(host.contains("s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v5, v3\n  v_mov_b32_e32 v8, 0\n  v_mov_b32_e32 v9, v8"));
+        let launch = GraphicsLaunch { code_base: 0, rsrc1: 0, rsrc2: 4, wave: 64, host: NativeGfx::Gfx12, stage: GraphicsStage::Primitive };
+        let words = a.words();
+        let program = GraphicsPlan::new(&words, launch).unwrap();
+        assert!(prepare_gfx12_preallocated_single_instance(&program, Descriptors::HostPatched, 2, 0, None, &[]).err().unwrap().0.contains("one instance at zero"));
+        assert!(prepare_gfx12_preallocated_single_instance(&program, Descriptors::HostPatched, 1, 1, None, &[]).err().unwrap().0.contains("one instance at zero"));
+        assert!(prepare_gfx12_preallocated_single_instance(&program, Descriptors::HostPatched, 1, 0, Some(1), &[0, 3]).err().unwrap().0.contains("user slot is unproved"));
+        assert!(prepare_gfx12_preallocated_single_instance(&program, Descriptors::HostPatched, 1, 0, Some(2), &[0, 0]).err().unwrap().0.contains("user slot is unproved"));
+    }
+
+    #[test]
+    fn gfx12_hardware_instance_requires_zero_host_start_and_correct_guest_slot() {
+        let listing = GFX12_PASSTHROUGH_PROLOGUE.join("\n") + "\n  v_mov_b32_e32 v9, v8\n  s_endpgm\n";
+        let host = gfx12_preallocated_passthrough_listing(&listing, Gfx12InstanceInput::Hardware).unwrap();
+        assert!(host.contains("s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v5, v3\n  v_mov_b32_e32 v8, v4\n  v_mov_b32_e32 v9, v8"));
+        let mut a = crate::asm::Asm::new();
+        a.vop1("v_mov_b32", 9, crate::asm::Src::V(8));
+        a.end();
+        let words = a.words();
+        let launch = GraphicsLaunch { code_base: 0, rsrc1: 0, rsrc2: 4, wave: 64, host: NativeGfx::Gfx12, stage: GraphicsStage::Primitive };
+        let program = GraphicsPlan::new(&words, launch).unwrap();
+        let check = |proof| prepare_gfx12_preallocated_instanced(&program, Descriptors::HostPatched, proof).err().unwrap().0;
+        let good = Gfx12InstanceProof { instance_count: 4, first_instance: 3, start_instance_slot: Some(1), user_data: &[0, 3], host_instance_count: 4, host_first_instance: 0, host_es_vgpr_comp_cnt: 1 };
+        // The valid instance proof reaches the deliberately absent NGG
+        // prologue, whereas the following reject before preparation.
+        assert!(check(good).contains("prologue"));
+        assert!(check(Gfx12InstanceProof { host_first_instance: 3, ..good }).contains("packet or VGPR"));
+        assert!(check(Gfx12InstanceProof { host_instance_count: 2, ..good }).contains("packet or VGPR"));
+        assert!(check(Gfx12InstanceProof { host_es_vgpr_comp_cnt: 0, ..good }).contains("packet or VGPR"));
+        assert!(check(Gfx12InstanceProof { start_instance_slot: None, ..good }).contains("user slot"));
+        assert!(check(Gfx12InstanceProof { user_data: &[0, 0], ..good }).contains("user slot"));
+    }
+
+    #[test]
+    fn gfx12_passthrough_refuses_unproved_body_inputs() {
+        use crate::asm::{Asm, Src::{Code, I, V}};
+        let check = |a: Asm| prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap(), Gfx12InstanceInput::Unused);
+        let mut read = Asm::new();
+        read.vop1("v_mov_b32", 9, V(1));
+        read.end();
+        assert!(check(read).unwrap_err().0.contains("entry v1"));
+        let mut read_m0 = Asm::new();
+        read_m0.vop1("v_mov_b32", 9, Code(crate::OP_M0));
+        read_m0.end();
+        assert!(check(read_m0).unwrap_err().0.contains("allocation M0"));
+        let mut defined = Asm::new();
+        defined.vop1("v_mov_b32", 1, V(5));
+        defined.vop1("v_mov_b32", 9, V(1));
+        defined.sop1("s_mov_b32", crate::OP_M0, I(0));
+        defined.vop1("v_mov_b32", 9, Code(crate::OP_M0));
+        defined.end();
+        assert!(check(defined).is_ok());
+        let mut branch = Asm::new();
+        branch.sopp("s_branch", 0);
+        branch.end();
+        assert!(check(branch).is_err());
+    }
+
+    #[test]
     fn graphics_resource_plan_uses_merged_user_base() {
         // buffer_load_dword v1, v0, s[8:11], 0 idxen; s_endpgm.
         let opcode = crate::asm::opcode(crate::tables::MUBUF, "buffer_load_dword") as u32;
@@ -262,6 +698,141 @@ mod tests {
         assert!(prepare_graphics(&program, Descriptors::Guest(DescriptorSnapshots::default())).is_err());
         assert!(GraphicsPlan::new(&words, GraphicsLaunch { rsrc2: 9, ..launch }).is_err());
         assert!(GraphicsPlan::new(&words, GraphicsLaunch { rsrc2: 8 | (1 << 28), ..launch }).is_err());
+    }
+
+    #[test]
+    fn compute_host_table_shifts_only_actual_hardware_system_inputs() {
+        let opcode = crate::asm::opcode(crate::tables::MIMG, "image_store") as u32;
+        let words = [(0x3c << 26) | (opcode << 18) | (1 << 8) | (1 << 3), 4 << 8, 0xbf810000];
+        let launch = ComputeLaunch { code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, rsrc2: 16 | (3 << 7) | (1 << 10), wave: 64, host: NativeGfx::Gfx11 };
+        let prepare = |host, writable: &[bool]| {
+            let program = ComputePlan::new(&words, ComputeLaunch { host, ..launch }).unwrap();
+            prepare_compute_host_images(&program, DescriptorSnapshots::default(), ComputeHostImageTableProof { resources: &[true], writable_resources: writable })
+        };
+        assert!(prepare(NativeGfx::Gfx11, &[false]).is_err());
+        let gfx11 = prepare(NativeGfx::Gfx11, &[true]).unwrap();
+        assert_eq!((gfx11.table_user_sgpr, gfx11.host_rsrc2, gfx11.table_slots), (8, (launch.rsrc2 & !0x3e) | 20, 1));
+        assert!(gfx11.prepared.listing.starts_with("native_cs_image_table 8, 3\n"));
+        assert!(gfx11.prepared.listing.contains("host_image_table:0"));
+        let gfx12 = prepare(NativeGfx::Gfx12, &[true]).unwrap();
+        assert!(gfx12.prepared.listing.starts_with("native_cs_image_table 8, 1\n"));
+        let program = ComputePlan::new(&words, ComputeLaunch { rsrc2: 30, ..launch }).unwrap();
+        assert!(prepare_compute_host_images(&program, DescriptorSnapshots::default(), ComputeHostImageTableProof { resources: &[true], writable_resources: &[true] }).is_err());
+    }
+
+    #[test]
+    fn host_image_table_requires_static_read_view_and_system_inputs() {
+        // image_load v[4:7], v[0:1], s[0:7] dmask:0xf; s_endpgm.
+        let opcode = crate::asm::opcode(crate::tables::MIMG, "image_load") as u32;
+        let words = [(0x3c << 26) | (opcode << 18) | (0xf << 8) | (1 << 3), 4 << 8, 0xbf810000];
+        let launch = GraphicsLaunch { code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, rsrc2: 16, wave: 64, host: NativeGfx::Gfx11, stage: GraphicsStage::Pixel };
+        let program = GraphicsPlan::new(&words, launch).unwrap();
+        let prepare_table = |resources: &[bool], ps_system_sgprs| {
+            prepare_graphics_host_images(&program, DescriptorSnapshots::default(), HostImageTableProof { resources, writable_resources: &[], ps_system_sgprs })
+        };
+        assert!(prepare_table(&[false], 1).is_err());
+        assert!(prepare_table(&[true], 0).is_err());
+        let prepared = prepare_table(&[true], 1).unwrap();
+        assert_eq!((prepared.table_user_sgpr, prepared.host_user_sgprs, prepared.table_slots), (8, 10, 1));
+        assert!(prepared.prepared.listing.starts_with("native_ps_image_table 8, 1\n"));
+        assert!(prepared.prepared.listing.contains("host_image_table:0"));
+        assert!(prepare_graphics(&program, Descriptors::Guest(DescriptorSnapshots::default())).is_err());
+    }
+
+    #[test]
+    fn host_image_table_scratch_excludes_values_live_at_each_image() {
+        let opcode = crate::asm::opcode(crate::tables::MIMG, "image_load") as u32;
+        let image = [(0x3c << 26) | (opcode << 18) | (0xf << 8) | (1 << 3), 4 << 8];
+        let mut init = crate::asm::Asm::new();
+        init.sop1("s_mov_b32", 40, crate::asm::Src::I(1));
+        let mut read = crate::asm::Asm::new();
+        read.sop1("s_mov_b32", 10, crate::asm::Src::S(40));
+        let words = [&init.words(), image.as_slice(), &read.words(), image.as_slice(), &[0xbf810000]].concat();
+        let launch = GraphicsLaunch { code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, rsrc2: 16, wave: 64, host: NativeGfx::Gfx11, stage: GraphicsStage::Pixel };
+        let program = GraphicsPlan::new(&words, launch).unwrap();
+        let prepared = prepare_graphics_host_images(&program, DescriptorSnapshots::default(), HostImageTableProof { resources: &[true], writable_resources: &[], ps_system_sgprs: 1 }).unwrap();
+        let masks: Vec<_> = prepared.prepared.listing.split_whitespace().filter_map(|word| word.strip_prefix("host_image_scratch:0x")).map(|word| u32::from_str_radix(word,16).unwrap()).collect();
+        assert_eq!(masks.len(), 2);
+        assert_eq!(masks[0] & (1 << 10), 0);
+        assert_ne!(masks[1] & (1 << 10), 0);
+    }
+
+    #[test]
+    fn host_image_table_requires_writable_view_for_a_store() {
+        let load = crate::asm::opcode(crate::tables::MIMG, "image_load") as u32;
+        let store = crate::asm::opcode(crate::tables::MIMG, "image_store") as u32;
+        let words = [(0x3c << 26) | (load << 18) | (0xf << 8) | (1 << 3), 4 << 8,
+                     (0x3c << 26) | (store << 18) | (0xf << 8) | (1 << 3), 4 << 8, 0xbf810000];
+        let launch = GraphicsLaunch { code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, rsrc2: 16, wave: 64, host: NativeGfx::Gfx11, stage: GraphicsStage::Pixel };
+        let program = GraphicsPlan::new(&words, launch).unwrap();
+        assert_eq!(program.resources().resources.len(), 1);
+        assert!(program.resources().resources[0].written);
+        assert!(program.pixel_writes_memory());
+        let prepare_table = |writable_resources: &[bool]| {
+            prepare_graphics_host_images(&program, DescriptorSnapshots::default(), HostImageTableProof { resources: &[true], writable_resources, ps_system_sgprs: 1 })
+        };
+        assert!(prepare_table(&[]).is_err());
+        assert!(prepare_table(&[false]).is_err());
+        let p = prepare_table(&[true]).unwrap();
+        assert_eq!(p.table_slots, 1);
+        assert_eq!(p.prepared.listing.matches("host_image_table:0").count(), 2);
+        assert!(p.prepared.listing.lines().any(|line| line.contains("image_store") && line.ends_with("host_image_table:0")));
+    }
+
+    #[test]
+    fn host_image_table_extended_sampling_is_explicit() {
+        // Extended image sample with an ordinary static image/sampler pair.
+        let words = [0xf0940f09, (4 << 8) | (2 << 21), 0xbf810000];
+        let launch = GraphicsLaunch { code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, rsrc2: 24, wave: 64, host: NativeGfx::Gfx11, stage: GraphicsStage::Pixel };
+        let program = GraphicsPlan::new(&words, launch).unwrap();
+        let samplers = [None, Some([0x08007492, 0x00fff000, 0x0af00000, 0x40000000])];
+        let snapshots = || DescriptorSnapshots { samplers: &samplers, same_border_palette: true, ..DescriptorSnapshots::default() };
+        let proof = || HostImageTableProof { resources: &[true, false], writable_resources: &[], ps_system_sgprs: 1 };
+        assert!(prepare_graphics_host_images(&program, snapshots(), proof()).is_err());
+        let result = prepare_graphics_host_images_vulkan_compatible(&program, snapshots(), proof()).unwrap();
+        assert_eq!(result.prepared.stats.sample_a_base_ops, 1);
+        assert!(result.prepared.listing.contains("host_image_table:0"));
+    }
+
+    #[test]
+    fn scalar_buffer_gfx12_copies_descriptor() {
+        // s_buffer_load_dword vcc_lo, s[0:3], 0; s_endpgm.
+        let words = [0xf4201a80, 0xfa000000, 0xbf810000];
+        let launch = ComputeLaunch { code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, rsrc2: 8, wave: 64, host: NativeGfx::Gfx12 };
+        let snapshots = [Some([0x76b1f3c0, 0x00100010, 1, 0x01005204])];
+        let proof = || Descriptors::Guest(DescriptorSnapshots { buffers: &snapshots, ..DescriptorSnapshots::default() });
+        let program = ComputePlan::new(&words, launch).unwrap();
+        assert!(prepare(&program, Descriptors::Guest(DescriptorSnapshots::default())).is_err());
+        let result = prepare(&program, proof()).unwrap();
+        assert_eq!(result.stats.vsharp_shims, 1);
+        let decoded = crate::decode_program(&result.common_words).unwrap();
+        let load = decoded.iter().find(|i| i.base_name() == Some("s_buffer_load_dword")).unwrap();
+        assert!(load.smem_sbase() >= 4);
+        assert_eq!(load.smem_sbase() % 4, 0);
+        assert_eq!(load.sdst(), crate::OP_VCC_LO);
+        assert_eq!(load.w1, words[1]);
+        let byte_stride = [Some([0x76b1f3c0, 0x00010010, 112, 0x01005204])];
+        let raw_unaligned = [Some([0x76b1f3c0, 0x00000010, 113, 0x01005204])];
+        let byte = prepare(&program, Descriptors::Guest(DescriptorSnapshots { buffers: &byte_stride, ..DescriptorSnapshots::default() })).unwrap();
+        let decoded = crate::decode_program(&byte.common_words).unwrap();
+        let load = decoded.iter().find(|i| i.base_name() == Some("s_buffer_load_dword")).unwrap();
+        assert!(decoded.iter().any(|i| i.base_name() == Some("s_and_b32") && i.sdst() == load.smem_sbase() + 1 && i.lit == Some(0xffff)));
+        let byte_unaligned = [Some([0x76b1f3c0, 0x00010010, 113, 0x01005204])];
+        let byte_unaligned_base = [Some([0x76b1f3c1, 0x00010010, 112, 0x01005204])];
+        let stride_two = [Some([0x76b1f3c0, 0x00020010, 56, 0x01005204])];
+        for buffers in [&byte_unaligned, &byte_unaligned_base, &stride_two, &raw_unaligned] {
+            assert!(prepare(&program, Descriptors::Guest(DescriptorSnapshots { buffers, ..DescriptorSnapshots::default() })).is_err());
+        }
+        for offset in [1, 2] {
+            let unaligned_offset = [words[0], words[1] | offset, words[2]];
+            let unaligned = ComputePlan::new(&unaligned_offset, launch).unwrap();
+            assert!(prepare(&unaligned, proof()).is_err());
+        }
+        let dynamic_offset = [words[0], 4 << 25, words[2]];
+        let dynamic = ComputePlan::new(&dynamic_offset, launch).unwrap();
+        assert!(prepare(&dynamic, proof()).is_err());
+        let gfx11 = ComputePlan::new(&words, ComputeLaunch { host: NativeGfx::Gfx11, ..launch }).unwrap();
+        assert_eq!(prepare(&gfx11, proof()).unwrap().common_words, words);
     }
 
     #[test]
