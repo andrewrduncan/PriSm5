@@ -5037,7 +5037,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.
         own_lane_reads: if wave_masks || exact_waves { BTreeSet::new() } else { atomic_result_reads(code).into_iter().filter(|pc| !sg.results.contains(pc)).collect() },
-        first_lane_reads: if wave_masks || exact_waves { HashMap::default() } else { first_lane_reads(code) },
+        first_lane_reads: if wave_masks || exact_waves { HashMap::default() } else { first_lane_reads(code, spec.wave64) },
         elections: if wave_masks { HashMap::default() } else { lane0_elections(code, spec).into_iter().filter(|(pc, _)| !sg.lane0_compares.contains(pc)).collect() },
         sg,
         leader: None,
@@ -6005,6 +6005,13 @@ fn lockstep_census_as_set(spec: &Spec, code: &[Inst]) -> String {
                 .collect();
             format!(" wave_branches={}{}", at.len(), at.first().map_or(String::new(), |pc| format!("@{pc:#x}")))
         }
+        + &{
+            // First-lane reads by shape whose mask is not proved one ([`ff1_of_masks`]).
+            let proved = first_lane_reads_as(code, spec.wave64, true);
+            let mut at: Vec<u32> = first_lane_reads_as(code, spec.wave64, false).into_keys().filter(|pc| !proved.contains_key(pc)).collect();
+            at.sort();
+            format!(" ff1_unproved={}{}", at.len(), at.iter().take(4).map(|pc| format!("@{pc:#x}")).collect::<String>())
+        }
 }
 
 /// What subgroups of 64 lanes ([`Spec::wave_sg64`]) cover of a single wave's divergent
@@ -6035,7 +6042,7 @@ pub(crate) fn sg64_cover(spec: &Spec, code: &[Inst], ops: &[u32]) -> Sg64Cover {
     let mut firsts = crate::HashSet::default();
     // (On the device's EXEC, `native_waves`: a lane read at the first lane of a mask, a waterfall
     // loop's, is the first invocation present holding the mask's bit, `T::first_masked_read`.)
-    let masked_firsts = if native_waves() { first_lane_reads(code) } else { HashMap::default() };
+    let masked_firsts = if native_waves() { first_lane_reads(code, spec.wave64) } else { HashMap::default() };
     for i in code.iter().filter(|i| ops.contains(&i.pc) && !in_sec.contains(&i.pc)) {
         let present_exact = !wide.contains(&i.pc)
             && match (i.base_name(), &i.ext) {
@@ -6504,9 +6511,18 @@ fn waterfall_read(code: &[Inst], starts: &BTreeSet<u32>, k: usize) -> bool {
 /// earlier in its block, `s_ff1_i32_b64 L, M` (or `_b32`) wrote L, and neither L nor the mask M
 /// changed in between. Returns readlane pc -> M. Waterfall loops walk a mask of the lanes left
 /// this way (take the first lane's value, run the lanes holding it, clear them from the mask).
-pub fn first_lane_reads(code: &[Inst]) -> HashMap<u32, u16> {
+/// M must be proved a lane mask ([`ff1_of_masks`]; review C24): of a number, `s_mov_b32 s8, 32;
+/// s_ff1_i32_b32 s9, s8`, the lane is that number's first bit in every lane, and the read stays
+/// a read of that lane. In a wave of 64 the scan must be of the whole mask (a wave of 32 scans
+/// a pair too, its upper word a constant: `s_mov_b32 s16, exec_lo; s_mov_b32 s17, 0`).
+pub fn first_lane_reads(code: &[Inst], wave64: bool) -> HashMap<u32, u16> {
+    first_lane_reads_as(code, wave64, ff1_proved())
+}
+
+fn first_lane_reads_as(code: &[Inst], wave64: bool, prove: bool) -> HashMap<u32, u16> {
     let starts = block_starts(code);
     let mut out = HashMap::default();
+    let proved = if prove { Some(ff1_of_masks(code, wave64)) } else { None };
     for (k, r) in code.iter().enumerate() {
         if r.base_name() != Some("v_readlane_b32") || r.const_lane_op().is_some() {
             continue;
@@ -6524,7 +6540,7 @@ pub fn first_lane_reads(code: &[Inst]) -> HashMap<u32, u16> {
                 let wide = i.base_name() == Some("s_ff1_i32_b64");
                 let changed = code[j + 1..k].iter().any(|x| may_write_sgpr(x, m) || wide && may_write_sgpr(x, m + 1));
                 if m <= 105 || m == crate::OP_VCC_LO || m == crate::OP_EXEC_LO {
-                    if !changed {
+                    if !changed && proved.as_ref().is_none_or(|p| p.contains(&i.pc) && (wide || !wave64)) {
                         out.insert(r.pc, m);
                     }
                 }
@@ -6533,6 +6549,186 @@ pub fn first_lane_reads(code: &[Inst]) -> HashMap<u32, u16> {
             if may_write_sgpr(i, l) {
                 break;
             }
+        }
+    }
+    out
+}
+
+/// `DS_FF1_PROVED=0`: [`first_lane_reads`] by shape alone, as before 2026-12-20.
+fn ff1_proved() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FF1_PROVED").ok().as_deref() != Some("0"))
+}
+
+/// Pcs of the `s_ff1_i32_b64` / `_b32` whose source is a lane mask on every path: a compare's
+/// result, EXEC, what a saveexec saved, and moves, bitwise operations and selects of those
+/// (with constants), also through a spill slot ([`crate::wavered::slot_reads`]). Anything else
+/// an SGPR gets (user data, loads, arithmetic, counts, a constant alone) is a number.
+pub(crate) fn ff1_of_masks(code: &[Inst], wave64: bool) -> crate::HashSet<u32> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Held {
+        Unseen,
+        Const,
+        Mask,
+        Data,
+    }
+    use Held::*;
+    let join = |a: Held, b: Held| match (a, b) {
+        (Unseen, x) | (x, Unseen) => x,
+        (Data, _) | (_, Data) => Data,
+        (Const, Const) => Const,
+        _ => Mask,
+    };
+    let mut out = crate::HashSet::default();
+    if !code.iter().any(|i| matches!(i.base_name(), Some("s_ff1_i32_b64" | "s_ff1_i32_b32"))) {
+        return out;
+    }
+    let cfg = crate::uniform::Cfg::new(code);
+    let slot_reads = crate::wavered::slot_reads(code);
+    let mut slots: HashMap<(u16, u32), usize> = HashMap::default();
+    for i in code {
+        if let Some((_, g, l)) = i.const_lane_op() {
+            let n = slots.len();
+            slots.entry((g, l)).or_insert(128 + n);
+        }
+    }
+    let n = 128 + slots.len();
+    let nb = cfg.starts.len();
+    let mut entry: Vec<Vec<Held>> = vec![vec![Unseen; n]; nb];
+    entry[0] = vec![Data; n];
+    entry[0][crate::OP_EXEC_LO as usize] = Mask;
+    entry[0][crate::OP_EXEC_HI as usize] = Mask;
+    // (A source operand: an SGPR, VCC or EXEC by its state, an inline constant or literal.)
+    let of = |st: &[Held], op: u16| match op {
+        0..=127 => st[op as usize],
+        128..=208 | crate::OP_LITERAL => Const,
+        _ => Data,
+    };
+    let step = |st: &mut Vec<Held>, i: &Inst, out: Option<&mut crate::HashSet<u32>>| {
+        let name = i.base_name().unwrap_or("");
+        let wide = name.ends_with("_b64");
+        let put = |st: &mut Vec<Held>, d: u16, lo: Held, hi: Held| {
+            if d <= 127 {
+                st[d as usize] = lo;
+            }
+            if wide && d < 127 {
+                st[d as usize + 1] = hi;
+            }
+        };
+        if let Some((write, g, l)) = i.const_lane_op() {
+            let slot = slots[&(g, l)];
+            if write {
+                st[slot] = of(st, i.src(0));
+            } else {
+                let d = i.vdst();
+                if d <= 127 {
+                    st[d as usize] = if slot_reads.contains(&i.pc) { st[slot] } else { Data };
+                }
+            }
+            return;
+        }
+        match i.enc {
+            Enc::Sop1 if name.contains("saveexec") || name.contains("wrexec") => {
+                put(st, i.sdst(), Mask, Mask);
+                st[crate::OP_EXEC_LO as usize] = Mask;
+                st[crate::OP_EXEC_HI as usize] = Mask;
+            }
+            Enc::Sop1 if matches!(name, "s_mov_b64" | "s_mov_b32" | "s_not_b64" | "s_not_b32") => {
+                let s = i.ssrc0();
+                let (lo, hi) = (of(st, s), if s < 127 { of(st, s + 1) } else { of(st, s) });
+                put(st, i.sdst(), lo, hi);
+            }
+            Enc::Sop1 => {
+                if let (Some(out), "s_ff1_i32_b64" | "s_ff1_i32_b32") = (out, name) {
+                    let s = i.ssrc0();
+                    // (The upper word of a pair a wave of 32 scans: a constant, `s_mov_b32 s17, 0`.)
+                    if of(st, s) == Mask && (!wide || s < 127 && matches!(of(st, s + 1), Mask | Const)) {
+                        out.insert(i.pc);
+                    }
+                }
+                st[i.sdst().min(127) as usize] = Data;
+                if matches!(name, "s_mov_fed_b32") || name.ends_with("64") {
+                    st[(i.sdst() + 1).min(127) as usize] = Data;
+                }
+            }
+            Enc::Sop2
+                if matches!(
+                    name.strip_suffix("_b64").or_else(|| name.strip_suffix("_b32")),
+                    Some("s_and" | "s_or" | "s_xor" | "s_andn2" | "s_orn2" | "s_nand" | "s_nor" | "s_xnor" | "s_cselect")
+                ) =>
+            {
+                let (a, b) = (i.ssrc0(), i.ssrc1());
+                let hi_of = |st: &[Held], s: u16| if s < 127 { of(st, s + 1) } else { of(st, s) };
+                let (lo, hi) = (join(of(st, a), of(st, b)), join(hi_of(st, a), hi_of(st, b)));
+                put(st, i.sdst(), lo, hi);
+            }
+            // (A compare into EXEC writes no other mask, `wavemask::scalar_writes`.)
+            Enc::Vopc | Enc::Vop3 if name.starts_with("v_cmpx_") => {
+                st[crate::OP_EXEC_LO as usize] = Mask;
+                st[crate::OP_EXEC_HI as usize] = Mask;
+            }
+            Enc::Vopc | Enc::Vop3 | Enc::Vop2 if crate::wavemask::written_lane_mask(i).is_some() => {
+                let d = crate::wavemask::written_lane_mask(i).unwrap();
+                if d <= 127 {
+                    st[d as usize] = Mask;
+                }
+                if wave64 && d < 127 {
+                    st[d as usize + 1] = Mask;
+                }
+            }
+            Enc::Sopc | Enc::Sopp | Enc::Vop3p | Enc::Ds | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch | Enc::Exp | Enc::Vintrp => {}
+            // (The registers written, each word for itself: `may_write_sgpr` also names the
+            // word below, a pair's other half.)
+            Enc::Sop2 | Enc::Sopk => {
+                let d = i.sdst();
+                let two = name.ends_with("64") && !name.starts_with("s_cmp");
+                for r in d..=(d + two as u16).min(127) {
+                    st[r as usize] = Data;
+                }
+            }
+            _ => {
+                for r in crate::wavemask::scalar_writes_of(i, wave64) {
+                    if r <= 127 {
+                        st[r as usize] = Data;
+                    }
+                }
+            }
+        }
+    };
+    loop {
+        let mut changed = false;
+        for b in 0..nb {
+            if entry[b].iter().all(|&h| h == Unseen) {
+                continue;
+            }
+            let mut st = entry[b].clone();
+            for i in &code[cfg.starts[b]..cfg.end(b)] {
+                step(&mut st, i, None);
+            }
+            for &t in &cfg.succ[b] {
+                if t >= nb {
+                    continue;
+                }
+                for r in 0..n {
+                    let j = join(entry[t][r], st[r]);
+                    if j != entry[t][r] {
+                        entry[t][r] = j;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for b in 0..nb {
+        if entry[b].iter().all(|&h| h == Unseen) {
+            continue;
+        }
+        let mut st = entry[b].clone();
+        for i in &code[cfg.starts[b]..cfg.end(b)] {
+            step(&mut st, i, Some(&mut out));
         }
     }
     out
@@ -11484,20 +11680,62 @@ pub(crate) mod tests {
     /// read of that mask; with the lane SGPR written in between, or a constant lane, it is not.
     #[test]
     fn readlane_of_ff1_reads_the_masks_first_lane() {
-        let words = [0xBEEA_1402, 0xD760_006B, 0x0000_D507, 0x7D84_0EF9, 0x0686_8A6B, 0xBEAA_240A, 0xBF81_0000];
+        // (s_mov_b64 s2, exec first: the mask is a lane mask.)
+        let words = [0xBE82_047E, 0xBEEA_1402, 0xD760_006B, 0x0000_D507, 0x7D84_0EF9, 0x0686_8A6B, 0xBEAA_240A, 0xBF81_0000];
         let code = crate::decode_program(&words).unwrap();
         let names: Vec<_> = code.iter().map(|i| i.base_name().unwrap_or("?")).collect();
-        assert_eq!(names, ["s_ff1_i32_b64", "v_readlane_b32", "v_cmp_eq_u32", "s_and_saveexec_b64", "s_endpgm"]);
-        let r = first_lane_reads(&code);
-        assert_eq!(r.get(&0x04), Some(&2), "{r:?}");
+        assert_eq!(names, ["s_mov_b64", "s_ff1_i32_b64", "v_readlane_b32", "v_cmp_eq_u32", "s_and_saveexec_b64", "s_endpgm"]);
+        let r = first_lane_reads(&code, true);
+        assert_eq!(r.get(&0x08), Some(&2), "{r:?}");
+        assert_eq!(first_lane_reads(&code, false).len(), 1);
         // s_mov_b32 vcc_lo, 5 between the s_ff1 and the read: no longer the mask's first lane.
-        let w2 = [0xBEEA_1402, 0xBEEA_0385, 0xD760_006B, 0x0000_D507, 0xBF81_0000];
+        let w2 = [0xBE82_047E, 0xBEEA_1402, 0xBEEA_0385, 0xD760_006B, 0x0000_D507, 0xBF81_0000];
         let code2 = crate::decode_program(&w2).unwrap();
-        assert_eq!(code2[1].base_name(), Some("s_mov_b32"));
-        assert!(first_lane_reads(&code2).is_empty());
+        assert_eq!(code2[2].base_name(), Some("s_mov_b32"));
+        assert!(first_lane_reads(&code2, true).is_empty());
         // A constant lane (a spill slot): not one.
         let w3 = [0xD760_006B, 0x0001_0707, 0xBF81_0000];
-        assert!(first_lane_reads(&crate::decode_program(&w3).unwrap()).is_empty());
+        assert!(first_lane_reads(&crate::decode_program(&w3).unwrap(), true).is_empty());
+        // The scanned register a number (user data as the program got it, a constant, a sum):
+        // the read is of that number's lane (review C24).
+        assert!(first_lane_reads(&code[1..], true).is_empty());
+        use crate::asm::{Asm, Mods, Src::*};
+        let scan = |f: &dyn Fn(&mut Asm), name: &str, wave64: bool| {
+            let mut a = Asm::new();
+            f(&mut a);
+            a.sop1(name, 9, S(8));
+            a.vop3("v_readlane_b32", 10, &[V(2), S(9)], Mods::default());
+            a.end();
+            first_lane_reads(&crate::decode_program(&a.words()).unwrap(), wave64)
+        };
+        let number = |f: &dyn Fn(&mut Asm)| scan(f, "s_ff1_i32_b32", false);
+        // A wave of 32 scanning a pair, its upper word a constant: one. Half of a wave of 64's
+        // mask scanned: not one.
+        let pair = |a: &mut Asm| {
+            a.sop1("s_mov_b32", 8, S(crate::OP_EXEC_LO));
+            a.sop1("s_mov_b32", 9, I(0));
+        };
+        assert_eq!(scan(&pair, "s_ff1_i32_b64", false).len(), 1);
+        assert!(scan(&pair, "s_ff1_i32_b32", true).is_empty());
+        assert!(number(&|a| a.sop1("s_mov_b32", 8, I(32))).is_empty());
+        assert!(number(&|a| a.sop2("s_add_u32", 8, S(4), I(1))).is_empty());
+        // A compare's mask narrowed by EXEC and by a constant, moved and kept through a branch: one.
+        let r = number(&|a| {
+            a.vopc("v_cmp_lt_u32", I(3), 2);
+            a.sop2("s_and_b32", 7, S(crate::OP_VCC_LO), S(crate::OP_EXEC_LO));
+            a.sopp("s_cbranch_vccz", 1);
+            a.sop2("s_andn2_b32", 7, S(7), I(1));
+            a.sop1("s_mov_b32", 8, S(7));
+        });
+        assert_eq!(r.len(), 1, "{r:?}");
+        // Mixed on two paths (a number on one): not one.
+        let r = number(&|a| {
+            a.vopc("v_cmp_lt_u32", I(3), 2);
+            a.sop1("s_mov_b32", 8, S(crate::OP_VCC_LO));
+            a.sopp("s_cbranch_vccz", 1);
+            a.sop2("s_lshl_b32", 8, S(4), I(2));
+        });
+        assert!(r.is_empty(), "{r:?}");
     }
 
     /// A waterfall loop's v_readfirstlane in a block not every invocation runs is no divergent

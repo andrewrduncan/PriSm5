@@ -401,6 +401,7 @@ pub(super) fn all() -> Vec<Case> {
     v.extend([append_of_several_waves(false), append_of_several_waves(true), lds_between_waves(false), lds_between_waves(true)]);
     v.extend([scattered_stores(false), scattered_stores(true)]);
     v.push(exec_halves());
+    v.extend([first_bit_of_a_number(false), first_bit_of_a_number(true)]);
     v.extend([spills_and_waterfall(false), spills_and_waterfall(true)]);
     v.extend([relative_reads(false), relative_reads(true), scalars_between(false), scalars_between(true)]);
     for waves in [1, 4] {
@@ -604,6 +605,25 @@ fn exec_halves() -> Case {
     }
     a.end();
     Case { name: "EXEC of a wave of 64 written a half at a time".into(), wave64: true, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
+}
+
+/// The first bit of a number as a lane (review C24): `s_ff1` of 32 is 5, of 0x900 is 8, and
+/// every lane reads that lane's value; not the first lane of a mask, whatever the shape.
+fn first_bit_of_a_number(wave64: bool) -> Case {
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let mut a = Asm::new();
+    prologue(&mut a);
+    for (slot, number) in [32, 0x900].into_iter().enumerate() {
+        a.sop1("s_mov_b32", 8, L(number));
+        a.sop1("s_ff1_i32_b32", 9, S(8));
+        a.vop3("v_readlane_b32", 10, &[V(2), S(9)], Mods::default());
+        a.vop1("v_mov_b32", 3, S(10));
+        store(&mut a, 3, slot as u32, lanes);
+    }
+    a.end();
+    let input: Vec<u32> = (0..lanes).map(|l| 1000 + l).collect();
+    let expect = [vec![1005; lanes as usize], vec![1008; lanes as usize]].concat();
+    Case { name: format!("the first bit of a number as a lane, wave{lanes}"), wave64, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
 }
 
 fn scattered_stores(wave64: bool) -> Case {
