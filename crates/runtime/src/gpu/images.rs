@@ -5432,6 +5432,7 @@ pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[
         if !img.gpu_written || img.overwritten || dk.layers != 1 || dk.levels != 1 || dk.ty3d
             || !matches!(dk.format, hal::Format::D16_UNORM | hal::Format::D32_SFLOAT | hal::Format::D32_SFLOAT_S8_UINT)
             || img.mem.export_handle() != ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+            || img.mem.offset != 0 || img.mem.slab().is_some()
             || im.refreshing.contains_key(&dk) || im.pending_clears.contains_key(&dk) { return None; }
         request.depth_span = request.depth_span.max(img.span).max(im.planes.span(request.depth_base, dk, false)?);
         let stencil = has_stencil(dk.format);
@@ -5454,6 +5455,8 @@ pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[
             bytes
         };
         let depth_desc = descriptor(hal::Aspects::DEPTH)?;
+        // create_opaque binds the dedicated image allocation at zero; the consumer
+        // independently admits only the proven plain Z_X BO layout.
         let depth_addr = super::vk::image_export::descriptor_address(&depth_desc)?;
         if depth_addr % backed.alignment != 0 { return None; }
         let (stencil_desc, stencil_offset) = if stencil {
@@ -14332,6 +14335,7 @@ mod export_lease_tests {
             let surface = Surface { base, format, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base, planes: [Some(PlaneTiling { sw: 0, elem_log2: if format == hal::Format::D16_UNORM { 1 } else { 2 } }), (stencil_base != 0).then_some(PlaneTiling { sw: 0, elem_log2: 0 })], meta: 0, cmask: false, clear: [0; 2] };
             with(|im| im.surface_image(&surface)).unwrap();
             let request = NativeDepthRequest { depth_base: base, depth_span: 0x0100_0000, stencil_base, stencil_span: if stencil_base != 0 { 0x0040_0000 } else { 0 } };
+            assert!(unsafe { export_draw_with_depth(color, 0x0800_0000, &[], Some(request)) }.is_none(), "attachment overlap");
             let lease = unsafe { export_draw_with_depth(color, crate::mem::PAGE, &[], Some(request)) }.unwrap();
             let depth = lease.depth.as_ref().unwrap();
             assert_eq!(depth.vk_format, hal::vulkan::format(format));
@@ -14344,6 +14348,13 @@ mod export_lease_tests {
             let ready = lease.ready.0.try_clone().unwrap();
             let point = lease.ready.1;
             assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
+            if stencil_base != 0 {
+                let short = NativeDepthRequest { stencil_span: 1, ..request };
+                let lease = unsafe { export_draw_with_depth(color, crate::mem::PAGE, &[], Some(short)) }.unwrap();
+                ::platform::guestmem::repaged(stencil_base + 2 * crate::mem::PAGE, crate::mem::PAGE);
+                unsafe { lease.cancel() }.unwrap();
+                assert!(IMAGES.lock().as_ref().unwrap().by_base.get(&base).is_none());
+            }
         }
     }
 
