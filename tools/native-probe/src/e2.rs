@@ -243,7 +243,7 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     // 3. Native: our own compute context, an IB in an ALWAYS_VALID BO.
     let ib_va = 0x7f0_1000_0000u64;
     let (ib_bo, ib_cpu) = amd.alloc(1 << 16, drm::DOMAIN_GTT, drm::CREATE_VM_ALWAYS_VALID)?;
-    amd.map(ib_bo, 0, 1 << 16, ib_va, drm::PAGE_READABLE | drm::PAGE_WRITEABLE)?;
+    amd.map(ib_bo, 0, 1 << 16, ib_va, drm::PAGE_READABLE | drm::PAGE_WRITEABLE | drm::PAGE_EXECUTABLE)?; // CP fetch needs X
     let ts_va = ib_va + 0x8000;
     let host_vgprs = ((spec.rsrc1 & 0x3f)).max((spec.host_vgprs.max(1) - 1) / 4);
     // gfx11: VGPRS (wave64 granule 4) recomputed; FLOAT_MODE, DX10_CLAMP, MEM_ORDERED kept; IEEE off.
@@ -289,6 +289,28 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         let ts = unsafe { std::slice::from_raw_parts(ib_cpu.add(0x8000) as *const u64, 2) };
         Ok((ts[1].wrapping_sub(ts[0])) as f64 * gpu.ts_period_ns as f64)
     };
+    // Pre-flight: the submission path alone (two timestamps, no dispatch).
+    {
+        let mut nb = Ib(Vec::new());
+        nb.timestamp(ts_va + 0x40, false);
+        nb.timestamp(ts_va + 0x48, true);
+        unsafe { std::ptr::copy_nonoverlapping(nb.0.as_ptr() as *const u8, ib_cpu.add(0x4000), nb.0.len() * 4) };
+        let mut cib = ChunkIb { _pad: 0, flags: 0, va_start: ib_va + 0x4000, ib_bytes: (nb.0.len() * 4) as u32, ip_type: HW_IP_COMPUTE, ip_instance: 0, ring: 0 };
+        let mut chunk = CsChunk { chunk_id: CHUNK_ID_IB, length_dw: (std::mem::size_of::<ChunkIb>() / 4) as u32, chunk_data: &mut cib as *mut _ as u64 };
+        let mut seq = 0u64;
+        let r = unsafe { (amd.drm.amdgpu_cs_submit_raw2)(amd.dev, ctx, 0, 1, &mut chunk as *mut _ as *mut c_void, &mut seq) };
+        let mut f = CsFence { context: ctx, ip_type: HW_IP_COMPUTE, ip_instance: 0, ring: 0, fence: seq };
+        let mut expired = 0u32;
+        let w = unsafe { (amd.drm.amdgpu_cs_query_fence_status)(&mut f as *mut _ as *mut c_void, 3_000_000_000, 0, &mut expired) };
+        let ts = unsafe { std::slice::from_raw_parts(ib_cpu.add(0x8040) as *const u64, 2) };
+        println!("pre-flight (timestamps only): submit {r} wait {w} done {expired} ts {:#x} {:#x} fault {:?}", ts[0], ts[1], amd.fault());
+        if r != 0 || w != 0 || expired == 0 || ts[0] == 0 {
+            return Err("pre-flight failed: not dispatching".into());
+        }
+    }
+    if std::env::var("E2_PREFLIGHT_ONLY").is_ok() {
+        return Ok(());
+    }
     let first = submit(&amd)?;
     let fault1 = amd.fault();
 

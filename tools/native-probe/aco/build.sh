@@ -1,0 +1,9 @@
+#!/bin/sh
+# Builds aco_lift inside the pinned Mesa checkout (native-session/mesa, mesa-26.2.4) with the native-tools container.
+set -e
+M=/data/games/wt/native-session/mesa
+D=$(cd "$(dirname "$0")" && pwd)
+mkdir -p $M/src/amd/compiler/native
+cp $D/aco_lift.cpp $M/src/amd/compiler/native/
+grep -q aco_lift $M/src/amd/compiler/meson.build || cat $D/meson.build.snippet >> $M/src/amd/compiler/meson.build
+NT_DIR=$M /data/games/wt/native-session/nt ninja -C build src/amd/compiler/aco_lift

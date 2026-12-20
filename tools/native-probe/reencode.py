@@ -21,8 +21,8 @@ def parse(path):
         m = re.match(r'\s+(\S+)\s*(.*?)\s*; encoding: \[(.*)\]', line)
         if not m:
             continue
-        nbytes = len(m.group(3).split(','))
-        insts.append([m.group(1), m.group(2).strip(), nbytes])
+        enc = bytes(int(x, 16) for x in m.group(3).split(','))
+        insts.append([m.group(1), m.group(2).strip(), len(enc), enc])
     return insts
 
 def split_ops(s):
@@ -50,7 +50,7 @@ def split_ops(s):
 
 def max_vgpr(insts):
     m = -1
-    for _, ops, _ in insts:
+    for _, ops, _, _ in insts:
         for a, b in re.findall(r'v\[(\d+):(\d+)\]', ops):
             m = max(m, int(b))
         for a in re.findall(r'(?<![\w\[:])v(\d+)\b', ops):
@@ -78,7 +78,7 @@ def convert(insts):
         pcs.append(pc)
         pc += ins[2]
     targets = {}
-    for i, (mn, ops, n) in enumerate(insts):
+    for i, (mn, ops, n, _) in enumerate(insts):
         if mn.startswith('s_cbranch') or mn == 's_branch':
             off = int(ops.split()[0])
             if off >= 0x8000:
@@ -86,7 +86,7 @@ def convert(insts):
             t = pcs[i] + 4 + off * 4
             targets.setdefault(t, 'L%x' % t)
     last = max(i for i, x in enumerate(insts) if x[0] == 's_endpgm')
-    for i, (mn, ops, n) in enumerate(insts[: last + 1]):
+    for i, (mn, ops, n, _) in enumerate(insts[: last + 1]):
         if pcs[i] in targets:
             out.append(targets[pcs[i]] + ':')
         if mn in ('s_inst_prefetch', 's_code_end'):
@@ -153,8 +153,49 @@ def convert(insts):
         out.append('  %s %s' % (mn, ops))
     return out, tmp0 + used_tmp
 
+GAP_RE = re.compile(r'v_mov_b32 (v\d+), (v\d+) sdwa\(0x([0-9a-f]+)((?: neg0| abs0)*)\)$')
+
+def fill_gaps(insts, rdnadis_path, bin_path):
+    """llvm-mc skips encodings it rejects (e.g. v_mov_b32_sdwa with neg): every instruction rdnadis
+    decodes at a pc the llvm listing does not have is translated from rdnadis's text."""
+    rd = []
+    for line in open(rdnadis_path):
+        m = re.match(r'^([0-9a-f]{6}): (.*)$', line.rstrip())
+        if m:
+            rd.append((int(m.group(1), 16), m.group(2)))
+    code = open(bin_path, 'rb').read()
+    rd_next = {rd[i][0]: (rd[i + 1][0] if i + 1 < len(rd) else None) for i in range(len(rd))}
+    rd_text = dict(rd)
+    out, pc = [], 0
+    for ins in insts:
+        while code[pc:pc + ins[2]] != ins[3]:
+            if pc not in rd_text:
+                raise SystemExit('listing and binary diverge at %#x' % pc)
+            t = rd_text[pc]
+            size = rd_next[pc] - pc
+            m = GAP_RE.match(t)
+            sel = m and int(m.group(3), 16)
+            # all selects DWORD (dst_sel 6, src0_sel 6), dst_unused pad
+            if not m or (sel >> 8) & 0xff != 0x06 or (sel >> 16) & 0x7 != 0x6:
+                raise SystemExit('llvm-mc skipped an instruction this script cannot translate: %#x %s' % (pc, t))
+            neg, ab = 'neg0' in m.group(4), 'abs0' in m.group(4)
+            if neg and ab:
+                op = ('v_or_b32_e32', '0x80000000')
+            elif neg:
+                op = ('v_xor_b32_e32', '0x80000000')
+            else:
+                op = ('v_and_b32_e32', '0x7fffffff')
+            out.append([op[0], '%s, %s, %s' % (m.group(1), op[1], m.group(2)), size, code[pc:pc + size]])
+            sys.stderr.write('gap %#x: %s -> %s %s\n' % (pc, t, op[0], out[-1][1]))
+            pc += size
+        out.append(ins)
+        pc += ins[2]
+    return out
+
 def main():
     insts = parse(sys.argv[1])
+    if len(sys.argv) > 2:
+        insts = fill_gaps(insts, sys.argv[2], sys.argv[3])
     out, nvgpr = convert(insts)
     print('// re-encoded from %s; VGPRs used: %d' % (sys.argv[1], nvgpr))
     print('\n'.join(out))

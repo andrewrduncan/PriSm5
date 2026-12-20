@@ -266,22 +266,30 @@ fn e1() -> Result<(), String> {
     }
     // 6. Guest memory as a memfd (today's runtime backing) through udmabuf, imported by libdrm only.
     {
+        // Measured 2026-12-20: a libdrm-only import is not resident for RADV's submissions (it is in
+        // no BO list and imports cannot be ALWAYS_VALID): the dispatch page-faults at the mapping and
+        // the kernel resets the ring. Off by default (E1_UDMA_LIBDRM_ONLY=1 runs it).
+        if std::env::var("E1_UDMA_LIBDRM_ONLY").ok().as_deref() == Some("1") {
         eprintln!("step: udmabuf create");
-        let (memfd, dbuf, cpu) = udmabuf(SZ)?;
-        eprintln!("step: amdgpu_bo_import");
-        let mut res = drm::BoImportResult { buf_handle: std::ptr::null_mut(), alloc_size: 0 };
-        let r = unsafe { (t.amd.drm.amdgpu_bo_import)(t.amd.dev, drm::HANDLE_DMA_BUF_FD, dbuf as u32, &mut res) };
-        if r != 0 {
-            return Err(format!("amdgpu_bo_import udmabuf {r}"));
-        }
-        let va = 0x10_0600_0000u64;
-        t.amd.map(res.buf_handle, 0, SZ, va, RW)?;
-        eprintln!("step: dispatch");
-        t.case("udmabuf(memfd) libdrm import @0x10_0600_0000", va, va + HALF, cpu as *mut u32, unsafe { cpu.add(HALF as usize) } as *mut u32, N);
-        t.amd.unmap(res.buf_handle, 0, SZ, va)?;
-        unsafe {
-            (t.amd.drm.amdgpu_bo_free)(res.buf_handle);
-            libc::close(dbuf);
+            let (memfd, dbuf, cpu) = udmabuf(SZ)?;
+            eprintln!("step: amdgpu_bo_import");
+            let mut res = drm::BoImportResult { buf_handle: std::ptr::null_mut(), alloc_size: 0 };
+            let r = unsafe { (t.amd.drm.amdgpu_bo_import)(t.amd.dev, drm::HANDLE_DMA_BUF_FD, dbuf as u32, &mut res) };
+            if r != 0 {
+                return Err(format!("amdgpu_bo_import udmabuf {r}"));
+            }
+            let va = 0x10_0600_0000u64;
+            t.amd.map(res.buf_handle, 0, SZ, va, RW)?;
+            eprintln!("step: dispatch");
+            t.case("udmabuf(memfd) libdrm import @0x10_0600_0000", va, va + HALF, cpu as *mut u32, unsafe { cpu.add(HALF as usize) } as *mut u32, N);
+            t.amd.unmap(res.buf_handle, 0, SZ, va)?;
+            unsafe {
+                (t.amd.drm.amdgpu_bo_free)(res.buf_handle);
+                libc::close(dbuf);
+            }
+        } else {
+            t.results.push(("udmabuf(memfd) libdrm-only import".into(), false, "not resident for RADV submits: GPU page fault + ring reset (2026-12-20 run), skipped".into()));
+            println!("FAIL (known, skipped) udmabuf(memfd) libdrm-only import: not resident for RADV's submits (page fault, ring reset)");
         }
         // 7. The same, with the dma-buf also imported into Vulkan first (RADV's BO list holds it);
         //    libdrm's import then returns RADV's amdgpu_bo.
@@ -300,7 +308,7 @@ fn e1() -> Result<(), String> {
         t.case(&format!("udmabuf(memfd) Vulkan+libdrm import (gem {gem}) @0x10_0700_0000"), va, va + HALF, cpu2 as *mut u32, unsafe { cpu2.add(HALF as usize) } as *mut u32, N);
         t.amd.unmap(res2.buf_handle, 0, SZ, va)?;
         unsafe {
-            libc::close(memfd);
+            // (the libdrm-only case closes its own memfd)
             libc::close(memfd2);
         }
     }

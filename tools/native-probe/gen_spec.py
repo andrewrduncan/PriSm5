@@ -73,7 +73,7 @@ def main():
         if v['base']:
             size = v['records'] * (v['stride'] if v['stride'] else 1)
             ranges.append((v['base'] & ~(PAGE - 1), (v['base'] + size + PAGE - 1) & ~(PAGE - 1), 'data'))
-    hc = words_of_enc(henc)
+    hc = open(henc, 'rb').read() if henc.endswith('.bin') else words_of_enc(henc)
     gc = guest_code(gbin)
     ranges.append((addr & ~(PAGE - 1), (addr + max(len(hc), len(gc)) + PAGE - 1) & ~(PAGE - 1), 'code'))
     # merge overlapping / adjacent ranges (code kept apart: it is mapped executable)

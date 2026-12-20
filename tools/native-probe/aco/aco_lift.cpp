@@ -1,0 +1,678 @@
+/*
+ * E3: ACO as the back end of the native re-encoder.
+ *
+ * aco_lift <gfx11|gfx1151|gfx12|gfx1201|gfx103> <in.s> <out.bin> [--keep-waits] [--no-delay-alu]
+ *
+ * Reads a guest compute program as llvm-mc text (after reencode.py's ISA-level rewrites: SDWA,
+ * v_mad/v_mac, labels), builds a post-RA aco::Program from it (one aco::Instruction per guest
+ * instruction, the guest's physical registers, the real CFG from its branches), drops the guest's
+ * waits and runs ACO's own back end for the host gfx level: insert_waitcnt, insert_NOPs,
+ * insert_delay_alu, form_hard_clauses, emit_program. Prints the result with aco_print_program and
+ * writes the code.
+ *
+ * Built inside the pinned Mesa tree (src/amd/compiler/native/), linked with libaco + libamd_common.
+ */
+#include "aco_builder.h"
+#include "aco_ir.h"
+#include "ac_gpu_info.h"
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace aco;
+
+namespace aco {
+void insert_waitcnt(Program* program);
+void insert_NOPs(Program* program);
+void insert_delay_alu(Program* program);
+void form_hard_clauses(Program* program);
+unsigned emit_program(Program* program, std::vector<uint32_t>& code,
+                      std::vector<struct aco_symbol>* symbols, bool append_endpgm);
+} // namespace aco
+
+static void
+die(const std::string& m)
+{
+   fprintf(stderr, "aco_lift: %s\n", m.c_str());
+   exit(1);
+}
+
+struct Line {
+   std::vector<std::string> labels;
+   std::string mn;
+   std::vector<std::string> ops;
+   std::vector<std::string> mods;
+};
+
+static std::string
+trim(const std::string& s)
+{
+   size_t a = s.find_first_not_of(" \t"), b = s.find_last_not_of(" \t\r\n");
+   return a == std::string::npos ? "" : s.substr(a, b - a + 1);
+}
+
+static std::vector<Line>
+read_listing(const char* path)
+{
+   std::ifstream f(path);
+   if (!f)
+      die(std::string("cannot read ") + path);
+   std::vector<Line> out;
+   std::vector<std::string> pending_label;
+   std::string s;
+   while (std::getline(f, s)) {
+      size_t c = s.find("//");
+      if (c != std::string::npos)
+         s = s.substr(0, c);
+      c = s.find(';');
+      if (c != std::string::npos)
+         s = s.substr(0, c);
+      s = trim(s);
+      if (s.empty())
+         continue;
+      if (s.back() == ':') {
+         pending_label.push_back(s.substr(0, s.size() - 1));
+         continue;
+      }
+      Line l;
+      l.labels = pending_label;
+      pending_label.clear();
+      size_t sp = s.find_first_of(" \t");
+      l.mn = s.substr(0, sp);
+      std::string rest = sp == std::string::npos ? "" : trim(s.substr(sp));
+      /* comma-separated operands; space-separated modifiers after the last one */
+      std::vector<std::string> parts;
+      std::string cur;
+      int depth = 0;
+      for (char ch : rest) {
+         if (ch == '[' || ch == '(')
+            depth++;
+         if (ch == ']' || ch == ')')
+            depth--;
+         if (ch == ',' && depth == 0) {
+            parts.push_back(trim(cur));
+            cur.clear();
+         } else {
+            cur += ch;
+         }
+      }
+      if (!trim(cur).empty())
+         parts.push_back(trim(cur));
+      if (!parts.empty()) {
+         std::istringstream ss(parts.back());
+         std::string tok, first;
+         ss >> first;
+         parts.back() = first;
+         while (ss >> tok)
+            l.mods.push_back(tok);
+         /* "s_endpgm" style mnemonics with modifiers only, e.g. "s_waitcnt vmcnt(0) lgkmcnt(0)" */
+      }
+      l.ops = parts;
+      out.push_back(l);
+   }
+   return out;
+}
+
+/* llvm (RDNA) mnemonic -> ACO opcode */
+static std::map<std::string, aco_opcode> opcode_by_name;
+
+static aco_opcode
+lookup(std::string mn, bool* vop3, bool* e32)
+{
+   *vop3 = false;
+   *e32 = false;
+   auto ends = [&](const char* suf) {
+      size_t n = strlen(suf);
+      return mn.size() > n && mn.compare(mn.size() - n, n, suf) == 0;
+   };
+   if (ends("_e64")) {
+      *vop3 = true;
+      mn.resize(mn.size() - 4);
+   } else if (ends("_e32")) {
+      *e32 = true;
+      mn.resize(mn.size() - 4);
+   }
+   static const std::map<std::string, std::string> alias = {
+      {"v_add_nc_u32", "v_add_u32"},         {"v_sub_nc_u32", "v_sub_u32"},
+      {"v_subrev_nc_u32", "v_subrev_u32"},   {"v_add_co_ci_u32", "v_addc_co_u32"},
+      {"v_sub_co_ci_u32", "v_subb_co_u32"},  {"v_subrev_co_ci_u32", "v_subbrev_co_u32"},
+      {"s_andn1_saveexec_b64", "s_andn1_saveexec_b64"},
+      {"s_and_not1_saveexec_b64", "s_andn2_saveexec_b64"},
+      {"s_and_not0_saveexec_b64", "s_andn1_saveexec_b64"},
+      {"s_and_not1_b64", "s_andn2_b64"},     {"s_and_not1_b32", "s_andn2_b32"},
+      {"s_load_b32", "s_load_dword"},        {"s_load_b64", "s_load_dwordx2"},
+      {"s_load_b128", "s_load_dwordx4"},     {"s_load_b256", "s_load_dwordx8"},
+   };
+   /* integer compares: llvm "ne" is ACO's "lg" */
+   for (const char* t : {"_ne_i", "_ne_u"}) {
+      size_t p = mn.find(t);
+      if (mn.rfind("v_cmp", 0) == 0 && p != std::string::npos)
+         mn.replace(p, 3, "_lg");
+   }
+   auto a = alias.find(mn);
+   if (a != alias.end())
+      mn = a->second;
+   auto it = opcode_by_name.find(mn);
+   if (it == opcode_by_name.end())
+      die("unknown opcode " + mn);
+   return it->second;
+}
+
+static bool
+parse_int(const std::string& t, int64_t* v)
+{
+   if (t.empty())
+      return false;
+   char* end;
+   long long x = strtoll(t.c_str(), &end, 0);
+   if (*end)
+      return false;
+   *v = x;
+   return true;
+}
+
+static bool
+parse_float_bits(const std::string& t, uint32_t* bits)
+{
+   static const std::map<std::string, uint32_t> fl = {
+      {"0.5", 0x3f000000},  {"-0.5", 0xbf000000}, {"1.0", 0x3f800000},  {"-1.0", 0xbf800000},
+      {"2.0", 0x40000000},  {"-2.0", 0xc0000000}, {"4.0", 0x40800000},  {"-4.0", 0xc0800000},
+      {"0.15915494", 0x3e22f983},
+   };
+   auto it = fl.find(t);
+   if (it == fl.end())
+      return false;
+   *bits = it->second;
+   return true;
+}
+
+struct RegTok {
+   PhysReg reg;
+   unsigned dwords;
+   bool vgpr;
+};
+
+static bool
+parse_reg(std::string t, RegTok* r)
+{
+   if (t == "vcc" || t == "vcc_lo") {
+      *r = {vcc, t == "vcc" ? 2u : 1u, false};
+      return true;
+   }
+   if (t == "vcc_hi") {
+      *r = {vcc_hi, 1, false};
+      return true;
+   }
+   if (t == "exec" || t == "exec_lo") {
+      *r = {exec, t == "exec" ? 2u : 1u, false};
+      return true;
+   }
+   if (t == "exec_hi") {
+      *r = {exec_hi, 1, false};
+      return true;
+   }
+   if (t == "m0") {
+      *r = {m0, 1, false};
+      return true;
+   }
+   if (t == "null") {
+      *r = {sgpr_null, 1, false};
+      return true;
+   }
+   if (t.size() < 2 || (t[0] != 's' && t[0] != 'v'))
+      return false;
+   bool v = t[0] == 'v';
+   unsigned lo, hi;
+   if (sscanf(t.c_str() + 1, "[%u:%u]", &lo, &hi) == 2) {
+   } else if (t[1] >= '0' && t[1] <= '9' && sscanf(t.c_str() + 1, "%u", &lo) == 1) {
+      hi = lo;
+      if (std::to_string(lo) != t.substr(1))
+         return false;
+   } else {
+      return false;
+   }
+   *r = {PhysReg{(v ? 256u : 0u) + lo}, hi - lo + 1, v};
+   return true;
+}
+
+static RegClass
+rc_of(const RegTok& r)
+{
+   return RegClass(r.vgpr ? RegType::vgpr : RegType::sgpr, r.dwords);
+}
+
+struct Mods {
+   bool neg = false, abs = false;
+};
+
+static std::string
+strip_mods(std::string t, Mods* m)
+{
+   /* llvm's function forms for modifiers on constants: neg(0), abs(...) */
+   if (t.rfind("neg(", 0) == 0 && t.back() == ')') {
+      m->neg = true;
+      t = t.substr(4, t.size() - 5);
+   }
+   if (t.rfind("abs(", 0) == 0 && t.back() == ')') {
+      m->abs = true;
+      t = t.substr(4, t.size() - 5);
+   }
+   if (!t.empty() && t[0] == '-' && t.size() > 1 && (t[1] == '|' || t[1] == 'v' || t[1] == 's')) {
+      m->neg = true;
+      t = t.substr(1);
+   }
+   if (t.size() > 2 && t.front() == '|' && t.back() == '|') {
+      m->abs = true;
+      t = t.substr(1, t.size() - 2);
+   }
+   return t;
+}
+
+/* An operand of `bytes` size (4 or 8) from a token: register or constant. */
+static Operand
+operand(const std::string& t, unsigned bytes, Mods* m)
+{
+   std::string s = strip_mods(t, m);
+   RegTok r;
+   if (parse_reg(s, &r))
+      return Operand(r.reg, rc_of(r));
+   int64_t v;
+   uint32_t bits;
+   if (parse_float_bits(s, &bits))
+      return bytes == 8 ? Operand::c64(bits) : Operand::c32(bits);
+   if (parse_int(s, &v))
+      return bytes == 8 ? Operand::c64((uint64_t)v) : Operand::c32((uint32_t)v);
+   die("bad operand " + t);
+   return Operand();
+}
+
+static Definition
+definition(const std::string& t)
+{
+   RegTok r;
+   if (!parse_reg(t, &r))
+      die("bad definition " + t);
+   return Definition(r.reg, rc_of(r));
+}
+
+static unsigned
+type_bytes(const aco_type& t, unsigned wave)
+{
+   if (t.base_type == aco_base_type_lanemask)
+      return wave / 8;
+   return std::max(4u, t.bytes());
+}
+
+int
+main(int argc, char** argv)
+{
+   if (argc < 4)
+      die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu]");
+   std::string target = argv[1];
+   bool keep_waits = false, delay_alu = true;
+   for (int i = 4; i < argc; i++) {
+      if (!strcmp(argv[i], "--keep-waits"))
+         keep_waits = true;
+      else if (!strcmp(argv[i], "--no-delay-alu"))
+         delay_alu = false;
+   }
+   amd_gfx_level gfx;
+   radeon_family fam;
+   if (target == "gfx103") {
+      gfx = GFX10_3, fam = CHIP_NAVI21;
+   } else if (target == "gfx11") {
+      gfx = GFX11, fam = CHIP_NAVI31;
+   } else if (target == "gfx1151") {
+      gfx = GFX11_5, fam = CHIP_STRIX_HALO;
+   } else if (target == "gfx12" || target == "gfx1201") {
+      gfx = GFX12, fam = CHIP_GFX1201;
+   } else {
+      die("unknown target " + target);
+   }
+
+   for (int i = 0; i < (int)aco_opcode::num_opcodes; i++) {
+      if (instr_info.name[i])
+         opcode_by_name[instr_info.name[i]] = (aco_opcode)i;
+   }
+
+   static radeon_info rad_info;
+   memset(&rad_info, 0, sizeof(rad_info));
+   rad_info.gfx_level = gfx;
+   rad_info.family = fam;
+   ac_fill_compiler_info(&rad_info, NULL, false);
+   aco_compiler_options options = {};
+   options.compiler_info = &rad_info.compiler_info;
+   options.family = fam;
+   options.gfx_level = gfx;
+   aco_shader_info info = {};
+   info.wave_size = 64;
+   ac_shader_config config = {};
+   std::unique_ptr<Program> program(new Program);
+   init_program(program.get(), compute_cs, &info, &options, &config);
+   program->workgroup_size = UINT_MAX;
+   calc_min_waves(program.get());
+   program->debug.func = nullptr;
+   program->debug.private_data = nullptr;
+   program->debug.output = stderr;
+
+   std::vector<Line> lines = read_listing(argv[2]);
+   /* drop guest waits (recomputed for the host) */
+   std::vector<Line> code;
+   unsigned dropped = 0;
+   for (Line& l : lines) {
+      bool wait = l.mn.rfind("s_waitcnt", 0) == 0 || l.mn.rfind("s_wait_", 0) == 0;
+      if (wait && !keep_waits) {
+         dropped++;
+         if (!l.labels.empty()) {
+            /* move the label to the next instruction */
+            Line nop = l;
+            nop.mn = "";
+            code.push_back(nop);
+         }
+         continue;
+      }
+      code.push_back(l);
+   }
+   /* fold label-only placeholders onto their successors */
+   for (size_t i = 0; i + 1 < code.size(); i++) {
+      if (code[i].mn.empty()) {
+         code[i + 1].labels.insert(code[i + 1].labels.end(), code[i].labels.begin(), code[i].labels.end());
+         code.erase(code.begin() + i);
+         i--;
+      }
+   }
+
+   /* blocks: leaders at labels, after branches and s_endpgm */
+   auto is_branch = [](const std::string& mn) {
+      return mn.rfind("s_cbranch_", 0) == 0 || mn == "s_branch";
+   };
+   std::vector<size_t> starts;
+   std::map<std::string, unsigned> label_block;
+   for (size_t i = 0; i < code.size(); i++) {
+      bool lead = i == 0 || !code[i].labels.empty() || is_branch(code[i - 1].mn) || code[i - 1].mn == "s_endpgm";
+      if (lead)
+         starts.push_back(i);
+      for (auto& lb : code[i].labels)
+         label_block[lb] = starts.size() - 1;
+   }
+   unsigned nblocks = starts.size();
+   for (unsigned b = 0; b < nblocks; b++) {
+      Block* block = program->create_and_insert_block();
+      block->kind = block_kind_uniform;
+      if (b == 0)
+         block->kind |= block_kind_top_level;
+   }
+   for (unsigned b = 0; b < nblocks; b++) {
+      Block& block = program->blocks[b];
+      size_t end = b + 1 < nblocks ? starts[b + 1] : code.size();
+      Builder bld(program.get(), &block);
+      for (size_t i = starts[b]; i < end; i++) {
+         Line& l = code[i];
+         if (l.mn == "s_endpgm") {
+            bld.sopp(aco_opcode::s_endpgm);
+            continue;
+         }
+         if (is_branch(l.mn)) {
+            auto t = label_block.find(l.ops.at(0));
+            if (t == label_block.end())
+               die("unknown label " + l.ops[0]);
+            unsigned target_b = t->second;
+            aco_opcode op = opcode_by_name.at(l.mn);
+            bld.sopp(op, target_b);
+            block.linear_succs.push_back(target_b);
+            if (l.mn != "s_branch" && b + 1 < nblocks)
+               block.linear_succs.push_back(b + 1);
+            if (target_b <= b) {
+               program->blocks[target_b].kind |= block_kind_loop_header;
+               block.kind |= block_kind_loop_latch;
+            }
+            continue;
+         }
+         bool vop3, e32;
+         aco_opcode op = lookup(l.mn, &vop3, &e32);
+         Format fmt = instr_info.format[(int)op];
+         if (vop3)
+            fmt = (fmt == Format::VOP3 || fmt == Format::VOP3P) ? fmt : asVOP3(fmt);
+         instr_class cls = instr_info.classes[(int)op];
+         (void)cls;
+         if (fmt == Format::SMEM) {
+            /* s_load_dwordxN sdst, sbase, offset   |   s_buffer_load sdst, srsrc, soffset|imm [offset:N] */
+            bool has_def = l.mn.find("load") != std::string::npos;
+            unsigned imm = 0;
+            for (auto& m : l.mods)
+               if (m.rfind("offset:", 0) == 0)
+                  imm = strtoul(m.c_str() + 7, nullptr, 0);
+            Mods mm;
+            std::vector<Operand> ops;
+            ops.push_back(operand(l.ops[1], 8, &mm));
+            Operand off = l.ops.size() > 2 ? operand(l.ops[2], 4, &mm) : Operand::zero();
+            if (off.isConstant()) {
+               ops.push_back(Operand::c32(off.constantValue() + imm));
+            } else if (imm) {
+               ops.push_back(Operand::c32(imm));
+               ops.push_back(off); /* SOFFSET */
+            } else {
+               ops.push_back(off);
+            }
+            Instruction* in = create_instruction(op, Format::SMEM, ops.size(), has_def ? 1 : 0);
+            for (unsigned k = 0; k < ops.size(); k++)
+               in->operands[k] = ops[k];
+            if (has_def)
+               in->definitions[0] = definition(l.ops[0]);
+            in->smem().sync = memory_sync_info(storage_buffer, semantic_none);
+            for (auto& m : l.mods)
+               if (m == "glc")
+                  in->smem().cache.value |= ac_glc;
+            block.instructions.emplace_back(in);
+            continue;
+         }
+         if (fmt == Format::MUBUF) {
+            /* vdata, vaddr|off, srsrc, soffset [idxen offen offset:N glc slc dlc] */
+            bool load = l.mn.find("load") != std::string::npos;
+            bool atomic = instr_info.is_atomic[(int)op];
+            bool glc = false, idxen = false, offen = false;
+            unsigned offset = 0;
+            for (auto& m : l.mods) {
+               if (m == "glc")
+                  glc = true;
+               else if (m == "idxen")
+                  idxen = true;
+               else if (m == "offen")
+                  offen = true;
+               else if (m.rfind("offset:", 0) == 0)
+                  offset = strtoul(m.c_str() + 7, nullptr, 0);
+            }
+            bool def = load || (atomic && glc);
+            Mods mm;
+            Instruction* in = create_instruction(op, Format::MUBUF, load ? 3 : 4, def ? 1 : 0);
+            in->operands[0] = operand(l.ops[2], 16, &mm);
+            in->operands[1] = l.ops[1] == "off" ? Operand(v1) : operand(l.ops[1], 4, &mm);
+            in->operands[2] = operand(l.ops[3], 4, &mm);
+            if (!load)
+               in->operands[3] = operand(l.ops[0], 4, &mm);
+            if (def)
+               in->definitions[0] = definition(l.ops[0]);
+            MUBUF_instruction& mb = in->mubuf();
+            mb.offset = offset;
+            mb.idxen = idxen;
+            mb.offen = offen;
+            mb.sync = memory_sync_info(storage_buffer, atomic ? semantic_atomicrmw : semantic_none);
+            if (glc)
+               mb.cache.value |= ac_glc;
+            block.instructions.emplace_back(in);
+            continue;
+         }
+         if (fmt == Format::SOPP) {
+            /* s_nop N, s_inst_prefetch/s_set_inst_prefetch_distance, s_sleep ... */
+            int64_t v = 0;
+            if (!l.ops.empty())
+               parse_int(l.ops[0], &v);
+            if (op == aco_opcode::s_inst_prefetch)
+               continue;
+            bld.sopp(op, (uint32_t)v);
+            continue;
+         }
+         if (fmt == Format::SOPK) {
+            /* s_movk_i32 sdst, imm | s_cmpk_* ssrc, imm */
+            int64_t v = 0;
+            parse_int(l.ops.back(), &v);
+            bool cmp = l.mn.rfind("s_cmpk", 0) == 0;
+            Instruction* in = create_instruction(op, Format::SOPK, cmp ? 1 : 0, cmp ? 1 : 1);
+            if (cmp) {
+               Mods mm;
+               in->operands[0] = operand(l.ops[0], 4, &mm);
+               in->definitions[0] = Definition(scc, s1);
+            } else {
+               in->definitions[0] = definition(l.ops[0]);
+            }
+            in->salu().imm = (uint32_t)v & 0xffff;
+            block.instructions.emplace_back(in);
+            continue;
+         }
+         /* SALU / VALU: the opcode table says which definitions and operands are implicit */
+         const aco_alu_opcode_info& ai = instr_info.alu_opcode_infos[(int)op];
+         unsigned nd = ai.num_defs, no = ai.num_operands;
+         Instruction* in = create_instruction(op, fmt, no, nd);
+         size_t tok = 0;
+         for (unsigned d = 0; d < nd; d++) {
+            switch (ai.def_fixed_reg[d]) {
+            case fixed_reg::fixed_exec: in->definitions[d] = Definition(exec, program->lane_mask); break;
+            case fixed_reg::fixed_scc: in->definitions[d] = Definition(scc, s1); break;
+            case fixed_reg::fixed_m0: in->definitions[d] = Definition(m0, s1); break;
+            default:
+               if (tok >= l.ops.size())
+                  die("missing definition: " + l.mn);
+               in->definitions[d] = definition(l.ops[tok++]);
+            }
+         }
+         bool valu = in->isVALU();
+         for (unsigned o = 0; o < no; o++) {
+            Mods mm;
+            switch (ai.op_fixed_reg[o]) {
+            case fixed_reg::fixed_exec: in->operands[o] = Operand(exec, program->lane_mask); break;
+            case fixed_reg::fixed_scc: in->operands[o] = Operand(scc, s1); break;
+            case fixed_reg::fixed_m0: in->operands[o] = Operand(m0, s1); break;
+            default:
+               if (tok >= l.ops.size())
+                  die("missing operand: " + l.mn);
+               in->operands[o] = operand(l.ops[tok++], type_bytes(ai.op_types[o], 64), &mm);
+               if (valu && (mm.neg || mm.abs)) {
+                  if (!in->isVOP3() && !in->isVOP3P())
+                     die("modifier needs VOP3: " + l.mn);
+                  in->valu().neg[o] = mm.neg;
+                  in->valu().abs[o] = mm.abs;
+               }
+            }
+         }
+         if (tok != l.ops.size())
+            die("operand count mismatch: " + l.mn + " (" + std::to_string(l.ops.size()) + " tokens)");
+         for (auto& m : l.mods) {
+            if (!valu)
+               die("modifier on SALU: " + l.mn + " " + m);
+            if (m == "clamp")
+               in->valu().clamp = true;
+            else if (m == "mul:2")
+               in->valu().omod = 1;
+            else if (m == "mul:4")
+               in->valu().omod = 2;
+            else if (m == "div:2")
+               in->valu().omod = 3;
+            else if (m.rfind("op_sel:[", 0) == 0 || m.rfind("op_sel_hi:[", 0) == 0) {
+               bool hi = m[6] == '_';
+               const char* p = strchr(m.c_str(), '[') + 1;
+               for (unsigned k = 0; *p && *p != ']'; k++) {
+                  int bit = *p - '0';
+                  if (in->isVOP3P() || op == aco_opcode::v_fma_mix_f32 || op == aco_opcode::v_fma_mixlo_f16 ||
+                      op == aco_opcode::v_fma_mixhi_f16) {
+                     if (hi)
+                        in->valu().opsel_hi[k] = bit;
+                     else
+                        in->valu().opsel_lo[k] = bit;
+                  } else if (!hi) {
+                     in->valu().opsel[k] = bit;
+                  }
+                  p += 2;
+               }
+            } else {
+               die("unknown modifier " + m + " on " + l.mn);
+            }
+         }
+         block.instructions.emplace_back(in);
+      }
+      bool falls = block.instructions.empty() ||
+                   (block.instructions.back()->opcode != aco_opcode::s_endpgm &&
+                    block.instructions.back()->opcode != aco_opcode::s_branch);
+      if (block.linear_succs.empty() && falls && b + 1 < nblocks)
+         block.linear_succs.push_back(b + 1);
+   }
+   for (unsigned b = 0; b < nblocks; b++) {
+      for (unsigned s : program->blocks[b].linear_succs) {
+         program->blocks[s].linear_preds.push_back(b);
+         program->blocks[s].logical_preds.push_back(b);
+         program->blocks[b].logical_succs.push_back(s);
+      }
+   }
+   for (Block& blk : program->blocks) {
+      std::sort(blk.linear_preds.begin(), blk.linear_preds.end());
+      std::sort(blk.logical_preds.begin(), blk.logical_preds.end());
+   }
+   /* max VGPR / SGPR for the config */
+   unsigned max_v = 0;
+   for (Block& blk : program->blocks)
+      for (auto& in : blk.instructions) {
+         for (auto& d : in->definitions)
+            if (d.physReg() >= 256)
+               max_v = std::max<unsigned>(max_v, d.physReg() - 256 + d.size());
+         for (auto& o : in->operands)
+            if (!o.isConstant() && !o.isUndefined() && o.physReg() >= 256)
+               max_v = std::max<unsigned>(max_v, o.physReg() - 256 + o.size());
+      }
+   program->config->num_vgprs = max_v;
+   program->config->num_sgprs = 106;
+
+   insert_waitcnt(program.get());
+   insert_NOPs(program.get());
+   if (program->gfx_level >= GFX11 && delay_alu)
+      insert_delay_alu(program.get());
+   if (program->gfx_level >= GFX10)
+      form_hard_clauses(program.get());
+
+   if (getenv("ACO_LIFT_PRINT"))
+      aco_print_program(program.get(), stdout);
+
+   std::vector<uint32_t> out;
+   unsigned exec_size = emit_program(program.get(), out, nullptr, false);
+   FILE* f = fopen(argv[3], "wb");
+   if (!f)
+      die("cannot write output");
+   fwrite(out.data(), 4, out.size(), f);
+   fclose(f);
+   /* statistics: instructions by kind */
+   unsigned waits = 0, nops = 0, delays = 0, clauses = 0, total = 0;
+   for (Block& blk : program->blocks)
+      for (auto& in : blk.instructions) {
+         total++;
+         std::string n = instr_info.name[(int)in->opcode];
+         if (n.rfind("s_waitcnt", 0) == 0 || n.rfind("s_wait_", 0) == 0)
+            waits++;
+         else if (n == "s_nop" || n == "s_waitcnt_depctr")
+            nops++;
+         else if (n == "s_delay_alu")
+            delays++;
+         else if (n == "s_clause")
+            clauses++;
+      }
+   fprintf(stderr,
+           "aco_lift %s: %zu guest instructions (%u guest waits dropped), %u blocks -> %u instructions: "
+           "%u waits, %u nops/depctr, %u delay_alu, %u clauses; %u bytes (exec %u)\n",
+           target.c_str(), code.size(), dropped, nblocks, total, waits, nops, delays, clauses,
+           (unsigned)out.size() * 4, exec_size * 4);
+   printf("vgprs %u\n", max_v);
+   return 0;
+}

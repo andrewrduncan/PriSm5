@@ -1,0 +1,11 @@
+
+# native-probe E3 (PriSm5): ACO back end over lifted guest code
+aco_lift = executable(
+  'aco_lift',
+  files('native/aco_lift.cpp'),
+  include_directories : [inc_include, inc_src, inc_amd, inc_amd_common],
+  link_with : [libamd_common],
+  dependencies : [idep_aco, idep_mesautil, idep_amd_generated_headers, idep_nir_headers, dep_thread],
+  cpp_args : [cpp_args_aco],
+  build_by_default : false,
+)
