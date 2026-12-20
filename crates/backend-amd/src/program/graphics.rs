@@ -365,6 +365,43 @@ pub fn relocate_gfx11_sampled_radv_depth_view(gfx: GfxLevel, view: RadvImageView
     relocate_radv_words(view, 65536, descriptor, base)
 }
 
+/// Read-only sampling of a gfx1151 RGBA16F colour image exported with the
+/// stock RADV single-plane, non-DCC 64KB_R_X DMA_BUF modifier. The caller
+/// proves the plane is at binding offset zero and the whole allocation is
+/// leased through retirement. No attachment feedback is permitted.
+pub fn relocate_gfx11_sampled_radv_colour_modifier_view(gfx: GfxLevel, view: RadvImageView<'_>, modifier: u64) -> Option<[u32; 8]> {
+    const CAPTURED_MODIFIER: u64 = 0x0200_0000_1860_1b04;
+    if gfx != GfxLevel::Gfx11_5 || modifier != CAPTURED_MODIFIER {
+        return None;
+    }
+    let words = |bytes: &[u8]| -> Option<[u32; 8]> {
+        let t = radv_texture_words(bytes)?;
+        // 16_16_16_16_FLOAT, single-layer 2D, SW_MODE 27, mip0.
+        if (t[1] >> 20) & 0xff != 57 || (t[1] >> 16) & 15 != 0
+            || t[3] & !0xfff != 0x91b00000 || t[4] != 0 || t[6] != 0
+        {
+            return None;
+        }
+        Some(t)
+    };
+    let descriptor = words(view.descriptor)?;
+    let base = words(view.allocation_descriptor)?;
+    // One mip/layer and identical format. A sampled component mapping may
+    // change the swizzle, but must describe the very same hardware layout.
+    if descriptor[1..3] != base[1..3] || descriptor[4..] != base[4..]
+        || base[3] & 0xfff != 0xfac
+    {
+        return None;
+    }
+    let width = ((base[1] >> 30) | ((base[2] & 0xfff) << 2)) + 1;
+    let height = ((base[2] >> 14) & 0x3fff) + 1;
+    let minimum = u64::from(width) * u64::from(height) * 8;
+    if view.size < minimum {
+        return None;
+    }
+    relocate_radv_words(view, 65536, descriptor, base)
+}
+
 fn relocate_radv_words(view: RadvImageView<'_>, min_alignment: u64, mut descriptor: [u32; 8], base: [u32; 8]) -> Option<[u32; 8]> {
     if view.alignment < min_alignment || !view.alignment.is_power_of_two()
         || view.va == 0 || view.va % view.alignment != 0 || !matches!(view.va >> 48, 0 | 0xffff)
@@ -484,6 +521,33 @@ mod tests {
         }
         expected[3] = base[3];
         assert_eq!(relocate_gfx11_sampled_radv_depth_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &base_bytes, ..view }), Some(expected));
+    }
+
+    #[test]
+    fn gfx11_sampled_colour_modifier_relocation_uses_actual_descriptor() {
+        let modifier = 0x0200_0000_1860_1b04;
+        // Actual 3840x2160 RGBA16F tiled DMA_BUF export.
+        let base = [0x01002000u32, 0xc3900080, 0x021bc3bf, 0x91b00fac, 0, 0x00400000, 0, 0];
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        let raw = bytes(base);
+        let view = RadvImageView { descriptor: &raw, allocation_descriptor: &raw, va: 0xffff8000_01000000, size: 66_846_720, alignment: 65536 };
+        let mut expected = base;
+        expected[0] = (view.va >> 8) as u32;
+        expected[1] = (expected[1] & !0xff) | ((view.va >> 40) as u32 & 0xff);
+        assert_eq!(relocate_gfx11_sampled_radv_colour_modifier_view(GfxLevel::Gfx11_5, view, modifier), Some(expected));
+        assert!(relocate_gfx11_sampled_radv_colour_modifier_view(GfxLevel::Gfx12, view, modifier).is_none());
+        assert!(relocate_gfx11_sampled_radv_colour_modifier_view(GfxLevel::Gfx11_5, view, 0).is_none());
+        assert!(relocate_gfx11_sampled_radv_colour_modifier_view(GfxLevel::Gfx11_5, view, modifier | (1 << 13)).is_none());
+        assert!(relocate_gfx11_sampled_radv_colour_modifier_view(GfxLevel::Gfx11_5, RadvImageView { size: 4096, ..view }, modifier).is_none());
+        for (word, bits) in [(0, 256), (1, 1 << 20), (2, 1), (3, 1 << 20), (3, 1 << 12), (4, 1), (6, 1 << 21), (7, 1)] {
+            let mut bad = base;
+            bad[word] ^= bits;
+            assert!(relocate_gfx11_sampled_radv_colour_modifier_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &bytes(bad), ..view }, modifier).is_none());
+        }
+        let mut swizzled = base;
+        swizzled[3] = 0x91b00924;
+        expected[3] = swizzled[3];
+        assert_eq!(relocate_gfx11_sampled_radv_colour_modifier_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &bytes(swizzled), ..view }, modifier), Some(expected));
     }
 
     #[test]
