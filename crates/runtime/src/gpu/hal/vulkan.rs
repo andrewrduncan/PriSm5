@@ -842,7 +842,7 @@ impl super::Backend for Vulkan {
     }
 }
 
-/// An image and its memory (from a slab, or an allocation of its own), within the budget gates.
+/// Host formats and dimensions with native sampled-view layout proof.
 #[cfg(target_os = "linux")]
 fn opaque_sample_format(format: Format, dim: super::ImageDim, layers: u32) -> bool {
     matches!(format, Format::BC1_RGBA_UNORM_BLOCK | Format::BC1_RGBA_SRGB_BLOCK)
@@ -866,6 +866,7 @@ fn opaque_sample_format_admission() {
     }
 }
 
+/// An image and its memory (from a slab, or an allocation of its own), within the budget gates.
 fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
     let c = crate::gpu::vk::ctx();
     let mut flags = if d.mutable_format { vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE } else { vk::ImageCreateFlags::empty() };
