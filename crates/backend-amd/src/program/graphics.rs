@@ -466,6 +466,36 @@ pub fn relocate_gfx12_sampled_radv_depth_view(view: RadvImageView<'_>) -> Option
 /// There is no separate metadata pointer: preserve the actual compression
 /// configuration and all view fields. Other GFX12 classes need their own proof.
 pub fn relocate_gfx12_sampled_radv_image_view(view: RadvImageView<'_>) -> Option<[u32; 8]> {
+    // Actual 2048x2048, twelve-mip material allocations calibrated by
+    // native sampling on gfx1201 (87ccc40b). Require the complete footprint.
+    let material = |bytes: &[u8]| -> Option<([u32; 8], u64)> {
+        let t = radv_descriptor_words(bytes)?;
+        let format = (t[1] >> 17) & 0xff;
+        let size = match format {
+            110 | 115 => 2_818_048,
+            113 | 114 | 117 | 121 | 122 => 5_636_096,
+            _ => return None,
+        };
+        if t[1] & 0xc001_ff00 != 0xc000_b000
+            || (t[1] >> 25) & 31 > 11
+            || t[2] != 0x01ff_c1ff
+            || t[3] & !0xfff != if format == 115 { 0x9235_8000 } else { 0x9035_8000 }
+            || t[4] != 0 || t[5] != 0x00400000 || t[6] != 0x00248000 || t[7] != 0
+        {
+            return None;
+        }
+        Some((t, size))
+    };
+    if let (Some((descriptor, size)), Some((base, base_size))) =
+        (material(view.descriptor), material(view.allocation_descriptor))
+    {
+        if size != base_size || view.size < size || (base[1] >> 25) & 31 != 0
+            || (descriptor[1] >> 17) & 0xff != (base[1] >> 17) & 0xff
+        {
+            return None;
+        }
+        return relocate_radv_words(view, 65536, descriptor, base);
+    }
     let words = |bytes: &[u8]| -> Option<[u32; 8]> {
         let t = radv_descriptor_words(bytes)?;
         // Proven actual hardware formats: BC1/BC4/BC7 2D SW1, and
@@ -695,6 +725,34 @@ mod tests {
         assert!(relocate_gfx12_sampled_radv_linear_colour_view(view, 1).is_none());
         assert!(relocate_gfx12_sampled_radv_linear_colour_view(RadvImageView { size: view.size - 1, ..view }, 0).is_none());
         assert!(relocate_gfx12_sampled_radv_image_view(view).is_none());
+    }
+
+    #[test]
+    fn gfx12_large_bc_material_requires_exact_footprint() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        for (format, word3, size) in [
+            (110, 0x90358fac, 2_818_048),
+            (115, 0x92358204, 2_818_048),
+            (113, 0x90358fac, 5_636_096),
+            (114, 0x90358fac, 5_636_096),
+            (117, 0x9035822c, 5_636_096),
+            (121, 0x90358fac, 5_636_096),
+            (122, 0x90358fac, 5_636_096),
+        ] {
+            let base = [0x01002000, 0xc000b080 | (format << 17), 0x01ffc1ff, word3, 0, 0x00400000, 0x00248000, 0];
+            let base_bytes = bytes(base);
+            for mip in [0, 3, 11] {
+                let mut descriptor = base;
+                descriptor[1] |= mip << 25;
+                let raw = bytes(descriptor);
+                let view = RadvImageView { descriptor: &raw, allocation_descriptor: &base_bytes, va: 0xffff8000_01000000, size, alignment: 65536 };
+                descriptor[0] = (view.va >> 8) as u32;
+                descriptor[1] = (descriptor[1] & !0xff) | ((view.va >> 40) as u32 & 0xff);
+                assert_eq!(relocate_gfx12_sampled_radv_image_view(view), Some(descriptor));
+                assert!(relocate_gfx12_sampled_radv_image_view(RadvImageView { size: size - 1, ..view }).is_none());
+                assert!(relocate_gfx12_sampled_radv_image_view(RadvImageView { alignment: 4096, ..view }).is_none());
+            }
+        }
     }
 
     #[test]
