@@ -12,9 +12,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let r = match args.get(1).map(|s| s.as_str()) {
         Some("e1") => e1(),
+        Some("e1-prt") => e1_prt(),
         Some("selftest") => selftest(),
         Some("e2") if args.len() >= 3 => e2::run(&args[2], args.get(3).and_then(|x| x.parse().ok()).unwrap_or(21)),
-        _ => Err("usage: native-probe e1 | e2 <spec.json> [reps]".into()),
+        _ => Err("usage: native-probe e1 | e1-prt | e2 <spec.json> [reps]".into()),
     };
     if let Err(e) = r {
         eprintln!("error: {e}");
@@ -328,6 +329,64 @@ fn e1() -> Result<(), String> {
     println!("final VM fault record: {:?}", t.amd.fault());
     println!("E1 {}: {} cases, {} failed", if fails == 0 { "PASS" } else { "FAIL" }, t.results.len(), fails);
     if fails == 0 { Ok(()) } else { Err(format!("{fails} E1 cases failed")) }
+}
+
+/// Sparse/null GPU VA followed by two REPLACE operations. A PRT read supplies zero,
+/// its store is discarded, and a later physical map at that VA must be visible to RADV.
+fn e1_prt() -> Result<(), String> {
+    let gpu = vk::Gpu::new()?;
+    println!("device: {} / {}", gpu.name, gpu.driver);
+    let k = gpu.kernel(E1_SPV, 24)?;
+    let (amd, _, _) = Amd::open(gpu.render_minor)?;
+    let mut t = E1 { gpu, k, amd, results: Vec::new(), seed: 1 };
+    let (source, dest) = (0x10_0900_0000u64, 0x10_0901_0000u64);
+    let size = 0x10000;
+    let words = (size / 4) as u32;
+    let (dst_bo, dst_cpu) = t.amd.alloc(size, drm::DOMAIN_GTT, drm::CREATE_VM_ALWAYS_VALID)?;
+    t.amd.map(dst_bo, 0, size, dest, RW)?;
+    let (src_bo, src_cpu) = t.amd.alloc(size, drm::DOMAIN_GTT, drm::CREATE_VM_ALWAYS_VALID)?;
+    let (null, va_op) = (std::ptr::null_mut(), t.amd.drm.amdgpu_bo_va_op_raw);
+    let dev = t.amd.dev;
+    let map = |bo: Bo, flags, op| {
+        let r = unsafe { va_op(dev, bo, 0, size, source, flags, op) };
+        if r == 0 { Ok(()) } else { Err(format!("PRT VA op {op} failed: {r}")) }
+    };
+    let prt_case = |name: &str, t: &E1| -> Result<(), String> {
+        let output = unsafe { std::slice::from_raw_parts_mut(dst_cpu as *mut u32, words as usize) };
+        output.fill(u32::MAX);
+        let fault = t.amd.fault();
+        let mut push = Vec::new();
+        push.extend_from_slice(&source.to_le_bytes());
+        push.extend_from_slice(&dest.to_le_bytes());
+        push.extend_from_slice(&words.to_le_bytes());
+        push.extend_from_slice(&3u32.to_le_bytes());
+        t.gpu.dispatch(&t.k, &push, words.div_ceil(64), 1)?;
+        let after = t.amd.fault();
+        if after.is_some() && after != fault {
+            return Err(format!("{name}: new VM fault {after:?}"));
+        }
+        if let Some((i, value)) = output.iter().enumerate().find(|(i, x)| **x != *i as u32) {
+            return Err(format!("{name}: expected zero read at word {i}, output {value:#x}"));
+        }
+        println!("PASS {name}: {words} PRT reads returned zero, no new VM fault");
+        Ok(())
+    };
+    map(null, drm::PAGE_PRT, drm::VA_OP_MAP)?;
+    prt_case("null page", &t)?;
+    // The preceding shader wrote to every PRT word. A second read must still get zero.
+    prt_case("null page after discarded writes", &t)?;
+    map(src_bo, RW, drm::VA_OP_REPLACE)?;
+    t.case("PRT replaced by physical BO", source, dest, src_cpu as *mut u32, dst_cpu as *mut u32, words)?;
+    map(null, drm::PAGE_PRT, drm::VA_OP_REPLACE)?;
+    prt_case("physical BO replaced by PRT", &t)?;
+    map(null, 0, drm::VA_OP_CLEAR)?;
+    t.amd.unmap(dst_bo, 0, size, dest)?;
+    unsafe {
+        (t.amd.drm.amdgpu_bo_free)(src_bo);
+        (t.amd.drm.amdgpu_bo_free)(dst_bo);
+    }
+    println!("E1 PRT PASS");
+    Ok(())
 }
 
 /// CPU-only checks of helpers the E2 reference (rdna::emu) gained here.
