@@ -318,4 +318,3 @@ fn mapped_over_gpu_writes(addr: u64, size: u64, direct: bool, off: u64) {
         );
     }
 }
-
