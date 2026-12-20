@@ -616,6 +616,22 @@ pub fn settled_gen(id: u32) -> Option<u32> {
     (!r.dirty && !r.gpu).then(|| r.generation.load(Ordering::Acquire))
 }
 
+/// A settled tracked version with every page actually write-protected. Used once
+/// before a complete native-sample upload, because a failed mprotect must not
+/// admit CPU writes that cannot be observed by the generation counter.
+#[cfg(target_os = "linux")]
+pub(super) fn armed_gen(id: u32) -> Option<u32> {
+    if !protected() { return None; }
+    let g = TRACK.lock();
+    let t = g.as_ref()?;
+    let r = t.regions.get(id as usize)?.as_ref()?;
+    if r.dirty || r.gpu { return None; }
+    let start = r.base & !(PAGE - 1);
+    let end = r.base.checked_add(r.size)?.next_multiple_of(PAGE);
+    if !(start..end).step_by(PAGE as usize).all(|p| t.pages.get(&p).is_some_and(|entry| entry.2)) { return None; }
+    Some(r.generation.load(Ordering::Acquire))
+}
+
 /// Region `id`'s generation (it moves whenever the region turns dirty or GPU-written).
 pub fn gen_of(id: u32) -> Option<&'static std::sync::atomic::AtomicU32> {
     TRACK.lock().as_ref().and_then(|t| t.regions.get(id as usize)).and_then(|r| r.as_ref()).map(|r| r.generation)

@@ -5155,7 +5155,7 @@ pub struct PreparedNativeSample {
 }
 
 /// Resolve the exact guest sampled view before sealing the translated batch. Callers must
-/// preserve the T#'s view dimension and any sampler LOD floor; unsupported aliases fail closed.
+/// preserve the T#'s view dimension; nonzero LOD floors and unsupported aliases fail closed.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<PreparedNativeSample> {
     use std::sync::atomic::Ordering;
@@ -5187,7 +5187,7 @@ pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<P
                 // A failed refresh can also consume dirty marks. Prove this generation with a
                 // complete upload while tracking is armed, once per changed source version.
                 super::track::rearm(region);
-                if super::track::settled_gen(region) != Some(generation) { return None; }
+                if super::track::armed_gen(region) != Some(generation) { return None; }
                 let (base, size) = im.upload(image, key, t).ok()?;
                 if base != key.base || size < span || super::track::settled_gen(region) != Some(generation) { return None; }
                 let img = im.map.get_mut(&key)?;
@@ -12358,7 +12358,7 @@ impl Images {
         let img = self.map.get_mut(&k).unwrap();
         img.source = None;
         img.source_gen = None;
-                img.native_source_gen = None;
+        img.native_source_gen = None;
         self.index_owned(k);
         self.keep_borrowed(&k);
         Ok(k)
