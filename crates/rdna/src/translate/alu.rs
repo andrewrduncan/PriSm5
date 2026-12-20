@@ -2024,12 +2024,14 @@ static NATIVE_FLOAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// arithmetic (with `set_native_f16`) is done on halves instead of on their f32 widening. Set by
 /// the runtime before translating.
 ///
-/// [`NATIVE_PARTS`] by default; `DS_TR_NATIVE_FLOAT` names other parts ([`Native`]'s bits; 0: none).
+/// [`NATIVE_PARTS_CONVERT`] by default; `DS_TR_NATIVE_FLOAT` names other parts ([`Native`]'s bits; 0: none, 511: without the conversions).
 /// Until 2026-12-17 only min, max and the f16 parts were on: the medians left a UE5 title's races
 /// black. Every one of these instructions needs its `NoContraction` (the end of the translation)
 /// and only the medians of halves may be AMD's trinary extension's (`trinary`, `native_med3`).
 pub fn set_native_float(on: bool) {
-    let parts = std::env::var("DS_TR_NATIVE_FLOAT").ok().and_then(|v| v.parse().ok()).unwrap_or(NATIVE_PARTS);
+    // (With the conversions since 2026-12-20, `Native::Convert`: exact since their
+    // `NoContraction`.)
+    let parts = std::env::var("DS_TR_NATIVE_FLOAT").ok().and_then(|v| v.parse().ok()).unwrap_or(NATIVE_PARTS_CONVERT);
     NATIVE_FLOAT.store(if on { parts } else { 0 }, std::sync::atomic::Ordering::Relaxed);
 }
 
