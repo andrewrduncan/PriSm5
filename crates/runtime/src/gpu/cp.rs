@@ -8074,6 +8074,10 @@ impl Cp {
                         &[(i, ..)] => super::exec::draw::color_surface(self, i).ok().flatten(),
                         _ => None,
                     };
+                    let depth_surface = if d.depth_target.is_some() { super::exec::draw::depth_surface(self) } else { None };
+                    if d.depth_target.is_some() && depth_surface.is_none() {
+                        return false;
+                    }
                     let t_path = std::time::Instant::now();
                     let Some(e) = self.exec.as_mut() else { return false };
                     d.queued = if crate::native_vm::gfx_shadow::queued_wanted() { e.seal_for_native() } else { None };
@@ -8085,6 +8089,15 @@ impl Cp {
                     let Ok(t) = super::images::prepare_native_dcc_target(&s) else { return false };
                     e.claim_meta(t.key, s.meta, s.clear);
                     d.meta_idle = e.meta_idle(s.meta) || s.meta == 0;
+                    // The depth target's own bookkeeping, as the translated draw does it; its
+                    // HTILE claim must be idle too (the native draw writes no HTILE).
+                    if let Some(z) = depth_surface {
+                        let Ok(t) = super::images::prepare_native_dcc_target(&z) else { return false };
+                        e.claim_meta(t.key, z.meta, z.clear);
+                        if z.meta != 0 && !e.meta_idle(z.meta) {
+                            return false;
+                        }
+                    }
                     let queued = d.queued.is_some();
                     let ok = crate::native_vm::gfx_shadow::replace(d);
                     crate::native_vm::gfx_shadow::note_path(t_path.elapsed(), queued, ok);

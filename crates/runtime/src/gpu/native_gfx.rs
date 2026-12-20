@@ -351,7 +351,20 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
                 &[(i, info, ..)] if info & (1 << 28) != 0 => (ctx(0x28C94 + 0x3C * i) as u64) << 8 | (ctx(0x28EA0 + 4 * i) as u64 & 0xFF) << 40,
                 _ => 0,
             };
-            let d = DrawIn { regs: words, es, ps, targets, depth, count: a.count, instances: a.instances, index, dcc_meta, meta_idle: false, samples: Vec::new(), sample_slots: Vec::new() };
+            // A native depth target (G4 depth, DS_NATIVE_GFX_DEPTH=1 until verified in a title): Z_32_FLOAT without a stencil plane, one layer and
+            // level, no clear, copy, resummarize or decompress (DB_RENDER_CONTROL [4:0], [12]).
+            static DEPTH_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let depth_on = *DEPTH_ON.get_or_init(|| std::env::var("DS_NATIVE_GFX_DEPTH").ok().as_deref() == Some("1"));
+            let depth_target = if depth && depth_on {
+                super::exec::draw::depth_surface(cp).filter(|s| {
+                    s.format == super::hal::Format::D32_SFLOAT && s.stencil_base == 0 && s.layers == 1 && s.levels == 1 && s.mip == 0 && s.slice == 0
+                        && db_render & 0x101f == 0 && s.planes[0].is_some()
+                }).map(|s| (s.base, s.width, s.height, s.planes[0].unwrap().sw))
+            } else {
+                None
+            };
+            let depth = depth && depth_target.is_none();
+            let d = DrawIn { regs: words, es, ps, targets, depth, depth_target, count: a.count, instances: a.instances, index, dcc_meta, meta_idle: false, samples: Vec::new(), sample_slots: Vec::new(), queued: None };
             drop(g);
             if replace() {
                 // Refuse known unsupported work before flushing Vulkan.

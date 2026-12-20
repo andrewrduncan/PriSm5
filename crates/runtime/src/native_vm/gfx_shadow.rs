@@ -47,6 +47,9 @@ pub struct DrawIn {
     pub targets: Vec<(u32, u32, u32, u64, u32)>,
     /// A bound depth or stencil plane has a test or clear enabled: replacement refuses it.
     pub depth: bool,
+    /// A depth target the native draw takes instead (base, width, height, guest SW_MODE):
+    /// Z_32_FLOAT, no stencil, one layer and level, no clear.
+    pub depth_target: Option<(u64, u32, u32, u32)>,
     pub count: u32,
     pub instances: u32,
     /// Index buffer address, size of one index (bytes), indices the buffer holds.
@@ -349,9 +352,16 @@ fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
 /// The draw's IB without its end label: CLEAR_STATE, preamble, converted guest state with the
 /// backend overlay, the draw packet, the colour flush.
 fn build(sh: &Shadow, d: &DrawIn, es: &Program, ps: &Program, targets: &[Option<ColorTarget>; 8]) -> Result<Ib, String> {
+    build_depth(sh, d, es, ps, targets, None)
+}
+
+fn build_depth(sh: &Shadow, d: &DrawIn, es: &Program, ps: &Program, targets: &[Option<ColorTarget>; 8], depth: Option<&reemit::DepthTarget>) -> Result<Ib, String> {
     let (mut s, report) = State::from_guest(d.regs.iter().copied());
     report.admit(&s)?;
     s.overlay(es, ps, targets);
+    if let Some(t) = depth {
+        s.depth(t);
+    }
     let mut ib = Ib::new(false);
     reemit::clear_state(&mut ib);
     preamble_gfx11(&mut ib, sh.code.va, sh.ring.va);
@@ -533,8 +543,26 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     }
     // SAFETY: CP sealed and flushed earlier Vulkan work, async work is refused
     // by export, and this guard prevents guest remapping through handback.
-    // The colour target and every sampled view in one lease.
-    let lease = unsafe { match d.queued { Some(point) => images::export_draw_queued(base, span, &d.samples, point), None => images::export_draw(base, span, &d.samples) } }.ok_or_else(|| format!("target {i} {base:#x}: no exportable image{}", if d.samples.is_empty() { String::new() } else { format!(" with {} sampled views", d.samples.len()) }))?;
+    // A depth target: its complete guest span, under the same mapping exclusion.
+    let depth_request = match d.depth_target {
+        Some((zbase, zw, zh, zsw)) => {
+            let zspan = tiling::layout(zsw, 2, zw, zh, 1, false).ok_or("guest depth tiling")?.size(1);
+            if mapping.phys_run(zbase, zspan).is_none() {
+                return Err("guest depth span is not mapped".into());
+            }
+            Some(images::NativeDepthRequest { depth_base: zbase, depth_span: zspan, stencil_base: 0, stencil_span: 0 })
+        }
+        None => None,
+    };
+    // The colour target, every sampled view and the depth target in one lease.
+    let lease = unsafe {
+        match (d.queued, depth_request) {
+            (Some(point), Some(z)) => images::export_draw_with_depth_queued(base, span, &d.samples, Some(z), point),
+            (Some(point), None) => images::export_draw_queued(base, span, &d.samples, point),
+            (None, Some(z)) => images::export_draw_with_depth(base, span, &d.samples, Some(z)),
+            (None, None) => images::export_draw(base, span, &d.samples),
+        }
+    }.ok_or_else(|| format!("target {i} {base:#x}: no exportable image{}{}", if d.samples.is_empty() { String::new() } else { format!(" with {} sampled views", d.samples.len()) }, if depth_request.is_some() { " with depth" } else { "" }))?;
     let prepare = || -> Result<_, String> {
         if lease.extent != [w, h, 1] || lease.mips != 1 || lease.layers != 1
             || lease.vk_format != hal::vulkan::format(format)
@@ -566,9 +594,28 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             let t = graphics::relocate_radv_image_view(gfx, view).ok_or_else(|| format!("table slot {slot}: RADV view descriptor not relocatable"))?;
             sh.table.write(slot as u64 * 32, &t.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
         }
+        // Depth: RADV's OPAQUE_FD depth image, plain 64KB_Z_X (the BO's own tiling metadata
+        // says so) with no stencil plane, at the guest's size.
+        let mut depth_target = None;
+        if let Some((_, zw, zh, _)) = d.depth_target {
+            let z = lease.depth.as_ref().ok_or("depth target not leased")?;
+            if z.vk_format != ash::vk::Format::D32_SFLOAT || z.extent != [zw, zh] || z.stencil_offset.is_some() {
+                return Err(format!("depth export {:?} {:?} does not match guest D32 {zw}x{zh}", z.vk_format, z.extent));
+            }
+            let zbuf = backend_amd::queue::ImportedBuf::import(&m.dev, z.backing.fd.as_raw_fd())?;
+            let (tiling_flags, _) = zbuf.metadata()?;
+            let need = (zw as u64).div_ceil(128) * (zh as u64).div_ceil(128) * 65536;
+            if tiling_flags & 0x1f != 24 || zbuf.size < need {
+                return Err(format!("depth BO tiling {tiling_flags:#x}, {} bytes (Z_X and {need} wanted)", zbuf.size));
+            }
+            depth_target = Some((reemit::DepthTarget { va: zbuf.va, stencil_va: None, z_format: 3, width: zw, height: zh }, zbuf));
+        }
         let mut targets = [None; 8];
         targets[i as usize] = Some(ColorTarget { va: buf.va + lease.backing.offset, attrib3: host_attrib3 });
-        let ib = build(sh, d, &es_p, &ps_p, &targets)?;
+        let ib = build_depth(sh, d, &es_p, &ps_p, &targets, depth_target.as_ref().map(|(t, _)| t))?;
+        if let Some((_, zbuf)) = depth_target {
+            sampled.push(zbuf); // (kept, listed and released with the sampled imports)
+        }
         Ok((buf, sync, sampled, ib, host_attrib3))
     };
     let (buf, sync, sampled, mut ib, host_attrib3) = match prepare() {
