@@ -692,3 +692,12 @@ pub fn status() -> String {
     let fixes = if runs.is_empty() { String::new() } else { format!("    title fixes: {}\n", runs.join(", ")) };
     fixes + &crate::cullread::status() + &crate::cpudraw::status() + &crate::jobidle::status() + &crate::gamestep::status() + &crate::camhook::status() + &crate::bench::status() + &crate::vgdiag::status() + &crate::dispmode::status()
 }
+
+guest! {
+/// The native build's form of `cmesh_unload_code` (a translation patch's hook): the component
+/// in rcx loses its slot index.
+pub extern "sysv64" fn cmesh_unload_hook(regs: *const u64, _arg: u32) {
+    let rcx = unsafe { *regs.add(1) };
+    unsafe { ((rcx + 0x33C) as *mut u32).write_volatile(u32::MAX) };
+}
+}

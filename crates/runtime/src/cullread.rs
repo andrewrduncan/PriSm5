@@ -888,3 +888,12 @@ pub extern "sysv64" fn read_hook(regs: *const u64, _arg: u32) {
     s[i].3 += held as u64;
 }
 }
+
+guest! {
+/// The native build's form of `hold_code` (a translation patch's hook before the read): the
+/// wait for the GPU's writes of the array (`read_wait`), then the hold (`read_hook`).
+pub extern "sysv64" fn hold_hook(regs: *const u64, arg: u32) {
+    read_wait(unsafe { *regs.add(10) });
+    read_hook(regs, arg);
+}
+}
