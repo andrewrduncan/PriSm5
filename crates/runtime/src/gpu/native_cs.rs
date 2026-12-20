@@ -11,8 +11,121 @@ use std::collections::HashMap;
 
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| matches!(std::env::var("DS_NATIVE_COMPUTE").ok().as_deref(), Some("census")))
+    *ON.get_or_init(|| matches!(std::env::var("DS_NATIVE_COMPUTE").ok().as_deref(), Some("census" | "replace")))
 }
+
+/// G4c (`DS_NATIVE_COMPUTE=replace`, with `DS_NATIVE_VM=1`): admitted dispatches run natively
+/// instead of translated (`native_vm::cs_native`).
+pub fn replace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_COMPUTE").ok().as_deref() == Some("replace"))
+}
+
+/// An admitted dispatch with its dispatch-time descriptor snapshots and declared ranges.
+pub struct CsIn {
+    pub code_base: u64,
+    pub rsrc1: u32,
+    pub rsrc2: u32,
+    pub wave: u8,
+    pub words: std::sync::Arc<Vec<u32>>,
+    pub user: Vec<u32>,
+    pub buffers: Vec<Option<[u32; 4]>>,
+    pub threads: [u32; 3],
+    pub groups: [u32; 3],
+    pub initiator: u32,
+    /// Byte ranges written (the write set) and read.
+    pub writes: Vec<(u64, u64)>,
+    pub reads: Vec<(u64, u64)>,
+}
+
+/// The largest buffer range a replaced dispatch may declare.
+const RANGE_MAX: u64 = 256 << 20;
+
+/// A V#'s byte range: base, and num_records bytes (stride 0) or records (stride bytes each).
+fn vsharp_range(v: &[u32; 4]) -> Result<(u64, u64), &'static str> {
+    let base = v[0] as u64 | (v[1] as u64 & 0xFFFF) << 32;
+    let stride = (v[1] >> 16) & 0x3FFF;
+    if v[3] & (1 << 23) != 0 {
+        return Err("V# ADD_TID");
+    }
+    let n = v[2] as u64;
+    let size = if stride == 0 { n } else { n * stride as u64 };
+    if base == 0 || size == 0 {
+        return Err("V# empty");
+    }
+    if size > RANGE_MAX {
+        return Err("V# range over 256 MiB");
+    }
+    Ok((base, size))
+}
+
+/// The replacement candidate for the dispatch the registers describe, or why not (None: not
+/// admitted by the census class at all).
+pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Result<CsIn, &'static str>> {
+    let sh = |a: u32| cp.reg(Space::Sh, (a - 0xB000) / 4);
+    let code_base = (sh(0xB830) as u64) << 8 | (sh(0xB834) as u64 & 0xFF) << 40;
+    let (rsrc1, rsrc2) = (sh(0xB848), sh(0xB84C));
+    let wave = if initiator & 0x8000 != 0 { 32 } else { 64 };
+    {
+        let g = CENSUS.lock();
+        if !matches!(g.as_ref()?.verdicts.get(&(code_base, rsrc1, rsrc2, wave)), Some(Ok(()))) {
+            return None;
+        }
+    }
+    Some(prepare_admitted(cp, code_base, rsrc1, rsrc2, wave, groups, initiator))
+}
+
+fn prepare_admitted(cp: &Cp, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8, groups: [u32; 3], initiator: u32) -> Result<CsIn, &'static str> {
+    let sh = |a: u32| cp.reg(Space::Sh, (a - 0xB000) / 4);
+    // COMPUTE_START_X/Y/Z: a dispatch offset is not re-emitted.
+    if sh(0xB804) | sh(0xB808) | sh(0xB80C) != 0 {
+        return Err("dispatch start offset");
+    }
+    let words = {
+        let mut g = WORDS.lock();
+        let m = g.get_or_insert_with(Default::default);
+        match m.get(&code_base) {
+            Some(w) => w.clone(),
+            None => {
+                let size = crate::hle::libs::agc::shader_code_size(code_base).unwrap_or_else(|| super::capture::scan_to_endpgm(code_base));
+                if size == 0 || !super::cp::guest_readable(code_base, size as u64) {
+                    return Err("program code not readable");
+                }
+                let b = unsafe { std::slice::from_raw_parts(code_base as *const u8, size & !3) };
+                let w = std::sync::Arc::new(b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>());
+                m.insert(code_base, w.clone());
+                w
+            }
+        }
+    };
+    let n_user = ((rsrc2 >> 1) & 31) as usize;
+    let user: Vec<u32> = (0..n_user as u32).map(|i| sh(0xB900 + 4 * i)).collect();
+    let plan = ComputePlan::new(&words, ComputeLaunch { code_base, rsrc1, rsrc2, wave, host: NativeGfx::Gfx11 }).map_err(|_| "plan")?;
+    let resources = &plan.resources().resources;
+    let mut buffers = vec![None; resources.len()];
+    let (mut writes, mut reads) = (Vec::new(), Vec::new());
+    for (i, r) in resources.iter().enumerate() {
+        if r.kind != ResKind::Buffer {
+            return Err("not a buffer");
+        }
+        let d: Vec<u32> = r.dwords.iter().map(|p| super::native_gfx::word(p, &user, code_base)).collect::<Option<_>>().ok_or("V# not resolvable")?;
+        let v: [u32; 4] = d.try_into().map_err(|_| "V# size")?;
+        let range = vsharp_range(&v)?;
+        if !super::cp::guest_readable(range.0, range.1) {
+            return Err("buffer range not guest memory");
+        }
+        if r.written {
+            writes.push(range);
+        } else {
+            reads.push(range);
+        }
+        buffers[i] = Some(v);
+    }
+    let threads = [sh(0xB81C), sh(0xB820), sh(0xB824)];
+    Ok(CsIn { code_base, rsrc1, rsrc2, wave, words, user, buffers, threads, groups, initiator, writes, reads })
+}
+
+static WORDS: parking_lot::Mutex<Option<HashMap<u64, std::sync::Arc<Vec<u32>>>>> = parking_lot::Mutex::new(None);
 
 #[derive(Default)]
 struct Census {

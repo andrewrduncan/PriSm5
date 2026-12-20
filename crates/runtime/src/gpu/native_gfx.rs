@@ -90,7 +90,7 @@ fn ptr(p: &Ptr, user: &[u32], code_base: u64) -> Option<u64> {
 
 /// A descriptor dword at the draw; None for provenances the census does not evaluate (tables,
 /// computed values): the preparation then has no proof for that resource and says so.
-fn word(p: &Prov, user: &[u32], code_base: u64) -> Option<u32> {
+pub(crate) fn word(p: &Prov, user: &[u32], code_base: u64) -> Option<u32> {
     match p {
         Prov::Const(c) => Some(*c),
         Prov::User(i) => user.get(*i as usize).copied(),

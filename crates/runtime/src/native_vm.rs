@@ -20,6 +20,7 @@ use std::sync::{Arc, OnceLock};
 
 mod e2_prepare;
 pub mod gfx_shadow;
+pub mod cs_native;
 
 struct Mirror {
     vm: VmManager,

@@ -6575,7 +6575,42 @@ impl Cp {
         if super::native_cs::on() {
             super::native_cs::dispatch(self, initiator);
         }
+        // G4c: an admitted dispatch runs natively after the translated queue's earlier work
+        // completed; its declared write set is noted as GPU-written (stale CPU-side copies
+        // drop). Verify runs both and compares.
+        #[cfg(target_os = "linux")]
+        let mut verify = None;
+        #[cfg(target_os = "linux")]
+        if super::native_cs::replace() && crate::native_vm::cs_native::wanted() {
+            if let Some(Ok(d)) = super::native_cs::prepare(self, groups, initiator) {
+                e.flush();
+                match crate::native_vm::cs_native::run(&d) {
+                    Ok(None) => {
+                        for &(a, n) in &d.writes {
+                            e.note_write(a, n);
+                        }
+                        if !super::resident::mirror_mode() {
+                            let mut r = super::ranges::Ranges::default();
+                            for &(a, n) in &d.writes {
+                                r.insert(a, n);
+                            }
+                            super::resident::gpu_wrote(&r);
+                        }
+                        self.exec = Some(e);
+                        self.split_if_due();
+                        return;
+                    }
+                    Ok(Some(v)) => verify = Some(v),
+                    Err(_) => {}
+                }
+            }
+        }
         e.dispatch(self, groups, initiator);
+        #[cfg(target_os = "linux")]
+        if let Some(v) = verify {
+            e.flush();
+            v.compare();
+        }
         self.exec = Some(e);
         self.split_if_due();
     }
