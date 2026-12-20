@@ -264,4 +264,3 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, name: &str) {
         }
     }
 }
-
