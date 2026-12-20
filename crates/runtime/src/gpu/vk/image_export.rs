@@ -234,15 +234,15 @@ pub fn sampled_backing(c: &Ctx, memory: Mem) -> Option<SampledBacking> {
 /// exportable render target; retain the originating non-DCC modifier.
 pub fn sampled_colour_backing(c: &Ctx, image: vk::Image, memory: Mem, width: u32, height: u32) -> Option<SampledBacking> {
     let alignment = memory.export_alignment();
-    if !c.gfx11_image_export || alignment < 256 || !alignment.is_power_of_two() || memory.offset != 0 || memory.slab().is_some() { return None; }
+    if !(c.gfx11_image_export || c.sampled_export_gfx12 && c.sampled_export_size != 0) || alignment < 256 || !alignment.is_power_of_two() || memory.offset != 0 || memory.slab().is_some() { return None; }
     let backing = backing(c, image, memory)?;
     if backing.offset != 0 || priority(backing.modifier, 1).is_none() { return None; }
     if backing.modifier == 0 {
-        // Calibrated GFX11 linear RGBA16F class: no pitch override, padding or
-        // metadata. The native consumer separately checks the actual T#.
+        // Calibrated gfx1151/gfx1201 linear RGBA16F class: tight rows and
+        // whole allocation. The native consumer checks the actual T#.
         if [width, height] != [1920, 540] || backing.row_pitch != u64::from(width) * 8
             || backing.size != backing.row_pitch.checked_mul(u64::from(height))? { return None; }
-    } else if alignment < 4096 { return None; }
+    } else if !c.gfx11_image_export || alignment < 4096 { return None; }
     Some(SampledBacking { fd: backing.fd, size: backing.size, alignment, id: backing.id, modifier: Some(backing.modifier) })
 }
 
