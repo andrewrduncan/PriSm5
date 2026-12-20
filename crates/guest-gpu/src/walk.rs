@@ -288,12 +288,10 @@ impl Walk {
                 return Go::Next;
             }
             Op::Wait(w) if w.at.compares_memory() => {
-                let label = Range { start: w.at.address, bytes: if w.at.wide { 8 } else { 4 } };
-                if self.writes_open(label) {
-                    self.seal(host, Seal::Wait);
-                }
+                // Satisfaction can come from another queue's submitted promise. Submit earlier
+                // work first so the promise orders only work after this wait, never its writers.
+                self.seal(host, Seal::Wait);
                 if !host.passes(&w) {
-                    self.seal(host, Seal::Wait);
                     return Go::Stop(Stop::Wait(w));
                 }
             }
@@ -588,18 +586,18 @@ mod tests {
     }
 
     #[test]
-    fn a_met_wait_stays_in_its_list_and_an_unmet_one_ends_it() {
+    fn each_wait_seals_prior_work_before_testing() {
         let (mut w, mut h) = (walk(), Fake::default());
         h.put(DATA, &[1]);
         start(&mut w, &mut h, &[draw(), wait(DATA, 1), draw(), wait(DATA + 4, 5), draw()]);
         assert!(matches!(w.run(&mut h), Walked::Stopped(Stop::Wait(_))));
-        assert_eq!(h.seals(), [(3, Seal::Wait)]);
+        assert_eq!(h.seals(), [(1, Seal::Wait), (2, Seal::Wait)]);
         // (Still unmet: nothing more is submitted.)
         assert!(matches!(w.run(&mut h), Walked::Stopped(Stop::Wait(_))));
         h.put(DATA + 4, &[5]);
         assert_eq!(w.run(&mut h), Walked::Done);
-        assert_eq!(h.seals(), [(3, Seal::Wait), (2, Seal::BufferEnd)]);
-        assert!(matches!(h.lists[1].0.work()[0].node.op, Op::Wait(_)));
+        assert_eq!(h.seals(), [(1, Seal::Wait), (2, Seal::Wait), (2, Seal::BufferEnd)]);
+        assert!(matches!(h.lists[2].0.work()[0].node.op, Op::Wait(_)));
     }
 
     /// The label holds the value waited for already, but the list before the wait writes it again:
@@ -611,7 +609,7 @@ mod tests {
         // (The second wait is not: that write is in a list before.)
         start(&mut w, &mut h, &[draw(), release(DATA, 1, 0), wait(DATA, 1), draw(), wait(DATA, 1)]);
         assert_eq!(w.run(&mut h), Walked::Done);
-        assert_eq!(h.seals(), [(2, Seal::Wait), (3, Seal::BufferEnd)]);
+        assert_eq!(h.seals(), [(2, Seal::Wait), (2, Seal::Wait), (1, Seal::BufferEnd)]);
     }
 
     #[test]

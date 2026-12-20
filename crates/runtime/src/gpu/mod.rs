@@ -14,6 +14,7 @@ pub mod capture;
 pub mod nan_probe;
 pub mod planes;
 pub mod cp;
+pub mod front;
 pub mod ircheck;
 pub mod labelhold;
 pub mod pace;
@@ -3785,6 +3786,9 @@ fn worker(q: &'static Queue, name: &str) {
     crate::log::set_thread_name(name);
     q.tid.store(unsafe { crate::platform::os::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
     crate::exception::arm_watch_current_thread(false);
+    if front::on() {
+        return walk_worker(q, name);
+    }
     let mut cp = cp::Cp::new(name, q.id != GFX);
     if q.id == GFX {
         forward::enable_here();
@@ -3934,6 +3938,46 @@ fn worker(q: &'static Queue, name: &str) {
         if trace_submit() {
             crate::info!("submit trace: queue {:#x} #{d} completed ({} ms after submission)", q.id, batch.at.elapsed().as_millis());
         }
+    }
+}
+
+/// The queue's thread on the front end's own path (`front`).
+fn walk_worker(q: &'static Queue, name: &str) {
+    if q.id == GFX {
+        prio::set_main();
+    } else {
+        prio::set_compute(q.id);
+    }
+    let mut front = front::Front::new(name);
+    loop {
+        prio::apply();
+        let batch = {
+            let mut g = q.pending.lock();
+            loop {
+                match g.pop_front() {
+                    Some(b) => break b,
+                    None => q.cv.wait(&mut g),
+                }
+            }
+        };
+        match batch.ctl {
+            Some(Ctl::Finish) => front.finish(),
+            Some(c) => crate::error!("gpu[{name}]: {c:?}: frame replay needs the immediate path (DS_WORK_LISTS=0)"),
+            None => {
+                if q.id == GFX {
+                    pace::started(batch.at.elapsed());
+                }
+                if !batch.bufs.iter().all(|&(address, words)| front.run(address, words)) {
+                    return;
+                }
+                if throttle() || waits_for_completion(&batch.bufs) {
+                    front.finish();
+                }
+            }
+        }
+        let _g = q.pending.lock();
+        q.done.fetch_add(1, Ordering::SeqCst);
+        q.done_cv.notify_all();
     }
 }
 
@@ -4785,6 +4829,9 @@ pub fn status_ex(with_stacks: bool) -> String {
         )
     ));
     s.push_str(&format!("    {}\n", throttle_status()));
+    if front::on() {
+        s.push_str(&format!("    {}\n", front::status()));
+    }
     s.push_str(&snap_line());
     s.push_str(&pm4_census_line());
     backend::active().status(&mut s);

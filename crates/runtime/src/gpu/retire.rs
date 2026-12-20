@@ -159,6 +159,9 @@ mod tests {
         assert!(r.waiting.lock().is_empty());
         r.reached(q, 1);
         assert_eq!(of(q.0).len(), 2, "an item happens once");
+        let n = r.item(q, Effect::Interrupt { context: 4 }).into_sequence();
+        r.reached(q, n);
+        assert_eq!(of(q.0).last(), Some(&Effect::Interrupt { context: 4 }));
     }
 
     #[test]

@@ -91,6 +91,8 @@ pub struct Caps {
     pub gfx_level: Option<u32>,
     pub profile: String,
     pub available: bool,
+    /// `submit` and `satisfied` are there: the front end may run on work lists.
+    pub work_lists: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
