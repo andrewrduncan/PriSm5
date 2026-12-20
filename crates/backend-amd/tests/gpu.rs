@@ -1882,3 +1882,82 @@ fn compute_host_image_table_remaps_workgroup_inputs() {
     assert_eq!(actual, expected.as_slice());
     eprintln!("compute host image table: all {} bytes exact, 4096 unique pixels", expected.len());
 }
+
+#[test]
+#[ignore = "GPU: GFX1201 converted state; run only after stock captured draw and reviewed state preflight"]
+fn gfx12_des_draw_8917_reemit() {
+    use backend_amd::pm4::{gfx::{attr_ring_descriptor, preamble_gfx12, flush_cb_gfx12, GFX12_RING_BYTES},
+        gfx12_state::{preallocated_state, LinearColor}, reemit::{self, Program}};
+    let es = std::fs::read(std::env::var("DES8917_ES").expect("exact ES file")).unwrap();
+    let ps = std::fs::read(std::env::var("DES8917_PS").expect("exact PS file")).unwrap();
+    assert_eq!(es.len(), 280);
+    assert_eq!(ps.len(), 412);
+    let reference = std::fs::read(std::env::var("DES8917_REF").expect("rig Vulkan reference")).unwrap();
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    assert!(dev.info.gfx.is_some_and(|g| g.is_gfx12()));
+    let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
+    code.write(0, &es);
+    code.write(es.len() as u64, &[0x00, 0x00, 0x9f, 0xbf].repeat(64));
+    code.write(0x2000, &ps);
+    code.write(0x2000 + ps.len() as u64, &[0x00, 0x00, 0x9f, 0xbf].repeat(64));
+    let ring = GpuBuf::new(&dev, GFX12_RING_BYTES, false, false).unwrap();
+    let table = code.va + 0x8000;
+    let mut ring_desc = attr_ring_descriptor(ring.va, 0xa80000);
+    code.write(0x80a0, &ring_desc.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+    ring_desc[1] |= 16 << 16;
+    let pixels = 1920 * 540;
+    let rt_bytes = pixels * 8;
+    assert_eq!(reference.len(), rt_bytes);
+    let rt = GpuBuf::new(&dev, rt_bytes as u64 + (64 << 10), false, false).unwrap();
+    let sentinel = [0x00u8, 0x3c, 0x00, 0x40, 0x00, 0x42, 0x00, 0x44];
+    rt.write(0, &sentinel.repeat(pixels));
+    let mem = Arc::new(Memfd::new(4 * MB));
+    let vm = VmManager::new(dev.clone(), mem.clone(), GUEST).expect("guest VM");
+    let inputs: [(u64, &str); 3] = [
+        (0x4c7f642a0, "000080bf610b363f00000000000080bf0000803f00000000333337bf610b363f00000000333337bf0000803f00000000333337bf610b363f00000000000080bf0000803f00000000"),
+        (0x4c7f642f0, "000000000000000000000000000000000000000000000000"),
+        (0x30ec7ff90, "0000803f000000000000000000000000"),
+    ];
+    let mut mapped = Vec::new();
+    for (va, hex) in inputs {
+        let page = va & !0xffff;
+        let base = if let Some(i) = mapped.iter().position(|&p| p == page) {
+            i as u64 * 0x10000
+        } else {
+            let off = mapped.len() as u64 * 0x10000;
+            vm.mapped(page, 0x10000, Some((Section(0), off)), || TicketSet::EMPTY);
+            mapped.push(page);
+            off
+        };
+        let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i+2], 16).unwrap()).collect();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mem.cpu.add((base + va - page) as usize), bytes.len()) };
+    }
+    let es_user = [3354804896, 786436, 3072, 304044, 3354804976, 262148, 3072, 233388,
+        ring_desc[0], ring_desc[1], ring_desc[2], ring_desc[3]];
+    let ps_user = [247988112, 1048579, 1, 319404];
+    let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).expect("gfx queue");
+    let mut packets = ib(&dev);
+    let guest = reemit::parse_regset(include_str!("data/des-2809-regset15.txt"), 15).unwrap();
+    let target = LinearColor { va: rt.va, width: 1920, height: 540 };
+    let es_program = Program { va: code.va, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: es_user.to_vec() };
+    let ps_program = Program { va: code.va + 0x2000, rsrc1: 0x022c_0001, rsrc2: 8, user: ps_user.to_vec() };
+    let state = preallocated_state(&guest, target, &es_program, &ps_program, es.len() as u32, ps.len() as u32, 6).unwrap();
+    preamble_gfx12(&mut packets, code.va, table, ring.va);
+    state.emit(&mut packets);
+    packets.draw_auto(6, 1);
+    flush_cb_gfx12(&mut packets);
+    let label = rt.va + rt_bytes as u64;
+    packets.release(label, Some(1), false, true);
+    let ticket = vm.with_bo_list(|| {}, |l| q.submit(&mut packets, &[], l)).unwrap().expect("submit");
+    assert!(q.wait(ticket.seq, Duration::from_secs(5)).unwrap(), "draw did not complete");
+    assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
+    assert_eq!(rt.read_u64(rt_bytes as u64) as u32, 1);
+    let got = unsafe { std::slice::from_raw_parts(rt.cpu, rt_bytes) };
+    if let Ok(path) = std::env::var("DES8917_ACTUAL") {
+        std::fs::write(path, got).expect("raw result");
+    }
+    let differs = got.iter().zip(&reference).filter(|(a,b)| a != b).count();
+    eprintln!("GFX1201 captured DeS8917: {differs}/{} bytes differ from stock Vulkan", got.len());
+    assert_eq!(differs, 0);
+}

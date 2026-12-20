@@ -546,6 +546,14 @@ mod tests {
         assert_eq!(state.regs[&0x28208], 0x021b_077f);
         assert_eq!(state.regs[&0xb220], 0x027f_0bff);
         assert_eq!(state.regs[&0xb01c], 0x0005_07ff);
+        if let Ok(path) = std::env::var("GFX12_STATE_DUMP") {
+            let mut ib = super::super::Ib::new(true);
+            super::super::gfx::preamble_gfx12(&mut ib, es.va, 0xffff_8001_0001_5000, 0xffff_8000_0020_0000);
+            state.emit(&mut ib);
+            ib.draw_auto(6, 1);
+            super::super::gfx::flush_cb_gfx12(&mut ib);
+            std::fs::write(path, ib.w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        }
         assert_eq!(state.regs[&0x28184], 0x021c_0780);
         assert!(!state.regs.contains_key(&0x28034)); // depth read base, not screen scissor
         assert!(preallocated_state(&guest, target, &es, &ps, 280, 412, 129).is_err());
