@@ -5671,8 +5671,8 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
             if depth_sample_descriptor_address(c, &desc)? != depth_sample_descriptor_address(c, &allocation_descriptor)?
                 || mode(&desc)? != expected_mode { return None; }
         }
-        if c.gfx11_image_export && (matches!(sample.key.format, hal::Format::R8_UNORM | hal::Format::R8G8_UNORM | hal::Format::BC5_UNORM_BLOCK | hal::Format::R8G8B8A8_SRGB)
-            || sample.key.format == hal::Format::R16G16B16A16_SFLOAT && sampled_backings[index].modifier.is_none()) {
+        if c.gfx11_image_export && (matches!(sample.key.format, hal::Format::R8_UNORM | hal::Format::R8G8_UNORM | hal::Format::BC5_UNORM_BLOCK)
+            || matches!(sample.key.format, hal::Format::R16G16B16A16_SFLOAT | hal::Format::R8G8B8A8_SRGB) && sampled_backings[index].modifier.is_none()) {
             let backing = &sampled_backings[index];
             let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
             let address = super::vk::image_export::descriptor_address(&desc)?;
@@ -15276,6 +15276,24 @@ mod export_lease_tests {
             let (_, bytes) = with(|im| im.diagnostic_read(key, 0, 0, true, false)).unwrap();
             assert_eq!(bytes.len(), width as usize * height as usize * 8);
             assert!(bytes.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 0, 0, 0, 0, 0]));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn title_sample_preference_preserves_attachment_first() {
+        let _ = prepare();
+        for (base, format, width, height) in [
+            (0x9000_0000, hal::Format::R16G16B16A16_SFLOAT, 1280, 720),
+            (0x9400_0000, hal::Format::R16G16B16A16_SFLOAT, 2560, 1440),
+            (0x9800_0000, hal::Format::R8G8B8A8_SRGB, 2048, 2048),
+        ] {
+            let surface = Surface { base, format, width, height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+            let key = with(|im| im.surface_image(&surface)).unwrap();
+            assert_eq!(with(|im| im.map[&key].mem.export_handle()), ash::vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let lease = unsafe { export(base) }.expect("attachment-first colour backing");
+            eprintln!("attachment-first {format:?} {width}x{height} modifier {:#x}", lease.backing.modifier);
+            unsafe { lease.cancel() }.unwrap();
         }
     }
 
