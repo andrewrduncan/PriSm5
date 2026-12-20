@@ -577,10 +577,12 @@ main(int argc, char** argv)
          }
          if (ids & 1)
             emit("s_mov_b32", {sgpr(dst++), "ttmp9"});
+         // Extract the 16-bit IDs without changing the entry SCC, which may
+         // still be read by guest instructions before its first definition.
          if (ids & 2)
-            emit("s_and_b32", {sgpr(dst++), "ttmp7", "0xffff"});
+            emit("s_pack_ll_b32_b16", {sgpr(dst++), "ttmp7", "0"});
          if (ids & 4)
-            emit("s_lshr_b32", {sgpr(dst++), "ttmp7", "16"});
+            emit("s_pack_hh_b32_b16", {sgpr(dst++), "ttmp7", "0"});
          if (tg_size) {
             const std::string tg = sgpr(dst);
             emit("s_bfe_u32", {first_wave, "ttmp8", "0x50019"});
