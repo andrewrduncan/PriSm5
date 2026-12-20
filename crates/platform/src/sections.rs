@@ -918,8 +918,10 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool, ho
     if sec == Sec::Dmem {
         ahead::mapped(off + n, hooks.warn);
     }
+    #[cfg(unix)]
     let t = std::time::Instant::now();
     isolate(va, n, hooks.query)?;
+    #[cfg(unix)]
     let t_iso = t.elapsed().as_micros() as u64;
     // Linux: one mmap at the view's own protection. Each mmap or mprotect waits for the
     // process's mm lock, which the write watch's scans (some 370,000 a second) keep
