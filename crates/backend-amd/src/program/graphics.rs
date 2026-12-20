@@ -457,10 +457,10 @@ pub fn relocate_gfx12_sampled_radv_depth_view(view: RadvImageView<'_>) -> Option
     relocate_radv_words(view, 65536, descriptor, base)
 }
 
-/// Relocate the GFX12 read-only BC1_UNORM/SRGB, BC4_UNORM, BC7_UNORM/SRGB
-/// 2D SW_MODE 1 and RGBA8_UNORM 3D SW_MODE 0 classes calibrated by stock
-/// RADV native-queue samples of
-/// three exported mip views. The caller
+/// Relocate calibrated GFX12 read-only BC1/BC3/BC7 UNORM/SRGB, BC4/BC5
+/// UNORM, R8/RG8 UNORM 2D sampled views, RG8 storage-origin read-only views,
+/// RGBA16F optimal color 2D, and RGBA8_UNORM 3D views. The classes and
+/// swizzle modes were calibrated by stock RADV native-queue sampling. The caller
 /// proves the dedicated OPAQUE_FD import retains the originating BO's GFX12
 /// compression PTE semantics, and that this view is used only for sampling.
 /// There is no separate metadata pointer: preserve the actual compression
@@ -472,9 +472,15 @@ pub fn relocate_gfx12_sampled_radv_image_view(view: RadvImageView<'_>) -> Option
         // RGBA8_UNORM 3D SW0. Compression PTEs are used for reads, with
         // no write compression or alternative compression access mode.
         let class = ((t[1] >> 17) & 0xff, t[3] >> 28, (t[3] >> 20) & 31);
-        if !matches!(class, (109 | 110 | 115 | 121 | 122, 9, 1) | (42, 10, 0))
+        if !matches!(class, (1 | 14 | 109 | 110 | 113 | 114 | 115 | 117 | 121 | 122, 9, 1)
+            | (14, 9, 2) | (57, 9, 3) | (42, 10, 0))
             || t[6] & (1 << 21) == 0 || t[6] & ((1 << 20) | (3 << 22) | (0xff << 24)) != 0
             || t[7] != 0
+        {
+            return None;
+        }
+        if matches!(class, (14, 9, 2) | (57, 9, 3))
+            && ((t[1] >> 25) & 31 != 0 || t[3] & 0x000f_f000 != 0 || t[4] != 0)
         {
             return None;
         }
@@ -486,6 +492,31 @@ pub fn relocate_gfx12_sampled_radv_image_view(view: RadvImageView<'_>) -> Option
         || (descriptor[1] >> 17) & 0xff != (base[1] >> 17) & 0xff
         || descriptor[3] >> 20 != base[3] >> 20
     {
+        return None;
+    }
+    relocate_radv_words(view, 256, descriptor, base)
+}
+
+/// GFX12 actual 1920x540 linear DMA_BUF RGBA16F sampled color backing.
+/// The caller proves modifier 0, binding offset zero, tightly packed pitch,
+/// the originating read compression PTE, no feedback and complete lease.
+pub fn relocate_gfx12_sampled_radv_linear_colour_view(view: RadvImageView<'_>, modifier: u64) -> Option<[u32; 8]> {
+    if modifier != 0 || view.size < 8_294_400 {
+        return None;
+    }
+    let words = |bytes: &[u8]| -> Option<[u32; 8]> {
+        let t = radv_descriptor_words(bytes)?;
+        if t[1] & !0xff != 0xc0720000 || t[2] != 0x0086c1df
+            || t[3] & !0xfff != 0x90000000 || t[4] != 0x77f
+            || t[5] != 0x00400000 || t[6] != 0x00208000 || t[7] != 0
+        {
+            return None;
+        }
+        Some(t)
+    };
+    let descriptor = words(view.descriptor)?;
+    let base = words(view.allocation_descriptor)?;
+    if base[3] & 0xfff != 0xfac {
         return None;
     }
     relocate_radv_words(view, 256, descriptor, base)
@@ -632,6 +663,38 @@ mod tests {
         }
         expected[3] = base[3];
         assert_eq!(relocate_gfx12_sampled_radv_depth_view(RadvImageView { descriptor: &base_bytes, ..view }), Some(expected));
+    }
+
+    #[test]
+    fn gfx12_title_sampled_classes_relocate_actual_raw_views() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        // Raw views from ca094e85 and 2b3c68be, all actual native samples.
+        for (base, size, alignment) in [
+            ([0x01000400u32, 0xc0e22080, 0x0001c001, 0x90100fac, 0, 0x00400000, 0x00248000, 0], 768, 256),
+            ([0x01000400, 0xc0e42080, 0x0001c001, 0x90100fac, 0, 0x00400000, 0x00248000, 0], 768, 256),
+            ([0x01000400, 0xc0ea2080, 0x0001c001, 0x9010022c, 0, 0x00400000, 0x00248000, 0], 768, 256),
+            ([0x01000400, 0xc0022080, 0x0001c001, 0x92100204, 0, 0x00400000, 0x00248000, 0], 768, 256),
+            ([0x01000400, 0xc01c2080, 0x0001c001, 0x9010022c, 0, 0x00400000, 0x00248000, 0], 768, 256),
+            ([0x01000400, 0xc01c0080, 0x00164027, 0x9020022c, 0, 0x00400000, 0x00248000, 0], 36864, 4096),
+            ([0x01002000, 0xc0720080, 0x021bc3bf, 0x90300fac, 0, 0x00400000, 0x00248000, 0], 66_846_720, 65536),
+        ] {
+            let raw = bytes(base);
+            let view = RadvImageView { descriptor: &raw, allocation_descriptor: &raw, va: 0xffff8000_01000000, size, alignment };
+            let mut expected = base;
+            expected[0] = (view.va >> 8) as u32;
+            expected[1] = (expected[1] & !0xff) | ((view.va >> 40) as u32 & 0xff);
+            assert_eq!(relocate_gfx12_sampled_radv_image_view(view), Some(expected));
+        }
+        let base = [0x01002000u32, 0xc0720080, 0x0086c1df, 0x90000fac, 0x77f, 0x00400000, 0x00208000, 0];
+        let raw = bytes(base);
+        let view = RadvImageView { descriptor: &raw, allocation_descriptor: &raw, va: 0xffff8000_01000100, size: 8_294_400, alignment: 256 };
+        let mut expected = base;
+        expected[0] = (view.va >> 8) as u32;
+        expected[1] = (expected[1] & !0xff) | ((view.va >> 40) as u32 & 0xff);
+        assert_eq!(relocate_gfx12_sampled_radv_linear_colour_view(view, 0), Some(expected));
+        assert!(relocate_gfx12_sampled_radv_linear_colour_view(view, 1).is_none());
+        assert!(relocate_gfx12_sampled_radv_linear_colour_view(RadvImageView { size: view.size - 1, ..view }, 0).is_none());
+        assert!(relocate_gfx12_sampled_radv_image_view(view).is_none());
     }
 
     #[test]
