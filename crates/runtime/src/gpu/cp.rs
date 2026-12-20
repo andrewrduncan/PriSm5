@@ -13,7 +13,7 @@
 //! decoded and counted but not rendered yet.
 
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
-use guest_gpu::pm4::{Header, PacketType};
+use guest_gpu::pm4::{DispatchIndirectAddress, Header, PacketType};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -4268,7 +4268,8 @@ impl Cp {
                     op::DISPATCH_INDIRECT if gpu_dispatch_args => {}
                     op::DISPATCH_INDIRECT => {
                         cpu_args = true;
-                        args.push((if n >= 3 { addr64(p(0), p(1)) } else { disp_base + p(0) as u64 }, 12))
+                        let address = DispatchIndirectAddress::decode(n, &p);
+                        args.push((address.resolve(disp_base), 12))
                     }
                     _ => {}
                 }
@@ -8073,7 +8074,9 @@ impl Cp {
                     // Graphics ring: [offset from the SET_BASE base, initiator];
                     // compute queues: [address lo, address hi, initiator] (the
                     // form sceAgcAcbDispatchIndirect emits).
-                    let (a, initiator) = if n >= 3 { (addr64(p(0), p(1)), p(2)) } else { (self.dispatch_indirect_base + p(0) as u64, p(1)) };
+                    let address = DispatchIndirectAddress::decode(n, p);
+                    let a = address.resolve(self.dispatch_indirect_base);
+                    let initiator = p(address.initiator_index());
                     // Arguments that GPU work still writes: the GPU reads them
                     // (captures and interpreter checks need the group counts).
                     let gpu = valid(a, 12) && !super::capture::capturing() && !super::nan_probe::early_on() && !(super::exec::enabled() && super::emucheck::wanted(self)) && self.dispatch_gpu_indirect(a, initiator);

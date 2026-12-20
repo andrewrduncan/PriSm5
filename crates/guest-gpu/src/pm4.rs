@@ -49,9 +49,64 @@ impl Header {
     }
 }
 
+/// DISPATCH_INDIRECT's argument location. The graphics ring uses a byte
+/// offset from its SET_BASE register; the compute queue form carries a VA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DispatchIndirectAddress {
+    Offset(u32),
+    Absolute(u64),
+}
+
+impl DispatchIndirectAddress {
+    /// Extract only the address words. A planner can inspect the memory range
+    /// without reading the initiator or the indirect argument contents.
+    #[inline]
+    pub fn decode(payload_words: u64, read: &dyn Fn(u64) -> u32) -> Self {
+        if payload_words >= 3 {
+            Self::Absolute(u64::from(read(0)) | (u64::from(read(1)) << 32))
+        } else {
+            Self::Offset(read(0))
+        }
+    }
+
+    #[inline]
+    pub fn resolve(self, base: u64) -> u64 {
+        match self {
+            Self::Offset(offset) => base + u64::from(offset),
+            Self::Absolute(address) => address,
+        }
+    }
+
+    #[inline]
+    pub const fn initiator_index(self) -> u64 {
+        match self {
+            Self::Offset(_) => 1,
+            Self::Absolute(_) => 2,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_indirect_forms_read_only_address_words() {
+        let words = [0x1234_5678, 0x9abc_def0, 0x8000];
+        let absolute = DispatchIndirectAddress::decode(3, &|i| {
+            assert!(i < 2);
+            words[i as usize]
+        });
+        assert_eq!(absolute.resolve(0x1000), 0x9abc_def0_1234_5678);
+        assert_eq!(absolute.initiator_index(), 2);
+
+        let offset = DispatchIndirectAddress::decode(2, &|i| {
+            assert_eq!(i, 0);
+            words[0]
+        });
+        assert_eq!(offset.resolve(0x1_0000_0000), 0x1_1234_5678);
+        assert_eq!(offset.initiator_index(), 1);
+    }
 
     #[test]
     fn fields_are_independent() {
