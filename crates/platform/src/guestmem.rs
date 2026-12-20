@@ -1065,3 +1065,45 @@ pub fn kernel_read_at(observer: &impl VmObserver, what: &dyn Fn(u64) -> String, 
     }
     Ok(done)
 }
+
+/// A stable, read-only view of guest mappings. Some GPU callers must keep
+/// mappings stable while updating their page table or writing guest memory.
+/// Keep the lock order of the memory manager: mappings, readers, arming.
+pub struct MappingRead<'a, H: GuestMemoryHooks>(crate::memlock::Guard<'a, GuestMemory<H>>);
+
+impl<'a, H: GuestMemoryHooks> MappingRead<'a, H> {
+    #[inline]
+    pub fn new(guard: crate::memlock::Guard<'a, GuestMemory<H>>) -> Self {
+        Self(guard)
+    }
+
+    #[inline]
+    pub fn find(&self, a: u64) -> Option<&Vma> {
+        self.0.find(a)
+    }
+
+    #[inline]
+    pub fn overlapping(&self, a: u64, e: u64) -> impl Iterator<Item = &Vma> {
+        self.0.vmas_over(a, e)
+    }
+
+    #[inline]
+    pub fn all(&self) -> impl Iterator<Item = &Vma> {
+        self.0.vmas.values()
+    }
+
+    #[inline]
+    pub fn before(&self, a: u64) -> Option<&Vma> {
+        self.0.vmas.range(..a).next_back().map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn starting_at(&self, a: u64) -> Option<&Vma> {
+        self.0.vmas.get(&a)
+    }
+
+    #[inline]
+    pub fn starting_in(&self, a: u64, e: u64) -> impl Iterator<Item = &Vma> {
+        self.0.vmas.range(a..e).map(|(_, v)| v)
+    }
+}

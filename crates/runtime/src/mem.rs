@@ -358,53 +358,18 @@ pub fn vma_label(a: u64) -> Option<(u64, u64, String)> {
     MEM.lock().find(a).map(|v| (v.start, v.size, v.name.clone()))
 }
 
-/// A stable, read-only view of guest mappings. Some GPU callers must keep
-/// mappings stable while updating their page table or writing guest memory.
-/// Keep the lock order of the memory manager: mappings, readers, arming.
-pub struct MappingRead(crate::memlock::Guard<'static, MemState>);
-
-impl MappingRead {
-    #[inline]
-    pub fn find(&self, a: u64) -> Option<&Vma> {
-        self.0.find(a)
-    }
-
-    #[inline]
-    pub fn overlapping(&self, a: u64, e: u64) -> impl Iterator<Item = &Vma> {
-        self.0.vmas_over(a, e)
-    }
-
-    #[inline]
-    pub fn all(&self) -> impl Iterator<Item = &Vma> {
-        self.0.vmas.values()
-    }
-
-    #[inline]
-    pub fn before(&self, a: u64) -> Option<&Vma> {
-        self.0.vmas.range(..a).next_back().map(|(_, v)| v)
-    }
-
-    #[inline]
-    pub fn starting_at(&self, a: u64) -> Option<&Vma> {
-        self.0.vmas.get(&a)
-    }
-
-    #[inline]
-    pub fn starting_in(&self, a: u64, e: u64) -> impl Iterator<Item = &Vma> {
-        self.0.vmas.range(a..e).map(|(_, v)| v)
-    }
-}
+pub type MappingRead = ::platform::guestmem::MappingRead<'static, RuntimeMemoryHooks>;
 
 #[track_caller]
 #[inline]
 pub fn mapping_read() -> MappingRead {
-    MappingRead(MEM.lock())
+    MappingRead::new(MEM.lock())
 }
 
 #[track_caller]
 #[inline]
 pub fn try_mapping_read() -> Option<MappingRead> {
-    MEM.try_lock().map(MappingRead)
+    MEM.try_lock().map(MappingRead::new)
 }
 
 /// [start, end) of the guest mapping holding `a` as the mapping table has
