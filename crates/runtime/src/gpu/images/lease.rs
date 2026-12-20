@@ -40,8 +40,12 @@ impl Registry {
     fn insert(&mut self, footprint: Footprint) -> Option<u64> {
         if footprint.keys.is_empty() || footprint.planes.is_empty()
             || footprint.planes.iter().any(|&(base, size)| size == 0 || base.checked_add(size).is_none())
-            || self.records.iter().any(|r| r.footprint.planes_overlap(&footprint.planes)
-                || r.footprint.keys.iter().any(|k| footprint.keys.contains(k))) {
+            || self.records.iter().any(|r| r.footprint.writes_overlap(&footprint.planes)
+                || footprint.writes_overlap(&r.footprint.planes)
+                || r.footprint.keys.iter().any(|k| footprint.keys.contains(k))
+                || r.footprint.metadata.iter().any(|&(base, size)| footprint.metadata.iter().any(|&(other, len)| {
+                    size.zip(len).is_none_or(|(size, len)| native_overlap(base, size, other, len))
+                }))) {
             return None;
         }
         let id = self.next_id;
@@ -50,9 +54,10 @@ impl Registry {
         Some(id)
     }
 
-    fn remove(&mut self, id: u64) {
-        let at = self.records.iter().position(|r| r.id == id).expect("native image reservation missing");
+    fn remove(&mut self, id: u64) -> bool {
+        let Some(at) = self.records.iter().position(|r| r.id == id) else { return false };
         self.records.swap_remove(at);
+        true
     }
 }
 
@@ -70,21 +75,25 @@ impl Reservation {
         Some(Self(id))
     }
 
-    pub(super) fn set_metadata_span(&self, base: u64, size: u64) -> bool {
-        if size < 4 || base.checked_add(size).is_none() { return false; }
+    pub(super) fn set_metadata_span(&self, base: u64, size: u64) -> Option<u64> {
+        if size < 4 || base.checked_add(size).is_none() { return None; }
         let mut registry = REGISTRY.lock();
         let record = registry.records.iter_mut().find(|r| r.id == self.0).expect("native image reservation missing");
-        let Some(entry) = record.footprint.metadata.iter_mut().find(|(at, _)| *at == base) else { return false };
+        let entry = record.footprint.metadata.iter_mut().find(|(at, _)| *at == base)?;
+        let size = entry.1.unwrap_or(0).max(size);
         entry.1 = Some(size);
-        true
+        Some(size)
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
         let mut registry = REGISTRY.lock();
-        registry.remove(self.0);
-        COUNT.fetch_sub(1, Ordering::Release);
+        if registry.remove(self.0) {
+            COUNT.fetch_sub(1, Ordering::Release);
+        } else {
+            crate::error!("native image reservation missing at drop");
+        }
     }
 }
 
@@ -114,7 +123,7 @@ mod tests {
         let mut registry = Registry::new();
         let first = registry.insert(footprint(0x20000, 0x40000)).unwrap();
         assert!(registry.insert(footprint(0x60000, 0x41000)).is_none());
-        let second = registry.insert(footprint(0x60000, 0x80000)).unwrap();
+        assert!(registry.insert(footprint(0x60000, 0x80000)).is_none(), "unknown metadata extent");
         let record = &mut registry.records[0];
         assert!(record.footprint.planes_overlap(&[(0x41fff, 1)]));
         assert!(!record.footprint.planes_overlap(&[(0x42000, 1), (0x60000, 1)]));
@@ -123,8 +132,18 @@ mod tests {
         record.footprint.metadata[0].1 = Some(0x1000);
         assert!(record.footprint.writes_overlap(&[(0x30fff, 1)]));
         assert!(!record.footprint.writes_overlap(&[(0x31000, 1)]));
-        registry.remove(first);
-        registry.remove(second);
+        let mut other = footprint(0x60000, 0x80000);
+        other.metadata[0].1 = Some(0x1000);
+        let second = registry.insert(other).unwrap();
+        let mut same_key = footprint(0x100000, 0x120000);
+        same_key.keys[0] = registry.records[0].footprint.keys[0];
+        same_key.metadata[0].1 = Some(0x1000);
+        assert!(registry.insert(same_key).is_none());
+        let mut invalid = footprint(0x100000, 0x120000);
+        invalid.planes[0].1 = 0;
+        assert!(registry.insert(invalid).is_none());
+        assert!(registry.remove(first));
+        assert!(registry.remove(second));
         assert!(registry.records.is_empty());
     }
 }

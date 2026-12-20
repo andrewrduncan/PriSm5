@@ -5166,7 +5166,7 @@ impl PreparedNativeSample {
     pub fn depth_planes(&self) -> Option<NativeDepthRequest> { self.depth }
     /// Complete image data ranges (including the stencil plane, when present).
     pub fn guest_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        std::iter::once((self.key.base, self.span)).chain(self.depth.map(|d| (d.stencil_base, d.stencil_span)))
+        self.depth.iter().flat_map(NativeDepthRequest::guest_ranges).chain(self.depth.is_none().then_some((self.key.base, self.span)))
     }
 
 }
@@ -5554,11 +5554,18 @@ struct DepthLease {
 #[cfg(target_os = "linux")]
 fn reserve_native_images(im: &Images, color: Option<(ImageKey, u64)>, sampled: &[SampledLease], storage: &[SampledLease], depth: Option<&DepthLease>) -> Option<lease::Reservation> {
     let mut footprint = lease::Footprint::default();
-    for (key, span) in color.into_iter().chain(sampled.iter().chain(storage).map(|s| (s.key, s.span))) {
+    if let Some((key, span)) = color {
         footprint.keys.push(key);
         footprint.planes.push((key.base, span));
     }
-    footprint.planes.extend(sampled.iter().filter_map(|s| s.depth.map(|d| (d.stencil_base, d.stencil_span))));
+    for sample in sampled.iter().chain(storage) {
+        footprint.keys.push(sample.key);
+        if let Some(d) = sample.depth {
+            footprint.planes.extend(d.guest_ranges());
+        } else {
+            footprint.planes.push((sample.key.base, sample.span));
+        }
+    }
     if let Some(d) = depth {
         footprint.keys.push(d.key);
         footprint.planes.extend(d.request.guest_ranges());
@@ -5600,8 +5607,9 @@ pub struct Export {
     dcc_meta: Option<(u64, u64)>,
     pending_release: Option<super::vk::image_export::PendingRelease>,
     ranges: Vec<super::vk::image_export::ExternalRange>,
-    cache: parking_lot::MutexGuard<'static, Option<Images>>,
+    // Drop the reservation before unlocking the cache.
     reservation: lease::Reservation,
+    cache: parking_lot::MutexGuard<'static, Option<Images>>,
     key: ImageKey,
     span: u64,
     repage: u64,
@@ -6107,8 +6115,9 @@ pub struct ComputeExport {
     pub ready: (std::os::fd::OwnedFd, u64),
     storage: Vec<SampledLease>,
     ranges: Vec<super::vk::image_export::ExternalRange>,
-    cache: parking_lot::MutexGuard<'static, Option<Images>>,
+    // Drop the reservation before unlocking the cache.
     _reservation: lease::Reservation,
+    cache: parking_lot::MutexGuard<'static, Option<Images>>,
     finished: bool,
 }
 
@@ -6321,6 +6330,7 @@ impl Export {
 
     /// Supply the complete guest metadata extent to allow disjoint raw buffer writes.
     pub fn admit_dcc_surface_with_span(&mut self, s: &Surface, size: u64) -> bool {
+        self.dcc_meta = None;
         if size < 4 || s.meta.checked_add(size).is_none() { return false; }
         self.admit_dcc_surface_inner(s, Some(size))
     }
@@ -6342,8 +6352,12 @@ impl Export {
             || crate::mem::repaged_since(s.meta, s.meta.saturating_add(size.unwrap_or(4)), self.repage) {
             return false;
         }
-        if size.is_some_and(|size| !self.reservation.set_metadata_span(s.meta, size)) { return false; }
-        self.dcc_meta = Some((s.meta, size.unwrap_or(4)));
+        let span = if let Some(size) = size {
+            let Some(effective) = self.reservation.set_metadata_span(s.meta, size) else { return false };
+            if crate::mem::repaged_since(s.meta, s.meta.saturating_add(effective), self.repage) { return false; }
+            effective
+        } else { 4 };
+        self.dcc_meta = Some((s.meta, span));
         true
     }
 
