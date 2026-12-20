@@ -366,19 +366,26 @@ pub fn relocate_gfx11_sampled_radv_depth_view(gfx: GfxLevel, view: RadvImageView
 }
 
 /// Read-only sampling of a gfx1151 RGBA16F colour image exported with the
-/// stock RADV single-plane, non-DCC 64KB_R_X DMA_BUF modifier. The caller
-/// proves the plane is at binding offset zero and the whole allocation is
-/// leased through retirement. No attachment feedback is permitted.
+/// stock RADV single-plane, non-DCC 64KB_R_X or tightly packed linear
+/// DMA_BUF modifier. The caller proves the plane is at binding offset zero,
+/// the linear plane pitch is exactly the texel width times eight, and the
+/// whole allocation is leased through retirement. No attachment feedback
+/// is permitted.
 pub fn relocate_gfx11_sampled_radv_colour_modifier_view(gfx: GfxLevel, view: RadvImageView<'_>, modifier: u64) -> Option<[u32; 8]> {
     const CAPTURED_MODIFIER: u64 = 0x0200_0000_1860_1b04;
-    if gfx != GfxLevel::Gfx11_5 || modifier != CAPTURED_MODIFIER {
+    if gfx != GfxLevel::Gfx11_5 {
         return None;
     }
+    let (layout, alignment) = match modifier {
+        CAPTURED_MODIFIER => (0x91b00000, 65536),
+        0 => (0x90000000, 256),
+        _ => return None,
+    };
     let words = |bytes: &[u8]| -> Option<[u32; 8]> {
         let t = radv_texture_words(bytes)?;
-        // 16_16_16_16_FLOAT, single-layer 2D, SW_MODE 27, mip0.
+        // 16_16_16_16_FLOAT, single-layer 2D, calibrated swizzle mode, mip0.
         if (t[1] >> 20) & 0xff != 57 || (t[1] >> 16) & 15 != 0
-            || t[3] & !0xfff != 0x91b00000 || t[4] != 0 || t[6] != 0
+            || t[3] & !0xfff != layout || t[4] != 0 || t[6] != 0
         {
             return None;
         }
@@ -399,7 +406,7 @@ pub fn relocate_gfx11_sampled_radv_colour_modifier_view(gfx: GfxLevel, view: Rad
     if view.size < minimum {
         return None;
     }
-    relocate_radv_words(view, 65536, descriptor, base)
+    relocate_radv_words(view, alignment, descriptor, base)
 }
 
 fn relocate_radv_words(view: RadvImageView<'_>, min_alignment: u64, mut descriptor: [u32; 8], base: [u32; 8]) -> Option<[u32; 8]> {
@@ -548,6 +555,26 @@ mod tests {
         swizzled[3] = 0x91b00924;
         expected[3] = swizzled[3];
         assert_eq!(relocate_gfx11_sampled_radv_colour_modifier_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &bytes(swizzled), ..view }, modifier), Some(expected));
+    }
+
+    #[test]
+    fn gfx11_sampled_linear_colour_modifier_has_calibrated_alignment() {
+        // Actual 1920x540 RGBA16F tightly packed linear DMA_BUF export.
+        let base = [0x01002000u32, 0xc3900080, 0x0086c1df, 0x90000fac, 0, 0x00400000, 0, 0];
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        let raw = bytes(base);
+        let view = RadvImageView { descriptor: &raw, allocation_descriptor: &raw, va: 0xffff8000_01000100, size: 8_294_400, alignment: 256 };
+        let mut expected = base;
+        expected[0] = (view.va >> 8) as u32;
+        expected[1] = (expected[1] & !0xff) | ((view.va >> 40) as u32 & 0xff);
+        assert_eq!(relocate_gfx11_sampled_radv_colour_modifier_view(GfxLevel::Gfx11_5, view, 0), Some(expected));
+        assert!(relocate_gfx11_sampled_radv_colour_modifier_view(GfxLevel::Gfx11_5, view, 0x0200_0000_1860_1b04).is_none());
+        assert!(relocate_gfx11_sampled_radv_colour_modifier_view(GfxLevel::Gfx11_5, RadvImageView { alignment: 128, ..view }, 0).is_none());
+        assert!(relocate_gfx11_sampled_radv_colour_modifier_view(GfxLevel::Gfx11_5, RadvImageView { size: view.size - 1, ..view }, 0).is_none());
+        let mut bad = base;
+        bad[4] = 1; // Explicit pitch override has no calibration.
+        let bad_bytes = bytes(bad);
+        assert!(relocate_gfx11_sampled_radv_colour_modifier_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &bad_bytes, allocation_descriptor: &bad_bytes, ..view }, 0).is_none());
     }
 
     #[test]
