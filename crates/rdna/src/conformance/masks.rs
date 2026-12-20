@@ -26,7 +26,7 @@ impl Rng {
 }
 
 /// Data VGPRs, mask SGPR pairs and data SGPRs of a generated program (v1, v2: the prologue's;
-/// s8: EXEC saved; s0-s7: the buffers).
+/// v9: an address or a value to store; v10, v11: floats; s8-s16: EXEC saved; s0-s7: the buffers).
 const DATA: [u16; 6] = [3, 4, 5, 6, 7, 8];
 const MASKS: [u16; 3] = [20, 22, 24];
 const SCALARS: [u16; 4] = [30, 31, 32, 33];
@@ -34,6 +34,10 @@ const SCALARS: [u16; 4] = [30, 31, 32, 33];
 /// stores of the middle.
 const SLOTS: u32 = 12;
 const STORES: u32 = 8;
+const FLOAT_COMPARES: [&str; 12] = [
+    "v_cmp_lt_f32", "v_cmp_eq_f32", "v_cmp_le_f32", "v_cmp_gt_f32", "v_cmp_lg_f32", "v_cmp_ge_f32", "v_cmp_o_f32", "v_cmp_u_f32", "v_cmp_nge_f32", "v_cmp_nlg_f32", "v_cmp_neq_f32",
+    "v_cmp_nlt_f32",
+];
 const COMPARES: [&str; 6] = ["v_cmp_gt_u32", "v_cmp_lt_u32", "v_cmp_ge_u32", "v_cmp_le_u32", "v_cmp_eq_u32", "v_cmp_lg_u32"];
 
 struct Gen {
@@ -87,10 +91,12 @@ impl Gen {
     }
     fn step(&mut self, a: &mut Asm, depth: u32) {
         // (No part of the lanes or branch more than two deep: a load, a store or a first lane.)
-        let kind = self.rng.below(26);
+        let kind = self.rng.below(32);
         let kind = if depth >= 2 && (16..20).contains(&kind) { kind + 4 } else { kind };
         // (Loops are not nested, nor inside a part of the lanes: a sum there.)
-        let kind = if depth > 0 && kind >= 24 { 0 } else { kind };
+        let kind = if depth > 0 && (24..26).contains(&kind) { 0 } else { kind };
+        // (Reads of a mask as a number only in a counted case.)
+        let kind = if !self.values && matches!(kind, 27 | 28 | 30 | 31) { 0 } else { kind };
         // (`DS_CONF_MASK_KINDS`, diagnosis: a bit per kind of step; one left out is a sum.)
         let kind = if self.kinds >> kind & 1 != 0 { kind } else { 0 };
         match kind {
@@ -215,6 +221,46 @@ impl Gen {
                 a.sopp("s_cbranch_scc1", (top - (a.words().len() as i32 + 1)) as i16 as u16);
                 a.sop1(&self.m("s_mov"), OP_EXEC_LO, S(14));
             }
+            // A compare of floats, some of them NaN, into a mask or VCC.
+            26 => {
+                let name = self.rng.pick(&FLOAT_COMPARES);
+                if self.rng.below(3) == 0 {
+                    a.vopc(name, V(10), 11);
+                } else {
+                    let d = self.rng.pick(&MASKS);
+                    let (x, y) = if self.rng.below(2) == 0 { (10, 11) } else { (11, 10) };
+                    a.vop3(name, d, &[V(x), V(y)], Mods::default());
+                }
+            }
+            // The first lane of a mask, as a number (-1: none).
+            27 => {
+                let (d, m) = (self.rng.pick(&SCALARS), self.mask());
+                a.sop1(&format!("s_ff1_i32_b{}", if self.wave64 { 64 } else { 32 }), d, m);
+            }
+            // A lane's rank among the lanes of a mask.
+            28 => {
+                let (d, m) = (self.data(), self.rng.pick(&MASKS));
+                a.vop3("v_mbcnt_lo_u32_b32", d, &[S(m), I(0)], Mods::default());
+                if self.wave64 {
+                    a.vop3("v_mbcnt_hi_u32_b32", d, &[S(m + 1), V(d)], Mods::default());
+                }
+            }
+            // A sum that takes VCC's bits as carries in and leaves its carries out there.
+            29 => {
+                let (d, x, y) = (self.data(), self.data(), self.data());
+                a.vop2("v_addc_co_u32", d, V(x), y);
+            }
+            // One lane's value, by its number.
+            30 => {
+                let (d, v, lane) = (self.rng.pick(&SCALARS), self.data(), self.rng.below(32) as i32);
+                a.vop3("v_readlane_b32", d, &[V(v), I(lane)], Mods::default());
+            }
+            // A mask shifted as a number.
+            31 => {
+                let (d, m, n) = (self.rng.pick(&SCALARS), self.rng.pick(&MASKS), self.rng.below(31) as i32 + 1);
+                let name = self.rng.pick(&["s_lshr_b32", "s_lshl_b32"]);
+                a.sop2(name, d, S(m), I(n));
+            }
             // A forward branch over a few steps.
             _ => {
                 let mut body = Asm::new();
@@ -249,6 +295,10 @@ fn case(seed: u64, wave64: bool, values: bool, waves: u32) -> Case {
     for (k, &m) in MASKS.iter().enumerate() {
         a.vop3(COMPARES[k], m, &[I(20 * k as i32 + 30), V(DATA[k])], Mods::default());
     }
+    // (v10, v11: floats of the first registers, v11 a NaN in the lanes of the first mask.)
+    a.vop1("v_cvt_f32_u32", 10, V(DATA[0]));
+    a.vop1("v_cvt_f32_u32", 11, V(DATA[1]));
+    a.vop3("v_cndmask_b32", 11, &[V(11), L(0x7fc0_0000), S(MASKS[0])], Mods::default());
     a.vopc("v_cmp_gt_u32", I(40), 2);
     a.sopc("s_cmp_lt_u32", S(30), I(9));
     // (`DS_CONF_MASK_STEPS`, diagnosis: the first steps alone.)
