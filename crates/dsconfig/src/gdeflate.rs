@@ -254,22 +254,59 @@ const fn fixed_distance_table() -> [u32; LANES] {
 static FIXED_LITERAL: [u32; 512] = fixed_literal_table();
 static FIXED_DISTANCE: [u32; LANES] = fixed_distance_table();
 
+/// Both ranges are in-bounds and do not overlap. For short matches, use
+/// constant-width copies at the first and last positions of the range; each
+/// operation compiles to word loads/stores rather than a memmove call.
+#[inline(always)]
+unsafe fn copy_disjoint(src: *const u8, dst: *mut u8, n: usize) {
+    use std::ptr::copy_nonoverlapping;
+    unsafe {
+        match n {
+            1 => copy_nonoverlapping(src, dst, 1),
+            2..=3 => {
+                copy_nonoverlapping(src, dst, 2);
+                copy_nonoverlapping(src.add(n - 2), dst.add(n - 2), 2);
+            }
+            4..=7 => {
+                copy_nonoverlapping(src, dst, 4);
+                copy_nonoverlapping(src.add(n - 4), dst.add(n - 4), 4);
+            }
+            8..=15 => {
+                copy_nonoverlapping(src, dst, 8);
+                copy_nonoverlapping(src.add(n - 8), dst.add(n - 8), 8);
+            }
+            16..=31 => {
+                copy_nonoverlapping(src, dst, 16);
+                copy_nonoverlapping(src.add(n - 16), dst.add(n - 16), 16);
+            }
+            _ => copy_nonoverlapping(src, dst, n),
+        }
+    }
+}
+
 /// Copy a match after its range and distance have been validated. The
 /// non-overlapping prefix is copied in one operation, then repeats are
 /// expanded by doubling (instead of a dependency chain of byte copies).
 #[inline]
 fn copy_match(out: &mut [u8], start: usize, len: usize, dist: usize) {
+    debug_assert!(dist > 0 && dist <= start && len <= out.len() - start);
     if dist == 1 {
         let byte = out[start - 1];
         out[start..start + len].fill(byte);
         return;
     }
     let mut copied = len.min(dist);
-    out.copy_within(start - dist..start - dist + copied, start);
-    while copied < len {
-        let n = copied.min(len - copied);
-        out.copy_within(start..start + n, start + copied);
-        copied += n;
+    // The first source ends at or before the destination. Every subsequent
+    // source is within the already written prefix and ends before its new
+    // destination. All ranges lie inside the caller-validated tile.
+    unsafe {
+        let base = out.as_mut_ptr();
+        copy_disjoint(base.add(start - dist), base.add(start), copied);
+        while copied < len {
+            let n = copied.min(len - copied);
+            copy_disjoint(base.add(start), base.add(start + copied), n);
+            copied += n;
+        }
     }
 }
 
