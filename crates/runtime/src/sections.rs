@@ -65,7 +65,9 @@ mod tests {
                 .args(["--exact", "sections::tests::platform_facade_maps_sections", "--nocapture"])
                 .env(CHILD, "1")
                 .output().unwrap();
-            assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            assert!(stdout.contains("1 passed"), "section facade child did not run: {stdout}");
             return;
         }
         let base = if cfg!(target_os = "linux") { 0x3000_0000_0000u64 } else { 0x6000_0000_0000u64 };
