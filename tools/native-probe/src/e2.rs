@@ -77,6 +77,7 @@ fn fill(buf: &mut [u8], seed: u64) {
 struct EmuMem {
     regions: Vec<(u64, Vec<u8>)>,
     unmapped_reads: u64,
+    prt: Vec<(u64, u64)>,
 }
 
 impl EmuMem {
@@ -92,6 +93,13 @@ impl EmuMem {
 
 impl rdna::emu::Env for EmuMem {
     fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
+        if self.prt.iter().any(|&(va, size)| addr < va + size && va < addr.saturating_add(out.len() as u64)) {
+            // PRT raw loads read zero, but BVH sees a nonresident node (miss),
+            // distinguish it from a real zero-filled box in the interpreter.
+            out.fill(0);
+            self.unmapped_reads += 1;
+            return false;
+        }
         match self.find(addr, out.len()) {
             Some((b, o)) => {
                 out.copy_from_slice(&b[o..o + out.len()]);
@@ -105,6 +113,9 @@ impl rdna::emu::Env for EmuMem {
         }
     }
     fn write(&mut self, addr: u64, data: &[u8]) {
+        if self.prt.iter().any(|&(va, size)| addr < va + size && va < addr.saturating_add(data.len() as u64)) {
+            return;
+        }
         if let Some((b, o)) = self.find(addr, data.len()) {
             b[o..o + data.len()].copy_from_slice(data);
         }
@@ -253,7 +264,10 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         panic!("{va:#x} not in a region");
     };
     // Emulator copy (guest descriptors), taken before the host descriptors go in.
-    let mut emu = EmuMem { regions: Vec::new(), unmapped_reads: 0 };
+    let mut emu = EmuMem {
+        regions: Vec::new(), unmapped_reads: 0,
+        prt: spec.regions.iter().filter(|r| r.kind == "prt").map(|r| (r.va, r.size)).collect(),
+    };
     for m in &maps {
         emu.regions.push((m.va, unsafe { std::slice::from_raw_parts(m.cpu, m.size as usize) }.to_vec()));
     }
