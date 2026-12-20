@@ -14233,42 +14233,43 @@ mod export_lease_tests {
         assert!(unsafe { export(base) }.is_none());
     }
 
+    fn make_native_sample_fixture(base: u64, format: u32, ty: u32, dim: u32, depth: u32, mode: u32) -> Tsharp {
+        let mut t = Tsharp::decode(&[0; 8]);
+        t.base = base;
+        t.format = format;
+        t.ty = ty;
+        t.width = dim;
+        t.height = dim;
+        t.depth = depth;
+        t.sw_mode = mode;
+        t.max_mip = 2;
+        t.last_level = 2;
+        t.dst_sel = 0xfac;
+        let k = Images::key_of(&t).unwrap();
+        with(|im| {
+            let (image, mem, bytes) = im.create_in(k, false).unwrap();
+            assert_eq!(mem.export_handle(), ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+            let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: k.levels, base_layer: 0, layers: if k.ty3d { 1 } else { k.layers } };
+            im.one_shot(|cmd| {
+                let b = hal::ImageBarrier::new(image, range, hal::Layout::Undefined, hal::Layout::General).access(hal::Access::empty(), hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL, &[], &[b]);
+            });
+            im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 17, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&t).unwrap(), layout: Some(t), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+            im.gpu_bases.insert(k.base);
+            im.index_owned(k);
+        });
+        t
+    }
+
     #[test]
     #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run individually under GPU lock"]
     fn multi_image_sampled_handoff() {
         let target = prepare();
-        let make = |base, format, ty, dim, depth, mode| {
-            let mut t = Tsharp::decode(&[0; 8]);
-            t.base = base;
-            t.format = format;
-            t.ty = ty;
-            t.width = dim;
-            t.height = dim;
-            t.depth = depth;
-            t.sw_mode = mode;
-            t.max_mip = 2;
-            t.last_level = 2;
-            t.dst_sel = 0xfac;
-            let k = Images::key_of(&t).unwrap();
-            with(|im| {
-                let (image, mem, bytes) = im.create_in(k, false).unwrap();
-                assert_eq!(mem.export_handle(), ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: k.levels, base_layer: 0, layers: if k.ty3d { 1 } else { k.layers } };
-                im.one_shot(|cmd| {
-                    let b = hal::ImageBarrier::new(image, range, hal::Layout::Undefined, hal::Layout::General).access(hal::Access::empty(), hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
-                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL, &[], &[b]);
-                });
-                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 17, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&t).unwrap(), layout: Some(t), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
-                im.gpu_bases.insert(k.base);
-                im.index_owned(k);
-            });
-            t
-        };
-        let bc = make(0x7a20_0000, 169, 9, 8, 1, 9);
+        let bc = make_native_sample_fixture(0x7a20_0000, 169, 9, 8, 1, 9);
         let mut mip = bc;
         mip.base_level = 1;
         mip.last_level = 1;
-        let volume = make(0x7a30_0000, 56, 10, 4, 4, 0);
+        let volume = make_native_sample_fixture(0x7a30_0000, 56, 10, 4, 4, 0);
         let samples = [prepare_native_sample(&bc, None).unwrap(), prepare_native_sample(&mip, None).unwrap(), prepare_native_sample(&volume, None).unwrap()];
         assert!(unsafe { export_draw(target, 0x20_0000, &samples) }.is_none());
         let lease = unsafe { export_draw(target, crate::mem::PAGE, &samples) }.unwrap();
@@ -14343,6 +14344,11 @@ mod export_lease_tests {
             let surface = Surface { base, format, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base, planes: [Some(PlaneTiling { sw: 0, elem_log2: if format == hal::Format::D16_UNORM { 1 } else { 2 } }), (stencil_base != 0).then_some(PlaneTiling { sw: 0, elem_log2: 0 })], meta: 0, cmask: false, clear: [0; 2] };
             with(|im| im.surface_image(&surface)).unwrap();
             let request = NativeDepthRequest { depth_base: base, depth_span: 0x0100_0000, stencil_base, stencil_span: if stencil_base != 0 { 0x0040_0000 } else { 0 } };
+            if stencil_base != 0 {
+                let alias = make_native_sample_fixture(stencil_base + crate::mem::PAGE, 169, 9, 8, 1, 9);
+                let sample = prepare_native_sample(&alias, None).unwrap();
+                assert!(unsafe { export_draw_with_depth(color, crate::mem::PAGE, &[sample], Some(request)) }.is_none(), "sample aliases stencil guest plane");
+            }
             assert!(unsafe { export_draw_with_depth(color, 0x0800_0000, &[], Some(request)) }.is_none(), "attachment overlap");
             let lease = unsafe { export_draw_with_depth(color, crate::mem::PAGE, &[], Some(request)) }.unwrap();
             let depth = lease.depth.as_ref().unwrap();
