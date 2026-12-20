@@ -175,14 +175,17 @@ pub(crate) fn register_internal_compute(
 }
 
 pub(super) fn forget_pipeline(handle: vk::Pipeline) {
+    if !crate::gpu::replay::digest_enabled() { return; }
     if let Some(ids) = IDENTITIES.lock().as_mut() { ids.pipelines.remove(&handle); }
 }
 
 pub(super) fn forget_layout(handle: vk::PipelineLayout) {
+    if !crate::gpu::replay::digest_enabled() { return; }
     if let Some(ids) = IDENTITIES.lock().as_mut() { ids.layouts.remove(&handle); }
 }
 
 pub(super) fn forget_set(handle: vk::DescriptorSetLayout) {
+    if !crate::gpu::replay::digest_enabled() { return; }
     if let Some(ids) = IDENTITIES.lock().as_mut() { ids.sets.remove(&handle); }
 }
 
@@ -266,15 +269,19 @@ pub(crate) fn register_sampler(handle: vk::Sampler, s: &crate::gpu::hal::Sampler
 }
 
 pub(super) fn forget_buffer(handle: vk::Buffer) {
+    if !crate::gpu::replay::digest_enabled() { return; }
     if let Some(ids) = IDENTITIES.lock().as_mut() { ids.buffers.remove(&handle); }
 }
 pub(super) fn forget_image(handle: vk::Image) {
+    if !crate::gpu::replay::digest_enabled() { return; }
     if let Some(ids) = IDENTITIES.lock().as_mut() { ids.images.remove(&handle); }
 }
 pub(super) fn forget_view(handle: vk::ImageView) {
+    if !crate::gpu::replay::digest_enabled() { return; }
     if let Some(ids) = IDENTITIES.lock().as_mut() { ids.views.remove(&handle); }
 }
 pub(super) fn forget_sampler(handle: vk::Sampler) {
+    if !crate::gpu::replay::digest_enabled() { return; }
     if let Some(ids) = IDENTITIES.lock().as_mut() { ids.samplers.remove(&handle); }
 }
 
@@ -333,6 +340,8 @@ struct Stream {
     digest: Digest,
     commands: u64,
     batches: u64,
+    incomplete_commands: u64,
+    untracked_buffers: u64,
     incomplete: BTreeSet<&'static str>,
 }
 
@@ -342,6 +351,8 @@ impl Default for Stream {
             digest: Digest::new(),
             commands: 0,
             batches: 0,
+            incomplete_commands: 0,
+            untracked_buffers: 0,
             incomplete: BTreeSet::new(),
         }
     }
@@ -351,6 +362,7 @@ impl Default for Stream {
 struct State {
     buffers: HashMap<vk::CommandBuffer, Stream>,
     queues: [Stream; 3],
+    unsupported_observations: u64,
     incomplete: BTreeSet<&'static str>,
 }
 
@@ -381,10 +393,13 @@ pub(crate) fn end_iteration(iteration: u32, completed: bool) {
         }
         let reasons = incomplete.iter().copied().collect::<Vec<_>>().join(", ");
         crate::info!(
-            "HAL recording digest v1 iteration {iteration} queue {name}: {:016x}; {} batches, {} commands; coverage {}{}",
+            "HAL recording digest v1 iteration {iteration} queue {name}: {:016x}; {} batches, {} commands; {} encoded commands incomplete, {} untracked buffers, {} unsupported path observations across all queues; coverage {}{}",
             stream.digest.finish(),
             stream.batches,
             stream.commands,
+            stream.incomplete_commands,
+            stream.untracked_buffers,
+            state.unsupported_observations,
             if incomplete.is_empty() { "complete for schema v1" } else { "partial: " },
             reasons
         );
@@ -394,6 +409,7 @@ pub(crate) fn end_iteration(iteration: u32, completed: bool) {
 pub(super) fn unsupported(reason: &'static str) {
     if ACTIVE.load(Ordering::Acquire) {
         if let Some(state) = STATE.lock().as_mut() {
+            state.unsupported_observations += 1;
             state.incomplete.insert(reason);
         }
     }
@@ -463,8 +479,10 @@ pub(crate) fn submitted(queue: usize, buffers: &[vk::CommandBuffer], has_sync: b
             stream.digest.u64(recorded.digest.value());
             stream.digest.u64(recorded.commands);
             stream.commands += recorded.commands;
+            stream.incomplete_commands += recorded.incomplete_commands;
             stream.incomplete.extend(recorded.incomplete.iter().copied());
         } else {
+            stream.untracked_buffers += 1;
             stream.digest.bytes(b"UnknownBuffer");
             stream.incomplete.insert("untracked command buffer");
         }
@@ -508,6 +526,7 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
     }
     stream.commands += 1;
     let d = &mut stream.digest;
+    let mut incomplete = BTreeSet::new();
     macro_rules! tag {
         ($name:literal $(, $value:expr)* $(,)?) => {{
             d.bytes($name.as_bytes());
@@ -515,7 +534,7 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
         }};
     }
     macro_rules! unresolved {
-        ($reason:literal) => { stream.incomplete.insert($reason); };
+        ($reason:literal) => { incomplete.insert($reason); };
     }
     match *op {
         Op::Begin(flags) => tag!("Begin", flags.as_raw()),
@@ -564,38 +583,38 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
         }
         Op::BindIndexBuffer(buffer, o, ty) => {
             tag!("BindIndexBuffer", o, ty.as_raw());
-            buffer_identity(d, &mut stream.incomplete, buffer, o);
+            buffer_identity(d, &mut incomplete, buffer, o);
         }
         Op::BindVertexBuffers(first, buffers, offsets) => {
             tag!("BindVertexBuffers", first, buffers.n, offsets.n);
             for (&buffer, &offset) in items::<vk::Buffer>(list, buffers).iter().zip(items::<u64>(list, offsets)) {
-                buffer_identity(d, &mut stream.incomplete, buffer, offset);
+                buffer_identity(d, &mut incomplete, buffer, offset);
             }
         }
         Op::Draw(a, b, c, e) => tag!("Draw", a, b, c, e),
         Op::DrawIndexed(a, b, c, e, f) => tag!("DrawIndexed", a, b, c, e, f),
         Op::DrawIndirect(buffer, o, n, s) => {
             tag!("DrawIndirect", o, n, s);
-            buffer_identity(d, &mut stream.incomplete, buffer, o);
+            buffer_identity(d, &mut incomplete, buffer, o);
         }
         Op::DrawIndexedIndirect(buffer, o, n, s) => {
             tag!("DrawIndexedIndirect", o, n, s);
-            buffer_identity(d, &mut stream.incomplete, buffer, o);
+            buffer_identity(d, &mut incomplete, buffer, o);
         }
         Op::DrawIndirectCount(buffer, o, count, ko, m, s) => {
             tag!("DrawIndirectCount", o, ko, m, s);
-            buffer_identity(d, &mut stream.incomplete, buffer, o);
-            buffer_identity(d, &mut stream.incomplete, count, ko);
+            buffer_identity(d, &mut incomplete, buffer, o);
+            buffer_identity(d, &mut incomplete, count, ko);
         }
         Op::DrawIndexedIndirectCount(buffer, o, count, ko, m, s) => {
             tag!("DrawIndexedIndirectCount", o, ko, m, s);
-            buffer_identity(d, &mut stream.incomplete, buffer, o);
-            buffer_identity(d, &mut stream.incomplete, count, ko);
+            buffer_identity(d, &mut incomplete, buffer, o);
+            buffer_identity(d, &mut incomplete, count, ko);
         }
         Op::DrawMeshTasks(x, y, z) => tag!("DrawMeshTasks", x, y, z),
         Op::DrawMeshTasksIndirect(buffer, o, n, s) => {
             tag!("DrawMeshTasksIndirect", o, n, s);
-            buffer_identity(d, &mut stream.incomplete, buffer, o);
+            buffer_identity(d, &mut incomplete, buffer, o);
         }
         Op::Dispatch(x, y, z) => tag!("Dispatch", x, y, z),
         Op::DispatchBase(v) => {
@@ -604,12 +623,12 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
         }
         Op::DispatchIndirect(buffer, o) => {
             tag!("DispatchIndirect", o);
-            buffer_identity(d, &mut stream.incomplete, buffer, o);
+            buffer_identity(d, &mut incomplete, buffer, o);
         }
         Op::CopyBuffer(src, dst, regions) => {
             tag!("CopyBuffer", regions.n);
-            buffer_identity(d, &mut stream.incomplete, src, 0);
-            buffer_identity(d, &mut stream.incomplete, dst, 0);
+            buffer_identity(d, &mut incomplete, src, 0);
+            buffer_identity(d, &mut incomplete, dst, 0);
             for r in items::<vk::BufferCopy>(list, regions) {
                 d.u64(r.src_offset);
                 d.u64(r.dst_offset);
@@ -618,40 +637,40 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
         }
         Op::CopyImage(src, a, dst, b, regions) => {
             tag!("CopyImage", a.as_raw(), b.as_raw(), regions.n);
-            image_identity(d, &mut stream.incomplete, src);
-            image_identity(d, &mut stream.incomplete, dst);
+            image_identity(d, &mut incomplete, src);
+            image_identity(d, &mut incomplete, dst);
             unresolved!("image copy fields");
         }
         Op::BlitImage(src, a, dst, b, regions, f) => {
             tag!("BlitImage", a.as_raw(), b.as_raw(), regions.n, f.as_raw());
-            image_identity(d, &mut stream.incomplete, src);
-            image_identity(d, &mut stream.incomplete, dst);
+            image_identity(d, &mut incomplete, src);
+            image_identity(d, &mut incomplete, dst);
             unresolved!("image blit fields");
         }
         Op::CopyBufferToImage(buffer, image, layout, regions) => {
             tag!("CopyBufferToImage", layout.as_raw(), regions.n);
-            buffer_identity(d, &mut stream.incomplete, buffer, 0);
-            image_identity(d, &mut stream.incomplete, image);
+            buffer_identity(d, &mut incomplete, buffer, 0);
+            image_identity(d, &mut incomplete, image);
             unresolved!("image copy fields");
         }
         Op::CopyImageToBuffer(image, layout, buffer, regions) => {
             tag!("CopyImageToBuffer", layout.as_raw(), regions.n);
-            image_identity(d, &mut stream.incomplete, image);
-            buffer_identity(d, &mut stream.incomplete, buffer, 0);
+            image_identity(d, &mut incomplete, image);
+            buffer_identity(d, &mut incomplete, buffer, 0);
             unresolved!("image copy fields");
         }
         Op::UpdateBuffer(buffer, offset, span) => {
             tag!("UpdateBuffer", offset);
             d.bytes(items::<u8>(list, span));
-            buffer_identity(d, &mut stream.incomplete, buffer, offset);
+            buffer_identity(d, &mut incomplete, buffer, offset);
         }
         Op::Marker(buffer, o, v) => {
             tag!("Marker", o, v);
-            buffer_identity(d, &mut stream.incomplete, buffer, o);
+            buffer_identity(d, &mut incomplete, buffer, o);
         }
         Op::FillBuffer(buffer, o, n, v) => {
             tag!("FillBuffer", o, n, v);
-            buffer_identity(d, &mut stream.incomplete, buffer, o);
+            buffer_identity(d, &mut incomplete, buffer, o);
         }
         Op::ClearColorImage(_, l, _, ranges) => {
             tag!("ClearColorImage", l.as_raw(), ranges.n);
@@ -667,7 +686,7 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
         }
         Op::BeginConditional(buffer, o) => {
             tag!("BeginConditional", o);
-            buffer_identity(d, &mut stream.incomplete, buffer, o);
+            buffer_identity(d, &mut incomplete, buffer, o);
         }
         Op::EndConditional => tag!("EndConditional"),
         Op::Barrier(a, b, f, memory, buffers, images) => {
@@ -744,7 +763,7 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
                             continue;
                         };
                         for info in items::<vk::DescriptorBufferInfo>(list, span) {
-                            buffer_identity(d, &mut stream.incomplete, info.buffer, info.offset);
+                            buffer_identity(d, &mut incomplete, info.buffer, info.offset);
                             d.u64(info.range);
                         }
                     }
@@ -755,10 +774,10 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
                         };
                         for info in items::<vk::DescriptorImageInfo>(list, span) {
                             if matches!(w.descriptor_type, T::SAMPLER | T::COMBINED_IMAGE_SAMPLER) {
-                                sampler_identity(d, &mut stream.incomplete, info.sampler);
+                                sampler_identity(d, &mut incomplete, info.sampler);
                             }
                             if w.descriptor_type != T::SAMPLER {
-                                view_identity(d, &mut stream.incomplete, info.image_view);
+                                view_identity(d, &mut incomplete, info.image_view);
                                 d.u32(info.image_layout.as_raw() as u32);
                             }
                         }
@@ -773,11 +792,27 @@ fn encode(stream: &mut Stream, op: &Op, list: &List) {
         }
         Op::LabelBegin(_) | Op::LabelEnd | Op::Checkpoint(_) => unreachable!(),
     }
+    if !incomplete.is_empty() {
+        stream.incomplete_commands += 1;
+        stream.incomplete.extend(incomplete);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_commands_are_counted_even_when_the_reason_repeats() {
+        let mut stream = Stream::default();
+        let list = List::default();
+        encode(&mut stream, &Op::Draw(3, 1, 0, 0), &list);
+        encode(&mut stream, &Op::DispatchIndirect(vk::Buffer::null(), 0), &list);
+        encode(&mut stream, &Op::DispatchIndirect(vk::Buffer::null(), 4), &list);
+        assert_eq!(stream.commands, 3);
+        assert_eq!(stream.incomplete_commands, 2);
+        assert!(stream.incomplete.contains("buffer identity"));
+    }
 
     #[test]
     fn scalar_arguments_and_payloads_change_digest() {
