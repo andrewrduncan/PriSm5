@@ -275,6 +275,10 @@ pub trait Backend: Sized + 'static {
     /// images before their first write; GPU memory reused without clearing showed old contents,
     /// e.g. half floats reading as infinity). The backend clears it before any work that can use it.
     fn create_image(d: &ImageDesc, system_first: bool) -> Result<(Self::Image, Self::ImageMemory, u64), String>;
+    /// Guest cache images may use backend-specific shared backing when opted in.
+    fn create_guest_image(d: &ImageDesc, system_first: bool) -> Result<(Self::Image, Self::ImageMemory, u64), String> {
+        Self::create_image(d, system_first)
+    }
     fn destroy_image(image: Self::Image, memory: Self::ImageMemory);
     /// Whether an image's memory is system memory the GPU reaches over the bus (a texture moved
     /// out of video memory under pressure); false where there is one pool.
