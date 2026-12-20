@@ -505,7 +505,7 @@ pub fn readable(a: u64, len: u64) -> bool {
     }
 }
 
-pub use ::platform::guestmem::{repaged, repage_seq, repaged_since};
+pub use ::platform::guestmem::{repage_seq, repaged_since};
 
 #[inline]
 pub fn take_repaged() -> Vec<(u64, u64)> {
@@ -2248,7 +2248,7 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     ::platform::legacy_memory::host_commit(&VM_OBSERVER, &RuntimeMemoryHooks, addr, size, prot)
 }
 
-pub use ::platform::legacy_memory::{DEFERRED_STATS, defer_decommits};
+pub use ::platform::legacy_memory::DEFERRED_STATS;
 use ::platform::legacy_memory::DEFERRED_LEN;
 
 pub fn retry_deferred() {
@@ -2592,7 +2592,7 @@ fn section_split(v: &Vma, at: u64, why: usize) {
 }
 
 // Runtime-specific host operations and diagnostics retained during M3(c)'s pure move.
-use ::platform::guestmem::{ChangeKind, GuestMemoryHooks, MappingTable, MapRequest, VmObserver};
+use ::platform::guestmem::{GuestMemoryHooks, MappingTable, MapRequest, VmObserver};
 use crate::vm_observer::{RuntimeVmObserver, VM_OBSERVER};
 #[cfg(test)]
 use crate::vm_observer::{RECORDED_EVENTS, RecordedEvent};
