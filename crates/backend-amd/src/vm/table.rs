@@ -72,8 +72,11 @@ struct Chunk {
     refs: u64,
 }
 
-/// Replaced tombstones: chunk bytes kept referenced until a TicketSet, detached from any VA.
+/// Replaced tombstones: chunk bytes kept referenced until a TicketSet and
+/// until the old VA is cleared or replaced. Retirement never clears the
+/// orphan's VA itself (it may already have a different live mapping).
 struct Orphan {
+    va: u64,
     until: TicketSet,
     src: (Section, u64),
     len: u64,
@@ -281,7 +284,7 @@ impl Table {
                 State::Retiring(u) => u,
             };
             occupied.push((s, iv.end));
-            self.orphans.push(Orphan { until, src: iv.src.expect("mapped interval has backing"), len: iv.end - s });
+            self.orphans.push(Orphan { va: s, until, src: iv.src.expect("mapped interval has backing"), len: iv.end - s });
         }
         // (A range a failed CLEAR left may still map old pages: mapping there must replace them.)
         occupied.extend(self.reclear.iter().filter(|&&(s, e)| s < end && va < e).map(|&(s, e)| (s.max(va), e.min(end))));
@@ -397,7 +400,9 @@ impl Table {
         }
         let mut i = 0;
         while i < self.orphans.len() {
-            if self.orphans[i].until.done_by(completed) {
+            let o = &self.orphans[i];
+            let stale = self.reclear.iter().any(|&(a, e)| a < o.va + o.len && o.va < e);
+            if o.until.done_by(completed) && !stale {
                 let o = self.orphans.swap_remove(i);
                 self.refs(k, o.src.0, o.src.1, o.len, false);
             } else {
@@ -658,13 +663,24 @@ mod tests {
         k.fail_clear = true;
         assert_eq!(t.mapped(&mut k, a, 2 * MB, None, &TicketSet::EMPTY), 2 * MB);
         assert_eq!(t.stale_bytes(), 2 * MB);
+        // Even after every old GPU ticket completes, persistent CLEAR failure
+        // leaves the old BO mapped. Its reference must survive another retire.
+        t.retire(&mut k, &ts(1, 1));
+        assert_eq!(t.stale_bytes(), 2 * MB);
+        assert_eq!(k.bos.len(), 1);
+        assert!(k.pages.contains_key(&a));
         // The second MiB gets a real mapping meanwhile; the retry must leave it alone.
-        k.fail_clear = false;
+        // Keep refusing CLEAR: only the still stale first MiB keeps the old chunk.
         t.mapped(&mut k, a + MB, MB, Some((D, 8 * MB)), &TicketSet::EMPTY);
+        t.retire(&mut k, &ts(1, 1));
+        assert_eq!(t.stale_bytes(), MB);
+        assert_eq!(k.bos.len(), 2);
+        k.fail_clear = false;
         t.retire(&mut k, &ts(1, 1));
         assert_eq!(t.stale_bytes(), 0);
         assert!(!k.pages.contains_key(&a), "stale page still mapped");
         assert!(k.pages.contains_key(&(a + MB)), "retry cleared a live mapping");
+        assert_eq!(k.bos.len(), 1);
         agree(&t, &k);
     }
 

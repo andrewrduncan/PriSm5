@@ -96,16 +96,16 @@ static READ_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 // This legacy title hook also embeds the Vulkan global completion word in generated CPU code.
 // Its pending writer must use the same global prefix, not compare independent queue sequences.
 fn pending_global(base: u64, size: u64) -> Option<gpu_backend::Ticket> {
-    let tickets = crate::gpu::backend::active().pending_writer(gpu_backend::GuestRange { start: base, size })?;
+    let tickets = crate::gpu::backend::on_backend!(b => gpu_backend::Backend::pending_writer(b, gpu_backend::GuestRange { start: base, size }))?;
     tickets.tickets().iter().copied().find(|t| t.queue == gpu_backend::QueueId::GLOBAL)
 }
 
 fn completed(ticket: gpu_backend::Ticket) -> bool {
-    crate::gpu::backend::active().done(ticket)
+    crate::gpu::backend::on_backend!(b => gpu_backend::Backend::done(b, ticket))
 }
 
 fn wait_writer(ticket: gpu_backend::Ticket) -> bool {
-    crate::gpu::backend::active().wait(ticket, std::time::Duration::from_millis(100)) == gpu_backend::WaitResult::Complete
+    crate::gpu::backend::on_backend!(b => gpu_backend::Backend::wait(b, ticket, std::time::Duration::from_millis(100))) == gpu_backend::WaitResult::Complete
 }
 
 /// A batch submitted with its guest writes noted (`exec`): one that writes the array is the

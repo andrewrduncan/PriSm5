@@ -99,13 +99,20 @@ mod manager {
     impl VmManager {
         /// Reserves the guest range in libdrm's VA allocator and starts empty.
         pub fn new(dev: Arc<Device>, files: Arc<dyn SectionFiles>, guest: (u64, u64)) -> Result<VmManager, String> {
-            let mut k = DrmKernel::new(dev, files)?;
+            Self::with_residency(dev, files, guest, None, None)
+        }
+
+        /// Optionally import each native chunk into the other API before its
+        /// guest VA can be published. The residency reference follows the BO's
+        /// existing chunk and retirement lifetime.
+        pub fn with_residency(dev: Arc<Device>, files: Arc<dyn SectionFiles>, guest: (u64, u64), residency: Option<super::kernel::ResidencyImport>, shared_chunk_bytes: Option<u64>) -> Result<VmManager, String> {
+            let mut k = DrmKernel::new(dev, files, residency)?;
             k.reserve(guest.0, guest.1 - guest.0)?;
             let importer = k.importer();
             let sh = Arc::new(Shared {
                 ev: Mutex::new(Events { q: VecDeque::new(), queued: 0, max: 0, stop: false }),
                 ev_cv: Condvar::new(),
-                st: Mutex::new(State { t: Table::new(chunk_bytes()), k, applied: 0, discarded: 0, warmed: (0, 0) }),
+                st: Mutex::new(State { t: Table::new(shared_chunk_bytes.unwrap_or_else(chunk_bytes)), k, applied: 0, discarded: 0, warmed: (0, 0) }),
                 st_cv: Condvar::new(),
             });
             let worker = if defer_on() {

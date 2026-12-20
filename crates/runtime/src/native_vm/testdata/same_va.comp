@@ -1,0 +1,16 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// E1: read and write guest memory through raw GPU virtual addresses (guest pointer == GPU VA).
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32s { uint v[]; };
+layout(push_constant) uniform P { uint64_t src; uint64_t dst; uint n; uint k; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    U32s s = U32s(p.src);
+    U32s d = U32s(p.dst);
+    uint x = s.v[i];
+    d.v[i] = x * p.k + i;
+    s.v[i] = x ^ 0xA5A5A5A5u; // write back through the source pointer too
+}

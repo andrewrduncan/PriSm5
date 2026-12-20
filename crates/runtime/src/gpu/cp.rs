@@ -8056,7 +8056,9 @@ impl Cp {
                 let args_checked = self.args_checked.take();
                 // DS_NATIVE_GFX: census/shadow draws; replace mode hands back a draw to run
                 // natively instead (not predicated draws): the translated queue is flushed first.
+                #[cfg(target_os = "linux")]
                 let native = if super::native_gfx::on() && h & 1 == 0 { super::native_gfx::draw(self, args.as_ref()) } else { None };
+                #[cfg(target_os = "linux")]
                 let replaced = native.is_some_and(|mut d| {
                     // Host image table: the exact sampled views, prepared through the translated
                     // view lookup before the batch is sealed (`images::prepare_native_sample`).
@@ -8112,10 +8114,13 @@ impl Cp {
                     crate::native_vm::gfx_shadow::note_path(t_path.elapsed(), queued, ok);
                     ok
                 });
+                #[cfg(not(target_os = "linux"))]
+                let replaced = false;
                 match args {
                     Some(_) if replaced => {}
                     Some(a) => {
                         self.draw(a);
+                        #[cfg(target_os = "linux")]
                         if crate::native_vm::gfx_shadow::verify_pending() {
                             if let Some(e) = self.exec.as_mut() {
                                 e.flush();

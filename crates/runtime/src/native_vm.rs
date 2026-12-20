@@ -14,7 +14,7 @@ use backend_amd::vm::kernel::SectionFiles;
 use backend_amd::vm::table::Section;
 use backend_amd::vm::VmManager;
 use platform::guestmem::{MapEvent, GUEST_BASE, GUEST_END};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
@@ -30,14 +30,13 @@ static MIRROR: OnceLock<Option<Mirror>> = OnceLock::new();
 /// mapped events, unmapping events, ns inside them, the slowest one (ns), unbacked bytes.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-struct Sections;
+pub(crate) struct Sections;
 
 impl SectionFiles for Sections {
     fn fd(&self, s: Section) -> Option<RawFd> {
         // One descriptor per section for the process's life (the VM manager imports pages from
         // it with udmabuf); `section_fd` hands out an independent one per call.
         static FDS: [OnceLock<std::os::fd::OwnedFd>; 2] = [OnceLock::new(), OnceLock::new()];
-        use std::os::fd::AsRawFd;
         let i = (s.0 != 0) as usize;
         if FDS[i].get().is_none() {
             let fd = crate::sections::section_fd(if i == 0 { crate::sections::Sec::Dmem } else { crate::sections::Sec::Anon }).ok()?;
@@ -122,35 +121,67 @@ pub fn pins() -> Vec<(u64, u64, u64, u64)> {
         .collect()
 }
 
+/// One reference to the Vulkan hostmem chunk also used by ordinary import
+/// windows. The shared fd makes native and Vulkan refer to one kernel BO.
+struct VulkanResidency(ash::vk::DeviceMemory);
+
+impl Drop for VulkanResidency {
+    fn drop(&mut self) {
+        use crate::gpu::vk::FreeTracked;
+        // The VM manager holds this reference through chunk retirement.
+        unsafe { crate::gpu::vk::ctx().device.free_tracked(self.0, None) };
+    }
+}
+
+fn import_vulkan_residency(section_fd: RawFd, off: u64, len: u64) -> Result<(OwnedFd, Box<dyn Send>), String> {
+    let (fd, mem, _) = crate::gpu::vk::hostmem::dmabuf::share_native_chunk(section_fd, off, len)?;
+    Ok((fd, Box::new(VulkanResidency(mem))))
+}
+
 fn start() -> Result<Mirror, String> {
     // Chunk imports pin section pages: shut out `give_back` while they do.
     backend_amd::vm::kernel::set_pin_guard(crate::gpu::vk::hostmem::dmabuf::with_pinning);
     if !crate::sections::on() {
         return Err("sections are off (guest memory is not file-backed)".into());
     }
-    let mut last = String::from("no AMD render node held by the Vulkan device");
-    for minor in 128..136 {
-        match Device::open(minor) {
-            Ok(dev) => {
-                let dev = Arc::new(dev);
-                if !dev.info.gfx.is_some_and(|g| g.admitted()) {
-                    return Err(format!("host gfx level {:?} not admitted", dev.info.gfx));
-                }
-                let vm = VmManager::new(dev.clone(), Arc::new(Sections), (GUEST_BASE, GUEST_END))?;
-                crate::info!("native VM mirror: renderD{minor} {:?}, DRM client {:?} shared with RADV, guest range {GUEST_BASE:#x}..{GUEST_END:#x} reserved", dev.info.gfx, dev.info.client);
-                return Ok(Mirror { vm, dev });
-            }
-            Err(e) => last = format!("renderD{minor}: {e}"),
+    let dev = selected_device()?;
+    let residency = crate::mem::env_is("DS_NATIVE_VK_RESIDENCY", "1")
+        .then_some(import_vulkan_residency as backend_amd::vm::kernel::ResidencyImport);
+    let shared_chunk = if residency.is_some() {
+        let chunk = crate::gpu::vk::hostmem::dmabuf::chunk_bytes();
+        if chunk == 0 {
+            return Err("same-VA residency needs Vulkan section chunks".into());
         }
+        Some(chunk)
+    } else {
+        None
+    };
+    let vm = VmManager::with_residency(dev.clone(), Arc::new(Sections), (GUEST_BASE, GUEST_END), residency, shared_chunk)?;
+    crate::info!("native VM mirror: {:?}, DRM client {:?} shared with RADV, guest range {GUEST_BASE:#x}..{GUEST_END:#x} reserved", dev.info.gfx, dev.info.client);
+    Ok(Mirror { vm, dev })
+}
+
+fn selected_device() -> Result<Arc<Device>, String> {
+    use ash::vk;
+    let c = crate::gpu::vk::ctx();
+    let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
+    unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut props) };
+    if drm.has_render == vk::FALSE {
+        return Err("Vulkan device has no DRM render node".into());
     }
-    Err(last)
+    let dev = Arc::new(Device::open(drm.render_minor)?);
+    if !dev.info.gfx.is_some_and(|g| g.admitted()) {
+        return Err(format!("host gfx level {:?} not admitted", dev.info.gfx));
+    }
+    Ok(dev)
 }
 
 /// The section and offset behind a mapping, as `mem::observer_map_event` derives it (Linux:
 /// every kind but Reserved is section-backed). Protection is not looked at: the mirror maps every
 /// section-backed mapping read-write whatever the guest's CPU protection (no `protected` hook),
 /// so a later change of protection needs no event.
-fn backing(v: &platform::guestmem::Vma) -> Option<(crate::sections::Sec, u64)> {
+pub(crate) fn backing(v: &platform::guestmem::Vma) -> Option<(crate::sections::Sec, u64)> {
     use platform::guestmem::VmaKind;
     match v.kind {
         VmaKind::Reserved => None,
@@ -173,7 +204,7 @@ pub fn mapped(ev: &MapEvent<'_>) {
     let Some((sec, off)) = ev.backing else { return };
     STATS[0].fetch_add(1, Relaxed);
     timed(|| {
-        let u = m.vm.mapped(v.start, v.size, Some((section(sec), off)), || TicketSet::EMPTY);
+        let u = m.vm.mapped(v.start, v.size, Some((section(sec), off)), check::submitted);
         STATS[4].fetch_add(u, Relaxed);
     });
     report();
@@ -503,4 +534,166 @@ pub fn e2_native(path: &std::path::Path, j: &serde_json::Value, guest_code: &[u8
     sorted.sort_by(f64::total_cmp);
     println!("e2-spec native: GPU time over {} runs: median {:.1} us (runs after the first), first {:.1} us; native e2-spec PASS", times.len(), sorted[sorted.len() / 2], times[0]);
     Ok(())
+}
+
+#[cfg(test)]
+mod residency_tests {
+    use super::*;
+    use ash::vk;
+    use backend_amd::sync::{QueueId, Ticket};
+    use std::os::fd::FromRawFd;
+
+    const BYTES: u64 = 64 << 10;
+    const WORDS: u32 = 1024;
+    static LIVE: AtomicU64 = AtomicU64::new(0);
+
+    struct File(OwnedFd);
+    impl SectionFiles for File {
+        fn fd(&self, sec: Section) -> Option<RawFd> {
+            (sec == Section(0)).then(|| self.0.as_raw_fd())
+        }
+        fn size(&self, _: Section) -> u64 {
+            BYTES
+        }
+    }
+
+    struct Tracked(Option<Box<dyn Send>>);
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            drop(self.0.take());
+            LIVE.fetch_sub(1, Relaxed);
+        }
+    }
+    fn tracked_import(section_fd: RawFd, off: u64, len: u64) -> Result<(OwnedFd, Box<dyn Send>), String> {
+        let (fd, owner) = import_vulkan_residency(section_fd, off, len)?;
+        LIVE.fetch_add(1, Relaxed);
+        Ok((fd, Box::new(Tracked(Some(owner)))))
+    }
+
+    #[test]
+    #[ignore = "requires RADV same-VA and udmabuf; run alone under gpu.lock"]
+    fn vulkan_same_va_residency_and_retirement() {
+        crate::gpu::vk::init().unwrap();
+        let c = crate::gpu::vk::ctx();
+        assert!(c.device_addresses);
+        let d = &c.device;
+        let dev = selected_device().unwrap();
+        let raw = unsafe { libc::memfd_create(c"same-va-test".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+        assert!(raw >= 0);
+        let file = Arc::new(File(unsafe { OwnedFd::from_raw_fd(raw) }));
+        assert_eq!(unsafe { libc::ftruncate(raw, BYTES as i64) }, 0);
+        assert_eq!(unsafe { libc::fcntl(raw, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) }, 0);
+        let src: Vec<u32> = (0..WORDS).map(|i| i ^ 0x12345678).collect();
+        let len = src.len() * 4;
+        assert_eq!(unsafe { libc::pwrite(raw, src.as_ptr().cast(), len, 0) }, len as isize);
+        // Vulkan-first: acquire an ordinary chunk reference before native
+        // mapping. The native importer must add a reference to this same
+        // allocation, not create another BO with the same section pages.
+        use crate::gpu::vk::hostmem::dmabuf;
+        let census = dmabuf::chunk_census();
+        let (fd, mem, ty) = dmabuf::share_native_chunk(raw, 0, BYTES).unwrap();
+        let ordinary = VulkanResidency(mem);
+        let chunk = dmabuf::chunk_bytes();
+        let vm = VmManager::with_residency(dev.clone(), file.clone(), (GUEST_BASE, GUEST_END), Some(tracked_import), Some(chunk)).unwrap();
+        let va = GUEST_BASE + (64 << 20);
+        vm.mapped(va, BYTES, Some((Section(0), 0)), || TicketSet::EMPTY);
+        assert!(vm.gpu_live(va, BYTES));
+        assert_eq!(LIVE.load(Relaxed), 1);
+        assert_eq!(dmabuf::chunk_census(), (census.0 + 1, census.1 + 2, census.2 + BYTES));
+        drop(fd);
+
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(include_bytes!("native_vm/testdata/same_va.spv"))).unwrap();
+        let mut pc = [0u8; 24];
+        pc[..8].copy_from_slice(&va.to_le_bytes());
+        pc[16..20].copy_from_slice(&WORDS.to_le_bytes());
+        pc[20..].copy_from_slice(&3u32.to_le_bytes());
+        unsafe {
+            let mut external = vk::ExternalMemoryBufferCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let buffer = d.create_buffer(&vk::BufferCreateInfo::default().size(BYTES)
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+                .push_next(&mut external), None).unwrap();
+            let req = d.get_buffer_memory_requirements(buffer);
+            assert!(req.size <= BYTES && req.memory_type_bits & (1 << ty) != 0);
+            d.bind_buffer_memory(buffer, mem, 0).unwrap();
+            let alias = d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+            assert_ne!(alias, 0);
+            // Read/write via the native guest mapping and via a normal Vulkan
+            // buffer address into the very same VkDeviceMemory chunk.
+            pc[8..16].copy_from_slice(&(alias + BYTES / 2).to_le_bytes());
+            let shader = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).unwrap();
+            let ranges = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(24)];
+            let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).unwrap();
+            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(shader).name(c"main");
+            let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+            let pipeline = d.create_compute_pipelines(vk::PipelineCache::default(), &[ci], None).unwrap()[0];
+            let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).unwrap();
+            let cmds = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap();
+            let cmd = cmds[0];
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            d.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+            d.cmd_dispatch(cmd, WORDS / 64, 1, 1);
+            d.end_command_buffer(cmd).unwrap();
+            let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
+            {
+                let queue = c.queue.lock();
+                if let Err(e) = d.queue_submit(*queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], fence) {
+                    std::mem::forget(vm);
+                    std::mem::forget(ordinary);
+                    panic!("same-VA Vulkan submit: {e}");
+                }
+            }
+            // On timeout retain the mapped backing and all pending Vulkan resources
+            // until process exit. The ignored test must run in its own process.
+            if let Err(e) = d.wait_for_fences(&[fence], true, 5_000_000_000) {
+                std::mem::forget(vm);
+                panic!("same-VA Vulkan fence: {e}");
+            }
+            d.destroy_fence(fence, None);
+            d.destroy_command_pool(pool, None);
+            d.destroy_pipeline(pipeline, None);
+            d.destroy_pipeline_layout(layout, None);
+            d.destroy_shader_module(shader, None);
+            d.destroy_buffer(buffer, None);
+        }
+        let mut got = vec![0u32; WORDS as usize];
+        assert_eq!(unsafe { libc::pread(raw, got.as_mut_ptr().cast(), len, (BYTES / 2) as i64) }, len as isize);
+        assert!(got.iter().zip(&src).enumerate().all(|(i, (&g, &s))| g == s.wrapping_mul(3).wrapping_add(i as u32)));
+        assert_eq!(unsafe { libc::pread(raw, got.as_mut_ptr().cast(), len, 0) }, len as isize);
+        assert!(got.iter().zip(&src).all(|(&g, &s)| g == s ^ 0xA5A5A5A5));
+
+        // The residency callback's owner must survive an unmap until all its
+        // tickets complete, even though this test's GPU fence has completed.
+        let mut pending = TicketSet::EMPTY;
+        pending.add(Ticket { queue: QueueId(0), seq: 1 });
+        vm.unmapping(va, BYTES, || pending);
+        vm.retire(&TicketSet::EMPTY);
+        vm.settle();
+        assert_eq!(LIVE.load(Relaxed), 1);
+        vm.retire(&pending);
+        vm.settle();
+        assert_eq!(LIVE.load(Relaxed), 0);
+        assert_eq!(dmabuf::chunk_census(), (census.0 + 1, census.1 + 1, census.2 + BYTES));
+        drop(ordinary);
+        assert_eq!(dmabuf::chunk_census(), census);
+
+        // Native-first order: no ordinary chunk yet. A later Vulkan window
+        // takes a reference to the existing native chunk.
+        vm.mapped(va, BYTES, Some((Section(0), 0)), || TicketSet::EMPTY);
+        assert!(vm.gpu_live(va, BYTES));
+        assert_eq!(dmabuf::chunk_census(), (census.0 + 1, census.1 + 1, census.2 + BYTES));
+        let (fd, mem, _) = dmabuf::share_native_chunk(raw, 0, BYTES).unwrap();
+        drop(fd);
+        let ordinary = VulkanResidency(mem);
+        assert_eq!(dmabuf::chunk_census(), (census.0 + 1, census.1 + 2, census.2 + BYTES));
+        vm.unmapping(va, BYTES, || TicketSet::EMPTY);
+        vm.retire(&TicketSet::EMPTY);
+        vm.settle();
+        assert_eq!(LIVE.load(Relaxed), 0);
+        assert_eq!(dmabuf::chunk_census(), (census.0 + 1, census.1 + 1, census.2 + BYTES));
+        drop(ordinary);
+        assert_eq!(dmabuf::chunk_census(), census);
+        assert!(dev.new_fault().is_none());
+    }
 }
