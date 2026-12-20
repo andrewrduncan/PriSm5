@@ -12,7 +12,8 @@
 //!
 //! The directory is `DS_NATIVE_STORE`, else `$XDG_CACHE_HOME/prism5/native-programs`, else
 //! `~/.cache/prism5/native-programs`. `DS_NATIVE_STORE=off` turns the store off (every lookup misses,
-//! nothing is written).
+//! nothing is written). `DS_NATIVE_STORE_VERIFY=1` independently lifts every hit and
+//! refuses and quarantines a mismatch in code or VGPR requirements.
 
 use super::aco::Lifted;
 use std::collections::HashMap;
@@ -120,6 +121,7 @@ struct Counters {
 
 pub struct Store {
     dir: Option<PathBuf>,
+    verify_hits: bool,
     quarantine: Mutex<HashMap<String, String>>,
     c: Counters,
 }
@@ -162,7 +164,7 @@ impl Store {
                 }
             }
         }
-        Store { dir, quarantine: Mutex::new(q), c: Counters::default() }
+        Store { dir, verify_hits: std::env::var("DS_NATIVE_STORE_VERIFY").as_deref() == Ok("1"), quarantine: Mutex::new(q), c: Counters::default() }
     }
 
     pub fn enabled(&self) -> bool {
@@ -223,6 +225,15 @@ impl Store {
             let us = t.elapsed().as_micros() as u64;
             self.c.hits.fetch_add(1, Ordering::Relaxed);
             self.c.hit_us.fetch_add(us, Ordering::Relaxed);
+            if self.verify_hits {
+                let fresh = lift()?;
+                if fresh.code != l.code || fresh.vgprs != l.vgprs {
+                    let reason = "fresh lift differs from stored native program";
+                    self.quarantine(key, reason);
+                    return Err(format!("native program {}: {reason}", key.id()));
+                }
+                eprintln!("native store verified {} against fresh lift", key.id());
+            }
             return Ok((l, Source::Store, us));
         }
         self.c.misses.fetch_add(1, Ordering::Relaxed);
@@ -381,6 +392,21 @@ mod tests {
         let mut other = k.clone();
         other.wave = 32;
         assert!(s2.get(&other).is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn verified_hit_rejects_an_independent_lift_mismatch() {
+        let d = dir("verify");
+        let mut s = Store::open(Some(d.clone()));
+        s.verify_hits = true;
+        let k = key(b"same guest code");
+        s.put(&k, &prog());
+        assert_eq!(s.get_or_lift(&k, || Ok(prog())).unwrap().1, Source::Store);
+        let mut other = prog();
+        other.code[0] ^= 1;
+        assert!(s.get_or_lift(&k, || Ok(other)).is_err());
+        assert!(s.quarantined(&k).is_some());
         let _ = fs::remove_dir_all(&d);
     }
 
