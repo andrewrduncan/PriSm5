@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::{dmempool, exec, present, zk};
+use super::{dmempool, exec, present};
 
 /// Immediate recording is statically dispatched on every command. The concrete queue also
 /// owns the Vulkan recording strategy (held work, promises, deferred submissions).
@@ -68,7 +68,13 @@ impl Backend for VulkanBackend {
 
     fn unmapping(&self, ev: &UnmapEvent<'_>) { dmempool::unmapping_event(ev); }
 
-    fn host_wrote(&self, range: GuestRange) { zk::cpu_dirty_range(range.start, range.size); }
+    fn host_wrote(&self, range: GuestRange) {
+        // The end of an actual host write, in the order HostWrite's guard used before M5.
+        // Sparse write-watch samples still use the backend's bulk zk::cpu_written path.
+        super::homes::cpu_written(range.start, range.size);
+        super::resident::host_write_end(range.start, range.size);
+        super::fe2::host_write_end(range.start, range.size);
+    }
 
     fn gpu_wrote(&self, _range: GuestRange, _by: &TicketSet) {
         panic!("cross-backend GPU writes require same-VA Vulkan mode");
