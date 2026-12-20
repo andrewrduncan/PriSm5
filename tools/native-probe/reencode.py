@@ -86,7 +86,7 @@ def convert(insts):
             t = pcs[i] + 4 + off * 4
             targets.setdefault(t, 'L%x' % t)
     last = max(i for i, x in enumerate(insts) if x[0] == 's_endpgm')
-    for i, (mn, ops, n, _) in enumerate(insts[: last + 1]):
+    for i, (mn, ops, n, enc) in enumerate(insts[: last + 1]):
         if pcs[i] in targets:
             out.append(targets[pcs[i]] + ':')
         if mn in ('s_inst_prefetch', 's_code_end'):
@@ -97,6 +97,13 @@ def convert(insts):
                 off -= 0x10000
             out.append('  %s %s' % (mn, targets[pcs[i] + 4 + off * 4]))
             continue
+        if mn == 'v_interp_p2_f16':
+            # LLVM's gfx1013 listing omits the destination half bit. Preserve
+            # it explicitly in the intermediate listing for the ACO lift.
+            w0 = int.from_bytes(enc[:4], 'little')
+            ops += ' dst_half:%d' % ((w0 >> 14) & 1)
+            if w0 & (1 << 15) and 'clamp' not in ops.split():
+                ops += ' clamp'
         if mn.endswith('_sdwa'):
             base = mn[: -len('_sdwa')]
             opl, mods = split_ops(ops)

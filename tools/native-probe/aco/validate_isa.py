@@ -20,7 +20,7 @@ import sys
 import tempfile
 
 
-def opcode_counts(mesa_path):
+def opcode_counts(mesa_path, gfx):
     """Mirror the pinned Mesa assembler's VOP3 promotion and source counts."""
     sys.dont_write_bytecode = True
     spec = importlib.util.spec_from_file_location("aco_opcodes", mesa_path)
@@ -31,14 +31,15 @@ def opcode_counts(mesa_path):
     packed = collections.defaultdict(set)
     promotion = {fmt.VOP1: 0x180, fmt.VOP2: 0x100, fmt.VOPC: 0, fmt.VOP3: 0}
     for instr in module.instructions.values():
-        if instr.op.gfx12 < 0:
+        opcode = instr.op.gfx12 if gfx == 'gfx1201' else instr.op.gfx11
+        if opcode < 0:
             continue
         if instr.format == fmt.VOP3P:
-            packed[instr.op.gfx12].add(len(instr.operands))
+            packed[opcode].add(len(instr.operands))
             continue
         if instr.format not in promotion:
             continue
-        opcode = instr.op.gfx12 + promotion[instr.format]
+        opcode += promotion[instr.format]
         num_operands = len(instr.operands)
         if instr.name == "v_writelane_b32_e64":
             num_operands = 2
@@ -95,13 +96,13 @@ def canonicalize_unused_sources(buf, pc, counts, packed):
     return True
 
 
-def decode(data, wave, lib, counts, packed):
+def decode(data, wave, lib, counts, packed, gfx):
     attr = f"+wavefrontsize{wave},-wavefrontsize{96 - wave}"
     ctx = lib.LLVMCreateDisasmCPUFeatures(
-        b"amdgcn-amd-amdhsa", b"gfx1201", attr.encode(), None, 0, None, None
+        b"amdgcn-amd-amdhsa", gfx.encode(), attr.encode(), None, 0, None, None
     )
     if not ctx:
-        raise ValueError("cannot initialize gfx1201 decoder")
+        raise ValueError(f"cannot initialize {gfx} decoder")
     # Use the full remaining span. Some LLVM AMD decoders crash on a truncated
     # instruction, so probing successive short input widths is unsafe.
     buf = (C.c_uint8 * len(data)).from_buffer_copy(data)
@@ -112,6 +113,19 @@ def decode(data, wave, lib, counts, packed):
     try:
         while pc < len(data):
             ptr = C.cast(C.byref(buf, pc), C.POINTER(C.c_uint8))
+            if pc + 8 <= len(data):
+                word0, word1 = struct.unpack_from("<II", buf, pc)
+                if word0 >> 26 == 0x3e:
+                    # GFX11+ export sources for disabled channels are unused;
+                    # Mesa encodes undefined VGPRs while LLVM prints "off".
+                    mask = word0 & 15
+                    canonical1 = word1
+                    for channel in range(4):
+                        if not mask & (1 << channel):
+                            canonical1 &= ~(255 << (8 * channel))
+                    if canonical1 != word1:
+                        struct.pack_into("<I", buf, pc+4, canonical1)
+                        normalized += 1
             size = lib.LLVMDisasmInstruction(ctx, ptr, len(data) - pc, pc, out, len(out))
             if not size and pc + 8 <= len(data) and canonicalize_unused_sources(buf, pc, counts, packed):
                 size = lib.LLVMDisasmInstruction(ctx, ptr, len(data) - pc, pc, out, len(out))
@@ -135,8 +149,8 @@ def validate(args):
     if not data or len(data) % 4:
         raise ValueError("host binary must contain complete instruction dwords")
     lib = load_llvm(args.llvm_lib)
-    counts, packed = opcode_counts(args.mesa_opcodes)
-    asm, canonical, normalized = decode(data, args.wave, lib, counts, packed)
+    counts, packed = opcode_counts(args.mesa_opcodes, args.gfx)
+    asm, canonical, normalized = decode(data, args.wave, lib, counts, packed, args.gfx)
     attr = f"+wavefrontsize{args.wave},-wavefrontsize{96 - args.wave}"
     wrapper = [args.tool_wrapper] if args.tool_wrapper else []
     with tempfile.TemporaryDirectory(prefix="host-isa-", dir=args.binary.parent) as directory:
@@ -147,7 +161,7 @@ def validate(args):
         source.write_text(".text\n" + "\n".join(asm) + "\n")
         env = dict(os.environ, NT_DIR=directory)
         result = subprocess.run(
-            wrapper + [args.llvm_mc, "-triple=amdgcn", "-mcpu=gfx1201", f"-mattr={attr}",
+            wrapper + [args.llvm_mc, "-triple=amdgcn", f"-mcpu={args.gfx}", f"-mattr={attr}",
                        "-filetype=obj", str(source), "-o", str(obj)],
             env=env, capture_output=True, text=True, timeout=60
         )
@@ -158,8 +172,11 @@ def validate(args):
             env=env, capture_output=True, check=True, timeout=60
         )
         assembled = raw.read_bytes()
-        if assembled != canonical:
-            offset = next((i for i, (a, b) in enumerate(zip(assembled, canonical)) if a != b),
+        # LLVM may assemble an unused source using the original inline-zero
+        # encoding even though its decoder only accepts the reserved-zero
+        # form. Accept differences solely in metadata-proved dead bits.
+        if len(assembled) != len(canonical) or any((a ^ c) & ~(o ^ c) for a, c, o in zip(assembled, canonical, data)):
+            offset = next((i for i, (a, c, o) in enumerate(zip(assembled, canonical, data)) if (a ^ c) & ~(o ^ c)),
                           min(len(assembled), len(canonical)))
             raise ValueError(f"reassembly differs at {offset:#x}, bytes {len(assembled)} vs {len(canonical)}")
     return len(asm), len(data), normalized
@@ -168,6 +185,7 @@ def validate(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda p: pathlib.Path(p).resolve())
+    parser.add_argument("--gfx", choices=("gfx1151", "gfx1201"), default="gfx1201")
     parser.add_argument("--wave", type=int, choices=(32, 64), required=True)
     parser.add_argument("--mesa-opcodes", type=pathlib.Path, required=True,
                         help="aco_opcodes.py from the exact Mesa source used to assemble this binary")
