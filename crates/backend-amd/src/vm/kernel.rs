@@ -195,9 +195,10 @@ const UDMABUF_CREATE: libc::c_ulong = (1 << 30) | ((std::mem::size_of::<UdmabufC
 const UDMABUF_FLAGS_CLOEXEC: u32 = 1;
 
 /// The guest's mappings are readable and writeable by the GPU (DESIGN.md §8 Q3: GPU-only
-/// protections later); guest code is not executed in place (rewritten code lives in the code
-/// window), so not executable.
-const GUEST_FLAGS: u64 = drm::PAGE_READABLE | drm::PAGE_WRITEABLE;
+/// protections later), and executable: the console runs shader code from guest memory, the E2
+/// path runs lifted code in place, and the GPU checks the PTE's execute bit on instruction
+/// fetch (an SQC permission fault without it, EVO 17:02Z).
+const GUEST_FLAGS: u64 = drm::PAGE_READABLE | drm::PAGE_WRITEABLE | drm::PAGE_EXECUTABLE;
 
 impl DrmKernel {
     pub fn new(dev: Arc<Device>, files: Arc<dyn SectionFiles>) -> Result<DrmKernel, String> {

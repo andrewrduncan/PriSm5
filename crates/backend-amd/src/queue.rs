@@ -401,7 +401,14 @@ impl Queue {
         // SAFETY: the chunk structs outlive the call.
         let r = unsafe { (self.dev.drm.f.amdgpu_cs_submit_raw2)(self.dev.dev, self.ctx, bo_list, chunks.len() as i32, chunks.as_mut_ptr(), &mut kseq) };
         if r != 0 {
-            return Err(self.lost().unwrap_or_else(|| QueueError::Submit(format!("amdgpu_cs_submit_raw2: {}", drm::errno_text(r)))));
+            // A lost context fails with ECANCELED; anything else is this submit's own error (the
+            // reset flags count device resets since the context was made, not this call).
+            if r == -libc::ECANCELED {
+                if let Some(l) = self.lost() {
+                    return Err(l);
+                }
+            }
+            return Err(QueueError::Submit(format!("amdgpu_cs_submit_raw2: {}", drm::errno_text(r))));
         }
         self.seq = seq;
         self.head = at + bytes;

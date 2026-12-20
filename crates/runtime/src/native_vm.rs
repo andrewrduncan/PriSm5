@@ -191,29 +191,38 @@ mod check {
     use std::time::Duration;
 
     const QUEUE: QueueId = QueueId(0);
+    /// The `--e2-spec` native dispatch's queue (`e2_native`).
+    pub const E2_QUEUE: QueueId = QueueId(1);
     const SAMPLE: u64 = 1024;
     const SAMPLES: usize = 32;
 
     static HANDLE: OnceLock<QueueHandle> = OnceLock::new();
     static SUBMITTED: AtomicU64 = AtomicU64::new(0);
+    pub static E2_HANDLE: OnceLock<QueueHandle> = OnceLock::new();
+    pub static E2_SUBMITTED: AtomicU64 = AtomicU64::new(0);
     /// Rounds, samples compared, samples that differed, bytes that differed.
     pub static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-    fn set(seq: u64) -> TicketSet {
+    fn set(check: u64, e2: u64) -> TicketSet {
         let mut t = TicketSet::EMPTY;
-        if seq > 0 {
-            t.add(Ticket { queue: QUEUE, seq });
+        if check > 0 {
+            t.add(Ticket { queue: QUEUE, seq: check });
+        }
+        if e2 > 0 {
+            t.add(Ticket { queue: E2_QUEUE, seq: e2 });
         }
         t
     }
 
-    /// Native work submitted so far (sampled under the VM lock by `unmapping`).
+    /// Native work submitted so far, on every native queue of the process (sampled in queue
+    /// order by `unmapping`).
     pub fn submitted() -> TicketSet {
-        set(SUBMITTED.load(std::sync::atomic::Ordering::Acquire))
+        let a = std::sync::atomic::Ordering::Acquire;
+        set(SUBMITTED.load(a), E2_SUBMITTED.load(a))
     }
 
     pub fn completed() -> TicketSet {
-        set(HANDLE.get().map_or(0, |h| h.point()))
+        set(HANDLE.get().map_or(0, |h| h.point()), E2_HANDLE.get().map_or(0, |h| h.point()))
     }
 
     pub fn start(m: &'static Mirror) {
@@ -340,4 +349,131 @@ pub fn status() -> String {
     m.vm.status(&mut s);
     s.push_str(&format!("; {} chunks pinned against give_back", backend_amd::vm::kernel::pinned_ranges().len()));
     s
+}
+
+
+/// `--e2-spec` with `DS_E2_NATIVE=1` (and `DS_NATIVE_VM=1`): the spec's dispatch on backend-amd
+/// through the runtime's own guest memory (native-engine DESIGN §6). The regions are already
+/// mapped and filled by the runtime (so mirrored into the GPU VM at their guest addresses), the
+/// guest descriptors patched and the guest program written; this writes the spec's host
+/// descriptor words and host program (`host_code`, lifted by the ACO bridge for `code_va`) over
+/// them, runs the dispatch `reps` times between GPU timestamps, writes the regions after the
+/// first run to `<spec>.native.bin`, and compares them with the translated path's
+/// `<spec>.vk.bin` (patched and code bytes skipped).
+#[allow(clippy::too_many_arguments)]
+pub fn e2_native(path: &std::path::Path, j: &serde_json::Value, regions: &[(u64, u64)], code_va: u64, rsrc1: u32, rsrc2: u32, initiator: u32, groups: &[u32], threads: &[u32], user: &[u32], reps: u32) -> Result<(), String> {
+    use backend_amd::pm4::{Dispatch, Ib};
+    use backend_amd::queue::{Engine, GpuBuf, Queue};
+    use std::time::Duration;
+    let Some(Some(m)) = MIRROR.get() else { return Err("DS_E2_NATIVE needs the native VM mirror (DS_NATIVE_VM=1) running".into()) };
+    let num = |v: &serde_json::Value| v.as_u64().ok_or_else(|| format!("not a number: {v}"));
+    let within = |va: u64, len: u64| regions.iter().any(|&(lo, size)| va >= lo && va + len <= lo + size);
+    let mut skip: Vec<(u64, u64)> = Vec::new();
+    // Host descriptor words over the guest ones.
+    for p in j["patches"].as_array().ok_or("spec: no patches")? {
+        let va = num(&p["va"])?;
+        let w: Vec<u32> = p["host"].as_array().ok_or("spec: patch without host words")?.iter().map(|v| num(v).map(|x| x as u32)).collect::<Result<_, _>>()?;
+        if va % 4 != 0 || !within(va, w.len() as u64 * 4) {
+            return Err(format!("spec: host patch outside a region at {va:#x}"));
+        }
+        // SAFETY: inside a region the runtime mapped read-write for this run.
+        unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), va as *mut u32, w.len()) };
+        skip.push((va, w.len() as u64 * 4));
+    }
+    let hex = j["host_code"].as_str().ok_or("spec: no host_code (lift it first)")?;
+    let host: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)).collect::<Result<_, _>>().map_err(|_| "spec: bad host_code hex")?;
+    let guest_len = j["guest_code"].as_str().map_or(0, |g| g.len() as u64 / 2);
+    if host.is_empty() || host.len() % 4 != 0 || !within(code_va, host.len() as u64) {
+        return Err("spec: host program does not fit the code region".into());
+    }
+    // SAFETY: inside the code region the runtime mapped for this run. The GPU reads the same
+    // pages through the mirror; nothing runs the guest program after this.
+    unsafe { std::ptr::copy_nonoverlapping(host.as_ptr(), code_va as *mut u8, host.len()) };
+    skip.push((code_va, (host.len() as u64).max(guest_len)));
+    let vgprs = j["host_vgprs"].as_u64().unwrap_or(1).max(1) as u32;
+    let granule = if initiator & 0x8000 != 0 { 8 } else { 4 };
+    let d = Dispatch {
+        code_va,
+        rsrc1: (rsrc1 & !0x3f) | ((rsrc1 & 0x3f).max((vgprs - 1) / granule)),
+        rsrc2,
+        rsrc3: 0,
+        threads: [threads[0], threads[1], threads[2]],
+        groups: [groups[0], groups[1], groups[2]],
+        tmpring: 0,
+        user: user.to_vec(),
+        initiator,
+    };
+    let mut q = Queue::new(&m.dev, check::E2_QUEUE, Engine::Compute { ring: 0 })?;
+    let _ = check::E2_HANDLE.set(q.handle());
+    let notes = GpuBuf::new(&m.dev, 4096, false, false)?;
+    let gfx12 = m.dev.info.gfx.is_some_and(|g| g.is_gfx12());
+    let period = crate::gpu::hal::timestamp_period() as f64;
+    let mut times = Vec::new();
+    for rep in 0..reps {
+        notes.write(0, &[0u8; 24]);
+        let mut ib = Ib::new(gfx12);
+        ib.acquire_inv();
+        ib.release(notes.va, None, false, false);
+        ib.dispatch(&d);
+        ib.release(notes.va + 8, None, false, false);
+        ib.release(notes.va + 16, Some(1), false, true);
+        let r = q.reserve(&mut ib).map_err(|e| format!("{e:?}"))?;
+        let next = q.submitted() + 1;
+        let t = m.vm.with_bo_list(|| check::E2_SUBMITTED.store(next, std::sync::atomic::Ordering::Release), |l| q.submit_reserved(r, &[], l))?.map_err(|e| format!("{e:?}"))?;
+        if !q.wait(t.seq, Duration::from_secs(10)).map_err(|e| format!("{e:?}"))? {
+            return Err("native dispatch did not complete in 10 s".into());
+        }
+        if let Some(f) = m.dev.new_fault() {
+            return Err(format!("VM fault {f:?}"));
+        }
+        let (t0, t1, done) = (notes.read_u64(0), notes.read_u64(8), notes.read_u64(16));
+        if done == 0 || t0 == 0 || t1 < t0 {
+            return Err("timestamps missing or unordered".into());
+        }
+        times.push((t1 - t0) as f64 * period / 1000.0);
+        if rep == 0 {
+            let mut out = Vec::new();
+            for &(va, size) in regions {
+                out.extend_from_slice(&va.to_le_bytes());
+                out.extend_from_slice(&size.to_le_bytes());
+                // SAFETY: the regions are mapped for this run; the dispatch completed.
+                out.extend_from_slice(unsafe { std::slice::from_raw_parts(va as *const u8, size as usize) });
+            }
+            std::fs::write(path.with_extension("native.bin"), &out).map_err(|e| e.to_string())?;
+            match std::fs::read(path.with_extension("vk.bin")) {
+                Ok(reference) => {
+                    let (mut differ, mut first) = (0u64, None);
+                    let mut at = 0usize;
+                    for &(va, size) in regions {
+                        let head = reference.get(at..at + 16).ok_or("reference truncated")?;
+                        if u64::from_le_bytes(head[..8].try_into().unwrap()) != va || u64::from_le_bytes(head[8..].try_into().unwrap()) != size {
+                            return Err(format!("reference region order differs at {va:#x}"));
+                        }
+                        let want = reference.get(at + 16..at + 16 + size as usize).ok_or("reference truncated")?;
+                        let got = &out[at + 16..at + 16 + size as usize];
+                        for (k, (a, b)) in got.iter().zip(want).enumerate() {
+                            let v = va + k as u64;
+                            if a != b && !skip.iter().any(|&(s, n)| v >= s && v < s + n) {
+                                differ += 1;
+                                first.get_or_insert((v, *a, *b));
+                            }
+                        }
+                        at += 16 + size as usize;
+                    }
+                    match first {
+                        None => println!("e2-spec native: first run {:.1} us; 0 bytes differ from the translated path's dump; no VM fault", times[0]),
+                        Some((v, a, b)) => println!("e2-spec native: first run {:.1} us; {differ} bytes differ from the translated path's dump (first at {v:#x}: native {a:#04x} translated {b:#04x})", times[0]),
+                    }
+                    if differ > 0 {
+                        return Err(format!("{differ} bytes differ"));
+                    }
+                }
+                Err(_) => println!("e2-spec native: first run {:.1} us; no {} to compare with", times[0], path.with_extension("vk.bin").display()),
+            }
+        }
+    }
+    let mut sorted = times[1.min(times.len() - 1)..].to_vec();
+    sorted.sort_by(f64::total_cmp);
+    println!("e2-spec native: GPU time over {} runs: median {:.1} us (runs after the first), first {:.1} us; native e2-spec PASS", times.len(), sorted[sorted.len() / 2], times[0]);
+    Ok(())
 }

@@ -570,6 +570,10 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
         e2_ref_hash(&mut input_hash, &size.to_le_bytes());
         e2_ref_hash(&mut input_hash, unsafe { std::slice::from_raw_parts(va as *const u8, size as usize) });
     }
+    #[cfg(target_os = "linux")]
+    if crate::mem::env_is("DS_E2_NATIVE", "1") {
+        return crate::native_vm::e2_native(path, &j, &regions, code_va, rsrc1, rsrc2, initiator, &groups, &threads, &user, reps);
+    }
     // (Programs read tables and pointers at addresses they compute: every page in the guest page
     // table, as a title's pages get there once a read misses.)
     if super::pagetable::address() != 0 {
