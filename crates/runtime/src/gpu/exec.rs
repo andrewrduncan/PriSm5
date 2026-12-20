@@ -24609,6 +24609,12 @@ impl Exec {
     /// Whether the block at `meta` was filled in this held stretch or in the held work before its
     /// run, with no image known to have it as metadata: an image's use with it waits for the commit.
     /// (Asked at such a use, which stops the stretch: the fill is marked `waited`.)
+    /// Whether `claim_meta` for this metadata would do nothing: no held work and no pending
+    /// fast clear on it (a native replacement of the draw then loses nothing).
+    pub(crate) fn meta_idle(&self, meta: u64) -> bool {
+        meta != 0 && !self.held && !self.stopped && !super::images::pending_meta_hit(meta)
+    }
+
     fn held_filled(&mut self, meta: u64) -> bool {
         if !self.held {
             return false;

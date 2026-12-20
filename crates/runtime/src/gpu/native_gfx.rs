@@ -304,11 +304,29 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
                 let has_s = super::images::has_stencil(surface.format);
                 (has_z && (dctl & 2 != 0 || db_render & 1 != 0)) || (has_s && (dctl & 1 != 0 || db_render & 2 != 0))
             });
-            let d = DrawIn { regs: words, es, ps, targets, depth, count: a.count, instances: a.instances, index };
+            // DCC metadata of a single DCC target (CB_COLORn_DCC_BASE, _EXT): the caller checks
+            // that the translated path's metadata claim would be a no-op for it.
+            let dcc_meta = match targets.as_slice() {
+                &[(i, info, ..)] if info & (1 << 28) != 0 => (ctx(0x28C94 + 0x3C * i) as u64) << 8 | (ctx(0x28EA0 + 4 * i) as u64 & 0xFF) << 40,
+                _ => 0,
+            };
+            let d = DrawIn { regs: words, es, ps, targets, depth, count: a.count, instances: a.instances, index, dcc_meta, meta_idle: false };
             drop(g);
             if replace() {
                 // Refuse known unsupported work before flushing Vulkan.
-                return (d.targets.len() == 1 && !d.depth && d.es.color_only && d.ps.color_only).then_some(d);
+                let why = if d.targets.len() != 1 {
+                    "colour target count"
+                } else if d.depth {
+                    "depth or stencil operation"
+                } else if !d.es.color_only {
+                    "ES not colour-only"
+                } else if !d.ps.color_only {
+                    "PS not colour-only"
+                } else {
+                    return Some(d);
+                };
+                note_refusal(why, &d);
+                return None;
             }
             if crate::native_vm::gfx_shadow::wanted() {
                 crate::native_vm::gfx_shadow::draw(d);
@@ -317,4 +335,13 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
         }
     }
     None
+}
+
+/// Logs each early replacement refusal reason once per (reason, ES, PS).
+fn note_refusal(why: &'static str, d: &DrawIn) {
+    static SEEN: Mutex<Option<std::collections::HashSet<(&'static str, u64, u64)>>> = Mutex::new(None);
+    let key = (why, d.es.launch.code_base, d.ps.launch.code_base);
+    if SEEN.lock().get_or_insert_with(Default::default).insert(key) {
+        crate::info!("native gfx replace: refused early: {why} (ES {:#x}, PS {:#x}, {} targets, {}x{})", key.1, key.2, d.targets.len(), d.count, d.instances.max(1));
+    }
 }

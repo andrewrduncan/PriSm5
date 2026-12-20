@@ -48,6 +48,11 @@ pub struct DrawIn {
     pub instances: u32,
     /// Index buffer address, size of one index (bytes), indices the buffer holds.
     pub index: Option<(u64, u32, u32)>,
+    /// CB_COLORn_DCC_BASE of the single target when it has DCC_ENABLE (else 0).
+    pub dcc_meta: u64,
+    /// Set by the caller after its flush: the translated draw's metadata claim for `dcc_meta`
+    /// would do nothing (no held work, no pending fast clear on that metadata).
+    pub meta_idle: bool,
 }
 
 struct Shadow {
@@ -307,10 +312,13 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         return Err("replacement requires one colour target".into());
     };
     let attrib3 = d.regs.iter().find(|r| r.0 == 0x28ee0 + 4 * i).map_or(0, |r| r.1);
+    // DCC_ENABLE without FAST_CLEAR: the host image holds the colour itself and the translated
+    // path only claims pending fast clears on the metadata, which the caller found idle.
+    let dcc_ok = info & (1 << 28) != 0 && d.dcc_meta != 0 && d.meta_idle;
     if base == 0 || view != 0 || attrib2 >> 28 != 0 || attrib3 & 0x1fff != 0 || (attrib3 >> 24) & 3 != 1
-        || info & ((1 << 28) | (1 << 13)) != 0
+        || info & (1 << 13) != 0 || (info & (1 << 28) != 0 && !dcc_ok)
     {
-        return Err("replacement target must be single-mip, single-layer, non-DCC colour without fast clear".into());
+        return Err(format!("replacement target must be single-mip, single-layer, non-DCC colour without fast clear (INFO {info:#x} ATTRIB2 {attrib2:#x} ATTRIB3 {attrib3:#x} view {view:#x})"));
     }
     if !d.es.color_only || !d.ps.color_only {
         return Err("replacement requires read-only user/constant buffer descriptors".into());

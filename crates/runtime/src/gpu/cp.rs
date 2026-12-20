@@ -8048,9 +8048,10 @@ impl Cp {
                 // DS_NATIVE_GFX: census/shadow draws; replace mode hands back a draw to run
                 // natively instead (not predicated draws): the translated queue is flushed first.
                 let native = if super::native_gfx::on() && h & 1 == 0 { super::native_gfx::draw(self, args.as_ref()) } else { None };
-                let replaced = native.is_some_and(|d| {
+                let replaced = native.is_some_and(|mut d| {
                     if let Some(e) = self.exec.as_mut() {
                         e.flush();
+                        d.meta_idle = e.meta_idle(d.dcc_meta);
                     }
                     crate::native_vm::gfx_shadow::replace(d)
                 });
