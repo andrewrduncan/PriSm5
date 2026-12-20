@@ -57,7 +57,9 @@ pub struct Dispatch {
     /// unproven scratch, DESIGN.md §4.2).
     pub tmpring: u32,
     pub user: Vec<u32>,
-    /// DISPATCH_INITIATOR bits from the guest (COMPUTE_SHADER_EN, ORDER_MODE, CS_W32_EN off).
+    /// DISPATCH_INITIATOR bits from the guest: COMPUTE_SHADER_EN, ORDER_MODE, USE_THREAD_DIMENSIONS
+    /// (bit 5: partial groups), CS_W32_EN (bit 15: wave32; the program must be lifted for wave32).
+    /// FORCE_START_AT_000 is added here.
     pub initiator: u32,
 }
 
@@ -149,7 +151,7 @@ impl Ib {
             self.sh(COMPUTE_USER_DATA_0, &d.user);
         }
         // FORCE_START_AT_000; wave64 (CS_W32_EN, bit 15, clear).
-        self.w.extend_from_slice(&[pkt3(DISPATCH_DIRECT, 3) | SHADER_TYPE_CS, d.groups[0], d.groups[1], d.groups[2], (d.initiator | 4) & !(1 << 15)]);
+        self.w.extend_from_slice(&[pkt3(DISPATCH_DIRECT, 3) | SHADER_TYPE_CS, d.groups[0], d.groups[1], d.groups[2], d.initiator | 4]);
     }
 
     /// Pads to a multiple of `align` dwords (the kernel's IB size alignment) with header-only
