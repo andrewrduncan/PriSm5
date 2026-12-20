@@ -5064,7 +5064,7 @@ fn reads_guest(i: &Inst, plan: &Plan) -> bool {
         Enc::Flat => true,
         // (Ray intersection reads tree nodes at addresses in registers.)
         Enc::Mimg => i.name().is_some_and(|n| n.starts_with("image_bvh")),
-        Enc::Smem => i.name().is_some_and(|n| n.starts_with("s_load_dword")) && !plan.inst_load.contains_key(&i.pc) && !plan.inst_res.contains_key(&i.pc) && !plan.user_reloads.contains_key(&i.pc) || i.name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) && !plan.inst_res.contains_key(&i.pc),
+        Enc::Smem => i.name().is_some_and(|n| n.starts_with("s_load_dword")) && !plan.inst_load.contains_key(&i.pc) && !plan.inst_res.contains_key(&i.pc) || i.name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) && !plan.inst_res.contains_key(&i.pc),
         _ => false,
     }
 }
@@ -5125,7 +5125,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     b.capability(Capability::ImageCubeArray);
     b.capability(Capability::ImageGatherExtended);
     b.extension("SPV_KHR_storage_buffer_storage_class");
-    let guest_access = guest_access(code, plan);
+    // (A hull pass reads its indexed draw's index buffer through the guest page table:
+    // `tess_hs_inputs`.)
+    let hs_indexed = tess::Tess::unpack(spec.tess).is_some_and(|t| t.mode == tess::MODE_HS && matches!(t.index_size, 2 | 4));
+    let guest_access = guest_access(code, plan) || hs_indexed;
     let physical = spec.addresses || spec.gpu_res != 0 || guest_access;
     if physical {
         b.capability(Capability::PhysicalStorageBufferAddresses);
@@ -6021,7 +6024,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let starts = block_starts(code);
     if has_pc_ops(code) {
         // Jumps to addresses in SGPRs: only the dispatcher follows them.
-        tr.warn("dispatcher translation (calls or computed jumps)".into());
+        let ops: Vec<String> = code.iter().filter(|i| crate::pcflow::is_pc_op(i)).take(4).map(|i| format!("{:#x}: {}", i.pc, crate::disasm(i))).collect();
+        tr.warn(format!("dispatcher translation (calls or computed jumps: {})", ops.join(", ")));
         emit_dispatch_loop(&mut tr, code, &starts)?;
     } else if starts.len() == 1 {
         tr.page_runs = mem::page_runs(code.iter(), &|i| mem::run_load(&tr, i));
