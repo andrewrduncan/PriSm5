@@ -3091,6 +3091,8 @@ pub mod gpures;
 pub mod drawcensus;
 #[cfg(target_os = "linux")]
 pub mod native_gfx;
+#[cfg(target_os = "linux")]
+pub mod native_cs;
 pub mod itemcensus;
 pub mod particles;
 pub mod forward;

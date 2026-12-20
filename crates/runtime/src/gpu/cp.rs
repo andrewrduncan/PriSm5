@@ -6571,6 +6571,10 @@ impl Cp {
         let mut e = self.exec.take().unwrap();
         super::xwait::note_command(&self.name);
         float_mode_census(self, "cs", 0x212);
+        #[cfg(target_os = "linux")]
+        if super::native_cs::on() {
+            super::native_cs::dispatch(self, initiator);
+        }
         e.dispatch(self, groups, initiator);
         self.exec = Some(e);
         self.split_if_due();
