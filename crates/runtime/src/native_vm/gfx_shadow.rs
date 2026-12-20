@@ -297,70 +297,84 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     if d.depth {
         return Err("depth or stencil test".into());
     }
-    if d.targets.is_empty() {
-        return Err("no colour target".into());
+    // One exported image at a time (the image cache's lease): one colour target.
+    let &[(i, info, attrib2, base, view)] = d.targets.as_slice() else {
+        return Err(format!("{} colour targets (one taken)", d.targets.len()));
+    };
+    if view != 0 {
+        return Err(format!("target {i}: view {view:#x}"));
     }
-    // Images first: the cheap refusals before preparing programs.
-    let mut exports = Vec::new();
-    for &(i, info, attrib2, base, view) in &d.targets {
-        if view != 0 {
-            return Err(format!("target {i}: view {view:#x}"));
-        }
-        // SAFETY: the caller flushed the translated queue and holds the CP thread: no Vulkan
-        // recording of this image until native_wrote returns.
-        let e = unsafe { crate::gpu::images::export(base) }.ok_or_else(|| format!("target {i} {base:#x}: no exportable image"))?;
-        let (h, w) = ((attrib2 & 0x3fff) + 1, ((attrib2 >> 14) & 0x3fff) + 1);
-        if e.extent[0] != w || e.extent[1] != h || e.mips != 1 || e.layers != 1 {
-            return Err(format!("target {i}: image {:?} x{} mips x{} layers, guest {w}x{h}", e.extent, e.mips, e.layers));
-        }
-        let attrib3 = reemit::attrib3_from_modifier(e.backing.modifier).ok_or_else(|| format!("target {i}: modifier {:#x}", e.backing.modifier))?;
-        if e.backing.modifier == 0 {
-            let b = bpp((info >> 2) & 0x1f).ok_or("colour format")?;
-            if e.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
-                return Err(format!("target {i}: linear row pitch {} for {w} x {b} B", e.backing.row_pitch));
-            }
-        }
-        exports.push((i, base, attrib3, e));
-    }
+    let (h, w) = ((attrib2 & 0x3fff) + 1, ((attrib2 >> 14) & 0x3fff) + 1); // ATTRIB2: MIP0_HEIGHT 0..13, MIP0_WIDTH 14..27
+    let b = bpp((info >> 2) & 0x1f).ok_or("colour format")?;
+    // Programs before the lease: the lease holds the image cache.
     let es = stage(m, &d.es, &d.regs)?;
     let ps = stage(m, &d.ps, &d.regs)?;
     let mut g = shadow_state(m)?;
     let sh = g.as_mut().unwrap();
     let (es_p, ps_p) = place(sh, d, &es, &ps)?;
-    let mut imports = Vec::new();
-    let mut waits = Vec::new();
-    let mut targets = [None; 8];
-    for (i, _, attrib3, e) in &exports {
-        let buf = backend_amd::queue::ImportedBuf::import(&m.dev, e.backing.fd.as_raw_fd())?;
-        let sync = backend_amd::queue::ImportedSyncobj::import(&m.dev, e.ready.0.as_raw_fd())?;
-        waits.push((sync.handle, e.ready.1));
-        targets[*i as usize] = Some(ColorTarget { va: buf.va + e.backing.offset, attrib3: *attrib3 });
-        imports.push((buf, sync));
-    }
-    let mut ib = build(sh, d, &es_p, &ps_p, &targets)?;
+
+    // SAFETY: the caller flushed the translated queue and holds the CP thread, so no
+    // translated recording or remap happens until the lease is returned below, on this thread.
+    let lease = unsafe { crate::gpu::images::export(base) }.ok_or_else(|| format!("target {i} {base:#x}: no exportable image"))?;
+    // Refusals from here hand the image back with cancel (nothing submitted).
+    let check = || -> Result<u32, String> {
+        if lease.extent[0] != w || lease.extent[1] != h || lease.mips != 1 || lease.layers != 1 {
+            return Err(format!("target {i}: image {:?} x{} mips x{} layers, guest {w}x{h}", lease.extent, lease.mips, lease.layers));
+        }
+        let attrib3 = reemit::attrib3_from_modifier(lease.backing.modifier).ok_or_else(|| format!("target {i}: modifier {:#x}", lease.backing.modifier))?;
+        if lease.backing.modifier == 0 && lease.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
+            return Err(format!("target {i}: linear row pitch {} for {w} x {b} B", lease.backing.row_pitch));
+        }
+        Ok(attrib3)
+    };
+    let prepared = check().and_then(|attrib3| {
+        let buf = backend_amd::queue::ImportedBuf::import(&m.dev, lease.backing.fd.as_raw_fd())?;
+        let sync = backend_amd::queue::ImportedSyncobj::import(&m.dev, lease.ready.0.as_raw_fd())?;
+        let mut targets = [None; 8];
+        targets[i as usize] = Some(ColorTarget { va: buf.va + lease.backing.offset, attrib3 });
+        let ib = build(sh, d, &es_p, &ps_p, &targets)?;
+        Ok((buf, sync, ib, attrib3))
+    });
+    let (buf, sync, mut ib, attrib3) = match prepared {
+        Ok(p) => p,
+        Err(e) => {
+            // SAFETY: nothing was submitted for this lease.
+            unsafe { lease.cancel() }.map_err(|c| format!("STOP cancel after '{e}': {c}"))?;
+            return Err(e);
+        }
+    };
     sh.done += 1;
     let n = sh.done as u64;
     sh.label.write(0, &[0u8; 8]);
     ib.release(sh.label.va, Some(n), false, true);
-    let kms: Vec<u32> = imports.iter().map(|(b, _)| b.kms).collect();
-    let t = m.vm.with_bo_list_plus(&kms, || {}, |l| sh.q.submit(&mut ib, &waits, l)).map_err(|e| format!("STOP bo list: {e}"))?.map_err(|e| format!("STOP submit: {e:?}"))?;
+    let waits = [(sync.handle, lease.ready.1)];
+    let submitted = m.vm.with_bo_list_plus(&[buf.kms], || {}, |l| sh.q.submit(&mut ib, &waits, l));
+    let t = match submitted {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
+            unsafe { lease.cancel() }.map_err(|c| format!("STOP cancel after a failed submit: {c}"))?;
+            return Err(format!("STOP submit: {e:?}"));
+        }
+        Err(e) => {
+            unsafe { lease.cancel() }.map_err(|c| format!("STOP cancel after a failed BO list: {c}"))?;
+            return Err(format!("STOP bo list: {e}"));
+        }
+    };
     GFX_SUBMITTED.store(t.seq, std::sync::atomic::Ordering::Release);
-    if !sh.q.wait(t.seq, Duration::from_secs(2)).map_err(|e| format!("STOP wait: {e:?}"))? {
-        return Err(format!("STOP replacement draw did not complete in 2 s ({} indices)", d.count));
-    }
+    // Hand the image back on the native completion (native_wrote waits for it); a hang or
+    // fault then fails the handback, which the lease turns into a lost device.
+    let fd = sh.q.handle().export_fd().map_err(|e| format!("STOP queue syncobj: {e}"))?;
+    // SAFETY: a fresh descriptor from export_fd.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let t1 = Instant::now();
+    let outcome = crate::gpu::images::native_wrote(lease, fd, t.seq).map_err(|e| format!("STOP handback: {e}"))?;
+    let gpu_us = t1.elapsed().as_micros();
     if let Some(f) = m.dev.new_fault() {
         return Err(format!("STOP VM fault {f:?}"));
     }
     if sh.label.read_u64(0) != n {
         return Err("STOP end label missing".into());
     }
-    // Hand the images back to Vulkan.
-    for (_, base, _, e) in &exports {
-        let fd = sh.q.handle().export_fd().map_err(|e| format!("STOP queue syncobj: {e}"))?;
-        // SAFETY: a fresh descriptor from export_fd.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        unsafe { crate::gpu::images::native_wrote(*base, e.generation, fd, t.seq) }.map_err(|e| format!("STOP handback: {e}"))?;
-    }
-    drop(imports);
-    Ok(format!("{} {}x{}, {} targets {:?}", if d.index.is_some() { "indexed" } else { "auto" }, d.count, d.instances.max(1), exports.len(), exports.iter().map(|(_, b, a, e)| (format!("{b:#x}"), e.backing.modifier, *a)).collect::<Vec<_>>()))
+    drop((buf, sync));
+    Ok(format!("{} {}x{}, target {base:#x} attrib3 {attrib3:#x}, {outcome:?}, wait {gpu_us} us", if d.index.is_some() { "indexed" } else { "auto" }, d.count, d.instances.max(1)))
 }
