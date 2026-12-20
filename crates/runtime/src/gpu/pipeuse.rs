@@ -192,7 +192,8 @@ fn state() -> &'static State {
             std::thread::sleep(std::time::Duration::from_secs(10));
             flush();
         });
-        let latest: HashMap<u64, u32> = placed.into_iter().filter(|&(_, (s, _))| s + ahead_sessions() >= session).map(|(k, (_, n))| (k, n)).collect();
+        let back = ahead_sessions();
+        let latest: HashMap<u64, u32> = placed.into_iter().filter(|&(_, (s, _))| s + back >= session).map(|(k, (_, n))| (k, n)).collect();
         State { session, recent, by_world, latest }
     })
 }
