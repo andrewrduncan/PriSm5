@@ -52,33 +52,42 @@ fn on() -> bool {
     crate::mem::env_is("DS_NATIVE_VM", "1")
 }
 
-/// Starts the mirror (after the Vulkan device exists), mirroring the mappings already made.
+/// Starts the mirror (after the Vulkan device exists), mirroring the mappings already made. The
+/// snapshot and the publication of the mirror happen under the mapping table's lock, which every
+/// map event holds: an event is either in the snapshot or delivered after, never both or neither.
 pub fn init() {
-    if !on() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !on() || MIRROR.get().is_some() {
         return;
     }
-    let m = MIRROR.get_or_init(|| match start() {
-        Ok(m) => Some(m),
-        Err(e) => {
-            crate::info!("native VM mirror: not started: {e}");
-            None
-        }
-    });
-    let Some(m) = m else { return };
-    let (mut n, mut unbacked) = (0u64, 0u64);
-    let t0 = std::time::Instant::now();
-    {
-        let table = crate::mem::mapping_read();
-        for v in table.all() {
-            if let Some(b) = backing(v) {
-                unbacked += m.vm.mapped(v.start, v.size, Some((section(b.0), b.1)), || TicketSet::EMPTY);
-                n += 1;
+    ONCE.call_once(|| {
+        let m = match start() {
+            Ok(m) => m,
+            Err(e) => {
+                crate::info!("native VM mirror: not started: {e}");
+                let _ = MIRROR.set(None);
+                return;
+            }
+        };
+        let (mut n, mut unbacked) = (0u64, 0u64);
+        let t0 = std::time::Instant::now();
+        {
+            let table = crate::mem::mapping_read();
+            for v in table.all() {
+                if let Some(b) = backing(v) {
+                    unbacked += m.vm.mapped(v.start, v.size, Some((section(b.0), b.1)), || TicketSet::EMPTY);
+                    n += 1;
+                }
+            }
+            if MIRROR.set(Some(m)).is_err() {
+                unreachable!("native VM mirror published twice");
             }
         }
-    }
-    let mut s = String::new();
-    m.vm.status(&mut s);
-    crate::info!("native VM mirror: started; {n} existing mappings mirrored in {:.1} ms ({unbacked} bytes unbacked); {s}", t0.elapsed().as_secs_f64() * 1e3);
+        let Some(Some(m)) = MIRROR.get() else { return };
+        let mut s = String::new();
+        m.vm.status(&mut s);
+        crate::info!("native VM mirror: started; {n} existing mappings mirrored in {:.1} ms ({unbacked} bytes unbacked); {s}", t0.elapsed().as_secs_f64() * 1e3);
+    });
 }
 
 /// The section ranges the mirror's chunks pin, as (device, inode, from, to) of the section files:
@@ -125,11 +134,12 @@ fn start() -> Result<Mirror, String> {
 }
 
 /// The section and offset behind a mapping, as `mem::observer_map_event` derives it (Linux:
-/// every kind but Reserved is section-backed), for mappings with access.
+/// every kind but Reserved is section-backed). Protection is not looked at: the mirror maps every
+/// section-backed mapping read-write whatever the guest's CPU protection (no `protected` hook),
+/// so a later change of protection needs no event.
 fn backing(v: &platform::guestmem::Vma) -> Option<(crate::sections::Sec, u64)> {
     use platform::guestmem::VmaKind;
     match v.kind {
-        _ if v.prot == 0 => None,
         VmaKind::Reserved => None,
         VmaKind::Direct => Some((crate::sections::Sec::Dmem, v.phys)),
         _ => Some((crate::sections::Sec::Anon, v.off)),
@@ -147,7 +157,7 @@ fn timed(f: impl FnOnce()) {
 pub fn mapped(ev: &MapEvent<'_>) {
     let Some(Some(m)) = MIRROR.get() else { return };
     let v = ev.mapping;
-    let Some((sec, off)) = ev.backing.filter(|_| v.prot != 0) else { return };
+    let Some((sec, off)) = ev.backing else { return };
     STATS[0].fetch_add(1, Relaxed);
     timed(|| {
         let u = m.vm.mapped(v.start, v.size, Some((section(sec), off)), || TicketSet::EMPTY);
