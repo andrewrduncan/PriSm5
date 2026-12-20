@@ -5994,6 +5994,17 @@ fn lockstep_census_as_set(spec: &Spec, code: &[Inst]) -> String {
         let structured = !has_pc_ops(code) && (starts.len() == 1 || matches!(loop_ranges(code, &starts), Some(loops) if !spec.force_dispatcher && (loops.is_empty() || !spec.dispatcher_for_loops)));
         format!(" plan=[{}]", wave_subgroup_plan(spec, code, structured, &Default::default()).err().unwrap_or("native"))
     } + &crate::wavered::refusals(code, spec.wave64).iter().map(|(w, at, why)| format!(" refused@{w:#x}:{at:#x}:{}", why.replace(' ', "_"))).collect::<String>()
+        + &{
+            // Branches a wave takes as one on a condition its lanes differ in (VCC or the
+            // condition code, not EXEC): each lane alone takes them for itself.
+            let u = crate::uniform::analyze_with(code, wave_dependent_sgprs(spec), starts_full(spec));
+            let at: Vec<u32> = code
+                .iter()
+                .filter(|i| u.divergent_branches.contains(&i.pc) && matches!(i.base_name(), Some("s_cbranch_vccz" | "s_cbranch_vccnz" | "s_cbranch_scc0" | "s_cbranch_scc1")))
+                .map(|i| i.pc)
+                .collect();
+            format!(" wave_branches={}{}", at.len(), at.first().map_or(String::new(), |pc| format!("@{pc:#x}")))
+        }
 }
 
 /// What subgroups of 64 lanes ([`Spec::wave_sg64`]) cover of a single wave's divergent

@@ -124,6 +124,14 @@ saveexec made it EXEC (`DS_EXEC_VALUES`, now on by default; the card's standing 
 passes whole for the first time, 53 of 53; four small GTA VI programs change plan). What it
 still shows wrong is known and left: a branch on VCC or the condition code over vector code is
 taken by each lane for itself where a wave takes it as one (19 of 302 uncounted cases).
+The lockstep census counts such branches (`wave_branches=`: on VCC or the condition code, lane
+dependent to `uniform`): 610 of GTA VI's 1,023 learned compute programs have one, 133 of them
+translated per lane. Read by hand they are of two forms, both right per lane: VCC is the EXEC
+just narrowed (`s_cselect_b64 s32, exec, 0; s_mov_b64 vcc, s32; s_mov_b64 exec, s32;
+s_cbranch_vccz`: the lane that leaves is off in the wave too), or the compare is of values every
+lane holds alike though they sit in vector registers (a loop's counter, `v_cmp_ge_f32 vcc, s20,
+v9; s_cbranch_vccz`). The generator's form, lanes that differ and vector code behind that all of
+them run, no compiler's output had.
 
 Review C30 (native waves: an EXEC widened in one block is forgotten in the next) is written as
 `DS_WIDE_EXEC_BLOCKS` and off: closing it by pattern sends 350 (strict) or 239 (moves trusted as
