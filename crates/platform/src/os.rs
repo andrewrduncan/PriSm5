@@ -813,7 +813,7 @@ pub unsafe fn GetCurrentProcessId() -> u32 {
     std::process::id()
 }
 pub unsafe fn GetCurrentThreadId() -> u32 {
-    unsafe { (crate::sys::gettid() as i64) as u32 }
+    (crate::sys::gettid() as i64) as u32
 }
 pub unsafe fn GetCurrentThread() -> HANDLE {
     unsafe { (-(GetCurrentThreadId() as isize) - 2) as HANDLE }

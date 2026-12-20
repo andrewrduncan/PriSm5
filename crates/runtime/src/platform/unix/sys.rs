@@ -40,3 +40,14 @@ pub unsafe fn gregs<'a>(uc: *const libc::ucontext_t) -> &'a mut [i64] {
         crate::hostarch::no_title_code("the x86-64 registers of a signal context")
     }
 }
+
+/// An empty unlinked scratch file for tests (no seals: tests grow and shrink it). -1 on failure.
+#[cfg(test)]
+pub fn scratch_file() -> i32 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!("prism5-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path) else { return -1 };
+    let _ = std::fs::remove_file(&path);
+    std::os::fd::IntoRawFd::into_raw_fd(f)
+}
