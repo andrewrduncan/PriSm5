@@ -4705,7 +4705,7 @@ fn plain_rw(a: u64, n: u64) -> bool {
     use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE};
     let mut p = a;
     while p < a + n {
-        let Some(info) = vm::query(p as u64) else {
+        let Some(info) = vm::query(p) else {
             return false;
         };
         if info.state != MEM_COMMIT || info.protect != PAGE_READWRITE {

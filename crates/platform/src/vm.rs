@@ -146,7 +146,8 @@ pub struct Region {
     pub protect: u32,
 }
 
-/// The region holding `a`, when the host answers.
+/// The region holding `a`, when the host answers. On Unix the protection overlay callback
+/// runs under the host mapping lock and must only read lock-free state without re-entering VM.
 #[inline]
 pub fn query(a: u64, #[cfg(unix)] protection_span: impl FnOnce(u64, u64) -> (u64, bool)) -> Option<Region> {
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };

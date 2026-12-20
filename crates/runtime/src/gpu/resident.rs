@@ -582,7 +582,7 @@ fn protect_regions(a: u64, e: u64, prot: u32, need_rw: bool) -> bool {
     let mut regions = Vec::new();
     let mut p = a;
     while p < e {
-        let Some(info) = vm::query(p as u64) else {
+        let Some(info) = vm::query(p) else {
             return false;
         };
         if need_rw && (info.state != MEM_COMMIT || info.protect != PAGE_READWRITE) {
@@ -619,7 +619,7 @@ enum RegionKind {
 /// The memory region holding `p`, clipped to `e`: (end, kind).
 fn region_kind(p: u64, e: u64) -> (u64, RegionKind) {
     use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
-    let Some(info) = vm::query(p as u64) else {
+    let Some(info) = vm::query(p) else {
         return (e, RegionKind::Other);
     };
     let end = (info.base + info.size).min(e).max(p + PAGE);
@@ -682,7 +682,7 @@ fn mask_runs(masks: &[u32]) -> String {
 /// Whether the page holding `a` is committed and readable now.
 fn readable_now(a: u64) -> bool {
     use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
-    let Some(info) = vm::query(a as u64) else {
+    let Some(info) = vm::query(a) else {
         return false;
     };
     info.state == MEM_COMMIT && info.protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && info.protect != 0
@@ -692,7 +692,7 @@ fn plain_rw(a: u64, n: u64) -> bool {
     use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE};
     let mut p = a;
     while p < a + n {
-        let Some(info) = vm::query(p as u64) else {
+        let Some(info) = vm::query(p) else {
             return false;
         };
         if info.state != MEM_COMMIT || info.protect != PAGE_READWRITE {
@@ -4105,7 +4105,7 @@ pub fn own_begin(ranges: &[(u64, u64)]) -> Option<std::sync::Arc<Owned>> {
         // does: an access faulting while the protection changes is ours.
         let mut p = a;
         while p < e {
-            let Some(info) = vm::query(p as u64) else {
+            let Some(info) = vm::query(p) else {
                 break;
             };
             let end = (info.base + info.size).min(e).max(p + PAGE);

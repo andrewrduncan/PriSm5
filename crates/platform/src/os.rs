@@ -407,6 +407,8 @@ pub unsafe fn VirtualProtect(
     1
 }
 
+/// `protection_span` runs with MAPS held. It must only read the runtime's lock-free protection
+/// state and must not re-enter the VM, acquire MAPS, or wait on another mapping operation.
 pub unsafe fn VirtualQuery(
     address: *const c_void,
     out: *mut MEMORY_BASIC_INFORMATION,
@@ -1384,17 +1386,19 @@ mod tests {
         assert!(!p.is_null());
         let a = p as u64;
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut queried = None;
         let size = unsafe {
             VirtualQuery(p, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>(), |start, end| {
-                assert_eq!((start, end), (a, a + (2 * PAGE) as u64));
+                queried = Some((start, end));
                 (a + PAGE as u64, true)
             })
         };
+        assert_eq!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 1);
         assert_ne!(size, 0);
+        assert_eq!(queried, Some((a, a + (2 * PAGE) as u64)));
         assert_eq!(info.BaseAddress, p);
         assert_eq!(info.RegionSize, PAGE);
         assert_eq!(info.Protect, PAGE_READONLY);
-        assert_eq!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 1);
     }
 
     #[test]

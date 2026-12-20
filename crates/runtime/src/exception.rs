@@ -832,7 +832,7 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
             let depth: usize = std::env::var("DS_BREAK_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(3);
             let mut fp = ctx.Rbp;
             for slot in key.iter_mut().skip(1).take(depth) {
-                use windows_sys::Win32::System::Memory::{MEM_COMMIT};
+                use windows_sys::Win32::System::Memory::MEM_COMMIT;
                 if fp < 0x1000 || fp & 7 != 0 || !crate::platform::guestvm::query(fp).is_some_and(|mbi| mbi.state == MEM_COMMIT) {
                     break;
                 }
@@ -855,7 +855,7 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
                     if bp_ < 0x1000 || bp_ & 7 != 0 {
                         break;
                     }
-                    use windows_sys::Win32::System::Memory::{MEM_COMMIT};
+                    use windows_sys::Win32::System::Memory::MEM_COMMIT;
                     if !crate::platform::guestvm::query(bp_).is_some_and(|mbi| mbi.state == MEM_COMMIT) {
                         break;
                     }
