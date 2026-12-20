@@ -18,6 +18,38 @@ pub enum What {
 /// (API, extension) -> [opened, reads, bytes read, failed].
 static STATS: Mutex<Option<HashMap<(&'static str, String), [u64; 4]>>> = Mutex::new(None);
 
+// Optional per-file APR size distribution for choosing a future archive
+// profile from actual streaming behaviour. Counts logical requested bytes.
+const READ_SIZE_LIMITS: [u64; 4] = [64 << 10, 256 << 10, 1 << 20, (2 << 20) - 1];
+type ReadSizeBins = [[u64; 2]; READ_SIZE_LIMITS.len() + 1];
+static APR_READ_HIST: Mutex<Option<HashMap<String, ReadSizeBins>>> = Mutex::new(None);
+
+fn read_hist_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("DS_APR_READ_HIST").ok().as_deref() == Some("1"))
+}
+
+fn record_read_size(bins: &mut ReadSizeBins, bytes: u64) {
+    let i = READ_SIZE_LIMITS.partition_point(|&limit| limit < bytes);
+    bins[i][0] += 1;
+    bins[i][1] += bytes;
+}
+
+fn read_hist_status() -> String {
+    let g = APR_READ_HIST.lock();
+    let Some(hist) = g.as_ref() else { return String::new() };
+    let mut rows: Vec<_> = hist.iter().collect();
+    rows.sort_unstable_by(|a,b| a.0.cmp(b.0));
+    let mut s = String::from("    APR_SIZE_HIST buckets count:bytes <=64KiB <=256KiB <=1MiB <2MiB >=2MiB (cumulative)\n");
+    for (path, bins) in rows {
+        use std::fmt::Write;
+        let _ = writeln!(s, "    APR_SIZE_HIST\t{}\t{}",
+            path.replace(['\t','\r','\n'], " "),
+            bins.iter().map(|[count, bytes]| format!("{count}:{bytes}")).collect::<Vec<_>>().join("\t"));
+    }
+    s
+}
+
 /// Events of one (API, extension, kind) reported to the caller for logging.
 const LOG_FIRST: u64 = 8;
 
@@ -51,7 +83,14 @@ pub fn note(api: &'static str, path: &str, what: What, bytes: u64) -> bool {
         What::Fail => 3,
     };
     e[k] += 1;
-    e[k] <= LOG_FIRST || trace
+    let log = e[k] <= LOG_FIRST || trace;
+    drop(g);
+    if api == "apr" && matches!(what, What::Read) && read_hist_enabled() {
+        let mut hist = APR_READ_HIST.lock();
+        let bins = hist.get_or_insert_with(HashMap::new).entry(path.to_owned()).or_default();
+        record_read_size(bins, bytes);
+    }
+    log
 }
 
 /// Window counters for APR submissions: count, total ns, maximum ns.
@@ -208,13 +247,24 @@ pub fn status() -> String {
         }
     }
     drop(g);
-    s + &window_status()
+    s + &window_status() + &read_hist_status()
 }
 
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apr_read_size_boundary_histogram() {
+        let mut bins = ReadSizeBins::default();
+        for size in [1, 64 << 10, (64 << 10) + 1, 256 << 10, (256 << 10) + 1, 1 << 20, (1 << 20) + 1, (2 << 20) - 1, 2 << 20] {
+            record_read_size(&mut bins, size);
+        }
+        assert_eq!(bins.map(|b| b[0]), [2, 2, 2, 2, 1]);
+        assert_eq!(bins[4][1], 2 << 20);
+    }
+
 
     #[test]
     fn p99_is_an_upper_bound_without_overstating_max() {
