@@ -2651,6 +2651,7 @@ dependencies = [
  "dsconfig",
  "fontdue",
  "getrandom",
+ "gpu-backend",
  "guest-gpu",
  "iced-x86",
  "libc",

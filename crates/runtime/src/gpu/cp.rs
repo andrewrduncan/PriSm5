@@ -34,7 +34,6 @@ pub static DISPATCHES: AtomicU64 = AtomicU64::new(0);
 /// skipped (`exec::clamp_indirect` makes the same of such sizes the GPU reads).
 pub static ABSURD_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static PACKETS: AtomicU64 = AtomicU64::new(0);
-pub static EOP_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 /// GPU completions waited for, by the PM4 opcode that required them.
 pub static SYNC_BY_OPCODE: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 
@@ -8941,7 +8940,8 @@ impl Cp {
             true,
             write.then_some((a, 8)),
             {
-                let interrupt = int_sel != 0 && int_sel != 3;
+                let interrupt = r.raises();
+                let raise = interrupt.then(|| super::retire::sink().item(gpu_backend::QueueId(source), super::retire::Effect::Interrupt { context: ctx }));
                 let perform = move || {
                     if write {
                         match data_sel {
@@ -8951,10 +8951,8 @@ impl Cp {
                         }
                         note_write(&name, a, data, at);
                     }
-                    // Not for a replayed frame (`gpu::replay`): the title is held.
-                    if interrupt && !super::replay::replaying() {
-                        EOP_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
-                        crate::hle::libs::agcdriver::raise_eop(ctx, source);
+                    if let Some(item) = raise {
+                        item.reached();
                     }
                 };
                 // A label (and its interrupt): held until its waiter reaches its wait (`labelhold`).
@@ -9416,7 +9414,8 @@ impl Cp {
             }
             match r {
                 Ok(ticket) => {
-                    self.effect(true, None, Box::new(move || crate::hle::libs::videoout::commit_flip(ticket)));
+                    let shown = super::retire::sink().item(gpu_backend::QueueId(self.eop_source), super::retire::Effect::Flip { ticket });
+                    self.effect(true, None, Box::new(move || shown.reached()));
                 }
                 Err(e) => crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})", self.name),
             }
