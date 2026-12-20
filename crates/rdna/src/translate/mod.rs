@@ -4704,10 +4704,10 @@ fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         let sg64 = std::mem::take(&mut s.wave_sg64);
         let mut out = translate(code, plan, &s)?;
         let wrapped = out.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"));
-        if sg64 && wave_sg_reads() && s.wave64 && wrapped && !FORCE_WAVE_SG.with(|c| c.get()) {
-            FORCE_WAVE_SG.with(|c| c.set(true));
+        if sg64 && wave_sg_reads() != 0 && s.wave64 && wrapped && FORCE_WAVE_SG.with(|c| c.get()) == 0 {
+            FORCE_WAVE_SG.with(|c| c.set(2));
             let again = translate(code, plan, &s);
-            FORCE_WAVE_SG.with(|c| c.set(false));
+            FORCE_WAVE_SG.with(|c| c.set(0));
             out = again?;
         }
         out.spirv = mesh::ngg_to_mesh(&out.spirv)?;
