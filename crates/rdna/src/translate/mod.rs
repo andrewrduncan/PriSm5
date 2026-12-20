@@ -4680,7 +4680,20 @@ fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         s.cs_local_size = [mesh::NGG_THREADS, 1, 1];
         s.sgpr_pc = None;
         s.base_instance_sgpr = None;
+        // (`wave_sg64` on a primitive shader says only that the device gives its mesh stage
+        // subgroups of 64: the translation is as before, and one whose wave64 lane reads would
+        // stay within subgroups of 32 is made again asking for them, as a compute program's,
+        // review C34. GTA VI's face programs read lanes 31 and 63 of a wave of vertices: one
+        // eyelid, half a mouth moved.)
+        let sg64 = std::mem::take(&mut s.wave_sg64);
         let mut out = translate(code, plan, &s)?;
+        let wrapped = out.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"));
+        if sg64 && wave_sg_reads() && s.wave64 && wrapped && !FORCE_WAVE_SG.with(|c| c.get()) {
+            FORCE_WAVE_SG.with(|c| c.set(true));
+            let again = translate(code, plan, &s);
+            FORCE_WAVE_SG.with(|c| c.set(false));
+            out = again?;
+        }
         out.spirv = mesh::ngg_to_mesh(&out.spirv)?;
         return Ok(out);
     }
