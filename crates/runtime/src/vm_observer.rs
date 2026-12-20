@@ -273,3 +273,34 @@ impl VmObserver for RuntimeVmObserver {
 pub(crate) fn opens_direct(kind: VmaKind, old: u32, new: u32) -> bool {
     kind == VmaKind::Direct && old == 0 && new != 0
 }
+
+#[cfg(test)]
+mod backend_event_tests {
+    use super::*;
+    use gpu_backend::{Backing, GuestRange, MappingKind};
+    use crate::sections::Sec;
+
+    #[test]
+    fn backend_mapping_retains_old_identity() {
+        for (kind, backend_kind, backing, expected_backing) in [
+            (VmaKind::Reserved, MappingKind::Reserved, None, None),
+            (VmaKind::Direct, MappingKind::Direct, Some((Sec::Dmem, 0x4000)), Some((Backing::Direct, 0x4000))),
+            (VmaKind::Flexible, MappingKind::Flexible, Some((Sec::Anon, 0x8000)), Some((Backing::Anonymous, 0x8000))),
+            (VmaKind::Module, MappingKind::Module, None, None),
+            (VmaKind::Internal, MappingKind::Internal, None, None),
+        ] {
+            let old = Vma {
+                start: 0x3_0000_0000, size: 0x4000, kind, prot: 3, phys: 0x4000,
+                mtype: 7, name: "old backing".into(), slots: 0, off: 0x8000, born: 10,
+            };
+            let stamp = EventStamp { seq: 19, generation: 23 };
+            let event = backend_mapping(MapEvent { stamp, mapping: &old, backing });
+            assert_eq!(event.range, GuestRange { start: old.start, size: old.size });
+            assert_eq!((event.seq, event.generation), (stamp.seq, stamp.generation));
+            assert_eq!(event.kind, backend_kind);
+            assert_eq!((event.protection, event.memory_type, event.physical, event.section_offset), (old.prot, old.mtype, old.phys, old.off));
+            assert_eq!(event.backing, expected_backing);
+            assert_eq!(event.name, old.name);
+        }
+    }
+}
