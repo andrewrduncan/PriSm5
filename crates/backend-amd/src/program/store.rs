@@ -2,11 +2,12 @@
 //! kept across runs so a second run of a title starts warm, plus the quarantine list of programs pinned
 //! off native.
 //!
-//! An entry is keyed by everything that decides the host code: the guest code itself, stage, wave size,
-//! host gfx level, re-encoder version, the ACO bridge's build id and the lift inputs (flags, compute
-//! RSRC2). The file name is a hash of that key. The entry holds the full key, the guest code bytes
-//! included, and a hit is taken only when all of it matches, so hash quality never decides correctness:
-//! a collision or a stale entry is a miss. Entries are written to a temporary file and renamed into
+//! An entry is keyed by everything that decides the host code: the guest code itself and its address,
+//! RSRC1, stage, wave size, host gfx level, re-encoder version, listing decoder, the ACO bridge's build
+//! id, the lift inputs (flags, compute RSRC2) and the preparer's `extra` bytes. The file name is a
+//! hash of that key. The entry holds the full key, the guest code bytes included, and a hit is taken
+//! only when all of it matches, so hash quality never decides correctness: a collision or a stale entry
+//! is a miss. Entries are written to a temporary file and renamed into
 //! place, so readers never see a partial entry, and a damaged entry (bad magic, length or checksum) is
 //! counted, removed and treated as a miss.
 //!
@@ -24,7 +25,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 /// Bumped when the entry layout changes; old entries then miss and are rewritten.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const MAGIC: &[u8; 8] = b"P5NPROG\0";
 
 /// Program stage, as the store records it.
@@ -43,6 +44,11 @@ pub enum Stage {
 pub struct Key {
     /// The guest program's bytes (to its end as the re-encoder found it).
     pub code: Vec<u8>,
+    /// The guest code's address: position-dependent code (folded s_getpc results) lifts differently
+    /// at another address.
+    pub code_va: u64,
+    /// Guest RSRC1 (register and float-mode allocation the lift reads).
+    pub rsrc1: u32,
     pub stage: Stage,
     pub wave: u8,
     /// Host gfx number (`aco::gfx_number`).
@@ -54,17 +60,25 @@ pub struct Key {
     /// Lift flags and compute RSRC2 (`aco::Bridge::lift` inputs).
     pub flags: u32,
     pub rsrc2: u32,
+    /// The listing decoder's identity (`reenc::listing_decoder_id`).
+    pub decoder: String,
+    /// Anything else the lift's output depends on (descriptor classes and formats, a graphics
+    /// stage's interface), as the preparer encodes it.
+    pub extra: Vec<u8>,
 }
 
 impl Key {
     fn encode(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(32 + self.code.len() + self.bridge.len());
         b.extend_from_slice(&[self.stage as u8, self.wave]);
-        for v in [self.gfx, self.reenc, self.flags, self.rsrc2] {
+        for v in [self.gfx, self.reenc, self.flags, self.rsrc2, self.rsrc1] {
             b.extend_from_slice(&v.to_le_bytes());
         }
-        b.extend_from_slice(&(self.bridge.len() as u32).to_le_bytes());
-        b.extend_from_slice(self.bridge.as_bytes());
+        b.extend_from_slice(&self.code_va.to_le_bytes());
+        for s in [self.bridge.as_bytes(), self.decoder.as_bytes(), &self.extra] {
+            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            b.extend_from_slice(s);
+        }
         b.extend_from_slice(&(self.code.len() as u32).to_le_bytes());
         b.extend_from_slice(&self.code);
         b
@@ -312,7 +326,20 @@ mod tests {
     use super::*;
 
     fn key(code: &[u8]) -> Key {
-        Key { code: code.to_vec(), stage: Stage::Compute, wave: 64, gfx: 1150, reenc: 3, bridge: "b1".into(), flags: 1, rsrc2: 0x8c }
+        Key {
+            code: code.to_vec(),
+            code_va: 0x10_0000,
+            rsrc1: 0x2c0040,
+            stage: Stage::Compute,
+            wave: 64,
+            gfx: 1150,
+            reenc: 3,
+            bridge: "b1".into(),
+            flags: 1,
+            rsrc2: 0x8c,
+            decoder: "llvm-c 22".into(),
+            extra: vec![],
+        }
     }
 
     fn dir(name: &str) -> PathBuf {
@@ -341,6 +368,12 @@ mod tests {
         assert!(s2.get(&other).is_none());
         let mut other = k.clone();
         other.code[0] ^= 1;
+        assert!(s2.get(&other).is_none());
+        let mut other = k.clone();
+        other.code_va += 0x100;
+        assert!(s2.get(&other).is_none());
+        let mut other = k.clone();
+        other.extra = vec![1];
         assert!(s2.get(&other).is_none());
         let _ = fs::remove_dir_all(&d);
     }
