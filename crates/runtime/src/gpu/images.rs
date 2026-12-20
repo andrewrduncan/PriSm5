@@ -3089,6 +3089,8 @@ pub struct Image {
     writer: u64,
     /// Its tracked region's generation (`track::gen_of`; with `source`).
     source_gen: Option<&'static std::sync::atomic::AtomicU32>,
+    /// Tracked generation verified by a complete successful upload for native sampling.
+    native_source_gen: Option<(u32, u32)>,
     /// Its device memory and bytes, and the frame of its last use.
     mem: hal::ImageMemory,
     bytes: u64,
@@ -5173,11 +5175,26 @@ pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<P
         let view_key = img.views.iter().find(|(k, v)| **v == view && k.0 == key.format).map(|(k, _)| *k)?;
         let id = img.mem.export_id()?;
         let source = match img.source {
-            Some(region) if super::track::protected() && before.is_some_and(|(r, g)| r == region && super::track::settled_gen(region) == Some(g)) => before,
+            Some(region) if !img.gpu_written && super::track::protected() && before.is_some_and(|(r, g)| r == region && super::track::settled_gen(region) == Some(g)) => before,
             None if img.gpu_written => None,
             _ => return None,
         };
-        Some(PreparedNativeSample { key, view, view_key, id, span: span.max(img.span), repage, source })
+        let span = span.max(img.span);
+        if let Some((region, generation)) = source {
+            if im.refreshing.contains_key(&key) { return None; }
+            if img.native_source_gen != source {
+                // The ordinary synchronous first upload arms tracking after reading bytes.
+                // A failed refresh can also consume dirty marks. Prove this generation with a
+                // complete upload while tracking is armed, once per changed source version.
+                super::track::rearm(region);
+                if super::track::settled_gen(region) != Some(generation) { return None; }
+                let (base, size) = im.upload(image, key, t).ok()?;
+                if base != key.base || size < span || super::track::settled_gen(region) != Some(generation) { return None; }
+                let img = im.map.get_mut(&key)?;
+                img.native_source_gen = source;
+            }
+        }
+        Some(PreparedNativeSample { key, view, view_key, id, span, repage, source })
     })
 }
 
@@ -5333,7 +5350,7 @@ pub unsafe fn export_draw(guest_va: u64, guest_span: u64, samples: &[PreparedNat
             return None;
         }
         match sample.source {
-            Some((region, generation)) if tex.source == Some(region) && super::track::settled_gen(region) == Some(generation) => {},
+            Some((region, generation)) if super::track::protected() && tex.source == Some(region) && tex.native_source_gen == sample.source && super::track::settled_gen(region) == Some(generation) => {},
             None if tex.gpu_written && tex.source.is_none() => {},
             _ => return None,
         }
@@ -9403,7 +9420,7 @@ impl Images {
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
         });
-        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
         // (Its planes are noted again at its next bind as a target.)
         self.planes.drop_image(&old);
         for v in self.stencil_of.values_mut() {
@@ -9568,6 +9585,7 @@ impl Images {
             img.gpu_written = false;
             img.source = Some(region);
             img.source_gen = super::track::gen_of(region);
+            img.native_source_gen = None;
             img.hashes = Some([0; SLICES]);
             LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
             gpu_images_changed(0);
@@ -9606,13 +9624,14 @@ impl Images {
             None => {
                 let Ok((image, mem, bytes)) = self.create_texture(key, true) else { return Some(false) };
                 self.to_general(image, key.format);
-                self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+                self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             }
             Some((k, "exact")) if k == key && dropped(&key) == 0 && !self.refreshing.contains_key(&key) => {
                 let Some(img) = self.map.get_mut(&key).filter(|i| !i.gpu_written && i.gpu_parts.is_empty()) else { return None };
                 img.gpu_written = true;
                 img.source = None;
                 img.source_gen = None;
+                img.native_source_gen = None;
                 LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                 gpu_images_changed(1);
             }
@@ -10696,7 +10715,7 @@ impl Images {
             self.to_general(image, key.format);
             NEW_ZEROS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             NEW_ZEROS[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: vec![], part_gens: Vec::new(), mip_gens: vec![], span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: vec![], part_gens: Vec::new(), mip_gens: vec![], span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             self.note_layout(key, t);
             return Ok(key);
         }
@@ -10724,7 +10743,7 @@ impl Images {
             self.refreshing.insert(key, wait.clone());
             FIRST_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             REFRESH_JOBS.with(|j| j.borrow_mut().push(RefreshJob { key, image, t: *t, region, range: (t.base, n), parts: None, all: true, cause: 0, remap: None, wait, first: true, keep: Vec::new() }));
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             self.note_layout(key, t);
             return Ok(key);
         }
@@ -10789,7 +10808,7 @@ impl Images {
                 ms(t_watched, now)
             );
         }
-        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), hashes: Some(hashes), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), native_source_gen: None, hashes: Some(hashes), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
         self.note_layout(key, t);
         Ok(key)
     }
@@ -12230,7 +12249,7 @@ impl Images {
             let (image, mem, bytes) = self.create_in(key, big_on_small_card(&key))?;
             let first = self.first_depth(s);
             self.to_general_as(image, key.format, first);
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
             self.gpu_bases.insert(key.base);
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             super::capture::note_new_target(key.width);
@@ -12339,6 +12358,7 @@ impl Images {
         let img = self.map.get_mut(&k).unwrap();
         img.source = None;
         img.source_gen = None;
+                img.native_source_gen = None;
         self.index_owned(k);
         self.keep_borrowed(&k);
         Ok(k)
@@ -13613,6 +13633,7 @@ impl Images {
                 img.gpu_written = true;
                 img.source = None;
                 img.source_gen = None;
+                img.native_source_gen = None;
                 img.gpu_parts.clear();
                 img.part_gens.clear();
                 self.gpu_bases.insert(key.base);
@@ -13920,7 +13941,7 @@ mod refresh_completion_tests {
             key, image, views: Default::default(), gpu_written: false, source: Some(region),
             hashes: Some([42; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0,
             gpu_parts: vec![], part_gens: Vec::new(), mip_gens: vec![], span: 4096, layout: Some(t), overwritten: false,
-            writer: 0, source_gen: None, mem: test_memory(), bytes: 0, used: UseStamp::new(0),
+            writer: 0, source_gen: None, native_source_gen: None, mem: test_memory(), bytes: 0, used: UseStamp::new(0),
         });
         let job = RefreshJob { key, image, t, region, range: (base, 4096), parts: Some(vec![(base, 1)]),
             all: false, cause: 3, remap: None, wait, first: false, keep: vec![] };
@@ -14106,7 +14127,7 @@ mod export_lease_tests {
                     let b = hal::ImageBarrier::new(image, range, hal::Layout::Undefined, hal::Layout::General).access(hal::Access::empty(), hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                     hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL, &[], &[b]);
                 });
-                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: None, checked_frame: 0, write_gen: 17, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&t).unwrap(), layout: Some(t), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 17, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&t).unwrap(), layout: Some(t), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
                 im.gpu_bases.insert(k.base);
                 im.index_owned(k);
             });
