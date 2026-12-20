@@ -78,6 +78,81 @@ fn main() {
         println!("{}", loader.module().disassemble());
         return;
     }
+    #[cfg(target_os = "linux")]
+    if files.first().is_some_and(|f| f == "--native-listing") && (3..=4).contains(&files.len()) {
+        let bytes = std::fs::read(&files[1]).expect("read common shader");
+        assert_eq!(bytes.len() % 4, 0, "whole instruction words");
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let wave = files[2].parse().expect("wave size 32 or 64");
+        let base = files.get(3).map_or(0, |s| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex code address"));
+        match rdna::reenc::listing(&words, base, wave) {
+            Ok(listing) => print!("{listing}"),
+            Err(e) => {
+                eprintln!("refused: {}", e.0);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if files.first().is_some_and(|f| matches!(f.as_str(), "--native-prepare-host" | "--native-prepare-guest")) && files.len() >= 7 {
+        use rdna::reenc::{ComputeLaunch, ComputePlan, ComputeDescriptors, DescriptorSnapshots, NativeGfx};
+        let mut bytes = std::fs::read(&files[1]).expect("read guest shader");
+        if let Some(at) = bytes.windows(4).position(|w| w == b"sl00") {
+            bytes.truncate(at);
+        }
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let hex = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex value");
+        let host = match files[6].as_str() {
+            "gfx11" => NativeGfx::Gfx11,
+            "gfx12" => NativeGfx::Gfx12,
+            _ => panic!("host gfx11 or gfx12"),
+        };
+        let launch = ComputeLaunch { code_base: hex(&files[2]), rsrc1: hex(&files[3]) as u32, rsrc2: hex(&files[4]) as u32, wave: files[5].parse().expect("wave size"), host };
+        let result = ComputePlan::new(&words, launch).and_then(|program| {
+            if files[0] == "--native-prepare-host" {
+                assert_eq!(files.len(), 7, "host-patched fixture takes no guest snapshots");
+                return rdna::reenc::prepare(&program, ComputeDescriptors::HostPatched);
+            }
+            let count = program.resources().resources.len();
+            let mut buffers = vec![None; count];
+            let mut samplers = vec![None; count];
+            let mut images = vec![None; count];
+            for arg in &files[7..] {
+                if arg.starts_with("--") { continue; }
+                let mut fields = arg.splitn(3, ':');
+                let kind = fields.next().expect("descriptor kind b/s/t");
+                let index: usize = fields.next().expect("resource index").parse().expect("decimal index");
+                let values: Vec<u32> = fields.next().expect("descriptor words").split(',').map(|w| hex(w) as u32).collect();
+                match kind {
+                    "b" => buffers[index] = Some(values.try_into().expect("four V# words")),
+                    "s" => samplers[index] = Some(values.try_into().expect("four S# words")),
+                    "t" => images[index] = Some(values.try_into().expect("eight T# words")),
+                    _ => panic!("descriptor kind b/s/t"),
+                }
+            }
+            let flag = |name| files[7..].iter().any(|a| a == name);
+            let proof = DescriptorSnapshots {
+                buffers: &buffers, samplers: &samplers, images: &images,
+                same_border_palette: flag("--same-border-palette"),
+                bvh_layout_proved: flag("--bvh-layout"),
+                dynamic_vsharp_formats: flag("--dynamic-vsharp-formats"),
+                dynamic_image_formats: flag("--dynamic-image-formats"),
+            };
+            rdna::reenc::prepare(&program, ComputeDescriptors::Guest(proof))
+        });
+        match result {
+            Ok(prepared) => {
+                eprintln!("decoder {} {:?}", prepared.decoder_id, prepared.stats);
+                print!("{}", prepared.listing);
+            }
+            Err(e) => {
+                eprintln!("refused: {}", e.0);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     // --common <file> <out> [hex address]: the program as the instructions every host generation
     // has (`rdna::reenc::common_subset`), written as little-endian words; the address is where the
     // guest's code was read (for its `s_getpc_b64`). The code ends at the file's `sl00` footer.
@@ -221,7 +296,7 @@ fn main() {
             bytes.truncate(at);
         }
         let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        let code = rdna::decode_program(&words).expect("decode");
+        let code = rdna::decode_words(&words).expect("decode");
         let pcs: Vec<u32> = if files.len() > 2 {
             files[2..].iter().map(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex pc")).collect()
         } else {
@@ -255,7 +330,7 @@ fn main() {
             }
         }
         let code: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        let insts = rdna::decode_program(&code).expect("decode");
+        let insts = if files[0] == "--plan-json" { rdna::decode_words(&code) } else { rdna::decode_program(&code) }.expect("decode");
         let users: u16 = files.get(2).and_then(|x| x.parse().ok()).unwrap_or(32);
         let base: u16 = files.get(3).and_then(|x| x.parse().ok()).unwrap_or(0);
         let plan = rdna::analysis::analyze_opts(&insts, users, base, gpu, false);

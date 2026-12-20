@@ -20,6 +20,14 @@ mod sampler;
 pub use sampler::{plain_sampler_uses, NativeGfx, SamplerUse};
 mod image;
 pub use image::{linear_image_uses, TsharpUse};
+#[cfg(target_os = "linux")]
+mod llvm_listing;
+#[cfg(target_os = "linux")]
+pub use llvm_listing::{listing, listing_decoder_id};
+#[cfg(target_os = "linux")]
+mod prepare;
+#[cfg(target_os = "linux")]
+pub use prepare::{prepare, ComputeDescriptors, ComputeLaunch, ComputePlan, DescriptorSnapshots, Prepared};
 
 /// Why a program is not rewritten.
 #[derive(Debug, Clone, PartialEq)]
@@ -275,9 +283,57 @@ pub struct Opts {
 
 /// The VGPR after the highest `words` name.
 pub fn first_free_vgpr(words: &[u32]) -> Result<u16, Refusal> {
-    let code = crate::decode_program(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+    let code = crate::decode_words(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
     require_direct_vgprs(&code)?;
     Ok(highest_vgpr(&code).map_or(0, |v| v + 1))
+}
+
+/// Convert the common-stage words into the labeled instruction stream the ACO
+/// bridge accepts. The host supplies an ISA disassembler configured for the
+/// guest generation and execution mode. Every reported instruction length is
+/// checked against the independent RDNA decoder before any text is admitted.
+pub fn listing_with(
+    words: &[u32],
+    mut instruction: impl FnMut(u32, &[u32]) -> Result<(usize, String), Refusal>,
+) -> Result<String, Refusal> {
+    use std::fmt::Write;
+    let code = crate::decode_words(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+    let end = code.iter().rposition(Inst::is_endpgm).ok_or_else(|| Refusal("listing lacks a program end".into()))?;
+    let code = &code[..=end];
+    let pcs: crate::HashSet<_> = code.iter().map(|i| i.pc).collect();
+    let targets: crate::HashSet<_> = code.iter().filter_map(Inst::branch_target).collect();
+    if !targets.is_subset(&pcs) {
+        return Err(Refusal("listing branch reaches outside the program".into()));
+    }
+    let mut listing = String::new();
+    for i in code {
+        let name = i.base_name().ok_or_else(|| Refusal(format!("{:#x}: unknown instruction", i.pc)))?;
+        if matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name.starts_with("v_movrel") || i.is_debug_branch() || crate::pcflow::is_pc_op(i) {
+            return Err(Refusal(format!("{:#x}: instruction requires common-stage lowering", i.pc)));
+        }
+        if targets.contains(&i.pc) {
+            writeln!(listing, "L{:x}:", i.pc).unwrap();
+        }
+        if matches!(name, "s_inst_prefetch" | "s_code_end") {
+            continue;
+        }
+        let (length, text) = instruction(i.pc, &words[i.pc as usize / 4..])?;
+        let text = text.trim();
+        if length != usize::from(i.len) * 4 || text.is_empty() || text.contains(['\n', '\r', ';']) || text.starts_with(['.', '<']) {
+            return Err(Refusal(format!("{:#x}: inconsistent instruction listing", i.pc)));
+        }
+        if let Some(target) = i.branch_target() {
+            // The encoded branch offset is authoritative. The label replaces
+            // the decoder's numeric operand, which varies between disassemblers.
+            if text.split_whitespace().next() != Some(name) {
+                return Err(Refusal(format!("{:#x}: inconsistent branch listing", i.pc)));
+            }
+            writeln!(listing, "  {name} L{target:x}").unwrap();
+        } else {
+            writeln!(listing, "  {text}").unwrap();
+        }
+    }
+    Ok(listing)
 }
 
 /// Named registers alone do not bound the range of M0-indexed VGPR arrays.
@@ -693,7 +749,9 @@ pub fn common_subset_with_image_uses(
     words: &[u32], opts: &Opts, shims: &[VsharpUse], samplers: &[SamplerUse], images: &[TsharpUse], reserved_sgprs: u128,
 ) -> Result<(Vec<u32>, Stats), Refusal> {
     let code_base = opts.code_base;
-    let code = crate::decode_program(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+    // Every instruction's PC and length below indexes the input words. The
+    // translation decoder can fold lane loops and change those instructions.
+    let code = crate::decode_words(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
     let relative = relative_moves(&code, opts)?;
     let has_mad = code.iter().any(|i| is_mul_add(i.base_name().unwrap_or("")));
     if has_mad && !opts.float_mode.is_some_and(|mode| mode & 0x30 == 0) {
@@ -1245,6 +1303,34 @@ mod tests {
         let (out, s) = common_subset_with(&constant.words(), &opts).unwrap();
         assert_eq!(s.relative_moves, 1);
         assert_eq!(run(&constant.words(), 16), run(&out, 16));
+    }
+
+    #[test]
+    fn native_register_admission_uses_the_original_lane_loop() {
+        let words = crate::laneloop::example();
+        assert!(first_free_vgpr(&words).is_err());
+        assert!(common_subset_with(&words, &Opts::default()).is_err());
+    }
+
+    #[test]
+    fn listing_checks_lengths_and_labels_from_encoded_branches() {
+        let mut a = Asm::new();
+        a.sopp("s_cbranch_scc0", 1);
+        a.vop1("v_mov_b32", 0, V(1));
+        a.end();
+        let words = a.words();
+        let decode = |pc, _: &[u32]| Ok((4, match pc {
+            0 => "s_cbranch_scc0 1",
+            4 => "v_mov_b32_e32 v0, v1",
+            8 => "s_endpgm",
+            _ => unreachable!(),
+        }.to_owned()));
+        assert_eq!(listing_with(&words, decode).unwrap(), "  s_cbranch_scc0 L8\n  v_mov_b32_e32 v0, v1\nL8:\n  s_endpgm\n");
+        assert!(listing_with(&words, |_, _| Ok((8, "s_cbranch_scc0 1".to_owned()))).is_err());
+        assert!(listing_with(&words, |_, _| Ok((4, "s_branch 1".to_owned()))).is_err());
+        let mut bad = words;
+        bad[0] |= 0x10;
+        assert!(listing_with(&bad, decode).is_err());
     }
 
     #[test]
