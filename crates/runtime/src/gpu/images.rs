@@ -5145,6 +5145,7 @@ pub static IMAGES: Mutex<Option<Images>> = Mutex::new(None);
 pub struct PreparedNativeSample {
     key: ImageKey,
     view: hal::ImageView,
+    view_key: (hal::Format, hal::ViewDim, u32, u32, u32, u32, [u8; 4], u32),
     id: u64,
     span: u64,
     repage: u64,
@@ -5163,20 +5164,32 @@ pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<P
     if key.format.is_depth() || span == 0 { return None; }
     let repage = crate::mem::repage_seq();
     with(|im| {
+        // A CPU-sourced texture must already have a settled version before lookup. A first
+        // upload or dirty refresh can proceed on the translated draw; retry on a later draw.
+        let before = im.map.get(&key).and_then(|img| img.source).and_then(|region| super::track::settled_gen(region).map(|g| (region, g)));
         let (view, image, _) = im.view_full(t, false, super::FRAMES.load(Ordering::Relaxed), want, None).ok()?;
         let img = im.map.get(&key)?;
-        if img.image != image || img.overwritten || dropped(&key) != 0 || view_floor(view) != 0 { return None; }
-        // A raw host format alias, placed view or storage-channel reinterpretation cannot be
-        // validated by the same-format allocation-base descriptor proof.
-        if !img.views.iter().any(|(k, v)| *v == view && k.0 == key.format) { return None; }
+        if img.image != image || !native_sample_current(img) || dropped(&key) != 0 || view_floor(view) != 0 { return None; }
+        let view_key = img.views.iter().find(|(k, v)| **v == view && k.0 == key.format).map(|(k, _)| *k)?;
         let id = img.mem.export_id()?;
         let source = match img.source {
-            Some(region) => Some((region, super::track::settled_gen(region)?)),
+            Some(region) if before.is_some_and(|(r, g)| r == region && super::track::settled_gen(region) == Some(g)) => before,
             None if img.gpu_written => None,
-            None => return None,
+            _ => return None,
         };
-        Some(PreparedNativeSample { key, view, id, span, repage, source })
+        Some(PreparedNativeSample { key, view, view_key, id, span: span.max(img.span), repage, source })
     })
+}
+
+#[cfg(target_os = "linux")]
+fn native_sample_current(img: &Image) -> bool {
+    !img.overwritten && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+        && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0 && img.mip_gens.is_empty()
+}
+
+#[cfg(target_os = "linux")]
+fn native_overlap(a: u64, n: u64, b: u64, m: u64) -> bool {
+    a < b.saturating_add(m) && b < a.saturating_add(n)
 }
 
 #[cfg(target_os = "linux")]
@@ -5233,11 +5246,13 @@ impl Drop for Export {
 ///
 /// # Safety
 /// The routing owner must seal/submit all earlier Vulkan work and exclude new translated
-/// recording and submission until the lease is returned on this same thread. Cache changes
+/// recording, submission and presentation reads until the lease is returned on this same thread. Cache changes
 /// are excluded here by the guard. The caller must also exclude remapping the target's guest
 /// range, especially when its complete byte span has not been learned from a T#. Do not call
 /// the image cache recursively while holding this lease. No async compute queue is supported
-/// yet. The returned syncobj is signalled by the release barrier.
+/// yet. Do not acquire the guest mapping lock or wait for a thread which may hold it during
+/// the lease (mapping observers can take the image cache). Guest cache images rest in GENERAL
+/// after uploads and attachment work. The returned syncobj is signalled by the release barrier.
 #[cfg(target_os = "linux")]
 pub unsafe fn export(guest_va: u64) -> Option<Export> {
     unsafe { export_with_span(guest_va, 0) }
@@ -5282,7 +5297,7 @@ pub unsafe fn export_draw(guest_va: u64, guest_span: u64, samples: &[PreparedNat
         return None;
     }
     let key = keys[0];
-    if key.layers != 1 || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
+    if key.layers != 1 || key.levels != 1 || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
         return None;
     }
     let img = im.map.get(&key)?;
@@ -5303,15 +5318,18 @@ pub unsafe fn export_draw(guest_va: u64, guest_span: u64, samples: &[PreparedNat
     let mut sampled_backings = Vec::new();
     let mut sampled_views = Vec::new();
     let mut sampled = Vec::new();
-    let mut ranges = vec![super::vk::image_export::ExternalRange::colour(image, 1, 1)];
+    let mut ranges = vec![super::vk::image_export::ExternalRange::colour(image, key.levels, key.layers)];
     let mut ids = HashMap::default();
     for sample in samples {
         let tex = im.map.get(&sample.key)?;
-        if tex.mem.export_id() != Some(sample.id) || sample.id == backing.id || tex.overwritten
+        let sample_span = tex.span.max(sample.span);
+        if tex.mem.export_id() != Some(sample.id) || sample.id == backing.id || !native_sample_current(tex)
             || im.refreshing.contains_key(&sample.key) || im.pending_clears.contains_key(&sample.key)
-            || !tex.views.iter().any(|(k, v)| *v == sample.view && k.0 == sample.key.format)
+            || tex.views.get(&sample.view_key) != Some(&sample.view)
             || dropped(&sample.key) != 0
-            || crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample.span), sample.repage) {
+            || native_overlap(sample.key.base, sample_span, key.base, span)
+            || im.map.values().any(|i| i.key != sample.key && i.gpu_written && native_overlap(i.key.base, i.span.max(i.bytes), sample.key.base, sample_span))
+            || crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample_span), sample.repage) {
             return None;
         }
         match sample.source {
@@ -5323,7 +5341,7 @@ pub unsafe fn export_draw(guest_va: u64, guest_span: u64, samples: &[PreparedNat
         let (index, allocation_descriptor) = match ids.get(&sample.id) {
             Some((i, desc)) => (*i, Vec::<u8>::clone(desc)),
             None => {
-                let backed = super::vk::image_export::sampled_backing(c, tex.image, tex.mem)?;
+                let backed = super::vk::image_export::sampled_backing(c, tex.mem)?;
                 let key = sample.key;
                 let dim = if key.ty3d { hal::ViewDim::D3 } else if key.layers > 1 { hal::ViewDim::D2Array } else { hal::ViewDim::D2 };
                 let layers = if key.ty3d { 1 } else { key.layers };
@@ -5339,7 +5357,7 @@ pub unsafe fn export_draw(guest_va: u64, guest_span: u64, samples: &[PreparedNat
                 let i = sampled_backings.len();
                 ids.insert(sample.id, (i, base_desc.clone()));
                 sampled_backings.push(backed);
-                sampled.push(SampledLease { key, span: sample.span, repage: sample.repage });
+                sampled.push(SampledLease { key, span: sample_span, repage: sample.repage });
                 ranges.push(super::vk::image_export::ExternalRange::colour(tex.image, key.levels, layers));
                 (i, base_desc)
             }

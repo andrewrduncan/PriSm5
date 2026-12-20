@@ -196,15 +196,10 @@ pub struct SampledBacking {
     pub id: u64,
 }
 
-pub fn sampled_backing(c: &Ctx, image: vk::Image, memory: Mem) -> Option<SampledBacking> {
+pub fn sampled_backing(c: &Ctx, memory: Mem) -> Option<SampledBacking> {
     let id = memory.export_id()?;
     if memory.export_alignment() < 4096 || !memory.export_alignment().is_power_of_two() { return None; }
     let handle = memory.export_handle();
-    if handle == vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT {
-        let b = backing(c, image, memory)?;
-        if b.offset != 0 { return None; }
-        return Some(SampledBacking { fd: b.fd, size: b.size, alignment: memory.export_alignment(), id });
-    }
     if handle != vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD { return None; }
     let fd = unsafe { c.ext_fd.as_ref()?.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory.memory).handle_type(handle)) }.ok()?;
     Some(SampledBacking { fd: unsafe { OwnedFd::from_raw_fd(fd) }, size: memory.bytes(), alignment: memory.export_alignment(), id })
