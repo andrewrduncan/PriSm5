@@ -1367,6 +1367,8 @@ pub(crate) fn valid(a: u64, len: u64) -> bool {
 }
 
 /// Whether guest memory [a, a+len) is mapped and readable.
+/// (`#[track_caller]`: the memory table's lock waits it causes are counted by its caller, `memlock`.)
+#[track_caller]
 pub fn guest_readable(a: u64, len: u64) -> bool {
     valid(a, len) && crate::mem::readable(a, len)
 }

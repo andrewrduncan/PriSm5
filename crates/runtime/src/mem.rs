@@ -788,6 +788,7 @@ fn a_granule_span_holds_the_read() {
 /// `from` itself when it lies in none): `readable_span` without its limit of 64 mappings. Whole
 /// granules by the readability map, a word of 64 at a time and without the table's lock; where the
 /// map does not say "readable", the table decides.
+#[track_caller]
 pub fn readable_to(from: u64, end: u64) -> u64 {
     use std::sync::atomic::Ordering;
     let mut a = from;
@@ -945,6 +946,7 @@ thread_local! {
 /// mappings have not changed since (the GPU command processors check every
 /// descriptor and buffer they read, ~2.3 million times per second in the
 /// courtyard; the mapping table lock is shared with the title's threads).
+#[track_caller]
 pub fn readable_span(a: u64) -> Option<(u64, u64)> {
     readable_span_with(a, true)
 }
@@ -954,10 +956,12 @@ pub fn readable_span(a: u64) -> Option<(u64, u64)> {
 /// a mapping change held the lock across its kernel call, 5-68 ms, and every
 /// small take's widening waited for it; 0.48 of 0.54 s of slow checks' runs,
 /// 2026-12-01).
+#[track_caller]
 pub fn readable_span_nowait(a: u64) -> Option<(u64, u64)> {
     readable_span_with(a, false)
 }
 
+#[track_caller]
 fn readable_span_with(a: u64, wait: bool) -> Option<(u64, u64)> {
     SPAN_CALLS_LOCAL.with(|n| {
         let k = n.get() + 1;
@@ -1052,6 +1056,7 @@ fn readable_span_with(a: u64, wait: bool) -> Option<(u64, u64)> {
 }
 
 /// Whether guest [a, a+len) is accessible (`readable_span`, else `mapped`).
+#[track_caller]
 pub fn readable(a: u64, len: u64) -> bool {
     // (R2: the map's "readable" stands; any other answer goes the table's
     // way, which waits for a change in progress.)
@@ -1142,6 +1147,7 @@ pub fn take_repaged() -> Vec<(u64, u64)> {
 /// Whether guest [a, a+len) is covered by accessible mappings (from the
 /// mapping table: VirtualQuery walks page tables and is very slow on the
 /// title's multi-GiB mappings).
+#[track_caller]
 pub fn mapped(a: u64, len: u64) -> bool {
     let st = MEM.lock();
     let end = a.saturating_add(len.max(1));
@@ -3618,14 +3624,63 @@ fn section_release(v: &Vma) {
         crate::gpu::resident::settled(v.start, v.size);
         crate::memlock::step(&mut t, "release: settled");
     }
+    let later = (v.start, v.size, v.slots, v.kind != VmaKind::Direct, v.off);
+    if RELEASES_LATER.with(|d| d.0.get()) {
+        RELEASES_LATER.with(|d| d.1.borrow_mut().push(later));
+        crate::memlock::step(&mut t, "release: alias left for after the lock");
+        return;
+    }
+    release_alias_and_pages(later);
+    crate::memlock::step(&mut t, "release: alias");
+}
+
+/// A released mapping's alias references and anonymous pages (`section_release`).
+fn release_alias_and_pages((start, size, slots, anon, off): (u64, u64, u8, bool, u64)) {
     for slot in 0..crate::sections::ALIAS_SLOTS as u8 {
-        if v.slots & (1 << slot) != 0 {
-            crate::sections::alias_unref(v.start, v.size, slot, crate::gpu::imports_may_cover);
+        if slots & (1 << slot) != 0 {
+            crate::sections::alias_unref(start, size, slot, crate::gpu::imports_may_cover);
         }
     }
-    crate::memlock::step(&mut t, "release: alias");
-    if v.kind != VmaKind::Direct {
-        crate::sections::anon_free(v.off, v.size);
+    if anon {
+        crate::sections::anon_free(off, size);
+    }
+}
+
+thread_local! {
+    /// Whether this thread's releases leave their aliases and anonymous pages for after the
+    /// table's lock (`releases_after_the_lock`), and those left.
+    static RELEASES_LATER: (std::cell::Cell<bool>, std::cell::RefCell<Vec<(u64, u64, u8, bool, u64)>>) = const { (std::cell::Cell::new(false), std::cell::RefCell::new(Vec::new())) };
+}
+
+/// Until the guard drops, this thread's mapping releases leave their alias references and
+/// anonymous pages (`alias_unref`'s kernel call when a view has no reference left, `anon_free`)
+/// for its drop: taken before the table's lock, it drops after it. GTA VI's streaming unmaps
+/// held the lock 15.3 s of 150 s in those calls (mh1, 2026-12-20), every reader of the table
+/// waiting. In the gap the range is already reserved in the table, so nothing maps or imports
+/// through it; a commit meanwhile finds the old alias still referenced and takes another slot
+/// (`alias_maps` checks what an alias maps); the anonymous pages come free a moment later.
+/// `DS_RELEASE_IN_LOCK=1`: as before, inside the lock.
+pub fn releases_after_the_lock() -> ReleasesAfter {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = !*OFF.get_or_init(|| env_is("DS_RELEASE_IN_LOCK", "1")) && crate::sections::on();
+    let outer = RELEASES_LATER.with(|d| d.0.replace(on || d.0.get()));
+    ReleasesAfter { outer }
+}
+
+pub struct ReleasesAfter {
+    outer: bool,
+}
+
+impl Drop for ReleasesAfter {
+    fn drop(&mut self) {
+        RELEASES_LATER.with(|d| d.0.set(self.outer));
+        if self.outer {
+            return;
+        }
+        let list = RELEASES_LATER.with(|d| std::mem::take(&mut *d.1.borrow_mut()));
+        for r in list {
+            release_alias_and_pages(r);
+        }
     }
 }
 
