@@ -227,6 +227,10 @@ parse_reg(std::string t, RegTok* r)
       *r = {m0, 1, false};
       return true;
    }
+   if (t == "scc" || t == "src_scc") {
+      *r = {scc, 1, false};
+      return true;
+   }
    if (t.rfind("ttmp", 0) == 0) {
       int64_t index;
       if (parse_int(t.substr(4), &index) && index >= 0 && index <= 15) {
@@ -313,6 +317,37 @@ definition(const std::string& t)
    if (!parse_reg(t, &r))
       die("bad definition " + t);
    return Definition(r.reg, rc_of(r));
+}
+
+/* LLVM prints an NSA address as [v0, v7, ...], possibly with a contiguous
+ * register range in the final position. ACO models each independently encoded
+ * address register as its own operand, with a contiguous tail if necessary. */
+static std::vector<Operand>
+image_addresses(const std::string& token, const Program* program, bool sampled)
+{
+   std::vector<std::string> names;
+   if (!token.empty() && token.front() == '[' && token.back() == ']') {
+      std::stringstream list(token.substr(1, token.size() - 2));
+      std::string name;
+      while (std::getline(list, name, ','))
+         names.push_back(trim(name));
+   } else {
+      names.push_back(token);
+   }
+   unsigned max_addresses = program->dev.max_nsa_vgprs;
+   if (program->gfx_level >= GFX11)
+      max_addresses += 1 + (program->gfx_level >= GFX12 && !sampled);
+   if (names.empty() || names.size() > max_addresses)
+      die("image address list exceeds target NSA encoding: " + token);
+   std::vector<Operand> operands;
+   for (unsigned i = 0; i < names.size(); i++) {
+      RegTok r;
+      if (!parse_reg(names[i], &r) || !r.vgpr || !r.dwords || r.reg.reg() + r.dwords > 512 ||
+          (i + 1 < names.size() && r.dwords != 1))
+         die("unsupported image address register: " + names[i]);
+      operands.emplace_back(r.reg, rc_of(r));
+   }
+   return operands;
 }
 
 static unsigned
@@ -566,11 +601,14 @@ main(int argc, char** argv)
                   glc = true;
             bool def = !store && !(atomic && !glc);
             Mods mm;
-            Instruction* in = create_instruction(op, Format::MIMG, 4, def ? 1 : 0);
+            bool sampled = l.ops.size() > 3 || op == aco_opcode::image_msaa_load;
+            auto addresses = image_addresses(l.ops[1], program.get(), sampled);
+            Instruction* in = create_instruction(op, Format::MIMG, 3 + addresses.size(), def ? 1 : 0);
             in->operands[0] = operand(l.ops[2], 32, &mm);
             in->operands[1] = l.ops.size() > 3 ? operand(l.ops[3], 16, &mm) : Operand(s4);
-            in->operands[2] = def ? Operand(v1) : operand(l.ops[0], 4, &mm);
-            in->operands[3] = operand(l.ops[1], 4, &mm);
+            in->operands[2] = def && !atomic ? Operand(v1) : operand(l.ops[0], 4, &mm);
+            for (unsigned a = 0; a < addresses.size(); a++)
+               in->operands[3 + a] = addresses[a];
             if (def)
                in->definitions[0] = definition(l.ops[0]);
             MIMG_instruction& mi = in->mimg();
@@ -595,9 +633,10 @@ main(int argc, char** argv)
                   mi.dim = d;
                } else if (m == "unorm")
                   mi.unrm = true;
-               else if (m == "glc" && gfx < GFX12)
-                  mi.cache.value |= ac_glc;
-               else if (m == "dlc" && gfx < GFX12)
+               else if (m == "glc" && (gfx < GFX12 || atomic)) {
+                  if (gfx < GFX12)
+                     mi.cache.value |= ac_glc;
+               } else if (m == "dlc" && gfx < GFX12)
                   mi.cache.value |= ac_dlc;
                else if (m == "slc" && gfx < GFX12)
                   mi.cache.value |= ac_slc;
@@ -613,6 +652,12 @@ main(int argc, char** argv)
                   mi.lwe = true;
                else
                   die("unknown image modifier " + m);
+            }
+            if (gfx >= GFX12 && atomic) {
+               // GFX10 atomics are device scoped regardless of GLC. For those
+               // instructions GLC controls the return value rather than scope.
+               mi.cache.gfx12.scope = gfx12_scope_device;
+               mi.cache.gfx12.temporal_hint = glc ? gfx12_atomic_return : 0;
             }
             mi.sync = memory_sync_info(storage_image, atomic ? semantic_atomicrmw : semantic_none);
             block.instructions.emplace_back(in);
@@ -681,7 +726,7 @@ main(int argc, char** argv)
                else
                   die("unsupported MUBUF modifier " + m);
             }
-            if (gfx >= GFX12 && cache)
+            if (gfx >= GFX12 && cache && (!atomic || (cache & ~ac_glc)))
                die("guest MUBUF cache flags need gfx12 scope conversion");
             bool def = load || (atomic && glc);
             Mods mm;
@@ -698,10 +743,65 @@ main(int argc, char** argv)
             mb.idxen = idxen;
             mb.offen = offen;
             mb.sync = memory_sync_info(storage_buffer, atomic ? semantic_atomicrmw : semantic_none);
-            mb.cache.value |= cache;
+            if (gfx >= GFX12 && atomic) {
+               mb.cache.gfx12.scope = gfx12_scope_device;
+               mb.cache.gfx12.temporal_hint = glc ? gfx12_atomic_return : 0;
+            } else {
+               mb.cache.value |= cache;
+            }
             block.instructions.emplace_back(in);
             continue;
          }
+         if (fmt == Format::GLOBAL) {
+            /* Ordinary non-atomic global load/store: VADDR is either a full
+             * 64-bit vector address (SADDR off) or a 32-bit vector offset plus
+             * a scalar 64-bit base. Scratch and LDS forms have separate ABIs. */
+            bool load = l.mn.rfind("global_load_", 0) == 0;
+            bool store = l.mn.rfind("global_store_", 0) == 0;
+            if ((!load && !store) || l.ops.size() != 3 || l.mn.find("_d16") != std::string::npos ||
+                l.mn.find("_lds") != std::string::npos)
+               die("unsupported GLOBAL operand form " + l.mn);
+            bool saddr_off = l.ops[2] == "off" || l.ops[2] == "null";
+            RegTok vaddr, saddr, data;
+            if (!parse_reg(l.ops[load ? 1 : 0], &vaddr) || !vaddr.vgpr ||
+                vaddr.dwords != (saddr_off ? 2u : 1u) ||
+                (!saddr_off && (!parse_reg(l.ops[2], &saddr) || saddr.vgpr || saddr.dwords != 2)) ||
+                !parse_reg(l.ops[load ? 0 : 1], &data) || !data.vgpr)
+               die("unsupported GLOBAL registers: " + l.mn);
+            int64_t offset = 0;
+            unsigned cache = 0;
+            for (const auto& m : l.mods) {
+               if (m == "glc")
+                  cache |= ac_glc;
+               else if (m == "slc")
+                  cache |= ac_slc;
+               else if (m == "dlc")
+                  cache |= ac_dlc;
+               else if (m.rfind("offset:", 0) == 0 && parse_int(m.substr(7), &offset)) {
+                  if (offset < -2048 || offset > 2047)
+                     die("GLOBAL offset outside guest immediate field");
+               } else {
+                  die("unsupported GLOBAL modifier " + m);
+               }
+            }
+            if (gfx >= GFX12 && cache)
+               die("guest GLOBAL cache flags need gfx12 scope conversion");
+            Instruction* in = create_instruction(op, Format::GLOBAL, load ? 2 : 3, load ? 1 : 0);
+            in->operands[0] = Operand(vaddr.reg, rc_of(vaddr));
+            in->operands[1] = saddr_off ? Operand(s2) : Operand(saddr.reg, rc_of(saddr));
+            if (load)
+               in->definitions[0] = Definition(data.reg, rc_of(data));
+            else
+               in->operands[2] = Operand(data.reg, rc_of(data));
+            FLAT_instruction& global = in->flatlike();
+            global.offset = offset;
+            global.cache.value |= cache;
+            global.sync = memory_sync_info(storage_buffer, semantic_none);
+            block.instructions.emplace_back(in);
+            continue;
+         }
+         if (fmt == Format::FLAT || fmt == Format::SCRATCH)
+            die("unsupported flat or scratch address form " + l.mn);
          if (fmt == Format::SOPP) {
             /* s_nop N, s_inst_prefetch/s_set_inst_prefetch_distance, s_sleep ... */
             int64_t v = 0;
@@ -752,6 +852,20 @@ main(int argc, char** argv)
             }
          }
          bool valu = in->isVALU();
+         /* LLVM omits the old destination on read-modify-write ALU forms (e.g.
+          * v_fmac, v_writelane, s_bitset). Use ACO's own tied-definition metadata
+          * so its hazard passes see the dependency on the previous register value. */
+         const auto tied = get_tied_defs(in);
+         unsigned explicit_ops = 0;
+         for (unsigned o = 0; o < no; o++) {
+            switch (ai.op_fixed_reg[o]) {
+            case fixed_reg::fixed_exec:
+            case fixed_reg::fixed_scc:
+            case fixed_reg::fixed_m0: break;
+            default: explicit_ops++; break;
+            }
+         }
+         const bool implicit_tied = l.ops.size() - tok + tied.size() == explicit_ops;
          for (unsigned o = 0; o < no; o++) {
             Mods mm;
             switch (ai.op_fixed_reg[o]) {
@@ -759,6 +873,17 @@ main(int argc, char** argv)
             case fixed_reg::fixed_scc: in->operands[o] = Operand(scc, s1); break;
             case fixed_reg::fixed_m0: in->operands[o] = Operand(m0, s1); break;
             default:
+               if (implicit_tied) {
+                  auto it = std::find(tied.begin(), tied.end(), o);
+                  if (it != tied.end()) {
+                     unsigned d = it - tied.begin();
+                     if (d >= nd)
+                        die("missing tied definition: " + l.mn);
+                     const Definition& dst = in->definitions[d];
+                     in->operands[o] = Operand(dst.physReg(), dst.regClass());
+                     break;
+                  }
+               }
                if (tok >= l.ops.size())
                   die("missing operand: " + l.mn);
                in->operands[o] = operand(l.ops[tok++], type_bytes(ai.op_types[o], 64), &mm);
