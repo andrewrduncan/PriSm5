@@ -14493,7 +14493,19 @@ mod export_lease_tests {
             assert_eq!(mip.key.format, expected);
             samples.extend([first, mip]);
         }
-        let lease = unsafe { export_draw(target, crate::mem::PAGE, &samples) }.unwrap();
+        // The producer requires the routing owner to seal and drain translated work
+        // after preparing views. Large uploads can still be in flight at this point.
+        with(|im| im.one_shot(|_| {}));
+        let lease = unsafe { export_draw(target, crate::mem::PAGE, &samples) }.unwrap_or_else(|| {
+            with(|im| {
+                eprintln!("material lease refused: pending uploads {}, completed/next batch {}/{}", im.inflight.iter().filter(|&&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)).count(), super::super::exec::completed_seq(), super::super::exec::next_seq());
+                for sample in &samples {
+                    let img = &im.map[&sample.key];
+                    eprintln!("material {:?}: generation proof {:?}, token {:?}, settled {:?}, repage {}", sample.key.format, img.native_source_gen, sample.source, img.source.and_then(super::super::track::settled_gen), crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample.span), sample.repage));
+                }
+            });
+            panic!("material lease after translated queue drain");
+        });
         let allocations = lease.sampled_backings.len();
         let views: Vec<_> = lease.sampled_views.iter().map(|v| (v.backing, v.descriptor.clone(), v.allocation_descriptor.clone())).collect();
         unsafe { lease.cancel() }.unwrap();
