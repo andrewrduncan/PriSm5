@@ -5613,7 +5613,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
             Some((i, desc)) => (*i, Vec::<u8>::clone(desc)),
             None => {
                 let backed = if native_sample_colour_current(tex) {
-                    super::vk::image_export::sampled_colour_backing(c, tex.image, tex.mem)?
+                    super::vk::image_export::sampled_colour_backing(c, tex.image, tex.mem, tex.key.width, tex.key.height)?
                 } else { super::vk::image_export::sampled_backing(c, tex.mem)? };
                 let key = sample.key;
                 let dim = if key.ty3d { hal::ViewDim::D3 } else if key.layers > 1 { hal::ViewDim::D2Array } else { hal::ViewDim::D2 };
@@ -15039,6 +15039,38 @@ mod export_lease_tests {
         assert_eq!(read_key, key);
         assert_eq!(data.len(), 3840 * 2160 * 8);
         assert!(data.chunks_exact(8).all(|pixel| pixel == [0, 0x38, 0, 0x34, 0, 0x3c, 0, 0]));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn sampled_linear_rgba16f_colour_handoff() {
+        let target = prepare();
+        let mut tex = Tsharp::decode(&[0; 8]);
+        tex.base = 0x9000_0000;
+        tex.format = 71;
+        tex.ty = 9;
+        tex.width = 1920;
+        tex.height = 540;
+        tex.depth = 1;
+        tex.sw_mode = 0;
+        tex.dst_sel = 0xfac;
+        let key = Images::key_of(&tex).unwrap();
+        with(|im| {
+            let (image, mem, bytes) = super::super::vk::image_export::linear_rgba16f_test_image(super::super::vk::ctx()).unwrap();
+            im.to_general(image, key.format);
+            im.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 3, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&tex).unwrap(), layout: Some(tex), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+            im.gpu_bases.insert(key.base);
+            im.index_owned(key);
+        });
+        let view = prepare_native_sample(&tex, None).unwrap();
+        let lease = unsafe { export_draw(target, crate::mem::PAGE, &[view]) }.unwrap();
+        let backing = &lease.sampled_backings[0];
+        assert_eq!(backing.modifier, Some(0));
+        assert_eq!(backing.size, 8_294_400);
+        assert_eq!(backing.alignment, 256);
+        eprintln!("linear RGBA16F sampled descriptor {:02x?}, size {}, alignment {}", lease.sampled_views[0].descriptor, backing.size, backing.alignment);
+        unsafe { lease.cancel() }.unwrap();
+        assert_eq!(with(|im| im.map[&key].write_gen), 3);
     }
 
     #[test]

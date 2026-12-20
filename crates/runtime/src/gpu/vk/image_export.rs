@@ -126,10 +126,18 @@ fn create_inner(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Result<(vk::Image, Mem
     modifiers.sort_unstable();
     let tiled_candidates = modifiers.iter().filter(|(rank, _)| *rank == 0).count();
     let modifier = modifiers.into_iter().map(|(_, m)| m).find(|&m| supported(c, ci, m, &formats)).ok_or("no supported single-plane colour modifier")?;
+    let (image, memory) = create_modifier(c, ci, modifier, &formats)?;
+    if modifier == 0 && LINEAR.load(Relaxed) < 8 {
+        crate::info!("image export: linear colour {}x{} {:?}, usage {:?}, {tiled_candidates} recognized tiled candidates; none exportable for this image and view format list", ci.extent.width, ci.extent.height, ci.format, ci.usage);
+    }
+    Ok((image, memory, modifier))
+}
+
+fn create_modifier(c: &Ctx, ci: &vk::ImageCreateInfo<'_>, modifier: u64, formats: &[vk::Format]) -> Result<(vk::Image, Mem), String> {
     let mods = [modifier];
     let mut drm = vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&mods);
     let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-    let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
+    let mut list = vk::ImageFormatListCreateInfo::default().view_formats(formats);
     let info = (*ci).tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT).push_next(&mut drm).push_next(&mut external).push_next(&mut list);
     let image = unsafe { c.device.create_image(&info, None) }.map_err(|e| format!("modifier image: {e}"))?;
     let req = unsafe { c.device.get_image_memory_requirements(image) };
@@ -146,11 +154,21 @@ fn create_inner(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Result<(vk::Image, Mem
         slab::free(memory);
         return Err(format!("bind export image: {e}"));
     }
-    if modifier == 0 && LINEAR.load(Relaxed) < 8 {
-        crate::info!("image export: linear colour {}x{} {:?}, usage {:?}, {tiled_candidates} recognized tiled candidates; none exportable for this image and view format list", ci.extent.width, ci.extent.height, ci.format, ci.usage);
-    }
-    Ok((image, memory, modifier))
+    Ok((image, memory))
 }
+
+#[cfg(test)]
+pub(in crate::gpu) fn linear_rgba16f_test_image(c: &Ctx) -> Result<(vk::Image, Mem, u64), String> {
+    let ci = vk::ImageCreateInfo::default().flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE)
+        .image_type(vk::ImageType::TYPE_2D).format(vk::Format::R16G16B16A16_SFLOAT)
+        .extent(vk::Extent3D { width: 1920, height: 540, depth: 1 }).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE);
+    let formats = view_formats(crate::gpu::hal::Format::R16G16B16A16_SFLOAT);
+    if !supported(c, &ci, 0, &formats) { return Err("linear RGBA16F test image not exportable".into()); }
+    let (image, memory) = create_modifier(c, &ci, 0, &formats)?;
+    Ok((image, memory, memory.bytes()))
+}
+
 
 /// Ordinary optimal-tiling sampled images use a dedicated OPAQUE_FD allocation. RADV's
 /// hardware view descriptor, not a guessed pitch or swizzle, describes this backing.
@@ -214,11 +232,17 @@ pub fn sampled_backing(c: &Ctx, memory: Mem) -> Option<SampledBacking> {
 
 /// A sampled colour attachment is bound at the same allocation base as the
 /// exportable render target; retain the originating non-DCC modifier.
-pub fn sampled_colour_backing(c: &Ctx, image: vk::Image, memory: Mem) -> Option<SampledBacking> {
+pub fn sampled_colour_backing(c: &Ctx, image: vk::Image, memory: Mem, width: u32, height: u32) -> Option<SampledBacking> {
     let alignment = memory.export_alignment();
-    if !c.gfx11_image_export || alignment < 4096 || !alignment.is_power_of_two() || memory.offset != 0 || memory.slab().is_some() { return None; }
+    if !c.gfx11_image_export || alignment < 256 || !alignment.is_power_of_two() || memory.offset != 0 || memory.slab().is_some() { return None; }
     let backing = backing(c, image, memory)?;
     if backing.offset != 0 || priority(backing.modifier, 1).is_none() { return None; }
+    if backing.modifier == 0 {
+        // Calibrated GFX11 linear RGBA16F class: no pitch override, padding or
+        // metadata. The native consumer separately checks the actual T#.
+        if [width, height] != [1920, 540] || backing.row_pitch != u64::from(width) * 8
+            || backing.size != backing.row_pitch.checked_mul(u64::from(height))? { return None; }
+    } else if alignment < 4096 { return None; }
     Some(SampledBacking { fd: backing.fd, size: backing.size, alignment, id: backing.id, modifier: Some(backing.modifier) })
 }
 
