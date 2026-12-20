@@ -14051,6 +14051,7 @@ mod export_lease_tests {
     use super::*;
 
     fn prepare() -> u64 {
+        crate::hle::kernel::time::init();
         super::super::vk::init().unwrap();
         let base = 0x7a10_0000;
         let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0, 0] };
