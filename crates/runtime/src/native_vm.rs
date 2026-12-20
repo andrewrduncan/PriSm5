@@ -204,7 +204,7 @@ pub fn mapped(ev: &MapEvent<'_>) {
     let Some((sec, off)) = ev.backing else { return };
     STATS[0].fetch_add(1, Relaxed);
     timed(|| {
-        let u = m.vm.mapped(v.start, v.size, Some((section(sec), off)), || TicketSet::EMPTY);
+        let u = m.vm.mapped(v.start, v.size, Some((section(sec), off)), check::submitted);
         STATS[4].fetch_add(u, Relaxed);
     });
     report();
