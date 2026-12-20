@@ -5190,6 +5190,8 @@ pub unsafe fn export(guest_va: u64) -> Option<Export> {
     if super::exec::completed_seq() < point {
         return None;
     }
+    let map_generation = crate::mem::MAP_GEN.load(Ordering::Acquire);
+    let repage = crate::mem::repage_seq();
     let cache = IMAGES.lock();
     let im = cache.as_ref()?;
     let keys = im.by_base.get(&guest_va)?;
@@ -5211,8 +5213,12 @@ pub unsafe fn export(guest_va: u64) -> Option<Export> {
     let backing = super::vk::image_export::backing(c, img.image, img.mem)?;
     let image = img.image;
     let span = img.span;
-    let map_generation = crate::mem::MAP_GEN.load(Ordering::Acquire);
-    let repage = crate::mem::repage_seq();
+    let remapped = if span == 0 {
+        crate::mem::MAP_GEN.load(Ordering::Acquire) != map_generation
+    } else {
+        crate::mem::repaged_since(key.base, key.base.saturating_add(span), repage)
+    };
+    if remapped { return None; }
     img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
     super::vk::image_export::set_active(true);
     let ready = match super::vk::image_export::release(c, image) {
@@ -13833,3 +13839,47 @@ fn mip0_only() -> bool {
 static OVERWRITE_CENSUS: parking_lot::Mutex<std::collections::BTreeMap<(u64, u32, u32, String), [u64; 3]>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 /// The last buffer write that covered each GPU-owned image (base -> (write base, bytes)).
 static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(all(test, target_os = "linux"))]
+mod export_lease_tests {
+    use super::*;
+
+    fn prepare() -> u64 {
+        super::super::vk::init().unwrap();
+        let base = 0x7a10_0000;
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0, 0] };
+        with(|im| im.surface_image(&surface)).unwrap();
+        base
+    }
+
+    #[test]
+    #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run individually under the GPU lock"]
+    fn lease_pins_cache_and_returns_ownership() {
+        let base = prepare();
+        let lease = unsafe { export(base) }.expect("colour surface export");
+        let id = lease.backing.id;
+        assert!(IMAGES.try_lock().is_none(), "eviction cannot acquire the image cache during handoff");
+        assert!(unsafe { export(base) }.is_none(), "second lease cannot enter the locked cache");
+        unsafe { lease.cancel() }.unwrap();
+        assert!(IMAGES.try_lock().is_some());
+        let lease = unsafe { export(base) }.unwrap();
+        assert_eq!(lease.backing.id, id);
+        // The ready timeline stands in for a completed native submission; no native draw here.
+        let completion = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        native_wrote(lease, completion, point).unwrap();
+        assert!(IMAGES.try_lock().is_some());
+        assert!(!super::super::vk::image_export::active());
+    }
+
+    #[test]
+    #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; deliberate failed handoff, run alone under the GPU lock"]
+    fn failed_handoff_stops_translated_gpu_use() {
+        let base = prepare();
+        let lease = unsafe { export(base) }.unwrap();
+        let invalid_syncobj: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        assert!(native_wrote(lease, invalid_syncobj, 1).is_err());
+        assert!(super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(unsafe { export(base) }.is_none());
+    }
+}
