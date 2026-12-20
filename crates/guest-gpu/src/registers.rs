@@ -14,7 +14,7 @@ pub enum Bank {
 }
 
 impl Bank {
-    const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         match self {
             Self::Context => 0,
             Self::Shader => 1,
@@ -155,6 +155,50 @@ impl RegisterBank {
         self.blocks.iter().fold(self.len as u64, |h, block| {
             (h ^ block.hash).wrapping_mul(0x100_0000_01b3)
         })
+    }
+}
+
+/// A store of the three register banks and the control state, as `state::GuestState` drives it.
+pub trait Registers {
+    /// One bank, saved whole.
+    type Saved: Clone;
+    fn read(&self, bank: Bank, index: usize) -> u32;
+    /// Writes past the bank's end are dropped, as the CP drops them.
+    fn write(&mut self, bank: Bank, index: usize, value: u32);
+    /// The bank becomes `words`, 0 past their end.
+    fn replace(&mut self, bank: Bank, words: &[u32]);
+    fn save(&self, bank: Bank) -> Self::Saved;
+    fn restore(&mut self, saved: Self::Saved);
+    fn control(&self) -> &ControlState;
+    fn control_mut(&mut self) -> &mut ControlState;
+}
+
+impl Registers for RegisterState {
+    type Saved = SavedBank;
+    #[inline]
+    fn read(&self, bank: Bank, index: usize) -> u32 {
+        Self::read(self, bank, index)
+    }
+    #[inline]
+    fn write(&mut self, bank: Bank, index: usize, value: u32) {
+        Self::write(self, bank, index, value);
+    }
+    fn replace(&mut self, bank: Bank, words: &[u32]) {
+        Self::replace(self, bank, words);
+    }
+    fn save(&self, bank: Bank) -> SavedBank {
+        Self::save(self, bank)
+    }
+    fn restore(&mut self, saved: SavedBank) {
+        Self::restore(self, saved);
+    }
+    #[inline]
+    fn control(&self) -> &ControlState {
+        &self.control
+    }
+    #[inline]
+    fn control_mut(&mut self) -> &mut ControlState {
+        &mut self.control
     }
 }
 

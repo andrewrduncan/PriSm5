@@ -2,12 +2,12 @@
 
 use crate::ir::{ContextStack, Draw, State};
 use crate::opcodes::REG_VGT_INDEX_TYPE;
-use crate::registers::{Bank, RegisterState, SavedBank};
+use crate::registers::{Bank, RegisterState, Registers};
 
 #[derive(Clone)]
-pub struct GuestState {
-    pub registers: RegisterState,
-    contexts: Vec<SavedBank>,
+pub struct GuestState<R: Registers = RegisterState> {
+    pub registers: R,
+    contexts: Vec<R::Saved>,
     /// The context bank's clear state, where it is not 0.
     defaults: &'static [(u32, u32)],
 }
@@ -23,7 +23,14 @@ pub struct DirectArguments {
 
 impl GuestState {
     pub fn new(context: usize, shader: usize, uconfig: usize, defaults: &'static [(u32, u32)]) -> Self {
-        let mut s = Self { registers: RegisterState::new(context, shader, uconfig), contexts: Vec::new(), defaults };
+        Self::over(RegisterState::new(context, shader, uconfig), defaults)
+    }
+}
+
+impl<R: Registers> GuestState<R> {
+    /// The clear state over `registers`, all 0.
+    pub fn over(registers: R, defaults: &'static [(u32, u32)]) -> Self {
+        let mut s = Self { registers, contexts: Vec::new(), defaults };
         s.clear_context();
         s
     }
@@ -39,7 +46,7 @@ impl GuestState {
     /// memory: whoever reads them applies them (`load`). False: a pop without a push, or an
     /// operation the node does not define; the state is unchanged.
     pub fn apply(&mut self, state: &State, read: &impl Fn(u64) -> u32) -> bool {
-        let control = &mut self.registers.control;
+        let control = self.registers.control_mut();
         match *state {
             State::Set { bank, first, values } => {
                 for i in 0..values.count {
@@ -98,7 +105,7 @@ impl GuestState {
     /// A direct draw's arguments against the state before it; None for the other kinds and for
     /// indices of a size no backend draws.
     pub fn direct(&self, draw: &Draw) -> Option<DirectArguments> {
-        let c = &self.registers.control;
+        let c = self.registers.control();
         let (count, index) = match *draw {
             Draw::Auto { count } => (count, None),
             Draw::Indexed { count, address } => (count, Some((address, self.index_size()?))),
