@@ -1,0 +1,1299 @@
+//! The re-encoder's first stage (native AMD engine, `native-session/REENCODER.md`): a guest
+//! program rewritten into the instructions every host generation has, still in the guest's own
+//! encoding.
+//!
+//! gfx11 and gfx12 have no unfused multiply-add (`v_mad_f32`, `v_mac_f32`, `v_madak_f32`,
+//! `v_madmk_f32`) and no SDWA operands. Those are one instruction in six and one in fourteen of
+//! GTA VI's code. Here each becomes instructions all hosts have (`v_mul_f32` + `v_add_f32`; the
+//! VOP3 form with a `v_bfe` in front where a part of a source was selected), and nothing else
+//! changes: registers, order, masks stay the guest compiler's. The result is a gfx10 program
+//! again, so the reference interpreter (`emu`) runs both forms and must find the same registers
+//! and memory, and the encoder for a host only has to re-encode, not to rewrite.
+//!
+//! Temporaries are VGPRs above the highest the program names (no stored GTA VI program names one
+//! past v239). A program the rewrites cannot keep exact is refused with its reason: it stays on
+//! the Vulkan engine.
+
+use crate::{bits, Enc, Ext, Inst, OP_LITERAL, OP_VCC_LO, OP_VGPR0};
+
+/// Why a program is not rewritten.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refusal(pub String);
+
+/// What the rewriting did to a program.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Stats {
+    /// Guest instructions.
+    pub insts: u32,
+    /// Instructions of the result.
+    pub out_insts: u32,
+    /// Multiply-adds made a multiply and an add, and those of them that took the temporary.
+    pub mul_adds: u32,
+    pub mul_add_temps: u32,
+    /// SDWA instructions that select no part (their VOP3 form) and the part selects of sources
+    /// (a `v_bfe` each).
+    pub sdwa_plain: u32,
+    pub sdwa_parts: u32,
+    /// SDWA instructions writing a part of their destination (two to four instructions after).
+    pub sdwa_dst_parts: u32,
+    /// SDWA instructions with a result of 16 bits (the register's other half zeroed after).
+    pub sdwa_halves: u32,
+    /// `s_swappc_b64` calls (kept: their targets come from the user data).
+    pub calls: u32,
+    /// Jumps through a register to a known place in the code, made branches.
+    pub static_jumps: u32,
+    /// The first VGPR above the rewritten code's (its own and the temporaries).
+    pub vgprs: u32,
+    /// Relays put in for branches that no longer reached.
+    pub relays: u32,
+    /// A debugger's branches (`s_cbranch_cdbg*`) made no-ops.
+    pub debug_branches: u32,
+    /// `s_getpc_b64` made the guest's address.
+    pub getpcs: u32,
+    /// Buffer accesses with a copied native-layout V#.
+    pub vsharp_shims: u32,
+    /// VGPRs taken above the program's highest.
+    pub temps: u32,
+}
+
+/// One vector instruction as its VOP3 form holds it.
+struct Valu {
+    name: &'static str,
+    /// The VOP3 opcode.
+    op3: u16,
+    /// A VGPR's number, or the SGPR a compare writes.
+    dst: u16,
+    /// 9-bit operand codes.
+    srcs: [u16; 3],
+    n: usize,
+    abs: u32,
+    neg: u32,
+    clamp: bool,
+    omod: u32,
+    lit: Option<u32>,
+    /// The SGPR a carry goes to (VOP3B: in the place of the absolute-value bits).
+    carry: Option<u16>,
+}
+
+fn vop3_words(v: &Valu) -> Vec<u32> {
+    let c = |i: usize| if i < v.n { v.srcs[i] as u32 } else { 0 };
+    let mut w = vec![
+        0xD400_0000 | (v.op3 as u32) << 16 | (v.clamp as u32) << 15 | v.carry.map_or(v.abs & 7, |c| c as u32 & 0x7F) << 8 | v.dst as u32 & 0xFF,
+        (v.neg & 7) << 29 | (v.omod & 3) << 27 | c(2) << 18 | c(1) << 9 | c(0),
+    ];
+    if v.srcs[..v.n].contains(&OP_LITERAL) {
+        w.push(v.lit.unwrap_or(0));
+    }
+    w
+}
+
+fn promoted(enc: Enc, op: u16) -> u16 {
+    match enc {
+        Enc::Vop2 => 0x100 + op,
+        Enc::Vop1 => 0x180 + op,
+        _ => op,
+    }
+}
+
+/// Instructions whose result is 16 bits wide (halves and 16-bit integers).
+fn result_of_16_bits(name: &str) -> bool {
+    match name.strip_prefix("v_cvt_") {
+        Some(rest) => ["f16", "u16", "i16"].iter().any(|t| rest.starts_with(t)),
+        None => name.ends_with("16"),
+    }
+}
+
+fn is_mul_add(name: &str) -> bool {
+    matches!(name, "v_mad_f32" | "v_mac_f32" | "v_madak_f32" | "v_madmk_f32")
+}
+
+/// Instructions whose VOP2 form reads or writes VCC by itself: their VOP3 form names the
+/// register, which this stage does not write yet.
+fn implicit_carry(name: &str) -> bool {
+    name.contains("_co_") || name.contains("_ci_") || name.starts_with("v_addc") || name.starts_with("v_subb")
+}
+
+/// The highest VGPR `code` names, None if none.
+fn highest_vgpr(code: &[Inst]) -> Option<u16> {
+    (0..256u16).rev().find(|&v| code.iter().any(|i| touches_vgpr(i, v)))
+}
+
+/// Whether `i` may read or write VGPR `v`, including SDWA scalar-source operands.
+fn touches_vgpr(i: &Inst, v: u16) -> bool {
+    let (read, written) = crate::wavered::vgpr_rw(i, v);
+    read || written
+}
+
+/// General-purpose scalar registers available to a rewrite immediately before the indicated PCs.
+/// The mask excludes special registers and SCC. An inserted sequence must preserve SCC separately.
+/// Only standalone compute programs with complete direct control flow are supported.
+pub fn scratch_sgprs_before(code: &[Inst], pcs: &[u32]) -> Result<crate::HashMap<u32, u128>, Refusal> {
+    const GENERAL: u128 = (1u128 << OP_VCC_LO) - 1;
+    let known_pcs: crate::HashSet<u32> = code.iter().map(|i| i.pc).collect();
+    let end = code.last().map_or(0, |i| i.pc + 4 * i.len as u32);
+    for i in code {
+        if crate::pcflow::is_pc_op(i) || i.base_name().is_none_or(|n| matches!(n, "s_rfe_b64" | "s_trap" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done"))
+            || i.branch_target().is_some_and(|target| target != end && !known_pcs.contains(&target))
+        {
+            return Err(Refusal(format!("{:#x}: incomplete scalar scratch control flow", i.pc)));
+        }
+    }
+    let mut uses = Vec::with_capacity(code.len());
+    let mut defs = Vec::with_capacity(code.len());
+    let range = |start: u16, count: u16| -> u128 {
+        if start >= OP_VCC_LO {
+            0
+        } else {
+            (((1u128 << count) - 1) << start) & GENERAL
+        }
+    };
+    for i in code {
+        let name = i.base_name().unwrap_or("");
+        // Reuse the existing conservative operand analysis. Additional ranges cover scalar
+        // buffer descriptors, pair-valued VALU operands and conditional scalar destinations.
+        let mut read = (0..OP_VCC_LO).fold(0u128, |mask, r| {
+            mask | ((crate::wavered::reads_sgpr(i, r) as u128) << r)
+        });
+        match i.enc {
+            Enc::Smem => read |= range(i.smem_sbase(), 4),
+            Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
+                for k in 0..3 {
+                    read |= range(i.src(k), 2);
+                }
+                if let Ext::Sdwa(d) = i.ext {
+                    if bits(d, 23, 1) != 0 {
+                        read |= range(bits(d, 0, 8) as u16, 2);
+                    }
+                    if i.enc != Enc::Vop1 && bits(d, 31, 1) != 0 {
+                        read |= range(bits(i.w0, 9, 8) as u16, 2);
+                    }
+                }
+            }
+            Enc::Sop1 if !matches!(name, "s_mov_b32" | "s_mov_b64") => read |= range(i.sdst(), 2),
+            _ => {}
+        }
+        // Only unconditional, whole-register scalar writes kill a previous value. In
+        // particular lane reads and conditional moves never count as definite writes here.
+        let written = match name {
+            "s_mov_b32" | "s_movk_i32" => range(i.sdst(), 1),
+            "s_mov_b64" => range(i.sdst(), 2),
+            _ => 0,
+        };
+        uses.push(read);
+        defs.push(written);
+    }
+    let cfg = crate::uniform::Cfg::new(code);
+    let mut live_in = vec![0u128; cfg.starts.len()];
+    let live_out = |block: usize, live: &[u128]| {
+        cfg.succ[block].iter().filter_map(|&next| live.get(next)).fold(0, |a, b| a | b)
+    };
+    loop {
+        let mut changed = false;
+        for b in (0..cfg.starts.len()).rev() {
+            let mut live = live_out(b, &live_in);
+            for k in (cfg.starts[b]..cfg.end(b)).rev() {
+                live = (live & !defs[k]) | uses[k];
+            }
+            changed |= live_in[b] != live;
+            live_in[b] = live;
+        }
+        if !changed {
+            break;
+        }
+    }
+    let requested: crate::HashSet<u32> = pcs.iter().copied().collect();
+    let mut scratch = crate::HashMap::default();
+    for b in 0..cfg.starts.len() {
+        let mut live = live_out(b, &live_in);
+        for k in (cfg.starts[b]..cfg.end(b)).rev() {
+            live = (live & !defs[k]) | uses[k];
+            if requested.contains(&code[k].pc) {
+                scratch.insert(code[k].pc, GENERAL & !live);
+            }
+        }
+    }
+    Ok(scratch)
+}
+
+/// How a program is rewritten.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Opts {
+    /// The guest address the code was read at (see [`common_subset`]).
+    pub code_base: Option<u64>,
+    /// The code is one of a linked set, a program and the subroutines it calls (`s_swappc_b64`,
+    /// returns by `s_setpc_b64`): calls and returns stay as they are. A call's target is an
+    /// address the title gives in the user data, so whoever starts the program gives the address
+    /// of the callee's rewritten code there (`analysis`'s `calls` name the words); the return
+    /// address is the host's own. A jump whose target `s_getpc_b64` plus a constant gives becomes
+    /// a branch. Each code of the set is rewritten on its own, with the same `temps_from`.
+    pub calls: bool,
+    /// The first VGPR for temporaries: above the highest of every code of a linked set
+    /// ([`first_free_vgpr`]), since a callee's temporaries must not be registers its caller
+    /// holds values in. None: above this code's own.
+    pub temps_from: Option<u16>,
+}
+
+/// The VGPR after the highest `words` name.
+pub fn first_free_vgpr(words: &[u32]) -> Result<u16, Refusal> {
+    let code = crate::decode_program(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+    Ok(highest_vgpr(&code).map_or(0, |v| v + 1))
+}
+
+/// Take an aligned group of dead general-purpose SGPRs from a scratch mask.
+fn take_sgprs(mask: &mut u128, count: u16, alignment: usize) -> Option<u16> {
+    let registers = (1u128 << count) - 1;
+    let start = (0..=OP_VCC_LO - count).step_by(alignment).find(|&start| {
+        let needed = registers << start;
+        *mask & needed == needed
+    })?;
+    *mask &= !(registers << start);
+    Some(start)
+}
+
+/// Buffer FORMAT values by common names in Mesa gfx10/11/12-rsrc.json. Both newer
+/// generations have the same six-bit buffer enumeration; unsupported formats have no match.
+fn host_vsharp_format(guest: u8) -> Option<u32> {
+    Some(match guest {
+        1..=29 => guest as u32,
+        36 => 30,
+        43..=45 => guest as u32 - 12,
+        48..=77 => guest as u32 - 14,
+        _ => return None,
+    })
+}
+
+/// Copy a plain descriptor into dead scalar registers and convert its layout. The
+/// native gfx1011 and gfx1036 bounds probes agree with gfx11's end checks, so the
+/// guest OOB_SELECT bits and the hardware memory instruction remain intact.
+fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>, Refusal> {
+    use crate::asm::Asm;
+    use crate::asm::Src::{I, L, S};
+    let name = i.base_name().unwrap_or("");
+    let formatted = name.starts_with("buffer_load_format_") || name.starts_with("buffer_store_format_");
+    let raw = !formatted && (name.starts_with("buffer_load_") || name.starts_with("buffer_store_") || name.starts_with("buffer_atomic_"));
+    let host_format = if raw {
+        if use_info.guest_format.is_some_and(|format| format >= 128) {
+            return Err(Refusal(format!("{:#x}: guest V# format exceeds its field", i.pc)));
+        }
+        use_info.guest_format.map(|guest| (guest, if guest == 0 { 0 } else { 20 }))
+    } else if formatted {
+        let Some(guest) = use_info.guest_format else {
+            return Err(Refusal(format!("{:#x}: formatted V# needs a proved guest format", i.pc)));
+        };
+        let Some(host) = host_vsharp_format(guest) else {
+            return Err(Refusal(format!("{:#x}: formatted V# has no corresponding host format", i.pc)));
+        };
+        Some((guest, host))
+    } else {
+        return Err(Refusal(format!("{:#x}: unsupported V# instruction", i.pc)));
+    };
+    if i.enc != Enc::Mubuf || bits(i.w1, 23, 1) != 0 {
+        return Err(Refusal(format!("{:#x}: unsupported plain V# shim shape", i.pc)));
+    }
+    let source = i.buf_srsrc();
+    if source + 4 > OP_VCC_LO {
+        return Err(Refusal(format!("{:#x}: V# exceeds general-purpose SGPRs", i.pc)));
+    }
+    let unavailable = || Refusal(format!("{:#x}: no scalar scratch registers for V# shim", i.pc));
+    let descriptor = take_sgprs(&mut free, 4, 4).ok_or_else(unavailable)?;
+    let saved_scc = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
+    let mut prefix = Asm::new();
+    prefix.sop2("s_cselect_b32", saved_scc, I(1), I(0));
+    prefix.sop1("s_mov_b64", descriptor, S(source));
+    prefix.sop1("s_mov_b64", descriptor + 2, S(source + 2));
+    // Clear guest RESOURCE_LEVEL and gfx12 compression/stride-scale fields. The
+    // hardware OOB_SELECT and addressing fields are unchanged (Mesa gfx11/12-rsrc.json).
+    let clear_host_fields: u32 = (3 << 18) | (0xf << 24);
+    let word3 = descriptor + 3;
+    if host_format.is_some_and(|(guest, host)| guest as u32 == host) {
+        // The common formats have identical values; keep their six low bits.
+        prefix.sop2("s_and_b32", word3, S(word3), L(!clear_host_fields));
+    } else {
+        let format = if let Some((_, host)) = host_format {
+            L(host << 12)
+        } else {
+            // Untyped MUBUF selects format by opcode, except INVALID means unbound.
+            let temp = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
+            prefix.sop2("s_bfe_u32", temp, S(word3), L(0x0007_000c));
+            prefix.sop2("s_cselect_b32", temp, L(20 << 12), I(0));
+            S(temp)
+        };
+        prefix.sop2("s_and_b32", word3, S(word3), L(!(clear_host_fields | (0x3f << 12))));
+        prefix.sop2("s_or_b32", word3, S(word3), format);
+    }
+    prefix.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
+    let mut out = prefix.words();
+    out.extend([i.w0, (i.w1 & !(0x1f << 16)) | (descriptor as u32 / 4) << 16]);
+    Ok(out)
+}
+
+/// [`common_subset_with`] for a program without calls.
+pub fn common_subset(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>, Stats), Refusal> {
+    common_subset_with(words, &Opts { code_base, ..Opts::default() })
+}
+
+/// The guest program `words` as instructions every host has ([`Stats`] says what changed);
+/// the words themselves when nothing needed changing.
+///
+/// `code_base`: the guest address the program was read at. With it `s_getpc_b64` becomes the
+/// address the guest's instruction gave (two moves of constants): what the program computes from
+/// it, the addresses of tables after its code, stays right wherever the result is put, because
+/// guest memory is at its own addresses on the device. Without it such a program is refused.
+/// Jumps and calls through registers are refused unless [`Opts::calls`] says how they are met.
+pub fn common_subset_with(words: &[u32], opts: &Opts) -> Result<(Vec<u32>, Stats), Refusal> {
+    common_subset_with_vsharp_uses(words, opts, &[], 0)
+}
+
+/// One descriptor use selected by a caller that has proved its guest layout.
+#[derive(Clone, Copy, Debug)]
+pub struct VsharpUse {
+    pub pc: u32,
+    /// Required for formatted MUBUF operations; optional for untyped uses if proved by the caller.
+    pub guest_format: Option<u8>,
+}
+
+/// Re-encode a standalone compute program for gfx11/12 and convert V#s at selected MUBUF
+/// use PCs. The caller proves each descriptor is a plain buffer, without cache/address
+/// swizzle or ADD_TID. Formatted uses require a proved guest format with a host equivalent.
+/// The shader copies the guest descriptor before converting it to host layout, preserving
+/// all four bounds modes. `reserved_sgprs` excludes host ABI inputs.
+pub fn common_subset_with_vsharp_uses(
+    words: &[u32], opts: &Opts, shims: &[VsharpUse], reserved_sgprs: u128,
+) -> Result<(Vec<u32>, Stats), Refusal> {
+    let code_base = opts.code_base;
+    let code = crate::decode_program(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+    let mut st = Stats { insts: code.len() as u32, ..Stats::default() };
+    let shim_uses: crate::HashMap<_, _> = shims.iter().map(|&use_info| (use_info.pc, use_info)).collect();
+    if shim_uses.len() != shims.len() {
+        return Err(Refusal("duplicate buffer V# shim PC".into()));
+    }
+    let scratch = if shims.is_empty() {
+        crate::HashMap::default()
+    } else {
+        let pcs: Vec<_> = shims.iter().map(|use_info| use_info.pc).collect();
+        let masks = scratch_sgprs_before(&code, &pcs)?;
+        if masks.len() != shims.len() {
+            return Err(Refusal("buffer V# shim PC outside the program".into()));
+        }
+        masks
+    };
+    st.calls = code.iter().filter(|i| i.base_name() == Some("s_swappc_b64")).count() as u32;
+    // Jumps through a register to a place in this code that is known now.
+    let static_jumps: crate::HashMap<u32, u32> = crate::pcflow::PcFlow::of(&code).map(|f| f.static_jumps.into_iter().collect()).unwrap_or_default();
+    let wanted = |i: &Inst| {
+        let name = i.base_name().unwrap_or("");
+        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc)
+    };
+    if !code.iter().any(wanted) && !code.iter().any(crate::pcflow::is_pc_op) {
+        st.out_insts = st.insts;
+        return Ok((words.to_vec(), st));
+    }
+    if let Some(i) = code.iter().find(|i| matches!(i.base_name(), Some("s_setpc_b64" | "s_swappc_b64" | "s_call_b64"))) {
+        if !opts.calls || i.base_name() == Some("s_call_b64") {
+            return Err(Refusal(format!("{:#x}: {} (a jump through a register or a call)", i.pc, i.base_name().unwrap_or("?"))));
+        }
+    }
+    // A jump through a register that is not known now must be a return (the address a call
+    // left, the host's own). One through an address made from `s_getpc_b64` (a table of jumps)
+    // would go to the guest's code: refused, by the registers the address may have reached.
+    if opts.calls {
+        let mut from_pc = [false; 128];
+        for _ in 0..2 {
+            for i in &code {
+                let name = i.base_name().unwrap_or("");
+                let d = i.sdst() as usize;
+                if name == "s_getpc_b64" && d < 127 {
+                    (from_pc[d], from_pc[d + 1]) = (true, true);
+                } else if matches!(i.enc, Enc::Sop1 | Enc::Sop2) && d < 127 && !crate::pcflow::is_pc_op(i) {
+                    let reads = |r: u16| (r as usize) < 128 && from_pc[r as usize];
+                    let any = reads(i.ssrc0()) || i.enc == Enc::Sop2 && reads(i.ssrc1()) || name.ends_with("64") && (reads(i.ssrc0() + 1) || i.enc == Enc::Sop2 && reads(i.ssrc1() + 1));
+                    if any {
+                        from_pc[d] = true;
+                        if name.ends_with("64") {
+                            from_pc[d + 1] = true;
+                        }
+                    }
+                }
+            }
+        }
+        for i in &code {
+            let r = i.ssrc0() as usize;
+            if i.base_name() == Some("s_setpc_b64") && !static_jumps.contains_key(&i.pc) && (r >= 127 || from_pc[r] || from_pc[r + 1]) {
+                return Err(Refusal(format!("{:#x}: s_setpc_b64 through an address computed from the code's own", i.pc)));
+            }
+        }
+    }
+    if code_base.is_none() && code.iter().any(|i| i.base_name() == Some("s_getpc_b64")) {
+        return Err(Refusal("s_getpc_b64 without the program's address".into()));
+    }
+    let own_top = highest_vgpr(&code).map_or(0, |v| v + 1);
+    let top = opts.temps_from.map_or(own_top, |t| t.max(own_top));
+    if top + 4 > 256 {
+        let at = code.iter().find(|i| own_top > 0 && touches_vgpr(i, own_top - 1)).map_or(String::new(), |i| format!(" (v{} at {:#x}, {})", own_top - 1, i.pc, i.base_name().unwrap_or("?")));
+        return Err(Refusal(format!("no VGPR free above the program's{at}")));
+    }
+    let (t_mul, t_part, t_res) = (top, [top + 1, top + 2], top + 3);
+    let vop2 = |name: &str| promoted(Enc::Vop2, crate::asm::opcode(crate::tables::VOP2, name));
+    let (shl, shr, sar, and, or) = (vop2("v_lshlrev_b32"), vop2("v_lshrrev_b32"), vop2("v_ashrrev_i32"), vop2("v_and_b32"), vop2("v_or_b32"));
+    let mut used = 0u32;
+    let mul = promoted(Enc::Vop2, crate::asm::opcode(crate::tables::VOP2, "v_mul_f32"));
+    let add = promoted(Enc::Vop2, crate::asm::opcode(crate::tables::VOP2, "v_add_f32"));
+    let (bfe_u, bfe_i) = (crate::asm::vop3_opcode("v_bfe_u32"), crate::asm::vop3_opcode("v_bfe_i32"));
+    // Each instruction's words in the result; its index in `chunks` is its index in `code`.
+    let mut chunks: Vec<Vec<u32>> = Vec::with_capacity(code.len());
+    for i in &code {
+        let at = (i.pc / 4) as usize;
+        let raw = words[at..at + i.len as usize].to_vec();
+        let name = i.base_name().unwrap_or("");
+        if !wanted(i) {
+            chunks.push(raw);
+            st.out_insts += 1;
+            continue;
+        }
+        let mut out: Vec<u32> = Vec::new();
+        let mut n_out = 0u32;
+        if let Some(&use_info) = shim_uses.get(&i.pc) {
+            let rewritten = vsharp_shim(i, use_info, scratch[&i.pc] & !reserved_sgprs)?;
+            st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("V# shim decode: {}", e.0)))?.len() as u32;
+            st.vsharp_shims += 1;
+            chunks.push(rewritten);
+            continue;
+        }
+        if i.is_debug_branch() {
+            // (Taken only under a debugger, to its block after the program's end: never in a
+            // title's run. No branch, so nothing of it to keep in step with the code.)
+            let mut a = crate::asm::Asm::new();
+            a.sopp("s_nop", 0);
+            chunks.push(a.words());
+            st.out_insts += 1;
+            st.debug_branches += 1;
+            continue;
+        }
+        if static_jumps.contains_key(&i.pc) {
+            // (Its target is put in with the branches' below.)
+            let mut a = crate::asm::Asm::new();
+            a.sopp("s_branch", 0);
+            chunks.push(a.words());
+            st.out_insts += 1;
+            st.static_jumps += 1;
+            continue;
+        }
+        if name == "s_getpc_b64" {
+            // (The address after the guest's instruction, as the guest's gave it.)
+            let at = code_base.unwrap_or(0) + i.pc as u64 + 4;
+            let mut a = crate::asm::Asm::new();
+            a.sop1("s_mov_b32", i.sdst(), crate::asm::Src::L(at as u32));
+            a.sop1("s_mov_b32", i.sdst() + 1, crate::asm::Src::L((at >> 32) as u32));
+            chunks.push(a.words());
+            st.out_insts += 2;
+            st.getpcs += 1;
+            continue;
+        }
+        // (A part of the destination written, SDWA: the result goes to a temporary first.)
+        let mut dst_part: Option<(u32, u32, u32)> = None;
+        // The instruction as its VOP3 form holds it.
+        let mut v = match (i.enc, i.ext) {
+            (Enc::Vop3, Ext::None) => Valu { name, op3: i.op, dst: i.vdst(), srcs: [i.src(0), i.src(1), i.src(2)], n: 3, abs: i.vop3_abs(), neg: i.vop3_neg(), clamp: i.vop3_clamp(), omod: i.vop3_omod(), lit: i.lit, carry: None },
+            (Enc::Vop2, Ext::None) => Valu { name, op3: promoted(i.enc, i.op), dst: i.vdst(), srcs: [i.src(0), i.src(1), 0], n: 2, abs: 0, neg: 0, clamp: false, omod: 0, lit: i.lit, carry: None },
+            (Enc::Vop1 | Enc::Vop2 | Enc::Vopc, Ext::Sdwa(d)) => {
+                let compare = i.enc == Enc::Vopc;
+                let float = ["_f16", "_f32", "_f64"].iter().any(|t| name.contains(t));
+                let (dst_sel, clamp, omod) = if compare { (6, false, 0) } else { (bits(d, 8, 3), bits(d, 13, 1) != 0, bits(d, 14, 2)) };
+                // (A result of 16 bits: the SDWA form writes the whole register, zeros above the
+                // result, where the VOP3 form keeps the other half: as a low word with the rest
+                // zero.)
+                let half = !compare && result_of_16_bits(name);
+                // (With a part of the destination selected as well, the part's rule takes the
+                // result's low bits out of the temporary: the same steps.)
+                if half && dst_sel == 6 {
+                    dst_part = Some((0, 16, 0));
+                    st.sdwa_halves += 1;
+                }
+                if dst_sel != 6 {
+                    if dst_sel > 5 || is_mul_add(name) {
+                        return Err(Refusal(format!("{:#x}: {name} writes a part of its destination (SDWA) in a form not rewritten", i.pc)));
+                    }
+                    let (off, width) = if dst_sel < 4 { (8 * dst_sel, 8) } else { (16 * (dst_sel - 4), 16) };
+                    dst_part = Some((off, width, bits(d, 11, 2)));
+                }
+                let n = if i.enc == Enc::Vop1 { 1 } else { 2 };
+                let s0 = bits(d, 0, 8) as u16 + if bits(d, 23, 1) != 0 { 0 } else { OP_VGPR0 };
+                let s1 = bits(i.w0, 9, 8) as u16 + if bits(d, 31, 1) != 0 { 0 } else { OP_VGPR0 };
+                let mut srcs = [s0, s1, 0];
+                let (abs, neg) = (bits(d, 21, 1) | bits(d, 29, 1) << 1, bits(d, 20, 1) | bits(d, 28, 1) << 1);
+                let (abs, neg) = if n == 1 { (abs & 1, neg & 1) } else { (abs, neg) };
+                // (Moves and selects take the modifiers on the sign bit, in both forms.)
+                if (abs | neg) != 0 && !float && !matches!(name, "v_mov_b32" | "v_cndmask_b32") {
+                    return Err(Refusal(format!("{:#x}: {name} with a sign modifier on an integer (SDWA)", i.pc)));
+                }
+                // A selected part of a source: taken out first.
+                let mut parts = 0;
+                for k in 0..n {
+                    let (sel, sext) = (bits(d, 16 + 8 * k as u32, 3), bits(d, 19 + 8 * k as u32, 1) != 0);
+                    let (off, width) = match sel {
+                        0..=3 => (8 * sel, 8),
+                        4 | 5 => (16 * (sel - 4), 16),
+                        6 => continue,
+                        _ => return Err(Refusal(format!("{:#x}: {name} with SDWA select {sel}", i.pc))),
+                    };
+                    if srcs[k] == OP_LITERAL {
+                        return Err(Refusal(format!("{:#x}: {name} selects a part of a literal (SDWA)", i.pc)));
+                    }
+                    let t = t_part[k];
+                    let b = Valu { name: "v_bfe", op3: if sext { bfe_i } else { bfe_u }, dst: t, srcs: [srcs[k], 128 + off as u16, 128 + width as u16], n: 3, abs: 0, neg: 0, clamp: false, omod: 0, lit: None, carry: None };
+                    out.extend(vop3_words(&b));
+                    n_out += 1;
+                    srcs[k] = OP_VGPR0 + t;
+                    used = used.max(2 + k as u32);
+                    parts += 1;
+                }
+                st.sdwa_parts += parts;
+                st.sdwa_plain += (parts == 0) as u32;
+                let dst = if name.starts_with("v_cmpx_") {
+                    // CMPX has no explicit destination operand, but its guest VOP3 encoding names EXEC.
+                    crate::OP_EXEC_LO
+                } else if compare {
+                    if bits(d, 15, 1) != 0 { bits(d, 8, 7) as u16 } else { OP_VCC_LO }
+                } else {
+                    i.vdst()
+                };
+                let mut v = Valu { name, op3: promoted(i.enc, i.op), dst, srcs, n, abs, neg, clamp, omod, lit: i.lit, carry: None };
+                if name == "v_cndmask_b32" {
+                    v.srcs[2] = OP_VCC_LO;
+                    v.n = 3;
+                }
+                // (The carry: out to VCC, and in from VCC where the instruction takes one.)
+                if implicit_carry(name) {
+                    v.carry = Some(OP_VCC_LO);
+                    if name.starts_with("v_addc") || name.starts_with("v_subb") {
+                        v.srcs[2] = OP_VCC_LO;
+                        v.n = 3;
+                    }
+                    if (abs | neg) != 0 {
+                        return Err(Refusal(format!("{:#x}: {name} with a sign modifier (SDWA)", i.pc)));
+                    }
+                }
+                if dst_part.is_some() {
+                    v.dst = t_res;
+                }
+                v
+            }
+            _ => return Err(Refusal(format!("{:#x}: {name} in a form not rewritten (DPP)", i.pc))),
+        };
+        if is_mul_add(name) {
+            // dst = a * b + c, the product rounded before the add. (`mul d, a, b` reads a and b
+            // before it writes d, so only an addend in d needs the temporary.)
+            let d = OP_VGPR0 + v.dst;
+            let (a, b, c, c_mods): (u16, u16, u16, u32) = match name {
+                "v_mad_f32" => (v.srcs[0], v.srcs[1], v.srcs[2], 4),
+                "v_mac_f32" => (v.srcs[0], v.srcs[1], d, 0),
+                "v_madak_f32" => (v.srcs[0], v.srcs[1], OP_LITERAL, 0),
+                _ => (v.srcs[0], OP_LITERAL, v.srcs[1], 2),
+            };
+            // (One literal serves all of an instruction's operands: the same in both halves.)
+            let to = if c == d { t_mul } else { v.dst };
+            if c == d {
+                used = used.max(1);
+                st.mul_add_temps += 1;
+            }
+            // (The multiplier's modifiers: sources 0 and 1 of the guest's; `v_madmk`'s second
+            // factor is its literal, which has none.)
+            let (ab_abs, ab_neg) = if name == "v_madmk_f32" { (v.abs & 1, v.neg & 1) } else { (v.abs & 3, v.neg & 3) };
+            let m = Valu { name: "v_mul_f32", op3: mul, dst: to, srcs: [a, b, 0], n: 2, abs: ab_abs, neg: ab_neg, clamp: false, omod: 0, lit: v.lit, carry: None };
+            let c_bit = |x: u32| if c_mods != 0 && x & c_mods != 0 { 2 } else { 0 };
+            let s = Valu { name: "v_add_f32", op3: add, dst: v.dst, srcs: [OP_VGPR0 + to, c, 0], n: 2, abs: c_bit(v.abs), neg: c_bit(v.neg), clamp: v.clamp, omod: v.omod, lit: v.lit, carry: None };
+            out.extend(vop3_words(&m));
+            out.extend(vop3_words(&s));
+            n_out += 2;
+            st.mul_adds += 1;
+        } else {
+            if name == "v_mov_b32" && (v.abs | v.neg) != 0 {
+                // Integer VOP3 moves do not support floating-point source modifiers on the host.
+                let (op, mask) = match (v.abs != 0, v.neg != 0) {
+                    (true, true) => ("v_or_b32", 0x8000_0000),
+                    (true, false) => ("v_and_b32", 0x7fff_ffff),
+                    (false, true) => ("v_xor_b32", 0x8000_0000),
+                    _ => unreachable!(),
+                };
+                v.op3 = vop2(op);
+                v.srcs[1] = OP_LITERAL;
+                v.n = 2;
+                v.lit = Some(mask);
+                v.abs = 0;
+                v.neg = 0;
+            }
+            v.name = name;
+            out.extend(vop3_words(&v));
+            n_out += 1;
+        }
+        if let Some((off, width, unused)) = dst_part {
+            // The low `width` bits of the result at `off`; the rest zero (0), the sign above
+            // and zero below (1), or kept (2).
+            let (t, d) = (OP_VGPR0 + t_res, i.vdst());
+            let k = |x: u32| 128 + x as u16;
+            let sh = |op3: u16, dst: u16, by: u32, src: u16| Valu { name: "shift", op3, dst, srcs: [k(by), src, 0], n: 2, abs: 0, neg: 0, clamp: false, omod: 0, lit: None, carry: None };
+            out.extend(vop3_words(&sh(shl, t_res, 32 - width, t)));
+            n_out += 1;
+            match unused {
+                2 => {
+                    out.extend(vop3_words(&sh(shr, t_res, 32 - width - off, t)));
+                    let keep = !((((1u64 << width) - 1) as u32) << off);
+                    out.extend(vop3_words(&Valu { name: "v_and_b32", op3: and, dst: d, srcs: [OP_LITERAL, OP_VGPR0 + d, 0], n: 2, abs: 0, neg: 0, clamp: false, omod: 0, lit: Some(keep), carry: None }));
+                    out.extend(vop3_words(&Valu { name: "v_or_b32", op3: or, dst: d, srcs: [t, OP_VGPR0 + d, 0], n: 2, abs: 0, neg: 0, clamp: false, omod: 0, lit: None, carry: None }));
+                    n_out += 3;
+                }
+                1 => {
+                    out.extend(vop3_words(&sh(sar, d, 32 - width - off, t)));
+                    n_out += 1;
+                }
+                _ => {
+                    out.extend(vop3_words(&sh(shr, d, 32 - width - off, t)));
+                    n_out += 1;
+                }
+            }
+            used = 4;
+            st.sdwa_dst_parts += (bits(match i.ext { Ext::Sdwa(d) => d, _ => 0 }, 8, 3) != 6) as u32;
+        }
+        st.out_insts += n_out;
+        chunks.push(out);
+    }
+    st.temps = used;
+    st.vgprs = top as u32 + used;
+    // Branches: to where their targets are now. One that no longer reaches (16 bits of words)
+    // goes by a relay: an `s_branch` put after an instruction nothing falls out of (another
+    // `s_branch`, the program's end), which is on no path of its own.
+    let index: crate::HashMap<u32, usize> = code.iter().enumerate().map(|(k, i)| (i.pc, k)).collect();
+    let end_pc = code.last().map_or(0, |i| i.pc + 4 * i.len as u32);
+    // (A place: instruction `k`'s first word, or relay `r`.)
+    #[derive(Clone, Copy, PartialEq)]
+    enum At {
+        Inst(usize),
+        Relay(usize),
+    }
+    let mut branches: Vec<(At, At)> = Vec::new();
+    for (k, i) in code.iter().enumerate() {
+        let Some(t) = i.branch_target().or_else(|| static_jumps.get(&i.pc).copied()) else { continue };
+        let to = if t == end_pc { code.len() } else { *index.get(&t).ok_or_else(|| Refusal(format!("{:#x}: a branch into an instruction", i.pc)))? };
+        branches.push((At::Inst(k), At::Inst(to)));
+    }
+    let dead_end = |k: usize| code[k].is_endpgm() || matches!(code[k].base_name(), Some("s_branch" | "s_setpc_b64"));
+    // Relays: the instruction each stands after.
+    let mut relays: Vec<usize> = Vec::new();
+    let reach = i16::MAX as i64 - 8;
+    let offsets = loop {
+        // Where everything is, in words.
+        let mut after = vec![0u32; code.len() + 1];
+        for &k in &relays {
+            after[k] += 1;
+        }
+        let mut pos = Vec::with_capacity(code.len() + 1);
+        let mut at = 0i64;
+        for (k, c) in chunks.iter().enumerate() {
+            pos.push(at);
+            at += c.len() as i64 + after[k] as i64;
+        }
+        pos.push(at);
+        // (Relays after one instruction stand in the order they were made.)
+        let relay_pos = |r: usize| pos[relays[r]] + chunks[relays[r]].len() as i64 + relays[..r].iter().filter(|&&k| k == relays[r]).count() as i64;
+        let place = |a: At| match a {
+            At::Inst(k) => pos[k],
+            At::Relay(r) => relay_pos(r),
+        };
+        let far = branches.iter().position(|&(from, to)| (place(to) - place(from) - 1).abs() > reach);
+        let Some(b) = far else {
+            break branches.iter().map(|&(from, to)| (from, place(to) - place(from) - 1)).collect::<Vec<_>>();
+        };
+        let (from, to) = branches[b];
+        let (p0, p1) = (place(from), place(to));
+        // The dead end farthest along the way that the branch still reaches.
+        let fits = |k: usize| {
+            let p = pos[k] + chunks[k].len() as i64 + after[k] as i64;
+            (p - p0 - 1).abs() <= reach - 64 && (p > p0.min(p1) && p < p0.max(p1))
+        };
+        let site = if p1 > p0 { (0..code.len()).rev().find(|&k| dead_end(k) && fits(k)) } else { (0..code.len()).find(|&k| dead_end(k) && fits(k)) };
+        let Some(k) = site else {
+            return Err(Refusal("a branch longer than the instruction holds, and no place for a relay".into()));
+        };
+        relays.push(k);
+        let r = relays.len() - 1;
+        branches[b].1 = At::Relay(r);
+        branches.push((At::Relay(r), to));
+        st.relays += 1;
+        if relays.len() > 4096 {
+            return Err(Refusal("a branch longer than the instruction holds (relays without end)".into()));
+        }
+    };
+    let jump = {
+        let mut a = crate::asm::Asm::new();
+        a.sopp("s_branch", 0);
+        a.words()[0]
+    };
+    let mut relay_words = vec![jump; relays.len()];
+    for (from, off) in offsets {
+        let w = match from {
+            At::Inst(k) => &mut chunks[k][0],
+            At::Relay(r) => &mut relay_words[r],
+        };
+        *w = *w & 0xFFFF_0000 | (off as i16 as u16) as u32;
+    }
+    let mut out = Vec::new();
+    for (k, c) in chunks.iter().enumerate() {
+        out.extend_from_slice(c);
+        out.extend(relays.iter().enumerate().filter(|&(_, &at)| at == k).map(|(r, _)| relay_words[r]));
+    }
+    Ok((out, st))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asm::{Asm, Src::{L, V}};
+    use crate::emu::{Env, Group, Launch};
+
+    struct NoMem;
+    impl Env for NoMem {
+        fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
+            false
+        }
+        fn write(&mut self, _: u64, _: &[u8]) {}
+        fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> {
+            None
+        }
+        fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+    }
+
+    /// The registers a program leaves (SGPRs, and VGPRs `0..vgprs` of 32 lanes), by the reference
+    /// interpreter.
+    fn run(words: &[u32], vgprs: usize) -> (Vec<u32>, Vec<[u32; 64]>) {
+        run_code(&crate::decode_program(words).unwrap(), vgprs, 0x10_7000_0000, vec![])
+    }
+
+    /// The same for decoded (linked) code at `code_base` with `user` in the first SGPRs.
+    fn run_code(code: &[Inst], vgprs: usize, code_base: u64, user: Vec<u32>) -> (Vec<u32>, Vec<[u32; 64]>) {
+        let last = std::rc::Rc::new(std::cell::RefCell::new((Vec::new(), Vec::new())));
+        let mut env = NoMem;
+        let launch = Launch { wave64: false, local_size: [32, 1, 1], rsrc2: (user.len() as u32) << 1, user, group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base, float_mode: 0xC0, probe: None };
+        {
+            let mut g = Group::new(code, &mut env, launch);
+            let l = last.clone();
+            g.trace = Some(Box::new(move |_, _, s, v| *l.borrow_mut() = (s.to_vec(), v[..vgprs].to_vec())));
+            g.run(10_000_000).unwrap();
+        }
+        let r = last.borrow().clone();
+        r
+    }
+
+    fn vop2_raw(name: &str, dst: u32, src0: u32, vsrc1: u32) -> u32 {
+        (crate::asm::opcode(crate::tables::VOP2, name) as u32) << 25 | dst << 17 | vsrc1 << 9 | src0
+    }
+
+    #[test]
+    fn plain_vsharp_shim_preserves_aliasing_load_exec_vcc_and_scc() {
+        use crate::asm::Src::{I, S};
+        use crate::conformance::{Case, run_emu};
+        for mode in 0..4u32 {
+            let mut a = Asm::new();
+            if mode <= 1 {
+                a.sop2("s_or_b32", 1, S(1), L(6 << 16));
+            }
+            a.sop1("s_mov_b32", 2, I(if mode == 3 { 6 } else { 1 }));
+            a.sop2("s_and_b32", 3, S(3), L(0xcfff_ffff));
+            a.sop2("s_or_b32", 3, S(3), L(mode << 28));
+            a.vop2("v_and_b32", 1, I(3), 0);
+            a.vop2("v_lshlrev_b32", 1, I(2), 1);
+            a.vop2("v_lshlrev_b32", 2, I(2), 0);
+            a.sop1("s_mov_b64", OP_VCC_LO, I(-1));
+            a.sopc("s_cmp_eq_u32", I(0), I(0));
+            let pc = a.words().len() as u32 * 4;
+            a.mubuf("buffer_load_dword", 1, 1, 0, I(0), 0, true, false);
+            a.sop2("s_cselect_b32", 8, I(1), I(0));
+            a.vop2("v_add_u32", 1, S(8), 1);
+            a.vop3("v_cndmask_b32", 1, &[I(0), V(1), S(OP_VCC_LO)], Default::default());
+            a.mubuf("buffer_store_dword", 1, 2, 4, I(0), 0, true, false);
+            a.end();
+            let mut case = Case {
+                name: "plain V# shim".into(), wave64: true, waves: 1, lds: 0,
+                code: a.words(), input: vec![0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444],
+                expect: if matches!(mode, 0 | 3) {
+                    [0x1111_1112, 1, 1, 1].repeat(16)
+                } else {
+                    [0x1111_1112, 0x2222_2223, 0x3333_3334, 0x4444_4445].repeat(16)
+                }, slots: vec![],
+            };
+            assert_eq!(run_emu(&case).unwrap(), case.expect);
+            let use_info = VsharpUse { pc, guest_format: None };
+            let (out, stats) = common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[use_info], 0xff).unwrap();
+            assert_eq!(stats.vsharp_shims, 1);
+            case.code = out;
+            assert_eq!(run_emu(&case).unwrap(), case.expect);
+        }
+    }
+
+    #[test]
+    fn formatted_vsharp_shim_handles_index_only_addresses() {
+        use crate::asm::Src::{I, S};
+        use crate::conformance::{Case, run_emu};
+        assert_eq!(host_vsharp_format(20), Some(20));
+        assert_eq!(host_vsharp_format(36), Some(30));
+        assert_eq!(host_vsharp_format(45), Some(33));
+        assert_eq!(host_vsharp_format(69), Some(55));
+        assert_eq!(host_vsharp_format(77), Some(63));
+        assert_eq!(host_vsharp_format(30), None);
+        assert_eq!(host_vsharp_format(47), None);
+        let mut a = Asm::new();
+        a.sop2("s_or_b32", 1, S(1), L(4 << 16));
+        a.sop1("s_mov_b32", 2, I(4));
+        a.sop2("s_and_b32", 3, S(3), L(0xcfff_ffff));
+        let pc = 4 * a.words().len() as u32;
+        a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, false, true);
+        a.vop2("v_lshlrev_b32", 2, I(2), 0);
+        a.mubuf("buffer_store_dword", 1, 2, 4, I(0), 0, true, false);
+        a.end();
+        let input = vec![1.0f32.to_bits(), 2.0f32.to_bits(), 3.0f32.to_bits(), 4.0f32.to_bits()];
+        let mut expect = vec![0; 64];
+        expect[..4].copy_from_slice(&input);
+        let mut case = Case { name: "formatted V# shim".into(), wave64: true, waves: 1, lds: 0,
+            code: a.words(), input, expect, slots: vec![] };
+        assert_eq!(run_emu(&case).unwrap(), case.expect);
+        assert!(common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[VsharpUse { pc, guest_format: None }], 0xff).is_err());
+        let use_info = VsharpUse { pc, guest_format: Some(22) };
+        let (out, _) = common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[use_info], 0xff).unwrap();
+        case.code = out;
+        assert_eq!(run_emu(&case).unwrap(), case.expect);
+    }
+
+    #[test]
+    fn packed_d16_vsharp_shim_preserves_hardware_result_and_exec() {
+        use crate::asm::Src::I;
+        let mut a = Asm::new();
+        a.mubuf("buffer_load_format_d16_x", 1, 0, 0, I(0), 0, false, true);
+        a.end();
+        let use_info = VsharpUse { pc: 0, guest_format: Some(11) };
+        let (out, _) = common_subset_with_vsharp_uses(&a.words(), &Opts::default(), &[use_info], 0xf).unwrap();
+        let code = crate::decode_program(&out).unwrap();
+        assert_eq!(code.iter().filter(|i| i.base_name() == Some("buffer_load_format_d16_x")).count(), 1);
+        assert!(!code.iter().any(|i| matches!(i.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vopc)));
+    }
+
+    #[test]
+    fn vsharp_shim_keeps_per_dword_store_bounds() {
+        use crate::asm::Src::{I, S};
+        use crate::conformance::{Case, run_emu, UNWRITTEN};
+        for mode in [0u32, 3] {
+            let mut a = Asm::new();
+            if mode == 0 {
+                a.sop2("s_or_b32", 5, S(5), L(12 << 16));
+                a.sop1("s_mov_b32", 6, I(1));
+                a.sop2("s_and_b32", 7, S(7), L(0xcfff_ffff));
+            } else {
+                a.sop1("s_mov_b32", 6, I(12));
+            }
+            a.vop1("v_mov_b32", 1, L(0x1111_1111));
+            a.vop1("v_mov_b32", 2, L(0x2222_2222));
+            a.vop2("v_and_b32", 3, I(3), 0);
+            a.vop2("v_lshlrev_b32", 3, I(3), 3);
+            let pc = 4 * a.words().len() as u32;
+            a.mubuf("buffer_store_dwordx2", 1, 3, 4, I(0), 0, true, false);
+            a.end();
+            let mut case = Case {
+                name: "plain V# store shim".into(), wave64: true, waves: 1, lds: 0,
+                code: a.words(), input: vec![0],
+                expect: vec![0x1111_1111, 0x2222_2222, 0x1111_1111, UNWRITTEN, UNWRITTEN, UNWRITTEN, UNWRITTEN, UNWRITTEN],
+                slots: vec![],
+            };
+            assert_eq!(run_emu(&case).unwrap(), case.expect);
+            let use_info = VsharpUse { pc, guest_format: None };
+            let (out, _) = common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[use_info], 0xff).unwrap();
+            case.code = out;
+            assert_eq!(run_emu(&case).unwrap(), case.expect);
+        }
+    }
+
+    #[test]
+    fn raw_vsharp_shim_keeps_invalid_resource_unbound() {
+        use crate::asm::Src::{I, S};
+        use crate::conformance::{Case, run_emu};
+        let mut a = Asm::new();
+        a.sop2("s_and_b32", 3, S(3), L(!(0x7f << 12)));
+        let pc = 4 * a.words().len() as u32;
+        a.mubuf("buffer_load_dword", 1, 0, 0, I(0), 0, false, false);
+        a.vop2("v_lshlrev_b32", 2, I(2), 0);
+        a.mubuf("buffer_store_dword", 1, 2, 4, I(0), 0, true, false);
+        a.end();
+        let mut case = Case { name: "unbound V#".into(), wave64: true, waves: 1, lds: 0,
+            code: a.words(), input: vec![0x1111_1111], expect: vec![0;64], slots: vec![] };
+        assert_eq!(run_emu(&case).unwrap(), case.expect);
+        let original = case.code.clone();
+        for guest_format in [None, Some(0)] {
+            let use_info = VsharpUse { pc, guest_format };
+            let (out, _) = common_subset_with_vsharp_uses(&original, &Opts::default(), &[use_info], 0xff).unwrap();
+            case.code = out;
+            assert_eq!(run_emu(&case).unwrap(), case.expect);
+        }
+    }
+
+    #[test]
+    fn scalar_scratch_respects_branch_uses_and_definite_writes() {
+        use crate::asm::Src::{I, S, V};
+        let mut a = Asm::new();
+        a.sopp("s_cbranch_scc0", 1);
+        a.vop1("v_mov_b32", 1, S(12));
+        a.sop1("s_mov_b32", 20, I(0));
+        a.vop3("v_cndmask_b32", 2, &[V(0), V(1), S(30)], Default::default());
+        a.vop1("v_mov_b32", 3, S(20));
+        a.end();
+        let code = crate::decode_program(&a.words()).unwrap();
+        let pcs: Vec<_> = code.iter().map(|i| i.pc).collect();
+        let masks = scratch_sgprs_before(&code, &pcs).unwrap();
+        let free = |index: usize, r: u32| masks[&pcs[index]] & (1u128 << r) != 0;
+        assert!(!free(0, 12));
+        assert!(free(0, 20));
+        assert!(!free(0, 30));
+        assert!(!free(0, 31));
+        assert!(!free(3, 20));
+        assert!(free(5, 12));
+    }
+
+    #[test]
+    fn sdwa_scalar_sources_and_host_operand_forms() {
+        let mov = 0x7E00_0000 | 1 << 17 | (crate::asm::opcode(crate::tables::VOP1, "v_mov_b32") as u32) << 9 | 249;
+        let cmpx = 0x7C00_0000 | (crate::asm::opcode(crate::tables::VOPC, "v_cmpx_lt_u32") as u32) << 17 | 144 << 9 | 249;
+        let mut words = vec![
+            mov, 6 << 8 | 6 << 16 | 1 << 20,
+            cmpx, 6 << 16 | 6 << 24 | 1 << 31,
+        ];
+        let mut a = Asm::new();
+        a.end();
+        words.extend(a.words());
+        assert_eq!(first_free_vgpr(&words).unwrap(), 2);
+        let (out, _) = common_subset(&words, None).unwrap();
+        let code = crate::decode_program(&out).unwrap();
+        assert_eq!(code[0].base_name(), Some("v_xor_b32"));
+        assert_eq!(code[0].vop3_neg(), 0);
+        assert_eq!(code[1].base_name(), Some("v_cmpx_lt_u32"));
+        assert_eq!(code[1].vdst(), crate::OP_EXEC_LO);
+        assert_eq!(run(&words, 2), run(&out, 2));
+    }
+
+    #[test]
+    fn multiply_adds_and_sdwa_leave_the_same_registers() {
+        // (Built by hand: the assembler has no literal multiply-adds and no SDWA.)
+        let mut w: Vec<u32> = Vec::new();
+        let mut a = Asm::new();
+        a.vop1("v_cvt_f32_u32", 1, V(0));
+        a.vop2("v_mul_f32", 1, L(0.37f32.to_bits()), 1);
+        a.vop2("v_sub_f32", 2, L(5.25f32.to_bits()), 1);
+        a.vop2("v_mul_f32", 3, V(2), 1);
+        a.vop2("v_mul_f32", 4, L(1.0e-30f32.to_bits()), 3);
+        a.vop2("v_mul_f32", 4, L(1.0e-9f32.to_bits()), 4);
+        a.vop3("v_mul_lo_u32", 5, &[L(0x9E37_79B9), V(0)], Default::default());
+        a.vop2("v_xor_b32", 5, L(0x8040_C0F1), 5);
+        a.vop1("v_mov_b32", 6, L(f32::INFINITY.to_bits()));
+        a.vop1("v_mov_b32", 7, L(f32::NAN.to_bits()));
+        a.vop1("v_mov_b32", 8, V(1));
+        a.vop1("v_mov_b32", 9, V(2));
+        a.vop1("v_mov_b32", 10, V(3));
+        a.vop1("v_mov_b32", 11, V(4));
+        w.extend(a.words());
+        // v_mac_f32 v8, v2, v3 (v8 += v2 * v3); then with an SGPR-free literal factor.
+        w.push(vop2_raw("v_mac_f32", 8, 256 + 2, 3));
+        w.extend([vop2_raw("v_mac_f32", 9, 255, 1), 1.5f32.to_bits()]);
+        // v_madak_f32 v12, v1, v2, K ; v_madmk_f32 v13, v1, K, v3 ; v_madmk_f32 v10, v2, K, v10.
+        w.extend([vop2_raw("v_madak_f32", 12, 256 + 1, 2), (-0.75f32).to_bits()]);
+        w.extend([vop2_raw("v_madmk_f32", 13, 256 + 1, 3), 3.0f32.to_bits()]);
+        w.extend([vop2_raw("v_madmk_f32", 10, 256 + 2, 10), 0.125f32.to_bits()]);
+        let mut a = Asm::new();
+        // v_mad_f32 with modifiers, the addend in the destination, a denormal product, inf and NaN.
+        let m = crate::asm::Mods { abs: 0b100, neg: 0b011, clamp: false, omod: 1, opsel: 0 };
+        a.vop3("v_mad_f32", 14, &[V(1), V(2), V(3)], m);
+        a.vop3("v_mad_f32", 11, &[V(1), V(3), V(11)], crate::asm::Mods { neg: 0b100, clamp: true, ..Default::default() });
+        a.vop3("v_mad_f32", 15, &[V(4), V(4), V(1)], Default::default());
+        a.vop3("v_mad_f32", 16, &[V(6), V(1), V(2)], Default::default());
+        a.vop3("v_mad_f32", 17, &[V(7), V(1), V(2)], Default::default());
+        a.vop3("v_mad_f32", 18, &[V(1), L(2.5f32.to_bits()), V(2)], Default::default());
+        w.extend(a.words());
+        // A forward branch over rewritten instructions, never taken twice: s_branch +N then the
+        // skipped part, to see offsets follow.
+        let skipped = [vop2_raw("v_mac_f32", 8, 256 + 1, 1), vop2_raw("v_mac_f32", 9, 256 + 1, 1)];
+        let mut b = Asm::new();
+        b.sopp("s_branch", skipped.len() as u16);
+        w.extend(b.words());
+        w.extend(skipped);
+        // SDWA: v_add_u32 v19 = byte 1 of v5 + word 1 of v5 (zero-extended); v_add_f32 with |v1| and
+        // -v2 and no part; v_cmp_lt_u32 of bytes into VCC and a v_cndmask_b32 by it; a sign-extended byte.
+        let sdwa = |src0: u32, s0_sel: u32, sext0: u32, neg0: u32, abs0: u32, s1_sel: u32, sext1: u32, neg1: u32, abs1: u32| src0 | 6 << 8 | s0_sel << 16 | sext0 << 19 | neg0 << 20 | abs0 << 21 | s1_sel << 24 | sext1 << 27 | neg1 << 28 | abs1 << 29;
+        w.extend([vop2_raw("v_add_u32", 19, 249, 5), sdwa(5, 1, 0, 0, 0, 5, 0, 0, 0)]);
+        w.extend([vop2_raw("v_add_f32", 20, 249, 2), sdwa(1, 6, 0, 0, 1, 6, 0, 1, 0)]);
+        w.extend([vop2_raw("v_add_u32", 21, 249, 5), sdwa(5, 3, 1, 0, 0, 4, 1, 0, 0)]);
+        let vopc = 0x7C00_0000 | (crate::asm::opcode(crate::tables::VOPC, "v_cmp_lt_u32") as u32) << 17 | 5 << 9 | 249;
+        w.extend([vopc, 5 | 0 << 16 | 2 << 24]);
+        w.extend([vop2_raw("v_cndmask_b32", 22, 249, 2), sdwa(1, 6, 0, 0, 0, 6, 0, 0, 0)]);
+        // Parts of the destination: byte 2 of v23 with the rest zero, word 1 sign-extended above
+        // and zero below, byte 1 with the rest of v25 kept.
+        let dsel = |sel: u32, unused: u32| 5 | sel << 8 | unused << 11 | 6 << 16 | 6 << 24;
+        w.extend([vop2_raw("v_add_u32", 23, 249, 0), dsel(2, 0)]);
+        w.extend([vop2_raw("v_add_u32", 24, 249, 0), dsel(5, 1)]);
+        let mut a = Asm::new();
+        a.vop1("v_mov_b32", 25, V(5));
+        w.extend(a.words());
+        w.extend([vop2_raw("v_add_u32", 25, 249, 0), dsel(1, 2)]);
+        // A carry in and out with SDWA (no part): v26 = v5 + v0 + VCC's bit (the compare's above).
+        w.extend([vop2_raw("v_addc_co_u32", 26, 249, 0), dsel(6, 0)]);
+        // A sum with carry into word 0 of v25, the rest kept.
+        w.extend([vop2_raw("v_addc_co_u32", 25, 249, 0), dsel(4, 2)]);
+        // A half from a float with SDWA: the whole of v27 written (it held v5's bits).
+        let mut a = Asm::new();
+        a.vop1("v_mov_b32", 27, V(5));
+        w.extend(a.words());
+        let vop1 = 0x7E00_0000 | 27 << 17 | (crate::asm::opcode(crate::tables::VOP1, "v_cvt_f16_f32") as u32) << 9 | 249;
+        w.extend([vop1, 1 | 6 << 8 | 6 << 16 | 6 << 24]);
+        // The same conversion into word 1 of v25, the rest kept.
+        let vop1 = 0x7E00_0000 | 25 << 17 | (crate::asm::opcode(crate::tables::VOP1, "v_cvt_f16_f32") as u32) << 9 | 249;
+        w.extend([vop1, 2 | 5 << 8 | 2 << 11 | 6 << 16 | 6 << 24]);
+        // The program's address: s_getpc_b64 s10 (and what the guest computes from it).
+        let mut a = Asm::new();
+        a.sop1("s_getpc_b64", 10, crate::asm::Src::I(0));
+        a.sop2("s_add_u32", 12, crate::asm::Src::S(10), L(0x96e8));
+        a.end();
+        w.extend(a.words());
+
+        let (out, st) = common_subset(&w, Some(0x10_7000_0000)).unwrap();
+        assert_eq!(st.mul_adds, 13);
+        assert_eq!(st.mul_add_temps, 6, "the v_mac's and the two with the addend in the destination");
+        assert_eq!((st.sdwa_plain, st.sdwa_parts, st.sdwa_dst_parts, st.getpcs), (9, 6, 5, 1));
+        assert_eq!(st.sdwa_halves, 1);
+        assert_eq!(st.temps, 4);
+        // Nothing of the guest's two classes is left.
+        for i in crate::decode_program(&out).unwrap() {
+            assert!(!is_mul_add(i.base_name().unwrap_or("")) && !matches!(i.ext, Ext::Sdwa(_)), "{:#x}: {:?}", i.pc, i.base_name());
+        }
+        let (s0, v0) = run(&w, 28);
+        let (s1, v1) = run(&out, 28);
+        assert_eq!(s0, s1, "SGPRs");
+        for r in 0..28 {
+            assert_eq!(v0[r][..32], v1[r][..32], "v{r}");
+        }
+        // (And the test's values do exercise the cases: a NaN and an infinity came out.)
+        assert!(v0[17][..32].iter().all(|&x| f32::from_bits(x).is_nan()));
+        assert!(v0[16][1..32].iter().all(|&x| f32::from_bits(x).is_infinite()));
+    }
+
+    /// A program that calls a subroutine at an address from its user data; the subroutine jumps
+    /// within itself through `s_getpc_b64` plus a constant and returns. Each rewritten on its
+    /// own and put elsewhere, with the rewritten subroutine's address in the user data, they
+    /// leave the registers the guest's leave (but the pair that held the return address).
+    #[test]
+    fn a_call_through_the_user_data_and_a_jump_within_the_callee() {
+        use crate::asm::Src::{I, S};
+        let (guest, callee_at) = (0x10_7000_0000u64, 0x1000u32);
+        let mut main: Vec<u32> = Vec::new();
+        let mut a = Asm::new();
+        a.vop1("v_cvt_f32_u32", 1, V(0));
+        a.vop1("v_mov_b32", 2, L(0.5f32.to_bits()));
+        a.vop1("v_mov_b32", 3, L(1.0f32.to_bits()));
+        // (A value the caller keeps across the call, in the register after the callee's highest.)
+        a.vop1("v_mov_b32", 7, L(77));
+        main.extend(a.words());
+        main.push(vop2_raw("v_mac_f32", 3, 256 + 1, 2));
+        let mut a = Asm::new();
+        a.sop1("s_swappc_b64", 0, S(0));
+        main.extend(a.words());
+        main.push(vop2_raw("v_mac_f32", 3, 256 + 1, 2));
+        let mut a = Asm::new();
+        a.end();
+        main.extend(a.words());
+
+        let mut callee: Vec<u32> = Vec::new();
+        callee.push(vop2_raw("v_mac_f32", 3, 256 + 2, 2));
+        let mut a = Asm::new();
+        a.sop1("s_getpc_b64", 4, I(0));
+        a.sop2("s_add_u32", 4, S(4), I(16));
+        a.sop2("s_addc_u32", 5, S(5), I(0));
+        a.sop1("s_setpc_b64", 0, S(4));
+        // (Jumped over.)
+        a.vop1("v_mov_b32", 3, V(0));
+        a.vop2("v_add_f32", 6, V(3), 1);
+        callee.extend(a.words());
+        // (v6 again from itself, with the temporary: v_mac v6, v6, v2.)
+        callee.push(vop2_raw("v_mac_f32", 6, 256 + 6, 2));
+        let mut a = Asm::new();
+        a.sop1("s_setpc_b64", 0, S(0));
+        callee.extend(a.words());
+
+        let link = |main: &[u32], callee: &[u32], at: u32| crate::pcflow::link(&crate::decode_program(main).unwrap(), &[(at as i64, callee)]).unwrap();
+        let target = guest + callee_at as u64;
+        let (s0, v0) = run_code(&link(&main, &callee, callee_at), 8, guest, vec![target as u32, (target >> 32) as u32]);
+
+        assert!(common_subset(&main, Some(guest)).is_err(), "a call is refused unless the set is said to be linked");
+        let temps_from = first_free_vgpr(&main).unwrap().max(first_free_vgpr(&callee).unwrap());
+        assert_eq!(temps_from, 8);
+        let (main2, st) = common_subset_with(&main, &Opts { code_base: Some(guest), calls: true, temps_from: Some(temps_from) }).unwrap();
+        assert_eq!((st.calls, st.mul_adds, st.static_jumps), (1, 2, 0));
+        let (callee2, st) = common_subset_with(&callee, &Opts { code_base: Some(target), calls: true, temps_from: Some(temps_from) }).unwrap();
+        assert_eq!((st.calls, st.mul_adds, st.static_jumps, st.getpcs), (0, 2, 1, 1));
+        assert_eq!(st.vgprs, 9, "one temporary, above the caller's v7");
+        // Elsewhere: the program at another address, its callee at another distance.
+        let (host, callee_host) = (0x20_0000_0000u64, 0x4000u32);
+        let to = host + callee_host as u64;
+        let (s1, v1) = run_code(&link(&main2, &callee2, callee_host), 8, host, vec![to as u32, (to >> 32) as u32]);
+        assert_eq!(s0[2..], s1[2..]);
+        assert_eq!(v0, v1);
+        assert_eq!(v0[7][5], 77);
+        // (The callee ran, and the instruction jumped over did not.)
+        assert_eq!(f32::from_bits(v0[3][4]), 1.0 + 2.0 + 0.25 + 2.0);
+        assert_ne!(v0[6][4], 0);
+    }
+
+    /// A loop whose backward branch and a forward branch over it no longer reach once 12,000
+    /// multiply-adds are two instructions each: both go by relays, and the program runs the same.
+    #[test]
+    fn branches_that_no_longer_reach_go_by_relays() {
+        let mut w: Vec<u32> = Vec::new();
+        let mut a = Asm::new();
+        a.vop1("v_cvt_f32_u32", 1, V(0));
+        a.vop1("v_mov_b32", 2, L(0.5f32.to_bits()));
+        a.vop1("v_mov_b32", 3, L(1.0f32.to_bits()));
+        a.sop1("s_mov_b32", 4, crate::asm::Src::I(2));
+        w.extend(a.words());
+        let top = w.len();
+        // The body: groups of 100 multiply-adds, each group ended by a branch over one no-op
+        // (the dead ends relays can stand after).
+        for _ in 0..120 {
+            w.extend(std::iter::repeat_n(vop2_raw("v_mac_f32", 3, 256 + 1, 2), 100));
+            let mut b = Asm::new();
+            b.sopp("s_branch", 1);
+            b.sopp("s_nop", 0);
+            w.extend(b.words());
+        }
+        // s4 -= 1; again while it is not zero (a branch back over the whole body).
+        let mut a = Asm::new();
+        a.sop2("s_sub_u32", 4, crate::asm::Src::S(4), crate::asm::Src::I(1));
+        a.sopc("s_cmp_lg_u32", crate::asm::Src::S(4), crate::asm::Src::I(0));
+        w.extend(a.words());
+        let back = top as i64 - (w.len() as i64 + 1);
+        let mut a = Asm::new();
+        a.sopp("s_cbranch_scc1", back as i16 as u16);
+        a.end();
+        w.extend(a.words());
+        assert!(back.unsigned_abs() < 32000, "the guest's own branch reaches");
+        let (out, st) = common_subset(&w, None).unwrap();
+        assert_eq!(st.mul_adds, 12_000);
+        assert!(st.relays >= 1, "{st:?}");
+        assert!(out.len() > 48_000);
+        let (s0, v0) = run(&w, 4);
+        let (s1, v1) = run(&out, 4);
+        assert_eq!(s0, s1);
+        assert_eq!(v0, v1);
+        assert!(f32::from_bits(v0[3][3]) > 100.0, "the loop ran twice over its body");
+    }
+
+    /// Every conformance case (each instruction with its operand forms, the masks, LDS, loops):
+    /// the rewritten program writes the output buffer the guest's own does in the interpreter.
+    #[test]
+    fn conformance_cases_write_the_same_output_rewritten() {
+        let (mut changed, mut refused, mut differ) = (0, Vec::new(), Vec::new());
+        let mut sum = Stats::default();
+        for mut case in crate::conformance::cases() {
+            let want = crate::conformance::run_emu(&case);
+            let (out, st) = match common_subset(&case.code, Some(0)) {
+                Ok(x) => x,
+                Err(e) => {
+                    refused.push(format!("{}: {}", case.name, e.0));
+                    continue;
+                }
+            };
+            if out == case.code {
+                continue;
+            }
+            changed += 1;
+            sum.mul_adds += st.mul_adds;
+            sum.sdwa_plain += st.sdwa_plain;
+            sum.sdwa_parts += st.sdwa_parts;
+            sum.sdwa_dst_parts += st.sdwa_dst_parts;
+            sum.sdwa_halves += st.sdwa_halves;
+            case.code = out;
+            let got = crate::conformance::run_emu(&case);
+            // (The same bits, but for which NaN: with two among a multiply-add's operands the
+            // interpreter's choice is its compiler's, and no case says the hardware's.)
+            let same = |k: usize, a: u32, b: u32| {
+                let slot = crate::conformance::Slot { ulp: 0, ..case.slots.get(k).cloned().unwrap_or_default() };
+                crate::conformance::matches(&slot, a, b)
+            };
+            let equal = match (&want, &got) {
+                (Ok(w), Ok(g)) => w.len() == g.len() && w.iter().zip(g).enumerate().all(|(k, (a, b))| same(k, *a, *b)),
+                _ => false,
+            };
+            if !equal {
+                let at = match (&want, &got) {
+                    (Ok(w), Ok(g)) => w.iter().zip(g).enumerate().filter(|(k, (a, b))| !same(*k, **a, **b)).take(4).map(|(k, (a, b))| format!("{} {a:#x}/{b:#x}", case.slots.get(k).map_or(k.to_string(), |s| s.name.clone()))).collect::<Vec<_>>().join(", "),
+                    _ => format!("{:?} / {:?}", want.as_ref().err(), got.as_ref().err()),
+                };
+                differ.push(format!("{}: {at}", case.name));
+            }
+        }
+        eprintln!("CONF {changed} cases rewritten ({sum:?}); refused {}: {refused:#?}", refused.len());
+        assert!(differ.is_empty(), "{} differ: {differ:#?}", differ.len());
+        assert!(changed > 0);
+    }
+
+    #[test]
+    fn a_program_without_either_is_returned_as_it_is() {
+        let mut a = Asm::new();
+        a.vop2("v_add_f32", 1, V(0), 0);
+        a.end();
+        let w = a.words();
+        let (out, st) = common_subset(&w, None).unwrap();
+        assert_eq!(out, w);
+        assert_eq!((st.insts, st.out_insts, st.mul_adds), (2, 2, 0));
+    }
+
+    /// (Measure over a store's programs, `/target/ff1-progs.bin`: what is rewritten, what refused.)
+    #[test]
+    #[ignore]
+    fn census_of_a_store() {
+        let Ok(b) = std::fs::read("/target/ff1-progs.bin") else { return };
+        let (mut o, mut n, mut ok) = (0usize, 0u32, 0u32);
+        let mut sum = Stats::default();
+        let mut why: std::collections::BTreeMap<String, u32> = Default::default();
+        let mut temps = [0u32; 5];
+        let (mut with_calls, mut top) = (0u32, 0u32);
+        while o + 12 <= b.len() {
+            let k = u32::from_le_bytes(b[o + 8..o + 12].try_into().unwrap()) as usize;
+            o += 12;
+            let words: Vec<u32> = b[o..o + 4 * k].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            o += 4 * k;
+            n += 1;
+            // (As one of a linked set: what a program with calls needs. Its callees are not in the
+            // store, so the temporaries are above its own registers here.)
+            match common_subset_with(&words, &Opts { code_base: Some(0x10_7000_0000), calls: true, temps_from: None }) {
+                Ok((out, st)) => {
+                    ok += 1;
+                    sum.calls += st.calls;
+                    with_calls += (st.calls > 0) as u32;
+                    sum.static_jumps += st.static_jumps;
+                    top = top.max(st.vgprs);
+                    assert!(crate::decode_program(&out).is_ok());
+                    sum.insts += st.insts;
+                    sum.out_insts += st.out_insts;
+                    sum.mul_adds += st.mul_adds;
+                    sum.mul_add_temps += st.mul_add_temps;
+                    sum.sdwa_plain += st.sdwa_plain;
+                    sum.sdwa_parts += st.sdwa_parts;
+                    sum.sdwa_dst_parts += st.sdwa_dst_parts;
+                    sum.sdwa_halves += st.sdwa_halves;
+                    sum.debug_branches += st.debug_branches;
+                    sum.relays += st.relays;
+                    sum.getpcs += st.getpcs;
+                    temps[st.temps as usize] += 1;
+                }
+                Err(Refusal(r)) => {
+                    let r = r.split_once(": ").map_or(r.clone(), |x| x.1.to_string());
+                    let r = r.split(' ').filter(|w| !w.starts_with("v_") && !w.starts_with("s_")).collect::<Vec<_>>().join(" ");
+                    *why.entry(r).or_default() += 1;
+                }
+            }
+        }
+        println!("CENSUS {n} programs, {ok} rewritten ({with_calls} with calls; most VGPRs {top}): {sum:?}; programs by temporaries taken {temps:?}");
+        println!("CENSUS refused: {why:#?}");
+    }
+}
