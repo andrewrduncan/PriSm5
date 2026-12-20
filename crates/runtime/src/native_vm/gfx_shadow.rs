@@ -61,6 +61,9 @@ pub struct DrawIn {
     pub samples: Vec<crate::gpu::images::PreparedNativeSample>,
     /// The table slot (resource index) of each of `samples`.
     pub sample_slots: Vec<usize>,
+    /// Set by the caller when it submitted the translated batch without waiting: the
+    /// handoff waits on this point (`images::export_draw_queued`).
+    pub queued: Option<u64>,
 }
 
 struct Shadow {
@@ -80,6 +83,27 @@ static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 const SENTINEL: u8 = 0xAB;
 
 static SHADOW: Mutex<Option<Shadow>> = Mutex::new(None);
+
+/// The CP thread's whole replacement path (flush or seal, bookkeeping, native draw and
+/// handback): its mean every 1000 replacements.
+pub fn note_path(t: Duration, queued: bool, ok: bool) {
+    static SUM: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    if !ok {
+        return;
+    }
+    let n = SUM[1].fetch_add(1, Relaxed) + 1;
+    let total = SUM[0].fetch_add(t.as_nanos() as u64, Relaxed) + t.as_nanos() as u64;
+    if n % 1000 == 0 {
+        crate::info!("native gfx replace: path {:.2} ms mean over {n} ({})", total as f64 / n as f64 / 1e6, if queued { "queued handoff" } else { "flushed" });
+    }
+}
+
+/// The caller submits the translated batch without waiting for it before a replacement
+/// (default; DS_NATIVE_GFX_QUEUED=0 waits; never with verify, which reads back).
+pub fn queued_wanted() -> bool {
+    static Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *Q.get_or_init(|| std::env::var("DS_NATIVE_GFX_QUEUED").ok().as_deref() != Some("0")) && verify_n() == 0
+}
 
 /// DS_NATIVE_GFX_VERIFY=N: the first N replacement candidates of each (ES, PS) pair run
 /// natively into a copy, the image is restored, the translated draw runs, and the two results
@@ -510,7 +534,7 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     // SAFETY: CP sealed and flushed earlier Vulkan work, async work is refused
     // by export, and this guard prevents guest remapping through handback.
     // The colour target and every sampled view in one lease.
-    let lease = unsafe { images::export_draw(base, span, &d.samples) }.ok_or_else(|| format!("target {i} {base:#x}: no exportable image{}", if d.samples.is_empty() { String::new() } else { format!(" with {} sampled views", d.samples.len()) }))?;
+    let lease = unsafe { match d.queued { Some(point) => images::export_draw_queued(base, span, &d.samples, point), None => images::export_draw(base, span, &d.samples) } }.ok_or_else(|| format!("target {i} {base:#x}: no exportable image{}", if d.samples.is_empty() { String::new() } else { format!(" with {} sampled views", d.samples.len()) }))?;
     let prepare = || -> Result<_, String> {
         if lease.extent != [w, h, 1] || lease.mips != 1 || lease.layers != 1
             || lease.vk_format != hal::vulkan::format(format)

@@ -21855,6 +21855,19 @@ impl Exec {
         }
     }
 
+    /// Submits the open batch as `flush` does, without waiting for it: the point a queued
+    /// native image handoff waits on (`images::export_draw_queued`). None when this executor
+    /// cannot submit now (deferred, held or stopped work): the caller flushes instead.
+    pub fn seal_for_native(&mut self) -> Option<u64> {
+        if self.deferred || self.held || self.stopped {
+            return None;
+        }
+        self.await_next = true;
+        self.submit_for("native handoff");
+        self.await_next = false;
+        (self.last_seq == next_seq().saturating_sub(1) && submitted_seq() >= self.last_seq).then_some(self.last_seq)
+    }
+
     /// Whether the GPU can take indirect draws' arguments at `reads` itself (`args_record`): what
     /// `flush_if_writes` would wait for is submitted, not waited for.
     pub fn submit_args(&mut self, reads: &[(u64, u64)]) -> bool {

@@ -8074,14 +8074,21 @@ impl Cp {
                         &[(i, ..)] => super::exec::draw::color_surface(self, i).ok().flatten(),
                         _ => None,
                     };
+                    let t_path = std::time::Instant::now();
                     let Some(e) = self.exec.as_mut() else { return false };
-                    e.flush();
+                    d.queued = if crate::native_vm::gfx_shadow::queued_wanted() { e.seal_for_native() } else { None };
+                    if d.queued.is_none() {
+                        e.flush();
+                    }
                     let Some(s) = surface else { return false };
                     // (MEM's entry: the ordinary target bookkeeping without the TLS memo.)
                     let Ok(t) = super::images::prepare_native_dcc_target(&s) else { return false };
                     e.claim_meta(t.key, s.meta, s.clear);
                     d.meta_idle = e.meta_idle(s.meta) || s.meta == 0;
-                    crate::native_vm::gfx_shadow::replace(d)
+                    let queued = d.queued.is_some();
+                    let ok = crate::native_vm::gfx_shadow::replace(d);
+                    crate::native_vm::gfx_shadow::note_path(t_path.elapsed(), queued, ok);
+                    ok
                 });
                 match args {
                     Some(_) if replaced => {}
