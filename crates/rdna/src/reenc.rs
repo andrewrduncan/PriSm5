@@ -113,7 +113,13 @@ fn implicit_carry(name: &str) -> bool {
 
 /// The highest VGPR `code` names, None if none.
 fn highest_vgpr(code: &[Inst]) -> Option<u16> {
-    (0..256u16).rev().find(|&v| code.iter().any(|i| crate::wavered::touches_vgpr(i, v)))
+    (0..256u16).rev().find(|&v| code.iter().any(|i| touches_vgpr(i, v)))
+}
+
+/// Whether `i` may read or write VGPR `v`, including SDWA scalar-source operands.
+fn touches_vgpr(i: &Inst, v: u16) -> bool {
+    let (read, written) = crate::wavered::vgpr_rw(i, v);
+    read || written
 }
 
 /// How a program is rewritten.
@@ -209,7 +215,8 @@ pub fn common_subset_with(words: &[u32], opts: &Opts) -> Result<(Vec<u32>, Stats
     let own_top = highest_vgpr(&code).map_or(0, |v| v + 1);
     let top = opts.temps_from.map_or(own_top, |t| t.max(own_top));
     if top + 4 > 256 {
-        return Err(Refusal("no VGPR free above the program's".into()));
+        let at = code.iter().find(|i| own_top > 0 && touches_vgpr(i, own_top - 1)).map_or(String::new(), |i| format!(" (v{} at {:#x}, {})", own_top - 1, i.pc, i.base_name().unwrap_or("?")));
+        return Err(Refusal(format!("no VGPR free above the program's{at}")));
     }
     let (t_mul, t_part, t_res) = (top, [top + 1, top + 2], top + 3);
     let vop2 = |name: &str| promoted(Enc::Vop2, crate::asm::opcode(crate::tables::VOP2, name));
@@ -321,7 +328,7 @@ pub fn common_subset_with(words: &[u32], opts: &Opts) -> Result<(Vec<u32>, Stats
                 }
                 st.sdwa_parts += parts;
                 st.sdwa_plain += (parts == 0) as u32;
-                let dst = if compare { if bits(d, 15, 1) != 0 { bits(d, 8, 7) as u16 } else { OP_VCC_LO } } else { i.vdst() };
+                let dst = if name.starts_with("v_cmpx_") { 0 } else if compare { if bits(d, 15, 1) != 0 { bits(d, 8, 7) as u16 } else { OP_VCC_LO } } else { i.vdst() };
                 let mut v = Valu { name, op3: promoted(i.enc, i.op), dst, srcs, n, abs, neg, clamp, omod, lit: i.lit, carry: None };
                 if name == "v_cndmask_b32" {
                     v.srcs[2] = OP_VCC_LO;
@@ -372,6 +379,21 @@ pub fn common_subset_with(words: &[u32], opts: &Opts) -> Result<(Vec<u32>, Stats
             n_out += 2;
             st.mul_adds += 1;
         } else {
+            if name == "v_mov_b32" && (v.abs | v.neg) != 0 {
+                // Integer VOP3 moves do not support floating-point source modifiers on the host.
+                let (op, mask) = match (v.abs != 0, v.neg != 0) {
+                    (true, true) => ("v_or_b32", 0x8000_0000),
+                    (true, false) => ("v_and_b32", 0x7fff_ffff),
+                    (false, true) => ("v_xor_b32", 0x8000_0000),
+                    _ => unreachable!(),
+                };
+                v.op3 = vop2(op);
+                v.srcs[1] = OP_LITERAL;
+                v.n = 2;
+                v.lit = Some(mask);
+                v.abs = 0;
+                v.neg = 0;
+            }
             v.name = name;
             out.extend(vop3_words(&v));
             n_out += 1;
@@ -535,6 +557,27 @@ mod tests {
 
     fn vop2_raw(name: &str, dst: u32, src0: u32, vsrc1: u32) -> u32 {
         (crate::asm::opcode(crate::tables::VOP2, name) as u32) << 25 | dst << 17 | vsrc1 << 9 | src0
+    }
+
+    #[test]
+    fn sdwa_scalar_sources_and_host_operand_forms() {
+        let mov = 0x7E00_0000 | 1 << 17 | (crate::asm::opcode(crate::tables::VOP1, "v_mov_b32") as u32) << 9 | 249;
+        let cmpx = 0x7C00_0000 | (crate::asm::opcode(crate::tables::VOPC, "v_cmpx_lt_u32") as u32) << 17 | 144 << 9 | 249;
+        let mut words = vec![
+            mov, 6 << 8 | 6 << 16 | 1 << 20,
+            cmpx, 6 << 16 | 6 << 24 | 1 << 31,
+        ];
+        let mut a = Asm::new();
+        a.end();
+        words.extend(a.words());
+        assert_eq!(first_free_vgpr(&words).unwrap(), 2);
+        let (out, _) = common_subset(&words, None).unwrap();
+        let code = crate::decode_program(&out).unwrap();
+        assert_eq!(code[0].base_name(), Some("v_xor_b32"));
+        assert_eq!(code[0].vop3_neg(), 0);
+        assert_eq!(code[1].base_name(), Some("v_cmpx_lt_u32"));
+        assert_eq!(code[1].vdst(), 0);
+        assert_eq!(run(&words, 2), run(&out, 2));
     }
 
     #[test]
