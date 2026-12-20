@@ -5325,7 +5325,7 @@ fn depth_sample_descriptor_address(c: &super::vk::Ctx, bytes: &[u8]) -> Option<u
 }
 
 #[cfg(target_os = "linux")]
-fn gfx12_title_sample_address(bytes: &[u8], linear: bool) -> Option<u64> {
+fn gfx12_title_sample_address(bytes: &[u8], format: u32, linear: bool) -> Option<u64> {
     if !matches!(bytes.len(), 32 | 64) || bytes[32..].iter().any(|&b| b != 0) { return None; }
     let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
     if linear {
@@ -5333,7 +5333,7 @@ fn gfx12_title_sample_address(bytes: &[u8], linear: bool) -> Option<u64> {
             || words[4] != 0x77f || words[5] != 0x00400000 || words[6] != 0x00208000 || words[7] != 0 { return None; }
     } else {
         let class = ((words[1] >> 17) & 255, words[3] >> 28, (words[3] >> 20) & 31);
-        if !matches!(class, (1 | 14, 9, 1) | (14, 9, 2)) || words[6] != 0x00248000 || words[7] != 0 { return None; }
+        if class.0 != format || !matches!(class, (1 | 14, 9, 1) | (14, 9, 2)) || words[6] != 0x00248000 || words[7] != 0 { return None; }
     }
     let address = ((u64::from(words[1] & 0xff) << 32) | u64::from(words[0])) << 8;
     (address != 0).then_some(address)
@@ -5676,15 +5676,16 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         }
         if c.sampled_export_gfx12 && matches!(sample.key.format, hal::Format::R8_UNORM | hal::Format::R8G8_UNORM) {
             let backing = &sampled_backings[index];
-            let address = gfx12_title_sample_address(&desc, false)?;
-            if address != gfx12_title_sample_address(&allocation_descriptor, false)? || address % backing.alignment != 0 { return None; }
+            let format = if sample.key.format == hal::Format::R8_UNORM { 1 } else { 14 };
+            let address = gfx12_title_sample_address(&desc, format, false)?;
+            if address != gfx12_title_sample_address(&allocation_descriptor, format, false)? || address % backing.alignment != 0 { return None; }
         }
         if let Some(modifier) = sampled_backings[index].modifier {
             let expected_mode = ((modifier >> 8) & 31) as u32;
             let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
             let address_of = |bytes: &[u8]| if c.sampled_export_gfx12 {
                 if modifier != 0 { return None; }
-                gfx12_title_sample_address(bytes, true)
+                gfx12_title_sample_address(bytes, 57, true)
             } else { super::vk::image_export::descriptor_address(bytes) };
             let address = address_of(&desc)?;
             if address != address_of(&allocation_descriptor)?
