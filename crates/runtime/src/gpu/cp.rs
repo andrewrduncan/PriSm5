@@ -337,7 +337,7 @@ pub struct Cp {
     /// Vulkan executor (created on the first dispatch when enabled).
     /// Boxed: commands take it out of the processor and put it back (one
     /// pointer moved per draw and dispatch, not the whole executor).
-    exec: Option<Box<super::exec::Exec>>,
+    exec: Option<Box<super::backend::VulkanQueue>>,
     exec_failed: bool,
     /// Front end 2's view of this queue (`fe2::views_on`; the graphics
     /// queue's and its workers' with `fe2::gfx_views`): advanced at its
@@ -3362,7 +3362,7 @@ impl Cp {
 
     /// Gives this (worker) command processor a deferred executor.
     pub fn make_worker_exec(&mut self) -> Result<(), String> {
-        let mut e = super::exec::Exec::new(&self.name)?;
+        let mut e = super::backend::VulkanQueue::new(&self.name)?;
         e.set_deferred();
         e.set_par_worker();
         self.exec = Some(Box::new(e));
@@ -6245,7 +6245,7 @@ impl Cp {
 
     /// `record`: the GPU's form of a write of [dst, dst + bytes), taken where the write would wait
     /// for earlier GPU work.
-    fn gpu_dma(&mut self, dst: u64, bytes: u64, record: impl FnOnce(&mut super::exec::Exec) -> bool) -> bool {
+    fn gpu_dma(&mut self, dst: u64, bytes: u64, record: impl FnOnce(&mut super::backend::VulkanQueue) -> bool) -> bool {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if self.held.is_some() || *OFF.get_or_init(|| std::env::var("DS_GPU_DMA").ok().as_deref() == Some("0")) {
             return false;
@@ -6491,7 +6491,7 @@ impl Cp {
             return;
         }
         if self.exec.is_none() {
-            match super::exec::Exec::new(&self.name) {
+            match super::backend::VulkanQueue::new(&self.name) {
                 Ok(e) => self.exec = Some(Box::new(e)),
                 Err(e) => {
                     crate::error!("gpu[{}]: no executor: {e}", self.name);
@@ -6654,7 +6654,7 @@ impl Cp {
             return;
         }
         if self.exec.is_none() {
-            match super::exec::Exec::new(&self.name) {
+            match super::backend::VulkanQueue::new(&self.name) {
                 Ok(e) => self.exec = Some(Box::new(e)),
                 Err(e) => {
                     crate::error!("gpu[{}]: no executor: {e}", self.name);
