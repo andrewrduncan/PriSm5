@@ -24,7 +24,8 @@ const MAGIC: &[u8; 8] = b"DSTRANS4";
 
 /// Environment switches the translator reads (`rdna`; the dumps write files
 /// while translating): any of them set keeps the store off.
-pub(crate) const TRANSLATOR_ENV: [&str; 38] = [
+pub(crate) const TRANSLATOR_ENV: [&str; 39] = [
+    "DS_WAVE_SG_READS",
     "DS_FF1_PROVED",
     "DS_WIDE_EXEC_BLOCKS",
     "DS_SCC_VALUES",

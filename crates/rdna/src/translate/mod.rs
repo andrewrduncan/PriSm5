@@ -4639,7 +4639,33 @@ impl Spec {
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
-    with_tr_set(spec.set_in_force(), || translate_as_set(code, plan, spec))
+    with_tr_set(spec.set_in_force(), || {
+        let out = translate_as_set(code, plan, spec)?;
+        // (Review C34: a compute program of waves of 64 whose lane reads would stay within
+        // subgroups of 32, lane 63 read as lane 31 of the reader's half, is translated again
+        // asking for subgroups of 64 where the device has them, `Spec::wave_sg64`: the reads
+        // are then of the wave's lanes. GTA VI's 0x10719c9e00 sums a wave by DPP, reads lanes
+        // 31 and 63 and adds them: it got twice the lower half's sum.)
+        let wrapped = |o: &Output| o.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"));
+        if wave_sg_reads() && spec.stage == Stage::Compute && spec.wave64 && spec.wave_sg64 && !FORCE_WAVE_SG.with(|c| c.get()) && wrapped(&out) {
+            FORCE_WAVE_SG.with(|c| c.set(true));
+            let again = translate_as_set(code, plan, spec);
+            FORCE_WAVE_SG.with(|c| c.set(false));
+            return again;
+        }
+        Ok(out)
+    })
+}
+
+thread_local! {
+    /// The translation in hand asks for subgroups of 64 for its lane reads ([`translate`]).
+    static FORCE_WAVE_SG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `DS_WAVE_SG_READS=0`: no second translation for wrapped lane reads, as before 2026-12-20.
+fn wave_sg_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_WAVE_SG_READS").ok().as_deref() != Some("0"))
 }
 
 fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
@@ -5048,7 +5074,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         in_locs: 0,
         wave_masks,
         sg_waves,
-        wave_sg: wants_wave_subgroups(code, spec) || (wave_plan.is_some() || real_waves) && spec.wave64,
+        wave_sg: wants_wave_subgroups(code, spec) || (wave_plan.is_some() || real_waves) && spec.wave64 || FORCE_WAVE_SG.with(|c| c.get()),
         native_wave: wave_plan.is_some() && native_waves(),
         native_group: !one_wave,
         wave_red: HashMap::default(),
@@ -11780,10 +11806,16 @@ pub(crate) mod tests {
         // (OpGroupNonUniformBitwiseOr, Reduce.)
         let ors = after.spirv.windows(5).filter(|w| w[0] == (6 << 16 | 360) && w[4] == 0).count();
         assert!(ors >= 1, "no subgroup OR-reduce");
-        // Several waves (no lockstep without LDS either way): no plan.
+        // Several waves (no lockstep without LDS either way): no plan; the reads of lanes 31
+        // and 63 are of the wave's lanes in subgroups of 64, asked for (review C34), where they
+        // were of the reader's half in subgroups of 32.
         let mut spec2 = cs_spec([128, 1, 1]);
+        let halves = |o: &Output| o.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"));
+        let narrow = translate(&code, &plan, &spec2).unwrap();
+        assert!(halves(&narrow) && !asks_wave_subgroups(&narrow.spirv));
         spec2.wave_sg64 = true;
-        assert!(!asks_wave_subgroups(&translate(&code, &plan, &spec2).unwrap().spirv));
+        let wide = translate(&code, &plan, &spec2).unwrap();
+        assert!(!halves(&wide) && asks_wave_subgroups(&wide.spirv) && !wide.lockstep, "{:?}", wide.warnings);
     }
 
     /// (Diagnosis: `WAVE_SG64_DIR=<dir of program .bin>`, `WAVE_SG64_OUT=<dir>`: each program

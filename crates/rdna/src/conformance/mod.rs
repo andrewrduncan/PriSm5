@@ -300,7 +300,15 @@ mod tests {
                     let apart = code.iter().all(|i| matches!(i.enc, Mubuf | Sopp | Vop1 | Vop2));
                     let native_group = out.warnings.iter().any(|w| w.contains("not in lockstep"));
                     // (The generated mask cases: what the card says, `prism5 --conformance`.)
-                    if c.waves > 1 && !out.sg_waves && !native_group && !apart && !c.name.starts_with("masks ") {
+                    // (Lane reads alone, review C34: each lane for itself, in subgroups of 64.)
+                    let lane_reads = c.name.starts_with("lanes of both halves");
+                    // (Where every lane is there the values go between barriers, as before; where a
+                    // wave is not, the module asks for subgroups of 64.)
+                    let asks = crate::translate::asks_wave_subgroups(&out.spirv);
+                    if lane_reads && (c.name.ends_with("not there") && !asks || out.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"))) {
+                        failures.push(format!("{}: lane reads within subgroups of 32: {:?}", c.name, out.warnings));
+                    }
+                    if c.waves > 1 && !out.sg_waves && !native_group && !apart && !c.name.starts_with("masks ") && !lane_reads {
                         failures.push(format!("{}: waves without whole masks: {:?}", c.name, out.warnings));
                     }
                     // (Its LDS in order without workgroup barriers: the wave is one subgroup.)
