@@ -959,6 +959,20 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
             return Ok(result);
         }
     }
+    // Title storage R8_UINT is subsequently sampled through a compatible R8_UNORM view.
+    // The actual tiny and two sRGB texture classes also need dedicated sampled allocations.
+    #[cfg(target_os = "linux")]
+    if guest && c.gfx11_image_export && c.compute.is_none() && !system_first
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
+        && d.usage.contains(super::ImageUsage::SAMPLED)
+        && (matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
+                && d.format == super::Format::R8_UINT && d.width == 3840 && d.height == 2160 && d.usage.contains(super::ImageUsage::STORAGE)
+            || purpose == super::GuestImageUse::Texture
+                && matches!((d.format, d.width, d.height), (super::Format::R8G8B8A8_UNORM, 4, 4) | (super::Format::R8G8B8A8_SRGB, 128, 128) | (super::Format::R8G8B8A8_SRGB, 3840, 2160))) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
     // R8/RG8 textures can also be colour attachments. Prefer the optimal sampled
     // backing for initial texture lookup, and for RG8 storage output.
     #[cfg(target_os = "linux")]
