@@ -973,6 +973,18 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
             return Ok(result);
         }
     }
+    // The title's 160x90 single-layer uint CS output is sampled after its write.
+    // Texture-first and storage-first lookups share the optimal sampled backing.
+    #[cfg(target_os = "linux")]
+    if guest && c.gfx11_image_export && c.compute.is_none() && !system_first
+        && matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
+        && d.format == super::Format::R32_UINT && d.width == 160 && d.height == 90
+        && d.usage.contains(super::ImageUsage::SAMPLED | super::ImageUsage::STORAGE) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
     // R8/RG8 textures can also be colour attachments. Prefer the optimal sampled
     // backing for initial texture lookup, and for RG8 storage output.
     #[cfg(target_os = "linux")]
