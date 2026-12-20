@@ -5290,7 +5290,8 @@ fn prepare_native_depth_sample(im: &mut Images, c: &super::vk::Ctx, t: &Tsharp, 
     let (view, image, _) = im.view_full(t, false, super::FRAMES.load(Ordering::Relaxed), want, None).ok()?;
     let img = im.map.get(&key)?;
     if img.image != image || image != original_image || native_sample_depth_planes(im, img, span)? != depth || view_floor(view) != 0 { return None; }
-    let view_key = img.views.iter().find(|(k, v)| **v == view && k.0 == key.format && k.1 == hal::ViewDim::D2 && k.2 == 0 && k.3 == 1 && k.4 == 0 && k.5 == 1 && k.7 == 0).map(|(k, _)| *k)?;
+    let swizzle = [0, 3, 6, 9].map(|shift| ((t.dst_sel >> shift) & 7) as u8);
+    let view_key = img.views.iter().find(|(k, v)| **v == view && **k == (key.format, hal::ViewDim::D2, 0, 1, 0, 1, swizzle, 0)).map(|(k, _)| *k)?;
     Some(PreparedNativeSample { key, view, view_key, id: img.mem.export_id()?, span: depth.depth_span, repage, source: None, depth: Some(depth) })
 }
 
@@ -5615,6 +5616,11 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
                 (i, base_desc)
             }
         };
+        if sample.depth.is_some() {
+            let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
+            if super::vk::image_export::descriptor_address(&desc)? != super::vk::image_export::descriptor_address(&allocation_descriptor)?
+                || mode(&desc)? != 24 { return None; }
+        }
         tex.used.stamp(super::FRAMES.load(Ordering::Relaxed));
         sampled_views.push(NativeSampledView { backing: index, descriptor: desc, allocation_descriptor });
     }
@@ -14942,6 +14948,12 @@ mod export_lease_tests {
         assert_eq!(lease.sampled_views.len(), 2);
         assert_eq!(lease.sampled_views[0].descriptor, lease.sampled_views[1].descriptor);
         assert_eq!(lease.sampled_backings[0].size, 19_660_800);
+        for sample in &lease.sampled_views {
+            assert_eq!(super::super::vk::image_export::descriptor_address(&sample.descriptor), super::super::vk::image_export::descriptor_address(&sample.allocation_descriptor));
+            let word = u32::from_le_bytes(sample.descriptor[12..16].try_into().unwrap());
+            assert_eq!((word >> 20) & 31, 24);
+            assert_eq!(word & 0xfff, 0x924, "captured guest red-replicate view");
+        }
         eprintln!("D32S8 depth sample descriptor {:02x?}, allocation descriptor {:02x?}, size {}", lease.sampled_views[0].descriptor, lease.sampled_views[0].allocation_descriptor, lease.sampled_backings[0].size);
         let ready = lease.ready.0.try_clone().unwrap();
         let point = lease.ready.1;
@@ -14949,7 +14961,9 @@ mod export_lease_tests {
         assert_eq!(with(|im| im.map[&key].write_gen), write_gen);
         let lease = unsafe { export_draw(color, crate::mem::PAGE, &views) }.unwrap();
         ::platform::guestmem::repaged(stencil_base + depth.stencil_span - crate::mem::PAGE, crate::mem::PAGE);
-        unsafe { lease.cancel() }.unwrap();
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
         assert!(IMAGES.lock().as_ref().unwrap().map.get(&key).is_none());
     }
 
