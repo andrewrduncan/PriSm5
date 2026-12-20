@@ -176,6 +176,11 @@ fn dispatch(tiles: &[&[u8]], out: &mut [u8], check: bool) -> Result<(), String> 
     {
         return Err("invalid GDeflate batch".into());
     }
+    // All APR readers submit to the same compute queue. Finish one private
+    // batch before allocating another so concurrent read-ahead cannot
+    // multiply device scratch and host-visible buffers by worker count.
+    static BATCH_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _batch = BATCH_LOCK.lock();
     let c = try_ctx().ok_or("Vulkan not initialized")?;
     let q = c.compute.as_ref().ok_or("no async compute queue")?;
     if unsafe { c.instance.get_physical_device_features(c.pdev) }.shader_int64 == 0 {
