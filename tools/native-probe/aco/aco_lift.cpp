@@ -87,7 +87,8 @@ struct Line {
 };
 
 struct GraphicsRegisters {
-   std::array<bool, 102> used_s{};
+   // GFX11+ allocates s0..s105 normally; s106/s107 are VCC.
+   std::array<bool, 106> used_s{};
    unsigned highest_v = 0;
 };
 
@@ -432,7 +433,8 @@ definition(const std::string& t)
  * register range in the final position. ACO models each independently encoded
  * address register as its own operand, with a contiguous tail if necessary. */
 static std::vector<Operand>
-image_addresses(const std::string& token, const Program* program, bool sampled)
+image_addresses(const std::string& token, const Program* program, bool sampled,
+                Builder& bld, unsigned temporary_base)
 {
    std::vector<std::string> names;
    if (!token.empty() && token.front() == '[' && token.back() == ']') {
@@ -446,8 +448,8 @@ image_addresses(const std::string& token, const Program* program, bool sampled)
    unsigned max_addresses = program->dev.max_nsa_vgprs;
    if (program->gfx_level >= GFX11)
       max_addresses += 1 + (program->gfx_level >= GFX12 && !sampled);
-   if (names.empty() || names.size() > max_addresses)
-      die("image address list exceeds target NSA encoding: " + token);
+   if (names.empty())
+      die("empty image address list");
    std::vector<Operand> operands;
    for (unsigned i = 0; i < names.size(); i++) {
       RegTok r;
@@ -455,6 +457,21 @@ image_addresses(const std::string& token, const Program* program, bool sampled)
           (i + 1 < names.size() && r.dwords != 1))
          die("unsupported image address register: " + names[i]);
       operands.emplace_back(r.reg, rc_of(r));
+   }
+   if (names.size() > max_addresses) {
+      // A contiguous VADDR vector is encodable without NSA. Copy the
+      // scattered guest registers in order above all named registers.
+      unsigned width = 0;
+      for (const Operand& src : operands) width += src.size();
+      if (temporary_base == UINT_MAX || width > 16 || temporary_base + width > 256)
+         die("image address list exceeds target NSA encoding: " + token);
+      unsigned next = temporary_base;
+      for (const Operand& src : operands) {
+         for (unsigned i = 0; i < src.size(); ++i)
+            bld.vop1(aco_opcode::v_mov_b32, Definition(PhysReg{256 + next++}, v1),
+                     Operand(PhysReg{src.physReg().reg() + i}, v1));
+      }
+      operands = {Operand(PhysReg{256 + temporary_base}, RegClass(RegType::vgpr, width))};
    }
    return operands;
 }
@@ -1022,6 +1039,19 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       }
    }
 
+   unsigned image_temporary_base = UINT_MAX;
+   if (in.stage != LiftStage::Compute && gfx >= GFX11 &&
+       std::any_of(code.begin(), code.end(), [&](const Line& line) {
+          if (line.mn.rfind("image_", 0) != 0 || line.mn.rfind("image_bvh", 0) == 0 || line.ops.size() < 3)
+             return false;
+          const bool sampled = line.ops.size() > 3 || line.mn == "image_msaa_load";
+          unsigned max_addresses = program->dev.max_nsa_vgprs + 1 + (gfx >= GFX12 && !sampled);
+          return std::count(line.ops[1].begin(), line.ops[1].end(), ',') + 1 > max_addresses;
+       })) {
+      image_temporary_base = graphics_registers(code, 0).highest_v;
+      if (guest_vgprs) image_temporary_base = std::max(image_temporary_base, guest_vgprs);
+   }
+
    /* blocks: leaders at labels, after branches and s_endpgm */
    auto is_branch = [](const std::string& mn) {
       return mn.rfind("s_cbranch_", 0) == 0 || mn == "s_branch";
@@ -1268,7 +1298,7 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             bool sampled = l.ops.size() > 3 || op == aco_opcode::image_msaa_load;
             bool bvh = l.mn.rfind("image_bvh", 0) == 0;
             auto addresses = bvh ? bvh_addresses(l, program.get(), bld, guest_vgprs, indexed_vgprs)
-                                 : image_addresses(l.ops[1], program.get(), sampled);
+                                 : image_addresses(l.ops[1], program.get(), sampled, bld, image_temporary_base);
             Instruction* in = create_instruction(op, Format::MIMG, 3 + addresses.size(), def ? 1 : 0);
             in->operands[0] = operand(l.ops[2], 32, &mm);
             in->operands[1] = l.ops.size() > 3 ? operand(l.ops[3], 16, &mm) : Operand(s4);
