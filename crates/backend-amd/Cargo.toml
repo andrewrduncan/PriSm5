@@ -1,0 +1,13 @@
+[package]
+name = "backend-amd"
+version = "0.1.0"
+description = "The native AMD/Linux backend: same-VA guest memory in RADV's GPU VM, re-encoded RDNA code through the pinned ACO bridge, host PM4 on our own amdgpu contexts (ARCH-SPEC §2, M8)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# Added as code moves in. Intended, per ARCH-SPEC §2 and checked by tools/check-crate-deps.py:
+# platform, rdna, prism-util now; guest-gpu and gpu-backend once M4/M5 land; backend-vulkan only
+# for present and fallback.
