@@ -926,10 +926,21 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
     {
         return Err(format!("image {}x{}x{} {:?}: video memory ran out moments ago (refused with no driver call)", d.width, d.height, d.depth_or_layers, d.format));
     }
+    // Gfx1201's calibrated optimal RG32_UINT storage clear keeps the complete
+    // allocation in VRAM. Only the captured single-mip 2560x1440 class uses it.
+    #[cfg(target_os = "linux")]
+    if guest && c.sampled_export_gfx12 && c.storage_export_size != 0 && c.compute.is_none() && !system_first
+        && matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
+        && d.format == super::Format::R32G32_UINT && d.width == 2560 && d.height == 1440 && d.usage.contains(super::ImageUsage::STORAGE) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
     // Half-float images first bound for storage need an optimal layout. Images first bound as
     // colour targets retain their existing modifier backing and fall back for native storage.
     #[cfg(target_os = "linux")]
-    if guest && purpose == super::GuestImageUse::Storage && c.storage_export_size != 0 && c.compute.is_none() && !system_first
+    if guest && purpose == super::GuestImageUse::Storage && c.gfx11_image_export && c.storage_export_size != 0 && c.compute.is_none() && !system_first
         && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
         && matches!(d.format, super::Format::R16_SFLOAT | super::Format::R16G16_SFLOAT) && d.usage.contains(super::ImageUsage::STORAGE) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
@@ -1022,7 +1033,7 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
         }
     }
     #[cfg(target_os = "linux")]
-    if guest && c.storage_export_size != 0 && c.compute.is_none() && !system_first
+    if guest && c.gfx11_image_export && c.storage_export_size != 0 && c.compute.is_none() && !system_first
         && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 4
         && d.format == super::Format::R32_UINT && d.usage.contains(super::ImageUsage::STORAGE) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
