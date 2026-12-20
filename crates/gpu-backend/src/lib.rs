@@ -154,7 +154,7 @@ mod tests {
 /// Whole-process selection before a guest starts. Mixed routing needs shared GPU addresses
 /// and is deliberately deferred to M7a. The M5 native engine is unavailable.
 pub fn select(request: Option<&str>, native: Option<&Caps>) -> Result<BackendKind, String> {
-    match request.unwrap_or("auto") {
+    match request.unwrap_or("vulkan") {
         "vulkan" => Ok(BackendKind::Vulkan),
         "auto" => Ok(if native.is_some_and(|c| c.available) { BackendKind::Native } else { BackendKind::Vulkan }),
         "native" if native.is_some_and(|c| c.available) => Ok(BackendKind::Native),
