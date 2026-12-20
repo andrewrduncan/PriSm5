@@ -1,16 +1,185 @@
-//! The `Backend` trait (ARCH-SPEC.md §4, §10) and the small types the front end and the
-//! backends share (Ticket, TicketSet, Caps, ProgramStatus, MapEvent, MemBudget, CompletionSink).
-//! Depends on nothing beyond `guest-gpu`. Filled by M4 (the completion sink) and M5.
+//! Guest work interface between the front end and GPU engines (ARCH-SPEC §10).
+//! All arguments are expressed in guest terms; concrete API handles stay in the engine.
+
+use std::{sync::Arc, time::Duration};
+
+pub use guest_gpu::{ir::Wait as WaitCond, worklist::WorkList};
 
 /// A guest queue by its end-of-pipe event id: 0 is graphics, a compute queue has its own id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct QueueId(pub u32);
 
+/// A completion point on one guest queue. Sequence numbers increase on that queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ticket {
+    pub queue: QueueId,
+    pub seq: u64,
+}
+
+/// Completion points on independent queues, keeping only the latest on each queue.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TicketSet(Vec<Ticket>);
+
+impl TicketSet {
+    pub fn insert(&mut self, ticket: Ticket) {
+        match self.0.binary_search_by_key(&ticket.queue, |t| t.queue) {
+            Ok(i) => self.0[i].seq = self.0[i].seq.max(ticket.seq),
+            Err(i) => self.0.insert(i, ticket),
+        }
+    }
+
+    pub fn tickets(&self) -> &[Ticket] { &self.0 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendKind { Vulkan, Native, Metal }
+
+#[derive(Clone, Debug)]
+pub struct Caps {
+    pub backend: BackendKind,
+    pub device: String,
+    pub gfx_level: Option<u32>,
+    pub profile: String,
+    pub available: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage { Compute, Es, Gs, Hs, Ls, Ps }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramRef {
+    pub address: u64,
+    pub code_hash: [u8; 32],
+    pub stage: Stage,
+    pub wave_size: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prepare { Ahead, FirstUse }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramStatus { Ready, Pending, Fallback, Unsupported }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestRange { pub start: u64, pub size: u64 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backing { Direct, Anonymous }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MappingKind { Reserved, Direct, Flexible, Module, Internal }
+
+/// Mapping identity valid for the duration of a synchronous platform notification.
+#[derive(Clone, Copy, Debug)]
+pub struct MapEvent<'a> {
+    pub range: GuestRange,
+    pub generation: u64,
+    pub seq: u64,
+    pub kind: MappingKind,
+    pub protection: u32,
+    pub memory_type: i32,
+    pub physical: u64,
+    pub section_offset: u64,
+    pub backing: Option<(Backing, u64)>,
+    pub name: &'a str,
+}
+
+/// The old mapping, delivered before its host view is released. A range-wide
+/// post-unmap notification is a separate platform bookkeeping operation.
+#[derive(Clone, Copy, Debug)]
+pub struct UnmapEvent<'a> {
+    pub mapping: MapEvent<'a>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitResult { Complete, Timeout, Failed }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlipItem {
+    pub handle: i32,
+    pub buffer: i32,
+    pub mode: u32,
+    pub argument: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentResult { Presented, Deferred, Failed }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapBudget { pub budget: u64, pub usage: u64 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemBudget { pub heaps: Vec<HeapBudget> }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LostInfo { pub reason: String }
+
 /// Told by a backend when an item the CPU is to hear of (an interrupt, a flip) is reached: the
-/// work before it on its queue is done and the values it writes are in guest memory. The front end
-/// implements it and does what the guest sees (ARCH-SPEC §10 B4).
-///
+/// work before it on its queue is done and the values it writes are in guest memory.
 /// Called in queue order, at most once an item; an item whose work is discarded is never reached.
 pub trait CompletionSink: Send + Sync {
     fn reached(&self, queue: QueueId, item: u64);
+}
+
+/// Coarse guest work interface. Recording strategies and API calls are internal to the engine.
+pub trait Backend: Send + Sync {
+    fn caps(&self) -> &Caps;
+    fn describe(&self, out: &mut String);
+    fn set_sink(&self, sink: Arc<dyn CompletionSink>);
+    fn prepare(&self, p: &ProgramRef, why: Prepare) -> ProgramStatus;
+    fn mapped(&self, ev: &MapEvent<'_>);
+    /// Retire host resources when their outstanding work completes, without blocking the guest.
+    fn unmapping(&self, ev: &UnmapEvent<'_>);
+    fn host_wrote(&self, range: GuestRange);
+    fn gpu_wrote(&self, range: GuestRange, by: &TicketSet);
+    /// May block at M5. A single call consumes the entire list in queue order.
+    fn submit(&self, q: QueueId, list: WorkList) -> Ticket;
+    fn satisfied(&self, q: QueueId, cond: &WaitCond) -> bool;
+    fn pending_writer(&self, range: GuestRange) -> Option<TicketSet>;
+    fn done(&self, t: Ticket) -> bool;
+    fn wait(&self, t: Ticket, timeout: Duration) -> WaitResult;
+    fn present(&self, flip: &FlipItem, after: Ticket) -> PresentResult;
+    fn budget(&self) -> MemBudget;
+    fn device_lost(&self) -> Option<LostInfo>;
+    fn status(&self, out: &mut String);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticket_set_keeps_latest_on_each_queue() {
+        let mut set = TicketSet::default();
+        for (queue, seq) in [(2, 7), (1, 3), (2, 5), (1, 6)] {
+            set.insert(Ticket { queue: QueueId(queue), seq });
+        }
+        assert_eq!(set.tickets(), &[Ticket { queue: QueueId(1), seq: 6 }, Ticket { queue: QueueId(2), seq: 7 }]);
+    }
+}
+
+/// Whole-process selection before a guest starts. Mixed routing needs shared GPU addresses
+/// and is deliberately deferred to M7a. The M5 native engine is unavailable.
+pub fn select(request: Option<&str>, native: Option<&Caps>) -> Result<BackendKind, String> {
+    match request.unwrap_or("vulkan") {
+        "vulkan" => Ok(BackendKind::Vulkan),
+        "auto" => Ok(if native.is_some_and(|c| c.available) { BackendKind::Native } else { BackendKind::Vulkan }),
+        "native" if native.is_some_and(|c| c.available) => Ok(BackendKind::Native),
+        "native" => Err("DS_BACKEND=native: native AMD backend is not available in this build".into()),
+        value => Err(format!("invalid DS_BACKEND={value}, expected vulkan, native or auto")),
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_native_refuses_explicit_selection() {
+        assert_eq!(select(None, None), Ok(BackendKind::Vulkan));
+        assert_eq!(select(Some("auto"), None), Ok(BackendKind::Vulkan));
+        assert_eq!(select(Some("vulkan"), None), Ok(BackendKind::Vulkan));
+        assert!(select(Some("native"), None).is_err());
+        assert!(select(Some("unknown"), None).is_err());
+    }
 }
