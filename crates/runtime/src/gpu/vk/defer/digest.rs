@@ -440,10 +440,16 @@ pub(super) fn fused_end(cb: vk::CommandBuffer) {
 }
 
 /// Called after the final cuts/narrowing, before emitting the operation.
+#[inline]
 pub(super) fn emitted(cb: vk::CommandBuffer, op: &Op, list: &List, skip: u8) {
-    if !ACTIVE.load(Ordering::Acquire) {
-        return;
+    if active() {
+        emitted_active(cb, op, list, skip);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn emitted_active(cb: vk::CommandBuffer, op: &Op, list: &List, skip: u8) {
     if matches!(op, Op::Begin(_)) && skip & SKIP_BEGIN != 0
         || matches!(op, Op::End) && skip & SKIP_END != 0
     {
@@ -460,10 +466,16 @@ pub(super) fn emitted(cb: vk::CommandBuffer, op: &Op, list: &List, skip: u8) {
 
 /// Only successful submissions are folded, while the device queue lock still
 /// orders them. A command buffer may be submitted more than once.
+#[inline]
 pub(crate) fn submitted(queue: usize, buffers: &[vk::CommandBuffer], has_sync: bool) {
-    if !ACTIVE.load(Ordering::Acquire) {
-        return;
+    if active() {
+        submitted_active(queue, buffers, has_sync);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn submitted_active(queue: usize, buffers: &[vk::CommandBuffer], has_sync: bool) {
     let mut guard = STATE.lock();
     let Some(state) = guard.as_mut() else { return };
     let stream = &mut state.queues[queue];
