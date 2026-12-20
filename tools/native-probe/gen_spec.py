@@ -80,7 +80,7 @@ def main():
     cap, addr, gbin, henc, hvgprs, out = sys.argv[1:7]
     nth = int(sys.argv[7]) if len(sys.argv) > 7 else 0
     # extra setup the capture has no memory for:
-    #   ptr:<table byte offset>=<va>   the 64-bit pointer at user table + offset points at a new 64 KiB block <va>
+    #   ptr[N]:<byte offset>=<va>       pointer in user SGPR pair N (default 0) to a mapped 64 KiB block
     #   set:<va>=<w0>,<w1>,...         dwords written at <va> (guest and host alike)
     extra = sys.argv[8:]
     addr = int(addr, 16)
@@ -129,11 +129,14 @@ def main():
         if v['base']:
             size = v['records'] * (v['stride'] if v['stride'] else 1)
             ranges.append((v['base'] & ~(PAGE - 1), (v['base'] + size + PAGE - 1) & ~(PAGE - 1), 'data'))
-    table = user[0] | (user[1] << 32) if len(user) > 1 else 0
     for x in extra:
         kind, _, rest = x.partition(':')
         lhs, _, rhs = rest.partition('=')
-        if kind == 'ptr':
+        if re.fullmatch(r'ptr\d*', kind):
+            sgpr = int(kind[3:] or '0')
+            if sgpr + 1 >= len(user):
+                raise SystemExit('pointer table SGPR pair outside user data: ' + kind)
+            table = user[sgpr] | (user[sgpr + 1] << 32)
             at, va = table + int(lhs, 16), int(rhs, 16)
             ranges.append((va & ~(PAGE - 1), (va & ~(PAGE - 1)) + 0x10000, 'data'))
             patches.append(dict(va=at, guest=[va & 0xffffffff, va >> 32], host=[va & 0xffffffff, va >> 32]))
