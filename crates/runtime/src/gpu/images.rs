@@ -14150,4 +14150,35 @@ mod export_lease_tests {
         assert!(!super::super::vk::image_export::active());
     }
 
+    #[test]
+    #[ignore = "requires RADV GPU, DS_IMAGE_EXPORT=1 and DS_TRACK=1; run under GPU lock"]
+    fn tracked_cpu_sample_refuses_stale_token() {
+        assert!(super::super::track::protected());
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        let mut tex = Tsharp::decode(&[0; 8]);
+        tex.format = 169;
+        tex.ty = 9;
+        tex.width = 8;
+        tex.height = 8;
+        tex.depth = 1;
+        tex.sw_mode = 9;
+        tex.max_mip = 2;
+        tex.last_level = 2;
+        tex.dst_sel = 0xfac;
+        tex.base = crate::mem::GUEST_BASE + 0x0040_0000;
+        let size = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(tex.base, size, crate::mem::VmaKind::Internal, prot, 0, 0, "native sample test").unwrap();
+        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x5a, size as usize) };
+        assert!(prepare_native_sample(&tex, None).is_none(), "first upload defers native admission");
+        let sample = prepare_native_sample(&tex, None).expect("settled CPU texture");
+        let region = sample.source.expect("tracked source").0;
+        let lease = unsafe { export_draw(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
+        unsafe { lease.cancel() }.unwrap();
+        super::super::track::force_dirty(region);
+        assert!(unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.is_none(), "stale generation must refuse before release");
+        assert!(!super::super::vk::image_export::active());
+    }
+
 }
