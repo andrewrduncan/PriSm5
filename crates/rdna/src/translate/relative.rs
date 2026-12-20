@@ -31,10 +31,10 @@ pub(crate) fn m0_sets(code: &[Inst]) -> Option<HashMap<u32, Vec<u32>>> {
     m0_sets_with(code, &HashMap::new())
 }
 
-/// The native path can also prove the M0 chosen by a wave32 lane-selection
+/// The native path can also prove the M0 chosen by a lane-selection
 /// loop. The loop is kept; each indexed move still executes with its guest EXEC.
 pub(crate) fn m0_sets_native(code: &[Inst], wave: Option<u8>) -> Option<HashMap<u32, Vec<u32>>> {
-    let waterfall = if wave == Some(32) { waterfall_sets(code) } else { HashMap::new() };
+    let waterfall = match wave { Some(wave @ (32 | 64)) => waterfall_sets(code, wave), _ => HashMap::new() };
     m0_sets_with(code, &waterfall)
 }
 
@@ -57,13 +57,13 @@ fn m0_sets_with(code: &[Inst], waterfall: &HashMap<u32, Vec<u32>>) -> Option<Has
     (!out.is_empty()).then_some(out)
 }
 
-/// A wave32 lane-selection loop partitions a saved EXEC by an unchanged
+/// A lane-selection loop partitions a saved EXEC by an unchanged
 /// vector index. Its readfirstlane result is one of the index's values on
 /// entry: the backedge only restores the remaining lanes of that same mask.
-fn waterfall_sets(code: &[Inst]) -> HashMap<u32, Vec<u32>> {
+fn waterfall_sets(code: &[Inst], wave: u8) -> HashMap<u32, Vec<u32>> {
     let mut out = HashMap::new();
     for k in 0..code.len() {
-        if let Some((sites, values)) = waterfall_set(code, k) {
+        if let Some((sites, values)) = waterfall_set(code, k, wave) {
             for pc in sites {
                 out.insert(pc, values.clone());
             }
@@ -72,8 +72,11 @@ fn waterfall_sets(code: &[Inst]) -> HashMap<u32, Vec<u32>> {
     out
 }
 
-fn waterfall_set(code: &[Inst], k: usize) -> Option<(Vec<u32>, Vec<u32>)> {
-    use crate::{Enc, Ext, OP_EXEC_LO, OP_VGPR0};
+fn waterfall_set(code: &[Inst], k: usize, wave: u8) -> Option<(Vec<u32>, Vec<u32>)> {
+    use crate::{Enc, Ext, OP_EXEC_HI, OP_EXEC_LO, OP_VGPR0};
+    let wide = wave == 64;
+    let mask_mov = if wide { "s_mov_b64" } else { "s_mov_b32" };
+    let mask_andn = if wide { "s_andn2_b64" } else { "s_andn2_b32" };
     let head = &code[k];
     if head.base_name()? != "v_readfirstlane_b32" || head.enc != Enc::Vop1 || head.ext != Ext::None || head.vdst() > 105 || head.src(0) < OP_VGPR0 {
         return None;
@@ -100,26 +103,35 @@ fn waterfall_set(code: &[Inst], k: usize) -> Option<(Vec<u32>, Vec<u32>)> {
     }
     let left = &code[left];
     let rem = left.sdst();
-    if sites.is_empty() || left.base_name()? != "s_andn2_b32" || rem > 105 || rem == dst || (left.ssrc0(), left.ssrc1()) != (rem, OP_EXEC_LO) {
+    if sites.is_empty() || left.base_name()? != mask_andn || rem > 105 || wide && (rem % 2 != 0 || rem == 105 || rem + 1 == dst) || rem == dst || (left.ssrc0(), left.ssrc1()) != (rem, OP_EXEC_LO) {
         return None;
     }
     let exec = &code[body.next()?];
-    if exec.base_name()? != "s_mov_b32" || (exec.sdst(), exec.ssrc0()) != (OP_EXEC_LO, rem) {
+    if exec.base_name()? != mask_mov || (exec.sdst(), exec.ssrc0()) != (OP_EXEC_LO, rem) {
         return None;
     }
     let back = body.next()?;
-    if code[back].base_name()? != "s_cbranch_scc1" || code[back].branch_target() != Some(head.pc) {
+    if code[back].base_name()? != "s_cbranch_scc1" {
+        return None;
+    }
+    // A backedge may land on the wait/nop prefix of readfirstlane.
+    let loop_pc = code[back].branch_target()?;
+    let loop_head = (0..=k).rev().find(|&j| code[j].pc == loop_pc)?;
+    if code[loop_head..k].iter().any(|i| !matches!(i.base_name(), Some("s_waitcnt" | "s_nop"))) {
         return None;
     }
     // Every vector definition in the proof must run under the exact saved
     // EXEC. No jumps into the preheader or loop except this backedge.
     let start = (k.saturating_sub(MAX_SCAN)..k).rev().find(|&j| {
         let i = &code[j];
-        i.base_name() == Some("s_mov_b32") && (i.sdst(), i.ssrc0()) == (rem, OP_EXEC_LO)
+        i.base_name() == Some(mask_mov) && (i.sdst(), i.ssrc0()) == (rem, OP_EXEC_LO)
     })?;
+    if loop_head <= start {
+        return None;
+    }
     for i in &code[start + 1..k] {
         let name = i.base_name()?;
-        if super::may_write_sgpr(i, OP_EXEC_LO) || super::may_write_sgpr(i, rem) || name.starts_with("v_cmpx") || name.contains("wrexec") || name.starts_with("s_setreg") || name.starts_with("v_swap") || name.contains("movrel") || i.branch_target().is_some() {
+        if super::may_write_sgpr(i, OP_EXEC_LO) || super::may_write_sgpr(i, rem) || wide && (super::may_write_sgpr(i, OP_EXEC_HI) || super::may_write_sgpr(i, rem + 1)) || name.starts_with("v_cmpx") || name.contains("wrexec") || name.starts_with("s_setreg") || name.starts_with("v_swap") || name.contains("movrel") || i.branch_target().is_some() {
             return None;
         }
     }

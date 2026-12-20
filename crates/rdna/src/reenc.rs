@@ -284,7 +284,7 @@ pub struct Opts {
     /// Actual entry VGPR allocation in addressable registers (at most 256).
     /// Required for bounded relative VGPR moves. Scratch starts above it.
     pub guest_vgprs: Option<u16>,
-    /// Actual guest wave size, needed to prove wave32 lane-selection loops.
+    /// Actual guest wave size, needed to prove lane-selection loops.
     pub guest_wave: Option<u8>,
 }
 
@@ -1368,6 +1368,49 @@ mod tests {
     }
 
     #[test]
+    fn native_wave64_waterfall_proves_wait_prefixed_relative_reads() {
+        use crate::asm::{Mods, Src::{Code, I, L, S, V}};
+        let mut a = Asm::new();
+        for v in 6..18 {
+            a.vop1("v_mov_b32", v, I(v as i32 + 10));
+        }
+        a.sop1("s_mov_b32", crate::OP_VCC_LO, L(0xaaaaaaaa));
+        a.sop1("s_mov_b32", crate::OP_VCC_HI, L(0x55555555));
+        a.sop1("s_mov_b64", 20, Code(crate::OP_EXEC_LO));
+        a.sop1("s_mov_b64", 16, Code(crate::OP_EXEC_LO));
+        a.vop3("v_cndmask_b32", 25, &[I(8), I(15), Code(crate::OP_VCC_LO)], Mods::default());
+        a.vop1("v_ffbl_b32", 23, V(25));
+        a.vop3("v_lshl_add_u32", 26, &[V(23), I(1), V(23)], Mods::default());
+        let head = a.words().len();
+        a.sopp("s_nop", 0);
+        a.vop1("v_readfirstlane_b32", 18, V(26));
+        a.vopc("v_cmpx_eq_u32", S(18), 26);
+        a.sop1("s_mov_b32", crate::OP_M0, S(18));
+        a.vop1("v_movrels_b32", 24, V(6));
+        a.vop1("v_movrels_b32", 30, V(7));
+        a.sop2("s_andn2_b64", 16, S(16), Code(crate::OP_EXEC_LO));
+        a.sop1("s_mov_b64", crate::OP_EXEC_LO, S(16));
+        let back = head as i32 - a.words().len() as i32 - 1;
+        a.sopp("s_cbranch_scc1", back as i16 as u16);
+        a.sop1("s_mov_b64", crate::OP_EXEC_LO, S(20));
+        a.sop2("s_cselect_b32", 2, I(1), I(0));
+        a.end();
+        let words = a.words();
+        let code = crate::decode_words(&words).unwrap();
+        let proof = crate::translate::relative::m0_sets_native(&code, Some(64)).unwrap();
+        assert_eq!(proof.len(), 2);
+        assert!(proof.values().all(|values| values == &[0, 3, 6, 9]));
+        let opts = Opts { guest_vgprs: Some(32), guest_wave: Some(64), ..Opts::default() };
+        let (host, stats) = common_subset_with(&words, &opts).unwrap();
+        assert_eq!(stats.relative_moves, 2);
+        let (gs, gv) = run_code_wave(&code, 32, 0x10_7000_0000, vec![], true);
+        let (hs, hv) = run_code_wave(&crate::decode_words(&host).unwrap(), 32, 0x10_7000_0000, vec![], true);
+        assert_eq!(gv, hv);
+        assert_eq!(gs[2], hs[2]);
+        assert!(common_subset_with(&words, &Opts { guest_wave: Some(32), ..opts }).is_err());
+    }
+
+    #[test]
     fn listing_checks_lengths_and_labels_from_encoded_branches() {
         let mut a = Asm::new();
         a.sopp("s_cbranch_scc0", 1);
@@ -1463,9 +1506,13 @@ mod tests {
 
     /// The same for decoded (linked) code at `code_base` with `user` in the first SGPRs.
     fn run_code(code: &[Inst], vgprs: usize, code_base: u64, user: Vec<u32>) -> (Vec<u32>, Vec<[u32; 64]>) {
+        run_code_wave(code, vgprs, code_base, user, false)
+    }
+
+    fn run_code_wave(code: &[Inst], vgprs: usize, code_base: u64, user: Vec<u32>, wave64: bool) -> (Vec<u32>, Vec<[u32; 64]>) {
         let last = std::rc::Rc::new(std::cell::RefCell::new((Vec::new(), Vec::new())));
         let mut env = NoMem;
-        let launch = Launch { wave64: false, local_size: [32, 1, 1], rsrc2: (user.len() as u32) << 1, user, group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base, float_mode: 0xC0, probe: None };
+        let launch = Launch { wave64, local_size: [if wave64 { 64 } else { 32 }, 1, 1], rsrc2: (user.len() as u32) << 1, user, group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base, float_mode: 0xC0, probe: None };
         {
             let mut g = Group::new(code, &mut env, launch);
             let l = last.clone();
