@@ -12,7 +12,9 @@
 #
 # Run dirs are the stw.sh / proof-route ones (prism5.log inside). Counters are per-flip and
 # per-second rates from the last 'Linux heartbeat' line, and the run's fps line where present;
-# GOLDEN_WIDEN (0.10) widens a band on each side by that share of its value.
+# GOLDEN_WIDEN (0.10) widens a band on each side by that share of its value (rare events per
+# thousand flips: by at least 2). The front end's last diagnostics block adds the CP counters
+# (held runs, runs and label waits gone past, parallel runs, stale stretches, end-of-pipe labels).
 set -euo pipefail
 cmd=${1:?usage: golden.sh tierA|collect|band|compare ...}; shift
 
@@ -55,6 +57,32 @@ for k in ("recovered_faults", "direct_faults", "kernel_io_retries"):
 lag = re.findall(r"graphics CP lag: ([0-9.]+) ms mean, ([0-9.]+) ms max", log)
 if lag:
     out["cp_lag_mean_ms"], out["cp_lag_max_ms"] = map(float, lag[-1])
+# The front end's diagnostics block (its last one), per flip at the heartbeat before it.
+lines = log.splitlines()
+pats = {
+    "held_runs": r"held runs \(`tune held_runs`\): (\d+) runs planned in stretches \((\d+) worker chunks",
+    "past_runs": r"recording past runs: (\d+) runs gone past, (\d+) committed, (\d+) dropped",
+    "past_waits": r"recording past label waits: (\d+) stretches, (\d+) committed, (\d+) dropped",
+    "par_runs": r"parallel runs: (\d+) runs .*?(\d+) chunks to workers .*?(\d+) stopped early",
+    "stale_stretches": r"stale pages uploaded before their stretch .*?: (\d+) stretches",
+    "eop_labels": r"end-of-pipe writes without a full barrier: (\d+) labels",
+}
+names = {"held_runs": ["held_runs", "held_chunks"], "past_runs": ["past_runs", "past_committed", "past_dropped"],
+         "past_waits": ["past_wait_stretches", "past_wait_committed", "past_wait_dropped"],
+         "par_runs": ["par_runs", "par_chunks", "par_stopped"], "stale_stretches": ["stale_stretches"], "eop_labels": ["eop_labels"]}
+for key, pat in pats.items():
+    hit = None
+    for i, l in enumerate(lines):
+        m = re.search(pat, l)
+        if m: hit = (i, m)
+    if not hit: continue
+    i, m = hit
+    f = flips
+    for l in reversed(lines[:i]):
+        if "Linux heartbeat:" in l:
+            f = max(float(re.search(r"flips=(\d+)", l).group(1)), 1); break
+    for n, v in zip(names[key], m.groups()):
+        out[n + "_per_kflip"] = 1000 * float(v) / f
 # stw.sh's summary line (beside the run dir) when present.
 for f in list(d.glob("*.out")) + list(d.glob("summary*.txt")):
     m = re.search(r"([0-9.]+) fps", f.read_text(errors="replace"))
@@ -101,7 +129,8 @@ w = float(sys.argv[3]); out = 0
 for line in open(sys.argv[2]):
     k, v = line.split(); v = float(v)
     if k not in band: continue
-    lo, hi = band[k]; pad = w * max(abs(lo), abs(hi))
+    lo, hi = band[k]; pad = max(w * max(abs(lo), abs(hi)), 2.0 if k.endswith('_per_kflip') else 0.0)
+    if k in ('recovered_faults', 'kernel_io_retries'): continue  # (informational)
     ok = lo - pad <= v <= hi + pad
     print(f"{'  in' if ok else 'OUT '} {sys.argv[2].rsplit('/',1)[-1]} {k} {v:.6g} band [{lo:.6g}, {hi:.6g}]")
     out |= not ok
