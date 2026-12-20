@@ -1531,6 +1531,48 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
     gfx_pipe_with(&key, hkey, vs, ps, push_mode, &created).ok().map(|_| created.get())
 }
 
+/// The place among the pipelines the last sessions used (`pipeuse::ahead_rank`) of the graphics
+/// pipeline of stages with the translation keys `vs` and `ps` (0: none) and `state`, in a push
+/// mode whose pipeline the store holds; not for a rectangle list's (its key needs the
+/// translations' masks). None: not used then, or not stored.
+pub(crate) fn gfx_ahead_rank(vs: u64, ps: u64, state: &GfxState) -> Option<u32> {
+    let key = GfxKey { vs, ps, rect_gs: None, colors: state.colors, blend: state.blend, masks: state.masks, depth: state.depth, topology_class: state.topology_class, depth_clamp: state.depth_clamp, fill: state.fill };
+    let h = hash_gfx_key(&key);
+    [true, false].into_iter().map(|m| super::push_key(h, m)).filter_map(|k| super::super::pipeuse::ahead_rank(k).filter(|_| crate::gpu::pcache::stored_cheap('g', k))).min()
+}
+
+/// The graphics pipeline of translations made and kept at a session's start
+/// (`precompile::pipelines_ahead`) when one of the last sessions used it and the store holds
+/// it (never a compile): Some(true) made, Some(false) there already; None: not wanted (`alive`
+/// unset), or failed.
+pub(crate) fn gfx_live_ahead(vs: StageTr, ps: Option<StageTr>, state: &GfxState, alive: &std::cell::Cell<bool>) -> Option<bool> {
+    let key = GfxKey {
+        vs: vs.0.key,
+        ps: ps.map_or(0, |p| p.0.key),
+        rect_gs: state.rect.then(|| rect_gs_mask(vs.0.out.param_mask, ps.map_or(0, |p| p.0.out.in_mask))),
+        colors: state.colors,
+        blend: state.blend,
+        masks: state.masks,
+        depth: state.depth,
+        topology_class: state.topology_class,
+        depth_clamp: state.depth_clamp,
+        fill: state.fill,
+    };
+    let bindings: u32 = super::descriptor_bindings(&vs.0.out).chain(ps.iter().flat_map(|p| super::descriptor_bindings(&p.0.out))).map(|b| super::binding_count(b.kind)).sum();
+    let push_mode = super::super::tune::push_desc() && bindings <= hal::caps().max_push_bindings;
+    let hkey = super::push_key(hash_gfx_key(&key), push_mode);
+    if gfx_known(hkey) {
+        alive.set(true);
+        return Some(false);
+    }
+    if crate::gpu::pcache::crashed_skip('g', hkey) || super::super::pipeuse::ahead_rank(hkey).is_none() || !crate::gpu::pcache::stored_cheap('g', hkey) {
+        return None;
+    }
+    alive.set(true);
+    let created = std::cell::Cell::new(false);
+    gfx_pipe_with(&key, hkey, vs, ps, push_mode, &created).ok().map(|_| created.get())
+}
+
 /// A key's hash (the persistent cache file's name, so its hasher stays).
 fn hash_gfx_key(key: &GfxKey) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2232,7 +2274,7 @@ fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, pu
     let p = graphics_pipeline(key, hkey, vs, ps, push_mode)?;
     // What a later session makes ahead when the title creates these
     // shaders' objects (`gpu::precompile`).
-    if super::super::tune::precompile() > 0 {
+    if super::super::precompile::learning() {
         let state = GfxState { rect: key.rect_gs.is_some(), colors: key.colors, blend: key.blend, masks: key.masks, depth: key.depth, topology_class: key.topology_class, depth_clamp: key.depth_clamp, fill: key.fill };
         super::super::precompile::learn_gfx(vs, ps, &state);
     }

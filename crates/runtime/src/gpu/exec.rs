@@ -4927,6 +4927,24 @@ pub(super) fn compute_key_prepared(key: u64) -> bool {
     super::pcache::stored_for_precompile('c', push_key(key, true)) || super::pcache::stored_for_precompile('c', push_key(key, false))
 }
 
+/// The place of translation key `key`'s compute pipeline among those the last sessions used
+/// (`pipeuse::ahead_rank`), in a push mode whose pipeline the store holds: what a session's
+/// start makes ahead (`precompile::pipelines_ahead`). None: not used then, or not stored.
+pub(crate) fn compute_ahead_rank(key: u64) -> Option<u32> {
+    [true, false].into_iter().map(|m| push_key(key, m)).filter_map(|k| super::pipeuse::ahead_rank(k).filter(|_| super::pcache::stored_cheap('c', k))).min()
+}
+
+/// The compute pipeline of a translation made and kept at a session's start
+/// (`precompile::pipelines_ahead`) when one of the last sessions used it and the store holds
+/// it: Some(true) made, Some(false) there already or in flight; None: not wanted, or failed.
+pub(crate) fn compute_live_ahead(tr: &std::sync::Arc<super::shaders::Translated>) -> Option<bool> {
+    let key = push_key(tr.key, push_fits_tr(tr));
+    if super::pipeuse::ahead_rank(key).is_none() || !super::pcache::stored_cheap('c', key) {
+        return None;
+    }
+    precompile_translation(tr, 0)
+}
+
 /// Whether the store holds the compute pipeline of a translation (its
 /// creation then takes milliseconds).
 pub(crate) fn compute_pipe_stored(tr: &super::shaders::Translated) -> bool {
@@ -4941,7 +4959,7 @@ pub(crate) fn compute_pipe_in_flight(tr: &super::shaders::Translated) -> bool {
 }
 
 /// The graphics pipeline of a draw scanned ahead of its use (`draw`).
-pub(crate) use draw::{precompile_gfx_translations, queue_gfx_ahead, GfxRegs, GfxState};
+pub(crate) use draw::{gfx_ahead_rank, gfx_live_ahead, precompile_gfx_translations, queue_gfx_ahead, GfxRegs, GfxState};
 
 /// Creates the compute pipeline of a stage prepared ahead of its use
 /// (`gpu::compile` workers): Some(true) when it was created here,
