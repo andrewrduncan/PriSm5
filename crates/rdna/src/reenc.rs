@@ -249,6 +249,10 @@ pub struct Opts {
     /// Guest PGM_RSRC1.FLOAT_MODE. Unfused MAD lowering requires f32 input/output FTZ.
     /// A linked set must use this mode throughout every member.
     pub float_mode: Option<u8>,
+    /// Convert V# from its current guest format at the use site.
+    /// The caller proves all dynamic descriptors belong to the supported format/layout
+    /// class. Unmapped values become unbound descriptors (diagnostic suppression).
+    pub dynamic_vsharp_formats: bool,
 }
 
 /// The VGPR after the highest `words` name.
@@ -356,16 +360,44 @@ pub fn plain_vsharp_uses(
     Ok(uses)
 }
 
+/// Map a dynamic guest V# FORMAT to the identical host6-bit format, leaving an
+/// unsupported value invalid. The supported-class proof is required for native
+/// admission; an invalid resource suppresses the access rather than using a wrong format.
+fn dynamic_vsharp_format(a: &mut crate::asm::Asm, word: u16, free: &mut u128) -> Option<u16> {
+    use crate::asm::Src::{I, L, S};
+    let guest = take_sgprs(free, 1, 1)?;
+    let host = take_sgprs(free, 1, 1)?;
+    let index = take_sgprs(free, 1, 1)?;
+    let value = take_sgprs(free, 1, 1)?;
+    a.sop2("s_bfe_u32", guest, S(word), L(0x0007_000c));
+    // Formats 0..29 share their numerical encoding (0 means unbound).
+    a.sopc("s_cmp_le_u32", S(guest), I(29));
+    a.sop2("s_cselect_b32", host, S(guest), I(0));
+    a.sopc("s_cmp_eq_u32", S(guest), I(36));
+    a.sop2("s_cselect_b32", host, I(30), S(host));
+    // Unsigned subtraction lets one compare test each inclusive range.
+    for (first, last, delta) in [(43, 45, 12), (48, 77, 14)] {
+        a.sop2("s_sub_u32", index, S(guest), I(first));
+        a.sop2("s_sub_u32", value, S(guest), I(delta));
+        a.sopc("s_cmp_le_u32", S(index), I(last - first));
+        a.sop2("s_cselect_b32", host, S(value), S(host));
+    }
+    a.sop2("s_lshl_b32", host, S(host), I(12));
+    Some(host)
+}
+
 /// Copy a plain descriptor into dead scalar registers and convert its layout. The
 /// native gfx1011 and gfx1036 bounds probes agree with gfx11's end checks, so the
 /// guest OOB_SELECT bits and the hardware memory instruction remain intact.
-fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>, Refusal> {
+fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128, dynamic_formats: bool) -> Result<Vec<u32>, Refusal> {
     use crate::asm::Asm;
     use crate::asm::Src::{I, L, S};
     let Some(formatted) = vsharp_user(i)? else {
         return Err(Refusal(format!("{:#x}: instruction has no buffer descriptor to convert", i.pc)));
     };
-    let host_format = if !formatted {
+    let host_format = if dynamic_formats {
+        None
+    } else if !formatted {
         if use_info.guest_format.is_some_and(|format| format >= 128) {
             return Err(Refusal(format!("{:#x}: guest V# format exceeds its field", i.pc)));
         }
@@ -394,7 +426,11 @@ fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>
     // hardware OOB_SELECT and addressing fields are unchanged (Mesa gfx11/12-rsrc.json).
     let clear_host_fields: u32 = (3 << 18) | (0xf << 24);
     let word3 = descriptor + 3;
-    if host_format.is_some_and(|(guest, host)| guest as u32 == host) {
+    if formatted && dynamic_formats {
+        let format = dynamic_vsharp_format(&mut prefix, word3, &mut free).ok_or_else(unavailable)?;
+        prefix.sop2("s_and_b32", word3, S(word3), L(!(clear_host_fields | (0x3f << 12))));
+        prefix.sop2("s_or_b32", word3, S(word3), S(format));
+    } else if host_format.is_some_and(|(guest, host)| guest as u32 == host) {
         // The common formats have identical values; keep their six low bits.
         prefix.sop2("s_and_b32", word3, S(word3), L(!clear_host_fields));
     } else {
@@ -660,7 +696,7 @@ pub fn common_subset_with_image_uses(
             continue;
         }
         if let Some(&use_info) = shim_uses.get(&i.pc) {
-            let mut rewritten = vsharp_shim(i, use_info, scratch[&i.pc] & !reserved_sgprs)?;
+            let mut rewritten = vsharp_shim(i, use_info, scratch[&i.pc] & !reserved_sgprs, opts.dynamic_vsharp_formats)?;
             let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
             last_copy = Some(copy);
             st.descriptor_reuses += reused as u32;
@@ -990,6 +1026,19 @@ pub fn common_subset_with_image_uses(
 mod tests {
     fn common_ftz(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>, Stats), Refusal> {
         common_subset_with(words, &Opts { code_base, float_mode: Some(0xc0), ..Opts::default() })
+    }
+
+    #[test]
+    fn dynamic_vsharp_format_maps_all_guest_values() {
+        let mut a = Asm::new();
+        let mut free = 0xfffe;
+        let host = dynamic_vsharp_format(&mut a, 0, &mut free).unwrap() as usize;
+        a.end();
+        let code = crate::decode_program(&a.words()).unwrap();
+        for guest in 0..128u8 {
+            let (s, _) = run_code(&code, 1, 0, vec![(guest as u32) << 12 | 0x30000204]);
+            assert_eq!(s[host], host_vsharp_format(guest).unwrap_or(0) << 12, "format {guest}");
+        }
     }
 
     #[test]
@@ -1678,9 +1727,9 @@ mod tests {
         assert!(common_ftz(&main, Some(guest)).is_err(), "a call is refused unless the set is said to be linked");
         let temps_from = first_free_vgpr(&main).unwrap().max(first_free_vgpr(&callee).unwrap());
         assert_eq!(temps_from, 8);
-        let (main2, st) = common_subset_with(&main, &Opts { code_base: Some(guest), calls: true, temps_from: Some(temps_from), float_mode: Some(0xc0) }).unwrap();
+        let (main2, st) = common_subset_with(&main, &Opts { code_base: Some(guest), calls: true, temps_from: Some(temps_from), float_mode: Some(0xc0), ..Opts::default() }).unwrap();
         assert_eq!((st.calls, st.mul_adds, st.static_jumps), (1, 2, 0));
-        let (callee2, st) = common_subset_with(&callee, &Opts { code_base: Some(target), calls: true, temps_from: Some(temps_from), float_mode: Some(0xc0) }).unwrap();
+        let (callee2, st) = common_subset_with(&callee, &Opts { code_base: Some(target), calls: true, temps_from: Some(temps_from), float_mode: Some(0xc0), ..Opts::default() }).unwrap();
         assert_eq!((st.calls, st.mul_adds, st.static_jumps, st.getpcs), (0, 2, 1, 1));
         assert_eq!(st.vgprs, 9, "one temporary, above the caller's v7");
         // Elsewhere: the program at another address, its callee at another distance.
@@ -1839,7 +1888,7 @@ mod tests {
             n += 1;
             // (As one of a linked set: what a program with calls needs. Its callees are not in the
             // store, so the temporaries are above its own registers here.)
-            match common_subset_with(&words, &Opts { code_base: Some(0x10_7000_0000), calls: true, temps_from: None, float_mode: Some(0xc0) }) {
+            match common_subset_with(&words, &Opts { code_base: Some(0x10_7000_0000), calls: true, temps_from: None, float_mode: Some(0xc0), ..Opts::default() }) {
                 Ok((out, st)) => {
                     ok += 1;
                     sum.calls += st.calls;
