@@ -3756,7 +3756,9 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     spec.sg_appends = append_program(code_hash) && !plain_modes();
     // Where the device's subgroups can be a program's waves, programs that would need lockstep
     // run each wave as one (the translator decides per program).
-    spec.wave_sg64 = spec.stage == rdna::translate::Stage::Compute && crate::gpu::hal::translation().wave64_compute;
+    // (A primitive shader made a mesh stage is a compute translation: the same, for its wrapped lane
+    // reads alone, review C34; `rdna::translate::translate`.)
+    spec.wave_sg64 = (spec.stage == rdna::translate::Stage::Compute || spec.ngg_mesh) && crate::gpu::hal::translation().wave64_compute;
     spec.bvh_hw = !spec.bvh_miss && bvh_hw() && known_to_trace(code_hash);
 }
 
@@ -4865,6 +4867,9 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
     // device has them, a workgroup of the console's subgroup with its LDS (`Spec::ngg_mesh`).
     if crate::gpu::hal::caps().mesh_shader && !NO_MESH.with(|c| c.get()) && rdna::translate::mesh::makes_primitives(insts) && mesh_wanted(addr, insts.len()) {
         spec.ngg_mesh = true;
+        // (Its wrapped lane reads in subgroups of 64 where the device gives a mesh stage them, as a
+        // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.)
+        spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
         spec.cs_rsrc2 = rdna::translate::mesh::ngg_rsrc2(rsrc2);
         spec.batched = false;
         spec.addresses = false;

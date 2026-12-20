@@ -1376,6 +1376,9 @@ pub enum BindingKind {
     ImageAlt(usize),
     /// Cube faces as a 2D-array sampled view for integer texel loads (SPIR-V forbids cube fetch).
     CubeFaces(usize),
+    /// IMAGE_TABLE_LEN sampled images: the entries of a table of cubes as 2D-array views, for
+    /// texel loads from it (`CubeFaces` of a table).
+    CubeFacesArray(usize),
     StorageImage(usize),
     /// MIP_VIEWS storage images, one view per mip level from the T#'s base
     /// level (views past its last level repeat the last): image_store_mip
@@ -1703,7 +1706,7 @@ impl Binding {
     /// Plan resource index of a resource binding.
     pub fn kind_resource(&self) -> Option<usize> {
         match self.kind {
-            BindingKind::Buffer(i) | BindingKind::Address(i) | BindingKind::Image(i) | BindingKind::ImageAlt(i) | BindingKind::CubeFaces(i) | BindingKind::StorageImage(i) | BindingKind::StorageImageMips(i) | BindingKind::ImageArray(i) | BindingKind::StorageImageArray(i) | BindingKind::Sampler(i) | BindingKind::CompareSampler(i) => Some(i),
+            BindingKind::Buffer(i) | BindingKind::Address(i) | BindingKind::Image(i) | BindingKind::ImageAlt(i) | BindingKind::CubeFaces(i) | BindingKind::CubeFacesArray(i) | BindingKind::StorageImage(i) | BindingKind::StorageImageMips(i) | BindingKind::ImageArray(i) | BindingKind::StorageImageArray(i) | BindingKind::Sampler(i) | BindingKind::CompareSampler(i) => Some(i),
             _ => None,
         }
     }
@@ -4693,7 +4696,20 @@ fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         s.cs_local_size = [mesh::NGG_THREADS, 1, 1];
         s.sgpr_pc = None;
         s.base_instance_sgpr = None;
+        // (`wave_sg64` on a primitive shader says only that the device gives its mesh stage
+        // subgroups of 64: the translation is as before, and one whose wave64 lane reads would
+        // stay within subgroups of 32 is made again asking for them, as a compute program's,
+        // review C34. GTA VI's face programs read lanes 31 and 63 of a wave of vertices: one
+        // eyelid, half a mouth moved.)
+        let sg64 = std::mem::take(&mut s.wave_sg64);
         let mut out = translate(code, plan, &s)?;
+        let wrapped = out.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"));
+        if sg64 && wave_sg_reads() && s.wave64 && wrapped && !FORCE_WAVE_SG.with(|c| c.get()) {
+            FORCE_WAVE_SG.with(|c| c.set(true));
+            let again = translate(code, plan, &s);
+            FORCE_WAVE_SG.with(|c| c.set(false));
+            out = again?;
+        }
         out.spirv = mesh::ngg_to_mesh(&out.spirv)?;
         return Ok(out);
     }
@@ -10814,6 +10830,35 @@ pub(crate) mod tests {
         assert_eq!((load.0, load.1, load.2), (false, true, 0));
         assert_eq!((store.0, store.1, store.2), (true, false, 1));
         assert!(store.3 > load.3, "the store's offset is compared with the list: {load:?} {store:?}");
+    }
+
+    /// A texel load from a table of cubes reads the same entries as 2D arrays (`CubeFacesArray`,
+    /// indexed as the table is): it failed before (GTA 6's ray program 0x1073bd6800 while driving).
+    #[test]
+    fn cube_texel_loads_from_a_table() {
+        // v_readfirstlane_b32 s12, v8; s_lshl_b32 s12, s12, 5; s_buffer_load_dwordx8 s[20:27], s[4:7], s12;
+        // image_load v30, [v38], s[20:27] dim:CUBE; s_endpgm
+        let words = [0x7e18_0508, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000, 0xf000_0718, 0x0005_1e26, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.resources = plan
+            .resources
+            .iter()
+            .map(|r| match r.kind {
+                ResKind::ImageTable => ResSpec::Image { dim: ImageDim::Cube, class: NumClass::Float, depth: false, order: 0 },
+                _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+            })
+            .collect();
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        assert_eq!(out.bindings.iter().filter(|b| matches!(b.kind, BindingKind::CubeFacesArray(_))).count(), 1);
+        assert_eq!(out.bindings.iter().filter(|b| matches!(b.kind, BindingKind::ImageArray(_))).count(), 1);
+        spirv_val(&out.spirv).unwrap();
+        let m = rspirv::dr::load_words(&out.spirv).unwrap();
+        assert_eq!(m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ImageFetch).count(), 1);
     }
 
     /// Under `Spec::learn` a table without a list compares the offset with the learned ones and

@@ -27,6 +27,9 @@ use crate::platform::files::FileExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
+#[path = "ampr/pipeline.rs"]
+mod pipeline;
+
 // ---------------------------------------------------------------------------
 // Header layout and record sizes
 
@@ -392,10 +395,19 @@ struct Submission {
     records: Vec<u8>,
     result: u64,
     at: std::time::Instant,
+    file: bool,
+    crosses: bool,
+    prepared: pipeline::Prepared,
+}
+
+#[derive(Default)]
+struct QueueState {
+    pending: VecDeque<Submission>,
+    active_barrier: bool,
 }
 
 struct Queue {
-    pending: Mutex<VecDeque<Submission>>,
+    state: Mutex<QueueState>,
     cv: Condvar,
 }
 
@@ -409,7 +421,7 @@ fn queue(prio: u32) -> &'static Queue {
     let prio = prio.min(15) as usize;
     let mut qs = QUEUES.lock();
     while qs.len() <= prio {
-        let q: &'static Queue = Box::leak(Box::new(Queue { pending: Mutex::new(VecDeque::new()), cv: Condvar::new() }));
+        let q: &'static Queue = Box::leak(Box::new(Queue { state: Mutex::new(QueueState::default()), cv: Condvar::new() }));
         let n = qs.len();
         crate::thread::spawn_host(&format!("apr{n}"), 1 << 20, Box::new(move || worker(n, q))).expect("apr worker thread");
         qs.push(q);
@@ -433,30 +445,44 @@ fn submit(cb: u64, prio: u32, result: u64) -> Result<u32, i32> {
     }
     STATS[0].fetch_add(1, Ordering::Relaxed);
     let q = queue(prio);
-    q.pending.lock().push_back(Submission { id, cb, records, result, at: std::time::Instant::now() });
-    q.cv.notify_one();
+    let crosses = pipeline::enabled() && pipeline::crosses_submission(&records);
+    enqueue(q, Submission { id, cb, records, result, at: std::time::Instant::now(), file: true, crosses, prepared: Default::default() });
     Ok(id)
+}
+
+fn enqueue(q: &Queue, s: Submission) {
+    let mut state = q.state.lock();
+    state.pending.push_back(s);
+    let barrier = state.active_barrier;
+    pipeline::prepare_pending(&mut state.pending, barrier, pipeline::enabled());
+    q.cv.notify_one();
 }
 
 fn worker(n: usize, q: &'static Queue) {
     crate::log::set_thread_name(&format!("apr{n}"));
+    if pipeline::enabled() && n < AMM_QUEUE as usize {
+        dsconfig::zar::lower_io_priority();
+    }
     crate::platform::loader_hooks::arm_watch_current_thread(false);
     loop {
-        let s = {
-            let mut g = q.pending.lock();
+        let mut s = {
+            let mut g = q.state.lock();
+            // The preceding submission has published its result. A
+            // previously blocked prefix may now begin read-ahead.
+            g.active_barrier = false;
             loop {
-                if let Some(s) = g.pop_front() {
+                pipeline::prepare_pending(&mut g.pending, false, pipeline::enabled());
+                if let Some(s) = g.pending.pop_front() {
+                    g.active_barrier = !s.crosses;
                     break s;
                 }
                 q.cv.wait(&mut g);
             }
         };
         let begun = std::time::Instant::now();
-        let (res, err_off) = execute(&s);
-        // (Memory-map submissions come through here too: not file i/o.)
-        if n < AMM_QUEUE as usize {
-            crate::hle::iostat::time(crate::hle::iostat::Step::Queued, begun - s.at);
-            crate::hle::iostat::time(crate::hle::iostat::Step::Run, begun.elapsed());
+        let (res, err_off) = execute(&mut s, pipeline::enabled());
+        if s.file {
+            crate::hle::iostat::apr_worker(n, begun.duration_since(s.at), begun.elapsed());
         }
         if s.result != 0 {
             unsafe {
@@ -472,11 +498,93 @@ fn worker(n: usize, q: &'static Queue) {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct GsState {
     file: u32,
     dest: u64,
     offset: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadRequest {
+    file: u32,
+    dest: u64,
+    size: u64,
+    offset: u64,
+}
+
+/// Decode the exact same read record for the look-ahead planner and the
+/// in-order executor. Only private gather/scatter state is changed here.
+fn decode_read(records: &[u8], gs: &mut GsState) -> Result<(ReadRequest, u64), i32> {
+    let opc = *records.first().ok_or(EINVAL)?;
+    let ext = records.get(1).is_some_and(|v| v & 1 != 0);
+    let len = match opc {
+        op::READ => if ext { REC_READ_EXT } else { REC_READ },
+        op::GATHER => if ext { REC_GATHER_EXT } else { REC_GATHER },
+        op::SCATTER => REC_SCATTER,
+        op::GATHER_SCATTER => if ext { REC_GS_EXT } else { REC_GS },
+        _ => return Err(EINVAL),
+    };
+    let mut b = BitReader { buf: records.get(..len as usize).ok_or(EINVAL)?, pos: 9 };
+    let req = match opc {
+        op::READ => {
+            let size = b.get(33);
+            let dest = b.get(48);
+            let file = b.get(32) as u32;
+            let offset = b.get(if ext { 40 } else { 32 });
+            ReadRequest { file, dest, size, offset }
+        }
+        op::GATHER => ReadRequest { file: gs.file, dest: gs.dest, size: b.get(33), offset: b.get(if ext { 40 } else { 18 }) },
+        op::SCATTER => ReadRequest { file: gs.file, dest: b.get(48), size: b.get(33), offset: gs.offset },
+        _ => ReadRequest { file: gs.file, dest: b.get(48), size: b.get(33), offset: b.get(if ext { 40 } else { 32 }) },
+    };
+    *gs = GsState { file: req.file, dest: req.dest.checked_add(req.size).ok_or(EINVAL)?, offset: req.offset.checked_add(req.size).ok_or(EINVAL)? };
+    Ok((req, len))
+}
+
+/// Commit staged bytes at the original read's command position, through
+/// the same guest-write tracking and memory-coherence hooks as direct reads.
+fn commit_staged(staged: pipeline::Staged) -> Result<(), i32> {
+    let pipeline::Staged { request, file, bytes, .. } = &staged;
+    let ReadRequest { dest, size, offset, .. } = *request;
+    let _w = crate::platform::file_hooks::host_write(dest, size);
+    crate::platform::file_hooks::trace_writes(|| format!("apr staged read of {} [{offset:#x}]", file.path), dest, size);
+    let what = || format!("apr: staged read {} [{offset:#x}] into {dest:#x}", file.path);
+    let result = if file.mem.is_none() && matches!(&file.at, crate::hle::kernel::fs::Found::Host(_)) {
+        // Preserve the kernel's memory-fault behavior for ordinary host
+        // files. The archive and generated-file paths already use copies
+        // within kernel_io, with the same memory protection protocol.
+        #[cfg(target_os = "linux")]
+        {
+            let buf = unsafe { std::slice::from_raw_parts_mut(dest as *mut u8, bytes.len()) };
+            let what_at = |done| format!("apr: staged read {} [{:#x}] into {:#x}", file.path, offset + done, dest + done);
+            crate::mem::kernel_read_at(&what_at, buf, offset, |out, at| {
+                let source = &bytes[(at - offset) as usize..][..out.len()];
+                let local = libc::iovec { iov_base: source.as_ptr() as *mut _, iov_len: source.len() };
+                let remote = libc::iovec { iov_base: out.as_mut_ptr().cast(), iov_len: out.len() };
+                let n = unsafe { libc::process_vm_writev(libc::getpid(), &local, 1, &remote, 1, 0) };
+                if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(EIO);
+    } else {
+        let result = crate::mem::kernel_io(&what, dest, size, true, || {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest as *mut u8, bytes.len()) };
+            Ok(bytes.len())
+        });
+        crate::platform::file_hooks::note_kernel_read(dest, size, offset, &result, &what);
+        result
+    };
+    match result {
+        Ok(n) if n == bytes.len() => {
+            if file.mem.is_none() && crate::hle::iostat::note("apr", &file.path, crate::hle::iostat::What::Read, size) { crate::info!("{}", what()); }
+            STATS[1].fetch_add(1, Ordering::Relaxed);
+            STATS[2].fetch_add(size, Ordering::Relaxed);
+            Ok(())
+        }
+        _ => Err(EIO),
+    }
 }
 
 fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32> {
@@ -504,7 +612,7 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
             crate::info!("apr: read {} [{offset:#x}+{size:#x}] -> {dest:#x} (archive)", f.path);
         }
         let buf = unsafe { std::slice::from_raw_parts_mut(dest as *mut u8, size as usize) };
-        match crate::hle::kernel::fs::read_archive_into(&f.path, a, *node, buf, offset) {
+        match crate::hle::kernel::fs::read_archive_into_apr(&f.path, a, *node, buf, offset, true) {
             Ok(n) if n as u64 == size => {}
             _ => return Err(EIO),
         }
@@ -552,7 +660,7 @@ fn compare(value: u64, reference: u64, cmp: u8, bits: u32) -> bool {
 }
 
 /// Runs one submission. Returns (result, failing record offset).
-fn execute(s: &Submission) -> (i32, u32) {
+fn execute(s: &mut Submission, ahead: bool) -> (i32, u32) {
     let r = &s.records;
     let mut pos = 0usize;
     let mut gs = GsState::default();
@@ -566,48 +674,20 @@ fn execute(s: &Submission) -> (i32, u32) {
                     let w = u32::from_le_bytes(take(4)?.try_into().unwrap());
                     Ok(((w >> 8) as u64).max(1) * 4)
                 }
-                op::READ => {
-                    let ext = r[pos + 1] & 1 != 0;
-                    let len = if ext { REC_READ_EXT } else { REC_READ };
-                    let mut b = BitReader { buf: take(len)?, pos: 9 };
-                    let size = b.get(33);
-                    let dest = b.get(48);
-                    let file = b.get(32) as u32;
-                    let offset = b.get(if ext { 40 } else { 32 });
-                    read_into(file, dest, size, offset)?;
-                    gs = GsState { file, dest: dest + size, offset: offset + size };
-                    Ok(len)
-                }
-                op::GATHER => {
-                    let ext = r[pos + 1] & 1 != 0;
-                    let len = if ext { REC_GATHER_EXT } else { REC_GATHER };
-                    let mut b = BitReader { buf: take(len)?, pos: 9 };
-                    let size = b.get(33);
-                    let offset = b.get(if ext { 40 } else { 18 });
-                    read_into(gs.file, gs.dest, size, offset)?;
-                    gs.dest += size;
-                    gs.offset = offset + size;
-                    Ok(len)
-                }
-                op::SCATTER => {
-                    let mut b = BitReader { buf: take(REC_SCATTER)?, pos: 9 };
-                    let dest = b.get(48);
-                    let size = b.get(33);
-                    read_into(gs.file, dest, size, gs.offset)?;
-                    gs.dest = dest + size;
-                    gs.offset += size;
-                    Ok(REC_SCATTER)
-                }
-                op::GATHER_SCATTER => {
-                    let ext = r[pos + 1] & 1 != 0;
-                    let len = if ext { REC_GS_EXT } else { REC_GS };
-                    let mut b = BitReader { buf: take(len)?, pos: 9 };
-                    let dest = b.get(48);
-                    let size = b.get(33);
-                    let offset = b.get(if ext { 40 } else { 32 });
-                    read_into(gs.file, dest, size, offset)?;
-                    gs.dest = dest + size;
-                    gs.offset = offset + size;
+                op::READ | op::GATHER | op::SCATTER | op::GATHER_SCATTER => {
+                    let previous = gs;
+                    let (request, len) = decode_read(&r[pos..], &mut gs)?;
+                    let committed = if s.file && ahead {
+                        s.prepared.fill(r, pos, previous);
+                        s.prepared.take(pos, request).is_some_and(|staged| commit_staged(staged).is_ok())
+                    } else {
+                        false
+                    };
+                    if !committed {
+                        // Backpressure, ineligible files, failed prefetches
+                        // and failed copies all use the original read path.
+                        read_into(request.file, request.dest, request.size, request.offset)?;
+                    }
                     Ok(len)
                 }
                 op::RESET_GS => {
@@ -708,23 +788,23 @@ fn execute(s: &Submission) -> (i32, u32) {
     (0, 0)
 }
 
-/// Waits for submission `id`; `file`: one of file reads (timed), not of memory maps.
 fn wait_done(id: u32, file: bool) -> Result<(i32, u32), i32> {
-    let t0 = std::time::Instant::now();
     let mut g = DONE.lock();
+    let mut waited: Option<std::time::Instant> = None;
     let _w = crate::thread::waiting("apr completion", id as u64, None);
     loop {
         if let Some(r) = g.get_or_insert_with(HashMap::new).remove(&id) {
             drop(g);
-            if file {
-                crate::hle::iostat::time(crate::hle::iostat::Step::Waited, t0.elapsed());
-                crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::File, t0, || format!("a title thread waited for file submission {id}"));
+            if let Some(start) = waited {
+                crate::hle::iostat::apr_waited(start.elapsed());
+                crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::File, start, || format!("a title thread waited for file submission {id}"));
             }
             return Ok(r);
         }
         if id == 0 || id >= NEXT_ID.load(Ordering::Relaxed) {
             return Err(ESRCH);
         }
+        if file { waited.get_or_insert_with(std::time::Instant::now); }
         DONE_CV.wait(&mut g);
     }
 }
@@ -1279,8 +1359,7 @@ fn amm_submit(data: u64, bytes: u32, prio: u32, result: u64) -> Result<u32, i32>
     }
     STATS[0].fetch_add(1, Ordering::Relaxed);
     let q = queue(AMM_QUEUE + prio);
-    q.pending.lock().push_back(Submission { id, cb: data, records, result, at: std::time::Instant::now() });
-    q.cv.notify_one();
+    enqueue(q, Submission { id, cb: data, records, result, at: std::time::Instant::now(), file: false, crosses: false, prepared: Default::default() });
     Ok(id)
 }
 
@@ -1765,7 +1844,8 @@ pub fn register(r: &mut Registry) {
     ]);
 }
 
-/// Unused-but-kept guard: the stats are reported by the main loop.
+pub use pipeline::status as pipeline_status;
+
 pub fn stats_line() -> String {
     format!(
         "apr: {} submissions, {} reads, {:.1} MiB",
@@ -1895,15 +1975,15 @@ mod io_tests {
             let mut marker = 0u64;
             let mut records = read_rec(id, destination, bytes.len() as u64, 0);
             records.extend_from_slice(&fixed_rec(op::WRITE_ADDR, 0, 0, &mut marker as *mut u64 as u64, 1));
-            let submission = Submission { id: 1, cb: 0, records, result: 0, at: std::time::Instant::now() };
-            assert_eq!(execute(&submission), (0, 0));
+            let mut submission = Submission { id: 1, cb: 0, records, result: 0, at: std::time::Instant::now(), file: true, crosses: false, prepared: Default::default() };
+            assert_eq!(execute(&mut submission, false), (0, 0));
             assert_eq!(marker, 1);
             assert_eq!(std::slice::from_raw_parts(destination as *const u8, bytes.len()), bytes);
             // Metadata still advertises the original length; the actual file ends early.
             // APR must fail the read and leave the following completion marker untouched.
             marker = 0;
             file.set_len(4097).unwrap();
-            assert_eq!(execute(&submission), (sce(EIO), 0));
+            assert_eq!(execute(&mut submission, false), (sce(EIO), 0));
             assert_eq!(marker, 0);
             assert_eq!(VirtualFree(p, 0, MEM_RELEASE), 1);
         }

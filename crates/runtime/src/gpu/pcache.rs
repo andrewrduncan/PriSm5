@@ -517,6 +517,13 @@ pub fn set_dir(dir: PathBuf) {
         if bins {
             prune(&bin, "pb", BIN_BUDGET);
             prune_shared(&bin, std::time::SystemTime::now());
+            // The binaries the last sessions used, read ahead: a pipeline made from them read its
+            // file cold at 14.2 ms on average in GTA VI's first cutscenes (fb1).
+            // `DS_PB_WARM_MIB=<n>` (default 1536; 0: none).
+            let mib = std::env::var("DS_PB_WARM_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1536);
+            if mib > 0 {
+                super::trcache::read_ahead("pipeline binaries", &bin, &["pb", "shared"], mib << 20);
+            }
         }
     });
 }

@@ -267,18 +267,26 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         // OpImageFetch cannot take Dim Cube, even for float results. Keep the cube variable
         // for sampling, and read exactly the same texels through a 2D-array alias. No filtering,
         // float conversion of data or change to LOD, swizzle, class or base array/mip range.
-        if storage || tr.image_tables.contains_key(&ri) {
-            return Err(format!("{:#x}: cube texel load through a storage image/table is unsupported", ins.pc));
+        if storage {
+            return Err(format!("{:#x}: cube texel load through a storage image is unsupported", ins.pc));
         }
+        // (A table of cubes: a table of the same entries as 2D arrays, indexed as the table is.)
+        let table = tr.image_tables.contains_key(&ri);
         let main = tr.images[&ri];
         let faces = match tr.cube_faces.get(&ri).copied() {
             Some(v) => v,
             None => {
                 let sampled = match class { NumClass::Float => tr.t.f32, NumClass::Sint => tr.t.i32, NumClass::Uint => tr.t.u32 };
                 let ty = tr.b.type_image(sampled, spirv::Dim::Dim2D, 0, 1, 0, 1, spirv::ImageFormat::Unknown, None);
-                let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, ty);
+                let held = if table {
+                    let n = tr.u(crate::translate::IMAGE_TABLE_LEN);
+                    tr.b.type_array(ty, n)
+                } else {
+                    ty
+                };
+                let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, held);
                 let v = tr.global_var(pt, StorageClass::UniformConstant);
-                let b = tr.alloc_binding(crate::translate::BindingKind::CubeFaces(ri));
+                let b = tr.alloc_binding(if table { crate::translate::BindingKind::CubeFacesArray(ri) } else { crate::translate::BindingKind::CubeFaces(ri) });
                 tr.decorate_binding(v, b);
                 let faces = crate::translate::ImageRes { var: v, img_ty: ty, dim: ImageDim::D2Array, class, storage: false, depth, mips: false };
                 tr.cube_faces.insert(ri, faces);

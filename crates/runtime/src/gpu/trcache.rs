@@ -67,8 +67,8 @@ pub(crate) const TRANSLATOR_ENV: [&str; 39] = [
 ];
 
 /// [loaded, their ns, stored, bytes stored, not in the store, unreadable,
-/// verified equal, verified different].
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// verified equal, verified different, ns reading the file, loads over 5 ms].
+static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// Translations stored (new) so far: the self-play's per-step yield (`prepplay`).
 pub fn stored_count() -> u64 {
@@ -128,7 +128,80 @@ pub fn set_dir(base: PathBuf) {
             }
         }
         crate::info!("translation store {}: {n} translations, {} MiB ({removed} stores of other translator versions removed)", rdna::SOURCE_HASH, bytes >> 20);
+        warm(&dir);
     });
+}
+
+/// Reads the store's files ahead into the page cache (`read_ahead`): in GTA VI's first
+/// cutscenes a load took 11.6 ms on average once the title streamed its archive (fb1), against
+/// 1 ms for the first ones; on the rig's disk a store file read cold takes ~6.5 ms even idle.
+/// `DS_TRCACHE_WARM=0`: not.
+fn warm(dir: &std::path::Path) {
+    if std::env::var("DS_TRCACHE_WARM").ok().as_deref() == Some("0") {
+        return;
+    }
+    read_ahead("translation store", dir, &["tr"], 1 << 30);
+}
+
+/// Reads the files of `dir` with one of the extensions `exts` once, so that a session's loads
+/// find them in the page cache: those used last (modified last: the stores touch a file when
+/// they use it) up to `budget` bytes, in the order they were last used (a session's first uses
+/// first), by several threads at once (one reader at a time left the disk mostly idle: 14.5 MB/s
+/// for files of ~95 KB on the rig). Small files read cold one at a time made GTA VI's
+/// translation loads 11.6 ms and its pipeline-binary loads 14.2 ms each in its first cutscenes
+/// (fb1, 2026-12-20).
+pub fn read_ahead(what: &str, dir: &std::path::Path, exts: &[&str], budget: u64) {
+    let t = std::time::Instant::now();
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| exts.iter().any(|w| x == *w)))
+                .filter_map(|e| {
+                    let m = e.metadata().ok()?;
+                    Some((m.modified().ok()?, m.len(), e.path()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let all = files.len();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut sum = 0u64;
+    let keep = files.iter().take_while(|f| {
+        sum += f.1;
+        sum <= budget
+    }).count();
+    files.truncate(keep);
+    files.reverse();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let bytes = AtomicU64::new(0);
+    std::thread::scope(|sc| {
+        for k in 0..8 {
+            let (files, next, bytes) = (&files, &next, &bytes);
+            let _ = std::thread::Builder::new().name(format!("readahead{k}")).spawn_scoped(sc, move || {
+                use std::io::Read;
+                let mut buf = vec![0u8; 1 << 20];
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(f) = files.get(i) else { break };
+                    if let Ok(mut h) = std::fs::File::open(&f.2) {
+                        while let Ok(n) = h.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    crate::info!(
+        "{what}: {} of {all} files read ahead ({} MiB, the last used up to {} MiB) in {:.1} s",
+        files.len(),
+        bytes.load(Ordering::Relaxed) >> 20,
+        budget >> 20,
+        t.elapsed().as_secs_f64()
+    );
 }
 
 fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
@@ -171,10 +244,14 @@ pub fn load(plan_key: u64, spec_hash: u64) -> Option<Output> {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     };
+    let read = t.elapsed().as_nanos() as u64;
     let out = miniz_oxide::inflate::decompress_to_vec(&z).ok().and_then(|b| decode(&b, plan_key, spec_hash));
     if out.is_some() {
+        let ns = t.elapsed().as_nanos() as u64;
         STATS[0].fetch_add(1, Ordering::Relaxed);
-        STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        STATS[1].fetch_add(ns, Ordering::Relaxed);
+        STATS[8].fetch_add(read, Ordering::Relaxed);
+        STATS[9].fetch_add((ns > 5_000_000) as u64, Ordering::Relaxed);
     } else {
         STATS[5].fetch_add(1, Ordering::Relaxed);
     }
@@ -254,9 +331,11 @@ pub fn status() -> String {
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let verified = if verify() { format!("; verified {} equal, {} different", s[6], s[7]) } else { String::new() };
     format!(
-        "    translation store: {} loaded ({:.0} us each), {} stored ({} MiB), {} not stored yet, {} unreadable{verified}; {} let go after their pipelines went to the store only ({} wait for their file)\n",
+        "    translation store: {} loaded ({:.0} us each, {:.0} of them reading the file; {} over 5 ms), {} stored ({} MiB), {} not stored yet, {} unreadable{verified}; {} let go after their pipelines went to the store only ({} wait for their file)\n",
         s[0],
         s[1] as f64 / s[0].max(1) as f64 / 1000.0,
+        s[8] as f64 / s[0].max(1) as f64 / 1000.0,
+        s[9],
         s[2],
         s[3] >> 20,
         s[4],
@@ -288,6 +367,7 @@ fn kind_code(k: BindingKind) -> (u8, usize) {
         BindingKind::LdsSlices => (17, 0),
         BindingKind::StorageImageArray(i) => (18, i),
         BindingKind::Missed => (19, 0),
+        BindingKind::CubeFacesArray(i) => (20, i),
     }
 }
 
@@ -313,6 +393,7 @@ fn kind_of(tag: u8, i: usize) -> Option<BindingKind> {
         17 => BindingKind::LdsSlices,
         18 => BindingKind::StorageImageArray(i),
         19 => BindingKind::Missed,
+        20 => BindingKind::CubeFacesArray(i),
         _ => return None,
     })
 }
