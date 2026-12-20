@@ -431,6 +431,10 @@ fn relative_move(i: &Inst, moves: &[RelativeMove], mut free: u128) -> Result<Vec
         exits.push(a.words().len());
         a.sopp("s_branch", 0);
     }
+    // A proved waterfall may enter with EXEC == 0. READFIRSTLANE then
+    // supplies a stale index outside the active-lane set. The default arm
+    // must remain an ordinary EXEC-masked move using a proved in-range
+    // register, so an empty wave cannot write or jump out of the program.
     emit_move(&mut a, *moves.last().unwrap(), Some(saved_scc));
     let restore = a.words().len();
     a.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
@@ -1365,6 +1369,39 @@ mod tests {
         assert_eq!(gv, hv);
         assert_eq!(gs[2], hs[2]);
         assert!(common_subset_with(&words, &Opts { guest_wave: Some(64), ..opts }).is_err());
+    }
+
+    #[test]
+    fn relative_default_arm_is_an_exec_masked_move() {
+        use crate::asm::Src::{Code, I, V};
+        let mut guest = Asm::new();
+        guest.vop1("v_movrels_b32", 24, V(6));
+        let code = crate::decode_words(&guest.words()).unwrap();
+        let moves = [RelativeMove { m0: 0, dst: 24, src: OP_VGPR0 + 6 },
+                     RelativeMove { m0: 9, dst: 24, src: OP_VGPR0 + 15 }];
+        let words = relative_move(&code[0], &moves, 1 << 10).unwrap();
+        let mut sequence = words.clone();
+        sequence.push(0xbf810000);
+        let lowered = crate::decode_words(&sequence).unwrap();
+        let default = &lowered[lowered.len() - 3];
+        assert_eq!(default.base_name(), Some("v_mov_b32"));
+        assert_eq!((default.vdst(), default.src(0)), (24, OP_VGPR0 + 15));
+        assert!(lowered.iter().any(|i| i.base_name() == Some("s_cbranch_scc0") && i.branch_target() == Some(default.pc)));
+
+        let mut a = Asm::new();
+        a.vop1("v_mov_b32", 24, I(55));
+        a.vop1("v_mov_b32", 15, I(99));
+        a.sop1("s_mov_b32", 19, Code(crate::OP_EXEC_LO));
+        a.sop1("s_mov_b32", crate::OP_EXEC_LO, I(0));
+        a.sop1("s_mov_b32", crate::OP_M0, I(63));
+        a.sopc("s_cmp_eq_u32", I(1), I(1));
+        a.raw(&words);
+        a.sop1("s_mov_b32", crate::OP_EXEC_LO, crate::asm::Src::S(19));
+        a.sop2("s_cselect_b32", 2, I(1), I(0));
+        a.end();
+        let (sgprs, vgprs) = run(&a.words(), 32);
+        assert!(vgprs[24][..32].iter().all(|&value| value == 55));
+        assert_eq!(sgprs[2], 1);
     }
 
     #[test]
