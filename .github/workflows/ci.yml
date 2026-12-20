@@ -19,6 +19,20 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  crates:
+    # The crate layout of the backend reorganization (ARCH-SPEC.md §2): the dependency rules hold
+    # and the new crates build. Cheap: no SDL, no Vulkan.
+    name: Crate layout
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust (stable)
+        run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version
+      - name: Dependency rules
+        run: python3 tools/check-crate-deps.py
+      - name: Build the reorganization's crates
+        run: cargo check --locked -p prism-util -p guest-gpu -p gpu-backend -p platform -p gpu-hal
   os:
     name: PriSm5 OS (${{ matrix.os }})
     strategy:

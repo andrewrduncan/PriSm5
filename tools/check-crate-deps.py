@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""The crate dependency rules of ARCH-SPEC.md §2 and §9 A4, over the workspace's path
+dependencies (direct and through other workspace crates). Exit 1 with the broken rules."""
+import json, subprocess, sys
+
+meta = json.loads(subprocess.run(["cargo", "metadata", "--format-version", "1", "--no-deps", "--offline"], check=True, capture_output=True, text=True).stdout)
+ws = {p["name"]: p for p in meta["packages"]}
+direct = {n: {d["name"] for d in p["dependencies"] if d.get("path") and d["kind"] in (None, "build")} for n, p in ws.items()}
+
+def reach(n, seen=None):
+    seen = set() if seen is None else seen
+    for d in direct.get(n, ()):
+        if d not in seen:
+            seen.add(d)
+            reach(d, seen)
+    return seen
+
+BACKENDS = {"backend-vulkan", "backend-amd", "backend-metal"}
+broken = []
+def rule(ok, text):
+    if not ok:
+        broken.append(text)
+
+for shared in ("guest-gpu", "gpu-backend", "platform", "prism-util", "gpu-hal"):
+    if shared in ws:
+        rule(not (reach(shared) & BACKENDS), f"{shared} depends on a backend: {sorted(reach(shared) & BACKENDS)}")
+if "gpu-backend" in ws:
+    rule(reach("gpu-backend") <= {"guest-gpu", "prism-util"}, f"gpu-backend depends beyond guest-gpu: {sorted(reach('gpu-backend') - {'guest-gpu', 'prism-util'})}")
+for n in ("guest-gpu", "gpu-backend", "platform", "backend-amd"):
+    if n in ws:
+        rule("gpu-hal" not in reach(n), f"{n} depends on gpu-hal (hal is not shared vocabulary, A4)")
+if "prism-util" in ws:
+    rule(not (reach("prism-util") & set(ws)), f"prism-util depends on workspace crates: {sorted(reach('prism-util') & set(ws))}")
+if "backend-vulkan" in ws:
+    rule(not (reach("backend-vulkan") & {"backend-amd", "backend-metal"}), "backend-vulkan depends on another backend")
+if "backend-amd" in ws:
+    rule("backend-metal" not in reach("backend-amd"), "backend-amd depends on backend-metal")
+rule("backend-metal" not in {d for n in ws for d in reach(n)}, "a workspace crate depends on backend-metal")
+
+if broken:
+    print("crate dependency rules broken:\n  " + "\n  ".join(broken))
+    sys.exit(1)
+print(f"crate dependency rules hold ({len(ws)} crates)")
