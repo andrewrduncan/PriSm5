@@ -1,0 +1,222 @@
+# A Metal-native front end (2026-12-19)
+
+Goal: Demon's Souls native on Apple Silicon at 60 fps, rendering 1280x720 with MetalFX to the
+screen's size. Metal does not have to follow the Vulkan HAL's shape where another one is cheaper.
+
+## Where the frame goes (M4 Max, native arm64, 720p, `recomp` 7b38e607)
+
+- 34-37 fps (27-29 ms a frame). With MetalFX 720p -> 1440p: 33.9 fps; the image looks HD.
+- The GPU does ~10.4 ms of real work a frame (Metal System Trace, depth-0 union). It is idle the
+  rest, waiting for commands.
+- The title's own CPU work is not the limit: its main thread waits 100% of the time in
+  `sceKernelWaitEventFlag`; its job workers sleep ~78%.
+- The `gpu-gfx` thread (PM4 command processor) is the critical path:
+  - ~53% recording commands (draws ~29%, dispatches ~12%);
+  - ~24% waiting for its parallel workers' chunks (`Cp::past_settle` -> `par::Run::collect`);
+  - ~3-7% waiting for the title to submit, ~1% waiting for the GPU.
+- ~2600 draws and ~2000 dispatches a frame at ~6-7 us each.
+- Parallel workers are ~70% idle: most runs are under 32 commands, cut by the title's
+  handshakes (dispatch, EVENT_WRITE 0x7, WRITE_DATA, WAIT_REG_MEM).
+- Inside a draw (`Exec::draw_inner`, samples):
+  - shader preparation (`shaders_lean::prepare_with`, `Reader::read_into`) ~25%;
+  - Metal `render::draw` ~13%;
+  - `bind_stage` ~13% (`snapshot_as` memmove ~60% of it, the `images::with` lock, view lookups).
+- Copies made at record time, per frame:
+  - ~4,500 buffer snapshots, ~26 MB;
+  - index buffers snapshotted for ~84% of draws, ~4.3 MB.
+- Draw repetition: 81% of draws have the previous draw's context registers; 69% also its
+  programs and primitive type.
+
+To reach 60 fps, `gpu-gfx` must produce a frame in under ~16 ms, so ~11 ms of its time has to go.
+
+## Facts that shape the design
+
+- **The title builds commands through our HLE.** DeS calls `sceAgcDcb*` / `sceAgcCb*`
+  (`hle/libs/agc_cmd.rs`, 149 writers) on its job threads; those write the PM4. So the
+  producer runs on the title's threads, which are mostly idle.
+- **Unified memory.** Guest memory is imported as no-copy shared `MTLBuffer`s. The GPU reads
+  guest pages in place, through a GPU page table (`gpu/pagetable.rs`).
+- **Snapshots exist for lifetime, not visibility.** The title reuses ring memory (constants,
+  transient vertices) before the GPU has run the work that read it. A camera-constants and
+  sky-dome failure is recorded at `exec.rs:1559`.
+- **Write tracking.** FE2's write-tracking front end does not start on macOS native: its
+  write-back self-test refuses imports not aligned to 16 KiB. Apple pages are 16 KiB, guest
+  pages 4 KiB. Tracking needs its own design here, for example card marking in the native
+  translator's stores, which are ours.
+- **Per-title patches** (`crates/recomp/titles/*.patches`) may hook the title's code to run it
+  efficiently without changing its features.
+
+## Work, in order
+
+Each item is behind a switch, A/B'd at 720p in gameplay (`tools/run-to-gameplay.py`, two runs
+each), with screenshots compared at the same place.
+
+### 1. Runs that go on through the title's own handshakes (generic)
+
+`gfx_handshakes` (`cp.rs`) keeps graphics runs open through plain RELEASE_MEM labels and waits.
+It is FE2-gated. Enabled on Metal it gained nothing, because DeS's runs then end at WRITE_DATA.
+
+- Extend the graphics planner and `run_chunk` to hold small WRITE_DATA label writes as
+  `compute_pass` already does for compute queues (`COMPUTE_PASS_WRITE`, `Exec::gpu_cp_write`).
+- Pass waits for values the run itself wrote.
+- Audit the FE2 assumptions so the gate becomes "FE2 or unified memory".
+- Keep the run boundaries listed by Codex: CPU-written labels, interrupts, GPU-written PM4 or
+  descriptors the CPU must read, and indirect arguments not handled on the GPU (`HS_ARG_PAGES`).
+
+Expected: most of the 24% collect wait, 2-4 ms of the critical path; workers busier.
+
+### 2. Lifetime-aware snapshots (generic first, per-title allocator hooks if needed)
+
+~26 MB a frame of copies, most of them of memory that does not change before the GPU reads it
+(index buffers of static meshes above all).
+
+- Census by owner first: which allocations are snapshotted, how often unchanged.
+- Skip copies for memory proven stable until the GPU completes. Mechanisms, cheapest first:
+  - generations from the title's allocator (per-title hook on its ring reset/retire);
+  - write tracking at 16 KiB through the native translator.
+- Share one snapshot per allocation generation across draws.
+
+Expected: 0.5-2 ms, more when combined with 4.
+
+### 3. A cache of translated draws and dispatches
+
+- Key: register state, kept incrementally in `Cp::write_reg`.
+- Validated by the words preparation read (`Found`, `words_unchanged`).
+- A hit skips preparation and binding construction. It still records resource uses, barriers
+  and pending image work.
+- Measure the hit rate first (`DS_LEAN_REPEATS=1` in a profile window).
+
+Expected: 2-5 ms.
+
+### 4. GPU-resolved descriptors (the architectural step)
+
+- V# buffer descriptors and scalar loads are read by the shaders from guest memory through the
+  page table. Existing parts: `Spec::gpu_loads`, `gpures.rs`, `DS_GPU_DATA_LOADS`.
+- Textures and samplers stay CPU-made objects, reached through a persistent, read-mostly
+  resource-ID table (Metal 4 argument tables). The global `images::with` lock leaves the hot
+  path.
+- Needs 2's lifetime classes: what the GPU reads at execution must still be there.
+
+Expected: 3-7 ms.
+
+### 5. Metal-specific encoding
+
+- Write the final argument-buffer layout directly, bypassing `reserve` and `bind_descriptors`.
+- Use indirect command buffers for runs of compatible draws.
+- Fewer render-encoder reopenings (~700 encoders a frame, median 2.6 us of GPU work).
+
+Expected: 1-3 ms CPU, plus GPU gaps.
+
+### 6. Agc-level records (title threads do the decoding)
+
+- `emit()` keeps a sidecar record of what it wrote, invalidated by patch functions and title
+  stores.
+- The command processor consumes valid records instead of re-decoding.
+- This moves work to the title's idle job threads.
+
+Expected: 0.3-1.5 ms alone; more as an input to 3.
+
+The savings overlap; 1 + 3 + 4 together are the route to ~16 ms.
+
+## Tried and not kept (2026-12-19)
+
+- Codex's six front-end hot-path changes (7b38e607): kept, within noise.
+- `DS_SUBMIT_HOLD=0`: about +1 fps, within noise; not changed.
+- `gfx_handshakes` without the FE2 gate: 35.0 / 33.8 fps against 34.9; runs end at WRITE_DATA.
+- `DS_FE2=1` native: front end 2 refuses to start (16 KiB import alignment); 26 fps.
+- PAR tunables (`DS_PAR_MIN`, `DS_PAR_FLOOR`, `DS_PAR_WAKE`): no gain.
+
+## Step 1 attempts (2026-12-19 night): shelved
+
+- 4cc6d6dc (branch `recomp-hs-codex`): graphics runs hold WRITE_DATA labels and own-label
+  waits on Metal (`DS_GFX_HANDSHAKES=1`).
+  - Runs under 32 commands fell from ~370k to ~117k.
+  - But 14k worker chunks stopped on CPU reads of an earlier chunk's writes, and half the
+    stretches past runs were dropped.
+  - 27.0 / 24.1 fps against 32.6 / 28.7 off, with heavy flicker.
+- 8f2a1656 (branch `recomp-hs-codex2`): conservative fix. Labels and waits go back to the main
+  CP; only GPU-only flushes stay in runs, each ending the render pass with a barrier.
+  - Runs then all end at 0x9F / 0x63 (<192 commands); parallel recording nearly stops.
+  - 23.3 / 24.0 fps against 34.9 / 33.0.
+- Lesson: on Metal a held flush costs a render-pass end. The handshake reads are the CP's own
+  reads of labels and descriptors, which a worker cannot see before the earlier chunk's GPU
+  write. Going through them needs those reads served from the planned values (a symbolic label
+  map) for every read kind, not only WAIT_REG_MEM. Revisit after steps 3/4 shrink per-command
+  cost.
+
+## How DeS builds its frame (census `DS_CB_STRUCTURE=1`, branch `recomp-cbs-census`, 2026-12-20)
+
+Per gameplay frame (three frames, nearly identical):
+
+- **Graphics queue:** 22 separate `sceAgcDriverSubmitDcb` submissions, ~6460 draws and ~3060
+  dispatches in all.
+  - Each submission is built mostly by one job thread (CPU1, CPU3, CPU5, CPU6, ...); the
+    submits themselves come from job threads.
+  - The big ones hold 1719, 1378, 1016, 652, 456, 407 and 359 draws, plus one with 1793
+    dispatches.
+- **Compute rings 0x20-0x50:** 3-4 submissions each, all self-contained in register state.
+  0x50 holds 1192 dispatches.
+- **State crossing graphics submissions** is small and fixed:
+  - ~70 registers: SH 0xA0-0xAB (every draw), SH 0x244-0x24F (every dispatch), UC 0x24A;
+  - no submission begins with a full state block.
+- **Labels:** within a submission 3-5 waits and a few flushes (event 0x7 / 0x10). Per frame,
+  ~290 waits are on labels written in the same submission and ~80-140 on labels written in
+  another submission or on another queue.
+
+So the frame is about 22 large, mostly independent pieces, each built on its own thread.
+What links them is a small inherited register block and ~100 cross-piece label waits.
+
+**Direction: submission-parallel translation.**
+- Each submission is translated to Metal on its own worker as soon as it is submitted. Its
+  inherited registers come from the previous submission's walked end state, checked at its
+  turn, as `par::commit` checks chunks today.
+- Waits on labels the same submission wrote become in-order GPU barriers (one queue).
+- Waits on labels from other submissions or queues become GPU-side waits (Metal events signalled
+  by the writer's promise), not CPU stalls.
+- Only packets whose values the CP itself must read (COND_EXEC, indirect arguments not resolved
+  on the GPU, CP reads of labels) keep a CPU-side dependency.
+- Per-title knowledge, if needed: which inherited registers are frame-constant, from the
+  title's frame setup code (hook).
+
+## Submission-parallel prototype (2026-12-20, branch `recomp-subpar-proto`, `DS_SUB_PAR=1`)
+
+Five Codex iterations, each A/B'd at 720p MetalFX in gameplay:
+
+| Commit | On (fps) | Off (fps) | What limited it |
+|---|---|---|---|
+| f40423f2 | 21.5 / 21.4 | 29.9 / 32.2 | RELEASE_MEM, context-state and indirect draws ended chunks (23 commands each) |
+| 7c7ce3fd | 11.8 / 11.7 | 33.5 | every CPU-read indirect draw a serial boundary; old par runs off |
+| bacc0d4f | 33.0 / 32.3 | 34.2 | parity; backoff hid failures; 0.7% worker use |
+| 3f732338 | 25.0 / 24.3 | 34.3 | 75% of commands in ~310-command chunks, but serialized |
+| b875b3ff | 24.5 / 24.0 | 32.7 | lookahead 7, past-wait recording, yet 0.94 chunks in flight on average |
+
+The last line is the finding. Even with a lookahead of 7 and recording past external waits,
+fewer than one chunk is in flight on average: more than one piece of work is rarely available
+at a time. The 22 submissions a frame do not queue up. They seem to arrive one by one as the
+title builds them, and the title waits on GPU results between them (its main thread waits 100%
+in an event flag).
+
+Next: measure the frame's critical path across threads (submission arrival, translation, GPU
+execution, the title's waits on labels) before more front-end work. If it is a
+title -> GPU -> title latency chain, translation latency per submission matters, not throughput
+across submissions.
+
+## Critical path, native (2026-12-20, `DS_CRITPATH=1` + `tools/critpath.py`, 59 flips, 720p MetalFX)
+
+- 31.4 ms per flip. The graphics CP is blocked only 0.14 ms per flip.
+- The compute rings are blocked 11-23 ms each, almost all on graphics labels not yet recorded
+  while the graphics CP runs. That is idle time, not critical path, as in the 2026-12-10 stage-0
+  results.
+- **The GPU's command buffers are busy 24.3 ms per flip** (idle 7.1). The xctrace "depth-0 union"
+  of shader work (~10.4 ms) undercounted what the GPU does per frame.
+- GPU time is mostly independent of resolution: 1440p 28.5 fps against 720p ~35.
+- Route stats per frame:
+  - ~3150 vertex-route draws (2.5 M vertices);
+  - ~3080 mesh-route draws (NGG as Metal mesh shaders, 4 M vertices);
+  - ~130 render passes;
+  - no reopened passes;
+  - ~10 passes a frame reloading after compute work.
+
+So 60 fps needs two halvings, not one: the CP's recording (~31 ms) and the GPU's per-frame
+time (~24 ms, mostly geometry, compute and per-draw overhead rather than pixels).
+Submission-parallel recording alone could not reach it even if it worked perfectly.

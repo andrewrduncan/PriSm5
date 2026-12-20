@@ -17,6 +17,7 @@ pub mod f80;
 pub mod interp;
 pub mod inventory;
 pub mod translate;
+pub mod patches;
 pub mod rt;
 pub mod dirty;
 pub mod fntest;

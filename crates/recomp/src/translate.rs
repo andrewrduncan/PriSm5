@@ -103,6 +103,9 @@ pub struct Stats {
     /// Direct branch targets with no translation (dispatched at run time).
     pub targets_unbound: usize,
     pub untranslated: BTreeMap<String, (usize, String)>,
+    /// The title's patches (`patches`): calls placed, instructions relaxed.
+    pub patch_calls: usize,
+    pub relaxed: usize,
 }
 
 impl Stats {
@@ -561,6 +564,7 @@ struct Emitter<'a> {
     ret_miss: Label,
     stats: &'a mut Stats,
     pcmap: Vec<(u32, u32)>,
+    patches: &'a crate::patches::Applied,
 }
 
 impl Emitter<'_> {
@@ -623,11 +627,19 @@ impl Emitter<'_> {
                 continue;
             }
             let live = u.live_out[k];
+            // (The title's patches: a call before the instruction, its accesses unordered.)
+            if let Some(arg) = self.patches.call(i.ip()) {
+                crate::glue::call_host(&mut self.a, crate::state::off::PATCH, arg);
+                self.stats.patch_calls += 1;
+            }
+            let relaxed = self.patches.relaxed(i.ip());
+            self.stats.relaxed += relaxed as usize;
             match i.flow_control() {
                 FlowControl::Next => {
                     let mark = self.a.len();
                     let mut l = Lifter::new(&mut self.a, live);
                     l.guest_pc = Some(self.blob);
+                    l.relaxed = relaxed;
                     if let Err(e) = l.lift(i) {
                         self.a.code.truncate(mark);
                         self.a.emit(0);
@@ -642,6 +654,7 @@ impl Emitter<'_> {
                 FlowControl::IndirectCall => {
                     let mut l = Lifter::new(&mut self.a, live);
                     l.guest_pc = Some(self.blob);
+                    l.relaxed = relaxed;
                     if l.operand0_into(i, T2).is_err() {
                         self.a.emit(0);
                         continue;
@@ -667,6 +680,7 @@ impl Emitter<'_> {
                 FlowControl::IndirectBranch => {
                     let mut l = Lifter::new(&mut self.a, live);
                     l.guest_pc = Some(self.blob);
+                    l.relaxed = relaxed;
                     if l.operand0_into(i, T0).is_err() {
                         self.a.emit(0);
                         continue;
@@ -832,6 +846,7 @@ fn relative_values(img: &Image) -> HashMap<u64, u64> {
 
 /// What translating more of a module at run time needs, kept from its image.
 pub struct More {
+    patches: crate::patches::Applied,
     img: Image,
     relative: HashMap<u64, u64>,
     starts: HashSet<u64>,
@@ -847,9 +862,14 @@ pub struct Chunk {
 
 impl More {
     pub fn new(img: Image) -> Result<More, String> {
+        More::patched(img, crate::patches::Applied::default())
+    }
+
+    /// [`More::new`] with the title's patches for the module.
+    pub fn patched(img: Image, patches: crate::patches::Applied) -> Result<More, String> {
         let starts = img.functions()?.iter().map(|f| f.0).collect();
         let relative = relative_values(&img);
-        Ok(More { img, relative, starts })
+        Ok(More { patches, img, relative, starts })
     }
 
     /// The code reached from `seed` (an image offset) that the module's translation lacks,
@@ -889,7 +909,7 @@ impl More {
             }
             a.emit(0x1400_0000 | (d as u32 & 0x03ff_ffff));
         }
-        let mut em = Emitter { a, blob: at, labels: HashMap::new(), dispatch: dispatch_l, ret_miss: ret_miss_l, stats: &mut stats, pcmap: Vec::new() };
+        let mut em = Emitter { a, blob: at, labels: HashMap::new(), dispatch: dispatch_l, ret_miss: ret_miss_l, stats: &mut stats, pcmap: Vec::new(), patches: &self.patches };
         for &t in targets.iter().chain(entries.iter()) {
             em.label(t);
         }
@@ -922,6 +942,11 @@ impl More {
 }
 
 pub fn translate(img: &Image) -> Result<Translation, String> {
+    translate_patched(img, &crate::patches::Applied::default())
+}
+
+/// [`translate`] with the title's patches for the module.
+pub fn translate_patched(img: &Image, patches: &crate::patches::Applied) -> Result<Translation, String> {
     let funcs = img.functions()?;
     let mut stats = Stats { functions: funcs.len(), ..Default::default() };
     let starts_v: Vec<u64> = funcs.iter().map(|f| f.0).collect();
@@ -1041,7 +1066,7 @@ pub fn translate(img: &Image) -> Result<Translation, String> {
     let mut a = Asm::new();
     let dispatch = a.label();
     let ret_miss = a.label();
-    let mut em = Emitter { a, blob, labels: HashMap::new(), dispatch, ret_miss, stats: &mut stats, pcmap: Vec::new() };
+    let mut em = Emitter { a, blob, labels: HashMap::new(), dispatch, ret_miss, stats: &mut stats, pcmap: Vec::new(), patches };
     for &t in targets.iter().chain(entries.iter()) {
         em.label(t);
     }

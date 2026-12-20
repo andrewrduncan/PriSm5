@@ -257,8 +257,20 @@ impl Lifter<'_> {
             M::Vhaddpd => self.binop(i, |a, d, x, y| a.faddp_v(true, true, d, x, y)),
             M::Vsqrtps => self.unop(i, |a, d, x| a.fsqrt_v(true, false, d, x)),
             M::Vsqrtpd => self.unop(i, |a, d, x| a.fsqrt_v(true, true, d, x)),
-            M::Vrcpps => self.unop(i, |a, d, x| a.frecpe_v(true, false, d, x)),
-            M::Vrsqrtps => self.unop(i, |a, d, x| a.frsqrte_v(true, false, d, x)),
+            // The estimates refined by one Newton-Raphson step: arm64's are good to ~8 bits, x86's
+            // to ~12 (relative error 1.5 * 2^-12); one step gives ~16. The title's audio filters
+            // and reverb use them, and at 8 bits their feedback crackled.
+            M::Vrcpps => self.unop(i, |a, d, x| {
+                a.frecpe_v(true, false, V3, x);
+                a.frecps_v(true, false, V4, x, V3);
+                a.fmul_v(true, false, d, V3, V4);
+            }),
+            M::Vrsqrtps => self.unop(i, |a, d, x| {
+                a.frsqrte_v(true, false, V3, x);
+                a.fmul_v(true, false, V4, V3, V3);
+                a.frsqrts_v(true, false, V4, x, V4);
+                a.fmul_v(true, false, d, V3, V4);
+            }),
             // Logic (any element type).
             M::Vandps | M::Vandpd | M::Vpand => self.binop(i, |a, d, x, y| a.and_v(true, d, x, y)),
             M::Vorps | M::Vorpd | M::Vpor => self.binop(i, |a, d, x, y| a.orr_v(true, d, x, y)),
@@ -324,8 +336,19 @@ impl Lifter<'_> {
             M::Vminsd => self.scalar2(i, |a, d, x, y| a.fmin_s(true, d, x, y)),
             M::Vsqrtss => self.scalar1(i, |a, d, x| a.fsqrt_s(false, d, x)),
             M::Vsqrtsd => self.scalar1(i, |a, d, x| a.fsqrt_s(true, d, x)),
-            M::Vrcpss => self.scalar1(i, |a, d, x| a.frecpe_s(false, d, x)),
-            M::Vrsqrtss => self.scalar1(i, |a, d, x| a.frsqrte_s(false, d, x)),
+            M::Vrcpss => self.scalar1(i, |a, d, x| {
+                a.frecpe_s(false, V3, x);
+                a.frecps_s(false, V4, x, V3);
+                a.fmul_v(false, false, V3, V3, V4);
+                a.ins_s0(d, V3);
+            }),
+            M::Vrsqrtss => self.scalar1(i, |a, d, x| {
+                a.frsqrte_s(false, V3, x);
+                a.fmul_v(false, false, V4, V3, V3);
+                a.frsqrts_s(false, V4, x, V4);
+                a.fmul_v(false, false, V3, V3, V4);
+                a.ins_s0(d, V3);
+            }),
             M::Vcvtss2sd => self.scalar1(i, |a, d, x| a.fcvt_s(true, d, x)),
             M::Vcvtsd2ss => self.scalar1(i, |a, d, x| a.fcvt_s(false, d, x)),
             M::Vroundss | M::Vroundsd => self.vround_scalar(i),
