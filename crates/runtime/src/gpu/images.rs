@@ -2029,7 +2029,7 @@ fn is_compressed(f: hal::Format) -> bool {
 
 /// Two formats can view the same image (MUTABLE_FORMAT): same texel size,
 /// both color, both compressed or both not.
-fn view_compatible(a: hal::Format, b: hal::Format) -> bool {
+pub(super) fn view_compatible(a: hal::Format, b: hal::Format) -> bool {
     a == b || (texel_bytes(a) != 0 && texel_bytes(a) == texel_bytes(b) && !is_depth(a) && !is_depth(b) && is_compressed(a) == is_compressed(b))
 }
 
@@ -5154,7 +5154,6 @@ pub struct Export {
     key: ImageKey,
     image: hal::Image,
     span: u64,
-    map_generation: u64,
     repage: u64,
     finished: bool,
 }
@@ -5176,9 +5175,11 @@ impl Drop for Export {
 ///
 /// # Safety
 /// The routing owner must seal/submit all earlier Vulkan work and exclude new translated
-/// recording and submission until the lease is returned. Cache changes are excluded here by
-/// the guard. Do not call the image cache recursively while holding this lease. No async
-/// compute queue is supported yet. The returned syncobj is signalled by the release barrier.
+/// recording and submission until the lease is returned on this same thread. Cache changes
+/// are excluded here by the guard. The caller must also exclude remapping the target's guest
+/// range, especially when its complete byte span has not been learned from a T#. Do not call
+/// the image cache recursively while holding this lease. No async compute queue is supported
+/// yet. The returned syncobj is signalled by the release barrier.
 #[cfg(target_os = "linux")]
 pub unsafe fn export(guest_va: u64) -> Option<Export> {
     use std::sync::atomic::Ordering;
@@ -5190,9 +5191,8 @@ pub unsafe fn export(guest_va: u64) -> Option<Export> {
     if super::exec::completed_seq() < point {
         return None;
     }
-    let map_generation = crate::mem::MAP_GEN.load(Ordering::Acquire);
     let repage = crate::mem::repage_seq();
-    let cache = IMAGES.lock();
+    let cache = IMAGES.try_lock_for(std::time::Duration::from_millis(5))?;
     let im = cache.as_ref()?;
     let keys = im.by_base.get(&guest_va)?;
     if keys.len() != 1 {
@@ -5212,13 +5212,10 @@ pub unsafe fn export(guest_va: u64) -> Option<Export> {
     }
     let backing = super::vk::image_export::backing(c, img.image, img.mem)?;
     let image = img.image;
-    let span = img.span;
-    let remapped = if span == 0 {
-        crate::mem::MAP_GEN.load(Ordering::Acquire) != map_generation
-    } else {
-        crate::mem::repaged_since(key.base, key.base.saturating_add(span), repage)
-    };
-    if remapped { return None; }
+    // A render target initially has no guest layout. Its first page is known; the
+    // routing owner must exclude remaps of the rest until a full span is available.
+    let span = img.span.max(crate::mem::PAGE);
+    if crate::mem::repaged_since(key.base, key.base.saturating_add(span), repage) { return None; }
     img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
     super::vk::image_export::set_active(true);
     let ready = match super::vk::image_export::release(c, image) {
@@ -5230,7 +5227,7 @@ pub unsafe fn export(guest_va: u64) -> Option<Export> {
         }
     };
     super::vk::image_export::note_export();
-    Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, cache, key, image, span, map_generation, repage, finished: false })
+    Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, cache, key, image, span, repage, finished: false })
 }
 
 /// Return a leased image after native GPU work signals its queue timeline. The caller can
@@ -5238,6 +5235,10 @@ pub unsafe fn export(guest_va: u64) -> Option<Export> {
 #[cfg(target_os = "linux")]
 pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
     lease.acquire(syncobj, point)?;
+    if lease.mapping_changed() {
+        lease.discard();
+        return Err("native image mapping was replaced; old backing discarded".into());
+    }
     let im = lease.cache.as_mut().ok_or("image cache absent")?;
     let image = im.map.get_mut(&lease.key).filter(|img| img.mem.export_id() == Some(lease.backing.id)).ok_or("native image allocation no longer current")?;
     if !image.gpu_written || image.overwritten {
@@ -5259,19 +5260,29 @@ impl Export {
         use std::sync::atomic::Ordering;
         if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost during image handoff".into()); }
         super::vk::image_export::acquire(super::vk::ctx(), self.image, syncobj, point)?;
-        let remapped = if self.span == 0 {
-            crate::mem::MAP_GEN.load(Ordering::Acquire) != self.map_generation
-        } else {
-            crate::mem::repaged_since(self.key.base, self.key.base.saturating_add(self.span), self.repage)
-        };
-        if remapped { return Err("guest image mapping changed during native handoff".into()); }
         Ok(())
+    }
+
+    fn mapping_changed(&self) -> bool {
+        crate::mem::repaged_since(self.key.base, self.key.base.saturating_add(self.span), self.repage)
+    }
+
+    /// Native completion and the Vulkan acquire have already passed. The old host copy can
+    /// be discarded normally if the title remapped its guest memory during the handoff.
+    fn discard(&mut self) {
+        if let Some(im) = self.cache.as_mut() {
+            if let Some((img, _, _)) = im.drop_image(&self.key) {
+                super::exec::bury_images(vec![img]);
+            }
+        }
+        self.finished = true;
     }
 
     /// Return ownership if native admission fails before any native GPU work was submitted.
     /// When native commands were submitted, use native_wrote with their completion instead.
     pub unsafe fn cancel(mut self) -> Result<(), String> {
         self.acquire(self.ready.0.try_clone().map_err(|e| e.to_string())?, self.ready.1)?;
+        if self.mapping_changed() { self.discard(); }
         self.finished = true;
         Ok(())
     }
@@ -13860,6 +13871,8 @@ mod export_lease_tests {
         let id = lease.backing.id;
         assert!(IMAGES.try_lock().is_none(), "eviction cannot acquire the image cache during handoff");
         assert!(unsafe { export(base) }.is_none(), "second lease cannot enter the locked cache");
+        // A different guest range can change without invalidating this target.
+        ::platform::guestmem::repaged(base + 4 * crate::mem::PAGE, crate::mem::PAGE);
         unsafe { lease.cancel() }.unwrap();
         assert!(IMAGES.try_lock().is_some());
         let lease = unsafe { export(base) }.unwrap();
@@ -13870,6 +13883,15 @@ mod export_lease_tests {
         native_wrote(lease, completion, point).unwrap();
         assert!(IMAGES.try_lock().is_some());
         assert!(!super::super::vk::image_export::active());
+        // A remap of the leased address retires the old copy after native completion,
+        // without stopping the device or leaving the old image in the cache.
+        let lease = unsafe { export(base) }.unwrap();
+        let completion = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        ::platform::guestmem::repaged(base, crate::mem::PAGE);
+        assert!(native_wrote(lease, completion, point).is_err());
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(unsafe { export(base) }.is_none());
     }
 
     #[test]

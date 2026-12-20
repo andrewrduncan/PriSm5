@@ -104,6 +104,12 @@ pub fn create(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Option<(vk::Image, Mem, 
     }
 }
 
+fn view_formats(format: crate::gpu::hal::Format) -> Vec<vk::Format> {
+    crate::gpu::hal::Format::ALL.iter().copied()
+        .filter(|f| crate::gpu::images::view_compatible(format, *f) && *f != crate::gpu::hal::Format::X8_D24_UNORM_PACK32)
+        .map(crate::gpu::hal::vulkan::format).collect()
+}
+
 fn create_inner(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Result<(vk::Image, Mem, u64), String> {
     let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
     unsafe { c.instance.get_physical_device_format_properties2(c.pdev, ci.format, &mut vk::FormatProperties2::default().push_next(&mut list)) };
@@ -115,9 +121,7 @@ fn create_inner(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Result<(vk::Image, Mem
     // Colour view compatibility follows the cache's uncompressed, same-texel-size rule.
     // Make the compatible view set explicit for modifier images with MUTABLE_FORMAT.
     let format = crate::gpu::hal::Format::from_raw(ci.format.as_raw());
-    let formats: Vec<_> = crate::gpu::hal::Format::ALL.iter().copied()
-        .filter(|f| f.texel_bytes() == format.texel_bytes() && !f.is_depth() && !f.is_compressed() && *f != crate::gpu::hal::Format::X8_D24_UNORM_PACK32)
-        .map(crate::gpu::hal::vulkan::format).collect();
+    let formats = view_formats(format);
     let mut modifiers: Vec<_> = entries.iter().filter_map(|p| priority(p.drm_format_modifier, p.drm_format_modifier_plane_count).map(|rank| (rank, p.drm_format_modifier))).collect();
     modifiers.sort_unstable();
     let modifier = modifiers.into_iter().map(|(_, m)| m).find(|&m| supported(c, ci, m, &formats)).ok_or("no supported single-plane colour modifier")?;
@@ -276,6 +280,17 @@ mod tests {
         assert_eq!(priority(0x200000018601b04 | (1 << 13), 1), None);
         assert_eq!(priority(0, 1), Some(1));
         assert_eq!(priority(0, 2), None);
+    }
+
+    #[test]
+    fn mutable_colour_view_list_contains_base_and_aliases() {
+        use crate::gpu::hal::Format;
+        let formats = view_formats(Format::R16G16B16A16_SFLOAT);
+        assert!(formats.contains(&vk::Format::R16G16B16A16_SFLOAT));
+        assert!(formats.contains(&vk::Format::R16G16B16A16_UINT));
+        assert!(formats.contains(&vk::Format::R32G32_SFLOAT));
+        assert!(!formats.contains(&vk::Format::R32G32B32A32_SFLOAT));
+        assert!(!formats.contains(&vk::Format::D32_SFLOAT_S8_UINT));
     }
 
     #[test]
