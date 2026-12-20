@@ -1138,6 +1138,7 @@ fn amm_unmap(a: &mut Amm, va: u64, size: u64, prt: bool) -> Result<(), i32> {
     history::note(if prt { "unmap to PRT" } else { "unmap" }, va, size, 0);
     let pages = owned_take(a, va, size);
     release_pages(a, pages);
+    crate::mem::drop_view_pages_early(va, size);
     // (Declared before the lock: its drop, after the lock's, releases the aliases.)
     let _after = crate::mem::releases_after_the_lock();
     let mut m = MEM.lock();

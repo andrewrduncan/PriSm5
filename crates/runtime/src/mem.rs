@@ -779,6 +779,78 @@ pub fn rg_readable(a: u64, len: u64) -> Option<bool> {
     }
 }
 
+/// Where the readable memory from `from` ends, looked for up to `end`, by the readability map
+/// alone: whole granules by their bits, partly resident ones (mixed) page by page. `from` when it
+/// is not readable; None when the map cannot tell (a mixed granule without its pages, outside the
+/// guest span, R2 off): then the table decides. GTA VI's buffer placements past their mappings
+/// asked the table (`readable_span`) ~8,000 times in 150 s and waited 3.1-3.5 s for its lock
+/// behind the title's unmaps (mh6/mh7, 2026-12-20).
+pub fn rg_readable_end(from: u64, end: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering;
+    if !crate::gpu::tune::r2() || from >= end || from < GUEST_BASE || end > GUEST_END {
+        return None;
+    }
+    let per = RG_LEAF_GRANULES as u64;
+    let mut a = from;
+    while a < end {
+        let g = a >> RG_SHIFT;
+        let gs = g << RG_SHIFT;
+        let ge = (gs + RG_GRAN).min(end);
+        let p = RG[(g / per) as usize].load(Ordering::Acquire);
+        if p.is_null() {
+            return Some(a);
+        }
+        let leaf = unsafe { &*p };
+        let i = (g % per) as usize;
+        let (w, b) = (i / 64, 1u64 << (i % 64));
+        if leaf.ok[w].load(Ordering::Acquire) & b != 0 {
+            a = ge;
+            continue;
+        }
+        if leaf.mixed[w].load(Ordering::Acquire) & b == 0 {
+            return Some(a);
+        }
+        let bits = leaf.pages[i].load(Ordering::Acquire);
+        if bits & RG_PAGES_VALID == 0 {
+            return None;
+        }
+        // (The first page from `a`'s on that is not readable.)
+        let (lo, hi) = ((a - gs) >> 12, ((ge - 1) - gs) >> 12);
+        let stop = lo + u64::from((!(bits >> lo)).trailing_zeros());
+        // (Read again: a change between the loads cleared them.)
+        if leaf.mixed[w].load(Ordering::Acquire) & b == 0 || leaf.pages[i].load(Ordering::Acquire) != bits {
+            return None;
+        }
+        if stop <= hi {
+            return Some((gs + (stop << 12)).max(a));
+        }
+        a = ge;
+    }
+    Some(end)
+}
+
+#[test]
+fn a_readable_end_is_found_by_granules_and_pages() {
+    if !crate::gpu::tune::r2() {
+        return;
+    }
+    // (Granules far from what other tests map.)
+    let base = 0x7f1_0000_0000u64;
+    let g = base >> RG_SHIFT;
+    rg_set_range(g, g + 3, true, false);
+    rg_set_range(g + 3, g + 4, false, true);
+    rg_set_pages(g + 3, RG_PAGES_VALID | 0b0111);
+    let whole = base + 3 * RG_GRAN;
+    assert_eq!(rg_readable_end(base + 0x10, whole), Some(whole), "whole granules");
+    assert_eq!(rg_readable_end(base, whole + RG_GRAN), Some(whole + 0x3000), "then three pages of the mixed one");
+    assert_eq!(rg_readable_end(whole + 0x1800, whole + 0x2000), Some(whole + 0x2000), "inside its readable pages");
+    assert_eq!(rg_readable_end(whole + 0x3008, whole + 0x5000), Some(whole + 0x3008), "none from an unreadable page");
+    assert_eq!(rg_readable_end(whole + RG_GRAN, whole + 2 * RG_GRAN), Some(whole + RG_GRAN), "nothing there");
+    rg_set_pages(g + 3, 0);
+    assert_eq!(rg_readable_end(base, whole + RG_GRAN), None, "a mixed granule without its pages");
+    rg_set_range(g, g + 4, false, false);
+}
+
 /// The whole granules [a, a + len) lies in: readable as a whole when `rg_readable` said so for
 /// it.
 pub fn rg_span(a: u64, len: u64) -> (u64, u64) {
@@ -3659,6 +3731,21 @@ thread_local! {
     /// Whether this thread's releases leave their aliases and anonymous pages for after the
     /// table's lock (`releases_after_the_lock`), and those left.
     static RELEASES_LATER: (std::cell::Cell<bool>, std::cell::RefCell<Vec<(u64, u64, u8, bool, u64)>>) = const { (std::cell::Cell::new(false), std::cell::RefCell::new(Vec::new())) };
+}
+
+/// Before an unmap of [va, va+size) takes the memory table's lock: drops the page table entries
+/// of the section views there, so that the unmap inside the lock has none to clear (`os::
+/// drop_view_pages`). The contents stay in the sections; a reader before the unmap faults them
+/// back. GTA VI's streaming unmaps spent 17.2-18.4 s of 150 s inside the lock in that unmap
+/// ('release: view', mh4/mh5 2026-12-20), every reader of the table waiting. `DS_VIEW_PAGES_EARLY=0`:
+/// not.
+pub fn drop_view_pages_early(va: u64, size: u64) {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| env_is("DS_VIEW_PAGES_EARLY", "0")) || !crate::sections::on() {
+        return;
+    }
+    #[cfg(unix)]
+    crate::platform::os::drop_view_pages(va as usize, va.saturating_add(size) as usize);
 }
 
 /// Until the guard drops, this thread's mapping releases leave their alias references and
