@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[derive(Default)]
 pub(super) struct Footprint {
     pub keys: Vec<ImageKey>,
+    pub images: Vec<super::hal::Image>,
     pub planes: Vec<(u64, u64)>,
     // A metadata start may be known before its complete extent is available.
     pub metadata: Vec<(u64, Option<u64>)>,
@@ -43,6 +44,7 @@ impl Registry {
             || self.records.iter().any(|r| r.footprint.writes_overlap(&footprint.planes)
                 || footprint.writes_overlap(&r.footprint.planes)
                 || r.footprint.keys.iter().any(|k| footprint.keys.contains(k))
+                || r.footprint.images.iter().any(|image| footprint.images.contains(image))
                 || r.footprint.metadata.iter().any(|&(base, size)| footprint.metadata.iter().any(|&(other, len)| {
                     size.zip(len).is_none_or(|(size, len)| native_overlap(base, size, other, len))
                 }))) {
@@ -78,12 +80,19 @@ impl Reservation {
     pub(super) fn set_metadata_span(&self, base: u64, size: u64) -> Option<u64> {
         if size < 4 || base.checked_add(size).is_none() { return None; }
         let mut registry = REGISTRY.lock();
-        let record = registry.records.iter_mut().find(|r| r.id == self.0).expect("native image reservation missing");
-        let entry = record.footprint.metadata.iter_mut().find(|(at, _)| *at == base)?;
-        let size = entry.1.unwrap_or(0).max(size);
-        entry.1 = Some(size);
+        let at = registry.records.iter().position(|r| r.id == self.0)?;
+        let entry = registry.records[at].footprint.metadata.iter().position(|(start, _)| *start == base)?;
+        let size = registry.records[at].footprint.metadata[entry].1.unwrap_or(0).max(size);
+        if registry.records.iter().enumerate().any(|(i, r)| i != at && r.footprint.writes_overlap(&[(base, size)])) { return None; }
+        registry.records[at].footprint.metadata[entry].1 = Some(size);
         Some(size)
     }
+
+    pub(super) fn metadata_span(&self, base: u64) -> Option<u64> {
+        let registry = REGISTRY.lock();
+        registry.records.iter().find(|r| r.id == self.0)?.footprint.metadata.iter().find(|(start, _)| *start == base)?.1
+    }
+
 }
 
 impl Drop for Reservation {
@@ -101,6 +110,10 @@ pub(super) fn any() -> bool { COUNT.load(Ordering::Acquire) != 0 }
 
 pub(super) fn key_reserved(key: &ImageKey) -> bool {
     any() && REGISTRY.lock().records.iter().any(|r| r.footprint.keys.contains(key))
+}
+
+pub(super) fn image_reserved(image: super::hal::Image) -> bool {
+    any() && REGISTRY.lock().records.iter().any(|r| r.footprint.images.contains(&image))
 }
 
 pub(super) fn base_reserved(base: u64) -> bool {
@@ -125,7 +138,7 @@ mod tests {
 
     fn footprint(base: u64, stencil: u64) -> Footprint {
         let key = ImageKey { base, format: Format::D32_SFLOAT_S8_UINT, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
-        Footprint { keys: vec![key], planes: vec![(base, 0x4000), (stencil, 0x2000)], metadata: vec![(base + 0x10000, None)] }
+        Footprint { keys: vec![key], images: Vec::new(), planes: vec![(base, 0x4000), (stencil, 0x2000)], metadata: vec![(base + 0x10000, None)] }
     }
 
     #[test]

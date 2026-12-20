@@ -1012,21 +1012,60 @@ pub fn memo_stats_line() -> String {
     )
 }
 
+fn pinned_image(key: &ImageKey) -> bool {
+    #[cfg(target_os = "linux")]
+    { lease::key_reserved(key) }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = key; false }
+}
+
 #[cfg(target_os = "linux")]
 fn reserved_texture(t: &Tsharp) -> bool {
-    lease::any() && guest_size(t).is_none_or(|span| lease::planes_conflict(&[(t.base, span)]))
+    lease::any() && guest_size(t).map_or_else(|| lease::base_reserved(t.base), |span| lease::planes_conflict(&[(t.base, span)]))
+}
+
+/// A conservative upper span when the cache has not learned the actual T#
+/// layout. The routing owner's declared surface range remains authoritative.
+#[cfg(target_os = "linux")]
+fn key_span_bound(k: &ImageKey, plane: Option<PlaneTiling>) -> Option<u64> {
+    let layout = |sw, element| tiling::layout(sw, element, k.width, k.height, k.levels, is_compressed(k.format)).map(|l| l.size(k.layers));
+    if let Some(p) = plane { return layout(p.sw, p.elem_log2); }
+    let bytes = texel_bytes(k.format);
+    if !bytes.is_power_of_two() { return None; }
+    let elem = bytes.ilog2();
+    (0..32).filter_map(|sw| layout(sw, elem)).max()
+}
+
+#[cfg(target_os = "linux")]
+fn key_range_reserved(k: &ImageKey, known: u64) -> bool {
+    lease::key_reserved(k) || (lease::any() && {
+        let span = if known != 0 { Some(known) } else { key_span_bound(k, None) };
+        span.map_or_else(|| lease::base_reserved(k.base), |n| lease::planes_conflict(&[(k.base, n)]))
+    })
 }
 
 #[cfg(target_os = "linux")]
 fn reserved_surface(s: &Surface) -> bool {
-    lease::any() && (lease::base_reserved(s.base) || (s.stencil_base != 0 && lease::base_reserved(s.stencil_base))
-        || (s.meta != 0 && lease::buffer_writes_conflict(&[(s.meta, 4)])))
+    if !lease::any() { return false; }
+    let key = ImageKey { base: s.base, format: s.format, width: s.width, height: s.height, layers: s.layers.max(1), levels: s.levels.max(1), ty3d: s.ty3d, cube: false };
+    let overlaps = |base, plane| key_span_bound(&key, plane).map_or_else(|| lease::base_reserved(base), |span| lease::planes_conflict(&[(base, span)]));
+    lease::key_reserved(&key) || overlaps(s.base, s.planes[0])
+        || (s.stencil_base != 0 && overlaps(s.stencil_base, s.planes[1]))
+        || (s.meta != 0 && lease::buffer_writes_conflict(&[(s.meta, 4)]))
 }
 
 #[cfg(target_os = "linux")]
 fn reserved_image_access(keys: &[ImageKey]) -> bool {
-    if !lease::any() || !keys.iter().any(|k| lease::key_reserved(k) || lease::base_reserved(k.base)) { return false; }
+    if !lease::any() || !keys.iter().any(|k| key_range_reserved(k, 0)) { return false; }
     crate::error!("Vulkan cache accessed an externally owned image");
+    super::exec::lose_device();
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn reserved_image_handles(images: &[hal::Image]) -> bool {
+    if !images.iter().any(|&image| lease::image_reserved(image)) { return false; }
+    crate::error!("Vulkan copy would access an externally owned image");
     super::exec::lose_device();
     true
 }
@@ -3447,7 +3486,7 @@ fn free_left_targets(frame: u64) {
         // size's set (~1.1 GB) kept when left, and a 1080p set left for 2160 kept for being
         // 2160's half.)
         let sizes: Vec<(u32, u32)> = left_sizes(w, h).to_vec();
-        let of_size = |k: &ImageKey, i: &Image| i.gpu_written && sizes.contains(&(k.width, k.height)) && !displays.contains(&k.base);
+        let of_size = |k: &ImageKey, i: &Image| !pinned_image(k) && i.gpu_written && sizes.contains(&(k.width, k.height)) && !displays.contains(&k.base);
         let left = |i: &Image| i.used.get() + LEFT_RECENT >= at && i.used.get() <= at + LEFT_PULSE;
         let (mut keys, mut kept) = (Vec::new(), 0usize);
         for (k, i) in im.map.iter() {
@@ -5599,6 +5638,7 @@ fn reserve_native_images(im: &Images, color: Option<(ImageKey, u64)>, sampled: &
         footprint.planes.extend(d.request.guest_ranges());
     }
     for key in &footprint.keys {
+        footprint.images.push(im.map.get(key)?.image);
         if let Some(&(meta, _)) = im.meta_now.get(key).filter(|(meta, _)| *meta != 0) {
             if !footprint.metadata.iter().any(|(at, _)| *at == meta) {
                 footprint.metadata.push((meta, None));
@@ -6481,7 +6521,8 @@ impl Export {
             let Some(effective) = self.data.reservation.as_ref().and_then(|r| r.set_metadata_span(s.meta, size)) else { return false };
             if crate::mem::repaged_since(s.meta, s.meta.saturating_add(effective), self.repage) { return false; }
             effective
-        } else { 4 };
+        } else { self.data.reservation.as_ref().and_then(|r| r.metadata_span(s.meta)).unwrap_or(4) };
+        if crate::mem::repaged_since(s.meta, s.meta.saturating_add(span), self.repage) { return false; }
         self.data.dcc_meta = Some((s.meta, span));
         true
     }
@@ -6492,6 +6533,8 @@ impl Export {
     /// including presentation, from admission through completion. Any image use
     /// during this handoff must be proved disjoint from the reservation before
     /// recording. Guest mapping exclusion is still required for all leased ranges.
+    /// Serialize the preflight with image reservation acquisition, and never wait
+    /// for a retire notification while holding IMAGES or a lock it needs.
     pub unsafe fn detach(self) -> DetachedExport {
         let Export { mut data, cache } = self;
         data.guarded = false;
@@ -9123,7 +9166,7 @@ impl Images {
         let mut imgs: Vec<(hal::Image, ImageKey, u64)> = self
             .map
             .values()
-            .filter(|i| i.gpu_written && !is_depth(i.key.format))
+            .filter(|i| !pinned_image(&i.key) && i.gpu_written && !is_depth(i.key.format))
             .filter(|i| {
                 matches!(
                     i.key.format,
@@ -9190,7 +9233,7 @@ impl Images {
     /// of the first channel per layer/slice; BC1 textures: each layer's mean
     /// endpoint color and share of all-zero blocks (diagnosis: `imgstat`).
     pub fn stats_at(&mut self, base: u64) -> Vec<String> {
-        let imgs: Vec<(hal::Image, ImageKey)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key)).collect();
+        let imgs: Vec<(hal::Image, ImageKey)> = self.map.values().filter(|i| i.key.base == base && !pinned_image(&i.key)).map(|i| (i.image, i.key)).collect();
         let mut out = Vec::new();
         for (image, k) in imgs {
             let bpp = texel_bytes(k.format) as u64;
@@ -9333,7 +9376,7 @@ impl Images {
     /// mips) with one color value (diagnosis: `fillimg`; experiments with
     /// GPU-written inputs). Returns how many images.
     pub fn fill_at(&mut self, base: u64, value: f32) -> usize {
-        let imgs: Vec<(hal::Image, ImageKey)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key)).collect();
+        let imgs: Vec<(hal::Image, ImageKey)> = self.map.values().filter(|i| i.key.base == base && !pinned_image(&i.key)).map(|i| (i.image, i.key)).collect();
         for (image, k) in &imgs {
             if is_depth(k.format) {
                 continue;
@@ -9367,7 +9410,7 @@ impl Images {
     pub fn force_reupload(&mut self, base: Option<u64>) -> usize {
         let mut n = 0;
         for img in self.map.values() {
-            if img.gpu_written || base.is_some_and(|b| b != img.key.base) {
+            if pinned_image(&img.key) || img.gpu_written || base.is_some_and(|b| b != img.key.base) {
                 continue;
             }
             if let Some(region) = img.source {
@@ -9486,7 +9529,7 @@ impl Images {
     /// Zero-fills every cached image at guest address `base` (diagnosis:
     /// `clearimg` control command); returns how many.
     pub fn clear_at(&mut self, base: u64) -> usize {
-        let images: Vec<(hal::Image, hal::Format)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key.format)).collect();
+        let images: Vec<(hal::Image, hal::Format)> = self.map.values().filter(|i| i.key.base == base && !pinned_image(&i.key)).map(|i| (i.image, i.key.format)).collect();
         for &(image, format) in &images {
             self.one_shot(|cmd| {
                 let range = hal::Subresources { aspects: aspects(format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
@@ -10908,7 +10951,11 @@ impl Images {
     }
 
     pub fn take_block_copies(&mut self, keys: &[ImageKey]) -> Vec<BlockCopy> {
+        #[cfg(target_os = "linux")]
+        if reserved_image_access(keys) { return Vec::new(); }
         let out = self.block_copies(keys);
+        #[cfg(target_os = "linux")]
+        if out.iter().any(|c| reserved_image_handles(&[c.src, c.dst]) || c.tail.as_ref().is_some_and(|(image, _)| reserved_image_handles(&[*image]))) { return Vec::new(); }
         // (GPU work writes a texture without its top level (`TOP_OUT`) there: these copies go to
         // the image as it is, the levels it holds; it is made again whole at its next use, whose
         // block copies then write that level too.)
@@ -10940,6 +10987,8 @@ impl Images {
     fn place_of(&mut self, k: &ImageKey, storage: bool) -> Option<(ImageKey, hal::Image)> {
         if let Some(&p) = self.placed.get(k) {
             if self.map.get(&p.0).is_some_and(|d| d.image == p.1) {
+                #[cfg(target_os = "linux")]
+                if reserved_image_handles(&[p.1]) { return None; }
                 return Some(p);
             }
             crate::warn!("images: {:#x} {}x{}: the texture its blocks were stored in is gone", k.base, k.width, k.height);
@@ -10959,6 +11008,8 @@ impl Images {
             return None;
         }
         let p = (c.into, c.image);
+        #[cfg(target_os = "linux")]
+        if reserved_image_handles(&[p.1]) { return None; }
         self.copied.remove(k);
         self.placed.insert(*k, p);
         self.place_changed(k);
@@ -10978,6 +11029,12 @@ impl Images {
     /// Block view `k` has an image of its own again; `keep`: with the blocks stored so far (else the
     /// caller replaces all of it).
     fn unplace(&mut self, k: &ImageKey, keep: bool, why: &str) {
+        #[cfg(target_os = "linux")]
+        if lease::key_reserved(k) || self.placed.get(k).is_some_and(|(into, _)| lease::key_reserved(into)) {
+            crate::error!("Vulkan alias change reaches externally owned image");
+            super::exec::lose_device();
+            return;
+        }
         self.copied.remove(k);
         let Some((into, src)) = self.placed.remove(k) else { return };
         self.place_changed(k);
@@ -10985,6 +11042,8 @@ impl Images {
             crate::info!("images: {:#x} {}x{} {:?}: an image of its own again ({why})", k.base, k.width, k.height, k.format);
         }
         let Some(dst) = self.map.get(k).map(|i| i.image).filter(|_| keep) else { return };
+        #[cfg(target_os = "linux")]
+        if reserved_image_handles(&[src, dst]) { return; }
         self.one_shot(|cmd| {
             let cmd = hal::Cmd::raw(cmd);
             let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
@@ -11103,11 +11162,15 @@ impl Images {
             return None;
         }
         let copy = DepthCopy { key: d.key, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: d.key.layers.min(feed.layers).max(1), texel: if feed.format == hal::Format::R32_SFLOAT { 4 } else { 2 }, convert: feed.format == hal::Format::R16_UNORM && d.key.format == hal::Format::D32_SFLOAT_S8_UINT, seq: f.write_gen };
+        #[cfg(target_os = "linux")]
+        if reserved_image_handles(&[copy.src, copy.dst]) { return None; }
         Some((copy, pending.is_some()))
     }
 
     /// `depth_copy_back` of `feed` is being made: the depth image holds nothing older than it.
     pub fn depth_copied_back(&mut self, c: &DepthCopy) {
+        #[cfg(target_os = "linux")]
+        if reserved_image_handles(&[c.src, c.dst]) { return; }
         if let Some(i) = self.map.get_mut(&c.key) {
             i.block_gen = i.block_gen.max(c.seq);
         }
@@ -11115,7 +11178,11 @@ impl Images {
     }
 
     pub fn take_depth_copies(&mut self, keys: &[ImageKey]) -> Vec<DepthCopy> {
+        #[cfg(target_os = "linux")]
+        if reserved_image_access(keys) { return Vec::new(); }
         let out = self.depth_copies(keys);
+        #[cfg(target_os = "linux")]
+        if out.iter().any(|c| reserved_image_handles(&[c.src, c.dst])) { return Vec::new(); }
         for c in &out {
             if traced_image(c.key.base) {
                 trace_image_event(&c.key, format_args!("depth copy into it"));
@@ -11864,7 +11931,7 @@ impl Images {
         let timed = || holds_on().then(std::time::Instant::now);
         if let Some((k, how)) = self.lookup(&key, storage) {
             #[cfg(target_os = "linux")]
-            if lease::key_reserved(&k) {
+            if key_range_reserved(&k, self.map.get(&k).map_or(0, |i| i.span)) {
                 super::exec::lose_device();
                 return Err("texture alias reserved by native image work".into());
             }
@@ -12150,6 +12217,8 @@ impl Images {
     /// stored). Empty when an image over the range has no known span. Every
     /// image is looked at, as `fill_covered` does.
     pub fn gpu_written_spans(&self, base: u64, len: u64) -> Vec<(u64, u64)> {
+        #[cfg(target_os = "linux")]
+        if native_image_buffer_writes_conflict(&[(base, len)]) { return Vec::new(); }
         const FILL_FRESH: u64 = 8;
         let mut plus: Vec<(u64, u64)> = Vec::new();
         let mut minus: Vec<(u64, u64)> = Vec::new();
@@ -12209,6 +12278,12 @@ impl Images {
 
     /// (Depth surfaces are cleared by the plane: `plane_fills`.)
     pub fn zero_filled(&mut self, base: u64, len: u64) -> Vec<(hal::Image, hal::Format)> {
+        #[cfg(target_os = "linux")]
+        if native_image_buffer_writes_conflict(&[(base, len)]) {
+            crate::error!("Vulkan fill aliases an externally owned image");
+            super::exec::lose_device();
+            return Vec::new();
+        }
         let mut out = Vec::new();
         if len == 0 || self.owned.is_empty() {
             return out;
@@ -12244,6 +12319,12 @@ impl Images {
     /// value it stores in the batch that records the fill (`Planes::fills`); with each, the
     /// image if all its depth is replaced (an overwrite noted before needs no reload).
     pub fn plane_fills(&self, base: u64, len: u64, v: u32) -> Vec<(Option<ImageKey>, ImageClear)> {
+        #[cfg(target_os = "linux")]
+        if native_image_buffer_writes_conflict(&[(base, len)]) {
+            crate::error!("Vulkan fill aliases an externally owned image");
+            super::exec::lose_device();
+            return Vec::new();
+        }
         let fills = self.planes.fills(base, len, v);
         fills.iter().filter_map(|f| Some((f.whole_depth().then_some(f.key), ImageClear::of_plane(self.map.get(&f.key)?.image, f)))).collect()
     }
@@ -12422,7 +12503,7 @@ impl Images {
             .map
             .iter()
             .filter(|(k, i)| {
-                !i.gpu_written
+                !pinned_image(k) && !i.gpu_written
                     && i.gpu_parts.is_empty()
                     && i.source.is_some()
                     && !i.overwritten
@@ -12602,7 +12683,7 @@ impl Images {
         let mut v: Vec<(u64, u64, &ImageKey, &Image)> = self
             .map
             .iter()
-            .filter(|(_, i)| i.gpu_written)
+            .filter(|(k, i)| !pinned_image(k) && i.gpu_written)
             .map(|(k, i)| (k.base, k.base + if i.span > 0 { i.span } else { i.bytes.max(1) }, k, i))
             .collect();
         if v.len() < 2 {
@@ -12637,7 +12718,7 @@ impl Images {
         let mut cands: Vec<(u64, ImageKey)> = self
             .map
             .iter()
-            .filter(|(k, i)| !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && frame.saturating_sub(i.used.get()) >= age && (!system || <hal::B as hal::Backend>::in_system(&i.mem)))
+            .filter(|(k, i)| !pinned_image(k) && !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && frame.saturating_sub(i.used.get()) >= age && (!system || <hal::B as hal::Backend>::in_system(&i.mem)))
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
         cands.sort_unstable_by_key(|c| c.0);
@@ -12662,7 +12743,7 @@ impl Images {
         let mut cands: Vec<(u64, ImageKey)> = self
             .map
             .iter()
-            .filter(|(k, i)| !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && !<hal::B as hal::Backend>::in_system(&i.mem) && frame.saturating_sub(i.used.get()) >= ROOM_AGE && !(own && in_slab(&i.mem)))
+            .filter(|(k, i)| !pinned_image(k) && !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && !<hal::B as hal::Backend>::in_system(&i.mem) && frame.saturating_sub(i.used.get()) >= ROOM_AGE && !(own && in_slab(&i.mem)))
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
         cands.sort_unstable_by_key(|c| c.0);
@@ -12692,7 +12773,7 @@ impl Images {
         let mut cands: Vec<(u64, ImageKey)> = self
             .map
             .iter()
-            .filter(|(_, i)| !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !<hal::B as hal::Backend>::in_system(&i.mem) && demote { short } else { age })
+            .filter(|(k, i)| !pinned_image(k) && !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !<hal::B as hal::Backend>::in_system(&i.mem) && demote { short } else { age })
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
         let superseded = self.superseded(frame);
@@ -12786,6 +12867,8 @@ impl Images {
     /// zero fill of the range then need not store into guest memory (`tune
     /// fill_skip`), whose bytes such images do not keep current anyway.
     pub fn fill_covered(&self, base: u64, len: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        if native_image_buffer_writes_conflict(&[(base, len)]) { return false; }
         if len == 0 || self.owned.is_empty() {
             return false;
         }
@@ -13303,6 +13386,7 @@ impl Images {
         for _ in 0..max.min(n) {
             self.scrub_at = (self.scrub_at + 1) % n;
             let Some(img) = self.map.get(&self.scrub_keys[self.scrub_at]) else { continue };
+            if pinned_image(&img.key) { continue; }
             let (false, Some(region)) = (img.gpu_written, img.source) else { continue };
             if super::track::is_dirty(region) {
                 continue;
@@ -13779,7 +13863,7 @@ impl Images {
     /// (texels row by row), for `atprobe`'s per-frame dumps.
     pub fn dump_region(&mut self, base: u64, layer: u32, u: f32, v: f32, w: u32, h: u32) -> Option<Vec<u8>> {
         use hal::Format as F;
-        let i = self.map.values().filter(|i| i.key.base == base && i.gpu_written && !i.key.ty3d && layer < i.key.layers.max(1)).max_by_key(|i| i.used.get())?;
+        let i = self.map.values().filter(|i| i.key.base == base && !pinned_image(&i.key) && i.gpu_written && !i.key.ty3d && layer < i.key.layers.max(1)).max_by_key(|i| i.used.get())?;
         let k = i.key;
         if !matches!(k.format, F::R32_UINT | F::R32_SFLOAT | F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::A2B10G10R10_UNORM_PACK32 | F::B10G11R11_UFLOAT_PACK32) {
             return None;
@@ -13833,7 +13917,7 @@ impl Images {
         // (Each of the first 16 layers of a layered image: `layer` the eighth field.)
         let mut picks: Vec<(ImageKey, hal::Image, u32, u32, u32, u32, u64, (u64, usize, u8), u32)> = Vec::new();
         let mut size = 0u64;
-        let mut keys: Vec<&Image> = self.map.values().filter(|i| i.gpu_written && !i.key.ty3d && frame.saturating_sub(i.used.get()) <= 1).collect();
+        let mut keys: Vec<&Image> = self.map.values().filter(|i| !pinned_image(&i.key) && i.gpu_written && !i.key.ty3d && frame.saturating_sub(i.used.get()) <= 1).collect();
         keys.sort_by_key(|i| (i.key.base, i.key.format.as_raw(), i.key.width));
         for i in keys {
             let k = i.key;
@@ -13919,11 +14003,17 @@ impl Images {
         let area = |i: &&Image| i.key.width as u64 * i.key.height as u64;
         size.and_then(|(w, h)| at().filter(|i| (i.key.width, i.key.height) == (w, h)).max_by_key(area))
             .or_else(|| at().max_by_key(area))
-            .map(|i| {
+            .and_then(|i| {
+                #[cfg(target_os = "linux")]
+                if key_range_reserved(&i.key, i.span) {
+                    crate::error!("presentation reached an externally owned image");
+                    super::exec::lose_device();
+                    return None;
+                }
                 // Presented: in use even when not rendered again (a static
                 // screen flipped as it is), so never evicted meanwhile.
                 i.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
-                (i.image, i.key.format, i.key.width, i.key.height)
+                Some((i.image, i.key.format, i.key.width, i.key.height))
             })
     }
 
@@ -13938,6 +14028,8 @@ impl Images {
     /// One texel at (x, y) of mip 0 / layer 0 of one aspect, in the layout
     /// of `read_back_aspect` (pixel watches of frame captures).
     pub fn read_back_texel(&mut self, image: hal::Image, format: hal::Format, aspect: hal::Aspects, x: u32, y: u32) -> Result<Vec<u8>, String> {
+        #[cfg(target_os = "linux")]
+        if lease::image_reserved(image) { return Err("readback deferred by native image lease".into()); }
         let bpp = if aspect == hal::Aspects::STENCIL {
             1
         } else if aspect == hal::Aspects::DEPTH {
@@ -13979,6 +14071,8 @@ impl Images {
     /// Readback of consecutive array layers, or a whole 3D mip (depth > 1).
     #[allow(clippy::too_many_arguments)]
     fn read_back_slice(&mut self, image: hal::Image, format: hal::Format, aspect: hal::Aspects, width: u32, height: u32, level: u32, layer: u32, depth: u32, layers: u32) -> Result<Vec<u8>, String> {
+        #[cfg(target_os = "linux")]
+        if lease::image_reserved(image) { return Err("readback deferred by native image lease".into()); }
         let bpp = if aspect == hal::Aspects::STENCIL {
             1
         } else if aspect == hal::Aspects::DEPTH {
@@ -14005,7 +14099,7 @@ impl Images {
     /// The cached 2D color images at `base`, each read back as it is (mip 0, layer 0; blocks of
     /// a compressed one): a name of its size and format, its raw data (frame captures: an atlas written through one view and sampled through another).
     pub fn raw_incarnations(&mut self, base: u64) -> Vec<(String, Vec<u8>)> {
-        let found: Vec<(ImageKey, hal::Image)> = self.map.iter().filter(|(k, _)| k.base == base && !k.ty3d && !is_depth(k.format)).map(|(k, i)| (*k, i.image)).collect();
+        let found: Vec<(ImageKey, hal::Image)> = self.map.iter().filter(|(k, _)| k.base == base && !pinned_image(k) && !k.ty3d && !is_depth(k.format)).map(|(k, i)| (*k, i.image)).collect();
         let mut out = Vec::new();
         for (k, image) in found {
             let bytes = texel_bytes(k.format) as u64;
@@ -14040,6 +14134,8 @@ impl Images {
         let key = if attachment {
             if self.map.contains_key(&wanted) { Some(wanted) } else { self.alias(&wanted, false) }
         } else { self.lookup(&wanted, storage).map(|(k, _)| k) }.ok_or("no cached image (not created/uploaded yet)")?;
+        #[cfg(target_os = "linux")]
+        if key_range_reserved(&key, self.map[&key].span) { return Err("image reserved by native work".into()); }
         if level >= key.levels || (!key.ty3d && slice >= key.layers) { return Err("subresource outside cached image".into()); }
         let (w, h) = ((key.width >> level).max(1), (key.height >> level).max(1));
         let depth = if key.ty3d { (key.layers >> level).max(1) } else { 1 };
@@ -14056,6 +14152,8 @@ impl Images {
     /// base mip (layer 0), as the GPU holds it (frame captures; compare with
     /// the guest data).
     pub fn gpu_zero_stats(&mut self, t: &Tsharp) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if reserved_texture(t) { return None; }
         let (k, _) = self.lookup(&Self::key_of(t)?, false)?;
         if k.ty3d || is_depth(k.format) {
             return None;
@@ -14159,6 +14257,7 @@ impl Images {
     /// block at the base: elements that differ from the guest block), next
     /// to where the layout puts each tail mip ("" without such a view).
     fn tail_view_report(&mut self, k: &ImageKey, t: &Tsharp) -> String {
+        if pinned_image(k) { return "image reserved by native work".into(); }
         let Some(el) = elem_log2(t.format) else { return String::new() };
         let Some(lay) = tiling::layout(t.sw_mode, el, k.width, k.height, k.levels, true) else { return String::new() };
         let bytes = texel_bytes(k.format);
@@ -14223,6 +14322,7 @@ impl Images {
     /// One mip (layer 0) of a cached image read back and compared with the
     /// guest data detiled now (frame captures): (differing elements, all).
     fn mip_vs_guest(&mut self, image: hal::Image, k: &ImageKey, t: &Tsharp, mip: u32) -> Option<(usize, usize)> {
+        if pinned_image(k) { return None; }
         let el = elem_log2(t.format)?;
         let lay = tiling::layout(t.sw_mode, el, k.width, k.height, k.levels, is_block(t.format))?;
         let m = lay.mips.get(mip as usize)?;
@@ -14358,7 +14458,7 @@ impl Images {
     }
 
     fn dump_targets_inner(&mut self, dir: &std::path::Path, bases: Option<&std::collections::BTreeSet<u64>>) -> usize {
-        let selected = |i: &&Image| i.gpu_written && bases.is_none_or(|b| b.contains(&i.key.base));
+        let selected = |i: &&Image| !pinned_image(&i.key) && i.gpu_written && bases.is_none_or(|b| b.contains(&i.key.base));
         let mut keys: Vec<ImageKey> = self.map.values().filter(selected).filter(|i| !is_depth(i.key.format)).map(|i| i.key).collect();
         keys.sort_by_key(|k| (k.base, k.format.as_raw()));
         let _ = std::fs::create_dir_all(dir);
