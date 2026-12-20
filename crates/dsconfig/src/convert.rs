@@ -509,6 +509,10 @@ mod tests {
         let src = Source::open(&pkg).unwrap();
         assert!(matches!(&src, Source::Zar { archive, base } if archive.is_pkg() && base.is_empty()));
         assert!(convertible(&src));
+        let layout = zar::inspect(&pkg).unwrap();
+        assert_eq!(layout.kind, zar::LayoutKind::Package);
+        assert!(!layout.matches_preferred);
+        assert_eq!(layout.files, src.files_under("").len() as u64);
         let out = zar_beside(&pkg);
         assert_eq!(out, d.join("Synthetic-TEST00001.zar"));
         let seen = AtomicU64::new(0);

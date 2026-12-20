@@ -189,10 +189,10 @@ impl App {
                 rows.push(Row::info("Archive", "Up to date"));
             } else {
                 let kind = match layout.kind {
-                    dsconfig::zar::LayoutKind::Folder => "folder",
-                    dsconfig::zar::LayoutKind::Package => ".pkg",
-                    dsconfig::zar::LayoutKind::ZarV1 => "v1 zstd",
-                    dsconfig::zar::LayoutKind::ZarV2 => "v2 profile",
+                    dsconfig::zar::LayoutKind::Folder => "folder".to_string(),
+                    dsconfig::zar::LayoutKind::Package => ".pkg".to_string(),
+                    dsconfig::zar::LayoutKind::ZarV1 => "v1 zstd".to_string(),
+                    dsconfig::zar::LayoutKind::ZarV2 => layout.profile.map_or("v2 unversioned".into(), |p| format!("v2 profile {p}")),
                 };
                 rows.push(Row::info("Archive", format!("Can be optimised ({kind} → preferred v2)")));
                 rows.push(Row::action("convert", "Optimise").enabled(ok && owned));

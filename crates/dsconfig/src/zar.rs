@@ -16,8 +16,8 @@
 //! name offset (0x7FFFFFFF for the root) with the top bit set for a file; for a file its offset
 //! in the data and its size, 48 bits each (the size's top 16 bits in the last word's upper half,
 //! the offset's in its lower half); for a directory its first child's index and its child
-//! count, the children sorted by name with ASCII letters folded to lower case. Then two empty
-//! meta sections (v2 may store a PriSm5 profile marker in meta data). Last a 144-byte footer: the six sections' offsets and sizes (data, offset
+//! count, the children sorted by name with ASCII letters folded to lower case. Then two
+//! meta sections (empty in v1; v2 may store a PriSm5 profile marker in meta data). Last a 144-byte footer: the six sections' offsets and sizes (data, offset
 //! records, names, tree, meta directory, meta data), the SHA-256 of the whole file with this
 //! hash zeroed, the file's size, the version 0x61BF3A01 or 0x61BF3A02 and the magic 0x169F52D6.
 
