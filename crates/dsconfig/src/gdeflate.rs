@@ -331,27 +331,6 @@ fn compressed(
     let mut pending = 0u32;
     let mut lane = 0usize;
     loop {
-        // Four independent lane lookups can execute together. For literal
-        // groups, consume/refill in the original lane order but publish all
-        // four output bytes with one checked store. A group containing a
-        // match, end marker or invalid symbol follows the ordinary path.
-        if lane & 3 == 0 && pending & (15u32 << lane) == 0 {
-            let entries: [u32; 4] =
-                std::array::from_fn(|i| lit[r.bits[lane + i] as usize & lit_mask]);
-            let combined = entries[0] | entries[1] | entries[2] | entries[3];
-            if combined & (MATCH | 0xff00) == 0
-                && entries.iter().all(|&e| e != 0)
-                && out.len() - position >= 4
-            {
-                for (i, entry) in entries.into_iter().enumerate() {
-                    r.consume_token(lane + i, ((entry >> 16) & 31) as u8)?;
-                }
-                out[position..position + 4].copy_from_slice(&entries.map(|e| e as u8));
-                position += 4;
-                lane = (lane + 4) & (LANES - 1);
-                continue;
-            }
-        }
         let bit = 1u32 << lane;
         if pending & bit != 0 {
             let range = ranges[lane];
