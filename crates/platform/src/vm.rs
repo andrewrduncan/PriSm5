@@ -163,3 +163,64 @@ pub fn query(a: u64, #[cfg(unix)] protection_span: impl FnOnce(u64, u64) -> (u64
 pub fn split_view(base: u64, at: u64, end: u64) -> bool {
     crate::os::split_section_view(base as usize, at as usize, end as usize)
 }
+
+/// Whether every page of [a, a+len) is committed and readable now (operating
+/// system query; takes none of our locks).
+pub fn os_readable(a: u64, len: u64, query: impl Fn(u64) -> Option<Region>, hosted_armed: impl Fn(u64) -> bool) -> bool {
+    use crate::os::Win32::System::Memory::{MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+    let end = a.saturating_add(len.max(1));
+    let mut p = a;
+    while p < end {
+        let Some(mbi) = query(p as u64) else {
+            return false;
+        };
+        if mbi.state != MEM_COMMIT || mbi.protect == 0 || mbi.protect & PAGE_GUARD != 0 {
+            return false;
+        }
+        let next = mbi.base + mbi.size;
+        if next <= p {
+            return false;
+        }
+        // (No-access pages armed through the host read as readable: an
+        // access is answered there, or waits for the page's words when it is
+        // held: `hosted::hold`.)
+        if mbi.protect & PAGE_NOACCESS != 0 && !(p & !4095..next.min(end)).step_by(4096).all(|page| hosted_armed(page)) {
+            return false;
+        }
+        p = next;
+    }
+    true
+}
+
+/// The operating system's regions over [a, a+len): one clause each
+/// (state, protection, type), at most `max` (diagnostics of failed imports).
+pub fn os_regions(a: u64, len: u64, max: usize, query: impl Fn(u64) -> Option<Region>) -> String {
+    let end = a.saturating_add(len.max(1));
+    let mut p = a;
+    let mut out = Vec::new();
+    while p < end && out.len() < max {
+        let Some(mbi) = query(p as u64) else {
+            out.push(format!("{p:#x}: query failed"));
+            break;
+        };
+        let next = (mbi.base + mbi.size).min(end);
+        let state = match mbi.state {
+            0x1000 => "commit",
+            0x2000 => "reserve",
+            0x10000 => "free",
+            _ => "?",
+        };
+        let ty = match mbi.kind {
+            0x20000 => "private",
+            0x40000 => "mapped",
+            0x1000000 => "image",
+            _ => "-",
+        };
+        out.push(format!("{p:#x}+{:#x} {state} prot {:#x} {ty}", next - p, mbi.protect));
+        if next <= p {
+            break;
+        }
+        p = next;
+    }
+    out.join(", ")
+}

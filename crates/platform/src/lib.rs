@@ -43,3 +43,12 @@ pub mod stack;
 #[cfg(windows)]
 #[path = "stack_windows.rs"]
 pub mod stack;
+
+pub mod readability;
+pub mod memlock;
+
+#[cfg(target_os = "linux")]
+#[path = "write_watch_linux.rs"]
+pub mod write_watch;
+
+pub mod legacy_memory;
