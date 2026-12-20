@@ -1,5 +1,5 @@
 //! Runtime compatibility facade for the platform's host memory emulation.
-//! These three hooks leave write-watch/fault handling and physical-memory ownership in runtime
+//! These hooks leave write-watch/fault handling and protection overlays in runtime
 //! until the corresponding M3 guest memory move.
 
 #![allow(non_snake_case)]
@@ -17,13 +17,6 @@ pub unsafe fn VirtualAlloc2(process: HANDLE, address: *const c_void, size: usize
 
 pub unsafe fn VirtualQuery(address: *const c_void, out: *mut MEMORY_BASIC_INFORMATION, size: usize) -> usize {
     unsafe { ::platform::os::VirtualQuery(address, out, size, crate::gpu::resident::linux_protection_span) }
-}
-
-pub fn section_pieces(a: usize, n: usize) -> Option<Vec<SectionPiece>> {
-    if let Some((fd, off)) = crate::sections::dmem_view_piece(a as u64, n as u64) {
-        return Some(vec![SectionPiece { fd, off, len: n as u64 }]);
-    }
-    ::platform::os::section_pieces(a, n)
 }
 
 #[allow(non_snake_case)]

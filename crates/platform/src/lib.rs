@@ -15,3 +15,5 @@ pub mod os {
     pub use windows_sys::*;
 }
 pub mod vm;
+pub mod guestmem;
+pub mod sections;

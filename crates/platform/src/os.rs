@@ -595,6 +595,9 @@ pub struct SectionPiece {
 /// The section pieces behind `a..a+n`, in address order, adjacent pieces of one
 /// file merged; `None` when any page of it is not a mapped section view.
 pub fn section_pieces(a: usize, n: usize) -> Option<Vec<SectionPiece>> {
+    if let Some((fd, off)) = crate::sections::dmem_view_piece(a as u64, n as u64) {
+        return Some(vec![SectionPiece { fd, off, len: n as u64 }]);
+    }
     let maps = MAPS.lock();
     let end = a.checked_add(n)?;
     let mut out: Vec<SectionPiece> = Vec::new();

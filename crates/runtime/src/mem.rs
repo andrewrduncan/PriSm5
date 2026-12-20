@@ -36,8 +36,8 @@ use crate::platform::guestvm as vm;
 // base does not launch (tested 2026-12-11). The remedy left is at run time: switch to a stack of
 // our own and unmap the original after copying argv and the environment. Deferred until a title
 // needs it on the Mac.
-pub const GUEST_BASE: u64 = 0x3_0000_0000; // 12 GiB
-pub const GUEST_END: u64 = 0x800_0000_0000; // 8 TiB (the title reserves ~1 TiB for virtual textures)
+pub use ::platform::guestmem::GUEST_BASE;
+pub use ::platform::guestmem::GUEST_END;
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub const MODULE_BASE: u64 = 0x8_0000_0000; // eboot image base (matches reference loaders)
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -67,7 +67,7 @@ pub const TITLE_END: u64 = INTERNAL_BASE;
 pub const PAGE: u64 = 0x4000; // PS5 page size
 /// Direct memory available to the title: PS5 game memory of 13.5 GiB minus the
 /// default 1 GiB flexible budget (values from public reverse engineering, unconfirmed).
-pub const DMEM_SIZE: u64 = 12800 << 20;
+pub use ::platform::guestmem::DMEM_SIZE;
 
 pub const PROT_CPU_READ: u32 = 0x1;
 pub const PROT_CPU_WRITE: u32 = 0x2;
