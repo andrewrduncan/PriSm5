@@ -4,6 +4,8 @@
 pub mod clocks;
 pub mod defer;
 pub mod hostmem;
+#[cfg(target_os = "linux")]
+pub mod image_export;
 pub mod markers;
 pub mod framewatch;
 pub mod pbin;
@@ -74,6 +76,8 @@ pub struct Ctx {
     /// VK_KHR_external_memory_fd with VK_EXT_external_memory_dma_buf (Linux, `hostmem::dmabuf`).
     #[cfg(target_os = "linux")]
     pub ext_fd: Option<ash::khr::external_memory_fd::Device>,
+    #[cfg(target_os = "linux")]
+    pub image_export: bool,
     /// Markers read back after a device loss (DS_GPU_CHECKPOINTS=1, `markers`).
     pub checkpoints: Option<markers::Markers>,
     /// VK_AMD_buffer_marker: a word written when the work before it has ended, holding nothing
@@ -685,6 +689,8 @@ fn init_inner() -> Result<(), String> {
         // driver may not turn into exclusive mode (`present`); HDR metadata for HDR10 output.
         let dev_exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
         let dev_has = |n: &CStr| dev_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
+        #[cfg(target_os = "linux")]
+        let image_export = image_export::device_extensions(&instance, pdev, props.vendor_id, &dev_has, &mut dexts);
         let has_fse = cfg!(windows) && surface_caps2 && dev_has(ash::ext::full_screen_exclusive::NAME) && std::env::var("DS_NO_FSE").is_err();
         if has_fse {
             dexts.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
@@ -1558,7 +1564,12 @@ fn init_inner() -> Result<(), String> {
         };
         let batches = {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(|e| format!("batch timeline semaphore: {e}"))?
+            let ci = vk::SemaphoreCreateInfo::default().push_next(&mut tci);
+            #[cfg(target_os = "linux")]
+            let mut external = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+            #[cfg(target_os = "linux")]
+            let ci = if image_export { ci.push_next(&mut external) } else { ci };
+            device.create_semaphore(&ci, None).map_err(|e| format!("batch timeline semaphore: {e}"))?
         };
         let cpu_done = {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
@@ -1584,7 +1595,9 @@ fn init_inner() -> Result<(), String> {
             ext_host: host_import.then(|| ash::ext::external_memory_host::Device::new(&instance, &device)),
             hostmem: hostmem_on,
             #[cfg(target_os = "linux")]
-            ext_fd: hostmem_on.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device)),
+            ext_fd: (hostmem_on || image_export).then(|| ash::khr::external_memory_fd::Device::new(&instance, &device)),
+            #[cfg(target_os = "linux")]
+            image_export,
             checkpoints: if ckpt_nv {
                 Some(markers::Markers::Nv(ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)))
             } else {
