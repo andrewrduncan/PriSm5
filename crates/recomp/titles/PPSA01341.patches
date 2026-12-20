@@ -114,3 +114,34 @@ at 0xde85db
 expect 7 0xa7e4cfea432e97d5
 handler dispmode::hook_ui_canvas
 why the UI is laid out on a 3840x2160 canvas in modes 3-5
+
+# The system libc the title ships (sce_module/libc.prx): its block fills and copies. Each store
+# of guest code is translated behind a store barrier (x86's store order; Apple's TSO mode is
+# Rosetta's alone), which makes a 64-byte fill loop four barriers and four stores. Inside these
+# functions the order of their own stores is no one's to see (C gives a fill or copy no order),
+# and a store after them still has its barrier, ordering all of theirs before it. The title's
+# audio mixer spends ~19% of its thread in memset and runs dry without this.
+
+[libc: memset]
+module libc.prx
+kind relaxed
+at 0x10710
+end 0x1088f
+expect 383 0x317fc93e3fe26b81
+why memset's fill loop stores in no order anyone can see
+
+[libc: bcopy, memmove, memcpy]
+module libc.prx
+kind relaxed
+at 0x3b80
+end 0x44c5
+expect 2373 0x3f09877d84de215b
+why the block copies store in no order anyone can see
+
+[libc: bzero]
+module libc.prx
+kind relaxed
+at 0x6fa40
+end 0x6faa4
+expect 100 0x07cc19682d3b058b
+why bzero's fill stores in no order anyone can see

@@ -901,6 +901,7 @@ sysv! {
     }
     /// (The push blocks past the title's depth and the PC's slack, `slack`.)
     fn sceAudioOut2ContextPush(ctx: u32, blocking: u32) -> i32 {
+        audio_thread_qos();
         let Some((n, depth, stream)) = CONTEXTS.lock().get_or_insert_with(HashMap::new).get_mut(&ctx).map(|c| {
             c.pushes += 1;
             // (Diagnostics: the queue this push found and the gap since the last one; a push
@@ -1253,5 +1254,31 @@ mod speaker_array_tests {
         assert_eq!(super::speaker_array_bytes(8), 0x300);
         assert!(super::speaker_array_bytes(0) >= 0x100);
         assert_eq!(super::speaker_array_bytes(32) % 0x100, 0);
+    }
+}
+
+/// The thread that pushes the title's audio runs its mixer (and the decodes and convolutions it
+/// starts) with a deadline every grain. The console schedules it ahead of the title's other
+/// threads; macOS, given no class for it, may run it on an efficiency core behind them, and the
+/// stream runs dry. Each pushing thread asks once for the user-interactive class
+/// (`DS_AUDIO_QOS=0`: left as it is).
+fn audio_thread_qos() {
+    #[cfg(target_os = "macos")]
+    {
+        use std::cell::Cell;
+        thread_local!(static DONE: Cell<bool> = const { Cell::new(false) });
+        if DONE.with(|d| d.replace(true)) {
+            return;
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("DS_AUDIO_QOS").ok().as_deref() != Some("0")) {
+            return;
+        }
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos: u32, relative: i32) -> i32;
+        }
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        let r = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+        crate::info!("AudioOut2: thread {} pushes audio: user-interactive QoS ({r})", crate::log::thread_name());
     }
 }

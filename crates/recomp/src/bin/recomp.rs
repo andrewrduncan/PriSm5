@@ -228,6 +228,17 @@ fn guestpc(a: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `symbols <game> <module>`: the module's defined symbols (name, address, the function's end).
+fn symbols(a: &[String]) -> Result<(), String> {
+    let img = recomp::image::Image::from_file(read_module(Path::new(&a[0]), &a[1])?)?;
+    let fns = img.functions()?;
+    for (n, v) in &img.symbols {
+        let end = fns.iter().find(|f| f.0 == *v).map_or(0, |f| f.1);
+        println!("{n} {v:#x} {end:#x}");
+    }
+    Ok(())
+}
+
 /// `hostdis <game> <module> <hexaddr> [count]`: the translation of `count` guest instructions
 /// from the address, each followed by its arm64 (through clang and llvm-objdump).
 fn hostdis(a: &[String]) -> Result<(), String> {
@@ -295,6 +306,7 @@ fn main() {
         Some("imm") if a.len() >= 5 => imm(&a[1..]),
         Some("hostdis") if a.len() >= 4 => hostdis(&a[1..]),
         Some("guestpc") if a.len() >= 4 => guestpc(&a[1..]),
+        Some("symbols") if a.len() >= 3 => symbols(&a[1..]),
         Some("relocs") if a.len() >= 3 => {
             let img = recomp::image::Image::from_file(read_module(Path::new(&a[1]), &a[2]).unwrap()).unwrap();
             let at = a.get(3).and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
