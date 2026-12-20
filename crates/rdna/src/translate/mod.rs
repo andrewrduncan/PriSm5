@@ -6616,14 +6616,18 @@ fn first_lane_reads_as(code: &[Inst], wave64: bool, prove: bool) -> HashMap<u32,
     out
 }
 
-/// [`first_lane_reads`] by shape alone (as before 2026-12-20) unless `DS_FF1_PROVED=1`: with
-/// the proof GTA VI's first cutscene took ~1.6x the GPU time per frame (diner, GPU busy p50 160 /
-/// 146 ms against 93 / 88 one commit before; 19 programs translated otherwise; bisect of
-/// 2026-12-20 04:2xZ), where no first-lane read of its is refused. Off until it costs nothing
-/// where it proves the shape.
+/// [`first_lane_reads`] with the scanned register proved a lane mask ([`ff1_of_masks`]);
+/// `DS_FF1_PROVED=0`: by shape alone, as before 2026-12-20. The proof's first form cost GTA
+/// VI's first cutscene ~1.6x the GPU time per frame (diner, GPU busy p50 160 / 146 ms against
+/// 93 / 88 one commit before; bisect of 2026-12-20 04:2xZ): it called EXEC a number once a
+/// register it had lost was moved into it, so the masks of 23 programs' loops over a wave's
+/// lanes (`s_mov_b64 s20, exec_lo` ; `s_ff1_i32_b64 vcc_lo, s20`) were refused and their reads
+/// translated as reads of any lane. With EXEC a mask whatever it gets, and a mask narrowed by
+/// anything a mask, the proof keeps every first-lane read of the 3,046 programs of that
+/// title's store (each at its own wave width; 441 have such reads).
 fn ff1_proved() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_FF1_PROVED").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_FF1_PROVED").ok().as_deref() != Some("0"))
 }
 
 /// Pcs of the `s_ff1_i32_b64` / `_b32` whose source is a lane mask on every path: a compare's
@@ -6725,7 +6729,16 @@ pub(crate) fn ff1_of_masks(code: &[Inst], wave64: bool) -> crate::HashSet<u32> {
             {
                 let (a, b) = (i.ssrc0(), i.ssrc1());
                 let hi_of = |st: &[Held], s: u16| if s < 127 { of(st, s + 1) } else { of(st, s) };
-                let (lo, hi) = (join(of(st, a), of(st, b)), join(hi_of(st, a), hi_of(st, b)));
+                // (A mask narrowed by anything is a part of that mask, lanes only: `m & (m - 1)`
+                // in a loop over a mask's lanes, a mask and a number of bits. `a & !b` by its
+                // first operand alone.)
+                let op = name.strip_suffix("_b64").or_else(|| name.strip_suffix("_b32"));
+                let meet = |x: Held, y: Held| match op {
+                    Some("s_and") if x == Mask || y == Mask => Mask,
+                    Some("s_andn2") if x == Mask => Mask,
+                    _ => join(x, y),
+                };
+                let (lo, hi) = (meet(of(st, a), of(st, b)), meet(hi_of(st, a), hi_of(st, b)));
                 put(st, i.sdst(), lo, hi);
             }
             // (A compare into EXEC writes no other mask, `wavemask::scalar_writes`.)
@@ -6745,6 +6758,10 @@ pub(crate) fn ff1_of_masks(code: &[Inst], wave64: bool) -> crate::HashSet<u32> {
             Enc::Sopc | Enc::Sopp | Enc::Vop3p | Enc::Ds | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch | Enc::Exp | Enc::Vintrp => {}
             // (The registers written, each word for itself: `may_write_sgpr` also names the
             // word below, a pair's other half.)
+            // (A constant of 16 bits: a pair's upper word in a wave of 32 as `s_mov_b32 s, 0` is.)
+            Enc::Sopk if name == "s_movk_i32" => {
+                st[i.sdst().min(127) as usize] = Const;
+            }
             Enc::Sop2 | Enc::Sopk => {
                 let d = i.sdst();
                 let two = name.ends_with("64") && !name.starts_with("s_cmp");
@@ -6760,6 +6777,15 @@ pub(crate) fn ff1_of_masks(code: &[Inst], wave64: bool) -> crate::HashSet<u32> {
                 }
             }
         }
+    };
+    // (EXEC holds lanes whatever was moved into it: a mask restored from a register the proof
+    // lost, a spill it does not follow or an operation with a number, is a lane mask again once
+    // it is EXEC. GTA VI: `s_mov_b64 s20, exec_lo` before a loop over s20's lanes, after an
+    // `s_mov_b64 exec_lo, s24` of such a register: 23 programs lost first-lane reads.)
+    let step = |st: &mut Vec<Held>, i: &Inst, out: Option<&mut crate::HashSet<u32>>| {
+        step(st, i, out);
+        st[crate::OP_EXEC_LO as usize] = Mask;
+        st[crate::OP_EXEC_HI as usize] = Mask;
     };
     loop {
         let mut changed = false;
@@ -11877,6 +11903,36 @@ pub(crate) mod tests {
             a.sopp("s_cbranch_vccz", 1);
             a.sop2("s_andn2_b32", 7, S(7), I(1));
             a.sop1("s_mov_b32", 8, S(7));
+        });
+        assert_eq!(r.len(), 1, "{r:?}");
+        // A mask's lanes taken one at a time, `m &= m - 1`: still that mask's lanes. Its upper
+        // word a constant of 16 bits: one in a wave of 32.
+        let r = number(&|a| {
+            a.sop1("s_mov_b32", 8, S(crate::OP_EXEC_LO));
+            a.sop2("s_add_u32", 7, S(8), I(-1));
+            a.sop2("s_and_b32", 8, S(8), S(7));
+        });
+        assert_eq!(r.len(), 1, "{r:?}");
+        let r = scan(
+            &|a| {
+                a.sop1("s_mov_b32", 8, S(crate::OP_EXEC_LO));
+                a.sopk("s_movk_i32", 9, 0);
+            },
+            "s_ff1_i32_b64",
+            false,
+        );
+        assert_eq!(r.len(), 1, "{r:?}");
+        // A number narrowed by a number, and a mask widened by one: not one.
+        assert!(number(&|a| a.sop2("s_and_b32", 8, S(4), S(5))).is_empty());
+        let r = number(&|a| {
+            a.sop2("s_or_b32", 8, S(crate::OP_EXEC_LO), S(4));
+        });
+        assert!(r.is_empty(), "{r:?}");
+        // EXEC restored from a register the proof knows nothing of, then copied and scanned:
+        // EXEC holds lanes whatever it got.
+        let r = number(&|a| {
+            a.sop1("s_mov_b32", crate::OP_EXEC_LO, S(4));
+            a.sop1("s_mov_b32", 8, S(crate::OP_EXEC_LO));
         });
         assert_eq!(r.len(), 1, "{r:?}");
         // Mixed on two paths (a number on one): not one.

@@ -285,8 +285,8 @@ pub(crate) fn learning() -> bool {
 
 /// The jobs of `pipelines_ahead`: each program with an exact key spec, and each learned
 /// graphics recipe, whose pipeline one of the last sessions used and the store holds, by its
-/// place in the order of first use; a rectangle list's recipes after them (their key needs the
-/// translations).
+/// place in the order of first use; with `DS_PIPE_AHEAD=2` a rectangle list's recipes after
+/// them (their key needs the translations).
 fn live_jobs() -> Vec<(u32, Job)> {
     let mut by_hash: HashMap<u64, u32> = HashMap::new();
     for (h, _, spec) in exact_work() {
@@ -299,8 +299,13 @@ fn live_jobs() -> Vec<(u32, Job)> {
     let codes: std::collections::HashSet<u64> = CODES.lock().as_ref().map(|m| m.keys().copied().collect()).unwrap_or_default();
     let recipes: Vec<(usize, GfxRecipe)> = gfx_learned(|g| g.recipes.iter().enumerate().filter(|(_, (_, r))| codes.contains(&r.vs) && (r.ps == 0 || codes.contains(&r.ps))).map(|(i, (_, r))| (i, r.clone())).collect());
     for (i, r) in recipes {
+        // (A rectangle list's key needs its stages' translations: GTA VI's 691 such recipes were
+        // translated at the start of pa5, 2026-12-20, and none was wanted. Left to their draws
+        // unless `DS_PIPE_AHEAD=2`.)
         if r.state.rect {
-            jobs.push((1 << 30, Job::Gfx(i)));
+            if std::env::var("DS_PIPE_AHEAD").ok().as_deref() == Some("2") {
+                jobs.push((1 << 30, Job::Gfx(i)));
+            }
             continue;
         }
         let Some((vs, ps)) = gfx_specs(&r, 0, 0) else { continue };
