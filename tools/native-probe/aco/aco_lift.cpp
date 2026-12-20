@@ -227,6 +227,10 @@ parse_reg(std::string t, RegTok* r)
       *r = {m0, 1, false};
       return true;
    }
+   if (t == "scc" || t == "src_scc") {
+      *r = {scc, 1, false};
+      return true;
+   }
    if (t.rfind("ttmp", 0) == 0) {
       int64_t index;
       if (parse_int(t.substr(4), &index) && index >= 0 && index <= 15) {
@@ -752,6 +756,20 @@ main(int argc, char** argv)
             }
          }
          bool valu = in->isVALU();
+         /* LLVM omits the old destination on read-modify-write ALU forms (e.g.
+          * v_fmac, v_writelane, s_bitset). Use ACO's own tied-definition metadata
+          * so its hazard passes see the dependency on the previous register value. */
+         const auto tied = get_tied_defs(in);
+         unsigned explicit_ops = 0;
+         for (unsigned o = 0; o < no; o++) {
+            switch (ai.op_fixed_reg[o]) {
+            case fixed_reg::fixed_exec:
+            case fixed_reg::fixed_scc:
+            case fixed_reg::fixed_m0: break;
+            default: explicit_ops++; break;
+            }
+         }
+         const bool implicit_tied = l.ops.size() - tok + tied.size() == explicit_ops;
          for (unsigned o = 0; o < no; o++) {
             Mods mm;
             switch (ai.op_fixed_reg[o]) {
@@ -759,6 +777,17 @@ main(int argc, char** argv)
             case fixed_reg::fixed_scc: in->operands[o] = Operand(scc, s1); break;
             case fixed_reg::fixed_m0: in->operands[o] = Operand(m0, s1); break;
             default:
+               if (implicit_tied) {
+                  auto it = std::find(tied.begin(), tied.end(), o);
+                  if (it != tied.end()) {
+                     unsigned d = it - tied.begin();
+                     if (d >= nd)
+                        die("missing tied definition: " + l.mn);
+                     const Definition& dst = in->definitions[d];
+                     in->operands[o] = Operand(dst.physReg(), dst.regClass());
+                     break;
+                  }
+               }
                if (tok >= l.ops.size())
                   die("missing operand: " + l.mn);
                in->operands[o] = operand(l.ops[tok++], type_bytes(ai.op_types[o], 64), &mm);
