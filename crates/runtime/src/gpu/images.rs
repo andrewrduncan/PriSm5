@@ -5452,6 +5452,7 @@ impl Export {
     /// checked Exec::meta_idle. On refusal, cancel before any native submission.
     /// The hardware draw must disable DCC and its base on the uncompressed backing.
     pub fn admit_dcc_surface(&mut self, s: &Surface) -> bool {
+        self.dcc_meta = None;
         let Some(im) = self.cache.as_ref() else { return false };
         let key = self.key;
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
@@ -14272,7 +14273,15 @@ mod export_lease_tests {
         let mut unbound = unsafe { export(base) }.unwrap();
         assert!(!unbound.admit_dcc_surface(&surface));
         unsafe { unbound.cancel() }.unwrap();
+        with(|im| im.note_loose_fill(surface.meta, 4096, 0));
+        let target = prepare_native_dcc_target(&surface).unwrap();
+        assert!(unsafe { export(base) }.is_none(), "ordinary target bind publishes an owed loose fill");
+        with(|im| { assert_eq!(im.take_clears(&[target.key]).len(), 1); });
+        let frame = super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        with(|im| { im.zero_clears.insert(surface.meta, ZeroClear { base, words: [1, 0], frame }); });
         prepare_native_dcc_target(&surface).unwrap();
+        assert!(unsafe { export(base) }.is_none(), "ordinary target bind publishes an owed zero clear");
+        with(|im| { assert_eq!(im.take_clears(&[target.key]).len(), 1); });
         let mut lease = unsafe { export(base) }.unwrap();
         let mut wrong = surface;
         wrong.clear = [1, 0];
