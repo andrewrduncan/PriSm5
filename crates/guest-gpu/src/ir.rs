@@ -640,4 +640,30 @@ mod tests {
         assert_eq!(node(op::EVENT_WRITE, &[0x15, 0x47, 1]).op, Op::Sync(Sync::Event { event: 0x15, counters: Some(0x1_0000_0040) }));
         assert_eq!(node(op::EVENT_WRITE, &[0x407]).op, Op::Sync(Sync::Event { event: 0x407, counters: None }));
     }
+
+    /// The cost of decoding, over a frame's usual mix: register writes mostly, draws, labels.
+    #[test]
+    #[ignore = "a timing, run by hand in release"]
+    fn decode_cost() {
+        let kinds = [(op::SET_SH_REG, 5), (op::SET_SH_REG, 3), (op::DRAW_INDEX_INDIRECT, 4), (op::SET_CONTEXT_REG, 3), (op::SET_SH_REG, 9), (op::DRAW_INDEX_OFFSET_2, 4), (op::RELEASE_MEM, 7), (op::DISPATCH_DIRECT, 4)];
+        let mut words = Vec::new();
+        let mut at = Vec::new();
+        for k in 0..8192usize {
+            let (opcode, n) = kinds[(k * 7 + k / 13) % kinds.len()];
+            at.push((words.len(), 3 << 30 | (n - 1) << 16 | opcode << 8, u64::from(n)));
+            words.extend((0..=n).map(|w| w * 64 + k as u32 % 32));
+        }
+        let mut best = u128::MAX;
+        for _ in 0..500 {
+            let t = std::time::Instant::now();
+            for &(a, h, n) in &at {
+                let read = |i: u64| words[a + 1 + i as usize];
+                // (As the command processor's walk reads: through a closure it was handed.)
+                let read: &dyn Fn(u64) -> u32 = std::hint::black_box(&read);
+                std::hint::black_box(decode(a as u64 * 4, h, n, &read));
+            }
+            best = best.min(t.elapsed().as_nanos());
+        }
+        println!("decode: {:.1} ns a packet", best as f64 / at.len() as f64);
+    }
 }
