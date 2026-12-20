@@ -5155,6 +5155,13 @@ pub struct PreparedNativeSample {
     span: u64,
     repage: u64,
     source: Option<(u32, u32)>,
+    depth: Option<NativeDepthRequest>,
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedNativeSample {
+    /// Full depth and stencil guest ranges required for the mapping exclusion.
+    pub fn depth_planes(&self) -> Option<NativeDepthRequest> { self.depth }
 }
 
 /// Resolve the exact guest sampled view before sealing the translated batch. Callers must
@@ -5169,6 +5176,9 @@ pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<P
     if key.format.is_depth() || span == 0 { return None; }
     let repage = crate::mem::repage_seq();
     with(|im| {
+        if let Some((depth_key, "depth of")) = im.lookup(&key, false) {
+            return prepare_native_depth_sample(im, c, t, key, depth_key, want, span, repage);
+        }
         // A CPU-sourced texture must already have a settled version before lookup. A first
         // upload or dirty refresh can proceed on the translated draw; retry on a later draw.
         let before = im.map.get(&key).and_then(|img| img.source).and_then(|region| super::track::settled_gen(region).map(|g| (region, g)));
@@ -5197,7 +5207,7 @@ pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<P
                 img.native_source_gen = source;
             }
         }
-        Some(PreparedNativeSample { key, view, view_key, id, span, repage, source })
+        Some(PreparedNativeSample { key, view, view_key, id, span, repage, source, depth: None })
     })
 }
 
@@ -5254,7 +5264,7 @@ pub fn prepare_native_storage(t: &Tsharp) -> Option<PreparedNativeStorage> {
             }
             _ => return None,
         };
-        Some(PreparedNativeStorage(PreparedNativeSample { key, view, view_key, id, span, repage, source }))
+        Some(PreparedNativeStorage(PreparedNativeSample { key, view, view_key, id, span, repage, source, depth: None }))
     })
 }
 
@@ -5265,6 +5275,38 @@ fn native_storage_current(img: &Image) -> bool {
         && ((img.gpu_written && img.source.is_none()) || (!img.gpu_written && matches!(k.format, hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT) && img.source.is_some()))
         && !img.overwritten && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
         && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0 && img.mip_gens.len() <= 1
+}
+
+/// Only the captured single-layer R32_FLOAT view of a D32S8 depth plane is admitted.
+#[cfg(target_os = "linux")]
+fn prepare_native_depth_sample(im: &mut Images, c: &super::vk::Ctx, t: &Tsharp, alias: ImageKey, key: ImageKey, want: Option<hal::ViewDim>, span: u64, repage: u64) -> Option<PreparedNativeSample> {
+    use std::sync::atomic::Ordering;
+    if !c.depth_export || alias.format != hal::Format::R32_SFLOAT || t.ty != 9 || t.sw_mode != 24
+        || t.base_level != 0 || t.last_level != 0 || t.max_mip != 0 || t.base_array != 0 || t.min_lod != 0
+        || want.is_some_and(|dim| dim != hal::ViewDim::D2) || alias.layers != 1 || alias.levels != 1 { return None; }
+    let original = im.map.get(&key)?;
+    let original_image = original.image;
+    let depth = native_sample_depth_planes(im, original, span)?;
+    let (view, image, _) = im.view_full(t, false, super::FRAMES.load(Ordering::Relaxed), want, None).ok()?;
+    let img = im.map.get(&key)?;
+    if img.image != image || image != original_image || native_sample_depth_planes(im, img, span)? != depth || view_floor(view) != 0 { return None; }
+    let view_key = img.views.iter().find(|(k, v)| **v == view && k.0 == key.format && k.1 == hal::ViewDim::D2 && k.2 == 0 && k.3 == 1 && k.4 == 0 && k.5 == 1 && k.7 == 0).map(|(k, _)| *k)?;
+    Some(PreparedNativeSample { key, view, view_key, id: img.mem.export_id()?, span: depth.depth_span, repage, source: None, depth: Some(depth) })
+}
+
+#[cfg(target_os = "linux")]
+fn native_sample_depth_planes(im: &Images, img: &Image, span: u64) -> Option<NativeDepthRequest> {
+    let key = img.key;
+    if key.format != hal::Format::D32_SFLOAT_S8_UINT || key.layers != 1 || key.levels != 1 || key.ty3d || key.cube
+        || !img.gpu_written || img.source.is_some() || !native_sample_current(img)
+        || img.mem.offset != 0 || img.mem.slab().is_some() || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) { return None; }
+    let alias = ImageKey { format: hal::Format::R32_SFLOAT, ..key };
+    if im.lookup(&alias, false) != Some((key, "depth of")) { return None; }
+    let depth_span = span.max(img.span).max(im.planes.span(key.base, key, false)?);
+    let mut stencils = im.stencil_of.iter().filter_map(|(&base, &k)| (k == key).then(|| im.planes.span(base, key, true).map(|span| (base, span))).flatten());
+    let (stencil_base, stencil_span) = stencils.next()?;
+    if stencils.next().is_some() || stencil_base == 0 || stencil_span == 0 || native_overlap(key.base, depth_span, stencil_base, stencil_span) { return None; }
+    Some(NativeDepthRequest { depth_base: key.base, depth_span, stencil_base, stencil_span })
 }
 
 #[cfg(target_os = "linux")]
@@ -5291,12 +5333,13 @@ struct SampledLease {
     key: ImageKey,
     span: u64,
     repage: u64,
+    depth: Option<NativeDepthRequest>,
 }
 
 /// The title's depth and optional stencil guest ranges for this draw. Supply their full
 /// tiled byte spans; stencil_base is zero only for an image with no stencil plane.
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct NativeDepthRequest {
     pub depth_base: u64,
     pub depth_span: u64,
@@ -5517,12 +5560,19 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
     for sample in samples {
         let tex = im.map.get(&sample.key)?;
         let sample_span = tex.span.max(sample.span);
+        let stencil = sample.depth.map(|d| (d.stencil_base, d.stencil_span));
+        let overlaps = |base, span| native_overlap(sample.key.base, sample_span, base, span)
+            || stencil.is_some_and(|(b, n)| native_overlap(b, n, base, span));
+        if let Some(depth) = sample.depth {
+            if !c.depth_export || native_sample_depth_planes(im, tex, sample.span)? != depth
+                || crate::mem::repaged_since(depth.stencil_base, depth.stencil_base.checked_add(depth.stencil_span)?, sample.repage) { return None; }
+        }
         if tex.mem.export_id() != Some(sample.id) || sample.id == backing.id || !native_sample_current(tex)
             || im.refreshing.contains_key(&sample.key) || im.pending_clears.contains_key(&sample.key)
             || tex.views.get(&sample.view_key) != Some(&sample.view)
             || dropped(&sample.key) != 0
-            || native_overlap(sample.key.base, sample_span, key.base, span)
-            || im.map.values().any(|i| i.key != sample.key && i.gpu_written && native_overlap(i.key.base, i.span.max(i.bytes), sample.key.base, sample_span))
+            || overlaps(key.base, span)
+            || im.map.values().any(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.span.max(i.bytes)))
             || crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample_span), sample.repage) {
             return None;
         }
@@ -5541,27 +5591,40 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
                 let layers = if key.ty3d { 1 } else { key.layers };
                 let base = hal::ViewDesc {
                     format: key.format, dim, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
-                    range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: key.levels, base_layer: 0, layers },
+                    range: hal::Subresources { aspects: if sample.depth.is_some() { hal::Aspects::DEPTH } else { hal::Aspects::COLOR }, base_level: 0, levels: key.levels, base_layer: 0, layers },
                     usage: hal::ViewUsage::Sampled, min_lod: 0.0,
                 };
                 let view = hal::B::create_view(tex.image, &base).ok()?;
                 let base_desc = super::vk::image_export::sampled_descriptor(c, view);
                 hal::B::destroy_view(view);
                 let base_desc = base_desc?;
+                if sample.depth.is_some() {
+                    let depth_bytes = u64::from(key.width.div_ceil(128)) * u64::from(key.height.div_ceil(128)) * (64 << 10);
+                    let stencil_bytes = u64::from(key.width.div_ceil(256)) * u64::from(key.height.div_ceil(256)) * (64 << 10);
+                    let address = super::vk::image_export::descriptor_address(&base_desc)?;
+                    if backed.size != depth_bytes.checked_add(stencil_bytes)? || address % backed.alignment != 0
+                        || ((u32::from_le_bytes(base_desc[12..16].try_into().ok()?) >> 20) & 31) != 24 { return None; }
+                }
                 let i = sampled_backings.len();
                 ids.insert(sample.id, (i, base_desc.clone()));
                 sampled_backings.push(backed);
-                sampled.push(SampledLease { key, span: sample_span, repage: sample.repage });
-                ranges.push(super::vk::image_export::ExternalRange::colour(tex.image, key.levels, layers));
+                sampled.push(SampledLease { key, span: sample_span, repage: sample.repage, depth: sample.depth });
+                ranges.push(if sample.depth.is_some() {
+                    super::vk::image_export::ExternalRange { image: tex.image, levels: 1, layers: 1, aspects: ash::vk::ImageAspectFlags::DEPTH | ash::vk::ImageAspectFlags::STENCIL }
+                } else { super::vk::image_export::ExternalRange::colour(tex.image, key.levels, layers) });
                 (i, base_desc)
             }
         };
         tex.used.stamp(super::FRAMES.load(Ordering::Relaxed));
         sampled_views.push(NativeSampledView { backing: index, descriptor: desc, allocation_descriptor });
     }
-    let occupied = std::iter::once((key.base, span)).chain(sampled.iter().map(|s| (s.key.base, s.span))).collect::<Vec<_>>();
+    let occupied = std::iter::once((key.base, span))
+        .chain(sampled.iter().map(|s| (s.key.base, s.span)))
+        .chain(sampled.iter().filter_map(|s| s.depth.map(|d| (d.stencil_base, d.stencil_span))))
+        .collect::<Vec<_>>();
     let StorageExports { backings: storage_backings, views: storage_views, leases: storage } = collect_native_storage(c, im, storage_requests, &occupied, &mut ranges)?;
     let (depth, depth_lease) = if let Some(mut request) = depth_request {
+        if !c.depth_export { return None; }
         let depth_key = im.by_base.get(&request.depth_base)?.iter().copied().filter(|k| is_depth(k.format)).collect::<Vec<_>>();
         if depth_key.len() != 1 || request.depth_span == 0 { return None; }
         let dk = depth_key[0];
@@ -5581,7 +5644,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
             || (stencil && native_overlap(base, bytes, request.stencil_base, request.stencil_span));
         if (stencil && native_overlap(request.depth_base, request.depth_span, request.stencil_base, request.stencil_span))
             || overlaps(key.base, span)
-            || sampled.iter().chain(storage.iter()).any(|s| overlaps(s.key.base, s.span))
+            || sampled.iter().chain(storage.iter()).any(|s| overlaps(s.key.base, s.span) || s.depth.is_some_and(|d| overlaps(d.stencil_base, d.stencil_span)))
             || ranges.iter().any(|r| r.image == img.image) { return None; }
         let backed = super::vk::image_export::sampled_backing(c, img.mem)?;
         let descriptor = |aspect| {
@@ -5676,7 +5739,7 @@ fn collect_native_storage(c: &super::vk::Ctx, im: &Images, storage_requests: &[P
             let i = storage_backings.len();
             storage_backings.push(super::vk::image_export::sampled_backing(c, tex.mem)?);
             storage_ids.insert(request.id, i);
-            storage.push(SampledLease { key: request.key, span: sample_span, repage: request.repage });
+            storage.push(SampledLease { key: request.key, span: sample_span, repage: request.repage, depth: None });
             ranges.push(super::vk::image_export::ExternalRange::colour(tex.image, 1, request.key.layers));
             i
         };
@@ -5928,7 +5991,8 @@ impl Export {
         if let Some(im) = self.cache.as_mut() {
             let mut retired = Vec::new();
             for sample in &self.sampled {
-                if crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample.span), sample.repage) {
+                if crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample.span), sample.repage)
+                    || sample.depth.is_some_and(|d| crate::mem::repaged_since(d.stencil_base, d.stencil_base.saturating_add(d.stencil_span), sample.repage)) {
                     if let Some((img, _, _)) = im.drop_image(&sample.key) { retired.push(img); }
                 }
             }
@@ -14854,6 +14918,41 @@ mod export_lease_tests {
             }
         }
     }
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn captured_d32s8_depth_sample_handoff() {
+        let color = prepare();
+        let base = 0x8000_0000;
+        let stencil_base = 0x8400_0000;
+        let surface = Surface { base, format: hal::Format::D32_SFLOAT_S8_UINT, width: 2560, height: 1440, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base, planes: [Some(PlaneTiling { sw: 24, elem_log2: 2 }), Some(PlaneTiling { sw: 24, elem_log2: 0 })], meta: 0, cmask: false, clear: [0; 2] };
+        let key = with(|im| im.surface_image(&surface)).unwrap();
+        let mut tex = Tsharp::decode(&[0x0384e800, 0xc1600000, 0x0167c27f, 0x91800924, 0, 0x00700000, 0, 0]);
+        tex.base = base;
+        assert_eq!(tex.format, 22);
+        assert_eq!([tex.width, tex.height], [surface.width, surface.height]);
+        let views = [prepare_native_sample(&tex, None).unwrap(), prepare_native_sample(&tex, Some(hal::ViewDim::D2)).unwrap()];
+        let depth = views[0].depth_planes().unwrap();
+        assert_eq!(depth.depth_base, base);
+        assert_eq!(depth.stencil_base, stencil_base);
+        assert!(depth.depth_span > crate::mem::PAGE && depth.stencil_span > crate::mem::PAGE);
+        assert!(unsafe { export_draw_with_depth(color, crate::mem::PAGE, &views, Some(depth)) }.is_none());
+        let write_gen = with(|im| im.map[&key].write_gen);
+        let lease = unsafe { export_draw(color, crate::mem::PAGE, &views) }.unwrap();
+        assert_eq!(lease.sampled_backings.len(), 1);
+        assert_eq!(lease.sampled_views.len(), 2);
+        assert_eq!(lease.sampled_views[0].descriptor, lease.sampled_views[1].descriptor);
+        assert_eq!(lease.sampled_backings[0].size, 19_660_800);
+        eprintln!("D32S8 depth sample descriptor {:02x?}, allocation descriptor {:02x?}, size {}", lease.sampled_views[0].descriptor, lease.sampled_views[0].allocation_descriptor, lease.sampled_backings[0].size);
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
+        assert_eq!(with(|im| im.map[&key].write_gen), write_gen);
+        let lease = unsafe { export_draw(color, crate::mem::PAGE, &views) }.unwrap();
+        ::platform::guestmem::repaged(stencil_base + depth.stencil_span - crate::mem::PAGE, crate::mem::PAGE);
+        unsafe { lease.cancel() }.unwrap();
+        assert!(IMAGES.lock().as_ref().unwrap().map.get(&key).is_none());
+    }
+
 
     #[test]
     #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
