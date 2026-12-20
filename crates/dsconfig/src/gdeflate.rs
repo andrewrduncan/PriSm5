@@ -14,7 +14,7 @@ const LENGTH_EXTRA: [u8; 29] = [
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid GDeflate tile")
 }
-fn distance(code: usize) -> (usize, u8) {
+const fn distance(code: usize) -> (usize, u8) {
     if code < 4 {
         (code + 1, 0)
     } else {
@@ -102,6 +102,7 @@ impl<'a> Reader<'a> {
         }
         Ok(r)
     }
+    #[inline(always)]
     fn refill(&mut self, lane: usize) -> io::Result<()> {
         if self.count[lane] < 32 {
             let word = self
@@ -125,6 +126,17 @@ impl<'a> Reader<'a> {
         self.refill(lane)?;
         Ok(value)
     }
+    /// Symbol plus extra bits is at most 31 bits. Every active lane has at
+    /// least 32 buffered bits between symbols, so the only input bound check
+    /// needed here is on the next serialized refill word.
+    #[inline(always)]
+    fn consume_token(&mut self, lane: usize, n: u8) -> io::Result<()> {
+        debug_assert!(n <= 31 && n <= self.count[lane]);
+        self.bits[lane] >>= n;
+        self.count[lane] -= n;
+        self.refill(lane)
+    }
+
     fn symbol(
         &mut self,
         lane: usize,
@@ -183,6 +195,177 @@ fn dynamic(r: &mut Reader<'_>) -> io::Result<(Codes, Codes)> {
     ))
 }
 
+// A table entry fuses canonical symbol lookup, the length/distance base,
+// Huffman width and extra-bit width. Fixed tables are compile-time constants:
+// our archive writer emits fixed blocks, so no allocation or code construction
+// is necessary on the hot path.
+const MATCH: u32 = 1 << 31;
+const fn token(base: usize, code_bits: u8, extra: u8, kind: u32) -> u32 {
+    base as u32 | ((code_bits as u32) << 16) | ((extra as u32) << 21) | kind
+}
+const fn literal_token(sym: usize, bits: u8) -> u32 {
+    if bits == 0 || sym > 285 {
+        0
+    } else if sym <= 256 {
+        token(sym, bits, 0, 0)
+    } else {
+        token(LENGTH_BASE[sym - 257], bits, LENGTH_EXTRA[sym - 257], MATCH)
+    }
+}
+const fn distance_token(sym: usize, bits: u8) -> u32 {
+    if bits == 0 || sym >= LANES {
+        0
+    } else {
+        let (base, extra) = distance(sym);
+        token(base, bits, extra, 0)
+    }
+}
+const fn fixed_literal_table() -> [u32; 512] {
+    let mut table = [0; 512];
+    let mut sym = 0;
+    while sym < 288 {
+        let (code, bits): (u32, u8) = if sym < 144 {
+            (0x30 + sym as u32, 8)
+        } else if sym < 256 {
+            (0x190 + (sym - 144) as u32, 9)
+        } else if sym < 280 {
+            ((sym - 256) as u32, 7)
+        } else {
+            (0xc0 + (sym - 280) as u32, 8)
+        };
+        let mut at = (code.reverse_bits() >> (32 - bits)) as usize;
+        while at < table.len() {
+            table[at] = literal_token(sym, bits);
+            at += 1 << bits;
+        }
+        sym += 1;
+    }
+    table
+}
+const fn fixed_distance_table() -> [u32; LANES] {
+    let mut table = [0; LANES];
+    let mut i = 0;
+    while i < LANES {
+        table[((i as u32).reverse_bits() >> 27) as usize] = distance_token(i, 5);
+        i += 1;
+    }
+    table
+}
+static FIXED_LITERAL: [u32; 512] = fixed_literal_table();
+static FIXED_DISTANCE: [u32; LANES] = fixed_distance_table();
+
+/// Copy a match after its range and distance have been validated. The
+/// non-overlapping prefix is copied in one operation, then repeats are
+/// expanded by doubling (instead of a dependency chain of byte copies).
+#[inline]
+fn copy_match(out: &mut [u8], start: usize, len: usize, dist: usize) {
+    if dist == 1 {
+        let byte = out[start - 1];
+        out[start..start + len].fill(byte);
+        return;
+    }
+    let mut copied = len.min(dist);
+    out.copy_within(start - dist..start - dist + copied, start);
+    while copied < len {
+        let n = copied.min(len - copied);
+        out.copy_within(start..start + n, start + copied);
+        copied += n;
+    }
+}
+
+#[inline(always)]
+fn take_token(
+    r: &mut Reader<'_>,
+    lane: usize,
+    table: &[u32],
+    mask: usize,
+) -> io::Result<(u32, usize)> {
+    let bits = r.bits[lane];
+    let entry = table[bits as usize & mask];
+    if entry == 0 {
+        return Err(invalid());
+    }
+    let code_bits = ((entry >> 16) & 31) as u8;
+    let extra_bits = ((entry >> 21) & 31) as u8;
+    let value = (entry & 65535) as usize + ((bits >> code_bits) as usize & ((1 << extra_bits) - 1));
+    r.consume_token(lane, code_bits + extra_bits)?;
+    Ok((entry, value))
+}
+
+#[inline(always)]
+fn finish_match(
+    r: &mut Reader<'_>,
+    lane: usize,
+    table: &[u32],
+    mask: usize,
+    out: &mut [u8],
+    start: usize,
+    len: usize,
+) -> io::Result<()> {
+    let (_, distance) = take_token(r, lane, table, mask)?;
+    if distance == 0 || distance > start {
+        return Err(invalid());
+    }
+    copy_match(out, start, len, distance);
+    Ok(())
+}
+
+/// Decode symbols in serialized refill order. A literal can be emitted
+/// immediately. A match reserves its output range and the same lane supplies
+/// its distance next round, before a later match can read that range. This
+/// avoids staging and replaying every literal through two 32-lane arrays.
+#[inline]
+fn compressed(
+    r: &mut Reader<'_>,
+    out: &mut [u8],
+    pos: &mut usize,
+    lit: &[u32],
+    dist: &[u32],
+) -> io::Result<()> {
+    let lit_mask = lit.len() - 1;
+    let dist_mask = dist.len() - 1;
+    let mut ranges = [(0usize, 0usize); LANES];
+    let mut pending = 0u32;
+    let mut lane = 0usize;
+    loop {
+        let bit = 1u32 << lane;
+        if pending & bit != 0 {
+            let (start, len) = ranges[lane];
+            finish_match(r, lane, dist, dist_mask, out, start, len)?;
+            pending ^= bit;
+        } else {
+            let (entry, value) = take_token(r, lane, lit, lit_mask)?;
+            if entry & MATCH != 0 {
+                if value > out.len() - *pos {
+                    return Err(invalid());
+                }
+                ranges[lane] = (*pos, value);
+                pending |= bit;
+                *pos += value;
+            } else if value == 256 {
+                lane = (lane + 1) & (LANES - 1);
+                break;
+            } else {
+                let dst = out.get_mut(*pos).ok_or_else(invalid)?;
+                *dst = value as u8;
+                *pos += 1;
+            }
+        }
+        lane = (lane + 1) & (LANES - 1);
+    }
+    // Previous-round copies beyond EOB precede the current round's copies.
+    // Skip inactive lanes without consuming bits or disturbing refill order.
+    while pending != 0 {
+        let skip = pending.rotate_right(lane as u32).trailing_zeros() as usize;
+        lane = (lane + skip) & (LANES - 1);
+        let (start, len) = ranges[lane];
+        finish_match(r, lane, dist, dist_mask, out, start, len)?;
+        pending &= !(1u32 << lane);
+        lane = (lane + 1) & (LANES - 1);
+    }
+    Ok(())
+}
+
 /// Decode a full tile into the caller's exact-sized output.
 pub fn decode(source: &[u8], out: &mut [u8]) -> io::Result<()> {
     if out.len() > 65536 {
@@ -192,7 +375,7 @@ pub fn decode(source: &[u8], out: &mut [u8]) -> io::Result<()> {
     let mut pos = 0;
     loop {
         let header = r.take(0, 3)?;
-        let (lit, dist) = match header >> 1 {
+        match header >> 1 {
             0 => {
                 let count = r.take(0, 16)? as usize;
                 if count > out.len() - pos {
@@ -202,74 +385,23 @@ pub fn decode(source: &[u8], out: &mut [u8]) -> io::Result<()> {
                     out[pos + i] = r.take(i % LANES, 8)? as u8;
                 }
                 pos += count;
-                if header & 1 != 0 {
-                    break;
-                }
-                continue;
             }
-            1 => (Codes::new(&fixed_lengths())?, Codes::new(&[5; 32])?),
-            2 => dynamic(&mut r)?,
+            1 => compressed(&mut r, out, &mut pos, &FIXED_LITERAL, &FIXED_DISTANCE)?,
+            2 => {
+                let (lit, dist) = dynamic(&mut r)?;
+                let lit: Vec<_> = lit
+                    .table
+                    .iter()
+                    .map(|&(sym, bits)| literal_token(sym as usize, bits))
+                    .collect();
+                let dist: Vec<_> = dist
+                    .table
+                    .iter()
+                    .map(|&(sym, bits)| distance_token(sym as usize, bits))
+                    .collect();
+                compressed(&mut r, out, &mut pos, &lit, &dist)?;
+            }
             _ => return Err(invalid()),
-        };
-        // Pending symbols from the preceding round. Copies obtain their
-        // distance this round, then all previous symbols are emitted in order.
-        let mut pending = [None; LANES];
-        let mut ended = false;
-        while !ended || pending.iter().any(Option::is_some) {
-            let mut next = [None; LANES];
-            let mut distances = [0; LANES];
-            for lane in 0..LANES {
-                if let Some((sym, _)) = pending[lane] {
-                    if sym > 256 {
-                        let (d, x) = r.symbol(lane, &dist, |d| Ok(distance(d).1))?;
-                        distances[lane] = distance(d).0 + x;
-                        continue;
-                    }
-                }
-                if ended {
-                    continue;
-                }
-                let (sym, x) = r.symbol(lane, &lit, |s| {
-                    if s <= 256 {
-                        Ok(0)
-                    } else {
-                        LENGTH_EXTRA.get(s - 257).copied().ok_or_else(invalid)
-                    }
-                })?;
-                if sym == 256 {
-                    ended = true;
-                } else {
-                    next[lane] = Some((
-                        sym,
-                        if sym < 256 {
-                            1
-                        } else {
-                            LENGTH_BASE[sym - 257] + x
-                        },
-                    ));
-                }
-            }
-            for lane in 0..LANES {
-                if let Some((sym, length)) = pending[lane] {
-                    if length > out.len() - pos {
-                        return Err(invalid());
-                    }
-                    if sym < 256 {
-                        out[pos] = sym as u8;
-                        pos += 1;
-                    } else {
-                        let d = distances[lane];
-                        if d == 0 || d > pos {
-                            return Err(invalid());
-                        }
-                        for _ in 0..length {
-                            out[pos] = out[pos - d];
-                            pos += 1;
-                        }
-                    }
-                }
-            }
-            pending = next;
         }
         if header & 1 != 0 {
             break;
@@ -399,6 +531,37 @@ pub fn encode(data: &[u8]) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixed_tables_match_canonical_codes() {
+        let literals = Codes::new(&fixed_lengths()).unwrap();
+        for (i, &(sym, bits)) in literals.table.iter().enumerate() {
+            assert_eq!(FIXED_LITERAL[i], literal_token(sym as usize, bits));
+        }
+        let distances = Codes::new(&[5; LANES]).unwrap();
+        for (i, &(sym, bits)) in distances.table.iter().enumerate() {
+            assert_eq!(FIXED_DISTANCE[i], distance_token(sym as usize, bits));
+        }
+    }
+
+    #[test]
+    fn overlapping_match_expansion() {
+        for distance in 1..=64 {
+            for length in [1, 2, 3, 7, 16, 63, 64, 65, 257, 65536 - distance] {
+                let start = distance;
+                let mut got = vec![0; start + length];
+                for (i, byte) in got[..start].iter_mut().enumerate() {
+                    *byte = i as u8;
+                }
+                let mut expected = got.clone();
+                for i in start..start + length {
+                    expected[i] = expected[i - distance];
+                }
+                copy_match(&mut got, start, length, distance);
+                assert_eq!(got, expected, "distance={distance}, length={length}");
+            }
+        }
+    }
+
     #[test]
     fn reference_dynamic_tile() {
         let packed = include_bytes!("gdeflate-tests/reference-dynamic.tile");
