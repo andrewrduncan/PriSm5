@@ -476,7 +476,7 @@ mod tests {
                 let after = small_batch::status();
                 println!("sampled tiles={count} request_tiles={request_tiles} gpu={gpu} wall_ms={wall_ms:.2} cpu_ms={process_ms:.2} offloaded={offloaded} batches={} collector_tiles={} fallbacks={}", after.0 - before.0, after.1 - before.1, after.2 - before.2);
                 if gpu {
-                    assert_eq!(output, expected);
+                    assert!(output == expected, "GPU/CPU sample output mismatch for {request_tiles}-tile reads");
                     assert!(offloaded > 0);
                     assert_eq!(after.3, 0);
                 }
