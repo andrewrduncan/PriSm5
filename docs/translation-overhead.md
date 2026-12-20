@@ -139,6 +139,18 @@ restores) of GTA VI's 1,021 programs out of the native plan, 18 or 11 of the 45 
 loops set EXEC whole at the merge points of lane-dependent branches with first-lane reads behind;
 no fault is known from it.
 
+Three faults of the default translation in waves of 64, from the review (C33, C24, C34), each
+with a conformance case that fails on a card without the fix (2026-12-20):
+a 32-bit constant written to one half of EXEC (`s_mov_b32 exec_hi, 0`) changed all lanes or none
+per lane (now sliced by half; `DS_EXEC_CONSTS=0` shows the fault);
+`s_ff1` + `v_readlane` was taken for "the first lane of a mask" by shape, also of a plain number
+(now the register must be proved a lane mask on every path, `ff1_of_masks`; `DS_FF1_PROVED=0`;
+none of GTA VI's programs has one the proof refuses);
+and a compute program in several waves of 64 read lanes within subgroups of 32, lane 63 as lane
+31 of the reader's half (now translated again asking for subgroups of 64 where the device has
+them; `DS_WAVE_SG_READS=0`). The last changes two GTA VI programs, one an f16 sum over a wave
+that came out as twice its lower half's: their consumers' picture is not yet seen on the rig.
+
 `DS_TR_PICK=<lo>-<hi>,...` (hex program addresses) finds the one program a switch breaks: of a
 given set only the programs in the ranges keep native waves, native masks and the float
 conversions (`DS_TR_PICK_BITS`: other bits), and translations are keyed by address meanwhile.
