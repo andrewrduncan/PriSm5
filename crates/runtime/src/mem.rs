@@ -75,54 +75,18 @@ pub const PROT_CPU_EXEC: u32 = 0x4;
 pub const PROT_GPU_READ: u32 = 0x10;
 pub const PROT_GPU_WRITE: u32 = 0x20;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VmaKind {
-    Reserved,
-    Direct,
-    Flexible,
-    Module,
-    Internal,
-}
+pub use ::platform::guestmem::{DmemBlock, Vma, VmaKind};
 
-#[derive(Clone, Debug)]
-pub struct Vma {
-    pub start: u64,
-    pub size: u64,
-    pub kind: VmaKind,
-    pub prot: u32,
-    pub phys: u64,
-    pub mtype: i32,
-    pub name: String,
-    /// Section-backed memory (`sections`): the alias slots holding alias
-    /// views of its pages that it references (bit per slot: the slot its
-    /// mapping took, and slots `bridge_aliases` added) and, for memory other
-    /// than direct, its offset in the anonymous section.
-    pub slots: u8,
-    pub off: u64,
-    /// The flip it was mapped at (diagnostics; its pieces keep it).
-    pub born: u64,
-}
 /// The anonymous section's size (`sections`): flexible memory, modules and
 /// runtime-owned guest memory.
 const ANON_SIZE: u64 = 4 << 30;
-
-impl Vma {
-    pub fn end(&self) -> u64 {
-        self.start + self.size
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct DmemBlock {
-    pub size: u64,
-    pub mtype: i32,
-}
 
 pub struct MemState {
     pub vmas: BTreeMap<u64, Vma>,
     pub dmem: BTreeMap<u64, DmemBlock>,
     pub flexible_used: u64,
     internal_cursor: u64,
+    observer_seq: u64,
 }
 
 /// Direct-memory mappings whose contents live with the physical pages on the
@@ -1334,6 +1298,7 @@ pub static MEM: crate::memlock::Lock<MemState> = crate::memlock::Lock::new(MemSt
     dmem: BTreeMap::new(),
     flexible_used: 0,
     internal_cursor: INTERNAL_BASE,
+    observer_seq: 0,
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3932,6 +3897,60 @@ fn section_split(v: &Vma, at: u64, why: usize) {
     }
 }
 
+// Synchronous mapping notifications during M3(b). The runtime implements this platform hook
+// while the mapping table still lives here. The order of the old GPU calls is unchanged.
+use ::platform::guestmem::{EventStamp, MapEvent, UnmapEvent, VmObserver};
+
+struct RuntimeVmObserver;
+static VM_OBSERVER: RuntimeVmObserver = RuntimeVmObserver;
+
+impl VmObserver for RuntimeVmObserver {
+    fn mapped(&self, event: MapEvent<'_>) {
+        let v = event.mapping;
+        if v.kind == VmaKind::Direct && v.prot != 0 {
+            crate::gpu::dmempool::mapped(v.start, v.size, v.phys);
+        }
+    }
+
+    fn unmapping(&self, event: MapEvent<'_>) {
+        let v = event.mapping;
+        if matches!(v.kind, VmaKind::Direct | VmaKind::Flexible) {
+            unmapped_with_gpu_writes(v);
+        }
+    }
+
+    fn unmapped(&self, event: UnmapEvent) {
+        crate::gpu::dmempool::unmapped(event.start, event.end);
+    }
+
+    fn protected(&self, event: MapEvent<'_>, old_prot: u32) {
+        let v = event.mapping;
+        if opens_direct(v.kind, old_prot, v.prot) {
+            crate::gpu::dmempool::mapped(v.start, v.size, v.phys);
+        }
+    }
+}
+
+fn observer_stamp(seq: &mut u64) -> EventStamp {
+    *seq += 1;
+    EventStamp {
+        seq: *seq,
+        // Snapshot at the old notification point, under MEM. MAP_GEN's existing bumps remain
+        // where readers depend on them; stream ordering comes solely from seq.
+        generation: MAP_GEN.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+fn observer_map_event<'a>(seq: &mut u64, v: &'a Vma) -> MapEvent<'a> {
+    use crate::sections::Sec;
+    let backing = if crate::sections::on() && v.kind != VmaKind::Reserved && !private_host(v.kind) {
+        Some(if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) })
+    } else {
+        None
+    };
+    MapEvent { stamp: observer_stamp(seq), mapping: v, backing }
+}
+
 impl MemState {
     /// Finds a free, aligned range of `size` bytes at or above `hint`.
     pub fn find_free(&self, hint: u64, size: u64, align: u64, limit: u64) -> Option<u64> {
@@ -4015,9 +4034,7 @@ impl MemState {
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
         for k in keys {
             let v = self.vmas.remove(&k).unwrap();
-            if matches!(v.kind, VmaKind::Direct | VmaKind::Flexible) {
-                unmapped_with_gpu_writes(&v);
-            }
+            VM_OBSERVER.unmapping(observer_map_event(&mut self.observer_seq, &v));
             if v.kind == VmaKind::Direct {
                 let mut r = REMAP.lock();
                 if r.released.len() > 1 << 16 {
@@ -4040,7 +4057,7 @@ impl MemState {
             }
         }
         self.rg_update(start, end);
-        crate::gpu::dmempool::unmapped(start, end);
+        VM_OBSERVER.unmapped(UnmapEvent { stamp: observer_stamp(&mut self.observer_seq), start, end });
     }
 
     /// Maps [addr, addr+size). For fixed mappings any existing mapping there is replaced.
@@ -4170,9 +4187,8 @@ impl MemState {
         }
         self.vmas.insert(addr, Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string(), slots, off, born: crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) });
         self.rg_update(addr, addr + size);
-        if kind == VmaKind::Direct && prot != 0 {
-            crate::gpu::dmempool::mapped(addr, size, phys);
-        }
+        let v = self.vmas.get(&addr).expect("mapping just inserted");
+        VM_OBSERVER.mapped(observer_map_event(&mut self.observer_seq, v));
         bump_gen(addr, addr + size);
         trace_map("map", addr, addr + size, format_args!("{kind:?} prot {prot:#x} phys {phys:#x} '{name}'"));
         Ok(addr)
@@ -4211,13 +4227,11 @@ impl MemState {
             if v.kind == VmaKind::Reserved {
                 continue;
             }
-            let opened = opens_direct(v.kind, v.prot, prot).then_some((v.start, v.size, v.phys));
+            let old_prot = v.prot;
             v.prot = prot;
             host_protect(v.start, v.size, prot)?;
             // (Mapped without access, it has no entries in the guest page table yet.)
-            if let Some((a, n, phys)) = opened {
-                crate::gpu::dmempool::mapped(a, n, phys);
-            }
+            VM_OBSERVER.protected(observer_map_event(&mut self.observer_seq, v), old_prot);
         }
         self.rg_update(start, end);
         bump_gen(start, end);
@@ -4359,6 +4373,25 @@ pub fn arena_cstr(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapping_notifications_have_no_sequence_gaps() {
+        let a = 0x7EF_5000_0000u64;
+        let mut st = MEM.lock();
+        assert!(st.find(a).is_none());
+        let seq = st.observer_seq;
+        assert_eq!(st.map(a, 0, VmaKind::Reserved, 0, 0, 0, "observer-test"), Err(MemError::Invalid));
+        assert_eq!(st.observer_seq, seq);
+        st.map(a, 3 * PAGE, VmaKind::Reserved, 0, 0, 0, "observer-test").unwrap();
+        assert_eq!(st.observer_seq, seq + 1);
+        // A partial replacement splits the old range. The removed piece emits pre-unmap,
+        // committed unmap, then the newly committed mapping, with no gaps.
+        st.map(a + PAGE, PAGE, VmaKind::Reserved, 0, 0, 0, "observer-test").unwrap();
+        assert_eq!(st.observer_seq, seq + 4);
+        st.unmap_range(a, a + 3 * PAGE);
+        assert_eq!(st.observer_seq, seq + 8); // Three removed pieces and one committed unmap.
+        assert!(st.find(a).is_none());
+    }
 
     /// Cached readable runs survive mapping changes that do not touch them.
     #[test]
