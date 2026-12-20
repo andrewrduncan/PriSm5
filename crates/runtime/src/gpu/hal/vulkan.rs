@@ -936,6 +936,29 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
             return Ok(result);
         }
     }
+    // Captured title-screen half-float CS outputs can first be uploaded as textures.
+    // Prefer one optimal backing for both lookup orders; attachment-first images
+    // keep their colour modifier allocation.
+    #[cfg(target_os = "linux")]
+    if guest && c.gfx11_image_export && c.compute.is_none() && !system_first
+        && matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
+        && d.format == super::Format::R16G16B16A16_SFLOAT
+        && matches!((d.width, d.height), (1280, 720) | (2560, 1440))
+        && d.usage.contains(super::ImageUsage::SAMPLED | super::ImageUsage::STORAGE) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if guest && purpose == super::GuestImageUse::Texture && c.gfx11_image_export && c.compute.is_none() && !system_first
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views
+        && d.format == super::Format::R8G8B8A8_SRGB && d.width == 2048 && d.height == 2048
+        && d.depth_or_layers == 1 && d.levels == 12 && d.usage.contains(super::ImageUsage::SAMPLED) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
     // R8/RG8 textures can also be colour attachments. Prefer the optimal sampled
     // backing for initial texture lookup, and for RG8 storage output.
     #[cfg(target_os = "linux")]
