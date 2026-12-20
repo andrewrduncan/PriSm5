@@ -793,7 +793,11 @@ impl super::Backend for Vulkan {
     }
 
     fn create_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
-        create_image(d, system_first)
+        create_image(d, system_first, false)
+    }
+
+    fn create_guest_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
+        create_image(d, system_first, true)
     }
 
     fn in_system(memory: &crate::gpu::slab::Mem) -> bool {
@@ -839,7 +843,7 @@ impl super::Backend for Vulkan {
 }
 
 /// An image and its memory (from a slab, or an allocation of its own), within the budget gates.
-fn create_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
+fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
     let c = crate::gpu::vk::ctx();
     let mut flags = if d.mutable_format { vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE } else { vk::ImageCreateFlags::empty() };
     if d.cube {
@@ -887,6 +891,14 @@ fn create_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, 
     {
         return Err(format!("image {}x{}x{} {:?}: video memory ran out moments ago (refused with no driver call)", d.width, d.height, d.depth_or_layers, d.format));
     }
+    #[cfg(target_os = "linux")]
+    if guest && c.image_export && c.compute.is_none() && !system_first && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1 && d.usage.contains(super::ImageUsage::COLOR_TARGET) && !d.format.is_depth() && !d.format.is_compressed() {
+        if let Some(result) = crate::gpu::vk::image_export::create(c, &ci) {
+            return Ok(result);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = guest;
     unsafe {
         let t0 = std::time::Instant::now();
         let image = c.device.create_image(&ci, None).map_err(|e| format!("vkCreateImage {d:?}: {e}"))?;

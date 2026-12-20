@@ -1012,6 +1012,8 @@ pub fn memo_stats_line() -> String {
 
 /// `Images::view_as` from this thread's memo (sampled views only).
 pub fn view_hit(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<(hal::ImageView, hal::Image)> {
+    #[cfg(target_os = "linux")]
+    debug_assert!(!super::vk::image_export::active(), "Vulkan image memo access during native handoff");
     let any_frame = scrubbing();
     let e = tls(|m| m.views.get(&view_key(t, want)).copied());
     let k = e.map_or(1, |e| e.miss(t, frame, any_frame));
@@ -2027,7 +2029,7 @@ fn is_compressed(f: hal::Format) -> bool {
 
 /// Two formats can view the same image (MUTABLE_FORMAT): same texel size,
 /// both color, both compressed or both not.
-fn view_compatible(a: hal::Format, b: hal::Format) -> bool {
+pub(super) fn view_compatible(a: hal::Format, b: hal::Format) -> bool {
     a == b || (texel_bytes(a) != 0 && texel_bytes(a) == texel_bytes(b) && !is_depth(a) && !is_depth(b) && is_compressed(a) == is_compressed(b))
 }
 
@@ -3742,6 +3744,8 @@ pub static BINDINGS_FALLBACK: [std::sync::atomic::AtomicU64; 2] = [const { std::
 /// The status line of video-memory pressure (`PRESSURE_SPELLS`).
 pub fn pressure_line() -> String {
     let split = video_memory_line() + "    " + &hal::memory_status_lines()[3] + "\n";
+    #[cfg(target_os = "linux")]
+    let split = split + &super::vk::image_export::status_line();
     let n = PRESSURE_SPELLS.load(std::sync::atomic::Ordering::Relaxed);
     // (Textures without their top level, `TOP_OUT`: on a small card whatever the pressure.)
     let top = top_out_line().map(|l| format!("    {l}
@@ -5134,6 +5138,176 @@ pub struct Images {
 unsafe impl Send for Images {}
 
 pub static IMAGES: Mutex<Option<Images>> = Mutex::new(None);
+
+/// A single-image native handoff. The image cache remains locked until it is returned,
+/// so pressure, refresh and replacement cannot orphan the backing during native work.
+#[cfg(target_os = "linux")]
+pub struct Export {
+    pub backing: super::vk::image_export::Backing,
+    pub vk_format: ash::vk::Format,
+    pub extent: [u32; 3],
+    pub mips: u32,
+    pub layers: u32,
+    pub generation: u64,
+    pub ready: (std::os::fd::OwnedFd, u64),
+    cache: parking_lot::MutexGuard<'static, Option<Images>>,
+    key: ImageKey,
+    image: hal::Image,
+    span: u64,
+    repage: u64,
+    finished: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Export {
+    fn drop(&mut self) {
+        if !self.finished {
+            // Ownership was released to the native driver. An abandoned or failed handoff
+            // cannot make the image available to translated draws again.
+            crate::error!("image export: abandoned or failed native handoff at {:#x}", self.key.base);
+            super::exec::lose_device();
+        }
+        super::vk::image_export::set_active(false);
+    }
+}
+
+/// Find and lease an unambiguous, GPU-owned, single-layer colour image at the guest address.
+///
+/// # Safety
+/// The routing owner must seal/submit all earlier Vulkan work and exclude new translated
+/// recording and submission until the lease is returned on this same thread. Cache changes
+/// are excluded here by the guard. The caller must also exclude remapping the target's guest
+/// range, especially when its complete byte span has not been learned from a T#. Do not call
+/// the image cache recursively while holding this lease. No async compute queue is supported
+/// yet. The returned syncobj is signalled by the release barrier.
+#[cfg(target_os = "linux")]
+pub unsafe fn export(guest_va: u64) -> Option<Export> {
+    unsafe { export_with_span(guest_va, 0) }
+}
+
+/// As `export`, with the complete guest surface span from the routing owner's descriptor.
+/// Supplying the span allows detection of partial remaps when the cache has not seen a T#.
+///
+/// # Safety
+/// The same routing exclusion as `export` is required. `guest_span` must describe the guest
+/// surface's actual byte range, including its tiling padding, not the host allocation size.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_with_span(guest_va: u64, guest_span: u64) -> Option<Export> {
+    use std::sync::atomic::Ordering;
+    let c = super::vk::try_ctx()?;
+    if !c.image_export || c.compute.is_some() || super::exec::DEVICE_LOST.load(Ordering::Relaxed) || super::vk::image_export::active() {
+        return None;
+    }
+    let point = super::exec::next_seq().saturating_sub(1);
+    if super::exec::completed_seq() < point {
+        return None;
+    }
+    let repage = crate::mem::repage_seq();
+    let cache = IMAGES.try_lock_for(std::time::Duration::from_millis(5))?;
+    let im = cache.as_ref()?;
+    let keys = im.by_base.get(&guest_va)?;
+    if keys.len() != 1 {
+        return None;
+    }
+    let key = keys[0];
+    if key.layers != 1 || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
+        return None;
+    }
+    let img = im.map.get(&key)?;
+    if !img.gpu_written || img.overwritten || img.mem.export_id().is_none() {
+        return None;
+    }
+    // Image-cache uploads outside batch completion must also be finished.
+    if im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)) || super::exec::next_seq().saturating_sub(1) != point {
+        return None;
+    }
+    let backing = super::vk::image_export::backing(c, img.image, img.mem)?;
+    let image = img.image;
+    // A render target initially has no guest layout. Its first page is known; the
+    // routing owner must exclude remaps of the rest until a full span is available.
+    let span = img.span.max(guest_span).max(crate::mem::PAGE);
+    if crate::mem::repaged_since(key.base, key.base.saturating_add(span), repage) { return None; }
+    img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
+    super::vk::image_export::set_active(true);
+    let ready = match super::vk::image_export::release(c, image) {
+        Ok(fd) => (fd, 1),
+        Err(e) => {
+            super::vk::image_export::set_active(false);
+            crate::warn!("image export: release failed: {e}");
+            return None;
+        }
+    };
+    super::vk::image_export::note_export();
+    Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, cache, key, image, span, repage, finished: false })
+}
+
+/// Outcome of a completed native write. In either case the external acquire is finished.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeWriteOutcome {
+    Current,
+    Discarded,
+}
+
+/// Return a leased image after native GPU work signals its queue timeline. The caller can
+/// release its import after this returns, and may resume translated recording only on success.
+/// `Discarded` means the guest mapping changed and the old cached backing was retired.
+#[cfg(target_os = "linux")]
+pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<NativeWriteOutcome, String> {
+    lease.acquire(syncobj, point)?;
+    if lease.mapping_changed() {
+        lease.discard();
+        return Ok(NativeWriteOutcome::Discarded);
+    }
+    let im = lease.cache.as_mut().ok_or("image cache absent")?;
+    let image = im.map.get_mut(&lease.key).filter(|img| img.mem.export_id() == Some(lease.backing.id)).ok_or("native image allocation no longer current")?;
+    if !image.gpu_written || image.overwritten {
+        return Err("native image ownership changed during handoff".into());
+    }
+    image.used.stamp_drawn(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+    im.gpu_bases.insert(lease.key.base);
+    im.index_owned(lease.key);
+    LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    gpu_images_changed(6);
+    super::vk::image_export::note_native_write();
+    lease.finished = true;
+    Ok(NativeWriteOutcome::Current)
+}
+
+#[cfg(target_os = "linux")]
+impl Export {
+    fn acquire(&self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost during image handoff".into()); }
+        super::vk::image_export::acquire(super::vk::ctx(), self.image, syncobj, point)?;
+        Ok(())
+    }
+
+    fn mapping_changed(&self) -> bool {
+        crate::mem::repaged_since(self.key.base, self.key.base.saturating_add(self.span), self.repage)
+    }
+
+    /// Native completion and the Vulkan acquire's own fence have already passed. The old
+    /// host copy can be discarded using the cache's normal accounting and retirement path.
+    /// `drop_image` and `bury_images` already run under IMAGES in the eviction path.
+    fn discard(&mut self) {
+        if let Some(im) = self.cache.as_mut() {
+            if let Some((img, _, _)) = im.drop_image(&self.key) {
+                super::exec::bury_images(vec![img]);
+            }
+        }
+        self.finished = true;
+    }
+
+    /// Return ownership if native admission fails before any native GPU work was submitted.
+    /// When native commands were submitted, use native_wrote with their completion instead.
+    pub unsafe fn cancel(mut self) -> Result<(), String> {
+        self.acquire(self.ready.0.try_clone().map_err(|e| e.to_string())?, self.ready.1)?;
+        if self.mapping_changed() { self.discard(); }
+        self.finished = true;
+        Ok(())
+    }
+}
 
 thread_local! {
     /// The shader whose bindings are being resolved on this thread
@@ -7467,7 +7641,7 @@ impl Images {
             mutable_format: !is_depth(key.format),
             block_views: block_viewable(&key),
         };
-        hal::B::create_image(&d, system_first).map_err(|e| format!("{e} ({key:?})"))
+        hal::B::create_guest_image(&d, system_first).map_err(|e| format!("{e} ({key:?})"))
     }
 
     /// Recycles the uploads the GPU completed (in submission order); with
@@ -13697,3 +13871,60 @@ fn mip0_only() -> bool {
 static OVERWRITE_CENSUS: parking_lot::Mutex<std::collections::BTreeMap<(u64, u32, u32, String), [u64; 3]>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 /// The last buffer write that covered each GPU-owned image (base -> (write base, bytes)).
 static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(all(test, target_os = "linux"))]
+mod export_lease_tests {
+    use super::*;
+
+    fn prepare() -> u64 {
+        super::super::vk::init().unwrap();
+        let base = 0x7a10_0000;
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0, 0] };
+        with(|im| im.surface_image(&surface)).unwrap();
+        base
+    }
+
+    #[test]
+    #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run individually under the GPU lock"]
+    fn lease_pins_cache_and_returns_ownership() {
+        let base = prepare();
+        let lease = unsafe { export(base) }.expect("colour surface export");
+        let id = lease.backing.id;
+        assert!(IMAGES.try_lock().is_none(), "eviction cannot acquire the image cache during handoff");
+        assert!(unsafe { export(base) }.is_none(), "second lease cannot enter the locked cache");
+        // A different guest range can change without invalidating this target.
+        ::platform::guestmem::repaged(base + 4 * crate::mem::PAGE, crate::mem::PAGE);
+        unsafe { lease.cancel() }.unwrap();
+        assert!(IMAGES.try_lock().is_some());
+        let lease = unsafe { export(base) }.unwrap();
+        assert_eq!(lease.backing.id, id);
+        // The ready timeline stands in for a completed native submission; no native draw here.
+        let completion = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        assert_eq!(native_wrote(lease, completion, point).unwrap(), NativeWriteOutcome::Current);
+        assert!(IMAGES.try_lock().is_some());
+        assert!(!super::super::vk::image_export::active());
+        // A remap of the leased address retires the old copy after native completion,
+        // without stopping the device or leaving the old image in the cache.
+        let lease = unsafe { export_with_span(base, 4 * crate::mem::PAGE) }.unwrap();
+        let completion = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        ::platform::guestmem::repaged(base + crate::mem::PAGE, crate::mem::PAGE);
+        assert_eq!(native_wrote(lease, completion, point).unwrap(), NativeWriteOutcome::Discarded);
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!super::super::vk::image_export::active());
+        assert!(IMAGES.try_lock().is_some());
+        assert!(unsafe { export(base) }.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; deliberate failed handoff, run alone under the GPU lock"]
+    fn failed_handoff_stops_translated_gpu_use() {
+        let base = prepare();
+        let lease = unsafe { export(base) }.unwrap();
+        let invalid_syncobj: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        assert!(native_wrote(lease, invalid_syncobj, 1).is_err());
+        assert!(super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(unsafe { export(base) }.is_none());
+    }
+}
