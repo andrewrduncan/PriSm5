@@ -169,6 +169,45 @@ impl WorkList {
         &self.work
     }
 
+    /// Work `range` of the list as a list of its own (a backend's share of a list split between
+    /// backends, ARCH-SPEC §15): each node with the same state, its body, the runs and completion
+    /// items inside the range. A register a node before the range writes when it runs is deferred
+    /// to an earlier list (`Deferred::EARLIER`) in the slice.
+    pub fn slice(&self, range: Range<u32>) -> WorkList {
+        assert!(range.start <= range.end && range.end as usize <= self.work.len(), "a slice past the list");
+        let a = &self.arena;
+        let deferred = a
+            .deferred
+            .iter()
+            .map(|d| match d.by {
+                Deferred::EARLIER => *d,
+                by if by < range.start => Deferred { by: Deferred::EARLIER, ..*d },
+                by => Deferred { by: by - range.start, ..*d },
+            })
+            .collect();
+        let arena = Arena {
+            base: a.base.clone(),
+            first_on_base: false,
+            blocks: a.blocks.clone(),
+            groups: a.groups.clone(),
+            roots: a.roots.clone(),
+            versions: a.versions.clone(),
+            deferred,
+            groups_of: a.groups_of,
+        };
+        let work = self.work[range.start as usize..range.end as usize].to_vec();
+        let runs = self
+            .runs
+            .iter()
+            .filter_map(|r| {
+                let (s, e) = (r.start.max(range.start), r.end.min(range.end));
+                (s < e).then(|| s - range.start..e - range.start)
+            })
+            .collect();
+        let items = self.items.iter().filter(|i| range.contains(&i.0)).map(|&(at, n)| (at - range.start, n)).collect();
+        WorkList { arena, work, words: self.words.clone(), runs, items }
+    }
+
     /// The stretches of `work` the guest put nothing between that orders it: from a draw or dispatch
     /// to the last one before any other work (an event, a release, a wait, a memory write), markers
     /// within. What a backend can also take along (a wait already met, say) is its own matter.
@@ -769,6 +808,33 @@ mod tests {
         for w in l.work() {
             assert_eq!(l.register(w.state, Bank::Shader, 4), 7);
         }
+    }
+
+    #[test]
+    fn slices_keep_state_body_runs_and_items() {
+        let mut b = Builder::new(64, 1024, 64, &[]);
+        let read = |_| 7;
+        let set = |v: u32| Node { source: Source { address: 0, words: 3 }, header: 0, op: Op::State(State::Set { bank: Bank::Shader, first: 5, values: Body { first: 1, count: 1 } }) };
+        let dispatch = Node { source: Source { address: 0, words: 5 }, header: 0, op: Op::Dispatch(crate::ir::Dispatch::Direct { groups: [1, 1, 1], initiator: 0 }) };
+        let write = Node { source: Source { address: 0, words: 5 }, header: 0, op: Op::Memory(Memory::Write { destination: 5, fixed_address: false, address: 0x1000, data: Body { first: 3, count: 2 } }) };
+        b.push(set(0), &read).unwrap();
+        b.push(dispatch, &read).unwrap();
+        b.push(dispatch, &read).unwrap();
+        let w = b.push(write, &read).unwrap().unwrap();
+        b.item(w, 9);
+        b.push(dispatch, &read).unwrap();
+        let (l, _) = b.take(None);
+        assert_eq!(l.runs(), &[0..2, 3..4]);
+        let s = l.slice(1..4);
+        assert_eq!(s.work().len(), 3);
+        assert_eq!(s.runs(), &[0..1, 2..3]);
+        assert_eq!(s.items(), &[(1, 9)]);
+        assert_eq!(s.body(&s.work()[1]), l.body(&l.work()[w as usize]));
+        for (i, x) in s.work().iter().enumerate() {
+            assert_eq!(s.register(x.state, Bank::Shader, 5), l.register(l.work()[i + 1].state, Bank::Shader, 5));
+        }
+        assert_eq!(s.register(s.work()[0].state, Bank::Shader, 5), 7);
+        assert!(l.slice(4..4).is_empty());
     }
 
     #[test]

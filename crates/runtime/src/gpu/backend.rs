@@ -12,6 +12,8 @@ use super::{dmempool, exec, present};
 
 pub(super) mod immediate;
 #[cfg(target_os = "linux")]
+pub(crate) mod composite;
+#[cfg(target_os = "linux")]
 pub(crate) mod native;
 
 /// Immediate recording is statically dispatched on every command. The concrete queue also

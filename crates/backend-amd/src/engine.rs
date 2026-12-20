@@ -34,6 +34,11 @@ use std::time::{Duration, Instant};
 pub trait NativeHost: Send + Sync {
     /// A guest dword (None: not mapped readable).
     fn read_u32(&self, va: u64) -> Option<u32>;
+    /// Runs `f` with a dword reader over guest memory that stays valid for the whole call (one
+    /// lock for many reads). The reader returns None for what is not mapped readable.
+    fn read_with(&self, f: &mut dyn FnMut(&dyn Fn(u64) -> Option<u32>)) {
+        f(&|va| self.read_u32(va))
+    }
     /// The guest program at `code_base`, to its end.
     fn program(&self, code_base: u64) -> Option<Arc<[u32]>>;
     /// Shows a display buffer the GPU has finished writing (Vulkan's present).
@@ -62,9 +67,17 @@ const CODE_BLOCK: u64 = 4 << 20;
 /// Tail padding after a placed program (instruction prefetch past the end).
 const CODE_PAD: u64 = 8 << 10;
 
+struct PlanInfo {
+    words: Arc<[u32]>,
+    resources: Vec<rdna::analysis::Resource>,
+}
+
 struct Placed {
     va: u64,
     vgprs: u32,
+    /// The guest ranges the program writes, from its written buffers' descriptors; None when
+    /// it writes through anything else (an image, a raw pointer) or a descriptor is not known.
+    writes: Option<Vec<(u64, u64)>>,
 }
 
 /// Lifted programs in executable memory, by guest program and descriptor snapshot.
@@ -73,6 +86,8 @@ struct Code {
     blocks: Vec<GpuBuf>,
     used: u64,
     programs: HashMap<u64, Result<Arc<Placed>, String>>,
+    /// Programs' words and resources by (code base, RSRC1, RSRC2, wave): the analysis is done once.
+    plans: HashMap<(u64, u32, u32, u8), Result<Arc<PlanInfo>, String>>,
 }
 
 pub struct NativeBackend {
@@ -227,17 +242,38 @@ impl NativeBackend {
 
     /// The host program for the dispatch, placed in executable memory.
     fn program(&self, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8, user: &[u32]) -> Result<Arc<Placed>, String> {
-        let words = self.host.program(code_base).ok_or_else(|| format!("compute program at {code_base:#x} is not readable"))?;
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
-        let plan = ComputePlan::new(&words, launch).map_err(|e| e.0)?;
-        // Descriptor snapshots from the dispatch's user data and guest memory, now.
-        let resources = &plan.resources().resources;
+        let info = {
+            let cached = self.code.lock().unwrap().plans.get(&(code_base, rsrc1, rsrc2, wave)).cloned();
+            match cached {
+                Some(i) => i?,
+                None => {
+                    let info = self
+                        .host
+                        .program(code_base)
+                        .ok_or_else(|| format!("compute program at {code_base:#x} is not readable"))
+                        .and_then(|words| {
+                            let resources = ComputePlan::new(&words, launch).map_err(|e| e.0)?.resources().resources.clone();
+                            Ok(Arc::new(PlanInfo { words, resources }))
+                        });
+                    self.code.lock().unwrap().plans.insert((code_base, rsrc1, rsrc2, wave), info.clone());
+                    info?
+                }
+            }
+        };
+        let words = &info.words;
+        let resources = &info.resources;
+        // Descriptor snapshots from the dispatch's user data and guest memory, now (one lock).
+        let mut descriptors: Vec<Option<Vec<u32>>> = Vec::with_capacity(resources.len());
+        self.host.read_with(&mut |read| {
+            descriptors.extend(resources.iter().map(|r| r.dwords.iter().map(|p| word(read, p, user, code_base)).collect::<Option<Vec<u32>>>()));
+        });
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
         let mut h = Fnv::new();
         h.add(&[code_base as u32, (code_base >> 32) as u32, rsrc1, rsrc2, wave as u32]);
-        for (i, r) in resources.iter().enumerate() {
-            let Some(d) = r.dwords.iter().map(|p| self.word(p, user, code_base)).collect::<Option<Vec<u32>>>() else { continue };
+        for (i, (r, d)) in resources.iter().zip(descriptors).enumerate() {
+            let Some(d) = d else { continue };
             h.add(&[i as u32]);
             h.add(&d);
             match r.kind {
@@ -251,6 +287,8 @@ impl NativeBackend {
         if let Some(p) = self.code.lock().unwrap().programs.get(&id) {
             return p.clone();
         }
+        let writes = write_set(resources, &buffers);
+        let plan = ComputePlan::new(words, launch).map_err(|e| e.0)?;
         let prepared = reenc::prepare(&plan, Descriptors::Guest(DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() })).map_err(|e| e.0);
         let placed = prepared.and_then(|prepared| {
             let key = store::Key {
@@ -273,14 +311,14 @@ impl NativeBackend {
                 return Err(format!("quarantined: {why}"));
             }
             let (lifted, _, _) = self.store.get_or_lift(&key, || self.bridge.lift_wave(self.gfx, wave, &key.listing, Some(rsrc2), 0))?;
-            self.place(&lifted)
+            self.place(&lifted, writes)
         });
         let placed = placed.map(Arc::new);
         self.code.lock().unwrap().programs.insert(id, placed.clone());
         placed
     }
 
-    fn place(&self, lifted: &aco::Lifted) -> Result<Placed, String> {
+    fn place(&self, lifted: &aco::Lifted, writes: Option<Vec<(u64, u64)>>) -> Result<Placed, String> {
         let bytes: Vec<u8> = lifted.code.iter().flat_map(|w| w.to_le_bytes()).collect();
         let need = (bytes.len() as u64 + CODE_PAD).next_multiple_of(256);
         if need > CODE_BLOCK {
@@ -295,32 +333,7 @@ impl NativeBackend {
         code.used += need;
         let block = code.blocks.last().unwrap();
         block.write(at, &bytes);
-        Ok(Placed { va: block.va + at, vgprs: lifted.vgprs.max(1) })
-    }
-
-    fn word(&self, p: &Prov, user: &[u32], code_base: u64) -> Option<u32> {
-        match p {
-            Prov::Const(c) => Some(*c),
-            Prov::User(i) => user.get(*i as usize).copied(),
-            Prov::Mem(q, off) => self.host.read_u32(self.ptr(q, user, code_base)? + *off as u64),
-            Prov::PtrLo(q, b) => Some((self.ptr(q, user, code_base)? + *b as u64) as u32),
-            Prov::PtrHi(q, b) => Some(((self.ptr(q, user, code_base)? + *b as u64) >> 32) as u32),
-            _ => None,
-        }
-    }
-
-    fn ptr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Option<u64> {
-        let u = |i: u16| user.get(i as usize).copied();
-        match p {
-            Ptr::User(i) => Some(u(*i)? as u64 | (u(*i + 1)? as u64) << 32),
-            Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
-                let b = self.ptr(inner, user, code_base)? + *off as u64;
-                let v = self.host.read_u32(b)? as u64 | (self.host.read_u32(b + 4)? as u64) << 32;
-                Some(if matches!(p, Ptr::Base(..)) { v & 0xFFFF_FFFF_FFFF } else { v })
-            }
-            Ptr::Pair(lo, hi, clear) => Some((u(*lo)? & !clear) as u64 | (u(*hi)? as u64 & 0xFFFF) << 32),
-            Ptr::Pc(o) => Some(code_base + o),
-        }
+        Ok(Placed { va: block.va + at, vgprs: lifted.vgprs.max(1), writes })
     }
 
     /// The list's work as backend-amd items, or why the native path cannot run it.
@@ -359,15 +372,7 @@ impl NativeBackend {
                 }
                 Op::Dispatch(GuestDispatch::Direct { groups, initiator }) => {
                     let r = |i: usize| list.register(work.state, Bank::Shader, i);
-                    let code_base = (r(sh::PGM_LO) as u64) << 8 | (r(sh::PGM_LO + 1) as u64 & 0xff) << 40;
-                    let (rsrc1, rsrc2) = (r(sh::PGM_RSRC1), r(sh::PGM_RSRC2));
-                    if rsrc2 & 1 != 0 {
-                        return Err(format!("{at:#x}: compute program {code_base:#x} uses scratch"));
-                    }
-                    let wave = if initiator & 0x8000 != 0 { 32 } else { 64 };
-                    let n_user = ((rsrc2 >> 1) & 31) as usize;
-                    let user: Vec<u32> = (0..n_user).map(|i| r(sh::USER_DATA_0 + i)).collect();
-                    let p = self.program(code_base, rsrc1, rsrc2, wave, &user).map_err(|e| format!("{at:#x}: compute program {code_base:#x}: {e}"))?;
+                    let (p, rsrc1, rsrc2, wave, user) = self.dispatch_program(list, index)?;
                     let granule = if wave == 32 { 8 } else { 4 };
                     out.push(entry(Item::Dispatch(Dispatch {
                         code_va: p.va,
@@ -386,6 +391,42 @@ impl NativeBackend {
             }
         }
         Ok(out)
+    }
+
+    /// The placed program of dispatch `index` of `list` and its launch registers.
+    fn dispatch_program(&self, list: &WorkList, index: usize) -> Result<(Arc<Placed>, u32, u32, u8, Vec<u32>), String> {
+        let work = &list.work()[index];
+        let at = work.node.source.address;
+        let Op::Dispatch(GuestDispatch::Direct { initiator, .. }) = work.node.op else { return Err(format!("{at:#x}: not a direct dispatch")) };
+        let r = |i: usize| list.register(work.state, Bank::Shader, i);
+        let code_base = (r(sh::PGM_LO) as u64) << 8 | (r(sh::PGM_LO + 1) as u64 & 0xff) << 40;
+        let (rsrc1, rsrc2) = (r(sh::PGM_RSRC1), r(sh::PGM_RSRC2));
+        if rsrc2 & 1 != 0 {
+            return Err(format!("{at:#x}: compute program {code_base:#x} uses scratch"));
+        }
+        let wave = if initiator & 0x8000 != 0 { 32 } else { 64 };
+        let n_user = ((rsrc2 >> 1) & 31) as usize;
+        let user: Vec<u32> = (0..n_user).map(|i| r(sh::USER_DATA_0 + i)).collect();
+        let p = self.program(code_base, rsrc1, rsrc2, wave, &user).map_err(|e| format!("{at:#x}: compute program {code_base:#x}: {e}"))?;
+        Ok((p, rsrc1, rsrc2, wave, user))
+    }
+
+    /// Whether dispatch `index` of `list` can run natively, and the guest ranges it writes
+    /// (ARCH-SPEC §15 (2)): Err with the reason when not, Ok(None) when it can but writes
+    /// through something whose extent is not declared.
+    pub fn admit_dispatch(&self, list: &WorkList, index: usize) -> Result<Option<Vec<(u64, u64)>>, String> {
+        Ok(self.dispatch_program(list, index)?.0.writes.clone())
+    }
+
+    /// Runs `list` on queue `q`, or says why the native path cannot (nothing submitted then).
+    pub fn try_submit(&self, q: QueueId, list: &WorkList) -> Result<Ticket, String> {
+        let lane = self.lane(q);
+        let entries = self.translate(lane, list)?;
+        self.lists.fetch_add(1, Ordering::Relaxed);
+        match self.queues.submit(lane, &entries) {
+            Ok(t) => Ok(Ticket { queue: q, seq: t.seq }),
+            Err(e) => self.refuse(&format!("native submit failed: {e:?}")),
+        }
     }
 
     fn release(&self, out: &mut Vec<Entry>, r: Release, item: Option<u64>, at: u64) -> Result<(), String> {
@@ -418,6 +459,55 @@ impl NativeBackend {
 
     fn ticket(&self, t: Ticket) -> Option<sync::Ticket> {
         Some(sync::Ticket { queue: self.known_lane(t.queue)?, seq: t.seq })
+    }
+}
+
+/// The ranges written buffers cover, from their V#s (base, stride, records); None when anything
+/// written is not a buffer with a known V#, or a range is empty or implausible.
+fn write_set(resources: &[rdna::analysis::Resource], buffers: &[Option<[u32; 4]>]) -> Option<Vec<(u64, u64)>> {
+    let mut out = Vec::new();
+    for (r, b) in resources.iter().zip(buffers) {
+        if !r.written {
+            continue;
+        }
+        let w = match (r.kind, b) {
+            (ResKind::Buffer, Some(w)) => w,
+            _ => return None,
+        };
+        let base = w[0] as u64 | ((w[1] & 0xffff) as u64) << 32;
+        let stride = ((w[1] >> 16) & 0x3fff) as u64;
+        let bytes = if stride == 0 { w[2] as u64 } else { stride * w[2] as u64 };
+        if base == 0 || bytes == 0 || bytes > 1 << 32 {
+            return None;
+        }
+        out.push((base, bytes));
+    }
+    Some(out)
+}
+
+/// A descriptor dword from its provenance (None: one this does not evaluate, or unreadable).
+fn word(read: &dyn Fn(u64) -> Option<u32>, p: &Prov, user: &[u32], code_base: u64) -> Option<u32> {
+    match p {
+        Prov::Const(c) => Some(*c),
+        Prov::User(i) => user.get(*i as usize).copied(),
+        Prov::Mem(q, off) => read(ptr(read, q, user, code_base)? + *off as u64),
+        Prov::PtrLo(q, b) => Some((ptr(read, q, user, code_base)? + *b as u64) as u32),
+        Prov::PtrHi(q, b) => Some(((ptr(read, q, user, code_base)? + *b as u64) >> 32) as u32),
+        _ => None,
+    }
+}
+
+fn ptr(read: &dyn Fn(u64) -> Option<u32>, p: &Ptr, user: &[u32], code_base: u64) -> Option<u64> {
+    let u = |i: u16| user.get(i as usize).copied();
+    match p {
+        Ptr::User(i) => Some(u(*i)? as u64 | (u(*i + 1)? as u64) << 32),
+        Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
+            let b = ptr(read, inner, user, code_base)? + *off as u64;
+            let v = read(b)? as u64 | (read(b + 4)? as u64) << 32;
+            Some(if matches!(p, Ptr::Base(..)) { v & 0xFFFF_FFFF_FFFF } else { v })
+        }
+        Ptr::Pair(lo, hi, clear) => Some((u(*lo)? & !clear) as u64 | (u(*hi)? as u64 & 0xFFFF) << 32),
+        Ptr::Pc(o) => Some(code_base + o),
     }
 }
 
@@ -511,13 +601,7 @@ impl Backend for NativeBackend {
     fn begin_submission(&self, _q: QueueId, _index: u64, _submitted_at: Instant) {}
 
     fn submit(&self, q: QueueId, list: WorkList) -> Ticket {
-        let lane = self.lane(q);
-        let entries = self.translate(lane, &list).unwrap_or_else(|e| self.refuse(&e));
-        self.lists.fetch_add(1, Ordering::Relaxed);
-        match self.queues.submit(lane, &entries) {
-            Ok(t) => Ticket { queue: q, seq: t.seq },
-            Err(e) => self.refuse(&format!("native submit failed: {e:?}")),
-        }
+        self.try_submit(q, &list).unwrap_or_else(|e| self.refuse(&e))
     }
 
     fn satisfied(&self, _q: QueueId, cond: &WaitCond) -> bool {

@@ -1,0 +1,374 @@
+//! M7a routing (ARCH-SPEC §15, overhaul/M7a-routing.md): `DS_BACKEND=native` with
+//! `DS_NATIVE_STAGES=none|compute` runs the process on Vulkan's list consumer and the native
+//! backend together. Each work list is cut where the backend changes:
+//! - a direct dispatch goes native when the stage is on and native admits it with a declared
+//!   write set (§15 (2)); anything else that does work goes to Vulkan;
+//! - an ordering node (label, wait, memory write, barrier) follows the work before it, when the
+//!   native backend can run it.
+//!
+//! Order between the pieces of one queue: a piece on the other backend than the piece before it
+//! starts once that piece completed, waited on the CPU and counted (`composite cpu waits`, §15
+//! (1); the GPU-side edge comes later). So each queue's completion items reach the front end in
+//! queue order without reordering here.
+//!
+//! Composite's tickets are its own per-queue sequence, one a list, each the last piece's ticket.
+use super::{vulkan, VulkanBackend};
+use backend_amd::engine::NativeBackend;
+use gpu_backend::*;
+use guest_gpu::ir::{Control, Frame, Memory, Op, Sync as GuestSync};
+use parking_lot::Mutex;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Vulkan's `gpu_wrote` (GTAHELP, §15 (3)) is not built yet: until it is, a native piece that
+/// writes memory Vulkan may hold is not routed.
+const VULKAN_GPU_WROTE: bool = false;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stages {
+    None,
+    Compute,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Vulkan,
+    Native,
+}
+
+#[derive(Default)]
+struct Lane {
+    next: u64,
+    /// The backend and ticket of the last piece submitted.
+    last: Option<(Side, Ticket)>,
+    /// Composite seq -> the list's last piece, oldest first, until done.
+    lists: VecDeque<(u64, Side, Ticket)>,
+}
+
+/// Counters (status line and the M7a speed report).
+#[derive(Default)]
+struct Counts {
+    lists: AtomicU64,
+    split: AtomicU64,
+    pieces: [AtomicU64; 2],
+    native_dispatches: AtomicU64,
+    vulkan_dispatches: AtomicU64,
+    cpu_waits: AtomicU64,
+    cpu_wait_us: AtomicU64,
+    refused: AtomicU64,
+    write_set_unknown: AtomicU64,
+    gpu_wrote_missing: AtomicU64,
+    late_refusals: AtomicU64,
+}
+
+pub struct Composite {
+    native: &'static NativeBackend,
+    vulkan: &'static VulkanBackend,
+    stages: Stages,
+    caps: Caps,
+    lanes: Mutex<HashMap<QueueId, Arc<Mutex<Lane>>>>,
+    counts: Counts,
+    /// The first refusal reason of each kind, for the status line.
+    first_refusal: Mutex<Option<String>>,
+}
+
+impl Composite {
+    pub fn new(native: &'static NativeBackend, stages: Stages) -> Self {
+        let mut caps = native.caps().clone();
+        caps.work_lists = true;
+        Self { native, vulkan: vulkan(), stages, caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None) }
+    }
+
+    fn lane(&self, q: QueueId) -> Arc<Mutex<Lane>> {
+        self.lanes.lock().entry(q).or_default().clone()
+    }
+
+    /// Whether the native backend runs `op` when it is in a native piece.
+    fn native_runs(op: &Op) -> bool {
+        match op {
+            Op::Release(r) => r.data_kind() <= 3,
+            Op::Wait(w) => w.at.compares_memory(),
+            Op::Memory(Memory::Write { destination: 1 | 2 | 5, fixed_address: false, .. }) => true,
+            Op::Sync(GuestSync::Event { counters: None, .. } | GuestSync::Acquire { .. } | GuestSync::PfpSyncMe) => true,
+            Op::State(_) | Op::Marker(_) | Op::Nop | Op::Control(Control::Rewind { .. }) => true,
+            _ => false,
+        }
+    }
+
+    /// The backend of each work node, and the native pieces' declared writes.
+    fn route(&self, list: &WorkList) -> (Vec<Side>, Vec<(u64, u64)>) {
+        let mut sides = Vec::with_capacity(list.work().len());
+        let mut writes = Vec::new();
+        let mut prev = Side::Vulkan;
+        for (i, w) in list.work().iter().enumerate() {
+            let side = match w.node.op {
+                Op::Dispatch(guest_gpu::ir::Dispatch::Direct { .. }) if self.stages == Stages::Compute => match self.native.admit_dispatch(list, i) {
+                    Ok(Some(ranges)) if ranges.is_empty() || VULKAN_GPU_WROTE => {
+                        writes.extend(ranges);
+                        Side::Native
+                    }
+                    Ok(Some(_)) => {
+                        self.counts.gpu_wrote_missing.fetch_add(1, Relaxed);
+                        Side::Vulkan
+                    }
+                    Ok(None) => {
+                        self.counts.write_set_unknown.fetch_add(1, Relaxed);
+                        Side::Vulkan
+                    }
+                    Err(e) => {
+                        self.counts.refused.fetch_add(1, Relaxed);
+                        self.first_refusal.lock().get_or_insert(e);
+                        Side::Vulkan
+                    }
+                },
+                // (Flips stay with Vulkan, which presents.)
+                Op::Frame(Frame::Flip { .. }) => Side::Vulkan,
+                ref op if prev == Side::Native && Self::native_runs(op) => {
+                    // A label or memory write a native piece performs is a write Vulkan must hear of.
+                    match *op {
+                        Op::Release(r) if r.data_kind() != 0 => writes.push((r.address, if r.data_kind() == 1 { 4 } else { 8 })),
+                        Op::Memory(Memory::Write { address, data, .. }) => writes.push((address, 4 * data.count as u64)),
+                        _ => {}
+                    }
+                    Side::Native
+                }
+                _ => Side::Vulkan,
+            };
+            match (side, w.node.op) {
+                (Side::Native, Op::Dispatch(_)) => self.counts.native_dispatches.fetch_add(1, Relaxed),
+                (Side::Vulkan, Op::Dispatch(_)) => self.counts.vulkan_dispatches.fetch_add(1, Relaxed),
+                _ => 0,
+            };
+            sides.push(side);
+            prev = side;
+        }
+        (sides, writes)
+    }
+
+    /// Waits on the CPU for a piece of the other backend (counted).
+    fn edge(&self, side: Side, t: Ticket) {
+        let t0 = Instant::now();
+        loop {
+            let r = match side {
+                Side::Vulkan => self.vulkan.wait(t, Duration::from_millis(100)),
+                Side::Native => self.native.wait(t, Duration::from_millis(100)),
+            };
+            if r != WaitResult::Timeout || super::super::shutting_down() {
+                break;
+            }
+        }
+        self.counts.cpu_waits.fetch_add(1, Relaxed);
+        self.counts.cpu_wait_us.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+    }
+
+    fn inner_done(&self, side: Side, t: Ticket) -> bool {
+        match side {
+            Side::Vulkan => self.vulkan.done(t),
+            Side::Native => self.native.done(t),
+        }
+    }
+
+    /// The entry of a Composite ticket; None once it is known done (or never was).
+    fn find(&self, t: Ticket) -> Option<(Side, Ticket)> {
+        let lane = self.lanes.lock().get(&t.queue).cloned()?;
+        let lane = lane.lock();
+        lane.lists.iter().find(|e| e.0 >= t.seq).map(|e| (e.1, e.2))
+    }
+}
+
+impl Backend for Composite {
+    fn caps(&self) -> &Caps {
+        &self.caps
+    }
+
+    fn describe(&self, out: &mut String) {
+        use std::fmt::Write;
+        let _ = writeln!(out, "GPU backend: composite (native stages {:?}) over Vulkan's list consumer", self.stages);
+        self.native.describe(out);
+        self.vulkan.describe(out);
+    }
+
+    fn set_sink(&self, sink: Arc<dyn CompletionSink>) {
+        self.native.set_sink(sink.clone());
+        self.vulkan.set_sink(sink);
+    }
+
+    fn prepare(&self, p: &ProgramRef, why: Prepare) -> ProgramStatus {
+        self.vulkan.prepare(p, why)
+    }
+
+    fn mapped(&self, ev: &MapEvent<'_>) {
+        self.vulkan.mapped(ev);
+        self.native.mapped(ev);
+    }
+
+    fn unmapping(&self, ev: &UnmapEvent<'_>) {
+        self.vulkan.unmapping(ev);
+        self.native.unmapping(ev);
+    }
+
+    fn host_wrote(&self, range: GuestRange) {
+        self.vulkan.host_wrote(range);
+    }
+
+    fn gpu_wrote(&self, range: GuestRange, by: &TicketSet) {
+        self.vulkan.gpu_wrote(range, by);
+    }
+
+    fn begin_submission(&self, q: QueueId, index: u64, submitted_at: Instant) {
+        self.vulkan.begin_submission(q, index, submitted_at);
+    }
+
+    fn submit(&self, q: QueueId, list: WorkList) -> Ticket {
+        let lane = self.lane(q);
+        let mut lane = lane.lock();
+        self.counts.lists.fetch_add(1, Relaxed);
+        let (sides, writes) = if self.stages == Stages::None { (vec![Side::Vulkan; list.work().len()], Vec::new()) } else { self.route(&list) };
+        // The pieces: runs of one backend.
+        let mut pieces: Vec<(Side, std::ops::Range<u32>)> = Vec::new();
+        for (i, &s) in sides.iter().enumerate() {
+            match pieces.last_mut() {
+                Some((side, r)) if *side == s => r.end = i as u32 + 1,
+                _ => pieces.push((s, i as u32..i as u32 + 1)),
+            }
+        }
+        if pieces.is_empty() {
+            pieces.push((Side::Vulkan, 0..0));
+        }
+        if pieces.len() > 1 {
+            self.counts.split.fetch_add(1, Relaxed);
+        }
+        let whole = pieces.len() == 1;
+        let mut list = Some(list);
+        for (side, range) in pieces {
+            if let Some((prev, t)) = lane.last {
+                if prev != side {
+                    self.edge(prev, t);
+                }
+            }
+            let piece = if whole { list.take().unwrap() } else { list.as_ref().unwrap().slice(range) };
+            let t = match side {
+                Side::Vulkan => self.vulkan.submit(q, piece),
+                Side::Native => match self.native.try_submit(q, &piece) {
+                    Ok(t) => {
+                        if VULKAN_GPU_WROTE && !writes.is_empty() {
+                            let mut by = TicketSet::default();
+                            by.insert(t);
+                            for &(start, size) in &writes {
+                                self.vulkan.gpu_wrote(GuestRange { start, size }, &by);
+                            }
+                        }
+                        t
+                    }
+                    Err(e) => {
+                        // (Admitted, then refused in translation: it runs on Vulkan.)
+                        self.counts.late_refusals.fetch_add(1, Relaxed);
+                        self.first_refusal.lock().get_or_insert(e);
+                        if let Some((Side::Native, t)) = lane.last {
+                            self.edge(Side::Native, t);
+                        }
+                        lane.last = None;
+                        self.counts.pieces[0].fetch_add(1, Relaxed);
+                        let t = self.vulkan.submit(q, piece);
+                        lane.last = Some((Side::Vulkan, t));
+                        continue;
+                    }
+                },
+            };
+            self.counts.pieces[(side == Side::Native) as usize].fetch_add(1, Relaxed);
+            lane.last = Some((side, t));
+        }
+        // Done lists leave the map.
+        while lane.lists.front().is_some_and(|&(_, s, t)| self.inner_done(s, t)) {
+            lane.lists.pop_front();
+        }
+        lane.next += 1;
+        let seq = lane.next;
+        let (side, t) = lane.last.expect("a piece was submitted");
+        lane.lists.push_back((seq, side, t));
+        Ticket { queue: q, seq }
+    }
+
+    fn satisfied(&self, q: QueueId, cond: &WaitCond) -> bool {
+        self.vulkan.satisfied(q, cond)
+    }
+
+    fn pending_writer(&self, range: GuestRange) -> Option<TicketSet> {
+        // Vulkan's own (global) tickets as they are; native work in flight as the Composite
+        // tickets of the lists that hold it.
+        let mut set = self.vulkan.pending_writer(range).unwrap_or_default();
+        if self.native.pending_writer(range).is_some() {
+            for (q, lane) in self.lanes.lock().iter() {
+                if let Some(&(seq, Side::Native, _)) = lane.lock().lists.iter().rev().find(|e| e.1 == Side::Native) {
+                    set.insert(Ticket { queue: *q, seq });
+                }
+            }
+        }
+        (!set.tickets().is_empty()).then_some(set)
+    }
+
+    fn make_current(&self, q: QueueId, range: GuestRange, commands: bool) {
+        self.vulkan.make_current(q, range, commands);
+    }
+
+    fn done(&self, t: Ticket) -> bool {
+        if t.queue == QueueId::GLOBAL {
+            return self.vulkan.done(t);
+        }
+        self.find(t).is_none_or(|(s, inner)| self.inner_done(s, inner))
+    }
+
+    fn wait(&self, t: Ticket, timeout: Duration) -> WaitResult {
+        if t.queue == QueueId::GLOBAL {
+            return self.vulkan.wait(t, timeout);
+        }
+        match self.find(t) {
+            None => WaitResult::Complete,
+            Some((Side::Vulkan, inner)) => self.vulkan.wait(inner, timeout),
+            Some((Side::Native, inner)) => self.native.wait(inner, timeout),
+        }
+    }
+
+    fn present(&self, flip: &FlipItem, after: Ticket) -> PresentResult {
+        if !self.done(after) {
+            return PresentResult::Deferred;
+        }
+        self.vulkan.present(flip, Ticket::global(0))
+    }
+
+    fn budget(&self) -> MemBudget {
+        self.vulkan.budget()
+    }
+
+    fn device_lost(&self) -> Option<LostInfo> {
+        self.vulkan.device_lost().or_else(|| self.native.device_lost())
+    }
+
+    fn status(&self, out: &mut String) {
+        use std::fmt::Write;
+        let c = &self.counts;
+        let n = |a: &AtomicU64| a.load(Relaxed);
+        let _ = writeln!(
+            out,
+            "composite: {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us); not routed: refused {}, write set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
+            n(&c.lists),
+            n(&c.split),
+            n(&c.pieces[0]),
+            n(&c.pieces[1]),
+            n(&c.native_dispatches),
+            n(&c.vulkan_dispatches),
+            n(&c.cpu_waits),
+            n(&c.cpu_wait_us),
+            n(&c.refused),
+            n(&c.write_set_unknown),
+            n(&c.gpu_wrote_missing),
+            n(&c.late_refusals),
+            self.first_refusal.lock().as_deref().unwrap_or("none")
+        );
+        self.native.status(out);
+        out.push('\n');
+        self.vulkan.status(out);
+    }
+}
