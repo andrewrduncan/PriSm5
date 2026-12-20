@@ -262,21 +262,78 @@ fn host_vsharp_format(guest: u8) -> Option<u32> {
     })
 }
 
+/// Identify a MUBUF descriptor user (true for formatted operations). Cache-control
+/// instructions and other encodings have no V# conversion in this pass.
+fn vsharp_user(i: &Inst) -> Result<Option<bool>, Refusal> {
+    if i.enc != Enc::Mubuf {
+        return Ok(None);
+    }
+    let name = i.base_name().unwrap_or("");
+    if matches!(name, "buffer_gl0_inv" | "buffer_gl1_inv") {
+        return Ok(None);
+    }
+    if bits(i.w1, 23, 1) != 0 {
+        return Err(Refusal(format!("{:#x}: V# status-return form is not supported", i.pc)));
+    }
+    if name.starts_with("buffer_load_format_") || name.starts_with("buffer_store_format_") {
+        Ok(Some(true))
+    } else if name.starts_with("buffer_load_") || name.starts_with("buffer_store_") || name.starts_with("buffer_atomic_") {
+        Ok(Some(false))
+    } else {
+        Err(Refusal(format!("{:#x}: unsupported MUBUF instruction", i.pc)))
+    }
+}
+
+/// Select plain MUBUF conversions from proven descriptor snapshots, indexed by
+/// `Plan::resources`. The caller establishes that the flags and format in each
+/// snapshot hold at every dynamic use, including after any GPU writes. Base and
+/// count are never baked into the shader. Other resource encoding classes need
+/// their own admission checks. A missing or run-time-picked descriptor is refused.
+pub fn plain_vsharp_uses(
+    code: &[Inst], plan: &crate::analysis::Plan, descriptors: &[Option<[u32; 4]>],
+) -> Result<Vec<VsharpUse>, Refusal> {
+    let mut uses = Vec::new();
+    for i in code {
+        let Some(formatted) = vsharp_user(i)? else { continue };
+        let Some(&(resource, _)) = plan.inst_res.get(&i.pc) else {
+            return Err(Refusal(format!("{:#x}: MUBUF use has no descriptor provenance", i.pc)));
+        };
+        let Some(r) = plan.resources.get(resource) else {
+            return Err(Refusal(format!("{:#x}: MUBUF descriptor index is outside the plan", i.pc)));
+        };
+        if r.kind != crate::analysis::ResKind::Buffer || r.runtime || r.picked {
+            return Err(Refusal(format!("{:#x}: V# is not a single provable buffer resource", i.pc)));
+        }
+        let Some(words) = descriptors.get(resource).and_then(|words| *words) else {
+            return Err(Refusal(format!("{:#x}: V# has no valid descriptor snapshot", i.pc)));
+        };
+        if words[1] & 0xc000_0000 != 0 || words[3] & ((1 << 23) | (3 << 30)) != 0 {
+            return Err(Refusal(format!("{:#x}: V# is not a plain unswizzled buffer", i.pc)));
+        }
+        let guest_format = bits(words[3], 12, 7) as u8;
+        if formatted && host_vsharp_format(guest_format).is_none() {
+            return Err(Refusal(format!("{:#x}: V# format {guest_format} has no corresponding host format", i.pc)));
+        }
+        uses.push(VsharpUse { pc: i.pc, guest_format: Some(guest_format) });
+    }
+    Ok(uses)
+}
+
 /// Copy a plain descriptor into dead scalar registers and convert its layout. The
 /// native gfx1011 and gfx1036 bounds probes agree with gfx11's end checks, so the
 /// guest OOB_SELECT bits and the hardware memory instruction remain intact.
 fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>, Refusal> {
     use crate::asm::Asm;
     use crate::asm::Src::{I, L, S};
-    let name = i.base_name().unwrap_or("");
-    let formatted = name.starts_with("buffer_load_format_") || name.starts_with("buffer_store_format_");
-    let raw = !formatted && (name.starts_with("buffer_load_") || name.starts_with("buffer_store_") || name.starts_with("buffer_atomic_"));
-    let host_format = if raw {
+    let Some(formatted) = vsharp_user(i)? else {
+        return Err(Refusal(format!("{:#x}: instruction has no MUBUF descriptor to convert", i.pc)));
+    };
+    let host_format = if !formatted {
         if use_info.guest_format.is_some_and(|format| format >= 128) {
             return Err(Refusal(format!("{:#x}: guest V# format exceeds its field", i.pc)));
         }
         use_info.guest_format.map(|guest| (guest, if guest == 0 { 0 } else { 20 }))
-    } else if formatted {
+    } else {
         let Some(guest) = use_info.guest_format else {
             return Err(Refusal(format!("{:#x}: formatted V# needs a proved guest format", i.pc)));
         };
@@ -284,12 +341,7 @@ fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>
             return Err(Refusal(format!("{:#x}: formatted V# has no corresponding host format", i.pc)));
         };
         Some((guest, host))
-    } else {
-        return Err(Refusal(format!("{:#x}: unsupported V# instruction", i.pc)));
     };
-    if i.enc != Enc::Mubuf || bits(i.w1, 23, 1) != 0 {
-        return Err(Refusal(format!("{:#x}: unsupported plain V# shim shape", i.pc)));
-    }
     let source = i.buf_srsrc();
     if source + 4 > OP_VCC_LO {
         return Err(Refusal(format!("{:#x}: V# exceeds general-purpose SGPRs", i.pc)));
@@ -930,6 +982,38 @@ mod tests {
             case.code = out;
             assert_eq!(run_emu(&case).unwrap(), case.expect);
         }
+    }
+
+    #[test]
+    fn vsharp_admission_checks_snapshots_and_formatted_values() {
+        use crate::asm::Src::I;
+        let mut a = Asm::new();
+        a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, false, true);
+        a.mubuf("buffer_store_dword", 1, 0, 4, I(0), 0, true, false);
+        a.end();
+        let code = crate::decode_program(&a.words()).unwrap();
+        let plan = crate::analysis::analyze_opts(&code, 8, 0, false, false);
+        assert!(plan.errors.is_empty());
+        let mut words = vec![Some(crate::conformance::raw_buffer(0x1000, 64)); plan.resources.len()];
+        let uses = plain_vsharp_uses(&code, &plan, &words).unwrap();
+        assert_eq!(uses.len(), 2);
+        assert!(uses.iter().all(|u| u.guest_format == Some(22)));
+        let input = plan.inst_res[&code[0].pc].0;
+        let good = words[input].unwrap();
+        let mut bad = good;
+        bad[1] |= 1 << 31;
+        words[input] = Some(bad);
+        assert!(plain_vsharp_uses(&code, &plan, &words).is_err());
+        bad = good;
+        bad[3] = (good[3] & !(0x7f << 12)) | (30 << 12);
+        words[input] = Some(bad);
+        assert!(plain_vsharp_uses(&code, &plan, &words).is_err());
+        words[input] = None;
+        assert!(plain_vsharp_uses(&code, &plan, &words).is_err());
+        words[input] = Some(good);
+        let (out, st) = common_subset_with_vsharp_uses(&a.words(), &Opts::default(), &plain_vsharp_uses(&code, &plan, &words).unwrap(), 0xff).unwrap();
+        assert!(crate::decode_program(&out).is_ok());
+        assert_eq!(st.vsharp_shims, 2);
     }
 
     #[test]
