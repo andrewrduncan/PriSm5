@@ -14822,6 +14822,12 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
     }
 }
 
+/// The dispatch timings by program (`DS_PROFILE_GPU=1`): per key, [commands, ns in them, ns of
+/// shadow copies in, ns of shadow copies out] (`prism5 --e2-spec`).
+pub fn shader_times() -> Vec<(u64, [u64; 4])> {
+    SHADER_TIME.lock().as_ref().map(|m| m.iter().map(|(k, v)| (*k, *v)).collect()).unwrap_or_default()
+}
+
 /// Flips since the last `profile reset`.
 pub fn profile_flips() -> u64 {
     super::FRAMES.load(Ordering::Relaxed).saturating_sub(MERGE_FROM.load(Ordering::Relaxed))
