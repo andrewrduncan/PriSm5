@@ -8049,10 +8049,19 @@ impl Cp {
                 // natively instead (not predicated draws): the translated queue is flushed first.
                 let native = if super::native_gfx::on() && h & 1 == 0 { super::native_gfx::draw(self, args.as_ref()) } else { None };
                 let replaced = native.is_some_and(|mut d| {
-                    if let Some(e) = self.exec.as_mut() {
-                        e.flush();
-                        d.meta_idle = e.meta_idle(d.dcc_meta);
-                    }
+                    // The translated draw's target bookkeeping, in its order (`images::target`,
+                    // then `Exec::claim_meta`), after the flush: fills and clears it moves to the
+                    // image then make the export refuse, and the translated draw runs instead.
+                    let surface = match d.targets.as_slice() {
+                        &[(i, ..)] => super::exec::draw::color_surface(self, i).ok().flatten(),
+                        _ => None,
+                    };
+                    let Some(e) = self.exec.as_mut() else { return false };
+                    e.flush();
+                    let Some(s) = surface else { return false };
+                    let Ok(t) = super::images::target(&s) else { return false };
+                    e.claim_meta(t.key, s.meta, s.clear);
+                    d.meta_idle = e.meta_idle(s.meta) || s.meta == 0;
                     crate::native_vm::gfx_shadow::replace(d)
                 });
                 match args {

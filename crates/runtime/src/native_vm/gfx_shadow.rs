@@ -50,8 +50,8 @@ pub struct DrawIn {
     pub index: Option<(u64, u32, u32)>,
     /// CB_COLORn_DCC_BASE of the single target when it has DCC_ENABLE (else 0).
     pub dcc_meta: u64,
-    /// Set by the caller after its flush: the translated draw's metadata claim for `dcc_meta`
-    /// would do nothing (no held work, no pending fast clear on that metadata).
+    /// Set by the caller after its flush and the translated path's own target bookkeeping
+    /// (`images::target`, `claim_meta`): no held work and no pending fast clear on the metadata.
     pub meta_idle: bool,
 }
 
@@ -314,7 +314,10 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let attrib3 = d.regs.iter().find(|r| r.0 == 0x28ee0 + 4 * i).map_or(0, |r| r.1);
     // DCC_ENABLE without FAST_CLEAR: the host image holds the colour itself and the translated
     // path only claims pending fast clears on the metadata, which the caller found idle.
-    let dcc_ok = info & (1 << 28) != 0 && d.dcc_meta != 0 && d.meta_idle;
+    // Behind DS_NATIVE_GFX_DCC=1 until a byte compare against the translated target (R2 21:00Z).
+    static DCC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let dcc_on = *DCC.get_or_init(|| std::env::var("DS_NATIVE_GFX_DCC").ok().as_deref() == Some("1"));
+    let dcc_ok = dcc_on && info & (1 << 28) != 0 && d.dcc_meta != 0 && d.meta_idle;
     if base == 0 || view != 0 || attrib2 >> 28 != 0 || attrib3 & 0x1fff != 0 || (attrib3 >> 24) & 3 != 1
         || info & (1 << 13) != 0 || (info & (1 << 28) != 0 && !dcc_ok)
     {
