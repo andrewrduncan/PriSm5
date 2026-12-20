@@ -5173,7 +5173,7 @@ pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<P
         let view_key = img.views.iter().find(|(k, v)| **v == view && k.0 == key.format).map(|(k, _)| *k)?;
         let id = img.mem.export_id()?;
         let source = match img.source {
-            Some(region) if before.is_some_and(|(r, g)| r == region && super::track::settled_gen(region) == Some(g)) => before,
+            Some(region) if super::track::protected() && before.is_some_and(|(r, g)| r == region && super::track::settled_gen(region) == Some(g)) => before,
             None if img.gpu_written => None,
             _ => return None,
         };
@@ -14106,7 +14106,7 @@ mod export_lease_tests {
                     let b = hal::ImageBarrier::new(image, range, hal::Layout::Undefined, hal::Layout::General).access(hal::Access::empty(), hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                     hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL, &[], &[b]);
                 });
-                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&t).unwrap(), layout: Some(t), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: None, checked_frame: 0, write_gen: 17, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&t).unwrap(), layout: Some(t), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
                 im.gpu_bases.insert(k.base);
                 im.index_owned(k);
             });
@@ -14118,6 +14118,7 @@ mod export_lease_tests {
         mip.last_level = 1;
         let volume = make(0x7a30_0000, 56, 10, 4, 4, 0);
         let samples = [prepare_native_sample(&bc, None).unwrap(), prepare_native_sample(&mip, None).unwrap(), prepare_native_sample(&volume, None).unwrap()];
+        assert!(unsafe { export_draw(target, 0x20_0000, &samples) }.is_none());
         let lease = unsafe { export_draw(target, crate::mem::PAGE, &samples) }.unwrap();
         assert_eq!(lease.sampled_backings.len(), 2);
         assert_eq!(lease.sampled_views.len(), 3);
@@ -14139,8 +14140,14 @@ mod export_lease_tests {
         // Handback did not give the sampled views storage write generations.
         let cache = IMAGES.lock();
         let im = cache.as_ref().unwrap();
-        assert_eq!(im.map[&Images::key_of(&bc).unwrap()].write_gen, 0);
-        assert_eq!(im.map[&Images::key_of(&volume).unwrap()].write_gen, 0);
+        assert_eq!(im.map[&Images::key_of(&bc).unwrap()].write_gen, 17);
+        assert_eq!(im.map[&Images::key_of(&volume).unwrap()].write_gen, 17);
+        drop(cache);
+        let lease = unsafe { export_draw(target, crate::mem::PAGE, &samples) }.unwrap();
+        ::platform::guestmem::repaged(volume.base, crate::mem::PAGE);
+        unsafe { lease.cancel() }.unwrap();
+        assert!(IMAGES.lock().as_ref().unwrap().map.get(&Images::key_of(&volume).unwrap()).is_none());
+        assert!(!super::super::vk::image_export::active());
     }
 
 }
