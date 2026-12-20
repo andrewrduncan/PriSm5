@@ -51,12 +51,16 @@ struct LiftIn {
    bool print_ir = false;
    uint32_t compute_rsrc2 = 0;
    unsigned wave_size = 64;
+   unsigned ngg_user_sgprs = UINT_MAX;
 };
 
 struct LiftOut {
    std::vector<uint32_t> code;
    unsigned vgprs = 0;
    unsigned sgprs = 0;
+   unsigned attr_ring_user_sgpr = UINT_MAX;
+   unsigned host_user_sgprs = 0;
+   unsigned param_exports = 0;
    std::string ir;
 };
 
@@ -81,6 +85,34 @@ struct Line {
    std::vector<std::string> mods;
    unsigned barrier_waits = barrier_all;
 };
+
+struct GraphicsRegisters {
+   std::array<bool, 102> used_s{};
+   unsigned highest_v = 0;
+};
+
+static GraphicsRegisters
+graphics_registers(const std::vector<Line>& code, unsigned reserved_s)
+{
+   GraphicsRegisters regs;
+   std::fill(regs.used_s.begin(), regs.used_s.begin() + std::min<unsigned>(reserved_s, regs.used_s.size()), true);
+   std::regex registers(R"(\b([sv])(?:\[([0-9]+):([0-9]+)\]|([0-9]+)\b))");
+   for (const Line& line : code) {
+      if (line.mn.rfind("s_movrel", 0) == 0 || line.mn.rfind("v_movrel", 0) == 0 ||
+          line.mn.rfind("s_set_gpr_idx", 0) == 0)
+         die("graphics lowering requires provably unused registers");
+      for (const auto& token : line.ops) {
+         for (std::sregex_iterator it(token.begin(), token.end(), registers), end; it != end; ++it) {
+            const auto& m = *it;
+            unsigned lo = std::stoul(m[2].matched ? m[2].str() : m[4].str());
+            unsigned hi = m[3].matched ? std::stoul(m[3].str()) : lo;
+            if (m[1].str()[0] == 'v') regs.highest_v = std::max(regs.highest_v, hi + 1);
+            else for (unsigned r = lo; r <= hi && r < regs.used_s.size(); ++r) regs.used_s[r] = true;
+         }
+      }
+   }
+   return regs;
+}
 
 static unsigned
 guest_barrier_wait(const Line& line)
@@ -230,7 +262,9 @@ lookup(const OpcodeMap& opcode_by_name, std::string mn, bool* vop3, bool* e32)
       mn = a->second;
    /* ACO keeps the VOP3-only forms of old VOP2 opcodes (v_mbcnt_*, v_bcnt_*, v_bfm_b32, ...) as
     * separate "_e64" opcodes; llvm prints those without a suffix */
-   if (!*e32 && opcode_by_name.count(mn + "_e64")) {
+   // Packed RTZ conversion uses the promoted VOP2 encoding on GFX10+;
+   // Mesa retains the separate _e64 opcode only for older targets.
+   if (!*e32 && mn != "v_cvt_pkrtz_f16_f32" && opcode_by_name.count(mn + "_e64")) {
       *vop3 = true;
       mn += "_e64";
    }
@@ -747,27 +781,9 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
    // must not overwrite registers in lanes disabled by the guest instruction.
    if (in.stage == LiftStage::Pixel && gfx >= GFX11 &&
        std::any_of(code.begin(), code.end(), [](const Line& l) { return l.mn.rfind("v_interp_", 0) == 0; })) {
-      std::array<bool, 102> used_s{};
-      std::fill(used_s.begin(), used_s.begin() + 32, true);
-      unsigned highest_v = 0;
-      std::regex registers(R"(\b([sv])(?:\[([0-9]+):([0-9]+)\]|([0-9]+)\b))");
-      auto mark = [&](char kind, unsigned lo, unsigned hi) {
-         if (kind == 'v') highest_v = std::max(highest_v, hi + 1);
-         else for (unsigned r = lo; r <= hi && r < used_s.size(); ++r) used_s[r] = true;
-      };
-      for (const Line& line : code) {
-         if (line.mn.rfind("s_movrel", 0) == 0 || line.mn.rfind("v_movrel", 0) == 0 ||
-             line.mn.rfind("s_set_gpr_idx", 0) == 0)
-            die("interpolation requires provably unused registers");
-         for (const auto& token : line.ops) {
-            for (std::sregex_iterator it(token.begin(), token.end(), registers), end; it != end; ++it) {
-               const auto& m = *it;
-               unsigned lo = std::stoul(m[2].matched ? m[2].str() : m[4].str());
-               unsigned hi = m[3].matched ? std::stoul(m[3].str()) : lo;
-               mark(m[1].str()[0], lo, hi);
-            }
-         }
-      }
+      auto regs = graphics_registers(code, 32);
+      auto& used_s = regs.used_s;
+      unsigned highest_v = regs.highest_v;
       if (highest_v > 254)
          die("interpolation requires two unused VGPRs");
       unsigned save = used_s.size();
@@ -817,6 +833,123 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          lowered[first].labels = line.labels;
       }
       code = std::move(lowered);
+   }
+
+   // Parameter exports become indexed attribute-ring stores on GFX11+.
+   // The backend owns the swizzled V# and supplies it as additional user data.
+   // Preserve the hardware system inputs before guest code reuses s3/s5.
+   auto export_target = [](const Line& line) {
+      if (line.mn != "exp" || line.ops.empty()) return std::string();
+      return line.ops[0].substr(0, line.ops[0].find(' '));
+   };
+   if (in.stage == LiftStage::Primitive &&
+       std::any_of(code.begin(), code.end(), [&](const Line& l) { return export_target(l).rfind("param", 0) == 0; })) {
+      if (in.ngg_user_sgprs == UINT_MAX)
+         die("NGG parameter exports require explicit attribute-ring user data");
+      unsigned user_slot = (in.ngg_user_sgprs + 3) & ~3u;
+      if (user_slot + 4 > 32)
+         die("NGG attribute ring exceeds the hardware user SGPR count");
+      unsigned incoming = 8 + user_slot;
+      auto regs = graphics_registers(code, incoming + 4);
+      if (regs.highest_v > 251)
+         die("NGG attribute stores require five unused VGPRs");
+      unsigned descriptor = regs.used_s.size();
+      for (unsigned s = 32; s + 3 < regs.used_s.size(); s += 4) {
+         if (std::none_of(regs.used_s.begin()+s, regs.used_s.begin()+s+4, [](bool used){return used;})) {
+            descriptor = s;
+            std::fill(regs.used_s.begin()+s, regs.used_s.begin()+s+4, true);
+            break;
+         }
+      }
+      if (descriptor == regs.used_s.size()) die("NGG attribute ring needs four unused SGPRs");
+      std::vector<unsigned> temps;
+      for (unsigned s = 32; s < regs.used_s.size() && temps.size() < 3; ++s)
+         if (!regs.used_s[s]) { temps.push_back(s); regs.used_s[s] = true; }
+      if (temps.size() != 3) die("NGG attribute ring needs three temporary SGPRs");
+      auto sgpr = [](unsigned s) { return "s" + std::to_string(s); };
+      auto pair = [](unsigned s) { return "s[" + std::to_string(s) + ":" + std::to_string(s+1) + "]"; };
+      std::string saved_scc = sgpr(temps[0]), offset = sgpr(temps[1]), wave = sgpr(temps[2]);
+      std::string index = "v" + std::to_string(regs.highest_v);
+      std::string data = "v[" + std::to_string(regs.highest_v+1) + ":" + std::to_string(regs.highest_v+4) + "]";
+      std::string resource = "s[" + std::to_string(descriptor) + ":" + std::to_string(descriptor+3) + "]";
+      unsigned param_count = 0;
+      std::vector<Line> positions;
+      std::array<bool, 256> position_regs{};
+      bool in_export_tail = false;
+      // GFX11 attribute-ring wait bug: finish attribute stores before the
+      // position export. Move only a provably straight-line export tail;
+      // any redefinition of a position source or EXEC change is refused.
+      for (const Line& line : code) {
+         std::string target = export_target(line);
+         if (target.rfind("pos", 0) == 0) {
+            if (line.ops.size()!=4 || !line.labels.empty()) die("position export tail has an entry label");
+            in_export_tail = true;
+            std::istringstream first(line.ops[0]); std::string name, arg; first >> name >> arg;
+            std::array<std::string,4> names={arg,line.ops[1],line.ops[2],line.ops[3]};
+            for (const auto& n : names) {
+               if (n=="off") continue;
+               RegTok reg; if (!parse_reg(n,&reg) || !reg.vgpr || reg.dwords!=1) die("invalid position export source");
+               position_regs[reg.reg.reg()-256]=true;
+            }
+            positions.push_back(line);
+            continue;
+         }
+         if (target.rfind("param",0)==0) {
+            int64_t slot;
+            if (!in_export_tail || !line.labels.empty() || line.ops.size()!=4 || !line.mods.empty() ||
+                !parse_int(target.substr(5), &slot) || slot<0 || slot>31)
+               die("attribute export is outside a simple position/parameter tail");
+            param_count=std::max(param_count,(unsigned)slot+1);
+            continue;
+         }
+         if (!in_export_tail || line.mn=="s_endpgm") continue;
+         if (!line.labels.empty() || line.mn.rfind("v_",0)!=0 || line.mn.rfind("v_cmpx",0)==0 || line.ops.empty())
+            die("attribute export tail contains control flow or EXEC changes");
+         RegTok def;
+         if (!parse_reg(line.ops[0],&def) || !def.vgpr)
+            die("attribute export tail has an unproved definition");
+         for (unsigned i=def.reg.reg()-256; i<def.reg.reg()-256+def.dwords; ++i)
+            if (position_regs[i]) die("attribute export tail overwrites a position source");
+      }
+      if (positions.empty() || !param_count || code.back().mn!="s_endpgm" || !code.back().labels.empty() ||
+          std::count_if(code.begin(),code.end(),[](const Line& l){return l.mn=="s_endpgm";})!=1)
+         die("unsupported NGG attribute export control flow");
+      std::vector<Line> lowered;
+      auto emit = [&](std::string mn, std::vector<std::string> ops, std::vector<std::string> mods = {}) {
+         lowered.push_back(Line{{}, std::move(mn), std::move(ops), std::move(mods)});
+      };
+      emit("s_cselect_b32", {saved_scc,"1","0"});
+      emit("s_mov_b64", {pair(descriptor), pair(incoming)});
+      emit("s_mov_b64", {pair(descriptor+2), pair(incoming+2)});
+      emit("s_bfe_u32", {offset,"s5","0xf0000"});
+      emit("s_lshl_b32", {offset,offset,"9"});
+      emit("s_bfe_u32", {wave,"s3","0x40018"});
+      emit("s_lshl_b32", {wave,wave,wave_size==64?"6":"5"});
+      emit("s_cmp_lg_u32", {saved_scc,"0"});
+      for (const Line& line : code) {
+         std::string target=export_target(line);
+         if (target.rfind("pos",0)==0) continue;
+         if (target.rfind("param",0)==0) {
+            unsigned slot=std::stoul(target.substr(5));
+            std::istringstream first(line.ops[0]);std::string name,arg;first>>name>>arg;
+            std::array<std::string,4> names={arg,line.ops[1],line.ops[2],line.ops[3]};
+            emit("v_mbcnt_lo_u32_b32_e64", {index,"-1",wave});
+            if (wave_size==64) emit("v_mbcnt_hi_u32_b32_e64", {index,"-1",index});
+            for (unsigned i=0;i<4;++i)
+               emit("v_mov_b32_e32", {"v"+std::to_string(regs.highest_v+1+i), names[i]=="off"?"0":names[i]});
+            emit("buffer_store_dwordx4", {data,index,resource,offset}, {"idxen","offset:"+std::to_string(slot*16),"glc"});
+            continue;
+         }
+         if (line.mn=="s_endpgm") {
+            emit("s_attr_ring_wait", {});
+            lowered.insert(lowered.end(),positions.begin(),positions.end());
+         }
+         lowered.push_back(line);
+      }
+      code=std::move(lowered);
+      result.attr_ring_user_sgpr=user_slot;
+      result.host_user_sgprs=user_slot+4;
+      result.param_exports=param_count;
    }
 
    // For BVH repacking, no named register in the program may overlap copies.
@@ -870,6 +1003,12 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          Line& l = code[i];
          if (l.mn == "s_endpgm") {
             bld.sopp(aco_opcode::s_endpgm);
+            continue;
+         }
+         if (l.mn == "s_attr_ring_wait") {
+            wait_imm wait;
+            wait.vs = 0;
+            wait.build_waitcnt(bld);
             continue;
          }
          if (l.mn == "s_barrier") {
@@ -1621,7 +1760,7 @@ main(int argc, char** argv)
 {
    try {
       if (argc < 4)
-         die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX] [--wave-size=32|64] [--stage=cs|ps|ngg]");
+         die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX] [--wave-size=32|64] [--stage=cs|ps|ngg] [--ngg-user-sgprs=N]");
       LiftIn in;
       in.target = argv[1];
       in.print_ir = getenv("ACO_LIFT_PRINT") != nullptr;
@@ -1640,6 +1779,11 @@ main(int argc, char** argv)
             in.wave_size = 32;
          else if (!strcmp(argv[i], "--wave-size=64"))
             in.wave_size = 64;
+         else if (!strncmp(argv[i], "--ngg-user-sgprs=", 17)) {
+            int64_t n;
+            if (!parse_int(argv[i]+17,&n) || n<0 || n>32) die("invalid NGG guest user SGPR count");
+            in.ngg_user_sgprs=(unsigned)n;
+         }
          else if (!strncmp(argv[i], "--compute-rsrc2=", 16)) {
             int64_t n;
             if (!parse_int(argv[i] + 16, &n) || n < 0 || n > UINT32_MAX)
@@ -1669,6 +1813,8 @@ main(int argc, char** argv)
       if (!code.write(reinterpret_cast<const char*>(out.code.data()), out.code.size() * sizeof(uint32_t)))
          die("cannot write output");
       printf("vgprs %u\n", out.vgprs);
+      if (out.attr_ring_user_sgpr != UINT_MAX)
+         printf("attr_ring_user_sgpr %u host_user_sgprs %u param_exports %u\n", out.attr_ring_user_sgpr, out.host_user_sgprs, out.param_exports);
       return 0;
    } catch (const std::exception& e) {
       fprintf(stderr, "aco_lift: %s\n", e.what());
