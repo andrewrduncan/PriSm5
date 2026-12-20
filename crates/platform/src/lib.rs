@@ -24,3 +24,22 @@ pub mod files;
 #[cfg(windows)]
 #[path = "files_windows.rs"]
 pub mod files;
+
+#[cfg(unix)]
+#[path = "cache_unix.rs"]
+pub mod cache;
+#[cfg(windows)]
+#[path = "cache_windows.rs"]
+pub mod cache;
+#[cfg(unix)]
+#[path = "time_unix.rs"]
+pub mod time;
+#[cfg(windows)]
+#[path = "time_windows.rs"]
+pub mod time;
+#[cfg(unix)]
+#[path = "stack_unix.rs"]
+pub mod stack;
+#[cfg(windows)]
+#[path = "stack_windows.rs"]
+pub mod stack;
