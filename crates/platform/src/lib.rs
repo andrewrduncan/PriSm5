@@ -45,3 +45,4 @@ pub mod stack;
 pub mod stack;
 
 pub mod readability;
+pub mod memlock;
