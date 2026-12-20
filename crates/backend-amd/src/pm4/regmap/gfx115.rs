@@ -217,7 +217,7 @@ pub static MAP: &[(u32, Map)] = &[
     (0x0b854, Map::Copy), // COMPUTE_RESOURCE_LIMITS
     (0x0b858, Map::Copy), // COMPUTE_DESTINATION_EN_SE0
     (0x0b85c, Map::Copy), // COMPUTE_DESTINATION_EN_SE1
-    (0x0b860, Map::Fields { host: 0x0b860, moves: &[(0, 0, 12)], lost: 0xfffff000 }), // COMPUTE_TMPRING_SIZE: lost WAVESIZE
+    (0x0b860, Map::Fields { host: 0x0b860, moves: &[(0, 0, 12)], lost: 0xfffff000 }), // COMPUTE_TMPRING_SIZE SEEN: lost WAVESIZE
     (0x0b864, Map::Copy), // COMPUTE_DESTINATION_EN_SE2
     (0x0b868, Map::Copy), // COMPUTE_DESTINATION_EN_SE3
     (0x0b86c, Map::Copy), // COMPUTE_RESTART_X
@@ -251,7 +251,7 @@ pub static MAP: &[(u32, Map)] = &[
     (0x0b924, Map::Copy), // COMPUTE_USER_DATA_9 SEEN
     (0x0b928, Map::Copy), // COMPUTE_USER_DATA_10 SEEN
     (0x0b92c, Map::Copy), // COMPUTE_USER_DATA_11 SEEN
-    (0x0b930, Map::Copy), // COMPUTE_USER_DATA_12
+    (0x0b930, Map::Copy), // COMPUTE_USER_DATA_12 SEEN
     (0x0b934, Map::Copy), // COMPUTE_USER_DATA_13
     (0x0b938, Map::Copy), // COMPUTE_USER_DATA_14
     (0x0b93c, Map::Copy), // COMPUTE_USER_DATA_15
@@ -260,15 +260,15 @@ pub static MAP: &[(u32, Map)] = &[
     (0x0b9fc, Map::Copy), // COMPUTE_NOWHERE
     (0x28000, Map::Fields { host: 0x28000, moves: &[(0, 0, 13), (13, 14, 1)], lost: 0xffffc000 }), // DB_RENDER_CONTROL SEEN: field moves/additions only; host-only (zero) FORCE_EXPORT_ORDER FORCE_OREO_MODE MAX_ALLOWED_TILES_IN_WAVE OREO_MODE
     (0x28004, Map::Fields { host: 0x28004, moves: &[(1, 1, 6), (8, 8, 24)], lost: 0x00000081 }), // DB_COUNT_CONTROL SEEN: lost ZPASS_INCREMENT_DISABLE
-    (0x28008, Map::Copy), // DB_DEPTH_VIEW
+    (0x28008, Map::Copy), // DB_DEPTH_VIEW SEEN
     (0x2800c, Map::Fields { host: 0x2800c, moves: &[(0, 0, 15), (16, 16, 16)], lost: 0x00008000 }), // DB_RENDER_OVERRIDE SEEN: lost FORCE_QC_SMASK_CONFLICT
     (0x28010, Map::Fields { host: 0x28010, moves: &[(0, 0, 24), (25, 25, 1), (27, 27, 2)], lost: 0xe5000000 }), // DB_RENDER_OVERRIDE2: lost FORCE_VRS_RATE_FINE; host-only (zero) DISABLE_NOZ
     (0x28014, Map::Copy), // DB_HTILE_DATA_BASE SEEN
     (0x2801c, Map::Copy), // DB_DEPTH_SIZE_XY SEEN
-    (0x28020, Map::Copy), // DB_DEPTH_BOUNDS_MIN
-    (0x28024, Map::Copy), // DB_DEPTH_BOUNDS_MAX
-    (0x28028, Map::Copy), // DB_STENCIL_CLEAR
-    (0x2802c, Map::Copy), // DB_DEPTH_CLEAR
+    (0x28020, Map::Copy), // DB_DEPTH_BOUNDS_MIN SEEN
+    (0x28024, Map::Copy), // DB_DEPTH_BOUNDS_MAX SEEN
+    (0x28028, Map::Copy), // DB_STENCIL_CLEAR SEEN
+    (0x2802c, Map::Copy), // DB_DEPTH_CLEAR SEEN
     (0x28030, Map::Copy), // PA_SC_SCREEN_SCISSOR_TL
     (0x28034, Map::Copy), // PA_SC_SCREEN_SCISSOR_BR SEEN
     (0x28038, Map::Drop), // DB_DFSM_CONTROL SEEN
@@ -394,10 +394,10 @@ pub static MAP: &[(u32, Map)] = &[
     (0x28408, Map::Moved(0x30928)), // VGT_INDX_OFFSET
     (0x2840c, Map::Copy), // VGT_MULTI_PRIM_IB_RESET_INDX SEEN
     (0x28410, Map::Fields { host: 0x28410, moves: &[(4, 0, 4), (20, 20, 4), (26, 26, 2), (31, 31, 1)], lost: 0x730fff0f }), // CB_RMI_GL2_CACHE_CONTROL: lost CMASK_WR_POLICY FMASK_WR_POLICY CMASK_RD_POLICY FMASK_RD_POLICY CMASK_L3_BYPASS FMASK_L3_BYPASS FMASK_BIG_PAGE
-    (0x28414, Map::Copy), // CB_BLEND_RED
-    (0x28418, Map::Copy), // CB_BLEND_GREEN
-    (0x2841c, Map::Copy), // CB_BLEND_BLUE
-    (0x28420, Map::Copy), // CB_BLEND_ALPHA
+    (0x28414, Map::Copy), // CB_BLEND_RED SEEN
+    (0x28418, Map::Copy), // CB_BLEND_GREEN SEEN
+    (0x2841c, Map::Copy), // CB_BLEND_BLUE SEEN
+    (0x28420, Map::Copy), // CB_BLEND_ALPHA SEEN
     (0x28424, Map::Fields { host: 0x28424, moves: &[(8, 8, 3), (12, 12, 3)], lost: 0xffff88ff }), // CB_DCC_CONTROL SEEN: lost OVERWRITE_COMBINER_DISABLE OVERWRITE_COMBINER_WATERMARK; host-only (zero) SAMPLE_MASK_TRACKER_DISABLE SAMPLE_MASK_TRACKER_WATERMARK
     (0x28428, Map::Copy), // CB_COVERAGE_OUT_CONTROL
     (0x2842c, Map::Copy), // DB_STENCIL_CONTROL SEEN
@@ -524,7 +524,7 @@ pub static MAP: &[(u32, Map)] = &[
     (0x28614, Map::Copy), // PA_CL_UCP_5_Z
     (0x28618, Map::Copy), // PA_CL_UCP_5_W
     (0x2861c, Map::Copy), // PA_CL_PROG_NEAR_CLIP_Z
-    (0x28644, Map::Fields { host: 0x28644, moves: &[(0, 0, 6), (8, 8, 4), (17, 17, 9)], lost: 0xfc01f0c0 }), // SPI_PS_INPUT_CNTL_0: lost CYL_WRAP; host-only (zero) PRIM_ATTR
+    (0x28644, Map::Fields { host: 0x28644, moves: &[(0, 0, 6), (8, 8, 4), (17, 17, 9)], lost: 0xfc01f0c0 }), // SPI_PS_INPUT_CNTL_0 SEEN: lost CYL_WRAP; host-only (zero) PRIM_ATTR
     (0x28648, Map::Fields { host: 0x28648, moves: &[(0, 0, 6), (8, 8, 4), (17, 17, 9)], lost: 0xfc01f0c0 }), // SPI_PS_INPUT_CNTL_1 SEEN: lost CYL_WRAP; host-only (zero) PRIM_ATTR
     (0x2864c, Map::Fields { host: 0x2864c, moves: &[(0, 0, 6), (8, 8, 4), (17, 17, 9)], lost: 0xfc01f0c0 }), // SPI_PS_INPUT_CNTL_2 SEEN: lost CYL_WRAP; host-only (zero) PRIM_ATTR
     (0x28650, Map::Fields { host: 0x28650, moves: &[(0, 0, 6), (8, 8, 4), (17, 17, 9)], lost: 0xfc01f0c0 }), // SPI_PS_INPUT_CNTL_3 SEEN: lost CYL_WRAP; host-only (zero) PRIM_ATTR
@@ -682,7 +682,7 @@ pub static MAP: &[(u32, Map)] = &[
     (0x28b28, Map::Copy), // VGT_STRMOUT_DRAW_OPAQUE_OFFSET
     (0x28b2c, Map::Copy), // VGT_STRMOUT_DRAW_OPAQUE_BUFFER_FILLED_SIZE
     (0x28b30, Map::Copy), // VGT_STRMOUT_DRAW_OPAQUE_VERTEX_STRIDE
-    (0x28b38, Map::Copy), // VGT_GS_MAX_VERT_OUT
+    (0x28b38, Map::Copy), // VGT_GS_MAX_VERT_OUT SEEN
     (0x28b4c, Map::Copy), // GE_NGG_SUBGRP_CNTL SEEN
     (0x28b50, Map::Copy), // VGT_TESS_DISTRIBUTION SEEN
     (0x28b54, Map::Fields { host: 0x28b54, moves: &[(0, 0, 9), (12, 12, 15)], lost: 0xf8000e00 }), // VGT_SHADER_STAGES_EN SEEN: lost DISPATCH_DRAW_EN DIS_DEALLOC_ACCUM_0 DIS_DEALLOC_ACCUM_1
@@ -695,7 +695,7 @@ pub static MAP: &[(u32, Map)] = &[
     (0x28b70, Map::Copy), // DB_ALPHA_TO_MASK SEEN
     (0x28b74, Map::Drop), // VGT_DISPATCH_DRAW_INDEX
     (0x28b78, Map::Copy), // PA_SU_POLY_OFFSET_DB_FMT_CNTL SEEN
-    (0x28b7c, Map::Copy), // PA_SU_POLY_OFFSET_CLAMP
+    (0x28b7c, Map::Copy), // PA_SU_POLY_OFFSET_CLAMP SEEN
     (0x28b80, Map::Copy), // PA_SU_POLY_OFFSET_FRONT_SCALE SEEN
     (0x28b84, Map::Copy), // PA_SU_POLY_OFFSET_FRONT_OFFSET SEEN
     (0x28b88, Map::Copy), // PA_SU_POLY_OFFSET_BACK_SCALE SEEN
@@ -731,7 +731,7 @@ pub static MAP: &[(u32, Map)] = &[
     (0x28c34, Map::Copy), // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_3
     (0x28c38, Map::Copy), // PA_SC_AA_MASK_X0Y0_X1Y0 SEEN
     (0x28c3c, Map::Copy), // PA_SC_AA_MASK_X0Y1_X1Y1 SEEN
-    (0x28c40, Map::Fields { host: 0x28c40, moves: &[(0, 0, 4), (5, 5, 2)], lost: 0xffffff90 }), // PA_SC_SHADER_CONTROL: field moves/additions only; host-only (zero) DISABLE_OREO_CONFLICT_QUAD
+    (0x28c40, Map::Fields { host: 0x28c40, moves: &[(0, 0, 4), (5, 5, 2)], lost: 0xffffff90 }), // PA_SC_SHADER_CONTROL SEEN: field moves/additions only; host-only (zero) DISABLE_OREO_CONFLICT_QUAD
     (0x28c44, Map::Copy), // PA_SC_BINNER_CNTL_0 SEEN
     (0x28c48, Map::Copy), // PA_SC_BINNER_CNTL_1 SEEN
     (0x28c4c, Map::Copy), // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL SEEN
@@ -745,12 +745,12 @@ pub static MAP: &[(u32, Map)] = &[
     (0x28c70, Map::Fields { host: 0x28c70, moves: &[(2, 0, 5), (7, 7, 6), (15, 15, 4), (20, 20, 6)], lost: 0xfc086003 }), // CB_COLOR0_INFO SEEN: lost ENDIAN FAST_CLEAR COMPRESSION CMASK_IS_LINEAR FMASK_COMPRESSION_DISABLE FMASK_COMPRESS_1FRAG_ONLY DCC_ENABLE CMASK_ADDR_TYPE NBC_TILING
     (0x28c74, Map::Fields { host: 0x28c74, moves: &[(15, 0, 3), (19, 4, 1)], lost: 0xfff47fff }), // CB_COLOR0_ATTRIB: lost TILE_MODE_INDEX FMASK_TILE_MODE_INDEX FMASK_BANK_HEIGHT NUM_SAMPLES DISABLE_FMASK_NOFETCH_OPT; host-only (zero) DISABLE_FMASK_NOALLOC_OPT FORCE_LIMIT_COLOR_SECTOR_TO_256B_MAX
     (0x28c78, Map::Drop), // CB_COLOR0_DCC_CONTROL SEEN
-    (0x28c7c, Map::Drop), // CB_COLOR0_CMASK
+    (0x28c7c, Map::Drop), // CB_COLOR0_CMASK SEEN
     (0x28c80, Map::Drop), // CB_COLOR0_CMASK_SLICE
-    (0x28c84, Map::Drop), // CB_COLOR0_FMASK
+    (0x28c84, Map::Drop), // CB_COLOR0_FMASK SEEN
     (0x28c88, Map::Drop), // CB_COLOR0_FMASK_SLICE
-    (0x28c8c, Map::Drop), // CB_COLOR0_CLEAR_WORD0
-    (0x28c90, Map::Drop), // CB_COLOR0_CLEAR_WORD1
+    (0x28c8c, Map::Drop), // CB_COLOR0_CLEAR_WORD0 SEEN
+    (0x28c90, Map::Drop), // CB_COLOR0_CLEAR_WORD1 SEEN
     (0x28c94, Map::Copy), // CB_COLOR0_DCC_BASE SEEN
     (0x28c9c, Map::Copy), // CB_COLOR1_BASE SEEN
     (0x28ca0, Map::Drop), // CB_COLOR1_PITCH
@@ -763,9 +763,9 @@ pub static MAP: &[(u32, Map)] = &[
     (0x28cbc, Map::Drop), // CB_COLOR1_CMASK_SLICE
     (0x28cc0, Map::Drop), // CB_COLOR1_FMASK
     (0x28cc4, Map::Drop), // CB_COLOR1_FMASK_SLICE
-    (0x28cc8, Map::Drop), // CB_COLOR1_CLEAR_WORD0
+    (0x28cc8, Map::Drop), // CB_COLOR1_CLEAR_WORD0 SEEN
     (0x28ccc, Map::Drop), // CB_COLOR1_CLEAR_WORD1
-    (0x28cd0, Map::Copy), // CB_COLOR1_DCC_BASE
+    (0x28cd0, Map::Copy), // CB_COLOR1_DCC_BASE SEEN
     (0x28cd8, Map::Copy), // CB_COLOR2_BASE SEEN
     (0x28cdc, Map::Drop), // CB_COLOR2_PITCH
     (0x28ce0, Map::Drop), // CB_COLOR2_SLICE
@@ -777,9 +777,9 @@ pub static MAP: &[(u32, Map)] = &[
     (0x28cf8, Map::Drop), // CB_COLOR2_CMASK_SLICE
     (0x28cfc, Map::Drop), // CB_COLOR2_FMASK
     (0x28d00, Map::Drop), // CB_COLOR2_FMASK_SLICE
-    (0x28d04, Map::Drop), // CB_COLOR2_CLEAR_WORD0
+    (0x28d04, Map::Drop), // CB_COLOR2_CLEAR_WORD0 SEEN
     (0x28d08, Map::Drop), // CB_COLOR2_CLEAR_WORD1
-    (0x28d0c, Map::Copy), // CB_COLOR2_DCC_BASE
+    (0x28d0c, Map::Copy), // CB_COLOR2_DCC_BASE SEEN
     (0x28d14, Map::Copy), // CB_COLOR3_BASE SEEN
     (0x28d18, Map::Drop), // CB_COLOR3_PITCH
     (0x28d1c, Map::Drop), // CB_COLOR3_SLICE
@@ -793,7 +793,7 @@ pub static MAP: &[(u32, Map)] = &[
     (0x28d3c, Map::Drop), // CB_COLOR3_FMASK_SLICE
     (0x28d40, Map::Drop), // CB_COLOR3_CLEAR_WORD0
     (0x28d44, Map::Drop), // CB_COLOR3_CLEAR_WORD1
-    (0x28d48, Map::Copy), // CB_COLOR3_DCC_BASE
+    (0x28d48, Map::Copy), // CB_COLOR3_DCC_BASE SEEN
     (0x28d50, Map::Copy), // CB_COLOR4_BASE SEEN
     (0x28d54, Map::Drop), // CB_COLOR4_PITCH
     (0x28d58, Map::Drop), // CB_COLOR4_SLICE
@@ -805,9 +805,9 @@ pub static MAP: &[(u32, Map)] = &[
     (0x28d70, Map::Drop), // CB_COLOR4_CMASK_SLICE
     (0x28d74, Map::Drop), // CB_COLOR4_FMASK
     (0x28d78, Map::Drop), // CB_COLOR4_FMASK_SLICE
-    (0x28d7c, Map::Drop), // CB_COLOR4_CLEAR_WORD0
+    (0x28d7c, Map::Drop), // CB_COLOR4_CLEAR_WORD0 SEEN
     (0x28d80, Map::Drop), // CB_COLOR4_CLEAR_WORD1
-    (0x28d84, Map::Copy), // CB_COLOR4_DCC_BASE
+    (0x28d84, Map::Copy), // CB_COLOR4_DCC_BASE SEEN
     (0x28d8c, Map::Copy), // CB_COLOR5_BASE SEEN
     (0x28d90, Map::Drop), // CB_COLOR5_PITCH
     (0x28d94, Map::Drop), // CB_COLOR5_SLICE
@@ -819,7 +819,7 @@ pub static MAP: &[(u32, Map)] = &[
     (0x28dac, Map::Drop), // CB_COLOR5_CMASK_SLICE
     (0x28db0, Map::Drop), // CB_COLOR5_FMASK
     (0x28db4, Map::Drop), // CB_COLOR5_FMASK_SLICE
-    (0x28db8, Map::Drop), // CB_COLOR5_CLEAR_WORD0
+    (0x28db8, Map::Drop), // CB_COLOR5_CLEAR_WORD0 SEEN
     (0x28dbc, Map::Drop), // CB_COLOR5_CLEAR_WORD1
     (0x28dc0, Map::Copy), // CB_COLOR5_DCC_BASE SEEN
     (0x28dc8, Map::Copy), // CB_COLOR6_BASE SEEN
@@ -850,7 +850,7 @@ pub static MAP: &[(u32, Map)] = &[
     (0x28e30, Map::Drop), // CB_COLOR7_CLEAR_WORD0
     (0x28e34, Map::Drop), // CB_COLOR7_CLEAR_WORD1
     (0x28e38, Map::Copy), // CB_COLOR7_DCC_BASE
-    (0x28e40, Map::Copy), // CB_COLOR0_BASE_EXT
+    (0x28e40, Map::Copy), // CB_COLOR0_BASE_EXT SEEN
     (0x28e44, Map::Copy), // CB_COLOR1_BASE_EXT
     (0x28e48, Map::Copy), // CB_COLOR2_BASE_EXT
     (0x28e4c, Map::Copy), // CB_COLOR3_BASE_EXT
@@ -874,7 +874,7 @@ pub static MAP: &[(u32, Map)] = &[
     (0x28e94, Map::Drop), // CB_COLOR5_FMASK_BASE_EXT
     (0x28e98, Map::Drop), // CB_COLOR6_FMASK_BASE_EXT
     (0x28e9c, Map::Drop), // CB_COLOR7_FMASK_BASE_EXT
-    (0x28ea0, Map::Copy), // CB_COLOR0_DCC_BASE_EXT
+    (0x28ea0, Map::Copy), // CB_COLOR0_DCC_BASE_EXT SEEN
     (0x28ea4, Map::Copy), // CB_COLOR1_DCC_BASE_EXT
     (0x28ea8, Map::Copy), // CB_COLOR2_DCC_BASE_EXT
     (0x28eac, Map::Copy), // CB_COLOR3_DCC_BASE_EXT
@@ -1110,7 +1110,7 @@ pub static MAP: &[(u32, Map)] = &[
     (0x30918, Map::Drop), // VGT_STRMOUT_BUFFER_FILLED_SIZE_2
     (0x3091c, Map::Drop), // VGT_STRMOUT_BUFFER_FILLED_SIZE_3
     (0x30924, Map::Copy), // GE_MIN_VTX_INDX
-    (0x30928, Map::Copy), // GE_INDX_OFFSET
+    (0x30928, Map::Copy), // GE_INDX_OFFSET SEEN
     (0x3092c, Map::Fields { host: 0x3092c, moves: &[(0, 0, 2)], lost: 0xfffffffc }), // GE_MULTI_PRIM_IB_RESET_EN: field moves/additions only; host-only (zero) DISABLE_FOR_AUTO_INDEX
     (0x30930, Map::Copy), // VGT_NUM_INDICES
     (0x30934, Map::Copy), // VGT_NUM_INSTANCES
