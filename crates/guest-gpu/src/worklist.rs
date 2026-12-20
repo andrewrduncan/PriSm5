@@ -202,6 +202,19 @@ impl WorkList {
         self.arena.block(block)[index % BLOCK]
     }
 
+    /// Copy a whole register group using the arena's contiguous blocks. A backend can restore a
+    /// version with one group lookup and compare it against its live registers.
+    #[inline]
+    pub fn copy_register_group(&self, state: StateId, bank: Bank, group: usize, out: &mut [u32; GROUP_WORDS]) {
+        if let Some(id) = self.group(state, bank, group) {
+            for (dst, &block) in out.chunks_exact_mut(BLOCK).zip(self.arena.group(id)) {
+                dst.copy_from_slice(self.arena.block(block));
+            }
+        } else {
+            out.fill(0);
+        }
+    }
+
     /// The id of a group's contents; None past the bank's end.
     #[inline]
     pub fn group(&self, state: StateId, bank: Bank, group: usize) -> Option<u32> {

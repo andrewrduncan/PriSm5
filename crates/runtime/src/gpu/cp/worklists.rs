@@ -14,6 +14,7 @@ impl Cp {
     /// guest overwrites them, and must retain the value the executor actually observed.
     pub(super) fn restore_work_state(&mut self, list: &WorkList, state: StateId, previous: Option<StateId>) {
         let deferred = list.deferred(state);
+        let mut words = [0; GROUP_WORDS];
         for (bank, count) in [(Bank::Context, CTX_DWORDS), (Bank::Shader, SH_DWORDS), (Bank::Uconfig, UC_DWORDS)] {
             let space = Space::of(bank);
             for first in (0..count).step_by(GROUP_WORDS) {
@@ -21,11 +22,20 @@ impl Cp {
                 if previous.is_some_and(|p| list.unchanged(p, state, bank, range.clone())) {
                     continue;
                 }
+                list.copy_register_group(state, bank, first / GROUP_WORDS, &mut words);
+                let current = match space {
+                    Space::Ctx => &self.regs.ctx,
+                    Space::Sh => &self.regs.sh,
+                    Space::Uc => &self.regs.uc,
+                };
+                if current[range.clone()] == words[..range.len()] {
+                    continue;
+                }
                 for index in range {
                     if bank == Bank::Shader && deferred.iter().any(|d| d.register as usize == index) {
                         continue;
                     }
-                    let value = list.register(state, bank, index);
+                    let value = words[index - first];
                     if self.reg(space, index as u32) != value {
                         self.repeat_ok = false;
                         self.set_reg(space, index as u32, value);
@@ -47,10 +57,35 @@ pub(super) struct ListCompletion {
     sink: Arc<dyn CompletionSink>,
     queue: QueueId,
     item: u64,
+    _retire_guard: Option<crate::gpu::retire::Item>,
 }
 
 impl ListCompletion {
     pub(super) fn reached(self) { self.sink.reached(self.queue, self.item); }
+}
+
+/// Own the list's as-yet unconsumed completion registrations. Once a node takes one, the
+/// callback owns its cancellation guard until the actual completion arrives.
+struct ListItems<'a> {
+    queue: QueueId,
+    remaining: &'a [(u32, u64)],
+}
+
+impl ListItems<'_> {
+    fn take(&mut self, index: usize, sink: &Arc<dyn CompletionSink>) -> Option<ListCompletion> {
+        let (&(at, item), rest) = self.remaining.split_first()?;
+        if at as usize != index { return None; }
+        self.remaining = rest;
+        Some(ListCompletion { sink: Arc::clone(sink), queue: self.queue, item, _retire_guard: crate::gpu::retire::adopt(self.queue, item) })
+    }
+}
+
+impl Drop for ListItems<'_> {
+    fn drop(&mut self) {
+        for &(_, item) in self.remaining {
+            drop(crate::gpu::retire::adopt(self.queue, item));
+        }
+    }
 }
 
 pub(super) enum Completion {
@@ -103,17 +138,14 @@ impl Cp {
     /// barriers are handled by the front end before they can enter a list.
     pub(in crate::gpu) fn execute_work_list(&mut self, queue: QueueId, list: WorkList, sink: &Arc<dyn CompletionSink>) -> u64 {
         let mut previous = None;
-        let mut items = list.items().iter().peekable();
+        let mut items = ListItems { queue, remaining: list.items() };
         for (index, work) in list.work().iter().enumerate() {
             assert!(!matches!(work.node.op, Op::State(_) | Op::Control(Control::Buffer { .. } | Control::Branch { .. } | Control::Conditional { .. } | Control::Rewind { .. })), "front-end barrier in submitted work list: {:?}", work.node.op);
             self.cur_packet = work.node.source.address;
             self.cur_opcode = work.node.opcode();
             self.restore_work_state(&list, work.state, previous);
             previous = Some(work.state);
-            if items.peek().is_some_and(|i| i.0 as usize == index) {
-                let (_, item) = *items.next().unwrap();
-                self.list_completion = Some(ListCompletion { sink: Arc::clone(sink), queue, item });
-            }
+            self.list_completion = items.take(index, sink);
             let flow = match work.node.op {
                 Op::Wait(wait) if wait.at.compares_memory() => {
                     // The front end has already tested this wait, including any promised value.
@@ -128,7 +160,7 @@ impl Cp {
             assert!(matches!(flow, Flow::Next), "control flow in Vulkan work list");
             assert!(self.list_completion.is_none(), "work-list completion item was not consumed");
         }
-        assert!(items.next().is_none(), "completion item outside work list");
+        assert!(items.remaining.is_empty(), "completion item outside work list");
         self.submit_gpu("work list");
         self.exec.as_ref().map_or(0, |e| e.last_submitted())
     }
