@@ -92,6 +92,11 @@ impl<'a> GraphicsPlan<'a> {
     pub fn user_sgprs(&self) -> u16 {
         self.user
     }
+
+    /// Pixel memory side effects must execute even when depth or stencil rejects output.
+    pub fn pixel_writes_memory(&self) -> bool {
+        matches!(self.launch.stage, GraphicsStage::Pixel) && crate::translate::writes_memory(&self.code)
+    }
 }
 
 /// Snapshots in Plan resource order, with the required layout and lifetime
@@ -387,6 +392,7 @@ mod tests {
         let program = GraphicsPlan::new(&words, launch).unwrap();
         assert_eq!(program.resources().resources.len(), 1);
         assert!(program.resources().resources[0].written);
+        assert!(program.pixel_writes_memory());
         let prepare_table = |writable_resources: &[bool]| {
             prepare_graphics_host_images(&program, DescriptorSnapshots::default(), HostImageTableProof { resources: &[true], writable_resources, ps_system_sgprs: 1 })
         };
