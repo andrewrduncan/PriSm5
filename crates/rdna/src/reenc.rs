@@ -1631,6 +1631,16 @@ mod tests {
         let sample = instructions.iter().find(|i| i.enc == Enc::Mimg).unwrap();
         let (image, sampler) = (sample.mimg_srsrc(), sample.mimg_ssamp());
         assert!(image + 8 <= sampler || sampler + 4 <= image);
+
+        let mut pitch = good;
+        pitch[1] |= 3 << 30; // width 160, height 2
+        pitch[2] = 39 | (1 << 14);
+        snapshots[resource] = Some(pitch);
+        assert_eq!(linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx11).unwrap()[0].guest_pitch_bpe, None);
+        assert_eq!(linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx12).unwrap()[0].guest_pitch_bpe, Some(4));
+        pitch[1] = (pitch[1] & !(511 << 20)) | (72 << 20); // 12-byte texels
+        snapshots[resource] = Some(pitch);
+        assert!(linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx12).is_err());
     }
 
     #[test]
