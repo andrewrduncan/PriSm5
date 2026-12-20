@@ -10948,6 +10948,62 @@ pub(crate) mod tests {
         }
     }
 
+    /// (Diagnosis: `MESH_BIN=<program .bin>` `MESH_USERS=<user SGPRs>` [`MESH_RSRC2=<hex>`]
+    /// [`MESH_SPV=<out>`]: the program translated as a wave64 mesh stage, as the runtime does where
+    /// the device gives subgroups of 64; its mode and warnings printed.)
+    #[test]
+    #[ignore]
+    fn translate_a_dumped_mesh_stage() {
+        let Ok(bin) = std::env::var("MESH_BIN") else { return };
+        let bytes = std::fs::read(bin).unwrap();
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let code = crate::decode_program(&words).unwrap();
+        let users: u16 = std::env::var("MESH_USERS").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+        let rsrc2 = std::env::var("MESH_RSRC2").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+        let plan = crate::analysis::analyze(&code, users, 8);
+        let mut spec = cs_spec([mesh::NGG_THREADS, 1, 1]);
+        spec.stage = Stage::Vertex;
+        spec.user_sgprs = users;
+        spec.user_base = 8;
+        spec.ngg_mesh = true;
+        spec.wave64 = true;
+        spec.cs_rsrc2 = mesh::ngg_rsrc2(rsrc2);
+        // (`MESH_RES`: the stored group's resource tokens, `b<format>/<dst_sel>`, `i<dim>/<class>/<depth>`, `s`.)
+        if let Ok(r) = std::env::var("MESH_RES") {
+            let dims = [ImageDim::D1, ImageDim::D2, ImageDim::D3, ImageDim::Cube, ImageDim::D1Array, ImageDim::D2Array, ImageDim::D2Msaa, ImageDim::D2MsaaArray, ImageDim::CubeArray, ImageDim::D3OrD2];
+            let classes = [NumClass::Float, NumClass::Sint, NumClass::Uint];
+            spec.resources = r
+                .split_whitespace()
+                .filter_map(|w| {
+                    let n = |x: &str| x.split('/').map(|v| v.parse::<u32>().unwrap()).collect::<Vec<u32>>();
+                    match w.chars().next()? {
+                        's' => Some(ResSpec::Sampler),
+                        'g' => Some(ResSpec::Global),
+                        'b' => {
+                            let v = n(&w[1..]);
+                            Some(ResSpec::Buffer { format: v[0] as u8, dst_sel: v[1] as u16 })
+                        }
+                        'i' => {
+                            let v = n(&w[1..]);
+                            Some(ResSpec::Image { dim: dims[v[0] as usize], class: classes[v[1] as usize], depth: v[2] == 1, order: 0 })
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+        }
+        for sg64 in [false, true] {
+            spec.wave_sg64 = sg64;
+            let out = translate(&code, &plan, &spec).unwrap();
+            println!("wave_sg64 {sg64}: lockstep {} wave masks {} sg_waves {} asks 64 {} warnings {:?}", out.lockstep, out.wave_masks, out.sg_waves, asks_wave_subgroups(&out.spirv), out.warnings);
+            if sg64 {
+                if let Ok(f) = std::env::var("MESH_SPV") {
+                    std::fs::write(f, out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                }
+            }
+        }
+    }
+
     /// A primitive shader that makes its own primitive becomes a valid mesh stage, which takes the
     /// draw's words from its push constants or from where the GPU wrote them
     /// (`mesh::NGG_WORDS_AT`).

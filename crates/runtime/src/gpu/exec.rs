@@ -15222,6 +15222,8 @@ pub struct Exec {
     /// The recording thread's cycles then (while the timeline records:
     /// a span's CPU time beside its wall time).
     begun_cycles: u64,
+    /// The thread's context switches and page faults when the span began (`span_cpu`).
+    begun_usage: [u64; 4],
     /// Label values the recording batch writes GPU-side (address, value,
     /// bytes): promised when it is submitted.
     pending_promises: Vec<(u64, u64, u8)>,
@@ -17238,6 +17240,7 @@ impl Exec {
                 begun_at: std::time::Instant::now(),
                 begun_mark: None,
                 begun_cycles: 0,
+                begun_usage: [0; 4],
                 pending_promises: Vec::new(),
                 late_labels: Vec::new(),
                 submit_request: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -17867,6 +17870,9 @@ impl Exec {
         self.begun_at = std::time::Instant::now();
         self.begun_mark = super::timeline::mark();
         self.begun_cycles = if self.begun_mark.is_some() { super::threadcpu::own_cycles() } else { 0 };
+        if self.begun_mark.is_some() {
+            self.begun_usage = super::threadcpu::own_usage();
+        }
         self.pool_use = [0; 6];
         self.slots[self.cur].pool_at = 0;
         self.ops = [0; OPS];
@@ -21982,7 +21988,15 @@ impl Exec {
         if self.begun_mark.is_none() || self.begun_cycles == 0 {
             return String::new();
         }
-        format!("; cpu {:.2} ms", super::threadcpu::ms(super::threadcpu::own_cycles().saturating_sub(self.begun_cycles)))
+        // (Off the CPU for the rest of the span: blocked (voluntary switches) or crowded out by
+        // other threads (involuntary ones); page faults with it.)
+        let u = super::threadcpu::own_usage();
+        let d: Vec<u64> = u.iter().zip(&self.begun_usage).map(|(a, b)| a.saturating_sub(*b)).collect();
+        format!(
+            "; cpu {:.2} ms; switches {} blocked {} preempted; faults {} minor {} major",
+            super::threadcpu::ms(super::threadcpu::own_cycles().saturating_sub(self.begun_cycles)),
+            d[0], d[1], d[2], d[3]
+        )
     }
 
     /// The title synchronized its GPU work (CS/PS partial flush, cache
