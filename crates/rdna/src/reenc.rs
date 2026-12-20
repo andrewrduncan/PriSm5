@@ -61,6 +61,8 @@ pub struct Stats {
     pub sampler_shims: u32,
     /// Image accesses with a copied native-layout T#.
     pub tsharp_shims: u32,
+    /// Adjacent descriptor accesses using a copy that was already prepared.
+    pub descriptor_reuses: u32,
     /// VGPRs taken above the program's highest.
     pub temps: u32,
 }
@@ -388,6 +390,20 @@ fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>
     Ok(out)
 }
 
+/// Adjacent MUBUF/MIMG instructions only read their scalar descriptors. If their
+/// complete conversion prefixes are identical, the second can use the first's
+/// copy. A control flow entry must execute its own prefix.
+fn reuse_descriptor_copy(
+    rewritten: &mut Vec<u32>, i: &Inst, previous: Option<(Enc, Vec<u32>)>, branch_entry: bool,
+) -> ((Enc, Vec<u32>), bool) {
+    let prefix = rewritten[..rewritten.len() - i.len as usize].to_vec();
+    let reused = !branch_entry && previous.as_ref().is_some_and(|(enc, words)| *enc == i.enc && *words == prefix);
+    if reused {
+        rewritten.drain(..prefix.len());
+    }
+    ((i.enc, prefix), reused)
+}
+
 /// [`common_subset_with`] for a program without calls.
 pub fn common_subset(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>, Stats), Refusal> {
     common_subset_with(words, &Opts { code_base, ..Opts::default() })
@@ -528,7 +544,14 @@ pub fn common_subset_with_image_uses(
     let (bfe_u, bfe_i) = (crate::asm::vop3_opcode("v_bfe_u32"), crate::asm::vop3_opcode("v_bfe_i32"));
     // Each instruction's words in the result; its index in `chunks` is its index in `code`.
     let mut chunks: Vec<Vec<u32>> = Vec::with_capacity(code.len());
+    let entries: crate::HashSet<_> = if scratch.is_empty() {
+        crate::HashSet::default()
+    } else {
+        code.iter().filter_map(Inst::branch_target).chain(static_jumps.values().copied()).collect()
+    };
+    let mut last_copy = None;
     for i in &code {
+        let previous = last_copy.take();
         let at = (i.pc / 4) as usize;
         let raw = words[at..at + i.len as usize].to_vec();
         let name = i.base_name().unwrap_or("");
@@ -540,7 +563,10 @@ pub fn common_subset_with_image_uses(
         let mut out: Vec<u32> = Vec::new();
         let mut n_out = 0u32;
         if let Some(&use_info) = shim_uses.get(&i.pc) {
-            let rewritten = vsharp_shim(i, use_info, scratch[&i.pc] & !reserved_sgprs)?;
+            let mut rewritten = vsharp_shim(i, use_info, scratch[&i.pc] & !reserved_sgprs)?;
+            let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
+            last_copy = Some(copy);
+            st.descriptor_reuses += reused as u32;
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("V# shim decode: {}", e.0)))?.len() as u32;
             st.vsharp_shims += 1;
             chunks.push(rewritten);
@@ -548,7 +574,10 @@ pub fn common_subset_with_image_uses(
         }
         if let Some(&use_info) = image_uses.get(&i.pc) {
             let sampler = sampler_uses.get(&i.pc).copied();
-            let rewritten = image::image_shim(i, &raw, use_info, sampler, scratch[&i.pc] & !reserved_sgprs)?;
+            let mut rewritten = image::image_shim(i, &raw, use_info, sampler, scratch[&i.pc] & !reserved_sgprs)?;
+            let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
+            last_copy = Some(copy);
+            st.descriptor_reuses += reused as u32;
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("T# shim decode: {}", e.0)))?.len() as u32;
             st.tsharp_shims += 1;
             st.sampler_shims += sampler.is_some() as u32;
@@ -556,7 +585,10 @@ pub fn common_subset_with_image_uses(
             continue;
         }
         if let Some(&use_info) = sampler_uses.get(&i.pc) {
-            let rewritten = sampler::sampler_shim(i, &raw, use_info, scratch[&i.pc] & !reserved_sgprs)?;
+            let mut rewritten = sampler::sampler_shim(i, &raw, use_info, scratch[&i.pc] & !reserved_sgprs)?;
+            let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
+            last_copy = Some(copy);
+            st.descriptor_reuses += reused as u32;
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("S# shim decode: {}", e.0)))?.len() as u32;
             st.sampler_shims += 1;
             chunks.push(rewritten);
@@ -1152,6 +1184,41 @@ mod tests {
         let mut snapshots = vec![None; approximate.resources.len()];
         snapshots[resource] = Some([0; 4]);
         assert!(plain_sampler_uses(&code, &approximate, &snapshots, NativeGfx::Gfx11, true).is_err());
+    }
+
+    #[test]
+    fn adjacent_descriptor_copies_are_reused_only_within_control_flow() {
+        use crate::asm::Src::I;
+        for branch in [false, true] {
+            let mut a = Asm::new();
+            if branch {
+                a.sopp("s_cbranch_scc0", 2); // direct entry at the second MUBUF
+            }
+            for data in 1..=3 {
+                a.mubuf("buffer_load_dword", data, 0, 0, I(0), 0, true, false);
+            }
+            a.end();
+            let words = a.words();
+            let code = crate::decode_program(&words).unwrap();
+            let uses: Vec<_> = code.iter().filter(|i| i.enc == Enc::Mubuf).map(|i| VsharpUse { pc: i.pc, guest_format: Some(20) }).collect();
+            let (out, stats) = common_subset_with_vsharp_uses(&words, &Opts::default(), &uses, 0xf).unwrap();
+            assert_eq!(stats.vsharp_shims, 3);
+            assert_eq!(stats.descriptor_reuses, if branch { 1 } else { 2 });
+            let code = crate::decode_program(&out).unwrap();
+            if branch {
+                let target = code[0].branch_target().unwrap();
+                assert_eq!(code.iter().find(|i| i.pc == target).unwrap().base_name(), Some("s_cselect_b32"));
+            }
+        }
+        // Two adjacent MIMG uses of the same sampler, with different image registers.
+        let words = [0xf080_0f08, 0x0080_0514, 0xf080_0f08, 0x0082_0614, 0xbf81_0000];
+        let samplers = [SamplerUse { pc: 0, host: NativeGfx::Gfx11 }, SamplerUse { pc: 8, host: NativeGfx::Gfx11 }];
+        let (out, stats) = common_subset_with_descriptor_uses(&words, &Opts::default(), &[], &samplers, 0xfffff).unwrap();
+        assert_eq!((stats.sampler_shims, stats.descriptor_reuses), (2, 1));
+        let code = crate::decode_program(&out).unwrap();
+        let samples: Vec<_> = code.iter().filter(|i| i.enc == Enc::Mimg).collect();
+        assert_eq!(samples[0].mimg_ssamp(), samples[1].mimg_ssamp());
+        assert_ne!(samples[0].mimg_srsrc(), samples[1].mimg_srsrc());
     }
 
     #[test]
