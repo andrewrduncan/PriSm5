@@ -4646,26 +4646,42 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         // asking for subgroups of 64 where the device has them, `Spec::wave_sg64`: the reads
         // are then of the wave's lanes. GTA VI's 0x10719c9e00 sums a wave by DPP, reads lanes
         // 31 and 63 and adds them: it got twice the lower half's sum.)
+        // First as real waves (each wave a subgroup, every lane of it there with whole masks:
+        // the steps of a sum over the wave are the hardware's also where lanes 31 or 63 are
+        // off, a partial last wave); where that mode refuses the program, each lane for
+        // itself in subgroups of 64 (`DS_WAVE_SG_READS=2`: that alone).
         let wrapped = |o: &Output| o.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"));
-        if wave_sg_reads() && spec.stage == Stage::Compute && spec.wave64 && spec.wave_sg64 && !FORCE_WAVE_SG.with(|c| c.get()) && wrapped(&out) {
-            FORCE_WAVE_SG.with(|c| c.set(true));
-            let again = translate_as_set(code, plan, spec);
-            FORCE_WAVE_SG.with(|c| c.set(false));
-            return again;
+        if wave_sg_reads() != 0 && spec.stage == Stage::Compute && spec.wave64 && spec.wave_sg64 && FORCE_WAVE_SG.with(|c| c.get()) == 0 && wrapped(&out) {
+            let as_forced = |how: u8| {
+                FORCE_WAVE_SG.with(|c| c.set(how));
+                let again = translate_as_set(code, plan, spec);
+                FORCE_WAVE_SG.with(|c| c.set(0));
+                again
+            };
+            if wave_sg_reads() == 1 {
+                if let Ok(real) = as_forced(1) {
+                    if real.sg_waves && !wrapped(&real) {
+                        return Ok(real);
+                    }
+                }
+            }
+            return as_forced(2);
         }
         Ok(out)
     })
 }
 
 thread_local! {
-    /// The translation in hand asks for subgroups of 64 for its lane reads ([`translate`]).
-    static FORCE_WAVE_SG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The translation in hand is a second one for lane reads that would wrap ([`translate`]):
+    /// 1 as real waves though the workgroup holds several, 2 asking for subgroups of 64.
+    static FORCE_WAVE_SG: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-/// `DS_WAVE_SG_READS=0`: no second translation for wrapped lane reads, as before 2026-12-20.
-fn wave_sg_reads() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_WAVE_SG_READS").ok().as_deref() != Some("0"))
+/// `DS_WAVE_SG_READS=0`: no second translation for wrapped lane reads, as before 2026-12-20;
+/// 2: never as real waves.
+fn wave_sg_reads() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_WAVE_SG_READS").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
 }
 
 fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
@@ -5074,7 +5090,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         in_locs: 0,
         wave_masks,
         sg_waves,
-        wave_sg: wants_wave_subgroups(code, spec) || (wave_plan.is_some() || real_waves) && spec.wave64 || FORCE_WAVE_SG.with(|c| c.get()),
+        wave_sg: wants_wave_subgroups(code, spec) || (wave_plan.is_some() || real_waves) && spec.wave64 || FORCE_WAVE_SG.with(|c| c.get()) == 2,
         native_wave: wave_plan.is_some() && native_waves(),
         native_group: !one_wave,
         wave_red: HashMap::default(),
@@ -6435,10 +6451,13 @@ fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -
     // A single wave whose cross-lane operations sit in code its invocations
     // may not all run (since 2026-11-02, when the mask analysis stopped
     // reading unused source fields: such programs left lockstep then).
-    let divergent_lanes = spec.stage == Stage::Compute && one_wave && !uses_lds && !mask_values && !divergent_lane_ops(code).is_empty();
+    // (Several waves of 64 whose lane reads would wrap in subgroups of 32, `translate`'s second
+    // translation: as real waves, where each wave's scalars are its subgroup's.)
+    let forced = FORCE_WAVE_SG.with(|c| c.get()) == 1 && spec.wave_sg64;
+    let divergent_lanes = spec.stage == Stage::Compute && (one_wave || forced) && !uses_lds && !mask_values && !divergent_lane_ops(code).is_empty();
     let lockstep = spec.stage == Stage::Compute
         && (uses_lds || mask_values || divergent_lanes)
-        && (one_wave || !wave_scalars)
+        && (one_wave || !wave_scalars || forced)
         && std::env::var("DS_LOCKSTEP").ok().as_deref() != Some("0")
         && !spec.per_lane
         && !spec.lockstep_off
@@ -11815,7 +11834,8 @@ pub(crate) mod tests {
         assert!(halves(&narrow) && !asks_wave_subgroups(&narrow.spirv));
         spec2.wave_sg64 = true;
         let wide = translate(&code, &plan, &spec2).unwrap();
-        assert!(!halves(&wide) && asks_wave_subgroups(&wide.spirv) && !wide.lockstep, "{:?}", wide.warnings);
+        // (As real waves: each wave a subgroup, every lane of it there.)
+        assert!(!halves(&wide) && asks_wave_subgroups(&wide.spirv) && wide.sg_waves, "{:?}", wide.warnings);
     }
 
     /// (Diagnosis: `WAVE_SG64_DIR=<dir of program .bin>`, `WAVE_SG64_OUT=<dir>`: each program
