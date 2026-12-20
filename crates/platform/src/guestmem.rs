@@ -552,6 +552,7 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
 
     /// Physical section spans of the entire guest interval, in VA order. A gap, reservation
     /// or private mapping makes the entire lookup fail. Adjacent contiguous backing coalesces.
+    /// A zero-length interval returns an empty vector.
     /// The caller must keep the mapping lock or independently retain the backing before use.
     pub fn phys_run(&self, base: u64, len: u64) -> Option<Vec<(crate::sections::Sec, u64, u64)>> {
         let end = base.checked_add(len)?;

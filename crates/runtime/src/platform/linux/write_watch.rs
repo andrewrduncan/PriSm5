@@ -564,6 +564,7 @@ fn arming_check(a: u64, pages: u64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     #[test]
     fn async_wp_shared_pages_kernel_writes_remaps_and_partial_scans() {

@@ -2871,6 +2871,7 @@ mod tests {
         ]));
         assert_eq!(st.phys_run(a, 4 * PAGE), None, "unmapped suffix");
         assert_eq!(st.phys_run(u64::MAX, 2), None, "overflow");
+        assert_eq!(st.phys_run(a, 0), Some(Vec::new()), "empty interval");
         // The anonymous section cannot allocate more than ANON_SIZE. The old range is
         // already unmapped when the new map fails; its committed unmap must still be delivered.
         assert_eq!(st.map(a, ANON_SIZE + PAGE, VmaKind::Flexible, 3, 0, 0, "observer-no-space"), Err(MemError::NoSpace));
