@@ -137,9 +137,9 @@ pub struct Prepared {
 /// stride and record count. The original scalar descriptor can be used in
 /// place when the caller has proved a plain aligned layout and nonnegative
 /// immediate. The gfx12 guest scalar descriptor path remains unproved.
-fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, i: &Inst, proof: &DescriptorSnapshots<'_>) -> Result<(), Refusal> {
+fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, i: &Inst, proof: &DescriptorSnapshots<'_>) -> Result<Option<super::VsharpUse>, Refusal> {
     let refuse = || Refusal(format!("{:#x}: guest scalar buffer layout is unproved", i.pc));
-    if host != NativeGfx::Gfx11 || !i.base_name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) || i.w1 & (1 << 20) != 0 {
+    if !i.base_name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) || i.w1 & (1 << 20) != 0 {
         return Err(refuse());
     }
     let &(index, _) = plan.inst_res.get(&i.pc).ok_or_else(refuse)?;
@@ -148,7 +148,15 @@ fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, i: &Inst, proof: &D
     if resource.kind != analysis::ResKind::Buffer || resource.runtime || resource.picked || words[1] & 0xc000_0000 != 0 || words[0] & 3 != 0 || words[3] & ((1 << 23) | (3 << 30)) != 0 {
         return Err(refuse());
     }
-    Ok(())
+    // GFX12 repurposes reserved guest fields as stride scale and compression.
+    // Convert a separate descriptor at the use; preserve live guest words.
+    if host == NativeGfx::Gfx12 {
+        if i.smem_soffset() != crate::OP_NULL || i.smem_sbase() % 4 != 0 || i.smem_sbase() + 4 > crate::OP_VCC_LO {
+            return Err(refuse());
+        }
+        return Ok(Some(super::VsharpUse { pc: i.pc, guest_format: None }));
+    }
+    Ok(None)
 }
 
 /// Prepare a standalone compute program in-process. The caller must include
@@ -297,10 +305,11 @@ fn prepare_common(words: &[u32], code: &[Inst], plan: &analysis::Plan, code_base
             if !plan.errors.is_empty() {
                 return Err(Refusal(format!("resource analysis: {}", plan.errors.join("; "))));
             }
+            let mut buffers = plain_vsharp_uses(code, plan, proof.buffers)?;
             for i in code {
                 let name = i.base_name().unwrap_or("");
                 if name.starts_with("s_buffer_") {
-                    scalar_buffer_use(host, plan, i, &proof)?;
+                    buffers.extend(scalar_buffer_use(host, plan, i, &proof)?);
                 }
                 if name.starts_with("image_bvh") && !proof.bvh_layout_proved {
                     return Err(Refusal(format!("{:#x}: BVH backing layout is unproved", i.pc)));
@@ -309,7 +318,7 @@ fn prepare_common(words: &[u32], code: &[Inst], plan: &analysis::Plan, code_base
             opts.dynamic_vsharp_formats = proof.dynamic_vsharp_formats;
             opts.dynamic_image_formats = proof.dynamic_image_formats;
             (
-                plain_vsharp_uses(code, plan, proof.buffers)?,
+                buffers,
                 plain_sampler_uses(code, plan, proof.samplers, host, proof.same_border_palette)?,
                 if host_images { Vec::new() } else { linear_image_uses(code, plan, proof.images, host)? },
             )
@@ -417,6 +426,30 @@ mod tests {
         let result = prepare_graphics_host_images_vulkan_compatible(&program, snapshots(), proof()).unwrap();
         assert_eq!(result.prepared.stats.sample_a_base_ops, 1);
         assert!(result.prepared.listing.contains("host_image_table:0"));
+    }
+
+    #[test]
+    fn scalar_buffer_gfx12_copies_descriptor() {
+        // s_buffer_load_dword vcc_lo, s[0:3], 0; s_endpgm.
+        let words = [0xf4201a80, 0xfa000000, 0xbf810000];
+        let launch = ComputeLaunch { code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, rsrc2: 8, wave: 64, host: NativeGfx::Gfx12 };
+        let snapshots = [Some([0x76b1f3c0, 0x00100010, 1, 0x01005204])];
+        let proof = || Descriptors::Guest(DescriptorSnapshots { buffers: &snapshots, ..DescriptorSnapshots::default() });
+        let program = ComputePlan::new(&words, launch).unwrap();
+        assert!(prepare(&program, Descriptors::Guest(DescriptorSnapshots::default())).is_err());
+        let result = prepare(&program, proof()).unwrap();
+        assert_eq!(result.stats.vsharp_shims, 1);
+        let decoded = crate::decode_program(&result.common_words).unwrap();
+        let load = decoded.iter().find(|i| i.base_name() == Some("s_buffer_load_dword")).unwrap();
+        assert!(load.smem_sbase() >= 4);
+        assert_eq!(load.smem_sbase() % 4, 0);
+        assert_eq!(load.sdst(), crate::OP_VCC_LO);
+        assert_eq!(load.w1, words[1]);
+        let dynamic_offset = [words[0], 4 << 25, words[2]];
+        let dynamic = ComputePlan::new(&dynamic_offset, launch).unwrap();
+        assert!(prepare(&dynamic, proof()).is_err());
+        let gfx11 = ComputePlan::new(&words, ComputeLaunch { host: NativeGfx::Gfx11, ..launch }).unwrap();
+        assert_eq!(prepare(&gfx11, proof()).unwrap().common_words, words);
     }
 
     #[test]

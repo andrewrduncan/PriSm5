@@ -588,6 +588,33 @@ fn dynamic_resource_format(a: &mut crate::asm::Asm, word: u16, free: &mut u128, 
 /// Copy a plain descriptor into dead scalar registers and convert its layout. The
 /// native gfx1011 and gfx1036 bounds probes agree with gfx11's end checks, so the
 /// guest OOB_SELECT bits and the hardware memory instruction remain intact.
+/// Scalar buffer loads use the base, stride and record count; the guest's
+/// format and vector addressing fields do not select the load width. On GFX12
+/// clear stride scaling and compression bits and give the copy a valid format.
+fn scalar_vsharp_shim(i: &Inst, mut free: u128) -> Result<Vec<u32>, Refusal> {
+    use crate::asm::{Asm, Src::{I, L, S}};
+    let source = i.smem_sbase();
+    if !i.base_name().is_some_and(|name| name.starts_with("s_buffer_load_dword"))
+        || i.smem_soffset() != crate::OP_NULL || i.smem_offset() < 0
+        || source % 4 != 0 || source + 4 > OP_VCC_LO
+    {
+        return Err(Refusal(format!("{:#x}: unsupported scalar buffer descriptor", i.pc)));
+    }
+    let unavailable = || Refusal(format!("{:#x}: no scalar scratch registers for scalar V# shim", i.pc));
+    let descriptor = take_sgprs(&mut free, 4, 4).ok_or_else(unavailable)?;
+    let saved_scc = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
+    let mut a = Asm::new();
+    a.sop2("s_cselect_b32", saved_scc, I(1), I(0));
+    a.sop1("s_mov_b64", descriptor, S(source));
+    a.sop1("s_mov_b64", descriptor + 2, S(source + 2));
+    a.sop2("s_and_b32", descriptor + 3, S(descriptor + 3), L(!((0xff << 12) | (0xf << 24))));
+    a.sop2("s_or_b32", descriptor + 3, S(descriptor + 3), L(20 << 12));
+    a.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
+    let mut words = a.words();
+    words.extend([(i.w0 & !0x3f) | u32::from(descriptor / 2), i.w1]);
+    Ok(words)
+}
+
 fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128, dynamic_formats: bool) -> Result<Vec<u32>, Refusal> {
     use crate::asm::Asm;
     use crate::asm::Src::{I, L, S};
@@ -920,10 +947,18 @@ pub fn common_subset_with_image_uses(
             continue;
         }
         if let Some(&use_info) = shim_uses.get(&i.pc) {
-            let mut rewritten = vsharp_shim(i, use_info, scratch[&i.pc] & !reserved_sgprs, opts.dynamic_vsharp_formats)?;
-            let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
-            last_copy = Some(copy);
-            st.descriptor_reuses += reused as u32;
+            let free = scratch[&i.pc] & !reserved_sgprs;
+            let rewritten = if i.enc == Enc::Smem {
+                // A scalar load can write its own source descriptor; every
+                // subsequent scalar use must read the new guest value.
+                scalar_vsharp_shim(i, free)?
+            } else {
+                let mut words = vsharp_shim(i, use_info, free, opts.dynamic_vsharp_formats)?;
+                let (copy, reused) = reuse_descriptor_copy(&mut words, i, previous, entries.contains(&i.pc));
+                last_copy = Some(copy);
+                st.descriptor_reuses += reused as u32;
+                words
+            };
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("V# shim decode: {}", e.0)))?.len() as u32;
             st.vsharp_shims += 1;
             chunks.push(rewritten);
