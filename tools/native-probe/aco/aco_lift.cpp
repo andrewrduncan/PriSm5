@@ -319,6 +319,37 @@ definition(const std::string& t)
    return Definition(r.reg, rc_of(r));
 }
 
+/* LLVM prints an NSA address as [v0, v7, ...], possibly with a contiguous
+ * register range in the final position. ACO models each independently encoded
+ * address register as its own operand, with a contiguous tail if necessary. */
+static std::vector<Operand>
+image_addresses(const std::string& token, const Program* program, bool sampled)
+{
+   std::vector<std::string> names;
+   if (!token.empty() && token.front() == '[' && token.back() == ']') {
+      std::stringstream list(token.substr(1, token.size() - 2));
+      std::string name;
+      while (std::getline(list, name, ','))
+         names.push_back(trim(name));
+   } else {
+      names.push_back(token);
+   }
+   unsigned max_addresses = program->dev.max_nsa_vgprs;
+   if (program->gfx_level >= GFX11)
+      max_addresses += 1 + (program->gfx_level >= GFX12 && !sampled);
+   if (names.empty() || names.size() > max_addresses)
+      die("image address list exceeds target NSA encoding: " + token);
+   std::vector<Operand> operands;
+   for (unsigned i = 0; i < names.size(); i++) {
+      RegTok r;
+      if (!parse_reg(names[i], &r) || !r.vgpr || !r.dwords || r.reg.reg() + r.dwords > 512 ||
+          (i + 1 < names.size() && r.dwords != 1))
+         die("unsupported image address register: " + names[i]);
+      operands.emplace_back(r.reg, rc_of(r));
+   }
+   return operands;
+}
+
 static unsigned
 type_bytes(const aco_type& t, unsigned wave)
 {
@@ -570,11 +601,14 @@ main(int argc, char** argv)
                   glc = true;
             bool def = !store && !(atomic && !glc);
             Mods mm;
-            Instruction* in = create_instruction(op, Format::MIMG, 4, def ? 1 : 0);
+            bool sampled = l.ops.size() > 3 || op == aco_opcode::image_msaa_load;
+            auto addresses = image_addresses(l.ops[1], program.get(), sampled);
+            Instruction* in = create_instruction(op, Format::MIMG, 3 + addresses.size(), def ? 1 : 0);
             in->operands[0] = operand(l.ops[2], 32, &mm);
             in->operands[1] = l.ops.size() > 3 ? operand(l.ops[3], 16, &mm) : Operand(s4);
             in->operands[2] = def ? Operand(v1) : operand(l.ops[0], 4, &mm);
-            in->operands[3] = operand(l.ops[1], 4, &mm);
+            for (unsigned a = 0; a < addresses.size(); a++)
+               in->operands[3 + a] = addresses[a];
             if (def)
                in->definitions[0] = definition(l.ops[0]);
             MIMG_instruction& mi = in->mimg();
