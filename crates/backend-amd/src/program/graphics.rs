@@ -81,7 +81,7 @@ impl CodeSlots {
     /// The first placement has never been fetched and needs no I$ invalidate.
     pub fn update(&mut self, slot: usize, words: &[u32]) -> bool {
         let previous = &mut self.words[slot];
-        if previous == words {
+        if previous.as_slice() == words {
             return false;
         }
         if !previous.is_empty() {
