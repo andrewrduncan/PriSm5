@@ -3124,6 +3124,7 @@ mod segreserve;
 pub mod timeline;
 pub mod titlestamps;
 pub mod replay;
+mod replay_guest;
 pub mod threadcpu;
 
 /// Fast non-cryptographic hashing for maps on the command processors' hot
@@ -3832,7 +3833,13 @@ fn worker(q: &'static Queue, name: &str) {
         if let Some(c) = batch.ctl {
             match c {
                 Ctl::Finish => cp.finish(),
-                Ctl::Save(k) => saved[k] = Some(cp.chunk_state()),
+                Ctl::Save(k) => {
+                    let state = cp.chunk_state();
+                    if k == 0 {
+                        replay::input_regs(q.id, &state);
+                    }
+                    saved[k] = Some(state);
+                }
                 Ctl::Restore(k) => {
                     if let Some(s) = &saved[k] {
                         cp.set_chunk_state(s);

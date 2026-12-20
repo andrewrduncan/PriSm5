@@ -1,7 +1,7 @@
 //! Runtime integration of the platform section manager's temporary guest-memory hooks.
 pub use ::platform::sections::*;
 
-fn hooks() -> SectionHooks {
+pub(crate) fn hooks() -> SectionHooks {
     SectionHooks {
         query: crate::platform::guestvm::query,
         warn: |message| crate::warn!("{message}"),

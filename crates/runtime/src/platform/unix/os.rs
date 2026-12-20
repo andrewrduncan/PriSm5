@@ -26,6 +26,7 @@ pub mod Win32 {
         pub use ::platform::os::Win32::System::*;
         pub mod Memory {
             pub use ::platform::os::Win32::System::Memory::*;
+            #[allow(unused_imports)] // Preserve the runtime facade for legacy raw callers.
             pub use super::super::super::{VirtualAlloc, VirtualAlloc2, VirtualQuery};
         }
     }

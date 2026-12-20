@@ -793,7 +793,7 @@ impl super::Backend for Vulkan {
     }
 
     fn create_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
-        create_image(d, system_first)
+        create_image(d, system_first, false)
     }
 
     fn in_system(memory: &crate::gpu::slab::Mem) -> bool {
@@ -818,7 +818,9 @@ impl super::Backend for Vulkan {
         let ci = if restrict.is_some() { ci.push_next(&mut usage) } else { ci };
         let mut ml = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(d.min_lod);
         let ci = with_view_min_lod(ci, &mut ml, crate::gpu::vk::ctx().view_min_lod);
-        unsafe { crate::gpu::vk::ctx().device.create_image_view(&ci, None) }.map_err(|e| format!("image view: {e}"))
+        let view = unsafe { crate::gpu::vk::ctx().device.create_image_view(&ci, None) }.map_err(|e| format!("image view: {e}"))?;
+        crate::gpu::vk::defer::digest::register_view(view, image, d);
+        Ok(view)
     }
 
     fn destroy_view(v: vk::ImageView) {
@@ -826,7 +828,9 @@ impl super::Backend for Vulkan {
     }
 
     fn create_sampler(d: &SamplerDesc) -> Result<vk::Sampler, String> {
-        create_sampler(d)
+        let sampler = create_sampler(d)?;
+        crate::gpu::vk::defer::digest::register_sampler(sampler, d);
+        Ok(sampler)
     }
 
     fn destroy_sampler(s: vk::Sampler) {
@@ -835,7 +839,12 @@ impl super::Backend for Vulkan {
 }
 
 /// An image and its memory (from a slab, or an allocation of its own), within the budget gates.
-fn create_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
+/// Guest image cache creation can opt into external memory; other HAL images stay unchanged.
+pub fn create_guest_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
+    create_image(d, system_first, true)
+}
+
+fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
     let c = crate::gpu::vk::ctx();
     let mut flags = if d.mutable_format { vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE } else { vk::ImageCreateFlags::empty() };
     if d.cube {
@@ -883,6 +892,14 @@ fn create_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, 
     {
         return Err(format!("image {}x{}x{} {:?}: video memory ran out moments ago (refused with no driver call)", d.width, d.height, d.depth_or_layers, d.format));
     }
+    #[cfg(target_os = "linux")]
+    if guest && c.image_export && !system_first && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.usage.contains(super::ImageUsage::COLOR_TARGET) && !d.format.is_depth() && !d.format.is_compressed() {
+        if let Some(result) = crate::gpu::vk::image_export::create(c, &ci) {
+            return Ok(result);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = guest;
     unsafe {
         let t0 = std::time::Instant::now();
         let image = c.device.create_image(&ci, None).map_err(|e| format!("vkCreateImage {d:?}: {e}"))?;

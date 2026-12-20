@@ -1,12 +1,12 @@
 //! Runtime's implementation of the platform guest-memory observer. GPU retirement and
 //! tracking stay here during M3(b), so host mapping operations can move behind the platform
 //! interface while existing backend callbacks retain their behavior.
-use ::platform::guestmem::{ChangeKind, MapEvent, UnmapEvent, VmObserver, Vma, VmaKind};
+use ::platform::guestmem::{ChangeKind, MapEvent, MemoryLogLevel, UnmapEvent, VmObserver, Vma, VmaKind};
 use parking_lot::Mutex;
 #[cfg(test)]
 use ::platform::guestmem::EventStamp;
 
-pub(crate) struct RuntimeVmObserver;
+pub struct RuntimeVmObserver;
 pub(crate) static VM_OBSERVER: RuntimeVmObserver = RuntimeVmObserver;
 
 #[cfg(test)]
@@ -196,6 +196,24 @@ impl VmObserver for RuntimeVmObserver {
     fn note_reader_wait(&self, us: u64, at: &'static std::panic::Location<'static>) {
         crate::gpu::timeline::span_ago(us, || format!("wait: guest readers ({}:{})", at.file().rsplit('/').next().unwrap_or(""), at.line()));
     }
+
+    fn log_memory(&self, level: MemoryLogLevel, message: std::fmt::Arguments<'_>) {
+        match level {
+            MemoryLogLevel::Info => crate::info!("{message}"),
+            MemoryLogLevel::Warn => crate::warn!("{message}"),
+            MemoryLogLevel::Error => crate::error!("{message}"),
+        }
+    }
+
+    fn prepare_kernel_io(&self, base: u64, len: u64, into_guest: bool) {
+        crate::platform::file_hooks::prepare_kernel_io(base, len, into_guest);
+    }
+
+    fn note_kernel_read(&self, base: u64, len: u64, offset: u64, result: &std::io::Result<usize>, what: &dyn Fn() -> String) {
+        crate::platform::file_hooks::note_kernel_read(base, len, offset, result, what);
+    }
+
+    fn describe_host(&self, base: u64, len: u64) -> String { crate::mem::describe_host(base, len) }
 
     fn log_device_memory(&self) {
         if crate::gpu::hal::ready() {

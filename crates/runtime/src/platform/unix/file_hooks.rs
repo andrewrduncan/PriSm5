@@ -60,17 +60,12 @@ pub fn prepare_kernel_io(base: u64, len: u64, into_guest: bool) {
         super::os::prepare_kernel_write(base, len);
     }
 }
-pub fn is_memory_fault(e: &std::io::Error) -> bool {
-    e.raw_os_error() == Some(libc::EFAULT)
-}
 
 /// Keep a section split/decommit from replacing the kernel's destination mid-copy.
 /// Release before kernel_io logs/retries: those paths may consult MEM. The operation
 /// must not acquire MEM (the mapping writer holds it while waiting for GUEST_READERS).
 pub fn with_kernel_io_pages<T>(base: u64, len: u64, into_guest: bool, op: impl FnOnce() -> T) -> T {
-    let _pages = crate::mem::GUEST_READERS.read_recursive();
-    prepare_kernel_io(base, len, into_guest);
-    op()
+    ::platform::guestmem::with_kernel_io_pages(&crate::vm_observer::VM_OBSERVER, base, len, into_guest, op)
 }
 
 struct ReadNote { base: u64, end: u64, text: String }

@@ -3742,6 +3742,8 @@ pub static BINDINGS_FALLBACK: [std::sync::atomic::AtomicU64; 2] = [const { std::
 /// The status line of video-memory pressure (`PRESSURE_SPELLS`).
 pub fn pressure_line() -> String {
     let split = video_memory_line() + "    " + &hal::memory_status_lines()[3] + "\n";
+    #[cfg(target_os = "linux")]
+    let split = split + &super::vk::image_export::status_line();
     let n = PRESSURE_SPELLS.load(std::sync::atomic::Ordering::Relaxed);
     // (Textures without their top level, `TOP_OUT`: on a small card whatever the pressure.)
     let top = top_out_line().map(|l| format!("    {l}
@@ -5134,6 +5136,82 @@ pub struct Images {
 unsafe impl Send for Images {}
 
 pub static IMAGES: Mutex<Option<Images>> = Mutex::new(None);
+
+/// The native path owns these descriptors. The allocation id and generation are unique across
+/// recreations, even when Vulkan recycles its image and memory handles.
+#[cfg(target_os = "linux")]
+pub struct Export {
+    pub backing: super::vk::image_export::Backing,
+    pub vk_format: ash::vk::Format,
+    pub extent: [u32; 3],
+    pub mips: u32,
+    pub layers: u32,
+    pub generation: u64,
+    pub ready: (std::os::fd::OwnedFd, u64),
+}
+
+/// Find an unambiguous allocated GPU-owned colour image at the guest address.
+///
+/// # Safety
+/// The routing owner must first seal and submit all earlier Vulkan users of this image,
+/// and exclude later Vulkan recording, remapping, eviction and refresh until native access
+/// is finished and `native_wrote` returns. This handoff does not establish routing exclusion.
+/// The returned point orders the graphics queue only. The initial handoff requires all
+/// previously handed batches (and CPU effects) to be complete, and no async compute queue.
+#[cfg(target_os = "linux")]
+pub unsafe fn export(guest_va: u64) -> Option<Export> {
+    let c = super::vk::try_ctx()?;
+    if !c.image_export || c.compute.is_some() || super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let mut cache = IMAGES.lock();
+    let im = cache.as_mut()?;
+    let keys = im.by_base.get(&guest_va)?;
+    if keys.len() != 1 { return None; }
+    let key = keys[0];
+    if im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) { return None; }
+    let image = im.map.get(&key)?;
+    if !image.gpu_written || image.overwritten || image.mem.export_id().is_none() { return None; }
+    // Separate image-cache uploads do not use the batch completion timeline.
+    // Decline until every outstanding upload has finished.
+    if im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)) { return None; }
+    let backing = super::vk::image_export::backing(c, image.image, image.mem)?;
+    let point = super::exec::next_seq().saturating_sub(1);
+    if super::exec::completed_seq() < point { return None; }
+    let ready = (super::vk::image_export::ready_fd(c)?, point);
+    image.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+    super::vk::image_export::note_export();
+    Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready })
+}
+
+/// Complete the first synchronous native colour handoff, with the allocation identity from export.
+///
+/// # Safety
+/// The same routing exclusion as `export` must cover this call. The caller must retain its
+/// imported backing until this returns and must treat a wait error as a failed handoff, without
+/// resuming Vulkan access to the image. A stale identity is never applied to a replacement image.
+#[cfg(target_os = "linux")]
+pub unsafe fn native_wrote(guest_va: u64, id: u64, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
+    let c = super::vk::try_ctx().filter(|c| c.image_export && c.compute.is_none()).ok_or("image export unavailable")?;
+    super::vk::image_export::wait_native(c, syncobj, point)?;
+    let mut cache = IMAGES.lock();
+    let im = cache.as_mut().ok_or("image cache absent")?;
+    let key = im.by_base.get(&guest_va).and_then(|keys| keys.iter().copied().find(|k| im.map.get(k).is_some_and(|image| image.mem.export_id() == Some(id)))).ok_or("native image allocation no longer current")?;
+    let image = im.map.get_mut(&key).unwrap();
+    // The export was only allowed for a GPU-owned colour target. Preserve its existing
+    // guest tracking, as surface_image does, and refuse if the ownership changed meanwhile.
+    if !image.gpu_written || image.overwritten {
+        return Err("native image ownership changed during handoff".into());
+    }
+    image.used.stamp_drawn(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+    im.gpu_bases.insert(key.base);
+    im.index_owned(key);
+    LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    gpu_images_changed(6);
+    super::vk::image_export::note_native_write();
+    Ok(())
+}
+
 
 thread_local! {
     /// The shader whose bindings are being resolved on this thread
@@ -7426,6 +7504,10 @@ impl Images {
             *LAST_IMAGE_FAIL.lock() = Some(key);
             note_refused(key);
         } else {
+            #[cfg(gpu_vulkan)]
+            if let Ok((image, _, _)) = &r {
+                super::vk::defer::digest::register_guest_image(*image, key);
+            }
             note_made(&key);
         }
         r
@@ -7463,7 +7545,7 @@ impl Images {
             mutable_format: !is_depth(key.format),
             block_views: block_viewable(&key),
         };
-        hal::B::create_image(&d, system_first).map_err(|e| format!("{e} ({key:?})"))
+        hal::vulkan::create_guest_image(&d, system_first).map_err(|e| format!("{e} ({key:?})"))
     }
 
     /// Recycles the uploads the GPU completed (in submission order); with

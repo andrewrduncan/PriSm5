@@ -34,7 +34,16 @@ struct Sections;
 
 impl SectionFiles for Sections {
     fn fd(&self, s: Section) -> Option<RawFd> {
-        crate::sections::section_fd(if s.0 == 0 { crate::sections::Sec::Dmem } else { crate::sections::Sec::Anon })
+        // One descriptor per section for the process's life (the VM manager imports pages from
+        // it with udmabuf); `section_fd` hands out an independent one per call.
+        static FDS: [OnceLock<std::os::fd::OwnedFd>; 2] = [OnceLock::new(), OnceLock::new()];
+        use std::os::fd::AsRawFd;
+        let i = (s.0 != 0) as usize;
+        if FDS[i].get().is_none() {
+            let fd = crate::sections::section_fd(if i == 0 { crate::sections::Sec::Dmem } else { crate::sections::Sec::Anon }).ok()?;
+            let _ = FDS[i].set(fd);
+        }
+        FDS[i].get().map(|f| f.as_raw_fd())
     }
     fn size(&self, s: Section) -> u64 {
         let Some(fd) = self.fd(s) else { return 0 };
