@@ -788,6 +788,7 @@ fn a_granule_span_holds_the_read() {
 /// `from` itself when it lies in none): `readable_span` without its limit of 64 mappings. Whole
 /// granules by the readability map, a word of 64 at a time and without the table's lock; where the
 /// map does not say "readable", the table decides.
+#[track_caller]
 pub fn readable_to(from: u64, end: u64) -> u64 {
     use std::sync::atomic::Ordering;
     let mut a = from;
@@ -945,6 +946,7 @@ thread_local! {
 /// mappings have not changed since (the GPU command processors check every
 /// descriptor and buffer they read, ~2.3 million times per second in the
 /// courtyard; the mapping table lock is shared with the title's threads).
+#[track_caller]
 pub fn readable_span(a: u64) -> Option<(u64, u64)> {
     readable_span_with(a, true)
 }
@@ -954,10 +956,12 @@ pub fn readable_span(a: u64) -> Option<(u64, u64)> {
 /// a mapping change held the lock across its kernel call, 5-68 ms, and every
 /// small take's widening waited for it; 0.48 of 0.54 s of slow checks' runs,
 /// 2026-12-01).
+#[track_caller]
 pub fn readable_span_nowait(a: u64) -> Option<(u64, u64)> {
     readable_span_with(a, false)
 }
 
+#[track_caller]
 fn readable_span_with(a: u64, wait: bool) -> Option<(u64, u64)> {
     SPAN_CALLS_LOCAL.with(|n| {
         let k = n.get() + 1;
@@ -1052,6 +1056,7 @@ fn readable_span_with(a: u64, wait: bool) -> Option<(u64, u64)> {
 }
 
 /// Whether guest [a, a+len) is accessible (`readable_span`, else `mapped`).
+#[track_caller]
 pub fn readable(a: u64, len: u64) -> bool {
     // (R2: the map's "readable" stands; any other answer goes the table's
     // way, which waits for a change in progress.)
@@ -1142,6 +1147,7 @@ pub fn take_repaged() -> Vec<(u64, u64)> {
 /// Whether guest [a, a+len) is covered by accessible mappings (from the
 /// mapping table: VirtualQuery walks page tables and is very slow on the
 /// title's multi-GiB mappings).
+#[track_caller]
 pub fn mapped(a: u64, len: u64) -> bool {
     let st = MEM.lock();
     let end = a.saturating_add(len.max(1));
