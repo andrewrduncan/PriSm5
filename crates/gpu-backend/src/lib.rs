@@ -66,22 +66,29 @@ pub struct GuestRange { pub start: u64, pub size: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backing { Direct, Anonymous }
 
-/// The platform's committed mapping event, stripped of host-specific types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MappingKind { Reserved, Direct, Flexible, Module, Internal }
+
+/// Mapping identity valid for the duration of a synchronous platform notification.
 #[derive(Clone, Copy, Debug)]
-pub struct MapEvent {
+pub struct MapEvent<'a> {
     pub range: GuestRange,
     pub generation: u64,
     pub seq: u64,
+    pub kind: MappingKind,
     pub protection: u32,
     pub memory_type: i32,
+    pub physical: u64,
+    pub section_offset: u64,
     pub backing: Option<(Backing, u64)>,
+    pub name: &'a str,
 }
 
+/// The old mapping, delivered before its host view is released. A range-wide
+/// post-unmap notification is a separate platform bookkeeping operation.
 #[derive(Clone, Copy, Debug)]
-pub struct UnmapEvent {
-    pub range: GuestRange,
-    pub generation: u64,
-    pub seq: u64,
+pub struct UnmapEvent<'a> {
+    pub mapping: MapEvent<'a>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,9 +127,9 @@ pub trait Backend: Send + Sync {
     fn describe(&self, out: &mut String);
     fn set_sink(&self, sink: Arc<dyn CompletionSink>);
     fn prepare(&self, p: &ProgramRef, why: Prepare) -> ProgramStatus;
-    fn mapped(&self, ev: &MapEvent);
+    fn mapped(&self, ev: &MapEvent<'_>);
     /// Retire host resources when their outstanding work completes, without blocking the guest.
-    fn unmapping(&self, ev: &UnmapEvent);
+    fn unmapping(&self, ev: &UnmapEvent<'_>);
     fn host_wrote(&self, range: GuestRange);
     fn gpu_wrote(&self, range: GuestRange, by: &TicketSet);
     /// May block at M5. A single call consumes the entire list in queue order.
