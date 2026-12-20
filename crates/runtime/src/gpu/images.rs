@@ -5840,6 +5840,22 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
             let address = class(&desc)?;
             if backing.size != 61440 || backing.alignment < 4096 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
         }
+        // The captured five-layer sRGB allocation was proven only with the
+        // full array view (the native shader selects layer 2 itself).
+        if c.gfx11_image_export && sample.key.format == hal::Format::R8G8B8A8_SRGB
+            && sample.key.width == 4096 && sample.key.height == 4096 && sample.key.layers == 5 && sample.key.levels == 1 {
+            if sample.view_key.1 != hal::ViewDim::D2Array || sample.view_key.2 != 0 || sample.view_key.3 != 1
+                || sample.view_key.4 != 0 || sample.view_key.5 != 5 { return None; }
+            let backing = &sampled_backings[index];
+            let class = |bytes: &[u8]| -> Option<u64> {
+                let address = super::vk::image_export::descriptor_address(bytes)?;
+                let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                (words[1] & !0xff == 0xc4200000 && words[2..] == [0x03ffc3ff, 0xd1b00fac, 4, 0x00400000, 0, 0]).then_some(address)
+            };
+            let address = class(&desc)?;
+            if backing.modifier.is_some() || backing.size != 335_544_320 || backing.alignment < 65536
+                || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+        }
         if let Some(modifier) = sampled_backings[index].modifier {
             let expected_mode = ((modifier >> 8) & 31) as u32;
             let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
@@ -15655,6 +15671,49 @@ mod export_lease_tests {
             eprintln!("title sRGB array mip {} descriptor {:02x?}, allocation descriptor {:02x?}, size {}", [0, 3, 11][i], view.descriptor, view.allocation_descriptor, lease.sampled_backings[0].size);
         }
         unsafe { lease.cancel() }.unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_SECTIONS=1 DS_IMAGE_EXPORT=1 DS_TRACK=1; run under GPU lock"]
+    fn sampled_title_srgb_five_layer_array() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        let mut tex = Tsharp::decode(&[0; 8]);
+        tex.base = crate::mem::GUEST_BASE + 0x0100_0000;
+        tex.format = 130;
+        tex.ty = 13;
+        tex.width = 4096;
+        tex.height = 4096;
+        tex.depth = 5;
+        tex.sw_mode = 27;
+        tex.dst_sel = 0xfac;
+        let span = guest_size(&tex).unwrap();
+        assert_eq!(span, 335_544_320);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native title five-layer sRGB array").unwrap();
+        for layer in 0..5 {
+            unsafe { std::ptr::write_bytes((tex.base + layer * (span / 5)) as *mut u8, 0x20 + layer as u8, (span / 5) as usize) };
+        }
+        let lease = (0..8).find_map(|_| {
+            let sample = prepare_native_sample(&tex, Some(hal::ViewDim::D2Array));
+            with(|im| im.one_shot(|_| {}));
+            unsafe { export_draw(target, crate::mem::PAGE, &[sample?]) }
+        }).expect("five-layer sRGB array lease");
+        assert_eq!(lease.sampled_backings[0].size, span);
+        assert_eq!(lease.sampled_views[0].descriptor, lease.sampled_views[0].allocation_descriptor);
+        eprintln!("title five-layer sRGB descriptor {:02x?}, size {}", lease.sampled_views[0].descriptor, span);
+        unsafe { lease.cancel() }.unwrap();
+        let subset = Tsharp { base_array: 2, ..tex };
+        let sample = prepare_native_sample(&subset, Some(hal::ViewDim::D2Array)).expect("valid three-layer subset view");
+        assert_eq!((sample.view_key.4, sample.view_key.5), (2, 3));
+        assert!(unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.is_none());
+        let sample = prepare_native_sample(&tex, Some(hal::ViewDim::D2Array)).expect("complete view still valid");
+        let lease = unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.expect("complete lease after subset refusal");
+        unsafe { lease.cancel() }.unwrap();
+        let key = Images::key_of(&tex).unwrap();
+        let (_, bytes) = with(|im| im.diagnostic_read(key, 0, 2, true, false)).unwrap();
+        assert_eq!(bytes.len(), (span / 5) as usize);
+        assert!(bytes.iter().all(|&b| b == 0x22));
     }
 
     #[test]
