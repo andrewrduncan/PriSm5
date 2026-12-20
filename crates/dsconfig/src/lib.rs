@@ -7,6 +7,7 @@
 pub mod convert;
 pub mod display;
 pub mod game;
+pub mod gdeflate;
 pub mod owned;
 pub mod paths;
 pub mod saves;
