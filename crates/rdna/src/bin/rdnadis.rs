@@ -147,7 +147,13 @@ fn main() {
                         for index in indices.split(',') { resources[index.parse::<usize>().expect("image resource index")] = true; }
                         let ps_system_sgprs = files[8..].iter().find_map(|a| a.strip_prefix("--ps-system-sgprs="))
                             .expect("proved pixel system SGPR count").parse().expect("system SGPR count");
-                        let table = rdna::reenc::HostImageTableProof { resources: &resources, ps_system_sgprs };
+                        let mut writable_resources = vec![false; resources.len()];
+                        if let Some(indices) = files[8..].iter().find_map(|a| a.strip_prefix("--host-image-writable=")) {
+                            for index in indices.split(',') {
+                                writable_resources[index.parse::<usize>().expect("writable image resource index")] = true;
+                            }
+                        }
+                        let table = rdna::reenc::HostImageTableProof { resources: &resources, writable_resources: &writable_resources, ps_system_sgprs };
                         let result = rdna::reenc::prepare_graphics_host_images(&p, proof, table)?;
                         eprintln!("host image table user slot {} host user SGPRs {} slots {}", result.table_user_sgpr, result.host_user_sgprs, result.table_slots);
                         Ok(result.prepared)
