@@ -122,6 +122,36 @@ impl Table {
         (self.chunks.len(), self.chunks.len() as u64 * self.chunk)
     }
 
+    /// Bytes of guest VA mapped (live or retiring), and distinct section bytes behind them: what
+    /// the imported chunks pin beyond the latter is the cost of whole-chunk imports (DESIGN Q1).
+    pub fn backing_bytes(&self) -> (u64, u64) {
+        let mut va = 0;
+        let mut ranges: Vec<(u32, u64, u64)> = Vec::new();
+        for (&s, iv) in &self.ivs {
+            if let Some((sec, off)) = iv.src {
+                va += iv.end - s;
+                ranges.push((sec.0 as u32, off, off + (iv.end - s)));
+            }
+        }
+        ranges.sort_unstable();
+        let (mut used, mut cur): (u64, Option<(u32, u64, u64)>) = (0, None);
+        for (sec, a, e) in ranges {
+            match cur {
+                Some((cs, ca, ce)) if cs == sec && a <= ce => cur = Some((cs, ca, ce.max(e))),
+                _ => {
+                    if let Some((_, ca, ce)) = cur {
+                        used += ce - ca;
+                    }
+                    cur = Some((sec, a, e));
+                }
+            }
+        }
+        if let Some((_, ca, ce)) = cur {
+            used += ce - ca;
+        }
+        (va, used)
+    }
+
     /// True when the whole range is mapped live on the GPU.
     pub fn gpu_live(&self, va: u64, len: u64) -> bool {
         let end = va + len;

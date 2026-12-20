@@ -243,9 +243,10 @@ mod manager {
             let st = self.sh.st.lock().unwrap();
             let s: Stats = st.t.stats();
             let (n, bytes) = st.t.imported();
+            let (va_bytes, used) = st.t.backing_bytes();
             out.push_str(&format!(
-                "vm: {n} chunks ({} MiB pinned), maps {} replaces {} clears {} imports {} releases {} failures {} map-over-live {}, events queued {queued} (waiting now {now}, max {max}; not yet on the GPU until applied), chunks imported ahead and discarded {}, stale after a failed CLEAR {} bytes, chunks validated ahead {} (longest {:.1} ms)",
-                bytes >> 20, s.maps, s.replaces, s.clears, s.imports, s.releases, s.failures, s.map_over_live, st.discarded, st.t.stale_bytes(), st.warmed.0, st.warmed.1 as f64 / 1e3
+                "vm: {n} chunks ({} MiB pinned for {} MiB of section bytes behind {} MiB of guest VA), maps {} replaces {} clears {} imports {} releases {} failures {} map-over-live {}, events queued {queued} (waiting now {now}, max {max}; not yet on the GPU until applied), chunks imported ahead and discarded {}, stale after a failed CLEAR {} bytes, chunks validated ahead {} (longest {:.1} ms)",
+                bytes >> 20, used >> 20, va_bytes >> 20, s.maps, s.replaces, s.clears, s.imports, s.releases, s.failures, s.map_over_live, st.discarded, st.t.stale_bytes(), st.warmed.0, st.warmed.1 as f64 / 1e3
             ));
         }
     }
