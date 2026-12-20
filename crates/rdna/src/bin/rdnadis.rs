@@ -169,6 +169,8 @@ fn main() {
         let dynamic_image_formats = files.iter().position(|s| s == "--dynamic-image-formats").map(|i| files.remove(i)).is_some();
         let guest_vgprs = files.iter().position(|s| s.starts_with("--guest-vgprs="))
             .map(|i| files.remove(i).trim_start_matches("--guest-vgprs=").parse().expect("guest VGPR allocation"));
+        let guest_wave = files.iter().position(|s| s.starts_with("--guest-wave="))
+            .map(|i| files.remove(i).trim_start_matches("--guest-wave=").parse().expect("guest wave size"));
         let float_mode = files.iter().position(|s| s.starts_with("--float-mode="))
             .map(|i| u8::from_str_radix(files.remove(i).trim_start_matches("--float-mode=").trim_start_matches("0x"), 16).expect("hex FLOAT_MODE"))
             .unwrap_or(0xc0);
@@ -181,7 +183,7 @@ fn main() {
             code.pop();
         }
         let base = files.get(3).and_then(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok());
-        let opts = rdna::reenc::Opts { code_base: base, float_mode: Some(float_mode), dynamic_vsharp_formats, dynamic_image_formats, guest_vgprs, ..Default::default() };
+        let opts = rdna::reenc::Opts { code_base: base, float_mode: Some(float_mode), dynamic_vsharp_formats, dynamic_image_formats, guest_vgprs, guest_wave, ..Default::default() };
         let result = if files[0] == "--common-vsharp" {
             let mut shims = Vec::new();
             let mut reserved = 0;

@@ -145,6 +145,11 @@ fn highest_vgpr(code: &[Inst]) -> Option<u16> {
 
 /// Whether `i` may read or write VGPR `v`, including SDWA scalar-source operands.
 fn touches_vgpr(i: &Inst, v: u16) -> bool {
+    if i.interp16().is_some() {
+        // The VOP3 SRC0 field encodes attribute, channel and high-half
+        // selection, not a VGPR. The other fields are ordinary operands.
+        return i.vdst() == v || (1..3).any(|k| i.src(k) == OP_VGPR0 + v);
+    }
     let (read, written) = crate::wavered::vgpr_rw(i, v);
     read || written
 }
@@ -279,6 +284,8 @@ pub struct Opts {
     /// Actual entry VGPR allocation in addressable registers (at most 256).
     /// Required for bounded relative VGPR moves. Scratch starts above it.
     pub guest_vgprs: Option<u16>,
+    /// Actual guest wave size, needed to prove wave32 lane-selection loops.
+    pub guest_wave: Option<u8>,
 }
 
 /// The VGPR after the highest `words` name.
@@ -364,7 +371,7 @@ fn relative_moves(code: &[Inst], opts: &Opts) -> Result<crate::HashMap<u32, Vec<
     if opts.calls || highest_vgpr(code).is_some_and(|v| v >= allocation) {
         return Err(Refusal("relative VGPR allocation does not cover the program".into()));
     }
-    let sets = crate::translate::relative::m0_sets(code).ok_or_else(|| Refusal("relative VGPR index set is unproved".into()))?;
+    let sets = crate::translate::relative::m0_sets_native(code, opts.guest_wave).ok_or_else(|| Refusal("relative VGPR index set is unproved".into()))?;
     let mut result = crate::HashMap::default();
     for i in relative {
         let name = i.base_name().unwrap_or("");
@@ -1310,6 +1317,54 @@ mod tests {
         let words = crate::laneloop::example();
         assert!(first_free_vgpr(&words).is_err());
         assert!(common_subset_with(&words, &Opts::default()).is_err());
+    }
+
+    #[test]
+    fn packed_interpolation_attribute_bits_are_not_vgprs() {
+        // v_interp_p1ll_f16 with attribute 3, channel 3, high half.
+        let words = [0xd7420004, (3 | 3 << 6 | 1 << 8) | (256 + 1) << 9, 0xbf810000];
+        assert_eq!(first_free_vgpr(&words).unwrap(), 5);
+    }
+
+    #[test]
+    fn native_wave32_waterfall_proves_multiple_relative_reads() {
+        use crate::asm::{Mods, Src::{Code, I, L, S, V}};
+        let mut a = Asm::new();
+        for v in 6..18 {
+            a.vop1("v_mov_b32", v, I(v as i32 + 10));
+        }
+        a.sop1("s_mov_b32", crate::OP_VCC_LO, L(0xaaaaaaaa));
+        a.sop1("s_mov_b32", 19, Code(crate::OP_EXEC_LO));
+        a.sop1("s_mov_b32", 17, Code(crate::OP_EXEC_LO));
+        a.vop3("v_cndmask_b32", 25, &[I(8), I(15), Code(crate::OP_VCC_LO)], Mods::default());
+        a.vop1("v_ffbl_b32", 23, V(25));
+        a.vop3("v_lshl_add_u32", 26, &[V(23), I(1), V(23)], Mods::default());
+        let head = a.words().len();
+        a.vop1("v_readfirstlane_b32", 18, V(26));
+        a.vopc("v_cmpx_eq_u32", S(18), 26);
+        a.sop1("s_mov_b32", crate::OP_M0, S(18));
+        a.vop1("v_movrels_b32", 24, V(6));
+        a.vop1("v_movrels_b32", 30, V(7));
+        a.sop2("s_andn2_b32", 17, S(17), Code(crate::OP_EXEC_LO));
+        a.sop1("s_mov_b32", crate::OP_EXEC_LO, S(17));
+        let back = head as i32 - a.words().len() as i32 - 1;
+        a.sopp("s_cbranch_scc1", back as i16 as u16);
+        a.sop1("s_mov_b32", crate::OP_EXEC_LO, S(19));
+        a.sop2("s_cselect_b32", 2, I(1), I(0));
+        a.end();
+        let words = a.words();
+        let code = crate::decode_words(&words).unwrap();
+        let proof = crate::translate::relative::m0_sets_native(&code, Some(32)).unwrap();
+        assert_eq!(proof.len(), 2);
+        assert!(proof.values().all(|values| values == &[0, 3, 6, 9]));
+        let opts = Opts { guest_vgprs: Some(32), guest_wave: Some(32), ..Opts::default() };
+        let (host, stats) = common_subset_with(&words, &opts).unwrap();
+        assert_eq!(stats.relative_moves, 2);
+        let (gs, gv) = run(&words, 32);
+        let (hs, hv) = run(&host, 32);
+        assert_eq!(gv, hv);
+        assert_eq!(gs[2], hs[2]);
+        assert!(common_subset_with(&words, &Opts { guest_wave: Some(64), ..opts }).is_err());
     }
 
     #[test]

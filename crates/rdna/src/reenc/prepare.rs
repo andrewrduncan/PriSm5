@@ -107,6 +107,7 @@ pub fn prepare(program: &ComputePlan<'_>, descriptors: ComputeDescriptors<'_>) -
         code_base: Some(launch.code_base),
         float_mode: Some(((launch.rsrc1 >> 12) & 255) as u8),
         guest_vgprs: Some((((launch.rsrc1 & 63) + 1) * granule).min(256) as u16),
+        guest_wave: Some(launch.wave),
         ..Opts::default()
     };
     let (buffers, samplers, images) = match descriptors {
