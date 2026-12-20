@@ -597,6 +597,55 @@ mod tests {
         assert!(f32::from_bits(v0[3][3]) > 100.0, "the loop ran twice over its body");
     }
 
+    /// Every conformance case (each instruction with its operand forms, the masks, LDS, loops):
+    /// the rewritten program writes the output buffer the guest's own does in the interpreter.
+    #[test]
+    fn conformance_cases_write_the_same_output_rewritten() {
+        let (mut changed, mut refused, mut differ) = (0, Vec::new(), Vec::new());
+        let mut sum = Stats::default();
+        for mut case in crate::conformance::cases() {
+            let want = crate::conformance::run_emu(&case);
+            let (out, st) = match common_subset(&case.code, Some(0)) {
+                Ok(x) => x,
+                Err(e) => {
+                    refused.push(format!("{}: {}", case.name, e.0));
+                    continue;
+                }
+            };
+            if out == case.code {
+                continue;
+            }
+            changed += 1;
+            sum.mul_adds += st.mul_adds;
+            sum.sdwa_plain += st.sdwa_plain;
+            sum.sdwa_parts += st.sdwa_parts;
+            sum.sdwa_dst_parts += st.sdwa_dst_parts;
+            sum.sdwa_halves += st.sdwa_halves;
+            case.code = out;
+            let got = crate::conformance::run_emu(&case);
+            // (The same bits, but for which NaN: with two among a multiply-add's operands the
+            // interpreter's choice is its compiler's, and no case says the hardware's.)
+            let same = |k: usize, a: u32, b: u32| {
+                let slot = crate::conformance::Slot { ulp: 0, ..case.slots.get(k).cloned().unwrap_or_default() };
+                crate::conformance::matches(&slot, a, b)
+            };
+            let equal = match (&want, &got) {
+                (Ok(w), Ok(g)) => w.len() == g.len() && w.iter().zip(g).enumerate().all(|(k, (a, b))| same(k, *a, *b)),
+                _ => false,
+            };
+            if !equal {
+                let at = match (&want, &got) {
+                    (Ok(w), Ok(g)) => w.iter().zip(g).enumerate().filter(|(k, (a, b))| !same(*k, **a, **b)).take(4).map(|(k, (a, b))| format!("{} {a:#x}/{b:#x}", case.slots.get(k).map_or(k.to_string(), |s| s.name.clone()))).collect::<Vec<_>>().join(", "),
+                    _ => format!("{:?} / {:?}", want.as_ref().err(), got.as_ref().err()),
+                };
+                differ.push(format!("{}: {at}", case.name));
+            }
+        }
+        eprintln!("CONF {changed} cases rewritten ({sum:?}); refused {}: {refused:#?}", refused.len());
+        assert!(differ.is_empty(), "{} differ: {differ:#?}", differ.len());
+        assert!(changed > 0);
+    }
+
     #[test]
     fn a_program_without_either_is_returned_as_it_is() {
         let mut a = Asm::new();
