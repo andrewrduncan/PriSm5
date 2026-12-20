@@ -359,20 +359,99 @@ type_bytes(const aco_type& t, unsigned wave)
    return std::max(4u, t.bytes());
 }
 
+/* Translate the guest GFX10 cache policy, not the raw flags. See
+ * ac_get_hw_cache_flags in Mesa ac_shader_util.c for the scope/hint meanings.
+ * GFX10 SA scope has no exact host encoding; widen it to SE on GFX12 and
+ * device on GFX11. Bypass combinations requiring different coherence or
+ * ordering are outside this conversion. Atomic GLC is the return control. */
+static ac_hw_cache_flags
+native_cache(amd_gfx_level gfx, ac_access_type access, unsigned guest)
+{
+   ac_hw_cache_flags result{};
+   if (gfx < GFX11) {
+      result.value = guest;
+      return result;
+   }
+   bool glc = guest & ac_glc, dlc = guest & ac_dlc, slc = guest & ac_slc;
+   bool load = access == ac_access_type_load;
+   bool atomic = access == ac_access_type_atomic;
+   if (dlc && (!load || !glc))
+      die("guest cache bypass combination has no admitted host policy");
+   if (gfx < GFX12) {
+      if (glc && (load || atomic))
+         result.value |= ac_glc;
+      if (slc)
+         result.value |= ac_slc;
+      return result;
+   }
+   if (atomic) {
+      result.gfx12.scope = gfx12_scope_device;
+      result.gfx12.temporal_hint = (glc ? gfx12_atomic_return : 0) |
+                                  (slc ? gfx12_atomic_non_temporal : 0);
+   } else {
+      result.gfx12.scope = glc ? (load && !dlc ? gfx12_scope_se : gfx12_scope_device) : gfx12_scope_cu;
+      if (slc && load)
+         result.gfx12.temporal_hint = gfx12_load_near_non_temporal_far_regular_temporal;
+      else if (slc)
+         result.gfx12.temporal_hint = gfx12_store_near_non_temporal_far_regular_temporal;
+   }
+   return result;
+}
+
+
+/* ACO stores legacy DFMT/NFMT and maps them to the target's combined FORMAT
+ * with Mesa ac_get_tbuffer_format. Admit only pairs that helper implements on
+ * all initial targets; other packed forms need a direct format representation. */
+static std::pair<unsigned, unsigned>
+typed_buffer_format(const std::string& token)
+{
+   const std::string prefix = "format:[BUF_FMT_";
+   if (token.rfind(prefix, 0) != 0 || token.back() != ']')
+      die("invalid MTBUF format " + token);
+   std::string name = token.substr(prefix.size(), token.size() - prefix.size() - 1);
+   size_t split = name.rfind('_');
+   static const std::map<std::string, unsigned> data_formats = {
+      {"8", 1}, {"16", 2}, {"8_8", 3}, {"32", 4}, {"16_16", 5}, {"10_11_11", 6},
+      {"2_10_10_10", 9}, {"8_8_8_8", 10}, {"32_32", 11}, {"16_16_16_16", 12},
+      {"32_32_32", 13}, {"32_32_32_32", 14},
+   };
+   static const std::map<std::string, unsigned> numeric_formats = {
+      {"UNORM", 0}, {"SNORM", 1}, {"USCALED", 2}, {"SSCALED", 3},
+      {"UINT", 4}, {"SINT", 5}, {"FLOAT", 7},
+   };
+   auto data = data_formats.find(name.substr(0, split));
+   auto numeric = numeric_formats.find(split == std::string::npos ? "" : name.substr(split + 1));
+   if (data == data_formats.end() || numeric == numeric_formats.end())
+      die("unsupported MTBUF format " + token);
+   unsigned d = data->second, n = numeric->second;
+   bool valid = ((d == 1 || d == 3 || d == 9 || d == 10) && n <= 5) ||
+                ((d == 2 || d == 5 || d == 12) && (n <= 5 || n == 7)) ||
+                ((d == 4 || d == 11 || d == 13 || d == 14) && (n == 4 || n == 5 || n == 7)) ||
+                (d == 6 && n == 7);
+   if (!valid)
+      die("unsupported MTBUF format " + token);
+   return {d, n};
+}
+
 int
 main(int argc, char** argv)
 {
    if (argc < 4)
-      die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX]");
+      die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX] [--wave-size=32|64]");
    std::string target = argv[1];
    bool keep_waits = false, delay_alu = true;
    bool compute_abi = false;
    uint32_t compute_rsrc2 = 0;
+   unsigned wave_size = 64;
    for (int i = 4; i < argc; i++) {
       if (!strcmp(argv[i], "--keep-waits"))
          keep_waits = true;
       else if (!strcmp(argv[i], "--no-delay-alu"))
          delay_alu = false;
+      else if (!strcmp(argv[i], "--wave-size=32"))
+         wave_size = 32;
+      else if (!strcmp(argv[i], "--wave-size=64"))
+         wave_size = 64;
       else if (!strncmp(argv[i], "--compute-rsrc2=", 16)) {
          int64_t n;
          if (!parse_int(argv[i] + 16, &n) || n < 0 || n > UINT32_MAX)
@@ -412,7 +491,7 @@ main(int argc, char** argv)
    options.family = fam;
    options.gfx_level = gfx;
    aco_shader_info info = {};
-   info.wave_size = 64;
+   info.wave_size = wave_size;
    ac_shader_config config = {};
    std::unique_ptr<Program> program(new Program);
    init_program(program.get(), compute_cs, &info, &options, &config);
@@ -503,10 +582,12 @@ main(int argc, char** argv)
          }
          if (ids & 1)
             emit("s_mov_b32", {sgpr(dst++), "ttmp9"});
+         // Extract the 16-bit IDs without changing the entry SCC, which may
+         // still be read by guest instructions before its first definition.
          if (ids & 2)
-            emit("s_and_b32", {sgpr(dst++), "ttmp7", "0xffff"});
+            emit("s_pack_ll_b32_b16", {sgpr(dst++), "ttmp7", "0"});
          if (ids & 4)
-            emit("s_lshr_b32", {sgpr(dst++), "ttmp7", "16"});
+            emit("s_pack_hh_b32_b16", {sgpr(dst++), "ttmp7", "0"});
          if (tg_size) {
             const std::string tg = sgpr(dst);
             emit("s_bfe_u32", {first_wave, "ttmp8", "0x50019"});
@@ -610,8 +691,6 @@ main(int argc, char** argv)
                else
                   die("unsupported SMEM modifier " + m);
             }
-            if (gfx >= GFX12 && cache)
-               die("guest SMEM cache flags need gfx12 scope conversion");
             Mods mm;
             std::vector<Operand> ops;
             ops.push_back(operand(l.ops[1], 8, &mm));
@@ -630,7 +709,7 @@ main(int argc, char** argv)
             if (has_def)
                in->definitions[0] = definition(l.ops[0]);
             in->smem().sync = memory_sync_info(storage_buffer, semantic_none);
-            in->smem().cache.value |= cache;
+            in->smem().cache = native_cache(gfx, ac_access_type_load, cache);
             block.instructions.emplace_back(in);
             continue;
          }
@@ -641,6 +720,7 @@ main(int argc, char** argv)
             bool store = l.mn.rfind("image_store", 0) == 0;
             bool atomic = instr_info.is_atomic[(int)op];
             bool glc = false;
+            unsigned cache = 0;
             for (auto& m : l.mods)
                if (m == "glc")
                   glc = true;
@@ -678,13 +758,12 @@ main(int argc, char** argv)
                   mi.dim = d;
                } else if (m == "unorm")
                   mi.unrm = true;
-               else if (m == "glc" && (gfx < GFX12 || atomic)) {
-                  if (gfx < GFX12)
-                     mi.cache.value |= ac_glc;
-               } else if (m == "dlc" && gfx < GFX12)
-                  mi.cache.value |= ac_dlc;
-               else if (m == "slc" && gfx < GFX12)
-                  mi.cache.value |= ac_slc;
+               else if (m == "glc")
+                  cache |= ac_glc;
+               else if (m == "dlc")
+                  cache |= ac_dlc;
+               else if (m == "slc")
+                  cache |= ac_slc;
                else if (m == "a16")
                   mi.a16 = true;
                else if (m == "d16")
@@ -698,12 +777,7 @@ main(int argc, char** argv)
                else
                   die("unknown image modifier " + m);
             }
-            if (gfx >= GFX12 && atomic) {
-               // GFX10 atomics are device scoped regardless of GLC. For those
-               // instructions GLC controls the return value rather than scope.
-               mi.cache.gfx12.scope = gfx12_scope_device;
-               mi.cache.gfx12.temporal_hint = glc ? gfx12_atomic_return : 0;
-            }
+            mi.cache = native_cache(gfx, atomic ? ac_access_type_atomic : store ? ac_access_type_store : ac_access_type_load, cache);
             mi.sync = memory_sync_info(storage_image, atomic ? semantic_atomicrmw : semantic_none);
             block.instructions.emplace_back(in);
             continue;
@@ -746,14 +820,15 @@ main(int argc, char** argv)
             block.instructions.emplace_back(in);
             continue;
          }
-         if (fmt == Format::MUBUF) {
-            /* vdata, vaddr|off, srsrc, soffset [idxen offen offset:N glc slc dlc] */
+         if (fmt == Format::MUBUF || fmt == Format::MTBUF) {
+            /* vdata, vaddr|off, srsrc, soffset [format:... idxen offen offset:N glc slc dlc] */
             if (l.ops.size() != 4)
-               die("unsupported MUBUF operand form " + l.mn);
+               die("unsupported buffer operand form " + l.mn);
+            bool typed = fmt == Format::MTBUF;
             bool load = l.mn.find("load") != std::string::npos;
             bool atomic = instr_info.is_atomic[(int)op];
             bool glc = false, idxen = false, offen = false;
-            unsigned offset = 0, cache = 0;
+            unsigned offset = 0, cache = 0, dfmt = 0, nfmt = 0;
             for (auto& m : l.mods) {
                if (m == "glc") {
                   glc = true;
@@ -768,31 +843,42 @@ main(int argc, char** argv)
                   offen = true;
                else if (m.rfind("offset:", 0) == 0)
                   offset = strtoul(m.c_str() + 7, nullptr, 0);
-               else
-                  die("unsupported MUBUF modifier " + m);
+               else if (typed && m.rfind("format:", 0) == 0) {
+                  auto format = typed_buffer_format(m);
+                  dfmt = format.first;
+                  nfmt = format.second;
+               } else
+                  die("unsupported buffer modifier " + m);
             }
-            if (gfx >= GFX12 && cache && (!atomic || (cache & ~ac_glc)))
-               die("guest MUBUF cache flags need gfx12 scope conversion");
+            if (typed && !dfmt)
+               die("missing MTBUF instruction format");
             bool def = load || (atomic && glc);
             Mods mm;
-            Instruction* in = create_instruction(op, Format::MUBUF, load ? 3 : 4, def ? 1 : 0);
+            Operand soffset = operand(l.ops[3], 4, &mm);
+            if (gfx >= GFX12 && soffset.isConstant() && soffset.constantValue() != 0)
+               die("gfx12 buffer SOFFSET needs a scalar register");
+            Instruction* in = create_instruction(op, fmt, load ? 3 : 4, def ? 1 : 0);
             in->operands[0] = operand(l.ops[2], 16, &mm);
             in->operands[1] = l.ops[1] == "off" ? Operand(v1) : operand(l.ops[1], 4, &mm);
-            in->operands[2] = operand(l.ops[3], 4, &mm);
+            in->operands[2] = soffset;
             if (!load)
                in->operands[3] = operand(l.ops[0], 4, &mm);
             if (def)
                in->definitions[0] = definition(l.ops[0]);
-            MUBUF_instruction& mb = in->mubuf();
-            mb.offset = offset;
-            mb.idxen = idxen;
-            mb.offen = offen;
-            mb.sync = memory_sync_info(storage_buffer, atomic ? semantic_atomicrmw : semantic_none);
-            if (gfx >= GFX12 && atomic) {
-               mb.cache.gfx12.scope = gfx12_scope_device;
-               mb.cache.gfx12.temporal_hint = glc ? gfx12_atomic_return : 0;
+            auto set_fields = [&](auto& buf) {
+               buf.offset = offset;
+               buf.idxen = idxen;
+               buf.offen = offen;
+               buf.sync = memory_sync_info(storage_buffer, atomic ? semantic_atomicrmw : semantic_none);
+               buf.cache = native_cache(gfx, atomic ? ac_access_type_atomic : load ? ac_access_type_load : ac_access_type_store, cache);
+            };
+            if (typed) {
+               MTBUF_instruction& mt = in->mtbuf();
+               set_fields(mt);
+               mt.dfmt = dfmt;
+               mt.nfmt = nfmt;
             } else {
-               mb.cache.value |= cache;
+               set_fields(in->mubuf());
             }
             block.instructions.emplace_back(in);
             continue;
@@ -829,8 +915,6 @@ main(int argc, char** argv)
                   die("unsupported GLOBAL modifier " + m);
                }
             }
-            if (gfx >= GFX12 && cache)
-               die("guest GLOBAL cache flags need gfx12 scope conversion");
             Instruction* in = create_instruction(op, Format::GLOBAL, load ? 2 : 3, load ? 1 : 0);
             in->operands[0] = Operand(vaddr.reg, rc_of(vaddr));
             in->operands[1] = saddr_off ? Operand(s2) : Operand(saddr.reg, rc_of(saddr));
@@ -840,7 +924,7 @@ main(int argc, char** argv)
                in->operands[2] = Operand(data.reg, rc_of(data));
             FLAT_instruction& global = in->flatlike();
             global.offset = offset;
-            global.cache.value |= cache;
+            global.cache = native_cache(gfx, load ? ac_access_type_load : ac_access_type_store, cache);
             global.sync = memory_sync_info(storage_buffer, semantic_none);
             block.instructions.emplace_back(in);
             continue;
@@ -858,18 +942,25 @@ main(int argc, char** argv)
             continue;
          }
          if (fmt == Format::SOPK) {
-            /* s_movk_i32 sdst, imm | s_cmpk_* ssrc, imm */
+            /* The compact ALU forms have implicit old-destination and SCC
+             * operands/definitions. Keep those dependencies in the ACO IR.
+             * Register-control and PC-changing forms need separate semantics. */
+            if (l.mn == "s_version")
+               continue;
+            bool cmp = l.mn.rfind("s_cmpk_", 0) == 0;
+            if (!cmp && l.mn != "s_movk_i32" && l.mn != "s_cmovk_i32" &&
+                l.mn != "s_addk_i32" && l.mn != "s_mulk_i32")
+               die("unsupported SOPK form " + l.mn);
             int64_t v = 0;
-            parse_int(l.ops.back(), &v);
-            bool cmp = l.mn.rfind("s_cmpk", 0) == 0;
-            Instruction* in = create_instruction(op, Format::SOPK, cmp ? 1 : 0, cmp ? 1 : 1);
-            if (cmp) {
-               Mods mm;
-               in->operands[0] = operand(l.ops[0], 4, &mm);
-               in->definitions[0] = Definition(scc, s1);
-            } else {
-               in->definitions[0] = definition(l.ops[0]);
-            }
+            if (l.ops.size() != 2 || !parse_int(l.ops[1], &v) || v < -32768 || v > 65535)
+               die("invalid SOPK operands: " + l.mn);
+            const aco_alu_opcode_info& ai = instr_info.alu_opcode_infos[(int)op];
+            Instruction* in = create_instruction(op, Format::SOPK, ai.num_operands, ai.num_defs);
+            Definition reg = definition(l.ops[0]);
+            for (unsigned d = 0; d < ai.num_defs; d++)
+               in->definitions[d] = ai.def_fixed_reg[d] == fixed_reg::fixed_scc ? Definition(scc, s1) : reg;
+            for (unsigned o = 0; o < ai.num_operands; o++)
+               in->operands[o] = ai.op_fixed_reg[o] == fixed_reg::fixed_scc ? Operand(scc, s1) : Operand(reg.physReg(), reg.regClass());
             in->salu().imm = (uint32_t)v & 0xffff;
             block.instructions.emplace_back(in);
             continue;
@@ -887,13 +978,18 @@ main(int argc, char** argv)
          size_t tok = 0;
          for (unsigned d = 0; d < nd; d++) {
             switch (ai.def_fixed_reg[d]) {
-            case fixed_reg::fixed_exec: in->definitions[d] = Definition(exec, program->lane_mask); break;
+            case fixed_reg::fixed_exec:
+               in->definitions[d] = Definition(exec, RegClass(RegType::sgpr, type_bytes(ai.def_types[d], wave_size) / 4));
+               break;
             case fixed_reg::fixed_scc: in->definitions[d] = Definition(scc, s1); break;
             case fixed_reg::fixed_m0: in->definitions[d] = Definition(m0, s1); break;
             default:
                if (tok >= l.ops.size())
                   die("missing definition: " + l.mn);
                in->definitions[d] = definition(l.ops[tok++]);
+               if (ai.def_types[d].base_type == aco_base_type_lanemask &&
+                   in->definitions[d].regClass() != program->lane_mask)
+                  die("incorrect wave-size mask definition: " + l.mn);
             }
          }
          bool valu = in->isVALU();
@@ -914,7 +1010,9 @@ main(int argc, char** argv)
          for (unsigned o = 0; o < no; o++) {
             Mods mm;
             switch (ai.op_fixed_reg[o]) {
-            case fixed_reg::fixed_exec: in->operands[o] = Operand(exec, program->lane_mask); break;
+            case fixed_reg::fixed_exec:
+               in->operands[o] = Operand(exec, RegClass(RegType::sgpr, type_bytes(ai.op_types[o], wave_size) / 4));
+               break;
             case fixed_reg::fixed_scc: in->operands[o] = Operand(scc, s1); break;
             case fixed_reg::fixed_m0: in->operands[o] = Operand(m0, s1); break;
             default:
@@ -931,7 +1029,10 @@ main(int argc, char** argv)
                }
                if (tok >= l.ops.size())
                   die("missing operand: " + l.mn);
-               in->operands[o] = operand(l.ops[tok++], type_bytes(ai.op_types[o], 64), &mm);
+               in->operands[o] = operand(l.ops[tok++], type_bytes(ai.op_types[o], wave_size), &mm);
+               if (ai.op_types[o].base_type == aco_base_type_lanemask &&
+                   in->operands[o].regClass() != program->lane_mask)
+                  die("incorrect wave-size mask operand: " + l.mn);
                if (valu && (mm.neg || mm.abs)) {
                   if (!in->isVOP3() && !in->isVOP3P())
                      die("modifier needs VOP3: " + l.mn);
