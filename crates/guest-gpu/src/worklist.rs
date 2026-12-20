@@ -42,6 +42,12 @@ pub struct Deferred {
     pub by: u32,
 }
 
+impl Deferred {
+    /// `by` a draw of an earlier list of the queue: the register is as whoever runs the lists in
+    /// order finds it when this one begins.
+    pub const EARLIER: u32 = u32::MAX;
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Work {
     pub node: Node,
@@ -136,12 +142,13 @@ pub struct WorkList {
     work: Vec<Work>,
     words: Vec<u32>,
     runs: Vec<Range<u32>>,
+    items: Vec<(u32, u64)>,
 }
 
 impl WorkList {
     fn new(groups_of: [usize; 3], base: Arc<Base>) -> Self {
         let arena = Arena { base, first_on_base: false, blocks: Vec::new(), groups: Vec::new(), roots: Vec::new(), versions: Vec::new(), deferred: Vec::new(), groups_of };
-        Self { arena, work: Vec::new(), words: Vec::new(), runs: Vec::new() }
+        Self { arena, work: Vec::new(), words: Vec::new(), runs: Vec::new(), items: Vec::new() }
     }
 
     /// Emptied, its allocations kept, to be handed back to a builder.
@@ -154,6 +161,7 @@ impl WorkList {
         self.work.clear();
         self.words.clear();
         self.runs.clear();
+        self.items.clear();
         self
     }
 
@@ -166,6 +174,13 @@ impl WorkList {
     /// within. What a backend can also take along (a wait already met, say) is its own matter.
     pub fn runs(&self) -> &[Range<u32>] {
         &self.runs
+    }
+
+    /// The completion items: a work node the CPU is to hear of (an interrupt, a flip) and the number
+    /// the front end gave it, in work order. Whoever runs the list reports the number once that node
+    /// is reached (`CompletionSink::reached`).
+    pub fn items(&self) -> &[(u32, u64)] {
+        &self.items
     }
 
     pub fn is_empty(&self) -> bool {
@@ -185,6 +200,19 @@ impl WorkList {
         let Some(group) = self.group(state, bank, index / GROUP_WORDS) else { return 0 };
         let block = self.arena.group(group)[index / BLOCK % GROUP];
         self.arena.block(block)[index % BLOCK]
+    }
+
+    /// Copy a whole register group using the arena's contiguous blocks. A backend can restore a
+    /// version with one group lookup and compare it against its live registers.
+    #[inline]
+    pub fn copy_register_group(&self, state: StateId, bank: Bank, group: usize, out: &mut [u32; GROUP_WORDS]) {
+        if let Some(id) = self.group(state, bank, group) {
+            for (dst, &block) in out.chunks_exact_mut(BLOCK).zip(self.arena.group(id)) {
+                dst.copy_from_slice(self.arena.block(block));
+            }
+        } else {
+            out.fill(0);
+        }
     }
 
     /// The id of a group's contents; None past the bank's end.
@@ -491,6 +519,14 @@ impl Builder {
         }
     }
 
+    /// Work node `by` of the list being built is completion item `item`. In work order, one item a
+    /// node.
+    pub fn item(&mut self, by: u32, item: u64) {
+        assert!((by as usize) < self.list.work.len(), "an item for a work node not in the list");
+        assert!(self.list.items.last().is_none_or(|last| last.0 < by), "completion items out of work order");
+        self.list.items.push((by, item));
+    }
+
     fn known(&mut self, registers: std::ops::Range<u32>) {
         let n = self.pending.len();
         self.pending.retain(|d| !registers.contains(&d.register));
@@ -567,7 +603,8 @@ impl Builder {
 
     /// Seals the list and starts the next one in `into` (a recycled list, or None). Also returns
     /// the registers its draws are still to write: the next list does not know them, so whoever
-    /// seals the list hands their values in (`load`) before pushing more work.
+    /// seals the list hands in their values (`load`) or says so (`defer` by [`Deferred::EARLIER`])
+    /// before pushing more work.
     pub fn take(&mut self, into: Option<WorkList>) -> (WorkList, Vec<Deferred>) {
         let banks = &mut self.state.registers.banks;
         let mut base = self.list.arena.base.clone();
@@ -732,6 +769,33 @@ mod tests {
         for w in l.work() {
             assert_eq!(l.register(w.state, Bank::Shader, 4), 7);
         }
+    }
+
+    #[test]
+    fn items_stay_with_their_list() {
+        let mut b = builder();
+        b.push(draw(), &|_| 0).unwrap();
+        let second = b.push(draw(), &|_| 0).unwrap().unwrap();
+        b.item(second, 7);
+        let (first, _) = b.take(None);
+        assert_eq!(first.items(), [(1, 7)]);
+        let n = b.push(draw(), &|_| 0).unwrap().unwrap();
+        b.item(n, 8);
+        // (Into a list that had items.)
+        let (second, _) = b.take(Some(first));
+        assert_eq!(second.items(), [(0, 8)]);
+        b.push(draw(), &|_| 0).unwrap();
+        assert!(b.take(None).0.items().is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "out of work order")]
+    fn items_come_in_work_order() {
+        let mut b = builder();
+        b.push(draw(), &|_| 0).unwrap();
+        b.push(draw(), &|_| 0).unwrap();
+        b.item(1, 1);
+        b.item(0, 2);
     }
 
     #[test]

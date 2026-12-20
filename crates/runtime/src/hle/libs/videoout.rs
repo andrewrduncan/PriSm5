@@ -901,55 +901,25 @@ fn is_hdr_format(f: u64) -> bool {
 
 /// The size display buffer `b` is registered with (its set's attribute).
 fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
-    PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).map(|a| (a.width, a.height))
+    display_size(b.set)
+}
+
+pub(crate) fn display_size(set: i32) -> Option<(u32, u32)> {
+    PORT.lock().as_ref().and_then(|p| p.sets.get(set as usize).copied().flatten()).map(|a| (a.width, a.height))
+}
+
+pub(crate) fn display_hdr(set: i32) -> bool {
+    PORT.lock().as_ref().and_then(|p| p.sets.get(set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format))
 }
 
 /// Presents a flipped display buffer: the GPU image the title rendered at
 /// the buffer's address (`DS_GPU=1`), else a black frame of the buffer's size
 /// (never raw guest memory, which is tiled).
 fn present_buffer(b: &DisplayBuffer) {
-    if !crate::gpu::present::ready() {
-        return;
-    }
-    if crate::gpu::exec::enabled() {
-        let size = registered_size(b);
-        if let Some((image, format, width, height)) = crate::gpu::images::with(|im| im.rendered_at(b.addr, size)) {
-            // Diagnosis: the image each buffer presents, logged when it changes.
-            static LAST: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-            let id = crate::gpu::hal::AsRaw::as_raw(image);
-            let changed = {
-                let mut last = LAST.lock();
-                match last.iter_mut().find(|(a, _)| *a == b.addr) {
-                    Some(e) if e.1 == id => false,
-                    Some(e) => {
-                        e.1 = id;
-                        true
-                    }
-                    None => {
-                        last.push((b.addr, id));
-                        true
-                    }
-                }
-            };
-            if changed {
-                let all = crate::gpu::images::with(|im| im.at_base_report(b.addr));
-                crate::info!("present: buffer {:#x} shows {format:?} {width}x{height} (registered {size:?}); images there: {all}", b.addr);
-            }
-            // HDR display buffers: the format's color space bits (0x0704: PQ-encoded BT.2020, what
-            // the title registers while the output is reported as HDR; SDR has none).
-            let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
-            crate::gpu::present::image(image, format, width, height, hdr, b.addr);
-            return;
-        }
-    }
-    let (w, h) = PORT
-        .lock()
-        .as_ref()
-        .and_then(|p| p.sets.get(b.set as usize).copied().flatten())
-        .map(|a| (a.width.clamp(1, 8192), a.height.clamp(1, 8192)))
-        .unwrap_or((1920, 1080));
-    let data = vec![0u8; (w * h * 4) as usize];
-    crate::gpu::present::pixels(data, w, h);
+    // The vblank loop only takes a ready flip, after its completion item reached the front end.
+    // All required GPU work is therefore already retired when we ask for presentation.
+    let flip = gpu_backend::FlipItem { address: b.addr, attribute_set: b.set };
+    crate::gpu::backend::active().present(&flip, gpu_backend::Ticket::global(0));
 }
 
 /// Screenshot requested through the control channel (file name stem).
@@ -1158,36 +1128,22 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     // and write run on a thread of their own: on this thread they held the
     // flips ~0.5 s per 4K shot (the boss fights' worst frames, 2026-11-01
     // night).
-    let read = || -> Result<(Vec<u8>, crate::gpu::hal::Format, u32, u32, std::path::PathBuf, bool), String> {
-        if !crate::gpu::present::ready() || !crate::gpu::exec::enabled() {
-            return Err("GPU execution is off (DS_GPU=1 renders frames)".into());
-        }
-        let (raw, format, w, h) = crate::gpu::images::with(|im| -> Result<(Vec<u8>, crate::gpu::hal::Format, u32, u32), String> {
-            let (image, format, w, h) = im.rendered_at(b.addr, registered_size(b)).ok_or("nothing was rendered to the buffer")?;
-            Ok((im.read_back(image, format, w, h)?, format, w, h))
-        })?;
+    let read = || -> Result<(crate::gpu::present::DisplayReadback, std::path::PathBuf, bool), String> {
+        let readback = crate::gpu::present::read_guest_buffer(b.addr, || registered_size(b))?;
         let dir = crate::run_dir().ok_or("no run directory")?;
         let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
         let name = match &requested {
             Some(n) if !n.is_empty() => format!("{n}.png"),
             _ => format!("screenshot-{flip}.png"),
         };
-        Ok((raw, format, w, h, dir.join(name), hdr))
+        Ok((readback, dir.join(name), hdr))
     };
     let addr = b.addr;
     match read() {
-        Ok((raw, format, w, h, path, hdr)) => {
+        Ok((readback, path, hdr)) => {
             let write = move || {
                 let _pending = pending;
-                // (HDR10 buffers as the display shows them; any other buffer opaque: a display
-                // buffer's alpha is not shown.)
-                let rgba = if hdr { crate::gpu::images::hdr10_to_srgb8(format, &raw) } else { None }.or_else(|| {
-                    crate::gpu::images::to_rgba8(format, &raw).map(|mut v| {
-                        v.chunks_exact_mut(4).for_each(|p| p[3] = 255);
-                        v
-                    })
-                });
-                let r = rgba.ok_or_else(|| format!("no RGBA8 conversion for {format:?}")).and_then(|rgba| {
+                let r = readback.rgba8(hdr).and_then(|(rgba, w, h)| {
                     if let Some(n) = path.file_name().and_then(|n| n.to_str()).filter(|n| n.starts_with("elapsed-")) {
                         crate::gpu::images::picture_channel_check(n, &rgba, w, h);
                     }

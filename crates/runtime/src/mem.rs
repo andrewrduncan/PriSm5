@@ -2381,7 +2381,7 @@ pub fn releases_after_the_lock() -> ReleasesAfter {
     ::platform::guestmem::releases_after_the_lock(on, |a, n| VM_OBSERVER.import_in_use(a, n))
 }
 
-pub use crate::vm_observer::PENDING_STATS;
+pub use crate::gpu::dmempool::PENDING_STATS;
 
 /// Alias views mapped by `bridge_aliases`.
 pub static BRIDGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

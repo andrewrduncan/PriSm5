@@ -12,7 +12,7 @@
 use gpu_backend::{CompletionSink, QueueId};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
@@ -87,6 +87,12 @@ impl Item {
     pub fn reached(self) {
         self.retire.reached(self.queue, self.seq);
     }
+
+    /// Transfer the registration to a numbered work-list item. The backend adopts a cancellation
+    /// guard for it and calls the completion sink only when the work reaches it.
+    pub fn into_sequence(self) -> u64 {
+        std::mem::ManuallyDrop::new(self).seq
+    }
 }
 
 impl Drop for Item {
@@ -106,10 +112,21 @@ fn perform(queue: QueueId, effect: Effect) {
     }
 }
 
+static SINK: OnceLock<Arc<Retire>> = OnceLock::new();
+
+/// Adopt the cancellation guard of a work-list item from the runtime's front end. A separate
+/// sink installed by a backend test has no registration here.
+pub(super) fn adopt(queue: QueueId, item: u64) -> Option<Item> {
+    SINK.get().map(|retire| Item { retire: retire.as_ref(), queue, seq: item })
+}
+
 /// The front end's sink.
 pub fn sink() -> &'static Retire {
-    static SINK: OnceLock<Retire> = OnceLock::new();
-    SINK.get_or_init(|| Retire::new(perform, std::env::var("DS_RETIRE_THREAD").ok().as_deref() == Some("1")))
+    SINK.get_or_init(|| {
+        let sink = Arc::new(Retire::new(perform, std::env::var("DS_RETIRE_THREAD").ok().as_deref() == Some("1")));
+        super::backend::active().set_sink(sink.clone());
+        sink
+    }).as_ref()
 }
 
 #[cfg(test)]
@@ -142,6 +159,9 @@ mod tests {
         assert!(r.waiting.lock().is_empty());
         r.reached(q, 1);
         assert_eq!(of(q.0).len(), 2, "an item happens once");
+        let n = r.item(q, Effect::Interrupt { context: 4 }).into_sequence();
+        r.reached(q, n);
+        assert_eq!(of(q.0).last(), Some(&Effect::Interrupt { context: 4 }));
     }
 
     #[test]

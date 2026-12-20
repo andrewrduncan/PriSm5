@@ -17981,6 +17981,9 @@ impl Exec {
     /// Submits the recorded batch without waiting for it (its actions run
     /// when it completes).
     /// Submits the recorded batch; `why` (profiling): what ended it.
+    /// Completion prefix for work submitted by this queue, including its explicit dependencies.
+    pub(super) fn last_submitted(&self) -> u64 { self.last_seq }
+
     pub fn submit_for(&mut self, why: &'static str) {
         self.label_close();
         if !self.recording {
