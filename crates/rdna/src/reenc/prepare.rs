@@ -136,7 +136,8 @@ pub struct Prepared {
 /// On gfx11 the verified scalar loads use the guest V#'s unchanged base,
 /// stride and record count. The original scalar descriptor can be used in
 /// place when the caller has proved a plain aligned layout and nonnegative
-/// immediate. The gfx12 guest scalar descriptor path remains unproved.
+/// immediate. GFX12 uses a separate per-use descriptor for proved aligned
+/// layouts, including a closed byte-stride-one view with dword-aligned extent.
 fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, i: &Inst, proof: &DescriptorSnapshots<'_>) -> Result<Option<super::VsharpUse>, Refusal> {
     let refuse = || Refusal(format!("{:#x}: guest scalar buffer layout is unproved", i.pc));
     if !i.base_name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) || i.w1 & (1 << 20) != 0 {
@@ -154,12 +155,14 @@ fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, i: &Inst, proof: &D
         let stride = (words[1] >> 16) & 0x3fff;
         // RDNA4 scalar buffers require dword-aligned stride and byte extent.
         // A byte-stride guest descriptor needs a separate bounds conversion.
-        if stride % 4 != 0 || (stride == 0 && words[2] % 4 != 0)
+        let byte_stride = stride == 1;
+        if (!byte_stride && stride % 4 != 0) || ((stride == 0 || byte_stride) && words[2] % 4 != 0)
+            || (byte_stride && resource.open)
             || i.smem_offset() % 4 != 0 || i.smem_soffset() != crate::OP_NULL || i.smem_sbase() % 4 != 0
             || i.smem_sbase() + 4 > crate::OP_VCC_LO {
             return Err(refuse());
         }
-        return Ok(Some(super::VsharpUse { pc: i.pc, guest_format: None }));
+        return Ok(Some(super::VsharpUse { pc: i.pc, guest_format: None, scalar_byte_stride: byte_stride }));
     }
     Ok(None)
 }
@@ -483,12 +486,20 @@ mod tests {
         assert_eq!(load.w1, words[1]);
         let byte_stride = [Some([0x76b1f3c0, 0x00010010, 112, 0x01005204])];
         let raw_unaligned = [Some([0x76b1f3c0, 0x00000010, 113, 0x01005204])];
-        for buffers in [&byte_stride, &raw_unaligned] {
+        let byte = prepare(&program, Descriptors::Guest(DescriptorSnapshots { buffers: &byte_stride, ..DescriptorSnapshots::default() })).unwrap();
+        let decoded = crate::decode_program(&byte.common_words).unwrap();
+        let load = decoded.iter().find(|i| i.base_name() == Some("s_buffer_load_dword")).unwrap();
+        assert!(decoded.iter().any(|i| i.base_name() == Some("s_and_b32") && i.sdst() == load.smem_sbase() + 1 && i.lit == Some(0xffff)));
+        let byte_unaligned = [Some([0x76b1f3c0, 0x00010010, 113, 0x01005204])];
+        let stride_two = [Some([0x76b1f3c0, 0x00020010, 56, 0x01005204])];
+        for buffers in [&byte_unaligned, &stride_two, &raw_unaligned] {
             assert!(prepare(&program, Descriptors::Guest(DescriptorSnapshots { buffers, ..DescriptorSnapshots::default() })).is_err());
         }
-        let unaligned_offset = [words[0], words[1] | 1, words[2]];
-        let unaligned = ComputePlan::new(&unaligned_offset, launch).unwrap();
-        assert!(prepare(&unaligned, proof()).is_err());
+        for offset in [1, 2] {
+            let unaligned_offset = [words[0], words[1] | offset, words[2]];
+            let unaligned = ComputePlan::new(&unaligned_offset, launch).unwrap();
+            assert!(prepare(&unaligned, proof()).is_err());
+        }
         let dynamic_offset = [words[0], 4 << 25, words[2]];
         let dynamic = ComputePlan::new(&dynamic_offset, launch).unwrap();
         assert!(prepare(&dynamic, proof()).is_err());

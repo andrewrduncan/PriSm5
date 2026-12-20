@@ -255,7 +255,7 @@ fn main() {
                         }
                     });
                     assert!(fields.next().is_none(), "expected pc[:format]");
-                    shims.push(rdna::reenc::VsharpUse { pc, guest_format });
+                    shims.push(rdna::reenc::VsharpUse { pc, guest_format, scalar_byte_stride: false });
                 }
             }
             assert!(!shims.is_empty(), "at least one V# shim PC required");
@@ -304,7 +304,7 @@ fn main() {
                 let guest_format = fields.next().expect("guest format").parse().expect("decimal guest format");
                 if buffer.is_some() {
                     assert!(fields.next().is_none(), "expected v:pc:format");
-                    buffers.push(rdna::reenc::VsharpUse { pc, guest_format: Some(u8::try_from(guest_format).expect("V# format fits in u8")) });
+                    buffers.push(rdna::reenc::VsharpUse { pc, guest_format: Some(u8::try_from(guest_format).expect("V# format fits in u8")), scalar_byte_stride: false });
                     continue;
                 }
                 let mut sampler = false;

@@ -561,7 +561,7 @@ pub fn plain_vsharp_uses(
         if formatted && host_vsharp_format(guest_format).is_none() {
             return Err(Refusal(format!("{:#x}: V# format {guest_format} has no corresponding host format", i.pc)));
         }
-        uses.push(VsharpUse { pc: i.pc, guest_format: Some(guest_format) });
+        uses.push(VsharpUse { pc: i.pc, guest_format: Some(guest_format), scalar_byte_stride: false });
     }
     Ok(uses)
 }
@@ -611,7 +611,7 @@ fn dynamic_resource_format(a: &mut crate::asm::Asm, word: u16, free: &mut u128, 
 /// Scalar buffer loads use the base, stride and record count; the guest's
 /// format and vector addressing fields do not select the load width. On GFX12
 /// clear stride scaling and compression bits and give the copy a valid format.
-fn scalar_vsharp_shim(i: &Inst, mut free: u128) -> Result<Vec<u32>, Refusal> {
+fn scalar_vsharp_shim(i: &Inst, mut free: u128, byte_stride: bool) -> Result<Vec<u32>, Refusal> {
     use crate::asm::{Asm, Src::{I, L, S}};
     let source = i.smem_sbase();
     if !i.base_name().is_some_and(|name| name.starts_with("s_buffer_load_dword"))
@@ -627,6 +627,14 @@ fn scalar_vsharp_shim(i: &Inst, mut free: u128) -> Result<Vec<u32>, Refusal> {
     a.sop2("s_cselect_b32", saved_scc, I(1), I(0));
     a.sop1("s_mov_b64", descriptor, S(source));
     a.sop1("s_mov_b64", descriptor + 2, S(source + 2));
+    if byte_stride {
+        // GFX12 scalar addressing uses base + offset and the bounds rule
+        // (stride == 0 ? 1 : stride) * num_records. A byte-stride-one
+        // descriptor has the same byte extent with STRIDE zero, while zero
+        // is dword aligned. Only the copy changes; vector V# uses keep their
+        // original guest addressing mode and descriptor values.
+        a.sop2("s_and_b32", descriptor + 1, S(descriptor + 1), L(0xffff));
+    }
     a.sop2("s_and_b32", descriptor + 3, S(descriptor + 3), L(!((0xff << 12) | (0xf << 24))));
     a.sop2("s_or_b32", descriptor + 3, S(descriptor + 3), L(20 << 12));
     a.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
@@ -791,6 +799,9 @@ pub struct VsharpUse {
     pub pc: u32,
     /// Required for formatted MUBUF operations; optional for untyped uses if proved by the caller.
     pub guest_format: Option<u8>,
+    /// A proved stride-one scalar descriptor whose byte count is dword aligned.
+    /// The GFX12 scalar shim clears STRIDE in its separate descriptor copy.
+    pub scalar_byte_stride: bool,
 }
 
 /// Re-encode a standalone compute program for gfx11/12 and convert V#s at selected buffer
@@ -971,8 +982,11 @@ pub fn common_subset_with_image_uses(
             let rewritten = if i.enc == Enc::Smem {
                 // A scalar load can write its own source descriptor; every
                 // subsequent scalar use must read the new guest value.
-                scalar_vsharp_shim(i, free)?
+                scalar_vsharp_shim(i, free, use_info.scalar_byte_stride)?
             } else {
+                if use_info.scalar_byte_stride {
+                    return Err(Refusal(format!("{:#x}: scalar byte-stride proof on vector buffer use", i.pc)));
+                }
                 let mut words = vsharp_shim(i, use_info, free, opts.dynamic_vsharp_formats)?;
                 let (copy, reused) = reuse_descriptor_copy(&mut words, i, previous, entries.contains(&i.pc));
                 last_copy = Some(copy);
@@ -1675,7 +1689,7 @@ mod tests {
                 }, slots: vec![],
             };
             assert_eq!(run_emu(&case).unwrap(), case.expect);
-            let use_info = VsharpUse { pc, guest_format: None };
+            let use_info = VsharpUse { pc, guest_format: None, scalar_byte_stride: false };
             let (out, stats) = common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[use_info], 0xff).unwrap();
             assert_eq!(stats.vsharp_shims, 1);
             case.code = out;
@@ -1709,8 +1723,8 @@ mod tests {
         let mut case = Case { name: "formatted V# shim".into(), wave64: true, waves: 1, lds: 0,
             code: a.words(), input, expect, slots: vec![] };
         assert_eq!(run_emu(&case).unwrap(), case.expect);
-        assert!(common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[VsharpUse { pc, guest_format: None }], 0xff).is_err());
-        let use_info = VsharpUse { pc, guest_format: Some(22) };
+        assert!(common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[VsharpUse { pc, guest_format: None, scalar_byte_stride: false }], 0xff).is_err());
+        let use_info = VsharpUse { pc, guest_format: Some(22), scalar_byte_stride: false };
         let (out, _) = common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[use_info], 0xff).unwrap();
         case.code = out;
         assert_eq!(run_emu(&case).unwrap(), case.expect);
@@ -1742,7 +1756,7 @@ mod tests {
         let mut a = Asm::new();
         a.mubuf("buffer_load_format_d16_x", 1, 0, 0, I(0), 0, false, true);
         a.end();
-        let use_info = VsharpUse { pc: 0, guest_format: Some(11) };
+        let use_info = VsharpUse { pc: 0, guest_format: Some(11), scalar_byte_stride: false };
         let (out, _) = common_subset_with_vsharp_uses(&a.words(), &Opts::default(), &[use_info], 0xf).unwrap();
         let code = crate::decode_program(&out).unwrap();
         assert_eq!(code.iter().filter(|i| i.base_name() == Some("buffer_load_format_d16_x")).count(), 1);
@@ -1776,7 +1790,7 @@ mod tests {
                 slots: vec![],
             };
             assert_eq!(run_emu(&case).unwrap(), case.expect);
-            let use_info = VsharpUse { pc, guest_format: None };
+            let use_info = VsharpUse { pc, guest_format: None, scalar_byte_stride: false };
             let (out, _) = common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[use_info], 0xff).unwrap();
             case.code = out;
             assert_eq!(run_emu(&case).unwrap(), case.expect);
@@ -1799,7 +1813,7 @@ mod tests {
         assert_eq!(run_emu(&case).unwrap(), case.expect);
         let original = case.code.clone();
         for guest_format in [None, Some(0)] {
-            let use_info = VsharpUse { pc, guest_format };
+            let use_info = VsharpUse { pc, guest_format, scalar_byte_stride: false };
             let (out, _) = common_subset_with_vsharp_uses(&original, &Opts::default(), &[use_info], 0xff).unwrap();
             case.code = out;
             assert_eq!(run_emu(&case).unwrap(), case.expect);
@@ -1875,7 +1889,7 @@ mod tests {
         a.mubuf("buffer_load_dword", 1, 0, 0, I(4), 2, false, false);
         a.end();
         let words = a.words();
-        let uses = [VsharpUse { pc: 0, guest_format: Some(20) }];
+        let uses = [VsharpUse { pc: 0, guest_format: Some(20), scalar_byte_stride: false }];
         let (out, _) = common_subset_with_vsharp_uses(&words, &Opts::default(), &uses, 0xf).unwrap();
         let code = crate::decode_program(&out).unwrap();
         let mem = code.iter().position(|i| i.enc == Enc::Mubuf).unwrap();
@@ -1987,7 +2001,7 @@ mod tests {
             a.end();
             let words = a.words();
             let code = crate::decode_program(&words).unwrap();
-            let uses: Vec<_> = code.iter().filter(|i| i.enc == Enc::Mubuf).map(|i| VsharpUse { pc: i.pc, guest_format: Some(20) }).collect();
+            let uses: Vec<_> = code.iter().filter(|i| i.enc == Enc::Mubuf).map(|i| VsharpUse { pc: i.pc, guest_format: Some(20), scalar_byte_stride: false }).collect();
             let (out, stats) = common_subset_with_vsharp_uses(&words, &Opts::default(), &uses, 0xf).unwrap();
             assert_eq!(stats.vsharp_shims, 3);
             assert_eq!(stats.descriptor_reuses, if branch { 1 } else { 2 });
@@ -2025,7 +2039,7 @@ mod tests {
             a.end();
             let words = a.words();
             let code = crate::decode_program(&words).unwrap();
-            let uses: Vec<_> = code.iter().filter(|i| i.enc == Enc::Mubuf).map(|i| VsharpUse { pc: i.pc, guest_format: Some(20) }).collect();
+            let uses: Vec<_> = code.iter().filter(|i| i.enc == Enc::Mubuf).map(|i| VsharpUse { pc: i.pc, guest_format: Some(20), scalar_byte_stride: false }).collect();
             let (_, stats) = common_subset_with_vsharp_uses(&words, &Opts::default(), &uses, 0x1ff).unwrap();
             assert_eq!(stats.descriptor_reuses, if branch { 0 } else { 1 });
         }
