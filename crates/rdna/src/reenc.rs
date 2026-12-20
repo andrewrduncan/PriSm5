@@ -38,6 +38,8 @@ pub struct Stats {
     pub sdwa_dst_parts: u32,
     /// SDWA instructions with a result of 16 bits (the register's other half zeroed after).
     pub sdwa_halves: u32,
+    /// A debugger's branches (`s_cbranch_cdbg*`) made no-ops.
+    pub debug_branches: u32,
     /// `s_getpc_b64` made the guest's address.
     pub getpcs: u32,
     /// VGPRs taken above the program's highest.
@@ -119,13 +121,13 @@ pub fn common_subset(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>,
     let mut st = Stats { insts: code.len() as u32, ..Stats::default() };
     let wanted = |i: &Inst| {
         let name = i.base_name().unwrap_or("");
-        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name == "s_getpc_b64"
+        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name == "s_getpc_b64" || i.is_debug_branch()
     };
     if !code.iter().any(wanted) {
         st.out_insts = st.insts;
         return Ok((words.to_vec(), st));
     }
-    if let Some(i) = code.iter().find(|i| matches!(i.base_name(), Some("s_setpc_b64" | "s_swappc_b64" | "s_call_b64")) || i.is_debug_branch()) {
+    if let Some(i) = code.iter().find(|i| matches!(i.base_name(), Some("s_setpc_b64" | "s_swappc_b64" | "s_call_b64"))) {
         return Err(Refusal(format!("{:#x}: {} (a jump through a register or a call)", i.pc, i.base_name().unwrap_or("?"))));
     }
     if code_base.is_none() && code.iter().any(|i| i.base_name() == Some("s_getpc_b64")) {
@@ -155,6 +157,16 @@ pub fn common_subset(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>,
         }
         let mut out: Vec<u32> = Vec::new();
         let mut n_out = 0u32;
+        if i.is_debug_branch() {
+            // (Taken only under a debugger, to its block after the program's end: never in a
+            // title's run. No branch, so nothing of it to keep in step with the code.)
+            let mut a = crate::asm::Asm::new();
+            a.sopp("s_nop", 0);
+            chunks.push(a.words());
+            st.out_insts += 1;
+            st.debug_branches += 1;
+            continue;
+        }
         if name == "s_getpc_b64" {
             // (The address after the guest's instruction, as the guest's gave it.)
             let at = code_base.unwrap_or(0) + i.pc as u64 + 4;
@@ -180,14 +192,14 @@ pub fn common_subset(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>,
                 // result, where the VOP3 form keeps the other half: as a low word with the rest
                 // zero.)
                 let half = !compare && result_of_16_bits(name);
+                // (With a part of the destination selected as well, the part's rule takes the
+                // result's low bits out of the temporary: the same steps.)
                 if half && dst_sel == 6 {
                     dst_part = Some((0, 16, 0));
                     st.sdwa_halves += 1;
-                } else if half {
-                    return Err(Refusal(format!("{:#x}: {name} writes a part of its destination (SDWA) in a form not rewritten", i.pc)));
                 }
                 if dst_sel != 6 {
-                    if dst_sel > 5 || is_mul_add(name) || implicit_carry(name) {
+                    if dst_sel > 5 || is_mul_add(name) {
                         return Err(Refusal(format!("{:#x}: {name} writes a part of its destination (SDWA) in a form not rewritten", i.pc)));
                     }
                     let (off, width) = if dst_sel < 4 { (8 * dst_sel, 8) } else { (16 * (dst_sel - 4), 16) };
@@ -307,7 +319,7 @@ pub fn common_subset(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>,
                 }
             }
             used = 4;
-            st.sdwa_dst_parts += (dst_part != Some((0, 16, 0)) || !result_of_16_bits(name)) as u32;
+            st.sdwa_dst_parts += (bits(match i.ext { Ext::Sdwa(d) => d, _ => 0 }, 8, 3) != 6) as u32;
         }
         st.out_insts += n_out;
         chunks.push(out);
@@ -438,12 +450,17 @@ mod tests {
         w.extend([vop2_raw("v_add_u32", 25, 249, 0), dsel(1, 2)]);
         // A carry in and out with SDWA (no part): v26 = v5 + v0 + VCC's bit (the compare's above).
         w.extend([vop2_raw("v_addc_co_u32", 26, 249, 0), dsel(6, 0)]);
+        // A sum with carry into word 0 of v25, the rest kept.
+        w.extend([vop2_raw("v_addc_co_u32", 25, 249, 0), dsel(4, 2)]);
         // A half from a float with SDWA: the whole of v27 written (it held v5's bits).
         let mut a = Asm::new();
         a.vop1("v_mov_b32", 27, V(5));
         w.extend(a.words());
         let vop1 = 0x7E00_0000 | 27 << 17 | (crate::asm::opcode(crate::tables::VOP1, "v_cvt_f16_f32") as u32) << 9 | 249;
         w.extend([vop1, 1 | 6 << 8 | 6 << 16 | 6 << 24]);
+        // The same conversion into word 1 of v25, the rest kept.
+        let vop1 = 0x7E00_0000 | 25 << 17 | (crate::asm::opcode(crate::tables::VOP1, "v_cvt_f16_f32") as u32) << 9 | 249;
+        w.extend([vop1, 2 | 5 << 8 | 2 << 11 | 6 << 16 | 6 << 24]);
         // The program's address: s_getpc_b64 s10 (and what the guest computes from it).
         let mut a = Asm::new();
         a.sop1("s_getpc_b64", 10, crate::asm::Src::I(0));
@@ -454,7 +471,7 @@ mod tests {
         let (out, st) = common_subset(&w, Some(0x10_7000_0000)).unwrap();
         assert_eq!(st.mul_adds, 13);
         assert_eq!(st.mul_add_temps, 6, "the v_mac's and the two with the addend in the destination");
-        assert_eq!((st.sdwa_plain, st.sdwa_parts, st.sdwa_dst_parts, st.getpcs), (7, 6, 3, 1));
+        assert_eq!((st.sdwa_plain, st.sdwa_parts, st.sdwa_dst_parts, st.getpcs), (9, 6, 5, 1));
         assert_eq!(st.sdwa_halves, 1);
         assert_eq!(st.temps, 4);
         // Nothing of the guest's two classes is left.
@@ -510,6 +527,7 @@ mod tests {
                     sum.sdwa_parts += st.sdwa_parts;
                     sum.sdwa_dst_parts += st.sdwa_dst_parts;
                     sum.sdwa_halves += st.sdwa_halves;
+                    sum.debug_branches += st.debug_branches;
                     sum.getpcs += st.getpcs;
                     temps[st.temps as usize] += 1;
                 }
