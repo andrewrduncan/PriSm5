@@ -18,16 +18,10 @@
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use crate::platform::os::Win32::Foundation::{GetLastError, HANDLE, INVALID_HANDLE_VALUE};
-use crate::platform::os::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile3, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
-    MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
-    PAGE_READWRITE, SEC_RESERVE,
-};
-use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
-
-/// VirtualFree's MEM_COALESCE_PLACEHOLDERS (not named by windows-sys).
-const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
+use crate::platform::os::Win32::Foundation::HANDLE;
+use crate::platform::os::Win32::System::Memory::{MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
+// (The host's address-space calls: `platform::guestvm`, ARCH-SPEC M3.)
+use crate::platform::guestvm as vm;
 
 /// Alias slots and their distance from the guest addresses they mirror. A slot is address space
 /// only. An engine's transient heap is unmapped and mapped again at the same addresses several
@@ -360,10 +354,6 @@ pub fn on() -> bool {
     ON.load(Ordering::Acquire)
 }
 
-fn err<T>(what: &str) -> Result<T, String> {
-    Err(format!("{what}: error {}", unsafe { GetLastError() }))
-}
-
 /// Creates the sections and reserves the guest range [base, base+size) and
 /// its alias ranges as placeholders. Allocates nothing (it may run inside
 /// the first heap allocation, `mem::reserve_guest_range_early`); the error is
@@ -385,23 +375,19 @@ pub fn ready() -> bool {
 }
 
 fn reserve_with(base: u64, size: u64, dmem_size: u64, anon_size: u64, guest: bool) -> Result<(), u32> {
-    unsafe {
-        let dmem = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_EXECUTE_READWRITE | SEC_RESERVE, (dmem_size >> 32) as u32, dmem_size as u32, std::ptr::null());
-        if dmem.is_null() {
-            return Err(GetLastError());
-        }
-        let anon = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_EXECUTE_READWRITE | SEC_RESERVE, (anon_size >> 32) as u32, anon_size as u32, std::ptr::null());
-        if anon.is_null() {
-            return Err(GetLastError());
-        }
+    {
+        let dmem = vm::create_section(dmem_size)?;
+        let anon = vm::create_section(anon_size)?;
         for slot in (if guest { 0 } else { 1 })..=ALIAS_SLOTS as u64 {
             let at = if slot == 0 { base } else { alias_of(base, (slot - 1) as u8) };
-            let p = VirtualAlloc2(std::ptr::null_mut(), at as _, size as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
+            let p = vm::reserve_placeholder(at, size);
             // (The guest range itself may cross spans the host refuses, macOS's 63-448 GiB on
             // Apple silicon: reserved around them, `mem::reserve_guest_around_refused`. The
             // aliases lie above them.)
-            if p.is_null() && !(slot == 0 && base == crate::mem::GUEST_BASE && size == crate::mem::GUEST_END - crate::mem::GUEST_BASE && crate::mem::reserve_guest_around_refused(true)) {
-                return Err(GetLastError());
+            if let Err(e) = p {
+                if !(slot == 0 && base == crate::mem::GUEST_BASE && size == crate::mem::GUEST_END - crate::mem::GUEST_BASE && crate::mem::reserve_guest_around_refused(true)) {
+                    return Err(e);
+                }
             }
         }
         *STATE.lock() = Some(State {
@@ -490,7 +476,7 @@ static IN_PLACE_SPLITS: AtomicU64 = AtomicU64::new(0);
 pub fn try_split_in_place(base: u64, at: u64, end: u64) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var("DS_SECTION_SPLIT_IN_PLACE").as_deref() == Ok("1"))
-        && crate::platform::os::split_section_view(base as usize, at as usize, end as usize)
+        && vm::split_view(base, at, end)
     {
         IN_PLACE_SPLITS.fetch_add(1, Ordering::Relaxed);
         return true;
@@ -579,22 +565,17 @@ pub fn anon_free(off: u64, size: u64) {
 /// placeholder: reserved and not a mapped view).
 fn region(a: u64) -> Option<(u64, u64, bool)> {
     use crate::platform::os::Win32::System::Memory::MEM_MAPPED;
-    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { VirtualQuery(a as _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-        return None;
-    }
-    let start = m.AllocationBase as u64;
-    // RegionSize runs from BaseAddress while the attributes stay the same:
-    // for a placeholder, to its end.
-    let end = m.BaseAddress as u64 + m.RegionSize as u64;
-    Some((start, end, m.State == MEM_RESERVE && m.Type != MEM_MAPPED))
+    let m = vm::query(a)?;
+    // (The region runs from its base while the attributes stay the same: for a placeholder, to
+    // its end.)
+    Some((m.allocation, m.base + m.size, m.state == MEM_RESERVE && m.kind != MEM_MAPPED))
 }
 
 /// Makes [a, a+n) exactly one placeholder, splitting the placeholders at its
 /// ends and coalescing the ones inside. Fails when part of it is mapped.
 pub fn isolate(a: u64, n: u64) -> Result<(), String> {
     let end = a + n;
-    unsafe {
+    {
         // Every region inside must be a placeholder.
         let mut p = a;
         while p < end {
@@ -605,19 +586,17 @@ pub fn isolate(a: u64, n: u64) -> Result<(), String> {
             p = e;
         }
         let (s0, e0, _) = region(a).ok_or("no region at the start")?;
-        if s0 < a && VirtualFree(a as _, (e0.min(end) - a) as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0 {
-            return err(&format!("splitting at {a:#x}"));
+        if s0 < a {
+            vm::split_placeholder(a, e0.min(end) - a).map_err(|e| format!("splitting at {a:#x}: error {e}"))?;
         }
         let (s1, e1, _) = region(end - 1).ok_or("no region at the end")?;
         if e1 > end {
             let from = s1.max(a);
-            if VirtualFree(from as _, (end - from) as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0 {
-                return err(&format!("splitting at {end:#x}"));
-            }
+            vm::split_placeholder(from, end - from).map_err(|e| format!("splitting at {end:#x}: error {e}"))?;
         }
         let (_, e2, _) = region(a).ok_or("no region after splitting")?;
-        if e2 < end && VirtualFree(a as _, n as usize, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) == 0 {
-            return err(&format!("coalescing {a:#x}+{n:#x}"));
+        if e2 < end {
+            vm::coalesce_placeholders(a, n).map_err(|e| format!("coalescing {a:#x}+{n:#x}: error {e}"))?;
         }
     }
     Ok(())
@@ -896,16 +875,16 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) ->
         // (Writable while stale bytes are zeroed through it.)
         let first = if stale.is_empty() { prot } else { PAGE_EXECUTE_READWRITE };
         let t = std::time::Instant::now();
-        let v = MapViewOfFile3(h, GetCurrentProcess(), va as _, off, n as usize, MEM_REPLACE_PLACEHOLDER, first, std::ptr::null_mut(), 0);
+        let v = vm::map_view(h, va, off, n, first);
         let t_map = t.elapsed().as_micros() as u64;
-        if v.Value.is_null() {
+        if let Err(e) = v {
             // (Still to be zeroed at the next map.)
             if let Some(st) = STATE.lock().as_mut() {
                 for &(a, e) in &stale {
                     rs_add(if sec == Sec::Dmem { &mut st.zero_next } else { &mut st.dirty[1] }, a, e);
                 }
             }
-            return err(&format!("mapping a view at {va:#x}+{n:#x} (offset {off:#x})"));
+            return Err(format!("mapping a view at {va:#x}+{n:#x} (offset {off:#x}): error {e}"));
         }
         let t = std::time::Instant::now();
         for (a, e) in stale {
@@ -914,22 +893,17 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) ->
         }
         let t_zero = t.elapsed().as_micros() as u64;
         let t = std::time::Instant::now();
-        let mut old = 0u32;
-        if first != prot && VirtualProtect(va as _, n as usize, prot, &mut old) == 0 {
-            return err(&format!("protecting the view at {va:#x}"));
+        if first != prot {
+            vm::protect(va, n, prot).map_err(|e| format!("protecting the view at {va:#x}: error {e}"))?;
         }
         VIEW_PHASES.with(|p| p.set([t_iso, t_map, t_zero, t.elapsed().as_micros() as u64]));
         return Ok(());
     }
     #[cfg(windows)]
     unsafe {
-        let v = MapViewOfFile3(h, GetCurrentProcess(), va as _, off, n as usize, MEM_REPLACE_PLACEHOLDER, PAGE_EXECUTE_READWRITE, std::ptr::null_mut(), 0);
-        if v.Value.is_null() {
-            return err(&format!("mapping a view at {va:#x}+{n:#x} (offset {off:#x})"));
-        }
-        if VirtualAlloc(va as _, n as usize, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null() {
-            let e = GetLastError();
-            UnmapViewOfFile2(GetCurrentProcess(), v, MEM_PRESERVE_PLACEHOLDER);
+        vm::map_view(h, va, off, n, PAGE_EXECUTE_READWRITE).map_err(|e| format!("mapping a view at {va:#x}+{n:#x} (offset {off:#x}): error {e}"))?;
+        if let Err(e) = vm::commit(va, n, PAGE_EXECUTE_READWRITE) {
+            let _ = vm::unmap_view(va);
             return Err(format!("committing {va:#x}+{n:#x}: error {e}"));
         }
         if fresh {
@@ -938,9 +912,8 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) ->
                 ZEROED[(sec == Sec::Anon) as usize].fetch_add(e - a, Ordering::Relaxed);
             }
         }
-        let mut old = 0u32;
-        if prot != PAGE_EXECUTE_READWRITE && VirtualProtect(va as _, n as usize, prot, &mut old) == 0 {
-            return err(&format!("protecting the view at {va:#x}"));
+        if prot != PAGE_EXECUTE_READWRITE {
+            vm::protect(va, n, prot).map_err(|e| format!("protecting the view at {va:#x}: error {e}"))?;
         }
     }
     #[cfg(windows)]
@@ -949,12 +922,7 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) ->
 
 /// Unmaps the view starting at `va` (its range becomes a placeholder).
 pub fn unmap_view(va: u64) -> Result<(), String> {
-    unsafe {
-        if UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: va as _ }, MEM_PRESERVE_PLACEHOLDER) == 0 {
-            return err(&format!("unmapping the view at {va:#x}"));
-        }
-    }
-    Ok(())
+    vm::unmap_view(va).map_err(|e| format!("unmapping the view at {va:#x}: error {e}"))
 }
 
 /// Maps the alias of the guest mapping [va, va+n) (`sec` at `off`) in the
@@ -1085,6 +1053,16 @@ pub fn alias_slot_for(a: u64, n: u64) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // (These tests are of the host's calls themselves, Win32's semantics as Windows and the
+    // Linux emulation give them.)
+    use crate::platform::os::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
+    use crate::platform::os::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile3, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+        MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+    };
+    use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
+    /// VirtualFree's MEM_COALESCE_PLACEHOLDERS (not named by windows-sys).
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
     /// A mixed guest range (FINDINGS.md 2026-10-29): placeholders replaced
     /// by private memory that keeps write watching beside a section view and
