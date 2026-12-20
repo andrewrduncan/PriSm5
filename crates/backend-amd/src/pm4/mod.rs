@@ -3,6 +3,7 @@
 //! compute register sequence is the one E2 ran byte-exact on gfx1151 and gfx1201.
 
 pub mod gfx;
+pub mod regmap;
 
 pub const fn pkt3(op: u32, count: u32) -> u32 {
     (3 << 30) | ((count & 0x3fff) << 16) | (op << 8)
