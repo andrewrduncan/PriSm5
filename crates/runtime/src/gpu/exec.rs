@@ -10396,6 +10396,11 @@ pub(crate) fn gpu_written_pages(a: u64, n: u64) -> (u64, u64) {
 static CP_WRITES: RangeLog = RangeLog::new(&CP_WRITES_SPAN);
 static CP_WRITES_SPAN: SpanMarks = SpanMarks::new();
 
+/// Whether a deferred CP write into [a, a+n) has not happened yet, on any queue.
+pub(super) fn cp_write_pending(a: u64, n: u64) -> bool {
+    CP_WRITES.latest(&[(a, n)]).is_some_and(|s| s > done_seq())
+}
+
 /// `Exec::open_written`: lengths known, lengths GPU work was still writing.
 pub static OPEN_WRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 

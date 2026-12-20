@@ -34,7 +34,7 @@ static CHECKED: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.l
 fn count(kind: usize) {
     let n = CHECKED[kind].fetch_add(1, Ordering::Relaxed) + 1;
     if kind == 0 && n.is_power_of_two() {
-        crate::info!("IR check: {}", line());
+        crate::info!("IR check: {}; {}", line(), super::cp::early_passes());
     }
 }
 

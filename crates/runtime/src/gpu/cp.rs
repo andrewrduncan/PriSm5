@@ -2280,6 +2280,32 @@ fn promised(addr: u64, wide: bool, func: u32, mask: u64, reference: u64) -> Opti
     compare(func, v & mask, reference & mask).then_some((seq, by_cpu, epoch))
 }
 
+/// Waits memory satisfied at once (`DS_IR_CHECK=1`): all, with a deferred CP write to the label
+/// still to happen, with a promised value still to be written, and of those the ones whose
+/// promised value does not meet the condition. ARCH-SPEC F1 makes the second a barrier.
+static EARLY_PASSES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn note_early_pass(addr: u64, wide: bool, func: u32, mask: u64, reference: u64) {
+    let count = |k: usize| EARLY_PASSES[k].fetch_add(1, Ordering::Relaxed);
+    count(0);
+    if super::exec::cp_write_pending(addr, if wide { 8 } else { 4 }) {
+        count(1);
+    }
+    let promise = PROMISES.lock().as_ref().and_then(|m| m.get(&addr)).map(|p| (p.0, p.1));
+    if let Some((_, value)) = promise.filter(|p| p.0 > super::exec::completed_seq()) {
+        count(2);
+        let v = if wide { value } else { value & 0xFFFF_FFFF };
+        if !compare(func, v & mask, reference & mask) {
+            count(3);
+        }
+    }
+}
+
+pub(super) fn early_passes() -> String {
+    let n: Vec<u64> = EARLY_PASSES.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    format!("waits memory satisfied at once {}: a deferred CP write to the label pending {}; a promised value pending {}, not meeting the condition {}", n[0], n[1], n[2], n[3])
+}
+
 /// The unfinished batch whose promised write to `addr` is `v` (the value a
 /// wait read there: the GPU may have stored it already), for ordered async
 /// compute (`Exec::xq_label`).
@@ -9006,6 +9032,9 @@ impl Cp {
         self.last_wait_func = func;
         let v0 = read();
         if compare(func, v0 & mask, reference & mask) {
+            if self.ir_check.is_some() {
+                note_early_pass(a, wide, func, mask, reference);
+            }
             self.last_wait_kind = b'I';
             label_event(&self.name, b'I', a, v0, reference, at);
             if let Some(e) = self.exec.as_mut() {
