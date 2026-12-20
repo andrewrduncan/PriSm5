@@ -200,3 +200,23 @@ Next: measure the frame's critical path across threads (submission arrival, tran
 execution, the title's waits on labels) before more front-end work. If it is a
 title -> GPU -> title latency chain, translation latency per submission matters, not throughput
 across submissions.
+
+## Critical path, native (2026-12-20, `DS_CRITPATH=1` + `tools/critpath.py`, 59 flips, 720p MetalFX)
+
+- 31.4 ms per flip. The graphics CP is blocked only 0.14 ms per flip.
+- The compute rings are blocked 11-23 ms each, almost all on graphics labels not yet recorded
+  while the graphics CP runs. That is idle time, not critical path, as in the 2026-12-10 stage-0
+  results.
+- **The GPU's command buffers are busy 24.3 ms per flip** (idle 7.1). The xctrace "depth-0 union"
+  of shader work (~10.4 ms) undercounted what the GPU does per frame.
+- GPU time is mostly independent of resolution: 1440p 28.5 fps against 720p ~35.
+- Route stats per frame:
+  - ~3150 vertex-route draws (2.5 M vertices);
+  - ~3080 mesh-route draws (NGG as Metal mesh shaders, 4 M vertices);
+  - ~130 render passes;
+  - no reopened passes;
+  - ~10 passes a frame reloading after compute work.
+
+So 60 fps needs two halvings, not one: the CP's recording (~31 ms) and the GPU's per-frame
+time (~24 ms, mostly geometry, compute and per-draw overhead rather than pixels).
+Submission-parallel recording alone could not reach it even if it worked perfectly.
