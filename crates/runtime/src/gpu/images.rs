@@ -5201,7 +5201,7 @@ pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<P
     })
 }
 
-/// Exact whole mip-0 storage view for a previously GPU-owned R32_UINT array.
+/// Exact whole mip-0 storage view for a previously GPU-owned R32_UINT array or Rg16Float image.
 /// Preparing it does not announce a GPU write; only successful handback does.
 #[cfg(target_os = "linux")]
 pub struct PreparedNativeStorage(PreparedNativeSample);
@@ -5211,20 +5211,26 @@ pub fn prepare_native_storage(t: &Tsharp) -> Option<PreparedNativeStorage> {
     use std::sync::atomic::Ordering;
     let c = super::vk::try_ctx()?;
     if c.storage_export_size == 0 || c.compute.is_some() || super::vk::image_export::active()
-        || t.ty != 13 || t.base_level != 0 || t.last_level != 0 || t.max_mip != 0 || t.base_array != 0 {
+        || t.base_level != 0 || t.last_level != 0 || t.max_mip != 0 || t.base_array != 0 {
         return None;
     }
     let key = Images::key_of(t)?;
+    let dim = match (t.ty, key.format, key.layers) {
+        (13, hal::Format::R32_UINT, 4) => hal::ViewDim::D2Array,
+        (9, hal::Format::R16G16_SFLOAT, 1) => hal::ViewDim::D2,
+        _ => return None,
+    };
+    if storage_order(key.format, t.dst_sel) != Ok(key.format) { return None; }
     let span = guest_size(t)?;
     let repage = crate::mem::repage_seq();
     with(|im| {
         let original = im.map.get(&key)?;
         if !native_storage_current(original) || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) { return None; }
         let original_image = original.image;
-        let (view, image, _) = im.view_full_mode(t, true, super::FRAMES.load(Ordering::Relaxed), Some(hal::ViewDim::D2Array), None, false).ok()?;
+        let (view, image, _) = im.view_full_mode(t, true, super::FRAMES.load(Ordering::Relaxed), Some(dim), None, false).ok()?;
         let img = im.map.get(&key)?;
         if image != original_image || image != img.image || !native_storage_current(img) || dropped(&key) != 0 { return None; }
-        let view_key = img.views.iter().find(|(k, v)| **v == view && **k == (key.format, hal::ViewDim::D2Array, 0, 1, 0, 4, [4, 5, 6, 7], 1)).map(|(k, _)| *k)?;
+        let view_key = img.views.iter().find(|(k, v)| **v == view && **k == (key.format, dim, 0, 1, 0, key.layers, [4, 5, 6, 7], 1)).map(|(k, _)| *k)?;
         let id = img.mem.export_id()?;
         Some(PreparedNativeStorage(PreparedNativeSample { key, view, view_key, id, span: span.max(img.span), repage, source: None }))
     })
@@ -5233,7 +5239,7 @@ pub fn prepare_native_storage(t: &Tsharp) -> Option<PreparedNativeStorage> {
 #[cfg(target_os = "linux")]
 fn native_storage_current(img: &Image) -> bool {
     let k = img.key;
-    k.format == hal::Format::R32_UINT && !k.ty3d && !k.cube && k.levels == 1 && k.layers == 4
+    matches!((k.format, k.layers), (hal::Format::R32_UINT, 4) | (hal::Format::R16G16_SFLOAT, 1)) && !k.ty3d && !k.cube && k.levels == 1
         && img.gpu_written && !img.overwritten && img.source.is_none() && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
         && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0 && img.mip_gens.len() <= 1
 }
@@ -5530,39 +5536,8 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         tex.used.stamp(super::FRAMES.load(Ordering::Relaxed));
         sampled_views.push(NativeSampledView { backing: index, descriptor: desc, allocation_descriptor });
     }
-    let mut storage_backings = Vec::new();
-    let mut storage_views = Vec::new();
-    let mut storage: Vec<SampledLease> = Vec::new();
-    let mut storage_ids = HashMap::default();
-    for PreparedNativeStorage(request) in storage_requests {
-        let tex = im.map.get(&request.key)?;
-        let sample_span = tex.span.max(request.span);
-        if tex.mem.export_id() != Some(request.id) || !native_storage_current(tex)
-            || im.refreshing.contains_key(&request.key) || im.pending_clears.contains_key(&request.key)
-            || tex.views.get(&request.view_key) != Some(&request.view)
-            || native_overlap(request.key.base, sample_span, key.base, span)
-            || sampled.iter().any(|s| native_overlap(request.key.base, sample_span, s.key.base, s.span))
-            || im.map.values().any(|i| i.key != request.key && i.gpu_written && native_overlap(i.key.base, i.span.max(i.bytes), request.key.base, sample_span))
-            || crate::mem::repaged_since(request.key.base, request.key.base.saturating_add(sample_span), request.repage) {
-            return None;
-        }
-        let descriptor = super::vk::image_export::storage_descriptor(c, request.view)?;
-        // Whole, mip-zero storage view: the exact plain descriptor is also its allocation view.
-        super::vk::image_export::descriptor_address(&descriptor)?;
-        let index = if let Some(&i) = storage_ids.get(&request.id) {
-            i
-        } else {
-            if ranges.iter().any(|r| r.image == tex.image) { return None; }
-            let i = storage_backings.len();
-            storage_backings.push(super::vk::image_export::sampled_backing(c, tex.mem)?);
-            storage_ids.insert(request.id, i);
-            storage.push(SampledLease { key: request.key, span: sample_span, repage: request.repage });
-            ranges.push(super::vk::image_export::ExternalRange::colour(tex.image, 1, 4));
-            i
-        };
-        tex.used.stamp(super::FRAMES.load(Ordering::Relaxed));
-        storage_views.push(NativeSampledView { backing: index, allocation_descriptor: descriptor.clone(), descriptor });
-    }
+    let occupied = std::iter::once((key.base, span)).chain(sampled.iter().map(|s| (s.key.base, s.span))).collect::<Vec<_>>();
+    let StorageExports { backings: storage_backings, views: storage_views, leases: storage } = collect_native_storage(c, im, storage_requests, &occupied, &mut ranges)?;
     let (depth, depth_lease) = if let Some(mut request) = depth_request {
         let depth_key = im.by_base.get(&request.depth_base)?.iter().copied().filter(|k| is_depth(k.format)).collect::<Vec<_>>();
         if depth_key.len() != 1 || request.depth_span == 0 { return None; }
@@ -5637,6 +5612,140 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
     Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, key, span, repage, finished: false })
 }
 
+#[cfg(target_os = "linux")]
+struct StorageExports {
+    backings: Vec<super::vk::image_export::SampledBacking>,
+    views: Vec<NativeSampledView>,
+    leases: Vec<SampledLease>,
+}
+
+#[cfg(target_os = "linux")]
+fn collect_native_storage(c: &super::vk::Ctx, im: &Images, storage_requests: &[PreparedNativeStorage], occupied: &[(u64, u64)], ranges: &mut Vec<super::vk::image_export::ExternalRange>) -> Option<StorageExports> {
+    use std::sync::atomic::Ordering;
+    let mut storage_backings = Vec::new();
+    let mut storage_views = Vec::new();
+    let mut storage: Vec<SampledLease> = Vec::new();
+    let mut storage_ids = HashMap::default();
+    for PreparedNativeStorage(request) in storage_requests {
+        let tex = im.map.get(&request.key)?;
+        let sample_span = tex.span.max(request.span);
+        if tex.mem.export_id() != Some(request.id) || !native_storage_current(tex)
+            || im.refreshing.contains_key(&request.key) || im.pending_clears.contains_key(&request.key)
+            || tex.views.get(&request.view_key) != Some(&request.view)
+            || occupied.iter().any(|&(base, span)| native_overlap(request.key.base, sample_span, base, span))
+            || storage.iter().any(|s| s.key != request.key && native_overlap(request.key.base, sample_span, s.key.base, s.span))
+            || im.map.values().any(|i| i.key != request.key && i.gpu_written && native_overlap(i.key.base, i.span.max(i.bytes), request.key.base, sample_span))
+            || crate::mem::repaged_since(request.key.base, request.key.base.saturating_add(sample_span), request.repage) {
+            return None;
+        }
+        let descriptor = super::vk::image_export::storage_descriptor(c, request.view)?;
+        // Whole, mip-zero storage view: the exact plain descriptor is also its allocation view.
+        super::vk::image_export::descriptor_address(&descriptor)?;
+        let index = if let Some(&i) = storage_ids.get(&request.id) {
+            i
+        } else {
+            if ranges.iter().any(|r| r.image == tex.image) { return None; }
+            let i = storage_backings.len();
+            storage_backings.push(super::vk::image_export::sampled_backing(c, tex.mem)?);
+            storage_ids.insert(request.id, i);
+            storage.push(SampledLease { key: request.key, span: sample_span, repage: request.repage });
+            ranges.push(super::vk::image_export::ExternalRange::colour(tex.image, 1, request.key.layers));
+            i
+        };
+        tex.used.stamp(super::FRAMES.load(Ordering::Relaxed));
+        storage_views.push(NativeSampledView { backing: index, allocation_descriptor: descriptor.clone(), descriptor });
+    }
+    Some(StorageExports { backings: storage_backings, views: storage_views, leases: storage })
+}
+
+/// A compute-only handoff of writable storage images. No render attachment is needed.
+#[cfg(target_os = "linux")]
+pub struct ComputeExport {
+    pub storage_backings: Vec<super::vk::image_export::SampledBacking>,
+    pub storage_views: Vec<NativeSampledView>,
+    pub ready: (std::os::fd::OwnedFd, u64),
+    storage: Vec<SampledLease>,
+    ranges: Vec<super::vk::image_export::ExternalRange>,
+    cache: parking_lot::MutexGuard<'static, Option<Images>>,
+    finished: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ComputeExport {
+    fn drop(&mut self) {
+        if !self.finished {
+            crate::error!("image export: abandoned or failed native compute handoff");
+            super::exec::lose_device();
+        }
+        super::vk::image_export::set_active(false);
+    }
+}
+
+/// Lease an entire storage-only compute dispatch, after translated work has drained.
+/// # Safety
+/// All export_draw routing exclusions apply, including guest mapping, recording and
+/// presentation. Only storage resources prepared here may be accessed by native image
+/// instructions. The caller retains the native imports through completion or cancellation.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_compute_storage(requests: &[PreparedNativeStorage]) -> Option<ComputeExport> {
+    use std::sync::atomic::Ordering;
+    let c = super::vk::try_ctx()?;
+    if requests.is_empty() || c.storage_export_size == 0 || c.compute.is_some()
+        || super::exec::DEVICE_LOST.load(Ordering::Relaxed) || super::vk::image_export::active() { return None; }
+    let point = super::exec::next_seq().saturating_sub(1);
+    if super::exec::completed_seq() < point { return None; }
+    let cache = IMAGES.try_lock_for(std::time::Duration::from_millis(5))?;
+    let im = cache.as_ref()?;
+    if im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false))
+        || super::exec::next_seq().saturating_sub(1) != point || super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return None; }
+    let mut ranges = Vec::new();
+    let StorageExports { backings, views, leases } = collect_native_storage(c, im, requests, &[], &mut ranges)?;
+    super::vk::image_export::set_active(true);
+    let ready = match super::vk::image_export::release_many(c, &ranges) {
+        Ok(fd) => (fd, 1),
+        Err(e) => {
+            super::vk::image_export::set_active(false);
+            crate::warn!("image export: compute release failed: {e}");
+            return None;
+        }
+    };
+    super::vk::image_export::note_export();
+    Some(ComputeExport { storage_backings: backings, storage_views: views, ready, storage: leases, ranges, cache, finished: false })
+}
+
+#[cfg(target_os = "linux")]
+impl ComputeExport {
+    fn acquire(&self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
+        if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed) { return Err("device lost during compute image handoff".into()); }
+        super::vk::image_export::acquire_many(super::vk::ctx(), &self.ranges, syncobj, point)
+    }
+
+    /// Cancel before submitting native work.
+    pub unsafe fn cancel(mut self) -> Result<(), String> {
+        self.acquire(self.ready.0.try_clone().map_err(|e| e.to_string())?, self.ready.1)?;
+        let im = self.cache.as_mut().ok_or("image cache absent")?;
+        for storage in &self.storage {
+            if storage_mapping_changed(storage) {
+                if let Some((img, _, _)) = im.drop_image(&storage.key) { super::exec::bury_images(vec![img]); }
+            }
+        }
+        self.finished = true;
+        Ok(())
+    }
+
+    /// Return ownership once the submitted native compute dispatch completes.
+    pub fn native_wrote(mut self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
+        self.acquire(syncobj, point)?;
+        let im = self.cache.as_mut().ok_or("image cache absent")?;
+        if complete_native_storage(im, &self.storage, &self.storage_backings)? {
+            return Err("native compute write lost a guest mapping".into());
+        }
+        super::vk::image_export::note_native_write();
+        self.finished = true;
+        Ok(())
+    }
+}
+
 /// Outcome of a completed native write. In either case the external acquire is finished.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5671,21 +5780,7 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
             mark_native_written(im, depth.key, lease.depth.as_ref().unwrap().backing.id)?;
         }
     }
-    let mut storage_changed = false;
-    for (storage, backing) in lease.storage.iter().zip(&lease.storage_backings) {
-        if crate::mem::repaged_since(storage.key.base, storage.key.base.saturating_add(storage.span), storage.repage) {
-            storage_changed = true;
-            if let Some((img, _, _)) = im.drop_image(&storage.key) { super::exec::bury_images(vec![img]); }
-        } else {
-            mark_native_written(im, storage.key, backing.id)?;
-            im.write_seq += 1;
-            let generation = im.write_seq;
-            let img = im.map.get_mut(&storage.key).unwrap();
-            img.write_gen = generation;
-            img.mip_gens.resize(1, 0);
-            img.mip_gens[0] = generation;
-        }
-    }
+    let storage_changed = complete_native_storage(im, &lease.storage, &lease.storage_backings)?;
     if color_changed {
         if let Some((img, _, _)) = im.drop_image(&lease.key) { super::exec::bury_images(vec![img]); }
     } else {
@@ -5700,6 +5795,31 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
     }
     lease.finished = true;
     Ok(if color_changed { NativeWriteOutcome::Discarded } else { NativeWriteOutcome::Current })
+}
+
+#[cfg(target_os = "linux")]
+fn storage_mapping_changed(storage: &SampledLease) -> bool {
+    crate::mem::repaged_since(storage.key.base, storage.key.base.saturating_add(storage.span), storage.repage)
+}
+
+#[cfg(target_os = "linux")]
+fn complete_native_storage(im: &mut Images, storage: &[SampledLease], backings: &[super::vk::image_export::SampledBacking]) -> Result<bool, String> {
+    let mut storage_changed = false;
+    for (storage, backing) in storage.iter().zip(backings) {
+        if storage_mapping_changed(storage) {
+            storage_changed = true;
+            if let Some((img, _, _)) = im.drop_image(&storage.key) { super::exec::bury_images(vec![img]); }
+        } else {
+            mark_native_written(im, storage.key, backing.id)?;
+            im.write_seq += 1;
+            let generation = im.write_seq;
+            let img = im.map.get_mut(&storage.key).unwrap();
+            img.write_gen = generation;
+            img.mip_gens.resize(1, 0);
+            img.mip_gens[0] = generation;
+        }
+    }
+    Ok(storage_changed)
 }
 
 #[cfg(target_os = "linux")]
@@ -7944,7 +8064,7 @@ impl Images {
             }
         }
         set_top_out(key, 0);
-        self.create_in(key, big_on_small_card(&key) || pressure)
+        self.create_in_mode(key, big_on_small_card(&key) || pressure, storage)
     }
 
     /// A texture of `key` made without its top level's memory (`TOP_OUT`): a sparse image whose
@@ -8096,7 +8216,11 @@ impl Images {
 
 
     fn create_in(&mut self, key: ImageKey, system_first: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
-        let r = self.create_inner(key, system_first);
+        self.create_in_mode(key, system_first, false)
+    }
+
+    fn create_in_mode(&mut self, key: ImageKey, system_first: bool, storage: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
+        let r = self.create_inner(key, system_first, storage);
         if let Err(e) = &r {
             if IMAGE_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                 crate::warn!("images: creating an image failed: {e}");
@@ -8113,7 +8237,7 @@ impl Images {
         r
     }
 
-    fn create_inner(&mut self, key: ImageKey, system_first: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
+    fn create_inner(&mut self, key: ImageKey, system_first: bool, storage: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
         use hal::Backend;
         // Every use the format supports, for whatever binds the image later.
         let caps = hal::B::format_caps(key.format);
@@ -8145,7 +8269,7 @@ impl Images {
             mutable_format: !is_depth(key.format),
             block_views: block_viewable(&key),
         };
-        hal::B::create_guest_image(&d, system_first).map_err(|e| format!("{e} ({key:?})"))
+        hal::B::create_guest_image(&d, system_first, storage).map_err(|e| format!("{e} ({key:?})"))
     }
 
     /// Recycles the uploads the GPU completed (in submission order); with
@@ -14855,6 +14979,55 @@ mod export_lease_tests {
             unsafe { lease.cancel() }.unwrap();
             assert!(IMAGES.lock().as_ref().unwrap().map.get(&key).is_none());
         }
+    }
+
+    #[test]
+    #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn compute_rg16_storage_handoff() {
+        crate::mem::reserve_guest_range().unwrap();
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let mut tex = Tsharp::decode(&[0; 8]);
+        tex.base = crate::mem::GUEST_BASE + 0x0040_0000;
+        tex.format = 29;
+        tex.ty = 9;
+        tex.width = 256;
+        tex.height = 256;
+        tex.depth = 1;
+        tex.sw_mode = 27;
+        tex.dst_sel = 0xfac;
+        let size = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(tex.base, size, crate::mem::VmaKind::Internal, prot, 0, 0, "native compute storage test").unwrap();
+        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0, size as usize) };
+        assert!(prepare_native_storage(&tex).is_none(), "first use needs translated storage ownership");
+        let key = Images::key_of(&tex).unwrap();
+        with(|im| {
+            im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+            assert_eq!(im.map[&key].mem.export_handle(), ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        });
+        let before = with(|im| im.map[&key].write_gen);
+        let requests = [prepare_native_storage(&tex).unwrap(), prepare_native_storage(&tex).unwrap()];
+        assert!(unsafe { export_compute_storage(&[]) }.is_none());
+        let lease = unsafe { export_compute_storage(&requests) }.unwrap();
+        assert_eq!(lease.storage_backings.len(), 1);
+        assert_eq!(lease.storage_views.len(), 2);
+        assert_eq!(lease.storage_views[0].descriptor, lease.storage_views[1].descriptor);
+        eprintln!("native compute Rg16Float descriptor {:02x?}, size {}", lease.storage_views[0].descriptor, lease.storage_backings[0].size);
+        assert!(IMAGES.try_lock().is_none());
+        unsafe { lease.cancel() }.unwrap();
+        assert_eq!(with(|im| im.map[&key].write_gen), before);
+        let lease = unsafe { export_compute_storage(&requests) }.unwrap();
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        lease.native_wrote(ready, point).unwrap();
+        assert!(with(|im| im.map[&key].write_gen) > before);
+        let lease = unsafe { export_compute_storage(&requests) }.unwrap();
+        ::platform::guestmem::repaged(tex.base + size - crate::mem::PAGE, crate::mem::PAGE);
+        unsafe { lease.cancel() }.unwrap();
+        assert!(IMAGES.lock().as_ref().unwrap().map.get(&key).is_none());
+        assert!(!super::super::vk::image_export::active());
     }
 
     #[test]

@@ -484,7 +484,7 @@ mod tests {
             mutable_format: true,
             block_views: false,
         };
-        let (image, mem, bytes) = hal::B::create_guest_image(&desc, false).unwrap();
+        let (image, mem, bytes) = hal::B::create_guest_image(&desc, false, false).unwrap();
         let exported = backing(c, image, mem).expect("guest colour image was not exportable");
         assert_eq!(exported.size, bytes);
         assert!(exported.row_pitch >= desc.width as u64 * 8);
@@ -511,12 +511,12 @@ mod tests {
         acquire(c, image, ready, 1).unwrap();
         hal::B::destroy_image(image, mem);
         // A recreated image has a different allocation identity even if Vulkan recycles handles.
-        let (image, mem, _) = hal::B::create_guest_image(&desc, false).unwrap();
+        let (image, mem, _) = hal::B::create_guest_image(&desc, false, false).unwrap();
         let recreated = backing(c, image, mem).unwrap();
         assert_ne!(recreated.id, exported.id);
         hal::B::destroy_image(image, mem);
         let array = hal::ImageDesc { depth_or_layers: 4, ..desc };
-        let (image, mem, _) = hal::B::create_guest_image(&array, false).unwrap();
+        let (image, mem, _) = hal::B::create_guest_image(&array, false, false).unwrap();
         assert_ne!(mem.export_handle(), vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, "array colour export must wait for per-layer proof");
         hal::B::destroy_image(image, mem);
     }
