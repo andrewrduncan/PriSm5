@@ -437,16 +437,21 @@ int
 main(int argc, char** argv)
 {
    if (argc < 4)
-      die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX]");
+      die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX] [--wave-size=32|64]");
    std::string target = argv[1];
    bool keep_waits = false, delay_alu = true;
    bool compute_abi = false;
    uint32_t compute_rsrc2 = 0;
+   unsigned wave_size = 64;
    for (int i = 4; i < argc; i++) {
       if (!strcmp(argv[i], "--keep-waits"))
          keep_waits = true;
       else if (!strcmp(argv[i], "--no-delay-alu"))
          delay_alu = false;
+      else if (!strcmp(argv[i], "--wave-size=32"))
+         wave_size = 32;
+      else if (!strcmp(argv[i], "--wave-size=64"))
+         wave_size = 64;
       else if (!strncmp(argv[i], "--compute-rsrc2=", 16)) {
          int64_t n;
          if (!parse_int(argv[i] + 16, &n) || n < 0 || n > UINT32_MAX)
@@ -486,7 +491,7 @@ main(int argc, char** argv)
    options.family = fam;
    options.gfx_level = gfx;
    aco_shader_info info = {};
-   info.wave_size = 64;
+   info.wave_size = wave_size;
    ac_shader_config config = {};
    std::unique_ptr<Program> program(new Program);
    init_program(program.get(), compute_cs, &info, &options, &config);
@@ -973,13 +978,18 @@ main(int argc, char** argv)
          size_t tok = 0;
          for (unsigned d = 0; d < nd; d++) {
             switch (ai.def_fixed_reg[d]) {
-            case fixed_reg::fixed_exec: in->definitions[d] = Definition(exec, program->lane_mask); break;
+            case fixed_reg::fixed_exec:
+               in->definitions[d] = Definition(exec, RegClass(RegType::sgpr, type_bytes(ai.def_types[d], wave_size) / 4));
+               break;
             case fixed_reg::fixed_scc: in->definitions[d] = Definition(scc, s1); break;
             case fixed_reg::fixed_m0: in->definitions[d] = Definition(m0, s1); break;
             default:
                if (tok >= l.ops.size())
                   die("missing definition: " + l.mn);
                in->definitions[d] = definition(l.ops[tok++]);
+               if (ai.def_types[d].base_type == aco_base_type_lanemask &&
+                   in->definitions[d].regClass() != program->lane_mask)
+                  die("incorrect wave-size mask definition: " + l.mn);
             }
          }
          bool valu = in->isVALU();
@@ -1000,7 +1010,9 @@ main(int argc, char** argv)
          for (unsigned o = 0; o < no; o++) {
             Mods mm;
             switch (ai.op_fixed_reg[o]) {
-            case fixed_reg::fixed_exec: in->operands[o] = Operand(exec, program->lane_mask); break;
+            case fixed_reg::fixed_exec:
+               in->operands[o] = Operand(exec, RegClass(RegType::sgpr, type_bytes(ai.op_types[o], wave_size) / 4));
+               break;
             case fixed_reg::fixed_scc: in->operands[o] = Operand(scc, s1); break;
             case fixed_reg::fixed_m0: in->operands[o] = Operand(m0, s1); break;
             default:
@@ -1017,7 +1029,10 @@ main(int argc, char** argv)
                }
                if (tok >= l.ops.size())
                   die("missing operand: " + l.mn);
-               in->operands[o] = operand(l.ops[tok++], type_bytes(ai.op_types[o], 64), &mm);
+               in->operands[o] = operand(l.ops[tok++], type_bytes(ai.op_types[o], wave_size), &mm);
+               if (ai.op_types[o].base_type == aco_base_type_lanemask &&
+                   in->operands[o].regClass() != program->lane_mask)
+                  die("incorrect wave-size mask operand: " + l.mn);
                if (valu && (mm.neg || mm.abs)) {
                   if (!in->isVOP3() && !in->isVOP3P())
                      die("modifier needs VOP3: " + l.mn);
