@@ -13,6 +13,7 @@
 //! decoded and counted but not rendered yet.
 
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
+use guest_gpu::pm4::{Header, PacketType};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -3354,16 +3355,17 @@ impl Cp {
                 return Some(cur);
             }
             let h = f.rd(cur);
-            match h >> 30 {
-                3 => {}
-                2 => {
+            let header = Header::new(h);
+            match header.packet_type() {
+                PacketType::Type3 => {}
+                PacketType::Type2 => {
                     cur += 4;
                     continue;
                 }
                 _ => return Some(cur),
             }
-            let count = (h >> 16) & 0x3FFF;
-            let opcode = (h >> 8) & 0xFF;
+            let count = header.count_field();
+            let opcode = header.opcode();
             if count == 0x3FFF {
                 cur += 4;
                 continue;
@@ -4111,23 +4113,24 @@ impl Cp {
         let mut n = 0u64;
         while c < end && valid(c, 4) {
             let h = f.rd(c);
-            match h >> 30 {
-                3 => {}
-                2 => {
+            let header = Header::new(h);
+            match header.packet_type() {
+                PacketType::Type3 => {}
+                PacketType::Type2 => {
                     c += 4;
                     continue;
                 }
                 _ => break,
             }
-            let count = (h >> 16) & 0x3FFF;
+            let count = header.count_field();
             if count == 0x3FFF {
                 c += 4;
                 continue;
             }
-            if h & 1 != 0 {
+            if header.predicated() {
                 break;
             }
-            let opc = (h >> 8) & 0xFF;
+            let opc = header.opcode();
             let len = count as u64 + 1;
             let next = c + 4 * (len + 1);
             if next > end || !valid(c, 4 * (len + 1)) {
@@ -4199,25 +4202,26 @@ impl Cp {
                 break c;
             }
             let h = f.rd(c);
+            let header = Header::new(h);
             sig = (sig ^ h as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            match h >> 30 {
-                3 => {}
-                2 => {
+            match header.packet_type() {
+                PacketType::Type3 => {}
+                PacketType::Type2 => {
                     c += 4;
                     continue;
                 }
                 _ => break c,
             }
-            let count = (h >> 16) & 0x3FFF;
+            let count = header.count_field();
             if count == 0x3FFF {
                 c += 4;
                 continue;
             }
-            if h & 1 != 0 {
+            if header.predicated() {
                 why = 0x133;
                 break c;
             }
-            let opc = (h >> 8) & 0xFF;
+            let opc = header.opcode();
             let n = count as u64 + 1;
             let next = c + 4 * (n + 1);
             if next > end || !valid(c, 4 * (n + 1)) {
@@ -4384,18 +4388,19 @@ impl Cp {
         for &s in &starts {
             while c < s {
                 let h = f.rd(c);
-                if h >> 30 == 2 {
+                let header = Header::new(h);
+                if header.packet_type() == PacketType::Type2 {
                     c += 4;
                     continue;
                 }
-                let count = (h >> 16) & 0x3FFF;
+                let count = header.count_field();
                 if count == 0x3FFF {
                     c += 4;
                     continue;
                 }
                 let n = count as u64 + 1;
                 let at = c;
-                let opc = (h >> 8) & 0xFF;
+                let opc = header.opcode();
                 // Register ranges in one copy (most of a run's packets).
                 let regs = match opc {
                     op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => Some((Space::Ctx, CTX_DWORDS)),
@@ -4453,18 +4458,19 @@ impl Cp {
             let mut c = c;
             while c < run_end {
                 let h = f.rd(c);
-                if h >> 30 == 2 {
+                let header = Header::new(h);
+                if header.packet_type() == PacketType::Type2 {
                     c += 4;
                     continue;
                 }
-                let count = (h >> 16) & 0x3FFF;
+                let count = header.count_field();
                 if count == 0x3FFF {
                     c += 4;
                     continue;
                 }
                 let n = count as u64 + 1;
                 let at = c;
-                let opc = (h >> 8) & 0xFF;
+                let opc = header.opcode();
                 let p = |i: u64| f.rd(at + 4 * (1 + i));
                 if matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) {
                     let (vtx_loc, inst_loc) = (p(1) & 0xFFFF, p(1) >> 16);
@@ -5354,11 +5360,12 @@ impl Cp {
                     let mut c = w.at;
                     while c < at && seq.len() < 24 && valid(c, 4) {
                         let h = unsafe { rd32(c) };
-                        if h >> 30 != 3 {
+                        let header = Header::new(h);
+                        if header.packet_type() != PacketType::Type3 {
                             break;
                         }
-                        let n = ((h >> 16) & 0x3FFF) as u64 + 1;
-                        let o = (h >> 8) & 0xFF;
+                        let n = header.count_field() as u64 + 1;
+                        let o = header.opcode();
                         seq.push(if o == op::WRITE_DATA && valid(c + 8, 8) { format!("WRITE_DATA->{:#x}", addr64(unsafe { rd32(c + 8) }, unsafe { rd32(c + 12) })) } else { op_name(o) });
                         c += 4 * (n + 1);
                     }
@@ -5834,15 +5841,16 @@ impl Cp {
                 return (n, "the buffer's end".into());
             }
             let h = unsafe { rd32(cur) };
-            match h >> 30 {
-                3 => {}
-                2 => {
+            let header = Header::new(h);
+            match header.packet_type() {
+                PacketType::Type3 => {}
+                PacketType::Type2 => {
                     cur += 4;
                     continue;
                 }
                 _ => return (n, "a header".into()),
             }
-            let count = (h >> 16) & 0x3FFF;
+            let count = header.count_field();
             if count == 0x3FFF {
                 cur += 4;
                 continue;
@@ -5854,7 +5862,7 @@ impl Cp {
             }
             let at = cur;
             let p = |i: u64| unsafe { rd32(at + 4 * (1 + i)) };
-            let opcode = (h >> 8) & 0xFF;
+            let opcode = header.opcode();
             match opcode {
                 op::SET_SH_REG | op::SET_SH_REG_INDEX => {
                     let first = p(0) & 0xFFFF;
@@ -5947,9 +5955,10 @@ impl Cp {
                 break;
             }
             let h = f.rd(cur);
-            match h >> 30 {
-                3 => {}
-                2 => {
+            let header = Header::new(h);
+            match header.packet_type() {
+                PacketType::Type3 => {}
+                PacketType::Type2 => {
                     cur += 4;
                     continue;
                 }
@@ -5958,17 +5967,17 @@ impl Cp {
                     break;
                 }
             }
-            let count = (h >> 16) & 0x3FFF;
+            let count = header.count_field();
             if count == 0x3FFF {
                 cur += 4;
                 continue;
             }
             // Predicated packets may be skipped at execution.
-            if h & 1 != 0 {
+            if header.predicated() {
                 why = END_PREDICATED;
                 break;
             }
-            let opcode = (h >> 8) & 0xFF;
+            let opcode = header.opcode();
             let n = count as u64 + 1;
             let next = cur + 4 * (n + 1);
             if next > end || !valid(cur, 4 * (n + 1)) {
@@ -6537,20 +6546,21 @@ impl Cp {
                 return Err("outside guest memory");
             }
             let h = f.rd(cur);
-            match h >> 30 {
-                3 => {}
-                2 => {
+            let header = Header::new(h);
+            match header.packet_type() {
+                PacketType::Type3 => {}
+                PacketType::Type2 => {
                     cur += 4;
                     continue;
                 }
-                0 => {
-                    cur += 4 * (((h >> 16) & 0x3FFF) as u64 + 2);
+                PacketType::Type0 => {
+                    cur += 4 * (header.count_field() as u64 + 2);
                     continue;
                 }
                 _ => return Err("bad packet header"),
             }
-            let count = (h >> 16) & 0x3FFF;
-            let opcode = (h >> 8) & 0xFF;
+            let count = header.count_field();
+            let opcode = header.opcode();
             if count == 0x3FFF {
                 cur += 4;
                 continue;
@@ -7301,15 +7311,16 @@ impl Cp {
                 break;
             }
             let h = f.rd(cur);
-            match h >> 30 {
-                3 => {}
-                2 => {
+            let header = Header::new(h);
+            match header.packet_type() {
+                PacketType::Type3 => {}
+                PacketType::Type2 => {
                     cur += 4;
                     continue;
                 }
-                0 => {
+                PacketType::Type0 => {
                     // Type-0: base register + (count + 1) values.
-                    let n = ((h >> 16) & 0x3FFF) as u64 + 1;
+                    let n = header.count_field() as u64 + 1;
                     cur += 4 * (n + 1);
                     self.note("type-0 packet skipped");
                     continue;
@@ -7319,8 +7330,8 @@ impl Cp {
                     break;
                 }
             }
-            let count = (h >> 16) & 0x3FFF;
-            let opcode = (h >> 8) & 0xFF;
+            let count = header.count_field();
+            let opcode = header.opcode();
             if count == 0x3FFF {
                 cur += 4; // header-only NOP
                 continue;
@@ -7501,7 +7512,7 @@ impl Cp {
                     9
                 } else if self.past_wait.is_some() {
                     10
-                } else if h & 1 != 0 {
+                } else if header.predicated() {
                     11
                 } else if self.held.is_some() {
                     12

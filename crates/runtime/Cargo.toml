@@ -20,6 +20,7 @@ path = "src/main.rs"
 metal = []
 
 [dependencies]
+guest-gpu = { path = "../guest-gpu" }
 sce-elf = { path = "../sce-elf" }
 dsconfig = { path = "../dsconfig" }
 rdna = { path = "../rdna" }

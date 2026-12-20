@@ -2646,6 +2646,7 @@ dependencies = [
  "dsconfig",
  "fontdue",
  "getrandom",
+ "guest-gpu",
  "iced-x86",
  "libc",
  "mimalloc",
