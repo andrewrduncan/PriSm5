@@ -179,9 +179,13 @@ impl Cp {
         self.last_wait_func = test.function;
         let n = if at.wide { 8 } else { 4 };
         if !super::valid(a, n) { return false; }
+        // A label may be in a stale Vulkan home. Keep the same visibility rule as the
+        // immediate path; ordinary polling does not wait on a ticket.
         self.before_fetch(a, n);
+        let mut observed = None;
         if super::guest_readable(a, n) {
             let value = if at.wide { unsafe { super::rd64(a) } } else { (unsafe { super::rd32(a) }) as u64 };
+            observed = Some(value);
             if test.satisfied(value) {
                 if let Some(e) = self.exec.as_mut() { e.xq_label(a, at.wide, value); }
                 return true;
@@ -195,6 +199,12 @@ impl Cp {
                 self.last_wait_epoch = epoch;
                 return true;
             }
+        }
+        if let Some(value) = observed.filter(|_| super::counter_passed(a, at.wide, test.function, test.mask, test.reference, false)) {
+            super::COUNTER_PASSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.last_wait_kind = b'K';
+            if let Some(e) = self.exec.as_mut() { e.xq_label(a, at.wide, value); }
+            return true;
         }
         crate::gpu::exec::request_label_submit(a);
         false

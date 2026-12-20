@@ -125,9 +125,7 @@ impl Backend for VulkanBackend {
     }
 
     fn budget(&self) -> MemBudget {
-        let Some(c) = super::vk::try_ctx() else { return MemBudget::default(); };
-        let heaps = [c.device_budget(), c.host_budget()].into_iter().flatten().map(|(usage, budget)| HeapBudget { budget, usage }).collect();
-        MemBudget { heaps }
+        super::vk::try_ctx().map_or_else(MemBudget::default, |c| c.backend_budget())
     }
 
     fn device_lost(&self) -> Option<LostInfo> {
