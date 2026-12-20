@@ -248,7 +248,7 @@ fn shadow_state(m: &Mirror) -> Result<parking_lot::MutexGuard<'static, Option<Sh
         let _ = GFX_HANDLE.set(q.handle());
         *g = Some(Shadow {
             q,
-            code: GpuBuf::new(&m.dev, 256 << 10, true, false)?,
+            code: GpuBuf::shader_data(&m.dev, 256 << 10, true)?,
             code_slots: graphics::CodeSlots::default(),
             ring: GpuBuf::new(&m.dev, ATTR_RING_BYTES.next_multiple_of(2 << 20), false, false)?,
             label: GpuBuf::new(&m.dev, 4096, false, false)?,

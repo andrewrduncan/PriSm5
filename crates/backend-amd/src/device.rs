@@ -46,6 +46,8 @@ pub struct Info {
     pub family: u32,
     pub external_rev: u32,
     pub gfx: Option<GfxLevel>,
+    /// Kernel AMDGPU_IDS_FLAGS_FUSION clear: dedicated VRAM rather than APU UMA.
+    pub has_dedicated_vram: bool,
     pub compute_rings: u32,
     pub gfx_rings: u32,
     pub ib_start_alignment: u32,
@@ -177,6 +179,9 @@ fn query(drm: &Drm, dev: Dev, client: Option<u64>) -> Result<Info, String> {
         external_rev: buf[2],
         family: buf[4],
         gfx: GfxLevel::from_family(buf[4], buf[2]),
+        // drm_amdgpu_info_device.ids_flags is a u64 at byte 136.
+        // AMDGPU_IDS_FLAGS_FUSION is bit 0 (Mesa uses the same test).
+        has_dedicated_vram: buf[34] & 1 == 0,
         compute_rings: comp.available_rings.count_ones(),
         gfx_rings: gfx.available_rings.count_ones(),
         ib_start_alignment: comp.ib_start_alignment.max(gfx.ib_start_alignment).max(256),

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// A backend-internal buffer: GTT, VM_ALWAYS_VALID (resident for every submit in the VM, so it
+/// A backend-internal buffer: CPU-visible GTT or VRAM, VM_ALWAYS_VALID (resident for every submit in the VM, so it
 /// needs no BO list entry), CPU-mapped, at a libdrm-allocated high-half VA.
 pub struct GpuBuf {
     dev: Arc<Device>,
@@ -35,14 +35,38 @@ impl GpuBuf {
     /// `uncached`: the GPU reads and writes memory directly (MTYPE_UC), never a stale GL2 line:
     /// for words the CPU writes and the GPU polls.
     pub fn with(dev: &Arc<Device>, size: u64, exec: bool, uswc: bool, uncached: bool) -> Result<GpuBuf, String> {
+        Self::allocate(dev, size, exec, uswc, uncached, drm::DOMAIN_GTT)
+    }
+
+    /// Shader code and descriptor/host tables prefer CPU-visible device-local
+    /// memory on discrete GPUs. APUs keep the shared GTT backing. Polling
+    /// labels and command IBs continue to use the ordinary GTT constructors.
+    pub fn shader_data(dev: &Arc<Device>, size: u64, exec: bool) -> Result<GpuBuf, String> {
+        if dev.info.has_dedicated_vram {
+            match Self::vram_cpu_visible(dev, size, exec) {
+                Ok(buf) => return Ok(buf),
+                Err(e) => eprintln!("native shader allocation: CPU-visible VRAM refused ({e}), using GTT"),
+            }
+        }
+        Self::new(dev, size, exec, false)
+    }
+
+    /// CPU-visible device-local memory for code/table placement on a discrete
+    /// GPU. A caller can fall back to GTT if the allocation or map is refused.
+    pub fn vram_cpu_visible(dev: &Arc<Device>, size: u64, exec: bool) -> Result<GpuBuf, String> {
+        Self::allocate(dev, size, exec, false, false, drm::DOMAIN_VRAM)
+    }
+
+    fn allocate(dev: &Arc<Device>, size: u64, exec: bool, uswc: bool, uncached: bool, heap: u32) -> Result<GpuBuf, String> {
         let f = &dev.drm.f;
         let size = size.next_multiple_of(1 << 16);
         let mut req = drm::BoAllocRequest {
             alloc_size: size,
             phys_alignment: 1 << 16,
-            preferred_heap: drm::DOMAIN_GTT,
+            preferred_heap: heap,
             flags: drm::CREATE_VM_ALWAYS_VALID
                 | drm::CREATE_EXPLICIT_SYNC
+                | if heap == drm::DOMAIN_VRAM { drm::CREATE_CPU_ACCESS_REQUIRED } else { 0 }
                 | if uswc { drm::CREATE_CPU_GTT_USWC } else { 0 }
                 | if uncached { drm::CREATE_UNCACHED } else { 0 },
         };
