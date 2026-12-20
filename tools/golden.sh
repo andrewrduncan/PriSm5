@@ -5,6 +5,8 @@
 #       Deterministic checks, no play: --conformance, --translation-corpus, and --run-dispatch
 #       over a request corpus. Takes /data/games/gpu.lock unless GPU_LOCKED=1. The suites
 #       (cargo test) run separately in the build container; put their summary in <out>/tests.txt.
+#       A corpus with its own run.sh takes the lock itself: do not call tierA with a corpus from
+#       inside an outer flock.
 #   golden.sh collect <run dir>                 -> counters on stdout ("name value" lines)
 #   golden.sh band <counters>...                -> min/max per counter of three or more baseline runs
 #   golden.sh compare <golden dir> <new dir>    -> tier A diffs, then counters against the band;
@@ -22,17 +24,18 @@ tierA() {
     local bin=${1:?prism5} app=${2:?game folder} out=${3:?out dir} corpus=${4:-}
     mkdir -p "$out"
     local run=(nice -n 19 "$bin" --app "$app")
+    if [ -n "$corpus" ] && [ -x "$corpus/run.sh" ]; then
+        # (A corpus with its own runner, overhaul/M0/corpus/dispatch: it prints the memory hashes;
+        # it takes the GPU lock itself, so before ours.)
+        "$corpus/run.sh" "$bin" "$out/dispatch-run" >"$out/dispatch.log" 2>&1 || echo "dispatch corpus: exit $?" >>"$out/errors.txt"
+        grep -E '^[0-9a-f]{64}|sha256|[0-9a-f]{64}' "$out/dispatch.log" | sed -E 's/^\[[ 0-9.]+\]\[[^]]*\] //' >"$out/dispatch.txt" || true
+    fi
     if [ "${GPU_LOCKED:-0}" != 1 ]; then exec 9>/data/games/gpu.lock; flock 9; fi
     "${run[@]}" --translation-corpus "$out/corpus.txt" >"$out/corpus.log" 2>&1 || echo "translation corpus: exit $?" >>"$out/errors.txt"
     "${run[@]}" --conformance >"$out/conformance.log" 2>&1 || echo "conformance: exit $?" >>"$out/errors.txt"
     # (Result lines only, without times.)
     grep -E '(PASS|FAIL|pass|fail|mismatch|ok)' "$out/conformance.log" | sed -E 's/^\[[ 0-9.]+\]\[[^]]*\] //; s/[0-9.]+ ?(ms|us|s)\b/T/g' | sort >"$out/conformance.txt" || true
-    if [ -n "$corpus" ] && [ -x "$corpus/run.sh" ]; then
-        # (A corpus with its own runner, overhaul/M0/corpus/dispatch: it prints the memory hashes;
-        # under the lock taken here.)
-        GPU_LOCKED=1 "$corpus/run.sh" "$bin" "$out/dispatch-run" >"$out/dispatch.log" 2>&1 || echo "dispatch corpus: exit $?" >>"$out/errors.txt"
-        grep -E '^[0-9a-f]{64}|sha256|[0-9a-f]{64}' "$out/dispatch.log" | sed -E 's/^\[[ 0-9.]+\]\[[^]]*\] //' >"$out/dispatch.txt" || true
-    elif [ -n "$corpus" ]; then
+    if [ -n "$corpus" ] && [ ! -x "$corpus/run.sh" ]; then
         "${run[@]}" --run-dispatch "$corpus" >"$out/dispatch.log" 2>&1 || echo "run-dispatch: exit $?" >>"$out/errors.txt"
         # (Output buffers' hashes per request, as rundispatch writes them beside each request.)
         find "$corpus" -name '*.out*' -type f -print0 | sort -z | xargs -0r sha256sum | sed "s#$corpus/##" >"$out/dispatch.txt"
