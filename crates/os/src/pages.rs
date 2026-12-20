@@ -160,7 +160,7 @@ impl App {
 
     fn options_page(&mut self, ctx: &egui::Context) -> Page {
         let Some(g) = self.games.get(self.sel) else { return Page::default() };
-        let (title, problem, owned, addons, convertible, has_id, path) = (g.e.title.clone(), g.e.problem.clone(), g.owned, g.addons, g.e.convertible(), !g.e.id.is_empty(), g.e.path.clone());
+        let (title, problem, owned, addons, layout, has_id, path) = (g.e.title.clone(), g.e.problem.clone(), g.owned, g.addons, g.e.layout.clone(), !g.e.id.is_empty(), g.e.path.clone());
         let checked = if problem.is_none() { self.check_of_sel(ctx) } else { None };
         let ok = checked.as_ref().is_some_and(|c| c.ok());
         let note = match (&problem, &checked) {
@@ -184,8 +184,21 @@ impl App {
         };
         rows.push(Row::action("shaders", "Prepare shaders").value(prep).enabled(ok));
         rows.push(Row::action("saves", "Saves").enabled(has_id));
-        if convertible && problem.is_none() {
-            rows.push(Row::action("convert", "Convert to .zar"));
+        if let Some(layout) = layout {
+            if layout.matches_preferred {
+                rows.push(Row::info("Archive", "Up to date"));
+            } else {
+                let kind = match layout.kind {
+                    dsconfig::zar::LayoutKind::Folder => "folder",
+                    dsconfig::zar::LayoutKind::Package => ".pkg",
+                    dsconfig::zar::LayoutKind::ZarV1 => "v1 zstd",
+                    dsconfig::zar::LayoutKind::ZarV2 => "v2 profile",
+                };
+                rows.push(Row::info("Archive", format!("Can be optimised ({kind} → preferred v2)")));
+                rows.push(Row::action("convert", "Optimise").enabled(ok && owned));
+            }
+        } else {
+            rows.push(Row::info("Archive", "Layout unavailable"));
         }
         rows.push(Row::toggle("owned", "I own this game", owned).enabled(has_id));
         rows.push(Row::toggle("addons", "I own its add-on content (DLC, Deluxe Edition)", addons).enabled(has_id && owned));
@@ -975,13 +988,13 @@ impl App {
 
     fn convert_page(&self) -> Page {
         let rows = match self.screen {
-            Screen::ConvertAsk => vec![Row::action("convert-go", "Convert"), Row::action("back", "Cancel")],
+            Screen::ConvertAsk => vec![Row::action("convert-go", "Optimise").enabled(self.games.get(self.sel).is_some_and(|g| g.owned && g.e.layout.as_ref().is_some_and(|l| !l.matches_preferred))), Row::action("back", "Cancel")],
             Screen::Converted => vec![Row::action("convert-keep", "Keep the original"), Row::action("convert-delete", "Delete the original")],
             _ => vec![Row::action("back", "Cancel"), Row::action("delete-yes", "Delete it")],
         };
         let title = match self.screen {
-            Screen::ConvertAsk => format!("Convert {} to .zar", self.sel_title()),
-            Screen::Converted => format!("{} is converted", self.conversion.as_ref().map(|c| c.title.clone()).unwrap_or_default()),
+            Screen::ConvertAsk => format!("Optimise {} archive", self.sel_title()),
+            Screen::Converted => format!("{} is optimised", self.conversion.as_ref().map(|c| c.title.clone()).unwrap_or_default()),
             _ => "Delete the original?".to_string(),
         };
         Page { title, note: Some(self.convert_note()), rows }

@@ -30,6 +30,7 @@ pub struct Entry {
     pub version: String,
     /// The file's size (an archive) or None (a folder: not measured).
     pub size: Option<u64>,
+    pub layout: Option<dsconfig::zar::LayoutReport>,
     /// PriSm5's own name for the game when it has fixes and checks of its own for it.
     pub profile: Option<&'static str>,
     pub icon: Option<Rgba>,
@@ -86,7 +87,7 @@ pub fn source(path: &Path) -> std::io::Result<Source> {
 pub fn read(path: &Path) -> Entry {
     let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let size = path.is_file().then(|| path.metadata().map(|m| m.len()).ok()).flatten();
-    let mut e = Entry { path: path.to_path_buf(), file: file.clone(), title: stem_of(&file).replace(['-', '_'], " "), id: String::new(), version: String::new(), size, profile: None, icon: None, background: None, problem: None };
+    let mut e = Entry { path: path.to_path_buf(), file: file.clone(), title: stem_of(&file).replace(['-', '_'], " "), id: String::new(), version: String::new(), size, layout: None, profile: None, icon: None, background: None, problem: None };
     let src = match source(path) {
         Ok(s) => s,
         Err(err) => {
@@ -105,6 +106,7 @@ pub fn read(path: &Path) -> Entry {
         }
         None => e.problem = Some("Its sce_sys/param.json could not be read.".into()),
     }
+    e.layout = dsconfig::zar::inspect_source(&src).ok();
     e.profile = dsconfig::game::profile_for(&e.id).map(|p| p.name);
     e.icon = picture(&src, &ICONS);
     e.background = picture(&src, &BACKGROUNDS);

@@ -471,15 +471,20 @@ impl App {
         let fname = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match (self.screen, self.conversion.as_ref(), self.games.get(self.sel)) {
             (Screen::ConvertAsk, _, Some(g)) => {
-                let out = dsconfig::convert::zar_beside(&g.e.path);
-                let what = if g.e.path.is_dir() { "this game's folder" } else { "this .pkg package" };
+                let out = if g.e.convertible() { dsconfig::convert::zar_beside(&g.e.path) } else { g.e.path.clone() };
+                let space = g.e.layout.as_ref().map(|l| {
+                    let total = l.codecs.total();
+                    let codecs = if total > 0 {
+                        let share = |n| n as f64 * 100.0 / total as f64;
+                        format!(" Current stored bytes: {:.1}% stored, {:.1}% zstd, {:.1}% GDeflate.", share(l.codecs.stored), share(l.codecs.zstd), share(l.codecs.gdeflate))
+                    } else { String::new() };
+                    format!("{codecs} Up to {} temporary room; {} of logical read/verify work.", setup_core::gb(l.temporary_bytes), setup_core::gb(l.work_bytes))
+                }).unwrap_or_default();
                 let free = setup_core::install::free_space(&out).map(|f| format!(" Free on that drive: {}.", setup_core::gb(f))).unwrap_or_default();
-                format!(
-                    "Makes {} beside it from {what}: one file that PriSm5 reads in place, and faster than a package. It is checked byte for byte against the original, which is kept until you choose. A package's archive can be larger than the package itself.{free}",
-                    fname(&out)
-                )
+                let profile = dsconfig::zar::Profile::preferred().version();
+                format!("Writes {} using profile {profile}: GDeflate for large sequential files, zstd for smaller files, or stored blocks if compression does not shrink them. It is checked byte for byte before publishing; the original is kept. Streaming CPU savings have yet to be measured.{space}{free}", fname(&out))
             }
-            (Screen::Converted, Some(c), _) => format!("{} is ready and was checked byte for byte against the original. Keep the original, or delete it to free its space?", fname(&c.out)),
+            (Screen::Converted, Some(c), _) => format!("{} is ready and was checked byte for byte against the original ({}). Keep the original, or delete it to free its space?", fname(&c.out), c.source.as_ref().unwrap_or(&c.entry).display()),
             (Screen::DeleteConfirm, Some(c), _) => format!("Delete {}? This cannot be undone. Its .zar, {}, stays.", c.source.as_ref().unwrap_or(&c.entry).display(), fname(&c.out)),
             _ => String::new(),
         }
@@ -491,21 +496,26 @@ impl App {
             self.toast("This game's shaders are being prepared from this copy. Stop that first (the game's options, Prepare shaders).");
             return;
         }
+        if self.game_of_sel(ctx).is_none() { return; }
         let Some(g) = self.games.get(self.sel) else { return };
+        if !g.owned || g.e.layout.as_ref().is_none_or(|l| l.matches_preferred) || self.install.is_some() || self.conversion.is_some() || self.running.is_some() {
+            self.toast("Choose a game you own with an archive that can be optimised, after other work finishes.");
+            return;
+        }
         let entry = g.e.path.clone();
-        let out = dsconfig::convert::zar_beside(&entry);
+        let out = if g.e.convertible() { dsconfig::convert::zar_beside(&entry) } else { entry.clone() };
         let progress = Arc::new(Mutex::new((Phase::Writing, 0u64, 0u64)));
         let stop = Arc::new(AtomicBool::new(false));
         let result = Arc::new(Mutex::new(None));
         let (p2, s2, r2, e2, o2, c2) = (progress.clone(), stop.clone(), result.clone(), entry.clone(), out.clone(), ctx.clone());
         let thread = std::thread::spawn(move || {
             let r = library::source(&e2).and_then(|src| {
-                dsconfig::convert::convert(&src, &o2, dsconfig::convert::default_threads(), &|phase, done, total| {
+                dsconfig::convert::rearchive(&src, &o2, dsconfig::zar::Profile::preferred(), dsconfig::convert::default_threads(), &|phase, done, total| {
                     *p2.lock().unwrap() = (phase, done, total);
                     c2.request_repaint_after(Duration::from_millis(100));
                     !s2.load(Ordering::Relaxed)
                 })
-                .map(|_| src.path().to_path_buf())
+                .map(|r| r.original)
             });
             *r2.lock().unwrap() = Some(r);
             c2.request_repaint();
@@ -530,7 +540,7 @@ impl App {
                 c.source = Some(source);
                 let new_file = c.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let old_file = c.file.clone();
-                self.cfg.renamed(&old_file, &new_file);
+                if old_file != new_file { self.cfg.renamed(&old_file, &new_file); }
                 self.save_cfg();
                 self.screen = Screen::Converted;
                 self.row = 0;
@@ -1021,7 +1031,7 @@ impl App {
         let stopping = c.stop.load(Ordering::Relaxed);
         let name = c.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let what = if stopping { "Stopping…".to_string() } else { format!("{} ({name})…", phase.text()) };
-        let title = format!("Converting {}", c.title);
+        let title = format!("Optimising {}", c.title);
         if progress_card(ui, p, r, s, &title, &what, done, total, "Stop", stopping) {
             c.stop.store(true, Ordering::Relaxed);
         }

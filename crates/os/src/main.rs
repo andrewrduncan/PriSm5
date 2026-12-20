@@ -38,7 +38,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn usage() -> std::process::ExitCode {
     eprintln!(
         "usage: prism5-os [--windowed] [--games <folder>] [--list [folder]] [--shot <file.png> [--shot-after <s>] [--select <n>] [--screen <name>] [--size <w>x<h>]] [--version]\n       \
-         prism5-os --check <game> | --convert <game> [--out <file.zar>] [--threads N] [--gdeflate] | --prepare <game> [--threads N] [--tour] | --play <game>\n       \
+         prism5-os --check <game> | --convert <game> [--out <file.zar>] [--threads N] [--gdeflate] | --rearchive <game> [--out <file.zar>] [--threads N] | --prepare <game> [--threads N] [--tour] | --play <game>\n       \
          (<game>: a game folder, .zar archive or .pkg package; screens: home, options, confirm, settings, display, computer, saves, install, shaders, playing, convert)"
     );
     std::process::ExitCode::from(2)
@@ -71,7 +71,8 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::SUCCESS;
             }
             "--check" => return cli::check(&mut args),
-            "--convert" => return cli::convert(&mut args),
+            "--convert" => return cli::convert(&mut args, false),
+            "--rearchive" => return cli::convert(&mut args, true),
             "--prepare" => return cli::prepare(&mut args),
             "--play" => return cli::play(&mut args),
             "--windowed" => windowed = true,

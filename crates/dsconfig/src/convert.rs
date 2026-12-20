@@ -21,6 +21,10 @@ pub fn free_space(p: &Path) -> Option<u64> {
         d = d.parent()?;
         if d.as_os_str().is_empty() { d = Path::new("."); }
     }
+    if d.is_file() {
+        d = d.parent()?;
+        if d.as_os_str().is_empty() { d = Path::new("."); }
+    }
     os_free(d)
 }
 
@@ -48,6 +52,8 @@ pub enum Phase {
     Writing,
     /// Comparing the new archive with the source (the bytes compared so far, of all of them).
     Verifying,
+    /// A drive without hard links needs a copy of the original archive.
+    KeepingOriginal,
 }
 
 impl Phase {
@@ -55,6 +61,7 @@ impl Phase {
         match self {
             Phase::Writing => "Writing the .zar archive",
             Phase::Verifying => "Checking it against the original",
+            Phase::KeepingOriginal => "Keeping the original archive",
         }
     }
 }
@@ -197,10 +204,22 @@ pub fn rearchive(src: &Source, out: &Path, profile: zar::Profile, threads: usize
                 }
                 let mut input = std::fs::File::open(out)?;
                 let mut backup = std::fs::File::create_new(&original)?;
-                let copied = io::copy(&mut input, &mut backup).and_then(|n| {
-                    if n != before.len() { return Err(io::Error::other("original archive changed while keeping it")); }
+                let copied = (|| {
+                    use std::io::{Read, Write};
+                    let mut buf = vec![0u8; 8 << 20];
+                    let mut done = 0;
+                    loop {
+                        if !progress(Phase::KeepingOriginal, done, before.len()) {
+                            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+                        }
+                        let n = input.read(&mut buf)?;
+                        if n == 0 { break; }
+                        backup.write_all(&buf[..n])?;
+                        done += n as u64;
+                    }
+                    if done != before.len() { return Err(io::Error::other("original archive changed while keeping it")); }
                     backup.sync_all()
-                });
+                })();
                 drop(backup);
                 if let Err(e) = copied { let _ = std::fs::remove_file(&original); return Err(e); }
             }
@@ -356,6 +375,11 @@ mod tests {
             assert!(!zar::partial_path(&out).exists());
             assert!(!backup_path(&out).exists());
         }
+        let partial = zar::partial_path(&out);
+        std::fs::write(&partial, b"another writer").unwrap();
+        assert_eq!(rearchive(&source, &out, zar::Profile::preferred(), 2, &|_,_,_| true).err().unwrap().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&partial).unwrap(), b"another writer");
+        std::fs::remove_file(partial).unwrap();
         let made = rearchive(&source, &out, zar::Profile::preferred(), 2, &|_,_,_| true).unwrap();
         assert_eq!(std::fs::read(&made.original).unwrap(), old);
         let report = zar::inspect(&out).unwrap();

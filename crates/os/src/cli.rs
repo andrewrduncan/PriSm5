@@ -28,10 +28,10 @@ pub fn check(args: &mut impl Iterator<Item = String>) -> ExitCode {
 /// window (`dsconfig::convert`), beside the game unless `--out` says where; its progress printed.
 /// The game is checked first and the result printed. Exit 0 converted, 12 stopped (Ctrl+C; nothing
 /// kept), 1 failed, 2 usage.
-pub fn convert(args: &mut impl Iterator<Item = String>) -> ExitCode {
+pub fn convert(args: &mut impl Iterator<Item = String>, optimise: bool) -> ExitCode {
     use dsconfig::convert::{self as cv, Phase};
     let usage = || {
-        eprintln!("usage: prism5-os --convert <game folder or .pkg> [--out <file.zar>] [--threads N] [--gdeflate]");
+        eprintln!("usage: prism5-os --convert <folder or .pkg> [--out <file.zar>] [--threads N] [--gdeflate] | --rearchive <game> [--out <file.zar>] [--threads N]");
         ExitCode::from(2)
     };
     let (mut game, mut out, mut threads) = (None::<PathBuf>, None::<PathBuf>, cv::default_threads());
@@ -70,16 +70,28 @@ pub fn convert(args: &mut impl Iterator<Item = String>) -> ExitCode {
             }
         },
     };
-    if !cv::convertible(&src) {
+    if !optimise && !cv::convertible(&src) {
         eprintln!("This game is a .zar archive already.");
         return ExitCode::FAILURE;
     }
-    let out = out.unwrap_or_else(|| cv::zar_beside(src.path()));
+    let out = out.unwrap_or_else(|| if optimise && !cv::convertible(&src) { src.path().to_path_buf() } else { cv::zar_beside(src.path()) });
+    if optimise {
+        match dsconfig::zar::inspect_source(&src) {
+            Ok(l) => {
+                println!("Archive {:?}, profile {:?}, stored {} / zstd {} / GDeflate {}, up to {} temporary room", l.kind, l.profile, setup_core::gb(l.codecs.stored), setup_core::gb(l.codecs.zstd), setup_core::gb(l.codecs.gdeflate), setup_core::gb(l.temporary_bytes));
+                if l.matches_preferred && src.path().canonicalize().ok() == out.canonicalize().ok() {
+                    println!("Archive is up to date.");
+                    return ExitCode::SUCCESS;
+                }
+            }
+            Err(e) => { eprintln!("Cannot inspect archive: {e}"); return ExitCode::FAILURE; }
+        }
+    }
     println!("Converting {} ({}) into {} with {threads} threads.", src.display(), src.kind(), out.display());
     let stop = setup_core::shaders::stop_on_signals();
     let last = std::sync::Mutex::new((None::<Phase>, std::time::Instant::now()));
     let started = std::time::Instant::now();
-    let r = cv::convert_with_gdeflate(&src, &out, threads, gdeflate, &|phase, done, total| {
+    let progress = |phase: Phase, done: u64, total: u64| {
         let mut l = last.lock().unwrap();
         // (A line when a phase starts, then one every two seconds, and the last.)
         if l.0 != Some(phase) || l.1.elapsed().as_secs() >= 2 || done == total {
@@ -88,7 +100,15 @@ pub fn convert(args: &mut impl Iterator<Item = String>) -> ExitCode {
             *l = (Some(phase), std::time::Instant::now());
         }
         !stop.load(std::sync::atomic::Ordering::Relaxed)
-    });
+    };
+    let r = if optimise {
+        cv::rearchive(&src, &out, dsconfig::zar::Profile::preferred(), threads, &progress).map(|r| {
+            println!("Original retained at {}", r.original.display());
+            r.written
+        })
+    } else {
+        cv::convert_with_gdeflate(&src, &out, threads, gdeflate, &progress)
+    };
     match r {
         Ok(w) => {
             println!("Done in {:.0} s: {} ({} files, {} read, {} written), checked byte for byte against the original. The original was kept.", started.elapsed().as_secs_f64(), out.display(), w.files, setup_core::gb(w.bytes_in), setup_core::gb(w.bytes_out));
