@@ -39,10 +39,16 @@ pub fn set_dir(shaders: PathBuf) {
     let _ = DIR.set(shaders);
 }
 
-/// `DS_FIXED_ADDRS` asks for fixed addresses.
+/// Fixed addresses are asked for unless `DS_FIXED_ADDRS=0` (on since 2026-12-20: with them
+/// programs read what all lanes share by scalar loads, `rdna::translate`'s scalar reads).
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_FIXED_ADDRS").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("DS_FIXED_ADDRS").ok().as_deref() != Some("0"))
+}
+
+/// Whether the environment asks for them by name (their absence is then worth a warning).
+fn asked() -> bool {
+    std::env::var("DS_FIXED_ADDRS").is_ok_and(|v| v == "1")
 }
 
 pub fn set_replay(on: bool) {
@@ -138,12 +144,21 @@ fn init_inner() {
     }
     let mirror = super::resident::mirror_address();
     if !replay() || mirror == 0 {
-        crate::warn!("gpu: DS_FIXED_ADDRS: off ({})", if replay() { "no mirror" } else { "the device does not offer addresses asked for" });
+        let why = if replay() { "no mirror" } else { "the device does not offer addresses asked for" };
+        if asked() {
+            crate::warn!("gpu: DS_FIXED_ADDRS: off ({why})");
+        } else {
+            crate::info!("gpu: programs load their addresses ({why})");
+        }
         return;
     }
     let a = rdna::translate::FixedAddresses { zero: super::exec::zero_page_address(), table: super::pagetable::address(), mirror };
     if a.zero == 0 || a.table == 0 {
-        crate::warn!("gpu: DS_FIXED_ADDRS: off (no page table)");
+        if asked() {
+            crate::warn!("gpu: DS_FIXED_ADDRS: off (no page table)");
+        } else {
+            crate::info!("gpu: programs load their addresses (no page table)");
+        }
         return;
     }
     crate::info!("gpu: programs hold the addresses of the zero page {:#x}, the page table {:#x} and the mirror {:#x}", a.zero, a.table, a.mirror);

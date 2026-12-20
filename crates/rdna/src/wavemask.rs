@@ -1244,6 +1244,8 @@ mod tests {
         let cnd = opcode(VOP2, "v_cndmask_b32");
         let mac = 0x100 + opcode(VOP2, "v_mac_f32");
         let vop3 = |op: u32, vdst: u32| (0x35 << 26) | (op << 16) | vdst;
+        // (The plain analysis: native waves take a mask read by an instruction of the wave's.)
+        crate::translate::NATIVE_WAVES_HERE.with(|c| c.set(Some(false)));
         // v_cmp_lt_f32 s[0:1], v0, v1 (VOP3) ; v_cndmask_b32 v2, v0, v1, s[0:1] ;
         // v_mac_f32 v3, v0, v1 (VOP3, src2 field 0 = s0) ; s_endpgm
         let code = program(&[

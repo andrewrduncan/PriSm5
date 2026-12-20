@@ -987,10 +987,12 @@ pub fn native_waves() -> bool {
         return v;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_WAVES").ok().as_deref() == Some("1"))
+    // (On since 2026-12-20, with five more switches measured together on GTA VI, sgd / sgx:
+    // 0.85 of the GPU time per command in compute and draws alike. `DS_NATIVE_WAVES=0`: not.)
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_WAVES").ok().as_deref() != Some("0"))
 }
 
-/// Translation variable (`DS_UNDEF_REGS=1`; off by default): a compute program's VGPRs start
+/// Translation variable (on; `DS_UNDEF_REGS=0`: not): a compute program's VGPRs start
 /// without a value instead of zero. On the console they hold whatever ran before, so a program
 /// cannot mean anything by one it has not written; zeros made each a value the driver carries
 /// through every loop and select until the first real write. Part of every spec's hash.
@@ -999,7 +1001,7 @@ pub fn undef_regs() -> bool {
         return v;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_UNDEF_REGS").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_UNDEF_REGS").ok().as_deref() != Some("0"))
 }
 
 /// The parts of [`native_masks`] (`DS_NATIVE_MASKS_PARTS`, diagnosis; all by default): 1 every
@@ -1543,7 +1545,7 @@ pub fn fixed_addresses() -> Option<FixedAddresses> {
     FIXED_ADDRESSES.get().copied()
 }
 
-/// `DS_SCALAR_READS=1`: what a program only reads, through pointers, is said to be read only: the
+/// Scalar reads (on where the addresses are fixed; `DS_SCALAR_READS=0`: not): what a program only reads, through pointers, is said to be read only: the
 /// page table's entries, and the guest memory its scalar loads read ([`T::read_ptr`]). RADV reads
 /// at one address for all lanes by scalar loads only then; else by vector loads, whose results lie
 /// in vector registers, and with them all that is computed from them: the address of the next
@@ -1554,8 +1556,9 @@ fn scalar_reads() -> bool {
     if let Some(v) = tr_set_says(tr_set::SCALAR_READS) {
         return v && fixed_addresses().is_some();
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_SCALAR_READS").is_ok_and(|v| v == "1"))
+    // (On where the addresses are fixed, `DS_SCALAR_READS=0`: not; `=1` also without them.)
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| std::env::var("DS_SCALAR_READS").ok().map(|v| v == "1")).unwrap_or_else(|| fixed_addresses().is_some())
 }
 
 /// Whether long programs check the addresses they load from though the table's, the mirror's and the
@@ -1677,7 +1680,7 @@ pub fn watchdog_vgprs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_WATCHDOG_VGPRS").ok().as_deref() == Some("1"))
 }
-/// Translation variable (`DS_WATCHDOG_SGPRS=0`; kept by default): the loop watchdog's record
+/// Translation variable (`DS_WATCHDOG_SGPRS=1`: kept; not by default): the loop watchdog's record
 /// without the stopped invocation's SGPRs. They are stored at the end of the program, so each of
 /// the 108 is alive from its last write through every branch and loop after it: registers the
 /// program is done with fill the card's, and where lanes branch on their own each takes a VGPR and
@@ -1687,7 +1690,9 @@ pub fn watchdog_sgprs() -> bool {
         return !v;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_WATCHDOG_SGPRS").ok().as_deref() != Some("0"))
+    // (Off since 2026-12-20: `DS_WATCHDOG_SGPRS=1` for the record of a program the watchdog
+    // stops.)
+    *ON.get_or_init(|| std::env::var("DS_WATCHDOG_SGPRS").ok().as_deref() == Some("1"))
 }
 
 /// The first of the watchdog record's SGPR dwords.
@@ -10652,8 +10657,11 @@ pub(crate) mod tests {
             assert!(native_waves(), "the set comes back after a spec's hash");
         });
         assert_eq!(tr_set_now(), 0);
+        // (No set given: the switches' own defaults, which are not "every switch off" since
+        // 2026-12-20.)
         if std::env::vars().all(|(k, _)| !k.starts_with("DS_")) && !has_fixed_addresses() {
-            assert_eq!(h(0), seen[0]);
+            assert!(native_waves() && undef_regs() && !watchdog_sgprs() && !scalar_reads());
+            assert_ne!(h(0), seen[0]);
         }
     }
 
@@ -11981,6 +11989,8 @@ pub(crate) mod tests {
         assert!(!divergent_lane_ops(&code).is_empty());
         let plan = crate::analysis::analyze(&code, 0, 0);
         let mut spec = cs_spec([64, 1, 1]);
+        // (Without native waves: with them the single wave is a real one either way.)
+        NATIVE_WAVES_HERE.with(|c| c.set(Some(false)));
         let before = translate(&code, &plan, &spec).unwrap();
         assert!(before.lockstep && !asks_wave_subgroups(&before.spirv));
         spec.wave_sg64 = true;
