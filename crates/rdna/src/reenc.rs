@@ -61,6 +61,8 @@ pub struct Stats {
     pub sampler_shims: u32,
     /// Image accesses with a copied native-layout T#.
     pub tsharp_shims: u32,
+    /// BVH resource uses with guest-reserved host flags cleared.
+    pub bvh_shims: u32,
     /// Adjacent descriptor accesses using a copy that was already prepared.
     pub descriptor_reuses: u32,
     /// Immediate scalar compares expanded to SOPC (gfx12 removed SOPK compares).
@@ -427,6 +429,36 @@ fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>
     Ok(out)
 }
 
+fn is_bvh_use(i: &Inst) -> bool {
+    i.enc == Enc::Mimg && matches!(i.base_name(), Some("image_bvh_intersect_ray" | "image_bvh64_intersect_ray"))
+}
+
+/// PS5 QBVH nodes are read in place on newer RDNA. Only the resource bits
+/// reserved on the guest and repurposed on the host need clearing; the base,
+/// bounds, sort and return mode remain the guest's. Keep its descriptor intact.
+fn bvh_shim(i: &Inst, raw: &[u32], mut free: u128) -> Result<Vec<u32>, Refusal> {
+    use crate::asm::{Asm, Src::{I, L, S}};
+    let source = i.mimg_srsrc();
+    if raw.len() < 2 || source + 4 > OP_VCC_LO {
+        return Err(Refusal(format!("{:#x}: BVH descriptor exceeds general-purpose SGPRs", i.pc)));
+    }
+    let unavailable = || Refusal(format!("{:#x}: no scalar scratch registers for BVH descriptor", i.pc));
+    let descriptor = take_sgprs(&mut free, 4, 4).ok_or_else(unavailable)?;
+    let saved_scc = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
+    let mut a = Asm::new();
+    a.sop2("s_cselect_b32", saved_scc, I(1), I(0));
+    a.sop1("s_mov_b64", descriptor, S(source));
+    a.sop1("s_mov_b64", descriptor + 2, S(source + 2));
+    a.sop2("s_and_b32", descriptor + 1, S(descriptor + 1), L(!(7 << 20)));
+    a.sop2("s_and_b32", descriptor + 3, S(descriptor + 3), L(!(0x1f << 19)));
+    a.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
+    let mut out = a.words();
+    let mut inst = raw.to_vec();
+    inst[1] = (inst[1] & !(0x1f << 16)) | (descriptor as u32 / 4) << 16;
+    out.extend(inst);
+    Ok(out)
+}
+
 /// Adjacent MUBUF/MTBUF/MIMG instructions only read their scalar descriptors. If their
 /// complete conversion prefixes are identical, the second can use the first's
 /// copy. A control flow entry must execute its own prefix.
@@ -519,10 +551,14 @@ pub fn common_subset_with_image_uses(
     if image_uses.len() != images.len() || image_uses.keys().any(|pc| shim_uses.contains_key(pc)) {
         return Err(Refusal("duplicate image descriptor shim PC".into()));
     }
-    let scratch = if shims.is_empty() && samplers.is_empty() && images.is_empty() {
+    let bvh_pcs: Vec<_> = code.iter().filter(|i| is_bvh_use(i)).map(|i| i.pc).collect();
+    if bvh_pcs.iter().any(|pc| shim_uses.contains_key(pc) || sampler_uses.contains_key(pc) || image_uses.contains_key(pc)) {
+        return Err(Refusal("BVH resource cannot use an ordinary descriptor shim".into()));
+    }
+    let scratch = if shims.is_empty() && samplers.is_empty() && images.is_empty() && bvh_pcs.is_empty() {
         crate::HashMap::default()
     } else {
-        let mut pcs: Vec<_> = shim_uses.keys().chain(sampler_uses.keys()).chain(image_uses.keys()).copied().collect();
+        let mut pcs: Vec<_> = shim_uses.keys().chain(sampler_uses.keys()).chain(image_uses.keys()).copied().chain(bvh_pcs.iter().copied()).collect();
         pcs.sort_unstable();
         pcs.dedup();
         let masks = scratch_sgprs_before(&code, &pcs)?;
@@ -536,7 +572,7 @@ pub fn common_subset_with_image_uses(
     let static_jumps: crate::HashMap<u32, u32> = crate::pcflow::PcFlow::of(&code).map(|f| f.static_jumps.into_iter().collect()).unwrap_or_default();
     let wanted = |i: &Inst| {
         let name = i.base_name().unwrap_or("");
-        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name.starts_with("s_cmpk_") || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc) || image_uses.contains_key(&i.pc)
+        matches!(i.ext, Ext::Sdwa(_)) || is_bvh_use(i) || is_mul_add(name) || name.starts_with("s_cmpk_") || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc) || image_uses.contains_key(&i.pc)
     };
     if !code.iter().any(wanted) && !code.iter().any(crate::pcflow::is_pc_op) {
         st.out_insts = st.insts;
@@ -613,6 +649,16 @@ pub fn common_subset_with_image_uses(
         }
         let mut out: Vec<u32> = Vec::new();
         let mut n_out = 0u32;
+        if is_bvh_use(i) {
+            let mut rewritten = bvh_shim(i, &raw, scratch[&i.pc] & !reserved_sgprs)?;
+            let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
+            last_copy = Some(copy);
+            st.descriptor_reuses += reused as u32;
+            st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("BVH shim decode: {}", e.0)))?.len() as u32;
+            st.bvh_shims += 1;
+            chunks.push(rewritten);
+            continue;
+        }
         if let Some(&use_info) = shim_uses.get(&i.pc) {
             let mut rewritten = vsharp_shim(i, use_info, scratch[&i.pc] & !reserved_sgprs)?;
             let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
@@ -944,6 +990,30 @@ pub fn common_subset_with_image_uses(
 mod tests {
     fn common_ftz(words: &[u32], code_base: Option<u64>) -> Result<(Vec<u32>, Stats), Refusal> {
         common_subset_with(words, &Opts { code_base, float_mode: Some(0xc0), ..Opts::default() })
+    }
+
+    #[test]
+    fn bvh_copy_clears_only_guest_reserved_host_flags() {
+        let mut a = Asm::new();
+        a.vop1("v_mov_b32", 0, crate::asm::Src::I(5));
+        let mut words = a.words();
+        // image_bvh64_intersect_ray v[12:15], v[0:11], s[0:3]
+        words.extend([0xf19c_9f01, 0x0000_0c00]);
+        let mut a = Asm::new();
+        a.end();
+        words.extend(a.words());
+        let guest = vec![0x10000000, 0x80700000, 0xffff, 0x80f80000];
+        let (out, stats) = common_subset_with_vsharp_uses(&words, &Opts::default(), &[], 0xf).unwrap();
+        assert_eq!(stats.bvh_shims, 1);
+        let code = crate::decode_program(&out).unwrap();
+        let bvh = code.iter().find(|i| is_bvh_use(i)).unwrap();
+        let descriptor = bvh.mimg_srsrc() as usize;
+        assert_ne!(descriptor, 0);
+        let (original_s, original_v) = run_code(&crate::decode_program(&words).unwrap(), 16, 0, guest.clone());
+        let (s, v) = run_code(&code, 16, 0, guest.clone());
+        assert_eq!(&s[..4], &original_s[..4]);
+        assert_eq!(&s[descriptor..descriptor + 4], &[guest[0], guest[1] & !(7 << 20), guest[2], guest[3] & !(0x1f << 19)]);
+        assert_eq!(&v[12..16], &original_v[12..16]);
     }
 
     #[test]
