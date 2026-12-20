@@ -106,7 +106,7 @@ pub fn create(c: &Ctx, ci: &vk::ImageCreateInfo<'_>) -> Option<(vk::Image, Mem, 
 
 fn view_formats(format: crate::gpu::hal::Format) -> Vec<vk::Format> {
     crate::gpu::hal::Format::ALL.iter().copied()
-        .filter(|f| crate::gpu::images::view_compatible(format, *f) && *f != crate::gpu::hal::Format::X8_D24_UNORM_PACK32)
+        .filter(|f| crate::gpu::images::view_compatible(format, *f) && !f.is_compressed() && *f != crate::gpu::hal::Format::X8_D24_UNORM_PACK32)
         .map(crate::gpu::hal::vulkan::format).collect()
 }
 

@@ -5182,6 +5182,17 @@ impl Drop for Export {
 /// yet. The returned syncobj is signalled by the release barrier.
 #[cfg(target_os = "linux")]
 pub unsafe fn export(guest_va: u64) -> Option<Export> {
+    unsafe { export_with_span(guest_va, 0) }
+}
+
+/// As `export`, with the complete guest surface span from the routing owner's descriptor.
+/// Supplying the span allows detection of partial remaps when the cache has not seen a T#.
+///
+/// # Safety
+/// The same routing exclusion as `export` is required. `guest_span` must describe the guest
+/// surface's actual byte range, including its tiling padding, not the host allocation size.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_with_span(guest_va: u64, guest_span: u64) -> Option<Export> {
     use std::sync::atomic::Ordering;
     let c = super::vk::try_ctx()?;
     if !c.image_export || c.compute.is_some() || super::exec::DEVICE_LOST.load(Ordering::Relaxed) || super::vk::image_export::active() {
@@ -5214,7 +5225,7 @@ pub unsafe fn export(guest_va: u64) -> Option<Export> {
     let image = img.image;
     // A render target initially has no guest layout. Its first page is known; the
     // routing owner must exclude remaps of the rest until a full span is available.
-    let span = img.span.max(crate::mem::PAGE);
+    let span = img.span.max(guest_span).max(crate::mem::PAGE);
     if crate::mem::repaged_since(key.base, key.base.saturating_add(span), repage) { return None; }
     img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
     super::vk::image_export::set_active(true);
@@ -5230,14 +5241,23 @@ pub unsafe fn export(guest_va: u64) -> Option<Export> {
     Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, cache, key, image, span, repage, finished: false })
 }
 
+/// Outcome of a completed native write. In either case the external acquire is finished.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeWriteOutcome {
+    Current,
+    Discarded,
+}
+
 /// Return a leased image after native GPU work signals its queue timeline. The caller can
 /// release its import after this returns, and may resume translated recording only on success.
+/// `Discarded` means the guest mapping changed and the old cached backing was retired.
 #[cfg(target_os = "linux")]
-pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
+pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<NativeWriteOutcome, String> {
     lease.acquire(syncobj, point)?;
     if lease.mapping_changed() {
         lease.discard();
-        return Err("native image mapping was replaced; old backing discarded".into());
+        return Ok(NativeWriteOutcome::Discarded);
     }
     let im = lease.cache.as_mut().ok_or("image cache absent")?;
     let image = im.map.get_mut(&lease.key).filter(|img| img.mem.export_id() == Some(lease.backing.id)).ok_or("native image allocation no longer current")?;
@@ -5251,7 +5271,7 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
     gpu_images_changed(6);
     super::vk::image_export::note_native_write();
     lease.finished = true;
-    Ok(())
+    Ok(NativeWriteOutcome::Current)
 }
 
 #[cfg(target_os = "linux")]
@@ -5267,8 +5287,9 @@ impl Export {
         crate::mem::repaged_since(self.key.base, self.key.base.saturating_add(self.span), self.repage)
     }
 
-    /// Native completion and the Vulkan acquire have already passed. The old host copy can
-    /// be discarded normally if the title remapped its guest memory during the handoff.
+    /// Native completion and the Vulkan acquire's own fence have already passed. The old
+    /// host copy can be discarded using the cache's normal accounting and retirement path.
+    /// `drop_image` and `bury_images` already run under IMAGES in the eviction path.
     fn discard(&mut self) {
         if let Some(im) = self.cache.as_mut() {
             if let Some((img, _, _)) = im.drop_image(&self.key) {
@@ -13880,17 +13901,19 @@ mod export_lease_tests {
         // The ready timeline stands in for a completed native submission; no native draw here.
         let completion = lease.ready.0.try_clone().unwrap();
         let point = lease.ready.1;
-        native_wrote(lease, completion, point).unwrap();
+        assert_eq!(native_wrote(lease, completion, point).unwrap(), NativeWriteOutcome::Current);
         assert!(IMAGES.try_lock().is_some());
         assert!(!super::super::vk::image_export::active());
         // A remap of the leased address retires the old copy after native completion,
         // without stopping the device or leaving the old image in the cache.
-        let lease = unsafe { export(base) }.unwrap();
+        let lease = unsafe { export_with_span(base, 4 * crate::mem::PAGE) }.unwrap();
         let completion = lease.ready.0.try_clone().unwrap();
         let point = lease.ready.1;
-        ::platform::guestmem::repaged(base, crate::mem::PAGE);
-        assert!(native_wrote(lease, completion, point).is_err());
+        ::platform::guestmem::repaged(base + crate::mem::PAGE, crate::mem::PAGE);
+        assert_eq!(native_wrote(lease, completion, point).unwrap(), NativeWriteOutcome::Discarded);
         assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!super::super::vk::image_export::active());
+        assert!(IMAGES.try_lock().is_some());
         assert!(unsafe { export(base) }.is_none());
     }
 
