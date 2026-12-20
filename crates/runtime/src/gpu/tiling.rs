@@ -857,6 +857,27 @@ impl Layout {
 mod tests {
     use super::*;
 
+    /// TILING_PROBE=<raw> [TILING_PROBE_WH=1024x512]: a host GPU's render of uvec2(gl_FragCoord.xy) into an
+    /// RG32_UINT image in swizzle mode 27 (g1/tri.c coord). Counts the elements whose guest offset holds
+    /// their own coordinates: equal layouts give all of them.
+    #[test]
+    #[ignore = "needs a host render (g1/tri.c coord)"]
+    fn host_mode27_probe() {
+        let raw = std::fs::read(std::env::var("TILING_PROBE").unwrap()).unwrap();
+        let wh = std::env::var("TILING_PROBE_WH").unwrap_or("1024x512".into());
+        let (w, h) = wh.split_once('x').map(|(a, b)| (a.parse::<u32>().unwrap(), b.parse::<u32>().unwrap())).unwrap();
+        let l = layout(27, 3, w, h, 1, false).unwrap();
+        let (mut ok, mut first_bad) = (0u64, None);
+        for y in 0..h {
+            for x in 0..w {
+                let o = l.offset(0, 0, x, y) as usize;
+                let got = (u32::from_le_bytes(raw[o..o + 4].try_into().unwrap()), u32::from_le_bytes(raw[o + 4..o + 8].try_into().unwrap()));
+                if got == (x, y) { ok += 1 } else { first_bad.get_or_insert((x, y, got)); }
+            }
+        }
+        eprintln!("mode 27 probe (pipes_log2 {}): {ok} of {} elements match; first mismatch {first_bad:?}", pipes_log2(), w * h);
+    }
+
     #[test]
     fn fast_detile_matches_offsets() {
         // Every swizzle mode, element size and mip (tails included), and an
