@@ -275,10 +275,10 @@ fn host_vsharp_format(guest: u8) -> Option<u32> {
     })
 }
 
-/// Identify a MUBUF descriptor user (true for formatted operations). Cache-control
+/// Identify a buffer descriptor user (true for formatted operations). Cache-control
 /// instructions and other encodings have no V# conversion in this pass.
 fn vsharp_user(i: &Inst) -> Result<Option<bool>, Refusal> {
-    if i.enc != Enc::Mubuf {
+    if !matches!(i.enc, Enc::Mubuf | Enc::Mtbuf) {
         return Ok(None);
     }
     let name = i.base_name().unwrap_or("");
@@ -287,6 +287,16 @@ fn vsharp_user(i: &Inst) -> Result<Option<bool>, Refusal> {
     }
     if bits(i.w1, 23, 1) != 0 {
         return Err(Refusal(format!("{:#x}: V# status-return form is not supported", i.pc)));
+    }
+    if i.enc == Enc::Mtbuf {
+        if !(name.starts_with("tbuffer_load_format_") || name.starts_with("tbuffer_store_format_")) ||
+            host_vsharp_format(i.mtbuf_format() as u8).is_none()
+        {
+            return Err(Refusal(format!("{:#x}: unsupported typed-buffer instruction format", i.pc)));
+        }
+        // Keep a valid, converted descriptor format too. The MTBUF instruction
+        // supplies its own data format, which the host encoder maps separately.
+        return Ok(Some(true));
     }
     if name.starts_with("buffer_load_format_") || name.starts_with("buffer_store_format_") {
         Ok(Some(true))
@@ -297,7 +307,7 @@ fn vsharp_user(i: &Inst) -> Result<Option<bool>, Refusal> {
     }
 }
 
-/// Select plain MUBUF conversions from proven descriptor snapshots, indexed by
+/// Select plain buffer conversions from proven descriptor snapshots, indexed by
 /// `Plan::resources`. The caller establishes that the flags and format in each
 /// snapshot hold at every dynamic use, including after any GPU writes. Base and
 /// count are never baked into the shader. Other resource encoding classes need
@@ -309,10 +319,10 @@ pub fn plain_vsharp_uses(
     for i in code {
         let Some(formatted) = vsharp_user(i)? else { continue };
         let Some(&(resource, _)) = plan.inst_res.get(&i.pc) else {
-            return Err(Refusal(format!("{:#x}: MUBUF use has no descriptor provenance", i.pc)));
+            return Err(Refusal(format!("{:#x}: buffer use has no descriptor provenance", i.pc)));
         };
         let Some(r) = plan.resources.get(resource) else {
-            return Err(Refusal(format!("{:#x}: MUBUF descriptor index is outside the plan", i.pc)));
+            return Err(Refusal(format!("{:#x}: buffer descriptor index is outside the plan", i.pc)));
         };
         if r.kind != crate::analysis::ResKind::Buffer || r.runtime || r.picked {
             return Err(Refusal(format!("{:#x}: V# is not a single provable buffer resource", i.pc)));
@@ -339,7 +349,7 @@ fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>
     use crate::asm::Asm;
     use crate::asm::Src::{I, L, S};
     let Some(formatted) = vsharp_user(i)? else {
-        return Err(Refusal(format!("{:#x}: instruction has no MUBUF descriptor to convert", i.pc)));
+        return Err(Refusal(format!("{:#x}: instruction has no buffer descriptor to convert", i.pc)));
     };
     let host_format = if !formatted {
         if use_info.guest_format.is_some_and(|format| format >= 128) {
@@ -392,7 +402,7 @@ fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128) -> Result<Vec<u32>
     Ok(out)
 }
 
-/// Adjacent MUBUF/MIMG instructions only read their scalar descriptors. If their
+/// Adjacent MUBUF/MTBUF/MIMG instructions only read their scalar descriptors. If their
 /// complete conversion prefixes are identical, the second can use the first's
 /// copy. A control flow entry must execute its own prefix.
 fn reuse_descriptor_copy(
@@ -431,7 +441,7 @@ pub struct VsharpUse {
     pub guest_format: Option<u8>,
 }
 
-/// Re-encode a standalone compute program for gfx11/12 and convert V#s at selected MUBUF
+/// Re-encode a standalone compute program for gfx11/12 and convert V#s at selected buffer
 /// use PCs. The caller proves each descriptor is a plain buffer, without cache/address
 /// swizzle or ADD_TID. Formatted uses require a proved guest format with a host equivalent.
 /// The shader copies the guest descriptor before converting it to host layout, preserving
@@ -1109,6 +1119,36 @@ mod tests {
         let (out, st) = common_subset_with_vsharp_uses(&a.words(), &Opts::default(), &plain_vsharp_uses(&code, &plan, &words).unwrap(), 0xff).unwrap();
         assert!(crate::decode_program(&out).is_ok());
         assert_eq!(st.vsharp_shims, 2);
+    }
+
+    #[test]
+    fn mtbuf_keeps_explicit_format_and_converts_valid_descriptor() {
+        use crate::asm::Src::I;
+        let mut a = Asm::new();
+        a.mtbuf("tbuffer_load_format_xyzw", 1, 0, 0, I(0), 0, true, false, 56);
+        a.end();
+        let words = a.words();
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze_opts(&code, 4, 0, false, false);
+        let resource = plan.inst_res[&0].0;
+        let mut snapshots = vec![None; plan.resources.len()];
+        let guest = crate::conformance::raw_buffer(0x1000, 64);
+        snapshots[resource] = Some(guest);
+        let uses = plain_vsharp_uses(&code, &plan, &snapshots).unwrap();
+        assert_eq!(uses[0].guest_format, Some(22));
+        let (out, stats) = common_subset_with_vsharp_uses(&words, &Opts::default(), &uses, 0xf).unwrap();
+        assert_eq!(stats.vsharp_shims, 1);
+        let code = crate::decode_program(&out).unwrap();
+        let ins = code.iter().find(|i| i.enc == Enc::Mtbuf).unwrap();
+        assert_eq!(ins.mtbuf_format(), 56);
+        assert_ne!(ins.buf_srsrc(), 0);
+        assert_eq!(ins.w0, words[0]);
+        assert_eq!(ins.w1 & !(0x1f << 16), words[1] & !(0x1f << 16));
+        let mut invalid = guest;
+        invalid[3] &= !(0x7f << 12);
+        snapshots[resource] = Some(invalid);
+        let code = crate::decode_program(&words).unwrap();
+        assert!(plain_vsharp_uses(&code, &plan, &snapshots).is_err());
     }
 
     #[test]
