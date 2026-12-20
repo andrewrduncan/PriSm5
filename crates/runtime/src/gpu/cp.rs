@@ -3229,6 +3229,12 @@ impl Cp {
             op::COND_EXEC => Some("COND_EXEC"),
             // (COND_INDIRECT_BUFFER, sceAgcCbBranch's form: a branch on memory, as `pop::BRANCH`.)
             op::INDIRECT_BUFFER if n >= 13 => Some("branch"),
+            // (Past a label wait at depth 1, a chained buffer is followed: it replaces the rest of
+            // the region, `Flow::Chain`, and a drop rewinds by buffer and region as across buffers,
+            // `past_wait_settle`. GTA VI's segments end in one: after REWINDs passed, 252 of 490
+            // stretches stopped there after 1.8 commands, rw1. Calls still stop. `DS_HELD_CHAIN=0`:
+            // every indirect buffer stops.)
+            op::INDIRECT_BUFFER if self.past_wait.is_some() && self.past.is_none() && self.depth == 1 && n >= 3 && p(2) & (1 << 20) != 0 && held_chain() => None,
             op::INDIRECT_BUFFER if self.past.is_some() || self.past_wait.is_some() => Some("indirect buffer"),
             _ => None,
         }
@@ -5316,7 +5322,7 @@ impl Cp {
                 let op = (unsafe { rd32(at) } >> 8) & 0xFF;
                 // The packets from the wait to the stop (same buffer only).
                 let mut seq = Vec::new();
-                if w.sub == self.sub_index && w.buf == self.cur_buf && w.at < at && at - w.at < 4096 {
+                if w.sub == self.sub_index && w.buf == self.cur_buf && w.region == self.region && w.at < at && at - w.at < 4096 {
                     let mut c = w.at;
                     while c < at && seq.len() < 24 && valid(c, 4) {
                         let h = unsafe { rd32(c) };
@@ -10004,4 +10010,11 @@ fn float_mode_census(cp: &Cp, stage: &'static str, rsrc1: u32) {
 fn held_rewind() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_HELD_REWIND").ok().as_deref() != Some("0"))
+}
+
+/// A chained indirect buffer is followed in a stretch past a label wait (`Cp::held_refuses`;
+/// `DS_HELD_CHAIN=0`: it stops the stretch, as before 2026-12-20).
+fn held_chain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HELD_CHAIN").ok().as_deref() != Some("0"))
 }
