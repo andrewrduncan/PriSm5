@@ -70,6 +70,40 @@ pub fn guest_buffer(buffer: u64, registered_size: impl Fn() -> Option<(u32, u32)
     pixels(vec![0u8; (w * h * 4) as usize], w, h);
 }
 
+/// Captured display pixels, with the backend format kept private until conversion on the
+/// screenshot writer thread.
+pub(crate) struct DisplayReadback {
+    raw: Vec<u8>,
+    format: hal::Format,
+    width: u32,
+    height: u32,
+}
+
+impl DisplayReadback {
+    pub(crate) fn rgba8(self, hdr: bool) -> Result<(Vec<u8>, u32, u32), String> {
+        let Self { raw, format, width, height } = self;
+        // HDR10 as the display shows it; other buffers opaque, since display alpha is not shown.
+        let rgba = if hdr { super::images::hdr10_to_srgb8(format, &raw) } else { None }.or_else(|| {
+            super::images::to_rgba8(format, &raw).map(|mut v| {
+                v.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+                v
+            })
+        });
+        rgba.map(|rgba| (rgba, width, height)).ok_or_else(|| format!("no RGBA8 conversion for {format:?}"))
+    }
+}
+
+pub(crate) fn read_guest_buffer(buffer: u64, registered_size: impl FnOnce() -> Option<(u32, u32)>) -> Result<DisplayReadback, String> {
+    if !ready() || !super::exec::enabled() {
+        return Err("GPU execution is off (DS_GPU=1 renders frames)".into());
+    }
+    super::images::with(|im| {
+        let (image, format, width, height) = im.rendered_at(buffer, registered_size()).ok_or("nothing was rendered to the buffer")?;
+        let raw = im.read_back(image, format, width, height)?;
+        Ok(DisplayReadback { raw, format, width, height })
+    })
+}
+
 /// Where a `sw`x`sh` frame goes in a `dw`x`dh` target: (x, y, width, height), as large as fits
 /// with its aspect kept, centred; the whole target when the aspects differ by under 1%.
 pub fn fit(sw: u32, sh: u32, dw: u32, dh: u32) -> (u32, u32, u32, u32) {
