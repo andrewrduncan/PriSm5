@@ -22,6 +22,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -38,7 +39,10 @@ unsigned emit_program(Program* program, std::vector<uint32_t>& code,
                       std::vector<struct aco_symbol>* symbols, bool append_endpgm);
 } // namespace aco
 
+enum class LiftStage { Compute, Pixel, Primitive };
+
 struct LiftIn {
+   LiftStage stage = LiftStage::Compute;
    std::string target;
    std::string listing;
    bool keep_waits = false;
@@ -603,7 +607,13 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
    info.wave_size = wave_size;
    ac_shader_config config = {};
    std::unique_ptr<Program> program(new Program);
-   init_program(program.get(), compute_cs, &info, &options, &config);
+   const Stage stage = in.stage == LiftStage::Pixel ? fragment_fs :
+                       in.stage == LiftStage::Primitive ? vertex_ngg : compute_cs;
+   if (in.compute_abi && in.stage != LiftStage::Compute)
+      die("compute entry ABI cannot be used for a graphics shader");
+   if (in.stage != LiftStage::Compute && gfx < GFX11)
+      die("graphics lift requires gfx11 or newer");
+   init_program(program.get(), stage, &info, &options, &config);
    program->workgroup_size = UINT_MAX;
    calc_min_waves(program.get());
    program->debug.func = nullptr;
@@ -731,6 +741,84 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       code.insert(code.begin(), prologue.begin(), prologue.end());
    }
 
+   // GFX11+ interpolation loads one vertex parameter per lane. Expand
+   // EXEC to whole quads for the load and interpolation, then restore the
+   // exact guest mask before writing its destination. The temporary result
+   // must not overwrite registers in lanes disabled by the guest instruction.
+   if (in.stage == LiftStage::Pixel && gfx >= GFX11 &&
+       std::any_of(code.begin(), code.end(), [](const Line& l) { return l.mn.rfind("v_interp_", 0) == 0; })) {
+      std::array<bool, 102> used_s{};
+      std::fill(used_s.begin(), used_s.begin() + 32, true);
+      unsigned highest_v = 0;
+      std::regex registers(R"(\b([sv])(?:\[([0-9]+):([0-9]+)\]|([0-9]+)\b))");
+      auto mark = [&](char kind, unsigned lo, unsigned hi) {
+         if (kind == 'v') highest_v = std::max(highest_v, hi + 1);
+         else for (unsigned r = lo; r <= hi && r < used_s.size(); ++r) used_s[r] = true;
+      };
+      for (const Line& line : code) {
+         if (line.mn.rfind("s_movrel", 0) == 0 || line.mn.rfind("v_movrel", 0) == 0 ||
+             line.mn.rfind("s_set_gpr_idx", 0) == 0)
+            die("interpolation requires provably unused registers");
+         for (const auto& token : line.ops) {
+            for (std::sregex_iterator it(token.begin(), token.end(), registers), end; it != end; ++it) {
+               const auto& m = *it;
+               unsigned lo = std::stoul(m[2].matched ? m[2].str() : m[4].str());
+               unsigned hi = m[3].matched ? std::stoul(m[3].str()) : lo;
+               mark(m[1].str()[0], lo, hi);
+            }
+         }
+      }
+      if (highest_v > 254)
+         die("interpolation requires two unused VGPRs");
+      unsigned save = used_s.size();
+      for (unsigned i = 32; i + 1 < used_s.size(); i += 2) {
+         if (!used_s[i] && !used_s[i + 1]) { save = i; used_s[i] = used_s[i + 1] = true; break; }
+      }
+      auto spare = std::find(used_s.begin() + 32, used_s.end(), false);
+      if (save == used_s.size() || spare == used_s.end())
+         die("interpolation requires unused SGPRs for EXEC and SCC");
+      std::string saved_scc = "s" + std::to_string(spare - used_s.begin());
+      std::string saved_exec = wave_size == 32 ? "s" + std::to_string(save) :
+         "s[" + std::to_string(save) + ":" + std::to_string(save + 1) + "]";
+      std::string exec_name = wave_size == 32 ? "exec_lo" : "exec";
+      std::string bits = wave_size == 32 ? "b32" : "b64";
+      std::string param = "v" + std::to_string(highest_v);
+      std::string result = "v" + std::to_string(highest_v + 1);
+      std::vector<Line> lowered;
+      for (const Line& line : code) {
+         if (line.mn.rfind("v_interp_", 0) != 0) { lowered.push_back(line); continue; }
+         if (line.ops.size() != 3 || !line.mods.empty())
+            die("unsupported interpolation form " + line.mn);
+         bool mov = line.mn.rfind("v_interp_mov_f32", 0) == 0;
+         bool p1 = line.mn.rfind("v_interp_p1_f32", 0) == 0;
+         bool p2 = line.mn.rfind("v_interp_p2_f32", 0) == 0;
+         if (!mov && !p1 && !p2)
+            die("unsupported interpolation type " + line.mn);
+         auto emit = [&](std::string mn, std::vector<std::string> ops, std::vector<std::string> mods = {}) {
+            lowered.push_back(Line{{}, std::move(mn), std::move(ops), std::move(mods)});
+         };
+         size_t first = lowered.size();
+         emit("s_mov_" + bits, {saved_exec, exec_name});
+         emit("s_cselect_b32", {saved_scc, "1", "0"});
+         emit("s_wqm_" + bits, {exec_name, exec_name});
+         emit("lds_param_load", {param, line.ops[2]});
+         if (mov) {
+            unsigned vertex = line.ops[1] == "p0" ? 0 : line.ops[1] == "p10" ? 1 : line.ops[1] == "p20" ? 2 : 3;
+            if (vertex == 3) die("unknown interpolation vertex " + line.ops[1]);
+            std::string v = std::to_string(vertex);
+            emit("v_mov_b32_dpp", {result, param}, {"quad_perm:["+v+","+v+","+v+","+v+"]", "row_mask:0xf", "bank_mask:0xf"});
+         } else {
+            emit(p1 ? "v_interp_p10_f32_inreg" : "v_interp_p2_f32_inreg",
+                 {result, param, line.ops[1], p1 ? param : line.ops[0]});
+         }
+         emit("s_mov_" + bits, {exec_name, saved_exec});
+         emit("v_mov_b32_e32", {line.ops[0], result});
+         emit("s_cmp_lg_u32", {saved_scc, "0"});
+         lowered[first].labels = line.labels;
+      }
+      code = std::move(lowered);
+   }
+
    // For BVH repacking, no named register in the program may overlap copies.
    // Relative VGPR arrays have no named bound, so scattered repacks refuse them.
    unsigned guest_vgprs = 0;
@@ -811,6 +899,82 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             }
             continue;
          }
+         if (l.mn == "exp") {
+            if (in.stage == LiftStage::Compute || l.ops.size() != 4)
+               die("invalid graphics export form");
+            std::istringstream first(l.ops[0]);
+            std::string target, source;
+            first >> target >> source;
+            if (source.empty())
+               die("missing first export operand");
+            unsigned dest;
+            if (target == "null")
+               dest = gfx >= GFX11 ? 0 : 9;
+            else if (target == "mrtz")
+               dest = 8;
+            else if (target == "prim")
+               dest = 20;
+            else if (target.rfind("mrt", 0) == 0 || target.rfind("pos", 0) == 0 ||
+                     target.rfind("param", 0) == 0) {
+               const bool param = target.rfind("param", 0) == 0;
+               const bool pos = target.rfind("pos", 0) == 0;
+               int64_t index;
+               if (!parse_int(target.substr(param ? 5 : 3), &index) || index < 0 ||
+                   index > (param ? 31 : pos ? 3 : 7))
+                  die("invalid export target " + target);
+               if (param && gfx >= GFX11)
+                  die("NGG parameter export requires attribute-ring lowering");
+               dest = (param ? 32 : pos ? 12 : 0) + index;
+            } else {
+               die("unknown export target " + target);
+            }
+            if ((in.stage == LiftStage::Pixel && dest > 9) ||
+                (in.stage == LiftStage::Primitive && dest < 12))
+               die("export target does not belong to the shader stage");
+            std::array<std::string, 4> names = {source, l.ops[1], l.ops[2], l.ops[3]};
+            bool done = false, compressed = false, vm = false;
+            for (const std::string& mod : l.mods) {
+               if (mod == "done") done = true;
+               else if (mod == "compr") compressed = true;
+               else if (mod == "vm") vm = true;
+               else die("unknown guest export modifier " + mod);
+            }
+            if (compressed && dest > 8)
+               die("compressed non-pixel export");
+            // LLVM prints a compressed pair twice. On GFX11+ the packed
+            // pair lives in one export operand and the pair's mask is one bit.
+            if (compressed && gfx >= GFX11) {
+               if (names[0] != names[1] || names[2] != names[3])
+                  die("partial compressed export pair is unsupported");
+               names = {names[0], names[2], "off", "off"};
+               compressed = false;
+            }
+            Instruction* exp = create_instruction(aco_opcode::exp, Format::EXP, 4, 0);
+            unsigned mask = 0;
+            for (unsigned channel = 0; channel < 4; ++channel) {
+               if (names[channel] == "off") {
+                  exp->operands[channel] = Operand(v1);
+               } else {
+                  Mods mods;
+                  exp->operands[channel] = operand(names[channel], 4, &mods);
+                  if (exp->operands[channel].isConstant() ||
+                      exp->operands[channel].physReg() < 256)
+                     die("export operand is not a VGPR");
+                  mask |= 1 << channel;
+               }
+            }
+            exp->exp().dest = dest;
+            exp->exp().enabled_mask = mask;
+            exp->exp().done = done;
+            exp->exp().compressed = compressed;
+            exp->exp().valid_mask = vm;
+            if (in.stage == LiftStage::Pixel)
+               program->has_color_exports = true;
+            if (done && (in.stage == LiftStage::Pixel || (dest >= 12 && dest <= 15)))
+               block.kind |= block_kind_export_end;
+            block.instructions.emplace_back(exp);
+            continue;
+         }
          if (is_branch(l.mn)) {
             auto t = label_block.find(l.ops.at(0));
             if (t == label_block.end())
@@ -843,6 +1007,26 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             fmt = (Format)((uint32_t)fmt | (uint32_t)Format::DPP16);
          instr_class cls = instr_info.classes[(int)op];
          (void)cls;
+         if (fmt == Format::LDSDIR) {
+            if (in.stage != LiftStage::Pixel || l.mn != "lds_param_load" || l.ops.size() != 2)
+               die("unsupported LDS parameter load form");
+            unsigned attr;
+            char component, trailing;
+            if (sscanf(l.ops[1].c_str(), "attr%u.%c%c", &attr, &component, &trailing) != 2 || attr >= 64)
+               die("invalid interpolation attribute " + l.ops[1]);
+            const char* channels = "xyzw";
+            const char* channel = strchr(channels, component);
+            if (!channel) die("invalid interpolation channel");
+            Instruction* load = create_instruction(op, Format::LDSDIR, 1, 1);
+            load->operands[0] = Operand(m0, s1);
+            load->definitions[0] = definition(l.ops[0]);
+            load->ldsdir().attr = attr;
+            load->ldsdir().attr_chan = channel - channels;
+            load->ldsdir().wait_vdst = 0;
+            load->ldsdir().wait_vsrc = 0;
+            block.instructions.emplace_back(load);
+            continue;
+         }
          if (fmt == Format::SMEM) {
             /* s_load_dwordxN sdst, sbase, offset   |   s_buffer_load sdst, srsrc, soffset|imm [offset:N] */
             bool has_def = l.mn.find("load") != std::string::npos;
@@ -1105,8 +1289,14 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          if (fmt == Format::SOPP) {
             /* s_nop N, s_inst_prefetch/s_set_inst_prefetch_distance, s_sleep ... */
             int64_t v = 0;
-            if (!l.ops.empty())
-               parse_int(l.ops[0], &v);
+            if (!l.ops.empty()) {
+               if (in.stage == LiftStage::Primitive && op == aco_opcode::s_sendmsg &&
+                   l.ops[0] == "sendmsg(MSG_GS_ALLOC_REQ)") {
+                  v = sendmsg_gs_alloc_req;
+               } else if (!parse_int(l.ops[0], &v) && in.stage != LiftStage::Compute) {
+                  die("unknown graphics SOPP operand " + l.ops[0]);
+               }
+            }
             if (op == aco_opcode::s_inst_prefetch)
                continue;
             bld.sopp(op, (uint32_t)v);
@@ -1360,6 +1550,11 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       if ((block.kind & block_kind_loop_latch) && !(block.kind & block_kind_loop_header))
          block.kind &= ~block_kind_loop_latch;
    }
+   if (in.stage == LiftStage::Primitive &&
+       std::none_of(program->blocks.begin(), program->blocks.end(), [](const Block& block) {
+          return block.kind & block_kind_export_end;
+       }))
+      die("NGG shader lacks a completed position export");
    unsigned exec_size = emit_program(program.get(), result.code, nullptr, false);
    result.vgprs = max_v;
    result.sgprs = program->config->num_sgprs;
@@ -1426,7 +1621,7 @@ main(int argc, char** argv)
 {
    try {
       if (argc < 4)
-         die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX] [--wave-size=32|64]");
+         die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX] [--wave-size=32|64] [--stage=cs|ps|ngg]");
       LiftIn in;
       in.target = argv[1];
       in.print_ir = getenv("ACO_LIFT_PRINT") != nullptr;
@@ -1435,6 +1630,12 @@ main(int argc, char** argv)
             in.keep_waits = true;
          else if (!strcmp(argv[i], "--no-delay-alu"))
             in.delay_alu = false;
+         else if (!strcmp(argv[i], "--stage=ps"))
+            in.stage = LiftStage::Pixel;
+         else if (!strcmp(argv[i], "--stage=ngg"))
+            in.stage = LiftStage::Primitive;
+         else if (!strcmp(argv[i], "--stage=cs"))
+            in.stage = LiftStage::Compute;
          else if (!strcmp(argv[i], "--wave-size=32"))
             in.wave_size = 32;
          else if (!strcmp(argv[i], "--wave-size=64"))
