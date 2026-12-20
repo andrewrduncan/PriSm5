@@ -666,7 +666,9 @@ mod tests {
             }
             for lane in 0..count {
                 let length = 3 + (lane * 73 + count * 19) % 256;
-                let code = (0..LENGTH_BASE.len()).rev().find(|&c| LENGTH_BASE[c] <= length).unwrap();
+                let code = if length >= 258 { 28 } else {
+                    (0..28).rev().find(|&c| LENGTH_BASE[c] <= length).unwrap()
+                };
                 w.symbol(lane, &lit, code + 257, length - LENGTH_BASE[code], LENGTH_EXTRA[code]);
                 let distance = lane + 1;
                 for _ in 0..length {
