@@ -30,6 +30,31 @@ pub fn lookup(addr: u32) -> Option<Map> {
 /// `Err` for a register the table does not know. Lost bits (guest fields the host register lacks)
 /// are returned with the write so the caller can count or refuse them.
 pub fn convert(addr: u32, value: u32) -> Result<Option<Write>, Unknown> {
+    let w = fields(addr, value)?;
+    Ok(match addr {
+        // VGT_SHADER_STAGES_EN: a guest NGG pipeline without GS (PRIMGEN_EN, ES_EN and GS_EN 0) runs
+        // its vertex shader as the host's real ES; gfx11 wants MAX_PRIMGRP_IN_WAVE 2 (as RADV sets).
+        // DeS draw 8917: guest 0x02002000 -> host 0x02012010 (run byte-exact, 38410313).
+        0x28b54 => w.map(|mut w| {
+            let primgen = w.value & (1 << 13) != 0;
+            if primgen && w.value & (3 << 3 | 1 << 5) == 0 {
+                w.value |= 2 << 3;
+            }
+            if w.value & (15 << 15) == 0 {
+                w.value |= 2 << 15;
+            }
+            w
+        }),
+        // GE_CNTL: gfx11 keeps the subgroup sizes and the EOI break in bits 0..19 under new names
+        // (PRIMS/VERTS_PER_SUBGRP) and adds PRIM_GRP_SIZE (bits 21..29), 252 for NGG as RADV sets.
+        // DeS: guest 0x8040 -> host 0x1f808040.
+        0x3096c => Some(Write { addr, value: (value & 0xf_ffff) | 252 << 21, lost: value & !0xf_ffff }),
+        _ => w,
+    })
+}
+
+/// The table's conversion of one guest register, before the semantic overrides of `convert`.
+fn fields(addr: u32, value: u32) -> Result<Option<Write>, Unknown> {
     Ok(match lookup(addr).ok_or(Unknown(addr))? {
         Map::Copy => Some(Write { addr, value, lost: 0 }),
         Map::Moved(host) => Some(Write { addr: host, value, lost: 0 }),
@@ -79,6 +104,11 @@ mod tests {
         assert_eq!(w, Write { addr: 0x28c70, value: 0x0c | 7 << 8 | 1 << 17, lost: 0 });
         assert_eq!(convert(0x28c70, 1 << 14).unwrap().unwrap().lost, 1 << 14); // COMPRESSION
         assert_eq!(convert(0xb120, 5), Ok(None));
+        // Draw 8917's NGG state, guest -> host as run byte-exact.
+        assert_eq!(convert(0x28b54, 0x02002000).unwrap().unwrap(), Write { addr: 0x28b54, value: 0x02012010, lost: 0 });
+        assert_eq!(convert(0x3096c, 0x8040).unwrap().unwrap(), Write { addr: 0x3096c, value: 0x1f808040, lost: 0 });
+        assert_eq!(convert(0x287fc, 0x40).unwrap().unwrap().value, 0x40);
+        assert_eq!(convert(0x28a44, 0x10020040), Ok(None)); // VGT_GS_ONCHIP_CNTL: host takes GE_MAX_OUTPUT_PER_SUBGROUP
         assert_eq!(convert(0x1234, 5), Err(Unknown(0x1234)));
         assert_eq!(lookup(0xb120), Some(Map::Drop)); // SPI_SHADER_PGM_LO_VS: gfx11 has no VS stage
         assert_eq!(lookup(0x1234), None);

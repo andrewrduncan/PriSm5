@@ -70,6 +70,11 @@ def main():
                     else:
                         lost |= ((1 << w) - 1) << a
                         lost_names.append(n)
+                # Guest bits no guest field covers are lost too (never moved silently).
+                covered = 0
+                for a, b in gf.values():
+                    covered |= ((1 << (b - a + 1)) - 1) << a
+                lost |= 0xffffffff & ~covered
                 # Merge adjacent unshifted moves into runs.
                 runs = []
                 for a, h, w in moves:
