@@ -2240,22 +2240,35 @@ pub(crate) fn translation_corpus(out: &std::path::Path) -> i32 {
     };
     let t0 = std::time::Instant::now();
     let mut lines: Vec<String> = Vec::new();
-    let (compute, _) = learned_work();
-    for (h, code, specs) in &compute {
+    let hashes: Vec<u64> = learned(|m| m.keys().copied().collect());
+    for h in hashes {
+        let Some(code) = code_of(h) else {
+            lines.push(format!("c {h:016x} - ERR:no_code"));
+            continue;
+        };
+        let specs = keyed_learned_specs(h, &code);
+        if specs.is_empty() {
+            lines.push(format!("c {h:016x} - ERR:no_spec"));
+        }
         for s in specs {
-            lines.push(format!("c {h:016x} {:016x} {}", fnv(&format!("{s:?}")), tr(code, *h, s.clone())));
+            lines.push(format!("c {h:016x} {:016x} {}", fnv(&format!("{s:?}")), tr(&code, h, s)));
         }
     }
     let n_compute = lines.len();
     let recipes: Vec<GfxRecipe> = gfx_learned(|g| g.recipes.iter().map(|e| e.1.clone()).collect());
     for r in &recipes {
-        let Some(vs_code) = code_of(r.vs) else { continue };
+        let recipe_digest = fnv(&format_gfx(r));
+        let Some(vs_code) = code_of(r.vs) else {
+            lines.push(format!("g {:016x} {:016x} {recipe_digest:016x} ERR:no_vs_code -", r.vs, r.ps));
+            continue;
+        };
         let ps_code = if r.ps == 0 { None } else { code_of(r.ps) };
         if r.ps != 0 && ps_code.is_none() {
+            lines.push(format!("g {:016x} {:016x} {recipe_digest:016x} - ERR:no_ps_code", r.vs, r.ps));
             continue;
         }
         let Some((vs_spec, ps_spec)) = gfx_specs(r, 0, 0) else {
-            lines.push(format!("g {:016x} {:016x} - ERR:no_spec -", r.vs, r.ps));
+            lines.push(format!("g {:016x} {:016x} {recipe_digest:016x} ERR:no_spec -", r.vs, r.ps));
             continue;
         };
         let digest = fnv(&format!("{vs_spec:?}|{ps_spec:?}|{:?}", r.state));
@@ -2269,6 +2282,10 @@ pub(crate) fn translation_corpus(out: &std::path::Path) -> i32 {
     lines.sort_unstable();
     lines.dedup();
     let errors = lines.iter().filter(|l| l.contains("ERR:")).count();
+    if lines.is_empty() || errors == lines.len() {
+        crate::error!("translation corpus: no successful translations");
+        return 1;
+    }
     let mut text = lines.join("\n");
     text.push('\n');
     if let Err(e) = std::fs::write(out, text) {

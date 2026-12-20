@@ -23,23 +23,38 @@ cmd=${1:?usage: golden.sh tierA|collect|band|compare ...}; shift
 tierA() {
     local bin=${1:?prism5} app=${2:?game folder} out=${3:?out dir} corpus=${4:-}
     mkdir -p "$out"
+    for f in corpus.txt conformance.txt dispatch.txt dispatch-run errors.txt tierA.complete; do
+        if [ -e "$out/$f" ]; then echo "Use a fresh tier A output directory: $out/$f" >&2; return 1; fi
+    done
     local run=(nice -n 19 "$bin" --app "$app")
     if [ -n "$corpus" ] && [ -x "$corpus/run.sh" ]; then
         # (A corpus with its own runner, overhaul/M0/corpus/dispatch: it prints the memory hashes;
         # it takes the GPU lock itself, so before ours.)
-        "$corpus/run.sh" "$bin" "$out/dispatch-run" >"$out/dispatch.log" 2>&1 || echo "dispatch corpus: exit $?" >>"$out/errors.txt"
-        grep -E '^[0-9a-f]{64}|sha256|[0-9a-f]{64}' "$out/dispatch.log" | sed -E 's/^\[[ 0-9.]+\]\[[^]]*\] //' >"$out/dispatch.txt" || true
+        if [ "${GPU_LOCKED:-0}" = 1 ]; then echo "Dispatch runner requires its own GPU lock" >&2; return 1; fi
+        "$corpus/run.sh" "$bin" "$out/dispatch-run" >"$out/dispatch.log" 2>&1
+        test -s "$out/dispatch-run"
+        if grep -qvE '^[^[:space:]]+ [0-9a-f]{64}$' "$out/dispatch-run"; then
+            echo "Dispatch runner reported an invalid result" >&2; return 1
+        fi
+        sort "$out/dispatch-run" >"$out/dispatch.txt"
     fi
     if [ "${GPU_LOCKED:-0}" != 1 ]; then exec 9>/data/games/gpu.lock; flock 9; fi
-    "${run[@]}" --translation-corpus "$out/corpus.txt" >"$out/corpus.log" 2>&1 || echo "translation corpus: exit $?" >>"$out/errors.txt"
-    "${run[@]}" --conformance >"$out/conformance.log" 2>&1 || echo "conformance: exit $?" >>"$out/errors.txt"
+    "${run[@]}" --translation-corpus "$out/corpus.txt" >"$out/corpus.log" 2>&1
+    grep -qE '^[cg] ' "$out/corpus.txt"
+    "${run[@]}" --conformance >"$out/conformance.log" 2>&1
     # (Result lines only, without times.)
-    grep -E '(PASS|FAIL|pass|fail|mismatch|ok)' "$out/conformance.log" | sed -E 's/^\[[ 0-9.]+\]\[[^]]*\] //; s/[0-9.]+ ?(ms|us|s)\b/T/g' | sort >"$out/conformance.txt" || true
+    grep -E '^(PASS |FAIL |conformance: [0-9]+ of [0-9]+ cases pass)' "$out/conformance.log" | sort >"$out/conformance.txt"
+    grep -q '^PASS ' "$out/conformance.txt"
     if [ -n "$corpus" ] && [ ! -x "$corpus/run.sh" ]; then
-        "${run[@]}" --run-dispatch "$corpus" >"$out/dispatch.log" 2>&1 || echo "run-dispatch: exit $?" >>"$out/errors.txt"
+        if [ -n "$(find "$corpus" -name '*.out*' -type f -print -quit)" ]; then
+            echo "Dispatch corpus contains stale output files: $corpus" >&2; return 1
+        fi
+        "${run[@]}" --run-dispatch "$corpus" >"$out/dispatch.log" 2>&1
         # (Output buffers' hashes per request, as rundispatch writes them beside each request.)
         find "$corpus" -name '*.out*' -type f -print0 | sort -z | xargs -0r sha256sum | sed "s#$corpus/##" >"$out/dispatch.txt"
+        test -s "$out/dispatch.txt"
     fi
+    if [ -n "$corpus" ]; then echo 'dispatch checked' >"$out/tierA.complete"; else echo 'dispatch pending' >"$out/tierA.complete"; fi
     echo "tier A done: $out"; ls -l "$out"
 }
 
@@ -104,10 +119,18 @@ band() {
     python3 - "$@" <<'PY'
 import sys
 vals = {}
+if len(sys.argv) < 4:
+    sys.exit("at least three baseline samples are required")
 for f in sys.argv[1:]:
+    seen = set()
     for line in open(f):
         k, v = line.split()
+        if k in seen:
+            sys.exit(f"duplicate counter {k} in {f}")
+        seen.add(k)
         vals.setdefault(k, []).append(float(v))
+if not vals or any(len(v) != len(sys.argv) - 1 for v in vals.values()):
+    sys.exit("baseline samples have missing counters")
 for k in sorted(vals):
     v = vals[k]
     print(f"{k} {min(v):.6g} {max(v):.6g} {len(v)}")
@@ -115,27 +138,37 @@ PY
 }
 
 compare() {
-    local g=${1:?golden dir} n=${2:?new dir} bad=0
-    for f in corpus.txt conformance.txt dispatch.txt tests.txt; do
-        [ -f "$g/$f" ] || continue
-        if [ ! -f "$n/$f" ]; then echo "MISSING $f"; bad=1; continue; fi
-        if ! cmp -s "$g/$f" "$n/$f"; then
-            echo "DIFF $f: $(diff "$g/$f" "$n/$f" | grep -c '^[<>]') lines"; diff "$g/$f" "$n/$f" | head -20; bad=1
-        else
-            echo "same $f ($(wc -l <"$g/$f") lines)"
-        fi
-    done
+    local g=${1:?golden dir} n=${2:?new dir} bad=0 checked=0
+    if [ -s "$g/errors.txt" ] || [ -s "$n/errors.txt" ]; then echo "Tier A recorded errors"; bad=1; fi
+    if [ -e "$g/corpus.txt" ] || [ -e "$g/conformance.txt" ] || [ -e "$g/tierA.complete" ]; then
+        local files=(tierA.complete corpus.txt conformance.txt tests.txt)
+        if [ -e "$g/dispatch.txt" ] || [ -e "$n/dispatch.txt" ]; then files+=(dispatch.txt); fi
+        for f in "${files[@]}"; do
+            checked=1
+            if [ ! -s "$g/$f" ] || [ ! -s "$n/$f" ]; then echo "MISSING OR EMPTY $f"; bad=1; continue; fi
+            if ! cmp -s "$g/$f" "$n/$f"; then
+                echo "DIFF $f"; diff "$g/$f" "$n/$f" | head -20 || true; bad=1
+            else
+                echo "same $f ($(wc -l <"$g/$f") lines)"
+            fi
+        done
+    fi
     for b in "$g"/band-*.txt; do
         [ -f "$b" ] || continue
         local t=${b##*/band-}; t=${t%.txt}
+        local samples=0
         for c in "$n"/counters-"$t"*.txt; do
             [ -f "$c" ] || continue
+            samples=$((samples + 1))
+            checked=1
             python3 - "$b" "$c" "${GOLDEN_WIDEN:-0.10}" <<'PY' || bad=1
 import sys
 band = {l.split()[0]: tuple(map(float, l.split()[1:3])) for l in open(sys.argv[1])}
 w = float(sys.argv[3]); out = 0
-for line in open(sys.argv[2]):
-    k, v = line.split(); v = float(v)
+sample = {k: float(v) for k, v in (line.split() for line in open(sys.argv[2]))}
+if not band or set(band) - set(sample):
+    sys.exit(f"empty band or missing counters: {sorted(set(band) - set(sample))}")
+for k, v in sample.items():
     if k not in band: continue
     lo, hi = band[k]; pad = max(w * max(abs(lo), abs(hi)), 2.0 if k.endswith('_per_kflip') else 0.0)
     if k in ('recovered_faults', 'kernel_io_retries'): continue  # (informational)
@@ -145,7 +178,9 @@ for line in open(sys.argv[2]):
 sys.exit(out)
 PY
         done
+        if [ "$samples" = 0 ]; then echo "MISSING counters for $t"; bad=1; fi
     done
+    if [ "$checked" = 0 ]; then echo "No golden checks found"; bad=1; fi
     [ $bad = 0 ] && echo "golden: PASS" || { echo "golden: FAIL"; exit 1; }
 }
 
