@@ -87,6 +87,22 @@ const SENTINEL: u8 = 0xAB;
 
 static SHADOW: Mutex<Option<Shadow>> = Mutex::new(None);
 
+/// A replacement refused by the caller before `replace` (logged per reason, first 4 then
+/// powers of two); false, the translated draw runs.
+pub fn early(why: &'static str) -> bool {
+    static N: Mutex<Option<std::collections::HashMap<&'static str, u64>>> = Mutex::new(None);
+    let n = {
+        let mut g = N.lock();
+        let c = g.get_or_insert_with(Default::default).entry(why).or_insert(0);
+        *c += 1;
+        *c
+    };
+    if n <= 4 || n.is_power_of_two() {
+        crate::info!("native gfx replace: translated instead ({n}x): {why}");
+    }
+    false
+}
+
 /// The CP thread's whole replacement path (flush or seal, bookkeeping, native draw and
 /// handback): its mean every 1000 replacements.
 pub fn note_path(t: Duration, queued: bool, ok: bool) {
@@ -591,7 +607,22 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         for (v, &slot) in lease.sampled_views.iter().zip(&d.sample_slots) {
             let (b, imported) = (&lease.sampled_backings[v.backing], &sampled[v.backing]);
             let view = graphics::RadvImageView { descriptor: &v.descriptor, allocation_descriptor: &v.allocation_descriptor, va: imported.va, size: b.size, alignment: b.alignment };
-            let t = graphics::relocate_radv_image_view(gfx, view).ok_or_else(|| format!("table slot {slot}: RADV view descriptor not relocatable"))?;
+            let t = match b.modifier {
+                // DMA_BUF colour images (sampled render targets): NATIVE's calibrated classes. A
+                // linear plane must be tightly pitched: its width times 8 already meets RADV's
+                // 256-byte pitch alignment (width % 32 == 0) and the allocation holds less than
+                // one row more than width x 8 x height, so no padded pitch fits.
+                Some(modifier) => {
+                    let w = |i: usize| u32::from_le_bytes(v.allocation_descriptor[i * 4..i * 4 + 4].try_into().unwrap());
+                    let (tw, th) = (((w(1) >> 30) | ((w(2) & 0xfff) << 2)) as u64 + 1, ((w(2) >> 14) & 0x3fff) as u64 + 1);
+                    if modifier == 0 && !(tw % 32 == 0 && b.size >= tw * 8 * th && b.size < tw * 8 * (th + 1)) {
+                        return Err(format!("table slot {slot}: linear {tw}x{th} backing of {} bytes is not tightly pitched", b.size));
+                    }
+                    graphics::relocate_gfx11_sampled_radv_colour_modifier_view(gfx, view, modifier)
+                }
+                None => graphics::relocate_radv_image_view(gfx, view),
+            }
+            .ok_or_else(|| format!("table slot {slot}: RADV view descriptor not relocatable (modifier {:?})", b.modifier))?;
             sh.table.write(slot as u64 * 32, &t.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
         }
         // Depth: RADV's OPAQUE_FD depth image, plain 64KB_Z_X (the BO's own tiling metadata

@@ -8085,26 +8085,26 @@ impl Cp {
                     };
                     let depth_surface = if d.depth_target.is_some() { super::exec::draw::depth_surface(self) } else { None };
                     if d.depth_target.is_some() && depth_surface.is_none() {
-                        return false;
+                        return crate::native_vm::gfx_shadow::early("no depth surface");
                     }
                     let t_path = std::time::Instant::now();
-                    let Some(e) = self.exec.as_mut() else { return false };
+                    let Some(e) = self.exec.as_mut() else { return crate::native_vm::gfx_shadow::early("no translated executor") };
                     d.queued = if crate::native_vm::gfx_shadow::queued_wanted() { e.seal_for_native() } else { None };
                     if d.queued.is_none() {
                         e.flush();
                     }
-                    let Some(s) = surface else { return false };
+                    let Some(s) = surface else { return crate::native_vm::gfx_shadow::early("no colour surface") };
                     // (MEM's entry: the ordinary target bookkeeping without the TLS memo.)
-                    let Ok(t) = super::images::prepare_native_dcc_target(&s) else { return false };
+                    let Ok(t) = super::images::prepare_native_dcc_target(&s) else { return crate::native_vm::gfx_shadow::early("colour target bookkeeping failed") };
                     e.claim_meta(t.key, s.meta, s.clear);
                     d.meta_idle = e.meta_idle(s.meta) || s.meta == 0;
                     // The depth target's own bookkeeping, as the translated draw does it; its
                     // HTILE claim must be idle too (the native draw writes no HTILE).
                     if let Some(z) = depth_surface {
-                        let Ok(t) = super::images::prepare_native_dcc_target(&z) else { return false };
+                        let Ok(t) = super::images::prepare_native_dcc_target(&z) else { return crate::native_vm::gfx_shadow::early("depth target bookkeeping failed") };
                         e.claim_meta(t.key, z.meta, z.clear);
                         if z.meta != 0 && !e.meta_idle(z.meta) {
-                            return false;
+                            return crate::native_vm::gfx_shadow::early("depth HTILE claim not idle");
                         }
                     }
                     let queued = d.queued.is_some();
