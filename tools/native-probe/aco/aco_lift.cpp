@@ -516,10 +516,22 @@ main(int argc, char** argv)
          if (fmt == Format::SMEM) {
             /* s_load_dwordxN sdst, sbase, offset   |   s_buffer_load sdst, srsrc, soffset|imm [offset:N] */
             bool has_def = l.mn.find("load") != std::string::npos;
+            if (!has_def || l.ops.size() < 2 || l.ops.size() > 3)
+               die("unsupported SMEM form " + l.mn); // stores/maintenance need their own semantics
             unsigned imm = 0;
-            for (auto& m : l.mods)
+            unsigned cache = 0;
+            for (auto& m : l.mods) {
                if (m.rfind("offset:", 0) == 0)
                   imm = strtoul(m.c_str() + 7, nullptr, 0);
+               else if (m == "glc")
+                  cache |= ac_glc;
+               else if (m == "dlc")
+                  cache |= ac_dlc;
+               else
+                  die("unsupported SMEM modifier " + m);
+            }
+            if (gfx >= GFX12 && cache)
+               die("guest SMEM cache flags need gfx12 scope conversion");
             Mods mm;
             std::vector<Operand> ops;
             ops.push_back(operand(l.ops[1], 8, &mm));
@@ -538,14 +550,14 @@ main(int argc, char** argv)
             if (has_def)
                in->definitions[0] = definition(l.ops[0]);
             in->smem().sync = memory_sync_info(storage_buffer, semantic_none);
-            for (auto& m : l.mods)
-               if (m == "glc")
-                  in->smem().cache.value |= ac_glc;
+            in->smem().cache.value |= cache;
             block.instructions.emplace_back(in);
             continue;
          }
          if (fmt == Format::MIMG) {
             /* image_*: vdata, vaddr, srsrc [, ssamp]  dmask:N dim:SQ_RSRC_IMG_* [unorm glc dlc a16 d16 r128 tfe lwe] */
+            if (l.ops.size() < 3 || l.ops.size() > 4)
+               die("unsupported image operand form " + l.mn);
             bool store = l.mn.rfind("image_store", 0) == 0;
             bool atomic = instr_info.is_atomic[(int)op];
             bool glc = false;
@@ -583,11 +595,11 @@ main(int argc, char** argv)
                   mi.dim = d;
                } else if (m == "unorm")
                   mi.unrm = true;
-               else if (m == "glc")
+               else if (m == "glc" && gfx < GFX12)
                   mi.cache.value |= ac_glc;
-               else if (m == "dlc")
+               else if (m == "dlc" && gfx < GFX12)
                   mi.cache.value |= ac_dlc;
-               else if (m == "slc")
+               else if (m == "slc" && gfx < GFX12)
                   mi.cache.value |= ac_slc;
                else if (m == "a16")
                   mi.a16 = true;
@@ -646,20 +658,31 @@ main(int argc, char** argv)
          }
          if (fmt == Format::MUBUF) {
             /* vdata, vaddr|off, srsrc, soffset [idxen offen offset:N glc slc dlc] */
+            if (l.ops.size() != 4)
+               die("unsupported MUBUF operand form " + l.mn);
             bool load = l.mn.find("load") != std::string::npos;
             bool atomic = instr_info.is_atomic[(int)op];
             bool glc = false, idxen = false, offen = false;
-            unsigned offset = 0;
+            unsigned offset = 0, cache = 0;
             for (auto& m : l.mods) {
-               if (m == "glc")
+               if (m == "glc") {
                   glc = true;
+                  cache |= ac_glc;
+               } else if (m == "slc")
+                  cache |= ac_slc;
+               else if (m == "dlc")
+                  cache |= ac_dlc;
                else if (m == "idxen")
                   idxen = true;
                else if (m == "offen")
                   offen = true;
                else if (m.rfind("offset:", 0) == 0)
                   offset = strtoul(m.c_str() + 7, nullptr, 0);
+               else
+                  die("unsupported MUBUF modifier " + m);
             }
+            if (gfx >= GFX12 && cache)
+               die("guest MUBUF cache flags need gfx12 scope conversion");
             bool def = load || (atomic && glc);
             Mods mm;
             Instruction* in = create_instruction(op, Format::MUBUF, load ? 3 : 4, def ? 1 : 0);
@@ -675,8 +698,7 @@ main(int argc, char** argv)
             mb.idxen = idxen;
             mb.offen = offen;
             mb.sync = memory_sync_info(storage_buffer, atomic ? semantic_atomicrmw : semantic_none);
-            if (glc)
-               mb.cache.value |= ac_glc;
+            mb.cache.value |= cache;
             block.instructions.emplace_back(in);
             continue;
          }
@@ -828,6 +850,41 @@ main(int argc, char** argv)
       std::sort(blk.linear_preds.begin(), blk.linear_preds.end());
       std::sort(blk.logical_preds.begin(), blk.logical_preds.end());
    }
+   /* ACO's wait/NOP/delay passes require a structured layout loop stack.
+    * Admit natural contiguous intervals with one latch and no external entry
+    * into the body. A loop exit marker at latch+1 makes the passes revisit
+    * backedge hazards. More complicated guest CFGs need canonicalization. */
+   std::map<unsigned, unsigned> loops;
+   for (const Block& blk : program->blocks) {
+      for (unsigned succ : blk.linear_succs) {
+         if (succ > blk.index)
+            continue;
+         if (!loops.emplace(succ, blk.index).second)
+            die("CFG loop has multiple backedges; canonicalization required");
+      }
+   }
+   for (auto h = loops.begin(); h != loops.end(); ++h) {
+      unsigned first = h->first, last = h->second;
+      if (last + 1 >= nblocks)
+         die("CFG loop has no layout exit block");
+      if (program->blocks[last + 1].kind & (block_kind_loop_header | block_kind_loop_exit))
+         die("CFG loop exit overlaps another loop boundary");
+      for (auto nested = std::next(h); nested != loops.end() && nested->first <= last; ++nested)
+         if (nested->second >= last)
+            die("CFG loop intervals cross or share a latch");
+      for (unsigned b = first; b <= last; ++b) {
+         Block& blk = program->blocks[b];
+         if (b != first && std::any_of(blk.linear_preds.begin(), blk.linear_preds.end(),
+                                       [&](unsigned pred) { return pred < first || pred > last; }))
+            die("CFG loop has an external entry into its body");
+         for (unsigned succ : blk.linear_succs)
+            if (succ < first)
+               die("CFG loop exits backward; canonicalization required");
+         ++blk.loop_nest_depth;
+      }
+      program->blocks[last + 1].kind |= block_kind_loop_exit;
+   }
+
    /* max VGPR / SGPR for the config */
    unsigned max_v = 0;
    for (Block& blk : program->blocks)
