@@ -14233,7 +14233,7 @@ mod export_lease_tests {
         assert!(unsafe { export(base) }.is_none());
     }
 
-    fn make_native_sample_fixture(base: u64, format: u32, ty: u32, dim: u32, depth: u32, mode: u32) -> Tsharp {
+    fn make_native_sample_fixture(base: u64, format: u16, ty: u32, dim: u32, depth: u32, mode: u32) -> Tsharp {
         let mut t = Tsharp::decode(&[0; 8]);
         t.base = base;
         t.format = format;
