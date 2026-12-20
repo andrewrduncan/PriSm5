@@ -740,6 +740,56 @@ main(int argc, char** argv)
             block.instructions.emplace_back(in);
             continue;
          }
+         if (fmt == Format::GLOBAL) {
+            /* Ordinary non-atomic global load/store: VADDR is either a full
+             * 64-bit vector address (SADDR off) or a 32-bit vector offset plus
+             * a scalar 64-bit base. Scratch and LDS forms have separate ABIs. */
+            bool load = l.mn.rfind("global_load_", 0) == 0;
+            bool store = l.mn.rfind("global_store_", 0) == 0;
+            if ((!load && !store) || l.ops.size() != 3 || l.mn.find("_d16") != std::string::npos ||
+                l.mn.find("_lds") != std::string::npos)
+               die("unsupported GLOBAL operand form " + l.mn);
+            bool saddr_off = l.ops[2] == "off" || l.ops[2] == "null";
+            RegTok vaddr, saddr, data;
+            if (!parse_reg(l.ops[load ? 1 : 0], &vaddr) || !vaddr.vgpr ||
+                vaddr.dwords != (saddr_off ? 2u : 1u) ||
+                (!saddr_off && (!parse_reg(l.ops[2], &saddr) || saddr.vgpr || saddr.dwords != 2)) ||
+                !parse_reg(l.ops[load ? 0 : 1], &data) || !data.vgpr)
+               die("unsupported GLOBAL registers: " + l.mn);
+            int64_t offset = 0;
+            unsigned cache = 0;
+            for (const auto& m : l.mods) {
+               if (m == "glc")
+                  cache |= ac_glc;
+               else if (m == "slc")
+                  cache |= ac_slc;
+               else if (m == "dlc")
+                  cache |= ac_dlc;
+               else if (m.rfind("offset:", 0) == 0 && parse_int(m.substr(7), &offset)) {
+                  if (offset < -2048 || offset > 2047)
+                     die("GLOBAL offset outside guest immediate field");
+               } else {
+                  die("unsupported GLOBAL modifier " + m);
+               }
+            }
+            if (gfx >= GFX12 && cache)
+               die("guest GLOBAL cache flags need gfx12 scope conversion");
+            Instruction* in = create_instruction(op, Format::GLOBAL, load ? 2 : 3, load ? 1 : 0);
+            in->operands[0] = Operand(vaddr.reg, rc_of(vaddr));
+            in->operands[1] = saddr_off ? Operand(s2) : Operand(saddr.reg, rc_of(saddr));
+            if (load)
+               in->definitions[0] = Definition(data.reg, rc_of(data));
+            else
+               in->operands[2] = Operand(data.reg, rc_of(data));
+            FLAT_instruction& global = in->flatlike();
+            global.offset = offset;
+            global.cache.value |= cache;
+            global.sync = memory_sync_info(storage_buffer, semantic_none);
+            block.instructions.emplace_back(in);
+            continue;
+         }
+         if (fmt == Format::FLAT || fmt == Format::SCRATCH)
+            die("unsupported flat or scratch address form " + l.mn);
          if (fmt == Format::SOPP) {
             /* s_nop N, s_inst_prefetch/s_set_inst_prefetch_distance, s_sleep ... */
             int64_t v = 0;
