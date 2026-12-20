@@ -65,3 +65,62 @@ pub fn prepare_cached(
     })?;
     Ok(PreparedGraphics { program, key, source, prepare_us, lookup_or_lift_us })
 }
+
+
+// The graphics shadow currently uses two fixed executable slots. Code is
+// published under the owning queue's lock, after prior work retired.
+#[derive(Default)]
+pub struct CodeSlots {
+    words: [Vec<u32>; 2],
+    generation: u64,
+    submitted: u64,
+}
+
+impl CodeSlots {
+    /// Record exact contents, returning whether the CPU must rewrite the slot.
+    /// The first placement has never been fetched and needs no I$ invalidate.
+    pub fn update(&mut self, slot: usize, words: &[u32]) -> bool {
+        let previous = &mut self.words[slot];
+        if previous == words {
+            return false;
+        }
+        if !previous.is_empty() {
+            self.generation = self.generation.checked_add(1).expect("code generation overflow");
+        }
+        previous.clear();
+        previous.extend_from_slice(words);
+        true
+    }
+
+    pub fn instruction_invalidate(&self) -> bool {
+        self.generation != self.submitted
+    }
+
+    /// A successfully submitted IB contains any required invalidation. A
+    /// refused draw or failed submission leaves it pending for the next IB.
+    pub fn submitted(&mut self) {
+        self.submitted = self.generation;
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::CodeSlots;
+
+    #[test]
+    fn reused_code_requires_invalidate_until_submitted() {
+        let mut slots = CodeSlots::default();
+        assert!(slots.update(0, &[1, 2]));
+        assert!(slots.update(1, &[3, 4]));
+        assert!(!slots.instruction_invalidate());
+        assert!(!slots.update(0, &[1, 2]));
+        assert!(slots.update(0, &[5]));
+        assert!(slots.instruction_invalidate());
+        assert!(!slots.update(0, &[5]));
+        assert!(slots.instruction_invalidate());
+        slots.submitted();
+        assert!(!slots.instruction_invalidate());
+        assert!(slots.update(1, &[3, 4, 6]));
+        assert!(slots.instruction_invalidate());
+    }
+}
