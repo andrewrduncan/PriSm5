@@ -2022,10 +2022,10 @@ fn wake_label(addr: u64, bytes: u8) {
     if ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll(addr as *const core::ffi::c_void) };
+    unsafe { ::platform::address_wait::wake_all(addr as *const core::ffi::c_void) };
     if bytes >= 8 {
         // A 32-bit wait on its upper half.
-        unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll((addr + 4) as *const core::ffi::c_void) };
+        unsafe { ::platform::address_wait::wake_all((addr + 4) as *const core::ffi::c_void) };
     }
 }
 
@@ -9459,7 +9459,7 @@ impl Cp {
                     break;
                 }
                 WAKE_SLEEPS.fetch_add(1, Ordering::Relaxed);
-                unsafe { crate::platform::os::Win32::System::Threading::WaitOnAddress(a as *const core::ffi::c_void, &seen as *const u64 as *const core::ffi::c_void, if wide { 8 } else { 4 }, 1) };
+                unsafe { ::platform::address_wait::wait(a as *const core::ffi::c_void, &seen as *const u64 as *const core::ffi::c_void, if wide { 8 } else { 4 }, 1) };
             } else if spins < yields {
                 std::thread::yield_now();
             } else {

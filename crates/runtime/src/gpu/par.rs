@@ -234,13 +234,13 @@ pub struct Run {
 
 /// Sleeps while `word` is `seen` (at most `ms`): false when the time ran out.
 fn sleep_on(word: &AtomicU32, seen: u32, ms: u32) -> bool {
-    unsafe { crate::platform::os::Win32::System::Threading::WaitOnAddress(word as *const AtomicU32 as *const core::ffi::c_void, &seen as *const u32 as *const core::ffi::c_void, 4, ms) != 0 }
+    unsafe { ::platform::address_wait::wait(word as *const AtomicU32 as *const core::ffi::c_void, &seen as *const u32 as *const core::ffi::c_void, 4, ms) }
 }
 
 /// Moves `word` and wakes its sleepers (`sleep_on`).
 fn wake_on(word: &AtomicU32) {
     word.fetch_add(1, Ordering::AcqRel);
-    unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll(word as *const AtomicU32 as *const core::ffi::c_void) };
+    unsafe { ::platform::address_wait::wake_all(word as *const AtomicU32 as *const core::ffi::c_void) };
 }
 
 /// The graphics queue's parallel run last handed to its workers (`announce`).
@@ -381,7 +381,7 @@ impl Run {
                 if ready() {
                     break;
                 }
-                sleep_on(&self.gates[i], seen, crate::platform::os::Win32::System::Threading::INFINITE);
+                sleep_on(&self.gates[i], seen, ::platform::address_wait::INFINITE);
             }
         } else if !ready() {
             let mut g = self.lock.lock();
@@ -622,7 +622,7 @@ impl Pool {
     /// Wakes the idle workers to the runs given them (`Worker::give`).
     pub fn wake(&self) {
         self.wake.fetch_add(1, Ordering::AcqRel);
-        unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll(Arc::as_ptr(&self.wake) as *const core::ffi::c_void) };
+        unsafe { ::platform::address_wait::wake_all(Arc::as_ptr(&self.wake) as *const core::ffi::c_void) };
     }
 
     /// Worker `i` of the command processor `name` (started on first use);
@@ -713,11 +713,11 @@ fn run_worker<G>(w: &Worker, name: &str, compute: bool, enter: impl Fn(u64, usiz
                 IDLE[k][1].fetch_add(1, Ordering::Relaxed);
             }
             unsafe {
-                crate::platform::os::Win32::System::Threading::WaitOnAddress(
+                ::platform::address_wait::wait(
                     Arc::as_ptr(&w.wake) as *const core::ffi::c_void,
                     &seen as *const u64 as *const core::ffi::c_void,
                     8,
-                    crate::platform::os::Win32::System::Threading::INFINITE,
+                    ::platform::address_wait::INFINITE,
                 )
             };
             IDLE[k][0].fetch_add(1, Ordering::Relaxed);
