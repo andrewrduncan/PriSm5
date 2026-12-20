@@ -902,6 +902,32 @@ struct Draw8917 {
 #[test]
 #[ignore = "GPU: run on the EVO under the GPU lock"]
 fn gfx_des_draw_8917() {
+    des_draw_8917("000000000000000000000000000000000000000000000000", [0; 8]);
+}
+
+/// Draw 8917 with every vertex's colour attribute 0x80402010 (8_8_8_8_UNORM: 16, 32, 64, 128 / 255),
+/// the same for all six vertices, so interpolation gives it exactly: the PS multiplies RGB by the
+/// constant 1.0 and exports RGBA as f16 with round-toward-zero (v_cvt_pk_rtz_f16_f32). Exercises the
+/// lifted attribute-ring store and the PS interpolation, which the captured zero colour does not.
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_des_draw_8917_colour() {
+    let half = |v: f32| f16_rtz(v).to_le_bytes();
+    let c = [16f32, 32.0, 64.0, 128.0].map(|x| x / 255.0);
+    let want: Vec<u8> = c.iter().flat_map(|&v| half(v)).collect();
+    des_draw_8917(&"10204080".repeat(6), want.try_into().unwrap());
+}
+
+/// f32 -> f16 rounding toward zero (normal range; what v_cvt_pk_rtz_f16_f32 gives there).
+fn f16_rtz(v: f32) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+    assert!((1..31).contains(&exp), "f16_rtz: {v} outside the normal range");
+    sign | ((exp as u16) << 10) | ((b >> 13) & 0x3ff) as u16
+}
+
+fn des_draw_8917(attr_hex: &str, inside: [u8; 8]) {
     use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
     let census = "/data/games/wt/native-session/graphics/census/des";
     let es_bin = std::env::var("DES8917_ES").unwrap_or(format!("{census}/es/3fbf65ee5974eae50e8a275c99c2b25f46d2a746019f405cb2a6b1bb14f83608/gfx1151-v6.bin"));
@@ -927,7 +953,7 @@ fn gfx_des_draw_8917() {
     let vm = VmManager::new(dev.clone(), mem.clone(), GUEST).expect("VM manager");
     let inputs: [(u64, &str); 3] = [
         (0x4c7f642a0, "000080bf610b363f00000000000080bf0000803f00000000333337bf610b363f00000000333337bf0000803f00000000333337bf610b363f00000000000080bf0000803f00000000"),
-        (0x4c7f642f0, "000000000000000000000000000000000000000000000000"),
+        (0x4c7f642f0, attr_hex),
         (0x30ec7ff90, "0000803f000000000000000000000000"),
     ];
     let mut off = 0u64;
@@ -983,16 +1009,15 @@ fn gfx_des_draw_8917() {
     for y in 0..h {
         for x in 0..w {
             let p = &got[((y * w + x) * bpp) as usize..][..bpp as usize];
-            let inside = x < 273 && y < 78;
-            if inside {
-                if p.iter().all(|&b| b == 0) { zero_in += 1 } else { wrong_in += 1; first_bad.get_or_insert((x, y, p.to_vec())); }
+            if x < 273 && y < 78 {
+                if p == inside { zero_in += 1 } else { wrong_in += 1; first_bad.get_or_insert((x, y, p.to_vec())); }
             } else if p != sentinel {
                 changed_out += 1;
                 first_bad.get_or_insert((x, y, p.to_vec()));
             }
         }
     }
-    eprintln!("DeS draw 8917 native: {zero_in} of 21294 rectangle pixels zero, {wrong_in} not, {changed_out} changed outside (first odd: {first_bad:02x?})");
+    eprintln!("DeS draw 8917 native: {zero_in} of 21294 rectangle pixels {inside:02x?}, {wrong_in} not, {changed_out} changed outside (first odd: {first_bad:02x?})");
     assert!(wrong_in == 0 && changed_out == 0 && zero_in == 21294, "draw 8917 coverage differs from the captured geometry");
     eprintln!("DeS draw 8917 native, exact against the captured geometry: PASS");
     drop((q, vm, code, ring, rt));
