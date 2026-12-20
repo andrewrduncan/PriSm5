@@ -67,8 +67,8 @@ pub(crate) const TRANSLATOR_ENV: [&str; 39] = [
 ];
 
 /// [loaded, their ns, stored, bytes stored, not in the store, unreadable,
-/// verified equal, verified different].
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// verified equal, verified different, ns reading the file, loads over 5 ms].
+static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// Translations stored (new) so far: the self-play's per-step yield (`prepplay`).
 pub fn stored_count() -> u64 {
@@ -128,7 +128,31 @@ pub fn set_dir(base: PathBuf) {
             }
         }
         crate::info!("translation store {}: {n} translations, {} MiB ({removed} stores of other translator versions removed)", rdna::SOURCE_HASH, bytes >> 20);
+        warm(&dir);
     });
+}
+
+/// Reads every file of the store once, the newest first, so that the loads a scene makes find
+/// them in the page cache: in GTA VI's first cutscenes a load took 11.6 ms on average once the
+/// title streamed its archive (FINDINGS: fb1), against 1 ms for the first ones.
+/// `DS_TRCACHE_WARM=0`: not.
+fn warm(dir: &std::path::Path) {
+    if std::env::var("DS_TRCACHE_WARM").ok().as_deref() == Some("0") {
+        return;
+    }
+    let t = std::time::Instant::now();
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect())
+        .unwrap_or_default();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let (mut n, mut bytes) = (0u64, 0u64);
+    for (_, p) in files {
+        if let Ok(b) = std::fs::read(&p) {
+            n += 1;
+            bytes += b.len() as u64;
+        }
+    }
+    crate::info!("translation store: {n} files read ahead ({} MiB) in {:.1} s", bytes >> 20, t.elapsed().as_secs_f64());
 }
 
 fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
@@ -171,10 +195,14 @@ pub fn load(plan_key: u64, spec_hash: u64) -> Option<Output> {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     };
+    let read = t.elapsed().as_nanos() as u64;
     let out = miniz_oxide::inflate::decompress_to_vec(&z).ok().and_then(|b| decode(&b, plan_key, spec_hash));
     if out.is_some() {
+        let ns = t.elapsed().as_nanos() as u64;
         STATS[0].fetch_add(1, Ordering::Relaxed);
-        STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        STATS[1].fetch_add(ns, Ordering::Relaxed);
+        STATS[8].fetch_add(read, Ordering::Relaxed);
+        STATS[9].fetch_add((ns > 5_000_000) as u64, Ordering::Relaxed);
     } else {
         STATS[5].fetch_add(1, Ordering::Relaxed);
     }
@@ -254,9 +282,11 @@ pub fn status() -> String {
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let verified = if verify() { format!("; verified {} equal, {} different", s[6], s[7]) } else { String::new() };
     format!(
-        "    translation store: {} loaded ({:.0} us each), {} stored ({} MiB), {} not stored yet, {} unreadable{verified}; {} let go after their pipelines went to the store only ({} wait for their file)\n",
+        "    translation store: {} loaded ({:.0} us each, {:.0} of them reading the file; {} over 5 ms), {} stored ({} MiB), {} not stored yet, {} unreadable{verified}; {} let go after their pipelines went to the store only ({} wait for their file)\n",
         s[0],
         s[1] as f64 / s[0].max(1) as f64 / 1000.0,
+        s[8] as f64 / s[0].max(1) as f64 / 1000.0,
+        s[9],
         s[2],
         s[3] >> 20,
         s[4],
