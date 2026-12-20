@@ -156,10 +156,10 @@ fn plan_check_states(a: &ChunkState, b: &ChunkState, at: u64) {
     let other = a.control != b.control;
     if !diff.is_empty() || other {
         if BAD.fetch_add(1, Ordering::Relaxed) < 20 {
-            crate::warn!("gpu: plan_check: chunk start at {at:#x}: {} (other fields differ: {other})", diff.join(", "));
+            crate::warn!("gpu: plan_check: chunk start or run end at {at:#x}: {} (other fields differ: {other})", diff.join(", "));
         }
     } else if n.is_power_of_two() || n % 10000 == 0 {
-        crate::info!("gpu: plan_check: {n} chunk start states checked, {} differed", BAD.load(Ordering::Relaxed));
+        crate::info!("gpu: plan_check: {n} chunk start and run end states checked, {} differed", BAD.load(Ordering::Relaxed));
     }
 }
 
@@ -640,6 +640,23 @@ impl Registers for ChunkState {
 }
 
 impl ChunkState {
+    /// Applies a SET_*_REG packet (most of a run's packets) at `at` of `n` payload words, its
+    /// registers in one copy. False: another packet, nothing done.
+    #[inline]
+    fn set_in_one_copy(&mut self, opcode: u32, n: u64, f: &Fetched, at: u64) -> bool {
+        let bank = match opcode {
+            op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => Bank::Context,
+            op::SET_SH_REG | op::SET_SH_REG_INDEX => Bank::Shader,
+            op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => Bank::Uconfig,
+            _ => return false,
+        };
+        if n >= 2 {
+            let (v, space, cap) = self.bank(bank);
+            put_regs(v, space, cap, (f.rd(at + 4) & 0xFFFF) as usize, f, at + 8, (n - 1) as usize);
+        }
+        true
+    }
+
     /// A register bank, its name here and its size.
     #[inline]
     fn bank(&mut self, bank: Bank) -> (&mut Vec<u32>, Space, usize) {
@@ -4457,22 +4474,8 @@ impl Cp {
                 let at = c;
                 let opc = header.opcode();
                 let p = |i: u64| f.rd(at + 4 * (1 + i));
-                // Register ranges in one copy (most of a run's packets).
-                let regs = match opc {
-                    op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => Some((Space::Ctx, CTX_DWORDS)),
-                    op::SET_SH_REG | op::SET_SH_REG_INDEX => Some((Space::Sh, SH_DWORDS)),
-                    op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => Some((Space::Uc, UC_DWORDS)),
-                    _ => None,
-                };
-                match regs {
-                    Some((space, cap)) if n >= 2 => {
-                        let v = match space {
-                            Space::Ctx => &mut st.regs.ctx,
-                            Space::Sh => &mut st.regs.sh,
-                            Space::Uc => &mut st.regs.uc,
-                        };
-                        put_regs(v, space, cap, (f.rd(at + 4) & 0xFFFF) as usize, f, at + 8, (n - 1) as usize);
-                    }
+                match opc {
+                    _ if st.set_in_one_copy(opc, n, f, at) => {}
                     _ if timing && matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) => {
                         let t = Instant::now();
                         Self::apply_state(&mut st, &mut contexts, &ir::decode(at, h, n, &p), &p);
@@ -4522,13 +4525,23 @@ impl Cp {
                     continue;
                 };
                 let at = c;
+                let opc = header.opcode();
                 let p = |i: u64| f.rd(at + 4 * (1 + i));
-                let node = ir::decode(at, h, n, &p);
-                if let Op::Draw(draw) = node.op {
-                    st.note_unknown(&draw, &mut end_unknown);
+                // (As the walk to the chunks' starts.)
+                if !st.set_in_one_copy(opc, n, f, at) && Self::acts_on_state(opc) {
+                    let node = ir::decode(at, h, n, &p);
+                    if let Op::Draw(draw) = node.op {
+                        st.note_unknown(&draw, &mut end_unknown);
+                    }
+                    Self::apply_state(&mut st, &mut contexts, &node, &p);
                 }
-                Self::apply_state(&mut st, &mut contexts, &node, &p);
+                if let Some(st2) = check.as_mut() {
+                    Self::apply_state(st2, &mut contexts, &ir::decode(at, h, n, &p), &p);
+                }
                 c += 4 * (n + 1);
+            }
+            if let Some(st2) = check.as_ref() {
+                plan_check_states(&st, st2, run_end);
             }
             st
         });
@@ -10047,6 +10060,8 @@ mod ir_check_tests {
     fn a_walked_state_follows_the_command_processor() {
         let mut cp = Cp::new("test-walk", false);
         let (mut st, mut contexts) = (cp.chunk_state(), cp.ctx_stack.clone());
+        // (The planner's walks: register ranges in one copy, the rest as `st`.)
+        let (mut copied, mut copied_contexts) = (cp.chunk_state(), cp.ctx_stack.clone());
         let mut scan = ScanState { sh: cp.regs.sh.clone(), ctx: cp.regs.ctx.clone(), prim: 0, control: cp.control_state() };
         let mut scan_contexts = cp.ctx_stack.clone();
         let mut seed = 0x1234_5678_9ABC_DEF1u64;
@@ -10082,6 +10097,11 @@ mod ir_check_tests {
             let h = 3 << 30 | (words.len() as u32 - 1) << 16 | opcode << 8;
             let node = ir::decode(0x1000, h, words.len() as u64, &p);
             Cp::apply_state(&mut st, &mut contexts, &node, &p);
+            let f = Fetched { base: 0x1000, words: std::iter::once(h).chain(words.iter().copied()).collect::<Vec<_>>().into(), live: false };
+            if !copied.set_in_one_copy(opcode, words.len() as u64, &f, 0x1000) {
+                Cp::apply_state(&mut copied, &mut copied_contexts, &node, &p);
+            }
+            assert!(chunk_states_equal(&copied, &st, &[]), "copied, packet {k}: opcode {opcode:#x} {words:x?}");
             if let Op::State(state) = node.op {
                 guest_gpu::state::apply(&mut scan, &mut scan_contexts, context_defaults(), &state, &p);
             }
