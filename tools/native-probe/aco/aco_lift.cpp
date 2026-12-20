@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -37,11 +38,28 @@ unsigned emit_program(Program* program, std::vector<uint32_t>& code,
                       std::vector<struct aco_symbol>* symbols, bool append_endpgm);
 } // namespace aco
 
-static void
+struct LiftIn {
+   std::string target;
+   std::string listing;
+   bool keep_waits = false;
+   bool delay_alu = true;
+   bool compute_abi = false;
+   bool print_ir = false;
+   uint32_t compute_rsrc2 = 0;
+   unsigned wave_size = 64;
+};
+
+struct LiftOut {
+   std::vector<uint32_t> code;
+   unsigned vgprs = 0;
+   unsigned sgprs = 0;
+   std::string ir;
+};
+
+[[noreturn]] static void
 die(const std::string& m)
 {
-   fprintf(stderr, "aco_lift: %s\n", m.c_str());
-   exit(1);
+   throw std::runtime_error(m);
 }
 
 struct Line {
@@ -59,11 +77,9 @@ trim(const std::string& s)
 }
 
 static std::vector<Line>
-read_listing(const char* path)
+read_listing(const std::string& listing)
 {
-   std::ifstream f(path);
-   if (!f)
-      die(std::string("cannot read ") + path);
+   std::istringstream f(listing);
    std::vector<Line> out;
    std::vector<std::string> pending_label;
    std::string s;
@@ -121,10 +137,24 @@ read_listing(const char* path)
 }
 
 /* llvm (RDNA) mnemonic -> ACO opcode */
-static std::map<std::string, aco_opcode> opcode_by_name;
+using OpcodeMap = std::map<std::string, aco_opcode>;
+
+static const OpcodeMap&
+opcode_names()
+{
+   static const OpcodeMap names = [] {
+      OpcodeMap result;
+      for (int i = 0; i < (int)aco_opcode::num_opcodes; i++) {
+         if (instr_info.name[i])
+            result.emplace(instr_info.name[i], (aco_opcode)i);
+      }
+      return result;
+   }();
+   return names;
+}
 
 static aco_opcode
-lookup(std::string mn, bool* vop3, bool* e32)
+lookup(const OpcodeMap& opcode_by_name, std::string mn, bool* vop3, bool* e32)
 {
    *vop3 = false;
    *e32 = false;
@@ -256,6 +286,8 @@ parse_reg(std::string t, RegTok* r)
    } else {
       return false;
    }
+   if (lo > hi || hi >= (v ? 256u : 128u) || hi - lo + 1 > 16)
+      return false;
    *r = {PhysReg{(v ? 256u : 0u) + lo}, hi - lo + 1, v};
    return true;
 }
@@ -351,6 +383,69 @@ image_addresses(const std::string& token, const Program* program, bool sampled)
    return operands;
 }
 
+/* BVH NSA encodes five logical groups on GFX11+ rather than one address
+ * byte per VGPR. Flatten the guest address list, preserve groups already
+ * contiguous, and copy only scattered groups above the guest's named VGPRs. */
+static std::vector<Operand>
+bvh_addresses(const Line& line, Program* program, Builder& bld, unsigned temporary_base,
+              bool indexed_vgprs)
+{
+   const bool wide = line.mn == "image_bvh64_intersect_ray";
+   if (!wide && line.mn != "image_bvh_intersect_ray")
+      die("unsupported BVH opcode " + line.mn);
+   if (std::find(line.mods.begin(), line.mods.end(), "a16") != line.mods.end())
+      die("packed A16 BVH address grouping is not proved");
+   const std::string& token = line.ops[1];
+   if (token.empty())
+      die("missing BVH address list");
+   std::vector<std::string> names;
+   if (token.front() == '[' && token.back() == ']') {
+      std::stringstream list(token.substr(1, token.size() - 2));
+      std::string name;
+      while (std::getline(list, name, ','))
+         names.push_back(trim(name));
+   } else {
+      names.push_back(token);
+   }
+   std::vector<unsigned> registers;
+   for (const auto& name : names) {
+      RegTok r;
+      if (!parse_reg(name, &r) || !r.vgpr)
+         die("invalid BVH address register " + name);
+      for (unsigned i = 0; i < r.dwords; i++)
+         registers.push_back(r.reg.reg() + i);
+   }
+   const unsigned node_width = wide ? 2 : 1;
+   if (registers.size() != node_width + 10)
+      die("incorrect BVH address size " + token);
+   std::vector<Operand> addresses;
+   if (program->gfx_level < GFX11) {
+      for (unsigned reg : registers)
+         addresses.emplace_back(PhysReg{reg}, v1);
+      return addresses;
+   }
+   unsigned offset = 0, next_temp = temporary_base;
+   for (unsigned width : {node_width, 1u, 3u, 3u, 3u}) {
+      unsigned first = registers[offset];
+      bool contiguous = true;
+      for (unsigned i = 1; i < width; i++)
+         contiguous &= registers[offset + i] == first + i;
+      if (!contiguous) {
+         if (indexed_vgprs || next_temp + width > 256)
+            die("BVH scattered address needs proved free VGPRs");
+         first = 256 + next_temp;
+         for (unsigned i = 0; i < width; i++) {
+            bld.vop1(aco_opcode::v_mov_b32, Definition(PhysReg{first + i}, v1),
+                     Operand(PhysReg{registers[offset + i]}, v1));
+         }
+         next_temp += width;
+      }
+      addresses.emplace_back(PhysReg{first}, RegClass(RegType::vgpr, width));
+      offset += width;
+   }
+   return addresses;
+}
+
 static unsigned
 type_bytes(const aco_type& t, unsigned wave)
 {
@@ -433,35 +528,14 @@ typed_buffer_format(const std::string& token)
    return {d, n};
 }
 
-int
-main(int argc, char** argv)
+static void
+aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats)
 {
-   if (argc < 4)
-      die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX] [--wave-size=32|64]");
-   std::string target = argv[1];
-   bool keep_waits = false, delay_alu = true;
-   bool compute_abi = false;
-   uint32_t compute_rsrc2 = 0;
-   unsigned wave_size = 64;
-   for (int i = 4; i < argc; i++) {
-      if (!strcmp(argv[i], "--keep-waits"))
-         keep_waits = true;
-      else if (!strcmp(argv[i], "--no-delay-alu"))
-         delay_alu = false;
-      else if (!strcmp(argv[i], "--wave-size=32"))
-         wave_size = 32;
-      else if (!strcmp(argv[i], "--wave-size=64"))
-         wave_size = 64;
-      else if (!strncmp(argv[i], "--compute-rsrc2=", 16)) {
-         int64_t n;
-         if (!parse_int(argv[i] + 16, &n) || n < 0 || n > UINT32_MAX)
-            die("invalid COMPUTE_PGM_RSRC2");
-         compute_rsrc2 = (uint32_t)n;
-         compute_abi = true;
-      } else {
-         die(std::string("unknown option ") + argv[i]);
-      }
-   }
+   const std::string& target = in.target;
+   const unsigned wave_size = in.wave_size;
+   const uint32_t compute_rsrc2 = in.compute_rsrc2;
+   if (wave_size != 32 && wave_size != 64)
+      die("unsupported wave size");
    amd_gfx_level gfx;
    radeon_family fam;
    if (target == "gfx103") {
@@ -476,13 +550,8 @@ main(int argc, char** argv)
       die("unknown target " + target);
    }
 
-   for (int i = 0; i < (int)aco_opcode::num_opcodes; i++) {
-      if (instr_info.name[i])
-         opcode_by_name[instr_info.name[i]] = (aco_opcode)i;
-   }
-
-   static radeon_info rad_info;
-   memset(&rad_info, 0, sizeof(rad_info));
+   const OpcodeMap& opcode_by_name = opcode_names();
+   radeon_info rad_info = {};
    rad_info.gfx_level = gfx;
    rad_info.family = fam;
    ac_fill_compiler_info(&rad_info, NULL, false);
@@ -499,15 +568,15 @@ main(int argc, char** argv)
    calc_min_waves(program.get());
    program->debug.func = nullptr;
    program->debug.private_data = nullptr;
-   program->debug.output = stderr;
+   program->debug.output = debug;
 
-   std::vector<Line> lines = read_listing(argv[2]);
+   std::vector<Line> lines = read_listing(in.listing);
    /* drop guest waits (recomputed for the host) */
    std::vector<Line> code;
    unsigned dropped = 0;
    for (Line& l : lines) {
       bool wait = l.mn.rfind("s_waitcnt", 0) == 0 || l.mn.rfind("s_wait_", 0) == 0;
-      if (wait && !keep_waits) {
+      if (wait && !in.keep_waits) {
          dropped++;
          if (!l.labels.empty()) {
             /* move the label to the next instruction */
@@ -528,11 +597,14 @@ main(int argc, char** argv)
       }
    }
 
+   if (code.empty() || std::none_of(code.begin(), code.end(), [](const Line& line) { return line.mn == "s_endpgm"; }))
+      die("listing lacks a program end");
+
    /* Guest compute entry ABI. Workgroup IDs are ordinary SGPRs until gfx12,
     * where X comes from TTMP9 and Y/Z are packed in TTMP7. gfx11+ supplies
     * local IDs packed in v0. Keep the original entry label on the guest code
     * so a branch back to guest PC 0 does not rerun the entry moves. */
-   if (compute_abi) {
+   if (in.compute_abi) {
       if (compute_rsrc2 & 1)
          die("compute entry ABI with scratch is not implemented");
       std::vector<Line> prologue;
@@ -614,6 +686,29 @@ main(int argc, char** argv)
       code.insert(code.begin(), prologue.begin(), prologue.end());
    }
 
+   // For BVH repacking, no named register in the program may overlap copies.
+   // Relative VGPR arrays have no named bound, so scattered repacks refuse them.
+   unsigned guest_vgprs = 0;
+   bool indexed_vgprs = false;
+   if (std::any_of(code.begin(), code.end(), [](const Line& line) { return line.mn.rfind("image_bvh", 0) == 0; })) {
+      for (const Line& line : code) {
+         indexed_vgprs |= line.mn.rfind("v_movrel", 0) == 0;
+         for (const auto& token : line.ops) {
+            if (token.empty())
+               continue;
+            std::stringstream list(token.front() == '[' && token.back() == ']' ?
+                                   token.substr(1, token.size() - 2) : token);
+            std::string name;
+            while (std::getline(list, name, ',')) {
+               RegTok r;
+               Mods m;
+               if (parse_reg(strip_mods(trim(name), &m), &r) && r.vgpr)
+                  guest_vgprs = std::max(guest_vgprs, r.reg.reg() - 256 + r.dwords);
+            }
+         }
+      }
+   }
+
    /* blocks: leaders at labels, after branches and s_endpgm */
    auto is_branch = [](const std::string& mn) {
       return mn.rfind("s_cbranch_", 0) == 0 || mn == "s_branch";
@@ -666,7 +761,7 @@ main(int argc, char** argv)
          bool dpp = mn.size() > 4 && mn.compare(mn.size() - 4, 4, "_dpp") == 0;
          if (dpp)
             mn.resize(mn.size() - 4);
-         aco_opcode op = lookup(mn, &vop3, &e32);
+         aco_opcode op = lookup(opcode_by_name, mn, &vop3, &e32);
          Format fmt = instr_info.format[(int)op];
          if (vop3)
             fmt = (fmt == Format::VOP3 || fmt == Format::VOP3P) ? fmt : asVOP3(fmt);
@@ -727,7 +822,9 @@ main(int argc, char** argv)
             bool def = !store && !(atomic && !glc);
             Mods mm;
             bool sampled = l.ops.size() > 3 || op == aco_opcode::image_msaa_load;
-            auto addresses = image_addresses(l.ops[1], program.get(), sampled);
+            bool bvh = l.mn.rfind("image_bvh", 0) == 0;
+            auto addresses = bvh ? bvh_addresses(l, program.get(), bld, guest_vgprs, indexed_vgprs)
+                                 : image_addresses(l.ops[1], program.get(), sampled);
             Instruction* in = create_instruction(op, Format::MIMG, 3 + addresses.size(), def ? 1 : 0);
             in->operands[0] = operand(l.ops[2], 32, &mm);
             in->operands[1] = l.ops.size() > 3 ? operand(l.ops[3], 16, &mm) : Operand(s4);
@@ -737,7 +834,7 @@ main(int argc, char** argv)
             if (def)
                in->definitions[0] = definition(l.ops[0]);
             MIMG_instruction& mi = in->mimg();
-            if (l.mn.rfind("image_bvh", 0) == 0) {
+            if (bvh) {
                // LLVM omits these fixed fields when printing BVH opcodes.
                mi.dmask = 0xf;
                mi.unrm = true;
@@ -1172,21 +1269,26 @@ main(int argc, char** argv)
 
    insert_waitcnt(program.get());
    insert_NOPs(program.get());
-   if (program->gfx_level >= GFX11 && delay_alu)
+   if (program->gfx_level >= GFX11 && in.delay_alu)
       insert_delay_alu(program.get());
    if (program->gfx_level >= GFX10)
       form_hard_clauses(program.get());
 
-   if (getenv("ACO_LIFT_PRINT"))
-      aco_print_program(program.get(), stdout);
+   if (in.print_ir)
+      aco_print_program(program.get(), debug);
 
-   std::vector<uint32_t> out;
-   unsigned exec_size = emit_program(program.get(), out, nullptr, false);
-   FILE* f = fopen(argv[3], "wb");
-   if (!f)
-      die("cannot write output");
-   fwrite(out.data(), 4, out.size(), f);
-   fclose(f);
+   // ACO's assembler rotates a distinct loop latch before its header, relying
+   // on explicit branches in Mesa's canonical loop CFG. Guest code can enter
+   // the header and latch by fallthrough. Keep the loop structure for all
+   // hazard passes above, but emit the original guest block order. The
+   // header remains marked for alignment/prefetch of the physical loop start.
+   for (Block& block : program->blocks) {
+      if ((block.kind & block_kind_loop_latch) && !(block.kind & block_kind_loop_header))
+         block.kind &= ~block_kind_loop_latch;
+   }
+   unsigned exec_size = emit_program(program.get(), result.code, nullptr, false);
+   result.vgprs = max_v;
+   result.sgprs = program->config->num_sgprs;
    /* statistics: instructions by kind */
    unsigned waits = 0, nops = 0, delays = 0, clauses = 0, total = 0;
    for (Block& blk : program->blocks)
@@ -1202,11 +1304,99 @@ main(int argc, char** argv)
          else if (n == "s_clause")
             clauses++;
       }
-   fprintf(stderr,
-           "aco_lift %s: %zu guest instructions (%u guest waits dropped), %u blocks -> %u instructions: "
-           "%u waits, %u nops/depctr, %u delay_alu, %u clauses; %u bytes (exec %u)\n",
-           target.c_str(), code.size(), dropped, nblocks, total, waits, nops, delays, clauses,
-           (unsigned)out.size() * 4, exec_size * 4);
-   printf("vgprs %u\n", max_v);
-   return 0;
+   std::ostringstream message;
+   message << "aco_lift " << target << ": " << code.size() << " guest instructions ("
+           << dropped << " guest waits dropped), " << nblocks << " blocks -> " << total
+           << " instructions: " << waits << " waits, " << nops << " nops/depctr, "
+           << delays << " delay_alu, " << clauses << " clauses; " << result.code.size() * 4
+           << " bytes (exec " << exec_size * 4 << ")\n";
+   stats = message.str();
+}
+
+/* Library entry point. This owns all per-lift state and reports refusals to its
+ * caller. The CLI is only one consumer of the same in-memory implementation. */
+int
+aco_lift_core(const LiftIn& in, LiftOut& out, std::string& log)
+{
+   out = {};
+   log.clear();
+   std::unique_ptr<FILE, decltype(&fclose)> debug(tmpfile(), fclose);
+   if (!debug) {
+      log = "aco_lift: cannot create diagnostic stream\n";
+      return 1;
+   }
+   std::string stats;
+   int rc = 0;
+   try {
+      aco_lift_impl(in, out, debug.get(), stats);
+   } catch (const std::exception& e) {
+      stats = std::string("aco_lift: ") + e.what() + "\n";
+      out = {};
+      rc = 1;
+   }
+   rewind(debug.get());
+   char buffer[4096];
+   std::string diagnostics;
+   for (size_t n; (n = fread(buffer, 1, sizeof(buffer), debug.get())) != 0;)
+      diagnostics.append(buffer, n);
+   if (!rc && in.print_ir)
+      out.ir = std::move(diagnostics);
+   else
+      log = std::move(diagnostics);
+   log += stats;
+   return rc;
+}
+
+int
+main(int argc, char** argv)
+{
+   try {
+      if (argc < 4)
+         die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX] [--wave-size=32|64]");
+      LiftIn in;
+      in.target = argv[1];
+      in.print_ir = getenv("ACO_LIFT_PRINT") != nullptr;
+      for (int i = 4; i < argc; i++) {
+         if (!strcmp(argv[i], "--keep-waits"))
+            in.keep_waits = true;
+         else if (!strcmp(argv[i], "--no-delay-alu"))
+            in.delay_alu = false;
+         else if (!strcmp(argv[i], "--wave-size=32"))
+            in.wave_size = 32;
+         else if (!strcmp(argv[i], "--wave-size=64"))
+            in.wave_size = 64;
+         else if (!strncmp(argv[i], "--compute-rsrc2=", 16)) {
+            int64_t n;
+            if (!parse_int(argv[i] + 16, &n) || n < 0 || n > UINT32_MAX)
+               die("invalid COMPUTE_PGM_RSRC2");
+            in.compute_rsrc2 = (uint32_t)n;
+            in.compute_abi = true;
+         } else {
+            die(std::string("unknown option ") + argv[i]);
+         }
+      }
+      std::ifstream f(argv[2]);
+      if (!f)
+         die(std::string("cannot read ") + argv[2]);
+      std::ostringstream listing;
+      listing << f.rdbuf();
+      in.listing = listing.str();
+      LiftOut out;
+      std::string log;
+      int rc = aco_lift_core(in, out, log);
+      if (!out.ir.empty())
+         printf("%s", out.ir.c_str());
+      if (!log.empty())
+         fprintf(stderr, "%s", log.c_str());
+      if (rc)
+         return rc;
+      std::ofstream code(argv[3], std::ios::binary);
+      if (!code.write(reinterpret_cast<const char*>(out.code.data()), out.code.size() * sizeof(uint32_t)))
+         die("cannot write output");
+      printf("vgprs %u\n", out.vgprs);
+      return 0;
+   } catch (const std::exception& e) {
+      fprintf(stderr, "aco_lift: %s\n", e.what());
+      return 1;
+   }
 }
