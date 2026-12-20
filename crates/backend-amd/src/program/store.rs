@@ -3,8 +3,8 @@
 //! off native.
 //!
 //! An entry is keyed by everything that decides the host code: the guest code itself, stage, wave size,
-//! host gfx level, re-encoder version, the ACO bridge's build id and the lift inputs (flags, compute
-//! RSRC2). The file name is a hash of that key. The entry holds the full key, the guest code bytes
+//! host gfx level, re-encoder version, the ACO bridge's build id, guest load address, RSRC1/2,
+//! the exact prepared instruction words and listing and its decoder identity. The file name is a hash of that key. The entry holds the full key, the guest code bytes
 //! included, and a hit is taken only when all of it matches, so hash quality never decides correctness:
 //! a collision or a stale entry is a miss. Entries are written to a temporary file and renamed into
 //! place, so readers never see a partial entry, and a damaged entry (bad magic, length or checksum) is
@@ -24,7 +24,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 /// Bumped when the entry layout changes; old entries then miss and are rewritten.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const MAGIC: &[u8; 8] = b"P5NPROG\0";
 
 /// Program stage, as the store records it.
@@ -43,6 +43,15 @@ pub enum Stage {
 pub struct Key {
     /// The guest program's bytes (to its end as the re-encoder found it).
     pub code: Vec<u8>,
+    /// Guest address used when folding GETPC and launch allocation/float mode.
+    pub code_base: u64,
+    pub rsrc1: u32,
+    /// Exact output of the admitted common rewrite, including the selected
+    /// descriptor conversion and all scratch register assignments.
+    pub common_words: Vec<u32>,
+    /// Exact assembler input and identity of the decoder that produced it.
+    pub listing: String,
+    pub decoder: String,
     pub stage: Stage,
     pub wave: u8,
     /// Host gfx number (`aco::gfx_number`).
@@ -58,13 +67,22 @@ pub struct Key {
 
 impl Key {
     fn encode(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(32 + self.code.len() + self.bridge.len());
+        let mut b = Vec::with_capacity(64 + self.code.len() + self.common_words.len() * 4 + self.listing.len() + self.decoder.len() + self.bridge.len());
         b.extend_from_slice(&[self.stage as u8, self.wave]);
-        for v in [self.gfx, self.reenc, self.flags, self.rsrc2] {
+        for v in [self.gfx, self.reenc, self.flags, self.rsrc1, self.rsrc2] {
             b.extend_from_slice(&v.to_le_bytes());
         }
+        b.extend_from_slice(&self.code_base.to_le_bytes());
         b.extend_from_slice(&(self.bridge.len() as u32).to_le_bytes());
         b.extend_from_slice(self.bridge.as_bytes());
+        b.extend_from_slice(&(self.decoder.len() as u32).to_le_bytes());
+        b.extend_from_slice(self.decoder.as_bytes());
+        b.extend_from_slice(&(self.listing.len() as u32).to_le_bytes());
+        b.extend_from_slice(self.listing.as_bytes());
+        b.extend_from_slice(&(self.common_words.len() as u32).to_le_bytes());
+        for &word in &self.common_words {
+            b.extend_from_slice(&word.to_le_bytes());
+        }
         b.extend_from_slice(&(self.code.len() as u32).to_le_bytes());
         b.extend_from_slice(&self.code);
         b
@@ -197,6 +215,9 @@ impl Store {
         key: &Key,
         lift: impl FnOnce() -> Result<Lifted, String>,
     ) -> Result<(Lifted, Source, u64), String> {
+        if let Some(reason) = self.quarantined(key) {
+            return Err(format!("native program {} is quarantined: {reason}", key.id()));
+        }
         let t = Instant::now();
         if let Some(l) = self.get(key) {
             let us = t.elapsed().as_micros() as u64;
@@ -312,7 +333,7 @@ mod tests {
     use super::*;
 
     fn key(code: &[u8]) -> Key {
-        Key { code: code.to_vec(), stage: Stage::Compute, wave: 64, gfx: 1150, reenc: 3, bridge: "b1".into(), flags: 1, rsrc2: 0x8c }
+        Key { code: code.to_vec(), code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, common_words: vec![1, 2, 3], listing: "s_endpgm".into(), decoder: "test-llvm".into(), stage: Stage::Compute, wave: 64, gfx: 1150, reenc: 3, bridge: "b1".into(), flags: 1, rsrc2: 0x8c }
     }
 
     fn dir(name: &str) -> PathBuf {
@@ -341,6 +362,24 @@ mod tests {
         assert!(s2.get(&other).is_none());
         let mut other = k.clone();
         other.code[0] ^= 1;
+        assert!(s2.get(&other).is_none());
+        let mut other = k.clone();
+        other.code_base += 256;
+        assert!(s2.get(&other).is_none());
+        let mut other = k.clone();
+        other.rsrc1 ^= 1;
+        assert!(s2.get(&other).is_none());
+        let mut other = k.clone();
+        other.common_words[0] ^= 1;
+        assert!(s2.get(&other).is_none());
+        let mut other = k.clone();
+        other.listing.push_str("\ns_nop 0");
+        assert!(s2.get(&other).is_none());
+        let mut other = k.clone();
+        other.decoder.push('2');
+        assert!(s2.get(&other).is_none());
+        let mut other = k.clone();
+        other.wave = 32;
         assert!(s2.get(&other).is_none());
         let _ = fs::remove_dir_all(&d);
     }
@@ -372,6 +411,7 @@ mod tests {
         s.quarantine(&k, "fault in\nlist 3");
         let s2 = Store::open(Some(d.clone()));
         assert_eq!(s2.quarantined(&k).as_deref(), Some("fault in list 3"));
+        assert!(s2.get_or_lift(&k, || panic!("quarantined program must not lift")).is_err());
         assert!(s2.quarantined(&key(b"yy")).is_none());
         let _ = fs::remove_dir_all(&d);
     }

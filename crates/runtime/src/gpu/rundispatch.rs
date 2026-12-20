@@ -578,7 +578,7 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     if native_e2 {
-        return crate::native_vm::e2_native(path, &j, &regions, code_va, rsrc1, rsrc2, initiator, &groups, &threads, &user, reps);
+        return crate::native_vm::e2_native(path, &j, &code, &regions, code_va, rsrc1, rsrc2, initiator, &groups, &threads, &user, reps);
     }
     // (Programs read tables and pointers at addresses they compute: every page in the guest page
     // table, as a title's pages get there once a read misses.)

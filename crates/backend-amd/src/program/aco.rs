@@ -106,10 +106,18 @@ impl Bridge {
 
     /// Lifts a re-encoded guest program (llvm-mc RDNA text) for host `gfx`.
     pub fn lift(&self, gfx: GfxLevel, listing: &str, compute_rsrc2: Option<u32>, flags: u32) -> Result<Lifted, String> {
+        self.lift_wave(gfx, 64, listing, compute_rsrc2, flags)
+    }
+
+    /// Lift for the guest's actual execution mode.
+    pub fn lift_wave(&self, gfx: GfxLevel, wave: u8, listing: &str, compute_rsrc2: Option<u32>, flags: u32) -> Result<Lifted, String> {
+        if !matches!(wave, 32 | 64) {
+            return Err(format!("unsupported wave size {wave}"));
+        }
         let inp = In {
             abi: ABI,
             gfx: gfx_number(gfx),
-            wave_size: 64,
+            wave_size: u32::from(wave),
             flags: flags | if compute_rsrc2.is_some() { COMPUTE_ABI } else { 0 },
             compute_rsrc2: compute_rsrc2.unwrap_or(0),
             reserved: 0,

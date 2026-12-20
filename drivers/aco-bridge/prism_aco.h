@@ -25,7 +25,7 @@ extern "C" {
 typedef struct prism_aco_in {
    uint32_t abi;           /* PRISM_ACO_ABI */
    uint32_t gfx;           /* host: 1030, 1100, 1150, 1200 */
-   uint32_t wave_size;     /* 64 (the guest's) */
+   uint32_t wave_size;     /* guest wave size: 32 or 64 */
    uint32_t flags;
    uint32_t compute_rsrc2; /* guest COMPUTE_PGM_RSRC2, with PRISM_ACO_COMPUTE_ABI */
    uint32_t reserved;
@@ -43,8 +43,8 @@ typedef struct prism_aco_out {
 
 uint32_t prism_aco_abi_version(void);
 const char *prism_aco_build_id(void);
-/* 0 on success; otherwise out->log says why (the lift refuses what it cannot prove). Serialised
- * internally: callable from any thread. */
+/* 0 on success; otherwise out->log says why (the lift refuses what it cannot prove).
+ * Each call has independent lift state and may run on any thread. */
 int prism_aco_lift(const prism_aco_in *in, prism_aco_out *out);
 void prism_aco_free(prism_aco_out *out);
 
