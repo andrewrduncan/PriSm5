@@ -4943,38 +4943,66 @@ pub(crate) fn sampled_hash(base: u64, size: u64) -> u64 {
     h.rotate_left(5) ^ piece(base + size - 256, 256)
 }
 
-/// `all_hashes` (each piece checked and read at once, as `slice_hash` does) with the time its
-/// readability checks and its reads took added to `HASH_NS`: which of the two the hash's 1-4 ms
-/// per texture at the office went to (cw2/cw3, 2026-12-20). (Not the checks first and the reads
-/// after: a partially resident texture's pages are unmapped meanwhile, f3923079's SIGSEGV.)
+/// `all_hashes` after an upload (`run_refresh`). Its pieces' readability from the table's usable
+/// runs over the texture, asked once (`mem::usable_runs`), and read with the guest-reader lock
+/// held while no mapping change touched the range since (`mem::table_view_held_for`: unmaps wait
+/// for the readers, so the runs stay mapped while it is held). Else, a change meanwhile, each
+/// piece checked and read at once as `slice_hash` does. The same answers either way: a piece is
+/// readable when its mapping is usable, as `cp::guest_readable` finds it. At the office (cw4,
+/// 2026-12-20) a partially resident texture's pieces sat in mixed granules of the readability
+/// map, so each of thousands per texture took the table's lock, which the title's streaming
+/// holds through its kernel calls: 8.2 s in checks against 0.36 s reading. (f3923079 kept a
+/// run across the reads without the readers' lock: a texture unmapped meanwhile, SIGSEGV.)
 fn all_hashes_stepped(base: u64, size: u64) -> [u64; SLICES] {
-    use std::sync::atomic::Ordering::Relaxed;
-    let (mut check_ns, mut read_ns) = (0u64, 0u64);
-    let r = std::array::from_fn(|s| {
-        let mut h = 0u64;
-        let mut a = base + 4096 * s as u64;
-        while a < base + size {
-            let n = 256.min(base + size - a) as usize;
-            let t0 = std::time::Instant::now();
-            let ok = super::cp::guest_readable(a, n as u64);
-            let t1 = std::time::Instant::now();
-            let v = if ok { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 };
-            read_ns += t1.elapsed().as_nanos() as u64;
-            check_ns += (t1 - t0).as_nanos() as u64;
-            h = h.rotate_left(5) ^ v;
-            a += 4096 * SLICES as u64;
-        }
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    let t0 = std::time::Instant::now();
+    let end = base.saturating_add(size);
+    let g0 = crate::mem::MAP_GEN.load(SeqCst);
+    let runs = if super::cp::valid(base, size) { Some(crate::mem::usable_runs(base, end)) } else { None };
+    let readers = runs.as_ref().map(|_| crate::mem::guest_readers());
+    let held = readers.is_some() && crate::mem::table_view_held_for(g0, base, end);
+    let t1 = std::time::Instant::now();
+    let r = if held {
+        let runs = runs.unwrap_or_default();
+        let mut k = 0usize;
+        let mut inside = |a: u64, n: u64| {
+            // (Pieces come in address order within a slice; each slice starts over.)
+            if k >= runs.len() || runs[k].0 > a {
+                k = runs.partition_point(|r| r.1 <= a);
+            }
+            while k < runs.len() && runs[k].1 <= a {
+                k += 1;
+            }
+            k < runs.len() && runs[k].0 <= a && a + n <= runs[k].1
+        };
+        let h = std::array::from_fn(|s| {
+            let mut h = 0u64;
+            let mut a = base + 4096 * s as u64;
+            while a < end {
+                let n = 256.min(end - a);
+                let v = if inside(a, n) { hash_bytes(a, n as usize) } else { 0x5555_5555_5555_5555 };
+                h = h.rotate_left(5) ^ v;
+                a += 4096 * SLICES as u64;
+            }
+            h
+        });
+        drop(readers);
+        HASH_NS[3].fetch_add(1, Relaxed);
         h
-    });
+    } else {
+        drop(readers);
+        all_hashes(base, size)
+    };
     HASH_NS[0].fetch_add(1, Relaxed);
-    HASH_NS[1].fetch_add(check_ns, Relaxed);
-    HASH_NS[2].fetch_add(read_ns, Relaxed);
+    HASH_NS[1].fetch_add((t1 - t0).as_nanos() as u64, Relaxed);
+    HASH_NS[2].fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
     r
 }
 
-/// Textures' hashes after their uploads (`all_hashes_stepped`): [count, ns in readability
-/// checks, ns in reads].
-static HASH_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Textures' hashes after their uploads (`all_hashes_stepped`): [count, ns asking the table and
+/// taking the readers' lock, ns hashing (per piece checks included when the view did not hold),
+/// hashed from the table's runs].
+static HASH_NS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 #[cfg(test)]
 #[test]
@@ -13545,7 +13573,7 @@ impl Images {
         let o: Vec<u64> = REFRESH_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let f: Vec<u64> = FIRST_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let gpu = if o[0] + o[3] + f[0] > 0 {
-            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms; textures hashed after their uploads {} ({} ms in readability checks, {} ms reading); uploads whose parts the readability map alone answered {}", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[0].load(std::sync::atomic::Ordering::Relaxed), HASH_NS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[2].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, MAP_ONLY_PARTS.load(std::sync::atomic::Ordering::Relaxed)) + &refresh_causes()
+            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms; textures hashed after their uploads {} ({} from the table's runs; {} ms asking the table, {} ms hashing); uploads whose parts the readability map alone answered {}", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[0].load(std::sync::atomic::Ordering::Relaxed), HASH_NS[3].load(std::sync::atomic::Ordering::Relaxed), HASH_NS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[2].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, MAP_ONLY_PARTS.load(std::sync::atomic::Ordering::Relaxed)) + &refresh_causes()
         } else {
             gpu
         };
