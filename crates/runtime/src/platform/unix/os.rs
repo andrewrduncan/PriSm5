@@ -654,37 +654,6 @@ unsafe fn empty_view(a: usize, end: usize) {
     }
 }
 
-/// Drops the page table entries of the section views in [a, end) and keeps them mapped: the
-/// section holds their contents, so a read after it faults the same pages back in. An unmap of
-/// such a view then finds no entries to clear and no other CPU's TLB to flush, the cost it paid
-/// inside the memory table's lock (`mem::drop_view_pages_early`). Only shared views (with a
-/// backing): an anonymous page would be lost. Returns the bytes asked of the kernel.
-pub fn drop_view_pages(a: usize, end: usize) -> usize {
-    let views: Vec<(usize, usize)> = {
-        let maps = MAPS.lock();
-        let first = maps.regions.range(..=a).next_back().map_or(a, |(&s, _)| s);
-        maps.regions
-            .range(first..end)
-            .filter(|(_, r)| r.end > a && r.mapped && r.backing.is_some())
-            .map(|(&s, r)| (s.max(a), r.end.min(end)))
-            .collect()
-    };
-    let mut n = 0;
-    #[cfg(target_os = "linux")]
-    for (s, e) in views {
-        // (Pieces, as `empty_view` does: one call over a large view holds the kernel's locks.)
-        for x in (s..e).step_by(16 << 20) {
-            let len = (16usize << 20).min(e - x);
-            if unsafe { libc::madvise(x as *mut c_void, len, libc::MADV_DONTNEED) } == 0 {
-                n += len;
-            }
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = views;
-    n
-}
-
 pub unsafe fn UnmapViewOfFile2(
     _process: HANDLE,
     view: MEMORY_MAPPED_VIEW_ADDRESS,
@@ -1427,33 +1396,6 @@ mod tests {
             for a in [base, mid, tail] {
                 assert_eq!(VirtualFree(a as _, 0, MEM_RELEASE), 1);
             }
-            CloseHandle(section);
-        }
-    }
-
-    #[test]
-    fn a_view_whose_pages_are_dropped_keeps_its_contents() {
-        unsafe {
-            let len = 4 * PAGE;
-            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
-            assert!(!section.is_null());
-            let view = MapViewOfFile3(section, GetCurrentProcess(), std::ptr::null(), 0, len, 0, PAGE_READWRITE, std::ptr::null(), 0);
-            assert!(!view.Value.is_null());
-            let base = view.Value as usize;
-            for i in 0..4 {
-                *((base + i * PAGE + 5) as *mut u8) = 40 + i as u8;
-            }
-            // (From one page before the view: what lies outside is left.)
-            let n = drop_view_pages(base.saturating_sub(PAGE), base + len);
-            #[cfg(target_os = "linux")]
-            assert_eq!(n, len);
-            let _ = n;
-            for i in 0..4 {
-                assert_eq!(*((base + i * PAGE + 5) as *const u8), 40 + i as u8, "page {i}");
-            }
-            assert_eq!(UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: base as _ }, MEM_PRESERVE_PLACEHOLDER), 1);
-            assert_eq!(drop_view_pages(base, base + len), 0, "a placeholder has no view");
-            assert_eq!(VirtualFree(base as _, 0, MEM_RELEASE), 1);
             CloseHandle(section);
         }
     }
