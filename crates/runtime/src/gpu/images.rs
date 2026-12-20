@@ -4943,6 +4943,48 @@ pub(crate) fn sampled_hash(base: u64, size: u64) -> u64 {
     h.rotate_left(5) ^ piece(base + size - 256, 256)
 }
 
+/// `all_hashes` (each piece checked and read at once, as `slice_hash` does) with the time its
+/// readability checks and its reads took added to `HASH_NS`: which of the two the hash's 1-4 ms
+/// per texture at the office went to (cw2/cw3, 2026-12-20). (Not the checks first and the reads
+/// after: a partially resident texture's pages are unmapped meanwhile, f3923079's SIGSEGV.)
+fn all_hashes_stepped(base: u64, size: u64) -> [u64; SLICES] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (mut check_ns, mut read_ns) = (0u64, 0u64);
+    let r = std::array::from_fn(|s| {
+        let mut h = 0u64;
+        let mut a = base + 4096 * s as u64;
+        while a < base + size {
+            let n = 256.min(base + size - a) as usize;
+            let t0 = std::time::Instant::now();
+            let ok = super::cp::guest_readable(a, n as u64);
+            let t1 = std::time::Instant::now();
+            let v = if ok { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 };
+            read_ns += t1.elapsed().as_nanos() as u64;
+            check_ns += (t1 - t0).as_nanos() as u64;
+            h = h.rotate_left(5) ^ v;
+            a += 4096 * SLICES as u64;
+        }
+        h
+    });
+    HASH_NS[0].fetch_add(1, Relaxed);
+    HASH_NS[1].fetch_add(check_ns, Relaxed);
+    HASH_NS[2].fetch_add(read_ns, Relaxed);
+    r
+}
+
+/// Textures' hashes after their uploads (`all_hashes_stepped`): [count, ns in readability
+/// checks, ns in reads].
+static HASH_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(test)]
+#[test]
+fn the_stepped_hashes_are_the_hashes() {
+    // (Outside guest memory every piece is unreadable: the pieces' order and count per slice.)
+    for size in [0u64, 100, 4096, 4097, 4096 * SLICES as u64 * 3 + 300, 1 << 20] {
+        assert_eq!(all_hashes_stepped(0x1000, size), all_hashes(0x1000, size), "size {size}");
+    }
+}
+
 fn all_hashes(base: u64, size: u64) -> [u64; SLICES] {
     std::array::from_fn(|s| slice_hash(base, size, s))
 }
@@ -5878,6 +5920,8 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     if saved != 0 {
         REMAP_PART_QUERIES_SAVED.fetch_add(saved, std::sync::atomic::Ordering::Relaxed);
     }
+    // (The mapping table's answers, a step of their own: the import windows' is the next.)
+    step_ends(std::time::Instant::now(), "asking what is mapped");
     // GPU detiling: the import windows over the mapped parts, made now
     // (making one takes the mapping table's lock, which the guest-reader
     // lock's holders must not: decommits hold it while they wait for
@@ -5907,7 +5951,7 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
         }
     }
     let t_table = std::time::Instant::now();
-    step_ends(t_table, "asking what is mapped");
+    step_ends(t_table, "the import windows");
     let readers = crate::mem::guest_readers();
     let t_locked = std::time::Instant::now();
     step_ends(t_locked, "waiting for a mapping change");
@@ -6933,7 +6977,7 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     if no_hash {
         REMAP_SUPERSEDE[2].fetch_add(1, Relaxed);
     }
-    let hashes = (prepared.is_ok() && !no_hash).then(|| all_hashes(job.range.0, job.range.1));
+    let hashes = (prepared.is_ok() && !no_hash).then(|| all_hashes_stepped(job.range.0, job.range.1));
     step_ends(std::time::Instant::now(), "the texture's hash");
     if let Ok(p) = &prepared {
         let (key, n) = (job.key, p.copy.as_ref().map_or(0, |c| c.2));
@@ -13487,7 +13531,7 @@ impl Images {
         let o: Vec<u64> = REFRESH_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let f: Vec<u64> = FIRST_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let gpu = if o[0] + o[3] + f[0] > 0 {
-            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000) + &refresh_causes()
+            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms; textures hashed after their uploads {} ({} ms in readability checks, {} ms reading)", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[0].load(std::sync::atomic::Ordering::Relaxed), HASH_NS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[2].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000) + &refresh_causes()
         } else {
             gpu
         };
