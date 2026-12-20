@@ -2285,7 +2285,13 @@ impl<'a, E: Env> Group<'a, E> {
                         for (k, x) in vals.iter_mut().enumerate().take(ncomp) {
                             let r = self.sdata(w, vd + k / 2, l);
                             let h = if (k & 1 == 1) || hi { r >> 16 } else { r & 0xFFFF };
-                            *x = if float { half_to_f32(h as u16).to_bits() } else { h };
+                            *x = if float {
+                                half_to_f32(h as u16).to_bits()
+                            } else if fm.is_some_and(|f| f.num == Num::Sint) {
+                                sext(h, 16)
+                            } else {
+                                h
+                            };
                         }
                     } else {
                         for (k, x) in vals.iter_mut().enumerate().take(ncomp) {
@@ -3123,6 +3129,35 @@ mod volume_tests {
         for (l, src) in [(0, 19), (1, 16), (4, 23), (5, 4), (16, 3), (17, 0)] {
             assert_eq!(r[l], 1000 + src, "lane {l}");
         }
+    }
+
+    #[test]
+    fn packed_d16_signed_stores_sign_extend_each_half() {
+        struct BufferStore(Vec<u8>);
+        impl Env for BufferStore {
+            fn read(&mut self, _: u64, _: &mut [u8]) -> bool { false }
+            fn write(&mut self, _: u64, bytes: &[u8]) { self.0.extend_from_slice(bytes); }
+            fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> { None }
+            fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+        }
+        let mut env = BufferStore(Vec::new());
+        let mut g = Group::new(&[], &mut env, launch());
+        g.waves[0].set_exec(1);
+        let store = ins(Enc::Mubuf, 0, (128 << 24) | (3 << 8)); // soffset=0, vdata=v3, srsrc=s[0:3]
+        for (fmt, value, name) in [
+            (6, 0x0000ffff, "buffer_store_format_d16_x"),  // -1 -> R8_SINT
+            (6, 0x80000000, "buffer_store_format_d16_hi_x"), // -32768 -> R8_SINT saturates -128
+            (12, 0x00008000, "buffer_store_format_d16_x"), // -32768 -> R16_SINT
+            (21, 0xffff0000, "buffer_store_format_d16_hi_x"), // -1 -> R32_SINT
+            (28, 0x7fffff80, "buffer_store_format_d16_xy"), // -128, 32767 -> R16G16_SINT
+            (5, 0x0000ffff, "buffer_store_format_d16_x"), // UINT retains zero extension/saturates
+        ] {
+            g.waves[0].s[..4].copy_from_slice(&[0, 0, 64, (fmt << 12) | 0x1000000]);
+            g.waves[0].v[3][0] = value;
+            g.buffer(0, &store, name).unwrap();
+        }
+        drop(g);
+        assert_eq!(env.0, [0xff, 0x80, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff, 0x80, 0xff, 0xff, 0x7f, 0xff]);
     }
 
     /// Formatted-store components: integers saturate to the width, scaled formats store as
