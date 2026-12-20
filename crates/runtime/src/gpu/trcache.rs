@@ -140,16 +140,34 @@ fn warm(dir: &std::path::Path) {
     if std::env::var("DS_TRCACHE_WARM").ok().as_deref() == Some("0") {
         return;
     }
-    read_ahead("translation store", dir, &["tr"], 1 << 30);
+    read_ahead("translation store", dir, &["tr"], 768 << 20);
 }
 
-/// Reads the files of `dir` with one of the extensions `exts` once, so that a session's loads
-/// find them in the page cache: those used last (modified last: the stores touch a file when
+/// Files read ahead (`read_ahead`) and not used yet, by path, with the bytes they hold.
+static AHEAD: Mutex<Option<std::collections::HashMap<PathBuf, Vec<u8>>>> = Mutex::new(None);
+/// [loads served from `AHEAD`, bytes held now].
+pub static AHEAD_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The bytes of a file the read-ahead holds (given up: a file is used once a session), else
+/// the file read now.
+pub fn read_file(p: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    if let Some(b) = AHEAD.lock().as_mut().and_then(|m| m.remove(p)) {
+        AHEAD_STATS[0].fetch_add(1, Ordering::Relaxed);
+        AHEAD_STATS[1].fetch_sub(b.len() as u64, Ordering::Relaxed);
+        return Ok(b);
+    }
+    std::fs::read(p)
+}
+
+/// Reads the files of `dir` with one of the extensions `exts` and holds their bytes until a load
+/// takes them (`read_file`): those used last (modified last: the stores touch a file when
 /// they use it) up to `budget` bytes, in the order they were last used (a session's first uses
 /// first), by several threads at once (one reader at a time left the disk mostly idle: 14.5 MB/s
 /// for files of ~95 KB on the rig). Small files read cold one at a time made GTA VI's
 /// translation loads 11.6 ms and its pipeline-binary loads 14.2 ms each in its first cutscenes
-/// (fb1, 2026-12-20).
+/// (fb1, 2026-12-20). Not the page cache: there a file read once was gone again by the scene
+/// that needed it, the title's streaming having gone through it (sp3: 2,900 read ahead, still
+/// 9.1 ms of each load's 10.4 reading the file).
 pub fn read_ahead(what: &str, dir: &std::path::Path, exts: &[&str], budget: u64) {
     let t = std::time::Instant::now();
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = std::fs::read_dir(dir)
@@ -178,18 +196,13 @@ pub fn read_ahead(what: &str, dir: &std::path::Path, exts: &[&str], budget: u64)
         for k in 0..8 {
             let (files, next, bytes) = (&files, &next, &bytes);
             let _ = std::thread::Builder::new().name(format!("readahead{k}")).spawn_scoped(sc, move || {
-                use std::io::Read;
-                let mut buf = vec![0u8; 1 << 20];
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(f) = files.get(i) else { break };
-                    if let Ok(mut h) = std::fs::File::open(&f.2) {
-                        while let Ok(n) = h.read(&mut buf) {
-                            if n == 0 {
-                                break;
-                            }
-                            bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        }
+                    if let Ok(b) = std::fs::read(&f.2) {
+                        bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
+                        AHEAD_STATS[1].fetch_add(b.len() as u64, Ordering::Relaxed);
+                        AHEAD.lock().get_or_insert_with(Default::default).insert(f.2.clone(), b);
                     }
                 }
             });
@@ -240,7 +253,7 @@ pub fn verify() -> bool {
 pub fn load(plan_key: u64, spec_hash: u64) -> Option<Output> {
     let p = path(plan_key, spec_hash)?;
     let t = std::time::Instant::now();
-    let Ok(z) = std::fs::read(&p) else {
+    let Ok(z) = read_file(&p) else {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     };
@@ -331,11 +344,13 @@ pub fn status() -> String {
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let verified = if verify() { format!("; verified {} equal, {} different", s[6], s[7]) } else { String::new() };
     format!(
-        "    translation store: {} loaded ({:.0} us each, {:.0} of them reading the file; {} over 5 ms), {} stored ({} MiB), {} not stored yet, {} unreadable{verified}; {} let go after their pipelines went to the store only ({} wait for their file)\n",
+        "    translation store: {} loaded ({:.0} us each, {:.0} of them reading the file; {} over 5 ms; files read ahead: {} used, {} MiB held), {} stored ({} MiB), {} not stored yet, {} unreadable{verified}; {} let go after their pipelines went to the store only ({} wait for their file)\n",
         s[0],
         s[1] as f64 / s[0].max(1) as f64 / 1000.0,
         s[8] as f64 / s[0].max(1) as f64 / 1000.0,
         s[9],
+        AHEAD_STATS[0].load(Ordering::Relaxed),
+        AHEAD_STATS[1].load(Ordering::Relaxed) >> 20,
         s[2],
         s[3] >> 20,
         s[4],
