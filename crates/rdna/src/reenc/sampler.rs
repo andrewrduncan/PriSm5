@@ -5,7 +5,7 @@
 
 use super::{take_sgprs, Refusal};
 use crate::{Enc, Inst, OP_VCC_LO};
-use crate::asm::{Asm, Src::{I, L, S}};
+use crate::asm::{Asm, Src::{Code, I, L, S}};
 
 /// Hardware generation whose descriptor layout the re-encoded shader consumes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +71,9 @@ pub(super) fn sampler_prefix(
     let saved_scc = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
     let temp = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
     let mut a = Asm::new();
+    // The high two bits are also RDNA's inline -2.0 constant (0xc0000000).
+    // Use its canonical encoding so LLVM disassembly preserves instruction sizes.
+    let border_type_mask = Code(245);
     a.sop2("s_cselect_b32", saved_scc, I(1), I(0));
     a.sop1("s_mov_b64", desc, S(source));
     a.sop1("s_mov_b64", desc + 2, S(source + 2));
@@ -80,7 +83,7 @@ pub(super) fn sampler_prefix(
             // Border pointer moved from low 12 bits to [29:18]. Border type is unchanged.
             a.sop2("s_bfe_u32", temp, S(desc + 3), L(12 << 16));
             a.sop2("s_lshl_b32", temp, S(temp), I(18));
-            a.sop2("s_and_b32", desc + 3, S(desc + 3), L(0xc000_0000));
+            a.sop2("s_and_b32", desc + 3, S(desc + 3), border_type_mask);
             a.sop2("s_or_b32", desc + 3, S(desc + 3), S(temp));
         }
         NativeGfx::Gfx12 => {
@@ -97,7 +100,7 @@ pub(super) fn sampler_prefix(
             a.sop2("s_or_b32", desc + 2, S(desc + 2), S(temp));
             a.sop2("s_bfe_u32", temp, S(desc + 3), L(12 << 16));
             a.sop2("s_lshl_b32", temp, S(temp), I(18));
-            a.sop2("s_and_b32", desc + 3, S(desc + 3), L(0xc000_0000));
+            a.sop2("s_and_b32", desc + 3, S(desc + 3), border_type_mask);
             a.sop2("s_or_b32", desc + 3, S(desc + 3), S(temp));
             a.sop2("s_lshr_b32", perf_mip, S(perf_mip), I(2));
             a.sop2("s_or_b32", desc + 3, S(desc + 3), S(perf_mip));
