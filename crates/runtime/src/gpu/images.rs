@@ -5686,7 +5686,6 @@ pub struct DrawLease {
     ranges: Vec<super::vk::image_export::ExternalRange>,
     reservation: Option<lease::Reservation>,
     guarded: bool,
-    #[cfg(test)]
     complete_color_span: bool,
     key: ImageKey,
     span: u64,
@@ -5871,7 +5870,6 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
     let image = img.image;
     // A render target initially has no guest layout. Its first page is known; the
     // routing owner must exclude remaps of the rest until a full span is available.
-    #[cfg(test)]
     let complete_color_span = img.span != 0 || guest_span != 0;
     let span = img.span.max(guest_span).max(crate::mem::PAGE);
     if crate::mem::repaged_since(key.base, key.base.saturating_add(span), repage) { return None; }
@@ -6143,7 +6141,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         }
     };
     super::vk::image_export::note_export();
-    Some(Export { data: DrawLease { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, reservation: Some(reservation), guarded: true, #[cfg(test)] complete_color_span, key, span, repage, finished: false }, cache })
+    Some(Export { data: DrawLease { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, reservation: Some(reservation), guarded: true, complete_color_span, key, span, repage, finished: false }, cache })
 }
 
 #[cfg(target_os = "linux")]
@@ -6410,7 +6408,11 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
 
 #[cfg(target_os = "linux")]
 impl DrawLease {
-    pub fn guest_ranges(&self) -> Option<NativeImageLeaseRanges> { self.reservation.as_ref()?.guest_ranges() }
+    /// None when the legacy export knows only the first page of its target.
+    pub fn guest_ranges(&self) -> Option<NativeImageLeaseRanges> {
+        if !self.complete_color_span { return None; }
+        self.reservation.as_ref()?.guest_ranges()
+    }
 
     fn complete(&mut self, im: &mut Images) -> Result<NativeWriteOutcome, String> {
         drop(self.reservation.take());
@@ -16480,6 +16482,7 @@ mod export_lease_tests {
         let key = with(|im| im.by_base[&color][0]);
         assert_eq!(with(|im| im.map[&key].span), 0);
         let lease = unsafe { export(color) }.unwrap();
+        assert!(lease.guest_ranges().is_none());
         let lease = match unsafe { lease.detach() } {
             Err(guarded) => guarded,
             Ok(detached) => {
