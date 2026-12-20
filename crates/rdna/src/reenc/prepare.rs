@@ -184,8 +184,8 @@ pub fn prepare_graphics(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>
 
 /// Prepare the proven GFX12 vertex-only passthrough ABI. The draw owner must
 /// establish that the host preallocates the vertices and primitives, forwards
-/// the packed primitive in v0, places the vertex ID in v3, and that the guest
-/// body consumes no other incoming VGPRs or the allocation message's M0.
+/// the packed primitive in v0 and places the vertex ID in v3. The guest body
+/// is checked for other incoming VGPR or allocation-message M0 dependencies.
 /// This is deliberately separate from general NGG preparation.
 pub fn prepare_gfx12_preallocated_passthrough(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>) -> Result<Prepared, Refusal> {
     if program.launch.host != NativeGfx::Gfx12 || program.launch.wave != 64 || !matches!(program.launch.stage, GraphicsStage::Primitive) {
@@ -193,13 +193,18 @@ pub fn prepare_gfx12_preallocated_passthrough(program: &GraphicsPlan<'_>, descri
     }
     let mut prepared = prepare_graphics(program, descriptors)?;
     prepared.listing = gfx12_preallocated_passthrough_listing(&prepared.listing)?;
+    let mut common = crate::decode_words(&prepared.common_words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+    // The listing intentionally omits these non-executing hints. Count the
+    // same instructions so the body starts after the matched vertex mask.
+    common.retain(|i| !matches!(i.base_name(), Some("s_inst_prefetch" | "s_code_end")));
+    let body = common.get(GFX12_PASSTHROUGH_PROLOGUE.len()..).ok_or_else(|| Refusal("missing GFX12 passthrough body".into()))?;
+    prove_gfx12_passthrough_body(body)?;
     Ok(prepared)
 }
 
-fn gfx12_preallocated_passthrough_listing(listing: &str) -> Result<String, Refusal> {
-    // Match the complete straight-line guest prologue. In particular no branch
-    // may enter between the two EXEC masks or into the removed allocation setup.
-    const PROLOGUE: &[&str] = &[
+// Match the complete straight-line guest prologue. In particular no branch
+// may enter between the two EXEC masks or into the removed allocation setup.
+const GFX12_PASSTHROUGH_PROLOGUE: &[&str] = &[
         "s_bfe_u32 vcc_hi, s3, 0x80008",
         "s_and_b32 s0, s3, 0xff",
         "s_lshl_b32 vcc_lo, vcc_hi, 12",
@@ -213,15 +218,17 @@ fn gfx12_preallocated_passthrough_listing(listing: &str) -> Result<String, Refus
         "s_waitcnt expcnt(0)",
         "s_lshr_b64 exec, -1, vcc_lo",
     ];
+
+fn gfx12_preallocated_passthrough_listing(listing: &str) -> Result<String, Refusal> {
     let mut lines = listing.lines();
-    for expected in PROLOGUE {
+    for expected in GFX12_PASSTHROUGH_PROLOGUE {
         if lines.next().map(str::trim) != Some(*expected) {
             return Err(Refusal("unproved GFX12 passthrough allocation and EXEC prologue".into()));
         }
     }
     let mut output = String::new();
     use std::fmt::Write;
-    for line in PROLOGUE[..2].iter().chain(&PROLOGUE[6..]) {
+    for line in GFX12_PASSTHROUGH_PROLOGUE[..2].iter().chain(&GFX12_PASSTHROUGH_PROLOGUE[6..]) {
         writeln!(output, "  {line}").unwrap();
     }
     // The incoming hardware EXEC is not known to cover every vertex. Copy
@@ -234,6 +241,53 @@ fn gfx12_preallocated_passthrough_listing(listing: &str) -> Result<String, Refus
         writeln!(output, "{line}").unwrap();
     }
     Ok(output)
+}
+
+// The known vertex mask remains fixed across the checked straight-line body.
+// Initially the only proved incoming vertex value is the remapped v5. Other
+// entry VGPRs are unknown, including v0 (only proved for primitive export).
+fn prove_gfx12_passthrough_body(body: &[Inst]) -> Result<(), Refusal> {
+    use crate::{Enc, Ext, OP_EXEC_LO, OP_M0};
+    let mut defined = 1u16 << 5;
+    let mut m0_defined = false;
+    for i in body {
+        let name = i.base_name().ok_or_else(|| Refusal(format!("{:#x}: unknown passthrough instruction", i.pc)))?;
+        let refuse = |reason| Refusal(format!("{:#x}: {reason}", i.pc));
+        if i.branch_target().is_some() || crate::pcflow::is_pc_op(i) || name.starts_with("s_cbranch") || name.starts_with("s_sendmsg")
+            || name.starts_with("v_cmpx") || name.contains("setreg") || name.contains("movrel")
+            || name.contains("readlane") || name.contains("readfirstlane") || name.contains("writelane") || name.contains("permlane")
+            || i.ext != Ext::None || crate::translate::may_write_sgpr(i, OP_EXEC_LO) || crate::translate::may_write_sgpr(i, OP_EXEC_LO + 1)
+        {
+            return Err(refuse("unproved control flow or lane operation in GFX12 passthrough body"));
+        }
+        // EXP has no M0 operand. The shared conservative scalar-read helper
+        // covers explicit M0 sources as well as DS and other implicit users.
+        if !m0_defined && i.enc != Enc::Exp && crate::wavered::reads_sgpr(i, OP_M0) {
+            return Err(refuse("GFX12 passthrough reads allocation M0"));
+        }
+        if i.sdst() == OP_M0 && (matches!(name, "s_mov_b32" | "s_movk_i32") || i.enc == Enc::Sop2 && !name.ends_with("64")) {
+            m0_defined = true;
+        }
+        // Only count proved full-dword writes. More complex VALU and
+        // partial memory results can use already-defined registers, but do
+        // not establish an unknown entry VGPR as initialized.
+        let full_valu_write = matches!(i.enc, Enc::Vop1 | Enc::Vop2) && (name.ends_with("_b32")
+            || name.ends_with("_f32") && !name.contains("cvt") || name.starts_with("v_cvt_f32_"));
+        let definite_write = full_valu_write || matches!(i.enc, Enc::Mubuf | Enc::Mtbuf)
+            && matches!(name, "buffer_load_format_x" | "buffer_load_format_xy" | "buffer_load_format_xyz" | "buffer_load_format_xyzw"
+                | "buffer_load_dword" | "buffer_load_dwordx2" | "buffer_load_dwordx3" | "buffer_load_dwordx4")
+            && crate::bits(i.w1, 23, 1) == 0;
+        for v in 0..9 {
+            let (read, write) = crate::wavered::vgpr_rw(i, v);
+            if read && defined & (1 << v) == 0 {
+                return Err(Refusal(format!("{:#x}: GFX12 passthrough reads unproved entry v{v}", i.pc)));
+            }
+            if write && definite_write {
+                defined |= 1 << v;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Diagnostic comparison to the existing Vulkan translator, which treats
@@ -437,6 +491,31 @@ mod tests {
         assert!(!host.contains("MSG_GS_ALLOC_REQ"));
         assert!(host.contains("s_waitcnt expcnt(0)\n  s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v5, v3\n  v_mov_b32_e32 v1, v5"));
         assert!(gfx12_preallocated_passthrough_listing(&guest.replace("  s_waitcnt expcnt(0)", "L20:\n  s_waitcnt expcnt(0)")).is_err());
+    }
+
+    #[test]
+    fn gfx12_passthrough_refuses_unproved_body_inputs() {
+        use crate::asm::{Asm, Src::{Code, I, V}};
+        let check = |a: Asm| prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap());
+        let mut read = Asm::new();
+        read.vop1("v_mov_b32", 9, V(1));
+        read.end();
+        assert!(check(read).unwrap_err().0.contains("entry v1"));
+        let mut read_m0 = Asm::new();
+        read_m0.vop1("v_mov_b32", 9, Code(crate::OP_M0));
+        read_m0.end();
+        assert!(check(read_m0).unwrap_err().0.contains("allocation M0"));
+        let mut defined = Asm::new();
+        defined.vop1("v_mov_b32", 1, V(5));
+        defined.vop1("v_mov_b32", 9, V(1));
+        defined.sop1("s_mov_b32", crate::OP_M0, I(0));
+        defined.vop1("v_mov_b32", 9, Code(crate::OP_M0));
+        defined.end();
+        assert!(check(defined).is_ok());
+        let mut branch = Asm::new();
+        branch.sopp("s_branch", 0);
+        branch.end();
+        assert!(check(branch).is_err());
     }
 
     #[test]
