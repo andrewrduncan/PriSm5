@@ -5139,7 +5139,62 @@ unsafe impl Send for Images {}
 
 pub static IMAGES: Mutex<Option<Images>> = Mutex::new(None);
 
-/// A single-image native handoff. The image cache remains locked until it is returned,
+/// Prepared through the same sampled-view lookup used by translated shaders. The token
+/// does not pin the image until the complete draw's image lease is acquired.
+#[cfg(target_os = "linux")]
+pub struct PreparedNativeSample {
+    key: ImageKey,
+    view: hal::ImageView,
+    id: u64,
+    span: u64,
+    repage: u64,
+    source: Option<(u32, u32)>,
+}
+
+/// Resolve the exact guest sampled view before sealing the translated batch. Callers must
+/// preserve the T#'s view dimension and any sampler LOD floor; unsupported aliases fail closed.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<PreparedNativeSample> {
+    use std::sync::atomic::Ordering;
+    let c = super::vk::try_ctx()?;
+    if c.sampled_export_size == 0 || c.compute.is_some() || super::vk::image_export::active() || matches!(t.ty, 14 | 15) { return None; }
+    let key = Images::key_of(t)?;
+    let span = guest_size(t)?;
+    if key.format.is_depth() || span == 0 { return None; }
+    let repage = crate::mem::repage_seq();
+    with(|im| {
+        let (view, image, _) = im.view_full(t, false, super::FRAMES.load(Ordering::Relaxed), want, None).ok()?;
+        let img = im.map.get(&key)?;
+        if img.image != image || img.overwritten || dropped(&key) != 0 || view_floor(view) != 0 { return None; }
+        // A raw host format alias, placed view or storage-channel reinterpretation cannot be
+        // validated by the same-format allocation-base descriptor proof.
+        if !img.views.iter().any(|(k, v)| *v == view && k.0 == key.format) { return None; }
+        let id = img.mem.export_id()?;
+        let source = match img.source {
+            Some(region) => Some((region, super::track::settled_gen(region)?)),
+            None if img.gpu_written => None,
+            None => return None,
+        };
+        Some(PreparedNativeSample { key, view, id, span, repage, source })
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub struct NativeSampledView {
+    /// Index into Export::sampled_backings; the array is in request order.
+    pub backing: usize,
+    pub descriptor: Vec<u8>,
+    pub allocation_descriptor: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+struct SampledLease {
+    key: ImageKey,
+    span: u64,
+    repage: u64,
+}
+
+/// A native draw image handoff (one colour target and any read-only sampled views). The image cache remains locked until it is returned,
 /// so pressure, refresh and replacement cannot orphan the backing during native work.
 #[cfg(target_os = "linux")]
 pub struct Export {
@@ -5150,9 +5205,12 @@ pub struct Export {
     pub layers: u32,
     pub generation: u64,
     pub ready: (std::os::fd::OwnedFd, u64),
+    pub sampled_backings: Vec<super::vk::image_export::SampledBacking>,
+    pub sampled_views: Vec<NativeSampledView>,
+    sampled: Vec<SampledLease>,
+    ranges: Vec<super::vk::image_export::ExternalRange>,
     cache: parking_lot::MutexGuard<'static, Option<Images>>,
     key: ImageKey,
-    image: hal::Image,
     span: u64,
     repage: u64,
     finished: bool,
@@ -5193,7 +5251,21 @@ pub unsafe fn export(guest_va: u64) -> Option<Export> {
 /// surface's actual byte range, including its tiling padding, not the host allocation size.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_with_span(guest_va: u64, guest_span: u64) -> Option<Export> {
+    unsafe { export_draw(guest_va, guest_span, &[]) }
+}
+
+/// Lease the colour target and every previously prepared sampled view atomically. Nothing is
+/// released externally until all requested views and backing identities have been checked.
+/// Duplicate sampled allocations transfer ownership once. Target feedback is refused.
+///
+/// # Safety
+/// The same routing exclusion as `export` is required for *all* image ranges. The caller
+/// must seal and drain earlier work after preparing the sampled views, and retain all native
+/// imports until the handback completes. Keep the lease on this thread.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample]) -> Option<Export> {
     use std::sync::atomic::Ordering;
+    use hal::Backend;
     let c = super::vk::try_ctx()?;
     if !c.image_export || c.compute.is_some() || super::exec::DEVICE_LOST.load(Ordering::Relaxed) || super::vk::image_export::active() {
         return None;
@@ -5228,8 +5300,55 @@ pub unsafe fn export_with_span(guest_va: u64, guest_span: u64) -> Option<Export>
     let span = img.span.max(guest_span).max(crate::mem::PAGE);
     if crate::mem::repaged_since(key.base, key.base.saturating_add(span), repage) { return None; }
     img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
+    let mut sampled_backings = Vec::new();
+    let mut sampled_views = Vec::new();
+    let mut sampled = Vec::new();
+    let mut ranges = vec![super::vk::image_export::ExternalRange::colour(image, 1, 1)];
+    let mut ids = HashMap::default();
+    for sample in samples {
+        let tex = im.map.get(&sample.key)?;
+        if tex.mem.export_id() != Some(sample.id) || sample.id == backing.id || tex.overwritten
+            || im.refreshing.contains_key(&sample.key) || im.pending_clears.contains_key(&sample.key)
+            || !tex.views.iter().any(|(k, v)| *v == sample.view && k.0 == sample.key.format)
+            || dropped(&sample.key) != 0
+            || crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample.span), sample.repage) {
+            return None;
+        }
+        match sample.source {
+            Some((region, generation)) if tex.source == Some(region) && super::track::settled_gen(region) == Some(generation) => {},
+            None if tex.gpu_written && tex.source.is_none() => {},
+            _ => return None,
+        }
+        let desc = super::vk::image_export::sampled_descriptor(c, sample.view)?;
+        let (index, allocation_descriptor) = match ids.get(&sample.id) {
+            Some((i, desc)) => (*i, Vec::<u8>::clone(desc)),
+            None => {
+                let backed = super::vk::image_export::sampled_backing(c, tex.image, tex.mem)?;
+                let key = sample.key;
+                let dim = if key.ty3d { hal::ViewDim::D3 } else if key.layers > 1 { hal::ViewDim::D2Array } else { hal::ViewDim::D2 };
+                let layers = if key.ty3d { 1 } else { key.layers };
+                let base = hal::ViewDesc {
+                    format: key.format, dim, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
+                    range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: key.levels, base_layer: 0, layers },
+                    usage: hal::ViewUsage::Sampled, min_lod: 0.0,
+                };
+                let view = hal::B::create_view(tex.image, &base).ok()?;
+                let base_desc = super::vk::image_export::sampled_descriptor(c, view);
+                hal::B::destroy_view(view);
+                let base_desc = base_desc?;
+                let i = sampled_backings.len();
+                ids.insert(sample.id, (i, base_desc.clone()));
+                sampled_backings.push(backed);
+                sampled.push(SampledLease { key, span: sample.span, repage: sample.repage });
+                ranges.push(super::vk::image_export::ExternalRange::colour(tex.image, key.levels, layers));
+                (i, base_desc)
+            }
+        };
+        tex.used.stamp(super::FRAMES.load(Ordering::Relaxed));
+        sampled_views.push(NativeSampledView { backing: index, descriptor: desc, allocation_descriptor });
+    }
     super::vk::image_export::set_active(true);
-    let ready = match super::vk::image_export::release(c, image) {
+    let ready = match super::vk::image_export::release_many(c, &ranges) {
         Ok(fd) => (fd, 1),
         Err(e) => {
             super::vk::image_export::set_active(false);
@@ -5238,7 +5357,7 @@ pub unsafe fn export_with_span(guest_va: u64, guest_span: u64) -> Option<Export>
         }
     };
     super::vk::image_export::note_export();
-    Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, cache, key, image, span, repage, finished: false })
+    Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, sampled, ranges, cache, key, span, repage, finished: false })
 }
 
 /// Outcome of a completed native write. In either case the external acquire is finished.
@@ -5255,6 +5374,7 @@ pub enum NativeWriteOutcome {
 #[cfg(target_os = "linux")]
 pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<NativeWriteOutcome, String> {
     lease.acquire(syncobj, point)?;
+    lease.discard_remapped_samples();
     if lease.mapping_changed() {
         lease.discard();
         return Ok(NativeWriteOutcome::Discarded);
@@ -5279,12 +5399,26 @@ impl Export {
     fn acquire(&self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
         use std::sync::atomic::Ordering;
         if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost during image handoff".into()); }
-        super::vk::image_export::acquire(super::vk::ctx(), self.image, syncobj, point)?;
+        super::vk::image_export::acquire_many(super::vk::ctx(), &self.ranges, syncobj, point)?;
         Ok(())
     }
 
     fn mapping_changed(&self) -> bool {
         crate::mem::repaged_since(self.key.base, self.key.base.saturating_add(self.span), self.repage)
+    }
+
+    /// A read-only native use never makes the sampled images GPU-written. Retire a sampled
+    /// copy if its guest pages changed during the handoff, independently of the colour target.
+    fn discard_remapped_samples(&mut self) {
+        if let Some(im) = self.cache.as_mut() {
+            let mut retired = Vec::new();
+            for sample in &self.sampled {
+                if crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample.span), sample.repage) {
+                    if let Some((img, _, _)) = im.drop_image(&sample.key) { retired.push(img); }
+                }
+            }
+            super::exec::bury_images(retired);
+        }
     }
 
     /// Native completion and the Vulkan acquire's own fence have already passed. The old
@@ -5303,6 +5437,7 @@ impl Export {
     /// When native commands were submitted, use native_wrote with their completion instead.
     pub unsafe fn cancel(mut self) -> Result<(), String> {
         self.acquire(self.ready.0.try_clone().map_err(|e| e.to_string())?, self.ready.1)?;
+        self.discard_remapped_samples();
         if self.mapping_changed() { self.discard(); }
         self.finished = true;
         Ok(())
@@ -13927,4 +14062,67 @@ mod export_lease_tests {
         assert!(super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
         assert!(unsafe { export(base) }.is_none());
     }
+
+    #[test]
+    #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run individually under GPU lock"]
+    fn multi_image_sampled_handoff() {
+        let target = prepare();
+        let make = |base, format, ty, dim, depth, mode| {
+            let mut t = Tsharp::decode(&[0; 8]);
+            t.base = base;
+            t.format = format;
+            t.ty = ty;
+            t.width = dim;
+            t.height = dim;
+            t.depth = depth;
+            t.sw_mode = mode;
+            t.max_mip = 2;
+            t.last_level = 2;
+            t.dst_sel = 0xfac;
+            let k = Images::key_of(&t).unwrap();
+            with(|im| {
+                let (image, mem, bytes) = im.create_in(k, false).unwrap();
+                assert_eq!(mem.export_handle(), ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: k.levels, base_layer: 0, layers: if k.ty3d { 1 } else { k.layers } };
+                im.one_shot(|cmd| {
+                    let b = hal::ImageBarrier::new(image, range, hal::Layout::Undefined, hal::Layout::General).access(hal::Access::empty(), hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL, &[], &[b]);
+                });
+                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: guest_size(&t).unwrap(), layout: Some(t), overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+                im.gpu_bases.insert(k.base);
+                im.index_owned(k);
+            });
+            t
+        };
+        let bc = make(0x7a20_0000, 169, 9, 8, 1, 9);
+        let mut mip = bc;
+        mip.base_level = 1;
+        mip.last_level = 1;
+        let volume = make(0x7a30_0000, 56, 10, 4, 4, 0);
+        let samples = [prepare_native_sample(&bc, None).unwrap(), prepare_native_sample(&mip, None).unwrap(), prepare_native_sample(&volume, None).unwrap()];
+        let lease = unsafe { export_draw(target, crate::mem::PAGE, &samples) }.unwrap();
+        assert_eq!(lease.sampled_backings.len(), 2);
+        assert_eq!(lease.sampled_views.len(), 3);
+        assert_eq!(lease.sampled_views[0].backing, lease.sampled_views[1].backing);
+        assert_ne!(lease.sampled_views[0].descriptor, lease.sampled_views[1].descriptor);
+        let address = |bytes: &[u8]| {
+            let lo = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            let hi = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            ((u64::from(hi & 0xff) << 32) | u64::from(lo)) << 8
+        };
+        for view in &lease.sampled_views {
+            assert!(matches!(view.descriptor.len(), 32 | 64));
+            assert_eq!(address(&view.descriptor), address(&view.allocation_descriptor));
+            assert_ne!(address(&view.descriptor), 0);
+        }
+        let ready = lease.ready.0.try_clone().unwrap();
+        let point = lease.ready.1;
+        assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
+        // Handback did not give the sampled views storage write generations.
+        let cache = IMAGES.lock();
+        let im = cache.as_ref().unwrap();
+        assert_eq!(im.map[&Images::key_of(&bc).unwrap()].write_gen, 0);
+        assert_eq!(im.map[&Images::key_of(&volume).unwrap()].write_gen, 0);
+    }
+
 }
