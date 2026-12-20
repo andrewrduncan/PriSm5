@@ -7945,6 +7945,9 @@ impl Cp {
                 }
                 self.last_draw = multi.take().map_or(std::borrow::Cow::Borrowed("not executed"), std::borrow::Cow::Owned);
                 let args_checked = self.args_checked.take();
+                if super::native_gfx::on() {
+                    super::native_gfx::draw(self, args.as_ref());
+                }
                 match args {
                     Some(a) => {
                         self.draw(a);
@@ -7966,9 +7969,6 @@ impl Cp {
                     if let Some(e) = self.exec.as_mut() {
                         e.add_args_check(aa, &w, vs);
                     }
-                }
-                if super::native_gfx::on() {
-                    super::native_gfx::draw(self);
                 }
                 if super::capture::capturing() {
                     let what = match opcode {

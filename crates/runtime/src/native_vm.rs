@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 mod e2_prepare;
+pub mod gfx_shadow;
 
 struct Mirror {
     vm: VmManager,
@@ -205,8 +206,11 @@ mod check {
     /// Rounds, samples compared, samples that differed, bytes that differed.
     pub static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-    fn set(check: u64, e2: u64) -> TicketSet {
+    fn set(check: u64, e2: u64, gfx: u64) -> TicketSet {
         let mut t = TicketSet::EMPTY;
+        if gfx > 0 {
+            t.add(Ticket { queue: super::gfx_shadow::GFX_QUEUE, seq: gfx });
+        }
         if check > 0 {
             t.add(Ticket { queue: QUEUE, seq: check });
         }
@@ -220,11 +224,11 @@ mod check {
     /// order by `unmapping`).
     pub fn submitted() -> TicketSet {
         let a = std::sync::atomic::Ordering::Acquire;
-        set(SUBMITTED.load(a), E2_SUBMITTED.load(a))
+        set(SUBMITTED.load(a), E2_SUBMITTED.load(a), super::gfx_shadow::GFX_SUBMITTED.load(a))
     }
 
     pub fn completed() -> TicketSet {
-        set(HANDLE.get().map_or(0, |h| h.point()), E2_HANDLE.get().map_or(0, |h| h.point()))
+        set(HANDLE.get().map_or(0, |h| h.point()), E2_HANDLE.get().map_or(0, |h| h.point()), super::gfx_shadow::GFX_HANDLE.get().map_or(0, |h| h.point()))
     }
 
     pub fn start(m: &'static Mirror) {

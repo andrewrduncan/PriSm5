@@ -9,6 +9,7 @@ pub const SET_UCONFIG_REG: u32 = 0x79;
 pub const SET_UCONFIG_REG_INDEX: u32 = 0x7A;
 pub const DRAW_INDEX_AUTO: u32 = 0x2D;
 pub const NUM_INSTANCES: u32 = 0x2F;
+pub const DRAW_INDEX_2: u32 = 0x27;
 
 impl Ib {
     /// SET_CONTEXT_REG at byte offset `reg` (0x28000..0x29000).
@@ -45,6 +46,20 @@ impl Ib {
         self.w.extend_from_slice(&[pkt3(NUM_INSTANCES, 0), instances]);
         // VGT_DRAW_INITIATOR: SOURCE_SELECT 2 = auto index
         self.w.extend_from_slice(&[pkt3(DRAW_INDEX_AUTO, 1), count, 2]);
+    }
+
+    /// VGT_INDEX_TYPE (SET_UCONFIG_REG_INDEX index 2, as RADV on gfx9+), NUM_INSTANCES and
+    /// DRAW_INDEX_2: `count` indices of `size` bytes (1, 2 or 4) at `va`, at most `max` of them.
+    pub fn draw_indexed(&mut self, va: u64, max: u32, count: u32, size: u32, instances: u32) {
+        let ty = match size {
+            1 => 2,
+            4 => 1,
+            _ => 0,
+        };
+        self.uconfig_index(0x3090C, 2, ty);
+        self.w.extend_from_slice(&[pkt3(NUM_INSTANCES, 0), instances]);
+        // VGT_DRAW_INITIATOR: SOURCE_SELECT 0 = DMA (index buffer)
+        self.w.extend_from_slice(&[pkt3(DRAW_INDEX_2, 4), max, va as u32, (va >> 32) as u32, count, 0]);
     }
 
     /// End-of-draw flush before CPU or another queue reads the colour target: RADV's

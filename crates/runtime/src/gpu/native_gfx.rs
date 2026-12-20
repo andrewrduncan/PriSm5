@@ -16,12 +16,20 @@ use super::cp::{Cp, Space};
 use backend_amd::pm4::reemit::State;
 use rdna::analysis::{Prov, Ptr, ResKind};
 use rdna::reenc::{self, DescriptorSnapshots, Descriptors, GraphicsLaunch, GraphicsPlan, GraphicsStage, NativeGfx};
+use crate::native_vm::gfx_shadow::{DrawIn, StageIn};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_GFX").ok().as_deref() == Some("census"))
+    *ON.get_or_init(|| matches!(std::env::var("DS_NATIVE_GFX").ok().as_deref(), Some("census" | "shadow")))
+}
+
+/// `DS_NATIVE_GFX=shadow`: the census, plus G4a shadow draws of fully admitted draws
+/// (`native_vm::gfx_shadow`).
+fn shadow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GFX").ok().as_deref() == Some("shadow"))
 }
 
 #[derive(Default)]
@@ -43,6 +51,8 @@ struct Census {
     full: u64,
     pending: u64,
     prog_refused: HashMap<String, u64>,
+    /// Fully admitted draws by (ES, PS) code address, and whether direct.
+    full_pairs: HashMap<(u64, u64), (u64, u64)>,
 }
 
 fn read_u32(a: u64) -> Option<u32> {
@@ -84,7 +94,7 @@ fn word(p: &Prov, user: &[u32], code_base: u64) -> Option<u32> {
 impl Census {
     /// One stage of the draw: `lo` is the SH index of SPI_SHADER_PGM_LO, `rsrc`/`user` of its
     /// RSRC1 and USER_DATA_0. None: prepared.
-    fn program(&mut self, cp: &Cp, stage: GraphicsStage, lo: u32, rsrc: u32, user_at: u32, wave: u8) -> Result<(), String> {
+    fn program(&mut self, cp: &Cp, stage: GraphicsStage, lo: u32, rsrc: u32, user_at: u32, wave: u8) -> Result<StageIn, String> {
         let sh = |i: u32| cp.reg(Space::Sh, i);
         let code_base = (sh(lo) as u64) << 8 | (sh(lo + 1) as u64 & 0xFF) << 40;
         let (rsrc1, rsrc2) = (sh(rsrc), sh(rsrc + 1));
@@ -128,8 +138,9 @@ impl Census {
             }
         }
         let key = (stage as u8, code_base, rsrc1, rsrc2, std::hash::Hasher::finish(&h));
+        let input = || StageIn { words: words.clone(), launch, user: user.clone(), buffers: buffers.clone(), samplers: samplers.clone(), images: images.clone() };
         if let Some(v) = self.programs.get(&key) {
-            return v.clone().map_or(Ok(()), Err);
+            return v.clone().map_or_else(|| Ok(input()), Err);
         }
         if self.new_this_flip >= 64 {
             return Err("pending".into());
@@ -139,7 +150,7 @@ impl Census {
         let snapshots = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
         let v = reenc::prepare_graphics(&plan, Descriptors::Guest(snapshots)).err().map(|e| e.0);
         self.programs.insert(key, v.clone());
-        v.map_or(Ok(()), Err)
+        v.map_or_else(|| Ok(input()), Err)
     }
 }
 
@@ -166,7 +177,7 @@ fn reason_class(stage: &str, why: &str) -> String {
 static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
 
 /// One draw (called with the CP state at the draw packet).
-pub fn draw(cp: &Cp) {
+pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) {
     let flip = super::capture::flips();
     let mut g = CENSUS.lock();
     let c = g.get_or_insert_with(Census::default);
@@ -185,6 +196,10 @@ pub fn draw(cp: &Cp) {
                 c.programs.len(),
                 if top.is_empty() { "none".into() } else { top.join("; ") }
             );
+            let mut pairs: Vec<_> = c.full_pairs.iter().collect();
+            pairs.sort_by(|a, b| b.1.cmp(a.1));
+            let top: Vec<String> = pairs.iter().take(12).map(|((e, p), (n, d))| format!("{e:#x}/{p:#x} {n} ({d} direct)")).collect();
+            crate::info!("native gfx census (flip {flip}): {} fully admitted program pairs: {}", c.full_pairs.len(), top.join(", "));
             let mut reasons: Vec<_> = c.refused.iter().collect();
             reasons.sort_by(|a, b| b.1.cmp(a.1));
             let top: Vec<String> = reasons.iter().take(6).map(|(r, n)| format!("{n}x {r}")).collect();
@@ -216,7 +231,7 @@ pub fn draw(cp: &Cp) {
         .verdicts
         .entry(key)
         .or_insert_with(|| {
-            let (s, r) = State::from_guest(words);
+            let (s, r) = State::from_guest(words.iter().copied());
             r.admit(&s).err()
         })
         .clone();
@@ -248,5 +263,24 @@ pub fn draw(cp: &Cp) {
         c.pending += 1;
     } else if state_ok && es.is_ok() && ps.is_ok() {
         c.full += 1;
+        let pair = (es.as_ref().map_or(0, |s| s.launch.code_base), ps.as_ref().map_or(0, |s| s.launch.code_base));
+        let is_direct = args.is_some_and(|a| a.gpu.is_none() && a.base_vertex.unwrap_or(0) == 0 && a.first_instance == 0 && a.base_inst.is_none());
+        let e = c.full_pairs.entry(pair).or_default();
+        e.0 += 1;
+        e.1 += is_direct as u64;
+        // G4a: a direct draw (no GPU-written arguments, no base vertex or first instance).
+        let direct = args.filter(|a| a.gpu.is_none() && a.base_vertex.unwrap_or(0) == 0 && a.first_instance == 0 && a.base_inst.is_none());
+        if let (true, Some(a), Ok(es), Ok(ps)) = (shadow(), direct, es, ps) {
+            if crate::native_vm::gfx_shadow::wanted() {
+                let mask = ctx(0x28238);
+                let targets: Vec<(u32, u32, u32)> = (0..8u32)
+                    .filter(|i| (ctx(0x28C70 + 0x3C * i) >> 2) & 0x1F != 0 && (mask >> (4 * i)) & 0xF != 0)
+                    .map(|i| (i, ctx(0x28C70 + 0x3C * i), ctx(0x28EC0 + 4 * i)))
+                    .collect();
+                let index = a.index.map(|(va, sz)| (va, sz, a.count));
+                drop(g);
+                crate::native_vm::gfx_shadow::draw(DrawIn { regs: &words, es, ps, targets, count: a.count, instances: a.instances, index });
+            }
+        }
     }
 }

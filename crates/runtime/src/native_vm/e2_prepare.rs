@@ -13,7 +13,7 @@ use std::time::Instant;
 
 const REENC_VERSION: u32 = 1;
 
-fn program_store() -> &'static store::Store {
+pub(super) fn program_store() -> &'static store::Store {
     static STORE: OnceLock<store::Store> = OnceLock::new();
     STORE.get_or_init(|| store::Store::open(store::Store::default_dir()))
 }
