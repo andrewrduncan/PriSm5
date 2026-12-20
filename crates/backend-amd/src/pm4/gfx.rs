@@ -120,3 +120,12 @@ pub fn preamble_gfx11(ib: &mut Ib, code_va: u64, attr_ring_va: u64) {
 
 /// Attribute ring size RADV programs on gfx1151 (SPI_ATTRIBUTE_RING_SIZE.MEM_SIZE 0x15: 22 x 64 KiB).
 pub const ATTR_RING_BYTES: u64 = 22 << 16;
+
+/// The gfx11 attribute ring's buffer descriptor (Mesa ac_build_attr_ring_descriptor): 32_32_32_32_FLOAT,
+/// 16-byte swizzle, index stride 32 elements, OOB_SELECT structured-with-offset. The NGG program sets
+/// the stride itself (RADV's code ORs 16 into word 1).
+pub fn attr_ring_descriptor(va: u64, size: u32) -> [u32; 4] {
+    const FORMAT_32_32_32_32_FLOAT: u32 = 63; // GFX11_FORMAT
+    let dst_sel = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    [va as u32, ((va >> 32) as u32 & 0xffff) | (3 << 30), size, dst_sel | (FORMAT_32_32_32_32_FLOAT << 12) | (2 << 21)]
+}
