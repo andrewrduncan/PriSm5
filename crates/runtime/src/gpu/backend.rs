@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use super::{dmempool, exec, present};
 
+pub(super) mod immediate;
+
 /// Immediate recording is statically dispatched on every command. The concrete queue also
 /// owns the Vulkan recording strategy (held work, promises, deferred submissions).
 pub use super::exec::Exec as VulkanQueue;
