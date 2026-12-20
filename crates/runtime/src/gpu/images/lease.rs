@@ -97,15 +97,25 @@ impl Drop for Reservation {
     }
 }
 
+pub(super) fn any() -> bool { COUNT.load(Ordering::Acquire) != 0 }
+
+pub(super) fn key_reserved(key: &ImageKey) -> bool {
+    any() && REGISTRY.lock().records.iter().any(|r| r.footprint.keys.contains(key))
+}
+
+pub(super) fn base_reserved(base: u64) -> bool {
+    planes_conflict(&[(base, 1)])
+}
+
 /// A declared image access intersects an external ownership reservation.
 pub(super) fn planes_conflict(ranges: &[(u64, u64)]) -> bool {
-    COUNT.load(Ordering::Acquire) != 0 && REGISTRY.lock().records.iter().any(|r| r.footprint.planes_overlap(ranges))
+    any() && REGISTRY.lock().records.iter().any(|r| r.footprint.planes_overlap(ranges))
 }
 
 /// Raw buffer writes must also avoid guest image metadata. Unknown metadata
 /// extents make any nonempty raw write set refuse until they are supplied.
 pub(super) fn buffer_writes_conflict(ranges: &[(u64, u64)]) -> bool {
-    COUNT.load(Ordering::Acquire) != 0 && REGISTRY.lock().records.iter().any(|r| r.footprint.writes_overlap(ranges))
+    any() && REGISTRY.lock().records.iter().any(|r| r.footprint.writes_overlap(ranges))
 }
 
 #[cfg(test)]
