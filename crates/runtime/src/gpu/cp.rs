@@ -13,7 +13,7 @@
 //! decoded and counted but not rendered yet.
 
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
-use guest_gpu::pm4::{compare, Header, PacketType};
+use guest_gpu::pm4::{compare, Framing, Header, PacketType};
 use guest_gpu::ir::{self, Control, ContextStack, Dispatch, Draw, Frame, Marker, Memory, Node, Op, State, Sync as IrSync};
 use guest_gpu::registers::{Bank, ControlState};
 use std::collections::{HashMap, HashSet};
@@ -3440,21 +3440,15 @@ impl Cp {
             }
             let h = f.rd(cur);
             let header = Header::new(h);
-            match header.packet_type() {
-                PacketType::Type3 => {}
-                PacketType::Type2 => {
+            let n = match header.framing() {
+                Framing::Packet { payload } => payload,
+                Framing::Filler => {
                     cur += 4;
                     continue;
                 }
                 _ => return Some(cur),
-            }
-            let count = header.count_field();
+            };
             let opcode = header.opcode();
-            if count == 0x3FFF {
-                cur += 4;
-                continue;
-            }
-            let n = count as u64 + 1;
             let next = cur + 4 * (n + 1);
             let kept = if self.compute { matches!(opcode, op::WRITE_DATA | op::WAIT_REG_MEM | op::WAIT_REG_MEM64) } else { matches!(opcode, op::RELEASE_MEM | op::WAIT_REG_MEM | op::WAIT_REG_MEM64) };
             // (Multi-draws: in a run only where it holds them, `run_multi`.)
@@ -4144,24 +4138,18 @@ impl Cp {
         while c < end && valid(c, 4) {
             let h = f.rd(c);
             let header = Header::new(h);
-            match header.packet_type() {
-                PacketType::Type3 => {}
-                PacketType::Type2 => {
+            let len = match header.framing() {
+                Framing::Packet { payload } => payload,
+                Framing::Filler => {
                     c += 4;
                     continue;
                 }
                 _ => break,
-            }
-            let count = header.count_field();
-            if count == 0x3FFF {
-                c += 4;
-                continue;
-            }
+            };
             if header.predicated() {
                 break;
             }
             let opc = header.opcode();
-            let len = count as u64 + 1;
             let next = c + 4 * (len + 1);
             if next > end || !valid(c, 4 * (len + 1)) {
                 break;
@@ -4234,25 +4222,19 @@ impl Cp {
             let h = f.rd(c);
             let header = Header::new(h);
             sig = (sig ^ h as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            match header.packet_type() {
-                PacketType::Type3 => {}
-                PacketType::Type2 => {
+            let n = match header.framing() {
+                Framing::Packet { payload } => payload,
+                Framing::Filler => {
                     c += 4;
                     continue;
                 }
                 _ => break c,
-            }
-            let count = header.count_field();
-            if count == 0x3FFF {
-                c += 4;
-                continue;
-            }
+            };
             if header.predicated() {
                 why = 0x133;
                 break c;
             }
             let opc = header.opcode();
-            let n = count as u64 + 1;
             let next = c + 4 * (n + 1);
             if next > end || !valid(c, 4 * (n + 1)) {
                 break c;
@@ -4414,16 +4396,10 @@ impl Cp {
             while c < s {
                 let h = f.rd(c);
                 let header = Header::new(h);
-                if header.packet_type() == PacketType::Type2 {
+                let Framing::Packet { payload: n } = header.framing() else {
                     c += 4;
                     continue;
-                }
-                let count = header.count_field();
-                if count == 0x3FFF {
-                    c += 4;
-                    continue;
-                }
-                let n = count as u64 + 1;
+                };
                 let at = c;
                 let opc = header.opcode();
                 let p = |i: u64| f.rd(at + 4 * (1 + i));
@@ -4485,16 +4461,10 @@ impl Cp {
             while c < run_end {
                 let h = f.rd(c);
                 let header = Header::new(h);
-                if header.packet_type() == PacketType::Type2 {
+                let Framing::Packet { payload: n } = header.framing() else {
                     c += 4;
                     continue;
-                }
-                let count = header.count_field();
-                if count == 0x3FFF {
-                    c += 4;
-                    continue;
-                }
-                let n = count as u64 + 1;
+                };
                 let at = c;
                 let p = |i: u64| f.rd(at + 4 * (1 + i));
                 let node = ir::decode(at, h, n, &p);
@@ -5849,20 +5819,14 @@ impl Cp {
             }
             let h = unsafe { rd32(cur) };
             let header = Header::new(h);
-            match header.packet_type() {
-                PacketType::Type3 => {}
-                PacketType::Type2 => {
+            let words = match header.framing() {
+                Framing::Packet { payload } => payload,
+                Framing::Filler => {
                     cur += 4;
                     continue;
                 }
                 _ => return (n, "a header".into()),
-            }
-            let count = header.count_field();
-            if count == 0x3FFF {
-                cur += 4;
-                continue;
-            }
-            let words = count as u64 + 1;
+            };
             let next = cur + 4 * (words + 1);
             if h & 1 != 0 || next > end || !valid(cur, 4 * (words + 1)) {
                 return (n, "a predicated or cut packet".into());
@@ -5967,9 +5931,9 @@ impl Cp {
             }
             let h = f.rd(cur);
             let header = Header::new(h);
-            match header.packet_type() {
-                PacketType::Type3 => {}
-                PacketType::Type2 => {
+            let n = match header.framing() {
+                Framing::Packet { payload } => payload,
+                Framing::Filler => {
                     cur += 4;
                     continue;
                 }
@@ -5977,19 +5941,13 @@ impl Cp {
                     why = END_HEADER;
                     break;
                 }
-            }
-            let count = header.count_field();
-            if count == 0x3FFF {
-                cur += 4;
-                continue;
-            }
+            };
             // Predicated packets may be skipped at execution.
             if header.predicated() {
                 why = END_PREDICATED;
                 break;
             }
             let opcode = header.opcode();
-            let n = count as u64 + 1;
             let next = cur + 4 * (n + 1);
             if next > end || !valid(cur, 4 * (n + 1)) {
                 why = END_BUFFER;
@@ -6553,25 +6511,19 @@ impl Cp {
             }
             let h = f.rd(cur);
             let header = Header::new(h);
-            match header.packet_type() {
-                PacketType::Type3 => {}
-                PacketType::Type2 => {
+            let n = match header.framing() {
+                Framing::Packet { payload } => payload,
+                Framing::Filler => {
                     cur += 4;
                     continue;
                 }
-                PacketType::Type0 => {
-                    cur += 4 * (header.count_field() as u64 + 2);
+                Framing::Registers { payload } => {
+                    cur += 4 * (payload + 1);
                     continue;
                 }
-                _ => return Err("bad packet header"),
-            }
-            let count = header.count_field();
+                Framing::Bad => return Err("bad packet header"),
+            };
             let opcode = header.opcode();
-            if count == 0x3FFF {
-                cur += 4;
-                continue;
-            }
-            let n = count as u64 + 1;
             if !valid(cur, 4 * (n + 1)) {
                 return Err("packet outside guest memory");
             }
@@ -7313,31 +7265,24 @@ impl Cp {
             }
             let h = f.rd(cur);
             let header = Header::new(h);
-            match header.packet_type() {
-                PacketType::Type3 => {}
-                PacketType::Type2 => {
+            let n = match header.framing() {
+                Framing::Packet { payload } => payload,
+                Framing::Filler => {
                     cur += 4;
                     continue;
                 }
-                PacketType::Type0 => {
+                Framing::Registers { payload } => {
                     // Type-0: base register + (count + 1) values.
-                    let n = header.count_field() as u64 + 1;
-                    cur += 4 * (n + 1);
+                    cur += 4 * (payload + 1);
                     self.note("type-0 packet skipped");
                     continue;
                 }
-                _ => {
+                Framing::Bad => {
                     crate::error!("gpu[{}]: bad packet header {h:#010x} at {cur:#x}{}", self.name, words_around(cur));
                     break;
                 }
-            }
-            let count = header.count_field();
+            };
             let opcode = header.opcode();
-            if count == 0x3FFF {
-                cur += 4; // header-only NOP
-                continue;
-            }
-            let n = count as u64 + 1; // payload dwords
             let next = cur + 4 * (n + 1);
             if next > end + 4 * 0x4000 || !valid(cur, 4 * (n + 1)) {
                 crate::error!("gpu[{}]: packet {opcode:#x} at {cur:#x} overruns its buffer", self.name);

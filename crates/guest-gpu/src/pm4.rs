@@ -47,6 +47,30 @@ impl Header {
     pub const fn predicated(self) -> bool {
         self.0 & 1 != 0
     }
+
+    /// What the word at the read pointer is, and how far the stream goes on after it.
+    #[inline]
+    pub const fn framing(self) -> Framing {
+        match self.packet_type() {
+            PacketType::Type3 if self.count_field() == 0x3fff => Framing::Filler,
+            PacketType::Type3 => Framing::Packet { payload: self.count_field() as u64 + 1 },
+            PacketType::Type2 => Framing::Filler,
+            PacketType::Type0 => Framing::Registers { payload: self.count_field() as u64 + 1 },
+            PacketType::Type1 => Framing::Bad,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Framing {
+    /// One word that does nothing: a type-2 packet, or a type-3 header of the all-ones count.
+    Filler,
+    /// A type-3 packet with this many words after its header.
+    Packet { payload: u64 },
+    /// A type-0 packet (register writes, which no title's streams should have).
+    Registers { payload: u64 },
+    /// A type-1 header: not a command stream.
+    Bad,
 }
 
 /// DISPATCH_INDIRECT's argument location. The graphics ring uses a byte
@@ -193,6 +217,17 @@ pub const fn compare(function: u32, value: u64, reference: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn framing_tells_packets_from_fillers() {
+        let f = |w: u32| Header::new(w).framing();
+        assert_eq!(f(3 << 30 | 4 << 16), Framing::Packet { payload: 5 });
+        assert_eq!(f(3 << 30 | 0x3ffe << 16), Framing::Packet { payload: 0x3fff });
+        assert_eq!(f(3 << 30 | 0x3fff << 16), Framing::Filler);
+        assert_eq!(f(2 << 30 | 7 << 16), Framing::Filler);
+        assert_eq!(f(0x3fff << 16), Framing::Registers { payload: 0x4000 }, "type 0 has no all-ones form");
+        assert_eq!(f(1 << 30), Framing::Bad);
+    }
 
     #[test]
     fn waits_decode_width_and_mask_in_two_steps() {
