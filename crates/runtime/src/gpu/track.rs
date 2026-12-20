@@ -20,7 +20,7 @@
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use crate::platform::os::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READONLY, PAGE_READWRITE};
+use crate::platform::os::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READONLY, PAGE_READWRITE};
 
 const PAGE: u64 = 4096;
 
@@ -308,8 +308,7 @@ fn bucket_span(base: u64, len: u64) -> std::ops::RangeInclusive<u64> {
 }
 
 fn set_prot(page: u64, n: u64, prot: u32) -> bool {
-    let mut old = 0u32;
-    unsafe { VirtualProtect(page as _, (n * PAGE) as usize, prot, &mut old) != 0 }
+    crate::platform::guestvm::protect(page, n * PAGE, prot).is_ok()
 }
 
 /// Writable guest mappings covering [base, base+size): (start, end, Windows
