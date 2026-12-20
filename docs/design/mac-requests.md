@@ -58,7 +58,17 @@ that:
   list the backend can encode as a GPU-side wait (an `MTLEvent`), not a stop for the CPU
   decoder; the decoder only stops for waits whose result the CPU itself must read.
 
-## 6. Optional: audio diagnostics
+## 6. Choosing the Metal backend (after M5)
+
+`gpu_backend::select` knows `vulkan`, `native` and `auto` only, and `runtime/src/gpu/backend.rs`'s
+`active()` returns the Vulkan backend statically. Ask: `select` accepts `metal` (and `auto` picks
+it on macOS when its `Caps` say available), and `active()` returns a backend registered at start
+(`&'static dyn Backend`, set once before guest code runs) so a crate outside the runtime can
+supply it. The front end's work-list path (`gpu/front.rs`, `DS_WORK_LISTS=1`) is then the Metal
+backend's only path: Metal has no immediate executor. PC cost: one load of a static where
+`active()` is called.
+
+## 7. Optional: audio diagnostics
 
 `hle/libs/audio2.rs`: a count of pushes and time blocked on the output queue, in the periodic
 status line (commit `cc120310` on `recomp`). Helps tell "the title's mixing is late" from "the
