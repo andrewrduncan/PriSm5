@@ -491,8 +491,9 @@ mod tests {
         let load = decoded.iter().find(|i| i.base_name() == Some("s_buffer_load_dword")).unwrap();
         assert!(decoded.iter().any(|i| i.base_name() == Some("s_and_b32") && i.sdst() == load.smem_sbase() + 1 && i.lit == Some(0xffff)));
         let byte_unaligned = [Some([0x76b1f3c0, 0x00010010, 113, 0x01005204])];
+        let byte_unaligned_base = [Some([0x76b1f3c1, 0x00010010, 112, 0x01005204])];
         let stride_two = [Some([0x76b1f3c0, 0x00020010, 56, 0x01005204])];
-        for buffers in [&byte_unaligned, &stride_two, &raw_unaligned] {
+        for buffers in [&byte_unaligned, &byte_unaligned_base, &stride_two, &raw_unaligned] {
             assert!(prepare(&program, Descriptors::Guest(DescriptorSnapshots { buffers, ..DescriptorSnapshots::default() })).is_err());
         }
         for offset in [1, 2] {
