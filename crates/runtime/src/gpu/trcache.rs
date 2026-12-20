@@ -103,14 +103,30 @@ struct Ready {
     map: std::collections::HashMap<String, Output>,
     bytes: usize,
     used: std::collections::HashSet<String>,
+    /// The kept lists of loads, the last run's first (`ORDER_FILES`), each with its names;
+    /// the one being decoded, the next name of it, and a count that changes when another list
+    /// is taken (what was decoded for the list before is dropped).
+    lists: Vec<(Vec<String>, std::collections::HashSet<String>)>,
+    active: usize,
+    next: usize,
+    epoch: u64,
+    /// This run's loads found in each list, and how often the list was changed.
+    votes: [u32; ORDER_FILES.len()],
+    changes: u32,
 }
+
+/// The lists of loads kept in a store's directory: the last run's, and those of up to two
+/// runs before it that loaded other files (another set of translation switches, another
+/// title's area: runs that alternate between two sets each find their own list).
+const ORDER_FILES: [&str; 3] = ["order.lst", "order.1", "order.2"];
 
 static READY: Mutex<Option<Ready>> = Mutex::new(None);
 static TAKEN: Condvar = Condvar::new();
 /// This run's loads in order, appended to `order.new`.
 static ORDER: Mutex<Option<std::fs::File>> = Mutex::new(None);
-/// [decoded ahead, taken from those, their decode ns, names in last run's list].
-static DECODED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// [decoded ahead, taken from those, their decode ns, names in the list being decoded, times
+/// another kept list was taken].
+static DECODED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn preload_mb() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
@@ -127,66 +143,150 @@ fn keys_of(name: &str) -> Option<(u64, u64)> {
     Some((u64::from_str_radix(it.next()?, 16).ok()?, u64::from_str_radix(it.next()?, 16).ok()?))
 }
 
-/// Starts the loads ahead of use (module notes): last run's list becomes `order.lst` (a list
-/// much shorter than the one kept, a run that ended early, is dropped), this run's begins,
-/// and the threads decode the kept list in order.
+/// Starts the loads ahead of use (module notes): last run's list (`order.new`) takes the
+/// place of the kept list most of its names are in (unless it is much shorter: a run that
+/// ended early), or becomes a list of its own, the newest (`ORDER_FILES`); this run's begins,
+/// and the threads decode the newest list in order until this run's loads show another list
+/// to be the one (`take_ahead`).
 fn preload(dir: &std::path::Path) {
     if preload_mb() == 0 {
         return;
     }
-    let (new, kept) = (dir.join("order.new"), dir.join("order.lst"));
-    let lines = |p: &std::path::Path| std::fs::read_to_string(p).map(|s| s.lines().filter(|l| keys_of(l).is_some()).map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
-    let (last, old) = (lines(&new), lines(&kept));
-    let list = if last.len() * 2 >= old.len() && !last.is_empty() {
-        let _ = std::fs::rename(&new, &kept);
-        last
-    } else {
-        old
+    let new = dir.join("order.new");
+    let lines = |p: &std::path::Path| {
+        // (A name once: a list may repeat one a run loaded for two programs.)
+        let mut seen = std::collections::HashSet::new();
+        std::fs::read_to_string(p).map(|s| s.lines().filter(|l| keys_of(l).is_some() && seen.insert(l.to_string())).map(str::to_string).collect::<Vec<_>>()).unwrap_or_default()
     };
+    let last = lines(&new);
+    let mut kept: Vec<Vec<String>> = ORDER_FILES.iter().map(|f| lines(&dir.join(f))).filter(|l| !l.is_empty()).collect();
+    let before = kept.clone();
+    kept_with(&mut kept, last);
+    if kept != before {
+        for (k, f) in ORDER_FILES.iter().enumerate() {
+            match kept.get(k) {
+                Some(l) => {
+                    let _ = std::fs::write(dir.join(f), l.join("\n") + "\n");
+                }
+                None => {
+                    let _ = std::fs::remove_file(dir.join(f));
+                }
+            }
+        }
+    }
     let _ = std::fs::remove_file(&new);
     *ORDER.lock() = std::fs::OpenOptions::new().create(true).append(true).open(&new).ok();
-    *READY.lock() = Some(Ready::default());
-    // (A name once: a list may repeat one a run loaded for two programs.)
-    let mut seen = std::collections::HashSet::new();
-    let list: std::sync::Arc<Vec<String>> = std::sync::Arc::new(list.into_iter().filter(|n| seen.insert(n.clone())).collect());
-    DECODED[3].store(list.len() as u64, Ordering::Relaxed);
-    if list.is_empty() {
+    DECODED[3].store(kept.first().map_or(0, |l| l.len()) as u64, Ordering::Relaxed);
+    let none = kept.is_empty();
+    *READY.lock() = Some(Ready { lists: kept.into_iter().map(|l| (l.clone(), l.into_iter().collect())).collect(), ..Ready::default() });
+    if none {
         return;
     }
-    let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let budget = preload_mb() << 20;
     for t in 0..2 {
-        let (list, next, dir) = (list.clone(), next.clone(), dir.to_path_buf());
+        let dir = dir.to_path_buf();
         let _ = std::thread::Builder::new().name(format!("trcache-preload-{t}")).spawn(move || {
+            let began = std::time::Instant::now();
             loop {
-                let k = next.fetch_add(1, Ordering::Relaxed);
-                let Some(name) = list.get(k) else { return };
-                {
-                    // (Room first: what was decoded waits to be taken.)
-                    let mut r = READY.lock();
-                    while r.as_ref().is_some_and(|r| r.bytes >= budget) {
-                        TAKEN.wait_for(&mut r, std::time::Duration::from_millis(500));
+                let (name, epoch) = {
+                    let mut g = READY.lock();
+                    loop {
+                        let Some(r) = g.as_mut() else { return };
+                        // (Room first: what was decoded waits to be taken.)
+                        if r.bytes >= budget {
+                            TAKEN.wait_for(&mut g, std::time::Duration::from_millis(500));
+                            continue;
+                        }
+                        match r.lists[r.active].0.get(r.next) {
+                            Some(n) => {
+                                r.next += 1;
+                                if !r.used.contains(n) {
+                                    break (n.clone(), r.epoch);
+                                }
+                            }
+                            // (The list's end: another list may still be taken while the run
+                            // is young.)
+                            None if began.elapsed().as_secs() < 300 && r.lists.len() > 1 && r.changes < 2 => {
+                                TAKEN.wait_for(&mut g, std::time::Duration::from_millis(500));
+                            }
+                            None => return,
+                        }
                     }
-                    if r.as_ref().is_none_or(|r| r.used.contains(name)) {
-                        continue;
-                    }
-                }
-                let Some((plan_key, spec_hash)) = keys_of(name) else { continue };
+                };
+                let Some((plan_key, spec_hash)) = keys_of(&name) else { continue };
                 let t0 = std::time::Instant::now();
                 // (The bytes the read-ahead holds, `read_file`, else the file.)
-                let Ok(z) = read_file(&dir.join(name)) else { continue };
+                let Ok(z) = read_file(&dir.join(&name)) else { continue };
                 let Some(out) = miniz_oxide::inflate::decompress_to_vec(&z).ok().and_then(|b| decode(&b, plan_key, spec_hash)) else { continue };
                 let size = out.spirv.len() * 4;
                 let mut r = READY.lock();
                 let Some(r) = r.as_mut() else { return };
-                if !r.used.contains(name) {
+                if r.epoch == epoch && !r.used.contains(&name) {
                     r.bytes += size;
-                    r.map.insert(name.clone(), out);
+                    r.map.insert(name, out);
                     DECODED[0].fetch_add(1, Ordering::Relaxed);
                     DECODED[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
             }
         });
+    }
+}
+
+/// The kept lists (`ORDER_FILES`, newest first) with the last run's list `last` taken in: in
+/// the place of the list half of its names are in, at the front (the newer one, unless that
+/// run ended early: a list under half as long is dropped), else as a list of its own at the
+/// front, the oldest of three going (a list of a few names that fits none is dropped).
+fn kept_with(kept: &mut Vec<Vec<String>>, last: Vec<String>) {
+    if last.is_empty() {
+        return;
+    }
+    let names: std::collections::HashSet<&String> = last.iter().collect();
+    let same = kept.iter().position(|k| k.iter().filter(|n| names.contains(n)).count() * 2 >= last.len());
+    match same {
+        Some(g) => {
+            let old = kept.remove(g);
+            kept.insert(0, if last.len() * 2 >= old.len() { last } else { old });
+        }
+        None if last.len() >= 64 || kept.is_empty() => {
+            kept.insert(0, last);
+            kept.truncate(ORDER_FILES.len());
+        }
+        None => {}
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::kept_with;
+
+    fn l(tag: &str, n: usize) -> Vec<String> {
+        (0..n).map(|k| format!("{tag}{k:04x}-0.tr")).collect()
+    }
+
+    #[test]
+    fn a_run_of_another_set_keeps_the_lists_of_both() {
+        let mut kept = vec![l("a", 200)];
+        kept_with(&mut kept, l("b", 150));
+        assert_eq!(kept, vec![l("b", 150), l("a", 200)]);
+        // The first set again: its list comes to the front, the other stays.
+        let mut again = l("a", 190);
+        again.push("c0000-0.tr".into());
+        kept_with(&mut kept, again.clone());
+        assert_eq!(kept, vec![again, l("b", 150)]);
+        // A run that ended early leaves its set's list as it was, at the front.
+        kept_with(&mut kept, l("b", 40));
+        assert_eq!(kept[0], l("b", 150));
+        assert_eq!(kept.len(), 2);
+        // A fourth set: the oldest list goes.
+        kept_with(&mut kept, l("d", 100));
+        kept_with(&mut kept, l("e", 100));
+        assert_eq!(kept, vec![l("e", 100), l("d", 100), l("b", 150)]);
+        // A few loads that fit no list are not one.
+        kept_with(&mut kept, l("f", 10));
+        assert_eq!(kept[0], l("e", 100));
+        // Nothing loaded: nothing changes.
+        kept_with(&mut kept, Vec::new());
+        assert_eq!(kept.len(), 3);
     }
 }
 
@@ -200,6 +300,29 @@ fn take_ahead(name: &str) -> Option<Output> {
     let mut r = READY.lock();
     let r = r.as_mut()?;
     r.used.insert(name.to_string());
+    // (Which kept list this run follows: the one its loads are in. Another than the one being
+    // decoded, clearly so: that one from its start, and what was decoded goes. cw6,
+    // 2026-12-20, after four runs with other translation switches: 984 decoded, 0 taken,
+    // 259 MiB waiting for nobody and the threads waiting for room.)
+    for (k, l) in r.lists.iter().enumerate() {
+        if l.1.contains(name) {
+            r.votes[k] += 1;
+        }
+    }
+    let best = (0..r.lists.len()).max_by_key(|&k| r.votes[k]).unwrap_or(0);
+    if best != r.active && r.changes < 2 && r.votes[best] >= 16 && r.votes[best] >= 4 * r.votes[r.active] {
+        r.active = best;
+        r.next = 0;
+        r.epoch += 1;
+        r.changes += 1;
+        r.map.clear();
+        r.bytes = 0;
+        DECODED[3].store(r.lists[best].0.len() as u64, Ordering::Relaxed);
+        DECODED[4].fetch_add(1, Ordering::Relaxed);
+        TAKEN.notify_all();
+        crate::info!("translation store: this run's loads are in another kept list ({} of them, {} in the one decoded so far): decoding that one, {} names", r.votes[best], r.votes.iter().enumerate().filter(|&(k, _)| k != best).map(|(_, v)| *v).max().unwrap_or(0), r.lists[best].0.len());
+        return None;
+    }
     let out = r.map.remove(name)?;
     r.bytes = r.bytes.saturating_sub(out.spirv.len() * 4);
     TAKEN.notify_all();
@@ -324,8 +447,16 @@ pub fn read_ahead(what: &str, dir: &std::path::Path, exts: &[&str], budget: u64)
     // (Where the directory has the last run's list of loads, `preload`'s, only its files: those
     // are decoded ahead from these bytes, and the others' bytes were held all session for
     // nobody; ~150 MiB of 766 on GTA VI's store, pa5 2026-12-20. Reviews TW-3.)
-    let listed: Option<std::collections::HashMap<String, usize>> =
-        std::fs::read_to_string(dir.join("order.lst")).ok().map(|l| l.lines().enumerate().map(|(k, n)| (n.to_string(), k)).collect()).filter(|m: &std::collections::HashMap<String, usize>| !m.is_empty());
+    // (Every kept list's, `ORDER_FILES`, the newest list's first: which of them this run
+    // follows shows only with its loads.)
+    let mut names: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for f in ORDER_FILES {
+        for n in std::fs::read_to_string(dir.join(f)).unwrap_or_default().lines() {
+            let k = names.len();
+            names.entry(n.to_string()).or_insert(k);
+        }
+    }
+    let listed: Option<std::collections::HashMap<String, usize>> = Some(names).filter(|m| !m.is_empty());
     let place = |f: &PathBuf| listed.as_ref().and_then(|m| f.file_name().and_then(|n| n.to_str()).and_then(|n| m.get(n).copied()));
     if listed.is_some() && preload_mb() != 0 {
         files.retain(|f| place(&f.2).is_some());
@@ -520,7 +651,7 @@ pub fn status() -> String {
         verified
     } else {
         let waiting = READY.lock().as_ref().map_or(0, |r| r.bytes >> 20);
-        format!("{verified}; ahead of use: {} of last run's {} decoded ({:.0} us each), {} taken, {waiting} MiB waiting", a[0], a[3], a[2] as f64 / a[0].max(1) as f64 / 1000.0, a[1])
+        format!("{verified}; ahead of use: {} of the followed list's {} decoded ({:.0} us each), {} taken, {waiting} MiB waiting, another kept list taken {} times", a[0], a[3], a[2] as f64 / a[0].max(1) as f64 / 1000.0, a[1], a[4])
     };
     format!(
         "    translation store: {} loaded ({:.0} us each, {:.0} of them reading the file; {} over 5 ms; files read ahead: {} used, {} MiB held), {} stored ({} MiB), {} not stored yet, {} unreadable{verified}; {} let go after their pipelines went to the store only ({} wait for their file)\n",
