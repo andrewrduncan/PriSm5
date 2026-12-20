@@ -1334,26 +1334,38 @@ impl SpanSlots {
 }
 
 /// One thread's ranges no import can cover, their memory being mapped in part: where each one's
-/// mapped run ends (None: nothing at its base). Good until a mapping changes (`maps_generation`).
+/// mapped run ends (None: nothing at its base). Good until a mapping change touches the range asked
+/// about, or a view change (`Unmappable::get`).
 #[derive(Default)]
 struct Unmappable {
-    generation: (u64, u64),
-    ranges: Vec<(u64, u64, Option<u64>)>,
+    /// The view generation the entries hold for (`maps_generation`'s second).
+    view_gen: u64,
+    /// (base, end, run end, the mapping generation it was asked at, the range asked about).
+    ranges: Vec<(u64, u64, Option<u64>, u64, (u64, u64))>,
 }
 
 impl Unmappable {
     const LEN: usize = 16;
 
+    /// An entry holds while no mapping change since its generation touched the range it asked
+    /// about (`mem::table_view_held_for`), not only while no change happened anywhere: GTA VI's
+    /// streaming changes mappings ~1,400 times a second, and each emptied it, sending the next
+    /// binding to `mapping_run` and the table's lock (9.7 s of waits in 150 s, mh1 2026-12-20).
     fn get(&self, generation: (u64, u64), base: u64, end: u64) -> Option<Option<u64>> {
-        (self.generation == generation).then(|| self.ranges.iter().find(|x| (x.0, x.1) == (base, end)).map(|x| x.2)).flatten()
+        if self.view_gen != generation.1 {
+            return None;
+        }
+        let x = self.ranges.iter().find(|x| (x.0, x.1) == (base, end))?;
+        (x.3 == generation.0 || crate::mem::table_view_held_for(x.3, x.4 .0, x.4 .1)).then_some(x.2)
     }
 
-    fn put(&mut self, generation: (u64, u64), base: u64, end: u64, run_end: Option<u64>) {
-        if self.generation != generation {
-            self.generation = generation;
+    fn put(&mut self, generation: (u64, u64), base: u64, end: u64, asked: (u64, u64), run_end: Option<u64>) {
+        if self.view_gen != generation.1 {
+            self.view_gen = generation.1;
             self.ranges.clear();
         }
-        self.ranges.insert(0, (base, end, run_end));
+        self.ranges.retain(|x| (x.0, x.1) != (base, end));
+        self.ranges.insert(0, (base, end, run_end, generation.0, asked));
         self.ranges.truncate(Self::LEN);
     }
 }
@@ -1491,11 +1503,12 @@ fn mapped_short(base: u64, end: u64) -> Option<Option<u64>> {
         return Some(known);
     }
     let w = window_bytes();
-    let run_end = mapping_run(base, base & !(w - 1), end.checked_next_multiple_of(w).unwrap_or(end)).map(|r| r.1);
+    let asked = (base & !(w - 1), end.checked_next_multiple_of(w).unwrap_or(end));
+    let run_end = mapping_run(base, asked.0, asked.1).map(|r| r.1);
     if run_end.is_some_and(|e| e >= end) {
         return None;
     }
-    UNMAPPABLE.with(|u| u.borrow_mut().put(generation, base, end, run_end));
+    UNMAPPABLE.with(|u| u.borrow_mut().put(generation, base, end, asked, run_end));
     Some(run_end)
 }
 
@@ -2221,6 +2234,7 @@ fn mapping(addr: u64) -> Option<(u64, u64)> {
 /// clipped to [lo, hi): the title maps buffers in pieces (e.g.
 /// sceKernelBatchMap in 64 KiB steps), and a buffer may span several.
 /// Returns [start, end) and the number of mappings.
+#[track_caller]
 fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usize)> {
     use crate::mem::VmaKind;
     // (The mixed range's view windows and private memory apart.)
@@ -10165,20 +10179,26 @@ mod span_lookup_tests {
     }
 
     #[test]
-    fn a_range_mapped_in_part_is_remembered_until_a_mapping_changes() {
+    fn a_range_mapped_in_part_is_remembered_until_a_mapping_change_touches_it() {
+        // (Addresses of its own: other tests note changes meanwhile.)
+        let a = 0x7F55_0000_0000u64;
+        let asked = (a, a + 0x100_0000);
+        let g0 = crate::mem::MAP_GEN.load(Ordering::SeqCst);
         let mut u = Unmappable::default();
-        u.put((7, 0), 0x1000, 0x9000, Some(0x3000));
-        u.put((7, 0), 0, 0x38, None);
-        assert_eq!(u.get((7, 0), 0x1000, 0x9000), Some(Some(0x3000)));
-        assert_eq!(u.get((7, 0), 0, 0x38), Some(None));
-        // Another end is another question; a changed mapping or view forgets them all.
-        assert_eq!(u.get((7, 0), 0x1000, 0x3000), None);
-        assert_eq!(u.get((8, 0), 0x1000, 0x9000), None);
-        assert_eq!(u.get((7, 1), 0x1000, 0x9000), None);
-        u.put((8, 0), 0x5000, 0x9000, None);
-        assert_eq!(u.get((8, 0), 0x1000, 0x9000), None);
+        u.put((g0, 0), a + 0x1000, a + 0x9000, asked, Some(a + 0x3000));
+        u.put((g0, 0), a, a + 0x38, asked, None);
+        assert_eq!(u.get((g0, 0), a + 0x1000, a + 0x9000), Some(Some(a + 0x3000)));
+        assert_eq!(u.get((g0, 0), a, a + 0x38), Some(None));
+        // Another end is another question; a changed view forgets them all.
+        assert_eq!(u.get((g0, 0), a + 0x1000, a + 0x3000), None);
+        assert_eq!(u.get((g0, 1), a + 0x1000, a + 0x9000), None);
+        // A mapping change elsewhere leaves them; one inside the range asked about does not.
+        let g1 = crate::mem::note_change_for_test(a + 0x4000_0000, a + 0x4001_0000);
+        assert_eq!(u.get((g1, 0), a + 0x1000, a + 0x9000), Some(Some(a + 0x3000)), "a change elsewhere");
+        let g2 = crate::mem::note_change_for_test(a + 0x80_0000, a + 0x81_0000);
+        assert_eq!(u.get((g2, 0), a + 0x1000, a + 0x9000), None, "a change in the range asked about");
         for i in 0..2 * Unmappable::LEN as u64 {
-            u.put((8, 0), i, i + 1, None);
+            u.put((g2, 0), i, i + 1, asked, None);
         }
         assert_eq!(u.ranges.len(), Unmappable::LEN);
     }
@@ -19325,7 +19345,9 @@ impl Exec {
         // one usable mapping lies inside the run `readable_span` gives (it
         // reaches 64 mappings past the one holding `base`): its end, without
         // the table's lock.)
-        let hi = if super::tune::r2() && (end - 1) >> 16 <= (base >> 16) + 64 && crate::mem::rg_readable(base, size) == Some(true) {
+        // (Mixed granules too, page by page: `mem::rg_page_readable`. Their placements waited
+        // 3.0-3.3 s of 150 s for the table's lock behind GTA VI's unmaps, mh4/mh5 2026-12-20.)
+        let hi = if super::tune::r2() && (end - 1) >> 16 <= (base >> 16) + 64 && (crate::mem::rg_readable(base, size) == Some(true) || crate::mem::rg_page_readable(base, size) == Some(true)) {
             let hi = end.next_multiple_of(PAGE);
             if super::shaders::r2_check() {
                 let old = crate::mem::readable_span(base).map(|(_, e)| end.next_multiple_of(PAGE).min(e.next_multiple_of(PAGE)));

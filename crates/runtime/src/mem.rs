@@ -384,6 +384,15 @@ fn bump_gen(start: u64, end: u64) {
     }
 }
 
+/// A mapping change of [start, end) noted as a change does (tests of its readers); the
+/// generation after it.
+#[cfg(test)]
+pub(crate) fn note_change_for_test(start: u64, end: u64) -> u64 {
+    let _m = MEM.lock();
+    bump_gen(start, end);
+    MAP_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Brings a thread's cached runs from generation `from` to `to`: drops the
 /// runs a change in between touched; false when the changes are not all
 /// known any more (the caller empties the cache).
