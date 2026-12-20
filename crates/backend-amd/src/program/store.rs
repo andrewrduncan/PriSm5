@@ -41,6 +41,14 @@ pub enum Stage {
 }
 
 /// Everything that decides a lift's output.
+///
+/// The current graphics lift takes stage, wave, guest user SGPR count (from
+/// RSRC2), host gfx, and the exact listing. It does not take interpolation or
+/// export context registers: SPI_PS_INPUT_ENA/ADDR, SPI_PS_INPUT_CNTL,
+/// SPI_SHADER_COL_FORMAT/Z_FORMAT and NGG passthrough configuration are applied
+/// by the draw re-emitter. They must match the guest shader ABI at submission.
+/// If a future lift specializes on these registers, include its exact input
+/// state here (or encode that specialization in `listing` before lifting).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Key {
     /// The guest program's bytes (to its end as the re-encoder found it).
