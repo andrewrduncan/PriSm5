@@ -61,7 +61,7 @@ impl DispatchIndirectAddress {
     /// Extract only the address words. A planner can inspect the memory range
     /// without reading the initiator or the indirect argument contents.
     #[inline]
-    pub fn decode(payload_words: u64, read: &dyn Fn(u64) -> u32) -> Self {
+    pub fn decode(payload_words: u64, read: impl Fn(u64) -> u32) -> Self {
         if payload_words >= 3 {
             Self::Absolute(u64::from(read(0)) | (u64::from(read(1)) << 32))
         } else {
@@ -97,19 +97,19 @@ pub struct DirectDraw {
 
 impl DirectDraw {
     #[inline]
-    pub fn auto(read: &dyn Fn(u64) -> u32) -> Self {
+    pub fn auto(read: impl Fn(u64) -> u32) -> Self {
         Self { count: read(0), index: None }
     }
 
     #[inline]
-    pub fn indexed(read: &dyn Fn(u64) -> u32, index_size: u32) -> Self {
+    pub fn indexed(read: impl Fn(u64) -> u32, index_size: u32) -> Self {
         let count = read(3);
         let base = u64::from(read(1)) | (u64::from(read(2)) << 32);
         Self { count, index: Some((base, index_size)) }
     }
 
     #[inline]
-    pub fn offset(read: &dyn Fn(u64) -> u32, index_base: u64, index_size: u32) -> Self {
+    pub fn offset(read: impl Fn(u64) -> u32, index_base: u64, index_size: u32) -> Self {
         let count = read(2);
         let base = index_base + u64::from(read(1)) * u64::from(index_size);
         Self { count, index: Some((base, index_size)) }
@@ -128,7 +128,7 @@ pub struct WaitAddress {
 
 impl WaitAddress {
     #[inline]
-    pub fn decode(wide: bool, read: &dyn Fn(u64) -> u32) -> Self {
+    pub fn decode(wide: bool, read: impl Fn(u64) -> u32) -> Self {
         Self {
             control: read(0),
             address: u64::from(read(1)) | (u64::from(read(2)) << 32),
@@ -142,7 +142,7 @@ impl WaitAddress {
     }
 
     #[inline]
-    pub fn comparison(self, read: &dyn Fn(u64) -> u32) -> WaitComparison {
+    pub fn comparison(self, read: impl Fn(u64) -> u32) -> WaitComparison {
         WaitComparison::decode(self.wide, self.control, read)
     }
 }
@@ -156,7 +156,7 @@ pub struct WaitComparison {
 
 impl WaitComparison {
     #[inline]
-    pub fn decode(wide: bool, control: u32, read: &dyn Fn(u64) -> u32) -> Self {
+    pub fn decode(wide: bool, control: u32, read: impl Fn(u64) -> u32) -> Self {
         let (reference, mask) = if wide {
             (
                 u64::from(read(3)) | (u64::from(read(4)) << 32),
