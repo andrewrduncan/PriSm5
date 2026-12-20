@@ -511,7 +511,7 @@ fn bvh_shim(i: &Inst, raw: &[u32], mut free: u128) -> Result<Vec<u32>, Refusal> 
     Ok(out)
 }
 
-/// Adjacent MUBUF/MTBUF/MIMG instructions only read their scalar descriptors. If their
+/// MUBUF/MTBUF/MIMG instructions only read their scalar descriptors. If their
 /// complete conversion prefixes are identical, the second can use the first's
 /// copy. A control flow entry must execute its own prefix.
 fn reuse_descriptor_copy(
@@ -523,6 +523,19 @@ fn reuse_descriptor_copy(
         rewritten.drain(..prefix.len());
     }
     ((i.enc, prefix), reused)
+}
+
+/// An untouched vector instruction or wait can leave the previous conversion
+/// live. Scalar destinations, including compare masks and lane reads, may change
+/// either the guest descriptor or its copy, so use the existing operand analysis.
+fn descriptor_copy_transparent(i: &Inst) -> bool {
+    match i.enc {
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
+            crate::wavemask::scalar_writes_of(i, true).into_iter().all(|r| r >= OP_VCC_LO)
+        }
+        Enc::Sopp => matches!(i.base_name(), Some("s_waitcnt" | "s_nop")),
+        _ => false,
+    }
 }
 
 /// [`common_subset_with`] for a program without calls.
@@ -695,6 +708,9 @@ pub fn common_subset_with_image_uses(
         let raw = words[at..at + i.len as usize].to_vec();
         let name = i.base_name().unwrap_or("");
         if !wanted(i) {
+            if previous.is_some() && !entries.contains(&i.pc) && descriptor_copy_transparent(i) {
+                last_copy = previous;
+            }
             chunks.push(raw);
             st.out_insts += 1;
             continue;
@@ -1494,6 +1510,29 @@ mod tests {
         let samples: Vec<_> = code.iter().filter(|i| i.enc == Enc::Mimg).collect();
         assert_eq!(samples[0].mimg_ssamp(), samples[1].mimg_ssamp());
         assert_ne!(samples[0].mimg_srsrc(), samples[1].mimg_srsrc());
+    }
+
+    #[test]
+    fn descriptor_copy_reuse_across_unchanged_vector_instructions() {
+        use crate::asm::Src::{I, S};
+        for branch in [false, true] {
+            let mut a = Asm::new();
+            if branch {
+                a.sopp("s_cbranch_scc0", 2); // enter at the intermediate wait
+            }
+            a.mubuf("buffer_load_dword", 1, 0, 0, I(0), 0, true, false);
+            a.sopp("s_waitcnt", 0);
+            a.vop1("v_mov_b32", 2, I(1));
+            a.mubuf("buffer_load_dword", 3, 0, 0, I(0), 0, true, false);
+            a.sop1("s_mov_b32", 3, S(8)); // write the source descriptor
+            a.mubuf("buffer_load_dword", 4, 0, 0, I(0), 0, true, false);
+            a.end();
+            let words = a.words();
+            let code = crate::decode_program(&words).unwrap();
+            let uses: Vec<_> = code.iter().filter(|i| i.enc == Enc::Mubuf).map(|i| VsharpUse { pc: i.pc, guest_format: Some(20) }).collect();
+            let (_, stats) = common_subset_with_vsharp_uses(&words, &Opts::default(), &uses, 0x1ff).unwrap();
+            assert_eq!(stats.descriptor_reuses, if branch { 0 } else { 1 });
+        }
     }
 
     #[test]
