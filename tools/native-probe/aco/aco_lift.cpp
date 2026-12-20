@@ -935,18 +935,25 @@ main(int argc, char** argv)
             continue;
          }
          if (fmt == Format::SOPK) {
-            /* s_movk_i32 sdst, imm | s_cmpk_* ssrc, imm */
+            /* The compact ALU forms have implicit old-destination and SCC
+             * operands/definitions. Keep those dependencies in the ACO IR.
+             * Register-control and PC-changing forms need separate semantics. */
+            if (l.mn == "s_version")
+               continue;
+            bool cmp = l.mn.rfind("s_cmpk_", 0) == 0;
+            if (!cmp && l.mn != "s_movk_i32" && l.mn != "s_cmovk_i32" &&
+                l.mn != "s_addk_i32" && l.mn != "s_mulk_i32")
+               die("unsupported SOPK form " + l.mn);
             int64_t v = 0;
-            parse_int(l.ops.back(), &v);
-            bool cmp = l.mn.rfind("s_cmpk", 0) == 0;
-            Instruction* in = create_instruction(op, Format::SOPK, cmp ? 1 : 0, cmp ? 1 : 1);
-            if (cmp) {
-               Mods mm;
-               in->operands[0] = operand(l.ops[0], 4, &mm);
-               in->definitions[0] = Definition(scc, s1);
-            } else {
-               in->definitions[0] = definition(l.ops[0]);
-            }
+            if (l.ops.size() != 2 || !parse_int(l.ops[1], &v) || v < -32768 || v > 65535)
+               die("invalid SOPK operands: " + l.mn);
+            const aco_alu_opcode_info& ai = instr_info.alu_opcode_infos[(int)op];
+            Instruction* in = create_instruction(op, Format::SOPK, ai.num_operands, ai.num_defs);
+            Definition reg = definition(l.ops[0]);
+            for (unsigned d = 0; d < ai.num_defs; d++)
+               in->definitions[d] = ai.def_fixed_reg[d] == fixed_reg::fixed_scc ? Definition(scc, s1) : reg;
+            for (unsigned o = 0; o < ai.num_operands; o++)
+               in->operands[o] = ai.op_fixed_reg[o] == fixed_reg::fixed_scc ? Operand(scc, s1) : Operand(reg.physReg(), reg.regClass());
             in->salu().imm = (uint32_t)v & 0xffff;
             block.instructions.emplace_back(in);
             continue;
