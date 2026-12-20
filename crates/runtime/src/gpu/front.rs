@@ -1,0 +1,196 @@
+//! The front end's own path (`DS_WORK_LISTS=1`, ARCH-SPEC §13.2): each queue's thread walks the
+//! title's command buffers into work lists (`guest_gpu::walk`) and hands them to the backend. The
+//! other path, the default on Vulkan, is the backend's immediate executor (`cp`). One of the two
+//! for the whole process.
+
+use super::cp;
+use super::retire::{self, Effect};
+use gpu_backend::{Backend, GuestRange, QueueId, Ticket, WaitResult, WorkList};
+use guest_gpu::ir::{Frame, Node, Op, Wait};
+use guest_gpu::registers::{Bank, Registers};
+use guest_gpu::state::GuestState;
+use guest_gpu::walk::{Host, Item, Problem, Range, Seal, Stop, Walk, Walked};
+use guest_gpu::worklist::{Builder, TrackedRegisters};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Work nodes of a list at most: work reaches the GPU only once its list is sealed.
+const LONGEST: usize = 1 << 12;
+
+pub fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var("DS_WORK_LISTS").ok().as_deref() != Some("1") {
+            return false;
+        }
+        let b = super::backend::active();
+        assert!(b.caps().work_lists, "DS_WORK_LISTS=1: the {:?} backend takes no work lists", b.caps().backend);
+        b.set_sink(std::sync::Arc::new(Sink));
+        true
+    })
+}
+
+/// The process's retire list as the backend's sink.
+struct Sink;
+
+impl gpu_backend::CompletionSink for Sink {
+    fn reached(&self, queue: QueueId, item: u64) {
+        retire::sink().reached(queue, item);
+    }
+}
+
+/// Lists by why they ended; register loads that ended one only because a shader of it might
+/// write the pairs.
+static SEALED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static NODES: AtomicU64 = AtomicU64::new(0);
+static FOR_SHADERS: AtomicU64 = AtomicU64::new(0);
+
+pub fn status() -> String {
+    const KINDS: [Seal; 9] = [Seal::Wait, Seal::Load, Seal::Branch, Seal::Conditional, Seal::Rewind, Seal::Display, Seal::Buffer, Seal::BufferEnd, Seal::Length];
+    let by: Vec<String> = KINDS.iter().map(|&k| format!("{k:?} {}", SEALED[k as usize].load(Ordering::Relaxed))).collect();
+    let n: u64 = SEALED.iter().map(|c| c.load(Ordering::Relaxed)).sum();
+    format!("work lists: {n} of {} nodes, ended by: {}; {} ended for what their own shaders might write", NODES.load(Ordering::Relaxed), by.join(", "), FOR_SHADERS.load(Ordering::Relaxed))
+}
+
+struct Guest {
+    name: String,
+    queue: QueueId,
+    backend: &'static dyn Backend,
+    last: Option<Ticket>,
+}
+
+struct View<'a>(&'a GuestState<TrackedRegisters>);
+
+impl super::shaders::RegRead for View<'_> {
+    fn sh(&self, i: u32) -> u32 {
+        self.0.registers.read(Bank::Shader, i as usize)
+    }
+    fn ctx(&self, a: u32) -> u32 {
+        self.0.registers.read(Bank::Context, ((a - cp::CTX_BASE) / 4) as usize)
+    }
+}
+
+impl Host for Guest {
+    fn readable(&self, r: Range) -> bool {
+        cp::guest_readable(r.start, r.bytes)
+    }
+    fn word(&self, at: u64) -> u32 {
+        // (The title may be writing it.)
+        unsafe { std::ptr::read_volatile(at as *const u32) }
+    }
+    fn pending(&self, r: Range) -> bool {
+        self.backend.pending_writer(GuestRange { start: r.start, size: r.bytes }).is_some()
+    }
+    fn shaders_write(&self, _: &WorkList, _: Range) -> bool {
+        // (What a shader writes is known only once the backend has read its descriptors.)
+        FOR_SHADERS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+    fn passes(&self, w: &Wait) -> bool {
+        !cp::guest_readable(w.at.address, if w.at.wide { 8 } else { 4 }) || self.backend.satisfied(self.queue, w)
+    }
+    fn shown(&self, handle: i32, buffer: i32) -> bool {
+        crate::hle::libs::videoout::buffer_busy(handle, buffer)
+    }
+    fn item(&mut self, node: &Node) -> Item {
+        use crate::hle::libs::videoout;
+        let effect = match node.op {
+            Op::Release(r) => Effect::Interrupt { context: r.context },
+            Op::Frame(Frame::Flip { handle, buffer, argument, .. }) => match videoout::reserve_flip(handle, buffer, argument) {
+                Ok(ticket) => {
+                    super::FRAMES.fetch_add(1, Ordering::Relaxed);
+                    cp::note_flip_clock();
+                    Effect::Flip { ticket }
+                }
+                Err(videoout::ERR_FLIP_QUEUE_FULL) => return Item::Later,
+                Err(e) => {
+                    crate::warn!("gpu[{}]: flip of buffer {buffer} (handle {handle:#x}) failed ({e:#x})", self.name);
+                    return Item::None;
+                }
+            },
+            _ => return Item::None,
+        };
+        Item::Number(retire::sink().item(self.queue, effect).number())
+    }
+    fn start_instance_register(&self, state: &GuestState<TrackedRegisters>) -> Option<u32> {
+        crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&View(state))).map(|s| 0x8C + s)
+    }
+    fn submit(&mut self, list: WorkList, why: Seal) -> Option<WorkList> {
+        SEALED[why as usize].fetch_add(1, Ordering::Relaxed);
+        NODES.fetch_add(list.work().len() as u64, Ordering::Relaxed);
+        self.last = Some(self.backend.submit(self.queue, list));
+        None
+    }
+    fn problem(&mut self, p: Problem) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 100 {
+            crate::warn!("gpu[{}]: {p:x?}", self.name);
+        }
+    }
+}
+
+/// One queue's front end.
+pub struct Front {
+    walk: Walk,
+    guest: Guest,
+}
+
+impl Front {
+    pub fn new(name: &str) -> Self {
+        let builder = Builder::new(cp::CTX_DWORDS, cp::SH_DWORDS, cp::UC_DWORDS, cp::context_defaults());
+        let guest = Guest { name: name.into(), queue: QueueId(cp::eop_source(name)), backend: super::backend::active(), last: None };
+        Self { walk: Walk::new(builder, LONGEST), guest }
+    }
+
+    /// Walks a submitted command buffer to its end, waiting where the queue has to. False: the
+    /// process is shutting down.
+    pub fn run(&mut self, address: u64, words: u32) -> bool {
+        self.walk.enter(&self.guest, address, words);
+        // What it waits for after which list, since when, and how often the walk looked.
+        let mut waiting: Option<((Stop, Option<Ticket>), Instant, u32)> = None;
+        let mut said = false;
+        loop {
+            let Walked::Stopped(stop) = self.walk.run(&mut self.guest) else { return true };
+            if super::shutting_down() {
+                return false;
+            }
+            let polls = match &mut waiting {
+                Some(w) if w.0 == (stop, self.guest.last) => {
+                    w.2 += 1;
+                    if !said && w.1.elapsed() > Duration::from_secs(3) {
+                        said = true;
+                        crate::warn!("gpu[{}]: waiting > 3 s for {stop:x?}", self.guest.name);
+                    }
+                    w.2
+                }
+                // (Another stop: the queue went on meanwhile.)
+                w => {
+                    *w = Some(((stop, self.guest.last), Instant::now(), 0));
+                    said = false;
+                    0
+                }
+            };
+            self.pause(stop, polls);
+        }
+    }
+
+    /// Some time before the walk looks at `stop` again.
+    fn pause(&self, stop: Stop, polls: u32) {
+        if let Stop::Memory(r) = stop {
+            for t in self.guest.backend.pending_writer(GuestRange { start: r.start, size: r.bytes }).iter().flat_map(|s| s.tickets()) {
+                self.guest.backend.wait(*t, Duration::from_millis(100));
+            }
+        } else if polls < 200 {
+            std::hint::spin_loop();
+        } else {
+            crate::thread::short_sleep(Duration::from_micros(100));
+        }
+    }
+
+    /// Everything submitted so far is done (or the device lost).
+    pub fn finish(&self) {
+        let Some(t) = self.guest.last else { return };
+        while self.guest.backend.wait(t, Duration::from_millis(100)) == WaitResult::Timeout && !super::shutting_down() {}
+    }
+}

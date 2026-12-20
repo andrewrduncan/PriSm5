@@ -41,10 +41,10 @@ impl Backend for VulkanBackend {
                     0x10de => "nvidia",
                     _ => "auto",
                 };
-                Caps { backend: BackendKind::Vulkan, device: c.device_name.clone(), gfx_level: None, profile: profile.into(), available: true }
+                Caps { backend: BackendKind::Vulkan, device: c.device_name.clone(), gfx_level: None, profile: profile.into(), available: true, work_lists: false }
             })
         } else {
-            UNOPENED.get_or_init(|| Caps { backend: BackendKind::Vulkan, device: String::new(), gfx_level: None, profile: "auto".into(), available: true })
+            UNOPENED.get_or_init(|| Caps { backend: BackendKind::Vulkan, device: String::new(), gfx_level: None, profile: "auto".into(), available: true, work_lists: false })
         }
     }
 

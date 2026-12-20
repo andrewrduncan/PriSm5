@@ -87,6 +87,14 @@ impl Item {
     pub fn reached(self) {
         self.retire.reached(self.queue, self.seq);
     }
+
+    /// Its number, for work that names its items (`WorkList::items`). Nothing forgets it any more:
+    /// whoever runs the work reports it.
+    pub fn number(self) -> u64 {
+        let seq = self.seq;
+        std::mem::forget(self);
+        seq
+    }
 }
 
 impl Drop for Item {
@@ -142,6 +150,9 @@ mod tests {
         assert!(r.waiting.lock().is_empty());
         r.reached(q, 1);
         assert_eq!(of(q.0).len(), 2, "an item happens once");
+        let n = r.item(q, Effect::Interrupt { context: 4 }).number();
+        r.reached(q, n);
+        assert_eq!(of(q.0).last(), Some(&Effect::Interrupt { context: 4 }));
     }
 
     #[test]

@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 pub const CTX_BASE: u32 = 0x28000;
 pub const SH_BASE: u32 = 0xB000;
 pub const UC_BASE: u32 = 0x30000;
-const CTX_DWORDS: usize = 0x2000;
-const SH_DWORDS: usize = 0x400;
-const UC_DWORDS: usize = 0x4000;
+pub(super) const CTX_DWORDS: usize = 0x2000;
+pub(super) const SH_DWORDS: usize = 0x400;
+pub(super) const UC_DWORDS: usize = 0x4000;
 
 pub static DRAWS: AtomicU64 = AtomicU64::new(0);
 pub static DISPATCHES: AtomicU64 = AtomicU64::new(0);
@@ -510,7 +510,7 @@ fn cost_firsts(costs: &[f32], main_n: usize, n: usize, m: usize, min: usize) -> 
 
 /// The context registers' clear-state values: zero, except the registers
 /// with a non-zero Agc register default (see `Cp::clear_context`).
-fn context_defaults() -> &'static [(u32, u32)] {
+pub(super) fn context_defaults() -> &'static [(u32, u32)] {
     static DEFAULTS: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
     DEFAULTS.get_or_init(|| {
         let mut v = Vec::new();
@@ -1613,7 +1613,7 @@ fn clock_start() -> Instant {
 /// `gpu_clock` unscaled at the last flip (`DS_GPU_TIME_DIV`).
 static FLIP_CLOCK: AtomicU64 = AtomicU64::new(0);
 
-fn note_flip_clock() {
+pub(super) fn note_flip_clock() {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("DS_GPU_TIME_DIV").is_some()) {
         // (From the scaled clock, real time goes on: never backwards.)
@@ -9956,7 +9956,7 @@ fn gds_write(off: u64, v: u32) {
 /// runs (or works for): 0 for graphics ("gpu-gfx"), the queue id for a
 /// compute queue ("gpu-acb0x48": 0x48), as titles add them with
 /// `sceAgcDriverAddEqEvent`.
-fn eop_source(name: &str) -> u32 {
+pub(super) fn eop_source(name: &str) -> u32 {
     name.strip_prefix("gpu-acb0x")
         .map(|r| r.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap_or(""))
         .and_then(|h| u32::from_str_radix(h, 16).ok())
