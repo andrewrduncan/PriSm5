@@ -12,6 +12,11 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 const LIMIT: usize = 64 << 20;
 const JOBS: usize = 256;
 const WORKERS: usize = 4;
+// A small cache of initialized buffers avoids zeroing repeated mid-size
+// reads. At most four 1 MiB allocations are retained outside the 64 MiB
+// in-flight budget. Only exact-size buffers are reused.
+const REUSE_MAX: usize = 1 << 20;
+static REUSABLE: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -52,6 +57,18 @@ pub(super) struct Staged {
     _reservation: Reservation,
 }
 
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if self.bytes.is_empty() || self.bytes.capacity() > REUSE_MAX {
+            return;
+        }
+        let mut buffers = REUSABLE.lock();
+        if buffers.len() < WORKERS {
+            buffers.push(std::mem::take(&mut self.bytes));
+        }
+    }
+}
+
 struct Job {
     request: ReadRequest,
     file: Arc<AprFile>,
@@ -64,13 +81,22 @@ fn read(job: Job) {
     let Job { request, file, reservation, done } = job;
     let result = (|| {
         let size = usize::try_from(request.size).ok()?;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(size).ok()?;
-        bytes.resize(size, 0);
+        let mut bytes = {
+            let mut buffers = REUSABLE.lock();
+            buffers.iter().position(|buf| buf.len() == size)
+                .map_or_else(Vec::new, |i| buffers.swap_remove(i))
+        };
+        if bytes.capacity() < size {
+            bytes.try_reserve_exact(size).ok()?;
+        }
         if let Some(data) = &file.mem {
             let offset = usize::try_from(request.offset).ok()?;
-            bytes.copy_from_slice(data.get(offset..offset.checked_add(size)?)?);
+            bytes.clear();
+            bytes.extend_from_slice(data.get(offset..offset.checked_add(size)?)?);
         } else {
+            // Archive and file APIs take initialized slices. Reused buffers
+            // already have the exact length and need no additional zero fill.
+            bytes.resize(size, 0);
             use crate::hle::kernel::fs::Found;
             match &file.at {
                 Found::Zar(archive, node) => {
@@ -108,7 +134,12 @@ fn sender() -> Option<&'static mpsc::SyncSender<Job>> {
                 dsconfig::zar::lower_io_priority();
                 loop {
                     let job = rx.lock().recv();
-                    match job { Ok(job) => read(job), Err(_) => break }
+                    let Ok(job) = job else { break };
+                    // A panicking job drops its result sender and reservation.
+                    // Keep serving later jobs on builds that unwind.
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(job))).is_err() {
+                        crate::warn!("apr: read-ahead worker recovered from a panic");
+                    }
                 }
             }).is_ok() { started += 1; }
         }
@@ -204,7 +235,10 @@ impl Prepared {
     }
 
     pub(super) fn take(&mut self, pos: usize, request: ReadRequest) -> Option<Staged> {
-        self.reads.remove(&pos)?.recv().ok()?.filter(|staged| staged.request == request)
+        let staged = self.reads.remove(&pos)?.recv().ok()??;
+        // APR IDs are currently append-only, but ensure the staging is
+        // still tied to the original registered file if that ever changes.
+        (staged.request == request && Arc::ptr_eq(&staged.file, &file(request.file)?)).then_some(staged)
     }
 }
 
@@ -294,6 +328,56 @@ mod tests {
     }
 
     #[test]
+    fn same_size_staging_reuses_initialized_buffer() {
+        let _serial = SERIAL.lock();
+        let size = 12345;
+        REUSABLE.lock().clear();
+        let file = Arc::new(AprFile {
+            path: "/app0/reuse-test".into(),
+            at: crate::hle::kernel::fs::Found::Host(Default::default()),
+            size: size as u64, handle: Mutex::new(None), opened: Default::default(),
+            mem: Some(Arc::new(vec![2; size])),
+        });
+        let request = ReadRequest { file: 1, dest: 0x10000, size: size as u64, offset: 0 };
+        let first = Staged { request, file: file.clone(), bytes: vec![1; size], _reservation: Reservation::take(size).unwrap() };
+        let ptr = first.bytes.as_ptr();
+        drop(first);
+        let (done, result) = mpsc::channel();
+        read(Job { request, file, reservation: Reservation::take(size).unwrap(), done });
+        let next = result.recv().unwrap().unwrap();
+        assert_eq!(next.bytes.as_ptr(), ptr);
+        assert!(next.bytes.iter().all(|&b| b == 2));
+        drop(next);
+        REUSABLE.lock().clear();
+    }
+
+    #[test]
+    fn staged_data_requires_the_registered_file_identity() {
+        let _serial = SERIAL.lock();
+        let make = || Arc::new(AprFile {
+            path: "/app0/identity-test".into(),
+            at: crate::hle::kernel::fs::Found::Host(Default::default()),
+            size: 4, handle: Mutex::new(None), opened: Default::default(),
+            mem: Some(Arc::new(vec![1; 4])),
+        });
+        let current = make();
+        let id = {
+            let mut g = super::super::FILES.lock();
+            let table = g.get_or_insert_with(Default::default);
+            table.files.push(current.clone());
+            table.files.len() as u32
+        };
+        let request = ReadRequest { file: id, dest: 0x10000, size: 4, offset: 0 };
+        let mut prepared = Prepared::default();
+        for (file, expected) in [(make(), false), (current, true)] {
+            let (tx, rx) = mpsc::channel();
+            prepared.reads.insert(0, rx);
+            tx.send(Some(Staged { request, file, bytes: vec![1; 4], _reservation: Reservation::take(4).unwrap() })).ok().unwrap();
+            assert_eq!(prepared.take(0, request).is_some(), expected);
+        }
+    }
+
+    #[test]
     #[cfg(unix)]
     fn staged_reads_commit_in_record_and_submission_order() {
         use crate::platform::os::*;
@@ -313,16 +397,22 @@ mod tests {
                 opened: Default::default(),
                 mem: Some(Arc::new(vec![1; 8])),
             });
+            let file_id = {
+                let mut g = super::super::FILES.lock();
+                let table = g.get_or_insert_with(Default::default);
+                table.files.push(file.clone());
+                table.files.len() as u32
+            };
             let mut submissions = Vec::new();
             let mut senders = Vec::new();
             for i in 0..2u32 {
                 let mut records = Vec::new();
                 let mut prepared = Prepared::default();
                 for j in 0..2u32 {
-                    let request = ReadRequest { file: 1, dest: destination, size: 4, offset: j as u64 * 4 };
+                    let request = ReadRequest { file: file_id, dest: destination, size: 4, offset: j as u64 * 4 };
                     let (tx, rx) = mpsc::channel();
                     prepared.reads.insert(records.len(), rx);
-                    records.extend(read_rec(1, destination, 4, request.offset));
+                    records.extend(read_rec(file_id, destination, 4, request.offset));
                     senders.push((tx, Staged { request, file: file.clone(), bytes: vec![(i * 2 + j + 1) as u8; 4], _reservation: Reservation::take(4).unwrap() }));
                 }
                 records.extend(fixed_rec(op::WRITE_ADDR, 0, 0, &mut marker as *mut u64 as u64, (i + 1) as u64));

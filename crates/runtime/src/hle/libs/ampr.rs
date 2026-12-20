@@ -1775,10 +1775,7 @@ pub fn register(r: &mut Registry) {
     ]);
 }
 
-/// Unused-but-kept guard: the stats are reported by the main loop.
-pub fn pipeline_status() -> (usize, usize, usize) {
-    pipeline::status()
-}
+pub use pipeline::status as pipeline_status;
 
 pub fn stats_line() -> String {
     format!(
