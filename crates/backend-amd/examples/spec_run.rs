@@ -90,6 +90,18 @@ mod linux {
         }
     }
 
+    fn seed_region(buf: &mut [u8], region: &Region, index: usize) {
+        match region.kind.as_str() {
+            "code" | "zero" => buf.fill(0),
+            "constant" => {
+                for word in buf.chunks_exact_mut(4) {
+                    word.copy_from_slice(&1u32.to_le_bytes());
+                }
+            }
+            _ => fill_region(buf, 0x9E37_79B9_7F4A_7C15 ^ (index as u64 + 1).wrapping_mul(0x1000_0001), region.va),
+        }
+    }
+
     struct Memfd {
         fd: RawFd,
         size: u64,
@@ -201,11 +213,7 @@ mod linux {
                 continue;
             }
             let s = mem.slice(offs[i], r.size);
-            if r.kind == "zero" {
-                s.fill(0);
-            } else {
-                fill_region(s, 0x9E37_79B9_7F4A_7C15 ^ (i as u64 + 1).wrapping_mul(0x1000_0001), r.va);
-            }
+            seed_region(s, r, i);
             let unbacked = vm.mapped(r.va, r.size, Some((Section(0), offs[i])), &TicketSet::EMPTY);
             if unbacked != 0 {
                 return Err(format!("region {:#x}: {unbacked} bytes could not be mapped", r.va));
@@ -233,9 +241,7 @@ mod linux {
             .enumerate()
             .map(|(i, r)| {
                 let mut b = vec![0u8; r.size as usize];
-                if !matches!(r.kind.as_str(), "code" | "zero") {
-                    fill_region(&mut b, 0x9E37_79B9_7F4A_7C15 ^ (i as u64 + 1).wrapping_mul(0x1000_0001), r.va);
-                }
+                seed_region(&mut b, r, i);
                 b
             })
             .collect();
@@ -244,7 +250,8 @@ mod linux {
         let notes = GpuBuf::new(&dev, 4096, false, false)?;
         let mut q = Queue::new(&dev, QueueId(0), Engine::Compute { ring: 0 })?;
         let vgprs = spec.host_vgprs.max(1);
-        let rsrc1 = (spec.rsrc1 & !0x3f) | ((spec.rsrc1 & 0x3f).max((vgprs - 1) / 4));
+        let granule = if spec.initiator & 0x8000 != 0 { 8 } else { 4 };
+        let rsrc1 = (spec.rsrc1 & !0x3f) | ((spec.rsrc1 & 0x3f).max((vgprs - 1) / granule));
         let d = Dispatch {
             code_va: spec.code_va,
             rsrc1,
