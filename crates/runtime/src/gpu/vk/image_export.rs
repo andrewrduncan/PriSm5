@@ -194,6 +194,8 @@ pub struct SampledBacking {
     pub size: u64,
     pub alignment: u64,
     pub id: u64,
+    /// A single-plane, non-DCC DRM modifier for sampled colour attachments.
+    pub modifier: Option<u64>,
 }
 
 pub fn sampled_backing(c: &Ctx, memory: Mem) -> Option<SampledBacking> {
@@ -202,7 +204,17 @@ pub fn sampled_backing(c: &Ctx, memory: Mem) -> Option<SampledBacking> {
     let handle = memory.export_handle();
     if handle != vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD { return None; }
     let fd = unsafe { c.ext_fd.as_ref()?.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory.memory).handle_type(handle)) }.ok()?;
-    Some(SampledBacking { fd: unsafe { OwnedFd::from_raw_fd(fd) }, size: memory.bytes(), alignment: memory.export_alignment(), id })
+    Some(SampledBacking { fd: unsafe { OwnedFd::from_raw_fd(fd) }, size: memory.bytes(), alignment: memory.export_alignment(), id, modifier: None })
+}
+
+/// A sampled colour attachment is bound at the same allocation base as the
+/// exportable render target; retain the originating non-DCC modifier.
+pub fn sampled_colour_backing(c: &Ctx, image: vk::Image, memory: Mem) -> Option<SampledBacking> {
+    let alignment = memory.export_alignment();
+    if !c.gfx11_image_export || alignment < 4096 || !alignment.is_power_of_two() || memory.offset != 0 || memory.slab().is_some() { return None; }
+    let backing = backing(c, image, memory)?;
+    if backing.offset != 0 || priority(backing.modifier, 1).is_none() { return None; }
+    Some(SampledBacking { fd: backing.fd, size: backing.size, alignment, id: backing.id, modifier: Some(backing.modifier) })
 }
 
 /// The exact descriptor RADV would sample through this Vulkan view.
@@ -484,7 +496,7 @@ mod tests {
             mutable_format: true,
             block_views: false,
         };
-        let (image, mem, bytes) = hal::B::create_guest_image(&desc, false, false).unwrap();
+        let (image, mem, bytes) = hal::B::create_guest_image(&desc, false, hal::GuestImageUse::Target).unwrap();
         let exported = backing(c, image, mem).expect("guest colour image was not exportable");
         assert_eq!(exported.size, bytes);
         assert!(exported.row_pitch >= desc.width as u64 * 8);
@@ -511,12 +523,12 @@ mod tests {
         acquire(c, image, ready, 1).unwrap();
         hal::B::destroy_image(image, mem);
         // A recreated image has a different allocation identity even if Vulkan recycles handles.
-        let (image, mem, _) = hal::B::create_guest_image(&desc, false, false).unwrap();
+        let (image, mem, _) = hal::B::create_guest_image(&desc, false, hal::GuestImageUse::Target).unwrap();
         let recreated = backing(c, image, mem).unwrap();
         assert_ne!(recreated.id, exported.id);
         hal::B::destroy_image(image, mem);
         let array = hal::ImageDesc { depth_or_layers: 4, ..desc };
-        let (image, mem, _) = hal::B::create_guest_image(&array, false, false).unwrap();
+        let (image, mem, _) = hal::B::create_guest_image(&array, false, hal::GuestImageUse::Target).unwrap();
         assert_ne!(mem.export_handle(), vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, "array colour export must wait for per-layer proof");
         hal::B::destroy_image(image, mem);
     }

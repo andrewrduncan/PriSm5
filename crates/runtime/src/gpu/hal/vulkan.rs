@@ -793,11 +793,11 @@ impl super::Backend for Vulkan {
     }
 
     fn create_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
-        create_image(d, system_first, false, false)
+        create_image(d, system_first, false, super::GuestImageUse::Target)
     }
 
-    fn create_guest_image(d: &super::ImageDesc, system_first: bool, storage: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
-        create_image(d, system_first, true, storage)
+    fn create_guest_image(d: &super::ImageDesc, system_first: bool, purpose: super::GuestImageUse) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
+        create_image(d, system_first, true, purpose)
     }
 
     fn in_system(memory: &crate::gpu::slab::Mem) -> bool {
@@ -867,7 +867,7 @@ fn opaque_sample_format_admission() {
 }
 
 /// An image and its memory (from a slab, or an allocation of its own), within the budget gates.
-fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, storage: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
+fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: super::GuestImageUse) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
     let c = crate::gpu::vk::ctx();
     let mut flags = if d.mutable_format { vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE } else { vk::ImageCreateFlags::empty() };
     if d.cube {
@@ -918,9 +918,19 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, storage: 
     // Half-float images first bound for storage need an optimal layout. Images first bound as
     // colour targets retain their existing modifier backing and fall back for native storage.
     #[cfg(target_os = "linux")]
-    if guest && storage && c.storage_export_size != 0 && c.compute.is_none() && !system_first
+    if guest && purpose == super::GuestImageUse::Storage && c.storage_export_size != 0 && c.compute.is_none() && !system_first
         && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
         && matches!(d.format, super::Format::R16_SFLOAT | super::Format::R16G16_SFLOAT) && d.usage.contains(super::ImageUsage::STORAGE) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
+    // A CPU-origin R8/RG8 texture can also be a colour attachment. Prefer its
+    // optimal sampled backing for an initial texture lookup only.
+    #[cfg(target_os = "linux")]
+    if guest && purpose == super::GuestImageUse::Texture && c.gfx11_image_export && c.compute.is_none() && !system_first
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.depth_or_layers == 1
+        && matches!(d.format, super::Format::R8_UNORM | super::Format::R8G8_UNORM) && d.usage.contains(super::ImageUsage::SAMPLED) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
             return Ok(result);
         }
@@ -933,13 +943,14 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, storage: 
     }
     #[cfg(target_os = "linux")]
     if guest && c.sampled_export_size != 0 && c.compute.is_none() && !system_first && !d.block_views && d.usage.contains(super::ImageUsage::SAMPLED)
-        && opaque_sample_format(d.format, d.dim, d.depth_or_layers) {
+        && (opaque_sample_format(d.format, d.dim, d.depth_or_layers)
+            || (c.gfx11_image_export && d.dim == super::ImageDim::D2 && d.depth_or_layers == 1 && d.format == super::Format::BC5_UNORM_BLOCK)) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
             return Ok(result);
         }
     }
     #[cfg(target_os = "linux")]
-    if guest && c.depth_export && c.compute.is_none() && !system_first && d.dim == super::ImageDim::D2 && d.levels == 1 && d.depth_or_layers == 1 && d.usage.contains(super::ImageUsage::DEPTH_TARGET | super::ImageUsage::SAMPLED) && matches!(d.format, super::Format::D16_UNORM | super::Format::D32_SFLOAT | super::Format::D32_SFLOAT_S8_UINT) {
+    if guest && c.gfx11_image_export && c.compute.is_none() && !system_first && d.dim == super::ImageDim::D2 && d.levels == 1 && d.depth_or_layers == 1 && d.usage.contains(super::ImageUsage::DEPTH_TARGET | super::ImageUsage::SAMPLED) && matches!(d.format, super::Format::D16_UNORM | super::Format::D32_SFLOAT | super::Format::D32_SFLOAT_S8_UINT) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
             return Ok(result);
         }
@@ -953,7 +964,7 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, storage: 
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (guest, storage);
+    let _ = (guest, purpose);
     unsafe {
         let t0 = std::time::Instant::now();
         let image = c.device.create_image(&ci, None).map_err(|e| format!("vkCreateImage {d:?}: {e}"))?;
