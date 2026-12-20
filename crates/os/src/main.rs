@@ -125,7 +125,15 @@ fn main() -> std::process::ExitCode {
         (false, None) => vp.with_fullscreen(true),
     };
     // One PriSm5 OS at a time (screen checks, `--shot`, run beside it).
-    let port_file = single::port_file(&dsconfig::paths::Paths::current().cache);
+    let paths = dsconfig::paths::Paths::current();
+    let port_file = single::port_file(&paths.user);
+    // Older versions used the movable shader cache folder for the port file.
+    let old_port_file = single::port_file(&paths.cache);
+    if shot.is_none() && old_port_file != port_file && single::ask(&old_port_file) {
+        println!("PriSm5 is already running: it was brought to the front.");
+        return std::process::ExitCode::SUCCESS;
+    }
+    let mut instance_lock = None;
     let listener = if shot.is_some() {
         None
     } else {
@@ -134,7 +142,14 @@ fn main() -> std::process::ExitCode {
                 println!("PriSm5 is already running: it was brought to the front.");
                 return std::process::ExitCode::SUCCESS;
             }
-            Ok(single::Claim::First(l)) => Some(l),
+            Ok(single::Claim::First(l, lock)) => {
+                instance_lock = Some(lock);
+                Some(l)
+            }
+            Ok(single::Claim::Busy) => {
+                eprintln!("PriSm5 is already running but has not answered yet.");
+                return std::process::ExitCode::FAILURE;
+            }
             Err(e) => {
                 eprintln!("PriSm5: {e}; a second start will not find this one.");
                 None
@@ -147,6 +162,7 @@ fn main() -> std::process::ExitCode {
     if let Some(p) = port {
         single::release(&port_file, p);
     }
+    drop(instance_lock);
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {

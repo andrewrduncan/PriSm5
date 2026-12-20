@@ -169,6 +169,9 @@ pub fn windows_progress(paths: &Paths) -> PathBuf {
 /// What one run is asked to do.
 #[derive(Clone, Debug)]
 pub struct Request {
+    pub program: PathBuf,
+    pub home: Option<PathBuf>,
+    pub readonly_root: Option<PathBuf>,
     pub app: PathBuf,
     pub title_id: String,
     pub threads: usize,
@@ -177,7 +180,13 @@ pub struct Request {
 
 /// The command that prepares (see the module's notes).
 pub fn command(paths: &Paths, r: &Request) -> std::process::Command {
-    let mut cmd = crate::launch::command(paths, &r.app, false);
+    let mut cmd = crate::launch::command_for(paths, &r.program, &r.app, false);
+    if let Some(home) = &r.home {
+        cmd.env("DSPORT_HOME", home);
+    }
+    if let Some(root) = &r.readonly_root {
+        cmd.env("DS_READONLY_ROOTS", root);
+    }
     if cfg!(windows) {
         cmd.arg("--precompile-all").arg(r.threads.to_string()).arg("--progress").arg(windows_progress(paths));
     } else {
@@ -485,22 +494,27 @@ impl LastRun {
     }
 }
 
-/// The game program prepared for, as an update changes it (its size and modification time).
-pub fn build_stamp(paths: &Paths) -> String {
-    match std::fs::metadata(crate::launch::game_program(paths)) {
-        Ok(m) => format!("{}-{}", m.len(), m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())),
+/// The specific game program prepared for, including its path, size and modification time.
+pub fn build_stamp(program: &Path) -> String {
+    match std::fs::metadata(program) {
+        Ok(m) => {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut path = DefaultHasher::new();
+            program.hash(&mut path);
+            format!("{:016x}-{}-{}", path.finish(), m.len(), m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos()))
+        }
         Err(_) => String::new(),
     }
 }
 
 /// Whether to prepare by itself now: the option is on, an earlier preparation completed, and the
 /// game's program changed since (an update).
-pub fn update_wants_preparing(paths: &Paths, options: &Options) -> bool {
+pub fn update_wants_preparing(paths: &Paths, options: &Options, program: &Path) -> bool {
     if !options.after_update {
         return false;
     }
     let kv = read_kv(&setup_file(paths));
-    let stamp = build_stamp(paths);
+    let stamp = build_stamp(program);
     matches!(get(&kv, "prepared_build"), Some(b) if !b.is_empty() && !stamp.is_empty() && b != stamp)
 }
 
@@ -540,6 +554,9 @@ impl Job {
     /// Starts `cmd` (`command`); `wake` is called when it ends (the window's repaint).
     pub fn start(paths: &Paths, request: Request, wake: impl Fn() + Send + 'static) -> std::io::Result<Job> {
         crate::launch::raise_open_files();
+        if let Some(home) = &request.home {
+            std::fs::create_dir_all(home)?;
+        }
         let mut cmd = command(paths, &request);
         // (A stop file left by an earlier run would stop this one at once: Windows.)
         if cfg!(windows) {
@@ -696,12 +713,15 @@ mod tests {
         let prog = crate::launch::game_program(&p);
         std::fs::write(&prog, b"v1").unwrap();
         let on = Options { after_update: true, ..Default::default() };
-        assert!(!update_wants_preparing(&p, &on), "never prepared: nothing to redo");
-        LastRun { ended: 1, seconds: 1, result: Result_::Prepared, made: None, skipped: None, failed: None }.save(&p, &build_stamp(&p)).unwrap();
-        assert!(!update_wants_preparing(&p, &on));
+        assert!(!update_wants_preparing(&p, &on, &prog), "never prepared: nothing to redo");
+        LastRun { ended: 1, seconds: 1, result: Result_::Prepared, made: None, skipped: None, failed: None }.save(&p, &build_stamp(&prog)).unwrap();
+        assert!(!update_wants_preparing(&p, &on, &prog));
+        let alternate = p.exe_dir.join("alternate-runtime");
+        std::fs::copy(&prog, &alternate).unwrap();
+        assert!(update_wants_preparing(&p, &on, &alternate));
         std::fs::write(&prog, b"version 2").unwrap();
-        assert!(update_wants_preparing(&p, &on));
-        assert!(!update_wants_preparing(&p, &Options::default()), "off by default");
+        assert!(update_wants_preparing(&p, &on, &prog));
+        assert!(!update_wants_preparing(&p, &Options::default(), &prog), "off by default");
         let _ = std::fs::remove_dir_all(&p.exe_dir);
     }
 
@@ -783,8 +803,12 @@ mod tests {
     #[cfg(unix)]
     fn unix_command_line() {
         let p = temp_paths("cmd");
-        let r = Request { app: "/games/x-app0".into(), title_id: "PPSA00000".into(), threads: 6, tour: true };
+        let r = Request { program: p.exe_dir.join("custom/prism5"), home: Some(p.user.clone()), readonly_root: Some("/games".into()), app: "/games/x-app0".into(), title_id: "PPSA00000".into(), threads: 6, tour: true };
         let c = command(&p, &r);
+        assert_eq!(c.get_program(), r.program.as_os_str());
+        assert_eq!(c.get_current_dir(), r.program.parent());
+        assert!(c.get_envs().any(|(k, v)| k == "DSPORT_HOME" && v == Some(p.user.as_os_str())));
+        assert!(c.get_envs().any(|(k, v)| k == "DS_READONLY_ROOTS" && v == Some(std::ffi::OsStr::new("/games"))));
         let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let want: Vec<String> = ["--app", "/games/x-app0", "--prepare-shaders", "6", "--prepare-seconds", &SECONDS.to_string(), "--prepare-root", &root(&p, "PPSA00000").display().to_string(), "--prepare-tour", "--offscreen"].iter().map(|s| s.to_string()).collect();
         assert_eq!(args, want);

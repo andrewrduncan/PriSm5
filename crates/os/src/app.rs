@@ -10,6 +10,7 @@ use dsconfig::convert::Phase;
 use dsconfig::owned::Owned;
 use dsconfig::paths::Paths;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +26,6 @@ const ACCENT: Color32 = Color32::from_rgb(0, 112, 209);
 pub(crate) struct Game {
     pub(crate) e: Entry,
     icon: Option<TextureHandle>,
-    background: Option<TextureHandle>,
     pub(crate) owned: bool,
     /// The player owns its add-on content too.
     pub(crate) addons: bool,
@@ -157,6 +157,7 @@ pub(crate) struct Conversion {
     thread: Option<std::thread::JoinHandle<()>>,
     /// Done: the converted files (the package, or the application folder).
     source: Option<PathBuf>,
+    deleting: bool,
 }
 
 /// `--shot`: the window written to a PNG once the games are read and `after` has passed.
@@ -172,6 +173,9 @@ pub struct App {
     pub(crate) cfg: Config,
     pub(crate) games: Vec<Game>,
     scan: Option<mpsc::Receiver<Option<Entry>>>,
+    /// A small cache of decoded backgrounds, including games with no usable artwork.
+    backgrounds: VecDeque<(PathBuf, Option<TextureHandle>)>,
+    background_load: Option<(PathBuf, mpsc::Receiver<Option<setup_core::icon::Rgba>>)>,
     pub(crate) sel: usize,
     pub(crate) screen: Screen,
     /// The row chosen in a list screen (`usize::MAX`: the page's first, once its rows are known).
@@ -254,6 +258,8 @@ impl App {
             cfg,
             games: Vec::new(),
             scan: None,
+            backgrounds: VecDeque::new(),
+            background_load: None,
             sel: 0,
             screen: Screen::Home,
             row: 0,
@@ -306,11 +312,14 @@ impl App {
     pub(crate) fn rescan(&mut self, ctx: &egui::Context) {
         self.checks.clear();
         self.games.clear();
+        self.backgrounds.clear();
+        self.background_load = None;
+        self.scanned = None;
         self.sel = 0;
         self.fade_from = None;
         self.scan = self.cfg.games_dir().cloned().map(|d| {
             let c = ctx.clone();
-            library::scan(d, move || c.request_repaint())
+            library::scan(d, self.paths.user.join("os-library"), move || c.request_repaint())
         });
     }
 
@@ -318,21 +327,34 @@ impl App {
     fn poll_scan(&mut self, ctx: &egui::Context) {
         let Some(rx) = self.scan.take() else { return };
         let mut done = false;
-        while let Ok(m) = rx.try_recv() {
-            let Some(e) = m else {
-                done = true;
-                break;
+        let mut added = false;
+        let chosen = self.games.get(self.sel).map(|g| g.e.file.clone());
+        let fading = self.fade_from.and_then(|i| self.games.get(i)).map(|g| g.e.file.clone());
+        // Limit texture uploads in one frame, even when the scan is faster than drawing.
+        for _ in 0..4 {
+            let e = match rx.try_recv() {
+                Ok(Some(e)) => e,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
             };
             let tex = |img: &Option<setup_core::icon::Rgba>, name: String| {
                 img.as_ref().map(|i| ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([i.w as usize, i.h as usize], &i.px), egui::TextureOptions::LINEAR))
             };
             let icon = tex(&e.icon, format!("icon {}", e.file));
-            let background = tex(&e.background, format!("bg {}", e.file));
             let o = if e.id.is_empty() { Owned::default() } else { Owned::load(&self.paths, &e.id) };
             let (owned, addons) = (o.game, o.game && o.all_addons);
-            let chosen = self.want.clone().or_else(|| self.games.get(self.sel).map(|g| g.e.file.clone()));
-            self.games.push(Game { e: Entry { icon: None, background: None, ..e }, icon, background, owned, addons });
-            self.sort(chosen.as_deref());
+            self.games.push(Game { e: Entry { icon: None, background: None, ..e }, icon, owned, addons });
+            added = true;
+        }
+        if added {
+            let wanted = self.want.as_ref().filter(|f| self.games.iter().any(|g| &g.e.file == *f));
+            let keep = wanted.cloned().or(chosen);
+            self.sort(keep.as_deref());
+            self.fade_from = fading.and_then(|f| self.games.iter().position(|g| g.e.file == f));
+            ctx.request_repaint();
         }
         if !done {
             self.scan = Some(rx);
@@ -349,10 +371,8 @@ impl App {
 
     /// Recently played first (as `recent` lists them), then by title; `keep` stays chosen.
     fn sort(&mut self, keep: Option<&str>) {
-        let rank = |g: &Game| self.cfg.recent.iter().position(|r| *r == g.e.file).unwrap_or(usize::MAX);
-        let mut v = std::mem::take(&mut self.games);
-        v.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.e.title.to_lowercase().cmp(&b.e.title.to_lowercase())));
-        self.games = v;
+        let recent = &self.cfg.recent;
+        self.games.sort_by_cached_key(|g| (recent.iter().position(|r| *r == g.e.file).unwrap_or(usize::MAX), g.e.title.to_lowercase()));
         if let Some(k) = keep {
             self.sel = self.games.iter().position(|g| g.e.file == k).unwrap_or(0);
         }
@@ -480,7 +500,7 @@ impl App {
                 )
             }
             (Screen::Converted, Some(c), _) => format!("{} is ready and was checked byte for byte against the original. Keep the original, or delete it to free its space?", fname(&c.out)),
-            (Screen::DeleteConfirm, Some(c), _) => format!("Delete {}? This cannot be undone. Its .zar, {}, stays.", c.source.as_ref().unwrap_or(&c.entry).display(), fname(&c.out)),
+            (Screen::DeleteConfirm, Some(c), _) => format!("Delete {}? PriSm5 checks it against {} again before deleting. This cannot be undone.", c.source.as_ref().unwrap_or(&c.entry).display(), fname(&c.out)),
             _ => String::new(),
         }
     }
@@ -510,7 +530,7 @@ impl App {
             *r2.lock().unwrap() = Some(r);
             c2.request_repaint();
         });
-        self.conversion = Some(Conversion { title: g.e.title.clone(), file: g.e.file.clone(), entry, out, progress, stop, result, thread: Some(thread), source: None });
+        self.conversion = Some(Conversion { title: g.e.title.clone(), file: g.e.file.clone(), entry, out, progress, stop, result, thread: Some(thread), source: None, deleting: false });
         self.screen = Screen::Converting;
     }
 
@@ -518,12 +538,23 @@ impl App {
     /// original), stopped or failed (said, back home).
     fn poll_conversion(&mut self, ctx: &egui::Context) {
         let Some(c) = self.conversion.as_mut() else { return };
-        if c.source.is_some() {
+        if c.source.is_some() && !c.deleting {
             return;
         }
         let Some(r) = c.result.lock().unwrap().take() else { return };
         if let Some(t) = c.thread.take() {
             let _ = t.join();
+        }
+        if c.deleting {
+            let c = self.conversion.take().unwrap();
+            self.screen = Screen::Home;
+            match r {
+                Ok(_) => self.toast(format!("The original of {} was deleted; its .zar stays.", c.title)),
+                Err(e) => self.toast(format!("The original of {} could not be deleted: {e}", c.title)),
+            }
+            self.want = c.out.file_name().map(|n| n.to_string_lossy().into_owned());
+            self.rescan(ctx);
+            return;
         }
         match r {
             Ok(source) => {
@@ -553,24 +584,32 @@ impl App {
     /// Deletes the converted original (the package, or the application folder, and the folder
     /// the games folder listed when nothing else is left in it).
     pub(crate) fn delete_original(&mut self, ctx: &egui::Context) {
-        let Some(c) = self.conversion.take() else { return };
+        let Some(mut c) = self.conversion.take() else { return };
         if self.prepare.as_ref().is_some_and(|p| p.game == c.entry) {
             self.toast(format!("The original of {} was kept: its shaders are being prepared from it.", c.title));
             return;
         }
         let Some(src) = c.source.clone() else { return };
-        let r = if src.is_dir() { std::fs::remove_dir_all(&src) } else { std::fs::remove_file(&src) };
-        match r {
-            Ok(()) => {
-                if c.entry != src && c.entry.is_dir() && std::fs::read_dir(&c.entry).is_ok_and(|mut d| d.next().is_none()) {
-                    let _ = std::fs::remove_dir(&c.entry);
+        let (entry, out, progress, stop, result, wake) = (c.entry.clone(), c.out.clone(), c.progress.clone(), c.stop.clone(), c.result.clone(), ctx.clone());
+        *progress.lock().unwrap() = (Phase::Verifying, 0, 0);
+        stop.store(false, Ordering::Relaxed);
+        c.deleting = true;
+        c.thread = Some(std::thread::spawn(move || {
+            let r = dsconfig::convert::delete_verified_original(&src, &out, &|done, total| {
+                *progress.lock().unwrap() = (Phase::Verifying, done, total);
+                wake.request_repaint_after(Duration::from_millis(100));
+                !stop.load(Ordering::Relaxed)
+            }).map(|()| {
+                if entry != src && entry.is_dir() && std::fs::read_dir(&entry).is_ok_and(|mut d| d.next().is_none()) {
+                    let _ = std::fs::remove_dir(&entry);
                 }
-                self.toast(format!("The original of {} was deleted; its .zar stays.", c.title));
-            }
-            Err(e) => self.toast(format!("{} could not be deleted: {e}", src.display())),
-        }
-        self.want = c.out.file_name().map(|n| n.to_string_lossy().into_owned());
-        self.rescan(ctx);
+                src
+            });
+            *result.lock().unwrap() = Some(r);
+            wake.request_repaint();
+        }));
+        self.conversion = Some(c);
+        self.screen = Screen::Converting;
     }
 
     /// Whether the chosen game's shaders are being prepared now, from the copy chosen.
@@ -579,30 +618,36 @@ impl App {
     }
 
     pub(crate) fn set_owned(&mut self, on: bool) {
-        let Some(g) = self.games.get_mut(self.sel) else { return };
+        let Some(g) = self.games.get(self.sel) else { return };
         if g.e.id.is_empty() {
             return;
         }
-        let mut o = Owned::load(&self.paths, &g.e.id);
+        let id = g.e.id.clone();
+        let mut o = Owned::load(&self.paths, &id);
         o.game = on;
         o.all_addons &= on;
-        g.owned = on;
-        g.addons = o.all_addons;
-        if let Err(e) = o.save(&self.paths, &g.e.id) {
-            self.toast(format!("Could not keep that: {e}"));
-        }
+        self.save_owned(&id, o);
     }
 
     pub(crate) fn set_addons(&mut self, on: bool) {
-        let Some(g) = self.games.get_mut(self.sel) else { return };
+        let Some(g) = self.games.get(self.sel) else { return };
         if g.e.id.is_empty() || !g.owned {
             return;
         }
-        let mut o = Owned::load(&self.paths, &g.e.id);
+        let id = g.e.id.clone();
+        let mut o = Owned::load(&self.paths, &id);
         o.all_addons = on;
-        g.addons = on;
-        if let Err(e) = o.save(&self.paths, &g.e.id) {
+        self.save_owned(&id, o);
+    }
+
+    fn save_owned(&mut self, id: &str, owned: Owned) {
+        if let Err(e) = owned.save(&self.paths, id) {
             self.toast(format!("Could not keep that: {e}"));
+            return;
+        }
+        for g in self.games.iter_mut().filter(|g| g.e.id == id) {
+            g.owned = owned.game;
+            g.addons = owned.game && owned.all_addons;
         }
     }
 
@@ -707,7 +752,7 @@ impl App {
     fn take_shot(&mut self, ctx: &egui::Context) {
         // (After the games are read, the row's moves end before the picture: half a second.)
         let settled = self.cfg.games_dir().is_none() || self.scanned.is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
-        let ready = self.scan.is_none() && settled && self.shot.as_ref().is_some_and(|s| self.started.elapsed() >= s.after);
+        let ready = self.scan.is_none() && self.background_load.is_none() && settled && self.shot.as_ref().is_some_and(|s| self.started.elapsed() >= s.after);
         if !ready {
             ctx.request_repaint();
             return;
@@ -740,7 +785,7 @@ impl eframe::App for App {
             }
         }
         if let Some(pr) = self.prepare.as_mut() {
-            pr.job.stop(&self.paths);
+            pr.job.stop(&pr.paths);
         }
         if let Some(c) = self.conversion.as_mut() {
             c.stop.store(true, Ordering::Relaxed);
@@ -799,6 +844,7 @@ impl App {
         let s = (r.height() / 1080.0).min(r.width() / 1920.0 * 1.25).max(0.3);
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
+        self.poll_background(&ctx);
         self.draw_background(&p, r, s);
         self.draw_top_bar(&p, r, s);
         if self.screen == Screen::Playing {
@@ -851,15 +897,58 @@ impl App {
         }
     }
 
+    /// One decode in flight, at most four textures kept; a slow package never blocks the UI.
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        if let Some((path, rx)) = self.background_load.take() {
+            match rx.try_recv() {
+                Ok(img) => {
+                    if self.fade_from.is_some() && self.games.get(self.sel).is_some_and(|g| g.e.path == path) {
+                        self.fade_since = Instant::now();
+                    }
+                    let texture = img.map(|i| ctx.load_texture(format!("bg {}", path.display()), egui::ColorImage::from_rgba_unmultiplied([i.w as usize, i.h as usize], &i.px), egui::TextureOptions::LINEAR));
+                    self.backgrounds.push_front((path, texture));
+                    self.backgrounds.truncate(4);
+                }
+                Err(mpsc::TryRecvError::Empty) => self.background_load = Some((path, rx)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if self.fade_from.is_some() && self.games.get(self.sel).is_some_and(|g| g.e.path == path) {
+                        self.fade_since = Instant::now();
+                    }
+                    self.backgrounds.push_front((path, None));
+                    self.backgrounds.truncate(4);
+                }
+            }
+        }
+        let Some(g) = self.games.get(self.sel) else { return };
+        let path = &g.e.path;
+        if let Some(i) = self.backgrounds.iter().position(|(p, _)| p == path) {
+            if i != 0 {
+                let entry = self.backgrounds.remove(i).unwrap();
+                self.backgrounds.push_front(entry);
+            }
+        } else if self.background_load.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let (path, c) = (path.clone(), ctx.clone());
+            let source = path.clone();
+            let cache = self.paths.user.join("os-library");
+            std::thread::spawn(move || {
+                let _ = tx.send(library::background(&source, &cache));
+                c.request_repaint();
+            });
+            self.background_load = Some((path, rx));
+        }
+    }
+
     fn draw_background(&mut self, p: &egui::Painter, r: Rect, s: f32) {
-        let t = (self.fade_since.elapsed().as_secs_f32() / FADE).min(1.0);
+        let ready = self.games.get(self.sel).is_none_or(|g| self.backgrounds.iter().any(|(p, _)| p == &g.e.path));
+        let t = if ready { (self.fade_since.elapsed().as_secs_f32() / FADE).min(1.0) } else { 0.0 };
         if t >= 1.0 {
             self.fade_from = None;
         }
         let paint = |i: usize, alpha: f32| {
             let Some(g) = self.games.get(i) else { return };
             let tint = Color32::from_white_alpha((alpha * 255.0) as u8);
-            match &g.background {
+            match self.backgrounds.iter().find(|(path, _)| path == &g.e.path).and_then(|(_, tex)| tex.as_ref()) {
                 Some(tex) => {
                     // (Cover: the picture fills the screen, cut at its long side.)
                     let [w, h] = tex.resolution().map(|x| x as f32);
@@ -1021,7 +1110,7 @@ impl App {
         let stopping = c.stop.load(Ordering::Relaxed);
         let name = c.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let what = if stopping { "Stopping…".to_string() } else { format!("{} ({name})…", phase.text()) };
-        let title = format!("Converting {}", c.title);
+        let title = if c.deleting { format!("Checking {} before deletion", c.title) } else { format!("Converting {}", c.title) };
         if progress_card(ui, p, r, s, &title, &what, done, total, "Stop", stopping) {
             c.stop.store(true, Ordering::Relaxed);
         }

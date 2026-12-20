@@ -374,7 +374,11 @@ impl App {
         }
         let (title, path) = self.games.get(self.sel).map(|x| (x.e.title.clone(), x.e.path.clone())).unwrap_or_default();
         let c = ctx.clone();
-        match jobs::Prepare::start(&self.paths, title.clone(), path, &g, &self.sh_options, move || c.request_repaint()) {
+        let (paths, request) = match self.cfg.preparation(&self.paths, &path, &g, &self.sh_options) {
+            Ok(r) => r,
+            Err(e) => { self.toast(e); return; }
+        };
+        match jobs::Prepare::start(paths, title.clone(), path, request, move || c.request_repaint()) {
             Ok(p) => {
                 self.prepare = Some(p);
                 self.toast(format!("Preparing shaders for {title}{why}."));
@@ -386,9 +390,9 @@ impl App {
     /// The preparation's progress and end.
     pub(crate) fn poll_prepare(&mut self, ctx: &egui::Context) {
         let Some(p) = self.prepare.as_mut() else { return };
-        if let Some((code, stderr)) = p.poll(&self.paths) {
-            let run = p.job.finish(&self.paths, code, &stderr);
-            let _ = run.save(&self.paths, &sh::build_stamp(&self.paths));
+        if let Some((code, stderr)) = p.poll() {
+            let run = p.job.finish(&p.paths, code, &stderr);
+            let _ = run.save(&self.paths, &p.build_stamp);
             let title = p.title.clone();
             self.toast(match &run.result {
                 sh::Result_::Prepared => format!("The shaders of {title} are prepared."),
@@ -406,10 +410,11 @@ impl App {
     /// last is prepared when PriSm5's program changed since the last completed preparation.
     pub(crate) fn prepare_after_update(&mut self, ctx: &egui::Context) {
         // (Not into the default folder while the recorded cache folder is missing: asked first.)
-        if self.update_checked || self.scanning() || self.games.is_empty() || self.cache_missing() {
+        if self.update_checked || self.scanning() || self.games.is_empty() || self.cache_missing()
+            || self.conversion.is_some() || self.install.is_some() || self.running.is_some() || self.prepare.is_some() {
             return;
         }
-        if !sh::update_wants_preparing(&self.paths, &self.sh_options) {
+        if !sh::update_wants_preparing(&self.paths, &self.sh_options, &self.cfg.program_for(&self.paths)) {
             self.update_checked = true;
             return;
         }
@@ -435,10 +440,7 @@ impl App {
     /// The folders a game's saves and settings are in: PriSm5's own, or the game's own folder when
     /// os.txt still names per-game folders (`saves`, before 0.3).
     pub(crate) fn game_paths(&self, stem: &str) -> dsconfig::paths::Paths {
-        match self.cfg.saves_for(stem) {
-            Some(home) => dsconfig::paths::Paths { layout: dsconfig::paths::Layout::Portable, exe_dir: self.paths.exe_dir.clone(), user: home.clone(), cache: home, root: None },
-            None => self.paths.clone(),
-        }
+        self.cfg.game_paths(&self.paths, stem)
     }
 
     /// The chosen game's saves and backups, read again.
@@ -732,7 +734,7 @@ impl App {
             "prepare-go" => self.start_prepare(ctx, ""),
             "prepare-stop" => {
                 if let Some(p) = self.prepare.as_mut() {
-                    p.job.stop(&self.paths);
+                    p.job.stop(&p.paths);
                 }
             }
             "saves" => {
