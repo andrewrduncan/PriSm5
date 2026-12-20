@@ -88,14 +88,7 @@ pub fn apply_power_optout(on: bool) {
     );
 }
 
-/// Raises the calling thread (a sampler) above every thread it samples: at a lower priority
-/// than the front end's threads (above normal, `gpu::prio`) it ran only when one of them
-/// blocked, so its samples found them idle far more often than they were (2026-11-15: the
-/// graphics workers sampled 22% busy while their thread cycles were 98% in their runs).
-pub fn sampler_priority() {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
-}
+pub use ::platform::thread::sampler_priority;
 
 pub use ::platform::thread::Waker;
 

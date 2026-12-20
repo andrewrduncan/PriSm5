@@ -30,9 +30,7 @@ pub fn apply_guest_cpus(mask: u64) {
 pub fn apply_power_optout(_on: bool) {
     crate::warn!("Windows power-throttling control is unavailable on Linux");
 }
-pub fn sampler_priority() {
-    crate::warn!("Linux sampler priority elevation is not implemented");
-}
+pub use ::platform::thread::sampler_priority;
 pub use ::platform::thread::{spawn_host, Waker};
 
 #[inline]

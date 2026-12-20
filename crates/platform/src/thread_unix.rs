@@ -71,3 +71,7 @@ mod tests {
         assert!(!super::sleep_or_wake(std::time::Duration::from_millis(1), &w, || false));
     }
 }
+
+pub fn sampler_priority() {
+    prism_util::warn!("Linux sampler priority elevation is not implemented");
+}
