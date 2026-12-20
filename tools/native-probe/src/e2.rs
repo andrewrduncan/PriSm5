@@ -237,7 +237,10 @@ fn read_reference(path: &str, spec: &Spec, input_hash: u64) -> Result<Vec<Vec<u8
     if meta.trim() != format!("E2REF1 {input_hash:016x} {output_hash:016x}") {
         return Err(format!("{path}: reference identity or dump checksum mismatch"));
     }
-    let mut rest = d.as_slice();
+    decode_reference(spec, &d)
+}
+
+fn decode_reference(spec: &Spec, mut rest: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     let mut result = Vec::new();
     for r in &spec.regions {
         let head = rest.get(..16).ok_or("reference: missing region header")?;
@@ -745,4 +748,32 @@ pub fn mixed(host_path: &str) -> Result<(), String> {
     }
     println!("MIXED PASS: Vulkan -> native -> Vulkan, {} checked words, no intermediate CPU wait or new VM fault", WORDS * 4);
     Ok(())
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+
+    #[test]
+    fn reference_requires_each_region_exactly_once() {
+        let spec = Spec {
+            code_va: 0x1000, host_code: String::new(), guest_code: String::new(),
+            rsrc1: 0, rsrc2: 0, host_vgprs: 1, user: Vec::new(),
+            groups: [1; 3], threads: [1; 3], initiator: 0x41,
+            regions: vec![Region { va: 0x1000, size: 4, kind: "code".into() },
+                          Region { va: 0x2000, size: 4, kind: "data".into() }],
+            patches: Vec::new(),
+        };
+        let record = |va: u64, byte: u8| [va.to_le_bytes().as_slice(), 4u64.to_le_bytes().as_slice(), &[byte; 4]].concat();
+        let first = record(0x1000, 1);
+        let second = record(0x2000, 2);
+        let complete = [first.as_slice(), second.as_slice()].concat();
+        assert_eq!(decode_reference(&spec, &complete).unwrap(), vec![vec![1; 4], vec![2; 4]]);
+        assert!(decode_reference(&spec, &[]).is_err());
+        assert!(decode_reference(&spec, &first).is_err());
+        assert!(decode_reference(&spec, &complete[..complete.len() - 1]).is_err());
+        assert!(decode_reference(&spec, &[first.as_slice(), first.as_slice()].concat()).is_err());
+        assert!(decode_reference(&spec, &[complete.as_slice(), second.as_slice()].concat()).is_err());
+        assert!(decode_reference(&spec, &[second.as_slice(), first.as_slice()].concat()).is_err());
+    }
 }
