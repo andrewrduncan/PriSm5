@@ -8,6 +8,7 @@ use crate::drm::{self, Bo, Ctx};
 use crate::sync::{QueueId, Ticket, TicketSet};
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// A backend-internal buffer: GTT, VM_ALWAYS_VALID (resident for every submit in the VM, so it
@@ -273,12 +274,26 @@ pub enum QueueError {
 }
 
 const ARENA: u64 = 4 << 20;
+
+// Count actual accepted native IBs, including explicit mid-IB acquires.
+static GL2_INVALIDATES: AtomicU64 = AtomicU64::new(0);
+static NATIVE_SUBMITS: AtomicU64 = AtomicU64::new(0);
+
+pub fn gl2_invalidates() -> u64 {
+    GL2_INVALIDATES.load(Ordering::Relaxed)
+}
+
+pub fn native_submits() -> u64 {
+    NATIVE_SUBMITS.load(Ordering::Relaxed)
+}
+
 /// An IB in the arena, not submitted yet (`Queue::reserve`).
 #[must_use]
 pub struct Reserved {
     at: u64,
     bytes: u64,
     seq: u64,
+    gl2_invalidates: u32,
 }
 
 /// IB sizes and starts are multiples of this many dwords.
@@ -505,7 +520,7 @@ impl Queue {
         let at = self.room(bytes)?;
         // SAFETY: [at, at + bytes) is free (no in-flight IB uses it).
         unsafe { std::ptr::copy_nonoverlapping(ib.w.as_ptr() as *const u8, self.arena.cpu.add(at as usize), bytes as usize) };
-        Ok(Reserved { at, bytes, seq: self.seq })
+        Ok(Reserved { at, bytes, seq: self.seq, gl2_invalidates: ib.gl2_invalidates })
     }
 
     /// Submits an IB `reserve` placed, after the kernel waits `waits` (syncobj, point), with the
@@ -513,6 +528,7 @@ impl Queue {
     pub fn submit_reserved(&mut self, r: Reserved, waits: &[(u32, u64)], bo_list: u32) -> Result<Ticket, QueueError> {
         assert_eq!(r.seq, self.seq, "another submit came between reserve and submit_reserved");
         let (at, bytes) = (r.at, r.bytes);
+        let gl2_invalidates = r.gl2_invalidates;
         let seq = self.seq + 1;
         let (ip_type, ring) = match self.engine {
             Engine::Gfx => (drm::HW_IP_GFX, 0),
@@ -542,6 +558,8 @@ impl Queue {
             }
             return Err(QueueError::Submit(format!("amdgpu_cs_submit_raw2: {}", drm::errno_text(r))));
         }
+        GL2_INVALIDATES.fetch_add(u64::from(gl2_invalidates), Ordering::Relaxed);
+        NATIVE_SUBMITS.fetch_add(1, Ordering::Relaxed);
         self.seq = seq;
         self.head = at + bytes;
         self.inflight.push_back((at, self.head, seq));
