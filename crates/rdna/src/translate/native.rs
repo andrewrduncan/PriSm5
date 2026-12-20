@@ -15,8 +15,11 @@ fn exec_consts_off() -> bool {
 /// one into EXEC, by a move or as a bit field (`s_bfm_b64 exec, 32, 32`: the
 /// upper half of a wave64, where a scan adds the lower half's total): (low,
 /// high dword, 64-bit write). 0 and all lanes are the same in every lane and
-/// are left to the plain instruction.
-fn sliced_constant(ins: &Inst) -> Option<(u32, u32, bool)> {
+/// are left to the plain instruction, where the write is of the whole mask: in a wave of 64 a
+/// 32-bit write is of one half, the other half's lanes keep theirs (`s_mov_b32 exec_hi, 0`
+/// turns off the upper lanes alone; review C33: the plain instruction turned off every lane
+/// for `exec_lo, 0` and none for `exec_hi, 0`).
+fn sliced_constant(ins: &Inst, wave64: bool) -> Option<(u32, u32, bool)> {
     if exec_consts_off() || !matches!(ins.sdst(), crate::OP_EXEC_LO | crate::OP_EXEC_HI) {
         return None;
     }
@@ -42,7 +45,7 @@ fn sliced_constant(ins: &Inst) -> Option<(u32, u32, bool)> {
     };
     let name = ins.name()?;
     let wide = name.ends_with("_b64");
-    if (wide && ((lo == 0 && hi == 0) || (lo == u32::MAX && hi == u32::MAX))) || (!wide && (lo == 0 || lo == u32::MAX)) {
+    if (wide && ((lo == 0 && hi == 0) || (lo == u32::MAX && hi == u32::MAX))) || (!wide && !wave64 && (lo == 0 || lo == u32::MAX)) {
         return None;
     }
     Some((lo, hi, wide))
@@ -51,8 +54,8 @@ fn sliced_constant(ins: &Inst) -> Option<(u32, u32, bool)> {
 /// For the per-invocation analyses (`active::known_active`): `ins` writes a
 /// constant into EXEC that [`exec_constant_slice`] slices, so this lane's
 /// bit is not known after it.
-pub(crate) fn slices_exec_constant(ins: &Inst) -> bool {
-    sliced_constant(ins).is_some()
+pub(crate) fn slices_exec_constant(ins: &Inst, wave64: bool) -> bool {
+    sliced_constant(ins, wave64).is_some()
 }
 
 /// Per lane (EXEC holding this lane's bit in bit 0, outside wave-mask mode),
@@ -70,7 +73,7 @@ pub(crate) fn exec_constant_slice(tr: &mut T, ins: &Inst, _name: &str) -> R<bool
     if tr.own_bit.is_some() {
         return Ok(false);
     }
-    let Some((lo, hi, wide)) = sliced_constant(ins) else { return Ok(false) };
+    let Some((lo, hi, wide)) = sliced_constant(ins, tr.spec.wave64) else { return Ok(false) };
     let d = ins.sdst();
     let (u, bt) = (tr.t.u32, tr.t.bool_);
     let lane = tr.lane()?;
@@ -113,9 +116,28 @@ mod tests {
             one(0x8000_0000 | op << 23 | dst << 16 | at << 8 | size)
         };
         assert_eq!(bfm64(126, 160, 160).name(), Some("s_bfm_b64"));
-        assert_eq!(sliced_constant(&bfm64(126, 160, 160)), Some((0, u32::MAX, true)));
-        assert_eq!(sliced_constant(&bfm64(126, 132, 128)), Some((15, 0, true)));
-        assert_eq!(sliced_constant(&bfm64(126, 3, 128)), None);
-        assert_eq!(sliced_constant(&bfm64(106, 160, 160)), None);
+        assert_eq!(sliced_constant(&bfm64(126, 160, 160), true), Some((0, u32::MAX, true)));
+        assert_eq!(sliced_constant(&bfm64(126, 132, 128), true), Some((15, 0, true)));
+        assert_eq!(sliced_constant(&bfm64(126, 3, 128), true), None);
+        assert_eq!(sliced_constant(&bfm64(106, 160, 160), true), None);
+    }
+
+    /// A 32-bit move of no lane or of all into one half of EXEC is the whole mask of a wave of
+    /// 32 (left to the plain instruction) and one half's lanes of a wave of 64 (sliced).
+    #[test]
+    fn a_half_of_a_wave_of_64_is_sliced() {
+        use crate::asm::{Asm, Src::*};
+        let mov = |dst: u16, v: i32, wide: bool| {
+            let mut a = Asm::new();
+            a.sop1(if wide { "s_mov_b64" } else { "s_mov_b32" }, dst, I(v));
+            a.end();
+            crate::decode_program(&a.words()).unwrap()[0]
+        };
+        for (dst, v) in [(crate::OP_EXEC_LO, 0), (crate::OP_EXEC_LO, -1), (crate::OP_EXEC_HI, 0), (crate::OP_EXEC_HI, -1)] {
+            assert_eq!(sliced_constant(&mov(dst, v, false), false), None);
+            assert_eq!(sliced_constant(&mov(dst, v, false), true), Some((v as u32, if v < 0 { u32::MAX } else { 0 }, false)));
+        }
+        assert_eq!(sliced_constant(&mov(crate::OP_EXEC_LO, 0, true), true), None);
+        assert_eq!(sliced_constant(&mov(crate::OP_EXEC_LO, -1, true), true), None);
     }
 }

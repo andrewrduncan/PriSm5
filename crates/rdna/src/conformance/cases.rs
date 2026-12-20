@@ -400,6 +400,7 @@ pub(super) fn all() -> Vec<Case> {
     let mut v = vec![swizzle(false), swizzle(true), writelane(), packed_constant(), compare_lg(), formatted_store(), early_end(), scratch()];
     v.extend([append_of_several_waves(false), append_of_several_waves(true), lds_between_waves(false), lds_between_waves(true)]);
     v.extend([scattered_stores(false), scattered_stores(true)]);
+    v.push(exec_halves());
     v.extend([spills_and_waterfall(false), spills_and_waterfall(true)]);
     v.extend([relative_reads(false), relative_reads(true), scalars_between(false), scalars_between(true)]);
     for waves in [1, 4] {
@@ -582,6 +583,29 @@ pub(super) fn sized() -> Vec<(Case, u32)> {
 /// dwords from its neighbour's: over several pages, across the ends of pages and of groups of 32
 /// dwords. Whoever tracks what a program wrote must miss none of it, and the dwords between stay
 /// as they were.
+/// A wave of 64 whose EXEC is written a half at a time with no lane or all (review C33): each
+/// 32-bit write changes its half's lanes alone. After each write every lane on stores its input.
+fn exec_halves() -> Case {
+    let mut a = Asm::new();
+    prologue(&mut a);
+    let (lo, hi) = (crate::OP_EXEC_LO, crate::OP_EXEC_HI);
+    // (register, value, the halves on after it: bit 0 the lower.)
+    let stages = [(lo, 0, 2), (hi, 0, 0), (lo, -1, 1), (hi, -1, 3), (hi, 0, 1), (lo, 0, 0), (hi, -1, 2)];
+    let input: Vec<u32> = (100..164).collect();
+    let mut expect = unwritten(stages.len() as u32, 64);
+    for (slot, (reg, value, halves)) in stages.into_iter().enumerate() {
+        a.sop1("s_mov_b32", reg, I(value));
+        store(&mut a, 2, slot as u32, 64);
+        for lane in 0..64 {
+            if halves & (1 << (lane / 32)) != 0 {
+                expect[slot * 64 + lane] = input[lane];
+            }
+        }
+    }
+    a.end();
+    Case { name: "EXEC of a wave of 64 written a half at a time".into(), wave64: true, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
+}
+
 fn scattered_stores(wave64: bool) -> Case {
     const STRIDE: u32 = 29;
     let lanes: u32 = if wave64 { 64 } else { 32 };
