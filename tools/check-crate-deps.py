@@ -24,6 +24,22 @@ def rule(ok, text):
 for shared in ("guest-gpu", "gpu-backend", "platform", "prism-util", "gpu-hal"):
     if shared in ws:
         rule(not (reach(shared) & BACKENDS), f"{shared} depends on a backend: {sorted(reach(shared) & BACKENDS)}")
+# The shared crates may not expose driver vocabulary through an external crate,
+# either directly or through another workspace dependency. Cargo metadata uses
+# the package name even for a renamed dependency.
+def vulkan_dependencies(n):
+    forbidden = {"ash", "vulkano", "vulkanalia", "erupt", "vk-sys"}
+    return {d["name"] for d in ws[n]["dependencies"]
+            if d["kind"] in (None, "build") and
+            (d["name"] in forbidden or
+             (d["name"] == "sdl3" and "ash" in d["features"]))}
+
+for shared in ("guest-gpu", "gpu-backend", "platform", "prism-util"):
+    if shared in ws:
+        for n in sorted({shared} | (reach(shared) & set(ws))):
+            types = vulkan_dependencies(n)
+            rule(not types, f"{shared} reaches Vulkan dependencies via {n}: {sorted(types)}")
+
 if "platform" in ws:
     rule(not (reach("platform") & {"guest-gpu", "gpu-backend"}), "platform depends on GPU vocabulary")
 rule(not any("prism5" in reach(n) for n in ws if n != "prism5"), "a workspace crate depends on prism5")
