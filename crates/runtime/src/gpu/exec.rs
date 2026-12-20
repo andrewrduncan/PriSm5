@@ -19357,6 +19357,12 @@ impl Exec {
                 }
             }
             hi
+        } else if let Some(e) = crate::mem::rg_readable_end(base, end).filter(|_| !super::shaders::r2_check()) {
+            // (Where the readable run ends by the readability map, without the table's lock.)
+            if e <= base {
+                return None;
+            }
+            end.next_multiple_of(PAGE).min(e.next_multiple_of(PAGE))
         } else {
             let (_, mapped_end) = crate::mem::readable_span(base)?;
             // (That run ends after 64 mappings. GTA VI maps its render heap in pieces of 64 KiB:
