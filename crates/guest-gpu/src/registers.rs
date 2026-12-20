@@ -37,6 +37,50 @@ impl RegisterWrite {
     }
 }
 
+/// Non-register state set by the guest's index, instance and base packets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlState {
+    pub index_base: u64,
+    pub index_count: u32,
+    pub num_instances: u32,
+    pub draw_indirect_base: u64,
+    pub dispatch_indirect_base: u64,
+}
+
+impl Default for ControlState {
+    fn default() -> Self {
+        Self { index_base: 0, index_count: 0, num_instances: 1, draw_indirect_base: 0, dispatch_indirect_base: 0 }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ControlPacket {
+    IndexBase,
+    IndexCount,
+    Instances,
+    SetBase,
+}
+
+impl ControlState {
+    /// Decode a state-only packet from its already observed payload words.
+    pub fn apply(&mut self, packet: ControlPacket, header: u32, read: &dyn Fn(u64) -> u32) {
+        match packet {
+            ControlPacket::IndexBase => self.index_base = u64::from(read(0)) | (u64::from(read(1)) << 32),
+            ControlPacket::IndexCount => self.index_count = read(0),
+            ControlPacket::Instances => self.num_instances = read(0).max(1),
+            ControlPacket::SetBase => {
+                let base = u64::from(read(1)) | (u64::from(read(2)) << 32);
+                let index = read(0) & 0xf;
+                if index == 2 || (index == 1 && header & 2 != 0) {
+                    self.dispatch_indirect_base = base;
+                } else {
+                    self.draw_indirect_base = base;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Block {
     words: [u32; BLOCK_WORDS],
@@ -118,11 +162,13 @@ impl RegisterBank {
 #[derive(Clone)]
 pub struct RegisterState {
     banks: [RegisterBank; 3],
+    pub control: ControlState,
 }
 
 impl RegisterState {
     pub fn new(context_words: usize, shader_words: usize, uconfig_words: usize) -> Self {
         Self {
+            control: ControlState::default(),
             banks: [
                 RegisterBank::new(context_words),
                 RegisterBank::new(shader_words),
@@ -157,6 +203,22 @@ impl RegisterState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_state_tracks_distinct_indirect_bases() {
+        let mut state = ControlState::default();
+        state.apply(ControlPacket::Instances, 0, &|_| 0);
+        assert_eq!(state.num_instances, 1);
+        state.apply(ControlPacket::IndexBase, 0, &|i| [0x1234, 0x56][i as usize]);
+        state.apply(ControlPacket::IndexCount, 0, &|_| 42);
+        assert_eq!(state.index_base, 0x56_0000_1234);
+        assert_eq!(state.index_count, 42);
+        state.apply(ControlPacket::SetBase, 0, &|i| [1, 12, 0][i as usize]);
+        state.apply(ControlPacket::SetBase, 2, &|i| [1, 34, 0][i as usize]);
+        assert_eq!((state.draw_indirect_base, state.dispatch_indirect_base), (12, 34));
+        state.apply(ControlPacket::SetBase, 0, &|i| [2, 56, 0][i as usize]);
+        assert_eq!((state.draw_indirect_base, state.dispatch_indirect_base), (12, 56));
+    }
 
     #[test]
     fn register_write_decodes_index_bits_and_clips_to_bank() {

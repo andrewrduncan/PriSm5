@@ -14,7 +14,7 @@
 
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use guest_gpu::pm4::{compare, DirectDraw, DispatchIndirectAddress, Header, PacketType, WaitAddress, WaitComparison};
-use guest_gpu::registers::{Bank, RegisterState, RegisterWrite};
+use guest_gpu::registers::{Bank, ControlPacket, ControlState, RegisterState, RegisterWrite};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -3175,6 +3175,13 @@ impl Cp {
             shadow.replace(Bank::Context, &s.regs.ctx);
             shadow.replace(Bank::Shader, &s.regs.sh);
             shadow.replace(Bank::Uconfig, &s.regs.uc);
+            shadow.control = ControlState {
+                index_base: s.index_base,
+                index_count: s.index_count,
+                num_instances: s.num_instances,
+                draw_indirect_base: s.draw_indirect_base,
+                dispatch_indirect_base: s.dispatch_indirect_base,
+            };
         }
         self.index_base = s.index_base;
         self.index_count = s.index_count;
@@ -7712,7 +7719,18 @@ impl Cp {
         } else {
             None
         };
-        let flow = if let Some(bank) = bank {
+        let control = if self.ir_shadow.is_some() {
+            match opcode {
+                op::INDEX_BASE => Some(ControlPacket::IndexBase),
+                op::INDEX_BUFFER_SIZE => Some(ControlPacket::IndexCount),
+                op::NUM_INSTANCES => Some(ControlPacket::Instances),
+                op::SET_BASE => Some(ControlPacket::SetBase),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let flow = if bank.is_some() || control.is_some() {
             let observed = std::cell::RefCell::new(vec![None; n as usize]);
             let read = |i| {
                 let word = p(i);
@@ -7724,14 +7742,22 @@ impl Cp {
                 }
                 word
             };
-            self.ir_observing_write = true;
+            self.ir_observing_write = bank.is_some();
             let flow = self.packet_counted(opcode, h, at, n, &read);
             self.ir_observing_write = false;
-            let payload: Vec<u32> = observed.into_inner().into_iter().map(|word| {
-                word.expect("IR register packet payload was not observed")
-            }).collect();
-            if let Some(write) = RegisterWrite::decode(bank, &payload) {
-                self.ir_shadow.as_mut().expect("IR shadow").apply(&write);
+            let observed = observed.into_inner();
+            let shadow = self.ir_shadow.as_mut().expect("IR shadow");
+            if let Some(bank) = bank {
+                let payload: Vec<u32> = observed.into_iter().map(|word| {
+                    word.expect("IR register packet payload was not observed")
+                }).collect();
+                if let Some(write) = RegisterWrite::decode(bank, &payload) {
+                    shadow.apply(&write);
+                }
+            } else if let Some(control) = control {
+                shadow.control.apply(control, h, &|i| {
+                    observed[i as usize].expect("IR control packet payload was not observed")
+                });
             }
             flow
         } else {
@@ -7755,6 +7781,14 @@ impl Cp {
                         panic!("IR shadow mismatch [{}] packet {at:#x} {bank:?} register {index:#x}: snapshot {actual:#x}, legacy {expected:#x}", self.name);
                     }
                 }
+                let legacy = ControlState {
+                    index_base: self.index_base,
+                    index_count: self.index_count,
+                    num_instances: self.num_instances,
+                    draw_indirect_base: self.draw_indirect_base,
+                    dispatch_indirect_base: self.dispatch_indirect_base,
+                };
+                assert_eq!(shadow.control, legacy, "IR shadow control mismatch [{}] packet {at:#x}", self.name);
                 static CHECKED: AtomicU64 = AtomicU64::new(0);
                 let count = CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
                 if count.is_power_of_two() {
