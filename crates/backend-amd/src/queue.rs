@@ -1,0 +1,318 @@
+//! Guest queues on our own amdgpu contexts (DESIGN.md §5.1, §5.2): one context, one timeline
+//! syncobj and one IB arena per guest queue. A submission signals the queue's syncobj at its
+//! ticket's seq, so `done`/`wait` are syncobj queries and another queue can wait on it in the
+//! kernel (SYNCOBJ_TIMELINE_WAIT chunk) without a CPU wait.
+
+use crate::device::Device;
+use crate::drm::{self, Bo, Ctx};
+use crate::sync::{QueueId, Ticket, TicketSet};
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// A backend-internal buffer: GTT, VM_ALWAYS_VALID (resident for every submit in the VM, so it
+/// needs no BO list entry), CPU-mapped, at a libdrm-allocated high-half VA.
+pub struct GpuBuf {
+    dev: Arc<Device>,
+    bo: Bo,
+    va_handle: drm::VaHandle,
+    pub va: u64,
+    pub cpu: *mut u8,
+    pub size: u64,
+}
+
+// SAFETY: the BO and its CPU mapping are plain shared memory; users synchronise through tickets.
+unsafe impl Send for GpuBuf {}
+unsafe impl Sync for GpuBuf {}
+
+impl GpuBuf {
+    /// `exec`: the CP fetches IBs from it (or shaders run from it).
+    pub fn new(dev: &Arc<Device>, size: u64, exec: bool, uswc: bool) -> Result<GpuBuf, String> {
+        let f = &dev.drm.f;
+        let size = size.next_multiple_of(1 << 16);
+        let mut req = drm::BoAllocRequest {
+            alloc_size: size,
+            phys_alignment: 1 << 16,
+            preferred_heap: drm::DOMAIN_GTT,
+            flags: drm::CREATE_VM_ALWAYS_VALID | drm::CREATE_EXPLICIT_SYNC | if uswc { drm::CREATE_CPU_GTT_USWC } else { 0 },
+        };
+        let mut bo = std::ptr::null_mut();
+        // SAFETY: valid request and out pointer.
+        let r = unsafe { (f.amdgpu_bo_alloc)(dev.dev, &mut req, &mut bo) };
+        if r != 0 {
+            return Err(format!("amdgpu_bo_alloc {size:#x}: {}", drm::errno_text(r)));
+        }
+        let (mut va, mut va_handle) = (0u64, std::ptr::null_mut());
+        let r = unsafe { (f.amdgpu_va_range_alloc)(dev.dev, drm::VA_RANGE_GENERAL, size, 1 << 16, 0, &mut va, &mut va_handle, drm::VA_RANGE_HIGH as u64) };
+        if r != 0 {
+            unsafe { (f.amdgpu_bo_free)(bo) };
+            return Err(format!("amdgpu_va_range_alloc: {}", drm::errno_text(r)));
+        }
+        let flags = drm::PAGE_READABLE | drm::PAGE_WRITEABLE | if exec { drm::PAGE_EXECUTABLE } else { 0 };
+        let r = unsafe { (f.amdgpu_bo_va_op_raw)(dev.dev, bo, 0, size, va, flags, drm::VA_OP_MAP) };
+        let mut cpu: *mut c_void = std::ptr::null_mut();
+        let r = if r == 0 { unsafe { (f.amdgpu_bo_cpu_map)(bo, &mut cpu) } } else { r };
+        if r != 0 {
+            unsafe {
+                (f.amdgpu_va_range_free)(va_handle);
+                (f.amdgpu_bo_free)(bo);
+            }
+            return Err(format!("mapping a {size:#x} buffer: {}", drm::errno_text(r)));
+        }
+        Ok(GpuBuf { dev: dev.clone(), bo, va_handle, va, cpu: cpu as *mut u8, size })
+    }
+
+    /// Reads a u64 the GPU writes (volatile: the CPU must see each new value).
+    pub fn read_u64(&self, off: u64) -> u64 {
+        assert!(off + 8 <= self.size && off % 8 == 0);
+        // SAFETY: in bounds and aligned.
+        unsafe { std::ptr::read_volatile(self.cpu.add(off as usize) as *const u64) }
+    }
+
+    pub fn write(&self, off: u64, data: &[u8]) {
+        assert!(off + data.len() as u64 <= self.size);
+        // SAFETY: in bounds; the GPU does not use the range now (the caller's ticket discipline).
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.cpu.add(off as usize), data.len()) };
+    }
+}
+
+impl Drop for GpuBuf {
+    fn drop(&mut self) {
+        let f = &self.dev.drm.f;
+        // SAFETY: owners drop only after the work using the buffer completed.
+        unsafe {
+            (f.amdgpu_bo_cpu_unmap)(self.bo);
+            (f.amdgpu_bo_va_op_raw)(self.dev.dev, self.bo, 0, self.size, self.va, 0, drm::VA_OP_UNMAP);
+            (f.amdgpu_va_range_free)(self.va_handle);
+            (f.amdgpu_bo_free)(self.bo);
+        }
+    }
+}
+
+/// Which hardware engine a guest queue runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    Gfx,
+    Compute { ring: u32 },
+}
+
+/// Why a submission or wait failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueueError {
+    /// The kernel refused the submit (bad IB, context lost): the ticket was not consumed.
+    Submit(String),
+    /// The context was reset (device loss or a hang we caused): `guilty` when ours.
+    Lost { guilty: bool, vram_lost: bool },
+}
+
+const ARENA: u64 = 4 << 20;
+
+/// One guest queue.
+pub struct Queue {
+    dev: Arc<Device>,
+    pub id: QueueId,
+    pub engine: Engine,
+    ctx: Ctx,
+    syncobj: u32,
+    arena: GpuBuf,
+    /// Next free byte in the arena, and the end of each in-flight IB with its seq (oldest first).
+    head: u64,
+    inflight: std::collections::VecDeque<(u64, u64, u64)>,
+    seq: u64,
+    failed_from: Option<u64>,
+}
+
+// SAFETY: the context is used only through &mut self (submit) or read-only syncobj queries.
+unsafe impl Send for Queue {}
+
+impl Queue {
+    pub fn new(dev: &Arc<Device>, id: QueueId, engine: Engine) -> Result<Queue, String> {
+        let f = &dev.drm.f;
+        let mut ctx = std::ptr::null_mut();
+        // SAFETY: valid out pointers.
+        let r = unsafe { (f.amdgpu_cs_ctx_create2)(dev.dev, 0, &mut ctx) };
+        if r != 0 {
+            return Err(format!("amdgpu_cs_ctx_create2: {}", drm::errno_text(r)));
+        }
+        let mut syncobj = 0;
+        let r = unsafe { (f.amdgpu_cs_create_syncobj2)(dev.dev, 0, &mut syncobj) };
+        if r != 0 {
+            unsafe { (f.amdgpu_cs_ctx_free)(ctx) };
+            return Err(format!("syncobj create: {}", drm::errno_text(r)));
+        }
+        let arena = match GpuBuf::new(dev, ARENA, true, true) {
+            Ok(a) => a,
+            Err(e) => {
+                unsafe {
+                    (f.amdgpu_cs_destroy_syncobj)(dev.dev, syncobj);
+                    (f.amdgpu_cs_ctx_free)(ctx);
+                }
+                return Err(e);
+            }
+        };
+        Ok(Queue { dev: dev.clone(), id, engine, ctx, syncobj, arena, head: 0, inflight: Default::default(), seq: 0, failed_from: None })
+    }
+
+    pub fn syncobj(&self) -> u32 {
+        self.syncobj
+    }
+
+    /// The last ticket submitted on this queue (0: none).
+    pub fn submitted(&self) -> u64 {
+        self.seq
+    }
+
+    /// The completed point of the queue's timeline.
+    pub fn completed(&self) -> u64 {
+        if let Some(f) = self.failed_from {
+            // Failed work counts as done (ARCH-SPEC §10 4.5).
+            return self.seq.max(f);
+        }
+        let (mut h, mut p) = (self.syncobj, 0u64);
+        // SAFETY: valid handle and out pointer.
+        let r = unsafe { (self.dev.drm.f.amdgpu_cs_syncobj_query)(self.dev.dev, &mut h, &mut p, 1) };
+        if r == 0 { p } else { 0 }
+    }
+
+    pub fn failed(&self, seq: u64) -> bool {
+        self.failed_from.is_some_and(|f| seq >= f)
+    }
+
+    /// Waits until `seq` completed or `timeout` passed. `Ok(true)` done, `Ok(false)` timed out.
+    pub fn wait(&self, seq: u64, timeout: Duration) -> Result<bool, QueueError> {
+        if self.failed(seq) {
+            return Ok(true);
+        }
+        let deadline = monotonic_ns() + timeout.as_nanos().min(i64::MAX as u128 / 2) as i64;
+        let (mut h, mut p, mut first) = (self.syncobj, seq, 0u32);
+        // SAFETY: valid pointers; the timeout is absolute CLOCK_MONOTONIC.
+        let r = unsafe { (self.dev.drm.f.amdgpu_cs_syncobj_timeline_wait)(self.dev.dev, &mut h, &mut p, 1, deadline, drm::SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &mut first) };
+        match r {
+            0 => Ok(true),
+            r if r == -libc::ETIME || r == -libc::ETIMEDOUT => {
+                self.lost().map_or(Ok(false), Err)
+            }
+            r => Err(QueueError::Submit(format!("syncobj wait: {}", drm::errno_text(r)))),
+        }
+    }
+
+    /// The context's reset state, if it was reset.
+    pub fn lost(&self) -> Option<QueueError> {
+        let mut flags = 0u64;
+        // SAFETY: valid context and out pointer.
+        let r = unsafe { (self.dev.drm.f.amdgpu_cs_query_reset_state2)(self.ctx, &mut flags) };
+        (r == 0 && flags & drm::CTX_QUERY2_FLAGS_RESET != 0).then_some(QueueError::Lost {
+            guilty: flags & drm::CTX_QUERY2_FLAGS_GUILTY != 0,
+            vram_lost: flags & drm::CTX_QUERY2_FLAGS_VRAMLOST != 0,
+        })
+    }
+
+    /// Marks every ticket from `seq` on failed (after a reset): `completed` reports them done.
+    pub fn fail_from(&mut self, seq: u64) {
+        self.failed_from = Some(self.failed_from.map_or(seq, |f| f.min(seq)));
+    }
+
+    /// Room for `bytes` in the arena, waiting for old IBs to complete if needed (back-pressure,
+    /// DESIGN.md §5.2). Returns the arena offset.
+    fn room(&mut self, bytes: u64) -> Result<u64, QueueError> {
+        assert!(bytes <= ARENA / 2, "IB of {bytes} bytes is larger than half the arena");
+        loop {
+            let done = self.completed();
+            while self.inflight.front().is_some_and(|&(_, _, s)| s <= done) {
+                self.inflight.pop_front();
+            }
+            // The live span is [oldest start, head) modulo the arena.
+            let start = if self.head + bytes <= ARENA { self.head } else { 0 };
+            let free = match self.inflight.front() {
+                None => true,
+                Some(&(s0, _, _)) => {
+                    let (lo, hi) = (start, start + bytes);
+                    // In-flight IBs occupy [s0, head) (or wrap: [s0, ARENA) and [0, head)).
+                    let busy = |a: u64, b: u64| a < hi && lo < b;
+                    if s0 < self.head { !busy(s0, self.head) } else { !busy(s0, ARENA) && !busy(0, self.head) }
+                }
+            };
+            if free {
+                return Ok(start);
+            }
+            let oldest = self.inflight.front().unwrap().2;
+            if !self.wait(oldest, Duration::from_secs(10))? {
+                return Err(QueueError::Submit(format!("queue {:?}: IB arena full and ticket {oldest} not done in 10 s", self.id)));
+            }
+        }
+    }
+
+    /// Submits `ib` (dwords; padded here) after the kernel waits `waits` (syncobj, point), with
+    /// the BO list handle `bo_list` (0: none). Returns the ticket.
+    pub fn submit(&mut self, ib: &mut crate::pm4::Ib, waits: &[(u32, u64)], bo_list: u32) -> Result<Ticket, QueueError> {
+        let align = (self.dev.info.ib_size_alignment / 4).max(1) as usize;
+        ib.pad(align.max(8));
+        let bytes = (ib.w.len() * 4) as u64;
+        let at = self.room(bytes.next_multiple_of(self.dev.info.ib_start_alignment as u64))?;
+        // SAFETY: [at, at + bytes) is free (no in-flight IB uses it).
+        unsafe { std::ptr::copy_nonoverlapping(ib.w.as_ptr() as *const u8, self.arena.cpu.add(at as usize), bytes as usize) };
+        let seq = self.seq + 1;
+        let (ip_type, ring) = match self.engine {
+            Engine::Gfx => (drm::HW_IP_GFX, 0),
+            Engine::Compute { ring } => (drm::HW_IP_COMPUTE, ring),
+        };
+        let mut cib = drm::ChunkIb { va_start: self.arena.va + at, ib_bytes: bytes as u32, ip_type, ring, ..Default::default() };
+        let mut signal = drm::ChunkSyncobj { handle: self.syncobj, flags: 0, point: seq };
+        let mut wait: Vec<drm::ChunkSyncobj> = waits.iter().map(|&(handle, point)| drm::ChunkSyncobj { handle, flags: drm::SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, point }).collect();
+        let sz = |n: usize| (n * std::mem::size_of::<drm::ChunkSyncobj>() / 4) as u32;
+        let mut chunks = vec![
+            drm::CsChunk { chunk_id: drm::CHUNK_ID_IB, length_dw: (std::mem::size_of::<drm::ChunkIb>() / 4) as u32, chunk_data: &mut cib as *mut _ as u64 },
+            drm::CsChunk { chunk_id: drm::CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL, length_dw: sz(1), chunk_data: &mut signal as *mut _ as u64 },
+        ];
+        if !wait.is_empty() {
+            chunks.push(drm::CsChunk { chunk_id: drm::CHUNK_ID_SYNCOBJ_TIMELINE_WAIT, length_dw: sz(wait.len()), chunk_data: wait.as_mut_ptr() as u64 });
+        }
+        let mut kseq = 0u64;
+        // SAFETY: the chunk structs outlive the call.
+        let r = unsafe { (self.dev.drm.f.amdgpu_cs_submit_raw2)(self.dev.dev, self.ctx, bo_list, chunks.len() as i32, chunks.as_mut_ptr(), &mut kseq) };
+        if r != 0 {
+            return Err(self.lost().unwrap_or_else(|| QueueError::Submit(format!("amdgpu_cs_submit_raw2: {}", drm::errno_text(r)))));
+        }
+        self.seq = seq;
+        self.head = at + bytes;
+        self.inflight.push_back((at, self.head, seq));
+        Ok(Ticket { queue: self.id, seq })
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // Work still in flight keeps the arena in use: wait (bounded) before freeing it.
+        let _ = self.wait(self.seq, Duration::from_secs(5));
+        let f = &self.dev.drm.f;
+        unsafe {
+            (f.amdgpu_cs_destroy_syncobj)(self.dev.dev, self.syncobj);
+            (f.amdgpu_cs_ctx_free)(self.ctx);
+        }
+    }
+}
+
+fn monotonic_ns() -> i64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: valid out pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
+}
+
+/// The submitted point of every queue (the guard for VM tombstones, §3.3).
+pub fn submitted(queues: &[Queue]) -> TicketSet {
+    let mut t = TicketSet::EMPTY;
+    for q in queues {
+        t.add(Ticket { queue: q.id, seq: q.submitted() });
+    }
+    t
+}
+
+/// The completed point of every queue.
+pub fn completed(queues: &[Queue]) -> TicketSet {
+    let mut t = TicketSet::EMPTY;
+    for q in queues {
+        t.add(Ticket { queue: q.id, seq: q.completed() });
+    }
+    t
+}

@@ -11,3 +11,9 @@ publish = false
 # Added as code moves in. Intended, per ARCH-SPEC §2 and checked by tools/check-crate-deps.py:
 # platform, rdna, prism-util now; guest-gpu and gpu-backend once M4/M5 land; backend-vulkan only
 # for present and fallback.
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }

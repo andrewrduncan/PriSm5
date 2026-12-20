@@ -1,0 +1,13 @@
+
+# PriSm5 ACO bridge (drivers/aco-bridge): the native backend's C ABI over ACO's back end.
+libprism_aco = shared_library(
+  'prism_aco',
+  files('prism/prism_aco.cpp'),
+  include_directories : [inc_include, inc_src, inc_amd, inc_amd_common, include_directories('prism')],
+  link_with : [libamd_common],
+  dependencies : [idep_aco, idep_mesautil, idep_amd_generated_headers, idep_nir_headers, dep_thread],
+  # Exceptions on for this file only: the wrapper turns the lift's exit() into a throw.
+  cpp_args : [cpp_args_aco, '-fexceptions', '-frtti', '-DPRISM_ACO_BUILD_ID="@BUILD_ID@"'],
+  gnu_symbol_visibility : 'hidden',
+  build_by_default : false,
+)

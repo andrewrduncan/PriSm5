@@ -9,5 +9,13 @@
 //! The GPU-free parts (the VM table, the ticket vocabulary) build and test on every host; the
 //! parts that talk to the kernel are Linux-only.
 
+#[cfg(target_os = "linux")]
+pub mod device;
+#[cfg(target_os = "linux")]
+pub mod drm;
+pub mod pm4;
+pub mod program;
+#[cfg(target_os = "linux")]
+pub mod queue;
 pub mod sync;
 pub mod vm;

@@ -1,0 +1,184 @@
+//! Host PM4 (DESIGN.md §5, §6): the packets the native backend emits on its own contexts, per
+//! host gfx level. Packet bodies follow Mesa's emitters (ac_pm4, si/radv cmdbuf code); the
+//! compute register sequence is the one E2 ran byte-exact on gfx1151 and gfx1201.
+
+pub const fn pkt3(op: u32, count: u32) -> u32 {
+    (3 << 30) | ((count & 0x3fff) << 16) | (op << 8)
+}
+
+pub const NOP: u32 = 0x10;
+pub const DISPATCH_DIRECT: u32 = 0x15;
+pub const DISPATCH_INDIRECT: u32 = 0x16;
+pub const WRITE_DATA: u32 = 0x37;
+pub const WAIT_REG_MEM: u32 = 0x3C;
+pub const COPY_DATA: u32 = 0x40;
+pub const RELEASE_MEM: u32 = 0x49;
+pub const ACQUIRE_MEM: u32 = 0x58;
+pub const SET_SH_REG: u32 = 0x76;
+pub const SHADER_TYPE_CS: u32 = 1 << 1;
+
+/// Compute SH registers (byte offsets; SET_SH_REG takes (reg - 0xB000) / 4).
+pub mod reg {
+    pub const COMPUTE_START_X: u32 = 0xB810;
+    pub const COMPUTE_PGM_LO: u32 = 0xB830;
+    pub const COMPUTE_PGM_RSRC1: u32 = 0xB848;
+    pub const COMPUTE_RESOURCE_LIMITS: u32 = 0xB854;
+    pub const COMPUTE_STATIC_THREAD_MGMT_SE2: u32 = 0xB864;
+    pub const COMPUTE_PGM_RSRC3: u32 = 0xB8A0;
+    pub const COMPUTE_STATIC_THREAD_MGMT_SE4: u32 = 0xB8AC;
+    pub const COMPUTE_DISPATCH_INTERLEAVE: u32 = 0xB8BC;
+    pub const COMPUTE_USER_DATA_0: u32 = 0xB900;
+    pub const COMPUTE_DISPATCH_TUNNEL: u32 = 0xB9F4;
+}
+
+/// WAIT_REG_MEM compare functions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cmp {
+    Always = 0,
+    Less = 1,
+    LessEqual = 2,
+    Equal = 3,
+    NotEqual = 4,
+    GreaterEqual = 5,
+    Greater = 6,
+}
+
+/// One host compute dispatch, in host terms (the program already re-encoded and placed).
+#[derive(Clone, Debug)]
+pub struct Dispatch {
+    pub code_va: u64,
+    pub rsrc1: u32,
+    pub rsrc2: u32,
+    pub rsrc3: u32,
+    pub threads: [u32; 3],
+    pub groups: [u32; 3],
+    /// COMPUTE_TMPRING_SIZE (scratch): 0 for programs without scratch (admission refuses
+    /// unproven scratch, DESIGN.md §4.2).
+    pub tmpring: u32,
+    pub user: Vec<u32>,
+    /// DISPATCH_INITIATOR bits from the guest (COMPUTE_SHADER_EN, ORDER_MODE, CS_W32_EN off).
+    pub initiator: u32,
+}
+
+/// An indirect buffer being built.
+pub struct Ib {
+    pub w: Vec<u32>,
+    gfx12: bool,
+}
+
+impl Ib {
+    pub fn new(gfx12: bool) -> Ib {
+        Ib { w: Vec::with_capacity(256), gfx12 }
+    }
+
+    pub fn sh(&mut self, reg: u32, vals: &[u32]) {
+        debug_assert!((0xB000..0xC000).contains(&reg) && !vals.is_empty());
+        self.w.push(pkt3(SET_SH_REG, vals.len() as u32) | SHADER_TYPE_CS);
+        self.w.push((reg - 0xB000) / 4);
+        self.w.extend_from_slice(vals);
+    }
+
+    /// Invalidates K$, V$, GL1 and GL2 (gfx12: no GL1/GLM) before work that reads memory the
+    /// CPU or another queue wrote.
+    pub fn acquire_inv(&mut self) {
+        if self.gfx12 {
+            let gcr = (1 << 7) | (1 << 8) | (1 << 14); // GLK_INV GLV_INV GL2_INV
+            self.w.extend_from_slice(&[pkt3(ACQUIRE_MEM, 6), 0, 0xffff_ffff, 0xff, 0, 0, 0xA, gcr]);
+        } else {
+            let gcr = (1 << 5) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 14); // GLM GLK GLV GL1 GL2 _INV
+            self.w.extend_from_slice(&[pkt3(ACQUIRE_MEM, 6), 0, 0xffff_ffff, 0x00ff_ffff, 0, 0, 0xA, gcr]);
+        }
+    }
+
+    /// RELEASE_MEM at bottom of pipe: writes back GL2 (when `writeback`) and then `value`
+    /// (32-bit if `wide` is false) to `va`; or the GPU timestamp when `value` is None.
+    pub fn release(&mut self, va: u64, value: Option<u64>, wide: bool, writeback: bool) {
+        // GLM_WB GL2_WB on gfx10.3/11. gfx12: none, as E2 ran it on the rig (the kernel's
+        // end-of-IB fence writes GL2 back); mid-IB CPU visibility on gfx12 is to be verified.
+        let gcr = if writeback && !self.gfx12 { (1 << 12) | (1 << 21) } else { 0 };
+        let ev = 0x28 | (5 << 8) | gcr; // BOTTOM_OF_PIPE_TS, event index 5
+        let (sel, v) = match value {
+            None => (3u32, 0u64),
+            Some(v) => (if wide { 2 } else { 1 }, v),
+        };
+        self.w.extend_from_slice(&[pkt3(RELEASE_MEM, 6), ev, sel << 29, va as u32, (va >> 32) as u32, v as u32, (v >> 32) as u32, 0]);
+    }
+
+    /// WRITE_DATA of dwords to memory, confirmed before later packets (WR_CONFIRM).
+    pub fn write_data(&mut self, va: u64, data: &[u32]) {
+        // DST_SEL 5 = memory, WR_CONFIRM, ENGINE_SEL ME
+        self.w.push(pkt3(WRITE_DATA, 2 + data.len() as u32));
+        self.w.extend_from_slice(&[(5 << 8) | (1 << 20), va as u32, (va >> 32) as u32]);
+        self.w.extend_from_slice(data);
+    }
+
+    /// COPY_DATA of one dword (or two with `wide`) from memory to memory, confirmed.
+    pub fn copy_data(&mut self, src: u64, dst: u64, wide: bool) {
+        // SRC_SEL 1 = memory, DST_SEL 5 = memory, COUNT_SEL (64-bit), WR_CONFIRM, ENGINE ME
+        let ctrl = 1 | (5 << 8) | if wide { 1 << 16 } else { 0 } | (1 << 20);
+        self.w.extend_from_slice(&[pkt3(COPY_DATA, 4), ctrl, src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32]);
+    }
+
+    /// Waits until `(mem[va] & mask) cmp reference` (32-bit memory poll).
+    pub fn wait_mem(&mut self, va: u64, reference: u32, mask: u32, cmp: Cmp) {
+        // MEM_SPACE 1 = memory, ENGINE ME; poll interval 4 (Mesa's).
+        self.w.extend_from_slice(&[pkt3(WAIT_REG_MEM, 5), (cmp as u32) | (1 << 4), va as u32, (va >> 32) as u32, reference, mask, 4]);
+    }
+
+    /// The compute state and DISPATCH_DIRECT for one dispatch.
+    pub fn dispatch(&mut self, d: &Dispatch) {
+        use reg::*;
+        self.sh(COMPUTE_PGM_LO, &[(d.code_va >> 8) as u32, (d.code_va >> 40) as u32]);
+        self.sh(COMPUTE_PGM_RSRC1, &[d.rsrc1, d.rsrc2]);
+        self.sh(COMPUTE_PGM_RSRC3, &[d.rsrc3]);
+        self.sh(COMPUTE_START_X, &[0, 0, 0, d.threads[0], d.threads[1], d.threads[2]]);
+        self.sh(COMPUTE_RESOURCE_LIMITS, &[0, 0xffff_ffff, 0xffff_ffff, d.tmpring]);
+        self.sh(COMPUTE_STATIC_THREAD_MGMT_SE2, &[0xffff_ffff, 0xffff_ffff]);
+        self.sh(COMPUTE_STATIC_THREAD_MGMT_SE4, &[0, 0, 0, 0]);
+        self.sh(COMPUTE_DISPATCH_INTERLEAVE, &[64]);
+        self.sh(COMPUTE_DISPATCH_TUNNEL, &[0]);
+        if !d.user.is_empty() {
+            self.sh(COMPUTE_USER_DATA_0, &d.user);
+        }
+        // FORCE_START_AT_000; wave64 (CS_W32_EN, bit 15, clear).
+        self.w.extend_from_slice(&[pkt3(DISPATCH_DIRECT, 3) | SHADER_TYPE_CS, d.groups[0], d.groups[1], d.groups[2], (d.initiator | 4) & !(1 << 15)]);
+    }
+
+    /// Pads to a multiple of `align` dwords (the kernel's IB size alignment) with header-only
+    /// NOPs (Mesa's PKT3_NOP_PAD).
+    pub fn pad(&mut self, align: usize) {
+        while self.w.len() % align != 0 {
+            self.w.push(NOP_PAD);
+        }
+    }
+}
+
+/// PKT3 NOP with count 0x3fff: a one-dword NOP.
+pub const NOP_PAD: u32 = pkt3(NOP, 0x3fff);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packets() {
+        let mut ib = Ib::new(false);
+        ib.sh(reg::COMPUTE_PGM_LO, &[1, 2]);
+        assert_eq!(ib.w, vec![pkt3(SET_SH_REG, 2) | SHADER_TYPE_CS, 0x20C, 1, 2]);
+        ib.w.clear();
+        ib.write_data(0x10_0000_0004, &[7]);
+        assert_eq!(ib.w[0] >> 16 & 0x3fff, 3);
+        assert_eq!(ib.w.len(), 5);
+        ib.pad(8);
+        assert_eq!(ib.w.len(), 8);
+        let mut d = Ib::new(true);
+        d.release(0x1000, Some(5), false, true);
+        assert_eq!(d.w.len(), 8);
+        assert_eq!(d.w[2] >> 29, 1);
+        d.pad(8);
+        assert_eq!(d.w.len(), 8);
+        d.w.push(0);
+        d.pad(8);
+        assert_eq!(d.w.len(), 16);
+    }
+}
