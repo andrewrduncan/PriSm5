@@ -45,8 +45,13 @@ pub fn game_program(paths: &Paths) -> PathBuf {
 
 /// The command that starts the game from `app` (the checked application folder or archive).
 pub fn command(paths: &Paths, app: &Path, safe_mode: bool) -> Command {
-    let mut cmd = Command::new(game_program(paths));
-    cmd.current_dir(&paths.exe_dir);
+    command_for(paths, &game_program(paths), app, safe_mode)
+}
+
+/// Starts a specific runtime with the shared launch options.
+pub fn command_for(paths: &Paths, program: &Path, app: &Path, safe_mode: bool) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.current_dir(program.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(&paths.exe_dir));
     cmd.arg("--app").arg(app);
     if cfg!(windows) && safe_mode {
         cmd.arg("--safe-mode");

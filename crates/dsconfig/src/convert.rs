@@ -90,6 +90,63 @@ pub fn convert(src: &Source, out: &Path, threads: usize, progress: &dyn Fn(Phase
     }
 }
 
+/// Rechecks the archive against the original immediately before removing the original.
+/// A missing, changed or unreadable archive, a changed source or cancellation keeps the source.
+pub fn delete_verified_original(original: &Path, archive: &Path, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<()> {
+    let before = std::fs::metadata(archive)?;
+    let original_before = original_snapshot(original)?;
+    let source = Source::open(original)?;
+    if !convertible(&source) || !before.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the original or archive is invalid"));
+    }
+    verify(&source, archive, progress)?;
+    let original_after = original_snapshot(original)?;
+    let after = std::fs::metadata(archive)?;
+    if original_before != original_after || file_stamp(&before)? != file_stamp(&after)? || !progress(0, 0) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "the original or archive changed, or the check was cancelled"));
+    }
+    // Release the package's open handles before removing it on Windows.
+    drop(source);
+    if original.is_dir() { std::fs::remove_dir_all(original) } else { std::fs::remove_file(original) }
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+fn file_stamp(metadata: &std::fs::Metadata) -> io::Result<FileStamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Ok(FileStamp {
+        size: metadata.len(),
+        modified: metadata.modified()?,
+        created: metadata.created().ok(),
+        #[cfg(unix)]
+        identity: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
+    })
+}
+
+fn original_snapshot(original: &Path) -> io::Result<Vec<(std::path::PathBuf, FileStamp)>> {
+    let mut pending = vec![original.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+        }
+        files.push((path, file_stamp(&metadata)?));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
 /// Compares every file of `src` with the archive `zar`: the same paths, the same bytes.
 /// `progress(done, total)` is told the bytes compared and returns false to stop.
 pub fn verify(src: &Source, zar: &Path, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<()> {
@@ -245,6 +302,35 @@ mod tests {
             assert!(!out.exists() && !zar::partial_path(&out).exists(), "{stop_in:?}");
             assert!(app.join("eboot.bin").is_file());
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn deletion_requires_an_unchanged_archive_and_original() {
+        let d = tmp("delete");
+        let app = d.join("Game");
+        folder_game(&app);
+        let out = d.join("Game.zar");
+        assert!(delete_verified_original(&app, &out, &|_, _| true).is_err());
+        assert!(app.is_dir());
+        zar::write_folder(&app, &out, 1, 1, &|_, _| true).unwrap();
+        assert!(delete_verified_original(&app, &out, &|_, _| false).is_err());
+        assert!(app.is_dir());
+        std::fs::write(app.join("new.txt"), b"changed").unwrap();
+        assert!(delete_verified_original(&app, &out, &|_, _| true).is_err());
+        assert!(app.is_dir());
+        std::fs::remove_file(app.join("new.txt")).unwrap();
+        let changed = std::cell::Cell::new(false);
+        assert!(delete_verified_original(&app, &out, &|done, _| {
+            if done > 0 && !changed.replace(true) {
+                std::fs::write(app.join("new.txt"), b"changed during verification").unwrap();
+            }
+            true
+        }).is_err());
+        assert!(app.is_dir());
+        std::fs::remove_file(app.join("new.txt")).unwrap();
+        delete_verified_original(&app, &out, &|_, _| true).unwrap();
+        assert!(!app.exists() && out.is_file());
         let _ = std::fs::remove_dir_all(&d);
     }
 

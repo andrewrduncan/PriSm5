@@ -8,7 +8,10 @@
 
 use dsconfig::zar::Source;
 use setup_core::icon::{self, Rgba};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
 /// The icon's candidates in `sce_sys`, first found used.
@@ -18,6 +21,9 @@ pub const BACKGROUNDS: [&str; 3] = ["sce_sys/pic0.png", "sce_sys/pic1.png", "sce
 /// Pictures are halved until neither side is over this (a 4K background shown on a 1080p
 /// screen would only cost memory and upload time).
 const MAX_SIDE: u32 = 1920;
+const MAX_ICON_SIDE: u32 = 512;
+const MAX_ART_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PARAM_BYTES: u64 = 1024 * 1024;
 
 /// A game in the games folder.
 pub struct Entry {
@@ -84,30 +90,40 @@ pub fn source(path: &Path) -> std::io::Result<Source> {
 /// Reads the game at `path` (its title, version and art). A package is open only while this
 /// runs (`src` is dropped at its end).
 pub fn read(path: &Path) -> Entry {
+    read_entry(path, None, true, true)
+}
+
+/// Direct starts need the game metadata only.
+pub fn read_metadata(path: &Path) -> Entry {
+    read_entry(path, None, false, false)
+}
+
+fn read_entry(path: &Path, cache: Option<&Path>, with_icon: bool, with_background: bool) -> Entry {
     let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let size = path.is_file().then(|| path.metadata().map(|m| m.len()).ok()).flatten();
     let mut e = Entry { path: path.to_path_buf(), file: file.clone(), title: stem_of(&file).replace(['-', '_'], " "), id: String::new(), version: String::new(), size, profile: None, icon: None, background: None, problem: None };
-    let src = match source(path) {
-        Ok(s) => s,
-        Err(err) => {
-            e.problem = Some(err.to_string());
-            return e;
-        }
-    };
-    match src.read("sce_sys/param.json").ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) {
+    let mut reader = LibraryReader::new(path, cache);
+    match reader.read("sce_sys/param.json", MAX_PARAM_BYTES).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) {
         Some(v) => {
             let s = |x: Option<&serde_json::Value>| x.and_then(|x| x.as_str()).map(|x| x.trim().to_string());
             e.id = s(v.get("titleId")).unwrap_or_default();
             e.version = s(v.get("contentVersion")).unwrap_or_default();
+            if e.id.is_empty() {
+                e.problem = Some("Its sce_sys/param.json has no title ID.".into());
+            }
             if let Some(t) = title(&v) {
                 e.title = t;
             }
         }
-        None => e.problem = Some("Its sce_sys/param.json could not be read.".into()),
+        None => e.problem = Some(reader.opened.as_ref().and_then(|s| s.as_ref().err()).cloned().unwrap_or_else(|| "Its sce_sys/param.json could not be read.".into())),
     }
     e.profile = dsconfig::game::profile_for(&e.id).map(|p| p.name);
-    e.icon = picture(&src, &ICONS);
-    e.background = picture(&src, &BACKGROUNDS);
+    if with_icon {
+        e.icon = picture(&mut reader, &ICONS, MAX_ICON_SIDE);
+    }
+    if with_background {
+        e.background = picture(&mut reader, &BACKGROUNDS, MAX_SIDE);
+    }
     e
 }
 
@@ -119,20 +135,135 @@ fn title(v: &serde_json::Value) -> Option<String> {
     name(default).or_else(|| name("en-US")).or_else(|| lp.as_object()?.values().find_map(|l| l.get("titleName")?.as_str().map(|t| t.trim().to_string())))
 }
 
-fn picture(src: &Source, names: &[&str]) -> Option<Rgba> {
-    let mut img = names.iter().filter(|n| src.is_file(n)).find_map(|n| icon::decode(&src.read(n).ok()?))?;
-    while img.w > MAX_SIDE || img.h > MAX_SIDE {
+/// The cache contains only the small metadata and original PNG files read from archives. A
+/// changed archive invalidates its entries; folders are read directly since their files can
+/// change independently. Cached bytes are optional and every PNG is validated on decoding.
+struct ArchiveCache {
+    dir: PathBuf,
+    stamp: u64,
+}
+
+impl ArchiveCache {
+    fn new(path: &Path, cache: &Path) -> Option<Self> {
+        let metadata = path.metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let mut key = DefaultHasher::new();
+        path.hash(&mut key);
+        let mut stamp = DefaultHasher::new();
+        metadata.len().hash(&mut stamp);
+        metadata.modified().ok()?.hash(&mut stamp);
+        metadata.created().ok().hash(&mut stamp);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            metadata.dev().hash(&mut stamp);
+            metadata.ino().hash(&mut stamp);
+            metadata.ctime().hash(&mut stamp);
+            metadata.ctime_nsec().hash(&mut stamp);
+        }
+        Some(Self { dir: cache.join(format!("{:016x}", key.finish())), stamp: stamp.finish() })
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(Path::new(name).file_name().unwrap())
+    }
+
+    /// None means a cache miss; an empty cached payload represents a missing optional file.
+    fn get(&self, name: &str, max: u64) -> Option<Vec<u8>> {
+        let mut file = std::fs::File::open(self.file(name)).ok()?;
+        let mut stamp = [0; 8];
+        file.read_exact(&mut stamp).ok()?;
+        if u64::from_le_bytes(stamp) != self.stamp {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(max + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= max).then_some(bytes)
+    }
+
+    fn put(&self, name: &str, bytes: &[u8]) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = self.file(name);
+        let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(&self.dir)?;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&self.stamp.to_le_bytes())?;
+            file.write_all(bytes)?;
+            drop(file);
+            std::fs::rename(&tmp, &path)
+        };
+        if write().is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+}
+
+/// Opens the package tree only if a small file was not cached.
+struct LibraryReader<'a> {
+    path: &'a Path,
+    cache: Option<ArchiveCache>,
+    opened: Option<Result<Source, String>>,
+}
+
+impl<'a> LibraryReader<'a> {
+    fn new(path: &'a Path, cache: Option<&Path>) -> Self {
+        Self { path, cache: cache.and_then(|c| ArchiveCache::new(path, c)), opened: None }
+    }
+
+    fn read(&mut self, name: &str, max: u64) -> Option<Vec<u8>> {
+        if let Some(bytes) = self.cache.as_ref().and_then(|c| c.get(name, max)) {
+            return (!bytes.is_empty()).then_some(bytes);
+        }
+        let src = self.opened.get_or_insert_with(|| source(self.path).map_err(|e| e.to_string())).as_ref().ok()?;
+        if !src.is_file(name) {
+            if let Some(cache) = &self.cache {
+                cache.put(name, &[]);
+            }
+            return None;
+        }
+        let file = src.open_file(name).ok()?;
+        let len = file.len().ok()?;
+        if len > max {
+            return None;
+        }
+        let mut bytes = vec![0; len as usize];
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let n = file.read_at(offset as u64, &mut bytes[offset..]).ok()?;
+            if n == 0 {
+                return None;
+            }
+            offset += n;
+        }
+        if let Some(cache) = &self.cache {
+            cache.put(name, &bytes);
+        }
+        Some(bytes)
+    }
+}
+
+fn picture(reader: &mut LibraryReader<'_>, names: &[&str], max_side: u32) -> Option<Rgba> {
+    let mut img = names.iter().find_map(|n| icon::decode(&reader.read(n, MAX_ART_BYTES)?))?;
+    while img.w > max_side || img.h > max_side {
         img = icon::halve(&img);
     }
     Some(img)
 }
 
+/// Reads the chosen background only when the home screen needs it.
+pub fn background(path: &Path, cache: &Path) -> Option<Rgba> {
+    picture(&mut LibraryReader::new(path, Some(cache)), &BACKGROUNDS, MAX_SIDE)
+}
+
 /// Reads every game in `dir` on a thread of its own: each one sent when read, then None.
-pub fn scan(dir: PathBuf, wake: impl Fn() + Send + 'static) -> mpsc::Receiver<Option<Entry>> {
-    let (tx, rx) = mpsc::channel();
+pub fn scan(dir: PathBuf, cache: PathBuf, wake: impl Fn() + Send + 'static) -> mpsc::Receiver<Option<Entry>> {
+    let (tx, rx) = mpsc::sync_channel(4);
     std::thread::spawn(move || {
         for p in candidates(&dir) {
-            if tx.send(Some(read(&p))).is_err() {
+            if tx.send(Some(read_entry(&p, Some(&cache), true, false))).is_err() {
                 return;
             }
             wake();
@@ -165,6 +296,43 @@ mod tests {
         assert_eq!(stem_of("Demons-Souls.ZAR"), "Demons-Souls");
         assert_eq!(stem_of("My Game v1.0"), "My Game v1.0");
         assert_eq!(stem_of(".pkg"), ".pkg");
+    }
+
+    #[test]
+    fn direct_launch_reads_metadata_without_artwork() {
+        let d = tmp("metadata");
+        let sys = d.join("sce_sys");
+        std::fs::create_dir_all(&sys).unwrap();
+        std::fs::write(sys.join("param.json"), br#"{"titleId":"TEST00001"}"#).unwrap();
+        let png = setup_core::png::rgba(1, 1, &[255, 255, 255, 255]);
+        std::fs::write(sys.join("icon0.png"), &png).unwrap();
+        std::fs::write(sys.join("pic0.png"), &png).unwrap();
+        let metadata = read_metadata(&d);
+        assert_eq!(metadata.id, "TEST00001");
+        assert!(metadata.icon.is_none() && metadata.background.is_none());
+        let listed = read(&d);
+        assert!(listed.icon.is_some() && listed.background.is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn archive_cache_reuses_metadata_and_invalidates_changed_files() {
+        let d = tmp("cache");
+        let path = d.join("Game.pkg");
+        let cache = d.join("cache");
+        ps5pkg::testpkg::write(&path).unwrap();
+        let mut reader = LibraryReader::new(&path, Some(&cache));
+        let param = reader.read("sce_sys/param.json", MAX_PARAM_BYTES).unwrap();
+        assert!(reader.opened.is_some());
+        drop(reader);
+        let mut reader = LibraryReader::new(&path, Some(&cache));
+        assert_eq!(reader.read("sce_sys/param.json", MAX_PARAM_BYTES), Some(param));
+        assert!(reader.opened.is_none(), "cached metadata did not reopen the package");
+        std::fs::write(&path, b"changed package").unwrap();
+        let mut reader = LibraryReader::new(&path, Some(&cache));
+        assert!(reader.read("sce_sys/param.json", MAX_PARAM_BYTES).is_none());
+        assert!(reader.opened.is_some());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

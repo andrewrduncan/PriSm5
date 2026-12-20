@@ -138,6 +138,8 @@ const STOP_GRACE: Duration = Duration::from_secs(90);
 /// A game's shaders being prepared (the game's own preparation, a child process).
 pub struct Prepare {
     pub job: Job,
+    pub paths: dsconfig::paths::Paths,
+    pub build_stamp: String,
     /// The game's title and its path in the games folder.
     pub title: String,
     pub game: PathBuf,
@@ -148,21 +150,21 @@ pub struct Prepare {
 }
 
 impl Prepare {
-    pub fn start(paths: &dsconfig::paths::Paths, title: String, game_path: PathBuf, g: &dsconfig::game::Game, options: &sh::Options, wake: impl Fn() + Send + 'static) -> std::io::Result<Prepare> {
-        let request = Request { app: g.app.clone(), title_id: g.id.clone(), threads: options.threads_for(setup_core::pc::threads()), tour: options.tour && sh::tour_offered(g) };
-        let job = Job::start(paths, request, wake)?;
-        Ok(Prepare { job, title, game: game_path, progress: None, read_at: None, eta: Eta::default(), eta_stage: String::new() })
+    pub fn start(paths: dsconfig::paths::Paths, title: String, game_path: PathBuf, request: Request, wake: impl Fn() + Send + 'static) -> std::io::Result<Prepare> {
+        let build_stamp = sh::build_stamp(&request.program);
+        let job = Job::start(&paths, request, wake)?;
+        Ok(Prepare { job, paths, build_stamp, title, game: game_path, progress: None, read_at: None, eta: Eta::default(), eta_stage: String::new() })
     }
 
     /// Reads its progress (twice a second); its exit code and error output once it ended.
-    pub fn poll(&mut self, paths: &dsconfig::paths::Paths) -> Option<(i32, String)> {
+    pub fn poll(&mut self) -> Option<(i32, String)> {
         if let Some(end) = self.job.ended() {
             return Some(end);
         }
         self.job.enforce_stop(STOP_GRACE);
         if self.read_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
             self.read_at = Some(Instant::now());
-            let p = sh::read_progress(paths, &self.job.request.title_id);
+            let p = sh::read_progress(&self.paths, &self.job.request.title_id);
             if let Some(p) = &p {
                 let (done, all) = p.measure.filter(|m| m.1 > 0).unwrap_or((p.done, p.all));
                 if p.stage != self.eta_stage {

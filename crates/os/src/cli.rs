@@ -133,6 +133,7 @@ pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
     }
     // (The game chosen in the setup app before 0.3, game.txt, when none is given.)
     let Some(dir) = game.or_else(|| paths.chosen_game()) else { return usage() };
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
     let checked = setup_core::game::check(&dir);
     let game = match checked.game {
         Ok(g) => g,
@@ -144,10 +145,15 @@ pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
     if options.tour && !sh::tour_offered(&game) {
         eprintln!("This game has no level tour here; preparing without it.");
     }
-    let request = sh::Request { app: game.app.clone(), title_id: game.id.clone(), threads: options.threads_for(setup_core::pc::threads()), tour: options.tour && sh::tour_offered(&game) };
+    let cfg = crate::config::Config::load(&paths);
+    let (game_paths, request) = match cfg.preparation(&paths, &dir, &game, &options) {
+        Ok(r) => r,
+        Err(e) => { eprintln!("{e}"); return ExitCode::FAILURE; }
+    };
+    let build_stamp = sh::build_stamp(&request.program);
     println!("Preparing shaders for {} with {} threads{}.", game.id, request.threads, if request.tour { " and the level tour" } else { "" });
     let stop_asked = sh::stop_on_signals();
-    let mut job = match sh::Job::start(&paths, request, || {}) {
+    let mut job = match sh::Job::start(&game_paths, request, || {}) {
         Ok(j) => j,
         Err(e) => {
             eprintln!("Could not start preparing: {e}");
@@ -162,7 +168,7 @@ pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
         }
         if stop_asked.load(std::sync::atomic::Ordering::Relaxed) && !job.stopping() {
             println!("Stopping: the programs being compiled finish; preparing again resumes.");
-            job.stop(&paths);
+            job.stop(&game_paths);
         }
         // (A quarter-second wait for a stop, a line every two seconds.)
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -170,7 +176,7 @@ pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
             continue;
         }
         tick = std::time::Instant::now();
-        let Some(p) = sh::read_progress(&paths, &job.request.title_id) else { continue };
+        let Some(p) = sh::read_progress(&game_paths, &job.request.title_id) else { continue };
         let (done, all) = p.measure.filter(|m| m.1 > 0).unwrap_or((p.done, p.all));
         if p.stage != stage {
             eta = sh::Eta::default();
@@ -185,8 +191,8 @@ pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
             last_line = line;
         }
     };
-    let run = job.finish(&paths, code, &stderr);
-    let _ = run.save(&paths, &sh::build_stamp(&paths));
+    let run = job.finish(&game_paths, code, &stderr);
+    let _ = run.save(&paths, &build_stamp);
     println!("{}", run.text());
     match run.result {
         sh::Result_::Prepared => ExitCode::SUCCESS,
@@ -211,7 +217,7 @@ pub fn play(args: &mut impl Iterator<Item = String>) -> ExitCode {
         return not_played(&format!("{why} Open PriSm5 to wait for it or to use the default folder."));
     }
     let cfg = crate::config::Config::load(&paths);
-    let e = crate::library::read(&path);
+    let e = crate::library::read_metadata(&path);
     if let Some(p) = &e.problem {
         return not_played(&format!("{} cannot be started: {p}", e.title));
     }

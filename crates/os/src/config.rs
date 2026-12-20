@@ -102,12 +102,56 @@ impl Config {
 
     /// The PriSm5 program to start games with.
     pub fn program_for(&self, paths: &Paths) -> PathBuf {
-        self.program.clone().unwrap_or_else(|| setup_core::launch::game_program(paths))
+        let program = self.program.clone().unwrap_or_else(|| setup_core::launch::game_program(paths));
+        std::path::absolute(&program).unwrap_or(program)
     }
 
     /// Where the game `stem` keeps its saves and settings, when each game has its own folder.
     pub fn saves_for(&self, stem: &str) -> Option<PathBuf> {
-        self.saves.as_ref().map(|s| s.join(stem))
+        self.saves.as_ref().map(|s| {
+            let home = s.join(stem);
+            std::path::absolute(&home).unwrap_or(home)
+        })
+    }
+
+    pub fn validate_saves_location(&self, paths: &Paths, entry: &Path) -> Result<(), String> {
+        if let Some(dir) = entry.parent() {
+            if self.saves.clone().or_else(|| paths.chosen_saves()).is_some_and(|s| saves_in_games(&s, dir)) {
+                return Err("The saves folder is inside the games folder, which games cannot write to. Choose another saves folder in Settings.".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn preparation(&self, paths: &Paths, entry: &Path, game: &dsconfig::game::Game, options: &setup_core::shaders::Options) -> Result<(Paths, setup_core::shaders::Request), String> {
+        self.validate_saves_location(paths, entry)?;
+        let file = entry.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        let stem = crate::library::stem_of(&file);
+        let request = setup_core::shaders::Request {
+            program: self.program_for(paths),
+            home: self.saves_for(stem),
+            readonly_root: entry.parent().map(Path::to_path_buf),
+            app: game.app.clone(),
+            title_id: game.id.clone(),
+            threads: options.threads_for(setup_core::pc::threads()),
+            tour: options.tour && setup_core::shaders::tour_offered(game),
+        };
+        Ok((self.game_paths(paths, stem), request))
+    }
+
+    /// The paths a game uses at runtime, including its legacy portable layout.
+    pub fn game_paths(&self, paths: &Paths, stem: &str) -> Paths {
+        match self.saves_for(stem) {
+            Some(home) => Paths { layout: dsconfig::paths::Layout::Portable, exe_dir: paths.exe_dir.clone(), user: home.clone(), cache: home, root: None },
+            None if self.program.is_some() => {
+                let mut runtime = Paths::for_exe(&self.program_for(paths));
+                if setup_core::cachemove::offered(paths) && setup_core::cachemove::offered(&runtime) {
+                    runtime.cache = paths.cache.clone();
+                }
+                runtime
+            }
+            None => paths.clone(),
+        }
     }
 }
 
@@ -176,6 +220,25 @@ mod tests {
         assert!(saves_in_games(&g.join("saves/Game"), &g) && saves_in_games(&d.join("real/games/saves"), &g));
         assert!(!saves_in_games(&d.join("link/saves"), &g));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn preparation_uses_the_selected_runtime_and_per_game_home() {
+        let root = std::env::temp_dir().join("prism5-os-prep-config");
+        let paths = Paths { layout: dsconfig::paths::Layout::Portable, exe_dir: root.join("bin"), user: root.join("user"), cache: root.join("cache"), root: None };
+        let program = root.join("custom/prism5");
+        let entry = root.join("games/Game.zar");
+        let cfg = Config { program: Some(program.clone()), saves: Some(root.join("saves")), ..Config::default() };
+        let game = dsconfig::game::Game { id: "TEST00001".into(), name: None, profile: None, modules: Vec::new(), app: entry.clone(), code: entry.clone(), source: dsconfig::zar::Source::Dir(entry.clone()), code_dir: String::new(), version: String::new() };
+        let (game_paths, request) = cfg.preparation(&paths, &entry, &game, &setup_core::shaders::Options::default()).unwrap();
+        let home = root.join("saves/Game");
+        assert_eq!(request.program, program);
+        assert_eq!(request.home.as_ref(), Some(&home));
+        assert_eq!(request.readonly_root.as_deref(), entry.parent());
+        assert_eq!(game_paths.user, home);
+        assert_eq!(game_paths.cache, home);
+        let invalid = Config { saves: Some(root.join("games/saves")), ..cfg };
+        assert!(invalid.preparation(&paths, &entry, &game, &setup_core::shaders::Options::default()).is_err());
     }
 
     #[test]

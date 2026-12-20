@@ -45,7 +45,8 @@ pub struct Rgba {
 /// Decodes an 8-bit RGB or RGBA PNG without interlacing (None for anything else).
 pub fn decode(png: &[u8]) -> Option<Rgba> {
     let (w, h) = png_size(png)?;
-    let (depth, color, interlace) = (png[24], png[25], png[28]);
+    let header = png.get(24..29)?;
+    let (depth, color, interlace) = (header[0], header[1], header[4]);
     let channels = match color {
         2 => 3,
         6 => 4,
@@ -67,9 +68,10 @@ pub fn decode(png: &[u8]) -> Option<Rgba> {
         }
         p += 12 + len;
     }
-    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat).ok()?;
     let stride = w as usize * channels;
-    if raw.len() < (stride + 1) * h as usize {
+    let expected = (stride + 1) * h as usize;
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, expected).ok()?;
+    if raw.len() != expected {
         return None;
     }
     let mut cur = vec![0u8; stride];
@@ -169,6 +171,22 @@ mod tests {
         assert_eq!(&f[8..12], b"ic09");
         assert_eq!(&f[16..], &png[..]);
         assert!(icns(&sample(100, 50)).is_none());
+    }
+
+    #[test]
+    fn truncated_header_is_rejected() {
+        let png = sample(1, 1);
+        for len in 0..29 {
+            assert!(decode(&png[..len]).is_none());
+        }
+    }
+
+    #[test]
+    fn inflated_data_must_match_dimensions() {
+        let mut png = sample(16, 16);
+        png[16..20].copy_from_slice(&1u32.to_be_bytes());
+        png[20..24].copy_from_slice(&1u32.to_be_bytes());
+        assert!(decode(&png).is_none());
     }
 
     #[test]
