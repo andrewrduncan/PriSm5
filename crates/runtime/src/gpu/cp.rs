@@ -7606,6 +7606,11 @@ impl Cp {
         }
         self.depth -= 1;
         if self.depth == 0 {
+            if let Some(c) = &mut self.ir_check {
+                c.seal(super::ircheck::Seal::BufferEnd);
+            }
+        }
+        if self.depth == 0 {
             // The batch stays open into the next command buffer when that one
             // is already here (`tune cmdbuf_merge`): a batch less to begin.
             let mode = super::tune::cmdbuf_merge();
@@ -8981,6 +8986,9 @@ impl Cp {
             }
             return Flow::Next;
         }
+        if let Some(c) = &mut self.ir_check {
+            c.seal(super::ircheck::Seal::Wait);
+        }
         if let Some((seq, by_cpu, epoch)) = promised(a, wide, func, mask, reference) {
             if let Some(e) = self.exec.as_mut() {
                 e.depend_on(seq, by_cpu);
@@ -10010,6 +10018,21 @@ mod ir_check_tests {
         cp.set_chunk_state(&state);
         packet(&mut cp, op::DRAW_INDEX_2, &[6, 0x5000, 1, 6, 0]);
         assert_eq!(cp.regs.ctx[0x10..0x13], [1, 2, 3]);
+    }
+
+    #[test]
+    fn lists_end_at_packets_the_walk_goes_on_from() {
+        let mut cp = checked();
+        let open = |cp: &Cp| cp.ir_check.as_ref().unwrap().open();
+        packet(&mut cp, op::DISPATCH_DIRECT, &[1, 2, 3, 0x8001]);
+        packet(&mut cp, op::DRAW_INDEX_AUTO, &[3, 2]);
+        assert_eq!(open(&cp), 2);
+        packet(&mut cp, op::REWIND, &[1 << 31]);
+        assert_eq!(open(&cp), 3, "a REWIND met valid stops nothing");
+        packet(&mut cp, op::COND_EXEC, &[0, 0, 0, 4]);
+        assert_eq!(open(&cp), 0);
+        packet(&mut cp, op::DRAW_INDEX_AUTO, &[3, 2]);
+        assert_eq!(open(&cp), 1);
     }
 
     /// The planner's and the walk's state (`Cp::apply_state`) and the scan ahead's are the command

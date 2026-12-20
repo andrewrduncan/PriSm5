@@ -9,7 +9,7 @@
 
 use super::cp::{ChunkState, Space};
 use super::exec::DrawArgs;
-use guest_gpu::ir::{Draw, Memory, Node, Op, State};
+use guest_gpu::ir::{Control, Draw, Memory, Node, Op, State};
 use guest_gpu::registers::{Bank, ControlState, Registers};
 use guest_gpu::worklist::{Builder, NotApplied, WorkList};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,8 +46,10 @@ pub fn line() -> String {
     let mean = |ns: f64, n: f64| if n > 0.0 { ns / n - clock_ns() } else { 0.0 };
     let (work_ns, state_ns, each) = (mean(work_ns, work_n), mean(state_ns, state_n), state_n / work_n.max(1.0));
     format!(
-        "{}; all matched; {lists} work lists sealed, {work} nodes, {} bytes a node, {versions} versions (context changed in {ctx}, shader {sh}, uconfig {uc}); building them {:.0} ns a work node (1 push in {SAMPLE} timed: its own push {work_ns:.0} ns, {each:.1} state packets at {state_ns:.0} ns)",
+        "{}; all matched; {lists} work lists sealed ({}; of up to 1, 16, 256, 4096 and more nodes: {}), {work} nodes, {} bytes a node, {versions} versions (context changed in {ctx}, shader {sh}, uconfig {uc}); building them {:.0} ns a work node (1 push in {SAMPLE} timed: its own push {work_ns:.0} ns, {each:.1} state packets at {state_ns:.0} ns)",
         v.join(", "),
+        SEALS.iter().zip(&SEALED).map(|(k, c)| format!("{k} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", "),
+        LENGTHS.iter().map(|c| c.load(Ordering::Relaxed).to_string()).collect::<Vec<_>>().join(", "),
         bytes / work.max(1),
         work_ns + each * state_ns
     )
@@ -78,8 +80,28 @@ struct Record {
     number: u32,
 }
 
-/// Work nodes of a list before it is sealed and the next one started.
-const LIST: usize = 4096;
+/// Why a list was sealed: ARCH-SPEC §10's front-end barriers, the end of a command buffer the title
+/// submitted, or its length. (A parallel run's commands are in its workers' lists, and a stretch
+/// recorded past a wait meets no barrier: the lengths are the front end's only without both.)
+#[derive(Clone, Copy)]
+pub enum Seal {
+    /// A label wait memory did not satisfy at once.
+    Wait,
+    Branch,
+    Conditional,
+    /// Not yet valid when met.
+    Rewind,
+    BufferEnd,
+    Length,
+}
+
+const SEALS: [&str; 6] = ["waits", "branches", "COND_EXECs", "REWINDs", "buffer ends", "length"];
+static SEALED: [AtomicU64; SEALS.len()] = [const { AtomicU64::new(0) }; SEALS.len()];
+/// Sealed lists by their work nodes: up to 1, 16, 256, 4096, more.
+static LENGTHS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Work nodes of a list at most.
+const LIST: usize = 1 << 14;
 /// Lists sealed, their work nodes and their bytes.
 static LISTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -133,22 +155,46 @@ impl IrCheck {
         self.record = None;
         if !matches!(node.op, Op::State(_)) {
             if self.builder.list().work().len() >= LIST {
-                let (list, _) = self.builder.take(self.spare.take());
-                for (c, n) in LISTS.iter().zip([1, list.work().len(), list.bytes()]) {
-                    c.fetch_add(n as u64, Ordering::Relaxed);
-                }
-                let (n, banks) = list.versions();
-                for (c, n) in VERSIONS.iter().zip([n, banks[0], banks[1], banks[2]]) {
-                    c.fetch_add(n as u64, Ordering::Relaxed);
-                }
-                self.spare = Some(list);
+                self.seal(Seal::Length);
             }
             self.work = self.push(node, read).ok().expect("only state can be refused");
         }
         self.node.replace(node)
     }
 
+    /// Work nodes in the list being built.
+    #[cfg(test)]
+    pub fn open(&self) -> usize {
+        self.builder.list().work().len()
+    }
+
+    /// The list ends here; nothing if it is empty.
+    pub fn seal(&mut self, why: Seal) {
+        if self.builder.list().is_empty() {
+            return;
+        }
+        let (list, _) = self.builder.take(self.spare.take());
+        let n = list.work().len();
+        for (c, n) in LISTS.iter().zip([1, n, list.bytes()]) {
+            c.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        SEALED[why as usize].fetch_add(1, Ordering::Relaxed);
+        LENGTHS[[1, 16, 256, 4096].iter().filter(|&&most| n > most).count()].fetch_add(1, Ordering::Relaxed);
+        let (n, banks) = list.versions();
+        for (c, n) in VERSIONS.iter().zip([n, banks[0], banks[1], banks[2]]) {
+            c.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        self.work = None;
+        self.spare = Some(list);
+    }
+
     pub fn end(&mut self, read: &impl Fn(u64) -> u32, outer: Option<Node>) {
+        match self.node.map(|n| n.op) {
+            Some(Op::Control(Control::Branch { .. })) => self.seal(Seal::Branch),
+            Some(Op::Control(Control::Conditional { .. })) => self.seal(Seal::Conditional),
+            Some(Op::Control(Control::Rewind { valid: false })) => self.seal(Seal::Rewind),
+            _ => {}
+        }
         if let Some(node @ Node { op: Op::State(_), .. }) = self.node {
             // (A pop without a push: the command processor leaves its state too.)
             let _ = self.push(node, read);
