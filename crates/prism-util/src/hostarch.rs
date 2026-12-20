@@ -10,11 +10,13 @@
 /// A function definition with the title's calling convention:
 /// `guest! { pub unsafe extern "sysv64" fn f(..) -> T { .. } }`.
 #[cfg(target_arch = "x86_64")]
+#[macro_export]
 macro_rules! guest {
     ($(#[$m:meta])* $v:vis unsafe extern "sysv64" fn $($rest:tt)*) => { $(#[$m])* $v unsafe extern "sysv64" fn $($rest)* };
     ($(#[$m:meta])* $v:vis extern "sysv64" fn $($rest:tt)*) => { $(#[$m])* $v extern "sysv64" fn $($rest)* };
 }
 #[cfg(not(target_arch = "x86_64"))]
+#[macro_export]
 macro_rules! guest {
     ($(#[$m:meta])* $v:vis unsafe extern "sysv64" fn $($rest:tt)*) => { $(#[$m])* $v unsafe extern "C" fn $($rest)* };
     ($(#[$m:meta])* $v:vis extern "sysv64" fn $($rest:tt)*) => { $(#[$m])* $v extern "C" fn $($rest)* };
@@ -22,11 +24,13 @@ macro_rules! guest {
 
 /// A function pointer type with the title's calling convention: `guest_ty!(unsafe fn(u64) -> u64)`.
 #[cfg(target_arch = "x86_64")]
+#[macro_export]
 macro_rules! guest_ty {
     (unsafe fn $($rest:tt)*) => { unsafe extern "sysv64" fn $($rest)* };
     (fn $($rest:tt)*) => { extern "sysv64" fn $($rest)* };
 }
 #[cfg(not(target_arch = "x86_64"))]
+#[macro_export]
 macro_rules! guest_ty {
     (unsafe fn $($rest:tt)*) => { unsafe extern "C" fn $($rest)* };
     (fn $($rest:tt)*) => { extern "C" fn $($rest)* };
