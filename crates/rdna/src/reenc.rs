@@ -122,6 +122,97 @@ fn touches_vgpr(i: &Inst, v: u16) -> bool {
     read || written
 }
 
+/// General-purpose scalar registers available to a rewrite immediately before the indicated PCs.
+/// The mask excludes special registers and SCC. An inserted sequence must preserve SCC separately.
+/// Only standalone compute programs with complete direct control flow are supported.
+pub fn scratch_sgprs_before(code: &[Inst], pcs: &[u32]) -> Result<crate::HashMap<u32, u128>, Refusal> {
+    const GENERAL: u128 = (1u128 << OP_VCC_LO) - 1;
+    let known_pcs: crate::HashSet<u32> = code.iter().map(|i| i.pc).collect();
+    let end = code.last().map_or(0, |i| i.pc + 4 * i.len as u32);
+    for i in code {
+        if crate::pcflow::is_pc_op(i) || i.base_name().is_none_or(|n| matches!(n, "s_rfe_b64" | "s_trap" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done"))
+            || i.branch_target().is_some_and(|target| target != end && !known_pcs.contains(&target))
+        {
+            return Err(Refusal(format!("{:#x}: incomplete scalar scratch control flow", i.pc)));
+        }
+    }
+    let mut uses = Vec::with_capacity(code.len());
+    let mut defs = Vec::with_capacity(code.len());
+    let range = |start: u16, count: u16| -> u128 {
+        if start >= OP_VCC_LO {
+            0
+        } else {
+            (((1u128 << count) - 1) << start) & GENERAL
+        }
+    };
+    for i in code {
+        let name = i.base_name().unwrap_or("");
+        // Reuse the existing conservative operand analysis. Additional ranges cover scalar
+        // buffer descriptors, pair-valued VALU operands and conditional scalar destinations.
+        let mut read = (0..OP_VCC_LO).fold(0u128, |mask, r| {
+            mask | ((crate::wavered::reads_sgpr(i, r) as u128) << r)
+        });
+        match i.enc {
+            Enc::Smem => read |= range(i.smem_sbase(), 4),
+            Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
+                for k in 0..3 {
+                    read |= range(i.src(k), 2);
+                }
+                if let Ext::Sdwa(d) = i.ext {
+                    if bits(d, 23, 1) != 0 {
+                        read |= range(bits(d, 0, 8) as u16, 2);
+                    }
+                    if i.enc != Enc::Vop1 && bits(d, 31, 1) != 0 {
+                        read |= range(bits(i.w0, 9, 8) as u16, 2);
+                    }
+                }
+            }
+            Enc::Sop1 if !matches!(name, "s_mov_b32" | "s_mov_b64") => read |= range(i.sdst(), 2),
+            _ => {}
+        }
+        // Only unconditional, whole-register scalar writes kill a previous value. In
+        // particular lane reads and conditional moves never count as definite writes here.
+        let written = match name {
+            "s_mov_b32" | "s_movk_i32" => range(i.sdst(), 1),
+            "s_mov_b64" => range(i.sdst(), 2),
+            _ => 0,
+        };
+        uses.push(read);
+        defs.push(written);
+    }
+    let cfg = crate::uniform::Cfg::new(code);
+    let mut live_in = vec![0u128; cfg.starts.len()];
+    let live_out = |block: usize, live: &[u128]| {
+        cfg.succ[block].iter().filter_map(|&next| live.get(next)).fold(0, |a, b| a | b)
+    };
+    loop {
+        let mut changed = false;
+        for b in (0..cfg.starts.len()).rev() {
+            let mut live = live_out(b, &live_in);
+            for k in (cfg.starts[b]..cfg.end(b)).rev() {
+                live = (live & !defs[k]) | uses[k];
+            }
+            changed |= live_in[b] != live;
+            live_in[b] = live;
+        }
+        if !changed {
+            break;
+        }
+    }
+    let requested: crate::HashSet<u32> = pcs.iter().copied().collect();
+    let mut scratch = crate::HashMap::default();
+    for b in 0..cfg.starts.len() {
+        let mut live = live_out(b, &live_in);
+        for k in (cfg.starts[b]..cfg.end(b)).rev() {
+            live = (live & !defs[k]) | uses[k];
+            if requested.contains(&code[k].pc) {
+                scratch.insert(code[k].pc, GENERAL & !live);
+            }
+        }
+    }
+    Ok(scratch)
+}
+
 /// How a program is rewritten.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Opts {
@@ -328,7 +419,14 @@ pub fn common_subset_with(words: &[u32], opts: &Opts) -> Result<(Vec<u32>, Stats
                 }
                 st.sdwa_parts += parts;
                 st.sdwa_plain += (parts == 0) as u32;
-                let dst = if name.starts_with("v_cmpx_") { 0 } else if compare { if bits(d, 15, 1) != 0 { bits(d, 8, 7) as u16 } else { OP_VCC_LO } } else { i.vdst() };
+                let dst = if name.starts_with("v_cmpx_") {
+                    // CMPX has no explicit destination operand, but its guest VOP3 encoding names EXEC.
+                    crate::OP_EXEC_LO
+                } else if compare {
+                    if bits(d, 15, 1) != 0 { bits(d, 8, 7) as u16 } else { OP_VCC_LO }
+                } else {
+                    i.vdst()
+                };
                 let mut v = Valu { name, op3: promoted(i.enc, i.op), dst, srcs, n, abs, neg, clamp, omod, lit: i.lit, carry: None };
                 if name == "v_cndmask_b32" {
                     v.srcs[2] = OP_VCC_LO;
@@ -560,6 +658,28 @@ mod tests {
     }
 
     #[test]
+    fn scalar_scratch_respects_branch_uses_and_definite_writes() {
+        use crate::asm::Src::{I, S, V};
+        let mut a = Asm::new();
+        a.sopp("s_cbranch_scc0", 1);
+        a.vop1("v_mov_b32", 1, S(12));
+        a.sop1("s_mov_b32", 20, I(0));
+        a.vop3("v_cndmask_b32", 2, &[V(0), V(1), S(30)], Default::default());
+        a.vop1("v_mov_b32", 3, S(20));
+        a.end();
+        let code = crate::decode_program(&a.words()).unwrap();
+        let pcs: Vec<_> = code.iter().map(|i| i.pc).collect();
+        let masks = scratch_sgprs_before(&code, &pcs).unwrap();
+        let free = |index: usize, r: u32| masks[&pcs[index]] & (1u128 << r) != 0;
+        assert!(!free(0, 12));
+        assert!(free(0, 20));
+        assert!(!free(0, 30));
+        assert!(!free(0, 31));
+        assert!(!free(3, 20));
+        assert!(free(5, 12));
+    }
+
+    #[test]
     fn sdwa_scalar_sources_and_host_operand_forms() {
         let mov = 0x7E00_0000 | 1 << 17 | (crate::asm::opcode(crate::tables::VOP1, "v_mov_b32") as u32) << 9 | 249;
         let cmpx = 0x7C00_0000 | (crate::asm::opcode(crate::tables::VOPC, "v_cmpx_lt_u32") as u32) << 17 | 144 << 9 | 249;
@@ -576,7 +696,7 @@ mod tests {
         assert_eq!(code[0].base_name(), Some("v_xor_b32"));
         assert_eq!(code[0].vop3_neg(), 0);
         assert_eq!(code[1].base_name(), Some("v_cmpx_lt_u32"));
-        assert_eq!(code[1].vdst(), 0);
+        assert_eq!(code[1].vdst(), crate::OP_EXEC_LO);
         assert_eq!(run(&words, 2), run(&out, 2));
     }
 

@@ -55,6 +55,36 @@ fn main() {
         }
         return;
     }
+    // --scratch-sgprs <file> [hex pc...]: scratch mask before each requested instruction
+    // (default: descriptor users). Bit N represents general-purpose SGPR N.
+    if files.first().is_some_and(|f| f == "--scratch-sgprs") && files.len() >= 2 {
+        let mut bytes = std::fs::read(&files[1]).expect("read shader");
+        if let Some(at) = bytes.windows(4).position(|w| w == b"sl00") {
+            bytes.truncate(at);
+        }
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let code = rdna::decode_program(&words).expect("decode");
+        let pcs: Vec<u32> = if files.len() > 2 {
+            files[2..].iter().map(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).expect("hex pc")).collect()
+        } else {
+            code.iter().filter(|i| matches!(i.enc, rdna::Enc::Mubuf | rdna::Enc::Mtbuf | rdna::Enc::Mimg)
+                || i.enc == rdna::Enc::Smem && i.base_name().is_some_and(|name| name.starts_with("s_buffer_")))
+                .map(|i| i.pc).collect()
+        };
+        match rdna::reenc::scratch_sgprs_before(&code, &pcs) {
+            Ok(masks) => {
+                for pc in pcs {
+                    let mask = masks.get(&pc).expect("instruction pc");
+                    println!("{pc:#x} {mask:#034x}");
+                }
+            }
+            Err(e) => {
+                eprintln!("refused: {}", e.0);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     // --plan <file> [user sgprs] [user base]: resources and scalar loads with provenance
     // (--plan-gpu: with data-only loads read on the GPU, see analysis::analyze_opts).
     if files.first().is_some_and(|f| f == "--plan" || f == "--plan-gpu") && files.len() >= 2 {
