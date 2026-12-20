@@ -577,24 +577,32 @@ struct TriAddrs {
 
 /// Runs one triangle; returns the target's bytes.
 fn run_triangle(ngg: &[u32], ps: &[u32], state: fn(&mut Ib, &TriAddrs)) -> Vec<u8> {
+    run_triangle_at(ngg, ps, state, 64, 64, 4)
+}
+
+/// `run_triangle` with a `w` x `h` target of `bpp` bytes per pixel.
+fn run_triangle_at(ngg: &[u32], ps: &[u32], state: fn(&mut Ib, &TriAddrs), width: u64, height: u64, bpp: u64) -> Vec<u8> {
     use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
     let radv = radv();
     let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
     let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
     let w = |off: u64, ws: &[u32]| code.write(off, &ws.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+    let ps_at = (ngg.len() as u64 * 4 + 0x400).next_multiple_of(0x400);
     w(0, ngg);
-    w(0x400, ps);
+    w(ngg.len() as u64 * 4, &[0xbf9f0000; 64]);
+    w(ps_at, ps);
     // Instruction prefetch past s_endpgm: s_code_end padding, like ACO's tail.
-    w(0x400 + ps.len() as u64 * 4, &[0xbf9f0000; 64]);
+    w(ps_at + ps.len() as u64 * 4, &[0xbf9f0000; 64]);
     let ring = GpuBuf::new(&dev, ATTR_RING_BYTES.next_multiple_of(2 << 20), false, false).unwrap();
     // The ring-offsets table NGG programs read through s[0:1] (SPI_SHADER_PGM_LO/HI_GS on gfx11):
     // RADV's layout, the attribute ring descriptor at 0xa0 (RING_PS_ATTR).
     let table = code.va + 0x8000;
     let desc = attr_ring_descriptor(ring.va, ATTR_RING_BYTES as u32);
     w(0x8000 + 0xa0, &desc);
-    let rt = GpuBuf::new(&dev, 64 << 10, false, false).unwrap();
-    rt.write(0, &[0u8; 64 * 64 * 4]);
-    let (es_va, ps_va, cb) = (code.va, code.va + 0x400, rt.va);
+    let bytes = width * height * bpp;
+    let rt = GpuBuf::new(&dev, bytes + (64 << 10), false, false).unwrap();
+    rt.write(0, &vec![0u8; bytes as usize]);
+    let (es_va, ps_va, cb) = (code.va, code.va + ps_at, rt.va);
     assert_eq!(es_va >> 40, ps_va >> 40);
     let a = TriAddrs {
         es_lo: (es_va >> 8) as u32,
@@ -608,13 +616,13 @@ fn run_triangle(ngg: &[u32], ps: &[u32], state: fn(&mut Ib, &TriAddrs)) -> Vec<u
     preamble_gfx11(&mut ib, code.va, ring.va);
     ib.sh_gfx(0xB220, &[table as u32, (table >> 32) as u32]); // SPI_SHADER_PGM_LO/HI_GS: ring-offsets table
     state(&mut ib, &a);
-    let label = rt.va + 0x8000;
+    let label = rt.va + bytes;
     ib.release(label, Some(1), false, true);
     let t = q.submit(&mut ib, &[], 0).expect("submit");
     assert!(q.wait(t.seq, Duration::from_secs(5)).unwrap(), "draw did not complete");
     assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
-    assert_eq!(rt.read_u64(0x8000) as u32, 1, "end label missing");
-    let got = unsafe { std::slice::from_raw_parts(rt.cpu, 64 * 64 * 4) }.to_vec();
+    assert_eq!(rt.read_u64(bytes) as u32, 1, "end label missing");
+    let got = unsafe { std::slice::from_raw_parts(rt.cpu, bytes as usize) }.to_vec();
     drop((q, code, ring, rt));
     got
 }
@@ -859,6 +867,504 @@ fn tri_state_interp(ib: &mut Ib, a: &TriAddrs) {
     ib.ctx(0x28a4c, &[0x760201bc]); // PA_SC_MODE_CNTL_1
     ib.ctx(0x283d0, &[0x00000000]); // PA_SC_VRS_OVERRIDE_CNTL
     ib.ctx(0x286cc, &[0x00000002]); // SPI_PS_INPUT_ENA
+    ib.sh_gfx(0x0b230, &[0x00000000]); // SPI_SHADER_USER_DATA_GS_0
+    ib.draw_auto(3, 1);
+    ib.w.extend_from_slice(&[pkt3(0x46, 0), 0x0000002e]); // EVENT_WRITE
+    ib.w.extend_from_slice(&[pkt3(0x49, 6), 0x8040052d, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // RELEASE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x58, 6), 0x00022000, 0xffffffff, 0x01ffffff, 0x00000000, 0x00000000, 0x80000000, 0x00010000]); // ACQUIRE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x42, 0), 0x00000000]); // PFP_SYNC_ME
+}
+
+/// The per-draw values `des8917_state` takes.
+struct Draw8917 {
+    es_rsrc1: u32,
+    es_rsrc2: u32,
+    ps_rsrc1: u32,
+    ps_rsrc2: u32,
+    es_user: [u32; 12],
+    ps_user: [u32; 4],
+    viewport: [u32; 6],
+    cb_info: u32,
+    cb_attrib2: u32,
+    count: u32,
+}
+
+/// G3a (DESIGN.md §9.1): DeS capture draw #8917 (capture-2809, a 273x78 rectangle in a 1920x540 RGBA16F
+/// target) run natively. NATIVE's lifted ES (NGG, GS_ALLOC_REQ, attribute ring through user SGPRs
+/// 8..11) and PS from the guest programs; the guest's input buffers at their guest addresses through
+/// the VM manager (GTASPEED's draw-8917-input.json payloads); RADV's gfx1151 NGG state for a 1920x540
+/// R16G16B16A16_SFLOAT target (g1/big.ib.txt) in the guest's NGG mode (VGT_SHADER_STAGES_EN 0x2002000:
+/// passthrough that still sends GS_ALLOC_REQ; GE_CNTL 64/64) with the guest's viewport, user data and
+/// program resources. (17:58Z: non-passthrough with 2-wave subgroups hung the ring: v0 then holds raw
+/// vertex indices and every wave sends its own GS_ALLOC_REQ.) The target starts as a sentinel; the guest draw writes
+/// zeros, so exactly the 273x78 rectangle must become zero and nothing else may change (the CPU
+/// geometry from the captured vertices; a translated-path reference replaces this with G2).
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_des_draw_8917() {
+    use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
+    let census = "/data/games/wt/native-session/graphics/census/des";
+    let es_bin = std::env::var("DES8917_ES").unwrap_or(format!("{census}/es/3fbf65ee5974eae50e8a275c99c2b25f46d2a746019f405cb2a6b1bb14f83608/gfx1151-v6.bin"));
+    let ps_bin = std::env::var("DES8917_PS").unwrap_or(format!("{census}/ps/ede58826b70e8a26935b26aabf05b447d1f8ea149b94a716c1403bbdff7e907d/gfx1151-v6.bin"));
+    let (es_vgprs, ps_vgprs) = (14u32, 7u32); // the lift logs' "vgprs"
+    let es = std::fs::read(&es_bin).expect("ES binary");
+    let ps = std::fs::read(&ps_bin).expect("PS binary");
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
+    code.write(0, &es);
+    code.write(0x1000, &ps);
+    code.write(0x1000 + ps.len() as u64, &[0x00, 0x00, 0x9f, 0xbf].repeat(64)); // s_code_end tail
+    code.write(es.len() as u64, &[0x00, 0x00, 0x9f, 0xbf].repeat(64));
+    let ring = GpuBuf::new(&dev, ATTR_RING_BYTES.next_multiple_of(2 << 20), false, false).unwrap();
+    let (w, h, bpp) = (1920u64, 540u64, 8u64);
+    let rt = GpuBuf::new(&dev, w * h * bpp + (64 << 10), false, false).unwrap();
+    let sentinel = [0x00u8, 0x3c, 0x00, 0x40, 0x00, 0x42, 0x00, 0x44]; // half 1, 2, 3, 4
+    rt.write(0, &sentinel.repeat((w * h) as usize));
+
+    // Guest memory: the three input payloads at their guest addresses (one 64 KiB mapping each).
+    let mem = Arc::new(Memfd::new(4 * MB));
+    let vm = VmManager::new(dev.clone(), mem.clone(), GUEST).expect("VM manager");
+    let inputs: [(u64, &str); 3] = [
+        (0x4c7f642a0, "000080bf610b363f00000000000080bf0000803f00000000333337bf610b363f00000000333337bf0000803f00000000333337bf610b363f00000000000080bf0000803f00000000"),
+        (0x4c7f642f0, "000000000000000000000000000000000000000000000000"),
+        (0x30ec7ff90, "0000803f000000000000000000000000"),
+    ];
+    let mut off = 0u64;
+    let mut mapped: Vec<u64> = Vec::new();
+    for (va, hex) in inputs {
+        let page = va & !0xffff;
+        let base = if let Some(i) = mapped.iter().position(|&p| p == page) {
+            i as u64 * 0x10000
+        } else {
+            vm.mapped(page, 0x10000, Some((Section(0), off)), || TicketSet::EMPTY);
+            mapped.push(page);
+            off += 0x10000;
+            off - 0x10000
+        };
+        let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mem.cpu.add((base + (va - page)) as usize), bytes.len()) };
+    }
+
+    // ES user data: GTASPEED/NATIVE host V# words (gfx11 formats) in 0..7, the attribute ring V#
+    // (stride 16 x 1 parameter) in 8..11.
+    let mut ring_desc = attr_ring_descriptor(ring.va, ATTR_RING_BYTES as u32);
+    ring_desc[1] |= 16 << 16;
+    let es_user = [3354804896, 786436, 3072, 246700, 3354804976, 262148, 3072, 176044, ring_desc[0], ring_desc[1], ring_desc[2], ring_desc[3]];
+    let granule = |v: u32| (v.max(1) - 1) / 4; // wave64 VGPR granule
+    let d = Draw8917 {
+        es_rsrc1: (0x622c0082 & !0x3f) | granule(es_vgprs),
+        es_rsrc2: (0x00030010 & !0x3e) | (12 << 1), // the guest's, USER_SGPR 12
+        ps_rsrc1: (0x022c0001 & !0x3f) | granule(ps_vgprs),
+        ps_rsrc2: 0x8,
+        es_user,
+        ps_user: [247988112, 1048579, 1, 319404],
+        viewport: [960f32, 960.0, -270.0, 270.0, 1.0, 0.0].map(f32::to_bits),
+        cb_info: 0x0006070c,     // RADV: R16G16B16A16_SFLOAT, linear
+        cb_attrib2: 0x01dfc21b,  // 1920x540
+        count: 6,
+    };
+    let (es_va, ps_va, cb) = (code.va, code.va + 0x1000, rt.va);
+    let a = TriAddrs { es_lo: (es_va >> 8) as u32, ps_lo: (ps_va >> 8) as u32, ps_hi: (ps_va >> 40) as u32 & 0xff, cb_lo: (cb >> 8) as u32, cb_hi: (cb >> 40) as u32 & 0xff };
+    let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).expect("gfx queue");
+    let mut ib = ib(&dev);
+    preamble_gfx11(&mut ib, code.va, ring.va);
+    ib.acquire_inv();
+    des8917_state(&mut ib, &a, &d);
+    let label = rt.va + w * h * bpp;
+    ib.release(label, Some(1), false, true);
+    let t = vm.with_bo_list(|| {}, |l| q.submit(&mut ib, &[], l)).unwrap().expect("submit");
+    assert!(q.wait(t.seq, Duration::from_secs(5)).unwrap(), "draw did not complete");
+    assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
+    assert_eq!(rt.read_u64(w * h * bpp) as u32, 1, "end label missing");
+    let got = unsafe { std::slice::from_raw_parts(rt.cpu, (w * h * bpp) as usize) };
+    let (mut zero_in, mut wrong_in, mut changed_out) = (0u64, 0u64, 0u64);
+    let mut first_bad = None;
+    for y in 0..h {
+        for x in 0..w {
+            let p = &got[((y * w + x) * bpp) as usize..][..bpp as usize];
+            let inside = x < 273 && y < 78;
+            if inside {
+                if p.iter().all(|&b| b == 0) { zero_in += 1 } else { wrong_in += 1; first_bad.get_or_insert((x, y, p.to_vec())); }
+            } else if p != sentinel {
+                changed_out += 1;
+                first_bad.get_or_insert((x, y, p.to_vec()));
+            }
+        }
+    }
+    eprintln!("DeS draw 8917 native: {zero_in} of 21294 rectangle pixels zero, {wrong_in} not, {changed_out} changed outside (first odd: {first_bad:02x?})");
+    assert!(wrong_in == 0 && changed_out == 0 && zero_in == 21294, "draw 8917 coverage differs from the captured geometry");
+    eprintln!("DeS draw 8917 native, exact against the captured geometry: PASS");
+    drop((q, vm, code, ring, rt));
+}
+
+/// RADV's NGG draw state for a 1920x540 RGBA16F target (g1/big.ib.txt), with the guest's NGG mode
+/// (passthrough with GS_ALLOC_REQ, one wave64 per subgroup) and the draw's programs, user data,
+/// viewport and target.
+fn des8917_state(ib: &mut Ib, a: &TriAddrs, d: &Draw8917) {
+    use backend_amd::pm4::pkt3;
+    let TriAddrs { es_lo, ps_lo, ps_hi, cb_lo, cb_hi } = *a;
+    ib.ctx(0x28204, &[0x00000000, 0x021c0780]); // PA_SC_WINDOW_SCISSOR_TL PA_SC_WINDOW_SCISSOR_BR
+    ib.ctx(0x28034, &[0x021c0780]); // PA_SC_SCREEN_SCISSOR_BR
+    ib.ctx(0x28c6c, &[0x00000000, d.cb_info, 0x00000000, 0x00000448]); // CB_COLOR0_VIEW..
+    ib.ctx(0x28c60, &[cb_lo]); // CB_COLOR0_BASE
+    ib.ctx(0x28e40, &[cb_hi]); // CB_COLOR0_BASE_EXT
+    ib.ctx(0x28c94, &[0x00000000]); // CB_COLOR0_DCC_BASE
+    ib.ctx(0x28ea0, &[0x00000000]); // CB_COLOR0_DCC_BASE_EXT
+    ib.ctx(0x28ec0, &[d.cb_attrib2]); // CB_COLOR0_ATTRIB2
+    ib.ctx(0x28ee0, &[0x01000000]); // CB_COLOR0_ATTRIB3
+    ib.ctx(0x28cac, &[0x00000000]); // CB_COLOR1_INFO
+    ib.ctx(0x28ce8, &[0x00000000]); // CB_COLOR2_INFO
+    ib.ctx(0x28d24, &[0x00000000]); // CB_COLOR3_INFO
+    ib.ctx(0x28d60, &[0x00000000]); // CB_COLOR4_INFO
+    ib.ctx(0x28d9c, &[0x00000000]); // CB_COLOR5_INFO
+    ib.ctx(0x28dd8, &[0x00000000]); // CB_COLOR6_INFO
+    ib.ctx(0x28e14, &[0x00000000]); // CB_COLOR7_INFO
+    ib.ctx(0x28044, &[0x00000000]); // DB_STENCIL_INFO
+    ib.ctx(0x28000, &[0x00000000]); // DB_RENDER_CONTROL
+    ib.ctx(0x28010, &[0x08000000]); // DB_RENDER_OVERRIDE2
+    ib.ctx(0x28754, &[0x00000001, 0x00000000, 0x00000000]); // SX_PS_DOWNCONVERT SX_BLEND_OPT_EPSILON SX_BLEND_OPT_CONTROL
+    ib.ctx(0x28004, &[0x00000000]); // DB_COUNT_CONTROL
+    ib.ctx(0x28c44, &[0x19fc0120]); // PA_SC_BINNER_CNTL_0
+    ib.sh_gfx(0x0b320, &[es_lo]); // SPI_SHADER_PGM_LO_ES
+    ib.sh_gfx(0x0b228, &[d.es_rsrc1, d.es_rsrc2]); // SPI_SHADER_PGM_RSRC1_GS SPI_SHADER_PGM_RSRC2_GS
+    ib.sh_gfx(0x0b204, &[0x06e40001]); // SPI_SHADER_PGM_RSRC4_GS
+    ib.ctx(0x2881c, &[0x00000000]); // PA_CL_VS_OUT_CNTL
+    ib.ctx(0x28b90, &[0x00000004]); // VGT_GS_INSTANCE_CNT
+    ib.ctx(0x28a84, &[0x00000000]); // VGT_PRIMITIVEID_EN
+    ib.ctx(0x28708, &[0x00000001, 0x00000004]); // SPI_SHADER_IDX_FORMAT SPI_SHADER_POS_FORMAT
+    ib.ctx(0x286c4, &[0x00000000]); // SPI_VS_OUT_CONFIG
+    ib.ctx(0x287fc, &[0x00000040]); // GE_MAX_OUTPUT_PER_SUBGROUP
+    ib.ctx(0x28b4c, &[0x00000001]); // GE_NGG_SUBGRP_CNTL
+    ib.uconfig(0x3096c, &[0x1f808040 /* the guest's 64 prims, 64 verts per subgroup */]); // GE_CNTL
+    ib.sh_gfx(0x0b21c, &[0x003ffffd]); // SPI_SHADER_PGM_RSRC3_GS
+    ib.uconfig(0x30980, &[0x000003ff]); // GE_PC_ALLOC
+    ib.sh_gfx(0x0b020, &[ps_lo, ps_hi, d.ps_rsrc1, d.ps_rsrc2]); // SPI_SHADER_PGM_LO_PS..
+    ib.sh_gfx(0x0b004, &[0x00030000]); // SPI_SHADER_PGM_RSRC4_PS
+    ib.ctx(0x286d0, &[0x00000002]); // SPI_PS_INPUT_ADDR
+    ib.ctx(0x286d8, &[0x00000001]); // SPI_PS_IN_CONTROL
+    ib.ctx(0x28644, &[0x00000000]); // SPI_PS_INPUT_CNTL_0
+    ib.ctx(0x28b54, &[0x02012010 /* the guest's mode: PRIMGEN_PASSTHRU_EN, GS_ALLOC_REQ sent */]); // VGT_SHADER_STAGES_EN
+    ib.ctx(0x28a98, &[0x00000040]); // VGT_DRAW_PAYLOAD_CNTL
+    ib.ctx(0x2823c, &[0x0000000f]); // CB_SHADER_MASK
+    ib.ctx(0x28710, &[0x00000000, 0x00000004]); // SPI_SHADER_Z_FORMAT SPI_SHADER_COL_FORMAT
+    ib.ctx(0x28be8, &[0x42f29f4a, 0x3f800000, 0x42088889, 0x3f800000]); // PA_CL_GB_VERT_CLIP_ADJ..
+    ib.ctx(0x28234, &[0x0010003c]); // PA_SU_HARDWARE_SCREEN_OFFSET
+    ib.ctx(0x2880c, &[0x00000010]); // DB_SHADER_CONTROL
+    ib.ctx(0x2820c, &[0x0000ffff]); // PA_SC_CLIPRECT_RULE
+    ib.ctx(0x2843c, &d.viewport); // PA_CL_VPORT_XSCALE..
+    ib.ctx(0x282d0, &[0x00000000, 0x3f800000]); // PA_SC_VPORT_ZMIN_0 PA_SC_VPORT_ZMAX_0
+    ib.ctx(0x2800c, &[0x00000000]); // DB_RENDER_OVERRIDE
+    ib.ctx(0x28250, &[0x80000000, 0x021c0780]); // PA_SC_VPORT_SCISSOR_0_TL PA_SC_VPORT_SCISSOR_0_BR
+    ib.uconfig_index(0x30908, 1, 0x00000004); // VGT_PRIMITIVE_TYPE
+    ib.uconfig(0x30998, &[0x00000002]); // VGT_GS_OUT_PRIM_TYPE
+    ib.ctx(0x28a08, &[0x00000008]); // PA_SU_LINE_CNTL
+    ib.ctx(0x28a0c, &[0x40ff0000]); // PA_SC_LINE_STIPPLE
+    ib.ctx(0x28bdc, &[0x00000000]); // PA_SC_LINE_CNTL
+    ib.ctx(0x28810, &[0x01080000]); // PA_CL_CLIP_CNTL
+    ib.ctx(0x28814, &[0x00000240]); // PA_SU_SC_MODE_CNTL
+    ib.ctx(0x28b7c, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // PA_SU_POLY_OFFSET_CLAMP..
+    ib.ctx(0x28b78, &[0x00000000]); // PA_SU_POLY_OFFSET_DB_FMT_CNTL
+    ib.ctx(0x28800, &[0x00700770]); // DB_DEPTH_CONTROL
+    ib.ctx(0x28780, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // CB_BLEND0_CONTROL..
+    ib.ctx(0x28760, &[0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600]); // SX_MRT0_BLEND_OPT..
+    ib.ctx(0x28238, &[0x0000000f]); // CB_TARGET_MASK
+    ib.ctx(0x28808, &[0x00cc0010]); // CB_COLOR_CONTROL
+    ib.ctx(0x28c38, &[0xffffffff, 0xffffffff]); // PA_SC_AA_MASK_X0Y0_X1Y0 PA_SC_AA_MASK_X0Y1_X1Y1
+    ib.ctx(0x28be0, &[0x00000000]); // PA_SC_AA_CONFIG
+    ib.ctx(0x28a48, &[0x00000022]); // PA_SC_MODE_CNTL_0
+    ib.ctx(0x28b70, &[0x00018700]); // DB_ALPHA_TO_MASK
+    ib.ctx(0x28804, &[0x00130000]); // DB_EQAA
+    ib.ctx(0x28c4c, &[0x00100000]); // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL
+    ib.ctx(0x28040, &[0x00000000]); // DB_Z_INFO
+    ib.uconfig(0x3098c, &[0x00000000]); // GE_VRS_RATE
+    ib.ctx(0x28848, &[0x00000000]); // PA_CL_VRS_CNTL
+    ib.ctx(0x28bf8, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0
+    ib.ctx(0x28c08, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0
+    ib.ctx(0x28c18, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0
+    ib.ctx(0x28c28, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0
+    ib.ctx(0x2882c, &[0xc0000000]); // PA_SU_PRIM_FILTER_CNTL
+    ib.ctx(0x28bd4, &[0x00000000, 0x00000000]); // PA_SC_CENTROID_PRIORITY_0 PA_SC_CENTROID_PRIORITY_1
+    ib.ctx(0x286e0, &[0x00000000]); // SPI_BARYC_CNTL
+    ib.ctx(0x28a4c, &[0x760201bc]); // PA_SC_MODE_CNTL_1
+    ib.ctx(0x283d0, &[0x00000000]); // PA_SC_VRS_OVERRIDE_CNTL
+    ib.ctx(0x286cc, &[0x00000002]); // SPI_PS_INPUT_ENA
+    ib.sh_gfx(0xB230, &d.es_user); // SPI_SHADER_USER_DATA_GS_0..
+    ib.sh_gfx(0xB030, &d.ps_user); // SPI_SHADER_USER_DATA_PS_0..
+    ib.draw_auto(d.count, 1);
+    ib.w.extend_from_slice(&[pkt3(0x46, 0), 0x0000002e]); // EVENT_WRITE
+    ib.w.extend_from_slice(&[pkt3(0x49, 6), 0x8040052d, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // RELEASE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x58, 6), 0x00022000, 0xffffffff, 0x01ffffff, 0x00000000, 0x00000000, 0x80000000, 0x00010000]); // ACQUIRE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x42, 0), 0x00000000]); // PFP_SYNC_ME
+}
+
+/// Non-passthrough NGG (RADV_PERFTEST=nggc: the culling shader, GS_ALLOC_REQ and LDS) at 1920x540 with
+/// an RGBA16F target: RADV's programs and state (g1/big.ib.txt), the register set later draws build on.
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_triangle_nggc_1920() {
+    const NGG: [u32; 362] = [
+        0xbfb50003, 0xbefe01c1, 0x8b04ff02, 0x7c000000, 0x99070380, 0x4a040a08, 0x7e06d700, 0x32000090, 0x9806808b,
+        0x941007c1, 0x8b06060a, 0x30080481, 0x36040482, 0xbf870122, 0x36080882, 0xd5850002, 0x0a010102, 0xd5850004,
+        0x0a010104, 0x060e04f3, 0xbf870002, 0x060c08f3, 0xbfa10108, 0x9304ff03, 0x00040018, 0xbf870499, 0x84068604,
+        0xd71f0002, 0x02000cc1, 0xbf870091, 0xd7200002, 0x020204c1, 0x1608049c, 0xbefe0110, 0x7e1002f2, 0x7e120280,
+        0xd8340010, 0x00000804, 0xd8380201, 0x00070604, 0xd8780014, 0x00000904, 0xbf88ffe3, 0xbfbd0000, 0x84068803,
+        0xbf870499, 0x947e06c1, 0xbe86017e, 0xbfa50081, 0x1606069c, 0x1600009c, 0xd6590001, 0x0202029c, 0xd8d80010,
+        0x08000003, 0xd8d80010, 0x09000000, 0xd8d80010, 0x0a000001, 0xd8dc0201, 0x0c000003, 0xd8dc0201, 0x0e000000,
+        0xd8dc0201, 0x10000001, 0xbf0d800a, 0xbf8704a9, 0x989280c1, 0xbf0d810a, 0x989480c1, 0xbf0d820a, 0xbf870009,
+        0x989680c1, 0xbf89fc57, 0x7c281080, 0xbf89fc47, 0xd4140018, 0x02021280, 0xbf89fc37, 0xd61c0009, 0x04221509,
+        0xbf89fc17, 0x08161b0f, 0x08241d0c, 0xbf89fc07, 0x08261910, 0x0828230d, 0x8d9a6a18, 0x8c986a18, 0x7c281480,
+        0x10261713, 0x8d9a1a6a, 0x8c98186a, 0x7c2c1280, 0xd6130012, 0x244e2912, 0xbf870091, 0xd5010012, 0x406a2512,
+        0xd411001a, 0x02022480, 0x9096161a, 0xbf8704a9, 0x8b921216, 0x91941614, 0x8c921412, 0xd4120014, 0x02022480,
+        0x8c921412, 0xd4140214, 0x020224ff, 0x7f800000, 0x8b921412, 0xbf870499, 0x8f92126a, 0xbe922112, 0xbfa50037,
+        0xd6190008, 0x0432210e, 0xd61c000e, 0x0432210e, 0xd6190009, 0x0436230f, 0xd61c000f, 0x0436230f, 0xbf870122,
+        0x20161308, 0x1e141f0e, 0xd4110014, 0x020216f2, 0x7c2814f3, 0x8c946a14, 0xbf0d830a, 0xbfa1001b, 0xd6130008,
+        0x0036100b, 0xd613000e, 0x00361c0b, 0x860a980a, 0xd6130009, 0x003a120c, 0xd613000f, 0x003a1e0c, 0xd71c000a,
+        0x020014f2, 0xbf870241, 0x08101508, 0x061c150e, 0x08121509, 0x061e150f, 0x7e104708, 0x7e1c470e, 0x7e124709,
+        0x7e1e470f, 0xbf870113, 0x7c241d08, 0xd412000a, 0x02021f09, 0x8c8a0a6a, 0xbf870009, 0x8c940a14, 0xbf870499,
+        0x928a1418, 0xbe8c210a, 0x7e100281, 0xd8780014, 0x00000803, 0xd8780014, 0x00000800, 0xd8780014, 0x00000801,
+        0xbefe010c, 0xbf870009, 0x8b8a7e0a, 0xbefe0112, 0x4a020284, 0x4a060684, 0x4a000084, 0x8b8a7e0a, 0xbf88ffe3,
+        0xbfbd0000, 0xbefe0110, 0xd8e80014, 0x08000004, 0xbf89fc07, 0x7c8a1080, 0x8b8c7e6a, 0xbefe0181, 0xbe89190c,
+        0x7e120204, 0x7e100209, 0xd8780000, 0x00000809, 0xbf88ffe3, 0xbfbd0000, 0x7e140280, 0xd8d80000, 0x0a00000a,
+        0xbefe01c1, 0xd71f0008, 0x020100c1, 0xbf870091, 0xd7200008, 0x020210c1, 0xd60a0008, 0x02619108, 0xbf89fc07,
+        0xd65b000a, 0x0201010a, 0xbf870092, 0xd5190008, 0x0201ff08, 0x01010101, 0xcc17400a, 0x1a02110a, 0xbf870001,
+        0xd760000e, 0x0200090a, 0x818e090e, 0x850f9c03, 0xd71f0009, 0x02001c0c, 0x800fc10f, 0x9302ff02, 0x00090016,
+        0xd760000f, 0x02001f0a, 0xd7200009, 0x0202120d, 0xbf00800f, 0xbf870009, 0x989080c1, 0x98020280, 0x91861006,
+        0xbf008004, 0xbfa10004, 0x84028c02, 0xbf870499, 0x8c7d0f02, 0xbfb60009, 0xbefe010c, 0xbfa5000f, 0xd6440008,
+        0x03fe1308, 0x07060500, 0xd72c0009, 0x0202129c, 0x7e1402f2, 0x7e160280, 0xd8780015, 0x00000804, 0xd8380201,
+        0x00070609, 0xd8380403, 0x000a0b09, 0xd8340018, 0x00000509, 0xbefe01c1, 0xbf88ffe3, 0xbfbd0000, 0x7d88040f,
+        0xbe90017e, 0xbfa50004, 0xd8dc0201, 0x06000004, 0xd8d80018, 0x05000004, 0xbefe010a, 0xbfa5000d, 0xd8e80011,
+        0x03000003, 0xd8e80011, 0x00000000, 0xd8e80011, 0x01000001, 0xbf89fc17, 0xd6560000, 0x040d1500, 0xbf89fc07,
+        0xbf870001, 0xd6560001, 0x04012901, 0x91fe7ec1, 0x7e0202ff, 0x80000000, 0xbefe01c1, 0xbfa00013, 0x8b04ff03,
+        0x0f000000, 0xbfa20009, 0x9304ff02, 0x00090016, 0xbf8704a9, 0x84048c04, 0x9302ff02, 0x0009000c, 0x8c7d0204,
+        0xbf870009, 0xbfb60009, 0xd6560000, 0x040d1500, 0x84028803, 0xbf870099, 0x940602c1, 0xd6560001, 0x04012901,
+        0xbe821910, 0xbf89fc07, 0x4a0a0a08, 0xbefe0106, 0xbfa50007, 0xf8000941, 0x80808001, 0xbfb50000, 0xbd7c0000,
+        0xbf800000, 0xbf800000, 0xbfb50002, 0xbe81108e, 0xf4080200, 0xf80000a0, 0x80028702, 0xbf870499, 0x8b02c802,
+        0x99020280, 0xbf89fff0, 0xbf870009, 0x947e02c1, 0xbfa50016, 0x9303ff03, 0x00040018, 0x30020a81, 0x360a0a82,
+        0x84038603, 0x8b05ff05, 0x00007fff, 0xd71f0000, 0x020006c1, 0x36020282, 0x84058905, 0xd5850009, 0x1a010105,
+        0xbf870003, 0xd7200000, 0x020200c1, 0xd5850008, 0x1a010101, 0xbf89fc07, 0xbe891294, 0xe0740000, 0x05820800,
+        0xbefe0110, 0xbfa50008, 0x7e000280, 0x7e0202f2, 0xbc7c0000, 0xf80008cf, 0x01000706, 0xbfb50000, 0xbf800000,
+        0xbf800000, 0xbfb00000,
+    ];
+    const PS: [u32; 24] = [
+        0xbfb50002, 0xbefe1d7e, 0xbefd0002, 0xce0f0102, 0xce0f0003, 0x7e0802ff, 0x3c003400, 0xcd000105, 0x040a0102,
+        0xcd000000, 0x040e0103, 0xbf870002, 0xcc220006, 0x041602fa, 0xff04aa02, 0xcc210006, 0x040202fa, 0xff04aa03,
+        0xf8000803, 0x80800406, 0xbfb50000, 0xbf800000, 0xbf800000, 0xbfb00000,
+    ];
+    let got = run_triangle_at(&NGG, &PS, tri_state_nggc_1920, 1920, 540, 8);
+    check_triangle("non-passthrough NGG, 1920x540 RGBA16F", &got, None);
+}
+
+/// RADV's draw registers for the nggc 1920x540 RGBA16F triangle (g1/genmain.py big.ib.txt.regs.json).
+fn tri_state_nggc_1920(ib: &mut Ib, a: &TriAddrs) {
+    use backend_amd::pm4::pkt3;
+    let TriAddrs { es_lo, ps_lo, ps_hi, cb_lo, cb_hi } = *a;
+    ib.ctx(0x28204, &[0x00000000, 0x021c0780]); // PA_SC_WINDOW_SCISSOR_TL PA_SC_WINDOW_SCISSOR_BR
+    ib.ctx(0x28034, &[0x021c0780]); // PA_SC_SCREEN_SCISSOR_BR
+    ib.ctx(0x28c6c, &[0x00000000, 0x0006070c, 0x00000000, 0x00000448]); // CB_COLOR0_VIEW..
+    ib.ctx(0x28c60, &[cb_lo]); // CB_COLOR0_BASE
+    ib.ctx(0x28e40, &[cb_hi]); // CB_COLOR0_BASE_EXT
+    ib.ctx(0x28c94, &[0x00000000]); // CB_COLOR0_DCC_BASE
+    ib.ctx(0x28ea0, &[0x00000000]); // CB_COLOR0_DCC_BASE_EXT
+    ib.ctx(0x28ec0, &[0x01dfc21b]); // CB_COLOR0_ATTRIB2
+    ib.ctx(0x28ee0, &[0x01000000]); // CB_COLOR0_ATTRIB3
+    ib.ctx(0x28cac, &[0x00000000]); // CB_COLOR1_INFO
+    ib.ctx(0x28ce8, &[0x00000000]); // CB_COLOR2_INFO
+    ib.ctx(0x28d24, &[0x00000000]); // CB_COLOR3_INFO
+    ib.ctx(0x28d60, &[0x00000000]); // CB_COLOR4_INFO
+    ib.ctx(0x28d9c, &[0x00000000]); // CB_COLOR5_INFO
+    ib.ctx(0x28dd8, &[0x00000000]); // CB_COLOR6_INFO
+    ib.ctx(0x28e14, &[0x00000000]); // CB_COLOR7_INFO
+    ib.ctx(0x28044, &[0x00000000]); // DB_STENCIL_INFO
+    ib.ctx(0x28000, &[0x00000000]); // DB_RENDER_CONTROL
+    ib.ctx(0x28010, &[0x08000000]); // DB_RENDER_OVERRIDE2
+    ib.ctx(0x28754, &[0x00000001, 0x00000000, 0x00000000]); // SX_PS_DOWNCONVERT SX_BLEND_OPT_EPSILON SX_BLEND_OPT_CONTROL
+    ib.ctx(0x28004, &[0x00000000]); // DB_COUNT_CONTROL
+    ib.ctx(0x28c44, &[0x19fc0120]); // PA_SC_BINNER_CNTL_0
+    ib.sh_gfx(0x0b320, &[es_lo]); // SPI_SHADER_PGM_LO_ES
+    ib.sh_gfx(0x0b228, &[0x222c0005, 0x0040000e]); // SPI_SHADER_PGM_RSRC1_GS SPI_SHADER_PGM_RSRC2_GS
+    ib.sh_gfx(0x0b204, &[0x06e40001]); // SPI_SHADER_PGM_RSRC4_GS
+    ib.ctx(0x2881c, &[0x00000000]); // PA_CL_VS_OUT_CNTL
+    ib.ctx(0x28b90, &[0x00000004]); // VGT_GS_INSTANCE_CNT
+    ib.ctx(0x28a84, &[0x00000000]); // VGT_PRIMITIVEID_EN
+    ib.ctx(0x28708, &[0x00000001, 0x00000004]); // SPI_SHADER_IDX_FORMAT SPI_SHADER_POS_FORMAT
+    ib.ctx(0x286c4, &[0x00000000]); // SPI_VS_OUT_CONFIG
+    ib.ctx(0x287fc, &[0x00000080]); // GE_MAX_OUTPUT_PER_SUBGROUP
+    ib.ctx(0x28b4c, &[0x00000001]); // GE_NGG_SUBGRP_CNTL
+    ib.uconfig(0x3096c, &[0x1f810080]); // GE_CNTL
+    ib.sh_gfx(0x0b21c, &[0x003ffffd]); // SPI_SHADER_PGM_RSRC3_GS
+    ib.uconfig(0x30980, &[0x000003ff]); // GE_PC_ALLOC
+    ib.sh_gfx(0x0b234, &[0x00000e04]); // SPI_SHADER_USER_DATA_GS_1
+    ib.sh_gfx(0x0b020, &[ps_lo, ps_hi, 0x022cc002, 0x00000004]); // SPI_SHADER_PGM_LO_PS..
+    ib.sh_gfx(0x0b004, &[0x00030000]); // SPI_SHADER_PGM_RSRC4_PS
+    ib.ctx(0x286d0, &[0x00000002]); // SPI_PS_INPUT_ADDR
+    ib.ctx(0x286d8, &[0x00000001]); // SPI_PS_IN_CONTROL
+    ib.ctx(0x28644, &[0x00000000]); // SPI_PS_INPUT_CNTL_0
+    ib.ctx(0x28b54, &[0x00012010]); // VGT_SHADER_STAGES_EN
+    ib.ctx(0x28a98, &[0x00000040]); // VGT_DRAW_PAYLOAD_CNTL
+    ib.ctx(0x2823c, &[0x0000000f]); // CB_SHADER_MASK
+    ib.ctx(0x28710, &[0x00000000, 0x00000004]); // SPI_SHADER_Z_FORMAT SPI_SHADER_COL_FORMAT
+    ib.ctx(0x28be8, &[0x42f29f4a, 0x3f800000, 0x42088889, 0x3f800000]); // PA_CL_GB_VERT_CLIP_ADJ..
+    ib.ctx(0x28234, &[0x0010003c]); // PA_SU_HARDWARE_SCREEN_OFFSET
+    ib.ctx(0x2880c, &[0x00000010]); // DB_SHADER_CONTROL
+    ib.ctx(0x2820c, &[0x0000ffff]); // PA_SC_CLIPRECT_RULE
+    ib.ctx(0x2843c, &[0x44700000, 0x44700000, 0x43870000, 0x43870000, 0x3f800000, 0x00000000]); // PA_CL_VPORT_XSCALE..
+    ib.ctx(0x282d0, &[0x00000000, 0x3f800000]); // PA_SC_VPORT_ZMIN_0 PA_SC_VPORT_ZMAX_0
+    ib.ctx(0x2800c, &[0x00000000]); // DB_RENDER_OVERRIDE
+    ib.ctx(0x28250, &[0x80000000, 0x021c0780]); // PA_SC_VPORT_SCISSOR_0_TL PA_SC_VPORT_SCISSOR_0_BR
+    ib.uconfig_index(0x30908, 1, 0x00000004); // VGT_PRIMITIVE_TYPE
+    ib.uconfig(0x30998, &[0x00000002]); // VGT_GS_OUT_PRIM_TYPE
+    ib.ctx(0x28a08, &[0x00000008]); // PA_SU_LINE_CNTL
+    ib.ctx(0x28a0c, &[0x40ff0000]); // PA_SC_LINE_STIPPLE
+    ib.ctx(0x28bdc, &[0x00000000]); // PA_SC_LINE_CNTL
+    ib.ctx(0x28810, &[0x01080000]); // PA_CL_CLIP_CNTL
+    ib.ctx(0x28814, &[0x00000240]); // PA_SU_SC_MODE_CNTL
+    ib.ctx(0x28b7c, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // PA_SU_POLY_OFFSET_CLAMP..
+    ib.ctx(0x28b78, &[0x00000000]); // PA_SU_POLY_OFFSET_DB_FMT_CNTL
+    ib.ctx(0x28800, &[0x00700770]); // DB_DEPTH_CONTROL
+    ib.ctx(0x28780, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // CB_BLEND0_CONTROL..
+    ib.ctx(0x28760, &[0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600]); // SX_MRT0_BLEND_OPT..
+    ib.ctx(0x28238, &[0x0000000f]); // CB_TARGET_MASK
+    ib.ctx(0x28808, &[0x00cc0010]); // CB_COLOR_CONTROL
+    ib.ctx(0x28c38, &[0xffffffff, 0xffffffff]); // PA_SC_AA_MASK_X0Y0_X1Y0 PA_SC_AA_MASK_X0Y1_X1Y1
+    ib.ctx(0x28be0, &[0x00000000]); // PA_SC_AA_CONFIG
+    ib.ctx(0x28a48, &[0x00000022]); // PA_SC_MODE_CNTL_0
+    ib.ctx(0x28b70, &[0x00018700]); // DB_ALPHA_TO_MASK
+    ib.ctx(0x28804, &[0x00130000]); // DB_EQAA
+    ib.ctx(0x28c4c, &[0x00100000]); // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL
+    ib.ctx(0x28040, &[0x00000000]); // DB_Z_INFO
+    ib.uconfig(0x3098c, &[0x00000000]); // GE_VRS_RATE
+    ib.ctx(0x28848, &[0x00000000]); // PA_CL_VRS_CNTL
+    ib.ctx(0x28bf8, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0
+    ib.ctx(0x28c08, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0
+    ib.ctx(0x28c18, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0
+    ib.ctx(0x28c28, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0
+    ib.ctx(0x2882c, &[0xc0000000]); // PA_SU_PRIM_FILTER_CNTL
+    ib.ctx(0x28bd4, &[0x00000000, 0x00000000]); // PA_SC_CENTROID_PRIORITY_0 PA_SC_CENTROID_PRIORITY_1
+    ib.ctx(0x286e0, &[0x00000000]); // SPI_BARYC_CNTL
+    ib.ctx(0x28a4c, &[0x760201bc]); // PA_SC_MODE_CNTL_1
+    ib.ctx(0x283d0, &[0x00000000]); // PA_SC_VRS_OVERRIDE_CNTL
+    ib.ctx(0x286cc, &[0x00000002]); // SPI_PS_INPUT_ENA
+    ib.sh_gfx(0x0b238, &[0xf800000c]); // SPI_SHADER_USER_DATA_GS_2
+    ib.sh_gfx(0x0b23c, &[0x44700000, 0x43870000, 0x44700000, 0x43870000]); // SPI_SHADER_USER_DATA_GS_3..
+    ib.sh_gfx(0x0b230, &[0x00000000]); // SPI_SHADER_USER_DATA_GS_0
+    ib.draw_auto(3, 1);
+    ib.w.extend_from_slice(&[pkt3(0x46, 0), 0x0000002e]); // EVENT_WRITE
+    ib.w.extend_from_slice(&[pkt3(0x49, 6), 0x8040052d, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // RELEASE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x58, 6), 0x00022000, 0xffffffff, 0x01ffffff, 0x00000000, 0x00000000, 0x80000000, 0x00010000]); // ACQUIRE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x42, 0), 0x00000000]); // PFP_SYNC_ME
+}
+
+/// Step B before guest NGG programs (DESIGN.md §9.1): the guest's NGG pattern, passthrough mode that still
+/// sends GS_ALLOC_REQ (gfx10.3 VGT_SHADER_STAGES_EN.PRIMGEN_PASSTHRU_EN without NO_MSG), one wave64 per
+/// subgroup (guest GE_CNTL 64/64): the vertex and primitive counts from s3, exp prim of v0 as the
+/// hardware packs it, exp pos0 from the vertex id. With RADV's const-colour PS it must give RADV's const
+/// triangle. (17:58Z: the same program pattern in non-passthrough mode with 2-wave subgroups hung the
+/// GFX ring.)
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_ngg_passthrough_msg() {
+    // g1/stepb.s (llvm-mc gfx1151 wave64).
+    const NGG: [u32; 29] = [
+        0x936bff03, 0x00080008, 0x8b00ff03, 0x000000ff, 0x846a8c6b, 0x8c7d6a00, 0xbf800000, 0xbfb60009, 0x81ea6bc0,
+        0x85fe6ac1, 0xf8000941, 0x00000000, 0x81ea00c0, 0xbf89fff0, 0x85fe6ac1, 0x30020a81, 0x36020282, 0x36040a82,
+        0x7e020b01, 0x7e040b02, 0xd6130001, 0x03cde901, 0xd6130002, 0x03cde902, 0x7e060280, 0x7e0802f2, 0xf80008cf,
+        0x04030201, 0xbfb00000,
+    ];
+    const PS: [u32; 11] =
+        [0xbfb50002, 0x7e0002ff, 0x36663266, 0x7e0202ff, 0x3a6638cc, 0xf8000803, 0x80800100, 0xbfb50000, 0xbf800000, 0xbf800000, 0xbfb00000];
+    let got = run_triangle(&NGG, &PS, tri_state_passthrough_msg);
+    check_triangle("guest NGG pattern, passthrough with GS_ALLOC_REQ", &got, Some([0x33u8, 0x66, 0x99, 0xcc].repeat(64 * 64)));
+}
+
+fn tri_state_passthrough_msg(ib: &mut Ib, a: &TriAddrs) {
+    use backend_amd::pm4::pkt3;
+    let TriAddrs { es_lo, ps_lo, ps_hi, cb_lo, cb_hi } = *a;
+    ib.ctx(0x28204, &[0x00000000, 0x00400040]); // PA_SC_WINDOW_SCISSOR_TL PA_SC_WINDOW_SCISSOR_BR
+    ib.ctx(0x28034, &[0x00400040]); // PA_SC_SCREEN_SCISSOR_BR
+    ib.ctx(0x28c6c, &[0x00000000, 0x0002800a, 0x00000000, 0x00000448]); // CB_COLOR0_VIEW..
+    ib.ctx(0x28c60, &[cb_lo]); // CB_COLOR0_BASE
+    ib.ctx(0x28e40, &[cb_hi]); // CB_COLOR0_BASE_EXT
+    ib.ctx(0x28c94, &[0x00000000]); // CB_COLOR0_DCC_BASE
+    ib.ctx(0x28ea0, &[0x00000000]); // CB_COLOR0_DCC_BASE_EXT
+    ib.ctx(0x28ec0, &[0x000fc03f]); // CB_COLOR0_ATTRIB2
+    ib.ctx(0x28ee0, &[0x01000000]); // CB_COLOR0_ATTRIB3
+    ib.ctx(0x28cac, &[0x00000000]); // CB_COLOR1_INFO
+    ib.ctx(0x28ce8, &[0x00000000]); // CB_COLOR2_INFO
+    ib.ctx(0x28d24, &[0x00000000]); // CB_COLOR3_INFO
+    ib.ctx(0x28d60, &[0x00000000]); // CB_COLOR4_INFO
+    ib.ctx(0x28d9c, &[0x00000000]); // CB_COLOR5_INFO
+    ib.ctx(0x28dd8, &[0x00000000]); // CB_COLOR6_INFO
+    ib.ctx(0x28e14, &[0x00000000]); // CB_COLOR7_INFO
+    ib.ctx(0x28044, &[0x00000000]); // DB_STENCIL_INFO
+    ib.ctx(0x28000, &[0x00000000]); // DB_RENDER_CONTROL
+    ib.ctx(0x28010, &[0x08000000]); // DB_RENDER_OVERRIDE2
+    ib.ctx(0x28754, &[0x00000005, 0x00000006, 0x00000000]); // SX_PS_DOWNCONVERT SX_BLEND_OPT_EPSILON SX_BLEND_OPT_CONTROL
+    ib.ctx(0x28004, &[0x00000000]); // DB_COUNT_CONTROL
+    ib.ctx(0x28c44, &[0x19fc0130]); // PA_SC_BINNER_CNTL_0
+    ib.sh_gfx(0x0b320, &[es_lo]); // SPI_SHADER_PGM_LO_ES
+    ib.sh_gfx(0x0b228, &[0x022c0002, 0x00000004]); // SPI_SHADER_PGM_RSRC1_GS SPI_SHADER_PGM_RSRC2_GS
+    ib.sh_gfx(0x0b204, &[0x01bf0001]); // SPI_SHADER_PGM_RSRC4_GS
+    ib.ctx(0x2881c, &[0x00000000]); // PA_CL_VS_OUT_CNTL
+    ib.ctx(0x28b90, &[0x00000004]); // VGT_GS_INSTANCE_CNT
+    ib.ctx(0x28a84, &[0x00000000]); // VGT_PRIMITIVEID_EN
+    ib.ctx(0x28708, &[0x00000001, 0x00000004]); // SPI_SHADER_IDX_FORMAT SPI_SHADER_POS_FORMAT
+    ib.ctx(0x286c4, &[0x00000080]); // SPI_VS_OUT_CONFIG
+    ib.ctx(0x287fc, &[0x00000040]); // GE_MAX_OUTPUT_PER_SUBGROUP
+    ib.ctx(0x28b4c, &[0x00000001]); // GE_NGG_SUBGRP_CNTL
+    ib.uconfig(0x3096c, &[0x1f808040 /* 64 prims, 64 verts per subgroup: one wave64 */]); // GE_CNTL
+    ib.sh_gfx(0x0b21c, &[0x003ffffd]); // SPI_SHADER_PGM_RSRC3_GS
+    ib.uconfig(0x30980, &[0x000001ff]); // GE_PC_ALLOC
+    ib.sh_gfx(0x0b234, &[0x00000000]); // SPI_SHADER_USER_DATA_GS_1
+    ib.sh_gfx(0x0b020, &[ps_lo, ps_hi, 0x022c0002, 0x00000004]); // SPI_SHADER_PGM_LO_PS..
+    ib.sh_gfx(0x0b004, &[0x00020000]); // SPI_SHADER_PGM_RSRC4_PS
+    ib.ctx(0x286d0, &[0x00000080]); // SPI_PS_INPUT_ADDR
+    ib.ctx(0x286d8, &[0x00000000]); // SPI_PS_IN_CONTROL
+    ib.ctx(0x28b54, &[0x02012010 /* PRIMGEN_PASSTHRU_EN, GS_ALLOC_REQ still sent */]); // VGT_SHADER_STAGES_EN
+    ib.ctx(0x28a98, &[0x00000040]); // VGT_DRAW_PAYLOAD_CNTL
+    ib.ctx(0x2823c, &[0x0000000f]); // CB_SHADER_MASK
+    ib.ctx(0x28710, &[0x00000000, 0x00000004]); // SPI_SHADER_Z_FORMAT SPI_SHADER_COL_FORMAT
+    ib.ctx(0x28be8, &[0x44800000, 0x3f800000, 0x44800000, 0x3f800000]); // PA_CL_GB_VERT_CLIP_ADJ..
+    ib.ctx(0x28234, &[0x00020002]); // PA_SU_HARDWARE_SCREEN_OFFSET
+    ib.ctx(0x2880c, &[0x00000010]); // DB_SHADER_CONTROL
+    ib.ctx(0x2820c, &[0x0000ffff]); // PA_SC_CLIPRECT_RULE
+    ib.ctx(0x2843c, &[0x42000000, 0x42000000, 0x42000000, 0x42000000, 0x3f800000, 0x00000000]); // PA_CL_VPORT_XSCALE..
+    ib.ctx(0x282d0, &[0x00000000, 0x3f800000]); // PA_SC_VPORT_ZMIN_0 PA_SC_VPORT_ZMAX_0
+    ib.ctx(0x2800c, &[0x00000000]); // DB_RENDER_OVERRIDE
+    ib.ctx(0x28250, &[0x80000000, 0x00400040]); // PA_SC_VPORT_SCISSOR_0_TL PA_SC_VPORT_SCISSOR_0_BR
+    ib.uconfig_index(0x30908, 1, 0x00000004); // VGT_PRIMITIVE_TYPE
+    ib.uconfig(0x30998, &[0x00000002]); // VGT_GS_OUT_PRIM_TYPE
+    ib.ctx(0x28a08, &[0x00000008]); // PA_SU_LINE_CNTL
+    ib.ctx(0x28a0c, &[0x40ff0000]); // PA_SC_LINE_STIPPLE
+    ib.ctx(0x28bdc, &[0x00000000]); // PA_SC_LINE_CNTL
+    ib.ctx(0x28810, &[0x01080000]); // PA_CL_CLIP_CNTL
+    ib.ctx(0x28814, &[0x00000240]); // PA_SU_SC_MODE_CNTL
+    ib.ctx(0x28b7c, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // PA_SU_POLY_OFFSET_CLAMP..
+    ib.ctx(0x28b78, &[0x00000000]); // PA_SU_POLY_OFFSET_DB_FMT_CNTL
+    ib.ctx(0x28800, &[0x00700770]); // DB_DEPTH_CONTROL
+    ib.ctx(0x28780, &[0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000]); // CB_BLEND0_CONTROL..
+    ib.ctx(0x28760, &[0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600, 0x06000600]); // SX_MRT0_BLEND_OPT..
+    ib.ctx(0x28238, &[0x0000000f]); // CB_TARGET_MASK
+    ib.ctx(0x28808, &[0x00cc0010]); // CB_COLOR_CONTROL
+    ib.ctx(0x28c38, &[0xffffffff, 0xffffffff]); // PA_SC_AA_MASK_X0Y0_X1Y0 PA_SC_AA_MASK_X0Y1_X1Y1
+    ib.ctx(0x28be0, &[0x00000000]); // PA_SC_AA_CONFIG
+    ib.ctx(0x28a48, &[0x00000022]); // PA_SC_MODE_CNTL_0
+    ib.ctx(0x28b70, &[0x00018700]); // DB_ALPHA_TO_MASK
+    ib.ctx(0x28804, &[0x00130000]); // DB_EQAA
+    ib.ctx(0x28c4c, &[0x00100000]); // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL
+    ib.ctx(0x28040, &[0x00000000]); // DB_Z_INFO
+    ib.uconfig(0x3098c, &[0x00000000]); // GE_VRS_RATE
+    ib.ctx(0x28848, &[0x00000000]); // PA_CL_VRS_CNTL
+    ib.ctx(0x28bf8, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0
+    ib.ctx(0x28c08, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0
+    ib.ctx(0x28c18, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0
+    ib.ctx(0x28c28, &[0x00000000]); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0
+    ib.ctx(0x2882c, &[0xc0000000]); // PA_SU_PRIM_FILTER_CNTL
+    ib.ctx(0x28bd4, &[0x00000000, 0x00000000]); // PA_SC_CENTROID_PRIORITY_0 PA_SC_CENTROID_PRIORITY_1
+    ib.ctx(0x286e0, &[0x00000000]); // SPI_BARYC_CNTL
+    ib.ctx(0x28a4c, &[0x760201bc]); // PA_SC_MODE_CNTL_1
+    ib.ctx(0x283d0, &[0x00000051]); // PA_SC_VRS_OVERRIDE_CNTL
+    ib.ctx(0x286cc, &[0x00000080]); // SPI_PS_INPUT_ENA
     ib.sh_gfx(0x0b230, &[0x00000000]); // SPI_SHADER_USER_DATA_GS_0
     ib.draw_auto(3, 1);
     ib.w.extend_from_slice(&[pkt3(0x46, 0), 0x0000002e]); // EVENT_WRITE
