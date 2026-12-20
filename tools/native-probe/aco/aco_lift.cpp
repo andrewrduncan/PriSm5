@@ -1277,6 +1277,15 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
    if (in.print_ir)
       aco_print_program(program.get(), debug);
 
+   // ACO's assembler rotates a distinct loop latch before its header, relying
+   // on explicit branches in Mesa's canonical loop CFG. Guest code can enter
+   // the header and latch by fallthrough. Keep the loop structure for all
+   // hazard passes above, but emit the original guest block order. The
+   // header remains marked for alignment/prefetch of the physical loop start.
+   for (Block& block : program->blocks) {
+      if ((block.kind & block_kind_loop_latch) && !(block.kind & block_kind_loop_header))
+         block.kind &= ~block_kind_loop_latch;
+   }
    unsigned exec_size = emit_program(program.get(), result.code, nullptr, false);
    result.vgprs = max_v;
    result.sgprs = program->config->num_sgprs;
