@@ -902,7 +902,66 @@ struct Draw8917 {
 #[test]
 #[ignore = "GPU: run on the EVO under the GPU lock"]
 fn gfx_des_draw_8917() {
-    des_draw_8917("000000000000000000000000000000000000000000000000", [0; 8]);
+    des_draw_8917("000000000000000000000000000000000000000000000000", [0; 8], des8917_state);
+}
+
+/// G3b: draw 8917 with the host state from the re-emitter (pm4::reemit), not RADV: the captured
+/// guest register set of the draw (tests/data/des-2809-regset15.txt, DS_CAPTURE_REGS) converted
+/// through the register map, over CLEAR_STATE and the preamble. The backend overlays only what it
+/// owns: the lifted programs and their resources, user data (host V#s, attribute ring), the
+/// colour target redirected to a linear 1920x540 shadow, depth and the other colour targets off.
+/// The guest blends ONE/ZERO, so the expected pixels are the same as G3a's.
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_des_draw_8917_reemit() {
+    des_draw_8917("000000000000000000000000000000000000000000000000", [0; 8], des8917_reemitted);
+}
+
+/// G3b with the colour attribute (as gfx_des_draw_8917_colour).
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_des_draw_8917_reemit_colour() {
+    let half = |v: f32| f16_rtz(v).to_le_bytes();
+    let c = [16f32, 32.0, 64.0, 128.0].map(|x| x / 255.0);
+    let want: Vec<u8> = c.iter().flat_map(|&v| half(v)).collect();
+    des_draw_8917(&"10204080".repeat(6), want.try_into().unwrap(), des8917_reemitted);
+}
+
+fn des8917_reemitted(ib: &mut Ib, a: &TriAddrs, d: &Draw8917) {
+    use backend_amd::pm4::{pkt3, reemit};
+    let guest = reemit::parse_regset(include_str!("data/des-2809-regset15.txt"), 15).expect("regset 15");
+    let (mut s, r) = reemit::State::from_guest(guest);
+    eprintln!("reemit: {} host writes, {} dropped, {} compute, unknown {:x?}, lost {:x?}", r.written, r.dropped, r.compute, r.unknown, r.lost);
+    // Programs, resources and user data from the lift.
+    s.set(0xb320, &[a.es_lo]);
+    s.set(0xb228, &[d.es_rsrc1, d.es_rsrc2]);
+    s.set(0xb020, &[a.ps_lo, a.ps_hi, d.ps_rsrc1, d.ps_rsrc2]);
+    s.set(0xb230, &d.es_user);
+    s.set(0xb030, &d.ps_user);
+    // Colour target 0: a linear shadow (base, no DCC, linear swizzle, 2D); the guest's INFO
+    // (format, number type, round mode) and size stay.
+    s.set(0x28c60, &[a.cb_lo]);
+    s.set(0x28e40, &[a.cb_hi]);
+    s.set(0x28c94, &[0]);
+    s.set(0x28ea0, &[0]);
+    s.set(0x28c6c, &[0]);
+    s.set(0x28c74, &[0]);
+    s.set(0x28c78, &[0x448]); // CB_COLOR0_FDCC_CONTROL as RADV sets it without DCC
+    s.set(0x28ee0, &[0x0100_0000]);
+    assert_eq!(s.regs[&0x28ec0], d.cb_attrib2, "guest target size");
+    for i in 1..8 {
+        s.set(0x28c70 + 0x3c * i, &[0]); // CB_COLORi_INFO: no other targets
+    }
+    s.set(0x28040, &[0, 0]); // DB_Z_INFO, DB_STENCIL_INFO: no depth or stencil
+    for (a, want) in [(0x2843c, d.viewport[0]), (0x28444, d.viewport[2]), (0x3096c, 0x1f80_8040), (0x28b54, 0x0201_2010)] {
+        assert_eq!(s.regs.get(&a), Some(&want), "{a:#x}");
+    }
+    s.emit(ib);
+    ib.draw_auto(d.count, 1);
+    ib.w.extend_from_slice(&[pkt3(0x46, 0), 0x0000002e]); // EVENT_WRITE
+    ib.w.extend_from_slice(&[pkt3(0x49, 6), 0x8040052d, 0, 0, 0, 0, 0, 0]); // RELEASE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x58, 6), 0x00022000, 0xffffffff, 0x01ffffff, 0, 0, 0x80000000, 0x00010000]); // ACQUIRE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x42, 0), 0]); // PFP_SYNC_ME
 }
 
 /// Draw 8917 with every vertex's colour attribute 0x80402010 (8_8_8_8_UNORM: 16, 32, 64, 128 / 255),
@@ -915,7 +974,7 @@ fn gfx_des_draw_8917_colour() {
     let half = |v: f32| f16_rtz(v).to_le_bytes();
     let c = [16f32, 32.0, 64.0, 128.0].map(|x| x / 255.0);
     let want: Vec<u8> = c.iter().flat_map(|&v| half(v)).collect();
-    des_draw_8917(&"10204080".repeat(6), want.try_into().unwrap());
+    des_draw_8917(&"10204080".repeat(6), want.try_into().unwrap(), des8917_state);
 }
 
 /// f32 -> f16 rounding toward zero (normal range; what v_cvt_pk_rtz_f16_f32 gives there).
@@ -927,7 +986,7 @@ fn f16_rtz(v: f32) -> u16 {
     sign | ((exp as u16) << 10) | ((b >> 13) & 0x3ff) as u16
 }
 
-fn des_draw_8917(attr_hex: &str, inside: [u8; 8]) {
+fn des_draw_8917(attr_hex: &str, inside: [u8; 8], state: fn(&mut Ib, &TriAddrs, &Draw8917)) {
     use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
     let census = "/data/games/wt/native-session/graphics/census/des";
     let es_bin = std::env::var("DES8917_ES").unwrap_or(format!("{census}/es/3fbf65ee5974eae50e8a275c99c2b25f46d2a746019f405cb2a6b1bb14f83608/gfx1151-v6.bin"));
@@ -994,9 +1053,10 @@ fn des_draw_8917(attr_hex: &str, inside: [u8; 8]) {
     let a = TriAddrs { es_lo: (es_va >> 8) as u32, ps_lo: (ps_va >> 8) as u32, ps_hi: (ps_va >> 40) as u32 & 0xff, cb_lo: (cb >> 8) as u32, cb_hi: (cb >> 40) as u32 & 0xff };
     let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).expect("gfx queue");
     let mut ib = ib(&dev);
+    backend_amd::pm4::reemit::clear_state(&mut ib);
     preamble_gfx11(&mut ib, code.va, ring.va);
     ib.acquire_inv();
-    des8917_state(&mut ib, &a, &d);
+    state(&mut ib, &a, &d);
     let label = rt.va + w * h * bpp;
     ib.release(label, Some(1), false, true);
     let t = vm.with_bo_list(|| {}, |l| q.submit(&mut ib, &[], l)).unwrap().expect("submit");
