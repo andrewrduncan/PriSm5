@@ -103,6 +103,22 @@ pub fn early(why: &'static str) -> bool {
     false
 }
 
+/// A sampled view refused by `images::prepare_native_sample_why`, per reason and format
+/// (first 4, then powers of two).
+pub fn early_view(why: &'static str, t: &crate::gpu::desc::Tsharp) -> bool {
+    static N: Mutex<Option<std::collections::HashMap<(&'static str, u16, u32), u64>>> = Mutex::new(None);
+    let n = {
+        let mut g = N.lock();
+        let c = g.get_or_insert_with(Default::default).entry((why, t.format, t.ty)).or_insert(0);
+        *c += 1;
+        *c
+    };
+    if n <= 4 || n.is_power_of_two() {
+        crate::info!("native gfx replace: translated instead ({n}x): sampled view refused: {why} (T# {:#x} {}x{} format {} type {})", t.base, t.width, t.height, t.format, t.ty);
+    }
+    false
+}
+
 /// The CP thread's whole replacement path (flush or seal, bookkeeping, native draw and
 /// handback): its mean every 1000 replacements.
 pub fn note_path(t: Duration, queued: bool, ok: bool) {
@@ -573,12 +589,12 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     // The colour target, every sampled view and the depth target in one lease.
     let lease = unsafe {
         match (d.queued, depth_request) {
-            (Some(point), Some(z)) => images::export_draw_with_depth_queued(base, span, &d.samples, Some(z), point),
-            (Some(point), None) => images::export_draw_queued(base, span, &d.samples, point),
-            (None, Some(z)) => images::export_draw_with_depth(base, span, &d.samples, Some(z)),
-            (None, None) => images::export_draw(base, span, &d.samples),
+            (Some(point), Some(z)) => images::export_draw_with_depth_queued_why(base, span, &d.samples, Some(z), point),
+            (Some(point), None) => images::export_draw_queued_why(base, span, &d.samples, point),
+            (None, Some(z)) => images::export_draw_with_depth_why(base, span, &d.samples, Some(z)),
+            (None, None) => images::export_draw_why(base, span, &d.samples),
         }
-    }.ok_or_else(|| format!("target {i} {base:#x}: no exportable image{}{}", if d.samples.is_empty() { String::new() } else { format!(" with {} sampled views", d.samples.len()) }, if depth_request.is_some() { " with depth" } else { "" }))?;
+    }.map_err(|why| format!("target {i} {base:#x}: export refused: {why}{}{}", if d.samples.is_empty() { String::new() } else { format!(" ({} sampled views)", d.samples.len()) }, if depth_request.is_some() { " (with depth)" } else { "" }))?;
     let prepare = || -> Result<_, String> {
         if lease.extent != [w, h, 1] || lease.mips != 1 || lease.layers != 1
             || lease.vk_format != hal::vulkan::format(format)

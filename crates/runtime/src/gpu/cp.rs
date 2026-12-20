@@ -8066,13 +8066,9 @@ impl Cp {
                         for (slot, t) in d.ps.images.iter().enumerate() {
                             let Some(words) = t else { continue };
                             let t = super::desc::Tsharp::decode(words);
-                            let Some(p) = super::images::prepare_native_sample(&t, None) else {
-                                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                                if n <= 8 || n.is_power_of_two() {
-                                    crate::info!("native gfx replace: translated instead ({n}x): sampled view not preparable (T# {:#x} {}x{} format {} type {})", t.base, t.width, t.height, t.format, t.ty);
-                                }
-                                return false;
+                            let p = match super::images::prepare_native_sample_why(&t, None) {
+                                Ok(p) => p,
+                                Err(why) => return crate::native_vm::gfx_shadow::early_view(why, &t),
                             };
                             d.samples.push(p);
                             d.sample_slots.push(slot);
