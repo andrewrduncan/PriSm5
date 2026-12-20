@@ -6,8 +6,12 @@
 //! states of a list have the same registers in a group when the group's id is the same. A block or
 //! group gets a new id only when something in it was changed since the version before. (A value
 //! that changes and changes back does too: different ids do not prove different contents.)
+//!
+//! Lists are short where a queue waits often, and their states much the same: a list holds only
+//! the blocks changed since a base that it shares with the lists around it.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::ir::{Control, Marker, Memory, Node, Op, Sync};
 use crate::registers::{Bank, ControlState, Registers};
@@ -45,14 +49,86 @@ pub struct Work {
     words: u32,
 }
 
-/// Register contents in versions; id 0 of blocks and of groups is all zeros.
+/// Blocks changed since the base beyond which the next list gets a new one: every list copies
+/// them again, a new base copies every block in use once.
+const DRIFT: u32 = 16;
+
+/// A state many lists start from; id 0 of blocks and of groups is all zeros.
+struct Base {
+    blocks: Vec<[u32; BLOCK]>,
+    groups: Vec<[u32; GROUP]>,
+    /// Each bank's groups.
+    banks: [Vec<u32>; 3],
+}
+
+impl Base {
+    fn zero(groups_of: [usize; 3]) -> Self {
+        Self { blocks: vec![[0; BLOCK]], groups: vec![[0; GROUP]], banks: groups_of.map(|n| vec![0; n]) }
+    }
+
+    fn of(banks: &[Tracked; 3]) -> Self {
+        let mut base = Self::zero([0, 1, 2].map(|k| banks[k].words.len() / GROUP_WORDS));
+        for (bank, groups) in banks.iter().zip(&mut base.banks) {
+            for (g, id) in groups.iter_mut().enumerate() {
+                let mut group = [0; GROUP];
+                for (b, block) in group.iter_mut().enumerate() {
+                    let at = g * GROUP + b;
+                    if bank.used[at / 64] & (1 << (at % 64)) != 0 {
+                        *block = base.blocks.len() as u32;
+                        base.blocks.push(bank.words[at * BLOCK..][..BLOCK].try_into().unwrap());
+                    }
+                }
+                if group != [0; GROUP] {
+                    *id = base.groups.len() as u32;
+                    base.groups.push(group);
+                }
+            }
+        }
+        base
+    }
+
+    fn bytes(&self) -> usize {
+        size_of_val(&self.blocks[..]) + size_of_val(&self.groups[..])
+    }
+}
+
+/// Register contents in versions. Ids of blocks and groups go on from the base's.
 struct Arena {
+    base: Arc<Base>,
+    /// The first list on its base (whose bytes it counts).
+    first_on_base: bool,
     blocks: Vec<[u32; BLOCK]>,
     groups: Vec<[u32; GROUP]>,
     roots: Vec<u32>,
     versions: Vec<Version>,
     deferred: Vec<Deferred>,
     groups_of: [usize; 3],
+}
+
+impl Arena {
+    #[inline]
+    fn block(&self, id: u32) -> &[u32; BLOCK] {
+        let id = id as usize;
+        self.base.blocks.get(id).unwrap_or_else(|| &self.blocks[id - self.base.blocks.len()])
+    }
+
+    #[inline]
+    fn group(&self, id: u32) -> &[u32; GROUP] {
+        let id = id as usize;
+        self.base.groups.get(id).unwrap_or_else(|| &self.groups[id - self.base.groups.len()])
+    }
+
+    #[inline]
+    fn add_block(&mut self, words: &[u32]) -> u32 {
+        self.blocks.push(words.try_into().unwrap());
+        (self.base.blocks.len() + self.blocks.len()) as u32 - 1
+    }
+
+    #[inline]
+    fn add_group(&mut self, group: [u32; GROUP]) -> u32 {
+        self.groups.push(group);
+        (self.base.groups.len() + self.groups.len()) as u32 - 1
+    }
 }
 
 pub struct WorkList {
@@ -63,15 +139,15 @@ pub struct WorkList {
 }
 
 impl WorkList {
-    fn new(groups_of: [usize; 3]) -> Self {
-        let arena = Arena { blocks: vec![[0; BLOCK]], groups: vec![[0; GROUP]], roots: Vec::new(), versions: Vec::new(), deferred: Vec::new(), groups_of };
+    fn new(groups_of: [usize; 3], base: Arc<Base>) -> Self {
+        let arena = Arena { base, first_on_base: false, blocks: Vec::new(), groups: Vec::new(), roots: Vec::new(), versions: Vec::new(), deferred: Vec::new(), groups_of };
         Self { arena, work: Vec::new(), words: Vec::new(), runs: Vec::new() }
     }
 
     /// Emptied, its allocations kept, to be handed back to a builder.
     pub fn recycle(mut self) -> Self {
-        self.arena.blocks.truncate(1);
-        self.arena.groups.truncate(1);
+        self.arena.blocks.clear();
+        self.arena.groups.clear();
         self.arena.roots.clear();
         self.arena.versions.clear();
         self.arena.deferred.clear();
@@ -107,8 +183,8 @@ impl WorkList {
     #[inline]
     pub fn register(&self, state: StateId, bank: Bank, index: usize) -> u32 {
         let Some(group) = self.group(state, bank, index / GROUP_WORDS) else { return 0 };
-        let block = self.arena.groups[group as usize][index / BLOCK % GROUP];
-        self.arena.blocks[block as usize][index % BLOCK]
+        let block = self.arena.group(group)[index / BLOCK % GROUP];
+        self.arena.block(block)[index % BLOCK]
     }
 
     /// The id of a group's contents; None past the bank's end.
@@ -133,7 +209,7 @@ impl WorkList {
         (first / GROUP..=last / GROUP).all(|g| {
             let (Some(x), Some(y)) = (self.group(a, bank, g), self.group(b, bank, g)) else { return true };
             let blocks = first.max(g * GROUP) - g * GROUP..=last.min(g * GROUP + GROUP - 1) - g * GROUP;
-            x == y || self.arena.groups[x as usize][blocks.clone()] == self.arena.groups[y as usize][blocks]
+            x == y || self.arena.group(x)[blocks.clone()] == self.arena.group(y)[blocks]
         })
     }
 
@@ -141,10 +217,10 @@ impl WorkList {
     /// value here and there.
     pub fn first_mismatch(&self, state: StateId, bank: Bank, words: &[u32]) -> Option<(usize, u32, u32)> {
         for g in 0.. {
-            let blocks = &self.arena.groups[self.group(state, bank, g)? as usize];
+            let blocks = self.arena.group(self.group(state, bank, g)?);
             for (b, &block) in blocks.iter().enumerate() {
                 let at = g * GROUP_WORDS + b * BLOCK;
-                let ours = &self.arena.blocks[block as usize];
+                let ours = self.arena.block(block);
                 if words.get(at..at + BLOCK) == Some(&ours[..]) {
                     continue;
                 }
@@ -174,10 +250,11 @@ impl WorkList {
         (v.len(), [0, 1, 2].map(|k| v.windows(2).filter(|w| w[0].roots[k] != w[1].roots[k]).count()))
     }
 
-    /// Bytes the list holds (its size, not its capacity).
+    /// Bytes the list holds (its size, not its capacity); a base's count for the first list on it.
     pub fn bytes(&self) -> usize {
         let a = &self.arena;
-        size_of_val(&a.blocks[..]) + size_of_val(&a.groups[..]) + size_of_val(&a.roots[..]) + size_of_val(&a.versions[..]) + size_of_val(&a.deferred[..]) + size_of_val(&self.work[..]) + size_of_val(&self.words[..]) + size_of_val(&self.runs[..])
+        let base = if a.first_on_base { a.base.bytes() } else { 0 };
+        base + size_of_val(&a.blocks[..]) + size_of_val(&a.groups[..]) + size_of_val(&a.roots[..]) + size_of_val(&a.versions[..]) + size_of_val(&a.deferred[..]) + size_of_val(&self.work[..]) + size_of_val(&self.words[..]) + size_of_val(&self.runs[..])
     }
 }
 
@@ -203,13 +280,15 @@ struct Tracked {
     /// Whole contents were put in since the last version: blocks marked changed may be as they were.
     replaced: bool,
     used: Vec<u64>,
+    /// Blocks changed since the base.
+    drifted: Vec<u64>,
 }
 
 impl Tracked {
     fn new(len: usize) -> Self {
         let blocks = len.div_ceil(GROUP_WORDS) * GROUP;
         let mask = vec![0; blocks.div_ceil(64)];
-        Self { words: vec![0; blocks * BLOCK], len, changed: mask.clone(), dirty: false, replaced: false, used: mask }
+        Self { words: vec![0; blocks * BLOCK], len, changed: mask.clone(), dirty: false, replaced: false, used: mask.clone(), drifted: mask }
     }
 
     #[inline]
@@ -324,7 +403,7 @@ impl Builder {
         let groups = [0, 1, 2].map(|k| vec![0; banks[k].words.len() / GROUP_WORDS]);
         let groups_of = [0, 1, 2].map(|k| groups[k].len());
         let registers = TrackedRegisters { banks, control: ControlState::default() };
-        Self { state: GuestState::over(registers, defaults), list: WorkList::new(groups_of), groups, pending: Vec::new(), pending_changed: false, in_run: false }
+        Self { state: GuestState::over(registers, defaults), list: WorkList::new(groups_of, Arc::new(Base::zero(groups_of))), groups, pending: Vec::new(), pending_changed: false, in_run: false }
     }
 
     /// The state before the next packet. A register an earlier indirect draw is to write reads as
@@ -437,13 +516,14 @@ impl Builder {
             let replaced = std::mem::take(&mut bank.replaced);
             for w in 0..bank.changed.len() {
                 let mut bits = std::mem::take(&mut bank.changed[w]);
+                bank.drifted[w] |= bits;
                 while bits != 0 {
                     // The changed blocks of one group at a time.
                     let g = (w * 64 + bits.trailing_zeros() as usize) / GROUP;
                     let first = g * GROUP - w * 64;
                     let mut in_group = (bits >> first) as u16;
                     bits &= !(0xffff << first);
-                    let mut group = a.groups[groups[g] as usize];
+                    let mut group = *a.group(groups[g]);
                     let before = group;
                     while in_group != 0 {
                         let b = in_group.trailing_zeros() as usize;
@@ -451,14 +531,12 @@ impl Builder {
                         let words = &bank.words[(g * GROUP + b) * BLOCK..][..BLOCK];
                         // (A bank cleared and set again is mostly as it was: those blocks stay
                         // shared. After single writes the comparison costs more than it saves.)
-                        if !replaced || a.blocks[group[b] as usize] != *words {
-                            group[b] = a.blocks.len() as u32;
-                            a.blocks.push(words.try_into().unwrap());
+                        if !replaced || a.block(group[b]) != words {
+                            group[b] = a.add_block(words);
                         }
                     }
                     if group != before {
-                        groups[g] = a.groups.len() as u32;
-                        a.groups.push(group);
+                        groups[g] = a.add_group(group);
                         moved = true;
                     }
                 }
@@ -491,13 +569,38 @@ impl Builder {
     /// the registers its draws are still to write: the next list does not know them, so whoever
     /// seals the list hands their values in (`load`) before pushing more work.
     pub fn take(&mut self, into: Option<WorkList>) -> (WorkList, Vec<Deferred>) {
-        let next = into.filter(|l| l.arena.groups_of == self.list.arena.groups_of).map_or_else(|| WorkList::new(self.list.arena.groups_of), WorkList::recycle);
-        for (bank, groups) in self.state.registers.banks.iter_mut().zip(&mut self.groups) {
-            bank.changed.copy_from_slice(&bank.used);
+        let banks = &mut self.state.registers.banks;
+        let mut base = self.list.arena.base.clone();
+        // (What changed after the last work too: no version took it yet.)
+        let drift: u32 = banks.iter().flat_map(|b| b.drifted.iter().zip(&b.changed)).map(|(d, c)| (d | c).count_ones()).sum();
+        let renew = drift > DRIFT;
+        if renew {
+            base = Arc::new(Base::of(banks));
+        }
+        for (k, bank) in banks.iter_mut().enumerate() {
+            if renew {
+                bank.drifted.fill(0);
+                bank.changed.fill(0);
+            } else {
+                // (The next list's first version takes these again.)
+                for (c, d) in bank.changed.iter_mut().zip(&bank.drifted) {
+                    *c |= d;
+                }
+            }
             bank.dirty = true;
             bank.replaced = true;
-            groups.fill(0);
+            self.groups[k].copy_from_slice(&base.banks[k]);
         }
+        let groups_of = self.list.arena.groups_of;
+        let mut next = match into.filter(|l| l.arena.groups_of == groups_of) {
+            Some(l) => {
+                let mut l = l.recycle();
+                l.arena.base = base;
+                l
+            }
+            None => WorkList::new(groups_of, base),
+        };
+        next.arena.first_on_base = renew;
         self.pending_changed = false;
         self.in_run = false;
         (std::mem::replace(&mut self.list, next), std::mem::take(&mut self.pending))
@@ -648,6 +751,65 @@ mod tests {
         assert_eq!(push(&[event, pop]), []);
     }
 
+    /// Many short lists, over their shared bases and the renewals of them: each state as a plain
+    /// register file followed beside them has it, read after all were built.
+    #[test]
+    fn short_lists_hold_their_states_over_shared_bases() {
+        let mut b = builder();
+        let mut plain = GuestState::new(SIZES[0], SIZES[1], SIZES[2], &DEFAULTS);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 24) as u32 % n
+        };
+        let (mut lists, mut bases, mut spare) = (Vec::new(), 0, None);
+        for round in 0..400 {
+            let mut states = Vec::new();
+            for _ in 0..next(6) {
+                for _ in 0..next(4) {
+                    let k = next(3) as usize;
+                    // (A few registers changed over and over, others once in a while.)
+                    let first = if next(4) == 0 { next(SIZES[k] as u32) } else { next(40) };
+                    let (value, n) = (next(3), 1 + next(5));
+                    let node = match next(40) {
+                        0 => node(Op::State(State::Context(ContextStack::Clear))),
+                        1 => node(Op::State(State::ResetShader)),
+                        _ => set(BANKS[k], first, n),
+                    };
+                    b.push(node, &|_| value).unwrap();
+                    let Op::State(state) = node.op else { unreachable!() };
+                    assert!(plain.apply(&state, &|_| value));
+                }
+                b.push(draw(), &|_| 0).unwrap();
+                states.push(BANKS.map(|bank| (0..SIZES[bank.index()]).map(|i| plain.registers.read(bank, i)).collect::<Vec<_>>()));
+            }
+            let (l, _) = b.take(spare.take());
+            bases += usize::from(l.arena.first_on_base);
+            assert_eq!(l.work().len(), states.len());
+            // (Half are kept until the end, half checked at once and their allocations used again.)
+            if round % 2 == 0 {
+                lists.push((l, states));
+            } else {
+                check(&l, &states);
+                spare = Some(l);
+            }
+        }
+        for (l, states) in &lists {
+            check(l, states);
+        }
+        assert!(bases > 5 && bases < 200, "{bases} bases");
+
+        fn check(l: &WorkList, states: &[[Vec<u32>; 3]]) {
+            for (w, banks) in l.work().iter().zip(states) {
+                for (bank, words) in BANKS.iter().zip(banks) {
+                    assert_eq!(l.first_mismatch(w.state, *bank, words), None);
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_list_can_be_handed_to_another_thread() {
         fn send<T: Send>() {}
@@ -767,6 +929,38 @@ mod tests {
             spare = Some(l);
         }
         println!("mixed: {:.1} ns and {} bytes a node; a node {} bytes, a version {}", best as f64 / f64::from(n), bytes / n as usize, size_of::<Work>(), size_of::<Version>());
+    }
+
+    /// The cost where a list ends every 19 nodes (Demon's Souls', sealed at its waits), with 70
+    /// blocks in use.
+    #[test]
+    #[ignore = "a timing, run by hand in release"]
+    fn short_list_cost() {
+        let mut b = builder();
+        for k in 0..70 {
+            b.write(if k < 20 { Bank::Shader } else { Bank::Context }, (k * 32) % 0x780, k + 1);
+        }
+        let (mut spare, mut bytes, mut best) = (None, 0, u128::MAX);
+        for r in 0..500u32 {
+            let t = std::time::Instant::now();
+            for list in 0..200u32 {
+                for i in 0..19 {
+                    let v = i + r + list;
+                    if i % 5 == 0 || i % 5 == 2 {
+                        b.push(set(Bank::Shader, 0xcc + (v % 3) * 0x40, 6), &|k| v + k as u32).unwrap();
+                    }
+                    if i % 15 == 0 {
+                        b.push(set(Bank::Context, 0x200 + v % 256, 4), &|k| v + k as u32).unwrap();
+                    }
+                    b.push(draw(), &|_| 0).unwrap();
+                }
+                let (l, _) = b.take(spare.take());
+                bytes = l.bytes();
+                spare = Some(l);
+            }
+            best = best.min(t.elapsed().as_nanos());
+        }
+        println!("short: {:.1} ns and {} bytes a node", best as f64 / 3800.0, bytes / 19);
     }
 
     /// The cost of a version: one user-data block changed a draw, the context every eighth.
