@@ -103,6 +103,135 @@ const QUIET: Duration = Duration::from_secs(5);
 /// before it passes.
 const WAIT_LIMIT: Duration = Duration::from_secs(2);
 
+/// Canonical FNV-1a digest of recorded fields. Every variable-length field has a
+/// length prefix; integer fields have an explicit width and byte order.
+pub(super) struct Digest(u64);
+
+impl Digest {
+    pub(super) fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+
+    pub(super) fn u32(&mut self, value: u32) {
+        self.update(&value.to_le_bytes());
+    }
+
+    pub(super) fn u64(&mut self, value: u64) {
+        self.update(&value.to_le_bytes());
+    }
+
+    pub(super) fn bytes(&mut self, bytes: &[u8]) {
+        self.u64(bytes.len() as u64);
+        self.update(bytes);
+    }
+
+    pub(super) fn words(&mut self, words: &[u32]) {
+        self.u64(words.len() as u64);
+        for &word in words {
+            self.u32(word);
+        }
+    }
+
+    pub(super) fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+fn digest_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HAL_DIGEST").ok().as_deref() == Some("1"))
+}
+
+/// Start register snapshots, keyed by queue ID. Save(0) is queued before the
+/// recorded title submissions; all snapshots have arrived by quiesce().
+static INPUT_REGS: Mutex<std::collections::BTreeMap<u32, u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+pub(super) fn input_regs(queue: u32, state: &super::cp::ChunkState) {
+    if digest_enabled() {
+        INPUT_REGS.lock().insert(queue, state.replay_digest());
+    }
+}
+
+type Submission = (u32, Vec<(u64, u32)>, Vec<Vec<u8>>);
+
+/// Fingerprint the portion of the input that the current replay actually
+/// restores. Independent queues may arrive in different order; retain the
+/// order within each queue. The order of CP memory restores is significant.
+fn input_fingerprint(
+    frame: &[Submission],
+    before: &[(u64, Vec<u8>)],
+    regs: &std::collections::BTreeMap<u32, u64>,
+) -> u64 {
+    let mut digest = Digest::new();
+    digest.bytes(b"replay-input-v1");
+    let mut queues = std::collections::BTreeMap::<u32, Vec<&Submission>>::new();
+    for submission in frame {
+        queues.entry(submission.0).or_default().push(submission);
+    }
+    digest.u64(queues.len() as u64);
+    for (queue, submissions) in queues {
+        digest.u32(queue);
+        digest.u64(submissions.len() as u64);
+        for (_, bufs, copies) in submissions {
+            digest.u64(bufs.len() as u64);
+            for (&(addr, size), bytes) in bufs.iter().zip(copies) {
+                digest.u64(addr);
+                digest.u32(size);
+                digest.bytes(bytes);
+            }
+        }
+    }
+    digest.u64(before.len() as u64);
+    for (addr, bytes) in before {
+        digest.u64(*addr);
+        digest.bytes(bytes);
+    }
+    digest.u64(regs.len() as u64);
+    for (queue, state) in regs {
+        digest.u32(*queue);
+        digest.u64(*state);
+    }
+    digest.finish()
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+
+    #[test]
+    fn replay_input_fingerprint_preserves_order_within_queue() {
+        let a = (1, vec![(0x1000, 1)], vec![vec![1, 0, 0, 0]]);
+        let b = (2, vec![(0x2000, 1)], vec![vec![2, 0, 0, 0]]);
+        let c = (1, vec![(0x3000, 1)], vec![vec![3, 0, 0, 0]]);
+        let regs = std::collections::BTreeMap::from([(1, 42), (2, 7)]);
+        let writes = vec![(0x4000, vec![4])];
+        let first = input_fingerprint(&[a.clone(), b.clone(), c.clone()], &writes, &regs);
+        assert_eq!(
+            first,
+            input_fingerprint(&[b.clone(), a.clone(), c.clone()], &writes, &regs)
+        );
+        assert_ne!(
+            first,
+            input_fingerprint(&[c.clone(), b.clone(), a.clone()], &writes, &regs)
+        );
+        let mut changed = c.clone();
+        changed.2[0][0] = 9;
+        assert_ne!(first, input_fingerprint(&[a.clone(), b.clone(), changed], &writes, &regs));
+        assert_ne!(first, input_fingerprint(&[a.clone(), b.clone(), c.clone()], &[], &regs));
+        assert_ne!(
+            first,
+            input_fingerprint(&[a, b, c], &writes, &std::collections::BTreeMap::new())
+        );
+    }
+}
+
 /// Whether replay iterations are running: the command processors skip
 /// flips, display-buffer waits and EOP interrupts.
 pub fn replaying() -> bool {
@@ -418,6 +547,9 @@ fn record() -> bool {
             set_phase(Phase::Armed);
             continue;
         }
+        if digest_enabled() {
+            INPUT_REGS.lock().clear();
+        }
         to_queues(Ctl::Save(0));
         {
             let mut g = BEFORE.lock();
@@ -452,6 +584,19 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
     }
     let frame = ST.lock().frame.clone();
     let before = std::mem::take(&mut BEFORE.lock().0);
+    if digest_enabled() {
+        let regs = INPUT_REGS.lock();
+        let missing = frame.iter().filter(|(_, bufs, copies)| {
+            bufs.len() != copies.len()
+                || bufs.iter().zip(copies).any(|((_, size), bytes)| bytes.len() as u64 != u64::from(*size) * 4)
+        }).count();
+        crate::info!(
+            "replay input digest v1: {:016x}; {} saved register states, {missing} submissions with missing buffer bytes, {} unrestored large CP writes; coverage partial (top-level PM4 and saved state)",
+            input_fingerprint(&frame, &before, &regs),
+            regs.len(),
+            UNRESTORED.load(Ordering::Relaxed)
+        );
+    }
     let end: Vec<(u64, Vec<u8>)> = before.iter().map(|(a, b)| (*a, read(*a, b.len()))).collect();
     let bufs_rec = buffers(&frame, false);
     let bufs_end = buffers(&frame, true);

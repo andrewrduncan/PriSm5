@@ -605,6 +605,25 @@ pub struct ChunkState {
     dispatch_indirect_base: u64,
 }
 
+impl ChunkState {
+    /// Stable fingerprint of exactly the register state replay saves and restores.
+    pub(super) fn replay_digest(&self) -> u64 {
+        let mut digest = super::replay::Digest::new();
+        // Chunk snapshots can trim the known-zero tail to the current high-water
+        // mark. Trim trailing zero words here to canonicalize both forms.
+        for regs in [&self.regs.ctx, &self.regs.sh, &self.regs.uc] {
+            let used = regs.iter().rposition(|&word| word != 0).map_or(0, |i| i + 1);
+            digest.words(&regs[..used]);
+        }
+        digest.u64(self.index_base);
+        digest.u32(self.index_count);
+        digest.u32(self.num_instances);
+        digest.u64(self.draw_indirect_base);
+        digest.u64(self.dispatch_indirect_base);
+        digest.finish()
+    }
+}
+
 /// A parallel run in progress: chunk i + 1 starts at `starts[i]` and is
 /// chunk i of `run` (the workers'); it ends where the next starts (the last
 /// at `end`). `next`: the chunk to collect next.
