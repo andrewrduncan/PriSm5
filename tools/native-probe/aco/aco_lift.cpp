@@ -1010,18 +1010,35 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             skip_params = &line;
             continue;
          }
-         if (!line.labels.empty() || line.mn.rfind("v_",0)!=0 || line.mn.rfind("v_cmpx",0)==0 || line.ops.empty())
+         if (!line.labels.empty())
+            die("attribute export tail contains control flow or EXEC changes");
+         // Captured NGG tails also finish read-only scalar/global loads and
+         // their waits between position and parameter exports. These cannot
+         // change EXEC. Scalar mask operations may define VCC or SCC, whose
+         // values are unaffected by moving a position export. Restrict the
+         // scalar destinations to ordinary SGPRs and VCC; never accept EXEC,
+         // M0, trap registers, or an unrecognized scalar operation.
+         if (line.mn == "s_waitcnt" || line.mn == "s_waitcnt_vscnt" || line.mn == "s_nop")
+            continue;
+         bool scalar_load = line.mn.rfind("s_load_dword", 0) == 0 ||
+                            line.mn.rfind("s_buffer_load_dword", 0) == 0;
+         bool scalar_mask = line.mn == "s_and_b64";
+         bool global_load = line.mn.rfind("global_load_", 0) == 0;
+         bool valu = line.mn.rfind("v_", 0) == 0 && line.mn.rfind("v_cmpx", 0) != 0;
+         if (!(scalar_load || scalar_mask || global_load || valu) || line.ops.empty())
             die("attribute export tail contains control flow or EXEC changes");
          RegTok def;
          if (!parse_reg(line.ops[0], &def))
             die("attribute export tail has an unproved definition");
          if (!def.vgpr) {
-            // Non-X VALU compares only set the named scalar condition mask.
-            // They do not change EXEC or any position VGPR.
-            if (line.mn.rfind("v_cmp", 0) != 0 || def.reg == exec)
+            bool scalar_condition = valu && line.mn.rfind("v_cmp", 0) == 0;
+            if (!(scalar_condition || scalar_load || scalar_mask) ||
+                def.reg.reg() + def.dwords > vcc.reg() + 2)
                die("attribute export tail has an unproved scalar definition");
             continue;
          }
+         if (scalar_load || scalar_mask || def.reg.reg() + def.dwords > 512)
+            die("attribute export tail has an unproved vector definition");
          for (unsigned i=def.reg.reg()-256; i<def.reg.reg()-256+def.dwords; ++i)
             if (position_regs[i]) overwritten_position_regs[i] = true;
       }
