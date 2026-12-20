@@ -803,12 +803,22 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       std::vector<Line> lowered;
       for (const Line& line : code) {
          if (line.mn.rfind("v_interp_", 0) != 0) { lowered.push_back(line); continue; }
-         if (line.ops.size() != 3 || !line.mods.empty())
+         bool p1_half = line.mn == "v_interp_p1ll_f16";
+         bool p2_half = line.mn == "v_interp_p2_f16";
+         bool high = false, clamp = false;
+         int dst_half = -1;
+         for (const auto& mod : line.mods) {
+            if ((p1_half || p2_half) && mod == "high") high = true;
+            else if (p2_half && mod == "clamp") clamp = true;
+            else if (p2_half && (mod == "dst_half:0" || mod == "dst_half:1")) dst_half = mod.back() - '0';
+            else die("unsupported interpolation modifier " + mod);
+         }
+         if (line.ops.size() != (p2_half ? 4u : 3u) || (p2_half && dst_half < 0))
             die("unsupported interpolation form " + line.mn);
          bool mov = line.mn.rfind("v_interp_mov_f32", 0) == 0;
          bool p1 = line.mn.rfind("v_interp_p1_f32", 0) == 0;
          bool p2 = line.mn.rfind("v_interp_p2_f32", 0) == 0;
-         if (!mov && !p1 && !p2)
+         if (!mov && !p1 && !p2 && !p1_half && !p2_half)
             die("unsupported interpolation type " + line.mn);
          auto emit = [&](std::string mn, std::vector<std::string> ops, std::vector<std::string> mods = {}) {
             lowered.push_back(Line{{}, std::move(mn), std::move(ops), std::move(mods)});
@@ -823,12 +833,23 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             if (vertex == 3) die("unknown interpolation vertex " + line.ops[1]);
             std::string v = std::to_string(vertex);
             emit("v_mov_b32_dpp", {result, param}, {"quad_perm:["+v+","+v+","+v+","+v+"]", "row_mask:0xf", "bank_mask:0xf"});
+         } else if (p1_half || p2_half) {
+            std::vector<std::string> mods;
+            if (high) mods.push_back(p1_half ? "op_sel:[1,0,1,0]" : "op_sel:[1,0,0,0]");
+            if (clamp) mods.push_back("clamp");
+            emit(p1_half ? "v_interp_p10_f16_f32_inreg" : "v_interp_p2_f16_f32_inreg",
+                 {result, param, line.ops[1], p1_half ? param : line.ops[3]}, std::move(mods));
          } else {
             emit(p1 ? "v_interp_p10_f32_inreg" : "v_interp_p2_f32_inreg",
                  {result, param, line.ops[1], p1 ? param : line.ops[0]});
          }
          emit("s_mov_" + bits, {exec_name, saved_exec});
-         emit("v_mov_b32_e32", {line.ops[0], result});
+         if (p2_half) {
+            if (dst_half) emit("v_lshlrev_b32_e64", {result, "16", result});
+            emit("v_bfi_b32", {line.ops[0], dst_half ? "0xffff0000" : "0xffff", result, line.ops[0]});
+         } else {
+            emit("v_mov_b32_e32", {line.ops[0], result});
+         }
          emit("s_cmp_lg_u32", {saved_scc, "0"});
          lowered[first].labels = line.labels;
       }
@@ -876,13 +897,15 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       std::vector<Line> positions;
       std::array<bool, 256> position_regs{};
       bool in_export_tail = false;
+      const Line* skip_params = nullptr;
+      const std::string position_label = "native_attr_position";
       // GFX11 attribute-ring wait bug: finish attribute stores before the
       // position export. Move only a provably straight-line export tail;
       // any redefinition of a position source or EXEC change is refused.
       for (const Line& line : code) {
          std::string target = export_target(line);
          if (target.rfind("pos", 0) == 0) {
-            if (line.ops.size()!=4 || !line.labels.empty()) die("position export tail has an entry label");
+            if (line.ops.size()!=4 || !line.labels.empty() || skip_params) die("position export tail has an entry label or bypass");
             in_export_tail = true;
             std::istringstream first(line.ops[0]); std::string name, arg; first >> name >> arg;
             std::array<std::string,4> names={arg,line.ops[1],line.ops[2],line.ops[3]};
@@ -903,6 +926,15 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             continue;
          }
          if (!in_export_tail || line.mn=="s_endpgm") continue;
+         // A scalar branch may skip the remaining parameter stores but must
+         // still execute the position exports moved below them. Redirect only
+         // this branch; earlier whole-tail bypasses retain the terminal label.
+         if (!skip_params && line.labels.empty() && line.ops.size() == 1 &&
+             (line.mn == "s_cbranch_scc0" || line.mn == "s_cbranch_scc1") &&
+             std::find(code.back().labels.begin(), code.back().labels.end(), line.ops[0]) != code.back().labels.end()) {
+            skip_params = &line;
+            continue;
+         }
          if (!line.labels.empty() || line.mn.rfind("v_",0)!=0 || line.mn.rfind("v_cmpx",0)==0 || line.ops.empty())
             die("attribute export tail contains control flow or EXEC changes");
          RegTok def;
@@ -947,10 +979,16 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
             emit("buffer_store_dwordx4", {data,index,resource,offset}, {"idxen","offset:"+std::to_string(slot*16),"glc"});
             continue;
          }
+         if (&line == skip_params) {
+            lowered.push_back(line);
+            lowered.back().ops[0] = position_label;
+            continue;
+         }
          if (line.mn=="s_endpgm") {
             // Preserve labels on END_PGM itself: earlier branches which
             // skipped the guest export tail must skip the moved tail too.
             emit("s_attr_ring_wait", {});
+            if (skip_params) lowered.back().labels.push_back(position_label);
             lowered.insert(lowered.end(),positions.begin(),positions.end());
          }
          lowered.push_back(line);
