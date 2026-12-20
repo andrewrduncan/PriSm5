@@ -17,7 +17,7 @@
 //! breakdown of 2026-12-20: ~2,200 loads a run, 11.6 ms each in game). Each run writes the
 //! names it loads, in order (`order.new`, `order.lst` at the next start); the next run's
 //! `trcache-preload` threads decode them in that order from startup on, keeping at most
-//! `DS_TRCACHE_PRELOAD_MB` (512) decoded and not yet taken, and [`load`] takes a decoded one
+//! `DS_TRCACHE_PRELOAD_MB` (256) decoded and not yet taken, and [`load`] takes a decoded one
 //! in microseconds. `DS_TRCACHE_PRELOAD=0`: off.
 
 use parking_lot::{Condvar, Mutex};
@@ -110,13 +110,13 @@ static TAKEN: Condvar = Condvar::new();
 /// This run's loads in order, appended to `order.new`.
 static ORDER: Mutex<Option<std::fs::File>> = Mutex::new(None);
 /// [decoded ahead, taken from those, their decode ns, names in last run's list].
-static AHEAD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static DECODED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn preload_mb() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| match std::env::var("DS_TRCACHE_PRELOAD").ok().as_deref() {
         Some("0") => 0,
-        _ => std::env::var("DS_TRCACHE_PRELOAD_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(512),
+        _ => std::env::var("DS_TRCACHE_PRELOAD_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(256),
     })
 }
 
@@ -149,7 +149,7 @@ fn preload(dir: &std::path::Path) {
     // (A name once: a list may repeat one a run loaded for two programs.)
     let mut seen = std::collections::HashSet::new();
     let list: std::sync::Arc<Vec<String>> = std::sync::Arc::new(list.into_iter().filter(|n| seen.insert(n.clone())).collect());
-    AHEAD[3].store(list.len() as u64, Ordering::Relaxed);
+    DECODED[3].store(list.len() as u64, Ordering::Relaxed);
     if list.is_empty() {
         return;
     }
@@ -173,7 +173,8 @@ fn preload(dir: &std::path::Path) {
                 }
                 let Some((plan_key, spec_hash)) = keys_of(name) else { continue };
                 let t0 = std::time::Instant::now();
-                let Ok(z) = std::fs::read(dir.join(name)) else { continue };
+                // (The bytes the read-ahead holds, `read_file`, else the file.)
+                let Ok(z) = read_file(&dir.join(name)) else { continue };
                 let Some(out) = miniz_oxide::inflate::decompress_to_vec(&z).ok().and_then(|b| decode(&b, plan_key, spec_hash)) else { continue };
                 let size = out.spirv.len() * 4;
                 let mut r = READY.lock();
@@ -181,8 +182,8 @@ fn preload(dir: &std::path::Path) {
                 if !r.used.contains(name) {
                     r.bytes += size;
                     r.map.insert(name.clone(), out);
-                    AHEAD[0].fetch_add(1, Ordering::Relaxed);
-                    AHEAD[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    DECODED[0].fetch_add(1, Ordering::Relaxed);
+                    DECODED[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
             }
         });
@@ -205,6 +206,21 @@ fn take_ahead(name: &str) -> Option<Output> {
     Some(out)
 }
 
+/// Whether a load or the decoding ahead has had the store file `p` already (the read-ahead
+/// then does not hold its bytes).
+fn had(p: &std::path::Path) -> bool {
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else { return false };
+    READY.lock().as_ref().is_some_and(|r| r.used.contains(name) || r.map.contains_key(name))
+}
+
+/// Whether this translator's store was made in this session (a translator of another source
+/// hash made the earlier ones: every program is translated again).
+static FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn fresh() -> bool {
+    FRESH.load(Ordering::Relaxed)
+}
+
 /// Where the store lives (set once at startup; none: translations are not
 /// kept). Removes the stores of other translator hashes in the background.
 pub fn set_dir(base: PathBuf) {
@@ -217,6 +233,7 @@ pub fn set_dir(base: PathBuf) {
         return;
     }
     let dir = base.join(rdna::SOURCE_HASH);
+    FRESH.store(!dir.exists(), Ordering::Relaxed);
     if std::fs::create_dir_all(&dir).is_err() || DIR.set(dir.clone()).is_err() {
         return;
     }
@@ -262,16 +279,34 @@ fn warm(dir: &std::path::Path) {
     if std::env::var("DS_TRCACHE_WARM").ok().as_deref() == Some("0") {
         return;
     }
-    read_ahead("translation store", dir, &["tr"], 1 << 30);
+    read_ahead("translation store", dir, &["tr"], 768 << 20);
 }
 
-/// Reads the files of `dir` with one of the extensions `exts` once, so that a session's loads
-/// find them in the page cache: those used last (modified last: the stores touch a file when
+/// Files read ahead (`read_ahead`) and not used yet, by path, with the bytes they hold.
+static AHEAD: Mutex<Option<std::collections::HashMap<PathBuf, Vec<u8>>>> = Mutex::new(None);
+/// [loads served from `AHEAD`, bytes held now].
+pub static AHEAD_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The bytes of a file the read-ahead holds (given up: a file is used once a session), else
+/// the file read now.
+pub fn read_file(p: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    if let Some(b) = AHEAD.lock().as_mut().and_then(|m| m.remove(p)) {
+        AHEAD_STATS[0].fetch_add(1, Ordering::Relaxed);
+        AHEAD_STATS[1].fetch_sub(b.len() as u64, Ordering::Relaxed);
+        return Ok(b);
+    }
+    std::fs::read(p)
+}
+
+/// Reads the files of `dir` with one of the extensions `exts` and holds their bytes until a load
+/// takes them (`read_file`): those used last (modified last: the stores touch a file when
 /// they use it) up to `budget` bytes, in the order they were last used (a session's first uses
 /// first), by several threads at once (one reader at a time left the disk mostly idle: 14.5 MB/s
 /// for files of ~95 KB on the rig). Small files read cold one at a time made GTA VI's
 /// translation loads 11.6 ms and its pipeline-binary loads 14.2 ms each in its first cutscenes
-/// (fb1, 2026-12-20).
+/// (fb1, 2026-12-20). Not the page cache: there a file read once was gone again by the scene
+/// that needed it, the title's streaming having gone through it (sp3: 2,900 read ahead, still
+/// 9.1 ms of each load's 10.4 reading the file).
 pub fn read_ahead(what: &str, dir: &std::path::Path, exts: &[&str], budget: u64) {
     let t = std::time::Instant::now();
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = std::fs::read_dir(dir)
@@ -300,18 +335,17 @@ pub fn read_ahead(what: &str, dir: &std::path::Path, exts: &[&str], budget: u64)
         for k in 0..8 {
             let (files, next, bytes) = (&files, &next, &bytes);
             let _ = std::thread::Builder::new().name(format!("readahead{k}")).spawn_scoped(sc, move || {
-                use std::io::Read;
-                let mut buf = vec![0u8; 1 << 20];
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(f) = files.get(i) else { break };
-                    if let Ok(mut h) = std::fs::File::open(&f.2) {
-                        while let Ok(n) = h.read(&mut buf) {
-                            if n == 0 {
-                                break;
-                            }
-                            bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        }
+                    // (One decoded ahead or loaded meanwhile: its bytes would be held for nobody.)
+                    if had(&f.2) {
+                        continue;
+                    }
+                    if let Ok(b) = std::fs::read(&f.2) {
+                        bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
+                        AHEAD_STATS[1].fetch_add(b.len() as u64, Ordering::Relaxed);
+                        AHEAD.lock().get_or_insert_with(Default::default).insert(f.2.clone(), b);
                     }
                 }
             });
@@ -365,10 +399,10 @@ pub fn load(plan_key: u64, spec_hash: u64) -> Option<Output> {
     if let Some(out) = p.file_name().and_then(|n| n.to_str()).and_then(take_ahead) {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        AHEAD[1].fetch_add(1, Ordering::Relaxed);
+        DECODED[1].fetch_add(1, Ordering::Relaxed);
         return Some(out);
     }
-    let Ok(z) = std::fs::read(&p) else {
+    let Ok(z) = read_file(&p) else {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     };
@@ -458,7 +492,7 @@ pub fn status() -> String {
     }
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let verified = if verify() { format!("; verified {} equal, {} different", s[6], s[7]) } else { String::new() };
-    let a: Vec<u64> = AHEAD.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let a: Vec<u64> = DECODED.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let verified = if preload_mb() == 0 {
         verified
     } else {
@@ -466,11 +500,13 @@ pub fn status() -> String {
         format!("{verified}; ahead of use: {} of last run's {} decoded ({:.0} us each), {} taken, {waiting} MiB waiting", a[0], a[3], a[2] as f64 / a[0].max(1) as f64 / 1000.0, a[1])
     };
     format!(
-        "    translation store: {} loaded ({:.0} us each, {:.0} of them reading the file; {} over 5 ms), {} stored ({} MiB), {} not stored yet, {} unreadable{verified}; {} let go after their pipelines went to the store only ({} wait for their file)\n",
+        "    translation store: {} loaded ({:.0} us each, {:.0} of them reading the file; {} over 5 ms; files read ahead: {} used, {} MiB held), {} stored ({} MiB), {} not stored yet, {} unreadable{verified}; {} let go after their pipelines went to the store only ({} wait for their file)\n",
         s[0],
         s[1] as f64 / s[0].max(1) as f64 / 1000.0,
         s[8] as f64 / s[0].max(1) as f64 / 1000.0,
         s[9],
+        AHEAD_STATS[0].load(Ordering::Relaxed),
+        AHEAD_STATS[1].load(Ordering::Relaxed) >> 20,
         s[2],
         s[3] >> 20,
         s[4],

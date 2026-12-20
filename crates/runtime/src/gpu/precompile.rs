@@ -231,6 +231,30 @@ pub fn set_store(path: std::path::PathBuf) {
     let _ = STORE.set(path);
 }
 
+/// Translations only, no pipelines (`translate_ahead`).
+static TR_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Translations made ahead that way: [compute, graphics pipelines' stages, ns].
+static TR_AHEAD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A session whose translation store is new (a translator of another source hash made the
+/// earlier ones, `trcache::fresh`) while `precompile` is 0: the learned programs whose code is
+/// kept are translated on the precompile workers at the lowest priority from the session's
+/// start, into the store, without their pipelines (those the pipeline store keeps by the
+/// translation's code: most are made from their binaries). Each fail-forward build of the
+/// translator otherwise met every program first at its draw or dispatch, translated it on a
+/// recorder (sp1 on v189z: 1,860 programs, translation hitches up to 45 ms), and the runs
+/// judging it saw a cold first boot. `DS_TR_AHEAD=0`: not; `=1`: whether the store is new or
+/// not.
+pub fn translate_ahead() {
+    let env = std::env::var("DS_TR_AHEAD").ok();
+    if super::tune::precompile() != 0 || env.as_deref() == Some("0") || !(super::trcache::fresh() || env.as_deref() == Some("1")) {
+        return;
+    }
+    TR_ONLY.store(true, Ordering::Relaxed);
+    crate::info!("gpu: the translation store is new: learned programs translated ahead, without pipelines (DS_TR_AHEAD=0: not)");
+    ensure_workers();
+}
+
 /// Reads the store once (compute specs and graphics pipelines; a line's
 /// index is its rank).
 fn load() {
@@ -970,6 +994,15 @@ fn run_gfx(i: usize, keep_ok: bool) {
             Some(p) if r.ps != 0 => Some((stage(r.ps, ps_addr, ps_spec(p, p.lod_measure))?, ps_addr)),
             _ => None,
         };
+        if TR_ONLY.load(Ordering::Relaxed) {
+            super::shaders::release_unused(vs_tr);
+            if let Some((t, _)) = ps_tr {
+                super::shaders::release_unused(t);
+            }
+            TR_AHEAD[1].fetch_add(1, Ordering::Relaxed);
+            TR_AHEAD[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return Ok(Some(false));
+        }
         let alive = std::cell::Cell::new(false);
         let made = super::exec::precompile_gfx_translations((&vs_tr, vs_addr), ps_tr.as_ref().map(|(t, a)| (&**t, *a)), &r.state, keep_ok, &alive);
         if !alive.get() {
@@ -1279,6 +1312,14 @@ fn run_code(h: u64) {
             let _g = super::vk::creating(|| format!("cs {h:#018x} learned spec {n}"));
             #[cfg(gpu_metal)]
             let _ = n;
+            if TR_ONLY.load(Ordering::Relaxed) {
+                if let Ok(tr) = super::shaders::translate_code_for_spec(&code, h, spec) {
+                    super::shaders::release_unused(tr);
+                    TR_AHEAD[0].fetch_add(1, Ordering::Relaxed);
+                    TR_AHEAD[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                continue;
+            }
             let r = super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string()));
             match r {
                 Ok(true) => {
@@ -1716,6 +1757,10 @@ fn differs(g: &Spec, a: &Spec) -> usize {
 /// One status line ("" when off).
 pub fn status() -> String {
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if TR_ONLY.load(Ordering::Relaxed) {
+        let a: Vec<u64> = TR_AHEAD.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        return format!("    translated ahead (a new translation store, `DS_TR_AHEAD`): {} compute programs and {} graphics pipelines' stages ({:.1} s of the workers)\n", a[0], a[1], a[2] as f64 / 1e9);
+    }
     if s[OBJECTS] == 0 || super::tune::precompile() == 0 {
         return String::new();
     }
