@@ -142,7 +142,6 @@ fn main() {
             } else {
                 with_native_snapshots(&files[8..], p.resources().resources.len(), |proof| {
                     if let Some(indices) = files[8..].iter().find_map(|a| a.strip_prefix("--host-image-table=")) {
-                        if compatible { return Err(rdna::reenc::Refusal("host image table requires strict sampling".into())); }
                         let mut resources = vec![false; p.resources().resources.len()];
                         for index in indices.split(',') { resources[index.parse::<usize>().expect("image resource index")] = true; }
                         let ps_system_sgprs = files[8..].iter().find_map(|a| a.strip_prefix("--ps-system-sgprs="))
@@ -154,7 +153,11 @@ fn main() {
                             }
                         }
                         let table = rdna::reenc::HostImageTableProof { resources: &resources, writable_resources: &writable_resources, ps_system_sgprs };
-                        let result = rdna::reenc::prepare_graphics_host_images(&p, proof, table)?;
+                        let result = if compatible {
+                            rdna::reenc::prepare_graphics_host_images_vulkan_compatible(&p, proof, table)?
+                        } else {
+                            rdna::reenc::prepare_graphics_host_images(&p, proof, table)?
+                        };
                         eprintln!("host image table user slot {} host user SGPRs {} slots {}", result.table_user_sgpr, result.host_user_sgprs, result.table_slots);
                         Ok(result.prepared)
                     } else {

@@ -211,6 +211,17 @@ pub struct PreparedHostImages {
 /// remain required. Ordinary stores require an explicit writable-view proof;
 /// dynamically selected images, atomics and NGG are not admitted.
 pub fn prepare_graphics_host_images(program: &GraphicsPlan<'_>, descriptors: DescriptorSnapshots<'_>, proof: HostImageTableProof<'_>) -> Result<PreparedHostImages, Refusal> {
+    prepare_graphics_host_images_impl(program, descriptors, proof, false)
+}
+
+/// Explicit diagnostic matching the translated Vulkan path's existing
+/// sample_a opcode normalization, with the same host view proof. This does
+/// not claim the original extended sampling operation's hardware precision.
+pub fn prepare_graphics_host_images_vulkan_compatible(program: &GraphicsPlan<'_>, descriptors: DescriptorSnapshots<'_>, proof: HostImageTableProof<'_>) -> Result<PreparedHostImages, Refusal> {
+    prepare_graphics_host_images_impl(program, descriptors, proof, true)
+}
+
+fn prepare_graphics_host_images_impl(program: &GraphicsPlan<'_>, descriptors: DescriptorSnapshots<'_>, proof: HostImageTableProof<'_>, sample_a_base_ops: bool) -> Result<PreparedHostImages, Refusal> {
     let launch = program.launch;
     if !matches!(launch.stage, GraphicsStage::Pixel) || !(1..=8).contains(&proof.ps_system_sgprs) {
         return Err(Refusal("host image table requires proved pixel system inputs".into()));
@@ -244,7 +255,7 @@ pub fn prepare_graphics_host_images(program: &GraphicsPlan<'_>, descriptors: Des
     }
     let reserved_count = 32.max(u32::from(host_user) + u32::from(proof.ps_system_sgprs));
     let reserved = (1u128 << reserved_count) - 1;
-    let mut prepared = prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), false, true)?;
+    let mut prepared = prepare_common(program.words, &program.code, &program.plan, launch.code_base, launch.rsrc1, launch.wave, launch.host, reserved, Descriptors::Guest(descriptors), sample_a_base_ops, true)?;
     // Common rewriting preserves MIMG order. Attach the resource offset to
     // each resulting MIMG listing; ACO turns it into a scalar T# table load.
     use std::fmt::Write;
@@ -385,6 +396,21 @@ mod tests {
         assert_eq!(p.table_slots, 1);
         assert_eq!(p.prepared.listing.matches("host_image_table:0").count(), 2);
         assert!(p.prepared.listing.lines().any(|line| line.contains("image_store") && line.ends_with("host_image_table:0")));
+    }
+
+    #[test]
+    fn host_image_table_extended_sampling_is_explicit() {
+        // Extended image sample with an ordinary static image/sampler pair.
+        let words = [0xf0940f09, (4 << 8) | (2 << 21), 0xbf810000];
+        let launch = GraphicsLaunch { code_base: 0x10_7000_0000, rsrc1: 0x402c01c3, rsrc2: 24, wave: 64, host: NativeGfx::Gfx11, stage: GraphicsStage::Pixel };
+        let program = GraphicsPlan::new(&words, launch).unwrap();
+        let samplers = [None, Some([0x08007492, 0x00fff000, 0x0af00000, 0x40000000])];
+        let snapshots = || DescriptorSnapshots { samplers: &samplers, same_border_palette: true, ..DescriptorSnapshots::default() };
+        let proof = || HostImageTableProof { resources: &[true, false], writable_resources: &[], ps_system_sgprs: 1 };
+        assert!(prepare_graphics_host_images(&program, snapshots(), proof()).is_err());
+        let result = prepare_graphics_host_images_vulkan_compatible(&program, snapshots(), proof()).unwrap();
+        assert_eq!(result.prepared.stats.sample_a_base_ops, 1);
+        assert!(result.prepared.listing.contains("host_image_table:0"));
     }
 
     #[test]

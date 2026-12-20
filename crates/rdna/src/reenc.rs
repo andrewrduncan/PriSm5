@@ -27,7 +27,7 @@ pub use llvm_listing::{listing, listing_decoder_id};
 #[cfg(target_os = "linux")]
 mod prepare;
 #[cfg(target_os = "linux")]
-pub use prepare::{prepare, prepare_graphics, prepare_graphics_vulkan_compatible, prepare_graphics_host_images, HostImageTableProof, PreparedHostImages, ComputeDescriptors, ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, GraphicsLaunch, GraphicsPlan, GraphicsStage, Prepared};
+pub use prepare::{prepare, prepare_graphics, prepare_graphics_vulkan_compatible, prepare_graphics_host_images, prepare_graphics_host_images_vulkan_compatible, HostImageTableProof, PreparedHostImages, ComputeDescriptors, ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, GraphicsLaunch, GraphicsPlan, GraphicsStage, Prepared};
 
 /// Why a program is not rewritten.
 #[derive(Debug, Clone, PartialEq)]
