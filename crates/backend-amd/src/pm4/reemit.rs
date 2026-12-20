@@ -178,6 +178,18 @@ pub struct ColorTarget {
     pub attrib3: u32,
 }
 
+/// A depth (and stencil) target in host memory as RADV lays out an exported depth image:
+/// 64KB_Z_X (swizzle mode 24), no HTILE, the stencil plane (if any) after the depth plane.
+#[derive(Clone, Copy, Debug)]
+pub struct DepthTarget {
+    pub va: u64,
+    pub stencil_va: Option<u64>,
+    /// DB_Z_INFO.FORMAT: 1 Z_16, 3 Z_32_FLOAT.
+    pub z_format: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// CB_COLORn_ATTRIB3 for an image with AMD DRM format modifier `m` (drm_fourcc.h AMD_FMT_MOD):
 /// vendor 2, TILE_VERSION gfx11 (4), COLOR_SW_MODE = TILE, RESOURCE_TYPE 2D. None for other vendors
 /// or versions and for DCC modifiers (not supported yet).
@@ -216,6 +228,23 @@ impl State {
             }
         }
         self.set(0x28040, &[0, 0]); // DB_Z_INFO, DB_STENCIL_INFO: no depth or stencil
+    }
+
+    /// A depth target over the overlay's "no depth": Z/stencil info with swizzle mode 24 and
+    /// no HTILE (TILE_SURFACE_ENABLE off, TILE_STENCIL_DISABLE on), read and write bases, size,
+    /// view 0, no HTILE base.
+    pub fn depth(&mut self, t: &DepthTarget) {
+        const SW_Z_X: u32 = 24 << 4;
+        let z = t.va;
+        let st = t.stencil_va.unwrap_or(0);
+        let stencil_info = if t.stencil_va.is_some() { 1 | SW_Z_X | 1 << 29 } else { 0 };
+        self.set(0x28040, &[t.z_format | SW_Z_X, stencil_info]);
+        self.set(0x28048, &[(z >> 8) as u32, (st >> 8) as u32, (z >> 8) as u32, (st >> 8) as u32]); // Z/STENCIL READ, WRITE
+        self.set(0x28068, &[(z >> 40) as u32, (st >> 40) as u32, (z >> 40) as u32, (st >> 40) as u32]); // ..._HI
+        self.set(0x2801c, &[(t.width - 1) | (t.height - 1) << 16]); // DB_DEPTH_SIZE_XY
+        self.set(0x28008, &[0]); // DB_DEPTH_VIEW
+        self.set(0x28014, &[0]); // DB_HTILE_DATA_BASE
+        self.set(0x28078, &[0]);
     }
 }
 

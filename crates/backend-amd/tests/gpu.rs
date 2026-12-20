@@ -941,7 +941,19 @@ fn des8917_reemitted(ib: &mut Ib, a: &TriAddrs, d: &Draw8917) {
 
 /// The re-emitted draw with the colour target's CB_COLOR0_ATTRIB3 (its swizzle mode).
 fn des8917_reemitted_at(ib: &mut Ib, a: &TriAddrs, d: &Draw8917, attrib3: u32) {
-    use backend_amd::pm4::{pkt3, reemit};
+    use backend_amd::pm4::pkt3;
+    let s = des8917_state_reemitted(a, d, attrib3);
+    s.emit(ib);
+    ib.draw_auto(d.count, 1);
+    ib.w.extend_from_slice(&[pkt3(0x46, 0), 0x0000002e]); // EVENT_WRITE
+    ib.w.extend_from_slice(&[pkt3(0x49, 6), 0x8040052d, 0, 0, 0, 0, 0, 0]); // RELEASE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x58, 6), 0x00022000, 0xffffffff, 0x01ffffff, 0, 0, 0x80000000, 0x00010000]); // ACQUIRE_MEM
+    ib.w.extend_from_slice(&[pkt3(0x42, 0), 0]); // PFP_SYNC_ME
+}
+
+/// Draw 8917's converted guest state (regset 15) with the backend overlay.
+fn des8917_state_reemitted(a: &TriAddrs, d: &Draw8917, attrib3: u32) -> backend_amd::pm4::reemit::State {
+    use backend_amd::pm4::reemit;
     let guest = reemit::parse_regset(include_str!("data/des-2809-regset15.txt"), 15).expect("regset 15");
     let (mut s, r) = reemit::State::from_guest(guest);
     eprintln!("reemit: {} host writes, {} dropped, {} compute, unknown {:x?}, lost {:x?}", r.written, r.dropped, r.compute, r.unknown, r.lost);
@@ -956,12 +968,7 @@ fn des8917_reemitted_at(ib: &mut Ib, a: &TriAddrs, d: &Draw8917, attrib3: u32) {
     for (a, want) in [(0x2843c, d.viewport[0]), (0x28444, d.viewport[2]), (0x3096c, 0x1f80_8040), (0x28b54, 0x0201_2010)] {
         assert_eq!(s.regs.get(&a), Some(&want), "{a:#x}");
     }
-    s.emit(ib);
-    ib.draw_auto(d.count, 1);
-    ib.w.extend_from_slice(&[pkt3(0x46, 0), 0x0000002e]); // EVENT_WRITE
-    ib.w.extend_from_slice(&[pkt3(0x49, 6), 0x8040052d, 0, 0, 0, 0, 0, 0]); // RELEASE_MEM
-    ib.w.extend_from_slice(&[pkt3(0x58, 6), 0x00022000, 0xffffffff, 0x01ffffff, 0, 0, 0x80000000, 0x00010000]); // ACQUIRE_MEM
-    ib.w.extend_from_slice(&[pkt3(0x42, 0), 0]); // PFP_SYNC_ME
+    s
 }
 
 /// Draw 8917 with every vertex's colour attribute 0x80402010 (8_8_8_8_UNORM: 16, 32, 64, 128 / 255),
@@ -1380,6 +1387,137 @@ fn des_draw_8917(attr_hex: &str, inside: [u8; 8], state: fn(&mut Ib, &TriAddrs, 
     assert!(wrong_in == 0 && changed_out == 0 && zero_in == 21294, "draw 8917 coverage differs from the captured geometry");
     eprintln!("DeS draw 8917 native, exact against the captured geometry: PASS");
     drop((q, vm, code, ring, rt));
+}
+fn des_draw_8917_depth(zfunc: u32, drawn: bool) {
+    let (attr_hex, inside) = ("00000000000000000000000000000000", [0u8; 8]);
+    use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
+    let census = "/data/games/wt/native-session/graphics/census/des";
+    let es_bin = std::env::var("DES8917_ES").unwrap_or(format!("{census}/es/3fbf65ee5974eae50e8a275c99c2b25f46d2a746019f405cb2a6b1bb14f83608/gfx1151-v6.bin"));
+    let ps_bin = std::env::var("DES8917_PS").unwrap_or(format!("{census}/ps/ede58826b70e8a26935b26aabf05b447d1f8ea149b94a716c1403bbdff7e907d/gfx1151-v6.bin"));
+    let guest_prepare = std::env::var("DS_NATIVE_GFX_PREPARE").as_deref() == Ok("1");
+    let (es, ps, es_vgprs, ps_vgprs) = if guest_prepare {
+        let (es, ps) = prepare_des8917();
+        let bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        (bytes(&es.code), bytes(&ps.code), es.vgprs, ps.vgprs)
+    } else {
+        (std::fs::read(&es_bin).expect("ES binary"), std::fs::read(&ps_bin).expect("PS binary"), 14u32, 7u32)
+    };
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
+    code.write(0, &es);
+    code.write(0x1000, &ps);
+    code.write(0x1000 + ps.len() as u64, &[0x00, 0x00, 0x9f, 0xbf].repeat(64)); // s_code_end tail
+    code.write(es.len() as u64, &[0x00, 0x00, 0x9f, 0xbf].repeat(64));
+    let ring = GpuBuf::new(&dev, ATTR_RING_BYTES.next_multiple_of(2 << 20), false, false).unwrap();
+    let (w, h, bpp) = (1920u64, 540u64, 8u64);
+    let rt = GpuBuf::new(&dev, w * h * bpp + (64 << 10), false, false).unwrap();
+    let sentinel = [0x00u8, 0x3c, 0x00, 0x40, 0x00, 0x42, 0x00, 0x44]; // half 1, 2, 3, 4
+    rt.write(0, &sentinel.repeat((w * h) as usize));
+
+    // Guest memory: the three input payloads at their guest addresses (one 64 KiB mapping each).
+    let mem = Arc::new(Memfd::new(4 * MB));
+    let vm = VmManager::new(dev.clone(), mem.clone(), GUEST).expect("VM manager");
+    let inputs: [(u64, &str); 3] = [
+        (0x4c7f642a0, "000080bf610b363f00000000000080bf0000803f00000000333337bf610b363f00000000333337bf0000803f00000000333337bf610b363f00000000000080bf0000803f00000000"),
+        (0x4c7f642f0, attr_hex),
+        (0x30ec7ff90, "0000803f000000000000000000000000"),
+    ];
+    let mut off = 0u64;
+    let mut mapped: Vec<u64> = Vec::new();
+    for (va, hex) in inputs {
+        let page = va & !0xffff;
+        let base = if let Some(i) = mapped.iter().position(|&p| p == page) {
+            i as u64 * 0x10000
+        } else {
+            vm.mapped(page, 0x10000, Some((Section(0), off)), || TicketSet::EMPTY);
+            mapped.push(page);
+            off += 0x10000;
+            off - 0x10000
+        };
+        let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mem.cpu.add((base + (va - page)) as usize), bytes.len()) };
+    }
+
+    // ES user data: GTASPEED/NATIVE host V# words (gfx11 formats) in 0..7, the attribute ring V#
+    // (stride 16 x 1 parameter) in 8..11.
+    let mut ring_desc = attr_ring_descriptor(ring.va, ATTR_RING_BYTES as u32);
+    ring_desc[1] |= 16 << 16;
+    let es_user = [3354804896, 786436, 3072, if guest_prepare { 304044 } else { 246700 },
+        3354804976, 262148, 3072, if guest_prepare { 233388 } else { 176044 }, ring_desc[0], ring_desc[1], ring_desc[2], ring_desc[3]];
+    let granule = |v: u32| (v.max(1) - 1) / 4; // wave64 VGPR granule
+    let d = Draw8917 {
+        es_rsrc1: (0x622c0082 & !0x3f) | granule(es_vgprs),
+        es_rsrc2: (0x00030010 & !0x3e) | (12 << 1), // the guest's, USER_SGPR 12
+        ps_rsrc1: (0x022c0001 & !0x3f) | granule(ps_vgprs),
+        ps_rsrc2: 0x8,
+        es_user,
+        ps_user: [247988112, 1048579, 1, 319404],
+        viewport: [960f32, 960.0, -270.0, 270.0, 1.0, 0.0].map(f32::to_bits),
+        cb_info: 0x0006070c,     // RADV: R16G16B16A16_SFLOAT, linear
+        cb_attrib2: 0x01dfc21b,  // 1920x540
+        count: 6,
+    };
+    let (es_va, ps_va, cb) = (code.va, code.va + 0x1000, rt.va);
+    let a = TriAddrs { es_lo: (es_va >> 8) as u32, ps_lo: (ps_va >> 8) as u32, ps_hi: (ps_va >> 40) as u32 & 0xff, cb_lo: (cb >> 8) as u32, cb_hi: (cb >> 40) as u32 & 0xff };
+    // The depth target: 64KB_Z_X Z_32_FLOAT, filled with 0.5 (layout-independent).
+    let depth_bytes = 1920u64.div_ceil(128) * 540u64.div_ceil(128) * 65536;
+    let depth = GpuBuf::new(&dev, depth_bytes, false, false).unwrap();
+    depth.write(0, &0.5f32.to_le_bytes().repeat((depth_bytes / 4) as usize));
+    let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).expect("gfx queue");
+    let mut ib = ib(&dev);
+    backend_amd::pm4::reemit::clear_state(&mut ib);
+    preamble_gfx11(&mut ib, code.va, ring.va);
+    ib.acquire_inv();
+    {
+        let mut s = des8917_state_reemitted(&a, &d, 1 << 24);
+        s.depth(&backend_amd::pm4::reemit::DepthTarget { va: depth.va, stencil_va: None, z_format: 3, width: 1920, height: 540 });
+        s.set(0x28800, &[0b110 | zfunc << 4]); // DB_DEPTH_CONTROL: Z_ENABLE, Z_WRITE_ENABLE, ZFUNC
+        s.emit(&mut ib);
+        ib.draw_auto(d.count, 1);
+        ib.flush_cb();
+        // DB flush before the CPU reads depth: FLUSH_AND_INV_DB_META then the end-of-pipe flush.
+        ib.w.extend_from_slice(&[0xC0004600, 0x2c]);
+    }
+    let label = rt.va + w * h * bpp;
+    ib.release(label, Some(1), false, true);
+    let t = vm.with_bo_list(|| {}, |l| q.submit(&mut ib, &[], l)).unwrap().expect("submit");
+    assert!(q.wait(t.seq, Duration::from_secs(5)).unwrap(), "draw did not complete");
+    assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
+    assert_eq!(rt.read_u64(w * h * bpp) as u32, 1, "end label missing");
+    let got = unsafe { std::slice::from_raw_parts(rt.cpu, (w * h * bpp) as usize) };
+    let colour = |p: &[u8]| p != sentinel;
+    let (mut in_rect, mut out_rect) = (0u64, 0u64);
+    for y in 0..h {
+        for x in 0..w {
+            let p = &got[((y * w + x) * bpp) as usize..][..bpp as usize];
+            if colour(p) {
+                if x < 273 && y < 78 { in_rect += 1 } else { out_rect += 1 }
+            }
+        }
+    }
+    let dz = unsafe { std::slice::from_raw_parts(depth.cpu as *const f32, (depth_bytes / 4) as usize) };
+    let (zero, half) = (dz.iter().filter(|&&v| v == 0.0).count(), dz.iter().filter(|&&v| v == 0.5).count());
+    eprintln!("DeS draw 8917 with depth ZFUNC {zfunc}: {in_rect} rect pixels written, {out_rect} outside; depth {zero} at 0.0, {half} at 0.5 of {}", dz.len());
+    if drawn {
+        assert!(in_rect == 21294 && out_rect == 0 && zero == 21294 && half == dz.len() - 21294, "depth-tested draw differs");
+    } else {
+        assert!(in_rect == 0 && out_rect == 0 && zero == 0 && half == dz.len(), "a failing depth test still drew");
+    }
+    drop(depth);
+    drop((q, vm, code, ring, rt));
+}
+
+#[test]
+#[ignore = "GPU: gfx11 GFX ring"]
+fn gfx_des_draw_8917_depth_less() {
+    des_draw_8917_depth(1, true); // LESS: z 0.0 < 0.5
+}
+
+#[test]
+#[ignore = "GPU: gfx11 GFX ring"]
+fn gfx_des_draw_8917_depth_greater() {
+    des_draw_8917_depth(4, false); // GREATER
 }
 
 /// RADV's NGG draw state for a 1920x540 RGBA16F target (g1/big.ib.txt), with the guest's NGG mode
