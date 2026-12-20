@@ -1846,6 +1846,11 @@ impl<'a, E: Env> Group<'a, E> {
                     }
                 }
 
+                "v_pack_b32_f16" => {
+                    let low = (us(0)? >> (16 * (v.opsel & 1))) & 0xffff;
+                    let high = (us(1)? >> (16 * ((v.opsel >> 1) & 1))) & 0xffff;
+                    low | high << 16
+                }
                 "v_cvt_pkrtz_f16_f32" => f32_to_half_rtz(fs(0)?) as u32 | ((f32_to_half_rtz(fs(1)?) as u32) << 16),
                 "v_cvt_pk_i16_i32" => {
                     let s = |x: u32| (x as i32).clamp(-32768, 32767) as u32 & 0xFFFF;
@@ -3156,6 +3161,11 @@ mod volume_tests {
             g.vop3p(0, &packed, name).unwrap();
             assert_eq!(g.waves[0].v[2][0], expected);
         }
+        g.waves[0].v[0] = [0x7d01_3c00; 64];
+        g.waves[0].v[1] = [0x8000_4200; 64];
+        let pack = ins(Enc::Vop3, 2 | (3 << 11), 256 | (257 << 9));
+        g.valu(0, &pack, "v_pack_b32_f16").unwrap();
+        assert_eq!(g.waves[0].v[2][0], 0x8000_7d01);
     }
 
     #[test]
