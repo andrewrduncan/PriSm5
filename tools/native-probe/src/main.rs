@@ -30,11 +30,12 @@ pub struct Amd {
 impl Amd {
     /// Opens the render node and initialises libdrm_amdgpu. Call after the Vulkan device exists, so
     /// libdrm hands back RADV's device (same drm_file, same GPU VM).
-    pub fn open() -> Result<(Amd, i32, i32), String> {
+    pub fn open(render_minor: i64) -> Result<(Amd, i32, i32), String> {
         let drm = Drm::load()?;
-        let fd = unsafe { libc::open(c"/dev/dri/renderD128".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        let node = std::ffi::CString::new(format!("/dev/dri/renderD{render_minor}")).unwrap();
+        let fd = unsafe { libc::open(node.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
         if fd < 0 {
-            return Err("open renderD128".into());
+            return Err(format!("open renderD{render_minor}: {}", std::io::Error::last_os_error()));
         }
         let (mut maj, mut min, mut dev) = (0u32, 0u32, std::ptr::null_mut());
         let r = unsafe { (drm.amdgpu_device_initialize)(fd, &mut maj, &mut min, &mut dev) };
@@ -42,6 +43,9 @@ impl Amd {
             return Err(format!("amdgpu_device_initialize {r}"));
         }
         let devfd = unsafe { (drm.amdgpu_device_get_fd)(dev) };
+        if devfd == fd {
+            return Err("libdrm did not deduplicate to RADV's device; shared GPU VM unverified".into());
+        }
         Ok((Amd { drm, dev }, fd, devfd))
     }
 
@@ -186,7 +190,7 @@ fn e1() -> Result<(), String> {
     println!("device: {} / {}", gpu.name, gpu.driver);
     let radv_va = gpu.radv_buffer_va(1 << 20)?;
     let k = gpu.kernel(E1_SPV, 24)?;
-    let (amd, myfd, devfd) = Amd::open()?;
+    let (amd, myfd, devfd) = Amd::open(gpu.render_minor)?;
     println!("RADV buffer device address: {radv_va:#x} (high half: {})", radv_va >= 0xffff_8000_0000_0000);
     println!("libdrm device fd {devfd} (ours was {myfd}: {})", if devfd != myfd { "deduplicated to RADV's drm_file, same VM" } else { "NOT deduplicated" });
     println!("initial VM fault record: {:?}", amd.fault());

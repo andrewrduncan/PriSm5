@@ -190,7 +190,7 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     let spec: Spec = serde_json::from_str(&std::fs::read_to_string(spec_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let gpu = crate::vk::Gpu::new()?;
     println!("device: {} / {}", gpu.name, gpu.driver);
-    let (amd, _myfd, _devfd) = Amd::open()?;
+    let (amd, _myfd, _devfd) = Amd::open(gpu.render_minor)?;
     let fault0 = amd.fault();
 
     // 1. Guest memory: one BO per region at the guest's own GPU address; code executable.
@@ -422,6 +422,16 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     }
 
     // 4. Compare every region byte (descriptors and code excepted: host and guest forms differ).
+    // Optional first-dispatch dump, before timings mutate the outputs further.
+    if let Ok(path) = std::env::var("E2_DUMP") {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&path).map_err(|e| format!("{path}: {e}"))?;
+        for m in &maps {
+            file.write_all(&m.va.to_le_bytes()).and_then(|_| file.write_all(&m.size.to_le_bytes()))
+                .and_then(|_| file.write_all(unsafe { std::slice::from_raw_parts(m.cpu, m.size as usize) }))
+                .map_err(|e| format!("{path}: {e}"))?;
+        }
+    }
     let mut diff_bytes = 0u64;
     let mut changed_bytes = 0u64;
     let mut first_diff = String::new();
@@ -432,6 +442,7 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         if spec.regions[ri].kind != "code" {
             fill_region(&mut orig, 0x9E37_79B9_7F4A_7C15 ^ (ri as u64 + 1).wrapping_mul(0x1000_0001), m.va);
         }
+        let (mut reference_changed, mut native_changed, mut mismatch) = (0u64, 0u64, 0u64);
         for i in 0..m.size as usize {
             let a = m.va + i as u64;
             if skip.iter().any(|&(s, l)| a >= s && a < s + l) {
@@ -439,13 +450,19 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
             }
             if e[i] != orig[i] {
                 changed_bytes += 1;
+                reference_changed += 1;
             }
+            native_changed += u64::from(g[i] != orig[i]);
             if g[i] != e[i] {
+                mismatch += 1;
                 if diff_bytes == 0 {
                     first_diff = format!("first at {a:#x}: gpu {:#04x} emu {:#04x} (initial {:#04x})", g[i], e[i], orig[i]);
                 }
                 diff_bytes += 1;
             }
+        }
+        if mismatch != 0 {
+            println!("region {:#x}: reference changed {reference_changed}, native changed {native_changed}, differ {mismatch}", m.va);
         }
     }
     let fault_new = fault1.is_some() && fault1 != fault0;

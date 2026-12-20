@@ -13,6 +13,7 @@ pub struct Gpu {
     pub name: String,
     pub driver: String,
     pub ts_period_ns: f32,
+    pub render_minor: i64,
 }
 
 pub struct Kernel {
@@ -34,6 +35,7 @@ impl Gpu {
                 .create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
                 .map_err(vkerr("create_instance"))?;
             let mut chosen = None;
+            let requested = std::env::var("NATIVE_GPU").ok();
             for pd in instance.enumerate_physical_devices().map_err(vkerr("enumerate"))? {
                 let mut drv = vk::PhysicalDeviceDriverProperties::default();
                 let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drv);
@@ -42,12 +44,27 @@ impl Gpu {
                 drop(p2);
                 if drv.driver_id == vk::DriverId::MESA_RADV {
                     let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
+                    if requested.as_ref().is_some_and(|s| !name.contains(s)) {
+                        continue;
+                    }
+                    let extensions = instance.enumerate_device_extension_properties(pd).map_err(vkerr("device extensions"))?;
+                    if !extensions.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::physical_device_drm::NAME) {
+                        continue;
+                    }
+                    let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+                    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
+                    instance.get_physical_device_properties2(pd, &mut p2);
+                    if drm.has_render == 0 {
+                        continue;
+                    }
                     let info = CStr::from_ptr(drv.driver_info.as_ptr()).to_string_lossy().into_owned();
-                    chosen = Some((pd, name, info, props.limits.timestamp_period));
-                    break;
+                    let discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
+                    if chosen.as_ref().is_none_or(|(_, _, _, _, _, best_discrete)| discrete && !best_discrete) {
+                        chosen = Some((pd, name, info, props.limits.timestamp_period, drm.render_minor, discrete));
+                    }
                 }
             }
-            let (pdev, name, driver, ts_period_ns) = chosen.ok_or("no RADV device")?;
+            let (pdev, name, driver, ts_period_ns, render_minor, _) = chosen.ok_or("no matching RADV device with a render node")?;
             let qfamily = instance
                 .get_physical_device_queue_family_properties(pdev)
                 .iter()
@@ -73,7 +90,7 @@ impl Gpu {
                     None,
                 )
                 .map_err(vkerr("command pool"))?;
-            Ok(Gpu { entry, instance, pdev, device, queue, qfamily, pool, name, driver, ts_period_ns })
+            Ok(Gpu { entry, instance, pdev, device, queue, qfamily, pool, name, driver, ts_period_ns, render_minor })
         }
     }
 
