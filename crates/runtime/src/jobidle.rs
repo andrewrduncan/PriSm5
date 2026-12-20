@@ -34,8 +34,14 @@ pub const DEFAULT_IDLE: u64 = 50;
 pub const DEFAULT_IDLE: u64 = 10;
 #[cfg(windows)]
 pub const DEFAULT_SLEEP: u64 = 200;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub const DEFAULT_SLEEP: u64 = 500;
+// macOS (native arm64): the title's audio is a chain of jobs, each taken by a worker that may be
+// asleep; with 500 us sleeps its mixer missed its 5.3 ms grains ~30% of the time in gameplay
+// (store barriers leave it little slack), with 100 us 2-5%, frame rate the same; 50 us cost
+// frames, no idling at all starves the GPU front end (2026-12-20).
+#[cfg(target_os = "macos")]
+pub const DEFAULT_SLEEP: u64 = 100;
 #[cfg(windows)]
 pub const DEFAULT_WATCH: u64 = 2000;
 #[cfg(unix)]
