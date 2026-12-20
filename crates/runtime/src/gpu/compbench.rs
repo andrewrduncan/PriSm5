@@ -1548,6 +1548,7 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
     rows.sort_by(|a, b| b.4.total_cmp(&a.4));
     let total: f64 = rows.iter().map(|r| r.4).sum();
     let words: usize = rows.iter().map(|r| r.2).sum();
+    crate::info!("compile bench:{}", super::trcache::status());
     crate::info!("compile bench: {} pipelines in {:.1} s ({:.1} s of compiles, {:.1} us per SPIR-V word); slowest:", rows.len(), t_all.elapsed().as_secs_f64(), total / 1e3, total * 1e3 / words.max(1) as f64);
     for (h, n, w, t, c) in rows.iter().take(15) {
         crate::info!("    {h:#018x}: {c:.0} ms ({n} instructions, {w} words, {:.1} us per word; translated in {t:.0} ms)", c * 1e3 / *w as f64);
