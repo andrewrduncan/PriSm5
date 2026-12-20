@@ -189,8 +189,15 @@ impl VmObserver for RuntimeVmObserver {
     fn repaged_check_first(&self) -> bool { crate::gpu::record_opts::repaged_load() }
 
     fn wait_private_copy(&self, base: u64, len: u64) -> Option<u64> {
-        let seq = crate::gpu::exec::pending_writes(base, len)?;
-        (!crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_secs(2))).then_some(seq)
+        let backend = crate::gpu::backend::active();
+        let pending = backend.pending_writer(gpu_backend::GuestRange { start: base, size: len })?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for &ticket in pending.tickets() {
+            if backend.wait(ticket, deadline.saturating_duration_since(std::time::Instant::now())) != gpu_backend::WaitResult::Complete {
+                return Some(ticket.seq);
+            }
+        }
+        None
     }
 
     type Timer = crate::gpu::record_opts::Timer;
@@ -236,13 +243,13 @@ impl VmObserver for RuntimeVmObserver {
     fn mapped(&self, event: MapEvent<'_>) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Mapped(event.into()));
-        crate::gpu::dmempool::mapped_event(&backend_mapping(event));
+        crate::gpu::backend::active().mapped(&backend_mapping(event));
     }
 
     fn unmapping(&self, event: MapEvent<'_>) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Unmapping(event.into()));
-        crate::gpu::dmempool::unmapping_event(&gpu_backend::UnmapEvent { mapping: backend_mapping(event) });
+        crate::gpu::backend::active().unmapping(&gpu_backend::UnmapEvent { mapping: backend_mapping(event) });
     }
 
     fn unmapped(&self, event: UnmapEvent) {
@@ -256,7 +263,7 @@ impl VmObserver for RuntimeVmObserver {
         record_mapping_event(|| RecordedEvent::Protected(event.into(), old_prot));
         let v = event.mapping;
         if opens_direct(v.kind, old_prot, v.prot) {
-            crate::gpu::dmempool::mapped_event(&backend_mapping(event));
+            crate::gpu::backend::active().mapped(&backend_mapping(event));
         }
     }
 }

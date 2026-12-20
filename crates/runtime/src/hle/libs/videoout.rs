@@ -916,11 +916,10 @@ pub(crate) fn display_hdr(set: i32) -> bool {
 /// the buffer's address (`DS_GPU=1`), else a black frame of the buffer's size
 /// (never raw guest memory, which is tiled).
 fn present_buffer(b: &DisplayBuffer) {
-    crate::gpu::present::guest_buffer(
-        b.addr,
-        || registered_size(b),
-        || PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format)),
-    );
+    // The vblank loop only takes a ready flip, after its completion item reached the front end.
+    // All required GPU work is therefore already retired when we ask for presentation.
+    let flip = gpu_backend::FlipItem { address: b.addr, attribute_set: b.set };
+    crate::gpu::backend::active().present(&flip, gpu_backend::Ticket::global(0));
 }
 
 /// Screenshot requested through the control channel (file name stem).
