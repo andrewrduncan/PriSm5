@@ -199,9 +199,14 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         let size = (r.size + 0xffff) & !0xffff;
         let (bo, cpu) = amd.alloc(size, drm::DOMAIN_GTT, drm::CREATE_VM_ALWAYS_VALID)?;
         let flags = drm::PAGE_READABLE | drm::PAGE_WRITEABLE | if r.kind == "code" { drm::PAGE_EXECUTABLE } else { 0 };
-        amd.map(bo, 0, r.size, r.va, flags)?;
+        if r.kind == "prt" {
+            // Keep a zero-filled CPU-side copy for the oracle while the GPU VA is a null PRT map.
+            amd.map(std::ptr::null_mut(), 0, r.size, r.va, drm::PAGE_PRT)?;
+        } else {
+            amd.map(bo, 0, r.size, r.va, flags)?;
+        }
         let s = unsafe { std::slice::from_raw_parts_mut(cpu, r.size as usize) };
-        if r.kind == "code" {
+        if matches!(r.kind.as_str(), "code" | "zero" | "prt") {
             s.fill(0);
         } else {
             fill_region(s, 0x9E37_79B9_7F4A_7C15 ^ (i as u64 + 1).wrapping_mul(0x1000_0001), r.va);
@@ -278,7 +283,7 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     if std::env::var("E2_EMU_ONLY").is_ok() {
         for (ri, (va, e)) in emu.regions.iter().enumerate() {
             let mut orig = vec![0u8; e.len()];
-            if spec.regions[ri].kind != "code" {
+            if !matches!(spec.regions[ri].kind.as_str(), "code" | "zero" | "prt") {
                 fill_region(&mut orig, 0x9E37_79B9_7F4A_7C15 ^ (ri as u64 + 1).wrapping_mul(0x1000_0001), *va);
             }
             let n = e.iter().zip(orig.iter()).filter(|(a, b)| a != b).count();
@@ -439,7 +444,7 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
         let g = unsafe { std::slice::from_raw_parts(m.cpu, m.size as usize) };
         let mut orig = vec![0u8; m.size as usize];
         let ri = spec.regions.iter().position(|r| r.va == m.va).unwrap();
-        if spec.regions[ri].kind != "code" {
+        if !matches!(spec.regions[ri].kind.as_str(), "code" | "zero" | "prt") {
             fill_region(&mut orig, 0x9E37_79B9_7F4A_7C15 ^ (ri as u64 + 1).wrapping_mul(0x1000_0001), m.va);
         }
         let (mut reference_changed, mut native_changed, mut mismatch) = (0u64, 0u64, 0u64);

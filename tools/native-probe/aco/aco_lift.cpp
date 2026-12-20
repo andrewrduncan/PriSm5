@@ -503,6 +503,12 @@ main(int argc, char** argv)
             if (def)
                in->definitions[0] = definition(l.ops[0]);
             MIMG_instruction& mi = in->mimg();
+            if (l.mn.rfind("image_bvh", 0) == 0) {
+               // LLVM omits these fixed fields when printing BVH opcodes.
+               mi.dmask = 0xf;
+               mi.unrm = true;
+               mi.r128 = true;
+            }
             static const char* dims[] = {"SQ_RSRC_IMG_1D", "SQ_RSRC_IMG_2D", "SQ_RSRC_IMG_3D", "SQ_RSRC_IMG_CUBE",
                                          "SQ_RSRC_IMG_1D_ARRAY", "SQ_RSRC_IMG_2D_ARRAY", "SQ_RSRC_IMG_2D_MSAA",
                                          "SQ_RSRC_IMG_2D_MSAA_ARRAY"};
