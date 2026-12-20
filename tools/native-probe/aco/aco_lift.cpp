@@ -359,6 +359,45 @@ type_bytes(const aco_type& t, unsigned wave)
    return std::max(4u, t.bytes());
 }
 
+/* Translate the guest GFX10 cache policy, not the raw flags. See
+ * ac_get_hw_cache_flags in Mesa ac_shader_util.c for the scope/hint meanings.
+ * GFX10 SA scope has no exact host encoding; widen it to SE on GFX12 and
+ * device on GFX11. Bypass combinations requiring different coherence or
+ * ordering are outside this conversion. Atomic GLC is the return control. */
+static ac_hw_cache_flags
+native_cache(amd_gfx_level gfx, ac_access_type access, unsigned guest)
+{
+   ac_hw_cache_flags result{};
+   if (gfx < GFX11) {
+      result.value = guest;
+      return result;
+   }
+   bool glc = guest & ac_glc, dlc = guest & ac_dlc, slc = guest & ac_slc;
+   bool load = access == ac_access_type_load;
+   bool atomic = access == ac_access_type_atomic;
+   if (dlc && (!load || !glc))
+      die("guest cache bypass combination has no admitted host policy");
+   if (gfx < GFX12) {
+      if (glc && (load || atomic))
+         result.value |= ac_glc;
+      if (slc)
+         result.value |= ac_slc;
+      return result;
+   }
+   if (atomic) {
+      result.gfx12.scope = gfx12_scope_device;
+      result.gfx12.temporal_hint = (glc ? gfx12_atomic_return : 0) |
+                                  (slc ? gfx12_atomic_non_temporal : 0);
+   } else {
+      result.gfx12.scope = glc ? (load && !dlc ? gfx12_scope_se : gfx12_scope_device) : gfx12_scope_cu;
+      if (slc && load)
+         result.gfx12.temporal_hint = gfx12_load_near_non_temporal_far_regular_temporal;
+      else if (slc)
+         result.gfx12.temporal_hint = gfx12_store_near_non_temporal_far_regular_temporal;
+   }
+   return result;
+}
+
 int
 main(int argc, char** argv)
 {
@@ -610,8 +649,6 @@ main(int argc, char** argv)
                else
                   die("unsupported SMEM modifier " + m);
             }
-            if (gfx >= GFX12 && cache)
-               die("guest SMEM cache flags need gfx12 scope conversion");
             Mods mm;
             std::vector<Operand> ops;
             ops.push_back(operand(l.ops[1], 8, &mm));
@@ -630,7 +667,7 @@ main(int argc, char** argv)
             if (has_def)
                in->definitions[0] = definition(l.ops[0]);
             in->smem().sync = memory_sync_info(storage_buffer, semantic_none);
-            in->smem().cache.value |= cache;
+            in->smem().cache = native_cache(gfx, ac_access_type_load, cache);
             block.instructions.emplace_back(in);
             continue;
          }
@@ -641,6 +678,7 @@ main(int argc, char** argv)
             bool store = l.mn.rfind("image_store", 0) == 0;
             bool atomic = instr_info.is_atomic[(int)op];
             bool glc = false;
+            unsigned cache = 0;
             for (auto& m : l.mods)
                if (m == "glc")
                   glc = true;
@@ -678,13 +716,12 @@ main(int argc, char** argv)
                   mi.dim = d;
                } else if (m == "unorm")
                   mi.unrm = true;
-               else if (m == "glc" && (gfx < GFX12 || atomic)) {
-                  if (gfx < GFX12)
-                     mi.cache.value |= ac_glc;
-               } else if (m == "dlc" && gfx < GFX12)
-                  mi.cache.value |= ac_dlc;
-               else if (m == "slc" && gfx < GFX12)
-                  mi.cache.value |= ac_slc;
+               else if (m == "glc")
+                  cache |= ac_glc;
+               else if (m == "dlc")
+                  cache |= ac_dlc;
+               else if (m == "slc")
+                  cache |= ac_slc;
                else if (m == "a16")
                   mi.a16 = true;
                else if (m == "d16")
@@ -698,12 +735,7 @@ main(int argc, char** argv)
                else
                   die("unknown image modifier " + m);
             }
-            if (gfx >= GFX12 && atomic) {
-               // GFX10 atomics are device scoped regardless of GLC. For those
-               // instructions GLC controls the return value rather than scope.
-               mi.cache.gfx12.scope = gfx12_scope_device;
-               mi.cache.gfx12.temporal_hint = glc ? gfx12_atomic_return : 0;
-            }
+            mi.cache = native_cache(gfx, atomic ? ac_access_type_atomic : store ? ac_access_type_store : ac_access_type_load, cache);
             mi.sync = memory_sync_info(storage_image, atomic ? semantic_atomicrmw : semantic_none);
             block.instructions.emplace_back(in);
             continue;
@@ -771,8 +803,6 @@ main(int argc, char** argv)
                else
                   die("unsupported MUBUF modifier " + m);
             }
-            if (gfx >= GFX12 && cache && (!atomic || (cache & ~ac_glc)))
-               die("guest MUBUF cache flags need gfx12 scope conversion");
             bool def = load || (atomic && glc);
             Mods mm;
             Instruction* in = create_instruction(op, Format::MUBUF, load ? 3 : 4, def ? 1 : 0);
@@ -788,12 +818,7 @@ main(int argc, char** argv)
             mb.idxen = idxen;
             mb.offen = offen;
             mb.sync = memory_sync_info(storage_buffer, atomic ? semantic_atomicrmw : semantic_none);
-            if (gfx >= GFX12 && atomic) {
-               mb.cache.gfx12.scope = gfx12_scope_device;
-               mb.cache.gfx12.temporal_hint = glc ? gfx12_atomic_return : 0;
-            } else {
-               mb.cache.value |= cache;
-            }
+            mb.cache = native_cache(gfx, atomic ? ac_access_type_atomic : load ? ac_access_type_load : ac_access_type_store, cache);
             block.instructions.emplace_back(in);
             continue;
          }
@@ -829,8 +854,6 @@ main(int argc, char** argv)
                   die("unsupported GLOBAL modifier " + m);
                }
             }
-            if (gfx >= GFX12 && cache)
-               die("guest GLOBAL cache flags need gfx12 scope conversion");
             Instruction* in = create_instruction(op, Format::GLOBAL, load ? 2 : 3, load ? 1 : 0);
             in->operands[0] = Operand(vaddr.reg, rc_of(vaddr));
             in->operands[1] = saddr_off ? Operand(s2) : Operand(saddr.reg, rc_of(saddr));
@@ -840,7 +863,7 @@ main(int argc, char** argv)
                in->operands[2] = Operand(data.reg, rc_of(data));
             FLAT_instruction& global = in->flatlike();
             global.offset = offset;
-            global.cache.value |= cache;
+            global.cache = native_cache(gfx, load ? ac_access_type_load : ac_access_type_store, cache);
             global.sync = memory_sync_info(storage_buffer, semantic_none);
             block.instructions.emplace_back(in);
             continue;
