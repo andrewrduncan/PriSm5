@@ -191,7 +191,7 @@ pub fn prepare_graphics(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>
 /// is checked for other incoming VGPR or allocation-message M0 dependencies.
 /// This is deliberately separate from general NGG preparation.
 pub fn prepare_gfx12_preallocated_passthrough(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>) -> Result<Prepared, Refusal> {
-    prepare_gfx12_passthrough_impl(program, descriptors, false)
+    prepare_gfx12_passthrough_impl(program, descriptors, Gfx12InstanceInput::Unused)
 }
 
 /// As for preallocated passthrough, with the additional draw-time proof that
@@ -207,21 +207,58 @@ pub fn prepare_gfx12_preallocated_single_instance(program: &GraphicsPlan<'_>, de
     if start_instance_slot.is_some_and(|slot| slot >= program.user_sgprs() || user_data.get(slot as usize) != Some(&first_instance)) {
         return Err(Refusal("GFX12 passthrough guest start-instance user slot is unproved".into()));
     }
-    prepare_gfx12_passthrough_impl(program, descriptors, true)
+    prepare_gfx12_passthrough_impl(program, descriptors, Gfx12InstanceInput::Zero)
 }
 
-fn prepare_gfx12_passthrough_impl(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>, zero_instance: bool) -> Result<Prepared, Refusal> {
+/// Resolved guest draw and final native packet values for the calibrated GFX12
+/// raw instance-ID input. `start_instance_slot` is the guest shader metadata
+/// index, relative to its user data. `user_data` is the actual emitted data.
+#[derive(Clone, Copy, Debug)]
+pub struct Gfx12InstanceProof<'a> {
+    pub instance_count: u32,
+    pub first_instance: u32,
+    pub start_instance_slot: Option<u16>,
+    pub user_data: &'a [u32],
+    pub host_instance_count: u32,
+    pub host_first_instance: u32,
+    pub host_es_vgpr_comp_cnt: u8,
+}
+
+/// The GFX12 stock instanced-vertex calibration established the physical v4
+/// instance ID is zero-based; the guest adds its start from a user SGPR.
+/// The native draw keeps the packet start zero and supplies the actual guest
+/// slot, preventing a second addition. Caller also proves preallocation.
+pub fn prepare_gfx12_preallocated_instanced(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>, proof: Gfx12InstanceProof<'_>) -> Result<Prepared, Refusal> {
+    if proof.instance_count == 0 || proof.host_instance_count != proof.instance_count || proof.host_first_instance != 0 || proof.host_es_vgpr_comp_cnt != 1 {
+        return Err(Refusal("GFX12 hardware instance input packet or VGPR allocation is unproved".into()));
+    }
+    match proof.start_instance_slot {
+        Some(slot) if slot < program.user_sgprs() && proof.user_data.get(slot as usize) == Some(&proof.first_instance) => {},
+        None if proof.first_instance == 0 => {},
+        _ => return Err(Refusal("GFX12 passthrough guest start-instance user slot is unproved".into())),
+    }
+    prepare_gfx12_passthrough_impl(program, descriptors, Gfx12InstanceInput::Hardware)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gfx12InstanceInput {
+    Unused,
+    Zero,
+    Hardware,
+}
+
+fn prepare_gfx12_passthrough_impl(program: &GraphicsPlan<'_>, descriptors: Descriptors<'_>, instance: Gfx12InstanceInput) -> Result<Prepared, Refusal> {
     if program.launch.host != NativeGfx::Gfx12 || program.launch.wave != 64 || !matches!(program.launch.stage, GraphicsStage::Primitive) {
         return Err(Refusal("preallocated passthrough requires GFX12 wave64 NGG".into()));
     }
     let mut prepared = prepare_graphics(program, descriptors)?;
-    prepared.listing = gfx12_preallocated_passthrough_listing(&prepared.listing, zero_instance)?;
+    prepared.listing = gfx12_preallocated_passthrough_listing(&prepared.listing, instance)?;
     let mut common = crate::decode_words(&prepared.common_words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
     // The listing intentionally omits these non-executing hints. Count the
     // same instructions so the body starts after the matched vertex mask.
     common.retain(|i| !matches!(i.base_name(), Some("s_inst_prefetch" | "s_code_end")));
     let body = common.get(GFX12_PASSTHROUGH_PROLOGUE.len()..).ok_or_else(|| Refusal("missing GFX12 passthrough body".into()))?;
-    prove_gfx12_passthrough_body(body, zero_instance)?;
+    prove_gfx12_passthrough_body(body, instance)?;
     Ok(prepared)
 }
 
@@ -242,7 +279,7 @@ const GFX12_PASSTHROUGH_PROLOGUE: &[&str] = &[
         "s_lshr_b64 exec, -1, vcc_lo",
     ];
 
-fn gfx12_preallocated_passthrough_listing(listing: &str, zero_instance: bool) -> Result<String, Refusal> {
+fn gfx12_preallocated_passthrough_listing(listing: &str, instance: Gfx12InstanceInput) -> Result<String, Refusal> {
     let mut lines = listing.lines();
     for expected in GFX12_PASSTHROUGH_PROLOGUE {
         if lines.next().map(str::trim) != Some(*expected) {
@@ -257,8 +294,10 @@ fn gfx12_preallocated_passthrough_listing(listing: &str, zero_instance: bool) ->
     // The incoming hardware EXEC is not known to cover every vertex. Copy
     // only after the guest establishes the vertex mask, before its first use.
     output.push_str("  v_mov_b32_e32 v5, v3\n");
-    if zero_instance {
-        output.push_str("  v_mov_b32_e32 v8, 0\n");
+    match instance {
+        Gfx12InstanceInput::Unused => {},
+        Gfx12InstanceInput::Zero => output.push_str("  v_mov_b32_e32 v8, 0\n"),
+        Gfx12InstanceInput::Hardware => output.push_str("  v_mov_b32_e32 v8, v4\n"),
     }
     for line in lines {
         if line.contains("MSG_GS_ALLOC_REQ") {
@@ -270,11 +309,11 @@ fn gfx12_preallocated_passthrough_listing(listing: &str, zero_instance: bool) ->
 }
 
 // The known vertex mask remains fixed across the checked straight-line body.
-// Initially the remapped v5 and, in the proved single-instance mode, v8 are
+// Initially the remapped v5 and, in the proved instance modes, v8 are
 // defined. Other entry VGPRs are unknown, including v0 (primitive export only).
-fn prove_gfx12_passthrough_body(body: &[Inst], zero_instance: bool) -> Result<(), Refusal> {
+fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> Result<(), Refusal> {
     use crate::{Enc, Ext, OP_EXEC_LO, OP_M0};
-    let mut defined = (1u16 << 5) | (u16::from(zero_instance) << 8);
+    let mut defined = (1u16 << 5) | (u16::from(instance != Gfx12InstanceInput::Unused) << 8);
     let mut m0_defined = false;
     for i in body {
         let name = i.base_name().ok_or_else(|| Refusal(format!("{:#x}: unknown passthrough instruction", i.pc)))?;
@@ -300,7 +339,7 @@ fn prove_gfx12_passthrough_body(body: &[Inst], zero_instance: bool) -> Result<()
         let full_valu_write = matches!(i.enc, Enc::Vop1 | Enc::Vop2) && (name.ends_with("_b32")
             || name.ends_with("_f32") && !name.contains("cvt") || name.starts_with("v_cvt_f32_"))
             || i.enc == Enc::Vop3 && matches!(name, "v_add_u32" | "v_sub_u32" | "v_subrev_u32"
-                | "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_fma_f32" | "v_bfe_u32" | "v_bfe_i32");
+                | "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_fma_f32" | "v_bfe_u32" | "v_bfe_i32" | "v_cndmask_b32");
         let definite_write = full_valu_write || matches!(i.enc, Enc::Mubuf | Enc::Mtbuf)
             && matches!(name, "buffer_load_format_x" | "buffer_load_format_xy" | "buffer_load_format_xyz" | "buffer_load_format_xyzw"
                 | "buffer_load_dword" | "buffer_load_dwordx2" | "buffer_load_dwordx3" | "buffer_load_dwordx4")
@@ -515,10 +554,10 @@ mod tests {
     #[test]
     fn gfx12_passthrough_copies_vertex_id_after_vertex_exec() {
         let guest = "  s_bfe_u32 vcc_hi, s3, 0x80008\n  s_and_b32 s0, s3, 0xff\n  s_lshl_b32 vcc_lo, vcc_hi, 12\n  s_or_b32 m0, s0, vcc_lo\n  s_nop 0\n  s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)\n  s_sub_i32 vcc_lo, 64, vcc_hi\n  s_lshr_b64 exec, -1, vcc_lo\n  exp prim v0, off, off, off done\n  s_sub_i32 vcc_lo, 64, s0\n  s_waitcnt expcnt(0)\n  s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v1, v5\n  s_endpgm\n";
-        let host = gfx12_preallocated_passthrough_listing(guest, false).unwrap();
+        let host = gfx12_preallocated_passthrough_listing(guest, Gfx12InstanceInput::Unused).unwrap();
         assert!(!host.contains("MSG_GS_ALLOC_REQ"));
         assert!(host.contains("s_waitcnt expcnt(0)\n  s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v5, v3\n  v_mov_b32_e32 v1, v5"));
-        assert!(gfx12_preallocated_passthrough_listing(&guest.replace("  s_waitcnt expcnt(0)", "L20:\n  s_waitcnt expcnt(0)"), false).is_err());
+        assert!(gfx12_preallocated_passthrough_listing(&guest.replace("  s_waitcnt expcnt(0)", "L20:\n  s_waitcnt expcnt(0)"), Gfx12InstanceInput::Unused).is_err());
     }
 
     #[test]
@@ -531,10 +570,10 @@ mod tests {
         a.vop1("v_mov_b32", 9, V(4));
         a.end();
         let code = crate::decode_words(&a.words()).unwrap();
-        assert!(prove_gfx12_passthrough_body(&code, false).is_err());
-        assert!(prove_gfx12_passthrough_body(&code, true).is_ok());
+        assert!(prove_gfx12_passthrough_body(&code, Gfx12InstanceInput::Unused).is_err());
+        assert!(prove_gfx12_passthrough_body(&code, Gfx12InstanceInput::Zero).is_ok());
         let listing = GFX12_PASSTHROUGH_PROLOGUE.join("\n") + "\n  v_mov_b32_e32 v9, v8\n  s_endpgm\n";
-        let host = gfx12_preallocated_passthrough_listing(&listing, true).unwrap();
+        let host = gfx12_preallocated_passthrough_listing(&listing, Gfx12InstanceInput::Zero).unwrap();
         assert!(host.contains("s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v5, v3\n  v_mov_b32_e32 v8, 0\n  v_mov_b32_e32 v9, v8"));
         let launch = GraphicsLaunch { code_base: 0, rsrc1: 0, rsrc2: 4, wave: 64, host: NativeGfx::Gfx12, stage: GraphicsStage::Primitive };
         let words = a.words();
@@ -546,9 +585,32 @@ mod tests {
     }
 
     #[test]
+    fn gfx12_hardware_instance_requires_zero_host_start_and_correct_guest_slot() {
+        let listing = GFX12_PASSTHROUGH_PROLOGUE.join("\n") + "\n  v_mov_b32_e32 v9, v8\n  s_endpgm\n";
+        let host = gfx12_preallocated_passthrough_listing(&listing, Gfx12InstanceInput::Hardware).unwrap();
+        assert!(host.contains("s_lshr_b64 exec, -1, vcc_lo\n  v_mov_b32_e32 v5, v3\n  v_mov_b32_e32 v8, v4\n  v_mov_b32_e32 v9, v8"));
+        let mut a = crate::asm::Asm::new();
+        a.vop1("v_mov_b32", 9, crate::asm::Src::V(8));
+        a.end();
+        let words = a.words();
+        let launch = GraphicsLaunch { code_base: 0, rsrc1: 0, rsrc2: 4, wave: 64, host: NativeGfx::Gfx12, stage: GraphicsStage::Primitive };
+        let program = GraphicsPlan::new(&words, launch).unwrap();
+        let check = |proof| prepare_gfx12_preallocated_instanced(&program, Descriptors::HostPatched, proof).err().unwrap().0;
+        let good = Gfx12InstanceProof { instance_count: 4, first_instance: 3, start_instance_slot: Some(1), user_data: &[0, 3], host_instance_count: 4, host_first_instance: 0, host_es_vgpr_comp_cnt: 1 };
+        // The valid instance proof reaches the deliberately absent NGG
+        // prologue, whereas the following reject before preparation.
+        assert!(check(good).contains("prologue"));
+        assert!(check(Gfx12InstanceProof { host_first_instance: 3, ..good }).contains("packet or VGPR"));
+        assert!(check(Gfx12InstanceProof { host_instance_count: 2, ..good }).contains("packet or VGPR"));
+        assert!(check(Gfx12InstanceProof { host_es_vgpr_comp_cnt: 0, ..good }).contains("packet or VGPR"));
+        assert!(check(Gfx12InstanceProof { start_instance_slot: None, ..good }).contains("user slot"));
+        assert!(check(Gfx12InstanceProof { user_data: &[0, 0], ..good }).contains("user slot"));
+    }
+
+    #[test]
     fn gfx12_passthrough_refuses_unproved_body_inputs() {
         use crate::asm::{Asm, Src::{Code, I, V}};
-        let check = |a: Asm| prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap(), false);
+        let check = |a: Asm| prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap(), Gfx12InstanceInput::Unused);
         let mut read = Asm::new();
         read.vop1("v_mov_b32", 9, V(1));
         read.end();

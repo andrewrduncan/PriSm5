@@ -94,6 +94,25 @@ pub fn prepare_gfx12_single_instance_cached(
     lookup_prepared(store, bridge, gfx, words, launch, plan.user_sgprs(), plan.pixel_writes_memory(), prepared, start, read_guest_register)
 }
 
+/// Cache a preallocated GFX12 instanced draw with the calibrated physical v4
+/// instance input and checked guest start-instance user-data and host packet.
+pub fn prepare_gfx12_instanced_cached(
+    store: &store::Store,
+    bridge: &aco::Bridge,
+    words: &[u32],
+    launch: GraphicsLaunch,
+    descriptors: Descriptors<'_>,
+    proof: reenc::Gfx12InstanceProof<'_>,
+    read_guest_register: impl Fn(u32) -> u32,
+) -> Result<PreparedGraphics, String> {
+    let gfx = GfxLevel::Gfx12;
+    validate_host(gfx, launch)?;
+    let start = Instant::now();
+    let plan = GraphicsPlan::new(words, launch).map_err(|e| e.0)?;
+    let prepared = reenc::prepare_gfx12_preallocated_instanced(&plan, descriptors, proof).map_err(|e| e.0)?;
+    lookup_prepared(store, bridge, gfx, words, launch, plan.user_sgprs(), plan.pixel_writes_memory(), prepared, start, read_guest_register)
+}
+
 /// Shader code plus the draw-time table ABI. The caller owns the table and
 /// the host image view lifetimes through GPU completion.
 pub struct PreparedHostImageGraphics {
