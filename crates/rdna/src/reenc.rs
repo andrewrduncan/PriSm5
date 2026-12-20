@@ -63,6 +63,8 @@ pub struct Stats {
     pub tsharp_shims: u32,
     /// Adjacent descriptor accesses using a copy that was already prepared.
     pub descriptor_reuses: u32,
+    /// Immediate scalar compares expanded to SOPC (gfx12 removed SOPK compares).
+    pub cmpk_lowered: u32,
     /// VGPRs taken above the program's highest.
     pub temps: u32,
 }
@@ -485,7 +487,7 @@ pub fn common_subset_with_image_uses(
     let static_jumps: crate::HashMap<u32, u32> = crate::pcflow::PcFlow::of(&code).map(|f| f.static_jumps.into_iter().collect()).unwrap_or_default();
     let wanted = |i: &Inst| {
         let name = i.base_name().unwrap_or("");
-        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc) || image_uses.contains_key(&i.pc)
+        matches!(i.ext, Ext::Sdwa(_)) || is_mul_add(name) || name.starts_with("s_cmpk_") || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc) || image_uses.contains_key(&i.pc)
     };
     if !code.iter().any(wanted) && !code.iter().any(crate::pcflow::is_pc_op) {
         st.out_insts = st.insts;
@@ -592,6 +594,16 @@ pub fn common_subset_with_image_uses(
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("S# shim decode: {}", e.0)))?.len() as u32;
             st.sampler_shims += 1;
             chunks.push(rewritten);
+            continue;
+        }
+        if let Some(compare) = name.strip_prefix("s_cmpk_") {
+            use crate::asm::Src::{I, S};
+            let imm = if compare.ends_with("_i32") { i.simm16() as i16 as i32 } else { i.simm16() as i32 };
+            let mut a = crate::asm::Asm::new();
+            a.sopc(&format!("s_cmp_{compare}"), S(i.sdst()), I(imm));
+            chunks.push(a.words());
+            st.out_insts += 1;
+            st.cmpk_lowered += 1;
             continue;
         }
         if i.is_debug_branch() {
@@ -1586,6 +1598,29 @@ mod tests {
         let (out, st) = common_subset(&w, None).unwrap();
         assert_eq!(out, w);
         assert_eq!((st.insts, st.out_insts, st.mul_adds), (2, 2, 0));
+    }
+
+    #[test]
+    fn immediate_scalar_compares_keep_signed_and_unsigned_semantics() {
+        use crate::asm::Src::{I, L};
+        let mut a = Asm::new();
+        let mut dst = 16;
+        for ty in ["i32", "u32"] {
+            for cmp in ["eq", "lg", "gt", "ge", "lt", "le"] {
+                for (value, imm) in [(0xffff_ffff, 0xffff), (0x8000, 0x8000), (0, 1)] {
+                    a.sop1("s_mov_b32", 0, L(value));
+                    a.sopk(&format!("s_cmpk_{cmp}_{ty}"), 0, imm);
+                    a.sop2("s_cselect_b32", dst, I(1), I(0));
+                    dst += 1;
+                }
+            }
+        }
+        a.end();
+        let words = a.words();
+        let (out, stats) = common_subset(&words, None).unwrap();
+        assert_eq!(stats.cmpk_lowered, 36);
+        assert_eq!(run(&out, 1), run(&words, 1));
+        assert!(!crate::decode_program(&out).unwrap().iter().any(|i| i.base_name().is_some_and(|name| name.starts_with("s_cmpk_"))));
     }
 
     /// (Measure over a store's programs, `/target/ff1-progs.bin`: what is rewritten, what refused.)
