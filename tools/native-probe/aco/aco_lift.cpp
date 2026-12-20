@@ -18,6 +18,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <array>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -459,21 +460,65 @@ main(int argc, char** argv)
       auto emit = [&](const char* mn, std::vector<std::string> ops) {
          prologue.push_back(Line{{}, mn, std::move(ops), {}});
       };
+      unsigned user = (compute_rsrc2 >> 1) & 31;
+      unsigned ids = (compute_rsrc2 >> 7) & 7;
+      bool tg_size = compute_rsrc2 & (1 << 10);
+      unsigned tg_reg = user + __builtin_popcount(ids);
+      auto sgpr = [](unsigned s) { return "s" + std::to_string(s); };
       if (gfx >= GFX12) {
-         unsigned user = (compute_rsrc2 >> 1) & 31;
-         unsigned ids = (compute_rsrc2 >> 7) & 7;
          unsigned dst = user;
-         auto sgpr = [](unsigned s) { return "s" + std::to_string(s); };
-         // GFX12 does not supply TG_SIZE as a guest-compatible SGPR. Its wave
-         // index is in TTMP8[29:25]; the rest needs workgroup-size metadata.
-         if (compute_rsrc2 & (1 << 10))
-            die("gfx12 TG_SIZE synthesis is not implemented");
+         std::string saved_scc;
+         std::string first_wave;
+         if (tg_size) {
+            // RDNA4 ISA Table 12: TG_SIZE is after user data, before the
+            // guest's restored workgroup IDs. It lacks the first-wave flag.
+            if (tg_reg >= 106)
+               die("gfx12 TG_SIZE needs valid SGPR metadata");
+            std::array<bool, 106> used{};
+            std::fill(used.begin(), used.begin() + tg_reg + 1, true);
+            for (const Line& line : code) {
+               if (line.mn.rfind("s_movrel", 0) == 0 || line.mn.rfind("s_set_gpr_idx", 0) == 0)
+                  die("gfx12 TG_SIZE synthesis needs a proved unused SGPR");
+               for (const auto& token : line.ops) {
+                  RegTok r;
+                  Mods m;
+                  if (!parse_reg(strip_mods(token, &m), &r) || r.vgpr || r.reg.reg() >= used.size())
+                     continue;
+                  for (unsigned k = r.reg.reg(); k < std::min<unsigned>(used.size(), r.reg.reg() + r.dwords); k++)
+                     used[k] = true;
+               }
+            }
+            auto spare = std::find(used.begin(), used.end(), false);
+            if (spare == used.end())
+               die("gfx12 TG_SIZE synthesis needs an unused SGPR for SCC");
+            saved_scc = sgpr(spare - used.begin());
+            *spare = true;
+            spare = std::find(used.begin(), used.end(), false);
+            if (spare == used.end())
+               die("gfx12 TG_SIZE synthesis needs an unused SGPR for first wave");
+            first_wave = sgpr(spare - used.begin());
+            emit("s_cselect_b32", {saved_scc, "1", "0"});
+            if (tg_reg != user)
+               emit("s_mov_b32", {sgpr(tg_reg), sgpr(user)});
+         }
          if (ids & 1)
             emit("s_mov_b32", {sgpr(dst++), "ttmp9"});
          if (ids & 2)
             emit("s_and_b32", {sgpr(dst++), "ttmp7", "0xffff"});
          if (ids & 4)
             emit("s_lshr_b32", {sgpr(dst++), "ttmp7", "16"});
+         if (tg_size) {
+            const std::string tg = sgpr(dst);
+            emit("s_bfe_u32", {first_wave, "ttmp8", "0x50019"});
+            emit("s_cselect_b32", {first_wave, "0", "0x80000000"});
+            emit("s_or_b32", {tg, tg, first_wave});
+            emit("s_cmp_lg_u32", {saved_scc, "0"});
+         }
+      } else if (tg_size && gfx >= GFX10_3) {
+         // RDNA2/3 add an independent wave ID at bits [24:20], reserved on
+         // the guest RDNA1. S_BITSET0 does not touch SCC and needs no scratch.
+         for (unsigned bit = 20; bit <= 24; bit++)
+            emit("s_bitset0_b32", {sgpr(tg_reg), std::to_string(bit)});
       }
       if (gfx >= GFX11) {
          unsigned local = (compute_rsrc2 >> 11) & 3;
