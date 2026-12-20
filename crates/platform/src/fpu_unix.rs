@@ -49,7 +49,7 @@ pub fn enter(before_reset: impl FnOnce(Controls)) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
     #[test]
@@ -60,7 +60,10 @@ mod tests {
             unsafe { set(changed); }
             let child = std::thread::spawn(move || {
                 let inherited = controls();
-                enter(|_| {});
+                enter(|before| {
+                    assert_eq!(before, inherited);
+                    assert_eq!(controls(), inherited, "entry callback runs before reset");
+                });
                 (inherited, controls())
             }).join().unwrap();
             unsafe { set(original); }

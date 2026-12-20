@@ -118,4 +118,3 @@ pub fn spawn_host(name: &str, stack_size: usize, f: Box<dyn FnOnce() + Send>) ->
     }
     Ok(())
 }
-
