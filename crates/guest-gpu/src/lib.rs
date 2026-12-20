@@ -7,4 +7,5 @@ pub mod opcodes;
 pub mod pm4;
 pub mod registers;
 pub mod state;
+pub mod walk;
 pub mod worklist;

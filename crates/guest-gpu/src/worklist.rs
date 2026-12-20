@@ -42,6 +42,12 @@ pub struct Deferred {
     pub by: u32,
 }
 
+impl Deferred {
+    /// `by` a draw of an earlier list of the queue: the register is as whoever runs the lists in
+    /// order finds it when this one begins.
+    pub const EARLIER: u32 = u32::MAX;
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Work {
     pub node: Node,
@@ -584,7 +590,8 @@ impl Builder {
 
     /// Seals the list and starts the next one in `into` (a recycled list, or None). Also returns
     /// the registers its draws are still to write: the next list does not know them, so whoever
-    /// seals the list hands their values in (`load`) before pushing more work.
+    /// seals the list hands in their values (`load`) or says so (`defer` by [`Deferred::EARLIER`])
+    /// before pushing more work.
     pub fn take(&mut self, into: Option<WorkList>) -> (WorkList, Vec<Deferred>) {
         let banks = &mut self.state.registers.banks;
         let mut base = self.list.arena.base.clone();
