@@ -102,6 +102,7 @@ pub fn init_bench() {
     if std::env::var("DS_FIXED_ADDRS").is_ok_and(|v| v == "bench") {
         crate::warn!("gpu: DS_FIXED_ADDRS=bench: programs hold made-up addresses; they must not run");
         rdna::translate::set_fixed_addresses(rdna::translate::FixedAddresses { zero: 0xffff_8010_0020_0000, table: 0xffff_8011_4000_0000, mirror: 0xffff_8020_0000_0000 });
+        SETTLED.store(true, std::sync::atomic::Ordering::Release);
         return;
     }
     init()
@@ -110,6 +111,21 @@ pub fn init_bench() {
 /// Makes the buffers and tells the translator their addresses: after the device and the mirror are
 /// made, before the first translation.
 pub fn init() {
+    init_inner();
+    SETTLED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether [`init`] has run: from then on a spec's key is what it stays (the addresses are part
+/// of it, `rdna::translate::Spec`'s hash). Keys made before it name nothing a session with
+/// fixed addresses uses: `precompile`'s workers wait for it (sw3 / sw4, 2026-12-20: the
+/// pipelines ahead listed 0 jobs, their keys made 0.9 s before the addresses were set).
+pub fn settled() -> bool {
+    SETTLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn init_inner() {
     if std::env::var("DS_FIXED_ADDRS").is_ok_and(|v| v == "bench") {
         crate::warn!("gpu: DS_FIXED_ADDRS=bench is the compile bench's alone (made-up addresses): ignored here, programs load their addresses");
         return;

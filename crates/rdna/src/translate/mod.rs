@@ -949,16 +949,19 @@ pub(crate) fn tr_set_now() -> u32 {
 /// Translation variable ([`tr_set::MARK_RUNS`] of a given set; off otherwise): a store's write
 /// marks use what the invocation knows from its earlier stores (`mem::marks::mark_runs`): no load
 /// of a map word it marked last, none of a page's touched bit it saw last. Part of every spec's
-/// hash.
+/// hash. Without a given set: `DS_MARK_RUNS=1` (a run adds it to its usual switches).
 pub fn mark_runs() -> bool {
-    tr_set_says(tr_set::MARK_RUNS) == Some(true)
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    tr_set_says(tr_set::MARK_RUNS).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_MARK_RUNS").ok().as_deref() == Some("1")))
 }
 
 /// Translation variable ([`tr_set::INFO_ONCE`] of a given set; off otherwise): the words about
 /// its resources (bounds, addresses, mark words) that a program reads from its data are loaded
 /// once, at its start (`T::info_word`). Part of every spec's hash.
 pub fn info_once() -> bool {
-    tr_set_says(tr_set::INFO_ONCE) == Some(true)
+    // (Without a given set: `DS_INFO_ONCE=1`.)
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    tr_set_says(tr_set::INFO_ONCE).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_INFO_ONCE").ok().as_deref() == Some("1")))
 }
 
 /// What the set in force says of one of its switches, if a set is given.

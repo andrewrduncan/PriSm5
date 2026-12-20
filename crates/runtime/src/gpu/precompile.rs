@@ -267,7 +267,10 @@ fn live_done() {
 /// (compute) and the learned recipes (graphics) with the programs' kept code. Never a compile:
 /// one not stored stays with its first use. Needs no shader objects (a title may create none).
 /// Learning stays on with it (`learning`). `DS_PIPE_AHEAD=0`: not. A session after one without
-/// it has no uses recorded yet: its gain begins with the next.
+/// it has no uses recorded yet: its gain begins with the next. Started by the Linux port's
+/// main only: elsewhere the pipelines stay with their first uses as before. GTA VI's first
+/// cutscenes with it (pa5, 2026-12-20): 964 compute and 433 graphics pipelines made 5.9 s
+/// after the list, first uses without a pipeline 573 -> 86 compute, 584 -> 371 graphics.
 pub fn pipelines_ahead() {
     if super::tune::precompile() >= 2 || TR_ONLY.load(Ordering::Relaxed) || std::env::var("DS_PIPE_AHEAD").ok().as_deref() == Some("0") {
         return;
@@ -298,12 +301,13 @@ fn live_jobs() -> Vec<(u32, Job)> {
     let mut jobs: Vec<(u32, Job)> = by_hash.into_iter().map(|(h, r)| (r, Job::Code(h))).collect();
     let codes: std::collections::HashSet<u64> = CODES.lock().as_ref().map(|m| m.keys().copied().collect()).unwrap_or_default();
     let recipes: Vec<(usize, GfxRecipe)> = gfx_learned(|g| g.recipes.iter().enumerate().filter(|(_, (_, r))| codes.contains(&r.vs) && (r.ps == 0 || codes.contains(&r.ps))).map(|(i, (_, r))| (i, r.clone())).collect());
+    let rects = std::env::var("DS_PIPE_AHEAD").ok().as_deref() == Some("2");
     for (i, r) in recipes {
         // (A rectangle list's key needs its stages' translations: GTA VI's 691 such recipes were
         // translated at the start of pa5, 2026-12-20, and none was wanted. Left to their draws
         // unless `DS_PIPE_AHEAD=2`.)
         if r.state.rect {
-            if std::env::var("DS_PIPE_AHEAD").ok().as_deref() == Some("2") {
+            if rects {
                 jobs.push((1 << 30, Job::Gfx(i)));
             }
             continue;
@@ -1011,6 +1015,12 @@ fn worker() {
     // The title creates its first shader objects before the device exists.
     while !crate::gpu::hal::ready() {
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // (And until the translator's addresses are set, where a session fixes them: they are part
+    // of every key made from here on. A session without GPU execution never sets them.)
+    let t = std::time::Instant::now();
+    while !super::fixedva::settled() && t.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     static EARLY_ONCE: std::sync::Once = std::sync::Once::new();
     EARLY_ONCE.call_once(early);
@@ -1979,7 +1989,7 @@ pub fn status() -> String {
         let a: Vec<u64> = LIVE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         let waiting = QUEUE.lock().ready.len();
         return format!(
-            "    pipelines ahead (the last sessions', from the stores, `DS_PIPE_AHEAD`): {} jobs queued at the start, {waiting} waiting; compute {} made ({:.1} ms each), {} there already, {} failed; graphics {} made ({:.1} ms each), {} there already, {} not wanted once translated, {} failed; all done after {:.1} s; this session learned {} compute specs and kept the code of {} programs\n",
+            "    pipelines ahead (the last sessions', from the stores, `DS_PIPE_AHEAD`): {} jobs queued at the start, {waiting} waiting; compute {} made ({:.1} ms each), {} there already, {} failed; graphics {} made ({:.1} ms each), {} there already, {} not wanted once translated, {} failed; all done after {:.1} s; {} pipelines kept from the start; this session learned {} compute specs and kept the code of {} programs\n",
             a[10],
             a[0],
             a[1] as f64 / a[0].max(1) as f64 / 1e6,
@@ -1991,6 +2001,7 @@ pub fn status() -> String {
             a[7],
             a[8],
             a[9] as f64 / 1e3,
+            a[0] + a[4],
             s[LEARNT],
             s[CODES_KEPT]
         );
