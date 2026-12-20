@@ -351,8 +351,9 @@ fn relocate_radv_words(view: RadvImageView<'_>, min_alignment: u64, mut descript
     Some(descriptor)
 }
 
-/// Relocate the GFX12 read-only BC1_UNORM 2D SW_MODE 1 and RGBA8_UNORM
-/// 3D SW_MODE 0 classes calibrated by stock RADV native-queue samples of
+/// Relocate the GFX12 read-only BC1_UNORM/SRGB, BC4_UNORM, BC7_UNORM/SRGB
+/// 2D SW_MODE 1 and RGBA8_UNORM 3D SW_MODE 0 classes calibrated by stock
+/// RADV native-queue samples of
 /// three exported mip views. The caller
 /// proves the dedicated OPAQUE_FD import retains the originating BO's GFX12
 /// compression PTE semantics, and that this view is used only for sampling.
@@ -361,11 +362,11 @@ fn relocate_radv_words(view: RadvImageView<'_>, min_alignment: u64, mut descript
 pub fn relocate_gfx12_sampled_radv_image_view(view: RadvImageView<'_>) -> Option<[u32; 8]> {
     let words = |bytes: &[u8]| -> Option<[u32; 8]> {
         let t = radv_descriptor_words(bytes)?;
-        // Proven actual hardware formats: BC1_UNORM 2D SW1, and
+        // Proven actual hardware formats: BC1/BC4/BC7 2D SW1, and
         // RGBA8_UNORM 3D SW0. Compression PTEs are used for reads, with
         // no write compression or alternative compression access mode.
         let class = ((t[1] >> 17) & 0xff, t[3] >> 28, (t[3] >> 20) & 31);
-        if !matches!(class, (109, 9, 1) | (42, 10, 0))
+        if !matches!(class, (109 | 110 | 115 | 121 | 122, 9, 1) | (42, 10, 0))
             || t[6] & (1 << 21) == 0 || t[6] & ((1 << 20) | (3 << 22) | (0xff << 24)) != 0
             || t[7] != 0
         {
@@ -447,6 +448,23 @@ mod tests {
             let mut bad = mip;
             bad[word] ^= bits;
             assert!(relocate_gfx12_sampled_radv_image_view(RadvImageView { descriptor: &bytes(bad), ..view }).is_none());
+        }
+    }
+
+    #[test]
+    fn gfx12_sampled_bc_formats_relocate_actual_distinct_descriptors() {
+        // Exact fa69a228 hardware-native mip view references; BC4 also has
+        // a distinct BC_SWIZZLE and DST_SEL, which must remain intact.
+        for (word1, word3) in [(0xc0dc2080u32, 0x90100facu32), (0xc0e62080, 0x92100204), (0xc0f22080, 0x90100fac), (0xc0f42080, 0x90100fac)] {
+            let base = [0x01000400, word1, 0x0001c001, word3, 0, 0x00400000, 0x00248000, 0];
+            let mut mip = base;
+            mip[1] |= 2 << 25;
+            mip[3] |= 2 << 15;
+            let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+            let view = RadvImageView { descriptor: &bytes(mip), allocation_descriptor: &bytes(base), va: 0xffff8000_01000000, size: 768, alignment: 256 };
+            let relocated = relocate_gfx12_sampled_radv_image_view(view).unwrap();
+            assert_eq!(&relocated[2..], &mip[2..]);
+            assert_eq!(relocated[1] & !0xff, mip[1] & !0xff);
         }
     }
 
