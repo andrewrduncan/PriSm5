@@ -236,8 +236,25 @@ pub fn set_store(path: std::path::PathBuf) {
 static LIVE_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// What that made: [compute pipelines made, their ns, compute there already, compute failed,
 /// graphics made, their ns, graphics there already, graphics not wanted once translated,
-/// graphics failed, mesh stages left to their draws, jobs queued].
-static LIVE: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// graphics failed, ms from the jobs' listing to the last one done, jobs queued, jobs done].
+static LIVE: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static LIVE_BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// A job of `pipelines_ahead` is done: the last one says so, with the time the list took (what
+/// the session's start paid for it, beside the status line's counts).
+fn live_done() {
+    let n = LIVE[11].fetch_add(1, Ordering::Relaxed) + 1;
+    if n == LIVE[10].load(Ordering::Relaxed) {
+        let ms = LIVE_BEGAN.get().map_or(0, |t| t.elapsed().as_millis() as u64);
+        LIVE[9].store(ms, Ordering::Relaxed);
+        crate::info!(
+            "gpu: pipelines ahead: all {n} jobs done {:.1} s after their listing: {} compute and {} graphics pipelines made and kept",
+            ms as f64 / 1e3,
+            LIVE[0].load(Ordering::Relaxed),
+            LIVE[4].load(Ordering::Relaxed)
+        );
+    }
+}
 
 /// With `precompile` below 2 (GTA VI's runs: 0, since the pass of level 2 compiled pipelines
 /// nobody needed, 1,306 of them in one run), nothing was made ahead of a first use but what a
@@ -720,6 +737,7 @@ fn early() {
         let t = std::time::Instant::now();
         let jobs = live_jobs();
         LIVE[10].store(jobs.len() as u64, Ordering::Relaxed);
+        let _ = LIVE_BEGAN.set(std::time::Instant::now());
         crate::info!(
             "gpu: pipelines ahead: {} programs' and recipes' pipelines of the last sessions queued for {} workers at the lowest priority, from the stores ({} ms to list; DS_PIPE_AHEAD=0: not)",
             jobs.len(),
@@ -1023,7 +1041,14 @@ fn worker() {
                 run(a);
                 DONE[5].fetch_add(1, Ordering::Relaxed);
             }
-            Some((_, Job::Code(h))) if LIVE_ONLY.load(Ordering::Relaxed) => live_code(h),
+            Some((_, Job::Code(h))) if LIVE_ONLY.load(Ordering::Relaxed) => {
+                live_code(h);
+                live_done();
+            }
+            Some((r, Job::Gfx(i))) if LIVE_ONLY.load(Ordering::Relaxed) => {
+                run_gfx(i, r & STARTUP == 0);
+                live_done();
+            }
             Some((_, Job::Code(h))) => run_code(h),
             Some((r, Job::Gfx(i))) => run_gfx(i, r & STARTUP == 0),
         }
@@ -1125,15 +1150,18 @@ fn run_gfx(i: usize, keep_ok: bool) {
     };
     let t = std::time::Instant::now();
     let live = LIVE_ONLY.load(Ordering::Relaxed);
-    // (A primitive shader making its own primitives is a mesh stage, `Spec::ngg_mesh`, made
-    // at its first draw: its key needs the draw's GS registers. Only for point lists (topology
-    // class 0, `exec::draw`'s `mesh_draw`): drawn otherwise it is a vertex stage, made here; GTA
-    // VI's 1,188 recipes were all left to their draws, pa2.)
-    let mesh = crate::gpu::hal::caps().mesh_shader && r.state.topology_class == 0 && code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i)));
-    if live && mesh {
-        LIVE[9].fetch_add(1, Ordering::Relaxed);
-        return;
-    }
+    // (A primitive shader making its own primitives is a mesh stage, `Spec::ngg_mesh`, where it
+    // draws a point list, made at its first draw: its key needs the draw's GS registers. Drawn
+    // otherwise it is the vertex stage the recipe gives (`shaders::without_mesh`), and every
+    // vertex program of GTA VI is such a shader (449 of 449 learned ones, 2026-12-20): the
+    // recipe is left out only where its pipeline would be compiled without knowing that one
+    // was used, not where the record of uses names the pipeline (`pipelines_ahead`) nor where
+    // only its translations are made (`translate_ahead`). Recipes learned from a mesh stage's
+    // pipeline, before `learn_gfx` left them out, give a key no draw used.)
+    let mesh = !live
+        && !TR_ONLY.load(Ordering::Relaxed)
+        && crate::gpu::hal::caps().mesh_shader
+        && code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i)));
     let made = (|| -> Result<Option<bool>, String> {
         if mesh {
             return Ok(None);
@@ -1258,6 +1286,11 @@ static GFX_DONE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// A graphics pipeline was created on a draw's path (`exec::draw`): its
 /// stages' specs and state are learned (once).
 pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&super::shaders::Translated, u64)>, state: &super::exec::GfxState) {
+    // (A mesh stage's pipeline, `Spec::ngg_mesh`, is no recipe: its key needs its draw's GS
+    // registers, which a stage does not record; made ahead it would be the vertex stage's.)
+    if vs.0.spec.ngg_mesh {
+        return;
+    }
     let Ok(vs_hash) = super::shaders::program_hash(vs.1) else { return };
     let ps_hash = match ps {
         Some(p) => match super::shaders::program_hash(p.1) {
@@ -1941,7 +1974,7 @@ pub fn status() -> String {
         let a: Vec<u64> = LIVE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         let waiting = QUEUE.lock().ready.len();
         return format!(
-            "    pipelines ahead (the last sessions', from the stores, `DS_PIPE_AHEAD`): {} jobs queued at the start, {waiting} waiting; compute {} made ({:.1} ms each), {} there already, {} failed; graphics {} made ({:.1} ms each), {} there already, {} not wanted once translated, {} failed, {} mesh stages left to their draws; this session learned {} compute specs and kept the code of {} programs\n",
+            "    pipelines ahead (the last sessions', from the stores, `DS_PIPE_AHEAD`): {} jobs queued at the start, {waiting} waiting; compute {} made ({:.1} ms each), {} there already, {} failed; graphics {} made ({:.1} ms each), {} there already, {} not wanted once translated, {} failed; all done after {:.1} s; this session learned {} compute specs and kept the code of {} programs\n",
             a[10],
             a[0],
             a[1] as f64 / a[0].max(1) as f64 / 1e6,
@@ -1952,7 +1985,7 @@ pub fn status() -> String {
             a[6],
             a[7],
             a[8],
-            a[9],
+            a[9] as f64 / 1e3,
             s[LEARNT],
             s[CODES_KEPT]
         );

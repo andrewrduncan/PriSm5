@@ -329,6 +329,12 @@ pub fn read_ahead(what: &str, dir: &std::path::Path, exts: &[&str], budget: u64)
     }).count();
     files.truncate(keep);
     files.reverse();
+    // (The order the last run loaded them in, `preload`'s list, where the directory has one:
+    // the files' times say only which session used them last.)
+    if let Ok(list) = std::fs::read_to_string(dir.join("order.lst")) {
+        let place: std::collections::HashMap<&str, usize> = list.lines().enumerate().map(|(k, l)| (l, k)).collect();
+        files.sort_by_key(|f| f.2.file_name().and_then(|n| n.to_str()).and_then(|n| place.get(n).copied()).unwrap_or(usize::MAX));
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let bytes = AtomicU64::new(0);
     std::thread::scope(|sc| {
