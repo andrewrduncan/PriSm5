@@ -1983,7 +1983,7 @@ pub fn status() -> String {
         let a: Vec<u64> = LIVE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         let waiting = QUEUE.lock().ready.len();
         return format!(
-            "    pipelines ahead (the last sessions', from the stores, `DS_PIPE_AHEAD`): {} jobs queued at the start, {waiting} waiting; compute {} made ({:.1} ms each), {} there already, {} failed; graphics {} made ({:.1} ms each), {} there already, {} not wanted once translated, {} failed; all done after {:.1} s; {} pipelines kept from the start (~{} MiB of the driver's memory at 2.6 MiB each); this session learned {} compute specs and kept the code of {} programs\n",
+            "    pipelines ahead (the last sessions', from the stores, `DS_PIPE_AHEAD`): {} jobs queued at the start, {waiting} waiting; compute {} made ({:.1} ms each), {} there already, {} failed; graphics {} made ({:.1} ms each), {} there already, {} not wanted once translated, {} failed; all done after {:.1} s; {} pipelines kept from the start; this session learned {} compute specs and kept the code of {} programs\n",
             a[10],
             a[0],
             a[1] as f64 / a[0].max(1) as f64 / 1e6,
@@ -1996,7 +1996,6 @@ pub fn status() -> String {
             a[8],
             a[9] as f64 / 1e3,
             a[0] + a[4],
-            (a[0] + a[4]) * 26 / 10,
             s[LEARNT],
             s[CODES_KEPT]
         );
