@@ -13,7 +13,7 @@
 //! decoded and counted but not rendered yet.
 
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
-use guest_gpu::pm4::{compare, Framing, Header, PacketType};
+use guest_gpu::pm4::{compare, Framing, Header};
 use guest_gpu::ir::{self, Control, ContextStack, Dispatch, Draw, Frame, Marker, Memory, Node, Op, State, Sync as IrSync};
 use guest_gpu::registers::{Bank, ControlState, Registers};
 use std::collections::{HashMap, HashSet};
@@ -5388,10 +5388,14 @@ impl Cp {
                     while c < at && seq.len() < 24 && valid(c, 4) {
                         let h = unsafe { rd32(c) };
                         let header = Header::new(h);
-                        if header.packet_type() != PacketType::Type3 {
-                            break;
-                        }
-                        let n = header.count_field() as u64 + 1;
+                        let n = match header.framing() {
+                            Framing::Packet { payload } => payload,
+                            Framing::Filler => {
+                                c += 4;
+                                continue;
+                            }
+                            _ => break,
+                        };
                         let o = header.opcode();
                         seq.push(if o == op::WRITE_DATA && valid(c + 8, 8) { format!("WRITE_DATA->{:#x}", addr64(unsafe { rd32(c + 8) }, unsafe { rd32(c + 12) })) } else { op_name(o) });
                         c += 4 * (n + 1);
