@@ -1671,6 +1671,20 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
                   }
                   p += 2;
                }
+            } else if (m.rfind("neg_lo:[", 0) == 0 || m.rfind("neg_hi:[", 0) == 0) {
+               if (!in->isVOP3P()) die("packed negation on non-VOP3P " + l.mn);
+               const bool high = m[4] == 'h';
+               if (m.back() != ']') die("bad packed negation " + m);
+               std::stringstream values(m.substr(8, m.size() - 9));
+               std::string bit;
+               unsigned k = 0;
+               while (std::getline(values, bit, ',')) {
+                  if (k >= 3 || (bit != "0" && bit != "1")) die("bad packed negation " + m);
+                  if (high) in->valu().neg_hi[k] = bit == "1";
+                  else in->valu().neg_lo[k] = bit == "1";
+                  ++k;
+               }
+               if (!k) die("empty packed negation " + m);
             } else if (dpp && m.rfind("row_shr:", 0) == 0) {
                in->dpp16().dpp_ctrl = 0x110 | strtoul(m.c_str() + 8, nullptr, 0);
             } else if (dpp && m.rfind("row_shl:", 0) == 0) {
