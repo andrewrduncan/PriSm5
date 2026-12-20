@@ -112,6 +112,14 @@ pub fn protect(va: u64, n: u64, prot: u32) -> Result<u32, u32> {
     if unsafe { VirtualProtect(va as _, n as usize, prot, &mut old) } == 0 { Err(last_error()) } else { Ok(old) }
 }
 
+/// Sets [va, va+n) read-only or read-write with the host's own call, past the emulation's
+/// bookkeeping (resident's `LINUX_DIRECT`: pages whose protection only it changes).
+#[cfg(unix)]
+pub fn protect_direct(va: u64, n: u64, writable: bool) -> bool {
+    let native = if writable { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_READ };
+    unsafe { libc::mprotect(va as _, n as usize, native) == 0 }
+}
+
 /// What the host has at an address (`query`): the region from `base` for `size` bytes with the
 /// same attributes, inside the allocation that starts at `allocation`.
 #[derive(Clone, Copy, Debug)]
