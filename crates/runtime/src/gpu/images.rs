@@ -5433,9 +5433,10 @@ pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[
             || !matches!(dk.format, hal::Format::D16_UNORM | hal::Format::D32_SFLOAT | hal::Format::D32_SFLOAT_S8_UINT)
             || img.mem.export_handle() != ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
             || im.refreshing.contains_key(&dk) || im.pending_clears.contains_key(&dk) { return None; }
-        request.depth_span = request.depth_span.max(img.span);
+        request.depth_span = request.depth_span.max(img.span).max(im.planes.span(request.depth_base, dk, false)?);
         let stencil = has_stencil(dk.format);
         if stencil != (request.stencil_base != 0) || (stencil && (request.stencil_span == 0 || im.stencil_of.get(&request.stencil_base) != Some(&dk))) { return None; }
+        if stencil { request.stencil_span = request.stencil_span.max(im.planes.span(request.stencil_base, dk, true)?); }
         if crate::mem::repaged_since(request.depth_base, request.depth_base.checked_add(request.depth_span)?, repage)
             || (stencil && crate::mem::repaged_since(request.stencil_base, request.stencil_base.checked_add(request.stencil_span)?, repage)) { return None; }
         let overlaps = |base, bytes| native_overlap(base, bytes, request.depth_base, request.depth_span)
@@ -5458,7 +5459,7 @@ pub unsafe fn export_draw_with_depth(guest_va: u64, guest_span: u64, samples: &[
         let (stencil_desc, stencil_offset) = if stencil {
             let bytes = descriptor(hal::Aspects::STENCIL)?;
             let offset = super::vk::image_export::descriptor_address(&bytes)?.checked_sub(depth_addr)?;
-            if offset == 0 || offset >= backed.size || offset % (64 << 10) != 0 { return None; }
+            if offset == 0 || offset.checked_add(u64::from(dk.width) * u64::from(dk.height))? > backed.size || offset % (64 << 10) != 0 { return None; }
             (Some(bytes), Some(offset))
         } else { (None, None) };
         let aspects = ash::vk::ImageAspectFlags::DEPTH | if stencil { ash::vk::ImageAspectFlags::STENCIL } else { ash::vk::ImageAspectFlags::empty() };
@@ -5495,6 +5496,10 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
     lease.acquire(syncobj, point)?;
     lease.discard_remapped_samples();
     let color_changed = lease.mapping_changed();
+    if lease.depth_lease.is_none() && color_changed {
+        lease.discard();
+        return Ok(NativeWriteOutcome::Discarded);
+    }
     let depth_changed = lease.depth_mapping_changed();
     let im = lease.cache.as_mut().ok_or("image cache absent")?;
     if let Some(depth) = lease.depth_lease.as_ref() {
@@ -14322,11 +14327,11 @@ mod export_lease_tests {
     fn opaque_depth_planes_share_draw_handoff() {
         let color = prepare();
         for (i, format) in [hal::Format::D16_UNORM, hal::Format::D32_SFLOAT, hal::Format::D32_SFLOAT_S8_UINT].into_iter().enumerate() {
-            let base = 0x7b00_0000 + i as u64 * 0x0100_0000;
-            let stencil_base = if has_stencil(format) { base + 0x0080_0000 } else { 0 };
-            let surface = Surface { base, format, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+            let base = 0x7b00_0000 + i as u64 * 0x0200_0000;
+            let stencil_base = if has_stencil(format) { base + 0x0100_0000 } else { 0 };
+            let surface = Surface { base, format, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base, planes: [Some(PlaneTiling { sw: 0, elem_log2: if format == hal::Format::D16_UNORM { 1 } else { 2 } }), (stencil_base != 0).then_some(PlaneTiling { sw: 0, elem_log2: 0 })], meta: 0, cmask: false, clear: [0; 2] };
             with(|im| im.surface_image(&surface)).unwrap();
-            let request = NativeDepthRequest { depth_base: base, depth_span: 0x0080_0000, stencil_base, stencil_span: if stencil_base != 0 { 0x0040_0000 } else { 0 } };
+            let request = NativeDepthRequest { depth_base: base, depth_span: 0x0100_0000, stencil_base, stencil_span: if stencil_base != 0 { 0x0040_0000 } else { 0 } };
             let lease = unsafe { export_draw_with_depth(color, crate::mem::PAGE, &[], Some(request)) }.unwrap();
             let depth = lease.depth.as_ref().unwrap();
             assert_eq!(depth.vk_format, hal::vulkan::format(format));
