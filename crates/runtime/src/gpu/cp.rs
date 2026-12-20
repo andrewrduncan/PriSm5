@@ -6044,6 +6044,8 @@ impl Cp {
                 Op::Draw(Draw::IndirectMulti { .. }) if self.run_multi(opcode) => {}
                 Op::Sync(IrSync::Event { .. } | IrSync::Acquire { .. }) | Op::Release(_) | Op::Wait(_) | Op::Memory(Memory::Write { .. }) => sync = true,
                 Op::State(State::Load { bank: Bank::Uconfig, .. }) => {}
+                // (Of these the scan keeps one register: the words of the others are not read.)
+                Op::State(State::Set { bank: Bank::Uconfig, first, values }) if !(first..first.saturating_add(values.count)).contains(&REG_PRIMITIVE_TYPE) => {}
                 Op::State(state @ (State::Set { .. } | State::IndexType(_) | State::IndexBase(_) | State::IndexCount(_) | State::Instances(_) | State::ContextControl | State::DispatchIndirectBase(_) | State::DrawIndirectBase(_))) => {
                     guest_gpu::state::apply(&mut st, &mut stack, context_defaults(), &state, &p);
                 }
