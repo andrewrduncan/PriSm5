@@ -5796,7 +5796,18 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         if tex.views.get(&sample.view_key) != Some(&sample.view) { return Err("sample view changed"); }
         if dropped(&sample.key) != 0 { return Err("sample dropped"); }
         if overlaps(key.base, span) { return Err("sample target guest overlap"); }
-        if im.map.values().any(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.span.max(i.bytes))) { return Err("sample overlaps another GPU owned image"); }
+        if let Some(other) = im.map.values().find(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.span.max(i.bytes))) {
+            // Record only the first few conflicts: guest and host allocation sizes can differ.
+            static NOTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::info!("image export: sample overlap: target {:#x} span {:#x}; sample {:#x} {:?} {}x{}x{} mips {} guest span {:#x} cache span {:#x} host bytes {:#x} stencil {:?}; other {:#x} {:?} {}x{}x{} mips {} guest span {:#x} host bytes {:#x}",
+                    key.base, span, sample.key.base, sample.key.format, sample.key.width, sample.key.height,
+                    sample.key.layers, sample.key.levels, sample_span, tex.span, tex.bytes, stencil,
+                    other.key.base, other.key.format, other.key.width, other.key.height, other.key.layers,
+                    other.key.levels, other.span, other.bytes);
+            }
+            return Err("sample overlaps another GPU owned image");
+        }
         if crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample_span), sample.repage) { return Err("sample remapped"); }
         match sample.source {
             Some((region, generation)) if super::track::protected() && tex.source == Some(region) && tex.native_source_gen == sample.source && super::track::settled_gen(region) == Some(generation) => {},
