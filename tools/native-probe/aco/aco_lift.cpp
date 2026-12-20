@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -37,11 +38,28 @@ unsigned emit_program(Program* program, std::vector<uint32_t>& code,
                       std::vector<struct aco_symbol>* symbols, bool append_endpgm);
 } // namespace aco
 
-static void
+struct LiftIn {
+   std::string target;
+   std::string listing;
+   bool keep_waits = false;
+   bool delay_alu = true;
+   bool compute_abi = false;
+   bool print_ir = false;
+   uint32_t compute_rsrc2 = 0;
+   unsigned wave_size = 64;
+};
+
+struct LiftOut {
+   std::vector<uint32_t> code;
+   unsigned vgprs = 0;
+   unsigned sgprs = 0;
+   std::string ir;
+};
+
+[[noreturn]] static void
 die(const std::string& m)
 {
-   fprintf(stderr, "aco_lift: %s\n", m.c_str());
-   exit(1);
+   throw std::runtime_error(m);
 }
 
 struct Line {
@@ -59,11 +77,9 @@ trim(const std::string& s)
 }
 
 static std::vector<Line>
-read_listing(const char* path)
+read_listing(const std::string& listing)
 {
-   std::ifstream f(path);
-   if (!f)
-      die(std::string("cannot read ") + path);
+   std::istringstream f(listing);
    std::vector<Line> out;
    std::vector<std::string> pending_label;
    std::string s;
@@ -121,10 +137,24 @@ read_listing(const char* path)
 }
 
 /* llvm (RDNA) mnemonic -> ACO opcode */
-static std::map<std::string, aco_opcode> opcode_by_name;
+using OpcodeMap = std::map<std::string, aco_opcode>;
+
+static const OpcodeMap&
+opcode_names()
+{
+   static const OpcodeMap names = [] {
+      OpcodeMap result;
+      for (int i = 0; i < (int)aco_opcode::num_opcodes; i++) {
+         if (instr_info.name[i])
+            result.emplace(instr_info.name[i], (aco_opcode)i);
+      }
+      return result;
+   }();
+   return names;
+}
 
 static aco_opcode
-lookup(std::string mn, bool* vop3, bool* e32)
+lookup(const OpcodeMap& opcode_by_name, std::string mn, bool* vop3, bool* e32)
 {
    *vop3 = false;
    *e32 = false;
@@ -256,6 +286,8 @@ parse_reg(std::string t, RegTok* r)
    } else {
       return false;
    }
+   if (lo > hi || hi >= (v ? 256u : 128u) || hi - lo + 1 > 16)
+      return false;
    *r = {PhysReg{(v ? 256u : 0u) + lo}, hi - lo + 1, v};
    return true;
 }
@@ -433,35 +465,14 @@ typed_buffer_format(const std::string& token)
    return {d, n};
 }
 
-int
-main(int argc, char** argv)
+static void
+aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats)
 {
-   if (argc < 4)
-      die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX] [--wave-size=32|64]");
-   std::string target = argv[1];
-   bool keep_waits = false, delay_alu = true;
-   bool compute_abi = false;
-   uint32_t compute_rsrc2 = 0;
-   unsigned wave_size = 64;
-   for (int i = 4; i < argc; i++) {
-      if (!strcmp(argv[i], "--keep-waits"))
-         keep_waits = true;
-      else if (!strcmp(argv[i], "--no-delay-alu"))
-         delay_alu = false;
-      else if (!strcmp(argv[i], "--wave-size=32"))
-         wave_size = 32;
-      else if (!strcmp(argv[i], "--wave-size=64"))
-         wave_size = 64;
-      else if (!strncmp(argv[i], "--compute-rsrc2=", 16)) {
-         int64_t n;
-         if (!parse_int(argv[i] + 16, &n) || n < 0 || n > UINT32_MAX)
-            die("invalid COMPUTE_PGM_RSRC2");
-         compute_rsrc2 = (uint32_t)n;
-         compute_abi = true;
-      } else {
-         die(std::string("unknown option ") + argv[i]);
-      }
-   }
+   const std::string& target = in.target;
+   const unsigned wave_size = in.wave_size;
+   const uint32_t compute_rsrc2 = in.compute_rsrc2;
+   if (wave_size != 32 && wave_size != 64)
+      die("unsupported wave size");
    amd_gfx_level gfx;
    radeon_family fam;
    if (target == "gfx103") {
@@ -476,13 +487,8 @@ main(int argc, char** argv)
       die("unknown target " + target);
    }
 
-   for (int i = 0; i < (int)aco_opcode::num_opcodes; i++) {
-      if (instr_info.name[i])
-         opcode_by_name[instr_info.name[i]] = (aco_opcode)i;
-   }
-
-   static radeon_info rad_info;
-   memset(&rad_info, 0, sizeof(rad_info));
+   const OpcodeMap& opcode_by_name = opcode_names();
+   radeon_info rad_info = {};
    rad_info.gfx_level = gfx;
    rad_info.family = fam;
    ac_fill_compiler_info(&rad_info, NULL, false);
@@ -499,15 +505,15 @@ main(int argc, char** argv)
    calc_min_waves(program.get());
    program->debug.func = nullptr;
    program->debug.private_data = nullptr;
-   program->debug.output = stderr;
+   program->debug.output = debug;
 
-   std::vector<Line> lines = read_listing(argv[2]);
+   std::vector<Line> lines = read_listing(in.listing);
    /* drop guest waits (recomputed for the host) */
    std::vector<Line> code;
    unsigned dropped = 0;
    for (Line& l : lines) {
       bool wait = l.mn.rfind("s_waitcnt", 0) == 0 || l.mn.rfind("s_wait_", 0) == 0;
-      if (wait && !keep_waits) {
+      if (wait && !in.keep_waits) {
          dropped++;
          if (!l.labels.empty()) {
             /* move the label to the next instruction */
@@ -528,11 +534,14 @@ main(int argc, char** argv)
       }
    }
 
+   if (code.empty() || std::none_of(code.begin(), code.end(), [](const Line& line) { return line.mn == "s_endpgm"; }))
+      die("listing lacks a program end");
+
    /* Guest compute entry ABI. Workgroup IDs are ordinary SGPRs until gfx12,
     * where X comes from TTMP9 and Y/Z are packed in TTMP7. gfx11+ supplies
     * local IDs packed in v0. Keep the original entry label on the guest code
     * so a branch back to guest PC 0 does not rerun the entry moves. */
-   if (compute_abi) {
+   if (in.compute_abi) {
       if (compute_rsrc2 & 1)
          die("compute entry ABI with scratch is not implemented");
       std::vector<Line> prologue;
@@ -666,7 +675,7 @@ main(int argc, char** argv)
          bool dpp = mn.size() > 4 && mn.compare(mn.size() - 4, 4, "_dpp") == 0;
          if (dpp)
             mn.resize(mn.size() - 4);
-         aco_opcode op = lookup(mn, &vop3, &e32);
+         aco_opcode op = lookup(opcode_by_name, mn, &vop3, &e32);
          Format fmt = instr_info.format[(int)op];
          if (vop3)
             fmt = (fmt == Format::VOP3 || fmt == Format::VOP3P) ? fmt : asVOP3(fmt);
@@ -1172,21 +1181,17 @@ main(int argc, char** argv)
 
    insert_waitcnt(program.get());
    insert_NOPs(program.get());
-   if (program->gfx_level >= GFX11 && delay_alu)
+   if (program->gfx_level >= GFX11 && in.delay_alu)
       insert_delay_alu(program.get());
    if (program->gfx_level >= GFX10)
       form_hard_clauses(program.get());
 
-   if (getenv("ACO_LIFT_PRINT"))
-      aco_print_program(program.get(), stdout);
+   if (in.print_ir)
+      aco_print_program(program.get(), debug);
 
-   std::vector<uint32_t> out;
-   unsigned exec_size = emit_program(program.get(), out, nullptr, false);
-   FILE* f = fopen(argv[3], "wb");
-   if (!f)
-      die("cannot write output");
-   fwrite(out.data(), 4, out.size(), f);
-   fclose(f);
+   unsigned exec_size = emit_program(program.get(), result.code, nullptr, false);
+   result.vgprs = max_v;
+   result.sgprs = program->config->num_sgprs;
    /* statistics: instructions by kind */
    unsigned waits = 0, nops = 0, delays = 0, clauses = 0, total = 0;
    for (Block& blk : program->blocks)
@@ -1202,11 +1207,99 @@ main(int argc, char** argv)
          else if (n == "s_clause")
             clauses++;
       }
-   fprintf(stderr,
-           "aco_lift %s: %zu guest instructions (%u guest waits dropped), %u blocks -> %u instructions: "
-           "%u waits, %u nops/depctr, %u delay_alu, %u clauses; %u bytes (exec %u)\n",
-           target.c_str(), code.size(), dropped, nblocks, total, waits, nops, delays, clauses,
-           (unsigned)out.size() * 4, exec_size * 4);
-   printf("vgprs %u\n", max_v);
-   return 0;
+   std::ostringstream message;
+   message << "aco_lift " << target << ": " << code.size() << " guest instructions ("
+           << dropped << " guest waits dropped), " << nblocks << " blocks -> " << total
+           << " instructions: " << waits << " waits, " << nops << " nops/depctr, "
+           << delays << " delay_alu, " << clauses << " clauses; " << result.code.size() * 4
+           << " bytes (exec " << exec_size * 4 << ")\n";
+   stats = message.str();
+}
+
+/* Library entry point. This owns all per-lift state and reports refusals to its
+ * caller. The CLI is only one consumer of the same in-memory implementation. */
+int
+aco_lift_core(const LiftIn& in, LiftOut& out, std::string& log)
+{
+   out = {};
+   log.clear();
+   std::unique_ptr<FILE, decltype(&fclose)> debug(tmpfile(), fclose);
+   if (!debug) {
+      log = "aco_lift: cannot create diagnostic stream\n";
+      return 1;
+   }
+   std::string stats;
+   int rc = 0;
+   try {
+      aco_lift_impl(in, out, debug.get(), stats);
+   } catch (const std::exception& e) {
+      stats = std::string("aco_lift: ") + e.what() + "\n";
+      out = {};
+      rc = 1;
+   }
+   rewind(debug.get());
+   char buffer[4096];
+   std::string diagnostics;
+   for (size_t n; (n = fread(buffer, 1, sizeof(buffer), debug.get())) != 0;)
+      diagnostics.append(buffer, n);
+   if (!rc && in.print_ir)
+      out.ir = std::move(diagnostics);
+   else
+      log = std::move(diagnostics);
+   log += stats;
+   return rc;
+}
+
+int
+main(int argc, char** argv)
+{
+   try {
+      if (argc < 4)
+         die("usage: aco_lift <gfx103|gfx11|gfx1151|gfx12|gfx1201> <in.s> <out.bin> [--keep-waits] [--no-delay-alu] [--compute-rsrc2=HEX] [--wave-size=32|64]");
+      LiftIn in;
+      in.target = argv[1];
+      in.print_ir = getenv("ACO_LIFT_PRINT") != nullptr;
+      for (int i = 4; i < argc; i++) {
+         if (!strcmp(argv[i], "--keep-waits"))
+            in.keep_waits = true;
+         else if (!strcmp(argv[i], "--no-delay-alu"))
+            in.delay_alu = false;
+         else if (!strcmp(argv[i], "--wave-size=32"))
+            in.wave_size = 32;
+         else if (!strcmp(argv[i], "--wave-size=64"))
+            in.wave_size = 64;
+         else if (!strncmp(argv[i], "--compute-rsrc2=", 16)) {
+            int64_t n;
+            if (!parse_int(argv[i] + 16, &n) || n < 0 || n > UINT32_MAX)
+               die("invalid COMPUTE_PGM_RSRC2");
+            in.compute_rsrc2 = (uint32_t)n;
+            in.compute_abi = true;
+         } else {
+            die(std::string("unknown option ") + argv[i]);
+         }
+      }
+      std::ifstream f(argv[2]);
+      if (!f)
+         die(std::string("cannot read ") + argv[2]);
+      std::ostringstream listing;
+      listing << f.rdbuf();
+      in.listing = listing.str();
+      LiftOut out;
+      std::string log;
+      int rc = aco_lift_core(in, out, log);
+      if (!out.ir.empty())
+         printf("%s", out.ir.c_str());
+      if (!log.empty())
+         fprintf(stderr, "%s", log.c_str());
+      if (rc)
+         return rc;
+      std::ofstream code(argv[3], std::ios::binary);
+      if (!code.write(reinterpret_cast<const char*>(out.code.data()), out.code.size() * sizeof(uint32_t)))
+         die("cannot write output");
+      printf("vgprs %u\n", out.vgprs);
+      return 0;
+   } catch (const std::exception& e) {
+      fprintf(stderr, "aco_lift: %s\n", e.what());
+      return 1;
+   }
 }
