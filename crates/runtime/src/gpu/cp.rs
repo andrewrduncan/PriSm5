@@ -158,7 +158,7 @@ fn plan_check_states(a: &ChunkState, b: &ChunkState, at: u64) {
         if BAD.fetch_add(1, Ordering::Relaxed) < 20 {
             crate::warn!("gpu: plan_check: chunk start at {at:#x}: {} (other fields differ: {other})", diff.join(", "));
         }
-    } else if n % 10000 == 0 {
+    } else if n.is_power_of_two() || n % 10000 == 0 {
         crate::info!("gpu: plan_check: {n} chunk start states checked, {} differed", BAD.load(Ordering::Relaxed));
     }
 }
