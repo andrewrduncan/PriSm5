@@ -150,7 +150,7 @@ impl Ib {
         if !d.user.is_empty() {
             self.sh(COMPUTE_USER_DATA_0, &d.user);
         }
-        // FORCE_START_AT_000; wave64 (CS_W32_EN, bit 15, clear).
+        // FORCE_START_AT_000 added; the guest's other bits kept, CS_W32_EN (bit 15) included.
         self.w.extend_from_slice(&[pkt3(DISPATCH_DIRECT, 3) | SHADER_TYPE_CS, d.groups[0], d.groups[1], d.groups[2], d.initiator | 4]);
     }
 

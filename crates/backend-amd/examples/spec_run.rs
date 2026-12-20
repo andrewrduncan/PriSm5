@@ -214,7 +214,7 @@ mod linux {
             }
             let s = mem.slice(offs[i], r.size);
             seed_region(s, r, i);
-            let unbacked = vm.mapped(r.va, r.size, Some((Section(0), offs[i])), &TicketSet::EMPTY);
+            let unbacked = vm.mapped(r.va, r.size, Some((Section(0), offs[i])), || TicketSet::EMPTY);
             if unbacked != 0 {
                 return Err(format!("region {:#x}: {unbacked} bytes could not be mapped", r.va));
             }

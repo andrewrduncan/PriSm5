@@ -167,7 +167,7 @@ fn shared_vm_and_vm_manager() {
     // 1. A guest mapping across two chunks (chunk 32 MiB by default: offset 30 MiB, 4 MiB).
     let va = 0x10_0000_0000u64;
     mem.set_u32(30 * MB, 0x5eed);
-    assert_eq!(vm.mapped(va, 4 * MB, Some((Section(0), 30 * MB)), &sub([&qa, &qb])), 0);
+    assert_eq!(vm.mapped(va, 4 * MB, Some((Section(0), 30 * MB)), || sub([&qa, &qb])), 0);
     assert!(vm.gpu_live(va, 4 * MB));
     let mut b = ib(&dev);
     b.acquire_inv();
@@ -186,7 +186,7 @@ fn shared_vm_and_vm_manager() {
 
     // 2. An alias: the same section bytes at a second guest VA.
     let alias = 0x20_0000_0000u64;
-    assert_eq!(vm.mapped(alias, MB, Some((Section(0), 30 * MB)), &sub([&qa, &qb])), 0);
+    assert_eq!(vm.mapped(alias, MB, Some((Section(0), 30 * MB)), || sub([&qa, &qb])), 0);
     let mut b = ib(&dev);
     b.write_data(alias + 0x300, &[0xA11A5]);
     b.release(notes.va + 0x800, Some(1), false, true);
@@ -201,7 +201,7 @@ fn shared_vm_and_vm_manager() {
     gate.arm(&mut b);
     b.write_data(va + 0x400, &[0x7AB]);
     let t = vm.with_bo_list(|l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
-    vm.unmapping(va, 4 * MB, &sub([&qa, &qb]));
+    vm.unmapping(va, 4 * MB, || sub([&qa, &qb]));
     assert_eq!(vm.retire(&done([&qa, &qb])), 0, "retired while the gated ticket is pending");
     gate.open();
     assert!(qa.wait(t.seq, wait).unwrap());
@@ -213,13 +213,13 @@ fn shared_vm_and_vm_manager() {
 
     // 4. Remap over a tombstone: REPLACE at once; later work sees the new backing.
     let va2 = 0x30_0000_0000u64;
-    vm.mapped(va2, MB, Some((Section(0), 0)), &sub([&qa, &qb]));
+    vm.mapped(va2, MB, Some((Section(0), 0)), || sub([&qa, &qb]));
     let mut b = ib(&dev);
     gate.arm(&mut b);
     b.write_data(va2 + 0x10, &[1]);
     let t_old = vm.with_bo_list(|l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
-    vm.unmapping(va2, MB, &sub([&qa, &qb]));
-    vm.mapped(va2, MB, Some((Section(0), 8 * MB)), &sub([&qa, &qb]));
+    vm.unmapping(va2, MB, || sub([&qa, &qb]));
+    vm.mapped(va2, MB, Some((Section(0), 8 * MB)), || sub([&qa, &qb]));
     let mut b = ib(&dev);
     b.write_data(va2 + 0x20, &[2]);
     let t_new = vm.with_bo_list(|l| qb.submit(&mut b, &[], l)).unwrap().unwrap();
@@ -265,7 +265,7 @@ fn shared_vm_and_vm_manager() {
     eprintln!("5. cross-queue syncobj wait: PASS");
 
     // 6. Everything unmapped and retired: no chunk left.
-    vm.unmapping(GUEST.0, GUEST.1 - GUEST.0, &sub([&qa, &qb]));
+    vm.unmapping(GUEST.0, GUEST.1 - GUEST.0, || sub([&qa, &qb]));
     vm.retire(&done([&qa, &qb]));
     let mut s = String::new();
     vm.status(&mut s);
@@ -312,7 +312,7 @@ fn bridge_dispatch() {
     let vm = VmManager::new(dev.clone(), mem.clone(), GUEST).expect("VM manager");
     let mut q = Queue::new(&dev, QueueId(0), Engine::Compute { ring: 0 }).unwrap();
     let out = 0x10_0000_0000u64;
-    vm.mapped(out, MB, Some((Section(0), 0)), &TicketSet::EMPTY);
+    vm.mapped(out, MB, Some((Section(0), 0)), || TicketSet::EMPTY);
     let groups = 4u32;
     let vgpr_granule = (lifted.vgprs.max(1) - 1) / 4; // RSRC1.VGPRS, wave64 granule (as E2 ran on gfx1151/gfx1201)
     let d = Dispatch {
@@ -365,7 +365,7 @@ fn queues_sink_and_retire() {
     // shared_vm_and_vm_manager (a GPU poll can block another compute context's HW queue).
     let qs = Queues::new(&dev, vm.clone(), &[Engine::Gfx, Engine::Compute { ring: 0 }]).expect("queues");
     let va = 0x40_0000_0000u64;
-    assert_eq!(vm.mapped(va, 8 * MB, Some((Section(0), 0)), &qs.submitted()), 0);
+    assert_eq!(vm.mapped(va, 8 * MB, Some((Section(0), 0)), || qs.submitted()), 0);
 
     // What the sink saw: (queue, item seq, the label word in guest memory at that moment).
     struct Seen {
@@ -442,7 +442,7 @@ fn queues_sink_and_retire() {
     eprintln!("1. items, effects, cross-queue LabelWait: PASS ({})", { let mut s = String::new(); qs.status(&mut s); s });
 
     // Unmap: the tombstone is retired by the retire thread once later work completes.
-    vm.unmapping(va, 8 * MB, &qs.submitted());
+    vm.unmapping(va, 8 * MB, || qs.submitted());
     let t = qs.submit(QueueId(0), &[Entry { item_seq: 30, item: Item::Notify }]).unwrap();
     assert!(qs.wait(t, Duration::from_secs(5)).unwrap());
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -502,7 +502,7 @@ fn va_ops_vs_inflight_work() {
     let gate = UcGate { buf: GpuBuf::with(&dev, 4096, false, false, true).unwrap(), point: std::cell::Cell::new(0) };
     let base = 0x50_0000_0000u64;
     // The gated job's own range (chunk 0).
-    assert_eq!(vm.mapped(base, MB, Some((Section(0), 0)), &TicketSet::EMPTY), 0);
+    assert_eq!(vm.mapped(base, MB, Some((Section(0), 0)), || TicketSet::EMPTY), 0);
     let all = |qa: &Queue, qb: &Queue| {
         let mut t = submitted(std::slice::from_ref(qa));
         t = t.join(&submitted(std::slice::from_ref(qb)));
@@ -532,27 +532,27 @@ fn va_ops_vs_inflight_work() {
     let control = case("control (no VA operation)", &mut qa, &mut qb, &mut |_| {});
     // Ranges prepared outside the timed window.
     let unrelated = base + 0x1_0000_0000;
-    assert_eq!(vm.mapped(unrelated, MB, Some((Section(0), 64 * MB)), &TicketSet::EMPTY), 0);
-    vm.unmapping(unrelated, MB, &TicketSet::EMPTY);
+    assert_eq!(vm.mapped(unrelated, MB, Some((Section(0), 64 * MB)), || TicketSet::EMPTY), 0);
+    vm.unmapping(unrelated, MB, || TicketSet::EMPTY);
     let clear = case("CLEAR of an unrelated idle tombstone", &mut qa, &mut qb, &mut |_| {
         vm.retire(&TicketSet::from_seqs([u64::MAX; 16]));
     });
     let map_new = case("MAP of an unrelated range, existing chunk", &mut qa, &mut qb, &mut |_| {
-        assert_eq!(vm.mapped(unrelated + 0x1000_0000, MB, Some((Section(0), 2 * MB)), &TicketSet::EMPTY), 0);
+        assert_eq!(vm.mapped(unrelated + 0x1000_0000, MB, Some((Section(0), 2 * MB)), || TicketSet::EMPTY), 0);
     });
     let map_import = case("MAP of an unrelated range, new chunk import", &mut qa, &mut qb, &mut |_| {
-        assert_eq!(vm.mapped(unrelated + 0x2000_0000, MB, Some((Section(0), 128 * MB)), &TicketSet::EMPTY), 0);
+        assert_eq!(vm.mapped(unrelated + 0x2000_0000, MB, Some((Section(0), 128 * MB)), || TicketSet::EMPTY), 0);
     });
     let replace = case("REPLACE of the gated job's own range", &mut qa, &mut qb, &mut |now| {
-        vm.unmapping(base, MB, now);
-        assert_eq!(vm.mapped(base, MB, Some((Section(0), 8 * MB)), now), 0);
+        vm.unmapping(base, MB, || *now);
+        assert_eq!(vm.mapped(base, MB, Some((Section(0), 8 * MB)), || *now), 0);
     });
     let buf = case("new ALWAYS_VALID buffer (alloc + MAP)", &mut qa, &mut qb, &mut |_| {
         std::mem::forget(GpuBuf::new(&dev, 1 << 20, false, false).unwrap());
     });
     eprintln!("summary: control {control} clear {clear} map {map_new} map+import {map_import} replace {replace} buffer {buf}");
     assert!(!control, "the control job was held: the probe itself is broken");
-    vm.unmapping(GUEST.0, GUEST.1 - GUEST.0, &all(&qa, &qb));
+    vm.unmapping(GUEST.0, GUEST.1 - GUEST.0, || all(&qa, &qb));
     assert!(qa.wait(qa.submitted(), Duration::from_secs(5)).unwrap());
     vm.retire(&all(&qa, &qb));
     drop((qa, qb, notes));

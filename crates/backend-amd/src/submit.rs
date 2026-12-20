@@ -220,12 +220,21 @@ impl Queues {
         let mut last: Option<Ticket> = None;
         let mut waits: Vec<(u32, u64)> = Vec::new();
         let flush = |ib: &mut Ib, effect: Option<u64>, queue: &mut Queue, last: &mut Option<Ticket>, waits: &mut Vec<(u32, u64)>| -> Result<(), QueueError> {
-            let t = s.vm.with_bo_list(|l| queue.submit(ib, waits, l)).map_err(QueueError::Submit)??;
+            // The arena wait happens here, outside the VM lock; under it the ticket is published
+            // before the lock goes (a guest unmapping samples it there).
+            let r = queue.reserve(ib)?;
+            let t = s
+                .vm
+                .with_bo_list(|l| {
+                    let t = queue.submit_reserved(r, waits, l)?;
+                    lane.submitted.store(t.seq, Ordering::Release);
+                    Ok::<_, QueueError>(t)
+                })
+                .map_err(QueueError::Submit)??;
             waits.clear();
             if let Some(seq) = effect {
                 lane.effects.lock().unwrap().push_back((t.seq, seq));
             }
-            lane.submitted.store(t.seq, Ordering::Release);
             *last = Some(t);
             Ok(())
         };

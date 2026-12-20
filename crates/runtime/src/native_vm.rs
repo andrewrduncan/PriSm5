@@ -71,7 +71,7 @@ pub fn init() {
         let table = crate::mem::mapping_read();
         for v in table.all() {
             if let Some(b) = backing(v) {
-                unbacked += m.vm.mapped(v.start, v.size, Some((section(b.0), b.1)), &TicketSet::EMPTY);
+                unbacked += m.vm.mapped(v.start, v.size, Some((section(b.0), b.1)), || TicketSet::EMPTY);
                 n += 1;
             }
         }
@@ -150,7 +150,7 @@ pub fn mapped(ev: &MapEvent<'_>) {
     let Some((sec, off)) = ev.backing.filter(|_| v.prot != 0) else { return };
     STATS[0].fetch_add(1, Relaxed);
     timed(|| {
-        let u = m.vm.mapped(v.start, v.size, Some((section(sec), off)), &TicketSet::EMPTY);
+        let u = m.vm.mapped(v.start, v.size, Some((section(sec), off)), || TicketSet::EMPTY);
         STATS[4].fetch_add(u, Relaxed);
     });
     report();
@@ -161,7 +161,7 @@ pub fn unmapping(ev: &MapEvent<'_>) {
     let v = ev.mapping;
     STATS[1].fetch_add(1, Relaxed);
     timed(|| {
-        m.vm.unmapping(v.start, v.size, &TicketSet::EMPTY);
+        m.vm.unmapping(v.start, v.size, || TicketSet::EMPTY);
         // No native queue can still use it: retire at once (CLEAR, chunk refs).
         m.vm.retire(&TicketSet::EMPTY);
     });

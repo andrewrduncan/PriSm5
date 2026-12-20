@@ -139,8 +139,12 @@ mod manager {
         /// A guest mapping was committed (seq order, exactly once). Never waits for GPU work or
         /// (with deferral) a chunk import. Returns the bytes the GPU cannot reach (private
         /// memory or a failed import/map); 0 for a deferred map (failures then show in stats).
-        pub fn mapped(&self, va: u64, len: u64, src: Option<(Section, u64)>, submitted: &TicketSet) -> u64 {
+        /// `submitted` is sampled under the VM lock: every submit that built its BO list before
+        /// this event has published its ticket by then (`with_bo_list`), and every later one sees
+        /// the event.
+        pub fn mapped(&self, va: u64, len: u64, src: Option<(Section, u64)>, submitted: impl FnOnce() -> TicketSet) -> u64 {
             let mut g = self.lock();
+            let submitted = &submitted();
             if self.worker.is_some() && (!g.queue.is_empty() || !g.needs(src, len).is_empty()) {
                 g.queue.push_back(Ev::Map(va, len, src, *submitted));
                 g.deferred += 1;
@@ -157,8 +161,10 @@ mod manager {
         }
 
         /// A guest mapping is going: it stays on the GPU until `submitted` completes.
-        pub fn unmapping(&self, va: u64, len: u64, submitted: &TicketSet) {
+        /// `submitted` is sampled under the VM lock, as for `mapped`.
+        pub fn unmapping(&self, va: u64, len: u64, submitted: impl FnOnce() -> TicketSet) {
             let mut g = self.lock();
+            let submitted = &submitted();
             if !g.queue.is_empty() {
                 g.queue.push_back(Ev::Unmap(va, len, *submitted));
             } else {
@@ -179,7 +185,9 @@ mod manager {
         }
 
         /// Runs `f` with the BO list handle under the VM lock, so no chunk can be released and
-        /// no mapping change slip between building the list and the submit that uses it.
+        /// no mapping change slip between building the list and the submit that uses it. `f`
+        /// must publish the submit's ticket (where `mapped`/`unmapping`'s samplers read it)
+        /// before it returns, and must not wait for the GPU.
         pub fn with_bo_list<R>(&self, f: impl FnOnce(u32) -> R) -> Result<R, String> {
             let mut g = self.current();
             let h = g.k.bo_list()?;

@@ -254,7 +254,7 @@ impl Table {
         let mut unbacked = 0;
         let Some((sec, off0)) = src else {
             for &(s, e) in &occupied {
-                self.clear(k, s, e - s);
+                let _ = self.clear(k, s, e - s);
             }
             self.insert(va, Iv { end, state: State::Unbacked, src: None });
             return len;
@@ -282,7 +282,7 @@ impl Table {
                     self.stats.failures += 1;
                     if replace {
                         // The old backing must not stay visible at a range the guest remapped.
-                        self.clear(k, at, piece);
+                        let _ = self.clear(k, at, piece);
                     }
                     self.insert(at, Iv { end: at + piece, state: State::Unbacked, src: None });
                     // A chunk imported for this piece alone has no references: release it.
@@ -310,11 +310,14 @@ impl Table {
         Ok(bo)
     }
 
-    fn clear(&mut self, k: &mut impl Kernel, va: u64, len: u64) {
+    /// False if the kernel refused: the range may still map its old pages.
+    fn clear(&mut self, k: &mut impl Kernel, va: u64, len: u64) -> bool {
         self.stats.clears += 1;
-        if k.clear(va, len).is_err() {
+        let ok = k.clear(va, len).is_ok();
+        if !ok {
             self.stats.failures += 1;
         }
+        ok
     }
 
     /// The guest is unmapping `[va, va + len)`: live parts become tombstones guarded by `now`
@@ -340,11 +343,17 @@ impl Table {
             .copied()
             .filter(|s| matches!(self.ivs[s].state, State::Retiring(u) if u.done_by(completed)))
             .collect();
+        let mut retired = 0;
         for &s in &due {
+            // A tombstone the kernel would not unmap may still be read through: it keeps its chunk
+            // references and is tried again at the next retire.
+            if !self.clear(k, s, self.ivs[&s].end - s) {
+                continue;
+            }
             let iv = self.remove(s);
-            self.clear(k, s, iv.end - s);
             let (sec, off) = iv.src.expect("retiring interval has backing");
             self.refs(k, sec, off, iv.end - s, false);
+            retired += 1;
         }
         let mut i = 0;
         while i < self.orphans.len() {
@@ -355,7 +364,7 @@ impl Table {
                 i += 1;
             }
         }
-        due.len()
+        retired
     }
 
     /// The earliest point at which `retire` has something to do (the join of every pending
@@ -448,6 +457,7 @@ mod tests {
         next: BoId,
         fail_import: bool,
         fail_map_at: Option<u64>,
+        fail_clear: bool,
     }
 
     impl Kernel for FakeVm {
@@ -478,6 +488,9 @@ mod tests {
             Ok(())
         }
         fn clear(&mut self, va: u64, len: u64) -> Result<(), String> {
+            if self.fail_clear {
+                return Err("injected".into());
+            }
             let keys: Vec<u64> = self.pages.range(va..va + len).map(|(&k, _)| k).collect();
             for k in keys {
                 self.pages.remove(&k);
@@ -544,6 +557,22 @@ mod tests {
         t.retire(&mut k, &ts(1, 9));
         assert!(k.pages.is_empty() && k.bos.is_empty());
         assert!(t.pending().is_none());
+        agree(&t, &k);
+    }
+
+    #[test]
+    fn failed_clear_keeps_the_tombstone_and_its_chunk() {
+        let (mut t, mut k) = (Table::new(4 * MB), FakeVm::default());
+        t.mapped(&mut k, 0x10_0000_0000, MB, Some((D, 0)), &TicketSet::EMPTY);
+        t.unmapping(0x10_0000_0000, MB, &ts(1, 3));
+        k.fail_clear = true;
+        assert_eq!(t.retire(&mut k, &ts(1, 3)), 0);
+        assert!(k.pages.contains_key(&0x10_0000_0000) && !k.bos.is_empty(), "chunk released under a live GPU mapping");
+        assert!(t.pending().is_some(), "tombstone dropped");
+        agree(&t, &k);
+        k.fail_clear = false;
+        assert_eq!(t.retire(&mut k, &ts(1, 3)), 1);
+        assert!(k.pages.is_empty() && k.bos.is_empty());
         agree(&t, &k);
     }
 

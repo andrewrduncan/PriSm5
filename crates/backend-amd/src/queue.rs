@@ -153,6 +153,14 @@ pub enum QueueError {
 }
 
 const ARENA: u64 = 4 << 20;
+/// An IB in the arena, not submitted yet (`Queue::reserve`).
+#[must_use]
+pub struct Reserved {
+    at: u64,
+    bytes: u64,
+    seq: u64,
+}
+
 /// IB sizes and starts are multiples of this many dwords.
 const IB_BLOCK_DW: usize = 256;
 
@@ -345,6 +353,14 @@ impl Queue {
     /// Submits `ib` (dwords; padded here) after the kernel waits `waits` (syncobj, point), with
     /// the BO list handle `bo_list` (0: none). Returns the ticket.
     pub fn submit(&mut self, ib: &mut crate::pm4::Ib, waits: &[(u32, u64)], bo_list: u32) -> Result<Ticket, QueueError> {
+        let r = self.reserve(ib)?;
+        self.submit_reserved(r, waits, bo_list)
+    }
+
+    /// The first half of `submit`: pads `ib` and copies it into the arena, waiting for old IBs
+    /// to finish if the arena is full. Call it outside the VM lock; `submit_reserved` never
+    /// waits. The queue must not submit anything else in between.
+    pub fn reserve(&mut self, ib: &mut crate::pm4::Ib) -> Result<Reserved, QueueError> {
         // Whole blocks of `IB_BLOCK_DW` (Mesa's ib_pad_dw_mask 0xff for GFX9+ gfx and compute):
         // the CP fetches IBs ahead in such blocks, so an IB that ended inside a block left its
         // tail fetched, and the next IB written there could run from those stale words. On the
@@ -357,6 +373,14 @@ impl Queue {
         let at = self.room(bytes)?;
         // SAFETY: [at, at + bytes) is free (no in-flight IB uses it).
         unsafe { std::ptr::copy_nonoverlapping(ib.w.as_ptr() as *const u8, self.arena.cpu.add(at as usize), bytes as usize) };
+        Ok(Reserved { at, bytes, seq: self.seq })
+    }
+
+    /// Submits an IB `reserve` placed, after the kernel waits `waits` (syncobj, point), with the
+    /// BO list handle `bo_list` (0: none). Returns the ticket.
+    pub fn submit_reserved(&mut self, r: Reserved, waits: &[(u32, u64)], bo_list: u32) -> Result<Ticket, QueueError> {
+        assert_eq!(r.seq, self.seq, "another submit came between reserve and submit_reserved");
+        let (at, bytes) = (r.at, r.bytes);
         let seq = self.seq + 1;
         let (ip_type, ring) = match self.engine {
             Engine::Gfx => (drm::HW_IP_GFX, 0),
