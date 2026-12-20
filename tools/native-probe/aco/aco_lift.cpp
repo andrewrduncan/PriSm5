@@ -606,7 +606,7 @@ main(int argc, char** argv)
             Instruction* in = create_instruction(op, Format::MIMG, 3 + addresses.size(), def ? 1 : 0);
             in->operands[0] = operand(l.ops[2], 32, &mm);
             in->operands[1] = l.ops.size() > 3 ? operand(l.ops[3], 16, &mm) : Operand(s4);
-            in->operands[2] = def ? Operand(v1) : operand(l.ops[0], 4, &mm);
+            in->operands[2] = def && !atomic ? Operand(v1) : operand(l.ops[0], 4, &mm);
             for (unsigned a = 0; a < addresses.size(); a++)
                in->operands[3 + a] = addresses[a];
             if (def)
@@ -633,9 +633,10 @@ main(int argc, char** argv)
                   mi.dim = d;
                } else if (m == "unorm")
                   mi.unrm = true;
-               else if (m == "glc" && gfx < GFX12)
-                  mi.cache.value |= ac_glc;
-               else if (m == "dlc" && gfx < GFX12)
+               else if (m == "glc" && (gfx < GFX12 || atomic)) {
+                  if (gfx < GFX12)
+                     mi.cache.value |= ac_glc;
+               } else if (m == "dlc" && gfx < GFX12)
                   mi.cache.value |= ac_dlc;
                else if (m == "slc" && gfx < GFX12)
                   mi.cache.value |= ac_slc;
@@ -651,6 +652,12 @@ main(int argc, char** argv)
                   mi.lwe = true;
                else
                   die("unknown image modifier " + m);
+            }
+            if (gfx >= GFX12 && atomic) {
+               // GFX10 atomics are device scoped regardless of GLC. For those
+               // instructions GLC controls the return value rather than scope.
+               mi.cache.gfx12.scope = gfx12_scope_device;
+               mi.cache.gfx12.temporal_hint = glc ? gfx12_atomic_return : 0;
             }
             mi.sync = memory_sync_info(storage_image, atomic ? semantic_atomicrmw : semantic_none);
             block.instructions.emplace_back(in);
@@ -719,7 +726,7 @@ main(int argc, char** argv)
                else
                   die("unsupported MUBUF modifier " + m);
             }
-            if (gfx >= GFX12 && cache)
+            if (gfx >= GFX12 && cache && (!atomic || (cache & ~ac_glc)))
                die("guest MUBUF cache flags need gfx12 scope conversion");
             bool def = load || (atomic && glc);
             Mods mm;
@@ -736,7 +743,12 @@ main(int argc, char** argv)
             mb.idxen = idxen;
             mb.offen = offen;
             mb.sync = memory_sync_info(storage_buffer, atomic ? semantic_atomicrmw : semantic_none);
-            mb.cache.value |= cache;
+            if (gfx >= GFX12 && atomic) {
+               mb.cache.gfx12.scope = gfx12_scope_device;
+               mb.cache.gfx12.temporal_hint = glc ? gfx12_atomic_return : 0;
+            } else {
+               mb.cache.value |= cache;
+            }
             block.instructions.emplace_back(in);
             continue;
          }
