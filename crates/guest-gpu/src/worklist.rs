@@ -136,12 +136,13 @@ pub struct WorkList {
     work: Vec<Work>,
     words: Vec<u32>,
     runs: Vec<Range<u32>>,
+    items: Vec<(u32, u64)>,
 }
 
 impl WorkList {
     fn new(groups_of: [usize; 3], base: Arc<Base>) -> Self {
         let arena = Arena { base, first_on_base: false, blocks: Vec::new(), groups: Vec::new(), roots: Vec::new(), versions: Vec::new(), deferred: Vec::new(), groups_of };
-        Self { arena, work: Vec::new(), words: Vec::new(), runs: Vec::new() }
+        Self { arena, work: Vec::new(), words: Vec::new(), runs: Vec::new(), items: Vec::new() }
     }
 
     /// Emptied, its allocations kept, to be handed back to a builder.
@@ -154,6 +155,7 @@ impl WorkList {
         self.work.clear();
         self.words.clear();
         self.runs.clear();
+        self.items.clear();
         self
     }
 
@@ -166,6 +168,13 @@ impl WorkList {
     /// within. What a backend can also take along (a wait already met, say) is its own matter.
     pub fn runs(&self) -> &[Range<u32>] {
         &self.runs
+    }
+
+    /// The completion items: a work node the CPU is to hear of (an interrupt, a flip) and the number
+    /// the front end gave it, in work order. Whoever runs the list reports the number once that node
+    /// is reached (`CompletionSink::reached`).
+    pub fn items(&self) -> &[(u32, u64)] {
+        &self.items
     }
 
     pub fn is_empty(&self) -> bool {
@@ -491,6 +500,14 @@ impl Builder {
         }
     }
 
+    /// Work node `by` of the list being built is completion item `item`. In work order, one item a
+    /// node.
+    pub fn item(&mut self, by: u32, item: u64) {
+        assert!((by as usize) < self.list.work.len(), "an item for a work node not in the list");
+        assert!(self.list.items.last().is_none_or(|last| last.0 < by), "completion items out of work order");
+        self.list.items.push((by, item));
+    }
+
     fn known(&mut self, registers: std::ops::Range<u32>) {
         let n = self.pending.len();
         self.pending.retain(|d| !registers.contains(&d.register));
@@ -732,6 +749,33 @@ mod tests {
         for w in l.work() {
             assert_eq!(l.register(w.state, Bank::Shader, 4), 7);
         }
+    }
+
+    #[test]
+    fn items_stay_with_their_list() {
+        let mut b = builder();
+        b.push(draw(), &|_| 0).unwrap();
+        let second = b.push(draw(), &|_| 0).unwrap().unwrap();
+        b.item(second, 7);
+        let (first, _) = b.take(None);
+        assert_eq!(first.items(), [(1, 7)]);
+        let n = b.push(draw(), &|_| 0).unwrap().unwrap();
+        b.item(n, 8);
+        // (Into a list that had items.)
+        let (second, _) = b.take(Some(first));
+        assert_eq!(second.items(), [(0, 8)]);
+        b.push(draw(), &|_| 0).unwrap();
+        assert!(b.take(None).0.items().is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "out of work order")]
+    fn items_come_in_work_order() {
+        let mut b = builder();
+        b.push(draw(), &|_| 0).unwrap();
+        b.push(draw(), &|_| 0).unwrap();
+        b.item(1, 1);
+        b.item(0, 2);
     }
 
     #[test]

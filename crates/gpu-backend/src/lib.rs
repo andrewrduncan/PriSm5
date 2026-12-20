@@ -9,11 +9,21 @@ pub use guest_gpu::{ir::Wait as WaitCond, worklist::WorkList};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct QueueId(pub u32);
 
+impl QueueId {
+    /// The legacy Vulkan executor retires a process-wide batch sequence in order. This
+    /// conservative completion point covers every queue through that sequence.
+    pub const GLOBAL: Self = Self(u32::MAX);
+}
+
 /// A completion point on one guest queue. Sequence numbers increase on that queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ticket {
     pub queue: QueueId,
     pub seq: u64,
+}
+
+impl Ticket {
+    pub const fn global(seq: u64) -> Self { Self { queue: QueueId::GLOBAL, seq } }
 }
 
 /// Completion points on independent queues, keeping only the latest on each queue.
@@ -96,10 +106,9 @@ pub enum WaitResult { Complete, Timeout, Failed }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlipItem {
-    pub handle: i32,
-    pub buffer: i32,
-    pub mode: u32,
-    pub argument: i64,
+    /// Guest display buffer address, and the video-out attribute set still registered for it.
+    pub address: u64,
+    pub attribute_set: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

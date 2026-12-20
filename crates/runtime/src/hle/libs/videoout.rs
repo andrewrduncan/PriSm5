@@ -901,7 +901,15 @@ fn is_hdr_format(f: u64) -> bool {
 
 /// The size display buffer `b` is registered with (its set's attribute).
 fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
-    PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).map(|a| (a.width, a.height))
+    display_size(b.set)
+}
+
+pub(crate) fn display_size(set: i32) -> Option<(u32, u32)> {
+    PORT.lock().as_ref().and_then(|p| p.sets.get(set as usize).copied().flatten()).map(|a| (a.width, a.height))
+}
+
+pub(crate) fn display_hdr(set: i32) -> bool {
+    PORT.lock().as_ref().and_then(|p| p.sets.get(set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format))
 }
 
 /// Presents a flipped display buffer: the GPU image the title rendered at
