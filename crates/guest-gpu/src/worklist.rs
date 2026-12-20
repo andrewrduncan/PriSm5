@@ -4,8 +4,8 @@
 //! State is kept as versions in the list's own arena: blocks of 32 registers, groups of 16 blocks,
 //! one root of groups per bank. A version shares every block and group that did not change, so two
 //! states have the same registers in a group exactly when the group's id is the same: ids are
-//! given to a block or group only when its contents differ from the version before. (A value that
-//! changes and later changes back gets a new id: different ids do not prove different contents.)
+//! given to a block or group only when something in it was changed since the version before. (A
+//! value that changes and changes back gets a new id: different ids do not prove different contents.)
 
 use crate::ir::{Control, Marker, Memory, Node, Op, Sync};
 use crate::registers::{Bank, ControlState, Registers};
@@ -168,6 +168,10 @@ struct Tracked {
     words: Vec<u32>,
     len: usize,
     changed: Vec<u64>,
+    /// Any bit of `changed`.
+    dirty: bool,
+    /// Whole contents were put in since the last version: blocks marked changed may be as they were.
+    replaced: bool,
     used: Vec<u64>,
 }
 
@@ -175,7 +179,7 @@ impl Tracked {
     fn new(len: usize) -> Self {
         let blocks = len.div_ceil(GROUP_WORDS) * GROUP;
         let mask = vec![0; blocks.div_ceil(64)];
-        Self { words: vec![0; blocks * BLOCK], len, changed: mask.clone(), used: mask }
+        Self { words: vec![0; blocks * BLOCK], len, changed: mask.clone(), dirty: false, replaced: false, used: mask }
     }
 
     #[inline]
@@ -187,6 +191,7 @@ impl Tracked {
         let (word, bit) = (index / BLOCK / 64, 1 << (index / BLOCK % 64));
         self.changed[word] |= bit;
         self.used[word] |= bit;
+        self.dirty = true;
     }
 
     fn replace(&mut self, words: &[u32]) {
@@ -207,6 +212,8 @@ impl Tracked {
                 now.copy_from_slice(&next);
                 self.changed[b / 64] |= 1 << (b % 64);
                 self.used[b / 64] |= 1 << (b % 64);
+                self.dirty = true;
+                self.replaced = true;
             }
         }
     }
@@ -371,9 +378,19 @@ impl Builder {
     fn version(&mut self) -> StateId {
         let a = &mut self.list.arena;
         let last = a.versions.last().copied();
+        let registers = &mut self.state.registers;
+        // (Most work follows its predecessor with no state between them.)
+        if last.is_some_and(|v| v.control == registers.control) && !self.pending_changed && registers.banks.iter().all(|b| !b.dirty) {
+            return StateId(a.versions.len() as u32 - 1);
+        }
         let mut roots = last.map_or([0; 3], |v| v.roots);
-        for (k, (bank, groups)) in self.state.registers.banks.iter_mut().zip(&mut self.groups).enumerate() {
+        for (k, (bank, groups)) in registers.banks.iter_mut().zip(&mut self.groups).enumerate() {
             let mut moved = last.is_none();
+            if !moved && !std::mem::take(&mut bank.dirty) {
+                continue;
+            }
+            bank.dirty = false;
+            let replaced = std::mem::take(&mut bank.replaced);
             for w in 0..bank.changed.len() {
                 let mut bits = std::mem::take(&mut bank.changed[w]);
                 while bits != 0 {
@@ -388,8 +405,9 @@ impl Builder {
                         let b = in_group.trailing_zeros() as usize;
                         in_group &= in_group - 1;
                         let words = &bank.words[(g * GROUP + b) * BLOCK..][..BLOCK];
-                        // (Changed and changed back: the version before still holds.)
-                        if a.blocks[group[b] as usize] != *words {
+                        // (A bank cleared and set again is mostly as it was: those blocks stay
+                        // shared. After single writes the comparison costs more than it saves.)
+                        if !replaced || a.blocks[group[b] as usize] != *words {
                             group[b] = a.blocks.len() as u32;
                             a.blocks.push(words.try_into().unwrap());
                         }
@@ -406,7 +424,7 @@ impl Builder {
                 a.roots.extend_from_slice(groups);
             }
         }
-        let control = self.state.registers.control;
+        let control = registers.control;
         let deferred = match last {
             Some(v) if !self.pending_changed => {
                 if v.roots == roots && v.control == control {
@@ -432,6 +450,8 @@ impl Builder {
         let next = into.filter(|l| l.arena.groups_of == self.list.arena.groups_of).map_or_else(|| WorkList::new(self.list.arena.groups_of), WorkList::recycle);
         for (bank, groups) in self.state.registers.banks.iter_mut().zip(&mut self.groups) {
             bank.changed.copy_from_slice(&bank.used);
+            bank.dirty = true;
+            bank.replaced = true;
             groups.fill(0);
         }
         self.pending_changed = false;
@@ -530,10 +550,13 @@ mod tests {
         for _ in 0..2 {
             b.push(draw(), &|_| 0).unwrap();
         }
-        // Rewritten with the same value, and changed and changed back.
+        // Rewritten with the same value, and the context cleared and set as it was.
         b.push(set(Bank::Shader, 4, 1), &|_| 7).unwrap();
         b.push(set(Bank::Context, 9, 1), &|_| 1).unwrap();
-        b.push(set(Bank::Context, 9, 1), &|_| 0).unwrap();
+        b.push(draw(), &|_| 0).unwrap();
+        let state = |op| Node { source: Source { address: 0, words: 1 }, header: 0, op: Op::State(op) };
+        b.push(state(State::Context(ContextStack::Clear)), &|_| 0).unwrap();
+        b.push(set(Bank::Context, 9, 1), &|_| 1).unwrap();
         b.push(draw(), &|_| 0).unwrap();
         let before = b.list.bytes();
         b.push(set(Bank::Shader, 5, 1), &|_| 8).unwrap();
@@ -541,12 +564,26 @@ mod tests {
         let added = b.list.bytes() - before;
         let (l, _) = b.take(None);
         let s: Vec<StateId> = l.work().iter().map(|w| w.state).collect();
-        assert!(s[0] == s[1] && s[1] == s[2] && s[2] != s[3]);
-        assert_ne!(l.group(s[2], Bank::Shader, 0), l.group(s[3], Bank::Shader, 0));
-        assert_eq!(l.group(s[2], Bank::Shader, 1), l.group(s[3], Bank::Shader, 1));
-        assert_eq!(l.group(s[2], Bank::Context, 0), l.group(s[3], Bank::Context, 0));
-        assert_eq!(l.group(s[3], Bank::Shader, 2), None);
+        assert!(s[0] == s[1] && s[1] != s[2] && s[2] == s[3] && s[3] != s[4]);
+        assert_ne!(l.group(s[3], Bank::Shader, 0), l.group(s[4], Bank::Shader, 0));
+        assert_eq!(l.group(s[3], Bank::Shader, 1), l.group(s[4], Bank::Shader, 1));
+        assert_eq!(l.group(s[3], Bank::Context, 0), l.group(s[4], Bank::Context, 0));
+        assert_eq!(l.group(s[4], Bank::Shader, 2), None);
         assert!(added < 400, "{added} bytes for one register and one draw");
+    }
+
+    #[test]
+    fn a_value_changed_back_reads_as_it_was() {
+        let mut b = builder();
+        b.push(set(Bank::Shader, 4, 1), &|_| 7).unwrap();
+        b.push(draw(), &|_| 0).unwrap();
+        b.push(set(Bank::Shader, 4, 1), &|_| 8).unwrap();
+        b.push(set(Bank::Shader, 4, 1), &|_| 7).unwrap();
+        b.push(draw(), &|_| 0).unwrap();
+        let (l, _) = b.take(None);
+        for w in l.work() {
+            assert_eq!(l.register(w.state, Bank::Shader, 4), 7);
+        }
     }
 
     #[test]
@@ -608,14 +645,46 @@ mod tests {
         assert!(b.take(Some(l)).0.is_empty());
     }
 
+    /// The cost of work as Demon's Souls has it (the best round's): a version every 2.5 nodes, nearly all of them of
+    /// user data; a context change every sixth of those, a uconfig one every fiftieth.
+    #[test]
+    #[ignore = "a timing, run by hand in release"]
+    fn mixed_cost() {
+        let mut b = builder();
+        let (n, mut spare, mut bytes) = (4096u32, None, 0);
+        let mut best = u128::MAX;
+        for r in 0..500 {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let v = i + r;
+                if i % 5 == 0 || i % 5 == 2 {
+                    b.push(set(Bank::Shader, 0xcc + (v % 3) * 0x40, 6), &|k| v + k as u32).unwrap();
+                    if i % 15 == 0 {
+                        b.push(set(Bank::Context, 0x200 + v % 256, 4), &|k| v + k as u32).unwrap();
+                    }
+                    if i % 125 == 0 {
+                        b.push(set(Bank::Uconfig, 0x242, 1), &|_| v).unwrap();
+                    }
+                }
+                b.push(draw(), &|_| 0).unwrap();
+            }
+            let (l, _) = b.take(spare.take());
+            best = best.min(t.elapsed().as_nanos());
+            bytes = l.bytes();
+            spare = Some(l);
+        }
+        println!("mixed: {:.1} ns and {} bytes a node; a node {} bytes, a version {}", best as f64 / f64::from(n), bytes / n as usize, size_of::<Work>(), size_of::<Version>());
+    }
+
     /// The cost of a version: one user-data block changed a draw, the context every eighth.
     #[test]
     #[ignore = "a timing, run by hand in release"]
     fn version_cost() {
         let mut b = builder();
         let (n, mut spare, mut bytes) = (20_000u32, None, 0);
-        let t = std::time::Instant::now();
-        for _ in 0..20 {
+        let mut best = u128::MAX;
+        for _ in 0..50 {
+            let t = std::time::Instant::now();
             for i in 0..n {
                 b.push(set(Bank::Shader, 0xcc, 8), &|k| i + k as u32).unwrap();
                 if i % 8 == 0 {
@@ -624,9 +693,10 @@ mod tests {
                 b.push(draw(), &|_| 0).unwrap();
             }
             let (l, _) = b.take(spare.take());
+            best = best.min(t.elapsed().as_nanos());
             bytes = l.bytes();
             spare = Some(l);
         }
-        println!("{} ns and {} bytes a draw", t.elapsed().as_nanos() / u128::from(20 * n), bytes / n as usize);
+        println!("version: {} ns and {} bytes a draw", best / u128::from(n), bytes / n as usize);
     }
 }
