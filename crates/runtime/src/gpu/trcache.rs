@@ -88,6 +88,14 @@ pub fn translator_switch() -> Option<&'static str> {
     TRANSLATOR_ENV.iter().copied().find(|v| std::env::var_os(v).is_some())
 }
 
+/// Whether this translator's store was made in this session (a translator of another source
+/// hash made the earlier ones: every program is translated again).
+static FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn fresh() -> bool {
+    FRESH.load(Ordering::Relaxed)
+}
+
 /// Where the store lives (set once at startup; none: translations are not
 /// kept). Removes the stores of other translator hashes in the background.
 pub fn set_dir(base: PathBuf) {
@@ -100,6 +108,7 @@ pub fn set_dir(base: PathBuf) {
         return;
     }
     let dir = base.join(rdna::SOURCE_HASH);
+    FRESH.store(!dir.exists(), Ordering::Relaxed);
     if std::fs::create_dir_all(&dir).is_err() || DIR.set(dir.clone()).is_err() {
         return;
     }
