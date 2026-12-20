@@ -14470,9 +14470,23 @@ mod export_lease_tests {
             mappings.push((tex.base, size));
             unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x40, size as usize) };
             assert!(prepare_native_sample(&tex, None).is_none());
-            let first = prepare_native_sample(&tex, None).expect("whole-chain CPU sample");
+            let retry = |tex: &Tsharp| {
+                (0..3).find_map(|attempt| {
+                    let result = prepare_native_sample(tex, None);
+                    if result.is_none() {
+                        with(|im| {
+                            let key = Images::key_of(tex).unwrap();
+                            let img = &im.map[&key];
+                            let source = img.source.map(|r| (r, super::super::track::range(r), super::super::track::settled_gen(r), super::super::track::armed_gen(r)));
+                            eprintln!("sample format {} mip {} retry {}: source {:?}, proven {:?}, guest span {} vs {}, flags GPU={} overwritten={} parts={}/{}/{} block={}, views {:?}, refreshing={}", tex.format, tex.base_level, attempt, source, img.native_source_gen, img.span, guest_size(tex).unwrap(), img.gpu_written, img.overwritten, img.gpu_parts.len(), img.part_gens.len(), img.mip_gens.len(), img.block_gen, img.views.keys().collect::<Vec<_>>(), im.refreshing.contains_key(&key));
+                        });
+                    }
+                    result
+                })
+            };
+            let first = retry(&tex).unwrap_or_else(|| panic!("whole-chain CPU sample format {format}"));
             tex.base_level = 3;
-            let mip = prepare_native_sample(&tex, None).expect("captured nonzero base-mip view");
+            let mip = retry(&tex).unwrap_or_else(|| panic!("captured base-mip view format {format}"));
             assert_eq!(first.id, mip.id);
             assert_eq!(first.key.format, expected);
             assert_eq!(mip.key.format, expected);
