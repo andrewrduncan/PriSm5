@@ -263,7 +263,7 @@ pub fn release(c: &Ctx, image: vk::Image) -> Result<OwnedFd, String> {
 }
 
 pub fn release_many(c: &Ctx, ranges: &[ExternalRange]) -> Result<OwnedFd, String> {
-    let (fd, release) = release_many_queued(c, ranges)?;
+    let (fd, release) = release_many_queued(c, ranges, 0)?;
     release.finish(c)?;
     Ok(fd)
 }
@@ -297,7 +297,7 @@ impl Drop for PendingRelease {
     }
 }
 
-pub(in crate::gpu) fn release_many_queued(c: &Ctx, ranges: &[ExternalRange]) -> Result<(OwnedFd, PendingRelease), String> {
+pub(in crate::gpu) fn release_many_queued(c: &Ctx, ranges: &[ExternalRange], batch_point: u64) -> Result<(OwnedFd, PendingRelease), String> {
     let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
     let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
     let sem = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind).push_next(&mut export), None) }.map_err(|e| format!("image release semaphore: {e}"))?;
@@ -310,7 +310,7 @@ pub(in crate::gpu) fn release_many_queued(c: &Ctx, ranges: &[ExternalRange]) -> 
             return Err(format!("image release fd: {e}"));
         }
     };
-    match submit_transfer(c, ranges, true, sem, 1) {
+    match submit_transfer(c, ranges, true, sem, 1, batch_point) {
         Ok(transfer) => Ok((fd, PendingRelease { sem, transfer, finished: false })),
         Err(e) => {
             if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
@@ -345,7 +345,7 @@ pub fn acquire_many(c: &Ctx, ranges: &[ExternalRange], fd: OwnedFd, point: u64) 
 }
 
 fn transfer(c: &Ctx, ranges: &[ExternalRange], release: bool, sem: vk::Semaphore, point: u64) -> Result<(), String> {
-    submit_transfer(c, ranges, release, sem, point)?.finish(c)
+    submit_transfer(c, ranges, release, sem, point, 0)?.finish(c)
 }
 
 struct SubmittedTransfer {
@@ -367,7 +367,7 @@ impl SubmittedTransfer {
 }
 
 /// A failed submitted transfer may still be in flight. Retain its resources until teardown.
-fn submit_transfer(c: &Ctx, ranges: &[ExternalRange], release: bool, sem: vk::Semaphore, point: u64) -> Result<SubmittedTransfer, String> {
+fn submit_transfer(c: &Ctx, ranges: &[ExternalRange], release: bool, sem: vk::Semaphore, point: u64, batch_point: u64) -> Result<SubmittedTransfer, String> {
     let device = &c.device;
     let pool = unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None) }.map_err(|e| format!("image handoff pool: {e}"))?;
     let fence = match unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) } {
@@ -394,7 +394,9 @@ fn submit_transfer(c: &Ctx, ranges: &[ExternalRange], release: bool, sem: vk::Se
         unsafe { device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&barriers)) };
         unsafe { device.end_command_buffer(cmd) }.map_err(|e| format!("image handoff end: {e}"))?;
         let submitted = if release {
-            c.submit_timeline(false, &[cmd], &[], &[(sem, point)], fence)
+            let previous = [(c.batches, batch_point, all)];
+            let waits = if batch_point != 0 { previous.as_slice() } else { &[] };
+            c.submit_timeline(false, &[cmd], waits, &[(sem, point)], fence)
         } else {
             c.submit_timeline(false, &[cmd], &[(sem, point, all)], &[], fence)
         };

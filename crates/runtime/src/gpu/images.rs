@@ -5322,7 +5322,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
     }
     let point = super::exec::next_seq().saturating_sub(1);
     match queued {
-        Some(submitted) if submitted == point && (super::exec::submitted_seq() >= point || super::exec::completed_seq() >= point) => {},
+        Some(submitted) if submitted == point && super::exec::queued_image_handoff_ready(point) => {},
         None if super::exec::completed_seq() >= point => {},
         _ => return None,
     }
@@ -5404,7 +5404,8 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
     }
     super::vk::image_export::set_active(true);
     let release = if queued.is_some() {
-        super::vk::image_export::release_many_queued(c, &ranges).map(|(fd, pending)| (fd, Some(pending)))
+        let wait = if super::exec::completed_seq() < point { point } else { 0 };
+        super::vk::image_export::release_many_queued(c, &ranges, wait).map(|(fd, pending)| (fd, Some(pending)))
     } else {
         super::vk::image_export::release_many(c, &ranges).map(|fd| (fd, None))
     };
