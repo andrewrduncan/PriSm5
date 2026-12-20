@@ -4918,26 +4918,11 @@ pub(super) fn hash_bytes(a: u64, n: usize) -> u64 {
 /// SLICES-th 4 KiB page starting at page `slice`. Unmapped pages count as
 /// a marker (partially resident textures map only some of their mips).
 fn slice_hash(base: u64, size: u64, slice: usize) -> u64 {
-    slice_hash_in(base, size, slice, &mut None)
-}
-
-/// `slice_hash` with the readable run last found (`span`): a texture's pieces, 256 bytes a page
-/// in each slice, are answered from it, not a readability check apiece (128 of them for 512 KiB,
-/// each of which could wait for the memory map; uploads on the recorders blocked 31 ms a flip in
-/// the texture's hash at the office, cw2, 2026-12-20). The same answer: a piece inside a
-/// readable run the map gave is readable, and any other is checked as before.
-fn slice_hash_in(base: u64, size: u64, slice: usize, span: &mut Option<(u64, u64)>) -> u64 {
     let mut h = 0u64;
     let mut a = base + 4096 * slice as u64;
     while a < base + size {
         let n = 256.min(base + size - a) as usize;
-        let inside = span.is_some_and(|(s, e)| s <= a && a + n as u64 <= e);
-        let readable = inside
-            || (super::cp::guest_readable(a, n as u64) && {
-                *span = crate::mem::readable_span_nowait(a).filter(|&(s, e)| s <= a && a + n as u64 <= e);
-                true
-            });
-        let v = if readable { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 };
+        let v = if super::cp::guest_readable(a, n as u64) { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 };
         h = h.rotate_left(5) ^ v;
         a += 4096 * SLICES as u64;
     }
@@ -4959,8 +4944,7 @@ pub(crate) fn sampled_hash(base: u64, size: u64) -> u64 {
 }
 
 fn all_hashes(base: u64, size: u64) -> [u64; SLICES] {
-    let mut span = None;
-    std::array::from_fn(|s| slice_hash_in(base, size, s, &mut span))
+    std::array::from_fn(|s| slice_hash(base, size, s))
 }
 
 pub struct Images {
