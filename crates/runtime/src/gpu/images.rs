@@ -5193,7 +5193,7 @@ pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<P
         let (view, image, _) = im.view_full(t, false, super::FRAMES.load(Ordering::Relaxed), want, None).ok()?;
         let img = im.map.get(&key)?;
         if key != requested && im.lookup(&requested, false) != Some((key, "alias")) { return None; }
-        if img.image != image || !native_sample_current_for_view(img, key != requested) || dropped(&key) != 0 || view_floor(view) != 0 { return None; }
+        if img.image != image || !native_sample_current_for_view(img, title_r8_alias(requested, key)) || dropped(&key) != 0 || view_floor(view) != 0 { return None; }
         let view_key = img.views.iter().find(|(k, v)| **v == view && k.0 == requested.format).map(|(k, _)| *k)?;
         let id = img.mem.export_id()?;
         let source = match img.source {
@@ -5362,6 +5362,9 @@ fn native_sample_current(img: &Image) -> bool {
 
 #[cfg(target_os = "linux")]
 fn native_sample_current_for_view(img: &Image, r8_alias: bool) -> bool {
+    // The new 4K R8_UINT backing is calibrated only for its normalized alias.
+    if img.key.format == hal::Format::R8_UINT && img.key.width == 3840 && img.key.height == 2160
+        && img.key.layers == 1 && img.key.levels == 1 && !img.key.ty3d && !img.key.cube && !r8_alias { return false; }
     !img.overwritten && (img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD || native_sample_colour_current(img))
         && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0
         && (img.mip_gens.is_empty() || (img.gpu_written && img.source.is_none()
@@ -15320,6 +15323,7 @@ mod export_lease_tests {
             });
             im.map[&key].write_gen
         });
+        assert!(prepare_native_sample(&tex, None).is_none(), "direct uint sample is not the normalized alias");
         tex.format = 1;
         let sample = prepare_native_sample(&tex, None).unwrap();
         assert_eq!(sample.key, key);
