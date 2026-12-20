@@ -205,6 +205,12 @@ pub(super) fn repoint(a: u64, n: u64, clear: bool, covered: Option<&mut Vec<(u64
 /// chunks not imported yet left to the helper. (Until 2026-12-18 only outside the table's span,
 /// inside it they were left to their first use: GTA VI's render heap, once moved into the mirror,
 /// had 29,000 written pages a run without an entry when the write-back came to them.)
+pub(crate) fn mapped_event(event: &gpu_backend::MapEvent<'_>) {
+    if event.kind == gpu_backend::MappingKind::Direct && event.protection != 0 {
+        mapped(event.range.start, event.range.size, event.physical);
+    }
+}
+
 pub(crate) fn mapped(a: u64, n: u64, phys: u64) {
     if !on() || a >= PT_SPACE {
         return;
@@ -405,11 +411,15 @@ fn phys_wait() -> bool {
     *ON.get_or_init(|| crate::mem::env_is("DS_PHYS_WAIT", "1"))
 }
 
-pub(crate) fn unmapped_with_gpu_writes(v: &::platform::guestmem::Vma) {
-    use ::platform::guestmem::VmaKind;
+pub(crate) fn unmapping_event(event: &gpu_backend::UnmapEvent<'_>) {
+    use gpu_backend::MappingKind;
+    let v = &event.mapping;
+    if !matches!(v.kind, MappingKind::Direct | MappingKind::Flexible) {
+        return;
+    }
     use std::sync::atomic::Ordering::Relaxed;
-    let Some(seq) = crate::gpu::exec::pending_writes(v.start, v.size) else { return };
-    let direct = v.kind == VmaKind::Direct;
+    let Some(seq) = crate::gpu::exec::pending_writes(v.range.start, v.range.size) else { return };
+    let direct = v.kind == MappingKind::Direct;
     let n = PENDING_STATS[0].fetch_add(1, Relaxed);
     if direct {
         PENDING_STATS[1].fetch_add(1, Relaxed);
@@ -418,19 +428,19 @@ pub(crate) fn unmapped_with_gpu_writes(v: &::platform::guestmem::Vma) {
         crate::info!(
             "mem: {:?} {:#x}+{:#x} '{}' unmapped while batch {seq} (completed up to {}) writes it",
             v.kind,
-            v.start,
-            v.size,
+            v.range.start,
+            v.range.size,
             v.name,
             crate::gpu::exec::completed_seq()
         );
     }
     if crate::sections::on() {
-        let off = if direct { v.phys } else { v.off };
+        let off = if direct { v.physical } else { v.section_offset };
         let mut g = PENDING_REUSE.lock();
         let done = crate::gpu::exec::completed_seq();
         g.retain(|e| e.3 > done);
         if g.len() < 4096 {
-            g.push((direct, off, v.size, seq, v.start));
+            g.push((direct, off, v.range.size, seq, v.range.start));
         }
     }
 }

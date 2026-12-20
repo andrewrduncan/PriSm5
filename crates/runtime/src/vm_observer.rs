@@ -8,6 +8,34 @@ use ::platform::guestmem::{EventStamp, Vma};
 pub(crate) struct RuntimeVmObserver;
 pub(crate) static VM_OBSERVER: RuntimeVmObserver = RuntimeVmObserver;
 
+/// Translate a synchronous platform event into the backend's guest-only vocabulary. Keep the
+/// old backing and generation on pre-unmap notifications, even if that VA is later reused.
+fn backend_mapping(event: MapEvent<'_>) -> gpu_backend::MapEvent<'_> {
+    use gpu_backend::{Backing, GuestRange, MappingKind};
+    let v = event.mapping;
+    gpu_backend::MapEvent {
+        range: GuestRange { start: v.start, size: v.size },
+        generation: event.stamp.generation,
+        seq: event.stamp.seq,
+        kind: match v.kind {
+            VmaKind::Reserved => MappingKind::Reserved,
+            VmaKind::Direct => MappingKind::Direct,
+            VmaKind::Flexible => MappingKind::Flexible,
+            VmaKind::Module => MappingKind::Module,
+            VmaKind::Internal => MappingKind::Internal,
+        },
+        protection: v.prot,
+        memory_type: v.mtype,
+        physical: v.phys,
+        section_offset: v.off,
+        backing: event.backing.map(|(section, offset)| (match section {
+            crate::sections::Sec::Dmem => Backing::Direct,
+            crate::sections::Sec::Anon => Backing::Anonymous,
+        }, offset)),
+        name: &v.name,
+    }
+}
+
 #[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct RecordedMapping {
@@ -208,19 +236,13 @@ impl VmObserver for RuntimeVmObserver {
     fn mapped(&self, event: MapEvent<'_>) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Mapped(event.into()));
-        let v = event.mapping;
-        if v.kind == VmaKind::Direct && v.prot != 0 {
-            crate::gpu::dmempool::mapped(v.start, v.size, v.phys);
-        }
+        crate::gpu::dmempool::mapped_event(&backend_mapping(event));
     }
 
     fn unmapping(&self, event: MapEvent<'_>) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Unmapping(event.into()));
-        let v = event.mapping;
-        if matches!(v.kind, VmaKind::Direct | VmaKind::Flexible) {
-            crate::gpu::dmempool::unmapped_with_gpu_writes(v);
-        }
+        crate::gpu::dmempool::unmapping_event(&gpu_backend::UnmapEvent { mapping: backend_mapping(event) });
     }
 
     fn unmapped(&self, event: UnmapEvent) {
@@ -234,7 +256,7 @@ impl VmObserver for RuntimeVmObserver {
         record_mapping_event(|| RecordedEvent::Protected(event.into(), old_prot));
         let v = event.mapping;
         if opens_direct(v.kind, old_prot, v.prot) {
-            crate::gpu::dmempool::mapped(v.start, v.size, v.phys);
+            crate::gpu::dmempool::mapped_event(&backend_mapping(event));
         }
     }
 }
