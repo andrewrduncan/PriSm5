@@ -5193,7 +5193,7 @@ pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<P
         let (view, image, _) = im.view_full(t, false, super::FRAMES.load(Ordering::Relaxed), want, None).ok()?;
         let img = im.map.get(&key)?;
         if key != requested && im.lookup(&requested, false) != Some((key, "alias")) { return None; }
-        if img.image != image || !native_sample_current(img) || dropped(&key) != 0 || view_floor(view) != 0 { return None; }
+        if img.image != image || !native_sample_current_for_view(img, key != requested) || dropped(&key) != 0 || view_floor(view) != 0 { return None; }
         let view_key = img.views.iter().find(|(k, v)| **v == view && k.0 == requested.format).map(|(k, _)| *k)?;
         let id = img.mem.export_id()?;
         let source = match img.source {
@@ -5357,6 +5357,11 @@ fn gfx12_title_sample_address(bytes: &[u8], format: u32, linear: bool) -> Option
 
 #[cfg(target_os = "linux")]
 fn native_sample_current(img: &Image) -> bool {
+    native_sample_current_for_view(img, false)
+}
+
+#[cfg(target_os = "linux")]
+fn native_sample_current_for_view(img: &Image, r8_alias: bool) -> bool {
     !img.overwritten && (img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD || native_sample_colour_current(img))
         && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0
         && (img.mip_gens.is_empty() || (img.gpu_written && img.source.is_none()
@@ -5364,7 +5369,7 @@ fn native_sample_current(img: &Image) -> bool {
                 || img.key.format == hal::Format::R16G16B16A16_SFLOAT
                     && matches!((img.key.width, img.key.height), (1280, 720) | (2560, 1440))
                     && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
-                || img.key.format == hal::Format::R8_UINT && img.key.width == 3840 && img.key.height == 2160)
+                || r8_alias && img.key.format == hal::Format::R8_UINT && img.key.width == 3840 && img.key.height == 2160)
             && img.key.levels == 1 && img.key.layers == 1 && !img.key.ty3d && !img.key.cube && img.mip_gens.len() == 1 && img.mip_gens[0] != 0
             && super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export || c.sampled_export_gfx12 && img.key.width == 160 && img.key.height == 90)))
 }
@@ -5630,7 +5635,9 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
             if !(c.gfx11_image_export || c.sampled_export_gfx12 && tex.key.width == 2560 && tex.key.height == 1440) || native_sample_depth_planes(im, tex, sample.span)? != depth
                 || crate::mem::repaged_since(depth.stencil_base, depth.stencil_base.checked_add(depth.stencil_span)?, sample.repage) { return None; }
         }
-        if tex.mem.export_id() != Some(sample.id) || sample.id == backing.id || !native_sample_current(tex)
+        let requested = ImageKey { format: sample.view_key.0, ..sample.key };
+        let r8_alias = c.gfx11_image_export && title_r8_alias(requested, sample.key);
+        if tex.mem.export_id() != Some(sample.id) || sample.id == backing.id || !native_sample_current_for_view(tex, r8_alias)
             || im.refreshing.contains_key(&sample.key) || im.pending_clears.contains_key(&sample.key)
             || tex.views.get(&sample.view_key) != Some(&sample.view)
             || dropped(&sample.key) != 0
@@ -5702,10 +5709,9 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
             let address = gfx12_title_sample_address(&desc, format, false)?;
             if address != gfx12_title_sample_address(&allocation_descriptor, format, false)? || address % backing.alignment != 0 { return None; }
         }
-        if c.gfx11_image_export && sample.key.format == hal::Format::R8_UINT {
-            let requested = ImageKey { format: sample.view_key.0, ..sample.key };
+        if r8_alias {
             let backing = &sampled_backings[index];
-            if !title_r8_alias(requested, sample.key) || im.lookup(&requested, false) != Some((sample.key, "alias"))
+            if im.lookup(&requested, false) != Some((sample.key, "alias"))
                 || backing.modifier.is_some() || backing.size != 8_847_360 || backing.alignment < 65536 { return None; }
             let words = |bytes: &[u8]| -> Option<[u32; 8]> {
                 super::vk::image_export::descriptor_address(bytes)?;
@@ -5720,22 +5726,24 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
                 || super::vk::image_export::descriptor_address(&desc)? % backing.alignment != 0 { return None; }
         }
         if c.gfx11_image_export && sampled_backings[index].modifier.is_none() && !sample.key.ty3d
+            && !tex.gpu_written && sample.source.is_some()
             && matches!((sample.key.format, sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.cube),
                 (hal::Format::R8G8B8A8_UNORM, 4, 4, 1, 1, false)
                     | (hal::Format::R8G8B8A8_SRGB, 128, 128, 1, 1, false)
                     | (hal::Format::R8G8B8A8_SRGB, 3840, 2160, 1, 1, false)) {
-            let (format, mode, size, alignment) = match (sample.key.format, sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.cube) {
-                (hal::Format::R8G8B8A8_UNORM, 4, 4, 1, 1, false) => (42, 22, 4096, 4096),
-                (hal::Format::R8G8B8A8_SRGB, 128, 128, 1, 1, false) => (66, 27, 65536, 65536),
-                (hal::Format::R8G8B8A8_SRGB, 3840, 2160, 1, 1, false) => (66, 27, 33_423_360, 65536),
+            let (format, extent_word, mode, size, alignment) = match (sample.key.format, sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.cube) {
+                (hal::Format::R8G8B8A8_UNORM, 4, 4, 1, 1, false) => (42, 0x0000c000, 22, 4096, 4096),
+                (hal::Format::R8G8B8A8_SRGB, 128, 128, 1, 1, false) => (66, 0x001fc01f, 27, 65536, 65536),
+                (hal::Format::R8G8B8A8_SRGB, 3840, 2160, 1, 1, false) => (66, 0x021bc3bf, 27, 33_423_360, 65536),
                 _ => return None,
             };
             let backing = &sampled_backings[index];
             let check = |bytes: &[u8]| {
                 let address = super::vk::image_export::descriptor_address(bytes)?;
                 let w1 = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+                let w2 = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
                 let w3 = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
-                ((w1 >> 20) & 0x1ff == format && (w3 >> 20) & 31 == mode && w3 >> 28 == 9).then_some(address)
+                ((w1 >> 20) & 0x1ff == format && w1 >> 30 == 3 && w2 == extent_word && (w3 >> 20) & 31 == mode && w3 >> 28 == 9).then_some(address)
             };
             let address = check(&desc)?;
             if backing.size != size || backing.alignment < alignment || address % backing.alignment != 0 || address != check(&allocation_descriptor)? { return None; }
