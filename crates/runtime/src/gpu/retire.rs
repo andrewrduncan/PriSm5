@@ -44,7 +44,7 @@ impl Retire {
                     perform(queue, effect);
                 }
             };
-            crate::thread::spawn_host("gpu-retire", 1 << 20, Box::new(run)).expect("gpu retire thread");
+            ::platform::thread::spawn_host("gpu-retire", 1 << 20, Box::new(run)).expect("gpu retire thread");
             Mutex::new(send)
         });
         Self { next: AtomicU64::new(1), waiting: Mutex::new(HashMap::new()), perform, thread }

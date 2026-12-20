@@ -3779,7 +3779,7 @@ fn queue(id: u32) -> &'static Queue {
     qs.push(q);
     let name = if id == GFX { "gpu-gfx".to_string() } else { format!("gpu-acb{id:#x}") };
     crate::info!("gpu: {name} command processor started");
-    crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || worker(q, &name))).expect("gpu queue thread");
+    ::platform::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || worker(q, &name))).expect("gpu queue thread");
     q
 }
 
@@ -3897,7 +3897,7 @@ mod fe3_probe {
 
     pub fn note_submission() {
         STARTED.call_once(|| {
-            let _ = crate::thread::spawn_host("gpu-fe3-probe", 1 << 20, Box::new(run));
+            let _ = ::platform::thread::spawn_host("gpu-fe3-probe", 1 << 20, Box::new(run));
         });
         *PENDING.lock() += 1;
         CV.notify_one();
@@ -4173,7 +4173,7 @@ pub fn start_profiler() {
     *PROFILE_LEAF.lock() = Some(Default::default());
     *PROFILE_ATOMIC.lock() = Some(Default::default());
     *PROFILE_ATOMIC_SITES.lock() = Some(Default::default());
-    let _ = crate::thread::spawn_host(
+    let _ = ::platform::thread::spawn_host(
         "gpu-profiler",
         1 << 20,
         Box::new(|| {

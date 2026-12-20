@@ -209,7 +209,7 @@ impl Front {
         } else if polls < 200 {
             std::hint::spin_loop();
         } else {
-            crate::thread::short_sleep(Duration::from_micros(100));
+            ::platform::thread::short_sleep(Duration::from_micros(100), super::tune::timer_sleep);
         }
     }
 

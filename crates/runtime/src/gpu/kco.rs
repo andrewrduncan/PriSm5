@@ -50,7 +50,7 @@ pub fn trigger() {
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let _ = crate::thread::spawn_host("gpu-kco", 1 << 20, Box::new(run));
+        let _ = ::platform::thread::spawn_host("gpu-kco", 1 << 20, Box::new(run));
     });
     STATS[S_TRIGGERS].fetch_add(1, Ordering::Relaxed);
     let mut g = PENDING.lock();

@@ -1,7 +1,41 @@
 //! Host thread creation, sleep and wake primitives on Unix.
 use parking_lot::{Mutex, Condvar};
 
-pub fn short_sleep(d: std::time::Duration) {
+/// Must stay alive for every thread executing guest code (including guest-created threads).
+pub struct SignalStack {
+    previous: libc::stack_t,
+    _memory: crate::reservation::Reservation,
+}
+impl SignalStack {
+    pub fn new() -> std::io::Result<Self> {
+        let size = 256 * 1024;
+        let memory = crate::reservation::Reservation::new_at(0, size + 2 * crate::reservation::PAGE)?;
+        memory.protect(crate::reservation::PAGE, size, crate::reservation::READ | crate::reservation::WRITE)?;
+        let mut previous: libc::stack_t = unsafe { std::mem::zeroed() };
+        let stack = libc::stack_t {
+            ss_sp: (memory.base() + crate::reservation::PAGE) as *mut _,
+            ss_flags: 0,
+            ss_size: size,
+        };
+        if unsafe { libc::sigaltstack(&stack, &mut previous) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            previous,
+            _memory: memory,
+        })
+    }
+}
+impl Drop for SignalStack {
+    fn drop(&mut self) {
+        if unsafe { libc::sigaltstack(&self.previous, std::ptr::null_mut()) } != 0 {
+            unsafe { libc::_exit(127) };
+        }
+    }
+}
+
+
+pub fn short_sleep(d: std::time::Duration, _timer_sleep: impl FnOnce() -> bool) {
     if d.is_zero() { std::thread::yield_now(); } else { std::thread::sleep(d); }
 }
 
@@ -10,7 +44,7 @@ impl Waker {
     pub fn new() -> Self { Self { signaled: Mutex::new(false), cv: Condvar::new() } }
     pub fn wake(&self) { *self.signaled.lock() = true; self.cv.notify_one(); }
 }
-pub fn sleep_or_wake(d: std::time::Duration, waker: &Waker) -> bool {
+pub fn sleep_or_wake(d: std::time::Duration, waker: &Waker, _timer_sleep: impl FnOnce() -> bool) -> bool {
     let deadline = std::time::Instant::now() + d;
     let mut signaled = waker.signaled.lock();
     while !*signaled {
@@ -21,7 +55,10 @@ pub fn sleep_or_wake(d: std::time::Duration, waker: &Waker) -> bool {
 }
 
 pub fn spawn_host(name: &str, stack_size: usize, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    std::thread::Builder::new().name(name.into()).stack_size(stack_size).spawn(f).map(|_| ())
+    std::thread::Builder::new().name(name.into()).stack_size(stack_size).spawn(move || {
+        let _signals = SignalStack::new().expect("guest signal stack");
+        f();
+    }).map(|_| ())
 }
 
 #[cfg(test)]
@@ -30,7 +67,7 @@ mod tests {
     fn wake_before_sleep_is_retained_and_auto_reset() {
         let w = super::Waker::new();
         w.wake();
-        assert!(super::sleep_or_wake(std::time::Duration::ZERO, &w));
-        assert!(!super::sleep_or_wake(std::time::Duration::from_millis(1), &w));
+        assert!(super::sleep_or_wake(std::time::Duration::ZERO, &w, || false));
+        assert!(!super::sleep_or_wake(std::time::Duration::from_millis(1), &w, || false));
     }
 }

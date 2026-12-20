@@ -3056,7 +3056,7 @@ fn fmt_later(job: FmtJob) -> bool {
             break;
         }
         let name = format!("gpu-fmt{i}");
-        let _ = crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || fmt_worker(name)));
+        let _ = ::platform::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || fmt_worker(name)));
     }
     FMT_CV.notify_one();
     true

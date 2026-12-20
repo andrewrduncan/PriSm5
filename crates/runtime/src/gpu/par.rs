@@ -640,7 +640,7 @@ impl Pool {
             let w2 = w.clone();
             let tname = wname.clone();
             let qname = name.to_string();
-            let r = crate::thread::spawn_host(
+            let r = ::platform::thread::spawn_host(
                 &wname,
                 8 << 20,
                 Box::new(move || {

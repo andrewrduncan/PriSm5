@@ -33,7 +33,17 @@ pub fn apply_power_optout(_on: bool) {
 pub fn sampler_priority() {
     crate::warn!("Linux sampler priority elevation is not implemented");
 }
-pub use ::platform::thread::{short_sleep, sleep_or_wake, Waker};
+pub use ::platform::thread::{spawn_host, Waker};
+
+#[inline]
+pub fn short_sleep(d: std::time::Duration) {
+    ::platform::thread::short_sleep(d, || false);
+}
+
+#[inline]
+pub fn sleep_or_wake(d: std::time::Duration, waker: &Waker) -> bool {
+    ::platform::thread::sleep_or_wake(d, waker, || false)
+}
 
 /// Starts a thread that runs guest code on a stack below 1 TiB, as on the console, where titles
 /// see their threads' stacks in their address space (ChakraCore indexes a bitmap covering the
@@ -174,12 +184,6 @@ fn reap_guest_stacks() {
     }
 }
 
-pub fn spawn_host(name: &str, stack_size: usize, f: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
-    ::platform::thread::spawn_host(name, stack_size, move || {
-        let _signals = crate::platform::signals::SignalStack::new().expect("guest signal stack");
-        f();
-    })
-}
 
 #[cfg(test)]
 mod tests {
