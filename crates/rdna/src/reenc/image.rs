@@ -4,7 +4,7 @@
 //! has established layout equivalence. Tiled/metadata-backed images need a host
 //! layout view or a shadow and are deliberately excluded by this first conversion.
 
-use super::{host_vsharp_format, sampler, take_sgprs, NativeGfx, Refusal, SamplerUse};
+use super::{dynamic_resource_format, host_vsharp_format, sampler, take_sgprs, NativeGfx, Refusal, SamplerUse};
 use crate::{Enc, Inst, OP_VCC_LO};
 use crate::asm::{Asm, Src::{I, L, S}};
 
@@ -14,6 +14,11 @@ pub struct TsharpUse {
     pub pc: u32,
     pub guest_format: u16,
     pub host: NativeGfx,
+    /// On gfx12, preserve the guest's 256-byte row alignment using a custom pitch.
+    /// The caller proves plain single-level, non-array, linear storage and that
+    /// all dynamic formats have this uncompressed texel byte size. Otherwise the
+    /// caller proves that the host's default storage layout matches the backing.
+    pub guest_pitch_bpe: Option<u8>,
 }
 
 fn host_image_format(guest: u16) -> Option<u32> {
@@ -74,7 +79,22 @@ pub fn linear_image_uses(
         if i.base_name() == Some("image_atomic_or") && guest_format != 20 {
             return Err(Refusal(format!("{:#x}: atomic image format is not R32_UINT", i.pc)));
         }
-        uses.push(TsharpUse { pc: i.pc, guest_format, host });
+        let mut guest_pitch_bpe = None;
+        if host == NativeGfx::Gfx12 && words[3] & 0x000f_f000 == 0 && words[5] & 0xf0 == 0 {
+            if let Some(format) = crate::format::gfx10(guest_format) {
+                let width = ((words[2] & 0xfff) << 2 | words[1] >> 30) + 1;
+                let height = ((words[2] >> 14) & 0x3fff) + 1;
+                let block = if format.block { 4 } else { 1 };
+                let row_bytes = width.div_ceil(block) * format.bytes();
+                if height > block && row_bytes.next_multiple_of(128) != row_bytes.next_multiple_of(256) {
+                    if format.block || !matches!(format.bytes(), 1 | 2 | 4 | 8 | 16) {
+                        return Err(Refusal(format!("{:#x}: unequal linear image pitches need a host layout view", i.pc)));
+                    }
+                    guest_pitch_bpe = Some(format.bytes() as u8);
+                }
+            }
+        }
+        uses.push(TsharpUse { pc: i.pc, guest_format, host, guest_pitch_bpe });
     }
     Ok(uses)
 }
@@ -82,23 +102,44 @@ pub fn linear_image_uses(
 /// Copy the image descriptor and convert the displaced fields. The base, size,
 /// mip levels and selectors remain in the shader's original dynamic values.
 pub(super) fn image_prefix(
-    source: u16, mut free: u128, use_info: TsharpUse,
+    source: u16, mut free: u128, use_info: TsharpUse, dynamic_formats: bool,
 ) -> Result<(Vec<u32>, u16), Refusal> {
     let pc = use_info.pc;
     if source + 8 > OP_VCC_LO {
         return Err(Refusal(format!("{pc:#x}: T# exceeds general-purpose SGPRs")));
     }
-    let format = host_image_format(use_info.guest_format).ok_or_else(|| Refusal(format!("{pc:#x}: unsupported image format")))?;
+    if let Some(bpe) = use_info.guest_pitch_bpe {
+        let matches_format = crate::format::gfx10(use_info.guest_format)
+            .is_some_and(|format| !format.block && format.bytes() == bpe as u32);
+        if use_info.host != NativeGfx::Gfx12 || !matches!(bpe, 1 | 2 | 4 | 8 | 16) ||
+            (!matches_format && !(dynamic_formats && use_info.guest_format == 0)) {
+            return Err(Refusal(format!("{pc:#x}: unsupported custom image pitch class")));
+        }
+    }
+    let static_format = if dynamic_formats { None } else {
+        Some(host_image_format(use_info.guest_format).ok_or_else(|| Refusal(format!("{pc:#x}: unsupported image format")))?)
+    };
     let unavailable = || Refusal(format!("{pc:#x}: no scalar scratch registers for T# shim"));
     let desc = take_sgprs(&mut free, 8, 4).ok_or_else(unavailable)?;
     let saved_scc = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
-    let min_lod = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
-    let temp = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
     let mut a = Asm::new();
     a.sop2("s_cselect_b32", saved_scc, I(1), I(0));
     for offset in (0..8).step_by(2) {
         a.sop1("s_mov_b64", desc + offset, S(source + offset));
     }
+    let shift = match use_info.host { NativeGfx::Gfx11 => 20, NativeGfx::Gfx12 => 17 };
+    let format = if let Some(format) = static_format {
+        L(format << shift)
+    } else {
+        let mut format_free = free;
+        let host = dynamic_resource_format(&mut a, desc + 1, &mut format_free, true).ok_or_else(unavailable)?;
+        a.sop2("s_lshl_b32", host, S(host), I(shift));
+        // Only the mapped value is live after the format selection.
+        free &= !(1u128 << host);
+        S(host)
+    };
+    let min_lod = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
+    let temp = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
     // Both hosts move word1 MIN_LOD into words5/6 and word5 MAX_MIP into word1.
     a.sop2("s_bfe_u32", min_lod, S(desc + 1), L((12 << 16) | 8));
     a.sop2("s_bfe_u32", temp, S(desc + 5), L((4 << 16) | 4));
@@ -106,7 +147,7 @@ pub(super) fn image_prefix(
     match use_info.host {
         NativeGfx::Gfx11 => {
             a.sop2("s_lshl_b32", temp, S(temp), I(16));
-            a.sop2("s_or_b32", desc + 1, S(desc + 1), L(format << 20));
+            a.sop2("s_or_b32", desc + 1, S(desc + 1), format);
             a.sop2("s_or_b32", desc + 1, S(desc + 1), S(temp));
             a.sop2("s_and_b32", desc + 2, S(desc + 2), L(0x7fff_ffff));
             a.sop2("s_lshl_b32", temp, S(min_lod), I(27));
@@ -118,7 +159,7 @@ pub(super) fn image_prefix(
         }
         NativeGfx::Gfx12 => {
             a.sop2("s_lshl_b32", temp, S(temp), I(12));
-            a.sop2("s_or_b32", desc + 1, S(desc + 1), L(format << 17));
+            a.sop2("s_or_b32", desc + 1, S(desc + 1), format);
             a.sop2("s_or_b32", desc + 1, S(desc + 1), S(temp));
             // BASE_LEVEL moved from word3 into word1, and LAST_LEVEL moved down one bit.
             a.sop2("s_bfe_u32", temp, S(source + 3), L((4 << 16) | 12));
@@ -140,13 +181,24 @@ pub(super) fn image_prefix(
             // No compression or metadata addresses. Maximum uncompressed block 256B.
             a.sop2("s_or_b32", desc + 6, S(min_lod), L(1 << 15));
             a.sop1("s_mov_b32", desc + 7, I(0));
+            if let Some(bpe) = use_info.guest_pitch_bpe {
+                // Guest WIDTH-1 spans word1[31:30] and word2[11:0]. For a
+                // power-of-two texel size, rounding the width up to 256 bytes
+                // then subtracting one is an OR with alignment-in-texels-1.
+                // gfx12 stores the custom pitch minus one in word4[15:0].
+                a.sop2("s_bfe_u32", temp, S(source + 2), L(0x000c_0000));
+                a.sop2("s_lshl_b32", temp, S(temp), I(2));
+                a.sop2("s_lshr_b32", desc + 4, S(source + 1), I(30));
+                a.sop2("s_or_b32", desc + 4, S(desc + 4), S(temp));
+                a.sop2("s_or_b32", desc + 4, S(desc + 4), I(256 / bpe as i32 - 1));
+            }
         }
     }
     a.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
     Ok((a.words(), desc))
 }
 
-pub(super) fn image_shim(i: &Inst, raw: &[u32], use_info: TsharpUse, samp: Option<SamplerUse>, free: u128) -> Result<Vec<u32>, Refusal> {
+pub(super) fn image_shim(i: &Inst, raw: &[u32], use_info: TsharpUse, samp: Option<SamplerUse>, free: u128, dynamic_formats: bool) -> Result<Vec<u32>, Refusal> {
     if !image_user(i) || raw.len() < 2 {
         return Err(Refusal(format!("{:#x}: instruction has no admitted image to convert", i.pc)));
     }
@@ -156,7 +208,7 @@ pub(super) fn image_shim(i: &Inst, raw: &[u32], use_info: TsharpUse, samp: Optio
     if samp.is_some_and(|s| s.host != use_info.host) {
         return Err(Refusal(format!("{:#x}: T# and S# host generations differ", i.pc)));
     }
-    let (mut out, desc) = image_prefix(i.mimg_srsrc(), free, use_info)?;
+    let (mut out, desc) = image_prefix(i.mimg_srsrc(), free, use_info, dynamic_formats && i.base_name() != Some("image_atomic_or"))?;
     let mut raw = raw.to_vec();
     raw[1] = (raw[1] & !(0x1f << 16)) | (desc as u32 / 4) << 16;
     if let Some(use_info) = samp {
