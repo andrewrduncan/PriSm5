@@ -385,15 +385,18 @@ struct Vsharp {
 }
 
 impl Vsharp {
-    /// GFX10 vector buffer bounds for an unswizzled descriptor. GFX11+ checks the
-    /// payload end in modes 0 and 3 instead of its start (Mesa ac_descriptors.c,
-    /// ac_set_buf_desc_word3). Keep the guest predicate in the reference.
-    fn plain_vector_oob(&self, index: u32, offset: u64) -> bool {
+    /// Plain vector buffer bounds. AMD's RDNA ISA §8.1.5 describes payload checks and
+    /// per-dword untyped accesses. Native gfx1011 and gfx1036 probes confirm end checks
+    /// in modes 0 and 3, despite the older Mesa GFX10 comment.
+    fn plain_vector_oob(&self, index: u32, offset: u64, soffset: u32, payload: u64) -> bool {
+        if self.format == 0 {
+            return true;
+        }
         match self.oob {
-            0 => index >= self.num_records || offset >= self.stride as u64,
+            0 => index >= self.num_records || offset + payload > self.stride as u64,
             1 => index >= self.num_records,
             2 => self.num_records == 0,
-            3 => index as u64 * self.stride as u64 + offset >= self.num_records as u64,
+            3 => offset + soffset as u64 + payload > self.num_records as u64,
             _ => unreachable!(),
         }
     }
@@ -1066,9 +1069,8 @@ impl<'a, E: Env> Group<'a, E> {
             }
         } else if name.starts_with("s_buffer_load_dword") {
             let v = vsharp(&self.waves[w].s[sb..sb + 4]);
-            // Bytes the descriptor covers (records x stride when strided;
-            // OOB_SELECT 2 checks nothing), as the runtime binds it.
-            let limit = if v.oob == 2 { u64::MAX } else if v.stride == 0 { v.num_records as u64 } else { v.num_records as u64 * v.stride as u64 };
+            // SMEM uses the descriptor's base, stride and num_records only (RDNA ISA §7.2.1).
+            let limit = if v.stride == 0 { v.num_records as u64 } else { v.num_records as u64 * v.stride as u64 };
             for k in 0..n {
                 let o = (off as u64 & !3) + 4 * k as u64;
                 let x = if o + 4 <= limit {
@@ -2183,21 +2185,26 @@ impl<'a, E: Env> Group<'a, E> {
                 index = index.wrapping_add(l as u32);
             }
             let voff = if offen { self.waves[w].v[va + idxen as usize][l] } else { 0 };
-            let offset = ins.buf_offset() as u64 + soff as u64 + voff as u64;
-            let oob = if !vs.swizzle {
-                vs.plain_vector_oob(index, offset)
-            } else {
-                // Swizzled addresses are not modelled by the interpreter yet. Retain
-                // the existing approximation for those descriptors.
-                match vs.oob {
-                    3 => false,
-                    _ if idxen && vs.stride != 0 => index >= vs.num_records || (vs.oob == 0 && offset + esize > vs.stride as u64),
-                    _ => {
-                        let size = if vs.stride == 0 { vs.num_records as u64 } else { vs.num_records as u64 * vs.stride as u64 };
-                        index as u64 * vs.stride as u64 + offset + esize > size
+            // SOFFSET contributes to the address and the raw bound, but not the structured
+            // offset bound. The hardware's VGPR + immediate offset is a 32-bit sum.
+            let voffset = voff.wrapping_add(ins.buf_offset()) as u64;
+            let offset = if vs.swizzle { voff as u64 + ins.buf_offset() as u64 } else { voffset } + soff as u64;
+            let oob_at = |delta: u64, payload: u64| {
+                if !vs.swizzle {
+                    vs.plain_vector_oob(index, voffset + delta, soff, payload)
+                } else {
+                    // Swizzled addresses retain the interpreter's earlier approximation.
+                    match vs.oob {
+                        3 => false,
+                        _ if idxen && vs.stride != 0 => index >= vs.num_records || (vs.oob == 0 && offset + esize > vs.stride as u64),
+                        _ => {
+                            let size = if vs.stride == 0 { vs.num_records as u64 } else { vs.num_records as u64 * vs.stride as u64 };
+                            index as u64 * vs.stride as u64 + offset + esize > size
+                        }
                     }
                 }
             };
+            let oob = oob_at(0, esize);
             let a = vs.base + index as u64 * vs.stride as u64 + offset;
             if name.starts_with("buffer_load") || name.starts_with("tbuffer_load") {
                 if typed {
@@ -2210,18 +2217,23 @@ impl<'a, E: Env> Group<'a, E> {
                             raw[k] = u32::from_le_bytes(x);
                         }
                     }
-                    let (vals, _) = unpack(fmt, &raw).ok_or_else(|| format!("{:#x}: buffer format {fmt} not emulated", ins.pc))?;
+                    let vals = if oob { [0; 4] } else {
+                        unpack(fmt, &raw).ok_or_else(|| format!("{:#x}: buffer format {fmt} not emulated", ins.pc))?.0
+                    };
                     let float = fm.is_some_and(|f| f.num.is_float());
-                    let vals = if oob { [0; 4] } else if ins.enc == Enc::Mtbuf { vals } else { swizzle(&vals, vs.dst_sel, float) };
+                    let vals = if ins.enc == Enc::Mtbuf || vs.format == 0 { vals } else { swizzle(&vals, vs.dst_sel, float) };
                     for k in 0..ncomp {
                         self.waves[w].v[vd + k][l] = vals[k];
                     }
                 } else {
                     let (n, signed) = elem(name);
                     if n >= 4 {
-                        let b = if oob { vec![0u8; n] } else { self.rd(a, n) };
                         for k in 0..n / 4 {
-                            self.waves[w].v[vd + k][l] = u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
+                            let delta = 4 * k as u64;
+                            let x = if oob_at(delta, 4) { 0 } else {
+                                u32::from_le_bytes(self.rd(a + delta, 4)[..4].try_into().unwrap())
+                            };
+                            self.waves[w].v[vd + k][l] = x;
                         }
                     } else {
                         let b = if oob { vec![0u8; n] } else { self.rd(a, n) };
@@ -2230,10 +2242,8 @@ impl<'a, E: Env> Group<'a, E> {
                     }
                 }
             } else if name.starts_with("buffer_store") || name.starts_with("tbuffer_store") {
-                if oob {
-                    continue;
-                }
                 if typed {
+                    if oob { continue; }
                     let mut vals = [0u32; 4];
                     for (k, x) in vals.iter_mut().enumerate().take(ncomp) {
                         *x = self.sdata(w, vd + k, l);
@@ -2243,12 +2253,14 @@ impl<'a, E: Env> Group<'a, E> {
                     self.env.write(a, &bytes);
                 } else {
                     let (n, _) = elem(name);
-                    let mut bytes = Vec::new();
                     for k in 0..n.div_ceil(4) {
-                        bytes.extend_from_slice(&self.sdata(w, vd + k, l).to_le_bytes());
+                        let delta = 4 * k as u64;
+                        let width = (n - 4 * k).min(4);
+                        if !oob_at(delta, width as u64) {
+                            let bytes = self.sdata(w, vd + k, l).to_le_bytes();
+                            self.env.write(a + delta, &bytes[..width]);
+                        }
                     }
-                    bytes.truncate(n);
-                    self.env.write(a, &bytes);
                 }
             } else if let Some(op) = name.strip_prefix("buffer_atomic_") {
                 if oob {
@@ -2907,22 +2919,24 @@ fn cube(name: &str, x: f32, y: f32, z: f32) -> f32 {
 
 #[test]
 fn guest_plain_vector_buffer_bounds() {
-    let desc = |stride: u32, records: u32, mode: u32| vsharp(&[0, stride << 16, records, mode << 28]);
+    let desc = |stride: u32, records: u32, mode: u32| vsharp(&[0, stride << 16, records, (20 << 12) | (mode << 28)]);
     let offsets = [0, 4, 8, 12];
-    // A four-byte payload starting at offset 4 of a six-byte range is allowed by gfx10.
     let cases = [
-        (desc(6, 1, 0), [false, false, true, true]),
+        (desc(6, 1, 0), [false, true, true, true]),
         (desc(6, 1, 1), [false, false, false, false]),
         (desc(0, 1, 2), [false, false, false, false]),
         (desc(0, 0, 2), [true, true, true, true]),
-        (desc(0, 6, 3), [false, false, true, true]),
+        (desc(0, 6, 3), [false, true, true, true]),
     ];
     for (v, expected) in cases {
-        assert_eq!(offsets.map(|offset| v.plain_vector_oob(0, offset)), expected);
+        assert_eq!(offsets.map(|offset| v.plain_vector_oob(0, offset, 0, 4)), expected);
     }
-    assert!(desc(6, 1, 0).plain_vector_oob(1, 0));
-    assert!(desc(6, 1, 1).plain_vector_oob(1, 0));
-    assert!(desc(6, 6, 3).plain_vector_oob(1, 0));
+    assert!(desc(6, 1, 0).plain_vector_oob(1, 0, 0, 4));
+    assert!(desc(6, 1, 1).plain_vector_oob(1, 0, 0, 4));
+    assert!(!desc(6, 1, 0).plain_vector_oob(0, 0, 4, 4));
+    assert!(desc(0, 6, 3).plain_vector_oob(0, 0, 4, 4));
+    assert!(!desc(6, 6, 3).plain_vector_oob(1, 0, 0, 4));
+    assert!(vsharp(&[0, 0, 64, 2 << 28]).plain_vector_oob(0, 0, 0, 4));
 }
 
 #[cfg(test)]
