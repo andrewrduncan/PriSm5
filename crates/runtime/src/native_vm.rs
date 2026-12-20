@@ -18,6 +18,8 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
+mod e2_prepare;
+
 struct Mirror {
     vm: VmManager,
     dev: Arc<Device>,
@@ -361,11 +363,12 @@ pub fn status() -> String {
 /// first run to `<spec>.native.bin`, and compares them with the translated path's
 /// `<spec>.vk.bin` (patched and code bytes skipped).
 #[allow(clippy::too_many_arguments)]
-pub fn e2_native(path: &std::path::Path, j: &serde_json::Value, regions: &[(u64, u64)], code_va: u64, rsrc1: u32, rsrc2: u32, initiator: u32, groups: &[u32], threads: &[u32], user: &[u32], reps: u32) -> Result<(), String> {
+pub fn e2_native(path: &std::path::Path, j: &serde_json::Value, guest_code: &[u8], regions: &[(u64, u64)], code_va: u64, rsrc1: u32, rsrc2: u32, initiator: u32, groups: &[u32], threads: &[u32], user: &[u32], reps: u32) -> Result<(), String> {
     use backend_amd::pm4::{Dispatch, Ib};
     use backend_amd::queue::{Engine, GpuBuf, Queue};
     use std::time::Duration;
     let Some(Some(m)) = MIRROR.get() else { return Err("DS_E2_NATIVE needs the native VM mirror (DS_NATIVE_VM=1) running".into()) };
+    let prepared = e2_prepare::maybe_prepare(m.dev.info.gfx, j, guest_code, code_va, rsrc1, rsrc2, initiator, user)?;
     let num = |v: &serde_json::Value| v.as_u64().ok_or_else(|| format!("not a number: {v}"));
     let within = |va: u64, len: u64| regions.iter().any(|&(lo, size)| va >= lo && va + len <= lo + size);
     let mut skip: Vec<(u64, u64)> = Vec::new();
@@ -380,9 +383,18 @@ pub fn e2_native(path: &std::path::Path, j: &serde_json::Value, regions: &[(u64,
         unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), va as *mut u32, w.len()) };
         skip.push((va, w.len() as u64 * 4));
     }
-    let hex = j["host_code"].as_str().ok_or("spec: no host_code (lift it first)")?;
-    let host: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)).collect::<Result<_, _>>().map_err(|_| "spec: bad host_code hex")?;
-    let guest_len = j["guest_code"].as_str().map_or(0, |g| g.len() as u64 / 2);
+    let (host, vgprs, key) = match prepared {
+        Some((lifted, key)) => (lifted.code.iter().flat_map(|w| w.to_le_bytes()).collect(), lifted.vgprs.max(1), Some(key)),
+        None => {
+            let hex = j["host_code"].as_str().ok_or("spec: no host_code (lift it first)")?;
+            if !hex.is_ascii() || hex.len() % 2 != 0 {
+                return Err("spec: bad host_code hex".into());
+            }
+            let host = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)).collect::<Result<Vec<u8>, _>>().map_err(|_| "spec: bad host_code hex")?;
+            (host, j["host_vgprs"].as_u64().unwrap_or(1).max(1) as u32, None)
+        }
+    };
+    let guest_len = guest_code.len() as u64;
     if host.is_empty() || host.len() % 4 != 0 || !within(code_va, host.len() as u64) {
         return Err("spec: host program does not fit the code region".into());
     }
@@ -390,7 +402,6 @@ pub fn e2_native(path: &std::path::Path, j: &serde_json::Value, regions: &[(u64,
     // pages through the mirror; nothing runs the guest program after this.
     unsafe { std::ptr::copy_nonoverlapping(host.as_ptr(), code_va as *mut u8, host.len()) };
     skip.push((code_va, (host.len() as u64).max(guest_len)));
-    let vgprs = j["host_vgprs"].as_u64().unwrap_or(1).max(1) as u32;
     let granule = if initiator & 0x8000 != 0 { 8 } else { 4 };
     let d = Dispatch {
         code_va,
@@ -421,9 +432,11 @@ pub fn e2_native(path: &std::path::Path, j: &serde_json::Value, regions: &[(u64,
         let next = q.submitted() + 1;
         let t = m.vm.with_bo_list(|| check::E2_SUBMITTED.store(next, std::sync::atomic::Ordering::Release), |l| q.submit_reserved(r, &[], l))?.map_err(|e| format!("{e:?}"))?;
         if !q.wait(t.seq, Duration::from_secs(10)).map_err(|e| format!("{e:?}"))? {
+            e2_prepare::quarantine(key.as_ref(), "native dispatch did not complete in 10 s");
             return Err("native dispatch did not complete in 10 s".into());
         }
         if let Some(f) = m.dev.new_fault() {
+            e2_prepare::quarantine(key.as_ref(), &format!("VM fault {f:?}"));
             return Err(format!("VM fault {f:?}"));
         }
         let (t0, t1, done) = (notes.read_u64(0), notes.read_u64(8), notes.read_u64(16));
@@ -465,6 +478,7 @@ pub fn e2_native(path: &std::path::Path, j: &serde_json::Value, regions: &[(u64,
                         Some((v, a, b)) => println!("e2-spec native: first run {:.1} us; {differ} bytes differ from the translated path's dump (first at {v:#x}: native {a:#04x} translated {b:#04x})", times[0]),
                     }
                     if differ > 0 {
+                        e2_prepare::quarantine(key.as_ref(), &format!("E2 reference differs by {differ} bytes"));
                         return Err(format!("{differ} bytes differ"));
                     }
                 }

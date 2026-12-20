@@ -1241,14 +1241,50 @@ fn f16_rtz(v: f32) -> u16 {
     sign | ((exp as u16) << 10) | ((b >> 13) & 0x3ff) as u16
 }
 
+/// Optional in-process preparation of the exact captured shader programs.
+/// Uses the original descriptor snapshots and the same guest state as G3b.
+fn prepare_des8917() -> (backend_amd::program::aco::Lifted, backend_amd::program::aco::Lifted) {
+    use backend_amd::device::GfxLevel;
+    use backend_amd::program::{aco, graphics, store};
+    use rdna::reenc::{Descriptors, DescriptorSnapshots, GraphicsLaunch, GraphicsStage, NativeGfx};
+    let input = std::env::var("DES8917_INPUT").unwrap_or_else(|_| "/data/games/wt/gta-speed-session/work/graphics-corpus-01/DeS/draw-8917-input.json".into());
+    let fixture: serde_json::Value = serde_json::from_slice(&std::fs::read(input).expect("capture input")).unwrap();
+    let regs: std::collections::HashMap<_, _> = backend_amd::pm4::reemit::parse_regset(include_str!("data/des-2809-regset15.txt"), 15).unwrap().into_iter().collect();
+    let bridge = aco::bridge().expect("graphics ACO bridge");
+    let store = store::Store::open(store::Store::default_dir());
+    let prepare = |name: &str, stage: GraphicsStage, buffers: &[Option<[u32; 4]>]| {
+        let src = &fixture["draw"]["programs"][name];
+        let n = |key: &str| src[key].as_u64().unwrap();
+        let mut bytes = std::fs::read(src["shader"].as_str().unwrap()).unwrap();
+        if let Some(i) = bytes.windows(4).position(|w| w == b"sl00") { bytes.truncate(i); }
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let launch = GraphicsLaunch { code_base: n("va"), rsrc1: n("rsrc1") as u32, rsrc2: n("rsrc2") as u32,
+            wave: n("wave") as u8, host: NativeGfx::Gfx11, stage };
+        let proof = DescriptorSnapshots { buffers, ..Default::default() };
+        let p = graphics::prepare_cached(&store, bridge, GfxLevel::Gfx11_5, &words, launch, Descriptors::Guest(proof), |r| regs.get(&r).copied().unwrap_or(0)).unwrap();
+        eprintln!("DeS8917 {name}: {:?} key {}, prepare {}us, lookup/lift {}us, {} bytes", p.source, p.key.id(), p.prepare_us, p.lookup_or_lift_us, p.program.code.len() * 4);
+        p.program
+    };
+    let es = prepare("es", GraphicsStage::Primitive, &[Some([3354804896, 786436, 3072, 304044]), Some([3354804976, 262148, 3072, 233388])]);
+    let ps = prepare("ps", GraphicsStage::Pixel, &[Some([247988112, 1048579, 1, 319404])]);
+    assert_eq!(es.attribute_ring, Some(aco::AttributeRing { user_sgpr: 8, host_user_sgprs: 12, param_exports: 1 }));
+    assert_eq!(ps.attribute_ring, None);
+    (es, ps)
+}
+
 fn des_draw_8917(attr_hex: &str, inside: [u8; 8], state: fn(&mut Ib, &TriAddrs, &Draw8917)) {
     use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
     let census = "/data/games/wt/native-session/graphics/census/des";
     let es_bin = std::env::var("DES8917_ES").unwrap_or(format!("{census}/es/3fbf65ee5974eae50e8a275c99c2b25f46d2a746019f405cb2a6b1bb14f83608/gfx1151-v6.bin"));
     let ps_bin = std::env::var("DES8917_PS").unwrap_or(format!("{census}/ps/ede58826b70e8a26935b26aabf05b447d1f8ea149b94a716c1403bbdff7e907d/gfx1151-v6.bin"));
-    let (es_vgprs, ps_vgprs) = (14u32, 7u32); // the lift logs' "vgprs"
-    let es = std::fs::read(&es_bin).expect("ES binary");
-    let ps = std::fs::read(&ps_bin).expect("PS binary");
+    let guest_prepare = std::env::var("DS_NATIVE_GFX_PREPARE").as_deref() == Ok("1");
+    let (es, ps, es_vgprs, ps_vgprs) = if guest_prepare {
+        let (es, ps) = prepare_des8917();
+        let bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        (bytes(&es.code), bytes(&ps.code), es.vgprs, ps.vgprs)
+    } else {
+        (std::fs::read(&es_bin).expect("ES binary"), std::fs::read(&ps_bin).expect("PS binary"), 14u32, 7u32)
+    };
     let radv = radv();
     let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
     let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
@@ -1290,7 +1326,8 @@ fn des_draw_8917(attr_hex: &str, inside: [u8; 8], state: fn(&mut Ib, &TriAddrs, 
     // (stride 16 x 1 parameter) in 8..11.
     let mut ring_desc = attr_ring_descriptor(ring.va, ATTR_RING_BYTES as u32);
     ring_desc[1] |= 16 << 16;
-    let es_user = [3354804896, 786436, 3072, 246700, 3354804976, 262148, 3072, 176044, ring_desc[0], ring_desc[1], ring_desc[2], ring_desc[3]];
+    let es_user = [3354804896, 786436, 3072, if guest_prepare { 304044 } else { 246700 },
+        3354804976, 262148, 3072, if guest_prepare { 233388 } else { 176044 }, ring_desc[0], ring_desc[1], ring_desc[2], ring_desc[3]];
     let granule = |v: u32| (v.max(1) - 1) / 4; // wave64 VGPR granule
     let d = Draw8917 {
         es_rsrc1: (0x622c0082 & !0x3f) | granule(es_vgprs),
@@ -1319,6 +1356,13 @@ fn des_draw_8917(attr_hex: &str, inside: [u8; 8], state: fn(&mut Ib, &TriAddrs, 
     assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
     assert_eq!(rt.read_u64(w * h * bpp) as u32, 1, "end label missing");
     let got = unsafe { std::slice::from_raw_parts(rt.cpu, (w * h * bpp) as usize) };
+    if let Ok(path) = std::env::var("DES8917_REF") {
+        let reference = std::fs::read(path).expect("Vulkan reference");
+        assert_eq!(got.len(), reference.len());
+        let diff = got.iter().zip(&reference).filter(|(a,b)| a != b).count();
+        eprintln!("DeS8917 native vs Vulkan: {} bytes compared, {diff} differ", got.len());
+        assert_eq!(diff, 0);
+    }
     let (mut zero_in, mut wrong_in, mut changed_out) = (0u64, 0u64, 0u64);
     let mut first_bad = None;
     for y in 0..h {

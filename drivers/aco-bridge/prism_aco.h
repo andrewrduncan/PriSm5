@@ -25,7 +25,7 @@ extern "C" {
 typedef struct prism_aco_in {
    uint32_t abi;           /* PRISM_ACO_ABI */
    uint32_t gfx;           /* host: 1030, 1100, 1150, 1200 */
-   uint32_t wave_size;     /* 64 (the guest's) */
+   uint32_t wave_size;     /* guest wave size: 32 or 64 */
    uint32_t flags;
    uint32_t compute_rsrc2; /* guest COMPUTE_PGM_RSRC2, with PRISM_ACO_COMPUTE_ABI */
    uint32_t reserved;
@@ -41,12 +41,31 @@ typedef struct prism_aco_out {
    char *log;              /* diagnostics: refusal reason or statistics (malloc'd, NUL-terminated) */
 } prism_aco_out;
 
+/* Optional graphics extension to ABI 1. An older bridge can still lift compute.
+ * The extension symbol is versioned independently of the compute ABI. */
+#define PRISM_ACO_STAGE_PIXEL     1u
+#define PRISM_ACO_STAGE_PRIMITIVE 2u
+
+typedef struct prism_aco_graphics_in {
+   prism_aco_in base;
+   uint32_t stage;
+   uint32_t ngg_user_sgprs; /* guest user SGPR count, relative to USER_DATA_GS_0 */
+} prism_aco_graphics_in;
+
+typedef struct prism_aco_graphics_out {
+   prism_aco_out base; /* release using prism_aco_free(&out.base) */
+   uint32_t attr_ring_user_sgpr; /* UINT32_MAX if no attribute-ring descriptor */
+   uint32_t host_user_sgprs;
+   uint32_t param_exports;
+} prism_aco_graphics_out;
+
 uint32_t prism_aco_abi_version(void);
 const char *prism_aco_build_id(void);
-/* 0 on success; otherwise out->log says why (the lift refuses what it cannot prove). Serialised
- * internally: callable from any thread. */
+/* 0 on success; otherwise out->log says why (the lift refuses what it cannot prove).
+ * Each call has independent lift state and may run on any thread. */
 int prism_aco_lift(const prism_aco_in *in, prism_aco_out *out);
 void prism_aco_free(prism_aco_out *out);
+int prism_aco_lift_graphics_v1(const prism_aco_graphics_in *in, prism_aco_graphics_out *out);
 
 #ifdef __cplusplus
 }

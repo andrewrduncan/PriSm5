@@ -2,4 +2,6 @@
 
 #[cfg(target_os = "linux")]
 pub mod aco;
+#[cfg(target_os = "linux")]
+pub mod graphics;
 pub mod store;
