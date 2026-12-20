@@ -462,8 +462,10 @@ impl<'a, E: Env> Group<'a, E> {
                 }
             }
             if launch.rsrc2 & (1 << 10) != 0 {
-                // TG_SIZE: wave id [5:0], wave count [11:6].
-                wave.s[sp] = w | (nw << 6);
+                // RDNA1 initial compute SGPR: count [5:0], ordered append term
+                // [17:6], first-wave flag [31]. In ordinary dispatches without
+                // ordered append, the term is the wave's position in the group.
+                wave.s[sp] = (nw & 0x3f) | ((w & 0xfff) << 6) | ((w == 0) as u32) << 31;
             }
             let [sx, sy, sz] = launch.local_size.map(|x| x.max(1));
             let mut exec = 0u64;
@@ -2971,6 +2973,25 @@ mod volume_tests {
             code_base: 0,
             float_mode: 0xC0,
             probe: None,
+        }
+    }
+
+    #[test]
+    fn tg_size_initial_sgpr_contains_wave_count_order_and_first_wave() {
+        let mut env = Volume { nan: false };
+        for (wave64, size, count) in [(true, 128, 2), (false, 96, 3)] {
+            let mut l = launch();
+            l.wave64 = wave64;
+            l.local_size = [size, 1, 1];
+            l.user = vec![1, 2];
+            l.group = [7, 8, 9];
+            l.rsrc2 = 4 | (1 << 7) | (1 << 9) | (1 << 10);
+            let g = Group::new(&[], &mut env, l);
+            assert_eq!(g.waves.len(), count as usize);
+            for (i, wave) in g.waves.iter().enumerate() {
+                assert_eq!(&wave.s[..4], &[1, 2, 7, 9]);
+                assert_eq!(wave.s[4], count | ((i as u32) << 6) | ((i == 0) as u32) << 31);
+            }
         }
     }
     fn ins(enc: Enc, w0: u32, w1: u32) -> Inst {
