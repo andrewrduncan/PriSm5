@@ -18,6 +18,8 @@ use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
 use super::fx::Map as HashMap;
+#[cfg(target_os = "linux")]
+mod lease;
 
 /// Changes whenever what `Images::lookup` finds for a key may change (images
 /// added or removed, an image turning GPU-written, stencil links, a depth
@@ -5162,6 +5164,11 @@ pub struct PreparedNativeSample {
 impl PreparedNativeSample {
     /// Full depth and stencil guest ranges required for the mapping exclusion.
     pub fn depth_planes(&self) -> Option<NativeDepthRequest> { self.depth }
+    /// Complete image data ranges (including the stencil plane, when present).
+    pub fn guest_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        std::iter::once((self.key.base, self.span)).chain(self.depth.map(|d| (d.stencil_base, d.stencil_span)))
+    }
+
 }
 
 /// Resolve the exact guest sampled view before sealing the translated batch. Callers must
@@ -5247,6 +5254,11 @@ impl PreparedNativeStorage {
     pub fn guest_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         std::iter::once((self.0.key.base, self.0.span)).chain(self.1.map(|meta| (meta.base, meta.span)))
     }
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedNativeStorage {
+    pub fn guest_range(&self) -> (u64, u64) { (self.0.key.base, self.0.span) }
 }
 
 #[cfg(target_os = "linux")]
@@ -5500,6 +5512,23 @@ pub struct NativeDepthRequest {
     pub stencil_span: u64,
 }
 
+#[cfg(target_os = "linux")]
+impl NativeDepthRequest {
+    pub fn guest_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        std::iter::once((self.depth_base, self.depth_span))
+            .chain((self.stencil_base != 0).then_some((self.stencil_base, self.stencil_span)))
+    }
+}
+
+/// A routing preflight may run this without holding or acquiring IMAGES.
+#[cfg(target_os = "linux")]
+pub fn native_image_ranges_conflict(ranges: &[(u64, u64)]) -> bool { lease::planes_conflict(ranges) }
+
+/// Raw buffer writes may not alias any leased image or its guest metadata.
+#[cfg(target_os = "linux")]
+pub fn native_image_buffer_writes_conflict(ranges: &[(u64, u64)]) -> bool { lease::buffer_writes_conflict(ranges) }
+
+
 /// Actual OPAQUE_FD depth backing. The depth plane starts at the allocation base. A stencil
 /// offset, when present, comes from two actual same-image RADV view descriptor addresses.
 /// The native importer must also verify the BO's Z_X/plain depth metadata before submission.
@@ -5522,6 +5551,33 @@ struct DepthLease {
     request: NativeDepthRequest,
 }
 
+#[cfg(target_os = "linux")]
+fn reserve_native_images(im: &Images, color: Option<(ImageKey, u64)>, sampled: &[SampledLease], storage: &[SampledLease], depth: Option<&DepthLease>) -> Option<lease::Reservation> {
+    let mut footprint = lease::Footprint::default();
+    for (key, span) in color.into_iter().chain(sampled.iter().chain(storage).map(|s| (s.key, s.span))) {
+        footprint.keys.push(key);
+        footprint.planes.push((key.base, span));
+    }
+    footprint.planes.extend(sampled.iter().filter_map(|s| s.depth.map(|d| (d.stencil_base, d.stencil_span))));
+    if let Some(d) = depth {
+        footprint.keys.push(d.key);
+        footprint.planes.extend(d.request.guest_ranges());
+    }
+    for key in &footprint.keys {
+        if let Some(&(meta, _)) = im.meta_now.get(key).filter(|(meta, _)| *meta != 0) {
+            if !footprint.metadata.iter().any(|(at, _)| *at == meta) {
+                footprint.metadata.push((meta, None));
+            }
+        }
+        if let Some(meta) = im.map.get(key).and_then(|img| img.layout).and_then(|t| t.metadata()) {
+            if !footprint.metadata.iter().any(|(at, _)| *at == meta) {
+                footprint.metadata.push((meta, None));
+            }
+        }
+    }
+    lease::Reservation::new(footprint)
+}
+
 /// A native draw image handoff (one colour target and any read-only sampled views). The image cache remains locked until it is returned,
 /// so pressure, refresh and replacement cannot orphan the backing during native work.
 #[cfg(target_os = "linux")]
@@ -5541,10 +5597,11 @@ pub struct Export {
     pub depth: Option<NativeDepthExport>,
     depth_lease: Option<DepthLease>,
     sampled: Vec<SampledLease>,
-    dcc_meta: Option<u64>,
+    dcc_meta: Option<(u64, u64)>,
     pending_release: Option<super::vk::image_export::PendingRelease>,
     ranges: Vec<super::vk::image_export::ExternalRange>,
     cache: parking_lot::MutexGuard<'static, Option<Images>>,
+    reservation: lease::Reservation,
     key: ImageKey,
     span: u64,
     repage: u64,
@@ -5955,6 +6012,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
     flush_uploads();
     if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return None; }
     if queued.is_some() && !super::exec::queued_image_handoff_ready(point) { return None; }
+    let reservation = reserve_native_images(im, Some((key, span)), &sampled, &storage, depth_lease.as_ref())?;
     super::vk::image_export::set_active(true);
     let release = if queued.is_some() {
         let wait = if super::exec::completed_seq() < point { point } else { 0 };
@@ -5971,7 +6029,7 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
         }
     };
     super::vk::image_export::note_export();
-    Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, key, span, repage, finished: false })
+    Some(Export { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, reservation, key, span, repage, finished: false })
 }
 
 #[cfg(target_os = "linux")]
@@ -6050,6 +6108,7 @@ pub struct ComputeExport {
     storage: Vec<SampledLease>,
     ranges: Vec<super::vk::image_export::ExternalRange>,
     cache: parking_lot::MutexGuard<'static, Option<Images>>,
+    _reservation: lease::Reservation,
     finished: bool,
 }
 
@@ -6101,6 +6160,7 @@ unsafe fn export_compute_storage_inner(requests: &[PreparedNativeStorage], allow
     // Storage initialization can also have been batched outside im.inflight.
     flush_uploads();
     if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return None; }
+    let reservation = reserve_native_images(im, None, &[], &leases, None)?;
     super::vk::image_export::set_active(true);
     let ready = match super::vk::image_export::release_many(c, &ranges) {
         Ok(fd) => (fd, 1),
@@ -6111,7 +6171,7 @@ unsafe fn export_compute_storage_inner(requests: &[PreparedNativeStorage], allow
         }
     };
     super::vk::image_export::note_export();
-    Some(ComputeExport { storage_backings: backings, storage_views: views, ready, storage: leases, ranges, cache, finished: false })
+    Some(ComputeExport { storage_backings: backings, storage_views: views, ready, storage: leases, ranges, cache, _reservation: reservation, finished: false })
 }
 
 #[cfg(target_os = "linux")]
@@ -6163,7 +6223,7 @@ pub enum NativeWriteOutcome {
 pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<NativeWriteOutcome, String> {
     lease.acquire(syncobj, point)?;
     lease.discard_remapped_samples();
-    if let Some(meta) = lease.dcc_meta.filter(|&m| crate::mem::repaged_since(m, m.saturating_add(4), lease.repage)) {
+    if let Some((meta, _)) = lease.dcc_meta.filter(|&(base, size)| crate::mem::repaged_since(base, base.saturating_add(size), lease.repage)) {
         if let Some(im) = lease.cache.as_mut() { im.mark_native_dcc_unknown(lease.key, meta); }
         // The colour write already landed; do not permit a translated replay into it.
         return Err("native DCC metadata mapping changed during handoff".into());
@@ -6187,7 +6247,7 @@ pub fn native_wrote(mut lease: Export, syncobj: std::os::fd::OwnedFd, point: u64
         if let Some((img, _, _)) = im.drop_image(&lease.key) { super::exec::bury_images(vec![img]); }
     } else {
         mark_native_written(im, lease.key, lease.backing.id)?;
-        if let Some(meta) = lease.dcc_meta { im.mark_native_dcc_unknown(lease.key, meta); }
+        if let Some((meta, _)) = lease.dcc_meta { im.mark_native_dcc_unknown(lease.key, meta); }
     }
     super::vk::image_export::note_native_write();
     // Replaying the whole draw after just one attachment was discarded could blend or
@@ -6256,6 +6316,16 @@ impl Export {
     /// The caller's pre-held mapping exclusion must cover the entire guest metadata
     /// allocation, since this cache knows its first metadata word, not the full DCC span.
     pub fn admit_dcc_surface(&mut self, s: &Surface) -> bool {
+        self.admit_dcc_surface_inner(s, None)
+    }
+
+    /// Supply the complete guest metadata extent to allow disjoint raw buffer writes.
+    pub fn admit_dcc_surface_with_span(&mut self, s: &Surface, size: u64) -> bool {
+        if size < 4 || s.meta.checked_add(size).is_none() { return false; }
+        self.admit_dcc_surface_inner(s, Some(size))
+    }
+
+    fn admit_dcc_surface_inner(&mut self, s: &Surface, size: Option<u64>) -> bool {
         self.dcc_meta = None;
         let Some(im) = self.cache.as_ref() else { return false };
         let key = self.key;
@@ -6269,10 +6339,11 @@ impl Export {
             || im.pending_clears.iter().any(|(k, v)| *k == key || v.0 == s.meta)
             || im.loose_fills.contains_key(&s.meta)
             || im.zero_clears.get(&s.meta).is_some_and(|c| clear_owed(c, s.base, false, s.clear, frame))
-            || crate::mem::repaged_since(s.meta, s.meta.saturating_add(4), self.repage) {
+            || crate::mem::repaged_since(s.meta, s.meta.saturating_add(size.unwrap_or(4)), self.repage) {
             return false;
         }
-        self.dcc_meta = Some(s.meta);
+        if size.is_some_and(|size| !self.reservation.set_metadata_span(s.meta, size)) { return false; }
+        self.dcc_meta = Some((s.meta, size.unwrap_or(4)));
         true
     }
 
@@ -14981,11 +15052,15 @@ mod export_lease_tests {
         let base = prepare();
         let lease = unsafe { export(base) }.expect("colour surface export");
         let id = lease.backing.id;
+        assert!(native_image_ranges_conflict(&[(base, crate::mem::PAGE)]));
+        assert!(native_image_buffer_writes_conflict(&[(base, crate::mem::PAGE)]));
+        assert!(!native_image_ranges_conflict(&[(base + 4 * crate::mem::PAGE, crate::mem::PAGE)]));
         assert!(IMAGES.try_lock().is_none(), "eviction cannot acquire the image cache during handoff");
         assert!(unsafe { export(base) }.is_none(), "second lease cannot enter the locked cache");
         // A different guest range can change without invalidating this target.
         ::platform::guestmem::repaged(base + 4 * crate::mem::PAGE, crate::mem::PAGE);
         unsafe { lease.cancel() }.unwrap();
+        assert!(!native_image_ranges_conflict(&[(base, crate::mem::PAGE)]));
         assert!(IMAGES.try_lock().is_some());
         let lease = unsafe { export(base) }.unwrap();
         assert_eq!(lease.backing.id, id);

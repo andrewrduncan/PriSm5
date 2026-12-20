@@ -1,0 +1,130 @@
+//! Guest image reservations for mixed native/Vulkan routing. The reservation
+//! is independent of the image cache mutex and never takes that mutex.
+use super::{ImageKey, native_overlap};
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Default)]
+pub(super) struct Footprint {
+    pub keys: Vec<ImageKey>,
+    pub planes: Vec<(u64, u64)>,
+    // A metadata start may be known before its complete extent is available.
+    pub metadata: Vec<(u64, Option<u64>)>,
+}
+
+impl Footprint {
+    fn planes_overlap(&self, ranges: &[(u64, u64)]) -> bool {
+        self.planes.iter().any(|&(base, size)| ranges.iter().any(|&(other, len)| len != 0 && native_overlap(base, size, other, len)))
+    }
+
+    fn writes_overlap(&self, ranges: &[(u64, u64)]) -> bool {
+        self.planes_overlap(ranges) || self.metadata.iter().any(|&(base, span)| {
+            ranges.iter().any(|&(other, len)| len != 0 && span.is_none_or(|size| native_overlap(base, size, other, len)))
+        })
+    }
+}
+
+struct Record {
+    id: u64,
+    footprint: Footprint,
+}
+
+struct Registry {
+    next_id: u64,
+    records: Vec<Record>,
+}
+
+impl Registry {
+    const fn new() -> Self { Self { next_id: 1, records: Vec::new() } }
+
+    fn insert(&mut self, footprint: Footprint) -> Option<u64> {
+        if footprint.keys.is_empty() || footprint.planes.is_empty()
+            || footprint.planes.iter().any(|&(base, size)| size == 0 || base.checked_add(size).is_none())
+            || self.records.iter().any(|r| r.footprint.planes_overlap(&footprint.planes)
+                || r.footprint.keys.iter().any(|k| footprint.keys.contains(k))) {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1)?;
+        self.records.push(Record { id, footprint });
+        Some(id)
+    }
+
+    fn remove(&mut self, id: u64) {
+        let at = self.records.iter().position(|r| r.id == id).expect("native image reservation missing");
+        self.records.swap_remove(at);
+    }
+}
+
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// A reservation outlives external ownership, including release and acquire.
+pub(super) struct Reservation(u64);
+
+impl Reservation {
+    pub(super) fn new(footprint: Footprint) -> Option<Self> {
+        let mut registry = REGISTRY.lock();
+        let id = registry.insert(footprint)?;
+        COUNT.fetch_add(1, Ordering::Release);
+        Some(Self(id))
+    }
+
+    pub(super) fn set_metadata_span(&self, base: u64, size: u64) -> bool {
+        if size < 4 || base.checked_add(size).is_none() { return false; }
+        let mut registry = REGISTRY.lock();
+        let record = registry.records.iter_mut().find(|r| r.id == self.0).expect("native image reservation missing");
+        let Some(entry) = record.footprint.metadata.iter_mut().find(|(at, _)| *at == base) else { return false };
+        entry.1 = Some(size);
+        true
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut registry = REGISTRY.lock();
+        registry.remove(self.0);
+        COUNT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// A declared image access intersects an external ownership reservation.
+pub(super) fn planes_conflict(ranges: &[(u64, u64)]) -> bool {
+    COUNT.load(Ordering::Acquire) != 0 && REGISTRY.lock().records.iter().any(|r| r.footprint.planes_overlap(ranges))
+}
+
+/// Raw buffer writes must also avoid guest image metadata. Unknown metadata
+/// extents make any nonempty raw write set refuse until they are supplied.
+pub(super) fn buffer_writes_conflict(ranges: &[(u64, u64)]) -> bool {
+    COUNT.load(Ordering::Acquire) != 0 && REGISTRY.lock().records.iter().any(|r| r.footprint.writes_overlap(ranges))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::hal::Format;
+
+    fn footprint(base: u64, stencil: u64) -> Footprint {
+        let key = ImageKey { base, format: Format::D32_SFLOAT_S8_UINT, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+        Footprint { keys: vec![key], planes: vec![(base, 0x4000), (stencil, 0x2000)], metadata: vec![(base + 0x10000, None)] }
+    }
+
+    #[test]
+    fn disjoint_reservations_and_metadata_conflicts() {
+        let mut registry = Registry::new();
+        let first = registry.insert(footprint(0x20000, 0x40000)).unwrap();
+        assert!(registry.insert(footprint(0x60000, 0x41000)).is_none());
+        let second = registry.insert(footprint(0x60000, 0x80000)).unwrap();
+        let record = &mut registry.records[0];
+        assert!(record.footprint.planes_overlap(&[(0x41fff, 1)]));
+        assert!(!record.footprint.planes_overlap(&[(0x42000, 1), (0x60000, 1)]));
+        assert!(record.footprint.writes_overlap(&[(0xa0000, 1)]));
+        assert!(!record.footprint.writes_overlap(&[(0xa0000, 0)]));
+        record.footprint.metadata[0].1 = Some(0x1000);
+        assert!(record.footprint.writes_overlap(&[(0x30fff, 1)]));
+        assert!(!record.footprint.writes_overlap(&[(0x31000, 1)]));
+        registry.remove(first);
+        registry.remove(second);
+        assert!(registry.records.is_empty());
+    }
+}
