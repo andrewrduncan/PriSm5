@@ -117,7 +117,10 @@ fn shared_vm_and_vm_manager() {
     let mem = Arc::new(Memfd::new(64 * MB));
     let vm = VmManager::new(dev.clone(), mem.clone(), GUEST).expect("VM manager");
     let mut qa = Queue::new(&dev, QueueId(0), Engine::Compute { ring: 0 }).expect("queue a");
-    let mut qb = Queue::new(&dev, QueueId(1), Engine::Compute { ring: 1 % dev.info.compute_rings.max(1) }).expect("queue b");
+    // Queue b is on the gfx engine: amdgpu balances compute contexts over the HW compute queues,
+    // so a second compute context can land behind queue a's gated poll (15:02Z: queue b's job
+    // stalled there until the 2 s compute lockup reset).
+    let mut qb = Queue::new(&dev, QueueId(1), Engine::Gfx).expect("queue b");
     // Gated work polls a word the CPU writes (WAIT_REG_MEM) on an uncached page the GPU never
     // writes. (14:54Z: a gate on a write-combined page the GPU had written kept a stale GL2 line,
     // the poll never saw the CPU's write, one compute ring reset.) GPU-written results go to
@@ -220,13 +223,24 @@ fn shared_vm_and_vm_manager() {
     let mut b = ib(&dev);
     b.write_data(va2 + 0x20, &[2]);
     let t_new = vm.with_bo_list(|l| qb.submit(&mut b, &[], l)).unwrap().unwrap();
+    // The kernel applies the REPLACE once work already running on the VM finished, and later
+    // submissions wait for that update (15:10Z: queue b held behind the gated job until the
+    // lockup reset). So open the gate before waiting for queue b; va_ops_vs_inflight_work
+    // measures which VA operations do this.
+    std::thread::sleep(Duration::from_millis(50));
+    let held = qb.completed() < t_new.seq;
+    gate.open();
+    assert!(qa.wait(t_old.seq, wait).unwrap());
     assert!(qb.wait(t_new.seq, wait).unwrap());
     assert_eq!(mem.u32_at(8 * MB + 0x20), 2, "new backing not seen after the remap");
     assert_eq!(mem.u32_at(0x20), 0);
-    gate.open();
-    assert!(qa.wait(t_old.seq, wait).unwrap());
-    // Queued before the remap but run after it: it sees the new mapping (console semantics).
-    assert_eq!(mem.u32_at(8 * MB + 0x10), 1);
+    // Queued before the remap: which backing it wrote depends on when the kernel applied the update.
+    let old_saw = match (mem.u32_at(0x10), mem.u32_at(8 * MB + 0x10)) {
+        (1, 0) => "old",
+        (0, 1) => "new",
+        other => panic!("queued-before-remap write landed nowhere or twice: {other:?}"),
+    };
+    eprintln!("   remap: later job held behind the running one: {held}; the running job wrote the {old_saw} backing");
     vm.retire(&done([&qa, &qb]));
     assert!(vm.gpu_live(va2, MB), "retiring the old mapping removed the new one");
     no_fault("remap");
@@ -347,7 +361,9 @@ fn queues_sink_and_retire() {
     let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
     let mem = Arc::new(Memfd::new(64 * MB));
     let vm = Arc::new(VmManager::new(dev.clone(), mem.clone(), GUEST).expect("VM manager"));
-    let qs = Queues::new(&dev, vm.clone(), &[Engine::Compute { ring: 0 }, Engine::Compute { ring: 1 }]).expect("queues");
+    // The free-running queue 0 on gfx, the waiting queue 1 on compute: see the note on queue b in
+    // shared_vm_and_vm_manager (a GPU poll can block another compute context's HW queue).
+    let qs = Queues::new(&dev, vm.clone(), &[Engine::Gfx, Engine::Compute { ring: 0 }]).expect("queues");
     let va = 0x40_0000_0000u64;
     assert_eq!(vm.mapped(va, 8 * MB, Some((Section(0), 0)), &qs.submitted()), 0);
 
@@ -365,12 +381,22 @@ fn queues_sink_and_retire() {
     let seen = Arc::new(Seen { mem: mem.clone(), log: Mutex::new(Vec::new()) });
     qs.set_sink(seen.clone());
 
-    // Queue 1 waits on the GPU for a word queue 0 writes last; then writes its own label.
-    let wait = vec![
-        Entry { item_seq: 1, item: Item::LabelWait { va: va + 0x80, reference: 0xF00D, mask: !0, cmp: Cmp::Equal } },
-        Entry { item_seq: 9, item: Item::LabelWrite { va: va + 0x100 + 36, value: 0xB2, wide: false, when: When::EndOfPipe, cpu_visible: true } },
-    ];
-    let t1 = qs.submit(QueueId(1), &wait).expect("submit q1");
+    // The guest reader for CPU-resolved waits: the test's section at `va`.
+    let m2 = mem.clone();
+    qs.set_guest_reader(Arc::new(move |a: u64| (a >= va && a + 4 <= va + 8 * MB).then(|| m2.u32_at(a - va))));
+
+    // Queue 1 waits, with no known writer, for a word queue 0 writes last: resolved on the CPU
+    // (the submitting thread blocks), then writes its own label.
+    let qs = Arc::new(qs);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let qs1 = qs.clone();
+    let waiter = std::thread::spawn(move || {
+        let wait = vec![
+            Entry { item_seq: 1, item: Item::LabelWait { va: va + 0x80, reference: 0xF00D, mask: !0, cmp: Cmp::Equal, writer: None } },
+            Entry { item_seq: 9, item: Item::LabelWrite { va: va + 0x100 + 36, value: 0xB2, wide: false, when: When::EndOfPipe, cpu_visible: true } },
+        ];
+        tx.send(qs1.submit(QueueId(1), &wait).expect("submit q1")).unwrap();
+    });
     let mut list = Vec::new();
     for s in 1..=6u64 {
         list.push(Entry { item_seq: 10 + s, item: Item::WriteData { va: va + 0x1000 + 4 * s, data: vec![s as u32] } });
@@ -383,10 +409,21 @@ fn queues_sink_and_retire() {
     let t0 = qs.submit(QueueId(0), &list).expect("submit q0");
     assert!(qs.wait(t0, Duration::from_secs(5)).unwrap(), "q0 list");
     std::thread::sleep(Duration::from_millis(20));
-    assert!(!qs.done(t1), "q1 ran past its LabelWait");
-    // Gated on the GPU: open it from a third list on queue 0.
+    assert!(rx.try_recv().is_err(), "q1 submitted past its LabelWait");
     let t0b = qs.submit(QueueId(0), &[Entry { item_seq: 8, item: Item::WriteData { va: va + 0x80, data: vec![0xF00D] } }]).unwrap();
+    let t1 = rx.recv_timeout(Duration::from_secs(5)).expect("q1 released by the label");
+    waiter.join().unwrap();
     assert!(qs.wait(t0b, Duration::from_secs(5)).unwrap() && qs.wait(t1, Duration::from_secs(5)).unwrap(), "q1 after the label");
+    // A hinted cross-queue wait: a kernel syncobj edge on queue 0's ticket, then the value check.
+    let tw = qs.submit(QueueId(0), &[Entry { item_seq: 40, item: Item::WriteData { va: va + 0x84, data: vec![0xBEEF] } }]).unwrap();
+    let th = qs
+        .submit(QueueId(1), &[
+            Entry { item_seq: 41, item: Item::LabelWait { va: va + 0x84, reference: 0xBEEF, mask: !0, cmp: Cmp::Equal, writer: Some(tw) } },
+            Entry { item_seq: 42, item: Item::WriteData { va: va + 0x88, data: vec![0xCAFE] } },
+        ])
+        .unwrap();
+    assert!(qs.wait(th, Duration::from_secs(5)).unwrap());
+    assert_eq!(mem.u32_at(0x88), 0xCAFE, "hinted wait");
     for s in 1..=6u64 {
         assert_eq!(mem.u32_at(0x1000 + 4 * s), s as u32);
         assert_eq!(mem.u32_at(0x100 + 4 * s), 0xA0 + s as u32);
@@ -416,4 +453,107 @@ fn queues_sink_and_retire() {
     assert!(qs.device_lost().is_none());
     eprintln!("2. retire thread retires VM tombstones: PASS");
     drop(qs);
+}
+
+#[test]
+fn wait_compare() {
+    use backend_amd::pm4::Cmp;
+    use backend_amd::submit::holds;
+    assert!(holds(0x1F, 0xF, 0xF, Cmp::Equal));
+    assert!(!holds(3, 4, !0, Cmp::GreaterEqual) && holds(4, 4, !0, Cmp::GreaterEqual));
+    assert!(holds(0, 1, !0, Cmp::Less) && holds(5, 0, 0, Cmp::Equal) && holds(1, 0, !0, Cmp::NotEqual));
+}
+
+/// A WAIT_REG_MEM gate on an uncached page the CPU writes and the GPU only reads.
+struct UcGate {
+    buf: GpuBuf,
+    point: std::cell::Cell<u32>,
+}
+impl UcGate {
+    fn arm(&self, b: &mut Ib) {
+        b.wait_mem(self.buf.va, self.point.get() + 1, !0, backend_amd::pm4::Cmp::GreaterEqual);
+    }
+    fn open(&self) {
+        let p = self.point.get() + 1;
+        self.buf.write(0, &p.to_le_bytes());
+        self.point.set(p);
+    }
+}
+impl Drop for UcGate {
+    fn drop(&mut self) {
+        self.buf.write(0, &u32::MAX.to_le_bytes());
+    }
+}
+
+/// Which VA operations make later, independent submissions wait for work already running on the
+/// VM. One compute job is held on a gate (opened after 200 ms, far inside the 2 s lockup); a VA
+/// operation runs; then an independent gfx job is submitted with the VM's BO list. Reports, per
+/// operation, whether that job was held until the gated one finished.
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn va_ops_vs_inflight_work() {
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    let mem = Arc::new(Memfd::new(256 * MB));
+    let vm = VmManager::new(dev.clone(), mem.clone(), GUEST).expect("VM manager");
+    let mut qa = Queue::new(&dev, QueueId(0), Engine::Compute { ring: 0 }).unwrap();
+    let mut qb = Queue::new(&dev, QueueId(1), Engine::Gfx).unwrap();
+    let notes = GpuBuf::new(&dev, 4096, false, false).unwrap();
+    let gate = UcGate { buf: GpuBuf::with(&dev, 4096, false, false, true).unwrap(), point: std::cell::Cell::new(0) };
+    let base = 0x50_0000_0000u64;
+    // The gated job's own range (chunk 0).
+    assert_eq!(vm.mapped(base, MB, Some((Section(0), 0)), &TicketSet::EMPTY), 0);
+    let all = |qa: &Queue, qb: &Queue| {
+        let mut t = submitted(std::slice::from_ref(qa));
+        t = t.join(&submitted(std::slice::from_ref(qb)));
+        t
+    };
+    let case = |name: &str, qa: &mut Queue, qb: &mut Queue, op: &mut dyn FnMut(&TicketSet)| {
+        let mut b = ib(&dev);
+        gate.arm(&mut b);
+        b.write_data(base + 0x40, &[gate.point.get() + 1]);
+        let ta = vm.with_bo_list(|l| qa.submit(&mut b, &[], l)).unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let t0 = std::time::Instant::now();
+        op(&all(qa, qb));
+        let op_us = t0.elapsed().as_micros();
+        let mut b = ib(&dev);
+        b.write_data(notes.va, &[ta.seq as u32]);
+        let tb = vm.with_bo_list(|l| qb.submit(&mut b, &[], l)).unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let held = qb.completed() < tb.seq;
+        gate.open();
+        assert!(qa.wait(ta.seq, Duration::from_secs(5)).unwrap(), "{name}: gated job");
+        assert!(qb.wait(tb.seq, Duration::from_secs(5)).unwrap(), "{name}: independent job");
+        assert!(dev.new_fault().is_none(), "{name}: VM fault");
+        eprintln!("{name:44} op {op_us:>6} us; independent gfx job {}", if held { "HELD until the gated job finished" } else { "ran at once" });
+        held
+    };
+    let control = case("control (no VA operation)", &mut qa, &mut qb, &mut |_| {});
+    // Ranges prepared outside the timed window.
+    let unrelated = base + 0x1_0000_0000;
+    assert_eq!(vm.mapped(unrelated, MB, Some((Section(0), 64 * MB)), &TicketSet::EMPTY), 0);
+    vm.unmapping(unrelated, MB, &TicketSet::EMPTY);
+    let clear = case("CLEAR of an unrelated idle tombstone", &mut qa, &mut qb, &mut |_| {
+        vm.retire(&TicketSet::from_seqs([u64::MAX; 16]));
+    });
+    let map_new = case("MAP of an unrelated range, existing chunk", &mut qa, &mut qb, &mut |_| {
+        assert_eq!(vm.mapped(unrelated + 0x1000_0000, MB, Some((Section(0), 2 * MB)), &TicketSet::EMPTY), 0);
+    });
+    let map_import = case("MAP of an unrelated range, new chunk import", &mut qa, &mut qb, &mut |_| {
+        assert_eq!(vm.mapped(unrelated + 0x2000_0000, MB, Some((Section(0), 128 * MB)), &TicketSet::EMPTY), 0);
+    });
+    let replace = case("REPLACE of the gated job's own range", &mut qa, &mut qb, &mut |now| {
+        vm.unmapping(base, MB, now);
+        assert_eq!(vm.mapped(base, MB, Some((Section(0), 8 * MB)), now), 0);
+    });
+    let buf = case("new ALWAYS_VALID buffer (alloc + MAP)", &mut qa, &mut qb, &mut |_| {
+        std::mem::forget(GpuBuf::new(&dev, 1 << 20, false, false).unwrap());
+    });
+    eprintln!("summary: control {control} clear {clear} map {map_new} map+import {map_import} replace {replace} buffer {buf}");
+    assert!(!control, "the control job was held: the probe itself is broken");
+    vm.unmapping(GUEST.0, GUEST.1 - GUEST.0, &all(&qa, &qb));
+    assert!(qa.wait(qa.submitted(), Duration::from_secs(5)).unwrap());
+    vm.retire(&all(&qa, &qb));
+    drop((qa, qb, notes));
 }

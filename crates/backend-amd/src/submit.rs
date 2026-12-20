@@ -47,8 +47,15 @@ pub enum Item {
     Barrier,
     WriteData { va: u64, data: Vec<u32> },
     LabelWrite { va: u64, value: u64, wide: bool, when: When, cpu_visible: bool },
-    /// The GPU waits until `(mem[va] & mask) cmp reference`, then invalidates its caches.
-    LabelWait { va: u64, reference: u32, mask: u32, cmp: Cmp },
+    /// Later items run once `(mem[va] & mask) cmp reference`, with caches invalidated after.
+    /// `writer`: the front end's knowledge of the ticket that writes the label (KnownWriter).
+    /// How it is resolved (DESIGN.md §5.2; a GPU poll may stall other queues sharing its HW queue):
+    /// - writer on this queue: an in-IB WAIT_REG_MEM (queue order satisfies it);
+    /// - writer on another queue: a kernel syncobj wait on that ticket, then WAIT_REG_MEM as the
+    ///   value check (immediate when the hint is right);
+    /// - no writer known: the submitting thread waits on the CPU until the value holds (guest
+    ///   reader, `set_guest_reader`), then submits the rest.
+    LabelWait { va: u64, reference: u32, mask: u32, cmp: Cmp, writer: Option<Ticket> },
     /// A guest-visible CPU effect at this point of the queue (EOP interrupt, HLE event).
     Notify,
 }
@@ -77,7 +84,28 @@ struct Lane {
     failed_from: AtomicU64,
 }
 
+/// Reads a guest dword by guest VA (None: unmapped). Set by the runtime.
+pub type GuestReader = Arc<dyn Fn(u64) -> Option<u32> + Send + Sync>;
+
+/// `(value & mask) cmp reference`, as WAIT_REG_MEM evaluates it.
+pub fn holds(value: u32, reference: u32, mask: u32, cmp: Cmp) -> bool {
+    let v = value & mask;
+    match cmp {
+        Cmp::Always => true,
+        Cmp::Less => v < reference,
+        Cmp::LessEqual => v <= reference,
+        Cmp::Equal => v == reference,
+        Cmp::NotEqual => v != reference,
+        Cmp::GreaterEqual => v >= reference,
+        Cmp::Greater => v > reference,
+    }
+}
+
 struct Shared {
+    reader: Mutex<Option<GuestReader>>,
+    /// CPU-resolved waits and the time spent in them (status).
+    cpu_waits: AtomicU64,
+    cpu_wait_us: AtomicU64,
     dev: Arc<Device>,
     vm: Arc<VmManager>,
     lanes: Vec<Lane>,
@@ -113,6 +141,9 @@ impl Queues {
             });
         }
         let s = Arc::new(Shared {
+            reader: Mutex::new(None),
+            cpu_waits: AtomicU64::new(0),
+            cpu_wait_us: AtomicU64::new(0),
             dev: dev.clone(),
             vm,
             lanes,
@@ -128,6 +159,10 @@ impl Queues {
 
     pub fn set_sink(&self, sink: Arc<dyn CompletionSink>) {
         *self.s.sink.lock().unwrap() = Some(sink);
+    }
+
+    pub fn set_guest_reader(&self, r: GuestReader) {
+        *self.s.reader.lock().unwrap() = Some(r);
     }
 
     pub fn vm(&self) -> &Arc<VmManager> {
@@ -183,8 +218,10 @@ impl Queues {
         let mut ib = fresh(gfx12);
         let mut body = false;
         let mut last: Option<Ticket> = None;
-        let flush = |ib: &mut Ib, effect: Option<u64>, queue: &mut Queue, last: &mut Option<Ticket>| -> Result<(), QueueError> {
-            let t = s.vm.with_bo_list(|l| queue.submit(ib, &[], l)).map_err(QueueError::Submit)??;
+        let mut waits: Vec<(u32, u64)> = Vec::new();
+        let flush = |ib: &mut Ib, effect: Option<u64>, queue: &mut Queue, last: &mut Option<Ticket>, waits: &mut Vec<(u32, u64)>| -> Result<(), QueueError> {
+            let t = s.vm.with_bo_list(|l| queue.submit(ib, waits, l)).map_err(QueueError::Submit)??;
+            waits.clear();
             if let Some(seq) = effect {
                 lane.effects.lock().unwrap().push_back((t.seq, seq));
             }
@@ -205,21 +242,43 @@ impl Queues {
                     When::Immediate if *wide => ib.write_data(*va, &[*value as u32, (*value >> 32) as u32]),
                     When::Immediate => ib.write_data(*va, &[*value as u32]),
                 },
-                Item::LabelWait { va, reference, mask, cmp } => {
-                    ib.wait_mem(*va, *reference, *mask, *cmp);
-                    ib.acquire_inv();
-                }
+                Item::LabelWait { va, reference, mask, cmp, writer } => match writer {
+                    Some(w) if w.queue == q => {
+                        ib.wait_mem(*va, *reference, *mask, *cmp);
+                        ib.acquire_inv();
+                    }
+                    Some(w) => {
+                        let other = s.lanes.get(w.queue.0 as usize).ok_or_else(|| QueueError::Submit(format!("LabelWait writer on unknown queue {:?}", w.queue)))?;
+                        if body {
+                            // The kernel wait applies to a whole submission: end the current one.
+                            flush(&mut ib, None, &mut queue, &mut last, &mut waits)?;
+                            ib = fresh(gfx12);
+                        }
+                        waits.push((other.h.syncobj(), w.seq));
+                        ib.wait_mem(*va, *reference, *mask, *cmp);
+                        ib.acquire_inv();
+                    }
+                    None => {
+                        if body {
+                            flush(&mut ib, None, &mut queue, &mut last, &mut waits)?;
+                            ib = fresh(gfx12);
+                            body = false;
+                        }
+                        s.cpu_wait(q, *va, *reference, *mask, *cmp)?;
+                        continue;
+                    }
+                },
                 Item::Notify => {}
             }
             body = true;
             if e.item.effect() {
-                flush(&mut ib, Some(e.item_seq), &mut queue, &mut last)?;
+                flush(&mut ib, Some(e.item_seq), &mut queue, &mut last, &mut waits)?;
                 ib = fresh(gfx12);
                 body = false;
             }
         }
-        if body || last.is_none() {
-            flush(&mut ib, None, &mut queue, &mut last)?;
+        if body || last.is_none() || !waits.is_empty() {
+            flush(&mut ib, None, &mut queue, &mut last, &mut waits)?;
         }
         drop(queue);
         let (m, cv) = &s.kick;
@@ -233,11 +292,40 @@ impl Queues {
         for (i, l) in self.s.lanes.iter().enumerate() {
             let _ = write!(out, "q{i}: submitted {} completed {}; ", l.submitted.load(Ordering::Relaxed), l.completed.load(Ordering::Relaxed));
         }
+        let _ = write!(out, "cpu-resolved waits {} ({} us); ", self.s.cpu_waits.load(Ordering::Relaxed), self.s.cpu_wait_us.load(Ordering::Relaxed));
         self.s.vm.status(out);
     }
 }
 
 impl Shared {
+    /// Blocks until the guest label holds (an unhinted LabelWait). Earlier work on this queue is
+    /// already submitted; nothing later is. Polls with a growing interval up to 1 ms.
+    fn cpu_wait(&self, q: QueueId, va: u64, reference: u32, mask: u32, cmp: Cmp) -> Result<(), QueueError> {
+        let reader = self.reader.lock().unwrap().clone().ok_or_else(|| QueueError::Submit("LabelWait without a known writer needs a guest reader".into()))?;
+        let t0 = std::time::Instant::now();
+        let mut nap = Duration::from_micros(20);
+        let mut warned = false;
+        loop {
+            match reader(va) {
+                Some(v) if holds(v, reference, mask, cmp) => break,
+                Some(_) => {}
+                None => return Err(QueueError::Submit(format!("LabelWait on unmapped guest VA {va:#x}"))),
+            }
+            if let Some(e) = self.lanes[q.0 as usize].h.lost() {
+                return Err(e);
+            }
+            if !warned && t0.elapsed() > Duration::from_secs(2) {
+                warned = true;
+                eprintln!("[native] queue {}: LabelWait at {va:#x} (ref {reference:#x} mask {mask:#x} {cmp:?}) still blocked after 2 s", q.0);
+            }
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(Duration::from_millis(1));
+        }
+        self.cpu_waits.fetch_add(1, Ordering::Relaxed);
+        self.cpu_wait_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn completed(&self) -> TicketSet {
         let mut t = TicketSet::EMPTY;
         for (i, l) in self.lanes.iter().enumerate() {

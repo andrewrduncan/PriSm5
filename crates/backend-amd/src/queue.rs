@@ -108,6 +108,16 @@ impl GpuBuf {
         assert!(off + data.len() as u64 <= self.size);
         // SAFETY: in bounds; the GPU does not use the range now (the caller's ticket discipline).
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.cpu.add(off as usize), data.len()) };
+        // USWC and uncached buffers are mapped write-combined for the CPU: a store can stay in the
+        // core's write-combining buffer with nothing to flush it, and a GPU poll then never sees it
+        // (15:13Z, a gate step that had passed twice). Drain it.
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: sfence has no preconditions.
+        unsafe {
+            std::arch::x86_64::_mm_sfence()
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
