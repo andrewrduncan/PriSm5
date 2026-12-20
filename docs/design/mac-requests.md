@@ -5,10 +5,16 @@ For Andrew to pass to the Linux side (MAC-HANDOFF §7: the Mac side doesn't edit
 for 2-4 exists on the `recomp` branch (tag `mac-recomp-v0`), where it was written into the
 runtime; it can be lifted from there.
 
-## 1. Build: the runtime doesn't build on macOS (blocking, one line)
+## 1. Build: the runtime doesn't build on macOS (blocking, three lines)
 
-`runtime/src/linux_main.rs:637` calls `gpu::vk::clocks::follow()`, but `gpu::vk::clocks` is
-`cfg(target_os = "linux")` (`gpu/vk/mod.rs:3`). Wrap the call in the same `cfg`. PC cost: none.
+As of main d3660380's merge (M7), `cargo check -p prism5` on macOS stops at three calls to
+Linux-only code in `runtime/src/linux_main.rs`:
+
+- `:659` `gpu::vk::clocks::follow()` (`gpu::vk::clocks` is `cfg(target_os = "linux")`);
+- `:441` `crate::native_vm::init()` and `:451` `crate::gpu::backend::native::select(..)` (the
+  native AMD backend's modules, Linux-only).
+
+Each wants the same `cfg(target_os = "linux")` as what it calls. PC cost: none.
 
 ## 2. A CPU-execution interface (the translator out of the runtime)
 
@@ -58,15 +64,26 @@ that:
   list the backend can encode as a GPU-side wait (an `MTLEvent`), not a stop for the CPU
   decoder; the decoder only stops for waits whose result the CPU itself must read.
 
-## 6. Choosing the Metal backend (after M5)
+## 6. Choosing the Metal backend (after M7)
 
-`gpu_backend::select` knows `vulkan`, `native` and `auto` only, and `runtime/src/gpu/backend.rs`'s
-`active()` returns the Vulkan backend statically. Ask: `select` accepts `metal` (and `auto` picks
-it on macOS when its `Caps` say available), and `active()` returns a backend registered at start
-(`&'static dyn Backend`, set once before guest code runs) so a crate outside the runtime can
-supply it. The front end's work-list path (`gpu/front.rs`, `DS_WORK_LISTS=1`) is then the Metal
-backend's only path: Metal has no immediate executor. PC cost: one load of a static where
-`active()` is called.
+M7 gave the runtime a slot for a backend other than Vulkan (`gpu::backend::ACTIVE`, filled by
+the private `install` from `gpu::backend::native::select`). For Metal:
+
+- **`install` public** (or a `pub fn install_external(&'static dyn Backend)` with the same
+  mapping-snapshot rule `native::select` follows), so a crate outside the runtime can supply the
+  backend; and `gpu_backend::select` accepting `metal`.
+- **No Vulkan device on macOS.** Today the backend is chosen after `gpu::hal::init()` opens Vulkan,
+  `present::init` presents through Vulkan, and `active()` falls back to the Vulkan backend (memory
+  notifications before selection). On macOS there is no Vulkan (MoltenVK is retired): the backend
+  must be chosen before any of those, and when it is Metal, `gpu::hal::init`, `present::init` and
+  the Vulkan fallback in `active()` are skipped (the Metal backend presents through
+  `Backend::present`). A `cfg(target_os = "macos")` path in startup, or startup asking the
+  installed backend whether it presents and whether it needs `gpu::hal`.
+- The front end's work-list path (`gpu/front.rs`, `DS_WORK_LISTS=1`) forced on with Metal: Metal
+  has no immediate executor.
+
+PC cost: none on Linux/Windows (their path is unchanged); one load of a static where `active()`
+is called, as today.
 
 ## 7. Optional: audio diagnostics
 
