@@ -2951,9 +2951,10 @@ fn audit_mirror(buf: hal::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) ->
             // hold it armed: an armed page that is writable passes CPU writes
             // unseen.
             let prot = {
-                use crate::platform::os::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-                let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-                if unsafe { VirtualQuery(p as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0 { format!("{:#x}", mbi.Protect) } else { "?".into() }
+                match crate::platform::guestvm::query(p) {
+                    Some(region) => format!("{:#x}", region.protect),
+                    None => "?".into(),
+                }
             };
             // The page's write marks in each family's written-bit map (a
             // dword marked and not stored: a write-back that never ran over
@@ -8093,14 +8094,10 @@ fn host_scratch() -> Option<hal::Buffer> {
 /// Our own write-watched memory imported as guest memory is, nothing else
 /// using it, for `tune skip_copies` 4096 (diagnosis).
 fn imported_scratch() -> Option<hal::Buffer> {
-    use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+    use crate::platform::os::Win32::System::Memory::PAGE_READWRITE;
     static B: std::sync::OnceLock<Option<hal::Buffer>> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
-        let p = unsafe { VirtualAlloc(std::ptr::null(), 1 << 20, MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) } as u64;
-        if p == 0 {
-            return None;
-        }
+        let p = crate::platform::guestvm::allocate_watched(1 << 20, PAGE_READWRITE).ok()?;
         hal::import_guest(p, 1 << 20, hal::BufUsage::STORAGE).ok().map(|(b, _, _)| b)
     })
 }
@@ -8109,14 +8106,10 @@ fn imported_scratch() -> Option<hal::Buffer> {
 /// (diagnosis): each window's merge stores at its guest address modulo that
 /// size, over as many pages as into guest memory.
 fn imported_spread() -> Option<hal::Buffer> {
-    use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+    use crate::platform::os::Win32::System::Memory::PAGE_READWRITE;
     static B: std::sync::OnceLock<Option<hal::Buffer>> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
-        let p = unsafe { VirtualAlloc(std::ptr::null(), SPREAD_BYTES as usize, MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) } as u64;
-        if p == 0 {
-            return None;
-        }
+        let p = crate::platform::guestvm::allocate_watched(SPREAD_BYTES, PAGE_READWRITE).ok()?;
         hal::import_guest(p, SPREAD_BYTES, hal::BufUsage::STORAGE).ok().map(|(b, _, _)| b)
     })
 }

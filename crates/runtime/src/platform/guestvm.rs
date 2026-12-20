@@ -52,6 +52,12 @@ pub fn reserve_watched(at: u64, size: u64) -> Result<u64, u32> {
     if p.is_null() { Err(last_error()) } else { Ok(p as u64) }
 }
 
+/// Allocates committed write-watched private memory at an address chosen by the host.
+pub fn allocate_watched(size: u64, prot: u32) -> Result<u64, u32> {
+    let p = unsafe { VirtualAlloc(std::ptr::null(), size as usize, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, prot) };
+    if p.is_null() { Err(last_error()) } else { Ok(p as u64) }
+}
+
 /// Puts write-watched private memory, reserved and inaccessible, in place of the placeholder
 /// that is exactly [at, at+size).
 pub fn replace_placeholder_watched(at: u64, size: u64) -> Result<(), u32> {
