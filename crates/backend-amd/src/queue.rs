@@ -153,6 +153,8 @@ pub enum QueueError {
 }
 
 const ARENA: u64 = 4 << 20;
+/// IB sizes and starts are multiples of this many dwords.
+const IB_BLOCK_DW: usize = 256;
 
 /// One guest queue.
 pub struct Queue {
@@ -343,10 +345,16 @@ impl Queue {
     /// Submits `ib` (dwords; padded here) after the kernel waits `waits` (syncobj, point), with
     /// the BO list handle `bo_list` (0: none). Returns the ticket.
     pub fn submit(&mut self, ib: &mut crate::pm4::Ib, waits: &[(u32, u64)], bo_list: u32) -> Result<Ticket, QueueError> {
-        let align = (self.dev.info.ib_size_alignment / 4).max(1) as usize;
-        ib.pad(align.max(8));
+        // Whole blocks of `IB_BLOCK_DW` (Mesa's ib_pad_dw_mask 0xff for GFX9+ gfx and compute):
+        // the CP fetches IBs ahead in such blocks, so an IB that ended inside a block left its
+        // tail fetched, and the next IB written there could run from those stale words. On the
+        // EVO that was an intermittent "Illegal opcode in command stream" and a compute ring
+        // reset (15:13Z, 15:39Z, 15:46Z, 15:51Z).
+        let align = ((self.dev.info.ib_size_alignment / 4) as usize).max(IB_BLOCK_DW);
+        ib.pad(align);
         let bytes = (ib.w.len() * 4) as u64;
-        let at = self.room(bytes.next_multiple_of(self.dev.info.ib_start_alignment as u64))?;
+        debug_assert_eq!(bytes % self.dev.info.ib_start_alignment as u64, 0);
+        let at = self.room(bytes)?;
         // SAFETY: [at, at + bytes) is free (no in-flight IB uses it).
         unsafe { std::ptr::copy_nonoverlapping(ib.w.as_ptr() as *const u8, self.arena.cpu.add(at as usize), bytes as usize) };
         let seq = self.seq + 1;
