@@ -32,7 +32,7 @@ jobs:
       - name: Dependency rules
         run: python3 tools/check-crate-deps.py
       - name: Build the reorganization's crates
-        run: cargo check --locked -p prism-util -p guest-gpu -p gpu-backend -p platform -p gpu-hal
+        run: cargo check --locked -p prism-util -p guest-gpu -p gpu-backend -p platform -p gpu-hal -p backend-vulkan
   os:
     name: PriSm5 OS (${{ matrix.os }})
     strategy:

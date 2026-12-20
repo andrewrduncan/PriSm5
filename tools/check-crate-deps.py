@@ -28,8 +28,8 @@ if "platform" in ws:
     rule(not (reach("platform") & {"guest-gpu", "gpu-backend"}), "platform depends on GPU vocabulary")
 rule(not any("prism5" in reach(n) for n in ws if n != "prism5"), "a workspace crate depends on prism5")
 if "gpu-backend" in ws:
-    rule(reach("gpu-backend") <= {"guest-gpu", "prism-util"}, f"gpu-backend depends beyond guest-gpu: {sorted(reach('gpu-backend') - {'guest-gpu', 'prism-util'})}")
-for n in ("guest-gpu", "gpu-backend", "platform", "backend-amd"):
+    rule(direct["gpu-backend"] <= {"guest-gpu", "prism-util"}, f"gpu-backend depends directly beyond guest-gpu: {sorted(direct['gpu-backend'] - {'guest-gpu', 'prism-util'})}")
+for n in ("guest-gpu", "gpu-backend", "platform"):
     if n in ws:
         rule("gpu-hal" not in reach(n), f"{n} depends on gpu-hal (hal is not shared vocabulary, A4)")
 if "prism-util" in ws:
@@ -37,6 +37,9 @@ if "prism-util" in ws:
 if "backend-vulkan" in ws:
     rule(not (reach("backend-vulkan") & {"backend-amd", "backend-metal"}), "backend-vulkan depends on another backend")
 if "backend-amd" in ws:
+    # Native code must use the guest/backend vocabulary. Vulkan may be used
+    # for present and fallback, and brings its private HAL transitively.
+    rule("gpu-hal" not in direct["backend-amd"], "backend-amd depends directly on gpu-hal")
     rule("backend-metal" not in reach("backend-amd"), "backend-amd depends on backend-metal")
 rule("backend-metal" not in {d for n in ws for d in reach(n)}, "a workspace crate depends on backend-metal")
 
