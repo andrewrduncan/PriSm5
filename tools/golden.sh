@@ -11,7 +11,7 @@
 #   golden.sh band <counters>...                -> min/max per counter of three or more baseline runs
 #   golden.sh compare <golden dir> <new dir>    -> tier A diffs, then counters against the band;
 #                                                  exit 1 on any difference
-#   golden.sh replay <reference log> <candidate log> -> Tier C self-check and comparison
+#   golden.sh replay <reference log> [candidate log] -> Tier C packet check; work/HAL diagnostic
 #
 # Run dirs are the stw.sh / proof-route ones (prism5.log inside). Counters are per-flip and
 # per-second rates from the last 'Linux heartbeat' line, and the run's fps line where present;
