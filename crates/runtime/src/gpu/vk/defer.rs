@@ -23,6 +23,8 @@
 //! recording (PROVENANCE.md); claims and replaced device functions are this
 //! port's.
 
+pub(crate) mod digest;
+
 use ash::vk;
 use ash::vk::Handle;
 use parking_lot::Mutex;
@@ -283,6 +285,7 @@ fn record(cb: vk::CommandBuffer, f: impl FnOnce(&mut List)) -> bool {
 /// another thread claimed `cb`).
 #[inline(always)]
 pub fn direct(cb: vk::CommandBuffer) {
+    digest::direct(cb);
     if CHECK.load(Ordering::Relaxed) {
         check_direct(cb);
     }
@@ -300,6 +303,7 @@ fn check_direct(cb: vk::CommandBuffer) {
 /// thread's lists are replayed in place (`flush`) and it goes to the driver.
 #[cold]
 fn unheld(what: &str) {
+    digest::unsupported("unsupported recording path");
     if STATS[S_UNHELD].fetch_add(1, Ordering::Relaxed) == 0 {
         crate::warn!("record_defer: {what} (the batch goes on through the driver)");
     }
@@ -605,6 +609,7 @@ impl Lists {
 /// Seamless chunks' attachment-only barrier (`Cut::light`): earlier
 /// attachment writes before later attachment accesses, by region.
 unsafe fn light_barrier(cb: vk::CommandBuffer) {
+    digest::light_barrier(cb);
     let st = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
     let mb = vk::MemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
@@ -615,6 +620,7 @@ unsafe fn light_barrier(cb: vk::CommandBuffer) {
 /// Fusion's end: the first batch's buffer ended after the last batch's
 /// commands.
 pub fn end_fused(cb: vk::CommandBuffer) {
+    digest::fused_end(cb);
     unsafe {
         let _ = (real().fp_v1_0().end_command_buffer)(cb);
     }
@@ -953,6 +959,7 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 continue;
             }
         }
+        digest::emitted(cb, op, l, skip);
         let class = if profile { record_class(op) } else { 0 };
         let sampled = profile && k & 63 == phase;
         let start = sampled.then(|| (std::time::Instant::now(), crate::platform::thread_times::own_ns()));
@@ -1106,6 +1113,7 @@ pub fn external(cb: vk::CommandBuffer, f: ExternalFn) {
         l.ops.push(Op::External(i));
     });
     if !kept {
+        digest::unsupported("direct external recording callback");
         if let Some(f) = f.take() {
             f(cb);
         }
@@ -1346,6 +1354,7 @@ unsafe extern "system" fn begin_command_buffer(cb: vk::CommandBuffer, info: *con
     if record(cb, |l| l.ops.push(Op::Begin(flags))) {
         return vk::Result::SUCCESS;
     }
+    digest::direct_begin(cb);
     direct(cb);
     #[cfg(target_os = "macos")]
     pass_mark(cb, false);

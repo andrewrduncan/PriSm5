@@ -141,6 +141,11 @@ impl Digest {
     pub(super) fn finish(self) -> u64 {
         self.0
     }
+
+    #[cfg(gpu_vulkan)]
+    pub(super) fn value(&self) -> u64 {
+        self.0
+    }
 }
 
 fn digest_enabled() -> bool {
@@ -646,12 +651,20 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
                 crate::warn!("replay: no timeline ({e})");
             }
         }
+        #[cfg(gpu_vulkan)]
+        if digest_enabled() {
+            super::vk::defer::digest::begin_iteration();
+        }
         let s0 = sample();
         for (q, bufs, _) in &frame {
             super::enqueue(*q, bufs.clone(), None);
         }
         let done = quiesce(Duration::from_secs(60));
         let s1 = sample();
+        #[cfg(gpu_vulkan)]
+        if digest_enabled() {
+            super::vk::defer::digest::end_iteration(i + 1, done);
+        }
         // An iteration's end is a flip to the timeline (it ends after the last).
         super::timeline::flipped(i as u64 + 1);
         if !done {
