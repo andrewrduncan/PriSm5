@@ -58,6 +58,7 @@ use crate::gpu::vk::FreeTracked as _;
 use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
+use crate::platform::guestvm as vm;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 pub const PAGE: u64 = 4096;
@@ -559,16 +560,14 @@ pub fn linux_write_fault(addr: u64) -> bool {
 }
 
 fn protect(a: u64, n: u64, prot: u32) -> bool {
-    use crate::platform::os::Win32::System::Memory::{VirtualProtect, PAGE_READONLY};
+    use crate::platform::os::Win32::System::Memory::PAGE_READONLY;
     let t = std::time::Instant::now();
-    let mut old = 0u32;
     #[cfg(windows)]
-    let ok = unsafe { VirtualProtect(a as _, n as usize, prot, &mut old) } != 0;
+    let ok = vm::protect(a, n, prot).is_ok();
     #[cfg(unix)]
     let ok = if LINUX_DIRECT.load(Ordering::Acquire) && matches!(prot, PAGE_READONLY | crate::platform::os::Win32::System::Memory::PAGE_READWRITE) {
-        let native = if prot == PAGE_READONLY { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
-        unsafe { libc::mprotect(a as _, n as usize, native) == 0 }
-    } else { unsafe { VirtualProtect(a as _, n as usize, prot, &mut old) != 0 } };
+        vm::protect_direct(a, n, prot != PAGE_READONLY)
+    } else { vm::protect(a, n, prot).is_ok() };
     let k = if prot == PAGE_READONLY { 0 } else { S_UNPROTECTS - S_PROTECTS };
     STATS[S_PROTECTS + k].fetch_add(1, Ordering::Relaxed);
     STATS[S_PROTECT_NS + k].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -579,18 +578,17 @@ fn protect(a: u64, n: u64, prot: u32) -> bool {
 /// span two section views). With `need_rw` only when every region is plain
 /// read-write now; false (nothing changed) otherwise.
 fn protect_regions(a: u64, e: u64, prot: u32, need_rw: bool) -> bool {
-    use crate::platform::os::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_READWRITE};
+    use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE};
     let mut regions = Vec::new();
     let mut p = a;
     while p < e {
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { VirtualQuery(p as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        let Some(info) = vm::query(p) else {
+            return false;
+        };
+        if need_rw && (info.state != MEM_COMMIT || info.protect != PAGE_READWRITE) {
             return false;
         }
-        if need_rw && (info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE) {
-            return false;
-        }
-        let end = (info.BaseAddress as u64 + info.RegionSize as u64).min(e);
+        let end = (info.base + info.size).min(e);
         regions.push((p, end));
         p = end;
     }
@@ -620,17 +618,16 @@ enum RegionKind {
 
 /// The memory region holding `p`, clipped to `e`: (end, kind).
 fn region_kind(p: u64, e: u64) -> (u64, RegionKind) {
-    use crate::platform::os::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { VirtualQuery(p as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+    use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
+    let Some(info) = vm::query(p) else {
         return (e, RegionKind::Other);
-    }
-    let end = (info.BaseAddress as u64 + info.RegionSize as u64).min(e).max(p + PAGE);
-    let kind = if info.State != MEM_COMMIT {
+    };
+    let end = (info.base + info.size).min(e).max(p + PAGE);
+    let kind = if info.state != MEM_COMMIT {
         RegionKind::Uncommitted
-    } else if info.Protect == PAGE_READWRITE {
+    } else if info.protect == PAGE_READWRITE {
         RegionKind::Rw
-    } else if matches!(info.Protect, PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_NOACCESS | PAGE_EXECUTE) {
+    } else if matches!(info.protect, PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_NOACCESS | PAGE_EXECUTE) {
         RegionKind::NotWritable
     } else {
         RegionKind::Other
@@ -684,26 +681,24 @@ fn mask_runs(masks: &[u32]) -> String {
 
 /// Whether the page holding `a` is committed and readable now.
 fn readable_now(a: u64) -> bool {
-    use crate::platform::os::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { VirtualQuery(a as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+    use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+    let Some(info) = vm::query(a) else {
         return false;
-    }
-    info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && info.Protect != 0
+    };
+    info.state == MEM_COMMIT && info.protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && info.protect != 0
 }
 
 fn plain_rw(a: u64, n: u64) -> bool {
-    use crate::platform::os::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_READWRITE};
+    use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE};
     let mut p = a;
     while p < a + n {
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { VirtualQuery(p as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        let Some(info) = vm::query(p) else {
+            return false;
+        };
+        if info.state != MEM_COMMIT || info.protect != PAGE_READWRITE {
             return false;
         }
-        if info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE {
-            return false;
-        }
-        p = info.BaseAddress as u64 + info.RegionSize as u64;
+        p = info.base + info.size;
     }
     true
 }
@@ -3813,7 +3808,7 @@ fn eager_ctx() -> Result<EagerCtx, String> {
 /// Returns the records the output had no room for.
 pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
     use rdna::kernels::{GATHER_HEADER_DWORDS, GATHER_MASK_RECORD_DWORDS};
-    use crate::platform::os::Win32::System::Memory::{VirtualProtect, PAGE_READONLY, PAGE_READWRITE};
+    use crate::platform::os::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
     let t = std::time::Instant::now();
     let seq = super::cp::after_batch();
     let count = unsafe { std::ptr::read_volatile(out) };
@@ -3879,7 +3874,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
     let (mut n_dw, mut n_pg, mut n_prot, mut n_skip, mut n_stale) = (0u64, 0u64, 0u64, 0u64, 0u64);
     // The memory manager's lock order: its table, guest readers, arming (it
     // holds the first across mapping changes, which take the others).
-    let st = crate::mem::MEM.lock();
+    let st = crate::mem::mapping_read();
     let _readers = crate::mem::guest_readers();
     let _arming = arm_read(false);
     for &(ra, rk) in &runs {
@@ -3925,9 +3920,8 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
             }
             all_rw
         };
-        let mut old = 0u32;
         if !plain {
-            unsafe { VirtualProtect(a as _, (e - a) as usize, PAGE_READWRITE, &mut old) };
+            let _ = vm::protect(a, e - a, PAGE_READWRITE);
             n_prot += 1;
         }
         for j in 0..rk {
@@ -3962,8 +3956,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
                 while q2 < e && target(q2) == pt {
                     q2 += PAGE;
                 }
-                let mut tmp = 0u32;
-                unsafe { VirtualProtect(q as _, (q2 - q) as usize, pt, &mut tmp) };
+                let _ = vm::protect(q, q2 - q, pt);
                 q = q2;
             }
         }
@@ -4059,7 +4052,7 @@ const O7_UNPROTECTED: usize = 8;
 /// only; host-class pages never) and the batch is registered. None outside
 /// lazy mirror mode.
 pub fn own_begin(ranges: &[(u64, u64)]) -> Option<std::sync::Arc<Owned>> {
-    use crate::platform::os::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_NOACCESS};
+    use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, PAGE_NOACCESS};
     if !mirror_mode() || !lazy_writebacks() || ranges.is_empty() {
         return None;
     }
@@ -4112,12 +4105,11 @@ pub fn own_begin(ranges: &[(u64, u64)]) -> Option<std::sync::Arc<Owned>> {
         // does: an access faulting while the protection changes is ours.
         let mut p = a;
         while p < e {
-            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-            if unsafe { VirtualQuery(p as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            let Some(info) = vm::query(p) else {
                 break;
-            }
-            let end = (info.BaseAddress as u64 + info.RegionSize as u64).min(e).max(p + PAGE);
-            if info.State == MEM_COMMIT {
+            };
+            let end = (info.base + info.size).min(e).max(p + PAGE);
+            if info.state == MEM_COMMIT {
                 mark(p, end, true);
                 if protect(p, end - p, PAGE_NOACCESS) {
                     OWN_PROT[O7_PROTECTS].fetch_add(1, Ordering::Relaxed);
@@ -4505,7 +4497,7 @@ const READBACK_MAX: u64 = 1 << 20;
 /// their protection back. `fault`: for an access that faulted (statistics).
 /// True when the access may be retried.
 fn release_dirty(page: u64, fault: bool) -> bool {
-    use crate::platform::os::Win32::System::Memory::{VirtualProtect, PAGE_READWRITE};
+    use crate::platform::os::Win32::System::Memory::PAGE_READWRITE;
     let t = std::time::Instant::now();
     let Some(c) = chunk(page, false) else { return false };
     let mut g = READBACK.lock();
@@ -4560,8 +4552,7 @@ fn release_dirty(page: u64, fault: bool) -> bool {
     while q < e {
         let i = idx(q);
         if let Some(d) = map.remove(&q) {
-            let mut old = 0u32;
-            unsafe { VirtualProtect(q as _, PAGE as usize, PAGE_READWRITE, &mut old) };
+            let _ = vm::protect(q, PAGE, PAGE_READWRITE);
             let src = unsafe { rb.ptr.add((q - a) as usize) } as *const u32;
             if traced(q) {
                 let rip = FAULT_RIP.with(|r| r.get());
@@ -4579,8 +4570,7 @@ fn release_dirty(page: u64, fault: bool) -> bool {
                     mm &= mm - 1;
                 }
             }
-            let mut tmp = 0u32;
-            unsafe { VirtualProtect(q as _, PAGE as usize, d.prot, &mut tmp) };
+            let _ = vm::protect(q, PAGE, d.prot);
         }
         undirty(c, i);
         clear_gprot(c, i);

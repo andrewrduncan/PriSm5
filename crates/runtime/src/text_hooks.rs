@@ -56,17 +56,19 @@ thread_local! {
 }
 
 fn readable_cached(a: u64, n: u64) -> bool {
-    use crate::platform::os::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
     let (s, e) = READABLE.with(|r| r.get());
     if a >= s && a + n <= e {
         return true;
     }
-    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    if a < 0x1000 || unsafe { VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+    if a < 0x1000 {
         return false;
     }
-    let (rs, re) = (mbi.BaseAddress as u64, mbi.BaseAddress as u64 + mbi.RegionSize as u64);
-    let ok = mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && mbi.Protect != 0 && a + n <= re;
+    let Some(region) = crate::platform::guestvm::query(a) else {
+        return false;
+    };
+    let (rs, re) = (region.base, region.base + region.size);
+    let ok = region.state == MEM_COMMIT && region.protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && region.protect != 0 && a + n <= re;
     if ok {
         READABLE.with(|r| r.set((rs, re)));
     }

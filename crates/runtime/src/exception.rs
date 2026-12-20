@@ -344,18 +344,16 @@ pub fn describe_guest(addr: u64) -> String {
 }
 
 pub fn readable(a: u64) -> bool {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
     if a < 0x10000 {
         return false;
     }
-    unsafe {
-        let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-        VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0
-            && mbi.State == MEM_COMMIT
-            && mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
-            && mbi.Protect != 0
-            && a + 16 <= mbi.BaseAddress as u64 + mbi.RegionSize as u64
-    }
+    crate::platform::guestvm::query(a).is_some_and(|mbi| {
+        mbi.state == MEM_COMMIT
+            && mbi.protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+            && mbi.protect != 0
+            && a + 16 <= mbi.base + mbi.size
+    })
 }
 
 /// Unwinds a context of this process. Host frames are unwound with the
@@ -598,12 +596,11 @@ fn new_driver_fault_site(rip: u64) -> bool {
 /// may have saved), up to the first guest frame.
 unsafe fn stack_bounded_frames(ctx: &CONTEXT, out: &mut [u64]) -> usize {
     use windows_sys::Win32::System::Diagnostics::Debug::{RtlLookupFunctionEntry, RtlVirtualUnwind};
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { VirtualQuery(ctx.Rsp as *const std::ffi::c_void, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+
+    let Some(mbi) = crate::platform::guestvm::query(ctx.Rsp) else {
         return 0;
-    }
-    let (lo, hi) = (ctx.Rsp, mbi.BaseAddress as u64 + mbi.RegionSize as u64);
+    };
+    let (lo, hi) = (ctx.Rsp, mbi.base + mbi.size);
     let mut c: AlignedContext = unsafe { std::mem::zeroed() };
     c.0 = *ctx;
     let mut n = 0;
@@ -721,12 +718,11 @@ thread_local! {
 /// Writes one code byte. The page is left writable: restoring its protection
 /// would race with other threads patching the same page.
 unsafe fn patch_code_byte(addr: u64, byte: u8) {
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE;
     static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _g = LOCK.lock();
     unsafe {
-        let mut old = 0u32;
-        if VirtualProtect(addr as *const _, 1, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+        if crate::platform::guestvm::protect(addr, 1, PAGE_EXECUTE_READWRITE).is_err() {
             return;
         }
         std::ptr::write_volatile(addr as *mut u8, byte);
@@ -756,15 +752,17 @@ pub fn install_breakpoint(addr: u64) -> Result<(), String> {
 /// Up to 120 characters of the NUL-terminated string at `a` (UTF-16 or
 /// bytes), stopping at unreadable memory.
 pub(crate) unsafe fn peek_string(a: u64, wide: bool) -> String {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
-    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    if a < 0x1000 || unsafe { VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+    if a < 0x1000 {
         return String::new();
     }
-    if mbi.State != MEM_COMMIT || mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 || mbi.Protect == 0 {
+    let Some(mbi) = crate::platform::guestvm::query(a) else {
+        return String::new();
+    };
+    if mbi.state != MEM_COMMIT || mbi.protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 || mbi.protect == 0 {
         return String::new();
     }
-    let end = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
+    let end = mbi.base + mbi.size;
     let unit = if wide { 2 } else { 1 };
     let n = (((end - a) / unit) as usize).min(120);
     if wide {
@@ -780,12 +778,11 @@ pub(crate) unsafe fn peek_string(a: u64, wide: bool) -> String {
 /// `*` loads a qword (when readable).
 unsafe fn eval_peek(expr: &str, regs: &[(&str, u64)]) -> Option<u64> {
     let readable = |a: u64| -> bool {
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
-        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+        let Some(mbi) = crate::platform::guestvm::query(a) else {
             return false;
-        }
-        mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && mbi.Protect != 0 && a + 8 <= mbi.BaseAddress as u64 + mbi.RegionSize as u64
+        };
+        mbi.state == MEM_COMMIT && mbi.protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && mbi.protect != 0 && a + 8 <= mbi.base + mbi.size
     };
     let base_end = expr.find(['+', '-', '*']).unwrap_or(expr.len());
     let base = &expr[..base_end];
@@ -835,9 +832,8 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
             let depth: usize = std::env::var("DS_BREAK_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(3);
             let mut fp = ctx.Rbp;
             for slot in key.iter_mut().skip(1).take(depth) {
-                use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, VirtualQuery};
-                let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                if fp < 0x1000 || fp & 7 != 0 || VirtualQuery(fp as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 || mbi.State != MEM_COMMIT {
+                use windows_sys::Win32::System::Memory::MEM_COMMIT;
+                if fp < 0x1000 || fp & 7 != 0 || !crate::platform::guestvm::query(fp).is_some_and(|mbi| mbi.state == MEM_COMMIT) {
                     break;
                 }
                 *slot = *((fp + 8) as *const u64);
@@ -859,9 +855,8 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
                     if bp_ < 0x1000 || bp_ & 7 != 0 {
                         break;
                     }
-                    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, VirtualQuery};
-                    let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                    if VirtualQuery(bp_ as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 || mbi.State != MEM_COMMIT {
+                    use windows_sys::Win32::System::Memory::MEM_COMMIT;
+                    if !crate::platform::guestvm::query(bp_).is_some_and(|mbi| mbi.state == MEM_COMMIT) {
                         break;
                     }
                     let r = *((bp_ + 8) as *const u64);
@@ -1160,13 +1155,12 @@ static RACE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Write-protects [addr, addr+len) until the first CPU write to each page.
 pub fn race_watch(addr: u64, len: u64) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+    use windows_sys::Win32::System::Memory::PAGE_READONLY;
     let mut g = RACE_PAGES.lock();
     RACE_ACTIVE.store(true, Ordering::SeqCst);
     let mut p = addr & !0xFFF;
     while p < addr + len {
-        let mut old = 0u32;
-        if unsafe { VirtualProtect(p as *mut _, 4096, PAGE_READONLY, &mut old) } != 0 {
+        if let Ok(old) = crate::platform::guestvm::protect(p, 4096, PAGE_READONLY) {
             g.push((p, old));
         }
         p += 4096;
@@ -1175,17 +1169,14 @@ pub fn race_watch(addr: u64, len: u64) {
 
 /// Restores the watched pages; returns the writes recorded so far.
 pub fn race_unwatch() -> Vec<String> {
-    use windows_sys::Win32::System::Memory::VirtualProtect;
     let mut g = RACE_PAGES.lock();
     for (p, old) in g.drain(..) {
-        let mut tmp = 0u32;
-        unsafe { VirtualProtect(p as *mut _, 4096, old, &mut tmp) };
+        let _ = crate::platform::guestvm::protect(p, 4096, old);
     }
     std::mem::take(&mut *RACE_HITS.lock())
 }
 
 fn race_fault(addr: u64, ctx: &CONTEXT) -> bool {
-    use windows_sys::Win32::System::Memory::VirtualProtect;
     if !RACE_ACTIVE.load(Ordering::Relaxed) {
         return false;
     }
@@ -1194,8 +1185,7 @@ fn race_fault(addr: u64, ctx: &CONTEXT) -> bool {
     let Some(i) = g.iter().position(|x| x.0 == page) else { return false };
     let (p, old) = g.remove(i);
     drop(g);
-    let mut tmp = 0u32;
-    unsafe { VirtualProtect(p as *mut _, 4096, old, &mut tmp) };
+    let _ = crate::platform::guestvm::protect(p, 4096, old);
     let mut c: AlignedContext = unsafe { std::mem::zeroed() };
     c.0 = *ctx;
     let (mut host, mut guest) = ([0u64; 4], [0u64; 12]);
@@ -1406,13 +1396,11 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
             let _ = writeln!(r, "  {kind} of {:#x} ({})", addr, describe(addr));
             // The page as the host sees it and as the guest mapped it.
             {
-                use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-                let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                if VirtualQuery(addr as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0 {
+                if let Some(mbi) = crate::platform::guestvm::query(addr) {
                     let _ = writeln!(
                         r,
                         "  host page: region {:#x}+{:#x} state {:#x} protect {:#x}",
-                        mbi.BaseAddress as u64, mbi.RegionSize as u64, mbi.State, mbi.Protect
+                        mbi.base, mbi.size, mbi.state, mbi.protect
                     );
                 }
                 match crate::mem::MEM.try_lock() {
@@ -1442,14 +1430,13 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
         // Memory at registers that point to readable memory (checked with
         // VirtualQuery: the handler must not take runtime locks).
         {
-            use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_NOACCESS, PAGE_GUARD, VirtualQuery};
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_NOACCESS, PAGE_GUARD};
             let readable = |a: u64| -> bool {
-                let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                if VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
+                let Some(mbi) = crate::platform::guestvm::query(a) else {
                     return false;
-                }
-                let end = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
-                mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && mbi.Protect != 0 && a + 64 <= end
+                };
+                let end = mbi.base + mbi.size;
+                mbi.state == MEM_COMMIT && mbi.protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && mbi.protect != 0 && a + 64 <= end
             };
             let regs = [
                 ("rax", ctx.Rax),

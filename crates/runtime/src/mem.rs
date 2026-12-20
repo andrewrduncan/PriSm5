@@ -18,6 +18,7 @@
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use crate::platform::os::Win32::System::Memory::*;
+use crate::platform::guestvm as vm;
 
 // The guest address space. A title may map at fixed addresses the console gives it, so the range
 // it can ask for, [GUEST_BASE, INTERNAL_BASE), holds nothing of the runtime's own; the runtime's
@@ -35,8 +36,8 @@ use crate::platform::os::Win32::System::Memory::*;
 // base does not launch (tested 2026-12-11). The remedy left is at run time: switch to a stack of
 // our own and unmap the original after copying argv and the environment. Deferred until a title
 // needs it on the Mac.
-pub const GUEST_BASE: u64 = 0x3_0000_0000; // 12 GiB
-pub const GUEST_END: u64 = 0x800_0000_0000; // 8 TiB (the title reserves ~1 TiB for virtual textures)
+pub use ::platform::guestmem::GUEST_BASE;
+pub use ::platform::guestmem::GUEST_END;
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub const MODULE_BASE: u64 = 0x8_0000_0000; // eboot image base (matches reference loaders)
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -66,7 +67,7 @@ pub const TITLE_END: u64 = INTERNAL_BASE;
 pub const PAGE: u64 = 0x4000; // PS5 page size
 /// Direct memory available to the title: PS5 game memory of 13.5 GiB minus the
 /// default 1 GiB flexible budget (values from public reverse engineering, unconfirmed).
-pub const DMEM_SIZE: u64 = 12800 << 20;
+pub use ::platform::guestmem::DMEM_SIZE;
 
 pub const PROT_CPU_READ: u32 = 0x1;
 pub const PROT_CPU_WRITE: u32 = 0x2;
@@ -216,10 +217,9 @@ fn unpark(va: u64, phys: u64, size: u64, prot: u32) {
         return;
     }
     let writable = matches!(win_prot(prot), PAGE_READWRITE | PAGE_EXECUTE_READWRITE);
-    let mut old = 0u32;
     if !writable {
         for (a, e) in host_pieces(va, va + size) {
-            unsafe { VirtualProtect(a as _, (e - a) as usize, PAGE_READWRITE, &mut old) };
+            let _ = vm::protect(a, e - a, PAGE_READWRITE);
         }
     }
     for k in keys {
@@ -231,7 +231,7 @@ fn unpark(va: u64, phys: u64, size: u64, prot: u32) {
     }
     if !writable {
         for (a, e) in host_pieces(va, va + size) {
-            unsafe { VirtualProtect(a as _, (e - a) as usize, win_prot(prot), &mut old) };
+            let _ = vm::protect(a, e - a, win_prot(prot));
         }
     }
 }
@@ -440,6 +440,55 @@ pub static VMA_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::at
 /// mapping table's lock).
 pub fn vma_label(a: u64) -> Option<(u64, u64, String)> {
     MEM.lock().find(a).map(|v| (v.start, v.size, v.name.clone()))
+}
+
+/// A stable, read-only view of guest mappings. Some GPU callers must keep
+/// mappings stable while updating their page table or writing guest memory.
+/// Keep the lock order of the memory manager: mappings, readers, arming.
+pub struct MappingRead(crate::memlock::Guard<'static, MemState>);
+
+impl MappingRead {
+    #[inline]
+    pub fn find(&self, a: u64) -> Option<&Vma> {
+        self.0.find(a)
+    }
+
+    #[inline]
+    pub fn overlapping(&self, a: u64, e: u64) -> impl Iterator<Item = &Vma> {
+        self.0.vmas_over(a, e)
+    }
+
+    #[inline]
+    pub fn all(&self) -> impl Iterator<Item = &Vma> {
+        self.0.vmas.values()
+    }
+
+    #[inline]
+    pub fn before(&self, a: u64) -> Option<&Vma> {
+        self.0.vmas.range(..a).next_back().map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn starting_at(&self, a: u64) -> Option<&Vma> {
+        self.0.vmas.get(&a)
+    }
+
+    #[inline]
+    pub fn starting_in(&self, a: u64, e: u64) -> impl Iterator<Item = &Vma> {
+        self.0.vmas.range(a..e).map(|(_, v)| v)
+    }
+}
+
+#[track_caller]
+#[inline]
+pub fn mapping_read() -> MappingRead {
+    MappingRead(MEM.lock())
+}
+
+#[track_caller]
+#[inline]
+pub fn try_mapping_read() -> Option<MappingRead> {
+    MEM.try_lock().map(MappingRead)
 }
 
 /// [start, end) of the guest mapping holding `a` as the mapping table has
@@ -1431,13 +1480,10 @@ fn cuda_guard_start() {
 /// bytes held. Allocates nothing.
 fn cuda_guard_make() -> u64 {
     use std::sync::atomic::Ordering::{Relaxed, Release};
-    let query = |a: u64| {
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        (unsafe { VirtualQuery(a as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0).then(|| (info.BaseAddress as u64, info.BaseAddress as u64 + info.RegionSize as u64, info.State == MEM_FREE))
-    };
+    let query = |a: u64| vm::query(a).map(|info| (info.base, info.base + info.size, info.state == MEM_FREE));
     let mut n = CUDA_GUARD_N.load(Relaxed);
     let keep = |s: u64, len: u64, n: &mut usize| {
-        if *n < CUDA_PIECES && len > 0 && !unsafe { VirtualAlloc(s as _, len as usize, MEM_RESERVE, PAGE_NOACCESS) }.is_null() {
+        if *n < CUDA_PIECES && len > 0 && vm::reserve(s, len).is_ok() {
             CUDA_GUARD[2 * *n].store(s, Relaxed);
             CUDA_GUARD[2 * *n + 1].store(len, Relaxed);
             *n += 1;
@@ -1479,24 +1525,21 @@ fn cuda_guard_drop() {
     use std::sync::atomic::Ordering::{AcqRel, Relaxed};
     let n = CUDA_GUARD_N.swap(0, AcqRel);
     for i in 0..n {
-        unsafe { VirtualFree(CUDA_GUARD[2 * i].load(Relaxed) as _, 0, MEM_RELEASE) };
+        let _ = vm::release(CUDA_GUARD[2 * i].load(Relaxed));
     }
 }
 
 /// CUDA's block once it is there: a reservation of 4 GiB or more starting on a 4 GiB boundary of
 /// the window (its base and size; asked while the guard's own pieces are released).
 fn cuda_block() -> Option<(u64, u64)> {
-    let query = |a: u64| {
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        (unsafe { VirtualQuery(a as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0).then_some(info)
-    };
+    let query = vm::query;
     let mut b = CUDA_LO;
     while b < CUDA_HI {
-        if let Some(info) = query(b).filter(|i| i.State != MEM_FREE && i.AllocationBase as u64 == b) {
+        if let Some(info) = query(b).filter(|i| i.state != MEM_FREE && i.allocation == b) {
             // (Its size: its regions' together, parts of it may be committed.)
-            let mut end = info.BaseAddress as u64 + info.RegionSize as u64;
-            while let Some(i) = query(end).filter(|i| i.State != MEM_FREE && i.AllocationBase as u64 == b) {
-                end = i.BaseAddress as u64 + i.RegionSize as u64;
+            let mut end = info.base + info.size;
+            while let Some(i) = query(end).filter(|i| i.state != MEM_FREE && i.allocation == b) {
+                end = i.base + i.size;
             }
             if end - b >= CUDA_BLOCK {
                 return Some((b, end - b));
@@ -1580,7 +1623,7 @@ fn reserve_guest_range_once() {
         env_hex("DS_SIM_OCCUPIED").filter(|a| (GUEST_BASE..GUEST_END - 0x1_0000).contains(a)).map(|a| (a & !0xFFFF, 0x1_0000u64))
     };
     if let Some((a, n)) = sim {
-        unsafe { VirtualAlloc(a as _, n as usize, MEM_RESERVE, PAGE_NOACCESS) };
+        let _ = vm::reserve(a, n);
         crate::platform::memory_diagnostics::sim_module();
     }
     // Section-backed guest memory (no write watching: views have none).
@@ -1593,10 +1636,10 @@ fn reserve_guest_range_once() {
         if let Some(s) = env_u32("DS_MIXED_SHIFT").filter(|s| (MIXED_MIN_SHIFT..=30).contains(s)) {
             MIXED_SHIFT.store(s, std::sync::atomic::Ordering::Relaxed);
         }
-        let p = unsafe { VirtualAlloc2(std::ptr::null_mut(), GUEST_BASE as _, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) };
+        let p = vm::reserve_placeholder(GUEST_BASE, size as u64);
         // (Part of the range held already: the rest reserved around the windows it touches.)
-        let err = if p.is_null() { last_error() } else { 0 };
-        if !p.is_null() || reserve_around_holes() {
+        let err = p.err().unwrap_or(0);
+        if p.is_ok() || reserve_around_holes() {
             MIXED.store(true, std::sync::atomic::Ordering::Release);
             WRITE_WATCH.store(true, std::sync::atomic::Ordering::Release);
             RESERVED_EARLY.store(true, std::sync::atomic::Ordering::Release);
@@ -1605,16 +1648,16 @@ fn reserve_guest_range_once() {
         WRITE_WATCH_ERROR.store(err, std::sync::atomic::Ordering::Release);
     }
     if !env_is("DS_WRITE_WATCH", "0") {
-        let p = unsafe { VirtualAlloc(GUEST_BASE as _, size, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS) };
-        if !p.is_null() {
-            WRITE_WATCH.store(true, std::sync::atomic::Ordering::Release);
-            RESERVED_EARLY.store(true, std::sync::atomic::Ordering::Release);
-            return;
+        match vm::reserve_watched(GUEST_BASE, size as u64) {
+            Ok(_) => {
+                WRITE_WATCH.store(true, std::sync::atomic::Ordering::Release);
+                RESERVED_EARLY.store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
+            Err(e) => WRITE_WATCH_ERROR.store(e, std::sync::atomic::Ordering::Release),
         }
-        WRITE_WATCH_ERROR.store(last_error(), std::sync::atomic::Ordering::Release);
     }
-    let p = unsafe { VirtualAlloc(GUEST_BASE as _, size, MEM_RESERVE, PAGE_NOACCESS) };
-    if !p.is_null() || reserve_guest_around_refused(false) {
+    if vm::reserve(GUEST_BASE, size as u64).is_ok() || reserve_guest_around_refused(false) {
         RESERVED_EARLY.store(true, std::sync::atomic::Ordering::Release);
     }
 }
@@ -1635,11 +1678,8 @@ fn sim_low_va() {
     let piece = 64u64 << 20;
     let (mut low, mut high) = (0u64, 0u64);
     while low + high < want {
-        let p = unsafe { VirtualAlloc(std::ptr::null(), piece as usize, MEM_RESERVE, PAGE_NOACCESS) };
-        if p.is_null() {
-            break;
-        }
-        if (p as u64) < GUEST_BASE {
+        let Ok(p) = vm::reserve(0, piece) else { break };
+        if p < GUEST_BASE {
             low += piece;
         } else {
             high += piece;
@@ -1655,12 +1695,11 @@ fn free_in(lo: u64, hi: u64) -> (u64, u64, u64) {
     let (mut total, mut big, mut at) = (0u64, 0u64, 0u64);
     let mut a = lo;
     while a < hi {
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { VirtualQuery(a as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        let Some(info) = vm::query(a as u64) else {
             break;
-        }
-        let (start, end) = (info.BaseAddress as u64, info.BaseAddress as u64 + info.RegionSize as u64);
-        if info.State == MEM_FREE {
+        };
+        let (start, end) = (info.base, info.base + info.size);
+        if info.state == MEM_FREE {
             let (s, e) = (start.max(lo), end.min(hi));
             total += e - s;
             if e - s > big {
@@ -1713,20 +1752,19 @@ pub fn commit_census() -> String {
     let mut a: u64 = 0x1_0000;
     let top: u64 = 0x7FFF_FFFE_0000;
     while a < top {
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { VirtualQuery(a as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        let Some(info) = vm::query(a as u64) else {
             break;
-        }
-        let (start, size) = (info.BaseAddress as u64, info.RegionSize as u64);
+        };
+        let (start, size) = (info.base, info.size);
         regions += 1;
-        if info.State == MEM_COMMIT {
-            if top_wanted && !(GUEST_BASE..GUEST_END).contains(&start) && info.Type != MEM_IMAGE {
-                let e = by_base.entry(info.AllocationBase as u64).or_insert((0, 0, 0));
+        if info.state == MEM_COMMIT {
+            if top_wanted && !(GUEST_BASE..GUEST_END).contains(&start) && info.kind != MEM_IMAGE {
+                let e = by_base.entry(info.allocation).or_insert((0, 0, 0));
                 e.0 += size;
                 e.1 += 1;
-                e.2 |= info.Protect;
+                e.2 |= info.protect;
             }
-            match info.Type {
+            match info.kind {
                 MEM_PRIVATE if (GUEST_BASE..GUEST_END).contains(&start) => guest += size,
                 MEM_PRIVATE if start < GUEST_BASE => low += size,
                 MEM_PRIVATE => high += size,
@@ -1774,11 +1812,6 @@ pub fn start_commit_census() {
     });
 }
 
-
-/// VirtualAlloc's MEM_WRITE_WATCH and GetWriteWatch's WRITE_WATCH_FLAG_RESET
-/// (not named by windows-sys).
-const MEM_WRITE_WATCH: u32 = 0x0020_0000;
-const WRITE_WATCH_FLAG_RESET: u32 = 1;
 
 /// The mixed guest range (default; `DS_MIXED=0`, boot: one write-watched
 /// reservation as before), first stage (FRONTEND2.md "GPU-quiet mappings on
@@ -1841,13 +1874,9 @@ fn probe_refused_as(s: u64, e: u64, win: u64, shift: u32, refused: &mut usize, p
     if s >= e {
         return true;
     }
-    let p = if placeholder {
-        unsafe { VirtualAlloc2(std::ptr::null_mut(), s as _, (e - s) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) }
-    } else {
-        unsafe { VirtualAlloc(s as _, (e - s) as usize, MEM_RESERVE, PAGE_NOACCESS) }
-    };
-    if !p.is_null() {
-        unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+    let p = if placeholder { vm::reserve_placeholder(s, e - s) } else { vm::reserve(s, e - s).map(|_| ()) };
+    if p.is_ok() {
+        let _ = vm::release(s);
         return true;
     }
     if e - s <= win {
@@ -1885,12 +1914,8 @@ pub fn reserve_guest_around_refused(placeholder: bool) -> bool {
         while w < GUEST_END && !mixed_hole(w) {
             w += win;
         }
-        let p = if placeholder {
-            unsafe { VirtualAlloc2(std::ptr::null_mut(), s as _, (w - s) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) }
-        } else {
-            unsafe { VirtualAlloc(s as _, (w - s) as usize, MEM_RESERVE, PAGE_NOACCESS) }
-        };
-        if p.is_null() {
+        let p = if placeholder { vm::reserve_placeholder(s, w - s) } else { vm::reserve(s, w - s).map(|_| ()) };
+        if p.is_err() {
             return false;
         }
     }
@@ -1924,17 +1949,16 @@ fn reserve_around_holes() -> bool {
     let (mut holes, mut occ) = (0usize, 0usize);
     let mut addr = GUEST_BASE;
     while addr < GUEST_END {
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { VirtualQuery(addr as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        let Some(info) = vm::query(addr as u64) else {
             clear();
             return false;
-        }
-        let (start, end) = (info.BaseAddress as u64, info.BaseAddress as u64 + info.RegionSize as u64);
-        if info.State != MEM_FREE {
+        };
+        let (start, end) = (info.base, info.base + info.size);
+        if info.state != MEM_FREE {
             if occ < 16 {
                 HOLE_OCC[3 * occ].store(start, Relaxed);
                 HOLE_OCC[3 * occ + 1].store(end - start, Relaxed);
-                HOLE_OCC[3 * occ + 2].store(info.Type as u64, Relaxed);
+                HOLE_OCC[3 * occ + 2].store(info.kind as u64, Relaxed);
                 occ += 1;
             }
             if start < MODULE_BASE + MODULE_SPAN && MODULE_BASE < end {
@@ -1997,13 +2021,13 @@ fn reserve_around_holes() -> bool {
         while w < GUEST_END && !mixed_hole(w) {
             w += win;
         }
-        let p = unsafe { VirtualAlloc2(std::ptr::null_mut(), s as _, (w - s) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) };
-        if p.is_null() || n == made.len() {
+        let p = vm::reserve_placeholder(s, w - s);
+        if p.is_err() || n == made.len() {
             for &(a, _) in &made[..n] {
-                unsafe { VirtualFree(a as _, 0, MEM_RELEASE) };
+                let _ = vm::release(a);
             }
-            if !p.is_null() {
-                unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+            if p.is_ok() {
+                let _ = vm::release(s);
             }
             clear();
             return false;
@@ -2172,9 +2196,8 @@ fn mixed_make(a: u64, e: u64) -> Result<(), u32> {
                     crate::warn!("mem: making the mixed range's window {w:#x}: {err}");
                     return Err(0);
                 }
-                let p = unsafe { VirtualAlloc2(std::ptr::null_mut(), w as _, win as usize, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH, PAGE_NOACCESS, std::ptr::null_mut(), 0) };
-                if p.is_null() {
-                    let err = last_error();
+                let p = vm::replace_placeholder_watched(w, win);
+                if let Err(err) = p {
                     MIXED_STATS[1].fetch_add(1, Ordering::Relaxed);
                     crate::warn!("mem: making the mixed range's window {w:#x}: error {err}");
                     return Err(err);
@@ -2427,11 +2450,8 @@ fn mixed_view_privatize(w: u64, prot: u32) {
         let _readers_out = GUEST_READERS.write();
         let _arm = crate::gpu::resident::remap_guard_for(w, win);
         // (Readable first: the guest's protection may forbid our reads.)
-        let mut old = 0u32;
-        unsafe {
-            VirtualProtect(w as _, win as usize, PAGE_READONLY, &mut old);
-            std::ptr::copy_nonoverlapping(w as *const u8, copy.as_mut_ptr(), win as usize);
-        }
+        let _ = vm::protect(w, win, PAGE_READONLY);
+        unsafe { std::ptr::copy_nonoverlapping(w as *const u8, copy.as_mut_ptr(), win as usize) };
         if let Err(e) = crate::sections::unmap_view(w) {
             crate::warn!("mem: {e}");
         }
@@ -2444,16 +2464,13 @@ fn mixed_view_privatize(w: u64, prot: u32) {
     let ok = mixed_make(w, w + win).is_ok() && {
         let _readers_out = GUEST_READERS.write();
         let _arm = crate::gpu::resident::remap_guard_for(w, win);
-        let p = unsafe { VirtualAlloc(w as _, win as usize, MEM_COMMIT, PAGE_READWRITE) };
-        if !p.is_null() {
-            let mut old = 0u32;
-            unsafe {
-                std::ptr::copy_nonoverlapping(copy.as_ptr(), w as *mut u8, win as usize);
-                VirtualProtect(w as _, win as usize, win_prot(prot), &mut old);
-            }
+        let committed = vm::commit(w, win, PAGE_READWRITE).is_ok();
+        if committed {
+            unsafe { std::ptr::copy_nonoverlapping(copy.as_ptr(), w as *mut u8, win as usize) };
+            let _ = vm::protect(w, win, win_prot(prot));
         }
         crate::gpu::resident::settled(w, win);
-        !p.is_null()
+        committed
     };
     let n = VIEW_STATS[2].fetch_add(1, Ordering::Relaxed);
     if !ok {
@@ -2599,11 +2616,8 @@ pub fn ww_reset() {
 /// without resetting anything (a diagnosis's look: `DS_IMPORT_AUDIT_GPU`).
 /// None: not write-watched memory or the query failed.
 pub fn written_since_take(page: u64) -> Option<bool> {
-    let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 1];
-    let mut count: usize = 1;
-    let mut gran = 0u32;
-    let r = unsafe { GetWriteWatch(0, (page & !4095) as _, 4096, addrs.as_mut_ptr(), &mut count, &mut gran) };
-    (r == 0).then_some(count != 0)
+    let mut addrs = [0u64; 1];
+    vm::written(page & !4095, 4096, false, &mut addrs).ok().map(|count| count != 0)
 }
 
 pub fn take_written(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Option<()> {
@@ -2628,20 +2642,16 @@ pub fn written_pages(lo: u64, hi: u64, out: &mut Vec<u64>) -> Option<()> {
     if !write_watched() || crate::sections::on() || hi <= lo {
         return None;
     }
-    let mut addrs = vec![std::ptr::null_mut::<std::ffi::c_void>(); 4096];
+    let mut addrs = vec![0u64; 4096];
     let mut query = |a: u64, e: u64, out: &mut Vec<u64>| -> Option<()> {
         let mut at = a;
         while at < e {
-            let mut count: usize = addrs.len();
-            let mut gran = 0u32;
-            if unsafe { GetWriteWatch(0, at as _, (e - at) as usize, addrs.as_mut_ptr(), &mut count, &mut gran) } != 0 {
-                return None;
-            }
-            out.extend(addrs[..count].iter().map(|&p| p as u64));
+            let count = vm::written(at, e - at, false, &mut addrs).ok()?;
+            out.extend_from_slice(&addrs[..count]);
             if count < addrs.len() {
                 break;
             }
-            at = addrs[count - 1] as u64 + 4096;
+            at = addrs[count - 1] + 4096;
         }
         Some(())
     };
@@ -2841,22 +2851,18 @@ pub fn query_written(lo: u64, hi: u64) -> Option<(u64, u64)> {
     if !write_watched() || crate::sections::on() || hi <= lo {
         return None;
     }
-    let mut addrs = vec![std::ptr::null_mut::<std::ffi::c_void>(); 4096];
+    let mut addrs = vec![0u64; 4096];
     let (mut pages, mut calls) = (0u64, 0u64);
     let mut query = |a: u64, e: u64| -> Option<()> {
         let mut at = a;
         while at < e {
-            let mut count: usize = addrs.len();
-            let mut gran = 0u32;
             calls += 1;
-            if unsafe { GetWriteWatch(0, at as _, (e - at) as usize, addrs.as_mut_ptr(), &mut count, &mut gran) } != 0 {
-                return None;
-            }
+            let count = vm::written(at, e - at, false, &mut addrs).ok()?;
             pages += count as u64;
             if count < addrs.len() {
                 break;
             }
-            at = addrs[count - 1] as u64 + 4096;
+            at = addrs[count - 1] + 4096;
         }
         Some(())
     };
@@ -2878,15 +2884,13 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
     use std::sync::atomic::Ordering::Relaxed;
     let inflight = InFlight::new();
     let t = crate::gpu::record_opts::Timer::start();
-    let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 256];
+    let mut addrs = [0u64; 256];
     let mut at = lo;
     if crate::gpu::tune::ww_probe() {
         // Clean ranges (most takes) end with one query that resets nothing;
         // otherwise the resetting queries start at the first written page.
-        let mut count: usize = 1;
-        let mut gran = 0u32;
-        let r = unsafe { GetWriteWatch(0, lo as _, (hi - lo) as usize, addrs.as_mut_ptr(), &mut count, &mut gran) };
-        if r == 0 && count == 0 {
+        let r = vm::written(lo, hi - lo, false, &mut addrs[..1]);
+        if r == Ok(0) {
             let ns = t.elapsed().as_nanos() as u64;
             ww_note(who, (hi - lo) / 4096, ns, true, inflight.others);
             WRITE_WATCH_STATS[0].fetch_add(1, Relaxed);
@@ -2894,23 +2898,18 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
             PROBE_CLEAN.fetch_add(1, Relaxed);
             return Some(());
         }
-        if r == 0 && count == 1 {
-            at = (addrs[0] as u64).clamp(lo, hi);
+        if r == Ok(1) {
+            at = addrs[0].clamp(lo, hi);
         }
     }
     while at < hi {
-        let mut count: usize = addrs.len();
-        let mut gran = 0u32;
-        let r = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, at as _, (hi - at) as usize, addrs.as_mut_ptr(), &mut count, &mut gran) };
-        if r != 0 {
-            return None;
-        }
-        out.extend(addrs[..count].iter().map(|&a| a as u64));
+        let count = vm::written(at, hi - at, true, &mut addrs).ok()?;
+        out.extend_from_slice(&addrs[..count]);
         if count < addrs.len() {
             break;
         }
         // More than fit: continue after the last page reported.
-        at = addrs[count - 1] as u64 + 4096;
+        at = addrs[count - 1] + 4096;
     }
     let ns = t.elapsed().as_nanos() as u64;
     ww_note(who, (hi - lo) / 4096, ns, false, inflight.others);
@@ -2931,29 +2930,25 @@ pub fn reserve_guest_range() -> Result<(), String> {
         let err = last_error();
         // Find what occupies the range for a useful diagnostic: each region's kind and, for a
         // module or a mapped file, its file (it names the program that put it there).
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let mut addr = GUEST_BASE;
         let mut busy = Vec::new();
         let mut private = false;
         while addr < GUEST_END {
-            let n = unsafe { VirtualQuery(addr as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
-            if n == 0 {
-                break;
-            }
-            if info.State != MEM_FREE && info.Type != MEM_IMAGE && info.Type != MEM_MAPPED {
+            let Some(info) = vm::query(addr) else { break };
+            if info.state != MEM_FREE && info.kind != MEM_IMAGE && info.kind != MEM_MAPPED {
                 private = true;
             }
-            if info.State != MEM_FREE && busy.len() < 16 {
-                let kind = match info.Type {
+            if info.state != MEM_FREE && busy.len() < 16 {
+                let kind = match info.kind {
                     0x0100_0000 => "a module",
                     MEM_MAPPED => "a mapped file",
                     _ => "private memory",
                 };
-                let file = crate::platform::files::mapped_file_name(info.BaseAddress as u64);
+                let file = crate::platform::files::mapped_file_name(info.base);
                 let file = if file.is_empty() { file } else { format!(" {}", users_folder_hidden(&crate::log::redact(&file))) };
-                busy.push(format!("{:#x}+{:#x} {kind}{file}", info.BaseAddress as u64, info.RegionSize));
+                busy.push(format!("{:#x}+{:#x} {kind}{file}", info.base, info.size));
             }
-            addr = info.BaseAddress as u64 + info.RegionSize as u64;
+            addr = info.base + info.size;
         }
         // (Private memory names no owner: the modules other programs put into this process
         // before it reserved the range are its likely owners, issue #15. Listed only then: a
@@ -3044,7 +3039,7 @@ fn commit_retry(a: u64, n: u64, prot: u32) -> bool {
     crate::warn!("mem: Windows refused to commit {n:#x} bytes at {a:#x} (error {e}: out of memory); trying again");
     for _ in 0..30 {
         std::thread::sleep(std::time::Duration::from_millis(100));
-        if !unsafe { VirtualAlloc(a as _, n as usize, MEM_COMMIT, prot) }.is_null() {
+        if vm::commit(a, n, prot).is_ok() {
             crate::info!("mem: the commit at {a:#x} went through on a later try");
             return true;
         }
@@ -3072,8 +3067,7 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
         let t = std::time::Instant::now();
         for &(a, e) in &stale {
             for (a, e) in host_pieces(a, e).filter(|&(a, _)| !view_window(a)) {
-                let p = unsafe { VirtualAlloc(a as _, (e - a) as usize, MEM_COMMIT, PAGE_READWRITE) };
-                if !p.is_null() {
+                if vm::commit(a, e - a, PAGE_READWRITE).is_ok() {
                     unsafe { std::ptr::write_bytes(a as *mut u8, 0, (e - a) as usize) };
                 }
             }
@@ -3096,7 +3090,7 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     let mut ok = true;
     // (View windows are committed with their views.)
     for (a, e) in host_pieces(addr, addr + size).filter(|&(a, _)| !view_window(a)) {
-        if unsafe { VirtualAlloc(a as _, (e - a) as usize, MEM_COMMIT, win_prot(prot)) }.is_null() && !commit_retry(a, e - a, win_prot(prot)) {
+        if vm::commit(a, e - a, win_prot(prot)).is_err() && !commit_retry(a, e - a, win_prot(prot)) {
             ok = false;
             break;
         }
@@ -3182,7 +3176,7 @@ pub fn retry_deferred() {
         let _readers_out = GUEST_READERS.write();
         let _arm = crate::gpu::resident::remap_guard_for(a, e - a);
         for (a, e) in host_pieces(a, e) {
-            unsafe { VirtualFree(a as _, (e - a) as usize, MEM_DECOMMIT) };
+            let _ = vm::decommit(a, e - a);
         }
         // Their page states go with them, armed bits too: decommitted pages
         // still marked armed made a disarm over them and their armed
@@ -3268,25 +3262,24 @@ pub fn table_view_held_for(g0: u64, start: u64, end: u64) -> bool {
 /// Whether every page of [a, a+len) is committed and readable now (operating
 /// system query; takes none of our locks).
 pub fn os_readable(a: u64, len: u64) -> bool {
-    use crate::platform::os::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
     let end = a.saturating_add(len.max(1));
     let mut p = a;
     while p < end {
-        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { VirtualQuery(p as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        let Some(mbi) = vm::query(p as u64) else {
+            return false;
+        };
+        if mbi.state != MEM_COMMIT || mbi.protect == 0 || mbi.protect & PAGE_GUARD != 0 {
             return false;
         }
-        if mbi.State != MEM_COMMIT || mbi.Protect == 0 || mbi.Protect & PAGE_GUARD != 0 {
-            return false;
-        }
-        let next = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
+        let next = mbi.base + mbi.size;
         if next <= p {
             return false;
         }
         // (No-access pages armed through the host read as readable: an
         // access is answered there, or waits for the page's words when it is
         // held: `hosted::hold`.)
-        if mbi.Protect & PAGE_NOACCESS != 0 && !(p & !4095..next.min(end)).step_by(4096).all(crate::hosted::armed) {
+        if mbi.protect & PAGE_NOACCESS != 0 && !(p & !4095..next.min(end)).step_by(4096).all(crate::hosted::armed) {
             return false;
         }
         p = next;
@@ -3297,30 +3290,28 @@ pub fn os_readable(a: u64, len: u64) -> bool {
 /// The operating system's regions over [a, a+len): one clause each
 /// (state, protection, type), at most `max` (diagnostics of failed imports).
 pub fn os_regions(a: u64, len: u64, max: usize) -> String {
-    use crate::platform::os::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     let end = a.saturating_add(len.max(1));
     let mut p = a;
     let mut out = Vec::new();
     while p < end && out.len() < max {
-        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { VirtualQuery(p as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        let Some(mbi) = vm::query(p as u64) else {
             out.push(format!("{p:#x}: query failed"));
             break;
-        }
-        let next = (mbi.BaseAddress as u64 + mbi.RegionSize as u64).min(end);
-        let state = match mbi.State {
+        };
+        let next = (mbi.base + mbi.size).min(end);
+        let state = match mbi.state {
             0x1000 => "commit",
             0x2000 => "reserve",
             0x10000 => "free",
             _ => "?",
         };
-        let ty = match mbi.Type {
+        let ty = match mbi.kind {
             0x20000 => "private",
             0x40000 => "mapped",
             0x1000000 => "image",
             _ => "-",
         };
-        out.push(format!("{p:#x}+{:#x} {state} prot {:#x} {ty}", next - p, mbi.Protect));
+        out.push(format!("{p:#x}+{:#x} {state} prot {:#x} {ty}", next - p, mbi.protect));
         if next <= p {
             break;
         }
@@ -3438,13 +3429,12 @@ pub fn describe_host(base: u64, len: u64) -> String {
     let mut p = base;
     let mut n = 0;
     while p < end && n < 6 {
-        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { VirtualQuery(p as _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        let Some(m) = vm::query(p as u64) else {
             out += " (no region)";
             break;
-        }
-        out += &format!(" region {:#x}+{:#x} state {:#x} protect {:#x} type {:#x};", m.BaseAddress as u64, m.RegionSize, m.State, m.Protect, m.Type);
-        p = m.BaseAddress as u64 + m.RegionSize as u64;
+        };
+        out += &format!(" region {:#x}+{:#x} state {:#x} protect {:#x} type {:#x};", m.base, m.size, m.state, m.protect, m.kind);
+        p = m.base + m.size;
         n += 1;
     }
     out += &format!(" {}; {}", crate::gpu::resident::describe(base, len), crate::sections::split_line());
@@ -3487,7 +3477,7 @@ fn host_decommit(addr: u64, size: u64) {
         let _readers_out = GUEST_READERS.write();
         let _arm = crate::gpu::resident::remap_guard_for(addr, size);
         for (a, e) in host_pieces(addr, addr + size) {
-            unsafe { VirtualFree(a as _, (e - a) as usize, MEM_DECOMMIT) };
+            let _ = vm::decommit(a, e - a);
         }
         crate::gpu::resident::settled(addr, size);
         decommitted = true;
@@ -3506,13 +3496,12 @@ pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     crate::gpu::resident::release_range(addr, size);
     crate::gpu::fe2::c4_release_sync(addr, size, false);
     crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_PROTECT);
-    let mut old = 0u32;
     let _readers_out = GUEST_READERS.write();
     let _arm = crate::gpu::resident::remap_guard_for(addr, size);
-    let (mut ok, mut done) = (1, addr);
+    let (mut failed, mut done) = (None, addr);
     for (a, e) in host_pieces(addr, addr + size) {
-        ok = unsafe { VirtualProtect(a as _, (e - a) as usize, win_prot(prot), &mut old) };
-        if ok == 0 {
+        if let Err(e) = vm::protect(a, e - a, win_prot(prot)) {
+            failed = Some(e);
             break;
         }
         done = e;
@@ -3522,7 +3511,7 @@ pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
         crate::gpu::resident::settled(addr, done - addr);
     }
     note_host_call(5, t0);
-    if ok == 0 { Err(MemError::HostFailure(last_error())) } else { Ok(()) }
+    match failed { Some(e) => Err(MemError::HostFailure(e)), None => Ok(()) }
 }
 
 /// A recent unmap or protection removal (`note_unmap`): its guest range,

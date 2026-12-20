@@ -50,6 +50,7 @@
 //!   after it; until then other batches upload such pages themselves.
 
 use crate::gpu::hal;
+use crate::platform::guestvm as vm;
 use super::resident::{MIRROR_BASE, MIRROR_END};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -2732,7 +2733,7 @@ fn hole_check(written: &[u64]) {
                 let n = HOLES.fetch_add(1, Ordering::Relaxed);
                 if n < 32 {
                     // (try_lock: the caller may hold the memory map.)
-                    let map = crate::mem::MEM.try_lock().map_or_else(|| "busy".into(), |m| m.find(p).map_or_else(|| "none".into(), |v| format!("{:#x}+{:#x} {:?} '{}'", v.start, v.size, v.kind, v.name)));
+                    let map = crate::mem::try_mapping_read().map_or_else(|| "busy".into(), |m| m.find(p).map_or_else(|| "none".into(), |v| format!("{:#x}+{:#x} {:?} '{}'", v.start, v.size, v.kind, v.name)));
                     crate::warn!("fe2: a take found page {p:#x} written while armed and taken since (no write fault; flip {}, thread {}; mapping {map})", super::FRAMES.load(Ordering::Relaxed), std::thread::current().name().unwrap_or("?"));
                 }
             }
@@ -2760,26 +2761,23 @@ fn hole_check(written: &[u64]) {
 /// pages, so what it reports was written since their last take).
 /// (runs, pages queried, pages reported written, failed queries, ns.)
 pub fn fe3_scan_dry() -> (u64, u64, u64, u64, u64) {
-    use crate::platform::os::Win32::System::Memory::GetWriteWatch;
     let t = std::time::Instant::now();
     let (mut runs, mut queried, mut written, mut failed) = (0u64, 0u64, 0u64, 0u64);
-    let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 512];
+    let mut addrs = [0u64; 512];
     let mut query = |a: u64, e: u64| {
         runs += 1;
         queried += (e - a) / PAGE;
         let mut at = a;
         while at < e {
-            let mut count = addrs.len();
-            let mut gran = 0u32;
-            if unsafe { GetWriteWatch(0, at as _, (e - at) as usize, addrs.as_mut_ptr(), &mut count, &mut gran) } != 0 {
+            let Ok(count) = vm::written(at, e - at, false, &mut addrs) else {
                 failed += 1;
                 return;
-            }
+            };
             written += count as u64;
             if count < addrs.len() {
                 return;
             }
-            at = addrs[count - 1] as u64 + PAGE;
+            at = addrs[count - 1] + PAGE;
         }
     };
     for (ci, slot) in TABLE.iter().enumerate() {
@@ -2835,14 +2833,13 @@ pub fn fe3_scan_dry() -> (u64, u64, u64, u64, u64) {
 /// rings' spans of pages written within 2 flips summed, those pages, rings
 /// holding any, the spans by 64 MiB window summed].
 pub fn fe3_scan_dry2() -> [u64; 22] {
-    use crate::platform::os::Win32::System::Memory::GetWriteWatch;
     let t = std::time::Instant::now();
     let frame = super::FRAMES.load(Ordering::Relaxed);
     let mut out = [0u64; 22];
     // The title's rings: its mappings named 'batch' in the mirror's span.
     let rings: Vec<(u64, u64)> = {
-        let g = crate::mem::MEM.lock();
-        g.vmas.values().filter(|v| v.name == "batch" && v.start >= MIRROR_BASE && v.end() <= MIRROR_END).map(|v| (v.start, v.end())).collect()
+        let g = crate::mem::mapping_read();
+        g.all().filter(|v| v.name == "batch" && v.start >= MIRROR_BASE && v.end() <= MIRROR_END).map(|v| (v.start, v.end())).collect()
     };
     let in_ring = |a: u64| rings.iter().any(|&(s, e)| s <= a && a < e);
     // (Per ring: the first and last page written within 2 flips, and how
@@ -2850,23 +2847,21 @@ pub fn fe3_scan_dry2() -> [u64; 22] {
     let mut spans: Vec<(u64, u64, u64)> = vec![(u64::MAX, 0, 0); rings.len()];
     let mut spans16: Vec<(u64, u64)> = vec![(u64::MAX, 0); rings.len()];
     let mut wspans: std::collections::HashMap<u64, (u64, u64)> = std::collections::HashMap::new();
-    let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 512];
+    let mut addrs = [0u64; 512];
     let mut query = |a: u64, e: u64, out: &mut [u64; 22]| {
         out[0] += 1;
         out[1] += (e - a) / PAGE;
         let mut at = a;
         while at < e {
-            let mut count = addrs.len();
-            let mut gran = 0u32;
-            if unsafe { GetWriteWatch(0, at as _, (e - at) as usize, addrs.as_mut_ptr(), &mut count, &mut gran) } != 0 {
+            let Ok(count) = vm::written(at, e - at, false, &mut addrs) else {
                 out[3] += 1;
                 return;
-            }
+            };
             out[2] += count as u64;
             if count < addrs.len() {
                 return;
             }
-            at = addrs[count - 1] as u64 + PAGE;
+            at = addrs[count - 1] + PAGE;
         }
     };
     let mut runs: Vec<(u64, u64)> = Vec::new();
@@ -4707,17 +4702,16 @@ fn held(x: u64, y: u64, frame: u64) -> bool {
 }
 
 fn plain_rw(a: u64, n: u64) -> bool {
-    use crate::platform::os::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_READWRITE};
+    use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE};
     let mut p = a;
     while p < a + n {
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { VirtualQuery(p as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        let Some(info) = vm::query(p) else {
+            return false;
+        };
+        if info.state != MEM_COMMIT || info.protect != PAGE_READWRITE {
             return false;
         }
-        if info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE {
-            return false;
-        }
-        p = info.BaseAddress as u64 + info.RegionSize as u64;
+        p = info.base + info.size;
     }
     true
 }
@@ -6125,7 +6119,7 @@ pub fn census_sample() {
         let a = rdna::translate::PT_BASE + (((k[7] - 1) as u64) << rdna::translate::PT_PAGE_SHIFT);
         crate::info!(
             "fe2: write-back lost page {a:#x} (the title's mapping now: {}; unmapped: {}; engine owner {}; its import window last used {}; a listed import over it now: {}; {} pages lost so far)",
-            crate::mem::MEM.try_lock().map_or("not known (the map busy)".to_string(), |st| st.find(a).map_or("none".to_string(), |v| format!("{:?} prot {:#x}, made at flip {}", v.kind, v.prot, v.born))),
+            crate::mem::try_mapping_read().map_or("not known (the map busy)".to_string(), |st| st.find(a).map_or("none".to_string(), |v| format!("{:?} prot {:#x}, made at flip {}", v.kind, v.prot, v.born))),
             crate::mem::unmaps_covering(a).first().cloned().unwrap_or_else(|| "no note".into()),
             crate::engine::owner(a),
             super::exec::window_age(a).map_or("never".to_string(), |n| format!("{n} flips ago")),
@@ -8015,12 +8009,11 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
         }
     };
     let lock = crate::hosted::arm_lock();
-    use crate::platform::os::Win32::System::Memory::{VirtualProtect, PAGE_READWRITE};
-    let mut old = 0u32;
+    use crate::platform::os::Win32::System::Memory::PAGE_READWRITE;
     // The pages with a window: their guest copy is current; read-write now.
     for (i, &p) in pages.iter().enumerate() {
         if wins[i].is_some() {
-            unsafe { VirtualProtect(p as _, PAGE as usize, PAGE_READWRITE, &mut old) };
+            let _ = vm::protect(p, PAGE, PAGE_READWRITE);
             crate::hosted::released_bits(p, PAGE);
             unarm(i, p);
         }
@@ -8036,7 +8029,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
         unsafe {
             for (j, &i) in cpu.iter().enumerate() {
                 let p = pages[i];
-                VirtualProtect(p as _, PAGE as usize, PAGE_READWRITE, &mut old);
+                let _ = vm::protect(p, PAGE, PAGE_READWRITE);
                 std::ptr::copy_nonoverlapping(sptr.add(j * PAGE as usize), p as *mut u8, PAGE as usize);
                 crate::hosted::released_bits(p, PAGE);
                 unarm(i, p);
@@ -8390,7 +8383,7 @@ fn late_worker() {
 
 /// `store_fallback`'s stores, its locks held (`lock`, the host's arm lock, released here).
 fn store_pages(f: &Fallback, lock: parking_lot::ReentrantMutexGuard<'static, ()>) {
-    use crate::platform::os::Win32::System::Memory::{VirtualProtect, PAGE_READWRITE};
+    use crate::platform::os::Win32::System::Memory::PAGE_READWRITE;
     let (mut n_pg, mut n_dw, mut left, mut failed) = (0u64, 0u64, 0u64, 0u64);
     let hosted = crate::hosted::on();
     for (k, &(p, since)) in f.pages.iter().enumerate() {
@@ -8411,11 +8404,10 @@ fn store_pages(f: &Fallback, lock: parking_lot::ReentrantMutexGuard<'static, ()>
             continue;
         }
         let armed = hosted && crate::hosted::armed(p);
-        let mut old = 0u32;
-        if unsafe { VirtualProtect(p as _, PAGE as usize, PAGE_READWRITE, &mut old) } == 0 {
+        let Ok(old) = vm::protect(p, PAGE, PAGE_READWRITE) else {
             failed += 1;
             continue;
-        }
+        };
         let src = unsafe { st.ptr.add(j * PAGE as usize) } as *const u32;
         for (w, &mw) in m.iter().enumerate() {
             let mut mm = mw;
@@ -8430,8 +8422,7 @@ fn store_pages(f: &Fallback, lock: parking_lot::ReentrantMutexGuard<'static, ()>
             crate::hosted::released_bits(p, PAGE);
             unarm_page(p);
         } else if old != PAGE_READWRITE {
-            let mut tmp = 0u32;
-            unsafe { VirtualProtect(p as _, PAGE as usize, old, &mut tmp) };
+            let _ = vm::protect(p, PAGE, old);
         }
         n_pg += 1;
     }
@@ -8747,7 +8738,7 @@ fn audit_thread() {
 }
 
 fn audit_report(p: u64, off: usize, flip: u64, words: &str) {
-    let (map, others) = match crate::mem::MEM.try_lock() {
+    let (map, others) = match crate::mem::try_mapping_read() {
         Some(m) => {
             let v = m.find(p);
             let map = v.map_or_else(|| "none".into(), |v| format!("{:#x}+{:#x} {:?} prot {:#x} phys {:#x} '{}' born flip {}", v.start, v.size, v.kind, v.prot, v.phys, v.name, v.born));
@@ -8755,8 +8746,7 @@ fn audit_report(p: u64, off: usize, flip: u64, words: &str) {
             let others: Vec<String> = match v.filter(|v| matches!(v.kind, crate::mem::VmaKind::Direct)) {
                 Some(v) => {
                     let ph = v.phys + (p - v.start);
-                    m.vmas
-                        .values()
+                    m.all()
                         .filter(|o| matches!(o.kind, crate::mem::VmaKind::Direct) && o.start != v.start && o.phys <= ph && ph < o.phys + o.size)
                         .map(|o| format!("{:#x} (in {:#x}+{:#x} '{}' born flip {})", o.start + (ph - o.phys), o.start, o.size, o.name, o.born))
                         .collect()

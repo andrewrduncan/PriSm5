@@ -23,6 +23,7 @@ pub use cache::flush_instruction_cache;
 #[cfg(unix)]
 #[path = "unix/vm.rs"]
 pub mod vm;
+pub mod guestvm;
 #[cfg(unix)]
 #[path = "unix/signals.rs"]
 pub mod signals;

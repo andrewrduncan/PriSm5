@@ -149,8 +149,8 @@ fn import(i: u64) -> Result<u64, String> {
 }
 
 /// The direct mappings of guest [a, e), clipped: (guest, bytes, physical address).
-fn direct(st: &crate::mem::MemState, a: u64, e: u64) -> Vec<(u64, u64, u64)> {
-    st.vmas_over(a, e)
+fn direct(st: &crate::mem::MappingRead, a: u64, e: u64) -> Vec<(u64, u64, u64)> {
+    st.overlapping(a, e)
         .filter(|v| v.kind == crate::mem::VmaKind::Direct && v.prot != 0)
         .map(|v| {
             let (s, t) = (v.start.max(a), v.end().min(e));
@@ -184,11 +184,11 @@ pub(super) fn repoint(a: u64, n: u64, clear: bool, covered: Option<&mut Vec<(u64
     }
     // The chunks needed, imported before the lock is taken for the entries.
     let t = std::time::Instant::now();
-    let need = direct(&crate::mem::MEM.lock(), a, e);
+    let need = direct(&crate::mem::mapping_read(), a, e);
     let waited = t.elapsed();
     pieces(&need, |p| chunk(p, true));
     let t = std::time::Instant::now();
-    let st = crate::mem::MEM.lock();
+    let st = crate::mem::mapping_read();
     STATS[7].fetch_add((waited + t.elapsed()).as_nanos() as u64, Ordering::Relaxed);
     let maps = pieces(&direct(&st, a, e), |p| chunk(p, false));
     super::pagetable::repoint(a, if clear { e - a } else { 0 }, &maps);
@@ -289,7 +289,7 @@ pub(super) fn sync() {
     }
     let _ = std::thread::Builder::new().name("dmem-sync".into()).spawn(|| {
         let list: Vec<(u64, u64)> = {
-            let st = crate::mem::MEM.lock();
+            let st = crate::mem::mapping_read();
             let all = direct(&st, 0, PT_BASE).into_iter().chain(direct(&st, PT_END, PT_SPACE));
             all.map(|(g, n, _)| (g, g + n)).collect()
         };
@@ -322,7 +322,7 @@ fn fill_start() {
 
 /// Whether guest [a, e) has usable memory the pool's entries do not lead to.
 pub(super) fn other_memory(a: u64, e: u64) -> bool {
-    crate::mem::MEM.lock().vmas_over(a, e).any(|v| {
+    crate::mem::mapping_read().overlapping(a, e).any(|v| {
         let usable = v.kind != crate::mem::VmaKind::Reserved && v.prot != 0;
         let (s, t) = (v.start.max(a), v.end().min(e));
         if usable && outside(s, t) {
@@ -338,7 +338,7 @@ pub(super) fn other_memory(a: u64, e: u64) -> bool {
 /// (0: no direct memory in an imported chunk).
 pub(super) fn entries(a: u64, n: u64) -> Vec<u64> {
     let mut v = vec![0; (n / PAGE) as usize];
-    let list = direct(&crate::mem::MEM.lock(), a, a + n);
+    let list = direct(&crate::mem::mapping_read(), a, a + n);
     for (g, n, dev) in pieces(&list, |p| chunk(p, false)) {
         for k in 0..n / PAGE {
             v[((g - a) / PAGE + k) as usize] = dev + k * PAGE;
@@ -349,7 +349,7 @@ pub(super) fn entries(a: u64, n: u64) -> Vec<u64> {
 
 /// Diagnosis: the 2 MiB blocks outside the table's span that hold direct memory.
 pub(super) fn outside_blocks() -> std::collections::BTreeSet<u64> {
-    let st = crate::mem::MEM.lock();
+    let st = crate::mem::mapping_read();
     let all = direct(&st, 0, PT_BASE).into_iter().chain(direct(&st, PT_END, PT_SPACE));
     all.flat_map(|(g, n, _)| (g >> rdna::translate::PT_DIR_SHIFT)..=((g + n - 1) >> rdna::translate::PT_DIR_SHIFT)).collect()
 }

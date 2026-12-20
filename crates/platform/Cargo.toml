@@ -8,6 +8,13 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+parking_lot = "0.12"
 # Added as code moves in (an empty crate's dependencies are warned unused). Intended, per
 # ARCH-SPEC §2 and checked by tools/check-crate-deps.py once present:
 # prism-util = { path = "../prism-util" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Diagnostics_Debug", "Win32_System_Time", "Win32_Security"] }
