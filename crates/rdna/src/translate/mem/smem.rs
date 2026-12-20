@@ -14,8 +14,10 @@ pub(in crate::translate) fn smem_dwords(name: &str) -> u32 {
 pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
     // (glc loads: coherent across workgroups, `T::volatile_loads`.)
     tr.volatile_loads = ins.glc();
+    tr.scalar_load = !ins.glc() && !tr.drops_scalar_cache;
     let r = smem_inner(tr, ins);
     tr.volatile_loads = false;
+    tr.scalar_load = false;
     r
 }
 
@@ -78,7 +80,10 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
         if gpu_resolved(tr, r) {
             // The V# in the base SGPRs, as the instruction reads it.
             let v = rt_vsharp(tr, r, ins.smem_sbase() as u32)?;
-            check_rt_base(tr, v)?;
+            // (A run's lookup reports what it misses itself.)
+            if !tr.page_runs.contains_key(&ins.pc) {
+                check_rt_base(tr, v)?;
+            }
             let (u64t, b) = (tr.t.u64, tr.t.bool_);
             let first = e(tr.b.i_add(u, None, off, v.bias))?;
             let o64 = e(tr.b.u_convert(u64t, None, first))?;
@@ -87,7 +92,10 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
             let a = e(tr.b.bitwise_and(u64t, None, a, am))?;
             // (As `rt_ref`: a V# only in the program's registers has no address entry.)
             let entry = (!tr.plan.resources[v.r].runtime).then_some(v.r);
-            let (vals, _) = guest_dwords(tr, a, n, entry)?;
+            let vals = match sbuf_run(tr, ins, n, a)? {
+                Some(vals) => vals,
+                None => guest_dwords(tr, a, n, entry)?.0,
+            };
             let range = e(tr.b.u_convert(u64t, None, v.range))?;
             let z = tr.u(0);
             for (j, x) in vals.into_iter().enumerate() {

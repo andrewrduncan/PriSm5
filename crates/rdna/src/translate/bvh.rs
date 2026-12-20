@@ -27,7 +27,7 @@
 //! `drivers/radv-bvh`'s patch), each instruction becomes that one ([`hardware`]). What it answers
 //! differs from the arithmetic in known ways, `docs/ray-tracing.md`.
 
-use super::mem::{addr_vgpr, aligned, checked_address, either, guest_ptr, load_mirror_address, page_table, pt_translate, report_miss, zero_page};
+use super::mem::{addr_vgpr, aligned, checked_address, either, guest_ptr, load_mirror_address, page_table, pt_translate_on, report_miss, zero_page};
 use super::{e, ok, R, T};
 use crate::Inst;
 use rspirv::spirv::{self, GlslStd450Op as GLOp, StorageClass, Word};
@@ -41,6 +41,61 @@ pub(crate) struct BvhFn {
 }
 
 const MISS: u32 = u32::MAX;
+
+/// How the memory accesses around the card's ray test are translated (`DS_RT_PATHS`, a sum; programs
+/// with [`Spec::bvh_hw`](super::Spec::bvh_hw) only, part of their key). 1: a FLAT access whose
+/// lanes are all in the LDS or scratch aperture (a walk's stack) looks nothing up in the page
+/// table. 2: an address outside the table's span takes two loads to find, not three. 4 (an experiment
+/// for `--run-dispatch` with `DS_RUN_TITLE_MEMORY=3`): as if all memory lay in one piece, nothing is
+/// looked up. Default: 3.
+pub(crate) fn paths() -> u32 {
+    static PATHS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PATHS.get_or_init(|| std::env::var("DS_RT_PATHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3))
+}
+
+/// Whether a leaf entry that is not there ends its list (`DS_BVH_LIST_END=1`). GTA VI's leaves are
+/// lists of 8 bytes an entry, a node pointer and a word whose top bit marks the last. A ray in a
+/// tree that is not mapped, or sent outside its own by a damaged child pointer, onto memory that
+/// reads 0 finds no such mark and walks on to the walk's limit of
+/// 65,535 steps. No entry can be all zeros: the tree's header lies at node 0.
+///
+/// 1: in programs with [`Spec::bvh_hw`](super::Spec::bvh_hw), which only those that test rays have,
+/// so every other program keeps its key and its stored pipeline. 2: in all programs, and all keys
+/// change (tests on devices without the instruction).
+pub(crate) fn list_end(spec: &super::Spec) -> bool {
+    static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| std::env::var("DS_BVH_LIST_END").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)) {
+        0 => false,
+        1 => spec.bvh_hw,
+        _ => true,
+    }
+}
+
+/// The reads of leaf lists: 64-bit loads by address, without an offset, in the smallest loop
+/// around an intersection instruction.
+pub(super) fn list_reads(code: &[Inst]) -> crate::HashSet<u32> {
+    let loops: Vec<(u32, u32)> = code.iter().filter_map(|i| i.branch_target().filter(|&t| t <= i.pc).map(|t| (t, i.pc))).collect();
+    let mut out = crate::HashSet::default();
+    for t in code.iter().filter(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))) {
+        let Some(&(a, b)) = loops.iter().filter(|&&(a, b)| a <= t.pc && t.pc <= b).min_by_key(|&&(a, b)| b - a) else { continue };
+        let lists = code.iter().filter(|i| (a..=b).contains(&i.pc) && matches!(i.name(), Some("global_load_dwordx2" | "flat_load_dwordx2")) && i.flat_offset() == 0);
+        out.extend(lists.map(|i| i.pc));
+    }
+    out
+}
+
+/// The two words `entry` of a leaf list, or where they are zero (there is no such entry) all ones:
+/// the last entry, of a node of no kind.
+pub(super) fn entry_or_end(tr: &mut T, entry: &mut [Word]) -> R<()> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let (z, end) = (tr.u(0), tr.u(MISS));
+    let any = e(tr.b.bitwise_or(u, None, entry[0], entry[1]))?;
+    let none = e(tr.b.i_equal(b, None, any, z))?;
+    for x in entry {
+        *x = e(tr.b.select(u, None, none, end, *x))?;
+    }
+    Ok(())
+}
 
 /// Translates one intersection instruction: a call of the module's function.
 pub(super) fn intersect(tr: &mut T, ins: &Inst) -> R<()> {
@@ -178,7 +233,7 @@ fn hardware(tr: &mut T, c: &Call, w1: Word, w3: Word) -> R<Word> {
     let (u, u64t, v4u, b) = (tr.t.u32, tr.t.u64, tr.t.v4u, tr.t.bool_);
     let (k3, k5, k7) = (tr.u(3), tr.u(5), tr.u(7));
     let reads = e(tr.b.u_less_than_equal(b, None, c.kind, k5))?;
-    let (dev, mapped) = pt_translate(tr, c.addr, None)?;
+    let (dev, mapped, on) = pt_translate_on(tr, c.addr)?;
     let there = e(tr.b.logical_and(b, None, reads, mapped))?;
     let unmapped = e(tr.b.logical_not(b, None, mapped))?;
     let absent = e(tr.b.logical_and(b, None, reads, unmapped))?;
@@ -197,22 +252,8 @@ fn hardware(tr: &mut T, c: &Call, w1: Word, w3: Word) -> R<Word> {
     let ends = e(tr.b.i_equal(b, None, low, last))?;
     let is5 = e(tr.b.i_equal(b, None, kind, k5))?;
     let crosses = e(tr.b.logical_and(b, None, ends, is5))?;
-    let k64 = tr.u64c(64);
-    let (addr, no) = (c.addr, tr.bool_c(false));
-    let split = either(
-        tr,
-        crosses,
-        &[b],
-        &mut |tr| {
-            let next = e(tr.b.i_add(u64t, None, addr, k64))?;
-            let (dev2, ok2) = pt_translate(tr, next, None)?;
-            let want = e(tr.b.i_add(u64t, None, dev, k64))?;
-            let joined = e(tr.b.i_equal(b, None, dev2, want))?;
-            let joined = e(tr.b.logical_and(b, None, joined, ok2))?;
-            Ok(vec![e(tr.b.logical_not(b, None, joined))?])
-        },
-        &mut |_| Ok(vec![no]),
-    )?[0];
+    let apart = e(tr.b.logical_not(b, None, on))?;
+    let split = e(tr.b.logical_and(b, None, crosses, apart))?;
 
     // The node pointer: the address in 64-byte units times 8 (42 bits of units), and the kind.
     let (three, units) = (tr.u64c(3), tr.u64c(((1 << 42) - 1) << 3));
@@ -283,6 +324,7 @@ pub(super) fn emit_function(tr: &mut T) -> R<()> {
     if super::mirror_pages() {
         tr.mirror_addr = Some(load_mirror_address(tr, pt)?);
     }
+    tr.one_piece = None;
     let xyz = |tr: &mut T, v: Word| -> R<[Word; 3]> {
         let mut c = [0; 3];
         for (k, x) in c.iter_mut().enumerate() {

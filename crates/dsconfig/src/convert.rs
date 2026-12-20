@@ -64,6 +64,11 @@ pub fn convertible(src: &Source) -> bool {
 /// total)` returns false to stop (an `Interrupted` error, nothing left behind). An `out` that is
 /// there already is never replaced. The source is never changed or removed.
 pub fn convert(src: &Source, out: &Path, threads: usize, progress: &dyn Fn(Phase, u64, u64) -> bool) -> io::Result<Written> {
+    convert_with_gdeflate(src, out, threads, false, progress)
+}
+
+/// Convert with GDeflate tiles for large files when requested.
+pub fn convert_with_gdeflate(src: &Source, out: &Path, threads: usize, gdeflate: bool, progress: &dyn Fn(Phase, u64, u64) -> bool) -> io::Result<Written> {
     if !convertible(src) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "this game is a .zar archive already"));
     }
@@ -73,7 +78,7 @@ pub fn convert(src: &Source, out: &Path, threads: usize, progress: &dyn Fn(Phase
     #[cfg(unix)]
     crate::files::archive_output(src.path(), out)?;
     let partial = zar::partial_path(out);
-    let written = zar::write_source_into(src, &partial, zar::LEVEL, threads, &|d, t| progress(Phase::Writing, d, t))?;
+    let written = zar::write_source_into(src, &partial, zar::LEVEL, threads, gdeflate, &|d, t| progress(Phase::Writing, d, t))?;
     let checked = verify(src, &partial, &|d, t| progress(Phase::Verifying, d, t)).and_then(|()| {
         // (A file of that name made meanwhile is kept: the player's, not ours to replace.)
         if out.exists() {
@@ -243,6 +248,25 @@ mod tests {
             std::fs::write(full, d).unwrap();
         }
         files
+    }
+
+    #[test]
+    fn gdeflate_conversion() {
+        let d = tmp("gdeflate");
+        let app = d.join("Game");
+        std::fs::create_dir_all(&app).unwrap();
+        let data: Vec<u8> = (0..3 * 1024 * 1024).map(|i| ((i / 64) ^ (i % 16)) as u8).collect();
+        std::fs::write(app.join("large.bin"), &data).unwrap();
+        std::fs::write(app.join("small.bin"), b"small").unwrap();
+        let src = Source::open(&app).unwrap();
+        let out = d.join("Game.zar");
+        convert_with_gdeflate(&src, &out, 2, true, &|_, _, _| true).unwrap();
+        let made = Source::open(&out).unwrap();
+        assert_eq!(made.read("large.bin").unwrap(), data);
+        assert_eq!(made.read("small.bin").unwrap(), b"small");
+        let (stored, actual) = zar::check_hash(&out).unwrap();
+        assert_eq!(stored, actual);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

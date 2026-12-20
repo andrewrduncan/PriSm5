@@ -203,7 +203,9 @@ fn unsupported(tr: &mut T, ins: &Inst) {
 
 /// The VGPR with number `idx` (its low 8 bits) of those in `regs` (ascending, alike above `bit`,
 /// not empty): a tree of selects on the index's bits, from `bit` down. Another number gives one of
-/// them: nothing in the program writes that register.
+/// them: nothing in the program writes that register. Where the index is one value for the
+/// subgroup (native waves: M0 as the hardware holds it), the tree's upper levels branch on it:
+/// seven scalar branches for the 115 vector selects GTA VI's lighting programs had a read.
 fn select_vreg(tr: &mut T, idx: Word, regs: &[u32], bit: u32) -> R<Word> {
     if let [r] = regs {
         return tr.vreg(*r);
@@ -211,6 +213,24 @@ fn select_vreg(tr: &mut T, idx: Word, regs: &[u32], bit: u32) -> R<Word> {
     let (low, high) = regs.split_at(regs.partition_point(|r| r >> bit & 1 == 0));
     match (low, high) {
         (some, []) | ([], some) => select_vreg(tr, idx, some, bit - 1),
+        _ if tr.native_wave && regs.len() > 4 => {
+            let (u, bt) = (tr.t.u32, tr.t.bool_);
+            let (m, z) = (tr.u(1 << bit), tr.u(0));
+            let x = e(tr.b.bitwise_and(u, None, idx, m))?;
+            let set = e(tr.b.i_not_equal(bt, None, x, z))?;
+            let (then, other, merge) = (tr.b.id(), tr.b.id(), tr.b.id());
+            ok(tr.b.selection_merge(merge, spirv::SelectionControl::DONT_FLATTEN))?;
+            ok(tr.b.branch_conditional(set, then, other, []))?;
+            let mut ways = Vec::new();
+            for (label, side) in [(then, high), (other, low)] {
+                e(tr.b.begin_block(Some(label)))?;
+                let v = select_vreg(tr, idx, side, bit - 1)?;
+                ways.push((v, tr.current_label()?));
+                ok(tr.b.branch(merge))?;
+            }
+            e(tr.b.begin_block(Some(merge)))?;
+            e(tr.b.phi(u, None, ways))
+        }
         _ => {
             let a = if bit == 0 { tr.vreg(low[0])? } else { select_vreg(tr, idx, low, bit - 1)? };
             let b = if bit == 0 { tr.vreg(high[0])? } else { select_vreg(tr, idx, high, bit - 1)? };
@@ -1982,10 +2002,18 @@ enum Native {
     FlushFma = 128,
     /// As `Flush`, of min3, max3 and med3.
     FlushThree = 256,
+    /// f32 to 32-bit integers: the instruction saturates and gives 0 for a NaN, as the console's
+    /// (its driver passes SPIR-V's conversions through; what those leave undefined past the range
+    /// is then the instruction's). Seven instructions otherwise. Not among [`NATIVE_PARTS`] yet.
+    /// Each needs its `NoContraction`: without it Mesa makes a truncation of `float(int(x))`,
+    /// which keeps a NaN (until 2026-12-19 they had none).
+    Convert = 512,
 }
 
 /// The parts used where nothing else is asked for: all.
 const NATIVE_PARTS: u32 = 511;
+/// The parts of a given set with its conversions' bit ([`native_float`]).
+pub(super) const NATIVE_PARTS_CONVERT: u32 = NATIVE_PARTS | Native::Convert as u32;
 
 static NATIVE_FLOAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -1996,18 +2024,69 @@ static NATIVE_FLOAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// arithmetic (with `set_native_f16`) is done on halves instead of on their f32 widening. Set by
 /// the runtime before translating.
 ///
-/// [`NATIVE_PARTS`] by default; `DS_TR_NATIVE_FLOAT` names other parts ([`Native`]'s bits; 0: none).
+/// [`NATIVE_PARTS_CONVERT`] by default; `DS_TR_NATIVE_FLOAT` names other parts ([`Native`]'s bits; 0: none, 511: without the conversions).
 /// Until 2026-12-17 only min, max and the f16 parts were on: the medians left a UE5 title's races
 /// black. Every one of these instructions needs its `NoContraction` (the end of the translation)
 /// and only the medians of halves may be AMD's trinary extension's (`trinary`, `native_med3`).
 pub fn set_native_float(on: bool) {
-    let parts = std::env::var("DS_TR_NATIVE_FLOAT").ok().and_then(|v| v.parse().ok()).unwrap_or(NATIVE_PARTS);
+    // (With the conversions since 2026-12-20, `Native::Convert`: exact since their
+    // `NoContraction`.)
+    let parts = std::env::var("DS_TR_NATIVE_FLOAT").ok().and_then(|v| v.parse().ok()).unwrap_or(NATIVE_PARTS_CONVERT);
     NATIVE_FLOAT.store(if on { parts } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own native parts, on its thread.
+    pub(super) static NATIVE_FLOAT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the conversions of floats to integers are left to the device ([`Native::Convert`]).
+pub(super) fn native_convert() -> bool {
+    native(Native::Convert)
+}
+
+/// The session's native parts (`DS_TR_NATIVE_FLOAT` on this device), whatever set is in force.
+pub fn native_float_session() -> u32 {
+    #[cfg(test)]
+    if let Some(v) = NATIVE_FLOAT_HERE.with(|c| c.get()) {
+        return v;
+    }
+    session_parts()
+}
+
+fn session_parts() -> u32 {
+    #[cfg(test)]
+    if let Some(v) = NATIVE_SESSION_HERE.with(|c| c.get()) {
+        return v;
+    }
+    NATIVE_FLOAT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The session's parts for one test's thread (a given set still chooses its own).
+    pub(crate) static NATIVE_SESSION_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// The native parts ([`Native`]'s bits); translations with others differ.
 pub fn native_float() -> u32 {
-    NATIVE_FLOAT.load(std::sync::atomic::Ordering::Relaxed)
+    #[cfg(test)]
+    if let Some(v) = NATIVE_FLOAT_HERE.with(|c| c.get()) {
+        return v;
+    }
+    let parts = session_parts();
+    // (A given set, `Spec::tr_set`, where the device's instructions are on at all: the default
+    // parts, and with its bit the conversions too, whatever `DS_TR_NATIVE_FLOAT` asked for at the
+    // start: both sides of a comparison are what their sets say.)
+    let set = crate::translate::tr_set_now();
+    if parts == 0 || set & crate::translate::tr_set::GIVEN == 0 {
+        parts
+    } else if set & crate::translate::tr_set::NATIVE_FLOAT != 0 {
+        NATIVE_PARTS | Native::Convert as u32
+    } else {
+        NATIVE_PARTS
+    }
 }
 
 fn native(part: Native) -> bool {
@@ -3090,6 +3169,11 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         "v_cvt_u32_f32" | "v_cvt_i32_f32" | "v_cvt_rpi_i32_f32" | "v_cvt_flr_i32_f32" => {
             let a = fsrc(tr, ins, &v, 0)?;
             let r = match name {
+                "v_cvt_u32_f32" if native(Native::Convert) => e(tr.b.convert_f_to_u(u, None, a))?,
+                "v_cvt_i32_f32" if native(Native::Convert) => {
+                    let x = e(tr.b.convert_f_to_s(i, None, a))?;
+                    tr.to_u(x)?
+                }
                 "v_cvt_u32_f32" => {
                     let z = tr.f(0.0);
                     let mx = tr.f(4294967040.0);
@@ -3622,7 +3706,10 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             // wave's masks, an append done per subgroup its subgroup's.
             let m = usrc(tr, ins, &v, 0)?;
             let b = usrc(tr, ins, &v, 1)?;
-            let m = if tr.wave_masks || tr.sg.ranks.contains(&ins.pc) {
+            // (An inline constant is a number, never a compare's mask: 1 counts lane 0 for every
+            // lane above it.)
+            let number = (129..=208).contains(&v.src[0]) || v.src[0] == 255;
+            let m = if tr.wave_masks || tr.sg.ranks.contains(&ins.pc) || number {
                 m
             } else {
                 let one = tr.u(1);

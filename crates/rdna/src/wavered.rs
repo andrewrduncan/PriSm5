@@ -632,7 +632,7 @@ fn touches(i: &Inst, sim: &Sim, saved: u16, wave64: bool) -> bool {
 
 /// Conservative: whether `i` may read SGPR `r` (any scalar source field naming it or a range
 /// from it).
-fn reads_sgpr(i: &Inst, r: u16) -> bool {
+pub(crate) fn reads_sgpr(i: &Inst, r: u16) -> bool {
     // (Operands of 64-bit forms span two SGPRs; M0-relative moves read any.)
     let n = i.base_name().unwrap_or("");
     if n.is_empty() || n.contains("movrel") {
@@ -656,7 +656,7 @@ fn reads_sgpr(i: &Inst, r: u16) -> bool {
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
             let implicit_vcc = i.enc == Enc::Vop2 && (n.starts_with("v_cndmask") || n.contains("_co_ci") || n.contains("addc") || n.contains("subb"));
             (0..valu_sources(i)).any(|k| near(i.src(k)))
-                || matches!(i.ext, Ext::Sdwa(d) if crate::bits(d, 23, 1) != 0 && near(crate::bits(d, 0, 8) as u16))
+                || sdwa_scalars(i).into_iter().flatten().any(near)
                 || implicit_vcc && (r == OP_VCC_LO || r == OP_VCC_LO + 1)
                 || r == OP_EXEC_LO
                 || r == OP_EXEC_LO + 1
@@ -676,6 +676,26 @@ fn reads_sgpr(i: &Inst, r: u16) -> bool {
         }
         Enc::Ds => r == crate::OP_M0,
         Enc::Flat | Enc::Exp | Enc::Vintrp => r == crate::OP_M0 || r >= OP_EXEC_LO,
+    }
+}
+
+/// The scalar operands an SDWA form names in place of its VGPR sources (the extension's S0 and
+/// S1 bits; source 1 is the instruction's own VSRC1 field, which [`Inst::src`] reads as a VGPR).
+fn sdwa_scalars(i: &Inst) -> [Option<u16>; 2] {
+    let Ext::Sdwa(d) = i.ext else { return [None, None] };
+    let s0 = (crate::bits(d, 23, 1) != 0).then(|| crate::bits(d, 0, 8) as u16);
+    let s1 = (i.enc != Enc::Vop1 && crate::bits(d, 31, 1) != 0).then(|| crate::bits(i.w0, 9, 8) as u16);
+    [s0, s1]
+}
+
+/// Whether the vector instruction `i` reads the special operand `op` ([`crate::OP_SCC`],
+/// [`crate::OP_VCCZ`], [`crate::OP_EXECZ`]) as a source; one without a name counts.
+pub(crate) fn reads_special(i: &Inst, op: u16) -> bool {
+    match i.enc {
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
+            i.base_name().is_none() || (0..valu_sources(i)).any(|k| i.src(k) == op) || sdwa_scalars(i).into_iter().flatten().any(|o| o == op)
+        }
+        _ => false,
     }
 }
 
@@ -906,6 +926,23 @@ pub fn slot_reads(code: &[Inst]) -> crate::HashSet<u32> {
         }
     }
     out
+}
+
+/// [`reads_vgpr`] and [`writes_vgpr`] of any instruction, memory operands by [`mem_vgpr_rw`].
+pub(crate) fn vgpr_rw(i: &Inst, v: u16) -> (bool, bool) {
+    match i.enc {
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem => (false, false),
+        // (SDWA: bits 23 and 31 say which sources are SGPRs; VOP2's field of source 1 reads as a VGPR.)
+        Enc::Vop2 | Enc::Vopc if matches!(i.ext, Ext::Sdwa(d) if crate::bits(d, 31, 1) != 0) => {
+            let Ext::Sdwa(d) = i.ext else { unreachable!() };
+            let w = if i.base_name().is_none_or(|n| n.contains("64")) { 2 } else { 1 };
+            let s0 = crate::bits(d, 0, 8) as u16;
+            let r0 = crate::bits(d, 23, 1) == 0 && s0 <= v && v < s0 + w;
+            (r0 || accumulates(i) && i.vdst() <= v && v < i.vdst() + w, writes_vgpr(i, v))
+        }
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => (reads_vgpr(i, v), writes_vgpr(i, v)),
+        _ => mem_vgpr_rw(i, v),
+    }
 }
 
 /// Conservative: whether `i` may read VGPR `v`.

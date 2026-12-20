@@ -231,6 +231,186 @@ pub fn set_store(path: std::path::PathBuf) {
     let _ = STORE.set(path);
 }
 
+/// The pipelines of the last sessions made at the session's start, from the stores
+/// (`pipelines_ahead`).
+static LIVE_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What that made: [compute pipelines made, their ns, compute there already, compute failed,
+/// graphics made, their ns, graphics there already, graphics not wanted once translated,
+/// graphics failed, ms from the jobs' listing to the last one done, jobs queued, jobs done].
+static LIVE: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static LIVE_BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// A job of `pipelines_ahead` is done: the last one says so, with the time the list took (what
+/// the session's start paid for it, beside the status line's counts).
+fn live_done() {
+    let n = LIVE[11].fetch_add(1, Ordering::Relaxed) + 1;
+    if n == LIVE[10].load(Ordering::Relaxed) {
+        let ms = LIVE_BEGAN.get().map_or(0, |t| t.elapsed().as_millis() as u64);
+        LIVE[9].store(ms, Ordering::Relaxed);
+        crate::info!(
+            "gpu: pipelines ahead: all {n} jobs done {:.1} s after their listing: {} compute and {} graphics pipelines made and kept",
+            ms as f64 / 1e3,
+            LIVE[0].load(Ordering::Relaxed),
+            LIVE[4].load(Ordering::Relaxed)
+        );
+    }
+}
+
+/// With `precompile` below 2 (GTA VI's runs: 0, since the pass of level 2 compiled pipelines
+/// nobody needed, 1,306 of them in one run), nothing was made ahead of a first use but what a
+/// scan of the commands ahead found: 571 compute pipelines were missing at their dispatch and
+/// 498 graphics pipelines at their draw in its first cutscenes (fb1, 2026-12-20: 8.8 s and
+/// 5.1 s on the command processors, nearly all made from stored binaries). From the session's
+/// start the precompile workers, at the lowest priority, now make and keep the pipelines the
+/// last sessions used (`pipeuse::ahead_rank`: `DS_PIPE_AHEAD_SESSIONS`, 2) whose binaries the
+/// pipeline store holds, in the order of their first use then: from the exact key specs
+/// (compute) and the learned recipes (graphics) with the programs' kept code. Never a compile:
+/// one not stored stays with its first use. Needs no shader objects (a title may create none).
+/// Learning stays on with it (`learning`). `DS_PIPE_AHEAD=0`: not. A session after one without
+/// it has no uses recorded yet: its gain begins with the next. Started by the Linux port's
+/// main only: elsewhere the pipelines stay with their first uses as before. GTA VI's first
+/// cutscenes with it (pa5, 2026-12-20): 964 compute and 433 graphics pipelines made 5.9 s
+/// after the list, first uses without a pipeline 573 -> 86 compute, 584 -> 371 graphics.
+pub fn pipelines_ahead() {
+    if super::tune::precompile() >= 2 || TR_ONLY.load(Ordering::Relaxed) || std::env::var("DS_PIPE_AHEAD").ok().as_deref() == Some("0") {
+        return;
+    }
+    LIVE_ONLY.store(true, Ordering::Relaxed);
+    ensure_workers();
+}
+
+/// Whether first translations and created graphics pipelines are learned: `precompile` 1 and
+/// above, with the last sessions' pipelines made ahead (`pipelines_ahead`), which reads
+/// them, and with `DS_TR_AHEAD` set (`tr_ahead_wanted`).
+pub(crate) fn learning() -> bool {
+    super::tune::precompile() > 0 || LIVE_ONLY.load(Ordering::Relaxed) || tr_ahead_wanted()
+}
+
+/// The jobs of `pipelines_ahead`: each program with an exact key spec, and each learned
+/// graphics recipe, whose pipeline one of the last sessions used and the store holds, by its
+/// place in the order of first use; with `DS_PIPE_AHEAD=2` a rectangle list's recipes after
+/// them (their key needs the translations).
+fn live_jobs() -> Vec<(u32, Job)> {
+    let mut by_hash: HashMap<u64, u32> = HashMap::new();
+    for (h, _, spec) in exact_work() {
+        if let Some(r) = super::exec::compute_ahead_rank(super::shaders::key_for_spec(h, &spec)) {
+            let e = by_hash.entry(h).or_insert(r);
+            *e = (*e).min(r);
+        }
+    }
+    let mut jobs: Vec<(u32, Job)> = by_hash.into_iter().map(|(h, r)| (r, Job::Code(h))).collect();
+    let codes: std::collections::HashSet<u64> = CODES.lock().as_ref().map(|m| m.keys().copied().collect()).unwrap_or_default();
+    let recipes: Vec<(usize, GfxRecipe)> = gfx_learned(|g| g.recipes.iter().enumerate().filter(|(_, (_, r))| codes.contains(&r.vs) && (r.ps == 0 || codes.contains(&r.ps))).map(|(i, (_, r))| (i, r.clone())).collect());
+    let rects = std::env::var("DS_PIPE_AHEAD").ok().as_deref() == Some("2");
+    for (i, r) in recipes {
+        // (A rectangle list's key needs its stages' translations: GTA VI's 691 such recipes were
+        // translated at the start of pa5, 2026-12-20, and none was wanted. Left to their draws
+        // unless `DS_PIPE_AHEAD=2`.)
+        if r.state.rect {
+            if rects {
+                jobs.push((1 << 30, Job::Gfx(i)));
+            }
+            continue;
+        }
+        let Some((vs, ps)) = gfx_specs(&r, 0, 0) else { continue };
+        let keys = (super::shaders::key_for_spec(r.vs, &vs), ps.map_or(0, |p| super::shaders::key_for_spec(r.ps, &p)));
+        if let Some(rank) = super::exec::gfx_ahead_rank(keys.0, keys.1, &r.state) {
+            jobs.push((rank, Job::Gfx(i)));
+        }
+    }
+    jobs
+}
+
+/// The key specs of a learned graphics recipe's stages (the programs at `vs_addr` / `ps_addr`,
+/// 0 unknown), as `run_gfx` translates them; None when the vertex stage is being dumped.
+fn gfx_specs(r: &GfxRecipe, vs_addr: u64, ps_addr: u64) -> Option<(Spec, Option<Spec>)> {
+    let v = &r.vs_seen;
+    let vs = Spec { learn: v.learn, ..super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone(), v.pos_xform)? };
+    let ps = match &r.ps_seen {
+        Some(p) if r.ps != 0 => Some(Spec {
+            learn: p.learn,
+            ..super::shaders::pixel_spec(ps_addr, p.user_sgprs, p.wave64, p.ps_input_addr, p.ps_inputs.clone(), p.mrt, p.early_tests, p.early_ok, p.depth_side, p.resources.clone(), p.lod_measure)
+        }),
+        _ => None,
+    };
+    Some((vs, ps))
+}
+
+/// A program's compute pipelines of the last sessions made and kept, from its kept code and
+/// exact key specs (`pipelines_ahead`).
+fn live_code(h: u64) {
+    let Some(code) = code_of(h) else { return };
+    let specs: Vec<Spec> = EXACT.lock().as_ref().map(|m| m.iter().filter(|((eh, _), _)| *eh == h).map(|(_, s)| s.clone()).collect()).unwrap_or_default();
+    for spec in specs {
+        if super::exec::compute_ahead_rank(super::shaders::key_for_spec(h, &spec)).is_none() {
+            continue;
+        }
+        // (With a new translation store each is a translation and a write: paced by the writer.)
+        super::trcache::wait_backlog(32);
+        let t = std::time::Instant::now();
+        let made = super::shaders::translate_code_for_spec(&code, h, spec).map(|tr| {
+            let made = super::exec::compute_live_ahead(&tr);
+            if !super::exec::compute_pipe_ready(&tr) {
+                super::shaders::release_unused(tr);
+            }
+            made
+        });
+        match made {
+            Ok(Some(true)) => {
+                LIVE[0].fetch_add(1, Ordering::Relaxed);
+                LIVE[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            Ok(Some(false)) => {
+                LIVE[2].fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if LIVE[3].fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::info!("gpu: pipelines ahead: cs {h:#018x} not translated from its kept code: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// Translations only, no pipelines (`translate_ahead`).
+static TR_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Translations made ahead that way: [compute, graphics pipelines' stages, ns].
+static TR_AHEAD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A session whose translation store is new (a translator of another source hash made the
+/// earlier ones, `trcache::fresh`) while `precompile` is 0: the learned programs whose code is
+/// kept are translated on the precompile workers at the lowest priority from the session's
+/// start, into the store, without their pipelines (those the pipeline store keeps by the
+/// translation's code: most are made from their binaries). Each fail-forward build of the
+/// translator otherwise met every program first at its draw or dispatch, translated it on a
+/// recorder (sp1 on v189z: 1,860 programs, translation hitches up to 45 ms), and the runs
+/// judging it saw a cold first boot. Off unless `DS_TR_AHEAD=1` (a new store; `=2`: whether
+/// the store is new or not): on, GTA VI's boot (v191z, c191) translated 2,650 compute programs
+/// in 234 s of the workers and queued 1.2 GB of store writes while the title loaded, and its
+/// loading screen lasted ~55 s longer; translations ahead need their writes paced first.
+/// `DS_TR_AHEAD` set (1 or 2): graphics pipelines are learned with their programs' code also
+/// while `precompile` is 0 (`exec::draw`), for the translations ahead of a later new store.
+pub fn tr_ahead_wanted() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| matches!(std::env::var("DS_TR_AHEAD").ok().as_deref(), Some("1" | "2")))
+}
+
+pub fn translate_ahead() {
+    let env = std::env::var("DS_TR_AHEAD").ok();
+    let on = match env.as_deref() {
+        Some("1") => super::trcache::fresh(),
+        Some("2") => true,
+        _ => false,
+    };
+    if super::tune::precompile() != 0 || !on {
+        return;
+    }
+    TR_ONLY.store(true, Ordering::Relaxed);
+    crate::info!("gpu: the translation store is new: learned programs translated ahead, without pipelines (DS_TR_AHEAD=0: not)");
+    ensure_workers();
+}
+
 /// Reads the store once (compute specs and graphics pipelines; a line's
 /// index is its rank).
 fn load() {
@@ -562,6 +742,24 @@ const EARLY_MAX: usize = 2500;
 /// to EARLY_MAX (once, when the workers start).
 fn early() {
     load();
+    if LIVE_ONLY.load(Ordering::Relaxed) {
+        let t = std::time::Instant::now();
+        let jobs = live_jobs();
+        LIVE[10].store(jobs.len() as u64, Ordering::Relaxed);
+        let _ = LIVE_BEGAN.set(std::time::Instant::now());
+        crate::info!(
+            "gpu: pipelines ahead: {} programs' and recipes' pipelines of the last sessions queued for {} workers at the lowest priority, from the stores ({} ms to list; DS_PIPE_AHEAD=0: not)",
+            jobs.len(),
+            WORKERS.load(Ordering::Relaxed),
+            t.elapsed().as_millis()
+        );
+        let mut q = QUEUE.lock();
+        for (r, j) in jobs {
+            q.ready.push(std::cmp::Reverse((r | STARTUP, j)));
+        }
+        CV.notify_all();
+        return;
+    }
     let codes: std::collections::HashSet<u64> = CODES.lock().as_ref().map(|m| m.keys().copied().collect()).unwrap_or_default();
     let mut jobs: Vec<(u32, Job)> = Vec::new();
     learned(|m| {
@@ -818,6 +1016,12 @@ fn worker() {
     while !crate::gpu::hal::ready() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    // (And until the translator's addresses are set, where a session fixes them: they are part
+    // of every key made from here on. A session without GPU execution never sets them.)
+    let t = std::time::Instant::now();
+    while !super::fixedva::settled() && t.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     static EARLY_ONCE: std::sync::Once = std::sync::Once::new();
     EARLY_ONCE.call_once(early);
     loop {
@@ -851,6 +1055,14 @@ fn worker() {
             Some((_, Job::Addr(a))) => {
                 run(a);
                 DONE[5].fetch_add(1, Ordering::Relaxed);
+            }
+            Some((_, Job::Code(h))) if LIVE_ONLY.load(Ordering::Relaxed) => {
+                live_code(h);
+                live_done();
+            }
+            Some((r, Job::Gfx(i))) if LIVE_ONLY.load(Ordering::Relaxed) => {
+                run_gfx(i, r & STARTUP == 0);
+                live_done();
             }
             Some((_, Job::Code(h))) => run_code(h),
             Some((r, Job::Gfx(i))) => run_gfx(i, r & STARTUP == 0),
@@ -952,26 +1164,63 @@ fn run_gfx(i: usize, keep_ok: bool) {
         }
     };
     let t = std::time::Instant::now();
+    let live = LIVE_ONLY.load(Ordering::Relaxed);
+    // (A primitive shader making its own primitives is a mesh stage, `Spec::ngg_mesh`, where it
+    // draws a point list, made at its first draw: its key needs the draw's GS registers. Drawn
+    // otherwise it is the vertex stage the recipe gives (`shaders::without_mesh`), and every
+    // vertex program of GTA VI is such a shader (449 of 449 learned ones, 2026-12-20): the
+    // recipe is left out only where its pipeline would be compiled without knowing that one
+    // was used, not where the record of uses names the pipeline (`pipelines_ahead`) nor where
+    // only its translations are made (`translate_ahead`). Recipes learned from a mesh stage's
+    // pipeline, before `learn_gfx` left them out, give a key no draw used.)
+    let mesh = !live
+        && !TR_ONLY.load(Ordering::Relaxed)
+        && crate::gpu::hal::caps().mesh_shader
+        && code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i)));
     let made = (|| -> Result<Option<bool>, String> {
-        let v = &r.vs_seen;
-        // (A primitive shader making its own primitives is a mesh stage, `Spec::ngg_mesh`, made
-        // at its first draw: its key needs the draw's GS registers.)
-        if crate::gpu::hal::caps().mesh_shader && code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i))) {
+        if mesh {
             return Ok(None);
         }
-        let Some(vs_spec) = super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone(), v.pos_xform) else { return Ok(None) };
-        let vs_spec = Spec { learn: v.learn, ..vs_spec };
+        let Some((vs_spec, ps_spec)) = gfx_specs(&r, vs_addr, ps_addr) else { return Ok(None) };
+        // (With a new translation store each is a translation and a write: paced by the writer.)
+        if TR_ONLY.load(Ordering::Relaxed) || live {
+            super::trcache::wait_backlog(32);
+        }
         let vs_tr = stage(r.vs, vs_addr, vs_spec)?;
-        let ps_spec = |p: &StageSeen, measure: bool| Spec {
-            learn: p.learn,
-            ..super::shaders::pixel_spec(ps_addr, p.user_sgprs, p.wave64, p.ps_input_addr, p.ps_inputs.clone(), p.mrt, p.early_tests, p.early_ok, p.depth_side, p.resources.clone(), measure)
+        let ps_tr = match ps_spec {
+            Some(s) => Some((stage(r.ps, ps_addr, s)?, ps_addr)),
+            None => None,
         };
-        let ps_tr = match &r.ps_seen {
-            Some(p) if r.ps != 0 => Some((stage(r.ps, ps_addr, ps_spec(p, p.lod_measure))?, ps_addr)),
-            _ => None,
-        };
+        if TR_ONLY.load(Ordering::Relaxed) {
+            super::shaders::release_unused(vs_tr);
+            if let Some((t, _)) = ps_tr {
+                super::shaders::release_unused(t);
+            }
+            TR_AHEAD[1].fetch_add(1, Ordering::Relaxed);
+            TR_AHEAD[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return Ok(Some(false));
+        }
         let alive = std::cell::Cell::new(false);
-        let made = super::exec::precompile_gfx_translations((&vs_tr, vs_addr), ps_tr.as_ref().map(|(t, a)| (&**t, *a)), &r.state, keep_ok, &alive);
+        let made = if live {
+            // (Not wanted once its translations give its key, a rectangle list's: no failure.)
+            let made = super::exec::gfx_live_ahead((&vs_tr, vs_addr), ps_tr.as_ref().map(|(t, a)| (&**t, *a)), &r.state, &alive);
+            let k = match made {
+                Some(true) => 4,
+                Some(false) => 6,
+                None if alive.get() => 8,
+                None => 7,
+            };
+            LIVE[k].fetch_add(1, Ordering::Relaxed);
+            if k == 4 {
+                LIVE[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            if made.is_none() {
+                alive.set(false);
+            }
+            made.or(Some(false))
+        } else {
+            super::exec::precompile_gfx_translations((&vs_tr, vs_addr), ps_tr.as_ref().map(|(t, a)| (&**t, *a)), &r.state, keep_ok, &alive)
+        };
         if !alive.get() {
             super::shaders::release_unused(vs_tr);
             if let Some((t, _)) = ps_tr {
@@ -1052,6 +1301,11 @@ static GFX_DONE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// A graphics pipeline was created on a draw's path (`exec::draw`): its
 /// stages' specs and state are learned (once).
 pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&super::shaders::Translated, u64)>, state: &super::exec::GfxState) {
+    // (A mesh stage's pipeline, `Spec::ngg_mesh`, is no recipe: its key needs its draw's GS
+    // registers, which a stage does not record; made ahead it would be the vertex stage's.)
+    if vs.0.spec.ngg_mesh {
+        return;
+    }
     let Ok(vs_hash) = super::shaders::program_hash(vs.1) else { return };
     let ps_hash = match ps {
         Some(p) => match super::shaders::program_hash(p.1) {
@@ -1076,10 +1330,12 @@ pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&sup
     if new {
         STATS[LEARNT].fetch_add(1, Ordering::Relaxed);
         store_line(&format_gfx(&r));
-        keep_code(vs.1, vs_hash);
-        if let Some(p) = ps {
-            keep_code(p.1, ps_hash);
-        }
+    }
+    // (A recipe learned before its programs' code was kept, GTA VI's 2,396 of them, keeps it
+    // now: `translate_ahead` and `early` make only recipes whose code is there.)
+    keep_code(vs.1, vs_hash);
+    if let Some(p) = ps {
+        keep_code(p.1, ps_hash);
     }
 }
 
@@ -1279,6 +1535,15 @@ fn run_code(h: u64) {
             let _g = super::vk::creating(|| format!("cs {h:#018x} learned spec {n}"));
             #[cfg(gpu_metal)]
             let _ = n;
+            if TR_ONLY.load(Ordering::Relaxed) {
+                super::trcache::wait_backlog(32);
+                if let Ok(tr) = super::shaders::translate_code_for_spec(&code, h, spec) {
+                    super::shaders::release_unused(tr);
+                    TR_AHEAD[0].fetch_add(1, Ordering::Relaxed);
+                    TR_AHEAD[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                continue;
+            }
             let r = super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string()));
             match r {
                 Ok(true) => {
@@ -1412,6 +1677,60 @@ thread_local! {
 
 const DIMS: [ImageDim; 10] = [ImageDim::D1, ImageDim::D2, ImageDim::D3, ImageDim::Cube, ImageDim::D1Array, ImageDim::D2Array, ImageDim::D2Msaa, ImageDim::D2MsaaArray, ImageDim::CubeArray, ImageDim::D3OrD2];
 const CLASSES: [NumClass; 3] = [NumClass::Float, NumClass::Sint, NumClass::Uint];
+
+/// The shapes empty texture slots keep (`shaders::null_shape`), kept across runs next to the
+/// learned specs: which texture a slot meets first differs from run to run, and another choice is
+/// another key for every program with that slot empty, whose stored pipelines then do not fit.
+fn shapes_path() -> Option<std::path::PathBuf> {
+    STORE.get().map(|p| p.with_extension("shapes"))
+}
+
+/// One such choice: `<plan key> <resource> <dimension> <class>`.
+fn shape_line(key: u64, r: usize, (dim, class): (ImageDim, NumClass)) -> String {
+    let d = DIMS.iter().position(|d| *d == dim).unwrap_or(1);
+    let c = CLASSES.iter().position(|c| *c == class).unwrap_or(0);
+    format!("{key:016x} {r} {d} {c}\n")
+}
+
+fn parse_shape(line: &str) -> Option<((u64, usize), (ImageDim, NumClass))> {
+    let w: Vec<&str> = line.split(' ').collect();
+    let [key, r, d, c] = w[..] else { return None };
+    // (A line cut short by a power loss names another program.)
+    if key.len() != 16 {
+        return None;
+    }
+    Some(((u64::from_str_radix(key, 16).ok()?, r.parse().ok()?), (*DIMS.get(d.parse::<usize>().ok()?)?, *CLASSES.get(c.parse::<usize>().ok()?)?)))
+}
+
+/// The kept choices, the first of each slot.
+pub(crate) fn stored_shapes() -> HashMap<(u64, usize), (ImageDim, NumClass)> {
+    let mut m = HashMap::new();
+    let Some(text) = shapes_path().and_then(|p| std::fs::read(p).ok()) else { return m };
+    for (k, s) in String::from_utf8_lossy(&text).lines().filter_map(parse_shape) {
+        m.entry(k).or_insert(s);
+    }
+    m
+}
+
+pub(crate) fn keep_shape(key: u64, r: usize, shape: (ImageDim, NumClass)) {
+    let Some(p) = shapes_path() else { return };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = f.write_all(shape_line(key, r, shape).as_bytes());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn kept_shapes_are_read_back() {
+    for d in [ImageDim::D1, ImageDim::D2, ImageDim::D3, ImageDim::D1Array, ImageDim::D2Array] {
+        for c in CLASSES {
+            assert_eq!(parse_shape(shape_line(0x12_3456_789a, 71, (d, c)).trim_end()), Some(((0x12_3456_789a, 71), (d, c))));
+        }
+    }
+    assert_eq!(parse_shape("00000012 3 1 0"), None);
+    assert_eq!(parse_shape("000000123456789a 3 1"), None);
+    assert_eq!(parse_shape("000000123456789a 3 99 0"), None);
+}
 
 /// One store line: code hash, RSRC2, thread-group size, wave64, then the
 /// resources (`b<format>/<dst_sel>`, `g`, `s`, `i<dim>/<class>/<depth>`).
@@ -1662,6 +1981,31 @@ fn differs(g: &Spec, a: &Spec) -> usize {
 /// One status line ("" when off).
 pub fn status() -> String {
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if TR_ONLY.load(Ordering::Relaxed) {
+        let a: Vec<u64> = TR_AHEAD.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        return format!("    translated ahead (a new translation store, `DS_TR_AHEAD`): {} compute programs and {} graphics pipelines' stages ({:.1} s of the workers)\n", a[0], a[1], a[2] as f64 / 1e9);
+    }
+    if LIVE_ONLY.load(Ordering::Relaxed) {
+        let a: Vec<u64> = LIVE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        let waiting = QUEUE.lock().ready.len();
+        return format!(
+            "    pipelines ahead (the last sessions', from the stores, `DS_PIPE_AHEAD`): {} jobs queued at the start, {waiting} waiting; compute {} made ({:.1} ms each), {} there already, {} failed; graphics {} made ({:.1} ms each), {} there already, {} not wanted once translated, {} failed; all done after {:.1} s; {} pipelines kept from the start; this session learned {} compute specs and kept the code of {} programs\n",
+            a[10],
+            a[0],
+            a[1] as f64 / a[0].max(1) as f64 / 1e6,
+            a[2],
+            a[3],
+            a[4],
+            a[5] as f64 / a[4].max(1) as f64 / 1e6,
+            a[6],
+            a[7],
+            a[8],
+            a[9] as f64 / 1e3,
+            a[0] + a[4],
+            s[LEARNT],
+            s[CODES_KEPT]
+        );
+    }
     if s[OBJECTS] == 0 || super::tune::precompile() == 0 {
         return String::new();
     }

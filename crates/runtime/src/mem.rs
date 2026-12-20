@@ -384,6 +384,15 @@ fn bump_gen(start: u64, end: u64) {
     }
 }
 
+/// A mapping change of [start, end) noted as a change does (tests of its readers); the
+/// generation after it.
+#[cfg(test)]
+pub(crate) fn note_change_for_test(start: u64, end: u64) -> u64 {
+    let _m = MEM.lock();
+    bump_gen(start, end);
+    MAP_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Brings a thread's cached runs from generation `from` to `to`: drops the
 /// runs a change in between touched; false when the changes are not all
 /// known any more (the caller empties the cache).
@@ -556,6 +565,89 @@ const RG_LEAVES: usize = (GUEST_END >> RG_LEAF_SHIFT) as usize;
 struct RgLeaf {
     ok: [std::sync::atomic::AtomicU64; RG_LEAF_WORDS],
     mixed: [std::sync::atomic::AtomicU64; RG_LEAF_WORDS],
+    /// A mixed granule's usable 4 KiB pages (bit k: page k), `RG_PAGES_VALID` set when they
+    /// hold (`rg_update`); 0 from `rg_clear` until the update after a change (`rg_page_readable`).
+    pages: [std::sync::atomic::AtomicU32; RG_LEAF_GRANULES],
+}
+
+/// `RgLeaf::pages`: the bits are the table's.
+const RG_PAGES_VALID: u32 = 1 << 16;
+
+fn rg_new_leaf() -> Box<RgLeaf> {
+    Box::new(RgLeaf {
+        ok: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS],
+        mixed: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS],
+        pages: [const { std::sync::atomic::AtomicU32::new(0) }; RG_LEAF_GRANULES],
+    })
+}
+
+/// A mixed granule's pages as the table had them (under the MEM lock, before the granule is
+/// marked mixed by `rg_set_range`).
+fn rg_set_pages(g: u64, bits: u32) {
+    use std::sync::atomic::Ordering;
+    let per = RG_LEAF_GRANULES as u64;
+    let li = (g / per) as usize;
+    if li >= RG_LEAVES {
+        return;
+    }
+    let mut p = RG[li].load(Ordering::Acquire);
+    if p.is_null() {
+        p = Box::into_raw(rg_new_leaf());
+        RG[li].store(p, Ordering::Release);
+    }
+    unsafe { &*p }.pages[(g % per) as usize].store(bits, Ordering::Release);
+}
+
+/// Whether guest [a, a + len) is accessible by the readability map, page by page in mixed
+/// granules too: Some when it decides, None when a page's granule is being changed (`rg_clear`)
+/// or the range lies outside the guest span (then the table decides). For callers whose answers
+/// need not wait for a change in progress to be seen through the table (a texture's hash, which
+/// only marks unreadable pieces: `gpu::images::slice_hash`; at GTA VI's office its pieces in
+/// partly resident textures' mixed granules took the table's lock thousands of times per
+/// texture, 8.2 s a run, behind the title's streaming).
+pub fn rg_page_readable(a: u64, len: u64) -> Option<bool> {
+    use std::sync::atomic::Ordering;
+    if !crate::gpu::tune::r2() {
+        return None;
+    }
+    let end = a.checked_add(len.max(1))?;
+    if a < GUEST_BASE || end > GUEST_END {
+        return None;
+    }
+    let per = RG_LEAF_GRANULES as u64;
+    let mut g = a >> RG_SHIFT;
+    let g1 = (end - 1) >> RG_SHIFT;
+    while g <= g1 {
+        let p = RG[(g / per) as usize].load(Ordering::Acquire);
+        if p.is_null() {
+            return Some(false);
+        }
+        let leaf = unsafe { &*p };
+        let i = (g % per) as usize;
+        let (w, b) = (i / 64, 1u64 << (i % 64));
+        if leaf.ok[w].load(Ordering::Acquire) & b == 0 {
+            if leaf.mixed[w].load(Ordering::Acquire) & b == 0 {
+                return Some(false);
+            }
+            let bits = leaf.pages[i].load(Ordering::Acquire);
+            if bits & RG_PAGES_VALID == 0 {
+                return None;
+            }
+            // (The pages of [a, end) in this granule.)
+            let gs = g << RG_SHIFT;
+            let (lo, hi) = ((a.max(gs) - gs) >> 12, ((end.min(gs + RG_GRAN) - 1) - gs) >> 12);
+            let mask = ((1u32 << (hi - lo + 1)) - 1) << lo;
+            if bits & mask != mask {
+                return Some(false);
+            }
+            // (Read again: a change between the two loads cleared it.)
+            if leaf.mixed[w].load(Ordering::Acquire) & b == 0 || leaf.pages[i].load(Ordering::Acquire) != bits {
+                return None;
+            }
+        }
+        g += 1;
+    }
+    Some(true)
 }
 
 static RG: [std::sync::atomic::AtomicPtr<RgLeaf>; RG_LEAVES] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; RG_LEAVES];
@@ -578,8 +670,7 @@ fn rg_set_range(g0: u64, g1: u64, ok: bool, mixed: bool) {
                 g = lend;
                 continue;
             }
-            let leaf = Box::new(RgLeaf { ok: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS], mixed: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS] });
-            p = Box::into_raw(leaf);
+            p = Box::into_raw(rg_new_leaf());
             RG[li].store(p, Ordering::Release);
         }
         let leaf = unsafe { &*p };
@@ -629,6 +720,10 @@ fn rg_clear(start: u64, end: u64) {
             let leaf = unsafe { &*p };
             let mut i = (g % per) as usize;
             let iend = (lend - (g / per) * per) as usize;
+            // (Mixed granules' pages: the table's way until the update after the change.)
+            for k in i..iend {
+                leaf.pages[k].store(0, Ordering::Release);
+            }
             while i < iend {
                 let w = i / 64;
                 let b0 = i % 64;
@@ -684,6 +779,78 @@ pub fn rg_readable(a: u64, len: u64) -> Option<bool> {
     }
 }
 
+/// Where the readable memory from `from` ends, looked for up to `end`, by the readability map
+/// alone: whole granules by their bits, partly resident ones (mixed) page by page. `from` when it
+/// is not readable; None when the map cannot tell (a mixed granule without its pages, outside the
+/// guest span, R2 off): then the table decides. GTA VI's buffer placements past their mappings
+/// asked the table (`readable_span`) ~8,000 times in 150 s and waited 3.1-3.5 s for its lock
+/// behind the title's unmaps (mh6/mh7, 2026-12-20).
+pub fn rg_readable_end(from: u64, end: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering;
+    if !crate::gpu::tune::r2() || from >= end || from < GUEST_BASE || end > GUEST_END {
+        return None;
+    }
+    let per = RG_LEAF_GRANULES as u64;
+    let mut a = from;
+    while a < end {
+        let g = a >> RG_SHIFT;
+        let gs = g << RG_SHIFT;
+        let ge = (gs + RG_GRAN).min(end);
+        let p = RG[(g / per) as usize].load(Ordering::Acquire);
+        if p.is_null() {
+            return Some(a);
+        }
+        let leaf = unsafe { &*p };
+        let i = (g % per) as usize;
+        let (w, b) = (i / 64, 1u64 << (i % 64));
+        if leaf.ok[w].load(Ordering::Acquire) & b != 0 {
+            a = ge;
+            continue;
+        }
+        if leaf.mixed[w].load(Ordering::Acquire) & b == 0 {
+            return Some(a);
+        }
+        let bits = leaf.pages[i].load(Ordering::Acquire);
+        if bits & RG_PAGES_VALID == 0 {
+            return None;
+        }
+        // (The first page from `a`'s on that is not readable.)
+        let (lo, hi) = ((a - gs) >> 12, ((ge - 1) - gs) >> 12);
+        let stop = lo + u64::from((!(bits >> lo)).trailing_zeros());
+        // (Read again: a change between the loads cleared them.)
+        if leaf.mixed[w].load(Ordering::Acquire) & b == 0 || leaf.pages[i].load(Ordering::Acquire) != bits {
+            return None;
+        }
+        if stop <= hi {
+            return Some((gs + (stop << 12)).max(a));
+        }
+        a = ge;
+    }
+    Some(end)
+}
+
+#[test]
+fn a_readable_end_is_found_by_granules_and_pages() {
+    if !crate::gpu::tune::r2() {
+        return;
+    }
+    // (Granules far from what other tests map.)
+    let base = 0x7f1_0000_0000u64;
+    let g = base >> RG_SHIFT;
+    rg_set_range(g, g + 3, true, false);
+    rg_set_range(g + 3, g + 4, false, true);
+    rg_set_pages(g + 3, RG_PAGES_VALID | 0b0111);
+    let whole = base + 3 * RG_GRAN;
+    assert_eq!(rg_readable_end(base + 0x10, whole), Some(whole), "whole granules");
+    assert_eq!(rg_readable_end(base, whole + RG_GRAN), Some(whole + 0x3000), "then three pages of the mixed one");
+    assert_eq!(rg_readable_end(whole + 0x1800, whole + 0x2000), Some(whole + 0x2000), "inside its readable pages");
+    assert_eq!(rg_readable_end(whole + 0x3008, whole + 0x5000), Some(whole + 0x3008), "none from an unreadable page");
+    assert_eq!(rg_readable_end(whole + RG_GRAN, whole + 2 * RG_GRAN), Some(whole + RG_GRAN), "nothing there");
+    rg_set_pages(g + 3, 0);
+    assert_eq!(rg_readable_end(base, whole + RG_GRAN), None, "a mixed granule without its pages");
+    rg_set_range(g, g + 4, false, false);
+}
+
 /// The whole granules [a, a + len) lies in: readable as a whole when `rg_readable` said so for
 /// it.
 pub fn rg_span(a: u64, len: u64) -> (u64, u64) {
@@ -702,6 +869,7 @@ fn a_granule_span_holds_the_read() {
 /// `from` itself when it lies in none): `readable_span` without its limit of 64 mappings. Whole
 /// granules by the readability map, a word of 64 at a time and without the table's lock; where the
 /// map does not say "readable", the table decides.
+#[track_caller]
 pub fn readable_to(from: u64, end: u64) -> u64 {
     use std::sync::atomic::Ordering;
     let mut a = from;
@@ -759,6 +927,20 @@ fn rg_checked(a: u64, len: u64, end: u64, b: bool) -> Option<bool> {
 }
 
 impl MemState {
+    /// Whether [a, a + len) lies in mappings whose host pages are committed and readable.
+    fn host_readable(&self, a: u64, len: u64) -> bool {
+        use crate::platform::os::Win32::System::Memory::PAGE_NOACCESS;
+        let end = a.saturating_add(len.max(1));
+        let mut p = a;
+        while p < end {
+            match self.find(p) {
+                Some(v) if v.kind != VmaKind::Reserved && win_prot(v.prot) != PAGE_NOACCESS => p = v.end(),
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// The readability map's granules over [start, end) made again from the
     /// table (under the MEM lock, after a change).
     fn rg_update(&self, start: u64, end: u64) {
@@ -796,12 +978,18 @@ impl MemState {
             // granule: k such granules hold at most k mappings, which
             // `fe2_place_inner`'s run ends rely on).
             let (mut any_ok, mut any_bad) = (false, false);
+            let mut bits = 0u32;
             let mut p = gs;
             while p < ge {
                 match self.find(p) {
                     Some(v) => {
                         if usable(v) {
                             any_ok = true;
+                            // (Its pages in this granule: mappings are whole pages.)
+                            let (k0, k1) = ((p - gs) >> 12, ((v.end().min(ge) - gs + 4095) >> 12).min(16));
+                            for k in k0..k1 {
+                                bits |= 1 << k;
+                            }
                         } else {
                             any_bad = true;
                         }
@@ -814,6 +1002,9 @@ impl MemState {
                 }
             }
             let _ = any_bad;
+            if any_ok {
+                rg_set_pages(g, RG_PAGES_VALID | bits);
+            }
             rg_set_range(g, g + 1, false, any_ok);
             g += 1;
         }
@@ -836,6 +1027,7 @@ thread_local! {
 /// mappings have not changed since (the GPU command processors check every
 /// descriptor and buffer they read, ~2.3 million times per second in the
 /// courtyard; the mapping table lock is shared with the title's threads).
+#[track_caller]
 pub fn readable_span(a: u64) -> Option<(u64, u64)> {
     readable_span_with(a, true)
 }
@@ -845,10 +1037,12 @@ pub fn readable_span(a: u64) -> Option<(u64, u64)> {
 /// a mapping change held the lock across its kernel call, 5-68 ms, and every
 /// small take's widening waited for it; 0.48 of 0.54 s of slow checks' runs,
 /// 2026-12-01).
+#[track_caller]
 pub fn readable_span_nowait(a: u64) -> Option<(u64, u64)> {
     readable_span_with(a, false)
 }
 
+#[track_caller]
 fn readable_span_with(a: u64, wait: bool) -> Option<(u64, u64)> {
     SPAN_CALLS_LOCAL.with(|n| {
         let k = n.get() + 1;
@@ -943,10 +1137,17 @@ fn readable_span_with(a: u64, wait: bool) -> Option<(u64, u64)> {
 }
 
 /// Whether guest [a, a+len) is accessible (`readable_span`, else `mapped`).
+#[track_caller]
 pub fn readable(a: u64, len: u64) -> bool {
     // (R2: the map's "readable" stands; any other answer goes the table's
     // way, which waits for a change in progress.)
     if crate::gpu::tune::r2() && rg_readable(a, len) == Some(true) {
+        return true;
+    }
+    // (A mixed granule's pages: "readable" stands as the granule's does. Their checks waited for
+    // the table's lock behind the title's unmaps, 10.6 s of 150 s at GTA VI's cutscene, mh1
+    // 2026-12-20; "unreadable" still asks the table, as before.)
+    if rg_page_readable(a, len) == Some(true) {
         return true;
     }
     let end = a.saturating_add(len.max(1));
@@ -1027,6 +1228,7 @@ pub fn take_repaged() -> Vec<(u64, u64)> {
 /// Whether guest [a, a+len) is covered by accessible mappings (from the
 /// mapping table: VirtualQuery walks page tables and is very slow on the
 /// title's multi-GiB mappings).
+#[track_caller]
 pub fn mapped(a: u64, len: u64) -> bool {
     let st = MEM.lock();
     let end = a.saturating_add(len.max(1));
@@ -1045,17 +1247,31 @@ pub fn mapped(a: u64, len: u64) -> bool {
 /// `os_readable` asks the operating system, from the table (bulk readers
 /// under `GUEST_READERS` use it from before the lock: `table_view_held`).
 pub fn host_readable(a: u64, len: u64) -> bool {
-    use crate::platform::os::Win32::System::Memory::PAGE_NOACCESS;
+    // (The map's "readable" stands, as for `readable`: any access bit makes the host's pages
+    // readable, `win_prot`.)
+    map_readable(a, len) || MEM.lock().host_readable(a, len)
+}
+
+/// Whether the readability map alone calls [a, a + len) readable (no lock; false: ask the table).
+pub fn map_readable(a: u64, len: u64) -> bool {
+    crate::gpu::tune::r2() && rg_readable(a, len) == Some(true)
+}
+
+/// `host_readable` of [a, a + len) and, when that is not readable as a whole, of each of `parts`
+/// (address, bytes): the table's lock is taken once at most, for what the readability map does
+/// not call readable. Changes hold that lock through the kernel's calls, and GTA VI maps and
+/// unmaps its streamed memory all the time: taking the lock for each of a texture's dozen parts,
+/// the slow uploads spent 13 ms on average here (154 of them in four minutes, 2026-12-19).
+pub fn host_readable_parts(a: u64, len: u64, parts: &[(u64, u64)]) -> (bool, Vec<bool>) {
+    let mut known: Vec<bool> = parts.iter().map(|&(a, n)| map_readable(a, n)).collect();
     let st = MEM.lock();
-    let end = a.saturating_add(len.max(1));
-    let mut p = a;
-    while p < end {
-        match st.find(p) {
-            Some(v) if v.kind != VmaKind::Reserved && win_prot(v.prot) != PAGE_NOACCESS => p = v.end(),
-            _ => return false,
-        }
+    if st.host_readable(a, len) {
+        return (true, Vec::new());
     }
-    true
+    for (k, &(a, n)) in known.iter_mut().zip(parts) {
+        *k = *k || st.host_readable(a, n);
+    }
+    (false, known)
 }
 
 /// The mapped, readable mapping containing `a` as [start, end), if any.
@@ -1084,6 +1300,21 @@ pub fn align_up(v: u64, a: u64) -> u64 {
 }
 pub fn align_down(v: u64, a: u64) -> u64 {
     if a <= 1 { v } else { v & !(a - 1) }
+}
+
+/// Whether a protection change gives direct memory mapped without access its first: from then on
+/// the GPU's table has to lead to it, as `map` sees to for memory mapped with access.
+fn opens_direct(kind: VmaKind, old: u32, new: u32) -> bool {
+    kind == VmaKind::Direct && old == 0 && new != 0
+}
+
+#[cfg(test)]
+#[test]
+fn direct_memory_opened_later_is_pointed_at() {
+    assert!(opens_direct(VmaKind::Direct, 0, PROT_GPU_READ));
+    assert!(!opens_direct(VmaKind::Direct, PROT_CPU_READ, PROT_GPU_READ));
+    assert!(!opens_direct(VmaKind::Direct, 0, 0));
+    assert!(!opens_direct(VmaKind::Flexible, 0, PROT_CPU_READ));
 }
 
 pub fn win_prot(prot: u32) -> u32 {
@@ -3474,14 +3705,63 @@ fn section_release(v: &Vma) {
         crate::gpu::resident::settled(v.start, v.size);
         crate::memlock::step(&mut t, "release: settled");
     }
+    let later = (v.start, v.size, v.slots, v.kind != VmaKind::Direct, v.off);
+    if RELEASES_LATER.with(|d| d.0.get()) {
+        RELEASES_LATER.with(|d| d.1.borrow_mut().push(later));
+        crate::memlock::step(&mut t, "release: alias left for after the lock");
+        return;
+    }
+    release_alias_and_pages(later);
+    crate::memlock::step(&mut t, "release: alias");
+}
+
+/// A released mapping's alias references and anonymous pages (`section_release`).
+fn release_alias_and_pages((start, size, slots, anon, off): (u64, u64, u8, bool, u64)) {
     for slot in 0..crate::sections::ALIAS_SLOTS as u8 {
-        if v.slots & (1 << slot) != 0 {
-            crate::sections::alias_unref(v.start, v.size, slot, crate::gpu::imports_may_cover);
+        if slots & (1 << slot) != 0 {
+            crate::sections::alias_unref(start, size, slot, crate::gpu::imports_may_cover);
         }
     }
-    crate::memlock::step(&mut t, "release: alias");
-    if v.kind != VmaKind::Direct {
-        crate::sections::anon_free(v.off, v.size);
+    if anon {
+        crate::sections::anon_free(off, size);
+    }
+}
+
+thread_local! {
+    /// Whether this thread's releases leave their aliases and anonymous pages for after the
+    /// table's lock (`releases_after_the_lock`), and those left.
+    static RELEASES_LATER: (std::cell::Cell<bool>, std::cell::RefCell<Vec<(u64, u64, u8, bool, u64)>>) = const { (std::cell::Cell::new(false), std::cell::RefCell::new(Vec::new())) };
+}
+
+/// Until the guard drops, this thread's mapping releases leave their alias references and
+/// anonymous pages (`alias_unref`'s kernel call when a view has no reference left, `anon_free`)
+/// for its drop: taken before the table's lock, it drops after it. GTA VI's streaming unmaps
+/// held the lock 15.3 s of 150 s in those calls (mh1, 2026-12-20), every reader of the table
+/// waiting. In the gap the range is already reserved in the table, so nothing maps or imports
+/// through it; a commit meanwhile finds the old alias still referenced and takes another slot
+/// (`alias_maps` checks what an alias maps); the anonymous pages come free a moment later.
+/// `DS_RELEASE_IN_LOCK=1`: as before, inside the lock.
+pub fn releases_after_the_lock() -> ReleasesAfter {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = !*OFF.get_or_init(|| env_is("DS_RELEASE_IN_LOCK", "1")) && crate::sections::on();
+    let outer = RELEASES_LATER.with(|d| d.0.replace(on || d.0.get()));
+    ReleasesAfter { outer }
+}
+
+pub struct ReleasesAfter {
+    outer: bool,
+}
+
+impl Drop for ReleasesAfter {
+    fn drop(&mut self) {
+        RELEASES_LATER.with(|d| d.0.set(self.outer));
+        if self.outer {
+            return;
+        }
+        let list = RELEASES_LATER.with(|d| std::mem::take(&mut *d.1.borrow_mut()));
+        for r in list {
+            release_alias_and_pages(r);
+        }
     }
 }
 
@@ -3942,8 +4222,13 @@ impl MemState {
             if v.kind == VmaKind::Reserved {
                 continue;
             }
+            let opened = opens_direct(v.kind, v.prot, prot).then_some((v.start, v.size, v.phys));
             v.prot = prot;
             host_protect(v.start, v.size, prot)?;
+            // (Mapped without access, it has no entries in the guest page table yet.)
+            if let Some((a, n, phys)) = opened {
+                crate::gpu::dmempool::mapped(a, n, phys);
+            }
         }
         self.rg_update(start, end);
         bump_gen(start, end);
@@ -4144,6 +4429,9 @@ mod tests {
         MEM.lock().rg_update(a, end);
         assert_eq!(readable_to(a, end), end, "by the map");
         assert_eq!(readable_to(a, end + 0x10_0000), end, "and no further");
+        assert_eq!(host_readable_parts(a, n * RG_GRAN, &[(a, 1)]), (true, vec![]), "readable as a whole");
+        let parts = [(a, RG_GRAN), (end - 0x1000, 0x2000), (end, 1), (end - 1, 1)];
+        assert_eq!(host_readable_parts(a, (n + 1) * RG_GRAN, &parts), (false, vec![true, false, false, true]), "part by part");
         {
             let mut st = MEM.lock();
             for k in 0..n {
@@ -4153,6 +4441,47 @@ mod tests {
             bump_gen(a, end);
         }
         assert_eq!(readable_to(a, end), a, "gone again");
+    }
+
+    /// A mixed granule answers page by page from the map (`rg_page_readable`), and a change in
+    /// progress sends it to the table.
+    #[test]
+    fn a_mixed_granule_answers_by_its_pages() {
+        let g = 0x7F2_3000_0000u64;
+        let vma = |start: u64, size: u64, prot: u32| Vma { start, size, kind: VmaKind::Flexible, prot, phys: 0, mtype: 0, name: "test".into(), slots: 0, off: 0, born: 0 };
+        {
+            // Pages 0-2 usable, 3 without access, 4-5 a gap, 6-15 usable.
+            let mut st = MEM.lock();
+            st.vmas.insert(g, vma(g, 0x3000, 3));
+            st.vmas.insert(g + 0x3000, vma(g + 0x3000, 0x1000, 0));
+            st.vmas.insert(g + 0x6000, vma(g + 0x6000, 0xA000, 3));
+            st.rg_update(g, g + RG_GRAN);
+            bump_gen(g, g + RG_GRAN);
+        }
+        if !crate::gpu::tune::r2() {
+            return;
+        }
+        assert_eq!(rg_readable(g, 256), None, "the granule map: mixed");
+        assert_eq!(rg_page_readable(g, 256), Some(true));
+        assert_eq!(rg_page_readable(g + 0x2F00, 0x100), Some(true), "page 2's end");
+        assert_eq!(rg_page_readable(g + 0x2F00, 0x200), Some(false), "into page 3 (no access)");
+        assert_eq!(rg_page_readable(g + 0x4100, 256), Some(false), "a gap");
+        assert_eq!(rg_page_readable(g + 0x6000, 0xA000), Some(true), "pages 6-15");
+        assert_eq!(rg_page_readable(g + 0xF000, 0x2000), Some(false), "past the granule: nothing mapped");
+        for (a, n) in [(g, 256u64), (g + 0x2F00, 0x200), (g + 0x4100, 256), (g + 0x6000, 0xA000)] {
+            assert_eq!(rg_page_readable(a, n), Some(mapped(a, n)), "as the table: {a:#x}+{n:#x}");
+        }
+        rg_clear(g, g + RG_GRAN);
+        assert_eq!(rg_page_readable(g, 256), None, "a change in progress: the table's way");
+        {
+            let mut st = MEM.lock();
+            for k in [g, g + 0x3000, g + 0x6000] {
+                st.vmas.remove(&k);
+            }
+            st.rg_update(g, g + RG_GRAN);
+            bump_gen(g, g + RG_GRAN);
+        }
+        assert_eq!(rg_page_readable(g, 256), Some(false), "gone");
     }
 
     /// `vma_bounds` answers as the mapping table does, and a mapping change

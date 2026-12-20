@@ -32,7 +32,22 @@ impl<T> Lock<T> {
     #[inline]
     pub fn lock(&self) -> Guard<'_, T> {
         if !on() {
-            return Guard { g: self.0.lock(), since: None };
+            if let Some(g) = self.0.try_lock() {
+                return Guard { g, since: None };
+            }
+            // (A wait, named on the GPU timeline with its caller when that is on: the compute
+            // queues' dispatches blocked 5-20 ms with nothing named while GTA VI's streaming held
+            // this lock, 2026-12-20.)
+            let t = crate::gpu::timeline::on().then(Instant::now);
+            let g = self.0.lock();
+            if let Some(t) = t {
+                let us = t.elapsed().as_micros() as u64;
+                if us >= 20 {
+                    let site = Location::caller();
+                    crate::gpu::timeline::span_ago(us, || format!("wait: memory table ({}:{})", site.file().rsplit('/').next().unwrap_or(""), site.line()));
+                }
+            }
+            return Guard { g, since: None };
         }
         let site = Location::caller();
         let g = self.0.try_lock().unwrap_or_else(|| {

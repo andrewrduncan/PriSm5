@@ -5,7 +5,10 @@
 //! flip comes in time. Here a title builds its renderer during its first movie and flips take up
 //! to seconds: the sound then ran 3 s and more ahead for the rest of it. So from a movie's start until its flips come
 //! steadily the mix stands still for what each flip took past that limit. Not for movies with a
-//! sound track ("Bink Snd"): Bink keeps those together itself. `DS_MOVIE_SYNC=0`: off.
+//! sound track ("Bink Snd"): Bink keeps those together itself. Not for a movie that begins once
+//! the title's flips have been steady (`SETTLED` of them in a row): the title has started up, and
+//! a movie then is part of a scene whose clock may follow the sound (GTA VI's cutscenes stood
+//! still for 12.6 of their first 20 s at 14 flips a second, then jumped). `DS_MOVIE_SYNC=0`: off.
 
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +24,8 @@ const WAVER: f64 = 0.004;
 const STEADY: u32 = 30;
 /// The longest a start lasts.
 const LONGEST: Duration = Duration::from_secs(20);
+/// Steady flips in a row after which the title has started up (5 s at 30 a second).
+const SETTLED: u32 = 150;
 
 #[derive(Clone, Copy)]
 struct Start {
@@ -72,11 +77,30 @@ impl Start {
 
 static START: Mutex<Option<Start>> = Mutex::new(None);
 static ON: AtomicBool = AtomicBool::new(false);
+/// The last flip and the steady flips in a row up to it, kept at every flip.
+static RUN: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+/// Whether the title's flips have been steady `SETTLED` times in a row.
+static STARTED_UP: AtomicBool = AtomicBool::new(false);
+
+/// Counts steady flips in a row; true once the title has started up.
+fn settle(run: &mut Option<(Instant, u32)>, now: Instant) -> bool {
+    let n = match *run {
+        Some((last, n)) if now.saturating_duration_since(last).as_secs_f64() <= LONGEST_STEP + WAVER => n + 1,
+        _ => 0,
+    };
+    *run = Some((now, n));
+    n >= SETTLED
+}
 
 /// A movie began (its Bink I/O thread).
 pub fn began() {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OFF.get_or_init(|| std::env::var("DS_MOVIE_SYNC").ok().as_deref() == Some("0")) {
+        return;
+    }
+    if STARTED_UP.load(Ordering::Acquire) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::info!("movie: began after the title's flips were steady; its sound is left alone (moviesync is for a title's start)"));
         return;
     }
     *START.lock() = Some(Start::new(Instant::now()));
@@ -92,6 +116,9 @@ pub fn ended() {
 
 /// A flip was shown.
 pub fn flip(now: Instant) {
+    if !STARTED_UP.load(Ordering::Relaxed) && settle(&mut RUN.lock(), now) {
+        STARTED_UP.store(true, Ordering::Release);
+    }
     if !ON.load(Ordering::Acquire) {
         return;
     }
@@ -153,6 +180,27 @@ mod tests {
         v.push(0.5);
         v.extend([P; 60]);
         assert_eq!(held(&v), 0.0);
+    }
+
+    #[test]
+    fn steady_flips_mean_the_title_has_started_up() {
+        let t0 = Instant::now();
+        let mut run = None;
+        let mut t = 0.0;
+        // A start: slow flips never settle it.
+        for _ in 0..400 {
+            t += 0.07;
+            assert!(!settle(&mut run, t0 + Duration::from_secs_f64(t)));
+        }
+        // Steady flips do, after SETTLED of them; a late one starts the count again.
+        let mut settled = None;
+        for i in 0..(2 * SETTLED) {
+            t += if i == 100 { 0.2 } else { P };
+            if settle(&mut run, t0 + Duration::from_secs_f64(t)) && settled.is_none() {
+                settled = Some(i);
+            }
+        }
+        assert_eq!(settled, Some(100 + SETTLED));
     }
 
     #[test]

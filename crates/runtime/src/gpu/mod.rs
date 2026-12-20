@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 227] = [
+    static ALL: [Tunable; 237] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -273,7 +273,17 @@ pub mod tune {
         Tunable { name: "open_grow", env: "DS_OPEN_GROW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "seg_reserve", env: "DS_SEG_RESERVE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "count_cap", env: "DS_COUNT_CAP", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "rays", env: "DS_RAYS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "submit_behind", env: "DS_SUBMIT_BEHIND", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "async_big", env: "DS_ASYNC_BIG", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "read_mark_end", env: "DS_READ_MARK_END", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "evict_short", env: "DS_EVICT_SHORT", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "evict_by_time", env: "DS_EVICT_BY_TIME", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "own_narrow", env: "DS_OWN_NARROW", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "cond_narrow", env: "DS_COND_NARROW", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "odd_copies", env: "DS_ODD_COPIES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tr_set", env: "DS_TR_SET", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -421,7 +431,8 @@ pub mod tune {
         get(SHARE_OUTSIDE) != 0
     }
 
-    /// A steady power state asked of an AMD card (`vk::clocks`): 0 its own, 1 standard, 4 peak.
+    /// A steady power state asked of an AMD card (`vk::clocks`): 0 its own, 1 standard, 4 peak, 5 its own
+    /// with short spells of peak when it sinks (`vk::clocks::Kicks`).
     pub fn gpu_clock() -> u64 {
         get(GPU_CLOCK)
     }
@@ -493,7 +504,9 @@ pub mod tune {
     /// (`Exec::skip_free`). 1: every queue's, and a wait on a label of the batch's own asks for
     /// the barrier instead of recording it (recorded, it is what most of the barriers that guard
     /// nothing come right after); 2: the same on the graphics queue alone; 3: every queue's, such
-    /// waits as without the switch. (1 at GTA VI's prison window: 2.4 flips/s instead of
+    /// waits as without the switch; 4: every queue's such waits ask for the barrier, as the title's
+    /// own flushes do, and none is left out: the order stays, only two barriers in a row with no
+    /// work between them become one. (1 at GTA VI's prison window: 2.4 flips/s instead of
     /// 12.3, its ray tracing trees built from arguments not there yet, on the compute queues.)
     #[inline]
     pub fn skip_free() -> u64 {
@@ -755,14 +768,92 @@ pub mod tune {
         get(OPEN_GROW) != 0
     }
     const SEG_RESERVE: usize = 224;
-    /// A V# the program built with a count of all ones from memory is bound with 64 MiB
+    /// A V# the program built with a count from memory past belief is bound with 64 MiB
     /// (`shaders::believed_count`); 0: to the end of the mapping.
     pub fn count_cap() -> bool {
         get(COUNT_CAP) != 0
     }
     const COUNT_CAP: usize = 225;
 
-    const EVICT_BY_TIME: usize = 226;
+    const RAYS: usize = 226;
+    const SUBMIT_BEHIND: usize = 227;
+    const ASYNC_BIG: usize = 228;
+    const READ_MARK_END: usize = 229;
+    const EVICT_SHORT: usize = 230;
+    const EVICT_BY_TIME: usize = 231;
+    const OWN_NARROW: usize = 232;
+    const COND_NARROW: usize = 233;
+    const ODD_COPIES: usize = 234;
+    const TR_SET: usize = 235;
+    const FEED_BY: usize = 236;
+
+    /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
+    /// recording batch early. 0: every numbered batch not completed here (the completion
+    /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
+    /// the batches handed to Vulkan that the card has not finished (its timeline's value, read
+    /// at most every 20 us), plus one while any waits at the submission thread: a batch whose
+    /// CPU effects lag, or a number given out and not yet submitted, no longer counts as work
+    /// the card has (review C5, 2026-12-19). Live.
+    #[inline]
+    pub fn feed_by() -> u64 {
+        get(FEED_BY)
+    }
+
+    /// A command processor's read of memory that only batches it submitted before still write
+    /// waits for the latest of them (`Exec::own_writer_alone`); 0: for all of its work, the batch
+    /// being recorded too. Off until measured.
+    #[inline]
+    pub fn own_narrow() -> bool {
+        get(OWN_NARROW) != 0
+    }
+
+    /// COND_EXEC waits for the work that writes its word (`Exec::flush_if_writes`); 0: for all
+    /// of its queue's work. Off until measured.
+    #[inline]
+    pub fn cond_narrow() -> bool {
+        get(COND_NARROW) != 0
+    }
+
+    /// A DMA_DATA copy between dword addresses whose length is no whole number of dwords may be
+    /// done by the GPU in order with its queue's work, as whole ones are (`cp::dma_copy`); 0: by
+    /// the CPU after that work, which the queue then waits for (GTA VI copies 0x1002 bytes so
+    /// once a flip on its graphics queue). Off until measured.
+    #[inline]
+    pub fn odd_copies() -> bool {
+        get(ODD_COPIES) != 0
+    }
+
+    /// The translation switches as one live set (`rdna::translate::tr_set`'s bits, in every spec
+    /// made from then on: `Spec::tr_set`), so that one session compares translations of its
+    /// programs. 0: as the environment's switches say. 1: every one of them off. 255: the seven
+    /// measured together. 1023: those and the experiment `DS_BUF_RUNS=3`
+    /// (2 native waves, 4 native masks, 8 registers start undefined, 16 scalar reads, 32 no
+    /// SGPRs in the watchdog's record, 64 every native float part, 128 the fixed addresses,
+    /// 256 and 512 `DS_BUF_RUNS`; and past those eight, 1024: a store's write marks remember
+    /// the map word and page of the store before, `rdna::translate::mark_runs`; 2048: the words
+    /// about a program's resources are loaded once, at its start, `rdna::translate::info_once`). The fixed
+    /// addresses need `DS_FIXED_ADDRS=1` at the start;
+    /// the bit then says whether programs use them. A program is translated and compiled anew
+    /// the first time it is used under a set, and found again after.
+    #[inline]
+    pub fn tr_set() -> u32 {
+        get(TR_SET) as u32
+    }
+
+    /// Under video-memory pressure textures go after the short age whether or not system memory
+    /// has room for them (`Images::evict`). Not measured: it may only add reloads.
+    #[inline]
+    pub fn evict_short() -> bool {
+        get(EVICT_SHORT) != 0
+    }
+
+    /// A file read marks the textures over its bytes as written once they are there (1), not when
+    /// it begins (0; `track::HostWrite`). Marked at the beginning, a texture used meanwhile is
+    /// compared for nothing, and what the read brought is found by the scrubbing only, later.
+    #[inline]
+    pub fn read_mark_end() -> bool {
+        get(READ_MARK_END) != 0
+    }
 
     /// Whether textures past their use age by time below 30 flips a second (`images::evict_age`);
     /// 0: by flips alone (`EVICT_AGE`). Off until measured: in GTA VI the memory that eviction cannot
@@ -771,6 +862,32 @@ pub mod tune {
     #[inline]
     pub fn evict_by_time() -> bool {
         get(EVICT_BY_TIME) != 0
+    }
+
+    /// Compute programs of at least so many thousand SPIR-V words compile in the background at
+    /// their first use, their dispatches left out until then (as `async_particles`'s); 0: the
+    /// command processor waits. GTA VI's ray programs have 700,000-900,000 words, each 2-3 s of
+    /// compiling: a first play met 43 slow ones, and its command processors waited 54.8 s of 335
+    /// for compute pipelines (2026-12-19). What such a dispatch writes stays as it was meanwhile.
+    #[inline]
+    pub fn async_big() -> usize {
+        get(ASYNC_BIG) as usize * 1000
+    }
+
+    /// How many submissions of the main queue must be unfinished for `submit_hold` to hold jobs
+    /// back (`exec::hold_for_more`). 2: the next ones go to Vulkan as the GPU begins its last one.
+    /// In GTA VI 72 % of the holds ended so, and the GPU then stood still for 0.26 ms before a
+    /// submission it had been given 1-3 ms earlier, ~80 times a flip (36 us where it had been given
+    /// 3 ms or more earlier; v166p, v170p, 2026-12-19). More: it has one more waiting meanwhile.
+    #[inline]
+    pub fn submit_behind() -> usize {
+        (get(SUBMIT_BEHIND) as usize).clamp(2, 16)
+    }
+
+    /// What ray tests answer, live: 0 as `DS_BVH_MISS` says, 1 the scene's hits (rays on), 2
+    /// nothing hit in any program. Switching translates the programs that trace anew.
+    pub fn rays() -> u64 {
+        get(RAYS)
     }
 
     #[cfg(test)]
@@ -1002,7 +1119,17 @@ pub mod tune {
         assert_eq!(ALL[OPEN_GROW].name, "open_grow");
         assert_eq!(ALL[SEG_RESERVE].name, "seg_reserve");
         assert_eq!(ALL[COUNT_CAP].name, "count_cap");
+        assert_eq!(ALL[RAYS].name, "rays");
+        assert_eq!(ALL[SUBMIT_BEHIND].name, "submit_behind");
+        assert_eq!(ALL[ASYNC_BIG].name, "async_big");
+        assert_eq!(ALL[READ_MARK_END].name, "read_mark_end");
+        assert_eq!(ALL[EVICT_SHORT].name, "evict_short");
         assert_eq!(ALL[EVICT_BY_TIME].name, "evict_by_time");
+        assert_eq!(ALL[OWN_NARROW].name, "own_narrow");
+        assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
+        assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
+        assert_eq!(ALL[TR_SET].name, "tr_set");
+        assert_eq!(ALL[FEED_BY].name, "feed_by");
     }
 
     #[cfg(test)]
@@ -2961,6 +3088,7 @@ pub mod rundispatch;
 pub mod compile;
 pub mod pacing;
 pub mod pagetable;
+pub mod fixedva;
 pub mod defer;
 pub mod present;
 #[cfg(gpu_metal)]
@@ -4451,6 +4579,7 @@ pub fn profile_report() -> String {
     s.push_str(&cp::past_wait_status());
     s.push_str(&par::status());
     s.push_str(&images::memo_stats_line());
+    s.push_str(&exec::locked_binds_line());
     s.push_str(&exec::pre_window_line());
     if !exec::profiling_on() {
         // (With DS_PROFILE_GPU=1 the shader profile has them.)
@@ -4633,7 +4762,7 @@ pub fn status_ex(with_stacks: bool) -> String {
 "));
     }
     s.push_str(&format!(
-        "    gpu totals: {} submits, {} packets, {} draws ({} from {} multi-draw packets, {} of them with a GPU-written count; {} indexed indirect draws dropped, their arguments past the index buffer, {} drawn as they read later), {} dispatches ({} indirect skipped, their sizes absurd after their writers completed), {} EOP interrupts, {} flips, {} label waits latched (and {} by the label sampler, which saw {} values no CP wrote), {} passed on writes made after their submission, {} on counters past their value, {} passed on promises, {} CP reads waited for another queue{}\n",
+        "    gpu totals: {} submits, {} packets, {} draws ({} from {} multi-draw packets, {} of them with a GPU-written count; {} indexed indirect draws dropped, their arguments past the index buffer, {} drawn as they read later, {} empty ones dropped at once, {} of those drawing at the flip's end (DS_DROP_EMPTY_ARGS=check: read again, unmapped, over the cap {:?})), {} dispatches ({} indirect skipped, their sizes absurd after their writers completed), {} EOP interrupts, {} flips, {} label waits latched (and {} by the label sampler, which saw {} values no CP wrote), {} passed on writes made after their submission, {} on counters past their value, {} passed on promises, {} CP reads waited for another queue{}\n",
         SUBMITS.load(Ordering::Relaxed),
         cp::PACKETS.load(Ordering::Relaxed),
         cp::DRAWS.load(Ordering::Relaxed),
@@ -4642,6 +4771,9 @@ pub fn status_ex(with_stacks: bool) -> String {
         cp::MDI_COUNT_FROM_MEMORY.load(Ordering::Relaxed),
         cp::ARGS_BEYOND[0].load(Ordering::Relaxed),
         cp::ARGS_BEYOND[1].load(Ordering::Relaxed),
+        cp::ARGS_BEYOND[2].load(Ordering::Relaxed),
+        cp::ARGS_BEYOND[3].load(Ordering::Relaxed),
+        cp::DROP_CHECKS.each_ref().map(|c| c.load(Ordering::Relaxed)),
         cp::DISPATCHES.load(Ordering::Relaxed),
         cp::ABSURD_SKIPPED.load(Ordering::Relaxed),
         cp::EOP_INTERRUPTS.load(Ordering::Relaxed),
@@ -4674,6 +4806,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&snap_line());
     s.push_str(&pm4_census_line());
     s.push_str(&exec::status());
+    s.push_str(&exec::pool_chain_line());
     s.push_str(&pagetable::status());
     s.push_str(&dmempool::line());
     s.push_str(&segreserve::line());
@@ -4693,8 +4826,10 @@ pub fn status_ex(with_stacks: bool) -> String {
     }
     let capped = shaders::COUNT_CAPPED.load(Ordering::Relaxed);
     if capped != 0 {
-        s.push_str(&format!("    buffers whose count in memory was all ones, bound with 64 MiB (`tune count_cap`): {capped}\n"));
+        s.push_str(&format!("    buffers whose count from memory was past belief, bound with 64 MiB (`tune count_cap`): {capped}\n"));
     }
+    s.push_str(&exec::own_narrow_line());
+    s.push_str(&cp::cond_narrow_line());
     if odd != 0 {
         s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
     }

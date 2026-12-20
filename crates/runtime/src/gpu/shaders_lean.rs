@@ -554,7 +554,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         match r.kind {
             ResKind::Buffer => {
                 let mut v = Vsharp::decode(&w);
-                if v.num_records == u32::MAX {
+                if super::count_in_doubt(&v) {
                     v.num_records = super::believed_count(addr, &lp.plan, i, user, &v);
                 }
                 let (format, dst_sel) = if let Some(formatted) = r.runtime {
@@ -613,7 +613,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                         fail(resources, res_addrs);
                         return None;
                     };
-                    specs.push(ResSpec::Image { dim, class: translate::NumClass::Float, depth: true, order: 0 });
+                    let (dim, class) = if r.written { (dim, translate::NumClass::Float) } else { super::null_shape(lp.key, i, dim) };
+                    specs.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                     resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
                     continue;
                 }
@@ -1000,7 +1001,7 @@ fn join_items_in(addr: u64, lp: &LeanPlan, nodes: &[(Ptr, Node)], te: &TrEntry, 
         }
         if r.kind == ResKind::Buffer {
             let mut v = Vsharp::decode(&w);
-            if v.num_records == u32::MAX {
+            if super::count_in_doubt(&v) {
                 v.num_records = super::believed_count(addr, &lp.plan, i, &s.user[..], &v);
             }
             if lp.fmt_mask & (1 << i) != 0 {

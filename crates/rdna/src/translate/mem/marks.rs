@@ -72,6 +72,9 @@ pub(super) fn mark_dwords_once(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> 
             return mark_partitioned(tr, marks, w, m0, m1, n);
         }
         if tr.spec.marks_lean {
+            if let Some(last) = tr.mark_last {
+                return mark_runs(tr, marks, last, w, m0, (n > 1).then_some(m1));
+            }
             return mark_lean(tr, marks, w, m0, (n > 1).then_some(m1));
         }
         // Lanes whose words lie within four of the first active lane's
@@ -249,6 +252,74 @@ fn mark_lean(tr: &mut T, marks: Word, w: Word, m0: Word, m1: Option<Word>) -> R<
         let lo = e(tr.b.bitwise_and(u, None, w, k31))?;
         let next = e(tr.b.i_equal(b, None, lo, k31))?;
         tr.guarded(next, &mut |tr| touch_page(tr, marks, w1))
+    })
+}
+
+/// [`mark_lean`] with what the invocation knows of the map from its earlier stores
+/// ([`crate::translate::mark_runs`]; `last`: the map word it marked last, the bits it knows set
+/// there, and the page it last saw touched). `mark_lean` loads the map word and then the page's
+/// touched bit at every store and waits for each, where the title's store waits for nothing: a
+/// loop appending to a list ran five memory round trips an entry. A program's stores come in
+/// runs, the fields of one record or the entries of one list, so the word is mostly the one
+/// before: bits known set are left alone, others of that word are ORed in without a look (its
+/// page is touched), and only another word is loaded and its page looked at, unless that is the
+/// page before. The bits and pages are those `mark_lean` sets: what is known set was loaded or
+/// set by this invocation in this dispatch, and bits are cleared only by the write-back, between
+/// barriers.
+fn mark_runs(tr: &mut T, marks: Word, last: [Word; 3], w: Word, m0: Word, m1: Option<Word>) -> R<()> {
+    mark_run_word(tr, marks, last, w, m0)?;
+    let Some(m1) = m1 else { return Ok(()) };
+    let (u, b, z) = (tr.t.u32, tr.t.bool_, tr.u(0));
+    let spills = e(tr.b.i_not_equal(b, None, m1, z))?;
+    tr.guarded(spills, &mut |tr| {
+        let one = tr.u(1);
+        let w1 = e(tr.b.i_add(u, None, w, one))?;
+        mark_run_word(tr, marks, last, w1, m1)
+    })
+}
+
+/// One map word of [`mark_runs`]: `bits` into word `w`.
+fn mark_run_word(tr: &mut T, marks: Word, [last_w, last_bits, last_page]: [Word; 3], w: Word, bits: Word) -> R<()> {
+    let (u, b, z) = (tr.t.u32, tr.t.bool_, tr.u(0));
+    let lw = e(tr.b.load(u, None, last_w, None, []))?;
+    let lb = e(tr.b.load(u, None, last_bits, None, []))?;
+    let same = e(tr.b.i_equal(b, None, lw, w))?;
+    let other = e(tr.b.logical_not(b, None, same))?;
+    let known = e(tr.b.select(u, None, same, lb, z))?;
+    let unknown = e(tr.b.not(u, None, known))?;
+    let missing = e(tr.b.bitwise_and(u, None, bits, unknown))?;
+    // (A held page's word has no bits, `Spec::marks_held`: nothing stored or touched.)
+    let any = e(tr.b.i_not_equal(b, None, missing, z))?;
+    tr.guarded(any, &mut |tr| {
+        tr.guarded(same, &mut |tr| {
+            let p = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, w]))?;
+            let (scope, sem) = (tr.u(spirv::Scope::Device as u32), tr.u(0));
+            e(tr.b.atomic_or(u, None, p, scope, sem, missing))?;
+            let all = e(tr.b.bitwise_or(u, None, lb, bits))?;
+            ok(tr.b.store(last_bits, all, None, []))
+        })?;
+        tr.guarded(other, &mut |tr| {
+            let p = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, w]))?;
+            let cur = e(tr.b.load(u, None, p, None, []))?;
+            let set = e(tr.b.bitwise_and(u, None, cur, bits))?;
+            let short = e(tr.b.i_not_equal(b, None, set, bits))?;
+            tr.guarded(short, &mut |tr| {
+                let (scope, sem) = (tr.u(spirv::Scope::Device as u32), tr.u(0));
+                e(tr.b.atomic_or(u, None, p, scope, sem, bits))?;
+                Ok(())
+            })?;
+            let all = e(tr.b.bitwise_or(u, None, cur, bits))?;
+            ok(tr.b.store(last_w, w, None, []))?;
+            ok(tr.b.store(last_bits, all, None, []))?;
+            let five = tr.u(5);
+            let page = e(tr.b.shift_right_logical(u, None, w, five))?;
+            let lp = e(tr.b.load(u, None, last_page, None, []))?;
+            let new = e(tr.b.i_not_equal(b, None, lp, page))?;
+            tr.guarded(new, &mut |tr| {
+                touch_page(tr, marks, w)?;
+                ok(tr.b.store(last_page, page, None, []))
+            })
+        })
     })
 }
 

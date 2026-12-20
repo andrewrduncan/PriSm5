@@ -602,6 +602,9 @@ pub struct Plan {
     /// of a buffer's records (`Prov::Record`): the entries are those the records name, found by
     /// their offsets (`translate::pick_info_offset`), instead of the table's first ones.
     pub table_picks: HashMap<u32, BufLoad>,
+    /// What the offsets in the program's SGPR data are made of (`translate::DataLayout`), counted
+    /// when first asked for: the plan is not to change after that.
+    pub layout: std::sync::OnceLock<crate::translate::DataLayout>,
     /// Per resource: its descriptor dwords are consecutive words behind one
     /// pointer (read as one block).
     pub blocks: Vec<bool>,
@@ -1812,9 +1815,20 @@ fn avoidable(succ: &[Vec<usize>], b: usize) -> bool {
 /// mask is one SGPR. Then a compare into s13 leaves s14 (often half of a descriptor table pointer)
 /// alone. A program with no EXEC writes, or with both widths, keeps the pair (the safe reading:
 /// a value lost, never a stale one kept).
+///
+/// So does one with a compare whose mask goes to VCC_HI: half a register pair, which a wave64
+/// compare never names. GTA VI's program that takes the bounds of a mask image (image_load, then
+/// four image_atomic_umin) sets EXEC by v_cmpx alone, and its `v_cmp_le_u32 s3` counted as
+/// writing s4 too, the first word of the T# in s[4:11]: the dispatch was refused in every run.
 fn wave32_by_code(code: &[Inst]) -> bool {
     let (mut w32, mut w64) = (false, false);
     for ins in code {
+        let half = match ins.enc {
+            Enc::Vopc => ins.name().is_some_and(|n| !n.starts_with("v_cmpx_")) && ins.sdwa_sdst() == Some(crate::OP_VCC_HI),
+            Enc::Vop3 if crate::vop3_kind(ins.op) == crate::Vop3Kind::FromVopc => ins.name().is_some_and(|n| !n.starts_with("v_cmpx_")) && ins.vdst() == crate::OP_VCC_HI,
+            _ => false,
+        };
+        w32 |= half;
         if !matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk) {
             continue;
         }
@@ -3230,6 +3244,33 @@ mod tests {
         let w64 = crate::decode_program(&program(0xbe8a246a)).unwrap();
         assert_eq!(w64[0].name(), Some("s_and_saveexec_b64"));
         assert!(analyze(&w64, 4, 0).resources.iter().any(|r| r.runtime));
+    }
+
+    /// A compare into VCC_HI says wave32 as a 32-bit write of EXEC does: the compare into s3
+    /// before it leaves the T# in s[4:11] known. Without it the pair s[3:4] is written.
+    #[test]
+    fn a_compare_into_vcc_hi_says_wave32() {
+        // s_load_dwordx8 s4, s[0:1], 0x0; v_cmp_le_u32 s3, s2, v3 (sdwa);
+        // [v_cmp_le_u32 vcc_hi, s2, v3 (sdwa);] image_load v1, [v7], s[4:11] dim:1; s_endpgm
+        let program = |half: bool| {
+            let mut w = vec![0xf40c0100, 0xfa000000, 0x7d8606f9, 0x06868302];
+            if half {
+                w.extend([0x7d8606f9, 0x0686eb02]);
+            }
+            w.extend([0xf0000108, 0x00010107, 0xbf810000]);
+            crate::decode_program(&w).unwrap()
+        };
+        let code = program(true);
+        assert_eq!(code[1].sdwa_sdst(), Some(3));
+        assert_eq!(code[2].sdwa_sdst(), Some(crate::OP_VCC_HI));
+        assert!(wave32_by_code(&code));
+        let plan = analyze(&code, 32, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let img = plan.resources.iter().find(|r| r.kind == ResKind::Image).unwrap();
+        assert_eq!(img.dwords[0], Prov::Mem(Ptr::User(0), 0));
+        let code = program(false);
+        assert!(!wave32_by_code(&code));
+        assert!(!analyze(&code, 32, 0).errors.is_empty(), "wave64: s4 is half of the mask");
     }
 
     /// Opcode of `name` in one of the decoder's tables (test encoding).

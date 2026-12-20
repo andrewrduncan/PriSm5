@@ -34,6 +34,27 @@ pub static PACKETS: AtomicU64 = AtomicU64::new(0);
 pub static EOP_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 /// GPU completions waited for, by the PM4 opcode that required them.
 pub static SYNC_BY_OPCODE: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+/// COND_EXEC with `tune cond_narrow` and work of its queue outstanding: [its word written by
+/// none of it: no wait, waited for the work that writes the word].
+pub static COND_NARROW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// DMA_DATA the title orders after earlier GPU work (`Cp::gpu_dma`): fills with an immediate
+/// dword [recorded for the GPU, refused there: the CPU's after that work], then copies so.
+pub static DMA_ORDERED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Status line: `COND_NARROW` and `DMA_ORDERED`.
+pub fn cond_narrow_line() -> String {
+    let c = COND_NARROW.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let d = DMA_ORDERED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if c[0] + c[1] + d[0] + d[1] + d[2] + d[3] == 0 {
+        return String::new();
+    }
+    format!(
+        "    COND_EXEC with work outstanding (`tune cond_narrow`): {} read their word with no wait, {} waited for the work writing it; DMA_DATA ordered after GPU work: fills {} by the GPU, {} refused there (the CPU's, after that work), copies {} and {}\n",
+        c[0], c[1], d[0], d[1], d[2], d[3]
+    )
+}
 /// CP effects deferred until earlier GPU work completed, by opcode and why:
 /// [end of pipe, after a sync event, behind an earlier deferred effect].
 pub static DEFERRED_BY_OPCODE: [[AtomicU64; 3]; 256] = [const { [const { AtomicU64::new(0) }; 3] }; 256];
@@ -1346,6 +1367,8 @@ pub(crate) fn valid(a: u64, len: u64) -> bool {
 }
 
 /// Whether guest memory [a, a+len) is mapped and readable.
+/// (`#[track_caller]`: the memory table's lock waits it causes are counted by its caller, `memlock`.)
+#[track_caller]
 pub fn guest_readable(a: u64, len: u64) -> bool {
     valid(a, len) && crate::mem::readable(a, len)
 }
@@ -2129,8 +2152,38 @@ pub static QUIET_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub static MDI_DRAWS: AtomicU64 = AtomicU64::new(0);
 pub static MDI_COUNT_FROM_MEMORY: AtomicU64 = AtomicU64::new(0);
 /// Indexed indirect draws whose arguments ran past the bound index buffer
-/// (`Cp::checked_index_args`): [dropped, drawn as read again].
-pub static ARGS_BEYOND: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// (`Cp::checked_index_args`): [dropped, drawn as read again, dropped at once
+/// for drawing no index (`empty_index_args`), of those found to draw at the flip's end
+/// (`Cp::recheck_dropped`, `DS_DROP_EMPTY_ARGS=check`)].
+pub static ARGS_BEYOND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Empty records dropped at once in this flip, to be read again at its end (`check_empty_args`).
+static DROPPED: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+/// Of `Cp::recheck_dropped`: [records read again, gone unmapped by then, left out over the cap].
+pub static DROP_CHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// An indexed indirect draw record that draws no index (count 0), past its index buffer only by its
+/// first index: GTA's culling leaves records it emptied as [0, 1, 0x7fffffff, 0, 0] (io1:
+/// 2,926 of them, none ever read otherwise). Dropped at once: read again for 2 ms each, as
+/// records the GPU had not written yet are, they held the graphics CP ~5.9 s in one run.
+fn empty_index_args(w: &[u32; 5]) -> bool {
+    w[0] == 0
+}
+
+/// Whether such records are dropped at once (`DS_DROP_EMPTY_ARGS=0`: read again, as before). A
+/// record read before this frame's culling wrote it is last frame's (review R2-7): the switch
+/// tells such a lost draw from others in one run.
+fn drop_empty_args() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_DROP_EMPTY_ARGS").map_or(true, |v| v != "0"))
+}
+
+/// `DS_DROP_EMPTY_ARGS=check`: the dropped records are read again at the flip's end, after their
+/// writers completed (`Cp::recheck_dropped`); that wait is in this mode only.
+fn check_empty_args() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_DROP_EMPTY_ARGS").is_ok_and(|v| v == "check"))
+}
 
 fn promises_on() -> bool {
     super::tune::promises()
@@ -2400,6 +2453,28 @@ fn acb_op_end(opcode: u32, t: Option<(Instant, u64)>) {
     c[0].fetch_add(ns, Ordering::Relaxed);
     c[1].fetch_add(1, Ordering::Relaxed);
     c[2].fetch_add(waited, Ordering::Relaxed);
+}
+
+thread_local! {
+    /// This thread's time in packets by opcode since `packet_clock_reset` (timeline only).
+    static PACKET_NS: std::cell::RefCell<[u64; 256]> = const { std::cell::RefCell::new([0; 256]) };
+}
+
+/// Starts the open batch's packet clock (`Exec`, as a batch begins).
+pub(super) fn packet_clock_reset() {
+    PACKET_NS.with(|c| *c.borrow_mut() = [0; 256]);
+}
+
+/// The open batch's three costliest packet kinds, for a batch whose wall time the timeline names
+/// slow: compute queues' 1-command label batches took 5-14 ms on 0.03 ms of CPU with no span
+/// naming their block (GTA VI's cutscene, cw6, the graphics queue waiting on them meanwhile).
+pub(super) fn packet_clock_top() -> String {
+    PACKET_NS.with(|c| {
+        let c = c.borrow();
+        let mut v: Vec<(u64, usize)> = c.iter().enumerate().filter(|e| *e.1 >= 100_000).map(|(k, &ns)| (ns, k)).collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v.iter().take(3).map(|&(ns, k)| format!("{} {:.1} ms", op_name(k as u32), ns as f64 / 1e6)).collect::<Vec<_>>().join(", ")
+    })
 }
 
 fn op_name(opcode: u32) -> String {
@@ -2813,7 +2888,11 @@ fn long_wait(waiter: &str, a: u64, wide: bool, func: u32, mask: u64, reference: 
     // graphics CP's next n.
     static TRACE_Q: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     static TRACED_Q: AtomicU64 = AtomicU64::new(0);
-    let traced = (TRACE_Q.get_or_init(|| std::env::var("DS_TRACE_WAITS").ok()).as_deref() == Some(waiter) && TRACED_Q.fetch_add(1, Ordering::Relaxed) < 200) || (waiter == "gpu-gfx" && super::tune::take_trace_waits());
+    // (`DS_TRACE_WAITS_AFTER=<seconds>`: only from that time of the run on, the first 200 of a
+    // cutscene's waits rather than the boot's.)
+    static TRACE_AFTER: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let after = *TRACE_AFTER.get_or_init(|| std::env::var("DS_TRACE_WAITS_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0));
+    let traced = (TRACE_Q.get_or_init(|| std::env::var("DS_TRACE_WAITS").ok()).as_deref() == Some(waiter) && crate::log::elapsed_ms() >= after * 1000.0 && TRACED_Q.fetch_add(1, Ordering::Relaxed) < 200) || (waiter == "gpu-gfx" && super::tune::take_trace_waits());
     if traced || LONG_WAITS_LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
         let promise = match p {
             None => "none".to_string(),
@@ -2907,12 +2986,14 @@ enum DmaCopy {
     Cpu,
 }
 
-fn dma_copy(src: u64, dst: u64, bytes: u64, stepped: bool) -> DmaCopy {
+/// `odd` (`tune odd_copies`): a length that is no whole number of dwords is the GPU's too (its
+/// copies count in bytes; only the addresses must be dword ones, `Exec::gpu_cp_store`).
+fn dma_copy(src: u64, dst: u64, bytes: u64, stepped: bool, odd: bool) -> DmaCopy {
     if stepped {
         DmaCopy::Cpu
     } else if src == dst {
         DmaCopy::Nothing
-    } else if src.abs_diff(dst) < bytes || (src | dst | bytes) % 4 != 0 {
+    } else if src.abs_diff(dst) < bytes || (src | dst) % 4 != 0 || (bytes % 4 != 0 && !odd) {
         DmaCopy::Cpu
     } else {
         DmaCopy::Gpu
@@ -3156,7 +3237,7 @@ impl Cp {
     /// Packets recording into held batches does not execute: what it cannot
     /// do before the work it comes after is done (a flip, a display buffer
     /// still shown, CP effects other than label writes, branches on memory).
-    fn held_refuses(&self, opcode: u32, n: u64, p: &dyn Fn(u64) -> u32) -> Option<&'static str> {
+    fn held_refuses(&self, opcode: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Option<&'static str> {
         match opcode {
             op::NOP if n >= 2 && p(0) == DS_MAGIC => match p(1) {
                 pop::FLIP => Some("next flip"),
@@ -3167,10 +3248,21 @@ impl Cp {
             },
             op::DMA_DATA => Some("DMA_DATA"),
             op::COPY_DATA => Some("COPY_DATA"),
+            // (Past a run or a wait, a REWIND whose packets the CPU has already marked valid runs
+            // as at the main command processor: a synchronization scope ends, nothing waits. GTA
+            // VI's stretches past label waits ended at 248 of them in 25 s, 5 ms each, show4.
+            // `DS_HELD_REWIND=0`: every REWIND stops.)
+            op::REWIND if (self.past.is_some() || self.past_wait.is_some()) && held_rewind() && (p(0) & (1 << 31) != 0 || unsafe { rd32(at + 4) } & (1 << 31) != 0) => None,
             op::REWIND => Some("REWIND"),
             op::COND_EXEC => Some("COND_EXEC"),
             // (COND_INDIRECT_BUFFER, sceAgcCbBranch's form: a branch on memory, as `pop::BRANCH`.)
             op::INDIRECT_BUFFER if n >= 13 => Some("branch"),
+            // (Past a label wait at depth 1, a chained buffer is followed: it replaces the rest of
+            // the region, `Flow::Chain`, and a drop rewinds by buffer and region as across buffers,
+            // `past_wait_settle`. GTA VI's segments end in one: after REWINDs passed, 252 of 490
+            // stretches stopped there after 1.8 commands, rw1. Calls still stop. `DS_HELD_CHAIN=0`:
+            // every indirect buffer stops.)
+            op::INDIRECT_BUFFER if self.past_wait.is_some() && self.past.is_none() && self.depth == 1 && n >= 3 && p(2) & (1 << 20) != 0 && held_chain() => None,
             op::INDIRECT_BUFFER if self.past.is_some() || self.past_wait.is_some() => Some("indirect buffer"),
             _ => None,
         }
@@ -3844,9 +3936,9 @@ impl Cp {
     }
 
     /// A held run's chunk begins on this worker (`Exec::held_chunk_begin`).
-    pub fn held_chunk_begin(&mut self, writes: Arc<super::ranges::Ranges>, keys: Arc<HashMap<super::images::ImageKey, u8>>) {
+    pub fn held_chunk_begin(&mut self, writes: Arc<super::ranges::Ranges>, keys: Arc<HashMap<super::images::ImageKey, u8>>, fills: Arc<[(u64, u64)]>) {
         if let Some(e) = self.exec.as_mut() {
-            e.held_chunk_begin(writes, keys);
+            e.held_chunk_begin(writes, keys, fills);
         }
     }
 
@@ -4720,6 +4812,7 @@ impl Cp {
                 run.part_base = w.part;
                 run.held_writes = Arc::new(e.held_writes_now());
                 run.held_keys = Arc::new(e.held_note_keys());
+                run.held_fills = e.held_fill_blocks();
                 w.runs += 1;
             }
             let (share, part) = self.past_wait.as_deref().map_or((0, 0), |w| (w.share, w.part));
@@ -4897,6 +4990,20 @@ impl Cp {
         if unheld {
             return self.unheld_collect(&run, i, from, to, done, taken);
         }
+        // An earlier chunk of the run filled metadata this one names: recorded again here from its
+        // start (the registers are the chunk before's end), the rest of the run cancelled.
+        if done.held.as_deref().is_some_and(|h| self.exec.as_ref().is_some_and(|e| e.chunk_missed_fill(h, &run.held_fills))) {
+            note_why(&HELD_DROPS, "metadata an earlier chunk filled");
+            if let Some(w) = self.past_wait.as_deref_mut() {
+                w.segs.push(HeldSeg::Cp(marker));
+            }
+            if self.par.is_some() {
+                self.par_cancel();
+            } else {
+                self.held_cancelled();
+            }
+            return from;
+        }
         let failed = done.held.is_none();
         if let Some(w) = self.past_wait.as_deref_mut() {
             w.segs.push(HeldSeg::Cp(marker));
@@ -4948,6 +5055,8 @@ impl Cp {
             if let (Some(u), Some(e)) = (u, self.exec.as_mut()) {
                 verdict = if h.reads.iter().any(|&(a, n)| u.writes.overlaps(a, n)) {
                     Err("read what other queues wrote")
+                } else if super::exec::metas_filled(&h.metas, &u.writes) {
+                    Err("metadata other queues wrote, of no image known")
                 } else if !h.keys.is_empty() && super::images::any_pending() && {
                     let keys: Vec<super::images::ImageKey> = h.keys.iter().copied().collect();
                     super::images::with(|im| im.clears_pending(&keys) || im.overwrites_pending(&keys))
@@ -4970,6 +5079,9 @@ impl Cp {
             (Ok(_), Some(h)) => {
                 if !h.clears.is_empty() || !h.over.is_empty() {
                     super::images::with(|im| im.apply_held(&h.clears, &h.over));
+                }
+                if !h.fills.is_empty() {
+                    super::images::with(|im| im.apply_held_fills(&h.fills, &h.keys));
                 }
                 let seq = if h.batches > 0 { self.par_pool.get(done.worker).and_then(|w| w.with_cp(|c| c.submit_closed_first(h.batches))) } else { None };
                 if let (Some(s), Some(e)) = (seq, self.exec.as_mut()) {
@@ -5238,7 +5350,7 @@ impl Cp {
                 let op = (unsafe { rd32(at) } >> 8) & 0xFF;
                 // The packets from the wait to the stop (same buffer only).
                 let mut seq = Vec::new();
-                if w.sub == self.sub_index && w.buf == self.cur_buf && w.at < at && at - w.at < 4096 {
+                if w.sub == self.sub_index && w.buf == self.cur_buf && w.region == self.region && w.at < at && at - w.at < 4096 {
                     let mut c = w.at;
                     while c < at && seq.len() < 24 && valid(c, 4) {
                         let h = unsafe { rd32(c) };
@@ -5288,6 +5400,8 @@ impl Cp {
             Some("shutdown")
         } else if conflict {
             Some("read what other queues wrote")
+        } else if super::exec::metas_filled(e.held_metas(), &writes) {
+            Some("metadata other queues wrote, of no image known")
         } else if !e.held_keys().is_empty() && super::images::any_pending() && {
             let keys: Vec<super::images::ImageKey> = e.held_keys().iter().copied().collect();
             super::images::with(|im| im.clears_pending(&keys) || im.overwrites_pending(&keys))
@@ -5511,6 +5625,8 @@ impl Cp {
             Some("end state")
         } else if writes.overlaps_any(e.held_reads()) {
             Some("read the run's writes")
+        } else if super::exec::metas_filled(e.held_metas(), &writes) {
+            Some("metadata the run wrote, of no image known")
         } else if !e.held_keys().is_empty() && super::images::any_pending() && {
             let keys: Vec<super::images::ImageKey> = e.held_keys().iter().copied().collect();
             super::images::with(|im| im.clears_pending(&keys) || im.overwrites_pending(&keys))
@@ -6104,14 +6220,22 @@ impl Cp {
     /// A memory copy that would be deferred behind earlier GPU work, done by the GPU in order
     /// with it (`Exec::gpu_cp_copy`); false: take the CPU path. (`DS_GPU_DMA=0`: always.)
     fn gpu_cp_copy(&mut self, dst: u64, src: u64, bytes: u64) -> bool {
-        self.gpu_dma(dst, bytes, |e| e.gpu_cp_copy(dst, src, bytes))
+        self.gpu_dma(dst, bytes, |e| {
+            let ok = e.gpu_cp_copy(dst, src, bytes);
+            DMA_ORDERED[2 + !ok as usize].fetch_add(1, Ordering::Relaxed);
+            ok
+        })
     }
 
     /// A fill with the dword `v`, as `gpu_cp_copy`'s copies: an engine resets its transient
     /// targets' metadata so each frame, and the next work that touches them waited for the CPU to.
     fn gpu_cp_fill(&mut self, dst: u64, v: u32, bytes: u64) -> bool {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*OFF.get_or_init(|| std::env::var("DS_GPU_FILL").ok().as_deref() == Some("0")) && self.gpu_dma(dst, bytes, |e| e.gpu_cp_fill(dst, v, bytes))
+        !*OFF.get_or_init(|| std::env::var("DS_GPU_FILL").ok().as_deref() == Some("0")) && self.gpu_dma(dst, bytes, |e| {
+            let ok = e.gpu_cp_fill(dst, v, bytes);
+            DMA_ORDERED[!ok as usize].fetch_add(1, Ordering::Relaxed);
+            ok
+        })
     }
 
     /// `record`: the GPU's form of a write of [dst, dst + bytes), taken where the write would wait
@@ -6235,6 +6359,14 @@ impl Cp {
                 let k = (self.cur_opcode as usize).min(255);
                 let why = if end_of_pipe { 0 } else if self.fence_pending { 1 } else { 2 };
                 DEFERRED_BY_OPCODE[k][why].fetch_add(1, Ordering::Relaxed);
+                // (The first of each session past the menus: what the waits for "deferred CP
+                // writes" are behind, `Exec::submit_for`.)
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if let Some((a, n)) = write {
+                    if !end_of_pipe && super::FRAMES.load(Ordering::Relaxed) > 2500 && SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                        crate::info!("gpu[{}]: a CP write left to the CPU after earlier GPU work: packet {k:#x} at {:#x}, {a:#x}+{n:#x} ({})", self.name, self.cur_packet, ["end of pipe", "after a flush or acquire", "behind deferred effects"][why]);
+                    }
+                }
                 self.fence_pending = false;
                 let f = match write {
                     Some((a, n)) if super::tune::race_checks() => {
@@ -6747,9 +6879,52 @@ impl Cp {
     /// to 2 ms (the title's CPU filling it meanwhile: drawn as it then
     /// reads), else the draw is dropped (None). Both counted, the first 16 of
     /// each logged.
+    /// At a flip's end, with `DS_DROP_EMPTY_ARGS=check`: the empty records dropped in it read again
+    /// once the work writing them completed (`sync_reads`), counting those that now draw
+    /// (`ARGS_BEYOND[3]`). Each was read before this frame's culling wrote it, so its draw was lost
+    /// (review GH-37, GH-40). Zero over a long drive shows the drop at once is safe.
+    fn recheck_dropped(&mut self) {
+        if !check_empty_args() {
+            return;
+        }
+        let d: Vec<u64> = std::mem::take(&mut *DROPPED.lock());
+        if d.is_empty() {
+            return;
+        }
+        let reads: Vec<(u64, u64)> = d.iter().map(|&a| (a, 20)).collect();
+        self.sync_reads(&reads);
+        for a in d {
+            // (Its memory may have been unmapped since: Codex C42.)
+            if !guest_readable(a, 20) {
+                DROP_CHECKS[1].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            DROP_CHECKS[0].fetch_add(1, Ordering::Relaxed);
+            let n = unsafe { rd32(a) };
+            if n != 0 {
+                let k = ARGS_BEYOND[3].fetch_add(1, Ordering::Relaxed);
+                if k < 16 {
+                    crate::warn!("gpu[{}]: an empty indexed indirect record dropped at {a:#x} draws {n} indices at the flip: its draw was lost", self.name);
+                }
+            }
+        }
+    }
+
     fn checked_index_args(&self, a: u64, w: [u32; 5]) -> Option<[u32; 5]> {
         if !self.index_args_past(&w) {
             return Some(w);
+        }
+        if drop_empty_args() && empty_index_args(&w) {
+            ARGS_BEYOND[2].fetch_add(1, Ordering::Relaxed);
+            if check_empty_args() {
+                let mut d = DROPPED.lock();
+                if d.len() < 4096 {
+                    d.push(a);
+                } else {
+                    DROP_CHECKS[2].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return None;
         }
         super::exec::watch_note(|| format!("{} (a guarded draw record read: {w:?})", self.name), a, 20);
         super::exec::watch_dump(&format!("the guarded record at {a:#x}"));
@@ -7192,7 +7367,7 @@ impl Cp {
             if self.main_gfx && !self.compute && self.par.is_none() && op_census_on() {
                 let at = cur;
                 let p = |i: u64| f.rd(at + 4 * (1 + i));
-                op_census(opcode, self.depth, self.held_refuses(opcode, n, &p));
+                op_census(opcode, self.depth, self.held_refuses(opcode, cur, n, &p));
             }
             // (The packets between state: commands, and what orders them with its words.)
             if !is_state(opcode) && opcode != op::NOP && self.shape() {
@@ -7362,7 +7537,7 @@ impl Cp {
                 self.compile_ctx.set(Some((f.base, next, end)));
             }
             if self.held.is_some() {
-                if let Some(why) = self.held_refuses(opcode, n, &p) {
+                if let Some(why) = self.held_refuses(opcode, cur, n, &p) {
                     self.held_stop(why, cur);
                     // Past a run or a wait: the packet runs once what was
                     // recorded past it is settled.
@@ -7496,6 +7671,21 @@ impl Cp {
     pub(crate) fn packet_address(&self) -> u64 { self.cur_packet }
 
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+        // (Timeline only: the open batch's time by packet, `packet_clock_top`.)
+        // (Not an indirect buffer: its packets count themselves.)
+        let clock = (opcode != op::INDIRECT_BUFFER && super::timeline::on()).then(std::time::Instant::now);
+        let flow = self.packet_counted(opcode, h, at, n, p);
+        if let Some(t) = clock {
+            let ns = t.elapsed().as_nanos() as u64;
+            PACKET_NS.with(|c| {
+                let mut c = c.borrow_mut();
+                c[(opcode & 0xff) as usize] += ns;
+            });
+        }
+        flow
+    }
+
+    fn packet_counted(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
         let dispatch = matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT);
         let draw = matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
         // (`DS_MARKER_CENSUS`: the command's recording time under its pass's markers.)
@@ -8068,11 +8258,32 @@ impl Cp {
                 return flow;
             }
             op::COND_EXEC => {
-                self.sync();
                 let a = addr64(p(0), p(1));
-                // Another queue's unfinished batch may write it (queues run
-                // ahead on promises).
-                self.sync_reads(&[(a, 4)]);
+                // `tune cond_narrow`: the console's command processor reads the word when it
+                // reaches the packet and waits for no shader; what must be in memory here is
+                // what the stream wrote there before: this queue's CP writes, performed by the
+                // GPU in a batch or by the CPU after one, and any work of its own that binds
+                // the word for writing. All of them are in the executor's write logs by range,
+                // and `flush_if_writes` waits for those over the word (and for another queue's
+                // batch writing it), so the word read is the one the wait for all work found.
+                // The work that does not write it goes on. (GTA VI's system library sets such a
+                // word with DMA_DATA after a clear kernel and tests it ~500 commands later, once
+                // a flip: 4.8 ms waiting under the profiler, the card drained, 2026-12-19.)
+                // A CP write after this is still ordered after the work before (`fence_pending`
+                // stays). Not past a label wait: there `sync_reads` stops the stretch.
+                let busy = self.exec.as_ref().is_some_and(|e| e.busy());
+                if busy && super::tune::cond_narrow() && self.held.is_none() && self.past_wait.is_none() {
+                    let waited = self.exec.as_mut().is_some_and(|e| e.flush_if_writes(&[(a, 4)]));
+                    if waited {
+                        SYNC_BY_OPCODE[(self.cur_opcode as usize).min(255)].fetch_add(1, Ordering::Relaxed);
+                    }
+                    COND_NARROW[waited as usize].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.sync();
+                    // Another queue's unfinished batch may write it (queues run
+                    // ahead on promises).
+                    self.sync_reads(&[(a, 4)]);
+                }
                 let skip = p(3) & 0x3FFF;
                 // DS_TRACE_COND=1 (diagnosis): each COND_EXEC, its word and outcome.
                 static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -8566,7 +8777,7 @@ impl Cp {
             return;
         }
         let copy = matches!(src_sel, 0 | 3) && !sas;
-        if copy && dma_copy(src, dst, bytes, saic || daic) == DmaCopy::Nothing {
+        if copy && dma_copy(src, dst, bytes, saic || daic, false) == DmaCopy::Nothing {
             return;
         }
         let (name, at) = (self.name.clone(), self.cur_packet);
@@ -8625,7 +8836,7 @@ impl Cp {
                     crate::error!("gpu[{}]: DMA_DATA from {src:#x}+{bytes:#x} outside guest memory", self.name);
                     return;
                 }
-                if dma_copy(src, dst, bytes, saic || daic) == DmaCopy::Gpu && self.gpu_cp_copy(dst, src, bytes) {
+                if dma_copy(src, dst, bytes, saic || daic, super::tune::odd_copies()) == DmaCopy::Gpu && self.gpu_cp_copy(dst, src, bytes) {
                     return;
                 }
                 let seq = self.effect(
@@ -9254,6 +9465,7 @@ impl Cp {
                     }
                     Err(e) => crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})", self.name),
                 }
+                self.recheck_dropped();
                 let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
                 if super::capture::needs_boundary_sync(n) { self.sync(); }
                 note_flip_clock();
@@ -9293,6 +9505,7 @@ impl Cp {
                     let now: Vec<String> = (0..n.min(9) + 3).map(|k| at + 4 * k).filter(|&w| guest_readable(w, 4)).map(|w| format!("{:08x}", unsafe { rd32(w) })).collect();
                     crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({r:#x}); packet at {at:#x}: args {} (memory now: {}), submitted {} ms ago", self.name, words.join(" "), now.join(" "), self.submitted_at.map_or(0, |t| t.elapsed().as_millis()));
                 }
+                self.recheck_dropped();
                 let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
                 note_flip_clock();
                 super::capture::on_flip(n);
@@ -9485,6 +9698,25 @@ fn draw_index_reg(word: u32, i: u32) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
+    /// An emptied indexed indirect record (no index, its first index past the buffer: GTA's
+    /// culling) is dropped at once, counted apart; one that draws inside the buffer is drawn.
+    #[test]
+    fn an_empty_indexed_record_past_its_buffer_is_dropped_at_once() {
+        use std::sync::atomic::Ordering;
+        if !super::drop_empty_args() {
+            assert!(super::empty_index_args(&[0, 1, 0x7fff_ffff, 0, 0]));
+            return;
+        }
+        let mut cp = super::Cp::new("test-gfx", false);
+        cp.index_count = 717_312;
+        let before = super::ARGS_BEYOND[2].load(Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        assert_eq!(cp.checked_index_args(0, [0, 1, 0x7fff_ffff, 0, 0]), None);
+        assert!(super::ARGS_BEYOND[2].load(Ordering::Relaxed) > before, "counted as empty");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(cp.checked_index_args(0, [36, 1, 600, 0, 0]), Some([36, 1, 600, 0, 0]));
+    }
+
     /// A new queue's context holds the clear-state values: colour writes in normal mode
     /// (CB_COLOR_CONTROL 0x202) before any packet sets them.
     #[test]
@@ -9521,13 +9753,18 @@ mod tests {
     /// DMA_DATA copies the GPU may do: apart and in dwords; a copy onto itself does nothing.
     #[test]
     fn dma_copies() {
-        assert_eq!(dma_copy(0x1000, 0x1000, 0xd2c0, false), DmaCopy::Nothing);
-        assert_eq!(dma_copy(0x1000, 0x2000, 0x1000, false), DmaCopy::Gpu);
-        assert_eq!(dma_copy(0x2000, 0x1000, 0x1000, false), DmaCopy::Gpu);
-        assert_eq!(dma_copy(0x1000, 0x1ffc, 0x1000, false), DmaCopy::Cpu);
-        assert_eq!(dma_copy(0x1ffc, 0x1000, 0x1000, false), DmaCopy::Cpu);
-        assert_eq!(dma_copy(0x1000, 0x2000, 6, false), DmaCopy::Cpu);
-        assert_eq!(dma_copy(0x1000, 0x1000, 4, true), DmaCopy::Cpu);
+        assert_eq!(dma_copy(0x1000, 0x1000, 0xd2c0, false, false), DmaCopy::Nothing);
+        assert_eq!(dma_copy(0x1000, 0x2000, 0x1000, false, false), DmaCopy::Gpu);
+        assert_eq!(dma_copy(0x2000, 0x1000, 0x1000, false, false), DmaCopy::Gpu);
+        assert_eq!(dma_copy(0x1000, 0x1ffc, 0x1000, false, false), DmaCopy::Cpu);
+        assert_eq!(dma_copy(0x1ffc, 0x1000, 0x1000, false, false), DmaCopy::Cpu);
+        assert_eq!(dma_copy(0x1000, 0x2000, 6, false, false), DmaCopy::Cpu);
+        assert_eq!(dma_copy(0x1000, 0x1000, 4, true, false), DmaCopy::Cpu);
+        // (`tune odd_copies`: odd lengths between dword addresses.)
+        assert_eq!(dma_copy(0x1000, 0x3000, 0x1002, false, false), DmaCopy::Cpu);
+        assert_eq!(dma_copy(0x1000, 0x3000, 0x1002, false, true), DmaCopy::Gpu);
+        assert_eq!(dma_copy(0x1002, 0x3000, 0x1002, false, true), DmaCopy::Cpu);
+        assert_eq!(dma_copy(0x1000, 0x2000, 0x1002, false, true), DmaCopy::Cpu);
     }
 
 
@@ -9809,4 +10046,18 @@ fn float_mode_census(cp: &Cp, stage: &'static str, rsrc1: u32) {
     if SEEN.lock().get_or_insert_with(Default::default).insert(key) {
         crate::info!("float mode census: {stage} FLOAT_MODE {:#04x} DX10_CLAMP {} IEEE_MODE {} (RSRC1 {r:#010x})", key.1, key.2, key.3);
     }
+}
+
+/// A REWIND already marked valid passes in a stretch past a run or a wait (`Cp::held_refuses`;
+/// `DS_HELD_REWIND=0`: it stops the stretch, as before 2026-12-20).
+fn held_rewind() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HELD_REWIND").ok().as_deref() != Some("0"))
+}
+
+/// A chained indirect buffer is followed in a stretch past a label wait (`Cp::held_refuses`;
+/// `DS_HELD_CHAIN=0`: it stops the stretch, as before 2026-12-20).
+fn held_chain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HELD_CHAIN").ok().as_deref() != Some("0"))
 }

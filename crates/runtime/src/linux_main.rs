@@ -68,7 +68,8 @@ fn vmstat_line() -> Option<String> {
         get("compact_stall"), get("compact_daemon_migrate_scanned"), get("pgmigrate_success"), get("pgmigrate_fail"), get("thp_fault_alloc"), get("thp_collapse_alloc"), kb("MemFree:") / 1024, kb("MemAvailable:") / 1024))
 }
 
-/// The C heap, as without a global allocator, with the blocks `DS_HEAP_SITES` tracks noted.
+/// The host heap (`heap::linux`: glibc's, or mimalloc with `DS_ALLOC=mimalloc`), with the blocks
+/// `DS_HEAP_SITES` tracks noted.
 #[cfg(target_os = "linux")]
 struct Counted;
 
@@ -76,7 +77,7 @@ struct Counted;
 unsafe impl std::alloc::GlobalAlloc for Counted {
     #[inline]
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
-        let p = unsafe { std::alloc::System.alloc(l) };
+        let p = unsafe { crate::heap::linux::alloc(l) };
         if heapsites::tracked_at(p, l.size()) {
             heapsites::note_alloc(p, l.size());
         }
@@ -84,7 +85,7 @@ unsafe impl std::alloc::GlobalAlloc for Counted {
     }
     #[inline]
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
-        let p = unsafe { std::alloc::System.alloc_zeroed(l) };
+        let p = unsafe { crate::heap::linux::alloc_zeroed(l) };
         if heapsites::tracked_at(p, l.size()) {
             heapsites::note_alloc(p, l.size());
         }
@@ -95,14 +96,14 @@ unsafe impl std::alloc::GlobalAlloc for Counted {
         if heapsites::tracked_at(p, l.size()) {
             heapsites::note_free(p);
         }
-        unsafe { std::alloc::System.dealloc(p, l) }
+        unsafe { crate::heap::linux::dealloc(p, l) }
     }
     #[inline]
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
         if heapsites::tracked_at(p, l.size()) {
             heapsites::note_free(p);
         }
-        let q = unsafe { std::alloc::System.realloc(p, l, n) };
+        let q = unsafe { crate::heap::linux::realloc(p, l, n) };
         if heapsites::tracked_at(q, n) {
             heapsites::note_alloc(q, n);
         }
@@ -162,6 +163,7 @@ fn run() -> Result<(), String> {
     let mut run_dispatch: Option<PathBuf> = None;
     let mut conformance = false;
     let mut bvh_check = None;
+    let mut dispatch_bench = false;
     let mut prepare = None;
     let mut prepare_seconds = None;
     let mut prepare_stage = None;
@@ -186,6 +188,7 @@ fn run() -> Result<(), String> {
                 compile_bench = Some(v);
             }
             Some("--conformance") => conformance = true,
+            Some("--dispatch-bench") => dispatch_bench = true,
             Some("--bvh-check") => bvh_check = Some(args.next().and_then(|s| s.to_str().and_then(|s| s.parse::<u32>().ok())).filter(|&n| n > 0 && n <= 10_000).ok_or("--bvh-check needs 1..10000 rounds")?),
             Some("--run-dispatch") => run_dispatch = Some(PathBuf::from(args.next().ok_or("--run-dispatch needs a request directory")?)),
             Some("--prepare-shaders") => prepare = Some(args.next().and_then(|s| s.to_str().and_then(|s| s.parse::<u32>().ok())).filter(|&n| n > 0 && n <= 64).ok_or("--prepare-shaders needs 1..64 compiler threads")?),
@@ -268,8 +271,8 @@ fn run() -> Result<(), String> {
     if audio_check { audio::smoke_test()?; println!("SDL audio silence queue consumed"); return Ok(()); }
     if precompile.is_some() && (headless || load_only || relay) { return Err("--precompile-all requires the GPU and cannot be combined with --headless, --load-only or --relay-newgame".into()); }
     if compile_bench.is_some() && (headless || load_only || relay || precompile.is_some()) { return Err("--compile-bench requires the GPU and runs alone".into()); }
-    if (run_dispatch.is_some() || conformance || bvh_check.is_some()) && (headless || load_only || relay || precompile.is_some() || compile_bench.is_some()) { return Err("--run-dispatch, --conformance and --bvh-check require the GPU and run alone".into()); }
-    if precompile.is_some() || pb_check.is_some() || compile_bench.is_some() || run_dispatch.is_some() || conformance || bvh_check.is_some() { offscreen = true; }
+    if (run_dispatch.is_some() || conformance || bvh_check.is_some() || dispatch_bench) && (headless || load_only || relay || precompile.is_some() || compile_bench.is_some()) { return Err("--run-dispatch, --conformance, --bvh-check and --dispatch-bench require the GPU and run alone".into()); }
+    if precompile.is_some() || pb_check.is_some() || compile_bench.is_some() || run_dispatch.is_some() || conformance || bvh_check.is_some() || dispatch_bench { offscreen = true; }
     if offscreen && headless { return Err("--offscreen and --headless are mutually exclusive".into()); }
     if offscreen { unsafe { std::env::set_var("DS_LINUX_HIDDEN", "1"); } }
     if relay {
@@ -364,6 +367,12 @@ fn run() -> Result<(), String> {
     info!("decrypted eboot SHA-256 {hash}; tested fingerprint match {}", game.profile.is_some_and(|p| hash == p.tested_eboot));
     cpucheck::check();
     mem::reserve_guest_range()?;
+    // (Linux's own host heap; macOS keeps the system's, GH-39.)
+    #[cfg(target_os = "linux")]
+    {
+        crate::heap::linux::start_after_reserve();
+        info!("host heap: {}", crate::heap::linux::name());
+    }
     // (Spans of the guest range the host refused, macOS's own reservation: entered as taken.)
     mem::note_host_holes();
     gpu::resident::init_linux_faults();
@@ -392,9 +401,12 @@ fn run() -> Result<(), String> {
     if pb_check.as_deref() == Some("probe") { gpu::pcache::set_read_only(); }
     gpu::pcache::set_dir(shaders.join("pipelines"));
     gpu::trcache::set_dir(shaders.join("translations"));
+    gpu::fixedva::set_dir(shaders.clone());
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     crate::native::set_cache_dir(shaders.join("code").join(&game.id));
     gpu::precompile::set_store(shaders.join("shader-specs.txt"));
+    gpu::precompile::translate_ahead();
+    gpu::precompile::pipelines_ahead();
     gpu::capture::init_from_env();
     info!("Linux whole-run recording: {}", gpu::par::whole_run());
     info!("Linux recording quick wins: tsc={} static_bind={}", gpu::record_opts::tsc(), gpu::record_opts::static_bind());
@@ -438,6 +450,14 @@ fn run() -> Result<(), String> {
     }
     if conformance {
         shutdown(gpu::rundispatch::conformance());
+    }
+    #[cfg(gpu_vulkan)]
+    if dispatch_bench {
+        shutdown(gpu::dispbench::run());
+    }
+    #[cfg(not(gpu_vulkan))]
+    if dispatch_bench {
+        return Err("--dispatch-bench needs the Vulkan build".into());
     }
     if let Some(rounds) = bvh_check {
         shutdown(gpu::rundispatch::bvh_check(rounds));

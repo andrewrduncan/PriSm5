@@ -72,6 +72,7 @@ mod vgdiag;
 mod cullread;
 mod cpudraw;
 mod titlemem;
+mod gtasize;
 mod gtaslots;
 mod gtawatch;
 mod textbox;

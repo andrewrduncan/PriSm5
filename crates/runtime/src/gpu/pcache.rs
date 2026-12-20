@@ -517,6 +517,13 @@ pub fn set_dir(dir: PathBuf) {
         if bins {
             prune(&bin, "pb", BIN_BUDGET);
             prune_shared(&bin, std::time::SystemTime::now());
+            // The binaries the last sessions used, read ahead: a pipeline made from them read its
+            // file cold at 14.2 ms on average in GTA VI's first cutscenes (fb1).
+            // `DS_PB_WARM_MIB=<n>` (default 1024; 0: none).
+            let mib = std::env::var("DS_PB_WARM_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1024);
+            if mib > 0 {
+                super::trcache::read_ahead("pipeline binaries", &bin, &["pb"], mib << 20);
+            }
         }
     });
 }
@@ -1468,7 +1475,7 @@ pub fn create_with_mode(kind: char, key: u64, fp: u64, mode: CreateMode, create:
         let t = std::time::Instant::now();
         let from_variant = |reason: &str| -> Option<Vec<super::vk::pbin::Part>> {
             let v = variant.as_ref()?;
-            let b = std::fs::read(v).ok()?;
+            let b = super::trcache::read_file(v).ok()?;
             let d = decode_pb(&b, &pb.global, fp);
             if d.is_none() && reason == "other_code_or_contract" {
                 // (Damaged or older than the driver: made again below.)
@@ -1476,7 +1483,7 @@ pub fn create_with_mode(kind: char, key: u64, fp: u64, mode: CreateMode, create:
             }
             d
         };
-        let stored = match std::fs::read(p) {
+        let stored = match super::trcache::read_file(p) {
             Ok(b) => {
                 let mut decoded = decode_pb(&b, &pb.global, fp);
                 if decoded.is_none() && pb_rejection(&b, &pb.global, fp) == "other_code_or_contract" {

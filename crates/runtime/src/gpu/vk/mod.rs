@@ -9,6 +9,7 @@ pub mod framewatch;
 pub mod pbin;
 pub mod present;
 pub mod sharpen;
+pub mod gdeflate;
 /// (The window is the backend's neutral `gpu::window`; Vulkan code still names it here.)
 pub use super::window;
 
@@ -640,7 +641,7 @@ fn init_inner() -> Result<(), String> {
             None
         };
         // A compute-only family (ordered async compute).
-        let compute_family = if async_compute_boot() {
+        let compute_family = if async_compute_boot() || gdeflate::requested() {
             instance
                 .get_physical_device_queue_family_properties(pdev)
                 .iter()
@@ -660,8 +661,9 @@ fn init_inner() -> Result<(), String> {
         if let Some(f) = copy_family {
             qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio));
         }
+        let compute_prio = [if async_compute_boot() { 1.0f32 } else { 0.25f32 }];
         if let Some(f) = compute_family {
-            qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio));
+            qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&compute_prio));
         }
         let host_import = instance
             .enumerate_device_extension_properties(pdev)
@@ -1252,7 +1254,10 @@ fn init_inner() -> Result<(), String> {
         // 64-bit buffer atomics (`rdna::translate::buffer_int64_atomics`); DS_BUFFER_INT64=0 keeps
         // them off.
         let buffer64 = f12_supported.shader_buffer_int64_atomics != 0 && std::env::var("DS_BUFFER_INT64").ok().as_deref() != Some("0");
-        let mut f12 = f12.shader_buffer_int64_atomics(buffer64);
+        // (Asked for only where wanted: the features are part of the driver binaries' key.)
+        let replay = device_addresses && f12_supported.buffer_device_address_capture_replay != 0 && crate::gpu::fixedva::wanted();
+        crate::gpu::fixedva::set_replay(replay);
+        let mut f12 = f12.shader_buffer_int64_atomics(buffer64).buffer_device_address_capture_replay(replay);
         rdna::translate::set_buffer_int64_atomics(buffer64);
         crate::info!("64-bit buffer atomics: {buffer64}");
         // 16-bit float results convert on the device (`rdna::translate::set_native_f16`).
@@ -1514,8 +1519,8 @@ fn init_inner() -> Result<(), String> {
         let g_progress = if compute.is_some() { timeline()? } else { vk::Semaphore::null() };
         if let Some(c) = &compute {
             crate::info!("Vulkan: compute queue in family {} (ordered async compute: the compute queues' batches beside the main queue)", c.family);
-        } else if async_compute_boot() {
-            crate::warn!("Vulkan: no compute-only queue family: ordered async compute off");
+        } else if async_compute_boot() || gdeflate::requested() {
+            crate::warn!("Vulkan: no compute-only queue family: async compute and GPU decompression unavailable");
         }
         let mut families = vec![qf];
         for f in [copy_family, compute_family].into_iter().flatten() {
@@ -3131,6 +3136,63 @@ impl Ctx {
                 Ok(m) => m,
                 Err(e) => {
                     self.note_alloc_fail(ty, req.size);
+                    self.device.destroy_buffer(buf, None);
+                    return Err(format!("vkAllocateMemory({}): {e}", req.size));
+                }
+            };
+            track_mem(mem, None, std::panic::Location::caller(), req.size, self.is_local(ty));
+            if let Err(e) = self.device.bind_buffer_memory(buf, mem, 0) {
+                self.device.destroy_buffer(buf, None);
+                self.device.free_tracked(mem, None);
+                return Err(format!("bind buffer: {e}"));
+            }
+            let va = self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
+            Ok((buf, mem, va))
+        }
+    }
+
+    /// A device-local buffer with a GPU address, at the opaque addresses `slot` had before
+    /// ([`crate::gpu::fixedva`]); where the driver refuses those, at any, kept for the next session.
+    #[track_caller]
+    pub fn device_buffer_fixed(&self, slot: crate::gpu::fixedva::Slot, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
+        use crate::gpu::fixedva;
+        let want = fixedva::want(slot);
+        let r = self.device_buffer_at(size, usage, want).or_else(|e| {
+            if want == (0, 0) {
+                return Err(e);
+            }
+            crate::warn!("gpu: {slot:?} not at its kept address: {e}");
+            self.device_buffer_at(size, usage, (0, 0))
+        });
+        let (buf, mem, va) = r?;
+        let at = unsafe {
+            (
+                self.device.get_device_memory_opaque_capture_address(&vk::DeviceMemoryOpaqueCaptureAddressInfo::default().memory(mem)),
+                self.device.get_buffer_opaque_capture_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)),
+            )
+        };
+        fixedva::got(slot, at);
+        Ok((buf, mem, va))
+    }
+
+    /// A device-local addressed buffer, its memory and itself at opaque addresses (0: any).
+    #[track_caller]
+    fn device_buffer_at(&self, size: u64, usage: vk::BufferUsageFlags, (mem_at, buf_at): crate::gpu::fixedva::Opaque) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
+        unsafe {
+            let mut at = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(buf_at);
+            let bi = vk::BufferCreateInfo::default().size(size).usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS).flags(vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY).push_next(&mut at);
+            let buf = self.device.create_buffer(&self.shared(bi), None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            let req = self.device.get_buffer_memory_requirements(buf);
+            let Some(ty) = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
+                self.device.destroy_buffer(buf, None);
+                return Err("no suitable memory type".into());
+            };
+            let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS | vk::MemoryAllocateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY);
+            let mut at = vk::MemoryOpaqueCaptureAddressAllocateInfo::default().opaque_capture_address(mem_at);
+            let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut fl).push_next(&mut at);
+            let mem = match timed_alloc(&self.device, &ai) {
+                Ok(m) => m,
+                Err(e) => {
                     self.device.destroy_buffer(buf, None);
                     return Err(format!("vkAllocateMemory({}): {e}", req.size));
                 }

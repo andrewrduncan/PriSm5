@@ -2706,7 +2706,7 @@ fn lean_now() -> bool {
 /// translations by address).
 fn tmpl_key(spec: &Spec) -> u64 {
     static BY_ADDRESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *BY_ADDRESS.get_or_init(|| std::env::var_os("DS_WAVEMASK").is_some() || std::env::var_os("DS_LOCKSTEP_OFF").is_some()) {
+    if *BY_ADDRESS.get_or_init(|| std::env::var_os("DS_WAVEMASK").is_some() || std::env::var_os("DS_LOCKSTEP_OFF").is_some() || std::env::var_os("DS_TR_PICK").is_some()) {
         return 0;
     }
     let mut s = spec.clone();
@@ -2718,6 +2718,11 @@ fn tmpl_key(spec: &Spec) -> u64 {
     // switch of `rt_hw` would keep the translation it had.)
     if bvh_hw() {
         h.write_u32(0x4256_4857);
+    }
+    // (And `rays` likewise.)
+    match super::tune::rays() {
+        0 => {}
+        v => h.write_u32(0x5241_5900 | (v != 1) as u32),
     }
     h.finish() | 1
 }
@@ -2865,7 +2870,12 @@ static FMT_PENDING: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex
 /// A list of program addresses in hex (`DS_BVH_MISS=1071ddd200,1071e2b800`) does so for those
 /// alone: the rays that light the scene go on while the dearest passes are off. With every ray
 /// missing, GTA's surfaces get no bounced light: rooms and faces out of the sun are black.
+/// `tune rays` 1 / 2 overrides it live, to compare one view with rays and without.
 fn bvh_miss(addr: u64) -> bool {
+    match super::tune::rays() {
+        0 => {}
+        v => return v != 1,
+    }
     static MISS: std::sync::OnceLock<BvhMiss> = std::sync::OnceLock::new();
     match MISS.get_or_init(|| BvhMiss::parse(&std::env::var("DS_BVH_MISS").unwrap_or_default())) {
         BvhMiss::All => true,
@@ -3535,6 +3545,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
+        tr_set: tr_set_in_force(),
         sg_waves: false,
         sg_appends: false,
         known_active: true,
@@ -3745,7 +3756,9 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     spec.sg_appends = append_program(code_hash) && !plain_modes();
     // Where the device's subgroups can be a program's waves, programs that would need lockstep
     // run each wave as one (the translator decides per program).
-    spec.wave_sg64 = spec.stage == rdna::translate::Stage::Compute && crate::gpu::hal::translation().wave64_compute;
+    // (A primitive shader made a mesh stage is a compute translation: the same, for its wrapped lane
+    // reads alone, review C34; `rdna::translate::translate`.)
+    spec.wave_sg64 = (spec.stage == rdna::translate::Stage::Compute || spec.ngg_mesh) && crate::gpu::hal::translation().wave64_compute;
     spec.bvh_hw = !spec.bvh_miss && bvh_hw() && known_to_trace(code_hash);
 }
 
@@ -4003,6 +4016,41 @@ fn marks_part_wanted() -> bool {
 /// with C4; `DS_C5=0` off, a spec field, so translations are keyed apart).
 fn marks_held_wanted() -> bool {
     marks_wanted() && super::fe2::c5_wanted()
+}
+
+/// The translation switches specs are made with (`tune tr_set`, `Spec::tr_set`): what was asked
+/// for less what the session cannot give. Without fixed addresses (no `DS_FIXED_ADDRS=1` at the
+/// start, or the device offers none) their bit goes and with it scalar reads', which without them
+/// spill registers by the thousand. Each new pair is logged once, so a comparison's log says what
+/// its two sides were.
+fn tr_set_in_force() -> u32 {
+    use rdna::translate::tr_set as bit;
+    let asked = super::tune::tr_set();
+    let mut set = asked;
+    if set & bit::GIVEN == 0 {
+        return 0;
+    }
+    if !rdna::translate::has_fixed_addresses() {
+        set &= !(bit::FIXED_ADDRS | bit::SCALAR_READS);
+    }
+    // (Scalar reads are of fixed addresses: without that bit in the set the translator leaves
+    // them off, `rdna::translate::scalar_reads`.)
+    if set & bit::FIXED_ADDRS == 0 {
+        set &= !bit::SCALAR_READS;
+    }
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let pair = (asked as u64) << 32 | set as u64;
+    if SAID.swap(pair, std::sync::atomic::Ordering::Relaxed) != pair {
+        let floats = if rdna::translate::native_float_session() == 0 {
+            "no native float parts in this session"
+        } else if set & bit::NATIVE_FLOAT != 0 {
+            "all native float parts"
+        } else {
+            "the default native float parts"
+        };
+        crate::info!("translation set: tr_set {asked} asked for, {set} in force ({floats}{})", if set != asked { "; fixed addresses, and scalar reads without them, are off" } else { "" });
+    }
+    set
 }
 
 /// Each lane marks for itself (`Spec::marks_lean`, `tune marks_lean`).
@@ -4332,6 +4380,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
+        tr_set: tr_set_in_force(),
         sg_waves: false,
         sg_appends: false,
         known_active: true,
@@ -4782,6 +4831,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
+        tr_set: tr_set_in_force(),
         sg_waves: false,
         sg_appends: false,
         known_active: true,
@@ -4817,6 +4867,9 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
     // device has them, a workgroup of the console's subgroup with its LDS (`Spec::ngg_mesh`).
     if crate::gpu::hal::caps().mesh_shader && !NO_MESH.with(|c| c.get()) && rdna::translate::mesh::makes_primitives(insts) && mesh_wanted(addr, insts.len()) {
         spec.ngg_mesh = true;
+        // (Its wrapped lane reads in subgroups of 64 where the device gives a mesh stage them, as a
+        // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.)
+        spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
         spec.cs_rsrc2 = rdna::translate::mesh::ngg_rsrc2(rsrc2);
         spec.batched = false;
         spec.addresses = false;
@@ -5624,10 +5677,51 @@ fn open_records(addr: u64, plan: &Plan, i: usize, user: &[u32], stride: u32) -> 
     n
 }
 
-/// V#s bound with `OPEN_MOST` because their count, a word of memory, was all ones (status).
+/// V#s bound with `OPEN_MOST` because their count, from a word of memory, was past belief (status).
 pub(crate) static COUNT_CAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The records of a V# (resource `i`) with a count of all ones: `OPEN_MOST`'s worth where the
+/// From this length on a V#'s count is looked at (`count_in_doubt`).
+const COUNT_LOOK: u64 = 256 << 20;
+/// No buffer whose V# a program builds itself is believed to be this long, whatever is mapped.
+const COUNT_MOST: u64 = 1 << 30;
+
+/// Whether `v` is so long that its count is looked at (`believed_count`). GTA VI's copy of a tree
+/// takes its records from the header, (size - 0x100) / 16: of a header not written yet that is
+/// 4 GiB less 256 bytes, and the mirror backed 2.1 GB of video memory for two such dispatches,
+/// 0.4 s of one frame (v163k, v165h1, 2026-12-19).
+#[inline]
+pub(super) fn count_in_doubt(v: &Vsharp) -> bool {
+    v.num_records as u64 * v.stride as u64 > COUNT_LOOK
+}
+
+/// Whether a buffer of `len` bytes from `base` can be one, `end` where the memory mapped
+/// from its base on ends (looked for up to its own end): a real one lies inside its memory. (A header may hold any other word too: one
+/// of those two dispatches named 2 GB, all of it mapped.)
+fn length_possible(base: u64, len: u64, end: u64) -> bool {
+    len < COUNT_MOST && base.saturating_add(len) <= end
+}
+
+#[cfg(test)]
+#[test]
+fn lengths_past_belief_are_looked_at() {
+    let v = |num_records: u32, stride: u32| {
+        let v = Vsharp::decode(&[0, stride << 16, num_records, 0]);
+        assert_eq!((v.num_records, v.stride as u32), (num_records, stride));
+        count_in_doubt(&v)
+    };
+    let tree = |size: u32| size.wrapping_sub(0x100) >> 4;
+    assert!(v(tree(0), 16), "a header not written yet");
+    assert!(!v(tree(6 << 20), 16) && !v(tree(200 << 20), 16));
+    assert!(v(u32::MAX, 1) && v(u32::MAX, 88));
+    assert!(!v(u32::MAX, 0), "a raw buffer's bytes: as before");
+    let (base, end) = (0x10_9697_7000, 0x11_53a0_0000);
+    assert!(length_possible(base, 300 << 20, end), "a large pool inside its memory keeps its length");
+    assert!(!length_possible(base, 300 << 20, base + (299 << 20)), "past its memory");
+    assert!(!length_possible(base, 0x7f81_0000, end), "2 GB of another word");
+    assert!(!length_possible(base, 300 << 20, base));
+}
+
+/// The records of a V# (resource `i`) with a count in doubt: `OPEN_MOST`'s worth where the
 /// program built the V# and took the count from memory, else as it is. GTA VI's ray tracing library
 /// makes V#s whose stride it knows and whose count stands in a tree's header: with all ones there,
 /// each reached to the end of the mapping, and the mirror backed 2 GB of video memory for it, again
@@ -5639,6 +5733,10 @@ fn believed_count(addr: u64, plan: &Plan, i: usize, user: &[u32], v: &Vsharp) ->
     let whole = plan.blocks.get(i).copied().unwrap_or(false);
     let Some(count) = plan.resources[i].dwords.get(2).filter(|p| !whole && from_memory(p)) else { return v.num_records };
     if v.stride == 0 || !super::tune::count_cap() {
+        return v.num_records;
+    }
+    let len = v.num_records as u64 * v.stride as u64;
+    if len < COUNT_MOST && length_possible(v.base, len, crate::mem::readable_to(v.base, v.base.saturating_add(len))) {
         return v.num_records;
     }
     let nth = COUNT_CAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5662,9 +5760,10 @@ fn believed_count(addr: u64, plan: &Plan, i: usize, user: &[u32], v: &Vsharp) ->
             return (OPEN_MOST / v.stride as u64) as u32;
         }
         crate::info!(
-            "shaders: program {addr:#x} resource {i} at {:#x}, stride {}: its count in memory is all ones (read again: {now:x?}, from {:x?}; {}): bound with {} MiB",
+            "shaders: program {addr:#x} resource {i} at {:#x}, stride {}: its count from memory is {:#x}, past belief (read again: {now:x?}, from {:x?}; {}): bound with {} MiB",
             v.base,
             v.stride,
+            v.num_records,
             rd.reads.last(),
             busy.map_or("no submitted batch writes it, one being recorded may".to_string(), |s| format!("batch {s} still writes it")),
             OPEN_MOST >> 20
@@ -5844,7 +5943,11 @@ fn shapes_no_instruction_means() {
 /// The dimension the image instructions of resource `r` address (their DIM field), for an image
 /// table that has no T# to take it from.
 fn table_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
-    let dim = insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).find(|i| plan.inst_res.get(&i.pc).is_some_and(|&(x, _)| x == r)).map(|i| i.mimg_dim());
+    inst_dim(insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).find(|i| plan.inst_res.get(&i.pc).is_some_and(|&(x, _)| x == r)).map(|i| i.mimg_dim()))
+}
+
+/// The dimension of an image instruction's DIM field (None: no instruction).
+fn inst_dim(dim: Option<u32>) -> ImageDim {
     match dim {
         Some(0) => ImageDim::D1,
         Some(2) => ImageDim::D3,
@@ -5998,10 +6101,130 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
     )
 }
 
+/// The shape a texture slot is declared with: dimension and number class.
+type Shape = (ImageDim, NumClass);
+
+/// The shapes of the textures programs were translated for, by (plan key, resource), where it is
+/// not the one a slot without a texture has by itself (its instructions' dimension, Float): the
+/// first met, in any run (`precompile::keep_shape`).
+static SHAPES: Mutex<Option<HashMap<(u64, usize), Shape>>> = Mutex::new(None);
+/// Raised after each entry added to `SHAPES`: threads look in a copy of their own, made again when
+/// it moved (most draws have empty slots, and one lock would be all recording threads').
+static SHAPES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether an empty slot keeps the dimension too (`DS_NULL_SHAPE=0`: the class alone).
+fn null_shape_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NULL_SHAPE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// What an empty slot whose instructions address `inst` is to keep of a texture of shape `had`;
+/// None: nothing but what it has by itself. The dimension only where the empty view is bound as
+/// any other (not cubes, read by faces, nor `D3OrD2`, two variables picked by the T#'s type).
+fn kept_shape(inst: ImageDim, had: Shape, dims: bool) -> Option<Shape> {
+    use ImageDim::*;
+    let dim = if dims && matches!(had.0, D1 | D2 | D3 | D1Array | D2Array) && !matches!(inst, Cube | CubeArray) { had.0 } else { inst };
+    Some((dim, had.1)).filter(|k| *k != (inst, NumClass::Float))
+}
+
+/// The choices of earlier runs (`precompile::stored_shapes`), before the first is asked or made.
+/// (Not with the class alone, `DS_NULL_SHAPE=0`: theirs have dimensions.)
+fn load_shapes() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        let m = if null_shape_on() { super::precompile::stored_shapes() } else { HashMap::new() };
+        if !m.is_empty() {
+            *SHAPES.lock() = Some(m);
+            SHAPES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    });
+}
+
+fn note_shape(plan_key: u64, r: usize, shape: Shape) {
+    load_shapes();
+    let mut g = SHAPES.lock();
+    if let std::collections::hash_map::Entry::Vacant(v) = g.get_or_insert_with(HashMap::new).entry((plan_key, r)) {
+        v.insert(shape);
+        if null_shape_on() {
+            super::precompile::keep_shape(plan_key, r, shape);
+        }
+        SHAPES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn note_shapes(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, spec: &Spec) {
+    // (Each resource's first image instruction, as `table_dim` takes it, in one pass.)
+    let mut dims: HashMap<usize, ImageDim> = HashMap::new();
+    for i in insts.iter().filter(|i| i.enc == rdna::Enc::Mimg) {
+        if let Some(&(r, _)) = plan.inst_res.get(&i.pc) {
+            dims.entry(r).or_insert_with(|| inst_dim(Some(i.mimg_dim())));
+        }
+    }
+    for (i, (r, s)) in plan.resources.iter().zip(&spec.resources).enumerate() {
+        if let (ResKind::Image, false, ResSpec::Image { dim, class, .. }) = (r.kind, r.written, s) {
+            let inst = dims.get(&i).copied().unwrap_or(inst_dim(None));
+            if let Some(k) = kept_shape(inst, (*dim, *class), null_shape_on()) {
+                note_shape(plan_key, i, k);
+            }
+        }
+    }
+}
+
+/// The shape a read image without a texture is declared with, its instructions addressing `inst`:
+/// that of the texture the program had there before, as any reads 0 from none. (Float always, GTA
+/// VI's ray programs of 900,000 words were made twice, for one slot that was Uint at first and
+/// Float later (its texture gone, it seems; not seen itself). 84 programs were made again in a first
+/// start's load, 225 s of compiling: 20261219-044903. The dimension since 2026-12-19: after 50
+/// minutes of play its 316 programs of 10,000 words or more had 1,307 variants, 2D against 1D, 3D or
+/// 2D array in ~250 slots; by the stored keys 842 with the class kept, 650 with both.)
+fn null_shape(plan_key: u64, r: usize, inst: ImageDim) -> Shape {
+    thread_local! {
+        static MINE: std::cell::RefCell<(u64, HashMap<(u64, usize), Shape>)> = std::cell::RefCell::new((0, HashMap::new()));
+    }
+    let mut now = SHAPES_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if now == 0 {
+        load_shapes();
+        now = SHAPES_GEN.load(std::sync::atomic::Ordering::Acquire);
+    }
+    if now == 0 {
+        return (inst, NumClass::Float);
+    }
+    MINE.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.0 != now {
+            *m = (now, SHAPES.lock().clone().unwrap_or_default());
+        }
+        m.1.get(&(plan_key, r)).copied().unwrap_or((inst, NumClass::Float))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_slot_without_a_texture_keeps_its_shape() {
+    use ImageDim::*;
+    use NumClass::*;
+    let key = 0x7e57_c1a5_5e5e_0001;
+    assert_eq!(null_shape(key, 3, D2), (D2, Float));
+    note_shape(key, 3, (D2, Uint));
+    note_shape(key, 3, (D2, Sint));
+    note_shape(key, 5, (D2, Float));
+    assert_eq!((null_shape(key, 3, D2), null_shape(key, 4, D2), null_shape(key + 1, 3, D3)), ((D2, Uint), (D2, Float), (D3, Float)));
+    assert_eq!(null_shape(key, 5, D3), (D2, Float), "a 2D texture where the instructions say 3D");
+    assert_eq!(kept_shape(D2, (D2, Float), true), None, "as it is by itself");
+    assert_eq!(kept_shape(D1, (D2, Float), true), Some((D2, Float)));
+    assert_eq!(kept_shape(D1, (D2, Float), false), None);
+    assert_eq!(kept_shape(D3, (D2Array, Sint), false), Some((D3, Sint)));
+    assert_eq!(kept_shape(D3, (D3OrD2, Float), true), None, "its empty view is picked by the T#'s type");
+    assert_eq!(kept_shape(D3, (D3OrD2, Sint), true), Some((D3, Sint)));
+    assert_eq!(kept_shape(D2, (Cube, Float), true), None);
+    assert_eq!(kept_shape(Cube, (D2, Float), true), None);
+}
+
 /// Translates `insts` (planned as `plan`) for `spec` and keeps the
 /// translation under (plan_key, spec_hash) for `key_spec` (the spec it is
 /// kept for: the code base left out).
 fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: &Spec, key_spec: Spec) -> Result<Arc<Translated>, String> {
+    note_shapes(plan_key, insts, plan, spec);
     let t0 = std::time::Instant::now();
     // (Kept across runs: `gpu::trcache`.)
     let out = match super::trcache::load(plan_key, spec_hash) {
@@ -6043,7 +6266,8 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
         }
     }
     // (A program's further specs: which fields split its pipelines, against the closest before.)
-    if stats >= 1 {
+    // (A large one always: one made again for a small difference is seconds of compiling.)
+    if stats >= 1 || out.spirv.len() >= BIG_SPIRV_WORDS {
         static SEEN: Mutex<Option<HashMap<u64, Vec<Spec>>>> = Mutex::new(None);
         let mut g = SEEN.lock();
         let before = g.get_or_insert_with(HashMap::new).entry(plan_key).or_default();
@@ -6292,6 +6516,15 @@ pub(crate) fn program_code(addr: u64) -> Result<(Vec<u32>, u64), String> {
 /// The translation of stored program words (`gpu::precompile`, before the
 /// title has loaded the program) for `key_spec`, kept where `prepare`
 /// looks for it (translations do not depend on the program's address).
+/// The key (`Translated::key`) of program `code_hash`'s translation for `key_spec`, without
+/// making it: `translate_code_for_spec`'s.
+pub(crate) fn key_for_spec(code_hash: u64, key_spec: &Spec) -> u64 {
+    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key_spec.hash(&mut h);
+    plan_key ^ h.finish().rotate_left(1)
+}
+
 pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Arc<Translated>, String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
@@ -6751,6 +6984,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
+        tr_set: tr_set_in_force(),
         sg_waves: false,
         sg_appends: false,
         known_active: true,
@@ -6822,6 +7056,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
+        tr_set: tr_set_in_force(),
         sg_waves: false,
         sg_appends: false,
         known_active: true,
@@ -6912,6 +7147,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
+        tr_set: tr_set_in_force(),
         sg_waves: false,
         sg_appends: false,
         known_active: true,
@@ -7294,7 +7530,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 }
                 if res.open {
                     v.num_records = open_records(addr, &plan, i, user, v.stride as u32);
-                } else if v.num_records == u32::MAX {
+                } else if count_in_doubt(&v) {
                     v.num_records = believed_count(addr, &plan, i, user, &v);
                 }
                 // Raw accesses do not read the format and swizzle (see
@@ -7348,7 +7584,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let null = t.base == 0 || ImageDim::from_type(t.ty, t.depth).is_none();
                 if !res.written && (null || picked && super::images::vk_format(t.format).is_none()) {
                     t = Tsharp::decode(&[0; 8]);
-                    spec.resources.push(ResSpec::Image { dim: image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim, class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                    let inst = image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim;
+                    let (dim, class) = null_shape(plan_key, i, inst);
+                    spec.resources.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                     resources.push(Resolved::Image(t));
                     continue;
                 }
@@ -7377,7 +7615,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     };
                     if !shape || super::images::vk_format(t.format).is_none() {
                         ODD_NULLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        spec.resources.push(ResSpec::Image { dim: inst, class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                        let (dim, class) = null_shape(plan_key, i, inst);
+                        spec.resources.push(ResSpec::Image { dim, class, depth: true, order: 0 });
                         resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
                         continue;
                     }
@@ -7684,7 +7923,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     // translate::code_base_offset): copies of a program share one, and its
     // pipeline (the Vulkan pipeline cache finds it again in the next run).
     static BY_ADDRESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let by_address = *BY_ADDRESS.get_or_init(|| std::env::var_os("DS_WAVEMASK").is_some() || std::env::var_os("DS_LOCKSTEP_OFF").is_some());
+    let by_address = *BY_ADDRESS.get_or_init(|| std::env::var_os("DS_WAVEMASK").is_some() || std::env::var_os("DS_LOCKSTEP_OFF").is_some() || std::env::var_os("DS_TR_PICK").is_some());
     let base = spec.code_base;
     if !by_address {
         spec.code_base = 0;
@@ -7762,7 +8001,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             FMT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if !pending {
                 let queued = fmt_later(FmtJob { addr, insts: insts.0.clone(), plan: (*plan).clone(), plan_key, spec_hash, spec: spec.clone(), key_spec: ks.clone() });
-                if queued && super::tune::precompile() > 0 {
+                if queued && super::precompile::learning() {
                     super::precompile::first_translation(addr, &insts, &plan, code_hash, ks);
                 }
             }
@@ -7772,7 +8011,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         let t = match (cached, run_time) {
             (Some(t), _) | (None, Some(t)) => t,
             (None, None) => {
-                if spec.stage == Stage::Compute && super::tune::precompile() > 0 {
+                if spec.stage == Stage::Compute && super::precompile::learning() {
                     if let Some(ks) = &key_spec {
                         super::precompile::first_translation(addr, &insts, &plan, code_hash, ks);
                     }

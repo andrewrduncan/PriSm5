@@ -20,7 +20,10 @@ use crate::HashSet;
 
 /// SGPRs 0..127 and SCC.
 const SCC: usize = 128;
-const N: usize = 129;
+const N: usize = SLOT0 + SLOTS;
+/// Spill slots followed as registers ([`follow_slots`]), after SCC.
+const SLOT0: usize = 129;
+const SLOTS: usize = 255;
 const EXEC: usize = OP_EXEC_LO as usize;
 
 type Live = [bool; N];
@@ -88,6 +91,9 @@ impl Fx {
 /// included; DPP sources are VGPRs).
 fn valu_srcs(ins: &Inst) -> Vec<u16> {
     match ins.enc {
+        // (Packed instructions with two sources leave the third field as the encoder had it: 0, s0,
+        // in GTA VI's `v_pk_sub_i16`, so a mask in s0 counted as read whole.)
+        Enc::Vop3p if vop3p_two_sources(ins.base_name().unwrap_or("")) => vec![ins.src(0), ins.src(1)],
         Enc::Vop3 | Enc::Vop3p => vec![ins.src(0), ins.src(1), ins.src(2)],
         _ => match ins.ext {
             Ext::Sdwa(d) => {
@@ -99,6 +105,11 @@ fn valu_srcs(ins: &Inst) -> Vec<u16> {
             Ext::None => vec![ins.src(0)],
         },
     }
+}
+
+/// Packed instructions with two sources: all but the multiply-adds and dot products.
+fn vop3p_two_sources(name: &str) -> bool {
+    name.starts_with("v_pk_") && !name.starts_with("v_pk_mad_") && !name.starts_with("v_pk_fma_")
 }
 
 /// Native VOP3 instructions (`tables::VOP3`) with two sources: their third
@@ -404,9 +415,9 @@ fn effects_opts(ins: &Inst, wave64: bool, partial: bool) -> Fx {
     fx
 }
 
-/// The effects as far as reads of mask *values* go: branches, EXEC updates
-/// (saveexec) and SCC tests of masks are left out (lane-by-lane emulation
-/// keeps them right: each invocation follows its own lane).
+/// The effects as far as reads of mask *values* go: branches and EXEC updates
+/// (saveexec) are left out (lane-by-lane emulation keeps them right: each
+/// invocation follows its own lane).
 fn value_effects(ins: &Inst, wave64: bool) -> Fx {
     let mut fx = effects(ins, wave64);
     let name = ins.base_name().unwrap_or("");
@@ -414,9 +425,246 @@ fn value_effects(ins: &Inst, wave64: bool) -> Fx {
     if matches!(ins.enc, Enc::Sopp | Enc::Sopc) || exec_update {
         fx.whole.clear();
     }
-    fx.whole.retain(|&r| r != SCC);
-    fx.prop.retain(|&(_, d)| d != SCC);
+    // (The condition code of a mask operation taken as data, by a select, a sum with a carry
+    // or a vector instruction's operand, is a value read: each lane alone has its own bit's,
+    // the wave's is of all lanes. Branches stay left out. `DS_SCC_VALUES=0`: left out too, as
+    // before 2026-12-19; generated cases, `conformance::masks`, found it: 111 of 130 that
+    // failed on a card pass.)
+    if !scc_values() {
+        fx.whole.retain(|&r| r != SCC);
+        fx.prop.retain(|&(_, d)| d != SCC);
+    }
     fx
+}
+
+fn scc_values() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("DS_SCC_VALUES").ok().as_deref() != Some("0"))
+}
+
+/// Masks spilled to a lane of a VGPR (`v_writelane_b32 v20, s7, 27`) and read back
+/// ([`crate::wavered::slot_reads`]) are followed through their slot, as a move through a register
+/// is: the translation keeps the slot as scalar state of each invocation, which then holds its
+/// own lane's bit as the SGPR did. A slot any other instruction may read is read whole. Slots
+/// past the first [`SLOTS`] are read whole where they are written, as all were.
+fn follow_slots(code: &[Inst], fx: &mut [Fx]) {
+    let mut slots: crate::HashMap<(u16, u32), usize> = Default::default();
+    for i in code {
+        if let Some((true, v, l)) = i.const_lane_op() {
+            let n = slots.len();
+            if n < SLOTS {
+                slots.entry((v, l)).or_insert(SLOT0 + n);
+            }
+        }
+    }
+    if slots.is_empty() {
+        return;
+    }
+    let mut by_vgpr: std::collections::BTreeMap<u16, Vec<usize>> = Default::default();
+    for (&(v, _), &k) in &slots {
+        by_vgpr.entry(v).or_default().push(k);
+    }
+    let reads = crate::wavered::slot_reads(code);
+    for (i, f) in code.iter().zip(fx.iter_mut()) {
+        match i.const_lane_op() {
+            Some((true, v, l)) => {
+                if let Some(&k) = slots.get(&(v, l)) {
+                    f.whole.clear();
+                    if sgpr(i.src(0)) {
+                        f.prop.push((i.src(0) as usize, k));
+                    }
+                    f.defs.push(k);
+                }
+                continue;
+            }
+            Some((false, v, l)) if reads.contains(&i.pc) => {
+                if let Some(&k) = slots.get(&(v, l)) {
+                    if sgpr(i.vdst()) {
+                        f.prop.push((k, i.vdst() as usize));
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        for (&v, ks) in &by_vgpr {
+            let (r, w) = crate::wavered::vgpr_rw(i, v);
+            if r {
+                f.whole.extend(ks);
+            }
+            if w {
+                f.defs.extend(ks);
+            }
+        }
+    }
+}
+
+/// The reads of [`value_effects`] that cannot be reads of a lane mask's value, taken out (`fx`:
+/// with the spill slots followed, [`follow_slots`]):
+/// - float arithmetic, and the descriptors, addresses and offsets of memory instructions: no
+///   program computes those from a mask. The liveness sees such a read of a mask along paths that
+///   are never taken together (a register that holds a mask in one part of a loop and a float in
+///   another).
+/// - vector reads of a register that may also hold a loaded, computed or constant number there:
+///   one read does not take a mask on one path and a number on another.
+/// - `s_ff1_i32` of a mask whose result only picks the lane of lane reads done as the first lane
+///   of that mask ([`crate::translate::first_lane_reads`]: waterfall loops).
+/// - `s_getpc_b64`, which has no source.
+fn not_values(code: &[Inst], fx: &mut [Fx], wave64: bool) {
+    let cfg = Cfg::new(code);
+    let (nb, exit) = (cfg.starts.len(), cfg.exit());
+    let reads = crate::wavered::slot_reads(code);
+    // Forward: the registers that may hold a number.
+    let run = |plain: &mut Live, i: &Inst, f: &Fx| {
+        let name = i.base_name().unwrap_or("");
+        let number = |c: u16| matches!(c, crate::OP_LITERAL | 129..=192 | 194..=208 | 240..=248);
+        let scalar = matches!(i.enc, Enc::Sop1 | Enc::Sop2);
+        let bitwise = scalar && f.prop.iter().any(|&(_, d)| d != SCC) || name.contains("saveexec") || name.contains("wrexec");
+        let v = if f.mask {
+            false
+        } else if matches!(i.const_lane_op(), Some((true, ..))) || name.starts_with("s_mov_b") || name.starts_with("s_cselect_b") || name.starts_with("s_cmov_b") {
+            let srcs = if i.enc == Enc::Sop2 { vec![i.ssrc0(), i.ssrc1()] } else if scalar { vec![i.ssrc0()] } else { vec![i.src(0)] };
+            srcs.iter().any(|&r| if sgpr(r) { plain[r as usize] } else if r == crate::OP_LITERAL { i.lit != Some(u32::MAX) && i.lit != Some(0) } else { number(r) })
+        } else if matches!(i.const_lane_op(), Some((false, ..))) && reads.contains(&i.pc) {
+            f.prop.iter().any(|&(k, _)| plain[k])
+        } else {
+            !bitwise
+        };
+        for &d in &f.defs {
+            plain[d] = v;
+        }
+    };
+    let mut entry: Vec<Option<Live>> = vec![None; nb];
+    if nb == 0 {
+        return;
+    }
+    entry[0] = Some([false; N]);
+    loop {
+        let mut changed = false;
+        for b in 0..nb {
+            let Some(mut st) = entry[b] else { continue };
+            for k in cfg.starts[b]..cfg.end(b) {
+                run(&mut st, &code[k], &fx[k]);
+            }
+            for &s in cfg.succ[b].iter().filter(|&&s| s != exit) {
+                let e = entry[s].get_or_insert_with(|| {
+                    changed = true;
+                    st
+                });
+                for r in 0..N {
+                    if st[r] && !e[r] {
+                        e[r] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let firsts = crate::translate::first_lane_reads(code, wave64);
+    for b in 0..nb {
+        let Some(mut st) = entry[b] else { continue };
+        for k in cfg.starts[b]..cfg.end(b) {
+            let i = &code[k];
+            let name = i.base_name().unwrap_or("");
+            let drop: Option<Vec<usize>> = match i.enc {
+                Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Smem | Enc::Flat | Enc::Global | Enc::Scratch => Some((0..SLOT0).collect()),
+                Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc => {
+                    let float = ["_f16", "_f32", "_f64"].iter().any(|t| name.contains(t)) && !name.starts_with("v_cvt");
+                    Some((0..SLOT0).filter(|&r| float || st[r]).collect())
+                }
+                Enc::Sop1 if name == "s_getpc_b64" => Some((0..SLOT0).collect()),
+                Enc::Sop1 if matches!(name, "s_ff1_i32_b32" | "s_ff1_i32_b64") => {
+                    let l = i.sdst();
+                    let reads_l = |j: usize| {
+                        let x = &code[j];
+                        let r = fx[j].whole.contains(&(l as usize)) || fx[j].prop.iter().any(|&(r, _)| r == l as usize) || lane_mask_reads(x).contains(&l);
+                        r && !(firsts.contains_key(&x.pc) && x.src(1) == l)
+                    };
+                    // Its result rewritten in the block before any other read; or, kept to the
+                    // block's end (a loop's back edge), read nowhere else in the program.
+                    let mut only = None;
+                    for j in k + 1..cfg.end(b) {
+                        if reads_l(j) {
+                            only = Some(false);
+                            break;
+                        }
+                        if fx[j].defs.contains(&(l as usize)) {
+                            only = Some(true);
+                            break;
+                        }
+                    }
+                    let only = only.unwrap_or_else(|| !(0..code.len()).any(|j| j != k && reads_l(j)));
+                    only.then(|| (0..SLOT0).collect())
+                }
+                _ => None,
+            };
+            run(&mut st, i, &fx[k]);
+            if let Some(d) = drop {
+                fx[k].whole.retain(|r| !d.contains(r));
+            }
+        }
+    }
+}
+
+/// [`value_effects`] for a program run on the device's EXEC (`translate::native_waves`): masks
+/// followed through spill slots and through EXEC (a compare's mask made EXEC by a saveexec and
+/// counted there is read as a value as much as from its register), reads that are none taken out.
+fn native_effects(code: &[Inst], fx: &mut [Fx], wave64: bool) {
+    exec_props(code, fx);
+    follow_slots(code, fx);
+    not_values(code, fx, wave64);
+}
+
+/// Masks followed through EXEC: a saveexec makes EXEC of its source and of EXEC, lane by lane,
+/// and saves the EXEC there was.
+fn exec_props(code: &[Inst], fx: &mut [Fx]) {
+    for (i, f) in code.iter().zip(fx.iter_mut()) {
+        let name = i.base_name().unwrap_or("");
+        if i.enc == Enc::Sop1 && (name.contains("saveexec") || name.contains("wrexec")) {
+            let w = width(name);
+            if sgpr(i.ssrc0()) {
+                f.prop(i.ssrc0(), OP_EXEC_LO, w);
+            }
+            f.prop(OP_EXEC_LO, OP_EXEC_LO, w);
+            f.prop(OP_EXEC_LO, i.sdst(), w);
+        }
+    }
+}
+
+/// A mask counts as read as a value also where it is read so after a saveexec made it EXEC
+/// (`s_and_saveexec_b64 s0, vcc` then `s_bcnt1_i32_b64 s1, exec`), and so does the EXEC a program
+/// starts with ([`starts_exec_value`]). `DS_EXEC_VALUES=0` (part of a program's key): not, as
+/// before 2026-12-19; such a program then runs with each lane holding its own bit alone and
+/// counts 1 (the conformance case "scalars between vector code"). Of GTA VI's 1,021 learned
+/// compute programs four change, none of its 45 heaviest.
+pub(crate) fn exec_values() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("DS_EXEC_VALUES").ok().as_deref() != Some("0"))
+}
+
+/// With [`exec_values`]: whether the EXEC a program starts with may be read as a value (counted,
+/// searched, copied to a register that is).
+pub(crate) fn starts_exec_value(code: &[Inst], wave64: bool) -> bool {
+    if !exec_values() || code.is_empty() {
+        return false;
+    }
+    let mut fx: Vec<Fx> = code.iter().map(|i| value_effects(i, wave64)).collect();
+    exec_props(code, &mut fx);
+    let (_, start) = live_defs(code, &fx, false, &|_| false);
+    start[EXEC] || start[EXEC + 1]
+}
+
+/// Whether the EXEC a program starts with may be read as a value (counted, its lowest lane taken)
+/// on the device's EXEC, where each lane holds its own bit of it. (An EXEC made by a compare is
+/// among [`mask_value_writes`].)
+pub(crate) fn reads_first_exec(code: &[Inst], wave64: bool) -> bool {
+    let mut fx: Vec<Fx> = code.iter().map(|i| value_effects(i, wave64)).collect();
+    native_effects(code, &mut fx, wave64);
+    let (_, start) = live_defs(code, &fx, false, &|_| false);
+    start[EXEC] || start[EXEC + 1]
 }
 
 fn step(l: &mut Live, fx: &Fx, exec_live: bool) {
@@ -494,9 +742,14 @@ pub fn lane_arith_exec(code: &[Inst]) -> bool {
 /// quarter, over the texels of the groups beside them). A literal of a 64-bit operation is
 /// zero-extended: 0xffffffff there is the lower half of the wave.
 pub fn lane_patterns(code: &[Inst], wave64: bool) -> bool {
+    lane_pattern_at(code, wave64).is_some()
+}
+
+/// The first use of such a pattern [`lane_patterns`] finds.
+pub fn lane_pattern_at(code: &[Inst], wave64: bool) -> Option<u32> {
     use crate::uniform::{dep_of, step, Dep};
     if code.is_empty() {
-        return false;
+        return None;
     }
     let is_exec = |r: u16| r == crate::OP_EXEC_LO || r == crate::OP_EXEC_HI;
     // Whether operand `r` may hold a pattern (`pat`: the registers that may).
@@ -558,7 +811,13 @@ pub fn lane_patterns(code: &[Inst], wave64: bool) -> bool {
                 }
             }
         }
+        // (A wave of 32's masks are one register each; `step` marks a pair.)
+        let second = if wave64 { None } else { written_mask(ins).filter(|&d| d < 127).map(|d| d as usize + 1) };
+        let was = second.map(|k| dep[k]);
         step(dep, ins);
+        if let (Some(k), Some(v)) = (second, was) {
+            dep[k] = v;
+        }
         hit
     };
     let cfg = Cfg::new(code);
@@ -571,7 +830,7 @@ pub fn lane_patterns(code: &[Inst], wave64: bool) -> bool {
             let Some((mut dep, mut pat)) = entry[b] else { continue };
             for ins in &code[cfg.starts[b]..cfg.end(b)] {
                 if run(&mut dep, &mut pat, ins) {
-                    return true;
+                    return Some(ins.pc);
                 }
             }
             for &s in cfg.succ[b].iter().filter(|&&s| s != exit) {
@@ -589,9 +848,29 @@ pub fn lane_patterns(code: &[Inst], wave64: bool) -> bool {
             }
         }
         if !changed {
-            return false;
+            return None;
         }
     }
+}
+
+pub(crate) fn written_lane_mask(ins: &Inst) -> Option<u16> {
+    written_mask(ins)
+}
+
+/// The register a VALU instruction writes a lane mask to: a compare's, a carry's (not EXEC).
+fn written_mask(ins: &Inst) -> Option<u16> {
+    let name = ins.base_name().unwrap_or("");
+    match ins.enc {
+        Enc::Vopc if !name.starts_with("v_cmpx") => Some(ins.sdwa_sdst().unwrap_or(OP_VCC_LO)),
+        Enc::Vop2 if name.contains("_co_") => Some(OP_VCC_LO),
+        Enc::Vop3 if ins.is_vop3b() => Some(ins.vop3_sdst()),
+        Enc::Vop3 if crate::vop3_kind(ins.op) == crate::Vop3Kind::FromVopc && !name.starts_with("v_cmpx") => Some(ins.vdst()),
+        _ => None,
+    }
+}
+
+pub(crate) fn scalar_writes_of(ins: &Inst, wave64: bool) -> Vec<u16> {
+    scalar_writes(ins, wave64)
 }
 
 /// SGPRs an instruction other than SOP1, SOP2 and SOPK writes.
@@ -626,6 +905,11 @@ fn analyze(code: &[Inst], wave64: bool, values_only: bool, partial: bool) -> Has
         return HashSet::default();
     }
     let mut fx: Vec<Fx> = code.iter().map(|i| if values_only { value_effects(i, wave64) } else { effects_opts(i, wave64, partial) }).collect();
+    if values_only && crate::translate::native_waves() {
+        native_effects(code, &mut fx, wave64);
+    } else if values_only && exec_values() {
+        exec_props(code, &mut fx);
+    }
     // (Partial EXEC: a forward EXEC branch over EXEC-masked instructions is
     // decided without the mask, `translate::masked_skip`.)
     if partial && !values_only && crate::translate::masked_skip_on() {
@@ -642,12 +926,12 @@ fn analyze(code: &[Inst], wave64: bool, values_only: bool, partial: bool) -> Has
 /// Backward liveness over the program's blocks: the pcs of the
 /// instructions `cand` picks (by their effects) with a definition whose
 /// value may reach a whole read (`Fx::whole`, through `Fx::prop`; EXEC read
-/// by every instruction when `exec_live`), and whether a register's value
-/// at the program's start may.
-fn live_defs(code: &[Inst], fx: &[Fx], exec_live: bool, cand: &dyn Fn(&Fx) -> bool) -> (HashSet<u32>, bool) {
+/// by every instruction when `exec_live`), and the registers whose value at
+/// the program's start may.
+fn live_defs(code: &[Inst], fx: &[Fx], exec_live: bool, cand: &dyn Fn(&Fx) -> bool) -> (HashSet<u32>, Live) {
     let mut out = HashSet::default();
     if code.is_empty() {
-        return (out, false);
+        return (out, [false; N]);
     }
     let cfg = Cfg::new(code);
     let nb = cfg.starts.len();
@@ -691,8 +975,7 @@ fn live_defs(code: &[Inst], fx: &[Fx], exec_live: bool, cand: &dyn Fn(&Fx) -> bo
             step(&mut l, &fx[i], exec_live);
         }
     }
-    let at_start = live_in[0].iter().any(|&x| x);
-    (out, at_start)
+    (out, live_in[0])
 }
 
 /// A compare writing its mask to SGPRs (VOPC or VOP3; not v_cmpx).
@@ -756,7 +1039,7 @@ pub fn ballots_for(code: &[Inst], wave64: bool, reads: &HashSet<u32>) -> Option<
         })
         .collect();
     let (defs, at_start) = live_defs(code, &fa, false, &|f| !f.defs.is_empty());
-    if at_start {
+    if at_start.iter().any(|&x| x) {
         return None;
     }
     let mut ballots = HashSet::default();
@@ -813,14 +1096,17 @@ pub fn read_by_lanes_only(code: &[Inst], wave64: bool, pcs: &HashSet<u32>) -> bo
 }
 
 /// Diagnosis (`rdnadis --masks`): for each mask write
-/// [`mask_value_writes`] finds, the first later instruction in address
-/// order that reads its registers (or registers bitwise derived from them)
-/// as a whole value before they are written again: (write pc, read pc), the
-/// read pc None when none is found in address order (a read reached through
-/// a branch back).
+/// [`mask_value_writes`] finds, the first instruction met from there that
+/// reads its registers (or registers bitwise derived from them) as a whole
+/// value before they are written again: (write pc, read pc).
 pub fn mask_value_reads(code: &[Inst], wave64: bool) -> Vec<(u32, Option<u32>)> {
     let flagged = mask_value_writes(code, wave64);
-    let fx: Vec<Fx> = code.iter().map(|i| value_effects(i, wave64)).collect();
+    let mut fx: Vec<Fx> = code.iter().map(|i| value_effects(i, wave64)).collect();
+    if crate::translate::native_waves() {
+        native_effects(code, &mut fx, wave64);
+    }
+    let cfg = Cfg::new(code);
+    let nb = cfg.starts.len();
     let mut out = Vec::new();
     for (k, ins) in code.iter().enumerate() {
         if !flagged.contains(&ins.pc) {
@@ -830,21 +1116,36 @@ pub fn mask_value_reads(code: &[Inst], wave64: bool) -> Vec<(u32, Option<u32>)> 
         for &d in &fx[k].defs {
             live[d] = true;
         }
+        // Forward over the blocks, what a block was entered with growing until nothing is new.
+        let mut entered: Vec<Live> = vec![[false; N]; nb];
+        let mut work = std::collections::VecDeque::from([(cfg.starts.partition_point(|&s| s <= k) - 1, k + 1, live)]);
         let mut found = None;
-        for (j, f) in fx.iter().enumerate().skip(k + 1) {
-            if f.whole.iter().any(|&r| live[r]) {
-                found = Some(code[j].pc);
-                break;
+        'walk: while let Some((b, from, mut live)) = work.pop_front() {
+            for j in from..cfg.end(b) {
+                let f = &fx[j];
+                if f.whole.iter().any(|&r| live[r]) {
+                    found = Some(code[j].pc);
+                    break 'walk;
+                }
+                let props: Vec<usize> = f.prop.iter().filter(|&&(s, _)| live[s]).map(|&(_, d)| d).collect();
+                for &d in &f.defs {
+                    live[d] = false;
+                }
+                for d in props {
+                    live[d] = true;
+                }
             }
-            let props: Vec<usize> = f.prop.iter().filter(|&&(s, _)| live[s]).map(|&(_, d)| d).collect();
-            for &d in &f.defs {
-                live[d] = false;
-            }
-            for d in props {
-                live[d] = true;
-            }
-            if !live.iter().any(|&x| x) {
-                break;
+            for &s in cfg.succ[b].iter().filter(|&&s| s != cfg.exit()) {
+                let mut new = false;
+                for r in 0..N {
+                    if live[r] && !entered[s][r] {
+                        entered[s][r] = true;
+                        new = true;
+                    }
+                }
+                if new {
+                    work.push_back((s, cfg.starts[s], entered[s]));
+                }
             }
         }
         out.push((ins.pc, found));
@@ -943,6 +1244,8 @@ mod tests {
         let cnd = opcode(VOP2, "v_cndmask_b32");
         let mac = 0x100 + opcode(VOP2, "v_mac_f32");
         let vop3 = |op: u32, vdst: u32| (0x35 << 26) | (op << 16) | vdst;
+        // (The plain analysis: native waves take a mask read by an instruction of the wave's.)
+        crate::translate::NATIVE_WAVES_HERE.with(|c| c.set(Some(false)));
         // v_cmp_lt_f32 s[0:1], v0, v1 (VOP3) ; v_cndmask_b32 v2, v0, v1, s[0:1] ;
         // v_mac_f32 v3, v0, v1 (VOP3, src2 field 0 = s0) ; s_endpgm
         let code = program(&[
@@ -1103,7 +1406,7 @@ pub(crate) fn live_before(code: &[Inst], wave64: bool, pcs: &[u32]) -> crate::Ha
         for i in (cfg.starts[b]..cfg.end(b)).rev() {
             step(&mut l, &fx[i], false);
             if want.contains(&code[i].pc) {
-                out.insert(code[i].pc, l);
+                out.insert(code[i].pc, std::array::from_fn(|k| l[k]));
             }
         }
     }

@@ -89,7 +89,7 @@ pub const COMMANDS: &[&str] = &[
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
     "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
-    "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
+    "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
     "vmas", "memscan", "panel", "fds", "quit",
@@ -760,8 +760,52 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             "ptaudit" => {
                 // `ptaudit` (diagnosis): the guest page table read back,
                 // each entry checked against the live import windows.
-                info!("control: ptaudit at flip {flip}: {}", gpu::exec::pt_audit());
+                info!("control: ptaudit at flip {flip}: {}; {}", gpu::exec::pt_audit(), gpu::pagetable::audit_outside());
                 Ok(())
+            }
+            "cardmem" => {
+                // Diagnosis: `cardmem <hex address> <hex length>`: the card's copy of guest memory
+                // (the mirror) and guest memory itself, into card-<address>.bin and
+                // mem-<address>.bin in the run directory, and how many of their 4-byte words
+                // differ. (Memory the card wrote differs rightly where nothing brought it back.)
+                let hex = |s: Option<&str>| s.and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+                match (hex(parts.next()), hex(parts.next())) {
+                    (Some(a), Some(n)) if a % 4 == 0 && n % 4 == 0 && n > 0 && n <= 16 << 20 => {
+                        if !gpu::fe2::in_span(a, n) || !gpu::resident::backed_now(a, n) {
+                            Err(format!("{a:#x}+{n:#x} has no copy on the card"))
+                        } else if !gpu::cp::guest_readable(a, n) {
+                            Err(format!("{a:#x}+{n:#x} is not readable memory"))
+                        } else if let Some(dir) = crate::run_dir() {
+                            // (The title may unmap the range meanwhile, GTA VI's streamed memory:
+                            // guest memory is copied by a read that fails instead of faulting, once
+                            // before the card's copy is taken and once after; only words guest
+                            // memory held unchanged between the two are compared.)
+                            let guest = || -> Result<Vec<u8>, String> {
+                                let mut v = vec![0u8; n as usize];
+                                #[cfg(unix)]
+                                let ok = unsafe { crate::platform::sys::read_memory(a, v.as_mut_ptr() as _, v.len()) } == v.len() as isize;
+                                #[cfg(not(unix))]
+                                let ok = gpu::cp::guest_readable(a, n) && {
+                                    unsafe { std::ptr::copy_nonoverlapping(a as *const u8, v.as_mut_ptr(), v.len()) };
+                                    true
+                                };
+                                if ok { Ok(v) } else { Err(format!("{a:#x}+{n:#x} was unmapped meanwhile")) }
+                            };
+                            let before = guest();
+                            before.and_then(|before| Ok((before, gpu::resident::readback_now(a, n)?, guest()?))).and_then(|(before, card, own)| {
+                                let still: Vec<bool> = before.chunks_exact(4).zip(own.chunks_exact(4)).map(|(x, y)| x == y).collect();
+                                let moved = still.iter().filter(|s| !**s).count();
+                                let odd: Vec<usize> = card.chunks_exact(4).zip(own.chunks_exact(4)).enumerate().filter(|(i, (c, o))| still[*i] && c != o).map(|(i, _)| i * 4).collect();
+                                info!("control: cardmem {a:#x}+{n:#x} at flip {flip}: {} of {} words differ{} ({moved} more changed in guest memory meanwhile, not counted)", odd.len(), n / 4, odd.first().map_or(String::new(), |o| format!(", the first at {:#x}", a + *o as u64)));
+                                std::fs::write(dir.join(format!("card-{a:x}.bin")), &card).map_err(|e| e.to_string())?;
+                                std::fs::write(dir.join(format!("mem-{a:x}.bin")), &own).map_err(|e| e.to_string())
+                            })
+                        } else {
+                            Err("no run directory".into())
+                        }
+                    }
+                    _ => Err("usage: cardmem <hex address> <hex length up to 0x1000000>, both multiples of 4".into()),
+                }
             }
             "decalwait" => {
                 // `decalwait off|on|sub` (A/B, `cullread::DECAL_WAIT`): the title's walks of the

@@ -774,6 +774,43 @@ fn keep_l2() -> bool {
 /// (`narrow_barriers`).
 static NARROWED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Full barriers as a driver that keeps the GPU's L2 over them would take them (RADV with
+/// RADV_KEEP_L2=1 on RDNA4, whose command processor writes memory behind L2): [L2 kept;
+/// invalidated as the first one of its list; after a copy; after small writes by the command
+/// processor alone (labels, markers, fills under 4 KiB)].
+static L2_STALE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `op`'s place in `L2_STALE` when the next full barrier must invalidate L2 for it.
+fn stales_l2(op: &Op) -> Option<usize> {
+    match op {
+        Op::Begin(..) | Op::External(..) => Some(1),
+        Op::CopyBuffer(..) | Op::CopyBufferToImage(..) | Op::CopyQueryPoolResults(..) => Some(2),
+        Op::UpdateBuffer(_, _, s) if s.n >= 1024 => Some(2),
+        Op::UpdateBuffer(..) | Op::Marker(..) => Some(3),
+        // (A larger fill is a dispatch.)
+        Op::FillBuffer(_, _, n, _) if *n < 4096 => Some(3),
+        _ => None,
+    }
+}
+
+/// The full barriers of `l` by `L2_STALE`'s places (the strongest reason counts).
+fn l2_census(l: &List, cuts: &[(u32, u32, bool)]) -> [u64; 4] {
+    let mut n = [0; 4];
+    let mut why = 1;
+    for (k, op) in l.ops.iter().enumerate() {
+        if cuts.iter().any(|c| k as u32 >= c.0 && (k as u32) < c.1) {
+            continue;
+        }
+        if let Some(x) = stales_l2(op) {
+            why = if why == 0 { x } else { why.min(x) };
+        } else if between(op) == Between::Full {
+            n[why] += 1;
+            why = 0;
+        }
+    }
+    n
+}
+
 /// What the ops between two full barriers are to `narrow_barriers`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Between {
@@ -867,6 +904,12 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
     let d = real();
     let (f0, f1, f2, f3) = (d.fp_v1_0(), d.fp_v1_1(), d.fp_v1_2(), d.fp_v1_3());
     let c = super::ctx();
+    // (Before the narrowing: a narrowed barrier is no `Between::Full`.)
+    for (to, n) in L2_STALE.iter().zip(l2_census(l, cuts)) {
+        if n > 0 {
+            to.fetch_add(n, Ordering::Relaxed);
+        }
+    }
     if narrow_on() {
         narrow_barriers(l, cuts);
     }
@@ -1583,7 +1626,7 @@ pub fn status() -> String {
     }
     let ops = s(S_OPS);
     format!(
-        "    deferred recording: {b} batches replayed by the submission thread ({ops} commands, {:.0} per batch, at most {}; {:.1} MiB of arrays) in {:.1} ms ({:.1} us per batch, {:.0} ns per command); {} discarded, {} replayed in place ({} commands of forms the lists do not hold), {} claims over unreleased ones, {} commands of other threads for claimed buffers, {} barriers merged into the one before, {} full ones replayed with only dispatches between {} pairs of them (`DS_NARROW_BARRIERS`){}\n",
+        "    deferred recording: {b} batches replayed by the submission thread ({ops} commands, {:.0} per batch, at most {}; {:.1} MiB of arrays) in {:.1} ms ({:.1} us per batch, {:.0} ns per command); {} discarded, {} replayed in place ({} commands of forms the lists do not hold), {} claims over unreleased ones, {} commands of other threads for claimed buffers, {} barriers merged into the one before, {} full ones replayed with only dispatches between {} pairs of them (`DS_NARROW_BARRIERS`){}\n    full barriers for a driver that keeps L2 (RADV_KEEP_L2): {} keep it; invalidated as the first of their list {}, after a copy {}, after small command-processor writes alone {}\n",
         ops as f64 / b.max(1) as f64,
         s(S_MAX_OPS),
         s(S_WORDS) as f64 * 8.0 / (1 << 20) as f64,
@@ -1598,7 +1641,11 @@ pub fn status() -> String {
         MERGED_BARRIERS.load(Ordering::Relaxed),
         NARROWED[0].load(Ordering::Relaxed),
         NARROWED[1].load(Ordering::Relaxed),
-        if CHECK.load(Ordering::Relaxed) { " (checked)" } else { "" }
+        if CHECK.load(Ordering::Relaxed) { " (checked)" } else { "" },
+        L2_STALE[0].load(Ordering::Relaxed),
+        L2_STALE[1].load(Ordering::Relaxed),
+        L2_STALE[2].load(Ordering::Relaxed),
+        L2_STALE[3].load(Ordering::Relaxed)
     ) + &record_report()
 }
 
@@ -1665,6 +1712,25 @@ mod tests {
         full(&mut l);
         narrow_barriers(&mut l, &[]);
         assert_eq!(wide(&mut l), [(true, true), (true, false), (false, true), (true, true)]);
+    }
+
+    #[test]
+    fn barriers_keep_l2_unless_memory_was_written_behind_it() {
+        let mut l = List::default();
+        l.ops.push(Op::Begin(vk::CommandBufferUsageFlags::empty()));
+        full(&mut l); // the list's first
+        l.ops.push(Op::Dispatch(1, 1, 1));
+        full(&mut l); // kept
+        fill(&mut l);
+        full(&mut l); // a small write
+        fill(&mut l);
+        l.ops.push(Op::CopyBuffer(vk::Buffer::null(), vk::Buffer::null(), Span { at: 0, n: 0 }));
+        l.ops.push(Op::Marker(vk::Buffer::null(), 0, 1));
+        full(&mut l); // a copy among small writes
+        full(&mut l); // kept
+        l.ops.push(Op::FillBuffer(vk::Buffer::null(), 0, 65536, 0));
+        full(&mut l); // kept: a dispatch
+        assert_eq!(l2_census(&l, &[]), [3, 1, 1, 1]);
     }
 
     #[test]

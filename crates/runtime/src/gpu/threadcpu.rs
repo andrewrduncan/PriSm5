@@ -105,6 +105,20 @@ pub fn kind_cycles(kind: &str) -> u64 {
 /// cycles in their runs and turn waits (`par`), the title's job workers' in
 /// their streaks without work (`jobidle`). Two thread-cycle reads a run or a
 /// streak.
+/// This thread's [voluntary context switches (it blocked), involuntary ones (preempted),
+/// minor page faults, major page faults] so far (Linux `getrusage(RUSAGE_THREAD)`; zeros
+/// elsewhere).
+pub fn own_usage() -> [u64; 4] {
+    #[cfg(target_os = "linux")]
+    {
+        let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut r) } == 0 {
+            return [r.ru_nvcsw as u64, r.ru_nivcsw as u64, r.ru_minflt as u64, r.ru_majflt as u64];
+        }
+    }
+    [0; 4]
+}
+
 pub fn idle_census() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_IDLE_CENSUS").ok().as_deref() == Some("1"))
