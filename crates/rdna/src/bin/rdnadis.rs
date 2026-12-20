@@ -29,6 +29,32 @@ fn main() {
         println!("{}", loader.module().disassemble());
         return;
     }
+    // --common <file> <out> [hex address]: the program as the instructions every host generation
+    // has (`rdna::reenc::common_subset`), written as little-endian words; the address is where the
+    // guest's code was read (for its `s_getpc_b64`). The code ends at the file's `sl00` footer.
+    if files.first().is_some_and(|f| f == "--common") && files.len() >= 3 {
+        let mut bytes = std::fs::read(&files[1]).expect("read shader");
+        if let Some(at) = bytes.windows(4).position(|w| w == b"sl00") {
+            bytes.truncate(at);
+        }
+        let mut code: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        while code.last() == Some(&0) {
+            code.pop();
+        }
+        let base = files.get(3).and_then(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok());
+        match rdna::reenc::common_subset(&code, base) {
+            Ok((out, st)) => {
+                let b: Vec<u8> = out.iter().flat_map(|w| w.to_le_bytes()).collect();
+                std::fs::write(&files[2], b).expect("write");
+                println!("{st:?}");
+            }
+            Err(e) => {
+                eprintln!("refused: {}", e.0);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     // --plan <file> [user sgprs] [user base]: resources and scalar loads with provenance
     // (--plan-gpu: with data-only loads read on the GPU, see analysis::analyze_opts).
     if files.first().is_some_and(|f| f == "--plan" || f == "--plan-gpu") && files.len() >= 2 {
