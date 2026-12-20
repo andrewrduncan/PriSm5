@@ -189,12 +189,16 @@ impl ImportedBuf {
         if r != 0 {
             return Err(format!("amdgpu_bo_import: {}", drm::errno_text(r)));
         }
-        let (bo, size) = (res.buf_handle, res.alloc_size.next_multiple_of(1 << 16));
+        let (bo, size) = (res.buf_handle, res.alloc_size);
+        // Reserve an aligned VA range, but map exactly the exported allocation.
+        // Small Vulkan images can have a 4 KiB BO; mapping 64 KiB fails because
+        // it would extend beyond the dma-buf's backing.
+        let va_size = size.next_multiple_of(1 << 16);
         let mut kms = 0u32;
         let (mut va, mut va_handle) = (0u64, std::ptr::null_mut());
         // SAFETY: the imported BO and out pointers.
         let r = unsafe { (f.amdgpu_bo_export)(bo, drm::HANDLE_KMS, &mut kms) };
-        let r = if r == 0 { unsafe { (f.amdgpu_va_range_alloc)(dev.dev, drm::VA_RANGE_GENERAL, size, 1 << 16, 0, &mut va, &mut va_handle, drm::VA_RANGE_HIGH as u64) } } else { r };
+        let r = if r == 0 { unsafe { (f.amdgpu_va_range_alloc)(dev.dev, drm::VA_RANGE_GENERAL, va_size, 1 << 16, 0, &mut va, &mut va_handle, drm::VA_RANGE_HIGH as u64) } } else { r };
         if r != 0 {
             unsafe { (f.amdgpu_bo_free)(bo) };
             return Err(format!("imported BO handle or VA range: {}", drm::errno_text(r)));

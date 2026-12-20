@@ -27,7 +27,7 @@ pub use llvm_listing::{listing, listing_decoder_id};
 #[cfg(target_os = "linux")]
 mod prepare;
 #[cfg(target_os = "linux")]
-pub use prepare::{prepare, prepare_graphics, prepare_graphics_vulkan_compatible, ComputeDescriptors, ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, GraphicsLaunch, GraphicsPlan, GraphicsStage, Prepared};
+pub use prepare::{prepare, prepare_graphics, prepare_gfx12_preallocated_passthrough, prepare_gfx12_preallocated_single_instance, prepare_gfx12_preallocated_instanced, Gfx12InstanceProof, prepare_graphics_vulkan_compatible, prepare_graphics_host_images, prepare_graphics_host_images_vulkan_compatible, HostImageTableProof, PreparedHostImages, ComputeDescriptors, ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, GraphicsLaunch, GraphicsPlan, GraphicsStage, Prepared};
 
 /// Why a program is not rewritten.
 #[derive(Debug, Clone, PartialEq)]
@@ -148,6 +148,11 @@ fn highest_vgpr(code: &[Inst]) -> Option<u16> {
 
 /// Whether `i` may read or write VGPR `v`, including SDWA scalar-source operands.
 fn touches_vgpr(i: &Inst, v: u16) -> bool {
+    if i.interp16().is_some() {
+        // The VOP3 SRC0 field encodes attribute, channel and high-half
+        // selection, not a VGPR. The other fields are ordinary operands.
+        return i.vdst() == v || (1..3).any(|k| i.src(k) == OP_VGPR0 + v);
+    }
     let (read, written) = crate::wavered::vgpr_rw(i, v);
     read || written
 }
@@ -156,10 +161,10 @@ fn touches_vgpr(i: &Inst, v: u16) -> bool {
 /// The mask excludes special registers and SCC. An inserted sequence must preserve SCC separately.
 /// Only standalone compute programs with complete direct control flow are supported.
 pub fn scratch_sgprs_before(code: &[Inst], pcs: &[u32]) -> Result<crate::HashMap<u32, u128>, Refusal> {
-    scratch_sgprs_before_with_relative(code, pcs, &crate::HashSet::default())
+    scratch_sgprs_before_with_relative(code, pcs, &crate::HashSet::default(), false)
 }
 
-fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relative: &crate::HashSet<u32>) -> Result<crate::HashMap<u32, u128>, Refusal> {
+fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relative: &crate::HashSet<u32>, replace_image_resources: bool) -> Result<crate::HashMap<u32, u128>, Refusal> {
     const GENERAL: u128 = (1u128 << OP_VCC_LO) - 1;
     let known_pcs: crate::HashSet<u32> = code.iter().map(|i| i.pc).collect();
     let end = code.last().map_or(0, |i| i.pc + 4 * i.len as u32);
@@ -187,6 +192,11 @@ fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relativ
             // The proved VOP1 move addresses VGPRs through M0, never SGPR
             // arrays. Its only possible ordinary scalar read is fixed SRC0.
             range(i.src(0), 1)
+        } else if replace_image_resources && i.enc == Enc::Mimg {
+            // The host-table lowering replaces every MIMG T# operand, and
+            // only that operand. Preserve any overlapping sampler and any
+            // ordinary scalar reads of the original register group.
+            range(i.mimg_ssamp(), 4)
         } else {
             (0..OP_VCC_LO).fold(0u128, |mask, r| {
                 mask | ((crate::wavered::reads_sgpr(i, r) as u128) << r)
@@ -215,6 +225,21 @@ fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relativ
         let written = match name {
             "s_mov_b32" | "s_movk_i32" => range(i.sdst(), 1),
             "s_mov_b64" => range(i.sdst(), 2),
+            // Scalar loads execute uniformly, including EXEC=0, and define
+            // the entire destination tuple. This more precise kill rule is
+            // used only by the host-table scratch fallback; ACO inserts the
+            // corresponding physical-register memory wait dependencies.
+            _ if replace_image_resources && i.enc == Enc::Smem => {
+                let width = match name {
+                    "s_load_dword" | "s_buffer_load_dword" => 1,
+                    "s_load_dwordx2" | "s_buffer_load_dwordx2" => 2,
+                    "s_load_dwordx4" | "s_buffer_load_dwordx4" => 4,
+                    "s_load_dwordx8" | "s_buffer_load_dwordx8" => 8,
+                    "s_load_dwordx16" | "s_buffer_load_dwordx16" => 16,
+                    _ => 0,
+                };
+                range(i.sdst(), width)
+            }
             _ => 0,
         };
         uses.push(read);
@@ -282,6 +307,8 @@ pub struct Opts {
     /// Actual entry VGPR allocation in addressable registers (at most 256).
     /// Required for bounded relative VGPR moves. Scratch starts above it.
     pub guest_vgprs: Option<u16>,
+    /// Actual guest wave size, needed to prove lane-selection loops.
+    pub guest_wave: Option<u8>,
 }
 
 /// The VGPR after the highest `words` name.
@@ -375,7 +402,7 @@ fn relative_moves(code: &[Inst], opts: &Opts) -> Result<crate::HashMap<u32, Vec<
     if opts.calls || highest_vgpr(code).is_some_and(|v| v >= allocation) {
         return Err(Refusal("relative VGPR allocation does not cover the program".into()));
     }
-    let sets = crate::translate::relative::m0_sets(code).ok_or_else(|| Refusal("relative VGPR index set is unproved".into()))?;
+    let sets = crate::translate::relative::m0_sets_native(code, opts.guest_wave).ok_or_else(|| Refusal("relative VGPR index set is unproved".into()))?;
     let mut result = crate::HashMap::default();
     for i in relative {
         let name = i.base_name().unwrap_or("");
@@ -435,6 +462,10 @@ fn relative_move(i: &Inst, moves: &[RelativeMove], mut free: u128) -> Result<Vec
         exits.push(a.words().len());
         a.sopp("s_branch", 0);
     }
+    // A proved waterfall may enter with EXEC == 0. READFIRSTLANE then
+    // supplies a stale index outside the active-lane set. The default arm
+    // must remain an ordinary EXEC-masked move using a proved in-range
+    // register, so an empty wave cannot write or jump out of the program.
     emit_move(&mut a, *moves.last().unwrap(), Some(saved_scc));
     let restore = a.words().len();
     a.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
@@ -530,7 +561,7 @@ pub fn plain_vsharp_uses(
         if formatted && host_vsharp_format(guest_format).is_none() {
             return Err(Refusal(format!("{:#x}: V# format {guest_format} has no corresponding host format", i.pc)));
         }
-        uses.push(VsharpUse { pc: i.pc, guest_format: Some(guest_format) });
+        uses.push(VsharpUse { pc: i.pc, guest_format: Some(guest_format), scalar_byte_stride: false });
     }
     Ok(uses)
 }
@@ -577,6 +608,41 @@ fn dynamic_resource_format(a: &mut crate::asm::Asm, word: u16, free: &mut u128, 
 /// Copy a plain descriptor into dead scalar registers and convert its layout. The
 /// native gfx1011 and gfx1036 bounds probes agree with gfx11's end checks, so the
 /// guest OOB_SELECT bits and the hardware memory instruction remain intact.
+/// Scalar buffer loads use the base, stride and record count; the guest's
+/// format and vector addressing fields do not select the load width. On GFX12
+/// clear stride scaling and compression bits and give the copy a valid format.
+fn scalar_vsharp_shim(i: &Inst, mut free: u128, byte_stride: bool) -> Result<Vec<u32>, Refusal> {
+    use crate::asm::{Asm, Src::{I, L, S}};
+    let source = i.smem_sbase();
+    if !i.base_name().is_some_and(|name| name.starts_with("s_buffer_load_dword"))
+        || i.smem_soffset() != crate::OP_NULL || i.smem_offset() < 0 || i.smem_offset() % 4 != 0
+        || source % 4 != 0 || source + 4 > OP_VCC_LO
+    {
+        return Err(Refusal(format!("{:#x}: unsupported scalar buffer descriptor", i.pc)));
+    }
+    let unavailable = || Refusal(format!("{:#x}: no scalar scratch registers for scalar V# shim", i.pc));
+    let descriptor = take_sgprs(&mut free, 4, 4).ok_or_else(unavailable)?;
+    let saved_scc = take_sgprs(&mut free, 1, 1).ok_or_else(unavailable)?;
+    let mut a = Asm::new();
+    a.sop2("s_cselect_b32", saved_scc, I(1), I(0));
+    a.sop1("s_mov_b64", descriptor, S(source));
+    a.sop1("s_mov_b64", descriptor + 2, S(source + 2));
+    if byte_stride {
+        // GFX12 scalar addressing uses base + offset and the bounds rule
+        // (stride == 0 ? 1 : stride) * num_records. A byte-stride-one
+        // descriptor has the same byte extent with STRIDE zero, while zero
+        // is dword aligned. Only the copy changes; vector V# uses keep their
+        // original guest addressing mode and descriptor values.
+        a.sop2("s_and_b32", descriptor + 1, S(descriptor + 1), L(0xffff));
+    }
+    a.sop2("s_and_b32", descriptor + 3, S(descriptor + 3), L(!((0xff << 12) | (0xf << 24))));
+    a.sop2("s_or_b32", descriptor + 3, S(descriptor + 3), L(20 << 12));
+    a.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
+    let mut words = a.words();
+    words.extend([(i.w0 & !0x3f) | u32::from(descriptor / 2), i.w1]);
+    Ok(words)
+}
+
 fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128, dynamic_formats: bool) -> Result<Vec<u32>, Refusal> {
     use crate::asm::Asm;
     use crate::asm::Src::{I, L, S};
@@ -733,6 +799,9 @@ pub struct VsharpUse {
     pub pc: u32,
     /// Required for formatted MUBUF operations; optional for untyped uses if proved by the caller.
     pub guest_format: Option<u8>,
+    /// A proved stride-one scalar descriptor whose byte count is dword aligned.
+    /// The GFX12 scalar shim clears STRIDE in its separate descriptor copy.
+    pub scalar_byte_stride: bool,
 }
 
 /// Re-encode a standalone compute program for gfx11/12 and convert V#s at selected buffer
@@ -800,7 +869,7 @@ pub fn common_subset_with_image_uses(
         let mut pcs: Vec<_> = shim_uses.keys().chain(sampler_uses.keys()).chain(image_uses.keys()).chain(relative.keys()).copied().chain(bvh_pcs.iter().copied()).collect();
         pcs.sort_unstable();
         pcs.dedup();
-        let masks = scratch_sgprs_before_with_relative(&code, &pcs, &relative.keys().copied().collect())?;
+        let masks = scratch_sgprs_before_with_relative(&code, &pcs, &relative.keys().copied().collect(), false)?;
         if masks.len() != pcs.len() {
             return Err(Refusal("descriptor shim PC outside the program".into()));
         }
@@ -909,10 +978,21 @@ pub fn common_subset_with_image_uses(
             continue;
         }
         if let Some(&use_info) = shim_uses.get(&i.pc) {
-            let mut rewritten = vsharp_shim(i, use_info, scratch[&i.pc] & !reserved_sgprs, opts.dynamic_vsharp_formats)?;
-            let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
-            last_copy = Some(copy);
-            st.descriptor_reuses += reused as u32;
+            let free = scratch[&i.pc] & !reserved_sgprs;
+            let rewritten = if i.enc == Enc::Smem {
+                // A scalar load can write its own source descriptor; every
+                // subsequent scalar use must read the new guest value.
+                scalar_vsharp_shim(i, free, use_info.scalar_byte_stride)?
+            } else {
+                if use_info.scalar_byte_stride {
+                    return Err(Refusal(format!("{:#x}: scalar byte-stride proof on vector buffer use", i.pc)));
+                }
+                let mut words = vsharp_shim(i, use_info, free, opts.dynamic_vsharp_formats)?;
+                let (copy, reused) = reuse_descriptor_copy(&mut words, i, previous, entries.contains(&i.pc));
+                last_copy = Some(copy);
+                st.descriptor_reuses += reused as u32;
+                words
+            };
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("V# shim decode: {}", e.0)))?.len() as u32;
             st.vsharp_shims += 1;
             chunks.push(rewritten);
@@ -1335,6 +1415,130 @@ mod tests {
     }
 
     #[test]
+    fn packed_interpolation_attribute_bits_are_not_vgprs() {
+        // v_interp_p1ll_f16 with attribute 3, channel 3, high half.
+        let words = [0xd7420004, (3 | 3 << 6 | 1 << 8) | (256 + 1) << 9, 0xbf810000];
+        assert_eq!(first_free_vgpr(&words).unwrap(), 5);
+    }
+
+    #[test]
+    fn native_wave32_waterfall_proves_multiple_relative_reads() {
+        use crate::asm::{Mods, Src::{Code, I, L, S, V}};
+        let mut a = Asm::new();
+        for v in 6..18 {
+            a.vop1("v_mov_b32", v, I(v as i32 + 10));
+        }
+        a.sop1("s_mov_b32", crate::OP_VCC_LO, L(0xaaaaaaaa));
+        a.sop1("s_mov_b32", 19, Code(crate::OP_EXEC_LO));
+        a.sop1("s_mov_b32", 17, Code(crate::OP_EXEC_LO));
+        a.vop3("v_cndmask_b32", 25, &[I(8), I(15), Code(crate::OP_VCC_LO)], Mods::default());
+        a.vop1("v_ffbl_b32", 23, V(25));
+        a.vop3("v_lshl_add_u32", 26, &[V(23), I(1), V(23)], Mods::default());
+        let head = a.words().len();
+        a.vop1("v_readfirstlane_b32", 18, V(26));
+        a.vopc("v_cmpx_eq_u32", S(18), 26);
+        a.sop1("s_mov_b32", crate::OP_M0, S(18));
+        a.vop1("v_movrels_b32", 24, V(6));
+        a.vop1("v_movrels_b32", 30, V(7));
+        a.sop2("s_andn2_b32", 17, S(17), Code(crate::OP_EXEC_LO));
+        a.sop1("s_mov_b32", crate::OP_EXEC_LO, S(17));
+        let back = head as i32 - a.words().len() as i32 - 1;
+        a.sopp("s_cbranch_scc1", back as i16 as u16);
+        a.sop1("s_mov_b32", crate::OP_EXEC_LO, S(19));
+        a.sop2("s_cselect_b32", 2, I(1), I(0));
+        a.end();
+        let words = a.words();
+        let code = crate::decode_words(&words).unwrap();
+        let proof = crate::translate::relative::m0_sets_native(&code, Some(32)).unwrap();
+        assert_eq!(proof.len(), 2);
+        assert!(proof.values().all(|values| values == &[0, 3, 6, 9]));
+        let opts = Opts { guest_vgprs: Some(32), guest_wave: Some(32), ..Opts::default() };
+        let (host, stats) = common_subset_with(&words, &opts).unwrap();
+        assert_eq!(stats.relative_moves, 2);
+        let (gs, gv) = run(&words, 32);
+        let (hs, hv) = run(&host, 32);
+        assert_eq!(gv, hv);
+        assert_eq!(gs[2], hs[2]);
+        assert!(common_subset_with(&words, &Opts { guest_wave: Some(64), ..opts }).is_err());
+    }
+
+    #[test]
+    fn relative_default_arm_is_an_exec_masked_move() {
+        use crate::asm::Src::{Code, I, V};
+        let mut guest = Asm::new();
+        guest.vop1("v_movrels_b32", 24, V(6));
+        let code = crate::decode_words(&guest.words()).unwrap();
+        let moves = [RelativeMove { m0: 0, dst: 24, src: OP_VGPR0 + 6 },
+                     RelativeMove { m0: 9, dst: 24, src: OP_VGPR0 + 15 }];
+        let words = relative_move(&code[0], &moves, 1 << 10).unwrap();
+        let mut sequence = words.clone();
+        sequence.push(0xbf810000);
+        let lowered = crate::decode_words(&sequence).unwrap();
+        let default = &lowered[lowered.len() - 3];
+        assert_eq!(default.base_name(), Some("v_mov_b32"));
+        assert_eq!((default.vdst(), default.src(0)), (24, OP_VGPR0 + 15));
+        assert!(lowered.iter().any(|i| i.base_name() == Some("s_cbranch_scc0") && i.branch_target() == Some(default.pc)));
+
+        let mut a = Asm::new();
+        a.vop1("v_mov_b32", 24, I(55));
+        a.vop1("v_mov_b32", 15, I(99));
+        a.sop1("s_mov_b32", 19, Code(crate::OP_EXEC_LO));
+        a.sop1("s_mov_b32", crate::OP_EXEC_LO, I(0));
+        a.sop1("s_mov_b32", crate::OP_M0, I(63));
+        a.sopc("s_cmp_eq_u32", I(1), I(1));
+        a.raw(&words);
+        a.sop1("s_mov_b32", crate::OP_EXEC_LO, crate::asm::Src::S(19));
+        a.sop2("s_cselect_b32", 2, I(1), I(0));
+        a.end();
+        let (sgprs, vgprs) = run(&a.words(), 32);
+        assert!(vgprs[24][..32].iter().all(|&value| value == 55));
+        assert_eq!(sgprs[2], 1);
+    }
+
+    #[test]
+    fn native_wave64_waterfall_proves_wait_prefixed_relative_reads() {
+        use crate::asm::{Mods, Src::{Code, I, L, S, V}};
+        let mut a = Asm::new();
+        for v in 6..18 {
+            a.vop1("v_mov_b32", v, I(v as i32 + 10));
+        }
+        a.sop1("s_mov_b32", crate::OP_VCC_LO, L(0xaaaaaaaa));
+        a.sop1("s_mov_b32", crate::OP_VCC_HI, L(0x55555555));
+        a.sop1("s_mov_b64", 20, Code(crate::OP_EXEC_LO));
+        a.sop1("s_mov_b64", 16, Code(crate::OP_EXEC_LO));
+        a.vop3("v_cndmask_b32", 25, &[I(8), I(15), Code(crate::OP_VCC_LO)], Mods::default());
+        a.vop1("v_ffbl_b32", 23, V(25));
+        a.vop3("v_lshl_add_u32", 26, &[V(23), I(1), V(23)], Mods::default());
+        let head = a.words().len();
+        a.sopp("s_nop", 0);
+        a.vop1("v_readfirstlane_b32", 18, V(26));
+        a.vopc("v_cmpx_eq_u32", S(18), 26);
+        a.sop1("s_mov_b32", crate::OP_M0, S(18));
+        a.vop1("v_movrels_b32", 24, V(6));
+        a.vop1("v_movrels_b32", 30, V(7));
+        a.sop2("s_andn2_b64", 16, S(16), Code(crate::OP_EXEC_LO));
+        a.sop1("s_mov_b64", crate::OP_EXEC_LO, S(16));
+        let back = head as i32 - a.words().len() as i32 - 1;
+        a.sopp("s_cbranch_scc1", back as i16 as u16);
+        a.sop1("s_mov_b64", crate::OP_EXEC_LO, S(20));
+        a.sop2("s_cselect_b32", 2, I(1), I(0));
+        a.end();
+        let words = a.words();
+        let code = crate::decode_words(&words).unwrap();
+        let proof = crate::translate::relative::m0_sets_native(&code, Some(64)).unwrap();
+        assert_eq!(proof.len(), 2);
+        assert!(proof.values().all(|values| values == &[0, 3, 6, 9]));
+        let opts = Opts { guest_vgprs: Some(32), guest_wave: Some(64), ..Opts::default() };
+        let (host, stats) = common_subset_with(&words, &opts).unwrap();
+        assert_eq!(stats.relative_moves, 2);
+        let (gs, gv) = run_code_wave(&code, 32, 0x10_7000_0000, vec![], true);
+        let (hs, hv) = run_code_wave(&crate::decode_words(&host).unwrap(), 32, 0x10_7000_0000, vec![], true);
+        assert_eq!(gv, hv);
+        assert_eq!(gs[2], hs[2]);
+        assert!(common_subset_with(&words, &Opts { guest_wave: Some(32), ..opts }).is_err());
+    }
+
+    #[test]
     fn listing_checks_lengths_and_labels_from_encoded_branches() {
         let mut a = Asm::new();
         a.sopp("s_cbranch_scc0", 1);
@@ -1430,9 +1634,13 @@ mod tests {
 
     /// The same for decoded (linked) code at `code_base` with `user` in the first SGPRs.
     fn run_code(code: &[Inst], vgprs: usize, code_base: u64, user: Vec<u32>) -> (Vec<u32>, Vec<[u32; 64]>) {
+        run_code_wave(code, vgprs, code_base, user, false)
+    }
+
+    fn run_code_wave(code: &[Inst], vgprs: usize, code_base: u64, user: Vec<u32>, wave64: bool) -> (Vec<u32>, Vec<[u32; 64]>) {
         let last = std::rc::Rc::new(std::cell::RefCell::new((Vec::new(), Vec::new())));
         let mut env = NoMem;
-        let launch = Launch { wave64: false, local_size: [32, 1, 1], rsrc2: (user.len() as u32) << 1, user, group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base, float_mode: 0xC0, probe: None };
+        let launch = Launch { wave64, local_size: [if wave64 { 64 } else { 32 }, 1, 1], rsrc2: (user.len() as u32) << 1, user, group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base, float_mode: 0xC0, probe: None };
         {
             let mut g = Group::new(code, &mut env, launch);
             let l = last.clone();
@@ -1481,7 +1689,7 @@ mod tests {
                 }, slots: vec![],
             };
             assert_eq!(run_emu(&case).unwrap(), case.expect);
-            let use_info = VsharpUse { pc, guest_format: None };
+            let use_info = VsharpUse { pc, guest_format: None, scalar_byte_stride: false };
             let (out, stats) = common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[use_info], 0xff).unwrap();
             assert_eq!(stats.vsharp_shims, 1);
             case.code = out;
@@ -1515,11 +1723,31 @@ mod tests {
         let mut case = Case { name: "formatted V# shim".into(), wave64: true, waves: 1, lds: 0,
             code: a.words(), input, expect, slots: vec![] };
         assert_eq!(run_emu(&case).unwrap(), case.expect);
-        assert!(common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[VsharpUse { pc, guest_format: None }], 0xff).is_err());
-        let use_info = VsharpUse { pc, guest_format: Some(22) };
+        assert!(common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[VsharpUse { pc, guest_format: None, scalar_byte_stride: false }], 0xff).is_err());
+        let use_info = VsharpUse { pc, guest_format: Some(22), scalar_byte_stride: false };
         let (out, _) = common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[use_info], 0xff).unwrap();
         case.code = out;
         assert_eq!(run_emu(&case).unwrap(), case.expect);
+    }
+
+    #[test]
+    fn host_table_scratch_keeps_sampler_and_other_live_inputs() {
+        // MIMG T# s[32:39] overlaps S# s[36:39]. A later scalar load
+        // unconditionally defines s[48:55] before the scalar consumer.
+        let mut words = vec![0xf09c0108, 0x0128070c, 0xf40c0c04, 0xfa000000];
+        let mut tail = Asm::new();
+        tail.sop1("s_mov_b32", 10, crate::asm::Src::S(48));
+        tail.end();
+        words.extend(tail.words());
+        let code = crate::decode_words(&words).unwrap();
+        assert_eq!((code[0].mimg_srsrc(), code[0].mimg_ssamp(), code[1].sdst()), (32, 36, 48));
+        let ordinary = scratch_sgprs_before(&code, &[0]).unwrap()[&0];
+        let replaced = scratch_sgprs_before_with_relative(&code, &[0], &crate::HashSet::default(), true).unwrap()[&0];
+        assert_eq!(ordinary & (15u128 << 32), 0);
+        assert_eq!(replaced & (15u128 << 32), 15u128 << 32);
+        assert_eq!(replaced & (15u128 << 36), 0);
+        assert_eq!(ordinary & (1u128 << 48), 0);
+        assert_eq!(replaced & (255u128 << 48), 255u128 << 48);
     }
 
     #[test]
@@ -1528,7 +1756,7 @@ mod tests {
         let mut a = Asm::new();
         a.mubuf("buffer_load_format_d16_x", 1, 0, 0, I(0), 0, false, true);
         a.end();
-        let use_info = VsharpUse { pc: 0, guest_format: Some(11) };
+        let use_info = VsharpUse { pc: 0, guest_format: Some(11), scalar_byte_stride: false };
         let (out, _) = common_subset_with_vsharp_uses(&a.words(), &Opts::default(), &[use_info], 0xf).unwrap();
         let code = crate::decode_program(&out).unwrap();
         assert_eq!(code.iter().filter(|i| i.base_name() == Some("buffer_load_format_d16_x")).count(), 1);
@@ -1562,7 +1790,7 @@ mod tests {
                 slots: vec![],
             };
             assert_eq!(run_emu(&case).unwrap(), case.expect);
-            let use_info = VsharpUse { pc, guest_format: None };
+            let use_info = VsharpUse { pc, guest_format: None, scalar_byte_stride: false };
             let (out, _) = common_subset_with_vsharp_uses(&case.code, &Opts::default(), &[use_info], 0xff).unwrap();
             case.code = out;
             assert_eq!(run_emu(&case).unwrap(), case.expect);
@@ -1585,7 +1813,7 @@ mod tests {
         assert_eq!(run_emu(&case).unwrap(), case.expect);
         let original = case.code.clone();
         for guest_format in [None, Some(0)] {
-            let use_info = VsharpUse { pc, guest_format };
+            let use_info = VsharpUse { pc, guest_format, scalar_byte_stride: false };
             let (out, _) = common_subset_with_vsharp_uses(&original, &Opts::default(), &[use_info], 0xff).unwrap();
             case.code = out;
             assert_eq!(run_emu(&case).unwrap(), case.expect);
@@ -1661,7 +1889,7 @@ mod tests {
         a.mubuf("buffer_load_dword", 1, 0, 0, I(4), 2, false, false);
         a.end();
         let words = a.words();
-        let uses = [VsharpUse { pc: 0, guest_format: Some(20) }];
+        let uses = [VsharpUse { pc: 0, guest_format: Some(20), scalar_byte_stride: false }];
         let (out, _) = common_subset_with_vsharp_uses(&words, &Opts::default(), &uses, 0xf).unwrap();
         let code = crate::decode_program(&out).unwrap();
         let mem = code.iter().position(|i| i.enc == Enc::Mubuf).unwrap();
@@ -1773,7 +2001,7 @@ mod tests {
             a.end();
             let words = a.words();
             let code = crate::decode_program(&words).unwrap();
-            let uses: Vec<_> = code.iter().filter(|i| i.enc == Enc::Mubuf).map(|i| VsharpUse { pc: i.pc, guest_format: Some(20) }).collect();
+            let uses: Vec<_> = code.iter().filter(|i| i.enc == Enc::Mubuf).map(|i| VsharpUse { pc: i.pc, guest_format: Some(20), scalar_byte_stride: false }).collect();
             let (out, stats) = common_subset_with_vsharp_uses(&words, &Opts::default(), &uses, 0xf).unwrap();
             assert_eq!(stats.vsharp_shims, 3);
             assert_eq!(stats.descriptor_reuses, if branch { 1 } else { 2 });
@@ -1811,7 +2039,7 @@ mod tests {
             a.end();
             let words = a.words();
             let code = crate::decode_program(&words).unwrap();
-            let uses: Vec<_> = code.iter().filter(|i| i.enc == Enc::Mubuf).map(|i| VsharpUse { pc: i.pc, guest_format: Some(20) }).collect();
+            let uses: Vec<_> = code.iter().filter(|i| i.enc == Enc::Mubuf).map(|i| VsharpUse { pc: i.pc, guest_format: Some(20), scalar_byte_stride: false }).collect();
             let (_, stats) = common_subset_with_vsharp_uses(&words, &Opts::default(), &uses, 0x1ff).unwrap();
             assert_eq!(stats.descriptor_reuses, if branch { 0 } else { 1 });
         }
