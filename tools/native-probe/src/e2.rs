@@ -125,7 +125,9 @@ const ACQUIRE_MEM: u32 = 0x58;
 const RELEASE_MEM: u32 = 0x49;
 const SHADER_TYPE_CS: u32 = 1 << 1;
 
-struct Ib(Vec<u32>);
+/// The indirect buffer: packets, and whether the device is gfx12 (GCR_CNTL without GL1/GLM; no GCR
+/// actions in RELEASE_MEM here: the kernel's end-of-IB fence writes GL2 back).
+struct Ib(Vec<u32>, bool);
 impl Ib {
     fn sh(&mut self, reg: u32, vals: &[u32]) {
         self.0.push(pkt3(SET_SH_REG, vals.len() as u32) | SHADER_TYPE_CS);
@@ -134,12 +136,17 @@ impl Ib {
     }
     /// Invalidates the shader caches (K$, V$, GL1, GL2) before the dispatch: the CPU wrote its inputs.
     fn acquire_inv(&mut self) {
+        if self.1 {
+            let gcr = (1 << 7) | (1 << 8) | (1 << 14); // GLK_INV GLV_INV GL2_INV (gfx12: no GL1, no GLM)
+            self.0.extend_from_slice(&[pkt3(ACQUIRE_MEM, 6), 0, 0xffff_ffff, 0xff, 0, 0, 0xA, gcr]);
+            return;
+        }
         let gcr = (1 << 5) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 14); // GLM_INV GLK_INV GLV_INV GL1_INV GL2_INV
         self.0.extend_from_slice(&[pkt3(ACQUIRE_MEM, 6), 0, 0xffff_ffff, 0x00ff_ffff, 0, 0, 0xA, gcr]);
     }
     /// Bottom-of-pipe timestamp (64 bit) to `va`, optionally writing back GL2 first.
     fn timestamp(&mut self, va: u64, writeback: bool) {
-        let gcr = if writeback { (1 << 12) | (1 << 21) } else { 0 }; // GLM_WB GL2_WB (RELEASE_MEM layout)
+        let gcr = if writeback && !self.1 { (1 << 12) | (1 << 21) } else { 0 }; // GLM_WB GL2_WB (RELEASE_MEM layout)
         let ev = 0x28 | (5 << 8) | gcr; // BOTTOM_OF_PIPE_TS, event index 5
         self.0.extend_from_slice(&[pkt3(RELEASE_MEM, 6), ev, 3 << 29, va as u32, (va >> 32) as u32, 0, 0, 0]);
     }
@@ -315,7 +322,8 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     let host_vgprs = ((spec.rsrc1 & 0x3f)).max((spec.host_vgprs.max(1) - 1) / 4);
     // gfx11: VGPRS (wave64 granule 4) recomputed; FLOAT_MODE, DX10_CLAMP, MEM_ORDERED kept; IEEE off.
     let rsrc1 = (spec.rsrc1 & !0x3f) | host_vgprs;
-    let mut ib = Ib(Vec::new());
+    let gfx12 = gpu.name.contains("GFX12");
+    let mut ib = Ib(Vec::new(), gfx12);
     ib.acquire_inv();
     ib.timestamp(ts_va, false);
     ib.sh(0xB830, &[(spec.code_va >> 8) as u32, (spec.code_va >> 40) as u32]); // COMPUTE_PGM_LO/HI
@@ -326,6 +334,7 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     ib.sh(0xB864, &[0xffff_ffff, 0xffff_ffff]); // STATIC_THREAD_MGMT_SE2/3
     ib.sh(0xB8AC, &[0, 0, 0, 0]); // STATIC_THREAD_MGMT_SE4..7
     ib.sh(0xB8BC, &[64]); // DISPATCH_INTERLEAVE (RADV's value)
+    ib.sh(0xB9F4, &[0]); // COMPUTE_DISPATCH_TUNNEL (Mesa's gfx11/12 preamble value)
     ib.sh(0xB900, &spec.user);
     // initiator: the guest's (COMPUTE_SHADER_EN, ORDER_MODE, ...) + FORCE_START_AT_000; wave64.
     ib.0.extend_from_slice(&[pkt3(DISPATCH_DIRECT, 3) | SHADER_TYPE_CS, spec.groups[0], spec.groups[1], spec.groups[2], (spec.initiator | 4) & !(1 << 15)]);
@@ -358,7 +367,7 @@ pub fn run(spec_path: &str, reps: u32) -> Result<(), String> {
     };
     // Pre-flight: the submission path alone (two timestamps, no dispatch).
     {
-        let mut nb = Ib(Vec::new());
+        let mut nb = Ib(Vec::new(), gfx12);
         nb.timestamp(ts_va + 0x40, false);
         nb.timestamp(ts_va + 0x48, true);
         unsafe { std::ptr::copy_nonoverlapping(nb.0.as_ptr() as *const u8, ib_cpu.add(0x4000), nb.0.len() * 4) };
