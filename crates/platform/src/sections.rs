@@ -48,6 +48,8 @@ pub enum Sec {
 
 struct State {
     dmem: HANDLE,
+    #[cfg(unix)]
+    dmem_size: u64,
     anon: HANDLE,
     anon_size: u64,
     /// Free anon offsets: start -> size (made on first use: `reserve` may
@@ -392,6 +394,8 @@ fn reserve_with(base: u64, size: u64, dmem_size: u64, anon_size: u64, guest: boo
         }
         *STATE.lock() = Some(State {
             dmem,
+            #[cfg(unix)]
+            dmem_size,
             anon,
             anon_size,
             anon_free: BTreeMap::new(),
@@ -620,7 +624,7 @@ pub fn section_fd(sec: Sec) -> std::io::Result<std::os::fd::OwnedFd> {
 }
 
 #[cfg(unix)]
-static DMEM_VIEW: std::sync::OnceLock<Result<u64, String>> = std::sync::OnceLock::new();
+static DMEM_VIEW: std::sync::OnceLock<Result<(u64, u64), String>> = std::sync::OnceLock::new();
 
 /// The file and offset behind [a, a+n) of `dmem_view`, if all of it is in the view (which no
 /// section mapping records: without this its import as a dma-buf was refused, and every chunk
@@ -629,8 +633,8 @@ static DMEM_VIEW: std::sync::OnceLock<Result<u64, String>> = std::sync::OnceLock
 pub fn dmem_view_piece(a: u64, n: u64) -> Option<(std::sync::Arc<std::os::fd::OwnedFd>, u64)> {
     use std::os::fd::OwnedFd;
     static FD: std::sync::OnceLock<Option<std::sync::Arc<OwnedFd>>> = std::sync::OnceLock::new();
-    let base = *DMEM_VIEW.get()?.as_ref().ok()?;
-    let off = a.checked_sub(base).filter(|o| o.checked_add(n).is_some_and(|e| e <= crate::guestmem::DMEM_SIZE))?;
+    let (base, len) = *DMEM_VIEW.get()?.as_ref().ok()?;
+    let off = a.checked_sub(base).filter(|o| o.checked_add(n).is_some_and(|e| e <= len))?;
     let fd = FD.get_or_init(|| section_fd(Sec::Dmem).ok().map(std::sync::Arc::new));
     Some((fd.clone()?, off))
 }
@@ -639,16 +643,71 @@ pub fn dmem_view_piece(a: u64, n: u64) -> Option<(std::sync::Arc<std::os::fd::Ow
 /// never unmapped or protected, what `gpu::dmempool` imports.
 #[cfg(unix)]
 pub fn dmem_view() -> Result<u64, String> {
-    DMEM_VIEW.get_or_init(|| {
-        let h = handle(Sec::Dmem).ok_or("sections not set up")?;
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), crate::guestmem::DMEM_SIZE as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_NORESERVE, h as usize as i32 - 1, 0) };
-        if p == libc::MAP_FAILED { Err(format!("mapping direct memory: {}", std::io::Error::last_os_error())) } else { Ok(p as u64) }
-    }).clone()
+    section_view(Sec::Dmem).map(|(base, _)| base)
 }
 
 #[cfg(not(unix))]
 pub fn dmem_view() -> Result<u64, String> {
     Err("Linux only".into())
+}
+
+/// Permanent read/write view of a section and its byte length. On Linux these views are
+/// independent of the guest's virtual mappings and protections. The section manager owns them
+/// for the process lifetime. Call only after section setup.
+#[cfg(unix)]
+pub fn section_view(sec: Sec) -> Result<(u64, u64), String> {
+    static ANON_VIEW: std::sync::OnceLock<Result<(u64, u64), String>> = std::sync::OnceLock::new();
+    let cache = match sec { Sec::Dmem => &DMEM_VIEW, Sec::Anon => &ANON_VIEW };
+    cache.get_or_init(|| {
+        let (h, len) = STATE.lock().as_ref().map(|s| match sec {
+            Sec::Dmem => (s.dmem, s.dmem_size),
+            Sec::Anon => (s.anon, s.anon_size),
+        }).ok_or("sections not set up")?;
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_NORESERVE, h as usize as i32 - 1, 0) };
+        if p == libc::MAP_FAILED {
+            Err(format!("mapping {sec:?} memory: {}", std::io::Error::last_os_error()))
+        } else {
+            Ok((p as u64, len))
+        }
+    }).clone()
+}
+
+#[cfg(not(unix))]
+pub fn section_view(_sec: Sec) -> Result<(u64, u64), String> {
+    Err("permanent physical views unavailable on this host".into())
+}
+
+/// Resolve a byte interval in a permanent section view. The raw pointer alone does not pin
+/// the physical allocation, protect against concurrent writes, or perform write tracking.
+pub fn phys_view(sec: Sec, off: u64, len: u64) -> Result<*mut u8, String> {
+    let (base, section_len) = section_view(sec)?;
+    if off.checked_add(len).is_none_or(|end| end > section_len) {
+        return Err(format!("physical {sec:?} range {off:#x}+{len:#x} exceeds section {section_len:#x}"));
+    }
+    Ok((base + off) as *mut u8)
+}
+
+/// Copies bytes from a physical backing interval, independent of guest VA mappings.
+///
+/// # Safety
+/// The caller must keep the backing allocated and synchronize all conflicting accesses.
+/// The source must not overlap the output, including through another view of the same pages.
+pub unsafe fn phys_read(sec: Sec, off: u64, out: &mut [u8]) -> Result<(), String> {
+    let source = phys_view(sec, off, out.len() as u64)?;
+    unsafe { std::ptr::copy_nonoverlapping(source, out.as_mut_ptr(), out.len()) };
+    Ok(())
+}
+
+/// Copies bytes into a physical backing interval. Callers handle observer/write-journal
+/// notifications where the write's semantics require them.
+///
+/// # Safety
+/// The caller must keep the backing allocated and synchronize all conflicting accesses.
+/// The destination must not overlap the input, including through another view of the same pages.
+pub unsafe fn phys_write(sec: Sec, off: u64, data: &[u8]) -> Result<(), String> {
+    let destination = phys_view(sec, off, data.len() as u64)?;
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), destination, data.len()) };
+    Ok(())
 }
 
 /// How [0, n) is split to be zeroed by at most `threads` threads: parts of whole 2 MiB, none under
@@ -1133,6 +1192,20 @@ mod tests {
         assert_eq!(anon_alloc(4 * k), Some(0));
         map_new_view(at, 4 * k, Sec::Anon, 0, PAGE_READWRITE, test_hooks()).unwrap();
         assert_eq!(unsafe { std::ptr::read_volatile((at + k) as *const u32) }, 0);
+        #[cfg(unix)]
+        unsafe {
+            let (physical, len) = section_view(Sec::Anon).unwrap();
+            assert_eq!(len, 64 << 20);
+            phys_write(Sec::Anon, k, &0x1234_5678u32.to_ne_bytes()).unwrap();
+            assert_eq!(std::ptr::read_volatile((at + k) as *const u32), 0x1234_5678);
+            unmap_view(at).unwrap();
+            let mut bytes = [0; 4];
+            phys_read(Sec::Anon, k, &mut bytes).unwrap();
+            assert_eq!(u32::from_ne_bytes(bytes), 0x1234_5678);
+            assert_eq!(phys_view(Sec::Anon, k, 4).unwrap() as u64, physical + k);
+            assert!(phys_view(Sec::Anon, len - 1, 2).is_err());
+            map_view(at, 4 * k, Sec::Anon, 0, PAGE_READWRITE, test_hooks()).unwrap();
+        }
         unmap_view(at).unwrap();
         // Direct memory keeps its contents across mappings until it is
         // allocated again; then its next mapping reads zeros.
