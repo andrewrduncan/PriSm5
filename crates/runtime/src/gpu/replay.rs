@@ -519,7 +519,7 @@ pub fn start(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) -> 
         g.frame.clear();
     }
     ACTIVE.store(true, Ordering::SeqCst);
-    let r = crate::thread::spawn_host(
+    let r = ::platform::thread::spawn_host(
         "gpu-replay",
         1 << 20,
         Box::new(move || {

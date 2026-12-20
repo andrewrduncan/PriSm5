@@ -1981,7 +1981,7 @@ fn inline_make(job: GfxJob, wait_ns: u64) -> Result<Option<Pipe>, String> {
             break;
         }
         let name = format!("gpu-gfxinline{n}");
-        let r = crate::thread::spawn_host(
+        let r = ::platform::thread::spawn_host(
             &name.clone(),
             8 << 20,
             Box::new(move || {
@@ -2144,7 +2144,7 @@ fn ensure_async_gfx_workers() {
             break;
         }
         let name = format!("gpu-gfxasync{n}");
-        let r = crate::thread::spawn_host(
+        let r = ::platform::thread::spawn_host(
             &name.clone(),
             8 << 20,
             Box::new(move || {

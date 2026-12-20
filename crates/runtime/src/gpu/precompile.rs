@@ -983,7 +983,7 @@ fn ensure_workers() {
             break;
         }
         let name = format!("gpu-precompile{n}");
-        let r = crate::thread::spawn_host(
+        let r = ::platform::thread::spawn_host(
             &name.clone(),
             8 << 20,
             Box::new(move || {

@@ -190,7 +190,7 @@ pub(super) fn queue(
     static WORKER: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
     let sender = WORKER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
-        let r = crate::thread::spawn_host(
+        let r = ::platform::thread::spawn_host(
             "gpu-fastpipe",
             8 << 20,
             Box::new(move || {

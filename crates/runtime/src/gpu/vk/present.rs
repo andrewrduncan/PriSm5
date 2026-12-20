@@ -913,7 +913,7 @@ fn headless_present() {
             HIDDEN_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
             return;
         }
-        let _ = crate::thread::spawn_host("gpu-hidden", 4 << 20, Box::new(|| {
+        let _ = ::platform::thread::spawn_host("gpu-hidden", 4 << 20, Box::new(|| {
             crate::log::set_thread_name("gpu-hidden");
             let mut seen = 0u64;
             loop {

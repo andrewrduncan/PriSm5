@@ -16,6 +16,7 @@ pub mod os {
 }
 pub mod vm;
 pub mod guestmem;
+pub mod address_wait;
 pub mod sections;
 
 #[cfg(unix)]

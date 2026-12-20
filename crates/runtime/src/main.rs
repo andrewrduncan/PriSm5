@@ -6,12 +6,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[macro_use]
-mod hostarch;
+extern crate prism_util;
+pub use prism_util::{debug, error, hostarch, info, log, trace, warn};
 mod platform;
 mod boot;
 include!("diagnostics.rs");
-#[macro_use]
-mod log;
 mod runs;
 mod ehframe;
 mod control;

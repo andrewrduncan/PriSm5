@@ -134,7 +134,7 @@ fn ensure_workers() {
             break;
         }
         let name = format!("gpu-compile{n}");
-        let r = crate::thread::spawn_host(
+        let r = ::platform::thread::spawn_host(
             &name.clone(),
             8 << 20,
             Box::new(move || {
@@ -379,7 +379,7 @@ fn rt_later(addr: u64, code_hash: u64, spec: rdna::translate::Spec) {
     RT_LATER.lock().push_back((std::time::Instant::now() + rt_delay(), addr, code_hash, spec));
     RT_CV.notify_one();
     RT_WORKER.call_once(|| {
-        let r = crate::thread::spawn_host(
+        let r = ::platform::thread::spawn_host(
             "gpu-fmt-rt",
             8 << 20,
             Box::new(|| {

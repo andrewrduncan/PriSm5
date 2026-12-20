@@ -2022,10 +2022,10 @@ fn wake_label(addr: u64, bytes: u8) {
     if ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll(addr as *const core::ffi::c_void) };
+    unsafe { ::platform::address_wait::wake_all(addr as *const core::ffi::c_void) };
     if bytes >= 8 {
         // A 32-bit wait on its upper half.
-        unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll((addr + 4) as *const core::ffi::c_void) };
+        unsafe { ::platform::address_wait::wake_all((addr + 4) as *const core::ffi::c_void) };
     }
 }
 
@@ -2046,7 +2046,7 @@ fn ensure_label_sampler() {
         if std::env::var("DS_LABEL_SAMPLER").is_ok_and(|v| v.trim() == "0") {
             return;
         }
-        if let Err(e) = crate::thread::spawn_host("gpu-labelsample", 1 << 20, Box::new(label_sampler)) {
+        if let Err(e) = ::platform::thread::spawn_host("gpu-labelsample", 1 << 20, Box::new(label_sampler)) {
             crate::warn!("gpu: no label sampler ({e})");
         }
     });
@@ -2100,7 +2100,7 @@ fn label_sampler() {
             label_event("gpu-labelsample", b'Q', a, v, r, 0);
             wake_label(a, bytes);
         }
-        crate::thread::short_sleep(if long { Duration::from_micros(50) } else { Duration::from_millis(5) });
+        ::platform::thread::short_sleep(if long { Duration::from_micros(50) } else { Duration::from_millis(5) }, super::tune::timer_sleep);
     }
 }
 
@@ -9474,11 +9474,11 @@ impl Cp {
                     break;
                 }
                 WAKE_SLEEPS.fetch_add(1, Ordering::Relaxed);
-                unsafe { crate::platform::os::Win32::System::Threading::WaitOnAddress(a as *const core::ffi::c_void, &seen as *const u64 as *const core::ffi::c_void, if wide { 8 } else { 4 }, 1) };
+                unsafe { ::platform::address_wait::wait(a as *const core::ffi::c_void, &seen as *const u64 as *const core::ffi::c_void, if wide { 8 } else { 4 }, 1) };
             } else if spins < yields {
                 std::thread::yield_now();
             } else {
-                crate::thread::short_sleep(Duration::from_micros(100));
+                ::platform::thread::short_sleep(Duration::from_micros(100), super::tune::timer_sleep);
             }
             if !reported && start.elapsed() > Duration::from_secs(3) {
                 reported = true;

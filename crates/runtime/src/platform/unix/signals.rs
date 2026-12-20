@@ -2,6 +2,7 @@
 //! called from the handler. The raw registers and pre-registered module offsets survive even
 //! when the fault happened in a host allocator. Recoverable page faults rendezvous with a
 //! service thread through a pipe and futex; shared renderer recovery runs outside the handler.
+#[cfg(test)]
 use super::vm;
 #[path = "signal_report.rs"]
 mod report;
@@ -18,38 +19,7 @@ pub fn modules(list: Vec<(u64, u64, String)>) {
     let _ = MODULES.set(list);
 }
 
-/// Must stay alive for every thread executing guest code (including guest-created threads).
-pub struct SignalStack {
-    previous: libc::stack_t,
-    _memory: vm::Reservation,
-}
-impl SignalStack {
-    pub fn new() -> std::io::Result<Self> {
-        let size = 256 * 1024;
-        let memory = vm::Reservation::new_at(0, size + 2 * vm::PAGE)?;
-        memory.protect(vm::PAGE, size, vm::READ | vm::WRITE)?;
-        let mut previous: libc::stack_t = unsafe { std::mem::zeroed() };
-        let stack = libc::stack_t {
-            ss_sp: (memory.base() + vm::PAGE) as *mut _,
-            ss_flags: 0,
-            ss_size: size,
-        };
-        if unsafe { libc::sigaltstack(&stack, &mut previous) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(Self {
-            previous,
-            _memory: memory,
-        })
-    }
-}
-impl Drop for SignalStack {
-    fn drop(&mut self) {
-        if unsafe { libc::sigaltstack(&self.previous, std::ptr::null_mut()) } != 0 {
-            unsafe { libc::_exit(127) };
-        }
-    }
-}
+pub use ::platform::thread::SignalStack;
 
 struct Line {
     bytes: [u8; 2048],

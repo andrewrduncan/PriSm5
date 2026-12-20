@@ -7628,7 +7628,7 @@ fn remap_sender() -> &'static std::sync::mpsc::Sender<RefreshJob> {
         for i in 0..2 {
             let rx = rx.clone();
             // (A guest signal stack, as every thread reading guest memory.)
-            let _ = crate::thread::spawn_host(&format!("gpu-remap-up{i}"), 8 << 20, Box::new(move || loop {
+            let _ = ::platform::thread::spawn_host(&format!("gpu-remap-up{i}"), 8 << 20, Box::new(move || loop {
                 let job = match rx.lock().recv() {
                     Ok(j) => j,
                     Err(_) => return,
@@ -8055,7 +8055,7 @@ impl CacheTiming {
 pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
     static SCRUBBER: std::sync::Once = std::sync::Once::new();
     SCRUBBER.call_once(|| {
-        if let Err(e) = crate::thread::spawn_host("gpu-texscrub", 1 << 20, Box::new(scrubber)) {
+        if let Err(e) = ::platform::thread::spawn_host("gpu-texscrub", 1 << 20, Box::new(scrubber)) {
             crate::warn!("images: no texture scrubber thread ({e})");
         }
     });

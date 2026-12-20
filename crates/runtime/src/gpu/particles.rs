@@ -46,7 +46,7 @@ pub fn start(src: dsconfig::zar::Source) {
     if !crate::game::is_demons_souls() {
         return;
     }
-    let _ = crate::thread::spawn_host("particle-scan", 1 << 20, Box::new(move || scan(&src)));
+    let _ = ::platform::thread::spawn_host("particle-scan", 1 << 20, Box::new(move || scan(&src)));
 }
 
 fn scan(src: &dsconfig::zar::Source) {

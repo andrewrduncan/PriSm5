@@ -1064,7 +1064,7 @@ fn reaper_thread() {
 fn after_completion() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        crate::thread::spawn_host("gpu-reaper", 1 << 20, Box::new(reaper_thread)).expect("gpu reaper thread");
+        ::platform::thread::spawn_host("gpu-reaper", 1 << 20, Box::new(reaper_thread)).expect("gpu reaper thread");
     });
     *REAP_KICK.lock() = true;
     REAP_CV.notify_one();
@@ -2718,7 +2718,7 @@ fn audit_start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let name = "gpu-async-audit";
-        let r = crate::thread::spawn_host(
+        let r = ::platform::thread::spawn_host(
             name,
             1 << 20,
             Box::new(move || {
@@ -4851,7 +4851,7 @@ fn compile_in_background(p: &Prepared) -> bool {
             break;
         }
         let name = format!("gpu-async{i}");
-        let _ = crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || async_worker(name)));
+        let _ = ::platform::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || async_worker(name)));
     }
     ASYNC_CV.notify_one();
     true
@@ -11309,10 +11309,10 @@ pub fn wait_done(seq: u64) {
 fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, actions: Vec<Action>, checks: Vec<verify::Check>, shaders: Vec<u64>, name: &str, gpu_labels: Vec<(u64, u64, u8)>, ops: [u64; OPS], segs: Vec<SegMark>, reset: Option<SlotReset>, on_c: bool, xq: Option<XqBatch>, _native_tracked_effect: bool, submit: impl FnOnce(u64) -> Option<SubmitSpec> + Send + 'static) -> u64 {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        crate::thread::spawn_host("gpu-complete", 1 << 20, Box::new(completion_thread)).expect("gpu completion thread");
-        crate::thread::spawn_host("gpu-submit", 1 << 20, Box::new(submitter_thread)).expect("gpu submission thread");
-        crate::thread::spawn_host("gpu-release", 1 << 20, Box::new(|| releaser_thread(0))).expect("gpu release thread");
-        crate::thread::spawn_host("gpu-release-c", 1 << 20, Box::new(|| releaser_thread(1))).expect("gpu release thread");
+        ::platform::thread::spawn_host("gpu-complete", 1 << 20, Box::new(completion_thread)).expect("gpu completion thread");
+        ::platform::thread::spawn_host("gpu-submit", 1 << 20, Box::new(submitter_thread)).expect("gpu submission thread");
+        ::platform::thread::spawn_host("gpu-release", 1 << 20, Box::new(|| releaser_thread(0))).expect("gpu release thread");
+        ::platform::thread::spawn_host("gpu-release-c", 1 << 20, Box::new(|| releaser_thread(1))).expect("gpu release thread");
     });
     let mut q = BATCHES.lock();
     let seq = NEXT_SEQ.fetch_add(1, Ordering::SeqCst);
