@@ -215,6 +215,33 @@ impl Drop for ImportedBuf {
     }
 }
 
+/// A drm syncobj from another driver or API (a Vulkan timeline semaphore exported as OPAQUE_FD),
+/// imported for submit waits: `(handle, point)` in [`Queue::submit`]'s `waits`.
+pub struct ImportedSyncobj {
+    dev: Arc<Device>,
+    pub handle: u32,
+}
+
+impl ImportedSyncobj {
+    /// Imports syncobj fd `fd` (the caller keeps and closes its fd).
+    pub fn import(dev: &Arc<Device>, fd: std::os::fd::RawFd) -> Result<ImportedSyncobj, String> {
+        let mut handle = 0u32;
+        // SAFETY: valid device, the caller's open syncobj fd, out pointer.
+        let r = unsafe { (dev.drm.f.amdgpu_cs_import_syncobj)(dev.dev, fd, &mut handle) };
+        if r != 0 {
+            return Err(format!("amdgpu_cs_import_syncobj: {}", drm::errno_text(r)));
+        }
+        Ok(ImportedSyncobj { dev: dev.clone(), handle })
+    }
+}
+
+impl Drop for ImportedSyncobj {
+    fn drop(&mut self) {
+        // SAFETY: our handle; owners drop after the submits waiting on it were made.
+        unsafe { (self.dev.drm.f.amdgpu_cs_destroy_syncobj)(self.dev.dev, self.handle) };
+    }
+}
+
 /// Which hardware engine a guest queue runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
@@ -278,6 +305,18 @@ unsafe impl Sync for QueueHandle {}
 impl QueueHandle {
     pub fn syncobj(&self) -> u32 {
         self.syncobj
+    }
+
+    /// The queue's timeline syncobj as an fd (drm syncobj; Vulkan imports it as a timeline
+    /// semaphore with OPAQUE_FD on RADV). The caller owns and closes the fd.
+    pub fn export_fd(&self) -> Result<std::os::fd::RawFd, String> {
+        let mut fd = -1;
+        // SAFETY: our syncobj and an out pointer.
+        let r = unsafe { (self.dev.drm.f.amdgpu_cs_export_syncobj)(self.dev.dev, self.syncobj, &mut fd) };
+        if r != 0 {
+            return Err(format!("amdgpu_cs_export_syncobj: {}", drm::errno_text(r)));
+        }
+        Ok(fd)
     }
 
     /// The signalled point of the timeline (failed work signals too).

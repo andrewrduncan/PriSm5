@@ -62,7 +62,8 @@ fn radv_with(exts: &[&std::ffi::CStr]) -> Radv {
         let prio = [1.0f32];
         let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&prio)];
         let names: Vec<*const std::ffi::c_char> = exts.iter().map(|e| e.as_ptr()).collect();
-        let device = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&names), None) }.expect("device");
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        let device = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&names).push_next(&mut v12), None) }.expect("device");
         let name = props.device_name_as_c_str().unwrap().to_string_lossy().into_owned();
         return Radv { _entry: entry, instance, pd, device, minor: drm.render_minor, name };
     }
@@ -1000,14 +1001,24 @@ fn gfx_des_draw_8917_colour() {
 #[test]
 #[ignore = "GPU: run on the EVO under the GPU lock"]
 fn gfx_des_draw_8917_vkimage() {
-    des_draw_8917_vkimage("10204080".repeat(6).as_str(), true);
+    des_draw_8917_vkimage("10204080".repeat(6).as_str(), true, false);
 }
 
-fn des_draw_8917_vkimage(attr_hex: &str, colour: bool) {
+/// G3c with GPU-side sync instead of CPU waits between the APIs: the Vulkan clear signals a timeline
+/// semaphore (exported as a drm syncobj, imported by backend-amd), the native submit waits on it and
+/// signals its queue's timeline syncobj (exported, imported by Vulkan as a timeline semaphore), and
+/// the Vulkan copy waits on that point. The CPU waits only for the copy at the end.
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock"]
+fn gfx_des_draw_8917_vkimage_sync() {
+    des_draw_8917_vkimage("10204080".repeat(6).as_str(), true, true);
+}
+
+fn des_draw_8917_vkimage(attr_hex: &str, colour: bool, gpu_sync: bool) {
     use ash::{ext, khr};
     use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
     use backend_amd::queue::ImportedBuf;
-    let radv = radv_with(&[khr::external_memory_fd::NAME, ext::external_memory_dma_buf::NAME, ext::image_drm_format_modifier::NAME]);
+    let radv = radv_with(&[khr::external_memory_fd::NAME, ext::external_memory_dma_buf::NAME, ext::image_drm_format_modifier::NAME, khr::external_semaphore_fd::NAME]);
     let (vkd, inst) = (&radv.device, &radv.instance);
     let fmt = vk::Format::R16G16B16A16_SFLOAT;
     let (w, h, bpp) = (1920u32, 540u32, 8u64);
@@ -1053,14 +1064,35 @@ fn des_draw_8917_vkimage(attr_hex: &str, colour: bool) {
     let pool = unsafe { vkd.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(0), None) }.unwrap();
     let vq = unsafe { vkd.get_device_queue(0, 0) };
     let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
-    let run = |record: &dyn Fn(vk::CommandBuffer)| unsafe {
+    // Vulkan submit, optionally waiting on and signalling timeline semaphores; waits idle after
+    // unless `gpu_sync` (then only the last submit is waited for, by the caller).
+    let run_sync = |record: &dyn Fn(vk::CommandBuffer), wait: Option<(vk::Semaphore, u64)>, signal: Option<(vk::Semaphore, u64)>| unsafe {
         let cb = vkd.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
         vkd.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).unwrap();
         record(cb);
         vkd.end_command_buffer(cb).unwrap();
-        vkd.queue_submit(vq, &[vk::SubmitInfo::default().command_buffers(&[cb])], vk::Fence::null()).unwrap();
-        vkd.queue_wait_idle(vq).unwrap();
+        let (ws, wv): (Vec<_>, Vec<_>) = wait.into_iter().unzip();
+        let (ss, sv): (Vec<_>, Vec<_>) = signal.into_iter().unzip();
+        let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; ws.len()];
+        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
+        let cbs = [cb];
+        let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws).wait_dst_stage_mask(&stages).signal_semaphores(&ss).push_next(&mut tl);
+        vkd.queue_submit(vq, &[si], vk::Fence::null()).unwrap();
+        if !gpu_sync {
+            vkd.queue_wait_idle(vq).unwrap();
+        }
     };
+    let sem_fd = khr::external_semaphore_fd::Device::new(inst, vkd);
+    let timeline = |export: bool| unsafe {
+        let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+        let mut ex = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+        let mut ci = vk::SemaphoreCreateInfo::default().push_next(&mut ty);
+        if export {
+            ci = ci.push_next(&mut ex);
+        }
+        vkd.create_semaphore(&ci, None).unwrap()
+    };
+    let cleared = timeline(true);
     let barrier = |cb: vk::CommandBuffer, old: vk::ImageLayout, new: vk::ImageLayout| unsafe {
         let b = vk::ImageMemoryBarrier::default()
             .image(image)
@@ -1073,11 +1105,15 @@ fn des_draw_8917_vkimage(attr_hex: &str, colour: bool) {
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
         vkd.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
     };
-    run(&|cb| unsafe {
-        barrier(cb, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-        vkd.cmd_clear_color_image(cb, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [1.0, 2.0, 3.0, 4.0] }, &[range]);
-        barrier(cb, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
-    });
+    run_sync(
+        &|cb| unsafe {
+            barrier(cb, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            vkd.cmd_clear_color_image(cb, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [1.0, 2.0, 3.0, 4.0] }, &[range]);
+            barrier(cb, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+        },
+        None,
+        Some((cleared, 1)),
+    );
     let fd = unsafe { khr::external_memory_fd::Device::new(inst, vkd).get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)) }.expect("dma-buf");
 
     // Native: import, then the draw with the re-emitted state and the target as the host image.
@@ -1126,10 +1162,18 @@ fn des_draw_8917_vkimage(attr_hex: &str, colour: bool) {
     ib.acquire_inv();
     des8917_reemitted_at(&mut ib, &a, &d, 27 << 14 | 1 << 24); // COLOR_SW_MODE 64KB_R_X, RESOURCE_TYPE 2D
     ib.release(label.va, Some(1), false, true);
-    let t = q.submit(&mut ib, &[], img.bo_list()).unwrap();
-    assert!(q.wait(t.seq, Duration::from_secs(5)).unwrap(), "draw did not complete");
-    assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
-    assert_eq!(label.read_u64(0) as u32, 1, "end label missing");
+    let cleared_fd = unsafe { sem_fd.get_semaphore_fd(&vk::SemaphoreGetFdInfoKHR::default().semaphore(cleared).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)) }.expect("semaphore fd");
+    let cleared_obj = backend_amd::queue::ImportedSyncobj::import(&dev, cleared_fd).expect("import semaphore");
+    unsafe { libc::close(cleared_fd) };
+    let t = q.submit(&mut ib, &[(cleared_obj.handle, 1)], img.bo_list()).unwrap();
+    // Vulkan waits on the native queue's timeline at the draw's point.
+    let drawn = timeline(false);
+    let q_fd = q.handle().export_fd().expect("export queue syncobj");
+    unsafe { sem_fd.import_semaphore_fd(&vk::ImportSemaphoreFdInfoKHR::default().semaphore(drawn).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD).fd(q_fd)) }.expect("import queue syncobj");
+    if !gpu_sync {
+        assert!(q.wait(t.seq, Duration::from_secs(5)).unwrap(), "draw did not complete");
+        assert_eq!(label.read_u64(0) as u32, 1, "end label missing");
+    }
 
     // Vulkan reads the image back through its own linear copy.
     let n = (w as u64 * h as u64 * bpp) as usize;
@@ -1141,13 +1185,25 @@ fn des_draw_8917_vkimage(attr_hex: &str, colour: bool) {
         .unwrap();
     let bmem = unsafe { vkd.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(breq.size).memory_type_index(host), None) }.unwrap();
     unsafe { vkd.bind_buffer_memory(buf, bmem, 0) }.unwrap();
-    run(&|cb| unsafe {
-        barrier(cb, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-        let region = vk::BufferImageCopy::default()
-            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
-        vkd.cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
-    });
+    let copied = timeline(false);
+    run_sync(
+        &|cb| unsafe {
+            barrier(cb, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+            vkd.cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+        },
+        Some((drawn, t.seq)),
+        Some((copied, 1)),
+    );
+    if gpu_sync {
+        let sems = [copied];
+        let vals = [1u64];
+        unsafe { vkd.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 5_000_000_000) }.expect("copy did not complete");
+        assert_eq!(label.read_u64(0) as u32, 1, "end label missing");
+    }
+    assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
     let p = unsafe { vkd.map_memory(bmem, 0, n as u64, vk::MemoryMapFlags::empty()) }.unwrap() as *const u8;
     let got = unsafe { std::slice::from_raw_parts(p, n) };
     let sentinel = [0x00u8, 0x3c, 0x00, 0x40, 0x00, 0x42, 0x00, 0x44];
@@ -1175,8 +1231,12 @@ fn des_draw_8917_vkimage(attr_hex: &str, colour: bool) {
         vkd.destroy_buffer(buf, None);
         vkd.free_memory(bmem, None);
     }
-    drop((q, img, code, ring, inputs, label));
+    drop((q, img, code, ring, inputs, label, cleared_obj));
     unsafe {
+        vkd.queue_wait_idle(vq).unwrap();
+        for sem in [cleared, drawn, copied] {
+            vkd.destroy_semaphore(sem, None);
+        }
         vkd.destroy_command_pool(pool, None);
         vkd.destroy_image(image, None);
         vkd.free_memory(memory, None);
