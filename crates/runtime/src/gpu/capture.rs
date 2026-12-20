@@ -31,6 +31,10 @@ struct Capture {
     /// Textures referenced in the frame (dumped as PNG when viewable).
     textures: std::collections::BTreeMap<u64, super::desc::Tsharp>,
     targets: BTreeSet<u64>,
+    /// `DS_CAPTURE_REGS=1`: each distinct register state a draw ran with (nonzero context, SH and
+    /// UCONFIG registers), written to `regsets-<flip>.txt`; the draw lines name theirs.
+    regsets: Vec<String>,
+    regset_ids: std::collections::HashMap<u64, usize>,
 }
 
 static ACTIVE: Mutex<Option<Capture>> = Mutex::new(None);
@@ -127,7 +131,7 @@ pub fn on_flip(flip: u64) {
         finish(c, last);
         if !last {
             MORE.store(more - 1, Ordering::SeqCst);
-            *g = Some(Capture { flip, text: format!("# frame after flip {flip}\n"), shaders: BTreeSet::new(), events: 0, textures: Default::default(), targets: Default::default() });
+            *g = Some(Capture { flip, text: format!("# frame after flip {flip}\n"), shaders: BTreeSet::new(), events: 0, textures: Default::default(), targets: Default::default(), regsets: Vec::new(), regset_ids: Default::default() });
         }
         return;
     }
@@ -135,7 +139,7 @@ pub fn on_flip(flip: u64) {
     if armed != u64::MAX && flip >= armed {
         ARMED.store(u64::MAX, Ordering::SeqCst);
         MORE.store(if SCENE_PROBE.load(Ordering::Acquire) { 0 } else if UNTIL_NEW.load(Ordering::Acquire) { 120 } else { std::env::var("DS_CAPTURE_COUNT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).saturating_sub(1) }, Ordering::SeqCst);
-        *g = Some(Capture { flip, text: format!("# frame after flip {flip}\n"), shaders: BTreeSet::new(), events: 0, textures: Default::default(), targets: Default::default() });
+        *g = Some(Capture { flip, text: format!("# frame after flip {flip}\n"), shaders: BTreeSet::new(), events: 0, textures: Default::default(), targets: Default::default(), regsets: Vec::new(), regset_ids: Default::default() });
         CAPTURE_ON.store(true, Ordering::SeqCst);
         crate::info!("capture: recording the frame after flip {flip}");
     }
@@ -145,6 +149,9 @@ fn finish(c: Capture, dumps: bool) {
     let Some(dir) = crate::run_dir() else { return };
     let path = dir.join(format!("capture-{}.txt", c.flip));
     let _ = std::fs::write(&path, &c.text);
+    if !c.regsets.is_empty() {
+        let _ = std::fs::write(dir.join(format!("regsets-{}.txt", c.flip)), c.regsets.concat());
+    }
     let dumped = c.shaders.iter().filter(|&&a| save_program(a).is_some()).count();
     let scene_probe = SCENE_PROBE.swap(false, Ordering::AcqRel);
     let texture_dir = if scene_probe { dir.join(format!("scene-{}", c.flip)) } else { dir.to_path_buf() };
@@ -914,6 +921,39 @@ fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
 }
 
 /// Records one draw (`what` names the packet and its arguments).
+fn regs_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CAPTURE_REGS").is_ok_and(|v| v == "1"))
+}
+
+/// The id of the draw's register state in `c.regsets` (added when new): nonzero context
+/// (0x28000+), SH (0xB000+) and UCONFIG (0x30000+) registers by byte address.
+fn regset(c: &mut Capture, cp: &Cp) -> usize {
+    let mut words: Vec<(u32, u32)> = Vec::new();
+    for (space, base, n) in [(Space::Ctx, 0x28000u32, 0x2000u32), (Space::Sh, 0xB000, 0x400), (Space::Uc, 0x30000, 0x4000)] {
+        for i in 0..n {
+            let v = cp.reg(space, i);
+            if v != 0 {
+                words.push((base + 4 * i, v));
+            }
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&words, &mut h);
+    let key = std::hash::Hasher::finish(&h);
+    if let Some(&id) = c.regset_ids.get(&key) {
+        return id;
+    }
+    let id = c.regsets.len();
+    let mut t = format!("regset {id} ({} registers)\n", words.len());
+    for (a, v) in words {
+        let _ = writeln!(t, "  {a:#07x} {v:#010x}");
+    }
+    c.regsets.push(t);
+    c.regset_ids.insert(key, id);
+    id
+}
+
 pub fn draw(cp: &Cp, what: &str) {
     let mut g = ACTIVE.lock();
     let Some(c) = g.as_mut() else { return };
@@ -931,6 +971,10 @@ pub fn draw(cp: &Cp, what: &str) {
         cp.last_draw
     );
     let _ = writeln!(s, "  packet address {:#x}", cp.packet_address());
+    if regs_env() {
+        let id = regset(c, cp);
+        let _ = writeln!(s, "  regset {id}");
+    }
     if dumps_env().is_some() || ps_listed(cp) || vs_listed(cp) || WATCH_PIXEL.lock().is_some() {
         if let Some(n) = dump_draw_target(cp, c.events) {
             let _ = writeln!(s, "    target after draw: {n}");
