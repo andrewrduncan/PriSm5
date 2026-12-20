@@ -104,6 +104,14 @@ pub trait VmObserver: Send + Sync {
     /// This includes forgetting held write-back data and clearing hashes for the old mapping.
     fn settled(&self, base: u64, len: u64);
 
+    /// Legacy Vulkan alias lifetime check. True while a host import prevents releasing it.
+    fn import_in_use(&self, base: u64, len: u64) -> bool;
+
+    /// Legacy physical-reuse diagnostic before mapping section pages. DS_PHYS_WAIT can wait
+    /// here when explicitly enabled, independently of mapping-event delivery. Native memory
+    /// will retire host resources through backend tickets instead.
+    fn before_map_reuse(&self, base: u64, len: u64, direct: bool, off: u64);
+
     fn mapped(&self, event: MapEvent<'_>);
     fn unmapping(&self, event: MapEvent<'_>);
     fn unmapped(&self, event: UnmapEvent);

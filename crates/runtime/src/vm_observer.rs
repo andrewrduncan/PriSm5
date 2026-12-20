@@ -1,0 +1,204 @@
+//! Runtime's implementation of the platform guest-memory observer. GPU retirement and
+//! tracking stay here during the M3(b) extraction, leaving the memory manager's host mapping
+//! operations independent of backend state.
+use ::platform::guestmem::{ChangeKind, MapEvent, UnmapEvent, VmObserver, Vma, VmaKind};
+use parking_lot::Mutex;
+#[cfg(test)]
+use ::platform::guestmem::EventStamp;
+
+pub(crate) struct RuntimeVmObserver;
+pub(crate) static VM_OBSERVER: RuntimeVmObserver = RuntimeVmObserver;
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct RecordedMapping {
+    pub(crate) stamp: EventStamp,
+    pub(crate) mapping: Vma,
+    pub(crate) backing: Option<(crate::sections::Sec, u64)>,
+}
+
+#[cfg(test)]
+impl From<MapEvent<'_>> for RecordedMapping {
+    fn from(event: MapEvent<'_>) -> Self {
+        Self { stamp: event.stamp, mapping: event.mapping.clone(), backing: event.backing }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) enum RecordedEvent {
+    Mapped(RecordedMapping),
+    Unmapping(RecordedMapping),
+    Unmapped(UnmapEvent),
+    Protected(RecordedMapping, u32),
+}
+
+#[cfg(test)]
+impl RecordedEvent {
+    pub(crate) fn stamp(&self) -> EventStamp {
+        match self {
+            Self::Mapped(e) | Self::Unmapping(e) | Self::Protected(e, _) => e.stamp,
+            Self::Unmapped(e) => e.stamp,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RECORDED_EVENTS: std::cell::RefCell<Option<Vec<RecordedEvent>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record_mapping_event(event: impl FnOnce() -> RecordedEvent) {
+    RECORDED_EVENTS.with(|events| {
+        if let Some(events) = events.borrow_mut().as_mut() {
+            events.push(event());
+        }
+    });
+}
+
+impl VmObserver for RuntimeVmObserver {
+    #[cfg(unix)]
+    type ChangeGuard = crate::gpu::resident::RemapGuard;
+    #[cfg(windows)]
+    type ChangeGuard = parking_lot::RwLockWriteGuard<'static, ()>;
+
+    fn track_remapped(&self, base: u64, len: u64, kind: ChangeKind) {
+        let kind = match kind {
+            ChangeKind::Commit => crate::gpu::track::REMAP_COMMIT,
+            ChangeKind::Decommit => crate::gpu::track::REMAP_DECOMMIT,
+            ChangeKind::Protect => crate::gpu::track::REMAP_PROTECT,
+        };
+        crate::gpu::track::remapped(base, len, kind);
+    }
+
+    #[track_caller]
+    fn changing(&self, base: u64, len: u64) -> Self::ChangeGuard {
+        crate::gpu::resident::remap_guard_for(base, len)
+    }
+
+    fn settled(&self, base: u64, len: u64) {
+        crate::gpu::resident::settled(base, len);
+    }
+
+    fn import_in_use(&self, base: u64, len: u64) -> bool {
+        crate::gpu::imports_may_cover(base, len)
+    }
+
+    fn before_map_reuse(&self, base: u64, len: u64, direct: bool, off: u64) {
+        mapped_over_gpu_writes(base, len, direct, off);
+    }
+
+    fn mapped(&self, event: MapEvent<'_>) {
+        #[cfg(test)]
+        record_mapping_event(|| RecordedEvent::Mapped(event.into()));
+        let v = event.mapping;
+        if v.kind == VmaKind::Direct && v.prot != 0 {
+            crate::gpu::dmempool::mapped(v.start, v.size, v.phys);
+        }
+    }
+
+    fn unmapping(&self, event: MapEvent<'_>) {
+        #[cfg(test)]
+        record_mapping_event(|| RecordedEvent::Unmapping(event.into()));
+        let v = event.mapping;
+        if matches!(v.kind, VmaKind::Direct | VmaKind::Flexible) {
+            unmapped_with_gpu_writes(v);
+        }
+    }
+
+    fn unmapped(&self, event: UnmapEvent) {
+        #[cfg(test)]
+        record_mapping_event(|| RecordedEvent::Unmapped(event));
+        crate::gpu::dmempool::unmapped(event.start, event.end);
+    }
+
+    fn protected(&self, event: MapEvent<'_>, old_prot: u32) {
+        #[cfg(test)]
+        record_mapping_event(|| RecordedEvent::Protected(event.into(), old_prot));
+        let v = event.mapping;
+        if opens_direct(v.kind, old_prot, v.prot) {
+            crate::gpu::dmempool::mapped(v.start, v.size, v.phys);
+        }
+    }
+}
+
+/// Whether a protection change gives direct memory mapped without access its first: from then on
+/// the GPU's table has to lead to it, as `map` sees to for memory mapped with access.
+pub(crate) fn opens_direct(kind: VmaKind, old: u32, new: u32) -> bool {
+    kind == VmaKind::Direct && old == 0 && new != 0
+}
+
+
+/// Guest mappings unmapped while unfinished GPU work writes them: their
+/// physical pages (section offset) and the batch: with section-backed memory
+/// those writes land in the pages wherever they are mapped next
+/// (`section_commit` waits for the batch with `DS_PHYS_WAIT=1`). Counts:
+/// [unmapped with writes pending, of them direct, mapped again while
+/// pending, waits that ended in time].
+static PENDING_REUSE: Mutex<Vec<(bool, u64, u64, u64, u64)>> = Mutex::new(Vec::new());
+pub static PENDING_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn phys_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::mem::env_is("DS_PHYS_WAIT", "1"))
+}
+
+fn unmapped_with_gpu_writes(v: &Vma) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(seq) = crate::gpu::exec::pending_writes(v.start, v.size) else { return };
+    let direct = v.kind == VmaKind::Direct;
+    let n = PENDING_STATS[0].fetch_add(1, Relaxed);
+    if direct {
+        PENDING_STATS[1].fetch_add(1, Relaxed);
+    }
+    if n < 16 {
+        crate::info!(
+            "mem: {:?} {:#x}+{:#x} '{}' unmapped while batch {seq} (completed up to {}) writes it",
+            v.kind,
+            v.start,
+            v.size,
+            v.name,
+            crate::gpu::exec::completed_seq()
+        );
+    }
+    if crate::sections::on() {
+        let off = if direct { v.phys } else { v.off };
+        let mut g = PENDING_REUSE.lock();
+        let done = crate::gpu::exec::completed_seq();
+        g.retain(|e| e.3 > done);
+        if g.len() < 4096 {
+            g.push((direct, off, v.size, seq, v.start));
+        }
+    }
+}
+
+/// A new mapping of section pages [off, off+size) (`direct`: direct memory,
+/// else anonymous): GPU work still writing them through an earlier mapping
+/// is counted, and waited for with `DS_PHYS_WAIT=1` (at most 250 ms).
+fn mapped_over_gpu_writes(addr: u64, size: u64, direct: bool, off: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let hit = {
+        let mut g = PENDING_REUSE.lock();
+        if g.is_empty() {
+            return;
+        }
+        let done = crate::gpu::exec::completed_seq();
+        g.retain(|e| e.3 > done);
+        g.iter().filter(|e| e.0 == direct && e.1 < off + size && off < e.1 + e.2).max_by_key(|e| e.3).copied()
+    };
+    let Some((_, o, n, seq, va)) = hit else { return };
+    let k = PENDING_STATS[2].fetch_add(1, Relaxed);
+    let waited = phys_wait() && crate::gpu::exec::wait_done_for(seq, std::time::Duration::from_millis(250));
+    if waited {
+        PENDING_STATS[3].fetch_add(1, Relaxed);
+    }
+    if k < 16 {
+        crate::info!(
+            "mem: {} {off:#x}+{size:#x} mapped at {addr:#x} while batch {seq} still writes {o:#x}+{n:#x} through its previous mapping at {va:#x}{}",
+            if direct { "direct memory" } else { "anonymous memory" },
+            if phys_wait() { if waited { " (waited for it)" } else { " (wait timed out)" } } else { "" }
+        );
+    }
+}
+

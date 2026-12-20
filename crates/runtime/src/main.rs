@@ -42,6 +42,7 @@ mod pspad;
 #[path = "platform/unix/pspad.rs"]
 mod pspad;
 mod mem;
+mod vm_observer;
 mod memlock;
 mod sections;
 mod spatial;
