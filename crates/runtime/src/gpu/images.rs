@@ -7297,8 +7297,14 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             gfx11_tiled_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor, tiling)
                 .ok_or("sample GFX11 R/RG actual descriptor layout")?;
         }
-        if c.gfx11_image_export && is_compressed(sample.key.format) && sample.key.layers == 1 && !sample.key.ty3d && !sample.key.cube
-            && sample.view_key.1 == hal::ViewDim::D2 && sampled_backings[index].modifier.is_none() {
+        if c.gfx11_image_export && matches!(sample.key.format,
+            hal::Format::BC1_RGBA_UNORM_BLOCK | hal::Format::BC1_RGBA_SRGB_BLOCK |
+            hal::Format::BC3_UNORM_BLOCK | hal::Format::BC3_SRGB_BLOCK |
+            hal::Format::BC4_UNORM_BLOCK | hal::Format::BC5_UNORM_BLOCK |
+            hal::Format::BC7_UNORM_BLOCK | hal::Format::BC7_SRGB_BLOCK)
+            && sample.key.layers == 1 && !sample.key.ty3d && !sample.key.cube
+            && sample.view_key.1 == hal::ViewDim::D2 && sampled_backings[index].modifier.is_none()
+            && (u32::from_le_bytes(desc.get(12..16).ok_or("sample descriptor mode")?.try_into().unwrap()) >> 20) & 31 == 22 {
             gfx11_bc_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor)
                 .ok_or("sample GFX11 BC actual descriptor layout")?;
         }
