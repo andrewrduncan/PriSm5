@@ -47,7 +47,16 @@ pub enum Item {
     /// Earlier dispatches finish and their writes are visible to later ones (a guest
     /// CS_PARTIAL_FLUSH + ACQUIRE_MEM pair).
     Barrier,
+    /// Full native CP barrier for memory consumed by both graphics and compute.
+    CpBarrier { instruction: bool },
+    PfpSyncMe,
+    OcclusionSample { va: u64 },
     WriteData { va: u64, data: Vec<u32> },
+    PredicatedWriteData { va: u64, data: Vec<u32>, address: u64, control: u32 },
+    CopyData { src: u64, dst: u64, wide: bool },
+    ClockCopy { va: u64, wide: bool },
+    DmaCopy { src: u64, dst: u64, bytes: u64 },
+    DmaFill { dst: u64, bytes: u64, value: u32 },
     LabelWrite { va: u64, value: u64, wide: bool, when: When, cpu_visible: bool },
     /// Later items run once `(mem[va] & mask) cmp reference`, with caches invalidated after.
     /// `writer`: the front end's knowledge of the ticket that writes the label (KnownWriter).
@@ -69,6 +78,31 @@ pub enum Item {
 }
 
 impl Item {
+    /// Exact guest ranges touched by the command processor, for the native VM
+    /// submit guard. Shader and draw resource footprints are supplied separately.
+    pub(crate) fn cp_memory_ranges(&self) -> impl Iterator<Item = (u64, u64)> {
+        let (first, second) = match self {
+            Self::WriteData { va, data } => (Some((*va, data.len() as u64 * 4)), None),
+            Self::PredicatedWriteData { va, data, address, control } => {
+                let width = if (control >> 16) & 7 == 3 { 8 } else { 4 };
+                (Some((*va, data.len() as u64 * 4)), Some((*address, width)))
+            }
+            Self::CopyData { src, dst, wide } => {
+                let width = if *wide { 8 } else { 4 };
+                (Some((*src, width)), Some((*dst, width)))
+            }
+            Self::DmaCopy { src, dst, bytes } => (Some((*src, *bytes)), Some((*dst, *bytes))),
+            Self::DmaFill { dst, bytes, .. } => (Some((*dst, *bytes)), None),
+            Self::LabelWrite { va, wide, .. } => (Some((*va, if *wide { 8 } else { 4 })), None),
+            Self::ClockCopy { va, wide } => (Some((*va, if *wide { 8 } else { 4 })), None),
+            Self::LabelWait { va, .. } => (Some((*va, 4)), None),
+            Self::Timestamp { va } => (Some((*va, 8)), None),
+            Self::OcclusionSample { va } => (Some((*va, 256)), None),
+            _ => (None, None),
+        };
+        [first, second].into_iter().flatten()
+    }
+
     fn effect(&self) -> bool {
         matches!(self, Item::Notify | Item::LabelWrite { cpu_visible: true, .. })
     }
@@ -307,8 +341,31 @@ impl Queues {
                     ib.cs_partial_flush();
                     ib.acquire_inv();
                 }
+                Item::CpBarrier { instruction } => {
+                    ib.cs_partial_flush();
+                    if !lane.mec {
+                        ib.ps_partial_flush();
+                    }
+                    ib.acquire_cache(CacheInvalidate { instruction: *instruction, ..CacheInvalidate::CONSERVATIVE });
+                }
+                Item::PfpSyncMe => ib.pfp_sync_me(),
+                Item::OcclusionSample { va } => ib.occlusion_sample(*va),
                 Item::WriteData { va, data } => ib.write_data(*va, data),
                 Item::Raw(words) => ib.w.extend_from_slice(words),
+                Item::PredicatedWriteData { va, data, address, control } => ib.predicated_write_data(*va, data, *address, *control),
+                Item::CopyData { src, dst, wide } => {
+                    ib.copy_data(*src, *dst, *wide);
+                    ib.acquire_inv();
+                }
+                Item::ClockCopy { va, wide } => ib.copy_timestamp(*va, *wide),
+                Item::DmaCopy { src, dst, bytes } => {
+                    ib.dma_move(*src, *dst, *bytes, lane.mec);
+                    ib.acquire_inv();
+                }
+                Item::DmaFill { dst, bytes, value } => {
+                    ib.dma_fill_on_ring(*dst, *bytes, *value, lane.mec);
+                    ib.acquire_inv();
+                }
                 Item::LabelWrite { va, value, wide, when, .. } => match when {
                     When::EndOfPipe => ib.release(*va, Some(*value), *wide, true),
                     When::Immediate if *wide => ib.write_data(*va, &[*value as u32, (*value >> 32) as u32]),
