@@ -855,8 +855,11 @@ pub(crate) unsafe fn submit_piece_checked(
             && draw.draw.es.writable.iter().chain(&draw.draw.ps.writable).all(|&w| !w) => Some(*target),
         _ => None,
     };
+    // Keep the first sample due if a preflight or release refuses this attempt.
+    let mut submitted_draws = *eligible_draws;
     let start = std::time::Instant::now();
-    let submitted = submit_piece_inner(std::slice::from_ref(draw), point, target.map(|_| eligible_draws))?;
+    let submitted = submit_piece_inner(std::slice::from_ref(draw), point, target.map(|_| &mut submitted_draws))?;
+    *eligible_draws = submitted_draws;
     let Some(sample) = submitted.verification else { return Ok(CheckedGraphicsPiece::Native(submitted.ticket)); };
     let target = target.expect("sample has a prepared colour target");
     match wait_piece_receipt(submitted.ticket.seq, std::time::Duration::from_secs(2)) {
