@@ -97,8 +97,7 @@ pub(in crate::gpu) fn read_guest_snapshot(address: u64, bytes: &mut [u8]) -> boo
 }
 
 pub fn install(title: &str) -> Result<(), String> {
-    #[cfg(target_arch = "aarch64")]
-    crate::native::set_metal_cpu_patches(title);
+    // (The title pack's CPU patches are applied for every backend: `native::set_title`.)
     let title = if matches!(title, "PPSA01341" | "PPSA01342") {
         "des"
     } else {
