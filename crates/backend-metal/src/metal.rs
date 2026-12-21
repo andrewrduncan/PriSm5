@@ -4,6 +4,8 @@ use crate::queue::Gpu;
 mod archive;
 mod draw;
 mod image;
+mod present;
+pub use present::{DisplayFormat, DisplaySurface};
 use gpu_backend::{MapEvent, QueueId, UnmapEvent, WorkList};
 use guest_gpu::{
     ir::{Dispatch, Op},
@@ -119,6 +121,8 @@ pub struct MetalGpu {
     images: Mutex<image::Cache>,
     graphics: Mutex<draw::Cache>,
     render_active: Mutex<()>,
+    events: Mutex<HashMap<QueueId, Retained<ProtocolObject<dyn MTLSharedEvent>>>>,
+    presenter: present::Presenter,
 }
 
 // Metal devices, queues, buffers and pipeline states are thread-safe.
@@ -246,6 +250,7 @@ fn compile_compute(
     if cached.is_none() && archive.as_ref().is_some_and(|a| a.strict) {
         return Err("missing archive library".into());
     }
+    let persisted = cached.is_some();
     let library = match cached {
         Some(library) => library,
         None => device
@@ -261,7 +266,8 @@ fn compile_compute(
     let desc = MTLComputePipelineDescriptor::new();
     desc.setComputeFunction(Some(&function));
     let mut hit = None;
-    if let Some(a) = archive.as_mut() {
+    let mut indexed = false;
+    if let Some(a) = archive.as_mut().filter(|_| persisted) {
         desc.setBinaryArchives(Some(&a.binaries()));
         let started = std::time::Instant::now();
         hit = device
@@ -273,10 +279,11 @@ fn compile_compute(
             .ok();
         if hit.is_some() {
             a.hits.push(started.elapsed());
+            indexed = true;
         } else if a.strict {
             return Err("compute archive miss".into());
         } else {
-            a.compute(&desc);
+            indexed = a.compute(&desc);
         }
     }
     let pipeline = match hit {
@@ -292,7 +299,7 @@ fn compile_compute(
     if pipeline.threadExecutionWidth() != msl.simd_width as usize {
         return Err("unexpected Metal SIMD width".into());
     }
-    if let Some(a) = archive.as_mut() {
+    if let Some(a) = archive.as_mut().filter(|_| indexed) {
         a.record(
             &archive::state_key(&(code, launch, indirect)),
             format!(
@@ -313,6 +320,8 @@ impl MetalGpu {
         let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
         let archive = cache_dir.and_then(|dir| archive::Archive::open(&device, dir));
         Ok(Self {
+            presenter: present::Presenter::new(&device)?,
+            events: Mutex::default(),
             device,
             archive: archive.map(Mutex::new),
             queues: Mutex::default(),
@@ -547,6 +556,35 @@ impl MetalGpu {
 }
 
 impl Gpu for MetalGpu {
+    fn complete_ticket(&self, ticket: gpu_backend::Ticket) {
+        self.event(ticket.queue).setSignaledValue(ticket.seq);
+    }
+
+    fn present(
+        self: Arc<Self>,
+        host: &dyn crate::engine::MetalHost,
+        flip: &gpu_backend::FlipItem,
+        after: gpu_backend::Ticket,
+    ) -> Option<gpu_backend::PresentResult> {
+        let surface = host.metal_display(flip)?;
+        if let Some(target) = host.metal_present_target() {
+            return Some(autoreleasepool(|_| match self.encode_present(flip.address, surface, &target, after, true) {
+                Ok((cb, _)) => {
+                    cb.commit();
+                    gpu_backend::PresentResult::Presented
+                }
+                Err(e) => {
+                    eprintln!("Metal present: {e}");
+                    gpu_backend::PresentResult::Failed
+                }
+            }));
+        }
+        let Some(layer) = host.metal_layer() else {
+            return Some(gpu_backend::PresentResult::Deferred);
+        };
+        Some(self.submit_layer(flip.address, surface, layer, after))
+    }
+
     fn mapped(&self, mapping: &MapEvent<'_>) {
         let (base, size) = (mapping.range.start, mapping.range.size);
         if base % 16384 != 0 || size % 16384 != 0 || size == 0 {
@@ -625,6 +663,7 @@ impl Gpu for MetalGpu {
     }
 
     fn shut_down(&self) {
+        self.presenter.shut_down();
         if let Some(archive) = self.archive.as_ref() {
             archive.lock().unwrap().save();
         }

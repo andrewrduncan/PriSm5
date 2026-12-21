@@ -377,6 +377,24 @@ fn mesh_descriptor(
     key: &Key,
     library: &archive::Library,
 ) -> Result<Retained<MTLMeshRenderPipelineDescriptor>, String> {
+    descriptor_for_archive(
+        library,
+        key.shader.mesh_threads as usize,
+        key.formats,
+        key.depth,
+        key.blends,
+        key.masks,
+    )
+}
+
+pub(super) fn descriptor_for_archive(
+    library: &archive::Library,
+    threads: usize,
+    formats: [MTLPixelFormat; 8],
+    depth: MTLPixelFormat,
+    blends: [u32; 8],
+    masks: u32,
+) -> Result<Retained<MTLMeshRenderPipelineDescriptor>, String> {
     let mesh = library
         .newFunctionWithName(&NSString::from_str("rdna_mesh"))
         .ok_or("mesh function")?;
@@ -388,12 +406,12 @@ fn mesh_descriptor(
         desc.setMeshFunction(Some(&mesh));
         desc.setFragmentFunction(Some(&fragment));
     }
-    desc.setMaxTotalThreadsPerMeshThreadgroup(key.shader.mesh_threads as usize);
-    desc.setDepthAttachmentPixelFormat(key.depth);
+    desc.setMaxTotalThreadsPerMeshThreadgroup(threads);
+    desc.setDepthAttachmentPixelFormat(depth);
     for i in 0..8 {
         let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
-        a.setPixelFormat(key.formats[i]);
-        let mask = (key.masks >> (i * 4)) & 15;
+        a.setPixelFormat(formats[i]);
+        let mask = (masks >> (i * 4)) & 15;
         let mut write = MTLColorWriteMask::empty();
         for (k, channel) in [
             MTLColorWriteMask::Red,
@@ -409,7 +427,7 @@ fn mesh_descriptor(
             }
         }
         a.setWriteMask(write);
-        let b = key.blends[i];
+        let b = blends[i];
         if b & (1 << 30) != 0 {
             a.setBlendingEnabled(true);
             a.setSourceRGBBlendFactor(factor(b & 31)?);
@@ -470,6 +488,7 @@ fn compile_source(
     if cached.is_none() && archive.as_ref().is_some_and(|a| a.strict) {
         return Err("missing archive library".into());
     }
+    let persisted = cached.is_some();
     let library = match cached {
         Some(library) => library,
         None => device
@@ -481,7 +500,8 @@ fn compile_source(
     };
     let desc = mesh_descriptor(key, &library)?;
     let mut hit = None;
-    if let Some(a) = archive.as_mut() {
+    let mut indexed = false;
+    if let Some(a) = archive.as_mut().filter(|_| persisted) {
         desc.setBinaryArchives(Some(&a.binaries()));
         let started = std::time::Instant::now();
         hit = device
@@ -493,10 +513,11 @@ fn compile_source(
             .ok();
         if hit.is_some() {
             a.hits.push(started.elapsed());
+            indexed = true;
         } else if a.strict {
             return Err("mesh archive miss".into());
         } else {
-            a.mesh(&desc);
+            indexed = a.mesh(&desc);
         }
     }
     let pipeline = match hit {
@@ -509,7 +530,7 @@ fn compile_source(
             )
             .map_err(|e| format!("mesh pipeline: {}", e.localizedDescription()))?,
     };
-    if let Some(a) = archive.as_mut() {
+    if let Some(a) = archive.as_mut().filter(|_| indexed) {
         a.record(&archive::state_key(key), format!("{id} mesh {}.metallib rdna_mesh rdna_fragment shader={:?} formats={:?} depth={:?} blends={:?} masks={}", id, key.shader, key.formats, key.depth, key.blends, key.masks));
     }
     Ok(Compiled {

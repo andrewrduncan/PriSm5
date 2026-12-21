@@ -741,3 +741,18 @@ Final GPU validation passed all 17 shader-msl test functions (including
 work-list archive round trips and compute/mesh strict archive tests
 passed as well. Both crate checks for `aarch64-unknown-linux-musl` and
 `tools/check-crate-deps.py` passed.
+
+### Presentation and compact archive follow-up (mac/recorder)
+
+The Metal backend's presentation compute kernel uses gfx10 layout tables
+and an independent format conversion shader, with MetalFX spatial scaling
+and an offscreen pixel oracle. The translator version remains 12.
+The existing DeS archive build compacted the binary archive from
+1,006,911,536 bytes to 271,507,360 bytes, with 981/981 indexed pipelines
+passing strict archive reopening. See backend-metal/README.md for the
+presentation checks and archive measurements. The 18 remaining unsupported
+programs and 13 pairs listed above remain open.
+The final GPU-required suite passed all 17 shader-msl test functions
+and all 19 backend-metal test functions, with the ignored DeS capture
+test passing separately. The dependency check and Linux-target check
+of both crates also passed.

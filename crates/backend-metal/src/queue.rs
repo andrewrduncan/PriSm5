@@ -18,6 +18,16 @@ pub trait Gpu: Send + Sync {
     /// Keep the mapping until every queue submitted before this notification is complete.
     fn unmapping(&self, _mapping: &gpu_backend::UnmapEvent<'_>, _ready: Box<dyn Fn() -> bool + Send + Sync>) {}
     fn collect_mappings(&self) {}
+    /// The list has retired, including its CPU operations and GPU writebacks.
+    fn complete_ticket(&self, _ticket: Ticket) {}
+    fn present(
+        self: Arc<Self>,
+        _host: &dyn crate::engine::MetalHost,
+        _flip: &gpu_backend::FlipItem,
+        _after: Ticket,
+    ) -> Option<gpu_backend::PresentResult> {
+        None
+    }
     fn make_current(&self) {}
     fn status(&self, _out: &mut String) {}
     fn shut_down(&self) {}
@@ -66,6 +76,7 @@ impl Queue {
                 while let Ok((seq, list)) = recv.recv() {
                     run(id, &shared, &list, &stop);
                     let Some(q) = me.upgrade() else { return };
+                    shared.gpu.complete_ticket(Ticket { queue: id, seq });
                     *q.completed.lock().unwrap() = seq;
                     shared.gpu.collect_mappings();
                     q.progress.notify_all();

@@ -26,7 +26,26 @@ pub trait MetalHost: cp::Guest {
     fn metal_title_id(&self) -> Option<&str> {
         None
     }
-    /// Shows a display buffer the GPU has finished writing (until the backend presents itself).
+    /// Registered display attributes resolved by the host.
+    #[cfg(target_os = "macos")]
+    fn metal_display(&self, _flip: &FlipItem) -> Option<crate::metal::DisplaySurface> {
+        None
+    }
+    /// Host-owned CAMetalLayer. The host sets drawable size and displaySyncEnabled.
+    /// Drawable acquisition runs on a rendering thread. The backend sets device,
+    /// pixel format and color space.
+    #[cfg(target_os = "macos")]
+    fn metal_layer(&self) -> Option<objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>> {
+        None
+    }
+    /// Optional offscreen display target supplied by the host, with render-target usage.
+    #[cfg(target_os = "macos")]
+    fn metal_present_target(
+        &self,
+    ) -> Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>> {
+        None
+    }
+    /// Legacy host presentation for hosts without registered Metal display attributes.
     fn present(&self, flip: &FlipItem) -> PresentResult;
     /// Stops the run: the title needs something this backend does not do yet.
     fn refuse(&self, reason: &str) -> !;
@@ -183,6 +202,14 @@ impl Backend for MetalBackend {
     }
 
     fn present(&self, flip: &FlipItem, after: Ticket) -> PresentResult {
+        let dependency = if self.done(after) {
+            Ticket { queue: after.queue, seq: 0 }
+        } else {
+            after
+        };
+        if let Some(result) = self.shared.gpu.clone().present(&*self.host, flip, dependency) {
+            return result;
+        }
         if !self.done(after) {
             return PresentResult::Deferred;
         }

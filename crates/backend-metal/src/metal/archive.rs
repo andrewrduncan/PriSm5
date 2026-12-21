@@ -41,6 +41,8 @@ pub(super) struct Archive {
     // each other's archives and index.
     _lock: std::fs::File,
     binary: Binary,
+    device: Device,
+    compact: bool,
     dirty: usize,
     pub(super) strict: bool,
     pub(super) hits: Vec<std::time::Duration>,
@@ -77,17 +79,37 @@ impl Archive {
                 device.newBinaryArchiveWithDescriptor_error(&desc)
             })
             .ok()?;
-        let index = std::fs::read_to_string(dir.join("index.tsv"))
-            .unwrap_or_default()
+        let text = std::fs::read_to_string(dir.join("index.tsv")).unwrap_or_default();
+        let version = format!("v{}", shader_msl::VERSION);
+        let mut migrate = false;
+        let index = text
             .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .filter(|(_, value)| value.split_whitespace().next().is_some_and(valid_key))
-            .map(|(key, desc)| (key.to_owned(), desc.to_owned()))
+            .filter_map(|line| {
+                let (first, rest) = line.split_once('\t')?;
+                let (key, value) = if first.starts_with('v') {
+                    if first != version {
+                        migrate = true;
+                        return None;
+                    }
+                    rest.split_once('\t')?
+                } else {
+                    // Legacy indexes lived in a translator-version directory.
+                    migrate = true;
+                    (first, rest)
+                };
+                if !valid_key(key) || !value.split_whitespace().next().is_some_and(valid_key) {
+                    migrate = true;
+                    return None;
+                }
+                Some((key.to_owned(), value.to_owned()))
+            })
             .collect();
         Some(Self {
-            dir,
+            dir: dir.clone(),
             _lock: lock,
             binary,
+            device: device.clone(),
+            compact: migrate && dir.join("pipelines.metalarc").is_file(),
             dirty: 0,
             strict: false,
             hits: Vec::new(),
@@ -96,7 +118,7 @@ impl Archive {
             add_errors: 0,
             save_errors: 0,
             index,
-            index_dirty: false,
+            index_dirty: migrate,
         })
     }
 
@@ -170,8 +192,12 @@ impl Archive {
 
     pub fn record(&mut self, key: &str, descriptor: String) {
         if self.index.get(key) != Some(&descriptor) {
-            self.index.insert(key.to_owned(), descriptor);
+            let replaced = self.index.insert(key.to_owned(), descriptor).is_some();
+            self.compact |= replaced;
             self.index_dirty = true;
+        }
+        if self.dirty >= 32 {
+            self.save();
         }
     }
 
@@ -179,7 +205,7 @@ impl Archive {
         NSArray::from_retained_slice(&[self.binary.clone()])
     }
 
-    pub fn compute(&mut self, desc: &MTLComputePipelineDescriptor) {
+    pub fn compute(&mut self, desc: &MTLComputePipelineDescriptor) -> bool {
         self.misses += 1;
         if self
             .binary
@@ -187,12 +213,14 @@ impl Archive {
             .is_ok()
         {
             self.changed();
+            true
         } else {
             self.add_errors += 1;
+            false
         }
     }
 
-    pub fn mesh(&mut self, desc: &MTLMeshRenderPipelineDescriptor) {
+    pub fn mesh(&mut self, desc: &MTLMeshRenderPipelineDescriptor) -> bool {
         self.misses += 1;
         if self
             .binary
@@ -200,42 +228,144 @@ impl Archive {
             .is_ok()
         {
             self.changed();
+            true
         } else {
             self.add_errors += 1;
+            false
         }
     }
 
     fn changed(&mut self) {
         self.dirty += 1;
-        if self.dirty >= 32 {
-            self.save();
+        self.compact |= self.dir.join("pipelines.metalarc").is_file();
+    }
+
+    fn compact_binary(&self) -> Option<Binary> {
+        let fresh = self
+            .device
+            .newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new())
+            .ok()?;
+        for entry in self.index.values() {
+            autoreleasepool(|_| -> Option<()> {
+                let mut fields = entry.split_whitespace();
+                let id = fields.next()?;
+                let kind = fields.next()?;
+                let _filename = fields.next()?;
+                let entry_name = fields.next()?;
+                let library = self
+                    .device
+                    .newLibraryWithURL_error(&url(&self.dir.join(format!("{id}.metallib"))))
+                    .ok()?;
+                if kind == "compute" {
+                    let desc = MTLComputePipelineDescriptor::new();
+                    let function = library.newFunctionWithName(&NSString::from_str(entry_name))?;
+                    desc.setComputeFunction(Some(&function));
+                    desc.setBinaryArchives(Some(&self.binaries()));
+                    fresh
+                        .addComputePipelineFunctionsWithDescriptor_error(&desc)
+                        .ok()?;
+                } else if kind == "mesh" {
+                    let threads = entry
+                        .split_once("mesh_threads: ")?
+                        .1
+                        .split(|c: char| !c.is_ascii_digit())
+                        .next()?
+                        .parse()
+                        .ok()?;
+                    let formats = entry
+                        .split_once("formats=[")?
+                        .1
+                        .split_once(']')?
+                        .0
+                        .split(", ")
+                        .map(|v| {
+                            v.strip_prefix("MTLPixelFormat(")?
+                                .strip_suffix(')')?
+                                .parse()
+                                .ok()
+                                .map(MTLPixelFormat)
+                        })
+                        .collect::<Option<Vec<_>>>()?
+                        .try_into()
+                        .ok()?;
+                    let depth = MTLPixelFormat(
+                        entry
+                            .split_once("depth=MTLPixelFormat(")?
+                            .1
+                            .split_once(')')?
+                            .0
+                            .parse()
+                            .ok()?,
+                    );
+                    let blends = entry
+                        .split_once("blends=[")?
+                        .1
+                        .split_once(']')?
+                        .0
+                        .split(", ")
+                        .map(|v| v.parse().ok())
+                        .collect::<Option<Vec<_>>>()?
+                        .try_into()
+                        .ok()?;
+                    let masks = entry.split_once("masks=")?.1.parse().ok()?;
+                    let desc = draw::descriptor_for_archive(
+                        &library, threads, formats, depth, blends, masks,
+                    )
+                    .ok()?;
+                    desc.setBinaryArchives(Some(&self.binaries()));
+                    fresh
+                        .addMeshRenderPipelineFunctionsWithDescriptor_error(&desc)
+                        .ok()?;
+                } else {
+                    return None;
+                }
+                Some(())
+            })?;
         }
+        Some(fresh)
     }
 
     pub fn save(&mut self) {
+        if self.strict {
+            return;
+        }
+        if self.dirty != 0 || self.compact {
+            let fresh = if self.compact && (!self.index.is_empty() || self.index_dirty) {
+                match self.compact_binary() {
+                    Some(binary) => binary,
+                    None => {
+                        self.save_errors += 1;
+                        return;
+                    }
+                }
+            } else {
+                self.binary.clone()
+            };
+            let tmp = self.dir.join("pipelines.tmp.metalarc");
+            if fresh.serializeToURL_error(&url(&tmp)).is_err()
+                || std::fs::rename(tmp, self.dir.join("pipelines.metalarc")).is_err()
+            {
+                self.save_errors += 1;
+                return;
+            }
+            self.binary = fresh;
+            self.compact = false;
+            self.dirty = 0;
+        }
         if self.index_dirty {
             let text: String = self
                 .index
                 .iter()
-                .map(|(key, value)| format!("{key}\t{value}\n"))
+                .map(|(key, value)| format!("v{}\t{key}\t{value}\n", shader_msl::VERSION))
                 .collect();
             let path = self.dir.join("index.tmp.tsv");
             if std::fs::write(&path, text).is_ok()
                 && std::fs::rename(path, self.dir.join("index.tsv")).is_ok()
             {
                 self.index_dirty = false;
+            } else {
+                self.save_errors += 1;
             }
-        }
-        if self.dirty == 0 {
-            return;
-        }
-        let tmp = self.dir.join("pipelines.tmp.metalarc");
-        if self.binary.serializeToURL_error(&url(&tmp)).is_ok()
-            && std::fs::rename(tmp, self.dir.join("pipelines.metalarc")).is_ok()
-        {
-            self.dirty = 0;
-        } else {
-            self.save_errors += 1;
         }
     }
 }
@@ -332,6 +462,74 @@ mod tests {
         archive.compute(&desc);
         drop(archive);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compact_incremental_archive_drops_stale_index_entries() {
+        use std::io::Write;
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("prism5-compact-test-{}", std::process::id()));
+        let descriptor = |archive: &Archive, n: u32| {
+            let source = format!(
+                "#include <metal_stdlib>\nusing namespace metal; kernel void rdna_main(device uint* out [[buffer(0)]]) {{ out[0] = {n}; }}"
+            );
+            let id = key(&n, &source);
+            let library = archive.libraries(&device, &id, &source).unwrap();
+            let desc = MTLComputePipelineDescriptor::new();
+            desc.setComputeFunction(
+                library
+                    .newFunctionWithName(&NSString::from_str("rdna_main"))
+                    .as_deref(),
+            );
+            desc.setBinaryArchives(Some(&archive.binaries()));
+            (id, desc)
+        };
+        let add = |archive: &mut Archive, n| {
+            let (id, desc) = descriptor(archive, n);
+            assert!(archive.compute(&desc));
+            archive.record(
+                &state_key(&n),
+                format!("{id} compute {id}.metallib rdna_main"),
+            );
+        };
+        let mut archive = Archive::open(&device, root.clone()).unwrap();
+        add(&mut archive, 1);
+        let index = archive.dir.join("index.tsv");
+        drop(archive);
+        let stale = "0".repeat(64);
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&index)
+                .unwrap(),
+            "v{}\t{stale}\t{stale} compute missing.metallib rdna_main",
+            shader_msl::VERSION + 1
+        )
+        .unwrap();
+        let mut archive = Archive::open(&device, root.clone()).unwrap();
+        assert!(!archive.index.contains_key(&stale));
+        add(&mut archive, 2);
+        archive.save();
+        assert_eq!(archive.save_errors, 0);
+        drop(archive);
+        let mut archive = Archive::open(&device, root.clone()).unwrap();
+        archive.strict = true;
+        assert_eq!(archive.index.len(), 2);
+        for n in [1u32, 2] {
+            let (_, desc) = descriptor(&archive, n);
+            device
+                .newComputePipelineStateWithDescriptor_options_reflection_error(
+                    &desc,
+                    MTLPipelineOption::FailOnBinaryArchiveMiss,
+                    None,
+                )
+                .expect("compacted binary hit");
+        }
+        drop(archive);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -341,3 +341,92 @@ The direct compute and graphics work-list archive checks each verified a
 miss on their initial backend instance and an indexed hit on reopening, with
 exact guest output in both instances. The crate dependency rules and
 `aarch64-unknown-linux-musl` check of both crates passed.
+
+## Presentation (step 6)
+
+`FlipItem` carries the guest address and the registered attribute-set ID.
+The host resolves that ID through `MetalHost::metal_display` into a
+`DisplaySurface` (format, extent, row pitch and gfx10 swizzle mode).
+`MetalHost::metal_layer` supplies its retained CAMetalLayer. The host owns
+the window, drawable size and display synchronization setting. The backend
+sets the Metal device and switches between BGRA8Unorm/sRGB for SDR and
+RGB10A2Unorm/BT.2020 PQ with extended dynamic range for HDR10.
+`metal_present_target` accepts a renderable texture for offscreen callers.
+Hosts that supply no display attributes retain the original present callback.
+
+A dedicated Metal command queue encodes a shared-event wait for the flip's
+ticket. The guest queue signals its event after executing the list, including
+any CPU command-processor operations and private render-target writebacks.
+The presentation compute kernel reads the mapped guest buffer directly,
+using the existing gfx10 layout and swizzle pattern tables to calculate each
+texel address. It converts RGBA8/BGRA8 sRGB, B10G11R11 float, and both
+A2R10G10B10 and A2B10G10R10 packed HDR10 formats to RGBA16Float.
+Display-encoded SDR and PQ values are preserved. The input is spatially
+scaled with MetalFX when supported and when the fitted extent grows.
+The final draw uses bilinear sampling and preserves aspect ratio with
+black bars as needed. The render pipelines and the spatial scaler for the
+current extent are cached. Temporal scaling requires the title's motion,
+depth and jitter inputs, which the flip interface does not carry.
+
+Drawable acquisition runs on a worker because CAMetalLayer can wait for
+a drawable. A busy worker returns Deferred, and Presented indicates an
+accepted asynchronous frame. If the layer runs out of drawables after
+acceptance, that frame is dropped. The GPU command buffer waits on the
+dependency event without a CPU wait on the submitting thread. The
+presentation queue is drained during backend shutdown.
+
+### Offscreen GPU checks
+
+- 75 format/layout combinations (five formats across linear and all 14
+  supported gfx10 thin tiled modes). Each uses a padded pitch and a
+  coordinate-varying pattern. The CPU layout and format reference compares
+  every output channel to within one 8-bit UNORM step.
+- Packed HDR10 to a shared RGB10A2Unorm target preserves the tested ten-bit
+  channel values and two-bit alpha exactly.
+- MetalFX spatial scaling of a 64×32 gradient to 128×64 uses the spatial
+  scaler and preserves the gradient endpoints and monotonicity within four
+  UNORM8 steps.
+- A real work list held behind a guest label proves Backend::present
+  returns while the ticket is pending. After the label is released, the GPU
+  output contains the subsequent guest buffer write.
+
+These tests use texture targets and create no windows. The runtime still
+needs to select the backend and supply the registered video-out attributes
+and layer. Title gameplay and actual display pacing have not been verified
+with the new recorder.
+
+### Compact binary archives
+
+The index now stores the translator/key version on each entry. Existing
+unversioned indexes migrate within their version directory. Entries with
+stale explicit key versions are discarded. When a previously saved
+archive grows or its index is migrated, the saver creates a fresh
+MTLBinaryArchive and adds the current indexed compute and mesh descriptors,
+using the current archive as the source of native pipeline binaries.
+The fresh archive is serialized to a temporary file and atomically renamed
+into place before the index is replaced. The existing exclusive writer
+lock covers compaction and index updates. Checkpointing remains every
+32 additions, with a final save at shutdown.
+
+The local DeS v12 capture build above was rerun with the existing build
+step. It compacted the incrementally serialized archive in about four
+seconds with all offline libraries reused.
+
+| DeS v12 binary archive | Bytes | MiB | Indexed reopen |
+| --- | ---: | ---: | ---: |
+| Before compaction | 1,006,911,536 | 960.27 | 981/981 |
+| After compaction | 271,507,360 | 258.93 | 981/981 |
+
+The binary archive is approximately 73% smaller. Strict reopening
+requires a binary hit for every one of the 981 indexed pipelines. A repeat
+build verified the same count and size, with median reopen 0.234 ms,
+p90 0.619 ms and maximum 3.473 ms. The incremental archive unit test adds
+a second native pipeline, discards a stale-version index entry and verifies
+both current entries on strict reopen.
+
+Final validation on Apple M4 Max passed with `MSL_REQUIRE_GPU=1`.
+Backend-metal passed nine unit tests and ten integration tests, and
+shader-msl passed all 17 conformance test functions (including 57/57
+shared RDNA cases). The ignored local capture test passed separately.
+The crate dependency rules and the locked `aarch64-unknown-linux-musl`
+check of both crates passed.
