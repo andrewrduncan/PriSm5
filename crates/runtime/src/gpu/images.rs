@@ -16909,7 +16909,9 @@ mod export_lease_tests {
             let span = guest_size(&tex).unwrap();
             let sibling_span = guest_size(&sibling).unwrap();
             assert_eq!(span, 0x780000);
-            assert_eq!(sibling_span, if volume { 0x8000 } else { 0xa61000 });
+            // The 3D guest tiling is 64 KiB; the title diagnostic printed the
+            // smaller 32 KiB cached host allocation (3D has no noted layout).
+            assert_eq!(sibling_span, if volume { 0x10000 } else { 0xa61000 });
             assert!(native_overlap(tex.base, span, sibling.base, sibling_span));
             let end = (tex.base + span).max(sibling.base + sibling_span);
             let size = (end - base).next_multiple_of(crate::mem::PAGE);
