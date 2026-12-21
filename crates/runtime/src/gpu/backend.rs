@@ -109,6 +109,17 @@ pub(in crate::gpu) fn pending_raw_write(base: u64, size: u64) -> bool {
     raw_writes::overlaps(base, size)
 }
 
+/// Raw-access registrations include reads, unlike raw cache invalidation.
+pub(crate) fn raw_mapping_tickets_active() -> bool { raw_writes::mapping_active() }
+
+pub(crate) fn pending_raw_mapping_tickets(base: u64, size: u64) -> TicketSet {
+    raw_writes::mapping_pending(base, size)
+}
+
+pub(crate) fn raw_mapping_ticket_ranges(ticket: Ticket) -> Vec<(u64, u64)> {
+    raw_writes::mapping_ranges(ticket)
+}
+
 /// Makes `b` the process's backend, once.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn install(b: &'static dyn Backend) {
@@ -173,6 +184,17 @@ impl Backend for VulkanBackend {
         if writes.is_empty() { return None; }
         let _parked = RAW_RECORDERS.write();
         Some(raw_writes::reserve(q, writes))
+    }
+
+    fn reserve_gpu_access(&self, q: QueueId, ranges: &[GuestRange]) -> Option<Box<dyn RawWriteReservation>> {
+        if !native() || !super::front::on() || q.0 >= 0x7fff_ffff { return None; }
+        let mut writes = super::ranges::Ranges::new();
+        for r in ranges {
+            if r.size != 0 && !super::cp::valid(r.start, r.size) { return None; }
+            writes.insert(r.start, r.size);
+        }
+        let _parked = RAW_RECORDERS.write();
+        Some(raw_writes::reserve_access(q, writes))
     }
 
     fn gpu_wrote(&self, ranges: &[GuestRange], source: &'static dyn Backend, by: &TicketSet) -> TicketSet {

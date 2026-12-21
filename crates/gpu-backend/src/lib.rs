@@ -188,6 +188,10 @@ pub trait CompletionSink: Send + Sync {
 /// A failed admission may cancel only if no native work was submitted.
 pub trait RawWriteReservation: Send {
     fn receipt(&self) -> Ticket;
+    /// Register all actual guest reads and writes while the mapping guard
+    /// is held, after validating the dispatch against that mapping. A
+    /// reservation from reserve_gpu_access requires this before submission.
+    fn register_mapping(&self, _ranges: &[GuestRange]) -> bool { false }
     fn gpu_wrote(self: Box<Self>, source: &'static dyn Backend, by: &TicketSet) -> TicketSet;
     fn cancel(self: Box<Self>);
 }
@@ -209,6 +213,10 @@ pub trait Backend: Send + Sync {
     /// Publish before native submission, under the mapping exclusion.
     /// None means that the backend cannot reserve these raw writes.
     fn reserve_gpu_writes(&self, _q: QueueId, _ranges: &[GuestRange]) -> Option<Box<dyn RawWriteReservation>> { None }
+    /// Reserve a raw segment, including one which only reads. Register the
+    /// complete read/write mapping footprint under mapping exclusion before
+    /// submitting; only the writes are passed here for cache invalidation.
+    fn reserve_gpu_access(&self, _q: QueueId, _writes: &[GuestRange]) -> Option<Box<dyn RawWriteReservation>> { None }
     /// The guest submitted a new IB chain on this queue. CPU writes between title submissions
     /// become visible before the backend consumes any of this submission's lists.
     fn begin_submission(&self, q: QueueId, index: u64, submitted_at: Instant);

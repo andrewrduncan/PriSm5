@@ -2,7 +2,7 @@
 //! handbacks. A physical native ticket does not complete the Vulkan receipt:
 //! every cache invalidation must have run first.
 
-use gpu_backend::{Backend, QueueId, RawWriteReservation, Ticket, TicketSet, WaitResult};
+use gpu_backend::{Backend, GuestRange, QueueId, RawWriteReservation, Ticket, TicketSet, WaitResult};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
@@ -23,6 +23,8 @@ enum Submission {
 struct Job {
     receipt: Ticket,
     writes: Ranges,
+    mapping: Mutex<Option<Ranges>>,
+    requires_mapping: bool,
     submission: Mutex<Submission>,
     invalidate: Box<dyn Fn(&Ranges) + Send + Sync>,
 }
@@ -35,6 +37,7 @@ struct Reservation {
 impl Reservation {
     fn bind(mut self, physical: Ticket, poll: impl Fn(Duration) -> WaitResult + Send + Sync + 'static) -> TicketSet {
         assert_eq!(QueueId::raw_receipt(physical.queue), self.job.receipt.queue);
+        assert!(!self.job.requires_mapping || self.job.mapping.lock().is_some(), "raw submission has no mapping registration");
         *self.job.submission.lock() = Submission::Submitted { physical, poll: Box::new(poll) };
         self.finalized = true;
         CHANGE.notify_all();
@@ -46,6 +49,23 @@ impl Reservation {
 
 impl RawWriteReservation for Reservation {
     fn receipt(&self) -> Ticket { self.job.receipt }
+
+    fn register_mapping(&self, ranges: &[GuestRange]) -> bool {
+        if !self.job.requires_mapping || self.finalized { return false; }
+        let mut access = Ranges::new();
+        for r in ranges {
+            if r.size != 0 && !gpu::cp::valid(r.start, r.size) { return false; }
+            access.insert(r.start, r.size);
+        }
+        if access.is_empty() || !self.job.writes.iter().all(|(a, n)| access.contains(a, n)) {
+            return false;
+        }
+        let mut mapping = self.job.mapping.lock();
+        if mapping.is_some() { return false; }
+        *mapping = Some(access);
+        MAPPING_ACTIVE.fetch_add(1, Ordering::Release);
+        true
+    }
 
     fn gpu_wrote(self: Box<Self>, source: &'static dyn Backend, by: &TicketSet) -> TicketSet {
         let &[physical] = by.tickets() else {
@@ -88,8 +108,30 @@ struct State {
 static STATE: Mutex<State> = Mutex::new(State { lanes: BTreeMap::new() });
 static CHANGE: Condvar = Condvar::new();
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
-static WAITS: AtomicU64 = AtomicU64::new(0);
-static WAIT_US: AtomicU64 = AtomicU64::new(0);
+static MAPPING_ACTIVE: AtomicU64 = AtomicU64::new(0);
+// This census identifies the conservative waits while the GPU-edge route
+// is being connected. Opaque lists may do CPU-side lookups or use mirrors.
+#[derive(Clone, Copy)]
+pub(super) enum WaitKind {
+    UnresolvedList,
+    KnownList,
+    MakeCurrent,
+    HomeWriteback,
+}
+
+const WAIT_KINDS: [(WaitKind, &str); 4] = [
+    (WaitKind::UnresolvedList, "unresolved work list"),
+    (WaitKind::KnownList, "known work list"),
+    (WaitKind::MakeCurrent, "make_current (no stale home at precheck)"),
+    (WaitKind::HomeWriteback, "make_current (stale home at precheck)"),
+];
+static WAITS: [AtomicU64; WAIT_KINDS.len()] = [const { AtomicU64::new(0) }; WAIT_KINDS.len()];
+static WAIT_US: [AtomicU64; WAIT_KINDS.len()] = [const { AtomicU64::new(0) }; WAIT_KINDS.len()];
+static LABEL_DEFERS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn defer_label() {
+    LABEL_DEFERS.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Publish before actual native submission, while the caller excludes
 /// mapping changes and the Vulkan recorder is parked.
@@ -97,9 +139,22 @@ pub(super) fn reserve(q: QueueId, writes: Ranges) -> Box<dyn RawWriteReservation
     Box::new(reserve_with(q, writes, exec::retire_native_raw_writes))
 }
 
+pub(super) fn reserve_access(q: QueueId, writes: Ranges) -> Box<dyn RawWriteReservation> {
+    Box::new(reserve_inner(q, writes, true, exec::retire_native_raw_writes))
+}
+
 fn reserve_with(
     q: QueueId,
     writes: Ranges,
+    invalidate: impl Fn(&Ranges) + Send + Sync + 'static,
+) -> Reservation {
+    reserve_inner(q, writes, false, invalidate)
+}
+
+fn reserve_inner(
+    q: QueueId,
+    writes: Ranges,
+    requires_mapping: bool,
     invalidate: impl Fn(&Ranges) + Send + Sync + 'static,
 ) -> Reservation {
     let queue = QueueId::raw_receipt(q);
@@ -113,12 +168,13 @@ fn reserve_with(
     lane.next += 1;
     let receipt = Ticket { queue, seq: lane.next };
     let job = Arc::new(Job {
-        receipt, writes, submission: Mutex::new(Submission::Reserved), invalidate: Box::new(invalidate),
+        receipt, writes, mapping: Mutex::new(None), requires_mapping,
+        submission: Mutex::new(Submission::Reserved), invalidate: Box::new(invalidate),
     });
     lane.jobs.push_back(job.clone());
     ACTIVE.fetch_add(1, Ordering::Release);
     // Disable the Vulkan-only cull prefix before native submission.
-    crate::cullread::native_raw_submitted();
+    if !job.writes.is_empty() { crate::cullread::native_raw_submitted(); }
     drop(state);
     CHANGE.notify_all();
     Reservation { job, finalized: false }
@@ -126,6 +182,33 @@ fn reserve_with(
 
 pub(super) fn any_pending() -> bool {
     ACTIVE.load(Ordering::Acquire) != 0
+}
+
+pub(super) fn mapping_active() -> bool {
+    MAPPING_ACTIVE.load(Ordering::Acquire) != 0
+}
+
+/// A mapping writer holds MEM while querying. Only the receipt worker removes
+/// a registration, after the physical work and its cache invalidation end.
+pub(super) fn mapping_pending(base: u64, size: u64) -> TicketSet {
+    let mut tickets = TicketSet::default();
+    if size == 0 || !mapping_active() { return tickets; }
+    let state = STATE.lock();
+    for lane in state.lanes.values() {
+        if let Some(job) = lane.jobs.iter().rev().find(|j| {
+            j.mapping.lock().as_ref().is_some_and(|ranges| ranges.overlaps(base, size))
+        }) {
+            tickets.insert(job.receipt);
+        }
+    }
+    tickets
+}
+
+pub(super) fn mapping_ranges(ticket: Ticket) -> Vec<(u64, u64)> {
+    let state = STATE.lock();
+    state.lanes.get(&ticket.queue).and_then(|lane| lane.jobs.iter().find(|j| j.receipt == ticket))
+        .and_then(|job| job.mapping.lock().as_ref().map(|ranges| ranges.iter().collect()))
+        .unwrap_or_default()
 }
 
 pub(super) fn overlaps(base: u64, size: u64) -> bool {
@@ -170,7 +253,7 @@ pub(super) fn pending(ranges: Option<&[(u64, u64)]>) -> TicketSet {
     let state = STATE.lock();
     for lane in state.lanes.values() {
         if let Some(job) = lane.jobs.iter().rev().find(|j| {
-            ranges.is_none_or(|ranges| j.writes.overlaps_any(ranges))
+            !j.writes.is_empty() && ranges.is_none_or(|ranges| j.writes.overlaps_any(ranges))
         }) {
             tickets.insert(job.receipt);
         }
@@ -212,9 +295,9 @@ pub(super) fn wait(receipt: Ticket, timeout: Duration) -> WaitResult {
     }
 }
 
-pub(super) fn wait_recording(tickets: &TicketSet) -> bool {
+pub(super) fn wait_recording(tickets: &TicketSet, kind: WaitKind) -> bool {
     let start = Instant::now();
-    WAITS.fetch_add(1, Ordering::Relaxed);
+    WAITS[kind as usize].fetch_add(1, Ordering::Relaxed);
     let complete = tickets.tickets().iter().all(|&ticket| loop {
         match wait(ticket, Duration::from_millis(100)) {
             WaitResult::Complete => break true,
@@ -233,7 +316,7 @@ pub(super) fn wait_recording(tickets: &TicketSet) -> bool {
             }
         }
     });
-    WAIT_US.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+    WAIT_US[kind as usize].fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
     complete
 }
 
@@ -267,12 +350,13 @@ fn worker(queue: QueueId) {
                 continue;
             }
             WaitResult::Complete => {
-                if !cancelled { (job.invalidate)(&job.writes); }
+                if !cancelled && !job.writes.is_empty() { (job.invalidate)(&job.writes); }
                 let mut state = STATE.lock();
                 let lane = state.lanes.get_mut(&queue).unwrap();
                 let done = lane.jobs.pop_front().unwrap();
                 assert_eq!(done.receipt, job.receipt);
                 lane.completed = job.receipt.seq;
+                if job.mapping.lock().is_some() { MAPPING_ACTIVE.fetch_sub(1, Ordering::Release); }
                 ACTIVE.fetch_sub(1, Ordering::Release);
             }
             WaitResult::Failed => {
@@ -296,9 +380,20 @@ fn worker(queue: QueueId) {
 
 pub(super) fn status(out: &mut String) {
     use std::fmt::Write;
-    if WAITS.load(Ordering::Relaxed) != 0 {
-        let _ = writeln!(out, "    native raw invalidation CPU waits {} ({} us)",
-            WAITS.load(Ordering::Relaxed), WAIT_US.load(Ordering::Relaxed));
+    let total = WAITS.iter().map(|n| n.load(Ordering::Relaxed)).sum::<u64>();
+    let us = WAIT_US.iter().map(|n| n.load(Ordering::Relaxed)).sum::<u64>();
+    if total != 0 {
+        let _ = writeln!(out, "    native raw invalidation CPU waits {total} ({us} us)");
+        for (kind, name) in WAIT_KINDS {
+            let count = WAITS[kind as usize].load(Ordering::Relaxed);
+            if count != 0 {
+                let _ = writeln!(out, "      {name}: {count} ({} us)", WAIT_US[kind as usize].load(Ordering::Relaxed));
+            }
+        }
+    }
+    let labels = LABEL_DEFERS.load(Ordering::Relaxed);
+    if labels != 0 {
+        let _ = writeln!(out, "    native raw label poll deferrals {labels}");
     }
 }
 
@@ -401,6 +496,97 @@ mod tests {
         assert_eq!(unsafe { libc::pread(fd, actual.as_mut_ptr().cast(), 16, 0) }, 16);
         assert_eq!(actual, vals);
         assert!(dev.new_fault().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "global native raw worker; run this CPU test alone"]
+    fn read_only_mapping_receipt_blocks_writer_without_write_invalidation() {
+        let va = crate::mem::GUEST_BASE + (64 << 20);
+        let range = GuestRange { start: va, size: 16 };
+        let physical_done = Arc::new(AtomicBool::new(false));
+        let reservation = reserve_inner(QueueId(4), Ranges::new(), true, |_| panic!("read-only native access invalidated writes"));
+        let receipt = reservation.receipt();
+        assert!(!reservation.register_mapping(&[]));
+        {
+            let _guard = crate::mem::MEM.lock();
+            assert!(reservation.register_mapping(&[range]));
+            assert!(!reservation.register_mapping(&[range]));
+            assert_eq!(crate::mem::image_mapping_tickets_for(&[(va, 16)]).tickets(), &[receipt]);
+            assert!(crate::mem::image_mapping_tickets_for(&[(va + 16, 16)]).tickets().is_empty());
+            assert!(pending(None).tickets().is_empty());
+        }
+        let poll = physical_done.clone();
+        reservation.bind(Ticket { queue: QueueId(4), seq: 1 },
+            move |_| if poll.load(Ordering::Acquire) { WaitResult::Complete } else { WaitResult::Timeout });
+        let guard = crate::mem::lock_image_mapping_write_with(&[(va, 16)], |t, _| {
+            assert_eq!(t, receipt);
+            assert!(crate::mem::MEM.try_lock().is_some(), "raw mapping wait held MEM");
+            physical_done.store(true, Ordering::Release);
+            wait(t, Duration::from_secs(2))
+        });
+        assert!(crate::mem::image_mapping_tickets_for(&[(va, 16)]).tickets().is_empty());
+        drop(guard);
+        assert!(!mapping_active());
+
+        let write = reserve_inner(QueueId(4), ranges(va), true, |_| panic!("cancelled write invalidated"));
+        assert!(!write.register_mapping(&[GuestRange { start: va + 16, size: 16 }]));
+        {
+            let _guard = crate::mem::MEM.lock();
+            assert!(write.register_mapping(&[range]));
+        }
+        let t = write.receipt();
+        Box::new(write).cancel();
+        assert_eq!(wait(t, Duration::from_secs(2)), WaitResult::Complete);
+        assert!(!mapping_active());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "isolated CPU guest mapping and raw worker fixture"]
+    fn direct_release_waits_for_raw_read_across_physical_aliases() {
+        use crate::mem::{self, MEM, PAGE, VmaKind};
+        mem::reserve_guest_range().unwrap();
+        let physical_done = Arc::new(AtomicBool::new(false));
+        struct CompleteOnDrop(Arc<AtomicBool>);
+        impl Drop for CompleteOnDrop {
+            fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+        }
+        let _complete = CompleteOnDrop(physical_done.clone());
+        let reservation = reserve_inner(QueueId(4), Ranges::new(), true, |_| panic!("raw read invalidated writes"));
+        let (phys, va, alias) = {
+            let mut m = MEM.lock();
+            let phys = m.dmem_allocate(0, mem::DMEM_SIZE, PAGE, PAGE, 0).unwrap();
+            let va = m.find_free(mem::MMAP_BASE, 2 * PAGE, PAGE, mem::TITLE_END).unwrap();
+            let alias = va + PAGE;
+            for addr in [va, alias] {
+                m.map(addr, PAGE, VmaKind::Direct, mem::PROT_CPU_READ, phys, 0, "raw mapping alias fixture").unwrap();
+            }
+            assert!(reservation.register_mapping(&[GuestRange { start: alias, size: 16 }]));
+            assert!(mem::image_mapping_tickets_for(&[(va, PAGE)]).tickets().is_empty());
+            (phys, va, alias)
+        };
+        let poll = physical_done.clone();
+        reservation.bind(Ticket { queue: QueueId(4), seq: 1 },
+            move |_| if poll.load(Ordering::Acquire) { WaitResult::Complete } else { WaitResult::Timeout });
+        let waits = mem::image_mapping_wait_counts()[0];
+        let writer = std::thread::spawn(move || mem::release_direct_memory_checked(phys, PAGE));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while mem::image_mapping_wait_counts()[0] == waits {
+            assert!(!writer.is_finished(), "physical alias released before raw read retired");
+            assert!(Instant::now() < deadline, "mapping writer did not reach the raw receipt wait");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        {
+            let m = MEM.lock();
+            assert_eq!(m.find(va).unwrap().phys, phys);
+            assert_eq!(m.find(alias).unwrap().phys, phys);
+        }
+        physical_done.store(true, Ordering::Release);
+        writer.join().unwrap();
+        let m = MEM.lock();
+        assert!(m.find(va).is_none() && m.find(alias).is_none());
+        assert!(!mapping_active());
     }
 
     #[test]

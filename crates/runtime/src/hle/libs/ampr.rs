@@ -1069,7 +1069,7 @@ fn owned_take(a: &mut Amm, va: u64, size: u64) -> Vec<(u64, u64, u64, bool)> {
 /// reused. Query while MEM is held, after each mapping-writer replan.
 fn amm_mapping_tickets(m: &mem::MemState, virtual_ranges: &[(u64, u64)], physical_ranges: impl IntoIterator<Item = (u64, u64)>) -> gpu_backend::TicketSet {
     #[cfg(target_os = "linux")]
-    if !crate::gpu::images::image_mapping_tickets_active() { return gpu_backend::TicketSet::default(); }
+    if !mem::mapping_tickets_active() { return gpu_backend::TicketSet::default(); }
     let mut tickets = mem::image_mapping_tickets_for(virtual_ranges);
     for (phys, len) in physical_ranges {
         for (base, end) in m.direct_release_ranges(phys, len) {
