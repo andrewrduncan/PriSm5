@@ -86,12 +86,21 @@ impl Registry {
         Some(size)
     }
 
+    #[cfg(test)]
     fn register_mapping(&mut self, id: u64, ticket: gpu_backend::Ticket) -> Option<()> {
+        self.register_mapping_with_raw(id, ticket, &[])
+    }
+
+    fn register_mapping_with_raw(&mut self, id: u64, ticket: gpu_backend::Ticket, raw_reads: &[(u64, u64)]) -> Option<()> {
         if self.mappings.iter().any(|record| record.reservation == id) { return None; }
         let footprint = &self.records.iter().find(|record| record.id == id)?.footprint;
         let mut ranges = footprint.planes.clone();
         for &(base, size) in &footprint.metadata {
             let size = size?;
+            if size == 0 || base.checked_add(size).is_none() { return None; }
+            ranges.push((base, size));
+        }
+        for &(base, size) in raw_reads {
             if size == 0 || base.checked_add(size).is_none() { return None; }
             ranges.push((base, size));
         }
@@ -185,8 +194,12 @@ impl Reservation {
     }
 
     pub(super) fn register_mapping(&self, ticket: gpu_backend::Ticket) -> Option<MappingRegistration> {
+        self.register_mapping_with_raw(ticket, &[])
+    }
+
+    pub(super) fn register_mapping_with_raw(&self, ticket: gpu_backend::Ticket, raw_reads: &[(u64, u64)]) -> Option<MappingRegistration> {
         let mut registry = REGISTRY.lock();
-        registry.register_mapping(self.0, ticket)?;
+        registry.register_mapping_with_raw(self.0, ticket, raw_reads)?;
         COUNT.fetch_add(1, Ordering::Release);
         Some(MappingRegistration { reservation: self.0, finished: false })
     }
@@ -309,17 +322,21 @@ mod tests {
         let ticket = Ticket { queue: QueueId(10), seq: 1 };
         assert!(registry.register_mapping(first, ticket).is_none());
         registry.records[0].footprint.metadata[0].1 = Some(0x1000);
-        registry.register_mapping(first, ticket).unwrap();
+        assert!(registry.register_mapping_with_raw(first, ticket, &[(u64::MAX, 2)]).is_none());
+        registry.register_mapping_with_raw(first, ticket, &[(0x70000, 0x2000)]).unwrap();
         assert!(registry.register_mapping(first, ticket).is_none());
         assert_eq!(registry.pending_mappings((0x30000, 4)).tickets(), &[ticket]);
         assert_eq!(registry.pending_mappings((0x41fff, 1)).tickets(), &[ticket]);
+        assert_eq!(registry.pending_mappings((0x71000, 1)).tickets(), &[ticket]);
         assert!(registry.pending_mappings((0x90000, 0x1000)).tickets().is_empty());
         assert!(registry.remove(first));
         assert_eq!(registry.pending_mappings((0x20000, 1)).tickets(), &[ticket]);
         assert!(registry.begin_recording(Some(&[(0x20000, 1)])).is_none());
+        assert!(registry.begin_recording(Some(&[(0x71000, 1)])).is_none());
         assert!(registry.begin_recording(None).is_none());
         assert!(registry.finish_mapping(first));
         assert!(registry.pending_mappings((0x20000, 1)).tickets().is_empty());
+        assert!(registry.pending_mappings((0x71000, 1)).tickets().is_empty());
         assert!(registry.begin_recording(Some(&[(0x20000, 1)])).is_some());
     }
 

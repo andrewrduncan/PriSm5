@@ -5997,6 +5997,62 @@ pub(crate) fn prepare_r32_compute_mip_binding(
         guest_views: [*read, *write], guest_span, generation: image.write_gen, repage: crate::mem::repage_seq() })
 }
 
+/// Holds cache and mapping stability through export and ticket registration.
+/// Keep the reservation and mapping registration until the GPU has handed the
+/// image back and its written mip has been published in the cache.
+#[cfg(target_os = "linux")]
+pub(crate) struct ReservedR32ComputeMip<'a> {
+    pub binding: R32ComputeMipBinding,
+    reservation: lease::Reservation,
+    raw_aliases: Vec<(u64, u64)>,
+    cache: parking_lot::MutexGuard<'static, Option<Images>>,
+    _mapping: &'a crate::mem::MappingRead,
+}
+
+#[cfg(target_os = "linux")]
+impl R32ComputeMipBinding {
+    /// The recorder must already have sealed earlier translated work and
+    /// resolved pending writers. Raw reads include any code/table bytes the
+    /// prepared dispatch will still consume on the GPU after this call.
+    pub(crate) fn reserve<'a>(
+        self, mapping: &'a crate::mem::MappingRead, raw_reads: &[(u64, u64)],
+    ) -> Result<ReservedR32ComputeMip<'a>, &'static str> {
+        let plane = (self.key.base, self.guest_span);
+        let planes = mapping.physical_aliases(&[plane]).ok_or("R32 compute image aliases unproved")?;
+        let raw_aliases = mapping.physical_aliases(raw_reads).ok_or("R32 compute raw read aliases unproved")?;
+        if std::iter::once(&plane).chain(&planes).chain(&raw_aliases)
+            .any(|&(base, size)| crate::mem::repaged_since(base, base.saturating_add(size), self.repage)
+                || super::backend::pending_raw_write(base, size)) {
+            return Err("R32 compute pending writer or mapping change");
+        }
+        if raw_aliases.iter().any(|&(base, size)| planes.iter().any(|&(p, n)| native_overlap(base, size, p, n))) {
+            return Err("R32 compute raw read aliases the image");
+        }
+
+        let cache = IMAGES.try_lock().ok_or("image cache busy")?;
+        let im = cache.as_ref().ok_or("image cache absent")?;
+        let image = im.map.get(&self.key).ok_or("R32 compute image absent")?;
+        if image.image != self.image || image.mem.export_id() != Some(self.backing.id)
+            || image.write_gen != self.generation || !gfx11_r32_float_mips_current(image)
+            || image.native_overlap_span() > self.guest_span
+            || !image.layout.is_some_and(|t| t.sw_mode == 9 && Images::key_of(&t) == Some(self.key) && t.metadata().is_none())
+            || im.refreshing.contains_key(&self.key) || im.pending_clears.contains_key(&self.key)
+            || im.meta_now.get(&self.key).is_some_and(|&(base, _)| base != 0)
+            || im.meta_of.values().any(|&(owner, _)| owner == self.key) {
+            return Err("R32 compute backing changed before reservation");
+        }
+        if native_image_ranges_conflict(&raw_aliases) || native_buffers_alias_images_locked(im, &[], &raw_aliases).is_some()
+            || im.map.values().any(|other| other.key != self.key && (other.mem.memory == image.mem.memory
+                || planes.iter().any(|&(base, size)| native_overlap(base, size, other.key.base, other.native_overlap_span())))) {
+            return Err("R32 compute aliases a cached or reserved image");
+        }
+        let reservation = lease::Reservation::new(lease::Footprint {
+            keys: vec![self.key], images: vec![self.image], planes, metadata: Vec::new(),
+        }).ok_or("R32 compute image reservation conflict")?;
+        Ok(ReservedR32ComputeMip { binding: self, reservation, raw_aliases, cache, _mapping: mapping })
+    }
+}
+
 /// Logs each distinct R32 float mip-chain shape (format, extent, levels)
 /// once, when a native sample lease holding it is handed out. Only the opt-in
 /// generic class reaches this, so the default path pays nothing.
@@ -19629,6 +19685,15 @@ mod export_lease_tests {
                 assert!(matches!(qualified, QualifiedRadvSampledLayout::Gfx11 { layout, .. }
                     if (layout.base_level, layout.level_count) == (level, 1)));
             }
+            assert_eq!(pair.reserve(&mapping, &[(key.base, crate::mem::PAGE)]).err(),
+                Some("R32 compute raw read aliases the image"));
+            let pair = prepare_r32_compute_mip_binding(&read, &write, &mapping).unwrap();
+            let reserved = pair.reserve(&mapping, &[]).unwrap();
+            assert!(native_image_buffer_writes_conflict(&[(key.base, crate::mem::PAGE)]));
+            assert!(reserved.reservation.guest_ranges().unwrap().planes.iter().any(|&(base, _)| base == key.base));
+            drop(reserved);
+            assert!(!native_image_buffer_writes_conflict(&[(key.base, crate::mem::PAGE)]));
+            assert_eq!(identity(), before);
             assert_eq!(prepare_r32_compute_mip_binding(&read, &read, &mapping).err(),
                 Some("R32 compute needs distinct plain mip views"));
             let saved = with(|im| std::mem::take(&mut im.map.get_mut(&key).unwrap().mip_gens[1]));
