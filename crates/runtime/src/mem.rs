@@ -412,7 +412,7 @@ fn lock_image_mapping_plan_with<T>(mut plan: impl FnMut(&MemState) -> T, mut pen
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut guard = MEM.lock();
     loop {
-        let generation = repage_seq();
+        let generation = MAP_GEN.load(Relaxed);
         let proposal = plan(&guard);
         let tickets = pending(&guard, &proposal);
         if tickets.tickets().is_empty() { return Ok((guard, proposal)); }
@@ -439,7 +439,7 @@ fn lock_image_mapping_plan_with<T>(mut plan: impl FnMut(&MemState) -> T, mut pen
             return Err(MemError::Busy);
         };
         guard = next;
-        if repage_seq() != generation { IMAGE_MAPPING_WAITS[1].fetch_add(1, Relaxed); }
+        if MAP_GEN.load(Relaxed) != generation { IMAGE_MAPPING_WAITS[1].fetch_add(1, Relaxed); }
         // Recompute a dynamic proposal as well as querying any new tickets.
     }
 }
@@ -481,6 +481,35 @@ pub(crate) fn release_direct_memory_checked(start: u64, len: u64) -> Result<(), 
     let mut guard = MEM.lock();
     guard.dmem_release(start, len);
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "isolated CPU mapping replan fixture"]
+fn image_mapping_wait_replans_after_memory_table_changes() {
+    reserve_guest_range().unwrap();
+    let start = MEM.lock().find_free(MMAP_BASE, 3 * PAGE, PAGE, TITLE_END).unwrap();
+    let ticket = gpu_backend::Ticket { queue: gpu_backend::QueueId(10), seq: 1 };
+    let counters = image_mapping_wait_counts();
+    let (mut guard, selected) = lock_image_mapping_plan_with(
+        |st| st.find_free(start, PAGE, PAGE, start + 3 * PAGE),
+        |_, selected| {
+            let mut tickets = gpu_backend::TicketSet::default();
+            if *selected == Some(start) { tickets.insert(ticket); }
+            tickets
+        },
+        |actual, _| {
+            assert_eq!(actual, ticket);
+            let mut st = MEM.try_lock().expect("mapping wait must release MEM");
+            st.map(start, PAGE, VmaKind::Reserved, 0, 0, 0, "mapping-replan-race").unwrap();
+            gpu_backend::WaitResult::Complete
+        },
+    ).unwrap();
+    assert_eq!(selected, Some(start + PAGE));
+    assert!(guard.find(start).is_some());
+    assert!(image_mapping_wait_counts()[0] > counters[0]);
+    assert!(image_mapping_wait_counts()[1] > counters[1]);
+    guard.unmap_range(start, start + PAGE);
 }
 
 /// Bounds of the non-reserved guest mapping containing this address, cached by generation.
