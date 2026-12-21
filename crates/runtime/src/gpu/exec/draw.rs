@@ -205,14 +205,17 @@ struct StageCacheKey {
 pub(super) struct DrawStageCache {
     last_key: Option<StageCacheKey>,
     prepared: Option<(StageCacheKey, Prepared)>,
+    pub(super) images: DrawImageCache,
 }
 
 #[cfg(gpu_metal)]
 static CACHE_PREP: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+#[cfg(gpu_metal)]
+static CACHE_IMAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[cfg(gpu_metal)]
 pub(in crate::gpu) fn reset_draw_cache_stats() {
-    for counter in CACHE_PREP.iter().flatten() {
+    for counter in CACHE_PREP.iter().flatten().chain(&CACHE_IMAGES) {
         counter.store(0, Ordering::Relaxed);
     }
 }
@@ -220,10 +223,11 @@ pub(in crate::gpu) fn reset_draw_cache_stats() {
 #[cfg(gpu_metal)]
 pub(in crate::gpu) fn draw_cache_line() -> String {
     let [[vs, vs_hits], [ps, ps_hits]] = CACHE_PREP.each_ref().map(|a| a.each_ref().map(|v| v.load(Ordering::Relaxed)));
+    let [images, image_hits] = CACHE_IMAGES.each_ref().map(|v| v.load(Ordering::Relaxed));
     if vs + ps == 0 {
         return String::new();
     }
-    format!("    draw cache (gpu-gfx profile window): vertex {vs_hits}/{vs}, pixel {ps_hits}/{ps}\n")
+    format!("    draw cache (gpu-gfx profile window): vertex {vs_hits}/{vs}, pixel {ps_hits}/{ps}, sampled bindings {image_hits}/{images}\n")
 }
 
 #[cfg(gpu_metal)]
@@ -256,6 +260,7 @@ impl DrawStageCache {
             return Ok(p.clone());
         }
         self.prepared = None;
+        self.images.clear();
         // Most changing states only occur once. Let the second occurrence prove
         // that its full register dependency is covered before keeping it.
         let regs = shaders::DrawStageRegs::new(cp, kind);
@@ -277,9 +282,73 @@ impl DrawStageCache {
         Ok(p)
     }
 
+    fn matches(&self, p: &Prepared) -> bool {
+        self.prepared.as_ref().is_some_and(|(_, cached)| std::sync::Arc::ptr_eq(&cached.found, &p.found))
+    }
+
     fn clear(&mut self) {
         self.last_key = None;
         self.prepared = None;
+        self.images.clear();
+    }
+}
+
+/// Only sampled bindings from the existing view memo qualify. Its frame and
+/// generations also bound the lifetime of the handles copied here.
+#[cfg(gpu_metal)]
+#[derive(Default)]
+pub(super) struct DrawImageCache {
+    key: Option<([u64; 6], std::sync::Arc<shaders::Found>)>,
+    bound: BoundImages,
+}
+
+#[cfg(gpu_metal)]
+impl DrawImageCache {
+    fn clear(&mut self) {
+        self.key = None;
+    }
+
+    pub(super) fn generations(gens: [u64; 3]) -> [u64; 6] {
+        [
+            gens[0], gens[1], gens[2],
+            images::GPU_IMAGES_GEN.load(Ordering::Acquire),
+            crate::gpu::track::RESET_GEN.load(Ordering::Acquire),
+            crate::mem::MAP_GEN.load(Ordering::Acquire),
+        ]
+    }
+
+    pub(super) fn reuse(&self, gens: [u64; 6], p: &Prepared, bound: &mut Bound) -> bool {
+        let hit = self.key.as_ref().is_some_and(|(old, found)| *old == gens && std::sync::Arc::ptr_eq(found, &p.found));
+        if crate::gpu::cpu_profile::active() {
+            CACHE_IMAGES[0].fetch_add(1, Ordering::Relaxed);
+            if hit {
+                CACHE_IMAGES[1].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if hit {
+            self.bound.bind_into(bound);
+        }
+        hit
+    }
+
+    pub(super) fn remember(&mut self, gens: [u64; 6], p: &Prepared, bound: &Bound) {
+        // No per-draw image arrays, storage or special views from the slow path.
+        self.key = Some((gens, p.found.clone()));
+        self.bound.imgs.clear();
+        self.bound.imgs.extend_from_slice(&bound.imgs);
+        self.bound.images.clear();
+        self.bound.images.extend_from_slice(&bound.images);
+        self.bound.stencil_views.clear();
+        self.bound.stencil_views.extend_from_slice(&bound.stencil_views);
+    }
+}
+
+impl BoundImages {
+    fn bind_into(&self, bound: &mut Bound) {
+        bound.imgs.extend_from_slice(&self.imgs);
+        bound.img_arrays.extend_from_slice(&self.img_arrays);
+        bound.images.extend_from_slice(&self.images);
+        bound.stencil_views.extend_from_slice(&self.stencil_views);
     }
 }
 
@@ -311,11 +380,7 @@ impl DrawDelta {
 
     /// Stage `k`'s images and samplers into `b` (`bind_stage`).
     pub(super) fn bind_into(&self, k: usize, b: &mut Bound) {
-        let s = &self.bind[k];
-        b.imgs.extend_from_slice(&s.imgs);
-        b.img_arrays.extend_from_slice(&s.img_arrays);
-        b.images.extend_from_slice(&s.images);
-        b.stencil_views.extend_from_slice(&s.stencil_views);
+        self.bind[k].bind_into(b);
     }
 
     /// Whether `b` binds stage `k`'s images and samplers (`tune buffer_delta 2`).
@@ -4317,6 +4382,16 @@ impl Exec {
                 self.bind_reuse = Some(k);
                 reused += 1;
             }
+            #[cfg(gpu_metal)]
+            let mut b = if stage_keys.is_some() && self.draw_stage_cache[k].matches(p) {
+                let mut cache = std::mem::take(&mut self.draw_stage_cache[k].images);
+                let result = self.bind_stage_cached(p, false, Some(&mut cache));
+                self.draw_stage_cache[k].images = cache;
+                result?
+            } else {
+                self.bind_stage(p, false)?
+            };
+            #[cfg(not(gpu_metal))]
             let mut b = self.bind_stage(p, false)?;
             notes[k] = self.bind_note.take();
             if draw_traces() {

@@ -25265,6 +25265,13 @@ impl Exec {
     /// Buffer, image and sampler bindings of a stage; fills the resource
     /// info blocks of its SGPR data.
     fn bind_stage(&mut self, p: &mut Prepared, allow_shadow: bool) -> Result<Bound, String> {
+        self.bind_stage_cached(p, allow_shadow, #[cfg(gpu_metal)] None)
+    }
+
+    fn bind_stage_cached(
+        &mut self, p: &mut Prepared, allow_shadow: bool,
+        #[cfg(gpu_metal)] mut draw_images: Option<&mut draw::DrawImageCache>,
+    ) -> Result<Bound, String> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::BindStage);
         if replay_census_on() {
             replay_census(p, self.deferred);
@@ -25968,6 +25975,15 @@ impl Exec {
             return Ok(bound);
         }
         let gens = bind_gens();
+        #[cfg(gpu_metal)]
+        let cache_gens = draw_images.as_ref().filter(|_| !super::images::floors_on()).map(|_| draw::DrawImageCache::generations(gens));
+        #[cfg(gpu_metal)]
+        if let Some((cache, cache_gens)) = draw_images.as_ref().zip(cache_gens) {
+            if cache.reuse(cache_gens, p, &mut bound) {
+                self.bind_note = Some((gens, true));
+                return Ok(bound);
+            }
+        }
         // Sampled images and samplers from this thread's memos when every
         // one of them is there (no lock); else one image-cache lock for all.
         // Into the recycled vectors (only images and samplers fill them).
@@ -26067,6 +26083,10 @@ impl Exec {
         }
         self.bind_note = Some((gens, memo));
         if memo {
+            #[cfg(gpu_metal)]
+            if let Some((cache, cache_gens)) = draw_images.take().zip(cache_gens).filter(|_| bound.img_arrays.is_empty() && !bound.imgs.is_empty()) {
+                cache.remember(cache_gens, p, &bound);
+            }
             return Ok(bound);
         }
         // Held batches: a storage image's binding marks it written in the
