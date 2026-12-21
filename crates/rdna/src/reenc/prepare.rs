@@ -410,6 +410,49 @@ pub fn prepare_graphics_host_images(program: &GraphicsPlan<'_>, descriptors: Des
     prepare_graphics_host_images_impl(program, descriptors, proof, false)
 }
 
+/// The calibrated GFX12 pixel entry with perspective-center barycentrics
+/// and packed unsigned integer screen XY. The caller proves the host PS
+/// input registers and ordinary pixel-center viewport/target semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gfx12PackedXyInputs {
+    pub guest_enable: u32,
+    pub guest_addr: u32,
+    pub host_enable: u32,
+    pub host_addr: u32,
+}
+
+/// Prepare the two captured host-image pixel programs whose guest entry has
+/// float screen X/Y in v2/v3 (0x302) and whose calibrated GFX1201 physical
+/// entry has packed XY in v2 (0x8002). Unpack before the first original
+/// instruction, leaving perspective-center v0/v1 and scalar ABI untouched.
+/// The exact adapter instructions are part of the listing and therefore the
+/// persistent host program identity. No draw-time admission is implied.
+pub fn prepare_gfx12_packed_xy_host_images(program: &GraphicsPlan<'_>, descriptors: DescriptorSnapshots<'_>, proof: HostImageTableProof<'_>, inputs: Gfx12PackedXyInputs) -> Result<PreparedHostImages, Refusal> {
+    let launch = program.launch;
+    if launch.host != NativeGfx::Gfx12 || launch.stage != GraphicsStage::Pixel || launch.wave != 64
+        || program.user != 2 || proof.ps_system_sgprs != 1
+        || inputs != (Gfx12PackedXyInputs { guest_enable: 0x302, guest_addr: 0x302, host_enable: 0x8002, host_addr: 0x8002 })
+    {
+        return Err(Refusal("GFX12 packed XY pixel entry is unproved".into()));
+    }
+    let mut result = prepare_graphics_host_images(program, descriptors, proof)?;
+    result.prepared.listing = gfx12_packed_xy_listing(&result.prepared.listing)?;
+    result.prepared.stats.out_insts += 6;
+    Ok(result)
+}
+
+fn gfx12_packed_xy_listing(listing: &str) -> Result<String, Refusal> {
+    let (header, body) = listing.split_once('\n').ok_or_else(|| Refusal("GFX12 packed XY image table header missing".into()))?;
+    if header != "native_ps_image_table 2, 1" {
+        return Err(Refusal("GFX12 packed XY image table header differs from calibration".into()));
+    }
+    // Extract Y before modifying v2. These values are unsigned pixel indices;
+    // add 0.5 to recreate the guest floating-point pixel center. Inserting
+    // before the first original label makes the adapter execute only on entry.
+    let adapter = "  v_lshrrev_b32_e32 v3, 16, v2\n  v_and_b32_e32 v2, 0xffff, v2\n  v_cvt_f32_u32_e32 v2, v2\n  v_cvt_f32_u32_e32 v3, v3\n  v_add_f32_e32 v2, 0.5, v2\n  v_add_f32_e32 v3, 0.5, v3\n";
+    Ok(format!("{header}\n{adapter}{body}"))
+}
+
 /// Explicit diagnostic matching the translated Vulkan path's existing
 /// sample_a opcode normalization, with the same host view proof. This does
 /// not claim the original extended sampling operation's hardware precision.
@@ -855,6 +898,16 @@ mod tests {
         branch.sopp("s_branch", 0);
         branch.end();
         assert!(check(branch).is_err());
+    }
+
+    #[test]
+    fn packed_xy_adapter_preserves_header_and_original_control_flow() {
+        let listing = "native_ps_image_table 2, 1\nL0:\n  v_mov_b32_e32 v6, v2\n  s_branch L0\n";
+        let adapted = gfx12_packed_xy_listing(listing).unwrap();
+        assert!(adapted.starts_with("native_ps_image_table 2, 1\n  v_lshrrev_b32_e32 v3, 16, v2\n  v_and_b32_e32 v2, 0xffff, v2\n"));
+        assert!(adapted.ends_with("  v_add_f32_e32 v3, 0.5, v3\nL0:\n  v_mov_b32_e32 v6, v2\n  s_branch L0\n"));
+        assert!(gfx12_packed_xy_listing("native_ps_image_table 4, 1\n  s_endpgm\n").is_err());
+        assert!(gfx12_packed_xy_listing("  s_endpgm\n").is_err());
     }
 
     #[test]

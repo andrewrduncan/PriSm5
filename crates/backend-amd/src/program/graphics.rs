@@ -140,6 +140,28 @@ pub fn prepare_host_images_cached(
     Ok(PreparedHostImageGraphics { graphics, table_user_sgpr: result.table_user_sgpr, host_user_sgprs: result.host_user_sgprs, table_slots: result.table_slots })
 }
 
+/// Explicit calibrated GFX12 packed XY entry. The caller must program the
+/// matching host SPI_PS_INPUT registers and retain all host image leases.
+/// The adapted listing runs through the existing exact store key and placement.
+pub fn prepare_gfx12_packed_xy_host_images_cached(
+    store: &store::Store,
+    bridge: &aco::Bridge,
+    words: &[u32],
+    launch: GraphicsLaunch,
+    descriptors: reenc::DescriptorSnapshots<'_>,
+    proof: reenc::HostImageTableProof<'_>,
+    inputs: reenc::Gfx12PackedXyInputs,
+    read_guest_register: impl Fn(u32) -> u32,
+) -> Result<PreparedHostImageGraphics, String> {
+    let gfx = GfxLevel::Gfx12;
+    validate_host(gfx, launch)?;
+    let start = Instant::now();
+    let plan = GraphicsPlan::new(words, launch).map_err(|e| e.0)?;
+    let result = reenc::prepare_gfx12_packed_xy_host_images(&plan, descriptors, proof, inputs).map_err(|e| e.0)?;
+    let graphics = lookup_prepared(store, bridge, gfx, words, launch, plan.user_sgprs(), plan.pixel_writes_memory(), result.prepared, start, read_guest_register)?;
+    Ok(PreparedHostImageGraphics { graphics, table_user_sgpr: result.table_user_sgpr, host_user_sgprs: result.host_user_sgprs, table_slots: result.table_slots })
+}
+
 fn validate_host(gfx: GfxLevel, launch: GraphicsLaunch) -> Result<(), String> {
     let host = match gfx {
         GfxLevel::Gfx11 | GfxLevel::Gfx11_5 => NativeGfx::Gfx11,
