@@ -266,10 +266,6 @@ pub struct HostImage2d {
     pub dst_sel: u16,
 }
 
-/// Construct a runtime host T# for a proved non-DCC 2D view. Linear images
-/// can describe an explicit padded pitch. GFX11 64KB_R_X is admitted with
-/// an unpadded row only, as in the shared DeS8917 hardware fixture. Other
-/// tiled layouts, mip chains, and array views need separate layout proofs.
 /// Image and buffer descriptors hold a 48-bit address that the hardware
 /// sign-extends from bit 47 (RADV places imports in the high, canonical
 /// range). Every byte of the allocation must be a canonical address in the
@@ -280,6 +276,10 @@ fn descriptor_addressable(va: u64, size: u64) -> bool {
     canonical(va) && canonical(last) && (va >> 47) == (last >> 47)
 }
 
+/// Construct a runtime host T# for a proved non-DCC 2D view. Linear images
+/// can describe an explicit padded pitch. GFX11 64KB_R_X is admitted with
+/// an unpadded row only, as in the shared DeS8917 hardware fixture. Other
+/// tiled layouts, mip chains, and array views need separate layout proofs.
 pub fn host_image_2d_descriptor(gfx: GfxLevel, view: HostImage2d) -> Option<[u32; 8]> {
     let (format_shift, max_pitch, max_extent) = match gfx {
         GfxLevel::Gfx11 | GfxLevel::Gfx11_5 => (20, 1u64 << 14, 1u32 << 14),
