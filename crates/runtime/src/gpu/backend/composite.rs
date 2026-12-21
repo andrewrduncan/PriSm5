@@ -3,8 +3,8 @@
 //! backend together. Each work list is cut where the backend changes:
 //! - a direct dispatch goes native when the stage is on and native admits it with a declared
 //!   write set (§15 (2)); anything else that does work goes to Vulkan;
-//! - an ordering node (label, wait, memory write, barrier) follows the work before it, when the
-//!   native backend can run it.
+//! - an ordering node follows the native work before it when the backend can run it.
+//!   DS_NATIVE_CP_PIECES=1 also routes bounded CP stores and copies independently.
 //!
 //! Order between the pieces of one queue: a piece on the other backend than the piece before it
 //! starts once that piece completed, waited on the CPU and counted (`composite cpu waits`, §15
@@ -12,7 +12,7 @@
 //! queue order without reordering here.
 //!
 //! Composite's tickets are its own per-queue sequence, one a list, each the last piece's ticket.
-use backend_amd::engine::{Access, DescriptorRead, NativeBackend};
+use backend_amd::engine::{Access, CpDma, DescriptorRead, NativeBackend};
 use backend_amd::queue::QueueError;
 use gpu_backend::*;
 use guest_gpu::ir::{Control, Frame, Memory, Op, Sync as GuestSync};
@@ -166,6 +166,8 @@ struct Lane {
     last: Option<(Side, bool)>,
     /// Each backend's last piece not known complete (by side index): what an edge waits for.
     tails: [Option<Ticket>; 2],
+    /// The last Vulkan ticket also orders CPU effects, even after its GPU edge was consumed.
+    last_vulkan_effects: Option<Ticket>,
     /// What completes the pieces since the last edges (native pieces' receipts in place of
     /// their tickets): a list is complete when all are.
     open: Vec<(Side, Ticket)>,
@@ -269,6 +271,7 @@ pub struct Composite {
     native: &'static dyn Routed,
     vulkan: &'static dyn Backend,
     stages: Stages,
+    cp_pieces: bool,
     /// `DS_COMPOSITE_EDGES=barrier`: an edge only where a barrier or completion item needs one;
     /// otherwise (the default) at every change of backend.
     edges_all: bool,
@@ -298,7 +301,8 @@ impl Composite {
         let mut caps = native.caps().clone();
         caps.work_lists = true;
         let gpu = GpuEdges::open(native);
-        Self { native, vulkan, stages, gpu, edges_all: std::env::var("DS_COMPOSITE_EDGES").as_deref() != Ok("barrier"), caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None), refusals: Mutex::new(Vec::new()), logged: Mutex::new(Default::default()), exclusion: Mutex::new(()), vulkan_issued: AtomicU64::new(0) }
+        let cp_pieces = crate::mem::env_is("DS_NATIVE_CP_PIECES", "1");
+        Self { native, vulkan, stages, gpu, cp_pieces, edges_all: std::env::var("DS_COMPOSITE_EDGES").as_deref() != Ok("barrier"), caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None), refusals: Mutex::new(Vec::new()), logged: Mutex::new(Default::default()), exclusion: Mutex::new(()), vulkan_issued: AtomicU64::new(0) }
     }
 
     fn lane(&self, q: QueueId) -> Arc<Mutex<Lane>> {
@@ -315,6 +319,32 @@ impl Composite {
             Op::State(_) | Op::Marker(_) | Op::Nop | Op::Control(Control::Rewind { .. }) => true,
             _ => false,
         }
+    }
+
+    fn native_cp_runs(&self, q: QueueId, op: Op) -> bool {
+        if !self.cp_pieces {
+            return false;
+        }
+        match op {
+            Op::Release(r) if matches!(r.data_kind(), 1 | 2) => {
+                let width = if r.data_kind() == 1 { 4 } else { 8 };
+                r.address & (width - 1) == 0 && crate::gpu::cp::valid(r.address, 8)
+            }
+            Op::Memory(Memory::Write { destination: 1 | 2 | 5, fixed_address: false, address, data }) => {
+                address & 3 == 0 && data.count != 0 && address.checked_add(u64::from(data.count) * 4).is_some()
+            }
+            // The raw CP DMA emitter has a hardware witness on the GFX ring.
+            Op::Memory(Memory::Dma(dma)) => q == QueueId(0) && Self::native_cp_dma(dma),
+            _ => false,
+        }
+    }
+
+    fn native_cp_dma(dma: guest_gpu::ir::Dma) -> bool {
+        // The translated path remembers uniform clears of metadata even when
+        // the receiving image has never been bound. Raw receipts cannot publish those.
+        let known_fill = dma.source() == 2
+            && crate::gpu::images::uniform_word(&[dma.from as u32]).is_some();
+        !known_fill && CpDma::from_guest(dma).is_some()
     }
 
     /// The backend of each work node.
@@ -383,6 +413,7 @@ impl Composite {
                 }
                 // (Flips stay with Vulkan, which presents.)
                 Op::Frame(Frame::Flip { .. }) => Side::Vulkan,
+                op if self.native_cp_runs(lane.queue.unwrap_or(QueueId::GLOBAL), op) => Side::Native,
                 ref op if prev == Side::Native && Self::native_runs(op) => Side::Native,
                 ref op if Self::native_runs(op) => Side::Vulkan,
                 ref op => {
@@ -514,6 +545,7 @@ impl Composite {
             }
         }
         let ordering = Self::ordering_writes(piece);
+        let cp_piece = piece.work().iter().any(|w| self.native_cp_runs(q, w.node.op));
         let mut writes = Vec::new();
         let descriptor_reads = std::cell::RefCell::new(Vec::new());
         let mut mapping = None;
@@ -529,7 +561,10 @@ impl Composite {
             self.check_shader_code_writes(&all_writes)?;
             let alias = || -> Option<&'static str> {
                 #[cfg(target_os = "linux")]
-                return crate::gpu::vk::try_ctx().and_then(|_| crate::gpu::images::native_buffers_alias_images(&all_writes, reads));
+                return crate::gpu::vk::try_ctx().and_then(|_| {
+                    crate::gpu::images::native_buffers_alias_images(&all_writes, reads)
+                        .or_else(|| cp_piece.then(|| crate::gpu::images::native_cp_alias_aux(&all_writes, reads)).flatten())
+                });
                 #[allow(unreachable_code)]
                 None
             };
@@ -893,26 +928,34 @@ impl Backend for Composite {
         let t_route = Instant::now();
         let sides = if self.stages == Stages::None { vec![Side::Vulkan; list.work().len()] } else { self.route(&mut lane, &list) };
         self.counts.us[0].fetch_add(t_route.elapsed().as_micros() as u64, Relaxed);
-        // The pieces: runs of one backend.
-        let mut pieces: Vec<(Side, std::ops::Range<u32>)> = Vec::new();
+        // Keep the independently routed CP nodes out of ordinary native
+        // pieces so a CP-specific refusal cannot drop an admitted dispatch.
+        let mut pieces: Vec<(Side, bool, std::ops::Range<u32>)> = Vec::new();
         for (i, &s) in sides.iter().enumerate() {
+            let cp_piece = s == Side::Native && self.native_cp_runs(q, list.work()[i].node.op);
             match pieces.last_mut() {
-                Some((side, r)) if *side == s => r.end = i as u32 + 1,
-                _ => pieces.push((s, i as u32..i as u32 + 1)),
+                Some((side, cp, r)) if *side == s && *cp == cp_piece => r.end = i as u32 + 1,
+                _ => pieces.push((s, cp_piece, i as u32..i as u32 + 1)),
             }
         }
         if pieces.is_empty() {
-            pieces.push((Side::Vulkan, 0..0));
+            pieces.push((Side::Vulkan, false, 0..0));
         }
         if pieces.len() > 1 {
             self.counts.split.fetch_add(1, Relaxed);
         }
         let whole = pieces.len() == 1;
         let mut list = Some(list);
-        for (side, range) in pieces {
+        for (mut side, cp_piece, range) in pieces {
             let piece = if whole { list.take().unwrap() } else { list.as_ref().unwrap().slice(range) };
             let mut after: Vec<(u32, u64)> = Vec::new();
-            let holds_barrier = piece.work().iter().any(|w| barrier(&w.node.op));
+            if cp_piece && lane.last_vulkan_effects.is_some_and(|t| !self.vulkan.done(t)) {
+                // Vulkan's GPU fence can signal before CPU writeback and guest
+                // effects. Keep this piece on Vulkan until those have retired.
+                // An unpublished CPU signal cannot safely enter the native ioctl.
+                side = Side::Vulkan;
+            }
+            let holds_barrier = cp_piece || piece.work().iter().any(|w| barrier(&w.node.op));
             // The edge: the other backend's work before this piece completes first, when a
             // barrier lies between them or this piece reports completion items (which reach the
             // front end in queue order). Without one the guest lets the two overlap.
@@ -923,12 +966,14 @@ impl Backend for Composite {
                     match lane.tails[other] {
                         Some(t) if needed => {
                             lane.tails[other] = None;
-                            match self.gpu_edge(q, prev, t) {
-                                Some(a) => after = a,
-                                None => {
-                                    self.edge(prev, t);
-                                    // (Complete now: that backend's pieces; receipts complete on their own.)
-                                    lane.open.retain(|e| !(e.0 == prev && e.1.queue == t.queue));
+                            if !(cp_piece && prev == Side::Vulkan) {
+                                match self.gpu_edge(q, prev, t) {
+                                    Some(a) => after = a,
+                                    None => {
+                                        self.edge(prev, t);
+                                        // (Complete now: that backend's pieces; receipts complete on their own.)
+                                        lane.open.retain(|e| !(e.0 == prev && e.1.queue == t.queue));
+                                    }
                                 }
                             }
                         }
@@ -976,6 +1021,9 @@ impl Backend for Composite {
             }
             self.counts.pieces[side_index(side)].fetch_add(1, Relaxed);
             self.counts.us[1 + (side == Side::Vulkan) as usize].fetch_add(t_piece.elapsed().as_micros() as u64, Relaxed);
+            if side == Side::Vulkan {
+                lane.last_vulkan_effects = Some(t);
+            }
             lane.tails[side_index(side)] = Some(t);
             lane.last = Some((side, holds_barrier));
             lane.open.push(done);
@@ -1254,6 +1302,52 @@ mod tests {
         assert_eq!(*EVENTS.lock(), ["vulkan wait 1", "vulkan current 0x4000", "vulkan current 0x2000", "native submit 2 nodes 1 items", "native wait 2", "vulkan submit 2 nodes 0 items"]);
         assert_eq!(t2.seq, t.seq + 1);
         assert!(!c.done(t2));
+    }
+
+    #[test]
+    fn cp_piece_routes_without_a_native_dispatch_and_respects_deferred_effects() {
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let native = Fake::leak("native", BackendKind::Native, &EVENTS, |_| false);
+        let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
+        let mut composite = Composite::new(native, vulkan, Stages::Compute);
+        composite.cp_pieces = true;
+        let q = QueueId(0);
+        let label_addr = crate::mem::GUEST_BASE + 0x2000;
+        let list = || {
+            let mut b = Builder::new(64, 1024, 64, &[]);
+            b.push(node(Op::Memory(Memory::Write {
+                destination: 5, fixed_address: false, address: 0x1000, data: Body { first: 3, count: 2 },
+            })), &|_| 7).unwrap();
+            let release = Release { event: 0x28, select: 1 << 29, address: label_addr, data: 1, context: 0 };
+            let index = b.push(node(Op::Release(release)), &|_| 0).unwrap().unwrap();
+            b.item(index, 7);
+            b.take(None).0
+        };
+        // A Vulkan-to-native batch edge could already have consumed this
+        // lane's Vulkan tail, while its deferred CPU effects are still pending.
+        {
+            let lane = composite.lane(q);
+            let mut lane = lane.lock();
+            lane.last = Some((Side::Native, false));
+            lane.last_vulkan_effects = Some(Ticket { queue: q, seq: 1 });
+        }
+        composite.submit(q, list());
+        assert_eq!(*EVENTS.lock(), ["vulkan submit 2 nodes 1 items"]);
+        vulkan.done_upto.store(1, Relaxed);
+        EVENTS.lock().clear();
+        composite.submit(q, list());
+        assert_eq!(*EVENTS.lock(), [
+            "vulkan current 0x4000".to_string(), "vulkan current 0x1000".to_string(),
+            format!("vulkan current {label_addr:#x}"), "native submit 2 nodes 1 items".to_string(),
+        ]);
+    }
+
+    #[test]
+    fn cp_dma_preserves_uniform_fills_for_future_metadata_binds() {
+        let fill = guest_gpu::ir::Dma { control: 2 << 29, command: 4096, from: 0, to: 0x2000 };
+        assert!(!Composite::native_cp_dma(fill));
+        assert!(!Composite::native_cp_dma(guest_gpu::ir::Dma { from: 0x4040_4040, ..fill }));
+        assert!(Composite::native_cp_dma(guest_gpu::ir::Dma { from: 0x1234_5678, ..fill }));
     }
 
     #[test]
