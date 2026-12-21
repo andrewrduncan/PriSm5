@@ -37,6 +37,29 @@ static TIMESTAMPS: AtomicU64 = AtomicU64::new(0);
 static NATIVE_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static NATIVE_DRAWS: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
+pub(super) enum CpDisposition {
+    Native,
+    PendingVulkanEffects,
+    ImageAlias,
+    Mapping,
+    OtherRefusal,
+}
+
+const CP_DISPOSITIONS: [&str; 5] = ["native", "pending Vulkan effects", "image alias", "mapping", "other refusal"];
+/// Pieces, guest packets, and literal WRITE_DATA packets in this recording interval.
+static CP_PIECES: Mutex<[[usize; 3]; CP_DISPOSITIONS.len()]> = Mutex::new([[0; 3]; CP_DISPOSITIONS.len()]);
+
+pub(super) fn cp_piece(piece: &gpu_backend::WorkList, disposition: CpDisposition) {
+    if !log_every() { return; }
+    use guest_gpu::ir::{Memory, Op};
+    let mut counts = CP_PIECES.lock();
+    let [pieces, packets, literals] = &mut counts[disposition as usize];
+    *pieces += 1;
+    *packets += piece.work().len();
+    *literals += piece.work().iter().filter(|w| matches!(w.node.op, Op::Memory(Memory::Write { .. }))).count();
+}
+
 /// Work commands recorded through `hal::Cmd`, by kind.
 #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
 #[derive(Clone, Copy)]
@@ -285,6 +308,14 @@ pub(in crate::gpu) fn flip(n: u64, ticket: Option<u64>) {
     let total = complete(&h);
     let [native_dispatches, native_draws] = [d[VULKAN_KINDS], d[VULKAN_KINDS + 1]];
     let boundary = s.flips;
+    if log_every() {
+        let cp = std::mem::take(&mut *CP_PIECES.lock());
+        let parts: Vec<_> = CP_DISPOSITIONS.iter().zip(cp).filter(|(_, n)| n[0] != 0)
+            .map(|(reason, [pieces, packets, literals])| format!("{reason}: {pieces}/{packets}/{literals}")).collect();
+        if !parts.is_empty() {
+            crate::info!("flipvk CP routing: boundary {boundary}, pieces/packets/literals {}", parts.join(", "));
+        }
+    }
     if trace_exec_fill_sites() {
         let mut sites = EXEC_FILL_SITES.lock();
         let used: Vec<_> = sites.iter_mut().filter(|(_, count)| **count != 0).map(|(&(line, update), count)| {

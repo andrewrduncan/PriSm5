@@ -985,6 +985,7 @@ impl Backend for Composite {
                 // Vulkan's GPU fence can signal before CPU writeback and guest
                 // effects. Keep this piece on Vulkan until those have retired.
                 // An unpublished CPU signal cannot safely enter the native ioctl.
+                crate::gpu::flipvk::cp_piece(&piece, crate::gpu::flipvk::CpDisposition::PendingVulkanEffects);
                 side = Side::Vulkan;
             }
             let holds_barrier = cp_piece || piece.work().iter().any(|w| barrier(&w.node.op));
@@ -1024,6 +1025,9 @@ impl Backend for Composite {
                 }
                 Side::Native => match if typed_mip { self.submit_native_mip(q, &piece, &after) } else { self.submit_native(q, &piece, &after) } {
                     Ok((t, receipt)) => {
+                        if cp_piece {
+                            crate::gpu::flipvk::cp_piece(&piece, crate::gpu::flipvk::CpDisposition::Native);
+                        }
                         // (What ran natively in this flip: `flipvk`.)
                         crate::gpu::flipvk::native_dispatches(piece.work().iter().filter(|w| matches!(w.node.op, Op::Dispatch(_))).count() as u64);
                         (Side::Native, t, receipt.map_or((Side::Native, t), |r| (Side::Vulkan, r)))
@@ -1035,6 +1039,17 @@ impl Backend for Composite {
                     Err(NativePieceError::Refused(e)) => {
                         if crate::gpu::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
                             return Ticket::global(0);
+                        }
+                        if cp_piece {
+                            use crate::gpu::flipvk::CpDisposition;
+                            let reason = if e.starts_with("raw buffer range aliases an image") {
+                                CpDisposition::ImageAlias
+                            } else if e.starts_with("native access mapping") || e.starts_with("native access contains a physical alias") {
+                                CpDisposition::Mapping
+                            } else {
+                                CpDisposition::OtherRefusal
+                            };
+                            crate::gpu::flipvk::cp_piece(&piece, reason);
                         }
                         // (Admitted, then refused in translation: it runs on Vulkan, after the
                         // native work before it.)
