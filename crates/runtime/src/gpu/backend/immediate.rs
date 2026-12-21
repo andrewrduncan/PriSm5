@@ -54,6 +54,10 @@ pub(in crate::gpu) fn run(q: &'static Queue, name: &str) {
             timeline::end(name, idle, || "idle: no title submission".into());
             b
         };
+        // Other immediate queues are readers for the entire submission,
+        // including prewalk, rewind and work outside packets.
+        #[cfg(target_os = "linux")]
+        let _title_reader = if q.id != GFX { crate::gpu::native_gfx::title_read() } else { None };
         if let Some(c) = batch.ctl {
             match c {
                 Ctl::Finish => cp.finish(),
