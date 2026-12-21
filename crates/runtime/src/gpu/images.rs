@@ -5646,8 +5646,23 @@ pub fn native_buffers_alias_images(writes: &[(u64, u64)], reads: &[(u64, u64)]) 
 pub fn native_cp_alias_aux(
     writes: &[(u64, u64)], reads: &[(u64, u64)], fill: Option<(u64, u64)>,
 ) -> Option<&'static str> {
-    with(|im| native_cp_alias_aux_locked(im, writes, reads, fill))
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trace = *TRACE.get_or_init(|| std::env::var_os("DS_NATIVE_CP_METADATA_CENSUS").is_some_and(|s| s == "1"));
+    let (reason, census) = with(|im| {
+        let reason = native_cp_alias_aux_locked(im, writes, reads, fill);
+        let census = (trace && reason == Some(CP_METADATA_ALIAS))
+            .then(|| cp_metadata_census(im, writes, reads, fill));
+        (reason, census)
+    });
+    if let Some(c) = census {
+        crate::info!("cp metadata census: bounded={} unbounded_color={:?} unbounded_depth={:?} cmask={:?}",
+            c.bounded, c.unbounded_color, c.unbounded_depth, c.cmask);
+    }
+    reason
 }
+
+#[cfg(target_os = "linux")]
+const CP_METADATA_ALIAS: &str = "CP range overlaps cached or unbounded image metadata";
 
 #[cfg(target_os = "linux")]
 fn native_cp_alias_aux_locked(
@@ -5661,18 +5676,57 @@ fn native_cp_alias_aux_locked(
     {
         return Some("CP range overlaps a cached depth/stencil plane");
     }
-    let metadata = im.meta_of.iter().map(|(&at, &(key, _))| (at, key))
-        .chain(im.meta_now.of.iter().filter_map(|(&key, &(at, _))| (at != 0).then_some((at, key))));
-    if metadata.into_iter().any(|(at, key)| {
+    if cp_metadata_owners(im).any(|(at, key)| {
         let span = im.dcc_extents.get(&(at, key)).copied();
-        let fully_filled = fill.zip(span).is_some_and(|((base, len), span)| {
-            span != 0 && base <= at && at.saturating_add(span) <= base.saturating_add(len)
-        });
-        !fully_filled && ranges().any(|range| aux_range_may_overlap(range, at, span))
+        !cp_fills_metadata(fill, at, span) && ranges().any(|range| aux_range_may_overlap(range, at, span))
     }) || im.cmask_meta.iter().any(|&at| ranges().any(|range| aux_range_may_overlap(range, at, None))) {
-        return Some("CP range overlaps cached or unbounded image metadata");
+        return Some(CP_METADATA_ALIAS);
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+fn cp_metadata_owners(im: &Images) -> impl Iterator<Item = (u64, ImageKey)> + '_ {
+    im.meta_of.iter().map(|(&at, &(key, _))| (at, key))
+        .chain(im.meta_now.of.iter().filter_map(|(&key, &(at, _))| (at != 0).then_some((at, key))))
+}
+
+#[cfg(target_os = "linux")]
+fn cp_fills_metadata(fill: Option<(u64, u64)>, at: u64, span: Option<u64>) -> bool {
+    fill.zip(span).is_some_and(|((base, len), span)| {
+        span != 0 && base <= at && at.saturating_add(span) <= base.saturating_add(len)
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CpMetadataCensus {
+    bounded: bool,
+    // Nearest forward distance from a candidate metadata base to an access.
+    // Zero means an access straddles or starts at the base.
+    unbounded_color: Option<u64>,
+    unbounded_depth: Option<u64>,
+    cmask: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+fn cp_metadata_census(im: &Images, writes: &[(u64, u64)], reads: &[(u64, u64)], fill: Option<(u64, u64)>) -> CpMetadataCensus {
+    let ranges = || writes.iter().chain(reads).copied();
+    let nearest = |at| ranges().filter(|&r| aux_range_may_overlap(r, at, None))
+        .map(|(base, _)| base.saturating_sub(at)).min();
+    let mut census = CpMetadataCensus::default();
+    for (at, key) in cp_metadata_owners(im) {
+        let span = im.dcc_extents.get(&(at, key)).copied();
+        if span.is_some() {
+            census.bounded |= !cp_fills_metadata(fill, at, span)
+                && ranges().any(|r| aux_range_may_overlap(r, at, span));
+        } else if !im.cmask_meta.contains(&at) {
+            let distance = if is_depth(key.format) { &mut census.unbounded_depth } else { &mut census.unbounded_color };
+            *distance = distance.iter().copied().chain(nearest(at)).min();
+        }
+    }
+    census.cmask = im.cmask_meta.iter().filter_map(|&at| nearest(at)).min();
+    census
 }
 
 #[cfg(target_os = "linux")]
@@ -5688,6 +5742,35 @@ fn native_cp_aux_checks_interior_and_unbounded_spans() {
     assert!(!aux_range_may_overlap((0xc000, 4), 0x8000, Some(0x4000)));
     assert!(aux_range_may_overlap((0xc000, 4), 0x8000, None));
     assert!(!aux_range_may_overlap((0x7ffc, 4), 0x8000, None));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cp_metadata_census_distinguishes_independent_blockers() {
+    let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+    let color = ImageKey {
+        base: 0x10000, format: hal::Format::R8_UNORM, width: 64, height: 64,
+        layers: 1, levels: 1, ty3d: false, cube: false,
+    };
+    let depth = ImageKey { base: 0x20000, format: hal::Format::D32_SFLOAT, ..color };
+    im.meta_of.insert(0x4000, (color, [0; 2]));
+    im.dcc_extents.insert((0x4000, color), 0x100);
+    im.meta_of.insert(0x3000, (color, [0; 2]));
+    im.meta_of.insert(0x3800, (color, [0; 2]));
+    im.meta_now.insert(depth, (0x4080, 0));
+    im.cmask_meta.insert(0x4088);
+    im.meta_of.insert(0x4088, (color, [0; 2]));
+
+    assert_eq!(native_cp_alias_aux_locked(&im, &[(0x4090, 4)], &[], None), Some(CP_METADATA_ALIAS));
+    assert_eq!(cp_metadata_census(&im, &[(0x4090, 4)], &[], None), CpMetadataCensus {
+        bounded: true, unbounded_color: Some(0x890), unbounded_depth: Some(0x10), cmask: Some(8),
+    });
+    assert_eq!(cp_metadata_census(&im, &[(0x4000, 0x100)], &[], Some((0x4000, 0x100))), CpMetadataCensus {
+        bounded: false, unbounded_color: Some(0x800), unbounded_depth: Some(0), cmask: Some(0),
+    });
+    assert_eq!(cp_metadata_census(&im, &[], &[(0x4100, 4)], None), CpMetadataCensus {
+        bounded: false, unbounded_color: Some(0x900), unbounded_depth: Some(0x80), cmask: Some(0x78),
+    });
 }
 
 #[test]
