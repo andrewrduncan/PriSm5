@@ -353,6 +353,26 @@ fn read(path: &Path) -> Result<Record, String> {
     decode(&compressed)
 }
 
+#[cfg(test)]
+#[test]
+fn incremental_cursor_resumes_past_the_last_name_and_wraps() {
+    let dir = std::env::temp_dir().join(format!("prism5-gfx-cursor-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut captures = ReplaySet {
+        records: ["g1.gfr", "g2.gfr", "g3.gfr"].map(|name| dir.join(name)).to_vec(),
+        _exclusive: Some(lock_directory(&dir).unwrap()),
+    };
+    assert_eq!(captures.repair_start(), 0);
+    captures.checkpoint_repair(&captures.records[1]).unwrap();
+    assert_eq!(captures.repair_start(), 2);
+    captures.records.remove(1);
+    assert_eq!(captures.repair_start(), 1, "the saved record can disappear between runs");
+    captures.checkpoint_repair(&captures.records[1]).unwrap();
+    assert_eq!(captures.repair_start(), 0, "the next pass wraps to earlier records");
+    drop(captures);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 pub(crate) enum Replay {
     Stored,
     Replayed,

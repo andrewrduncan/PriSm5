@@ -780,7 +780,11 @@ pub(crate) fn prebuild_graphics(shaders: &std::path::Path, requested: usize) -> 
                     last_examined = Some(path);
                     let result = super::hal::gfx_replay::replay(path, missing_only, || {
                         if missing_only {
-                            replay_set.checkpoint_repair(path)?;
+                            if let Err(e) = replay_set.checkpoint_repair(path) {
+                                let reason = format!("repair checkpoint: {e}");
+                                stopped.lock().get_or_insert_with(|| reason.clone());
+                                return Err(reason);
+                            }
                             attempts += 1;
                         }
                         Ok(())
@@ -824,9 +828,11 @@ pub(crate) fn prebuild_graphics(shaders: &std::path::Path, requested: usize) -> 
     let deferred = graphics.len().saturating_sub(next.into_inner());
     if missing_only && deferred != 0 {
         crate::info!("graphics prebuild: {deferred} records deferred until the next pass");
-        return Ok(3);
     }
-    Ok(i32::from(failed != 0 || quarantined != 0 || write_failures != 0))
+    if failed != 0 || quarantined != 0 || write_failures != 0 {
+        return Ok(1);
+    }
+    Ok(if missing_only && deferred != 0 { 3 } else { 0 })
 }
 
 /// The code file's records ([code hash, word count, words], appended): each taken when its words
