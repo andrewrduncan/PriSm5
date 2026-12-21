@@ -1,6 +1,8 @@
 //! Guest image footprints and native-owned T# backing for the standalone AMD engine.
 
 pub mod metadata;
+mod residency;
+pub use residency::NativeImagePool;
 pub mod sampler;
 mod surface;
 mod surface_patterns;
@@ -89,7 +91,8 @@ impl GuestSurface {
             }
             8 | 9 | 11 | 12 | 13 => {
                 let layers = if kind >= 11 { depth } else { 1 };
-                if first_layer >= layers || (kind == 11 && layers % 6 != 0) {
+                if first_layer >= layers || (kind == 11 && layers % 6 != 0)
+                    || (layers > 1 && surface::is_xor(sw)) {
                     return Err("image layer range");
                 }
                 let planes = surface::layout(sw, elem, width, height, levels, format.block, pipes)
@@ -195,28 +198,43 @@ fn host_format(guest: u16) -> Option<HostImageFormat> {
     })
 }
 
-/// Native linear storage for a single 2D view.
+/// Native linear storage for 2D views. GFX11 supports the default linear mip
+/// and array strides; GFX12 currently uses a single-mip explicit pitch.
 pub struct LinearImagePlan {
     guest: GuestSurface,
     host: HostImage2d,
+    layout: surface::Layout,
+    layers: u32,
+    array: bool,
+    view_words: [u32; 3],
 }
 
 impl LinearImagePlan {
     pub fn new(gfx: GfxLevel, texture: GuestTexture, guest_pipes_log2: Option<u32>) -> Result<Self, &'static str> {
         let [_, w1, _, w3, w4, w5, ..] = texture.words;
-        if w3 >> 28 != 9 || w3 & 0x000f_f000 != 0 || w4 != 0 || w5 & 0xf0 != 0 || w1 & 0x000f_ff00 != 0 {
-            return Err("native linear descriptor needs one plain 2D mip");
+        let kind = w3 >> 28;
+        let levels = ((w5 >> 4) & 15) + 1;
+        let layers = if kind == 13 { (w4 & 8191) + 1 } else { 1 };
+        if !matches!(kind, 9 | 13) || (kind == 9 && w4 != 0) {
+            return Err("native linear descriptor needs a plain 2D texture");
+        }
+        let min_lod = (w1 >> 8) & 4095;
+        if gfx.is_gfx12() && (kind != 9 || levels != 1 || min_lod != 0) {
+            return Err("GFX12 linear shadow needs one 2D mip");
         }
         let format = host_format(texture.format()).ok_or("native linear format")?;
         let guest = GuestSurface::plan(texture, guest_pipes_log2)?;
         let (width, height) = texture.dimensions();
-        let row_pitch = (u64::from(width) * guest.element_bytes as u64).next_multiple_of(256);
+        let layout = surface::layout(0, guest.element_bytes.trailing_zeros(), width, height, levels, false, 0)
+            .ok_or("native linear layout")?;
+        let row_pitch = u64::from(layout.mips[0].pitch) * guest.element_bytes as u64;
         let host = HostImage2d {
-            va: 0, size: row_pitch * u64::from(height), width, height, row_pitch,
+            va: 0, size: layout.size(layers), width, height, row_pitch,
             modifier: 0, format, dst_sel: (w3 & 4095) as u16,
         };
         host_image_2d_descriptor(gfx, host).ok_or("native linear descriptor shape")?;
-        Ok(Self { guest, host })
+        let view_words = [w3 & 0x000f_f000, w4, min_lod];
+        Ok(Self { guest, host, layout, layers, array: kind == 13, view_words })
     }
 
     pub fn guest_range(&self) -> Range<u64> {
@@ -231,7 +249,24 @@ impl LinearImagePlan {
         if va == 0 || bytes < self.size() {
             return None;
         }
-        host_image_2d_descriptor(gfx, HostImage2d { va, ..self.host })
+        let mut descriptor = host_image_2d_descriptor(gfx, HostImage2d { va, ..self.host })?;
+        let [mip_window, array_window, min_lod] = self.view_words;
+        if !gfx.is_gfx12() {
+            let levels = (self.layout.mips.len() - 1) as u32;
+            descriptor[1] |= levels << 16;
+            descriptor[3] |= mip_window;
+            if self.array {
+                descriptor[3] = (descriptor[3] & !(15 << 28)) | (13 << 28);
+                descriptor[4] = array_window & 0x1fff_1fff;
+            } else if levels != 0 {
+                descriptor[4] = 0; // Multi-level textures use the default pitch at each mip.
+            }
+            descriptor[5] = (min_lod & 31) << 27;
+            descriptor[6] = min_lod >> 5;
+        } else if self.layout.mips.len() != 1 || self.array || min_lod != 0 {
+            return None;
+        }
+        Some(descriptor)
     }
 
     /// The caller supplies stable guest bytes after the source writers have retired.
@@ -241,11 +276,23 @@ impl LinearImagePlan {
         let mut staging = Vec::new();
         staging.try_reserve_exact(bytes).map_err(|e| e.to_string())?;
         staging.resize(bytes, 0);
-        self.guest.detile_plane(guest, 0, 0, &mut staging, self.host.row_pitch as usize)?;
+        self.copy_into(guest, &mut staging)?;
         let buffer = GpuBuf::new(device, self.size(), false, false)?;
         let descriptor = self.descriptor(gfx, buffer.va, buffer.size).ok_or("native image allocation VA")?;
         buffer.write(0, &staging);
-        Ok(NativeImage { plan: self, buffer, descriptor })
+        Ok(NativeImage { plan: self, buffer, descriptor, allocation: None })
+    }
+
+    fn copy_into(&self, guest: &[u8], host: &mut [u8]) -> Result<(), &'static str> {
+        let host = host.get_mut(..self.size() as usize).ok_or("native image output size")?;
+        for layer in 0..self.layers {
+            for (level, mip) in self.layout.mips.iter().enumerate() {
+                let base = (self.layout.slice_size * u64::from(layer) + mip.offset) as usize;
+                let pitch = mip.pitch as usize * self.guest.element_bytes;
+                self.guest.detile_plane(guest, level, layer, &mut host[base..], pitch)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -253,6 +300,7 @@ pub struct NativeImage {
     plan: LinearImagePlan,
     buffer: GpuBuf,
     descriptor: [u32; 8],
+    allocation: Option<residency::Allocation>,
 }
 
 impl NativeImage {
@@ -274,8 +322,8 @@ impl NativeImage {
     /// excludes concurrent access, and holds the guest range and every alias
     /// exclusively from upload through this copy.
     pub unsafe fn write_back(&self, guest: &mut [u8]) -> Result<(), &'static str> {
-        if self.plan.guest.element_bytes < 4 {
-            return Err("native sub-dword image write-back");
+        if self.plan.guest.element_bytes < 4 || self.plan.array || self.plan.layout.mips.len() != 1 {
+            return Err("native image write-back needs one 2D mip with dword elements");
         }
         // SAFETY: the BO is CPU-mapped and the caller acquired the finished GPU writes.
         let linear = unsafe { std::slice::from_raw_parts(self.buffer.cpu, self.plan.size() as usize) };
@@ -339,6 +387,32 @@ mod tests {
             surface.detile_plane(&tiled, 1, 1, &mut output, 48).unwrap();
             assert!(output.iter().all(|&b| b == 17));
         }
+    }
+
+    #[test]
+    fn gfx11_shadow_preserves_the_sliced_mip_view() {
+        let mut words = SW9_R16;
+        words[1] = 0xc160_0000; // R32_FLOAT (guest format 22).
+        words[3] = 0xd092_1204; // 2D array, base mip 1, last mip 2.
+        words[4] = 0x0001_0001; // Layer 1 of two.
+        words[5] |= 2 << 4;
+        let texture = GuestTexture::decode(words);
+        let plan = LinearImagePlan::new(GfxLevel::Gfx11_5, texture, None).unwrap();
+        let desc = plan.descriptor(GfxLevel::Gfx11_5, 0x8000_0000, plan.size()).unwrap();
+        assert_eq!(desc, [0x800000, 0xc1620000, 0x0005c00b, 0xd0021204, 0x10001, 0, 0, 0]);
+        assert_eq!(plan.size(), 2 * (24 + 12 + 6) * 256);
+
+        let base = plan.guest.range.start;
+        let mut guest = vec![0; (plan.guest.range.end - base) as usize];
+        plan.guest.retile_plane(&vec![42; 24 * 12 * 4], 24 * 4, 1, 1, &mut guest).unwrap();
+        let mut host = vec![0; plan.size() as usize];
+        plan.copy_into(&guest, &mut host).unwrap();
+        let mip = &plan.layout.mips[1];
+        assert_eq!(mip.offset, 6 * 256);
+        let offset = (plan.layout.slice_size + mip.offset) as usize;
+        assert_eq!(&host[offset..offset + 96], &[42; 96]);
+        assert_eq!(host.iter().filter(|&&byte| byte != 0).count(), 24 * 12 * 4);
+        assert!(LinearImagePlan::new(GfxLevel::Gfx12, texture, None).is_err());
     }
 
     #[test]
