@@ -33,6 +33,54 @@ fn block_log2(sw: u32) -> Option<u32> {
     })
 }
 
+/// Extent of a single-slice, single-mip DCC allocation for a single-sample
+/// gfx10 SW_64K_R_X colour surface (non-RB+ topology).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dcc2dLayout {
+    pub block_width: u32,
+    pub block_height: u32,
+    pub block_bytes: u64,
+    pub bytes: u64,
+}
+
+/// Mesa addrlib Gfx10Lib::GetMetaBlkSize / HwlComputeDccInfo, specialized
+/// to SW_64K_R_X, single sample, non-RB+ and one 2D slice. Each 256-byte
+/// compressed colour block uses one metadata byte. The pipe count and
+/// interleave must come from a qualified guest topology; the approximate
+/// texture-detiling default in `pipes_log2()` is not such a proof.
+///
+/// This calculates the layout only. Callers must separately establish the
+/// resource's DCC enable, pipe alignment, single-mip/sample/layer geometry,
+/// full range mapping and ownership before native access.
+pub fn dcc_r_x_2d_layout(
+    width: u32, height: u32, elem_log2: u32, pipe_aligned: bool,
+    pipes_log2: u32, interleave_log2: u32,
+) -> Option<Dcc2dLayout> {
+    if width == 0 || height == 0 || elem_log2 > 4 || pipes_log2 > 6 || !(8..=11).contains(&interleave_log2) {
+        return None;
+    }
+    let compression_pixels_log2 = 8 - elem_log2;
+    let minimum_pipe_log2 = interleave_log2 + pipes_log2;
+    let block_log2 = if !pipe_aligned {
+        12
+    } else if pipes_log2 < 4 {
+        minimum_pipe_log2.max(12)
+    } else {
+        // With one fragment, both the microblock and compressed block are
+        // 256 bytes; the non-RB+ overlap is max(pipes - log2(pixels), 0).
+        let overlap = pipes_log2.saturating_sub(compression_pixels_log2);
+        (6 + overlap + pipes_log2).max(minimum_pipe_log2)
+    };
+    let pixels_log2 = block_log2 + compression_pixels_log2;
+    let block_width = 1u32 << pixels_log2.div_ceil(2);
+    let block_height = 1u32 << (pixels_log2 / 2);
+    let block_bytes = 1u64 << block_log2;
+    let bytes = u64::from(width.div_ceil(block_width))
+        .checked_mul(u64::from(height.div_ceil(block_height)))?
+        .checked_mul(block_bytes)?;
+    Some(Dcc2dLayout { block_width, block_height, block_bytes, bytes })
+}
+
 /// Pattern info table of a thin swizzle mode (non-RB+).
 fn pattern_table(sw: u32) -> Option<&'static [[u16; 5]]> {
     Some(match sw {
@@ -856,6 +904,20 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dcc_single_sample_extent_matches_captured_fills() {
+        let layout = |w, h, log2| dcc_r_x_2d_layout(w, h, log2, true, 4, 8).unwrap();
+        assert_eq!(layout(3840, 2160, 3), Dcc2dLayout { block_width: 512, block_height: 256, block_bytes: 4096, bytes: 0x48000 });
+        assert_eq!(layout(2560, 1440, 3).bytes, 0x1e000);
+        assert_eq!(layout(2560, 1440, 2), Dcc2dLayout { block_width: 512, block_height: 512, block_bytes: 4096, bytes: 0xf000 });
+        assert_eq!(layout(512, 256, 3).bytes, 4096);
+        assert_eq!(layout(513, 257, 3).bytes, 16384);
+        assert_eq!(dcc_r_x_2d_layout(3840, 2160, 3, true, 5, 8).unwrap().bytes, 0x50000);
+        assert!(dcc_r_x_2d_layout(0, 720, 3, true, 4, 8).is_none());
+        assert!(dcc_r_x_2d_layout(1280, 720, 5, true, 4, 8).is_none());
+        assert!(dcc_r_x_2d_layout(1280, 720, 3, true, 7, 8).is_none());
+    }
 
     /// TILING_PROBE=<raw> [TILING_PROBE_WH=1024x512]: a host GPU's render of uvec2(gl_FragCoord.xy) into an
     /// RG32_UINT image in swizzle mode 27 (g1/tri.c coord). Counts the elements whose guest offset holds
