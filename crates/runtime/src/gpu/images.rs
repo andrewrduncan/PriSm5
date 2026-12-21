@@ -5635,10 +5635,17 @@ pub fn prepare_native_colour_target(s: &Surface, guest_span: u64) -> Result<Prep
 
 /// Acquire the same cache identity as the prepared attachment, after the caller
 /// has completed translated recording and while no external image lease is live.
-/// The caller holds the route and guest mapping exclusion across the entire
-/// verification transaction, including its native and translated submissions.
+/// The caller holds the route and guest mapping exclusion while this access
+/// runs. The exact prepared token is rechecked after every reacquisition.
 #[cfg(target_os = "linux")]
 fn native_colour_verify_guard(target: PreparedNativeColourTarget) -> Result<parking_lot::MutexGuard<'static, Option<Images>>, String> {
+    let guard = IMAGES.try_lock().ok_or("image cache busy")?;
+    native_colour_validate_locked(target, &guard)?;
+    Ok(guard)
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_validate_locked(target: PreparedNativeColourTarget, guard: &Option<Images>) -> Result<(), String> {
     use hal::Backend;
     use std::sync::atomic::Ordering;
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
@@ -5647,7 +5654,6 @@ fn native_colour_verify_guard(target: PreparedNativeColourTarget) -> Result<park
     }
     let point = super::exec::next_seq().saturating_sub(1);
     if super::exec::completed_seq() < point { return Err("translated batch not complete".into()); }
-    let guard = IMAGES.try_lock().ok_or("image cache busy")?;
     let im = guard.as_ref().ok_or("cache uninitialized")?;
     if super::vk::image_export::active() || super::exec::next_seq().saturating_sub(1) != point
         || im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)) {
@@ -5661,8 +5667,7 @@ fn native_colour_verify_guard(target: PreparedNativeColourTarget) -> Result<park
         || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
         return Err("prepared colour target ownership, layout or backing changed".into());
     }
-    native_colour_verify_complete(target, img.span)?;
-    Ok(guard)
+    native_colour_verify_complete(target, img.span)
 }
 
 #[cfg(target_os = "linux")]
@@ -5673,61 +5678,117 @@ fn native_colour_verify_complete(target: PreparedNativeColourTarget, span: u64) 
     Ok(())
 }
 
+/// One typed access to the exact prepared image, under both guest mapping
+/// exclusion and the image-cache lock. No native external lease is live.
+#[cfg(target_os = "linux")]
+pub struct NativeColourAccess<'a> {
+    target: PreparedNativeColourTarget,
+    images: &'a mut Images,
+}
+
+#[cfg(target_os = "linux")]
+impl NativeColourAccess<'_> {
+    pub fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+        let target = self.target;
+        let im = &mut *self.images;
+        native_colour_verify_complete(target, im.map[&target.key].span)?;
+        let span = im.map[&target.key].span;
+        let key = target.key;
+        let bytes = im.read_back_slice(target.image, key.format, hal::Aspects::COLOR, key.width, key.height, 0, 0, 1, 1)?;
+        native_colour_verify_complete(target, span)?;
+        Ok(bytes)
+    }
+
+    pub fn restore(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let target = self.target;
+        let im = &mut *self.images;
+        native_colour_verify_complete(target, im.map[&target.key].span)?;
+        let span = im.map[&target.key].span;
+        let key = target.key;
+        let size = u64::from(key.width).checked_mul(u64::from(key.height)).and_then(|pixels| pixels.checked_mul(8)).ok_or("target snapshot size overflow")?;
+        if bytes.len() as u64 != size { return Err("target snapshot size mismatch".into()); }
+        let (buffer, memory, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_SRC)?;
+        unsafe { std::slice::from_raw_parts_mut(ptr, bytes.len()).copy_from_slice(bytes); }
+        im.one_shot(|cmd| {
+            let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL | hal::Stages::HOST, hal::Stages::TRANSFER, &[before], &[]);
+            let region = hal::BufferImageCopy::default()
+                .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .image_extent(hal::Extent3D { width: key.width, height: key.height, depth: 1 });
+            hal::Cmd::raw(cmd).copy_buffer_to_image(buffer, target.image, hal::Layout::General, &[region]);
+            let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+        });
+        hal::free_buffer(buffer, memory);
+        native_colour_verify_complete(target, span)
+    }
+
+    pub fn fill(&mut self, colour: [f32; 4]) -> Result<(), String> {
+        let target = self.target;
+        let im = &mut *self.images;
+        native_colour_verify_complete(target, im.map[&target.key].span)?;
+        let span = im.map[&target.key].span;
+        let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+        im.one_shot(|cmd| {
+            let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+            hal::Cmd::raw(cmd).clear_color_image(target.image, hal::Layout::General, hal::ClearColor::Float(colour), &[range]);
+            let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+        });
+        native_colour_verify_complete(target, span)
+    }
+}
+
+/// Wait for both locks without waiting for the cache while holding the mapping
+/// table (ordinary image upload may query that table under the cache lock).
+/// Every acquired pair revalidates the exact image and repage sequence.
+#[cfg(target_os = "linux")]
+pub fn native_colour_transaction<T>(target: PreparedNativeColourTarget, deadline: std::time::Instant, operation: impl FnOnce(&mut NativeColourAccess<'_>) -> Result<T, String>) -> Result<T, String> {
+    use std::time::Instant;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let mapping = crate::mem::mapping_read_for(remaining).ok_or("guest mappings busy")?;
+        if let Some(mut cache) = IMAGES.try_lock() {
+            match native_colour_validate_locked(target, &cache) {
+                Ok(()) => return operation(&mut NativeColourAccess { target, images: cache.as_mut().unwrap() }),
+                Err(e) if matches!(e.as_str(), "translated batch not complete" | "native colour verification has pending work") && Instant::now() < deadline => {
+                    drop(cache);
+                    drop(mapping);
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        drop(mapping);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Err("image cache busy".into()); }
+        // Wait for the contending holder without holding any mapping lock.
+        drop(IMAGES.try_lock_for(remaining).ok_or("image cache busy")?);
+    }
+}
+
 /// Read the full prepared RGBA16F target as tightly packed Vulkan texel bytes.
-/// Call with the route and mapping exclusion and no outstanding translated work.
+/// Call with route and mapping exclusion and no outstanding translated work.
 #[cfg(target_os = "linux")]
 pub fn native_colour_snapshot(target: PreparedNativeColourTarget) -> Result<Vec<u8>, String> {
     let mut guard = native_colour_verify_guard(target)?;
-    let im = guard.as_mut().unwrap();
-    let span = im.map[&target.key].span;
-    let key = target.key;
-    let bytes = im.read_back_slice(target.image, key.format, hal::Aspects::COLOR, key.width, key.height, 0, 0, 1, 1)?;
-    native_colour_verify_complete(target, span)?;
-    Ok(bytes)
+    NativeColourAccess { target, images: guard.as_mut().unwrap() }.snapshot()
 }
 
 /// Restore a full tightly packed snapshot of the same prepared RGBA16F target.
-/// Call under the same verification transaction exclusion as native_colour_snapshot.
 #[cfg(target_os = "linux")]
 pub fn native_colour_restore(target: PreparedNativeColourTarget, bytes: &[u8]) -> Result<(), String> {
     let mut guard = native_colour_verify_guard(target)?;
-    let im = guard.as_mut().unwrap();
-    let span = im.map[&target.key].span;
-    let key = target.key;
-    let size = u64::from(key.width).checked_mul(u64::from(key.height)).and_then(|pixels| pixels.checked_mul(8)).ok_or("target snapshot size overflow")?;
-    if bytes.len() as u64 != size { return Err("target snapshot size mismatch".into()); }
-    let (buffer, memory, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_SRC)?;
-    unsafe { std::slice::from_raw_parts_mut(ptr, bytes.len()).copy_from_slice(bytes); }
-    im.one_shot(|cmd| {
-        let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
-        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL | hal::Stages::HOST, hal::Stages::TRANSFER, &[before], &[]);
-        let region = hal::BufferImageCopy::default()
-            .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-            .image_extent(hal::Extent3D { width: key.width, height: key.height, depth: 1 });
-        hal::Cmd::raw(cmd).copy_buffer_to_image(buffer, target.image, hal::Layout::General, &[region]);
-        let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
-        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
-    });
-    hal::free_buffer(buffer, memory);
-    native_colour_verify_complete(target, span)
+    NativeColourAccess { target, images: guard.as_mut().unwrap() }.restore(bytes)
 }
 
-/// Fill the full prepared RGBA16F attachment with a typed Vulkan colour.
-/// Call under the same verification transaction exclusion as native_colour_snapshot.
+/// Fill the full prepared RGBA16F attachment under caller mapping exclusion.
 #[cfg(target_os = "linux")]
 pub fn native_colour_fill(target: PreparedNativeColourTarget, colour: [f32; 4]) -> Result<(), String> {
     let mut guard = native_colour_verify_guard(target)?;
-    let im = guard.as_mut().unwrap();
-    let span = im.map[&target.key].span;
-    let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
-    im.one_shot(|cmd| {
-        let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
-        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
-        hal::Cmd::raw(cmd).clear_color_image(target.image, hal::Layout::General, hal::ClearColor::Float(colour), &[range]);
-        let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
-        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
-    });
-    native_colour_verify_complete(target, span)
+    NativeColourAccess { target, images: guard.as_mut().unwrap() }.fill(colour)
 }
 
 /// The exact current colour layout before any verifier mutation or certificate lookup.
