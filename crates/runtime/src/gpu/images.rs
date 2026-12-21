@@ -7549,7 +7549,13 @@ fn collect_native_draw_images(
             };
             let equivalent_hit = |i: &Image| direct_hit && native_overlap_needs_dry(tex, i)
                 && (tex.unsequenced_write || i.unsequenced_write || settled_metadata(tex) && settled_metadata(i))
-                && i.gpu_written && i.source.is_none() && !i.overwritten && !is_depth(i.key.format)
+                && i.gpu_written && i.source.is_none() && !i.overwritten
+                // A depth owner: only under a colour sample whose format cannot alias a depth
+                // plane (translated's depth feeds use R32_SFLOAT and R16_UNORM views). Its dry
+                // lookup, which includes the depth copies a feed would need, was an exact
+                // action-free hit, and the depth image is reserved to the ticket.
+                && (!is_depth(i.key.format) || sample.depth.is_none() && !is_depth(tex.key.format)
+                    && !matches!(tex.key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM))
                 && i.gpu_parts.is_empty() && i.part_gens.is_empty() && i.block_gen == 0
                 && tex.image != i.image && tex.mem.memory != ash::vk::DeviceMemory::null()
                 && i.mem.memory != ash::vk::DeviceMemory::null() && tex.mem.memory != i.mem.memory
