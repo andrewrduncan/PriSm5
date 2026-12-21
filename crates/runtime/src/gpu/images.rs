@@ -5399,9 +5399,10 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
         let dry = if im.map.get(&key).is_some_and(|img| img.gpu_written) {
             im.dry_sample_lookup(t, frame, want)
         } else { Err("dry lookup needs image refresh or upload") };
-        let volume_pure_hit = c.gfx11_image_export && native_rgba16f_volume_key(key);
+        let volume_pure_hit = c.gfx11_image_export && gfx11_rgba16f_volume_key(key);
         let generic_mips = gfx11_r32_float_mip_class(c, key);
-        if volume_pure_hit && (t.raw[1] & !0xff != 0x44700000 || t.raw[2..] != [0x001dc035, 0xa0900fac, 0x47, 0x00700000, 0, 0]) {
+        if volume_pure_hit && (!gfx11_volume_guest_view(t, key)
+            || im.map.get(&key).is_none_or(|img| img.volume_guest_span < span)) {
             return Err("sample volume guest descriptor class");
         }
         if generic_mips || volume_pure_hit || im.map.get(&key).is_some_and(native_rgba16f_four_mip_storage_chain) {
@@ -5814,17 +5815,28 @@ fn native_rgba16f_four_mip_storage_chain(img: &Image) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn native_rgba16f_volume_key(key: ImageKey) -> bool {
-    key.format == hal::Format::R16G16B16A16_SFLOAT
-        && (key.width, key.height, key.layers, key.levels, key.ty3d, key.cube) == (214, 120, 72, 1, true, false)
+fn gfx11_rgba16f_volume_key(key: ImageKey) -> bool {
+    key.format == hal::Format::R16G16B16A16_SFLOAT && key.ty3d && !key.cube && key.levels == 1
+}
+
+/// The translated 3D storage layout is the same single-level guest volume
+/// addressed by the ordinary T#; host optimal layout is proved separately.
+#[cfg(target_os = "linux")]
+fn gfx11_volume_guest_view(t: &Tsharp, key: ImageKey) -> bool {
+    let decoded = Tsharp::decode(&t.raw);
+    let actual = Tsharp { base: t.base, ..decoded };
+    Images::key_of(&actual) == Some(key)
+        && actual.ty == 10 && actual.sw_mode == 9 && actual.min_lod == 0
+        && actual.base_level == 0 && actual.last_level == 0 && actual.max_mip == 0 && actual.base_array == 0
+        && actual.dst_sel == t.dst_sel && actual.sw_mode == t.sw_mode
+        && actual.raw[6] & (1 << 21) == 0 && actual.metadata().is_none()
 }
 
 #[cfg(target_os = "linux")]
 fn native_sample_current_for_view(img: &Image, uint_unorm_alias: bool) -> bool {
-    if native_rgba16f_volume_key(img.key) {
-        return super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export)
-            && img.gpu_written && img.source.is_none() && !img.overwritten && img.write_gen != 0
-            && img.mip_gens == [img.write_gen]
+    if super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export) && gfx11_rgba16f_volume_key(img.key) {
+        return img.gpu_written && img.source.is_none() && !img.overwritten && !img.unsequenced_write && img.write_gen != 0
+            && img.mip_gens == [img.write_gen] && img.volume_guest_span != 0
             // Volumes intentionally have no scalar note_layout/span cache;
             // the exact guest T# and full guest_size supply the lease range.
             && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0
@@ -5895,22 +5907,27 @@ fn note_r32_float_mip_shapes(keys: &[ImageKey]) {
     }
 }
 
-/// Match the actual driver view and allocation to a same-format 2D cache
+/// Match the actual driver view and allocation to a same-format cache
 /// identity. The caller independently qualifies physical layout and currency.
 #[cfg(target_os = "linux")]
-fn gfx11_optimal_2d_sample_layout(
+fn gfx11_optimal_sample_layout(
     sample: &PreparedNativeSample, image: &Image,
     backing: &super::vk::image_export::SampledBacking,
     desc: &[u8], allocation: &[u8],
 ) -> Option<u64> {
     use backend_amd::device::GfxLevel;
-    use backend_amd::program::graphics::{HostImageFormat, RadvSampled2dLayout, validate_gfx11_radv_optimal_2d_sampled};
+    use backend_amd::program::graphics::{HostImageFormat, RadvSampledDimension, RadvSampledLayout, validate_gfx11_radv_optimal_sampled};
     let key = sample.key;
     let (format, dim, base_level, level_count, base_layer, layers, swizzle, flags) = sample.view_key;
-    if format != key.format || dim != hal::ViewDim::D2 || base_layer != 0 || layers != 1
-        || flags != 0 || key.layers != 1 || key.ty3d || key.cube || backing.modifier.is_some()
+    if format != key.format || flags != 0 || key.cube || backing.modifier.is_some()
         || image.mem.offset != 0 || image.mem.slab().is_some()
         || image.mem.export_handle() != ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD { return None; }
+    let dimension = match dim {
+        hal::ViewDim::D2 if !key.ty3d && key.layers == 1 && base_layer == 0 && layers == 1 => RadvSampledDimension::D2,
+        hal::ViewDim::D2Array if !key.ty3d && key.layers > 1 => RadvSampledDimension::D2Array { layers: key.layers, base_layer, layer_count: layers },
+        hal::ViewDim::D3 if key.ty3d && base_layer == 0 && layers == 1 => RadvSampledDimension::D3 { depth: key.layers },
+        _ => return None,
+    };
     let (format, channels) = match format {
         hal::Format::R32_SFLOAT => (HostImageFormat::R32Float, 1),
         hal::Format::R32_UINT => (HostImageFormat::R32Uint, 1),
@@ -5926,10 +5943,10 @@ fn gfx11_optimal_2d_sample_layout(
         } else { sel };
         bits | (u16::from(selector) << (lane * 3))
     });
-    let layout = RadvSampled2dLayout { format, width: key.width, height: key.height, levels: key.levels,
+    let layout = RadvSampledLayout { format, width: key.width, height: key.height, levels: key.levels,
         base_level, level_count, dst_sel };
-    validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx11_5, desc, allocation,
-        backing.size, backing.alignment, layout)
+    validate_gfx11_radv_optimal_sampled(GfxLevel::Gfx11_5, desc, allocation,
+        backing.size, backing.alignment, layout, dimension)
 }
 
 #[cfg(target_os = "linux")]
@@ -6993,7 +7010,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             || stencil.is_some_and(|(b, n)| native_overlap(b, n, base, span));
         let other_key = im.map.values().find(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.native_overlap_span())).map(|i| i.key);
         let complete_mip_chain = native_rgba16f_four_mip_storage_chain(before);
-        let volume_pure_hit = c.gfx11_image_export && native_rgba16f_volume_key(sample.key);
+        let volume_pure_hit = c.gfx11_image_export && gfx11_rgba16f_volume_key(sample.key);
         let generic_mips = gfx11_r32_float_mip_class(c, sample.key);
         let needs_dry = generic_mips || complete_mip_chain || volume_pure_hit || other_key.is_some() && sample.depth.is_none() && sample.source.is_none()
             && im.map.values().any(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.native_overlap_span())
@@ -7117,7 +7134,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             }
         };
         if generic_mips {
-            gfx11_optimal_2d_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor)
+            gfx11_optimal_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor)
                 .ok_or("sample R32 float actual descriptor layout")?;
             r32_mip_shapes.push(sample.key);
         }
@@ -7168,7 +7185,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 && matches!((sample.key.format, sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.cube),
                     (hal::Format::R8G8B8A8_SRGB, 128, 128, 1, 1, false)
                         | (hal::Format::R8G8B8A8_SRGB, 3840, 2160, 1, 1, false)) {
-                gfx11_optimal_2d_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor)?;
+                gfx11_optimal_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor)?;
             }
             // The small 4KB tiled image needs a separate physical layout rule.
             if c.gfx11_image_export && sampled_backings[index].modifier.is_none() && !sample.key.ty3d
@@ -7192,7 +7209,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 if tex.gpu_written || sample.source.is_none() || backing.modifier.is_some()
                     || sample.view_key.1 != hal::ViewDim::D2 || sample.view_key.2 != 0 || sample.view_key.3 != 11
                     || sample.view_key.4 != 0 || sample.view_key.5 != 1 { return None; }
-                gfx11_optimal_2d_sample_layout(sample, tex, backing, &desc, &allocation_descriptor)?;
+                gfx11_optimal_sample_layout(sample, tex, backing, &desc, &allocation_descriptor)?;
             }
             if c.gfx11_image_export && sample.key.format == hal::Format::R32_UINT && sampled_backings[index].modifier.is_none()
                 && (sample.key.width, sample.key.height) != (1280, 720) {
@@ -7204,7 +7221,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             }
             if c.gfx11_image_export && sample.key.format == hal::Format::R32_UINT
                 && (sample.key.width, sample.key.height) == (1280, 720) && sampled_backings[index].modifier.is_none() {
-                gfx11_optimal_2d_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor)?;
+                gfx11_optimal_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor)?;
             }
             if c.gfx11_image_export && sample.key.format == hal::Format::B10G11R11_UFLOAT_PACK32
                 && (sample.key.width, sample.key.height) == (1280, 720) && sampled_backings[index].modifier.is_none() {
@@ -7224,44 +7241,30 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 && sample.key.width == 1280 && sample.key.height == 1440 && sampled_backings[index].modifier.is_none()
                 && tex.gpu_written && tex.source.is_none() && tex.mip_gens.len() == 1 && tex.mip_gens[0] != 0 {
                 let backing = &sampled_backings[index];
-                gfx11_optimal_2d_sample_layout(sample, tex, backing, &desc, &allocation_descriptor)?;
+                gfx11_optimal_sample_layout(sample, tex, backing, &desc, &allocation_descriptor)?;
             }
-            if c.gfx11_image_export && native_rgba16f_volume_key(sample.key) {
+            if c.gfx11_image_export && gfx11_rgba16f_volume_key(sample.key) {
                 let backing = &sampled_backings[index];
                 if !tex.gpu_written || sample.source.is_some() || backing.modifier.is_some()
                     || sample.view_key.1 != hal::ViewDim::D3 || sample.view_key.2 != 0 || sample.view_key.3 != 1
                     || sample.view_key.4 != 0 || sample.view_key.5 != 1 { return None; }
-                let class = |bytes: &[u8]| -> Option<u64> {
-                    let address = super::vk::image_export::descriptor_address(bytes)?;
-                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
-                    ((words[1] & !0xff) == 0x43900000 && words[2..] == [0x001dc035, 0xa1900fac, 0x47, 0x00400000, 0, 0]).then_some(address)
-                };
-                let address = class(&desc)?;
-                if backing.size != 18_350_080 || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+                gfx11_optimal_sample_layout(sample, tex, backing, &desc, &allocation_descriptor)?;
             }
-            // The captured five-layer sRGB allocation was proven only with the
-            // full array view (the native shader selects layer 2 itself).
             if c.gfx11_image_export && sample.key.format == hal::Format::R16G16B16A16_SFLOAT
                 && (sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.ty3d, sample.key.cube) == (1280, 720, 1, 4, false, false) {
                 let backing = &sampled_backings[index];
                 if !tex.gpu_written || sample.source.is_some() || backing.modifier.is_some()
                     || sample.view_key.1 != hal::ViewDim::D2 || sample.view_key.2 != 0 || sample.view_key.3 != 4
                     || sample.view_key.4 != 0 || sample.view_key.5 != 1 { return None; }
-                gfx11_optimal_2d_sample_layout(sample, tex, backing, &desc, &allocation_descriptor)?;
+                gfx11_optimal_sample_layout(sample, tex, backing, &desc, &allocation_descriptor)?;
             }
+            // The qualified array class exposes the whole allocation view;
+            // the shader chooses its layer. Partial array views need their own proof.
             if c.gfx11_image_export && sample.key.format == hal::Format::R8G8B8A8_SRGB
-                && sample.key.width == 4096 && sample.key.height == 4096 && sample.key.layers == 5 && sample.key.levels == 1 {
+                && sample.key.layers > 1 && sample.key.levels == 1 && !sample.key.ty3d && !sample.key.cube {
                 if sample.view_key.1 != hal::ViewDim::D2Array || sample.view_key.2 != 0 || sample.view_key.3 != 1
-                    || sample.view_key.4 != 0 || sample.view_key.5 != 5 { return None; }
-                let backing = &sampled_backings[index];
-                let class = |bytes: &[u8]| -> Option<u64> {
-                    let address = super::vk::image_export::descriptor_address(bytes)?;
-                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
-                    (words[1] & !0xff == 0xc4200000 && words[2..] == [0x03ffc3ff, 0xd1b00fac, 4, 0x00400000, 0, 0]).then_some(address)
-                };
-                let address = class(&desc)?;
-                if backing.modifier.is_some() || backing.size != 335_544_320 || backing.alignment < 65536
-                    || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+                    || sample.view_key.4 != 0 || sample.view_key.5 != sample.key.layers { return None; }
+                gfx11_optimal_sample_layout(sample, tex, &sampled_backings[index], &desc, &allocation_descriptor)?;
             }
             if c.sampled_export_gfx12 && sample.key.format == hal::Format::R16G16B16A16_SFLOAT && sampled_backings[index].modifier.is_none()
                 && tex.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD && tex.gpu_written && tex.source.is_none()
@@ -19104,16 +19107,31 @@ mod export_lease_tests {
     #[test]
     #[ignore = "stock-only gfx1151 RADV GPU; DS_SECTIONS=1 DS_TRACK=1 DS_IMAGE_EXPORT=1; run under GPU lock"]
     fn calibrate_title_rgba16f_storage_volume() {
+        calibrate_rgba16f_storage_volume(214, 120, 72, Some(18_350_080));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn sampled_generic_rgba16f_storage_volume() {
+        calibrate_rgba16f_storage_volume(96, 80, 32, None);
+    }
+
+    fn calibrate_rgba16f_storage_volume(width: u32, height: u32, depth: u32, expected_size: Option<u64>) {
         crate::mem::reserve_guest_range().unwrap();
         let target = prepare();
-        let mut t = Tsharp::decode(&[0x03b47800, 0x44700000, 0x001dc035, 0xa0900fac, 0x00000047, 0x00700000, 0, 0]);
-        t.base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let t = Tsharp::decode(&[
+            (base >> 8) as u32,
+            ((base >> 40) as u32 & 0xff) | (71 << 20) | (((width - 1) & 3) << 30),
+            ((width - 1) >> 2) | ((height - 1) << 14),
+            0xa0900fac, depth - 1, 0x00700000, 0, 0,
+        ]);
         let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
-        crate::mem::MEM.lock().map(t.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "RGBA16F 214x120x72 volume").unwrap();
+        crate::mem::MEM.lock().map(t.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "RGBA16F storage volume").unwrap();
         unsafe { std::ptr::write_bytes(t.base as *mut u8, 0x34, span as usize); }
         let key = Images::key_of(&t).unwrap();
-        assert_eq!((key.width, key.height, key.layers, key.levels, key.ty3d, key.cube), (214, 120, 72, 1, true, false));
+        assert_eq!((key.width, key.height, key.layers, key.levels, key.ty3d, key.cube), (width, height, depth, 1, true, false));
         with(|im| {
             let (sample, first, _) = im.view_full(&t, false, 0, Some(hal::ViewDim::D3), None).unwrap();
             im.reap(0, 0);
@@ -19138,13 +19156,13 @@ mod export_lease_tests {
             assert!(allocation.modifier.is_none());
             assert!(im.dry_sample_lookup(&t, 0, Some(hal::ViewDim::D3)).is_ok());
             eprintln!("RGBA16F 3D volume guest span {span:#x}, sample {raw:02x?}, storage {writable:02x?}, size {} alignment {}", allocation.size, allocation.alignment);
-            let bytes = im.read_back_slice(image, key.format, hal::Aspects::COLOR, 214, 120, 0, 0, 72, 1).unwrap();
-            assert_eq!(bytes.len(), 214 * 120 * 72 * 8);
+            let bytes = im.read_back_slice(image, key.format, hal::Aspects::COLOR, width, height, 0, 0, depth, 1).unwrap();
+            assert_eq!(bytes.len(), (width * height * depth * 8) as usize);
             assert!(bytes.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 56, 0, 52, 0, 64]));
         });
         let sample = prepare_native_sample_why(&t, Some(hal::ViewDim::D3)).unwrap();
         let lease = unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.unwrap();
-        assert_eq!(lease.sampled_backings[0].size, 18_350_080);
+        if let Some(size) = expected_size { assert_eq!(lease.sampled_backings[0].size, size); }
         assert!(lease.sampled_backings[0].modifier.is_none());
         unsafe { lease.cancel() }.unwrap();
         let mut uncalibrated = t;
@@ -19442,43 +19460,53 @@ mod export_lease_tests {
     #[test]
     #[ignore = "requires gfx1151 RADV GPU, DS_SECTIONS=1 DS_IMAGE_EXPORT=1 DS_TRACK=1; run under GPU lock"]
     fn sampled_title_srgb_five_layer_array() {
+        sampled_srgb_full_array(4096, 4096, 5, Some(335_544_320));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_SECTIONS=1 DS_IMAGE_EXPORT=1 DS_TRACK=1; run under GPU lock"]
+    fn sampled_generic_srgb_full_array() {
+        sampled_srgb_full_array(256, 128, 3, None);
+    }
+
+    fn sampled_srgb_full_array(width: u32, height: u32, layers: u32, expected_size: Option<u64>) {
         crate::mem::reserve_guest_range().unwrap();
         let target = prepare();
         let mut tex = Tsharp::decode(&[0; 8]);
         tex.base = crate::mem::GUEST_BASE + 0x0100_0000;
         tex.format = 130;
         tex.ty = 13;
-        tex.width = 4096;
-        tex.height = 4096;
-        tex.depth = 5;
+        tex.width = width;
+        tex.height = height;
+        tex.depth = layers;
         tex.sw_mode = 27;
         tex.dst_sel = 0xfac;
         let span = guest_size(&tex).unwrap();
-        assert_eq!(span, 335_544_320);
+        if let Some(size) = expected_size { assert_eq!(span, size); }
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native title five-layer sRGB array").unwrap();
-        for layer in 0..5 {
-            unsafe { std::ptr::write_bytes((tex.base + layer * (span / 5)) as *mut u8, 0x20 + layer as u8, (span / 5) as usize) };
+        for layer in 0..layers {
+            unsafe { std::ptr::write_bytes((tex.base + layer * (span / u64::from(layers))) as *mut u8, 0x20 + layer as u8, (span / u64::from(layers)) as usize) };
         }
         let lease = (0..8).find_map(|_| {
             let sample = prepare_native_sample(&tex, Some(hal::ViewDim::D2Array));
             with(|im| im.one_shot(|_| {}));
             unsafe { export_draw(target, crate::mem::PAGE, &[sample?]) }
         }).expect("five-layer sRGB array lease");
-        assert_eq!(lease.sampled_backings[0].size, span);
+        if let Some(size) = expected_size { assert_eq!(lease.sampled_backings[0].size, size); }
         assert_eq!(lease.sampled_views[0].descriptor, lease.sampled_views[0].allocation_descriptor);
         eprintln!("title five-layer sRGB descriptor {:02x?}, size {}", lease.sampled_views[0].descriptor, span);
         unsafe { lease.cancel() }.unwrap();
         let subset = Tsharp { base_array: 2, ..tex };
         let sample = prepare_native_sample(&subset, Some(hal::ViewDim::D2Array)).expect("valid three-layer subset view");
-        assert_eq!((sample.view_key.4, sample.view_key.5), (2, 3));
+        assert_eq!((sample.view_key.4, sample.view_key.5), (2, layers - 2));
         assert!(unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.is_none());
         let sample = prepare_native_sample(&tex, Some(hal::ViewDim::D2Array)).expect("complete view still valid");
         let lease = unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.expect("complete lease after subset refusal");
         unsafe { lease.cancel() }.unwrap();
         let key = Images::key_of(&tex).unwrap();
         let (_, bytes) = with(|im| im.diagnostic_read(key, 0, 2, true, false)).unwrap();
-        assert_eq!(bytes.len(), (span / 5) as usize);
+        assert_eq!(bytes.len(), (width * height * 4) as usize);
         assert!(bytes.iter().all(|&b| b == 0x22));
     }
 
