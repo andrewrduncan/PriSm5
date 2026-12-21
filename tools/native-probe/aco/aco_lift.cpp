@@ -243,6 +243,7 @@ lookup(const OpcodeMap& opcode_by_name, std::string mn, bool* vop3, bool* e32)
    }
    static const std::map<std::string, std::string> alias = {
       {"v_add_nc_u32", "v_add_u32"},         {"v_sub_nc_u32", "v_sub_u32"},
+      {"v_add_nc_u16", "v_add_u16"},         {"v_sub_nc_u16", "v_sub_u16"},
       {"v_subrev_nc_u32", "v_subrev_u32"},   {"v_add_co_ci_u32", "v_addc_co_u32"},
       {"v_sub_co_ci_u32", "v_subb_co_u32"},  {"v_subrev_co_ci_u32", "v_subbrev_co_u32"},
       {"s_andn1_saveexec_b64", "s_andn1_saveexec_b64"},
