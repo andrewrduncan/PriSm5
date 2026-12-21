@@ -3,8 +3,10 @@
 
 use super::{BindingDesc, BlendState, Format, GfxBuild, GfxStage, PushRange, StageKind, Topology};
 use serde::{Deserialize, Serialize};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{OnceLock, mpsc};
@@ -130,6 +132,7 @@ impl Record {
 struct Recorder {
     dir: PathBuf,
     send: mpsc::SyncSender<(PathBuf, Record)>,
+    _exclusive: File,
 }
 static RECORDER: OnceLock<Recorder> = OnceLock::new();
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -138,9 +141,21 @@ static BUSY_DROPS: AtomicU32 = AtomicU32::new(0);
 
 fn directory(shaders: &Path) -> Result<PathBuf, String> {
     let id = super::identity();
+    if id.name.is_empty() {
+        return Err("graphics replay requires an initialized Vulkan device".into());
+    }
     let uuid: String = id.cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
     let name = format!("{SCHEMA}-{ENGINE}-{}-{:016x}-{uuid}", rdna::SOURCE_HASH, id.driver);
     crate::platform::files::output_path(&shaders.join("graphics-replay").join(name), &[]).map_err(|e| e.to_string())
+}
+
+fn lock_directory(dir: &Path) -> Result<File, String> {
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .custom_flags(libc::O_NOFOLLOW).open(dir.join("capture.lock")).map_err(|e| e.to_string())?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(format!("graphics captures already in use: {}", std::io::Error::last_os_error()));
+    }
+    Ok(file)
 }
 
 pub(crate) fn enable(shaders: &Path) -> Result<(), String> {
@@ -149,6 +164,7 @@ pub(crate) fn enable(shaders: &Path) -> Result<(), String> {
     }
     let dir = directory(shaders)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let exclusive = lock_directory(&dir)?;
     let mut count = 0;
     let mut bytes = 0u64;
     for path in files(&dir)? {
@@ -162,6 +178,9 @@ pub(crate) fn enable(shaders: &Path) -> Result<(), String> {
     std::thread::Builder::new().name("gfx-replay-write".into()).spawn(move || {
         while let Ok((path, record)) = receive.recv() {
             let result = (|| -> Result<(), String> {
+                if count >= MAX_FILES {
+                    return Err("graphics replay file count limit".into());
+                }
                 let saved = encode(&record)?;
                 let len = saved.len() as u64;
                 if len > MAX_RECORD || bytes.saturating_add(len) > MAX_DISK {
@@ -186,7 +205,7 @@ pub(crate) fn enable(shaders: &Path) -> Result<(), String> {
             BUSY.store(false, Ordering::Release);
         }
     }).map_err(|e| e.to_string())?;
-    RECORDER.set(Recorder { dir, send }).map_err(|_| "graphics replay capture already enabled".into())
+    RECORDER.set(Recorder { dir, send, _exclusive: exclusive }).map_err(|_| "graphics replay capture already enabled".into())
 }
 
 pub(super) fn capture(b: &GfxBuild<'_>, contract: Contract) {
@@ -239,10 +258,22 @@ fn files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-pub(crate) fn work(shaders: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut records = files(&directory(shaders)?)?;
-    records.truncate(MAX_FILES);
-    Ok(records)
+pub(crate) struct ReplaySet {
+    pub(crate) records: Vec<PathBuf>,
+    _exclusive: Option<File>,
+}
+
+pub(crate) fn work(shaders: &Path) -> Result<ReplaySet, String> {
+    let dir = directory(shaders)?;
+    if !dir.exists() {
+        return Ok(ReplaySet { records: Vec::new(), _exclusive: None });
+    }
+    let exclusive = lock_directory(&dir)?;
+    let records = files(&dir)?;
+    if records.len() > MAX_FILES {
+        return Err("graphics replay directory exceeds its file count limit".into());
+    }
+    Ok(ReplaySet { records, _exclusive: Some(exclusive) })
 }
 
 fn encode(record: &Record) -> Result<Vec<u8>, String> {
@@ -282,6 +313,7 @@ pub(crate) fn replay(path: &Path) -> Result<bool, String> {
         return Err("graphics replay device or translator profile changed".into());
     }
     if record.stages.is_empty() || record.stages.len() > 5
+        || record.stages.iter().any(|stage| stage.spirv.first() != Some(&0x0723_0203))
         || record.stages.iter().map(|stage| stage.spirv.len()).sum::<usize>() > MAX_WORDS
         || record.colors.len() > 8 || record.colors.len() != record.blend.len()
         || record.bindings.len() > 512 || record.push_constants.len() > 4

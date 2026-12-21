@@ -724,7 +724,8 @@ pub(crate) fn prebuild_pipelines(shaders: &std::path::Path, requested: usize, in
     }
     super::pcache::open_prebuild(&shaders.join("pipelines"))?;
     init_prebuild_profile("pipeline prebuild")?;
-    let graphics = super::hal::gfx_replay::work(shaders)?;
+    let replay_set = super::hal::gfx_replay::work(shaders)?;
+    let graphics = &replay_set.records;
     if !include_compute && graphics.is_empty() {
         return Err("no compatible resolved graphics captures; record them with DS_CAPTURE_GFX_PREBUILD=1".into());
     }
