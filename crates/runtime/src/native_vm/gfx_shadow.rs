@@ -11,6 +11,7 @@
 //! run.
 
 use super::*;
+use crate::gpu::images;
 use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES, GFX12_RING_BYTES};
 use backend_amd::pm4::reemit::{self, ColorTarget, Program, State};
 use backend_amd::pm4::Ib;
@@ -52,6 +53,7 @@ pub struct DrawIn {
     pub instances: u32,
     /// Index buffer address, size of one index (bytes), indices the buffer holds.
     pub index: Option<(u64, u32, u32)>,
+    pub colour_target: Option<images::PreparedNativeColourTarget>,
 }
 
 struct Shadow {
@@ -289,6 +291,11 @@ fn shadow_state(m: &Mirror) -> Result<parking_lot::MutexGuard<'static, Option<Sh
 }
 
 static REPLACED: AtomicU64 = AtomicU64::new(0);
+
+/// Opt-in exact target preparation for the typed GFX12 optimal verifier.
+pub fn gfx12_prepare_optimal_target(d: &mut DrawIn, surface: &images::Surface) -> Result<(), String> {
+    gfx12_verify::prepare_optimal_target(d, surface)
+}
 
 pub fn gfx12_active() -> bool {
     matches!(MIRROR.get(), Some(Some(m)) if m.dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12()))
