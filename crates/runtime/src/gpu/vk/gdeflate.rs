@@ -432,6 +432,23 @@ mod tests {
     #[test]
     #[ignore = "requires Evo GPU lock, ACO bridge, DS_SECTIONS=1, DS_GPU_DECODE=1 and DS_IO_DETAIL=1"]
     fn apr_host_archive_uses_cpu_on_native() {
+        // Backend selection and the archive counters are process-wide.
+        const CHILD: &str = "PRISM5_APR_NATIVE_GDEFLATE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "gpu::vk::gdeflate::tests::apr_host_archive_uses_cpu_on_native",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+
         super::super::init().unwrap();
         assert!(enabled(), "Vulkan must offer the opt-in decoder for this test");
         crate::gpu::backend::native::select(Some("native"));
