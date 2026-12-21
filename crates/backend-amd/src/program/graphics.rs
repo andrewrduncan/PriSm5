@@ -228,6 +228,7 @@ pub enum HostImageFormat {
     R32Uint = 20,
     R32Float = 22,
     Rg16Float = 29,
+    R11G11B10Float = 30,
     Rgba8Unorm = 42,
     Rg32Float = 50,
     Rgba16Float = 57,
@@ -240,7 +241,7 @@ impl HostImageFormat {
         match self {
             Self::R8Unorm => 1,
             Self::R16Float | Self::Rg8Unorm => 2,
-            Self::R32Uint | Self::R32Float | Self::Rg16Float | Self::Rgba8Unorm | Self::Rgba8Srgb => 4,
+            Self::R32Uint | Self::R32Float | Self::Rg16Float | Self::R11G11B10Float | Self::Rgba8Unorm | Self::Rgba8Srgb => 4,
             Self::Rg32Float | Self::Rgba16Float => 8,
             Self::Rgba32Float => 16,
         }
@@ -409,6 +410,7 @@ impl SampledFormatLayout {
         let identity = match format {
             HostImageFormat::R8Unorm | HostImageFormat::R16Float | HostImageFormat::R32Uint | HostImageFormat::R32Float => 0x204,
             HostImageFormat::Rg8Unorm | HostImageFormat::Rg16Float | HostImageFormat::Rg32Float => 0x22c,
+            HostImageFormat::R11G11B10Float => 0x3ac,
             _ => 0xfac,
         };
         Self { code: format as u8, allocation_code: format as u8, block_extent: 1, block_bytes: format.texel_bytes(), identity, mode_2d: 27, minimum_alignment: 65536 }
@@ -1192,6 +1194,33 @@ mod tests {
         let volume = [0x01002000, 0x03910080, 0x00010002, 0xa1910fac, 7, 0x00400000, 0, 0];
         let layout = RadvSampledLayout { format: HostImageFormat::Rgba16Float, width: 9, height: 5, levels: 2, base_level: 0, level_count: 2, dst_sel: 0xfac };
         assert!(validate(volume, volume, 65536, layout, RadvSampledDimension::D3 { depth: 8 }).is_some());
+    }
+
+    #[test]
+    fn gfx11_packed_float_sampled_identity_and_relocation() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        // Actual gfx1151 B10G11R11_UFLOAT_PACK32 storage-origin sampled
+        // descriptor (GFX11_FORMAT_10_11_11_FLOAT=30), strict native proof.
+        let raw = [0x01002000, 0xc1e00080, 0x00b3c13f, 0x91b003ac, 0, 0x00400000, 0, 0];
+        let raw_bytes = bytes(raw);
+        let layout = RadvSampledLayout { format: HostImageFormat::R11G11B10Float, width: 1280, height: 720, levels: 1, base_level: 0, level_count: 1, dst_sel: 0x3ac };
+        let expected = QualifiedRadvSampledLayout::Gfx11 { layout, dimension: RadvSampledDimension::D2, tiling: Gfx11SampledTiling::Optimal64KiB };
+        let view = RadvImageView { descriptor: &raw_bytes, allocation_descriptor: &raw_bytes, va: 0x123456780000, size: 3_932_160, alignment: 65536 };
+        let mut relocated = raw;
+        relocated[0] = (view.va >> 8) as u32;
+        relocated[1] = (relocated[1] & !0xff) | ((view.va >> 40) as u32 & 0xff);
+        assert_eq!(relocate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, view, expected), Some(relocated));
+        let mut wrong = raw;
+        wrong[1] ^= 1 << 20; // Other packed component order is format31.
+        assert!(relocate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, RadvImageView { descriptor: &bytes(wrong), ..view }, expected).is_none());
+        let mut wrong = raw;
+        wrong[3] = (wrong[3] & !0xfff) | 0xfac; // Three-channel identity requires alpha=one.
+        assert!(relocate_qualified_radv_sampled_view(GfxLevel::Gfx11_5, RadvImageView { allocation_descriptor: &bytes(wrong), ..view }, expected).is_none());
+        // Independent dimensions exercise the four-byte minimum without a
+        // capture-specific size or extent predicate.
+        let layout = RadvSampledLayout { width: 129, height: 65, ..layout };
+        let odd = [0x01002000, 0x01e00080, 0x00100020, 0x91b003ac, 0, 0x00400000, 0, 0];
+        assert!(validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx11_5, &bytes(odd), &bytes(odd), 65536, 65536, layout).is_some());
     }
 
     #[test]
