@@ -5670,7 +5670,9 @@ fn native_sample_current_for_view(img: &Image, uint_unorm_alias: bool) -> bool {
     if native_rgba16f_volume_key(img.key) {
         return super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export)
             && img.gpu_written && img.source.is_none() && !img.overwritten && img.write_gen != 0
-            && img.mip_gens == [img.write_gen] && img.layout.is_some()
+            && img.mip_gens == [img.write_gen]
+            // Volumes intentionally have no scalar note_layout/span cache;
+            // the exact guest T# and full guest_size supply the lease range.
             && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0
             && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
     }
