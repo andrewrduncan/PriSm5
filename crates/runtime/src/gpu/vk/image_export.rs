@@ -467,14 +467,12 @@ fn import_completion_semaphore(c: &Ctx, fd: OwnedFd) -> Result<vk::Semaphore, St
     Ok(sem)
 }
 
-/// An imported stable syncobj for one native queue. Test-only until the
-/// routing owner registers mapping tickets and the recorder park/recheck.
-#[cfg(test)]
+/// An imported stable syncobj for one native queue. The piece lease keeps
+/// the reservation and mapping registration through the queued acquire.
 pub(in crate::gpu) struct NativeCompletionTimeline {
     semaphore: vk::Semaphore,
 }
 
-#[cfg(test)]
 impl NativeCompletionTimeline {
     pub(in crate::gpu) fn import(c: &Ctx, fd: OwnedFd) -> Result<std::sync::Arc<Self>, String> {
         Ok(std::sync::Arc::new(Self { semaphore: import_completion_semaphore(c, fd)? }))
@@ -488,7 +486,6 @@ impl NativeCompletionTimeline {
     }
 }
 
-#[cfg(test)]
 impl Drop for NativeCompletionTimeline {
     fn drop(&mut self) {
         if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
@@ -497,7 +494,6 @@ impl Drop for NativeCompletionTimeline {
     }
 }
 
-#[cfg(test)]
 #[must_use]
 pub(in crate::gpu) struct PendingAcquire {
     transfer: SubmittedTransfer,
@@ -505,7 +501,6 @@ pub(in crate::gpu) struct PendingAcquire {
     finished: bool,
 }
 
-#[cfg(test)]
 impl PendingAcquire {
     pub(in crate::gpu) fn finish(mut self, c: &Ctx) -> Result<(), String> {
         self.transfer.finish(c)?;
@@ -518,7 +513,6 @@ impl PendingAcquire {
     }
 }
 
-#[cfg(test)]
 impl Drop for PendingAcquire {
     fn drop(&mut self) {
         // An abandoned acquire may still refer to the imported semaphore and

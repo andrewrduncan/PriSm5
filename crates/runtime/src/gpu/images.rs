@@ -7134,14 +7134,14 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
 /// Validated actual driver image descriptors and full backing ranges of one
 /// draw. No external ownership transition has happened yet.
 #[cfg(target_os = "linux")]
-struct NativeDrawImagePlan {
-    colors: Vec<NativeColourExport>,
-    sampled_backings: Vec<super::vk::image_export::SampledBacking>,
-    sampled_views: Vec<NativeSampledView>,
-    storage_backings: Vec<super::vk::image_export::SampledBacking>,
-    storage_views: Vec<NativeSampledView>,
+pub(crate) struct NativeDrawImagePlan {
+    pub colors: Vec<NativeColourExport>,
+    pub sampled_backings: Vec<super::vk::image_export::SampledBacking>,
+    pub sampled_views: Vec<NativeSampledView>,
+    pub storage_backings: Vec<super::vk::image_export::SampledBacking>,
+    pub storage_views: Vec<NativeSampledView>,
     storage: Vec<SampledLease>,
-    depth: Option<NativeDepthExport>,
+    pub depth: Option<NativeDepthExport>,
     depth_lease: Option<DepthLease>,
     sampled: Vec<SampledLease>,
     ranges: Vec<super::vk::image_export::ExternalRange>,
@@ -7642,6 +7642,9 @@ fn collect_native_piece_locked(
     }
     let mut piece = NativePieceImages::default();
     for draw in draws {
+        if native_image_buffer_writes_conflict(draw.writes) || native_image_ranges_conflict(draw.reads) {
+            return Err("piece raw access conflicts with reserved image");
+        }
         let reads = draw.samples.iter().map(PreparedNativeSample::image_use).collect::<Vec<_>>();
         let writes = draw.colors.iter().map(PreparedNativeColourTarget::image_use)
             .chain(draw.storage.iter().map(PreparedNativeStorage::image_use))
@@ -7672,6 +7675,187 @@ fn collect_native_piece_locked(
         return Err("piece descriptor plan and ownership footprint differ");
     }
     Ok(NativePieceImagePlan { draws: plans, ranges, footprint, written: piece.written_keys().collect() })
+}
+
+/// One piece reservation, including all actual per-draw descriptors. Keep the
+/// cache and mapping guards until the native queue ticket is registered.
+/// Before release, a program/import preflight failure can drop this safely.
+#[cfg(target_os = "linux")]
+pub(crate) struct NativePieceLease<'a> {
+    data: Option<NativePieceLeaseData>,
+    cache: Option<parking_lot::MutexGuard<'static, Option<Images>>>,
+    _mapping: &'a crate::mem::MappingRead,
+    point: u64,
+}
+
+#[cfg(target_os = "linux")]
+struct NativePieceLeaseData {
+    draws: Vec<NativeDrawImagePlan>,
+    ranges: Vec<super::vk::image_export::ExternalRange>,
+    written: Vec<ImageKey>,
+    reservation: Option<lease::Reservation>,
+    mapping_registration: Option<lease::MappingRegistration>,
+    pending_release: Option<super::vk::image_export::PendingRelease>,
+    released: bool,
+    repage: u64,
+    finished: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NativePieceLeaseData {
+    fn drop(&mut self) {
+        if self.released && !self.finished {
+            crate::error!("native image piece abandoned after Vulkan ownership release");
+            super::exec::lose_device();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NativePieceLease<'_> {
+    fn drop(&mut self) {
+        if self.data.as_ref().is_some_and(|data| data.released) {
+            super::vk::image_export::set_active(false);
+        }
+    }
+}
+
+/// Collect and reserve before native program, backing and table preparation.
+/// The caller holds the Composite recorder/presentation exclusion from the
+/// sealed translated point through native submit and handback enqueue.
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_native_piece_lease<'a>(
+    draws: &[NativePieceDrawImages<'_>], mapping: &'a crate::mem::MappingRead, point: u64,
+) -> Result<NativePieceLease<'a>, &'static str> {
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    let repage = crate::mem::repage_seq();
+    let mut cache = IMAGES.try_lock().ok_or("image cache busy")?;
+    let im = cache.as_mut().ok_or("image cache absent")?;
+    let NativePieceImagePlan { draws, ranges, footprint, written } =
+        collect_native_piece_locked(c, im, mapping, draws, point, repage)?;
+    let reservation = lease::Reservation::new(footprint).ok_or("piece image reservation conflict")?;
+    let data = NativePieceLeaseData { draws, ranges, written, reservation: Some(reservation),
+        mapping_registration: None, pending_release: None, released: false, repage, finished: false };
+    Ok(NativePieceLease { data: Some(data), cache: Some(cache), _mapping: mapping, point })
+}
+
+#[cfg(target_os = "linux")]
+impl NativePieceLease<'_> {
+    pub(crate) fn draws(&self) -> &[NativeDrawImagePlan] {
+        &self.data.as_ref().unwrap().draws
+    }
+
+    /// Submit one GPU-side release only after all per-draw native preflight
+    /// succeeds. The returned fd is a single dependency for the entire piece.
+    pub(crate) fn release(&mut self) -> Result<(std::os::fd::OwnedFd, u64), String> {
+        let data = self.data.as_mut().ok_or("piece lease absent")?;
+        if data.released { return Err("piece already released".into()); }
+        if super::exec::next_seq().saturating_sub(1) != self.point
+            || !super::exec::queued_image_handoff_ready(self.point) {
+            return Err("translated piece point changed".into());
+        }
+        try_flush_uploads().map_err(str::to_owned)?;
+        if super::exec::next_seq().saturating_sub(1) != self.point
+            || !super::exec::queued_image_handoff_ready(self.point) {
+            return Err("translated piece release no longer ready".into());
+        }
+        let c = super::vk::ctx();
+        let wait = if super::exec::completed_seq() < self.point { self.point } else { 0 };
+        super::vk::image_export::set_active(true);
+        let (fd, pending) = match super::vk::image_export::release_many_queued(c, &data.ranges, wait) {
+            Ok(release) => release,
+            Err(error) => {
+                super::vk::image_export::set_active(false);
+                return Err(error);
+            }
+        };
+        data.pending_release = Some(pending);
+        data.released = true;
+        super::vk::image_export::note_export();
+        Ok((fd, 1))
+    }
+
+    /// Enqueue one GPU-side acquire and publish the actual native ticket
+    /// before releasing either guard. The completion worker owns the return.
+    /// For cancellation after release, the caller submits an empty native
+    /// signal waiting on the release, and supplies its real ticket with
+    /// written=false. Before release, dropping the prepared lease is enough.
+    pub(crate) fn queue_handback(
+        mut self, ticket: gpu_backend::Ticket,
+        timeline: &std::sync::Arc<super::vk::image_export::NativeCompletionTimeline>,
+        written: bool,
+    ) -> Result<QueuedNativePieceHandback, String> {
+        let data = self.data.as_mut().ok_or("piece lease absent")?;
+        if !data.released || ticket.seq == 0 { return Err("piece release or ticket absent".into()); }
+        let reservation = data.reservation.as_ref().ok_or("piece reservation absent")?;
+        data.mapping_registration = Some(reservation.register_mapping(ticket).ok_or("piece mapping ticket registration failed")?);
+        let acquire = timeline.acquire(super::vk::ctx(), &data.ranges, ticket.seq)?;
+        let data = self.data.take().unwrap();
+        super::vk::image_export::set_active(false);
+        drop(self.cache.take());
+        Ok(QueuedNativePieceHandback { data, acquire, written })
+    }
+}
+
+/// Worker-owned asynchronous reacquire. It never waits while holding IMAGES,
+/// the mapping table or the native queue lock.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub(crate) struct QueuedNativePieceHandback {
+    data: NativePieceLeaseData,
+    acquire: super::vk::image_export::PendingAcquire,
+    written: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl QueuedNativePieceHandback {
+    pub(crate) fn ready(&self) -> Result<bool, String> {
+        self.acquire.ready(super::vk::ctx())
+    }
+
+    pub(crate) fn finish(self) -> Result<(), String> {
+        let Self { mut data, acquire, written } = self;
+        let c = super::vk::ctx();
+        acquire.finish(c)?;
+        if let Some(release) = data.pending_release.take() { release.finish(c)?; }
+        let mut cache = IMAGES.lock();
+        let im = cache.as_mut().ok_or("piece image cache absent")?;
+        let ranges = data.reservation.as_ref().and_then(lease::Reservation::guest_ranges)
+            .ok_or("piece image reservation absent")?;
+        if ranges.planes.iter().any(|&(base, span)| crate::mem::repaged_since(base, base.saturating_add(span), data.repage))
+            || ranges.metadata.iter().any(|&(base, span)| span.is_none_or(|span| crate::mem::repaged_since(base, base.saturating_add(span), data.repage))) {
+            return Err("native piece lost guest image mapping".into());
+        }
+        // Keep mapping registration visible until the cache is updated.
+        drop(data.reservation.take());
+        if written {
+            // The final writer determines the same ownership bookkeeping as
+            // an individual draw. Every key is updated exactly once.
+            for &key in &data.written {
+                let mut completed = false;
+                for draw in data.draws.iter().rev() {
+                    if let Some((index, storage)) = draw.storage.iter().enumerate().find(|(_, storage)| storage.key == key) {
+                        if complete_native_storage(im, std::slice::from_ref(storage), std::slice::from_ref(&draw.storage_backings[index]))? {
+                            return Err("piece storage mapping changed".into());
+                        }
+                        completed = true;
+                    } else if let Some(color) = draw.colors.iter().find(|color| color.key == key) {
+                        mark_native_written(im, key, color.backing.id, false)?;
+                        completed = true;
+                    } else if draw.depth_lease.as_ref().is_some_and(|depth| depth.key == key) {
+                        mark_native_written(im, key, draw.depth.as_ref().ok_or("piece depth backing missing")?.backing.id, false)?;
+                        completed = true;
+                    }
+                    if completed { break; }
+                }
+                if !completed { return Err("piece written image has no writer".into()); }
+            }
+            super::vk::image_export::note_native_write();
+        }
+        data.mapping_registration.take().ok_or("piece mapping registration absent")?.finish();
+        data.finished = true;
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
