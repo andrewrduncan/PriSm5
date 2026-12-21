@@ -236,6 +236,7 @@ impl Drop for MappingRegistration {
 }
 
 pub(super) fn pending_mapping_tickets(base: u64, size: u64) -> gpu_backend::TicketSet {
+    if !any() { return gpu_backend::TicketSet::default(); }
     REGISTRY.lock().pending_mappings((base, size))
 }
 
