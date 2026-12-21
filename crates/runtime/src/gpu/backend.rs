@@ -103,6 +103,27 @@ pub fn native() -> bool {
     ACTIVE.get().is_some_and(|b| b.caps().backend == BackendKind::Native)
 }
 
+/// Publish a shader registration between native raw-write reservations, and
+/// wait for any already-reserved overlapping write before the program can be cached.
+pub(crate) fn register_shader_code(base: u64, size: u64, register: impl FnOnce()) -> bool {
+    if native() {
+        loop {
+            let recording = RAW_RECORDERS.read();
+            let pending = raw_writes::pending(Some(&[(base, size)]));
+            if pending.tickets().is_empty() {
+                register();
+                return true;
+            }
+            drop(recording);
+            if !raw_writes::wait_recording(&pending, raw_writes::WaitKind::ShaderRegistration) {
+                return false;
+            }
+        }
+    }
+    register();
+    true
+}
+
 /// Pending raw writes cannot use Vulkan's cached mirrors. The recorder
 /// barrier must have resolved them before a resource is bound.
 pub(in crate::gpu) fn pending_raw_write(base: u64, size: u64) -> bool {

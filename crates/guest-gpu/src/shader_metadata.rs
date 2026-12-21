@@ -1,10 +1,31 @@
 //! Registry of guest shader-object program metadata, shared by HLE and the GPU front end.
 
 use parking_lot::Mutex;
+use std::collections::BTreeMap;
 
-/// Shader programs created by the title: program address -> (stage, code
-/// bytes, instance-offset user-data slot, registration number).
-static SHADERS: Mutex<std::collections::BTreeMap<u64, (u8, usize, Option<u8>, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+struct ShaderRegistry {
+    /// Program address -> (stage, code bytes, instance-offset slot, registration number).
+    programs: BTreeMap<u64, (u8, usize, Option<u8>, u64)>,
+    /// A monotonic upper bound allows overlap searches to skip earlier entries.
+    largest_extent: u64,
+}
+
+static SHADERS: Mutex<ShaderRegistry> = Mutex::new(ShaderRegistry {
+    programs: BTreeMap::new(),
+    largest_extent: 0,
+});
+
+pub const MAX_SCANNED_SHADER_CODE_BYTES: usize = 0x40000;
+
+fn known_size(size: usize) -> bool {
+    size > 0 && size < (1 << 20)
+}
+
+/// Protect the reported range, including the scanner's upper bound when the
+/// registration did not provide a size that the translator can use.
+pub fn registered_shader_code_extent(size: usize) -> u64 {
+    if known_size(size) { size as u64 } else { size.max(MAX_SCANNED_SHADER_CODE_BYTES) as u64 }
+}
 
 /// Shader objects created so far (`sceAgcCreateShader`): caches of decoded
 /// programs stay valid while it is unchanged.
@@ -16,7 +37,21 @@ static SHADERS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// Code size of the program at `addr` (from its shader object), if known.
 #[inline]
 pub fn shader_code_size(addr: u64) -> Option<usize> {
-    SHADERS.lock().get(&addr).map(|&(_, n, _, _)| n).filter(|&n| n > 0 && n < 1 << 20)
+    SHADERS.lock().programs.get(&addr).map(|&(_, n, _, _)| n).filter(|&n| known_size(n))
+}
+
+/// Whether any nonempty guest write overlaps a registered code range.
+pub fn writes_registered_shader_code(writes: &[(u64, u64)]) -> bool {
+    if writes.is_empty() { return false; }
+    let shaders = SHADERS.lock();
+    writes.iter().any(|&(start, size)| {
+        if size == 0 { return false; }
+        let Some(end) = start.checked_add(size) else { return true; };
+        let first = start.saturating_sub(shaders.largest_extent.saturating_sub(1));
+        shaders.programs.range(first..end).any(|(&base, &(_, code_size, _, _))| {
+            base.saturating_add(registered_shader_code_extent(code_size)) > start
+        })
+    })
 }
 
 /// User-data slot (counted from the stage's first user SGPR) in which the
@@ -45,7 +80,7 @@ pub fn instance_offset_slot(addr: u64, plan_fast: impl FnOnce() -> bool) -> Opti
         if let Some(&v) = m.1.get(&addr) {
             return v;
         }
-        let v = SHADERS.lock().get(&addr).and_then(|&(_, _, s, _)| s).map(u32::from);
+        let v = SHADERS.lock().programs.get(&addr).and_then(|&(_, _, s, _)| s).map(u32::from);
         m.1.insert(addr, v);
         v
     });
@@ -62,18 +97,39 @@ pub fn shader_registrations() -> u64 {
 /// The registration number of the shader object whose program is at `addr`.
 #[inline]
 pub fn shader_registration(addr: u64) -> Option<u64> {
-    SHADERS.lock().get(&addr).map(|&(_, _, _, r)| r)
+    SHADERS.lock().programs.get(&addr).map(|&(_, _, _, r)| r)
 }
 
 /// Publish a shader object and invalidate the recording threads’ memoized slots.
 pub fn register_shader(addr: u64, stage: u8, size: usize, instance_offset: impl FnOnce() -> Option<u8>) {
+    let slot = instance_offset();
     let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-    SHADERS.lock().insert(addr, (stage, size, instance_offset(), r));
+    let mut shaders = SHADERS.lock();
+    shaders.largest_extent = shaders.largest_extent.max(registered_shader_code_extent(size));
+    shaders.programs.insert(addr, (stage, size, slot, r));
     SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_write_overlap_checks_half_open_ranges_and_enclosing_code() {
+        let base = 0x2300_0000;
+        register_shader(base, 0, 256, || None);
+        register_shader(base + 32, 0, 16, || None);
+        assert!(!writes_registered_shader_code(&[(base - 8, 8), (base + 256, 1), (base, 0)]));
+        assert!(writes_registered_shader_code(&[(base - 8, 9)]));
+        assert!(writes_registered_shader_code(&[(base + 64, 1)]));
+        assert!(writes_registered_shader_code(&[(base + 255, 2)]));
+        register_shader(base, 0, 48, || None);
+        assert!(!writes_registered_shader_code(&[(base + 48, 1)]));
+
+        let unknown_size = base + 0x100000;
+        register_shader(unknown_size, 0, 0, || None);
+        assert!(writes_registered_shader_code(&[(unknown_size + MAX_SCANNED_SHADER_CODE_BYTES as u64 - 1, 1)]));
+        assert!(!writes_registered_shader_code(&[(unknown_size + MAX_SCANNED_SHADER_CODE_BYTES as u64, 1)]));
+    }
 
     #[test]
     fn replacement_invalidates_cached_instance_offset() {
