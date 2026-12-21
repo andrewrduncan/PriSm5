@@ -178,6 +178,9 @@ impl NativeBackend {
         let es_p = reemit::Program { va: es.1.va, rsrc1: (es_rsrc1 & !0x3f) | granule(es.1.vgprs, gs_wave), rsrc2: es_rsrc2, user: es_user };
         let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | granule(ps.1.vgprs, ps_wave), rsrc2: ps_rsrc2, user: ps_user };
         s.overlay(&es_p, &ps_p, &targets);
+        if let Some(t) = depth_target(&read) {
+            s.depth(&t);
+        }
         // No depth yet: DB_RENDER_CONTROL's depth/stencil clear, copy and RESUMMARIZE (an HTILE
         // pass with no depth surface hangs the GFX ring, draw 13 of the title) go too.
         if let Some(v) = s.regs.get_mut(&0x28000) {
@@ -392,6 +395,27 @@ fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) ->
 }
 
 /// The guest's depth/stencil target (gfx10 registers) for MEM's footprint calculation.
+/// The guest's bound depth/stencil target as a native one: planes at their guest addresses (write
+/// bases; the guest keeps read and write equal), its format and swizzle mode, no HTILE. None when
+/// neither plane is bound. The swizzle mode is checked by `target_refusal` (hang guard D4).
+fn depth_target(read: &dyn Fn(u32) -> u32) -> Option<reemit::DepthTarget> {
+    let d = depth_regs(read);
+    let z_format = d.z_info & 3;
+    let stencil_bound = d.stencil_info & 1 != 0;
+    if z_format == 0 && !stencil_bound {
+        return None;
+    }
+    let sw_mode = if z_format != 0 { (d.z_info >> 4) & 31 } else { (d.stencil_info >> 4) & 31 };
+    Some(reemit::DepthTarget {
+        va: d.depth[1],
+        stencil_va: stencil_bound.then_some(d.stencil[1]),
+        z_format,
+        width: (d.size & 0x3fff) + 1,
+        height: ((d.size >> 16) & 0x3fff) + 1,
+        sw_mode,
+    })
+}
+
 fn depth_regs(read: &dyn Fn(u32) -> u32) -> crate::native_images::attachments::DepthRegs {
     let base = |lo: u32, hi: u32| u64::from(read(lo)) << 8 | u64::from(read(hi) & 255) << 40;
     crate::native_images::attachments::DepthRegs {
@@ -408,6 +432,27 @@ fn depth_regs(read: &dyn Fn(u32) -> u32) -> crate::native_images::attachments::D
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn the_guest_depth_target_becomes_a_native_one() {
+        let none = |_: u32| 0u32;
+        assert!(depth_target(&none).is_none());
+        // Z_32_FLOAT, SW 24 at 0x1_2345_6700 (write base), stencil bound at 0x2_0000_0000, 1920x1080.
+        let list = [
+            (0x28040, 3 | 24 << 4 | 1 << 29), (0x28044, 1 | 24 << 4),
+            (0x28050, 0x0123_4567), (0x28070, 0), (0x28054, 0x0200_0000), (0x28074, 0),
+            (0x2801c, 1919 | 1079 << 16),
+        ];
+        let read = regs(&list);
+        let t = depth_target(&read).unwrap();
+        assert_eq!((t.va, t.stencil_va, t.z_format, t.width, t.height, t.sw_mode), (0x1_2345_6700, Some(0x2_0000_0000), 3, 1920, 1080, 24));
+        let mut s = reemit::State::default();
+        s.depth(&t);
+        // No HTILE: TILE_SURFACE_ENABLE (29) is not carried over from the guest.
+        assert_eq!(s.regs[&0x28040], 3 | 24 << 4);
+        assert_eq!(s.regs[&0x28044], 1 | 24 << 4 | 1 << 29);
+        assert_eq!(s.regs[&0x28014], 0);
+    }
 
     fn regs(list: &[(u32, u32)]) -> impl Fn(u32) -> u32 + '_ {
         move |a| list.iter().find(|r| r.0 == a).map_or(0, |r| r.1)
