@@ -201,7 +201,8 @@ fn host_format(guest: u16) -> Option<HostImageFormat> {
 }
 
 /// Native linear storage for 2D views. GFX11 supports the default linear mip
-/// and array strides; GFX12 currently uses a single-mip explicit pitch.
+/// and array strides. GFX12 uses a 128-byte rendering pitch and different
+/// descriptor fields for the mip window.
 pub struct LinearImagePlan {
     guest: GuestSurface,
     host: HostImage2d,
@@ -221,14 +222,15 @@ impl LinearImagePlan {
             return Err("native linear descriptor needs a plain 2D texture");
         }
         let min_lod = (w1 >> 8) & 4095;
-        if gfx.is_gfx12() && (kind != 9 || levels != 1 || min_lod != 0) {
-            return Err("GFX12 linear shadow needs one 2D mip");
-        }
         let format = host_format(texture.format()).ok_or("native linear format")?;
         let guest = GuestSurface::plan(texture, guest_pipes_log2)?;
         let (width, height) = texture.dimensions();
-        let layout = surface::layout(0, guest.element_bytes.trailing_zeros(), width, height, levels, false, 0)
-            .ok_or("native linear layout")?;
+        let element_log2 = guest.element_bytes.trailing_zeros();
+        let layout = if gfx.is_gfx12() {
+            surface::gfx12_linear(element_log2, width, height, levels)
+        } else {
+            surface::layout(0, element_log2, width, height, levels, false, 0).ok_or("native linear layout")?
+        };
         let row_pitch = u64::from(layout.mips[0].pitch) * guest.element_bytes as u64;
         let host = HostImage2d {
             va: 0, size: layout.size(layers), width, height, row_pitch,
@@ -265,8 +267,19 @@ impl LinearImagePlan {
             }
             descriptor[5] = (min_lod & 31) << 27;
             descriptor[6] = min_lod >> 5;
-        } else if self.layout.mips.len() != 1 || self.array || min_lod != 0 {
-            return None;
+        } else {
+            let levels = (self.layout.mips.len() - 1) as u32;
+            let first = (mip_window >> 12) & 15;
+            let last = (mip_window >> 16) & 15;
+            descriptor[1] |= (levels << 12) | (first << 25);
+            descriptor[3] |= last << 15;
+            descriptor[4] = 0; // use the default per-level 128-byte row pitch
+            if self.array {
+                descriptor[3] = (descriptor[3] & !(15 << 28)) | (13 << 28);
+                descriptor[4] = array_window & 0x1fff_1fff;
+            }
+            descriptor[5] = (min_lod & 63) << 26;
+            descriptor[6] = min_lod >> 6;
         }
         Some(descriptor)
     }
@@ -434,7 +447,34 @@ mod tests {
         let offset = (plan.layout.slice_size + mip.offset) as usize;
         assert_eq!(&host[offset..offset + 96], &[42; 96]);
         assert_eq!(host.iter().filter(|&&byte| byte != 0).count(), 24 * 12 * 4);
-        assert!(LinearImagePlan::new(GfxLevel::Gfx12, texture, None).is_err());
+    }
+
+    #[test]
+    fn gfx12_shadow_preserves_mip_fields_and_uses_128_byte_rows() {
+        let mut words = SW9_R16;
+        words[1] = 0xc160_7f00; // R32_FLOAT, 0x7f fixed-point minimum LOD.
+        words[3] = 0xd092_1204; // 2D array, base mip 1, last mip 2.
+        words[4] = 0x0001_0001; // Layer 1 of two.
+        words[5] |= 2 << 4;
+        let texture = GuestTexture::decode(words);
+        let plan = LinearImagePlan::new(GfxLevel::Gfx12, texture, None).unwrap();
+        let desc = plan.descriptor(GfxLevel::Gfx12, 0x8000_0000, plan.size()).unwrap();
+        assert_eq!(desc, [0x800000, 0xc22c2000, 0x0005c00b, 0xd0010204, 0x10001, 0xfc000000, 1, 0]);
+        assert_eq!(plan.size(), 2 * (24 + 12 + 6) * 256);
+        let mip = &plan.layout.mips[1];
+        assert_eq!(mip.offset, 6 * 256);
+        assert_eq!(mip.pitch * 4, 128);
+        let span = plan.guest.range.end - plan.guest.range.start;
+        let mut guest = vec![0; span as usize];
+        let texels = vec![42; 24 * 12 * 4];
+        plan.guest.retile_plane(&texels, 24 * 4, 1, 1, &mut guest).unwrap();
+        let mut host = vec![0; plan.size() as usize];
+        plan.copy_into(&guest, &mut host).unwrap();
+        let base = (plan.layout.slice_size + mip.offset) as usize;
+        assert_eq!(&host[base..base + 96], &[42; 96]);
+        assert_eq!(&host[base + 96..base + 128], &[0; 32]);
+        assert_eq!(&host[base + 128..base + 224], &[42; 96]);
+        assert_eq!(host.iter().filter(|&&byte| byte == 42).count(), texels.len());
     }
 
     #[test]
