@@ -739,7 +739,7 @@ pub fn admit_draw(regs: &(impl GfxRegs + ?Sized), mut d: DrawIn) -> Result<Prepa
 /// The opt-in title arm excludes other command recorders and presentation
 /// while a draw is submitted or compared. CPUs never wait for this exclusive
 /// permit on admission: a busy draw can use its translated path.
-pub(super) static TITLE_PIECE_GATE: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+static TITLE_PIECE_GATE: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 static TITLE_PIECES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn title_piece_enabled() -> bool {
@@ -755,7 +755,45 @@ pub(super) fn note_title_piece() {
     TITLE_PIECES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub(super) fn drain_title_piece() {
+pub(super) struct TitleReadPermit {
+    _guard: parking_lot::RwLockReadGuard<'static, ()>,
+}
+
+pub(super) struct TitleWritePermit {
+    _guard: parking_lot::RwLockWriteGuard<'static, ()>,
+}
+
+/// Keep the returned permit for any recorder that can run concurrently
+/// with the main graphics CP. Only the main CP can enter the native arm.
+pub(super) fn title_read() -> Option<TitleReadPermit> {
+    if !title_piece_enabled() {
+        return None;
+    }
+    let permit = TitleReadPermit { _guard: TITLE_PIECE_GATE.read_recursive() };
+    permit.drain();
+    Some(permit)
+}
+
+pub(super) fn try_title_write() -> Option<TitleWritePermit> {
+    let permit = TitleWritePermit { _guard: TITLE_PIECE_GATE.try_write()? };
+    permit.drain();
+    Some(permit)
+}
+
+impl TitleReadPermit {
+    fn drain(&self) {
+        drain_title_piece();
+    }
+}
+
+impl TitleWritePermit {
+    fn drain(&self) {
+        drain_title_piece();
+    }
+}
+
+// Called only by a held read or write permit, before the next cache user.
+fn drain_title_piece() {
     if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
         crate::fatal_exit(crate::EXIT_DEVICE_LOST, "native gfx12 title piece stopped");
     }

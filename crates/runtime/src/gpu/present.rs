@@ -35,11 +35,7 @@ pub fn pixels(data: Vec<u8>, width: u32, height: u32) {
 /// the buffer's size before image lookup (or before the fallback), HDR only for a rendered image.
 pub fn guest_buffer(buffer: u64, registered_size: impl Fn() -> Option<(u32, u32)>, hdr: impl FnOnce() -> bool) {
     #[cfg(target_os = "linux")]
-    let _title_permit = if super::native_gfx::title_piece_enabled() {
-        let permit = super::native_gfx::TITLE_PIECE_GATE.read_recursive();
-        super::native_gfx::drain_title_piece();
-        Some(permit)
-    } else { None };
+    let _title_permit = super::native_gfx::title_read();
 
     if !ready() {
         return;
@@ -102,11 +98,7 @@ impl DisplayReadback {
 
 pub(crate) fn read_guest_buffer(buffer: u64, registered_size: impl FnOnce() -> Option<(u32, u32)>) -> Result<DisplayReadback, String> {
     #[cfg(target_os = "linux")]
-    let _title_permit = if super::native_gfx::title_piece_enabled() {
-        let permit = super::native_gfx::TITLE_PIECE_GATE.read_recursive();
-        super::native_gfx::drain_title_piece();
-        Some(permit)
-    } else { None };
+    let _title_permit = super::native_gfx::title_read();
 
     if !ready() || !super::exec::enabled() {
         return Err("GPU execution is off (DS_GPU=1 renders frames)".into());

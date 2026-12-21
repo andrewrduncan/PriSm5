@@ -436,8 +436,6 @@ pub struct Cp {
     pub(super) held: Option<Box<HeldCp>>,
     /// The graphics queue's command processor (`gpu-gfx`).
     main_gfx: bool,
-    #[cfg(target_os = "linux")]
-    title_piece_permit: bool,
     /// Recording past a parallel run (`tune past_runs`).
     past: Option<Box<Past>>,
     /// Recording past a label wait (`Cp::past_wait_ok`), and whether such a
@@ -3301,8 +3299,6 @@ impl Cp {
             last_wait_epoch: 0,
             held: None,
             main_gfx: name == "gpu-gfx",
-            #[cfg(target_os = "linux")]
-            title_piece_permit: false,
             past: None,
             past_wait: None,
             list_dumps: 0,
@@ -4002,11 +3998,7 @@ impl Cp {
     /// graphics queue are dropped (`gpu::precache`).
     pub fn new_submission(&mut self) {
         #[cfg(target_os = "linux")]
-        let _title_reader = if super::native_gfx::title_piece_enabled() {
-            let permit = super::native_gfx::TITLE_PIECE_GATE.read_recursive();
-            super::native_gfx::drain_title_piece();
-            Some(permit)
-        } else { None };
+        let _title_reader = super::native_gfx::title_read();
 
         CUR_SUB.with(|c| c.set(self.sub_index));
         if self.held.is_none() || self.past.is_some() || self.past_wait.is_some() {
@@ -6483,11 +6475,7 @@ impl Cp {
     /// Completes all GPU work recorded so far and its deferred effects.
     pub fn finish(&mut self) {
         #[cfg(target_os = "linux")]
-        let _title_reader = if super::native_gfx::title_piece_enabled() {
-            let permit = super::native_gfx::TITLE_PIECE_GATE.read_recursive();
-            super::native_gfx::drain_title_piece();
-            Some(permit)
-        } else { None };
+        let _title_reader = super::native_gfx::title_read();
 
         self.sync();
     }
@@ -6854,9 +6842,16 @@ impl Cp {
     }
 
     /// Bounded title arm using the same ownership and queue receipt as the
-    /// graphics piece API. The packet owns the exclusive recorder permit.
+    /// graphics piece API. Keep the permit through the optional Vulkan
+    /// recording and comparison. This records directly through Exec without
+    /// walking further CP packets, entering presentation, or fetching an IB.
     #[cfg(target_os = "linux")]
-    fn native_gfx12_title_piece(&mut self, args: super::exec::DrawArgs, d: crate::native_vm::gfx_shadow::DrawIn) -> bool {
+    fn native_gfx12_title_piece(
+        &mut self,
+        args: super::exec::DrawArgs,
+        d: crate::native_vm::gfx_shadow::DrawIn,
+        _permit: &super::native_gfx::TitleWritePermit,
+    ) -> bool {
         use super::native_gfx::{self, PieceClock, PieceSubmitError};
         use crate::native_vm::gfx_shadow::{early, tally_native};
         use std::time::{Duration, Instant};
@@ -6966,7 +6961,7 @@ impl Cp {
             },
             Err(PieceSubmitError::Terminal(why)) => {
                 crate::error!("native gfx12 title piece STOP: {why}");
-                true
+                crate::fatal_exit(crate::EXIT_DEVICE_LOST, &why)
             }
         }
     }
@@ -7454,11 +7449,7 @@ impl Cp {
     /// waited for.
     fn before_fetch(&mut self, a: u64, bytes: u64) {
         #[cfg(target_os = "linux")]
-        let _title_reader = if super::native_gfx::title_piece_enabled() {
-            let permit = super::native_gfx::TITLE_PIECE_GATE.read_recursive();
-            super::native_gfx::drain_title_piece();
-            Some(permit)
-        } else { None };
+        let _title_reader = super::native_gfx::title_read();
 
         if bytes == 0 {
             return;
@@ -7941,19 +7932,12 @@ impl Cp {
     pub(crate) fn packet_address(&self) -> u64 { self.cur_packet }
 
     fn packet(&mut self, node: &Node, p: &dyn Fn(u64) -> u32) -> Flow {
+        // Drain before reading the next packet. The sole writer is this CP;
+        // release its reader here so an indirect buffer can recurse and its
+        // direct draws can acquire the native permit. Other immediate queues
+        // retain their reader across the whole submission.
         #[cfg(target_os = "linux")]
-        let (_title_writer, _title_reader) = if super::native_gfx::title_piece_enabled() {
-            let gate = &super::native_gfx::TITLE_PIECE_GATE;
-            let writer = (self.main_gfx && matches!(node.op, Op::Draw(Draw::Auto { .. })))
-                .then(|| gate.try_write()).flatten();
-            let reader = writer.is_none().then(|| gate.read_recursive());
-            // A previous native draw queued its acquire before returning.
-            // Finish it at the recorder boundary, outside native submission.
-            super::native_gfx::drain_title_piece();
-            (writer, reader)
-        } else { (None, None) };
-        #[cfg(target_os = "linux")]
-        { self.title_piece_permit = _title_writer.is_some(); }
+        drop(super::native_gfx::title_read());
 
         let opcode = node.opcode();
         // (Timeline only: the open batch's time by packet, `packet_clock_top`.)
@@ -8293,8 +8277,13 @@ impl Cp {
                     let ok = if super::native_gfx::title_piece_enabled() {
                         // The bounded GFX12 route cannot fall through to the legacy substitute.
                         match args {
-                            Some(args) if self.title_piece_permit && matches!(draw, Draw::Auto { .. }) =>
-                                self.native_gfx12_title_piece(args, d),
+                            Some(args) if self.main_gfx && matches!(draw, Draw::Auto { .. }) => {
+                                if let Some(permit) = super::native_gfx::try_title_write() {
+                                    self.native_gfx12_title_piece(args, d, &permit)
+                                } else {
+                                    crate::native_vm::gfx_shadow::early("GFX12 piece recorder busy")
+                                }
+                            }
                             _ => crate::native_vm::gfx_shadow::early("GFX12 piece recorder or direct draw unavailable"),
                         }
                     } else {
