@@ -230,7 +230,17 @@ impl NativeBackend {
             let pool = t.pool.get_or_insert_with(|| Arc::new(NativeImagePool::new(dev, POOL_BYTES))).clone();
             (generation, known, pool)
         };
-        let plan = LinearImagePlan::new(self.gfx, GuestTexture::decode(words), Some(GUEST_PIPES_LOG2)).map_err(|e| format!("shadow: {e}"))?;
+        let plan = LinearImagePlan::new(self.gfx, GuestTexture::decode(words), Some(GUEST_PIPES_LOG2)).map_err(|e| {
+            // The first T#s of each refusal, for the shadow owner (the skip table drops hex).
+            static SEEN: Mutex<Option<HashMap<&'static str, u32>>> = Mutex::new(None);
+            let mut seen = SEEN.lock().unwrap();
+            let n = seen.get_or_insert_with(Default::default).entry(e).or_insert(0);
+            if *n < 4 {
+                *n += 1;
+                eprintln!("native shadow refused ({e}): T# {:08x?}", words);
+            }
+            format!("shadow: {e}")
+        })?;
         let range = plan.guest_range();
         let mut plan = Some(plan);
         let mut result = Err(format!("shadow source {:#x}..{:#x} is not readable", range.start, range.end));
