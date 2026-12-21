@@ -21,12 +21,14 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Vulkan's `gpu_wrote` (GTAHELP, §15 (3)) is not built yet: until it is, a native piece that
-/// writes memory Vulkan may hold is not routed.
-const VULKAN_GPU_WROTE: bool = false;
+/// Vulkan hears of a native piece's writes through `gpu_wrote` (GTAHELP, §15 (3)), and its
+/// receipt completes the piece's list.
+const VULKAN_GPU_WROTE: bool = true;
 
 /// What Composite needs of the native side beyond the trait.
 pub trait Routed: Backend {
+    /// Itself, as the source Vulkan's `gpu_wrote` polls.
+    fn as_backend(&'static self) -> &'static dyn Backend;
     /// The program key of direct dispatch `index` (what decisions are cached under).
     fn dispatch_key(&self, list: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)>;
     /// Err: not native (why); else what the dispatch reads and writes.
@@ -37,6 +39,9 @@ pub trait Routed: Backend {
 }
 
 impl Routed for NativeBackend {
+    fn as_backend(&'static self) -> &'static dyn Backend {
+        self
+    }
     fn dispatch_key(&self, list: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)> {
         NativeBackend::dispatch_key(list, index)
     }
@@ -81,6 +86,8 @@ struct Lane {
     next: u64,
     /// The backend and ticket of the last piece submitted.
     last: Option<(Side, Ticket)>,
+    /// What completes the last piece, when not `last` (Vulkan's receipt for native writes).
+    last_done: Option<(Side, Ticket)>,
     /// Composite seq -> the list's last piece, oldest first, until done.
     lists: VecDeque<(u64, Side, Ticket)>,
 }
@@ -99,6 +106,7 @@ struct Counts {
     write_set_unknown: AtomicU64,
     read_set_unknown: AtomicU64,
     made_current: AtomicU64,
+    reported_writes: AtomicU64,
     gpu_wrote_missing: AtomicU64,
     late_refusals: AtomicU64,
 }
@@ -216,8 +224,9 @@ impl Composite {
     }
 
     /// Submits a native piece (ARCH-SPEC §15 (2), (3)): what it reads is made current in guest
-    /// memory first; what it writes is reported to Vulkan at once, with its ticket.
-    fn submit_native(&self, q: QueueId, piece: &WorkList) -> Result<Ticket, String> {
+    /// memory first; what it writes is reported to Vulkan at once, with its ticket. Returns the
+    /// native ticket and, when it wrote, Vulkan's receipt: the piece is complete once that is.
+    fn submit_native(&self, q: QueueId, piece: &WorkList) -> Result<(Ticket, Option<Ticket>), String> {
         let mut writes = Vec::new();
         let t = self.native.try_submit_with(q, piece, &mut |access| {
             let (Some(reads), Some(w)) = (&access.reads, &access.writes) else {
@@ -234,14 +243,16 @@ impl Composite {
             Ok(())
         })?;
         writes.extend(Self::ordering_writes(piece));
-        if VULKAN_GPU_WROTE && !writes.is_empty() {
-            let mut by = TicketSet::default();
-            by.insert(t);
-            for &(start, size) in &writes {
-                self.vulkan.gpu_wrote(GuestRange { start, size }, &by);
-            }
+        if !VULKAN_GPU_WROTE || writes.is_empty() {
+            return Ok((t, None));
         }
-        Ok(t)
+        let mut by = TicketSet::default();
+        by.insert(t);
+        let ranges: Vec<GuestRange> = writes.iter().map(|&(start, size)| GuestRange { start, size }).collect();
+        self.counts.reported_writes.fetch_add(ranges.len() as u64, Relaxed);
+        let receipts = self.vulkan.gpu_wrote(&ranges, self.native.as_backend(), &by);
+        // (The receipt is the ticket of Vulkan's that is not the native one.)
+        Ok((t, receipts.tickets().iter().copied().find(|r| *r != t)))
     }
 
     /// Waits on the CPU for a piece of the other backend (counted).
@@ -310,8 +321,8 @@ impl Backend for Composite {
         self.vulkan.host_wrote(range);
     }
 
-    fn gpu_wrote(&self, range: GuestRange, by: &TicketSet) {
-        self.vulkan.gpu_wrote(range, by);
+    fn gpu_wrote(&self, ranges: &[GuestRange], source: &'static dyn Backend, by: &TicketSet) -> TicketSet {
+        self.vulkan.gpu_wrote(ranges, source, by)
     }
 
     fn begin_submission(&self, q: QueueId, index: u64, submitted_at: Instant) {
@@ -349,7 +360,12 @@ impl Backend for Composite {
             let t = match side {
                 Side::Vulkan => self.vulkan.submit(q, piece),
                 Side::Native => match self.submit_native(q, &piece) {
-                    Ok(t) => t,
+                    Ok((t, receipt)) => {
+                        self.counts.pieces[1].fetch_add(1, Relaxed);
+                        lane.last = Some((Side::Native, t));
+                        lane.last_done = receipt.map(|r| (Side::Vulkan, r));
+                        continue;
+                    }
                     Err(e) => {
                         // (Admitted, then refused in translation: it runs on Vulkan.)
                         self.counts.late_refusals.fetch_add(1, Relaxed);
@@ -361,12 +377,14 @@ impl Backend for Composite {
                         self.counts.pieces[0].fetch_add(1, Relaxed);
                         let t = self.vulkan.submit(q, piece);
                         lane.last = Some((Side::Vulkan, t));
+                        lane.last_done = None;
                         continue;
                     }
                 },
             };
             self.counts.pieces[(side == Side::Native) as usize].fetch_add(1, Relaxed);
             lane.last = Some((side, t));
+            lane.last_done = None;
         }
         // Done lists leave the map.
         while lane.lists.front().is_some_and(|&(_, s, t)| self.inner_done(s, t)) {
@@ -374,7 +392,10 @@ impl Backend for Composite {
         }
         lane.next += 1;
         let seq = lane.next;
-        let (side, t) = lane.last.expect("a piece was submitted");
+        // (A receipt of an earlier piece of this list completes no later than the last piece:
+        // the edge before a Vulkan piece after native waited for the native piece, and the
+        // receipt's invalidation is what Vulkan's own submission waits for.)
+        let (side, t) = lane.last_done.or(lane.last).expect("a piece was submitted");
         lane.lists.push_back((seq, side, t));
         Ticket { queue: q, seq }
     }
@@ -402,14 +423,15 @@ impl Backend for Composite {
     }
 
     fn done(&self, t: Ticket) -> bool {
-        if t.queue == QueueId::GLOBAL {
+        // (Vulkan's own tickets: its global sequence, and its receipts for native writes.)
+        if t.queue == QueueId::GLOBAL || t.queue.is_raw_receipt() {
             return self.vulkan.done(t);
         }
         self.find(t).is_none_or(|(s, inner)| self.inner_done(s, inner))
     }
 
     fn wait(&self, t: Ticket, timeout: Duration) -> WaitResult {
-        if t.queue == QueueId::GLOBAL {
+        if t.queue == QueueId::GLOBAL || t.queue.is_raw_receipt() {
             return self.vulkan.wait(t, timeout);
         }
         match self.find(t) {
@@ -440,7 +462,7 @@ impl Backend for Composite {
         let n = |a: &AtomicU64| a.load(Relaxed);
         let _ = writeln!(
             out,
-            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us); {} ranges made current; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
+            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us); {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
             self.lanes.lock().values().map(|l| l.lock().decisions.len()).sum::<usize>(),
             n(&c.lists),
             n(&c.split),
@@ -451,6 +473,7 @@ impl Backend for Composite {
             n(&c.cpu_waits),
             n(&c.cpu_wait_us),
             n(&c.made_current),
+            n(&c.reported_writes),
             n(&c.refused),
             n(&c.write_set_unknown),
             n(&c.read_set_unknown),
@@ -501,7 +524,7 @@ mod tests {
         fn mapped(&self, _: &MapEvent<'_>) {}
         fn unmapping(&self, _: &UnmapEvent<'_>) {}
         fn host_wrote(&self, _: GuestRange) {}
-        fn gpu_wrote(&self, _: GuestRange, _: &TicketSet) {}
+        fn gpu_wrote(&self, _: &[GuestRange], _: &'static dyn Backend, by: &TicketSet) -> TicketSet { by.clone() }
         fn begin_submission(&self, _: QueueId, _: u64, _: Instant) {}
         fn submit(&self, q: QueueId, list: WorkList) -> Ticket { self.record(q, &list) }
         fn satisfied(&self, _: QueueId, _: &WaitCond) -> bool { true }
@@ -521,6 +544,7 @@ mod tests {
     }
 
     impl Routed for Fake {
+        fn as_backend(&'static self) -> &'static dyn Backend { self }
         fn dispatch_key(&self, _: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)> { Some((index as u64, 0, 0, 64)) }
         fn admit_dispatch(&self, _: &WorkList, index: usize) -> Result<Access, String> {
             if (self.admits)(index) { Ok(Access { reads: Some(vec![(0x4000, 64)]), writes: Some(Vec::new()) }) } else { Err(format!("refused {index}")) }
@@ -570,6 +594,20 @@ mod tests {
         assert_eq!(*EVENTS.lock(), ["vulkan wait 1", "vulkan current 0x4000", "native submit 2 nodes 1 items", "native wait 2", "vulkan submit 2 nodes 0 items"]);
         assert_eq!(t2.seq, t.seq + 1);
         assert!(!c.done(t2));
+    }
+
+    #[test]
+    fn vulkan_tickets_are_vulkans() {
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let native = Fake::leak("native", BackendKind::Native, &EVENTS, |_| true);
+        let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
+        let c = Composite::new(native, vulkan, Stages::Compute);
+        let receipt = Ticket { queue: QueueId::raw_receipt(QueueId(2)), seq: 5 };
+        assert!(!c.done(receipt));
+        vulkan.done_upto.store(5, Relaxed);
+        assert!(c.done(receipt));
+        assert_eq!(c.wait(Ticket::global(3), Duration::ZERO), WaitResult::Complete);
+        assert_eq!(*EVENTS.lock(), ["vulkan wait 3"]);
     }
 
     #[test]
