@@ -714,7 +714,9 @@ impl Composite {
     fn find(&self, t: Ticket) -> Option<Vec<(Side, Ticket)>> {
         let lane = self.lanes.lock().get(&t.queue).cloned()?;
         let lane = lane.lock();
-        lane.lists.iter().find(|e| e.0 >= t.seq).map(|e| e.1.clone())
+        // A queue completes in order: list `t.seq` is done once it and every list before it
+        // are. Done lists have left `lists`; one not there (and none before it) is complete.
+        Some(lane.lists.iter().take_while(|e| e.0 <= t.seq).flat_map(|e| e.1.iter().copied()).collect())
     }
 }
 
@@ -1065,6 +1067,26 @@ mod tests {
         b.push(label, &read).unwrap();
         let _ = Body { first: 0, count: 0 };
         b.take(None).0
+    }
+
+    #[test]
+    fn a_completed_list_is_done_after_it_left_the_map() {
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let native = Fake::leak("native", BackendKind::Native, &EVENTS, |_| false);
+        let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
+        let c = Composite::new(native, vulkan, Stages::Compute);
+        let q = QueueId(0);
+        let t1 = c.submit(q, list());
+        let t2 = c.submit(q, list());
+        // Vulkan finished the first list only; the next submission drops it from the map.
+        vulkan.done_upto.store(1, Relaxed);
+        let t3 = c.submit(q, list());
+        assert!(c.done(t1), "a list that left the map is complete");
+        assert!(!c.done(t2));
+        assert!(!c.done(t3));
+        assert_eq!(c.wait(t1, Duration::ZERO), WaitResult::Complete);
+        vulkan.done_upto.store(3, Relaxed);
+        assert!(c.done(t2) && c.done(t3));
     }
 
     #[test]
