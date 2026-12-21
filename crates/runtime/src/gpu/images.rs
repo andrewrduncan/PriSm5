@@ -7768,6 +7768,7 @@ struct NativePieceImagePlan {
     draws: Vec<NativeDrawImagePlan>,
     ranges: Vec<super::vk::image_export::ExternalRange>,
     footprint: lease::Footprint,
+    raw_mapping_ranges: Vec<(u64, u64)>,
     written: Vec<ImageKey>,
 }
 
@@ -7818,7 +7819,11 @@ fn collect_native_piece_locked(
     if ranges.len() != footprint.images.len() || ranges.iter().any(|range| !footprint.images.contains(&range.image)) {
         return Err("piece descriptor plan and ownership footprint differ");
     }
-    Ok(NativePieceImagePlan { draws: plans, ranges, footprint, written: piece.written_keys().collect() })
+    let (raw_reads, raw_writes) = piece.raw_ranges();
+    let mut raw_mapping_ranges = raw_reads.iter().chain(raw_writes).copied().collect::<Vec<_>>();
+    raw_mapping_ranges.sort_unstable();
+    raw_mapping_ranges.dedup();
+    Ok(NativePieceImagePlan { draws: plans, ranges, footprint, raw_mapping_ranges, written: piece.written_keys().collect() })
 }
 
 /// One piece reservation, including all actual per-draw descriptors. Keep the
@@ -7836,6 +7841,7 @@ pub(crate) struct NativePieceLease<'a> {
 struct NativePieceLeaseData {
     draws: Vec<NativeDrawImagePlan>,
     ranges: Vec<super::vk::image_export::ExternalRange>,
+    raw_mapping_ranges: Vec<(u64, u64)>,
     written: Vec<ImageKey>,
     reservation: Option<lease::Reservation>,
     mapping_registration: Option<lease::MappingRegistration>,
@@ -7875,10 +7881,10 @@ pub(crate) fn prepare_native_piece_lease<'a>(
     let repage = crate::mem::repage_seq();
     let mut cache = IMAGES.try_lock().ok_or("image cache busy")?;
     let im = cache.as_mut().ok_or("image cache absent")?;
-    let NativePieceImagePlan { draws, ranges, footprint, written } =
+    let NativePieceImagePlan { draws, ranges, footprint, raw_mapping_ranges, written } =
         collect_native_piece_locked(c, im, mapping, draws, point, repage)?;
     let reservation = lease::Reservation::new(footprint).ok_or("piece image reservation conflict")?;
-    let data = NativePieceLeaseData { draws, ranges, written, reservation: Some(reservation),
+    let data = NativePieceLeaseData { draws, ranges, raw_mapping_ranges, written, reservation: Some(reservation),
         mapping_registration: None, pending_release: None, released: false, repage, finished: false };
     Ok(NativePieceLease { data: Some(data), cache: Some(cache), _mapping: mapping, point })
 }
@@ -7932,7 +7938,7 @@ impl NativePieceLease<'_> {
         let data = self.data.as_mut().ok_or("piece lease absent")?;
         if !data.released || ticket.seq == 0 { return Err("piece release or ticket absent".into()); }
         let reservation = data.reservation.as_ref().ok_or("piece reservation absent")?;
-        data.mapping_registration = Some(reservation.register_mapping(ticket).ok_or("piece mapping ticket registration failed")?);
+        data.mapping_registration = Some(reservation.register_mapping_with_raw(ticket, &data.raw_mapping_ranges).ok_or("piece mapping ticket registration failed")?);
         let acquire = timeline.acquire(super::vk::ctx(), &data.ranges, ticket.seq)?;
         let data = self.data.take().unwrap();
         // Invalidate memoized handles before permitting disjoint recording.
