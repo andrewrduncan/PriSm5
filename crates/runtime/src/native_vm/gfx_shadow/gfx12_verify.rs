@@ -13,7 +13,30 @@ static PENDING: Mutex<Option<Verify>> = Mutex::new(None);
 static NEXT_DUMP: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static VERIFIED: Mutex<Option<std::collections::HashMap<(u64, u64, u64), u32>>> = Mutex::new(None);
-static CLEAN_PAIRS: Mutex<Option<std::collections::HashMap<CodePair, u32>>> = Mutex::new(None);
+static CLEAN_PAIRS: Mutex<Option<std::collections::HashMap<CodePair, PairVerification>>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Default)]
+struct PairVerification {
+    clean: u32,
+    replaced: u64,
+    since_sample: u64,
+}
+
+impl PairVerification {
+    fn needs_verification(self, required: u32, every: u64, same_draw: bool) -> bool {
+        self.clean < required || (!same_draw && every != 0 && self.since_sample >= every)
+    }
+
+    fn record_replacement(&mut self) {
+        self.replaced += 1;
+        self.since_sample += 1;
+    }
+
+    fn record_match(&mut self) {
+        self.clean += 1;
+        self.since_sample = 0;
+    }
+}
 
 /// Hash table equality compares all shader inputs, fixed descriptor
 /// snapshots and guest draw registers, including the colour target identity.
@@ -239,6 +262,12 @@ fn verify_every() -> u32 {
     *K.get_or_init(|| std::env::var("DS_NATIVE_GFX_VERIFY_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1))
 }
 
+/// Optional periodic re-verification after the initial exact-pair certificate.
+fn reverify_every() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("DS_NATIVE_GFX_REVERIFY_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 fn verify_fill() -> bool {
     static F: OnceLock<bool> = OnceLock::new();
     *F.get_or_init(|| std::env::var("DS_NATIVE_GFX_VERIFY_FILL").ok().as_deref() == Some("1"))
@@ -310,8 +339,8 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         if verify_n() == 0 {
             return Err("GFX12 replacement requires verification first".into());
         }
-        let clean = CLEAN_PAIRS.lock().as_ref().and_then(|p| p.get(pair)).copied().unwrap_or(0);
-        if clean >= verify_n() {
+        let state = CLEAN_PAIRS.lock().as_ref().and_then(|p| p.get(pair)).copied().unwrap_or_default();
+        if !state.needs_verification(verify_n(), reverify_every(), expected_backing.is_some()) {
             None
         } else {
             Some(PathBuf::from(std::env::var_os("DS_NATIVE_GFX_VERIFY_DUMPS").ok_or("GFX12 verification requires a dump directory")?))
@@ -519,6 +548,11 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     drop(mapping);
     drop(g);
     let Some(mut scratch) = typed else {
+        if let Some(pair) = pair.filter(|_| reverify_every() != 0) {
+            let mut pairs = CLEAN_PAIRS.lock();
+            let state = pairs.get_or_insert_with(Default::default).entry(pair).or_default();
+            state.record_replacement();
+        }
         return Ok(format!("auto {}x1, target 0 {base:#x}, {identity}", d.count));
     };
     let changed = match scratch.finish_native() {
@@ -559,10 +593,14 @@ pub fn verify_after() -> bool {
         Ok(Comparison::Matched(s)) => {
             let certified = if let Some(pair) = v.clean_pair {
                 let mut clean = CLEAN_PAIRS.lock();
-                let count = clean.get_or_insert_with(Default::default).entry(pair).or_insert(0);
-                *count += 1;
-                crate::info!("native gfx verify: shader pair certified {count}/{}", verify_n());
-                *count >= verify_n()
+                let state = clean.get_or_insert_with(Default::default).entry(pair).or_default();
+                state.record_match();
+                if state.clean <= verify_n() {
+                    crate::info!("native gfx verify: shader pair certified {}/{}", state.clean, verify_n());
+                } else {
+                    crate::info!("native gfx verify: sampled pair matched after {} real replacements", state.replaced);
+                }
+                state.clean >= verify_n()
             } else {
                 false
             };
@@ -617,6 +655,31 @@ mod tests {
             images: Vec::new(),
             color_only: true,
         }
+    }
+
+    #[test]
+    fn sampled_verification_repeats_after_eight_successful_replacements() {
+        let mut state = PairVerification::default();
+        assert!(state.needs_verification(1, 8, false));
+        assert!(state.needs_verification(1, 8, true));
+        state.record_match();
+        for _ in 0..8 {
+            assert!(!state.needs_verification(1, 8, false));
+            state.record_replacement();
+        }
+        assert!(state.needs_verification(1, 8, false));
+        assert!(!state.needs_verification(1, 8, true));
+        assert!(!state.needs_verification(1, 0, false));
+        // Failure leaves the sample due, even when more draws complete.
+        state.record_replacement();
+        assert!(state.needs_verification(1, 8, false));
+        // A successful comparison consumes the sample even without a real replay.
+        state.record_match();
+        assert_eq!(state.replaced, 9);
+        assert!(!state.needs_verification(1, 8, false));
+        state.record_replacement();
+        for _ in 1..8 { state.record_replacement(); }
+        assert!(state.needs_verification(1, 8, false));
     }
 
     #[test]
