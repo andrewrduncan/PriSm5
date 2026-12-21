@@ -1212,6 +1212,7 @@ pub(crate) fn color_surface(cp: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized)
         stencil_base: 0,
         planes: [None; 2],
         meta,
+        meta_extent: None, // Until the guest DCC topology has been qualified.
         cmask,
         clear: [r(0x2C), r(0x30)],
     }))
@@ -1276,6 +1277,7 @@ pub(crate) fn depth_surface(cp: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized)
         // HTILE (Z_INFO.TILE_SURFACE_ENABLE); DB_DEPTH_CLEAR, DB_STENCIL_CLEAR (its [7:0]) with
         // STENCIL_INFO.TILE_STENCIL_DISABLE in bit 31: the HTILE layout (`images::htile_clears`).
         meta: if zinfo & (1 << 29) != 0 { ((ctx_reg(cp, 0x28014) as u64) << 8) | ((ctx_reg(cp, 0x28078) as u64 & 0xFF) << 40) } else { 0 },
+        meta_extent: None,
         cmask: false,
         clear: [ctx_reg(cp, 0x2802C), (ctx_reg(cp, 0x28028) & 0xFF) | (sinfo >> 29 & 1) << 31],
     })

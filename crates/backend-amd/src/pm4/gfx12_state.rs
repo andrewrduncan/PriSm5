@@ -563,6 +563,17 @@ mod tests {
         let es = Program { va: 0xffff_8000_0000_0000, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: vec![0; 12] };
         let ps = Program { va: 0xffff_8000_0000_2000, rsrc1: 0x022c_0001, rsrc2: 8, user: vec![0; 4] };
         let state = preallocated_state(&guest, target, &es, &ps, 280, 412, 6).unwrap();
+        // A dynamic smaller attachment must intersect every guest scissor
+        // with its actual extent, even when the captured viewport is larger.
+        let mut small_guest = guest.clone();
+        small_guest.iter_mut().find(|r| r.0 == 0x28ec0).unwrap().1 = (63 << 14) | 36;
+        let small = ColorTarget { width: 64, height: 37, ..target };
+        let small_state = preallocated_state(&small_guest, small, &es, &ps, 280, 412, 6).unwrap();
+        assert_eq!(small_state.regs[&0x28184], pair(64, 37));
+        assert_eq!(small_state.regs[&0x28208], pair(63, 36));
+        assert_eq!(small_state.regs[&0x28254], pair(63, 36));
+        small_guest.push((0x28200, 1));
+        assert!(preallocated_state(&small_guest, small, &es, &ps, 280, 412, 6).is_err());
         let optimal = ColorTarget { layout: ColorLayout::Optimal64Kb, ..target };
         let optimal_state = preallocated_state(&guest, optimal, &es, &ps, 280, 412, 6).unwrap();
         let mut optimal_expected = state.regs.clone();

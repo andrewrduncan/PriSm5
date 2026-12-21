@@ -18738,6 +18738,18 @@ impl Exec {
         self.clear_images(&[ImageClear::zeros(image, format)]);
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn record_dcc_fill_test(&mut self, base: u64, len: u64, value: u32) {
+        // Exercise the translated fill-dispatch's in-place buffer operation and
+        // metadata bookkeeping, without constructing a title-specific CP packet.
+        assert!(self.fill_in_place(base, len, value).unwrap());
+        super::images::with(|im| {
+            im.note_meta_writes_but_fill(&[(base, len)], base, len);
+            im.note_overwrites(&[(base, len)]);
+            im.note_meta_fill(base, len, value);
+        });
+    }
+
     /// Clears images in the batch being recorded (after the fill of
     /// their memory recorded just before: `Images::zero_filled`,
     /// `Images::plane_fills`), between barriers.
