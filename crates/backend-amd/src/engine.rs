@@ -411,6 +411,16 @@ impl NativeBackend {
         Ok((p, rsrc1, rsrc2, wave, user))
     }
 
+    /// The program identity of dispatch `index` (code base, RSRC1, RSRC2, wave): the key a router
+    /// caches its decision under.
+    pub fn dispatch_key(list: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)> {
+        let work = &list.work()[index];
+        let Op::Dispatch(GuestDispatch::Direct { initiator, .. }) = work.node.op else { return None };
+        let r = |i: usize| list.register(work.state, Bank::Shader, i);
+        let code_base = (r(sh::PGM_LO) as u64) << 8 | (r(sh::PGM_LO + 1) as u64 & 0xff) << 40;
+        Some((code_base, r(sh::PGM_RSRC1), r(sh::PGM_RSRC2), if initiator & 0x8000 != 0 { 32 } else { 64 }))
+    }
+
     /// Whether dispatch `index` of `list` can run natively, and the guest ranges it writes
     /// (ARCH-SPEC §15 (2)): Err with the reason when not, Ok(None) when it can but writes
     /// through something whose extent is not declared.

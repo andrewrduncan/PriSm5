@@ -260,7 +260,7 @@ pub fn select(request: Option<&str>) {
         }
         match stages {
             None => super::install(backend),
-            Some(stages) => super::install(Box::leak(Box::new(super::composite::Composite::new(backend, stages)))),
+            Some(stages) => super::install(Box::leak(Box::new(super::composite::Composite::new(backend, super::vulkan(), stages)))),
         }
         n
     };

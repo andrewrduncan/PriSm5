@@ -12,7 +12,6 @@
 //! queue order without reordering here.
 //!
 //! Composite's tickets are its own per-queue sequence, one a list, each the last piece's ticket.
-use super::{vulkan, VulkanBackend};
 use backend_amd::engine::NativeBackend;
 use gpu_backend::*;
 use guest_gpu::ir::{Control, Frame, Memory, Op, Sync as GuestSync};
@@ -26,6 +25,28 @@ use std::time::{Duration, Instant};
 /// writes memory Vulkan may hold is not routed.
 const VULKAN_GPU_WROTE: bool = false;
 
+/// What Composite needs of the native side beyond the trait.
+pub trait Routed: Backend {
+    /// The program key of direct dispatch `index` (what decisions are cached under).
+    fn dispatch_key(&self, list: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)>;
+    /// Err: not native (why); Ok(None): native but writes undeclared; Ok(ranges): its writes.
+    fn admit_dispatch(&self, list: &WorkList, index: usize) -> Result<Option<Vec<(u64, u64)>>, String>;
+    /// Runs the list, or says why not (nothing submitted then).
+    fn try_submit(&self, q: QueueId, list: &WorkList) -> Result<Ticket, String>;
+}
+
+impl Routed for NativeBackend {
+    fn dispatch_key(&self, list: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)> {
+        NativeBackend::dispatch_key(list, index)
+    }
+    fn admit_dispatch(&self, list: &WorkList, index: usize) -> Result<Option<Vec<(u64, u64)>>, String> {
+        NativeBackend::admit_dispatch(self, list, index)
+    }
+    fn try_submit(&self, q: QueueId, list: &WorkList) -> Result<Ticket, String> {
+        NativeBackend::try_submit(self, q, list)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stages {
     None,
@@ -38,8 +59,22 @@ enum Side {
     Native,
 }
 
+/// What routing found for a program the first time (by program; descriptor classes are taken
+/// as the program's until a per-class key is needed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decision {
+    Refused,
+    Unknown,
+    /// Admitted, writing nothing.
+    Clean,
+    /// Admitted, with a declared write set (read again at each dispatch when routed).
+    Writes,
+}
+
 #[derive(Default)]
 struct Lane {
+    /// Routing decisions of this queue (its walker's lock only, ARCH-SPEC §15 routing cost).
+    decisions: HashMap<(u64, u32, u32, u8), Decision>,
     next: u64,
     /// The backend and ticket of the last piece submitted.
     last: Option<(Side, Ticket)>,
@@ -64,8 +99,8 @@ struct Counts {
 }
 
 pub struct Composite {
-    native: &'static NativeBackend,
-    vulkan: &'static VulkanBackend,
+    native: &'static dyn Routed,
+    vulkan: &'static dyn Backend,
     stages: Stages,
     caps: Caps,
     lanes: Mutex<HashMap<QueueId, Arc<Mutex<Lane>>>>,
@@ -75,10 +110,10 @@ pub struct Composite {
 }
 
 impl Composite {
-    pub fn new(native: &'static NativeBackend, stages: Stages) -> Self {
+    pub fn new(native: &'static dyn Routed, vulkan: &'static dyn Backend, stages: Stages) -> Self {
         let mut caps = native.caps().clone();
         caps.work_lists = true;
-        Self { native, vulkan: vulkan(), stages, caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None) }
+        Self { native, vulkan, stages, caps, lanes: Mutex::new(HashMap::new()), counts: Counts::default(), first_refusal: Mutex::new(None) }
     }
 
     fn lane(&self, q: QueueId) -> Arc<Mutex<Lane>> {
@@ -98,31 +133,56 @@ impl Composite {
     }
 
     /// The backend of each work node, and the native pieces' declared writes.
-    fn route(&self, list: &WorkList) -> (Vec<Side>, Vec<(u64, u64)>) {
+    fn route(&self, lane: &mut Lane, list: &WorkList) -> (Vec<Side>, Vec<(u64, u64)>) {
         let mut sides = Vec::with_capacity(list.work().len());
         let mut writes = Vec::new();
         let mut prev = Side::Vulkan;
         for (i, w) in list.work().iter().enumerate() {
             let side = match w.node.op {
-                Op::Dispatch(guest_gpu::ir::Dispatch::Direct { .. }) if self.stages == Stages::Compute => match self.native.admit_dispatch(list, i) {
-                    Ok(Some(ranges)) if ranges.is_empty() || VULKAN_GPU_WROTE => {
-                        writes.extend(ranges);
-                        Side::Native
+                Op::Dispatch(guest_gpu::ir::Dispatch::Direct { .. }) if self.stages == Stages::Compute => {
+                    let key = self.native.dispatch_key(list, i).expect("a direct dispatch");
+                    let decision = match lane.decisions.get(&key) {
+                        Some(&d) => d,
+                        None => {
+                            let d = match self.native.admit_dispatch(list, i) {
+                                Ok(Some(r)) if r.is_empty() => Decision::Clean,
+                                Ok(Some(_)) => Decision::Writes,
+                                Ok(None) => Decision::Unknown,
+                                Err(e) => {
+                                    self.first_refusal.lock().get_or_insert(e);
+                                    Decision::Refused
+                                }
+                            };
+                            lane.decisions.insert(key, d);
+                            d
+                        }
+                    };
+                    match decision {
+                        Decision::Clean => Side::Native,
+                        Decision::Writes if VULKAN_GPU_WROTE => match self.native.admit_dispatch(list, i) {
+                            Ok(Some(r)) => {
+                                writes.extend(r);
+                                Side::Native
+                            }
+                            _ => {
+                                self.counts.refused.fetch_add(1, Relaxed);
+                                Side::Vulkan
+                            }
+                        },
+                        Decision::Writes => {
+                            self.counts.gpu_wrote_missing.fetch_add(1, Relaxed);
+                            Side::Vulkan
+                        }
+                        Decision::Unknown => {
+                            self.counts.write_set_unknown.fetch_add(1, Relaxed);
+                            Side::Vulkan
+                        }
+                        Decision::Refused => {
+                            self.counts.refused.fetch_add(1, Relaxed);
+                            Side::Vulkan
+                        }
                     }
-                    Ok(Some(_)) => {
-                        self.counts.gpu_wrote_missing.fetch_add(1, Relaxed);
-                        Side::Vulkan
-                    }
-                    Ok(None) => {
-                        self.counts.write_set_unknown.fetch_add(1, Relaxed);
-                        Side::Vulkan
-                    }
-                    Err(e) => {
-                        self.counts.refused.fetch_add(1, Relaxed);
-                        self.first_refusal.lock().get_or_insert(e);
-                        Side::Vulkan
-                    }
-                },
+                }
                 // (Flips stay with Vulkan, which presents.)
                 Op::Frame(Frame::Flip { .. }) => Side::Vulkan,
                 ref op if prev == Side::Native && Self::native_runs(op) => {
@@ -225,7 +285,7 @@ impl Backend for Composite {
         let lane = self.lane(q);
         let mut lane = lane.lock();
         self.counts.lists.fetch_add(1, Relaxed);
-        let (sides, writes) = if self.stages == Stages::None { (vec![Side::Vulkan; list.work().len()], Vec::new()) } else { self.route(&list) };
+        let (sides, writes) = if self.stages == Stages::None { (vec![Side::Vulkan; list.work().len()], Vec::new()) } else { self.route(&mut lane, &list) };
         // The pieces: runs of one backend.
         let mut pieces: Vec<(Side, std::ops::Range<u32>)> = Vec::new();
         for (i, &s) in sides.iter().enumerate() {
@@ -352,7 +412,8 @@ impl Backend for Composite {
         let n = |a: &AtomicU64| a.load(Relaxed);
         let _ = writeln!(
             out,
-            "composite: {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us); not routed: refused {}, write set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
+            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us); not routed: refused {}, write set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
+            self.lanes.lock().values().map(|l| l.lock().decisions.len()).sum::<usize>(),
             n(&c.lists),
             n(&c.split),
             n(&c.pieces[0]),
@@ -370,5 +431,119 @@ impl Backend for Composite {
         self.native.status(out);
         out.push('\n');
         self.vulkan.status(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guest_gpu::ir::{Body, Dispatch, Node, Release, Source};
+    use guest_gpu::worklist::Builder;
+
+    /// A backend that records what it is given; work completes when `done_upto` says.
+    struct Fake {
+        name: &'static str,
+        caps: Caps,
+        next: AtomicU64,
+        done_upto: AtomicU64,
+        events: &'static Mutex<Vec<String>>,
+        /// Admission by work index: true admits with no writes.
+        admits: fn(usize) -> bool,
+    }
+
+    impl Fake {
+        fn leak(name: &'static str, kind: BackendKind, events: &'static Mutex<Vec<String>>, admits: fn(usize) -> bool) -> &'static Fake {
+            let caps = Caps { backend: kind, device: name.into(), gfx_level: None, profile: String::new(), available: true, work_lists: true };
+            Box::leak(Box::new(Fake { name, caps, next: AtomicU64::new(0), done_upto: AtomicU64::new(0), events, admits }))
+        }
+        fn record(&self, q: QueueId, list: &WorkList) -> Ticket {
+            let seq = self.next.fetch_add(1, Relaxed) + 1;
+            self.events.lock().push(format!("{} submit {} nodes {} items", self.name, list.work().len(), list.items().len()));
+            Ticket { queue: q, seq }
+        }
+    }
+
+    impl Backend for Fake {
+        fn caps(&self) -> &Caps { &self.caps }
+        fn describe(&self, _: &mut String) {}
+        fn set_sink(&self, _: Arc<dyn CompletionSink>) {}
+        fn prepare(&self, _: &ProgramRef, _: Prepare) -> ProgramStatus { ProgramStatus::Pending }
+        fn mapped(&self, _: &MapEvent<'_>) {}
+        fn unmapping(&self, _: &UnmapEvent<'_>) {}
+        fn host_wrote(&self, _: GuestRange) {}
+        fn gpu_wrote(&self, _: GuestRange, _: &TicketSet) {}
+        fn begin_submission(&self, _: QueueId, _: u64, _: Instant) {}
+        fn submit(&self, q: QueueId, list: WorkList) -> Ticket { self.record(q, &list) }
+        fn satisfied(&self, _: QueueId, _: &WaitCond) -> bool { true }
+        fn pending_writer(&self, _: GuestRange) -> Option<TicketSet> { None }
+        fn make_current(&self, _: QueueId, _: GuestRange, _: bool) {}
+        fn done(&self, t: Ticket) -> bool { t.seq <= self.done_upto.load(Relaxed) }
+        fn wait(&self, t: Ticket, _: Duration) -> WaitResult {
+            self.events.lock().push(format!("{} wait {}", self.name, t.seq));
+            WaitResult::Complete
+        }
+        fn present(&self, _: &FlipItem, _: Ticket) -> PresentResult { PresentResult::Presented }
+        fn budget(&self) -> MemBudget { MemBudget::default() }
+        fn device_lost(&self) -> Option<LostInfo> { None }
+        fn status(&self, _: &mut String) {}
+    }
+
+    impl Routed for Fake {
+        fn dispatch_key(&self, _: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)> { Some((index as u64, 0, 0, 64)) }
+        fn admit_dispatch(&self, _: &WorkList, index: usize) -> Result<Option<Vec<(u64, u64)>>, String> {
+            if (self.admits)(index) { Ok(Some(Vec::new())) } else { Err(format!("refused {index}")) }
+        }
+        fn try_submit(&self, q: QueueId, list: &WorkList) -> Result<Ticket, String> { Ok(self.record(q, list)) }
+    }
+
+    fn node(op: Op) -> Node {
+        Node { source: Source { address: 0x1000, words: 5 }, header: 0, op }
+    }
+
+    /// dispatch, label with an item, dispatch, label.
+    fn list() -> WorkList {
+        let mut b = Builder::new(64, 1024, 64, &[]);
+        let read = |_| 0;
+        let dispatch = node(Op::Dispatch(Dispatch::Direct { groups: [1, 1, 1], initiator: 0 }));
+        let label = node(Op::Release(Release { event: 0x28, select: 1 << 29, address: 0x2000, data: 1, context: 0 }));
+        b.push(dispatch, &read).unwrap();
+        let l = b.push(label, &read).unwrap().unwrap();
+        b.item(l, 7);
+        b.push(dispatch, &read).unwrap();
+        b.push(label, &read).unwrap();
+        let _ = Body { first: 0, count: 0 };
+        b.take(None).0
+    }
+
+    #[test]
+    fn pieces_follow_admission_and_wait_for_each_other() {
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let native = Fake::leak("native", BackendKind::Native, &EVENTS, |i| i == 0);
+        let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
+        let c = Composite::new(native, vulkan, Stages::Compute);
+        let q = QueueId(0);
+        let t = c.submit(q, list());
+        // The first dispatch and the label after it (with its item) native; the refused dispatch
+        // and what follows Vulkan, after the native piece completed.
+        assert_eq!(*EVENTS.lock(), ["native submit 2 nodes 1 items", "native wait 1", "vulkan submit 2 nodes 0 items"]);
+        assert!(!c.done(t));
+        vulkan.done_upto.store(1, Relaxed);
+        assert!(c.done(t));
+        // The next list starts on native again: it waits for Vulkan's piece first.
+        EVENTS.lock().clear();
+        let t2 = c.submit(q, list());
+        assert_eq!(*EVENTS.lock(), ["vulkan wait 1", "native submit 2 nodes 1 items", "native wait 2", "vulkan submit 2 nodes 0 items"]);
+        assert_eq!(t2.seq, t.seq + 1);
+        assert!(!c.done(t2));
+    }
+
+    #[test]
+    fn stages_none_sends_whole_lists_to_vulkan() {
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let native = Fake::leak("native", BackendKind::Native, &EVENTS, |_| true);
+        let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
+        let c = Composite::new(native, vulkan, Stages::None);
+        c.submit(QueueId(3), list());
+        assert_eq!(*EVENTS.lock(), ["vulkan submit 4 nodes 1 items"]);
     }
 }
