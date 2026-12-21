@@ -66,7 +66,7 @@ pub trait NativeHost: Send + Sync {
 }
 
 /// Shader-bank indices (register address - 0xB000) / 4 of the compute registers.
-mod sh {
+pub mod sh {
     const fn at(addr: u32) -> usize {
         ((addr - 0xB000) / 4) as usize
     }

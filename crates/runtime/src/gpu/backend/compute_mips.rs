@@ -79,7 +79,7 @@ pub(super) fn submit(
     current(launch.code_base, size)?;
     let words = host.program(launch.code_base).filter(|words| words.len() as u64 * 4 == size)
         .ok_or("R32 shader bytes unavailable")?;
-    let plan = ComputePlan::new(&words, launch)?;
+    let plan = ComputePlan::new(&words, launch).map_err(|reason| reason.to_string())?;
     let sources = ComputeImageSources::inspect(&host, &plan, &dispatch, &mut |base, size| current(base, size))?;
     let [a, b] = sources.images() else { return Err("R32 requires two image views".into()); };
     let (read, write) = if a.written { (b, a) } else { (a, b) };
