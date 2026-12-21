@@ -758,6 +758,37 @@ pub(super) fn note_title_piece() {
     TITLE_PIECES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Wait for the CPU-retired predecessor of a strict sample. Charge every
+/// wait to the arm, including attempts that later refuse before submission;
+/// a fixed sample ordinal must not stall each subsequent translated draw.
+pub(super) fn retire_title_sample_predecessor(point: u64) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    const MAX_ARM_WAIT_US: u64 = 900_000;
+    const MAX_SAMPLE_WAIT_US: u64 = 300_000;
+    static WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+    if super::exec::DEVICE_LOST.load(Ordering::Acquire) {
+        return Err("GFX12 comparison predecessor device lost".into());
+    }
+    if super::exec::completed_seq() >= point {
+        return Ok(());
+    }
+    // The exclusive title permit held by the caller serializes charges.
+    let left = MAX_ARM_WAIT_US.saturating_sub(WAIT_US.load(Ordering::Relaxed));
+    if left == 0 {
+        return Err("GFX12 comparison predecessor wait budget exhausted".into());
+    }
+    let start = Instant::now();
+    let done = super::exec::wait_done_for(point, Duration::from_micros(left.min(MAX_SAMPLE_WAIT_US)));
+    WAIT_US.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if !done {
+        return Err("GFX12 comparison translated point not retired".into());
+    }
+    Ok(())
+}
+
 /// Keep the reader for any recorder that can run concurrently with the main
 /// graphics CP. Use the process configuration even before the mirror exists,
 /// so an early recorder is excluded when the first native draw becomes ready.

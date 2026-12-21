@@ -6872,8 +6872,8 @@ impl Cp {
             // A sampled draw needs a retired predecessor for its snapshots.
             // The seal can leave CPU completion work pending, so wait before
             // checking readiness. Unsampled draws keep the queued path.
-            if sample && !super::exec::wait_done_for(point, Duration::from_millis(300)) {
-                return Err(PieceSubmitError::Refused("GFX12 comparison translated point not retired".into()));
+            if sample {
+                native_gfx::retire_title_sample_predecessor(point).map_err(PieceSubmitError::Refused)?;
             }
             if !super::exec::queued_image_handoff_ready(point) {
                 return Err(PieceSubmitError::Refused("GFX12 piece translated point has pending CPU work".into()));
