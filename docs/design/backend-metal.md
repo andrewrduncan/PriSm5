@@ -951,3 +951,129 @@ The reference is the runtime's GPU layer (shared, Vulkan-shaped, still on main) 
 | 7 | **Shader cost**: per-lane programs (`PER_LANE_PROGRAMS`, no wave64 barrier emulation where inspection allows), the wave patterns of the title's compiler | `runtime/src/gpu/shaders.rs:3625`, shader-msl | shader-msl | ~95 GPU ms a flip in dispatches |
 
 Acceptance: DeS at the old build's spot within 10% of its fps, same image; every test suite green.
+
+### 1. GPU image ownership and changed parts
+
+The reference looks up a surface before resolving the requested view. It prefers an exact
+GPU-owned image, then compatible aliases, including a newer depth plane when its write generation
+wins. First texture use uploads guest data. `refresh` takes dirty guest ranges and `upload_parts`
+selects intersecting mip/layer planes while retaining planes already written by the GPU. A surface
+can also be borrowed while a queued buffer write supplies its contents. A later CPU write returns
+that borrowed surface to the guest-backed refresh path.
+
+In `metal/image.rs`, the imported mapping generation identifies the backing, `ImagePart` maps
+each view to guest byte ranges, and each Metal transfer plane already describes one mip/layer
+copy. Cache upload validity at the plane level and select only the planes that intersect dirty
+ranges. Attachment, storage, and presentation paths still need a common owner before eliminating
+the tiled writeback path.
+
+The GPU array regression changes one of two guest layers, selects just that layer for upload,
+and reads both Metal layers back to check the result. The CPU staging fallback still copies its
+whole view. The existing tests for guest-visible writeback have the same expectations.
+
+The ordinary launch measured 31.6 fps over 65 seconds in gameplay on the reference binary. The
+`8fe21e8b`/`9db31ca1` baseline and the changed-plane build each timed out at 240 seconds before
+gameplay. Their 55–115 second startup windows provide the following comparison. The reference
+did not emit recorder-purpose counters, and its final screenshot was from gameplay while the
+changed-plane capture was from startup.
+
+| Metric | Starting backend | Changed-plane build | Reference |
+| --- | ---: | ---: | ---: |
+| Flips/s | 2.15 startup | 2.07 startup | 31.6 gameplay |
+| Detile and upload, GPU ms/flip | 48.31 | 48.04 | unavailable |
+| Retile and writeback, GPU ms/flip | 26.11 | 24.96 | unavailable |
+| Draws, GPU ms/flip | 15.67 | 15.23 | unavailable |
+| Dispatches, GPU ms/flip | 79.84 | 79.09 | unavailable |
+| CP, GPU ms/flip | 1.16 | 1.06 | unavailable |
+| Aggregate recorder GPU ms/flip | 171.09 | 168.37 | 24.3 busy ms/flip in the historical gameplay capture |
+| Front-end label waits/flip, all queues | 214.91 | 214.37 | unavailable for the ordinary replay |
+
+### 4. Label publication and wait passes
+
+The reference submits preceding work before a wait and tries the live word, a producer promise,
+recent matching writes, and its own open batch before blocking. `labelhold` scans submissions for
+queued waiters and can defer the CPU-visible write and EOP interrupt until a waiter reaches the
+packet. A held write can also be released by an earlier wait, submission completion, the guest
+waiting for the EOP event, another write to the label, or a timeout. `retire` delivers registered
+interrupts and flips in queue order after the work and its writes.
+
+The work-list walker already seals preceding work before querying the wait. The Metal queue can
+prove the same-queue promise from the last submitted write that overlaps the label, because later
+work executes on the same ordered recorder. Shader stores and other writes with unknown values
+remain possible intervening writers. Cross-queue promises require a dependency on the producer,
+and holding publication requires a separate path from the recorder's existing CPU-label event
+gate, which currently blocks the producer's GPU work until publication.
+
+The implemented pass checks pending work newest first. A plain `RELEASE_MEM` or literal
+`WRITE_DATA` can supply the value if it covers the wait and follows the list's last shader.
+An unknown overlapping writer stops the lookup. Without an own-queue writer, the front end
+still checks the live label and the recorder consumes the latched result. The ordered completion
+items remain on the existing retire path. Queued-wait holds, cross-queue promises and missed-write
+history are pending. `DS_METAL_WAIT_PROMISES=0` selects the original retirement wait for A/B runs.
+
+The reference splash-skip run measured 24.3 fps while the local release and runtime test builds
+were finishing. Its subsequent 59-interval timeline measured 25.74 busy GPU ms/flip and 2.36
+blocking graphics waits/flip occupying 0.38 ms/flip. The compute queues together recorded 25.64
+blocking waits/flip. The timeline reports command-buffer spans, which can include several
+purposes in a single buffer.
+
+Both backend runs used the same release binary and splash-skip settings. The table covers their
+10–70 second startup windows. The reference reached gameplay during its corresponding window,
+so its gameplay measurements above cannot be used as a like-for-like baseline for this table.
+Front-end wait counts are totals across the backend's queues.
+
+| Metric | Wait passes disabled | Wait passes enabled |
+| --- | ---: | ---: |
+| Flips/s | 1.95 | 2.02 |
+| Detile and upload, GPU ms/flip | 66.58 | 65.41 |
+| Retile and writeback, GPU ms/flip | 23.26 | 24.98 |
+| Draws, GPU ms/flip | 18.52 | 18.45 |
+| Dispatches, GPU ms/flip | 69.10 | 67.50 |
+| CP, GPU ms/flip | 1.09 | 1.29 |
+| Aggregate recorder GPU ms/flip | 178.56 | 177.64 |
+| Front-end label waits/flip, all queues | 196.27 | 66.91 |
+
+| Metric, 115–175 seconds | Wait passes disabled | Wait passes enabled |
+| --- | ---: | ---: |
+| Flips/s | 0.383 | 0.367 |
+| Detile and upload, GPU ms/flip | 627.26 | 677.36 |
+| Retile and writeback, GPU ms/flip | 225.00 | 254.59 |
+| Draws, GPU ms/flip | 227.61 | 226.59 |
+| Dispatches, GPU ms/flip | 279.65 | 280.18 |
+| CP, GPU ms/flip | 1.52 | 1.91 |
+| Aggregate recorder GPU ms/flip | 1,361.04 | 1,440.55 |
+| Front-end label waits/flip, all queues | 315.61 | 133.23 |
+
+The locally checked 3840×2160 captures from both work-list runs had mean RGB values of
+(88.7, 89.0, 88.0), compared with (38.2, 47.0, 44.5) for the splash-skip reference courtyard.
+Both work-list runs timed out at 330 seconds. Visual parity remains unverified. The wait pass
+lowered the number of blocks in both measured windows, while later throughput moved from
+0.383 to 0.367 flips/s.
+
+Verification passed for the macOS release build, the write-watch and revoked-command-mapping
+tests, and crate dependencies. The required Metal suites passed 54 tests, including the existing
+label-stall regressions. The local title-capture test remains ignored by the default suite.
+
+### Remaining mappings
+
+- **2. CPU texture writes.** Without protected tracking, the reference still registers regions
+  for remaps and reported writes. It also hashes the first 256 bytes of interleaved 4 KiB pages,
+  checking one of eight slices per frame. A match failure triggers a full page-sample comparison,
+  then passes changed ranges to `upload_parts`. The Metal cache still obtains texture invalidation
+  from the write watch and explicit range notifications. The sampled fallback is pending.
+- **3. Buffer lifetime.** The reference page table resolves guest addresses to import windows
+  and holds old windows through retirement. `snapshot_as` captures sized read-only inputs such as
+  transient constants before a ring can be reused, with a 64 KiB limit for that case. Metal already
+  imports memory and resolves spans through its region table. Lifetime snapshots are pending.
+- **5. Recording.** `par::Run` hands synchronization-free chunks to workers and collects them
+  in order. `shaders_lean` reuses resource-analysis plans while resolving live guest inputs, and
+  the draw recorder reuses unchanged context. The Metal work-list runs provide chunk boundaries
+  and state IDs. The worker path and preparation memo port are pending.
+- **6. Pipelines and state.** The legacy HAL caches shader and render pipeline objects by their
+  inputs and reuses depth/stencil and sampler state. `render::draw` chooses the vertex route for
+  compatible draws and mesh for native NGG geometry. Metal already caches pipelines, samplers and
+  depth state. Porting the route selection and matching the legacy state setup are pending.
+- **7. Shader cost.** The legacy classifier uses program hashes and known wave dependencies to
+  select per-lane execution for specific programs. The equivalent decision in `shader-msl` would
+  preserve wave64 where lanes exchange data and avoid wave64 emulation on safe programs. The port
+  is pending.

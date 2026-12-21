@@ -263,6 +263,46 @@ fn embedded_command_label_is_published_before_wait() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn front_end_passes_pending_literal_in_queue_order() {
+    struct BlockedGpu {
+        entered: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Gpu for BlockedGpu {
+        fn execute(&self, _: QueueId, _: &WorkList, _: std::ops::Range<usize>) {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+        }
+    }
+    let (entered, running) = std::sync::mpsc::channel();
+    let (release, proceed) = std::sync::mpsc::channel();
+    let mut word = 0u32;
+    let base = &mut word as *mut u32 as u64;
+    let backend = MetalBackend::with_gpu(
+        Arc::new(Host(base..base + 4)), Arc::new(BlockedGpu { entered, release: Mutex::new(proceed) }),
+        "test".into(), Box::new(|| (1, 0)),
+    );
+    let queue = QueueId(0);
+    backend.submit(queue, list(&[dispatch(), label(base, 17)], &[]));
+    running.recv_timeout(Duration::from_secs(1)).unwrap();
+    let Op::Wait(wait) = wait_eq(base, 17).op else { unreachable!() };
+    let range = GuestRange { start: base, size: 4 };
+    let passes_literal = backend.front_end_wait_passes(queue, range, &wait);
+    let pass_on_another_queue = backend.front_end_wait_passes(QueueId(1), range, &wait);
+    let after_shader = backend.submit(queue, list(&[label(base, 17), dispatch()], &[]));
+    let passes_later_shader = backend.front_end_wait_passes(queue, range, &wait);
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    let done = backend.wait(after_shader, Duration::from_secs(1));
+    backend.shut_down();
+    assert_eq!(done, WaitResult::Complete);
+    assert!(passes_literal);
+    assert!(!pass_on_another_queue);
+    assert!(!passes_later_shader);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn recorder_does_not_poll_a_wait_the_front_end_already_passed() {
     #[repr(C, align(16384))]
     struct Mapping([std::sync::atomic::AtomicU32; 4096]);

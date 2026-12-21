@@ -164,8 +164,8 @@ pub fn flush_archive() {
 }
 
 
-pub(in crate::gpu) fn pending_own_label_writer(queue: QueueId, range: GuestRange) -> bool {
-    BACKEND.get().is_some_and(|backend| backend.pending_own_label_writer(queue, range))
+pub(in crate::gpu) fn front_end_wait_passes(queue: QueueId, range: GuestRange, wait: &guest_gpu::ir::Wait) -> bool {
+    BACKEND.get().is_some_and(|backend| backend.front_end_wait_passes(queue, range, wait))
 }
 
 pub(in crate::gpu) fn wait_for_label_progress() -> bool {

@@ -187,11 +187,9 @@ impl Host for Guest {
             }
             #[cfg(all(target_os = "macos", feature = "metal"))]
             {
-                // The walk has already sealed the preceding work. A
-                // previous write on this queue must retire before the
-                // comparison can latch the current guest value.
-                !super::backend::metal::pending_own_label_writer(self.queue, range)
-                    && self.backend.satisfied(self.queue, w)
+                // The preceding work has already been sealed. A known
+                // writer can satisfy the wait in queue order.
+                super::backend::metal::front_end_wait_passes(self.queue, range, w)
             }
         } else {
             true
@@ -373,6 +371,7 @@ impl Front {
 #[cfg(all(test, target_os = "macos", feature = "metal"))]
 #[test]
 fn command_snapshot_handles_revoked_mapping() {
+    crate::hle::kernel::time::init();
     let page = crate::mem::PAGE;
     let base = crate::mem::arena_alloc(page, page);
     let ptr = base as *mut libc::c_void;

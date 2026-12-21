@@ -13,7 +13,7 @@ pub(super) struct Cache {
     views: HashMap<([u32; 8], u32, bool, bool), Arc<(ImageView, Vec<ImagePart>)>>,
     sparse_reads: HashMap<([u32; 8], u32, bool), SparseRead>,
     fragmented: HashMap<([u32; 8], u32, bool, bool), FragmentedImage>,
-    resident: HashMap<u64, Arc<Resident>>,
+    resident: HashMap<u64, HashMap<Option<usize>, Arc<Resident>>>,
     transfers: HashMap<(u64, bool), Arc<GpuUpload>>,
     transfer_bytes: usize,
     pub(super) residency_hits: u64,
@@ -46,6 +46,7 @@ struct FragmentedImage {
     upload: Arc<GpuUpload>,
 }
 
+#[derive(Clone)]
 struct FragmentedBacking {
     table: Buffer,
     buffers: Vec<Buffer>,
@@ -605,6 +606,7 @@ impl TransferGeometry {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct GpuUpload {
     source: Buffer,
     offset: usize,
@@ -617,6 +619,7 @@ pub(super) struct GpuUpload {
     backing: Option<FragmentedBacking>,
 }
 
+#[derive(Clone)]
 struct TransferPlane {
     offsets: usize,
     packed: usize,
@@ -658,6 +661,17 @@ impl GpuUpload {
 
     pub(super) fn scratch_bytes(&self) -> usize {
         self.offsets.length() + self.linear.length() + self.result.as_ref().map_or(0, |buffer| buffer.length())
+    }
+
+    fn select(self: Arc<Self>, planes: &[usize]) -> Arc<Self> {
+        if planes.len() == self.planes.len() {
+            return self;
+        }
+        debug_assert!(self.result.is_none());
+        Arc::new(Self {
+            planes: planes.iter().map(|&index| self.planes[index].clone()).collect(),
+            ..(*self).clone()
+        })
     }
 
     fn encode_layout(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>, writeback: bool) {
@@ -1357,8 +1371,9 @@ impl Cache {
 
     pub fn invalidate(&mut self, range: &Range<u64>) {
         self.descriptor_tables.invalidate(range);
-        self.resident.retain(|_, entry| {
-            entry.range.start >= range.end || range.start >= entry.range.end
+        self.resident.retain(|_, parts| {
+            parts.retain(|_, entry| entry.range.start >= range.end || range.start >= entry.range.end);
+            !parts.is_empty()
         });
     }
 
@@ -1367,7 +1382,7 @@ impl Cache {
     fn resident_read<'a>(
         &mut self,
         watch: Option<ImageWriteWatch>,
-        id: u64,
+        id: (u64, Option<usize>),
         address: u64,
         sources: impl IntoIterator<Item = (u64, usize, Option<(usize, &'a Buffer)>)>,
     ) -> Option<Arc<Resident>> {
@@ -1375,7 +1390,8 @@ impl Cache {
         let debug = *DEBUG_HASH.get_or_init(|| std::env::var_os("DS_METAL_CHECK_WRITE_WATCH").is_some());
         let started = debug.then(Instant::now);
         let mut hash = std::collections::hash_map::DefaultHasher::new();
-        let old = self.resident.get(&id);
+        let parts = self.resident.entry(id.0).or_default();
+        let old = parts.get(&id.1);
         let rearm_after = old.map_or(0, |entry| entry.rearm_after);
         let watch = watch.filter(|_| debug || rearm_after == 0);
         let epoch = watch.map(|watch| (watch.epoch)());
@@ -1446,7 +1462,7 @@ impl Cache {
             rearm_after,
             encoded: AtomicBool::new(false),
         });
-        self.resident.insert(id, new.clone());
+        parts.insert(id.1, new.clone());
         self.residency_refills += 1;
         Some(new)
     }
@@ -1568,7 +1584,8 @@ impl Cache {
             return Ok((current.texture.clone(), current.uploads.clone()));
         }
         if let Some(old) = self.sparse_reads.get(&key) {
-            self.resident.remove(&resource_id(&old.texture));
+            let id = resource_id(&old.texture);
+            self.resident.remove(&id);
         }
         let desc = view.descriptor();
         desc.setUsage(MTLTextureUsage::ShaderRead);
@@ -1850,7 +1867,7 @@ impl Cache {
                                 });
                                 (start, size as usize, source)
                             });
-                            if let Some(entry) = self.resident_read(regions.image_write_watch, id, view.address, sources) {
+                            if let Some(entry) = self.resident_read(regions.image_write_watch, (id, None), view.address, sources) {
                                 sparse_uploads.push(uploads);
                                 refilled.push(entry);
                             }
@@ -2013,6 +2030,7 @@ impl Cache {
         for (address, snapshot, mut copy) in copies {
             let id = resource_id(&copy.texture);
             let resident = access == ImageAccess::Host && !snapshot && !copy.written && copy.clear.is_none();
+            let mut dirty = Vec::new();
             if resident {
                 let texture_id = copy.texture.gpuResourceID();
                 let source = ranges.iter().filter(|(_, other, _, _)| *other == texture_id)
@@ -2022,8 +2040,25 @@ impl Cache {
                         let offset = copy.offset + (start - address - copy.layout_offset) as usize;
                         (start, size, Some((offset, &copy.buffer)))
                     });
-                let Some(entry) = self.resident_read(regions.image_write_watch, id, address, source) else { continue };
-                refilled.push(entry);
+                let plane_count = copy.levels * copy.slices as usize;
+                if !copy.layout.thick() && plane_count > 1 {
+                    // Repeated bindings can name the same texture. The first
+                    // binding's range list has the transfer plane order.
+                    for (plane, part) in source.take(plane_count).enumerate() {
+                        if let Some(entry) = self.resident_read(
+                            regions.image_write_watch, (id, Some(plane)), part.0, [part],
+                        ) {
+                            refilled.push(entry);
+                            dirty.push(plane);
+                        }
+                    }
+                    if dirty.is_empty() {
+                        continue;
+                    }
+                } else {
+                    let Some(entry) = self.resident_read(regions.image_write_watch, (id, None), address, source) else { continue };
+                    refilled.push(entry);
+                }
             } else {
                 self.resident.remove(&id);
             }
@@ -2042,8 +2077,9 @@ impl Cache {
                     self.transfer_bytes += bytes;
                 }
                 Some(upload)
-            });
-            if let Some(upload) = upload.filter(|_| copy.clear.is_none()) {
+            }).filter(|_| copy.clear.is_none());
+            if let Some(upload) = upload {
+                let upload = if dirty.is_empty() { upload } else { upload.select(&dirty) };
                 gpu_uploads.push(upload);
             } else if access == ImageAccess::Device {
                 return Ok(None);
@@ -2199,6 +2235,72 @@ fn fragmented_image_reads_zero_and_writes_only_resident_texels() {
     assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
     assert_eq!(unsafe { read.contents().cast::<[u32; 4]>().as_ptr().read() }, [0, 17, 19, 0]);
     assert_eq!(unsafe { guest_words.read() }, [23, 29]);
+}
+
+#[cfg(test)]
+#[test]
+fn refresh_uploads_only_the_dirty_array_layer() {
+    use rdna::analysis::Prov::Const;
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    const BASE: u64 = 0x10000;
+    const LAYER_BYTES: u64 = 64 * 64 * 4;
+    static EPOCH: AtomicU64 = AtomicU64::new(0);
+    let t = [(BASE >> 8) as u32, (56 << 20) | (3 << 30), 15 | (63 << 14), 13 << 28, 1, 0, 0, 0];
+    let view = image_view(&device, t, 5, false, false).unwrap();
+    assert_eq!(view.subresources()[1].bytes.start, BASE + LAYER_BYTES);
+    let binding = shader_msl::ImageBinding {
+        pc: 0, dim: 5, texture: t.into_iter().map(Const).collect(), table: None,
+        table_extent: None, sampler: None, written: false, point_taps: false,
+        depth_compare: false, unnormalized: false,
+    };
+    let make_buffer = |bytes| device.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared).unwrap();
+    let guest = make_buffer(view.size as usize);
+    let pixels = guest.contents().cast::<u32>().as_ptr();
+    unsafe {
+        pixels.write(17);
+        pixels.add(LAYER_BYTES as usize / 4).write(19);
+    }
+    let mut regions = Regions {
+        image_write_watch: Some(ImageWriteWatch {
+            stamp: |address, _| Some(if address < BASE + LAYER_BYTES { 0 } else { EPOCH.load(Ordering::Relaxed) }),
+            epoch: || EPOCH.load(Ordering::Relaxed),
+        }),
+        ..Regions::default()
+    };
+    regions.entries.insert(BASE, Region { size: view.size, generation: 1, buffer: guest, retire: None });
+    let queue = device.newCommandQueue().unwrap();
+    let output = make_buffer(512);
+    let mut cache = Cache::default();
+    let mut probe = |expected_planes: &[usize]| {
+        let bound = cache.prepare(&device, std::slice::from_ref(&binding), &regions, &[], 0).unwrap().unwrap();
+        let planes: Vec<_> = bound.gpu_uploads.iter().flat_map(|upload| upload.planes.iter().map(|plane| plane.slice)).collect();
+        assert_eq!(planes, expected_planes);
+        let cb = queue.commandBuffer().unwrap();
+        bound.blit(&cb, false);
+        let blit = cb.blitCommandEncoder().unwrap();
+        for slice in 0..2 {
+            unsafe {
+                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                    &bound.textures[0].0, slice, 0, MTLOrigin { x: 0, y: 0, z: 0 }, size([1, 1, 1]),
+                    &output, slice * 256, 256, 256,
+                );
+            }
+        }
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+        let words = output.contents().cast::<u32>().as_ptr();
+        unsafe { [words.read(), words.add(64).read()] }
+    };
+    assert_eq!(probe(&[0, 1]), [17, 19]);
+    assert_eq!(probe(&[]), [17, 19]);
+    unsafe { pixels.add(LAYER_BYTES as usize / 4).write(29) };
+    EPOCH.fetch_add(1, Ordering::Relaxed);
+    assert_eq!(probe(&[1]), [17, 29]);
 }
 
 #[cfg(test)]

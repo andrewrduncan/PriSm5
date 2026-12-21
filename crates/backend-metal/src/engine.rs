@@ -60,6 +60,8 @@ pub struct MetalBackend {
     mappings: Mutex<BTreeMap<u64, (u64, MappingKind)>>,
     memory: Box<dyn Fn() -> (u64, u64) + Send + Sync>,
     submissions: AtomicU64,
+    #[cfg(target_os = "macos")]
+    label_promises: AtomicU64,
 }
 
 /// `Arc<dyn MetalHost>` as the command processor's `Guest`.
@@ -98,7 +100,12 @@ impl MetalBackend {
             wait_ns: AtomicU64::new(0),
         });
         let caps = Caps { backend: BackendKind::Metal, device, gfx_level: None, profile: "metal".into(), available: true, work_lists: true };
-        MetalBackend { caps, host, shared, queues: Mutex::new(HashMap::new()), mappings: Mutex::new(BTreeMap::new()), memory, submissions: AtomicU64::new(0) }
+        MetalBackend {
+            caps, host, shared, queues: Mutex::new(HashMap::new()), mappings: Mutex::new(BTreeMap::new()),
+            memory, submissions: AtomicU64::new(0),
+            #[cfg(target_os = "macos")]
+            label_promises: AtomicU64::new(0),
+        }
     }
 
     fn queue(&self, q: QueueId) -> Arc<Queue> {
@@ -117,11 +124,26 @@ impl MetalBackend {
         self.pending_writers(range, Some(queue))
     }
 
-    /// A front-end wait may read the label once earlier producers on the
-    /// same queue have retired. Other queues progress independently.
+    /// A submitted same-queue literal can satisfy a wait before it retires.
+    /// The recorder orders later work after the literal's write.
     #[cfg(target_os = "macos")]
-    pub fn pending_own_label_writer(&self, queue: QueueId, range: GuestRange) -> bool {
-        self.known(queue).is_some_and(|q| q.pending_writer(range, true).is_some())
+    pub fn front_end_wait_passes(&self, queue: QueueId, range: GuestRange, wait: &WaitCond) -> bool {
+        static PROMISES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let promises = *PROMISES.get_or_init(|| std::env::var("DS_METAL_WAIT_PROMISES").as_deref() != Ok("0"));
+        let queued = self.known(queue).and_then(|q| {
+            if promises {
+                q.own_label_pass(range, wait)
+            } else {
+                q.pending_writer(range, true).map(|_| false)
+            }
+        });
+        if let Some(passed) = queued {
+            if passed {
+                self.label_promises.fetch_add(1, Ordering::Relaxed);
+            }
+            return passed;
+        }
+        self.satisfied(queue, wait)
     }
 
     fn pending_writers(&self, range: GuestRange, commands: Option<QueueId>) -> Option<TicketSet> {
@@ -267,6 +289,8 @@ impl Backend for MetalBackend {
             m.values().map(|v| v.0).sum::<u64>() >> 20,
             s.counts.line()
         );
+        #[cfg(target_os = "macos")]
+        let _ = write!(out, "{} same-queue label promises; ", self.label_promises.load(Ordering::Relaxed));
         s.gpu.status(out);
     }
 }

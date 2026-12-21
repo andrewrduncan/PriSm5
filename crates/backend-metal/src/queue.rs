@@ -102,7 +102,15 @@ pub struct Queue {
 
 struct Writes {
     shaders: bool,
-    memory: Vec<GuestRange>,
+    memory: Vec<MemoryWrite>,
+}
+
+struct MemoryWrite {
+    range: GuestRange,
+    #[cfg(target_os = "macos")]
+    literal: Option<u64>,
+    #[cfg(target_os = "macos")]
+    followed_by_shader: bool,
 }
 
 pub(crate) fn cp_write_range(work: &guest_gpu::worklist::Work) -> Option<GuestRange> {
@@ -127,15 +135,57 @@ pub(crate) fn cp_write_range(work: &guest_gpu::worklist::Work) -> Option<GuestRa
 
 impl Writes {
     fn of(list: &WorkList) -> Self {
-        let memory = list.work().iter().filter_map(cp_write_range).collect();
-        Self { shaders: !list.runs().is_empty(), memory }
+        let mut shaders = false;
+        let mut memory = Vec::new();
+        for work in list.work().iter().rev() {
+            shaders |= gpu_work(&work.node.op);
+            if let Some(range) = cp_write_range(work) {
+                #[cfg(target_os = "macos")]
+                let literal = match work.node.op {
+                    Op::Release(r) => r.plain_label().map(|(_, value, _)| value),
+                    Op::Memory(Memory::Write { fixed_address, .. }) => match list.body(work) {
+                        [.., last] if fixed_address => Some(u64::from(*last)),
+                        [low] => Some(u64::from(*low)),
+                        [low, high] => Some(u64::from(*low) | u64::from(*high) << 32),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                memory.push(MemoryWrite {
+                    range,
+                    #[cfg(target_os = "macos")]
+                    literal,
+                    #[cfg(target_os = "macos")]
+                    followed_by_shader: shaders,
+                });
+            }
+        }
+        Self { shaders, memory }
+    }
+
+    fn last_write(&self, range: GuestRange) -> Option<&MemoryWrite> {
+        self.memory.iter().find(|write| {
+            write.range.start < range.start.saturating_add(range.size)
+                && range.start < write.range.start.saturating_add(write.range.size)
+        })
     }
 
     fn intersects(&self, range: GuestRange, include_shaders: bool) -> bool {
-        (include_shaders && self.shaders) || self.memory.iter().any(|write| {
-            write.start < range.start.saturating_add(range.size)
-                && range.start < write.start.saturating_add(write.size)
-        })
+        (include_shaders && self.shaders) || self.last_write(range).is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn label_pass(&self, range: GuestRange, wait: &guest_gpu::ir::Wait) -> Option<bool> {
+        if let Some(write) = self.last_write(range) {
+            return Some(!write.followed_by_shader
+                && write.range.start == range.start
+                && range.start % 4 == 0
+                && write.range.size >= range.size
+                && write.literal.is_some_and(|value| {
+                    wait.test.satisfied(if wait.at.wide { value } else { u64::from(value as u32) })
+                }));
+        }
+        self.shaders.then_some(false)
     }
 }
 
@@ -236,6 +286,15 @@ impl Queue {
         self.writers.lock().unwrap().iter().rev().find_map(|(seq, writes)| {
             writes.intersects(range, include_shaders).then_some(Ticket { queue: self.id, seq: *seq })
         })
+    }
+
+    /// The newest possibly overlapping operation decides whether the walk can
+    /// pass before its own queue retires the write. No pending writer means
+    /// the caller may test the live word.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn own_label_pass(&self, range: GuestRange, wait: &guest_gpu::ir::Wait) -> Option<bool> {
+        self.writers.lock().unwrap().iter().rev()
+            .find_map(|(_, writes)| writes.label_pass(range, wait))
     }
 
     pub fn submitted(&self) -> u64 {
