@@ -420,7 +420,9 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
                     Some(_) => "depth or stencil operation (no plane)",
                 }
             };
-            let depth = depth && depth_target.is_none();
+            // GFX12 (main e289089a): any bound depth surface keeps the draw translated.
+            let depth = if crate::native_vm::gfx_shadow::gfx12_active() { super::exec::draw::depth_surface(cp).is_some() } else { depth && depth_target.is_none() };
+            let depth_target = if crate::native_vm::gfx_shadow::gfx12_active() { None } else { depth_target };
             let d = DrawIn { regs: words, es, ps, targets, depth, depth_target, count: a.count, instances: a.instances, index, dcc_meta, meta_idle: false, samples: Vec::new(), sample_slots: Vec::new(), queued: None };
             drop(g);
             if replace() {

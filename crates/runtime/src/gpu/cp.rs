@@ -8113,6 +8113,25 @@ impl Cp {
                 };
                 #[cfg(target_os = "linux")]
                 let replaced = native.is_some_and(|mut d| {
+                    // GFX12 (main e289089a): the synchronized colour verifier only; the
+                    // translated draw still runs (verify_after compares after it).
+                    if crate::native_vm::gfx_shadow::gfx12_active() {
+                        let surface = match d.targets.as_slice() {
+                            &[(i, ..)] => super::exec::draw::color_surface(self, i).ok().flatten(),
+                            _ => None,
+                        };
+                        let (Some(e), Some(s)) = (self.exec.as_mut(), surface) else { return false };
+                        if !e.native_gfx12_ok() || s.meta != 0 {
+                            return false;
+                        }
+                        e.flush();
+                        if !e.native_gfx12_ok() {
+                            return false;
+                        }
+                        let Ok(t) = super::images::target(&s) else { return false };
+                        e.claim_meta(t.key, s.meta, s.clear);
+                        return crate::native_vm::gfx_shadow::replace(d);
+                    }
                     // Host image table: the exact sampled views, prepared through the translated
                     // view lookup before the batch is sealed (`images::prepare_native_sample`).
                     if d.ps.host_images {

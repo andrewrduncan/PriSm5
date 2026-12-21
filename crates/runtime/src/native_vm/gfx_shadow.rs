@@ -11,15 +11,17 @@
 //! run.
 
 use super::*;
-use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
+use backend_amd::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES, GFX12_RING_BYTES};
 use backend_amd::pm4::reemit::{self, ColorTarget, Program, State};
 use backend_amd::pm4::Ib;
 use backend_amd::program::{aco, graphics};
 use backend_amd::queue::{Engine, GpuBuf, Queue};
 use parking_lot::Mutex;
-use rdna::reenc::{DescriptorSnapshots, Descriptors, GraphicsLaunch};
+use rdna::reenc::{DescriptorSnapshots, Descriptors, GraphicsLaunch, GraphicsStage, NativeGfx};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
+
+mod gfx12_verify;
 
 /// One stage's inputs, as the census read them at the draw.
 pub struct StageIn {
@@ -72,6 +74,7 @@ pub struct DrawIn {
 
 struct Shadow {
     q: Queue,
+    gfx12: bool,
     code: GpuBuf,
     code_slots: graphics::CodeSlots,
     ring: GpuBuf,
@@ -243,13 +246,14 @@ static PENDING_VERIFY: Mutex<Option<Verify>> = Mutex::new(None);
 /// A verify draw is waiting for its translated run (the caller then flushes and calls
 /// `verify_after`).
 pub fn verify_pending() -> bool {
-    verify_n() > 0 && PENDING_VERIFY.lock().is_some()
+    (verify_n() > 0 && PENDING_VERIFY.lock().is_some()) || gfx12_verify::verify_pending()
 }
 
 /// After the translated draw ran and its batch completed: re-export the image, copy it, hand
 /// it back, and compare with the native result.
 pub fn verify_after() {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    gfx12_verify::verify_after();
     let Some(v) = PENDING_VERIFY.lock().take() else { return };
     let Some(Some(m)) = MIRROR.get() else { return };
     let r = (|| -> Result<String, String> {
@@ -354,6 +358,17 @@ fn stage_host(m: &Mirror, s: &StageIn, regs: &[(u32, u32)]) -> Result<(aco::Lift
         let p = graphics::prepare_host_images_cached(e2_prepare::program_store(), bridge, gfx, &s.words, s.launch, snap, proof, read)?;
         return Ok((p.graphics.program, Some((p.table_user_sgpr, p.host_user_sgprs, p.table_slots))));
     }
+    // GFX12 (main e289089a): the primitive stage through the passthrough preparation.
+    if gfx.is_gfx12() {
+        let mut launch = s.launch;
+        launch.host = NativeGfx::Gfx12;
+        let p = if matches!(launch.stage, GraphicsStage::Primitive) {
+            graphics::prepare_gfx12_passthrough_cached(e2_prepare::program_store(), bridge, &s.words, launch, Descriptors::Guest(snap), read)?
+        } else {
+            graphics::prepare_cached(e2_prepare::program_store(), bridge, gfx, &s.words, launch, Descriptors::Guest(snap), read)?
+        };
+        return Ok((p.program, None));
+    }
     let p = graphics::prepare_cached(e2_prepare::program_store(), bridge, gfx, &s.words, s.launch, Descriptors::Guest(snap), read)?;
     Ok((p.program, None))
 }
@@ -383,6 +398,9 @@ pub fn draw(d: DrawIn) {
 }
 
 fn run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
+    if m.dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12()) {
+        return Err("GFX12 draw requires the synchronized color verifier".into());
+    }
     let es = stage(m, &d.es, &d.regs)?;
     let ps = stage(m, &d.ps, &d.regs)?;
     let mut g = shadow_state(m)?;
@@ -503,7 +521,13 @@ fn place_host(sh: &mut Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, h
     let user_sgprs = |rsrc2: u32, n: u32| (rsrc2 & !(0x3e | 1 << 27)) | (n & 31) << 1 | (n >> 5 & 1) << 27;
     let mut es_user = d.es.user.clone();
     es_user.resize(ring_info.user_sgpr as usize, 0);
-    let mut ring_desc = attr_ring_descriptor(sh.ring.va, ATTR_RING_BYTES as u32);
+    let mut ring_desc = attr_ring_descriptor(sh.ring.va, if sh.gfx12 { 0xa80000 } else { ATTR_RING_BYTES as u32 });
+    if sh.gfx12 {
+        if ring_info.param_exports != 1 || ring_info.user_sgpr != 8 || ring_info.host_user_sgprs != 12 {
+            return Err("GFX12 attribute ring ABI is outside the proved class".into());
+        }
+        sh.code.write(0x200a0, &bytes(&ring_desc));
+    }
     ring_desc[1] |= (ring_info.param_exports * 16) << 16;
     es_user.extend_from_slice(&ring_desc);
     let ps_n = ((d.ps.launch.rsrc2 >> 1) & 31) as usize;
@@ -528,11 +552,13 @@ fn shadow_state(m: &Mirror) -> Result<parking_lot::MutexGuard<'static, Option<Sh
     if g.is_none() {
         let q = Queue::new(&m.dev, GFX_QUEUE, Engine::Gfx)?;
         let _ = GFX_HANDLE.set(q.handle());
+        let gfx12 = m.dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12());
         *g = Some(Shadow {
             q,
+            gfx12,
             code: GpuBuf::shader_data(&m.dev, 256 << 10, true)?,
             code_slots: graphics::CodeSlots::default(),
-            ring: GpuBuf::new(&m.dev, ATTR_RING_BYTES.next_multiple_of(2 << 20), false, false)?,
+            ring: GpuBuf::new(&m.dev, if gfx12 { GFX12_RING_BYTES } else { ATTR_RING_BYTES.next_multiple_of(2 << 20) }, false, false)?,
             label: GpuBuf::new(&m.dev, 4096, false, false)?,
             rts: Vec::new(),
             table: GpuBuf::new(&m.dev, 64 << 10, false, false)?,
@@ -543,6 +569,10 @@ fn shadow_state(m: &Mirror) -> Result<parking_lot::MutexGuard<'static, Option<Sh
 }
 
 static REPLACED: AtomicU64 = AtomicU64::new(0);
+
+pub fn gfx12_active() -> bool {
+    matches!(MIRROR.get(), Some(Some(m)) if m.dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12()))
+}
 
 fn replace_max() -> u64 {
     std::env::var("DS_NATIVE_GFX_REPLACE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
@@ -569,6 +599,25 @@ pub fn replace(d: DrawIn) -> bool {
         return false;
     }
     let t0 = Instant::now();
+    // GFX12 (main e289089a): only the synchronized colour verifier, which leaves the
+    // translated draw to run (and fails closed into a lost device).
+    if m.dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12()) {
+        return match gfx12_verify::run(m, &d) {
+            Ok(note) => {
+                crate::info!("native gfx verify: native run done ({note}); the translated draw runs next");
+                tally("GFX12 verify run");
+                false
+            }
+            Err(e) => {
+                tally(e.split(" (").next().unwrap_or(&e));
+                crate::info!("native gfx replace: translated instead: {e}");
+                if e.starts_with("STOP") {
+                    STOPPED.store(true, Relaxed);
+                }
+                crate::gpu::exec::DEVICE_LOST.load(Relaxed)
+            }
+        };
+    }
     match replace_run(m, &d) {
         Ok(note) if verify_pending() => {
             tally("verify run");
