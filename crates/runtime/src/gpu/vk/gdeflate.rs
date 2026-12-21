@@ -280,6 +280,7 @@ fn dispatch(tiles: &[&[u8]], out: &mut [u8], check: bool) -> Result<(), String> 
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
         )
         .map_err(|e| e.to_string())?;
+        crate::gpu::flipvk::raw("gdeflate", crate::gpu::flipvk::Hal::FILL);
         d.cmd_fill_buffer(cmd, scratch.buffer, 0, output_len as u64, 0);
         let barrier = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
@@ -306,6 +307,7 @@ fn dispatch(tiles: &[&[u8]], out: &mut [u8], check: bool) -> Result<(), String> 
             0,
             &(tiles.len() as u32).to_ne_bytes(),
         );
+        crate::gpu::flipvk::raw("gdeflate", crate::gpu::flipvk::Hal::DISPATCH);
         d.cmd_dispatch(cmd, tiles.len() as u32, 1, 1);
         let barrier = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER)
@@ -316,6 +318,7 @@ fn dispatch(tiles: &[&[u8]], out: &mut [u8], check: bool) -> Result<(), String> 
             cmd,
             &vk::DependencyInfo::default().memory_barriers(&barrier),
         );
+        crate::gpu::flipvk::raw("gdeflate", crate::gpu::flipvk::Hal::COPY);
         d.cmd_copy_buffer(
             cmd,
             scratch.buffer,

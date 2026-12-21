@@ -24,39 +24,57 @@ impl Cmd {
         G::barrier(self.0, src, dst, memory, images)
     }
     #[inline]
+    #[track_caller]
     pub fn copy_buffer(self, src: Buffer, dst: Buffer, regions: &[BufferCopy]) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::COPY);
         G::copy_buffer(self.0, src, dst, regions)
     }
     #[inline]
+    #[track_caller]
     pub fn fill_buffer(self, buf: Buffer, offset: u64, size: u64, value: u32) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::FILL);
         G::fill_buffer(self.0, buf, offset, size, value)
     }
     #[inline]
+    #[track_caller]
     pub fn update_buffer(self, buf: Buffer, offset: u64, data: &[u8]) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::FILL);
         G::update_buffer(self.0, buf, offset, data)
     }
     #[inline]
+    #[track_caller]
     pub fn copy_buffer_to_image(self, src: Buffer, dst: Image, layout: Layout, regions: &[BufferImageCopy]) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::COPY);
         G::copy_buffer_to_image(self.0, src, dst, layout, regions)
     }
     #[inline]
+    #[track_caller]
     pub fn copy_image_to_buffer(self, src: Image, layout: Layout, dst: Buffer, regions: &[BufferImageCopy]) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::COPY);
         G::copy_image_to_buffer(self.0, src, layout, dst, regions)
     }
     #[inline]
+    #[track_caller]
     pub fn copy_image(self, src: Image, src_layout: Layout, dst: Image, dst_layout: Layout, regions: &[ImageCopy]) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::COPY);
         G::copy_image(self.0, src, src_layout, dst, dst_layout, regions)
     }
     #[inline]
+    #[track_caller]
     pub fn blit_image(self, src: Image, src_layout: Layout, dst: Image, dst_layout: Layout, regions: &[ImageBlit], filter: Filter) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::COPY);
         G::blit_image(self.0, src, src_layout, dst, dst_layout, regions, filter)
     }
     #[inline]
+    #[track_caller]
     pub fn clear_color_image(self, image: Image, layout: Layout, value: ClearColor, ranges: &[Subresources]) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::CLEAR);
         G::clear_color_image(self.0, image, layout, value, ranges)
     }
     #[inline]
+    #[track_caller]
     pub fn clear_depth_stencil_image(self, image: Image, layout: Layout, depth: f32, stencil: u32, ranges: &[Subresources]) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::CLEAR);
         G::clear_depth_stencil_image(self.0, image, layout, depth, stencil, ranges)
     }
 
@@ -78,20 +96,31 @@ impl Cmd {
     }
 
     #[inline]
+    #[track_caller]
     pub fn dispatch(self, x: u32, y: u32, z: u32) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::DISPATCH);
         G::dispatch(self.0, x, y, z)
     }
     #[inline]
+    #[track_caller]
     pub fn dispatch_base(self, bx: u32, by: u32, bz: u32, x: u32, y: u32, z: u32) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::DISPATCH);
         G::dispatch_base(self.0, [bx, by, bz], [x, y, z])
     }
     #[inline]
+    #[track_caller]
     pub fn dispatch_indirect(self, buf: Buffer, offset: u64) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::DISPATCH);
         G::dispatch_indirect(self.0, buf, offset)
     }
 
     #[inline]
+    #[track_caller]
     pub fn begin_rendering(self, d: &RenderingDesc<ImageView>) {
+        // A load clear is a clear (`flipvk`).
+        if d.colors.iter().flatten().any(|c| c.load == LoadOp::Clear) || d.depth.as_ref().is_some_and(|z| z.load == LoadOp::Clear) {
+            crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::CLEAR);
+        }
         G::begin_rendering(self.0, d)
     }
     #[inline]
@@ -99,7 +128,9 @@ impl Cmd {
         G::end_rendering(self.0)
     }
     #[inline]
+    #[track_caller]
     pub fn clear_attachments(self, clears: &[ClearAttachment], rects: &[Rect]) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::CLEAR);
         G::clear_attachments(self.0, clears, rects)
     }
 
@@ -212,35 +243,51 @@ impl Cmd {
         G::bind_index_buffer(self.0, buf, offset, ty)
     }
     #[inline]
+    #[track_caller]
     pub fn draw(self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::DRAW);
         G::draw(self.0, vertices, instances, first_vertex, first_instance)
     }
     #[inline]
+    #[track_caller]
     pub fn draw_mesh_tasks(self, x: u32, y: u32, z: u32) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::DRAW);
         G::draw_mesh_tasks(self.0, x, y, z)
     }
     #[inline]
+    #[track_caller]
     pub fn draw_mesh_tasks_indirect(self, buf: Buffer, offset: u64, count: u32, stride: u32) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::DRAW);
         G::draw_mesh_tasks_indirect(self.0, buf, offset, count, stride)
     }
     #[inline]
+    #[track_caller]
     pub fn draw_indexed(self, indices: u32, instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::DRAW);
         G::draw_indexed(self.0, indices, instances, first_index, vertex_offset, first_instance)
     }
     #[inline]
+    #[track_caller]
     pub fn draw_indirect(self, buf: Buffer, offset: u64, count: u32, stride: u32) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::DRAW);
         G::draw_indirect(self.0, buf, offset, count, stride)
     }
     #[inline]
+    #[track_caller]
     pub fn draw_indexed_indirect(self, buf: Buffer, offset: u64, count: u32, stride: u32) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::DRAW);
         G::draw_indexed_indirect(self.0, buf, offset, count, stride)
     }
     #[inline]
+    #[track_caller]
     pub fn draw_indirect_count(self, buf: Buffer, offset: u64, count_buf: Buffer, count_offset: u64, max: u32, stride: u32) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::DRAW);
         G::draw_indirect_count(self.0, buf, offset, count_buf, count_offset, max, stride)
     }
     #[inline]
+    #[track_caller]
     pub fn draw_indexed_indirect_count(self, buf: Buffer, offset: u64, count_buf: Buffer, count_offset: u64, max: u32, stride: u32) {
+        crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::DRAW);
         G::draw_indexed_indirect_count(self.0, buf, offset, count_buf, count_offset, max, stride)
     }
 

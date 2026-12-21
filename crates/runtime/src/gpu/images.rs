@@ -16791,6 +16791,8 @@ impl Images {
 
     /// Reads mip 0 / layer 0 of a color image back (tightly packed texels).
     pub fn read_back(&mut self, image: hal::Image, format: hal::Format, width: u32, height: u32) -> Result<Vec<u8>, String> {
+        // (Screenshots, dumps and snapshots: not guest work. `flipvk`.)
+        let _excluded = super::flipvk::Excluded::begin();
         if texel_bytes(format) == 0 || is_compressed(format) || is_depth(format) {
             return Err(format!("read back of {format:?} unsupported"));
         }
