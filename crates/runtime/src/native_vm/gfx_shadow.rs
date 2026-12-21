@@ -355,7 +355,7 @@ pub fn early_view(why: &'static str, t: &crate::gpu::desc::Tsharp) -> bool {
 /// handback): its mean every 1000 replacements.
 /// CPU time of the replace route, by part: 0 the census of every draw, 1 a candidate that
 /// was replaced, 2 one that stayed translated (logged every 300 flips with the tally).
-static COST: [(AtomicU64, AtomicU64); 3] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 3];
+static COST: [(AtomicU64, AtomicU64); 4] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 4];
 
 pub fn note_cost(part: usize, t: Duration) {
     COST[part].0.fetch_add(1, Relaxed);
@@ -367,7 +367,7 @@ fn cost_line() -> String {
         let (n, ns) = (COST[i].0.load(Relaxed), COST[i].1.load(Relaxed));
         format!("{n} x {:.3} ms = {:.1} s", ns as f64 / n.max(1) as f64 / 1e6, ns as f64 / 1e9)
     };
-    format!("census {}; replaced {}; refused candidates {}", p(0), p(1), p(2))
+    format!("census {}; replaced {}; refused candidates {}; translated draw recording {}", p(0), p(1), p(2), p(3))
 }
 
 pub fn note_path(t: Duration, queued: bool, ok: bool) {
@@ -564,6 +564,7 @@ fn stage_host(m: &Mirror, s: &StageIn, regs: &[(u32, u32)]) -> Result<(aco::Lift
     }
     let key = h.finish();
     if let Some(v) = STAGES.lock().as_ref().and_then(|c| c.get(&key)) {
+        STAGE_HITS.fetch_add(1, Relaxed);
         return Ok(v.clone());
     }
     let v = stage_host_uncached(m, s, regs)?;
@@ -600,8 +601,92 @@ fn stage_host_uncached(m: &Mirror, s: &StageIn, regs: &[(u32, u32)]) -> Result<(
         };
         return Ok((p.program, None));
     }
+    // The descriptor class (not the snapshot's addresses) keys the preparation: draws that
+    // move their buffers reuse the program prepared for an earlier one.
+    let class_key = {
+        use std::hash::{Hash, Hasher};
+        let plan = rdna::reenc::GraphicsPlan::new(&s.words, s.launch).map_err(|e| e.0)?;
+        let class_snap = DescriptorSnapshots { buffers: &s.buffers, samplers: &s.samplers, images: &s.images, ..Default::default() };
+        let class = rdna::reenc::graphics_descriptor_class(&plan, &class_snap).map_err(|e| e.0)?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (Arc::as_ptr(&s.words) as usize, s.words.len(), s.launch.code_base, s.launch.rsrc1, s.launch.rsrc2, s.launch.wave, s.launch.stage as u8).hash(&mut h);
+        class.hash(&mut h);
+        let store_stage = match s.launch.stage {
+            GraphicsStage::Pixel => backend_amd::program::store::Stage::Pixel,
+            GraphicsStage::Primitive => backend_amd::program::store::Stage::Geometry,
+        };
+        let mut rh = std::collections::hash_map::DefaultHasher::new();
+        for &a in backend_amd::program::store::graphics_key_regs(store_stage) {
+            (a, read(a)).hash(&mut h);
+            (a, read(a)).hash(&mut rh);
+        }
+        if stage_profile() {
+            let mut ch = std::collections::hash_map::DefaultHasher::new();
+            class.hash(&mut ch);
+            let mut g = MISS_SHAPES.lock();
+            let v = g.get_or_insert_with(Default::default);
+            v[0].insert(s.launch.code_base);
+            v[1].insert(Arc::as_ptr(&s.words) as usize as u64);
+            v[2].insert(ch.finish());
+            v[3].insert(rh.finish());
+            v[4].insert(s.launch.rsrc1 as u64 | (s.launch.rsrc2 as u64) << 32);
+        }
+        h.finish()
+    };
+    if let Some(v) = CLASS_STAGES.lock().as_ref().and_then(|c| c.get(&class_key)) {
+        CLASS_HITS.fetch_add(1, Relaxed);
+        return Ok((v.clone(), None));
+    }
+    if stage_profile() {
+        let t0 = Instant::now();
+        let plan = rdna::reenc::GraphicsPlan::new(&s.words, s.launch).map_err(|e| e.0)?;
+        let t1 = Instant::now();
+        let snap2 = DescriptorSnapshots { buffers: &s.buffers, samplers: &s.samplers, images: &s.images, ..Default::default() };
+        let _ = rdna::reenc::prepare_graphics(&plan, Descriptors::Guest(snap2));
+        let t2 = Instant::now();
+        let p = graphics::prepare_cached(e2_prepare::program_store(), bridge, gfx, &s.words, s.launch, Descriptors::Guest(snap), read)?;
+        note_stage_profile([t1 - t0, t2 - t1, t2.elapsed()]);
+        CLASS_STAGES.lock().get_or_insert_with(Default::default).insert(class_key, p.program.clone());
+        return Ok((p.program, None));
+    }
     let p = graphics::prepare_cached(e2_prepare::program_store(), bridge, gfx, &s.words, s.launch, Descriptors::Guest(snap), read)?;
+    let mut g = CLASS_STAGES.lock();
+    let c = g.get_or_insert_with(Default::default);
+    if c.len() >= 4096 {
+        c.clear();
+    }
+    c.insert(class_key, p.program.clone());
     Ok((p.program, None))
+}
+
+/// Prepared plain GFX11 stages by code, launch, descriptor class and key registers.
+static CLASS_STAGES: Mutex<Option<std::collections::HashMap<u64, aco::Lifted>>> = Mutex::new(None);
+static CLASS_HITS: AtomicU64 = AtomicU64::new(0);
+/// (Profile: distinct code bases, word pointers, classes, key register sets and RSRC pairs
+/// among the class lookups.)
+static MISS_SHAPES: Mutex<Option<[std::collections::HashSet<u64>; 5]>> = Mutex::new(None);
+
+/// DS_NATIVE_GFX_STAGE_PROFILE=1: on stage-cache misses (no host image table), time the
+/// plan, the re-encoder preparation and the whole cached preparation separately.
+static STAGE_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn stage_profile() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GFX_STAGE_PROFILE").ok().as_deref() == Some("1"))
+}
+
+fn note_stage_profile(parts: [Duration; 3]) {
+    static SUM: Mutex<([Duration; 3], u64)> = Mutex::new(([Duration::ZERO; 3], 0));
+    let mut g = SUM.lock();
+    for (a, b) in g.0.iter_mut().zip(parts) {
+        *a += b;
+    }
+    g.1 += 1;
+    if g.1 % 256 == 0 {
+        let n = g.1 as f64;
+        let ms = |d: Duration| d.as_secs_f64() * 1e3 / n;
+        crate::info!("native gfx stage misses over {} (hits {}, class hits {}): plan {:.3} ms, re-encoder prepare {:.3} ms, cached preparation (plan, prepare, store) {:.3} ms; distinct code {:?}", g.1, STAGE_HITS.load(Relaxed), CLASS_HITS.load(Relaxed), ms(g.0[0]), ms(g.0[1]), ms(g.0[2]), MISS_SHAPES.lock().as_ref().map(|v| v.each_ref().map(|s| s.len())));
+    }
 }
 
 /// Runs one shadow draw; the line it logs says what happened.
@@ -1376,6 +1461,36 @@ impl<'a> DrawImages<'a> {
     }
 }
 
+/// Where encode_draw's time goes: colour import, table views (sampled and storage), depth
+/// import, IB (state and draw), logged every 4096 draws.
+fn note_programs(parts: [Duration; 4]) {
+    static SUM: Mutex<([Duration; 4], u64)> = Mutex::new(([Duration::ZERO; 4], 0));
+    let mut g = SUM.lock();
+    for (a, b) in g.0.iter_mut().zip(parts) {
+        *a += b;
+    }
+    g.1 += 1;
+    if g.1 % 4096 == 0 {
+        let n = g.1 as f64;
+        let ms = |d: Duration| d.as_secs_f64() * 1e3 / n;
+        crate::info!("native gfx programs over {} draws: ES stage {:.3} ms, PS stage {:.3} ms, shadow lock {:.3} ms, place {:.3} ms", g.1, ms(g.0[0]), ms(g.0[1]), ms(g.0[2]), ms(g.0[3]));
+    }
+}
+
+fn note_encode(parts: [Duration; 4]) {
+    static SUM: Mutex<([Duration; 4], u64)> = Mutex::new(([Duration::ZERO; 4], 0));
+    let mut g = SUM.lock();
+    for (a, b) in g.0.iter_mut().zip(parts) {
+        *a += b;
+    }
+    g.1 += 1;
+    if g.1 % 4096 == 0 {
+        let n = g.1 as f64;
+        let ms = |d: Duration| d.as_secs_f64() * 1e3 / n;
+        crate::info!("native gfx encode over {} draws: colour import {:.3} ms, table views {:.3} ms, depth import {:.3} ms, IB {:.3} ms", g.1, ms(g.0[0]), ms(g.0[1]), ms(g.0[2]), ms(g.0[3]));
+    }
+}
+
 fn encode_draw(m: &Mirror, sh: &Shadow, d: &DrawIn, lease: &DrawImages<'_>, table_at: u64, i: u32, format: crate::gpu::hal::Format, b: u64, es_p: &Program, ps_p: &Program) -> Result<(Arc<backend_amd::queue::ImportedBuf>, Vec<Arc<backend_amd::queue::ImportedBuf>>, Ib, u32), String> {
     use crate::gpu::hal;
     use std::os::fd::AsRawFd;
@@ -1390,18 +1505,23 @@ fn encode_draw(m: &Mirror, sh: &Shadow, d: &DrawIn, lease: &DrawImages<'_>, tabl
     if lease.backing.modifier() == Some(0) && lease.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
         return Err(format!("target {i}: linear row pitch {} for {w} x {b} B", lease.backing.row_pitch));
     }
+    let e0 = Instant::now();
     let buf = import_cached(m, lease.backing.id, lease.backing.fd.as_raw_fd())?;
     if lease.backing.offset >= buf.size || buf.va.checked_add(lease.backing.offset).is_none() {
         return Err("exported colour plane is outside imported allocation".into());
     }
+    let e1 = Instant::now();
     let mut sampled = table_views(m, sh, table_at, &d.sample_slots, &lease.sampled_backings, &lease.sampled_views)?;
     sampled.extend(table_views(m, sh, table_at, &d.storage_slots, &lease.storage_backings, &lease.storage_views)?);
     // Depth: RADV's OPAQUE_FD depth image, plain 64KB_Z_X (the BO's own tiling metadata
     // says so) with no stencil plane, at the guest's size.
+    let e2 = Instant::now();
     let depth_target = depth_import(m, d, lease.depth)?;
+    let e3 = Instant::now();
     let mut targets = [None; 8];
     targets[i as usize] = Some(ColorTarget { va: buf.va + lease.backing.offset, attrib3: host_attrib3 });
     let mut ib = build_depth(sh, d, es_p, ps_p, &targets, depth_target.as_ref().map(|(t, _)| t))?;
+    note_encode([e1 - e0, e2 - e1, e3 - e2, e3.elapsed()]);
     if let Some((t, zbuf)) = &depth_target {
         depth_fills(&mut ib, d, t, zbuf.size)?;
     }
@@ -1467,7 +1587,9 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let SingleTarget { i, base, span, format, b, .. } = single_target(d)?;
     let tp0 = Instant::now();
     let es = stage(m, &d.es, &d.regs)?;
+    let tq1 = Instant::now();
     let (ps, host) = stage_host(m, &d.ps, &d.regs)?;
+    let tq2 = Instant::now();
     if host.is_some() != d.ps.host_images || (host.is_some() && d.samples.len() + d.storage.len() != d.ps.images.iter().filter(|t| t.is_some()).count()) {
         return Err("host image table: views not prepared".into());
     }
@@ -1478,7 +1600,9 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     }
     let mut g = shadow_state(m)?;
     let sh = g.as_mut().unwrap();
+    let tq3 = Instant::now();
     let (es_p, ps_p) = place_host(sh, d, &es, &ps, host.map(|h| (h, sh.table.va)))?;
+    note_programs([tq1 - tp0, tq2 - tq1, tq3 - tq2, tq3.elapsed()]);
 
     // Hold the guest mapping stable through the native completion and external
     // acquire. A busy mapping or cache means this draw stays on Vulkan.

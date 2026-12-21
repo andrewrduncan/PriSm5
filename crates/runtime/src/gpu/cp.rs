@@ -8153,7 +8153,13 @@ impl Cp {
                 match args {
                     Some(_) if replaced => {}
                     Some(a) => {
+                        #[cfg(target_os = "linux")]
+                        let t_rec = std::time::Instant::now();
                         self.draw(a);
+                        #[cfg(target_os = "linux")]
+                        if super::native_gfx::on() {
+                            crate::native_vm::gfx_shadow::note_cost(3, t_rec.elapsed());
+                        }
                         #[cfg(target_os = "linux")]
                         if crate::native_vm::gfx_shadow::verify_pending() {
                             if let Some(e) = self.exec.as_mut() {
