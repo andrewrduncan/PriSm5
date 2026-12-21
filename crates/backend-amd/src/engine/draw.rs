@@ -6,13 +6,7 @@
 //! owns: the lifted ES (NGG primitive) and PS programs, their user data with the attribute ring,
 //! and the graphics preamble. One PM4 sequence per draw on the graphics lane.
 use super::*;
-use crate::pm4::gfx::{attr_ring_descriptor, preamble_gfx11, ATTR_RING_BYTES};
-
-/// The attribute ring's allocation. SPI_ATTRIBUTE_RING_SIZE (ATTR_RING_BYTES) is per shader
-/// engine, as RADV sizes it (attribute_ring_size_per_se * max_se): one SE's worth let the second
-/// SE's exports run past the buffer (VM fault in the guard gap, then a GFX ring timeout). Sized
-/// for up to 8 SEs, as the device's SE count is not queried here.
-pub(crate) const ATTR_RING_ALLOC: u64 = ATTR_RING_BYTES * 8;
+use crate::pm4::gfx::{attr_ring_bytes, attr_ring_descriptor, preamble_gfx11};
 use crate::pm4::reemit;
 use crate::program::graphics;
 use guest_gpu::ir::Draw;
@@ -25,6 +19,8 @@ pub(super) struct Gfx {
     ring: OnceLock<Result<GpuBuf, String>>,
     stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
     pub(super) draws: AtomicU64,
+    /// Draws whose PS reads its images through a host image table.
+    pub(super) table_draws: AtomicU64,
     /// Draw progress probe (DS_NATIVE_DRAW_PROBE=1): each draw's number written at its end.
     probe: OnceLock<Option<GpuBuf>>,
 }
@@ -69,6 +65,18 @@ struct Stage {
     va: u64,
     vgprs: u32,
     ring: Option<crate::program::AttributeRing>,
+    table: Option<PsTable>,
+}
+
+/// A PS reading its images through a host image table (views it cannot use in place).
+#[derive(Clone)]
+struct PsTable {
+    /// The table pointer's user SGPR pair and the host's user SGPR count.
+    user_sgpr: u16,
+    host_user: u16,
+    slots: usize,
+    /// (slot, guest T#, written) of each image.
+    views: Vec<(usize, [u32; 8], bool)>,
 }
 
 /// SH bank indices of the stage registers: (PGM_LO, RSRC1, USER_DATA_0).
@@ -130,7 +138,7 @@ impl NativeBackend {
         let ps_wave = if read(0x286D8) & 1 << 15 != 0 { 32 } else { 64 };
         let es = self.gfx_stage(GraphicsStage::Primitive, ES, gs_wave, &sh, &read).map_err(|e| format!("{at:#x}: ES: {e}"))?;
         let ps = self.gfx_stage(GraphicsStage::Pixel, PS, ps_wave, &sh, &read).map_err(|e| format!("{at:#x}: PS: {e}"))?;
-        let ring = self.graphics.ring.get_or_init(|| GpuBuf::new(&self.dev, ATTR_RING_ALLOC, false, false)).as_ref().map_err(|e| format!("attribute ring: {e}"))?;
+        let ring = self.graphics.ring.get_or_init(|| GpuBuf::new(&self.dev, attr_ring_bytes(self.dev.info.num_se), false, false)).as_ref().map_err(|e| format!("attribute ring: {e}"))?;
 
         let granule = |v: u32, wave: u8| (v.max(1) - 1) / if wave == 32 { 8 } else { 4 };
         let user_sgprs = |rsrc2: u32, n: u32| (rsrc2 & !(0x3e | 1 << 27)) | (n & 31) << 1 | (n >> 5 & 1) << 27;
@@ -142,12 +150,19 @@ impl NativeBackend {
         let (mut es_user, es_rsrc1, mut es_rsrc2) = stage_user(ES);
         if let Some(r) = es.1.ring {
             es_user.resize(r.user_sgpr as usize, 0);
-            let mut d = attr_ring_descriptor(ring.va, ATTR_RING_ALLOC as u32);
+            let mut d = attr_ring_descriptor(ring.va, attr_ring_bytes(self.dev.info.num_se) as u32);
             d[1] |= (r.param_exports * 16) << 16;
             es_user.extend_from_slice(&d);
             es_rsrc2 = user_sgprs(es_rsrc2, r.host_user_sgprs);
         }
-        let (ps_user, ps_rsrc1, ps_rsrc2) = stage_user(PS);
+        let (mut ps_user, ps_rsrc1, mut ps_rsrc2) = stage_user(PS);
+        if let Some(t) = &ps.1.table {
+            let (va, _) = self.table_for(&t.views, t.slots).map_err(|e| format!("{at:#x}: PS image table: {e}"))?;
+            ps_user.resize(t.user_sgpr as usize, 0);
+            ps_user.extend_from_slice(&[va as u32, (va >> 32) as u32]);
+            ps_rsrc2 = user_sgprs(ps_rsrc2, u32::from(t.host_user));
+            self.graphics.table_draws.fetch_add(1, Ordering::Relaxed);
+        }
 
         // DB_RENDER_CONTROL depth/stencil clear, copy or RESUMMARIZE: a depth-metadata pass. With no
         // native depth yet it has nothing to do (run with the bits stripped, title draw 13 with its
@@ -160,8 +175,14 @@ impl NativeBackend {
         // path proved, and its overlay: colour targets at their guest addresses with the guest
         // swizzle but no DCC/CMASK/FMASK, and no depth or stencil yet.
         report.admit(&s).map_err(|e| format!("{at:#x}: state: {e}"))?;
+        // Only the targets the PS really writes (R2 21:30: an export-free PS with CB_TARGET_MASK
+        // all ones over six aliased targets hung the GFX ring and forced a MODE2 reset).
+        let effective = effective_target_mask(read(0x28238), read(0x2823c), read(0x28714));
         let mut targets = [None; 8];
         for (i, t) in targets.iter_mut().enumerate() {
+            if (effective >> (4 * i)) & 15 == 0 {
+                continue;
+            }
             let r = 0x3c * i as u32;
             let info = read(0x28c70 + r);
             let base = (read(0x28c60 + r) as u64) << 8 | (read(0x28e40 + 4 * i as u32) as u64 & 0xff) << 40;
@@ -178,6 +199,7 @@ impl NativeBackend {
         let es_p = reemit::Program { va: es.1.va, rsrc1: (es_rsrc1 & !0x3f) | granule(es.1.vgprs, gs_wave), rsrc2: es_rsrc2, user: es_user };
         let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | granule(ps.1.vgprs, ps_wave), rsrc2: ps_rsrc2, user: ps_user };
         s.overlay(&es_p, &ps_p, &targets);
+        s.set(0x28238, &[effective]);
         if let Some(t) = depth_target(&read) {
             s.depth(&t);
         }
@@ -265,7 +287,10 @@ impl NativeBackend {
                 .collect();
             let extents = texture_extents(&images).map_err(|(i, why)| format!("T# {i} extent: {why} (hang guard)"))?;
             if let Some((a, n)) = outside_vm(&extents, |a, n| self.queues.vm().gpu_live(a, n)) {
-                return Err(format!("T# {a:#x}+{n:#x} is outside the live GPU VM (hang guard)"));
+                // (The words let MEM check the extent decode; the skip table strips hex words.)
+                let words = extents.iter().position(|e| *e == (a, n)).and_then(|k| images.iter().flatten().nth(k));
+                let words = words.map_or(String::new(), |w| w.iter().map(|w| format!(" {w:#010x}")).collect());
+                return Err(format!("T# {a:#x}+{n:#x} is outside the live GPU VM (hang guard):{words}"));
             }
         }
         let store_stage = match stage {
@@ -304,8 +329,28 @@ impl NativeBackend {
         let result = graphics::prepare_cached(&self.store, self.bridge, self.gfx, &words, launch, Descriptors::Guest(snap), read)
             .and_then(|p| {
                 let placed = self.place(&p.program, Access { reads: None, writes: None })?;
-                Ok(Stage { va: placed.va, vgprs: p.program.vgprs, ring: p.program.attribute_ring })
+                Ok(Stage { va: placed.va, vgprs: p.program.vgprs, ring: p.program.attribute_ring, table: None })
             });
+        // A PS whose views cannot be used in place reads them through a host image table:
+        // shadows for those, converted T#s for the rest (one PRIM_MASK system SGPR).
+        let result = match result {
+            Err(e) if matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && e.contains("nontrivial host image layout") => {
+                let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
+                let written: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
+                let views: Vec<(usize, [u32; 8], bool)> = images.iter().enumerate()
+                    .filter_map(|(i, w)| w.map(|w| (i, w, written[i]))).collect();
+                let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+                let proof = rdna::reenc::HostImageTableProof { resources: &is_image, writable_resources: &written, ps_system_sgprs: 1 };
+                graphics::prepare_host_images_cached(&self.store, self.bridge, self.gfx, &words, launch, snap, proof, read)
+                    .map_err(|t| format!("{e}; image table: {t}"))
+                    .and_then(|p| {
+                        let placed = self.place(&p.graphics.program, Access { reads: None, writes: None })?;
+                        let table = PsTable { user_sgpr: p.table_user_sgpr, host_user: p.host_user_sgprs, slots: p.table_slots, views };
+                        Ok(Stage { va: placed.va, vgprs: p.graphics.program.vgprs, ring: p.graphics.program.attribute_ring, table: Some(table) })
+                    })
+            }
+            r => r,
+        };
         let mut stages = self.graphics.stages.lock().unwrap();
         if stages.len() >= 8192 {
             stages.clear();
@@ -323,6 +368,14 @@ fn index_size(index_type: u32) -> Result<u32, String> {
         2 => Ok(1),
         t => Err(format!("index type {t}")),
     }
+}
+
+/// CB_TARGET_MASK as the hardware should see it: the guest's mask, limited to the channels the
+/// PS exports (CB_SHADER_MASK) and to the targets with an export format (SPI_SHADER_COL_FORMAT,
+/// 4 bits each; 0 = no export). Vulkan's Exec uses the same intersection (exec/draw.rs).
+fn effective_target_mask(target: u32, shader: u32, col_format: u32) -> u32 {
+    let formatted = (0..8).filter(|i| (col_format >> (4 * i)) & 15 != 0).fold(0, |m, i| m | 15 << (4 * i));
+    target & shader & formatted
 }
 
 /// The guest's colour target `n` (gfx10 registers) for MEM's footprint calculation.
@@ -345,8 +398,8 @@ fn color_regs(read: &dyn Fn(u32) -> u32, n: u32) -> crate::native_images::attach
 /// modes are undefined there), and colour memory is live in the VM: MEM's footprint when it can
 /// size the target, else its base page.
 fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) -> Option<String> {
-    let host = |sw: u32| rdna::reenc::host_swizzle_mode(rdna::reenc::NativeGfx::Gfx11, sw);
-    let mask = read(0x28238);
+    let host = |sw: u32| rdna::reenc::host_implements_swizzle_mode(rdna::reenc::NativeGfx::Gfx11, sw);
+    let mask = effective_target_mask(read(0x28238), read(0x2823c), read(0x28714));
     for n in 0..8 {
         let c = color_regs(read, n);
         if (mask >> (4 * n)) & 15 == 0 || (c.info >> 2) & 31 == 0 {
@@ -356,6 +409,8 @@ fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) ->
         if !host(sw) {
             return Some(format!("colour target {n} swizzle mode {sw} is not implemented on gfx11"));
         }
+        // Host-written in its own equation: later in-place reads of this surface match.
+        rdna::reenc::mark_host_tiled(c.base, sw);
         let spans: Vec<(u64, u64)> = match c.footprints(None) {
             Ok(r) => r.data.iter().chain(&r.metadata).map(|r| (r.start, r.end - r.start)).collect(),
             Err(_) => vec![(c.base, 4096)],
@@ -373,6 +428,11 @@ fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) ->
     }
     if z & 3 != 0 || stencil & 1 != 0 {
         let d = depth_regs(read);
+        for (bases, info, bound) in [(d.depth, z, z & 3 != 0), (d.stencil, stencil, stencil & 1 != 0)] {
+            if bound {
+                bases.iter().for_each(|&b| rdna::reenc::mark_host_tiled(b, (info >> 4) & 31));
+            }
+        }
         let spans: Vec<(u64, u64)> = match d.footprints(None) {
             Ok(r) => r.data.iter().chain(&r.metadata).map(|r| (r.start, r.end - r.start)).collect(),
             // (HTILE needs its allocation geometry: the plane bases' pages, then.)
@@ -459,17 +519,32 @@ mod target_tests {
     }
 
     #[test]
+    fn only_targets_the_ps_exports_to_are_enabled() {
+        // MEM's draw #73 / the evo MRT hang: TARGET_MASK all ones, PS exports nothing.
+        assert_eq!(effective_target_mask(0xffff_ffff, 0, 0), 0);
+        // One target exported (format 4 on MRT0), shader writes RGBA there.
+        assert_eq!(effective_target_mask(0xffff_ffff, 0xf, 4), 0xf);
+        // The guest's own mask still limits channels.
+        assert_eq!(effective_target_mask(0x3, 0xff, 0x44), 0x3);
+        // MRT1 exported but MRT0 not formatted.
+        assert_eq!(effective_target_mask(0xff, 0xff, 0x40), 0xf0);
+    }
+
+    #[test]
     fn a_target_in_a_mode_gfx11_lacks_or_outside_the_vm_is_refused() {
         let all = |_: u64, _: u64| true;
         // Target 0 bound, format 10 (8_8_8_8), base 0x1_0000_0000.
-        let bound = |sw: u32| vec![(0x28238, 0xf), (0x28c70, 10 << 2), (0x28c60, 0x0100_0000), (0x28ee0, sw << 14 | 1 << 24)];
+        let bound = |sw: u32| vec![(0x28238, 0xf), (0x2823c, 0xf), (0x28714, 4), (0x28c70, 10 << 2), (0x28c60, 0x0100_0000), (0x28ee0, sw << 14 | 1 << 24)];
         let ok = bound(27);
         assert_eq!(target_refusal(&regs(&ok), all), None);
         let standard = bound(9);
         assert!(target_refusal(&regs(&standard), all).unwrap().contains("swizzle mode 9"));
         // Masked off, a bad mode doesn't matter.
-        let masked = [(0x28238, 0xf0), (0x28c70, 10 << 2), (0x28ee0, 9 << 14)];
+        let masked = [(0x28238, 0xf0), (0x2823c, 0xff), (0x28714, 0x44), (0x28c70, 10 << 2), (0x28ee0, 9 << 14)];
         assert_eq!(target_refusal(&regs(&masked), all), None);
+        // Not exported by the PS (COL_FORMAT 0): not a bound target either.
+        let unexported = [(0x28238, 0xf), (0x2823c, 0xf), (0x28c70, 10 << 2), (0x28ee0, 9 << 14)];
+        assert_eq!(target_refusal(&regs(&unexported), all), None);
         // Not live: refused with the address.
         assert!(target_refusal(&regs(&ok), |_, _| false).unwrap().contains("0x100000000"));
         // Depth in SW5 (4KB_S) is refused; in SW24 (64KB_Z_X) admitted.
@@ -480,18 +555,5 @@ mod target_tests {
         let only_low = |a: u64, _: u64| a < 1 << 40;
         assert!(target_refusal(&regs(&depth), only_low).unwrap().contains("0x10100000000"));
         assert_eq!(target_refusal(&regs(&depth), all), None);
-    }
-}
-
-#[cfg(test)]
-mod attr_ring_tests {
-    use super::*;
-
-    #[test]
-    fn the_ring_covers_every_shader_engine() {
-        // Per-SE size times the most SEs a gfx11/gfx12 part has (6), and 64 KiB aligned.
-        assert!(ATTR_RING_ALLOC >= ATTR_RING_BYTES * 6);
-        assert_eq!(ATTR_RING_ALLOC % (1 << 16), 0);
-        assert!(ATTR_RING_ALLOC <= u32::MAX as u64);
     }
 }

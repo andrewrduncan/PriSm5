@@ -841,6 +841,18 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          }
          return (unsigned)regs.used_s.size();
       };
+      // From the top: a persistent pair there leaves the low globally unused registers to
+      // the per-MIMG descriptor octets (a pointer at the first unused pair can take the
+      // only octet dead at some MIMG).
+      auto unused_top = [&](unsigned count, unsigned align) {
+         for (unsigned s = ((unsigned)regs.used_s.size() - count) / align * align; s >= 32; s -= align) {
+            if (std::none_of(regs.used_s.begin()+s, regs.used_s.begin()+s+count, [](bool used){return used;})) {
+               std::fill(regs.used_s.begin()+s, regs.used_s.begin()+s+count, true);
+               return s;
+            }
+         }
+         return (unsigned)regs.used_s.size();
+      };
       unsigned limit = regs.used_s.size();
       bool has_interp = std::any_of(code.begin(), code.end(), [](const Line& l) { return l.mn.rfind("v_interp_",0)==0; });
       unsigned descriptor = unused(8, 4);
@@ -851,10 +863,10 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
          // descriptor may borrow registers dead at an individual MIMG.
          regs = graphics_registers(code, std::max(32u, host_user + (unsigned)system_count));
          descriptor = limit;
-         pointer = unused(2, 2);
+         pointer = unused_top(2, 2);
          if (pointer == limit) die("host image table requires unused scalar pointer registers");
          if (has_interp) {
-            interp_save = unused(2, 2);
+            interp_save = unused_top(2, 2);
             if (interp_save == limit) die("host image table requires unused interpolation save registers");
          }
       }
@@ -1194,7 +1206,8 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
    }
 
    unsigned image_temporary_base = UINT_MAX;
-   if (in.stage != LiftStage::Compute && gfx >= GFX11 &&
+   /* Compute too: the launch takes the lift's VGPR count, which covers the copies. */
+   if (gfx >= GFX11 &&
        std::any_of(code.begin(), code.end(), [&](const Line& line) {
           if (line.mn.rfind("image_", 0) != 0 || line.mn.rfind("image_bvh", 0) == 0 || line.ops.size() < 3)
              return false;

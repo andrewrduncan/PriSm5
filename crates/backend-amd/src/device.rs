@@ -49,6 +49,8 @@ pub struct Info {
     pub has_dedicated_vram: bool,
     pub compute_rings: u32,
     pub gfx_rings: u32,
+    /// drm_amdgpu_info_device.num_shader_engines (Mesa's max_se): per-SE rings scale with it.
+    pub num_se: u32,
     pub ib_start_alignment: u32,
     pub ib_size_alignment: u32,
     /// The DRM client id shared with RADV, when the kernel reports it.
@@ -205,6 +207,7 @@ fn query(drm: &Drm, dev: Dev, client: Option<u64>) -> Result<Info, String> {
         has_dedicated_vram: buf[34] & 1 == 0,
         compute_rings: comp.available_rings.count_ones(),
         gfx_rings: gfx.available_rings.count_ones(),
+        num_se: buf[5].max(1),
         ib_start_alignment: comp.ib_start_alignment.max(gfx.ib_start_alignment).max(256),
         ib_size_alignment: comp.ib_size_alignment.max(gfx.ib_size_alignment).max(4),
         client,

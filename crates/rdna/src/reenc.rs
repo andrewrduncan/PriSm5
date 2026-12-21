@@ -19,7 +19,7 @@ use crate::{bits, Enc, Ext, Inst, OP_LITERAL, OP_VCC_LO, OP_VGPR0};
 mod sampler;
 pub use sampler::{plain_sampler_uses, NativeGfx, SamplerUse};
 mod image;
-pub use image::{host_swizzle_mode, in_place_swizzle_mode, linear_image_uses, native_owned, set_native_owned, TsharpUse};
+pub use image::{gfx11_host_tsharp, in_place_view, host_implements_swizzle_mode, host_swizzle_mode, host_tiled, mark_host_tiled, linear_image_uses, native_owned, set_native_owned, TsharpUse};
 #[cfg(target_os = "linux")]
 mod llvm_listing;
 #[cfg(target_os = "linux")]
@@ -715,20 +715,26 @@ fn scalar_vsharp_shim(i: &Inst, mut free: u128, byte_stride: bool) -> Result<Vec
 /// `i`): saved to lanes 0..8 of `vgpr` before and restored right after the rewritten
 /// instruction. The block avoids `reserved` and every SGPR in `avoid` (what `i` reads).
 fn with_borrowed_block(i: &Inst, reserved: u128, avoid: &[(u16, u16)], vgpr: u16, shim: impl FnOnce(u128) -> Result<Vec<u32>, Refusal>) -> Result<Vec<u32>, Refusal> {
+    with_borrowed(i, reserved, avoid, vgpr, 8, shim)
+}
+
+/// `with_borrowed_block` for `count` (8 or 16) SGPRs, aligned to 8, saved in lanes 0..count.
+fn with_borrowed(i: &Inst, reserved: u128, avoid: &[(u16, u16)], vgpr: u16, count: u16, shim: impl FnOnce(u128) -> Result<Vec<u32>, Refusal>) -> Result<Vec<u32>, Refusal> {
     use crate::asm::{Asm, Mods, Src::{I, S, V}};
     if vgpr >= 256 {
         return Err(Refusal(format!("{:#x}: no VGPR to save scalar registers for a descriptor shim", i.pc)));
     }
-    let block = (0..=OP_VCC_LO - 8).step_by(8).find(|&b| {
-        (0xffu128 << b) & reserved == 0 && avoid.iter().all(|&(start, n)| !(start < b + 8 && b < start + n))
+    let mask = (1u128 << count) - 1;
+    let block = (0..=OP_VCC_LO - count).step_by(8).find(|&b| {
+        (mask << b) & reserved == 0 && avoid.iter().all(|&(start, n)| !(start < b + count && b < start + n))
     }).ok_or_else(|| Refusal(format!("{:#x}: no scalar block to borrow for a descriptor shim", i.pc)))?;
-    let body = shim(0xffu128 << block)?;
+    let body = shim(mask << block)?;
     let mut save = Asm::new();
-    for k in 0..8 {
+    for k in 0..count {
         save.vop3("v_writelane_b32", vgpr, &[S(block + k), I(k as i32)], Mods::default());
     }
     let mut restore = Asm::new();
-    for k in 0..8 {
+    for k in 0..count {
         restore.vop3("v_readlane_b32", block + k, &[V(vgpr), I(k as i32)], Mods::default());
     }
     let mut out = save.words();
@@ -1164,15 +1170,29 @@ pub fn common_subset_with_image_uses(
             continue;
         }
         if let Some(&use_info) = sampler_uses.get(&i.pc) {
-            let rewritten = match sampler::sampler_shim(i, &raw, use_info, scratch[&i.pc] & !reserved_sgprs) {
+            // A host-table MIMG also needs a dead T# octet at s32 or above for ACO's table
+            // load: keep one away from the S# shim, or borrow 16 (the shim takes the low 8).
+            let mut free = scratch[&i.pc] & !reserved_sgprs;
+            let table_octet = opts.host_image_table && i.enc == Enc::Mimg;
+            if table_octet {
+                match (32..=98u16).step_by(4).find(|&s| (free >> s) & 255 == 255) {
+                    Some(s) => free &= !(0xffu128 << s),
+                    None => free = 0,
+                }
+            }
+            let borrow = |i: &Inst| if table_octet {
+                with_borrowed(i, reserved_sgprs | ((1u128 << 32) - 1), &mimg_sgprs(i), top + 4, 16, |block| sampler::sampler_shim(i, &raw, use_info, 0xffu128 << block.trailing_zeros()))
+            } else {
+                with_borrowed_block(i, reserved_sgprs, &mimg_sgprs(i), top + 4, |free| sampler::sampler_shim(i, &raw, use_info, free))
+            };
+            let rewritten = match sampler::sampler_shim(i, &raw, use_info, free) {
                 Ok(mut rewritten) => {
                     let (copy, reused) = reuse_descriptor_copy(&mut rewritten, i, previous, entries.contains(&i.pc));
                     last_copy = Some(copy);
                     st.descriptor_reuses += reused as u32;
                     rewritten
                 }
-                Err(e) if e.0.contains("no scalar scratch registers") => with_borrowed_block(i, reserved_sgprs, &mimg_sgprs(i), top + 4,
-                    |free| sampler::sampler_shim(i, &raw, use_info, free))?,
+                Err(e) if e.0.contains("no scalar scratch registers") => borrow(i)?,
                 Err(e) => return Err(e),
             };
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("S# shim decode: {}", e.0)))?.len() as u32;
