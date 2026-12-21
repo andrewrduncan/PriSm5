@@ -129,7 +129,8 @@ fn direct_plan(stage: &StageIn, slots: usize) -> Result<Vec<usize>, String> {
     }
     let code = rdna::decode_words(&stage.words).map_err(|e| e.0)?;
     if rdna::translate::writes_memory(&code) || code.iter().any(|inst| match inst.enc {
-        Enc::Mubuf | Enc::Mtbuf => !resources.inst_res.contains_key(&inst.pc),
+        Enc::Mubuf => inst.w0 & (1 << 16) != 0 || !resources.inst_res.contains_key(&inst.pc),
+        Enc::Mtbuf => !resources.inst_res.contains_key(&inst.pc),
         Enc::Smem => !inst.base_name().is_some_and(|name| name.starts_with("s_buffer_load_dword"))
             || !resources.inst_res.contains_key(&inst.pc),
         Enc::Flat | Enc::Global | Enc::Scratch | Enc::Mimg | Enc::Ds => true,
@@ -186,11 +187,29 @@ fn target_dimensions(d: &DrawIn) -> Option<(u32, u32)> {
     (base != 0 && dims >> 28 == 0 && width % 32 == 0).then_some((width, height))
 }
 
+fn supported_launch_mode(rsrc1: u32, primitive: bool) -> bool {
+    // The lift and preallocated PM4 fix the FP mode to the currently proved
+    // rounding/denorm class. The other flags must match its DX10 clamp and
+    // ordered memory semantics. SGPR and VGPR allocations are compiler inputs,
+    // and the primitive ABI requires the vertex/component VGPR inputs.
+    let float_mode = (rsrc1 >> 12) & 0xff;
+    let component_inputs = (rsrc1 >> 29) & 3;
+    let allowed = 0x3ff | (0xff << 12) | (1 << 21) | (1 << 25)
+        | if primitive { 3 << 29 } else { 0 };
+    float_mode == 0xc0 && rsrc1 & ((1 << 21) | (1 << 25)) == (1 << 21) | (1 << 25)
+        && rsrc1 & !allowed == 0 && (!primitive || component_inputs == 3)
+}
+
+fn supported_primitive(d: &DrawIn) -> bool {
+    let primitive = d.regs.iter().find(|r| r.0 == 0x30908).map_or(0, |r| r.1 & 0x3f);
+    matches!((d.count, primitive), (6, 4) | (4, 6))
+}
+
 fn program_class(d: &DrawIn) -> bool {
     target_dimensions(d).is_some() && !d.depth && d.index.is_none() && d.instances == 1
-        && d.es.color_only && d.ps.color_only && matches!(d.count, 4 | 6)
-        && d.es.launch.rsrc1 & !0x3f == 0x622c_0080 && d.es.launch.rsrc2 == 0x0003_0010
-        && d.ps.launch.rsrc1 & !0x3f == 0x022c_0000 && d.ps.launch.rsrc2 == 8
+        && d.es.color_only && d.ps.color_only && supported_primitive(d)
+        && supported_launch_mode(d.es.launch.rsrc1, true) && d.es.launch.rsrc2 == 0x0003_0010
+        && supported_launch_mode(d.ps.launch.rsrc1, false) && d.ps.launch.rsrc2 == 8
         && d.es.launch.wave == 64 && d.ps.launch.wave == 64
 }
 
@@ -517,10 +536,9 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     };
     let attrib3 = d.regs.iter().find(|r| r.0 == 0x28ee0).map_or(0, |r| r.1);
     let (h, w) = ((dims & 0x3fff) + 1, ((dims >> 14) & 0x3fff) + 1);
-    let primitive = d.regs.iter().find(|r| r.0 == 0x30908).map_or(0, |r| r.1 & 0x3f);
     let program_cert = program_cert_candidate(d);
     if program_cert_enabled() && !program_cert { return Err("GFX12 draw is outside the structural certificate class".into()); }
-    let primitive_supported = matches!((d.count, primitive), (6, 4) | (4, 6));
+    let primitive_supported = supported_primitive(d);
     if m.dev.info.device_id != 0x7550 || d.index.is_some() || d.instances != 1 || d.depth
         || !primitive_supported
         || info != 0x0004_0730 || (!program_cert && (w, h) != (1920, 540)) || base == 0
@@ -973,6 +991,9 @@ mod tests {
         assert!(normalize_direct_buffers(&es, &order, 6).is_err());
         es.user[3] ^= 1 << 23;
         es.buffers[0].as_mut().unwrap()[3] ^= 1 << 23;
+        es.user[2] = 3073;
+        es.buffers[0].as_mut().unwrap()[2] = 3073;
+        assert_ne!(normalize_direct_buffers(&es, &order, 6).unwrap(), class);
         es.user[2] = 5;
         es.buffers[0].as_mut().unwrap()[2] = 5;
         assert!(normalize_direct_buffers(&es, &order, 6).is_err());
