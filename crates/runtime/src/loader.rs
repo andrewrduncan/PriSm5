@@ -531,15 +531,23 @@ pub fn rebind(new: &LoadedModule) -> usize {
 /// Stores a u64 at `slot`, lending write access to its page(s) when they lack it.
 fn write_slot(slot: u64, value: u64) {
     let (lo, hi) = (mem::align_down(slot, PAGE), mem::align_up(slot + 8, PAGE));
-    let mut st = mem::lock_image_mapping_write(&[(lo, hi - lo)]);
-    let prot = st.find(slot).filter(|v| v.kind != VmaKind::Reserved).map(|v| v.prot).unwrap_or(mem::PROT_CPU_READ | mem::PROT_CPU_WRITE);
-    let lend = prot & mem::PROT_CPU_WRITE == 0;
-    if lend {
-        let _ = st.protect(lo, hi, prot | mem::PROT_CPU_WRITE);
-    }
+    let lent = if mem::prot_at(slot).is_some_and(|prot| prot & mem::PROT_CPU_WRITE == 0) {
+        let mut st = mem::lock_image_mapping_write(&[(lo, hi - lo)]);
+        let prot = st.find(slot).filter(|v| v.kind != VmaKind::Reserved).map(|v| v.prot);
+        if let Some(prot) = prot.filter(|prot| prot & mem::PROT_CPU_WRITE == 0) {
+            let _ = st.protect(lo, hi, prot | mem::PROT_CPU_WRITE);
+            Some((prot, mem::repage_seq()))
+        } else { None }
+    } else { None };
+    // A guest store can fault and wait for GPU writeback, whose completion
+    // takes MEM. Both protection changes exclude image tickets separately.
     unsafe { std::ptr::write_unaligned(slot as *mut u64, value) };
-    if lend {
-        let _ = st.protect(lo, hi, prot);
+    if let Some((prot, repage)) = lent {
+        let mut st = mem::lock_image_mapping_write(&[(lo, hi - lo)]);
+        if !mem::repaged_since(lo, hi, repage) && st.find(slot).is_some()
+            && st.vmas_over(lo, hi).all(|v| v.kind != VmaKind::Reserved && v.prot == (prot | mem::PROT_CPU_WRITE)) {
+            let _ = st.protect(lo, hi, prot);
+        }
     }
 }
 
