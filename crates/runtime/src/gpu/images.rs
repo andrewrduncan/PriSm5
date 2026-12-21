@@ -19015,7 +19015,7 @@ mod export_lease_tests {
         assert!(native_image_ranges_conflict(&[(first.base + span - crate::mem::PAGE, crate::mem::PAGE)]));
         assert!(native_image_ranges_conflict(&[(second.base + span - crate::mem::PAGE, crate::mem::PAGE)]));
         assert!(!native_image_ranges_conflict(&[(other.base, span)]));
-        let unknown_key = ImageKey { base: other.base, format: hal::Format::R32G32B32_SFLOAT, ..a };
+        let unknown_key = ImageKey { base: other.base, format: hal::Format::UNDEFINED, ..a };
         assert!(key_span_bound(&unknown_key, None).is_none());
         assert!(key_range_reserved(&unknown_key, 0), "unknown range must defer");
         assert!(!key_range_reserved_for(&unknown_key, 0, false), "unrelated unknown range alone does not prove a fatal conflict");
