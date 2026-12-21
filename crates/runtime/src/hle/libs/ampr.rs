@@ -1431,8 +1431,11 @@ mod amm_record_tests {
         assert!(!prt_unbacked(&table, va, 2 * PAGE));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "isolated CPU guest mapping fixture"]
     fn prt_allocate_keeps_reservation_until_backed() {
+        mem::reserve_guest_range().unwrap();
         let mut a = Amm { base: 0, pool: Default::default(), owned: Default::default() };
         let va = {
             let mut m = MEM.lock();
