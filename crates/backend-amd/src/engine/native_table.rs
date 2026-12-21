@@ -73,7 +73,7 @@ fn storage_key(mut words: [u32; 8]) -> [u32; 8] {
 /// view fields: mip window, array window, MIN_LOD).
 fn view_descriptor(mut d: [u32; 8], words: &[u32; 8]) -> [u32; 8] {
     d[3] = (d[3] & !0x000f_f000) | (words[3] & 0x000f_f000);
-    if d[3] >> 28 == 13 {
+    if matches!(d[3] >> 28, 11 | 13) {
         d[4] = words[4] & 0x1fff_1fff;
     }
     let min_lod = (words[1] >> 8) & 4095;
