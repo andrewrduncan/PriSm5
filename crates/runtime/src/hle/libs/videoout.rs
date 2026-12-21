@@ -491,8 +491,11 @@ fn vblank_thread() {
         }
         if let Some((n, ticket)) = flipped {
             if crate::gpu::flipvk::log_every() {
-                let address = show.as_ref().map(|buffer| buffer.addr);
-                crate::info!("flipvk shown: flip {n}, videoout ticket {ticket}, buffer {address:#x?}");
+                if let Some(buffer) = show.as_ref() {
+                    crate::info!("flipvk shown: flip {n}, videoout ticket {ticket}, buffer {:#x}", buffer.addr);
+                } else {
+                    crate::info!("flipvk shown: flip {n}, videoout ticket {ticket}, buffer none");
+                }
             }
             crate::framecap::shown(now);
             crate::gpu::timeline::flipped(n as u64);
