@@ -7520,6 +7520,9 @@ impl Export {
         if super::homes::any() || super::resident::mirror_mode() {
             return Err("program buffer mirror became active".into());
         }
+        if lease::planes_conflict(reads) || lease::buffer_writes_conflict(reads) {
+            return Err("program buffer read overlaps reserved native image range".into());
+        }
         for &(base, span) in reads {
             let end = base.checked_add(span).ok_or("program buffer range overflow")?;
             if span == 0 || !im.meta_reach(base, end, false).is_empty() {
@@ -14780,6 +14783,8 @@ impl Images {
     fn target_lookup(&mut self, s: &Surface, mode: LookupMode) -> Result<Target, String> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ImageLookup);
         if mode == LookupMode::Dry {
+            #[cfg(target_os = "linux")]
+            if reserved_surface(s) { return Err("dry target conflicts with native image reservation".into()); }
             let (key, existing) = self.existing_surface_key(s);
             if existing != Some(key) { return Err("dry target lookup needs image creation or alias".into()); }
             if s.meta != 0 || s.cmask || s.stencil_base != 0 || s.mip != 0 || s.slice != 0 || is_depth(s.format) {

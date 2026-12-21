@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 static PENDING: Mutex<Option<Verify>> = Mutex::new(None);
 static NEXT_DUMP: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
+static PROGRAM_CHECK_NS: AtomicU64 = AtomicU64::new(0);
+static PROGRAM_CHECKS: AtomicU64 = AtomicU64::new(0);
 static VERIFIED: Mutex<Option<std::collections::HashMap<(u64, u64, u64), u32>>> = Mutex::new(None);
 static CLEAN_PAIRS: Mutex<Option<std::collections::HashMap<CodePair, PairVerification>>> = Mutex::new(None);
 
@@ -441,6 +443,8 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         }
     };
     let program_cert = program_cert_enabled();
+    let mut precondition_ns = 0u64;
+    let first_check = program_cert.then(Instant::now);
     if program_cert && (!program_cert_candidate(d) || !replacement || verify_n() != 1 || reverify_every() != 8 || !verify_fill()) {
         return Err("GFX12 program certification requires first and 1-in-8 sampled verification".into());
     }
@@ -459,9 +463,12 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
             }
         }
     }
+    if let Some(start) = first_check { precondition_ns += start.elapsed().as_nanos() as u64; }
     let prepared_programs = if program_cert { Some((stage(m, &d.es, &d.regs)?, stage(m, &d.ps, &d.regs)?)) } else { None };
+    let key_check = program_cert.then(Instant::now);
     let pair = if let Some((es, ps)) = &prepared_programs { Some(program_pair(d, es, ps, optimal)?) }
         else { replacement.then(|| CodePair::new(d, optimal)) };
+    if let Some(start) = key_check { precondition_ns += start.elapsed().as_nanos() as u64; }
     let root = if let Some(pair) = &pair {
         // A live replacement is certified by K successful comparisons of
         // this exact draw in this process. A sentinel comparison is followed
@@ -532,6 +539,7 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         if target_base != base || span < expected_span || mapping.phys_run(base, span).is_none() {
             return Err("guest colour target span is not mapped".into());
         }
+        let mapping_check = program_cert.then(Instant::now);
         let program_reads = if program_cert { Some(check_program_buffer_mappings(d, target, &mapping)?) } else { None };
         if replacement {
             // The graphics census caches code by address. A replacement must still
@@ -551,6 +559,7 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
                 }
             }
         }
+        if let Some(start) = mapping_check { precondition_ns += start.elapsed().as_nanos() as u64; }
         Ok((g, es_p, ps_p, mapping, program_reads))
     })();
     let (mut g, es_p, ps_p, mapping, program_reads) = match prepared {
@@ -572,7 +581,11 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         }
     };
     let prepared = (|| -> Result<_, String> {
-        if let Some(reads) = &program_reads { lease.program_buffer_reads_current(reads)?; }
+        if let Some(reads) = &program_reads {
+            let start = Instant::now();
+            lease.program_buffer_reads_current(reads)?;
+            precondition_ns += start.elapsed().as_nanos() as u64;
+        }
         if expected_backing.is_some_and(|id| id != lease.backing.id) {
             return Err("GFX12 same-draw colour backing changed".into());
         }
@@ -602,7 +615,16 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         }
         let state = preallocated_state(&d.regs, ColorTarget { va: buf.va, width: w, height: h, layout },
             &es_p, &ps_p, es.code.len() as u32 * 4, ps.code.len() as u32 * 4, d.count)?;
-        if program_cert { check_program_state(pair.as_ref().ok_or("GFX12 program certificate missing")?, &state)?; }
+        if program_cert {
+            let start = Instant::now();
+            check_program_state(pair.as_ref().ok_or("GFX12 program certificate missing")?, &state)?;
+            precondition_ns += start.elapsed().as_nanos() as u64;
+            let total = PROGRAM_CHECK_NS.fetch_add(precondition_ns, Relaxed) + precondition_ns;
+            let checks = PROGRAM_CHECKS.fetch_add(1, Relaxed) + 1;
+            if checks == 1 || checks % 64 == 0 {
+                crate::info!("native gfx program preconditions: {checks} admitted, mean {:.1} us, latest {:.1} us", total as f64 / checks as f64 / 1e3, precondition_ns as f64 / 1e3);
+            }
+        }
         let mut ib = Ib::new(true);
         preamble_gfx12(&mut ib, sh.code.va, sh.code.va + 0x20000, sh.ring.va);
         ib.acquire_cache(backend_amd::pm4::CacheInvalidate {
