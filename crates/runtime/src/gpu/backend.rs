@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use super::{dmempool, exec, present};
 
 pub(super) mod immediate;
+mod raw_writes;
+#[cfg(target_os = "linux")]
+pub(crate) mod composite;
 #[cfg(target_os = "linux")]
 pub(crate) mod native;
 
@@ -27,6 +30,15 @@ pub struct VulkanBackend {
 impl VulkanBackend {
     const fn new() -> Self {
         Self { caps: OnceLock::new(), sink: RwLock::new(None), queues: OnceLock::new() }
+    }
+
+    fn wait_raw_writes(&self, q: QueueId, ranges: Option<&[(u64, u64)]>) -> bool {
+        let pending = raw_writes::pending(ranges);
+        if !pending.tickets().is_empty() {
+            self.queue(q).lock().flush_work_queue();
+            return raw_writes::wait_recording(&pending);
+        }
+        true
     }
 
     fn queue(&self, id: QueueId) -> Arc<Mutex<super::cp::Cp>> {
@@ -135,8 +147,14 @@ impl Backend for VulkanBackend {
         super::fe2::host_write_end(range.start, range.size);
     }
 
-    fn gpu_wrote(&self, _range: GuestRange, _by: &TicketSet) {
-        panic!("cross-backend GPU writes require same-VA Vulkan mode");
+    fn gpu_wrote(&self, ranges: &[GuestRange], source: &'static dyn Backend, by: &TicketSet) -> TicketSet {
+        let mut writes = super::ranges::Ranges::new();
+        for r in ranges {
+            assert!(r.size == 0 || super::cp::valid(r.start, r.size), "invalid native raw write");
+            writes.insert(r.start, r.size);
+        }
+        if writes.is_empty() { return by.clone(); }
+        raw_writes::register(writes, source, by)
     }
 
     fn begin_submission(&self, q: QueueId, index: u64, submitted_at: Instant) {
@@ -145,23 +163,48 @@ impl Backend for VulkanBackend {
 
     fn submit(&self, q: QueueId, list: WorkList) -> Ticket {
         let sink = self.sink.read().unwrap().clone().expect("work-list submission requires a completion sink");
+        // Vulkan may cache resources whose access set is not known from the
+        // WorkList alone. Wait before any lookup, with the recorder flushed
+        // and its lock released (ARCH-SPEC §15 F14/F18).
+        if raw_writes::any_pending() {
+            let ranges = raw_writes::list_ranges(&list);
+            if !self.wait_raw_writes(q, ranges.as_deref()) {
+                return Ticket { queue: q, seq: exec::completed_seq() };
+            }
+        }
         let seq = self.queue(q).lock().execute_work_list(q, list, &sink);
         Ticket { queue: q, seq }
     }
 
     fn satisfied(&self, q: QueueId, cond: &WaitCond) -> bool {
+        if cond.at.compares_memory() {
+            let size = if cond.at.wide { 8 } else { 4 };
+            if !raw_writes::pending(Some(&[(cond.at.address, size)])).tickets().is_empty() {
+                self.queue(q).lock().flush_work_queue();
+                return false;
+            }
+        }
         self.queue(q).lock().work_wait_satisfied(cond)
     }
 
     fn pending_writer(&self, range: GuestRange) -> Option<TicketSet> {
-        let seq = exec::pending_writes(range.start, range.size)?;
-        let mut tickets = TicketSet::default();
-        tickets.insert(Ticket::global(seq));
-        Some(tickets)
+        let mut tickets = raw_writes::pending(Some(&[(range.start, range.size)]));
+        if let Some(seq) = exec::pending_writes(range.start, range.size) {
+            tickets.insert(Ticket::global(seq));
+        }
+        (!tickets.tickets().is_empty()).then_some(tickets)
     }
 
     fn make_current(&self, q: QueueId, range: GuestRange, commands: bool) {
         if range.size == 0 || !super::cp::valid(range.start, range.size) { return; }
+        if !self.wait_raw_writes(q, Some(&[(range.start, range.size)])) { return; }
+        // In mixed mode guest memory, not a Vulkan mirror, is the native
+        // segment's address space. Release held dirty words before native
+        // reads or partial stores, including FE4 and resident mirrors.
+        if native() {
+            super::fe2::c4_release_reads(&[(range.start, range.size)]);
+            super::resident::release_range(range.start, range.size);
+        }
         // (As `Cp::before_fetch`: no home is made over pages that hold commands.)
         if commands { super::homes::note_cp_code(range.start, range.size); }
         if super::homes::any_stale(&[(range.start, range.size)]) {
@@ -170,10 +213,12 @@ impl Backend for VulkanBackend {
     }
 
     fn done(&self, t: Ticket) -> bool {
+        if t.queue.is_raw_receipt() { return raw_writes::done(t); }
         exec::completed_seq() >= t.seq || exec::DEVICE_LOST.load(Ordering::Acquire)
     }
 
     fn wait(&self, t: Ticket, timeout: Duration) -> WaitResult {
+        if t.queue.is_raw_receipt() { return raw_writes::wait(t, timeout); }
         if exec::DEVICE_LOST.load(Ordering::Acquire) { return WaitResult::Failed; }
         let done = exec::wait_done_for(t.seq, timeout);
         if exec::DEVICE_LOST.load(Ordering::Acquire) { WaitResult::Failed }
@@ -196,5 +241,8 @@ impl Backend for VulkanBackend {
         exec::DEVICE_LOST.load(Ordering::Acquire).then(|| LostInfo { reason: "Vulkan device lost".into() })
     }
 
-    fn status(&self, out: &mut String) { out.push_str(&exec::status()); }
+    fn status(&self, out: &mut String) {
+        out.push_str(&exec::status());
+        raw_writes::status(out);
+    }
 }

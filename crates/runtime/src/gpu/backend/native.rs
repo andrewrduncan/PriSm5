@@ -65,6 +65,24 @@ impl NativeHost for Host {
         })
     }
 
+    fn read_with(&self, f: &mut dyn FnMut(&dyn Fn(u64) -> Option<u32>)) {
+        let mut f = Some(f);
+        let ran = guarded(|table| {
+            let read = |va: u64| -> Option<u32> {
+                // SAFETY: an aligned dword in a CPU-readable guest mapping, kept by the table's lock.
+                (va % 4 == 0 && covered(table, va, 4)).then(|| unsafe { std::ptr::read_volatile(va as *const u32) })
+            };
+            (f.take().unwrap())(&read);
+            Some(())
+        });
+        if ran.is_none() {
+            // (The table stayed busy: every read fails.)
+            if let Some(f) = f {
+                f(&|_| None);
+            }
+        }
+    }
+
     fn program(&self, code_base: u64) -> Option<Arc<[u32]>> {
         if code_base % 4 != 0 {
             return None;
@@ -96,6 +114,25 @@ impl NativeHost for Host {
                 }
             }
         })
+    }
+
+    fn program_matches(&self, code_base: u64, expected: &[u32]) -> bool {
+        if code_base % 4 != 0 || expected.is_empty() {
+            return false;
+        }
+        let bytes = expected.len() as u64 * 4;
+        let size = crate::hle::libs::agc::shader_code_size(code_base).map(|s| s as u64 & !3);
+        let exact_extent = match size {
+            Some(n) => n == bytes && n <= 16 * PROGRAM_MAX,
+            None => bytes <= PROGRAM_MAX && expected.last() == Some(&ENDPGM)
+                && !expected[..expected.len() - 1].contains(&ENDPGM),
+        };
+        exact_extent && guarded(|table| {
+            Some(covered(table, code_base, bytes) && expected.iter().enumerate().all(|(i, &word)| {
+                // SAFETY: the exact extent is CPU-readable under this mapping guard.
+                unsafe { std::ptr::read_volatile((code_base + 4 * i as u64) as *const u32) == word }
+            }))
+        }).unwrap_or(false)
     }
 
     fn present(&self, flip: &FlipItem) -> PresentResult {
@@ -198,6 +235,17 @@ pub fn select(request: Option<&str>) {
     if want == "vulkan" {
         return;
     }
+    // `DS_NATIVE_STAGES=none|compute`: native beside Vulkan's list consumer (M7a, `composite`);
+    // unset: the whole process native (M7).
+    let stages = match std::env::var("DS_NATIVE_STAGES").ok().as_deref() {
+        None | Some("") => None,
+        Some("none") => Some(super::composite::Stages::None),
+        Some("compute") => Some(super::composite::Stages::Compute),
+        Some(v) => {
+            eprintln!("invalid DS_NATIVE_STAGES={v}, expected none or compute");
+            std::process::exit(3);
+        }
+    };
     let title = crate::hle::libs::savedata::title_id();
     if want == "auto" {
         if let Some(why) = refused_before(&title) {
@@ -229,11 +277,14 @@ pub fn select(request: Option<&str>) {
                 n += 1;
             }
         }
-        super::install(backend);
+        match stages {
+            None => super::install(backend),
+            Some(stages) => super::install(Box::leak(Box::new(super::composite::Composite::new(backend, super::vulkan(), stages)))),
+        }
         n
     };
     let mut s = String::new();
-    backend.describe(&mut s);
+    super::active().describe(&mut s);
     crate::info!("{} ({n} existing mappings mapped)", s.trim_end());
 }
 
