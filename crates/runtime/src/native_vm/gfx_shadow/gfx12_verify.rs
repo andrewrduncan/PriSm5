@@ -148,7 +148,7 @@ fn direct_plan(stage: &StageIn, slots: usize) -> Result<Vec<usize>, String> {
 /// bounded footprint. No vertex/constant contents or title-specific flags
 /// are part of the certificate. The complete read ranges are checked for
 /// current mappings and ownership on every actual draw.
-fn normalize_direct_buffers(stage: &StageIn, order: &[usize]) -> Result<Vec<[u32; 4]>, String> {
+fn normalize_direct_buffers(stage: &StageIn, order: &[usize], min_records: u32) -> Result<Vec<[u32; 4]>, String> {
     if stage.buffers.len() != order.len() || stage.user.len() < order.len() * 4 {
         return Err("GFX12 program certificate descriptor count or user layout".into());
     }
@@ -161,15 +161,15 @@ fn normalize_direct_buffers(stage: &StageIn, order: &[usize]) -> Result<Vec<[u32
         if &stage.user[slot * 4..slot * 4 + 4] != raw.as_slice()
             || raw[1] & 0xc000_0000 != 0 || raw[3] & 0xc000_0000 != 0 || v.add_tid
             || !matches!((v.oob_select, v.stride), (0, 1..) | (3, 0))
-            || v.base == 0 || v.extent() == 0 || v.base.checked_add(v.extent()).is_none() {
+            || v.base == 0 || v.num_records < min_records || v.extent() == 0 || v.base.checked_add(v.extent()).is_none() {
             return Err("GFX12 certificate descriptor has an unsupported or unbounded extent".into());
         }
         Ok([0, raw[1] & 0xffff_0000, raw[2], raw[3]])
     }).collect()
 }
 
-fn direct_buffer_class(stage: &StageIn, slots: usize) -> Result<Vec<[u32; 4]>, String> {
-    normalize_direct_buffers(stage, &direct_plan(stage, slots)?)
+fn direct_buffer_class(stage: &StageIn, slots: usize, min_records: u32) -> Result<Vec<[u32; 4]>, String> {
+    normalize_direct_buffers(stage, &direct_plan(stage, slots)?, min_records)
 }
 
 pub(super) fn program_cert_candidate(d: &DrawIn) -> bool {
@@ -188,7 +188,7 @@ fn target_dimensions(d: &DrawIn) -> Option<(u32, u32)> {
 
 fn program_class(d: &DrawIn) -> bool {
     target_dimensions(d).is_some() && !d.depth && d.index.is_none() && d.instances == 1
-        && d.es.color_only && d.ps.color_only
+        && d.es.color_only && d.ps.color_only && matches!(d.count, 4 | 6)
         && d.es.launch.rsrc1 & !0x3f == 0x622c_0080 && d.es.launch.rsrc2 == 0x0003_0010
         && d.ps.launch.rsrc1 & !0x3f == 0x022c_0000 && d.ps.launch.rsrc2 == 8
         && d.es.launch.wave == 64 && d.ps.launch.wave == 64
@@ -200,8 +200,8 @@ fn program_pair(d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, optimal: bool) -
         return Err("GFX12 program pair outside certified shader or target class".into());
     }
     let (width, height) = target_dimensions(d).ok_or("GFX12 certificate target dimensions")?;
-    let es_class = direct_buffer_class(&d.es, 2)?;
-    let ps_class = direct_buffer_class(&d.ps, 1)?;
+    let es_class = direct_buffer_class(&d.es, 2, d.count)?;
+    let ps_class = direct_buffer_class(&d.ps, 1, 1)?;
     let mut es_user: Vec<_> = es_class.iter().flatten().copied().collect();
     let mut ring = attr_ring_descriptor(0, 0xa80000);
     ring[1] |= 16 << 16; // same one-parameter host ring layout as place()
@@ -518,12 +518,12 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     let attrib3 = d.regs.iter().find(|r| r.0 == 0x28ee0).map_or(0, |r| r.1);
     let (h, w) = ((dims & 0x3fff) + 1, ((dims >> 14) & 0x3fff) + 1);
     let primitive = d.regs.iter().find(|r| r.0 == 0x30908).map_or(0, |r| r.1 & 0x3f);
-    let primitive_supported = if program_cert_enabled() {
-        primitive == 4 && d.count > 0 && d.count <= 128 && d.count % 3 == 0 || primitive == 6 && d.count == 4
-    } else { matches!((d.count, primitive), (6, 4) | (4, 6)) };
+    let program_cert = program_cert_candidate(d);
+    if program_cert_enabled() && !program_cert { return Err("GFX12 draw is outside the structural certificate class".into()); }
+    let primitive_supported = matches!((d.count, primitive), (6, 4) | (4, 6));
     if m.dev.info.device_id != 0x7550 || d.index.is_some() || d.instances != 1 || d.depth
         || !primitive_supported
-        || info != 0x0004_0730 || (!program_cert_enabled() && (w, h) != (1920, 540)) || base == 0
+        || info != 0x0004_0730 || (!program_cert && (w, h) != (1920, 540)) || base == 0
         || view != 0 || dims >> 28 != 0 || attrib3 & 0x1fff != 0 || (attrib3 >> 24) & 3 != 1
         || !d.es.color_only || !d.ps.color_only
     {
@@ -550,7 +550,6 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         _ => return Err("GFX12 target layout outside calibrated class".into()),
         }
     };
-    let program_cert = program_cert_enabled();
     let mut precondition_ns = 0u64;
     let first_check = program_cert.then(Instant::now);
     if program_cert && (!program_cert_candidate(d) || !replacement || verify_n() != 1 || reverify_every() != 8 || !verify_fill()) {
@@ -954,29 +953,29 @@ mod tests {
         es.user[..8].copy_from_slice(&original.concat());
         es.buffers = original.into_iter().map(Some).collect();
         let order = [0, 1];
-        let class = normalize_direct_buffers(&es, &order).unwrap();
+        let class = normalize_direct_buffers(&es, &order, 6).unwrap();
         let mut relocated = original;
         relocated[0][0] += 0x1000;
         relocated[1][1] += 1;
         es.user[..8].copy_from_slice(&relocated.concat());
         es.buffers = relocated.into_iter().map(Some).collect();
-        assert_eq!(normalize_direct_buffers(&es, &order).unwrap(), class);
+        assert_eq!(normalize_direct_buffers(&es, &order, 6).unwrap(), class);
         es.user[0] ^= 1;
-        assert!(normalize_direct_buffers(&es, &order).is_err());
+        assert!(normalize_direct_buffers(&es, &order, 6).is_err());
         es.user[0] ^= 1;
         es.user[1] ^= 1 << 16;
         es.buffers[0].as_mut().unwrap()[1] ^= 1 << 16;
-        assert_ne!(normalize_direct_buffers(&es, &order).unwrap(), class);
+        assert_ne!(normalize_direct_buffers(&es, &order, 6).unwrap(), class);
         es.user[1] ^= 1 << 16;
         es.buffers[0].as_mut().unwrap()[1] ^= 1 << 16;
         es.user[3] ^= 1 << 23;
         es.buffers[0].as_mut().unwrap()[3] ^= 1 << 23;
-        assert!(normalize_direct_buffers(&es, &order).is_err());
+        assert!(normalize_direct_buffers(&es, &order, 6).is_err());
         es.user[3] ^= 1 << 23;
         es.buffers[0].as_mut().unwrap()[3] ^= 1 << 23;
         es.user[2] = 5;
         es.buffers[0].as_mut().unwrap()[2] = 5;
-        assert_ne!(normalize_direct_buffers(&es, &order).unwrap(), class);
+        assert!(normalize_direct_buffers(&es, &order, 6).is_err());
     }
 
     #[test]
@@ -988,11 +987,18 @@ mod tests {
         let raw = [0x1200_0000, 0x0010_0004, 1, 0x0004_dfac];
         ps.user[..4].copy_from_slice(&raw);
         ps.buffers = vec![Some(raw)];
-        assert_eq!(direct_buffer_class(&ps, 1).unwrap(), vec![[0, 0x0010_0000, 1, 0x0004_dfac]]);
+        assert_eq!(direct_buffer_class(&ps, 1, 1).unwrap(), vec![[0, 0x0010_0000, 1, 0x0004_dfac]]);
+        for oob in [1, 2] {
+            ps.user[3] = raw[3] | (oob << 28);
+            ps.buffers[0].as_mut().unwrap()[3] = ps.user[3];
+            assert!(direct_buffer_class(&ps, 1, 1).is_err());
+        }
+        ps.user[3] = raw[3];
+        ps.buffers[0] = Some(raw);
         // A different program at the same launch address cannot reuse the
         // descriptor provenance; a scalar-pointer load is unqualified.
         ps.words = Arc::new(vec![0xf4001a80, 0xfa000000, 0xbf810000]);
-        assert!(direct_buffer_class(&ps, 1).is_err());
+        assert!(direct_buffer_class(&ps, 1, 1).is_err());
     }
 
     #[test]
