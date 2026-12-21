@@ -6011,8 +6011,8 @@ pub struct PreparedNativeDepthTarget {
 }
 
 /// No Vulkan record, allocation, clear resolution, or target binding. A
-/// metadata span is accepted only from the caller's qualified guest layout
-/// evidence; unknown HTILE/CMASK coverage cannot enter a detached piece.
+/// metadata span requires cache-bound guest layout evidence. Until that
+/// provider exists, HTILE/CMASK attachments cannot enter a detached piece.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_depth_target_dry(s: &Surface, mut request: NativeDepthRequest, metadata_span: Option<u64>) -> Result<PreparedNativeDepthTarget, NativeImageAdmissionError> {
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
@@ -6032,6 +6032,18 @@ pub fn prepare_native_depth_target_dry(s: &Surface, mut request: NativeDepthRequ
         return Err("depth target needs creation or alias".into());
     }
     if im.clears_pending(&[key]) { return Err(NativeImageAdmissionError::NeedsResolve(key)); }
+    if super::exec::image_fixes_pending(&[key]) || im.overwrites_pending(&[key]) {
+        return Err("depth target needs translated image fix".into());
+    }
+    if super::tune::depth_views() && im.depth_feed_possible(&[key]) && !im.depth_copies(&[key]).is_empty() {
+        return Err("depth target needs translated depth copy".into());
+    }
+    // A caller's numeric HTILE span alone is not independent evidence of the
+    // actual guest allocation. Until a cache-bound hardware proof exists, use
+    // a translated piece for attachments with HTILE.
+    if s.meta != 0 || metadata_span.is_some() {
+        return Err("depth metadata extent not proved by cache".into());
+    }
     let target = im.dry_target_hit_meta(key, s.meta).map_err(|_| "depth target needs translated preparation")?;
     let img = &im.map[&key];
     if img.mem.export_handle() != ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD || img.mem.offset != 0 || img.mem.slab().is_some()
@@ -6054,29 +6066,14 @@ pub fn prepare_native_depth_target_dry(s: &Surface, mut request: NativeDepthRequ
             return Err("depth/stencil overlap".into());
         }
     }
-    let mut ranges: Vec<_> = request.guest_ranges().collect();
-    let mut metadata = Vec::new();
-    match (s.meta, metadata_span) {
-        (0, None) => {},
-        (base, Some(span)) if base != 0 && span != 0 && base.checked_add(span).is_some() => {
-            let meta = NativeStorageMeta { base, span };
-            if !native_storage_metadata_current(im, key, meta, repage)
-                || im.meta_of.get(&base) != Some(&(key, s.clear))
-                || ranges.iter().any(|&(data, bytes)| native_overlap(base, span, data, bytes)) {
-                return Err("depth metadata ownership or range changed".into());
-            }
-            metadata.push((base, Some(span)));
-            ranges.push((base, span));
-        }
-        _ => return Err("depth metadata span unknown".into()),
-    }
+    let ranges: Vec<_> = request.guest_ranges().collect();
     if ranges.iter().any(|&(base, span)| base.checked_add(span).is_none_or(|end| crate::mem::repaged_since(base, end, repage))) {
         return Err("depth target remapped".into());
     }
     let image_use = NativeImageUse { key, backing_id: img.mem.export_id().ok_or("depth export id")?,
         generation: img.write_gen, unsequenced: img.unsequenced_write, view: target.view,
         subresources: hal::Subresources { aspects: aspects(key.format), base_level: 0, levels: 1, base_layer: 0, layers: 1 },
-        guest_ranges: ranges, metadata };
+        guest_ranges: ranges, metadata: Vec::new() };
     Ok(PreparedNativeDepthTarget { request, image_use, repage })
 }
 
@@ -6220,8 +6217,12 @@ fn prepare_native_colour_target_mode(s: &Surface, guest_span: u64, mode: LookupM
     if bookkeep { return with(prepare).map_err(NativeImageAdmissionError::Refused); }
     let mut guard = dry_image_cache()?;
     let im = guard.as_mut().ok_or("image cache uninitialized")?;
-    if let (_, Some(actual)) = im.existing_surface_key(s) {
-        if im.clears_pending(&[actual]) { return Err(NativeImageAdmissionError::NeedsResolve(actual)); }
+    let (key, existing) = im.existing_surface_key(s);
+    if existing == Some(key) {
+        if im.clears_pending(&[key]) { return Err(NativeImageAdmissionError::NeedsResolve(key)); }
+        if super::exec::image_fixes_pending(&[key]) || im.overwrites_pending(&[key]) {
+            return Err("target needs translated image fix".into());
+        }
     }
     prepare(im).map_err(NativeImageAdmissionError::Refused)
 }
@@ -6267,6 +6268,9 @@ pub fn prepare_native_dcc_colour_target_dry(s: &Surface, guest_span: u64, metada
     let (key, existing) = im.existing_surface_key(s);
     if existing != Some(key) { return Err("DCC target needs creation or alias".into()); }
     if im.clears_pending(&[key]) { return Err(NativeImageAdmissionError::NeedsResolve(key)); }
+    if super::exec::image_fixes_pending(&[key]) || im.overwrites_pending(&[key]) {
+        return Err("DCC target needs translated image fix".into());
+    }
     let target = im.dry_target_hit_meta(key, s.meta).map_err(|_| "DCC target needs translated preparation")?;
     let img = &im.map[&key];
     let span = guest_span.max(img.native_overlap_span());
