@@ -9331,9 +9331,16 @@ fn texture_bytes(t: &super::desc::Tsharp) -> u64 {
 /// ahead of the GPU. Slots are created when first used.
 pub const MAX_SLOTS: usize = 12;
 
-/// Graphics can opt into the same depth its held recording already supports.
+/// Allow an explicit DS_GPU_SLOTS_GFX setting above 12 on Metal. Cap the
+/// number of command pools and per-slot buffers the immediate executor can retain.
 fn rotation_limit(name: &str) -> usize {
-    if name == "gpu-gfx" { HELD_SLOTS } else { MAX_SLOTS }
+    if name == "gpu-gfx" {
+        #[cfg(gpu_metal)]
+        return 24;
+        #[cfg(not(gpu_metal))]
+        return HELD_SLOTS;
+    }
+    MAX_SLOTS
 }
 
 #[cfg(test)]
@@ -9352,8 +9359,9 @@ fn small_buffers_are_snapshotted_when_recorded() {
 
 #[cfg(test)]
 #[test]
-fn every_command_processor_can_rotate_through_twelve_slots() {
-    for name in ["gpu-gfx", "gpu-gfx-par0", "gpu-acb0x20", "gpu-acb0x50"] {
+fn slot_rotation_limits_by_command_processor() {
+    assert_eq!(rotation_limit("gpu-gfx"), if cfg!(gpu_metal) { 24 } else { 12 });
+    for name in ["gpu-gfx-par0", "gpu-acb0x20", "gpu-acb0x50"] {
         assert_eq!(rotation_limit(name), 12, "{name}");
     }
 }

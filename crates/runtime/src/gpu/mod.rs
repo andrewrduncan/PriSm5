@@ -1864,6 +1864,7 @@ pub mod tune {
     /// work recorded behind those labels; Outpost Passage 20.6-20.8 -> 21.8-22.2 fps. 12 on
     /// Linux too since 2026-12-13: Astro Bot's intro cinematic 49.7-51.7 -> 53.9-54.4 fps
     /// (the graphics CP waited ~7 ms a frame for a slot), Demon's Souls uncapped 86.8 -> 88.5.
+    /// Metal accepts up to 24 through DS_GPU_SLOTS_GFX for measuring queue depth.
     #[inline]
     pub fn slots_gfx() -> u64 {
         get(SLOTS_GFX)
