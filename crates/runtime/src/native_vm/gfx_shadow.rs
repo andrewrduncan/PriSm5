@@ -227,6 +227,7 @@ pub fn count_draw() {
             let top: Vec<String> = top.iter().take(12).map(|(w, n)| format!("{w} {n}")).collect();
             crate::info!("native gfx title (flip {flip}): {} of {} draws native ({:.1}%), {} no-op draws both paths skip; refusals: {}", t.native, t.draws, 100.0 * t.native as f64 / t.draws.max(1) as f64, t.noop, top.join("; "));
             crate::info!("native gfx cost (flip {flip}): {}; {}", cost_line(), run_line());
+            crate::gpu::images::log_sample_backing_refusals(flip);
         }
     }
 }

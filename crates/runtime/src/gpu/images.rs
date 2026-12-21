@@ -6308,9 +6308,52 @@ fn gfx11_whole_storage_layout(img: &Image, desc: &[u8], tiling: backend_amd::pro
 }
 
 #[cfg(target_os = "linux")]
+type SampleBackingClass = (hal::Format, &'static str, bool, Option<u8>);
+
+#[cfg(target_os = "linux")]
+static SAMPLE_BACKING_REFUSALS: Mutex<Option<HashMap<SampleBackingClass, u64>>> = Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+fn note_sample_backing_refusal(img: &Image) {
+    static CENSUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*CENSUS.get_or_init(|| std::env::var_os("DS_NATIVE_GFX_SAMPLE_CENSUS").is_some_and(|value| value == "1"))
+        || !super::vk::try_ctx().is_some_and(|ctx| ctx.sampled_export_gfx12)
+    {
+        return;
+    }
+    use ash::vk::ExternalMemoryHandleTypeFlags as Handle;
+    let allocation = if img.mem.slab().is_some() {
+        "slab"
+    } else if img.mem.export_handle() == Handle::DMA_BUF_EXT {
+        "dma-buf"
+    } else if img.mem.export_handle() == Handle::OPAQUE_FD {
+        "opaque"
+    } else {
+        "dedicated without export handle"
+    };
+    let class = (img.key.format, allocation, img.source.is_some(), img.layout.map(|layout| layout.sw_mode as u8));
+    let mut refusals = SAMPLE_BACKING_REFUSALS.lock();
+    *refusals.get_or_insert_with(HashMap::default).entry(class).or_default() += 1;
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn log_sample_backing_refusals(flip: u64) {
+    let guard = SAMPLE_BACKING_REFUSALS.lock();
+    let Some(refusals) = guard.as_ref() else { return };
+    let mut rows: Vec<_> = refusals.iter().collect();
+    rows.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+    for (&(format, allocation, cpu_source, swizzle), &count) in rows {
+        crate::info!("native gfx12 sample backing refusal (flip {flip}): {format:?}, {allocation}, CPU source {cpu_source}, guest swizzle {swizzle:?}: {count}");
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn native_sample_current_why(img: &Image, uint_unorm_alias: bool) -> Result<(), &'static str> {
     if img.overwritten { return Err("sample overwritten"); }
-    if !(img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD || native_sample_colour_current(img)) { return Err("sample backing not exportable"); }
+    if !(img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD || native_sample_colour_current(img)) {
+        note_sample_backing_refusal(img);
+        return Err("sample backing not exportable");
+    }
     if !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0 { return Err("sample partial GPU ownership"); }
     if !native_sample_current_for_view(img, uint_unorm_alias) { return Err("sample mip generations or uncalibrated alias"); }
     Ok(())
