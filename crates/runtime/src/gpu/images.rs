@@ -5451,7 +5451,10 @@ fn native_sample_current_for_view(img: &Image, r8_alias: bool) -> bool {
                         && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
                     || r8_alias && img.key.format == hal::Format::R8_UINT && img.key.width == 3840 && img.key.height == 2160
                     || img.key.format == hal::Format::R32_UINT && img.key.width == 160 && img.key.height == 90)
-                    || c.sampled_export_gfx12 && img.key.format == hal::Format::R8G8_UNORM && img.key.width == 160 && img.key.height == 90
+                    || c.sampled_export_gfx12 && (img.key.format == hal::Format::R8G8_UNORM && img.key.width == 160 && img.key.height == 90
+                        || img.key.format == hal::Format::R16G16B16A16_SFLOAT
+                            && matches!((img.key.width, img.key.height), (1280, 720) | (2560, 1440))
+                            && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
             })))
 }
 
@@ -5855,6 +5858,22 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
             let address = class(&desc)?;
             if backing.modifier.is_some() || backing.size != 335_544_320 || backing.alignment < 65536
                 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+        }
+        if c.sampled_export_gfx12 && sample.key.format == hal::Format::R16G16B16A16_SFLOAT && sampled_backings[index].modifier.is_none()
+            && tex.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD && tex.gpu_written && tex.source.is_none()
+            && tex.mip_gens.len() == 1 && tex.mip_gens[0] != 0
+            && matches!((sample.key.width, sample.key.height), (1280, 720) | (2560, 1440)) {
+            let backing = &sampled_backings[index];
+            let (extent, size) = if sample.key.width == 1280 { (0x00b3c13f, 7_864_320) } else { (0x0167c27f, 30_146_560) };
+            let class = |bytes: &[u8]| -> Option<u64> {
+                if !matches!(bytes.len(), 32 | 64) || bytes[32..].iter().any(|&b| b != 0) { return None; }
+                let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                if words[1] & !0xff != 0xc0720000 || words[2..] != [extent, 0x90300fac, 0, 0x00400000, 0x00248000, 0] { return None; }
+                let address = ((u64::from(words[1] & 0xff) << 32) | u64::from(words[0])) << 8;
+                (address != 0).then_some(address)
+            };
+            let address = class(&desc)?;
+            if backing.size != size || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
         }
         if let Some(modifier) = sampled_backings[index].modifier {
             let expected_mode = ((modifier >> 8) & 31) as u32;
@@ -15714,6 +15733,68 @@ mod export_lease_tests {
         let (_, bytes) = with(|im| im.diagnostic_read(key, 0, 2, true, false)).unwrap();
         assert_eq!(bytes.len(), (span / 5) as usize);
         assert!(bytes.iter().all(|&b| b == 0x22));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1201 RADV GPU, DS_SECTIONS=1 DS_IMAGE_EXPORT=1 DS_TRACK=1; run under GPU lock"]
+    fn gfx1201_sampled_rgba16f_gpu_storage_outputs() {
+        let cases = [(1280, 720, true), (1280, 720, false), (2560, 1440, true), (2560, 1440, false)];
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        for (i, (width, height, texture_first)) in cases.into_iter().enumerate() {
+            let base = crate::mem::GUEST_BASE + 0x0040_0000 + i as u64 * 0x0400_0000;
+            let mut tex = Tsharp::decode(&[0; 8]);
+            tex.base = base;
+            tex.format = 71;
+            tex.ty = 9;
+            tex.width = width;
+            tex.height = height;
+            tex.depth = 1;
+            tex.sw_mode = 27;
+            tex.dst_sel = 0xfac;
+            let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
+            let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+            crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native gfx1201 RGBA16F storage output test").unwrap();
+            unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+            let key = Images::key_of(&tex).unwrap();
+            let generation = with(|im| {
+                let first = texture_first.then(|| im.view_full(&tex, false, 0, Some(hal::ViewDim::D2), None).unwrap().1);
+                let (_, image, _) = im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+                if let Some(first) = first { assert_eq!(image, first, "storage lookup must retain the texture backing"); }
+                im.reap(0, 0);
+                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+                im.one_shot(|cmd| {
+                    let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([1.0, 0.0, 0.0, 0.0]), &[range]);
+                    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                });
+                assert!(im.map[&key].gpu_written && im.map[&key].source.is_none());
+                assert_eq!(im.map[&key].mip_gens, [im.map[&key].write_gen]);
+                im.map[&key].write_gen
+            });
+            let sample = prepare_native_sample(&tex, None).unwrap();
+            assert!(sample.source.is_none());
+            let lease = unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.unwrap();
+            let backing = &lease.sampled_backings[0];
+            assert_eq!(backing.modifier, None);
+            assert!(backing.alignment >= 65536);
+            let (extent, size) = if width == 1280 { (0x00b3c13f, 7_864_320) } else { (0x0167c27f, 30_146_560) };
+            assert_eq!(backing.size, size);
+            let raw = &lease.sampled_views[0].descriptor;
+            let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(raw[i*4..i*4+4].try_into().unwrap()));
+            assert_eq!(words[1] & !0xff, 0xc0720000);
+            assert_eq!(words[2..], [extent, 0x90300fac, 0, 0x00400000, 0x00248000, 0]);
+            eprintln!("sample gfx1201 RGBA16F storage output {width}x{height} descriptor {:02x?}, size {}", lease.sampled_views[0].descriptor, lease.sampled_backings[0].size);
+            let ready = lease.ready.0.try_clone().unwrap();
+            let point = lease.ready.1;
+            assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
+            assert_eq!(with(|im| im.map[&key].write_gen), generation);
+            let (_, bytes) = with(|im| im.diagnostic_read(key, 0, 0, true, false)).unwrap();
+            assert_eq!(bytes.len(), width as usize * height as usize * 8);
+            assert!(bytes.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 0, 0, 0, 0, 0]));
+        }
     }
 
     #[test]

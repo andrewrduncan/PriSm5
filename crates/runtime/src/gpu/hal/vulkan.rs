@@ -997,6 +997,18 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
             return Ok(result);
         }
     }
+    // The two captured gfx1201 CS-written half-float colours need an optimal
+    // STORAGE|SAMPLED allocation. This preference covers either initial lookup order.
+    #[cfg(target_os = "linux")]
+    if guest && c.sampled_export_gfx12 && c.sampled_export_size != 0 && c.compute.is_none() && !system_first
+        && matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
+        && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
+        && d.format == super::Format::R16G16B16A16_SFLOAT && matches!((d.width, d.height), (1280, 720) | (2560, 1440))
+        && d.usage.contains(super::ImageUsage::STORAGE | super::ImageUsage::SAMPLED) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
     // R8/RG8 textures can also be colour attachments. Prefer the optimal sampled
     // backing for initial texture lookup, and for RG8 storage output.
     #[cfg(target_os = "linux")]
