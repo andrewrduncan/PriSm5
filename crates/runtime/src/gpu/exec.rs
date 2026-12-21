@@ -1389,6 +1389,12 @@ fn stored_range(plan: &rdna::analysis::Plan, i: usize, res: &Resolved, base: u64
     }
 }
 
+/// The window an unbounded pointer (`Resolved::Global` without an extent) reaches, as the
+/// translated path syncs and binds it (native G4b uses the same window).
+pub(crate) fn global_window(base: u64) -> Option<(u64, u64)> {
+    written_view(&Resolved::Global(base, None))
+}
+
 /// The memory a written buffer reaches: (address, bytes). One without a size reaches to the end of
 /// its mapping (at most `UNBOUNDED_MAX`), one past its mapping to that end.
 fn written_view(res: &Resolved) -> Option<(u64, u64)> {

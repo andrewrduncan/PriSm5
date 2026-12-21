@@ -37,6 +37,10 @@ pub struct StageIn {
     /// A pixel program whose images come from the host image table (read-only views leased
     /// with the draw's colour target).
     pub host_images: bool,
+    /// Host table resources the program writes (storage views), by resource index.
+    pub writable: Vec<bool>,
+    /// Read-only global bases at constant offsets: (address, bytes read).
+    pub globals: Vec<(u64, u64)>,
 }
 
 /// The draw: guest registers (nonzero ctx/SH/UCONFIG), stages, colour targets (index, INFO,
@@ -67,6 +71,10 @@ pub struct DrawIn {
     pub samples: Vec<crate::gpu::images::PreparedNativeSample>,
     /// The table slot (resource index) of each of `samples`.
     pub sample_slots: Vec<usize>,
+    /// Storage views of the writable table resources, prepared like `samples`.
+    pub storage: Vec<crate::gpu::images::PreparedNativeStorage>,
+    /// The table slot of each of `storage`.
+    pub storage_slots: Vec<usize>,
     /// Set by the caller when it submitted the translated batch without waiting: the
     /// handoff waits on this point (`images::export_draw_queued`).
     pub queued: Option<u64>,
@@ -363,7 +371,8 @@ fn stage_host(m: &Mirror, s: &StageIn, regs: &[(u32, u32)]) -> Result<(aco::Lift
     let read = |a: u32| regs.iter().find(|r| r.0 == a).map_or(0, |r| r.1);
     if s.host_images {
         let views: Vec<bool> = s.images.iter().map(Option::is_some).collect();
-        let writable = vec![false; s.images.len()];
+        let mut writable = s.writable.clone();
+        writable.resize(s.images.len(), false);
         let proof = rdna::reenc::HostImageTableProof { resources: &views, writable_resources: &writable, ps_system_sgprs: 1 };
         let p = graphics::prepare_host_images_cached(e2_prepare::program_store(), bridge, gfx, &s.words, s.launch, snap, proof, read)?;
         return Ok((p.graphics.program, Some((p.table_user_sgpr, p.host_user_sgprs, p.table_slots))));
@@ -694,19 +703,19 @@ fn depth_request(d: &DrawIn, mapping: &crate::mem::MappingRead) -> Result<Option
 
 /// Host image table: import each sampled backing once and put RADV's relocated view
 /// descriptor in its resource's table slot.
-fn table_views(m: &Mirror, sh: &Shadow, d: &DrawIn, backings: &[crate::gpu::vk::image_export::SampledBacking], views: &[crate::gpu::images::NativeSampledView]) -> Result<Vec<backend_amd::queue::ImportedBuf>, String> {
+fn table_views(m: &Mirror, sh: &Shadow, slots: &[usize], backings: &[crate::gpu::vk::image_export::SampledBacking], views: &[crate::gpu::images::NativeSampledView]) -> Result<Vec<backend_amd::queue::ImportedBuf>, String> {
     use std::os::fd::AsRawFd;
     // Sampled views: import each backing once, relocate RADV's own view descriptor into
     // the import, and put it in the table slot of its resource.
-    if views.len() != d.samples.len() {
-        return Err(format!("{} sampled views leased for {} requested", views.len(), d.samples.len()));
+    if views.len() != slots.len() {
+        return Err(format!("{} views leased for {} requested", views.len(), slots.len()));
     }
     let mut sampled: Vec<backend_amd::queue::ImportedBuf> = Vec::with_capacity(backings.len());
     for b in backings {
         sampled.push(backend_amd::queue::ImportedBuf::import(&m.dev, b.fd.as_raw_fd())?);
     }
     let gfx = m.dev.info.gfx.ok_or("no gfx level")?;
-    for (v, &slot) in views.iter().zip(&d.sample_slots) {
+    for (v, &slot) in views.iter().zip(slots) {
         let (b, imported) = (&backings[v.backing], &sampled[v.backing]);
         let view = graphics::RadvImageView { descriptor: &v.descriptor, allocation_descriptor: &v.allocation_descriptor, va: imported.va, size: b.size, alignment: b.alignment };
         let t = match b.modifier {
@@ -785,11 +794,11 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     }
     let es = stage(m, &d.es, &d.regs)?;
     let (ps, host) = stage_host(m, &d.ps, &d.regs)?;
-    if host.is_some() != d.ps.host_images || (host.is_some() && d.samples.len() != d.ps.images.iter().filter(|t| t.is_some()).count()) {
+    if host.is_some() != d.ps.host_images || (host.is_some() && d.samples.len() + d.storage.len() != d.ps.images.iter().filter(|t| t.is_some()).count()) {
         return Err("host image table: views not prepared".into());
     }
     if let Some((_, _, slots)) = host
-        && (slots * 32 > 64 << 10 || d.sample_slots.iter().any(|&i| i >= slots))
+        && (slots * 32 > 64 << 10 || d.sample_slots.iter().chain(&d.storage_slots).any(|&i| i >= slots))
     {
         return Err("host image table: slot outside the table".into());
     }
@@ -806,7 +815,7 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let spans: Vec<(u64, u64)> = want.iter().map(|&(_, base, span, ..)| (base, span)).collect();
     // SAFETY: as replace_run: CP sealed or flushed the earlier Vulkan work and the mapping
     // guard excludes remaps through the handback.
-    let lease = unsafe { images::export_draw_targets_why(&spans, &d.samples, &[], depth_request, d.queued) }
+    let lease = unsafe { images::export_draw_targets_why(&spans, &d.samples, &d.storage, depth_request, d.queued) }
         .map_err(|why| format!("group of {} targets: export refused: {why}{}{}", want.len(), if d.samples.is_empty() { String::new() } else { format!(" ({} sampled views)", d.samples.len()) }, if depth_request.is_some() { " (with depth)" } else { "" }))?;
     let prepare = || -> Result<_, String> {
         if lease.colors.len() != want.len() {
@@ -830,7 +839,8 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             bufs.push(buf);
         }
         let sync = backend_amd::queue::ImportedSyncobj::import(&m.dev, lease.ready.0.as_raw_fd())?;
-        let mut sampled = table_views(m, sh, d, &lease.sampled_backings, &lease.sampled_views)?;
+        let mut sampled = table_views(m, sh, &d.sample_slots, &lease.sampled_backings, &lease.sampled_views)?;
+        sampled.extend(table_views(m, sh, &d.storage_slots, &lease.storage_backings, &lease.storage_views)?);
         let depth_target = depth_import(m, d, lease.depth.as_ref())?;
         let ib = build_depth(sh, d, &es_p, &ps_p, &targets, depth_target.as_ref().map(|(t, _)| t))?;
         if let Some((_, zbuf)) = depth_target {
@@ -926,11 +936,11 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let span = tiling::layout(sw, b.trailing_zeros(), w, h, 1, false).ok_or("guest colour tiling")?.size(1);
     let es = stage(m, &d.es, &d.regs)?;
     let (ps, host) = stage_host(m, &d.ps, &d.regs)?;
-    if host.is_some() != d.ps.host_images || (host.is_some() && d.samples.len() != d.ps.images.iter().filter(|t| t.is_some()).count()) {
+    if host.is_some() != d.ps.host_images || (host.is_some() && d.samples.len() + d.storage.len() != d.ps.images.iter().filter(|t| t.is_some()).count()) {
         return Err("host image table: views not prepared".into());
     }
     if let Some((_, _, slots)) = host
-        && (slots * 32 > 64 << 10 || d.sample_slots.iter().any(|&i| i >= slots))
+        && (slots * 32 > 64 << 10 || d.sample_slots.iter().chain(&d.storage_slots).any(|&i| i >= slots))
     {
         return Err("host image table: slot outside the table".into());
     }
@@ -950,11 +960,9 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let depth_request = depth_request(d, &mapping)?;
     // The colour target, every sampled view and the depth target in one lease.
     let lease = unsafe {
-        match (d.queued, depth_request) {
-            (Some(point), Some(z)) => images::export_draw_with_depth_queued_why(base, span, &d.samples, Some(z), point),
-            (Some(point), None) => images::export_draw_queued_why(base, span, &d.samples, point),
-            (None, Some(z)) => images::export_draw_with_depth_why(base, span, &d.samples, Some(z)),
-            (None, None) => images::export_draw_why(base, span, &d.samples),
+        match d.queued {
+            Some(point) => images::export_draw_with_storage_queued_why(base, span, &d.samples, &d.storage, depth_request, point),
+            None => images::export_draw_with_storage_why(base, span, &d.samples, &d.storage, depth_request),
         }
     }.map_err(|why| format!("target {i} {base:#x}: export refused: {why}{}{}", if d.samples.is_empty() { String::new() } else { format!(" ({} sampled views)", d.samples.len()) }, if depth_request.is_some() { " (with depth)" } else { "" }))?;
     let prepare = || -> Result<_, String> {
@@ -972,7 +980,8 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             return Err("exported colour plane is outside imported allocation".into());
         }
         let sync = backend_amd::queue::ImportedSyncobj::import(&m.dev, lease.ready.0.as_raw_fd())?;
-        let mut sampled = table_views(m, sh, d, &lease.sampled_backings, &lease.sampled_views)?;
+        let mut sampled = table_views(m, sh, &d.sample_slots, &lease.sampled_backings, &lease.sampled_views)?;
+        sampled.extend(table_views(m, sh, &d.storage_slots, &lease.storage_backings, &lease.storage_views)?);
         // Depth: RADV's OPAQUE_FD depth image, plain 64KB_Z_X (the BO's own tiling metadata
         // says so) with no stencil plane, at the guest's size.
         let depth_target = depth_import(m, d, lease.depth.as_ref())?;

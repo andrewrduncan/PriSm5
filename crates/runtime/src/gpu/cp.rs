@@ -8138,6 +8138,15 @@ impl Cp {
                         for (slot, t) in d.ps.images.iter().enumerate() {
                             let Some(words) = t else { continue };
                             let t = super::desc::Tsharp::decode(words);
+                            // A written resource: MEM's storage view instead (leased writable).
+                            if d.ps.writable.get(slot).copied().unwrap_or(false) {
+                                let Some(p) = super::images::prepare_native_storage(&t) else {
+                                    return crate::native_vm::gfx_shadow::early_view("storage view not prepared", &t);
+                                };
+                                d.storage.push(p);
+                                d.storage_slots.push(slot);
+                                continue;
+                            }
                             let p = match super::images::prepare_native_sample_why(&t, None) {
                                 Ok(p) => p,
                                 Err(why) => return crate::native_vm::gfx_shadow::early_view(why, &t),
@@ -8176,7 +8185,8 @@ impl Cp {
                     }
                     // The draw's read-only buffers (V# snapshots): video-memory homes go back to
                     // guest memory first, and none may lie under a GPU-written image.
-                    let buffer_ranges: Vec<(u64, u64)> = d.es.buffers.iter().chain(&d.ps.buffers).flatten().filter_map(|v| super::native_cs::vsharp_range(v).ok()).collect();
+                    let mut buffer_ranges: Vec<(u64, u64)> = d.es.buffers.iter().chain(&d.ps.buffers).flatten().filter_map(|v| super::native_cs::vsharp_range(v).ok()).collect();
+                    buffer_ranges.extend(d.es.globals.iter().chain(&d.ps.globals).copied());
                     if !buffer_ranges.is_empty() {
                         e.sync_for(&buffer_ranges, 3);
                         if super::images::native_buffers_alias_images(&[], &buffer_ranges).is_some() {

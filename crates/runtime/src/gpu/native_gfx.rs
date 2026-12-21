@@ -54,7 +54,7 @@ struct Census {
     code: HashMap<u64, std::sync::Arc<Vec<u32>>>,
     /// (stage, code address, rsrc1, rsrc2, wave) -> the plan's resources (kind, dword
     /// provenance), colour-only replacement proof, or why the plan was refused.
-    resources: HashMap<(u8, u64, u32, u32, u8), Result<(std::sync::Arc<Vec<(ResKind, Vec<Prov>)>>, bool, bool, std::sync::Arc<String>), String>>,
+    resources: HashMap<(u8, u64, u32, u32, u8), Result<(std::sync::Arc<Vec<(ResKind, Vec<Prov>)>>, bool, bool, std::sync::Arc<String>, std::sync::Arc<(Vec<bool>, Vec<Option<Option<u32>>>)>), String>>,
     /// Pixel programs (by `programs` key) admitted through the host image table (replace mode).
     host_tables: std::collections::HashSet<(u8, u64, u32, u32, u64)>,
     new_this_flip: u32,
@@ -126,7 +126,7 @@ impl Census {
         };
         let user: Vec<u32> = (0..32).map(|i| sh(user_at + i)).collect();
         let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host: NativeGfx::Gfx11, stage };
-        let (resources, color_only, host_ok, host_why) = self
+        let (resources, color_only, host_ok, host_why, res_info) = self
             .resources
             .entry((stage as u8, code_base, rsrc1, rsrc2, wave))
             .or_insert_with(|| {
@@ -136,30 +136,43 @@ impl Census {
                 let fixed = |resource: &rdna::analysis::Resource| !resource.written && !resource.runtime && !resource.picked
                     && resource.dwords.iter().all(|word| matches!(word, Prov::User(_) | Prov::Const(_) | Prov::Mem(..) | Prov::PtrLo(..) | Prov::PtrHi(..)));
                 let no_stores = !rdna::translate::writes_memory(&code);
-                let color_only = no_stores && resources.iter().all(|resource| resource.kind == ResKind::Buffer && fixed(resource));
+                // A read-only global base whose loads all sit at constant offsets (`extent`):
+                // the draw syncs exactly those bytes, as for a buffer's range.
+                let fixed_global = |r: &rdna::analysis::Resource| r.kind == ResKind::Global && fixed(r);
+                let color_only = no_stores && resources.iter().all(|resource| (resource.kind == ResKind::Buffer && fixed(resource)) || fixed_global(resource));
                 // As colour-only, plus read-only images and samplers with fixed descriptors: the
                 // host image table route (its views are leased with the draw's target).
                 // Image and sampler descriptors may come from guest memory: the draw-time snapshot
                 // (resolved below, else refused) is what the translated draw's lookup reads too.
-                let host_ok = no_stores && resources.iter().all(|resource| match resource.kind {
+                // Stores only to images (storage views leased with the draw, writable table
+                // slots): the host route may take them too.
+                let image_stores = !no_stores && resources.iter().any(|r| r.written) && resources.iter().all(|r| !r.written || r.kind == ResKind::Image);
+                let host_ok = (no_stores || image_stores) && resources.iter().all(|resource| match resource.kind {
                     ResKind::Buffer => fixed(resource),
-                    ResKind::Image | ResKind::Sampler => !resource.written && !resource.runtime && !resource.picked,
+                    ResKind::Global => fixed_global(resource),
+                    ResKind::Image => !resource.runtime && !resource.picked,
+                    ResKind::Sampler => !resource.written && !resource.runtime && !resource.picked,
                     _ => false,
                 });
+                let writable: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
                 // Why the host table route is closed (NATIVE 01:34Z), for the skip log.
-                let host_why = if !no_stores { "stores".to_string() } else {
+                let host_why = if !no_stores && !image_stores { "stores other than image stores".to_string() } else {
                     resources.iter().enumerate().find_map(|(i, r)| {
                         let bad = match r.kind {
                             ResKind::Buffer => !fixed(r),
-                            ResKind::Image | ResKind::Sampler => r.written || r.runtime || r.picked,
+                            ResKind::Global => !fixed_global(r),
+                            ResKind::Image => r.runtime || r.picked,
+                            ResKind::Sampler => r.written || r.runtime || r.picked,
                             _ => true,
                         };
                         bad.then(|| format!("resource {i} {:?}: written {} runtime {} picked {} dwords {:?}", r.kind, r.written, r.runtime, r.picked, r.dwords))
                     }).unwrap_or_default()
                 };
-                Ok((std::sync::Arc::new(resources.iter().map(|r| (r.kind, r.dwords.clone())).collect()), color_only, host_ok, std::sync::Arc::new(host_why)))
+                Ok((std::sync::Arc::new(resources.iter().map(|r| (r.kind, r.dwords.clone())).collect()), color_only, host_ok, std::sync::Arc::new(host_why), std::sync::Arc::new((writable, resources.iter().map(|r| (r.kind == ResKind::Global).then_some(r.extent)).collect()))))
             })
             .clone()?;
+        let writable = &res_info.0;
+        let mut globals: Vec<(u64, u64)> = Vec::new();
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for (i, r) in resources.iter().enumerate() {
@@ -169,12 +182,25 @@ impl Census {
                 ResKind::Buffer => buffers[i] = d.try_into().ok(),
                 ResKind::Sampler => samplers[i] = d.try_into().ok(),
                 ResKind::Image => images[i] = d.try_into().ok(),
+                ResKind::Global => {
+                    // Constant offsets: the exact bytes; else the translated path's window.
+                    if let (&[lo, hi], Some(extent)) = (d.as_slice(), res_info.1[i]) {
+                        let a = (hi as u64) << 32 | lo as u64;
+                        match extent {
+                            Some(n) => globals.push((a, n as u64)),
+                            None => globals.extend(super::exec::global_window(a)),
+                        }
+                    }
+                }
                 _ => {}
             }
         }
+        if res_info.1.iter().filter(|e| e.is_some()).count() != globals.len() {
+            return Err("global base address unresolved".into());
+        }
         let key = (stage as u8, code_base, rsrc1, rsrc2, std::hash::Hasher::finish(&h));
         let host = self.host_tables.contains(&key);
-        let input = || StageIn { words: words.clone(), launch, user: user.clone(), buffers: buffers.clone(), samplers: samplers.clone(), images: images.clone(), color_only: color_only || host, host_images: host };
+        let input = || StageIn { words: words.clone(), launch, user: user.clone(), buffers: buffers.clone(), samplers: samplers.clone(), images: images.clone(), color_only: color_only || host, host_images: host, writable: if host { writable.to_vec() } else { Vec::new() }, globals: globals.clone() };
         if let Some(v) = self.programs.get(&key) {
             return v.clone().map_or_else(|| Ok(input()), Err);
         }
@@ -205,7 +231,6 @@ impl Census {
                 _ => true,
             });
             let views: Vec<bool> = resources.iter().enumerate().map(|(i, r)| resolved && r.0 == ResKind::Image && images[i].is_some()).collect();
-            let writable = vec![false; resources.len()];
             let proof = reenc::HostImageTableProof { resources: &views, writable_resources: &writable, ps_system_sgprs: 1 };
             let snapshots = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
             match reenc::prepare_graphics_host_images(&plan, snapshots, proof) {
@@ -225,7 +250,7 @@ impl Census {
         }
         self.programs.insert(key, v.clone());
         let host = self.host_tables.contains(&key);
-        let input = || StageIn { words: words.clone(), launch, user: user.clone(), buffers: buffers.clone(), samplers: samplers.clone(), images: images.clone(), color_only: color_only || host, host_images: host };
+        let input = || StageIn { words: words.clone(), launch, user: user.clone(), buffers: buffers.clone(), samplers: samplers.clone(), images: images.clone(), color_only: color_only || host, host_images: host, writable: if host { writable.to_vec() } else { Vec::new() }, globals: globals.clone() };
         v.map_or_else(|| Ok(input()), Err)
     }
 }
@@ -423,12 +448,12 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
             // GFX12 (main e289089a): any bound depth surface keeps the draw translated.
             let depth = if crate::native_vm::gfx_shadow::gfx12_active() { super::exec::draw::depth_surface(cp).is_some() } else { depth && depth_target.is_none() };
             let depth_target = if crate::native_vm::gfx_shadow::gfx12_active() { None } else { depth_target };
-            let d = DrawIn { regs: words, es, ps, targets, depth, depth_target, count: a.count, instances: a.instances, index, dcc_meta, meta_idle: false, samples: Vec::new(), sample_slots: Vec::new(), queued: None };
+            let d = DrawIn { regs: words, es, ps, targets, depth, depth_target, count: a.count, instances: a.instances, index, dcc_meta, meta_idle: false, samples: Vec::new(), sample_slots: Vec::new(), storage: Vec::new(), storage_slots: Vec::new(), queued: None };
             drop(g);
             // No colour target, no depth or stencil test or clear, and neither stage stores: the
             // translated draw returns without drawing (exec::draw "no writable attachments").
             if replace() && d.targets.is_empty() && !d.depth && d.depth_target.is_none() && d.es.color_only && d.ps.color_only
-                && db_render & 3 == 0 && dctl & 7 == 0 {
+                && !d.es.writable.iter().chain(&d.ps.writable).any(|&w| w) && db_render & 3 == 0 && dctl & 7 == 0 {
                 crate::native_vm::gfx_shadow::tally_noop();
                 return None;
             }
