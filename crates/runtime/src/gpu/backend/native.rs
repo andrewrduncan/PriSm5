@@ -169,6 +169,21 @@ impl NativeHost for Host {
         }).unwrap_or(false)
     }
 
+    fn is_display_buffer(&self, va: u64) -> bool {
+        static KNOWN: std::sync::RwLock<Vec<u64>> = std::sync::RwLock::new(Vec::new());
+        if KNOWN.read().unwrap().contains(&va) {
+            return true;
+        }
+        match crate::hle::libs::videoout::display_buffer_addrs_try() {
+            Some(addrs) => {
+                let hit = addrs.contains(&va);
+                *KNOWN.write().unwrap() = addrs;
+                hit
+            }
+            None => false,
+        }
+    }
+
     fn present(&self, flip: &FlipItem) -> PresentResult {
         // The guest display buffer, read from guest memory (linear only for now; the native
         // backend's work completed before this). 10:10:10:2 (HDR class) or 8:8:8:8, down to
@@ -210,6 +225,16 @@ impl NativeHost for Host {
                     let o = ((y * ow + x) * 4) as usize;
                     out[o..o + 4].copy_from_slice(&px);
                     out[o + 3] = 255;
+                }
+            }
+            // DS_NATIVE_PRESENT_POISON=1 (diagnostic): mid-grey over the shown buffer after reading
+            // it, so the next frame's pixels tell whether the GPU wrote it at all.
+            static POISON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *POISON.get_or_init(|| crate::mem::env_is("DS_NATIVE_PRESENT_POISON", "1")) {
+                let grey: u32 = if hdr { 0xC020_0802 << 0 | 0x200 | 0x200 << 10 | 0x200 << 20 } else { 0xff80_8080 };
+                for i in 0..(bytes / 4) {
+                    // SAFETY: inside the covered guest mapping, kept by the table's lock.
+                    unsafe { std::ptr::write_volatile((b.addr + i * 4) as *mut u32, grey) };
                 }
             }
             Some(out)

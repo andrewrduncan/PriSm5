@@ -19,6 +19,41 @@ pub(super) struct Gfx {
     ring: OnceLock<Result<GpuBuf, String>>,
     stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
     pub(super) draws: AtomicU64,
+    /// Draw progress probe (DS_NATIVE_DRAW_PROBE=1): each draw's number written at its end.
+    probe: OnceLock<Option<GpuBuf>>,
+}
+
+/// The probe's monitor: issued draws and their descriptions, the probe's CPU address.
+static ISSUED: AtomicU64 = AtomicU64::new(0);
+static RECENT: Mutex<std::collections::VecDeque<(u64, String)>> = Mutex::new(std::collections::VecDeque::new());
+
+fn probe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_DRAW_PROBE").as_deref() == Ok("1"))
+}
+
+/// Watches the probe: when the GPU's completed draw number stops short of the issued ones for
+/// 1.5 s, names the first draw not completed.
+fn monitor(cpu: usize) {
+    std::thread::Builder::new().name("native-draw-probe".into()).spawn(move || {
+        let mut last = (0u64, Instant::now());
+        let mut said = 0u64;
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            // SAFETY: the probe buffer lives as long as the backend (the process).
+            let done = unsafe { std::ptr::read_volatile(cpu as *const u32) } as u64;
+            let issued = ISSUED.load(Ordering::Relaxed);
+            if done != last.0 {
+                last = (done, Instant::now());
+            }
+            if issued > done && last.1.elapsed() > Duration::from_millis(1500) && said != done + 1 {
+                said = done + 1;
+                let recent = RECENT.lock().unwrap();
+                let what = recent.iter().find(|(n, _)| *n == done + 1).map_or("(not recorded)".to_string(), |(_, d)| d.clone());
+                eprintln!("native draw probe: GPU stuck after draw {done} of {issued} issued; first incomplete draw {}: {what}", done + 1);
+            }
+        }
+    }).ok();
 }
 
 type StageKey = (u8, u64, u32, u32, u8, Vec<Option<Vec<u32>>>, Vec<(u32, u32)>);
@@ -119,10 +154,19 @@ impl NativeBackend {
             let info = read(0x28c70 + r);
             let base = (read(0x28c60 + r) as u64) << 8 | (read(0x28e40 + 4 * i as u32) as u64 & 0xff) << 40;
             if (info >> 2) & 0x1f != 0 && base != 0 {
-                let attrib3 = s.regs.get(&(0x28ee0 + 4 * i as u32)).copied().unwrap_or(0);
+                let mut attrib3 = s.regs.get(&(0x28ee0 + 4 * i as u32)).copied().unwrap_or(0);
+                // Display buffers are read by the presenter, linearly: render them linear.
+                if self.host.is_display_buffer(base) {
+                    attrib3 &= !(0x1f << 14);
+                }
                 // Keep the swizzle mode (14..18), dimension and resource type; drop metadata.
                 *t = Some(reemit::ColorTarget { va: base, attrib3: attrib3 & (0x1f << 14 | 3 << 24 | 0x1fff) });
             }
+        }
+        // Draw 13 of the title (six aliased colour targets) still hangs the GFX ring with depth
+        // and metadata off: multiple-target draws wait until it is understood.
+        if targets.iter().flatten().count() > 1 && std::env::var("DS_NATIVE_DRAW_MRT").as_deref() != Ok("1") {
+            return Err(format!("{at:#x}: multiple colour targets (GFX ring hang under investigation)"));
         }
         let es_p = reemit::Program { va: es.1.va, rsrc1: (es_rsrc1 & !0x3f) | granule(es.1.vgprs, gs_wave), rsrc2: es_rsrc2, user: es_user };
         let ps_p = reemit::Program { va: ps.1.va, rsrc1: (ps_rsrc1 & !0x3f) | granule(ps.1.vgprs, ps_wave), rsrc2: ps_rsrc2, user: ps_user };
@@ -162,7 +206,30 @@ impl NativeBackend {
             None => ib.draw_auto(count, instances),
         }
         ib.flush_cb();
-        self.graphics.draws.fetch_add(1, Ordering::Relaxed);
+        let n = self.graphics.draws.fetch_add(1, Ordering::Relaxed) + 1;
+        // Each draw ends with an end-of-pipe write of its number (with GL2 write-back): without
+        // it the next draw's CLEAR_STATE and preamble meet this one in flight and the GFX ring
+        // hangs (title, flip 3). DS_NATIVE_DRAW_PROBE=1 also watches the number from the CPU.
+        if let Some(p) = self.graphics.probe.get_or_init(|| {
+            let b = GpuBuf::new(&self.dev, 4096, false, false).ok()?;
+            if probe_on() {
+                monitor(b.cpu as usize);
+            }
+            Some(b)
+        }) {
+            ib.release(p.va, Some(n), false, true);
+        }
+        if probe_on() {
+            {
+                ISSUED.store(n, Ordering::Relaxed);
+                let tg: Vec<String> = targets.iter().enumerate().filter_map(|(i, t)| t.map(|t| format!("{i}:{:#x} info {:#x}", t.va, read(0x28c70 + 0x3c * i as u32)))).collect();
+                let mut r = RECENT.lock().unwrap();
+                r.push_back((n, format!("at {at:#x} es {:#x} ps {:#x} count {count} index {index:x?} prim {:#x} db_render {:#x} db_depth {:#x} cb_control {:#x} targets [{}]", es.1.va, ps.1.va, read(0x30908), read(0x28000), read(0x28800), read(0x28808), tg.join(", "))));
+                if r.len() > 4096 {
+                    r.pop_front();
+                }
+            }
+        }
         Ok(Item::Raw(ib.w))
     }
 
@@ -214,6 +281,19 @@ impl NativeBackend {
             }
         }
         let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+        if std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("1") {
+            let mut line = format!("native stage {stage:?} code {code_base:#x}:");
+            for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
+                let base = match (r.kind, d.as_deref()) {
+                    (ResKind::Image, Some([w0, w1, ..])) => Some(((*w0 as u64) | ((*w1 as u64) & 0xff) << 32) << 8),
+                    (ResKind::Buffer, Some([w0, w1, ..])) => Some((*w0 as u64) | ((*w1 as u64) & 0xffff) << 32),
+                    _ => None,
+                };
+                let head: Vec<String> = base.map(|b| (0..4).map(|k| self.host.read_u32(b + 4 * k).map_or("--".into(), |v| format!("{v:08x}"))).collect()).unwrap_or_default();
+                line += &format!(" [{i} {:?} {:x?} at {base:x?}: {}]", r.kind, d, head.join(" "));
+            }
+            eprintln!("{line}");
+        }
         let result = graphics::prepare_cached(&self.store, self.bridge, self.gfx, &words, launch, Descriptors::Guest(snap), read)
             .and_then(|p| {
                 let placed = self.place(&p.program, Access { reads: None, writes: None })?;

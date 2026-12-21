@@ -177,6 +177,11 @@ pub(super) fn image_prefix(
     for offset in (0..8).step_by(2) {
         a.sop1("s_mov_b64", desc + offset, S(source + offset));
     }
+    // Native-owned: render targets and storage are written without DCC, so reads ignore the
+    // metadata too (word 6's compression flags; gfx11 COMPRESSION_EN is bit 21).
+    if native_owned() && use_info.host == NativeGfx::Gfx11 {
+        a.sop2("s_and_b32", desc + 6, S(desc + 6), L(!0x00f0_0000u32));
+    }
     let shift = match use_info.host { NativeGfx::Gfx11 => 20, NativeGfx::Gfx12 => 17 };
     let format = if let Some(format) = static_format {
         L(format << shift)
