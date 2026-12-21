@@ -295,24 +295,34 @@ pub(super) fn wait(receipt: Ticket, timeout: Duration) -> WaitResult {
     }
 }
 
+/// Longest a recording thread waits for native raw writes before the GPU counts as hung.
+const HANG: Duration = Duration::from_secs(20);
+
+/// Waits for `tickets` (native raw writes a Vulkan recording overlaps). False when one failed,
+/// the device is lost or the run is shutting down; a wait past `HANG` loses the device
+/// (terminal), so a hung native queue cannot stall recording forever.
 pub(super) fn wait_recording(tickets: &TicketSet, kind: WaitKind) -> bool {
     let start = Instant::now();
     WAITS[kind as usize].fetch_add(1, Ordering::Relaxed);
     let complete = tickets.tickets().iter().all(|&ticket| loop {
         match wait(ticket, Duration::from_millis(100)) {
             WaitResult::Complete => break true,
-            WaitResult::Timeout if start.elapsed() < Duration::from_secs(30) => continue,
-            WaitResult::Timeout => {
-                if exec::lose_device() {
-                    crate::error!("gpu: native raw receipt {ticket:?} did not retire in 30 s");
-                }
-                break false;
-            }
             WaitResult::Failed => {
                 if !gpu::shutting_down() && exec::lose_device() {
                     crate::error!("gpu: native raw receipt {ticket:?} failed");
                 }
                 break false;
+            }
+            WaitResult::Timeout => {
+                if exec::DEVICE_LOST.load(Ordering::Relaxed) || gpu::shutting_down() {
+                    break false;
+                }
+                if start.elapsed() >= HANG {
+                    if exec::lose_device() {
+                        crate::error!("gpu: native raw receipt {ticket:?} did not retire in {} s", HANG.as_secs());
+                    }
+                    break false;
+                }
             }
         }
     });
