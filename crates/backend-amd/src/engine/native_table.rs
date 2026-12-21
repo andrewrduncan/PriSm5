@@ -59,6 +59,29 @@ pub(crate) fn fast_hash(bytes: &[u8]) -> u64 {
     h
 }
 
+/// The shadow's identity: the guest view with its window fields cleared (mip window, base array
+/// layer, MIN_LOD), so every view of one surface (a mip-chain pass's per-level views) shares
+/// one shadow and its writes; `view_descriptor` puts the window back.
+fn storage_key(mut words: [u32; 8]) -> [u32; 8] {
+    words[1] &= !(0xfff << 8);
+    words[3] &= !0x000f_f000;
+    words[4] &= !(0x1fff << 16);
+    words
+}
+
+/// The shadow's gfx11 descriptor narrowed to the guest view `words` (as LinearImagePlan's own
+/// view fields: mip window, array window, MIN_LOD).
+fn view_descriptor(mut d: [u32; 8], words: &[u32; 8]) -> [u32; 8] {
+    d[3] = (d[3] & !0x000f_f000) | (words[3] & 0x000f_f000);
+    if d[3] >> 28 == 13 {
+        d[4] = words[4] & 0x1fff_1fff;
+    }
+    let min_lod = (words[1] >> 8) & 4095;
+    d[5] = (d[5] & !(31 << 27)) | (min_lod & 31) << 27;
+    d[6] = (d[6] & !0x3ff) | min_lod >> 5;
+    d
+}
+
 fn hash_words<'a>(words: impl Iterator<Item = &'a [u32]>) -> u64 {
     let mut h = Fnv::new();
     for w in words {
@@ -202,14 +225,14 @@ impl NativeBackend {
                     self.table.lock().unwrap().stats[9] += 1;
                 }
                 None => {
-                    let image = self.shadow(words, written)?;
+                    let image = self.shadow(storage_key(words), written)?;
                     if written && std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
                         static SEEN: Mutex<Option<std::collections::HashSet<[u32; 8]>>> = Mutex::new(None);
                         if SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(words) {
                             eprintln!("native written shadow: T# {words:08x?}");
                         }
                     }
-                    table[slot] = image.descriptor();
+                    table[slot] = view_descriptor(image.descriptor(), &words);
                     keeps.push(Keep::Image(image, written));
                 }
             }
