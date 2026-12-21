@@ -6268,7 +6268,7 @@ pub unsafe fn export_draw_targets_dcc_storage_why(targets: &[(u64, u64)], sample
 /// in addition to the image ranges validated here. No DCC storage is admitted.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_compute_images_why(samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage]) -> Result<DrawTargetsExport, &'static str> {
-    unsafe { export_draw_targets_inner(NativeColourTargets::Compute, samples, storage_requests, None, None, false) }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Compute, samples, storage_requests, None, None, false, false) }
 }
 
 #[cfg(target_os = "linux")]
@@ -17912,7 +17912,52 @@ mod export_lease_tests {
         let alias = Tsharp { base, ..output };
         fill(&alias, [0.0; 4]);
         let alias = prepare_native_storage(&alias).unwrap();
-        assert!(unsafe { export_compute_images_why(std::slice::from_ref(&sample), std::slice::from_ref(&alias)) }.is_err());
+        let sample = prepare_native_sample(&tex, None).unwrap();
+        with(|im| {
+            assert!(im.map[&input_key].gpu_written);
+            assert_ne!(im.map[&input_key].image, im.map[&alias.0.key].image);
+        });
+        assert_eq!(unsafe { export_compute_images_why(std::slice::from_ref(&sample), std::slice::from_ref(&alias)) }.err(), Some("sample overlaps another GPU owned image"));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn compute_title_r32_2d_layout_calibration() {
+        crate::mem::reserve_guest_range().unwrap();
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        for (i, h) in [720, 90].into_iter().enumerate() {
+            let mut t = Tsharp::decode(&[0x038cf900, 0xc1400000, if h == 720 { 0x00b3c027 } else { 0x00164027 }, 0x91b00204, 0, 0x00700000, 0, 0]);
+            t.base = crate::mem::GUEST_BASE + 0x0100_0000 + i as u64 * 0x200000;
+            let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+            let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+            crate::mem::MEM.lock().map(t.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "R32 title compute layout").unwrap();
+            unsafe { std::ptr::write_bytes(t.base as *mut u8, 0, span as usize); }
+            let key = Images::key_of(&t).unwrap();
+            with(|im| {
+                let (storage, image, _) = im.view_full(&t, true, 0, None, None).unwrap();
+                im.reap(0, 0);
+                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+                im.one_shot(|cmd| {
+                    let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Uint([0x12345678, 0, 0, 0]), &[range]);
+                    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                });
+                let (view, selected, _) = im.view_full(&t, false, 0, None, None).unwrap();
+                assert_eq!(selected, image);
+                let c = super::super::vk::ctx();
+                let sampled_desc = super::super::vk::image_export::sampled_descriptor(c, view).unwrap();
+                let storage_desc = super::super::vk::image_export::storage_descriptor(c, storage).unwrap();
+                let backing = super::super::vk::image_export::sampled_backing(c, im.map[&key].mem).unwrap();
+                eprintln!("R32_UINT 160x{h} sample {:02x?}, storage {:02x?}, size {} align {} guest_span {span:#x}", sampled_desc, storage_desc, backing.size, backing.alignment);
+                assert!(backing.modifier.is_none());
+                let (_, raw) = im.diagnostic_read(key, 0, 0, false, false).unwrap();
+                assert_eq!(raw.len(), 160 * h as usize * 4);
+                assert!(raw.chunks_exact(4).all(|p| p == 0x12345678u32.to_le_bytes()));
+            });
+        }
     }
 
     #[test]

@@ -994,7 +994,7 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
         && matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
         && d.dim == super::ImageDim::D2 && !d.cube && !d.block_views && d.levels == 1 && d.depth_or_layers == 1
         && matches!((d.format, d.width, d.height),
-            (super::Format::R32_UINT, 160, 90) | (super::Format::R32_UINT | super::Format::B10G11R11_UFLOAT_PACK32, 1280, 720))
+            (super::Format::R32_UINT, 160, 90 | 720) | (super::Format::R32_UINT | super::Format::B10G11R11_UFLOAT_PACK32, 1280, 720))
         && d.usage.contains(super::ImageUsage::SAMPLED | super::ImageUsage::STORAGE) {
         if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
             return Ok(result);
