@@ -216,8 +216,11 @@ fn gfx1201_leased_dependent_piece() {
             (backing.offset, backing.row_pitch, backing.size),
             (0, u64::from(WIDTH) * 8, BYTES as u64)
         );
-        let bo = ImportedBuf::import(dev, backing.fd.as_raw_fd()).unwrap();
+        // A colour target accepts the device's high VA, but the producer also
+        // appears in the consumer's V#, which has a 48-bit address field.
+        let bo = ImportedBuf::import_32bit(dev, backing.fd.as_raw_fd()).unwrap();
         assert!(bo.size >= backing.size);
+        assert!(bo.va.checked_add(bo.size).is_some_and(|end| end <= 1 << 32));
         bo
     };
     let bo_a = import(backing_a);
@@ -345,8 +348,9 @@ fn gfx1201_leased_dependent_piece() {
         native_gfx::wait_piece_receipt(receipt.seq, Duration::from_secs(2)),
         gpu_backend::WaitResult::Complete
     );
-    assert_eq!(label.read_u64(0), u64::from(end_label));
-    assert_eq!(label.read_u64(8), 1);
+    // The encoder signals 32-bit EOP labels, leaving each high dword alone.
+    assert_eq!(label.read_u64(0) as u32, end_label);
+    assert_eq!(label.read_u64(8) as u32, 1);
     assert!(dev.new_fault().is_none());
     for (base, span) in [
         (producer.base, view_span),
