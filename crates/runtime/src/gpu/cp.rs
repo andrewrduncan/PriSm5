@@ -8153,6 +8153,14 @@ impl Cp {
                         &[(i, ..)] => super::exec::draw::color_surface(self, i).ok().flatten(),
                         _ => None,
                     };
+                    // A group draw (depth only, or several targets): every colour surface.
+                    let group: Option<Vec<super::images::Surface>> = if d.targets.len() == 1 { None } else {
+                        let all: Vec<_> = d.targets.iter().map(|&(i, ..)| super::exec::draw::color_surface(self, i).ok().flatten()).collect();
+                        if all.iter().any(Option::is_none) {
+                            return crate::native_vm::gfx_shadow::early("group colour surface missing");
+                        }
+                        Some(all.into_iter().flatten().collect())
+                    };
                     let depth_surface = if d.depth_target.is_some() { super::exec::draw::depth_surface(self) } else { None };
                     if d.depth_target.is_some() && depth_surface.is_none() {
                         return crate::native_vm::gfx_shadow::early("no depth surface");
@@ -8175,7 +8183,23 @@ impl Cp {
                             return crate::native_vm::gfx_shadow::early("buffer read aliases a GPU-written image");
                         }
                     }
-                    let Some(s) = surface else { return crate::native_vm::gfx_shadow::early("no colour surface") };
+                    if let Some(group) = &group {
+                        // Each target's bookkeeping in slot order; the group export takes no DCC
+                        // or CMASK target, so any metadata keeps the draw translated.
+                        for s in group {
+                            if s.meta != 0 {
+                                return crate::native_vm::gfx_shadow::early("group target with DCC or CMASK metadata");
+                            }
+                            let Ok(t) = super::images::prepare_native_dcc_target(s) else { return crate::native_vm::gfx_shadow::early("colour target bookkeeping failed") };
+                            e.claim_meta(t.key, s.meta, s.clear);
+                        }
+                        d.meta_idle = true;
+                    }
+                    let surface = if group.is_some() { None } else { surface };
+                    if group.is_none() && surface.is_none() {
+                        return crate::native_vm::gfx_shadow::early("no colour surface");
+                    }
+                    if let Some(s) = surface {
                     // (MEM's entry: the ordinary target bookkeeping without the TLS memo.)
                     let Ok(t) = super::images::prepare_native_dcc_target(&s) else { return crate::native_vm::gfx_shadow::early("colour target bookkeeping failed") };
                     e.claim_meta(t.key, s.meta, s.clear);
@@ -8195,6 +8219,7 @@ impl Cp {
                             }
                         }
                         d.meta_idle = e.meta_idle(s.meta);
+                    }
                     }
                     // The depth target's own bookkeeping, as the translated draw does it; its
                     // HTILE claim must be idle too (the native draw writes no HTILE).

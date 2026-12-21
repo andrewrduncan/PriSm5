@@ -427,8 +427,8 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
             drop(g);
             if replace() {
                 // Refuse known unsupported work before flushing Vulkan.
-                let why = if d.targets.len() != 1 {
-                    "colour target count"
+                let why = if d.targets.len() > 8 || (d.targets.is_empty() && d.depth_target.is_none()) {
+                    if d.targets.is_empty() { "no colour or native depth target" } else { "colour target count" }
                 } else if d.depth {
                     depth_why
                 } else if !d.es.color_only {
