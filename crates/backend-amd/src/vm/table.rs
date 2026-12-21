@@ -172,6 +172,39 @@ impl Table {
         false
     }
 
+    /// Resolves each byte of each span to the live imported BOs that back it.
+    /// Adjacent guest intervals can refer to different sections or alias the same BO.
+    pub(super) fn live_bos(&self, spans: &[(u64, u64)]) -> Result<BTreeSet<BoId>, String> {
+        let mut bos = BTreeSet::new();
+        for &(va, len) in spans {
+            let end = va.checked_add(len).ok_or("native BO span overflows")?;
+            if len == 0 {
+                continue;
+            }
+            let first = self.ivs.range(..=va).next_back()
+                .filter(|(_, iv)| iv.end > va).map_or(va, |(&start, _)| start);
+            let mut at = va;
+            for (&start, iv) in self.ivs.range(first..end) {
+                if start > at || iv.state != State::Live {
+                    break;
+                }
+                let (sec, base) = iv.src.ok_or("live native BO interval has no backing")?;
+                let stop = end.min(iv.end);
+                let offset = base + (at - start);
+                for index in offset / self.chunk..=(offset + (stop - at) - 1) / self.chunk {
+                    let chunk = self.chunks.get(&ChunkId { sec, index })
+                        .ok_or("live native BO interval has no imported chunk")?;
+                    bos.insert(chunk.bo);
+                }
+                at = stop;
+            }
+            if at != end {
+                return Err(format!("native BO span {va:#x}+{len:#x} is not live at {at:#x}"));
+            }
+        }
+        Ok(bos)
+    }
+
     /// Guest-mapped ranges the GPU cannot reach, within `[va, va + len)`.
     pub fn unbacked_in(&self, va: u64, len: u64) -> Vec<(u64, u64)> {
         let end = va + len;
@@ -613,6 +646,31 @@ mod tests {
         assert!(t.gpu_live(0x10_0000_0000, 6 * MB) && t.gpu_live(0x20_0000_0000, MB));
         assert!(!t.gpu_live(0x10_0000_0000, 7 * MB));
         agree(&t, &k);
+    }
+
+    #[test]
+    fn live_bos_selects_physical_chunks_and_rejects_non_live_bytes() {
+        let (mut t, mut k) = (Table::new(4 * PAGE), FakeVm::default());
+        let now = TicketSet::EMPTY;
+        let base = 0x10_0000_0000;
+        let alias = 0x20_0000_0000;
+        assert_eq!(t.mapped(&mut k, base, 7 * PAGE, Some((D, 3 * PAGE)), &now), 0);
+        assert_eq!(t.mapped(&mut k, alias, PAGE, Some((D, 4 * PAGE)), &now), 0);
+        assert_eq!(t.mapped(&mut k, alias + PAGE, PAGE, None, &now), PAGE);
+
+        // Cross a chunk at a non-aligned byte, deduplicate the aliased second chunk,
+        // and omit the third imported chunk touched by neither span.
+        assert_eq!(t.live_bos(&[(base + PAGE - 1, 2), (alias + 1, 1)]).unwrap(),
+            BTreeSet::from([1, 2]));
+        assert!(t.live_bos(&[(base - 1, 2)]).is_err());
+        assert!(t.live_bos(&[(base + 7 * PAGE - 1, 2)]).is_err());
+        assert!(t.live_bos(&[(alias + PAGE - 1, 2)]).is_err());
+        assert!(t.live_bos(&[(u64::MAX, 2)]).is_err());
+        assert!(t.live_bos(&[(u64::MAX, 0)]).unwrap().is_empty());
+
+        t.unmapping(base + PAGE, PAGE, &ts(1, 7));
+        assert!(t.live_bos(&[(base + PAGE - 1, 2)]).is_err());
+        assert_eq!(t.live_bos(&[(alias, PAGE)]).unwrap(), BTreeSet::from([2]));
     }
 
     #[test]

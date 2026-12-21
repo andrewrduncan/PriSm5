@@ -5,7 +5,7 @@
 use super::table::{BoId, ChunkId, Kernel, Section};
 use crate::device::Device;
 use crate::drm::{self, Bo};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
@@ -176,6 +176,25 @@ fn udmabuf(dev: RawFd, memfd: RawFd, off: u64, len: u64) -> Result<OwnedFd, Stri
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// A selected BO list retained by its submitter through each ioctl.
+pub struct AccessBoList {
+    dev: Arc<Device>,
+    handle: u32,
+}
+
+impl AccessBoList {
+    pub(crate) fn handle(&self) -> u32 { self.handle }
+}
+
+impl Drop for AccessBoList {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            // SAFETY: this list is private to its submitter and all calls using it returned.
+            unsafe { (self.dev.drm.f.amdgpu_bo_list_destroy_raw)(self.dev.dev, self.handle) };
+        }
+    }
+}
+
 pub struct DrmKernel {
     dev: Arc<Device>,
     files: Arc<dyn SectionFiles>,
@@ -317,6 +336,26 @@ impl DrmKernel {
         }
         self.old_lists.push(h);
         Ok(h)
+    }
+
+    /// A one-off list for proven guest accesses and explicitly imported images.
+    pub(super) fn access_bo_list(&self, bos: BTreeSet<BoId>, extra: &[u32]) -> Result<AccessBoList, String> {
+        let mut handles: BTreeSet<_> = extra.iter().copied().collect();
+        for bo in bos {
+            handles.insert(self.bos.get(&bo).ok_or("native Access BO is no longer imported")?.kms);
+        }
+        if handles.is_empty() {
+            return Ok(AccessBoList { dev: self.dev.clone(), handle: 0 });
+        }
+        let mut entries: Vec<_> = handles.into_iter()
+            .map(|bo_handle| drm::BoListEntry { bo_handle, bo_priority: 0 }).collect();
+        let mut handle = 0;
+        // SAFETY: valid entry array and out pointer.
+        let r = unsafe { (self.dev.drm.f.amdgpu_bo_list_create_raw)(self.dev.dev, entries.len() as u32, entries.as_mut_ptr(), &mut handle) };
+        if r != 0 {
+            return Err(format!("amdgpu_bo_list_create_raw ({} Access BOs): {}", entries.len(), drm::errno_text(r)));
+        }
+        Ok(AccessBoList { dev: self.dev.clone(), handle })
     }
 
     /// Destroys replaced lists: call only when no submit can still name them.
