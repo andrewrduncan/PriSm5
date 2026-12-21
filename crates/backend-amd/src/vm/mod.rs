@@ -256,7 +256,7 @@ mod manager {
         /// Select the live BOs of complete Access. The caller keeps guest
         /// map/replace exclusion from its snapshot through all submits that
         /// use the list. Pending VM operations refuse a guarded preflight.
-        pub(crate) fn prepare_access_bo_list(
+        pub fn prepare_access_bo_list(
             &self, spans: &[(u64, u64)], extra: &[u32], wait: bool,
         ) -> Result<super::kernel::AccessBoList, String> {
             let st = if wait {
@@ -275,8 +275,9 @@ mod manager {
 
         /// Publish a ticket with a prepared Access list. Caller-held guest
         /// mapping exclusion keeps the list valid after the preflight and
-        /// through the CS ioctl. The kernel retains its own BO references.
-        pub(crate) fn with_prepared_access_bo_list<R>(
+        /// through the CS ioctl. Use the same manager that prepared the list.
+        /// The kernel retains its own BO references.
+        pub fn with_prepared_access_bo_list<R>(
             &self, list: &super::kernel::AccessBoList, publish: impl FnOnce(), submit: impl FnOnce(u32) -> R,
         ) -> R {
             if self.worker.is_some() {

@@ -176,8 +176,8 @@ fn udmabuf(dev: RawFd, memfd: RawFd, off: u64, len: u64) -> Result<OwnedFd, Stri
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// A private BO list handle retained by its submitter through each ioctl.
-pub(crate) struct AccessBoList {
+/// A selected BO list retained by its submitter through each ioctl.
+pub struct AccessBoList {
     dev: Arc<Device>,
     handle: u32,
 }
