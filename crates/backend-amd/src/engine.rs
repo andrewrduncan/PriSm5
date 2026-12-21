@@ -719,7 +719,7 @@ impl NativeBackend {
                     self.dispatches.fetch_add(1, Ordering::Relaxed);
                 }
                 Op::Draw(d) if before_read.is_none() => {
-                    let item = self.draw(list, work, d)?;
+                    let item = self.draw(list, work, d, lane, access)?;
                     out.push(entry(item));
                 }
                 op => return Err(format!("{at:#x}: {}{}", unsupported(&op), packet_name(&op, work.node.opcode()))),
