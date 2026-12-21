@@ -125,10 +125,10 @@ mod tests {
         register_shader(base, 0, 48, || None);
         assert!(!writes_registered_shader_code(&[(base + 48, 1)]));
 
-        let unsized = base + 0x100000;
-        register_shader(unsized, 0, 0, || None);
-        assert!(writes_registered_shader_code(&[(unsized + MAX_SCANNED_SHADER_CODE_BYTES as u64 - 1, 1)]));
-        assert!(!writes_registered_shader_code(&[(unsized + MAX_SCANNED_SHADER_CODE_BYTES as u64, 1)]));
+        let unknown_size = base + 0x100000;
+        register_shader(unknown_size, 0, 0, || None);
+        assert!(writes_registered_shader_code(&[(unknown_size + MAX_SCANNED_SHADER_CODE_BYTES as u64 - 1, 1)]));
+        assert!(!writes_registered_shader_code(&[(unknown_size + MAX_SCANNED_SHADER_CODE_BYTES as u64, 1)]));
     }
 
     #[test]
