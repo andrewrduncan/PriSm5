@@ -93,8 +93,8 @@ impl GuestSurface {
             }
             8 | 9 | 11 | 12 | 13 => {
                 let layers = if kind >= 11 { depth } else { 1 };
-                if first_layer >= layers || (kind == 11 && layers % 6 != 0)
-                    || (layers > 1 && surface::is_xor(sw)) {
+                // (XOR arrays: the slice enters the swizzle pattern, `Layout::offset`.)
+                if first_layer >= layers || (kind == 11 && layers % 6 != 0) {
                     return Err("image layer range");
                 }
                 let planes = surface::layout(sw, elem, width, height, levels, format.block, pipes)
