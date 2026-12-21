@@ -348,11 +348,11 @@ fn radv_texture_words(bytes: &[u8]) -> Option<[u32; 8]> {
     Some(words)
 }
 
-/// Logical properties of a same-format, noncompressed, single-layer 2D
-/// sampled view. The caller derives these from the actual Vulkan image and
-/// view, after matching the guest resource's format and subresource range.
+/// Logical properties common to same-format, noncompressed sampled views.
+/// The caller derives these from the actual Vulkan image and view, after
+/// matching the guest resource's format and subresource range.
 #[derive(Clone, Copy, Debug)]
-pub struct RadvSampled2dLayout {
+pub struct RadvSampledLayout {
     pub format: HostImageFormat,
     pub width: u32,
     pub height: u32,
@@ -360,6 +360,15 @@ pub struct RadvSampled2dLayout {
     pub base_level: u32,
     pub level_count: u32,
     pub dst_sel: u16,
+}
+
+pub type RadvSampled2dLayout = RadvSampledLayout;
+
+#[derive(Clone, Copy, Debug)]
+pub enum RadvSampledDimension {
+    D2,
+    D2Array { layers: u32, base_layer: u32, layer_count: u32 },
+    D3 { depth: u32 },
 }
 
 /// Check the driver's actual GFX11 optimal 64KB_R_X sampled descriptors
@@ -373,9 +382,34 @@ pub fn validate_gfx11_radv_optimal_2d_sampled(
     gfx: GfxLevel, descriptor: &[u8], allocation_descriptor: &[u8],
     size: u64, alignment: u64, layout: RadvSampled2dLayout,
 ) -> Option<u64> {
+    validate_gfx11_radv_optimal_sampled(gfx, descriptor, allocation_descriptor, size, alignment, layout, RadvSampledDimension::D2)
+}
+
+/// Same descriptor proof for a 2D array (64KB_R_X) or a 3D SRV (64KB_S_X).
+/// The driver must supply a full allocation view with the same resource type,
+/// format and base; sliced 3D/UAV or 2D reinterpretations are not covered.
+pub fn validate_gfx11_radv_optimal_sampled(
+    gfx: GfxLevel, descriptor: &[u8], allocation_descriptor: &[u8],
+    size: u64, alignment: u64, layout: RadvSampledLayout, dimension: RadvSampledDimension,
+) -> Option<u64> {
+    let (image_type, mode, base_word4, view_word4, layers, depth) = match dimension {
+        RadvSampledDimension::D2 => (9, 27, 0, 0, 1, 1),
+        RadvSampledDimension::D2Array { layers, base_layer, layer_count } => {
+            if !(1..=8192).contains(&layers) || layer_count == 0 || base_layer.checked_add(layer_count)? > layers {
+                return None;
+            }
+            (13, 27, layers - 1, (base_layer << 16) | (base_layer + layer_count - 1), layers, 1)
+        }
+        RadvSampledDimension::D3 { depth } => {
+            if !(1..=8192).contains(&depth) {
+                return None;
+            }
+            (10, 25, depth - 1, depth - 1, 1, depth)
+        }
+    };
     if !matches!(gfx, GfxLevel::Gfx11 | GfxLevel::Gfx11_5)
         || !(1..=16384).contains(&layout.width) || !(1..=16384).contains(&layout.height)
-        || !(1..=16).contains(&layout.levels) || layout.levels > layout.width.max(layout.height).ilog2() + 1
+        || !(1..=16).contains(&layout.levels) || layout.levels > layout.width.max(layout.height).max(depth).ilog2() + 1
         || layout.level_count == 0 || layout.base_level.checked_add(layout.level_count)? > layout.levels
         || layout.dst_sel > 0xfff || (0..4).any(|i| matches!((layout.dst_sel >> (i * 3)) & 7, 2 | 3))
         || alignment < 65536 || !alignment.is_power_of_two() || size % alignment != 0
@@ -385,7 +419,8 @@ pub fn validate_gfx11_radv_optimal_2d_sampled(
     let minimum = (0..layout.levels).try_fold(0u64, |sum, mip| {
         let w = u64::from((layout.width >> mip).max(1));
         let h = u64::from((layout.height >> mip).max(1));
-        sum.checked_add(w.checked_mul(h)?.checked_mul(layout.format.texel_bytes())?)
+        let d = u64::from((depth >> mip).max(1));
+        sum.checked_add(w.checked_mul(h)?.checked_mul(d)?.checked_mul(u64::from(layers))?.checked_mul(layout.format.texel_bytes())?)
     })?;
     if size < minimum {
         return None;
@@ -401,15 +436,15 @@ pub fn validate_gfx11_radv_optimal_2d_sampled(
         HostImageFormat::Rg8Unorm | HostImageFormat::Rg16Float | HostImageFormat::Rg32Float => 0x22c,
         _ => 0xfac,
     };
-    let check = |t: &[u32; 8], first: u32, count: u32, swizzle: u16| {
+    let check = |t: &[u32; 8], first: u32, count: u32, swizzle: u16, word4: u32| {
         t[1] & !0xff == word1 && t[2] == word2
-            && t[3] >> 28 == 9 && (t[3] >> 20) & 31 == 27
+            && t[3] >> 28 == image_type && (t[3] >> 20) & 31 == mode
             && (t[3] >> 25) & 7 <= 5
             && t[3] & 0xfffff == (u32::from(swizzle) | (first << 12) | ((first + count - 1) << 16))
-            && t[4] == 0 && t[5] & !(7 << 20) == 0 && t[6] == 0 && t[7] == 0
+            && t[4] == word4 && t[5] & !(7 << 20) == 0 && t[6] == 0 && t[7] == 0
     };
-    if !check(&base, 0, layout.levels, identity)
-        || !check(&descriptor, layout.base_level, layout.level_count, layout.dst_sel)
+    if !check(&base, 0, layout.levels, identity, base_word4)
+        || !check(&descriptor, layout.base_level, layout.level_count, layout.dst_sel, view_word4)
         || descriptor[3] & !0xfffff != base[3] & !0xfffff || descriptor[5] != base[5]
     {
         return None;
@@ -714,6 +749,39 @@ mod tests {
         view[3] = 0x93b30924;
         assert!(validate(view, base, 65536, layout).is_some());
         assert!(validate(view, base, 65536, RadvSampled2dLayout { width: 74, ..layout }).is_none());
+    }
+
+    #[test]
+    fn gfx11_optimal_sampled_array_and_volume_require_computed_subresources() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let validate = |view, base, size, layout, dimension| validate_gfx11_radv_optimal_sampled(
+            GfxLevel::Gfx11_5, &bytes(view), &bytes(base), size, 65536, layout, dimension);
+        // Actual GFX1151 five-layer sRGB array driver descriptor.
+        let array = [0x01000000, 0xc4200080, 0x03ffc3ff, 0xd1b00fac, 4, 0x00400000, 0, 0];
+        let layout = RadvSampledLayout { format: HostImageFormat::Rgba8Srgb, width: 4096, height: 4096, levels: 1, base_level: 0, level_count: 1, dst_sel: 0xfac };
+        let dimension = RadvSampledDimension::D2Array { layers: 5, base_layer: 0, layer_count: 5 };
+        assert!(validate(array, array, 335_544_320, layout, dimension).is_some());
+        let mut selected = array;
+        selected[4] = (2 << 16) | 3;
+        let dimension = RadvSampledDimension::D2Array { layers: 5, base_layer: 2, layer_count: 2 };
+        assert!(validate(selected, array, 335_544_320, layout, dimension).is_some());
+        assert!(validate(array, array, 335_544_320, layout, dimension).is_none());
+        assert!(validate(selected, array, 335_544_320, layout, RadvSampledDimension::D2Array { layers: 5, base_layer: 4, layer_count: 2 }).is_none());
+        assert!(validate(selected, array, 4 * 4096 * 4096, layout, dimension).is_none());
+        // Actual independent GFX1151 RGBA16F 3D OPAQUE allocation descriptor.
+        let volume = [0x01002000, 0x43900080, 0x001dc035, 0xa1900fac, 0x47, 0x00400000, 0, 0];
+        let layout = RadvSampledLayout { format: HostImageFormat::Rgba16Float, width: 214, height: 120, levels: 1, base_level: 0, level_count: 1, dst_sel: 0xfac };
+        let dimension = RadvSampledDimension::D3 { depth: 72 };
+        assert!(validate(volume, volume, 18_350_080, layout, dimension).is_some());
+        assert!(validate(volume, volume, 18_350_080, layout, RadvSampledDimension::D3 { depth: 71 }).is_none());
+        assert!(validate(volume, volume, 4 * 65536, layout, dimension).is_none());
+        let mut uav = volume;
+        uav[5] |= 1;
+        assert!(validate(uav, volume, 18_350_080, layout, dimension).is_none());
+        // A non-captured two-level small volume exercises depth minification.
+        let volume = [0x01002000, 0x03910080, 0x00010002, 0xa1910fac, 7, 0x00400000, 0, 0];
+        let layout = RadvSampledLayout { format: HostImageFormat::Rgba16Float, width: 9, height: 5, levels: 2, base_level: 0, level_count: 2, dst_sel: 0xfac };
+        assert!(validate(volume, volume, 65536, layout, RadvSampledDimension::D3 { depth: 8 }).is_some());
     }
 
     #[test]
