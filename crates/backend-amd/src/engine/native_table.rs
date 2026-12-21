@@ -230,7 +230,15 @@ impl NativeBackend {
             let pool = t.pool.get_or_insert_with(|| Arc::new(NativeImagePool::new(dev, POOL_BYTES))).clone();
             (generation, known, pool)
         };
-        let plan = LinearImagePlan::new(self.gfx, GuestTexture::decode(words), Some(GUEST_PIPES_LOG2)).map_err(|e| {
+        // Native-owned memory never holds DCC data: native writes are uncompressed (every T#
+        // conversion strips COMPRESSION_EN), so the guest's compression flags and metadata
+        // address describe nothing; the shadow reads the plain texels.
+        let mut plain = words;
+        if reenc::native_owned() {
+            plain[6] &= !0xfff0_0000;
+            plain[7] = 0;
+        }
+        let plan = LinearImagePlan::new(self.gfx, GuestTexture::decode(plain), Some(GUEST_PIPES_LOG2)).map_err(|e| {
             // The first T#s of each refusal, for the shadow owner (the skip table drops hex).
             static SEEN: Mutex<Option<HashMap<&'static str, u32>>> = Mutex::new(None);
             let mut seen = SEEN.lock().unwrap();
