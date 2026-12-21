@@ -569,3 +569,94 @@ fn note_refusal(why: &'static str, d: &DrawIn) {
         }
     }
 }
+
+/// Why a draw is not admitted for a native piece (R2 05:56Z).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    Refused(&'static str),
+    /// An image needs a fast clear resolved (Vulkan work) first: Composite ends the piece and
+    /// routes the resolve to Vulkan, or routes the draw to Vulkan.
+    NeedsResolve(super::images::ImageKey),
+    /// Indirect draws go to Vulkan for now (counted).
+    Indirect,
+}
+
+impl From<super::images::NativeImageAdmissionError> for Why {
+    fn from(e: super::images::NativeImageAdmissionError) -> Self {
+        match e {
+            super::images::NativeImageAdmissionError::NeedsResolve(k) => Why::NeedsResolve(k),
+            super::images::NativeImageAdmissionError::Refused(r) => Why::Refused(r),
+        }
+    }
+}
+
+/// An admitted draw, plain data (no guard held): the draw (registers, programs, descriptors
+/// and the prepared image tokens in it), its targets' tokens, and what it reads and writes.
+/// Submission (the lease, imports, IB, ticket) is a separate step.
+pub struct PreparedDraw {
+    pub draw: DrawIn,
+    pub colour: Vec<super::images::PreparedNativeColourTarget>,
+    pub depth: Option<super::images::PreparedNativeDepthTarget>,
+    /// Guest ranges of the read-only buffers (V# snapshots and global pointers).
+    pub buffer_reads: Vec<(u64, u64)>,
+    pub image_reads: Vec<super::images::NativeImageUse>,
+    pub image_writes: Vec<super::images::NativeImageUse>,
+}
+
+/// Admits an admitted-state draw (`draw`'s result) for a native piece from register state
+/// alone: no Cp, no executor, no Vulkan recording or view creation (MEM's dry preparation).
+/// Fast clears pending on any image come back as `Why::NeedsResolve`.
+pub fn admit_draw(regs: &(impl GfxRegs + ?Sized), mut d: DrawIn) -> Result<PreparedDraw, Why> {
+    use super::images;
+    if d.depth {
+        return Err(Why::Refused("depth or stencil operation"));
+    }
+    if d.ps.host_images {
+        for (slot, t) in d.ps.images.iter().enumerate() {
+            let Some(words) = t else { continue };
+            let t = super::desc::Tsharp::decode(words);
+            if d.ps.writable.get(slot).copied().unwrap_or(false) {
+                d.storage.push(images::prepare_native_storage_dry(&t, None, false)?);
+                d.storage_slots.push(slot);
+            } else {
+                d.samples.push(images::prepare_native_sample_dry(&t, None)?);
+                d.sample_slots.push(slot);
+            }
+        }
+    }
+    let mut colour = Vec::with_capacity(d.targets.len());
+    for k in 0..d.targets.len() {
+        let i = d.targets[k].0;
+        let s = super::exec::draw::color_surface(regs, i).ok().flatten().ok_or(Why::Refused("no colour surface"))?;
+        if s.meta != 0 {
+            // DCC/CMASK targets need the qualified metadata span (GTASPEED's DCC layout).
+            return Err(Why::Refused("colour target metadata span not qualified"));
+        }
+        let span = crate::native_vm::gfx_shadow::target_span(&d, k).ok_or(Why::Refused("colour target layout"))?;
+        colour.push(images::prepare_native_colour_target_dry(&s, span)?);
+    }
+    let depth = match crate::native_vm::gfx_shadow::depth_request(&d).map_err(Why::Refused)? {
+        Some(request) => {
+            let z = super::exec::draw::depth_surface(regs).ok_or(Why::Refused("no depth surface"))?;
+            if z.meta != 0 {
+                return Err(Why::Refused("depth target metadata span not qualified"));
+            }
+            Some(images::prepare_native_depth_target_dry(&z, request, None)?)
+        }
+        None => None,
+    };
+    let mut buffer_reads: Vec<(u64, u64)> = d.es.buffers.iter().chain(&d.ps.buffers).flatten().filter_map(|v| super::native_cs::vsharp_range(v).ok()).collect();
+    buffer_reads.extend(d.es.globals.iter().chain(&d.ps.globals).copied());
+    if images::native_buffers_alias_images(&[], &buffer_reads).is_some() {
+        return Err(Why::Refused("buffer read aliases a GPU-written image"));
+    }
+    let image_reads: Vec<_> = d.samples.iter().map(|p| p.image_use()).collect();
+    let mut image_writes: Vec<_> = colour.iter().map(|c| c.image_use()).chain(d.storage.iter().map(|p| p.image_use())).collect();
+    if let Some(z) = &depth {
+        image_writes.push(z.image_use.clone());
+    }
+    if !images::native_draw_image_uses_disjoint(&image_reads, &image_writes) {
+        return Err(Why::Refused("draw reads an image it writes"));
+    }
+    Ok(PreparedDraw { draw: d, colour, depth, buffer_reads, image_reads, image_writes })
+}

@@ -1014,6 +1014,18 @@ fn table_views(m: &Mirror, sh: &Shadow, slots: &[usize], backings: &[crate::gpu:
 
 /// The leased depth export, imported as the re-emitted depth target: RADV's OPAQUE_FD
 /// image, plain 64KB_Z_X (the BO's own tiling metadata says so), at the guest's size.
+/// The depth target's guest footprint (depth plane, and stencil plane when bound).
+pub fn depth_request(d: &DrawIn) -> Result<Option<crate::gpu::images::NativeDepthRequest>, &'static str> {
+    use crate::gpu::tiling;
+    let Some((zbase, zw, zh, zsw, stencil)) = d.depth_target else { return Ok(None) };
+    let zspan = tiling::layout(zsw, 2, zw, zh, 1, false).ok_or("guest depth tiling")?.size(1);
+    let (sbase, sspan) = match stencil {
+        Some((sbase, ssw)) => (sbase, tiling::layout(ssw, 0, zw, zh, 1, false).ok_or("guest stencil tiling")?.size(1)),
+        None => (0, 0),
+    };
+    Ok(Some(crate::gpu::images::NativeDepthRequest { depth_base: zbase, depth_span: zspan, stencil_base: sbase, stencil_span: sspan }))
+}
+
 fn depth_import(m: &Mirror, d: &DrawIn, depth: Option<&crate::gpu::images::NativeDepthExport>) -> Result<Option<(reemit::DepthTarget, Arc<backend_amd::queue::ImportedBuf>)>, String> {
     use std::os::fd::AsRawFd;
     if let Some((_, zw, zh, _, stencil)) = d.depth_target {
@@ -1266,7 +1278,15 @@ fn check_done(m: &Mirror, sh: &mut Shadow, seq: u64, n: u64, count: u32) -> Resu
 /// The guest span of the draw's single colour target (CB_COLORn_INFO, ATTRIB2, ATTRIB3), as
 /// the replacement exports it.
 pub fn colour_span(d: &DrawIn) -> Option<u64> {
-    let &[(i, info, attrib2, ..)] = d.targets.as_slice() else { return None };
+    if d.targets.len() != 1 {
+        return None;
+    }
+    target_span(d, 0)
+}
+
+/// The guest span of colour target `k` of the draw (its tiled layout, one layer and level).
+pub fn target_span(d: &DrawIn, k: usize) -> Option<u64> {
+    let &(i, info, attrib2, ..) = d.targets.get(k)?;
     let attrib3 = d.regs.iter().find(|r| r.0 == 0x28ee0 + 4 * i).map_or(0, |r| r.1);
     let (h, w) = ((attrib2 & 0x3fff) + 1, ((attrib2 >> 14) & 0x3fff) + 1);
     let b = bpp((info >> 2) & 0x1f)?;
