@@ -210,6 +210,7 @@ pub struct LinearImagePlan {
     layout: surface::Layout,
     layers: u32,
     array: bool,
+    volume: bool,
     view_words: [u32; 3],
 }
 
@@ -218,8 +219,10 @@ impl LinearImagePlan {
         let [_, w1, _, w3, w4, w5, ..] = texture.words;
         let kind = w3 >> 28;
         let levels = ((w5 >> 4) & 15) + 1;
-        let layers = if kind == 13 { (w4 & 8191) + 1 } else { 1 };
-        if !matches!(kind, 9 | 13) || (kind == 9 && w4 != 0) {
+        let layers = if matches!(kind, 10 | 13) { (w4 & 8191) + 1 } else { 1 };
+        // 3D: one mip, a stack of linear 2D slices (as the 2D array layout) on gfx11.
+        let volume = kind == 10 && levels == 1 && !gfx.is_gfx12() && w4 >> 13 == 0;
+        if !(matches!(kind, 9 | 13) || volume) || (kind == 9 && w4 != 0) {
             return Err("native linear descriptor needs a plain 2D texture");
         }
         let min_lod = (w1 >> 8) & 4095;
@@ -243,7 +246,7 @@ impl LinearImagePlan {
         };
         host_image_2d_descriptor(gfx, host).ok_or("native linear descriptor shape")?;
         let view_words = [w3 & 0x000f_f000, w4, min_lod];
-        Ok(Self { bc, guest, host, layout, layers, array: kind == 13, view_words })
+        Ok(Self { bc, guest, host, layout, layers, array: kind == 13, volume, view_words })
     }
 
     pub fn guest_range(&self) -> Range<u64> {
@@ -264,7 +267,10 @@ impl LinearImagePlan {
             let levels = (self.layout.mips.len() - 1) as u32;
             descriptor[1] |= levels << 16;
             descriptor[3] |= mip_window;
-            if self.array {
+            if self.volume {
+                descriptor[3] = (descriptor[3] & !(15 << 28)) | (10 << 28);
+                descriptor[4] = self.layers - 1;
+            } else if self.array {
                 descriptor[3] = (descriptor[3] & !(15 << 28)) | (13 << 28);
                 descriptor[4] = array_window & 0x1fff_1fff;
             } else if levels != 0 {
