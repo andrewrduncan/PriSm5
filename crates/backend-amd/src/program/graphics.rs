@@ -348,6 +348,77 @@ fn radv_texture_words(bytes: &[u8]) -> Option<[u32; 8]> {
     Some(words)
 }
 
+/// Logical properties of a same-format, noncompressed, single-layer 2D
+/// sampled view. The caller derives these from the actual Vulkan image and
+/// view, after matching the guest resource's format and subresource range.
+#[derive(Clone, Copy, Debug)]
+pub struct RadvSampled2dLayout {
+    pub format: HostImageFormat,
+    pub width: u32,
+    pub height: u32,
+    pub levels: u32,
+    pub base_level: u32,
+    pub level_count: u32,
+    pub dst_sel: u16,
+}
+
+/// Check the driver's actual GFX11 optimal 64KB_R_X sampled descriptors
+/// against the computed view and allocation properties, without relocating
+/// either descriptor. Returns the shared source base address. The caller
+/// proves a qualified format/layout, dedicated OPAQUE_FD single-plane
+/// allocation of the supplied Vulkan requirement size/alignment, no alias
+/// or feedback, and a lease for all levels. This checks the descriptor;
+/// ownership, lifetime and physical import qualification belong to the caller.
+pub fn validate_gfx11_radv_optimal_2d_sampled(
+    gfx: GfxLevel, descriptor: &[u8], allocation_descriptor: &[u8],
+    size: u64, alignment: u64, layout: RadvSampled2dLayout,
+) -> Option<u64> {
+    if !matches!(gfx, GfxLevel::Gfx11 | GfxLevel::Gfx11_5)
+        || !(1..=16384).contains(&layout.width) || !(1..=16384).contains(&layout.height)
+        || !(1..=16).contains(&layout.levels) || layout.levels > layout.width.max(layout.height).ilog2() + 1
+        || layout.level_count == 0 || layout.base_level.checked_add(layout.level_count)? > layout.levels
+        || layout.dst_sel > 0xfff || (0..4).any(|i| matches!((layout.dst_sel >> (i * 3)) & 7, 2 | 3))
+        || alignment < 65536 || !alignment.is_power_of_two() || size % alignment != 0
+    {
+        return None;
+    }
+    let minimum = (0..layout.levels).try_fold(0u64, |sum, mip| {
+        let w = u64::from((layout.width >> mip).max(1));
+        let h = u64::from((layout.height >> mip).max(1));
+        sum.checked_add(w.checked_mul(h)?.checked_mul(layout.format.texel_bytes())?)
+    })?;
+    if size < minimum {
+        return None;
+    }
+    let descriptor = radv_texture_words(descriptor)?;
+    let base = radv_texture_words(allocation_descriptor)?;
+    let width = layout.width - 1;
+    let height = layout.height - 1;
+    let word1 = ((width & 3) << 30) | (u32::from(layout.format as u8) << 20) | ((layout.levels - 1) << 16);
+    let word2 = (width >> 2) | (height << 14);
+    let identity = match layout.format {
+        HostImageFormat::R8Unorm | HostImageFormat::R16Float | HostImageFormat::R32Uint | HostImageFormat::R32Float => 0x204,
+        HostImageFormat::Rg8Unorm | HostImageFormat::Rg16Float | HostImageFormat::Rg32Float => 0x22c,
+        _ => 0xfac,
+    };
+    let check = |t: &[u32; 8], first: u32, count: u32, swizzle: u16| {
+        t[1] & !0xff == word1 && t[2] == word2
+            && t[3] >> 28 == 9 && (t[3] >> 20) & 31 == 27
+            && (t[3] >> 25) & 7 <= 5
+            && t[3] & 0xfffff == (u32::from(swizzle) | (first << 12) | ((first + count - 1) << 16))
+            && t[4] == 0 && t[5] & !(7 << 20) == 0 && t[6] == 0 && t[7] == 0
+    };
+    if !check(&base, 0, layout.levels, identity)
+        || !check(&descriptor, layout.base_level, layout.level_count, layout.dst_sel)
+        || descriptor[3] & !0xfffff != base[3] & !0xfffff || descriptor[5] != base[5]
+    {
+        return None;
+    }
+    let address = |t: &[u32; 8]| ((u64::from(t[1] & 0xff) << 32) | u64::from(t[0])) << 8;
+    let source = address(&descriptor);
+    (source != 0 && source % alignment == 0 && source == address(&base) && source.checked_add(size).is_some()).then_some(source)
+}
+
 /// Relocate a verified actual RADV image view into the native VM, preserving
 /// its original format, mip levels, swizzle, and array/3D layout. The separate
 /// base view catches descriptors that point at a different allocation offset.
@@ -588,6 +659,35 @@ mod tests {
             assert!(validate_pixel_memory_state(false, control).is_ok());
         }
         assert!(validate_pixel_memory_state(true, 0x610).is_ok());
+    }
+
+    #[test]
+    fn gfx11_optimal_sampled_layout_compares_actual_view_and_allocation() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        // Actual gfx1151 OPAQUE_FD four-level RGBA16F allocation.
+        let allocation = [0x01000400, 0xc3930080, 0x00b3c13f, 0x91b30fac, 0, 0x00400000, 0, 0];
+        let layout = RadvSampled2dLayout { format: HostImageFormat::Rgba16Float, width: 1280, height: 720, levels: 4, base_level: 0, level_count: 4, dst_sel: 0xfac };
+        let validate = |view, base, size, layout| validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx11_5, &bytes(view), &bytes(base), size, 65536, layout);
+        assert_eq!(validate(allocation, allocation, 10_682_368, layout), Some(0x8001_0004_0000));
+        let mut mip = allocation;
+        // The requested layout is mip 2, one level, replicated R.
+        mip[3] = 0x91b22924;
+        let layout = RadvSampled2dLayout { base_level: 2, level_count: 1, dst_sel: 0x924, ..layout };
+        assert!(validate(mip, allocation, 10_682_368, layout).is_some());
+        for (at, mask) in [(0, 0x100), (1, 1 << 16), (2, 1), (3, 1 << 20), (3, 1), (4, 1), (5, 1), (6, 1 << 21), (7, 1)] {
+            let mut bad = mip;
+            bad[at] ^= mask;
+            assert!(validate(bad, allocation, 10_682_368, layout).is_none(), "word {at} mask {mask:#x}");
+        }
+        assert!(validate(mip, allocation, 65536, layout).is_none());
+        assert!(validate(mip, allocation, 10_682_368, RadvSampled2dLayout { level_count: 3, ..layout }).is_none());
+        // A different, non-title size and format exercise the computed fields.
+        let layout = RadvSampled2dLayout { format: HostImageFormat::R32Float, width: 73, height: 19, levels: 4, base_level: 0, level_count: 4, dst_sel: 0x924 };
+        let base = [0x01000400, 0x01630080, 0x00048012, 0x93b30204, 0, 0x00400000, 0, 0];
+        let mut view = base;
+        view[3] = 0x93b30924;
+        assert!(validate(view, base, 65536, layout).is_some());
+        assert!(validate(view, base, 65536, RadvSampled2dLayout { width: 74, ..layout }).is_none());
     }
 
     #[test]
