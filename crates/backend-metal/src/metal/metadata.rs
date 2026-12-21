@@ -36,22 +36,38 @@ impl Dcc {
     }
 
     fn candidates(self) -> impl Iterator<Item = u64> {
+        self.blocks().map(move |(size, width, height)| {
+            u64::from(self.width.div_ceil(width)) * u64::from(self.height.div_ceil(height)) * size
+        })
+    }
+
+    fn blocks(self) -> impl Iterator<Item = (u64, u32, u32)> {
         let pixels = 8 - self.bytes.trailing_zeros();
-        metadata_extents(
-            self.meta,
-            self.width,
-            self.height,
-            pixels,
-            move |pipes, interleave| {
-                if !self.pipe_aligned {
-                    12
-                } else if pipes < 4 {
-                    (interleave + pipes).max(12)
-                } else {
-                    (6 + pipes.saturating_sub(pixels) + pipes).max(interleave + pipes)
-                }
-            },
-        )
+        metadata_blocks(self.meta, pixels, move |pipes, interleave| {
+            if !self.pipe_aligned {
+                12
+            } else if pipes < 4 {
+                (interleave + pipes).max(12)
+            } else {
+                (6 + pipes.saturating_sub(pixels) + pipes).max(interleave + pipes)
+            }
+        })
+    }
+
+    fn chain_extents(self, layout: &Layout) -> impl Iterator<Item = u64> + '_ {
+        // Addrlib gives the tail one shared metadata block. The other mips
+        // each contribute their aligned mip footprint.
+        let first_tail = layout.mips.iter().position(|mip| mip.tail.is_some())
+            .unwrap_or(layout.mips.len());
+        self.blocks().map(move |(size, width, height)| {
+            let blocks: u64 = (0..first_tail).map(|level| {
+                let divisor = 1 << level;
+                let w = self.width.div_ceil(divisor).div_ceil(width);
+                let h = self.height.div_ceil(divisor).div_ceil(height);
+                u64::from(w) * u64::from(h)
+            }).sum();
+            size * (blocks + u64::from(first_tail < layout.mips.len()))
+        })
     }
 
     pub fn resolve(
@@ -151,18 +167,21 @@ fn metadata_extents(
     pixels_log2: u32,
     block_log2: impl Fn(u32, u32) -> u32,
 ) -> impl Iterator<Item = u64> {
+    metadata_blocks(address, pixels_log2, block_log2).map(move |(block, w, h)| {
+        u64::from(width.div_ceil(w)) * u64::from(height.div_ceil(h)) * block
+    })
+}
+
+fn metadata_blocks(
+    address: u64,
+    pixels_log2: u32,
+    block_log2: impl Fn(u32, u32) -> u32,
+) -> impl Iterator<Item = (u64, u32, u32)> {
     (0..28).filter_map(move |candidate| {
         let log = block_log2(candidate / 4, 8 + candidate % 4);
         let block = 1u64 << log;
-        if address % block != 0 {
-            return None;
-        }
         let bits = log + pixels_log2;
-        Some(
-            u64::from(width.div_ceil(1 << bits.div_ceil(2)))
-                * u64::from(height.div_ceil(1 << (bits / 2)))
-                * block,
-        )
+        (address % block == 0).then_some((block, 1 << bits.div_ceil(2), 1 << (bits / 2)))
     })
 }
 
@@ -200,18 +219,22 @@ fn write_plane(
     layout: &Layout,
     texel: &[u8],
 ) -> Result<(), String> {
-    let ptr =
-        mapped_bytes(regions, address, layout.slice_size).ok_or("unmapped clear destination")?;
-    let mip = &layout.mips[0];
-    let offsets = layout.plane_offsets(0, 0);
-    for y in 0..mip.height as usize {
-        for offset in offsets.row(y) {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    texel.as_ptr(),
-                    ptr.as_ptr().add(offset),
-                    texel.len(),
-                );
+    write_levels(regions, address, layout, texel, 1)
+}
+
+fn write_levels(
+    regions: &Regions,
+    address: u64,
+    layout: &Layout,
+    texel: &[u8],
+    levels: usize,
+) -> Result<(), String> {
+    let ptr = mapped_bytes(regions, address, layout.slice_size).ok_or("unmapped clear destination")?;
+    for (level, mip) in layout.mips.iter().take(levels).enumerate() {
+        let offsets = layout.plane_offsets(level, 0);
+        for y in 0..mip.height as usize {
+            for offset in offsets.row(y) {
+                unsafe { std::ptr::copy_nonoverlapping(texel.as_ptr(), ptr.as_ptr().add(offset), texel.len()); }
             }
         }
     }
@@ -221,15 +244,17 @@ fn write_plane(
 pub(super) fn dcc_view_addresses(t: [u32; 8]) -> Result<(u64, u64), &'static str> {
     let address = (u64::from(t[0]) << 8) | (u64::from(t[1] & 255) << 40);
     let meta = (u64::from(t[6] >> 24) << 8) | (u64::from(t[7]) << 16);
-    if address == 0
-        || address % 65536 != 0
-        || meta == 0
-        || t[3] >> 12 != (9 << 16 | 27 << 8)
-        || t[4] & 0x1fff_1fff != 0
-        || t[5] & 0xf0 != 0
-        || (t[6] >> 15) & 3 != 2
-    {
-        return Err("unsupported DCC image layout");
+    if address == 0 || meta == 0 || address % 65536 != 0 {
+        return Err("unaligned or missing DCC image address");
+    }
+    if ((t[3] >> 20) & 31) != 27 || t[3] >> 28 != 9 {
+        return Err("unsupported DCC image type or swizzle");
+    }
+    if t[4] & 0x1fff_1fff != 0 {
+        return Err("unsupported array DCC image");
+    }
+    if (t[6] >> 15) & 3 != 2 {
+        return Err("unsupported DCC image compressed block size");
     }
     Ok((address, meta))
 }
@@ -271,6 +296,12 @@ impl Regions {
             .ok_or("unsupported DCC image format")?
             .bytes();
         let pipe_aligned = t[6] >> 19 & 1 != 0;
+        if layout.mips.len() > 1 {
+            let dcc = Dcc {
+                data: address, meta, width, height, format, bytes, pipe_aligned, clear: [0; 2],
+            };
+            return self.resolve_dcc_chain(dcc, layout, written);
+        }
         if let Some(&(dcc, generations)) = self.dcc.get(&address) {
             if meta != dcc.meta
                 || format != dcc.format
@@ -326,6 +357,87 @@ impl Regions {
             _ => Err("DCC image without a color binding or full fill".into()),
         }
     }
+    fn resolve_dcc_chain(
+        &self,
+        dcc: Dcc,
+        layout: &Layout,
+        written: bool,
+    ) -> Result<Option<[u8; 16]>, String> {
+        let (_, maximum) = extent_bounds(dcc.chain_extents(layout)).ok_or("DCC metadata alignment")?;
+        let witness = self.observed_fill(dcc.meta).filter(|&(size, value)| {
+            value == u32::from_le_bytes([value as u8; 4])
+                && dcc.chain_extents(layout).any(|candidate| candidate == size)
+        });
+        let size = witness.map_or(maximum, |(size, _)| size);
+        let (meta, code) = dcc.inspect(self, layout, size)
+            .map_err(|error| format!("mipmapped {error}"))?;
+        if code == 0xff {
+            return Ok(None);
+        }
+        if matches!(code, 0x10 | 0x20) {
+            return Err("mipmapped DCC clear registers unavailable".into());
+        }
+        let texel = dcc.clear_texel(code)?;
+        if !written {
+            return Ok(Some(texel));
+        }
+        if witness.is_none_or(|(_, value)| value as u8 != code)
+            || self.dcc.values().any(|(other, _)| {
+                other.extents().is_ok_and(|(_, end)| overlaps(dcc.meta, size, other.meta, end))
+            })
+        {
+            return Err("mipmapped DCC storage clear lacks a full fill".into());
+        }
+        write_levels(self, dcc.data, layout, &texel[..dcc.bytes as usize], layout.mips.len())?;
+        unsafe { meta.as_ptr().write_bytes(0xff, size as usize); }
+        Ok(None)
+    }
+
+}
+
+#[cfg(test)]
+#[test]
+fn mipmapped_dcc_clear_and_expanded_payload() {
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let dcc = Dcc {
+        data: 0x10000,
+        meta: 0x71000,
+        width: 256,
+        height: 128,
+        format: MTLPixelFormat::RGBA8Unorm,
+        bytes: 4,
+        pipe_aligned: false,
+        clear: [0; 2],
+    };
+    let layout = crate::tiling::layout(27, 2, dcc.width, dcc.height, 4).unwrap();
+    assert!(layout.mips[0].tail.is_none());
+    assert!(layout.mips.last().unwrap().tail.is_some());
+    let extent = extent_bounds(dcc.chain_extents(&layout)).unwrap();
+    assert_eq!(extent, (12288, 12288));
+    let buffer = |size| device.newBufferWithLength_options(size, MTLResourceOptions::StorageModeShared).unwrap();
+    let data = buffer(layout.slice_size as usize);
+    let meta = buffer(extent.0 as usize + 8);
+    let mut regions = Regions::default();
+    regions.entries.insert(dcc.data, Region {
+        size: layout.slice_size, generation: 1, buffer: data.clone(), retire: None,
+    });
+    regions.entries.insert(dcc.meta, Region {
+        size: extent.0 + 8, generation: 2, buffer: meta.clone(), retire: None,
+    });
+    assert!(regions.fill_metadata(dcc.meta, extent.0, 0xc0c0c0c0));
+    assert_eq!(regions.resolve_dcc_chain(dcc, &layout, false).unwrap().unwrap()[..4], [255; 4]);
+    assert_eq!(unsafe { meta.contents().cast::<u8>().as_ptr().read() }, 0xc0);
+    assert_eq!(regions.resolve_dcc_chain(dcc, &layout, true).unwrap(), None);
+    assert_eq!(regions.resolve_dcc_chain(dcc, &layout, false).unwrap(), None);
+    for (level, mip) in layout.mips.iter().enumerate() {
+        let offset = layout.offset(level, 0, mip.width - 1, mip.height - 1) as usize;
+        assert_eq!(unsafe { data.contents().cast::<u8>().as_ptr().add(offset).cast::<u32>().read() }, u32::MAX);
+    }
+    unsafe { meta.contents().cast::<u8>().as_ptr().add(extent.0 as usize - 1).write(0xc0); }
+    assert_eq!(regions.resolve_dcc_chain(dcc, &layout, false).unwrap_err(), "mipmapped nonuniform DCC metadata");
 }
 
 #[cfg(test)]

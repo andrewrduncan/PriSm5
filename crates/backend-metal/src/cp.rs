@@ -11,7 +11,7 @@
 use guest_gpu::ir::{Dma, Memory, Op, Release, Sync as IrSync};
 use guest_gpu::worklist::{Work, WorkList};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Guest memory and time, as the command processor sees them.
 pub trait Guest: Send + Sync {
@@ -204,13 +204,37 @@ impl<G: Guest + ?Sized> Cp<'_, G> {
         }
     }
 
+    pub(crate) fn wait_until_met(&self, wait: &guest_gpu::ir::Wait, stop: &AtomicBool) {
+        poll_wait(self.guest, wait, stop);
+    }
+
     /// A WAIT_REG_MEM on memory: the value now meets it. (Register waits pass: none of the
     /// registers the titles wait on is one the GPU changes under the command processor.)
     pub fn wait_met(&self, w: &guest_gpu::ir::Wait) -> bool {
-        if !w.at.compares_memory() {
-            return true;
+        memory_wait_met(self.guest, w)
+    }
+}
+
+pub(crate) fn memory_wait_met<G: Guest + ?Sized>(guest: &G, wait: &guest_gpu::ir::Wait) -> bool {
+    let at = wait.at;
+    if !at.compares_memory() || !guest.valid(at.address, if at.wide { 8 } else { 4 }) {
+        return true;
+    }
+    let value = unsafe {
+        u64::from(rd32(at.address)) | if at.wide { u64::from(rd32(at.address + 4)) << 32 } else { 0 }
+    };
+    wait.test.satisfied(value)
+}
+
+pub(crate) fn poll_wait<G: Guest + ?Sized>(guest: &G, wait: &guest_gpu::ir::Wait, stop: &AtomicBool) {
+    let mut spins = 0;
+    while !memory_wait_met(guest, wait) && !stop.load(Ordering::Relaxed) {
+        if spins < 64 {
+            spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(50));
         }
-        self.read(w.at.address, w.at.wide).is_none_or(|v| w.test.satisfied(v))
     }
 }
 

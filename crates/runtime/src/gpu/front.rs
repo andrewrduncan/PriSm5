@@ -41,6 +41,25 @@ static SEALED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 static NODES: AtomicU64 = AtomicU64::new(0);
 static FOR_SHADERS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
+static METAL_FRONT_LABEL_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(target_os = "macos", feature = "metal"))]
+static METAL_FRONT_LABEL_WAITS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(super) fn metal_label_waits() -> (u64, u64) {
+    (METAL_FRONT_LABEL_WAITS.load(Ordering::Relaxed),
+        METAL_FRONT_LABEL_NS.load(Ordering::Relaxed) / 1_000_000)
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn record_label_wait(waiting: Option<((Stop, Option<Ticket>), Instant, u32)>) {
+    if let Some(((Stop::Wait(_), _), started, _)) = waiting {
+        METAL_FRONT_LABEL_WAITS.fetch_add(1, Ordering::Relaxed);
+        METAL_FRONT_LABEL_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
 pub fn status() -> String {
     const KINDS: [Seal; 9] = [Seal::Wait, Seal::Load, Seal::Branch, Seal::Conditional, Seal::Rewind, Seal::Display, Seal::Buffer, Seal::BufferEnd, Seal::Length];
     let by: Vec<String> = KINDS.iter().map(|&k| format!("{k:?} {}", SEALED[k as usize].load(Ordering::Relaxed))).collect();
@@ -91,7 +110,9 @@ impl Host for Guest {
     fn passes(&self, w: &Wait) -> bool {
         let range = GuestRange { start: w.at.address, size: if w.at.wide { 8 } else { 4 } };
         let passed = if cp::guest_readable(range.start, range.size) {
-            // A rare stale home may require a write-back. The poll itself remains nonblocking.
+            // Metal's shared label can be polled while another queue stages a
+            // texture. The recorder also checks the predicate in queue order.
+            #[cfg(not(all(target_os = "macos", feature = "metal")))]
             self.backend.make_current(self.queue, range, true);
             self.backend.satisfied(self.queue, w)
         } else {
@@ -183,10 +204,14 @@ impl Front {
         let mut said = false;
         loop {
             let Walked::Stopped(stop) = self.walk.run(&mut self.guest) else {
+                #[cfg(all(target_os = "macos", feature = "metal"))]
+                record_label_wait(waiting);
                 self.guest.wait_flag.store(false, Ordering::SeqCst);
                 return true;
             };
             if super::shutting_down() {
+                #[cfg(all(target_os = "macos", feature = "metal"))]
+                record_label_wait(waiting);
                 self.guest.wait_flag.store(false, Ordering::SeqCst);
                 return false;
             }
@@ -201,6 +226,8 @@ impl Front {
                 }
                 // (Another stop: the queue went on meanwhile.)
                 w => {
+                    #[cfg(all(target_os = "macos", feature = "metal"))]
+                    record_label_wait(*w);
                     *w = Some(((stop, self.guest.last), Instant::now(), 0));
                     said = false;
                     0

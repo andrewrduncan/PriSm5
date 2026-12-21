@@ -142,6 +142,7 @@ pub fn log_status(context: &str) {
     if GPU.get().is_some() {
         let mut status = String::new();
         super::active().status(&mut status);
-        crate::info!("Metal {context}: {}", status.trim_end());
+        let (waits, wait_ms) = super::super::front::metal_label_waits();
+        crate::info!("Metal {context}: {} front end label waits {waits} ({wait_ms} ms);", status.trim_end());
     }
 }

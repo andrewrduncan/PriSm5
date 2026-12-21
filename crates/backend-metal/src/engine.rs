@@ -92,6 +92,8 @@ impl MetalBackend {
             sink: RwLock::new(None),
             lists: AtomicU64::new(0),
             gpu_runs: AtomicU64::new(0),
+            cp_ops: AtomicU64::new(0),
+            cp_ns: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             wait_ns: AtomicU64::new(0),
         });
@@ -228,12 +230,14 @@ impl Backend for MetalBackend {
         let m = self.mappings.lock().unwrap();
         let _ = write!(
             out,
-            "metal: {} submissions, {} lists, {} GPU spans, {} waits ({} ms), {} mappings ({} MiB); {}; ",
+            "metal: {} submissions, {} lists, {} GPU spans, {} label waits ({} ms), {} CPU CP operations ({} ms), {} mappings ({} MiB); {}; ",
             self.submissions.load(Ordering::Relaxed),
             s.lists.load(Ordering::Relaxed),
             s.gpu_runs.load(Ordering::Relaxed),
             s.waits.load(Ordering::Relaxed),
             s.wait_ns.load(Ordering::Relaxed) / 1_000_000,
+            s.cp_ops.load(Ordering::Relaxed),
+            s.cp_ns.load(Ordering::Relaxed) / 1_000_000,
             m.len(),
             m.values().map(|v| v.0).sum::<u64>() >> 20,
             s.counts.line()

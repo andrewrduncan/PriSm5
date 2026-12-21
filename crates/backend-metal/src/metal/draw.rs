@@ -2,7 +2,7 @@
 use super::*;
 use crate::tiling;
 use guest_gpu::ir::Draw;
-use image::CopyImage;
+use image::{CopyImage, GpuUpload};
 use shader_msl::Graphics;
 use std::{
     hash::{Hash, Hasher},
@@ -28,12 +28,12 @@ struct Target {
 
 /// Hash once when the guest program is read, with exact equality on collisions.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Program {
+pub(super) struct Program {
     hash: u64,
-    words: Arc<[u32]>,
+    pub(super) words: Arc<[u32]>,
 }
 impl Program {
-    fn new(words: &[u32]) -> Self {
+    pub(super) fn new(words: &[u32]) -> Self {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         words.hash(&mut hasher);
         Self {
@@ -90,6 +90,7 @@ pub(super) struct Pass {
     targets: [Option<Target>; 10],
     encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
     copies: Vec<CopyImage>,
+    gpu_copies: Vec<Arc<GpuUpload>>,
     dynamic: Option<Dynamic>,
     pipeline: Option<RenderPipeline>,
     pipeline_key: Option<Key>,
@@ -163,20 +164,14 @@ impl Pass {
                 format,
             }))
         });
+        if !self.copies.is_empty() || !self.gpu_copies.is_empty() {
+            image::blit_staged(span.command_buffer(), &self.copies, &self.gpu_copies, &[], true);
+        }
         if self.copies.is_empty() {
             span.pending_colors.extend(colors);
         } else {
-            let blit = span
-                .command_buffer()
-                .blitCommandEncoder()
-                .ok_or("render writeback encoder")?;
-            for copy in &self.copies {
-                unsafe {
-                    blit.copyFromTexture_toTexture(&copy.texture, &copy.staging);
-                }
-            }
-            blit.endEncoding();
             span.finish_buffer()?;
+            let _timer = Timing::start(&span.profile.transfer_ns);
             for mut copy in self.copies {
                 copy.transfer(true);
             }
@@ -426,7 +421,7 @@ fn texture(
     let texture = device
         .newTextureWithDescriptor(&desc)
         .ok_or("render target allocation")?;
-    let mut copy = CopyImage {
+    let copy = CopyImage {
         texture: texture.clone(),
         staging,
         buffer: region.buffer.clone(),
@@ -444,7 +439,6 @@ fn texture(
         written: true,
         initial: Vec::new(),
     };
-    copy.transfer(false);
     Ok((texture, Some(copy)))
 }
 
@@ -651,10 +645,11 @@ fn compile_source(
     })
 }
 
-fn program(regions: &Regions, address: u64) -> Result<Program, String> {
+fn program(span: &mut Span, regions: &Regions, address: u64) -> Result<Program, String> {
     let (base, r) = regions
         .find(address, 4)
         .ok_or("unmapped graphics program")?;
+    span.cpu_program(address, base + r.size)?;
     let code = unsafe {
         std::slice::from_raw_parts(
             r.buffer
@@ -980,8 +975,9 @@ impl MetalGpu {
             return Ok(());
         }
         if target_extent.is_none() || span.render.as_ref().is_none_or(|p| p.targets != targets || p.htile != htile) {
-            span.finish()?;
+            span.end_pass()?;
         }
+        span.end_encoding();
         let mut regions = self.regions.lock().unwrap();
         regions.collect();
         if index_size != 0
@@ -1020,14 +1016,15 @@ impl MetalGpu {
             .as_ref()
             .is_some_and(|p| p.generations != generations)
         {
-            span.finish()?;
+            span.end_pass()?;
         }
         // shaders.rs prepare_ngg: the merged program address is ES_PGM_LO,
         // while GS_RSRC2 and GS_USER_DATA describe its resources and SGPRs.
         let addr = |i| u64::from(sh(i)) << 8 | u64::from(sh(i + 1) & 255) << 40;
-        let gs = program(&regions, addr(0xc8))?;
+        let lookup = Timing::start(&self.profile.pipeline_ns);
+        let gs = program(span, &regions, addr(0xc8))?;
         let ps = if pixel_runs {
-            program(&regions, addr(8))?
+            program(span, &regions, addr(8))?
         } else {
             Program::new(&[])
         };
@@ -1173,6 +1170,7 @@ impl MetalGpu {
                 })
                 .clone()?
         };
+        drop(lookup);
         let d = (if targets[8].is_some() { ctx(0x28800) & !1 } else { 0 })
             | (if targets[9].is_some() { ctx(0x28800) & !0xe } else { 0 });
         let sctl = if targets[9].is_some() { ctx(0x2842c) } else { 0 };
@@ -1235,10 +1233,12 @@ impl MetalGpu {
         };
         let mut image_cache = has_images.then(|| self.images.lock().unwrap());
         let mut split_images = false;
-        let (mesh_images, fragment_images) = if let Some(cache) = &mut image_cache {
+        let (mesh_images, fragment_images) = if let Some(caches) = &mut image_cache {
+            let cache = caches.entry(span.id).or_default();
             let linear = if direct_read_only(&compiled.mesh_images)
                 && direct_read_only(&compiled.fragment_images)
             {
+                let _timer = Timing::start(&self.profile.image_prepare_ns);
                 let mesh = cache.prepare_linear(
                     &self.device,
                     &compiled.mesh_images,
@@ -1268,6 +1268,7 @@ impl MetalGpu {
             } else {
                 span.finish()?;
                 split_images = true;
+                let _timer = Timing::start(&self.profile.image_prepare_ns);
                 (
                     cache.prepare(
                         &self.device,
@@ -1297,18 +1298,15 @@ impl MetalGpu {
             if target_ranges.iter().any(|r| images.feedback_conflicts(r.clone())) {
                 return Err("render target image feedback".into());
             }
-            if split_images {
-                let uploads = images.blit(span.command_buffer(), false);
-                span.gpu_detile_uploads += uploads;
-            }
         }
-        let table = regions.table(&self.device).ok_or("region table")?;
+        let table = regions.table(&self.device, &self.profile).ok_or("region table")?;
         if span.render.is_none() {
             let desc = MTLRenderPassDescriptor::new();
             desc.setRenderTargetWidth(width as usize);
             desc.setRenderTargetHeight(height as usize);
             if target_extent.is_none() { desc.setDefaultRasterSampleCount(1); }
             let mut copies = Vec::new();
+            let mut gpu_copies = Vec::new();
             for (i, target) in targets.iter().enumerate() {
                 let Some(t) = target else {
                     continue;
@@ -1330,21 +1328,29 @@ impl MetalGpu {
                     a.setLoadAction(MTLLoadAction::Load);
                     a.setStoreAction(MTLStoreAction::Store);
                 }
-                if let Some(c) = copy {
-                    copies.push(c);
+                if let Some(mut copy) = copy {
+                    if i < 8 && let Some(upload) = copy.gpu_upload(&self.device, &self.attachment_layout) {
+                        gpu_copies.push(upload);
+                    } else {
+                        copies.push(copy);
+                    }
                 }
             }
             if !copies.is_empty() {
-                let blit = span
-                    .command_buffer()
-                    .blitCommandEncoder()
-                    .ok_or("render upload encoder")?;
-                for c in &copies {
-                    unsafe {
-                        blit.copyFromTexture_toTexture(&c.staging, &c.texture);
-                    }
+                span.finish_buffer()?;
+                let _timer = Timing::start(&self.profile.image_prepare_ns);
+                for copy in &mut copies {
+                    copy.transfer(false);
                 }
-                blit.endEncoding();
+            }
+            if split_images {
+                for images in [&mesh_images, &fragment_images].into_iter().flatten() {
+                    span.gpu_detile_uploads += images.blit(span.command_buffer(), false);
+                }
+            }
+            if !copies.is_empty() || !gpu_copies.is_empty() {
+                let uploads = image::blit_staged(span.command_buffer(), &copies, &gpu_copies, &[], false);
+                span.gpu_detile_uploads += uploads;
             }
             let encoder = span
                 .command_buffer()
@@ -1355,6 +1361,7 @@ impl MetalGpu {
                 targets,
                 encoder,
                 copies,
+                gpu_copies,
                 dynamic: None,
                 pipeline: None,
                 depth: None,
@@ -1446,14 +1453,15 @@ impl MetalGpu {
             .as_ref()
             .is_none_or(|p| !std::ptr::eq(&**p, &*table))
         {
-            for r in regions.entries.values() {
-                enc.useResource_usage_stages(
-                    ProtocolObject::from_ref(&*r.buffer),
-                    MTLResourceUsage::Read | MTLResourceUsage::Write,
-                    MTLRenderStages::Mesh | MTLRenderStages::Fragment,
-                );
-            }
             unsafe {
+                if let Some(resources) = regions.resources.first() {
+                    enc.useResources_count_usage_stages(
+                        NonNull::from(resources),
+                        regions.resources.len(),
+                        MTLResourceUsage::Read | MTLResourceUsage::Write,
+                        MTLRenderStages::Mesh | MTLRenderStages::Fragment,
+                    );
+                }
                 enc.setMeshBuffer_offset_atIndex(Some(&table), 0, REGION_BUFFER);
                 enc.setFragmentBuffer_offset_atIndex(Some(&table), 0, REGION_BUFFER);
             }
@@ -1520,9 +1528,15 @@ impl MetalGpu {
             for images in [&mesh_images, &fragment_images].into_iter().flatten() {
                 images.blit(span.command_buffer(), true);
             }
-            span.finish()?;
-            for images in [mesh_images, fragment_images].into_iter().flatten() {
-                images.download();
+            let images = [mesh_images, fragment_images];
+            if images.iter().flatten().any(image::Bound::needs_cpu_writeback) {
+                span.finish()?;
+                let _timer = Timing::start(&self.profile.transfer_ns);
+                for images in images.into_iter().flatten() {
+                    images.download();
+                }
+            } else {
+                span.render_images.extend(images.into_iter().flatten());
             }
         } else {
             span.render_images

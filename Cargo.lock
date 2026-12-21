@@ -436,6 +436,7 @@ dependencies = [
 name = "backend-metal"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "gpu-backend",
  "guest-gpu",
  "libc",

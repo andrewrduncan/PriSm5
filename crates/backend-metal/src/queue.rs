@@ -1,8 +1,5 @@
-//! One guest queue: a thread that runs its work lists in order. The GPU's work between two of
-//! the command processor's operations goes to the GPU as one piece ([`Gpu::execute`]); the
-//! command processor's operations (`cp`) run on this thread once the work before them is done;
-//! waits on memory hold the queue as they hold the console's; completion items are reported as
-//! they are reached. A list's ticket is complete when its last node is.
+//! Each guest queue records lists in order and retires their tickets and completion items
+//! after the GPU and any CPU writeback have finished.
 
 use crate::cp::{self, Cp};
 use gpu_backend::{CompletionSink, GuestRange, QueueId, Ticket, WaitResult, WorkList};
@@ -35,6 +32,41 @@ pub trait Gpu: Send + Sync {
     /// Runs nodes `nodes` of `list` (draws, dispatches and the state they read), returning
     /// once the GPU has finished them.
     fn execute(&self, queue: QueueId, list: &WorkList, nodes: Range<usize>);
+    fn recorder(&self, _queue: QueueId) -> Option<Box<dyn Recorder + '_>> { None }
+}
+
+pub type Completion = Box<dyn FnOnce() + Send>;
+
+/// A recorder is owned by one guest queue thread.
+pub trait Recorder {
+    fn execute(&mut self, list: &WorkList, nodes: Range<usize>);
+    fn encode_cp(&mut self, guest: &dyn cp::Guest, list: &WorkList, work: &guest_gpu::worklist::Work) -> bool;
+    fn encode_wait(&mut self, guest: Arc<dyn cp::Guest>, wait: guest_gpu::ir::Wait, stop: Arc<AtomicBool>);
+    /// Finish prior work whose results a CPU operation can read.
+    fn synchronize(&mut self);
+    fn on_complete(&mut self, complete: Completion);
+    fn flush(&mut self);
+}
+
+enum Retire {
+    Item(u64),
+    List(u64),
+}
+
+type Retirement = (Retire, mpsc::Receiver<()>);
+
+fn enqueue_retirement(
+    recorder: &mut dyn Recorder,
+    retirement: &mpsc::SyncSender<Retirement>,
+    entry: Retire,
+) {
+    let (ready, done) = mpsc::channel();
+    recorder.on_complete(Box::new(move || { let _ = ready.send(()); }));
+    if matches!(entry, Retire::Item(_)) {
+        recorder.flush();
+    }
+    let _ = retirement.send((entry, done));
+
 }
 
 /// What the queues share.
@@ -48,6 +80,8 @@ pub struct Shared {
     pub gpu_runs: AtomicU64,
     pub waits: AtomicU64,
     pub wait_ns: AtomicU64,
+    pub cp_ops: AtomicU64,
+    pub cp_ns: AtomicU64,
 }
 
 pub struct Queue {
@@ -117,23 +151,70 @@ impl Queue {
         let thread = std::thread::Builder::new()
             .name(format!("metal-q{}", id.0))
             .spawn(move || {
-                while let Ok((seq, list)) = recv.recv() {
-                    run(id, &shared, &list, &stop);
-                    let Some(q) = me.upgrade() else { return };
-                    shared.gpu.complete_ticket(Ticket { queue: id, seq });
-                    *q.completed.lock().unwrap() = seq;
-                    let mut writers = q.writers.lock().unwrap();
-                    if writers.front().is_some_and(|(ticket, _)| *ticket == seq) {
-                        writers.pop_front();
+                let mut recorder = shared.gpu.recorder(id);
+                std::thread::scope(|scope| {
+                    let retirement = recorder.is_some().then(|| {
+                        let (send, receive) = mpsc::sync_channel::<Retirement>(128);
+                        let shared = &*shared;
+                        let me = &me;
+                        scope.spawn(move || {
+                            for (entry, ready) in receive {
+                                if ready.recv().is_err() {
+                                    break;
+                                }
+                                let Some(queue) = me.upgrade() else { break };
+                                queue.retire(shared, entry);
+                            }
+                        });
+                        send
+                    });
+                    while let Ok(first) = recv.recv() {
+                        // Coalesce lists the front end has already supplied. Bound
+                        // the number so a busy producer cannot defer commits.
+                        let more = if recorder.is_some() { 15 } else { 0 };
+                        for (seq, list) in std::iter::once(first).chain(recv.try_iter().take(more)) {
+                            let context = recorder.as_mut().zip(retirement.as_ref());
+                            run(id, &shared, &list, &stop, context);
+                            let entry = Retire::List(seq);
+                            if let Some((recorder, retirement)) = recorder.as_mut().zip(retirement.as_ref()) {
+                                enqueue_retirement(&mut **recorder, retirement, entry);
+                            } else {
+                                let Some(queue) = me.upgrade() else { return };
+                                queue.retire(&shared, entry);
+                            }
+                        }
+                        if let Some(recorder) = &mut recorder {
+                            recorder.flush();
+                        }
                     }
-                    drop(writers);
-                    shared.gpu.collect_mappings();
-                    q.progress.notify_all();
-                }
+                });
             })
             .expect("metal queue thread");
         *q.thread.lock().unwrap() = Some(thread);
         q
+    }
+
+    fn retire(&self, shared: &Shared, entry: Retire) {
+        match entry {
+            Retire::Item(number) => {
+                if let Some(sink) = shared.sink.read().unwrap().as_ref() {
+                    sink.reached(self.id, number);
+                }
+            }
+            Retire::List(seq) => {
+                shared.gpu.complete_ticket(Ticket { queue: self.id, seq });
+                let mut done = self.completed.lock().unwrap();
+                let mut writers = self.writers.lock().unwrap();
+                if writers.front().is_some_and(|(ticket, _)| *ticket == seq) {
+                    writers.pop_front();
+                }
+                *done = seq;
+                drop(writers);
+                drop(done);
+                self.progress.notify_all();
+                shared.gpu.collect_mappings();
+            }
+        }
     }
 
     pub fn submit(&self, list: WorkList) -> Ticket {
@@ -187,52 +268,79 @@ impl Queue {
 }
 
 /// Runs one list.
-fn run(id: QueueId, s: &Shared, list: &WorkList, stop: &AtomicBool) {
+fn run(
+    id: QueueId,
+    s: &Shared,
+    list: &WorkList,
+    stop: &Arc<AtomicBool>,
+    mut recording: Option<(&mut Box<dyn Recorder + '_>, &mpsc::SyncSender<Retirement>)>,
+) {
     s.lists.fetch_add(1, Ordering::Relaxed);
     let cp = Cp { guest: &*s.guest, gds: &s.gds, counts: &s.counts };
     let work = list.work();
     let mut items = list.items().iter().peekable();
     let mut span: Option<usize> = None;
-    let flush = |span: &mut Option<usize>, end: usize| {
+    let flush = |span: &mut Option<usize>, end: usize, recorder: Option<&mut Box<dyn Recorder>>| {
         if let Some(start) = span.take() {
             s.gpu_runs.fetch_add(1, Ordering::Relaxed);
-            s.gpu.execute(id, list, start..end);
+            if let Some(recorder) = recorder {
+                recorder.execute(list, start..end);
+            } else {
+                s.gpu.execute(id, list, start..end);
+            }
         }
     };
     for (k, w) in work.iter().enumerate() {
         match &w.node.op {
             op if gpu_work(op) => _ = span.get_or_insert(k),
-            // (State between draws belongs to the span: the GPU reads it with them.)
             Op::State(_) | Op::Marker(_) | Op::Nop | Op::Control(_) => {}
             Op::Wait(wait) => {
-                flush(&mut span, k);
-                if !cp.wait_met(wait) {
+                flush(&mut span, k, recording.as_mut().map(|(r, _)| &mut **r));
+                if let Some((recorder, _)) = recording.as_mut() {
+                    recorder.encode_wait(s.guest.clone(), *wait, stop.clone());
+                } else if !cp.wait_met(wait) {
                     let t = Instant::now();
                     s.waits.fetch_add(1, Ordering::Relaxed);
-                    let mut spins = 0u32;
-                    while !cp.wait_met(wait) && !stop.load(Ordering::Relaxed) {
-                        spins += 1;
-                        if spins < 64 { std::thread::yield_now() } else { std::thread::sleep(Duration::from_micros(50)) }
-                    }
+                    cp.wait_until_met(wait, stop);
                     s.wait_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
             }
             _ => {
-                flush(&mut span, k);
-                cp.run(list, w);
+                flush(&mut span, k, recording.as_mut().map(|(r, _)| &mut **r));
+                if let Some((recorder, _)) = recording.as_mut() {
+                    if !recorder.encode_cp(&*s.guest, list, w) {
+                        recorder.synchronize();
+                        run_cp(s, &cp, list, w);
+                    }
+                } else {
+                    run_cp(s, &cp, list, w);
+                }
             }
         }
         while let Some(&&(node, number)) = items.peek() {
             if node as usize != k {
                 break;
             }
-            // (An item is reached once the GPU work before it is done.)
-            flush(&mut span, k + 1);
-            if let Some(sink) = s.sink.read().unwrap().as_ref() {
+            flush(&mut span, k + 1, recording.as_mut().map(|(r, _)| &mut **r));
+            if let Some((recorder, retirement)) = recording.as_mut() {
+                enqueue_retirement(&mut ***recorder, retirement, Retire::Item(number));
+            } else if let Some(sink) = s.sink.read().unwrap().as_ref() {
                 sink.reached(id, number);
             }
             items.next();
         }
     }
-    flush(&mut span, work.len());
+    flush(&mut span, work.len(), recording.map(|(r, _)| r));
+}
+
+fn run_cp(
+    shared: &Shared,
+    cp: &Cp<'_, dyn cp::Guest>,
+    list: &WorkList,
+    work: &guest_gpu::worklist::Work,
+) {
+    let started = Instant::now();
+    cp.run(list, work);
+    shared.cp_ops.fetch_add(1, Ordering::Relaxed);
+    shared.cp_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }

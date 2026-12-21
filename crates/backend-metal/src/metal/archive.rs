@@ -54,7 +54,7 @@ pub(super) struct Archive {
     pub(super) dir: PathBuf,
     // Held until after Drop saves, preventing competing writers from replacing
     // each other's archives and index.
-    _lock: std::fs::File,
+    writer_lock: std::fs::File,
     binary: Binary,
     device: Device,
     compact: bool,
@@ -121,7 +121,7 @@ impl Archive {
             .collect();
         Some(Self {
             dir: dir.clone(),
-            _lock: lock,
+            writer_lock: lock,
             binary,
             device: device.clone(),
             compact: migrate && dir.join("pipelines.metalarc").is_file(),
@@ -392,6 +392,9 @@ impl Archive {
 impl Drop for Archive {
     fn drop(&mut self) {
         self.save();
+        // A compiler launched on another thread can briefly inherit this
+        // descriptor before exec. Release the lock before closing our handle.
+        unsafe { libc::flock(self.writer_lock.as_raw_fd(), libc::LOCK_UN); }
     }
 }
 

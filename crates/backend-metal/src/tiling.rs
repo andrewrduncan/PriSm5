@@ -437,9 +437,9 @@ pub struct PlaneOffsets {
 
 impl PlaneOffsets {
     #[cfg(target_os = "macos")]
-    pub fn upload_table(&self) -> Vec<[u64; 2]> {
-        self.columns.iter().chain(&self.rows)
-            .map(|&(block, xor)| [block, u64::from(xor)])
+    pub fn upload_table(&self, plane_base: u64) -> Vec<[u64; 2]> {
+        self.columns.iter().map(|&(block, xor)| [block, u64::from(xor)])
+            .chain(self.rows.iter().map(|&(block, xor)| [block - plane_base, u64::from(xor)]))
             .collect()
     }
 

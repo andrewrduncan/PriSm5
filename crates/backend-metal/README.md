@@ -216,13 +216,16 @@ The runtime calls none of this any more, and its `cfg(gpu_metal)` regions are de
 
 Their last state is commit `ce545baa` on main.
 
-## Known costs to remove (step 1 is correctness first)
+## Recording costs
 
-- Every compute encoder marks every mapped region resident (`useResource` per region per
-  dispatch): a residency set made once per mapping change instead.
-- The pipeline cache keys on the program's words: key on its hash.
-- The command processor's operations still run on the queue thread between GPU spans, each span
-  waited for (`waitUntilCompleted`): labels and waits on the GPU (design 3.4).
+The recorder binds the cached region table and declares its resources once per
+encoder. Compute and graphics caches hash the guest program and compare its
+words on a hash match. Mapped immediate CP writes use Metal blits, and interrupt
+labels publish from a completion handler. Guest queues can commit successive
+buffers without waiting for retirement. Memory-sourced descriptors and the
+remaining CPU staging paths still synchronize before reading GPU results.
+Status reports those waits, GPU span time, CPU recording and staging costs,
+and the label waits in the runtime's packet front end.
 
 ## Persistent pipeline archives (mac/recorder, 2026-12-21)
 

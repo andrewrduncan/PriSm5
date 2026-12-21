@@ -87,9 +87,19 @@ frame's data, only on the list's shape (programs, group ids' contents, draw kind
 
 ### 3.4 Waits and labels on the GPU
 
-Labels a list writes and waits on labels become GPU-side work (tiny writes inside the command
-buffer; `MTLSharedEvent` waits between command buffers), so the CPU does not stop between spans.
-Until then (step 1) the command processor's operations run on the queue's thread (`cp`).
+The recorder batches adjacent lists on the guest queue and commits at CPU read boundaries,
+completion items, or when the batch ends. Mapped immediate CP writes use staged Metal blits,
+ordered with the surrounding encoders. Releases with interrupts publish their value from the
+command buffer completion handler. The next buffer waits on a shared event that the handler
+signals after publishing the value. Tickets retire in list order, after GPU work, host writes,
+and earlier completion items.
+
+Unresolved memory waits use an `MTLSharedEvent` gate. A label observer evaluates the packet's
+masked predicate on the guest word after preceding work completes. This also handles labels
+written by shaders or the guest CPU, for which the recorder cannot substitute a producer's
+ticket. The front end still stops at waits while parsing guest command buffers. GDS, copies
+and clock releases continue through the CPU command processor. Memory-sourced descriptors,
+CPU metadata expansion, and unsupported GPU layout transfers can still require a CPU barrier.
 
 ### 3.5 Submissions in parallel
 
@@ -157,9 +167,11 @@ come from the verified flattened-index buffer-store kernel and expire with the
 mapping generation. Compressed texture reads can use a matching attachment
 binding, a witnessed whole-surface fill or an expanded metadata range. Read-only
 views can also take a staged snapshot of a uniform inline clear without claiming
-the unbound surface. This is a
-limited bring-up model. Mixed metadata, mipmapped or layered metadata, register
-clears without a color binding, CMASK/FMASK metadata expansion and MSAA resolve
+the unbound surface. Mipmapped 2D DCC views can use a uniformly expanded chain or take a
+read-only snapshot of a uniform inline clear. A writable mip chain can
+materialize an inline clear when a witnessed fill identifies the whole
+metadata allocation. Mixed metadata, layered metadata, register clears
+without a color binding, CMASK/FMASK metadata expansion and MSAA resolve
 still need support. There is no guest-visible hierarchical depth summary for a
 Metal draw. [Mesa gfx10 metadata geometry](https://chromium.googlesource.com/chromiumos/third_party/mesa/+/a11d1bd247df18057ecb9945e01bf39ff85d8d9d/src/amd/addrlib/src/gfx10/gfx10addrlib.cpp)
 
@@ -175,10 +187,11 @@ and mapping generation. VideoOut still selects the output color space and
 supplies the source fallback for buffers without a matching draw. Demon's
 Souls registers an 8-bit SDR display and writes packed RGB10A2 in SW_64KB_R_X.
 
-Partially resident read-only texture arrays upload resident mip and slice
-planes into a shared Metal texture and zero-fill missing planes. Later bindings
-compare the guest bytes to reuse unchanged planes and see newly mapped or
-rewritten ones. In Demon's Souls, one resident layer of a 64-layer
+Partially resident read-only texture arrays zero-fill missing planes when
+their residency changes. A GPU detile dispatch per mip reads the resident
+slice addresses and packs them for Metal blits. Repeated bindings in one
+dispatch share the upload, and later dispatches see guest writes without
+repeated CPU comparisons of the planes. In Demon's Souls, one resident layer of a 64-layer
 BC1 sRGB array was enough for the Vulkan path, while the recorder's previous
 whole-image mapping requirement refused the dispatch.
 
@@ -196,8 +209,21 @@ while intersecting views still require alias handling. An unbound DCC storage
 view can materialize a uniform inline clear when the metadata extent is unique
 and no other attachment claims the range.
 
-Large staged read-only 2D views can detile directly into a Metal buffer,
-followed by a buffer-to-texture blit in the same command buffer. CPU staging
-reuses exact byte snapshots for a bounded set of smaller views. Metal status
-reports GPU detile uploads and the time spent committing and waiting for
-command buffers alongside device GPU span time.
+Staged image transfers for large 2D, array and 3D views, including BC reads,
+can detile directly into a Metal buffer and blit into a private texture. For
+writable textures, the recorder blits the result to a second buffer and
+retiles only the texels that differ from the initial image. The render
+recorder uses this path for large staged color targets. CPU staging
+reuses exact byte snapshots for a bounded set of smaller read-only views
+and still handles depth and stencil transfers. Private image backing is
+cached per guest queue so parallel recording does not share mutable staging.
+
+The immutable region table and its resource list are cached by mapping
+version. Compute and render encoders can bind the regions with one
+`useResources` call. Static image argument tables reuse their resource-ID
+contents. Compute and graphics pipeline keys use a program hash and check
+the exact words for equality. Status includes cumulative CPU recording
+time excluding command buffer waits, pipeline and region table time,
+mapping updates, image preparation, staging writeback, and front-end
+label waits. Device GPU span times are summed across queues, so overlapping
+command buffers can contribute more than once.

@@ -163,6 +163,65 @@ fn on_the_metal_device() {
     b.shut_down();
 }
 
+/// Both WAIT_REG_MEM and the interrupt release retire after their GPU dependencies.
+#[cfg(target_os = "macos")]
+#[test]
+fn gpu_wait_and_completion_label() {
+    use std::time::Instant;
+
+    #[repr(C, align(16384))]
+    struct Mapping([std::sync::atomic::AtomicU32; 4096]);
+
+    let mem = Box::new(Mapping(std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0))));
+    let base = mem.0.as_ptr() as u64;
+    let backend = MetalBackend::open(Arc::new(Host(base..base + 16384))).unwrap();
+    backend.mapped(&MapEvent {
+        range: GuestRange { start: base, size: 16384 }, generation: 1, seq: 1,
+        kind: MappingKind::Flexible, protection: 3, memory_type: 0, physical: 0,
+        section_offset: 0, backing: None, name: "GPU labels",
+    });
+    let sink = Arc::new(Sink::default());
+    backend.set_sink(sink.clone());
+    let interrupt = node(Op::Release(Release {
+        event: 0x28, select: (1 << 29) | (2 << 24), address: base + 8, data: 13, context: 5,
+    }));
+    let consumer = backend.submit(QueueId(0), list(
+        &[wait_eq(base, 7), label(base + 4, 9), interrupt, label(base + 12, 21)], &[(2, 5)],
+    ));
+    let status = || {
+        let mut out = String::new();
+        backend.status(&mut out);
+        out
+    };
+    let end = Instant::now() + Duration::from_secs(5);
+    while !status().contains("1 GPU label waits") && Instant::now() < end {
+        std::thread::yield_now();
+    }
+    let entered_wait = status().contains("1 GPU label waits");
+    let held = !backend.done(consumer) && mem.0[1].load(Ordering::Acquire) == 0;
+    let producer = backend.submit(QueueId(1), list(&[label(base, 7)], &[]));
+    // Observe the interrupt label by polling shared memory, independently of tickets.
+    let end = Instant::now() + Duration::from_secs(5);
+    while mem.0[2].load(Ordering::Acquire) == 0 && Instant::now() < end {
+        std::thread::yield_now();
+    }
+    let observed = mem.0[2].load(Ordering::Acquire);
+    let producer_done = backend.wait(producer, Duration::from_secs(5));
+    let consumer_done = backend.wait(consumer, Duration::from_secs(5));
+    backend.shut_down();
+
+    assert!(entered_wait && held);
+    assert_eq!(observed, 13);
+    assert_eq!(producer_done, WaitResult::Complete);
+    assert_eq!(consumer_done, WaitResult::Complete);
+    assert_eq!(mem.0[1].load(Ordering::Acquire), 9);
+    assert_eq!(mem.0[3].load(Ordering::Acquire), 21);
+    assert_eq!(*sink.0.lock().unwrap(), vec![(0, 5)]);
+    let counts = status();
+    assert!(counts.contains("0 command buffers waited") &&
+        counts.contains("1 completion labels, 1 GPU label waits"), "{counts}");
+}
+
 /// The shared RDNA cases through the actual work-list recorder and no-copy mappings.
 #[cfg(target_os = "macos")]
 #[test]
@@ -1025,6 +1084,15 @@ fn image_oracle() {
             )
             .unwrap();
         }
+        let count_uploads = |status: &str| {
+            status.split_once(" GPU detile uploads").unwrap().0
+                .split_whitespace().last().unwrap().parse::<u64>().unwrap()
+        };
+        let uploads_before = ((format, op, swizzle) == (77, 0, 9)).then(|| {
+            let mut status = String::new();
+            backend.status(&mut status);
+            count_uploads(&status)
+        });
         let ticket = backend.submit(QueueId(0), b.take(None).0);
         assert_eq!(
             backend.wait(ticket, Duration::from_secs(60)),
@@ -1042,8 +1110,8 @@ fn image_oracle() {
         let mut status = String::new();
         backend.status(&mut status);
         assert!(status.contains("dispatch skip reasons {}; draw skip reasons {}; other errors {}"), "{status}");
-        if (format, op, swizzle) == (77, 0, 9) {
-            assert!(status.contains("1 GPU detile uploads"), "{status}");
+        if let Some(before) = uploads_before {
+            assert!(count_uploads(&status) > before, "{status}");
         }
         let o = (output - base) as usize;
         for c in 0..if store { 5 } else { 8 } {
