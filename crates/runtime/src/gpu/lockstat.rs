@@ -24,9 +24,13 @@ impl LockStat {
             return g;
         }
         let t = std::time::Instant::now();
+        #[cfg(gpu_metal)]
+        let profile = super::cpu_profile::scope(super::cpu_profile::Part::Wait);
         let g = m.lock();
-        self.waits.fetch_add(1, Ordering::Relaxed);
-        self.ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let ns = t.elapsed().as_nanos() as u64;
+        #[cfg(gpu_metal)]
+        drop(profile);
+        self.note_contention(ns);
         g
     }
 
@@ -37,9 +41,13 @@ impl LockStat {
             return g;
         }
         let t = std::time::Instant::now();
+        #[cfg(gpu_metal)]
+        let profile = super::cpu_profile::scope(super::cpu_profile::Part::Wait);
         let g = m.read();
-        self.waits.fetch_add(1, Ordering::Relaxed);
-        self.ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let ns = t.elapsed().as_nanos() as u64;
+        #[cfg(gpu_metal)]
+        drop(profile);
+        self.note_contention(ns);
         g
     }
 
@@ -50,10 +58,23 @@ impl LockStat {
             return g;
         }
         let t = std::time::Instant::now();
+        #[cfg(gpu_metal)]
+        let profile = super::cpu_profile::scope(super::cpu_profile::Part::Wait);
         let g = m.write();
-        self.waits.fetch_add(1, Ordering::Relaxed);
-        self.ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let ns = t.elapsed().as_nanos() as u64;
+        #[cfg(gpu_metal)]
+        drop(profile);
+        self.note_contention(ns);
         g
+    }
+
+    fn note_contention(&self, ns: u64) {
+        #[cfg(gpu_metal)]
+        if super::cpu_profile::active() {
+            super::cpu_profile::note_wait(self.name, ns);
+        }
+        self.waits.fetch_add(1, Ordering::Relaxed);
+        self.ns.fetch_add(ns, Ordering::Relaxed);
     }
 
     fn part(&self) -> String {
