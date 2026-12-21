@@ -3,7 +3,8 @@
 //! draws with one interpolated parameter and no active depth/stencil surface.
 //! The caller supplies the compiler's preallocated vertex-input ABI proof.
 
-use super::{regmap, reemit::{Program, State}};
+use super::{CacheInvalidate, Cmp, Ib, gfx::{GFX12_RING_BYTES, flush_cb_gfx12, preamble_gfx12},
+    regmap, reemit::{Program, State}};
 use std::{cell::RefCell, collections::BTreeMap, sync::{Arc, OnceLock}};
 
 // Final register values of the exact unchained stock GFX12 RGBA16F
@@ -463,6 +464,7 @@ pub fn preallocated_state(
 pub struct PreallocatedDraw {
     state: State,
     target: ColorTarget,
+    count: u32,
 }
 
 /// Prepare fixed-function state from the actual guest draw. The same
@@ -576,7 +578,7 @@ fn prepare_fixed(
     state.set(0x28060, &[0]);
     state.set(0x28070, &[0x0070_0770]);
 
-    Ok(PreallocatedDraw { state, target })
+    Ok(PreallocatedDraw { state, target, count })
 }
 
 const ES_USER_BASE: u32 = 0xb230;
@@ -688,6 +690,75 @@ impl PreallocatedDraw {
     }
 }
 
+/// One already proved direct draw with its live programs and colour backing.
+pub struct PreallocatedPieceDraw<'a> {
+    pub template: &'a PreallocatedDraw,
+    pub target: ColorTarget,
+    pub es: &'a Program,
+    pub ps: &'a Program,
+    pub es_bytes: u32,
+    pub ps_bytes: u32,
+}
+
+/// GPU addresses and first sequence value reserved by the piece owner.
+/// The label allocation holds the final status at `label_va` and a private
+/// 32-bit inter-draw scratch label eight bytes later.
+#[derive(Clone, Copy)]
+pub struct PreallocatedPieceContext {
+    pub code_va: u64,
+    pub table_va: u64,
+    pub ring_va: u64,
+    pub label_va: u64,
+    pub first_label: u32,
+}
+
+/// Build one GFX12 IB for the proved linear RGBA16F direct-draw class.
+/// The caller supplies already placed code, initialized rings and labels,
+/// complete Access, and stable, leased resources. It keeps them alive through
+/// completion and serializes reuse of both label addresses. This function
+/// only emits packets. The returned sequence is the expected final label.
+pub fn encode_preallocated_piece(
+    ctx: PreallocatedPieceContext, draws: &[PreallocatedPieceDraw<'_>],
+) -> Result<(Ib, u32), String> {
+    let Some(last_index) = draws.len().checked_sub(1).and_then(|n| u32::try_from(n).ok()) else {
+        return Err("GFX12 piece has no draws or too many draws".into());
+    };
+    let final_label = ctx.first_label.checked_add(last_index).filter(|_| ctx.first_label != 0)
+        .ok_or("GFX12 piece label sequence exhausted")?;
+    let inter_draw_label = ctx.label_va.checked_add(8).ok_or("GFX12 piece label address overflow")?;
+    if ctx.code_va == 0 || ctx.table_va == 0 || ctx.ring_va == 0 || ctx.label_va == 0
+        || (ctx.code_va | ctx.table_va) & 0xff != 0 || ctx.code_va >> 40 != ctx.table_va >> 40
+        || ctx.ring_va & 0xffff != 0 || ctx.ring_va.checked_add(GFX12_RING_BYTES).is_none()
+        || ctx.label_va & 7 != 0
+    {
+        return Err("GFX12 piece backing addresses outside the preallocated layout".into());
+    }
+    let mut ib = Ib::new(true);
+    for (index, draw) in draws.iter().enumerate() {
+        if draw.target.layout != ColorLayout::Linear || draw.target.va == 0
+            || draw.es.va == 0 || draw.ps.va == 0
+            || draw.es.va >> 40 != ctx.code_va >> 40 || draw.ps.va >> 40 != ctx.code_va >> 40
+        {
+            return Err("GFX12 piece draw outside the linear backing or code window".into());
+        }
+        let state = draw.template.bind(draw.target, draw.es, draw.ps, draw.es_bytes, draw.ps_bytes)?;
+        preamble_gfx12(&mut ib, ctx.code_va, ctx.table_va, ctx.ring_va);
+        ib.acquire_cache(CacheInvalidate { instruction: index == 0, ..CacheInvalidate::CONSERVATIVE });
+        state.emit(&mut ib);
+        ib.draw_auto(draw.template.count, 1);
+        flush_cb_gfx12(&mut ib);
+        if index < last_index as usize {
+            let sequence = ctx.first_label + index as u32;
+            // The calibrated colour flush precedes the EOP signal. The next
+            // preamble/acquire follows the wait and invalidates readers.
+            ib.release(inter_draw_label, Some(u64::from(sequence)), false, true);
+            ib.wait_mem(inter_draw_label, sequence, u32::MAX, Cmp::Equal);
+        }
+    }
+    ib.release(ctx.label_va, Some(u64::from(final_label)), false, true);
+    Ok((ib, final_label))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,6 +768,52 @@ mod tests {
         let words = [(PS_USER_BASE, 1), (CB0_BASE, 2), (0x3096c, 3), (PS_USER_BASE + 1, 4)];
         let observed = unobserved_host_words(&[CB0_BASE]);
         assert_eq!(fixed_words(&words, &observed).collect::<Vec<_>>(), words[1..]);
+    }
+
+    #[test]
+    fn piece_preserves_single_draw_packets_and_orders_the_following_draw() {
+        let guest = super::super::reemit::parse_regset(include_str!("../../tests/data/des-2809-regset15.txt"), 15).unwrap();
+        let target = ColorTarget { va: 0xffff_8001_0020_0000, width: 1920, height: 540, layout: ColorLayout::Linear };
+        let template = prepare_preallocated_draw(&guest, target, 6).unwrap();
+        let ctx = PreallocatedPieceContext { code_va: 0xffff_8000_0000_0000, table_va: 0xffff_8000_0020_0000,
+            ring_va: 0xffff_8000_0100_0000, label_va: 0xffff_8000_0200_0000, first_label: 7 };
+        let es = Program { va: ctx.code_va, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: vec![0; 12] };
+        let ps = Program { va: ctx.code_va + 0x10000, rsrc1: 0x022c_0001, rsrc2: 8, user: vec![0; 4] };
+        let es_next = Program { va: es.va + 0x20000, ..es.clone() };
+        let ps_next = Program { va: ps.va + 0x20000, ..ps.clone() };
+        let next_target = ColorTarget { va: target.va + 0x1000000, ..target };
+        let first = PreallocatedPieceDraw { template: &template, target, es: &es, ps: &ps, es_bytes: 280, ps_bytes: 412 };
+        let second = PreallocatedPieceDraw { template: &template, target: next_target, es: &es_next, ps: &ps_next,
+            es_bytes: 280, ps_bytes: 412 };
+        let expected_draw = |target, es, ps, instruction| {
+            let mut ib = Ib::new(true);
+            preamble_gfx12(&mut ib, ctx.code_va, ctx.table_va, ctx.ring_va);
+            ib.acquire_cache(CacheInvalidate { instruction, ..CacheInvalidate::CONSERVATIVE });
+            preallocated_state(&guest, target, es, ps, 280, 412, 6).unwrap().emit(&mut ib);
+            ib.draw_auto(6, 1);
+            flush_cb_gfx12(&mut ib);
+            ib
+        };
+        let (single, label) = encode_preallocated_piece(ctx, std::slice::from_ref(&first)).unwrap();
+        let mut expected_single = expected_draw(target, &es, &ps, true);
+        expected_single.release(ctx.label_va, Some(7), false, true);
+        assert_eq!(label, 7);
+        assert_eq!(single.w, expected_single.w);
+
+        let (piece, label) = encode_preallocated_piece(ctx, &[first, second]).unwrap();
+        let mut expected_piece = expected_draw(target, &es, &ps, true);
+        expected_piece.release(ctx.label_va + 8, Some(7), false, true);
+        expected_piece.wait_mem(ctx.label_va + 8, 7, u32::MAX, Cmp::Equal);
+        expected_piece.w.extend(expected_draw(next_target, &es_next, &ps_next, false).w);
+        expected_piece.release(ctx.label_va, Some(8), false, true);
+        assert_eq!(label, 8);
+        assert_eq!(piece.w, expected_piece.w);
+
+        let outside = Program { va: es.va ^ (1 << 40), ..es.clone() };
+        let wrong_window = PreallocatedPieceDraw { template: &template, target, es: &outside, ps: &ps,
+            es_bytes: 280, ps_bytes: 412 };
+        assert!(encode_preallocated_piece(ctx, &[wrong_window]).is_err());
+        assert!(encode_preallocated_piece(PreallocatedPieceContext { first_label: 0, ..ctx }, &[]).is_err());
     }
 
     #[test]
