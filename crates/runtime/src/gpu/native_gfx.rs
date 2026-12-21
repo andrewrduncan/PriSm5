@@ -710,7 +710,10 @@ pub fn admit_draw(regs: &(impl GfxRegs + ?Sized), mut d: DrawIn) -> Result<Prepa
         }
         None => None,
     };
-    let buffer_reads = if title_piece_enabled() {
+    let buffer_reads = if crate::native_vm::gfx_shadow::gfx12_active() {
+        if !title_piece_enabled() {
+            return Err(Why::Refused("GFX12 title graphics pieces are disabled"));
+        }
         crate::native_vm::gfx_shadow::gfx12_piece::access(&d)
             .map_err(|_| Why::Refused("GFX12 piece shader, effects or Access unproved"))?
     } else {
@@ -740,7 +743,8 @@ pub(super) static TITLE_PIECE_GATE: parking_lot::RwLock<()> = parking_lot::RwLoc
 static TITLE_PIECES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn title_piece_enabled() -> bool {
-    crate::native_vm::gfx_shadow::piece_mode() && crate::native_vm::gfx_shadow::gfx12_active()
+    crate::native_vm::gfx_shadow::piece_mode()
+        && crate::native_vm::gfx_shadow::gfx12_active() && !super::front::on()
 }
 
 pub(crate) fn title_pieces() -> u64 {
@@ -751,13 +755,14 @@ pub(super) fn note_title_piece() {
     TITLE_PIECES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub(super) fn drain_title_piece() -> bool {
-    if let Err(why) = finish_piece_handbacks() {
-        crate::error!("native gfx12 title piece handback: {why}");
-        super::exec::lose_device();
-        return false;
+pub(super) fn drain_title_piece() {
+    if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
+        crate::fatal_exit(crate::EXIT_DEVICE_LOST, "native gfx12 title piece stopped");
     }
-    true
+    if let Err(why) = finish_piece_handbacks() {
+        super::exec::lose_device();
+        crate::fatal_exit(crate::EXIT_DEVICE_LOST, &format!("native gfx12 title piece handback: {why}"));
+    }
 }
 
 #[derive(Clone, Copy)]

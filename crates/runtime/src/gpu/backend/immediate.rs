@@ -60,7 +60,7 @@ pub(in crate::gpu) fn run(q: &'static Queue, name: &str) {
         #[cfg(target_os = "linux")]
         let _title_reader = if q.id != GFX && crate::gpu::native_gfx::title_piece_enabled() {
             let permit = crate::gpu::native_gfx::TITLE_PIECE_GATE.read_recursive();
-            if !crate::gpu::native_gfx::drain_title_piece() { return; }
+            crate::gpu::native_gfx::drain_title_piece();
             Some(permit)
         } else { None };
         if let Some(c) = batch.ctl {

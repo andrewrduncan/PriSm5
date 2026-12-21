@@ -37,7 +37,7 @@ pub fn guest_buffer(buffer: u64, registered_size: impl Fn() -> Option<(u32, u32)
     #[cfg(target_os = "linux")]
     let _title_permit = if super::native_gfx::title_piece_enabled() {
         let permit = super::native_gfx::TITLE_PIECE_GATE.read_recursive();
-        if !super::native_gfx::drain_title_piece() { return; }
+        super::native_gfx::drain_title_piece();
         Some(permit)
     } else { None };
 
@@ -104,7 +104,7 @@ pub(crate) fn read_guest_buffer(buffer: u64, registered_size: impl FnOnce() -> O
     #[cfg(target_os = "linux")]
     let _title_permit = if super::native_gfx::title_piece_enabled() {
         let permit = super::native_gfx::TITLE_PIECE_GATE.read_recursive();
-        if !super::native_gfx::drain_title_piece() { return Err("native graphics handback failed".into()); }
+        super::native_gfx::drain_title_piece();
         Some(permit)
     } else { None };
 

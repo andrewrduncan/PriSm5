@@ -4004,7 +4004,7 @@ impl Cp {
         #[cfg(target_os = "linux")]
         let _title_reader = if super::native_gfx::title_piece_enabled() {
             let permit = super::native_gfx::TITLE_PIECE_GATE.read_recursive();
-            if !super::native_gfx::drain_title_piece() { return; }
+            super::native_gfx::drain_title_piece();
             Some(permit)
         } else { None };
 
@@ -6485,7 +6485,7 @@ impl Cp {
         #[cfg(target_os = "linux")]
         let _title_reader = if super::native_gfx::title_piece_enabled() {
             let permit = super::native_gfx::TITLE_PIECE_GATE.read_recursive();
-            if !super::native_gfx::drain_title_piece() { return; }
+            super::native_gfx::drain_title_piece();
             Some(permit)
         } else { None };
 
@@ -6918,7 +6918,7 @@ impl Cp {
                 let still_current = || super::native_gfx::title_piece_input_snapshot(&prepared.buffer_reads)
                     .is_ok_and(|current| current == input)
                     && prepared.buffer_reads.iter().all(|&(base, size)| {
-                        !crate::mem::repaged_since(base, base + size, repage)
+                        base.checked_add(size).is_some_and(|end| !crate::mem::repaged_since(base, end, repage))
                     });
                 if !still_current() {
                     return Err(PieceSubmitError::terminal("GFX12 comparison input changed before Vulkan replay".into()));
@@ -7456,7 +7456,7 @@ impl Cp {
         #[cfg(target_os = "linux")]
         let _title_reader = if super::native_gfx::title_piece_enabled() {
             let permit = super::native_gfx::TITLE_PIECE_GATE.read_recursive();
-            if !super::native_gfx::drain_title_piece() { return; }
+            super::native_gfx::drain_title_piece();
             Some(permit)
         } else { None };
 
@@ -7949,7 +7949,7 @@ impl Cp {
             let reader = writer.is_none().then(|| gate.read_recursive());
             // A previous native draw queued its acquire before returning.
             // Finish it at the recorder boundary, outside native submission.
-            if !super::native_gfx::drain_title_piece() { return Flow::Stop; }
+            super::native_gfx::drain_title_piece();
             (writer, reader)
         } else { (None, None) };
         #[cfg(target_os = "linux")]
