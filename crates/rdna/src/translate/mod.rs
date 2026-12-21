@@ -576,7 +576,7 @@ pub struct Spec {
     /// its instructions' SGPRs hold when they run and the guest page table:
     /// base, stride and range from the V# (as `Vsharp::extent` and
     /// `index_limit`), bytes outside the range read 0; its info block and
-    /// address entry are unused with `addresses`. Without it, the per-resource
+    /// address entry are unused with `addresses`. On macOS without it, the per-resource
     /// address entry holds a draw-time V# snapshot and only these buffers use
     /// physical addresses.
     pub gpu_res: u64,
@@ -4873,7 +4873,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     if code.is_empty() {
         return Err("empty program".into());
     }
-    if (spec.gpu_loads != 0 || spec.pt_linear && spec.gpu_res != 0) && !spec.addresses {
+    if !spec.addresses && (spec.gpu_loads != 0
+        || spec.gpu_res != 0 && (spec.pt_linear || !cfg!(target_os = "macos")))
+    {
         return Err("GPU-resolved chains need device addresses (`Spec::addresses`)".into());
     }
     if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].written || plan.resources[r].kind != ResKind::Buffer)) {
