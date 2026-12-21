@@ -18261,6 +18261,49 @@ mod export_lease_tests {
     }
 
     #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU; DS_SECTIONS=1 DS_TRACK=1 DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn calibrate_title_rgba16f_storage_volume() {
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        let mut t = Tsharp::decode(&[0x03b47800, 0x44700000, 0x001dc035, 0xa0900fac, 0x00000047, 0x00700000, 0, 0]);
+        t.base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(t.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "RGBA16F 214x120x72 volume").unwrap();
+        unsafe { std::ptr::write_bytes(t.base as *mut u8, 0x34, span as usize); }
+        let key = Images::key_of(&t).unwrap();
+        assert_eq!((key.width, key.height, key.layers, key.levels, key.ty3d, key.cube), (214, 120, 72, 1, true, false));
+        with(|im| {
+            let (sample, first, _) = im.view_full(&t, false, 0, Some(hal::ViewDim::D3), None).unwrap();
+            im.reap(0, 0);
+            let (storage, image, _) = im.view_full(&t, true, 0, Some(hal::ViewDim::D3), None).unwrap();
+            assert_eq!(first, image);
+            im.reap(0, 0);
+            let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+            im.one_shot(|cmd| {
+                let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([1.0, 0.5, 0.25, 2.0]), &[range]);
+                let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+            });
+            let img = &im.map[&key];
+            assert!(img.gpu_written && img.source.is_none());
+            assert_eq!(img.mip_gens, [img.write_gen]);
+            let c = super::super::vk::ctx();
+            let raw = super::super::vk::image_export::sampled_descriptor(c, sample).unwrap();
+            let writable = super::super::vk::image_export::storage_descriptor(c, storage).unwrap();
+            let allocation = super::super::vk::image_export::sampled_backing(c, img.mem).expect("dedicated opaque volume");
+            assert!(allocation.modifier.is_none());
+            assert!(im.dry_sample_lookup(&t, 0, Some(hal::ViewDim::D3)).is_ok());
+            eprintln!("RGBA16F 3D volume guest span {span:#x}, sample {raw:02x?}, storage {writable:02x?}, size {} alignment {}", allocation.size, allocation.alignment);
+            let bytes = im.read_back_slice(image, key.format, hal::Aspects::COLOR, 214, 120, 0, 0, 72, 1).unwrap();
+            assert_eq!(bytes.len(), 214 * 120 * 72 * 8);
+            assert!(bytes.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 56, 0, 52, 0, 64]));
+        });
+    }
+
+    #[test]
     #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
     fn sampled_title_rgba16f_four_mip_storage() {
         crate::mem::reserve_guest_range().unwrap();

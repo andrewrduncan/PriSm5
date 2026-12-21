@@ -947,6 +947,18 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
             return Ok(result);
         }
     }
+    // Captured 214x120x72 half-float storage volume, subsequently sampled by
+    // the title's pixel shader. Only this exact 3D shape is calibrated here.
+    #[cfg(target_os = "linux")]
+    if guest && c.gfx11_image_export && c.compute.is_none() && !system_first
+        && matches!(purpose, super::GuestImageUse::Texture | super::GuestImageUse::Storage)
+        && d.dim == super::ImageDim::D3 && !d.cube && !d.block_views && d.levels == 1
+        && d.format == super::Format::R16G16B16A16_SFLOAT && (d.width, d.height, d.depth_or_layers) == (214, 120, 72)
+        && d.usage.contains(super::ImageUsage::SAMPLED | super::ImageUsage::STORAGE) {
+        if let Some(result) = crate::gpu::vk::image_export::create_opaque(c, &ci) {
+            return Ok(result);
+        }
+    }
     // Captured title-screen half-float CS outputs can first be uploaded as textures.
     // Prefer one optimal backing for both lookup orders; attachment-first images
     // keep their colour modifier allocation.
