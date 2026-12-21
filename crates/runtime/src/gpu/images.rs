@@ -5824,7 +5824,7 @@ unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedN
         _ => return Err("translated batch not sealed or complete"),
     }
     let repage = crate::mem::repage_seq();
-    let cache = IMAGES.try_lock_for(std::time::Duration::from_millis(5)).ok_or("image cache busy")?;
+    let cache = IMAGES.try_lock().ok_or("image cache busy")?;
     let im = cache.as_ref().ok_or("cache uninitialized")?;
     if targets.len() > 8 || (targets.is_empty() && depth_request.is_none()) { return Err("invalid attachment count"); }
     // Image-cache uploads outside batch completion must also be finished.
