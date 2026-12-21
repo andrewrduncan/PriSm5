@@ -1132,7 +1132,7 @@ mod tests {
     fn buffer_code() -> Vec<u32> {
         use rdna::asm::{Asm, Src::I};
         let mut a = Asm::new();
-        a.mubuf("buffer_load_format_x", 1, 0, 0, I(0), 0, true, false);
+        a.mubuf("buffer_load_dword", 1, 0, 0, I(0), 0, true, false);
         a.mubuf("buffer_store_dword", 1, 0, 4, I(0), 0, true, false);
         a.end();
         a.words()
@@ -1193,10 +1193,10 @@ mod tests {
         let snapshot = |d: Vec<Option<[u32; 4]>>| d.into_iter().map(|d| d.map(|r| r.to_vec())).collect::<Vec<_>>();
         let aa = access(resources, &snapshot(a), &info.bounded_buffers);
         let ba = access(resources, &snapshot(b), &info.bounded_buffers);
-        assert_eq!(aa.reads, Some(vec![(0x1000, 64)]));
-        assert_eq!(aa.writes, Some(vec![(0x1000, 64)]));
-        assert_eq!(ba.reads, Some(vec![(0x5000, 128)]));
-        assert_eq!(ba.writes, Some(vec![(0x5000, 128)]));
+        assert_eq!(aa.reads, Some(vec![(0x1000, 67)]));
+        assert_eq!(aa.writes, Some(vec![(0x1000, 67)]));
+        assert_eq!(ba.reads, Some(vec![(0x5000, 131)]));
+        assert_eq!(ba.writes, Some(vec![(0x5000, 131)]));
     }
 
     #[test]
