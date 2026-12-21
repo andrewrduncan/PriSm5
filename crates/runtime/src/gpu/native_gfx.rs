@@ -425,10 +425,27 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
             let depth_target = if crate::native_vm::gfx_shadow::gfx12_active() { None } else { depth_target };
             let d = DrawIn { regs: words, es, ps, targets, depth, depth_target, count: a.count, instances: a.instances, index, dcc_meta, meta_idle: false, samples: Vec::new(), sample_slots: Vec::new(), queued: None };
             drop(g);
+            // No colour target, no depth or stencil test or clear, and neither stage stores: the
+            // translated draw returns without drawing (exec::draw "no writable attachments").
+            if replace() && d.targets.is_empty() && !d.depth && d.depth_target.is_none() && d.es.color_only && d.ps.color_only
+                && db_render & 3 == 0 && dctl & 7 == 0 {
+                crate::native_vm::gfx_shadow::tally_noop();
+                return None;
+            }
             if replace() {
                 // Refuse known unsupported work before flushing Vulkan.
                 let why = if d.targets.len() > 8 || (d.targets.is_empty() && d.depth_target.is_none()) {
-                    if d.targets.is_empty() { "no colour or native depth target" } else { "colour target count" }
+                    if d.targets.is_empty() {
+                        static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+                        let k = (d.es.launch.code_base, d.ps.launch.code_base);
+                        let mut g = SEEN.lock();
+                        if !g.contains(&k) && g.len() < 24 {
+                            g.push(k);
+                            crate::info!("native gfx replace: no attachment: ES {:#x} PS {:#x} {}x{}; CB_TARGET_MASK {mask:#x} CB_COLOR0_INFO {:#x} DB_Z_INFO {:#x} DB_STENCIL_INFO {:#x} DB_DEPTH_CONTROL {dctl:#x} DB_RENDER_CONTROL {db_render:#x} DB_COUNT_CONTROL {:#x} depth surface {}; ES/PS colour-only {}/{}",
+                                k.0, k.1, d.count, d.instances.max(1), ctx(0x28C70), ctx(0x28040), ctx(0x28044), ctx(0x28004), super::exec::draw::depth_surface(cp).map_or("none".to_string(), |s| format!("{:?} {}x{}", s.format, s.width, s.height)), d.es.color_only, d.ps.color_only);
+                        }
+                        "no colour or native depth target"
+                    } else { "colour target count" }
                 } else if d.depth {
                     depth_why
                 } else if !d.es.color_only {

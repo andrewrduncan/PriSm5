@@ -100,6 +100,8 @@ static SHADOW: Mutex<Option<Shadow>> = Mutex::new(None);
 struct Tally {
     draws: u64,
     native: u64,
+    /// Draws neither path executes (no attachment write, no memory write): not in `draws`.
+    noop: u64,
     reasons: std::collections::HashMap<String, u64>,
     flip: u64,
 }
@@ -129,7 +131,7 @@ fn blank_hex(why: &str) -> String {
 pub fn count_draw() {
     let flip = crate::gpu::capture::flips();
     let mut g = TALLY.lock();
-    let t = g.get_or_insert_with(|| Tally { draws: 0, native: 0, reasons: Default::default(), flip });
+    let t = g.get_or_insert_with(|| Tally { draws: 0, native: 0, noop: 0, reasons: Default::default(), flip });
     t.draws += 1;
     if flip != t.flip {
         t.flip = flip;
@@ -137,7 +139,7 @@ pub fn count_draw() {
             let mut top: Vec<_> = t.reasons.iter().collect();
             top.sort_by(|a, b| b.1.cmp(a.1));
             let top: Vec<String> = top.iter().take(12).map(|(w, n)| format!("{w} {n}")).collect();
-            crate::info!("native gfx title (flip {flip}): {} of {} draws native ({:.1}%); refusals: {}", t.native, t.draws, 100.0 * t.native as f64 / t.draws.max(1) as f64, top.join("; "));
+            crate::info!("native gfx title (flip {flip}): {} of {} draws native ({:.1}%), {} no-op draws both paths skip; refusals: {}", t.native, t.draws, 100.0 * t.native as f64 / t.draws.max(1) as f64, t.noop, top.join("; "));
         }
     }
 }
@@ -147,6 +149,14 @@ pub fn tally(why: &str) {
     let mut g = TALLY.lock();
     if let Some(t) = g.as_mut() {
         *t.reasons.entry(blank_hex(why)).or_default() += 1;
+    }
+}
+
+/// The current draw writes nothing (the translated path skips it too): out of the count.
+pub fn tally_noop() {
+    if let Some(t) = TALLY.lock().as_mut() {
+        t.draws -= 1;
+        t.noop += 1;
     }
 }
 
