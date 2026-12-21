@@ -16831,7 +16831,12 @@ mod export_lease_tests {
         unsafe { lease.cancel() }.unwrap();
         assert_eq!(with(|im| im.fill_at(second_tex.base, 0.25)), 1);
         // The sampled allocation's attachment/clear write makes storage order
-        // unsequenced. The same exact translated cached view is still current.
+        // unsequenced. The original prepared token needed its first sampled
+        // view created, so it cannot prove that this was a pure hit. A new
+        // ordinary lookup of the already cached view can prove the hit.
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&adjacent)) }.err(), Some("dry lookup needs view creation"));
+        let adjacent = prepare_native_sample(&second_tex, None).unwrap();
+        assert!(adjacent.dry_lookup.is_ok());
         let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&adjacent)) }.unwrap();
         unsafe { lease.cancel() }.unwrap();
         let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
