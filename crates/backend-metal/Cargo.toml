@@ -1,10 +1,17 @@
 [package]
 name = "backend-metal"
 version = "0.1.0"
-edition = "2024"
-license = "GPL-3.0-or-later"
+description = "The Metal backend (macOS): gpu-backend's trait on Apple GPUs (docs/design/backend-metal.md). Its Metal parts build on macOS only."
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 publish = false
-description = "The Metal backend (macOS), moved out of the runtime for the Mac agent (ARCH-SPEC M1). Not built yet: see README.md."
 
-[lib]
-path = "src/lib.rs"
+[dependencies]
+gpu-backend = { path = "../gpu-backend" }
+guest-gpu = { path = "../guest-gpu" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"

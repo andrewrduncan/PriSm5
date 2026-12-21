@@ -85,7 +85,14 @@ the private `install` from `gpu::backend::native::select`). For Metal:
 PC cost: none on Linux/Windows (their path is unchanged); one load of a static where `active()`
 is called, as today.
 
-## 7. Optional: audio diagnostics
+## 7. Done on the Mac side, for the record
+
+- The root `Cargo.toml` no longer excludes `crates/backend-metal`: it is a workspace member like
+  `backend-amd` (Metal parts `cfg(target_os = "macos")`; on Linux/Windows it builds its
+  platform-neutral parts and their tests, in seconds, with no Apple dependencies).
+  `tools/check-crate-deps.py`'s rule "no workspace crate depends on backend-metal" holds.
+
+## 8. Optional: audio diagnostics
 
 `hle/libs/audio2.rs`: a count of pushes and time blocked on the output queue, in the periodic
 status line (commit `cc120310` on `recomp`). Helps tell "the title's mixing is late" from "the

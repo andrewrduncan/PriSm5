@@ -1,0 +1,191 @@
+//! `gpu_backend::Backend` on Metal: queues by guest queue id (`queue`), the command processor's
+//! operations on the CPU (`cp`), GPU work through a [`Gpu`] (`metal::MetalGpu`).
+
+use crate::cp;
+use crate::queue::{Gpu, Queue, Shared};
+use gpu_backend::*;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+/// What the backend asks of the runtime.
+pub trait MetalHost: cp::Guest {
+    /// Shows a display buffer the GPU has finished writing (until the backend presents itself).
+    fn present(&self, flip: &FlipItem) -> PresentResult;
+    /// Stops the run: the title needs something this backend does not do yet.
+    fn refuse(&self, reason: &str) -> !;
+}
+
+pub struct MetalBackend {
+    caps: Caps,
+    host: Arc<dyn MetalHost>,
+    shared: Arc<Shared>,
+    queues: Mutex<HashMap<QueueId, Arc<Queue>>>,
+    /// Guest mappings (start -> size, kind): what GPU buffers will view.
+    mappings: Mutex<BTreeMap<u64, (u64, MappingKind)>>,
+    memory: Box<dyn Fn() -> (u64, u64) + Send + Sync>,
+    submissions: AtomicU64,
+}
+
+/// `Arc<dyn MetalHost>` as the command processor's `Guest`.
+struct AsGuest(Arc<dyn MetalHost>);
+impl cp::Guest for AsGuest {
+    fn valid(&self, a: u64, n: u64) -> bool {
+        self.0.valid(a, n)
+    }
+    fn gpu_clock(&self) -> u64 {
+        self.0.gpu_clock()
+    }
+}
+
+impl MetalBackend {
+    /// The backend on the system's Metal device.
+    #[cfg(target_os = "macos")]
+    pub fn open(host: Arc<dyn MetalHost>) -> Result<MetalBackend, String> {
+        let gpu = Arc::new(crate::metal::MetalGpu::open()?);
+        let (name, g) = (gpu.name(), gpu.clone());
+        Ok(Self::with_gpu(host, gpu, name, Box::new(move || g.memory())))
+    }
+
+    /// The backend on any [`Gpu`] (tests: one that runs nothing).
+    pub fn with_gpu(host: Arc<dyn MetalHost>, gpu: Arc<dyn Gpu>, device: String, memory: Box<dyn Fn() -> (u64, u64) + Send + Sync>) -> MetalBackend {
+        let shared = Arc::new(Shared {
+            gpu,
+            guest: Arc::new(AsGuest(host.clone())),
+            gds: cp::Gds::default(),
+            counts: cp::Counts::default(),
+            sink: RwLock::new(None),
+            lists: AtomicU64::new(0),
+            gpu_runs: AtomicU64::new(0),
+            waits: AtomicU64::new(0),
+            wait_ns: AtomicU64::new(0),
+        });
+        let caps = Caps { backend: BackendKind::Metal, device, gfx_level: None, profile: "metal".into(), available: true, work_lists: true };
+        MetalBackend { caps, host, shared, queues: Mutex::new(HashMap::new()), mappings: Mutex::new(BTreeMap::new()), memory, submissions: AtomicU64::new(0) }
+    }
+
+    fn queue(&self, q: QueueId) -> Arc<Queue> {
+        self.queues.lock().unwrap().entry(q).or_insert_with(|| Queue::start(q, self.shared.clone())).clone()
+    }
+
+    fn known(&self, q: QueueId) -> Option<Arc<Queue>> {
+        self.queues.lock().unwrap().get(&q).cloned()
+    }
+
+    /// Every queue with work not yet complete, at its last submission.
+    fn outstanding(&self) -> Option<TicketSet> {
+        let mut set = TicketSet::default();
+        for (&id, q) in self.queues.lock().unwrap().iter() {
+            let s = q.submitted();
+            if s > q.completed() {
+                set.insert(Ticket { queue: id, seq: s });
+            }
+        }
+        (!set.tickets().is_empty()).then_some(set)
+    }
+
+    /// Ends the queue threads (the lists sent are run first).
+    pub fn shut_down(&self) {
+        for q in self.queues.lock().unwrap().values() {
+            q.shut_down();
+        }
+    }
+}
+
+impl Backend for MetalBackend {
+    fn caps(&self) -> &Caps {
+        &self.caps
+    }
+
+    fn describe(&self, out: &mut String) {
+        use std::fmt::Write;
+        let _ = writeln!(out, "GPU backend: Metal, device {} (recording: none yet)", self.caps.device);
+    }
+
+    fn set_sink(&self, sink: Arc<dyn CompletionSink>) {
+        *self.shared.sink.write().unwrap() = Some(sink);
+    }
+
+    fn prepare(&self, _p: &ProgramRef, _why: Prepare) -> ProgramStatus {
+        ProgramStatus::Pending
+    }
+
+    fn mapped(&self, ev: &MapEvent<'_>) {
+        self.mappings.lock().unwrap().insert(ev.range.start, (ev.range.size, ev.kind));
+    }
+
+    fn unmapping(&self, ev: &UnmapEvent<'_>) {
+        // (No GPU resource views guest memory yet, so nothing waits for work to retire.)
+        self.mappings.lock().unwrap().remove(&ev.mapping.range.start);
+    }
+
+    fn host_wrote(&self, _range: GuestRange) {}
+
+    fn gpu_wrote(&self, _range: GuestRange, _by: &TicketSet) {}
+
+    fn begin_submission(&self, _q: QueueId, _index: u64, _submitted_at: Instant) {
+        self.submissions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn submit(&self, q: QueueId, list: WorkList) -> Ticket {
+        self.queue(q).submit(list)
+    }
+
+    fn satisfied(&self, _q: QueueId, cond: &WaitCond) -> bool {
+        // (Unified memory: the value is where the guest and the queues put it.)
+        cp::Cp { guest: &*self.shared.guest, gds: &self.shared.gds, counts: &self.shared.counts }.wait_met(cond)
+    }
+
+    fn pending_writer(&self, _range: GuestRange) -> Option<TicketSet> {
+        // What the GPU's work writes is not known yet: any work not complete may write it.
+        self.outstanding()
+    }
+
+    fn make_current(&self, _q: QueueId, _range: GuestRange, _commands: bool) {}
+
+    fn done(&self, t: Ticket) -> bool {
+        t.seq == 0 || self.known(t.queue).is_none_or(|q| q.completed() >= t.seq)
+    }
+
+    fn wait(&self, t: Ticket, timeout: Duration) -> WaitResult {
+        match self.known(t.queue) {
+            Some(q) if t.seq != 0 => q.wait(t.seq, timeout),
+            _ => WaitResult::Complete,
+        }
+    }
+
+    fn present(&self, flip: &FlipItem, after: Ticket) -> PresentResult {
+        if !self.done(after) {
+            return PresentResult::Deferred;
+        }
+        self.host.present(flip)
+    }
+
+    fn budget(&self) -> MemBudget {
+        let (budget, usage) = (self.memory)();
+        MemBudget { heaps: vec![HeapBudget { budget, usage }] }
+    }
+
+    fn device_lost(&self) -> Option<LostInfo> {
+        None
+    }
+
+    fn status(&self, out: &mut String) {
+        use std::fmt::Write;
+        let s = &self.shared;
+        let m = self.mappings.lock().unwrap();
+        let _ = write!(
+            out,
+            "metal: {} submissions, {} lists, {} GPU spans, {} waits ({} ms), {} mappings ({} MiB); {}; ",
+            self.submissions.load(Ordering::Relaxed),
+            s.lists.load(Ordering::Relaxed),
+            s.gpu_runs.load(Ordering::Relaxed),
+            s.waits.load(Ordering::Relaxed),
+            s.wait_ns.load(Ordering::Relaxed) / 1_000_000,
+            m.len(),
+            m.values().map(|v| v.0).sum::<u64>() >> 20,
+            s.counts.line()
+        );
+    }
+}

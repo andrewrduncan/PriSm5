@@ -1,15 +1,36 @@
 # backend-metal
 
-The Metal backend for macOS, moved out of `crates/runtime` on 2026-12-20 (ARCH-SPEC.md, step M1 "Metal out"). The workspace excludes this crate (root Cargo.toml), so it is **not built**. The Mac agent owns it from here.
+The Metal backend: `gpu_backend::Backend` on Apple GPUs. Plan and order of work:
+docs/design/backend-metal.md. A workspace member like `backend-amd`: its Metal parts build on
+macOS only; on other hosts the crate holds the platform-neutral parts (`cp`, `queue`, `engine`),
+which its tests run.
 
-## Where the files came from (runtime/src/...)
+## Layout
+
+| Path | What |
+|---|---|
+| `src/engine.rs` | `MetalBackend`: the trait; queues by guest queue id; tickets; mappings; status. `MetalHost`: what it asks of the runtime |
+| `src/queue.rs` | a thread per guest queue running its work lists in order: GPU spans to a `Gpu`, the command processor's operations between them, waits on memory, completion items |
+| `src/cp.rs` | the command processor's own operations (RELEASE_MEM, WRITE_DATA, COPY_DATA, DMA_DATA, GDS, WAIT_REG_MEM), the Vulkan engine's rules |
+| `src/metal.rs` | the device and a command queue per guest queue (macOS) |
+| `tests/queues.rs` | work lists end to end: labels, items, cross-queue waits, data writes; one run on the real device |
+| `legacy/` | the pre-restructuring code (against the Vulkan-shaped `gpu::hal`), not built: parts for present, MetalFX, formats, the argument buffer layout |
+
+## State (2026-12-20)
+
+Done: the trait end to end with no drawing (GPU spans are empty command buffers), the command
+processor's operations, tickets and waits. Next: compute dispatches recorded (with
+`shader-msl`), then graphics, then present. Running a title needs the runtime to choose this
+backend (docs/design/mac-requests.md §1, §6).
+
+## The legacy code: where it came from (runtime/src/...)
 
 | Here | Was |
 |---|---|
-| src/hal_metal/** | gpu/hal/metal/** (`gpu::hal::metal`: backend, capture, device, format, framegen, present, shader, state, store, uiscale, upcomp, upmerge, upscale) |
-| src/off/* | gpu/off/* (Metal builds' stand-ins for pcache, reconv, pstats, framegen, uiscale, upcomp, upmerge) |
-| src/present_metal.rs | gpu/present_metal.rs (`gpu::present`'s door to `hal::metal::present`) |
-| src/defer_metal.rs | the `cfg(gpu_metal) mod metal` of gpu/defer.rs (the recorder's "never claimed" entry points) |
+| legacy/hal_metal/** | gpu/hal/metal/** (`gpu::hal::metal`: backend, capture, device, format, framegen, present, shader, state, store, uiscale, upcomp, upmerge, upscale) |
+| legacy/off/* | gpu/off/* (Metal builds' stand-ins for pcache, reconv, pstats, framegen, uiscale, upcomp, upmerge) |
+| legacy/present_metal.rs | gpu/present_metal.rs (`gpu::present`'s door to `hal::metal::present`) |
+| legacy/defer_metal.rs | the `cfg(gpu_metal) mod metal` of gpu/defer.rs (the recorder's "never claimed" entry points) |
 
 Not moved: `gpu/vk/hostmem/metal.rs` is the Vulkan engine's MoltenVK import path, and `platform/macos/*` belongs to the platform layer (R3, M3).
 
