@@ -16200,7 +16200,7 @@ mod export_lease_tests {
         let lease = unsafe { export_draw_exact_why(request, &[], &[], None, None) }.unwrap();
         // Only the exact calibrated single-plane non-DCC attachment can be filled with a
         // uniform 32-bit word regardless of its tiling. No guest-memory BO is imported.
-        if lease.backing.modifier != 0x0200000018601b04 || lease.backing.offset != 0 || lease.backing.size != 7_864_320 {
+        if lease.backing.modifier() != Some(0x0200000018601b04) || lease.backing.offset != 0 || lease.backing.size != 7_864_320 {
             unsafe { lease.cancel() }.unwrap();
             panic!("unexpected native target backing");
         }
