@@ -496,7 +496,9 @@ fn build(sh: &Shadow, d: &DrawIn, es: &Program, ps: &Program, targets: &[Option<
 
 fn build_depth(sh: &Shadow, d: &DrawIn, es: &Program, ps: &Program, targets: &[Option<ColorTarget>; 8], depth: Option<&reemit::DepthTarget>) -> Result<Ib, String> {
     // Clears are done as plane fills ahead of the draw (`depth_fills`).
-    let clear_bits = if d.depth_clear.is_some() { 3 } else { 0 };
+    // RESUMMARIZE_ENABLE rebuilds HTILE, which the native depth image has none of (and the
+    // translated path has no counterpart for): dropped.
+    let clear_bits = if d.depth_clear.is_some() { 3 } else { 0 } | if d.depth_target.is_some() { 0x10 } else { 0 };
     let (mut s, report) = State::from_guest(d.regs.iter().map(|&(a, v)| if a == 0x28000 { (a, v & !clear_bits) } else { (a, v) }));
     report.admit(&s)?;
     s.overlay(es, ps, targets);
@@ -527,7 +529,12 @@ fn place(sh: &mut Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted) -> Res
 /// As `place`; with a host table ABI the PS gets `host_user_sgprs` user SGPRs and the table
 /// pointer (`table_va`) at its slot.
 fn place_host(sh: &mut Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, host: Option<(HostAbi, u64)>) -> Result<(Program, Program), String> {
-    let ring_info = es.attribute_ring.ok_or("NGG program without an attribute ring")?;
+    // No ring: the lifter found no parameter exports (a depth-only primitive program) and kept
+    // the guest's user SGPRs as they are.
+    let ring_info = es.attribute_ring;
+    if ring_info.is_none() && sh.gfx12 {
+        return Err("GFX12 primitive program without an attribute ring".into());
+    }
     let bytes = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
     let tail = [0x00u8, 0x00, 0x9f, 0xbf].repeat(64); // s_code_end
     if es.code.len() * 4 + 256 > 0x10000 || ps.code.len() * 4 + 256 > 0x10000 {
@@ -543,6 +550,10 @@ fn place_host(sh: &mut Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, h
     }
     let granule = |v: u32, wave: u8| (v.max(1) - 1) / if wave == 32 { 8 } else { 4 };
     let user_sgprs = |rsrc2: u32, n: u32| (rsrc2 & !(0x3e | 1 << 27)) | (n & 31) << 1 | (n >> 5 & 1) << 27;
+    let es_n = ((d.es.launch.rsrc2 >> 1) & 31) as usize;
+    let (es_user, es_rsrc2) = match ring_info {
+        None => (d.es.user[..es_n].to_vec(), d.es.launch.rsrc2),
+        Some(ring_info) => {
     let mut es_user = d.es.user.clone();
     es_user.resize(ring_info.user_sgpr as usize, 0);
     let mut ring_desc = attr_ring_descriptor(sh.ring.va, if sh.gfx12 { 0xa80000 } else { ATTR_RING_BYTES as u32 });
@@ -554,6 +565,9 @@ fn place_host(sh: &mut Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, h
     }
     ring_desc[1] |= (ring_info.param_exports * 16) << 16;
     es_user.extend_from_slice(&ring_desc);
+    (es_user, user_sgprs(d.es.launch.rsrc2, ring_info.host_user_sgprs))
+        }
+    };
     let ps_n = ((d.ps.launch.rsrc2 >> 1) & 31) as usize;
     let (ps_rsrc2, ps_user) = match host {
         None => (d.ps.launch.rsrc2, d.ps.user[..ps_n].to_vec()),
@@ -566,7 +580,7 @@ fn place_host(sh: &mut Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, h
         }
     };
     Ok((
-        Program { va: sh.code.va, rsrc1: (d.es.launch.rsrc1 & !0x3f) | granule(es.vgprs, d.es.launch.wave), rsrc2: user_sgprs(d.es.launch.rsrc2, ring_info.host_user_sgprs), user: es_user },
+        Program { va: sh.code.va, rsrc1: (d.es.launch.rsrc1 & !0x3f) | granule(es.vgprs, d.es.launch.wave), rsrc2: es_rsrc2, user: es_user },
         Program { va: sh.code.va + 0x10000, rsrc1: (d.ps.launch.rsrc1 & !0x3f) | granule(ps.vgprs, d.ps.launch.wave), rsrc2: ps_rsrc2, user: ps_user },
     ))
 }

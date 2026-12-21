@@ -8239,6 +8239,24 @@ impl Cp {
                         if z.meta != 0 && !e.meta_idle(z.meta) {
                             return crate::native_vm::gfx_shadow::early("depth HTILE claim not idle");
                         }
+                        // Depth a storage view wrote since (`Images::depth_copies`): copy it into
+                        // the depth image as the translated draw would, and submit that first.
+                        if super::images::depth_copies_possible(&[t.key]) && super::images::with(|im| !im.depth_copies(&[t.key]).is_empty()) {
+                            e.sync_depth_views(&[t.key]);
+                            if e.stopped {
+                                return crate::native_vm::gfx_shadow::early("depth copy stopped the executor");
+                            }
+                            match if d.queued.is_some() { e.seal_for_native() } else { None } {
+                                Some(q) => d.queued = Some(q),
+                                None => {
+                                    e.flush();
+                                    d.queued = None;
+                                }
+                            }
+                            if super::images::with(|im| !im.depth_copies(&[t.key]).is_empty()) {
+                                return crate::native_vm::gfx_shadow::early("depth copy still pending");
+                            }
+                        }
                     }
                     let queued = d.queued.is_some();
                     let ok = crate::native_vm::gfx_shadow::replace(d);

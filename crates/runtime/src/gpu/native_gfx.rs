@@ -423,7 +423,7 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
                     // fills of the planes ahead of the draw); no copy, resummarize or decompress.
                     let clears_ok = db_render & 3 == 0 || super::exec::draw::scissor(cp, (s.width, s.height)) == (0, 0, s.width as i32, s.height as i32);
                     planes_ok && s.layers == 1 && s.levels == 1 && s.mip == 0 && s.slice == 0
-                        && db_render & 0x101c == 0 && clears_ok && s.planes[0].is_some()
+                        && db_render & 0x100c == 0 && clears_ok && s.planes[0].is_some()
                 }).map(|s| (s.base, s.width, s.height, s.planes[0].unwrap().sw, s.planes[1].map(|p| (s.stencil_base, p.sw))))
             } else {
                 None
@@ -444,7 +444,15 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
                     Some(s) if (s.stencil_base != 0) != s.planes[1].is_some() || (s.format == super::hal::Format::D32_SFLOAT) == (s.stencil_base != 0) => "depth or stencil operation (stencil plane layout)",
                     Some(s) if s.layers != 1 || s.slice != 0 => "depth or stencil operation (layered)",
                     Some(s) if s.levels != 1 || s.mip != 0 => "depth or stencil operation (mipped)",
-                    Some(_) if db_render & 0x101c != 0 => "depth or stencil operation (copy, resummarize or decompress)",
+                    Some(s) if db_render & 0x100c != 0 => {
+                        static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+                        let mut g = SEEN.lock();
+                        if !g.contains(&db_render) && g.len() < 16 {
+                            g.push(db_render);
+                            crate::info!("native gfx replace: depth operation DB_RENDER_CONTROL {db_render:#x} DB_DEPTH_CONTROL {dctl:#x} on {:?} {}x{}, {} colour targets (ES {:#x} PS {:#x})", s.format, s.width, s.height, targets.len(), es.launch.code_base, ps.launch.code_base);
+                        }
+                        "depth or stencil operation (copy or decompress)"
+                    }
                     Some(_) if db_render & 3 != 0 => "depth or stencil operation (clear of part of the surface)",
                     Some(_) => "depth or stencil operation (no plane)",
                 }
