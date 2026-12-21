@@ -65,7 +65,7 @@ pub fn prepare_kernel_io(base: u64, len: u64, into_guest: bool) {
 /// Release before kernel_io logs/retries: those paths may consult MEM. The operation
 /// must not acquire MEM (the mapping writer holds it while waiting for GUEST_READERS).
 pub fn with_kernel_io_pages<T>(base: u64, len: u64, into_guest: bool, op: impl FnOnce() -> T) -> T {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
     let _watch = into_guest.then(|| crate::platform::write_watch::HostWrite::new(base, len));
     ::platform::guestmem::with_kernel_io_pages(&crate::vm_observer::VM_OBSERVER, base, len, into_guest, op)
 }

@@ -374,7 +374,7 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
     // libc TLS slot is valid even when the interrupted code is a guest instruction.
     let errno = unsafe { crate::platform::sys::errno() };
     let saved_errno = unsafe { *errno };
-    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
     if crate::platform::sys::is_access_fault(signal) && !info.is_null() && !context.is_null() {
         let uc = context.cast::<libc::ucontext_t>();
         let esr = unsafe { (*(*uc).uc_mcontext).__es.__esr };

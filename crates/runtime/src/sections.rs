@@ -124,12 +124,12 @@ mod tests {
             let r = GetWriteWatch(WRITE_WATCH_FLAG_RESET, base as _, m as usize, addrs.as_mut_ptr(), &mut count, &mut gran);
             assert_eq!(r, 0, "query of the first part: error {}", GetLastError());
             let got: Vec<u64> = addrs[..count].iter().map(|&a| a as u64 - base).collect();
-            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
             {
                 assert_eq!(gran, 0x4000);
                 assert_eq!(got, vec![0, 0x4000], "host pages written in the first part");
             }
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64", feature = "metal")))]
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native")))]
             assert_eq!(got, vec![0x1000, 0x5000], "pages written in the first part");
             // The second part on its own.
             let (mut count, mut gran) = (addrs.len(), 0u32);
@@ -179,12 +179,12 @@ mod tests {
             let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 8];
             let (mut count, mut gran) = (addrs.len(), 0u32);
             assert_eq!(GetWriteWatch(1, (base + k) as _, k as usize, addrs.as_mut_ptr(), &mut count, &mut gran), 0, "query: error {}", GetLastError());
-            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
             {
                 assert_eq!(u64::from(gran), k);
                 assert_eq!((count, addrs[0] as u64), (1, base + k));
             }
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64", feature = "metal")))]
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native")))]
             assert_eq!((count, addrs[0] as u64), (1, base + k + 0x2000));
             // Unmapped: back to a placeholder, coalesced with its neighbour.
             assert!(VirtualFree((base + k) as _, k as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0, "release to a placeholder: error {}", GetLastError());

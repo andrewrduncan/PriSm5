@@ -902,7 +902,7 @@ fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
     display_size(b.set)
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 pub(crate) fn metal_attributes(set: i32) -> Option<BufferAttr> {
     PORT.lock().as_ref().and_then(|p| p.sets.get(set as usize).copied().flatten())
 }
@@ -1056,7 +1056,7 @@ fn load_offset(base: u64, flip: u64, offsets: &[u64]) -> Option<u64> {
     flip.checked_sub(base).filter(|n| offsets.contains(n))
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
         let request = SHOT_REQUEST.lock().take();
         let listed = std::env::var("DS_SCREENSHOT").is_ok_and(|list| list.split(',').any(|s| s.trim().parse::<u64>().ok() == Some(flip)));
@@ -1069,7 +1069,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
         }
 }
 
-#[cfg(not(all(target_os = "macos", feature = "metal")))]
+#[cfg(not(all(target_os = "macos", feature = "metal-native")))]
 fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     let probe = {
         let mut g = PROBE.lock();

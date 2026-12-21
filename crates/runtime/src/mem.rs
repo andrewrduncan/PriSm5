@@ -2401,14 +2401,14 @@ pub use ::platform::guestmem::KERNEL_IO;
 pub use ::platform::guestmem::KERNEL_READ_STATUS;
 
 pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: bool, op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
     let _watch = into_guest.then(|| crate::platform::write_watch::HostWrite::new(base, len));
     ::platform::guestmem::kernel_io(&VM_OBSERVER, what, base, len, into_guest, op)
 }
 
 pub fn kernel_read_at(what: &dyn Fn(u64) -> String, buf: &mut [u8], offset: u64,
     read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>) -> std::io::Result<usize> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
     let _watch = crate::platform::write_watch::HostWrite::new(buf.as_ptr() as u64, buf.len() as u64);
     ::platform::guestmem::kernel_read_at(&VM_OBSERVER, what, buf, offset, read)
 }

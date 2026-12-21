@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use super::{dmempool, exec, present};
 
 pub(super) mod immediate;
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 pub(crate) mod metal;
 mod raw_writes;
 #[cfg(target_os = "linux")]
@@ -69,9 +69,9 @@ static ACTIVE: OnceLock<&'static dyn Backend> = OnceLock::new();
 pub fn active() -> &'static dyn Backend {
     match ACTIVE.get() {
         Some(b) => *b,
-        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
         None => &VULKAN,
-        #[cfg(all(target_os = "macos", feature = "metal"))]
+        #[cfg(all(target_os = "macos", feature = "metal-native"))]
         None => panic!("Metal backend not installed"),
     }
 }

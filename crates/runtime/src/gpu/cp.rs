@@ -1787,10 +1787,10 @@ fn record_label_write(addr: u64, value: u64) {
 
 // An aligned label address leaves bit zero free. The native path keeps
 // wide history distinct so a dword write cannot establish a qword value.
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 const METAL_WIDE_HISTORY: u64 = 1;
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 pub(super) fn metal_label_written(address: u64, value: u64, words: usize) {
     if address & 3 != 0 {
         return;
@@ -1802,12 +1802,12 @@ pub(super) fn metal_label_written(address: u64, value: u64, words: usize) {
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 pub(super) fn metal_wait_reached(wait: &guest_gpu::ir::Wait) {
     note_waited(wait.at.address & !7);
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 pub(super) fn metal_missed_wait(wait: &guest_gpu::ir::Wait, since: Instant, reached: Instant) -> bool {
     if !wait.at.compares_memory() || wait.at.address & 3 != 0 {
         return false;
@@ -1821,7 +1821,7 @@ pub(super) fn metal_missed_wait(wait: &guest_gpu::ir::Wait, since: Instant, reac
         || counter_passed(address, wide, function, mask, reference, stalled)
 }
 
-#[cfg(all(test, target_os = "macos", feature = "metal"))]
+#[cfg(all(test, target_os = "macos", feature = "metal-native"))]
 #[test]
 fn metal_label_history_keeps_write_width_and_submission_time() {
     let word = Box::new(0u64);

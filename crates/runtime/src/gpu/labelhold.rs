@@ -46,10 +46,10 @@ use std::time::{Duration, Instant};
 static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static HOLD: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 static METAL: AtomicBool = AtomicBool::new(false);
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 pub(super) fn enable_metal() {
     METAL.store(true, Ordering::Release);
 }
@@ -62,7 +62,7 @@ fn probe_on() -> bool {
 /// ends.
 pub fn hold_mode() -> u8 {
     let default = 0;
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     let default = u8::from(METAL.load(Ordering::Acquire));
     HOLD.get_or_init(|| std::env::var("DS_HOLD_WRITES").ok().and_then(|v| v.parse().ok())).unwrap_or(default)
 }
@@ -83,7 +83,7 @@ struct Queued {
     sub: u64,
     /// The packet's address (`Cp::wait`'s `at`).
     at: u64,
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     address: u64,
     func: u32,
     reference: u64,
@@ -165,7 +165,7 @@ struct Found {
 
 /// Scans `size` dwords at `addr` (depth: indirect-buffer nesting) for label waits and writes.
 fn scan(addr: u64, size: u32, depth: u8, out: &mut Found) {
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     let snapshot = if METAL.load(Ordering::Acquire) {
         // The title can revoke its command mapping while the submit scan is
         // reading it. Take the same guarded snapshot the Metal walker uses.
@@ -181,7 +181,7 @@ fn scan(addr: u64, size: u32, depth: u8, out: &mut Found) {
         None
     };
     let read = |i: u64| {
-        #[cfg(all(target_os = "macos", feature = "metal"))]
+        #[cfg(all(target_os = "macos", feature = "metal-native"))]
         if let Some(snapshot) = &snapshot {
             return snapshot.get(i as usize).copied();
         }
@@ -256,7 +256,7 @@ pub fn submitted(queue: &str, sub: u64, bufs: &[(u64, u32)]) {
     let st = g.get_or_insert_with(State::default);
     for (label, at, func, reference, mask, wide) in found.waits {
         st.waits.entry(label & !7).or_default().push(Queued { queue: queue.to_string(), sub, at,
-            #[cfg(all(target_os = "macos", feature = "metal"))]
+            #[cfg(all(target_os = "macos", feature = "metal-native"))]
             address: label,
             func, reference, mask, wide, held: None, cpu: None });
     }
@@ -285,12 +285,12 @@ pub fn would_hold(writer: &str, addr: u64, value: u64) -> bool {
     g.as_ref().is_some_and(|st| !waiters(st, writer, addr, value).is_empty())
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 fn metal_match(wait: &Queued, address: u64, words: usize) -> bool {
     wait.address == address && (!wait.wide || words == 2)
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 pub(super) fn metal_would_hold(writer: &str, address: u64, value: u64, words: usize) -> bool {
     if hold_mode() == 0 {
         return false;
@@ -300,7 +300,7 @@ pub(super) fn metal_would_hold(writer: &str, address: u64, value: u64, words: us
     })
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 pub(super) fn metal_write_or_hold(
     writer: &str, address: u64, value: u64, words: usize, eop: Option<u32>, perform: Box<dyn FnOnce() + Send>,
 ) {
@@ -434,7 +434,7 @@ fn end(st: &mut State, w: Queued, why: &'static str) {
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 pub(super) fn metal_reached(queue: &str, wait: &guest_gpu::ir::Wait, sub: u64) {
     if !on() {
         return;
@@ -492,7 +492,7 @@ pub fn blocked(queue: &str, at: u64, label: u64) {
             for w in ws.iter_mut().filter(|w| w.queue == queue && w.held.is_some() && w.at != at) {
                 // (The wait stays queued; only its hold ends.)
                 gone.push(Queued { queue: w.queue.clone(), sub: w.sub, at: w.at,
-                    #[cfg(all(target_os = "macos", feature = "metal"))]
+                    #[cfg(all(target_os = "macos", feature = "metal-native"))]
                     address: w.address,
                     func: w.func, reference: w.reference, mask: w.mask, wide: w.wide, held: w.held.take(), cpu: w.cpu.take() });
             }

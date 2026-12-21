@@ -1,6 +1,6 @@
 //! Native arm64 write watch for private guest mappings. Rosetta can terminate
 //! the process on a protection fault in a translated AVX store.
-#[cfg(all(target_arch = "aarch64", feature = "metal"))]
+#[cfg(all(target_arch = "aarch64", feature = "metal-native"))]
 mod native {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
@@ -376,10 +376,10 @@ mod native {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", feature = "metal"))]
+#[cfg(all(target_arch = "aarch64", feature = "metal-native"))]
 pub use native::*;
 
-#[cfg(not(all(target_arch = "aarch64", feature = "metal")))]
+#[cfg(not(all(target_arch = "aarch64", feature = "metal-native")))]
 mod unavailable {
     pub fn enabled() -> bool { false }
     pub fn take(_base: u64, _size: u64, _out: &mut Vec<u64>) -> Option<()> { None }
@@ -387,7 +387,7 @@ mod unavailable {
     pub fn host_write(_base: u64, _size: u64, _begin: bool) {}
     pub fn counters() -> [u64; 7] { [0; 7] }
 }
-#[cfg(not(all(target_arch = "aarch64", feature = "metal")))]
+#[cfg(not(all(target_arch = "aarch64", feature = "metal-native")))]
 pub use unavailable::*;
 
 pub fn detail() -> [u64; 7] { [0; 7] }

@@ -1,4 +1,5 @@
 //! Main-thread SDL Wayland/X11 window, surface creation and input for the shared renderer.
+#[cfg(gpu_vulkan)]
 use ash::vk;
 use sdl3::event::{Event, WindowEvent};
 use std::collections::{HashMap, HashSet};
@@ -94,8 +95,10 @@ impl State {
                 builder.maximized();
             }
         }
-        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        #[cfg(all(gpu_vulkan, not(all(target_os = "macos", feature = "metal-native"))))]
         builder.vulkan();
+        #[cfg(gpu_metal)]
+        builder.set_flags(builder.flags() | sdl3::video::WindowFlags::METAL);
         builder.resizable().high_pixel_density();
         if hidden {
             builder.hidden();
@@ -107,6 +110,14 @@ impl State {
             app_menu::install();
         }
         // The Metal presenter's layer: a Metal view on the window (kept for the process).
+        #[cfg(gpu_metal)]
+        unsafe {
+            let view = sdl3::sys::metal::SDL_Metal_CreateView(window.raw());
+            if view.is_null() {
+                return Err(format!("SDL_Metal_CreateView: {}", sdl3::get_error()));
+            }
+            METAL_LAYER.store(sdl3::sys::metal::SDL_Metal_GetLayer(view), Ordering::Release);
+        }
         // Finish fallible SDL initialization before transferring Vulkan ownership to Self.
         let input = (|| {
             let events = sdl.event_pump().map_err(|e| e.to_string())?;
@@ -458,9 +469,26 @@ pub fn create_hidden() -> Result<(isize, isize), String> {
     let w = create("PriSm5", 1280, 720)?;
     Ok((w.hwnd, w.hinstance))
 }
+/// The window's `CAMetalLayer` (null before the window exists).
+#[cfg(gpu_metal)]
+static METAL_LAYER: std::sync::atomic::AtomicPtr<std::ffi::c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
+/// The window's `CAMetalLayer` if the window exists (any thread; never makes the window).
+#[cfg(gpu_metal)]
+pub fn metal_layer_now() -> Option<*mut std::ffi::c_void> {
+    let l = METAL_LAYER.load(Ordering::Acquire);
+    (!l.is_null()).then_some(l)
+}
 
+/// The window's `CAMetalLayer`, the window made first when it is not yet (main thread).
+#[cfg(gpu_metal)]
+pub fn metal_layer() -> Result<*mut std::ffi::c_void, String> {
+    create("PriSm5", 1280, 720)?;
+    let l = METAL_LAYER.load(Ordering::Acquire);
+    if l.is_null() { Err("no Metal layer on the window".into()) } else { Ok(l) }
+}
 
+#[cfg(gpu_vulkan)]
 pub fn instance_extensions() -> Result<Vec<std::ffi::CString>, String> {
     create("PriSm5", 1280, 720)?;
     STATE.with(|s| {
@@ -477,6 +505,7 @@ pub fn instance_extensions() -> Result<Vec<std::ffi::CString>, String> {
             .map_err(|e| e.to_string())
     })
 }
+#[cfg(gpu_vulkan)]
 pub unsafe fn surface(
     c: &crate::gpu::vk::Ctx,
     _hwnd: isize,
@@ -583,7 +612,7 @@ pub fn poll() -> bool {
         let width_changed = CLIENT_W.swap(w, Ordering::Relaxed) != w;
         let height_changed = CLIENT_H.swap(h, Ordering::Relaxed) != h;
         if width_changed || height_changed {
-            #[cfg(all(target_os = "macos", feature = "metal"))]
+            #[cfg(all(target_os = "macos", feature = "metal-native"))]
             crate::gpu::backend::metal::resize();
             RESIZED.store(true, Ordering::Release);
         }
@@ -740,6 +769,7 @@ fn publish(input: &Input, connected: bool) {
     crate::platform::controller::publish(connected, &input.pad_buttons, &input.pad_axes);
 }
 
+#[cfg(gpu_vulkan)]
 pub fn time_domain() -> ash::vk::TimeDomainEXT {
     ash::vk::TimeDomainEXT::CLOCK_MONOTONIC
 }

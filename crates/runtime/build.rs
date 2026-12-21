@@ -26,6 +26,12 @@ fn main() {
     // A profile-instrumented build for PGO passes `--cfg prism5_pgo_gen` with
     // `-Cprofile-generate` (docs/WORKFLOW.md).
     println!("cargo::rustc-check-cfg=cfg(prism5_pgo_gen)");
+    // The GPU backend (`gpu::hal::B`) is Vulkan everywhere: the Metal backend moved out to
+    // crates/backend-metal (ARCH-SPEC M1, 2026-12-20). (`gpu_metal` is never set; its regions go
+    // in the next commit.)
+    println!("cargo::rustc-check-cfg=cfg(gpu_vulkan)");
+    println!("cargo::rustc-check-cfg=cfg(gpu_metal)");
+    println!("cargo::rustc-cfg=gpu_vulkan");
     // The release version (the workspace's, Cargo.toml at the root): `PRISM5_VERSION`. The
     // crate's own version stays fixed (its Cargo.toml says why).
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");

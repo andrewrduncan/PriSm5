@@ -70,6 +70,7 @@ pub fn set_jitter_scale(_x: f32, _y: f32) {}
 #[path = "../../gpu/upscale_view.rs"]
 mod view;
 pub use view::main_view;
+#[cfg(gpu_vulkan)]
 pub use view::SMALL_VIEWS;
 
 // Streamline (DLSS upscaling and DLSS frame generation, `gpu::upscale` and

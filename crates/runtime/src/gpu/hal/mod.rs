@@ -56,13 +56,17 @@ pub use format::Format;
 pub use state::*;
 pub use sync::*;
 
+#[cfg(gpu_vulkan)]
 pub mod vulkan;
+#[cfg(gpu_vulkan)]
 mod vulkan_gpu;
 #[cfg(unix)]
 pub(crate) mod gfx_replay;
 
+#[cfg(gpu_vulkan)]
 pub use vulkan as backend;
 /// The selected backend (`Backend` implementation).
+#[cfg(gpu_vulkan)]
 pub type B = backend::Vulkan;
 
 mod cmd;

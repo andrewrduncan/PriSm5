@@ -579,6 +579,15 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // Diagnosis (Metal): `gpucapture [ms]`: the GPU work of the next ms (default
                 // 150) to capture-<flip>.gputrace in the run directory, for Xcode's Metal
                 // debugger. Needs the game started with MTL_CAPTURE_ENABLED=1.
+                #[cfg(gpu_metal)]
+                {
+                    let ms = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(150).clamp(10, 5000);
+                    match crate::run_dir() {
+                        Some(d) => gpu::hal::metal::capture::capture_for(d.join(format!("capture-{flip}.gputrace")), ms),
+                        None => Err("no run directory".into()),
+                    }
+                }
+                #[cfg(not(gpu_metal))]
                 {
                     Err("gpucapture is Metal-only".into())
                 }
@@ -1061,6 +1070,19 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 gpu::upscale::set_jitter_scale(x, y);
                 Ok(())
             }
+            #[cfg(gpu_metal)]
+            "mfxsharpen" => {
+                // `mfxsharpen <amount>`: MetalFX's own sharpening (`upmerge::SHARPEN`).
+                let v = parts.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.35);
+                gpu::upmerge::SHARPEN.store(v.to_bits() as u64, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            #[cfg(gpu_metal)]
+            "mfxflags" => {
+                // `mfxflags <n>`: MetalFX upscaler test switches (`upscale::FLAGS`).
+                gpu::upscale::FLAGS.store(parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
             #[cfg(unix)]
             "wsinfo" | "wstrim" => {
                 // Linux: the resident set from /proc (`wstrim` trims nothing here).
@@ -1333,6 +1355,9 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 {
                     use std::sync::atomic::Ordering::Relaxed;
                     let p = &gpu::shaders::SPIRV_PACK_STATS;
+                    #[cfg(gpu_metal)]
+                    let dropped = format!("; MSL map dropped {} stages ({} MiB)", gpu::hal::metal::store::MSL_DROPPED[0].load(Relaxed), gpu::hal::metal::store::MSL_DROPPED[1].load(Relaxed) >> 20);
+                    #[cfg(not(gpu_metal))]
                     let dropped = String::new();
                     info!(
                         "memscan: SPIR-V packed {} modules, {} MiB -> {} MiB, inflated {} times{dropped}",

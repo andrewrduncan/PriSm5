@@ -7,6 +7,8 @@
 //! on the console. Dispatches run on Vulkan with `DS_GPU=1` (`exec`); draws
 //! are decoded but not rendered yet (docs/STATUS.md).
 
+// (Metal bring-up: the Vulkan-only features' helpers go unused there.)
+#![cfg_attr(gpu_metal, allow(dead_code))]
 
 pub mod cpu_profile;
 pub mod record_opts;
@@ -57,10 +59,15 @@ pub mod tune {
         Tunable { name: "lod_stats", env: "DS_LOD_STATS", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "cmp_emulate", env: "DS_CMP_EMULATE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_waits", env: "DS_TEX_WAITS", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "pre_max", env: "DS_PRE_MAX", default: 8 << 20, value: AtomicU64::new(UNSET) },
+        // (0 on Metal: batch-start copies into video memory are copies within the one memory there.)
+        Tunable { name: "pre_max", env: "DS_PRE_MAX", default: if cfg!(gpu_metal) { 0 } else { 8 << 20 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "scratch_writes", env: "DS_SCRATCH_WRITES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "trace_sync", env: "DS_TRACE_SYNC_N", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "homes", env: "DS_HOMES", default: 1, value: AtomicU64::new(UNSET) },
+        // (Off on Metal: the CPU and GPU share one memory there, so a home's video-memory copy
+        // only costs; without write watching each check compared whole homes with their
+        // snapshots: ~40 GiB in 70 s of the attract movie on the graphics queue's thread, its
+        // flips at 18 ms, 60 Hz missed and the movie slower than its sound. Off: 3 ms a flip.)
+        Tunable { name: "homes", env: "DS_HOMES", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "reg_vars", env: "DS_REG_VARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "map_ranges", env: "DS_MAP_RANGES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "pre_cs", env: "DS_PRE_CS", default: 1, value: AtomicU64::new(UNSET) },
@@ -3077,6 +3084,7 @@ pub mod tune {
 
 pub mod ahead;
 pub mod compbench;
+#[cfg(gpu_vulkan)]
 pub mod dispbench;
 pub mod rundispatch;
 pub mod compile;
@@ -3123,6 +3131,7 @@ pub mod pstats;
 pub mod ranges;
 pub mod homes;
 pub mod resident;
+#[cfg(gpu_vulkan)]
 pub mod slab;
 mod segreserve;
 pub mod timeline;
@@ -3141,16 +3150,17 @@ pub mod shaders;
 mod still;
 pub mod swizzle_tables;
 pub mod tiling;
-#[cfg_attr(unix, path = "../platform/unix/upscale.rs")]
+#[cfg_attr(all(unix, not(gpu_metal)), path = "../platform/unix/upscale.rs")]
 pub mod upscale;
 pub mod upmerge;
 pub mod upcomp;
 pub mod passmap;
 pub mod uiscale;
 pub mod verify;
-#[cfg(unix)]
+#[cfg(all(unix, gpu_vulkan))]
 pub mod scatter_check;
 pub mod hal;
+#[cfg(gpu_vulkan)]
 pub mod vk;
 /// The game window and its input (SDL on Unix, Win32 on Windows).
 #[cfg_attr(unix, path = "../platform/unix/window.rs")]
@@ -3182,6 +3192,8 @@ pub fn shutdown() {
         crate::info!("label hold at exit: {}", labelhold::summary());
     }
     // (The Metal pipeline store's last pipelines, written now rather than lost.)
+    #[cfg(gpu_metal)]
+    hal::metal::store::flush_if_open();
 }
 
 /// Queue id of the graphics (DCB) queue; compute queues use their Agc ids.
@@ -3751,7 +3763,7 @@ fn walk_worker(q: &'static Queue, name: &str) {
                 }
                 front.begin_submission(batch.index, batch.at);
                 let finished = batch.bufs.iter().all(|&(address, words)| front.run(address, words));
-                #[cfg(all(target_os = "macos", feature = "metal"))]
+                #[cfg(all(target_os = "macos", feature = "metal-native"))]
                 labelhold::sub_done(&name, batch.index);
                 if !finished {
                     return;
@@ -4577,6 +4589,6 @@ pub const fn title_va(noted: u64) -> u64 {
     if cfg!(target_os = "macos") { noted - 0x10_0000_0000 + 0x70_0000_0000 } else { noted - 0x10_0000_0000 + crate::mem::SYSTEM_MAP_BASE }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, gpu_vulkan))]
 #[path = "../platform/unix/framegen.rs"]
 pub mod framegen;

@@ -56,11 +56,11 @@ fn translator_key() -> u64 {
     })
 }
 
-#[cfg(feature = "metal")]
+#[cfg(feature = "metal-native")]
 static METAL_CPU_PATCHES: std::sync::OnceLock<recomp::patches::Title> = std::sync::OnceLock::new();
 
 /// Reuse the title pack's verified worker poll sites on the translated CPU path.
-#[cfg(feature = "metal")]
+#[cfg(feature = "metal-native")]
 pub fn set_metal_cpu_patches(id: &str) {
     if std::env::var_os("DS_TITLEFIX").is_some_and(|value| value == "0") {
         return;
@@ -74,7 +74,7 @@ pub fn set_metal_cpu_patches(id: &str) {
     }
 }
 
-#[cfg(feature = "metal")]
+#[cfg(feature = "metal-native")]
 extern "C" fn metal_cpu_patch(_cpu: *mut Cpu, event: u64) {
     use recomp::patches::event;
     match event & 255 {
@@ -90,7 +90,7 @@ pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
     let img = recomp::image::Image::from_file(elf.to_vec()).map_err(|e| format!("{name}: {e}"))?;
     let tk = translator_key();
     let module = std::path::Path::new(name).file_name().and_then(|module| module.to_str()).unwrap_or("module");
-    #[cfg(feature = "metal")]
+    #[cfg(feature = "metal-native")]
     let (patches, patch_key) = (|| {
         let title = METAL_CPU_PATCHES.get()?;
         let expected = title.patches.iter().filter(|patch| patch.module == module).count();
@@ -108,7 +108,7 @@ pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
             None
         }
     })().unwrap_or_default();
-    #[cfg(not(feature = "metal"))]
+    #[cfg(not(feature = "metal-native"))]
     let (patches, patch_key) = (recomp::patches::Applied::default(), 0);
     let key = recomp::cache::hash(elf, tk ^ patch_key);
     let file = CACHE_DIR.get().filter(|_| tk != 0).map(|d| d.join(format!("{module}-{key:016x}.bin")));
@@ -227,7 +227,7 @@ pub fn enter_thread(tp: u64, stack: u64) {
     cpu.interp = recomp::interp::entry as *const () as u64;
     cpu.resolve = recomp::rt::resolve as *const () as u64;
     cpu.lookup = lookup.as_mut_ptr() as u64;
-    #[cfg(feature = "metal")]
+    #[cfg(feature = "metal-native")]
     if METAL_CPU_PATCHES.get().is_some() {
         cpu.patch = metal_cpu_patch as *const () as u64;
     }

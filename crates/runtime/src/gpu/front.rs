@@ -22,7 +22,7 @@ pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         // (The native backend runs on work lists only, ARCH-SPEC §13.)
-        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
         if std::env::var("DS_WORK_LISTS").ok().as_deref() != Some("1") && !super::backend::native() {
             return false;
         }
@@ -41,16 +41,16 @@ static SEALED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 static NODES: AtomicU64 = AtomicU64::new(0);
 static FOR_SHADERS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 static METAL_FRONT_LABEL_NS: AtomicU64 = AtomicU64::new(0);
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 static METAL_FRONT_LABEL_WAITS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 static METAL_LABELS: std::sync::Mutex<std::collections::BTreeMap<(u32, u64), (u64, u64)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 pub(super) fn metal_label_waits() -> (u64, u64, String) {
     let mut labels: Vec<_> = METAL_LABELS.lock().unwrap().iter()
         .map(|(&(queue, address), &(count, ns))| (ns, queue, address, count))
@@ -63,7 +63,7 @@ pub(super) fn metal_label_waits() -> (u64, u64, String) {
         METAL_FRONT_LABEL_NS.load(Ordering::Relaxed) / 1_000_000, top)
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "metal-native"))]
 fn record_label_wait(queue: QueueId, waiting: Option<((Stop, Option<Ticket>), Instant, u32)>) {
     if let Some(((stop, _), started, _)) = waiting
         && queue.0 == 0
@@ -103,18 +103,18 @@ struct Guest {
     backend: &'static dyn Backend,
     last: Option<Ticket>,
     wait_flag: &'static AtomicBool,
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     submitted_at: std::cell::Cell<Instant>,
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     submission: std::cell::Cell<u64>,
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     wait_reached: std::cell::Cell<Option<Instant>>,
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     promises: std::cell::RefCell<gpu_backend::TicketSet>,
 }
 
 impl Guest {
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     fn read_command_words(at: u64, words: &mut [u32]) {
         let bytes = std::mem::size_of_val(words);
         if !cp::valid(at, bytes as u64)
@@ -126,7 +126,7 @@ impl Guest {
     }
 
     fn pending_commands(&self, range: GuestRange) -> Option<gpu_backend::TicketSet> {
-        #[cfg(all(target_os = "macos", feature = "metal"))]
+        #[cfg(all(target_os = "macos", feature = "metal-native"))]
         {
             let mut promised = self.promises.borrow_mut();
             let mut pending = super::backend::metal::command_writers(self.queue, range).unwrap_or_default();
@@ -140,7 +140,7 @@ impl Guest {
             *promised = remaining;
             return (!pending.tickets().is_empty()).then_some(pending);
         }
-        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
         self.backend.pending_writer(range)
     }
 }
@@ -160,14 +160,14 @@ impl Host for Guest {
     fn entering(&self, _r: Range) {
         // Metal's submitted resources share the guest mapping. Indirect
         // command buffers already wait for outstanding writes in pending().
-        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
         self.backend.make_current(self.queue, GuestRange { start: _r.start, size: _r.bytes }, true);
     }
     fn readable(&self, r: Range) -> bool {
         cp::guest_readable(r.start, r.bytes)
     }
     fn word(&self, at: u64) -> u32 {
-        #[cfg(all(target_os = "macos", feature = "metal"))]
+        #[cfg(all(target_os = "macos", feature = "metal-native"))]
         {
             // The guest can unmap a command or register list after the
             // walk's readability check, including while prior work retires.
@@ -175,10 +175,10 @@ impl Host for Guest {
             Self::read_command_words(at, std::slice::from_mut(&mut word));
             word
         }
-        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
         unsafe { std::ptr::read_volatile(at as *const u32) }
     }
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     fn words(&self, at: u64, n: u64, to: &mut Vec<u32>) {
         let start = to.len();
         to.resize(start + n as usize, 0);
@@ -186,7 +186,7 @@ impl Host for Guest {
     }
     fn pending(&self, r: Range) -> bool {
         let range = GuestRange { start: r.start, size: r.bytes };
-        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
         self.backend.make_current(self.queue, range, false);
         self.pending_commands(range).is_some()
     }
@@ -198,12 +198,12 @@ impl Host for Guest {
     fn passes(&self, w: &Wait) -> bool {
         let range = GuestRange { start: w.at.address, size: if w.at.wide { 8 } else { 4 } };
         let passed = if cp::guest_readable(range.start, range.size) {
-            #[cfg(not(all(target_os = "macos", feature = "metal")))]
+            #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
             {
                 self.backend.make_current(self.queue, range, true);
                 self.backend.satisfied(self.queue, w)
             }
-            #[cfg(all(target_os = "macos", feature = "metal"))]
+            #[cfg(all(target_os = "macos", feature = "metal-native"))]
             {
                 let reached = self.wait_reached.get().unwrap_or_else(|| {
                     let reached = Instant::now();
@@ -226,7 +226,7 @@ impl Host for Guest {
         } else {
             true
         };
-        #[cfg(all(target_os = "macos", feature = "metal"))]
+        #[cfg(all(target_os = "macos", feature = "metal-native"))]
         if passed {
             self.wait_reached.set(None);
         } else {
@@ -266,9 +266,9 @@ impl Host for Guest {
     fn submit(&mut self, list: WorkList, why: Seal) -> Option<WorkList> {
         SEALED[why as usize].fetch_add(1, Ordering::Relaxed);
         NODES.fetch_add(list.work().len() as u64, Ordering::Relaxed);
-        #[cfg(all(target_os = "macos", feature = "metal"))]
+        #[cfg(all(target_os = "macos", feature = "metal-native"))]
         backend_metal::metal::audit_queued_label_writers(self.queue, &list);
-        #[cfg(all(target_os = "macos", feature = "metal"))]
+        #[cfg(all(target_os = "macos", feature = "metal-native"))]
         for work in list.work() {
             match work.node.op {
                 Op::Draw(_) => { cp::DRAWS.fetch_add(1, Ordering::Relaxed); }
@@ -288,9 +288,9 @@ impl Host for Guest {
             }
         }
         let ends_frame = list.work().last().is_some_and(|w| matches!(w.node.op, Op::Frame(Frame::Flip { .. })));
-        #[cfg(all(target_os = "macos", feature = "metal"))]
+        #[cfg(all(target_os = "macos", feature = "metal-native"))]
         let ticket = super::backend::metal::submit_after(self.queue, list, &self.promises.take());
-        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
         let ticket = self.backend.submit(self.queue, list);
         self.last = Some(ticket);
         if ends_frame {
@@ -317,13 +317,13 @@ impl Front {
     pub fn new(name: &str, wait_flag: &'static AtomicBool) -> Self {
         let builder = Builder::new(cp::CTX_DWORDS, cp::SH_DWORDS, cp::UC_DWORDS, cp::context_defaults());
         let guest = Guest { name: name.into(), queue: QueueId(cp::eop_source(name)), backend: super::backend::active(), last: None, wait_flag,
-            #[cfg(all(target_os = "macos", feature = "metal"))]
+            #[cfg(all(target_os = "macos", feature = "metal-native"))]
             submitted_at: std::cell::Cell::new(Instant::now()),
-            #[cfg(all(target_os = "macos", feature = "metal"))]
+            #[cfg(all(target_os = "macos", feature = "metal-native"))]
             submission: std::cell::Cell::new(0),
-            #[cfg(all(target_os = "macos", feature = "metal"))]
+            #[cfg(all(target_os = "macos", feature = "metal-native"))]
             wait_reached: std::cell::Cell::new(None),
-            #[cfg(all(target_os = "macos", feature = "metal"))]
+            #[cfg(all(target_os = "macos", feature = "metal-native"))]
             promises: std::cell::RefCell::default(),
         };
         Self { walk: Walk::new(builder, LONGEST), guest }
@@ -332,7 +332,7 @@ impl Front {
     /// The boundary between title submissions may carry CPU writes, even when the preceding
     /// submission left a queue idle. Announce it before walking its first command buffer.
     pub fn begin_submission(&self, index: u64, submitted_at: Instant) {
-        #[cfg(all(target_os = "macos", feature = "metal"))]
+        #[cfg(all(target_os = "macos", feature = "metal-native"))]
         {
             self.guest.submitted_at.set(submitted_at);
             self.guest.submission.set(index);
@@ -350,13 +350,13 @@ impl Front {
         let mut said = false;
         loop {
             let Walked::Stopped(stop) = self.walk.run(&mut self.guest) else {
-                #[cfg(all(target_os = "macos", feature = "metal"))]
+                #[cfg(all(target_os = "macos", feature = "metal-native"))]
                 record_label_wait(self.guest.queue, waiting);
                 self.guest.wait_flag.store(false, Ordering::SeqCst);
                 return true;
             };
             if super::shutting_down() {
-                #[cfg(all(target_os = "macos", feature = "metal"))]
+                #[cfg(all(target_os = "macos", feature = "metal-native"))]
                 record_label_wait(self.guest.queue, waiting);
                 self.guest.wait_flag.store(false, Ordering::SeqCst);
                 return false;
@@ -367,7 +367,7 @@ impl Front {
                     if !said && w.1.elapsed() > Duration::from_secs(3) {
                         said = true;
                         crate::warn!("gpu[{}]: waiting > 3 s for {stop:x?}", self.guest.name);
-                        #[cfg(all(target_os = "macos", feature = "metal"))]
+                        #[cfg(all(target_os = "macos", feature = "metal-native"))]
                         if let Stop::Wait(wait) = stop {
                             backend_metal::metal::audit_stalled_label(
                                 self.guest.queue, wait.at.address, if wait.at.wide { 8 } else { 4 },
@@ -378,10 +378,10 @@ impl Front {
                 }
                 // (Another stop: the queue went on meanwhile.)
                 w => {
-                    #[cfg(all(target_os = "macos", feature = "metal"))]
+                    #[cfg(all(target_os = "macos", feature = "metal-native"))]
                     record_label_wait(self.guest.queue, *w);
                     let started = Instant::now();
-                    #[cfg(all(target_os = "macos", feature = "metal"))]
+                    #[cfg(all(target_os = "macos", feature = "metal-native"))]
                     if let Stop::Wait(wait) = stop
                         && backend_metal::metal::traces_label(wait.at.address)
                     {
@@ -398,7 +398,7 @@ impl Front {
 
     /// Some time before the walk looks at `stop` again.
     fn pause(&self, stop: Stop, polls: u32) {
-        #[cfg(all(target_os = "macos", feature = "metal"))]
+        #[cfg(all(target_os = "macos", feature = "metal-native"))]
         if matches!(stop, Stop::Wait(_)) && super::backend::metal::wait_for_label_progress() {
             return;
         }
@@ -420,7 +420,7 @@ impl Front {
     }
 }
 
-#[cfg(all(test, target_os = "macos", feature = "metal"))]
+#[cfg(all(test, target_os = "macos", feature = "metal-native"))]
 #[test]
 fn command_snapshot_handles_revoked_mapping() {
     crate::hle::kernel::time::init();

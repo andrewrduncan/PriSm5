@@ -338,6 +338,7 @@ pub fn device_buffer_addressed(size: u64, usage: BufUsage) -> Result<(Buffer, Me
 /// for that and the device can ([`crate::gpu::fixedva`]).
 #[track_caller]
 pub fn device_buffer_fixed(slot: crate::gpu::fixedva::Slot, size: u64, usage: BufUsage) -> Result<(Buffer, Memory, u64), String> {
+    #[cfg(gpu_vulkan)]
     if crate::gpu::fixedva::replay() {
         return crate::gpu::vk::ctx().device_buffer_fixed(slot, size, super::vulkan::buffer_usage(usage));
     }

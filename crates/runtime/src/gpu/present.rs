@@ -11,23 +11,35 @@ pub fn ready() -> bool {
 
 /// Opens the presenter on the game window (`title`: the window's).
 pub fn init(title: &str) -> Result<(), String> {
+    #[cfg(gpu_vulkan)]
     return super::vk::present::init(title);
+    #[cfg(gpu_metal)]
+    return super::present_metal::init(title);
 }
 
 /// A window shows the frames (`init` succeeded).
 pub fn active() -> bool {
+    #[cfg(gpu_vulkan)]
     return super::vk::present::active();
+    #[cfg(gpu_metal)]
+    return super::present_metal::active();
 }
 
 /// Shows `image` (`format`, `width`x`height`, in the layout shaders use), the display buffer at
 /// guest `buffer`; `hdr`: PQ-encoded BT.2020.
 pub fn image(image: hal::Image, format: hal::Format, width: u32, height: u32, hdr: bool, buffer: u64) {
+    #[cfg(gpu_vulkan)]
     super::vk::present::present(super::vk::present::Source::Image { image, format: hal::vulkan::format(format), layout: ash::vk::ImageLayout::GENERAL, width, height, hdr, buffer });
+    #[cfg(gpu_metal)]
+    super::present_metal::image(image, format, width, height, hdr, buffer);
 }
 
 /// Shows 8-bit `data` (`width`x`height`; BGRA).
 pub fn pixels(data: Vec<u8>, width: u32, height: u32) {
+    #[cfg(gpu_vulkan)]
     super::vk::present::present(super::vk::present::Source::Pixels { data, width, height });
+    #[cfg(gpu_metal)]
+    super::present_metal::pixels(data, width, height);
 }
 
 /// Resolves a guest display buffer in the backend, retaining the existing image-selection
@@ -137,41 +149,63 @@ pub fn area() -> Option<(u32, u32)> {
 
 /// The presenter's status line.
 pub fn stats_line() -> String {
+    #[cfg(gpu_vulkan)]
     return super::vk::present::stats_line();
+    #[cfg(gpu_metal)]
+    return super::present_metal::stats_line();
 }
 
 pub fn reset_stats() {
+    #[cfg(gpu_vulkan)]
     super::vk::present::reset_stats();
+    #[cfg(gpu_metal)]
+    super::present_metal::reset_stats();
 }
 
 /// Status part: presents without a window.
 pub fn hidden_line() -> String {
+    #[cfg(gpu_vulkan)]
     return super::vk::present::hidden_line();
+    #[cfg(gpu_metal)]
+    return String::new();
 }
 
 /// The next presented frame is saved as a screenshot.
 pub fn shot_next() {
+    #[cfg(gpu_vulkan)]
     super::vk::present::shot_next();
+    #[cfg(gpu_metal)]
+    super::present_metal::shot_next();
 }
 
 /// A depth-tested draw's viewport, for the frame watch's scene size.
 #[inline]
 pub fn note_viewport(_w: f32, _h: f32) {
+    #[cfg(gpu_vulkan)]
     super::vk::framewatch::note_viewport(_w, _h);
 }
 
 /// The frame watch (`vk::framewatch`: the presented frames compared as they go; Vulkan only).
 pub fn watch(on: bool) {
+    #[cfg(gpu_vulkan)]
     super::vk::framewatch::ON.store(on, Relaxed);
+    #[cfg(gpu_metal)]
+    let _ = on;
 }
 
 /// The guest flip the presented frame shows (the frame watch's).
 pub fn shown_flip(n: u64) {
+    #[cfg(gpu_vulkan)]
     super::vk::framewatch::SHOWN_FLIP.store(n, Relaxed);
+    #[cfg(gpu_metal)]
+    let _ = n;
 }
 
 pub fn watch_line() -> String {
+    #[cfg(gpu_vulkan)]
     return super::vk::framewatch::line();
+    #[cfg(gpu_metal)]
+    return String::new();
 }
 
 /// The presenter's sharpening amount (PC tab Sharpness; 0: off), f32 bits.

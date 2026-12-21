@@ -365,12 +365,12 @@ fn open_merged_args(r: &Resolved, path: &str, extra: &str) -> Option<i32> {
     let own = r.candidates.iter().find(|p| p.is_file()).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
     let own = own.trim_end();
     let merged = if own.is_empty() { format!("{extra}\n") } else { format!("{own} {extra}\n") };
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     {
         crate::info!("title command line {path}: added runtime settings after {} byte(s) of title settings", own.len());
         Some(alloc_fd(Fd { kind: Kind::Mem(Arc::new(merged.into_bytes())), pos: Mutex::new(0), path: path.to_string() }))
     }
-    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
     {
         let host = crate::run_dir()?.join("title-commandline.txt");
         std::fs::write(&host, merged.as_bytes()).ok()?;
@@ -627,6 +627,7 @@ pub fn read_archive_into(path: &str, a: &Archive, node: u32, buf: &mut [u8], off
 /// The GPU decoder is only eligible for whole GDeflate blocks in large
 /// APR reads. Plain reads and v1/zstd-only ranges use the original CPU path.
 fn archive_gpu_eligible(a: &Archive, node: u32, off: u64, len: usize) -> bool {
+    #[cfg(gpu_vulkan)]
     if len >= 2 * 1024 * 1024 && crate::gpu::vk::gdeflate::enabled() {
         if let Archive::Zar(zar) = a {
             return zar.has_gdeflate_blocks(node, off, len);
@@ -639,6 +640,7 @@ fn archive_gpu_eligible(a: &Archive, node: u32, off: u64, len: usize) -> bool {
 /// APR read into private, initialized host storage. Both read-ahead and
 /// direct GPU reads use this choice. The guest pages are untouched here.
 pub fn read_archive_apr_host(a: &Archive, node: u32, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    #[cfg(gpu_vulkan)]
     if archive_gpu_eligible(a, node, off, buf.len()) {
         if let Archive::Zar(zar) = a {
             return zar.read_at_with_gdeflate(node, off, buf, Some(&crate::gpu::vk::gdeflate::decode));

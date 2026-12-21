@@ -19,12 +19,12 @@ fn shutdown(code: i32) -> ! {
     info!("{}", platform::sparse::status());
     hle::libs::savedata::flush_on_exit();
     gpu::shutdown();
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     {
         gpu::backend::metal::log_status("exit");
         gpu::backend::metal::flush_archive();
     }
-    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
     {
         gpu::pcache::clear_crash_suspects();
         gpu::precompile::exact_flush();
@@ -57,7 +57,7 @@ fn pgo_write() {
 
 fn fatal_exit(code: u32, why: &str) -> ! {
     error!("{why}; exit {code:#x}");
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     gpu::backend::metal::log_status("fatal exit");
     crate::bench::save_on_exit();
     log::flush();
@@ -129,12 +129,12 @@ static ALLOCATOR: Counted = Counted;
 fn main() {
     // DS_BACKEND: checked here, before any guest initialization; the native backend is opened
     // once the Vulkan device exists (`gpu::backend::native::select`), before the title's GPU work.
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     if let Some(v) = std::env::var("DS_BACKEND").ok().filter(|v| !matches!(v.as_str(), "metal" | "auto")) {
         eprintln!("invalid DS_BACKEND={v}, expected metal or auto");
         std::process::exit(1);
     }
-    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
     if let Some(v) = std::env::var("DS_BACKEND").ok().filter(|v| !matches!(v.as_str(), "vulkan" | "native" | "auto")) {
         eprintln!("invalid DS_BACKEND={v}, expected vulkan, native or auto");
         std::process::exit(1);
@@ -274,7 +274,7 @@ fn run() -> Result<(), String> {
     // Hitch diagnostics can run during mapping/unmapping even in CPU-only modes.
     // Publish the clock before any mapping, signal service or GPU worker exists.
     hle::kernel::time::init();
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     if prepare.is_some() || prepare_stage.is_some() || precompile.is_some() || platform_check
         || scatter_check.is_some() || pb_check.is_some() || run_dispatch.is_some() || conformance
         || e2_spec.is_some() || dispatch_bench || bvh_check.is_some() || compile_bench.is_some()
@@ -308,7 +308,13 @@ fn run() -> Result<(), String> {
             let game = dsconfig::game::check(app).map_err(|e| e.to_string())?;
             platform::files::protect_game(&game.app).map_err(|e| e.to_string())?;
         }
+        #[cfg(gpu_vulkan)]
         gpu::scatter_check::run(&input, &output)?;
+        #[cfg(gpu_metal)]
+        let _ = (input, output);
+        #[cfg(gpu_metal)]
+        return Err("--scatter-check is a Vulkan driver test".into());
+        #[cfg(gpu_vulkan)]
         return Ok(());
     }
     if platform_check {
@@ -421,7 +427,7 @@ fn run() -> Result<(), String> {
     let hash = dsconfig::game::executable_hash(&game).map_err(|e| e.to_string())?;
     info!("decrypted eboot SHA-256 {hash}; tested fingerprint match {}", game.profile.is_some_and(|p| hash == p.tested_eboot));
     cpucheck::check();
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     gpu::backend::metal::install(&game.id)?;
     mem::reserve_guest_range()?;
     // (Linux's own host heap; macOS keeps the system's, GH-39.)
@@ -474,7 +480,7 @@ fn run() -> Result<(), String> {
     gpu::precompile::set_store(shaders.join("shader-specs.txt"));
     // `--translation-corpus <file>` (ARCH-SPEC M0): every learned spec translated afresh, before
     // anything starts making pipelines ahead.
-    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
     {
     if let Some(out) = &translation_corpus {
         crate::gpu::hal::init()?;
@@ -512,6 +518,7 @@ fn run() -> Result<(), String> {
         start_freeze_watch();
         if !offscreen { gpu::present::init("PriSm5 - Demon's Souls")?; }
         else {
+            #[cfg(gpu_vulkan)]
             {
             let c = gpu::vk::ctx();
             // Exercise the real SDL surface without creating/acquiring a swapchain. Hidden
@@ -529,7 +536,7 @@ fn run() -> Result<(), String> {
         gpu::start_profiler();
     }
     }
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(all(target_os = "macos", feature = "metal-native"))]
     if !headless && !load_only {
         gpu::backend::metal::window()?;
         info!("Metal startup: skipped Vulkan initialization, precompile, capture, particles and profiler (5 subsystems)");
@@ -553,8 +560,13 @@ fn run() -> Result<(), String> {
     if let Some((p, n)) = &e2_spec {
         shutdown(gpu::rundispatch::e2_spec(p, *n));
     }
+    #[cfg(gpu_vulkan)]
     if dispatch_bench {
         shutdown(gpu::dispbench::run());
+    }
+    #[cfg(not(gpu_vulkan))]
+    if dispatch_bench {
+        return Err("--dispatch-bench needs the Vulkan build".into());
     }
     if let Some(rounds) = bvh_check {
         shutdown(gpu::rundispatch::bvh_check(rounds));
@@ -616,7 +628,7 @@ fn run() -> Result<(), String> {
     log::flush();
     if load_only { log::flush(); return Ok(()); }
     // `DS_MEM_POLL` (diagnosis): the range is watched from boot, not only from an `atprobe`.
-    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
     gpu::exec::start_mem_poll();
     if let Some(path) = &rpc_path {
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
@@ -636,6 +648,7 @@ fn run() -> Result<(), String> {
                 if let Some(l) = session_stalled() { warn!("{l}"); }
                 info!("Linux GPU snapshot:\n{}\n{}\n{}\n{}\n{}", gpu::status_ex(false), gpu::track::status(), gpu::resident::status(), gpu::fe2::status(), gpu::present::stats_line());
                 info!("{}", gpu::resident::linux_fault_timing());
+                #[cfg(gpu_vulkan)]
                 if let Some(l) = gpu::vk::combined_line() { info!("{l}"); }
                 if hosted::on() { info!("{}", hosted::status()); }
                 info!("{}", platform::write_watch::status());
@@ -728,7 +741,7 @@ fn run() -> Result<(), String> {
         if seconds != watch_second {
             watch_second = seconds;
             crate::gtawatch::tick();
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", gpu_vulkan))]
             gpu::vk::clocks::follow();
         }
         if seconds / heartbeat_period > reported {
@@ -741,7 +754,7 @@ fn run() -> Result<(), String> {
             info!("Linux heartbeat: {seconds}s flips={} submits={} draws={} dispatches={} recovered_faults={} direct_faults={} kernel_io_retries={} kernel_read_shorts={kernel_read_shorts} kernel_read_eof={kernel_read_eof} kernel_read_errors={kernel_read_errors} upload_bytes={upload_bytes} writeback_bytes={writeback_bytes} upload_runs={upload_runs} dirty_pages={dirty_pages} unarmable_pages={unarmable_pages} uffd_takes={uffd_takes} uffd_scans={uffd_scans} uffd_pages={uffd_pages} uffd_ns={uffd_ns} uffd_errors={uffd_errors} mapping_waits={} mapping_wait_us={} reader_waits={} reader_wait_us={}",
                 gpu::FRAMES.load(Relaxed), gpu::SUBMITS.load(Relaxed), gpu::cp::DRAWS.load(Relaxed), gpu::cp::DISPATCHES.load(Relaxed),
                 platform::signals::RECOVERED.load(Relaxed), platform::signals::DIRECT.load(Relaxed), mem::KERNEL_IO[1].load(Relaxed), gpu::resident::ARM_WAITS_ALL[0].load(std::sync::atomic::Ordering::Relaxed), gpu::resident::ARM_WAITS_ALL[1].load(std::sync::atomic::Ordering::Relaxed), mem::GUEST_READER_WAITS[0].load(Relaxed), mem::GUEST_READER_WAITS[1].load(Relaxed));
-            #[cfg(all(target_os = "macos", feature = "metal"))]
+            #[cfg(all(target_os = "macos", feature = "metal-native"))]
             gpu::backend::metal::log_status("work status");
             // The player's position (the gameplay camera's copy, while it takes stick input
             // freely), to place each stretch of the play on the map.
