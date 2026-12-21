@@ -83,14 +83,15 @@ fn gfx1201_leased_dependent_piece() {
     let vertex = [(0x4c7f642a0, 3072 * 12), (0x4c7f642f0, 3072 * 4)];
     let scalar = (0x30ec7ff90, 16);
     let inputs = [vertex[0], vertex[1], scalar];
-    let image_span = 8_847_360u64;
+    let view_span = guest_size(&texture).unwrap();
+    let mapped_image_span = view_span.next_multiple_of(crate::mem::PAGE);
     let prot = crate::mem::PROT_CPU_READ
         | crate::mem::PROT_CPU_WRITE
         | crate::mem::PROT_GPU_READ
         | crate::mem::PROT_GPU_WRITE;
     for (base, span) in [
-        (producer.base, image_span),
-        (consumer.base, image_span),
+        (producer.base, mapped_image_span),
+        (consumer.base, mapped_image_span),
         (vertex[0].0 & !0xffff, 0x10000),
         (scalar.0 & !0xffff, 0x10000),
     ] {
@@ -121,8 +122,8 @@ fn gfx1201_leased_dependent_piece() {
     let (dev, vm) = crate::native_vm::fixture_device_and_vm();
     assert_eq!(dev.info.device_id, 0x7550);
 
-    let target_a = prepare_native_colour_target(&producer, image_span).unwrap();
-    let target_b = prepare_native_colour_target(&consumer, image_span).unwrap();
+    let target_a = prepare_native_colour_target(&producer, view_span).unwrap();
+    let target_b = prepare_native_colour_target(&consumer, view_span).unwrap();
     native_colour_fill(target_a, [1.0, 2.0, 3.0, 4.0]).unwrap();
     native_colour_fill(target_b, [4.0, 3.0, 2.0, 1.0]).unwrap();
     with(|im| {
@@ -131,9 +132,13 @@ fn gfx1201_leased_dependent_piece() {
         im.reap(0, 0);
     });
     flush_uploads();
-    let a = prepare_native_colour_target_dry(&producer, image_span).unwrap();
-    let b = prepare_native_colour_target_dry(&consumer, image_span).unwrap();
     let sample = prepare_native_sample_dry(&texture, Some(hal::ViewDim::D2)).unwrap();
+    let expected_image_range = [(producer.base, view_span)];
+    let sample_ranges: Vec<_> = sample.guest_ranges().collect();
+    assert_eq!(sample_ranges, expected_image_range);
+    let a = prepare_native_colour_target_dry(&producer, view_span).unwrap();
+    let b = prepare_native_colour_target_dry(&consumer, view_span).unwrap();
+    assert_eq!(a.image_use().guest_ranges, expected_image_range);
     let requests = [
         NativePieceDrawImages {
             colors: std::slice::from_ref(&a),
@@ -288,8 +293,8 @@ fn gfx1201_leased_dependent_piece() {
         native_gfx::queue_piece_receipt(lease, gpu_ticket.seq, timeline_fd, true).unwrap();
     let lookup_gen = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
     for (base, span) in [
-        (producer.base, image_span),
-        (consumer.base, image_span),
+        (producer.base, view_span),
+        (consumer.base, view_span),
         inputs[0],
         inputs[2],
     ] {
@@ -307,8 +312,8 @@ fn gfx1201_leased_dependent_piece() {
     assert_eq!(label.read_u64(8), 1);
     assert!(dev.new_fault().is_none());
     for (base, span) in [
-        (producer.base, image_span),
-        (consumer.base, image_span),
+        (producer.base, view_span),
+        (consumer.base, view_span),
         inputs[0],
         inputs[2],
     ] {
@@ -319,8 +324,8 @@ fn gfx1201_leased_dependent_piece() {
         );
     }
 
-    let actual_a = prepare_native_colour_target_dry(&producer, image_span).unwrap();
-    let actual_b = prepare_native_colour_target_dry(&consumer, image_span).unwrap();
+    let actual_a = prepare_native_colour_target_dry(&producer, view_span).unwrap();
+    let actual_b = prepare_native_colour_target_dry(&consumer, view_span).unwrap();
     assert_eq!(
         LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire),
         lookup_gen + 2
