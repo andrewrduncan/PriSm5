@@ -95,8 +95,20 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
             let moved = if kind == VmaKind::Reserved { mirrored_place(st, hint, len, align) } else { None };
             moved.map_or_else(|| choose_addr(st, hint, len, align, flags, kind), Ok)
         },
-        |_, chosen| match chosen {
-            Ok(addr) => mem::image_mapping_tickets_for(&[(*addr, len)]),
+        |_st, chosen| match chosen {
+            Ok(addr) => {
+                #[allow(unused_mut)]
+                let mut pending = mem::image_mapping_tickets_for(&[(*addr, len)]);
+                #[cfg(target_os = "linux")]
+                if kind == VmaKind::Direct && mem::mapping_tickets_active() {
+                    for (base, end) in _st.direct_release_ranges(phys, len) {
+                        for &ticket in mem::image_mapping_tickets_for(&[(base, end - base)]).tickets() {
+                            pending.insert(ticket);
+                        }
+                    }
+                }
+                pending
+            }
             Err(_) => gpu_backend::TicketSet::default(),
         },
     );
