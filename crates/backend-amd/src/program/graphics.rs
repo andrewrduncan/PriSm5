@@ -744,6 +744,57 @@ fn validate_gfx12_radv_sampled_layout<F>(
     (source != 0 && source % alignment == 0 && source == address(&base) && source.checked_add(size).is_some()).then_some(source)
 }
 
+/// Descriptor proof for the physically calibrated GFX12 single-sample,
+/// single-layer, mip-zero RG32_UINT optimal storage layout, with both read
+/// and write compression enabled. The caller proves the real dedicated
+/// Vulkan allocation, its write-compressed PTE on the imported BO, no
+/// separate host metadata or tile XOR, and the complete writable lease.
+/// Guest DCC metadata ownership is independent and must be qualified by
+/// the caller. The supplied size/alignment are the real allocation requirement.
+pub fn validate_gfx12_radv_rg32uint_storage(
+    descriptor: &[u8], size: u64, alignment: u64, width: u32, height: u32,
+) -> Option<u64> {
+    if !(1..=65536).contains(&width) || !(1..=65536).contains(&height)
+        || alignment < 65536 || !alignment.is_power_of_two()
+    {
+        return None;
+    }
+    // GFX12 64 KiB 2D swizzle, one eight-byte element per pixel, sample=1:
+    // AddrLib's log2 width=7 and height=6, giving 128x64 elements per block.
+    let bytes = u64::from(width.div_ceil(128)).checked_mul(u64::from(height.div_ceil(64)))?.checked_mul(65536)?;
+    let required = bytes.checked_add(alignment - 1)? & !(alignment - 1);
+    if size != required {
+        return None;
+    }
+    let t = radv_descriptor_words(descriptor)?;
+    let width = width - 1;
+    let height = height - 1;
+    let word1 = ((width & 3) << 30) | (48 << 17); // GFX12 32_32_UINT, mip0.
+    let word2 = (width >> 2) | (height << 14);
+    // Identity RG view, SW_MODE 3 (64 KiB 2D), actual read/write compression
+    // and block mode from the qualified driver descriptor. No alternate access
+    // mode, pitch, slice or auxiliary metadata.
+    if t[1] & !0xff != word1 || t[2..] != [word2, 0x9030022c, 0, 0x00400000, 0x00348000, 0] {
+        return None;
+    }
+    let address = ((u64::from(t[1] & 0xff) << 32) | u64::from(t[0])) << 8;
+    (address != 0 && address % alignment == 0 && address.checked_add(size).is_some()).then_some(address)
+}
+
+/// Relocate the whole qualified storage view; both actual source descriptors
+/// describe the identical allocation view. This is a writable-only contract
+/// separate from sampled-read layout validation.
+pub fn relocate_gfx12_qualified_rg32uint_storage(
+    gfx: GfxLevel, view: RadvImageView<'_>, width: u32, height: u32,
+) -> Option<[u32; 8]> {
+    if !gfx.is_gfx12() {
+        return None;
+    }
+    validate_gfx12_radv_rg32uint_storage(view.descriptor, view.size, view.alignment, width, height)?;
+    validate_gfx12_radv_rg32uint_storage(view.allocation_descriptor, view.size, view.alignment, width, height)?;
+    relocate_radv_words(view, 65536, radv_descriptor_words(view.descriptor)?, radv_descriptor_words(view.allocation_descriptor)?)
+}
+
 /// Expected image and view properties carried by a qualified cache token.
 /// The producer derives these from the actual image/create and view state,
 /// including the appropriate mutable format or depth plane. The consumer must
@@ -1122,6 +1173,32 @@ mod tests {
         let volume = [0x01002000, 0x03910080, 0x00010002, 0xa1910fac, 7, 0x00400000, 0, 0];
         let layout = RadvSampledLayout { format: HostImageFormat::Rgba16Float, width: 9, height: 5, levels: 2, base_level: 0, level_count: 2, dst_sel: 0xfac };
         assert!(validate(volume, volume, 65536, layout, RadvSampledDimension::D3 { depth: 8 }).is_some());
+    }
+
+    #[test]
+    fn gfx12_rg32uint_storage_checks_computed_writable_footprint_and_pte_fields() {
+        let bytes = |words: [u32; 8]| words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        // Actual gfx1201 stock/native full clear and writable lease proof.
+        let raw = [0x01002000, 0xc0600080, 0x0167c27f, 0x9030022c, 0, 0x00400000, 0x00348000, 0];
+        let size = 30_146_560;
+        assert_eq!(validate_gfx12_radv_rg32uint_storage(&bytes(raw), size, 65536, 2560, 1440), Some(0x800100200000));
+        assert!(validate_gfx12_radv_rg32uint_storage(&bytes(raw), size - 65536, 65536, 2560, 1440).is_none());
+        assert!(validate_gfx12_radv_rg32uint_storage(&bytes(raw), size + 65536, 65536, 2560, 1440).is_none());
+        assert!(validate_gfx12_radv_rg32uint_storage(&bytes(raw), size, 65536, 2559, 1440).is_none());
+        let mut read_only = raw;
+        read_only[6] &= !(1 << 20);
+        assert!(validate_gfx12_radv_rg32uint_storage(&bytes(read_only), size, 65536, 2560, 1440).is_none());
+        // Independent odd extent requires four complete 128x64 blocks.
+        let odd = [0x01002000, 0x00600080, 0x00100020, 0x9030022c, 0, 0x00400000, 0x00348000, 0];
+        assert!(validate_gfx12_radv_rg32uint_storage(&bytes(odd), 4 * 65536, 65536, 129, 65).is_some());
+        assert!(validate_gfx12_radv_rg32uint_storage(&bytes(odd), 3 * 65536, 65536, 129, 65).is_none());
+        let raw_bytes = bytes(raw);
+        let view = RadvImageView { descriptor: &raw_bytes, allocation_descriptor: &raw_bytes, va: 0x123456780000, size, alignment: 65536 };
+        let mut relocated = raw;
+        relocated[0] = (view.va >> 8) as u32;
+        relocated[1] = (relocated[1] & !0xff) | ((view.va >> 40) as u32 & 0xff);
+        assert_eq!(relocate_gfx12_qualified_rg32uint_storage(GfxLevel::Gfx12, view, 2560, 1440), Some(relocated));
+        assert!(relocate_gfx12_qualified_rg32uint_storage(GfxLevel::Gfx11_5, view, 2560, 1440).is_none());
     }
 
     #[test]
