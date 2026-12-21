@@ -5,6 +5,11 @@
 use super::{Access, NativeBackend, Placed, REENC_VERSION};
 use crate::pm4::Dispatch;
 use crate::program::{aco, store};
+use crate::program::graphics::{RadvImageView, relocate_radv_image_view};
+use crate::queue::{GpuBuf, ImportedBuf, ImportedSyncobj};
+use gpu_backend::{QueueId, Ticket};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::time::Duration;
 use rdna::reenc::{self, ComputeHostImageTableProof, ComputeLaunch, ComputePlan, DescriptorSnapshots, NativeGfx, Prepared};
 
 /// Executable placement and entry ABI for one proved compute image-table plan.
@@ -18,6 +23,24 @@ pub struct HostComputeProgram {
     host_rsrc2: u32,
     table_user_sgpr: u16,
     table_slots: usize,
+    image_slots: Vec<usize>,
+}
+
+/// A currently leased, dedicated, non-DCC OPAQUE_FD image allocation and
+/// the exact view descriptor for one compute plan resource index.
+pub struct HostComputeImage<'a> {
+    pub slot: usize,
+    pub fd: BorrowedFd<'a>,
+    pub size: u64,
+    pub alignment: u64,
+    pub descriptor: &'a [u8],
+    pub allocation_descriptor: &'a [u8],
+}
+
+/// A retired native dispatch and the timeline point for the image handback.
+pub struct HostComputeCompletion {
+    pub ticket: Ticket,
+    pub timeline: OwnedFd,
 }
 
 impl HostComputeProgram {
@@ -74,6 +97,9 @@ impl NativeBackend {
         let table_user_sgpr = prepared.table_user_sgpr;
         let host_rsrc2 = prepared.host_rsrc2;
         let table_slots = prepared.table_slots;
+        let image_slots = plan.resources().resources.iter().enumerate()
+            .filter_map(|(i, resource)| (i < table_slots && resource.kind == rdna::analysis::ResKind::Image).then_some(i))
+            .collect();
         // The listing carries native_cs_image_table, so ACO relocates the
         // hardware system inputs to their original guest positions before
         // executing the shader. Its lift must still use guest RSRC2.
@@ -84,7 +110,63 @@ impl NativeBackend {
         // deduplicates their code bytes. Placed.access describes only linear
         // routing; it is neither part of the allocation nor used by this API.
         let placed = self.place_compute_program(words, launch, prepared.prepared, Access::default())?;
-        Ok(HostComputeProgram { code_va: placed.va, vgprs: placed.vgprs, launch, host_rsrc2, table_user_sgpr, table_slots })
+        Ok(HostComputeProgram { code_va: placed.va, vgprs: placed.vgprs, launch, host_rsrc2, table_user_sgpr, table_slots, image_slots })
+    }
+
+    /// Submit a direct compute dispatch to a drained native lane. The caller
+    /// holds mapping exclusion, the exact descriptor/launch snapshot, all image
+    /// leases, and resource ordering from the Vulkan release through handback.
+    /// `ready` is that release's opaque timeline fd and point. A refusal leaves
+    /// the lease with the caller; a successful result is safe to hand back.
+    /// Once the queue point has been published, any failure stops the run.
+    pub fn submit_host_compute_sync(&self, q: QueueId, program: &HostComputeProgram, mut dispatch: Dispatch, images: &[HostComputeImage<'_>], ready: (BorrowedFd<'_>, u64)) -> Result<HostComputeCompletion, String> {
+        if ready.1 == 0 || images.len() != program.image_slots.len() {
+            return Err("compute image table has incomplete leases or release point".into());
+        }
+        let mut table = vec![[0u32; 8]; program.table_slots];
+        let mut imports = Vec::with_capacity(images.len());
+        for (&slot, image) in program.image_slots.iter().zip(images) {
+            if image.slot != slot {
+                return Err("compute image table resource indices do not match".into());
+            }
+            let backing = ImportedBuf::import(&self.dev, image.fd.as_raw_fd())?;
+            if backing.size != image.size {
+                return Err("compute image backing size changed".into());
+            }
+            table[slot] = relocate_radv_image_view(self.gfx, RadvImageView {
+                descriptor: image.descriptor,
+                allocation_descriptor: image.allocation_descriptor,
+                va: backing.va,
+                size: backing.size,
+                alignment: image.alignment,
+            }).ok_or("compute image view relocation refused")?;
+            imports.push(backing);
+        }
+        let data: Vec<u8> = table.iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
+        let label = data.len() as u64;
+        let memory = GpuBuf::shader_data(&self.dev, label + 8, false)?;
+        memory.write(0, &data);
+        memory.write(label, &[0; 8]);
+        program.bind_table(&mut dispatch, memory.va, table.len())?;
+        let wait = ImportedSyncobj::import(&self.dev, ready.0.as_raw_fd())?;
+        let lane = self.lane(q);
+        // Acquire the owned fd before publication, so fd export failure cannot
+        // make a completed native dispatch look like an ordinary refusal.
+        let timeline = unsafe { OwnedFd::from_raw_fd(self.queues.export_fd(lane)?) };
+        let mut extra: Vec<u32> = imports.iter().map(|b| b.kms).collect();
+        extra.sort_unstable();
+        extra.dedup();
+        let ticket = match self.queues.submit_image_dispatch(lane, &dispatch, &extra, &[(wait.handle, ready.1)], memory.va + label)? {
+            Ok(ticket) => ticket,
+            Err(e) => self.refuse(&format!("native image compute submit failed: {e:?}")),
+        };
+        match self.queues.wait(ticket, Duration::from_secs(5)) {
+            Ok(true) if self.queues.device_lost().is_none() && memory.read_u64(label) as u32 == 1 => {},
+            result => self.refuse(&format!("native image compute retirement failed: {result:?}")),
+        }
+        self.lists.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(HostComputeCompletion { ticket: Ticket { queue: q, seq: ticket.seq }, timeline })
     }
 
     /// Shared persistent-store lookup and physical placement for both linear
@@ -142,7 +224,7 @@ mod tests {
     #[test]
     fn compute_image_table_binding_preserves_guest_user_data() {
         let launch = ComputeLaunch { code_base: 0x300000000, rsrc1: 0x402c0083, rsrc2: 0x986, wave: 64, host: NativeGfx::Gfx11 };
-        let program = HostComputeProgram { code_va: 0x100000, vgprs: 19, launch, host_rsrc2: 0x98c, table_user_sgpr: 4, table_slots: 2 };
+        let program = HostComputeProgram { code_va: 0x100000, vgprs: 19, launch, host_rsrc2: 0x98c, table_user_sgpr: 4, table_slots: 2, image_slots: vec![0, 1] };
         let guest = Dispatch { code_va: launch.code_base, rsrc1: launch.rsrc1, rsrc2: launch.rsrc2, rsrc3: 0, threads: [8,8,1], groups: [20,12,1], tmpring: 0, user: vec![11,22,33], initiator: 0x41 };
         let mut dispatch = guest.clone();
         assert!(program.bind_table(&mut dispatch, 0x1234567800, 1).is_err());
@@ -162,7 +244,7 @@ mod tests {
     #[test]
     fn compute_image_table_wave32_and_invalid_bindings() {
         let launch = ComputeLaunch { code_base: 0x300000000, rsrc1: 0x402c0081, rsrc2: 0x984, wave: 32, host: NativeGfx::Gfx12 };
-        let mut program = HostComputeProgram { code_va: 0x100000, vgprs: 17, launch, host_rsrc2: 0x988, table_user_sgpr: 2, table_slots: 2 };
+        let mut program = HostComputeProgram { code_va: 0x100000, vgprs: 17, launch, host_rsrc2: 0x988, table_user_sgpr: 2, table_slots: 2, image_slots: vec![0, 1] };
         let guest = Dispatch { code_va: launch.code_base, rsrc1: launch.rsrc1, rsrc2: launch.rsrc2, rsrc3: 0, threads: [8,8,1], groups: [20,12,1], tmpring: 0, user: vec![11,22], initiator: 0x8041 };
         let mut dispatch = guest.clone();
         assert!(program.bind_table(&mut dispatch, 0, 2).is_err());

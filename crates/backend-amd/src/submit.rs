@@ -325,6 +325,46 @@ impl Queues {
         Ok(last.expect("at least one submission"))
     }
 
+    /// A single drained compute dispatch with imported image BO residency.
+    /// An outer error is a pre-publication refusal. Once published, errors
+    /// are terminal for the caller because the queue point is already visible.
+    pub(crate) fn submit_image_dispatch(&self, q: QueueId, d: &Dispatch, extra: &[u32], after: &[(u32, u64)], release_va: u64) -> Result<Result<Ticket, QueueError>, String> {
+        let s = &self.s;
+        let lane = s.lanes.get(q.0 as usize).ok_or_else(|| format!("no queue {q:?}"))?;
+        let mut queue = lane.q.try_lock().map_err(|_| "native compute queue busy")?;
+        if queue.completed() < queue.submitted() {
+            return Err("native compute queue not drained".into());
+        }
+        if let Some(error) = queue.lost() {
+            return Ok(Err(error));
+        }
+        let mut ib = Ib::new(s.dev.info.gfx.is_some_and(|g| g.is_gfx12()));
+        ib.acquire_inv();
+        ib.dispatch(d);
+        ib.release(release_va, Some(1), false, true);
+        let reserved = match queue.reserve(&mut ib) {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(e)),
+        };
+        let next = queue.submitted() + 1;
+        let mut published = false;
+        let result = s.vm.try_with_bo_list_plus(extra, || {
+            lane.submitted.store(next, Ordering::Release);
+            published = true;
+        }, |list| queue.submit_reserved(reserved, after, list));
+        drop(queue);
+        match result {
+            Ok(result) => {
+                let (m, cv) = &s.kick;
+                *m.lock().unwrap() += 1;
+                cv.notify_one();
+                Ok(result)
+            }
+            Err(e) if published => Ok(Err(QueueError::Submit(e))),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn status(&self, out: &mut String) {
         use std::fmt::Write;
         for (i, l) in self.s.lanes.iter().enumerate() {

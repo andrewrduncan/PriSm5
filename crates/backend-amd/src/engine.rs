@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 mod host_images;
-pub use host_images::HostComputeProgram;
+pub use host_images::{HostComputeImage, HostComputeProgram, HostComputeCompletion};
 
 /// What the backend needs from the process it runs in.
 pub trait NativeHost: Send + Sync {
