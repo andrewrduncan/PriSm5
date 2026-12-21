@@ -772,9 +772,10 @@ mod tests {
         let valid = changed[input].unwrap();
         changed[input].as_mut().unwrap()[3] = (valid[3] & !(0x7f << 12)) | (20 << 12);
         assert_ne!(class, descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).unwrap());
-        // A 16-bit-component format on this structured typed load is the hang class (D4).
+        // A 16-bit-component format on this structured typed load is admitted: only typed
+        // sub-dword stores are the hang class (D4; loads by census, R2 11:40Z).
         changed[input].as_mut().unwrap()[3] = (valid[3] & !(0x7f << 12)) | (29 << 12);
-        assert!(descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).unwrap_err().0.contains("hang class"));
+        assert!(descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).is_ok());
         changed[input] = Some(valid);
         changed[input].as_mut().unwrap()[1] |= 1 << 31;
         assert!(descriptor_class(&plan, &DescriptorSnapshots { buffers: &changed, ..Default::default() }).is_err());

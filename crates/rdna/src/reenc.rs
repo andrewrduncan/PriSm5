@@ -572,10 +572,16 @@ fn vsharp_user(i: &Inst) -> Result<Option<bool>, Refusal> {
 }
 
 /// Hang guard (D4, every native path that converts V#s): a typed, structured (IDXEN) buffer
-/// access whose format is narrower than a dword. A 16-bit typed store at offset == stride hung
-/// the gfx1151 compute ring (probe 9a11eb75); loads stay out too (R2 11:40Z, one rule). The
-/// format is the instruction's own for MTBUF, the descriptor's for MUBUF `_format_` forms.
+/// store whose format is narrower than a dword. A 16-bit typed store at offset == stride hung
+/// the gfx1151 compute ring (probe 9a11eb75); R2 11:40Z refuses all 8- and 16-bit typed
+/// structured stores. Loads behaved in the probe and were refused only "until the census shows
+/// they matter": the first evo standalone census (e3f18ccf, 20:57Z) showed them as about 21
+/// skipped nodes a flip (ES vertex fetch and compute), so loads are admitted. The format is the
+/// instruction's own for MTBUF, the descriptor's for MUBUF `_format_` forms.
 pub fn typed_sub_dword_hang(i: &Inst, descriptor_format: u8) -> bool {
+    if !i.base_name().is_some_and(|n| n.contains("store")) {
+        return false;
+    }
     let typed = match i.enc {
         Enc::Mtbuf => Some(i.mtbuf_format() as u16),
         Enc::Mubuf if i.base_name().is_some_and(|n| n.contains("_format_")) => Some(descriptor_format as u16),
@@ -615,7 +621,7 @@ pub fn plain_vsharp_uses(
             return Err(Refusal(format!("{:#x}: V# format {guest_format} has no corresponding host format", i.pc)));
         }
         if typed_sub_dword_hang(i, guest_format) {
-            return Err(Refusal(format!("{:#x}: typed sub-dword structured access (gfx1151 OOB hang class, 9a11eb75)", i.pc)));
+            return Err(Refusal(format!("{:#x}: typed sub-dword structured store (gfx1151 OOB hang class, 9a11eb75)", i.pc)));
         }
         uses.push(VsharpUse { pc: i.pc, guest_format: Some(guest_format), scalar_byte_stride: false });
     }
@@ -2218,7 +2224,9 @@ mod tests {
         let raw = first(&|a| a.mubuf("buffer_store_format_x", 1, 0, 4, I(0), 0, true, false));
         let untyped = first(&|a| a.mubuf("buffer_store_dword", 1, 0, 4, I(0), 0, false, true));
         assert!(typed_sub_dword_hang(&store, r16));
-        assert!(typed_sub_dword_hang(&load, r16));
+        assert!(!typed_sub_dword_hang(&load, r16), "loads are admitted (census, R2 11:40Z)");
+        let t16_load = first(&|a| a.mtbuf("tbuffer_load_format_x", 1, 0, 4, I(0), 0, false, true, r16 as u32));
+        assert!(!typed_sub_dword_hang(&t16_load, r32));
         assert!(typed_sub_dword_hang(&store, rg16), "16-bit components");
         assert!(!typed_sub_dword_hang(&store, r32));
         assert!(!typed_sub_dword_hang(&raw, r16), "not structured");
