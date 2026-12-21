@@ -382,6 +382,16 @@ pub fn listing_with(
     Ok(listing)
 }
 
+/// Why the descriptor conversion refuses this resource instruction's form whatever its
+/// descriptor (the native coverage list, `examples/isa_coverage`); `None` when its form is taken.
+pub fn resource_form_refusal(i: &Inst) -> Option<String> {
+    match i.enc {
+        Enc::Mubuf | Enc::Mtbuf => vsharp_user(i).err().map(|e| e.0),
+        Enc::Mimg => image::image_form_refusal(i),
+        _ => None,
+    }
+}
+
 /// Named registers alone do not bound the range of M0-indexed VGPR arrays.
 fn require_direct_vgprs(code: &[Inst]) -> Result<(), Refusal> {
     if let Some(i) = code.iter().find(|i| i.base_name().is_some_and(|n| n.starts_with("v_movrel"))) {

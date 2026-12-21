@@ -40,6 +40,12 @@ fn image_user(i: &Inst) -> bool {
     })
 }
 
+/// Why `linear_image_uses` refuses this image instruction's form whatever its descriptor.
+pub(crate) fn image_form_refusal(i: &Inst) -> Option<String> {
+    (i.enc == Enc::Mimg && !i.base_name().is_some_and(|name| name.starts_with("image_bvh")) && !image_user(i))
+        .then(|| format!("{:#x}: unsupported image instruction", i.pc))
+}
+
 /// Prove each selected T# from the Plan's resource snapshot. The memory owner must
 /// also prove the linear host storage layout at the guest VA, including mip pitch.
 /// This does not admit descriptor tables or views that can be picked dynamically.
