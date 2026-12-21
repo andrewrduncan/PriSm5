@@ -603,6 +603,35 @@ pub struct PreparedDraw {
     pub image_writes: Vec<super::images::NativeImageUse>,
 }
 
+/// Record the complete colour bindings in a refused legacy target group.
+/// The observed registers establish the layout class, not the metadata extent.
+pub(super) fn note_refused_group_metadata(regs: &(impl GfxRegs + ?Sized), draw: &DrawIn, surfaces: &[super::images::Surface]) {
+    static CENSUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*CENSUS.get_or_init(|| std::env::var_os("DS_NATIVE_GFX_METADATA_CENSUS").is_some_and(|value| value == "1")) { return; }
+
+    type Binding = (usize, bool, u32, [u32; 12], [u32; 3]);
+    static SEEN: Mutex<Option<std::collections::HashSet<Binding>>> = Mutex::new(None);
+    let ctx = |addr| regs.reg(Space::Ctx, (addr - 0x28000) / 4);
+    let control = [ctx(0x28808), ctx(0x28238), ctx(0x2823c)];
+    let mut guard = SEEN.lock();
+    let seen = guard.get_or_insert_with(Default::default);
+    let flip = super::capture::flips();
+    let depth = draw.depth_target.is_some();
+    for (&(slot, ..), surface) in draw.targets.iter().zip(surfaces) {
+        if seen.len() >= 128 { break; }
+        let reg = |offset| ctx(0x28c60 + 0x3c * slot + offset);
+        // BASE/HI, VIEW, INFO, ATTRIB, DCC_CONTROL, CMASK/HI, DCC_BASE/HI, ATTRIB2/3.
+        let words = [reg(0), ctx(0x28e40 + 4 * slot), reg(0xc), reg(0x10), reg(0x14), reg(0x18),
+            reg(0x1c), ctx(0x28e60 + 4 * slot), reg(0x34), ctx(0x28ea0 + 4 * slot),
+            ctx(0x28ec0 + 4 * slot), ctx(0x28ee0 + 4 * slot)];
+        if seen.insert((surfaces.len(), depth, slot, words, control)) {
+            let kind = if surface.cmask { "CMASK" } else if surface.meta != 0 { "DCC" } else { "plain" };
+            crate::info!("native gfx colour group metadata refusal: flip {flip} targets {} depth {depth} slot {slot} {kind} data {:#x} metadata {:#x} {:?} {}x{} control/target mask/shader mask {control:08x?} CB words {words:08x?}",
+                surfaces.len(), surface.base, surface.meta, surface.format, surface.width, surface.height);
+        }
+    }
+}
+
 /// Admits an admitted-state draw (`draw`'s result) for a native piece from register state
 /// alone: no Cp, no executor, no Vulkan recording or view creation (MEM's dry preparation).
 /// Fast clears pending on any image come back as `Why::NeedsResolve`.

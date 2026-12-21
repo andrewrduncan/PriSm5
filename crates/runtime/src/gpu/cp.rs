@@ -10506,9 +10506,16 @@ fn native_replace(regs: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), exec: 
                     if let Some(group) = &group {
                         // Each target's bookkeeping in slot order; the group export takes no DCC
                         // or CMASK target, so any metadata keeps the draw translated.
-                        for s in group {
+                        for (&(_, info, ..), s) in d.targets.iter().zip(group) {
                             if s.meta != 0 {
-                                return crate::native_vm::gfx_shadow::early("group target with DCC or CMASK metadata");
+                                super::native_gfx::note_refused_group_metadata(regs, &d, group);
+                                return crate::native_vm::gfx_shadow::early(if s.cmask {
+                                    "group target with CMASK metadata"
+                                } else if info & (1 << 13) != 0 {
+                                    "group target with DCC and FAST_CLEAR metadata"
+                                } else {
+                                    "group target with DCC metadata"
+                                });
                             }
                             let Ok(t) = super::images::prepare_native_dcc_target(s) else { return crate::native_vm::gfx_shadow::early("colour target bookkeeping failed") };
                             e.claim_meta(t.key, s.meta, s.clear);
