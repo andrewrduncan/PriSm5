@@ -278,6 +278,7 @@ pub fn record(cb: vk::CommandBuffer, src_view: vk::ImageView, sw: u32, sh: u32, 
         let pc = [w, h, sw, sh];
         c.device.cmd_push_constants(cb, m.layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(pc.as_ptr().cast::<u8>(), 16));
         let local = rdna::kernels::RGB_MERGE_LOCAL;
+        super::flipvk::raw("upmerge", super::flipvk::Hal::DISPATCH);
         c.device.cmd_dispatch(cb, w.div_ceil(local), h.div_ceil(local), 1);
         c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
     }
@@ -313,6 +314,7 @@ pub fn record_up(cb: vk::CommandBuffer, io_view: vk::ImageView, ow: u32, oh: u32
         let pc = [ow, oh, rw, rh];
         c.device.cmd_push_constants(cb, m.up_layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(pc.as_ptr().cast::<u8>(), 16));
         let local = rdna::kernels::RGB_MERGE_LOCAL;
+        super::flipvk::raw("upmerge", super::flipvk::Hal::DISPATCH);
         c.device.cmd_dispatch(cb, ow.div_ceil(local), oh.div_ceil(local), 1);
         c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
     }

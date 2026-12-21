@@ -1337,7 +1337,9 @@ fn marker(cb: vk::CommandBuffer, b: vk::Buffer, o: vk::DeviceSize, v: u32) {
 
 /// `vkCmdWriteBufferMarkerAMD` at the bottom of the pipe, as `draw_mesh_tasks`: `v` written to
 /// `b` at `o` when all work before it has ended (`Ctx::marker`).
+#[track_caller]
 pub fn write_marker(cb: vk::CommandBuffer, b: vk::Buffer, o: vk::DeviceSize, v: u32) {
+    crate::gpu::flipvk::hal(crate::gpu::flipvk::Hal::MARKER);
     if !record(cb, |l| l.ops.push(Op::Marker(b, o, v))) {
         direct(cb);
         marker(cb, b, o, v);

@@ -8,6 +8,18 @@
 //! whose sum is 0 had none of the measured work. The census is partial while some guest transfer
 //! recording paths remain uncounted. Native dispatches and replaced draws are counted separately.
 //!
+//! The complete count: every work command recorded through `hal::Cmd` (dispatches, draws,
+//! copies and blits, fills and updates, clears, render-pass load clears), and every AMD buffer
+//! marker (`vk::defer::write_marker`, the CP stores' leaf), by the module that recorded it
+//! (`#[track_caller]`), plus the guest work recorded straight through ash (`raw`: the upscale
+//! merge, GPU decompression, guest UI resampling). The CP-store kinds above are attribution only:
+//! their fills, copies, updates and markers are already in it. Barriers, state, profiling
+//! timestamps and query bookkeeping are not work. Presentation (present, frame generation, frame
+//! capture) records straight through ash and is not counted; read-backs for screenshots, dumps
+//! and snapshots (`Images::read_back`) are counted apart as excluded. A flip whose complete count
+//! is 0 recorded no Vulkan guest work: a candidate until the shown image's provenance is tied to
+//! it through the videoout ticket.
+//!
 //! Logged: the first flip with no Vulkan guest work (and its native work), each new per-flip
 //! minimum with its breakdown and the programs Vulkan recorded in it, and a summary every 600
 //! flips. `DS_FLIP_VULKAN_LOG=1`: a line for every flip.
@@ -24,6 +36,98 @@ static TIMESTAMPS: AtomicU64 = AtomicU64::new(0);
 /// Native items (Composite native pieces and other native paths).
 static NATIVE_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static NATIVE_DRAWS: AtomicU64 = AtomicU64::new(0);
+
+/// Work commands recorded through `hal::Cmd`, by kind.
+#[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+#[derive(Clone, Copy)]
+pub enum Hal {
+    DISPATCH,
+    DRAW,
+    COPY,
+    FILL,
+    CLEAR,
+    MARKER,
+}
+const HAL_KINDS: [&str; 6] = ["dispatch", "draw", "copy", "fill", "clear", "marker"];
+/// The recording modules, by source file stem; the last is every other.
+const MODULES: [&str; 11] = ["exec", "draw", "images", "fe2", "pagetable", "resident", "zk", "upmerge", "gdeflate", "uiscale", "other"];
+const OTHER: usize = MODULES.len() - 1;
+static HAL_COUNTS: [[AtomicU64; HAL_KINDS.len()]; MODULES.len()] = [const { [const { AtomicU64::new(0) }; HAL_KINDS.len()] }; MODULES.len()];
+/// The files counted as `other`, named once each.
+static OTHER_FILES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+fn module_of(file: &str) -> usize {
+    let stem = file.rsplit(['/', '\\']).next().unwrap_or(file).trim_end_matches(".rs");
+    MODULES[..OTHER].iter().position(|m| *m == stem).unwrap_or(OTHER)
+}
+
+/// A work command recorded through `hal::Cmd` (from its methods, with the caller's location).
+#[track_caller]
+#[inline]
+pub fn hal(kind: Hal) {
+    if EXCLUDED_DEPTH.with(|d| d.get()) > 0 {
+        EXCLUDED.fetch_add(1, Relaxed);
+        return;
+    }
+    let file = std::panic::Location::caller().file();
+    let m = module_of(file);
+    HAL_COUNTS[m][kind as usize].fetch_add(1, Relaxed);
+    if m == OTHER {
+        let mut o = OTHER_FILES.lock();
+        if !o.contains(&file) && o.len() < 32 {
+            o.push(file);
+            crate::info!("flipvk: Vulkan work commands recorded from {file} (counted as 'other')");
+        }
+    }
+}
+
+/// Guest work recorded straight through ash, not `hal::Cmd` (`module` one of `MODULES`).
+pub fn raw(module: &str, kind: Hal) {
+    let m = MODULES.iter().position(|x| *x == module).unwrap_or(OTHER);
+    HAL_COUNTS[m][kind as usize].fetch_add(1, Relaxed);
+}
+
+fn hal_snapshot() -> [[u64; HAL_KINDS.len()]; MODULES.len()] {
+    std::array::from_fn(|m| std::array::from_fn(|k| HAL_COUNTS[m][k].load(Relaxed)))
+}
+
+/// The complete Vulkan guest work of a flip: its leaf commands.
+fn complete(h: &[[u64; HAL_KINDS.len()]; MODULES.len()]) -> u64 {
+    h.iter().flatten().sum()
+}
+
+/// Work commands recorded for screenshots, dumps and snapshots (`Excluded`).
+static EXCLUDED: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static EXCLUDED_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While held, this thread's work commands are not guest work (read-backs for screenshots,
+/// dumps and snapshots).
+pub(crate) struct Excluded(());
+impl Excluded {
+    pub(crate) fn begin() -> Self {
+        EXCLUDED_DEPTH.with(|d| d.set(d.get() + 1));
+        Excluded(())
+    }
+}
+impl Drop for Excluded {
+    fn drop(&mut self) {
+        EXCLUDED_DEPTH.with(|d| d.set(d.get() - 1));
+    }
+}
+
+fn hal_breakdown(h: &[[u64; HAL_KINDS.len()]; MODULES.len()]) -> String {
+    let mut parts = Vec::new();
+    for (m, row) in h.iter().enumerate() {
+        for (k, &n) in row.iter().enumerate() {
+            if n != 0 {
+                parts.push(format!("{} {} {n}", MODULES[m], HAL_KINDS[k]));
+            }
+        }
+    }
+    if parts.is_empty() { "no commands".into() } else { parts.join(", ") }
+}
 
 /// The kinds, in log order.
 const VULKAN_KINDS: usize = 12;
@@ -62,6 +166,8 @@ fn vulkan_items(d: &[u64; KINDS.len()]) -> u64 {
 
 struct State {
     last: [u64; KINDS.len()],
+    last_hal: [[u64; HAL_KINDS.len()]; MODULES.len()],
+    last_excluded: u64,
     /// Programs the Vulkan recorder recorded since the last flip, with their batch counts.
     programs: Vec<(u64, u32)>,
     flips: u64,
@@ -71,7 +177,7 @@ struct State {
     min: Option<(u64, u64)>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { last: [0; KINDS.len()], programs: Vec::new(), flips: 0, zero: 0, zero_native: 0, min: None });
+static STATE: Mutex<State> = Mutex::new(State { last: [0; KINDS.len()], last_hal: [[0; HAL_KINDS.len()]; MODULES.len()], last_excluded: 0, programs: Vec::new(), flips: 0, zero: 0, zero_native: 0, min: None });
 
 pub(crate) fn log_every() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -127,41 +233,52 @@ fn programs(p: &mut [(u64, u32)]) -> String {
 /// Guest flip `n` (at each `gpu::FRAMES` increment: in work-list mode when the flip-ending list
 /// is submitted, which is not the display flip; correlate through the flip's videoout ticket).
 pub(in crate::gpu) fn flip(n: u64, ticket: Option<u64>) {
-    let now = snapshot();
     let mut s = STATE.lock();
+    // (Read under the lock: the samples of concurrent flips do not interleave.)
+    let now = snapshot();
+    let now_hal = hal_snapshot();
+    let now_excluded = EXCLUDED.load(Relaxed);
     let mut d = [0u64; KINDS.len()];
     for k in 0..KINDS.len() {
         d[k] = now[k].saturating_sub(s.last[k]);
     }
+    let h: [[u64; HAL_KINDS.len()]; MODULES.len()] = std::array::from_fn(|m| std::array::from_fn(|k| now_hal[m][k].saturating_sub(s.last_hal[m][k])));
+    let excluded = now_excluded.saturating_sub(s.last_excluded);
     s.last = now;
+    s.last_hal = now_hal;
+    s.last_excluded = now_excluded;
     let mut progs = std::mem::take(&mut s.programs);
     s.flips += 1;
     if log_every() {
-        crate::info!("flipvk PARTIAL ticket: boundary {}, gpu frame {n}, videoout ticket {ticket:?}", s.flips);
+        crate::info!("flipvk ticket: boundary {}, gpu frame {n}, videoout ticket {ticket:?}", s.flips);
     }
-    let items = vulkan_items(&d);
+    let total = complete(&h);
     let [native_dispatches, native_draws] = [d[VULKAN_KINDS], d[VULKAN_KINDS + 1]];
-    if items == 0 {
+    let boundary = s.flips;
+    let line = |what: &str, progs: &mut Vec<(u64, u32)>| {
+        format!("flipvk: {what}boundary {boundary}, gpu frame {n}: {total} Vulkan guest commands, complete leaf count, present excluded ({}; {excluded} read-back commands excluded); attribution: {}; Vulkan programs {}", hal_breakdown(&h), breakdown(&d), programs(progs))
+    };
+    if total == 0 {
         s.zero += 1;
         if native_dispatches != 0 || native_draws != 0 {
             s.zero_native += 1;
             if s.zero_native == 1 {
-                crate::info!("flipvk PARTIAL count: first zero-measured Vulkan candidate, flip {n} ({native_draws} native draws, {native_dispatches} native dispatches)");
+                crate::info!("flipvk: first zero-Vulkan CANDIDATE with native work (complete leaf count): boundary {}, gpu frame {n}, videoout ticket {ticket:?} ({native_draws} native draws, {native_dispatches} native dispatches); a witness once the shown image is tied to this ticket", s.flips);
             }
         } else if s.zero == 1 {
-            crate::info!("flipvk PARTIAL count: first flip with zero measured Vulkan items and no native work: flip {n}");
+            crate::info!("flipvk: first boundary with no Vulkan guest commands and no native work (idle): boundary {}, gpu frame {n}", s.flips);
         }
     }
-    let new_min = s.min.is_none_or(|(m, _)| items < m);
+    let new_min = s.min.is_none_or(|(m, _)| total < m);
     if new_min {
-        s.min = Some((items, n));
-        crate::info!("flipvk PARTIAL count: new per-flip minimum: flip {n}, {items} measured Vulkan guest items ({}); Vulkan programs {}", breakdown(&d), programs(&mut progs));
+        s.min = Some((total, n));
+        crate::info!("{}", line("new per-flip minimum: ", &mut progs));
     } else if log_every() {
-        crate::info!("flipvk PARTIAL count: flip {n}: {items} measured Vulkan guest items ({}); Vulkan programs {}", breakdown(&d), programs(&mut progs));
+        crate::info!("{}", line("", &mut progs));
     }
     if s.flips % 600 == 0 {
         let (m, at) = s.min.unwrap_or((0, 0));
-        crate::info!("flipvk PARTIAL count: {} flips, {} with zero measured Vulkan items ({} of them with native work); minimum {m} at flip {at}", s.flips, s.zero, s.zero_native);
+        crate::info!("flipvk: {} boundaries, {} with no Vulkan guest commands, complete leaf count ({} of them with native work); minimum {m} at gpu frame {at}", s.flips, s.zero, s.zero_native);
     }
 }
 
@@ -179,6 +296,40 @@ mod tests {
         d[3] = 1;
         assert_eq!(vulkan_items(&d), 3);
         assert_eq!(breakdown(&d), "draws 2, fills 1, native_dispatches 7, native_draws 2");
+    }
+
+    #[test]
+    fn hal_commands_are_counted_by_module() {
+        assert_eq!(module_of("crates/runtime/src/gpu/exec.rs"), 0);
+        assert_eq!(module_of("crates/runtime/src/gpu/exec/draw.rs"), 1);
+        assert_eq!(module_of("crates\\runtime\\src\\gpu\\images.rs"), 2);
+        assert_eq!(module_of("crates/runtime/src/gpu/hal/cmd.rs"), OTHER);
+        let mut h = [[0u64; HAL_KINDS.len()]; MODULES.len()];
+        assert_eq!(complete(&h), 0);
+        assert_eq!(hal_breakdown(&h), "no commands");
+        h[2][Hal::COPY as usize] = 2;
+        h[0][Hal::MARKER as usize] = 1;
+        assert_eq!(complete(&h), 3);
+        assert_eq!(hal_breakdown(&h), "exec marker 1, images copy 2");
+    }
+
+    /// Read-backs are counted apart, and only while excluded.
+    #[test]
+    fn excluded_commands_are_not_guest_work() {
+        let before = HAL_COUNTS[0][Hal::FILL as usize].load(Relaxed);
+        let excluded = EXCLUDED.load(Relaxed);
+        {
+            let _x = Excluded::begin();
+            raw_hal_for_test(Hal::FILL);
+        }
+        assert_eq!(HAL_COUNTS[0][Hal::FILL as usize].load(Relaxed), before);
+        assert!(EXCLUDED.load(Relaxed) > excluded);
+        assert_eq!(EXCLUDED_DEPTH.with(|d| d.get()), 0);
+    }
+
+    #[track_caller]
+    fn raw_hal_for_test(k: Hal) {
+        hal(k)
     }
 
     #[test]

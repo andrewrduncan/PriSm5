@@ -154,6 +154,8 @@ unsafe fn scale_into(cb: vk::CommandBuffer, layer: vk::Image, tmp: vk::Image, w:
     unsafe {
         // The layer's draws (and the last frame's reads of our image) done.
         c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[tmp_general]);
+        // (Guest work: the guest composite samples it. `flipvk`.)
+        super::flipvk::raw("uiscale", super::flipvk::Hal::COPY);
         c.device.cmd_blit_image(cb, layer, vk::ImageLayout::GENERAL, tmp, vk::ImageLayout::GENERAL, &blits, filter);
         // The composite samples it next.
         c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
