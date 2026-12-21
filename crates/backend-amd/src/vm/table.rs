@@ -120,11 +120,6 @@ impl Table {
         self.stats
     }
 
-    /// Chunks imported now, and the section bytes they cover (pinned by udmabuf).
-    pub fn imported(&self) -> (usize, u64) {
-        (self.chunks.len(), self.chunks.len() as u64 * self.chunk)
-    }
-
     /// Bytes of guest VA mapped (live or retiring), and distinct section bytes behind them: what
     /// the imported chunks pin beyond the latter is the cost of whole-chunk imports (DESIGN Q1).
     pub fn backing_bytes(&self) -> (u64, u64) {
