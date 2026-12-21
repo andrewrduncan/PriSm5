@@ -224,6 +224,32 @@ fn masked_ffbl_values(code: &[Inst], start: usize, head: usize, inner_back: usiz
             }
         }
     }
+    // A pending memory response issued before the loop can arrive after
+    // the first saved mask or vector definition. For this narrow proof,
+    // admit only a retired scalar prefix and a prefix with no memory
+    // writer of the three induction/index vector registers.
+    let protected_scalar: Vec<_> = saved.iter().copied().chain([rem, code[head].vdst(), OP_M0, OP_EXEC_LO]).flat_map(|r| [r, r + 1]).collect();
+    let async_scalar = |i: &Inst| i.enc == Enc::Smem && protected_scalar.iter().any(|&r| {
+        if i.base_name().is_some_and(|n| n.starts_with("s_load") || n.starts_with("s_buffer_load")) {
+            crate::wavemask::scalar_writes_of(i, true).contains(&r)
+        } else {
+            super::writes_sgpr(i, r)
+        }
+    });
+    if code[init..=outer_back].iter().any(async_scalar) { return None; }
+    if let Some(last) = (0..init).rev().find(|&j| async_scalar(&code[j])) {
+        let waited = (last + 1..init).any(|j| {
+            code[j].base_name() == Some("s_waitcnt") && bits(code[j].w0, 8, 6) == 0 &&
+            !code.iter().enumerate().any(|(k, i)| i.branch_target().is_some_and(|pc|
+                pc > code[j].pc && pc <= and.pc && (k < j || k >= init)))
+        });
+        if !waited { return None; }
+    }
+    if code[..=outer_back].iter().any(|i| matches!(i.enc, Enc::Ds | Enc::Flat | Enc::Global | Enc::Scratch | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg) &&
+        [mask_reg, index, bit].into_iter().any(|r| writes(i, r))) { return None; }
+    if code.iter().enumerate().any(|(k, i)| k != inner_back && k != outer_back &&
+        i.branch_target().is_some_and(|pc| pc <= i.pc)) { return None; }
+
     let writes_saved = |i: &Inst| {
         let explicit = crate::wavemask::scalar_writes_of(i, true);
         saved.iter().any(|&r| super::writes_sgpr(i, r) || super::writes_sgpr(i, r + 1) ||
@@ -510,7 +536,7 @@ mod tests {
         let code = crate::decode_words(&changed).unwrap();
         assert!(m0_sets_native(&code, Some(64)).is_none());
         // The same time read into an unrelated scalar pair is safe.
-        changed[20] = 0xf4900500;
+        changed[20] = 0xf4900800;
         let code = crate::decode_words(&changed).unwrap();
         assert!(m0_sets_native(&code, Some(64)).is_some());
         // A vector comparison explicitly writing the saved scalar pair is
@@ -519,6 +545,16 @@ mod tests {
         changed[21] = 0x00022680;
         let code = crate::decode_words(&changed).unwrap();
         assert!(m0_sets_native(&code, Some(64)).is_none());
+
+        // A time read issued before the initial clamp can arrive after the
+        // saved mask assignment unless a full LGKM wait retires it.
+        let mut pending = vec![0xf4900400, 0];
+        pending.extend(words);
+        let code = crate::decode_words(&pending).unwrap();
+        assert!(m0_sets_native(&code, Some(64)).is_none());
+        pending.insert(2, 0xbf8cc07f);
+        let code = crate::decode_words(&pending).unwrap();
+        assert!(m0_sets_native(&code, Some(64)).is_some());
     }
 
     #[test]
