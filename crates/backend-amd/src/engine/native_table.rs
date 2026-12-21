@@ -176,6 +176,10 @@ impl NativeBackend {
     /// kept (with its shadows) until the list that uses it retires. A view usable in place gets
     /// its converted guest T#, the rest a native linear shadow.
     pub(super) fn table_for(&self, views: &[(usize, [u32; 8], bool)], slots: usize) -> Result<(u64, usize), String> {
+        self.table_for_with_fallback(views, slots, None)
+    }
+
+    pub(super) fn table_for_with_fallback(&self, views: &[(usize, [u32; 8], bool)], slots: usize, blank: Option<[u32; 8]>) -> Result<(u64, usize), String> {
         let mut table = vec![[0u32; 8]; slots];
         let mut keeps = Vec::new();
         for &(slot, words, written) in views {
@@ -189,9 +193,21 @@ impl NativeBackend {
                     self.table.lock().unwrap().stats[9] += 1;
                 }
                 None => {
-                    let image = self.shadow(words)?;
-                    table[slot] = image.descriptor();
-                    keeps.push(Keep::Image(image, written));
+                    match self.shadow(words) {
+                        Ok(image) => {
+                            table[slot] = image.descriptor();
+                            keeps.push(Keep::Image(image, written));
+                        }
+                        Err(error) if !written && blank.is_some() && gfx12_sample_fallback(words) => {
+                            static LOGGED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+                            let mut logged = LOGGED.get_or_init(Default::default).lock().unwrap();
+                            if logged.len() < 32 && logged.insert(error.clone()) {
+                                eprintln!("GFX12 draw warning: using a zero RGBA16F sample for {error}");
+                            }
+                            table[slot] = blank.unwrap();
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             }
         }
@@ -291,4 +307,11 @@ impl NativeBackend {
         }
         self.table.lock().unwrap().retiring.extend(left);
     }
+}
+
+
+/// A zero RGBA16F view may stand in for a read-only 2D RGBA16F input during
+/// gfx1201 bring-up. The original data and DCC metadata are kept untouched.
+pub(super) fn gfx12_sample_fallback(words: [u32; 8]) -> bool {
+    words[3] >> 28 == 9 && GuestTexture::decode(words).format() == 71
 }

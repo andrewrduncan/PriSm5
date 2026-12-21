@@ -99,6 +99,8 @@ struct Gfx12Backing {
     table: GpuBuf,
     label: GpuBuf,
     ring_desc: [u32; 4],
+    _zero_image: GpuBuf,
+    zero_image_desc: [u32; 8],
 }
 
 impl Gfx12Backing {
@@ -113,7 +115,13 @@ impl Gfx12Backing {
         let bytes: Vec<_> = ring_desc.into_iter().flat_map(u32::to_le_bytes).collect();
         table.write(0xa0, &bytes);
         label.write(0, &0u32.to_le_bytes());
-        Ok(Self { ring, rings, table, label, ring_desc })
+        let zero_image = GpuBuf::shader_data(dev, 4096, false)?;
+        zero_image.write(0, &[0; 256]);
+        let zero_image_desc = graphics::host_image_2d_descriptor(GfxLevel::Gfx12, graphics::HostImage2d {
+            va: zero_image.va, size: zero_image.size, width: 1, height: 1, row_pitch: 256,
+            modifier: 0, format: graphics::HostImageFormat::Rgba16Float, dst_sel: 0xfac,
+        }).ok_or("GFX12 zero-sample descriptor is not representable")?;
+        Ok(Self { ring, rings, table, label, ring_desc, _zero_image: zero_image, zero_image_desc })
     }
 }
 
@@ -455,13 +463,14 @@ impl NativeBackend {
         if ps.ring.is_some() || ps_count > 32 {
             return Err("GFX12 draw has no executable pixel user-data ABI".into());
         }
+        let backing = self.graphics.gfx12.get_or_init(|| Gfx12Backing::new(&self.dev)).as_ref().map_err(Clone::clone)?;
         let mut ps_user: Vec<_> = (0..ps_count as usize).map(|i| sh(PS.2 + i)).collect();
         if let Some(table) = &ps.table {
-            let (ptr, _) = self.table_for(&table.views, table.slots).map_err(|e| format!("GFX12 display PS table: {e}"))?;
+            let (ptr, _) = self.table_for_with_fallback(&table.views, table.slots, Some(backing.zero_image_desc))
+                .map_err(|e| format!("GFX12 display PS table: {e}"))?;
             ps_user.resize(table.user_sgpr as usize, 0);
             ps_user.extend([ptr as u32, (ptr >> 32) as u32]);
         }
-        let backing = self.graphics.gfx12.get_or_init(|| Gfx12Backing::new(&self.dev)).as_ref().map_err(Clone::clone)?;
         let mut es_user: Vec<_> = (0..es_ring.user_sgpr as usize).map(|i| sh(ES.2 + i)).collect();
         let mut ring_desc = backing.ring_desc;
         ring_desc[1] |= (es_ring.param_exports * 16) << 16;
@@ -546,10 +555,14 @@ impl NativeBackend {
                         if resource.kind == ResKind::Image {
                             let raw = words.as_deref().and_then(|w| w.try_into().ok()).ok_or("GFX12 display PS image is unresolved")?;
                             let texture = crate::native_images::GuestTexture::decode(raw);
-                            let surface = crate::native_images::GuestSurface::plan(texture, Some(super::native_table::GUEST_PIPES_LOG2))
-                                .map_err(|why| format!("GFX12 display PS source: {why}"))?;
-                            let range = surface.range();
-                            reads.push((range.start, range.end - range.start));
+                            match crate::native_images::GuestSurface::plan(texture, Some(super::native_table::GUEST_PIPES_LOG2)) {
+                                Ok(surface) => {
+                                    let range = surface.range();
+                                    reads.push((range.start, range.end - range.start));
+                                }
+                                Err(_) if super::native_table::gfx12_sample_fallback(raw) => {},
+                                Err(why) => return Err(format!("GFX12 display PS source: {why}")),
+                            }
                             continue;
                         }
                     }
