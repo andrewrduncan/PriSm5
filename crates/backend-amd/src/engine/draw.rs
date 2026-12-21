@@ -20,6 +20,7 @@ use rdna::reenc::{GraphicsLaunch, GraphicsPlan, GraphicsStage};
 pub(super) struct Gfx {
     ring: OnceLock<Result<GpuBuf, String>>,
     gfx12: OnceLock<Result<Gfx12Backing, String>>,
+    gfx12_colours: Mutex<HashMap<(u64, u32, u32), Gfx12ColourShadow>>,
     stages: Mutex<HashMap<StageKey, Result<Stage, String>>>,
     pub(super) draws: AtomicU64,
     /// Converted and admitted guest graphics state, memoized (the per-draw conversion was the
@@ -115,6 +116,23 @@ impl Gfx12Backing {
         label.write(0, &0u32.to_le_bytes());
         Ok(Self { ring, rings, table, label, ring_desc })
     }
+}
+
+/// Owned scanout-input storage, retained through every draw and sample using it.
+struct Gfx12ColourShadow {
+    buffer: GpuBuf,
+    rendered: bool,
+}
+
+fn gfx12_colour_key(colour: crate::native_images::attachments::ColorRegs) -> Option<(u64, u32, u32)> {
+    let width = (colour.attrib2 >> 14 & 0x3fff) + 1;
+    let height = (colour.attrib2 & 0x3fff) + 1;
+    // Single-layer RGBA16F with a 256-byte aligned linear pitch. The raster and sampler
+    // can share these rows. Compressed guest data and metadata are never bound.
+    (colour.base != 0 && colour.view == 0 && colour.info & !(1 << 28) == 0x0004_0730
+        && width % 32 == 0 && (colour.dcc_base != 0 || colour.info & (1 << 28) != 0
+            || colour.attrib3 >> 14 & 31 != 0))
+        .then_some((colour.base, width, height))
 }
 
 fn gfx12_linear_target(read: &dyn Fn(u32) -> u32, slot: u32, is_display: impl Fn(u64) -> bool) -> Result<ColorTarget, String> {
@@ -444,6 +462,48 @@ impl NativeBackend {
         Ok(Item::Raw(ib.w))
     }
 
+    fn gfx12_colour_shadow(&self, key: (u64, u32, u32)) -> Result<ColorTarget, String> {
+        let (_, width, height) = key;
+        let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
+        let shadow = match shadows.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let bytes = u64::from(width) * u64::from(height) * 8;
+                let buffer = GpuBuf::shader_data(&self.dev, bytes, false)?;
+                gfx12_state::warn_bringup(format!("binding owned linear RGBA16F for colour target {:#x}", key.0));
+                entry.insert(Gfx12ColourShadow { buffer, rendered: false })
+            }
+        };
+        Ok(ColorTarget { va: shadow.buffer.va, width, height, layout: ColorLayout::Linear })
+    }
+
+    pub(super) fn gfx12_colour_sample(&self, words: [u32; 8], render_targets: &[u64]) -> Option<[u32; 8]> {
+        let texture = crate::native_images::GuestTexture::decode(words);
+        if texture.format() != 71 || words[3] >> 28 != 9 || words[3] & 0x000f_f000 != 0
+            || words[4] != 0 || words[5] & 0xf0 != 0 || render_targets.contains(&texture.base())
+        {
+            return None;
+        }
+        let (width, height) = texture.dimensions();
+        let shadows = self.graphics.gfx12_colours.lock().unwrap();
+        let shadow = shadows.get(&(texture.base(), width, height)).filter(|shadow| shadow.rendered)?;
+        graphics::host_image_2d_descriptor(GfxLevel::Gfx12, graphics::HostImage2d {
+            va: shadow.buffer.va, size: shadow.buffer.size, width, height,
+            row_pitch: u64::from(width) * 8, modifier: 0,
+            format: graphics::HostImageFormat::Rgba16Float, dst_sel: (words[3] & 4095) as u16,
+        })
+    }
+
+    pub(super) fn invalidate_gfx12_colours(&self, start: u64, end: u64) {
+        if self.gfx.is_gfx12() {
+            for (&(base, _, _), shadow) in self.graphics.gfx12_colours.lock().unwrap().iter_mut() {
+                if start < base.saturating_add(shadow.buffer.size) && base < end {
+                    shadow.rendered = false;
+                }
+            }
+        }
+    }
+
     /// Submit a best-effort draw with only the attachment backing we can bind.
     fn draw_gfx12(&self, regs: &[(u32, u32)], sh: &dyn Fn(usize) -> u32, count: u32,
         instances: u32, index: Option<(u64, u32, u32)>,
@@ -453,9 +513,28 @@ impl NativeBackend {
         let shader_mask = effective_target_mask(u32::MAX, read(0x2823c), exports);
         let target_mask = read(0x28238) & shader_mask;
         let mut spans = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
+        let mut rendered_shadows = Vec::new();
+        let mut render_targets = Vec::new();
         let colours = std::array::from_fn(|slot| {
             if target_mask >> (slot * 4) & 15 == 0 {
                 return None;
+            }
+            let guest = color_regs(&read, slot as u32);
+            if !self.host.is_display_buffer(guest.base) {
+                if let Some(key @ (base, width, height)) = gfx12_colour_key(guest) {
+                    match self.gfx12_colour_shadow(key) {
+                        Ok(target) => {
+                            rendered_shadows.push(key);
+                            render_targets.push(base);
+                            spans.writes.as_mut().unwrap().push((base, u64::from(width) * u64::from(height) * 8));
+                            return Some(target);
+                        }
+                        Err(error) => {
+                            gfx12_state::warn_bringup(format!("colour slot {slot} shadow: {error}"));
+                            return None;
+                        }
+                    }
+                }
             }
             let target = match gfx12_linear_target(&read, slot as u32, |va| self.host.is_display_buffer(va)) {
                 Ok(target) => target,
@@ -470,6 +549,7 @@ impl NativeBackend {
                 return None;
             }
             spans.writes.as_mut().unwrap().push((target.va, bytes));
+            render_targets.push(target.va);
             Some(target)
         });
         let target = colours.iter().flatten().next().copied().unwrap_or_else(|| {
@@ -496,7 +576,8 @@ impl NativeBackend {
         }
         let mut ps_user: Vec<_> = (0..ps_count as usize).map(|i| sh(PS.2 + i)).collect();
         if let Some(table) = &ps.table {
-            let (ptr, _) = self.table_for(&table.views, table.slots).map_err(|e| format!("GFX12 display PS table: {e}"))?;
+            let (ptr, _) = self.table_for_gfx12_draw(&table.views, table.slots, &render_targets)
+                .map_err(|e| format!("GFX12 display PS table: {e}"))?;
             ps_user.resize(table.user_sgpr as usize, 0);
             ps_user.extend([ptr as u32, (ptr >> 32) as u32]);
         }
@@ -525,6 +606,12 @@ impl NativeBackend {
         };
         let (mut ib, label) = gfx12_state::encode_bringup_draw(ctx, draw, backing.rings, &bindings)?;
         ib.wait_mem(ctx.label_va, label, u32::MAX, crate::pm4::Cmp::Equal);
+        // This queue orders the raster writes before any later draw's sampling.
+        let mut shadows = self.graphics.gfx12_colours.lock().unwrap();
+        for key in rendered_shadows {
+            shadows.get_mut(&key).unwrap().rendered = true;
+        }
+        drop(shadows);
         self.graphics.draws.fetch_add(1, Ordering::Relaxed);
         access.add(&spans);
         Ok(Item::Raw(ib.w))
@@ -861,6 +948,27 @@ fn depth_regs(read: &dyn Fn(u32) -> u32) -> crate::native_images::attachments::D
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn gfx12_colour_shadow_matches_single_layer_tiled_half_float() {
+        let colour = crate::native_images::attachments::ColorRegs {
+            base: 0x382e50000,
+            dcc_base: 0x3ac3f8000,
+            info: 0x10040730,
+            attrib: 0,
+            attrib2: (3839 << 14) | 2159,
+            attrib3: 27 << 14,
+            view: 0,
+            dcc_control: 0x180028,
+        };
+        assert_eq!(gfx12_colour_key(colour), Some((colour.base, 3840, 2160)));
+        assert_eq!(gfx12_colour_key(crate::native_images::attachments::ColorRegs {
+            view: 1, ..colour
+        }), None);
+        assert_eq!(gfx12_colour_key(crate::native_images::attachments::ColorRegs {
+            dcc_base: 0, info: 0x00040730, attrib3: 0, ..colour
+        }), None);
+    }
 
     #[test]
     fn the_guest_depth_target_becomes_a_native_one() {

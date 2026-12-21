@@ -345,9 +345,23 @@ impl NativeBackend {
     /// kept (with its shadows) until the list that uses it retires. A view usable in place gets
     /// its converted guest T#, the rest a native linear shadow.
     pub(super) fn table_for(&self, views: &[(usize, [u32; 8], bool)], slots: usize) -> Result<(u64, usize), String> {
+        self.build_texture_table(views, slots, None)
+    }
+
+    pub(super) fn table_for_gfx12_draw(&self, views: &[(usize, [u32; 8], bool)], slots: usize, render_targets: &[u64]) -> Result<(u64, usize), String> {
+        self.build_texture_table(views, slots, Some(render_targets))
+    }
+
+    fn build_texture_table(&self, views: &[(usize, [u32; 8], bool)], slots: usize, render_targets: Option<&[u64]>) -> Result<(u64, usize), String> {
         let mut table = vec![[0u32; 8]; slots];
         let mut keeps = Vec::new();
         for &(slot, words, written) in views {
+            if !written {
+                if let Some(descriptor) = render_targets.and_then(|targets| self.gfx12_colour_sample(words, targets)) {
+                    table[slot] = descriptor;
+                    continue;
+                }
+            }
             let place = !self.gfx.is_gfx12() && reenc::in_place_view(NativeGfx::Gfx11, &words, written);
             match place.then(|| reenc::gfx11_host_tsharp(&words)).flatten() {
                 Some(host) => {
@@ -401,6 +415,7 @@ impl NativeBackend {
     /// shadow there is checked again at its next use).
     pub(super) fn table_host_wrote(&self, start: u64, size: u64) {
         let end = start.saturating_add(size);
+        self.invalidate_gfx12_colours(start, end);
         let partial: Vec<Arc<NativeImage>> = {
             let mut t = self.table.lock().unwrap();
             t.host_written.insert(start, end);
