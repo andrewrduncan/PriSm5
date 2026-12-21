@@ -18279,6 +18279,80 @@ mod export_lease_tests {
     }
 
     #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU, DS_SECTIONS=1 DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn zero_generation_dcc_sample_overlap_dry_proof() {
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on());
+        let target = prepare();
+        let base = crate::mem::GUEST_BASE + 0x0400_0000;
+        let meta = base + 0x1000_0000;
+        let mut a = Tsharp::decode(&[0x0382e500, 0xc4700000, 0x021bc3bf, 0x91b00fac, 0, 0x00700000, 0x807b0000, 0x0003ac3f]);
+        let mut b = Tsharp::decode(&[0x03861900, 0xc3800000, 0x0167c27f, 0x91b00fac, 0, 0x00700000, 0x307b0000, 0x0003ac41]);
+        a.base = base;
+        b.base = base + 0x3340000;
+        let meta_b = meta + 0x19000;
+        for (t, address) in [(&mut a, meta), (&mut b, meta_b)] {
+            t.raw[6] = (t.raw[6] & 0x00ffffff) | (((address >> 8) as u32 & 255) << 24);
+            t.raw[7] = (address >> 16) as u32;
+            assert_eq!(t.metadata(), Some(address));
+        }
+        let span_a = guest_size(&a).unwrap();
+        let span_b = guest_size(&b).unwrap();
+        assert!(native_overlap(a.base, span_a, b.base, span_b));
+        let end = (a.base + span_a).max(b.base + span_b).next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        for (address, size) in [(base, end - base), (meta, 0x48000)] {
+            crate::mem::MEM.lock().map(address, size, crate::mem::VmaKind::Internal, prot, 0, 0, "zero-generation sampled overlap fixture").unwrap();
+        }
+        let ka = Images::key_of(&a).unwrap();
+        let kb = Images::key_of(&b).unwrap();
+        let mut exec = super::super::exec::Exec::new("zero-generation-overlap").unwrap();
+        // Actual translated unbound clear fills and sampled claims. No test-only
+        // assignment of the image generation or unsequenced-write flags.
+        for (t, key, address, size) in [(&a, ka, meta, 0x48000), (&b, kb, meta_b, 0xf000)] {
+            exec.record_dcc_fill_test(address, size, 0);
+            exec.submit_for("zero-generation overlap fill");
+            exec.wait_own();
+            assert!(with(|im| im.claim_cleared(t)));
+            exec.resolve_fast_clears(&[key]);
+            exec.submit_for("zero-generation overlap resolve");
+            exec.wait_own();
+        }
+        let (view, image) = with(|im| {
+            let (view, image, _) = im.view_full(&a, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+            (view, image)
+        });
+        flush_uploads();
+        let before = with(|im| {
+            for key in [ka, kb] {
+                let img = &im.map[&key];
+                assert!(img.gpu_written && img.source.is_none());
+                assert_eq!((img.write_gen, img.unsequenced_write), (0, false));
+                assert!(!im.pending_clears.contains_key(&key));
+            }
+            assert_ne!(im.map[&ka].image, im.map[&kb].image);
+            assert_ne!(im.map[&ka].mem.memory, im.map[&kb].mem.memory);
+            (im.write_seq, im.note_gen, im.pending_change, im.map[&ka].views.len(), im.map[&kb].views.len())
+        });
+        with(|im| {
+            let (dry_view, dry_image, _) = im.dry_sample_lookup(&a, 0, Some(hal::ViewDim::D2)).unwrap();
+            assert_eq!((dry_view, dry_image), (view, image));
+            assert_eq!(before, (im.write_seq, im.note_gen, im.pending_change, im.map[&ka].views.len(), im.map[&kb].views.len()));
+        });
+        let read = |key| with(|im| im.diagnostic_read(key, 0, 0, true, false)).unwrap().1;
+        let original_a = read(ka);
+        let original_b = read(kb);
+        assert_eq!(original_a.len(), 66_355_200);
+        assert_eq!(original_b.len(), 14_745_600);
+        assert!(original_a.iter().chain(&original_b).all(|&b| b == 0));
+        let request = prepare_native_sample_why(&a, Some(hal::ViewDim::D2)).expect("exportable captured 4K sample");
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&request)) }.err(), Some("sample overlaps another GPU owned image"));
+        assert_eq!(read(ka), original_a);
+        assert_eq!(read(kb), original_b);
+        assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, 0x48000) }.iter().all(|&b| b == 0));
+    }
+
+    #[test]
     #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
     fn overlapping_storage_sample_ownership() {
         crate::mem::reserve_guest_range().unwrap();
