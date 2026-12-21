@@ -200,8 +200,8 @@ impl Composite {
         let mut prev = Side::Vulkan;
         for (i, w) in list.work().iter().enumerate() {
             let side = match w.node.op {
-                Op::Dispatch(guest_gpu::ir::Dispatch::Direct { .. }) if self.stages == Stages::Compute => {
-                    let key = self.native.dispatch_key(list, i).expect("a direct dispatch");
+                Op::Dispatch(guest_gpu::ir::Dispatch::Direct { .. } | guest_gpu::ir::Dispatch::Indirect { .. }) if self.stages == Stages::Compute => {
+                    let key = self.native.dispatch_key(list, i).expect("a dispatch");
                     let decision = match lane.decisions.get(&key) {
                         Some(&d) => d,
                         None => {

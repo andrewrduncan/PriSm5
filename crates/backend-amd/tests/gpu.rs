@@ -359,6 +359,70 @@ fn bridge_dispatch() {
     drop((q, vm, code));
 }
 
+/// DISPATCH_INDIRECT in both forms (compute ring: address in the packet; graphics ring:
+/// SET_BASE then an offset), the group counts read from guest memory when it runs.
+#[test]
+#[ignore = "GPU: run on the EVO under the GPU lock, with DS_NATIVE_ACO"]
+fn bridge_dispatch_indirect() {
+    use backend_amd::pm4::Dispatch;
+    use backend_amd::program::aco::Bridge;
+    let bridge = Bridge::load(&std::env::var("DS_NATIVE_ACO").expect("DS_NATIVE_ACO")).expect("bridge");
+    let radv = radv();
+    let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
+    let gfx = dev.info.gfx.expect("gfx level");
+    let rsrc2 = (2 << 1) | (1 << 7);
+    let listing = "\
+        s_lshl_b32 s3, s2, 8\n\
+        v_add_nc_u32 v1, s3, v0\n\
+        s_lshl_b32 s4, s2, 6\n\
+        v_add_nc_u32 v2, s4, v0\n\
+        v_lshlrev_b32 v2, 2, v2\n\
+        global_store_dword v2, v1, s[0:1]\n\
+        s_endpgm\n";
+    let lifted = bridge.lift(gfx, listing, Some(rsrc2), 0).unwrap_or_else(|e| panic!("{e}"));
+    let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
+    let bytes: Vec<u8> = lifted.code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    code.write(0, &bytes);
+    let mem = Arc::new(Memfd::new(64 * MB));
+    let vm = VmManager::new(dev.clone(), mem.clone(), GUEST).expect("VM manager");
+    let base = 0x10_0000_0000u64;
+    vm.mapped(base, 4 * MB, Some((Section(0), 0)), || TicketSet::EMPTY);
+    for (n, engine) in [Engine::Compute { ring: 0 }, Engine::Gfx].into_iter().enumerate() {
+        let mut q = Queue::new(&dev, QueueId(n as u8), engine).unwrap();
+        let out = base + n as u64 * MB;
+        let args = out + 0x8_0100;
+        // Three groups by the arguments; the packet's own group counts say nothing.
+        for (i, v) in [3u32, 1, 1].into_iter().enumerate() {
+            mem.set_u32(args - base + 4 * i as u64, v);
+        }
+        let d = Dispatch {
+            code_va: code.va,
+            rsrc1: ((lifted.vgprs.max(1) - 1) / 4) | (0xC0 << 12) | (1 << 25),
+            rsrc2,
+            rsrc3: 0,
+            threads: [64, 1, 1],
+            groups: [0; 3],
+            tmpring: 0,
+            user: vec![out as u32, (out >> 32) as u32],
+            initiator: 1,
+        };
+        let mut b = ib(&dev);
+        b.acquire_inv();
+        b.dispatch_indirect(&d, args, matches!(engine, Engine::Compute { .. }));
+        b.release(out + 0x8_0000, Some(1), false, true);
+        let t = vm.with_bo_list(|| {}, |l| q.submit(&mut b, &[], l)).unwrap().expect("submit");
+        assert!(q.wait(t.seq, Duration::from_secs(5)).unwrap(), "{engine:?}: indirect dispatch did not complete");
+        assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
+        assert_eq!(mem.u32_at(out - base + 0x8_0000), 1, "{engine:?}: end label missing");
+        let o = out - base;
+        let wrong = (0..3u32).flat_map(|g| (0..64u32).map(move |i| (g, i))).filter(|&(g, i)| mem.u32_at(o + ((g * 64 + i) * 4) as u64) != g * 0x100 + i).count();
+        assert_eq!(wrong, 0, "{engine:?}: {wrong} of 192 words wrong");
+        assert_eq!(mem.u32_at(o + 192 * 4), 0, "{engine:?}: a fourth group ran");
+        eprintln!("indirect dispatch on {engine:?}: 3 groups from guest memory, exact: PASS");
+    }
+    drop((vm, code));
+}
+
 /// The submission layer: items cut at CPU-visible effects, the retire thread's sink calls in queue
 /// order after guest memory holds each label (§10's label rule), a GPU-side LabelWait across
 /// queues, and VM tombstones retired by the retire thread with no caller involvement.

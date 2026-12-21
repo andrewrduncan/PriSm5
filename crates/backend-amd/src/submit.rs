@@ -42,6 +42,8 @@ pub enum When {
 #[derive(Clone, Debug)]
 pub enum Item {
     Dispatch(Dispatch),
+    /// A dispatch whose group counts the GPU reads at `args` (guest VA, three dwords).
+    DispatchIndirect { d: Dispatch, args: u64 },
     /// Earlier dispatches finish and their writes are visible to later ones (a guest
     /// CS_PARTIAL_FLUSH + ACQUIRE_MEM pair).
     Barrier,
@@ -85,6 +87,8 @@ struct Lane {
     effects: Mutex<VecDeque<(u64, u64)>>,
     /// Every ticket from here on failed (0: none).
     failed_from: AtomicU64,
+    /// A compute ring (MEC), not the graphics ring.
+    mec: bool,
 }
 
 /// Reads a guest dword by guest VA (None: unmapped). Set by the runtime.
@@ -141,6 +145,7 @@ impl Queues {
                 completed: AtomicU64::new(0),
                 effects: Mutex::new(VecDeque::new()),
                 failed_from: AtomicU64::new(0),
+                mec: matches!(e, Engine::Compute { .. }),
             });
         }
         let s = Arc::new(Shared {
@@ -252,6 +257,7 @@ impl Queues {
         for e in list {
             match &e.item {
                 Item::Dispatch(d) => ib.dispatch(d),
+                Item::DispatchIndirect { d, args } => ib.dispatch_indirect(d, *args, lane.mec),
                 Item::Barrier => {
                     ib.cs_partial_flush();
                     ib.acquire_inv();

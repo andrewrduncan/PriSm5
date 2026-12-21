@@ -22,6 +22,7 @@ use crate::vm::table::Section;
 use crate::vm::VmManager;
 use gpu_backend::*;
 use guest_gpu::ir::{Dispatch as GuestDispatch, Frame, Memory, Op, Release, Sync as GuestSync};
+use guest_gpu::pm4::DispatchIndirectAddress;
 use guest_gpu::registers::Bank;
 use rdna::analysis::{Prov, Ptr, ResKind};
 use rdna::reenc::{self, ComputeLaunch, ComputePlan, DescriptorSnapshots, Descriptors, NativeGfx};
@@ -392,12 +393,20 @@ impl NativeBackend {
                 Op::Memory(Memory::Write { destination: 1 | 2 | 5, fixed_address: false, address, .. }) => {
                     out.push(entry(Item::WriteData { va: address, data: list.body(work).to_vec() }));
                 }
-                Op::Dispatch(GuestDispatch::Direct { groups, initiator }) => {
+                Op::Dispatch(d @ (GuestDispatch::Direct { .. } | GuestDispatch::Indirect { .. })) => {
                     let r = |i: usize| list.register(work.state, Bank::Shader, i);
                     let (p, rsrc1, rsrc2, wave, user) = self.dispatch_program(list, index)?;
                     access.add(&p.access);
                     let granule = if wave == 32 { 8 } else { 4 };
-                    out.push(entry(Item::Dispatch(Dispatch {
+                    let (groups, initiator, args) = match d {
+                        GuestDispatch::Direct { groups, initiator } => (groups, initiator, None),
+                        GuestDispatch::Indirect { arguments, initiator } => {
+                            let args = indirect_args(list, work.state, arguments);
+                            access.add(&Access { reads: Some(vec![(args, 12)]), writes: Some(Vec::new()) });
+                            ([0; 3], initiator, Some(args))
+                        }
+                    };
+                    let d = Dispatch {
                         code_va: p.va,
                         rsrc1: (rsrc1 & !0x3f) | ((rsrc1 & 0x3f).max((p.vgprs - 1) / granule)),
                         rsrc2,
@@ -407,7 +416,11 @@ impl NativeBackend {
                         tmpring: 0,
                         user,
                         initiator,
-                    })));
+                    };
+                    out.push(entry(match args {
+                        None => Item::Dispatch(d),
+                        Some(args) => Item::DispatchIndirect { d, args },
+                    }));
                     self.dispatches.fetch_add(1, Ordering::Relaxed);
                 }
                 op => return Err(format!("{at:#x}: {}", unsupported(&op))),
@@ -420,7 +433,7 @@ impl NativeBackend {
     fn dispatch_program(&self, list: &WorkList, index: usize) -> Result<(Arc<Placed>, u32, u32, u8, Vec<u32>), String> {
         let work = &list.work()[index];
         let at = work.node.source.address;
-        let Op::Dispatch(GuestDispatch::Direct { initiator, .. }) = work.node.op else { return Err(format!("{at:#x}: not a direct dispatch")) };
+        let (Op::Dispatch(GuestDispatch::Direct { initiator, .. }) | Op::Dispatch(GuestDispatch::Indirect { initiator, .. })) = work.node.op else { return Err(format!("{at:#x}: not a dispatch")) };
         let r = |i: usize| list.register(work.state, Bank::Shader, i);
         let code_base = (r(sh::PGM_LO) as u64) << 8 | (r(sh::PGM_LO + 1) as u64 & 0xff) << 40;
         let (rsrc1, rsrc2) = (r(sh::PGM_RSRC1), r(sh::PGM_RSRC2));
@@ -438,7 +451,7 @@ impl NativeBackend {
     /// caches its decision under.
     pub fn dispatch_key(list: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)> {
         let work = &list.work()[index];
-        let Op::Dispatch(GuestDispatch::Direct { initiator, .. }) = work.node.op else { return None };
+        let (Op::Dispatch(GuestDispatch::Direct { initiator, .. }) | Op::Dispatch(GuestDispatch::Indirect { initiator, .. })) = work.node.op else { return None };
         let r = |i: usize| list.register(work.state, Bank::Shader, i);
         let code_base = (r(sh::PGM_LO) as u64) << 8 | (r(sh::PGM_LO + 1) as u64 & 0xff) << 40;
         Some((code_base, r(sh::PGM_RSRC1), r(sh::PGM_RSRC2), if initiator & 0x8000 != 0 { 32 } else { 64 }))
@@ -535,6 +548,14 @@ fn access(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>
         }
     }
     Access { reads, writes }
+}
+
+/// The guest VA of an indirect dispatch's three group counts.
+fn indirect_args(list: &WorkList, state: guest_gpu::worklist::StateId, arguments: DispatchIndirectAddress) -> u64 {
+    match arguments {
+        DispatchIndirectAddress::Absolute(a) => a,
+        DispatchIndirectAddress::Offset(o) => list.control(state).dispatch_indirect_base + o as u64,
+    }
 }
 
 /// A descriptor dword from its provenance (None: one this does not evaluate, or unreadable).
