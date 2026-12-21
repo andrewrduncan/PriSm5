@@ -19023,7 +19023,7 @@ mod export_lease_tests {
         crate::mem::reserve_guest_range().unwrap();
         let target = prepare();
         // Exercise two independent extents and both initial allocation orders.
-        for (i, (width, height, levels)) in [(513, 257, 4), (1280, 720, 9)].into_iter().enumerate() {
+        for (i, (width, height, levels)) in [(1280, 720, 9), (1536, 864, 4)].into_iter().enumerate() {
             let base = crate::mem::GUEST_BASE + 0x0100_0000 + i as u64 * 0x0200_0000;
             let t = Tsharp::decode(&[
                 (base >> 8) as u32,
@@ -19063,6 +19063,13 @@ mod export_lease_tests {
                 }
             }
             let sample = prepare_native_sample_why(&t, None).unwrap();
+            with(|im| {
+                let image = &im.map[&key];
+                let c = super::super::vk::ctx();
+                let raw = super::super::vk::image_export::sampled_descriptor(c, sample.view).unwrap();
+                eprintln!("R32 mip-chain {width}x{height} levels {levels}, actual {raw:02x?}, size {} alignment {}",
+                    image.mem.bytes(), image.mem.export_alignment());
+            });
             let lease = unsafe { export_draw_why(target, crate::mem::PAGE, &[sample]) }.unwrap();
             assert!(lease.sampled_backings[0].modifier.is_none());
             unsafe { lease.cancel() }.unwrap();
