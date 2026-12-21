@@ -4609,12 +4609,17 @@ fn flush_uploads_locked(g: &mut Option<Batched>) {
     b.reap(u64::MAX);
 }
 
+#[cfg(target_os = "linux")]
+fn try_upload_batch_lock() -> Result<parking_lot::MutexGuard<'static, Option<Batched>>, &'static str> {
+    BATCHED.try_lock().ok_or("image upload batch busy")
+}
+
 /// Flush only if the upload lock can be acquired without waiting under the
 /// verifier's other guards. A transaction retries before it mutates an image.
 #[cfg(target_os = "linux")]
 fn try_flush_uploads() -> Result<(), &'static str> {
     if BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 { return Ok(()); }
-    let mut g = BATCHED.try_lock().ok_or("image upload batch busy")?;
+    let mut g = try_upload_batch_lock()?;
     // Submit pending upload commands. Reaping unrelated staging allocations
     // can take the staging pool lock and is left to ordinary cleanup.
     if let Some(b) = g.as_mut() { b.submit_open(); }
@@ -4637,12 +4642,9 @@ fn verifier_io_lock_contention_refuses_without_gpu_work() {
     assert!(READBACK.try_lock().is_none());
     drop(read);
     let batch = BATCHED.lock();
-    // With an active upload, the no-wait flush must refuse before any GPU
-    // operation. The serial CPU test has no actual upload or Vulkan context.
-    BATCHED_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let refused = try_flush_uploads();
-    BATCHED_LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(refused.err(), Some("image upload batch busy"));
+    // The same preflight used by a live upload refuses without touching GPU
+    // state, or mutating the global live-upload counter in a CPU test.
+    assert_eq!(try_upload_batch_lock().err(), Some("image upload batch busy"));
     drop(batch);
 }
 
@@ -5799,6 +5801,9 @@ impl NativeColourAccess<'_> {
 pub fn native_colour_transaction<T>(target: PreparedNativeColourTarget, deadline: std::time::Instant, operation: impl FnOnce(&mut NativeColourAccess<'_>) -> Result<T, String>) -> Result<T, String> {
     use std::time::Instant;
     loop {
+        if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("device lost during native colour verification".into());
+        }
         native_colour_prepare_uploads(deadline)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let mapping = crate::mem::mapping_read_for(remaining).ok_or("guest mappings busy")?;
@@ -5817,7 +5822,8 @@ pub fn native_colour_transaction<T>(target: PreparedNativeColourTarget, deadline
                                         // Allocate or grow the typed readback buffer before any
                                         // callback mutation. Subsequent snapshots reuse it.
                                         let key = target.key;
-                                        let size = u64::from(key.width) * u64::from(key.height) * 8;
+                                        let size = u64::from(key.width).checked_mul(u64::from(key.height))
+                                            .and_then(|pixels| pixels.checked_mul(8)).ok_or("target snapshot size overflow")?;
                                         readback_locked(&mut readback, size)?;
                                         return operation(&mut NativeColourAccess { target, images: cache.as_mut().unwrap(), readback: &mut readback });
                                     }

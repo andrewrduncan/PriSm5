@@ -67,26 +67,33 @@ struct TypedScratch {
     deadline: Instant,
 }
 
-fn restore_original(target: images::PreparedNativeColourTarget, original: &[u8], deadline: Instant) -> Result<(), String> {
-    loop {
-        let restored = images::native_colour_transaction(target, deadline, |access| access.restore(original));
-        match restored {
-            Ok(()) => return Ok(()),
-            Err(e) if e == "guest mappings busy" => {
-                // The table may be busy for an unrelated allocation. A
-                // remap exclusion and exact token check can still restore.
-                let _remap = crate::gpu::resident::try_arm_guard_for(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(10)))
+fn restore_original(target: images::PreparedNativeColourTarget, original: &[u8]) -> Result<(), String> {
+    // Recovery has its own bounded budget. Expiring the normal verification
+    // budget must not make restoring a modified target a one-shot try-lock.
+    // This budget can never authorize an additional native submission.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    match images::native_colour_transaction(target, deadline, |access| access.restore(original)) {
+        Ok(()) => Ok(()),
+        Err(e) if e == "guest mappings busy" => {
+            // A table timeout may be unrelated to the target. The existing
+            // remap exclusion and exact token check can still restore. Retry
+            // cache/I/O contention without retaining the remap guard.
+            let fallback_deadline = Instant::now() + Duration::from_millis(10);
+            loop {
+                let remaining = fallback_deadline.saturating_duration_since(Instant::now());
+                let _remap = crate::gpu::resident::try_arm_guard_for(remaining)
                     .ok_or("STOP mapping timeout: cannot exclude remap for typed restore")?;
-                return images::native_colour_restore(target, original)
-                    .map_err(|why| format!("STOP cannot restore original typed colour: {why}"));
+                match images::native_colour_restore(target, original) {
+                    Ok(()) => return Ok(()),
+                    Err(why) if matches!(why.as_str(), "image cache busy" | "image upload batch busy" | "image readback busy") && Instant::now() < fallback_deadline => {
+                        drop(_remap);
+                        std::thread::sleep(Duration::from_micros(100));
+                    }
+                    Err(why) => return Err(format!("STOP cannot restore original typed colour: {why}")),
+                }
             }
-            Err(e) if matches!(e.as_str(), "image upload batch busy" | "image readback busy") && Instant::now() < deadline => {
-                // These refusals precede a Vulkan write. The transaction has
-                // dropped both locks, so the contending operation can finish.
-                std::thread::sleep(Duration::from_micros(100));
-            }
-            Err(e) => return Err(format!("STOP cannot restore original typed colour: {e}")),
         }
+        Err(e) => Err(format!("STOP cannot restore original typed colour: {e}")),
     }
 }
 
@@ -122,7 +129,7 @@ impl TypedScratch {
             Ok(before) => before,
             Err(e) => {
                 if filled && !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
-                    restore_original(target, original.as_ref().unwrap(), deadline)?;
+                    restore_original(target, original.as_ref().unwrap()).map_err(|why| format!("{why} (initial verifier refusal: {e})"))?;
                 }
                 return Err(e);
             }
@@ -131,10 +138,13 @@ impl TypedScratch {
     }
 
     fn restore_original(&self) -> Result<(), String> {
-        restore_original(self.target, &self.original, self.deadline)
+        restore_original(self.target, &self.original)
     }
 
     fn restore_pre_submit(&self, why: &str) -> Result<(), String> {
+        if why.starts_with("STOP") || crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+            return Err(format!("STOP native verifier refused before submit: {why}"));
+        }
         if verify_fill() {
             self.restore_original()?;
         }
@@ -344,7 +354,7 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         match TypedScratch::new(target, dir, (u64::from(w) * u64::from(h) * b) as usize, deadline) {
             Ok(scratch) => Some(scratch),
             Err(e) => {
-                if !e.starts_with("STOP") { note_skipped(&e); }
+                if !e.starts_with("STOP") && !crate::gpu::exec::DEVICE_LOST.load(Relaxed) { note_skipped(&e); }
                 return Err(e);
             }
         }
