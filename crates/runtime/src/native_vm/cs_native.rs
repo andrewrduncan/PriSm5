@@ -50,8 +50,31 @@ fn replace_max() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_COMPUTE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(u64::MAX))
 }
 
+/// Native runs (replacements and checks) allowed per flip, `DS_NATIVE_COMPUTE_PER_FLIP`
+/// (default 256): each costs a translated flush and a CPU wait, so a level load's tens of
+/// thousands of dispatches a frame would stall the queues (DeS, 2026-12-21).
+fn per_flip() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_COMPUTE_PER_FLIP").ok().and_then(|v| v.parse().ok()).unwrap_or(256))
+}
+
+/// (flip, runs this flip)
+static BUDGET: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
 pub fn wanted() -> bool {
-    !STOPPED.load(Relaxed) && matches!(MIRROR.get(), Some(Some(_))) && COUNTS[0].load(Relaxed) < replace_max()
+    if STOPPED.load(Relaxed) || !matches!(MIRROR.get(), Some(Some(_))) || COUNTS[0].load(Relaxed) >= replace_max() {
+        return false;
+    }
+    let flip = crate::gpu::capture::flips();
+    let mut b = BUDGET.lock();
+    if b.0 != flip {
+        *b = (flip, 0);
+    }
+    if b.1 >= per_flip() {
+        return false;
+    }
+    b.1 += 1;
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,7 +92,22 @@ fn checks() -> u32 {
 /// Per program: clean checks so far, or banned.
 static TRUST: Mutex<Option<HashMap<u64, Result<u32, String>>>> = Mutex::new(None);
 
+/// `DS_NATIVE_COMPUTE_ONLY=<hex>,...` / `DS_NATIVE_COMPUTE_NOT=<hex>,...`: limit which
+/// programs may run natively (bisection).
+fn listed(var: &str) -> Option<&'static std::collections::HashSet<u64>> {
+    static ONLY: std::sync::OnceLock<Option<std::collections::HashSet<u64>>> = std::sync::OnceLock::new();
+    static NOT: std::sync::OnceLock<Option<std::collections::HashSet<u64>>> = std::sync::OnceLock::new();
+    let cell = if var == "ONLY" { &ONLY } else { &NOT };
+    cell.get_or_init(|| {
+        std::env::var(format!("DS_NATIVE_COMPUTE_{var}")).ok().map(|v| v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect())
+    })
+    .as_ref()
+}
+
 pub fn trust(code_base: u64) -> Trust {
+    if listed("ONLY").is_some_and(|s| !s.contains(&code_base)) || listed("NOT").is_some_and(|s| s.contains(&code_base)) {
+        return Trust::Banned;
+    }
     let n = checks();
     if n == 0 {
         return Trust::Trusted;
