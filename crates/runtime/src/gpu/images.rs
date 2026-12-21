@@ -5400,10 +5400,11 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
             im.dry_sample_lookup(t, frame, want)
         } else { Err("dry lookup needs image refresh or upload") };
         let volume_pure_hit = c.gfx11_image_export && native_rgba16f_volume_key(key);
+        let generic_mips = gfx11_r32_float_mip_class(c, key);
         if volume_pure_hit && (t.raw[1] & !0xff != 0x44700000 || t.raw[2..] != [0x001dc035, 0xa0900fac, 0x47, 0x00700000, 0, 0]) {
             return Err("sample volume guest descriptor class");
         }
-        if volume_pure_hit || im.map.get(&key).is_some_and(native_rgba16f_four_mip_storage_chain) {
+        if generic_mips || volume_pure_hit || im.map.get(&key).is_some_and(native_rgba16f_four_mip_storage_chain) {
             if let Err(reason) = &dry { return Err(*reason); }
         }
         let (view, image, dry_lookup) = match dry {
@@ -5420,7 +5421,11 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
         let img = im.map.get(&key).ok_or("sample exact key missing")?;
         if key != requested && im.lookup(&requested, false) != Some((key, "alias")) { return Err("sample alias changed"); }
         if img.image != image { return Err("sample aliased image"); }
-        native_sample_current_why(img, title_uint_unorm_alias(requested, key))?;
+        if generic_mips {
+            if requested != key || !gfx11_r32_float_mips_current(img) { return Err("sample incomplete R32 float mip ownership"); }
+        } else {
+            native_sample_current_why(img, title_uint_unorm_alias(requested, key))?;
+        }
         if dropped(&key) != 0 { return Err("sample dropped"); }
         if view_floor(view) != 0 { return Err("sample nonzero LOD floor"); }
         let view_key = img.views.iter().find(|(k, v)| **v == view && k.0 == requested.format).map(|(k, _)| *k).ok_or("sample exact view missing")?;
@@ -5857,6 +5862,42 @@ fn native_sample_current_for_view(img: &Image, uint_unorm_alias: bool) -> bool {
                             && matches!((img.key.width, img.key.height), (1280, 720) | (2560, 1440))
                             && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
             })))
+}
+
+/// The initially qualified generic optimal 2D class. No title dimensions or
+/// captured descriptor words participate in allocation or admission.
+#[cfg(target_os = "linux")]
+fn gfx11_r32_float_mip_class(c: &super::vk::Ctx, key: ImageKey) -> bool {
+    c.gfx11_image_export && key.format == hal::Format::R32_SFLOAT
+        && key.levels > 1 && key.layers == 1 && !key.ty3d && !key.cube
+}
+
+#[cfg(target_os = "linux")]
+fn gfx11_r32_float_mips_current(img: &Image) -> bool {
+    img.gpu_written && img.source.is_none() && !img.overwritten && !img.unsequenced_write
+        && img.layout.is_some() && img.gpu_parts.is_empty() && img.part_gens.is_empty()
+        && img.block_gen == 0 && img.write_gen != 0
+        && img.mip_gens.len() == img.key.levels as usize
+        && img.mip_gens.iter().all(|&generation| generation != 0)
+        && img.mip_gens.iter().max() == Some(&img.write_gen)
+        && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+        && img.mem.offset == 0 && img.mem.slab().is_none()
+}
+
+/// Logs each distinct R32 float mip-chain shape (format, extent, levels)
+/// once, when a native sample lease holding it is handed out. Only the opt-in
+/// generic class reaches this, so the default path pays nothing.
+#[cfg(target_os = "linux")]
+fn note_r32_float_mip_shapes(keys: &[ImageKey]) {
+    if keys.is_empty() { return; }
+    static SEEN: Mutex<Option<std::collections::HashSet<(hal::Format, u32, u32, u32)>>> = Mutex::new(None);
+    let mut seen = SEEN.lock();
+    let seen = seen.get_or_insert_with(Default::default);
+    for key in keys {
+        if seen.insert((key.format, key.width, key.height, key.levels)) {
+            crate::info!("image export: R32 float mip chain admitted: {:?} {}x{} levels {} (first of this shape)", key.format, key.width, key.height, key.levels);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -6908,6 +6949,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
     let mut sampled_views = Vec::new();
     let mut sampled = Vec::new();
     let mut ids = HashMap::default();
+    let mut r32_mip_shapes = Vec::new();
     for sample in samples {
         // Re-run the same dry lookup under the cache guard immediately before
         // admission. A token prepared before a repair is never a pure hit.
@@ -6920,7 +6962,8 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         let other_key = im.map.values().find(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.native_overlap_span())).map(|i| i.key);
         let complete_mip_chain = native_rgba16f_four_mip_storage_chain(before);
         let volume_pure_hit = c.gfx11_image_export && native_rgba16f_volume_key(sample.key);
-        let needs_dry = complete_mip_chain || volume_pure_hit || other_key.is_some() && sample.depth.is_none() && sample.source.is_none()
+        let generic_mips = gfx11_r32_float_mip_class(c, sample.key);
+        let needs_dry = generic_mips || complete_mip_chain || volume_pure_hit || other_key.is_some() && sample.depth.is_none() && sample.source.is_none()
             && im.map.values().any(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.native_overlap_span())
                 && !native_overlap_ordered(before, i) && native_overlap_needs_dry(before, i));
         let pure_hit = if needs_dry {
@@ -6930,7 +6973,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 if view == sample.view && image == selected { Ok(()) } else { Err("dry lookup changed image or view") }
             })
         } else { Err("dry lookup not needed") };
-        if complete_mip_chain || volume_pure_hit { pure_hit?; }
+        if generic_mips || complete_mip_chain || volume_pure_hit { pure_hit?; }
         let tex = im.map.get(&sample.key).ok_or("sample missing after prepare")?;
         if let Some(depth) = sample.depth {
             if !(c.gfx11_image_export || c.sampled_export_gfx12 && tex.key.width == 2560 && tex.key.height == 1440) || native_sample_depth_planes(im, tex, sample.span).ok_or("sample depth planes")? != depth
@@ -6940,7 +6983,11 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         if colors.iter().any(|target| sample.id == target.backing.id) { return Err("sample target backing feedback"); }
         let requested = ImageKey { format: sample.view_key.0, ..sample.key };
         let uint_unorm_alias = c.gfx11_image_export && title_uint_unorm_alias(requested, sample.key);
-        native_sample_current_why(tex, uint_unorm_alias)?;
+        if generic_mips {
+            if requested != sample.key || !gfx11_r32_float_mips_current(tex) { return Err("sample incomplete R32 float mip ownership"); }
+        } else {
+            native_sample_current_why(tex, uint_unorm_alias)?;
+        }
         if im.refreshing.contains_key(&sample.key) { return Err("sample refreshing"); }
         if im.pending_clears.contains_key(&sample.key) { return Err("sample pending clear"); }
         if tex.views.get(&sample.view_key) != Some(&sample.view) { return Err("sample view changed"); }
@@ -7037,6 +7084,26 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 (i, base_desc)
             }
         };
+        if generic_mips {
+            use backend_amd::device::GfxLevel;
+            use backend_amd::program::graphics::{HostImageFormat, RadvSampled2dLayout, validate_gfx11_radv_optimal_2d_sampled};
+            let (_, dim, base_level, level_count, base_layer, layers, swizzle, flags) = sample.view_key;
+            let backing = &sampled_backings[index];
+            if dim != hal::ViewDim::D2 || base_layer != 0 || layers != 1 || flags != 0 || backing.modifier.is_some() {
+                return Err("sample R32 float view class");
+            }
+            // Vulkan supplies zero for absent G/B channels and one for A.
+            let dst_sel = swizzle.iter().enumerate().fold(0u16, |bits, (lane, &sel)| {
+                let selector = match sel { 5 | 6 => 0, 7 => 1, other => other };
+                bits | (u16::from(selector) << (lane * 3))
+            });
+            let layout = RadvSampled2dLayout { format: HostImageFormat::R32Float,
+                width: sample.key.width, height: sample.key.height, levels: sample.key.levels,
+                base_level, level_count, dst_sel };
+            validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx11_5, &desc, &allocation_descriptor,
+                backing.size, backing.alignment, layout).ok_or("sample R32 float actual descriptor layout")?;
+            r32_mip_shapes.push(sample.key);
+        }
         if sample.depth.is_some() {
             let mode = |bytes: &[u8]| Some((u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) >> 20) & 31);
             let expected_mode = if c.sampled_export_gfx12 { 3 } else { 24 };
@@ -7333,6 +7400,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         let total = ADMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
         if total.is_power_of_two() { crate::info!("image export: exact writable storage sibling: total {total}, storage {key:?}, sibling {sibling:?}"); }
     }
+    note_r32_float_mip_shapes(&r32_mip_shapes);
     Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, reservation: Some(reservation), cache, repage, finished: false }) })
 }
 
@@ -19072,6 +19140,85 @@ mod export_lease_tests {
         let mut uncalibrated = t;
         uncalibrated.raw[3] ^= 1 << 20;
         assert_eq!(prepare_native_sample_why(&uncalibrated, Some(hal::ViewDim::D3)).err(), Some("sample volume guest descriptor class"));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn sampled_gfx11_r32_float_complete_mips() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        // Exercise two independent extents and both initial allocation orders.
+        for (i, (width, height, levels)) in [(1280, 720, 9), (1536, 864, 4)].into_iter().enumerate() {
+            let base = crate::mem::GUEST_BASE + 0x0100_0000 + i as u64 * 0x0200_0000;
+            let t = Tsharp::decode(&[
+                (base >> 8) as u32,
+                ((base >> 40) as u32 & 0xff) | (22 << 20) | (((width - 1) & 3) << 30),
+                ((width - 1) >> 2) | ((height - 1) << 14),
+                0x924 | ((levels - 1) << 16) | (27 << 20) | (9 << 28),
+                0, (levels - 1) << 4, 0, 0,
+            ]);
+            let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+            let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+            crate::mem::MEM.lock().map(t.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "generic R32 float sample").unwrap();
+            unsafe { std::ptr::write_bytes(t.base as *mut u8, 0, span as usize); }
+            let key = Images::key_of(&t).unwrap();
+            for level in 0..levels {
+                with(|im| {
+                    if i == 0 && level == 0 {
+                        im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+                        im.reap(0, 0);
+                    }
+                    let mut words = t.raw;
+                    words[3] |= level << 12;
+                    let mip = Tsharp::decode(&words);
+                    let (_, image, _) = im.view_full(&mip, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+                    im.reap(0, 0);
+                    let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: level, levels: 1, base_layer: 0, layers: 1 };
+                    im.one_shot(|cmd| {
+                        let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                        hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([level as f32 + 1.0, 0.0, 0.0, 0.0]), &[range]);
+                        let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                    });
+                    im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+                });
+                if level + 1 < levels {
+                    assert_eq!(prepare_native_sample_why(&t, None).err(), Some("sample incomplete R32 float mip ownership"));
+                }
+            }
+            let sample = prepare_native_sample_why(&t, None).unwrap();
+            with(|im| {
+                let image = &im.map[&key];
+                let c = super::super::vk::ctx();
+                let raw = super::super::vk::image_export::sampled_descriptor(c, sample.view).unwrap();
+                eprintln!("R32 mip-chain {width}x{height} levels {levels}, actual {raw:02x?}, size {} alignment {}",
+                    image.mem.bytes(), image.mem.export_alignment());
+            });
+            let lease = unsafe { export_draw_why(target, crate::mem::PAGE, &[sample]) }.unwrap();
+            assert!(lease.sampled_backings[0].modifier.is_none());
+            unsafe { lease.cancel() }.unwrap();
+            for level in 0..levels {
+                let (_, raw) = with(|im| im.diagnostic_read(key, level, 0, false, false)).unwrap();
+                assert_eq!(raw.len(), ((width >> level).max(1) * (height >> level).max(1) * 4) as usize);
+                assert!(raw.chunks_exact(4).all(|pixel| pixel == (level as f32 + 1.0).to_le_bytes()));
+            }
+            let sample = prepare_native_sample_why(&t, None).unwrap();
+            let saved = with(|im| std::mem::replace(&mut im.map.get_mut(&key).unwrap().mip_gens[0], 0));
+            assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, &[sample]) }.err(), Some("sample incomplete R32 float mip ownership"));
+            with(|im| {
+                let image = im.map.get_mut(&key).unwrap();
+                image.mip_gens[0] = saved;
+                assert!(gfx11_r32_float_mips_current(image));
+                image.write_gen += 1;
+                assert!(!gfx11_r32_float_mips_current(image));
+                image.write_gen -= 1;
+                image.unsequenced_write = true;
+                assert!(!gfx11_r32_float_mips_current(image));
+                image.unsequenced_write = false;
+                assert!(gfx11_r32_float_mips_current(image));
+            });
+        }
     }
 
     #[test]
