@@ -443,7 +443,7 @@ impl Composite {
         }
         #[cfg(target_os = "linux")]
         if crate::gpu::vk::try_ctx().is_some() {
-            let Some(mapping) = crate::mem::try_mapping_read() else { return refuse("guest mappings busy"); };
+            let Some(mapping) = crate::mem::try_shared_mapping_read() else { return refuse("guest mappings busy"); };
             if !mapping.has_unique_section_backing(base, len) {
                 return refuse("guest range is physically aliased or has no section backing");
             }

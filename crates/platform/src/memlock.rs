@@ -4,7 +4,7 @@
 //! GTA VI remaps memory ~900 times a second while it streams. A recording thread's lookups were
 //! then seen to take whole multiples of 1.35 ms (v159a, 2026-12-19): turns behind another holder.
 
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::collections::HashMap;
 use std::panic::Location;
 use std::time::{Duration, Instant};
@@ -17,10 +17,13 @@ struct WaitTrace {
     note: fn(u64, Site),
 }
 
-pub struct Lock<T>(Mutex<T>, Option<WaitTrace>);
+pub struct Lock<T>(RwLock<T>, Option<WaitTrace>);
 
-pub struct Guard<'a, T> {
-    g: MutexGuard<'a, T>,
+pub type Guard<'a, T> = TimedGuard<RwLockWriteGuard<'a, T>>;
+pub type ReadGuard<'a, T> = TimedGuard<RwLockReadGuard<'a, T>>;
+
+pub struct TimedGuard<G> {
+    g: G,
     since: Option<(Instant, Site)>,
 }
 
@@ -30,75 +33,93 @@ fn on() -> bool {
 }
 
 impl<T> Lock<T> {
-    pub const fn new(t: T) -> Lock<T> {
-        Lock(Mutex::new(t), None)
-    }
-
     pub const fn with_wait_trace(t: T, on: fn() -> bool, note: fn(u64, &'static Location<'static>)) -> Lock<T> {
-        Lock(Mutex::new(t), Some(WaitTrace { on, note }))
+        Lock(RwLock::new(t), Some(WaitTrace { on, note }))
     }
 
     #[track_caller]
     #[inline]
     pub fn lock(&self) -> Guard<'_, T> {
-        if !on() {
-            if let Some(g) = self.0.try_lock() {
-                return Guard { g, since: None };
-            }
-            // (A wait, named on the GPU timeline with its caller when that is on: the compute
-            // queues' dispatches blocked 5-20 ms with nothing named while GTA VI's streaming held
-            // this lock, 2026-12-20.)
-            let trace = self.1.as_ref().filter(|trace| (trace.on)()).map(|trace| (Instant::now(), trace.note));
-            let g = self.0.lock();
-            if let Some((t, note_wait)) = trace {
-                let us = t.elapsed().as_micros() as u64;
-                if us >= 20 {
-                    note_wait(us, Location::caller());
-                }
-            }
-            return Guard { g, since: None };
-        }
-        let site = Location::caller();
-        let g = self.0.try_lock().unwrap_or_else(|| {
-            let t = Instant::now();
-            let g = self.0.lock();
-            note(&WAITS, site, t.elapsed());
-            g
-        });
-        Guard { g, since: Some((Instant::now(), site)) }
+        self.acquire(|| self.0.try_write(), || self.0.write(), Location::caller())
     }
 
     #[track_caller]
     #[inline]
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
         let site = Location::caller();
-        self.0.try_lock().map(|g| Guard { g, since: on().then(|| (Instant::now(), site)) })
+        self.0.try_write().map(|g| TimedGuard::new(g, site))
     }
 
     #[track_caller]
     #[inline]
     pub fn try_lock_for(&self, d: Duration) -> Option<Guard<'_, T>> {
+        self.acquire_for(|| self.0.try_write(), || self.0.try_write_for(d), Location::caller())
+    }
+
+    #[track_caller]
+    #[inline]
+    pub fn try_read(&self) -> Option<ReadGuard<'_, T>> {
         let site = Location::caller();
-        self.0.try_lock_for(d).map(|g| Guard { g, since: on().then(|| (Instant::now(), site)) })
+        self.0.try_read().map(|g| TimedGuard::new(g, site))
+    }
+
+    #[track_caller]
+    #[inline]
+    pub fn try_read_for(&self, d: Duration) -> Option<ReadGuard<'_, T>> {
+        self.acquire_for(|| self.0.try_read(), || self.0.try_read_for(d), Location::caller())
+    }
+
+    #[inline]
+    fn acquire<G>(&self, try_now: impl FnOnce() -> Option<G>, wait: impl FnOnce() -> G, site: Site) -> TimedGuard<G> {
+        self.acquire_for(try_now, || Some(wait()), site).unwrap()
+    }
+
+    #[inline]
+    fn acquire_for<G>(&self, try_now: impl FnOnce() -> Option<G>, wait: impl FnOnce() -> Option<G>, site: Site) -> Option<TimedGuard<G>> {
+        if let Some(g) = try_now() {
+            return Some(TimedGuard::new(g, site));
+        }
+        let trace = self.1.as_ref().filter(|trace| !on() && (trace.on)());
+        let start = (on() || trace.is_some()).then(Instant::now);
+        let g = wait();
+        if let Some(start) = start {
+            let elapsed = start.elapsed();
+            if on() {
+                note(&WAITS, site, elapsed);
+            } else if let Some(trace) = trace {
+                let us = elapsed.as_micros() as u64;
+                if us >= 20 {
+                    (trace.note)(us, site);
+                }
+            }
+        }
+        g.map(|g| TimedGuard::new(g, site))
     }
 }
 
-impl<T> std::ops::Deref for Guard<'_, T> {
-    type Target = T;
+impl<G> TimedGuard<G> {
     #[inline]
-    fn deref(&self) -> &T {
+    fn new(g: G, site: Site) -> Self {
+        Self { g, since: on().then(|| (Instant::now(), site)) }
+    }
+}
+
+impl<G: std::ops::Deref> std::ops::Deref for TimedGuard<G> {
+    type Target = G::Target;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
         &self.g
     }
 }
 
-impl<T> std::ops::DerefMut for Guard<'_, T> {
+impl<G: std::ops::DerefMut> std::ops::DerefMut for TimedGuard<G> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut T {
+    fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.g
     }
 }
 
-impl<T> Drop for Guard<'_, T> {
+impl<G> Drop for TimedGuard<G> {
     #[inline]
     fn drop(&mut self) {
         if let Some((t, site)) = self.since {
@@ -187,12 +208,33 @@ mod tests {
 
     #[test]
     fn the_lock_locks() {
-        let l = Lock::new(1);
+        let l = Lock(RwLock::new(1), None);
         {
             let mut g = l.lock();
             *g += 1;
             assert!(l.try_lock().is_none());
+            assert!(l.try_read().is_none());
         }
         assert_eq!(*l.lock(), 2);
     }
+
+    #[test]
+    fn readers_share_the_table_and_exclude_writers() {
+        let l = Lock(RwLock::new(1), None);
+        let read = l.try_read().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let other = l.try_read().expect("another reader can share the table");
+                assert_eq!(*other, 1);
+                assert!(l.try_lock().is_none());
+            }).join().unwrap();
+        });
+        drop(read);
+        let mut write = l.lock();
+        *write = 2;
+        assert!(l.try_read_for(Duration::from_millis(1)).is_none());
+        drop(write);
+        assert_eq!(*l.try_read().unwrap(), 2);
+    }
+
 }

@@ -16,22 +16,15 @@ use std::sync::Arc;
 
 struct Host;
 
-/// Runs `f` holding the guest mapping table, so nothing is unmapped while it reads. The table is
-/// taken with `try` (a caller that holds it already, or a lock order this does not know, makes
-/// the read fail after 100 ms, which refuses the work, rather than deadlock).
+/// Keep the mapping alive for the guest read. A single timed shared acquire
+/// parks behind a mapping writer and bounds a failure if this stack holds MEM.
 fn guarded<R>(f: impl FnOnce(&crate::mem::MappingRead) -> Option<R>) -> Option<R> {
-    let t0 = std::time::Instant::now();
-    loop {
-        if let Some(table) = crate::mem::try_mapping_read() {
-            return f(&table);
-        }
-        if t0.elapsed() > std::time::Duration::from_millis(100) {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| crate::warn!("native backend: guest mapping table busy for 100 ms; a guest read failed"));
-            return None;
-        }
-        std::thread::yield_now();
-    }
+    let Some(table) = crate::mem::shared_mapping_read_for(std::time::Duration::from_millis(100)) else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| crate::warn!("native backend: guest mapping table busy for 100 ms; a guest read failed"));
+        return None;
+    };
+    f(&table)
 }
 
 /// Whether `[a, a + len)` is covered by CPU-readable guest mappings (the table held).

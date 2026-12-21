@@ -359,6 +359,20 @@ pub fn mapping_read_for(d: std::time::Duration) -> Option<MappingRead> {
     MEM.try_lock_for(d).map(MappingRead::new)
 }
 
+/// Read-only source inspection. Legacy mapping transactions continue to take
+/// the exclusive guard because some also order page-table updates and receipts.
+#[cfg(target_os = "linux")]
+#[track_caller]
+pub(crate) fn try_shared_mapping_read() -> Option<MappingRead> {
+    MEM.try_read().map(MappingRead::shared)
+}
+
+#[cfg(target_os = "linux")]
+#[track_caller]
+pub(crate) fn shared_mapping_read_for(d: std::time::Duration) -> Option<MappingRead> {
+    MEM.try_read_for(d).map(MappingRead::shared)
+}
+
 /// Counts mapping writers that had to wait for image handback, repeated
 /// mapping-generation changes, and bounded refusals. No wait on the default
 /// path when no image ticket is registered.
@@ -2955,7 +2969,18 @@ mod tests {
         }
         let RecordedEvent::Unmapped(last) = &events[8] else { panic!("failed replacement unmap: {:?}", events[8]) };
         assert_eq!((last.start, last.end), (a, a + ANON_SIZE + PAGE));
+        st.map(a, 3 * PAGE, VmaKind::Direct, 3, physical, 3, "unique backing").unwrap();
+        assert!(st.has_unique_section_backing(a + PAGE, PAGE));
+        st.protect(a + PAGE, a + 2 * PAGE, PROT_CPU_READ).unwrap();
+        assert!(st.has_unique_section_backing(a, 3 * PAGE));
+        let alias = a + 4 * PAGE;
+        st.map(alias, PAGE, VmaKind::Direct, 3, physical + PAGE, 3, "physical alias").unwrap();
+        assert!(!st.has_unique_section_backing(a, 3 * PAGE));
+        assert!(st.has_unique_section_backing(a, PAGE));
+        st.unmap_range(alias, alias + PAGE);
+        assert!(st.has_unique_section_backing(a, 3 * PAGE));
         st.dmem_release(physical, 3 * PAGE);
+        assert!(!st.has_unique_section_backing(a, PAGE));
     }
 
     /// Cached readable runs survive mapping changes that do not touch them.
