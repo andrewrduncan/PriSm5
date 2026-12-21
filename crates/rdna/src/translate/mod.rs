@@ -10193,6 +10193,30 @@ pub(crate) mod tests {
     /// (Star Wars Galactic Racer's compute passes, 202 programs): one explicit-lod sample
     /// each, the address halves unpacked from f16, the result packed back to halves.
     #[test]
+    fn odd_d16_image_load_and_sample_translate() {
+        // Actual gfx1030 calibration: dmask 7 sample, dmask 1 image load,
+        // with initialized upper destination halves made live by a raw store.
+        let words = [0x34000084, 0x7e0202f0, 0x7e0402f0, 0x7e0802ff, 0xaaaa1111,
+            0x7e0a02ff, 0xbbbb2222, 0xf09c070a, 0x80400401, 0x00000002,
+            0x7e020280, 0x7e040280, 0x7e0c02ff, 0xcccc3333, 0x7e0e02ff,
+            0xdddd4444, 0xf000010a, 0x80000601, 0x00000002, 0xbf8c3f70,
+            0xdc788000, 0x000c0400, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 14, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 14;
+        spec.resources = plan.resources.iter().map(|r| match r.kind {
+            ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 },
+            ResKind::Sampler => ResSpec::Sampler,
+            ResKind::Global => ResSpec::Global,
+            _ => panic!("unexpected resource {:?}", r.kind),
+        }).collect();
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        spirv_val(&out.spirv).unwrap();
+    }
+
+    #[test]
     fn a16_d16_samples_translate() {
         use crate::tables::*;
         use rspirv::spirv::Op;
