@@ -7277,6 +7277,17 @@ impl Cp {
         self.num_instances
     }
 
+    /// The registers of `space` up to the highest index any command processor has written
+    /// (every later one is zero), at most `cap`.
+    pub(crate) fn regs_written(&self, space: Space, cap: usize) -> &[u32] {
+        let v = match space {
+            Space::Ctx => &self.regs.ctx,
+            Space::Sh => &self.regs.sh,
+            Space::Uc => &self.regs.uc,
+        };
+        &v[..high(space, cap).min(v.len())]
+    }
+
     pub fn reg(&self, space: Space, index: u32) -> u32 {
         let v = match space {
             Space::Ctx => &self.regs.ctx,
@@ -8146,6 +8157,7 @@ impl Cp {
                         }
                         return crate::native_vm::gfx_shadow::replace(d);
                     }
+                    let tc0 = std::time::Instant::now();
                     // Host image table: the exact sampled views, prepared through the translated
                     // view lookup before the batch is sealed (`images::prepare_native_sample`).
                     if d.ps.host_images {
@@ -8189,6 +8201,7 @@ impl Cp {
                         return crate::native_vm::gfx_shadow::early("no depth surface");
                     }
                     let t_path = std::time::Instant::now();
+                    let tc1 = t_path;
                     let Some(e) = self.exec.as_mut() else { return crate::native_vm::gfx_shadow::early("no translated executor") };
                     if !e.native_ok() {
                         return crate::native_vm::gfx_shadow::early("translated executor deferred, held or stopped");
@@ -8199,6 +8212,7 @@ impl Cp {
                     }
                     // The draw's read-only buffers (V# snapshots): video-memory homes go back to
                     // guest memory first, and none may lie under a GPU-written image.
+                    let tc2 = std::time::Instant::now();
                     let mut buffer_ranges: Vec<(u64, u64)> = d.es.buffers.iter().chain(&d.ps.buffers).flatten().filter_map(|v| super::native_cs::vsharp_range(v).ok()).collect();
                     buffer_ranges.extend(d.es.globals.iter().chain(&d.ps.globals).copied());
                     if !buffer_ranges.is_empty() {
@@ -8207,6 +8221,7 @@ impl Cp {
                             return crate::native_vm::gfx_shadow::early("buffer read aliases a GPU-written image");
                         }
                     }
+                    let tc3 = std::time::Instant::now();
                     if let Some(group) = &group {
                         // Each target's bookkeeping in slot order; the group export takes no DCC
                         // or CMASK target, so any metadata keeps the draw translated.
@@ -8283,6 +8298,7 @@ impl Cp {
                             e.flush();
                         }
                     }
+                    let tc4 = std::time::Instant::now();
                     // The queued handoff also needs the batch's CPU effects, copies and CPU
                     // waits done; when they are not, wait for the batch instead of refusing.
                     if let Some(q) = d.queued
@@ -8292,6 +8308,8 @@ impl Cp {
                         e.flush();
                         d.queued = None;
                     }
+                    let tc5 = std::time::Instant::now();
+                    crate::native_vm::gfx_shadow::note_closure([tc1 - tc0, tc2 - tc1, tc3 - tc2, tc4 - tc3, tc5 - tc4]);
                     let queued = d.queued.is_some();
                     let ok = crate::native_vm::gfx_shadow::replace(d);
                     crate::native_vm::gfx_shadow::note_path(t_path.elapsed(), queued, ok);

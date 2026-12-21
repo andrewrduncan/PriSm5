@@ -1130,6 +1130,20 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     Ok(note)
 }
 
+/// Where a candidate's time goes before `replace`: views and surfaces, seal, buffer syncs,
+/// target and depth bookkeeping, the handoff wait (logged every 4096 candidates).
+pub fn note_closure(parts: [Duration; 5]) {
+    static SUM: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    for (i, p) in parts.iter().enumerate() {
+        SUM[i].fetch_add(p.as_nanos() as u64, Relaxed);
+    }
+    let n = SUM[5].fetch_add(1, Relaxed) + 1;
+    if n % 4096 == 0 {
+        let ms = |i: usize| SUM[i].load(Relaxed) as f64 / n as f64 / 1e6;
+        crate::info!("native gfx replace: before replace over {n}: views {:.3} ms, seal {:.3} ms, buffer syncs {:.3} ms, targets and depth {:.3} ms, handoff wait {:.3} ms", ms(0), ms(1), ms(2), ms(3), ms(4));
+    }
+}
+
 /// Where a replaced draw's time goes: programs and placement, export, imports and table,
 /// submit and wait, handback (logged every 4096 draws).
 fn note_split(parts: [Duration; 5]) {
@@ -1142,6 +1156,20 @@ fn note_split(parts: [Duration; 5]) {
         let ms = |i: usize| SUM[i].load(Relaxed) as f64 / n as f64 / 1e6;
         crate::info!("native gfx replace: split over {n} draws: programs {:.3} ms, export {:.3} ms, imports and table {:.3} ms, submit and wait {:.3} ms, handback {:.3} ms", ms(0), ms(1), ms(2), ms(3), ms(4));
     }
+}
+
+/// A replacement submission completed, without a VM fault, and wrote its end label `n`.
+fn check_done(m: &Mirror, sh: &mut Shadow, seq: u64, n: u64, count: u32) -> Result<(), String> {
+    if !sh.q.wait(seq, Duration::from_secs(2)).map_err(|e| format!("STOP wait: {e:?}"))? {
+        return Err(format!("STOP replacement draw did not complete in 2 s ({count} indices)"));
+    }
+    if let Some(f) = m.dev.new_fault() {
+        return Err(format!("STOP VM fault {f:?}"));
+    }
+    if sh.label.read_u64(0) != n {
+        return Err("STOP end label missing".into());
+    }
+    Ok(())
 }
 
 fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
@@ -1298,17 +1326,12 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         let t = submit.map_err(|e| format!("STOP submit: {e:?}"))?;
         sh.code_slots.submitted();
         GFX_SUBMITTED.store(t.seq, std::sync::atomic::Ordering::Release);
-        if !sh.q.wait(t.seq, Duration::from_secs(2)).map_err(|e| format!("STOP wait: {e:?}"))? {
-            return Err(format!("STOP replacement draw did not complete in 2 s ({} indices)", d.count));
-        }
-        if let Some(f) = m.dev.new_fault() {
-            return Err(format!("STOP VM fault {f:?}"));
-        }
-        if sh.label.read_u64(0) != n {
-            return Err("STOP end label missing".into());
-        }
         let mut seq = t.seq;
+        // The handback's acquire waits for this point on the GPU and for its own fence on the
+        // CPU; completion, faults and the end label are checked after it (`check_done`).
+        // Verify reads back first, so it waits here.
         if let Some((save, native)) = &scratch {
+            check_done(m, sh, t.seq, n, d.count)?;
             // Verify: keep the native result and put the image back as it was.
             let mut post = Ib::new(false);
             post.dma_copy(buf.va + plane.0, native.va, plane.1);
@@ -1339,7 +1362,17 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         }
     };
     let tp4 = Instant::now();
-    let outcome = images::native_wrote(lease, fd, point).map_err(|e| format!("STOP handback: {e}"))?;
+    let outcome = match images::native_wrote(lease, fd, point) {
+        Ok(o) => o,
+        Err(e) => {
+            std::mem::forget((buf, sync, sampled, mapping));
+            return Err(format!("STOP handback: {e}"));
+        }
+    };
+    if let Err(e) = check_done(m, sh, point, sh.done as u64, d.count) {
+        std::mem::forget((buf, sync, sampled, mapping));
+        return Err(e);
+    }
     note_split([tp1 - tp0, tp2 - tp1, tp3 - tp2, tp4 - tp3, tp4.elapsed()]);
     drop((buf, sync, sampled, mapping));
     if outcome != images::NativeWriteOutcome::Current {

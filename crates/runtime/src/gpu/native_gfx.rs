@@ -321,11 +321,10 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
         return None;
     }
     let mut words: Vec<(u32, u32)> = Vec::with_capacity(512);
-    for (space, base, n) in [(Space::Ctx, 0x28000u32, 0x2000u32), (Space::Sh, 0xB000, 0x400), (Space::Uc, 0x30000, 0x4000)] {
-        for i in 0..n {
-            let v = cp.reg(space, i);
+    for (space, base, n) in [(Space::Ctx, 0x28000u32, 0x2000usize), (Space::Sh, 0xB000, 0x400), (Space::Uc, 0x30000, 0x4000)] {
+        for (i, &v) in cp.regs_written(space, n).iter().enumerate() {
             if v != 0 {
-                words.push((base + 4 * i, v));
+                words.push((base + 4 * i as u32, v));
             }
         }
     }
