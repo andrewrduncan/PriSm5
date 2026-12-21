@@ -908,13 +908,13 @@ mod tests {
         let depth = D32S8Target { va: 0xffff_8001_0020_0000, size: 0x012c_0000, stencil_offset: 0xf0_0000 };
         let geometry = ColorTarget { va: 0, width: 2560, height: 1440, layout: ColorLayout::Linear };
         let template = prepare_observing(&guest, geometry, 6, true, |_| {}).unwrap();
-        let mut state = template.bind(geometry, &es, &ps, 280, 412).unwrap();
+        let mut state = template.bind(ColorTarget { va: depth.va, ..geometry }, &es, &ps, 280, 412).unwrap();
         depth.bind(&mut state).unwrap();
         for (address, value) in [(0x28c60, 0), (0x28c78, 0), (0x28e40, 0), (0x28ec0, 0),
             (0x28850, 0), (0x28854, 0xf), (0x28858, 0x00cc_0000),
             (0x28654, 4), (0x28070, 0x76), (0x28b94, 0), (0x28b98, 0)]
         {
-            assert_eq!(state.regs.get(&address).copied().unwrap_or(0), value);
+            assert_eq!(state.regs.get(&address), Some(&value));
         }
         let (ib, label) = encode_preallocated_d32s8_piece(ctx, &guest, 6, &depth, &es, &ps, 280, 412).unwrap();
         assert_eq!(label, 7);

@@ -6989,8 +6989,8 @@ pub(crate) fn native_d32s8_snapshot(
                         let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                         cmd.barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
                     })?;
-                    // The fence completed. If the submission or fence wait failed,
-                    // terminal teardown owns the staging allocation instead.
+                    // The fence completed. On error, leave the staging buffer
+                    // allocated until the terminal path tears down the device.
                     hal::free_buffer(buffer, memory);
                     let restored = [read(im, &mut readback, aspects[0])?, read(im, &mut readback, aspects[1])?];
                     current(im)?;
@@ -16902,7 +16902,7 @@ impl Images {
         let size = bpp * width as u64 * height as u64 * depth as u64 * layers as u64;
         let (buf, ptr) = readback_locked(readback, size)?;
         if flush { flush_uploads(); }
-        self.one_shot_after_flush(None, |cmd| {
+        let fetched = self.one_shot_after_flush_checked(None, |cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let region = hal::BufferImageCopy::default()
@@ -16912,6 +16912,10 @@ impl Images {
             let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
+        if let Err(error) = fetched {
+            super::exec::lose_device();
+            return Err(error);
+        }
         let out = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
         Ok(out)
     }
