@@ -6412,7 +6412,7 @@ fn native_colour_backing(c: &super::vk::Ctx, im: &Images, img: &Image, explicit_
     let view = hal::B::create_view(img.image, &view_desc).map_err(|_| "target optimal sampled view")?;
     let descriptor = super::vk::image_export::sampled_descriptor(c, view);
     hal::B::destroy_view(view);
-    super::vk::image_export::optimal_colour_backing(c, img.mem, &descriptor.ok_or("target optimal descriptor")?).ok_or("target optimal backing export")
+    super::vk::image_export::optimal_colour_backing(c, img.mem, &descriptor.ok_or("target optimal descriptor")?, key.width, key.height).ok_or("target optimal backing export")
 }
 
 #[cfg(target_os = "linux")]
