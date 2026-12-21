@@ -344,8 +344,11 @@ impl NativeBackend {
         // DB_RENDER_CONTROL depth/stencil clear, copy or RESUMMARIZE: a depth-metadata pass. With no
         // native depth yet it has nothing to do (run with the bits stripped, title draw 13 with its
         // six leftover colour targets hung the GFX ring).
-        if read(0x28000) & 0x1f != 0 {
-            return Err(format!("{at:#x}: depth metadata pass (DB_RENDER_CONTROL {:#x}; no native depth yet)", read(0x28000) & 0x1f));
+        match depth_pass(read(0x28000)) {
+            DepthPass::Draw => {}
+            // HTILE is off for native depth: rebuilding it has nothing to do.
+            DepthPass::Resummarize => return Ok((Item::Raw(Vec::new()), super::Access { reads: Some(Vec::new()), writes: Some(Vec::new()) })),
+            DepthPass::NeedsHtile(bits) => return Err(format!("{at:#x}: depth metadata pass (DB_RENDER_CONTROL {bits:#x}; no native depth yet)")),
         }
         // (First picture, MAIN 19:5x: no hang above all.) The admission the in-process replace
         // path proved, and its overlay: colour targets at their guest addresses with the guest
@@ -976,6 +979,25 @@ fn target_writes(read: &dyn Fn(u32) -> u32, effective: u32) -> Option<Vec<(u64, 
     Some(w)
 }
 
+#[derive(Debug, PartialEq)]
+enum DepthPass {
+    Draw,
+    /// RESUMMARIZE only: rebuild HTILE from depth.
+    Resummarize,
+    /// Depth/stencil clear (fast, through HTILE) or depth/stencil copy: the DB_RENDER_CONTROL bits.
+    NeedsHtile(u32),
+}
+
+/// What a draw's DB_RENDER_CONTROL asks of the DB (bits 0..4: depth clear, stencil clear,
+/// depth copy, stencil copy, RESUMMARIZE).
+fn depth_pass(db_render_control: u32) -> DepthPass {
+    match db_render_control & 0x1f {
+        0 => DepthPass::Draw,
+        0x10 => DepthPass::Resummarize,
+        bits => DepthPass::NeedsHtile(bits),
+    }
+}
+
 fn depth_target(read: &dyn Fn(u32) -> u32) -> Option<reemit::DepthTarget> {
     let d = depth_regs(read);
     let z_format = d.z_info & 3;
@@ -1010,6 +1032,15 @@ fn depth_regs(read: &dyn Fn(u32) -> u32) -> crate::native_images::attachments::D
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn resummarize_is_a_no_op_without_htile_and_clears_still_need_it() {
+        assert_eq!(depth_pass(0), DepthPass::Draw);
+        assert_eq!(depth_pass(0x10 | 0x100), DepthPass::Resummarize);
+        assert_eq!(depth_pass(0x1), DepthPass::NeedsHtile(1));
+        assert_eq!(depth_pass(0x11), DepthPass::NeedsHtile(0x11));
+        assert_eq!(depth_pass(0x4), DepthPass::NeedsHtile(4));
+    }
 
     #[test]
     fn a_draw_writes_its_exported_targets_and_unknown_with_stream_out() {
