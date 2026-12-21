@@ -12876,7 +12876,7 @@ impl Images {
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         #[cfg(target_os = "linux")]
-        if self.meta_now.get(&key).map(|v| v.0) != Some(meta) {
+        if !self.dcc_extents.is_empty() && self.meta_now.get(&key).map(|v| v.0) != Some(meta) {
             self.dcc_extents.retain(|&(_, owner), _| owner != key);
         }
         self.meta_now.insert(key, (meta, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)));
@@ -14939,7 +14939,7 @@ impl Images {
         }
         #[cfg(target_os = "linux")]
         {
-            if self.meta_now.get(&k).map(|v| v.0) != Some(s.meta) && !self.dcc_extents.is_empty() {
+            if !self.dcc_extents.is_empty() && self.meta_now.get(&k).map(|v| v.0) != Some(s.meta) {
                 self.dcc_extents.retain(|&(_, owner), _| owner != k);
             }
             if let Some(span) = s.meta_extent.filter(|&span| s.meta != 0 && !s.cmask && span != 0 && s.meta.checked_add(span).is_some()) {
