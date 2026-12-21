@@ -953,7 +953,8 @@ fn shadow_state_for(m: &Mirror, timeout: Duration) -> Result<parking_lot::MutexG
 
 fn init_shadow_state(m: &Mirror, mut g: parking_lot::MutexGuard<'static, Option<Shadow>>) -> Result<parking_lot::MutexGuard<'static, Option<Shadow>>, String> {
     if g.is_none() {
-        let q = Queue::new(&m.dev, GFX_QUEUE, Engine::Gfx)?;
+        let id = if m.owns_mappings { GFX_QUEUE } else { backend_amd::engine::GRAPHICS_DIAGNOSTIC_QUEUE };
+        let q = Queue::new(&m.dev, id, Engine::Gfx)?;
         let _ = GFX_HANDLE.set(q.handle());
         let gfx12 = m.dev.info.gfx.is_some_and(|gfx| gfx.is_gfx12());
         *g = Some(Shadow {

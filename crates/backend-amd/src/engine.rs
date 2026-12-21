@@ -77,6 +77,9 @@ mod sh {
 const REENC_VERSION: u32 = 1;
 /// Compute lanes besides the graphics one.
 const COMPUTE_LANES: usize = 8;
+/// The borrowed graphics diagnostic has a ticket namespace outside backend lanes.
+pub const GRAPHICS_DIAGNOSTIC_QUEUE: sync::QueueId = sync::QueueId((MAX_QUEUES - 1) as u8);
+const _: () = assert!(COMPUTE_LANES < GRAPHICS_DIAGNOSTIC_QUEUE.0 as usize);
 const CODE_BLOCK: u64 = 4 << 20;
 /// Tail padding after a placed program (instruction prefetch past the end).
 const CODE_PAD: u64 = 8 << 10;
