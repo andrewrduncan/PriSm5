@@ -1401,6 +1401,28 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
 }
 
 pub fn create_with_mode(kind: char, key: u64, fp: u64, mode: CreateMode, create: impl Fn(Via) -> Result<vk::Pipeline, String>) -> Result<vk::Pipeline, String> {
+    create_pipeline(kind, key, fp, mode, None, create)
+}
+
+#[cfg(unix)]
+pub(super) fn create_with_source_time(
+    kind: char,
+    key: u64,
+    fp: u64,
+    elapsed: &std::cell::Cell<std::time::Duration>,
+    create: impl Fn(Via) -> Result<vk::Pipeline, String>,
+) -> Result<vk::Pipeline, String> {
+    create_pipeline(kind, key, fp, CreateMode::Stored, Some(elapsed), create)
+}
+
+fn create_pipeline(
+    kind: char,
+    key: u64,
+    fp: u64,
+    mode: CreateMode,
+    source_time: Option<&std::cell::Cell<std::time::Duration>>,
+    create: impl Fn(Via) -> Result<vk::Pipeline, String>,
+) -> Result<vk::Pipeline, String> {
     let create = |via: Via<'_>| {
         // (An ask of the driver's own cache, `fail_on_compile`, compiles nothing: its
         // PIPELINE_COMPILE_REQUIRED is no compile failure. Until the 0.1.10 merge's fix every
@@ -1432,7 +1454,11 @@ pub fn create_with_mode(kind: char, key: u64, fp: u64, mode: CreateMode, create:
             if let Err(e) = pending.finish(result.is_ok()) { crate::warn!("{e}"); }
         }
         if source {
-            reuse_record(kind, key, fp, if result.is_ok() { "source" } else { "source_failed" }, t.elapsed().as_secs_f64() * 1000.0);
+            let elapsed = t.elapsed();
+            reuse_record(kind, key, fp, if result.is_ok() { "source" } else { "source_failed" }, elapsed.as_secs_f64() * 1000.0);
+            if result.is_ok() && let Some(source_time) = source_time {
+                source_time.set(elapsed);
+            }
             SOURCE_CALLS.fetch_add(1, Ordering::Relaxed);
             SOURCE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }

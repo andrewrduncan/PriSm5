@@ -8,14 +8,16 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
 const ENGINE: &str = env!("PRISM5_GFX_CONTRACT");
-const MAX_FILES: usize = 32;
-const MAX_DISK: u64 = 64 << 20;
+const MAX_FILES: usize = 128;
+const MAX_DISK: u64 = 256 << 20;
+const MAX_PENDING: usize = 4;
+const MIN_SOURCE: Duration = Duration::from_millis(100);
 const MAX_RECORD: u64 = 12 << 20;
 const MAX_JSON: usize = 48 << 20;
 const MAX_WORDS: usize = 2 << 20;
@@ -61,6 +63,7 @@ struct Record {
     schema: u32,
     translator: String,
     engine: String,
+    source_ns: u64,
     driver: u64,
     cache_uuid: [u8; 16],
     contract: Contract,
@@ -81,11 +84,12 @@ struct Record {
 }
 
 impl Record {
-    fn new(b: &GfxBuild<'_>, contract: Contract, id: super::Identity) -> Self {
+    fn new(b: &GfxBuild<'_>, contract: Contract, id: super::Identity, elapsed: Duration) -> Self {
         Self {
             schema: SCHEMA,
             translator: rdna::SOURCE_HASH.into(),
             engine: ENGINE.into(),
+            source_ns: elapsed.as_nanos() as u64,
             driver: id.driver,
             cache_uuid: id.cache_uuid,
             contract,
@@ -132,13 +136,16 @@ impl Record {
 struct Recorder {
     dir: PathBuf,
     send: mpsc::SyncSender<(PathBuf, Record)>,
-    targets: Option<Vec<u64>>,
     _exclusive: File,
 }
 static RECORDER: OnceLock<Recorder> = OnceLock::new();
-static BUSY: AtomicBool = AtomicBool::new(false);
+static PENDING: AtomicUsize = AtomicUsize::new(0);
 static FULL: AtomicBool = AtomicBool::new(false);
-static BUSY_DROPS: AtomicU32 = AtomicU32::new(0);
+static ELIGIBLE: AtomicU32 = AtomicU32::new(0);
+static SAVED: AtomicU32 = AtomicU32::new(0);
+static EXISTING: AtomicU32 = AtomicU32::new(0);
+static QUEUE_DROPS: AtomicU32 = AtomicU32::new(0);
+static REJECTED: AtomicU32 = AtomicU32::new(0);
 
 fn directory(shaders: &Path) -> Result<PathBuf, String> {
     if !super::ready() {
@@ -166,18 +173,6 @@ pub(crate) fn enable(shaders: &Path) -> Result<(), String> {
     if std::env::var("DS_CAPTURE_GFX_PREBUILD").as_deref() != Ok("1") {
         return Ok(());
     }
-    let targets = std::env::var("DS_CAPTURE_GFX_KEYS").ok().map(|text| {
-        text.split(',').map(|item| {
-            let h = item.trim().strip_prefix('g').ok_or("graphics capture keys require a g prefix")?;
-            if h.len() != 16 {
-                return Err("graphics capture keys require 16 hex digits");
-            }
-            u64::from_str_radix(h, 16).map_err(|_| "invalid graphics capture key")
-        }).collect::<Result<Vec<_>, _>>()
-    }).transpose()?;
-    if targets.as_ref().is_some_and(|keys| keys.len() > MAX_FILES) {
-        return Err("too many graphics capture keys".into());
-    }
     let dir = directory(shaders)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let exclusive = lock_directory(&dir)?;
@@ -187,20 +182,22 @@ pub(crate) fn enable(shaders: &Path) -> Result<(), String> {
         bytes = bytes.saturating_add(path.metadata().map_or(MAX_DISK, |m| m.len()));
         count += 1;
     }
-    if count >= MAX_FILES || bytes >= MAX_DISK {
-        return Ok(());
-    }
-    let (send, receive) = mpsc::sync_channel::<(PathBuf, Record)>(1);
+    FULL.store(count >= MAX_FILES || bytes >= MAX_DISK, Ordering::Relaxed);
+    let (send, receive) = mpsc::sync_channel::<(PathBuf, Record)>(MAX_PENDING);
     std::thread::Builder::new().name("gfx-replay-write".into()).spawn(move || {
         while let Ok((path, record)) = receive.recv() {
             let result = (|| -> Result<(), String> {
-                if count >= MAX_FILES {
-                    return Err("graphics replay file count limit".into());
+                if path.exists() {
+                    EXISTING.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+                if count >= MAX_FILES || bytes >= MAX_DISK {
+                    return Err("graphics replay directory budget".into());
                 }
                 let saved = encode(&record)?;
                 let len = saved.len() as u64;
                 if len > MAX_RECORD || bytes.saturating_add(len) > MAX_DISK {
-                    return Err("graphics replay disk budget".into());
+                    return Err("graphics replay record exceeds remaining disk budget".into());
                 }
                 let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
                 if let Err(e) = std::fs::write(&tmp, &saved).and_then(|_| std::fs::rename(&tmp, &path)) {
@@ -209,55 +206,70 @@ pub(crate) fn enable(shaders: &Path) -> Result<(), String> {
                 }
                 bytes += len;
                 count += 1;
-                crate::info!("graphics replay captured g{:016x}/{:016x}: {len} bytes", record.cache_key, record.contract.fingerprint);
+                SAVED.fetch_add(1, Ordering::Relaxed);
+                crate::info!("graphics replay captured g{:016x}/{:016x}: {len} bytes, source {:.2} ms",
+                    record.cache_key, record.contract.fingerprint, record.source_ns as f64 / 1e6);
                 Ok(())
             })();
-            if result.is_err() || count >= MAX_FILES || bytes >= MAX_DISK {
+            if count >= MAX_FILES || bytes >= MAX_DISK {
                 FULL.store(true, Ordering::Relaxed);
             }
             if let Err(e) = result {
-                crate::warn!("graphics replay capture: {e}");
+                if REJECTED.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::warn!("graphics replay capture: {e}");
+                }
             }
-            BUSY.store(false, Ordering::Release);
+            PENDING.fetch_sub(1, Ordering::AcqRel);
         }
     }).map_err(|e| e.to_string())?;
-    RECORDER.set(Recorder { dir, send, targets, _exclusive: exclusive }).map_err(|_| "graphics replay capture already enabled".into())
+    RECORDER.set(Recorder { dir, send, _exclusive: exclusive }).map_err(|_| "graphics replay capture already enabled".into())
 }
 
-pub(super) fn capture(b: &GfxBuild<'_>, contract: Contract) {
+pub(super) fn enabled() -> bool {
+    RECORDER.get().is_some()
+}
+
+pub(super) fn qualifies(elapsed: Duration) -> bool {
+    elapsed >= MIN_SOURCE
+}
+
+pub(super) fn capture(b: &GfxBuild<'_>, contract: Contract, elapsed: Duration) {
     let Some(recorder) = RECORDER.get() else { return };
-    if FULL.load(Ordering::Relaxed) || b.stages.iter().map(|s| s.spirv.len()).sum::<usize>() > MAX_WORDS {
-        return;
-    }
+    ELIGIBLE.fetch_add(1, Ordering::Relaxed);
     let path = recorder.dir.join(format!("g{:016x}.{:016x}.gfr", b.cache_key, contract.fingerprint));
     if path.exists() {
+        EXISTING.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    if BUSY.swap(true, Ordering::AcqRel) {
-        BUSY_DROPS.fetch_add(1, Ordering::Relaxed);
+    if FULL.load(Ordering::Relaxed) || b.stages.iter().map(|s| s.spirv.len()).sum::<usize>() > MAX_WORDS {
+        REJECTED.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    if recorder.send.try_send((path, Record::new(b, contract, super::identity()))).is_err() {
-        BUSY.store(false, Ordering::Release);
+    // Reserve before copying SPIR-V so queued and in-flight records share one memory bound.
+    if PENDING.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |count| {
+        (count < MAX_PENDING).then_some(count + 1)
+    }).is_err() {
+        QUEUE_DROPS.fetch_add(1, Ordering::Relaxed);
+        return;
     }
-}
-
-pub(super) fn wanted(key: u64, elapsed: Duration) -> bool {
-    RECORDER.get().is_some_and(|recorder| {
-        !FULL.load(Ordering::Relaxed)
-            && recorder.targets.as_ref().map_or(elapsed.as_millis() >= 200, |keys| keys.contains(&key))
-    })
+    if recorder.send.try_send((path, Record::new(b, contract, super::identity(), elapsed))).is_err() {
+        QUEUE_DROPS.fetch_add(1, Ordering::Relaxed);
+        PENDING.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub(crate) fn flush() {
+    if !enabled() {
+        return;
+    }
     let began = Instant::now();
-    while BUSY.load(Ordering::Acquire) && began.elapsed() < Duration::from_secs(2) {
+    while PENDING.load(Ordering::Acquire) != 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
-    if RECORDER.get().is_some() {
-        crate::info!("graphics replay: {} dropped while writer busy; budget exhausted {}; write pending {}",
-            BUSY_DROPS.load(Ordering::Relaxed), FULL.load(Ordering::Relaxed), BUSY.load(Ordering::Acquire));
-    }
+    let pending = PENDING.load(Ordering::Acquire);
+    crate::info!("graphics replay: {} eligible, {} saved, {} already captured, {} queue drops, {} rejected, {pending} pending, disk cap {}",
+        ELIGIBLE.load(Ordering::Relaxed), SAVED.load(Ordering::Relaxed), EXISTING.load(Ordering::Relaxed),
+        QUEUE_DROPS.load(Ordering::Relaxed), REJECTED.load(Ordering::Relaxed), FULL.load(Ordering::Relaxed));
 }
 
 fn files(dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -331,7 +343,7 @@ pub(crate) fn replay(path: &Path) -> Result<bool, String> {
     {
         return Err("graphics replay device or translator profile changed".into());
     }
-    if record.stages.is_empty() || record.stages.len() > 5
+    if !qualifies(Duration::from_nanos(record.source_ns)) || record.stages.is_empty() || record.stages.len() > 5
         || record.stages.iter().any(|stage| stage.spirv.first() != Some(&0x0723_0203))
         || record.stages.iter().map(|stage| stage.spirv.len()).sum::<usize>() > MAX_WORDS
         || record.colors.len() > 8 || record.colors.len() != record.blend.len()
@@ -376,7 +388,7 @@ fn recorded_build_preserves_the_live_identity_and_bound_state() {
         depth_stencil_formats: [0, 0], topology: 3, polygon_mode: 1, depth_clamp: true,
         range_clamp: false, sample_count: 1, vertex_input: [0, 0], dynamic_states: vec![0, 1], blend: Vec::new(),
     };
-    let recorded = Record::new(&b, contract, super::Identity::default());
+    let recorded = Record::new(&b, contract, super::Identity::default(), MIN_SOURCE);
     let bytes = encode(&recorded).unwrap();
     let mut read = decode(&bytes).unwrap();
     read.with_build(|replay| {
@@ -391,6 +403,8 @@ fn recorded_build_preserves_the_live_identity_and_bound_state() {
         assert_eq!(replay.topology_class, b.topology_class);
         assert_eq!((replay.push_mode, replay.fill, replay.depth_clamp), (true, 1, true));
     });
+    assert!(!qualifies(MIN_SOURCE - Duration::from_nanos(1)));
+    assert!(qualifies(Duration::from_nanos(read.source_ns)));
     assert_eq!(read.contract.fingerprint, 0x01cc_21c8_543e_afd1);
     assert_eq!(read.contract.stage_subgroups, [0, 32]);
     assert!(recorded.contract.require_match(b.cache_key, &read.contract).is_ok());

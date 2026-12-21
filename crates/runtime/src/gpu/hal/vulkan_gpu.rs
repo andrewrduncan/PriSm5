@@ -1030,7 +1030,7 @@ fn build_graphics_checked(
                 a.src_alpha_blend_factor.as_raw() as u32, a.dst_alpha_blend_factor.as_raw() as u32,
                 a.alpha_blend_op.as_raw() as u32, a.color_write_mask.as_raw()]).collect(),
         };
-        let create = || crate::gpu::pcache::create_with('g', hkey, fp, |via| {
+        let make = |via: crate::gpu::pcache::Via<'_>| {
             let mut gpci = gpci;
             if via.fail_on_compile {
                 gpci = gpci.flags(gpci.flags | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED);
@@ -1052,17 +1052,20 @@ fn build_graphics_checked(
                 Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) => Err(crate::gpu::pcache::COMPILE_REQUIRED.to_string()),
                 Err((_, e)) => Err(format!("graphics pipeline: {e}")),
             }
-        });
+        };
+        let create = || crate::gpu::pcache::create_with('g', hkey, fp, make);
         #[cfg(unix)]
         let r = if let Some(expected) = expected {
             expected.require_match(hkey, &contract()).and_then(|()| create())
-        } else {
-            let began = std::time::Instant::now();
-            let r = create();
-            if r.is_ok() && super::gfx_replay::wanted(hkey, began.elapsed()) {
-                super::gfx_replay::capture(b, contract());
+        } else if super::gfx_replay::enabled() {
+            let source_time = std::cell::Cell::new(std::time::Duration::ZERO);
+            let result = crate::gpu::pcache::create_with_source_time('g', hkey, fp, &source_time, make);
+            if result.is_ok() && super::gfx_replay::qualifies(source_time.get()) {
+                super::gfx_replay::capture(b, contract(), source_time.get());
             }
-            r
+            result
+        } else {
+            create()
         };
         #[cfg(not(unix))]
         let r = create();
