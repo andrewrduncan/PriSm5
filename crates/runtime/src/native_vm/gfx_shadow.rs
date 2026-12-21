@@ -1103,15 +1103,7 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         let t = submit.map_err(|e| format!("STOP submit: {e:?}"))?;
         sh.code_slots.submitted();
         GFX_SUBMITTED.store(t.seq, std::sync::atomic::Ordering::Release);
-        if !sh.q.wait(t.seq, Duration::from_secs(2)).map_err(|e| format!("STOP wait: {e:?}"))? {
-            return Err(format!("STOP replacement draw did not complete in 2 s ({} indices)", d.count));
-        }
-        if let Some(f) = m.dev.new_fault() {
-            return Err(format!("STOP VM fault {f:?}"));
-        }
-        if sh.label.read_u64(0) != n {
-            return Err("STOP end label missing".into());
-        }
+        // Completion is checked after the handback, as in replace_run (`check_done`).
         let fd = sh.q.handle().export_fd().map_err(|e| format!("STOP queue syncobj: {e}"))?;
         // SAFETY: a fresh descriptor from export_fd.
         Ok((unsafe { OwnedFd::from_raw_fd(fd) }, t.seq))
@@ -1125,7 +1117,14 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         }
     };
     // A lost mapping returns Err with the lease unfinished: its drop loses the device.
-    lease.native_wrote(fd, point).map_err(|e| format!("STOP group handback: {e}"))?;
+    if let Err(e) = lease.native_wrote(fd, point) {
+        std::mem::forget((bufs, sync, sampled, mapping));
+        return Err(format!("STOP group handback: {e}"));
+    }
+    if let Err(e) = check_done(m, sh, point, n, d.count) {
+        std::mem::forget((bufs, sync, sampled, mapping));
+        return Err(e);
+    }
     drop((bufs, sync, sampled, mapping));
     Ok(note)
 }
