@@ -6258,11 +6258,50 @@ impl ComputeMipBinding {
                 || planes.iter().any(|&(base, size)| native_overlap(base, size, other.key.base, other.native_overlap_span())))) {
             return Err("compute mip aliases a cached or reserved image");
         }
+        if compute_mip_auxiliary_overlap(im, mapping, &planes, &raw_aliases) {
+            return Err("compute mip access aliases foreign stencil or metadata");
+        }
         let reservation = lease::Reservation::new(lease::Footprint {
             keys: vec![self.key], images: vec![self.image], planes, metadata: Vec::new(),
         }).ok_or("compute mip image reservation conflict")?;
         Ok(ReservedComputeMip { binding: self, reservation, raw_aliases, cache, _mapping: mapping })
     }
+}
+
+/// These planes live outside `Image::native_overlap_span`. The caller has
+/// expanded both its image and raw ranges to every current physical alias and
+/// holds the mapping and cache guards through receipt publication.
+#[cfg(target_os = "linux")]
+fn compute_mip_auxiliary_overlap(im: &Images, mapping: &crate::mem::MappingRead,
+    planes: &[(u64, u64)], raw: &[(u64, u64)],
+) -> bool {
+    let ranges = || planes.iter().chain(raw).copied();
+    let hit = |base, size| ranges().any(|(a, n)| native_overlap(base, size, a, n));
+    let unknown = |base| ranges().any(|(a, n)| unbounded_metadata_overlap(mapping, base, a, n));
+    im.stencil_of.iter().any(|(&base, &owner)| {
+        im.planes.span(base, owner, true).filter(|&size| size != 0)
+            .map_or_else(|| unknown(base), |size| hit(base, size))
+    }) || im.meta_now.of.iter().map(|(&owner, &(base, _))| (base, owner))
+        .chain(im.meta_of.iter().map(|(&base, &(owner, _))| (base, owner)))
+        .any(|(base, owner)| base != 0 && {
+            im.dcc_extents.get(&(base, owner)).copied().filter(|size| *size != 0 && base.checked_add(*size).is_some())
+                .map_or_else(|| unknown(base), |size| hit(base, size))
+        }) || im.loose_fills.iter().any(|(&base, fill)| hit(base, fill.len))
+}
+
+/// An incomplete metadata footprint cannot qualify a different user's access
+/// in the same contiguous guest mapping. A gap separates the two mapped
+/// ranges. The allocation need not correspond to a single VMA.
+#[cfg(target_os = "linux")]
+fn unbounded_metadata_overlap(mapping: &crate::mem::MappingRead, metadata: u64, base: u64, size: u64) -> bool {
+    if base.saturating_add(size) <= metadata { return false; }
+    let Some(vma) = mapping.find(metadata) else { return true; };
+    let mut end = vma.end();
+    while end <= base {
+        let Some(next) = mapping.starting_at(end) else { return false; };
+        end = next.end();
+    }
+    true
 }
 
 /// Logs each distinct R32 float mip-chain shape (format, extent, levels)
