@@ -90,8 +90,6 @@ struct PsTable {
     user_sgpr: u16,
     host_user: u16,
     slots: usize,
-    /// Host SPI_PS_INPUT_ENA/ADDR for the lifted packed-XY variant.
-    inputs: Option<[u32; 2]>,
     /// (slot, guest T#, written) of each image.
     views: Vec<(usize, [u32; 8], bool)>,
 }
@@ -623,7 +621,6 @@ impl NativeBackend {
         }
         let bindings = gfx12_state::BringupBindings {
             colours, target_mask, shader_mask, exports, instances, index, indirect,
-            ps_inputs: ps.table.as_ref().and_then(|table| table.inputs),
         };
         let (mut ib, label) = gfx12_state::encode_bringup_draw(ctx, draw, backing.rings, &bindings)?;
         ib.wait_mem(ctx.label_va, label, u32::MAX, crate::pm4::Cmp::Equal);
@@ -671,6 +668,7 @@ impl NativeBackend {
             }
         };
         let resources = &resources[..];
+        let gfx12_display_ps = gfx12_access.as_ref().is_some_and(|(_, display)| *display);
         let checked_plan = if gfx12_access.is_some() {
             Some(GraphicsPlan::new(&words, launch).map_err(|e| e.0)?)
         } else {
@@ -808,46 +806,19 @@ impl NativeBackend {
         // shadows for those, converted T#s for the rest (one PRIM_MASK system SGPR).
         let result = match result {
             Err(e) if matches!(stage, GraphicsStage::Pixel)
-                && (e.contains("nontrivial host image layout")
-                    || (host == NativeGfx::Gfx12 && e.contains("is not converted for Gfx12"))) => {
+                && (host == NativeGfx::Gfx11 || (gfx12_display_ps && read(0x286cc) == 2 && read(0x286d0) == 2))
+                && e.contains("nontrivial host image layout") => {
                 let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
                 let written: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
                 let views: Vec<(usize, [u32; 8], bool)> = images.iter().enumerate()
                     .filter_map(|(i, w)| w.map(|w| (i, w, written[i]))).collect();
-                let snapshots = || DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
-                let proof = || rdna::reenc::HostImageTableProof { resources: &is_image, writable_resources: &written, ps_system_sgprs: 1 };
-                let guest_inputs = [read(0x286cc), read(0x286d0)];
-                let packed = if host == NativeGfx::Gfx12 && guest_inputs == [0x302; 2] {
-                    let inputs = rdna::reenc::Gfx12PackedXyInputs {
-                        guest_enable: 0x302, guest_addr: 0x302, host_enable: 0x8002, host_addr: 0x8002,
-                    };
-                    match graphics::prepare_gfx12_packed_xy_host_images_cached(
-                        &self.store, self.bridge, &words, launch, snapshots(), proof(), inputs, read,
-                    ) {
-                        Ok(prepared) => Some(prepared),
-                        Err(error) => {
-                            gfx12_state::warn_bringup(format!("PS packed XY adaptation unavailable: {error}"));
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                let prepared = if let Some(prepared) = packed {
-                    Ok((prepared, Some([0x8002; 2])))
-                } else {
-                    if host == NativeGfx::Gfx12 && guest_inputs != [2; 2] {
-                        gfx12_state::warn_bringup(format!("PS image table using unproved input state {guest_inputs:x?}"));
-                    }
-                    graphics::prepare_host_images_cached(&self.store, self.bridge, self.gfx, &words, launch, snapshots(), proof(), read)
-                        .map(|prepared| (prepared, None))
-                };
-                prepared.map_err(|t| format!("{e}; image table: {t}"))
-                    .and_then(|(p, inputs)| {
+                let snap = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+                let proof = rdna::reenc::HostImageTableProof { resources: &is_image, writable_resources: &written, ps_system_sgprs: 1 };
+                graphics::prepare_host_images_cached(&self.store, self.bridge, self.gfx, &words, launch, snap, proof, read)
+                    .map_err(|t| format!("{e}; image table: {t}"))
+                    .and_then(|p| {
                         let placed = self.place(&p.graphics.program, Access { reads: None, writes: None })?;
-                        let table = PsTable {
-                            user_sgpr: p.table_user_sgpr, host_user: p.host_user_sgprs, slots: p.table_slots, inputs, views,
-                        };
+                        let table = PsTable { user_sgpr: p.table_user_sgpr, host_user: p.host_user_sgprs, slots: p.table_slots, views };
                         Ok(Stage {
                             va: placed.va, vgprs: p.graphics.program.vgprs, bytes: (p.graphics.program.code.len() * 4) as u32,
                             ring: p.graphics.program.attribute_ring, table: Some(table),

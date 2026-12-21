@@ -956,7 +956,6 @@ pub(crate) struct BringupBindings {
     pub instances: u32,
     pub index: Option<(u64, u32, u32)>,
     pub indirect: Option<BringupIndirect>,
-    pub ps_inputs: Option<[u32; 2]>,
 }
 
 pub(crate) struct BringupIndirect {
@@ -1041,9 +1040,6 @@ impl BringupBindings {
         // depth-only draws and draws whose colour storage is quarantined.
         state.set(0x28654, &[self.exports]);
         state.set(0x28850, &[self.target_mask & writable, self.shader_mask]);
-        if let Some(inputs) = self.ps_inputs {
-            state.set(0x2865c, &inputs);
-        }
     }
 }
 
@@ -1218,7 +1214,6 @@ mod tests {
             colours: [None, Some(target), None, None, None, None, None, None],
             target_mask: 0xff, shader_mask: 0xff, exports: 0x44,
             instances: 3, index: Some((0x9000_0000, 8, 2)), indirect: None,
-            ps_inputs: Some([0x8002; 2]),
         };
         let ctx = PreallocatedPieceContext {
             code_va: 0x1000_0000, table_va: 0x2000_0000, ring_va: 0x3000_0000,
@@ -1230,8 +1225,6 @@ mod tests {
         bindings.bind_colours(&mut state);
         assert_eq!(state.regs[&0x28850], 0xf0);
         assert_eq!(state.regs[&0x28854], 0xff);
-        assert_eq!(state.regs[&0x2865c], 0x8002);
-        assert_eq!(state.regs[&0x28660], 0x8002);
         assert_eq!(state.regs[&0x28c60], 0);
         assert_eq!(state.regs[&0x28c84], (target.va >> 8) as u32);
         assert_eq!(state.regs[&0x28c94] & (3 << 26), 0);
