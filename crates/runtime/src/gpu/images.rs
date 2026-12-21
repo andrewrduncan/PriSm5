@@ -7567,11 +7567,10 @@ fn collect_native_piece_locked(
         let plan = collect_native_draw_images(c, im, &NativeColourTargets::Exact(draw.colors), draw.samples, draw.storage,
             draw.depth.map(|depth| depth.request), Some(point), point, repage, false, false, None)?;
         for range in &plan.ranges {
-            if let Some(prior) = ranges.iter_mut().find(|prior| prior.image == range.image) {
-                if prior.levels != range.levels || prior.layers != range.layers {
+            if let Some(prior) = ranges.iter().find(|prior| prior.image == range.image) {
+                if prior.levels != range.levels || prior.layers != range.layers || prior.aspects != range.aspects {
                     return Err("piece has incompatible external image ranges");
                 }
-                prior.aspects |= range.aspects;
             } else {
                 ranges.push(super::vk::image_export::ExternalRange { image: range.image, levels: range.levels,
                     layers: range.layers, aspects: range.aspects });
