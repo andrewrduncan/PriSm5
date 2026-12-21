@@ -34,8 +34,10 @@ use std::time::{Duration, Instant};
 mod host_images;
 pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
 
-/// Classify a descriptor source as CPU-current, with no pending GPU writer or
-/// unsynchronized GPU write. Refuse on doubt; this callback must not wait or make_current.
+/// Classify a guest code or descriptor source as CPU-current, with no pending
+/// GPU writer or unsynchronized GPU write. Refuse on doubt; this callback must
+/// not wait or make_current. Code uses the entire discovered program extent,
+/// descriptor sources use individual dwords.
 pub type DescriptorRead<'a> = dyn FnMut(u64, u64) -> Result<(), String> + 'a;
 
 /// What the backend needs from the process it runs in.
@@ -323,6 +325,17 @@ impl NativeBackend {
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
         let info = plan_for(&self.code, self.host.as_ref(), launch)?;
+        // A code snapshot also comes from guest memory. The host discovers the
+        // extent while reading it; verify that complete extent before using the
+        // analysis or placement. The caller excludes writer/mapping changes
+        // over both the discovery read and this current-only classification.
+        if let Some(classify) = before_read.as_mut() {
+            let size = (info.words.len() as u64).checked_mul(4).ok_or("guest code extent overflows")?;
+            if size == 0 || code_base.checked_add(size).is_none() {
+                return Err("invalid guest code source extent".into());
+            }
+            classify(code_base, size).map_err(|reason| format!("guest code source {code_base:#x}+{size:#x}: {reason}"))?;
+        }
         let plan = info.plan.as_ref().map_err(Clone::clone)?;
         let resources = &plan.resources().resources;
         // Read the current descriptors even when code and rewrite class match.
@@ -533,9 +546,10 @@ impl NativeBackend {
         Ok((id, p.access.clone()))
     }
 
-    /// Composite admission with a callback that verifies each descriptor source is already
-    /// CPU-current before reading it. A rejected source refuses the native dispatch.
-    /// The caller excludes mapping/writer changes throughout the snapshot.
+    /// Composite admission with a callback that verifies each descriptor source
+    /// before reading it and the discovered code source before using it. A
+    /// rejected source refuses native dispatch. The caller excludes mapping and
+    /// writer changes throughout the snapshot, including code discovery.
     pub fn admit_dispatch_identity_with_descriptor_reads(&self, list: &WorkList, index: usize, before_read: &mut DescriptorRead<'_>) -> Result<(u64, Access), String> {
         let (p, _, _, _, _, id) = self.dispatch_program(list, index, &mut Some(before_read))?;
         Ok((id, p.access.clone()))
