@@ -37,7 +37,7 @@ impl VulkanBackend {
         Self { caps: OnceLock::new(), sink: RwLock::new(None), queues: OnceLock::new() }
     }
 
-    fn recording_guard(&self, q: QueueId, ranges: Option<&[(u64, u64)]>) -> Result<Option<RwLockReadGuard<'static, ()>>, ()> {
+    fn recording_guard(&self, q: QueueId, ranges: Option<&[(u64, u64)]>, kind: raw_writes::WaitKind) -> Result<Option<RwLockReadGuard<'static, ()>>, ()> {
         if !native() { return Ok(None); }
         loop {
             let guard = RAW_RECORDERS.read();
@@ -47,7 +47,7 @@ impl VulkanBackend {
             // A recorder must submit its earlier work before deferring,
             // without holding its own lock or the raw publication guard.
             self.queue(q).lock().flush_work_queue();
-            if !raw_writes::wait_recording(&pending) { return Err(()); }
+            if !raw_writes::wait_recording(&pending, kind) { return Err(()); }
         }
     }
 
@@ -217,7 +217,8 @@ impl Backend for VulkanBackend {
         // WorkList alone. Wait before any lookup, with the recorder flushed
         // and its lock released (ARCH-SPEC §15 F14/F18).
         let ranges = if raw_writes::any_pending() { raw_writes::list_ranges(&list) } else { None };
-        let Ok(_recording) = self.recording_guard(q, ranges.as_deref()) else {
+        let kind = if ranges.is_some() { raw_writes::WaitKind::KnownList } else { raw_writes::WaitKind::UnresolvedList };
+        let Ok(_recording) = self.recording_guard(q, ranges.as_deref(), kind) else {
             // Device loss or shutdown: discard without signalling completion
             // items, whose writes did not run (CompletionSink contract).
             return Ticket { queue: q, seq: exec::completed_seq() };
@@ -232,6 +233,7 @@ impl Backend for VulkanBackend {
             let size = if cond.at.wide { 8 } else { 4 };
             if !raw_writes::pending(Some(&[(cond.at.address, size)])).tickets().is_empty() {
                 drop(recording);
+                raw_writes::defer_label();
                 self.queue(q).lock().flush_work_queue();
                 return false;
             }
@@ -250,7 +252,12 @@ impl Backend for VulkanBackend {
     fn make_current(&self, q: QueueId, range: GuestRange, commands: bool) {
         if range.size == 0 || !super::cp::valid(range.start, range.size) { return; }
         let ranges = [(range.start, range.size)];
-        let Ok(_recording) = self.recording_guard(q, Some(&ranges)) else { return; };
+        let kind = if raw_writes::any_pending() && super::homes::any_stale(&ranges) {
+            raw_writes::WaitKind::HomeWriteback
+        } else {
+            raw_writes::WaitKind::MakeCurrent
+        };
+        let Ok(_recording) = self.recording_guard(q, Some(&ranges), kind) else { return; };
         // In mixed mode guest memory, not a Vulkan mirror, is the native
         // segment's address space. Release held dirty words before native
         // reads or partial stores, including FE4 and resident mirrors.
