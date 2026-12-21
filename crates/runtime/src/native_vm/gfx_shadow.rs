@@ -793,12 +793,18 @@ fn build_depth(sh: &Shadow, d: &DrawIn, es: &Program, ps: &Program, targets: &[O
     // RESUMMARIZE_ENABLE rebuilds HTILE, which the native depth image has none of (and the
     // translated path has no counterpart for): dropped.
     let clear_bits = if d.depth_clear.is_some() { 3 } else { 0 } | if d.depth_target.is_some() { 0x10 } else { 0 };
-    let (mut s, report) = State::from_guest(d.regs.iter().map(|&(a, v)| if a == 0x28000 { (a, v & !clear_bits) } else { (a, v) }));
-    report.admit(&s)?;
+    let t0 = Instant::now();
+    let guest: Vec<(u32, u32)> = d.regs.iter().map(|&(a, v)| if a == 0x28000 { (a, v & !clear_bits) } else { (a, v) }).collect();
+    let mut s = {
+        static CACHE: Mutex<Option<reemit::StateCache>> = Mutex::new(None);
+        CACHE.lock().get_or_insert_with(Default::default).convert(&guest)?
+    };
+    let t1 = Instant::now();
     s.overlay(es, ps, targets);
     if let Some(t) = depth {
         s.depth(t);
     }
+    let t2 = Instant::now();
     let mut ib = Ib::new(false);
     reemit::clear_state(&mut ib);
     preamble_gfx11(&mut ib, sh.code.va, sh.ring.va);
@@ -806,13 +812,29 @@ fn build_depth(sh: &Shadow, d: &DrawIn, es: &Program, ps: &Program, targets: &[O
         instruction: sh.code_slots.instruction_invalidate(),
         ..backend_amd::pm4::CacheInvalidate::CONSERVATIVE
     });
+    let t3 = Instant::now();
     s.emit(&mut ib);
     match d.index {
         Some((va, size, max)) => ib.draw_indexed(va, max, d.count, size, d.instances.max(1)),
         None => ib.draw_auto(d.count, d.instances.max(1)),
     }
     ib.flush_cb();
+    note_build([t1 - t0, t2 - t1, t3 - t2, t3.elapsed()]);
     Ok(ib)
+}
+
+fn note_build(parts: [Duration; 4]) {
+    static SUM: Mutex<([Duration; 4], u64)> = Mutex::new(([Duration::ZERO; 4], 0));
+    let mut g = SUM.lock();
+    for (a, b) in g.0.iter_mut().zip(parts) {
+        *a += b;
+    }
+    g.1 += 1;
+    if g.1 % 4096 == 0 {
+        let n = g.1 as f64;
+        let ms = |d: Duration| d.as_secs_f64() * 1e3 / n;
+        crate::info!("native gfx build over {}: convert and admit {:.3} ms, overlay {:.3} ms, preamble {:.3} ms, emit and draw {:.3} ms", g.1, ms(g.0[0]), ms(g.0[1]), ms(g.0[2]), ms(g.0[3]));
+    }
 }
 
 /// Programs placed and their user data: (ES, PS) for the overlay.

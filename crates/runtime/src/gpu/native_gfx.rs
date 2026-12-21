@@ -68,6 +68,9 @@ struct Census {
     last_flip: u64,
     /// (stage, code address, rsrc1, rsrc2, descriptor words hash) -> verdict (None: prepared).
     programs: HashMap<(u8, u64, u32, u32, u64), Option<String>>,
+    /// Plain preparations that succeeded, by code, launch and descriptor class: a draw whose
+    /// descriptors differ only in what the class leaves out (addresses, sizes) prepares alike.
+    class_ok: std::collections::HashSet<(u8, u64, u32, u32, u8, Vec<u32>)>,
     /// Guest code address -> code words (once read).
     code: HashMap<u64, std::sync::Arc<Vec<u32>>>,
     /// (stage, code address, rsrc1, rsrc2, wave) -> the plan's resources (kind, dword
@@ -189,6 +192,7 @@ impl Census {
                 Ok((std::sync::Arc::new(resources.iter().map(|r| (r.kind, r.dwords.clone())).collect()), color_only, host_ok, std::sync::Arc::new(host_why), std::sync::Arc::new((writable, resources.iter().map(|r| (r.kind == ResKind::Global).then_some(r.extent)).collect()))))
             })
             .clone()?;
+        let loop_t0 = std::time::Instant::now();
         let writable = &res_info.0;
         let mut globals: Vec<(u64, u64)> = Vec::new();
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
@@ -233,18 +237,39 @@ impl Census {
             return Err("global base address unresolved".into());
         }
         let key = (stage as u8, code_base, rsrc1, rsrc2, std::hash::Hasher::finish(&h));
+        LOOP_NS.fetch_add(loop_t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        LOOP_RES.fetch_add(resources.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let host = self.host_tables.contains(&key);
         let input = || StageIn { words: words.clone(), launch, user: user.clone(), buffers: buffers.clone(), samplers: samplers.clone(), images: images.clone(), color_only: color_only || host, host_images: host, writable: if host { writable.to_vec() } else { Vec::new() }, globals: globals.clone() };
         if let Some(v) = self.programs.get(&key) {
             return v.clone().map_or_else(|| Ok(input()), Err);
         }
+        let miss_t0 = std::time::Instant::now();
+        MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let plan = GraphicsPlan::new(&words, launch).map_err(|e| e.0)?;
+        MISS_NS.fetch_add(miss_t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let class = reenc::graphics_descriptor_class(&plan, &DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() })
+            .ok()
+            .map(|c| (stage as u8, code_base, rsrc1, rsrc2, wave, c));
+        if class.as_ref().is_some_and(|c| self.class_ok.contains(c)) {
+            if self.programs.len() >= 1 << 16 {
+                self.programs.clear();
+            }
+            self.programs.insert(key, None);
+            return Ok(input());
+        }
         if self.new_this_flip >= 64 {
             return Err("pending".into());
         }
         self.new_this_flip += 1;
-        let plan = GraphicsPlan::new(&words, launch).map_err(|e| e.0)?;
         let snapshots = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
         let mut v = reenc::prepare_graphics(&plan, Descriptors::Guest(snapshots)).err().map(|e| e.0);
+        if let (None, Some(c)) = (&v, class) {
+            if self.class_ok.len() >= 1 << 14 {
+                self.class_ok.clear();
+            }
+            self.class_ok.insert(c);
+        }
         // Replace mode: a pixel program refused for its images' host layout, with read-only
         // fixed descriptors and no scratch (one PS system SGPR, the primitive mask), takes the
         // host image table instead.
@@ -354,6 +379,7 @@ pub fn draw(cp: &(impl GfxRegs + ?Sized), args: Option<&super::exec::DrawArgs>) 
         }
         return None;
     }
+    let census_t0 = std::time::Instant::now();
     let mut words: Vec<(u32, u32)> = Vec::with_capacity(512);
     for (space, base, n) in [(Space::Ctx, 0x28000u32, 0x2000usize), (Space::Sh, 0xB000, 0x400), (Space::Uc, 0x30000, 0x4000)] {
         for (i, &v) in cp.regs_written(space, n).iter().enumerate() {
@@ -362,13 +388,22 @@ pub fn draw(cp: &(impl GfxRegs + ?Sized), args: Option<&super::exec::DrawArgs>) 
             }
         }
     }
+    // The verdict key: registers whose value (and presence) admission ignores (per-draw user
+    // data, addresses copied as-is) are left out, so draws differing only there share a verdict.
+    let ignored = admission_ignored();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&words, &mut h);
+    for &(a, v) in &words {
+        if !ignored.get(((a - 0xB000) / 4) as usize).copied().unwrap_or(false) {
+            std::hash::Hash::hash(&(a, v), &mut h);
+        }
+    }
     let key = std::hash::Hasher::finish(&h);
+    let census_t1 = std::time::Instant::now();
     let verdict = c
         .verdicts
         .entry(key)
         .or_insert_with(|| {
+            VERDICT_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (s, r) = State::from_guest(words.iter().copied());
             r.admit(&s).err()
         })
@@ -391,6 +426,7 @@ pub fn draw(cp: &(impl GfxRegs + ?Sized), args: Option<&super::exec::DrawArgs>) 
     let ps_wave = if ctx(0x286D8) & 1 << 15 != 0 { 32 } else { 64 };
     let es = c.program(cp, GraphicsStage::Primitive, 0xC8, 0x8A, 0x8C, gs_wave);
     let ps = c.program(cp, GraphicsStage::Pixel, 0x08, 0x0A, 0x0C, ps_wave);
+    census_profile(census_t1 - census_t0, census_t1.elapsed(), words.len());
     let mut pending = false;
     for (name, r) in [("es", &es), ("ps", &ps)] {
         if let Err(why) = r {
@@ -742,4 +778,30 @@ pub fn submit_piece(draws: &[PreparedDraw], point: u64) -> Result<gpu_backend::T
     PIECE_HANDBACKS.lock().push(handback);
     drop(mapping);
     Ok(ticket)
+}
+
+/// Census split (logged every 4096 draws): register gather and hash, then state verdict and programs.
+/// `reemit::admission_ignores` for byte addresses 0xB000..0x40000, indexed by (addr - 0xB000) / 4.
+fn admission_ignored() -> &'static [bool] {
+    static T: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
+    T.get_or_init(|| (0..(0x40000 - 0xB000) / 4).map(|i| backend_amd::pm4::reemit::admission_ignores(0xB000 + 4 * i)).collect())
+}
+
+static VERDICT_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MISS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOOP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOOP_RES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn census_profile(gather: std::time::Duration, rest: std::time::Duration, words: usize) {
+    static SUM: parking_lot::Mutex<(std::time::Duration, std::time::Duration, u64, u64)> = parking_lot::Mutex::new((std::time::Duration::ZERO, std::time::Duration::ZERO, 0, 0));
+    let mut g = SUM.lock();
+    g.0 += gather;
+    g.1 += rest;
+    g.2 += 1;
+    g.3 += words as u64;
+    if g.2 % 4096 == 0 {
+        let n = g.2 as f64;
+        crate::info!("native gfx census over {} draws: gather and hash {:.3} ms ({:.0} words), verdict and programs {:.3} ms, of which descriptor reads {:.3} ms ({:.1} resources); verdict misses {}, program key misses {} (plan {:.3} ms each)", g.2, g.0.as_secs_f64() * 1e3 / n, g.3 as f64 / n, g.1.as_secs_f64() * 1e3 / n, LOOP_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / n, LOOP_RES.load(std::sync::atomic::Ordering::Relaxed) as f64 / n, VERDICT_MISSES.load(std::sync::atomic::Ordering::Relaxed), MISSES.load(std::sync::atomic::Ordering::Relaxed), MISS_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / MISSES.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64);
+    }
 }

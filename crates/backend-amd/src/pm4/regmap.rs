@@ -33,6 +33,11 @@ pub fn lookup_gfx12(addr: u32) -> Option<Map> {
     lookup_table(gfx12::MAP, addr)
 }
 
+/// The GFX11.5 table: every known guest register and its mapping.
+pub fn table() -> &'static [(u32, Map)] {
+    gfx115::MAP
+}
+
 fn lookup_table(table: &[(u32, Map)], addr: u32) -> Option<Map> {
     table.binary_search_by_key(&addr, |&(a, _)| a).ok().map(|i| table[i].1)
 }
