@@ -5662,7 +5662,7 @@ fn native_sample_current(img: &Image) -> bool {
 #[cfg(target_os = "linux")]
 fn native_rgba16f_four_mip_storage_chain(img: &Image) -> bool {
     super::vk::try_ctx().is_some_and(|c| c.gfx11_image_export) && img.gpu_written && img.source.is_none()
-        && img.key.format == hal::Format::R16G16B16A16_SFLOAT
+        && !img.unsequenced_write && img.key.format == hal::Format::R16G16B16A16_SFLOAT
         && (img.key.width, img.key.height, img.key.layers, img.key.levels, img.key.ty3d, img.key.cube) == (1280, 720, 1, 4, false, false)
         && img.mip_gens.len() == 4 && img.mip_gens.iter().all(|&generation| generation != 0)
         && img.mip_gens.iter().max() == Some(&img.write_gen)
@@ -18359,6 +18359,11 @@ mod export_lease_tests {
             img.write_gen += 1;
             assert!(!native_sample_current(img));
             img.write_gen = saved;
+            let saved = img.unsequenced_write;
+            img.unsequenced_write = true;
+            assert!(!native_rgba16f_four_mip_storage_chain(img));
+            assert!(!native_sample_current(img));
+            img.unsequenced_write = saved;
         });
         let sample = prepare_native_sample_why(&t, None).unwrap();
         let lease = unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.unwrap();
