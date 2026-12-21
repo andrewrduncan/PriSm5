@@ -290,6 +290,7 @@ pub fn repeat_ends_line() -> String {
 struct StageCacheRegs {
     id: u64,
     epochs: [u64; 2],
+    perdraw: bool,
     masks: &'static super::shaders::DrawStageRegMasks,
 }
 
@@ -298,10 +299,12 @@ impl StageCacheRegs {
     fn new() -> Option<Self> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        ON.get_or_init(|| std::env::var("DS_DRAW_CACHE").ok().as_deref() == Some("1"))
+        let perdraw = super::shaders::gpu_perdraw();
+        (*ON.get_or_init(|| std::env::var("DS_DRAW_CACHE").ok().as_deref() == Some("1")) || perdraw)
             .then(|| Self {
                 id: NEXT.fetch_add(1, Ordering::Relaxed),
                 epochs: [0; 2],
+                perdraw,
                 masks: super::shaders::DrawStageRegMasks::get(),
             })
     }
@@ -7323,7 +7326,15 @@ impl Cp {
             }
             #[cfg(gpu_metal)]
             if let Some(s) = self.stage_cache.as_mut().filter(|_| v[index as usize] != value) {
-                let stages = s.masks.mask(space, index);
+                let mut stages = s.masks.mask(space, index);
+                if s.perdraw && space == Space::Sh {
+                    for kind in [super::shaders::StageKind::Vertex, super::shaders::StageKind::Pixel] {
+                        let base = super::shaders::draw_user_base(kind);
+                        if (base..base + 32).contains(&index) {
+                            stages &= !(1 << kind as u8);
+                        }
+                    }
+                }
                 s.epochs[0] += u64::from(stages & 1);
                 s.epochs[1] += u64::from(stages >> 1);
             }

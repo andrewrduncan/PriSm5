@@ -204,7 +204,7 @@ struct StageCacheKey {
 #[derive(Default)]
 pub(super) struct DrawStageCache {
     last_key: Option<StageCacheKey>,
-    prepared: Option<(StageCacheKey, Prepared)>,
+    prepared: Option<(StageCacheKey, Prepared, Option<shaders::DrawPayload>)>,
     pub(super) images: DrawImageCache,
 }
 
@@ -296,11 +296,20 @@ impl DrawStageCache {
             CACHE_PREP[kind as usize][0].fetch_add(1, Ordering::Relaxed);
         }
         let repeated = self.last_key.replace(key) == Some(key);
-        if let Some((_, p)) = self.prepared.as_ref().filter(|(old, p)| {
-            *old == key
-                && p.map_gen == crate::mem::MAP_GEN.load(Ordering::Acquire)
-                && shaders::depth_views_hold(p)
-                && shaders::draw_words_unchanged(p)
+        let perdraw = shaders::gpu_perdraw();
+        let user = || {
+            let base = shaders::draw_user_base(kind);
+            let words: [u32; 32] = std::array::from_fn(|i| cp.reg(Space::Sh, base + i as u32));
+            shaders::UserData::new(&words)
+        };
+        if let Some(p) = self.prepared.as_ref().and_then(|(old, p, payload)| {
+            if *old != key || p.map_gen != crate::mem::MAP_GEN.load(Ordering::Acquire) || !shaders::depth_views_hold(p) {
+                return None;
+            }
+            if let Some(payload) = payload {
+                return payload.refresh(p, user());
+            }
+            ((!perdraw || p.user == user()) && shaders::draw_words_unchanged(p)).then(|| p.clone())
         }) {
             if profile {
                 CACHE_PREP[kind as usize][1].fetch_add(1, Ordering::Relaxed);
@@ -310,7 +319,7 @@ impl DrawStageCache {
                     crate::gpu::lodstats::note(&t.raw);
                 }
             }
-            return Ok(p.clone());
+            return Ok(p);
         }
         self.prepared = None;
         self.images.clear();
@@ -330,13 +339,14 @@ impl DrawStageCache {
             && shaders::cacheable_draw_program(&p)
             && shaders::draw_cache_gens(if kind == shaders::StageKind::Vertex { p.addr } else { shaders::ngg_addr(cp) }) == Some(key.generations)
         {
-            self.prepared = Some((key, p.clone()));
+            let payload = perdraw.then(|| shaders::DrawPayload::new(&p)).flatten();
+            self.prepared = Some((key, p.clone(), payload));
         }
         Ok(p)
     }
 
     fn matches(&self, p: &Prepared) -> bool {
-        self.prepared.as_ref().is_some_and(|(_, cached)| std::sync::Arc::ptr_eq(&cached.found, &p.found))
+        self.prepared.as_ref().is_some_and(|(_, cached, _)| std::sync::Arc::ptr_eq(&cached.found, &p.found))
     }
 
     fn clear(&mut self) {
@@ -3588,6 +3598,7 @@ impl Exec {
         #[cfg(gpu_metal)]
         let stage_keys = cp.draw_stage_keys().filter(|_| {
             !batched && !memo && !fg_composite && !super::super::fe2::on()
+                && (!shaders::gpu_perdraw() || base_slot.is_none())
                 && super::super::tune::buffer_delta() != 2 && !self.held && !super::super::replay::replaying()
         }).and_then(|keys| shaders::draw_cache_gens(vs_addr).map(|generations| (keys, generations))).map(|(keys, generations)| {
             [

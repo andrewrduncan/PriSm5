@@ -2156,6 +2156,22 @@ impl DrawStageRegMasks {
     }
 }
 
+/// The SH user words used by each draw stage.
+#[cfg(gpu_metal)]
+pub(super) fn draw_user_base(kind: StageKind) -> u32 {
+    match kind {
+        StageKind::Vertex => GS_USER_DATA,
+        StageKind::Pixel => PS_USER_DATA,
+        StageKind::Compute => unreachable!("compute has no draw stage cache"),
+    }
+}
+
+#[cfg(gpu_metal)]
+pub(super) fn gpu_perdraw() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_GPU_PERDRAW").ok().as_deref() == Some("1"))
+}
+
 /// Read live register values and disqualify a preparation if it uses a register
 /// outside the list tracked by the command processor.
 #[cfg(gpu_metal)]
@@ -2297,6 +2313,137 @@ pub fn words_unchanged(p: &Prepared) -> bool {
 #[cfg(gpu_metal)]
 pub(super) fn draw_words_unchanged(p: &Prepared) -> bool {
     super::forward::validate_unforwarded(&p.reads, || compare_words(p, false))
+}
+
+/// Which user words affect CPU resolution, and which scalar reads at the
+/// end of preparation can be refreshed independently into the draw's upload.
+#[cfg(gpu_metal)]
+pub(super) struct DrawPayload {
+    cpu_user: u32,
+    first_load: usize,
+    prefix_words: usize,
+    ranges: Vec<(u64, u64)>,
+}
+
+#[cfg(gpu_metal)]
+impl DrawPayload {
+    pub(super) fn new(p: &Prepared) -> Option<Self> {
+        fn ptr(p: &Ptr) -> u32 {
+            let bit = |k: u16| 1u32.checked_shl(k as u32).unwrap_or(0);
+            match p {
+                Ptr::User(k) => bit(*k) | bit(*k + 1),
+                Ptr::Pair(lo, hi, _) => bit(*lo) | bit(*hi),
+                Ptr::Mem(p, _) | Ptr::Base(p, _) => ptr(p),
+                Ptr::Pc(_) => 0,
+            }
+        }
+
+        let plan = &p.tr.plan;
+        if p.tr.spec.batched || p.tr.spec.gpu_loads != 0 || !plan.calls.is_empty() {
+            return None;
+        }
+        let mut cpu_user = 0;
+        for r in &plan.resources {
+            // Table selection, open lengths and inferred descriptors can
+            // inspect more than their immediate provenance.
+            if r.runtime || r.open || r.picked || r.written {
+                return None;
+            }
+            for w in &r.dwords {
+                cpu_user |= match w {
+                    Prov::Const(_) => 0,
+                    Prov::User(k) => 1u32.checked_shl(*k as u32).unwrap_or(0),
+                    Prov::Mem(p, _) | Prov::PtrLo(p, _) | Prov::PtrHi(p, _) => ptr(p),
+                    _ => return None,
+                };
+            }
+        }
+        if p.resources.iter().any(|r| matches!(r, Resolved::Buffer(v) if count_in_doubt(v))) {
+            return None;
+        }
+        let first_load = plan.loads.iter().enumerate().rposition(|(i, load)| {
+            !plan.load_data.get(i).copied().unwrap_or(false)
+                || !matches!(load.ptr, Ptr::User(_) | Ptr::Pair(..) | Ptr::Pc(_))
+        }).map_or(0, |i| i + 1);
+        for l in &plan.loads[..first_load] {
+            cpu_user |= ptr(&l.ptr);
+        }
+
+        let suffix = &plan.loads[first_load..];
+        let suffix_words = suffix.iter().map(|l| l.dwords as usize).sum::<usize>();
+        let prefix_words = p.words.len().checked_sub(suffix_words)?;
+        if !suffix.is_empty() {
+            let data = p.data_loads.get(p.data_loads.len().checked_sub(suffix.len())?..)?;
+            let first_slot = translate::SGPR_DATA_USER + plan.loads[..first_load].iter().map(|l| l.dwords).sum::<u32>();
+            if data[0].word as usize != prefix_words || data[0].sgpr != first_slot {
+                return None;
+            }
+        }
+        let mut remaining = prefix_words as u64 * 4;
+        let ranges = p.reads.iter().map_while(|&(a, n)| {
+            let take = n.min(remaining);
+            remaining -= take;
+            (take > 0).then_some((a, take))
+        }).collect();
+        Some(Self { cpu_user, first_load, prefix_words, ranges })
+    }
+
+    pub(super) fn refresh(&self, old: &Prepared, user: UserData) -> Option<Prepared> {
+        if old.user.len() != user.len() || old.user.iter().zip(user.iter()).enumerate()
+            .any(|(i, (a, b))| a != b && self.cpu_user & (1 << i) != 0) {
+            return None;
+        }
+        if !super::forward::validate_unforwarded(&self.ranges, || {
+            let mut offset = 0;
+            self.ranges.iter().all(|&(addr, bytes)| {
+                let n = (bytes / 4) as usize;
+                let words = &old.words[offset..offset + n];
+                offset += n;
+                words.iter().enumerate().all(|(i, &want)| {
+                    // The cache checks the mapping generation before calling.
+                    unsafe { std::ptr::read_volatile((addr + 4 * i as u64) as *const u32) == want }
+                })
+            })
+        }) {
+            return None;
+        }
+        let mut p = old.clone();
+        p.user = user;
+        p.sgpr_data[..user.len()].copy_from_slice(&user);
+        let loads = &old.tr.plan.loads[self.first_load..];
+        if loads.is_empty() {
+            return Some(p);
+        }
+
+        // Build exactly the read list a fresh preparation would use, so the
+        // regular post-preparation GPU-write checks still cover these bytes.
+        let first_data = old.data_loads.len() - loads.len();
+        let mut rd = Reader::new(old.addr);
+        rd.load_spans();
+        rd.reads.extend_from_slice(&self.ranges);
+        rd.words.extend_from_slice(&old.words[..self.prefix_words]);
+        let mut data_loads = pool::loads(old.data_loads.len());
+        data_loads.extend_from_slice(&old.data_loads[..first_data]);
+        for (l, saved) in loads.iter().zip(&old.data_loads[first_data..]) {
+            let addr = rd.ptr(&l.ptr, &user)?.checked_add(l.offset as u64)?;
+            let word = rd.words.len() as u32;
+            let start = saved.sgpr as usize;
+            if !rd.read_into(addr, &mut p.sgpr_data[start..start + l.dwords as usize]) {
+                return None;
+            }
+            data_loads.push(DataLoad { addr, word, ..*saved });
+        }
+        if !super::forward::validate_unforwarded(&rd.reads, || true) {
+            return None;
+        }
+        rd.save_spans();
+        let Reader { reads, words, unread, .. } = rd;
+        p.found = Arc::new(Found {
+            insts: old.insts.clone(), tr: old.tr.clone(), resources: old.resources.clone(),
+            res_addrs: old.res_addrs.clone(), reads, words, unread, data_loads,
+        });
+        Some(p)
+    }
 }
 
 fn compare_words(p: &Prepared, forward: bool) -> bool {
