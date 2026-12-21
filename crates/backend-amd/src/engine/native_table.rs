@@ -35,28 +35,184 @@ pub(super) struct TableState {
     generation: u64,
     /// Written shadows whose lists retired, written back at the next flip (by guest base).
     dirty: HashMap<u64, Arc<NativeImage>>,
+    /// What the host CPU or a kernel wrote, for the DCC strip guard.
+    host_written: Spans,
     /// Counts and microseconds: (dispatches, hashes, hash µs, uploads, upload µs, upload bytes,
     /// write-backs, write-back µs, new tables).
     pub(super) stats: [u64; 10],
 }
 
 /// The PS5 GPU's pipes (log2) for XOR swizzle modes: what the Vulkan path assumes too.
-const GUEST_PIPES_LOG2: u32 = 4;
+pub(super) const GUEST_PIPES_LOG2: u32 = 4;
 
 /// Shadow memory for one flip's images (GTT).
 const POOL_BYTES: u64 = 3 << 30;
 
-/// A fast content hash (8 bytes a step) for change detection.
+/// A fast content hash for change detection: four independent lanes of 8 bytes, and surfaces
+/// over 4 MiB hashed in 1 MiB pieces on several threads (the pieces' hashes combined in order).
 pub(crate) fn fast_hash(bytes: &[u8]) -> u64 {
-    let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ bytes.len() as u64;
-    let mut chunks = bytes.chunks_exact(8);
-    for c in &mut chunks {
-        h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).rotate_left(29).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    const PIECE: usize = 1 << 20;
+    if bytes.len() <= 4 * PIECE {
+        return lanes_hash(bytes);
     }
-    for &b in chunks.remainder() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    let pieces: Vec<&[u8]> = bytes.chunks(PIECE).collect();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    let per = pieces.len().div_ceil(threads);
+    let mut hashes = vec![0u64; pieces.len()];
+    std::thread::scope(|scope| {
+        for (out, group) in hashes.chunks_mut(per).zip(pieces.chunks(per)) {
+            scope.spawn(move || {
+                for (h, piece) in out.iter_mut().zip(group) {
+                    *h = lanes_hash(piece);
+                }
+            });
+        }
+    });
+    hashes.iter().fold(bytes.len() as u64, |acc, &h| (acc ^ h).rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+fn lanes_hash(bytes: &[u8]) -> u64 {
+    const K: u64 = 0xbf58_476d_1ce4_e5b9;
+    let mut h = [0x9e37_79b9_7f4a_7c15u64 ^ bytes.len() as u64, 0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b];
+    let mut blocks = bytes.chunks_exact(32);
+    for c in &mut blocks {
+        for (lane, h) in h.iter_mut().enumerate() {
+            let w = u64::from_le_bytes(c[lane * 8..lane * 8 + 8].try_into().unwrap());
+            *h = (*h ^ w).rotate_left(29).wrapping_mul(K);
+        }
     }
-    h
+    let mut out = h[0] ^ h[1].rotate_left(16) ^ h[2].rotate_left(32) ^ h[3].rotate_left(48);
+    for &b in blocks.remainder() {
+        out = (out ^ u64::from(b)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    out.wrapping_mul(K) ^ (out >> 31)
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::fast_hash;
+
+    #[test]
+    fn hash_sees_one_changed_byte_anywhere() {
+        for len in [0usize, 7, 32, 100, 4 << 20, (9 << 20) + 13] {
+            let mut bytes: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+            let h = fast_hash(&bytes);
+            assert_eq!(h, fast_hash(&bytes));
+            for at in [0, len / 2, len.saturating_sub(1)] {
+                if len == 0 { continue }
+                bytes[at] ^= 1;
+                assert_ne!(h, fast_hash(&bytes), "len {len} at {at}");
+                bytes[at] ^= 1;
+            }
+        }
+    }
+}
+
+/// Byte ranges as sorted disjoint spans, at most `Spans::CAP` of them: past that the two
+/// closest spans merge, so the set only grows (an absent byte stays a proof it was not added).
+#[derive(Default)]
+pub(crate) struct Spans(Vec<(u64, u64)>);
+
+impl Spans {
+    const CAP: usize = 4096;
+
+    pub(crate) fn insert(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let v = &mut self.0;
+        let i = v.partition_point(|s| s.1 < start);
+        let mut j = i;
+        let (mut s, mut e) = (start, end);
+        while j < v.len() && v[j].0 <= end {
+            s = s.min(v[j].0);
+            e = e.max(v[j].1);
+            j += 1;
+        }
+        v.splice(i..j, [(s, e)]);
+        while v.len() > Self::CAP {
+            let k = (0..v.len() - 1).min_by_key(|&k| v[k + 1].0 - v[k].1).unwrap();
+            v[k].1 = v[k + 1].1;
+            v.remove(k + 1);
+        }
+    }
+
+    pub(crate) fn overlaps(&self, start: u64, end: u64) -> bool {
+        let i = self.0.partition_point(|s| s.1 <= start);
+        self.0.get(i).is_some_and(|s| s.0 < end)
+    }
+}
+
+/// `write` over `guest`, with the bytes `keep` as they were before it.
+pub(crate) fn write_back_around(guest: &mut [u8], keep: std::ops::Range<usize>, write: impl FnOnce(&mut [u8])) {
+    let saved = guest[keep.clone()].to_vec();
+    write(guest);
+    guest[keep].copy_from_slice(&saved);
+}
+
+#[cfg(test)]
+mod spans_tests {
+    use super::{write_back_around, Spans};
+
+    #[test]
+    fn spans_see_later_pages_and_stay_supersets_past_the_cap() {
+        let mut s = Spans::default();
+        s.insert(0x10_0000 + 5 * 4096, 0x10_0000 + 5 * 4096 + 8);
+        // A metadata range starting pages earlier sees a write in a later page.
+        assert!(s.overlaps(0x10_0000, 0x10_0000 + 64 * 4096));
+        assert!(!s.overlaps(0x10_0000, 0x10_0000 + 5 * 4096));
+        assert!(!s.overlaps(0x10_0000 + 5 * 4096 + 8, 0x20_0000));
+        // Merging neighbours.
+        s.insert(0x10_0000 + 5 * 4096 + 8, 0x10_0000 + 6 * 4096);
+        assert_eq!(s.0.len(), 1);
+        // Saturation: every inserted span is still covered.
+        let mut s = Spans::default();
+        let spans: Vec<(u64, u64)> = (0..3 * Spans::CAP as u64).map(|i| (i * 1000 + (i * 7919 % 300), i * 1000 + 400 + (i * 7919 % 300))).collect();
+        for &(a, b) in &spans {
+            s.insert(a, b);
+        }
+        assert!(s.0.len() <= Spans::CAP);
+        for &(a, b) in &spans {
+            assert!(s.overlaps(a, b) && s.overlaps(b - 1, b) && s.overlaps(a, a + 1));
+        }
+        assert!(s.0.windows(2).all(|w| w[0].1 < w[1].0));
+    }
+
+    #[test]
+    fn write_back_keeps_the_hosts_newer_bytes() {
+        // Guest: the host just wrote bytes 4..8 (0xee). The shadow holds GPU-newer bytes (0x55)
+        // for the whole range: after the write-back, the host's bytes stay and the rest is the
+        // shadow's.
+        let mut guest = vec![0u8; 16];
+        guest[4..8].fill(0xee);
+        write_back_around(&mut guest, 4..8, |g| g.fill(0x55));
+        assert_eq!(&guest[..4], &[0x55; 4]);
+        assert_eq!(&guest[4..8], &[0xee; 4]);
+        assert_eq!(&guest[8..], &[0x55; 8]);
+    }
+}
+
+/// The shadow's identity: the guest view with its window fields cleared (mip window, base array
+/// layer, MIN_LOD), so every view of one surface (a mip-chain pass's per-level views) shares
+/// one shadow and its writes; `view_descriptor` puts the window back.
+fn storage_key(mut words: [u32; 8]) -> [u32; 8] {
+    words[1] &= !(0xfff << 8);
+    words[3] &= !0x000f_f000;
+    words[4] &= !(0x1fff << 16);
+    words
+}
+
+/// The shadow's gfx11 descriptor narrowed to the guest view `words` (as LinearImagePlan's own
+/// view fields: mip window, array window, MIN_LOD).
+fn view_descriptor(mut d: [u32; 8], words: &[u32; 8]) -> [u32; 8] {
+    d[3] = (d[3] & !0x000f_f000) | (words[3] & 0x000f_f000);
+    if matches!(d[3] >> 28, 11 | 13) {
+        d[4] = words[4] & 0x1fff_1fff;
+    }
+    let min_lod = (words[1] >> 8) & 4095;
+    d[5] = (d[5] & !(31 << 27)) | (min_lod & 31) << 27;
+    d[6] = (d[6] & !0x3ff) | min_lod >> 5;
+    d
 }
 
 fn hash_words<'a>(words: impl Iterator<Item = &'a [u32]>) -> u64 {
@@ -70,25 +226,38 @@ fn hash_words<'a>(words: impl Iterator<Item = &'a [u32]>) -> u64 {
 
 impl NativeBackend {
     /// A flip: shadows older than the previous flip leave the cache (in-flight users keep them).
+    ///
+    /// Written shadows go back into the guest's bytes lazily (unless
+    /// DS_NATIVE_SHADOW_WRITEBACK=1, every flip): when another view's shadow reads their range,
+    /// and when they leave the cache. Until then the shadow is the surface's only current copy
+    /// and every reader of that exact view uses it. (A guest CPU read in between sees old bytes.)
     pub(super) fn table_flip(&self) {
-        let dirty: Vec<_> = std::mem::take(&mut self.table.lock().unwrap().dirty).into_values().collect();
-        for image in dirty {
-            let t0 = Instant::now();
-            let range = image.guest_range();
-            self.host.with_guest_bytes_mut(range.start, range.end - range.start, &mut |bytes| {
-                if let Some(bytes) = bytes {
-                    if let Err(e) = image.write_back_all(bytes) {
-                        eprintln!("native shadow write-back {:#x}: {e}", range.start);
+        static EVERY_FLIP: OnceLock<bool> = OnceLock::new();
+        let every_flip = *EVERY_FLIP.get_or_init(|| std::env::var("DS_NATIVE_SHADOW_WRITEBACK").as_deref() == Ok("1"));
+        let flush: Vec<Arc<NativeImage>> = {
+            let mut t = self.table.lock().unwrap();
+            t.generation += 1;
+            // (Views unused for a few flips leave; their in-flight users keep them alive.)
+            let keep_from = t.generation.saturating_sub(4);
+            let leaving: Vec<Arc<NativeImage>> = t.images.values().filter(|(_, _, g)| *g < keep_from).map(|(i, _, _)| i.clone()).collect();
+            if every_flip {
+                std::mem::take(&mut t.dirty).into_values().collect()
+            } else {
+                let mut out = Vec::new();
+                for image in leaving {
+                    let base = image.guest_range().start;
+                    if t.dirty.get(&base).is_some_and(|d| Arc::ptr_eq(d, &image)) {
+                        t.dirty.remove(&base);
+                        out.push(image);
                     }
                 }
-            });
-            let mut t = self.table.lock().unwrap();
-            t.stats[6] += 1;
-            t.stats[7] += t0.elapsed().as_micros() as u64;
+                out
+            }
+        };
+        for image in flush {
+            self.write_back(&image, if every_flip { "flip" } else { "evicted" });
         }
         let mut t = self.table.lock().unwrap();
-        t.generation += 1;
-        // (Views unused for a few flips leave; their in-flight users keep them alive.)
         let keep_from = t.generation.saturating_sub(4);
         t.images.retain(|_, (_, _, generation)| *generation >= keep_from);
         if t.tables.len() > 4096 {
@@ -192,9 +361,23 @@ impl NativeBackend {
     /// kept (with its shadows) until the list that uses it retires. A view usable in place gets
     /// its converted guest T#, the rest a native linear shadow.
     pub(super) fn table_for(&self, views: &[(usize, [u32; 8], bool)], slots: usize) -> Result<(u64, usize), String> {
+        self.build_texture_table(views, slots, None)
+    }
+
+    pub(super) fn table_for_gfx12_draw(&self, views: &[(usize, [u32; 8], bool)], slots: usize, render_targets: &[u64]) -> Result<(u64, usize), String> {
+        self.build_texture_table(views, slots, Some(render_targets))
+    }
+
+    fn build_texture_table(&self, views: &[(usize, [u32; 8], bool)], slots: usize, render_targets: Option<&[u64]>) -> Result<(u64, usize), String> {
         let mut table = vec![[0u32; 8]; slots];
         let mut keeps = Vec::new();
         for &(slot, words, written) in views {
+            if !written {
+                if let Some(descriptor) = render_targets.and_then(|targets| self.gfx12_colour_sample(words, targets)) {
+                    table[slot] = descriptor;
+                    continue;
+                }
+            }
             let place = !self.gfx.is_gfx12() && reenc::in_place_view(NativeGfx::Gfx11, &words, written);
             match place.then(|| reenc::gfx11_host_tsharp(&words)).flatten() {
                 Some(host) => {
@@ -205,8 +388,21 @@ impl NativeBackend {
                     self.table.lock().unwrap().stats[9] += 1;
                 }
                 None => {
-                    let image = self.shadow(words)?;
-                    table[slot] = image.descriptor();
+                    let image = self.shadow(storage_key(words), written)?;
+                    if written && std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
+                        static SEEN: Mutex<Option<std::collections::HashSet<[u32; 8]>>> = Mutex::new(None);
+                        if SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(words) {
+                            eprintln!("native written shadow: T# {words:08x?}");
+                        }
+                    }
+                    let descriptor = image.descriptor();
+                    table[slot] = if self.gfx.is_gfx12() {
+                        crate::native_images::gfx12_shadow_view(
+                            descriptor, words[3] & 0x000f_f000, words[4], (words[1] >> 8) & 4095,
+                        )
+                    } else {
+                        view_descriptor(descriptor, &words)
+                    };
                     keeps.push(Keep::Image(image, written));
                 }
             }
@@ -230,9 +426,78 @@ impl NativeBackend {
         Ok((va, slots))
     }
 
+    /// The host CPU or a kernel wrote `[start, start + size)`: its bytes are newer than any
+    /// shadow of them (dirty shadows there are dropped, not written back over them, and every
+    /// shadow there is checked again at its next use).
+    pub(super) fn table_host_wrote(&self, start: u64, size: u64) {
+        let end = start.saturating_add(size);
+        self.invalidate_gfx12_colours(start, end);
+        let partial: Vec<Arc<NativeImage>> = {
+            let mut t = self.table.lock().unwrap();
+            t.host_written.insert(start, end);
+            let hit: Vec<u64> = t.dirty.iter().filter(|(_, image)| {
+                let r = image.guest_range();
+                r.start < end && start < r.end
+            }).map(|(b, _)| *b).collect();
+            let mut partial = Vec::new();
+            for base in hit {
+                let image = t.dirty.remove(&base).unwrap();
+                let r = image.guest_range();
+                // (Covered whole: the host's bytes are newer everywhere, the shadow is dropped.)
+                if !(start <= r.start && r.end <= end) {
+                    partial.push(image);
+                }
+            }
+            for (image, _, checked) in t.images.values_mut() {
+                let r = image.guest_range();
+                if r.start < end && start < r.end {
+                    *checked = 0;
+                }
+            }
+            partial
+        };
+        // Partly covered: the shadow's other bytes are newer than the guest's, the host's
+        // bytes newer than the shadow's: write back around them.
+        for image in partial {
+            let r = image.guest_range();
+            let keep = (start.max(r.start) - r.start) as usize..(end.min(r.end) - r.start) as usize;
+            self.host.with_guest_bytes_mut(r.start, r.end - r.start, &mut |bytes| {
+                if let Some(bytes) = bytes {
+                    write_back_around(bytes, keep.clone(), |guest| {
+                        if let Err(e) = image.write_back_all(guest) {
+                            eprintln!("native shadow write-back {:#x}: {e}", r.start);
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    /// Retile a written shadow into the guest's bytes.
+    fn write_back(&self, image: &NativeImage, why: &str) {
+        if std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 40 {
+                eprintln!("native write-back {:#x}..{:#x}: {why}", image.guest_range().start, image.guest_range().end);
+            }
+        }
+        let t0 = Instant::now();
+        let range = image.guest_range();
+        self.host.with_guest_bytes_mut(range.start, range.end - range.start, &mut |bytes| {
+            if let Some(bytes) = bytes {
+                if let Err(e) = image.write_back_all(bytes) {
+                    eprintln!("native shadow write-back {:#x}: {e}", range.start);
+                }
+            }
+        });
+        let mut t = self.table.lock().unwrap();
+        t.stats[6] += 1;
+        t.stats[7] += t0.elapsed().as_micros() as u64;
+    }
+
     /// The shadow of the view `words`: checked against the guest's bytes once a flip and
     /// uploaded again only when they changed.
-    fn shadow(&self, words: [u32; 8]) -> Result<Arc<NativeImage>, String> {
+    fn shadow(&self, words: [u32; 8], written: bool) -> Result<Arc<NativeImage>, String> {
         let (generation, known, pool) = {
             let mut t = self.table.lock().unwrap();
             let generation = t.generation;
@@ -246,13 +511,57 @@ impl NativeBackend {
             let pool = t.pool.get_or_insert_with(|| Arc::new(NativeImagePool::new(dev, POOL_BYTES))).clone();
             (generation, known, pool)
         };
-        let plan = LinearImagePlan::new(self.gfx, GuestTexture::decode(words), Some(GUEST_PIPES_LOG2)).map_err(|e| format!("shadow: {e}"))?;
+        // Native-owned memory never holds DCC data: native writes are uncompressed (every T#
+        // conversion strips COMPRESSION_EN), so the guest's compression flags and metadata
+        // address describe nothing; the shadow reads the plain texels.
+        // (Written views too: the shadow is linear and uncompressed, retiled by the CPU; the
+        // in-place guard against compressed writes is untouched.)
+        let _ = written;
+        let mut plain = words;
+        // (Unless the host CPU or a kernel wrote its metadata: then compressed bytes may be
+        // real, R2 22:12.)
+        let texture = GuestTexture::decode(words);
+        if let Some(meta) = texture.metadata_base() {
+            // (The metadata's extent, generously: DCC keeps a byte per 256 bytes of data;
+            // a 64 KiB floor covers alignment and the HTILE/CMASK-sized cases.)
+            let data = texture.gfx11_data_range().map_or(0, |r| r.end - r.start);
+            if self.table.lock().unwrap().host_written.overlaps(meta, meta + (data / 64).max(64 << 10)) {
+                return Err("shadow: compression metadata written by the host".into());
+            }
+        }
+        if reenc::native_owned() {
+            plain[6] &= !0xfff0_0000;
+            plain[7] = 0;
+        }
+        let plan = LinearImagePlan::new(self.gfx, GuestTexture::decode(plain), Some(GUEST_PIPES_LOG2)).map_err(|e| {
+            // The first T#s of each refusal, for the shadow owner (the skip table drops hex).
+            static SEEN: Mutex<Option<HashMap<(&'static str, u32, u32, u32, u32), u32>>> = Mutex::new(None);
+            let mut seen = SEEN.lock().unwrap();
+            let seen = seen.get_or_insert_with(Default::default);
+            if seen.len() < 64 && !seen.contains_key(&(e, plain[3] & 0xf3f0_0000, plain[5], plain[6], plain[7])) {
+                seen.insert((e, plain[3] & 0xf3f0_0000, plain[5], plain[6], plain[7]), 1);
+                eprintln!("native shadow refused ({e}): T# {:08x?} (as {:08x?})", words, plain);
+            }
+            format!("shadow: {e}")
+        })?;
         let range = plan.guest_range();
+        // Another view's written shadow over these bytes goes back first.
+        let mine = known.as_ref().map(|(image, _)| image.clone());
+        let others: Vec<Arc<NativeImage>> = {
+            let mut t = self.table.lock().unwrap();
+            let hit: Vec<u64> = t.dirty.iter().filter(|(_, d)| {
+                let r = d.guest_range();
+                r.start < range.end && range.start < r.end && !mine.as_ref().is_some_and(|m| Arc::ptr_eq(m, d))
+            }).map(|(b, _)| *b).collect();
+            hit.into_iter().filter_map(|b| t.dirty.remove(&b)).collect()
+        };
+        for image in others {
+            self.write_back(&image, "overlapping view");
+        }
         let mut plan = Some(plan);
         let mut result = Err(format!("shadow source {:#x}..{:#x} is not readable", range.start, range.end));
         let mut timing = [0u64; 3];
-        self.host.with_guest_bytes(range.start, range.end - range.start, &mut |bytes| {
-            let Some(bytes) = bytes else { return };
+        let mut take = |bytes: &[u8]| {
             let t0 = Instant::now();
             let hash = fast_hash(bytes);
             timing[0] = t0.elapsed().as_micros() as u64;
@@ -266,7 +575,24 @@ impl NativeBackend {
                     r
                 }
             };
+        };
+        let mut contiguous = false;
+        self.host.with_guest_bytes(range.start, range.end - range.start, &mut |bytes| {
+            if let Some(bytes) = bytes {
+                contiguous = true;
+                take(bytes);
+            }
         });
+        // Partly resident (reserved or uncommitted pages inside): those read as zeros.
+        if !contiguous {
+            if let Some(bytes) = self.host.copy_guest_bytes_sparse(range.start, range.end - range.start) {
+                take(&bytes);
+            }
+        }
+        if result.is_err() && std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
+            let mem = GuestTexture::decode(plain).gfx11_data_range();
+            eprintln!("native shadow source unreadable {:#x}..{:#x} (MEM extent {mem:x?}): T# {words:08x?}", range.start, range.end);
+        }
         let (image, hash) = result?;
         let mut t = self.table.lock().unwrap();
         t.stats[1] += 1;
@@ -298,11 +624,22 @@ impl NativeBackend {
                 left.push((ticket, keeps));
                 continue;
             }
-            let mut t = self.table.lock().unwrap();
-            for keep in keeps {
-                if let Keep::Image(image, true) = keep {
-                    t.dirty.insert(image.guest_range().start, image);
+            let mut displaced = Vec::new();
+            {
+                let mut t = self.table.lock().unwrap();
+                for keep in keeps {
+                    if let Keep::Image(image, true) = keep {
+                        // (Another view's written shadow at the same base goes back first.)
+                        if let Some(old) = t.dirty.insert(image.guest_range().start, image.clone()) {
+                            if !Arc::ptr_eq(&old, &image) {
+                                displaced.push(old);
+                            }
+                        }
+                    }
                 }
+            }
+            for old in displaced {
+                self.write_back(&old, "displaced at its base");
             }
         }
         self.table.lock().unwrap().retiring.extend(left);

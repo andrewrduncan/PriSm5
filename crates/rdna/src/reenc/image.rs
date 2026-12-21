@@ -85,6 +85,14 @@ pub fn mark_host_tiled(base: u64, mode: u32) {
     HOST_TILED.write().unwrap().get_or_insert_with(Default::default).insert((base, mode));
 }
 
+/// The host CPU or a kernel wrote `[start, start + size)` in the guest's layout: surfaces
+/// based there no longer hold the host's equation.
+pub fn unmark_host_tiled(start: u64, size: u64) {
+    if let Some(set) = HOST_TILED.write().unwrap().as_mut() {
+        set.retain(|&(base, _)| !(start..start.saturating_add(size)).contains(&base));
+    }
+}
+
 /// Whether the host wrote the surface at `base` in `mode` (see `mark_host_tiled`).
 pub fn host_tiled(base: u64, mode: u32) -> bool {
     HOST_TILED.read().unwrap().as_ref().is_some_and(|set| set.contains(&(base, mode)))
