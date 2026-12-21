@@ -35,6 +35,8 @@ pub(super) struct TableState {
     generation: u64,
     /// Written shadows whose lists retired, written back at the next flip (by guest base).
     dirty: HashMap<u64, Arc<NativeImage>>,
+    /// Pages (4 KiB numbers) the host CPU or a kernel wrote, for the DCC strip guard.
+    host_written: std::collections::HashSet<u64>,
     /// Counts and microseconds: (dispatches, hashes, hash µs, uploads, upload µs, upload bytes,
     /// write-backs, write-back µs, new tables).
     pub(super) stats: [u64; 10],
@@ -256,6 +258,29 @@ impl NativeBackend {
         Ok((va, slots))
     }
 
+    /// The host CPU or a kernel wrote `[start, start + size)`: its bytes are newer than any
+    /// shadow of them (dirty shadows there are dropped, not written back over them, and every
+    /// shadow there is checked again at its next use).
+    pub(super) fn table_host_wrote(&self, start: u64, size: u64) {
+        let end = start.saturating_add(size);
+        let mut t = self.table.lock().unwrap();
+        if t.host_written.len() < 1 << 20 {
+            for page in start >> 12..end.div_ceil(4096) {
+                t.host_written.insert(page);
+            }
+        }
+        t.dirty.retain(|_, image| {
+            let r = image.guest_range();
+            !(r.start < end && start < r.end)
+        });
+        for (image, _, checked) in t.images.values_mut() {
+            let r = image.guest_range();
+            if r.start < end && start < r.end {
+                *checked = 0;
+            }
+        }
+    }
+
     /// Retile a written shadow into the guest's bytes.
     fn write_back(&self, image: &NativeImage, why: &str) {
         if std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
@@ -301,6 +326,12 @@ impl NativeBackend {
         // in-place guard against compressed writes is untouched.)
         let _ = written;
         let mut plain = words;
+        // (Unless the host CPU or a kernel wrote its metadata: then compressed bytes may be
+        // real, R2 22:12.)
+        let metadata = GuestTexture::decode(words).metadata_base();
+        if metadata.is_some_and(|m| self.table.lock().unwrap().host_written.contains(&(m >> 12))) {
+            return Err("shadow: compression metadata written by the host".into());
+        }
         if reenc::native_owned() {
             plain[6] &= !0xfff0_0000;
             plain[7] = 0;

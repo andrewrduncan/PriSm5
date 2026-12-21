@@ -1265,7 +1265,10 @@ impl Backend for NativeBackend {
         self.queues.vm().unmapping(r.start, r.size, || self.submitted());
     }
 
-    fn host_wrote(&self, _range: GuestRange) {}
+    fn host_wrote(&self, range: GuestRange) {
+        reenc::unmark_host_tiled(range.start, range.size);
+        self.table_host_wrote(range.start, range.size);
+    }
 
     fn gpu_wrote(&self, _ranges: &[GuestRange], _source: &'static dyn Backend, by: &TicketSet) -> TicketSet { by.clone() }
 
