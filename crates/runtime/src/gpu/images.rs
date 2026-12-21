@@ -6975,7 +6975,6 @@ pub unsafe fn export_compute_images_why(samples: &[PreparedNativeSample], storag
 #[cfg(target_os = "linux")]
 unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, legacy: bool, allow_dcc_storage: bool, sibling_raw: Option<(&[(u64, u64)], &[(u64, u64)])>) -> Result<DrawTargetsExport, &'static str> {
     use std::sync::atomic::Ordering;
-    use hal::Backend;
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
     if !c.image_export || c.compute.is_some() || super::exec::DEVICE_LOST.load(Ordering::Relaxed) || super::vk::image_export::active() {
         return Err("target export disabled, busy or device lost");
@@ -6989,6 +6988,92 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
     let repage = crate::mem::repage_seq();
     let mut cache = IMAGES.try_lock().ok_or("image cache busy")?;
     let im = cache.as_mut().ok_or("cache uninitialized")?;
+    let NativeDrawImagePlan { colors, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, ranges,
+        sibling_pair, older_overlap_count, older_overlap, pure_overlap_count, pure_overlap } = collect_native_draw_images(
+        c, im, &targets, samples, storage_requests, depth_request, queued, point, repage, legacy, allow_dcc_storage, sibling_raw,
+    )?;
+    // A newly created target or sampled image may have its initialization/upload
+    // in the shared open cache command buffer, outside im.inflight. Submit it
+    // ahead of the main-queue release while the routing/cache exclusion is held.
+    if sibling_pair.is_some() || matches!(&targets, NativeColourTargets::Compute)
+        || c.sampled_export_gfx12 && matches!(&targets, NativeColourTargets::Exact(_)) { try_flush_uploads()?; }
+    else { flush_uploads(); }
+    if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost or queued handoff no longer ready"); }
+    if queued.is_some() && !super::exec::queued_image_handoff_ready(point) { return Err("device lost or queued handoff no longer ready"); }
+    let reservation = reserve_native_images(im, &colors, &sampled, &storage, depth_lease.as_ref()).ok_or("image reservation conflict")?;
+    super::vk::image_export::set_active(true);
+    let release = if queued.is_some() {
+        let wait = if super::exec::completed_seq() < point { point } else { 0 };
+        super::vk::image_export::release_many_queued(c, &ranges, wait).map(|(fd, pending)| (fd, Some(pending)))
+    } else {
+        super::vk::image_export::release_many(c, &ranges).map(|fd| (fd, None))
+    };
+    let (ready, pending_release) = match release {
+        Ok((fd, pending)) => ((fd, 1), pending),
+        Err(e) => {
+            super::vk::image_export::set_active(false);
+            crate::warn!("image export: release failed: {e}");
+            return Err("image release failed");
+        }
+    };
+    super::vk::image_export::note_export();
+    if let Some((key, generation, other, other_generation)) = older_overlap {
+        static ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let previous = ADMISSIONS.fetch_add(older_overlap_count, Ordering::Relaxed);
+        let total = previous + older_overlap_count;
+        if previous == 0 || total.ilog2() != previous.ilog2() {
+            crate::info!("image export: sample beside an older overlap: total {total}, sample {key:?} generation {generation}, other {other:?} generation {other_generation}");
+        }
+    }
+    if let Some((key, other)) = pure_overlap {
+        static DRY_ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let previous = DRY_ADMISSIONS.fetch_add(pure_overlap_count, Ordering::Relaxed);
+        let total = previous + pure_overlap_count;
+        if previous == 0 || total.ilog2() != previous.ilog2() {
+            crate::info!("image export: translated pure sample hit beside overlap: total {total}, sample {key:?}, other {other:?}");
+        }
+    }
+    if let Some((key, sibling)) = sibling_pair {
+        static ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let total = ADMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        if total.is_power_of_two() { crate::info!("image export: exact writable storage sibling: total {total}, storage {key:?}, sibling {sibling:?}"); }
+    }
+    Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, reservation: Some(reservation), cache, repage, finished: false }) })
+}
+
+/// Validated actual driver image descriptors and full backing ranges of one
+/// draw. No external ownership transition has happened yet.
+#[cfg(target_os = "linux")]
+struct NativeDrawImagePlan {
+    colors: Vec<NativeColourExport>,
+    sampled_backings: Vec<super::vk::image_export::SampledBacking>,
+    sampled_views: Vec<NativeSampledView>,
+    storage_backings: Vec<super::vk::image_export::SampledBacking>,
+    storage_views: Vec<NativeSampledView>,
+    storage: Vec<SampledLease>,
+    depth: Option<NativeDepthExport>,
+    depth_lease: Option<DepthLease>,
+    sampled: Vec<SampledLease>,
+    ranges: Vec<super::vk::image_export::ExternalRange>,
+    sibling_pair: Option<(ImageKey, ImageKey)>,
+    older_overlap_count: u64,
+    older_overlap: Option<(ImageKey, u64, ImageKey, u64)>,
+    pure_overlap_count: u64,
+    pure_overlap: Option<(ImageKey, ImageKey)>,
+}
+
+/// Shared one-draw validation and descriptor export before any ownership
+/// release. The routing caller holds the image-cache guard, mapping exclusion
+/// and appropriate recorder ordering.
+#[cfg(target_os = "linux")]
+fn collect_native_draw_images(
+    c: &super::vk::Ctx, im: &mut Images,
+    targets: &NativeColourTargets<'_>, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage],
+    depth_request: Option<NativeDepthRequest>, queued: Option<u64>, point: u64, repage: u64,
+    legacy: bool, allow_dcc_storage: bool, sibling_raw: Option<(&[(u64, u64)], &[(u64, u64)])>,
+) -> Result<NativeDrawImagePlan, &'static str> {
+    use std::sync::atomic::Ordering;
+    use hal::Backend;
     let sibling_pair = if let Some((writes, reads)) = sibling_raw {
         let PreparedNativeStorage(request, meta) = &storage_requests[0];
         let meta = meta.ok_or("writable sibling metadata")?;
@@ -6998,7 +7083,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             || native_buffers_alias_images_locked(im, writes, reads).is_some() { return Err("writable sibling raw alias"); }
         Some((request.key, native_storage_same_base_sibling(c, im, request.key, request.span, meta, request.repage).ok_or("writable sibling ownership")?))
     } else { None };
-    if matches!(&targets, NativeColourTargets::Compute) {
+    if matches!(targets, NativeColourTargets::Compute) {
         if depth_request.is_some() || queued.is_some() || (samples.is_empty() && storage_requests.is_empty())
             || (!samples.is_empty() && c.sampled_export_size == 0) || (!storage_requests.is_empty() && c.storage_export_size == 0) {
             return Err("invalid compute image request");
@@ -7428,53 +7513,8 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
         (Some(NativeDepthExport { guest: request, backing: backed, vk_format: hal::vulkan::format(dk.format), extent: [dk.width, dk.height], depth_descriptor: depth_desc, stencil_descriptor: stencil_desc, stencil_offset }), Some(DepthLease { key: dk, request }))
     } else { (None, None) };
-    // A newly created target or sampled image may have its initialization/upload
-    // in the shared open cache command buffer, outside im.inflight. Submit it
-    // ahead of the main-queue release while the routing/cache exclusion is held.
-    if sibling_pair.is_some() || matches!(&targets, NativeColourTargets::Compute)
-        || c.sampled_export_gfx12 && matches!(&targets, NativeColourTargets::Exact(_)) { try_flush_uploads()?; }
-    else { flush_uploads(); }
-    if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost or queued handoff no longer ready"); }
-    if queued.is_some() && !super::exec::queued_image_handoff_ready(point) { return Err("device lost or queued handoff no longer ready"); }
-    let reservation = reserve_native_images(im, &colors, &sampled, &storage, depth_lease.as_ref()).ok_or("image reservation conflict")?;
-    super::vk::image_export::set_active(true);
-    let release = if queued.is_some() {
-        let wait = if super::exec::completed_seq() < point { point } else { 0 };
-        super::vk::image_export::release_many_queued(c, &ranges, wait).map(|(fd, pending)| (fd, Some(pending)))
-    } else {
-        super::vk::image_export::release_many(c, &ranges).map(|fd| (fd, None))
-    };
-    let (ready, pending_release) = match release {
-        Ok((fd, pending)) => ((fd, 1), pending),
-        Err(e) => {
-            super::vk::image_export::set_active(false);
-            crate::warn!("image export: release failed: {e}");
-            return Err("image release failed");
-        }
-    };
-    super::vk::image_export::note_export();
-    if let Some((key, generation, other, other_generation)) = older_overlap {
-        static ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let previous = ADMISSIONS.fetch_add(older_overlap_count, Ordering::Relaxed);
-        let total = previous + older_overlap_count;
-        if previous == 0 || total.ilog2() != previous.ilog2() {
-            crate::info!("image export: sample beside an older overlap: total {total}, sample {key:?} generation {generation}, other {other:?} generation {other_generation}");
-        }
-    }
-    if let Some((key, other)) = pure_overlap {
-        static DRY_ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let previous = DRY_ADMISSIONS.fetch_add(pure_overlap_count, Ordering::Relaxed);
-        let total = previous + pure_overlap_count;
-        if previous == 0 || total.ilog2() != previous.ilog2() {
-            crate::info!("image export: translated pure sample hit beside overlap: total {total}, sample {key:?}, other {other:?}");
-        }
-    }
-    if let Some((key, sibling)) = sibling_pair {
-        static ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let total = ADMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
-        if total.is_power_of_two() { crate::info!("image export: exact writable storage sibling: total {total}, storage {key:?}, sibling {sibling:?}"); }
-    }
-    Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, reservation: Some(reservation), cache, repage, finished: false }) })
+    Ok(NativeDrawImagePlan { colors, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, ranges,
+        sibling_pair, older_overlap_count, older_overlap, pure_overlap_count, pure_overlap })
 }
 
 #[cfg(target_os = "linux")]
