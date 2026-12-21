@@ -17886,7 +17886,7 @@ mod export_lease_tests {
         let base = crate::mem::GUEST_BASE + 0x0100_0000;
         let a = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144,
             layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
-            planes: [None; 2], meta: 0, cmask: false, clear: [0; 2] };
+            planes: [None; 2], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
         let b = Surface { base: base + 0x0040_0000, ..a };
         let mut t = Tsharp::decode(&[0; 8]);
         t.base = a.base;
@@ -20600,7 +20600,7 @@ mod export_lease_tests {
     fn detached_attachment_group_reserves_every_target() {
         crate::mem::reserve_guest_range().unwrap();
         prepare();
-        let first = Surface { base: 0x8000_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let first = Surface { base: 0x8000_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
         let second = Surface { base: 0x8200_0000, ..first };
         let other = Surface { base: 0x8400_0000, ..first };
         let (a, b) = with(|im| (im.target(&first).unwrap().key, im.target(&second).unwrap().key));
@@ -20647,7 +20647,7 @@ mod export_lease_tests {
         crate::mem::reserve_guest_range().unwrap();
         prepare();
         let c = super::super::vk::ctx();
-        let a = Surface { base: crate::mem::GUEST_BASE + 0x0100_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let a = Surface { base: crate::mem::GUEST_BASE + 0x0100_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
         let b = Surface { base: a.base + 0x0200_0000, ..a };
         let span = 0x0100_0000;
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
