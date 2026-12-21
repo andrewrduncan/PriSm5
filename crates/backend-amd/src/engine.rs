@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 mod cp;
 mod host_images;
+mod native_table;
 mod draw;
 pub use host_images::{HostComputeCompletion, HostComputeImage, HostComputeProgram};
 
@@ -66,6 +67,15 @@ pub trait NativeHost: Send + Sync {
     fn budget(&self) -> MemBudget;
     /// Stops the run: the title needs something the native backend does not do.
     fn refuse(&self, reason: &str) -> !;
+    /// Runs `f` with guest bytes `[va, va + len)` (None: not all mapped readable), stable for
+    /// the call as far as the host's mapping is concerned.
+    fn with_guest_bytes(&self, _va: u64, _len: u64, f: &mut dyn FnMut(Option<&[u8]>)) {
+        f(None)
+    }
+    /// As `with_guest_bytes`, writable (None: not all mapped writable).
+    fn with_guest_bytes_mut(&self, _va: u64, _len: u64, f: &mut dyn FnMut(Option<&mut [u8]>)) {
+        f(None)
+    }
 }
 
 /// Shader-bank indices (register address - 0xB000) / 4 of the compute registers.
@@ -238,6 +248,8 @@ pub struct NativeBackend {
     /// Standalone (overhaul): work nodes the engine cannot run yet, skipped and counted by
     /// reason class instead of ending the run.
     skipped: Skipped,
+    /// Host image-table compute over native shadows (`native_table`).
+    table: Mutex<native_table::TableState>,
     /// Native draws (standalone).
     graphics: draw::Gfx,
     cp_predicates: Mutex<[cp::Predicate; MAX_QUEUES]>,
@@ -374,6 +386,7 @@ impl NativeBackend {
             lists: AtomicU64::new(0),
             dispatches: AtomicU64::new(0),
             skipped: Skipped::default(),
+            table: Mutex::default(),
             graphics: draw::Gfx::default(),
             cp_predicates: Mutex::new([cp::Predicate::Off; MAX_QUEUES]),
         })
@@ -557,6 +570,7 @@ impl NativeBackend {
         // Standalone (no Composite caller): a node the engine cannot run is skipped and counted;
         // its completion item is still reached, so nothing waits on it forever.
         let standalone = before_read.is_none();
+        native_table::PENDING.with(|p| p.borrow_mut().clear());
         for (index, work) in list.work().iter().enumerate() {
             let item = items.get(&(index as u32)).copied();
             let mark = out.len();
@@ -574,6 +588,7 @@ impl NativeBackend {
             }
             if standalone && matches!(work.node.op, Op::Frame(Frame::Flip { .. })) {
                 self.skipped.flip();
+                self.table_flip();
             }
         }
         Ok(out)
@@ -634,7 +649,18 @@ impl NativeBackend {
                         };
                         self.dispatch_program(list, index, &mut Some(&mut check))?
                     } else {
-                        self.dispatch_program(list, index, &mut None)?
+                        match self.dispatch_program(list, index, &mut None) {
+                            Ok(p) => p,
+                            // Standalone: an image view the host cannot use in place goes
+                            // through a native shadow and the host image table.
+                            Err(e) if e.contains("T#") || e.contains("image") => {
+                                let item = self.table_dispatch(list, index).map_err(|t| format!("{e}; image table: {t}"))?;
+                                out.push(entry(item));
+                                self.dispatches.fetch_add(1, Ordering::Relaxed);
+                                return Ok(());
+                            }
+                            Err(e) => return Err(e),
+                        }
                     };
                     for (va, size) in sources {
                         descriptor_source_disjoint(va, size, p.access.writes.as_deref(), &[])?;
@@ -800,6 +826,7 @@ impl NativeBackend {
             self.queues.submit_after(lane, &entries, cache, after)
         };
         self.lists.fetch_add(1, Ordering::Relaxed);
+        self.table_submitted(result.as_ref().ok().copied());
         Ok(result.map(|ticket| Ticket { queue: q, seq: ticket.seq }))
     }
 
@@ -1124,6 +1151,11 @@ impl Backend for NativeBackend {
     fn describe(&self, out: &mut String) {
         use std::fmt::Write;
         let _ = writeln!(out, "GPU backend: native AMD, {}, ACO bridge {}", self.caps.device, self.bridge.build_id);
+        let st = self.table.lock().unwrap().stats;
+        if st[0] != 0 {
+            let _ = writeln!(out, "  image table: {} dispatches; {} hashes {} ms; {} uploads {} ms {} MiB; {} write-backs {} ms; {} tables",
+                st[0], st[1], st[2] / 1000, st[3], st[4] / 1000, st[5] >> 20, st[6], st[7] / 1000, st[8]);
+        }
     }
 
     fn set_sink(&self, sink: Arc<dyn CompletionSink>) {
