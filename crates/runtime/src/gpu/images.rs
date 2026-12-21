@@ -9380,7 +9380,10 @@ impl Images {
     /// mips) with one color value (diagnosis: `fillimg`; experiments with
     /// GPU-written inputs). Returns how many images.
     pub fn fill_at(&mut self, base: u64, value: f32) -> usize {
-        let imgs: Vec<(hal::Image, ImageKey)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key)).collect();
+        let imgs: Vec<(hal::Image, ImageKey)> = self.map.values_mut().filter(|i| i.key.base == base).map(|i| {
+            if !is_depth(i.key.format) { i.unsequenced_write = true; }
+            (i.image, i.key)
+        }).collect();
         for (image, k) in &imgs {
             if is_depth(k.format) {
                 continue;
@@ -9533,7 +9536,10 @@ impl Images {
     /// Zero-fills every cached image at guest address `base` (diagnosis:
     /// `clearimg` control command); returns how many.
     pub fn clear_at(&mut self, base: u64) -> usize {
-        let images: Vec<(hal::Image, hal::Format)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key.format)).collect();
+        let images: Vec<(hal::Image, hal::Format)> = self.map.values_mut().filter(|i| i.key.base == base).map(|i| {
+            i.unsequenced_write = true;
+            (i.image, i.key.format)
+        }).collect();
         for &(image, format) in &images {
             self.one_shot(|cmd| {
                 let range = hal::Subresources { aspects: aspects(format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
@@ -11027,7 +11033,9 @@ impl Images {
         if PLACED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
             crate::info!("images: {:#x} {}x{} {:?}: an image of its own again ({why})", k.base, k.width, k.height, k.format);
         }
-        let Some(dst) = self.map.get(k).map(|i| i.image).filter(|_| keep) else { return };
+        let Some(img) = self.map.get_mut(k).filter(|_| keep) else { return };
+        img.unsequenced_write = true;
+        let dst = img.image;
         self.one_shot(|cmd| {
             let cmd = hal::Cmd::raw(cmd);
             let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
@@ -15877,6 +15885,16 @@ mod export_lease_tests {
         let fourth = write_storage(&sample_tex, hal::ViewDim::D2, 1, [1.0, 0.0, 0.0, 0.0]);
         assert!(fourth > third);
         let sample = prepare_native_sample(&sample_tex, None).unwrap();
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
+        unsafe { lease.cancel() }.unwrap();
+        // The adjacent captured RG8 producer also overlaps the array, but not the first RG8 image.
+        let second_tex = Tsharp { base: sample_tex.base + 0x10000, ..sample_tex };
+        assert!(write_storage(&second_tex, hal::ViewDim::D2, 1, [1.0, 0.0, 0.0, 0.0]) > fourth);
+        let adjacent = prepare_native_sample(&second_tex, None).unwrap();
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&adjacent)) }.unwrap();
+        unsafe { lease.cancel() }.unwrap();
+        assert_eq!(with(|im| im.fill_at(second_tex.base, 0.25)), 1);
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&adjacent)) }.err(), Some("sample overlaps another GPU owned image"));
         let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
         unsafe { lease.cancel() }.unwrap();
         // A prior attachment bind is a sticky exclusion even without a cached attachment view.
