@@ -5907,11 +5907,11 @@ unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedN
             // Record only the first few conflicts: guest and host allocation sizes can differ.
             static NOTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
-                crate::info!("image export: sample overlap: target {:#x} span {:#x}; sample {:#x} {:?} {}x{}x{} mips {} guest span {:#x} cache span {:#x} host bytes {:#x} stencil {:?}; other {:#x} {:?} {}x{}x{} mips {} guest span {:#x} host bytes {:#x}",
+                crate::info!("image export: sample overlap: target {:#x} span {:#x}; sample {:#x} {:?} {}x{}x{} mips {} guest span {:#x} cache span {:#x} host bytes {:#x} write gen {} stencil {:?}; other {:#x} {:?} {}x{}x{} mips {} guest span {:#x} host bytes {:#x} write gen {} overwritten {}",
                     colors.first().map_or(0, |t| t.key.base), colors.first().map_or(0, |t| t.span), sample.key.base, sample.key.format, sample.key.width, sample.key.height,
-                    sample.key.layers, sample.key.levels, sample_span, tex.span, tex.bytes, stencil,
+                    sample.key.layers, sample.key.levels, sample_span, tex.span, tex.bytes, tex.write_gen, stencil,
                     other.key.base, other.key.format, other.key.width, other.key.height, other.key.layers,
-                    other.key.levels, other.span, other.bytes);
+                    other.key.levels, other.span, other.bytes, other.write_gen, other.overwritten);
             }
             return Err("sample overlaps another GPU owned image");
         }
