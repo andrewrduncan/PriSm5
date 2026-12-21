@@ -132,8 +132,11 @@ impl GuestSurface {
     }
 
     pub fn detile_plane(&self, guest: &[u8], mip: usize, layer: u32, linear: &mut [u8], pitch: usize) -> Result<(), &'static str> {
+        let out = SharedBytes(linear.as_mut_ptr());
         let row_bytes = self.transfer_plane(mip, layer, guest.len(), linear.len(), pitch, |tiled, flat, bytes| {
-            linear[flat..flat + bytes].copy_from_slice(&guest[tiled..tiled + bytes]);
+            // SAFETY: `transfer_plane` checked `flat + bytes` against the linear length, and each
+            // element's `flat` range is its own (rows split between threads, never shared).
+            unsafe { std::ptr::copy_nonoverlapping(guest.as_ptr().add(tiled), out.at(flat), bytes) };
         })?;
         let (_, height) = self.extent(mip, layer).ok_or("image subresource")?;
         for row in linear.chunks_exact_mut(pitch).take(height as usize) {
@@ -144,14 +147,18 @@ impl GuestSurface {
 
     /// Copy only addressable elements, preserving other mips and tile padding.
     pub fn retile_plane(&self, linear: &[u8], pitch: usize, mip: usize, layer: u32, guest: &mut [u8]) -> Result<(), &'static str> {
+        let out = SharedBytes(guest.as_mut_ptr());
         self.transfer_plane(mip, layer, guest.len(), linear.len(), pitch, |tiled, flat, bytes| {
-            guest[tiled..tiled + bytes].copy_from_slice(&linear[flat..flat + bytes]);
+            // SAFETY: `transfer_plane` checked `tiled + bytes` against the guest length; the
+            // swizzle maps distinct elements to distinct element-sized ranges, so threads (which
+            // take disjoint rows) never write the same bytes.
+            unsafe { std::ptr::copy_nonoverlapping(linear.as_ptr().add(flat), out.at(tiled), bytes) };
         }).map(|_| ())
     }
 
     fn transfer_plane(
         &self, mip: usize, layer: u32, guest_len: usize, linear_len: usize, pitch: usize,
-        mut copy_element: impl FnMut(usize, usize, usize),
+        copy_element: impl Fn(usize, usize, usize) + Sync,
     ) -> Result<usize, &'static str> {
         let (width, height) = self.extent(mip, layer).ok_or("image subresource")?;
         let element = self.element_bytes;
@@ -162,23 +169,58 @@ impl GuestSurface {
         {
             return Err("image copy range or pitch");
         }
-        let mut row = Vec::with_capacity(width as usize);
-        for y in 0..height {
-            if let GuestLayout::Planes(planes, _) = &self.layout {
-                planes.row_offsets(mip, layer, y, width, &mut row);
-            }
-            for x in 0..width {
-                let offset = match &self.layout {
-                    GuestLayout::Planes(..) => row[x as usize],
-                    GuestLayout::Volume(volume) => volume[mip].offset(x, y, layer),
-                } as usize;
-                if offset.checked_add(element).is_none_or(|end| end > size) {
-                    return Err("image element outside guest footprint");
+        let rows = |ys: std::ops::Range<u32>| -> Result<(), &'static str> {
+            let mut row = Vec::with_capacity(width as usize);
+            for y in ys {
+                if let GuestLayout::Planes(planes, _) = &self.layout {
+                    planes.row_offsets(mip, layer, y, width, &mut row);
                 }
-                copy_element(offset, y as usize * pitch + x as usize * element, element);
+                for x in 0..width {
+                    let offset = match &self.layout {
+                        GuestLayout::Planes(..) => row[x as usize],
+                        GuestLayout::Volume(volume) => volume[mip].offset(x, y, layer),
+                    } as usize;
+                    if offset.checked_add(element).is_none_or(|end| end > size) {
+                        return Err("image element outside guest footprint");
+                    }
+                    copy_element(offset, y as usize * pitch + x as usize * element, element);
+                }
             }
+            Ok(())
+        };
+        // Planes over 1 MiB in row bands on several threads.
+        let threads = if row_bytes * height as usize >= 1 << 20 {
+            std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).min(height as usize)
+        } else {
+            1
+        };
+        if threads <= 1 {
+            rows(0..height)?;
+        } else {
+            let per = height.div_ceil(threads as u32);
+            std::thread::scope(|scope| {
+                let bands: Vec<_> = (0..height).step_by(per as usize)
+                    .map(|y0| scope.spawn({ let rows = &rows; move || rows(y0..(y0 + per).min(height)) }))
+                    .collect();
+                bands.into_iter().try_for_each(|b| b.join().unwrap())
+            })?;
         }
         Ok(row_bytes)
+    }
+}
+
+/// A byte buffer the row bands of one copy write through (each band its own bytes).
+#[derive(Clone, Copy)]
+struct SharedBytes(*mut u8);
+// SAFETY: only `transfer_plane`'s copies use it, which write disjoint bytes from each thread.
+unsafe impl Send for SharedBytes {}
+unsafe impl Sync for SharedBytes {}
+
+impl SharedBytes {
+    /// # Safety
+    /// `at` is inside the buffer.
+    unsafe fn at(self, at: usize) -> *mut u8 {
+        unsafe { self.0.add(at) }
     }
 }
 
@@ -296,13 +338,16 @@ impl LinearImagePlan {
     pub fn upload(self, device: &Arc<Device>, guest: &[u8]) -> Result<NativeImage, String> {
         let gfx = device.info.gfx.ok_or("image hardware level")?;
         let bytes = self.size() as usize;
-        let mut staging = Vec::new();
-        staging.try_reserve_exact(bytes).map_err(|e| e.to_string())?;
-        staging.resize(bytes, 0);
-        self.copy_into(guest, &mut staging)?;
         let buffer = GpuBuf::new(device, self.size(), false, false)?;
         let descriptor = self.descriptor(gfx, buffer.va, buffer.size).ok_or("native image allocation VA")?;
-        buffer.write(0, &staging);
+        // Detiled straight into the new BO (cached GTT, CPU-mapped; no GPU use yet).
+        // SAFETY: the mapping covers `buffer.size >= bytes`, and nothing else has the BO.
+        let host = unsafe { std::slice::from_raw_parts_mut(buffer.cpu, bytes) };
+        host.fill(0);
+        self.copy_into(guest, host)?;
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: sfence has no preconditions.
+        unsafe { std::arch::x86_64::_mm_sfence() };
         Ok(NativeImage { plan: self, buffer, descriptor, allocation: None })
     }
 
@@ -500,9 +545,10 @@ impl NativeImage {
     /// Retiles every level and layer of the image's texels (the GPU done with it) into the
     /// guest's bytes of `guest_range` (standalone overhaul; `write_back` is the proved form).
     pub fn write_back_all(&self, guest: &mut [u8]) -> Result<(), String> {
-        let mut staging = vec![0u8; self.plan.size() as usize];
-        self.buffer.read(0, &mut staging);
-        self.plan.copy_back(&staging, guest).map_err(str::to_owned)
+        // SAFETY: the mapping covers the plan's size; the GPU is done with the BO (the caller's
+        // retirement), and only this copy reads it now.
+        let host = unsafe { std::slice::from_raw_parts(self.buffer.cpu, self.plan.size() as usize) };
+        self.plan.copy_back(host, guest).map_err(str::to_owned)
     }
 
     pub fn guest_range(&self) -> Range<u64> {
@@ -562,6 +608,29 @@ mod tests {
             assert!(decoded[96..].iter().all(|&b| b == 0));
         }
         assert_eq!(read.last(), Some(&0xCD));
+    }
+
+    #[test]
+    fn threaded_rows_match_the_element_offsets() {
+        // 1024x1024 RGBA8 SW27 (4 MiB: the row-band threads run), guest pipes 16.
+        let words = [0x0300_0000, 0xc380_0000, 0x00ff_c0ff, 0x91b0_0fac, 0, 0x0070_0000, 0, 0];
+        let surface = GuestSurface::plan(GuestTexture::decode(words), Some(4)).unwrap();
+        let GuestLayout::Planes(planes, _) = &surface.layout else { panic!("2D plane") };
+        let span = (surface.range.end - surface.range.start) as usize;
+        let pitch = 1024 * 4;
+        let linear: Vec<u8> = (0..1024u32 * 1024).flat_map(|i| (i.wrapping_mul(2_654_435_761)).to_le_bytes()).collect();
+        let mut tiled = vec![0u8; span];
+        surface.retile_plane(&linear, pitch, 0, 0, &mut tiled).unwrap();
+        for y in 0..1024u32 {
+            for x in 0..1024u32 {
+                let o = planes.offset(0, 0, x, y) as usize;
+                let at = (y * 1024 + x) as usize * 4;
+                assert_eq!(&tiled[o..o + 4], &linear[at..at + 4], "({x}, {y})");
+            }
+        }
+        let mut back = vec![0u8; linear.len()];
+        surface.detile_plane(&tiled, 0, 0, &mut back, pitch).unwrap();
+        assert!(back == linear);
     }
 
     #[test]
