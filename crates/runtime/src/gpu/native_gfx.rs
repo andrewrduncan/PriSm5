@@ -35,7 +35,7 @@ fn shadow() -> bool {
 /// `DS_NATIVE_GFX=replace`: fully admitted direct draws are handed back to the CP
 /// (`native_vm::gfx_shadow::replace`), which runs them natively into the translated path's own
 /// images instead of drawing them. Every draw is examined, not only on sampled flips.
-fn replace() -> bool {
+pub fn replace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_GFX").ok().as_deref() == Some("replace"))
 }
@@ -268,6 +268,9 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
         }
     }
     if flip % 30 != 0 && !(replace() && crate::native_vm::gfx_shadow::replace_wanted()) {
+        if replace() {
+            crate::native_vm::gfx_shadow::tally("replacement stopped or capped");
+        }
         return None;
     }
     let mut words: Vec<(u32, u32)> = Vec::with_capacity(512);
@@ -292,9 +295,13 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
         .clone();
     c.draws += 1;
     let state_ok = verdict.is_none();
+    let mut first_why: Option<String> = None;
     match verdict {
         None => c.admitted += 1,
-        Some(why) => *c.refused.entry(why).or_default() += 1,
+        Some(why) => {
+            first_why = Some(format!("state: {why}"));
+            *c.refused.entry(why).or_default() += 1
+        }
     }
     // Programs: NGG primitive (ES registers: PGM_LO_ES 0xC8; RSRC and user data in the GS ones,
     // 0x8A and 0x8C) and pixel (0x08, 0x0A, 0x0C). Wave32 bits: VGT_SHADER_STAGES_EN.GS_W32_EN,
@@ -310,7 +317,9 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
             if why == "pending" {
                 pending = true;
             } else {
-                *c.prog_refused.entry(reason_class(name, why)).or_default() += 1;
+                let class = reason_class(name, why);
+                first_why.get_or_insert_with(|| format!("program: {class}"));
+                *c.prog_refused.entry(class).or_default() += 1;
             }
         }
     }
@@ -380,6 +389,7 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
                     return Some(d);
                 };
                 note_refusal(why, &d);
+                crate::native_vm::gfx_shadow::tally(why);
                 return None;
             }
             if crate::native_vm::gfx_shadow::wanted() {
@@ -387,6 +397,13 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
             }
             return None;
         }
+        if replace() {
+            crate::native_vm::gfx_shadow::tally(if direct.is_none() { "indirect, base vertex or first instance" } else { "not in replace or shadow mode" });
+        }
+        return None;
+    }
+    if replace() {
+        crate::native_vm::gfx_shadow::tally(&if pending { "program pending".to_string() } else { first_why.unwrap_or_else(|| "state or program refused".into()) });
     }
     None
 }

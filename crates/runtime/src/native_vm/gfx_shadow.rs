@@ -90,7 +90,70 @@ static SHADOW: Mutex<Option<Shadow>> = Mutex::new(None);
 
 /// A replacement refused by the caller before `replace` (logged per reason, first 4 then
 /// powers of two); false, the translated draw runs.
+/// Title coverage (replace mode): every non-predicated draw, and per draw that stays
+/// translated one reason (hex values blanked). Logged every 300 flips as
+/// `native gfx title: X of Y draws native`.
+struct Tally {
+    draws: u64,
+    native: u64,
+    reasons: std::collections::HashMap<String, u64>,
+    flip: u64,
+}
+
+static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
+
+fn blank_hex(why: &str) -> String {
+    let mut out = String::with_capacity(why.len());
+    let b = why.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'0' && i + 1 < b.len() && b[i + 1] == b'x' {
+            out.push('X');
+            i += 2;
+            while i < b.len() && b[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out.chars().take(120).collect()
+}
+
+/// One non-predicated draw in replace mode; logs the coverage line every 300 flips.
+pub fn count_draw() {
+    let flip = crate::gpu::capture::flips();
+    let mut g = TALLY.lock();
+    let t = g.get_or_insert_with(|| Tally { draws: 0, native: 0, reasons: Default::default(), flip });
+    t.draws += 1;
+    if flip != t.flip {
+        t.flip = flip;
+        if flip % 300 == 0 {
+            let mut top: Vec<_> = t.reasons.iter().collect();
+            top.sort_by(|a, b| b.1.cmp(a.1));
+            let top: Vec<String> = top.iter().take(12).map(|(w, n)| format!("{w} {n}")).collect();
+            crate::info!("native gfx title (flip {flip}): {} of {} draws native ({:.1}%); refusals: {}", t.native, t.draws, 100.0 * t.native as f64 / t.draws.max(1) as f64, top.join("; "));
+        }
+    }
+}
+
+/// The reason the current draw stays translated.
+pub fn tally(why: &str) {
+    let mut g = TALLY.lock();
+    if let Some(t) = g.as_mut() {
+        *t.reasons.entry(blank_hex(why)).or_default() += 1;
+    }
+}
+
+fn tally_native() {
+    if let Some(t) = TALLY.lock().as_mut() {
+        t.native += 1;
+    }
+}
+
 pub fn early(why: &'static str) -> bool {
+    tally(why);
     static N: Mutex<Option<std::collections::HashMap<&'static str, u64>>> = Mutex::new(None);
     let n = {
         let mut g = N.lock();
@@ -107,6 +170,7 @@ pub fn early(why: &'static str) -> bool {
 /// A sampled view refused by `images::prepare_native_sample_why`, per reason and format
 /// (first 4, then powers of two).
 pub fn early_view(why: &'static str, t: &crate::gpu::desc::Tsharp) -> bool {
+    tally(&format!("sampled view: {why} (format {} type {})", t.format, t.ty));
     static N: Mutex<Option<std::collections::HashMap<(&'static str, u16, u32), u64>>> = Mutex::new(None);
     let n = {
         let mut g = N.lock();
@@ -495,22 +559,31 @@ pub fn replace_wanted() -> bool {
 /// runs): depth or stencil, a colour view, a target without a current exported image, or one
 /// whose size, mips, layers or modifier the native target cannot take.
 pub fn replace(d: DrawIn) -> bool {
-    let Some(Some(m)) = MIRROR.get() else { return false };
+    let Some(Some(m)) = MIRROR.get() else {
+        tally("no native VM mirror");
+        return false;
+    };
     if !replace_wanted() {
+        tally("replacement stopped or capped");
         return false;
     }
     let t0 = Instant::now();
     match replace_run(m, &d) {
         Ok(note) if verify_pending() => {
+            tally("verify run");
             crate::info!("native gfx verify: native run done ({note}); the translated draw runs next");
             false
         }
         Ok(note) => {
             let n = REPLACED.fetch_add(1, Relaxed) + 1;
-            crate::info!("native gfx replace: draw {n}: {note}, {:.1} ms with handoff", t0.elapsed().as_secs_f64() * 1e3);
+            tally_native();
+            if n <= 16 || n.is_power_of_two() {
+                crate::info!("native gfx replace: draw {n}: {note}, {:.1} ms with handoff", t0.elapsed().as_secs_f64() * 1e3);
+            }
             true
         }
         Err(e) => {
+            tally(e.split(" (").next().unwrap_or(&e));
             let stop = e.starts_with("STOP");
             // The first 4 of each reason (its text up to the first '(' or digit run).
             static NOTES: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);

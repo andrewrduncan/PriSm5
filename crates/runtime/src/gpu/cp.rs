@@ -8103,7 +8103,14 @@ impl Cp {
                 // DS_NATIVE_GFX: census/shadow draws; replace mode hands back a draw to run
                 // natively instead (not predicated draws): the translated queue is flushed first.
                 #[cfg(target_os = "linux")]
-                let native = if super::native_gfx::on() && h & 1 == 0 { super::native_gfx::draw(self, args.as_ref()) } else { None };
+                let native = if super::native_gfx::on() && h & 1 == 0 {
+                    if super::native_gfx::replace() {
+                        crate::native_vm::gfx_shadow::count_draw();
+                    }
+                    super::native_gfx::draw(self, args.as_ref())
+                } else {
+                    None
+                };
                 #[cfg(target_os = "linux")]
                 let replaced = native.is_some_and(|mut d| {
                     // Host image table: the exact sampled views, prepared through the translated
