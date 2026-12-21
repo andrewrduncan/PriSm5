@@ -215,7 +215,7 @@ static CACHE_IMAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[cfg(gpu_metal)]
 pub(in crate::gpu) fn reset_draw_cache_stats() {
-    for counter in CACHE_PREP.iter().flatten().chain(&CACHE_IMAGES) {
+    for counter in CACHE_PREP.iter().flatten().chain(&CACHE_IMAGES).chain(CENSUS.iter().flatten()) {
         counter.store(0, Ordering::Relaxed);
     }
 }
@@ -224,10 +224,63 @@ pub(in crate::gpu) fn reset_draw_cache_stats() {
 pub(in crate::gpu) fn draw_cache_line() -> String {
     let [[vs, vs_hits], [ps, ps_hits]] = CACHE_PREP.each_ref().map(|a| a.each_ref().map(|v| v.load(Ordering::Relaxed)));
     let [images, image_hits] = CACHE_IMAGES.each_ref().map(|v| v.load(Ordering::Relaxed));
-    if vs + ps == 0 {
-        return String::new();
+    let mut line = String::new();
+    if vs + ps != 0 {
+        line = format!("    draw cache (gpu-gfx profile window): vertex {vs_hits}/{vs}, pixel {ps_hits}/{ps}, sampled bindings {image_hits}/{images}\n");
     }
-    format!("    draw cache (gpu-gfx profile window): vertex {vs_hits}/{vs}, pixel {ps_hits}/{ps}, sampled bindings {image_hits}/{images}\n")
+    if census_on() {
+        use std::fmt::Write;
+        let _ = write!(line, "    Metal per-draw census (changed/compared)");
+        for (name, counters) in ["user dwords", "data-only scalar dwords", "other scalar dwords", "V# descriptors", "T# descriptors", "samplers", "stages with different reads or words"].into_iter().zip(&CENSUS) {
+            let [n, changed] = counters.each_ref().map(|v| v.load(Ordering::Relaxed));
+            let _ = write!(line, ", {name} {changed}/{n}");
+        }
+        line.push('\n');
+    }
+    line
+}
+
+#[cfg(gpu_metal)]
+static CENSUS: [[AtomicU64; 2]; 7] = [const { [const { AtomicU64::new(0) }; 2] }; 7];
+
+#[cfg(gpu_metal)]
+fn census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_GPU_PERDRAW_CENSUS").ok().as_deref() == Some("1"))
+}
+
+#[cfg(gpu_metal)]
+fn census_stage(p: &Prepared, previous: &mut Option<Prepared>) {
+    let old = previous.replace(p.clone());
+    let Some(old) = old.filter(|old| old.addr == p.addr && std::sync::Arc::ptr_eq(&old.tr, &p.tr)) else { return };
+    let note = |kind: usize, changed: bool| {
+        CENSUS[kind][0].fetch_add(1, Ordering::Relaxed);
+        if changed {
+            CENSUS[kind][1].fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    for (a, b) in p.user.iter().zip(old.user.iter()).take(p.tr.spec.user_sgprs as usize) {
+        note(0, a != b);
+    }
+    // Compare scalar results by their upload slots so moving a ring allocation
+    // does not itself count as a change in the data read from it.
+    let mut slot = rdna::translate::SGPR_DATA_USER as usize;
+    for (load, &data) in p.tr.plan.loads.iter().zip(&p.tr.plan.load_data) {
+        let end = slot + load.dwords as usize;
+        for (a, b) in p.sgpr_data[slot..end].iter().zip(&old.sgpr_data[slot..end]) {
+            note(if data { 1 } else { 2 }, a != b);
+        }
+        slot = end;
+    }
+    for (a, b) in p.resources.iter().zip(&old.resources) {
+        match (a, b) {
+            (Resolved::Buffer(a), Resolved::Buffer(b)) => note(3, a != b),
+            (Resolved::Image(a), Resolved::Image(b)) => note(4, a != b),
+            (Resolved::Sampler(a), Resolved::Sampler(b)) => note(5, a != b),
+            _ => {}
+        }
+    }
+    note(6, p.words != old.words || p.reads != old.reads);
 }
 
 #[cfg(gpu_metal)]
@@ -3768,6 +3821,18 @@ impl Exec {
             };
         }
         lap.mark(2);
+        #[cfg(gpu_metal)]
+        if census_on() && crate::gpu::cpu_profile::active() {
+            thread_local! {
+                static LAST: std::cell::RefCell<[Option<Prepared>; 2]> = const { std::cell::RefCell::new([None, None]) };
+            }
+            LAST.with_borrow_mut(|last| {
+                census_stage(&vs, &mut last[0]);
+                if let Some(p) = &ps {
+                    census_stage(p, &mut last[1]);
+                }
+            });
+        }
         // (`DS_ITEM_CENSUS=1`: the draw's content for the lookup in the frame before.)
         if super::super::itemcensus::on() {
             super::super::itemcensus::note(pass_key(cp), &vs, ps.as_ref(), a.index.map(|i| i.0), a.count);
