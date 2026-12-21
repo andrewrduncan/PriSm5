@@ -110,6 +110,12 @@ struct Code {
     programs: HashMap<u64, Result<Arc<Placed>, String>>,
     /// Programs' words and resources by (code base, RSRC1, RSRC2, wave): the analysis is done once.
     plans: HashMap<(u64, u32, u32, u8), Result<Arc<PlanInfo>, String>>,
+    /// Placed host code by its bytes' hash: programs that differ only in what their descriptors
+    /// say (not in their code) share one copy.
+    placed: HashMap<u64, Vec<(Arc<[u32]>, u64)>>,
+    /// [new program ids, lifted (store misses), store hits, placements shared, us preparing
+    /// new program ids]
+    stats: [u64; 5],
 }
 
 pub struct NativeBackend {
@@ -313,6 +319,7 @@ impl NativeBackend {
         if let Some(p) = self.code.lock().unwrap().programs.get(&id) {
             return p.clone();
         }
+        let t_new = std::time::Instant::now();
         let access = access(resources, &snapshot);
         let plan = ComputePlan::new(words, launch).map_err(|e| e.0)?;
         let prepared = reenc::prepare(&plan, Descriptors::Guest(DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() })).map_err(|e| e.0);
@@ -336,11 +343,23 @@ impl NativeBackend {
             if let Some(why) = self.store.quarantined(&key) {
                 return Err(format!("quarantined: {why}"));
             }
-            let (lifted, _, _) = self.store.get_or_lift(&key, || self.bridge.lift_wave(self.gfx, wave, &key.listing, Some(rsrc2), 0))?;
+            let mut lifted_now = false;
+            let (lifted, _, _) = self.store.get_or_lift(&key, || {
+                lifted_now = true;
+                self.bridge.lift_wave(self.gfx, wave, &key.listing, Some(rsrc2), 0)
+            })?;
+            {
+                let mut c = self.code.lock().unwrap();
+                c.stats[0] += 1;
+                c.stats[if lifted_now { 1 } else { 2 }] += 1;
+            }
             self.place(&lifted, access)
         });
         let placed = placed.map(Arc::new);
-        self.code.lock().unwrap().programs.insert(id, placed.clone());
+        let mut c = self.code.lock().unwrap();
+        c.stats[4] += t_new.elapsed().as_micros() as u64;
+        c.programs.insert(id, placed.clone());
+        drop(c);
         placed
     }
 
@@ -350,7 +369,14 @@ impl NativeBackend {
         if need > CODE_BLOCK {
             return Err(format!("program of {} bytes is larger than a code block", bytes.len()));
         }
+        let mut h = Fnv::new();
+        h.add(&lifted.code);
+        let hash = h.0;
         let mut code = self.code.lock().unwrap();
+        if let Some(&(_, va)) = code.placed.get(&hash).and_then(|v| v.iter().find(|(c, _)| **c == *lifted.code)) {
+            code.stats[3] += 1;
+            return Ok(Placed { va, vgprs: lifted.vgprs.max(1), access });
+        }
         if code.blocks.is_empty() || code.used + need > CODE_BLOCK {
             code.blocks.push(GpuBuf::shader_data(&self.dev, CODE_BLOCK, true)?);
             code.used = 0;
@@ -359,7 +385,9 @@ impl NativeBackend {
         code.used += need;
         let block = code.blocks.last().unwrap();
         block.write(at, &bytes);
-        Ok(Placed { va: block.va + at, vgprs: lifted.vgprs.max(1), access })
+        let va = block.va + at;
+        code.placed.entry(hash).or_default().push((lifted.code.as_slice().into(), va));
+        Ok(Placed { va, vgprs: lifted.vgprs.max(1), access })
     }
 
     /// The list's work as backend-amd items, or why the native path cannot run it.
@@ -762,12 +790,17 @@ impl Backend for NativeBackend {
         let refused = code.programs.values().filter(|p| p.is_err()).count();
         let _ = write!(
             out,
-            "native: {} lists, {} dispatches, {} programs ({} refused), {} KiB code; ",
+            "native: {} lists, {} dispatches, {} programs ({} refused), {} KiB code; program ids made {} ({} ms): lifted {}, from the store {}, code shared {}; ",
             self.lists.load(Ordering::Relaxed),
             self.dispatches.load(Ordering::Relaxed),
             code.programs.len(),
             refused,
-            (code.blocks.len().saturating_sub(1) as u64 * CODE_BLOCK + code.used) >> 10
+            (code.blocks.len().saturating_sub(1) as u64 * CODE_BLOCK + code.used) >> 10,
+            code.stats[0],
+            code.stats[4] / 1000,
+            code.stats[1],
+            code.stats[2],
+            code.stats[3]
         );
         drop(code);
         if let Some(r) = self.refused.get() {

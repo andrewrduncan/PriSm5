@@ -178,6 +178,9 @@ struct Counts {
     reported_writes: AtomicU64,
     edges_skipped: AtomicU64,
     gpu_edges: AtomicU64,
+    /// Microseconds in routing, native submissions (translation and making reads current
+    /// included), Vulkan submissions.
+    us: [AtomicU64; 3],
     gpu_wrote_missing: AtomicU64,
     late_refusals: AtomicU64,
 }
@@ -567,7 +570,9 @@ impl Backend for Composite {
         let lane = self.lane(q);
         let mut lane = lane.lock();
         self.counts.lists.fetch_add(1, Relaxed);
+        let t_route = Instant::now();
         let sides = if self.stages == Stages::None { vec![Side::Vulkan; list.work().len()] } else { self.route(&mut lane, &list) };
+        self.counts.us[0].fetch_add(t_route.elapsed().as_micros() as u64, Relaxed);
         // The pieces: runs of one backend.
         let mut pieces: Vec<(Side, std::ops::Range<u32>)> = Vec::new();
         for (i, &s) in sides.iter().enumerate() {
@@ -614,6 +619,7 @@ impl Backend for Composite {
                     }
                 }
             }
+            let t_piece = Instant::now();
             let (side, t, done) = match side {
                 Side::Vulkan => {
                     let t = self.vulkan.submit(q, piece);
@@ -635,6 +641,7 @@ impl Backend for Composite {
                 },
             };
             self.counts.pieces[side_index(side)].fetch_add(1, Relaxed);
+            self.counts.us[1 + (side == Side::Vulkan) as usize].fetch_add(t_piece.elapsed().as_micros() as u64, Relaxed);
             lane.tails[side_index(side)] = Some(t);
             lane.last = Some((side, holds_barrier));
             lane.open.push(done);
@@ -728,7 +735,7 @@ impl Backend for Composite {
         let n = |a: &AtomicU64| a.load(Relaxed);
         let _ = writeln!(
             out,
-            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us), edges skipped {}, GPU edges {}; {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
+            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us), edges skipped {}, GPU edges {}; ms routing {} native submits {} Vulkan submits {}; {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
             self.lanes.lock().values().map(|l| l.lock().decisions.len()).sum::<usize>(),
             n(&c.lists),
             n(&c.split),
@@ -740,6 +747,9 @@ impl Backend for Composite {
             n(&c.cpu_wait_us),
             n(&c.edges_skipped),
             n(&c.gpu_edges),
+            n(&c.us[0]) / 1000,
+            n(&c.us[1]) / 1000,
+            n(&c.us[2]) / 1000,
             n(&c.made_current),
             n(&c.reported_writes),
             n(&c.refused),
