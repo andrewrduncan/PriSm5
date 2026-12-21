@@ -321,6 +321,15 @@ impl DrmKernel {
             return Err(format!("amdgpu_bo_list_create_raw ({} BOs): {}", entries.len(), drm::errno_text(r)));
         }
         self.list = Some((self.generation, h));
+        // DS_NATIVE_BUF_LOG=1: the submit BO list's size as it grows (CS cost scales with it).
+        if std::env::var("DS_NATIVE_BUF_LOG").as_deref() == Ok("1") {
+            static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+            if entries.len() >= last + last / 10 + 1 {
+                LAST.store(entries.len(), std::sync::atomic::Ordering::Relaxed);
+                eprintln!("native bo list: {} BOs (generation {})", entries.len(), self.generation);
+            }
+        }
         Ok(h)
     }
 

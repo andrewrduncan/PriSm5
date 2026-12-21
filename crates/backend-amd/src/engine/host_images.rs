@@ -230,7 +230,15 @@ impl NativeBackend {
         let mut lifted_now = false;
         let (lifted, _, _) = self.store.get_or_lift(&key, || {
             lifted_now = true;
-            self.bridge.lift_wave(self.gfx, launch.wave, &key.listing, Some(launch.rsrc2), 0)
+            let lifted = self.bridge.lift_wave(self.gfx, launch.wave, &key.listing, Some(launch.rsrc2), 0);
+            // DS_NATIVE_DUMP_REFUSED=<dir>: the listing of each refused lift, once per listing.
+            if let (Err(e), Ok(dir)) = (&lifted, std::env::var("DS_NATIVE_DUMP_REFUSED")) {
+                let name = format!("{dir}/{:016x}.s", super::native_table::fast_hash(key.listing.as_bytes()));
+                if !std::path::Path::new(&name).exists() {
+                    let _ = std::fs::write(&name, format!("; {e}\n; rsrc2 {:#x}\n{}", launch.rsrc2, key.listing));
+                }
+            }
+            lifted
         })?;
         {
             let mut code = self.code.lock().unwrap();
