@@ -177,7 +177,23 @@ impl Census {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for (i, r) in resources.iter().enumerate() {
             let Some(d) = r.1.iter().map(|p| word(p, &user, code_base)).collect::<Option<Vec<u32>>>() else { continue };
-            std::hash::Hash::hash(&(i, &d), &mut h);
+            // The verdict key leaves out base addresses (V# and T# bases, global pointers):
+            // ring-allocated descriptors move every frame. The replacement prepares again with
+            // the exact descriptors (`gfx_shadow::stage_host`) and refuses there.
+            let mut k = d.clone();
+            match r.0 {
+                ResKind::Buffer if k.len() >= 2 => {
+                    k[0] = 0;
+                    k[1] &= !0xFFFF;
+                }
+                ResKind::Image if k.len() >= 2 => {
+                    k[0] = 0;
+                    k[1] &= !0xFF;
+                }
+                ResKind::Global => k.clear(),
+                _ => {}
+            }
+            std::hash::Hash::hash(&(i, &k), &mut h);
             match r.0 {
                 ResKind::Buffer => buffers[i] = d.try_into().ok(),
                 ResKind::Sampler => samplers[i] = d.try_into().ok(),
