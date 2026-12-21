@@ -191,6 +191,7 @@ fn host_format(guest: u16) -> Option<HostImageFormat> {
         11 => R16Uint,
         13 => R16Float,
         14 => Rg8Unorm,
+        18 => Rg8Uint,
         20 => R32Uint,
         22 => R32Float,
         29 => Rg16Float,
@@ -633,6 +634,17 @@ mod tests {
         let offset = (plan.layout.slice_size + mip.offset) as usize;
         assert_eq!(&host[offset..offset + 96], &[42; 96]);
         assert_eq!(host.iter().filter(|&&byte| byte != 0).count(), 24 * 12 * 4);
+    }
+
+    #[test]
+    fn gfx12_shadow_keeps_captured_sw5_rg8_uint_typed() {
+        let words = [0x04625020, 0xc120_0000, 0x010d_c1df, 0x9050_022c, 0, 0x0070_0000, 0, 0];
+        let plan = LinearImagePlan::new(GfxLevel::Gfx12, GuestTexture::decode(words), None).unwrap();
+        let desc = plan.descriptor(GfxLevel::Gfx12, 0x8000_0000, plan.size()).unwrap();
+        assert_eq!((desc[1] >> 17) & 255, 18);
+        assert_eq!((desc[3] >> 20) & 31, 0);
+        assert_eq!(desc[3] & 4095, 0x22c);
+        assert_eq!(plan.guest.element_bytes, 2);
     }
 
     #[test]
