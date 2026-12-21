@@ -2120,6 +2120,109 @@ fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
     (&e.0, &e.1)
 }
 
+/// Register writes that invalidate a cached vertex or pixel preparation.
+#[cfg(gpu_metal)]
+pub(super) struct DrawStageRegMasks {
+    sh: [u8; super::cp::SH_DWORDS],
+    ctx: [u8; super::cp::CTX_DWORDS],
+}
+
+#[cfg(gpu_metal)]
+impl DrawStageRegMasks {
+    pub(super) fn get() -> &'static Self {
+        static MASKS: std::sync::OnceLock<DrawStageRegMasks> = std::sync::OnceLock::new();
+        MASKS.get_or_init(|| {
+            let mut sh = [0; super::cp::SH_DWORDS];
+            let mut ctx = [0; super::cp::CTX_DWORDS];
+            for (bit, kind) in [StageKind::Vertex, StageKind::Pixel].into_iter().enumerate() {
+                let (sh_regs, ctx_regs) = reg_lists(kind);
+                for &i in sh_regs {
+                    sh[i as usize] |= 1 << bit;
+                }
+                for &a in ctx_regs {
+                    ctx[((a - 0x28000) / 4) as usize] |= 1 << bit;
+                }
+            }
+            Self { sh, ctx }
+        })
+    }
+
+    pub(super) fn mask(&self, space: Space, index: u32) -> u8 {
+        match space {
+            Space::Sh => self.sh.get(index as usize).copied().unwrap_or(0),
+            Space::Ctx => self.ctx.get(index as usize).copied().unwrap_or(0),
+            Space::Uc => 0,
+        }
+    }
+}
+
+/// Read live register values and disqualify a preparation if it uses a register
+/// outside the list tracked by the command processor.
+#[cfg(gpu_metal)]
+pub(super) struct DrawStageRegs<'a> {
+    cp: &'a Cp,
+    masks: &'static DrawStageRegMasks,
+    bit: u8,
+    pub missed: std::cell::Cell<bool>,
+}
+
+#[cfg(gpu_metal)]
+impl<'a> DrawStageRegs<'a> {
+    pub(super) fn new(cp: &'a Cp, kind: StageKind) -> Self {
+        Self { cp, masks: DrawStageRegMasks::get(), bit: 1 << kind as u8, missed: std::cell::Cell::new(false) }
+    }
+}
+
+#[cfg(gpu_metal)]
+impl RegRead for DrawStageRegs<'_> {
+    fn sh(&self, i: u32) -> u32 {
+        if self.masks.mask(Space::Sh, i) & self.bit == 0 {
+            self.missed.set(true);
+        }
+        self.cp.sh(i)
+    }
+
+    fn ctx(&self, a: u32) -> u32 {
+        if self.masks.mask(Space::Ctx, (a - 0x28000) / 4) & self.bit == 0 {
+            self.missed.set(true);
+        }
+        self.cp.ctx(a)
+    }
+}
+
+#[cfg(gpu_metal)]
+pub(super) fn draw_cache_gens(vs: u64) -> Option<[u64; 3]> {
+    static PROBE_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *PROBE_ENV.get_or_init(|| std::env::var_os("DS_PROBE").is_some())
+        || PROBE_ON.load(std::sync::atomic::Ordering::Acquire)
+        || super::capture::vs_dump_for(vs).is_some()
+        || ps_tests_census()
+        || mrtz_census()
+        || r2_check()
+        || lean::check_on()
+        || repeat_stats_on()
+    {
+        return None;
+    }
+    let registrations = crate::hle::libs::agc::shader_registrations();
+    (registrations == guest_gpu::shader_metadata::published_shader_registrations()).then(|| [
+        super::tune::generation(),
+        BATCH_GEN.load(std::sync::atomic::Ordering::Acquire),
+        registrations,
+    ])
+}
+
+#[cfg(gpu_metal)]
+pub(super) fn cacheable_draw_program(p: &Prepared) -> bool {
+    // Registered code is immutable for one registration. Check that preparation
+    // kept the registered instructions, including when the full path links calls.
+    LOCAL_PROGRAMS.with(|m| {
+        m.borrow().get(&p.addr).is_some_and(|e| {
+            e.0 == crate::hle::libs::agc::shader_registrations() && Arc::ptr_eq(&e.2, &p.insts)
+        })
+    })
+}
+
 /// The registers a stage preparation reads, captured ahead of execution
 /// (values in the order of `reg_lists`).
 #[derive(Debug)]
@@ -2186,6 +2289,17 @@ impl RegRead for StageRegs {
 /// preparation kept them after the pages were mapped (DS_PREP_CHECK, run
 /// 20261013-064118).
 pub fn words_unchanged(p: &Prepared) -> bool {
+    compare_words(p, true)
+}
+
+/// A cache hit needs the same answer as a fresh reader, including the order
+/// in which that reader would discover stale forwarded entries.
+#[cfg(gpu_metal)]
+pub(super) fn draw_words_unchanged(p: &Prepared) -> bool {
+    super::forward::validate_unforwarded(&p.reads, || compare_words(p, false))
+}
+
+fn compare_words(p: &Prepared, forward: bool) -> bool {
     let checked = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) != p.map_gen;
     if checked && p.unread.iter().any(|&(a, n)| super::cp::guest_readable(a, n)) {
         return false;
@@ -2201,7 +2315,7 @@ pub fn words_unchanged(p: &Prepared) -> bool {
             return false;
         }
         let Some(want) = p.words.get(k..k + m) else { return false };
-        if super::forward::active() {
+        if forward && super::forward::active() {
             // As the reader sees them now (`gpu::forward`).
             #[cfg(gpu_metal)]
             let now = if let Some(words) = small.get_mut(..m) {

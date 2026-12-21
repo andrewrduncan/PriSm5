@@ -4224,6 +4224,8 @@ pub fn start_profiler() {
 
 /// Clears the samples and dispatch timings (`profile reset` control command).
 pub fn reset_profile() {
+    #[cfg(gpu_metal)]
+    exec::draw::reset_draw_cache_stats();
     crate::displayclock::reset_cadence();
     present::reset_stats();
     slotcensus::reset();
@@ -4284,6 +4286,8 @@ pub fn reset_profile() {
 /// The profile so far (`profile report` control command).
 pub fn profile_report() -> String {
     let mut s = profile_summary();
+    #[cfg(gpu_metal)]
+    s.push_str(&exec::draw::draw_cache_line());
     s.push_str(&exec::shader_profile());
     s.push_str(&drawcensus::lines(exec::profile_flips()));
     s.push_str(&exec::laps_report());

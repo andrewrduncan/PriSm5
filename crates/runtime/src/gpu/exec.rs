@@ -15716,6 +15716,8 @@ pub struct Exec {
     /// The last pixel stage prepared that reads no memory, with its `ps_epoch` and the
     /// tunables' generation (`draw::EMPTY_PS`).
     empty_ps: Option<(u64, u64, Prepared)>,
+    #[cfg(gpu_metal)]
+    draw_stage_cache: [draw::DrawStageCache; 2],
     last_draw_end: (u64, u64),
     /// The last draw's GPU-read arguments and index base (`DS_DRAW_STATS`).
     last_draw_where: (Option<u64>, Option<u64>),
@@ -17546,6 +17548,8 @@ impl Exec {
                 draw_same_ctx: false,
                 ps_epoch: 0,
                 empty_ps: None,
+                #[cfg(gpu_metal)]
+                draw_stage_cache: Default::default(),
                 last_draw_end: (u64::MAX, 0),
                 last_draw_where: (None, None),
                 draw_run: None,

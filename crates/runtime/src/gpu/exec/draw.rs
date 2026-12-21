@@ -191,6 +191,98 @@ struct BoundImages {
     stencil_views: Vec<hal::Image>,
 }
 
+#[cfg(gpu_metal)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StageCacheKey {
+    registers: (u64, u64),
+    generations: [u64; 3],
+    base_instance: Option<u16>,
+    mesh: bool,
+}
+
+#[cfg(gpu_metal)]
+#[derive(Default)]
+pub(super) struct DrawStageCache {
+    last_key: Option<StageCacheKey>,
+    prepared: Option<(StageCacheKey, Prepared)>,
+}
+
+#[cfg(gpu_metal)]
+static CACHE_PREP: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
+#[cfg(gpu_metal)]
+pub(in crate::gpu) fn reset_draw_cache_stats() {
+    for counter in CACHE_PREP.iter().flatten() {
+        counter.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(gpu_metal)]
+pub(in crate::gpu) fn draw_cache_line() -> String {
+    let [[vs, vs_hits], [ps, ps_hits]] = CACHE_PREP.each_ref().map(|a| a.each_ref().map(|v| v.load(Ordering::Relaxed)));
+    if vs + ps == 0 {
+        return String::new();
+    }
+    format!("    draw cache (gpu-gfx profile window): vertex {vs_hits}/{vs}, pixel {ps_hits}/{ps}\n")
+}
+
+#[cfg(gpu_metal)]
+impl DrawStageCache {
+    fn prepare(
+        &mut self, key: StageCacheKey, cp: &Cp, kind: shaders::StageKind,
+        ahead: Option<std::sync::Arc<crate::gpu::ahead::Slot>>,
+        prepare: impl FnOnce(&shaders::DrawStageRegs<'_>) -> Result<Prepared, String>,
+        fallback: impl FnOnce(&Cp) -> Result<Prepared, String>,
+    ) -> Result<Prepared, String> {
+        let profile = crate::gpu::cpu_profile::active();
+        if profile {
+            CACHE_PREP[kind as usize][0].fetch_add(1, Ordering::Relaxed);
+        }
+        let repeated = self.last_key.replace(key) == Some(key);
+        if let Some((_, p)) = self.prepared.as_ref().filter(|(old, p)| {
+            *old == key
+                && p.map_gen == crate::mem::MAP_GEN.load(Ordering::Acquire)
+                && shaders::depth_views_hold(p)
+                && shaders::draw_words_unchanged(p)
+        }) {
+            if profile {
+                CACHE_PREP[kind as usize][1].fetch_add(1, Ordering::Relaxed);
+            }
+            for r in &p.resources {
+                if let Resolved::Image(t) = r {
+                    crate::gpu::lodstats::note(&t.raw);
+                }
+            }
+            return Ok(p.clone());
+        }
+        self.prepared = None;
+        // Most changing states only occur once. Let the second occurrence prove
+        // that its full register dependency is covered before keeping it.
+        let regs = shaders::DrawStageRegs::new(cp, kind);
+
+        let p = match ahead.and_then(|s| crate::gpu::ahead::take(&s, cp, true))
+            .filter(|p| kind != shaders::StageKind::Vertex || key.mesh || !p.tr.spec.ngg_mesh)
+        {
+            Some(p) => p,
+            None if repeated => prepare(&regs)?,
+            None => return fallback(cp),
+        };
+        if !regs.missed.get() && p.unread.is_empty() && p.tr.spec.probe.is_none() && !shaders::lod_rotated(&p)
+            && !p.resources.iter().any(|r| matches!(r, Resolved::ImageTable(_)))
+            && shaders::cacheable_draw_program(&p)
+            && shaders::draw_cache_gens(if kind == shaders::StageKind::Vertex { p.addr } else { shaders::ngg_addr(cp) }) == Some(key.generations)
+        {
+            self.prepared = Some((key, p.clone()));
+        }
+        Ok(p)
+    }
+
+    fn clear(&mut self) {
+        self.last_key = None;
+        self.prepared = None;
+    }
+}
+
 /// Candidates between additions of an executor's counts to the shared ones.
 const DELTA_FLUSH: u64 = 1024;
 
@@ -3375,11 +3467,34 @@ impl Exec {
         let memo = super::super::tune::prep_memo();
         let memo = memo != 0 && super::super::replay::replaying() && (memo == 2 || cp.is_main_gfx());
         let memo_extra = base_slot.map_or(0, |s| s as u64 + 1) | (batched as u64) << 32;
-        let mut vs = match pre_vs.and_then(|s| crate::gpu::ahead::take(&s, cp, true)) {
-            Some(p) => p,
-            None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Vertex, cp.packet_addr(), cp, memo_extra), || prep_vs(cp))?,
-            None => prep_vs(cp)?,
+        #[cfg(gpu_metal)]
+        let stage_keys = cp.draw_stage_keys().filter(|_| {
+            !batched && !memo && !fg_composite && !super::super::fe2::on()
+                && super::super::tune::buffer_delta() != 2 && !self.held && !super::super::replay::replaying()
+        }).and_then(|keys| shaders::draw_cache_gens(vs_addr).map(|generations| (keys, generations))).map(|(keys, generations)| {
+            [
+                StageCacheKey { registers: keys[0], generations, base_instance: base_slot, mesh: mesh_draw },
+                StageCacheKey { registers: keys[1], generations, base_instance: None, mesh: false },
+            ]
+        });
+        let prepare_vs = |pre_vs: Option<std::sync::Arc<crate::gpu::ahead::Slot>>| match pre_vs.and_then(|s| crate::gpu::ahead::take(&s, cp, true)) {
+            Some(p) => Ok(p),
+            None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Vertex, cp.packet_addr(), cp, memo_extra), || prep_vs(cp)),
+            None => prep_vs(cp),
         };
+        #[cfg(gpu_metal)]
+        let mut vs = match stage_keys {
+            Some(keys) => self.draw_stage_cache[0].prepare(keys[0], cp, shaders::StageKind::Vertex, pre_vs, |regs| {
+                let prepare = || match base_slot {
+                    Some(slot) => shaders::with_base_instance(slot, || shaders::prepare_ngg(regs)),
+                    None => shaders::prepare_ngg(regs),
+                };
+                if mesh_draw { prepare() } else { shaders::without_mesh(prepare) }
+            }, prep_vs)?,
+            None => prepare_vs(pre_vs)?,
+        };
+        #[cfg(not(gpu_metal))]
+        let mut vs = prepare_vs(pre_vs)?;
         // (One prepared ahead does not know the draw.)
         if vs.tr.spec.ngg_mesh && !mesh_draw {
             vs = prep_vs(cp)?;
@@ -3396,6 +3511,8 @@ impl Exec {
         // pixel program registers (`Cp::ps_epoch`) and tunables is this draw's too. (`tune
         // buffer_delta` 2: prepared anyway and compared.)
         let tune_gen = super::super::tune::generation();
+        #[cfg(gpu_metal)]
+        let cache_ps = stage_keys.map(|keys| keys[1]);
         let taken = if ps_addr != 0 && !batched && !memo {
             self.empty_ps.as_ref().filter(|(e, g, p)| *e == self.ps_epoch && *g == tune_gen && p.addr == ps_addr).map(|(_, _, p)| p.clone())
         } else {
@@ -3405,6 +3522,10 @@ impl Exec {
         let ps_taken = taken.is_some();
         let mut ps = if ps_addr != 0 {
             match taken {
+                #[cfg(gpu_metal)]
+                None if cache_ps.is_some() => Some(self.draw_stage_cache[1].prepare(
+                    cache_ps.unwrap(), cp, shaders::StageKind::Pixel, pre_ps, |regs| shaders::prepare_ps(regs), |cp| shaders::prepare_ps(cp),
+                )?),
                 Some(p) => {
                     if super::laps() {
                         EMPTY_PS[0].fetch_add(1, Ordering::Relaxed);
@@ -3554,6 +3675,10 @@ impl Exec {
                 super::READ_WAIT_WORDS[if same { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
             } else if !super::read_early(read_from, &vs) && !ps.as_ref().is_some_and(|p| super::read_early(read_from, p)) {
                 break;
+            }
+            #[cfg(gpu_metal)]
+            if stage_keys.is_some() {
+                self.draw_stage_cache.iter_mut().for_each(DrawStageCache::clear);
             }
             read_from = super::done_seq();
             vs = prep_vs(cp)?;

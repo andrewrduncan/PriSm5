@@ -286,6 +286,27 @@ pub fn repeat_ends_line() -> String {
     v.iter().take(6).map(|(c, k)| format!("{k:#x} {c}")).collect::<Vec<_>>().join(", ")
 }
 
+#[cfg(gpu_metal)]
+struct StageCacheRegs {
+    id: u64,
+    epochs: [u64; 2],
+    masks: &'static super::shaders::DrawStageRegMasks,
+}
+
+#[cfg(gpu_metal)]
+impl StageCacheRegs {
+    fn new() -> Option<Self> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        ON.get_or_init(|| std::env::var("DS_DRAW_CACHE").ok().as_deref() == Some("1"))
+            .then(|| Self {
+                id: NEXT.fetch_add(1, Ordering::Relaxed),
+                epochs: [0; 2],
+                masks: super::shaders::DrawStageRegMasks::get(),
+            })
+    }
+}
+
 pub struct Cp {
     pub name: String,
     /// The event id of this queue's end-of-pipe interrupts: 0 for graphics,
@@ -316,6 +337,8 @@ pub struct Cp {
     same_run: u32,
     pub compute: bool,
     pub regs: Regs,
+    #[cfg(gpu_metal)]
+    stage_cache: Option<StageCacheRegs>,
     /// `DS_IR_CHECK=1`: the work IR's own state and node beside this one's (`gpu::ircheck`).
     ir_check: Option<Box<super::ircheck::IrCheck>>,
     list_mode: bool,
@@ -3303,6 +3326,8 @@ impl Cp {
             same_run: 0,
             compute,
             regs: Regs::new(),
+            #[cfg(gpu_metal)]
+            stage_cache: (!compute).then(StageCacheRegs::new).flatten(),
             ir_check: super::ircheck::on().then(|| Box::new(super::ircheck::IrCheck::new(CTX_DWORDS, SH_DWORDS, UC_DWORDS, context_defaults()))),
             list_mode: false,
             list_completion: None,
@@ -3425,7 +3450,21 @@ impl Cp {
         }
     }
 
+    #[cfg(gpu_metal)]
+    pub(super) fn draw_stage_keys(&self) -> Option<[(u64, u64); 2]> {
+        self.stage_cache.as_ref().map(|s| s.epochs.map(|epoch| (s.id, epoch)))
+    }
+
+    #[cfg(gpu_metal)]
+    fn invalidate_draw_stages(&mut self) {
+        if let Some(s) = self.stage_cache.as_mut() {
+            s.epochs.iter_mut().for_each(|epoch| *epoch += 1);
+        }
+    }
+
     pub fn set_chunk_state(&mut self, s: &ChunkState) {
+        #[cfg(gpu_metal)]
+        self.invalidate_draw_stages();
         self.repeat_ok = false;
         self.ctx_dirty = true;
         self.ps_dirty = true;
@@ -6635,6 +6674,8 @@ impl Cp {
     /// bottom-right corners 0x40004000: the title leaves these unprogrammed
     /// for ordinary draws).
     fn clear_context(&mut self) {
+        #[cfg(gpu_metal)]
+        self.invalidate_draw_stages();
         self.regs.ctx.fill(0);
         self.ctx_dirty = true;
         for &(i, val) in context_defaults() {
@@ -7279,6 +7320,12 @@ impl Cp {
             }
             if space == Space::Sh && (0x08..0x2C).contains(&index) && v[index as usize] != value {
                 self.ps_dirty = true;
+            }
+            #[cfg(gpu_metal)]
+            if let Some(s) = self.stage_cache.as_mut().filter(|_| v[index as usize] != value) {
+                let stages = s.masks.mask(space, index);
+                s.epochs[0] += u64::from(stages & 1);
+                s.epochs[1] += u64::from(stages >> 1);
             }
             v[index as usize] = value;
         }
@@ -9830,6 +9877,8 @@ impl Cp {
             State::Context(ContextStack::Push) => self.ctx_stack.push(self.regs.ctx.clone()),
             State::Context(ContextStack::Pop) => match self.ctx_stack.pop() {
                 Some(c) => {
+                    #[cfg(gpu_metal)]
+                    self.invalidate_draw_stages();
                     self.regs.ctx = c;
                     self.ctx_dirty = true;
                 }
@@ -9840,7 +9889,11 @@ impl Cp {
                 self.clear_context();
             }
             State::Context(ContextStack::Unknown(other)) => crate::warn!("gpu[{}]: unknown context state operation {other}", self.name),
-            State::ResetShader => self.regs.sh.fill(0),
+            State::ResetShader => {
+                #[cfg(gpu_metal)]
+                self.invalidate_draw_stages();
+                self.regs.sh.fill(0);
+            }
             State::ContextControl => {}
         }
     }

@@ -667,6 +667,18 @@ pub fn uncovered(reads: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
     })
 }
 
+/// Cache validation compares the preparation's coalesced read ranges. If
+/// forwarding overlaps one, a fresh reader could encounter a stale entry
+/// after consuming an earlier word of it. Leave that ordering to the reader.
+#[cfg(gpu_metal)]
+pub(super) fn validate_unforwarded(reads: &[(u64, u64)], validate: impl FnOnce() -> bool) -> bool {
+    if reads.is_empty() {
+        return validate();
+    }
+    let before = GEN.load(Ordering::Acquire);
+    uncovered(reads).is_none() && validate() && GEN.load(Ordering::Acquire) == before
+}
+
 /// What is known of a program whose bound buffer covers structures a command processor wrote
 /// (`claimed`): the times it was found to have left them alone, or that it did write one.
 #[derive(Clone, Copy, PartialEq, Debug)]
