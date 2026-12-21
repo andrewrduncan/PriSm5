@@ -444,7 +444,9 @@ fn validate_guest(r: impl Fn(u32) -> u32, target: ColorTarget, count: u32, depth
         if r(0x28040) & 3 != 0 || r(0x28044) & 1 != 0 || r(0x28000) != 0 {
             return Err("GFX12 depth/stencil surface or clear".into());
         }
-        if r(0x28238) & r(0x2823c) != 0xf || r(0x28714) != 4 || r(0x28710) != 0
+        // COL_FORMAT 4 enables just export 0. Stale masks on other targets
+        // cannot create an export and must not veto this single-target draw.
+        if r(0x28238) & r(0x2823c) & 0xf != 0xf || r(0x28714) != 4 || r(0x28710) != 0
             || r(0x28808) != 0x00cc_0010 || r(0x2880c) != 0x10
             || if dcc { r(0x28780) != 0x6501_0501 } else { r(0x28780) & (1 << 30) != 0 }
         {
@@ -974,6 +976,20 @@ mod tests {
         }
         ps.user.pop();
         assert!(template.bind(target, &es, &ps, 280, 412).is_err());
+    }
+
+    #[test]
+    fn gfx12_single_export_ignores_inactive_mrt_masks() {
+        let mut guest = super::super::reemit::parse_regset(include_str!("../../tests/data/des-2809-regset15.txt"), 15).unwrap();
+        let target = ColorTarget { va: 0x4000_0000, width: 1920, height: 540, layout: ColorLayout::Linear };
+        guest.retain(|(address, _)| !matches!(*address, 0x28238 | 0x2823c));
+        guest.extend([(0x28238, u32::MAX), (0x2823c, u32::MAX)]);
+        let template = prepare_preallocated_draw(&guest, target, 6).unwrap();
+        assert_eq!(template.state.regs[&0x28850], 0xf);
+        assert_eq!(template.state.regs[&0x28854], 0xf);
+        guest.retain(|(address, _)| *address != 0x28714);
+        guest.push((0x28714, 0x44));
+        assert!(prepare_preallocated_draw(&guest, target, 6).is_err());
     }
 
     #[test]
