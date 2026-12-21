@@ -306,12 +306,12 @@ impl NativeBackend {
         }
         let plan = LinearImagePlan::new(self.gfx, GuestTexture::decode(plain), Some(GUEST_PIPES_LOG2)).map_err(|e| {
             // The first T#s of each refusal, for the shadow owner (the skip table drops hex).
-            static SEEN: Mutex<Option<HashMap<&'static str, u32>>> = Mutex::new(None);
+            static SEEN: Mutex<Option<HashMap<(&'static str, u32, u32, u32, u32), u32>>> = Mutex::new(None);
             let mut seen = SEEN.lock().unwrap();
-            let n = seen.get_or_insert_with(Default::default).entry(e).or_insert(0);
-            if *n < 4 {
-                *n += 1;
-                eprintln!("native shadow refused ({e}): T# {:08x?}", words);
+            let seen = seen.get_or_insert_with(Default::default);
+            if seen.len() < 64 && !seen.contains_key(&(e, plain[3] & 0xf3f0_0000, plain[5], plain[6], plain[7])) {
+                seen.insert((e, plain[3] & 0xf3f0_0000, plain[5], plain[6], plain[7]), 1);
+                eprintln!("native shadow refused ({e}): T# {:08x?} (as {:08x?})", words, plain);
             }
             format!("shadow: {e}")
         })?;
