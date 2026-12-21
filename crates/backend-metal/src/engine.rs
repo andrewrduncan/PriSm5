@@ -11,6 +11,21 @@ use std::time::{Duration, Instant};
 
 /// What the backend asks of the runtime.
 pub trait MetalHost: cp::Guest {
+    /// Optional title-specific Metal pipeline cache directory.
+    fn metal_cache_dir(&self) -> Option<std::path::PathBuf> {
+        let title = self.metal_title_id()?;
+        if title.is_empty()
+            || !title.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        Some(std::path::PathBuf::from(std::env::var_os("HOME")?)
+            .join("Library/Caches/PriSm5/metal")
+            .join(title))
+    }
+    fn metal_title_id(&self) -> Option<&str> {
+        None
+    }
     /// Shows a display buffer the GPU has finished writing (until the backend presents itself).
     fn present(&self, flip: &FlipItem) -> PresentResult;
     /// Stops the run: the title needs something this backend does not do yet.
@@ -43,7 +58,7 @@ impl MetalBackend {
     /// The backend on the system's Metal device.
     #[cfg(target_os = "macos")]
     pub fn open(host: Arc<dyn MetalHost>) -> Result<MetalBackend, String> {
-        let gpu = Arc::new(crate::metal::MetalGpu::open()?);
+        let gpu = Arc::new(crate::metal::MetalGpu::open(host.metal_cache_dir())?);
         let (name, g) = (gpu.name(), gpu.clone());
         Ok(Self::with_gpu(host, gpu, name, Box::new(move || g.memory())))
     }
@@ -90,6 +105,7 @@ impl MetalBackend {
         for q in self.queues.lock().unwrap().values() {
             q.shut_down();
         }
+        self.shared.gpu.shut_down();
     }
 }
 

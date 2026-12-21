@@ -41,6 +41,28 @@ pub struct GraphicsMsl {
     pub approximate_wave_operations: usize,
 }
 
+/// Resource bindings for a previously translated mesh/fragment specialization.
+pub fn graphics_metadata(
+    gs: &[u32],
+    ps: &[u32],
+    spec: &Graphics,
+) -> Result<(Vec<ImageBinding>, Vec<ImageBinding>), Unsupported> {
+    let gs = rdna::decode_program(gs).map_err(|e| feature(&e.0))?;
+    let ps = rdna::decode_program(ps).map_err(|e| feature(&e.0))?;
+    graphics_image_bindings(&gs, &ps, spec)
+}
+
+fn graphics_image_bindings(
+    gs: &[Inst],
+    ps: &[Inst],
+    spec: &Graphics,
+) -> Result<(Vec<ImageBinding>, Vec<ImageBinding>), Unsupported> {
+    Ok((
+        image::bindings_with_base(gs, spec.gs_user_sgprs, 8)?,
+        image::bindings_with_base(ps, spec.ps_user_sgprs, 0)?,
+    ))
+}
+
 pub fn translate_graphics(
     gs: &[u32],
     ps: &[u32],
@@ -142,8 +164,7 @@ pub fn translate_graphics(
     if buffer_format::needed(&gs) || buffer_format::needed(&ps) {
         buffer_format::declare(&mut source);
     }
-    let mesh_images = image::bindings_with_base(&gs, spec.gs_user_sgprs, 8)?;
-    let fragment_images = image::bindings_with_base(&ps, spec.ps_user_sgprs, 0)?;
+    let (mesh_images, fragment_images) = graphics_image_bindings(&gs, &ps, spec)?;
     image::declare_named(&mut source, &mesh_images, "MeshImages");
     image::declare_named(&mut source, &fragment_images, "FragmentImages");
     let vertex_start = source.len();
@@ -208,8 +229,17 @@ pub fn translate_graphics(
             writeln!(source, "{ty} c{i} [[color({i})]];").unwrap();
         }
     }
-    if spec.depth_export {
+    let mrtz_mask = ps
+        .iter()
+        .filter(|i| i.enc == Enc::Exp && i.exp_target() == 8)
+        .fold(0, |mask, i| mask | i.exp_en());
+    let depth_export = spec.depth_export && mrtz_mask & 1 != 0;
+    let stencil_export = mrtz_mask & 2 != 0;
+    if depth_export {
         source.push_str("float depth [[depth(any)]];\n");
+    }
+    if stencil_export {
+        source.push_str("uint stencil [[stencil]];\n");
     }
     source.push_str("};\n");
     let wave = if spec.gs_wave64 { 64 } else { 32 };
@@ -221,7 +251,7 @@ pub fn translate_graphics(
     source.push_str(r#"
 struct DrawArgs { uint count, group_size, topology, index_size; ulong index_address; uint base_vertex; };
 [[mesh]] void rdna_mesh(mesh<Vertex, Primitive, MESH_THREADS, MESH_THREADS, topology::triangle> out,
- constant uint* user [[buffer(2)]], constant RegionTable* regions [[buffer(3)]],
+ constant uint* user [[buffer(2)]], constant RegionTable* regions [[buffer(3)]], constant ulong& code_base [[buffer(7)]],
  MESH_IMAGES constant DrawArgs& draw [[buffer(6)]], uint tid [[thread_index_in_threadgroup]],
  uint3 group [[threadgroup_position_in_grid]]) {
  uint lane=tid%MESH_WAVE; uint s[128]={0}, v[256]={0}; bool scc=false; bool enabled=true;
@@ -332,9 +362,10 @@ struct DrawArgs { uint count, group_size, topology, index_size; ulong index_addr
     registers::lower(&mut source, register_start);
     if !ps.is_empty() {
         let register_start = source.len();
-        let has_output = spec.depth_export || spec.color_formats.iter().any(|&f| f != 0);
+        let has_output =
+            depth_export || stencil_export || spec.color_formats.iter().any(|&f| f != 0);
         let result = if has_output { "Pixel" } else { "void" };
-        source.push_str("fragment PIXEL_RESULT rdna_fragment(FragmentIn input [[stage_in]], bool front [[front_facing]], constant uint* user [[buffer(2)]], constant RegionTable* regions [[buffer(3)]], FRAGMENT_IMAGES uint lane [[thread_index_in_simdgroup]]) { uint s[128]={0}, v[256]={0}; bool scc=false; bool enabled=true; s[126]=ballot(true); Pixel pixel={};\n");
+        source.push_str("fragment PIXEL_RESULT rdna_fragment(FragmentIn input [[stage_in]], bool front [[front_facing]], constant uint* user [[buffer(2)]], constant RegionTable* regions [[buffer(3)]], constant ulong& code_base [[buffer(7)]], FRAGMENT_IMAGES uint lane [[thread_index_in_simdgroup]]) { uint s[128]={0}, v[256]={0}; bool scc=false; bool enabled=true; s[126]=ballot(true); Pixel pixel={};\n");
         if spec.ps_wave64 {
             source.push_str("s[126]=1u<<lane;\n");
         }
@@ -680,13 +711,21 @@ fn export(
             .collect()
     } else if !mesh && t < 8 && spec.color_formats[t as usize] != 0 {
         vec![format!("pixel.c{t}")]
-    } else if !mesh && t == 8 && spec.depth_export && i.exp_en() == 1 {
-        writeln!(
-            body,
-            "if({ACTIVE}) pixel.depth=as_type<float>(v[{}]);",
-            i.exp_src(0)
-        )
-        .unwrap();
+    } else if !mesh && t == 8 && !i.exp_compr() && i.exp_en() & !3 == 0 {
+        if i.exp_en() & 1 != 0 {
+            if !spec.depth_export {
+                return Err(unsupported(i));
+            }
+            writeln!(
+                body,
+                "if({ACTIVE}) pixel.depth=as_type<float>(v[{}]);",
+                i.exp_src(0)
+            )
+            .unwrap();
+        }
+        if i.exp_en() & 2 != 0 {
+            writeln!(body, "if({ACTIVE}) pixel.stencil=v[{}]&255u;", i.exp_src(1)).unwrap();
+        }
         return Ok(body);
     } else {
         return Err(unsupported(i));

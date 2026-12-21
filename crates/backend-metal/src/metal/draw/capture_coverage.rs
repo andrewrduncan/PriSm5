@@ -68,7 +68,7 @@ fn capture_compile_graphics(
             .map_err(|e| ("MSL", pattern(&e.localizedDescription().to_string())))?;
         return Err(("pipeline", reason.into()));
     }
-    compile_source(device, key, source)
+    compile_source(device, key, source, None)
         .map(|_| ())
         .map_err(|e| {
             if e.starts_with("graphics MSL:") {
@@ -196,7 +196,16 @@ impl Stats {
         if std::env::var_os("MSL_CAPTURE_WORKER").is_some()
             && std::env::var_os("MSL_CAPTURE_TRANSLATE_ONLY").is_some()
         {
-            println!("worker source bytes {stage}: {}", source.len());
+            println!(
+                "worker source shape {stage}: bytes={} loops={} do_loops={} switches={} loads={} stores={} formatted_calls={}",
+                source.len(),
+                source.matches("while(").count(),
+                source.matches("do {").count(),
+                source.matches("switch(").count(),
+                source.matches("load_word(").count(),
+                source.matches("store_word(").count(),
+                source.matches("formatted_load(").count()
+            );
         }
         self.source_bytes
             .entry(stage)
@@ -258,6 +267,13 @@ impl Stats {
                 i.sdst() == 125,
                 matches!(i.sdst(), 106..=107),
                 matches!(i.sdst(), 126..=127)
+            )
+        } else if i.enc == rdna::Enc::Exp {
+            format!(
+                "export target={} enable={} compressed={}",
+                i.exp_target(),
+                i.exp_en(),
+                i.exp_compr()
             )
         } else if i.enc == rdna::Enc::Mimg {
             format!(
@@ -339,6 +355,140 @@ impl Stats {
         }
     }
 }
+enum ArchiveJob {
+    Compute(Program, Launch, shader_msl::Msl),
+    Graphics(Key, shader_msl::GraphicsMsl),
+}
+
+impl ArchiveJob {
+    fn library(&self) -> (String, &str) {
+        match self {
+            Self::Compute(program, launch, msl) => (
+                archive::key(&(&*program.words, launch, false), &msl.source),
+                &msl.source,
+            ),
+            Self::Graphics(key, msl) => (archive::key(key, &msl.source), &msl.source),
+        }
+    }
+    fn reopen(&self, device: &Device, archive: &mut archive::Archive) -> bool {
+        match self {
+            Self::Compute(program, launch, _) => {
+                archived_compute(device, &program.words, launch, false, archive).is_some()
+            }
+            Self::Graphics(key, _) => archived_graphics(device, key, archive).is_some(),
+        }
+    }
+    fn build(&self, device: &Device, archive: &mut archive::Archive) -> bool {
+        match self {
+            Self::Compute(program, launch, msl) => compile_compute(
+                device,
+                &program.words,
+                launch,
+                false,
+                shader_msl::Msl {
+                    source: msl.source.clone(),
+                    entry: msl.entry,
+                    simd_width: msl.simd_width,
+                    scratch_bytes_per_lane: msl.scratch_bytes_per_lane,
+                    images: msl.images.clone(),
+                    lds_bytes: msl.lds_bytes,
+                    wave_width: msl.wave_width,
+                },
+                Some(archive),
+            )
+            .is_ok(),
+            Self::Graphics(key, msl) => compile_source(
+                device,
+                key,
+                shader_msl::GraphicsMsl {
+                    source: msl.source.clone(),
+                    mesh_images: msl.mesh_images.clone(),
+                    fragment_images: msl.fragment_images.clone(),
+                    approximate_wave_operations: msl.approximate_wave_operations,
+                },
+                Some(archive),
+            )
+            .is_ok(),
+        }
+    }
+}
+
+fn build_archive(device: &Device, jobs: &[ArchiveJob], root: std::path::PathBuf) {
+    let start = Instant::now();
+    let mut archive = archive::Archive::open(device, root.clone()).expect("archive directory");
+    let dir = archive.dir.clone();
+    let mut seen = HashSet::new();
+    let jobs: Vec<_> = jobs
+        .iter()
+        .filter(|job| seen.insert(job.library().0))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failures = std::sync::atomic::AtomicUsize::new(0);
+    use std::sync::atomic::Ordering::Relaxed;
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().unwrap().get() {
+            scope.spawn(|| {
+                let device = MTLCreateSystemDefaultDevice().unwrap();
+                while let Some(job) = jobs.get(next.fetch_add(1, Relaxed)) {
+                    autoreleasepool(|_| {
+                        let (id, source) = job.library();
+                        if archive::Archive::library_at(&dir, &device, &id, source).is_none() {
+                            failures.fetch_add(1, Relaxed);
+                        }
+                    });
+                }
+            });
+        }
+    });
+    println!(
+        "offline libraries: {} failures of {}, elapsed {:?}",
+        failures.load(Relaxed),
+        jobs.len(),
+        start.elapsed()
+    );
+    let mut built = 0;
+    for (index, job) in jobs.iter().enumerate() {
+        if autoreleasepool(|_| job.build(device, &mut archive)) {
+            built += 1;
+        }
+        if (index + 1) % 100 == 0 {
+            println!(
+                "archive progress: {}/{}, {} successful",
+                index + 1,
+                jobs.len(),
+                built
+            );
+        }
+    }
+    drop(archive);
+    println!(
+        "archive build: {built}/{} pipelines, elapsed {:?}, archive bytes {}",
+        jobs.len(),
+        start.elapsed(),
+        std::fs::metadata(dir.join("pipelines.metalarc")).map_or(0, |m| m.len())
+    );
+    let mut archive = archive::Archive::open(device, root).unwrap();
+    archive.strict = true;
+    let mut times = Vec::new();
+    for job in &jobs {
+        let started = Instant::now();
+        if autoreleasepool(|_| job.reopen(device, &mut archive)) {
+            times.push(started.elapsed());
+        }
+    }
+    times.sort_unstable();
+    let n = times.len();
+    if n != 0 {
+        println!(
+            "indexed archive reopen: {n}/{} pipelines, median {:?}, p90 {:?}, max {:?}",
+            jobs.len(),
+            times[(n - 1) / 2],
+            times[(n * 9).div_ceil(10) - 1],
+            times[n - 1]
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires local DeS capture and Metal GPU"]
 fn des_capture() {
@@ -375,6 +525,34 @@ fn des_capture() {
         .unwrap_or((0, 1));
     assert!(shard_count > 0 && shard_index < shard_count);
     let mut stats = Stats::default();
+    let archive_root = std::env::var_os("MSL_CAPTURE_ARCHIVE").map(std::path::PathBuf::from);
+    if let Some(path) = &archive_root {
+        let cache = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join("Library/Caches/PriSm5");
+        // Captured titles must never write shader-derived files to the checkout.
+        assert!(
+            path.is_absolute()
+                && !path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                && (path.starts_with(&cache) || path.starts_with(std::env::temp_dir())),
+            "capture archive path must be in the local title cache or temporary test directory"
+        );
+        let ancestor = path.ancestors().find(|p| p.exists()).unwrap();
+        let ancestor = ancestor.canonicalize().unwrap();
+        let cache_parent = cache
+            .ancestors()
+            .find(|p| p.exists())
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let tmp = std::env::temp_dir().canonicalize().unwrap();
+        assert!(
+            ancestor.starts_with(cache_parent) || ancestor.starts_with(tmp),
+            "capture archive path traverses a symlink outside the local cache"
+        );
+    }
+    let mut jobs = Vec::new();
     let translate_only = std::env::var_os("MSL_CAPTURE_TRANSLATE_ONLY").is_some();
     let mut compute_seen = HashSet::new();
     let mut graphics_seen = HashSet::new();
@@ -419,6 +597,37 @@ fn des_capture() {
                         }
                         if translate_only {
                             stats.note(source.as_ref().err(), &program.words);
+                            if let Some(err) = source
+                                .as_ref()
+                                .err()
+                                .filter(|e| e.feature == "dynamic image descriptor table")
+                            {
+                                if let Ok(code) = rdna::decode_program(&program.words) {
+                                    let plan = rdna::analysis::analyze(&code, launch.user_sgprs, 0);
+                                    if let Some(&(r, _)) =
+                                        err.pc.as_ref().and_then(|pc| plan.inst_res.get(pc))
+                                    {
+                                        let res = &plan.resources[r];
+                                        let detail = format!(
+                                            "table kind={:?} words={} extent={} picked={} known_count={}",
+                                            res.kind,
+                                            res.dwords.len(),
+                                            res.extent.is_some(),
+                                            res.table.is_some_and(|pc| plan
+                                                .table_picks
+                                                .contains_key(&pc)),
+                                            res.layout.count.is_some()
+                                        );
+                                        *stats.details.entry(detail).or_default() += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if archive_root.is_some() {
+                            if let Ok(msl) = source {
+                                jobs.push(ArchiveJob::Compute(program, launch, msl));
+                            }
+                            return;
                         }
                         let start = Instant::now();
                         let mut compile_elapsed = None;
@@ -618,6 +827,9 @@ fn des_capture() {
                             ("mesh", Some(gs[1])),
                             ("fragment", ps.as_ref().map(|w| w[1])),
                         ] {
+                            if archive_root.is_some() {
+                                continue;
+                            }
                             let Some(address) = address else { continue };
                             if !stage_seen.insert((stage, address.to_string())) {
                                 continue;
@@ -646,6 +858,19 @@ fn des_capture() {
                                     s.approximate_wave_operations;
                             }
                             if translate_only {
+                                if source.as_ref().err().is_some_and(|e| e.feature == "exp") {
+                                    let vs_out = reg(&state, "vs_out");
+                                    let x = rdna::translate::clip_bits(vs_out);
+                                    *stats
+                                        .details
+                                        .entry(format!(
+                                            "export clip_count={} cull_count={} misc={}",
+                                            (x >> 8 & 255).count_ones(),
+                                            (x >> 16 & 255).count_ones(),
+                                            vs_out & (1 << 21) != 0
+                                        ))
+                                        .or_default() += 1;
+                                }
                                 stats.note(
                                     source.as_ref().err(),
                                     if stage == "mesh" {
@@ -709,6 +934,14 @@ fn des_capture() {
                                 .entry("graphics pair")
                                 .or_default() += s.approximate_wave_operations;
                         }
+                        if archive_root.is_some() {
+                            if target_error.is_none() {
+                                if let Ok(msl) = source {
+                                    jobs.push(ArchiveJob::Graphics(key, msl));
+                                }
+                            }
+                            return;
+                        }
                         let start = Instant::now();
                         let mut compile_elapsed = None;
                         let result = source
@@ -745,5 +978,9 @@ fn des_capture() {
         }
         lines.push(line);
     }
-    stats.print();
+    if let Some(root) = archive_root {
+        build_archive(&device, &jobs, root);
+    } else {
+        stats.print();
+    }
 }

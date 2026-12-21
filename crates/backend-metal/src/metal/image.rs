@@ -13,6 +13,7 @@ pub(super) struct Cache {
 
 struct Resolver<'a> {
     user: &'a [u32],
+    code_base: u64,
     regions: &'a Regions,
 }
 impl Resolver<'_> {
@@ -47,7 +48,7 @@ impl Resolver<'_> {
                     result
                 })
             }
-            Ptr::Pc(_) => None,
+            Ptr::Pc(offset) => Some(self.code_base.wrapping_add(*offset)),
         }
     }
 
@@ -66,9 +67,23 @@ impl Resolver<'_> {
 
     fn textures(&mut self, binding: &shader_msl::ImageBinding) -> Result<Vec<[u32; 8]>, String> {
         if let Some(layout) = binding.table {
-            let v = self.resolve::<4>(&binding.texture)?;
-            let base = u64::from(v[0]) | (u64::from(v[1] & 65535) << 32);
-            let limit = u64::from(v[2]) * u64::from(((v[1] >> 16) & 16383).max(1));
+            let (base, limit) = if binding.texture.len() == 2 {
+                let p = self.resolve::<2>(&binding.texture)?;
+                let base = u64::from(p[0]) | (u64::from(p[1]) << 32);
+                (
+                    base,
+                    u64::from(
+                        binding
+                            .table_extent
+                            .ok_or("unbounded pointer descriptor table")?,
+                    ),
+                )
+            } else {
+                let v = self.resolve::<4>(&binding.texture)?;
+                let base = u64::from(v[0]) | (u64::from(v[1] & 65535) << 32);
+                let limit = u64::from(v[2]) * u64::from(((v[1] >> 16) & 16383).max(1));
+                (base, limit)
+            };
             let start = u64::from(layout.start);
             let stride = u64::from(layout.stride);
             let count = if binding.dynamic() {
@@ -383,8 +398,9 @@ impl Cache {
         bindings: &[shader_msl::ImageBinding],
         regions: &Regions,
         user: &[u32],
+        code_base: u64,
     ) -> Result<Option<Bound>, String> {
-        self.prepare_impl(device, bindings, regions, user, true)
+        self.prepare_impl(device, bindings, regions, user, code_base, true)
     }
 
     /// Try a descriptor set that needs no CPU image transfers. A nonempty set
@@ -395,8 +411,9 @@ impl Cache {
         bindings: &[shader_msl::ImageBinding],
         regions: &Regions,
         user: &[u32],
+        code_base: u64,
     ) -> Result<Option<Bound>, String> {
-        self.prepare_impl(device, bindings, regions, user, false)
+        self.prepare_impl(device, bindings, regions, user, code_base, false)
     }
 
     fn prepare_impl(
@@ -405,6 +422,7 @@ impl Cache {
         bindings: &[shader_msl::ImageBinding],
         regions: &Regions,
         user: &[u32],
+        code_base: u64,
         allow_private: bool,
     ) -> Result<Option<Bound>, String> {
         if bindings.is_empty() {
@@ -417,7 +435,11 @@ impl Cache {
         let mut samplers = Vec::new();
         let mut copies: Vec<CopyImage> = Vec::new();
         let mut ranges: Vec<(Range<u64>, MTLResourceID, bool, bool)> = Vec::new();
-        let mut resolver = Resolver { user, regions };
+        let mut resolver = Resolver {
+            user,
+            regions,
+            code_base,
+        };
         for binding in bindings {
             let slots = binding.texture_slots();
             let entries = resolver.textures(binding)?;
@@ -639,7 +661,14 @@ impl Cache {
                     if class != 0 {
                         return Err("integer image sampling".into());
                     }
-                    let s = resolver.resolve::<4>(words)?;
+                    let mut s = resolver.resolve::<4>(words)?;
+                    if binding.point_taps {
+                        if (s[2] >> 20) & 3 > 1 || (s[2] >> 22) & 3 > 1 {
+                            return Err("unsupported sampler filter".into());
+                        }
+                        // Gather and comparison use individually addressed point taps.
+                        s[2] &= !((3 << 20) | (3 << 22));
+                    }
                     let pair = if let Some(samplers) = self.samplers.get(&s) {
                         samplers.clone()
                     } else {

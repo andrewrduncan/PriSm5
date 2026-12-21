@@ -174,8 +174,8 @@ Run both crates with `MSL_REQUIRE_GPU=1 cargo test -p shader-msl -p backend-meta
   completion; render passes with CPU descriptor reads or graphics image
   staging may split even with the same targets. No title frames have been
   replayed yet.
-- Cached submissions, GPU-side CP ordering, parallel recording and ahead-of-time
-  pipeline archives remain later design steps. Present with MetalFX is next.
+- Cached submissions, GPU-side CP ordering and parallel recording remain
+  later design steps. See the persistent pipeline archive follow-up below.
 
 ## The legacy code: where it came from (runtime/src/...)
 
@@ -223,3 +223,121 @@ Their last state is commit `ce545baa` on main.
 - The pipeline cache keys on the program's words: key on its hash.
 - The command processor's operations still run on the queue thread between GPU spans, each span
   waited for (`waitUntilCompleted`): labels and waits on the GPU (design 3.4).
+
+## Persistent pipeline archives (mac/recorder, 2026-12-21)
+
+A host can supply `MetalHost::metal_cache_dir()`, or implement
+`metal_title_id()` to use `~/Library/Caches/PriSm5/metal/<title>/`.
+The backend opens a translator-version subdirectory at startup. The
+in-memory caches coalesce concurrent requests for the same pipeline.
+Persistent cache keys use SHA-256 over the translator version, program
+contents, and launch or graphics pipeline specialization. Changes to
+the translator or binding ABI increment `shader_msl::VERSION`. The function
+library filename additionally incorporates the emitted source digest.
+Graphics state includes both shader programs, interpolation and export
+specialization, target formats, blend controls and write masks. The
+function library filename is derived from the key. `index.tsv` records
+its function names and pipeline descriptor state. Runtime descriptors
+are reconstructed from the key's state and resource provenance from
+translation. Guest program-base addresses are bound separately.
+
+A title archive holds the Metal binary pipelines. Its individual
+`.metallib` files provide the functions necessary to recreate descriptors
+without compiling source. The offline Metal toolchain produces these
+libraries with MSL 3.0 and disabled fast math. The cache looks for the
+installed `metallib` tool and uses its sibling `metal` compiler. Source
+and AIR intermediates live in the title cache and are removed after
+compilation. The library and archive are both required for a fully
+source-free hit. Every pipeline first attempts creation with
+`MTLPipelineOptionFailOnBinaryArchiveMiss`. A missing or invalid archive
+is replaced by an empty archive. A library that cannot be opened is
+rebuilt, with the system's runtime source compiler available as a
+fallback when the offline toolchain is unavailable.
+
+On an in-memory cache miss a worker thread translates and creates the
+pipeline. The queue waits for it because there is no semantically correct
+fallback pipeline for arbitrary guest programs. Skips on actual failures
+are counted using the existing draw/dispatch status. The archive is
+updated after new compilations, written every 32 additions and flushed
+on backend shutdown or drop. The cache uses an exclusive writer lock and
+atomic file replacement. An unavailable or locked cache uses the runtime
+compiler. Archive mutation is serialized, including across the compiler
+workers. Status includes archive hits, misses, addition errors and save
+errors when a cache is active.
+
+### Prepare a captured title
+
+Run the local-only ignored capture test with the archive directory set.
+The harness enumerates compute launch variants and original paired
+graphics pipelines, deduplicates by the persistent key, and excludes
+synthetic companion-stage probes. Offline library workers use all
+available CPU cores, then native pipeline insertion into the single
+archive is serialized. A second pass reopens the archive and requires
+binary hits, with library source compilation disabled.
+
+```sh
+MSL_REQUIRE_GPU=1 MSL_CAPTURE_ARCHIVE="$HOME/Library/Caches/PriSm5/metal/des" \
+  cargo test -p backend-metal --lib des_capture -- --ignored --nocapture
+```
+
+The first end-to-end archive trial (translator version 4) built 869
+unique pipelines, with all 869 subsequently created from the reopened
+archive. Parallel offline library generation took 41.77 s and the full
+build took 648.08 s. The binary archive was 365,607,136 bytes. Reopen
+creation, including library loading and descriptor construction, took
+0.386 ms median, 0.873 ms p90 and 3.068 ms maximum. The original reported
+source compilation distribution was 250 ms median, 2,292 ms p90 and
+14,632 ms maximum (stage probes). The expanded source scan before trap support compiled
+1,789 stage probes with 169 ms median, 1,066 ms p90 and 8,810 ms maximum.
+The subsequent warm scan of all 1,790 supported stage probes measured
+21 ms median, 631 ms p90 and 6,617 ms maximum.
+These populations differ because the archive deduplicates actual
+pipelines and excludes synthetic stage probes.
+
+The compute and mesh archive tests use a persisted library and binary
+archive and require `FailOnBinaryArchiveMiss` on reopen. The compute test
+also verifies the effect of translator-version and specialization changes,
+exclusive writers, a missing archive and a corrupt archive. The shader
+coverage report in `shader-msl/README.md` lists the remaining translation
+limitations. The runtime crate has not been changed to provide title IDs
+or to enable stencil surface admission.
+
+### Version-12 archive measurement
+
+The full initial version-12 capture build yielded 980 distinct supported pipeline keys. Offline
+library compilation succeeded for all 980 in 46.45 s. The complete
+build and serialization took 422.63 s. The binary archive occupies
+271,374,704 bytes (259 MiB); with the per-key Metal function libraries
+and index, the title-version directory occupies approximately 365 MiB.
+Every pipeline passed strict archive reopening. The second, warm build also verified those 980 entries in 2.96 s
+before the strict reopen pass. Trap handling subsequently added one
+previously unsupported pipeline without changing existing MSL. The
+incremental update took 6.37 s. Metal reserialized the reopened archive
+to 1,006,911,536 bytes (960 MiB); the title-version directory is about
+1.0 GiB. All 981 final indexed descriptors were verified in the warm
+preparation run, with 1.41 s for the preparation pass.
+
+| Measurement | Count | Median (ms) | p90 (ms) | Max (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Previous source compilation | 1,677 | 250 | 2,292 | 14,632 |
+| Expanded source compilation | 1,789 | 169 | 1,066 | 8,810 |
+| Final source compilation (warm compiler cache) | 1,790 | 21 | 631 | 6,617 |
+| First v4 archive reopen | 869 | 0.386 | 0.873 | 3.068 |
+| Initial v12 archive reopen | 980 | 0.312 | 0.647 | 2.894 |
+| Final indexed v12 archive reopen | 981 | 0.231 | 0.630 | 3.657 |
+| Final indexed v12 repeat verification | 981 | 0.224 | 0.610 | 3.489 |
+
+Reopen timings include library load, function lookup and native
+pipeline descriptor construction. The final indexed timing also includes
+state-key hashing and resource provenance analysis. The initial opening
+of the title archive is outside the per-pipeline timing. Native Metal pipeline insertion
+is still serialized after parallel function library generation.
+
+Final `MSL_REQUIRE_GPU=1` validation passed shader-msl's 17 test
+functions (57/57 shared conformance cases), backend-metal's 6 unit tests
+and 10 integration tests (57/57 shared compute cases, 164 image oracle
+cases, 52 raster scenarios, and two work-list archive round trips).
+The direct compute and graphics work-list archive checks each verified a
+miss on their initial backend instance and an indexed hit on reopening, with
+exact guest output in both instances. The crate dependency rules and
+`aarch64-unknown-linux-musl` check of both crates passed.

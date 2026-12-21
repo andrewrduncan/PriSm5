@@ -6,7 +6,7 @@ use image::CopyImage;
 use shader_msl::Graphics;
 use std::{
     hash::{Hash, Hasher},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 type RenderPipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
@@ -67,7 +67,7 @@ struct Compiled {
 
 #[derive(Default)]
 pub(super) struct Cache {
-    pipelines: HashMap<Key, Result<Compiled, String>>,
+    pipelines: HashMap<Key, Arc<OnceLock<Result<Compiled, String>>>>,
     depth: HashMap<u32, DepthState>,
 }
 
@@ -178,6 +178,7 @@ fn color(ctx: &impl Fn(u32) -> u32, n: u32) -> Result<Option<Target>, String> {
         (4, 7) => (22, 4),
         (5, 0) => (23, 4),
         (5, 7) => (29, 4),
+        (9, 0) => (44, 4),
         (10, 0) => (56, 4),
         (11, 4) => (62, 8),
         (11, 5) => (63, 8),
@@ -189,7 +190,11 @@ fn color(ctx: &impl Fn(u32) -> u32, n: u32) -> Result<Option<Target>, String> {
         (14, 7) => (77, 16),
         _ => return Err(format!("color target format {fmt}/{number}")),
     };
-    let (mut format, class) = image::pixel_format(id)?;
+    let (mut format, class) = if id == 44 {
+        (MTLPixelFormat::RGB10A2Unorm, 0)
+    } else {
+        image::pixel_format(id)?
+    };
     let components = match fmt {
         1 | 2 | 4 => 1,
         3 | 5 | 11 => 2,
@@ -368,21 +373,10 @@ fn blend_op(f: u32) -> Result<MTLBlendOperation, String> {
         _ => return Err(format!("blend operation {f}")),
     })
 }
-fn compile(device: &Device, key: &Key) -> Result<Compiled, String> {
-    let source = shader_msl::translate_graphics(&key.gs.words, &key.ps.words, &key.shader)
-        .map_err(|e| e.to_string())?;
-    compile_source(device, key, source)
-}
-
-fn compile_source(
-    device: &Device,
+fn mesh_descriptor(
     key: &Key,
-    source: shader_msl::GraphicsMsl,
-) -> Result<Compiled, String> {
-    let opts = compile_options();
-    let library = device
-        .newLibraryWithSource_options_error(&NSString::from_str(&source.source), Some(&opts))
-        .map_err(|e| format!("graphics MSL: {}", e.localizedDescription()))?;
+    library: &archive::Library,
+) -> Result<Retained<MTLMeshRenderPipelineDescriptor>, String> {
     let mesh = library
         .newFunctionWithName(&NSString::from_str("rdna_mesh"))
         .ok_or("mesh function")?;
@@ -432,13 +426,92 @@ fn compile_source(
             }
         }
     }
+    Ok(desc)
+}
+
+fn archived_graphics(
+    device: &Device,
+    key: &Key,
+    archive: &mut archive::Archive,
+) -> Option<Compiled> {
+    let library = archive.indexed_library(device, key)?;
+    let desc = mesh_descriptor(key, &library).ok()?;
+    desc.setBinaryArchives(Some(&archive.binaries()));
+    let started = std::time::Instant::now();
     let pipeline = device
         .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
             &desc,
-            MTLPipelineOption::None,
+            MTLPipelineOption::FailOnBinaryArchiveMiss,
             None,
         )
-        .map_err(|e| format!("mesh pipeline: {}", e.localizedDescription()))?;
+        .ok()?;
+    let duration = started.elapsed();
+    let (mesh_images, fragment_images) =
+        shader_msl::graphics_metadata(&key.gs.words, &key.ps.words, &key.shader).ok()?;
+    archive.hits.push(duration);
+    archive.indexed_hits += 1;
+    Some(Compiled {
+        pipeline,
+        mesh_images,
+        fragment_images,
+    })
+}
+
+fn compile_source(
+    device: &Device,
+    key: &Key,
+    source: shader_msl::GraphicsMsl,
+    mut archive: Option<&mut archive::Archive>,
+) -> Result<Compiled, String> {
+    let id = archive::key(key, &source.source);
+    let cached = archive
+        .as_ref()
+        .and_then(|a| a.libraries(device, &id, &source.source));
+    if cached.is_none() && archive.as_ref().is_some_and(|a| a.strict) {
+        return Err("missing archive library".into());
+    }
+    let library = match cached {
+        Some(library) => library,
+        None => device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(&source.source),
+                Some(&compile_options()),
+            )
+            .map_err(|e| format!("graphics MSL: {}", e.localizedDescription()))?,
+    };
+    let desc = mesh_descriptor(key, &library)?;
+    let mut hit = None;
+    if let Some(a) = archive.as_mut() {
+        desc.setBinaryArchives(Some(&a.binaries()));
+        let started = std::time::Instant::now();
+        hit = device
+            .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
+                &desc,
+                MTLPipelineOption::FailOnBinaryArchiveMiss,
+                None,
+            )
+            .ok();
+        if hit.is_some() {
+            a.hits.push(started.elapsed());
+        } else if a.strict {
+            return Err("mesh archive miss".into());
+        } else {
+            a.mesh(&desc);
+        }
+    }
+    let pipeline = match hit {
+        Some(p) => p,
+        None => device
+            .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
+                &desc,
+                MTLPipelineOption::None,
+                None,
+            )
+            .map_err(|e| format!("mesh pipeline: {}", e.localizedDescription()))?,
+    };
+    if let Some(a) = archive.as_mut() {
+        a.record(&archive::state_key(key), format!("{id} mesh {}.metallib rdna_mesh rdna_fragment shader={:?} formats={:?} depth={:?} blends={:?} masks={}", id, key.shader, key.formats, key.depth, key.blends, key.masks));
+    }
     Ok(Compiled {
         pipeline,
         mesh_images: source.mesh_images,
@@ -832,12 +905,50 @@ impl MetalGpu {
                 .ok_or("missing render pipeline")?
                 .clone()
         } else {
-            self.graphics
+            let cached = self
+                .graphics
                 .lock()
                 .unwrap()
                 .pipelines
                 .entry(key.clone())
-                .or_insert_with(|| compile(&self.device, &key))
+                .or_default()
+                .clone();
+            cached
+                .get_or_init(|| {
+                    std::thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                autoreleasepool(|_| {
+                                    if let Some(a) = self.archive.as_ref() {
+                                        if let Some(compiled) = archived_graphics(
+                                            &self.device,
+                                            &key,
+                                            &mut a.lock().unwrap(),
+                                        ) {
+                                            return Ok(compiled);
+                                        }
+                                    }
+                                    let source = shader_msl::translate_graphics(
+                                        &key.gs.words,
+                                        &key.ps.words,
+                                        &key.shader,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    compile_source(
+                                        &self.device,
+                                        &key,
+                                        source,
+                                        self.archive
+                                            .as_ref()
+                                            .map(|a| a.lock().unwrap())
+                                            .as_deref_mut(),
+                                    )
+                                })
+                            })
+                            .join()
+                            .expect("Metal compiler worker")
+                    })
+                })
                 .clone()?
         };
         let d = if targets[8].is_some() {
@@ -904,12 +1015,14 @@ impl MetalGpu {
                     &compiled.mesh_images,
                     &regions,
                     &gs_user,
+                    addr(0xc8),
                 )?;
                 let fragment = cache.prepare_linear(
                     &self.device,
                     &compiled.fragment_images,
                     &regions,
                     &ps_user,
+                    addr(8),
                 )?;
                 if (mesh.is_some() || compiled.mesh_images.is_empty())
                     && (fragment.is_some() || compiled.fragment_images.is_empty())
@@ -927,8 +1040,20 @@ impl MetalGpu {
                 span.finish()?;
                 split_images = true;
                 (
-                    cache.prepare(&self.device, &compiled.mesh_images, &regions, &gs_user)?,
-                    cache.prepare(&self.device, &compiled.fragment_images, &regions, &ps_user)?,
+                    cache.prepare(
+                        &self.device,
+                        &compiled.mesh_images,
+                        &regions,
+                        &gs_user,
+                        addr(0xc8),
+                    )?,
+                    cache.prepare(
+                        &self.device,
+                        &compiled.fragment_images,
+                        &regions,
+                        &ps_user,
+                        addr(8),
+                    )?,
                 )
             }
         } else {
@@ -1128,6 +1253,12 @@ impl MetalGpu {
                     USER_BUFFER,
                 );
             }
+            enc.setMeshBytes_length_atIndex(NonNull::from(&addr(0xc8)).cast(), 8, CODE_BASE_BUFFER);
+            enc.setFragmentBytes_length_atIndex(
+                NonNull::from(&addr(8)).cast(),
+                8,
+                CODE_BASE_BUFFER,
+            );
             pass.state = Some(work.state);
             enc.setMeshBytes_length_atIndex(
                 NonNull::from(&args).cast(),

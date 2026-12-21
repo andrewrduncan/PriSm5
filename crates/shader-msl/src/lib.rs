@@ -5,7 +5,7 @@ mod flow;
 mod graphics;
 mod image;
 mod registers;
-pub use graphics::{Graphics, GraphicsMsl, translate_graphics};
+pub use graphics::{Graphics, GraphicsMsl, graphics_metadata, translate_graphics};
 pub use image::ImageBinding;
 use std::fmt::{self, Write};
 
@@ -72,7 +72,7 @@ using namespace metal;
 #pragma clang fp contract(off)
 struct Region { ulong base; ulong size; device uchar* address; };
 struct RegionTable { ulong count; };
-device uchar* resolve(constant RegionTable* r, ulong addr, uint width) {
+__attribute__((noinline)) device uchar* resolve(constant RegionTable* r, ulong addr, uint width) {
     constant Region* entries=(constant Region*)(r+1);
     ulong lo=0, hi=r->count;
     while(lo<hi) {
@@ -89,6 +89,10 @@ uint load_word(constant RegionTable* r, ulong addr) {
     if (!p) return 0;
     return uint(p[0]) | uint(p[1])<<8 | uint(p[2])<<16 | uint(p[3])<<24;
 }
+uint load_ushort(constant RegionTable* r, ulong addr) {
+    device uchar* p=resolve(r,addr,2);
+    return p?uint(p[0])|(uint(p[1])<<8):0u;
+}
 void store_word(constant RegionTable* r, ulong addr, uint x, uint width) {
     device uchar* p=resolve(r,addr,width);
     if (p) for (uint k=0;k<width;k++) p[k]=uchar(x>>(8*k));
@@ -97,6 +101,16 @@ uint atomic_add_word(constant RegionTable* r,ulong addr,uint x) {
     if ((addr&3ul)!=0) return 0;
     device uchar* p=resolve(r,addr,4);
     return p ? atomic_fetch_add_explicit((device atomic_uint*)p,x,memory_order_relaxed) : 0u;
+}
+uint atomic_or_word(constant RegionTable* r,ulong addr,uint x) {
+    if ((addr&3ul)!=0) return 0;
+    device uchar* p=resolve(r,addr,4);
+    return p ? atomic_fetch_or_explicit((device atomic_uint*)p,x,memory_order_relaxed) : 0u;
+}
+uint atomic_umax_word(constant RegionTable* r,ulong addr,uint x) {
+    if ((addr&3ul)!=0) return 0;
+    device uchar* p=resolve(r,addr,4);
+    return p ? atomic_fetch_max_explicit((device atomic_uint*)p,x,memory_order_relaxed) : 0u;
 }
 bool within(uint desc, uint stride, uint records, uint idx, ulong off, uint soff, uint width) {
     if (((desc>>12)&127)==0) return false;
@@ -114,6 +128,13 @@ void lds_write(threadgroup uchar* p,uint addr,uint size,uint x) {
     for(uint k=0;k<4;k++) if(ulong(addr)+k<size) p[addr+k]=uchar(x>>(8*k));
 }
 float ftz(float x) { uint b=as_type<uint>(x); return (b&0x7f800000u)==0 ? as_type<float>(b&0x80000000u) : x; }
+float rdna_depth_compare(float ref,float texel,uint func) { switch(func) {case 1:return ref<texel;case 2:return ref==texel;case 3:return ref<=texel;case 4:return ref>texel;case 5:return ref!=texel;case 6:return ref>=texel;case 7:return 1.0f;default:return 0.0f;} }
+float4 rdna_cube(float x,float y,float z) {
+    float ax=fabs(x), ay=fabs(y), az=fabs(z);
+    if(az>=ax && az>=ay) return float4(z<0.0f?5.0f:4.0f,z<0.0f?-x:x,-y,2.0f*z);
+    if(ay>=ax) return float4(y<0.0f?3.0f:2.0f,x,y<0.0f?-z:z,2.0f*y);
+    return float4(x<0.0f?1.0f:0.0f,x<0.0f?z:-z,-y,2.0f*x);
+}
 float rdna_min(float a,float b) {if(isnan(a))return b;if(isnan(b))return a;if(a==b)return signbit(a)?a:b;return min(a,b);}
 float rdna_max(float a,float b) {if(isnan(a))return b;if(isnan(b))return a;if(a==b)return signbit(a)?b:a;return max(a,b);}
 ulong wave_ballot(bool p, threadgroup uint* exchange, uint tid) {
@@ -202,7 +223,8 @@ uint ballot(bool p) { return uint((ulong)(simd_vote::vote_t)simd_ballot(p)); }
 "#;
 
 /// Version of the dispatch ABI and generated shader code.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 12;
+pub const CODE_BASE_BUFFER: usize = 7;
 pub const IMAGE_BUFFER: usize = 5;
 pub const USER_BUFFER: usize = 2;
 pub const REGION_BUFFER: usize = 3;
@@ -238,6 +260,30 @@ pub fn translate_indirect_dispatch(code: &[u32], launch: &Launch) -> Result<Msl,
     translate(code, launch, true)
 }
 
+/// Resource bindings and scratch requirements for a previously translated dispatch.
+pub fn dispatch_metadata(
+    code: &[u32],
+    launch: &Launch,
+    indirect: bool,
+) -> Result<(u32, Vec<ImageBinding>), Unsupported> {
+    let program = rdna::decode_program(code).map_err(|e| Unsupported {
+        feature: e.0,
+        pc: None,
+    })?;
+    Ok((
+        scratch_requirement(&program, indirect),
+        image::bindings(&program, launch.user_sgprs)?,
+    ))
+}
+
+fn scratch_requirement(program: &[Inst], indirect: bool) -> u32 {
+    if !indirect && program.iter().any(|i| i.enc == Enc::Scratch) {
+        rdna::translate::SCRATCH_DWORDS * 4
+    } else {
+        0
+    }
+}
+
 fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsupported> {
     let Launch {
         user_sgprs,
@@ -269,7 +315,7 @@ fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsup
     }
     let images = image::bindings(&program, user_sgprs)?;
     let image_arg = image::declare(&mut source, &images);
-    writeln!(source, "kernel void rdna_main(constant uint* user [[buffer(2)]], constant RegionTable* regions [[buffer(3)]], device uint* scratch [[buffer(4)]], {image_arg}uint tid [[thread_index_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]], uint3 grid_groups [[threadgroups_per_grid]], uint3 group_size [[threads_per_threadgroup]]) {{").unwrap();
+    writeln!(source, "kernel void rdna_main(constant uint* user [[buffer(2)]], constant RegionTable* regions [[buffer(3)]], device uint* scratch [[buffer(4)]], constant ulong& code_base [[buffer(7)]], {image_arg}uint tid [[thread_index_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]], uint3 grid_groups [[threadgroups_per_grid]], uint3 group_size [[threads_per_threadgroup]]) {{").unwrap();
     if indirect && uses_scratch {
         writeln!(
             source,
@@ -370,11 +416,7 @@ fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsup
         simd_width: 32,
         wave_width: if wave64 { 64 } else { 32 },
         lds_bytes,
-        scratch_bytes_per_lane: if uses_scratch && !indirect {
-            rdna::translate::SCRATCH_DWORDS * 4
-        } else {
-            0
-        },
+        scratch_bytes_per_lane: scratch_requirement(&program, indirect),
     })
 }
 
@@ -389,7 +431,10 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
     let body = match i.enc {
         Enc::Sopp => match n {
             "s_endpgm" | "s_endpgm_saved" => "return;".into(),
-            "s_waitcnt" | "s_nop" | "s_clause" | "s_code_end" | "s_inst_prefetch" => String::new(),
+            // The shared RDNA emulator treats traps as a no-op.
+            "s_waitcnt" | "s_nop" | "s_clause" | "s_code_end" | "s_inst_prefetch" | "s_trap" => {
+                String::new()
+            }
             "s_barrier" => {
                 "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);".into()
             }
@@ -419,9 +464,15 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
                 (true, s)
             } else if let Some(s) = n.strip_prefix("buffer_store_dword") {
                 (false, s)
+            } else if n == "buffer_load_ushort" {
+                (true, "")
             } else if matches!(
                 n,
-                "buffer_store_byte" | "buffer_store_short" | "buffer_atomic_add"
+                "buffer_store_byte"
+                    | "buffer_store_short"
+                    | "buffer_atomic_add"
+                    | "buffer_atomic_or"
+                    | "buffer_atomic_umax"
             ) {
                 (false, "")
             } else {
@@ -429,7 +480,7 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
             };
             let width = match n {
                 "buffer_store_byte" => 1,
-                "buffer_store_short" => 2,
+                "buffer_store_short" | "buffer_load_ushort" => 2,
                 _ => 4,
             };
             let count = match suffix {
@@ -473,13 +524,16 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
                 );
                 let reg = d + k;
                 let addr = format!("addr+{}u", k * 4);
-                if n == "buffer_atomic_add" {
-                    let call = format!("atomic_add_word(regions,{addr},v[{reg}])");
+                if n.starts_with("buffer_atomic_") {
+                    let op = n.trim_start_matches("buffer_atomic_");
+                    let call = format!("atomic_{op}_word(regions,{addr},v[{reg}])");
                     if i.glc() {
                         write!(s, "v[{reg}]={ok}?{call}:0u;").unwrap();
                     } else {
                         write!(s, "if({ok}) {call};").unwrap();
                     }
+                } else if n == "buffer_load_ushort" {
+                    write!(s, "v[{reg}]={ok}?load_ushort(regions,{addr}):0u;").unwrap();
                 } else if load {
                     write!(s, "v[{reg}]={ok}?load_word(regions,{addr}):0u;").unwrap();
                 } else {
@@ -629,6 +683,61 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
                 format!(
                     "uint from=({index})&31u; uint value=simd_shuffle(v[{src}],ushort(from)); if({active}) v[{d}]=((s[126+lane/32]>>from)&1u)?value:0u;"
                 )
+            } else if n == "ds_add_u32" {
+                let mut s = format!(
+                    "if({active}) {{ uint addr=v[{addr}]+{off}u; if((addr&3u)==0u && ulong(addr)+4ul<={lds}ul) atomic_fetch_add_explicit((threadgroup atomic_uint*)(lds+addr),v[{data}],memory_order_relaxed); }}"
+                );
+                s.push_str(if wave64 {
+                    "threadgroup_barrier(mem_flags::mem_threadgroup);"
+                } else {
+                    "simdgroup_barrier(mem_flags::mem_threadgroup);"
+                });
+                s
+            } else if matches!(
+                n,
+                "ds_read2_b32"
+                    | "ds_read2_b64"
+                    | "ds_read2st64_b32"
+                    | "ds_read2st64_b64"
+                    | "ds_write2_b32"
+                    | "ds_write2_b64"
+                    | "ds_write2st64_b32"
+                    | "ds_write2st64_b64"
+            ) {
+                let count = if n.ends_with("b64") { 2 } else { 1 };
+                let stride = count * 4 * if n.contains("st64") { 64 } else { 1 };
+                let mut s = format!("if({active}) {{ uint addr=v[{addr}];");
+                for (part, (offset, data)) in
+                    [(i.ds_offset0(), data), (i.ds_offset1(), i.ds_data1())]
+                        .into_iter()
+                        .enumerate()
+                {
+                    for k in 0..count {
+                        let offset = offset * stride + 4 * k;
+                        if n.starts_with("ds_read") {
+                            write!(
+                                s,
+                                "v[{}]=lds_read(lds,addr+{offset}u,{lds}u);",
+                                d + part as u16 * count as u16 + k as u16
+                            )
+                            .unwrap();
+                        } else {
+                            write!(
+                                s,
+                                "lds_write(lds,addr+{offset}u,{lds}u,v[{}]);",
+                                data + k as u16
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+                s.push('}');
+                s.push_str(if wave64 {
+                    "threadgroup_barrier(mem_flags::mem_threadgroup);"
+                } else {
+                    "simdgroup_barrier(mem_flags::mem_threadgroup);"
+                });
+                s
             } else {
                 let (load, suffix) = if let Some(s) = n.strip_prefix("ds_read_b") {
                     (true, s)
@@ -756,6 +865,11 @@ fn scalar(i: &Inst, n: &str) -> Result<String, Unsupported> {
             } else {
                 match n {
                     "s_mov_b32" | "s_mov_b64" => put("a", ""),
+                    "s_getpc_b64" => {
+                        put(&format!("code_base+{}ul", i.pc + 4 * u32::from(i.len)), "")
+                    }
+                    "s_bitset0_b32" => put(&format!("s[{d}]&~(1u<<(a&31u))"), ""),
+                    "s_bitset1_b32" => put(&format!("s[{d}]|(1u<<(a&31u))"), ""),
                     "s_movrels_b32" if i.ssrc0() < 128 => {
                         put(&format!("s[min({}u+s[124],127u)]", i.ssrc0()), "")
                     }
@@ -940,11 +1054,15 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
                     | "v_trunc_f32"
                     | "v_cvt_f32_u32"
                     | "v_cvt_f32_f16"
+                    | "v_cvt_f16_f32"
                     | "v_cvt_u32_f32"
                     | "v_sqrt_f32"
                     | "v_rcp_f32"
                     | "v_exp_f32"
                     | "v_floor_f32"
+                    | "v_fract_f32"
+                    | "v_ceil_f32"
+                    | "v_rsq_f32"
                     | "v_min_u32"
                     | "v_log_f32"
                     | "v_max_u32"
@@ -1253,6 +1371,20 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
             "v_cvt_flr_i32_f32" => "uint(int(floor(fa)))",
             "v_cvt_rpi_i32_f32" => "uint(int(floor(fa+0.5f)))",
             _ => {
+                if let Some(ext) = sdwa {
+                    let mut code = args(1) + &float_args(1, abs, neg);
+                    write!(
+                        code,
+                        "float result=fa*{};",
+                        ["1.0f", "2.0f", "4.0f", "0.5f"][omod as usize]
+                    )
+                    .unwrap();
+                    if clamp {
+                        code += "result=isnan(result)?0.0f:clamp(result,0.0f,1.0f);";
+                    }
+                    write!(code, "if({active})v[{d}]=sdwa_write(v[{d}],uint(as_type<ushort>(half(result))),{}u,{}u);", (ext>>8)&7, (ext>>11)&3).unwrap();
+                    return Ok(code);
+                }
                 return Ok(format!(
                     "uint a={}; if({active})v[{d}]=(v[{d}]&0xffff0000u)|uint(as_type<ushort>(half(as_type<float>(a))));",
                     src(0)
@@ -1404,6 +1536,10 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
                 "((s[106+lane/32]>>(lane%32))&1u)?b:a"
             },
         ),
+        "v_cubeid_f32" => (3, "rdna_cube(fa,fb,fc).x"),
+        "v_cubesc_f32" => (3, "rdna_cube(fa,fb,fc).y"),
+        "v_cubetc_f32" => (3, "rdna_cube(fa,fb,fc).z"),
+        "v_cubema_f32" => (3, "rdna_cube(fa,fb,fc).w"),
         "v_add_f32" => (2, "fa+fb"),
         "v_sub_f32" => (2, "fa-fb"),
         "v_subrev_f32" => (2, "fb-fa"),

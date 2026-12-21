@@ -115,9 +115,9 @@ pub(super) fn structured(
             }
             if let Some(&end) = loops.get(&i.pc) {
                 source.push_str(if shared.is_some() {
-                    "while(true) {\n"
+                    "#pragma clang loop unroll(disable)\nwhile(true) {\n"
                 } else {
-                    "do {\n"
+                    "#pragma clang loop unroll(disable)\ndo {\n"
                 });
                 open.push((i.pc, end));
             }

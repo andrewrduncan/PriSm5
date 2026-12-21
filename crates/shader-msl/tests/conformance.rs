@@ -87,6 +87,13 @@ fn run(
             enc.setBuffer_offset_atIndex(Some(b), 0, idx);
         }
     }
+    unsafe {
+        enc.setBytes_length_atIndex(
+            std::ptr::NonNull::from(&INPUT_BASE).cast(),
+            8,
+            shader_msl::CODE_BASE_BUFFER,
+        );
+    }
     enc.dispatchThreadgroups_threadsPerThreadgroup(
         MTLSize {
             width: 1,
@@ -116,6 +123,7 @@ fn smoke() {
     let mut a = rdna::asm::Asm::new();
     use rdna::asm::Src::*;
     a.sopp("s_inst_prefetch", 1);
+    a.sopp("s_trap", 2);
     a.vop2("v_lshlrev_b32", 1, I(2), 0);
     a.vop1("v_mov_b32", 2, I(7));
     a.mubuf("buffer_store_dword", 2, 1, 4, I(0), 0, true, false);
@@ -650,7 +658,9 @@ fn capture_sdwa_and_packed_norm() {
     a.vop1("v_mov_b32", 17, S(10));
     a.sop1("s_wqm_b32", 11, S(8));
     a.vop1("v_mov_b32", 18, S(11));
-    a.vop1("v_mov_b32", 19, I(0));
+    a.vop1("v_mov_b32", 2, L((-2.75f32).to_bits()));
+    a.vop1("v_fract_f32", 19, Code(249));
+    a.raw(&[2 | (6 << 8) | (6 << 16)]);
     a.vop2("v_lshlrev_b32", 1, I(4), 0);
     a.vop2("v_lshlrev_b32", 2, I(5), 0);
     a.vop2("v_add_u32", 1, V(1), 2);
@@ -679,7 +689,7 @@ fn capture_sdwa_and_packed_norm() {
         (-0.0625f32).to_bits(),
         0xf0f,
         0xf0f,
-        0,
+        0.25f32.to_bits(),
     ];
     let case = Case {
         name: "capture SDWA and packed norm".into(),
@@ -802,4 +812,333 @@ fn dynamic_formatted_buffer_load_store() {
             case.name
         );
     }
+}
+
+#[test]
+fn stencil_export() {
+    use rdna::asm::Src::*;
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let mut ps = rdna::asm::Asm::new();
+    ps.vop1("v_mov_b32", 1, L(0x125));
+    ps.raw(&[0xf8000882, 1 << 8]); // MRTZ, stencil only
+    ps.end();
+    let spec = shader_msl::Graphics {
+        gs_user_sgprs: 0,
+        gs_wave64: false,
+        mesh_threads: 32,
+        ps_user_sgprs: 0,
+        ps_wave64: false,
+        gs_lds_bytes: 0,
+        ps_input_addr: 0,
+        ps_input_ena: 0,
+        ps_inputs: vec![],
+        color_formats: [0; 8],
+        color_classes: [0; 8],
+        color_permutations: [[0, 1, 2, 3]; 8],
+        depth_export: false,
+        flip_x: false,
+        flip_y: false,
+        gl_depth: false,
+        screen_position: false,
+        raw_xy: false,
+        raw_z: false,
+    };
+    let mut source = shader_msl::translate_graphics(&[], &ps.words(), &spec)
+        .unwrap()
+        .source;
+    source.push_str("\nvertex float4 stencil_vertex(uint id [[vertex_id]]) { return float4(id==1?3.0f:-1.0f,id==2?3.0f:-1.0f,0.0f,1.0f); }\nfragment float4 stencil_check() { return float4(1.0f,0.0f,0.0f,1.0f); }");
+    let opts = MTLCompileOptions::new();
+    opts.setLanguageVersion(MTLLanguageVersion::Version3_0);
+    let lib = device
+        .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&opts))
+        .unwrap();
+    let vertex = lib
+        .newFunctionWithName(&NSString::from_str("stencil_vertex"))
+        .unwrap();
+    let pipeline = |entry| {
+        let fragment = lib.newFunctionWithName(&NSString::from_str(entry)).unwrap();
+        let desc = MTLRenderPipelineDescriptor::new();
+        desc.setVertexFunction(Some(&vertex));
+        desc.setFragmentFunction(Some(&fragment));
+        desc.setStencilAttachmentPixelFormat(MTLPixelFormat::Stencil8);
+        unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) }
+            .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        device
+            .newRenderPipelineStateWithDescriptor_error(&desc)
+            .unwrap()
+    };
+    let write_pipeline = pipeline("rdna_fragment");
+    let check_pipeline = pipeline("stencil_check");
+    let texture = |format, mode| {
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                format, 4, 4, false,
+            )
+        };
+        desc.setStorageMode(mode);
+        desc.setUsage(MTLTextureUsage::RenderTarget);
+        device.newTextureWithDescriptor(&desc).unwrap()
+    };
+    let color = texture(MTLPixelFormat::RGBA8Unorm, MTLStorageMode::Shared);
+    let stencil = texture(MTLPixelFormat::Stencil8, MTLStorageMode::Private);
+    let state = |compare, op| {
+        let stencil = MTLStencilDescriptor::new();
+        stencil.setStencilCompareFunction(compare);
+        stencil.setDepthStencilPassOperation(op);
+        stencil.setReadMask(255);
+        stencil.setWriteMask(255);
+        let desc = MTLDepthStencilDescriptor::new();
+        desc.setFrontFaceStencil(Some(&stencil));
+        desc.setBackFaceStencil(Some(&stencil));
+        device.newDepthStencilStateWithDescriptor(&desc).unwrap()
+    };
+    let write = state(MTLCompareFunction::Always, MTLStencilOperation::Replace);
+    let check = state(MTLCompareFunction::Equal, MTLStencilOperation::Keep);
+    let pass = MTLRenderPassDescriptor::new();
+    let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+    a.setTexture(Some(&color));
+    a.setLoadAction(MTLLoadAction::Clear);
+    a.setStoreAction(MTLStoreAction::Store);
+    let a = pass.stencilAttachment();
+    a.setTexture(Some(&stencil));
+    a.setLoadAction(MTLLoadAction::Clear);
+    a.setStoreAction(MTLStoreAction::DontCare);
+    a.setClearStencil(0);
+    let queue = device.newCommandQueue().unwrap();
+    let cb = queue.commandBuffer().unwrap();
+    let enc = cb.renderCommandEncoderWithDescriptor(&pass).unwrap();
+    let dummy = device
+        .newBufferWithLength_options(256, MTLResourceOptions::StorageModeShared)
+        .unwrap();
+    unsafe {
+        enc.setFragmentBuffer_offset_atIndex(Some(&dummy), 0, 2);
+        enc.setFragmentBuffer_offset_atIndex(Some(&dummy), 0, 3);
+    }
+    enc.setRenderPipelineState(&write_pipeline);
+    enc.setDepthStencilState(Some(&write));
+    enc.setStencilReferenceValue(9);
+    unsafe {
+        enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+    }
+    enc.setRenderPipelineState(&check_pipeline);
+    enc.setDepthStencilState(Some(&check));
+    enc.setStencilReferenceValue(37);
+    unsafe {
+        enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+    }
+    enc.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+    let mut pixels = [0u32; 16];
+    unsafe {
+        color.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+            std::ptr::NonNull::new(pixels.as_mut_ptr().cast()).unwrap(),
+            16,
+            MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize {
+                    width: 4,
+                    height: 4,
+                    depth: 1,
+                },
+            },
+            0,
+        );
+    }
+    assert_eq!(pixels, [0xff0000ff; 16]);
+}
+
+#[test]
+fn cube_coordinates_and_scalar_bitset() {
+    use rdna::asm::{Mods, Src::*};
+    let Some(dev) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let cases: [([f32; 3], [f32; 4]); 8] = [
+        ([4., 2., 1.], [0., -1., -2., 8.]),
+        ([-4., 2., 1.], [1., 1., -2., -8.]),
+        ([1., 4., 2.], [2., 1., 2., 8.]),
+        ([1., -4., 2.], [3., 1., -2., -8.]),
+        ([1., 2., 4.], [4., 1., -2., 8.]),
+        ([1., 2., -4.], [5., -1., -2., -8.]),
+        ([4., 4., 4.], [4., 4., -4., 8.]),
+        ([4., 4., 1.], [2., 4., 1., 8.]),
+    ];
+    let mut a = rdna::asm::Asm::new();
+    a.vop2("v_lshlrev_b32", 1, I(4), 0);
+    a.mubuf("buffer_load_dwordx4", 2, 1, 0, I(0), 0, true, false);
+    for (k, op) in [
+        "v_cubeid_f32",
+        "v_cubesc_f32",
+        "v_cubetc_f32",
+        "v_cubema_f32",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        a.vop3(op, 8 + k as u16, &[V(2), V(3), V(4)], Mods::default());
+    }
+    a.sop1("s_mov_b32", 9, L(0x80000003));
+    a.sop1("s_bitset0_b32", 9, I(33));
+    a.sop1("s_bitset1_b32", 9, I(34));
+    a.vop1("v_mov_b32", 12, S(9));
+    a.vop2("v_lshlrev_b32", 1, I(5), 0);
+    a.mubuf("buffer_store_dwordx4", 8, 1, 4, I(0), 0, true, false);
+    a.mubuf("buffer_store_dword", 12, 1, 4, I(0), 16, true, false);
+    a.end();
+    let input = cases
+        .iter()
+        .cycle()
+        .take(32)
+        .flat_map(|(v, _)| [v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), 0])
+        .collect();
+    let expect = cases
+        .iter()
+        .cycle()
+        .take(32)
+        .flat_map(|(_, v)| {
+            [
+                v[0].to_bits(),
+                v[1].to_bits(),
+                v[2].to_bits(),
+                v[3].to_bits(),
+                0x80000005,
+                UNWRITTEN,
+                UNWRITTEN,
+                UNWRITTEN,
+            ]
+        })
+        .collect();
+    let case = Case {
+        name: "cube coordinates and scalar bitset".into(),
+        wave64: false,
+        waves: 1,
+        lds: 0,
+        code: a.words(),
+        input,
+        expect,
+        slots: vec![],
+    };
+    let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+    assert_eq!(run(&dev, &case, &msl).unwrap(), case.expect);
+}
+
+#[test]
+fn paired_lds_and_buffer_atomics() {
+    use rdna::asm::Src::*;
+    let Some(dev) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let mut a = rdna::asm::Asm::new();
+    a.vop2("v_lshlrev_b32", 1, I(4), 0);
+    for (k, val) in [11, 22, 33, 44].into_iter().enumerate() {
+        a.vop1("v_mov_b32", 2 + k as u16, I(val));
+    }
+    a.ds("ds_write2st64_b64", 0, 1, 2, 4, 0x0100);
+    a.ds("ds_read2st64_b64", 8, 1, 0, 0, 0x0100);
+    a.ds("ds_write2_b64", 0, 1, 4, 2, 0x0100);
+    a.ds("ds_read2_b64", 12, 1, 0, 0, 0x0100);
+    a.ds("ds_write2st64_b32", 0, 1, 2, 3, 0x0200);
+    a.ds("ds_read2st64_b32", 16, 1, 0, 0, 0x0200);
+    a.ds("ds_write2_b32", 0, 1, 4, 5, 0x0100);
+    a.ds("ds_add_u32", 0, 1, 2, 0, 0);
+    a.ds("ds_read2_b32", 18, 1, 0, 0, 0x0100);
+    a.vop2("v_lshlrev_b32", 1, I(2), 0);
+    a.mubuf("buffer_load_ushort", 20, 1, 0, I(0), 2, true, false);
+    for (dst, op, value) in [
+        (21, "v_ceil_f32", -2.75f32),
+        (22, "v_rsq_f32", 4.),
+        (23, "v_cvt_f16_f32", 1.5),
+    ] {
+        a.vop1("v_mov_b32", 2, L(value.to_bits()));
+        a.vop1(op, dst, Code(249));
+        a.raw(&[2 | (6 << 8) | (6 << 16)]);
+    }
+    a.vop2("v_lshlrev_b32", 1, I(6), 0);
+    for k in 0..4 {
+        a.mubuf(
+            "buffer_store_dwordx4",
+            8 + 4 * k,
+            1,
+            4,
+            I(0),
+            16 * k,
+            true,
+            false,
+        );
+    }
+    // Separate output word for atomics, one per lane. Return the old value.
+    a.vop1("v_mov_b32", 2, I(8));
+    a.mubuf("buffer_atomic_or", 2, 1, 4, I(0), 0, true, false);
+    a.glc();
+    a.vop1("v_mov_b32", 3, I(20));
+    a.mubuf("buffer_atomic_umax", 3, 1, 4, I(0), 0, true, false);
+    a.glc();
+    a.mubuf("buffer_store_dwordx2", 2, 1, 4, I(0), 4, true, false);
+    a.end();
+    let expect = [
+        20,
+        11,
+        11,
+        44,
+        33,
+        44,
+        11,
+        22,
+        11,
+        22,
+        44,
+        44,
+        0xabcd,
+        (-2.0f32).to_bits(),
+        0.5f32.to_bits(),
+        0x3e00,
+    ];
+    let case = Case {
+        name: "paired LDS and buffer atomics".into(),
+        wave64: false,
+        waves: 1,
+        lds: 2048,
+        code: a.words(),
+        input: vec![0xabcd1234; 32],
+        expect: expect.repeat(32),
+        slots: vec![],
+    };
+    let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+    assert_eq!(run(&dev, &case, &msl).unwrap(), case.expect);
+}
+
+#[test]
+fn program_counter_address() {
+    use rdna::asm::Src::*;
+    let Some(dev) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let mut a = rdna::asm::Asm::new();
+    a.sop1("s_getpc_b64", 8, I(0));
+    a.vop1("v_mov_b32", 2, S(8));
+    a.vop1("v_mov_b32", 3, S(9));
+    a.vop2("v_lshlrev_b32", 1, I(3), 0);
+    a.mubuf("buffer_store_dwordx2", 2, 1, 4, I(0), 0, true, false);
+    a.end();
+    let expected = INPUT_BASE + 4;
+    let case = Case {
+        name: "program counter address".into(),
+        wave64: false,
+        waves: 1,
+        lds: 0,
+        code: a.words(),
+        input: vec![],
+        expect: [expected as u32, (expected >> 32) as u32].repeat(32),
+        slots: vec![],
+    };
+    let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+    assert_eq!(run(&dev, &case, &msl).unwrap(), case.expect);
 }

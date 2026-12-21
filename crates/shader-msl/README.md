@@ -617,3 +617,127 @@ compiled 92.75% of the distinct recorded stage programs and 90.21% of the
 paired pipelines. The remaining unsupported and rejected programs are
 still coverage gaps, and the target of every successful compilation
 under one second remains unmet.
+
+## Ahead-of-time follow-up (mac/recorder, 2026-12-21)
+
+The translator ABI version is 12. The backend binds the guest program's
+base address as a `constant ulong` at index 7 in each stage. `s_getpc_b64`
+returns this address plus the next instruction's byte offset. The address
+is a runtime binding, so relocations share pipeline cache entries.
+
+Additional instruction checks exercise SDWA fract, ceil, reciprocal square
+root and f32-to-f16 conversion, the four cube-coordinate operations (all
+six faces and dominant-axis ties), scalar bit set/clear, paired LDS reads
+and writes with both element sizes and ST64 offsets, LDS addition,
+unsigned 16-bit buffer loads, buffer OR and unsigned maximum atomics with
+returned old values, and the program counter address. The checks use
+hand-written programs and exact output words. The graphics stencil test
+writes an exported stencil reference with high bits set into a native
+Stencil8 attachment and verifies every pixel using a second pass with
+stencil comparison. The reference is truncated to eight bits. Backend
+stencil surface and test state admission remain separate work.
+
+Comparison samples (`image_sample_c_lz`) evaluate the S# comparison
+function for each point tap before interpolation. The image oracle adds
+point and bilinear samples, a 2D-array comparison, gather4 LZ with the
+RDNA tap order, signed offsets for LZ sampling, and a pointer-based
+image descriptor table whose byte extent is inferred from constant
+loads by RDNA analysis. Pointer tables still require a finite proven
+extent, and the backend checks every entry against guest mappings.
+
+### Capture results
+
+All scans use the local capture and print aggregate measurements only.
+The original and final counts use 1,808 distinct stage probes and 572
+additional original graphics pairs. Compilation uses MSL 3.0 with fast
+math disabled. The expanded scan before trap support completed in six unbounded
+shards, with 177.59 seconds for the longest shard. The final warm scan
+added the previously unsupported trap program and took 119.80 seconds
+for the longest shard. All shards in both scans reported zero source
+and pipeline compilation errors.
+
+| Stage | Previous compiled | Final compiled | Final unsupported | Final warm median / p90 / max (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Compute | 615 | 686 | 16 | 0.212 / 1.020 / 6.617 |
+| Mesh | 548 | 548 | 1 | <0.001 / 0.118 / 0.867 |
+| Fragment | 514 | 556 | 1 | <0.001 / 0.247 / 0.665 |
+| **Programs** | **1,677** | **1,790** | **18** | **0.021 / 0.631 / 6.617** |
+| Graphics pairs | 516 | 559 | 13 | <0.001 / 0.287 / 0.994 |
+
+The one recorded pipeline format rejection (9/0) now compiles and has
+an exact RGB10A2 raster/writeback check. Stage coverage is 99.00% and
+pair coverage is 97.73%. Successful wave64 fragment translations still
+contain 2,869 approximated wave-operation uses (2,931 in pairs).
+
+The remaining first-failure counts, including pairs, are listed below.
+Pair failures may repeat a stage failure.
+
+| Cause | Previous major counts | Final |
+| --- | ---: | ---: |
+| Unbounded pointer descriptor tables | 27 | 16 |
+| Exports | 69 | 5 |
+| `v_interp_mov_f32` | – | 4 |
+| `v_interp_p1_f32` | – | 4 |
+| `ds_write_addtid_b32` | – | 2 |
+| `s_trap` | – | 0 |
+| Comparison samples | 35 | 0 |
+| SDWA fract | 18 | 0 |
+
+All 16 remaining table failures are two-word pointer tables for which
+analysis has no extent, known entry count or record selection. Guessing
+a table length would risk binding unrelated memory. The remaining mesh
+export probe is POS1, enable mask 4, with miscellaneous outputs enabled
+and no clip/cull distances. The capture provides only eight interpolation
+controls; pair reconstruction can fail when more controls are required.
+Fragment LDS writes remain unsupported. Trap handling follows the RDNA
+emulator's no-op behavior and is checked in the smoke program.
+
+### Source compiler investigation
+
+The ten slowest probes in the matched pre-optimization run (events
+3138, 3144, 3142, 2344, 2349, 2351, 3146, 2354, 2335 and 3133) contain
+5,813–8,170 instructions and 0.98–1.38 MB of emitted MSL. They are
+ALU-heavy programs with 1,857–2,284 vector multiplies and hundreds of
+fraction, multiply-accumulate and FMA operations. They have zero PC
+dispatcher switches, at most one structured guest loop and hundreds
+of guest memory loads. Repeated inlining of the region-table binary
+search and loop optimization increased native code generation work.
+The region resolver is now explicitly `noinline`, and structured guest
+loops carry a Clang unroll-disable directive. The GPU conformance suites
+and exact raster and image oracles pass with these choices.
+
+| Source compilation scan | Programs | Median / p90 / max (s) |
+| --- | ---: | ---: |
+| Previous grouped translator | 1,677 | 0.250 / 2.292 / 14.632 |
+| Matched coverage before optimization | 1,689 | 0.220 / 1.910 / 21.620 |
+| Matched coverage after optimization | 1,689 | 0.158 / 1.223 / 9.245 |
+| Expanded coverage before trap support | 1,789 | 0.169 / 1.066 / 8.810 |
+| Final warm scan | 1,790 | 0.021 / 0.631 / 6.617 |
+
+The two matched measurements overlapped other Metal compilation work,
+including the first archive build. Compiler cache warmth and contention
+can affect timing. The final maximum remains above one second. The
+final ten slowest probes include eight newly supported programs with
+3,064–3,308 instructions, 0.57–0.62 MB of source, three to seven structured
+guest loops and 38–44 small switches (including helper and image-format
+switches). The other two are the large ALU programs at events 3133 and
+3138. No translated capture program uses the PC dispatcher. Pipeline
+archive hits remove the native compilation cost from subsequent play.
+
+The initial version-12 title pack built 980 distinct supported capture
+pipeline keys in 422.63 seconds, with a 271,374,704-byte binary archive
+and 980/980 strict hits after reopening. The incremental update for the
+trap program added one pipeline in 6.37 s and the reserialized archive
+occupied 1,006,911,536 bytes. All 981 final indexed pipelines reopen
+with strict hits, including state-key hashing and resource provenance
+analysis in 0.231 ms median, 0.630 ms p90 and 3.657 ms maximum.
+A repeat verification measured 0.224, 0.610 and 3.489 ms. See
+backend-metal's README for the archive path, preparation command,
+function library storage and test results.
+
+Final GPU validation passed all 17 shader-msl test functions (including
+57/57 shared cases) and the backend suites with 57/57 compute cases,
+164 image oracle cases and 52 graphics scenarios. The backend's two
+work-list archive round trips and compute/mesh strict archive tests
+passed as well. Both crate checks for `aarch64-unknown-linux-musl` and
+`tools/check-crate-deps.py` passed.

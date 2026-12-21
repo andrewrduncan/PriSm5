@@ -1,6 +1,7 @@
 //! Metal compute recording, with shared buffers over the guest's mappings.
 
 use crate::queue::Gpu;
+mod archive;
 mod draw;
 mod image;
 use gpu_backend::{MapEvent, QueueId, UnmapEvent, WorkList};
@@ -15,12 +16,12 @@ use objc2::{
 };
 use objc2_foundation::NSString;
 use objc2_metal::*;
-use shader_msl::{Launch, REGION_BUFFER, SCRATCH_BUFFER, USER_BUFFER};
+use shader_msl::{CODE_BASE_BUFFER, Launch, REGION_BUFFER, SCRATCH_BUFFER, USER_BUFFER};
 use std::{
     collections::{BTreeMap, HashMap},
     ops::Range,
     ptr::NonNull,
-    sync::Mutex,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 type Device = Retained<ProtocolObject<dyn MTLDevice>>;
@@ -110,9 +111,10 @@ struct Counts {
 
 pub struct MetalGpu {
     device: Device,
+    archive: Option<Mutex<archive::Archive>>,
     queues: Mutex<HashMap<QueueId, CommandQueue>>,
     regions: Mutex<Regions>,
-    pipelines: Mutex<HashMap<PipelineKey, Result<Compiled, String>>>,
+    pipelines: Mutex<HashMap<PipelineKey, Arc<OnceLock<Result<Compiled, String>>>>>,
     counts: Mutex<Counts>,
     images: Mutex<image::Cache>,
     graphics: Mutex<draw::Cache>,
@@ -195,11 +197,124 @@ impl Span {
     }
 }
 
+fn archived_compute(
+    device: &Device,
+    code: &[u32],
+    launch: &Launch,
+    indirect: bool,
+    archive: &mut archive::Archive,
+) -> Option<Compiled> {
+    let library = archive.indexed_library(device, &(code, launch, indirect))?;
+    let function = library.newFunctionWithName(&NSString::from_str("rdna_main"))?;
+    let desc = MTLComputePipelineDescriptor::new();
+    desc.setComputeFunction(Some(&function));
+    desc.setBinaryArchives(Some(&archive.binaries()));
+    let started = std::time::Instant::now();
+    let pipeline = device
+        .newComputePipelineStateWithDescriptor_options_reflection_error(
+            &desc,
+            MTLPipelineOption::FailOnBinaryArchiveMiss,
+            None,
+        )
+        .ok()?;
+    let duration = started.elapsed();
+    if pipeline.threadExecutionWidth() != 32 {
+        return None;
+    }
+    let (scratch_per_lane, images) = shader_msl::dispatch_metadata(code, launch, indirect).ok()?;
+    archive.hits.push(duration);
+    archive.indexed_hits += 1;
+    Some(Compiled {
+        pipeline,
+        scratch_per_lane,
+        images,
+    })
+}
+
+fn compile_compute(
+    device: &Device,
+    code: &[u32],
+    launch: &Launch,
+    indirect: bool,
+    msl: shader_msl::Msl,
+    mut archive: Option<&mut archive::Archive>,
+) -> Result<Compiled, String> {
+    let key = archive::key(&(code, launch, indirect), &msl.source);
+    let cached = archive
+        .as_ref()
+        .and_then(|a| a.libraries(&device, &key, &msl.source));
+    if cached.is_none() && archive.as_ref().is_some_and(|a| a.strict) {
+        return Err("missing archive library".into());
+    }
+    let library = match cached {
+        Some(library) => library,
+        None => device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(&msl.source),
+                Some(&compile_options()),
+            )
+            .map_err(|e| format!("MSL compilation: {}", e.localizedDescription()))?,
+    };
+    let function = library
+        .newFunctionWithName(&NSString::from_str(msl.entry))
+        .ok_or("missing MSL entry")?;
+    let desc = MTLComputePipelineDescriptor::new();
+    desc.setComputeFunction(Some(&function));
+    let mut hit = None;
+    if let Some(a) = archive.as_mut() {
+        desc.setBinaryArchives(Some(&a.binaries()));
+        let started = std::time::Instant::now();
+        hit = device
+            .newComputePipelineStateWithDescriptor_options_reflection_error(
+                &desc,
+                MTLPipelineOption::FailOnBinaryArchiveMiss,
+                None,
+            )
+            .ok();
+        if hit.is_some() {
+            a.hits.push(started.elapsed());
+        } else if a.strict {
+            return Err("compute archive miss".into());
+        } else {
+            a.compute(&desc);
+        }
+    }
+    let pipeline = match hit {
+        Some(p) => p,
+        None => device
+            .newComputePipelineStateWithDescriptor_options_reflection_error(
+                &desc,
+                MTLPipelineOption::None,
+                None,
+            )
+            .map_err(|e| format!("compute pipeline: {}", e.localizedDescription()))?,
+    };
+    if pipeline.threadExecutionWidth() != msl.simd_width as usize {
+        return Err("unexpected Metal SIMD width".into());
+    }
+    if let Some(a) = archive.as_mut() {
+        a.record(
+            &archive::state_key(&(code, launch, indirect)),
+            format!(
+                "{key} compute {}.metallib {} launch={launch:?} indirect={indirect}",
+                key, msl.entry
+            ),
+        );
+    }
+    Ok(Compiled {
+        pipeline,
+        scratch_per_lane: msl.scratch_bytes_per_lane,
+        images: msl.images,
+    })
+}
+
 impl MetalGpu {
-    pub fn open() -> Result<Self, String> {
+    pub fn open(cache_dir: Option<std::path::PathBuf>) -> Result<Self, String> {
         let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
+        let archive = cache_dir.and_then(|dir| archive::Archive::open(&device, dir));
         Ok(Self {
             device,
+            archive: archive.map(Mutex::new),
             queues: Mutex::default(),
             regions: Mutex::default(),
             pipelines: Mutex::default(),
@@ -235,32 +350,30 @@ impl MetalGpu {
     }
 
     fn compile(&self, code: &[u32], launch: &Launch, indirect: bool) -> Result<Compiled, String> {
+        if let Some(a) = self.archive.as_ref() {
+            if let Some(compiled) =
+                archived_compute(&self.device, code, launch, indirect, &mut a.lock().unwrap())
+            {
+                return Ok(compiled);
+            }
+        }
         let msl = if indirect {
             shader_msl::translate_indirect_dispatch(code, launch)
         } else {
             shader_msl::translate_dispatch(code, launch)
         }
         .map_err(|e| e.feature)?;
-        let opts = compile_options();
-        let library = self
-            .device
-            .newLibraryWithSource_options_error(&NSString::from_str(&msl.source), Some(&opts))
-            .map_err(|e| format!("MSL compilation: {}", e.localizedDescription()))?;
-        let function = library
-            .newFunctionWithName(&NSString::from_str(msl.entry))
-            .ok_or("missing MSL entry")?;
-        let pipeline = self
-            .device
-            .newComputePipelineStateWithFunction_error(&function)
-            .map_err(|e| format!("compute pipeline: {}", e.localizedDescription()))?;
-        if pipeline.threadExecutionWidth() != msl.simd_width as usize {
-            return Err("unexpected Metal SIMD width".into());
-        }
-        Ok(Compiled {
-            pipeline,
-            scratch_per_lane: msl.scratch_bytes_per_lane,
-            images: msl.images,
-        })
+        compile_compute(
+            &self.device,
+            code,
+            launch,
+            indirect,
+            msl,
+            self.archive
+                .as_ref()
+                .map(|a| a.lock().unwrap())
+                .as_deref_mut(),
+        )
     }
 
     fn dispatch(
@@ -305,15 +418,23 @@ impl MetalGpu {
         };
         let indirect = matches!(dispatch, Dispatch::Indirect { .. });
         let key = (code, launch, shader_msl::VERSION, indirect);
-        let mut pipelines = self.pipelines.lock().unwrap();
-        let compiled = if let Some(cached) = pipelines.get(&key) {
-            cached.clone()?
-        } else {
-            let compiled = self.compile(&key.0, &launch, indirect);
-            pipelines.insert(key, compiled.clone());
-            compiled?
-        };
-        drop(pipelines);
+        let cached = self
+            .pipelines
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let compiled = cached
+            .get_or_init(|| {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| autoreleasepool(|_| self.compile(&key.0, &launch, indirect)))
+                        .join()
+                        .expect("Metal compiler worker")
+                })
+            })
+            .clone()?;
         if threads as usize > compiled.pipeline.maxTotalThreadsPerThreadgroup() {
             return Err("Metal workgroup size".into());
         }
@@ -371,7 +492,7 @@ impl MetalGpu {
         let user: [u32; 16] = std::array::from_fn(|i| r(0xB900 + i as u32 * 4));
         let mut cache = has_images.then(|| self.images.lock().unwrap());
         let images = match &mut cache {
-            Some(cache) => cache.prepare(&self.device, &compiled.images, &regions, &user)?,
+            Some(cache) => cache.prepare(&self.device, &compiled.images, &regions, &user, base)?,
             None => None,
         };
         if let Some(images) = &images {
@@ -394,6 +515,7 @@ impl MetalGpu {
                 64,
                 USER_BUFFER,
             );
+            encoder.setBytes_length_atIndex(NonNull::from(&base).cast(), 8, CODE_BASE_BUFFER);
             encoder.setBuffer_offset_atIndex(Some(&table), 0, REGION_BUFFER);
             encoder.setBuffer_offset_atIndex(scratch.as_deref(), 0, SCRATCH_BUFFER);
         }
@@ -502,6 +624,12 @@ impl Gpu for MetalGpu {
         }
     }
 
+    fn shut_down(&self) {
+        if let Some(archive) = self.archive.as_ref() {
+            archive.lock().unwrap().save();
+        }
+    }
+
     fn status(&self, out: &mut String) {
         use std::fmt::Write;
         let c = self.counts.lock().unwrap();
@@ -510,6 +638,18 @@ impl Gpu for MetalGpu {
             "{} dispatches, {} draws, {} skipped draws, {} render passes, {} unaligned mappings; skipped {:?}; ",
             c.dispatches, c.draws, c.skipped_draws, c.render_passes, c.unaligned, c.skipped
         );
+        if let Some(a) = self.archive.as_ref() {
+            let a = a.lock().unwrap();
+            let _ = write!(
+                out,
+                "archive hits {}, misses {}, indexed hits {}, add errors {}, save errors {}; ",
+                a.hits.len(),
+                a.misses,
+                a.indexed_hits,
+                a.add_errors,
+                a.save_errors
+            );
+        }
     }
 
     fn execute(&self, queue: QueueId, list: &WorkList, nodes: Range<usize>) {

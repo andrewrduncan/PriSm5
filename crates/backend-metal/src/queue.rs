@@ -20,6 +20,7 @@ pub trait Gpu: Send + Sync {
     fn collect_mappings(&self) {}
     fn make_current(&self) {}
     fn status(&self, _out: &mut String) {}
+    fn shut_down(&self) {}
     /// Runs nodes `nodes` of `list` (draws, dispatches and the state they read), returning
     /// once the GPU has finished them.
     fn execute(&self, queue: QueueId, list: &WorkList, nodes: Range<usize>);

@@ -32,6 +32,20 @@ impl MetalHost for Host {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct CacheHost(Host, std::path::PathBuf);
+#[cfg(target_os = "macos")]
+impl backend_metal::cp::Guest for CacheHost {
+    fn valid(&self, a: u64, n: u64) -> bool { self.0.valid(a, n) }
+    fn gpu_clock(&self) -> u64 { self.0.gpu_clock() }
+}
+#[cfg(target_os = "macos")]
+impl MetalHost for CacheHost {
+    fn present(&self, flip: &FlipItem) -> PresentResult { self.0.present(flip) }
+    fn refuse(&self, reason: &str) -> ! { self.0.refuse(reason) }
+    fn metal_cache_dir(&self) -> Option<std::path::PathBuf> { Some(self.1.clone()) }
+}
+
 #[derive(Default)]
 struct CountingGpu(AtomicU64);
 impl Gpu for CountingGpu {
@@ -150,6 +164,11 @@ fn on_the_metal_device() {
 #[cfg(target_os = "macos")]
 #[test]
 fn compute_conformance() {
+    compute_conformance_cached(None);
+}
+
+#[cfg(target_os = "macos")]
+fn compute_conformance_cached(cache: Option<(&std::path::Path, bool)>) {
     use guest_gpu::{ir::State, registers::Bank};
     use rdna::conformance::{self, UNWRITTEN};
 
@@ -166,7 +185,12 @@ fn compute_conformance() {
     let arena = Arena { ptr: ptr.cast(), size };
     let base = arena.ptr as u64;
     assert_eq!(base % 16384, 0);
-    let backend = MetalBackend::open(Arc::new(Host(base..base + size as u64))).expect("Metal GPU");
+    let host = Host(base..base + size as u64);
+    let host: Arc<dyn MetalHost> = match cache {
+        Some((dir, _)) => Arc::new(CacheHost(host, dir.to_owned())),
+        None => Arc::new(host),
+    };
+    let backend = MetalBackend::open(host).expect("Metal GPU");
     let mapping = MapEvent {
         range: GuestRange { start: base, size: size as u64 }, generation: 1, seq: 1,
         kind: MappingKind::Flexible, protection: 3, memory_type: 0, physical: 0,
@@ -219,6 +243,15 @@ fn compute_conformance() {
             passed += 1;
         } else {
             eprintln!("fail {}: {}", case.name, diffs.join("\n"));
+        }
+        if let Some((_, hit)) = cache {
+            assert_eq!(passed, 1);
+            backend.shut_down();
+            let mut status = String::new();
+            backend.status(&mut status);
+            let expected = if hit { "archive hits 1, misses 0, indexed hits 1" } else { "archive hits 0, misses 1" };
+            assert!(status.contains(expected), "{status}");
+            return;
         }
     }
     // A partial, three-dimensional workgroup and a three-dimensional grid.
@@ -445,9 +478,16 @@ fn image_oracle() {
     ]);
     cases.extend([(22, false, 0xe, 0, 0, 2, 2), (22, true, 0xe, 0, 0, 2, 1)]);
     cases.push((20, true, 0x4200, 0, 0, 2, 1));
+    cases.push((20, true, 0x8000, 0, 0, 2, 1));
     cases.push((22, false, 0x5027, 0, 0, 2, 1));
     cases.push((20, false, 0x6000, 0, 0, 2, 1));
     cases.push((22, false, 0x7022, 0, 0, 2, 2));
+    cases.extend([
+        (22, false, 0x2f, 0, 0, 2, 1),
+        (22, false, 0x2f, 0, 1, 2, 1),
+        (22, true, 0x202f, 0, 1, 2, 1),
+    ]);
+    cases.extend([(22, false, 0x47, 0, 0, 2, 1), (22, true, 0x47, 0, 1, 0, 1), (22, false, 0x37, 0, 0, 2, 1)]);
     let count = cases.len();
     for (format, table, op, swizzle, filter, address, levels) in cases {
         let (dim, ty, slices) = match op >> 12 {
@@ -459,7 +499,8 @@ fn image_oracle() {
             7 => (5, 13, 2),
             _ => (1, 9, 1),
         };
-        let dynamic_table = op >> 12 == 4;
+        let pointer_table = op >> 12 == 8;
+        let dynamic_table = op >> 12 == 4 || pointer_table;
         let d16 = op & 0x100 != 0;
         let buffer_table = op & 0x200 != 0;
         let base_level = u32::from(op & 0xc00 != 0);
@@ -514,7 +555,11 @@ fn image_oracle() {
             0,
         ];
         let sampler = [
-            address | (address << 3) | (address << 6) | ((filter & 8) << 12),
+            address
+                | (address << 3)
+                | (address << 6)
+                | ((filter & 8) << 12)
+                | if op == 0x2f { 1 << 12 } else { 0 },
             if filter & 32 != 0 {
                 0xfff100
             } else if filter & 64 != 0 {
@@ -571,7 +616,9 @@ fn image_oracle() {
             user[8] = 32;
         }
         if table {
-            if dynamic_table {
+            if pointer_table {
+                a.raw(&[0xf40c0400, 0xfa000000, 0xf40c0400, 0xfa000020, 0xf40c0400, 8 << 25]);
+            } else if dynamic_table {
                 a.raw(&[0xf42c0400, 8 << 25]);
             } else if buffer_table {
                 a.raw(&[0xf42c0400, 0xfa000020, 0xf4280600, 0xfa000040]);
@@ -636,9 +683,25 @@ fn image_oracle() {
             }
             a.vop1("v_mov_b32", 26, L(1.0f32.to_bits()));
         }
+        if op == 0x2f {
+            a.vop1(
+                "v_mov_b32",
+                1,
+                L((if dim == 5 { 0.25f32 } else { 0.125f32 }).to_bits()),
+            );
+            a.vop1("v_mov_b32", 2, L(0.5f32.to_bits()));
+            a.vop1("v_mov_b32", 3, L(0.5f32.to_bits()));
+            a.vop1("v_mov_b32", 4, L(1.0f32.to_bits()));
+        }
+        if op == 0x37 {
+            a.vop1("v_mov_b32", 1, I(1));
+            a.vop1("v_mov_b32", 2, L(0.25f32.to_bits()));
+            a.vop1("v_mov_b32", 3, L(0.25f32.to_bits()));
+        }
+        let dmask = if op == 0x47 { 0x100 } else { 0xf00 };
         let sr = if table { 6 } else { 2 };
         a.raw(&[
-            0xf0000f00 | (dim << 3) | (op << 18),
+            0xf0000000 | dmask | (dim << 3) | (op << 18),
             ((r / 4) << 16)
                 | (sr << 21)
                 | (if op == 0x22 { 0x0514 } else { 0x0501 })
@@ -660,16 +723,32 @@ fn image_oracle() {
                     L(width)
                 },
             );
+            if op == 0x2f {
+                a.vop1(
+                    "v_mov_b32",
+                    1,
+                    L((if dim == 5 { 0.25f32 } else { 0.125f32 }).to_bits()),
+                );
+                a.vop1("v_mov_b32", 2, L(0.25f32.to_bits()));
+                a.vop1("v_mov_b32", 3, L(0.25f32.to_bits()));
+                a.vop1("v_mov_b32", 4, L(1.0f32.to_bits()));
+            }
+            if op == 0x37 {
+                a.vop1("v_mov_b32", 1, I(63));
+                a.vop1("v_mov_b32", 2, L(0.75f32.to_bits()));
+                a.vop1("v_mov_b32", 3, L(0.25f32.to_bits()));
+            }
             if dim == 3 && sample {
                 a.vop1("v_mov_b32", 3, L(8.0f32.to_bits()));
             }
             a.raw(&[
-                0xf0000f00 | (dim << 3) | (op << 18),
+                0xf0000000 | dmask | (dim << 3) | (op << 18),
                 ((r / 4) << 16)
                     | (sr << 21)
                     | (if op == 0x22 { 0x0914 } else { 0x0901 })
                     | ((d16 as u32) << 31),
             ]);
+            a.vop1("v_mov_b32", 4, I(0));
             a.mubuf("buffer_store_dwordx4", 9, 4, 12, I(0), 16, true, false);
         }
         a.end();
@@ -719,7 +798,28 @@ fn image_oracle() {
             start: image,
             size: mem.layout.slice_size * u64::from(slices),
         });
-        if op == 0x22 {
+        if op == 0x37 {
+            let expected = [0.125f32, 0., 0., 1., 0., 0., 0., 1.];
+            mem.write(output, &expected.into_iter().flat_map(|v| v.to_bits().to_le_bytes()).collect::<Vec<_>>());
+        } else if op == 0x2f {
+            let expected = [
+                if filter == 1 { 0.25f32 } else { 1.0 },
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            ];
+            mem.write(
+                output,
+                &expected
+                    .into_iter()
+                    .flat_map(|v| v.to_bits().to_le_bytes())
+                    .collect::<Vec<_>>(),
+            );
+        } else if op == 0x22 {
             let expected = [0.25f32, 0.0, 0.0, 1.0, 0.25, 0.0, 0.0, 1.0];
             mem.write(
                 output,
@@ -977,11 +1077,13 @@ fn mesh_triangle() {
         "mrt_extent",
         "mrt8",
         "uint_target",
+        "rgb10a2_target",
         "blend",
         "depth",
         "depth16",
         "depth_only",
         "mrtz",
+        "stencil_export",
         "tiled",
         "image",
         "sample",
@@ -999,12 +1101,12 @@ fn mesh_triangle() {
         "unsupported_streamout",
         "unsupported_legacy",
     ] {
-        draw_scenario(scenario);
+        draw_scenario(scenario, None);
     }
 }
 
 #[cfg(target_os = "macos")]
-fn draw_scenario(scenario: &str) {
+fn draw_scenario(scenario: &str, cache: Option<(&std::path::Path, bool)>) {
     use guest_gpu::{
         ir::{Draw, State},
         registers::Bank,
@@ -1023,7 +1125,12 @@ fn draw_scenario(scenario: &str) {
     };
     assert_ne!(ptr, libc::MAP_FAILED);
     let base = ptr as u64;
-    let backend = MetalBackend::open(Arc::new(Host(base..base + size as u64))).expect("Metal GPU");
+    let host = Host(base..base + size as u64);
+    let host: Arc<dyn MetalHost> = match cache {
+        Some((dir, _)) => Arc::new(CacheHost(host, dir.to_owned())),
+        None => Arc::new(host),
+    };
+    let backend = MetalBackend::open(host).expect("Metal GPU");
     let mapping = MapEvent {
         range: GuestRange {
             start: base,
@@ -1172,9 +1279,9 @@ fn draw_scenario(scenario: &str) {
     }
     if matches!(scenario, "ps_wave64_masks" | "ps_wave64_kill") {
         // Compare, save EXEC, conditionally write, restore EXEC, and select by VCC.
-        ps.sop1("s_mov_b32",107,L(1.0f32.to_bits()));
+        ps.sop1("s_mov_b32", 107, L(1.0f32.to_bits()));
         ps.vopc("v_cmp_eq_f32", S(0), 0);
-        ps.vop1("v_mov_b32",1,S(107));
+        ps.vop1("v_mov_b32", 1, S(107));
         ps.sop1("s_and_saveexec_b64", 8, S(106));
         ps.sopp("s_cbranch_execz", 1);
         ps.vop1("v_mov_b32", 0, I(0));
@@ -1195,6 +1302,10 @@ fn draw_scenario(scenario: &str) {
     if scenario == "bary" {
         ps.vop1("v_mov_b32", 0, V(16));
         ps.vop1("v_mov_b32", 1, V(17));
+    }
+    if scenario == "stencil_export" {
+        ps.vop1("v_mov_b32", 5, I(37));
+        ps.raw(&[0xf8000082, 5 << 8]);
     }
     if scenario == "mrtz" {
         ps.vop1("v_mov_b32", 5, L(0.25f32.to_bits()));
@@ -1533,6 +1644,8 @@ fn draw_scenario(scenario: &str) {
             0x28c70 + 0x3c * i,
             if scenario == "uint_target" {
                 (4 << 2) | (4 << 8)
+            } else if scenario == "rgb10a2_target" {
+                9 << 2
             } else {
                 10 << 2
             },
@@ -1740,6 +1853,10 @@ fn draw_scenario(scenario: &str) {
         return;
     }
     assert!(status.contains("skipped {}"), "{scenario}: {status}");
+    if let Some((_, hit)) = cache {
+        let expected = if hit { "archive hits 1, misses 0, indexed hits 1" } else { "archive hits 0, misses 1" };
+        assert!(status.contains(expected), "{status}");
+    }
     if scenario == "boundary" {
         assert!(status.contains("4 render passes"), "{scenario}: {status}");
         assert_eq!(unsafe { *((base + 4096) as *const u32) }, 0xff0000ff);
@@ -1782,6 +1899,8 @@ fn draw_scenario(scenario: &str) {
                 0
             } else if scenario == "blend" {
                 0x60008040
+            } else if scenario == "rgb10a2_target" {
+                0xc00003ff
             } else if scenario == "uint_target" {
                 1.0f32.to_bits()
             } else if scenario == "position" {
@@ -1859,4 +1978,22 @@ fn draw_scenario(scenario: &str) {
     unsafe {
         libc::munmap(ptr, size);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn graphics_archive_work_list() {
+    let dir = std::env::temp_dir().join(format!("prism5-raster-archive-{}", std::process::id()));
+    draw_scenario("solid", Some((&dir, false)));
+    draw_scenario("solid", Some((&dir, true)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn compute_archive_work_list() {
+    let dir = std::env::temp_dir().join(format!("prism5-compute-archive-{}", std::process::id()));
+    compute_conformance_cached(Some((&dir, false)));
+    compute_conformance_cached(Some((&dir, true)));
+    std::fs::remove_dir_all(dir).unwrap();
 }

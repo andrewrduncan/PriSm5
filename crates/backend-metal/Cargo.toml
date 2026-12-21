@@ -12,11 +12,10 @@ gpu-backend = { path = "../gpu-backend" }
 guest-gpu = { path = "../guest-gpu" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+sha2 = "0.10"
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-metal = "0.3"
 rdna = { path = "../rdna" }
 shader-msl = { path = "../shader-msl" }
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-libc = "0.2"
