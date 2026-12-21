@@ -81,7 +81,7 @@ fn gfx1201_leased_dependent_piece() {
     // Match the physically qualified draw's vertex and constant descriptors.
     // Use their entire declared guest ranges, even though this primitive reads less.
     let vertex = [(0x4c7f642a0, 3072 * 12), (0x4c7f642f0, 3072 * 4)];
-    let scalar = (0x30ec7ff90, 4);
+    let scalar = (0x30ec7ff90, 16);
     let inputs = [vertex[0], vertex[1], scalar];
     let image_span = 8_847_360u64;
     let prot = crate::mem::PROT_CPU_READ
