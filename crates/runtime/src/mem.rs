@@ -381,22 +381,46 @@ pub(crate) fn lock_image_mapping_write(ranges: &[(u64, u64)]) -> Result<crate::m
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn lock_image_mapping_write_with(ranges: &[(u64, u64)], mut wait: impl FnMut(gpu_backend::Ticket, std::time::Duration) -> gpu_backend::WaitResult) -> Result<crate::memlock::Guard<'static, MemState>, MemError> {
+pub(crate) fn lock_image_mapping_write_with(ranges: &[(u64, u64)], wait: impl FnMut(gpu_backend::Ticket, std::time::Duration) -> gpu_backend::WaitResult) -> Result<crate::memlock::Guard<'static, MemState>, MemError> {
+    let (guard, ()) = lock_image_mapping_plan_with(|_| (), |_, _| image_mapping_tickets_for(ranges), wait)?;
+    Ok(guard)
+}
+
+/// Accumulate all image handback tickets for the proposed mapping changes.
+/// Call under MEM. The image registry is a leaf and never acquires MEM.
+#[cfg(target_os = "linux")]
+pub(crate) fn image_mapping_tickets_for(ranges: &[(u64, u64)]) -> gpu_backend::TicketSet {
+    let mut tickets = gpu_backend::TicketSet::default();
+    for &(base, size) in ranges {
+        for &ticket in crate::gpu::images::pending_image_mapping_tickets(base, size).tickets() { tickets.insert(ticket); }
+    }
+    tickets
+}
+
+/// For non-fixed mapping choice and physical-alias release, re-plan against
+/// the live mapping table after every wait. `plan` and `pending` only inspect
+/// MEM; the caller commits the returned plan under the returned guard.
+#[cfg(target_os = "linux")]
+pub(crate) fn lock_image_mapping_plan<T>(plan: impl FnMut(&MemState) -> T, pending: impl FnMut(&MemState, &T) -> gpu_backend::TicketSet) -> Result<(crate::memlock::Guard<'static, MemState>, T), MemError> {
+    lock_image_mapping_plan_with(plan, pending, |ticket, remaining| crate::gpu::backend::active().wait(ticket, remaining))
+}
+
+#[cfg(target_os = "linux")]
+fn lock_image_mapping_plan_with<T>(mut plan: impl FnMut(&MemState) -> T, mut pending: impl FnMut(&MemState, &T) -> gpu_backend::TicketSet, mut wait: impl FnMut(gpu_backend::Ticket, std::time::Duration) -> gpu_backend::WaitResult) -> Result<(crate::memlock::Guard<'static, MemState>, T), MemError> {
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut guard = MEM.lock();
     loop {
         let generation = repage_seq();
-        let mut tickets = gpu_backend::TicketSet::default();
-        for &(base, size) in ranges {
-            for &ticket in crate::gpu::images::pending_image_mapping_tickets(base, size).tickets() { tickets.insert(ticket); }
-        }
-        if tickets.tickets().is_empty() { return Ok(guard); }
+        let proposal = plan(&guard);
+        let tickets = pending(&guard, &proposal);
+        if tickets.tickets().is_empty() { return Ok((guard, proposal)); }
         if Instant::now() >= deadline {
             IMAGE_MAPPING_WAITS[2].fetch_add(1, Relaxed);
             return Err(MemError::Busy);
         }
+        drop(proposal);
         drop(guard);
         IMAGE_MAPPING_WAITS[0].fetch_add(1, Relaxed);
         for &ticket in tickets.tickets() {
@@ -416,8 +440,7 @@ pub(crate) fn lock_image_mapping_write_with(ranges: &[(u64, u64)], mut wait: imp
         };
         guard = next;
         if repage_seq() != generation { IMAGE_MAPPING_WAITS[1].fetch_add(1, Relaxed); }
-        // Even a completed backend ticket may have raced a new lease or a
-        // remap before reacquisition. The registry query must be empty again.
+        // Recompute a dynamic proposal as well as querying any new tickets.
     }
 }
 
