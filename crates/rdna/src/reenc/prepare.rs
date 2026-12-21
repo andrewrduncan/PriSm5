@@ -338,6 +338,9 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
         // not establish an unknown entry VGPR as initialized.
         let full_valu_write = matches!(i.enc, Enc::Vop1 | Enc::Vop2) && (name.ends_with("_b32")
             || name.ends_with("_f32") && !name.contains("cvt") || name.starts_with("v_cvt_f32_"))
+            // The guest VOP2 add writes the complete dword; the host
+            // spelling is v_add_nc_u32. Extensions were refused above.
+            || i.enc == Enc::Vop2 && name == "v_add_u32"
             || i.enc == Enc::Vop3 && matches!(name, "v_add_u32" | "v_sub_u32" | "v_subrev_u32"
                 | "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_fma_f32" | "v_bfe_u32" | "v_bfe_i32" | "v_cndmask_b32");
         let definite_write = full_valu_write || matches!(i.enc, Enc::Mubuf | Enc::Mtbuf)
@@ -659,6 +662,26 @@ mod tests {
         assert!(check(Gfx12InstanceProof { host_es_vgpr_comp_cnt: 0, ..good }).contains("packet or VGPR"));
         assert!(check(Gfx12InstanceProof { start_instance_slot: None, ..good }).contains("user slot"));
         assert!(check(Gfx12InstanceProof { user_data: &[0, 0], ..good }).contains("user slot"));
+    }
+
+    #[test]
+    fn gfx12_passthrough_full_vop2_add_defines_entry_register() {
+        use crate::asm::{Asm, Src::{I, V}};
+        let check = |a: Asm| prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap(), Gfx12InstanceInput::Unused);
+        // The fullscreen strip computes an integer coordinate in v4 using
+        // the already-proved v2, then converts that coordinate for export.
+        let mut good = Asm::new();
+        good.vop2("v_lshlrev_b32", 2, I(1), 5);
+        good.vop2("v_add_u32", 4, I(1), 2);
+        good.vop1("v_cvt_f32_i32", 3, V(4));
+        good.end();
+        assert!(check(good).is_ok());
+
+        let mut bad = Asm::new();
+        bad.vop2("v_add_u32", 4, I(1), 2);
+        bad.vop1("v_cvt_f32_i32", 3, V(4));
+        bad.end();
+        assert!(check(bad).unwrap_err().0.contains("entry v2"));
     }
 
     #[test]
