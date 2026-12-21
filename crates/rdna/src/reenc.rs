@@ -2344,6 +2344,28 @@ mod tests {
     }
 
     #[test]
+    fn integer_image_atomics_on_32_bit_integer_formats_are_admitted() {
+        // image_atomic_umax (0x17), umin (0x15), add (0x11), or (0x19), dim 2D; and fmax (0x1f).
+        for (op, name, int) in [(0x17u32, "image_atomic_umax", true), (0x15, "image_atomic_umin", true),
+                                (0x11, "image_atomic_add", true), (0x19, "image_atomic_or", true), (0x1f, "image_atomic_fmax", false)] {
+            let words = [0xf000_0000 | op << 18 | 1 << 8 | 1 << 3, 0x0040_0514, 0xbf81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            assert_eq!(code[0].base_name(), Some(name));
+            assert_eq!(image::image_form_refusal(&code[0]).is_none(), int, "{name}");
+            if !int {
+                continue;
+            }
+            let plan = crate::analysis::analyze_opts(&code, 12, 0, false, false);
+            let resource = plan.inst_res[&0].0;
+            let mut snapshots = vec![None; plan.resources.len()];
+            for (format, ok) in [(20u32, true), (21, true), (22, false), (56, false)] {
+                snapshots[resource] = Some([0, format << 20, 0, 9 << 28, 0, 0, 0, 0]);
+                assert_eq!(linear_image_uses(&code, &plan, &snapshots, NativeGfx::Gfx11).is_ok(), ok, "{name} format {format}");
+            }
+        }
+    }
+
+    #[test]
     fn dynamic_image_copy_matches_static_formats() {
         use crate::asm::Src::{I, L};
         for host in [NativeGfx::Gfx11, NativeGfx::Gfx12] {
