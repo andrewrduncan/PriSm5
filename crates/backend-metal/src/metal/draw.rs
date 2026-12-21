@@ -368,10 +368,15 @@ fn blend_op(f: u32) -> Result<MTLBlendOperation, String> {
 fn compile(device: &Device, key: &Key) -> Result<Compiled, String> {
     let source = shader_msl::translate_graphics(&key.gs.words, &key.ps.words, &key.shader)
         .map_err(|e| e.to_string())?;
-    let opts = MTLCompileOptions::new();
-    #[allow(deprecated)]
-    opts.setFastMathEnabled(false);
-    opts.setLanguageVersion(MTLLanguageVersion::Version3_0);
+    compile_source(device, key, source)
+}
+
+fn compile_source(
+    device: &Device,
+    key: &Key,
+    source: shader_msl::GraphicsMsl,
+) -> Result<Compiled, String> {
+    let opts = compile_options();
     let library = device
         .newLibraryWithSource_options_error(&NSString::from_str(&source.source), Some(&opts))
         .map_err(|e| format!("graphics MSL: {}", e.localizedDescription()))?;
@@ -1154,3 +1159,6 @@ impl MetalGpu {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod capture_coverage;

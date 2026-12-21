@@ -28,6 +28,14 @@ type CommandQueue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
+fn compile_options() -> Retained<MTLCompileOptions> {
+    let opts = MTLCompileOptions::new();
+    #[allow(deprecated)]
+    opts.setFastMathEnabled(false);
+    opts.setLanguageVersion(MTLLanguageVersion::Version3_0);
+    opts
+}
+
 struct Region {
     size: u64,
     generation: u64,
@@ -233,10 +241,7 @@ impl MetalGpu {
             shader_msl::translate_dispatch(code, launch)
         }
         .map_err(|e| e.feature)?;
-        let opts = MTLCompileOptions::new();
-        #[allow(deprecated)]
-        opts.setFastMathEnabled(false);
-        opts.setLanguageVersion(MTLLanguageVersion::Version3_0);
+        let opts = compile_options();
         let library = self
             .device
             .newLibraryWithSource_options_error(&NSString::from_str(&msl.source), Some(&opts))

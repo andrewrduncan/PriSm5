@@ -135,6 +135,40 @@ uint bfe(uint a,uint b,uint c,bool sign) {
     if(sign) { r=uint(int(a)>>off); return uint(int(r<<(32-width))>>(32-width)); }
     return r&((1u<<width)-1u);
 }
+bool class_f32(float x, uint mask) {
+    uint b=as_type<uint>(x), magnitude=b&0x7fffffffu;
+    bool neg=(b>>31)!=0;
+    uint cls=magnitude>0x7f800000u?((b&0x400000u)?1u:0u):
+        magnitude==0x7f800000u?(neg?2u:9u):
+        magnitude==0?(neg?5u:6u):
+        magnitude<0x800000u?(neg?4u:7u):(neg?3u:8u);
+    return ((mask>>cls)&1u)!=0;
+}
+uint half_rtz(float x) {
+    uint b=as_type<uint>(x), sign=(b>>16)&0x8000u, m=b&0x7fffffu;
+    int e=int((b>>23)&255u)-112;
+    if(e==143) return sign|0x7c00u|(m?0x200u:0u);
+    if(e>=31) return sign|0x7bffu;
+    if(e<-10) return sign;
+    if(e<=0) return sign|((m|0x800000u)>>(14-e));
+    return sign|(uint(e)<<10)|(m>>13);
+}
+uint sdwa_select(uint x, uint sel, bool sign) {
+    if(sel==6) return x;
+    uint width=sel<4?8:16;
+    uint offset=sel<4?8*sel:16*(sel-4);
+    return bfe(x,offset,width,sign);
+}
+uint sdwa_write(uint old, uint x, uint sel, uint unused) {
+    if(sel==6) return x;
+    uint width=sel<4?8:16;
+    uint offset=sel<4?8*sel:16*(sel-4);
+    uint mask=(1u<<width)-1u;
+    uint field=(x&mask)<<offset;
+    if(unused==2) return (old&~(mask<<offset))|field;
+    if(unused==1) return bfe(x,0,width,true)<<offset;
+    return field;
+}
 uint perm(uint a,uint b,uint c) {
     ulong bits=(ulong(a)<<32)|b; uint r=0;
     for(uint i=0;i<4;i++){uint k=(c>>(8*i))&255; uint x=k<8?uint(bits>>(8*k))&255:k<12?((bits>>(8*(2*(k-8)+1)))&128?255:0):k==12?0:255; r|=x<<(8*i);}
@@ -329,7 +363,7 @@ fn translate(code: &[u32], launch: &Launch, indirect: bool) -> Result<Msl, Unsup
 
 fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<String, Unsupported> {
     let n = i.base_name().ok_or_else(|| unsupported(i))?;
-    if i.ext != Ext::None && !matches!(i.ext, Ext::Dpp16(_) | Ext::Dpp8(_, _)) {
+    if i.ext != Ext::None && !matches!(i.ext, Ext::Dpp16(_) | Ext::Dpp8(_, _) | Ext::Sdwa(_)) {
         return Err(unsupported(i));
     }
     let op = |o| operand(i, o);
@@ -338,7 +372,7 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
     let body = match i.enc {
         Enc::Sopp => match n {
             "s_endpgm" | "s_endpgm_saved" => "return;".into(),
-            "s_waitcnt" | "s_nop" | "s_clause" | "s_code_end" => String::new(),
+            "s_waitcnt" | "s_nop" | "s_clause" | "s_code_end" | "s_inst_prefetch" => String::new(),
             "s_barrier" => {
                 "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);".into()
             }
@@ -440,6 +474,62 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
         }
         Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vopc => return vector(i, n, wave64),
         Enc::Vop3p => return packed(i, n),
+        Enc::Global => {
+            let (load, suffix) = if let Some(suffix) = n.strip_prefix("global_load_dword") {
+                (true, suffix)
+            } else if let Some(suffix) = n.strip_prefix("global_store_dword") {
+                (false, suffix)
+            } else {
+                return Err(unsupported(i));
+            };
+            let count = match suffix {
+                "" => 1,
+                "x2" => 2,
+                "x3" => 3,
+                "x4" => 4,
+                _ => return Err(unsupported(i)),
+            };
+            let sa = i.flat_saddr();
+            let va = i.flat_addr();
+            let data = i.flat_data();
+            let base = if sa < 106 {
+                format!("(ulong(s[{sa}])|(ulong(s[{}])<<32))+ulong(v[{va}])", sa + 1)
+            } else {
+                if va == 255 {
+                    return Err(unsupported(i));
+                }
+                format!("ulong(v[{va}])|(ulong(v[{}])<<32)", va + 1)
+            };
+            let first = if load { d } else { data };
+            if first + count > 256 {
+                return Err(unsupported(i));
+            }
+            let mut body = format!(
+                "if({active}) {{ ulong addr=({base})+ulong(long({}));",
+                i.flat_offset()
+            );
+            // Read every source address before replacing overlapping VGPRs.
+            for k in 0..count {
+                if load {
+                    write!(body, "uint word{k}=load_word(regions,addr+{}ul);", k * 4).unwrap();
+                } else {
+                    write!(
+                        body,
+                        "store_word(regions,addr+{}ul,v[{}],4u);",
+                        k * 4,
+                        data + k
+                    )
+                    .unwrap();
+                }
+            }
+            if load {
+                for k in 0..count {
+                    write!(body, "v[{}]=word{k};", d + k).unwrap();
+                }
+            }
+            body.push('}');
+            body
+        }
         Enc::Smem => {
             let r = i.smem_sbase();
             let d = i.sdst();
@@ -687,6 +777,14 @@ fn scalar(i: &Inst, n: &str) -> Result<String, Unsupported> {
                     "s_ashr_i32" => put("uint(int(a)>>(b&31u))", "r!=0"),
                     "s_lshl_b64" => put("a<<(b&63ul)", "r!=0"),
                     "s_lshr_b64" => put("a>>(b&63ul)", "r!=0"),
+                    "s_bfe_u32" => put(
+                        "((b>>16)&127u)>=32u ? a>>(b&31u) : bfe(a,b,b>>16,false)",
+                        "r!=0",
+                    ),
+                    "s_bfe_i32" => put(
+                        "((b>>16)&127u)>=32u ? uint(int(a)>>(b&31u)) : bfe(a,b,b>>16,true)",
+                        "r!=0",
+                    ),
                     "s_mul_i32" => put("a*b", ""),
                     "s_mul_hi_u32" => put("uint((ulong(a)*b)>>32)", ""),
                     "s_min_u32" => put("min(a,b)", "a<b"),
@@ -777,10 +875,83 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
     let d = i.vdst();
     let mut active = " (enabled && ((s[126+lane/32]>>(lane%32))&1u))".to_string();
     let v3 = i.enc == Enc::Vop3;
-    let clamp = v3 && i.vop3_clamp();
-    let abs = if v3 && !i.is_vop3b() { i.vop3_abs() } else { 0 };
-    let neg = if v3 { i.vop3_neg() } else { 0 };
-    let omod = if v3 { i.vop3_omod() } else { 0 };
+    let sdwa = match i.ext {
+        Ext::Sdwa(ext) => Some(ext),
+        _ => None,
+    };
+    if let Some(ext) = sdwa {
+        // Half-width comparisons also need the special inline f16 operands.
+        if i.enc == Enc::Vopc && n.ends_with("16") {
+            return Err(unsupported(i));
+        }
+        // The dedicated half, lane, conversion and carry emitters have their
+        // own destination semantics. Keep those forms unsupported.
+        if !matches!(i.enc, Enc::Vopc)
+            && !matches!(
+                n,
+                "v_add_u32"
+                    | "v_add_nc_u32"
+                    | "v_sub_u32"
+                    | "v_sub_nc_u32"
+                    | "v_subrev_u32"
+                    | "v_subrev_nc_u32"
+                    | "v_add_i32"
+                    | "v_add_nc_i32"
+                    | "v_sub_i32"
+                    | "v_sub_nc_i32"
+                    | "v_add_f32"
+                    | "v_sub_f32"
+                    | "v_subrev_f32"
+                    | "v_mul_f32"
+                    | "v_min_f32"
+                    | "v_max_f32"
+                    | "v_trunc_f32"
+                    | "v_mov_b32"
+                    | "v_cndmask_b32"
+                    | "v_lshlrev_b32"
+                    | "v_lshrrev_b32"
+                    | "v_ashrrev_i32"
+                    | "v_and_b32"
+                    | "v_or_b32"
+                    | "v_xor_b32"
+            )
+        {
+            return Err(unsupported(i));
+        }
+        if (ext >> 16) & 7 == 7
+            || (i.enc != Enc::Vop1 && (ext >> 24) & 7 == 7)
+            || (i.enc != Enc::Vopc && ((ext >> 8) & 7 == 7 || (ext >> 11) & 3 == 3))
+        {
+            return Err(unsupported(i));
+        }
+    }
+    let clamp =
+        v3 && i.vop3_clamp() || sdwa.is_some_and(|ext| i.enc != Enc::Vopc && ext & (1 << 13) != 0);
+    let abs = if let Some(ext) = sdwa {
+        (ext >> 21) & 1 | ((ext >> 29) & 1) << 1
+    } else if v3 && !i.is_vop3b() {
+        i.vop3_abs()
+    } else {
+        0
+    };
+    let neg = if let Some(ext) = sdwa {
+        (ext >> 20) & 1 | ((ext >> 28) & 1) << 1
+    } else if v3 {
+        i.vop3_neg()
+    } else {
+        0
+    };
+    let omod = if let Some(ext) = sdwa {
+        if i.enc == Enc::Vopc {
+            0
+        } else {
+            (ext >> 14) & 3
+        }
+    } else if v3 {
+        i.vop3_omod()
+    } else {
+        0
+    };
     let mut dpp_setup = String::new();
     if let Ext::Dpp16(ext) = i.ext {
         let ctrl = (ext >> 8) & 511;
@@ -821,7 +992,25 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
         return Err(unsupported(i));
     }
     let src = |k| {
-        if k == 0 && !dpp_setup.is_empty() {
+        if let Some(ext) = sdwa {
+            let raw = if k == 0 {
+                (ext & 255) as u16
+            } else {
+                i.src(1) - 256
+            };
+            let shift = if k == 0 { 16 } else { 24 };
+            let op = if ext & (1 << (shift + 7)) != 0 {
+                raw
+            } else {
+                raw + 256
+            };
+            let value = operand(i, op);
+            format!(
+                "sdwa_select({value},{}u,{})",
+                (ext >> shift) & 7,
+                ext & (1 << (shift + 3)) != 0
+            )
+        } else if k == 0 && !dpp_setup.is_empty() {
             "dpp_src".into()
         } else {
             operand(i, i.src(k))
@@ -882,13 +1071,17 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
             prefix +=
                 "float fa=float(as_type<half>(ushort(a))),fb=float(as_type<half>(ushort(b)));";
         }
-        let condition = cmp(c, a, b, t.starts_with("f")).ok_or_else(|| unsupported(i))?;
+        let condition = if c == "class" && t == "f32" {
+            "class_f32(fa,b)".into()
+        } else {
+            cmp(c, a, b, t.starts_with("f")).ok_or_else(|| unsupported(i))?
+        };
         let dest = if n.starts_with("v_cmpx_") {
             126
         } else if v3 {
             d
         } else {
-            106
+            i.sdwa_sdst().unwrap_or(106)
         };
         let vote = if wave64 {
             format!("wave_ballot({active} && ({condition}),exchange,tid)")
@@ -1030,6 +1223,13 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
             float_args(1, abs, neg)
         ));
     }
+    if n == "v_cvt_pkrtz_f16_f32" {
+        return Ok(format!(
+            "{}{}if({active})v[{d}]=half_rtz(fa)|(half_rtz(fb)<<16);",
+            args(2),
+            float_args(2, abs, neg)
+        ));
+    }
     let (count, expr) = match n {
         "v_cvt_f32_ubyte0" => (1, "float((a>>0)&255u)"),
         "v_cvt_f32_ubyte1" => (1, "float((a>>8)&255u)"),
@@ -1161,6 +1361,17 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
         write!(prefix, "c=s[{}+lane/32];", i.src(2)).unwrap();
     }
     let float_result = n.ends_with("_f32") || n.starts_with("v_cvt_f32_");
+    let write_result = |value: &str| {
+        if let Some(ext) = sdwa {
+            format!(
+                "sdwa_write(v[{d}],{value},{}u,{}u)",
+                (ext >> 8) & 7,
+                (ext >> 11) & 3
+            )
+        } else {
+            value.to_string()
+        }
+    };
     if matches!(n, "v_mov_b32" | "v_cndmask_b32") {
         for k in 0..count.min(2) {
             let key = ["a", "b"][k];
@@ -1183,9 +1394,19 @@ fn vector(i: &Inst, n: &str, wave64: bool) -> Result<String, Unsupported> {
         if clamp {
             prefix += "result=isnan(result)?0.0f:result<0.0f?0.0f:result>1.0f?1.0f:result;";
         }
-        write!(prefix, "if({active})v[{d}]=as_type<uint>(ftz(result));").unwrap();
+        write!(
+            prefix,
+            "if({active})v[{d}]={};",
+            write_result("as_type<uint>(ftz(result))")
+        )
+        .unwrap();
     } else {
-        write!(prefix, "if({active})v[{d}]=uint({expr});").unwrap();
+        write!(
+            prefix,
+            "if({active})v[{d}]={};",
+            write_result(&format!("uint({expr})"))
+        )
+        .unwrap();
     }
     Ok(prefix)
 }

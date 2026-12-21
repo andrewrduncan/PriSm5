@@ -115,6 +115,7 @@ fn run(
 fn smoke() {
     let mut a = rdna::asm::Asm::new();
     use rdna::asm::Src::*;
+    a.sopp("s_inst_prefetch", 1);
     a.vop2("v_lshlrev_b32", 1, I(2), 0);
     a.vop1("v_mov_b32", 2, I(7));
     a.mubuf("buffer_store_dword", 2, 1, 4, I(0), 0, true, false);
@@ -221,4 +222,229 @@ fn conformance() {
     if std::env::var_os("MSL_REQUIRE_GPU").is_some() {
         assert_eq!(unrun, 0, "Metal device unavailable");
     }
+}
+
+#[test]
+fn scalar_bitfield_extract() {
+    use rdna::asm::Src::*;
+    let Some(dev) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    for (op, value, control, expected) in [
+        ("s_bfe_u32", 0xdeadbeef, 8 << 16 | 8, 0xbe),
+        ("s_bfe_i32", 0xdeadbeef, 8 << 16 | 8, 0xffffffbe),
+        ("s_bfe_u32", 0xdeadbeef, 32 << 16 | 16, 0xdead),
+        ("s_bfe_i32", 0xdeadbeef, 127 << 16 | 16, 0xffffdead),
+        ("s_bfe_u32", 0xffffffff, 0, 0),
+        ("s_bfe_i32", 0x80000000, 8 << 16 | 30, 0xfffffffe),
+    ] {
+        let mut a = rdna::asm::Asm::new();
+        a.sop1("s_mov_b32", 8, L(value));
+        a.sop2(op, 9, S(8), L(control));
+        a.sop2("s_cselect_b32", 10, I(1), I(0));
+        a.vop2("v_lshlrev_b32", 1, I(3), 0);
+        a.vop1("v_mov_b32", 2, S(9));
+        a.vop1("v_mov_b32", 3, S(10));
+        a.mubuf("buffer_store_dwordx2", 2, 1, 4, I(0), 0, true, false);
+        a.end();
+        let case = Case {
+            name: op.into(),
+            wave64: false,
+            waves: 1,
+            lds: 0,
+            code: a.words(),
+            input: vec![],
+            expect: [expected, u32::from(expected != 0)].repeat(32),
+            slots: vec![],
+        };
+        let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+        assert_eq!(run(&dev, &case, &msl).unwrap(), case.expect);
+    }
+}
+
+#[test]
+fn sdwa_arithmetic_and_compare() {
+    use rdna::asm::Src::*;
+    let Some(dev) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let mut a = rdna::asm::Asm::new();
+    a.vop1("v_mov_b32", 2, L(0xaabbccdd));
+    a.vop1("v_mov_b32", 3, L(0x00008000));
+    a.sop1("s_mov_b32", 8, I(2));
+    // Add signed byte 1 of v3 (-128) and scalar s8, preserve the
+    // other bytes of v2, write byte 2.
+    a.vop2("v_add_u32", 2, Code(249), 8);
+    a.raw(&[3 | (2 << 8) | (2 << 11) | (1 << 16) | (1 << 19) | (6 << 24) | (1 << 31)]);
+    // Compare byte 2 of v2 (unsigned 130) with scalar s8, write SGPR 9.
+    a.vopc("v_cmp_gt_u32", Code(249), 8);
+    a.raw(&[2 | (9 << 8) | (1 << 15) | (2 << 16) | (6 << 24) | (1 << 31)]);
+    a.vop1("v_mov_b32", 3, S(9));
+    // VCC true selects the upper byte of v2 with SDWA.
+    a.vopc("v_cmp_eq_u32", I(0), 0);
+    // Only lane zero gets 0xaa in the low byte; other lanes get 0xdd.
+    a.vop2("v_cndmask_b32", 2, Code(249), 2);
+    a.raw(&[2 | (2 << 11) | (0 << 16) | (3 << 24)]);
+    a.vop2("v_lshlrev_b32", 1, I(3), 0);
+    a.mubuf("buffer_store_dwordx2", 2, 1, 4, I(0), 0, true, false);
+    a.end();
+    let case = Case {
+        name: "SDWA arithmetic and compare".into(),
+        wave64: false,
+        waves: 1,
+        lds: 0,
+        code: a.words(),
+        input: vec![],
+        expect: [0xaa82ccaa, 0xffffffff]
+            .into_iter()
+            .chain([0xaa82ccdd, 0xffffffff].repeat(31))
+            .collect(),
+        slots: vec![],
+    };
+    let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+    assert_eq!(run(&dev, &case, &msl).unwrap(), case.expect);
+}
+
+#[test]
+fn global_dword_access() {
+    use rdna::asm::Src::*;
+    let Some(dev) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let mut a = rdna::asm::Asm::new();
+    a.vop2("v_lshlrev_b32", 1, I(3), 0);
+    // Global load with SGPR base s0:s1 and lane byte offset v1.
+    a.raw(&[0xdc000000 | (2 << 14) | (0xd << 18), 1 | (2 << 24)]);
+    // Global store with SGPR base s4:s5 and lane byte offset v1.
+    a.raw(&[
+        0xdc000000 | (2 << 14) | (0x1d << 18),
+        1 | (2 << 8) | (4 << 16),
+    ]);
+    // The VGPR-pair form has no scalar base and uses a signed immediate.
+    a.vop2("v_add_u32", 5, S(0), 1);
+    a.vop2("v_add_u32", 5, I(4), 5);
+    a.vop1("v_mov_b32", 6, S(1));
+    a.raw(&[
+        0xdc000000 | (2 << 14) | (0xd << 18) | 0xffc,
+        5 | (125 << 16) | (2 << 24),
+    ]);
+    a.raw(&[
+        0xdc000000 | (2 << 14) | (0x1d << 18) | 256,
+        1 | (2 << 8) | (4 << 16),
+    ]);
+    a.end();
+    let case = Case {
+        name: "global dword access".into(),
+        wave64: false,
+        waves: 1,
+        lds: 0,
+        code: a.words(),
+        input: (0..64).map(|x| 0x12340000 + x).collect(),
+        expect: (0..64).map(|x| 0x12340000 + x).collect::<Vec<_>>().repeat(2),
+        slots: vec![],
+    };
+    let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+    assert_eq!(run(&dev, &case, &msl).unwrap(), case.expect);
+}
+
+#[test]
+fn pack_half_round_toward_zero() {
+    use rdna::asm::Src::*;
+    let Some(dev) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let values = [
+        1.0009f32,
+        -1.0009,
+        65536.0,
+        -65536.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -0.0,
+        0.0000001,
+        -0.0000001,
+    ];
+    let input: Vec<_> = values
+        .into_iter()
+        .cycle()
+        .take(64)
+        .map(f32::to_bits)
+        .collect();
+    let expect = input
+        .chunks_exact(2)
+        .map(|v| {
+            u32::from(rdna::emu::f32_to_half_rtz(f32::from_bits(v[0])))
+                | (u32::from(rdna::emu::f32_to_half_rtz(f32::from_bits(v[1]))) << 16)
+        })
+        .collect();
+    let mut a = rdna::asm::Asm::new();
+    a.vop2("v_lshlrev_b32", 1, I(3), 0);
+    a.mubuf("buffer_load_dwordx2", 2, 1, 0, I(0), 0, true, false);
+    a.vop2("v_cvt_pkrtz_f16_f32", 4, V(2), 3);
+    a.vop2("v_lshlrev_b32", 5, I(2), 0);
+    a.mubuf("buffer_store_dword", 4, 5, 4, I(0), 0, true, false);
+    a.end();
+    let case = Case {
+        name: "packed half RTZ".into(),
+        wave64: false,
+        waves: 1,
+        lds: 0,
+        code: a.words(),
+        input,
+        expect,
+        slots: vec![],
+    };
+    let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+    assert_eq!(run(&dev, &case, &msl).unwrap(), case.expect);
+}
+
+#[test]
+fn float_class_compare() {
+    use rdna::asm::Src::*;
+    let Some(dev) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let values = [
+        f32::NEG_INFINITY,
+        -1.0,
+        -0.0,
+        0.0,
+        1.0,
+        f32::INFINITY,
+        f32::NAN,
+        2.0,
+    ];
+    let input = values
+        .into_iter()
+        .cycle()
+        .take(32)
+        .map(f32::to_bits)
+        .collect();
+    let mut a = rdna::asm::Asm::new();
+    a.vop2("v_lshlrev_b32", 1, I(2), 0);
+    a.mubuf("buffer_load_dword", 2, 1, 0, I(0), 0, true, false);
+    a.vop1("v_mov_b32", 3, L((1 << 2) | (1 << 6) | (1 << 1)));
+    a.vopc("v_cmp_class_f32", V(2), 3);
+    a.vop1("v_mov_b32", 4, I(1));
+    a.vop2("v_cndmask_b32", 5, I(0), 4);
+    a.mubuf("buffer_store_dword", 5, 1, 4, I(0), 0, true, false);
+    a.end();
+    let case = Case {
+        name: "float class compare".into(),
+        wave64: false,
+        waves: 1,
+        lds: 0,
+        code: a.words(),
+        input,
+        expect: [1, 0, 0, 1, 0, 0, 1, 0].repeat(4),
+        slots: vec![],
+    };
+    let msl = shader_msl::translate_dispatch(&case.code, &launch(&case)).unwrap();
+    assert_eq!(run(&dev, &case, &msl).unwrap(), case.expect);
 }

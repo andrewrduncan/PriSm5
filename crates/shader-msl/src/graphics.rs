@@ -40,7 +40,7 @@ pub struct GraphicsMsl {
 }
 
 fn uniform_scalar(reg: u16) -> bool {
-    reg < 102 || (128..=255).contains(&reg) && !matches!(reg, 251 | 252 | 253)
+    reg < 102 || reg == 125 || (128..=255).contains(&reg) && !matches!(reg, 251 | 252 | 253)
 }
 
 pub fn translate_graphics(
@@ -64,6 +64,10 @@ pub fn translate_graphics(
     // observing wave-wide scalar masks, lane IDs or cross-lane data needs a
     // different lowering.
     if spec.ps_wave64 {
+        // VCC can be allocated as ordinary scalar storage. Track only
+        // uniform values established by scalar loads. A vector instruction
+        // may replace them with a wave mask, so invalidate conservatively.
+        let mut uniform_vcc = [false; 2];
         for i in &ps {
             let name = i.base_name().unwrap_or("");
             let lane_local = match i.enc {
@@ -72,11 +76,21 @@ pub fn translate_graphics(
                     "s_endpgm"
                         | "s_endpgm_saved"
                         | "s_waitcnt"
+                        | "s_inst_prefetch"
                         | "s_nop"
                         | "s_clause"
                         | "s_code_end"
                 ),
-                Enc::Sop1 => i.sdst() < 100 && uniform_scalar(i.ssrc0()),
+                Enc::Sop1 => {
+                    (i.sdst() < 100 || (name == "s_mov_b32" && i.sdst() == 124))
+                        && (uniform_scalar(i.ssrc0())
+                            || (name == "s_mov_b32"
+                                && matches!(i.ssrc0(), 106..=107)
+                                && uniform_vcc[(i.ssrc0() - 106) as usize])
+                            || (name == "s_mov_b64"
+                                && i.ssrc0() == 106
+                                && uniform_vcc.iter().all(|&v| v)))
+                }
                 Enc::Sop2 => {
                     i.sdst() < 100 && uniform_scalar(i.ssrc0()) && uniform_scalar(i.ssrc1())
                 }
@@ -108,9 +122,41 @@ pub fn translate_graphics(
                 Enc::Exp | Enc::Vintrp => true,
                 Enc::Mubuf | Enc::Mtbuf => i.buf_srsrc() < 100 && uniform_scalar(i.buf_soffset()),
                 Enc::Mimg => i.mimg_srsrc() < 96 && i.mimg_ssamp() < 100,
-                Enc::Smem => i.smem_sbase() < 100 && i.sdst() < 90,
+                Enc::Smem => {
+                    let count = match name.rsplit_once("dword").map(|(_, s)| s) {
+                        Some("") => 1,
+                        Some("x2") => 2,
+                        Some("x4") => 4,
+                        Some("x8") => 8,
+                        Some("x16") => 16,
+                        _ => 0,
+                    };
+                    let dest = i.sdst();
+                    let ordinary = count != 0 && dest + count <= 102;
+                    let vcc = count != 0 && dest >= 106 && dest + count <= 108;
+                    if (i.smem_sbase() < 100
+                        || (i.smem_sbase() == 106 && uniform_vcc.iter().all(|&v| v)))
+                        && uniform_scalar(i.smem_soffset())
+                        && (ordinary || vcc)
+                    {
+                        if vcc {
+                            for reg in dest..dest + count {
+                                uniform_vcc[(reg - 106) as usize] = true;
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
                 _ => false,
             };
+            if matches!(
+                i.enc,
+                Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc
+            ) {
+                uniform_vcc.fill(false);
+            }
             if !lane_local {
                 return Err(Unsupported {
                     feature: format!("wave64 pixel shader: {name}"),

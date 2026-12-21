@@ -155,10 +155,161 @@ waves per workgroup. The scratch and formatted-store cases also pass.
 
 There are no remaining failures in the shared conformance cases. Formatted
 loads and D16 formatted memory have implementation coverage but no dedicated
-shared conformance case yet. DPP8, SDWA, additional scalar/vector and memory
+shared conformance case yet. DPP8, remaining SDWA forms, additional scalar/vector and memory
 opcodes, swizzled buffer descriptors and the full range
 of compute launch registers remain to be implemented.
 
 Register pressure is not yet measured. Every thread keeps 128 SGPR and
 256 VGPR copies in arrays. Future work should allocate the registers the
 program uses and measure the cost of the wave64 dispatcher and exchanges.
+
+
+## Local Demon's Souls frame coverage
+
+The ignored `backend-metal` test `metal::draw::capture_coverage::des_capture`
+reads `~/.cache/PriSm5/des-capture/capture-2600.txt` and its `shaders/`
+directory when present. It compiles on the system Metal device using the
+runtime's MSL 3.0 compile options and mesh/compute pipeline descriptors.
+It prints only aggregate results, instruction feature names, compiler
+diagnostic headers and event numbers. The capture and shader binaries
+remain local.
+
+```sh
+cargo test -p backend-metal --lib des_capture -- --ignored --nocapture
+```
+
+The sample contains 702 distinct compute program/launch combinations,
+549 mesh programs and 557 fragment programs (1,808 stage programs). The
+harness also measures 572 distinct recorded mesh/fragment pipeline
+combinations with both original programs. Individual graphics stage
+probes use the first recorded use of each address and an empty companion
+program so failures in the other stage do not obscure stage coverage.
+The pair numbers are additional measurements and are excluded from the
+1,808-program total.
+
+The frame text records up to eight pixel interpolation controls and only
+color targets enabled in the target mask. Those are the available inputs
+to pipeline reconstruction. The shader coverage test omits surface
+metadata checks and runtime draw admission checks such as stencil,
+tessellation, and primitive topology restrictions. It uses the recorded
+PS address even when the runtime would suppress pixel execution.
+
+`MSL_CAPTURE_TRANSLATE_ONLY=1` produces a quick translation-only tally.
+The default run compiles synchronously without a deadline. For a bounded
+run, set `MSL_CAPTURE_TIMEOUT=5` (seconds per compiler worker, including
+worker startup), and optionally run disjoint shards using
+`MSL_CAPTURE_SHARD=0/6` through `5/6`. The sharded totals can be summed.
+Timeouts are reported as a separate outcome; successful worker timing
+excludes the process startup. The baseline used the original translator
+with the same capture harness. Subsequent translation-only scans were
+used to prioritize the next unsupported instruction while compiler
+runs remained outstanding.
+
+Implemented during this investigation:
+
+- Instruction prefetch as a scheduling hint, consistent with the emulator.
+- Scalar signed and unsigned bit-field extraction.
+- SDWA source and destination selection, signed extension, preserving
+  partial destination writes, selected integer/float arithmetic, compares
+  and conditional selection.
+- Global dword vector loads and stores with scalar or vector address forms.
+- Packed f32-to-f16 round-toward-zero conversion and f32 class comparisons.
+- Lane-local wave64 pixel M0 writes and uniform scalar loads through VCC.
+  General wave64 EXEC and mask-dependent control flow remain unsupported.
+
+Translation-only progression (counts of successful translations, before
+Metal library/pipeline compilation):
+
+| Changes through | Compute | Mesh | Fragment | Graphics pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 3 | 0 | 175 | 0 |
+| Prefetch | 29 | 0 | 175 | 0 |
+| Scalar BFE | 29 | 43 | 175 | 19 |
+| M0 | 29 | 43 | 175 | 19 |
+| SDWA arithmetic/compare | 40 | 191 | 175 | 162 |
+| Global dword memory | 40 | 191 | 175 | 162 |
+| SDWA conditional select | 77 | 191 | 175 | 162 |
+| Packed half RTZ | 77 | 437 | 175 | 162 |
+| Class compare and SDWA truncation | 204 | 437 | 175 | 162 |
+| Uniform VCC loads and scalar pointers | 204 | 437 | 175 | 162 |
+
+A supported instruction may expose the next unsupported operation in the
+same shader without immediately increasing the success count. Wave64
+fragment coverage is now limited primarily by wave-wide scalar mask
+operations. The image operations that remain unsupported include texture
+dimensions, descriptor provenance, and addressing forms outside the
+current 2D image implementation.
+
+### Metal pipeline results
+
+| Stage / distinct use | Total | Baseline compiled | Baseline unsupported | Final compiled | Final unsupported | Final timeout |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Compute | 702 | 3 | 699 | 168 | 498 | 36 |
+| Mesh | 549 | 0 | 549 | 263 | 112 | 174 |
+| Fragment | 557 | 175 | 382 | 175 | 382 | 0 |
+| **Programs** | **1,808** | **178** | **1,630** | **606** | **992** | **210** |
+| Paired graphics pipelines | 572 | 0 | 572 | 162 | 410 | 0 |
+
+Both runs observed zero MSL compile errors and zero pipeline errors.
+In the final run 816 stage programs translated successfully (45.1%),
+with 606 demonstrably compiled (33.5%, up from 9.8%). The other 210
+translations reached the five-second budget before their pipeline
+outcome was available. An earlier unbounded run was stopped after
+individual compilation attempts occupied the compiler for several
+minutes. The final GPU measurement used six concurrent shards and
+completed in 288 seconds of wall time.
+
+| Cumulative time (including pair probes) | Baseline | Final |
+| --- | ---: | ---: |
+| Translation | 0.215 s | 0.674 s |
+| Compilation / timeout wait | 0.187 s | 1,270.54 s |
+| Slowest translation | 3.415 ms | 6.357 ms |
+| Slowest compilation observation | 80.071 ms | 5.093 s (timeout) |
+
+The ten slowest final translations were compute uses at events 3744,
+10834, 10159, 1817, 1779, 1820, 10835, 1807, 2731 and 10847, taking
+2.74–6.36 ms. The ten longest compilation observations were mesh
+timeouts at events 8451, 10012, 8537, 8326, 9013, 8300, 8879, 6768,
+8611 and 8287. Those times are lower bounds on compilation latency.
+
+### Remaining top causes
+
+Counts below include the additional graphics pair probes. Each probe
+contributes its first failure, so a pair can share a cause with a
+stage-only probe. The original three observed causes were
+`s_inst_prefetch` (1,409), wave64 pixel `s_inst_prefetch` (776), and
+dynamic image descriptor tables (17).
+
+| Cause | Final count |
+| --- | ---: |
+| Unsupported wave64 pixel `s_mov_b64` | 742 |
+| Unsupported `image_sample_lz` | 222 |
+| Compiler timeout (5 s) | 210 |
+| Unsupported `v_madak_f32` | 60 |
+| Unsupported `image_load` | 46 |
+| Unsupported `v_cvt_f32_u32` | 43 |
+| Unsupported `v_cos_f32` | 41 |
+| Unsupported `s_lshl4_add_u32` | 35 |
+| Unsupported `v_sin_f32` | 35 |
+| Unsupported `v_cvt_pk_u8_f32` | 33 |
+| Unsupported wave64 pixel `s_mov_b32` | 24 |
+| Unsupported `v_madmk_f32` | 23 |
+| Unsupported `v_log_f32` | 21 |
+| Dynamic image descriptor table | 17 |
+| Unsupported `v_cvt_f32_f16` | 16 |
+| Unsupported `image_get_resinfo` | 6 |
+| Unsupported `exp` | 4 |
+| Unsupported `v_max_u32` | 3 |
+| Unsupported wave64 pixel `v_mul_f32` | 3 |
+| Unsupported wave64 pixel `v_sub_f32` | 3 |
+| Unsupported `buffer_load_ushort` | 2 |
+| Unsupported `image_store` | 2 |
+| Unsupported wave64 pixel `v_add_u32` | 2 |
+| Unsupported `v_rcp_f32` | 2 |
+| Unsupported `v_sqrt_f32` | 2 |
+
+GPU regression validation with `MSL_REQUIRE_GPU=1` passed the original
+57/57 shader-msl and 57/57 backend compute conformance cases, 145 image
+oracle cases, the graphics scenarios, and the new hand-written
+instruction checks. The crate-dependency script and
+`aarch64-unknown-linux-musl` cargo check for both crates passed.

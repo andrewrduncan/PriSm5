@@ -991,6 +991,9 @@ fn draw_scenario(scenario: &str) {
         } else if scenario == "mixed_same" {
             ps.raw(&[0xc8140002, 0xc8150003]);
         }
+    } else if scenario == "ps_wave64" {
+        ps.sop1("s_mov_b32", 124, S(0));
+        ps.vop1("v_mov_b32", 0, S(124));
     } else {
         ps.vop1("v_mov_b32", 0, S(0));
     }
@@ -1005,6 +1008,17 @@ fn draw_scenario(scenario: &str) {
     );
     ps.vop1("v_mov_b32", 2, S(2));
     ps.vop1("v_mov_b32", 3, S(3));
+    if scenario == "ps_wave64" {
+        // Load ordinary uniform data into the VCC register pair, then
+        // copy it into normal scalar registers before the color export.
+        ps.raw(&[0xf4000000 | (1 << 18) | (106 << 6) | 2, 0xfa000000]);
+        ps.sopp("s_waitcnt", 0);
+        ps.sop1("s_mov_b64", 8, S(106));
+        ps.raw(&[0xf4000000 | (1 << 18) | (10 << 6) | 53, 0xfa000000]);
+        ps.sopp("s_waitcnt", 0);
+        ps.vop1("v_mov_b32", 0, S(10));
+        ps.vop1("v_mov_b32", 1, S(11));
+    }
     if matches!(scenario, "image" | "sample") {
         ps.vop1("v_mov_b32", 1, I(0));
         ps.vop1("v_mov_b32", 2, I(0));
@@ -1127,6 +1141,14 @@ fn draw_scenario(scenario: &str) {
         if matches!(scenario, "image" | "sample") {
             (image as *mut u32).write(0xff0000ff);
         }
+        if scenario == "ps_wave64" {
+            let data = image + 8;
+            std::ptr::copy_nonoverlapping(
+                [data as u32, (data >> 32) as u32, 1.0f32.to_bits(), 0].as_ptr(),
+                image as *mut u32,
+                4,
+            );
+        }
         if scenario == "mask" {
             std::slice::from_raw_parts_mut(target as *mut u32, 64 * 64).fill(0x11223344);
         }
@@ -1185,6 +1207,10 @@ fn draw_scenario(scenario: &str) {
         [1.0f32, 0., 0., 1.]
     };
     set(&mut b, Bank::Shader, 0xc, &color.map(f32::to_bits));
+    if scenario == "ps_wave64" {
+        set(&mut b, Bank::Shader, 0xb, &[12]);
+        set(&mut b, Bank::Shader, 0x10, &[image as u32, (image >> 32) as u32]);
+    }
     if matches!(scenario, "image" | "sample") {
         set(&mut b, Bank::Shader, 0xb, &[24]);
         set(
