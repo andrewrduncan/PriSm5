@@ -217,6 +217,10 @@ pub trait Backend: Send + Sync {
     /// complete read/write mapping footprint under mapping exclusion before
     /// submitting; only the writes are passed here for cache invalidation.
     fn reserve_gpu_access(&self, _q: QueueId, _writes: &[GuestRange]) -> Option<Box<dyn RawWriteReservation>> { None }
+    /// Reserve one immediate uniform DMA fill, including cache publication of
+    /// the word at physical retirement. The complete mapping is registered as
+    /// for other raw access reservations.
+    fn reserve_gpu_uniform_fill(&self, _q: QueueId, _range: GuestRange, _word: u32) -> Option<Box<dyn RawWriteReservation>> { None }
     /// The guest submitted a new IB chain on this queue. CPU writes between title submissions
     /// become visible before the backend consumes any of this submission's lists.
     fn begin_submission(&self, q: QueueId, index: u64, submitted_at: Instant);

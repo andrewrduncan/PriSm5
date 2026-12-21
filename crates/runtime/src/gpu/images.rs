@@ -5489,26 +5489,36 @@ pub fn native_buffers_alias_images(writes: &[(u64, u64)], reads: &[(u64, u64)]) 
 /// and auxiliary allocations. Unknown spans cannot establish disjointness
 /// for a range at or above their known base.
 #[cfg(target_os = "linux")]
-pub fn native_cp_alias_aux(writes: &[(u64, u64)], reads: &[(u64, u64)]) -> Option<&'static str> {
-    with(|im| {
-        let ranges = || writes.iter().chain(reads).copied();
-        if ranges().any(|(base, len)| im.planes.overlaps(base, len))
-            || im.planes.stencil_ranges().any(|(at, span)| {
-                ranges().any(|range| aux_range_may_overlap(range, at, span))
-            })
-        {
-            return Some("CP range overlaps a cached depth/stencil plane");
-        }
-        let metadata = im.meta_of.iter().map(|(&at, &(key, _))| (at, key))
-            .chain(im.meta_now.of.iter().filter_map(|(&key, &(at, _))| (at != 0).then_some((at, key))));
-        if metadata.into_iter().any(|(at, key)| {
-            let span = im.dcc_extents.get(&(at, key)).copied();
+pub fn native_cp_alias_aux(
+    writes: &[(u64, u64)], reads: &[(u64, u64)], fill: Option<(u64, u64)>,
+) -> Option<&'static str> {
+    with(|im| native_cp_alias_aux_locked(im, writes, reads, fill))
+}
+
+#[cfg(target_os = "linux")]
+fn native_cp_alias_aux_locked(
+    im: &Images, writes: &[(u64, u64)], reads: &[(u64, u64)], fill: Option<(u64, u64)>,
+) -> Option<&'static str> {
+    let ranges = || writes.iter().chain(reads).copied();
+    if ranges().any(|(base, len)| im.planes.overlaps(base, len))
+        || im.planes.stencil_ranges().any(|(at, span)| {
             ranges().any(|range| aux_range_may_overlap(range, at, span))
-        }) || im.cmask_meta.iter().any(|&at| ranges().any(|range| aux_range_may_overlap(range, at, None))) {
-            return Some("CP range overlaps cached or unbounded image metadata");
-        }
-        None
-    })
+        })
+    {
+        return Some("CP range overlaps a cached depth/stencil plane");
+    }
+    let metadata = im.meta_of.iter().map(|(&at, &(key, _))| (at, key))
+        .chain(im.meta_now.of.iter().filter_map(|(&key, &(at, _))| (at != 0).then_some((at, key))));
+    if metadata.into_iter().any(|(at, key)| {
+        let span = im.dcc_extents.get(&(at, key)).copied();
+        let fully_filled = fill.zip(span).is_some_and(|((base, len), span)| {
+            span != 0 && base <= at && at.saturating_add(span) <= base.saturating_add(len)
+        });
+        !fully_filled && ranges().any(|range| aux_range_may_overlap(range, at, span))
+    }) || im.cmask_meta.iter().any(|&at| ranges().any(|range| aux_range_may_overlap(range, at, None))) {
+        return Some("CP range overlaps cached or unbounded image metadata");
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -5524,6 +5534,51 @@ fn native_cp_aux_checks_interior_and_unbounded_spans() {
     assert!(!aux_range_may_overlap((0xc000, 4), 0x8000, Some(0x4000)));
     assert!(aux_range_may_overlap((0xc000, 4), 0x8000, None));
     assert!(!aux_range_may_overlap((0x7ffc, 4), 0x8000, None));
+}
+
+#[test]
+fn retired_uniform_dma_fill_supplies_a_later_metadata_bind() {
+    let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+    let key = ImageKey {
+        base: 0x7000_0000, format: hal::Format::R8_UNORM, width: 256, height: 256,
+        layers: 1, levels: 1, ty3d: false, cube: false,
+    };
+    let meta = 0x7100_0000;
+    let word = 0x4040_4040;
+
+    // The native receipt retires before there is a metadata binding.
+    im.note_cp_uniform_fill(meta, 4096, word);
+    assert!(im.pending_clears.is_empty());
+    im.bind_unclaimed_fill(key, meta);
+    assert_eq!(im.pending_clears[&key].1, Some(word));
+    assert!(!im.loose_fills.contains_key(&meta));
+
+    // A subsequent fill of assigned metadata updates the known clear.
+    im.meta_of.insert(meta, (key, [0; 2]));
+    im.note_cp_uniform_fill(meta, 4096, 0);
+    assert_eq!(im.pending_clears[&key].1, Some(0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn uniform_dma_dcc_exception_needs_the_complete_proved_extent() {
+    let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+    let base = crate::mem::GUEST_BASE;
+    let key = ImageKey {
+        base, format: hal::Format::R8_UNORM, width: 256, height: 256,
+        layers: 1, levels: 1, ty3d: false, cube: false,
+    };
+    let meta = base + 0x10_0000;
+    let whole = (meta, 4096);
+    let half = (meta + 2048, 2048);
+    im.meta_of.insert(meta, (key, [0; 2]));
+    assert!(native_cp_alias_aux_locked(&im, &[whole], &[], Some(whole)).is_some());
+    im.dcc_extents.insert((meta, key), whole.1);
+    assert!(native_cp_alias_aux_locked(&im, &[half], &[], Some(half)).is_some());
+    assert!(native_cp_alias_aux_locked(&im, &[], &[whole], None).is_some());
+    assert_eq!(native_cp_alias_aux_locked(&im, &[whole], &[], Some(whole)), None);
+    im.cmask_meta.insert(meta);
+    assert!(native_cp_alias_aux_locked(&im, &[whole], &[], Some(whole)).is_some());
 }
 
 #[cfg(target_os = "linux")]
@@ -13367,6 +13422,15 @@ impl Images {
         self.note_meta_fill_but(base, len, v, None);
     }
 
+    /// The immediate uniform DMA fill's image-cache effects, shared by
+    /// Vulkan CP recording and native CP retirement.
+    pub(super) fn note_cp_uniform_fill(&mut self, base: u64, len: u64, word: u32) {
+        let range = [(base, len)];
+        self.note_meta_writes_but_fill(&range, base, len);
+        self.note_overwrites(&range);
+        self.note_meta_fill(base, len, word);
+    }
+
     /// `note_meta_fill`, leaving out the images in `skip`.
     fn note_meta_fill_but(&mut self, base: u64, len: u64, v: u32, skip: Option<&std::collections::HashSet<ImageKey>>) {
         #[cfg(target_os = "linux")]
@@ -13471,6 +13535,23 @@ impl Images {
     fn unclaimed_fill(&mut self, meta: u64) -> Option<LooseFill> {
         let f = self.loose_fills.remove(&meta)?;
         f.recent(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)).then_some(f)
+    }
+
+    fn bind_unclaimed_fill(&mut self, key: ImageKey, meta: u64) {
+        if meta != 0
+            && !self.loose_fills.is_empty()
+            && let Some(f) = self.unclaimed_fill(meta)
+            && meta_layer_bytes(&key).is_none()
+        {
+            merge_clear(&mut self.pending_clears, key, meta, Some(f.word), 0);
+            if f.doubted {
+                merge_clear(&mut self.pending_clears, key, meta, None, 0);
+            }
+            self.pending_change += 1;
+            if trace_clears() {
+                crate::info!("trace clears: {:#x} ({:?} {}x{}) first bound with metadata {meta:#x}: takes the fill of {:#x} before it (doubted {})", key.base, key.format, key.width, key.height, f.word, f.doubted);
+            }
+        }
     }
 
     /// Whether `meta` is a colour target's CMASK (`Surface::cmask`).
@@ -15441,20 +15522,7 @@ impl Images {
             // (The block holds another kind of metadata now: transient memory.)
             self.cmask_expanded.remove(&s.meta);
         }
-        if s.meta != 0
-            && !self.loose_fills.is_empty()
-            && let Some(f) = self.unclaimed_fill(s.meta)
-            && meta_layer_bytes(&k).is_none()
-        {
-            merge_clear(&mut self.pending_clears, k, s.meta, Some(f.word), 0);
-            if f.doubted {
-                merge_clear(&mut self.pending_clears, k, s.meta, None, 0);
-            }
-            self.pending_change += 1;
-            if trace_clears() {
-                crate::info!("trace clears: {:#x} ({:?} {}x{}) first bound with metadata {:#x}: takes the fill of {:#x} before it (doubted {})", k.base, k.format, k.width, k.height, s.meta, f.word, f.doubted);
-            }
-        }
+        self.bind_unclaimed_fill(k, s.meta);
         if s.meta != 0
             && !is_depth(s.format)
             && let Some(c) = self.zero_clears.get(&s.meta)

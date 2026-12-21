@@ -11227,7 +11227,18 @@ pub(in crate::gpu) fn retire_native_raw_writes(writes: &super::ranges::Ranges) {
     if super::images::may_note(&ranges) {
         super::images::with(|im| im.note_writes(&ranges, &ranges, &[]));
     }
-    for &(base, size) in &ranges {
+    retire_native_tracking(writes);
+}
+
+pub(in crate::gpu) fn retire_native_uniform_fill(writes: &super::ranges::Ranges, fill: gpu_backend::GuestRange, word: u32) {
+    // Unlike an unknown write, a fill can establish a fast-clear value
+    // before the receiving image has even bound its metadata.
+    super::images::with(|im| im.note_cp_uniform_fill(fill.start, fill.size, word));
+    retire_native_tracking(writes);
+}
+
+fn retire_native_tracking(writes: &super::ranges::Ranges) {
+    for (base, size) in writes.iter() {
         super::track::gpu_written(base, size);
         super::forward::written(base, size);
         super::homes::written_in_place(base, size);
