@@ -318,16 +318,7 @@ pub(super) fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word
                 let w = e(tr.b.bitwise_or(u, None, lo, h))?;
                 return tr.set_vreg(vd, w);
             }
-            for (k, pair) in halves.chunks(2).enumerate() {
-                let w = if pair.len() == 2 {
-                    let h = e(tr.b.shift_left_logical(u, None, pair[1], k16))?;
-                    e(tr.b.bitwise_or(u, None, pair[0], h))?
-                } else {
-                    pair[0]
-                };
-                tr.set_vreg(vd + k as u32, w)?;
-            }
-            return Ok(());
+            return set_d16_load_results(tr, vd, &halves);
         }
         for (k, x) in v.iter().enumerate().take(n) {
             tr.set_vreg(vd + k as u32, *x)?;

@@ -53,3 +53,26 @@ pub(super) use image::addr_vgpr;
 pub(super) use paging::{checked_address, either, load_mirror_address, page_table, preload_addresses, preload_table, pt_translate_on, report_miss, zero_page};
 #[cfg(test)]
 pub(super) use buffer::load_dwords_for_test;
+
+/// Write packed D16 load results, preserving the upper half of the last
+/// destination VGPR when the number of 16-bit components is odd.
+fn set_d16_load_results(tr: &mut T, vd: u32, halves: &[Word]) -> R<()> {
+    let u = tr.t.u32;
+    for (k, pair) in halves.chunks(2).enumerate() {
+        let dst = vd + k as u32;
+        let value = if pair.len() == 2 {
+            let k16 = tr.u(16);
+            let high = e(tr.b.shift_left_logical(u, None, pair[1], k16))?;
+            e(tr.b.bitwise_or(u, None, pair[0], high))?
+        } else {
+            let old = tr.vreg(dst)?;
+            let high_mask = tr.u(0xffff0000);
+            let low_mask = tr.u(0xffff);
+            let high = e(tr.b.bitwise_and(u, None, old, high_mask))?;
+            let low = e(tr.b.bitwise_and(u, None, pair[0], low_mask))?;
+            e(tr.b.bitwise_or(u, None, low, high))?
+        };
+        tr.set_vreg(dst, value)?;
+    }
+    Ok(())
+}
