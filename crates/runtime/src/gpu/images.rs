@@ -11185,9 +11185,13 @@ impl Images {
     }
 
     /// `depth_copy_back` of `feed` is being made: the depth image holds nothing older than it.
-    pub fn depth_copied_back(&mut self, c: &DepthCopy) {
+    pub fn depth_copied_back(&mut self, c: &DepthCopy, feed: &ImageKey) {
         if let Some(i) = self.map.get_mut(&c.key) {
             i.block_gen = i.block_gen.max(c.seq);
+        }
+        // The copied color feed is written outside its storage-bind generation.
+        if let Some(i) = self.map.get_mut(feed).filter(|i| i.image == c.dst) {
+            i.unsequenced_write = true;
         }
         depth_side_changed(c.key.base);
     }
