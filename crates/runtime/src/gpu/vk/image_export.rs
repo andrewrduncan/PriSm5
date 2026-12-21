@@ -236,14 +236,15 @@ pub fn sampled_colour_backing(c: &Ctx, image: vk::Image, memory: Mem, width: u32
     let alignment = memory.export_alignment();
     if !(c.gfx11_image_export || c.sampled_export_gfx12 && c.sampled_export_size != 0) || alignment < 256 || !alignment.is_power_of_two() || memory.offset != 0 || memory.slab().is_some() { return None; }
     let backing = backing(c, image, memory)?;
-    if backing.offset != 0 || priority(backing.modifier, 1).is_none() { return None; }
-    if backing.modifier == 0 {
+    let modifier = backing.modifier()?;
+    if backing.offset != 0 || priority(modifier, 1).is_none() { return None; }
+    if modifier == 0 {
         // Calibrated gfx1151/gfx1201 linear RGBA16F class: tight rows and
         // whole allocation. The native consumer checks the actual T#.
         if [width, height] != [1920, 540] || backing.row_pitch != u64::from(width) * 8
             || backing.size != backing.row_pitch.checked_mul(u64::from(height))? { return None; }
     } else if !c.gfx11_image_export || alignment < 4096 { return None; }
-    Some(SampledBacking { fd: backing.fd, size: backing.size, alignment, id: backing.id, modifier: Some(backing.modifier) })
+    Some(SampledBacking { fd: backing.fd, size: backing.size, alignment, id: backing.id, modifier: Some(modifier) })
 }
 
 /// The exact descriptor RADV would sample through this Vulkan view.
@@ -278,15 +279,38 @@ pub fn descriptor_address(bytes: &[u8]) -> Option<u64> {
     (addr != 0).then_some(addr)
 }
 
-/// Physical backing information for a single-plane image. The dma-buf is owned by the caller.
+/// The colour-buffer layout of a dedicated single-plane allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColourLayout {
+    DrmModifier(u64),
+    Optimal { attrib3: u32 },
+}
+
+/// Physical backing information for a single-plane image. The fd is owned by the caller.
 pub struct Backing {
     pub fd: OwnedFd,
     pub size: u64,
     pub offset: u64,
     pub row_pitch: u64,
     pub array_pitch: u64,
-    pub modifier: u64,
+    pub colour_layout: ColourLayout,
     pub id: u64,
+}
+
+impl Backing {
+    pub fn modifier(&self) -> Option<u64> {
+        match self.colour_layout {
+            ColourLayout::DrmModifier(modifier) => Some(modifier),
+            ColourLayout::Optimal { .. } => None,
+        }
+    }
+
+    pub fn colour_attrib3(&self) -> Option<u32> {
+        match self.colour_layout {
+            ColourLayout::DrmModifier(modifier) => backend_amd::pm4::reemit::attrib3_from_modifier(modifier),
+            ColourLayout::Optimal { attrib3 } => Some(attrib3),
+        }
+    }
 }
 
 pub fn backing(c: &Ctx, image: vk::Image, memory: Mem) -> Option<Backing> {
@@ -301,7 +325,20 @@ pub fn backing(c: &Ctx, image: vk::Image, memory: Mem) -> Option<Backing> {
     }
     let fd = unsafe { c.ext_fd.as_ref()?.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory.memory).handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)) }.ok()?;
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    Some(Backing { fd, size: memory.bytes(), offset: layout.offset, row_pitch: layout.row_pitch, array_pitch: layout.array_pitch, modifier: prop.drm_format_modifier, id })
+    Some(Backing { fd, size: memory.bytes(), offset: layout.offset, row_pitch: layout.row_pitch, array_pitch: layout.array_pitch, colour_layout: ColourLayout::DrmModifier(prop.drm_format_modifier), id })
+}
+
+/// The calibrated gfx1151 RGBA16F 1280x720 optimal colour allocation. Unlike a
+/// DRM-modifier image, public subresource row pitches are not available here.
+pub fn optimal_colour_backing(c: &Ctx, memory: Mem, descriptor: &[u8]) -> Option<Backing> {
+    if !c.gfx11_image_export || memory.bytes() != 7_864_320 || memory.export_alignment() < 65536 { return None; }
+    let address = descriptor_address(descriptor)?;
+    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(descriptor[i*4..i*4+4].try_into().unwrap()));
+    if (words[1] & !0xff) != 0xc3900000 || words[2..] != [0x00b3c13f, 0x91b00fac, 0, 0x00400000, 0, 0]
+        || address % memory.export_alignment() != 0 { return None; }
+    let sampled = sampled_backing(c, memory)?;
+    Some(Backing { fd: sampled.fd, size: sampled.size, offset: 0, row_pitch: 0, array_pitch: 0,
+        colour_layout: ColourLayout::Optimal { attrib3: 0x0106c000 }, id: sampled.id })
 }
 
 /// All subresources of an image share its allocation and ownership transfer.
