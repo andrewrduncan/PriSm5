@@ -660,3 +660,86 @@ pub fn admit_draw(regs: &(impl GfxRegs + ?Sized), mut d: DrawIn) -> Result<Prepa
     }
     Ok(PreparedDraw { draw: d, colour, depth, buffer_reads, image_reads, image_writes })
 }
+
+/// The native graphics queue's tickets as Composite sees them (the namespace is ARCH-IR's to
+/// confirm; the seq is the shadow queue's timeline point).
+pub const PIECE_QUEUE: gpu_backend::QueueId = gpu_backend::QueueId(0x4e47_0000);
+
+/// The shadow queue's timeline imported into Vulkan (the handback acquires wait on it).
+static PIECE_TIMELINE: Mutex<Option<std::sync::Arc<super::vk::image_export::NativeCompletionTimeline>>> = Mutex::new(None);
+/// Handbacks queued on the GPU, finished once their acquire is done (checked at each piece).
+static PIECE_HANDBACKS: Mutex<Vec<super::images::QueuedNativePieceHandback>> = Mutex::new(Vec::new());
+
+/// Finishes the queued handbacks whose Vulkan acquire is done, in order.
+pub fn poll_piece_handbacks() -> Result<(), String> {
+    let mut g = PIECE_HANDBACKS.lock();
+    while g.first().map(|h| h.ready()).transpose()?.unwrap_or(false) {
+        g.remove(0).finish()?;
+    }
+    Ok(())
+}
+
+/// Waits for every queued handback (its Vulkan acquire) and finishes it: after this no
+/// image is reserved by native work, so translated work may use any of them. (The image
+/// cache treats a translated use of a reserved image as fatal: the routing owner keeps such
+/// work behind the handback.)
+pub fn finish_piece_handbacks() -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    loop {
+        poll_piece_handbacks()?;
+        if PIECE_HANDBACKS.lock().is_empty() {
+            return Ok(());
+        }
+        if t0.elapsed() > std::time::Duration::from_secs(2) {
+            return Err("STOP piece handback not done in 2 s".into());
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Runs a Composite graphics piece natively: one lease over every draw's images (MEM's piece
+/// lease), each draw encoded into one IB, the lease's GPU-side release, one submission
+/// waiting on it, and the images handed back GPU-side on the returned ticket (no CPU wait).
+/// The caller holds Composite's recorder and presentation exclusion from the translated
+/// point `point` (sealed, the last batch) through this call.
+pub fn submit_piece(draws: &[PreparedDraw], point: u64) -> Result<gpu_backend::Ticket, String> {
+    use super::images::NativePieceDrawImages;
+    use crate::native_vm::gfx_shadow::DrawImages;
+    poll_piece_handbacks()?;
+    let mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
+    let requests: Vec<NativePieceDrawImages<'_>> = draws
+        .iter()
+        .map(|p| NativePieceDrawImages { colors: &p.colour, samples: &p.draw.samples, storage: &p.draw.storage, depth: p.depth.as_ref(), reads: &p.buffer_reads, writes: &[] })
+        .collect();
+    let mut lease = super::images::prepare_native_piece_lease(&requests, &mapping, point).map_err(|e| format!("piece lease: {e}"))?;
+    let ib = {
+        let pairs = draws
+            .iter()
+            .zip(lease.draws())
+            .map(|(p, plan)| DrawImages::of_plan(plan).map(|im| (&p.draw, im)).ok_or_else(|| "piece draw without exactly one colour target".to_string()))
+            .collect::<Result<Vec<_>, String>>()?;
+        crate::native_vm::gfx_shadow::encode_piece(&pairs)?
+    };
+    let (fd, release_point) = lease.release()?;
+    let (seq, qfd) = match ib.submit(fd, release_point) {
+        Ok(v) => v,
+        Err(e) => {
+            // Released but not submitted: MEM's lease then needs an empty native signal to
+            // hand back; until that exists this is a lost device.
+            super::exec::lose_device();
+            return Err(format!("STOP piece submit after release: {e}"));
+        }
+    };
+    let timeline = {
+        let mut g = PIECE_TIMELINE.lock();
+        if g.is_none() {
+            *g = Some(super::vk::image_export::NativeCompletionTimeline::import(super::vk::ctx(), qfd)?);
+        }
+        g.clone().unwrap()
+    };
+    let ticket = gpu_backend::Ticket { queue: PIECE_QUEUE, seq };
+    let handback = lease.queue_handback(ticket, &timeline, true)?;
+    PIECE_HANDBACKS.lock().push(handback);
+    drop(mapping);
+    Ok(ticket)
+}

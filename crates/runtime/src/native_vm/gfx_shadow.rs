@@ -126,6 +126,12 @@ struct Shadow {
     /// The host image table (one draw at a time: each replacement waits for its completion).
     table: GpuBuf,
     done: u32,
+    /// Composite pieces: code regions (draw region r: ES at r * PIECE_CODE, PS 64 KiB after),
+    /// made on first use, and per region the queue point of the last piece that used it
+    /// (the code and table regions are rewritten only once that point completed).
+    piece_code: Option<GpuBuf>,
+    piece_seq: [u64; PIECE_DRAWS as usize],
+    piece_next: usize,
 }
 
 /// Program pairs (ES, PS code address) already shadowed: each pair runs once.
@@ -138,6 +144,8 @@ static SHADOW: Mutex<Option<Shadow>> = Mutex::new(None);
 /// submission holds: draw k of a piece uses the table region at k * TABLE_BYTES.
 const TABLE_BYTES: u64 = 64 << 10;
 pub(crate) const PIECE_DRAWS: u64 = 16;
+/// One piece draw's code region: ES, then PS at 64 KiB.
+const PIECE_CODE: u64 = 0x20000;
 
 /// A replacement refused by the caller before `replace` (logged per reason, first 4 then
 /// powers of two); false, the translated draw runs.
@@ -305,7 +313,7 @@ pub fn tally_noop() {
     }
 }
 
-fn tally_native() {
+pub(crate) fn tally_native() {
     if let Some(t) = TALLY.lock().as_mut() {
         t.native += 1;
     }
@@ -376,6 +384,14 @@ pub fn note_path(t: Duration, queued: bool, ok: bool) {
 
 /// The caller submits the translated batch without waiting for it before a replacement
 /// (default; DS_NATIVE_GFX_QUEUED=0 waits; never with verify, which reads back).
+/// DS_NATIVE_GFX_PIECE=1: CP's replacement runs each draw as a one-draw Composite piece
+/// (`admit_draw`, then `submit_piece`: dry tokens, the piece lease, GPU-side handback, no CPU
+/// wait), to exercise the piece path on the title before Composite calls it.
+pub fn piece_mode() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GFX_PIECE").ok().as_deref() == Some("1"))
+}
+
 pub fn queued_wanted() -> bool {
     static Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *Q.get_or_init(|| std::env::var("DS_NATIVE_GFX_QUEUED").ok().as_deref() != Some("0")) && verify_n() == 0
@@ -722,6 +738,12 @@ fn place(sh: &mut Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted) -> Res
 /// As `place`; with a host table ABI the PS gets `host_user_sgprs` user SGPRs and the table
 /// pointer (`table_va`) at its slot.
 fn place_host(sh: &mut Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, host: Option<(HostAbi, u64)>) -> Result<(Program, Program), String> {
+    place_at(sh, d, es, ps, host, None)
+}
+
+/// As `place_host`, the programs in the two fixed slots (`region` None) or in piece draw
+/// region `region` (always written; the piece IB invalidates I$ once at its start).
+fn place_at(sh: &mut Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, host: Option<(HostAbi, u64)>, region: Option<usize>) -> Result<(Program, Program), String> {
     // No ring: the lifter found no parameter exports (a depth-only primitive program) and kept
     // the guest's user SGPRs as they are.
     let ring_info = es.attribute_ring;
@@ -733,14 +755,31 @@ fn place_host(sh: &mut Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, h
     if es.code.len() * 4 + 256 > 0x10000 || ps.code.len() * 4 + 256 > 0x10000 {
         return Err("program over 64 KiB".into());
     }
-    if sh.code_slots.update(0, &es.code) {
-        sh.code.write(0, &bytes(&es.code));
-        sh.code.write(es.code.len() as u64 * 4, &tail);
-    }
-    if sh.code_slots.update(1, &ps.code) {
-        sh.code.write(0x10000, &bytes(&ps.code));
-        sh.code.write(0x10000 + ps.code.len() as u64 * 4, &tail);
-    }
+    let code_va = match region {
+        None => {
+            if sh.code_slots.update(0, &es.code) {
+                sh.code.write(0, &bytes(&es.code));
+                sh.code.write(es.code.len() as u64 * 4, &tail);
+            }
+            if sh.code_slots.update(1, &ps.code) {
+                sh.code.write(0x10000, &bytes(&ps.code));
+                sh.code.write(0x10000 + ps.code.len() as u64 * 4, &tail);
+            }
+            sh.code.va
+        }
+        Some(r) => {
+            if sh.gfx12 {
+                return Err("piece code regions are GFX11 only".into());
+            }
+            let code = sh.piece_code.as_ref().ok_or("piece code regions absent")?;
+            let at = r as u64 * PIECE_CODE;
+            code.write(at, &bytes(&es.code));
+            code.write(at + es.code.len() as u64 * 4, &tail);
+            code.write(at + 0x10000, &bytes(&ps.code));
+            code.write(at + 0x10000 + ps.code.len() as u64 * 4, &tail);
+            code.va + at
+        }
+    };
     let granule = |v: u32, wave: u8| (v.max(1) - 1) / if wave == 32 { 8 } else { 4 };
     let user_sgprs = |rsrc2: u32, n: u32| (rsrc2 & !(0x3e | 1 << 27)) | (n & 31) << 1 | (n >> 5 & 1) << 27;
     let es_n = ((d.es.launch.rsrc2 >> 1) & 31) as usize;
@@ -773,8 +812,8 @@ fn place_host(sh: &mut Shadow, d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, h
         }
     };
     Ok((
-        Program { va: sh.code.va, rsrc1: (d.es.launch.rsrc1 & !0x3f) | granule(es.vgprs, d.es.launch.wave), rsrc2: es_rsrc2, user: es_user },
-        Program { va: sh.code.va + 0x10000, rsrc1: (d.ps.launch.rsrc1 & !0x3f) | granule(ps.vgprs, d.ps.launch.wave), rsrc2: ps_rsrc2, user: ps_user },
+        Program { va: code_va, rsrc1: (d.es.launch.rsrc1 & !0x3f) | granule(es.vgprs, d.es.launch.wave), rsrc2: es_rsrc2, user: es_user },
+        Program { va: code_va + 0x10000, rsrc1: (d.ps.launch.rsrc1 & !0x3f) | granule(ps.vgprs, d.ps.launch.wave), rsrc2: ps_rsrc2, user: ps_user },
     ))
 }
 
@@ -802,6 +841,9 @@ fn init_shadow_state(m: &Mirror, mut g: parking_lot::MutexGuard<'static, Option<
             rts: Vec::new(),
             table: GpuBuf::new(&m.dev, TABLE_BYTES * PIECE_DRAWS, false, false)?,
             done: 0,
+            piece_code: None,
+            piece_seq: [0; PIECE_DRAWS as usize],
+            piece_next: 0,
         });
     }
     Ok(g)
@@ -1369,9 +1411,22 @@ fn encode_draw(m: &Mirror, sh: &Shadow, d: &DrawIn, lease: &DrawImages<'_>, tabl
     Ok((buf, sampled, ib, host_attrib3))
 }
 
-fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
+/// The single colour target a replaced draw writes, after the class checks (one mip and
+/// layer, no fast clear, DCC only behind DS_NATIVE_GFX_DCC with idle metadata, read-only
+/// buffer descriptors): slot, base, guest span, host format, bytes per pixel, and the
+/// target registers (INFO, ATTRIB2, ATTRIB3).
+struct SingleTarget {
+    i: u32,
+    base: u64,
+    span: u64,
+    format: crate::gpu::hal::Format,
+    b: u64,
+    w: u32,
+    h: u32,
+}
+
+fn single_target(d: &DrawIn) -> Result<SingleTarget, String> {
     use crate::gpu::{images, tiling};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     if d.depth {
         return Err("depth or stencil operation".into());
     }
@@ -1402,6 +1457,14 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let format = images::cb_format((info >> 2) & 0x1f, (info >> 8) & 7, (info >> 11) & 3).ok_or("host colour format")?;
     let sw = (attrib3 >> 14) & 31;
     let span = tiling::layout(sw, b.trailing_zeros(), w, h, 1, false).ok_or("guest colour tiling")?.size(1);
+    let _ = sw;
+    Ok(SingleTarget { i, base, span, format, b, w, h })
+}
+
+fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
+    use crate::gpu::images;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let SingleTarget { i, base, span, format, b, .. } = single_target(d)?;
     let tp0 = Instant::now();
     let es = stage(m, &d.es, &d.regs)?;
     let (ps, host) = stage_host(m, &d.ps, &d.regs)?;
@@ -1568,4 +1631,114 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         *PENDING_VERIFY.lock() = Some(Verify { base, span, plane, native, save, note: note.clone() });
     }
     Ok(note)
+}
+
+/// Imports a submitted piece's draws reference, kept until its queue point completed.
+static PIECE_KEEP: Mutex<Vec<(u64, Vec<Arc<backend_amd::queue::ImportedBuf>>, backend_amd::queue::ImportedSyncobj)>> = Mutex::new(Vec::new());
+
+/// A Composite piece's draws (each with its leased images, `DrawImages::of_plan`) as one
+/// native submission, in two steps (`encode_piece`, then `PieceIb::submit`):
+///   - per draw: the single-target checks, its programs staged and placed in a free piece
+///     region (code and host image table), its imports, and its IB, with a bottom-of-pipe
+///     wait between draws (a later draw may sample what an earlier one wrote);
+///   - between the steps the caller makes the piece lease's GPU-side release, once every
+///     draw's preflight succeeded (dropping the `PieceIb` before that submits nothing);
+///   - `submit` makes one submission waiting on it.
+/// Nothing waits for completion; the imports stay referenced until the point completed.
+pub(crate) struct PieceIb {
+    g: parking_lot::MutexGuard<'static, Option<Shadow>>,
+    ib: Ib,
+    keep: Vec<Arc<backend_amd::queue::ImportedBuf>>,
+    used: Vec<usize>,
+}
+
+pub(crate) fn encode_piece(draws: &[(&DrawIn, DrawImages<'_>)]) -> Result<PieceIb, String> {
+    let Some(Some(m)) = MIRROR.get() else { return Err("no native VM mirror".into()) };
+    if draws.is_empty() || draws.len() as u64 > PIECE_DRAWS {
+        return Err(format!("piece of {} draws (at most {PIECE_DRAWS})", draws.len()));
+    }
+    let mut g = shadow_state(m)?;
+    let sh = g.as_mut().unwrap();
+    if sh.gfx12 {
+        return Err("pieces are GFX11 only".into());
+    }
+    if sh.piece_code.is_none() {
+        let code = GpuBuf::shader_data(&m.dev, PIECE_CODE * PIECE_DRAWS, true)?;
+        // SPI_SHADER_PGM_HI comes from the preamble's code window (the fixed slots' buffer).
+        if code.va >> 40 != sh.code.va >> 40 {
+            return Err("piece code outside the programs' 1 TiB window".into());
+        }
+        sh.piece_code = Some(code);
+    }
+    let done = sh.q.completed();
+    PIECE_KEEP.lock().retain(|(seq, ..)| *seq > done);
+    let mut ib = Ib::new(false);
+    ib.acquire_inv(); // the piece code and tables the CPU just wrote
+    let mut keep = Vec::new();
+    let mut used = Vec::with_capacity(draws.len());
+    for (k, (d, images)) in draws.iter().enumerate() {
+        if d.depth {
+            return Err(format!("piece draw {k}: depth or stencil operation"));
+        }
+        let t = single_target(d).map_err(|e| format!("piece draw {k}: {e}"))?;
+        // A free region: its last piece completed (normally long since).
+        let r = sh.piece_next;
+        sh.piece_next = (r + 1) % PIECE_DRAWS as usize;
+        if sh.piece_seq[r] > done && !sh.q.wait(sh.piece_seq[r], Duration::from_secs(2)).map_err(|e| format!("STOP piece region wait: {e:?}"))? {
+            return Err("STOP piece region still busy after 2 s".into());
+        }
+        used.push(r);
+        let table_at = r as u64 * TABLE_BYTES;
+        let es = stage(m, &d.es, &d.regs)?;
+        let (ps, host) = stage_host(m, &d.ps, &d.regs)?;
+        if host.is_some() != d.ps.host_images || (host.is_some() && d.samples.len() + d.storage.len() != d.ps.images.iter().filter(|t| t.is_some()).count()) {
+            return Err(format!("piece draw {k}: host image table views not prepared"));
+        }
+        if let Some((_, _, slots)) = host
+            && (slots as u64 * 32 > TABLE_BYTES || d.sample_slots.iter().chain(&d.storage_slots).any(|&i| i >= slots))
+        {
+            return Err(format!("piece draw {k}: host image table slot outside the table"));
+        }
+        let (es_p, ps_p) = place_at(sh, d, &es, &ps, host.map(|h| (h, sh.table.va + table_at)), Some(r))?;
+        let (buf, sampled, draw_ib, _) = encode_draw(m, sh, d, images, table_at, t.i, t.format, t.b, &es_p, &ps_p).map_err(|e| format!("piece draw {k}: {e}"))?;
+        if k > 0 {
+            // The previous draw's colour writes reach memory before this draw reads.
+            sh.done += 1;
+            let n = sh.done as u64;
+            ib.release(sh.label.va + 8, Some(n), false, true);
+            ib.wait_mem(sh.label.va + 8, n as u32, 0xffff_ffff, backend_amd::pm4::Cmp::Equal);
+            ib.acquire_inv();
+        }
+        ib.w.extend_from_slice(&draw_ib.w);
+        keep.push(buf);
+        keep.extend(sampled);
+    }
+    sh.done += 1;
+    let n = sh.done as u64;
+    ib.release(sh.label.va, Some(n), false, true);
+    Ok(PieceIb { g, ib, keep, used })
+}
+
+impl PieceIb {
+    /// Submits the piece, waiting GPU-side on the lease's release (`fd`, `point`). Returns the
+    /// queue point and the queue's timeline fd (for the handback acquire).
+    pub(crate) fn submit(self, fd: std::os::fd::OwnedFd, point: u64) -> Result<(u64, std::os::fd::OwnedFd), String> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let Some(Some(m)) = MIRROR.get() else { return Err("no native VM mirror".into()) };
+    let PieceIb { mut g, mut ib, keep, used } = self;
+    let sh = g.as_mut().unwrap();
+    let sync = backend_amd::queue::ImportedSyncobj::import(&m.dev, fd.as_raw_fd())?;
+    let waits = [(sync.handle, point)];
+    let kms: Vec<u32> = keep.iter().map(|b| b.kms).collect();
+    let t = m.vm.with_bo_list_plus(&kms, || {}, |l| sh.q.submit(&mut ib, &waits, l))
+        .map_err(|e| format!("STOP piece bo list: {e}"))?
+        .map_err(|e| format!("STOP piece submit: {e:?}"))?;
+    sh.code_slots.submitted();
+    for r in used {
+        sh.piece_seq[r] = t.seq;
+    }
+    PIECE_KEEP.lock().push((t.seq, keep, sync));
+    let qfd = sh.q.handle().export_fd().map_err(|e| format!("STOP queue syncobj: {e}"))?;
+    Ok((t.seq, unsafe { OwnedFd::from_raw_fd(qfd) }))
+    }
 }

@@ -10423,6 +10423,9 @@ fn native_replace(regs: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), exec: 
                         }
                         return crate::native_vm::gfx_shadow::replace(d);
                     }
+                    if crate::native_vm::gfx_shadow::piece_mode() {
+                        return native_piece(regs, exec, d);
+                    }
                     let tc0 = std::time::Instant::now();
                     // Host image table: the exact sampled views, prepared through the translated
                     // view lookup before the batch is sealed (`images::prepare_native_sample`).
@@ -10594,4 +10597,50 @@ fn native_replace(regs: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), exec: 
                     crate::native_vm::gfx_shadow::note_run(ok, run_key);
                     crate::native_vm::gfx_shadow::note_path(t_path.elapsed(), queued, ok);
                     ok
+}
+
+/// DS_NATIVE_GFX_PIECE=1: the draw as a one-draw Composite piece (dry admission, the piece
+/// lease sealed at the executor's last batch, GPU-side handback, no CPU wait).
+#[cfg(target_os = "linux")]
+fn native_piece(regs: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), exec: &mut Option<Box<super::backend::VulkanQueue>>, d: crate::native_vm::gfx_shadow::DrawIn) -> bool {
+    use crate::gpu::native_gfx::{admit_draw, submit_piece, Why};
+    use crate::native_vm::gfx_shadow::{early, tally, tally_native};
+    let prepared = match admit_draw(regs, d) {
+        Ok(p) => p,
+        Err(Why::Refused(why)) => return early(why),
+        Err(Why::NeedsResolve(_)) => return early("piece: image needs a fast clear resolve"),
+        Err(Why::Indirect) => return early("piece: indirect draw"),
+    };
+    let Some(e) = exec.as_mut() else { return early("no translated executor") };
+    if !e.native_ok() {
+        return early("translated executor deferred, held or stopped");
+    }
+    let Some(point) = e.seal_for_native() else { return early("piece: translated batch not sealed") };
+    // The batch's CPU effects, copies or CPU waits not done yet: wait for it, as the
+    // single-draw path does (the lease then needs no GPU wait).
+    if !super::exec::queued_image_handoff_ready(point) {
+        super::exec::note_handoff_not_ready(point);
+        e.flush();
+    }
+    match submit_piece(std::slice::from_ref(&prepared), point) {
+        Ok(_) => {
+            // Translated work after this may use the piece's images: the handback first.
+            if let Err(why) = crate::gpu::native_gfx::finish_piece_handbacks() {
+                crate::error!("native gfx piece: {why}");
+                super::exec::lose_device();
+            }
+            tally_native();
+            true
+        }
+        Err(why) => {
+            let class: String = why.split(|c: char| c.is_ascii_digit()).collect::<Vec<_>>().join("");
+            tally(&class);
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                crate::info!("native gfx piece refused ({n}x): {why}");
+            }
+            false
+        }
+    }
 }
