@@ -1780,7 +1780,107 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
 }
 
 /// Imports a submitted piece's draws reference, kept until its queue point completed.
-static PIECE_KEEP: Mutex<Vec<(u64, Vec<Arc<backend_amd::queue::ImportedBuf>>, backend_amd::queue::ImportedSyncobj)>> = Mutex::new(Vec::new());
+struct PieceResources {
+    _imports: Vec<Arc<backend_amd::queue::ImportedBuf>>,
+    _sync: backend_amd::queue::ImportedSyncobj,
+    _verification: Option<Arc<PieceVerification>>,
+}
+static PIECE_KEEP: Mutex<Vec<(u64, PieceResources)>> = Mutex::new(Vec::new());
+
+#[derive(Clone, Copy)]
+struct PieceColourRows {
+    bytes: usize,
+    pitch: usize,
+    row_bytes: usize,
+    height: usize,
+}
+
+impl PieceColourRows {
+    fn new(row_bytes: u64, pitch: u64, height: u32, available: u64) -> Option<Self> {
+        let bytes = pitch.checked_mul(u64::from(height.checked_sub(1)?))?.checked_add(row_bytes)?;
+        if row_bytes == 0 || row_bytes % 4 != 0 || pitch % 4 != 0 || row_bytes > pitch
+            || bytes > available || bytes > (64 << 20) {
+            return None;
+        }
+        Some(Self { bytes: bytes as usize, pitch: usize::try_from(pitch).ok()?, row_bytes: row_bytes as usize, height: height as usize })
+    }
+
+    fn compare(self, original: &[u8], native: &[u8], translated: &[u8]) -> Result<PieceComparison, String> {
+        let bytes = self.row_bytes * self.height;
+        if original.len() != self.bytes || native.len() != self.bytes || translated.len() != bytes {
+            return Err("graphics piece comparison length changed".into());
+        }
+        let mut result = PieceComparison { bytes, differing: 0, changed: 0, first_difference: None };
+        for y in 0..self.height {
+            let physical = y * self.pitch;
+            let typed = y * self.row_bytes;
+            for x in 0..self.row_bytes {
+                let value = native[physical + x];
+                result.changed += usize::from(value != original[physical + x]);
+                if value != translated[typed + x] {
+                    result.differing += 1;
+                    result.first_difference.get_or_insert(typed + x);
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
+pub(crate) struct PieceComparison {
+    pub(crate) bytes: usize,
+    pub(crate) differing: usize,
+    pub(crate) changed: usize,
+    pub(crate) first_difference: Option<usize>,
+}
+
+pub(crate) struct PieceVerification {
+    rows: PieceColourRows,
+    original: GpuBuf,
+    native: GpuBuf,
+}
+
+impl PieceVerification {
+    /// # Safety
+    /// The physical piece and its acquire must have completed before reading these BOs.
+    pub(crate) unsafe fn compare(&self, translated: &[u8]) -> Result<PieceComparison, String> {
+        let (original, native) = unsafe {
+            (std::slice::from_raw_parts(self.original.cpu, self.rows.bytes),
+             std::slice::from_raw_parts(self.native.cpu, self.rows.bytes))
+        };
+        self.rows.compare(original, native, translated)
+    }
+}
+
+/// Flush colour writes before the next draw or a DMA snapshot reads them.
+fn piece_colour_barrier(sh: &mut Shadow, ib: &mut Ib) {
+    sh.done += 1;
+    let n = sh.done as u64;
+    ib.release(sh.label.va + 8, Some(n), false, true);
+    ib.wait_mem(sh.label.va + 8, n as u32, 0xffff_ffff, backend_amd::pm4::Cmp::Equal);
+    ib.acquire_inv();
+}
+
+#[cfg(test)]
+mod piece_verification_tests {
+    use super::PieceColourRows;
+
+    #[test]
+    fn typed_piece_compare_ignores_pitch_padding_and_checks_last_texel() {
+        let rows = PieceColourRows::new(4, 8, 2, 12).unwrap();
+        let original = [0; 12];
+        let native = [1, 2, 3, 4, 10, 20, 30, 40, 5, 6, 7, 8];
+        let mut translated = [1, 2, 3, 4, 5, 6, 7, 8];
+        let same = rows.compare(&original, &native, &translated).unwrap();
+        assert_eq!((same.bytes, same.changed, same.differing), (8, 8, 0));
+        translated[7] = 9;
+        let different = rows.compare(&original, &native, &translated).unwrap();
+        assert_eq!((different.differing, different.first_difference), (1, Some(7)));
+        assert!(rows.compare(&original, &native, &translated[..7]).is_err());
+        assert!(PieceColourRows::new(4, 8, 2, 11).is_none());
+        assert!(PieceColourRows::new(4, 8, 0, 12).is_none());
+    }
+}
 
 /// A Composite piece's draws (each with its leased images, `DrawImages::of_plan`) as one
 /// native submission, in two steps (`encode_piece`, then `PieceIb::submit`):
@@ -1796,9 +1896,10 @@ pub(crate) struct PieceIb {
     ib: Ib,
     keep: Vec<Arc<backend_amd::queue::ImportedBuf>>,
     used: Vec<usize>,
+    verification: Option<Arc<PieceVerification>>,
 }
 
-pub(crate) fn encode_piece(draws: &[(&DrawIn, DrawImages<'_>)]) -> Result<PieceIb, String> {
+pub(crate) fn encode_piece(draws: &[(&DrawIn, DrawImages<'_>)], mut verify_count: Option<&mut u64>) -> Result<PieceIb, String> {
     let Some(Some(m)) = MIRROR.get() else { return Err("no native VM mirror".into()) };
     if draws.is_empty() || draws.len() as u64 > PIECE_DRAWS {
         return Err(format!("piece of {} draws (at most {PIECE_DRAWS})", draws.len()));
@@ -1825,6 +1926,7 @@ pub(crate) fn encode_piece(draws: &[(&DrawIn, DrawImages<'_>)]) -> Result<PieceI
     ib.acquire_inv(); // the piece code and tables the CPU just wrote
     let mut keep = Vec::new();
     let mut used = Vec::with_capacity(draws.len());
+    let mut verification = None;
     for (k, (d, images)) in draws.iter().enumerate() {
         if d.depth {
             return Err(format!("piece draw {k}: depth or stencil operation"));
@@ -1851,30 +1953,57 @@ pub(crate) fn encode_piece(draws: &[(&DrawIn, DrawImages<'_>)]) -> Result<PieceI
         let (es_p, ps_p) = place_at(sh, d, &es, &ps, host.map(|h| (h, sh.table.va + table_at)), Some(r))?;
         let (buf, sampled, draw_ib, _) = encode_draw(m, sh, d, images, table_at, t.i, t.format, t.b, &es_p, &ps_p).map_err(|e| format!("piece draw {k}: {e}"))?;
         if k > 0 {
-            // The previous draw's colour writes reach memory before this draw reads.
-            sh.done += 1;
-            let n = sh.done as u64;
-            ib.release(sh.label.va + 8, Some(n), false, true);
-            ib.wait_mem(sh.label.va + 8, n as u32, 0xffff_ffff, backend_amd::pm4::Cmp::Equal);
-            ib.acquire_inv();
+            piece_colour_barrier(sh, &mut ib);
+        }
+        let address = buf.va + images.backing.offset;
+        if draws.len() == 1
+            && let Some(count) = verify_count.as_deref_mut()
+            && images.backing.modifier() == Some(0)
+            && images.backing.offset % 4 == 0
+            && t.format == crate::gpu::hal::Format::R16G16B16A16_SFLOAT
+            && let Some(rows) = PieceColourRows::new(u64::from(t.w) * t.b, images.backing.row_pitch, t.h,
+                images.backing.size.min(buf.size).saturating_sub(images.backing.offset))
+        {
+            let interval = super::verify_sampling::interval();
+            if interval != 0 {
+                let next = count.wrapping_add(1);
+                if next == 1 || next % interval == 0 {
+                    let original = GpuBuf::new(&m.dev, rows.bytes as u64, false, false)?;
+                    let native = GpuBuf::new(&m.dev, rows.bytes as u64, false, false)?;
+                    ib.dma_copy(address, original.va, rows.bytes as u64);
+                    verification = Some(Arc::new(PieceVerification { rows, original, native }));
+                }
+                *count = next;
+            }
         }
         ib.w.extend_from_slice(&draw_ib.w);
+        if let Some(v) = &verification {
+            piece_colour_barrier(sh, &mut ib);
+            ib.dma_copy(address, v.native.va, v.rows.bytes as u64);
+            ib.dma_copy(v.original.va, address, v.rows.bytes as u64);
+        }
         keep.push(buf);
         keep.extend(sampled);
     }
     sh.done += 1;
     let n = sh.done as u64;
     ib.release(sh.label.va, Some(n), false, true);
-    Ok(PieceIb { g, ib, keep, used })
+    Ok(PieceIb { g, ib, keep, used, verification })
+}
+
+pub(crate) struct PieceSubmission {
+    pub(crate) point: u64,
+    pub(crate) timeline: std::os::fd::OwnedFd,
+    pub(crate) verification: Option<Arc<PieceVerification>>,
 }
 
 impl PieceIb {
     /// Submits the piece, waiting GPU-side on the lease's release (`fd`, `point`). Returns the
     /// queue point and the queue's timeline fd (for the handback acquire).
-    pub(crate) fn submit(self, fd: std::os::fd::OwnedFd, point: u64) -> Result<(u64, std::os::fd::OwnedFd), String> {
+    pub(crate) fn submit(self, fd: std::os::fd::OwnedFd, point: u64) -> Result<PieceSubmission, String> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let Some(Some(m)) = MIRROR.get() else { return Err("no native VM mirror".into()) };
-    let PieceIb { mut g, mut ib, keep, used } = self;
+    let PieceIb { mut g, mut ib, keep, used, verification } = self;
     let sh = g.as_mut().unwrap();
     let sync = backend_amd::queue::ImportedSyncobj::import(&m.dev, fd.as_raw_fd())?;
     let waits = [(sync.handle, point)];
@@ -1886,7 +2015,7 @@ impl PieceIb {
         Err(error) => {
             // The ioctl may have accepted work. Keep the imports and wait
             // syncobj alive until the caller's terminal device teardown.
-            std::mem::forget((keep, sync));
+            std::mem::forget((keep, sync, verification));
             // Stop while the shadow lock still excludes reuse of the code
             // regions whose queue point may never be returned by the ioctl.
             crate::gpu::exec::lose_device();
@@ -1897,8 +2026,8 @@ impl PieceIb {
     for r in used {
         sh.piece_seq[r] = t.seq;
     }
-    PIECE_KEEP.lock().push((t.seq, keep, sync));
+    PIECE_KEEP.lock().push((t.seq, PieceResources { _imports: keep, _sync: sync, _verification: verification.clone() }));
     let qfd = sh.q.handle().export_fd().map_err(|e| format!("STOP queue syncobj: {e}"))?;
-    Ok((t.seq, unsafe { OwnedFd::from_raw_fd(qfd) }))
+    Ok(PieceSubmission { point: t.seq, timeline: unsafe { OwnedFd::from_raw_fd(qfd) }, verification })
     }
 }

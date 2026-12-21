@@ -816,6 +816,69 @@ impl PieceSubmitError {
 /// release ownership, submit one IB and queue the acquire after its ticket.
 /// The caller excludes other recorders and presentation through this call.
 pub(crate) fn submit_piece(draws: &[PreparedDraw], point: u64) -> Result<gpu_backend::Ticket, PieceSubmitError> {
+    Ok(submit_piece_inner(draws, point, None)?.ticket)
+}
+
+struct SubmittedGraphicsPiece {
+    ticket: gpu_backend::Ticket,
+    verification: Option<std::sync::Arc<crate::native_vm::gfx_shadow::PieceVerification>>,
+}
+
+#[allow(dead_code)] // The serialized graphics router will consume this outcome.
+pub(crate) enum CheckedGraphicsPiece {
+    Native(gpu_backend::Ticket),
+    TranslatedReference,
+}
+
+/// Optionally compare an actual one-draw piece with its Vulkan reference.
+/// The verifier's GPU work has no guest completion effects. On a sample,
+/// the reference is the one guest draw. An error after release is terminal.
+///
+/// # Safety
+/// The caller excludes other recorders, presentation and overlapping mapping
+/// or input changes through the callback and the reference readback. Drain any
+/// competing GPU producers first. The draw must have no predicate or external
+/// effects. The callback records exactly this draw once, completes its Vulkan
+/// batch, and reports an error if the draw could not be recorded or completed.
+#[allow(dead_code)] // The current CP caller lacks this transaction-wide exclusion.
+pub(crate) unsafe fn submit_piece_checked(
+    draw: &PreparedDraw,
+    point: u64,
+    eligible_draws: &mut u64,
+    reference: impl FnOnce() -> Result<(), String>,
+) -> Result<CheckedGraphicsPiece, PieceSubmitError> {
+    let target = match draw.colour.as_slice() {
+        [target] if draw.draw.dcc_meta == 0
+            && draw.draw.targets.iter().all(|&(_, info, ..)| info & ((1 << 28) | (1 << 13)) == 0)
+            && !draw.draw.depth && draw.depth.is_none() && draw.draw.depth_clear.is_none()
+            && draw.draw.storage.is_empty() && draw.draw.samples.is_empty()
+            && draw.draw.es.writable.iter().chain(&draw.draw.ps.writable).all(|&w| !w) => Some(*target),
+        _ => None,
+    };
+    let start = std::time::Instant::now();
+    let submitted = submit_piece_inner(std::slice::from_ref(draw), point, target.map(|_| eligible_draws))?;
+    let Some(sample) = submitted.verification else { return Ok(CheckedGraphicsPiece::Native(submitted.ticket)); };
+    let target = target.expect("sample has a prepared colour target");
+    match wait_piece_receipt(submitted.ticket.seq, std::time::Duration::from_secs(2)) {
+        gpu_backend::WaitResult::Complete => {}
+        result => return Err(PieceSubmitError::terminal(format!("graphics piece verification handback: {result:?}"))),
+    }
+    reference().map_err(PieceSubmitError::terminal)?;
+    let _mapping = crate::mem::try_mapping_read()
+        .ok_or_else(|| PieceSubmitError::terminal("graphics piece reference: guest mappings busy".into()))?;
+    let translated = super::images::native_colour_snapshot(target)
+        .map_err(PieceSubmitError::terminal)?;
+    // The receipt is published as complete only after the native point and Vulkan acquire.
+    let result = unsafe { sample.compare(&translated) }.map_err(PieceSubmitError::terminal)?;
+    crate::info!("native gfx piece verify: {} of {} typed bytes differ, {} native bytes changed, first difference {:?}, verifier {:.3} ms",
+        result.differing, result.bytes, result.changed, result.first_difference, start.elapsed().as_secs_f64() * 1000.0);
+    if result.differing != 0 {
+        return Err(PieceSubmitError::terminal("graphics piece reference mismatch".into()));
+    }
+    Ok(CheckedGraphicsPiece::TranslatedReference)
+}
+
+fn submit_piece_inner(draws: &[PreparedDraw], point: u64, verify_count: Option<&mut u64>) -> Result<SubmittedGraphicsPiece, PieceSubmitError> {
     use super::images::NativePieceDrawImages;
     use crate::native_vm::gfx_shadow::DrawImages;
     if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
@@ -836,25 +899,26 @@ pub(crate) fn submit_piece(draws: &[PreparedDraw], point: u64) -> Result<gpu_bac
             .map(|(p, plan)| DrawImages::of_plan(plan).map(|im| (&p.draw, im)).ok_or_else(|| "piece draw without exactly one colour target".to_string()))
             .collect::<Result<Vec<_>, String>>()
             .map_err(PieceSubmitError::before_release)?;
-        crate::native_vm::gfx_shadow::encode_piece(&pairs).map_err(PieceSubmitError::before_release)?
+        crate::native_vm::gfx_shadow::encode_piece(&pairs, verify_count).map_err(PieceSubmitError::before_release)?
     };
     let (fd, release_point) = lease.release().map_err(PieceSubmitError::before_release)?;
     // Ownership has left Vulkan. Without a provable cancellation and acquire
     // there is no safe translated replay, even if the native submit failed.
-    let (seq, qfd) = ib.submit(fd, release_point).map_err(PieceSubmitError::terminal)?;
+    let submitted = ib.submit(fd, release_point).map_err(PieceSubmitError::terminal)?;
+    let seq = submitted.point;
     let timeline = {
         let mut g = PIECE_TIMELINE.lock();
         if g.is_none() {
-            *g = Some(super::vk::image_export::NativeCompletionTimeline::import(super::vk::ctx(), qfd)
+            *g = Some(super::vk::image_export::NativeCompletionTimeline::import(super::vk::ctx(), submitted.timeline)
                 .map_err(PieceSubmitError::terminal)?);
         }
         g.clone().unwrap()
     };
     let ticket = gpu_backend::Ticket { queue: PIECE_RECEIPT_QUEUE, seq };
-    let handback = lease.queue_handback(ticket, &timeline, true).map_err(PieceSubmitError::terminal)?;
+    let handback = lease.queue_handback(ticket, &timeline, submitted.verification.is_none()).map_err(PieceSubmitError::terminal)?;
     PIECE_HANDBACKS.lock().push_back((seq, handback));
     drop(mapping);
-    Ok(ticket)
+    Ok(SubmittedGraphicsPiece { ticket, verification: submitted.verification })
 }
 
 /// Census split (logged every 4096 draws): register gather and hash, then state verdict and programs.
