@@ -6581,13 +6581,19 @@ impl Cp {
         #[cfg(target_os = "linux")]
         let mut verify = None;
         #[cfg(target_os = "linux")]
-        if super::native_cs::replace() && crate::native_vm::cs_native::wanted() {
+        if super::native_cs::replace() && e.native_ok() && crate::native_vm::cs_native::wanted() {
             if let Some(Ok(d)) = super::native_cs::prepare(self, groups, initiator) {
                 e.flush();
+                // GPU-written data still in video-memory homes goes back to guest memory first
+                // (the native dispatch reads and writes the guest pages).
+                let all: Vec<(u64, u64)> = d.writes.iter().chain(&d.reads).copied().collect();
+                e.sync_for(&all, 1);
                 match crate::native_vm::cs_native::run(&d) {
                     Ok(None) => {
                         for &(a, n) in &d.writes {
                             e.note_write(a, n);
+                            // Homes over the range take the new guest bytes before their next use.
+                            super::homes::cpu_written(a, n);
                         }
                         if !super::resident::mirror_mode() {
                             let mut r = super::ranges::Ranges::default();
@@ -6609,7 +6615,11 @@ impl Cp {
         #[cfg(target_os = "linux")]
         if let Some(v) = verify {
             e.flush();
-            v.compare();
+            let homed = v.ranges().iter().any(|&(a, n)| super::homes::overlaps(a, n));
+            let stale = super::homes::any_stale(v.ranges());
+            e.sync_for(v.ranges(), 1);
+            let stale_after = super::homes::any_stale(v.ranges());
+            v.compare_noting(&format!("homes: overlap {homed}, stale {stale} -> {stale_after}"));
         }
         self.exec = Some(e);
         self.split_if_due();
@@ -8126,6 +8136,9 @@ impl Cp {
                     }
                     let t_path = std::time::Instant::now();
                     let Some(e) = self.exec.as_mut() else { return crate::native_vm::gfx_shadow::early("no translated executor") };
+                    if !e.native_ok() {
+                        return crate::native_vm::gfx_shadow::early("translated executor deferred, held or stopped");
+                    }
                     d.queued = if crate::native_vm::gfx_shadow::queued_wanted() { e.seal_for_native() } else { None };
                     if d.queued.is_none() {
                         e.flush();

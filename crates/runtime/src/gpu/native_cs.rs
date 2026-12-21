@@ -150,6 +150,11 @@ fn classify(code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8) -> Result<(), Stri
         let s = e.0;
         s.split(':').next().unwrap_or(&s).to_string()
     })?;
+    if let Ok(code) = rdna::decode_words(&words) {
+        if let Some(shape) = super::verify::special_shape(&code) {
+            return Err(format!("translated {shape}"));
+        }
+    }
     let p = plan.resources();
     if let Some(e) = p.errors.first() {
         return Err(format!("analysis: {}", e.split(':').next().unwrap_or(e)));

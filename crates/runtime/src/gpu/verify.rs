@@ -171,6 +171,17 @@ const COPY: &[&str] = &[
     "s_endpgm",
 ];
 
+/// G4c (NATIVEC): the kernel shapes the translated path recognises and runs its own way (fills
+/// it records as known metadata clears, copies): a native dispatch must not replace them.
+pub fn special_shape(insts: &[rdna::Inst]) -> Option<&'static str> {
+    let end = insts.iter().position(|i| i.name() == Some("s_endpgm")).map_or(insts.len(), |k| k + 1);
+    let insts = &insts[..end];
+    [(FILL, "fill kernel"), (COPY, "copy kernel"), (CONST_FILL, "constant fill kernel"), (CB_FILL, "constant-buffer fill kernel"), (PATTERN_FILL, "pattern fill kernel")]
+        .into_iter()
+        .find(|(want, _)| matches(insts, want))
+        .map(|(_, name)| name)
+}
+
 fn matches(insts: &[rdna::Inst], want: &[&str]) -> bool {
     insts.len() == want.len() && insts.iter().zip(want).all(|(i, w)| i.name() == Some(*w))
 }

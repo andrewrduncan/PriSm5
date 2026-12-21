@@ -5220,6 +5220,26 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
     })
 }
 
+/// G4c (NATIVEC): whether a native compute dispatch's raw buffer ranges alias an image the
+/// translated path holds. A write must not touch any cached image (its copy would not see the
+/// bytes); a read must not touch a GPU-written one (guest memory may be stale under it).
+#[cfg(target_os = "linux")]
+pub fn native_buffers_alias_images(writes: &[(u64, u64)], reads: &[(u64, u64)]) -> Option<&'static str> {
+    let hit = |r: &[(u64, u64)], b: u64, n: u64| r.iter().any(|&(a, m)| a < b.saturating_add(n) && b < a.saturating_add(m));
+    with(|im| {
+        for i in im.map.values() {
+            let (b, n) = (i.key.base, i.span.max(i.bytes));
+            if hit(writes, b, n) {
+                return Some(if i.gpu_written { "write over a GPU-written image" } else { "write over a cached image" });
+            }
+            if i.gpu_written && hit(reads, b, n) {
+                return Some("read of a GPU-written image");
+            }
+        }
+        None
+    })
+}
+
 /// Exact whole mip-0 storage view for a GPU-owned R32_UINT array or single-layer R16/Rg16Float image.
 /// R16/Rg16Float can also start from a fully write-tracked and freshly uploaded CPU source.
 /// Preparing it does not announce a GPU write; only successful handback does.

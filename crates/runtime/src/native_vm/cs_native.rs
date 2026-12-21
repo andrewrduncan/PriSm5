@@ -66,23 +66,40 @@ pub fn wanted() -> bool {
 /// it, then calls `compare`.
 pub struct Verify {
     native: GpuBuf,
+    pre: GpuBuf,
     ranges: Vec<(u64, u64)>,
     code_base: u64,
+    /// Mismatch dump: guest code and a description of the dispatch.
+    words: std::sync::Arc<Vec<u32>>,
+    about: String,
 }
 
 impl Verify {
+    pub fn ranges(&self) -> &[(u64, u64)] {
+        &self.ranges
+    }
+
     pub fn compare(self) {
+        self.compare_noting("")
+    }
+
+    pub fn compare_noting(self, note: &str) {
         let mut at = 0u64;
         let (mut differ, mut total, mut first) = (0u64, 0u64, None);
+        // Differing bytes: native left the old value / translated left it / both changed it.
+        let mut classes = [0u64; 3];
         for &(va, n) in &self.ranges {
             let mut native = vec![0u8; n as usize];
             self.native.read(at, &mut native);
+            let mut pre = vec![0u8; n as usize];
+            self.pre.read(at, &mut pre);
             // SAFETY: guest memory the caller found readable when the dispatch was admitted;
             // the translated dispatch completed.
             let guest = unsafe { std::slice::from_raw_parts(va as *const u8, n as usize) };
             for (k, (a, b)) in native.iter().zip(guest).enumerate() {
                 if a != b {
                     differ += 1;
+                    classes[if *a == pre[k] { 0 } else if *b == pre[k] { 1 } else { 2 }] += 1;
                     first.get_or_insert((va + k as u64, *a, *b));
                 }
             }
@@ -93,12 +110,38 @@ impl Verify {
         if differ != 0 {
             COUNTS[3].fetch_add(1, Relaxed);
         }
+        if differ != 0 {
+            if let Ok(dir) = std::env::var("DS_NATIVE_COMPUTE_DUMP") {
+                let _ = std::fs::create_dir_all(&dir);
+                let bytes: Vec<u8> = self.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let _ = std::fs::write(format!("{dir}/cs-{:x}.bin", self.code_base), bytes);
+                let mut diff = String::new();
+                let mut at = 0u64;
+                for &(va, n) in &self.ranges {
+                    let mut native = vec![0u8; n as usize];
+                    self.native.read(at, &mut native);
+                    let mut pre = vec![0u8; n as usize];
+                    self.pre.read(at, &mut pre);
+                    let guest = unsafe { std::slice::from_raw_parts(va as *const u8, n as usize) };
+                    let mut shown = 0;
+                    for k in (0..n as usize).step_by(4) {
+                        let w = |b: &[u8]| u32::from_le_bytes(b[k..(k + 4).min(b.len())].try_into().unwrap_or([0; 4]));
+                        if k + 4 <= n as usize && w(&native) != w(guest) && shown < 24 {
+                            diff += &format!("  {:#x} (+{k:#x}): pre {:#010x} native {:#010x} translated {:#010x}\n", va + k as u64, w(&pre), w(&native), w(guest));
+                            shown += 1;
+                        }
+                    }
+                    at += n.next_multiple_of(256);
+                }
+                let _ = std::fs::write(format!("{dir}/cs-{:x}.txt", self.code_base), format!("{}\n{diff}", self.about));
+            }
+        }
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         let n = LOGGED.fetch_add(1, Relaxed) + 1;
         if differ != 0 || n <= 32 || n.is_power_of_two() {
             match first {
                 None => crate::info!("native compute verify: program {:#x}: {total} bytes in {} ranges, all equal", self.code_base, self.ranges.len()),
-                Some((va, a, b)) => crate::info!("native compute verify: program {:#x}: {differ} of {total} bytes differ in {} ranges, first at {va:#x} (native {a:#04x}, translated {b:#04x})", self.code_base, self.ranges.len()),
+                Some((va, a, b)) => crate::info!("native compute verify: program {:#x}: {differ} of {total} bytes differ in {} ranges, first at {va:#x} (native {a:#04x}, translated {b:#04x}); only translated changed {}, only native changed {}, both {} {note}", self.code_base, self.ranges.len(), classes[0], classes[1], classes[2]),
             }
         }
     }
@@ -206,6 +249,9 @@ fn run_inner(m: &Mirror, d: &CsIn) -> Result<Option<Verify>, String> {
         *g = Some(Cs { q, label: GpuBuf::new(&m.dev, 4096, false, false)?, blocks: Vec::new(), used: 0, programs: HashMap::new(), verified: HashMap::new(), done: 0 });
     }
     let cs = g.as_mut().unwrap();
+    if let Some(why) = crate::gpu::images::native_buffers_alias_images(&d.writes, &d.reads) {
+        return Err(why.into());
+    }
     let (code_va, vgprs) = program(cs, m, d)?;
     // Mapping held through completion: every declared range must be mirrored now.
     let mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
@@ -277,5 +323,5 @@ fn run_inner(m: &Mirror, d: &CsIn) -> Result<Option<Verify>, String> {
         return Err("STOP end label missing".into());
     }
     drop(mapping);
-    Ok(scratch.map(|(_, native)| Verify { native, ranges: d.writes.clone(), code_base: d.code_base }))
+    Ok(scratch.map(|(pre, native)| Verify { native, pre, ranges: d.writes.clone(), code_base: d.code_base, words: d.words.clone(), about: format!("program {:#x} rsrc1 {:#x} rsrc2 {:#x} wave{} groups {:?} threads {:?} initiator {:#x}\nuser {:x?}\nV#s {:x?}\nwrites {:x?}\nreads {:x?}", d.code_base, d.rsrc1, d.rsrc2, d.wave, d.groups, d.threads, d.initiator, d.user, d.buffers, d.writes, d.reads) }))
 }

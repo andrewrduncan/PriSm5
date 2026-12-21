@@ -21866,6 +21866,13 @@ impl Exec {
     /// Submits the open batch as `flush` does, without waiting for it: the point a queued
     /// native image handoff waits on (`images::export_draw_queued`). None when this executor
     /// cannot submit now (deferred, held or stopped work): the caller flushes instead.
+    /// Whether native work may run now, between this executor's batches: not a deferred
+    /// (parallel) recording, a held chunk or a stopped one, where `flush` does not complete
+    /// the earlier work and the commands may be recorded again.
+    pub fn native_ok(&self) -> bool {
+        !self.deferred && !self.held && !self.stopped
+    }
+
     pub fn seal_for_native(&mut self) -> Option<u64> {
         if self.deferred || self.held || self.stopped {
             return None;
