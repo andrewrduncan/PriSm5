@@ -8319,6 +8319,7 @@ impl Cp {
                     if let Some(q) = d.queued
                         && !super::exec::queued_image_handoff_ready(q)
                     {
+                        super::exec::note_handoff_not_ready(q);
                         let Some(e) = self.exec.as_mut() else { return false };
                         e.flush();
                         d.queued = None;

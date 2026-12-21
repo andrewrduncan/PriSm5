@@ -6702,6 +6702,25 @@ fn publish_main_submission(last: u64, _copy_wait: u64, _cpu_wait: u64) {
 /// must have no outstanding dependency on CPU effects or a separate copy queue.
 /// The external release also waits explicitly on the submitted main batch timeline.
 #[cfg(target_os = "linux")]
+/// (Diagnosis: the first condition `queued_image_handoff_ready` fails on, counted and logged
+/// at powers of two: 0 device lost, 1 not submitted, 2 CPU effects after the signal, 3 compute
+/// timeline, 4 copies, 5 CPU waits.)
+pub(super) fn note_handoff_not_ready(point: u64) {
+    static N: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    let t = hal::timelines();
+    let copy = LAST_MAIN_COPY_WAIT.load(Ordering::Relaxed);
+    let cpu = LAST_MAIN_CPU_WAIT.load(Ordering::Relaxed);
+    let i = if DEVICE_LOST.load(Ordering::Acquire) { 0 } else if submitted_seq() < point { 1 }
+        else if completed_seq() < LAST_NATIVE_HANDOFF_EFFECT.load(Ordering::Acquire) { 2 }
+        else if t.compute.is_some() { 3 }
+        else if !(copy == 0 || t.copied.is_some_and(|s| hal::timeline_value(s) >= copy)) { 4 } else { 5 };
+    let n = N[i].fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() && n >= 16 {
+        let v: Vec<u64> = N.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        crate::info!("native handoff not ready: lost {} unsubmitted {} cpu effects {} compute {} copies {} cpu waits {}", v[0], v[1], v[2], v[3], v[4], v[5]);
+    }
+}
+
 pub(super) fn queued_image_handoff_ready(point: u64) -> bool {
     if DEVICE_LOST.load(Ordering::Acquire) { return false; }
     if completed_seq() >= point { return true; }
