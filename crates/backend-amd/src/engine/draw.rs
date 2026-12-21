@@ -117,16 +117,9 @@ impl Gfx12Backing {
     }
 }
 
-fn gfx12_linear_target(read: impl Fn(u32) -> u32) -> Result<ColorTarget, String> {
-    let exports = read(0x28714);
-    let mask = effective_target_mask(read(0x28238), read(0x2823c), exports);
-    if mask == 0 {
-        return Err("GFX12 draw has no effective colour target".into());
-    }
-    if mask != 0xf || exports != 4 {
-        return Err("GFX12 requires an effective single RGBA16F colour output".into());
-    }
-    if read(0x28c70) & (1 << 28) != 0 {
+fn gfx12_linear_target(read: impl Fn(u32) -> u32, is_display: impl Fn(u64) -> bool) -> Result<ColorTarget, String> {
+    let guest_info = read(0x28c70);
+    if guest_info & (1 << 28) != 0 || read(0x28c94) != 0 || read(0x28ea0) & 0xff != 0 {
         return Err("GFX12 DCC colour draw quarantined".into());
     }
     let va = u64::from(read(0x28c60)) << 8 | u64::from(read(0x28e40) & 0xff) << 40;
@@ -134,7 +127,24 @@ fn gfx12_linear_target(read: impl Fn(u32) -> u32) -> Result<ColorTarget, String>
     if va == 0 {
         return Err("GFX12 colour target has no backing".into());
     }
-    Ok(ColorTarget { va, width: (dims >> 14 & 0x3fff) + 1, height: (dims & 0x3fff) + 1, layout: ColorLayout::Linear })
+    let layout = if is_display(va) && guest_info >> 2 & 31 == 9 && (guest_info >> 8) & 7 == 0 {
+        ColorLayout::LinearRgb10
+    } else if guest_info == 0x0004_0730 {
+        ColorLayout::Linear
+    } else {
+        let format = guest_info >> 2 & 31;
+        let bytes = match format {
+            1 => 1,
+            2 | 3 | 16..=19 => 2,
+            4..=10 => 4,
+            11 | 12 => 8,
+            14 => 16,
+            _ => return Err("GFX12 colour target element size is unknown".into()),
+        };
+        let info = format | (guest_info & 0x0007_9f00);
+        ColorLayout::LinearColour { info, bytes }
+    };
+    Ok(ColorTarget { va, width: (dims >> 14 & 0x3fff) + 1, height: (dims & 0x3fff) + 1, layout })
 }
 
 /// SH bank indices of the stage registers: (PGM_LO, RSRC1, USER_DATA_0).
@@ -206,7 +216,22 @@ impl NativeBackend {
             if lane != sync::QueueId(0) || work.node.predicated() || index.is_some() || control.num_instances != 1 {
                 return Err(format!("{at:#x}: GFX12 requires a direct unpredicated single-instance draw"));
             }
-            return self.draw_gfx12(&regs, &sh, count, access).map_err(|why| format!("{at:#x}: {why}"));
+            let result = self.draw_gfx12(&regs, &sh, count, access);
+            let base = u64::from(read(0x28c60)) << 8 | u64::from(read(0x28e40) & 0xff) << 40;
+            static LOG_DISPLAY: OnceLock<bool> = OnceLock::new();
+            static DISPLAY_LOGGED: AtomicU64 = AtomicU64::new(0);
+            if *LOG_DISPLAY.get_or_init(|| std::env::var("DS_NATIVE_DRAW_LOG").as_deref() == Ok("display"))
+                && self.host.is_display_buffer(base)
+                && DISPLAY_LOGGED.fetch_add(1, Ordering::Relaxed) < 128
+            {
+                let code = |i| u64::from(sh(i)) << 8 | u64::from(sh(i + 1) & 0xff) << 40;
+                let words: Vec<_> = [0x28040, 0x28044, 0x28238, 0x2823c, 0x286cc, 0x286d0, 0x286d8,
+                    0x28714, 0x28800, 0x28808, 0x28c70, 0x28c78, 0x28ec0, 0x28ee0]
+                    .into_iter().map(|reg| format!("{reg:x}={:x}", read(reg))).collect();
+                eprintln!("gfx1201 display draw at {at:#x} dst {base:#x} ES {:#x} PS {:#x} count {count}: {} ({})",
+                    code(ES.0), code(PS.0), result.as_ref().err().map_or("emitted", String::as_str), words.join(" "));
+            }
+            return result.map_err(|why| format!("{at:#x}: {why}"));
         }
         let gs_wave = if read(0x28B54) & 1 << 22 != 0 { 32 } else { 64 };
         let ps_wave = if read(0x286D8) & 1 << 15 != 0 { 32 } else { 64 };
@@ -372,43 +397,41 @@ impl NativeBackend {
     /// linear bring-up view never programs FDCC, even on a tiled guest target.
     fn draw_gfx12(&self, regs: &[(u32, u32)], sh: &dyn Fn(usize) -> u32, count: u32, access: &mut Access) -> Result<Item, String> {
         let read = |a: u32| regs.iter().find(|r| r.0 == a).map_or(0, |r| r.1);
-        let target = gfx12_linear_target(read)?;
-        let template = gfx12_state::prepare_preallocated_draw(regs, target, count)?;
-        let bytes = u64::from(target.width) * u64::from(target.height) * 8;
+        let target = gfx12_linear_target(read, |va| self.host.is_display_buffer(va))?;
+        let template = gfx12_state::prepare_bringup_draw(regs, target, count)?;
+        let bytes = u64::from(target.width) * u64::from(target.height) * target.bytes_per_pixel();
         if !self.queues.vm().gpu_live(target.va, bytes) {
             return Err("GFX12 linear render-target range is outside the live VM".into());
         }
         let mut spans = Access { reads: Some(Vec::new()), writes: Some(vec![(target.va, bytes)]) };
-        let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, &read, Some(&mut spans))?;
-        let (_, ps) = self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, &read, Some(&mut spans))?;
+        let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, &read, Some((&mut spans, false)))?;
+        let (_, ps) = self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, &read, Some((&mut spans, true)))?;
         if spans.reads.as_ref().is_some_and(|reads| reads.iter().any(|&(start, len)| {
             start < target.va.saturating_add(bytes) && target.va < start.saturating_add(len)
         })) {
             return Err("GFX12 draw aliases the colour target and a shader input".into());
         }
-        let es_ring = es.ring.filter(|r| r.param_exports == 1 && r.user_sgpr == 8 && r.host_user_sgprs == 12)
-            .ok_or("GFX12 draw requires one interpolant and the calibrated attribute-ring SGPRs")?;
-        let ps_rsrc2 = gfx12_state::ps_user_rsrc2(sh(PS.1 + 1));
-        let ps_user_words = gfx12_state::ps_user_sgprs(ps_rsrc2);
-        if ps.ring.is_some() || ps_user_words > 32 {
-            return Err("GFX12 draw has unsupported PS user data".into());
+        let es_ring = es.ring.filter(|r| r.user_sgpr + 4 == r.host_user_sgprs && r.host_user_sgprs <= 32)
+            .ok_or("GFX12 draw has no executable attribute-ring ABI")?;
+        let ps_rsrc2 = sh(PS.1 + 1);
+        let ps_count = (ps_rsrc2 >> 1) & 31 | ((ps_rsrc2 >> 27) & 1) << 5;
+        if ps.ring.is_some() || ps_count > 32 {
+            return Err("GFX12 draw has no executable pixel user-data ABI".into());
+        }
+        let mut ps_user: Vec<_> = (0..ps_count as usize).map(|i| sh(PS.2 + i)).collect();
+        if let Some(table) = &ps.table {
+            let (ptr, _) = self.table_for(&table.views, table.slots).map_err(|e| format!("GFX12 display PS table: {e}"))?;
+            ps_user.resize(table.user_sgpr as usize, 0);
+            ps_user.extend([ptr as u32, (ptr >> 32) as u32]);
         }
         let backing = self.graphics.gfx12.get_or_init(|| Gfx12Backing::new(&self.dev)).as_ref().map_err(Clone::clone)?;
         let mut es_user: Vec<_> = (0..es_ring.user_sgpr as usize).map(|i| sh(ES.2 + i)).collect();
         let mut ring_desc = backing.ring_desc;
         ring_desc[1] |= (es_ring.param_exports * 16) << 16;
         es_user.extend_from_slice(&ring_desc);
-        let es_p = reemit::Program { va: es.va, rsrc1: (es.vgprs - 1) / 4, rsrc2: 24, user: es_user };
-        let ps_p = reemit::Program {
-            va: ps.va, rsrc1: (ps.vgprs - 1) / 4, rsrc2: ps_rsrc2,
-            user: (0..ps_user_words).map(|i| sh(PS.2 + i)).collect(),
-        };
-        static MAX: OnceLock<u64> = OnceLock::new();
-        let max = *MAX.get_or_init(|| std::env::var("DS_NATIVE_DRAW_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX));
+        let es_p = reemit::Program { va: es.va, rsrc1: (es.vgprs - 1) / 4, rsrc2: es_ring.host_user_sgprs as u32 * 2, user: es_user };
+        let ps_p = reemit::Program { va: ps.va, rsrc1: (ps.vgprs - 1) / 4, rsrc2: (ps_user.len() as u32) << 1, user: ps_user };
         let n = self.graphics.draws.load(Ordering::Relaxed);
-        if n >= max {
-            return Err("over DS_NATIVE_DRAW_MAX".into());
-        }
         let first_label = u32::try_from(n + 1).map_err(|_| "GFX12 draw sequence exhausted")?;
         let ctx = PreallocatedPieceContext {
             code_va: es.va, table_va: backing.table.va, ring_va: backing.ring.va,
@@ -423,7 +446,7 @@ impl NativeBackend {
     }
 
     /// The prepared, placed program of one stage.
-    fn gfx_stage(&self, stage: GraphicsStage, (lo, rsrc, user_at): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32, gfx12_access: Option<&mut Access>) -> Result<((), Stage), String> {
+    fn gfx_stage(&self, stage: GraphicsStage, (lo, rsrc, user_at): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32, gfx12_access: Option<(&mut Access, bool)>) -> Result<((), Stage), String> {
         let code_base = (sh(lo) as u64) << 8 | (sh(lo + 1) as u64 & 0xFF) << 40;
         if code_base == 0 {
             return Err("no program".into());
@@ -456,14 +479,39 @@ impl NativeBackend {
             }
         };
         let resources = &resources[..];
-        let (descriptors, _, _) = descriptor_snapshot(self.host.as_ref(), resources, None, &user, code_base, &mut None)?;
-        if let Some(access) = gfx12_access {
-            let plan = GraphicsPlan::new(&words, launch).map_err(|e| e.0)?;
-            if plan.pixel_writes_memory() || !plan.resources().loads.is_empty() {
+        let gfx12_display_ps = gfx12_access.as_ref().is_some_and(|(_, display)| *display);
+        let checked_plan = if gfx12_access.is_some() {
+            Some(GraphicsPlan::new(&words, launch).map_err(|e| e.0)?)
+        } else {
+            None
+        };
+        let code = checked_plan.as_ref().map(|_| rdna::decode_words(&words).map_err(|e| e.0)).transpose()?;
+        let scalar_loads = checked_plan.as_ref().zip(code.as_ref())
+            .and_then(|(plan, code)| scalar_read_uses(plan.resources(), code));
+        let (descriptors, _, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, scalar_loads.as_deref(), &user, code_base, &mut None)?;
+        if let Some((access, display)) = gfx12_access {
+            let plan = checked_plan.as_ref().unwrap();
+            if plan.pixel_writes_memory() || (!display && !plan.resources().loads.is_empty()) {
                 return Err("GFX12 draw uses shader writes or indirect scalar memory".into());
             }
             let reads = access.reads.as_mut().ok_or("GFX12 draw requires known shader reads")?;
+            let scalar = scalar_reads.ok_or("GFX12 draw has unproved scalar reads")?;
+            reads.extend(scalar);
             for (resource, words) in resources.iter().zip(&descriptors) {
+                if display && !resource.written && !resource.runtime && !resource.picked {
+                    if resource.kind == ResKind::Sampler && words.as_ref().is_some_and(|w| w.len() == 4) {
+                        continue;
+                    }
+                    if resource.kind == ResKind::Image {
+                        let raw = words.as_deref().and_then(|w| w.try_into().ok()).ok_or("GFX12 display PS image is unresolved")?;
+                        let texture = crate::native_images::GuestTexture::decode(raw);
+                        let surface = crate::native_images::GuestSurface::plan(texture, Some(super::native_table::GUEST_PIPES_LOG2))
+                            .map_err(|why| format!("GFX12 display PS source: {why}"))?;
+                        let range = surface.range();
+                        reads.push((range.start, range.end - range.start));
+                        continue;
+                    }
+                }
                 let Some([lo, hi, records, flags]) = words.as_deref() else {
                     return Err("GFX12 draw needs a direct buffer descriptor".into());
                 };
@@ -481,10 +529,13 @@ impl NativeBackend {
                 }
                 reads.push((base, len));
             }
-            for inst in rdna::decode_words(&words).map_err(|e| e.0)? {
+            for inst in code.as_ref().unwrap() {
                 if inst.enc == rdna::Enc::Mubuf && inst.buf_soffset() != rdna::OP_NULL && inst.buf_soffset() != 128 {
                     return Err("GFX12 draw V# uses an unproved scalar offset".into());
                 }
+            }
+            if outside_vm(reads, |va, len| self.queues.vm().gpu_live(va, len)).is_some() {
+                return Err("GFX12 draw shader input lies outside the live VM".into());
             }
         }
         if host == NativeGfx::Gfx11 && rdna::reenc::native_owned() {
@@ -555,7 +606,9 @@ impl NativeBackend {
         // A PS whose views cannot be used in place reads them through a host image table:
         // shadows for those, converted T#s for the rest (one PRIM_MASK system SGPR).
         let result = match result {
-            Err(e) if matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && e.contains("nontrivial host image layout") => {
+            Err(e) if matches!(stage, GraphicsStage::Pixel)
+                && (host == NativeGfx::Gfx11 || (gfx12_display_ps && read(0x286cc) == 2 && read(0x286d0) == 2))
+                && e.contains("nontrivial host image layout") => {
                 let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
                 let written: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
                 let views: Vec<(usize, [u32; 8], bool)> = images.iter().enumerate()
@@ -787,21 +840,22 @@ mod gfx12_draw_tests {
     use super::*;
 
     #[test]
-    fn standalone_gfx12_rejects_dcc_and_ineffective_colour_targets() {
+    fn standalone_gfx12_keeps_dcc_quarantined_and_selects_rgb10() {
         let mut regs = HashMap::from([
-            (0x28238, u32::MAX), (0x2823c, u32::MAX), (0x28714, 4),
-            (0x28c60, 0x0300_0000), (0x28ec0, (1919 << 14) | 539),
+            (0x28238, u32::MAX), (0x2823c, 0xf), (0x28714, 4),
+            (0x28c60, 0x0300_0000), (0x28c70, 0x0004_0730), (0x28ec0, (1919 << 14) | 539),
         ]);
-        let target = gfx12_linear_target(|addr| regs.get(&addr).copied().unwrap_or(0)).unwrap();
+        let target = gfx12_linear_target(|addr| regs.get(&addr).copied().unwrap_or(0), |_| false).unwrap();
         assert!(matches!(target.layout, ColorLayout::Linear));
         assert_eq!((target.va, target.width, target.height), (0x3_0000_0000, 1920, 540));
-        regs.insert(0x28714, 0x44);
-        assert!(gfx12_linear_target(|addr| regs.get(&addr).copied().unwrap_or(0)).is_err());
-        regs.insert(0x28714, 4);
+        regs.insert(0x28c70, 0x8024);
+        let display = gfx12_linear_target(|addr| regs.get(&addr).copied().unwrap_or(0), |_| true).unwrap();
+        assert_eq!(display.layout, ColorLayout::LinearRgb10);
+        assert_eq!(display.bytes_per_pixel(), 4);
         regs.insert(0x28c70, 1 << 28);
-        assert!(gfx12_linear_target(|addr| regs.get(&addr).copied().unwrap_or(0)).unwrap_err().contains("quarantined"));
-        regs.insert(0x28c70, 0);
+        assert!(gfx12_linear_target(|addr| regs.get(&addr).copied().unwrap_or(0), |_| false).unwrap_err().contains("quarantined"));
+        regs.insert(0x28c70, 0x0004_0730);
         regs.insert(0x28714, 0);
-        assert!(gfx12_linear_target(|addr| regs.get(&addr).copied().unwrap_or(0)).unwrap_err().contains("effective"));
+        assert!(gfx12_linear_target(|addr| regs.get(&addr).copied().unwrap_or(0), |_| false).is_ok());
     }
 }
