@@ -376,7 +376,7 @@ fn open_merged_args(r: &Resolved, path: &str, extra: &str) -> Option<i32> {
         std::fs::write(&host, merged.as_bytes()).ok()?;
         let file = File::open(&host).ok()?;
         crate::info!("title command line {path}: runtime settings '{extra}' added after {} byte(s) of its own (DS_GAME_ARGS; copy in {})", own.len(), host.display());
-        Some(alloc_fd(Fd { kind: Kind::File(file), pos: Mutex::new(0), path: path.to_string() }))
+        Some(alloc_fd(Fd { kind: Kind::File { file, writable: false }, pos: Mutex::new(0), path: path.to_string() }))
     }
 }
 
