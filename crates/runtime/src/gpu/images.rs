@@ -3143,6 +3143,9 @@ mod span_index_tests {
         index.insert(1, u64::MAX, 3);
         assert_eq!(index.find_overlap(16, 1, |k| k == 1), None);
         assert_eq!(index.find_overlap(15, 1, |k| k == 1), Some(1));
+        assert!(index.insert(0, 8, 1));
+        assert_eq!(index.find_overlap(15, 1, |k| k == 1), None);
+        assert_eq!(index.find_overlap(7, 1, |k| k == 1), Some(1));
         assert_eq!(index.find_overlap(u64::MAX - 1, 2, |k| k == 2), Some(2));
         assert_eq!(index.find_overlap(u64::MAX, 1, |_| true), None);
         assert_eq!(index.find_overlap(1 << 63, 1, |k| k == 3), Some(3));
