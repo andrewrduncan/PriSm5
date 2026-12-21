@@ -940,7 +940,8 @@ impl MetalGpu {
                 span.finish("initial DCC descriptor validation")?;
                 let mut regions = self.regions.lock().unwrap();
                 regions.collect();
-                image::validate_dcc_layouts(bindings, &regions, &user, base)?;
+                let mut images = self.images.lock().unwrap();
+                image::validate_dcc_layouts(images.entry(span.id).or_default(), bindings, &regions, &user, base)?;
             }
         }
         let lookup = Timing::start(&self.profile.pipeline_ns);

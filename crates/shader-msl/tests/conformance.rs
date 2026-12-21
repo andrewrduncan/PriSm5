@@ -1080,14 +1080,21 @@ fn paired_lds_and_buffer_atomics() {
     a.vop1("v_mov_b32", 3, I(20));
     a.mubuf("buffer_atomic_umax", 3, 1, 4, I(0), 0, true, false);
     a.glc();
-    a.mubuf("buffer_store_dwordx2", 2, 1, 4, I(0), 4, true, false);
+    a.vop1("v_mov_b32", 4, I(3));
+    a.mubuf("buffer_atomic_sub", 4, 1, 4, I(0), 0, true, false);
+    a.glc();
+    a.mubuf("buffer_store_dwordx3", 2, 1, 4, I(0), 4, true, false);
+    // Verify the non-returning form leaves the source register intact.
+    a.vop1("v_mov_b32", 5, I(18));
+    a.mubuf("buffer_atomic_sub", 5, 1, 4, I(0), 0, true, false);
+    a.mubuf("buffer_store_dword", 5, 1, 4, I(0), 16, true, false);
     a.end();
     let expect = [
+        u32::MAX,
+        11,
+        11,
         20,
-        11,
-        11,
-        44,
-        33,
+        18,
         44,
         11,
         22,

@@ -471,6 +471,7 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
                 "buffer_store_byte"
                     | "buffer_store_short"
                     | "buffer_atomic_add"
+                    | "buffer_atomic_sub"
                     | "buffer_atomic_or"
                     | "buffer_atomic_umax"
             ) {
@@ -526,7 +527,11 @@ fn instruction(i: &Inst, lds: u32, wave64: bool, indirect: bool) -> Result<Strin
                 let addr = format!("addr+{}u", k * 4);
                 if n.starts_with("buffer_atomic_") {
                     let op = n.trim_start_matches("buffer_atomic_");
-                    let call = format!("atomic_{op}_word(regions,{addr},v[{reg}])");
+                    let call = if op == "sub" {
+                        format!("atomic_add_word(regions,{addr},0u-v[{reg}])")
+                    } else {
+                        format!("atomic_{op}_word(regions,{addr},v[{reg}])")
+                    };
                     if i.glc() {
                         write!(s, "v[{reg}]={ok}?{call}:0u;").unwrap();
                     } else {

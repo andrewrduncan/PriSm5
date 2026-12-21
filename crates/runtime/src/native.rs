@@ -56,19 +56,68 @@ fn translator_key() -> u64 {
     })
 }
 
+#[cfg(feature = "metal")]
+static METAL_CPU_PATCHES: std::sync::OnceLock<recomp::patches::Title> = std::sync::OnceLock::new();
+
+/// Reuse the title pack's verified worker poll sites on the translated CPU path.
+#[cfg(feature = "metal")]
+pub fn set_metal_cpu_patches(id: &str) {
+    if std::env::var_os("DS_TITLEFIX").is_some_and(|value| value == "0") {
+        return;
+    }
+    if let Some(mut title) = recomp::patches::for_title(id) {
+        use recomp::patches::Kind;
+        title.patches.retain(|patch| matches!(patch.kind, Kind::SpinIdle | Kind::SpinWork));
+        if !title.patches.is_empty() {
+            let _ = METAL_CPU_PATCHES.set(title);
+        }
+    }
+}
+
+#[cfg(feature = "metal")]
+extern "C" fn metal_cpu_patch(_cpu: *mut Cpu, event: u64) {
+    use recomp::patches::event;
+    match event & 255 {
+        event::IDLE => crate::jobidle::wait_hook(std::ptr::null(), 0),
+        event::WORK => crate::jobidle::run_hook(std::ptr::null(), 0),
+        _ => {}
+    }
+}
+
 /// Translates a module (its ELF file), or loads its translation kept from an earlier start.
 pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
     let t = std::time::Instant::now();
     let img = recomp::image::Image::from_file(elf.to_vec()).map_err(|e| format!("{name}: {e}"))?;
     let tk = translator_key();
-    let key = recomp::cache::hash(elf, tk);
-    let file = CACHE_DIR.get().filter(|_| tk != 0).map(|d| d.join(format!("{}-{key:016x}.bin", std::path::Path::new(name).file_name().map_or("module".into(), |n| n.to_string_lossy()))));
+    let module = std::path::Path::new(name).file_name().and_then(|module| module.to_str()).unwrap_or("module");
+    #[cfg(feature = "metal")]
+    let (patches, patch_key) = (|| {
+        let title = METAL_CPU_PATCHES.get()?;
+        let expected = title.patches.iter().filter(|patch| patch.module == module).count();
+        if expected == 0 {
+            return None;
+        }
+        let (applied, report) = recomp::patches::Applied::for_module(title, module, &img);
+        for line in report {
+            crate::info!("{module}: {line}");
+        }
+        if applied.call_sites().count() == expected {
+            crate::jobidle::enable();
+            Some((applied, recomp::cache::hash(title.file.as_bytes(), 0x6d6574616c)))
+        } else {
+            None
+        }
+    })().unwrap_or_default();
+    #[cfg(not(feature = "metal"))]
+    let (patches, patch_key) = (recomp::patches::Applied::default(), 0);
+    let key = recomp::cache::hash(elf, tk ^ patch_key);
+    let file = CACHE_DIR.get().filter(|_| tk != 0).map(|d| d.join(format!("{module}-{key:016x}.bin")));
     if let Some(tr) = file.as_deref().and_then(|f| recomp::cache::load(f, key, recomp::translate::blob_offset(&img))) {
         crate::info!("{name}: translation loaded ({} KiB) in {:.2?}", 4 * tr.code.len() / 1024, t.elapsed());
-        let more = recomp::translate::More::new(img).map_err(|e| format!("{name}: {e}"))?;
+        let more = recomp::translate::More::patched(img, patches).map_err(|e| format!("{name}: {e}"))?;
         return Ok(Translated { tr, more: std::sync::Mutex::new(Some(Box::new(more))) });
     }
-    let tr = recomp::translate::translate(&img).map_err(|e| format!("{name}: translating: {e}"))?;
+    let tr = recomp::translate::translate_patched(&img, &patches).map_err(|e| format!("{name}: translating: {e}"))?;
     if let Some(f) = &file {
         // (Translations of this module by an earlier translator: gone.)
         let prefix = format!("{}-", f.file_name().unwrap().to_string_lossy().rsplit_once('-').unwrap().0);
@@ -91,7 +140,7 @@ pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
         4 * tr.code.len() / 1024,
         t.elapsed()
     );
-    let more = recomp::translate::More::new(img).map_err(|e| format!("{name}: {e}"))?;
+    let more = recomp::translate::More::patched(img, patches).map_err(|e| format!("{name}: {e}"))?;
     Ok(Translated { tr, more: std::sync::Mutex::new(Some(Box::new(more))) })
 }
 
@@ -178,6 +227,10 @@ pub fn enter_thread(tp: u64, stack: u64) {
     cpu.interp = recomp::interp::entry as *const () as u64;
     cpu.resolve = recomp::rt::resolve as *const () as u64;
     cpu.lookup = lookup.as_mut_ptr() as u64;
+    #[cfg(feature = "metal")]
+    if METAL_CPU_PATCHES.get().is_some() {
+        cpu.patch = metal_cpu_patch as *const () as u64;
+    }
     recomp::native::set_current(&mut *cpu);
     GUEST.with(|g| *g.borrow_mut() = Some(Guest { cpu, _lookup: lookup, stack: Stack { base: base as u64, len: stack + guard } }));
 }

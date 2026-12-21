@@ -84,6 +84,8 @@ fn read_guest_snapshot(address: u64, bytes: &mut [u8]) -> bool {
 }
 
 pub fn install(title: &str) -> Result<(), String> {
+    #[cfg(target_arch = "aarch64")]
+    crate::native::set_metal_cpu_patches(title);
     let title = if matches!(title, "PPSA01341" | "PPSA01342") {
         "des"
     } else {

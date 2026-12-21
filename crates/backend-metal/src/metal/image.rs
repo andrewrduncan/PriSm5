@@ -12,6 +12,7 @@ pub(super) struct Cache {
     textures: HashMap<([u32; 8], u64, u32, bool), (Texture, Option<Texture>)>,
     views: HashMap<([u32; 8], u32, bool, bool), Arc<(ImageView, Vec<ImagePart>)>>,
     sparse_reads: HashMap<([u32; 8], u32, bool), SparseRead>,
+    fragmented: HashMap<([u32; 8], u32, bool, bool), FragmentedImage>,
     resident: HashMap<u64, Arc<Resident>>,
     transfers: HashMap<(u64, bool), Arc<GpuUpload>>,
     transfer_bytes: usize,
@@ -20,6 +21,8 @@ pub(super) struct Cache {
     pub(super) residency_hash_bytes: u64,
     pub(super) residency_hash_ns: u64,
     argument_tables: HashMap<Vec<u64>, Buffer>,
+    descriptor_tables: DescriptorTables,
+    descriptor_buffers: HashMap<Arc<[[u32; 8]]>, Buffer>,
     detile_pipeline: OnceLock<Option<Pipeline>>,
     sparse_pipeline: OnceLock<Option<Pipeline>>,
     samplers: HashMap<([u32; 4], bool), [Sampler; 2]>,
@@ -36,6 +39,16 @@ struct Resident {
     consecutive_changes: AtomicU8,
     rearm_after: u8,
     encoded: AtomicBool,
+}
+
+struct FragmentedImage {
+    spans: Vec<(u64, u64, u64, u64)>,
+    upload: Arc<GpuUpload>,
+}
+
+struct FragmentedBacking {
+    table: Buffer,
+    buffers: Vec<Buffer>,
 }
 
 struct SparseRead {
@@ -98,64 +111,145 @@ impl Resolver<'_> {
         Ok(result)
     }
 
-    fn textures(&mut self, binding: &shader_msl::ImageBinding) -> Result<Vec<[u32; 8]>, String> {
-        if let Some(layout) = binding.table {
-            let mapping_bound = binding.texture.len() == 2 && binding.table_extent.is_none();
-            let (base, limit) = if binding.texture.len() == 2 {
-                let p = self.resolve::<2>(&binding.texture)?;
-                // S_LOAD uses a 48-bit address. A pointer without a
-                // shader-inferred extent is bounded by its live mapping.
-                let base = u64::from(p[0]) | (u64::from(p[1] & 65535) << 32);
-                let limit = if let Some(extent) = binding.table_extent {
-                    u64::from(extent)
-                } else {
-                    let (mapped, region) = self.regions.find(base, 4)
-                        .ok_or("unmapped image table")?;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TableKey {
+    start: u64,
+    stride: u64,
+    count: u64,
+    dimension: u32,
+    generation: u64,
+    terminated: bool,
+}
+
+struct TableSnapshot {
+    bytes: u64,
+    stamp: u64,
+    entries: Arc<[[u32; 8]]>,
+}
+
+#[derive(Default)]
+struct DescriptorTables(HashMap<TableKey, TableSnapshot>);
+
+impl DescriptorTables {
+    fn textures(
+        &mut self,
+        resolver: &mut Resolver<'_>,
+        binding: &shader_msl::ImageBinding,
+    ) -> Result<Arc<[[u32; 8]]>, String> {
+        let Some(layout) = binding.table else {
+            return Ok(Arc::new([resolver.resolve(&binding.texture)?]));
+        };
+        let regions = resolver.regions;
+        let terminated = binding.texture.len() == 2 && binding.table_extent.is_none();
+        let (base, limit) = if binding.texture.len() == 2 {
+            let p = resolver.resolve::<2>(&binding.texture)?;
+            let base = u64::from(p[0]) | (u64::from(p[1] & 65535) << 32);
+            let limit = match binding.table_extent {
+                Some(extent) => u64::from(extent),
+                None => {
+                    let (mapped, region) = regions.find(base, 4).ok_or("unmapped image table")?;
                     region.size - (base - mapped)
-                };
-                (base, limit)
-            } else {
-                let v = self.resolve::<4>(&binding.texture)?;
-                let base = u64::from(v[0]) | (u64::from(v[1] & 65535) << 32);
-                let limit = u64::from(v[2]) * u64::from(((v[1] >> 16) & 16383).max(1));
-                (base, limit)
+                }
             };
-            let start = u64::from(layout.start);
-            let stride = u64::from(layout.stride);
-            if binding.dynamic() && stride < 32 {
-                return Err("invalid image descriptor stride".into());
-            }
-            if start + 32 > limit {
-                return Err("image table entry out of bounds".into());
-            }
-            let count = if binding.dynamic() { 1 + (limit - start - 32) / stride } else { 1 };
-            if count > 8192 {
-                return Err("image descriptor table span".into());
-            }
-            let mut textures = Vec::new();
-            for i in 0..count {
-                let offset = start + i * stride;
-                let mut t = [0; 8];
-                for (k, word) in t.iter_mut().enumerate() {
-                    *word = self.word(base + offset + k as u64 * 4).ok_or("unmapped image table")?;
-                }
-                if binding.dynamic() {
-                    let ty = t[3] >> 28;
-                    let compatible = matches!((binding.dim, ty), (0, 8) | (1 | 2 | 5, 9)
-                        | (2, 10) | (3, 11) | (4, 12) | (5, 13));
-                    if ty < 8 || (mapping_bound && !compatible) || textures.contains(&t) {
-                        continue;
-                    }
-                }
-                if textures.len() == binding.texture_slots() {
-                    return Err("image descriptor table size".into());
-                }
-                textures.push(t);
-            }
-            Ok(textures)
+            (base, limit)
         } else {
-            Ok(vec![self.resolve(&binding.texture)?])
+            let v = resolver.resolve::<4>(&binding.texture)?;
+            let base = u64::from(v[0]) | (u64::from(v[1] & 65535) << 32);
+            let limit = u64::from(v[2]) * u64::from(((v[1] >> 16) & 16383).max(1));
+            (base, limit)
+        };
+        let start = u64::from(layout.start);
+        let stride = u64::from(layout.stride);
+        if binding.dynamic() && stride < 32 {
+            return Err("invalid image descriptor stride".into());
         }
+        if start + 32 > limit {
+            return Err("image table entry out of bounds".into());
+        }
+        let count = if binding.dynamic() { 1 + (limit - start - 32) / stride } else { 1 };
+        let start = base.checked_add(start).ok_or("image table address overflow")?;
+        let (mapped, region) = regions.find(start, 32).ok_or("unmapped image table")?;
+        let key = TableKey {
+            start, stride, count, dimension: binding.dim, generation: region.generation, terminated,
+        };
+        let stamp = |bytes| regions.image_write_watch.and_then(|watch| (watch.stamp)(start, bytes));
+        if let Some(snapshot) = self.0.get(&key)
+            && stamp(snapshot.bytes) == Some(snapshot.stamp)
+        {
+            return Ok(snapshot.entries.clone());
+        }
+
+        let mut entries = Vec::new();
+        let mut source = (mapped, region);
+        let watch = regions.image_write_watch;
+        let cutoff = watch.map(|watch| (watch.epoch)());
+        let mut armed_end = 0;
+        let mut version = Some(0);
+        for i in 0..count {
+            let offset = i * stride;
+            let at = start.checked_add(offset).ok_or("image table address overflow")?;
+            if at < source.0 || at - source.0 + 32 > source.1.size {
+                source = regions.find(at, 32).ok_or("unmapped image table")?;
+            }
+            // Arm before reading. Walk a page at a time for pointer-only lists
+            // so the surrounding mapping does not determine the watched extent.
+            let bytes = offset + 32;
+            if version.is_some() && bytes > armed_end {
+                let end = if terminated {
+                    let page_end = at.saturating_add(32).next_multiple_of(16384);
+                    page_end.min(source.0 + source.1.size) - start
+                } else {
+                    (count - 1) * stride + 32
+                };
+                version = watch.and_then(|watch| (watch.stamp)(start + armed_end, end - armed_end))
+                    .map(|stamp| stamp.max(version.unwrap()));
+                armed_end = end;
+            }
+            let t = unsafe {
+                source.1.buffer.contents().cast::<u8>().as_ptr()
+                    .add((at - source.0) as usize).cast::<[u32; 8]>().read_unaligned()
+            };
+            if binding.dynamic() {
+                let ty = t[3] >> 28;
+                let address = (u64::from(t[0]) << 8) | (u64::from(t[1] & 255) << 40);
+                // Pointer-based lists with no explicit extent use a contiguous
+                // prefix of valid T#s, as in the other backend.
+                let format = ((t[1] >> 20) & 511) as u16;
+                if terminated && (address == 0 || !(8..=13).contains(&ty)
+                    || rdna::format::gfx10(format).is_none())
+                {
+                    break;
+                }
+                let compatible = matches!((binding.dim, ty),
+                    (0, 8) | (1 | 2 | 3 | 5, 9) | (2, 10) | (3, 11) | (4, 12) | (5, 13));
+                if ty < 8 || (terminated && !compatible) || entries.contains(&t) {
+                    continue;
+                }
+            }
+            if entries.len() == binding.texture_slots() {
+                return Err("image descriptor table size".into());
+            }
+            entries.push(t);
+        }
+        let entries: Arc<[_]> = entries.into();
+        // A write on a page already read can be hidden by a newer stamp on
+        // a page visited later. Cache only if all pages predate the scan.
+        if let Some(version) = version
+            && cutoff.is_some_and(|cutoff| version <= cutoff)
+            && stamp(armed_end) == Some(version)
+        {
+            if self.0.len() >= 1024 {
+                self.0.clear();
+            }
+            self.0.insert(key, TableSnapshot { bytes: armed_end, stamp: version, entries: entries.clone() });
+        }
+        Ok(entries)
+    }
+
+    fn invalidate(&mut self, range: &Range<u64>) {
+        self.0.retain(|key, table| key.start >= range.end || key.start + table.bytes <= range.start);
     }
 }
 
@@ -182,6 +276,7 @@ impl<'a> ExprEnv<'a> for Resolver<'_> {
 }
 
 pub(super) fn validate_dcc_layouts(
+    cache: &mut Cache,
     bindings: &[shader_msl::ImageBinding],
     regions: &Regions,
     user: &[u32],
@@ -189,7 +284,7 @@ pub(super) fn validate_dcc_layouts(
 ) -> Result<(), String> {
     let mut resolver = Resolver { user, code_base, regions };
     for binding in bindings {
-        for t in resolver.textures(binding)? {
+        for &t in cache.descriptor_tables.textures(&mut resolver, binding)?.iter() {
             if t[6] & (1 << 21) != 0 {
                 metadata::dcc_view_addresses(t).inspect_err(|reason| {
                     if std::env::var_os("DS_METAL_TRACE_IMAGE").is_some() {
@@ -428,12 +523,12 @@ fn layout_pipeline(device: &Device, pipeline: &OnceLock<Option<Pipeline>>) -> Op
                 // Use equal-width types so comparison preserves NaN payloads
                 // and padding and never invokes float conversions.
                 #define TRANSFER(T, equal) { \
-                    device T& tile = *reinterpret_cast<device T*>(guest + tiled); \
                     device T& before = *reinterpret_cast<device T*>(initial + packed); \
-                    if (!writeback) { before = tile; } \
-                    else { \
+                    device T* tile = reinterpret_cast<device T*>(address); \
+                    if (!writeback) { before = address ? *tile : T(0); } \
+                    else if (address) { \
                         T after = *reinterpret_cast<device const T*>(result + packed); \
-                        if (!(equal)) tile = after; \
+                        if (!(equal)) *tile = after; \
                     } \
                 }
                 kernel void detile(device uchar* guest [[buffer(0)]],
@@ -442,11 +537,27 @@ fn layout_pipeline(device: &Device, pipeline: &OnceLock<Option<Pipeline>>) -> Op
                                    constant uint4& shape [[buffer(3)]],
                                    device const uchar* result [[buffer(4)]],
                                    constant uint& writeback [[buffer(5)]],
+                                   device const ulong* spans [[buffer(6)]],
+                                   constant uint& count [[buffer(7)]],
                                    uint2 pos [[thread_position_in_grid]]) {
                     if (pos.x >= shape.x || pos.y >= shape.y) return;
                     ulong2 col = offsets[pos.x], row = offsets[shape.x + pos.y];
                     ulong tiled = col.x + row.x + (col.y ^ row.y);
                     ulong packed = pos.y * shape.w + pos.x * shape.z;
+                    ulong address = reinterpret_cast<ulong>(guest) + tiled;
+                    if (count) {
+                        address = 0;
+                        uint lo = 0, hi = count;
+                        while (lo < hi) {
+                            uint mid = lo + (hi - lo) / 2;
+                            if (spans[3 * mid] <= tiled) lo = mid + 1;
+                            else hi = mid;
+                        }
+                        if (lo) {
+                            device const ulong* span = spans + 3 * (lo - 1);
+                            if (tiled + shape.z <= span[1]) address = span[2] + (tiled - span[0]);
+                        }
+                    }
                     switch (shape.z) {
                         case 1: TRANSFER(uchar, before == after); break;
                         case 2: TRANSFER(ushort, before == after); break;
@@ -503,6 +614,7 @@ pub(super) struct GpuUpload {
     result: Option<Buffer>,
     pipeline: Pipeline,
     planes: Vec<TransferPlane>,
+    backing: Option<FragmentedBacking>,
 }
 
 struct TransferPlane {
@@ -539,7 +651,9 @@ impl GpuUpload {
         } else {
             None
         };
-        Some(Arc::new(Self { source, offset, texture, offsets, linear, result, pipeline, planes }))
+        Some(Arc::new(Self {
+            source, offset, texture, offsets, linear, result, pipeline, planes, backing: None,
+        }))
     }
 
     pub(super) fn scratch_bytes(&self) -> usize {
@@ -552,6 +666,17 @@ impl GpuUpload {
         unsafe {
             encoder.setBuffer_offset_atIndex(Some(&self.source), self.offset, 0);
             encoder.setBytes_length_atIndex(NonNull::from(&direction).cast(), 4, 5);
+        }
+        let count = self.backing.as_ref().map_or(0, |backing| (backing.buffers.len()) as u32);
+        if let Some(backing) = &self.backing {
+            let usage = if writeback { MTLResourceUsage::Write } else { MTLResourceUsage::Read };
+            for buffer in &backing.buffers {
+                encoder.useResource_usage(ProtocolObject::from_ref(&**buffer), usage);
+            }
+        }
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(self.backing.as_ref().map_or(&*self.offsets, |b| &*b.table)), 0, 6);
+            encoder.setBytes_length_atIndex(NonNull::from(&count).cast(), 4, 7);
         }
         for plane in &self.planes {
             unsafe {
@@ -1213,13 +1338,17 @@ impl Cache {
     pub fn clear_textures(&mut self) {
         self.textures.clear();
         self.sparse_reads.clear();
+        self.fragmented.clear();
         self.resident.clear();
         self.transfers.clear();
         self.transfer_bytes = 0;
         self.argument_tables.clear();
+        self.descriptor_tables.0.clear();
+        self.descriptor_buffers.clear();
     }
 
     pub fn invalidate(&mut self, range: &Range<u64>) {
+        self.descriptor_tables.invalidate(range);
         self.resident.retain(|_, entry| {
             entry.range.start >= range.end || range.start >= entry.range.end
         });
@@ -1312,6 +1441,103 @@ impl Cache {
         self.resident.insert(id, new.clone());
         self.residency_refills += 1;
         Some(new)
+    }
+
+    /// Resolve tiled offsets through the mapped pieces of the selected planes.
+    /// The layout shader reads zero and discards writes at unmapped texels.
+    fn fragmented_image(
+        &mut self,
+        device: &Device,
+        regions: &Regions,
+        key: ([u32; 8], u32, bool, bool),
+        view: &ImageView,
+        parts: &[ImagePart],
+    ) -> Option<Arc<GpuUpload>> {
+        let start = parts.iter().map(|part| part.bytes.start).min()?;
+        let end = parts.iter().map(|part| part.bytes.end).max()?;
+        let extent = end - start;
+        if extent > 64 * 1024 * 1024 {
+            return None;
+        }
+        let mut spans = Vec::new();
+        for part in parts {
+            let lo = part.bytes.start;
+            let hi = part.bytes.end;
+            let first = regions.entries.range(..=lo).next_back().map_or(lo, |(&base, _)| base);
+            for (&base, region) in regions.entries.range(first..hi) {
+                let from = lo.max(base);
+                let to = hi.min(base + region.size);
+                if from < to {
+                    spans.push((from, to, base, region.generation));
+                }
+            }
+        }
+        spans.sort_unstable();
+        let mut merged: Vec<(u64, u64, u64, u64)> = Vec::new();
+        for (lo, hi, base, generation) in spans {
+            if let Some(previous) = merged.last_mut()
+                && previous.2 == base && lo <= previous.1
+            {
+                previous.1 = previous.1.max(hi);
+            } else {
+                merged.push((lo, hi, base, generation));
+            }
+        }
+        let spans = merged;
+        if spans.is_empty() {
+            return None;
+        }
+        if let Some(entry) = self.fragmented.get(&key).filter(|entry| entry.spans == spans) {
+            return Some(entry.upload.clone());
+        }
+        let pipeline = layout_pipeline(device, &self.detile_pipeline)?;
+        let desc = view.descriptor();
+        desc.setStorageMode(MTLStorageMode::Private);
+        let texture = device.newTextureWithDescriptor(&desc)?;
+        let mut geometry = TransferGeometry::default();
+        for level in 0..view.levels {
+            let mip_index = view.first + level;
+            let mip = &view.layout.mips[mip_index];
+            let (width, height) = if view.compressed {
+                ((view.width >> mip_index).max(1), (view.height >> mip_index).max(1))
+            } else {
+                (mip.width, mip.height)
+            };
+            for slice in 0..view.slices {
+                geometry.push(
+                    view.layout.plane_offsets(mip_index, view.base_slice + slice)
+                        .upload_table(start - view.address),
+                    [mip.width, mip.height, view.bytes as u32],
+                    size([width, height, 1]), level, slice as usize, view.volume,
+                );
+            }
+        }
+        let mut words = Vec::new();
+        let buffers: Vec<_> = spans.iter().map(|&(from, to, base, _)| {
+            let buffer = &regions.entries[&base].buffer;
+            words.extend([from - start, to - start, buffer.gpuAddress() + from - base]);
+            buffer.clone()
+        }).collect();
+        let table = unsafe {
+            device.newBufferWithBytes_length_options(
+                NonNull::new(words.as_mut_ptr().cast()).unwrap(),
+                std::mem::size_of_val(words.as_slice()),
+                MTLResourceOptions::StorageModeShared,
+            )
+        }?;
+        let mut upload = GpuUpload::new(
+            device, pipeline, buffers[0].clone(), 0, texture, geometry, key.3,
+        )?;
+        Arc::get_mut(&mut upload).unwrap().backing = Some(FragmentedBacking { table, buffers });
+        let bytes = upload.scratch_bytes();
+        if bytes <= 64 * 1024 * 1024 {
+            let cached: usize = self.fragmented.values().map(|entry| entry.upload.scratch_bytes()).sum();
+            if cached + bytes > 64 * 1024 * 1024 {
+                self.fragmented.clear();
+            }
+            self.fragmented.insert(key, FragmentedImage { spans, upload: upload.clone() });
+        }
+        Some(upload)
     }
 
     /// Streamed textures may have only a subset of their (mip, slice) planes
@@ -1431,6 +1657,43 @@ impl Cache {
         self.prepare_impl(device, bindings, regions, user, code_base, ImageAccess::Device)
     }
 
+    fn bind_descriptor_words(
+        &mut self,
+        device: &Device,
+        entries: &Arc<[[u32; 8]]>,
+        ids: &mut [u64],
+        index: usize,
+        descriptors: &mut Vec<Buffer>,
+    ) -> Result<(), String> {
+        let buffer = if let Some(buffer) = self.descriptor_buffers.get(entries) {
+            buffer.clone()
+        } else {
+            let mut words = vec![entries.len() as u32];
+            for t in entries.iter() {
+                words.extend(t);
+            }
+            let buffer = unsafe {
+                device.newBufferWithBytes_length_options(
+                    NonNull::new(words.as_mut_ptr().cast()).unwrap(),
+                    words.len() * 4,
+                    MTLResourceOptions::StorageModeShared,
+                )
+            }
+            .ok_or("image descriptor metadata buffer")?;
+            // Drop argument buffers containing indirect addresses before
+            // releasing their metadata buffers.
+            if self.descriptor_buffers.len() >= 512 {
+                self.argument_tables.clear();
+                self.descriptor_buffers.clear();
+            }
+            self.descriptor_buffers.insert(entries.clone(), buffer.clone());
+            buffer
+        };
+        ids[index] = buffer.gpuAddress();
+        descriptors.push(buffer);
+        Ok(())
+    }
+
     fn prepare_impl(
         &mut self,
         device: &Device,
@@ -1460,24 +1723,19 @@ impl Cache {
         };
         for binding in bindings {
             let slots = binding.texture_slots();
-            let entries = resolver.textures(binding)?;
-            if binding.dynamic() {
-                let mut words = vec![entries.len() as u32];
-                for t in &entries {
-                    words.extend(t);
+            let inline;
+            let table;
+            let entries: &[[u32; 8]] = if binding.table.is_none() {
+                inline = [resolver.resolve(&binding.texture)?];
+                &inline
+            } else {
+                table = self.descriptor_tables.textures(&mut resolver, binding)?;
+                if binding.dynamic() {
+                    self.bind_descriptor_words(device, &table, &mut ids, id_base + slots * 3 + 2, &mut descriptors)?;
                 }
-                let buffer = unsafe {
-                    device.newBufferWithBytes_length_options(
-                        NonNull::new(words.as_mut_ptr().cast()).unwrap(),
-                        words.len() * 4,
-                        MTLResourceOptions::StorageModeShared,
-                    )
-                }
-                .ok_or("image descriptor metadata buffer")?;
-                ids[id_base + slots * 3 + 2] = buffer.gpuAddress();
-                descriptors.push(buffer);
-            }
-            for (entry, t) in entries.into_iter().enumerate() {
+                &table
+            };
+            for (entry, &t) in entries.iter().enumerate() {
                 let format_id = (t[1] >> 20) & 511;
                 if matches!(format_id, 1 | 5 | 6 | 14 | 18 | 19 | 175 | 176)
                     && std::env::var_os("DS_METAL_TRACE_IMAGE").is_some()
@@ -1537,13 +1795,33 @@ impl Cache {
                 } else {
                     None
                 };
-                let sparse = backing.is_none() && snapshot.is_none()
-                    && !view.volume && !view.layout.thick() && view.bytes != 12
-                    && !binding.written && t[6] & (1 << 21) == 0;
-                if sparse && access == ImageAccess::Linear {
+                let partial = backing.is_none() && snapshot.is_none()
+                    && !view.layout.thick() && view.bytes != 12 && t[6] & (1 << 21) == 0;
+                let incomplete_plane = |part: &ImagePart| {
+                    let lo = part.bytes.start;
+                    let hi = part.bytes.end;
+                    regions.find(lo, hi - lo).is_none()
+                        && (regions.find(lo, 1).is_some() || regions.entries.range(lo..hi).next().is_some())
+                };
+                let fragmented = partial && (binding.written || view.volume
+                    || subresources.iter().any(incomplete_plane));
+                let sparse = partial && !fragmented;
+                if partial && access == ImageAccess::Linear {
                     return Ok(None);
                 }
-                let (texture, copy) = if sparse {
+                let (texture, copy) = if fragmented {
+                    let upload = self.fragmented_image(
+                        device, regions, (words, binding.dim, view.cube, binding.written), view, subresources,
+                    ).ok_or_else(|| {
+                        trace_unmapped_image(regions, view, code_base, binding, &t, "unmapped image");
+                        "unmapped image".to_owned()
+                    })?;
+                    let texture = upload.texture.clone();
+                    if !gpu_uploads.iter().any(|other| Arc::ptr_eq(other, &upload)) {
+                        gpu_uploads.push(upload);
+                    }
+                    (texture, None)
+                } else if sparse {
                     let (texture, uploads) = self.sparse_read(
                         device, regions, (words, binding.dim, view.cube), view, subresources,
                     ).inspect_err(|reason| trace_unmapped_image(regions, view, code_base, binding, &t, reason))?;
@@ -1647,7 +1925,7 @@ impl Cache {
                 // Descriptor extents can cover an entire mip chain even when the
                 // shader accesses a single level. Test the actual selected subresources.
                 let texture_id = texture.gpuResourceID();
-                let private = copy.is_some() || sparse;
+                let private = copy.is_some() || partial;
                 if private && access == ImageAccess::Linear {
                     return Ok(None);
                 }
@@ -1760,7 +2038,7 @@ impl Cache {
                 cpu_copies.push(copy);
             }
         }
-        let table = if let Some(table) = descriptors.is_empty().then(|| self.argument_tables.get(&ids)).flatten() {
+        let table = if let Some(table) = self.argument_tables.get(&ids) {
             table.clone()
         } else {
             let table = unsafe {
@@ -1771,13 +2049,10 @@ impl Cache {
                 )
             }
             .ok_or("image table allocation")?;
-            // Dynamic tables contain addresses of per-dispatch descriptor buffers.
-            if descriptors.is_empty() {
-                if self.argument_tables.len() >= 512 {
-                    self.argument_tables.clear();
-                }
-                self.argument_tables.insert(ids, table.clone());
+            if self.argument_tables.len() >= 512 {
+                self.argument_tables.clear();
             }
+            self.argument_tables.insert(ids, table.clone());
             table
         };
         Ok(Some(Bound {
@@ -1813,6 +2088,103 @@ fn trace_image(code: u64, binding: &shader_msl::ImageBinding, t: &[u32; 8], reas
     if seen.len() < 4096 && seen.insert((code, binding.pc, *t, reason.to_owned())) {
         eprintln!("Metal image {reason}: shader={code:#x}+{:#x} write={} dynamic={} descriptor={t:08x?} {context}", binding.pc, binding.written, binding.dynamic());
     }
+}
+
+#[test]
+fn dynamic_table_reloads_after_write_watch_generation_changes() {
+    use rdna::analysis::{Prov::Const, TableLayout};
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let base = 0x10000u64;
+    let count = 9000;
+    let size = count * 32;
+    let buffer = device.newBufferWithLength_options(size, MTLResourceOptions::StorageModeShared).unwrap();
+    let words = buffer.contents().cast::<[u32; 8]>().as_ptr();
+    let first = [0x200, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
+    let second = [0x300, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
+    unsafe {
+        words.write_bytes(0, count);
+        words.add(count - 1).write(first);
+    }
+    static VERSION: AtomicU64 = AtomicU64::new(1);
+    let mut regions = Regions {
+        image_write_watch: Some(ImageWriteWatch {
+            stamp: |_, _| Some(VERSION.load(Ordering::Relaxed)),
+            epoch: || VERSION.load(Ordering::Relaxed),
+        }),
+        ..Regions::default()
+    };
+    regions.entries.insert(base, Region { size: size as u64, generation: 1, buffer, retire: None });
+    let binding = shader_msl::ImageBinding {
+        pc: 0,
+        dim: 1,
+        texture: vec![Const(base as u32), Const(32 << 16), Const(count as u32), Const(0)],
+        table: Some(TableLayout::default()),
+        table_extent: None,
+        sampler: None,
+        written: false,
+        point_taps: false,
+        depth_compare: false,
+        unnormalized: false,
+    };
+    let mut cache = DescriptorTables::default();
+    let mut resolver = Resolver { user: &[], code_base: 0, regions: &regions };
+    let entries = cache.textures(&mut resolver, &binding).unwrap();
+    assert_eq!(&*entries, &[first]);
+    assert!(Arc::ptr_eq(&entries, &cache.textures(&mut resolver, &binding).unwrap()));
+    unsafe { words.add(count - 1).write(second) };
+    VERSION.fetch_add(1, Ordering::Relaxed);
+    assert_eq!(&*cache.textures(&mut resolver, &binding).unwrap(), &[second]);
+}
+
+#[test]
+fn fragmented_image_reads_zero_and_writes_only_resident_texels() {
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let make_buffer = |bytes| device.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared).unwrap();
+    let guest = make_buffer(8);
+    let guest_words = guest.contents().cast::<[u32; 2]>().as_ptr();
+    unsafe { guest_words.write([17, 19]) };
+    let desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::R32Uint, 4, 1, false,
+        )
+    };
+    desc.setStorageMode(MTLStorageMode::Private);
+    let texture = device.newTextureWithDescriptor(&desc).unwrap();
+    let mut geometry = TransferGeometry::default();
+    geometry.push(vec![[0, 0], [4, 0], [8, 0], [12, 0], [0, 0]],
+        [4, 1, 4], size([4, 1, 1]), 0, 0, false);
+    let pipeline = layout_pipeline(&device, &OnceLock::new()).unwrap();
+    let mut upload = GpuUpload::new(&device, pipeline, guest.clone(), 0, texture.clone(), geometry, true).unwrap();
+    let spans = make_buffer(24);
+    unsafe { spans.contents().cast::<[u64; 3]>().as_ptr().write([4, 12, guest.gpuAddress()]) };
+    Arc::get_mut(&mut upload).unwrap().backing = Some(FragmentedBacking { table: spans, buffers: vec![guest] });
+    let read = make_buffer(256);
+    let write = make_buffer(256);
+    unsafe { write.contents().cast::<[u32; 4]>().as_ptr().write([1, 23, 29, 2]) };
+    let cb = device.newCommandQueue().unwrap().commandBuffer().unwrap();
+    blit_staged(&cb, &[], std::slice::from_ref(&upload), &[], false);
+    let blit = cb.blitCommandEncoder().unwrap();
+    unsafe {
+        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+            &texture, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, size([4, 1, 1]), &read, 0, 256, 256,
+        );
+        blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+            &write, 0, 256, 256, size([4, 1, 1]), &texture, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 },
+        );
+    }
+    blit.endEncoding();
+    blit_staged(&cb, &[], &[upload.clone()], &[], true);
+    cb.commit();
+    cb.waitUntilCompleted();
+    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+    assert_eq!(unsafe { read.contents().cast::<[u32; 4]>().as_ptr().read() }, [0, 17, 19, 0]);
+    assert_eq!(unsafe { guest_words.read() }, [23, 29]);
 }
 
 #[cfg(test)]

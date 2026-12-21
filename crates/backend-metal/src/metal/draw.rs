@@ -829,11 +829,9 @@ impl MetalGpu {
             return Ok(attachment.clone());
         }
         let (texture, mut cpu_copy) = texture(&self.device, regions, target, is_depth)?;
-        let gpu_copy = if is_depth {
-            None
-        } else {
-            cpu_copy.as_ref().and_then(|copy| copy.gpu_upload(&self.device, &self.attachment_layout))
-        };
+        let gpu_copy = cpu_copy.as_ref().and_then(|copy| {
+            copy.gpu_upload(&self.device, &self.attachment_layout)
+        });
         if gpu_copy.is_some() {
             cpu_copy = None;
         }

@@ -502,3 +502,282 @@ within each phase. Write watch recorded about 11,125 faults per gameplay
 flip. The remaining dispatch table refusals lack a usable table bound
 within the recorder's scan budget. Ordered label publication and
 front-end wait latching still pass their stall regression tests.
+
+### Demon's Souls whole-process Time Profiler
+
+The baseline is commit `b12856ce`. A 30-second Time Profiler attach started
+after the first image-table span refusals. The game ran from the pristine
+save with the title's splash skip and attract timeout launch arguments.
+The earlier successful run with the ordinary logo path measured roughly
+1.4 flips/s in logos and 1.05–1.45 flips/s in movies. The baseline rerun
+measured 23 flips in 65 seconds, including transition into the courtyard.
+Its screenshot showed the HUD, equipment and player mesh in bind pose
+against a flat sky. The reference replay rendered the courtyard masonry,
+props, fire and posed player at 31.2 flips/s on this run. The two screenshots
+differed in simulation time.
+
+Time Profiler reported 232.36 s of sample weight on game threads (90.6%),
+20.32 s on Metal recorders and GPU front ends (7.9%), and 3.90 s elsewhere
+(1.5%). Samples are per thread. Annotation of wait syscalls and sums across
+queues cannot be used to reconstruct a serial critical path. The graphics
+recorder alone accounted for 12.49 s of sample weight. The dominant game
+samples were in a small cluster of instructions on the BPE job workers.
+The local translation PC map placed sites accounting for 64.14% of game
+leaf weight in the worker job-take routine. Site labels below number distinct PCs by sample weight in each
+trace.
+
+| Rank | Game threads, leaf sample | Weight | GPU queue threads, leaf sample | Weight |
+| ---: | --- | ---: | --- | ---: |
+| 1 | Guest site 1 | 13.89% | `CopyImage::transfer` | 34.29% |
+| 2 | Guest site 2 | 10.17% | `__psynch_cvwait` | 27.56% |
+| 3 | Guest site 3 | 8.13% | Deduplicated symbol | 4.23% |
+| 4 | Guest site 4 | 5.97% | AGX compressed-region transfer, format 16 | 2.99% |
+| 5 | Guest site 5 | 5.42% | `__psynch_mutexwait` | 2.63% |
+| 6 | Guest site 6 | 4.63% | `_platform_memmove` | 2.45% |
+| 7 | Guest site 7 | 4.31% | `mach_msg2_trap` | 1.85% |
+| 8 | Guest site 8 | 4.02% | `ioGPUResourceListAddHashValue` | 1.64% |
+| 9 | Guest site 9 | 4.01% | AGX compressed-region transfer, format 0 | 1.58% |
+| 10 | `recomp::interp::exec` | 2.86% | `_sigtramp` | 1.32% |
+| 11 | Guest site 10 | 1.97% | `__mprotect` | 1.01% |
+| 12 | Guest site 11 | 1.34% | AGX compressed-region transfer, format 16, second specialization | 0.98% |
+| 13 | Guest site 12 | 1.25% | `__bzero` | 0.81% |
+| 14 | Guest site 13 | 1.22% | `AGX::ContextCommon::useResourcesCommon` | 0.80% |
+| 15 | Guest site 14 | 1.12% | `mach_absolute_time` | 0.72% |
+
+The other-thread group was chiefly the Metal driver's command queue submit
+work loop. Its top leaf percentages were `iokit_user_client_trap` (62.97%),
+`__open` (5.28%), `start_wqthread` (4.97%), `__semwait_signal` (3.64%),
+`mach_msg2_trap` (3.25%), `objc_release` (2.26%), `__psynch_cvbroad` (2.15%),
+`stat` (1.56%), `semaphore_wait_trap` (0.90%), `kevent_id` (0.77%),
+`__kdebug_trace64` (0.36%), `close` (0.28%), `__psynch_cvwait` (0.26%),
+`objc_msgSend` (0.23%), and `fstat` (0.23%).
+
+The nearest complete 30-second heartbeat window had eight flips. Per flip,
+the recorder accumulated 2,536 ms outside command-buffer waits, including
+827 ms in image preparation, 806 ms in CPU staging writeback, 299 ms in
+pipeline work, 0.12 ms in region tables, and less than 0.13 ms each in
+mapping updates and the render lock. Command buffers reported 1,086
+aggregate GPU ms per flip. Recorder command-buffer waits added 817 ms per
+flip across queues, led by attachment CPU writeback (656 ms), compute
+descriptor preparation (63 ms), DCC color resolve (49 ms), HTILE resolve
+(32 ms), metadata fills (9.5 ms), cold DCC validation (6.1 ms), draw
+image writeback (0.9 ms), and indirect arguments (0.4 ms). Front-end waits
+totaled 277 waits and 26,036 aggregate ms per flip. Write watch recorded
+11,610 faults per flip and spent 45 ms arming pages and 31 ms recovering
+faults per flip.
+
+The recorder's largest sampled hotspot came from depth and stencil
+attachments using CPU detile and writeback at render pass boundaries. The
+same GPU detile, buffer-to-texture blit and selective writeback used for
+color can preserve these standalone depth and stencil formats. This
+removes their CPU transfer and its command-buffer wait.
+
+Dynamic image tables now use descriptor snapshots keyed by their resolved
+range, layout, image dimension and guest mapping generation. Explicitly
+sized tables use their descriptor or shader-inferred extent. Pointer-only
+lists use the contiguous valid T# prefix used by the reference resolver.
+Write watch checks a cached snapshot before reuse. The scan arms pages
+before reading and only publishes a snapshot when those generations
+predate the scan. Remapping and known memory writes invalidate snapshots.
+Metal descriptor metadata buffers and argument buffers are reused.
+
+When image backing without DCC spans several mappings or has holes inside a
+plane, the detile and retile shader resolves each tiled element through a
+mapping table. Unmapped elements read zero and writes affect only resident
+elements. A GPU oracle checks both halves of this transfer. Fully unmapped
+images and unresolved DCC compression still fail preparation.
+
+The first modified run collected 13 flips in 65 seconds. Its screenshot
+still showed the bind pose, equipment, background and HUD. The freeze
+sample showed a queue joining a compiler worker, including
+`Archive::compute` inside Metal's compute pipeline creation and
+`Archive::libraries` waiting for the compiler tools. The 30-second
+Time Profiler window fell in that pause, when guest workers contributed
+96.4% of sample weight and GPU queue threads contributed 3.3%. The
+attachment CPU writeback counter stayed at zero during this run. The
+pipeline timer gained about 52 seconds after the title reached its
+courtyard workload, so the cold run's flip rate includes pipeline
+creation that the warmed baseline had already cached.
+
+The reference startup log showed the title pack's translated worker sleep
+patches active. This Metal build had translated the title without applying
+the pack. The macOS Arm64 Metal runtime now activates its verified idle
+and work sites and routes them through the existing idle-worker policy.
+The patch configuration participates in the translation cache key. The
+reference also loads additional title hooks, including CPU waits before
+reading GPU-produced visibility masks. Those waits target the reference
+backend's global ticket. The Metal recorder tracks independent queue
+tickets, so the presence of those reference hooks is a separate variable
+in the scene comparison.
+
+A follow-up with the first pipelines warmed reached 25 flips in the first
+steady 60 seconds of gameplay, before later cold pipelines interrupted
+it. The equivalent baseline window had 20 flips. These are the recorder
+changes before enabling translated worker backoff.
+
+| 60-second window | Baseline | Recorder changes |
+| --- | ---: | ---: |
+| Flips/s | 0.333 | 0.417 |
+| Draw skips | 75 | 93 |
+| Dispatch skips | 533 | 161 |
+| Image table scan-budget skips, draws / dispatches | 4 / 444 | 0 / 0 |
+| Unmapped image skips, draws / dispatches | 61 / 0 | 77 / 0 |
+| Recorder elapsed ms/flip excluding command-buffer waits | 1,934 | 886 |
+| Pipeline ms/flip | 256 | 216 |
+| Image preparation ms/flip | 616 | 233 |
+| CPU staging writeback ms/flip | 566 | 0 |
+| Command-buffer waits / flip | 124 | 134 |
+| Command-buffer wait ms/flip | 586 | 441 |
+| Attachment CPU writeback wait ms/flip | 440 | 0 |
+| Aggregate GPU command-buffer ms/flip | 915 | 1,162 |
+| Front-end label waits / flip | 271 | 281 |
+| Aggregate front-end label wait ms/flip | 21,185 | 15,987 |
+| Write-watch faults / flip | 11,363 | 11,319 |
+
+The follow-up's largest recorder waits per flip were compute descriptor
+preparation (189 ms), HTILE expansion (126 ms), DCC color resolve
+(103 ms), metadata fills (15.7 ms), indirect arguments (4.2 ms), cold
+descriptor validation (2.0 ms), and CPU image writeback (0.9 ms).
+Mipmapped DCC storage clears without a verified metadata fill accounted
+for 75 of its dispatch skips.
+
+### After GPU attachment transfers and worker backoff
+
+A second 30-second Time Profiler attach after the recorder and worker
+changes captured the title in gameplay. Game threads contributed 31.37 s
+of sample weight (72.4%), GPU queue threads 7.63 s (17.6%), and other
+threads 4.36 s (10.1%). The workers' baseline job-take cluster no longer
+dominated individual samples. The run entered a higher-cost scene phase
+during the trace, so this is a profile of that phase rather than a
+steady-state throughput comparison.
+
+| Rank | Game threads, leaf sample | Weight | GPU queue threads, leaf sample | Weight |
+| ---: | --- | ---: | --- | ---: |
+| 1 | Guest site 1 | 14.85% | `__psynch_cvwait` | 40.55% |
+| 2 | Guest site 2 | 4.47% | `mach_msg2_trap` | 10.36% |
+| 3 | Guest site 3 | 4.31% | `__psynch_mutexwait` | 6.78% |
+| 4 | Guest site 4 | 4.24% | `mach_absolute_time` | 4.46% |
+| 5 | `__semwait_signal` | 3.54% | `_platform_memmove` | 2.45% |
+| 6 | `mach_msg2_trap` | 1.80% | `__psynch_mutexdrop` | 1.69% |
+| 7 | Guest site 5 | 1.04% | `AGX::ResourceGroupUsage::setAndBindResource` | 1.53% |
+| 8 | `spatial::Renderer::render` | 0.96% | `AGX::PassiveResourceGroupUsage::bindPassiveResource` | 1.42% |
+| 9 | Guest site 6 | 0.95% | `agxsTwiddleAddressCommon` | 1.23% |
+| 10 | Guest site 7 | 0.75% | `iokit_user_client_trap` | 1.22% |
+| 11 | Guest site 8 | 0.72% | `IOGPUResourceListAddResource` | 1.21% |
+| 12 | Guest site 9 | 0.65% | `ioGPUResourceListAddHashValue` | 1.10% |
+| 13 | Guest site 10 | 0.55% | AGX compressed-region transfer, format 16 | 1.08% |
+| 14 | Guest site 11 | 0.53% | `Condvar::wait_timeout` | 0.98% |
+| 15 | Guest site 12 | 0.51% | `__mprotect` | 0.97% |
+
+Other-thread leaf percentages were `iokit_user_client_trap` (71.65%),
+`objc_release` (4.36%), `__open` (3.03%), `start_wqthread` (2.06%),
+`miniz_oxide::deflate::core::compress_inner` (2.00%), `__posix_spawn`
+(1.63%), `__semwait_signal` (1.51%), `__psynch_cvbroad` (1.01%), `stat`
+(0.94%), `mach_msg2_trap` (0.89%), `_platform_memmove` (0.48%),
+`semaphore_wait_trap` (0.39%), `kevent_id` (0.39%),
+`MTLResourceListChunkFreeEntries` (0.25%), and
+`HUF_decompress4X1_usingDTable_internal` (0.25%).
+
+The corresponding heartbeat window had three flips. Per flip there were
+4,354 ms of recording outside command-buffer waits, including 3,254 ms
+in pipeline work, 460 ms in image preparation, 56 ms in mapping updates,
+0.67 ms in region tables, and zero staging writeback. Metal command
+buffers reported 5,686 aggregate GPU ms per flip. The CPU waited 558 times
+per flip, for 3,742 ms across recorders. The leading reasons were DCC color
+resolve (1,910 ms/flip), HTILE resolve (1,150), compute descriptor
+preparation (457), indirect arguments (192), initial descriptor
+validation (20), and metadata fills (13). Front ends accumulated 355
+label waits and 47,060 ms/flip across queues. Write watch recorded 13,230
+faults/flip, 58 ms in snapshots and 35 ms recovering faults per flip.
+
+Earlier in that run, the first 25-second settled gameplay window reached
+0.68 flips/s with 333 ms/flip of recording and 307 ms/flip of recorder
+command-buffer waits. A 60-second window that included the start of the
+more expensive phase averaged 0.467 flips/s with 119 draw skips and 175
+dispatch skips. Unmapped images accounted for 109 draw skips and zero
+dispatch skips. There were zero table span refusals. The subsequent
+65-second harness window included prolonged shader compilation and
+recorded four flips (0.062 flips/s). The resulting short-window gains
+do not represent a sustained speedup at the courtyard.
+
+The player rendered in a posed stance with the shield and axe in hand.
+Some other characters still appeared in bind pose. The courtyard
+structures and fire visible in the reference were still missing. Newly
+encountered refusal reasons in the 30-second trace window included
+indirect multi-draw packets and a group of compute shaders using
+`buffer_atomic_sub`. The title's overall appearance also depends on
+how its CPU consumes visibility results written by the graphics queue.
+
+A separate trial connected the reference title pack's three visibility-mask
+hooks to Metal graphics-queue tickets. It rendered the same posed player
+against the empty scene at the matching simulation point. Its later shot
+included dark sections of a wall and stairway after additional flips.
+Because the earlier run stopped progressing before that point, the later
+shot does not isolate the effect of the visibility hook. The experiment
+was removed. The retained MSL changes additionally implement unsigned
+`buffer_atomic_sub` with the same bounds and return-value semantics as
+the existing buffer atomics. The GPU test covers both returning and
+non-returning variants, including wraparound.
+
+### Retained build, steady gameplay profile
+
+The final 30-second attach began during the earlier courtyard phase, with
+18 flips in the corresponding heartbeat window. Game threads contributed
+33.94 s of sample weight (60.6%), GPU queue threads 11.97 s (21.4%), and
+other threads 10.09 s (18.0%).
+
+| Rank | Game threads, leaf sample | Weight | GPU queue threads, leaf sample | Weight |
+| ---: | --- | ---: | --- | ---: |
+| 1 | Guest site 1 | 13.96% | `__psynch_cvwait` | 30.27% |
+| 2 | Guest site 2 | 4.36% | `_platform_memmove` | 7.00% |
+| 3 | Guest site 3 | 4.21% | `__psynch_mutexwait` | 6.59% |
+| 4 | Guest site 4 | 4.12% | `mach_msg2_trap` | 5.11% |
+| 5 | `__semwait_signal` | 3.28% | `_sigtramp` | 4.20% |
+| 6 | `mach_msg2_trap` | 1.93% | `mach_absolute_time` | 3.58% |
+| 7 | `recomp::interp::exec` | 1.40% | `__mprotect` | 3.27% |
+| 8 | `spatial::Renderer::render` | 1.26% | AGX compressed-region transfer, format 16 | 2.11% |
+| 9 | Guest site 5 | 1.00% | `DYLD-STUB$$memcpy` | 1.93% |
+| 10 | Guest site 6 | 0.91% | `__psynch_mutexdrop` | 1.70% |
+| 11 | Guest site 7 | 0.68% | `AGX::ResourceGroupUsage::setAndBindResource` | 1.60% |
+| 12 | Guest site 8 | 0.57% | `BTreeMap` region lookup, leaf-edge search | 1.52% |
+| 13 | Guest site 9 | 0.53% | `AGX::PassiveResourceGroupUsage::bindPassiveResource` | 1.41% |
+| 14 | Guest site 10 | 0.52% | `ioGPUResourceListAddHashValue` | 1.21% |
+| 15 | Guest site 11 | 0.52% | `agxsTwiddleAddressCommon` | 1.15% |
+
+Other-thread leaf percentages were `iokit_user_client_trap` (69.66%),
+`ZSTD_decompressSequences` (5.39%),
+`HUF_decompress4X1_usingDTable_internal` (4.63%), `objc_release` (3.88%),
+`start_wqthread` (2.57%), `__open` (1.75%), `__psynch_cvbroad` (1.34%),
+`pread` (0.79%), `ZSTD_buildFSETable` (0.55%), `__semwait_signal` (0.54%),
+`semaphore_wait_trap` (0.54%), `HUF_decompress4X2_usingDTable_internal`
+(0.52%), `mach_msg2_trap` (0.51%), `kevent_id` (0.43%), and `stat` (0.42%).
+
+Per flip the recorder spent 378 ms outside command-buffer waits.
+Image preparation accounted for 109 ms, pipeline work 38 ms, mapping
+updates 17 ms, region tables 0.56 ms, and render lock 0.06 ms. Attachment
+CPU staging writeback remained at zero. Metal ran 696 command buffers
+per flip and reported an aggregate 1,188 GPU ms/flip. The CPU waited
+138 times and 373 ms/flip across recorders. Waits per flip were 156 ms
+for compute descriptor preparation, 104 ms for DCC color resolve,
+93 ms for HTILE resolve, 14 ms for metadata fill, 3.2 ms for indirect
+arguments, 1.1 ms for initial descriptor validation, and 0.8 ms for
+draw image CPU writeback. Front ends recorded 286 label waits and
+11,422 aggregate ms/flip. Write watch recorded 11,401 faults/flip,
+16 ms/flip in snapshots, and 9.6 ms/flip recovering faults.
+
+The retained screenshot independently reproduced the posed player plus
+partial courtyard geometry seen late in the visibility experiment. The
+wall and stairway were dark. The reference also showed the floor,
+surrounding masonry, props, lit surfaces and fire. Several other figures
+were still in bind pose in the Metal frame.
+
+The final harness reported 24 flips in 65 seconds (0.369 flips/s).
+The last complete 60 seconds recorded 21 flips, 116 draw skips and
+142 dispatch skips. There were 104 unmapped image draw skips, one
+unmapped DCC texel draw skip, and zero unmapped image dispatch skips.
+There were zero image table span or `buffer_atomic_sub` refusals.
+Remaining dispatch skips included 63 mipmapped DCC storage clears without
+a verified full fill and 30 DCC clears needing register values.
+The final run averaged 2.00 flips/s before the attract movie, 2.60 in the
+attract movie, and 1.35 in the intro movie, using complete heartbeat
+intervals and the same splash-skip launch arguments as the baseline rerun.
