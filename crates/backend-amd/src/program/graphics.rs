@@ -681,6 +681,18 @@ mod tests {
         }
         assert!(validate(mip, allocation, 65536, layout).is_none());
         assert!(validate(mip, allocation, 10_682_368, RadvSampled2dLayout { level_count: 3, ..layout }).is_none());
+        assert!(validate(mip, allocation, 10_682_369, layout).is_none());
+        assert!(validate(mip, allocation, 10_682_368, RadvSampled2dLayout { dst_sel: 2, ..layout }).is_none());
+        for alignment in [32768, 98304] {
+            assert!(validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx11_5, &bytes(mip), &bytes(allocation), 10_682_368, alignment, layout).is_none());
+        }
+        assert!(validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx12, &bytes(mip), &bytes(allocation), 10_682_368, 65536, layout).is_none());
+        let mut bad = mip;
+        bad[3] ^= 1 << 25;
+        assert!(validate(bad, allocation, 10_682_368, layout).is_none());
+        let mut bad = mip;
+        bad[5] ^= 1 << 20;
+        assert!(validate(bad, allocation, 10_682_368, layout).is_none());
         // A different, non-title size and format exercise the computed fields.
         let layout = RadvSampled2dLayout { format: HostImageFormat::R32Float, width: 73, height: 19, levels: 4, base_level: 0, level_count: 4, dst_sel: 0x924 };
         let base = [0x01000400, 0x01630080, 0x00048012, 0x93b30204, 0, 0x00400000, 0, 0];
