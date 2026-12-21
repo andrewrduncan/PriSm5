@@ -841,6 +841,10 @@ impl Composite {
 }
 
 impl Backend for Composite {
+    fn gdeflate_decoder(&self) -> Option<gpu_backend::GDeflateDecode> {
+        self.vulkan.gdeflate_decoder()
+    }
+
     fn caps(&self) -> &Caps {
         &self.caps
     }

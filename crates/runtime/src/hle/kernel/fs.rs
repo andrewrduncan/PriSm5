@@ -624,27 +624,24 @@ pub fn read_archive_into(path: &str, a: &Archive, node: u32, buf: &mut [u8], off
     read_archive_into_apr(path, a, node, buf, off, false)
 }
 
-/// The GPU decoder is only eligible for whole GDeflate blocks in large
-/// APR reads. Plain reads and v1/zstd-only ranges use the original CPU path.
-fn archive_gpu_eligible(a: &Archive, node: u32, off: u64, len: usize) -> bool {
-    #[cfg(gpu_vulkan)]
-    if len >= 2 * 1024 * 1024 && crate::gpu::vk::gdeflate::enabled() {
-        if let Archive::Zar(zar) = a {
-            return zar.has_gdeflate_blocks(node, off, len);
-        }
+/// Only large APR reads with whole GDeflate blocks can use an accelerator.
+fn archive_gpu_read(a: &Archive, node: u32, off: u64, len: usize) -> Option<(&dsconfig::zar::ZarArchive, gpu_backend::GDeflateDecode)> {
+    if len < 2 * 1024 * 1024 {
+        return None;
     }
-    let _ = (a, node, off, len);
-    false
+    use gpu_backend::Backend as _;
+    let decode = crate::gpu::backend::on_backend!(b => b.gdeflate_decoder())?;
+    match a {
+        Archive::Zar(zar) if zar.has_gdeflate_blocks(node, off, len) => Some((zar, decode)),
+        _ => None,
+    }
 }
 
 /// APR read into private, initialized host storage. Both read-ahead and
 /// direct GPU reads use this choice. The guest pages are untouched here.
 pub fn read_archive_apr_host(a: &Archive, node: u32, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
-    #[cfg(gpu_vulkan)]
-    if archive_gpu_eligible(a, node, off, buf.len()) {
-        if let Archive::Zar(zar) = a {
-            return zar.read_at_with_gdeflate(node, off, buf, Some(&crate::gpu::vk::gdeflate::decode));
-        }
+    if let Some((zar, decode)) = archive_gpu_read(a, node, off, buf.len()) {
+        return zar.read_at_with_gdeflate(node, off, buf, Some(&decode));
     }
     a.read_at(node, off, buf)
 }
@@ -653,7 +650,7 @@ pub fn read_archive_apr_host(a: &Archive, node: u32, buf: &mut [u8], off: u64) -
 /// acquiring guest write guards: kernel-I/O retries must only retry the copy,
 /// never submit a second GPU batch. Limit scratch to one archive run.
 pub fn read_archive_into_apr(path: &str, a: &Archive, node: u32, buf: &mut [u8], off: u64, apr: bool) -> std::io::Result<usize> {
-    if apr && archive_gpu_eligible(a, node, off, buf.len()) {
+    if apr && archive_gpu_read(a, node, off, buf.len()).is_some() {
         let size = buf.len().min(16 << 20);
         let mut staged = Vec::new();
         if staged.try_reserve_exact(size).is_ok() {
