@@ -1810,7 +1810,7 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
                       * absent, and stores the destination in slot 3. */
                      unsigned slot = k;
                      if (in->isVOP3() && no == 2 && nd == 1 &&
-                         type_bytes(ai.def_types[0], wave_size) == 2 && k == 2 && p[1] == ']')
+                         ai.def_types[0].bytes() == 2 && k == 2 && p[1] == ']')
                         slot = 3;
                      in->valu().opsel[slot] = bit;
                   }
