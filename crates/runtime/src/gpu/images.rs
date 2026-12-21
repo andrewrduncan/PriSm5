@@ -5874,11 +5874,12 @@ fn gfx11_r32_float_mip_class(c: &super::vk::Ctx, key: ImageKey) -> bool {
 
 #[cfg(target_os = "linux")]
 fn gfx11_r32_float_mips_current(img: &Image) -> bool {
-    img.gpu_written && img.source.is_none() && !img.overwritten
+    img.gpu_written && img.source.is_none() && !img.overwritten && !img.unsequenced_write
         && img.layout.is_some() && img.gpu_parts.is_empty() && img.part_gens.is_empty()
         && img.block_gen == 0 && img.write_gen != 0
         && img.mip_gens.len() == img.key.levels as usize
         && img.mip_gens.iter().all(|&gen| gen != 0)
+        && img.mip_gens.iter().max() == Some(&img.write_gen)
         && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
         && img.mem.offset == 0 && img.mem.slab().is_none()
 }
@@ -19014,6 +19015,69 @@ mod export_lease_tests {
         let mut uncalibrated = t;
         uncalibrated.raw[3] ^= 1 << 20;
         assert_eq!(prepare_native_sample_why(&uncalibrated, Some(hal::ViewDim::D3)).err(), Some("sample volume guest descriptor class"));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn sampled_gfx11_r32_float_complete_mips() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        // Exercise two independent extents and both initial allocation orders.
+        for (i, (width, height, levels)) in [(73, 19, 4), (1280, 720, 9)].into_iter().enumerate() {
+            let mut t = Tsharp::decode(&[0; 8]);
+            t.base = crate::mem::GUEST_BASE + 0x0100_0000 + i as u64 * 0x0200_0000;
+            t.format = 22;
+            t.ty = 9;
+            t.width = width;
+            t.height = height;
+            t.depth = 1;
+            t.sw_mode = 27;
+            t.max_mip = levels - 1;
+            t.last_level = levels - 1;
+            t.dst_sel = 0x924;
+            let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+            let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+            crate::mem::MEM.lock().map(t.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "generic R32 float sample").unwrap();
+            unsafe { std::ptr::write_bytes(t.base as *mut u8, 0, span as usize); }
+            let key = Images::key_of(&t).unwrap();
+            for level in 0..levels {
+                with(|im| {
+                    if i == 0 && level == 0 {
+                        im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+                        im.reap(0, 0);
+                    }
+                    let mut mip = t;
+                    mip.base_level = level;
+                    mip.raw[3] = level << 12;
+                    let (_, image, _) = im.view_full(&mip, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+                    im.reap(0, 0);
+                    let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: level, levels: 1, base_layer: 0, layers: 1 };
+                    im.one_shot(|cmd| {
+                        let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                        hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([level as f32 + 1.0, 0.0, 0.0, 0.0]), &[range]);
+                        let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                    });
+                    im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+                });
+                if level + 1 < levels {
+                    assert!(prepare_native_sample(&t, None).is_none(), "incomplete mip chain");
+                }
+            }
+            let sample = prepare_native_sample_why(&t, None).unwrap();
+            let lease = unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.unwrap();
+            assert!(lease.sampled_backings[0].modifier.is_none());
+            unsafe { lease.cancel() }.unwrap();
+            for level in 0..levels {
+                let (_, raw) = with(|im| im.diagnostic_read(key, level, 0, false, false)).unwrap();
+                assert_eq!(raw.len(), ((width >> level).max(1) * (height >> level).max(1) * 4) as usize);
+                assert!(raw.chunks_exact(4).all(|pixel| pixel == (level as f32 + 1.0).to_le_bytes()));
+            }
+            let sample = prepare_native_sample_why(&t, None).unwrap();
+            with(|im| im.map.get_mut(&key).unwrap().mip_gens[0] = 0);
+            assert!(unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.is_none());
+        }
     }
 
     #[test]
