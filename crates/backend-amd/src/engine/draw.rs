@@ -281,7 +281,41 @@ fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) ->
             return Some(format!("{plane} target swizzle mode {sw} is not implemented on gfx11"));
         }
     }
+    if z & 3 != 0 || stencil & 1 != 0 {
+        let d = depth_regs(read);
+        let spans: Vec<(u64, u64)> = match d.footprints(None) {
+            Ok(r) => r.data.iter().chain(&r.metadata).map(|r| (r.start, r.end - r.start)).collect(),
+            // (HTILE needs its allocation geometry: the plane bases' pages, then.)
+            Err(_) => {
+                let mut bases = Vec::new();
+                if z & 3 != 0 {
+                    bases.extend(d.depth);
+                }
+                if stencil & 1 != 0 {
+                    bases.extend(d.stencil);
+                }
+                bases.into_iter().map(|b| (b, 4096)).collect()
+            }
+        };
+        if let Some((a, len)) = super::outside_vm(&spans, &live) {
+            return Some(format!("depth/stencil target {a:#x}+{len:#x} is outside the live GPU VM"));
+        }
+    }
     None
+}
+
+/// The guest's depth/stencil target (gfx10 registers) for MEM's footprint calculation.
+fn depth_regs(read: &dyn Fn(u32) -> u32) -> crate::native_images::attachments::DepthRegs {
+    let base = |lo: u32, hi: u32| u64::from(read(lo)) << 8 | u64::from(read(hi) & 255) << 40;
+    crate::native_images::attachments::DepthRegs {
+        depth: [base(0x28048, 0x28068), base(0x28050, 0x28070)],
+        stencil: [base(0x2804c, 0x2806c), base(0x28054, 0x28074)],
+        htile_base: base(0x28014, 0x28078),
+        z_info: read(0x28040),
+        stencil_info: read(0x28044),
+        size: read(0x2801c),
+        view: read(0x28008),
+    }
 }
 
 #[cfg(test)]
@@ -309,5 +343,10 @@ mod target_tests {
         // Depth in SW5 (4KB_S) is refused; in SW24 (64KB_Z_X) admitted.
         assert!(target_refusal(&regs(&[(0x28040, 3 | 5 << 4)]), all).unwrap().contains("depth"));
         assert_eq!(target_refusal(&regs(&[(0x28040, 3 | 24 << 4)]), all), None);
+        // A bound depth plane must be live: read and write bases (with their HI bytes) checked.
+        let depth = [(0x28040, 3 | 24 << 4), (0x28048, 0x0100_0000), (0x28050, 0x0100_0000), (0x28070, 1)];
+        let only_low = |a: u64, _: u64| a < 1 << 40;
+        assert!(target_refusal(&regs(&depth), only_low).unwrap().contains("0x10100000000"));
+        assert_eq!(target_refusal(&regs(&depth), all), None);
     }
 }
