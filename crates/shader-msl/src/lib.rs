@@ -1,6 +1,8 @@
 //! Compute shader translation for wave32 and wave64 Metal SIMD groups.
 use rdna::{Enc, Ext, Inst};
 mod image;
+mod graphics;
+pub use graphics::{Graphics, GraphicsMsl, translate_graphics};
 pub use image::ImageBinding;
 use std::fmt::{self, Write};
 

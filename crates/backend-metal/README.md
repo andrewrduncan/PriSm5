@@ -13,9 +13,10 @@ which its tests run.
 | `src/queue.rs` | a thread per guest queue running its work lists in order: GPU spans to a `Gpu`, the command processor's operations between them, waits on memory, completion items |
 | `src/cp.rs` | the command processor's own operations (RELEASE_MEM, WRITE_DATA, COPY_DATA, DMA_DATA, GDS, WAIT_REG_MEM), the Vulkan engine's rules |
 | `src/metal.rs` | the device, shared guest buffers, compute pipelines and command encoders (macOS) |
+| `src/metal/draw.rs` | NGG mesh and pixel pipelines, render pass recording, target transfers and graphics state |
 | `src/metal/image.rs` | CPU image/sampler descriptor resolution, resource-ID tables, linear views and private texture transfers |
 | `src/tiling.rs`, `src/swizzle_tables.rs` | gfx10 thin 2D layouts and Mesa addrlib swizzle patterns, copied from the runtime |
-| `tests/queues.rs` | work lists end to end: labels, items, cross-queue waits, data writes and RDNA compute conformance on the real device |
+| `tests/queues.rs` | work lists end to end: labels, items, cross-queue waits, data writes and RDNA compute conformance, image and raster oracles on the real device |
 | `legacy/` | the pre-restructuring code (against the Vulkan-shaped `gpu::hal`), not built: parts for present, MetalFX, formats, the argument buffer layout |
 
 ## State (2026-12-20)
@@ -77,9 +78,104 @@ detile/retile loops and synchronize each image dispatch; GPU layout copies
 and range-based staleness/writeback remain optimization work. No title
 compute captures have been replayed yet.
 
-The command processor's operations, tickets and waits run in queue order. Draws are
-counted but remain unrecorded. Next: graphics and present. Running a title needs the
-runtime to choose this backend (docs/design/mac-requests.md §1, §6).
+The command processor's operations, tickets and waits run in queue order. Running a
+title needs the runtime to choose this backend (docs/design/mac-requests.md §1, §6).
+
+## Graphics (step 5a)
+
+The recorder translates the merged ES/GS (NGG) program into a native Metal mesh
+function and the PS program into a native fragment function. Mesh threadgroups
+contain whole guest waves (32 or 64 lanes, up to 256 threads in a subgroup), with
+threadgroup LDS and a common-PC dispatcher for multiple waves. Triangle lists
+and strips support direct draws, including index offsets, 16/32-bit index loads
+through the region table, base vertex and instancing.
+
+Render passes load and store the guest targets. Linear color attachments use
+no-copy buffer texture views when the alignment permits. Other color layouts
+and D32F/D16 depth use private textures with CPU staging, including retile and
+writeback at pass completion. Metal does not allow buffer-backed depth
+textures, including for linear guest depth. The render area is the intersection
+of the attachment extents. Consecutive draws to the same physical attachments
+share an encoder until a target change, dispatch, CP operation or list end.
+Direct read-only image descriptors whose textures are linear views can also
+stay inside the pass. Memory-sourced image descriptors, private image uploads
+and shader image writes end the pass for synchronization. Image/target feedback
+and conflicting cross-stage image writes are refused.
+
+Render pipeline keys include program hashes (with exact program equality on
+collisions), export/interpolation specialization, attachment formats, blend
+registers and write masks. Depth test/write and comparison states are cached by
+DB_DEPTH_CONTROL. The encoder reuses the bound pipeline and depth state, uses
+register group identity for unchanged mesh/fragment SGPR bindings, and updates
+viewport, scissors, cull, winding, depth bias, clip mode and blend constant
+individually when their values change. Region residency and the region table
+are bound once per mapping version within the pass. Program bytes are still
+decoded and hashed per draw, and pipeline-relevant registers are read per draw.
+
+### Register sources
+
+These rules come from the read-only runtime and guest IR:
+
+| Source | Register rules |
+|---|---|
+| `runtime/src/gpu/shaders.rs` (`prepare_ngg`, `ngg_spec`, `ps_spec`, `ps_runs`) | ES_PGM_LO/HI for the fused NGG program, GS_RSRC2 and GS_USER_DATA (SGPR 8+), VGT_SHADER_STAGES_EN, PS_PGM_LO/HI and PS_RSRC2/USER_DATA, SPI_PS_IN_CONTROL, INPUT_ADDR, INPUT_CNTL and COL_FORMAT |
+| `runtime/src/gpu/exec/draw.rs` (`color_surface`, `depth_surface`, `scissor_of`, `window_transform`, `pos_xform`, `draw_inner`) | CB_COLORn_BASE/INFO/VIEW and ATTRIB2/3 size, depth bases and Z_INFO, primitive types 4 and 6, GE_CNTL subgroup count, target and shader masks, blend functions/factors, depth comparison/test/write, face/cull, viewport transforms, window offsets, scissors and polygon offset |
+| `runtime/src/gpu/images.rs` (`cb_host`, `cb_layout`, `comp_swap`) | color format, number type, component swaps and host write masks |
+| `runtime/src/gpu/cp.rs` (`direct_args`) and `guest-gpu/src/{ir,registers,worklist}.rs` | draw kind, 16/32-bit index type, index base/count, instance count, and the state version of each work node |
+| `rdna/src/translate/{mesh,alu,mem/inputs,mem/export,mem/interp}.rs` | merged wave inputs, GS_ALLOC_REQ M0 counts, packed primitive export, pixel VGPR layout, export and interpolation semantics. The new translator emits MSL directly from the decoder. |
+
+### GPU raster oracles
+
+`tests/queues.rs::mesh_triangle` runs 43 scenarios through real work lists.
+All supported cases compare every pixel against the expected triangle/strip
+coverage at pixel centers (.5, .5) with D3D top-left fill. Interpolation and
+blending allow one UNORM8 LSB for rasterizer rounding. Cases cover wave32 and
+wave64 mesh execution, multiple waves, LDS, explicit NGG allocation and
+primitive exports, flat/linear/perspective and mixed interpolation, raw
+barycentrics, indexed strips and index offsets, instances, screen/clip
+positions, depth ordering/writeback (D16, D32F and MRTZ), depth-only draws,
+blending, culling and winding, scissor, two and eight MRTs, different extents,
+integer targets, compressed exports, masks/load preservation, fragment
+position/face/coverage, quad derivatives, image load/sample, discard and tiled
+writeback before a following buffer dispatch. The boundary case covers
+attachment changes, dispatch and CP ordering. Rectangle lists, MSAA,
+tessellation, streamout and legacy VS are checked as counted skips.
+
+Run both crates with `MSL_REQUIRE_GPU=1 cargo test -p shader-msl -p backend-metal`.
+
+### Unsupported and known graphics gaps
+
+- Nontriangle topologies (including rectangles), tessellation, legacy VS,
+  streamout, MSAA and alpha-to-coverage, stencil surfaces/exports, primitive
+  restart, indirect and multi-draw packets, depth bounds/clear controls, and
+  polygon modes outside fill are refused by name in draw status.
+- Single-slice, single-level uncompressed CB targets are supported for
+  R/RG/RGBA 32-bit uint/sint/float, R/RG/RGBA 8/16-bit UNORM and 16-bit float.
+  RGB32 image loading is supported by the image oracle, but the runtime CB
+  format table supplies no RGB32 color target. DCC/CMASK/HTILE, array/mip
+  views, separate depth read/write bases, and reordered-alpha or
+  constant-color blending with software component permutations remain
+  unsupported. Metal format or pipeline compilation errors are counted.
+- Wave64 fragment shaders that need wave-wide lane exchange or mask-dependent
+  scalar flow are unsupported. The supported subset is straight-line
+  lane-local execution. Graphics scratch, full custom/16-bit per-vertex
+  interpolation, additional position exports (clip/cull distances), and
+  unsupported MIMG/opcode subsets are refused.
+- The point-list NGG reference in the runtime gives the merged wave counts
+  and vertex/instance VGPR rules. Triangle subgroup partitioning and the
+  packed initial primitive VGPRs have synthetic raster coverage and still
+  need validation against title captures. Mesh allocations above the declared
+  output capacity produce no primitives on the GPU, with no per-draw
+  diagnostic readback yet.
+- Early depth-test side effects, draw-time buffer/attachment aliasing within
+  one pass, and the full hardware viewport/clamp and two-sided bias behavior
+  remain unverified. The active-render lock currently serializes render spans across queues so
+  make_current can wait for their writebacks. Private target transfers eagerly synchronize at encoder
+  completion; render passes with CPU descriptor reads or graphics image
+  staging may split even with the same targets. No title frames have been
+  replayed yet.
+- Cached submissions, GPU-side CP ordering, parallel recording and ahead-of-time
+  pipeline archives remain later design steps. Present with MetalFX is next.
 
 ## The legacy code: where it came from (runtime/src/...)
 

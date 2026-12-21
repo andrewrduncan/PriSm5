@@ -1,4 +1,4 @@
-# RDNA compute to Metal
+# RDNA shaders to Metal
 
 A plain Rust gfx10-to-MSL translator using the shared RDNA decoder. A wave32
 uses one Metal SIMD group. A wave64 uses two SIMD groups of 32 in the same
@@ -78,6 +78,60 @@ Set `MSL_REQUIRE_GPU=1` to require a Metal device even in a sandbox or headless
 environment. Without a device, the harness still enumerates and translates
 all cases, reporting translated cases as unrun. `MSL_DUMP_DIR` can point at
 an existing directory to inspect emitted Metal source.
+
+## Graphics ABI
+
+`translate_graphics(gs, ps, &Graphics)` returns the source and independent
+mesh/fragment image binding lists. It uses the same RDNA instruction emitter,
+region table and descriptor provenance as compute, generating native Metal
+mesh and fragment entry points rather than SPIR-V.
+
+| Binding | Mesh | Fragment |
+| --- | --- | --- |
+| 2 | GS user SGPRs copied starting at s8 | PS user SGPRs starting at s0 |
+| 3 | Region table | Region table |
+| 5 | Optional mesh image table | Optional fragment image table |
+| 6 | Draw count, subgroup size, topology, index byte size, index guest address, base vertex | Unused |
+
+The mesh entry launches whole guest wave32/wave64 groups, up to 256
+threads. It initializes the merged wave counts in s2/s3 and the vertex and
+instance inputs in v5/v8. Index loads resolve through the region table.
+LDS and cross-half wave64 operations use threadgroup memory. The generated
+entry collects position/parameter exports and packed primitive indices,
+uses GS_ALLOC_REQ's M0 counts when present, and writes native mesh outputs.
+Programs without a primitive export assemble the triangle list/strip from
+the draw's input lanes.
+
+The fragment entry lays out its VGPRs from SPI_PS_INPUT_ADDR and enables
+values according to SPI_PS_INPUT_ENA. For the usual VINTRP p1/p2 pair, the
+host rasterizer interpolates the attribute using the input's PARAM/default
+and flat mode from SPI_PS_INPUT_CNTL and the linear/perspective barycentric
+source of the VINTRP. Attributes used in both modes get two varyings.
+When both sets of raw barycentrics are requested, the mesh carries the
+three clip-space W values per primitive and the fragment derives linear
+weights from the native perspective weights. Position, front-facing,
+single-sample ancillary/coverage values and valid-mask discard are lowered
+to their fragment counterparts. DPP quad permutations use quad shuffles.
+Color exports support float, integer and compressed FP16/UNORM16/SNORM16/
+UINT16/SINT16 outputs and CB component permutations. MRTZ supports depth.
+Fragment implicit-LOD sampling uses coordinate derivatives.
+A draw with no active pixel program uses an empty native fragment function.
+
+The mesh supports the shared compute instruction subset except scratch and
+unsupported graphics exports. General wave64 fragment execution is not yet
+implemented. Straight-line lane-local wave64 pixel programs can run as
+independent SIMD groups; wave-wide observations and mask-dependent scalar
+control flow are refused. Custom per-vertex interpolation, pull-model and
+line-stipple inputs, clip/cull exports, and the unsupported compute/image
+instructions remain out of scope. Oversized runtime mesh allocations emit
+no primitives. The triangle NGG input packing needs title capture validation.
+
+The backend's 43 real-GPU raster scenarios cover native mesh/fragment
+translation, including both wave widths for lane-local cases, multiple
+waves, LDS, explicit primitive export, interpolation, barycentrics,
+quad derivatives, MRT/MRTZ, discard and texture sampling.
+See backend-metal's README for the register sources and remaining
+graphics coverage.
 
 ## Current results (2026-12-20)
 

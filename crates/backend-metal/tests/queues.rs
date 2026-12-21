@@ -837,3 +837,824 @@ fn gfx10_layout_addresses() {
     assert_eq!(rgb.offset(0, 0, 22, 2), 512 + 2 * 512 + 22 * 12);
     assert_eq!(rgb.offset(1, 0, 10, 0), 10 * 12);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mesh_triangle() {
+    for scenario in [
+        "solid",
+        "wave64",
+        "ps_wave64",
+        "subgroup",
+        "lds",
+        "screen",
+        "explicit",
+        "linear",
+        "perspective",
+        "mixed",
+        "mixed_same",
+        "bary",
+        "flat",
+        "strip16",
+        "strip32",
+        "offset16",
+        "instances",
+        "scissor",
+        "cull",
+        "cull_flip",
+        "mrt",
+        "mrt_extent",
+        "mrt8",
+        "uint_target",
+        "blend",
+        "depth",
+        "depth16",
+        "depth_only",
+        "mrtz",
+        "tiled",
+        "image",
+        "sample",
+        "kill",
+        "position",
+        "derivative",
+        "compressed",
+        "mask",
+        "boundary",
+        "unsupported_rect",
+        "unsupported_msaa",
+        "unsupported_tess",
+        "unsupported_streamout",
+        "unsupported_legacy",
+    ] {
+        draw_scenario(scenario);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn draw_scenario(scenario: &str) {
+    use guest_gpu::{
+        ir::{Draw, State},
+        registers::Bank,
+    };
+    use rdna::asm::{Asm, Src::*};
+    let size = 256 * 1024;
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(ptr, libc::MAP_FAILED);
+    let base = ptr as u64;
+    let backend = MetalBackend::open(Arc::new(Host(base..base + size as u64))).expect("Metal GPU");
+    let mapping = MapEvent {
+        range: GuestRange {
+            start: base,
+            size: size as u64,
+        },
+        generation: 1,
+        seq: 1,
+        kind: MappingKind::Flexible,
+        protection: 3,
+        memory_type: 0,
+        physical: 0,
+        section_offset: 0,
+        backing: None,
+        name: "mesh triangle",
+    };
+    backend.mapped(&mapping);
+    let interpolation = matches!(
+        scenario,
+        "linear" | "perspective" | "mixed" | "mixed_same" | "flat"
+    );
+    let strip = matches!(scenario, "strip16" | "strip32" | "offset16");
+    let mut gs = Asm::new();
+    // Vertex ID selects a float4 from a guest buffer.
+    gs.mubuf("buffer_load_dwordx4", 10, 5, 8, I(0), 0, false, true);
+    gs.sopp("s_waitcnt", 0);
+    if scenario == "lds" {
+        gs.vop2("v_lshlrev_b32", 16, I(2), 5);
+        gs.ds("ds_write_b32", 0, 16, 10, 0, 0);
+        gs.sopp("s_waitcnt", 0);
+        gs.sopp("s_barrier", 0);
+        gs.vop2("v_xor_b32", 17, I(1), 5);
+        gs.vop2("v_min_u32", 17, I(2), 17);
+        gs.vop2("v_lshlrev_b32", 17, I(2), 17);
+        gs.ds("ds_read_b32", 10, 17, 0, 0, 0);
+        gs.sopp("s_waitcnt", 0);
+    }
+    if scenario == "instances" {
+        gs.vop1("v_cvt_f32_u32", 15, V(8));
+        gs.vop2("v_add_f32", 10, V(15), 10);
+    }
+    if scenario == "explicit" {
+        gs.sop1("s_mov_b32", 124, L(0x1003));
+        gs.sopp("s_sendmsg", 9);
+        gs.raw(&[0xf8000941, 0]);
+    }
+    if interpolation {
+        gs.vop1("v_cvt_f32_u32", 14, V(5));
+        gs.vop2("v_mul_f32", 14, L(0.5f32.to_bits()), 14);
+        gs.raw(&[0xf800020f, 0x0e0e0e0e]);
+    }
+    gs.raw(&[0xf80008cf, 0x0d0c0b0a]);
+    gs.end();
+    let gs = gs.words();
+    let mut ps = Asm::new();
+    if matches!(scenario, "position" | "derivative") {
+        ps.vop1("v_mov_b32", 16, V(0));
+        if scenario == "position" {
+            for k in 1..4 {
+                ps.vop1("v_mov_b32", 16 + k, V(k));
+            }
+        } else {
+            // Quad permutation (1,0,3,2) exchanges the horizontal neighbors.
+            ps.vop1("v_mov_b32", 17, Code(250));
+            ps.raw(&[0xff04b100]);
+            ps.vop2("v_sub_f32", 16, V(16), 17);
+            ps.vop2("v_and_b32", 16, L(0x7fffffff), 16);
+        }
+    }
+    if scenario == "bary" {
+        ps.vop1("v_mov_b32", 16, V(0));
+        ps.vop1("v_mov_b32", 17, V(2));
+    }
+    if interpolation {
+        ps.raw(&[0xc8100000, 0xc8110001]);
+        ps.vop1("v_mov_b32", 0, V(4));
+        if scenario == "mixed" {
+            ps.raw(&[0xc8140402, 0xc8150403]);
+        } else if scenario == "mixed_same" {
+            ps.raw(&[0xc8140002, 0xc8150003]);
+        }
+    } else {
+        ps.vop1("v_mov_b32", 0, S(0));
+    }
+    ps.vop1(
+        "v_mov_b32",
+        1,
+        if matches!(scenario, "mixed" | "mixed_same") {
+            V(5)
+        } else {
+            S(1)
+        },
+    );
+    ps.vop1("v_mov_b32", 2, S(2));
+    ps.vop1("v_mov_b32", 3, S(3));
+    if matches!(scenario, "image" | "sample") {
+        ps.vop1("v_mov_b32", 1, I(0));
+        ps.vop1("v_mov_b32", 2, I(0));
+        let op = if scenario == "sample" { 0x20 } else { 0 };
+        ps.raw(&[0xf0000f08 | (op << 18), (2 << 21) | 0x0501]);
+        ps.sopp("s_waitcnt", 0);
+        for k in 0..4 {
+            ps.vop1("v_mov_b32", k, V(5 + k));
+        }
+    }
+    if scenario == "position" {
+        ps.vop2("v_mul_f32", 0, L((1.0f32 / 64.).to_bits()), 16);
+        ps.vop1("v_mov_b32", 1, V(17));
+        ps.vop1("v_mov_b32", 2, V(18));
+        ps.vop1("v_cvt_f32_u32", 3, V(19));
+    }
+    if scenario == "derivative" {
+        ps.vop1("v_mov_b32", 0, V(16));
+    }
+    if scenario == "kill" {
+        ps.sop1("s_mov_b32", 126, I(0));
+    }
+    if scenario == "bary" {
+        ps.vop1("v_mov_b32", 0, V(16));
+        ps.vop1("v_mov_b32", 1, V(17));
+    }
+    if scenario == "mrtz" {
+        ps.vop1("v_mov_b32", 5, L(0.25f32.to_bits()));
+        ps.raw(&[0xf8000081, 5]);
+    }
+    if matches!(scenario, "mrt" | "mrt_extent") {
+        ps.raw(&[0xf800001f, 0x03020001]);
+    }
+    if scenario == "mrt8" {
+        for target in 1..8 {
+            ps.raw(&[0xf800000f | (target << 4), 0x03020100]);
+        }
+    }
+    if scenario == "compressed" {
+        ps.vop1("v_mov_b32", 0, L(0x00003c00));
+        ps.vop1("v_mov_b32", 1, L(0x3c000000));
+        ps.raw(&[0xf8001c0f, 0x00000100]);
+    } else {
+        ps.raw(&[0xf800180f, 0x03020100]);
+    }
+    ps.end();
+    let ps = ps.words();
+    let mut verts = [
+        [-0.5f32, 0.5, 0.5, 1.],
+        [0.5, 0.5, 0.5, 1.],
+        [-0.5, -0.5, 0.5, 1.],
+        [0.5, -0.5, 0.5, 1.],
+    ];
+    if matches!(scenario, "perspective" | "mixed" | "mixed_same" | "bary") {
+        for v in &mut verts[1] {
+            *v *= 2.;
+        }
+    }
+    if scenario == "instances" {
+        for v in &mut verts {
+            v[0] -= 0.5;
+        }
+    }
+    if scenario == "lds" {
+        verts[0][0] = 0.5;
+        verts[1][0] = -0.5;
+    }
+    if scenario == "screen" {
+        for v in &mut verts {
+            v[0] = 32. + 32. * v[0];
+            v[1] = 32. - 32. * v[1];
+        }
+    }
+    if strip {
+        verts.swap(0, 3);
+        verts.swap(1, 2);
+    }
+    let vertex_count = if scenario == "subgroup" {
+        96
+    } else if scenario == "wave64" {
+        63
+    } else if strip {
+        4
+    } else {
+        3
+    };
+    let vertex_address = base + 8192;
+    let mut vertex_data = vec![[0.0f32, 0., 0.5, 1.]; vertex_count as usize];
+    if matches!(scenario, "subgroup" | "wave64") {
+        vertex_data[vertex_count as usize - 3..].copy_from_slice(&verts[..3]);
+    } else {
+        vertex_data.copy_from_slice(&verts[..vertex_count as usize]);
+    }
+    let target = base + 16384;
+    let target2 = base + 32768;
+    let depth = base + 65536;
+    let index = base + 1024;
+    let image = base + 81920;
+    unsafe {
+        std::ptr::copy_nonoverlapping(gs.as_ptr(), base as *mut u32, gs.len());
+        std::ptr::copy_nonoverlapping(ps.as_ptr(), (base + 256) as *mut u32, ps.len());
+        std::ptr::copy_nonoverlapping(
+            vertex_data.as_ptr().cast::<f32>(),
+            vertex_address as *mut f32,
+            vertex_data.len() * 4,
+        );
+        if scenario == "strip16" {
+            std::ptr::copy_nonoverlapping([3u16, 2, 1, 0].as_ptr(), index as *mut u16, 4);
+        } else if scenario == "offset16" {
+            std::ptr::copy_nonoverlapping([65535u16, 3, 2, 1, 0].as_ptr(), index as *mut u16, 5);
+        } else {
+            std::ptr::copy_nonoverlapping([3u32, 2, 1, 0].as_ptr(), index as *mut u32, 4);
+        }
+        if matches!(scenario, "depth" | "depth_only" | "mrtz") {
+            std::slice::from_raw_parts_mut(depth as *mut f32, 64 * 64).fill(1.0);
+        }
+        if scenario == "depth16" {
+            std::slice::from_raw_parts_mut(depth as *mut u16, 128 * 64).fill(u16::MAX);
+        }
+        if matches!(scenario, "image" | "sample") {
+            (image as *mut u32).write(0xff0000ff);
+        }
+        if scenario == "mask" {
+            std::slice::from_raw_parts_mut(target as *mut u32, 64 * 64).fill(0x11223344);
+        }
+    }
+    let mut b = Builder::new(SIZES[0], SIZES[1], SIZES[2], &[]);
+    fn set(b: &mut Builder, bank: Bank, first: u32, words: &[u32]) {
+        b.push(
+            node(Op::State(State::Set {
+                bank,
+                first,
+                values: Body {
+                    first: 0,
+                    count: words.len() as u32,
+                },
+            })),
+            &|i| words[i as usize],
+        )
+        .unwrap();
+    }
+    fn c(b: &mut Builder, addr: u32, val: u32) {
+        set(b, Bank::Context, (addr - 0x28000) / 4, &[val]);
+    }
+    set(
+        &mut b,
+        Bank::Shader,
+        0xc8,
+        &[(base >> 8) as u32, (base >> 40) as u32],
+    );
+    set(
+        &mut b,
+        Bank::Shader,
+        8,
+        &[((base + 256) >> 8) as u32, (base >> 40) as u32],
+    );
+    set(
+        &mut b,
+        Bank::Shader,
+        0x8b,
+        &[8 | if scenario == "lds" { 1 << 19 } else { 0 }],
+    );
+    set(
+        &mut b,
+        Bank::Shader,
+        0x8c,
+        &[
+            vertex_address as u32,
+            ((vertex_address >> 32) as u32) & 65535 | (16 << 16),
+            vertex_count,
+            rdna::conformance::raw_buffer(vertex_address, vertex_count * 16)[3] & !(3 << 28),
+        ],
+    );
+    set(&mut b, Bank::Shader, 0xb, &[8]);
+    let color = if scenario == "blend" {
+        [1.0f32, 0., 0., 0.5]
+    } else {
+        [1.0f32, 0., 0., 1.]
+    };
+    set(&mut b, Bank::Shader, 0xc, &color.map(f32::to_bits));
+    if matches!(scenario, "image" | "sample") {
+        set(&mut b, Bank::Shader, 0xb, &[24]);
+        set(
+            &mut b,
+            Bank::Shader,
+            0xc,
+            &[
+                (image >> 8) as u32,
+                ((image >> 40) as u32) | (56 << 20),
+                0,
+                (9 << 28) | 0xfac,
+                0,
+                0,
+                0,
+                0,
+                2 | (2 << 3),
+                0xfff000,
+                0,
+                0,
+            ],
+        );
+    }
+    c(
+        &mut b,
+        0x28b54,
+        (if scenario == "wave64" { 0 } else { 1 << 22 })
+            | (if scenario == "unsupported_legacy" {
+                0
+            } else {
+                1 << 13
+            })
+            | if scenario == "unsupported_tess" { 1 } else { 0 },
+    );
+    if scenario == "unsupported_msaa" {
+        c(&mut b, 0x28be0, 1);
+    }
+    if scenario == "unsupported_streamout" {
+        c(&mut b, 0x28b94, 1);
+    }
+    c(
+        &mut b,
+        0x286d8,
+        (if scenario == "ps_wave64" { 0 } else { 1 << 15 })
+            | if scenario == "mixed" {
+                2
+            } else {
+                u32::from(interpolation)
+            },
+    );
+    if interpolation || scenario == "bary" {
+        c(
+            &mut b,
+            0x286d0,
+            if scenario == "linear" {
+                1 << 5
+            } else if matches!(scenario, "mixed" | "mixed_same" | "bary") {
+                (1 << 5) | (1 << 1)
+            } else {
+                1 << 1
+            },
+        );
+        c(
+            &mut b,
+            0x286cc,
+            if scenario == "linear" {
+                1 << 5
+            } else if matches!(scenario, "mixed" | "mixed_same" | "bary") {
+                (1 << 5) | (1 << 1)
+            } else {
+                1 << 1
+            },
+        );
+        c(
+            &mut b,
+            0x28644,
+            if scenario == "flat" { 1 << 10 } else { 0 },
+        );
+        if scenario == "mixed" {
+            c(&mut b, 0x28648, 0);
+        }
+    }
+    if matches!(scenario, "position" | "derivative") {
+        let mask = if scenario == "position" {
+            (1 << 8) | (1 << 12) | (1 << 13) | (1 << 14)
+        } else {
+            1 << 8
+        };
+        c(&mut b, 0x286d0, mask);
+        c(&mut b, 0x286cc, mask);
+        c(&mut b, 0x28814, 4);
+    }
+    c(
+        &mut b,
+        0x28714,
+        if matches!(scenario, "mrt" | "mrt_extent") {
+            0x99
+        } else if scenario == "mrt8" {
+            0x99999999
+        } else if scenario == "compressed" {
+            4
+        } else {
+            9
+        },
+    );
+    c(
+        &mut b,
+        0x28238,
+        if matches!(scenario, "mrt" | "mrt_extent") {
+            255
+        } else if scenario == "mrt8" {
+            u32::MAX
+        } else if scenario == "depth_only" {
+            0
+        } else if scenario == "mask" {
+            1
+        } else {
+            15
+        },
+    );
+    c(
+        &mut b,
+        0x2823c,
+        if matches!(scenario, "mrt" | "mrt_extent") {
+            255
+        } else if scenario == "mrt8" {
+            u32::MAX
+        } else if scenario == "depth_only" {
+            0
+        } else {
+            15
+        },
+    );
+    let target_count = if scenario == "mrt8" {
+        8
+    } else if matches!(scenario, "mrt" | "mrt_extent") {
+        2
+    } else {
+        1
+    };
+    for i in 0..target_count {
+        let t = target + u64::from(i) * 16384;
+        c(&mut b, 0x28c60 + 0x3c * i, (t >> 8) as u32);
+        c(&mut b, 0x28e40 + 4 * i, (t >> 40) as u32);
+        c(
+            &mut b,
+            0x28c70 + 0x3c * i,
+            if scenario == "uint_target" {
+                (4 << 2) | (4 << 8)
+            } else {
+                10 << 2
+            },
+        );
+        c(
+            &mut b,
+            0x28ec0 + 4 * i,
+            63 << 14
+                | if i == 1 && scenario == "mrt_extent" {
+                    31
+                } else {
+                    63
+                },
+        );
+        c(
+            &mut b,
+            0x28ee0 + 4 * i,
+            (1 << 24)
+                | if matches!(scenario, "tiled" | "boundary") {
+                    9 << 14
+                } else {
+                    0
+                },
+        );
+    }
+    c(
+        &mut b,
+        0x28818,
+        if scenario == "screen" { 0x130 } else { 0x3f },
+    );
+    c(&mut b, 0x28810, 1 << 19);
+    for (r, v) in [
+        (0x2843c, 32.0f32),
+        (0x28440, 32.),
+        (0x28444, -32.),
+        (0x28448, 32.),
+        (0x2844c, 1.),
+        (0x28450, 0.),
+    ] {
+        c(&mut b, r, v.to_bits());
+    }
+    if scenario == "scissor" {
+        c(&mut b, 0x28030, 24 | 20 << 16);
+        c(&mut b, 0x28034, 40 | 40 << 16);
+    }
+    if scenario == "cull" {
+        c(&mut b, 0x28814, 2);
+    }
+    if scenario == "cull_flip" {
+        c(&mut b, 0x28814, 6);
+    }
+    if scenario == "blend" {
+        c(&mut b, 0x28780, (1 << 30) | 4 | (5 << 8));
+    }
+    if matches!(scenario, "depth" | "depth16" | "depth_only" | "mrtz") {
+        c(&mut b, 0x28040, if scenario == "depth16" { 1 } else { 3 });
+        if scenario == "mrtz" {
+            c(&mut b, 0x28710, 1);
+            c(&mut b, 0x2880c, 1);
+        }
+        c(&mut b, 0x28048, (depth >> 8) as u32);
+        c(&mut b, 0x28068, (depth >> 40) as u32);
+        c(&mut b, 0x28050, (depth >> 8) as u32);
+        c(&mut b, 0x28070, (depth >> 40) as u32);
+        c(&mut b, 0x2801c, 63 | 63 << 16);
+        c(&mut b, 0x28800, 6 | (1 << 4));
+    }
+    set(
+        &mut b,
+        Bank::Uconfig,
+        0x242,
+        &[if strip {
+            6
+        } else if scenario == "unsupported_rect" {
+            17
+        } else {
+            4
+        }],
+    );
+    if scenario == "subgroup" {
+        set(&mut b, Bank::Uconfig, 0x25b, &[96]);
+    }
+    if scenario == "instances" {
+        b.push(node(Op::State(State::Instances(2))), &|_| 0)
+            .unwrap();
+    }
+    let draw = if strip {
+        b.push(
+            node(Op::State(State::IndexType(u32::from(
+                scenario == "strip32",
+            )))),
+            &|_| 0,
+        )
+        .unwrap();
+        if scenario == "offset16" {
+            b.push(node(Op::State(State::IndexBase(index))), &|_| 0)
+                .unwrap();
+            b.push(node(Op::State(State::IndexCount(5))), &|_| 0)
+                .unwrap();
+            Draw::IndexOffset { count: 4, first: 1 }
+        } else {
+            Draw::Indexed {
+                count: 4,
+                address: index,
+            }
+        }
+    } else {
+        Draw::Auto {
+            count: vertex_count,
+        }
+    };
+    b.push(node(Op::Draw(draw)), &|_| 0).unwrap();
+    if matches!(scenario, "blend" | "depth" | "depth16" | "mrtz") {
+        set(
+            &mut b,
+            Bank::Shader,
+            0xc,
+            &[0, 1.0f32.to_bits(), 0, color[3].to_bits()],
+        );
+        b.push(node(Op::Draw(draw)), &|_| 0).unwrap();
+    }
+    if matches!(scenario, "image" | "sample") {
+        b.push(node(Op::Draw(draw)), &|_| 0).unwrap();
+    }
+    if scenario == "boundary" {
+        let mut cs = Asm::new();
+        cs.mubuf("buffer_load_dword", 1, 0, 0, I(0), 0, true, false);
+        cs.sopp("s_waitcnt", 0);
+        cs.mubuf("buffer_store_dword", 1, 0, 4, I(0), 0, true, false);
+        cs.end();
+        let code = cs.words();
+        let read = target
+            + tiling::layout(9, 2, 64, 64, 1)
+                .unwrap()
+                .offset(0, 0, 20, 20);
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), (base + 2048) as *mut u32, code.len());
+        }
+        set(&mut b, Bank::Shader, (0xb81c - 0xb000) / 4, &[1, 1, 1]);
+        set(
+            &mut b,
+            Bank::Shader,
+            (0xb830 - 0xb000) / 4,
+            &[((base + 2048) >> 8) as u32, (base >> 40) as u32],
+        );
+        set(&mut b, Bank::Shader, (0xb84c - 0xb000) / 4, &[16]);
+        let mut user = rdna::conformance::raw_buffer(read, 4).to_vec();
+        user.extend(rdna::conformance::raw_buffer(base + 4096, 4));
+        set(&mut b, Bank::Shader, (0xb900 - 0xb000) / 4, &user);
+        b.push(
+            node(Op::Dispatch(Dispatch::Direct {
+                groups: [1, 1, 1],
+                initiator: 0x8001,
+            })),
+            &|_| 0,
+        )
+        .unwrap();
+        c(&mut b, 0x28c60, (target2 >> 8) as u32);
+        c(&mut b, 0x28ee0, 1 << 24);
+        set(
+            &mut b,
+            Bank::Shader,
+            0xc,
+            &[0, 1.0f32.to_bits(), 0, 1.0f32.to_bits()],
+        );
+        b.push(node(Op::Draw(draw)), &|_| 0).unwrap();
+        // A change of attachments ends the pass even without intervening dispatch or CP work.
+        c(&mut b, 0x28c60, (target >> 8) as u32);
+        c(&mut b, 0x28ee0, (1 << 24) | (9 << 14));
+        set(
+            &mut b,
+            Bank::Shader,
+            0xc,
+            &[1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()],
+        );
+        b.push(node(Op::Draw(draw)), &|_| 0).unwrap();
+        b.push(label(base + 4100, 1), &|_| 0).unwrap();
+        b.push(node(Op::Draw(draw)), &|_| 0).unwrap();
+    }
+    let ticket = backend.submit(QueueId(0), b.take(None).0);
+    assert_eq!(
+        backend.wait(ticket, Duration::from_secs(60)),
+        WaitResult::Complete
+    );
+    let mut status = String::new();
+    backend.status(&mut status);
+    eprintln!("{scenario}: {status}");
+    if scenario.starts_with("unsupported_") {
+        let reason = match scenario {
+            "unsupported_rect" => "rectangle list",
+            "unsupported_msaa" => "MSAA",
+            "unsupported_tess" => "tessellation",
+            "unsupported_streamout" => "streamout",
+            "unsupported_legacy" => "legacy non-NGG",
+            _ => unreachable!(),
+        };
+        assert!(
+            status.contains("1 skipped draws") && status.contains(reason),
+            "{status}"
+        );
+        backend.shut_down();
+        unsafe {
+            libc::munmap(ptr, size);
+        }
+        return;
+    }
+    assert!(status.contains("skipped {}"), "{scenario}: {status}");
+    if scenario == "boundary" {
+        assert!(status.contains("4 render passes"), "{scenario}: {status}");
+        assert_eq!(unsafe { *((base + 4096) as *const u32) }, 0xff0000ff);
+        assert_eq!(unsafe { *((base + 4100) as *const u32) }, 1);
+    } else {
+        assert!(status.contains("1 render passes"), "{scenario}: {status}");
+    }
+    let pixels = unsafe { std::slice::from_raw_parts(target as *const u32, 64 * 64) };
+    let layout = tiling::layout(
+        if matches!(scenario, "tiled" | "boundary") {
+            9
+        } else {
+            0
+        },
+        2,
+        64,
+        64,
+        1,
+    )
+    .unwrap();
+    // Pixel centers and D3D top-left rule: top/left inclusive, diagonal exclusive.
+    // Interpolated unorm channel values allow one LSB for rasterizer precision.
+    for y in 0..64 {
+        for x in 0..64 {
+            let inside = if strip {
+                x >= 16 && x < 48 && y >= 16 && y < 48
+            } else if scenario == "instances" {
+                y >= 16 && ((x < 32 && x + y < 47) || (x >= 32 && x + y < 79))
+            } else {
+                x >= 16 && y >= 16 && x + y < 63
+            };
+            let inside = inside
+                && scenario != "cull"
+                && scenario != "kill"
+                && (scenario != "mrt_extent" || y < 32)
+                && (scenario != "scissor" || (x >= 24 && x < 40 && y >= 20 && y < 40));
+            let expected = if scenario == "mask" {
+                if inside { 0x112233ff } else { 0x11223344 }
+            } else if !inside || scenario == "depth_only" {
+                0
+            } else if scenario == "blend" {
+                0x60008040
+            } else if scenario == "uint_target" {
+                1.0f32.to_bits()
+            } else if scenario == "position" {
+                0xff00ff00 | (((x as f32 + 0.5) / 64. * 255.).round() as u32)
+            } else if scenario == "bary" {
+                let i = (x as f32 + 0.5 - 16.) / 32.;
+                0xff000000
+                    | ((i * 0.5 / (1. - i * 0.5) * 255.).round() as u32)
+                    | ((i * 255.).round() as u32) << 8
+            } else if interpolation {
+                let i = (x as f32 + 0.5 - 16.) / 32.;
+                let j = (y as f32 + 0.5 - 16.) / 32.;
+                let value = match scenario {
+                    "flat" => 0.,
+                    "linear" => i * 0.5 + j,
+                    "perspective" | "mixed" | "mixed_same" => (i * 0.25 + j) / (1. - i * 0.5),
+                    _ => unreachable!(),
+                };
+                0xff000000
+                    | (value * 255.).round() as u32
+                    | if matches!(scenario, "mixed" | "mixed_same") {
+                        (((i * 0.5 + j) * 255.).round() as u32) << 8
+                    } else {
+                        0
+                    }
+            } else {
+                0xff0000ff
+            };
+            let got = pixels[(layout.offset(0, 0, x as u32, y as u32) / 4) as usize];
+            if interpolation || matches!(scenario, "blend" | "bary" | "position") {
+                for shift in [0, 8, 16, 24] {
+                    assert!(
+                        ((got >> shift & 255) as i32 - (expected >> shift & 255) as i32).abs() <= 1,
+                        "{scenario} ({x},{y}): {got:#x} != {expected:#x}"
+                    );
+                }
+            } else {
+                assert_eq!(got, expected, "{scenario} pixel ({x},{y})");
+            }
+            if matches!(scenario, "depth" | "depth_only" | "mrtz") {
+                let z = unsafe { *((depth as *const f32).add(y * 64 + x)) };
+                assert_eq!(
+                    z,
+                    if inside {
+                        if scenario == "mrtz" { 0.25 } else { 0.5 }
+                    } else {
+                        1.
+                    },
+                    "depth ({x},{y})"
+                );
+            }
+            if scenario == "depth16" {
+                let z = unsafe { *((depth as *const u16).add(y * 128 + x)) };
+                assert_eq!(
+                    z,
+                    if inside { 32768 } else { u16::MAX },
+                    "depth16 ({x},{y})"
+                );
+            }
+            if scenario == "mrt8" {
+                for i in 1..8 {
+                    let got = unsafe { *((target + i * 16384) as *const u32).add(y * 64 + x) };
+                    assert_eq!(got, expected, "MRT slot {i} ({x},{y})");
+                }
+            }
+            if matches!(scenario, "mrt" | "mrt_extent" | "boundary") {
+                let second = unsafe { *((target2 as *const u32).add(y * 64 + x)) };
+                assert_eq!(second, if inside { 0xff00ff00 } else { 0 }, "MRT ({x},{y})");
+            }
+        }
+    }
+    backend.shut_down();
+    unsafe {
+        libc::munmap(ptr, size);
+    }
+}

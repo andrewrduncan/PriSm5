@@ -1,0 +1,1156 @@
+//! Native render passes and mesh pipeline recording.
+use super::*;
+use crate::tiling;
+use guest_gpu::ir::Draw;
+use image::CopyImage;
+use shader_msl::Graphics;
+use std::{
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
+
+type RenderPipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
+type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
+type DepthState = Retained<ProtocolObject<dyn MTLDepthStencilState>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Target {
+    address: u64,
+    width: u32,
+    height: u32,
+    swizzle: u32,
+    format: MTLPixelFormat,
+    bytes: u32,
+    class: u8,
+    permutation: [u8; 4],
+}
+
+/// Hash once when the guest program is read, with exact equality on collisions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Program {
+    hash: u64,
+    words: Arc<[u32]>,
+}
+impl Program {
+    fn new(words: &[u32]) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        words.hash(&mut hasher);
+        Self {
+            hash: hasher.finish(),
+            words: Arc::from(words),
+        }
+    }
+}
+impl Hash for Program {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Key {
+    gs: Program,
+    ps: Program,
+    shader: Graphics,
+    formats: [MTLPixelFormat; 8],
+    depth: MTLPixelFormat,
+    blends: [u32; 8],
+    masks: u32,
+}
+
+#[derive(Clone)]
+struct Compiled {
+    pipeline: RenderPipeline,
+    mesh_images: Vec<shader_msl::ImageBinding>,
+    fragment_images: Vec<shader_msl::ImageBinding>,
+}
+
+#[derive(Default)]
+pub(super) struct Cache {
+    pipelines: HashMap<Key, Result<Compiled, String>>,
+    depth: HashMap<u32, DepthState>,
+}
+
+pub(super) struct Pass {
+    targets: [Option<Target>; 9],
+    encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
+    copies: Vec<CopyImage>,
+    dynamic: Option<Dynamic>,
+    pipeline: Option<RenderPipeline>,
+    pipeline_key: Option<Key>,
+    compiled: Option<Compiled>,
+    depth_key: Option<u32>,
+    depth: Option<DepthState>,
+    bound_regions: Option<Buffer>,
+    state: Option<guest_gpu::worklist::StateId>,
+    generations: [Option<u64>; 9],
+}
+
+#[derive(Clone, Copy)]
+struct Dynamic {
+    viewport: MTLViewport,
+    scissor: MTLScissorRect,
+    cull: MTLCullMode,
+    winding: MTLWinding,
+    blend: [f32; 4],
+    bias: [f32; 3],
+    depth_clip: MTLDepthClipMode,
+}
+
+impl Dynamic {
+    fn bind(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, previous: Option<&Self>) {
+        if previous.is_none_or(|p| p.viewport != self.viewport) {
+            enc.setViewport(self.viewport);
+        }
+        if previous.is_none_or(|p| p.scissor != self.scissor) {
+            enc.setScissorRect(self.scissor);
+        }
+        if previous.is_none_or(|p| p.cull != self.cull) {
+            enc.setCullMode(self.cull);
+        }
+        if previous.is_none_or(|p| p.winding != self.winding) {
+            enc.setFrontFacingWinding(self.winding);
+        }
+        if previous.is_none_or(|p| p.blend != self.blend) {
+            let [r, g, b, a] = self.blend;
+            enc.setBlendColorRed_green_blue_alpha(r, g, b, a);
+        }
+        if previous.is_none_or(|p| p.depth_clip != self.depth_clip) {
+            enc.setDepthClipMode(self.depth_clip);
+        }
+        if previous.is_none_or(|p| p.bias != self.bias) {
+            let [units, scale, clamp] = self.bias;
+            enc.setDepthBias_slopeScale_clamp(units, scale, clamp);
+        }
+    }
+}
+
+impl Pass {
+    pub(super) fn end(self, span: &mut Span) -> Result<(), String> {
+        self.encoder.endEncoding();
+        if !self.copies.is_empty() {
+            let blit = span
+                .command_buffer()
+                .blitCommandEncoder()
+                .ok_or("render writeback encoder")?;
+            for copy in &self.copies {
+                unsafe {
+                    blit.copyFromTexture_toTexture(&copy.texture, &copy.staging);
+                }
+            }
+            blit.endEncoding();
+            span.finish_buffer()?;
+            for mut copy in self.copies {
+                copy.transfer(true);
+            }
+        }
+        Ok(())
+    }
+}
+
+// CB_COLORn register layout and format/swap rules: runtime gpu/exec/draw.rs
+// color_surface and gpu/images.rs cb_layout. ATTRIB3 supplies COLOR_SW_MODE.
+fn color(ctx: &impl Fn(u32) -> u32, n: u32) -> Result<Option<Target>, String> {
+    let r = |o| ctx(0x28c60 + 0x3c * n + o);
+    let info = r(0x10);
+    let fmt = (info >> 2) & 31;
+    if fmt == 0 {
+        return Ok(None);
+    }
+    if info & (1 << 28) != 0 {
+        return Err("DCC render target".into());
+    }
+    let cmask = u64::from(r(0x1c)) << 8 | u64::from(ctx(0x28e60 + 4 * n) & 255) << 40;
+    if info & (1 << 13) != 0 && cmask != 0 {
+        return Err("CMASK render target".into());
+    }
+    if r(0xc) != 0 || ctx(0x28ec0 + 4 * n) >> 28 != 0 || ctx(0x28ee0 + 4 * n) & 0x1fff != 0 {
+        return Err("render target mip or array view".into());
+    }
+    let number = (info >> 8) & 7;
+    let (id, bytes) = match (fmt, number) {
+        (1, 0) => (1, 1),
+        (2, 0) => (7, 2),
+        (2, 7) => (13, 2),
+        (3, 0) => (14, 2),
+        (4, 4) => (20, 4),
+        (4, 5) => (21, 4),
+        (4, 7) => (22, 4),
+        (5, 0) => (23, 4),
+        (5, 7) => (29, 4),
+        (10, 0) => (56, 4),
+        (11, 4) => (62, 8),
+        (11, 5) => (63, 8),
+        (11, 7) => (64, 8),
+        (12, 0) => (65, 8),
+        (12, 7) => (71, 8),
+        (14, 4) => (75, 16),
+        (14, 5) => (76, 16),
+        (14, 7) => (77, 16),
+        _ => return Err(format!("color target format {fmt}/{number}")),
+    };
+    let (mut format, class) = image::pixel_format(id)?;
+    let components = match fmt {
+        1 | 2 | 4 => 1,
+        3 | 5 | 11 => 2,
+        _ => 4,
+    };
+    let swap = (info >> 11) & 3;
+    let permutation = if swap == 1 && format == MTLPixelFormat::RGBA8Unorm {
+        format = MTLPixelFormat::BGRA8Unorm;
+        [0, 1, 2, 3]
+    } else {
+        match (components, swap) {
+            (_, 0) => [0, 1, 2, 3],
+            (1, s) => [s as u8, 1, 2, 3],
+            (2, 1) => [0, 3, 2, 3],
+            (2, 2) => [1, 0, 2, 3],
+            (2, 3) => [3, 0, 2, 3],
+            (4, 1) => [2, 1, 0, 3],
+            (4, 2) => [3, 2, 1, 0],
+            (4, 3) => [3, 0, 1, 2],
+            _ => return Err("color target component swap".into()),
+        }
+    };
+    let attrib = r(0x14);
+    if (attrib >> 12) & 0x3f != 0 {
+        return Err("MSAA".into());
+    }
+    let size = ctx(0x28ec0 + 4 * n);
+    Ok(Some(Target {
+        address: u64::from(r(0)) << 8 | u64::from(ctx(0x28e40 + 4 * n) & 255) << 40,
+        width: ((size >> 14) & 0x3fff) + 1,
+        height: (size & 0x3fff) + 1,
+        swizzle: (ctx(0x28ee0 + 4 * n) >> 14) & 31,
+        format,
+        bytes,
+        class: class as u8,
+        permutation,
+    }))
+}
+
+// DB_* bases, sizes, formats and swizzle: runtime gpu/exec/draw.rs depth_surface.
+fn depth(ctx: &impl Fn(u32) -> u32) -> Result<Option<Target>, String> {
+    let z = ctx(0x28040);
+    if ctx(0x28044) & 1 != 0 || ctx(0x28800) & 1 != 0 {
+        return Err("stencil".into());
+    }
+    let (format, bytes) = match z & 3 {
+        0 => return Ok(None),
+        1 => (MTLPixelFormat::Depth16Unorm, 2),
+        3 => (MTLPixelFormat::Depth32Float, 4),
+        _ => return Err("depth format".into()),
+    };
+    if z & (1 << 29) != 0 {
+        return Err("HTILE".into());
+    }
+    if z & (3 << 2) != 0 {
+        return Err("MSAA depth".into());
+    }
+    if ctx(0x28008) != 0 || (z >> 16) & 15 != 0 {
+        return Err("depth mip or slice".into());
+    }
+    let addr = |lo, hi| u64::from(ctx(lo)) << 8 | u64::from(ctx(hi) & 255) << 40;
+    let address = addr(0x28048, 0x28068);
+    if address != addr(0x28050, 0x28070) {
+        return Err("different depth read/write bases".into());
+    }
+    let size = ctx(0x2801c);
+    Ok(Some(Target {
+        address,
+        width: (size & 0x3fff) + 1,
+        height: ((size >> 16) & 0x3fff) + 1,
+        format,
+        bytes,
+        swizzle: (z >> 4) & 31,
+        class: 0,
+        permutation: [0, 1, 2, 3],
+    }))
+}
+
+fn texture(
+    device: &Device,
+    regions: &Regions,
+    t: Target,
+    is_depth: bool,
+) -> Result<(Texture, Option<CopyImage>), String> {
+    let layout = tiling::layout(t.swizzle, t.bytes.trailing_zeros(), t.width, t.height, 1)
+        .ok_or("render target swizzle")?;
+    let (base, region) = regions
+        .find(t.address, layout.slice_size)
+        .ok_or("unmapped render target")?;
+    let offset = (t.address - base) as usize;
+    let desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            t.format,
+            t.width as usize,
+            t.height as usize,
+            false,
+        )
+    };
+    desc.setUsage(MTLTextureUsage::RenderTarget);
+    desc.setStorageMode(MTLStorageMode::Shared);
+    let alignment = if is_depth {
+        0
+    } else {
+        device.minimumLinearTextureAlignmentForPixelFormat(t.format)
+    };
+    let row = layout.mips[0].pitch as usize * t.bytes as usize;
+    if !is_depth
+        && t.swizzle == 0
+        && alignment != 0
+        && offset % alignment == 0
+        && row % alignment == 0
+    {
+        if let Some(tex) = region
+            .buffer
+            .newTextureWithDescriptor_offset_bytesPerRow(&desc, offset, row)
+        {
+            return Ok((tex, None));
+        }
+    }
+    let staging = device
+        .newTextureWithDescriptor(&desc)
+        .ok_or("render staging allocation")?;
+    desc.setStorageMode(MTLStorageMode::Private);
+    let texture = device
+        .newTextureWithDescriptor(&desc)
+        .ok_or("render target allocation")?;
+    let mut copy = CopyImage {
+        texture: texture.clone(),
+        staging,
+        buffer: region.buffer.clone(),
+        offset,
+        layout,
+        first: 0,
+        levels: 1,
+        bytes: t.bytes as usize,
+        alpha: 0,
+        written: true,
+        initial: Vec::new(),
+    };
+    copy.transfer(false);
+    Ok((texture, Some(copy)))
+}
+
+fn factor(f: u32) -> Result<MTLBlendFactor, String> {
+    use MTLBlendFactor as F;
+    Ok(match f {
+        0 => F::Zero,
+        1 => F::One,
+        2 => F::SourceColor,
+        3 => F::OneMinusSourceColor,
+        4 => F::SourceAlpha,
+        5 => F::OneMinusSourceAlpha,
+        6 => F::DestinationAlpha,
+        7 => F::OneMinusDestinationAlpha,
+        8 => F::DestinationColor,
+        9 => F::OneMinusDestinationColor,
+        10 => F::SourceAlphaSaturated,
+        13 => F::BlendColor,
+        14 => F::OneMinusBlendColor,
+        19 => F::BlendAlpha,
+        20 => F::OneMinusBlendAlpha,
+        _ => return Err(format!("blend factor {f}")),
+    })
+}
+fn blend_op(f: u32) -> Result<MTLBlendOperation, String> {
+    use MTLBlendOperation as O;
+    Ok(match f {
+        0 => O::Add,
+        1 => O::Subtract,
+        2 => O::Min,
+        3 => O::Max,
+        4 => O::ReverseSubtract,
+        _ => return Err(format!("blend operation {f}")),
+    })
+}
+fn compile(device: &Device, key: &Key) -> Result<Compiled, String> {
+    let source = shader_msl::translate_graphics(&key.gs.words, &key.ps.words, &key.shader)
+        .map_err(|e| e.to_string())?;
+    let opts = MTLCompileOptions::new();
+    #[allow(deprecated)]
+    opts.setFastMathEnabled(false);
+    opts.setLanguageVersion(MTLLanguageVersion::Version3_0);
+    let library = device
+        .newLibraryWithSource_options_error(&NSString::from_str(&source.source), Some(&opts))
+        .map_err(|e| format!("graphics MSL: {}", e.localizedDescription()))?;
+    let mesh = library
+        .newFunctionWithName(&NSString::from_str("rdna_mesh"))
+        .ok_or("mesh function")?;
+    let fragment = library
+        .newFunctionWithName(&NSString::from_str("rdna_fragment"))
+        .ok_or("fragment function")?;
+    let desc = MTLMeshRenderPipelineDescriptor::new();
+    unsafe {
+        desc.setMeshFunction(Some(&mesh));
+        desc.setFragmentFunction(Some(&fragment));
+    }
+    desc.setMaxTotalThreadsPerMeshThreadgroup(key.shader.mesh_threads as usize);
+    desc.setDepthAttachmentPixelFormat(key.depth);
+    for i in 0..8 {
+        let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
+        a.setPixelFormat(key.formats[i]);
+        let mask = (key.masks >> (i * 4)) & 15;
+        let mut write = MTLColorWriteMask::empty();
+        for (k, channel) in [
+            MTLColorWriteMask::Red,
+            MTLColorWriteMask::Green,
+            MTLColorWriteMask::Blue,
+            MTLColorWriteMask::Alpha,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if mask & (1 << k) != 0 {
+                write |= channel;
+            }
+        }
+        a.setWriteMask(write);
+        let b = key.blends[i];
+        if b & (1 << 30) != 0 {
+            a.setBlendingEnabled(true);
+            a.setSourceRGBBlendFactor(factor(b & 31)?);
+            a.setDestinationRGBBlendFactor(factor((b >> 8) & 31)?);
+            a.setRgbBlendOperation(blend_op((b >> 5) & 7)?);
+            if b & (1 << 29) != 0 {
+                a.setSourceAlphaBlendFactor(factor((b >> 16) & 31)?);
+                a.setDestinationAlphaBlendFactor(factor((b >> 24) & 31)?);
+                a.setAlphaBlendOperation(blend_op((b >> 21) & 7)?);
+            } else {
+                a.setSourceAlphaBlendFactor(factor(b & 31)?);
+                a.setDestinationAlphaBlendFactor(factor((b >> 8) & 31)?);
+                a.setAlphaBlendOperation(blend_op((b >> 5) & 7)?);
+            }
+        }
+    }
+    let pipeline = device
+        .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
+            &desc,
+            MTLPipelineOption::None,
+            None,
+        )
+        .map_err(|e| format!("mesh pipeline: {}", e.localizedDescription()))?;
+    Ok(Compiled {
+        pipeline,
+        mesh_images: source.mesh_images,
+        fragment_images: source.fragment_images,
+    })
+}
+
+fn program(regions: &Regions, address: u64) -> Result<Program, String> {
+    let (base, r) = regions
+        .find(address, 4)
+        .ok_or("unmapped graphics program")?;
+    let code = unsafe {
+        std::slice::from_raw_parts(
+            r.buffer
+                .contents()
+                .as_ptr()
+                .cast::<u8>()
+                .add((address - base) as usize)
+                .cast::<u32>(),
+            ((r.size - (address - base)) / 4) as usize,
+        )
+    };
+    let insts = rdna::decode_words(code).map_err(|e| e.0)?;
+    let last = insts.last().ok_or("empty graphics program")?;
+    Ok(Program::new(
+        &code[..(last.pc / 4 + last.len as u32) as usize],
+    ))
+}
+
+#[repr(C)]
+struct Args {
+    count: u32,
+    group_size: u32,
+    topology: u32,
+    index_size: u32,
+    index_address: u64,
+    base_vertex: u32,
+    pad: u32,
+}
+
+impl MetalGpu {
+    pub(super) fn draw(
+        &self,
+        span: &mut Span,
+        list: &WorkList,
+        work: &Work,
+        draw: Draw,
+    ) -> Result<(), String> {
+        if !list.deferred(work.state).is_empty() {
+            return Err("deferred graphics shader registers".into());
+        }
+        let sh = |i| list.register(work.state, Bank::Shader, i);
+        let ctx = |a| list.register(work.state, Bank::Context, ((a - 0x28000) / 4) as usize);
+        let uc = |i| list.register(work.state, Bank::Uconfig, i);
+        if !self.device.supportsFamily(MTLGPUFamily::Apple7) {
+            return Err("Metal mesh shaders unavailable".into());
+        }
+        // shaders.rs ngg_spec: VGT_SHADER_STAGES_EN selects NGG and its wave width.
+        let stages = ctx(0x28b54);
+        if stages & 7 != 0 || (stages >> 3) & 3 == 1 {
+            return Err("tessellation".into());
+        }
+        let gs_wave64 = stages & (1 << 22) == 0;
+        let wave = if gs_wave64 { 64 } else { 32 };
+        let pixel_runs =
+            ctx(0x28238) & ctx(0x2823c) != 0 || ctx(0x2880c) & 0x7c7 != 0 || ctx(0x28b70) & 1 != 0;
+        let ps_wave64 = ctx(0x286d8) & (1 << 15) == 0;
+        if stages & (1 << 13) == 0 {
+            return Err("legacy non-NGG vertex shader".into());
+        }
+        if ctx(0x28b94) & 15 != 0 {
+            return Err("streamout".into());
+        }
+
+        if ctx(0x28be0) & 7 != 0 {
+            return Err("MSAA".into());
+        }
+        let topology = uc(0x242) & 63;
+        if !matches!(topology, 4 | 6) {
+            let name = match topology {
+                1 => "point list",
+                2 => "line list",
+                3 => "line strip",
+                5 => "triangle fan",
+                7 | 17 => "rectangle list",
+                _ => "unknown topology",
+            };
+            return Err(format!("{name} ({topology})"));
+        }
+        let configured = uc(0x25b) & 511;
+        if configured > 256 || (1..3).contains(&configured) {
+            return Err(format!("NGG subgroup size {configured}"));
+        }
+        let group_size = if configured >= 3 {
+            if topology == 4 {
+                configured / 3 * 3
+            } else {
+                configured
+            }
+        } else if topology == 4 {
+            wave / 3 * 3
+        } else {
+            wave
+        };
+        let mesh_threads = group_size.div_ceil(wave) * wave;
+        let control = list.control(work.state);
+        let index_size = if matches!(draw, Draw::Auto { .. }) {
+            0
+        } else {
+            match uc(0x243) & 3 {
+                0 => 2,
+                1 => 4,
+                _ => return Err("8-bit or reserved index type".into()),
+            }
+        };
+        let (count, address, index_size) = match draw {
+            Draw::Auto { count } => (count, 0, 0),
+            Draw::Indexed { count, address } => (count, address, index_size),
+            Draw::IndexOffset { count, first } => {
+                if first
+                    .checked_add(count)
+                    .is_none_or(|end| end > control.index_count)
+                {
+                    return Err("index buffer bounds".into());
+                }
+                (
+                    count,
+                    control
+                        .index_base
+                        .checked_add(u64::from(first) * u64::from(index_size))
+                        .ok_or("index address overflow")?,
+                    index_size,
+                )
+            }
+            Draw::Indirect { .. } => return Err("indirect draw".into()),
+            Draw::IndirectMulti { .. } => return Err("indirect multi-draw".into()),
+            Draw::MultiAuto => return Err("multi-auto draw".into()),
+            Draw::MultiInstanced => return Err("multi-instanced draw".into()),
+        };
+        if count < 3 {
+            return Ok(());
+        }
+        if index_size != 0 && topology == 6 && ctx(0x28a94) & 1 != 0 {
+            return Err("primitive restart".into());
+        }
+        let mut targets = [None; 9];
+        for i in 0..8 {
+            targets[i] = color(&ctx, i as u32)?;
+        }
+        targets[8] = depth(&ctx)?;
+        let (width, height) = targets
+            .iter()
+            .flatten()
+            .map(|t| (t.width, t.height))
+            .reduce(|(w, h), (tw, th)| (w.min(tw), h.min(th)))
+            .ok_or("no render targets")?;
+        let mode = ctx(0x28814);
+        if mode & 3 == 3 {
+            return Ok(());
+        }
+        if mode & 0x18 != 0 {
+            return Err("polygon fill mode".into());
+        }
+        let vte = ctx(0x28818);
+        if ctx(0x28b70) & 1 != 0 {
+            return Err("alpha to coverage".into());
+        }
+        if !matches!(vte & 15, 0 | 15) || !matches!(vte & 0x30, 0 | 0x30) {
+            return Err("partial viewport transform mode".into());
+        }
+        let screen_position = vte & 15 == 0;
+        if ctx(0x28000) & 3 != 0 {
+            return Err("depth/stencil clear control".into());
+        }
+        if ctx(0x2880c) & 6 != 0 {
+            return Err("stencil shader export".into());
+        }
+        let f = |r| f32::from_bits(ctx(r)) as f64;
+        let (xs, xo, ys, yo) = if screen_position {
+            (8192., 8192., 8192., 8192.)
+        } else {
+            (f(0x2843c), f(0x28440), f(0x28444), f(0x28448))
+        };
+        let (zs, zo) = (f(0x2844c), f(0x28450));
+        if ![xs, xo, ys, yo, zs, zo].iter().all(|x| x.is_finite()) || xs == 0. || ys == 0. {
+            return Err("invalid viewport".into());
+        }
+        let gl_depth = ctx(0x28810) & (1 << 19) == 0;
+        let (z0, z1) = if vte & 0x30 == 0x30 {
+            (if gl_depth { zo - zs } else { zo }, zo + zs)
+        } else {
+            (0., 1.)
+        };
+        // draw.rs window_transform and scissor_of: signed window offsets and
+        // intersection of screen, window, generic and enabled viewport scissors.
+        let window = ctx(0x28200);
+        let (wx, wy) = (
+            window as u16 as i16 as i32,
+            (window >> 16) as u16 as i16 as i32,
+        );
+        let (mut x0, mut y0, mut x1, mut y1) = (0, 0, width as i32, height as i32);
+        for (tl, br, bits) in [
+            (0x28030, 0x28034, 0xffff),
+            (0x28204, 0x28208, 0x7fff),
+            (0x28240, 0x28244, 0x7fff),
+            (0x28250, 0x28254, 0x7fff),
+        ] {
+            if tl == 0x28250 && ctx(0x28a48) & 2 == 0 {
+                continue;
+            }
+            let (a, b) = (ctx(tl), ctx(br));
+            let (mut l, mut t, mut r, mut d) = (
+                (a & bits) as i32,
+                ((a >> 16) & bits) as i32,
+                (b & bits) as i32,
+                ((b >> 16) & bits) as i32,
+            );
+            if r > l && d > t {
+                if tl != 0x28030 && a >> 31 == 0 {
+                    l += wx;
+                    r += wx;
+                    t += wy;
+                    d += wy;
+                }
+                x0 = x0.max(l);
+                y0 = y0.max(t);
+                x1 = x1.min(r);
+                y1 = y1.min(d);
+            }
+        }
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(());
+        }
+        if span.render.as_ref().is_none_or(|p| {
+            !p.targets
+                .iter()
+                .zip(targets.iter())
+                .all(|(old, new)| match (old, new) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => {
+                        a.address == b.address
+                            && a.width == b.width
+                            && a.height == b.height
+                            && a.swizzle == b.swizzle
+                            && a.format == b.format
+                    }
+                    _ => false,
+                })
+        }) {
+            span.finish()?;
+        }
+        let mut regions = self.regions.lock().unwrap();
+        regions.collect();
+        if index_size != 0
+            && regions
+                .find(address, u64::from(count) * u64::from(index_size))
+                .is_none()
+        {
+            return Err("unmapped indices".into());
+        }
+        let mut target_ranges = Vec::<Range<u64>>::new();
+        let mut generations = [None; 9];
+        for (i, target) in targets.iter().enumerate() {
+            let Some(t) = target else {
+                continue;
+            };
+            let layout = tiling::layout(t.swizzle, t.bytes.trailing_zeros(), t.width, t.height, 1)
+                .ok_or("render target layout")?;
+            let (_, region) = regions
+                .find(t.address, layout.slice_size)
+                .ok_or("unmapped render target")?;
+            generations[i] = Some(region.generation);
+            let end = t
+                .address
+                .checked_add(layout.slice_size)
+                .ok_or("render target address overflow")?;
+            if target_ranges
+                .iter()
+                .any(|r| r.start < end && t.address < r.end)
+            {
+                return Err("overlapping render targets".into());
+            }
+            target_ranges.push(t.address..end);
+        }
+        if span
+            .render
+            .as_ref()
+            .is_some_and(|p| p.generations != generations)
+        {
+            span.finish()?;
+        }
+        // shaders.rs prepare_ngg: the merged program address is ES_PGM_LO,
+        // while GS_RSRC2 and GS_USER_DATA describe its resources and SGPRs.
+        let addr = |i| u64::from(sh(i)) << 8 | u64::from(sh(i + 1) & 255) << 40;
+        let gs = program(&regions, addr(0xc8))?;
+        let ps = if pixel_runs {
+            program(&regions, addr(8))?
+        } else {
+            Program::new(&[])
+        };
+        let col = ctx(0x28714);
+        let z_format = ctx(0x28710) & 15;
+        if z_format > 1 {
+            return Err(format!("depth/stencil export format {z_format}"));
+        }
+        let mut masks = 0u32;
+        let target_mask = ctx(0x28238) & ctx(0x2823c);
+        for (i, t) in targets[..8].iter().enumerate() {
+            let Some(t) = t else {
+                continue;
+            };
+            let mask = (target_mask >> (4 * i)) & 15;
+            let blend = ctx(0x28780 + 4 * i as u32);
+            if blend & (1 << 30) != 0 && t.class != 0 {
+                return Err("integer target blending".into());
+            }
+            if blend & (1 << 30) != 0 && t.permutation != [0, 1, 2, 3] {
+                let factors = [
+                    blend & 31,
+                    (blend >> 8) & 31,
+                    (blend >> 16) & 31,
+                    (blend >> 24) & 31,
+                ];
+                if t.permutation[3] != 3 || factors.iter().any(|f| matches!(f, 13 | 14)) {
+                    return Err("blend with reordered alpha or constant color".into());
+                }
+            }
+            for (channel, &src) in t.permutation.iter().enumerate() {
+                masks |= ((mask >> src) & 1) << (4 * i + channel);
+            }
+        }
+        let shader = Graphics {
+            gs_wave64,
+            ps_wave64,
+            mesh_threads,
+            gs_user_sgprs: ((sh(0x8b) >> 1) & 31) as u16,
+            ps_user_sgprs: ((sh(0xb) >> 1) & 31) as u16,
+            gs_lds_bytes: ((sh(0x8b) >> 19) & 255) * 512,
+            ps_input_addr: if pixel_runs { ctx(0x286d0) } else { 0 },
+            ps_input_ena: if pixel_runs { ctx(0x286cc) } else { 0 },
+            ps_inputs: (0..if pixel_runs {
+                (ctx(0x286d8) & 63).min(32)
+            } else {
+                0
+            })
+                .map(|i| ctx(0x28644 + 4 * i))
+                .collect(),
+            color_formats: std::array::from_fn(|i| {
+                if pixel_runs && targets[i].is_some() {
+                    ((col >> (4 * i)) & 15) as u8
+                } else {
+                    0
+                }
+            }),
+            color_classes: std::array::from_fn(|i| targets[i].map_or(0, |t| t.class)),
+            color_permutations: std::array::from_fn(|i| {
+                targets[i].map_or([0, 1, 2, 3], |t| t.permutation)
+            }),
+            depth_export: z_format != 0,
+            flip_x: xs < 0.,
+            flip_y: ys > 0.,
+            gl_depth,
+            screen_position,
+            raw_xy: vte & (1 << 8) != 0,
+            raw_z: vte & (1 << 9) != 0,
+        };
+        let key = Key {
+            gs,
+            ps,
+            shader,
+            formats: std::array::from_fn(|i| {
+                targets[i].map_or(MTLPixelFormat::Invalid, |t| t.format)
+            }),
+            depth: targets[8].map_or(MTLPixelFormat::Invalid, |t| t.format),
+            blends: std::array::from_fn(|i| {
+                if targets[i].is_some() {
+                    ctx(0x28780 + 4 * i as u32)
+                } else {
+                    0
+                }
+            }),
+            masks,
+        };
+        let compiled = if let Some(pass) = span
+            .render
+            .as_ref()
+            .filter(|p| p.pipeline_key.as_ref() == Some(&key))
+        {
+            pass.compiled
+                .as_ref()
+                .ok_or("missing render pipeline")?
+                .clone()
+        } else {
+            self.graphics
+                .lock()
+                .unwrap()
+                .pipelines
+                .entry(key.clone())
+                .or_insert_with(|| compile(&self.device, &key))
+                .clone()?
+        };
+        let d = if targets[8].is_some() {
+            ctx(0x28800)
+        } else {
+            0
+        };
+        if d & 8 != 0 {
+            return Err("depth bounds".into());
+        }
+        let ds = if let Some(pass) = span.render.as_ref().filter(|p| p.depth_key == Some(d)) {
+            pass.depth.as_ref().ok_or("missing depth state")?.clone()
+        } else {
+            let mut cache = self.graphics.lock().unwrap();
+            if let Some(ds) = cache.depth.get(&d) {
+                ds.clone()
+            } else {
+                let desc = MTLDepthStencilDescriptor::new();
+                desc.setDepthWriteEnabled(d & 6 == 6);
+                desc.setDepthCompareFunction(if d & 2 != 0 {
+                    MTLCompareFunction((d >> 4 & 7) as usize)
+                } else {
+                    MTLCompareFunction::Always
+                });
+                let ds = self
+                    .device
+                    .newDepthStencilStateWithDescriptor(&desc)
+                    .ok_or("depth state allocation")?;
+                cache.depth.insert(d, ds.clone());
+                ds
+            }
+        };
+        let pipeline = compiled.pipeline.clone();
+        let gs_user: [u32; 32] = std::array::from_fn(|i| sh(0x8c + i));
+        let ps_user: [u32; 32] = std::array::from_fn(|i| sh(0xc + i));
+        let has_images = !compiled.mesh_images.is_empty() || !compiled.fragment_images.is_empty();
+        // Direct, read-only descriptors for linear textures can be bound inside
+        // a render pass. Memory-sourced descriptors or staging transfers need
+        // earlier GPU writes to be visible first.
+        let direct_read_only = |bindings: &[shader_msl::ImageBinding]| {
+            bindings.iter().all(|binding| {
+                let direct = |words: &[rdna::analysis::Prov]| {
+                    words.iter().all(|p| {
+                        matches!(
+                            p,
+                            rdna::analysis::Prov::User(_) | rdna::analysis::Prov::Const(_)
+                        )
+                    })
+                };
+                !binding.written
+                    && binding.table.is_none()
+                    && direct(&binding.texture)
+                    && binding.sampler.as_deref().is_none_or(direct)
+            })
+        };
+        let mut image_cache = has_images.then(|| self.images.lock().unwrap());
+        let mut split_images = false;
+        let (mesh_images, fragment_images) = if let Some(cache) = &mut image_cache {
+            let linear = if direct_read_only(&compiled.mesh_images)
+                && direct_read_only(&compiled.fragment_images)
+            {
+                let mesh = cache.prepare_linear(
+                    &self.device,
+                    &compiled.mesh_images,
+                    &regions,
+                    &gs_user,
+                )?;
+                let fragment = cache.prepare_linear(
+                    &self.device,
+                    &compiled.fragment_images,
+                    &regions,
+                    &ps_user,
+                )?;
+                if (mesh.is_some() || compiled.mesh_images.is_empty())
+                    && (fragment.is_some() || compiled.fragment_images.is_empty())
+                {
+                    Some((mesh, fragment))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(pair) = linear {
+                pair
+            } else {
+                span.finish()?;
+                split_images = true;
+                (
+                    cache.prepare(&self.device, &compiled.mesh_images, &regions, &gs_user)?,
+                    cache.prepare(&self.device, &compiled.fragment_images, &regions, &ps_user)?,
+                )
+            }
+        } else {
+            (None, None)
+        };
+        if let (Some(mesh), Some(fragment)) = (&mesh_images, &fragment_images) {
+            if mesh.conflicts(fragment) {
+                return Err("overlapping graphics stage image writes".into());
+            }
+        }
+        for images in [&mesh_images, &fragment_images].into_iter().flatten() {
+            if target_ranges.iter().any(|r| images.overlaps(r.clone())) {
+                return Err("render target image feedback".into());
+            }
+            if split_images {
+                images.blit(span.command_buffer(), false);
+            }
+        }
+        let table = regions.table(&self.device).ok_or("region table")?;
+        if span.render.is_none() {
+            let desc = MTLRenderPassDescriptor::new();
+            desc.setRenderTargetWidth(width as usize);
+            desc.setRenderTargetHeight(height as usize);
+            let mut copies = Vec::new();
+            for (i, target) in targets.iter().enumerate() {
+                let Some(t) = target else {
+                    continue;
+                };
+                let (tex, copy) = texture(&self.device, &regions, *t, i == 8)?;
+                if i == 8 {
+                    let a = desc.depthAttachment();
+                    a.setTexture(Some(&tex));
+                    a.setLoadAction(MTLLoadAction::Load);
+                    a.setStoreAction(MTLStoreAction::Store);
+                } else {
+                    let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
+                    a.setTexture(Some(&tex));
+                    a.setLoadAction(MTLLoadAction::Load);
+                    a.setStoreAction(MTLStoreAction::Store);
+                }
+                if let Some(c) = copy {
+                    copies.push(c);
+                }
+            }
+            if !copies.is_empty() {
+                let blit = span
+                    .command_buffer()
+                    .blitCommandEncoder()
+                    .ok_or("render upload encoder")?;
+                for c in &copies {
+                    unsafe {
+                        blit.copyFromTexture_toTexture(&c.staging, &c.texture);
+                    }
+                }
+                blit.endEncoding();
+            }
+            let encoder = span
+                .command_buffer()
+                .renderCommandEncoderWithDescriptor(&desc)
+                .ok_or("render encoder")?;
+            self.counts.lock().unwrap().render_passes += 1;
+            span.render = Some(Pass {
+                targets,
+                encoder,
+                copies,
+                dynamic: None,
+                pipeline: None,
+                depth: None,
+                bound_regions: None,
+                state: None,
+                generations,
+                pipeline_key: None,
+                compiled: None,
+                depth_key: None,
+            });
+        }
+        let pass = span.render.as_mut().unwrap();
+        let enc = &pass.encoder;
+        let (wx, wy) = if mode & (1 << 16) != 0 {
+            (wx as f64, wy as f64)
+        } else {
+            (0., 0.)
+        };
+        let (scale, units) = if mode & (1 << 11) != 0 {
+            (f(0x28b80) / 16., f(0x28b84))
+        } else if mode & (1 << 12) != 0 {
+            (f(0x28b88) / 16., f(0x28b8c))
+        } else {
+            (0., 0.)
+        };
+        let dynamic = Dynamic {
+            viewport: MTLViewport {
+                originX: xo - xs.abs() + wx,
+                originY: yo - ys.abs() + wy,
+                width: 2. * xs.abs(),
+                height: 2. * ys.abs(),
+                znear: z0.clamp(0., 1.),
+                zfar: z1.clamp(0., 1.),
+            },
+            scissor: MTLScissorRect {
+                x: x0 as usize,
+                y: y0 as usize,
+                width: (x1 - x0) as usize,
+                height: (y1 - y0) as usize,
+            },
+            cull: match mode & 3 {
+                1 => MTLCullMode::Front,
+                2 => MTLCullMode::Back,
+                _ => MTLCullMode::None,
+            },
+            winding: if mode & 4 != 0 {
+                MTLWinding::Clockwise
+            } else {
+                MTLWinding::CounterClockwise
+            },
+            blend: [
+                f(0x28414) as f32,
+                f(0x28418) as f32,
+                f(0x2841c) as f32,
+                f(0x28420) as f32,
+            ],
+            bias: [units as f32, scale as f32, f(0x28b7c) as f32],
+            depth_clip: if ctx(0x28810) & ((3 << 26) | (1 << 16)) != 0 {
+                MTLDepthClipMode::Clamp
+            } else {
+                MTLDepthClipMode::Clip
+            },
+        };
+        dynamic.bind(enc, pass.dynamic.as_ref());
+        pass.dynamic = Some(dynamic);
+        if pass
+            .pipeline
+            .as_ref()
+            .is_none_or(|p| !std::ptr::eq(&**p, &*pipeline))
+        {
+            enc.setRenderPipelineState(&pipeline);
+            pass.pipeline = Some(pipeline);
+        }
+        pass.pipeline_key = Some(key);
+        pass.compiled = Some(compiled);
+        if pass
+            .depth
+            .as_ref()
+            .is_none_or(|p| !std::ptr::eq(&**p, &*ds))
+        {
+            enc.setDepthStencilState(Some(&ds));
+            pass.depth = Some(ds);
+        }
+        pass.depth_key = Some(d);
+        if pass
+            .bound_regions
+            .as_ref()
+            .is_none_or(|p| !std::ptr::eq(&**p, &*table))
+        {
+            for r in regions.entries.values() {
+                enc.useResource_usage_stages(
+                    ProtocolObject::from_ref(&*r.buffer),
+                    MTLResourceUsage::Read | MTLResourceUsage::Write,
+                    MTLRenderStages::Mesh | MTLRenderStages::Fragment,
+                );
+            }
+            unsafe {
+                enc.setMeshBuffer_offset_atIndex(Some(&table), 0, REGION_BUFFER);
+                enc.setFragmentBuffer_offset_atIndex(Some(&table), 0, REGION_BUFFER);
+            }
+            pass.bound_regions = Some(table);
+        }
+        if let Some(images) = &mesh_images {
+            images.bind_render(enc, true);
+        }
+        if let Some(images) = &fragment_images {
+            images.bind_render(enc, false);
+        }
+        let args = Args {
+            count,
+            group_size,
+            topology,
+            index_size,
+            index_address: address,
+            base_vertex: uc(0x24a).wrapping_add(ctx(0x28408)),
+            pad: 0,
+        };
+        unsafe {
+            if pass
+                .state
+                .is_none_or(|s| !list.unchanged(s, work.state, Bank::Shader, 0x8c..0xac))
+            {
+                enc.setMeshBytes_length_atIndex(NonNull::from(&gs_user).cast(), 128, USER_BUFFER);
+            }
+            if pass
+                .state
+                .is_none_or(|s| !list.unchanged(s, work.state, Bank::Shader, 0xc..0x2c))
+            {
+                enc.setFragmentBytes_length_atIndex(
+                    NonNull::from(&ps_user).cast(),
+                    128,
+                    USER_BUFFER,
+                );
+            }
+            pass.state = Some(work.state);
+            enc.setMeshBytes_length_atIndex(
+                NonNull::from(&args).cast(),
+                std::mem::size_of::<Args>(),
+                6,
+            );
+        }
+        let groups = if topology == 4 {
+            count.div_ceil(group_size)
+        } else {
+            (count - 2).div_ceil(group_size - 2)
+        };
+        enc.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+            size([groups, control.num_instances, 1]),
+            size([1, 1, 1]),
+            size([mesh_threads, 1, 1]),
+        );
+        if split_images {
+            let pass = span.render.take().unwrap();
+            pass.end(span)?;
+            for images in [&mesh_images, &fragment_images].into_iter().flatten() {
+                images.blit(span.command_buffer(), true);
+            }
+            span.finish()?;
+            for images in [mesh_images, fragment_images].into_iter().flatten() {
+                images.download();
+            }
+        } else {
+            span.render_images
+                .extend([mesh_images, fragment_images].into_iter().flatten());
+        }
+        Ok(())
+    }
+}

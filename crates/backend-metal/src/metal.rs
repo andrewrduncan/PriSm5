@@ -1,6 +1,7 @@
 //! Metal compute recording, with shared buffers over the guest's mappings.
 
 use crate::queue::Gpu;
+mod draw;
 mod image;
 use gpu_backend::{MapEvent, QueueId, UnmapEvent, WorkList};
 use guest_gpu::{
@@ -93,6 +94,8 @@ type PipelineKey = (Vec<u32>, Launch, u32, bool);
 struct Counts {
     dispatches: u64,
     draws: u64,
+    skipped_draws: u64,
+    render_passes: u64,
     skipped: BTreeMap<String, u64>,
     unaligned: u64,
 }
@@ -104,6 +107,8 @@ pub struct MetalGpu {
     pipelines: Mutex<HashMap<PipelineKey, Result<Compiled, String>>>,
     counts: Mutex<Counts>,
     images: Mutex<image::Cache>,
+    graphics: Mutex<draw::Cache>,
+    render_active: Mutex<()>,
 }
 
 // Metal devices, queues, buffers and pipeline states are thread-safe.
@@ -124,6 +129,8 @@ struct Span {
     queue: CommandQueue,
     cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     encoder: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+    render: Option<draw::Pass>,
+    render_images: Vec<image::Bound>,
 }
 
 impl Span {
@@ -132,6 +139,8 @@ impl Span {
             queue,
             cb: None,
             encoder: None,
+            render: None,
+            render_images: Vec::new(),
         }
     }
 
@@ -158,10 +167,18 @@ impl Span {
     }
 
     fn finish(&mut self) -> Result<(), String> {
+        if let Some(pass) = self.render.take() {
+            pass.end(self)?;
+        }
+        self.finish_buffer()
+    }
+
+    fn finish_buffer(&mut self) -> Result<(), String> {
         self.end_encoding();
         if let Some(cb) = self.cb.take() {
             cb.commit();
             cb.waitUntilCompleted();
+            self.render_images.clear();
             if cb.status() != MTLCommandBufferStatus::Completed {
                 return Err(format!("GPU command buffer: {:?}", cb.error()));
             }
@@ -180,6 +197,8 @@ impl MetalGpu {
             pipelines: Mutex::default(),
             counts: Mutex::default(),
             images: Mutex::default(),
+            graphics: Mutex::default(),
+            render_active: Mutex::default(),
         })
     }
 
@@ -246,6 +265,9 @@ impl MetalGpu {
         work: &Work,
         dispatch: Dispatch,
     ) -> Result<(), String> {
+        if span.render.is_some() {
+            span.finish()?;
+        }
         let r = |addr: u32| list.register(work.state, Bank::Shader, ((addr - 0xB000) / 4) as usize);
         let base = (r(0xB830) as u64) << 8 | ((r(0xB834) & 0xff) as u64) << 40;
         let initiator = match dispatch {
@@ -462,6 +484,7 @@ impl Gpu for MetalGpu {
     fn make_current(&self) {
         // An active image dispatch holds this lock until its private writes
         // have been copied into guest memory.
+        drop(self.render_active.lock().unwrap());
         drop(self.images.lock().unwrap());
     }
 
@@ -479,13 +502,17 @@ impl Gpu for MetalGpu {
         let c = self.counts.lock().unwrap();
         let _ = write!(
             out,
-            "{} dispatches, {} draws unrecorded, {} unaligned mappings; skipped {:?}; ",
-            c.dispatches, c.draws, c.unaligned, c.skipped
+            "{} dispatches, {} draws, {} skipped draws, {} render passes, {} unaligned mappings; skipped {:?}; ",
+            c.dispatches, c.draws, c.skipped_draws, c.render_passes, c.unaligned, c.skipped
         );
     }
 
     fn execute(&self, queue: QueueId, list: &WorkList, nodes: Range<usize>) {
         autoreleasepool(|_| {
+            let _render_guard = list.work()[nodes.clone()]
+                .iter()
+                .any(|w| matches!(w.node.op, Op::Draw(_)))
+                .then(|| self.render_active.lock().unwrap());
             let mut span = Span::new(self.queue(queue));
             for work in &list.work()[nodes] {
                 match work.node.op {
@@ -497,7 +524,17 @@ impl Gpu for MetalGpu {
                             Err(reason) => *c.skipped.entry(reason).or_default() += 1,
                         }
                     }
-                    Op::Draw(_) => self.counts.lock().unwrap().draws += 1,
+                    Op::Draw(draw) => {
+                        let result = self.draw(&mut span, list, work, draw);
+                        let mut c = self.counts.lock().unwrap();
+                        match result {
+                            Ok(()) => c.draws += 1,
+                            Err(reason) => {
+                                c.skipped_draws += 1;
+                                *c.skipped.entry(reason).or_default() += 1;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }

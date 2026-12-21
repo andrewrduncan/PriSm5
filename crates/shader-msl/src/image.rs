@@ -14,10 +14,18 @@ pub struct ImageBinding {
 }
 
 pub(super) fn bindings(program: &[Inst], user: u16) -> Result<Vec<ImageBinding>, Unsupported> {
+    bindings_with_base(program, user, 0)
+}
+
+pub(super) fn bindings_with_base(
+    program: &[Inst],
+    user: u16,
+    base: u16,
+) -> Result<Vec<ImageBinding>, Unsupported> {
     if !program.iter().any(|i| i.enc == Enc::Mimg) {
         return Ok(Vec::new());
     }
-    let plan = analysis::analyze(program, user, 0);
+    let plan = analysis::analyze(program, user, base);
     let mut bindings = Vec::new();
     for i in program.iter().filter(|i| i.enc == Enc::Mimg) {
         let (texture, sampler) = *plan.inst_res.get(&i.pc).ok_or_else(|| unsupported(i))?;
@@ -55,10 +63,19 @@ pub(super) fn bindings(program: &[Inst], user: u16) -> Result<Vec<ImageBinding>,
 }
 
 pub(super) fn declare(source: &mut String, bindings: &[ImageBinding]) -> &'static str {
+    declare_named(source, bindings, "ImageTable");
     if bindings.is_empty() {
-        return "";
+        ""
+    } else {
+        "constant ImageTable& images [[buffer(5)]], "
     }
-    source.push_str("struct ImageTable {\n");
+}
+
+pub(super) fn declare_named(source: &mut String, bindings: &[ImageBinding], name: &str) {
+    if bindings.is_empty() {
+        return;
+    }
+    writeln!(source, "struct {name} {{").unwrap();
     for (index, binding) in bindings.iter().enumerate() {
         let access = if binding.written {
             "write"
@@ -90,10 +107,13 @@ pub(super) fn declare(source: &mut String, bindings: &[ImageBinding]) -> &'stati
         .unwrap();
     }
     source.push_str("};\n");
-    "constant ImageTable& images [[buffer(5)]], "
 }
 
 pub(super) fn emit(i: &Inst, index: usize) -> Result<String, Unsupported> {
+    emit_stage(i, index, false)
+}
+
+pub(super) fn emit_stage(i: &Inst, index: usize, fragment: bool) -> Result<String, Unsupported> {
     let name = i.base_name().ok_or_else(|| unsupported(i))?;
     let sample = matches!(name, "image_sample" | "image_sample_l" | "image_sample_lz");
     let store = matches!(name, "image_store" | "image_store_mip");
@@ -127,12 +147,25 @@ pub(super) fn emit(i: &Inst, index: usize) -> Result<String, Unsupported> {
         "0u".into()
     };
     if sample {
+        let sr = i.mimg_ssamp();
         let lod = if name.ends_with("_l") {
             format!("as_type<float>(v[{}])", ar(2))
+        } else if fragment && name == "image_sample" {
+            let tex = format!("images.t{index}_0");
+            // Derivatives of texel-space coordinates for implicit fragment LOD.
+            let uv = format!(
+                "float2(as_type<float>(v[{}]),as_type<float>(v[{}]))",
+                ar(0),
+                ar(1)
+            );
+            let scale = format!(
+                "({}||(s[{sr}]&(1u<<15))?float2(1.0f):float2({tex}.get_width(0),{tex}.get_height(0)))",
+                i.mimg_unorm()
+            );
+            format!("log2(max(length(dfdx({uv})*{scale}),length(dfdy({uv})*{scale})))")
         } else {
             "0.0f".into()
         };
-        let sr = i.mimg_ssamp();
         let tex = format!("images.t{index}_0");
         // Gfx10 picks the minification filter from the clamped LOD even when
         // the mip filter is disabled. Perform mip selection explicitly so

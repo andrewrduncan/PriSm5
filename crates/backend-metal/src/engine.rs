@@ -100,7 +100,7 @@ impl Backend for MetalBackend {
 
     fn describe(&self, out: &mut String) {
         use std::fmt::Write;
-        let _ = writeln!(out, "GPU backend: Metal, device {} (compute recorder)", self.caps.device);
+        let _ = writeln!(out, "GPU backend: Metal, device {} (compute and mesh recorder)", self.caps.device);
     }
 
     fn set_sink(&self, sink: Arc<dyn CompletionSink>) {

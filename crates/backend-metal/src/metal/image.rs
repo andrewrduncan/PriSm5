@@ -12,7 +12,7 @@ pub(super) struct Cache {
 }
 
 struct Resolver<'a> {
-    user: &'a [u32; 16],
+    user: &'a [u32],
     regions: &'a Regions,
 }
 impl Resolver<'_> {
@@ -108,7 +108,7 @@ impl<'a> ExprEnv<'a> for Resolver<'_> {
     }
 }
 
-fn pixel_format(id: u16) -> Result<(MTLPixelFormat, usize), String> {
+pub(super) fn pixel_format(id: u16) -> Result<(MTLPixelFormat, usize), String> {
     use MTLPixelFormat as P;
     Ok(match id {
         20 => (P::R32Uint, 1),
@@ -138,22 +138,22 @@ fn pixel_format(id: u16) -> Result<(MTLPixelFormat, usize), String> {
     })
 }
 
-struct CopyImage {
-    texture: Texture,
-    staging: Texture,
-    buffer: Buffer,
-    offset: usize,
-    layout: Layout,
-    first: usize,
-    levels: usize,
-    bytes: usize,
-    alpha: u32,
-    written: bool,
-    initial: Vec<Vec<u8>>,
+pub(super) struct CopyImage {
+    pub(super) texture: Texture,
+    pub(super) staging: Texture,
+    pub(super) buffer: Buffer,
+    pub(super) offset: usize,
+    pub(super) layout: Layout,
+    pub(super) first: usize,
+    pub(super) levels: usize,
+    pub(super) bytes: usize,
+    pub(super) alpha: u32,
+    pub(super) written: bool,
+    pub(super) initial: Vec<Vec<u8>>,
 }
 
 impl CopyImage {
-    fn transfer(&mut self, download: bool) {
+    pub(super) fn transfer(&mut self, download: bool) {
         for level in 0..self.levels {
             let mip = &self.layout.mips[self.first + level];
             let metal_bytes = if self.bytes == 12 { 16 } else { self.bytes };
@@ -214,6 +214,7 @@ pub(super) struct Bound {
     textures: Vec<(Texture, bool)>,
     _samplers: Vec<Sampler>,
     copies: Vec<CopyImage>,
+    ranges: Vec<(Range<u64>, MTLResourceID, bool, bool)>,
 }
 impl Bound {
     pub fn bind(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
@@ -231,6 +232,55 @@ impl Bound {
             encoder.setBuffer_offset_atIndex(Some(&self.table), 0, shader_msl::IMAGE_BUFFER);
         }
     }
+    pub fn bind_render(&self, encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, mesh: bool) {
+        let stages = if mesh {
+            MTLRenderStages::Mesh
+        } else {
+            MTLRenderStages::Fragment
+        };
+        for (texture, written) in &self.textures {
+            encoder.useResource_usage_stages(
+                ProtocolObject::from_ref(&**texture),
+                if *written {
+                    MTLResourceUsage::Read | MTLResourceUsage::Write
+                } else {
+                    MTLResourceUsage::Read
+                },
+                stages,
+            );
+        }
+        unsafe {
+            if mesh {
+                encoder.setMeshBuffer_offset_atIndex(
+                    Some(&self.table),
+                    0,
+                    shader_msl::IMAGE_BUFFER,
+                );
+            } else {
+                encoder.setFragmentBuffer_offset_atIndex(
+                    Some(&self.table),
+                    0,
+                    shader_msl::IMAGE_BUFFER,
+                );
+            }
+        }
+    }
+
+    pub fn overlaps(&self, range: Range<u64>) -> bool {
+        self.ranges
+            .iter()
+            .any(|(r, _, _, _)| r.start < range.end && range.start < r.end)
+    }
+
+    pub fn conflicts(&self, other: &Self) -> bool {
+        self.ranges.iter().any(|(a, _, aw, _)| {
+            other
+                .ranges
+                .iter()
+                .any(|(b, _, bw, _)| (*aw || *bw) && a.start < b.end && b.start < a.end)
+        })
+    }
+
     pub fn blit(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>, download: bool) {
         if self.copies.is_empty() || (download && !self.copies.iter().any(|copy| copy.written)) {
             return;
@@ -269,7 +319,30 @@ impl Cache {
         device: &Device,
         bindings: &[shader_msl::ImageBinding],
         regions: &Regions,
-        user: &[u32; 16],
+        user: &[u32],
+    ) -> Result<Option<Bound>, String> {
+        self.prepare_impl(device, bindings, regions, user, true)
+    }
+
+    /// Try a descriptor set that needs no CPU image transfers. A nonempty set
+    /// returning None needs a pass boundary and the normal prepare path.
+    pub fn prepare_linear(
+        &mut self,
+        device: &Device,
+        bindings: &[shader_msl::ImageBinding],
+        regions: &Regions,
+        user: &[u32],
+    ) -> Result<Option<Bound>, String> {
+        self.prepare_impl(device, bindings, regions, user, false)
+    }
+
+    fn prepare_impl(
+        &mut self,
+        device: &Device,
+        bindings: &[shader_msl::ImageBinding],
+        regions: &Regions,
+        user: &[u32],
+        allow_private: bool,
     ) -> Result<Option<Bound>, String> {
         if bindings.is_empty() {
             return Ok(None);
@@ -384,6 +457,9 @@ impl Cache {
             let range = address..address + layout.slice_size;
             let texture_id = texture.gpuResourceID();
             let private = staging.is_some();
+            if private && !allow_private {
+                return Ok(None);
+            }
             if ranges.iter().any(|(other, id, written, other_private)| {
                 *id != texture_id
                     && (binding.written || *written)
@@ -487,6 +563,7 @@ impl Cache {
             textures,
             _samplers: samplers,
             copies,
+            ranges,
         }))
     }
 }
