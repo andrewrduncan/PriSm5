@@ -180,8 +180,8 @@ fn verify_fill() -> bool {
 }
 
 fn dump(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
-    let mut file = std::fs::File::create(dir.join(name)).map_err(|e| format!("STOP verify dump: {e}"))?;
-    file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|e| format!("STOP verify dump: {e}"))
+    let mut file = std::fs::File::create(dir.join(name)).map_err(|e| format!("verify dump: {e}"))?;
+    file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|e| format!("verify dump: {e}"))
 }
 
 pub fn verify_pending() -> bool {
