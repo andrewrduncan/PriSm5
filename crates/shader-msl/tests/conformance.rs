@@ -53,11 +53,19 @@ fn run(
         case.expect.len() as u32 * 4,
         0,
     ]);
+    let scratch = buffer(&vec![
+        0;
+        (msl.scratch_bytes_per_lane * case.threads() / 4)
+            as usize
+    ]);
     let q = dev.newCommandQueue().ok_or("queue")?;
     let cb = q.commandBuffer().ok_or("command buffer")?;
     let enc = cb.computeCommandEncoder().ok_or("encoder")?;
     enc.setComputePipelineState(&pipeline);
-    for (idx, b) in [&input, &output, &user, &regions].into_iter().enumerate() {
+    for (idx, b) in [&input, &output, &user, &regions, &scratch]
+        .into_iter()
+        .enumerate()
+    {
         unsafe {
             enc.setBuffer_offset_atIndex(Some(b), 0, idx);
         }
@@ -145,6 +153,23 @@ fn conformance() {
                     match run(dev, c, &m) {
                         Ok(got) => {
                             let diffs = conformance::check(c, &got, 5);
+                            if !c.slots.is_empty() {
+                                let lanes = c.lanes() as usize;
+                                let bad = c
+                                    .expect
+                                    .chunks(lanes)
+                                    .zip(got.chunks(lanes))
+                                    .enumerate()
+                                    .filter(|(k, (w, g))| {
+                                        let default = conformance::Slot::default();
+                                        let slot = c.slots.get(*k).unwrap_or(&default);
+                                        w.iter()
+                                            .zip(*g)
+                                            .any(|(&w, &g)| !conformance::matches(slot, w, g))
+                                    })
+                                    .count();
+                                println!("slots {}: {bad}/{} failing", c.name, c.slots.len());
+                            }
                             if diffs.is_empty() {
                                 passed += 1;
                                 println!("pass {}", c.name);
