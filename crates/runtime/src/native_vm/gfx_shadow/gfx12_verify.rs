@@ -64,100 +64,140 @@ struct TypedScratch {
     before_native: Vec<u8>,
     native: Vec<u8>,
     dir: PathBuf,
+    deadline: Instant,
+}
+
+fn restore_original(target: images::PreparedNativeColourTarget, original: &[u8]) -> Result<(), String> {
+    // Recovery has its own bounded budget. Expiring the normal verification
+    // budget must not make restoring a modified target a one-shot try-lock.
+    // This budget can never authorize an additional native submission.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    match images::native_colour_transaction(target, deadline, |access| access.restore(original)) {
+        Ok(()) => Ok(()),
+        Err(e) if e == "guest mappings busy" => {
+            // A table timeout may be unrelated to the target. The existing
+            // remap exclusion and exact token check can still restore. Retry
+            // cache/I/O contention without retaining the remap guard.
+            let fallback_deadline = Instant::now() + Duration::from_millis(10);
+            loop {
+                let remaining = fallback_deadline.saturating_duration_since(Instant::now());
+                let _remap = crate::gpu::resident::try_arm_guard_for(remaining)
+                    .ok_or("STOP mapping timeout: cannot exclude remap for typed restore")?;
+                match images::native_colour_restore(target, original) {
+                    Ok(()) => return Ok(()),
+                    Err(why) if matches!(why.as_str(), "image cache busy" | "image upload batch busy" | "image readback busy") && Instant::now() < fallback_deadline => {
+                        drop(_remap);
+                        std::thread::sleep(Duration::from_micros(100));
+                    }
+                    Err(why) => return Err(format!("STOP cannot restore original typed colour: {why}")),
+                }
+            }
+        }
+        Err(e) => Err(format!("STOP cannot restore original typed colour: {e}")),
+    }
 }
 
 impl TypedScratch {
-    fn new(target: images::PreparedNativeColourTarget, dir: PathBuf, size: usize) -> Result<Self, String> {
-        let original = images::native_colour_snapshot(target)?;
-        if original.len() != size {
-            return Err("GFX12 typed snapshot has unexpected texel size".into());
-        }
-        dump(&dir, "original.raw", &original)?;
-        let before = (|| -> Result<Vec<u8>, String> {
-            if verify_fill() {
-                images::native_colour_fill(target, [1.0, 2.0, 3.0, 4.0])?;
+    fn new(target: images::PreparedNativeColourTarget, dir: PathBuf, size: usize, deadline: Instant) -> Result<Self, String> {
+        let mut original = None;
+        let mut filled = false;
+        let before = images::native_colour_transaction(target, deadline, |access| {
+            let bytes = access.snapshot()?;
+            if bytes.len() != size {
+                return Err("GFX12 typed snapshot has unexpected texel size".into());
             }
-            let before = images::native_colour_snapshot(target)?;
+            original = Some(bytes);
+            if verify_fill() {
+                // Even a partially failed fill may require restoration.
+                filled = true;
+                access.fill([1.0, 2.0, 3.0, 4.0])?;
+            }
+            let before = access.snapshot()?;
             if before.len() != size {
-                return Err("GFX12 typed pre-draw snapshot has unexpected texel size".into());
+                return Err("STOP GFX12 typed pre-draw snapshot has unexpected texel size".into());
             }
             if verify_fill() && !before.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 64, 0, 66, 0, 68]) {
-                return Err("GFX12 typed sentinel fill did not produce the expected texels".into());
+                return Err("STOP GFX12 typed sentinel fill did not produce the expected texels".into());
             }
+            Ok(before)
+        });
+        let before_native = match before.and_then(|before| {
+            dump(&dir, "original.raw", original.as_ref().unwrap())?;
             dump(&dir, "before-native.raw", &before)?;
             Ok(before)
-        })();
-        let before_native = match before {
-            Ok(v) => v,
+        }) {
+            Ok(before) => before,
             Err(e) => {
-                if verify_fill() {
-                    images::native_colour_restore(target, &original).map_err(|why| format!("STOP typed sentinel restore: {why}"))?;
+                if filled && !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+                    restore_original(target, original.as_ref().unwrap()).map_err(|why| format!("{why} (initial verifier refusal: {e})"))?;
                 }
                 return Err(e);
             }
         };
-        Ok(Self { target, original, before_native, native: Vec::new(), dir })
+        Ok(Self { target, original: original.unwrap(), before_native, native: Vec::new(), dir, deadline })
     }
 
     fn restore_original(&self) -> Result<(), String> {
-        images::native_colour_restore(self.target, &self.original)
-            .map_err(|e| format!("STOP cannot restore original typed colour: {e}"))
+        restore_original(self.target, &self.original)
     }
 
-    fn restore_pre_submit(&self) -> Result<(), String> {
+    fn restore_pre_submit(&self, why: &str) -> Result<(), String> {
+        if why.starts_with("STOP") || crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+            return Err(format!("STOP native verifier refused before submit: {why}"));
+        }
         if verify_fill() {
             self.restore_original()?;
         }
+        note_skipped(why);
         Ok(())
     }
 
     fn finish_native(&mut self) -> Result<usize, String> {
-        self.native = images::native_colour_snapshot(self.target)?;
-        if self.native.len() != self.before_native.len() {
-            return Err("STOP typed native snapshot has unexpected texel size".into());
-        }
-        // A typed restore makes the translated oracle start from precisely
-        // the same texels as the native draw, regardless of host tiling.
-        images::native_colour_restore(self.target, &self.before_native)?;
-        let before_translated = images::native_colour_snapshot(self.target)?;
-        if before_translated != self.before_native {
-            return Err("STOP GFX12 typed pre-draw texels differ".into());
-        }
+        let before_translated = images::native_colour_transaction(self.target, self.deadline, |access| {
+            self.native = access.snapshot()?;
+            if self.native.len() != self.before_native.len() {
+                return Err("STOP typed native snapshot has unexpected texel size".into());
+            }
+            access.restore(&self.before_native)?;
+            let before_translated = access.snapshot()?;
+            if before_translated != self.before_native {
+                return Err("STOP GFX12 typed pre-draw texels differ".into());
+            }
+            Ok(before_translated)
+        })?;
         dump(&self.dir, "native.raw", &self.native)?;
         dump(&self.dir, "before-translated.raw", &before_translated)?;
         Ok(self.before_native.iter().zip(&self.native).filter(|(a, b)| a != b).count())
     }
 
     fn finish_translated(self, note: &str) -> Result<Comparison, String> {
-        // CP has flushed the translated ticket. No image-cache guard or
-        // external lease is held while waiting for the guest mapping table.
-        let Some(_mapping) = crate::mem::mapping_read_for(Duration::from_secs(2)) else {
-            // A busy table alone does not invalidate the exact target. The
-            // remap/arming lock is a separate exclusion over actual remaps;
-            // take it only without the table, and recheck exact token ownership
-            // and repage sequence in the typed restore. If exclusion or restore
-            // fails we cannot safely replay the real draw.
-            let _remap = crate::gpu::resident::try_arm_guard_for(Duration::from_millis(10))
-                .ok_or("STOP mapping timeout: cannot exclude remap for typed restore")?;
-            self.restore_original()?;
-            return Ok(Comparison::Dropped("guest mapping table timed out".into()));
-        };
-        let translated = match images::native_colour_snapshot(self.target) {
-            Ok(bytes) => bytes,
-            Err(e) => {
+        // CP has flushed the translated ticket. The two-lock transaction waits
+        // without holding either lock against an unrelated holder.
+        let result = images::native_colour_transaction(self.target, self.deadline, |access| {
+            let translated = access.snapshot()?;
+            if translated.len() != self.native.len() {
+                return Err("STOP GFX12 typed translated snapshot has unexpected texel size".into());
+            }
+            let diff = translated.iter().zip(&self.native).filter(|(a, b)| a != b).count();
+            if verify_fill() {
+                if let Err(e) = access.restore(&self.original) {
+                    if diff != 0 {
+                        return Err(format!("STOP {diff} translated bytes differ; restore: {e}"));
+                    }
+                    return Err(e);
+                }
+            }
+            Ok((translated, diff))
+        });
+        let (translated, diff) = match result {
+            Ok(v) => v,
+            Err(e) if !e.starts_with("STOP") && !crate::gpu::exec::DEVICE_LOST.load(Relaxed) => {
                 self.restore_original()?;
                 return Ok(Comparison::Dropped(e));
             }
+            Err(e) => return Err(e),
         };
-        if verify_fill() {
-            self.restore_original()?;
-        }
-        if translated.len() != self.native.len() {
-            return Err("STOP GFX12 typed translated snapshot has unexpected texel size".into());
-        }
-        let diff = translated.iter().zip(&self.native).filter(|(a, b)| a != b).count();
         let detail = format!("{note}: {diff} of {} bytes differ", translated.len());
-        // Diagnostic I/O must never hide a comparison mismatch.
         let dumped = dump(&self.dir, "translated.raw", &translated);
         if diff != 0 { return Err(format!("STOP {detail}")); }
         if let Err(e) = dumped {
@@ -304,46 +344,68 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     let b = bpp((info >> 2) & 0x1f).ok_or("colour format")?;
     let es = stage(m, &d.es, &d.regs)?;
     let ps = stage(m, &d.ps, &d.regs)?;
-    let mut g = shadow_state(m)?;
-    let sh = g.as_mut().unwrap();
-    let (es_p, ps_p) = place(sh, d, &es, &ps)?;
-    let mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
-    let (target_base, span) = target.guest_range();
-    let expected_span = tiling::layout((attrib3 >> 14) & 31, b.trailing_zeros(), w, h, 1, false).ok_or("guest colour tiling")?.size(1);
-    if target_base != base || span < expected_span || mapping.phys_run(base, span).is_none() {
-        return Err("guest colour target span is not mapped".into());
-    }
-    if replacement {
-        // The graphics census caches code by address. A replacement must still
-        // use the bytes currently mapped for this draw, before native submission.
-        for stage in [&d.es, &d.ps] {
-            let code_base = stage.launch.code_base;
-            let len = (stage.words.len() as u64).checked_mul(4).ok_or("GFX12 shader size overflow")?;
-            let end = code_base.checked_add(len).ok_or("GFX12 shader address overflow")?;
-            if len == 0 || !mapping.find(code_base).is_some_and(|v| {
-                v.prot & crate::mem::PROT_CPU_READ != 0 && end <= v.end()
-            }) {
-                return Err("GFX12 replacement shader is not currently readable".into());
-            }
-            let current = unsafe { std::slice::from_raw_parts(code_base as *const u32, stage.words.len()) };
-            if current != stage.words.as_slice() {
-                return Err("GFX12 replacement shader code changed".into());
-            }
-        }
-    }
-    // The cache export owns the colour image through the native work, including
-    // the restore, and refuses asynchronous or pending translated use.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    // Each verifier access uses the same deadline and exact prepared token.
+    // No lock from that access is held while setting up the native lease.
     let typed = if let Some(root) = &root {
         std::fs::create_dir_all(root).map_err(|e| format!("verify dump directory: {e}"))?;
         let dir = root.join(format!("{}-{:08}", std::process::id(), NEXT_DUMP.fetch_add(1, Relaxed)));
         std::fs::create_dir(&dir).map_err(|e| format!("verify dump directory: {e}"))?;
-        Some(TypedScratch::new(target, dir, (u64::from(w) * u64::from(h) * b) as usize)?)
+        match TypedScratch::new(target, dir, (u64::from(w) * u64::from(h) * b) as usize, deadline) {
+            Ok(scratch) => Some(scratch),
+            Err(e) => {
+                if !e.starts_with("STOP") && !crate::gpu::exec::DEVICE_LOST.load(Relaxed) { note_skipped(&e); }
+                return Err(e);
+            }
+        }
     } else { None };
+    let prepared = (|| -> Result<_, String> {
+        let mut g = shadow_state_for(m, deadline.saturating_duration_since(Instant::now()))?;
+        let sh = g.as_mut().unwrap();
+        if sh.q.lost().is_some() { return Err("STOP native graphics queue lost".into()); }
+        if sh.q.completed() < sh.q.submitted() { return Err("native graphics queue still running".into()); }
+        let (es_p, ps_p) = place(sh, d, &es, &ps)?;
+        let mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
+        let (target_base, span) = target.guest_range();
+        let expected_span = tiling::layout((attrib3 >> 14) & 31, b.trailing_zeros(), w, h, 1, false).ok_or("guest colour tiling")?.size(1);
+        if target_base != base || span < expected_span || mapping.phys_run(base, span).is_none() {
+            return Err("guest colour target span is not mapped".into());
+        }
+        if replacement {
+            // The graphics census caches code by address. A replacement must still
+            // use the bytes currently mapped for this draw, before native submission.
+            for stage in [&d.es, &d.ps] {
+                let code_base = stage.launch.code_base;
+                let len = (stage.words.len() as u64).checked_mul(4).ok_or("GFX12 shader size overflow")?;
+                let end = code_base.checked_add(len).ok_or("GFX12 shader address overflow")?;
+                if len == 0 || !mapping.find(code_base).is_some_and(|v| {
+                    v.prot & crate::mem::PROT_CPU_READ != 0 && end <= v.end()
+                }) {
+                    return Err("GFX12 replacement shader is not currently readable".into());
+                }
+                let current = unsafe { std::slice::from_raw_parts(code_base as *const u32, stage.words.len()) };
+                if current != stage.words.as_slice() {
+                    return Err("GFX12 replacement shader code changed".into());
+                }
+            }
+        }
+        Ok((g, es_p, ps_p, mapping))
+    })();
+    let (mut g, es_p, ps_p, mapping) = match prepared {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(typed) = &typed { typed.restore_pre_submit(&e)?; }
+            return Err(e);
+        }
+    };
+    let sh = g.as_mut().unwrap();
     let lease = unsafe { images::export_draw_exact_why(target, &[], &[], None, None) };
     let lease = match lease {
         Ok(lease) => lease,
         Err(e) => {
-            if let Some(typed) = &typed { typed.restore_pre_submit()?; }
+            drop(mapping);
+            drop(g);
+            if let Some(typed) = &typed { typed.restore_pre_submit(e)?; }
             return Err(e.into());
         }
     };
@@ -392,7 +454,9 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         Ok(v) => v,
         Err(e) => {
             unsafe { lease.cancel() }.map_err(|why| format!("STOP cancelling colour lease: {why}"))?;
-            if let Some(typed) = &typed { typed.restore_pre_submit()?; }
+            drop(mapping);
+            drop(g);
+            if let Some(typed) = &typed { typed.restore_pre_submit(&e)?; }
             return Err(e);
         }
     };
@@ -402,11 +466,26 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     sh.label.write(0, &[0; 8]);
     ib.release(sh.label.va, Some(n), false, true);
     let waits = [(sync.handle, lease.ready.1)];
-    let submit = match m.vm.with_bo_list_plus(&[buf.kms], || {}, |l| sh.q.submit(&mut ib, &waits, l)) {
+    // The synchronous queue's preceding ticket was checked before the lease.
+    // Reserve the IB before acquiring any VM state or event locks.
+    let reserved = match sh.q.reserve(&mut ib) {
+        Ok(reserved) => reserved,
+        Err(e) => {
+            unsafe { lease.cancel() }.map_err(|why| format!("STOP cancelling colour lease: {why}"))?;
+            drop(mapping);
+            drop(g);
+            let why = format!("native IB reservation: {e:?}");
+            if let Some(typed) = &typed { typed.restore_pre_submit(&why)?; }
+            return Err(why);
+        }
+    };
+    let submit = match m.vm.try_with_bo_list_plus(&[buf.kms], || {}, |l| sh.q.submit_reserved(reserved, &waits, l)) {
         Ok(submit) => submit,
         Err(e) => {
             unsafe { lease.cancel() }.map_err(|why| format!("STOP cancelling colour lease: {why}"))?;
-            if let Some(typed) = &typed { typed.restore_pre_submit()?; }
+            drop(mapping);
+            drop(g);
+            if let Some(typed) = &typed { typed.restore_pre_submit("native BO list refused")?; }
             return Err(format!("bo list: {e}"));
         }
     };
@@ -437,6 +516,8 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         crate::gpu::exec::lose_device();
         return Err("STOP colour target remapped during guarded handoff".into());
     }
+    drop(mapping);
+    drop(g);
     let Some(mut scratch) = typed else {
         return Ok(format!("auto {}x1, target 0 {base:#x}, {identity}", d.count));
     };
@@ -455,7 +536,6 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
             return Err(format!("GFX12 verification dropped after native draw: {e}"));
         }
     };
-    drop(mapping);
     let note = format!("auto {}x1, target 0 {base:#x}, {changed} bytes changed, {identity}", d.count);
     // A zero-change comparison cannot certify that the shader wrote pixels.
     let clean_pair = if changed > 0 { pair } else { None };

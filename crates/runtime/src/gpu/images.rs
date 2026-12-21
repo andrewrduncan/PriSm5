@@ -1812,6 +1812,11 @@ static READBACK: Mutex<Option<(hal::Buffer, hal::Memory, usize, u64)>> = Mutex::
 /// minutes, 2026-12-19): the kernel gathers large pages while every submission waits for it.
 fn readback(size: u64) -> Result<(parking_lot::MutexGuard<'static, Option<(hal::Buffer, hal::Memory, usize, u64)>>, hal::Buffer, *mut u8), String> {
     let mut g = READBACK.lock();
+    let (buf, ptr) = readback_locked(&mut g, size)?;
+    Ok((g, buf, ptr))
+}
+
+fn readback_locked(g: &mut Option<(hal::Buffer, hal::Memory, usize, u64)>, size: u64) -> Result<(hal::Buffer, *mut u8), String> {
     if g.as_ref().is_none_or(|r| r.3 < size) {
         let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST)?;
         if let Some((b, m, ..)) = g.replace((buf, mem, ptr as usize, size)) {
@@ -1819,8 +1824,7 @@ fn readback(size: u64) -> Result<(parking_lot::MutexGuard<'static, Option<(hal::
         }
     }
     let r = g.as_ref().ok_or("no read-back buffer")?;
-    let (buf, ptr) = (r.0, r.2 as *mut u8);
-    Ok((g, buf, ptr))
+    Ok((r.0, r.2 as *mut u8))
 }
 
 /// A NaN census asked for by `picture_channel_check` (taken by the flip thread).
@@ -4596,9 +4600,52 @@ pub fn flush_uploads() {
         return;
     }
     let mut g = BATCHED.lock();
+    flush_uploads_locked(&mut g);
+}
+
+fn flush_uploads_locked(g: &mut Option<Batched>) {
     let Some(b) = g.as_mut() else { return };
     b.submit_open();
     b.reap(u64::MAX);
+}
+
+#[cfg(target_os = "linux")]
+fn try_upload_batch_lock() -> Result<parking_lot::MutexGuard<'static, Option<Batched>>, &'static str> {
+    BATCHED.try_lock().ok_or("image upload batch busy")
+}
+
+/// Flush only if the upload lock can be acquired without waiting under the
+/// verifier's other guards. A transaction retries before it mutates an image.
+#[cfg(target_os = "linux")]
+fn try_flush_uploads() -> Result<(), &'static str> {
+    if BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 { return Ok(()); }
+    let mut g = try_upload_batch_lock()?;
+    // Submit pending upload commands. Reaping unrelated staging allocations
+    // can take the staging pool lock and is left to ordinary cleanup.
+    if let Some(b) = g.as_mut() { b.submit_open(); }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_prepare_uploads(deadline: std::time::Instant) -> Result<(), &'static str> {
+    if BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 { return Ok(()); }
+    let mut g = BATCHED.try_lock_for(deadline.saturating_duration_since(std::time::Instant::now()))
+        .ok_or("image upload batch busy")?;
+    if let Some(b) = g.as_mut() { b.submit_open(); }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn verifier_io_lock_contention_refuses_without_gpu_work() {
+    let read = READBACK.lock();
+    assert!(READBACK.try_lock().is_none());
+    drop(read);
+    let batch = BATCHED.lock();
+    // The same preflight used by a live upload refuses without touching GPU
+    // state, or mutating the global live-upload counter in a CPU test.
+    assert_eq!(try_upload_batch_lock().err(), Some("image upload batch busy"));
+    drop(batch);
 }
 
 /// Pages of a texture are checked for CPU writes in SLICES interleaved
@@ -5647,10 +5694,17 @@ pub fn prepare_native_colour_target(s: &Surface, guest_span: u64) -> Result<Prep
 
 /// Acquire the same cache identity as the prepared attachment, after the caller
 /// has completed translated recording and while no external image lease is live.
-/// The caller holds the route and guest mapping exclusion across the entire
-/// verification transaction, including its native and translated submissions.
+/// The caller holds the route and guest mapping exclusion while this access
+/// runs. The exact prepared token is rechecked after every reacquisition.
 #[cfg(target_os = "linux")]
 fn native_colour_verify_guard(target: PreparedNativeColourTarget) -> Result<parking_lot::MutexGuard<'static, Option<Images>>, String> {
+    let guard = IMAGES.try_lock().ok_or("image cache busy")?;
+    native_colour_validate_locked(target, &guard)?;
+    Ok(guard)
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_validate_locked(target: PreparedNativeColourTarget, guard: &Option<Images>) -> Result<(), String> {
     use hal::Backend;
     use std::sync::atomic::Ordering;
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
@@ -5659,7 +5713,6 @@ fn native_colour_verify_guard(target: PreparedNativeColourTarget) -> Result<park
     }
     let point = super::exec::next_seq().saturating_sub(1);
     if super::exec::completed_seq() < point { return Err("translated batch not complete".into()); }
-    let guard = IMAGES.try_lock().ok_or("image cache busy")?;
     let im = guard.as_ref().ok_or("cache uninitialized")?;
     if super::vk::image_export::active() || super::exec::next_seq().saturating_sub(1) != point
         || im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)) {
@@ -5673,8 +5726,7 @@ fn native_colour_verify_guard(target: PreparedNativeColourTarget) -> Result<park
         || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
         return Err("prepared colour target ownership, layout or backing changed".into());
     }
-    native_colour_verify_complete(target, img.span)?;
-    Ok(guard)
+    native_colour_verify_complete(target, img.span)
 }
 
 #[cfg(target_os = "linux")]
@@ -5685,61 +5737,163 @@ fn native_colour_verify_complete(target: PreparedNativeColourTarget, span: u64) 
     Ok(())
 }
 
+/// One typed access to the exact prepared image, under both guest mapping
+/// exclusion and the image-cache lock. No native external lease is live.
+#[cfg(target_os = "linux")]
+pub struct NativeColourAccess<'a> {
+    target: PreparedNativeColourTarget,
+    images: &'a mut Images,
+    // The shared readback lock was acquired and pending uploads were
+    // flushed before the verifier callback.
+    readback: &'a mut Option<(hal::Buffer, hal::Memory, usize, u64)>,
+}
+
+#[cfg(target_os = "linux")]
+impl NativeColourAccess<'_> {
+    pub fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+        let target = self.target;
+        let im = &mut *self.images;
+        native_colour_verify_complete(target, im.map[&target.key].span)?;
+        let span = im.map[&target.key].span;
+        let key = target.key;
+        let bytes = im.read_back_slice_locked(target.image, key.format, hal::Aspects::COLOR, key.width, key.height, 0, 0, 1, 1, self.readback, false)?;
+        native_colour_verify_complete(target, span)?;
+        Ok(bytes)
+    }
+
+    pub fn restore(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let target = self.target;
+        let im = &mut *self.images;
+        native_colour_verify_complete(target, im.map[&target.key].span)?;
+        let span = im.map[&target.key].span;
+        let key = target.key;
+        let size = u64::from(key.width).checked_mul(u64::from(key.height)).and_then(|pixels| pixels.checked_mul(8)).ok_or("target snapshot size overflow")?;
+        if bytes.len() as u64 != size { return Err("target snapshot size mismatch".into()); }
+        let (buffer, memory, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_SRC)?;
+        unsafe { std::slice::from_raw_parts_mut(ptr, bytes.len()).copy_from_slice(bytes); }
+        im.one_shot_after_flush(None, |cmd| {
+            let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL | hal::Stages::HOST, hal::Stages::TRANSFER, &[before], &[]);
+            let region = hal::BufferImageCopy::default()
+                .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .image_extent(hal::Extent3D { width: key.width, height: key.height, depth: 1 });
+            hal::Cmd::raw(cmd).copy_buffer_to_image(buffer, target.image, hal::Layout::General, &[region]);
+            let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+        });
+        hal::free_buffer(buffer, memory);
+        native_colour_verify_complete(target, span)
+    }
+
+    pub fn fill(&mut self, colour: [f32; 4]) -> Result<(), String> {
+        let target = self.target;
+        let im = &mut *self.images;
+        native_colour_verify_complete(target, im.map[&target.key].span)?;
+        let span = im.map[&target.key].span;
+        let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+        im.one_shot_after_flush(None, |cmd| {
+            let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+            hal::Cmd::raw(cmd).clear_color_image(target.image, hal::Layout::General, hal::ClearColor::Float(colour), &[range]);
+            let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+        });
+        native_colour_verify_complete(target, span)
+    }
+}
+
+/// Wait for both locks without waiting for the cache while holding the mapping
+/// table (ordinary image upload may query that table under the cache lock).
+/// Every acquired pair revalidates the exact image and repage sequence.
+#[cfg(target_os = "linux")]
+pub fn native_colour_transaction<T>(target: PreparedNativeColourTarget, deadline: std::time::Instant, operation: impl FnOnce(&mut NativeColourAccess<'_>) -> Result<T, String>) -> Result<T, String> {
+    use std::time::Instant;
+    loop {
+        if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("device lost during native colour verification".into());
+        }
+        native_colour_prepare_uploads(deadline)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let mapping = crate::mem::mapping_read_for(remaining).ok_or("guest mappings busy")?;
+        if let Some(mut cache) = IMAGES.try_lock() {
+            match native_colour_validate_locked(target, &cache) {
+                Ok(()) => {
+                    let busy = if let Some(mut readback) = READBACK.try_lock() {
+                        match try_flush_uploads() {
+                            Ok(()) => {
+                                // A deferred upload of some other image may
+                                // start later, but the exact target cannot be
+                                // replaced or acquire a new cache upload under
+                                // the held IMAGES and mapping guards.
+                                match native_colour_validate_locked(target, &cache) {
+                                    Ok(()) => {
+                                        // Allocate or grow the typed readback buffer before any
+                                        // callback mutation. Subsequent snapshots reuse it.
+                                        let key = target.key;
+                                        let size = u64::from(key.width).checked_mul(u64::from(key.height))
+                                            .and_then(|pixels| pixels.checked_mul(8)).ok_or("target snapshot size overflow")?;
+                                        readback_locked(&mut readback, size)?;
+                                        return operation(&mut NativeColourAccess { target, images: cache.as_mut().unwrap(), readback: &mut readback });
+                                    }
+                                    Err(e) if matches!(e.as_str(), "translated batch not complete" | "native colour verification has pending work") => e,
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            Err(reason) => reason.into(),
+                        }
+                    } else { "image readback busy".into() };
+                    drop(cache);
+                    drop(mapping);
+                    if Instant::now() >= deadline { return Err(busy); }
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                    continue;
+                }
+                Err(e) if matches!(e.as_str(), "translated batch not complete" | "native colour verification has pending work") && Instant::now() < deadline => {
+                    drop(cache);
+                    drop(mapping);
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        drop(mapping);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Err("image cache busy".into()); }
+        // Wait for the contending holder without holding any mapping lock.
+        drop(IMAGES.try_lock_for(remaining).ok_or("image cache busy")?);
+    }
+}
+
 /// Read the full prepared RGBA16F target as tightly packed Vulkan texel bytes.
-/// Call with the route and mapping exclusion and no outstanding translated work.
+/// Call with route and mapping exclusion and no outstanding translated work.
 #[cfg(target_os = "linux")]
 pub fn native_colour_snapshot(target: PreparedNativeColourTarget) -> Result<Vec<u8>, String> {
     let mut guard = native_colour_verify_guard(target)?;
-    let im = guard.as_mut().unwrap();
-    let span = im.map[&target.key].span;
-    let key = target.key;
-    let bytes = im.read_back_slice(target.image, key.format, hal::Aspects::COLOR, key.width, key.height, 0, 0, 1, 1)?;
-    native_colour_verify_complete(target, span)?;
-    Ok(bytes)
+    let mut readback = READBACK.try_lock().ok_or("image readback busy")?;
+    try_flush_uploads()?;
+    native_colour_validate_locked(target, &guard)?;
+    NativeColourAccess { target, images: guard.as_mut().unwrap(), readback: &mut readback }.snapshot()
 }
 
 /// Restore a full tightly packed snapshot of the same prepared RGBA16F target.
-/// Call under the same verification transaction exclusion as native_colour_snapshot.
 #[cfg(target_os = "linux")]
 pub fn native_colour_restore(target: PreparedNativeColourTarget, bytes: &[u8]) -> Result<(), String> {
     let mut guard = native_colour_verify_guard(target)?;
-    let im = guard.as_mut().unwrap();
-    let span = im.map[&target.key].span;
-    let key = target.key;
-    let size = u64::from(key.width).checked_mul(u64::from(key.height)).and_then(|pixels| pixels.checked_mul(8)).ok_or("target snapshot size overflow")?;
-    if bytes.len() as u64 != size { return Err("target snapshot size mismatch".into()); }
-    let (buffer, memory, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_SRC)?;
-    unsafe { std::slice::from_raw_parts_mut(ptr, bytes.len()).copy_from_slice(bytes); }
-    im.one_shot(|cmd| {
-        let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
-        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL | hal::Stages::HOST, hal::Stages::TRANSFER, &[before], &[]);
-        let region = hal::BufferImageCopy::default()
-            .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-            .image_extent(hal::Extent3D { width: key.width, height: key.height, depth: 1 });
-        hal::Cmd::raw(cmd).copy_buffer_to_image(buffer, target.image, hal::Layout::General, &[region]);
-        let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
-        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
-    });
-    hal::free_buffer(buffer, memory);
-    native_colour_verify_complete(target, span)
+    let mut readback = READBACK.try_lock().ok_or("image readback busy")?;
+    try_flush_uploads()?;
+    native_colour_validate_locked(target, &guard)?;
+    NativeColourAccess { target, images: guard.as_mut().unwrap(), readback: &mut readback }.restore(bytes)
 }
 
-/// Fill the full prepared RGBA16F attachment with a typed Vulkan colour.
-/// Call under the same verification transaction exclusion as native_colour_snapshot.
+/// Fill the full prepared RGBA16F attachment under caller mapping exclusion.
 #[cfg(target_os = "linux")]
 pub fn native_colour_fill(target: PreparedNativeColourTarget, colour: [f32; 4]) -> Result<(), String> {
     let mut guard = native_colour_verify_guard(target)?;
-    let im = guard.as_mut().unwrap();
-    let span = im.map[&target.key].span;
-    let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
-    im.one_shot(|cmd| {
-        let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
-        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
-        hal::Cmd::raw(cmd).clear_color_image(target.image, hal::Layout::General, hal::ClearColor::Float(colour), &[range]);
-        let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
-        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
-    });
-    native_colour_verify_complete(target, span)
+    let mut readback = READBACK.try_lock().ok_or("image readback busy")?;
+    try_flush_uploads()?;
+    native_colour_validate_locked(target, &guard)?;
+    NativeColourAccess { target, images: guard.as_mut().unwrap(), readback: &mut readback }.fill(colour)
 }
 
 /// The exact current colour layout before any verifier mutation or certificate lookup.
@@ -6490,7 +6644,8 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
     // A newly created target or sampled image may have its initialization/upload
     // in the shared open cache command buffer, outside im.inflight. Submit it
     // ahead of the main-queue release while the routing/cache exclusion is held.
-    flush_uploads();
+    if c.sampled_export_gfx12 && matches!(&targets, NativeColourTargets::Exact(_)) { try_flush_uploads()?; }
+    else { flush_uploads(); }
     if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost or queued handoff no longer ready"); }
     if queued.is_some() && !super::exec::queued_image_handoff_ready(point) { return Err("device lost or queued handoff no longer ready"); }
     super::vk::image_export::set_active(true);
@@ -9440,10 +9595,15 @@ impl Images {
     /// value) when given.
     #[track_caller]
     fn one_shot_after(&mut self, wait: Option<(hal::Timeline, u64)>, f: impl FnOnce(hal::CmdBuffer)) {
-        let at = std::panic::Location::caller();
         // (Its timestamps: `stamp`, `note_upload_span`. After the batched
         // uploads recorded before it, `tune upload_batch`.)
         flush_uploads();
+        self.one_shot_after_flush(wait, f);
+    }
+
+    #[track_caller]
+    fn one_shot_after_flush(&mut self, wait: Option<(hal::Timeline, u64)>, f: impl FnOnce(hal::CmdBuffer)) {
+        let at = std::panic::Location::caller();
         unsafe {
             hal::begin(self.cmd, true).ok();
             stamp(self.cmd, self.qp, 0);
@@ -14291,6 +14451,12 @@ impl Images {
     /// Readback of consecutive array layers, or a whole 3D mip (depth > 1).
     #[allow(clippy::too_many_arguments)]
     fn read_back_slice(&mut self, image: hal::Image, format: hal::Format, aspect: hal::Aspects, width: u32, height: u32, level: u32, layer: u32, depth: u32, layers: u32) -> Result<Vec<u8>, String> {
+        let mut readback = READBACK.lock();
+        self.read_back_slice_locked(image, format, aspect, width, height, level, layer, depth, layers, &mut readback, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_back_slice_locked(&mut self, image: hal::Image, format: hal::Format, aspect: hal::Aspects, width: u32, height: u32, level: u32, layer: u32, depth: u32, layers: u32, readback: &mut Option<(hal::Buffer, hal::Memory, usize, u64)>, flush: bool) -> Result<Vec<u8>, String> {
         let bpp = if aspect == hal::Aspects::STENCIL {
             1
         } else if aspect == hal::Aspects::DEPTH {
@@ -14299,8 +14465,9 @@ impl Images {
             texel_bytes(format) as u64
         };
         let size = bpp * width as u64 * height as u64 * depth as u64 * layers as u64;
-        let (_held, buf, ptr) = readback(size)?;
-        self.one_shot(|cmd| {
+        let (buf, ptr) = readback_locked(readback, size)?;
+        if flush { flush_uploads(); }
+        self.one_shot_after_flush(None, |cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let region = hal::BufferImageCopy::default()
