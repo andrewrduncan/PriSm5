@@ -6,9 +6,8 @@
 //! owns: the lifted ES (NGG primitive) and PS programs, their user data with the attribute ring,
 //! and the graphics preamble. One PM4 sequence per draw on the graphics lane.
 use super::*;
-use crate::pm4::gfx::{attr_ring_bytes, attr_ring_descriptor, preamble_gfx11};
+use crate::pm4::gfx::{attr_ring_bytes, attr_ring_descriptor, preamble_gfx11, GFX12_POS_RING_BYTES, GFX12_RING_BYTES};
 use crate::pm4::reemit;
-use crate::pm4::gfx::{GFX12_POS_RING_BYTES, GFX12_RING_BYTES};
 use crate::pm4::gfx12_state::{self, ColorLayout, ColorTarget, PreallocatedPieceContext, PreallocatedPieceDraw};
 use crate::program::graphics;
 use guest_gpu::ir::Draw;
@@ -296,6 +295,11 @@ impl NativeBackend {
         let mut spans = Access { reads: Some(Vec::new()), writes: Some(vec![(target.va, bytes)]) };
         let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, &read, Some(&mut spans))?;
         let (_, ps) = self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, &read, Some(&mut spans))?;
+        if spans.reads.as_ref().is_some_and(|reads| reads.iter().any(|&(start, len)| {
+            start < target.va.saturating_add(bytes) && target.va < start.saturating_add(len)
+        })) {
+            return Err("GFX12 draw aliases the colour target and a shader input".into());
+        }
         let es_ring = es.ring.filter(|r| r.param_exports == 1 && r.user_sgpr == 8 && r.host_user_sgprs == 12)
             .ok_or("GFX12 draw requires one interpolant and the calibrated attribute-ring SGPRs")?;
         if ps.ring.is_some() || ((sh(PS.1 + 1) >> 1) & 31) != 4 {
@@ -358,7 +362,7 @@ impl NativeBackend {
                     return Err("GFX12 draw needs a closed un-swizzled read-only V#".into());
                 }
                 let base = u64::from(*lo) | u64::from(hi & 0xffff) << 32;
-                let len = u64::from(stride.max(1)) * u64::from(*records) + 3;
+                let len = u64::from(stride.max(1)) * u64::from(*records) + 15;
                 if base == 0 || *records == 0 || !self.queues.vm().gpu_live(base, len) {
                     return Err("GFX12 draw V# lies outside the live VM".into());
                 }
