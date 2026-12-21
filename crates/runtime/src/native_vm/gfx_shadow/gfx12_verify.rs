@@ -67,53 +67,71 @@ struct TypedScratch {
     deadline: Instant,
 }
 
+fn restore_original(target: images::PreparedNativeColourTarget, original: &[u8], deadline: Instant) -> Result<(), String> {
+    loop {
+        let restored = images::native_colour_transaction(target, deadline, |access| access.restore(original));
+        match restored {
+            Ok(()) => return Ok(()),
+            Err(e) if e == "guest mappings busy" => {
+                // The table may be busy for an unrelated allocation. A
+                // remap exclusion and exact token check can still restore.
+                let _remap = crate::gpu::resident::try_arm_guard_for(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(10)))
+                    .ok_or("STOP mapping timeout: cannot exclude remap for typed restore")?;
+                return images::native_colour_restore(target, original)
+                    .map_err(|why| format!("STOP cannot restore original typed colour: {why}"));
+            }
+            Err(e) if matches!(e.as_str(), "image upload batch busy" | "image readback busy") && Instant::now() < deadline => {
+                // These refusals precede a Vulkan write. The transaction has
+                // dropped both locks, so the contending operation can finish.
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            Err(e) => return Err(format!("STOP cannot restore original typed colour: {e}")),
+        }
+    }
+}
+
 impl TypedScratch {
     fn new(target: images::PreparedNativeColourTarget, dir: PathBuf, size: usize, deadline: Instant) -> Result<Self, String> {
-        let (original, before_native) = images::native_colour_transaction(target, deadline, |access| {
-            let original = access.snapshot()?;
-            if original.len() != size {
+        let mut original = None;
+        let mut filled = false;
+        let before = images::native_colour_transaction(target, deadline, |access| {
+            let bytes = access.snapshot()?;
+            if bytes.len() != size {
                 return Err("GFX12 typed snapshot has unexpected texel size".into());
             }
-            dump(&dir, "original.raw", &original)?;
-            let before = (|| -> Result<Vec<u8>, String> {
-                if verify_fill() {
-                    access.fill([1.0, 2.0, 3.0, 4.0])?;
-                }
-                let before = access.snapshot()?;
-                if before.len() != size {
-                    return Err("GFX12 typed pre-draw snapshot has unexpected texel size".into());
-                }
-                if verify_fill() && !before.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 64, 0, 66, 0, 68]) {
-                    return Err("STOP GFX12 typed sentinel fill did not produce the expected texels".into());
-                }
-                dump(&dir, "before-native.raw", &before)?;
-                Ok(before)
-            })();
-            match before {
-                Ok(before) => Ok((original, before)),
-                Err(e) => {
-                    if verify_fill() {
-                        access.restore(&original).map_err(|why| format!("STOP typed sentinel restore: {why}"))?;
-                    }
-                    Err(e)
-                }
+            original = Some(bytes);
+            if verify_fill() {
+                // Even a partially failed fill may require restoration.
+                filled = true;
+                access.fill([1.0, 2.0, 3.0, 4.0])?;
             }
-        })?;
-        Ok(Self { target, original, before_native, native: Vec::new(), dir, deadline })
+            let before = access.snapshot()?;
+            if before.len() != size {
+                return Err("STOP GFX12 typed pre-draw snapshot has unexpected texel size".into());
+            }
+            if verify_fill() && !before.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 64, 0, 66, 0, 68]) {
+                return Err("STOP GFX12 typed sentinel fill did not produce the expected texels".into());
+            }
+            Ok(before)
+        });
+        let before_native = match before.and_then(|before| {
+            dump(&dir, "original.raw", original.as_ref().unwrap())?;
+            dump(&dir, "before-native.raw", &before)?;
+            Ok(before)
+        }) {
+            Ok(before) => before,
+            Err(e) => {
+                if filled && !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+                    restore_original(target, original.as_ref().unwrap(), deadline)?;
+                }
+                return Err(e);
+            }
+        };
+        Ok(Self { target, original: original.unwrap(), before_native, native: Vec::new(), dir, deadline })
     }
 
     fn restore_original(&self) -> Result<(), String> {
-        let restored = images::native_colour_transaction(self.target, self.deadline, |access| access.restore(&self.original));
-        if restored.as_ref().is_err_and(|e| e == "guest mappings busy") {
-            // A table timeout may be unrelated to the target. Actual remap
-            // exclusion plus the exact token check permits restoration without
-            // the table, if neither lock nor backing is busy.
-            let _remap = crate::gpu::resident::try_arm_guard_for(self.deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(10)))
-                .ok_or("STOP mapping timeout: cannot exclude remap for typed restore")?;
-            return images::native_colour_restore(self.target, &self.original)
-                .map_err(|e| format!("STOP cannot restore original typed colour: {e}"));
-        }
-        restored.map_err(|e| format!("STOP cannot restore original typed colour: {e}"))
+        restore_original(self.target, &self.original, self.deadline)
     }
 
     fn restore_pre_submit(&self, why: &str) -> Result<(), String> {
@@ -125,7 +143,7 @@ impl TypedScratch {
     }
 
     fn finish_native(&mut self) -> Result<usize, String> {
-        images::native_colour_transaction(self.target, self.deadline, |access| {
+        let before_translated = images::native_colour_transaction(self.target, self.deadline, |access| {
             self.native = access.snapshot()?;
             if self.native.len() != self.before_native.len() {
                 return Err("STOP typed native snapshot has unexpected texel size".into());
@@ -135,10 +153,11 @@ impl TypedScratch {
             if before_translated != self.before_native {
                 return Err("STOP GFX12 typed pre-draw texels differ".into());
             }
-            dump(&self.dir, "native.raw", &self.native)?;
-            dump(&self.dir, "before-translated.raw", &before_translated)?;
-            Ok(self.before_native.iter().zip(&self.native).filter(|(a, b)| a != b).count())
-        })
+            Ok(before_translated)
+        })?;
+        dump(&self.dir, "native.raw", &self.native)?;
+        dump(&self.dir, "before-translated.raw", &before_translated)?;
+        Ok(self.before_native.iter().zip(&self.native).filter(|(a, b)| a != b).count())
     }
 
     fn finish_translated(self, note: &str) -> Result<Comparison, String> {
@@ -146,31 +165,38 @@ impl TypedScratch {
         // without holding either lock against an unrelated holder.
         let result = images::native_colour_transaction(self.target, self.deadline, |access| {
             let translated = access.snapshot()?;
-            if verify_fill() {
-                access.restore(&self.original).map_err(|e| format!("STOP cannot restore original typed colour: {e}"))?;
-            }
             if translated.len() != self.native.len() {
                 return Err("STOP GFX12 typed translated snapshot has unexpected texel size".into());
             }
             let diff = translated.iter().zip(&self.native).filter(|(a, b)| a != b).count();
-            let detail = format!("{note}: {diff} of {} bytes differ", translated.len());
-            let dumped = dump(&self.dir, "translated.raw", &translated);
-            if diff != 0 { return Err(format!("STOP {detail}")); }
-            if let Err(e) = dumped {
-                if !verify_fill() {
-                    access.restore(&self.original).map_err(|why| format!("STOP cannot restore original typed colour: {why}"))?;
+            if verify_fill() {
+                if let Err(e) = access.restore(&self.original) {
+                    if diff != 0 {
+                        return Err(format!("STOP {diff} translated bytes differ; restore: {e}"));
+                    }
+                    return Err(e);
                 }
-                return Ok(Comparison::Dropped(e));
             }
-            Ok(Comparison::Matched(detail))
+            Ok((translated, diff))
         });
-        match result {
+        let (translated, diff) = match result {
+            Ok(v) => v,
             Err(e) if !e.starts_with("STOP") && !crate::gpu::exec::DEVICE_LOST.load(Relaxed) => {
                 self.restore_original()?;
-                Ok(Comparison::Dropped(e))
+                return Ok(Comparison::Dropped(e));
             }
-            result => result,
+            Err(e) => return Err(e),
+        };
+        let detail = format!("{note}: {diff} of {} bytes differ", translated.len());
+        let dumped = dump(&self.dir, "translated.raw", &translated);
+        if diff != 0 { return Err(format!("STOP {detail}")); }
+        if let Err(e) = dumped {
+            if !verify_fill() {
+                self.restore_original()?;
+            }
+            return Ok(Comparison::Dropped(e));
         }
+        Ok(Comparison::Matched(detail))
     }
 }
 
