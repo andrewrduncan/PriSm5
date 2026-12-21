@@ -28,10 +28,6 @@ pub struct Mem {
     slab: u32,
     /// The memory type of an allocation of its own (NO_TYPE: not known, or a slab's).
     ty: u32,
-    /// Unique allocation identity for a dedicated export, zero for ordinary memory.
-    export_id: u64,
-    export_handle: vk::ExternalMemoryHandleTypeFlags,
-    export_alignment: u64,
 }
 
 const OWN: u32 = u32::MAX;
@@ -42,7 +38,7 @@ const SYS: u32 = u32::MAX - 1;
 impl Mem {
     #[cfg(test)]
     pub(super) fn test_empty() -> Self {
-        Self { memory: ash::vk::DeviceMemory::null(), offset: 0, size: 0, slab: OWN, ty: NO_TYPE, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 }
+        Self { memory: ash::vk::DeviceMemory::null(), offset: 0, size: 0, slab: OWN, ty: NO_TYPE }
     }
 
     /// Whether it is system memory (`SYS`), not video memory.
@@ -54,14 +50,6 @@ impl Mem {
     pub fn slab(&self) -> Option<u32> {
         (self.slab != OWN && self.slab != SYS).then_some(self.slab)
     }
-
-    pub fn export_id(&self) -> Option<u64> {
-        (self.export_id != 0).then_some(self.export_id)
-    }
-
-    pub fn export_handle(&self) -> vk::ExternalMemoryHandleTypeFlags { self.export_handle }
-
-    pub fn export_alignment(&self) -> u64 { self.export_alignment }
 
     /// Its size, bytes.
     pub fn bytes(&self) -> u64 {
@@ -194,7 +182,7 @@ fn take_kept(req: &vk::MemoryRequirements) -> Option<Mem> {
     drop(g);
     KEPT_STATS[0].fetch_add(1, Relaxed);
     KEPT_STATS[1].fetch_add(k.size, Relaxed);
-    Some(Mem { memory: k.memory, offset: 0, size: k.size, slab: OWN, ty: k.ty, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 })
+    Some(Mem { memory: k.memory, offset: 0, size: k.size, slab: OWN, ty: k.ty })
 }
 
 /// Keeps the memory of a freed image; false: the driver is to have it back.
@@ -341,7 +329,7 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
     STATS[2].fetch_add(1, Relaxed);
     STATS[3].fetch_add(req.size, Relaxed);
     let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap_or(NO_TYPE);
-    Ok(Mem { memory, offset: 0, size: req.size, slab: OWN, ty, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 })
+    Ok(Mem { memory, offset: 0, size: req.size, slab: OWN, ty })
 }
 
 /// [images made out of video memory's floor, their bytes, refused there].
@@ -379,7 +367,7 @@ fn in_floor(ty: u32, size: u64) -> Result<Mem, String> {
             super::vk::track_mem(memory, Some("images in video memory's floor"), std::panic::Location::caller(), size, ctx().is_local(ty));
             IN_FLOOR[0].fetch_add(1, Relaxed);
             IN_FLOOR[1].fetch_add(size, Relaxed);
-            Ok(Mem { memory, offset: 0, size, slab: OWN, ty, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 })
+            Ok(Mem { memory, offset: 0, size, slab: OWN, ty })
         }
         Err(e) => {
             FAILED.store(clock_ms(), Relaxed);
@@ -387,30 +375,6 @@ fn in_floor(ty: u32, size: u64) -> Result<Mem, String> {
             Err(format!("vkAllocateMemory({size}): {e}"))
         }
     }
-}
-
-/// Dedicated DMA-BUF image backing. It must never enter the ordinary slab or kept-memory pools.
-#[cfg(target_os = "linux")]
-pub fn alloc_export(image: vk::Image, req: vk::MemoryRequirements, handle: vk::ExternalMemoryHandleTypeFlags) -> Result<Mem, String> {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    let c = ctx();
-    let ty = c.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no local export memory type")?;
-    if c.refuse_alloc(ty, req.size) || c.past_budget(ty, req.size) {
-        return Err("export image allocation would exceed memory budget".into());
-    }
-    let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(handle);
-    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-    let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut export).push_next(&mut dedicated);
-    let t0 = std::time::Instant::now();
-    let memory = unsafe { super::vk::timed_alloc(&c.device, &ai) }.map_err(|e| {
-        c.note_alloc_fail(ty, req.size);
-        format!("export image allocation: {e}")
-    })?;
-    super::vk::track_mem(memory, Some("exportable image"), std::panic::Location::caller(), req.size, c.is_local(ty));
-    super::vk::note_alloc("exportable image", req.size, t0);
-    STATS[2].fetch_add(1, Relaxed);
-    STATS[3].fetch_add(req.size, Relaxed);
-    Ok(Mem { memory, offset: 0, size: req.size, slab: OWN, ty, export_id: NEXT_ID.fetch_add(1, Relaxed), export_handle: handle, export_alignment: req.alignment })
 }
 
 /// An image's memory in system memory, video memory being full (`vk::SYSTEM_STATS`): slower for
@@ -423,7 +387,7 @@ fn system(req: vk::MemoryRequirements) -> Option<Mem> {
     let now = super::vk::SYSTEM_STATS[0].fetch_add(req.size, Relaxed) + req.size;
     super::vk::SYSTEM_PEAK.fetch_max(now, Relaxed);
     super::vk::SYSTEM_COUNT.fetch_add(1, Relaxed);
-    Some(Mem { memory, offset: 0, size: req.size, slab: SYS, ty: NO_TYPE, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 })
+    Some(Mem { memory, offset: 0, size: req.size, slab: SYS, ty: NO_TYPE })
 }
 
 /// The largest image a slab takes, bytes (None: no slabs).
@@ -544,7 +508,7 @@ pub fn has_room(size: u64) -> bool {
 fn placed(i: usize, memory: ash::vk::DeviceMemory, at: u64, size: u64) -> Mem {
     STATS[0].fetch_add(1, Relaxed);
     STATS[1].fetch_add(size, Relaxed);
-    Mem { memory, offset: at, size, slab: i as u32, ty: NO_TYPE, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 }
+    Mem { memory, offset: at, size, slab: i as u32, ty: NO_TYPE }
 }
 
 /// Asks the helper for a spare slab of memory type `ty` (none yet).
@@ -595,7 +559,7 @@ pub fn free(m: Mem) {
         return;
     }
     if m.slab == OWN {
-        if m.export_id != 0 || !keep(&m) {
+        if !keep(&m) {
             unsafe { ctx().device.free_tracked(m.memory, None) };
         }
         STATS[2].fetch_sub(1, Relaxed);

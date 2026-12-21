@@ -1032,7 +1032,6 @@ impl Backend for NativeBackend {
 
     fn host_wrote(&self, _range: GuestRange) {}
 
-    fn gpu_wrote(&self, _ranges: &[GuestRange], _source: &'static dyn Backend, by: &TicketSet) -> TicketSet { by.clone() }
 
     fn begin_submission(&self, _q: QueueId, _index: u64, _submitted_at: Instant) {}
 

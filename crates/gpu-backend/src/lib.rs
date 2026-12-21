@@ -13,17 +13,6 @@ impl QueueId {
     /// The legacy Vulkan executor retires a process-wide batch sequence in order. This
     /// conservative completion point covers every queue through that sequence.
     pub const GLOBAL: Self = Self(u32::MAX);
-
-    /// Vulkan's CPU invalidation receipt for a native queue. Guest queue IDs
-    /// occupy the low half; these receipts have an independent completion order.
-    pub fn raw_receipt(queue: Self) -> Self {
-        assert!(queue.0 < 0x7fff_ffff);
-        Self(queue.0 | 0x8000_0000)
-    }
-
-    pub fn is_raw_receipt(self) -> bool {
-        self.0 >= 0x8000_0000 && self != Self::GLOBAL
-    }
 }
 
 /// A completion point on one guest queue. Sequence numbers increase on that queue.
@@ -183,19 +172,6 @@ pub trait CompletionSink: Send + Sync {
     fn reached(&self, queue: QueueId, item: u64);
 }
 
-/// A pending raw write published before the native submission starts.
-/// Mapping registration uses the receipt while the mapping guard is held.
-/// A failed admission may cancel only if no native work was submitted.
-pub trait RawWriteReservation: Send {
-    fn receipt(&self) -> Ticket;
-    /// Register all actual guest reads and writes while the mapping guard
-    /// is held, after validating the dispatch against that mapping. A
-    /// reservation from reserve_gpu_access requires this before submission.
-    fn register_mapping(&self, _ranges: &[GuestRange]) -> bool { false }
-    fn gpu_wrote(self: Box<Self>, source: &'static dyn Backend, by: &TicketSet) -> TicketSet;
-    fn cancel(self: Box<Self>);
-}
-
 /// Coarse guest work interface. Recording strategies and API calls are internal to the engine.
 pub trait Backend: Send + Sync {
     fn caps(&self) -> &Caps;
@@ -206,17 +182,15 @@ pub trait Backend: Send + Sync {
     /// Retire host resources when their outstanding work completes, without blocking the guest.
     fn unmapping(&self, ev: &UnmapEvent<'_>);
     fn host_wrote(&self, range: GuestRange);
-    /// Publish a native segment's exact raw buffer writes at submit time.
-    /// The source tickets are physical completion points; returned tickets
-    /// include this backend's cache invalidation. Image leases retire separately.
-    fn gpu_wrote(&self, ranges: &[GuestRange], source: &'static dyn Backend, by: &TicketSet) -> TicketSet;
-    /// Publish before native submission, under the mapping exclusion.
-    /// None means that the backend cannot reserve these raw writes.
-    fn reserve_gpu_writes(&self, _q: QueueId, _ranges: &[GuestRange]) -> Option<Box<dyn RawWriteReservation>> { None }
-    /// Reserve a raw segment, including one which only reads. Register the
-    /// complete read/write mapping footprint under mapping exclusion before
-    /// submitting; only the writes are passed here for cache invalidation.
-    fn reserve_gpu_access(&self, _q: QueueId, _writes: &[GuestRange]) -> Option<Box<dyn RawWriteReservation>> { None }
+    /// Unused: no backend reads another's writes any more. Goes once backend-metal stops
+    /// implementing it.
+    fn gpu_wrote(&self, _ranges: &[GuestRange], _source: &'static dyn Backend, by: &TicketSet) -> TicketSet { by.clone() }
+    /// Whether any submitted work holds guest mappings (`mapping_tickets`): asked before the
+    /// ranges are gathered.
+    fn holds_mappings(&self) -> bool { false }
+    /// Unfinished work that uses the mapping of `range`: an unmap, remap or protection change of
+    /// it waits for these tickets first. Called with the mapping table locked; must not take it.
+    fn mapping_tickets(&self, _range: GuestRange) -> TicketSet { TicketSet::default() }
     /// The guest submitted a new IB chain on this queue. CPU writes between title submissions
     /// become visible before the backend consumes any of this submission's lists.
     fn begin_submission(&self, q: QueueId, index: u64, submitted_at: Instant);
@@ -243,16 +217,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn raw_receipts_have_independent_queue_ids() {
-        let a = QueueId::raw_receipt(QueueId(1));
-        let b = QueueId::raw_receipt(QueueId(2));
-        assert!(a.is_raw_receipt() && b.is_raw_receipt());
-        assert_ne!(a, b);
-        assert!(!QueueId::GLOBAL.is_raw_receipt());
-        assert!(!QueueId(1).is_raw_receipt());
-    }
-
-    #[test]
     fn ticket_set_keeps_latest_on_each_queue() {
         let mut set = TicketSet::default();
         for (queue, seq) in [(2, 7), (1, 3), (2, 5), (1, 6)] {
@@ -271,8 +235,7 @@ mod tests {
 
 }
 
-/// Whole-process selection before a guest starts. Mixed routing needs shared GPU addresses
-/// and is deliberately deferred to M7a. The M5 native engine is unavailable.
+/// Whole-process selection before a guest starts: one backend does all guest GPU work.
 pub fn select(request: Option<&str>, native: Option<&Caps>) -> Result<BackendKind, String> {
     match request.unwrap_or("vulkan") {
         "vulkan" => Ok(BackendKind::Vulkan),

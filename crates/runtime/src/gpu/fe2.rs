@@ -1896,9 +1896,6 @@ thread_local! {
 #[allow(clippy::too_many_arguments)]
 pub fn ensure(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &dyn Fn(u64) -> bool, mine_any: bool, upload: &mut dyn FnMut(u64, u64) -> bool, armable: &Armable) -> Result<(), &'static str> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Fe2Ensure);
-    if super::backend::pending_raw_write(lo, hi.saturating_sub(lo)) {
-        return Err("native raw write pending");
-    }
     if !callers_on() {
         return ensure_inner(lo, hi, want, ep, gpu_writes, mine, mine_any, upload, armable);
     }
@@ -3724,8 +3721,7 @@ pub fn hold(base: u64, len: u64) -> Hold {
 }
 
 fn host_writing(a: u64, b: u64) -> bool {
-    super::backend::pending_raw_write(a, b.saturating_sub(a))
-        || (HOST_WRITES_N.load(Ordering::Acquire) != 0 && HOST_WRITES.lock().iter().any(|&(x, e)| x < b && a < e))
+    HOST_WRITES_N.load(Ordering::Acquire) != 0 && HOST_WRITES.lock().iter().any(|&(x, e)| x < b && a < e)
 }
 
 /// Arms the quiet pages of [a, b) not armed now (nor written by GPU work,

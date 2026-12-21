@@ -264,8 +264,6 @@ impl VmObserver for RuntimeVmObserver {
     fn mapped(&self, event: MapEvent<'_>) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Mapped(event.into()));
-        #[cfg(target_os = "linux")]
-        crate::native_vm::mapped(&event);
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
         crate::platform::write_watch::mapped(event.mapping.start, event.mapping.size, event.backing);
         crate::gpu::backend::on_backend!(b => gpu_backend::Backend::mapped(b, &backend_mapping(event)));
@@ -274,8 +272,6 @@ impl VmObserver for RuntimeVmObserver {
     fn unmapping(&self, event: MapEvent<'_>) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Unmapping(event.into()));
-        #[cfg(target_os = "linux")]
-        crate::native_vm::unmapping(&event);
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
         crate::platform::write_watch::unmapping(event.mapping.start, event.mapping.size);
         crate::gpu::backend::on_backend!(b => gpu_backend::Backend::unmapping(b, &gpu_backend::UnmapEvent { mapping: backend_mapping(event) }));

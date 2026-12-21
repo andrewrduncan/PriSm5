@@ -43,8 +43,6 @@ mod pspad;
 mod pspad;
 mod mem;
 mod vm_observer;
-#[cfg(target_os = "linux")]
-mod native_vm;
 mod memlock;
 mod sections;
 mod spatial;

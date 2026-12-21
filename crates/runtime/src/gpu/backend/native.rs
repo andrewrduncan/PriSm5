@@ -12,9 +12,48 @@
 use backend_amd::engine::{NativeBackend, NativeHost};
 use backend_amd::program::store::Store;
 use gpu_backend::{Backend, FlipItem, MemBudget, PresentResult};
-use std::sync::Arc;
+use backend_amd::vm::kernel::SectionFiles;
+use backend_amd::vm::table::Section;
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::{Arc, OnceLock};
 
 struct Host;
+
+/// The guest memory section files the native VM manager imports pages from.
+struct Sections;
+
+impl SectionFiles for Sections {
+    fn fd(&self, s: Section) -> Option<RawFd> {
+        // One descriptor per section for the process's life (the VM manager imports pages from
+        // it with udmabuf); `section_fd` hands out an independent one per call.
+        static FDS: [OnceLock<std::os::fd::OwnedFd>; 2] = [OnceLock::new(), OnceLock::new()];
+        let i = (s.0 != 0) as usize;
+        if FDS[i].get().is_none() {
+            let fd = crate::sections::section_fd(if i == 0 { crate::sections::Sec::Dmem } else { crate::sections::Sec::Anon }).ok()?;
+            let _ = FDS[i].set(fd);
+        }
+        FDS[i].get().map(|f| f.as_raw_fd())
+    }
+    fn size(&self, s: Section) -> u64 {
+        let Some(fd) = self.fd(s) else { return 0 };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: valid fd and out pointer.
+        if unsafe { libc::fstat(fd, &mut st) } == 0 { st.st_size as u64 } else { 0 }
+    }
+}
+
+/// The section and offset behind a mapping, as `mem::observer_map_event` derives it (Linux:
+/// every kind but Reserved is section-backed). Protection is not looked at: the native backend maps every
+/// section-backed mapping read-write whatever the guest's CPU protection (no `protected` hook),
+/// so a later change of protection needs no event.
+fn backing(v: &platform::guestmem::Vma) -> Option<(crate::sections::Sec, u64)> {
+    use platform::guestmem::VmaKind;
+    match v.kind {
+        VmaKind::Reserved => None,
+        VmaKind::Direct => Some((crate::sections::Sec::Dmem, v.phys)),
+        _ => Some((crate::sections::Sec::Anon, v.off)),
+    }
+}
 
 /// Keep the mapping alive for the guest read. A single timed shared acquire
 /// parks behind a mapping writer and bounds a failure if this stack holds MEM.
@@ -201,9 +240,6 @@ fn open() -> Result<NativeBackend, String> {
     if !crate::sections::on() {
         return Err("sections are off (guest memory is not file-backed)".into());
     }
-    if crate::mem::env_is("DS_NATIVE_VM", "1") {
-        return Err("DS_NATIVE_VM=1 (the diagnostic mirror) and the native backend both own the GPU VM; unset DS_NATIVE_VM".into());
-    }
     // Chunk imports pin section pages: shut out `give_back` while they do.
     backend_amd::vm::kernel::set_pin_guard(crate::gpu::vk::hostmem::dmabuf::with_pinning);
     // The render node of the device Vulkan chose (several AMD GPUs: the same one, or the VM
@@ -218,7 +254,7 @@ fn open() -> Result<NativeBackend, String> {
         return Err("the Vulkan device has no DRM render node".into());
     }
     let minor = drm.render_minor;
-    NativeBackend::open(minor, Arc::new(crate::native_vm::Sections), (crate::mem::GUEST_BASE, crate::mem::GUEST_END), Arc::new(Host)).map_err(|e| format!("renderD{minor}: {e}"))
+    NativeBackend::open(minor, Arc::new(Sections), (crate::mem::GUEST_BASE, crate::mem::GUEST_END), Arc::new(Host)).map_err(|e| format!("renderD{minor}: {e}"))
 }
 
 /// Selects the process's backend (after the Vulkan device exists, before the title's GPU work).
@@ -228,17 +264,6 @@ pub fn select(request: Option<&str>) {
     if want == "vulkan" {
         return;
     }
-    // `DS_NATIVE_STAGES=none|compute`: native beside Vulkan's list consumer (M7a, `composite`);
-    // unset: the whole process native (M7).
-    let stages = match std::env::var("DS_NATIVE_STAGES").ok().as_deref() {
-        None | Some("") => None,
-        Some("none") => Some(super::composite::Stages::None),
-        Some("compute") => Some(super::composite::Stages::Compute),
-        Some(v) => {
-            eprintln!("invalid DS_NATIVE_STAGES={v}, expected none or compute");
-            std::process::exit(3);
-        }
-    };
     let title = crate::hle::libs::savedata::title_id();
     if want == "auto" {
         if let Some(why) = refused_before(&title) {
@@ -265,15 +290,12 @@ pub fn select(request: Option<&str>) {
         let table = crate::mem::mapping_read();
         let mut n = 0;
         for v in table.all() {
-            if let Some((sec, off)) = crate::native_vm::backing(v) {
+            if let Some((sec, off)) = backing(v) {
                 backend_amd_mapped(backend, v.start, v.size, sec, off);
                 n += 1;
             }
         }
-        match stages {
-            None => super::install(backend),
-            Some(stages) => super::install(Box::leak(Box::new(super::composite::Composite::new(backend, super::vulkan(), stages)))),
-        }
+        super::install(backend);
         n
     };
     let mut s = String::new();

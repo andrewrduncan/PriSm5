@@ -507,13 +507,10 @@ fn run() -> Result<(), String> {
         // workers can initialize Vulkan. Offscreen flips use the same GPU image readback as
         // Windows captures; they never acquire a hidden Wayland swapchain image.
         crate::gpu::hal::init()?;
-        #[cfg(target_os = "linux")]
-        crate::native_vm::init();
         let backend = std::env::var("DS_BACKEND").ok();
         let harness = run_dispatch.is_some() || conformance || e2_spec.is_some() || compile_bench.is_some() || pb_check.is_some();
         if harness && backend.as_deref() == Some("native") {
-            // (These run through the Vulkan executor directly; the native harness is `--e2-spec`
-            // with DS_E2_NATIVE=1.)
+            // (These run through the Vulkan executor directly.)
             eprintln!("DS_BACKEND=native: not for --run-dispatch, --conformance, --e2-spec, --compile-bench or the pipeline check");
             std::process::exit(3);
         }
