@@ -100,8 +100,6 @@ struct DirectPlanKey {
 static DIRECT_PLANS: Mutex<Option<std::collections::HashMap<DirectPlanKey, Vec<usize>>>> = Mutex::new(None);
 
 fn direct_plan(stage: &StageIn, slots: usize) -> Result<Vec<usize>, String> {
-    use rdna::analysis::{Prov, ResKind};
-    use rdna::Enc;
     let key = DirectPlanKey { words: stage.words.clone(), code_base: stage.launch.code_base,
         rsrc1: stage.launch.rsrc1, rsrc2: stage.launch.rsrc2, wave: stage.launch.wave, stage: stage.launch.stage as u8, slots };
     if let Some(plan) = DIRECT_PLANS.lock().as_ref().and_then(|cache| cache.get(&key)) {
@@ -109,7 +107,24 @@ fn direct_plan(stage: &StageIn, slots: usize) -> Result<Vec<usize>, String> {
     }
     let plan = rdna::reenc::GraphicsPlan::new(&stage.words, stage.launch).map_err(|e| e.0)?;
     let resources = plan.resources();
-    if plan.user_sgprs() as usize != slots * 4 || resources.resources.len() != slots
+    if plan.user_sgprs() as usize != slots * 4 {
+        return Err("GFX12 certificate user allocation differs from direct descriptor slots".into());
+    }
+    let order = direct_resource_order(resources, slots)?;
+    let code = rdna::decode_words(&stage.words).map_err(|e| e.0)?;
+    if !direct_memory_class(&code, resources) {
+        return Err("GFX12 certificate program has memory access outside its direct descriptors".into());
+    }
+    let mut guard = DIRECT_PLANS.lock();
+    let cache = guard.get_or_insert_with(Default::default);
+    if cache.len() >= 1024 { cache.clear(); }
+    cache.insert(key, order.clone());
+    Ok(order)
+}
+
+fn direct_resource_order(resources: &rdna::analysis::Plan, slots: usize) -> Result<Vec<usize>, String> {
+    use rdna::analysis::{Prov, ResKind};
+    if resources.resources.len() != slots
         || !resources.loads.is_empty() || !resources.errors.is_empty() || !resources.calls.is_empty() {
         return Err("GFX12 certificate requires complete direct-buffer provenance".into());
     }
@@ -127,22 +142,19 @@ fn direct_plan(stage: &StageIn, slots: usize) -> Result<Vec<usize>, String> {
         }
         order[slot] = i;
     }
-    let code = rdna::decode_words(&stage.words).map_err(|e| e.0)?;
-    if rdna::translate::writes_memory(&code) || code.iter().any(|inst| match inst.enc {
+    Ok(order)
+}
+
+fn direct_memory_class(code: &[rdna::Inst], resources: &rdna::analysis::Plan) -> bool {
+    use rdna::Enc;
+    !rdna::translate::writes_memory(code) && !code.iter().any(|inst| match inst.enc {
         Enc::Mubuf => inst.w0 & (1 << 16) != 0 || !resources.inst_res.contains_key(&inst.pc),
         Enc::Mtbuf => !resources.inst_res.contains_key(&inst.pc),
         Enc::Smem => !inst.base_name().is_some_and(|name| name.starts_with("s_buffer_load_dword"))
             || !resources.inst_res.contains_key(&inst.pc),
         Enc::Flat | Enc::Global | Enc::Scratch | Enc::Mimg | Enc::Ds => true,
         _ => false,
-    }) {
-        return Err("GFX12 certificate program has memory access outside its direct descriptors".into());
-    }
-    let mut guard = DIRECT_PLANS.lock();
-    let cache = guard.get_or_insert_with(Default::default);
-    if cache.len() >= 1024 { cache.clear(); }
-    cache.insert(key, order.clone());
-    Ok(order)
+    })
 }
 
 /// Retain every non-address descriptor bit and the descriptor's complete
@@ -260,6 +272,24 @@ fn check_program_state(key: &CodePair, state: &State) -> Result<(), String> {
     Ok(())
 }
 
+type PhysicalRead = (u64, ::platform::sections::Sec, u64, u64);
+
+fn physical_read_alias(physical: &[PhysicalRead], region_start: u64,
+    runs: Option<Vec<(::platform::sections::Sec, u64, u64)>>) -> Result<bool, String> {
+    let Some(runs) = runs else { return Ok(false) };
+    for (section, offset, len) in runs {
+        let end = offset.checked_add(len).ok_or("GFX12 alternate backing overflow")?;
+        if physical.iter().any(|&(start, sec, lo, hi)| start != region_start && sec == section && lo < end && offset < hi) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn readable_program_region(region: &crate::mem::Vma, end: u64) -> bool {
+    region.prot & crate::mem::PROT_GPU_READ != 0 && end <= region.end()
+}
+
 fn check_program_buffer_mappings(d: &DrawIn, target: images::PreparedNativeColourTarget, mapping: &crate::mem::MappingRead) -> Result<Vec<(u64, u64)>, String> {
     let (base, span) = target.guest_range();
     let target_end = base.checked_add(span).ok_or("GFX12 target span overflow")?;
@@ -269,7 +299,7 @@ fn check_program_buffer_mappings(d: &DrawIn, target: images::PreparedNativeColou
         let v = crate::gpu::desc::Vsharp::decode(raw);
         let size = v.extent();
         let end = disjoint_program_read(v.base, size, base, target_end)?;
-        let region = mapping.find(v.base).filter(|r| r.prot & crate::mem::PROT_GPU_READ != 0 && end <= r.end())
+        let region = mapping.find(v.base).filter(|r| readable_program_region(r, end))
             .ok_or("GFX12 program descriptor range is not GPU-readable")?;
         let runs = mapping.phys_run(v.base, size).ok_or("GFX12 program descriptor backing missing")?;
         let [(section, offset, len)] = runs.as_slice() else { return Err("GFX12 program descriptor backing fragmented".into()) };
@@ -284,12 +314,8 @@ fn check_program_buffer_mappings(d: &DrawIn, target: images::PreparedNativeColou
         if physical.iter().all(|(start, ..)| *start == region.start) { continue; }
         // No physical section means this VMA cannot be another alias of a
         // section-backed input. This is the contract of MappingRead::phys_run.
-        let Some(runs) = mapping.phys_run(region.start, region.size) else { continue };
-        for (section, offset, len) in runs {
-            let end = offset.checked_add(len).ok_or("GFX12 alternate backing overflow")?;
-            if physical.iter().any(|&(start, sec, lo, hi)| start != region.start && sec == section && lo < end && offset < hi) {
-                return Err("GFX12 program descriptor has another physical VA alias".into());
-            }
+        if physical_read_alias(&physical, region.start, mapping.phys_run(region.start, region.size))? {
+            return Err("GFX12 program descriptor has another physical VA alias".into());
         }
     }
     Ok(reads)
@@ -962,6 +988,99 @@ mod tests {
         state.record_replacement();
         for _ in 1..8 { state.record_replacement(); }
         assert!(state.needs_verification(1, 8, false));
+    }
+
+    #[test]
+    fn certificate_launch_mode_checks_hardware_fields() {
+        for (value, primitive) in [(0x622c_0082, true), (0x022c_0001, false)] {
+            assert!(supported_launch_mode(value, primitive));
+            assert!(supported_launch_mode(value ^ 0x3ff, primitive));
+            for bit in [10, 11, 12, 20, 21, 22, 23, 24, 25, 26, 27, 31] {
+                assert!(!supported_launch_mode(value ^ (1 << bit), primitive), "bit {bit}");
+            }
+            for bit in [29, 30] {
+                assert!(!supported_launch_mode(value ^ (1 << bit), primitive));
+            }
+        }
+    }
+
+    #[test]
+    fn certificate_memory_and_provenance_refusals() {
+        use rdna::{Enc, asm::{Asm, Src}, analysis::{Plan, Prov}};
+        let mut asm = Asm::new();
+        asm.mubuf("buffer_load_dword", 0, 0, 0, Src::I(0), 0, false, true);
+        let load = rdna::decode_words(&asm.words()).unwrap()[0];
+        let mut resources = Plan::default();
+        assert!(!direct_memory_class(&[load], &resources));
+        resources.inst_res.insert(load.pc, (0, None));
+        assert!(direct_memory_class(&[load], &resources));
+        let mut lds = load;
+        lds.w0 |= 1 << 16;
+        assert!(!direct_memory_class(&[lds], &resources));
+        for enc in [Enc::Ds, Enc::Flat, Enc::Global, Enc::Scratch, Enc::Mimg] {
+            let mut unsupported = load;
+            unsupported.enc = enc;
+            assert!(!direct_memory_class(&[unsupported], &resources), "{enc:?}");
+        }
+        let mut asm = Asm::new();
+        asm.mubuf("buffer_store_dword", 0, 0, 0, Src::I(0), 0, false, true);
+        let store = rdna::decode_words(&asm.words()).unwrap()[0];
+        assert!(!direct_memory_class(&[store], &resources));
+        // Actual decoded direct scalar descriptor; mutate only the proven
+        // analysis result to exercise rejects otherwise caught by the lift.
+        let mut ps = stage(GraphicsStage::Pixel);
+        ps.launch.rsrc2 = 8;
+        let code = [0xf4201a80, 0xfa000000, 0xbf810000];
+        let plan = rdna::reenc::GraphicsPlan::new(&code, ps.launch).unwrap();
+        let mut resources = plan.resources().clone();
+        assert_eq!(direct_resource_order(&resources, 1).unwrap(), vec![0]);
+        let original = resources.resources[0].clone();
+        resources.resources[0].dwords[0] = Prov::Const(0);
+        assert!(direct_resource_order(&resources, 1).is_err());
+        resources.resources[0] = original.clone();
+        resources.resources[0].dwords = (1..5).map(Prov::User).collect();
+        assert!(direct_resource_order(&resources, 1).is_err());
+        resources.resources[0] = original.clone();
+        resources.resources.push(original);
+        assert!(direct_resource_order(&resources, 2).is_err());
+    }
+
+    #[test]
+    fn certificate_read_regions_and_physical_aliases() {
+        use ::platform::sections::Sec;
+        let reads = [(0x10000, Sec::Dmem, 0x2000, 0x3000), (0x10000, Sec::Dmem, 0x4000, 0x5000)];
+        assert!(!physical_read_alias(&reads, 0x10000, Some(vec![(Sec::Dmem, 0, 0x8000)])).unwrap());
+        assert!(physical_read_alias(&reads, 0x20000, Some(vec![(Sec::Dmem, 0x2800, 0x1000)])).unwrap());
+        // A distinct target VA backed by the same physical input bytes.
+        assert!(physical_read_alias(&reads, 0x30000, Some(vec![(Sec::Dmem, 0x4000, 0x1000)])).unwrap());
+        assert!(!physical_read_alias(&reads, 0x30000, Some(vec![(Sec::Anon, 0x4000, 0x1000)])).unwrap());
+        assert!(!physical_read_alias(&reads, 0x30000, None).unwrap());
+        let region = crate::mem::Vma {
+            start: 0x10000, size: 0x1000, kind: crate::mem::VmaKind::Direct,
+            prot: crate::mem::PROT_GPU_READ, phys: 0, mtype: 0, name: String::new(),
+            slots: 0, off: 0, born: 0,
+        };
+        assert!(readable_program_region(&region, 0x11000));
+        assert!(!readable_program_region(&region, 0x11001));
+    }
+
+    #[test]
+    fn certificate_target_dimensions_are_derived_and_bounded() {
+        let dims = (63 << 14) | 36;
+        let mut draw = DrawIn { regs: vec![], es: stage(GraphicsStage::Primitive), ps: stage(GraphicsStage::Pixel),
+            targets: vec![(0, 0x0004_0730, dims, 0x300000000, 0)], depth: false,
+            count: 6, instances: 1, index: None, colour_target: None };
+        assert_eq!(target_dimensions(&draw), Some((64, 37)));
+        draw.targets[0].2 = (62 << 14) | 36;
+        assert!(target_dimensions(&draw).is_none());
+        draw.targets[0].2 = dims | (1 << 28);
+        assert!(target_dimensions(&draw).is_none());
+        draw.targets[0].2 = dims;
+        draw.targets[0].3 = 0;
+        assert!(target_dimensions(&draw).is_none());
+        draw.targets[0].3 = 0x300000000;
+        draw.targets.push((1, 0x0004_0730, dims, 0x300100000, 0));
+        assert!(target_dimensions(&draw).is_none());
     }
 
     #[test]
