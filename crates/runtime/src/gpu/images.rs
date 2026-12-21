@@ -6479,7 +6479,9 @@ pub struct PreparedNativeDepthTarget {
 #[cfg(target_os = "linux")]
 pub fn prepare_native_depth_target_dry(s: &Surface, mut request: NativeDepthRequest, metadata_span: Option<u64>) -> Result<PreparedNativeDepthTarget, NativeImageAdmissionError> {
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
-    if !c.gfx11_image_export || !c.image_export || c.compute.is_some() || super::vk::image_export::active() || reserved_surface(s) {
+    let gfx1201 = c.sampled_export_gfx12 && super::native_gfx::title_depth_writer_enabled()
+        && (s.width, s.height, s.format) == (2560, 1440, hal::Format::D32_SFLOAT_S8_UINT);
+    if !(c.gfx11_image_export || gfx1201) || !c.image_export || c.compute.is_some() || super::vk::image_export::active() || reserved_surface(s) {
         return Err("depth export disabled or busy".into());
     }
     if s.mip != 0 || s.slice != 0 || s.ty3d || s.layers.max(1) != 1 || s.levels.max(1) != 1 || s.cmask
@@ -8111,7 +8113,8 @@ fn collect_native_draw_images(
         .collect::<Vec<_>>();
     let StorageExports { backings: storage_backings, views: storage_views, leases: storage } = collect_native_storage(c, im, storage_requests, &occupied, &mut ranges, allow_dcc_storage, sibling_pair.map(|pair| pair.1)).ok_or("storage admission")?;
     let (depth, depth_lease) = if let Some(mut request) = depth_request {
-        if !c.gfx11_image_export { return Err("depth export disabled"); }
+        let gfx1201 = c.sampled_export_gfx12 && super::native_gfx::title_depth_writer_enabled();
+        if !(c.gfx11_image_export || gfx1201) { return Err("depth export disabled"); }
         let depth_key = im.by_base.get(&request.depth_base).ok_or("depth base missing")?.iter().copied().filter(|k| is_depth(k.format)).collect::<Vec<_>>();
         if depth_key.len() != 1 || request.depth_span == 0 { return Err("depth ambiguous or empty"); }
         let dk = depth_key[0];
@@ -8144,22 +8147,33 @@ fn collect_native_draw_images(
         let depth_desc = descriptor(hal::Aspects::DEPTH).ok_or("depth descriptor")?;
         // create_opaque binds the dedicated image allocation at zero; the consumer
         // independently admits only the proven plain Z_X BO layout.
-        let depth_addr = super::vk::image_export::descriptor_address(&depth_desc).ok_or("depth descriptor address")?;
-        let z_x = |bytes: &[u8]| ((u32::from_le_bytes(bytes[12..16].try_into().unwrap()) >> 20) & 0x1f) == 24;
-        if depth_addr % backed.alignment != 0 || !z_x(&depth_desc) { return Err("depth descriptor layout"); }
-        // Gfx11 64 KiB Z_X block geometry. A plain exported depth image has precisely
-        // these tiles and no room for HTILE. The imported BO metadata is checked again
-        // by the consumer, which owns the native DB state.
-        let tile_bytes = |width, height| u64::from(dk.width.div_ceil(width)) * u64::from(dk.height.div_ceil(height)) * (64 << 10);
-        let depth_bytes = if dk.format == hal::Format::D16_UNORM { tile_bytes(256, 128) } else { tile_bytes(128, 128) };
-        let stencil_bytes = if stencil { tile_bytes(256, 256) } else { 0 };
-        if backed.size != depth_bytes.checked_add(stencil_bytes).ok_or("depth size overflow")? { return Err("depth backing size"); }
-        let (stencil_desc, stencil_offset) = if stencil {
+        let (stencil_desc, stencil_offset) = if gfx1201 {
+            if dk.format != hal::Format::D32_SFLOAT_S8_UINT {
+                return Err("GFX12 writer requires D32S8");
+            }
             let bytes = descriptor(hal::Aspects::STENCIL).ok_or("stencil descriptor")?;
-            let offset = super::vk::image_export::descriptor_address(&bytes).ok_or("stencil descriptor address")?.checked_sub(depth_addr).ok_or("stencil offset underflow")?;
-            if offset != depth_bytes || !z_x(&bytes) { return Err("stencil descriptor layout"); }
+            let offset = backend_amd::program::graphics::gfx1201_d32s8_writer_stencil_offset(
+                &depth_desc, &bytes, backed.size, backed.alignment, dk.width, dk.height,
+            ).ok_or("GFX12 D32S8 writer backing layout")?;
             (Some(bytes), Some(offset))
-        } else { (None, None) };
+        } else {
+            let depth_addr = super::vk::image_export::descriptor_address(&depth_desc).ok_or("depth descriptor address")?;
+            let z_x = |bytes: &[u8]| ((u32::from_le_bytes(bytes[12..16].try_into().unwrap()) >> 20) & 0x1f) == 24;
+            if depth_addr % backed.alignment != 0 || !z_x(&depth_desc) { return Err("depth descriptor layout"); }
+            // Gfx11 64 KiB Z_X block geometry. A plain exported depth image has precisely
+            // these tiles and no room for HTILE. The imported BO metadata is checked again
+            // by the consumer, which owns the native DB state.
+            let tile_bytes = |width, height| u64::from(dk.width.div_ceil(width)) * u64::from(dk.height.div_ceil(height)) * (64 << 10);
+            let depth_bytes = if dk.format == hal::Format::D16_UNORM { tile_bytes(256, 128) } else { tile_bytes(128, 128) };
+            let stencil_bytes = if stencil { tile_bytes(256, 256) } else { 0 };
+            if backed.size != depth_bytes.checked_add(stencil_bytes).ok_or("depth size overflow")? { return Err("depth backing size"); }
+            if stencil {
+                let bytes = descriptor(hal::Aspects::STENCIL).ok_or("stencil descriptor")?;
+                let offset = super::vk::image_export::descriptor_address(&bytes).ok_or("stencil descriptor address")?.checked_sub(depth_addr).ok_or("stencil offset underflow")?;
+                if offset != depth_bytes || !z_x(&bytes) { return Err("stencil descriptor layout"); }
+                (Some(bytes), Some(offset))
+            } else { (None, None) }
+        };
         let aspects = ash::vk::ImageAspectFlags::DEPTH | if stencil { ash::vk::ImageAspectFlags::STENCIL } else { ash::vk::ImageAspectFlags::empty() };
         ranges.push(super::vk::image_export::ExternalRange { image: img.image, levels: 1, layers: 1, aspects });
         img.used.stamp(super::FRAMES.load(Ordering::Relaxed));

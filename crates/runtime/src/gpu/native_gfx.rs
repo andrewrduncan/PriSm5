@@ -750,6 +750,13 @@ pub(crate) fn title_piece_enabled() -> bool {
     title_piece_requested() && crate::native_vm::gfx_shadow::gfx12_active()
 }
 
+pub(crate) fn title_depth_writer_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    title_piece_enabled() && *ENABLED.get_or_init(|| {
+        std::env::var_os("DS_NATIVE_GFX_GFX12_D32S8").is_some_and(|value| value == "1")
+    })
+}
+
 pub(crate) fn title_pieces() -> u64 {
     TITLE_PIECES.load(std::sync::atomic::Ordering::Relaxed)
 }
