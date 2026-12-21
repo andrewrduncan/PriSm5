@@ -639,6 +639,72 @@ pub(crate) fn exact_work() -> Vec<(u64, std::sync::Arc<Vec<u32>>, Spec)> {
     EXACT.lock().as_ref().map(|m| m.iter().filter_map(|((h, _), s)| Some((*h, codes.get(h)?.clone(), s.clone()))).collect()).unwrap_or_default()
 }
 
+/// Fill the disk store with each recorded compute variant that has kept code.
+#[cfg(unix)]
+pub(crate) fn prebuild_translations(store: std::path::PathBuf, requested: usize) -> Result<i32, String> {
+    use std::sync::atomic::AtomicUsize;
+    use super::shaders::PrebuildTranslation;
+
+    super::trcache::open_prebuild(store)?;
+    // Normal GPU setup creates the mirror before settling the fixed addresses
+    // that participate in the live translation key.
+    if !super::exec::enabled() {
+        return Err("--prebuild-translations requires GPU execution to be enabled".into());
+    }
+    if let Some(addresses) = rdna::translate::fixed_addresses() {
+        crate::info!("translation prebuild: fixed addresses {:#x}/{:#x}/{:#x}", addresses.zero, addresses.table, addresses.mirror);
+    } else if super::fixedva::wanted()
+        && (super::fixedva::replay() || std::env::var("DS_FIXED_ADDRS").ok().as_deref() == Some("1"))
+    {
+        return Err("translation prebuild could not establish the requested fixed addresses".into());
+    } else {
+        crate::info!("translation prebuild: dynamic addresses");
+    }
+
+    let began = std::time::Instant::now();
+    let mut work = exact_work();
+    let records = EXACT.lock().as_ref().map_or(0, HashMap::len);
+    let missing_code = records.saturating_sub(work.len());
+    work.sort_unstable_by_key(|(h, code, s)| (std::cmp::Reverse(code.len()), *h, spec_hash_of(s)));
+    let workers = bounded_translation_workers(requested).min(work.len());
+    crate::info!("translation prebuild: {records} recorded variants, {} with code, {workers} workers", work.len());
+    let next = AtomicUsize::new(0);
+    let counts: [AtomicUsize; 3] = std::array::from_fn(|_| AtomicUsize::new(0));
+    let error = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if error.lock().is_some() {
+                        break;
+                    }
+                    let Some((h, code, spec)) = work.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                    match super::shaders::prebuild_translation(code, *h, spec) {
+                        Ok(PrebuildTranslation::Existing) => { counts[0].fetch_add(1, Ordering::Relaxed); }
+                        Ok(PrebuildTranslation::Written) => { counts[1].fetch_add(1, Ordering::Relaxed); }
+                        Ok(PrebuildTranslation::Refused(reason)) => {
+                            if counts[2].fetch_add(1, Ordering::Relaxed) < 12 {
+                                crate::warn!("translation prebuild: {h:016x}/{:016x}: {reason}", spec_hash_of(spec));
+                            }
+                        }
+                        Err(reason) => {
+                            error.lock().get_or_insert(reason);
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let [existing, written, refused] = counts.map(|n| n.into_inner());
+    crate::info!("translation prebuild: {existing} valid existing, {written} written, {refused} refused, {missing_code} without code in {:.1}s", began.elapsed().as_secs_f64());
+    if let Some(reason) = error.into_inner() {
+        crate::error!("translation prebuild stopped: {reason}");
+        return Ok(2);
+    }
+    Ok(i32::from(refused != 0 || missing_code != 0))
+}
+
 /// The code file's records ([code hash, word count, words], appended): each taken when its words
 /// match its hash. Anything else, e.g. the zeros a write cut short by a power loss leaves (the
 /// file's length kept, not its data), is passed in 4-byte steps, the records' alignment, to the
@@ -2301,6 +2367,10 @@ pub(crate) fn translation_corpus(out: &std::path::Path) -> i32 {
 /// number of simultaneous translators by available CPUs, free memory and an eight-worker cap.
 fn corpus_workers() -> usize {
     let requested = std::env::var("DS_CORPUS_WORKERS").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).max(1);
+    bounded_translation_workers(requested)
+}
+
+fn bounded_translation_workers(requested: usize) -> usize {
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let memory = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
         text.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse::<usize>().ok()
