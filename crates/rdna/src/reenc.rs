@@ -237,6 +237,9 @@ fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relativ
             // the entire destination tuple. This more precise kill rule is
             // used only by the host-table scratch fallback; ACO inserts the
             // corresponding physical-register memory wait dependencies.
+            // V_READLANE ignores EXEC: it always writes its SGPR (the borrowed-octet restore
+            // that follows a host-table MIMG relies on this kill).
+            "v_readlane_b32" if replace_image_resources => range(bits(i.w0, 0, 8) as u16, 1),
             _ if replace_image_resources && i.enc == Enc::Smem => {
                 let width = match name {
                     "s_load_dword" | "s_buffer_load_dword" => 1,
@@ -1839,6 +1842,31 @@ mod tests {
             case.code = out;
             assert_eq!(run_emu(&case).unwrap(), case.expect);
         }
+    }
+
+    #[test]
+    fn host_table_scratch_sees_a_borrowed_octet_dead_at_its_mimg() {
+        use crate::asm::{Asm, Src::S};
+        // s[32:105] all live across the MIMG (read after it): no dead octet.
+        let busy = |a: &mut Asm| for r in (32..104).step_by(2) { a.sop2("s_add_u32", 0, S(r), S(r + 1)); };
+        let mimg = [0xF000_0108u32, 1 << 16 | 2 << 8]; // image_load v2, v0, s[4:11] dmask 1, 2D
+        let mut plain = Asm::new();
+        plain.raw(&mimg);
+        busy(&mut plain);
+        plain.end();
+        let code = crate::decode_words(&plain.words()).unwrap();
+        assert_eq!(code[0].base_name(), Some("image_load"));
+        let free = scratch_sgprs_before_with_relative(&code, &[0], &crate::HashSet::default(), true).unwrap()[&0];
+        assert_eq!((free >> 32) & 0xff, 0);
+        let borrowed = with_borrowed_block(&code[0], (1u128 << 32) - 1, &mimg_sgprs(&code[0]), 40, |_| Ok(mimg.to_vec())).unwrap();
+        let mut a = Asm::new();
+        a.raw(&borrowed);
+        busy(&mut a);
+        a.end();
+        let code = crate::decode_words(&a.words()).unwrap();
+        let at = code.iter().find(|i| i.enc == Enc::Mimg).unwrap().pc;
+        let free = scratch_sgprs_before_with_relative(&code, &[at], &crate::HashSet::default(), true).unwrap()[&at];
+        assert_eq!((free >> 32) & 0xff, 0xff, "the borrowed block s[32:39] is dead at the MIMG");
     }
 
     #[test]
