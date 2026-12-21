@@ -330,7 +330,13 @@ fn read(path: &Path) -> Result<Record, String> {
     decode(&compressed)
 }
 
-pub(crate) fn replay(path: &Path) -> Result<bool, String> {
+pub(crate) enum Replay {
+    Stored,
+    Replayed,
+    Quarantined,
+}
+
+pub(crate) fn replay(path: &Path, missing_only: bool) -> Result<Replay, String> {
     use crate::gpu::pcache;
     let record = read(path)?;
     let label = format!("g{:016x}.{:016x}.gfr", record.cache_key, record.contract.fingerprint);
@@ -353,10 +359,16 @@ pub(crate) fn replay(path: &Path) -> Result<bool, String> {
     }
     let _lock = pcache::lock_prebuild_key(record.cache_key);
     if pcache::crashed_skip('g', record.cache_key) {
-        return Ok(false);
+        return Ok(Replay::Quarantined);
+    }
+    if missing_only && pcache::exact_graphics_prebuild_entry(record.cache_key, record.contract.fingerprint)? {
+        return Ok(Replay::Stored);
     }
     record.with_build(|b| super::vulkan_gpu::replay_graphics(b, &record.contract))?;
-    Ok(true)
+    if missing_only && !pcache::exact_graphics_prebuild_entry(record.cache_key, record.contract.fingerprint)? {
+        return Err("graphics pipeline created without a persisted binary".into());
+    }
+    Ok(Replay::Replayed)
 }
 
 #[cfg(test)]

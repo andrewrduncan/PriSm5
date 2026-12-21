@@ -730,6 +730,12 @@ fn init_graphics_prebuild_profile() -> Result<(), String> {
 #[cfg(unix)]
 pub(crate) fn prebuild_graphics(shaders: &std::path::Path, requested: usize) -> Result<i32, String> {
     use std::sync::atomic::AtomicUsize;
+    use super::hal::gfx_replay::Replay;
+
+    const REPAIR_ATTEMPTS: usize = 8;
+    const REPAIR_ADMISSION: std::time::Duration = std::time::Duration::from_secs(10);
+    let missing_only = std::env::var("DS_GFX_PREBUILD_INCREMENTAL").as_deref() == Ok("1");
+    let began = std::time::Instant::now();
 
     super::pcache::background_process();
     super::pcache::open_prebuild(&shaders.join("pipelines"))?;
@@ -740,46 +746,66 @@ pub(crate) fn prebuild_graphics(shaders: &std::path::Path, requested: usize) -> 
         return Err("no compatible resolved graphics captures; record them with DS_CAPTURE_GFX_PREBUILD=1".into());
     }
 
-    let began = std::time::Instant::now();
     let initial_write_failures = super::pcache::WRITE_FAILS.load(Ordering::Relaxed);
+    let requested = if missing_only { 1 } else { requested };
     let workers = bounded_translation_workers(requested).min(graphics.len());
     crate::info!("graphics prebuild: {} live graphics captures on {workers} workers", graphics.len());
     let next = AtomicUsize::new(0);
+    let existing = AtomicUsize::new(0);
     let succeeded = AtomicUsize::new(0);
     let quarantined = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
     let stopped = Mutex::new(None);
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
-                if stopped.lock().is_some() {
-                    break;
-                }
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(path) = graphics.get(i) else { break };
-                match super::hal::gfx_replay::replay(path) {
-                    Ok(true) => { succeeded.fetch_add(1, Ordering::Relaxed); }
-                    Ok(false) => { quarantined.fetch_add(1, Ordering::Relaxed); }
-                    Err(e) => {
-                        if e.contains("DEVICE_LOST") {
-                            stopped.lock().get_or_insert_with(|| e.clone());
+            scope.spawn(|| {
+                let mut attempts = 0;
+                loop {
+                    if stopped.lock().is_some() {
+                        break;
+                    }
+                    if missing_only && (attempts >= REPAIR_ATTEMPTS || began.elapsed() >= REPAIR_ADMISSION) {
+                        crate::info!("graphics prebuild: admission budget reached after {attempts} repair attempts");
+                        break;
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(path) = graphics.get(i) else { break };
+                    let result = super::hal::gfx_replay::replay(path, missing_only);
+                    if missing_only && matches!(result, Ok(Replay::Replayed) | Err(_)) {
+                        attempts += 1;
+                    }
+                    match result {
+                        Ok(Replay::Stored) => { existing.fetch_add(1, Ordering::Relaxed); }
+                        Ok(Replay::Replayed) => {
+                            succeeded.fetch_add(1, Ordering::Relaxed);
+                            if missing_only {
+                                crate::info!("graphics prebuild: persisted {}", path.file_name().unwrap_or_default().to_string_lossy());
+                                crate::log::flush();
+                            }
                         }
-                        if failed.fetch_add(1, Ordering::Relaxed) < 12 {
-                            crate::warn!("graphics prebuild: {}: {e}", path.display());
+                        Ok(Replay::Quarantined) => { quarantined.fetch_add(1, Ordering::Relaxed); }
+                        Err(e) => {
+                            if e.contains("DEVICE_LOST") {
+                                stopped.lock().get_or_insert_with(|| e.clone());
+                            }
+                            if failed.fetch_add(1, Ordering::Relaxed) < 12 {
+                                crate::warn!("graphics prebuild: {}: {e}", path.display());
+                            }
                         }
                     }
-                }
-                if super::pcache::store_full() || super::pcache::store_unwritable() {
-                    stopped.lock().get_or_insert_with(|| "pipeline store is full or unwritable".into());
+                    if super::pcache::store_full() || super::pcache::store_unwritable() {
+                        stopped.lock().get_or_insert_with(|| "pipeline store is full or unwritable".into());
+                    }
                 }
             });
         }
     });
+    let existing = existing.into_inner();
     let succeeded = succeeded.into_inner();
     let failed = failed.into_inner();
     let quarantined = quarantined.into_inner();
     let write_failures = super::pcache::WRITE_FAILS.load(Ordering::Relaxed).saturating_sub(initial_write_failures);
-    crate::info!("graphics prebuild: {succeeded} created or replayed, {failed} failed, {quarantined} quarantined, {write_failures} cache write failures in {:.1}s", began.elapsed().as_secs_f64());
+    crate::info!("graphics prebuild: {succeeded} created or replayed, {existing} existing, {failed} failed, {quarantined} quarantined, {write_failures} cache write failures in {:.1}s", began.elapsed().as_secs_f64());
     if let Some(reason) = stopped.into_inner() {
         crate::error!("graphics prebuild stopped: {reason}");
         return Ok(2);
