@@ -5646,6 +5646,7 @@ pub(super) fn store_compute_pipeline(tr: &super::shaders::Translated) -> Result<
 #[cfg(unix)]
 pub(super) fn store_recorded_compute(tr: &super::shaders::Translated) -> Result<bool, String> {
     let key = push_key(tr.key, push_fits_tr(tr));
+    let _key_guard = super::pcache::lock_prebuild_key(key);
     if super::pcache::crashed_skip('c', key) {
         return Ok(false);
     }

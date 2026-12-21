@@ -542,6 +542,14 @@ pub(super) fn open_prebuild(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Serialize prebuilds of the same key so later fingerprints see the canonical
+/// entry and use their own variant file.
+#[cfg(unix)]
+pub(super) fn lock_prebuild_key(key: u64) -> parking_lot::MutexGuard<'static, ()> {
+    static LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+    LOCKS[(key % LOCKS.len() as u64) as usize].lock()
+}
+
 /// Removes the files (extension `ext`) used longest ago while the directory
 /// is over `budget`.
 fn prune(dir: &Path, ext: &str, budget: u64) {
