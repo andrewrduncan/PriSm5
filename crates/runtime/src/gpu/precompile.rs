@@ -718,16 +718,16 @@ fn init_prebuild_profile(mode: &str) -> Result<(), String> {
 pub(crate) fn prebuild_pipelines(shaders: &std::path::Path, requested: usize, include_compute: bool) -> Result<i32, String> {
     use std::sync::atomic::AtomicUsize;
 
-    let graphics = super::hal::gfx_replay::work(shaders)?;
-    if !include_compute && graphics.is_empty() {
-        return Err("no resolved graphics captures; record them with DS_CAPTURE_GFX_PREBUILD=1".into());
-    }
     super::pcache::background_process();
     if include_compute {
         super::trcache::open_for_pipeline_prebuild(&shaders.join("translations"))?;
     }
     super::pcache::open_prebuild(&shaders.join("pipelines"))?;
     init_prebuild_profile("pipeline prebuild")?;
+    let graphics = super::hal::gfx_replay::work(shaders)?;
+    if !include_compute && graphics.is_empty() {
+        return Err("no compatible resolved graphics captures; record them with DS_CAPTURE_GFX_PREBUILD=1".into());
+    }
 
     let began = std::time::Instant::now();
     let mut compute = if include_compute { exact_work() } else { Vec::new() };

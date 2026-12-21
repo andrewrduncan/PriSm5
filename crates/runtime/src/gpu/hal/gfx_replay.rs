@@ -11,6 +11,7 @@ use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 const SCHEMA: u32 = 1;
+const ENGINE: &str = env!("PRISM5_GFX_CONTRACT");
 const MAX_FILES: usize = 32;
 const MAX_DISK: u64 = 64 << 20;
 const MAX_RECORD: u64 = 12 << 20;
@@ -47,6 +48,7 @@ struct Stage {
 struct Record {
     schema: u32,
     translator: String,
+    engine: String,
     driver: u64,
     cache_uuid: [u8; 16],
     contract: Contract,
@@ -71,6 +73,7 @@ impl Record {
         Self {
             schema: SCHEMA,
             translator: rdna::SOURCE_HASH.into(),
+            engine: ENGINE.into(),
             driver: id.driver,
             cache_uuid: id.cache_uuid,
             contract,
@@ -123,11 +126,18 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 static FULL: AtomicBool = AtomicBool::new(false);
 static BUSY_DROPS: AtomicU32 = AtomicU32::new(0);
 
+fn directory(shaders: &Path) -> Result<PathBuf, String> {
+    let id = super::identity();
+    let uuid: String = id.cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
+    let name = format!("{SCHEMA}-{ENGINE}-{}-{:016x}-{uuid}", rdna::SOURCE_HASH, id.driver);
+    crate::platform::files::output_path(&shaders.join("graphics-replay").join(name), &[]).map_err(|e| e.to_string())
+}
+
 pub(crate) fn enable(shaders: &Path) -> Result<(), String> {
     if std::env::var("DS_CAPTURE_GFX_PREBUILD").as_deref() != Ok("1") {
         return Ok(());
     }
-    let dir = crate::platform::files::output_path(&shaders.join("graphics-replay"), &[]).map_err(|e| e.to_string())?;
+    let dir = directory(shaders)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut count = 0;
     let mut bytes = 0u64;
@@ -143,6 +153,9 @@ pub(crate) fn enable(shaders: &Path) -> Result<(), String> {
         while let Ok((path, record)) = receive.recv() {
             let result = (|| -> Result<(), String> {
                 let json = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+                if json.len() > MAX_JSON {
+                    return Err("graphics capture exceeds uncompressed size limit".into());
+                }
                 let saved = miniz_oxide::deflate::compress_to_vec(&json, 1);
                 let len = saved.len() as u64;
                 if len > MAX_RECORD || bytes.saturating_add(len) > MAX_DISK {
@@ -221,7 +234,7 @@ fn files(dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 pub(crate) fn work(shaders: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut records = files(&shaders.join("graphics-replay"))?;
+    let mut records = files(&directory(shaders)?)?;
     records.truncate(MAX_FILES);
     Ok(records)
 }
@@ -245,7 +258,7 @@ pub(crate) fn replay(path: &Path) -> Result<bool, String> {
         return Err("graphics capture filename disagrees with its recorded pipeline identity".into());
     }
     let id = super::identity();
-    if record.schema != SCHEMA || record.translator != rdna::SOURCE_HASH
+    if record.schema != SCHEMA || record.translator != rdna::SOURCE_HASH || record.engine != ENGINE
         || record.driver != id.driver || record.cache_uuid != id.cache_uuid
     {
         return Err("graphics replay device or translator profile changed".into());

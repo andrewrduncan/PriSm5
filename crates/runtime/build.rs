@@ -2,6 +2,22 @@
 include!("../icon_res.rs");
 
 fn main() {
+    use std::hash::{Hash, Hasher};
+
+    let mut graphics_contract = std::collections::hash_map::DefaultHasher::new();
+    for path in [
+        "src/gpu/hal/api_gpu.rs",
+        "src/gpu/hal/vulkan.rs",
+        "src/gpu/hal/vulkan_gpu.rs",
+        "src/gpu/exec.rs",
+        "src/gpu/exec/draw.rs",
+        "src/gpu/pcache.rs",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+        std::fs::read(path).expect("graphics replay contract source").hash(&mut graphics_contract);
+    }
+    println!("cargo:rustc-env=PRISM5_GFX_CONTRACT={:016x}", graphics_contract.finish());
+
     // A profile-instrumented build for PGO passes `--cfg prism5_pgo_gen` with
     // `-Cprofile-generate` (docs/WORKFLOW.md).
     println!("cargo::rustc-check-cfg=cfg(prism5_pgo_gen)");
