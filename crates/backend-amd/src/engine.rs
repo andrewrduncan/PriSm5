@@ -654,8 +654,27 @@ impl NativeBackend {
         let mut access = Access { reads: Some(Vec::new()), writes: Some(Vec::new()) };
         let entries = self.translate(lane, list, &mut access, before_read)?;
         before(&access)?;
+        let cache = crate::pm4::CacheInvalidate::CONSERVATIVE;
+        let result = if before_read.is_some() {
+            let (Some(mut spans), Some(writes)) = (access.reads, access.writes) else {
+                return Err("native BO list requires complete access".into());
+            };
+            spans.extend(writes);
+            // Dispatch Access has indirect arguments and instruction data reads.
+            // Ordering PM4 also reaches guest memory and must be in the BO list.
+            spans.extend(entries.iter().filter_map(|entry| match &entry.item {
+                Item::WriteData { va, data } => Some((*va, data.len() as u64 * 4)),
+                Item::LabelWrite { va, wide, .. } => Some((*va, if *wide { 8 } else { 4 })),
+                Item::LabelWait { va, .. } => Some((*va, 4)),
+                Item::Timestamp { va } => Some((*va, 8)),
+                _ => None,
+            }));
+            self.queues.submit_after_access(lane, &entries, cache, after, &spans)?
+        } else {
+            self.queues.submit_after(lane, &entries, cache, after)
+        };
         self.lists.fetch_add(1, Ordering::Relaxed);
-        match self.queues.submit_after(lane, &entries, crate::pm4::CacheInvalidate::CONSERVATIVE, after) {
+        match result {
             Ok(t) => Ok(Ticket { queue: q, seq: t.seq }),
             Err(e) => self.refuse(&format!("native submit failed: {e:?}")),
         }

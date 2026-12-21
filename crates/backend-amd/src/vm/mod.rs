@@ -92,6 +92,14 @@ mod manager {
         in_ioctl: AtomicUsize,
     }
 
+    struct BoListUse<'a>(&'a AtomicUsize);
+
+    impl Drop for BoListUse<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     fn defer_on() -> bool {
         std::env::var("DS_NATIVE_VM_DEFER").ok().as_deref() != Some("0")
     }
@@ -241,14 +249,54 @@ mod manager {
                 self.in_ioctl.fetch_add(1, Ordering::AcqRel);
                 h
             };
-            struct Out<'a>(&'a AtomicUsize);
-            impl Drop for Out<'_> {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::AcqRel);
-                }
-            }
-            let _out = Out(&self.in_ioctl);
+            let _out = BoListUse(&self.in_ioctl);
             Ok(f(h))
+        }
+
+        /// Build a list from complete guest Access spans and explicit image imports.
+        /// Only publish after the list exists and its mapping snapshot is still applied.
+        /// The event queue is unlocked during both list creation and the CS ioctl.
+        pub(crate) fn with_access_bo_list<R>(
+            &self,
+            spans: &[(u64, u64)],
+            extra: &[u32],
+            wait: bool,
+            publish: impl FnOnce(),
+            submit: impl FnOnce(u32) -> R,
+        ) -> Result<R, String> {
+            let handle = loop {
+                let mut st = if wait {
+                    self.current()
+                } else {
+                    self.sh.st.try_lock().map_err(|_| "native VM state busy")?
+                };
+                if self.in_ioctl.load(Ordering::Acquire) == 0 {
+                    st.k.free_lists();
+                }
+                let bos = st.t.live_bos(spans);
+                let list = bos.and_then(|bos| st.k.access_bo_list(bos, extra));
+                let events = if self.worker.is_some() {
+                    let events = if wait { self.sh.ev.lock().unwrap() } else {
+                        self.sh.ev.try_lock().map_err(|_| "native VM event queue busy")?
+                    };
+                    if st.applied < events.queued {
+                        if wait {
+                            continue;
+                        }
+                        return Err("native VM mapping events pending".into());
+                    }
+                    Some(events)
+                } else {
+                    None
+                };
+                let handle = list?;
+                publish();
+                self.in_ioctl.fetch_add(1, Ordering::AcqRel);
+                drop(events);
+                break handle;
+            };
+            let _list = BoListUse(&self.in_ioctl);
+            Ok(submit(handle))
         }
 
         pub fn gpu_live(&self, va: u64, len: u64) -> bool {

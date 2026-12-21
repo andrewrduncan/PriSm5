@@ -5,7 +5,7 @@
 use super::table::{BoId, ChunkId, Kernel, Section};
 use crate::device::Device;
 use crate::drm::{self, Bo};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
@@ -317,6 +317,27 @@ impl DrmKernel {
         }
         self.old_lists.push(h);
         Ok(h)
+    }
+
+    /// A one-off list for proven guest accesses and explicitly imported images.
+    pub(super) fn access_bo_list(&mut self, bos: BTreeSet<BoId>, extra: &[u32]) -> Result<u32, String> {
+        let mut handles: BTreeSet<_> = extra.iter().copied().collect();
+        for bo in bos {
+            handles.insert(self.bos.get(&bo).ok_or("native Access BO is no longer imported")?.kms);
+        }
+        if handles.is_empty() {
+            return Ok(0);
+        }
+        let mut entries: Vec<_> = handles.into_iter()
+            .map(|bo_handle| drm::BoListEntry { bo_handle, bo_priority: 0 }).collect();
+        let mut handle = 0;
+        // SAFETY: valid entry array and out pointer.
+        let r = unsafe { (self.dev.drm.f.amdgpu_bo_list_create_raw)(self.dev.dev, entries.len() as u32, entries.as_mut_ptr(), &mut handle) };
+        if r != 0 {
+            return Err(format!("amdgpu_bo_list_create_raw ({} Access BOs): {}", entries.len(), drm::errno_text(r)));
+        }
+        self.old_lists.push(handle);
+        Ok(handle)
     }
 
     /// Destroys replaced lists: call only when no submit can still name them.
