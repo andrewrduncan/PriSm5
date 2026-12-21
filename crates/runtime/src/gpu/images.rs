@@ -7065,7 +7065,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             let layout = RadvSampled2dLayout { format: HostImageFormat::R32Float,
                 width: sample.key.width, height: sample.key.height, levels: sample.key.levels,
                 base_level, level_count, dst_sel };
-            validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx11, &desc, &allocation_descriptor,
+            validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx11_5, &desc, &allocation_descriptor,
                 backing.size, backing.alignment, layout).ok_or("sample R32 float actual descriptor layout")?;
         }
         if sample.depth.is_some() {
@@ -19024,17 +19024,14 @@ mod export_lease_tests {
         let target = prepare();
         // Exercise two independent extents and both initial allocation orders.
         for (i, (width, height, levels)) in [(73, 19, 4), (1280, 720, 9)].into_iter().enumerate() {
-            let mut t = Tsharp::decode(&[0; 8]);
-            t.base = crate::mem::GUEST_BASE + 0x0100_0000 + i as u64 * 0x0200_0000;
-            t.format = 22;
-            t.ty = 9;
-            t.width = width;
-            t.height = height;
-            t.depth = 1;
-            t.sw_mode = 27;
-            t.max_mip = levels - 1;
-            t.last_level = levels - 1;
-            t.dst_sel = 0x924;
+            let base = crate::mem::GUEST_BASE + 0x0100_0000 + i as u64 * 0x0200_0000;
+            let t = Tsharp::decode(&[
+                (base >> 8) as u32,
+                ((base >> 40) as u32 & 0xff) | (22 << 20) | (((width - 1) & 3) << 30),
+                ((width - 1) >> 2) | ((height - 1) << 14),
+                0x924 | ((levels - 1) << 16) | (27 << 20) | (9 << 28),
+                0, (levels - 1) << 4, 0, 0,
+            ]);
             let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(t.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "generic R32 float sample").unwrap();
@@ -19046,9 +19043,9 @@ mod export_lease_tests {
                         im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
                         im.reap(0, 0);
                     }
-                    let mut mip = t;
-                    mip.base_level = level;
-                    mip.raw[3] = level << 12;
+                    let mut words = t.raw;
+                    words[3] |= level << 12;
+                    let mip = Tsharp::decode(&words);
                     let (_, image, _) = im.view_full(&mip, true, 0, Some(hal::ViewDim::D2), None).unwrap();
                     im.reap(0, 0);
                     let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: level, levels: 1, base_layer: 0, layers: 1 };
@@ -19062,7 +19059,7 @@ mod export_lease_tests {
                     im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
                 });
                 if level + 1 < levels {
-                    assert!(prepare_native_sample(&t, None).is_none(), "incomplete mip chain");
+                    assert_eq!(prepare_native_sample_why(&t, None).err(), Some("sample incomplete R32 float mip ownership"));
                 }
             }
             let sample = prepare_native_sample_why(&t, None).unwrap();
@@ -19075,8 +19072,20 @@ mod export_lease_tests {
                 assert!(raw.chunks_exact(4).all(|pixel| pixel == (level as f32 + 1.0).to_le_bytes()));
             }
             let sample = prepare_native_sample_why(&t, None).unwrap();
-            with(|im| im.map.get_mut(&key).unwrap().mip_gens[0] = 0);
-            assert!(unsafe { export_draw(target, crate::mem::PAGE, &[sample]) }.is_none());
+            let saved = with(|im| std::mem::replace(&mut im.map.get_mut(&key).unwrap().mip_gens[0], 0));
+            assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, &[sample]) }.err(), Some("sample incomplete R32 float mip ownership"));
+            with(|im| {
+                let image = im.map.get_mut(&key).unwrap();
+                image.mip_gens[0] = saved;
+                assert!(gfx11_r32_float_mips_current(image));
+                image.write_gen += 1;
+                assert!(!gfx11_r32_float_mips_current(image));
+                image.write_gen -= 1;
+                image.unsequenced_write = true;
+                assert!(!gfx11_r32_float_mips_current(image));
+                image.unsequenced_write = false;
+                assert!(gfx11_r32_float_mips_current(image));
+            });
         }
     }
 
