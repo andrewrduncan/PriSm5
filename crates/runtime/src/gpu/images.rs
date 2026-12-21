@@ -5280,6 +5280,37 @@ pub static IMAGES: Mutex<Option<Images>> = Mutex::new(None);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LookupMode { Real, Dry }
 
+/// Image identity and complete guest footprint captured during pure
+/// admission. The piece's final lease must revalidate it under exclusion.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub struct NativeImageUse {
+    pub key: ImageKey,
+    pub backing_id: u64,
+    pub generation: u64,
+    pub unsequenced: bool,
+    pub view: hal::ImageView,
+    pub subresources: hal::Subresources,
+    pub guest_ranges: Vec<(u64, u64)>,
+    pub metadata: Vec<(u64, Option<u64>)>,
+}
+
+/// Conservative simultaneous draw check. Read/read sharing is legal; any
+/// feedback or competing writes must go through a separately proved route.
+/// Consecutive draws use their own checks, then a per-piece union lease.
+#[cfg(target_os = "linux")]
+pub fn native_draw_image_uses_disjoint(reads: &[NativeImageUse], writes: &[NativeImageUse]) -> bool {
+    if reads.iter().chain(writes).any(|image| image.metadata.iter().any(|(_, span)| span.is_none())) { return false; }
+    let overlaps = |a: &NativeImageUse, b: &NativeImageUse| {
+        a.key == b.key || a.backing_id == b.backing_id || a.guest_ranges.iter().any(|&(base, span)| {
+            b.guest_ranges.iter().any(|&(other, len)| native_overlap(base, span, other, len))
+        })
+    };
+    writes.iter().enumerate().all(|(i, write)| {
+        reads.iter().chain(&writes[..i]).all(|other| !overlaps(write, other))
+    })
+}
+
 /// Prepared through the same sampled-view lookup used by translated shaders. The token
 /// does not pin the image until the complete draw's image lease is acquired.
 #[cfg(target_os = "linux")]
@@ -5288,6 +5319,9 @@ pub struct PreparedNativeSample {
     view: hal::ImageView,
     view_key: (hal::Format, hal::ViewDim, u32, u32, u32, u32, [u8; 4], u32),
     id: u64,
+    generation: u64,
+    unsequenced: bool,
+    metadata: [Option<u64>; 2],
     span: u64,
     repage: u64,
     source: Option<(u32, u32)>,
@@ -5300,6 +5334,15 @@ pub struct PreparedNativeSample {
 #[cfg(target_os = "linux")]
 impl PreparedNativeSample {
     /// Full depth and stencil guest ranges required for the mapping exclusion.
+    pub fn image_use(&self) -> NativeImageUse {
+        let (_, _, base_level, levels, base_layer, layers, _, _) = self.view_key;
+        NativeImageUse { key: self.key, backing_id: self.id, generation: self.generation,
+            unsequenced: self.unsequenced, view: self.view,
+            subresources: hal::Subresources { aspects: if self.depth.is_some() { hal::Aspects::DEPTH } else { hal::Aspects::COLOR },
+                base_level, levels, base_layer, layers },
+            guest_ranges: self.guest_ranges().collect(),
+            metadata: self.metadata.into_iter().flatten().map(|base| (base, None)).collect() }
+    }
     pub fn depth_planes(&self) -> Option<NativeDepthRequest> { self.depth }
     /// Complete image data ranges (including the stencil plane, when present).
     pub fn guest_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
@@ -5315,19 +5358,58 @@ pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<P
     prepare_native_sample_why(t, want).ok()
 }
 
+/// Pure image admission can request a resolve at a Vulkan piece boundary.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeImageAdmissionError {
+    NeedsResolve(ImageKey),
+    Refused(&'static str),
+}
+
+#[cfg(target_os = "linux")]
+impl From<&'static str> for NativeImageAdmissionError {
+    fn from(reason: &'static str) -> Self { Self::Refused(reason) }
+}
+
+#[cfg(target_os = "linux")]
+fn dry_image_cache() -> Result<parking_lot::MutexGuard<'static, Option<Images>>, NativeImageAdmissionError> {
+    IMAGES.try_lock().ok_or(NativeImageAdmissionError::Refused("image cache busy"))
+}
+
+/// Admission for a native Composite piece: existing cache identity only; no
+/// view creation, upload, clear resolution, tracking change or usage stamp.
+#[cfg(target_os = "linux")]
+fn native_sample_metadata_starts(im: &Images, key: ImageKey, t: &Tsharp) -> [Option<u64>; 2] {
+    let bound = im.meta_now.get(&key).map(|v| v.0).filter(|&base| base != 0);
+    [bound, t.metadata().filter(|&base| Some(base) != bound)]
+}
+
+#[cfg(target_os = "linux")]
+pub fn prepare_native_sample_dry(t: &Tsharp, want: Option<hal::ViewDim>) -> Result<PreparedNativeSample, NativeImageAdmissionError> {
+    prepare_native_sample_mode(t, want, LookupMode::Dry)
+}
+
 /// Report the first failed sampled view admission check.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Result<PreparedNativeSample, &'static str> {
+    prepare_native_sample_mode(t, want, LookupMode::Real).map_err(|err| match err {
+        NativeImageAdmissionError::Refused(why) => why,
+        NativeImageAdmissionError::NeedsResolve(_) => "dry lookup needs fast clear",
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_native_sample_mode(t: &Tsharp, want: Option<hal::ViewDim>, mode: LookupMode) -> Result<PreparedNativeSample, NativeImageAdmissionError> {
     use std::sync::atomic::Ordering;
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
-    if c.sampled_export_size == 0 || c.compute.is_some() || super::vk::image_export::active() || matches!(t.ty, 14 | 15) || reserved_texture(t) { return Err("sample export disabled, busy or unsupported type"); }
+    if c.sampled_export_size == 0 || c.compute.is_some() || super::vk::image_export::active() || matches!(t.ty, 14 | 15) || reserved_texture(t) { return Err("sample export disabled, busy or unsupported type".into()); }
     let key = Images::key_of(t).ok_or("sample key")?;
     let span = guest_size(t).ok_or("sample guest span")?;
-    if key.format.is_depth() || span == 0 { return Err("sample depth format or empty span"); }
+    if key.format.is_depth() || span == 0 { return Err("sample depth format or empty span".into()); }
     let repage = crate::mem::repage_seq();
-    with(|im| {
+    let prepare = |im: &mut Images| -> Result<PreparedNativeSample, &'static str> {
         if let Some((depth_key, "depth of")) = im.lookup(&key, false) {
-            return prepare_native_depth_sample(im, c, t, key, depth_key, want, span, repage).ok_or("depth alias admission");
+            return prepare_native_depth_sample(im, c, t, key, depth_key, want, span, repage, mode).ok_or("depth alias admission");
         }
         let requested = key;
         let key = match im.lookup(&requested, false) {
@@ -5348,13 +5430,13 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
         if volume_pure_hit && (t.raw[1] & !0xff != 0x44700000 || t.raw[2..] != [0x001dc035, 0xa0900fac, 0x47, 0x00700000, 0, 0]) {
             return Err("sample volume guest descriptor class");
         }
-        if volume_pure_hit || im.map.get(&key).is_some_and(native_rgba16f_four_mip_storage_chain) {
+        if mode == LookupMode::Dry || volume_pure_hit || im.map.get(&key).is_some_and(native_rgba16f_four_mip_storage_chain) {
             if let Err(reason) = &dry { return Err(*reason); }
         }
         let (view, image, dry_lookup) = match dry {
             Ok((view, image, used)) => {
                 // The real cached-hit path would only stamp this use.
-                used.stamp(frame);
+                if mode == LookupMode::Real { used.stamp(frame); }
                 (view, image, Ok((*t, want)))
             }
             Err(reason) => {
@@ -5370,6 +5452,8 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
         if view_floor(view) != 0 { return Err("sample nonzero LOD floor"); }
         let view_key = img.views.iter().find(|(k, v)| **v == view && k.0 == requested.format).map(|(k, _)| *k).ok_or("sample exact view missing")?;
         let id = img.mem.export_id().ok_or("sample export id")?;
+        let (generation, unsequenced) = (img.write_gen, img.unsequenced_write);
+        let metadata = native_sample_metadata_starts(im, key, t);
         let source = match img.source {
             Some(region) if !img.gpu_written && super::track::protected() && before.is_some_and(|(r, g)| r == region && super::track::settled_gen(region) == Some(g)) => before,
             None if img.gpu_written => None,
@@ -5377,6 +5461,7 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
         };
         let span = span.max(img.span).max(img.volume_guest_span);
         if let Some((region, generation)) = source {
+            if mode == LookupMode::Dry { return Err("sample source needs Vulkan preparation"); }
             if im.refreshing.contains_key(&key) { return Err("sample refreshing"); }
             if img.native_source_gen != source {
                 // The ordinary synchronous first upload arms tracking after reading bytes.
@@ -5390,8 +5475,16 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
                 img.native_source_gen = source;
             }
         }
-        Ok(PreparedNativeSample { key, view, view_key, id, span, repage, source, depth: None, dry_lookup })
-    })
+        Ok(PreparedNativeSample { key, view, view_key, id, generation, unsequenced, metadata, span, repage, source, depth: None, dry_lookup })
+    };
+    if mode == LookupMode::Real {
+        return with(prepare).map_err(NativeImageAdmissionError::Refused);
+    }
+    let mut guard = dry_image_cache()?;
+    let im = guard.as_mut().ok_or("image cache uninitialized")?;
+    let actual = im.lookup(&key, false).map(|(key, _)| key).unwrap_or(key);
+    if im.clears_pending(&[actual]) { return Err(NativeImageAdmissionError::NeedsResolve(actual)); }
+    prepare(im).map_err(NativeImageAdmissionError::Refused)
 }
 
 /// G4c (NATIVEC): whether a native compute dispatch's raw buffer ranges alias an image the
@@ -5454,6 +5547,15 @@ impl PreparedNativeStorage {
 impl PreparedNativeStorage {
     /// Data plane only. Mapping exclusion must use `guest_ranges`.
     pub fn guest_range(&self) -> (u64, u64) { (self.0.key.base, self.0.span) }
+    pub fn image_use(&self) -> NativeImageUse {
+        let mut use_ = self.0.image_use();
+        use_.guest_ranges = self.guest_ranges().collect();
+        if let Some(meta) = self.1 {
+            use_.metadata.retain(|&(base, _)| base != meta.base);
+            use_.metadata.push((meta.base, Some(meta.span)));
+        }
+        use_
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -5477,44 +5579,66 @@ pub fn prepare_native_storage_with_dcc_sibling(t: &Tsharp, metadata_span: u64) -
 
 #[cfg(target_os = "linux")]
 fn prepare_native_storage_dcc_mode(t: &Tsharp, metadata_span: u64, sibling: bool) -> Option<PreparedNativeStorage> {
+    prepare_native_storage_inner(t, Some(native_storage_dcc_meta(t, metadata_span)?), sibling)
+}
+
+#[cfg(target_os = "linux")]
+fn native_storage_dcc_meta(t: &Tsharp, metadata_span: u64) -> Option<NativeStorageMeta> {
     let base = t.metadata()?;
     // The captured metadata fill V# covers 7680 * 16 bytes; rounding to the guest
     // page gives 128 KiB, up to the next distinct captured resource.
     if base % crate::mem::PAGE != 0 || metadata_span != 0x20000 || base.checked_add(metadata_span).is_none() { return None; }
-    prepare_native_storage_inner(t, Some(NativeStorageMeta { base, span: metadata_span }), sibling)
+    Some(NativeStorageMeta { base, span: metadata_span })
 }
 
 #[cfg(target_os = "linux")]
 fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>, sibling: bool) -> Option<PreparedNativeStorage> {
+    prepare_native_storage_mode(t, dcc, sibling, LookupMode::Real).ok()
+}
+
+/// Pure storage selection. Metadata spans must be independently proved by
+/// the caller, using the same qualified storage layout as the normal lease.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_storage_dry(t: &Tsharp, metadata_span: Option<u64>, sibling: bool) -> Result<PreparedNativeStorage, NativeImageAdmissionError> {
+    let dcc = match metadata_span {
+        Some(span) => Some(native_storage_dcc_meta(t, span).ok_or("unqualified storage metadata span")?),
+        None if t.metadata().is_none() && !sibling => None,
+        None => return Err("storage metadata span unknown".into()),
+    };
+    prepare_native_storage_mode(t, dcc, sibling, LookupMode::Dry)
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_native_storage_mode(t: &Tsharp, dcc: Option<NativeStorageMeta>, sibling: bool, mode: LookupMode) -> Result<PreparedNativeStorage, NativeImageAdmissionError> {
     use std::sync::atomic::Ordering;
-    let c = super::vk::try_ctx()?;
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
     if c.storage_export_size == 0 || c.compute.is_some() || super::vk::image_export::active() || reserved_texture(t)
         || t.base_level != 0 || t.last_level != 0 || t.max_mip != 0 || t.base_array != 0 {
-        return None;
+        return Err("storage admission class".into());
     }
-    let key = Images::key_of(t)?;
+    let key = Images::key_of(t).ok_or("storage key")?;
     let dim = match (t.ty, key.format, key.layers) {
         (13, hal::Format::R32_UINT, 4) if c.gfx11_image_export => hal::ViewDim::D2Array,
         (9, hal::Format::R32_UINT, 1) if c.gfx11_image_export && !c.sampled_export_gfx12 && dcc.is_none() && (key.width, key.height) == (160, 90) => hal::ViewDim::D2,
         (9, hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT, 1) if c.gfx11_image_export => hal::ViewDim::D2,
         (9, hal::Format::R16G16B16A16_SFLOAT, 1) if c.gfx11_image_export && dcc.is_some() && key.width == 2560 && key.height == 1440 => hal::ViewDim::D2,
         (9, hal::Format::R32G32_UINT, 1) if c.sampled_export_gfx12 && dcc.is_some() && key.width == 2560 && key.height == 1440 => hal::ViewDim::D2,
-        _ => return None,
+        _ => return Err("storage admission class".into()),
     };
-    if storage_order(key.format, t.dst_sel) != Ok(key.format) { return None; }
-    let span = guest_size(t)?;
+    if storage_order(key.format, t.dst_sel) != Ok(key.format) { return Err("storage admission class".into()); }
+    let span = guest_size(t).ok_or("storage guest span")?;
     if let Some(meta) = dcc {
         // Both captured T# classes use tiled data and the explicit full metadata
         // envelope. Gfx12 RG32 metadata follows the allocation; the captured gfx11
         // half-float metadata is a distinct allocation elsewhere in guest memory.
         if t.sw_mode != 27 || t.min_lod != 0 || span != 30_146_560 || key.base.checked_add(span).is_none()
-            || native_overlap(key.base, span, meta.base, meta.span) { return None; }
+            || native_overlap(key.base, span, meta.base, meta.span) { return Err("storage admission class".into()); }
         if c.sampled_export_gfx12 {
-            if key.base.checked_add(span) != Some(meta.base) { return None; }
-        } else if !(c.gfx11_image_export && key.format == hal::Format::R16G16B16A16_SFLOAT) { return None; }
-    } else if c.sampled_export_gfx12 { return None; }
+            if key.base.checked_add(span) != Some(meta.base) { return Err("storage admission class".into()); }
+        } else if !(c.gfx11_image_export && key.format == hal::Format::R16G16B16A16_SFLOAT) { return Err("storage admission class".into()); }
+    } else if c.sampled_export_gfx12 { return Err("storage admission class".into()); }
     let repage = crate::mem::repage_seq();
-    with(|im| {
+    let prepare = |im: &mut Images| -> Option<PreparedNativeStorage> {
         let original = im.map.get(&key);
         if let Some(meta) = dcc {
             if !original.is_some_and(|img| img.gpu_written && img.source.is_none())
@@ -5531,6 +5655,8 @@ fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>, sibl
                 || t.raw[6] & 0x00ffffff != 0x007b0000 { return None; }
             native_storage_same_base_sibling(c, im, key, span, dcc?, repage)?;
             im.dry_storage_lookup(t, frame, Some(dim)).ok()?
+        } else if mode == LookupMode::Dry {
+            im.dry_storage_lookup(t, frame, Some(dim)).ok()?
         } else {
             im.view_full_mode(t, true, frame, Some(dim), None, false).ok()?
         };
@@ -5538,10 +5664,13 @@ fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>, sibl
         if original_image.is_some_and(|original| image != original) || image != img.image || !native_storage_current(c, img) || dropped(&key) != 0 { return None; }
         let view_key = img.views.iter().find(|(k, v)| **v == view && **k == (key.format, dim, 0, 1, 0, key.layers, [4, 5, 6, 7], 1)).map(|(k, _)| *k)?;
         let id = img.mem.export_id()?;
+        let (generation, unsequenced) = (img.write_gen, img.unsequenced_write);
+        let metadata = native_sample_metadata_starts(im, key, t);
         let span = span.max(img.span);
         let source = match img.source {
             None if img.gpu_written => None,
             Some(region) if !img.gpu_written && native_storage_initial_source(c, key) && super::track::protected() => {
+                if mode == LookupMode::Dry { return None; }
                 if im.refreshing.contains_key(&key) { return None; }
                 let generation = super::track::settled_gen(region)?;
                 let source = Some((region, generation));
@@ -5556,8 +5685,15 @@ fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>, sibl
             }
             _ => return None,
         };
-        Some(PreparedNativeStorage(PreparedNativeSample { key, view, view_key, id, span, repage, source, depth: None, dry_lookup: if sibling { Ok((*t, Some(dim))) } else { Err("dry lookup is not a colour sample") } }, dcc))
-    })
+        Some(PreparedNativeStorage(PreparedNativeSample { key, view, view_key, id, generation, unsequenced, metadata, span, repage, source, depth: None, dry_lookup: if sibling { Ok((*t, Some(dim))) } else { Err("dry lookup is not a colour sample") } }, dcc))
+    };
+    if mode == LookupMode::Real {
+        return with(prepare).ok_or(NativeImageAdmissionError::Refused("storage admission"));
+    }
+    let mut guard = dry_image_cache()?;
+    let im = guard.as_mut().ok_or("image cache uninitialized")?;
+    if im.clears_pending(&[key]) { return Err(NativeImageAdmissionError::NeedsResolve(key)); }
+    prepare(im).ok_or(NativeImageAdmissionError::Refused("storage dry admission"))
 }
 
 /// The sole proven writable overlap is two independent whole-image allocations.
@@ -5653,7 +5789,7 @@ fn gfx12_rg32_storage_address(bytes: &[u8]) -> Option<u64> {
 
 /// Only the captured single-layer R32_FLOAT view of a D32S8 depth plane is admitted.
 #[cfg(target_os = "linux")]
-fn prepare_native_depth_sample(im: &mut Images, c: &super::vk::Ctx, t: &Tsharp, alias: ImageKey, key: ImageKey, want: Option<hal::ViewDim>, span: u64, repage: u64) -> Option<PreparedNativeSample> {
+fn prepare_native_depth_sample(im: &mut Images, c: &super::vk::Ctx, t: &Tsharp, alias: ImageKey, key: ImageKey, want: Option<hal::ViewDim>, span: u64, repage: u64, mode: LookupMode) -> Option<PreparedNativeSample> {
     use std::sync::atomic::Ordering;
     if !(c.gfx11_image_export || c.sampled_export_gfx12 && key.width == 2560 && key.height == 1440) || alias.format != hal::Format::R32_SFLOAT || t.ty != 9 || t.sw_mode != 24
         || t.base_level != 0 || t.last_level != 0 || t.max_mip != 0 || t.base_array != 0 || t.min_lod != 0
@@ -5661,12 +5797,17 @@ fn prepare_native_depth_sample(im: &mut Images, c: &super::vk::Ctx, t: &Tsharp, 
     let original = im.map.get(&key)?;
     let original_image = original.image;
     let depth = native_sample_depth_planes(im, original, span)?;
-    let (view, image, _) = im.view_full(t, false, super::FRAMES.load(Ordering::Relaxed), want, None).ok()?;
+    let frame = super::FRAMES.load(Ordering::Relaxed);
+    let (view, image, _) = if mode == LookupMode::Dry {
+        im.dry_sample_lookup(t, frame, want).ok()?
+    } else {
+        im.view_full(t, false, frame, want, None).ok()?
+    };
     let img = im.map.get(&key)?;
     if img.image != image || image != original_image || native_sample_depth_planes(im, img, span)? != depth || view_floor(view) != 0 { return None; }
     let swizzle = [0, 3, 6, 9].map(|shift| ((t.dst_sel >> shift) & 7) as u8);
     let view_key = img.views.iter().find(|(k, v)| **v == view && **k == (key.format, hal::ViewDim::D2, 0, 1, 0, 1, swizzle, 0)).map(|(k, _)| *k)?;
-    Some(PreparedNativeSample { key, view, view_key, id: img.mem.export_id()?, span: depth.depth_span, repage, source: None, depth: Some(depth), dry_lookup: Err("dry lookup is not a colour sample") })
+    Some(PreparedNativeSample { key, view, view_key, id: img.mem.export_id()?, generation: img.write_gen, unsequenced: img.unsequenced_write, metadata: native_sample_metadata_starts(im, key, t), span: depth.depth_span, repage, source: None, depth: Some(depth), dry_lookup: Err("dry lookup is not a colour sample") })
 }
 
 #[cfg(target_os = "linux")]
@@ -5860,6 +6001,85 @@ impl NativeDepthRequest {
     }
 }
 
+/// Exact cached depth attachment and its proved guest footprint. Composite
+/// acquires it with the other image tokens only when submitting a piece.
+#[cfg(target_os = "linux")]
+pub struct PreparedNativeDepthTarget {
+    pub request: NativeDepthRequest,
+    pub image_use: NativeImageUse,
+    pub repage: u64,
+}
+
+/// No Vulkan record, allocation, clear resolution, or target binding. A
+/// metadata span is accepted only from the caller's qualified guest layout
+/// evidence; unknown HTILE/CMASK coverage cannot enter a detached piece.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_depth_target_dry(s: &Surface, mut request: NativeDepthRequest, metadata_span: Option<u64>) -> Result<PreparedNativeDepthTarget, NativeImageAdmissionError> {
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    if !c.gfx11_image_export || !c.image_export || c.compute.is_some() || super::vk::image_export::active() || reserved_surface(s) {
+        return Err("depth export disabled or busy".into());
+    }
+    if s.mip != 0 || s.slice != 0 || s.ty3d || s.layers.max(1) != 1 || s.levels.max(1) != 1 || s.cmask
+        || !matches!(s.format, hal::Format::D16_UNORM | hal::Format::D32_SFLOAT | hal::Format::D32_SFLOAT_S8_UINT)
+        || request.depth_base != s.base || request.depth_span == 0 || request.stencil_base != s.stencil_base {
+        return Err("depth attachment subresource".into());
+    }
+    let repage = crate::mem::repage_seq();
+    let mut guard = dry_image_cache()?;
+    let im = guard.as_mut().ok_or("image cache uninitialized")?;
+    let (key, existing) = im.existing_surface_key(s);
+    if existing != Some(key) || im.by_base.get(&s.base).is_none_or(|keys| keys.iter().filter(|k| is_depth(k.format)).count() != 1) {
+        return Err("depth target needs creation or alias".into());
+    }
+    if im.clears_pending(&[key]) { return Err(NativeImageAdmissionError::NeedsResolve(key)); }
+    let target = im.dry_target_hit_meta(key, s.meta).map_err(|_| "depth target needs translated preparation")?;
+    let img = &im.map[&key];
+    if img.mem.export_handle() != ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD || img.mem.offset != 0 || img.mem.slab().is_some()
+        || !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0 {
+        return Err("depth backing or ownership".into());
+    }
+    let plane_span = |base: u64, plane: usize| -> Option<u64> {
+        let t = s.planes[plane]?;
+        let computed = tiling::layout(t.sw, t.elem_log2, key.width, key.height, key.levels, false)?.size(key.layers);
+        (im.planes.span(base, key, plane == 1) == Some(computed)).then_some(computed)
+    };
+    request.depth_span = request.depth_span.max(img.span).max(plane_span(request.depth_base, 0).ok_or("depth plane layout changed")?);
+    let stencil = has_stencil(key.format);
+    if stencil != (request.stencil_base != 0) || (stencil && (request.stencil_span == 0 || im.stencil_of.get(&request.stencil_base) != Some(&key))) {
+        return Err("stencil plane mismatch".into());
+    }
+    if stencil {
+        request.stencil_span = request.stencil_span.max(plane_span(request.stencil_base, 1).ok_or("stencil plane layout changed")?);
+        if native_overlap(request.depth_base, request.depth_span, request.stencil_base, request.stencil_span) {
+            return Err("depth/stencil overlap".into());
+        }
+    }
+    let mut ranges: Vec<_> = request.guest_ranges().collect();
+    let mut metadata = Vec::new();
+    match (s.meta, metadata_span) {
+        (0, None) => {},
+        (base, Some(span)) if base != 0 && span != 0 && base.checked_add(span).is_some() => {
+            let meta = NativeStorageMeta { base, span };
+            if !native_storage_metadata_current(im, key, meta, repage)
+                || im.meta_of.get(&base) != Some(&(key, s.clear))
+                || ranges.iter().any(|&(data, bytes)| native_overlap(base, span, data, bytes)) {
+                return Err("depth metadata ownership or range changed".into());
+            }
+            metadata.push((base, Some(span)));
+            ranges.push((base, span));
+        }
+        _ => return Err("depth metadata span unknown".into()),
+    }
+    if ranges.iter().any(|&(base, span)| base.checked_add(span).is_none_or(|end| crate::mem::repaged_since(base, end, repage))) {
+        return Err("depth target remapped".into());
+    }
+    let image_use = NativeImageUse { key, backing_id: img.mem.export_id().ok_or("depth export id")?,
+        generation: img.write_gen, unsequenced: img.unsequenced_write, view: target.view,
+        subresources: hal::Subresources { aspects: aspects(key.format), base_level: 0, levels: 1, base_layer: 0, layers: 1 },
+        guest_ranges: ranges, metadata };
+    Ok(PreparedNativeDepthTarget { request, image_use, repage })
+}
+
 /// The full data ranges and currently known metadata extents of a reserved
 /// native handoff. A missing metadata extent is not a complete mapping ticket.
 #[cfg(target_os = "linux")]
@@ -5909,6 +6129,9 @@ pub struct PreparedNativeColourTarget {
     key: ImageKey,
     image: hal::Image,
     id: u64,
+    generation: u64,
+    unsequenced: bool,
+    attachment_view: hal::ImageView,
     span: u64,
     repage: u64,
     dcc: Option<PreparedNativeColourDcc>,
@@ -5926,6 +6149,13 @@ struct PreparedNativeColourDcc {
 impl PreparedNativeColourTarget {
     pub fn guest_range(&self) -> (u64, u64) { (self.key.base, self.span) }
     pub fn backing_id(&self) -> u64 { self.id }
+    pub fn image_use(&self) -> NativeImageUse {
+        NativeImageUse { key: self.key, backing_id: self.id, generation: self.generation,
+            unsequenced: self.unsequenced, view: self.attachment_view,
+            subresources: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
+            guest_ranges: self.guest_ranges().collect(),
+            metadata: self.dcc.iter().map(|dcc| (dcc.meta.base, Some(dcc.meta.span))).collect() }
+    }
     pub fn guest_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         std::iter::once(self.guest_range()).chain(self.dcc.map(|dcc| (dcc.meta.base, dcc.meta.span)))
     }
@@ -5936,25 +6166,39 @@ impl PreparedNativeColourTarget {
 /// caller's responsibility. This preparation performs no native write.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_colour_target(s: &Surface, guest_span: u64) -> Result<PreparedNativeColourTarget, &'static str> {
-    prepare_native_colour_target_mode(s, guest_span, LookupMode::Real)
+    prepare_native_colour_target_mode(s, guest_span, LookupMode::Real, true).map_err(|err| match err {
+        NativeImageAdmissionError::Refused(why) => why,
+        NativeImageAdmissionError::NeedsResolve(_) => "dry target needs fast clear",
+    })
 }
 
 /// Program certificates require the exact translated attachment lookup to be
 /// a pure hit before the ordinary bookkeeping is performed.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_colour_program_target(s: &Surface, guest_span: u64) -> Result<PreparedNativeColourTarget, &'static str> {
-    prepare_native_colour_target_mode(s, guest_span, LookupMode::Dry)
+    prepare_native_colour_target_mode(s, guest_span, LookupMode::Dry, true).map_err(|err| match err {
+        NativeImageAdmissionError::Refused(why) => why,
+        NativeImageAdmissionError::NeedsResolve(_) => "dry target needs fast clear",
+    })
+}
+
+/// Pure attachment selection for Composite; an unready, absent or rebound
+/// attachment requires a translated piece boundary.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_colour_target_dry(s: &Surface, guest_span: u64) -> Result<PreparedNativeColourTarget, NativeImageAdmissionError> {
+    if s.cmask { return Err("CMASK target needs qualified native metadata layout".into()); }
+    prepare_native_colour_target_mode(s, guest_span, LookupMode::Dry, false)
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_native_colour_target_mode(s: &Surface, guest_span: u64, mode: LookupMode) -> Result<PreparedNativeColourTarget, &'static str> {
-    if reserved_surface(s) { return Err("colour target reserved by native image work"); }
+fn prepare_native_colour_target_mode(s: &Surface, guest_span: u64, mode: LookupMode, bookkeep: bool) -> Result<PreparedNativeColourTarget, NativeImageAdmissionError> {
+    if reserved_surface(s) { return Err("colour target reserved by native image work".into()); }
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
-    if !c.image_export || c.compute.is_some() || super::vk::image_export::active() { return Err("target export disabled or busy"); }
+    if !c.image_export || c.compute.is_some() || super::vk::image_export::active() { return Err("target export disabled or busy".into()); }
     if guest_span == 0 || s.base.checked_add(guest_span).is_none() || s.mip != 0 || s.slice != 0
-        || s.ty3d || s.layers.max(1) != 1 || s.levels.max(1) != 1 || is_depth(s.format) { return Err("target subresource or span"); }
+        || s.ty3d || s.layers.max(1) != 1 || s.levels.max(1) != 1 || is_depth(s.format) { return Err("target subresource or span".into()); }
     let repage = crate::mem::repage_seq();
-    with(|im| {
+    let prepare = |im: &mut Images| -> Result<PreparedNativeColourTarget, &'static str> {
         let dry = if mode == LookupMode::Dry {
             Some(im.target_lookup(s, LookupMode::Dry).map_err(|why| match why.as_str() {
                 "dry target lookup needs image creation or alias" => "dry target needs image creation or alias",
@@ -5962,7 +6206,7 @@ fn prepare_native_colour_target_mode(s: &Surface, guest_span: u64, mode: LookupM
                 _ => "dry target needs ownership, metadata or placement change",
             })?)
         } else { None };
-        let target = im.target(s).map_err(|_| "target lookup")?;
+        let target = if bookkeep { im.target(s).map_err(|_| "target lookup")? } else { dry.ok_or("dry target missing")? };
         if dry.is_some_and(|old| old.key != target.key || old.image != target.image || old.view != target.view) {
             return Err("translated colour target lookup changed after dry hit");
         }
@@ -5971,8 +6215,15 @@ fn prepare_native_colour_target_mode(s: &Surface, guest_span: u64, mode: LookupM
         let id = img.mem.export_id().ok_or("target export id")?;
         let span = guest_span.max(img.span).max(crate::mem::PAGE);
         if crate::mem::repaged_since(target.key.base, target.key.base.checked_add(span).ok_or("target span overflow")?, repage) { return Err("target remapped during preparation"); }
-        Ok(PreparedNativeColourTarget { key: target.key, image: img.image, id, span, repage, dcc: None, pure_view: dry.map(|old| old.view) })
-    })
+        Ok(PreparedNativeColourTarget { key: target.key, image: img.image, id, generation: img.write_gen, unsequenced: img.unsequenced_write, attachment_view: target.view, span, repage, dcc: None, pure_view: dry.map(|old| old.view) })
+    };
+    if bookkeep { return with(prepare).map_err(NativeImageAdmissionError::Refused); }
+    let mut guard = dry_image_cache()?;
+    let im = guard.as_mut().ok_or("image cache uninitialized")?;
+    if let (_, Some(actual)) = im.existing_surface_key(s) {
+        if im.clears_pending(&[actual]) { return Err(NativeImageAdmissionError::NeedsResolve(actual)); }
+    }
+    prepare(im).map_err(NativeImageAdmissionError::Refused)
 }
 
 /// Prepare the captured 4K gfx12 guest DCC attachment with its separately
@@ -5981,17 +6232,50 @@ fn prepare_native_colour_target_mode(s: &Surface, guest_span: u64, mode: LookupM
 /// and hold guest mapping exclusion over both guest_ranges for the transaction.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_dcc_colour_target(s: &Surface, guest_span: u64, metadata_span: u64) -> Result<PreparedNativeColourTarget, &'static str> {
+    let meta = qualified_dcc_colour_meta(s, guest_span, metadata_span)?;
+    let mut target = prepare_native_colour_target(s, guest_span)?;
+    if crate::mem::repaged_since(meta.base, meta.base + meta.span, target.repage) { return Err("DCC colour metadata remapped during preparation"); }
+    target.dcc = Some(PreparedNativeColourDcc { meta, clear: s.clear });
+    Ok(target)
+}
+
+#[cfg(target_os = "linux")]
+fn qualified_dcc_colour_meta(s: &Surface, guest_span: u64, metadata_span: u64) -> Result<NativeStorageMeta, &'static str> {
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
     if !c.sampled_export_gfx12 || !super::vk::image_export::gfx12_optimal_colour_enabled()
         || s.format != hal::Format::R16G16B16A16_SFLOAT || (s.width, s.height) != (3840, 2160)
         || guest_span != 66_846_720 || s.meta == 0 || s.cmask || metadata_span != 0x48000
         || s.meta % crate::mem::PAGE != 0 || s.meta.checked_add(metadata_span).is_none()
         || native_overlap(s.base, guest_span, s.meta, metadata_span) { return Err("unqualified DCC colour target or metadata span"); }
-    let mut target = prepare_native_colour_target(s, guest_span)?;
-    let meta = NativeStorageMeta { base: s.meta, span: metadata_span };
-    if crate::mem::repaged_since(meta.base, meta.base + meta.span, target.repage) { return Err("DCC colour metadata remapped during preparation"); }
-    target.dcc = Some(PreparedNativeColourDcc { meta, clear: s.clear });
-    Ok(target)
+    Ok(NativeStorageMeta { base: s.meta, span: metadata_span })
+}
+
+/// Existing strict DCC target class, with no translated target bookkeeping.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_dcc_colour_target_dry(s: &Surface, guest_span: u64, metadata_span: u64) -> Result<PreparedNativeColourTarget, NativeImageAdmissionError> {
+    let meta = qualified_dcc_colour_meta(s, guest_span, metadata_span)?;
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    if !c.image_export || c.compute.is_some() || reserved_surface(s) || super::vk::image_export::active() {
+        return Err("DCC target reserved or busy".into());
+    }
+    if s.mip != 0 || s.slice != 0 || s.ty3d || s.layers.max(1) != 1 || s.levels.max(1) != 1 || s.stencil_base != 0 {
+        return Err("DCC target subresource".into());
+    }
+    let repage = crate::mem::repage_seq();
+    let mut guard = dry_image_cache()?;
+    let im = guard.as_mut().ok_or("image cache uninitialized")?;
+    let (key, existing) = im.existing_surface_key(s);
+    if existing != Some(key) { return Err("DCC target needs creation or alias".into()); }
+    if im.clears_pending(&[key]) { return Err(NativeImageAdmissionError::NeedsResolve(key)); }
+    let target = im.dry_target_hit_meta(key, s.meta).map_err(|_| "DCC target needs translated preparation")?;
+    let img = &im.map[&key];
+    let span = guest_span.max(img.native_overlap_span());
+    if crate::mem::repaged_since(key.base, key.base.checked_add(span).ok_or("target span overflow")?, repage) { return Err("DCC target remapped".into()); }
+    let proof = PreparedNativeColourTarget { key, image: target.image, id: img.mem.export_id().ok_or("target export id")?,
+        generation: img.write_gen, unsequenced: img.unsequenced_write, attachment_view: target.view, span, repage,
+        dcc: Some(PreparedNativeColourDcc { meta, clear: s.clear }), pure_view: Some(target.view) };
+    if !native_colour_dcc_current(im, proof) { return Err("DCC target metadata is not current".into()); }
+    Ok(proof)
 }
 
 #[cfg(target_os = "linux")]
@@ -6039,7 +6323,7 @@ fn native_colour_validate_locked(target: PreparedNativeColourTarget, guard: &Opt
         return Err("prepared colour target ownership, layout or backing changed".into());
     }
     if let Some(view) = target.pure_view {
-        let dry = im.dry_target_hit(key)?;
+        let dry = im.dry_target_hit_meta(key, target.dcc.map_or(0, |dcc| dcc.meta.base))?;
         if dry.image != target.image || dry.view != view { return Err("dry colour target view changed".into()); }
     }
     native_colour_verify_complete(target, img.span)
@@ -6736,7 +7020,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             if img.image != target.image || img.mem.export_id() != Some(target.id)
                 || crate::mem::repaged_since(key.base, key.base.checked_add(target.span.max(img.span)).ok_or("target span overflow")?, target.repage) { return Err("prepared target backing or mapping changed"); }
             if let Some(view) = target.pure_view {
-                let dry = im.dry_target_hit(key).map_err(|_| "translated colour target no longer a pure hit")?;
+                let dry = im.dry_target_hit_meta(key, target.dcc.map_or(0, |dcc| dcc.meta.base)).map_err(|_| "translated colour target no longer a pure hit")?;
                 if dry.image != target.image || dry.view != view { return Err("dry colour target view changed"); }
             }
         }
@@ -14923,12 +15207,16 @@ impl Images {
     }
 
     fn dry_target_hit(&self, key: ImageKey) -> Result<Target, String> {
+        self.dry_target_hit_meta(key, 0)
+    }
+
+    fn dry_target_hit_meta(&self, key: ImageKey, meta: u64) -> Result<Target, String> {
         let img = self.map.get(&key).ok_or("dry target lookup needs image creation or alias")?;
         if key.layers != 1 || key.levels != 1 || key.ty3d || key.cube || !img.gpu_written || img.overwritten
             || img.source.is_some() || img.source_gen.is_some() || img.native_source_gen.is_some()
             || self.borrowed.contains_key(&key) || self.placed.contains_key(&key) || self.copied.contains_key(&key)
             || self.refreshing.contains_key(&key) || self.pending_clears.contains_key(&key)
-            || self.meta_now.get(&key).map(|v| v.0) != Some(0) {
+            || self.meta_now.get(&key).map(|v| v.0) != Some(meta) {
             return Err("dry target lookup needs ownership, metadata or placement change".into());
         }
         let vkey = attachment_view_key(key.format, 0, 0);
@@ -16795,6 +17083,50 @@ mod export_lease_tests {
         let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0, 0] };
         with(|im| im.surface_image(&surface)).unwrap();
         base
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU, DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn composite_dry_admission_keeps_cache_unchanged() {
+        let base = prepare();
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144,
+            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None; 2],
+            meta: 0, cmask: false, clear: [0; 2] };
+        let mut t = Tsharp::decode(&[0; 8]);
+        t.base = base;
+        t.format = 71;
+        t.ty = 9;
+        t.width = surface.width;
+        t.height = surface.height;
+        t.sw_mode = 27;
+        t.dst_sel = 0xfac;
+        let key = Images::key_of(&t).unwrap();
+        let span = guest_size(&t).unwrap();
+        assert!(prepare_native_colour_target_dry(&surface, span).is_err(), "admission must not create attachment view");
+        assert!(prepare_native_sample_dry(&t, None).is_err(), "admission must not create sample view");
+        with(|im| assert!(im.map[&key].views.is_empty()));
+        with(|im| {
+            im.target(&surface).unwrap();
+            im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+        });
+        flush_uploads();
+        let snapshot = || with(|im| (im.write_seq, im.note_gen, im.pending_change, im.uploads, im.reuploads,
+            im.map[&key].views.len(), im.map[&key].used.get(), im.map[&key].write_gen));
+        let before = snapshot();
+        let colour = prepare_native_colour_target_dry(&surface, span).unwrap();
+        let sample = prepare_native_sample_dry(&t, Some(hal::ViewDim::D2)).unwrap();
+        let (read, write) = (sample.image_use(), colour.image_use());
+        assert_eq!((read.key, read.backing_id, read.generation), (write.key, write.backing_id, write.generation));
+        assert!(native_draw_image_uses_disjoint(&[read.clone(), read.clone()], &[]));
+        assert!(!native_draw_image_uses_disjoint(&[read], &[write]));
+        assert_eq!(before, snapshot());
+        with(|im| merge_clear(&mut im.pending_clears, key, 0x1234, Some(0), 0));
+        assert_eq!(prepare_native_colour_target_dry(&surface, span).err(), Some(NativeImageAdmissionError::NeedsResolve(key)));
+        assert_eq!(prepare_native_sample_dry(&t, None).err(), Some(NativeImageAdmissionError::NeedsResolve(key)));
+        with(|im| { im.pending_clears.remove(&key); });
+        let guard = IMAGES.lock();
+        assert_eq!(prepare_native_sample_dry(&t, None).err(), Some(NativeImageAdmissionError::Refused("image cache busy")));
+        drop(guard);
     }
 
     #[test]
@@ -19513,6 +19845,12 @@ mod export_lease_tests {
             assert_eq!(im.map[&key].mem.export_handle(), ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
         });
         let before = with(|im| im.map[&key].write_gen);
+        let dry = prepare_native_storage_dry(&tex, None, false).unwrap();
+        assert_eq!(dry.image_use().generation, before);
+        assert_eq!(with(|im| im.map[&key].write_gen), before);
+        with(|im| merge_clear(&mut im.pending_clears, key, 0x1234, Some(0), 0));
+        assert_eq!(prepare_native_storage_dry(&tex, None, false).err(), Some(NativeImageAdmissionError::NeedsResolve(key)));
+        with(|im| { im.pending_clears.remove(&key); });
         let requests = [prepare_native_storage(&tex).unwrap(), prepare_native_storage(&tex).unwrap()];
         assert!(unsafe { export_compute_storage(&[]) }.is_none());
         let lease = unsafe { export_compute_storage(&requests) }.unwrap();
