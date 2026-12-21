@@ -690,6 +690,48 @@ impl PreallocatedDraw {
     }
 }
 
+/// The two planes in the dedicated gfx1201 D32S8 writer allocation.
+/// DB addresses are relative to the actual import in the submitting VM.
+pub struct D32S8Target {
+    pub va: u64,
+    pub size: u64,
+    pub stencil_offset: u64,
+}
+
+impl D32S8Target {
+    /// Overlay only the stock attachment registers. The caller supplies
+    /// separately validated depth/stencil operations and leases both planes.
+    pub fn bind(&self, state: &mut State) -> Result<(), String> {
+        const DEPTH_BYTES: u64 = 0x00f0_0000;
+        const TOTAL_BYTES: u64 = 0x012c_0000;
+        let stencil_va = self.va.checked_add(self.stencil_offset)
+            .ok_or("GFX12 stencil address overflow")?;
+        let end = self.va.checked_add(TOTAL_BYTES - 1).ok_or("GFX12 depth extent overflow")?;
+        let canonical = |va: u64| ((va << 16) as i64 >> 16) as u64 == va;
+        if self.va == 0 || self.va & 0xffff != 0 || self.stencil_offset != DEPTH_BYTES
+            || self.size < TOTAL_BYTES || !canonical(self.va) || !canonical(end)
+        {
+            return Err("GFX12 D32S8 backing outside the stock writer layout".into());
+        }
+        let base = |va: u64| [(va >> 8) as u32, (va >> 40) as u32 & 0xff];
+        state.set(0x28004, &[0, 0]); // DB_DEPTH_VIEW, DB_DEPTH_VIEW1
+        state.set(0x28010, &[0x0800_0000]); // DB_RENDER_OVERRIDE2
+        state.set(0x28014, &[0x059f_09ff, 0x33, 0x2000_0031]);
+        state.set(0x28020, &base(self.va)); // depth read
+        state.set(0x28028, &base(self.va)); // depth write
+        state.set(0x28030, &base(stencil_va)); // stencil read
+        state.set(0x28038, &base(stencil_va)); // stencil write
+        state.set(0x28b94, &[0]); // PA_SC_HIZ_INFO
+        Ok(())
+    }
+}
+
+/// RADV's gfx1201 D32S8 attachment-to-transfer write visibility sequence.
+pub fn flush_d32s8_gfx12(ib: &mut Ib) {
+    ib.w.extend_from_slice(&[0xc0064900, 0xc0704514, 0, 0, 0, 0, 0, 0]);
+    ib.w.extend_from_slice(&[0xc0065800, 0x00022000, 0xffffffff, 0x01ffffff, 0, 0, 0x80000000, 0]);
+}
+
 /// One already proved direct draw with its live programs and colour backing.
 pub struct PreallocatedPieceDraw<'a> {
     pub template: &'a PreallocatedDraw,
@@ -774,6 +816,28 @@ pub fn encode_preallocated_piece(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn d32s8_writer_relocates_both_planes() {
+        let mut state = State::default();
+        let mut target = D32S8Target { va: 0xffff_8001_0020_0000, size: 0x012c_0000, stencil_offset: 0xf0_0000 };
+        target.bind(&mut state).unwrap();
+        for (a, value) in [(0x28010, 0x0800_0000), (0x28014, 0x059f_09ff),
+            (0x28018, 0x33), (0x2801c, 0x2000_0031), (0x28020, 0x0100_2000),
+            (0x28024, 0x80), (0x28028, 0x0100_2000), (0x28030, 0x0101_1000),
+            (0x28034, 0x80), (0x28038, 0x0101_1000), (0x28b94, 0)]
+        {
+            assert_eq!(state.regs.get(&a), Some(&value));
+        }
+        target.stencil_offset -= 65536;
+        assert!(target.bind(&mut state).is_err());
+        target.stencil_offset += 65536;
+        target.size -= 1;
+        assert!(target.bind(&mut state).is_err());
+        target.size += 1;
+        target.va += 256;
+        assert!(target.bind(&mut state).is_err());
+    }
 
     #[test]
     fn only_unobserved_identity_copies_are_excluded() {

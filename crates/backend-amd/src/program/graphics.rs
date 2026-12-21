@@ -704,6 +704,32 @@ pub fn validate_gfx12_radv_depth_stencil_sampled(
     validate_gfx12_radv_sampled_2d(descriptor, allocation_descriptor, size, alignment, layout, Gfx12Sampled2dTiling::Optimal64KiB)
 }
 
+/// Qualify both planes of the gfx1201 RADV D32S8 writer witness.
+/// The descriptors describe dedicated, single-layer 64 KiB tiled storage
+/// with no separate metadata. Addresses are checked together, never reused
+/// as addresses in the importing GPU VM.
+pub fn gfx1201_d32s8_writer_stencil_offset(
+    depth: &[u8], stencil: &[u8], size: u64, alignment: u64,
+    width: u32, height: u32,
+) -> Option<u64> {
+    if (width, height) != (2560, 1440) || alignment != 65536 {
+        return None;
+    }
+    let layout = RadvSampledLayout { format: HostImageFormat::R32Float, width, height,
+        levels: 1, base_level: 0, level_count: 1, dst_sel: 0x204 };
+    let depth_address = validate_gfx12_radv_depth_stencil_sampled(depth, depth, size, alignment, layout)?;
+    let [lo, hi, w2, w3, w4, w5, w6, w7] = radv_descriptor_words(stencil)?;
+    // Mask only the address field of the stock stencil-aspect descriptor.
+    if [hi & !0xff, w2, w3, w4, w5, w6, w7]
+        != [0xc00a_0000, 0x0167_c27f, 0x9030_0204, 0, 0x0040_0000, 0x0020_8000, 0]
+    {
+        return None;
+    }
+    let stencil_address = ((u64::from(hi & 0xff) << 32) | u64::from(lo)) << 8;
+    let depth_bytes = u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(128)) * 65536;
+    (stencil_address.checked_sub(depth_address)? == depth_bytes).then_some(depth_bytes)
+}
+
 fn validate_gfx12_radv_sampled_layout<F>(
     descriptor: &[u8], allocation_descriptor: &[u8], size: u64, alignment: u64,
     layout: RadvSampledLayout<F>, view: Gfx12SampledView, format: SampledFormatLayout,
