@@ -7393,6 +7393,65 @@ pub(crate) struct NativeDrawImagePlan {
     sample_owners: Vec<(ImageKey, u64)>,
 }
 
+/// An exact translated hit proves which view to sample. Every intersecting
+/// writer must still be ordered or have a separate, compatible backing.
+#[cfg(target_os = "linux")]
+fn sampled_overlap_refusal<'a>(
+    im: &'a Images, tex: &'a Image, other: &'a Image, sample: &PreparedNativeSample,
+    dry_hit: bool, overlap_actions_ok: bool, overlaps: impl Fn(u64, u64) -> bool,
+) -> Option<(&'a Image, &'static str)> {
+    let requested = ImageKey { format: sample.view_key.0, ..sample.key };
+    let same_lookup = im.lookup(&requested, false).map(|(key, _)| key) == Some(sample.key);
+    let direct_hit = dry_hit && im.lookup(&requested, false) == Some((sample.key, "exact"));
+    let settled_metadata = |img: &Image| {
+        let current = im.meta_now.get(&img.key).map(|entry| entry.0).filter(|&base| base != 0);
+        let described = img.layout.and_then(|t| t.metadata());
+        [current, described].into_iter().flatten().all(|base| {
+            current == Some(base) && im.meta_of.get(&base).is_some_and(|entry| entry.0 == img.key)
+                && !im.native_dcc_unknown.contains(&base) && !im.loose_fills.contains_key(&base)
+        })
+    };
+    let equivalent_hit = |i: &Image| direct_hit && native_overlap_needs_dry(tex, i)
+        && (tex.unsequenced_write || i.unsequenced_write || settled_metadata(tex) && settled_metadata(i))
+        && i.gpu_written && i.source.is_none() && !i.overwritten
+        // A depth owner: only under a colour sample whose format cannot alias a depth
+        // plane (translated's depth feeds use R32_SFLOAT and R16_UNORM views). Its dry
+        // lookup, which includes the depth copies a feed would need, was an exact
+        // action-free hit, and the depth image is reserved to the ticket.
+        && (!is_depth(i.key.format) || sample.depth.is_none() && !is_depth(tex.key.format)
+            && !matches!(tex.key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM))
+        && i.gpu_parts.is_empty() && i.part_gens.is_empty() && i.block_gen == 0
+        && tex.image != i.image && tex.mem.memory != ash::vk::DeviceMemory::null()
+        && i.mem.memory != ash::vk::DeviceMemory::null() && tex.mem.memory != i.mem.memory
+        && !super::exec::image_fixes_pending(&[i.key])
+        && i.key.base.checked_add(i.native_overlap_span()).is_some_and(|end| !crate::mem::repaged_since(i.key.base, end, sample.repage));
+    if sample.depth.is_some() {
+        Some((other, "depth sample overlap"))
+    } else if sample.source.is_some() {
+        Some((other, "CPU-sourced sample overlap"))
+    } else if !same_lookup {
+        Some((other, "translated lookup selects another image"))
+    } else {
+        // A refresh or fast clear pending on an overlapping image changes nothing translated
+        // samples when its own dry lookup for this exact T# is an action-free exact hit on
+        // the sample (R2 09:13, §17 (1)): that image's actions are resolved only when it is
+        // itself used, and it stays reserved to the ticket (`sample_owners`). Its ordered
+        // or translated-equivalent proof below is still required.
+        im.map.values().find_map(|image| {
+            if image.key == sample.key || !overlaps(image.key.base, image.native_overlap_span()) { return None; }
+            let why = if im.refreshing.contains_key(&image.key) && !overlap_actions_ok {
+                "overlapping image refresh pending"
+            } else if im.pending_clears.contains_key(&image.key) && !overlap_actions_ok {
+                "overlapping image fast clear pending"
+            } else if image.gpu_written && !native_overlap_ordered(tex, image) && !equivalent_hit(image) {
+                if is_depth(image.key.format) { "overlapping depth image lacks ordered proof" }
+                else { "overlapping image lacks ordered or translated-equivalent proof" }
+            } else { return None; };
+            Some((image, why))
+        })
+    }
+}
+
 /// Shared one-draw validation and descriptor export before any ownership
 /// release. The routing caller holds the image-cache guard, mapping exclusion
 /// and appropriate recorder ordering.
@@ -7540,55 +7599,7 @@ fn collect_native_draw_images(
             // translated path's own action-free exact cached lookup instead. The
             // held cache guard and completed point exclude live leases/batches.
             if super::exec::completed_seq() < point { return Err("sample overlap has uncompleted batch"); }
-            let same_lookup = im.lookup(&requested, false).map(|(key, _)| key) == Some(sample.key);
-            let direct_hit = pure_hit.is_ok() && im.lookup(&requested, false) == Some((sample.key, "exact"));
-            let settled_metadata = |img: &Image| {
-                let current = im.meta_now.get(&img.key).map(|entry| entry.0).filter(|&base| base != 0);
-                let described = img.layout.and_then(|t| t.metadata());
-                [current, described].into_iter().flatten().all(|base| {
-                    current == Some(base) && im.meta_of.get(&base).is_some_and(|entry| entry.0 == img.key)
-                        && !im.native_dcc_unknown.contains(&base) && !im.loose_fills.contains_key(&base)
-                })
-            };
-            let equivalent_hit = |i: &Image| direct_hit && native_overlap_needs_dry(tex, i)
-                && (tex.unsequenced_write || i.unsequenced_write || settled_metadata(tex) && settled_metadata(i))
-                && i.gpu_written && i.source.is_none() && !i.overwritten
-                // A depth owner: only under a colour sample whose format cannot alias a depth
-                // plane (translated's depth feeds use R32_SFLOAT and R16_UNORM views). Its dry
-                // lookup, which includes the depth copies a feed would need, was an exact
-                // action-free hit, and the depth image is reserved to the ticket.
-                && (!is_depth(i.key.format) || sample.depth.is_none() && !is_depth(tex.key.format)
-                    && !matches!(tex.key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM))
-                && i.gpu_parts.is_empty() && i.part_gens.is_empty() && i.block_gen == 0
-                && tex.image != i.image && tex.mem.memory != ash::vk::DeviceMemory::null()
-                && i.mem.memory != ash::vk::DeviceMemory::null() && tex.mem.memory != i.mem.memory
-                && !super::exec::image_fixes_pending(&[i.key])
-                && i.key.base.checked_add(i.native_overlap_span()).is_some_and(|end| !crate::mem::repaged_since(i.key.base, end, sample.repage));
-            let refusal = if sample.depth.is_some() {
-                Some((other, "depth sample overlap"))
-            } else if sample.source.is_some() {
-                Some((other, "CPU-sourced sample overlap"))
-            } else if !same_lookup {
-                Some((other, "translated lookup selects another image"))
-            } else {
-                // A refresh or fast clear pending on an overlapping image changes nothing translated
-                // samples when its own dry lookup for this exact T# is an action-free exact hit on
-                // the sample (R2 09:13, §17 (1)): that image's actions are resolved only when it is
-                // itself used, and it stays reserved to the ticket (`sample_owners`). Its ordered
-                // or translated-equivalent proof below is still required.
-                im.map.values().find_map(|image| {
-                    if image.key == sample.key || !overlaps(image.key.base, image.native_overlap_span()) { return None; }
-                    let why = if im.refreshing.contains_key(&image.key) && !overlap_actions_ok {
-                        "overlapping image refresh pending"
-                    } else if im.pending_clears.contains_key(&image.key) && !overlap_actions_ok {
-                        "overlapping image fast clear pending"
-                    } else if image.gpu_written && !native_overlap_ordered(tex, image) && !equivalent_hit(image) {
-                        if is_depth(image.key.format) { "overlapping depth image lacks ordered proof" }
-                        else { "overlapping image lacks ordered or translated-equivalent proof" }
-                    } else { return None; };
-                    Some((image, why))
-                })
-            };
+            let refusal = sampled_overlap_refusal(im, tex, other, sample, pure_hit.is_ok(), overlap_actions_ok, overlaps);
             if let Some((blocker, reason)) = refusal {
                 note_sample_overlap_refusal(tex, sample_span, blocker, reason);
                 if needs_dry {
@@ -17786,6 +17797,47 @@ fn left_to_fill(mode: u8, key: &ImageKey) -> bool {
 #[cfg(all(test, target_os = "linux"))]
 mod dry_lookup_tests {
     use super::*;
+
+    #[test]
+    fn exact_dry_hit_refuses_unsequenced_writer_on_same_backing() {
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let mut tex = Tsharp::decode(&[0x038d0f00, 0xc4700000, 0x00b3c13f, 0x91b00fac, 0, 0x00700000, 0, 0]);
+        tex.base = 0x7654_0000;
+        let key = Images::key_of(&tex).unwrap();
+        let sibling = ImageKey { base: key.base + crate::mem::PAGE, ..key };
+        let view = <hal::ImageView as hal::AsRaw>::from_raw(1);
+        let view_key = (key.format, hal::ViewDim::D2, 0, 1, 0, 1, [4, 5, 6, 7], 0);
+        let span = guest_size(&tex).unwrap();
+        let backing = <ash::vk::DeviceMemory as ash::vk::Handle>::from_raw(1);
+        for (key, handle, generation) in [(key, 1, 4), (sibling, 2, 5)] {
+            let mut mem = super::super::slab::Mem::test_empty();
+            mem.memory = backing;
+            im.map.insert(key, Image {
+                key, image: <hal::Image as hal::AsRaw>::from_raw(handle), views: [(view_key, view)].into_iter().collect(),
+                gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0,
+                write_gen: generation, unsequenced_write: key == sibling, block_gen: 0, gpu_parts: Vec::new(),
+                part_gens: Vec::new(), mip_gens: vec![generation], span, volume_guest_span: 0, layout: (key != sibling).then_some(tex),
+                overwritten: false, writer: 0, mem, bytes: span, used: UseStamp::new(0),
+            });
+        }
+        let sample = PreparedNativeSample {
+            key, view, view_key, id: 0, generation: 4, unsequenced: false, metadata: [None; 2],
+            span, repage: crate::mem::repage_seq(), source: None, depth: None, dry_lookup: Ok((tex, None)),
+        };
+        let (selected_view, selected_image, _) = im.dry_sample_lookup(&tex, 1, None).unwrap();
+        assert_eq!((selected_view, selected_image), (view, im.map[&key].image));
+        assert_eq!(im.lookup(&key, false), Some((key, "exact")));
+        let overlaps = |base, len| native_overlap(key.base, span, base, len);
+        assert!(overlaps(sibling.base, span));
+        let refusal = |im: &Images| {
+            sampled_overlap_refusal(im, &im.map[&key], &im.map[&sibling], &sample, true, false, overlaps)
+                .map(|(other, reason)| (other.key, reason))
+        };
+        assert_eq!(refusal(&im), Some((sibling, "overlapping image lacks ordered or translated-equivalent proof")));
+
+        im.map.get_mut(&sibling).unwrap().mem.memory = <ash::vk::DeviceMemory as ash::vk::Handle>::from_raw(2);
+        assert_eq!(refusal(&im), None);
+    }
 
     #[test]
     fn dry_lookup_leaves_cache_state_identical() {
