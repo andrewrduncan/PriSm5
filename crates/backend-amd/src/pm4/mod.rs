@@ -111,12 +111,21 @@ impl Ib {
 
     /// Emit ACQUIRE_MEM with the caller's proved cache scope. Synchronization
     /// requirements (queue waits and partial flushes) remain separate.
+    ///
+    /// An L2 invalidate always writes back as well (GL2_INV | GL2_WB, and GLM_INV | GLM_WB
+    /// before gfx12), as RADV's RADV_CMD_FLAG_INV_L2 does ("Writeback and invalidate
+    /// everything in L2"; "GLM doesn't support WB alone. If WB is set, INV must be set too")
+    /// and as the gfx1151 RADV preamble captured in `gfx.rs` does (GCR 0xc3b1). GL2 is shared
+    /// by every queue: an invalidate without write-back could drop dirty lines another
+    /// queue's still-running work has written.
     pub fn acquire_cache(&mut self, cache: CacheInvalidate) {
         let mut gcr = u32::from(cache.instruction) // GLI_ALL
-            | (u32::from(cache.scalar) << 7)
-            | (u32::from(cache.vector) << 8)
-            | (u32::from(cache.l2) << 14);
+            | (u32::from(cache.scalar) << 7) // GLK_INV
+            | (u32::from(cache.vector) << 8) // GLV_INV
+            | (u32::from(cache.l2) << 14) // GL2_INV
+            | (u32::from(cache.l2) << 15); // GL2_WB
         if !self.gfx12 {
+            gcr |= u32::from(cache.l2) << 4; // GLM_WB
             gcr |= u32::from(cache.l2) << 5; // GLM_INV
             gcr |= u32::from(cache.scalar || cache.vector) << 9; // GL1_INV
         }
@@ -264,17 +273,31 @@ mod tests {
 
     #[test]
     fn cache_invalidation_scope() {
-        for (gfx12, full, warm) in [(false, 0x43a0, 0x0380), (true, 0x4180, 0x0180)] {
+        for (gfx12, full, warm) in [(false, 0xc3b0, 0x0380), (true, 0xc180, 0x0180)] {
             let mut ib = Ib::new(gfx12);
             ib.acquire_inv();
             assert_eq!(ib.w[7], full);
+            // An L2 invalidate never goes without its write-back (GL2_INV 14 with GL2_WB 15;
+            // GLM_INV 5 with GLM_WB 4 before gfx12).
+            assert_eq!(ib.w[7] >> 14 & 1, ib.w[7] >> 15 & 1);
+            if !gfx12 { assert_eq!(ib.w[7] >> 5 & 1, ib.w[7] >> 4 & 1); }
             ib.acquire_cache(CacheInvalidate { l2: false, ..CacheInvalidate::CONSERVATIVE });
             assert_eq!(ib.w[15], warm);
+            assert_eq!(ib.w[15] & 0xc030, 0, "no L2 or GLM bits without an L2 invalidate");
             assert_eq!(ib.gl2_invalidates, 1);
             ib.acquire_cache(CacheInvalidate { instruction: true, scalar: false, vector: false, l2: false });
             assert_eq!(ib.w[23], 1);
             assert_eq!(ib.gl2_invalidates, 1);
         }
+    }
+
+    #[test]
+    fn conservative_acquire_matches_radv_l2_bits() {
+        // RADV's own gfx1151 preamble acquire (gfx.rs, captured): GCR 0xc3b1. Ours differs only
+        // in GLI_INV (instruction cache), which the conservative scope does not take.
+        let mut ib = Ib::new(false);
+        ib.acquire_inv();
+        assert_eq!(ib.w[7] | 1, 0x0000_c3b1);
     }
 
     #[test]
