@@ -266,12 +266,18 @@ impl NativeBackend {
             if i < words { dense[k][i] } else { 0 }
         };
         super::time("draw: registers", t_start.elapsed());
+        let sh = |i: usize| list.register(state, Bank::Shader, i);
+        if fixed_draw_has_no_effect(&read) {
+            let stage_writes = self.no_attachment_draw_writes(&sh, &read);
+            if empty_storage_writes(stage_writes.as_deref()) {
+                return Ok((Item::Raw(Vec::new()), Access { reads: Some(Vec::new()), writes: stage_writes }));
+            }
+        }
         if !self.gfx.is_gfx12() {
             if let Some(why) = target_refusal(&read, |a, n| self.queues.vm().gpu_live(a, n)) {
                 return Err(format!("{at:#x}: {why} (hang guard)"));
             }
         }
-        let sh = |i: usize| list.register(state, Bank::Shader, i);
         if self.gfx.is_gfx12() {
             if lane != sync::QueueId(0) {
                 return Err(format!("{at:#x}: graphics packet on a compute queue"));
@@ -523,6 +529,32 @@ impl NativeBackend {
                 }
             }
         }
+    }
+
+    /// A positive empty write set can be established before any descriptor
+    /// reads if neither stage contains a storage-writing instruction.
+    fn no_attachment_draw_writes(&self, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32) -> Option<Vec<(u64, u64)>> {
+        let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
+        for (stage, (lo, rsrc, _), wave) in [
+            (GraphicsStage::Primitive, ES, if read(0x28b54) & (1 << 22) != 0 { 32 } else { 64 }),
+            (GraphicsStage::Pixel, PS, if read(0x286d8) & (1 << 15) != 0 { 32 } else { 64 }),
+        ] {
+            let code_base = u64::from(sh(lo)) << 8 | u64::from(sh(lo + 1) & 255) << 40;
+            if code_base == 0 && matches!(stage, GraphicsStage::Pixel) {
+                continue;
+            }
+            let words = self.host.program(code_base)?;
+            let launch = GraphicsLaunch { code_base, rsrc1: sh(rsrc), rsrc2: sh(rsrc + 1), wave, host, stage };
+            let plan = GraphicsPlan::new(&words, launch).ok()?;
+            let instructions = rdna::decode_words(&words).ok()?;
+            if instructions.is_empty() || rdna::translate::writes_memory(&instructions)
+                || instructions.iter().any(|i| i.name().is_none_or(|name| name.contains("_store") || name.contains("_atomic")))
+                || plan.resources().resources.iter().any(|resource| resource.written)
+            {
+                return None;
+            }
+        }
+        Some(Vec::new())
     }
 
     /// Submit a best-effort draw with only the attachment backing we can bind.
@@ -839,6 +871,17 @@ impl NativeBackend {
     }
 }
 
+fn fixed_draw_has_no_effect(read: &dyn Fn(u32) -> u32) -> bool {
+    let colour = effective_target_mask(read(0x28238), read(0x2823c), read(0x28714));
+    colour == 0 && (read(0x28808) >> 4 & 7) <= 1
+        && read(0x28800) == 0 && read(0x28000) & 0x101f == 0
+        && read(0x28b94) == 0
+}
+
+fn empty_storage_writes(writes: Option<&[(u64, u64)]>) -> bool {
+    writes.is_some_and(<[_]>::is_empty)
+}
+
 /// Bytes per index from VGT_INDEX_TYPE.
 fn index_size(index_type: u32) -> Result<u32, String> {
     match index_type & 3 {
@@ -1127,6 +1170,24 @@ mod target_tests {
 #[cfg(test)]
 mod gfx12_draw_tests {
     use super::*;
+
+    #[test]
+    fn no_effect_draw_needs_fixed_state_and_a_known_empty_write_set() {
+        let mut regs = HashMap::from([(0x28238, u32::MAX), (0x28808, 0x00cc_0000), (0x28000, 0x60)]);
+        assert!(fixed_draw_has_no_effect(&|addr| regs.get(&addr).copied().unwrap_or(0)));
+        assert!(empty_storage_writes(Some(&[])));
+        assert!(!empty_storage_writes(None));
+        assert!(!empty_storage_writes(Some(&[(0x1000, 4)])));
+        for (addr, value) in [(0x28800, 1), (0x28000, 1), (0x28b94, 1), (0x28808, 0x20)] {
+            let previous = regs.insert(addr, value);
+            assert!(!fixed_draw_has_no_effect(&|key| regs.get(&key).copied().unwrap_or(0)));
+            if let Some(previous) = previous {
+                regs.insert(addr, previous);
+            } else {
+                regs.remove(&addr);
+            }
+        }
+    }
 
     #[test]
     fn standalone_gfx12_keeps_dcc_quarantined_and_selects_rgb10() {
