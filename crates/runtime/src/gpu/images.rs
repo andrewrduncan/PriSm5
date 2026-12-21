@@ -17833,6 +17833,80 @@ mod export_lease_tests {
     }
 
     #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_TRACK=1; run under GPU lock"]
+    fn gfx1151_rgba16f_storage_sibling_translated_equivalence() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        let mut tex = Tsharp::decode(&[0x03815000, 0xc4700000, 0x0167c27f, 0x91b00fac, 0, 0x00700000, 0x207b0000, 0x0003ac42]);
+        tex.base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let meta = tex.base + 0x0400_0000;
+        tex.raw[6] = (tex.raw[6] & 0x00ff_ffff) | (((meta >> 8) as u32 & 255) << 24);
+        tex.raw[7] = (meta >> 16) as u32;
+        let span = guest_size(&tex).unwrap();
+        let meta_span = 0x20000;
+        assert_eq!(span, 30_146_560);
+        assert_eq!(tex.metadata(), Some(meta));
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "storage sibling data").unwrap();
+        crate::mem::MEM.lock().map(meta, meta_span, crate::mem::VmaKind::Internal, prot, 0, 0, "storage sibling meta").unwrap();
+        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0, span as usize); std::ptr::write_bytes(meta as *mut u8, 0x55, meta_span as usize); }
+        let key = Images::key_of(&tex).unwrap();
+        let clear = |im: &mut Images, image, color: [f32; 4]| {
+            let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+            im.one_shot(|cmd| {
+                let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float(color), &[range]);
+                let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+            });
+        };
+        let sibling_key = with(|im| {
+            let (_, image, _) = im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+            let surface = Surface { base: tex.base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, cmask: false, clear: [0; 2] };
+            assert_eq!(im.surface_image(&surface).unwrap(), key);
+            clear(im, image, [1.0, 0.0, 0.0, 0.0]);
+            let sibling = Surface { width: 64, height: 64, meta: 0, ..surface };
+            let sibling_key = im.surface_image(&sibling).unwrap();
+            let sibling_image = im.map[&sibling_key].image;
+            assert_ne!(key, sibling_key);
+            assert_ne!(image, sibling_image);
+            assert_ne!(im.map[&key].mem.memory, im.map[&sibling_key].mem.memory);
+            clear(im, sibling_image, [0.0, 0.0, 2.0, 1.0]);
+            sibling_key
+        });
+        let read = |k| with(|im| im.diagnostic_read(k, 0, 0, false, true)).unwrap().1;
+        let sibling_before = read(sibling_key);
+        assert_eq!(sibling_before.len(), 64 * 64 * 8);
+        assert!(sibling_before.chunks_exact(8).all(|p| p == [0, 0, 0, 0, 0, 64, 0, 60]));
+        let output_before = read(key);
+        assert_eq!(output_before.len(), 2560 * 1440 * 8);
+        assert!(output_before.chunks_exact(8).all(|p| p == [0, 60, 0, 0, 0, 0, 0, 0]));
+        let before = with(|im| (im.map[&key].write_gen, im.map[&sibling_key].write_gen, im.map[&sibling_key].source, im.map[&sibling_key].image));
+        let request = prepare_native_storage_with_dcc(&tex, meta_span).unwrap();
+        let targets = [(target, 393_216)];
+        assert_eq!(unsafe { export_draw_targets_dcc_storage_why(&targets, &[], std::slice::from_ref(&request), None, None) }.err(), Some("storage admission"));
+        with(|im| {
+            assert_eq!(im.lookup(&key, true), Some((key, "exact")));
+            let (_, selected, _) = im.view_full(&tex, true, 1, Some(hal::ViewDim::D2), None).unwrap();
+            assert_eq!(selected, im.map[&key].image);
+            assert_ne!(selected, im.map[&sibling_key].image);
+            clear(im, selected, [0.25, 0.5, 1.0, 2.0]);
+        });
+        let after = with(|im| (im.map[&key].write_gen, im.map[&sibling_key].write_gen, im.map[&sibling_key].source, im.map[&sibling_key].image));
+        assert!(after.0 > before.0);
+        assert_eq!((after.1, after.2, after.3), (before.1, before.2, before.3));
+        let output_after = read(key);
+        assert_eq!(output_after.len(), 2560 * 1440 * 8);
+        assert!(output_after.chunks_exact(8).all(|p| p == [0, 52, 0, 56, 0, 60, 0, 64]));
+        assert_eq!(read(sibling_key), sibling_before);
+        assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&b| b == 0x55));
+        let request = prepare_native_storage_with_dcc(&tex, meta_span).unwrap();
+        assert_eq!(unsafe { export_draw_targets_dcc_storage_why(&targets, &[], std::slice::from_ref(&request), None, None) }.err(), Some("storage admission"));
+    }
+
+    #[test]
     #[ignore = "requires RADV GPU, DS_IMAGE_EXPORT=1 and DS_TRACK=1; run under GPU lock"]
     fn compute_rg16_initial_cpu_storage_handoff() {
         compute_half_float_initial_cpu_storage_handoff(29, 262144);
