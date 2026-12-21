@@ -303,7 +303,7 @@ impl NativeBackend {
                 let mut seen = DISPLAY_LOGGED.get_or_init(Default::default).lock().unwrap();
                 if seen.len() < 128 && seen.insert((base, es, ps, shape, count, outcome.into())) {
                     let words: Vec<_> = [0x28040, 0x28044, 0x28238, 0x2823c, 0x286cc, 0x286d0, 0x286d8,
-                        0x28714, 0x28800, 0x28808, 0x28c70, 0x28c78, 0x28ec0, 0x28ee0]
+                        0x28714, 0x28800, 0x28808, 0x28c70, 0x28c78, 0x28ec0, 0x28ee0, 0x30908]
                         .into_iter().map(|reg| format!("{reg:x}={:x}", read(reg))).collect();
                     eprintln!("gfx1201 display draw at {at:#x} dst {base:#x} ES {es:#x} PS {ps:#x} count {count}: {outcome} ({})", words.join(" "));
                 }
@@ -620,8 +620,6 @@ impl NativeBackend {
                 gfx12_state::warn_bringup("draw aliases colour target and shader input".into());
             }
         }
-        let es_ring = es.ring.filter(|r| r.user_sgpr + 4 == r.host_user_sgprs && r.host_user_sgprs <= 32)
-            .ok_or("GFX12 draw has no executable attribute-ring ABI")?;
         let ps_rsrc2 = sh(PS.1 + 1);
         let ps_count = gfx12_state::ps_user_sgprs(ps_rsrc2);
         if ps.ring.is_some() || ps_count > 32 {
@@ -635,11 +633,10 @@ impl NativeBackend {
             ps_user.extend([ptr as u32, (ptr >> 32) as u32]);
         }
         let backing = self.graphics.gfx12.get_or_init(|| Gfx12Backing::new(&self.dev)).as_ref().map_err(Clone::clone)?;
-        let mut es_user: Vec<_> = (0..es_ring.user_sgpr as usize).map(|i| sh(ES.2 + i)).collect();
-        let mut ring_desc = backing.ring_desc;
-        ring_desc[1] |= (es_ring.param_exports * 16) << 16;
-        es_user.extend_from_slice(&ring_desc);
-        let es_p = reemit::Program { va: es.va, rsrc1: (es.vgprs - 1) / 4, rsrc2: es_ring.host_user_sgprs as u32 * 2, user: es_user };
+        let es_user = gfx12_es_user_data(es.ring, sh(ES.1 + 1), |i| sh(ES.2 + i), backing.ring_desc)?;
+        let es_count = es_user.len() as u32;
+        let es_rsrc2 = ((es_count & 31) << 1) | ((es_count & 32) << 22);
+        let es_p = reemit::Program { va: es.va, rsrc1: (es.vgprs - 1) / 4, rsrc2: es_rsrc2, user: es_user };
         let ps_count = ps_user.len() as u32;
         let ps_rsrc2 = ((ps_count & 31) << 1) | ((ps_count & 32) << 22);
         let ps_p = reemit::Program { va: ps.va, rsrc1: (ps.vgprs - 1) / 4, rsrc2: ps_rsrc2, user: ps_user };
@@ -703,7 +700,6 @@ impl NativeBackend {
             }
         };
         let resources = &resources[..];
-        let gfx12_display_ps = gfx12_access.as_ref().is_some_and(|(_, display)| *display);
         let checked_plan = if gfx12_access.is_some() {
             Some(GraphicsPlan::new(&words, launch).map_err(|e| e.0)?)
         } else {
@@ -841,7 +837,7 @@ impl NativeBackend {
         // shadows for those, converted T#s for the rest (one PRIM_MASK system SGPR).
         let result = match result {
             Err(e) if matches!(stage, GraphicsStage::Pixel)
-                && (host == NativeGfx::Gfx11 || (gfx12_display_ps && read(0x286cc) == 2 && read(0x286d0) == 2))
+                && (host == NativeGfx::Gfx11 || [read(0x286cc), read(0x286d0)] == [2; 2])
                 && e.contains("nontrivial host image layout") => {
                 let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
                 let written: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
@@ -884,6 +880,29 @@ fn fixed_draw_has_no_effect(read: &dyn Fn(u32) -> u32) -> bool {
 
 fn empty_storage_writes(writes: Option<&[(u64, u64)]>) -> bool {
     writes.is_some_and(<[_]>::is_empty)
+}
+
+/// The lift omits an attribute binding when the ES exports no parameters.
+fn gfx12_es_user_data(
+    ring: Option<crate::program::AttributeRing>, guest_rsrc2: u32,
+    user: impl Fn(usize) -> u32, mut ring_desc: [u32; 4],
+) -> Result<Vec<u32>, String> {
+    let guest_count = gfx12_state::ps_user_sgprs(guest_rsrc2);
+    if guest_count > 32 {
+        return Err("GFX12 draw has no executable ES user-data ABI".into());
+    }
+    let Some(ring) = ring else {
+        return Ok((0..guest_count).map(user).collect());
+    };
+    if ring.user_sgpr + 4 != ring.host_user_sgprs || ring.host_user_sgprs > 32
+        || (ring.user_sgpr as usize) < guest_count
+    {
+        return Err("GFX12 draw has no executable attribute-ring ABI".into());
+    }
+    let mut data: Vec<_> = (0..ring.user_sgpr as usize).map(user).collect();
+    ring_desc[1] |= (ring.param_exports * 16) << 16;
+    data.extend(ring_desc);
+    Ok(data)
 }
 
 /// Bytes per index from VGT_INDEX_TYPE.
@@ -1192,6 +1211,15 @@ mod gfx12_draw_tests {
                 regs.remove(&addr);
             }
         }
+    }
+
+    #[test]
+    fn gfx12_zero_parameter_exports_keep_the_es_user_data() {
+        use crate::program::AttributeRing;
+        assert_eq!(gfx12_es_user_data(None, 6, |i| 90 + i as u32, [1; 4]).unwrap(), [90, 91, 92]);
+        let ring = AttributeRing { user_sgpr: 4, host_user_sgprs: 8, param_exports: 1 };
+        assert_eq!(gfx12_es_user_data(Some(ring), 6, |i| 90 + i as u32, [1; 4]).unwrap(),
+            [90, 91, 92, 93, 1, 0x0010_0001, 1, 1]);
     }
 
     #[test]
