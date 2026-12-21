@@ -5581,6 +5581,7 @@ pub struct PreparedNativeColourTarget {
 #[cfg(target_os = "linux")]
 impl PreparedNativeColourTarget {
     pub fn guest_range(&self) -> (u64, u64) { (self.key.base, self.span) }
+    pub fn backing_id(&self) -> u64 { self.id }
 }
 
 /// Use the translated renderer's exact attachment selection and bookkeeping,
@@ -5699,6 +5700,42 @@ pub fn native_colour_fill(target: PreparedNativeColourTarget, colour: [f32; 4]) 
         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
     });
     native_colour_verify_complete(target, span)
+}
+
+/// The exact current colour layout before any verifier mutation or certificate lookup.
+/// This intentionally uses the same backing validation as the actual native export.
+#[cfg(target_os = "linux")]
+pub fn native_colour_layout(target: PreparedNativeColourTarget) -> Result<super::vk::image_export::ColourLayout, String> {
+    let guard = native_colour_verify_guard(target)?;
+    let im = guard.as_ref().unwrap();
+    let img = &im.map[&target.key];
+    let backing = native_colour_backing(super::vk::ctx(), im, img)?;
+    native_colour_verify_complete(target, img.span)?;
+    Ok(backing.colour_layout)
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_backing(c: &super::vk::Ctx, im: &Images, img: &Image) -> Result<super::vk::image_export::Backing, &'static str> {
+    use hal::Backend;
+    let key = img.key;
+    if img.mem.export_handle() != ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD {
+        return super::vk::image_export::backing(c, img.image, img.mem).ok_or("target backing export");
+    }
+    let gfx11 = c.gfx11_image_export && (key.width, key.height) == (1280, 720) && img.write_gen != 0 && img.mip_gens == [img.write_gen];
+    let gfx12 = c.sampled_export_gfx12 && super::vk::image_export::gfx12_optimal_colour_enabled() && (key.width, key.height) == (1920, 540);
+    if !(gfx11 || gfx12) || key.format != hal::Format::R16G16B16A16_SFLOAT || key.layers != 1 || key.levels != 1
+        || key.ty3d || key.cube || img.source.is_some() || !img.gpu_written || img.overwritten
+        || !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0
+        || im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0) { return Err("target optimal ownership or class"); }
+    let view_desc = hal::ViewDesc {
+        format: key.format, dim: hal::ViewDim::D2, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
+        range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
+        usage: hal::ViewUsage::Sampled, min_lod: 0.0,
+    };
+    let view = hal::B::create_view(img.image, &view_desc).map_err(|_| "target optimal sampled view")?;
+    let descriptor = super::vk::image_export::sampled_descriptor(c, view);
+    hal::B::destroy_view(view);
+    super::vk::image_export::optimal_colour_backing(c, img.mem, &descriptor.ok_or("target optimal descriptor")?).ok_or("target optimal backing export")
 }
 
 #[cfg(target_os = "linux")]
@@ -6057,24 +6094,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
                 || crate::mem::repaged_since(key.base, key.base.checked_add(target.span.max(img.span)).ok_or("target span overflow")?, target.repage) { return Err("prepared target backing or mapping changed"); }
         }
         if !legacy && (guest_span == 0 || im.meta_now.get(&key).is_some_and(|&(meta, _)| meta != 0)) { return Err("target span missing or DCC group target"); }
-        let backing = if c.gfx11_image_export && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD {
-            if key.format != hal::Format::R16G16B16A16_SFLOAT || (key.width, key.height) != (1280, 720)
-                || key.ty3d || key.cube || img.source.is_some() || img.write_gen == 0 || img.mip_gens != [img.write_gen]
-                || !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0
-                || im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0) { return Err("target optimal ownership or class"); }
-            let view_desc = hal::ViewDesc {
-                format: key.format, dim: hal::ViewDim::D2, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
-                range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
-                usage: hal::ViewUsage::Sampled, min_lod: 0.0,
-            };
-            let view = hal::B::create_view(img.image, &view_desc).map_err(|_| "target optimal sampled view")?;
-            let descriptor = super::vk::image_export::sampled_descriptor(c, view);
-            hal::B::destroy_view(view);
-            super::vk::image_export::optimal_colour_backing(c, img.mem, &descriptor.ok_or("target optimal descriptor")?)
-                .ok_or("target optimal backing export")?
-        } else {
-            super::vk::image_export::backing(c, img.image, img.mem).ok_or("target backing export")?
-        };
+        let backing = native_colour_backing(c, im, img)?;
         // The legacy export may know only the first page. Group callers supply
         // every complete guest span before releasing any attachment.
         let span = img.span.max(guest_span).max(crate::mem::PAGE);
@@ -15787,6 +15807,32 @@ mod export_lease_tests {
         ::platform::guestmem::repaged(base, crate::mem::PAGE);
         assert!(native_colour_snapshot(fresh).is_err());
         assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1201 RADV GPU, DS_IMAGE_EXPORT=1 DS_NATIVE_GFX_GFX12_OPTIMAL=1; run under GPU lock"]
+    fn gfx1201_optimal_colour_layout_query() {
+        prepare();
+        let base = 0x7a20_0000;
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1920, height: 540, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let target = prepare_native_colour_target(&surface, 8_847_360).unwrap();
+        let layout = super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x01018000 };
+        assert_eq!(native_colour_layout(target).unwrap(), layout);
+        native_colour_fill(target, [1.0, 0.5, 0.25, 0.0]).unwrap();
+        let original = native_colour_snapshot(target).unwrap();
+        assert_eq!(original.len(), 1920 * 540 * 8);
+        assert!(original.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 56, 0, 52, 0, 0]));
+        let lease = unsafe { export_draw_exact_why(target, &[], &[], None, None) }.unwrap();
+        assert_eq!(lease.backing.colour_layout, layout);
+        assert_eq!(lease.backing.id, target.backing_id());
+        assert_eq!(lease.backing.modifier(), None);
+        assert_eq!(lease.backing.size, 8_847_360);
+        assert!(native_colour_layout(target).is_err());
+        unsafe { lease.cancel() }.unwrap();
+        native_colour_fill(target, [0.0; 4]).unwrap();
+        native_colour_restore(target, &original).unwrap();
+        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        assert_eq!(native_colour_layout(target).unwrap(), layout);
     }
 
     #[test]
