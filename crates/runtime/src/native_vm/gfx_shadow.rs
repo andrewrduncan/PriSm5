@@ -1685,6 +1685,12 @@ fn single_target(d: &DrawIn) -> Result<SingleTarget, String> {
     Ok(SingleTarget { i, base, span, format, b, w, h })
 }
 
+/// Capture the raw exported display allocation after one selected native draw.
+fn display_readback_label() -> Option<u64> {
+    static LABEL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LABEL.get_or_init(|| std::env::var("DS_NATIVE_DISPLAY_READBACK_LABEL").ok()?.parse().ok())
+}
+
 fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     use crate::gpu::images;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -1776,6 +1782,28 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     }
     sh.done += 1;
     let n = sh.done as u64;
+    let readback = if !verify && display_readback_label() == Some(n) {
+        let bytes = lease.backing.size.min(buf.size).saturating_sub(plane.0);
+        // A single plain packed 10-bit colour plane. Leave all other shapes
+        // and non-exportable layouts on the normal draw path.
+        if format == hal::Format::A2B10G10R10_UNORM_PACK32
+            && lease.backing.modifier().is_some()
+            && bytes != 0 && bytes <= 64 << 20 && (bytes | plane.0) & 3 == 0
+        {
+            match GpuBuf::new(&m.dev, bytes.next_multiple_of(1 << 16), false, false) {
+                Ok(staging) => Some((staging, bytes, lease.backing.modifier(), lease.backing.row_pitch, lease.extent)),
+                Err(error) => {
+                    crate::warn!("flipvk native readback allocation for label {n}: {error}");
+                    None
+                }
+            }
+        } else {
+            crate::warn!("flipvk native readback label {n}: unsupported display plane");
+            None
+        }
+    } else {
+        None
+    };
     sh.label.write(0, &[0u8; 8]);
     ib.release(sh.label.va, Some(n), false, true);
     let waits = [(sync.handle, lease.ready.1)];
@@ -1791,7 +1819,7 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         }
     };
     let tp3 = Instant::now();
-    let submitted = (|| -> Result<(OwnedFd, u64), String> {
+    let submitted = (|| -> Result<(OwnedFd, u64, bool), String> {
         let t = submit.map_err(|e| format!("STOP submit: {e:?}"))?;
         sh.code_slots.submitted();
         GFX_SUBMITTED.store(t.seq, std::sync::atomic::Ordering::Release);
@@ -1818,15 +1846,36 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             }
             seq = t2.seq;
         }
+        let mut readback_done = false;
+        if let Some((staging, bytes, ..)) = &readback {
+            // Finish the colour draw and its cache write-back before CP DMA
+            // reads the same leased buffer. The DMA never writes the source.
+            check_done(m, sh, t.seq, n, d.count)?;
+            let mut copy = Ib::new(false);
+            copy.dma_copy(buf.va + plane.0, staging.va, *bytes);
+            let copy_label = n + 1;
+            copy.release(sh.label.va, Some(copy_label), false, true);
+            match with_replacement_bo_list(m, &[buf.kms], |list| sh.q.submit(&mut copy, &[], list)) {
+                Ok(result) => {
+                    let copied = result.map_err(|error| format!("STOP display readback submit: {error:?}"))?;
+                    sh.done += 1;
+                    seq = copied.seq;
+                    GFX_SUBMITTED.store(seq, std::sync::atomic::Ordering::Release);
+                    check_done(m, sh, seq, copy_label, d.count)?;
+                    readback_done = true;
+                }
+                Err(error) => crate::warn!("flipvk native readback label {n}: {error}"),
+            }
+        }
         let fd = sh.q.handle().export_fd().map_err(|e| format!("STOP queue syncobj: {e}"))?;
-        Ok((unsafe { OwnedFd::from_raw_fd(fd) }, seq))
+        Ok((unsafe { OwnedFd::from_raw_fd(fd) }, seq, readback_done))
     })();
-    let (fd, point) = match submitted {
+    let (fd, point, readback_done) = match submitted {
         Ok(done) => done,
         Err(e) => {
             // The submission may have reached the kernel. Publish loss first.
             crate::gpu::exec::lose_device();
-            std::mem::forget((buf, sync, sampled, mapping));
+            std::mem::forget((buf, sync, sampled, mapping, readback));
             return Err(e);
         }
     };
@@ -1850,7 +1899,21 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     }
     drop((buf, sync, sampled, mapping));
     if scratch.is_none() && crate::gpu::flipvk::log_every() {
-        crate::info!("flipvk native handback: buffer {base:#x}, backing {backing}, queue point {point}");
+        crate::info!("flipvk native handback: buffer {base:#x}, backing {backing}, queue point {point}, draw label {n}");
+    }
+    drop(g);
+    if readback_done {
+        if let Some((staging, bytes, modifier, row_pitch, extent)) = readback {
+            if let Some(run) = crate::run_dir() {
+                let path = run.join(format!("native-display-{n}.raw"));
+                // The copy label and queue point both completed above.
+                let raw = unsafe { std::slice::from_raw_parts(staging.cpu, bytes as usize) };
+                match std::fs::write(&path, raw) {
+                    Ok(()) => crate::info!("flipvk native readback: buffer {base:#x}, backing {backing}, queue point {point}, draw label {n}, offset {:#x}, {bytes} bytes, modifier {modifier:?}, row pitch {row_pitch}, extent {extent:?}: {}", plane.0, path.display()),
+                    Err(error) => crate::warn!("flipvk native readback label {n}: {error}"),
+                }
+            }
+        }
     }
     if let Some((save, native)) = scratch {
         let len = plane.1 as usize;
