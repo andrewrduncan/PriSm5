@@ -236,7 +236,11 @@ fn supported_primitive(d: &DrawIn) -> bool {
 }
 
 pub(super) fn program_class(d: &DrawIn) -> bool {
-    target_dimensions(d).is_some() && !d.depth && d.index.is_none() && d.instances == 1
+    target_dimensions(d).is_some() && direct_program_class(d)
+}
+
+pub(super) fn direct_program_class(d: &DrawIn) -> bool {
+    !d.depth && d.index.is_none() && d.instances == 1
         && d.es.color_only && d.ps.color_only && supported_primitive(d)
         && supported_launch_mode(d.es.launch.rsrc1, true) && d.es.launch.rsrc2 == 0x0003_0010
         && supported_launch_mode(d.ps.launch.rsrc1, false) && d.ps.launch.rsrc2 == 8

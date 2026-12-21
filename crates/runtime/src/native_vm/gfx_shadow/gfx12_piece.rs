@@ -2,7 +2,7 @@ use super::*;
 use crate::gpu::native_gfx::PieceClock;
 use backend_amd::pm4::gfx12_state::{
     ColorLayout, ColorTarget, PreallocatedPieceContext, PreallocatedPieceDraw,
-    encode_preallocated_piece, prepare_preallocated_draw,
+    D32S8Target, encode_preallocated_d32s8_piece, encode_preallocated_piece, prepare_preallocated_draw,
 };
 use std::os::fd::AsRawFd;
 
@@ -13,9 +13,13 @@ pub(crate) fn access(d: &DrawIn) -> Result<Vec<(u64, u64)>, String> {
 }
 
 fn access_with_protection(d: &DrawIn) -> Result<Vec<((u64, u64), u32)>, String> {
-    if !gfx12_verify::program_class(d)
-        || d.dcc_meta != 0
-        || d.depth_target.is_some()
+    let class = if d.depth_target.is_some() {
+        crate::gpu::native_gfx::title_depth_writer_enabled() && d.targets.is_empty()
+            && gfx12_verify::direct_program_class(d)
+    } else {
+        gfx12_verify::program_class(d)
+    };
+    if !class || d.dcc_meta != 0
         || d.depth_clear.is_some()
         || [&d.es, &d.ps].iter().any(|s| {
             s.host_images
@@ -55,7 +59,7 @@ fn access_with_protection(d: &DrawIn) -> Result<Vec<((u64, u64), u32)>, String> 
 pub(super) fn encode(
     m: &Mirror,
     mut g: parking_lot::MutexGuard<'static, Option<Shadow>>,
-    draws: &[(&DrawIn, DrawImages<'_>)],
+    draws: &[(&DrawIn, &images::NativeDrawImagePlan)],
     reads: &[(u64, u64)],
     mapping: &crate::mem::MappingRead,
 ) -> Result<PieceIb, String> {
@@ -67,32 +71,39 @@ pub(super) fn encode(
     if !checked.iter().map(|(range, _)| *range).eq(reads.iter().copied()) {
         return Err("GFX12 piece Access changed".into());
     }
-    let target = single_target(d)?;
-    let expected_bytes = u64::from(target.w) * u64::from(target.h) * 8;
-    if images.extent != [target.w, target.h, 1]
-        || images.mips != 1
-        || images.layers != 1
-        || target.format != crate::gpu::hal::Format::R16G16B16A16_SFLOAT
-        || images.vk_format != ash::vk::Format::R16G16B16A16_SFLOAT
-        || images.backing.offset != 0
-        || images.backing.modifier() != Some(0)
-        || images.backing.row_pitch != u64::from(target.w) * 8
-        || images.backing.size != expected_bytes
-    {
-        return Err("GFX12 piece requires the proved linear RGBA16F backing".into());
-    }
-    let target_end = target
-        .base
-        .checked_add(target.span)
-        .ok_or("GFX12 piece target span overflow")?;
-    let mut physical = Vec::with_capacity(reads.len() + 1);
-    let inputs = checked.into_iter().map(|(range, prot)| (range, prot, false));
-    let colour = std::iter::once(((target.base, target.span), crate::mem::PROT_GPU_WRITE, true));
-    for ((base, size), required, colour) in inputs.chain(colour) {
-        let end = base.checked_add(size).ok_or("GFX12 piece Access overflow")?;
-        if (!colour && base < target_end && target.base < end)
-            || crate::gpu::exec::title_piece_input_pending(base, size)
+    let colour = if d.depth_target.is_some() {
+        if !images.colors.is_empty() { return Err("GFX12 depth-only piece has a colour lease".into()); }
+        None
+    } else {
+        let images = DrawImages::of_plan(images).ok_or("GFX12 colour piece target lease")?;
+        let target = single_target(d)?;
+        let expected_bytes = u64::from(target.w) * u64::from(target.h) * 8;
+        if images.extent != [target.w, target.h, 1] || images.mips != 1 || images.layers != 1
+            || target.format != crate::gpu::hal::Format::R16G16B16A16_SFLOAT
+            || images.vk_format != ash::vk::Format::R16G16B16A16_SFLOAT
+            || images.backing.offset != 0 || images.backing.modifier() != Some(0)
+            || images.backing.row_pitch != u64::from(target.w) * 8 || images.backing.size != expected_bytes
         {
+            return Err("GFX12 piece requires the proved linear RGBA16F backing".into());
+        }
+        Some((target, images.backing))
+    };
+    let depth = match (d.depth_target.is_some(), images.depth.as_ref()) {
+        (true, Some(depth)) if depth.vk_format == ash::vk::Format::D32_SFLOAT_S8_UINT
+            && depth.extent == [2560, 1440] => Some(depth),
+        (false, None) => None,
+        _ => return Err("GFX12 piece depth lease does not match the draw".into()),
+    };
+    let writes = colour.iter().map(|(t, _)| (t.base, t.span))
+        .chain(depth.iter().flat_map(|depth| depth.guest.guest_ranges())).collect::<Vec<_>>();
+    let mut physical = Vec::with_capacity(reads.len() + writes.len());
+    let inputs = checked.into_iter().map(|(range, prot)| (range, prot, false));
+    let outputs = writes.iter().copied().map(|range| (range, crate::mem::PROT_GPU_WRITE, true));
+    for ((base, size), required, write) in inputs.chain(outputs) {
+        let end = base.checked_add(size).ok_or("GFX12 piece Access overflow")?;
+        if (!write && writes.iter().any(|&(start, len)| {
+            start < end && start.checked_add(len).is_none_or(|stop| base < stop)
+        })) || crate::gpu::exec::title_piece_input_pending(base, size) {
             return Err("GFX12 piece input overlaps target or has pending writes".into());
         }
         let vma = mapping
@@ -146,24 +157,16 @@ pub(super) fn encode(
     let (es, _) = stage_host_uncached(m, &d.es, &d.regs)?;
     let (ps, _) = stage_host_uncached(m, &d.ps, &d.regs)?;
     let (es_program, ps_program) = place(sh, d, &es, &ps)?;
-    let backing = import_cached(m, images.backing.id, images.backing.fd.as_raw_fd())?;
-    if backing.size < expected_bytes {
-        return Err("GFX12 piece import is shorter than the colour plane".into());
-    }
-    let bo_list = m.vm.prepare_access_bo_list(reads, &[backing.kms], false)?;
-    let target = ColorTarget {
-        va: backing.va,
-        width: target.w,
-        height: target.h,
-        layout: ColorLayout::Linear,
+    let backing = if let Some((_, backing)) = colour.as_ref() {
+        import_cached(m, backing.id, backing.fd.as_raw_fd())?
+    } else {
+        let depth = depth.ok_or("GFX12 depth piece backing absent")?;
+        import_cached(m, depth.backing.id, depth.backing.fd.as_raw_fd())?
     };
+    let bo_list = m.vm.prepare_access_bo_list(reads, &[backing.kms], false)?;
     let preparation = prepare.elapsed_us();
     let pm4 = PieceClock::now();
-    let template = prepare_preallocated_draw(&d.regs, target, d.count)?;
-    let label = sh
-        .done
-        .checked_add(1)
-        .ok_or("STOP GFX12 piece label exhausted")?;
+    let label = sh.done.checked_add(1).ok_or("STOP GFX12 piece label exhausted")?;
     let context = PreallocatedPieceContext {
         code_va: sh.code.va,
         table_va: sh.code.va + 0x20000,
@@ -171,17 +174,27 @@ pub(super) fn encode(
         label_va: sh.label.va,
         first_label: label,
     };
-    let (ib, _) = encode_preallocated_piece(
-        context,
-        &[PreallocatedPieceDraw {
-            template: &template,
-            target,
-            es: &es_program,
-            ps: &ps_program,
-            es_bytes: es.code.len() as u32 * 4,
-            ps_bytes: ps.code.len() as u32 * 4,
-        }],
-    )?;
+    let es_bytes = es.code.len() as u32 * 4;
+    let ps_bytes = ps.code.len() as u32 * 4;
+    let (ib, _) = if let Some((target, layout)) = colour {
+        if backing.size < layout.size { return Err("GFX12 piece import is shorter than the colour plane".into()); }
+        let target = ColorTarget { va: backing.va, width: target.w, height: target.h, layout: ColorLayout::Linear };
+        let template = prepare_preallocated_draw(&d.regs, target, d.count)?;
+        encode_preallocated_piece(context, &[PreallocatedPieceDraw {
+            template: &template, target, es: &es_program, ps: &ps_program, es_bytes, ps_bytes,
+        }])?
+    } else {
+        let depth = depth.ok_or("GFX12 depth lease absent")?;
+        let offset = graphics::gfx1201_d32s8_writer_stencil_offset(&depth.depth_descriptor,
+            depth.stencil_descriptor.as_deref().ok_or("GFX12 stencil descriptor absent")?,
+            depth.backing.size, depth.backing.alignment, depth.extent[0], depth.extent[1])
+            .ok_or("GFX12 D32S8 import does not match the writer layout")?;
+        if depth.stencil_offset != Some(offset) {
+            return Err("GFX12 stencil offset changed".into());
+        }
+        let target = D32S8Target { va: backing.va, size: backing.size, stencil_offset: offset };
+        encode_preallocated_d32s8_piece(context, &d.regs, d.count, &target, &es_program, &ps_program, es_bytes, ps_bytes)?
+    };
     let emit = pm4.elapsed_us();
     crate::info!(
         "native gfx12 title piece encode: prepare wall {:.2} us CPU {:.2} us, PM4 wall {:.2} us CPU {:.2} us",

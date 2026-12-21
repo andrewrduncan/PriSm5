@@ -1920,7 +1920,7 @@ pub(crate) struct PieceIb {
     verification: Option<Arc<PieceVerification>>,
 }
 
-pub(crate) fn encode_piece(draws: &[(&DrawIn, DrawImages<'_>)], mut verify_count: Option<&mut u64>,
+pub(crate) fn encode_piece(draws: &[(&DrawIn, &images::NativeDrawImagePlan)], mut verify_count: Option<&mut u64>,
     reads: &[(u64, u64)], mapping: &crate::mem::MappingRead,
 ) -> Result<PieceIb, String> {
     let Some(Some(m)) = MIRROR.get() else { return Err("no native VM mirror".into()) };
@@ -1953,7 +1953,8 @@ pub(crate) fn encode_piece(draws: &[(&DrawIn, DrawImages<'_>)], mut verify_count
     let mut keep = Vec::new();
     let mut used = Vec::with_capacity(draws.len());
     let mut verification = None;
-    for (k, (d, images)) in draws.iter().enumerate() {
+    for (k, (d, plan)) in draws.iter().enumerate() {
+        let images = DrawImages::of_plan(plan).ok_or("piece draw without exactly one colour target")?;
         if d.depth {
             return Err(format!("piece draw {k}: depth or stencil operation"));
         }
@@ -1977,7 +1978,7 @@ pub(crate) fn encode_piece(draws: &[(&DrawIn, DrawImages<'_>)], mut verify_count
             return Err(format!("piece draw {k}: host image table slot outside the table"));
         }
         let (es_p, ps_p) = place_at(sh, d, &es, &ps, host.map(|h| (h, sh.table.va + table_at)), Some(r))?;
-        let (buf, sampled, draw_ib, _) = encode_draw(m, sh, d, images, table_at, t.i, t.format, t.b, &es_p, &ps_p).map_err(|e| format!("piece draw {k}: {e}"))?;
+        let (buf, sampled, draw_ib, _) = encode_draw(m, sh, d, &images, table_at, t.i, t.format, t.b, &es_p, &ps_p).map_err(|e| format!("piece draw {k}: {e}"))?;
         if k > 0 {
             piece_colour_barrier(sh, &mut ib);
         }

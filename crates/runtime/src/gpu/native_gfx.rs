@@ -535,8 +535,23 @@ pub fn draw(cp: &(impl GfxRegs + ?Sized), args: Option<&super::exec::DrawArgs>) 
                 )),
                 _ => None,
             };
-            let depth = if crate::native_vm::gfx_shadow::gfx12_active() { super::exec::draw::depth_surface(cp).is_some() } else { depth && depth_target.is_none() };
-            let depth_target = if crate::native_vm::gfx_shadow::gfx12_active() { None } else { depth_target };
+            let gfx12 = crate::native_vm::gfx_shadow::gfx12_active();
+            let gfx1201_depth = gfx12 && title_depth_writer_enabled() && targets.is_empty()
+                && depth && depth_clear.is_none()
+                && depth_target.is_some_and(|(_, w, h, zsw, stencil)| {
+                    (w, h, zsw) == (2560, 1440, 24) && stencil.is_some_and(|(_, sw)| sw == 24)
+                })
+                && ctx(0x28040) & 0x200f_000f == 3 && ctx(0x28008) == 0
+                && ctx(0x28800) & !0x76 == 0 && ctx(0x28800) & 6 == 6
+                && db_render == 0 && ctx(0x28004) == 0
+                && ctx(0x28048) == ctx(0x28050) && ctx(0x28068) == ctx(0x28070)
+                && ctx(0x2804c) == ctx(0x28054) && ctx(0x2806c) == ctx(0x28074);
+            let depth = if gfx12 {
+                !gfx1201_depth && super::exec::draw::depth_surface(cp).is_some()
+            } else {
+                depth && depth_target.is_none()
+            };
+            let depth_target = if gfx12 && !gfx1201_depth { None } else { depth_target };
             let d = DrawIn { regs: words, es, ps, targets, depth, depth_target, count: a.count, instances: a.instances, index, dcc_meta, meta_idle: false, samples: Vec::new(), sample_slots: Vec::new(), storage: Vec::new(), storage_slots: Vec::new(), depth_clear, queued: None, colour_target: None };
             drop(g);
             // No colour target, no depth or stencil test or clear, and neither stage stores: the
@@ -1082,7 +1097,6 @@ pub(crate) unsafe fn submit_piece_checked(
 
 fn submit_piece_inner(draws: &[PreparedDraw], point: u64, verify_count: Option<&mut u64>) -> Result<SubmittedGraphicsPiece, PieceSubmitError> {
     use super::images::NativePieceDrawImages;
-    use crate::native_vm::gfx_shadow::DrawImages;
     let first = draws.first().ok_or_else(|| PieceSubmitError::before_release("empty graphics piece".into()))?;
     if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
         return Err(PieceSubmitError::Terminal("device lost before native graphics piece".into()));
@@ -1099,9 +1113,7 @@ fn submit_piece_inner(draws: &[PreparedDraw], point: u64, verify_count: Option<&
         let pairs = draws
             .iter()
             .zip(lease.draws())
-            .map(|(p, plan)| DrawImages::of_plan(plan).map(|im| (&p.draw, im)).ok_or_else(|| "piece draw without exactly one colour target".to_string()))
-            .collect::<Result<Vec<_>, String>>()
-            .map_err(PieceSubmitError::before_release)?;
+            .map(|(p, plan)| (&p.draw, plan)).collect::<Vec<_>>();
         crate::native_vm::gfx_shadow::encode_piece(&pairs, verify_count, &first.buffer_reads, &mapping).map_err(PieceSubmitError::before_release)?
     };
     let (fd, release_point) = lease.release().map_err(PieceSubmitError::before_release)?;
