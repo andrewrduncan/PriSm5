@@ -301,6 +301,10 @@ fn init_shadow_state(m: &Mirror, mut g: parking_lot::MutexGuard<'static, Option<
 static REPLACED: AtomicU64 = AtomicU64::new(0);
 
 /// Exact target preparation for the typed GFX12 verifier.
+pub fn gfx12_program_cert_candidate(d: &DrawIn) -> bool {
+    gfx12_verify::program_cert_candidate(d)
+}
+
 pub fn gfx12_prepare_colour_target(d: &mut DrawIn, surface: &images::Surface) -> Result<(), String> {
     gfx12_verify::prepare_colour_target(d, surface)
 }

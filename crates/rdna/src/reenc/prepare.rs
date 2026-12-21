@@ -357,6 +357,9 @@ fn prove_gfx12_passthrough_body(body: &[Inst], instance: Gfx12InstanceInput) -> 
         // not establish an unknown entry VGPR as initialized.
         let full_valu_write = matches!(i.enc, Enc::Vop1 | Enc::Vop2) && (name.ends_with("_b32")
             || name.ends_with("_f32") && !name.contains("cvt") || name.starts_with("v_cvt_f32_"))
+            // The guest VOP2 add writes the complete dword; the host
+            // spelling is v_add_nc_u32. Extensions were refused above.
+            || i.enc == Enc::Vop2 && name == "v_add_u32"
             || i.enc == Enc::Vop3 && matches!(name, "v_add_u32" | "v_sub_u32" | "v_subrev_u32"
                 | "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_fma_f32" | "v_bfe_u32" | "v_bfe_i32" | "v_cndmask_b32");
         let definite_write = full_valu_write || matches!(i.enc, Enc::Mubuf | Enc::Mtbuf)
@@ -424,6 +427,49 @@ pub struct PreparedHostImages {
 /// dynamically selected images, atomics and NGG are not admitted.
 pub fn prepare_graphics_host_images(program: &GraphicsPlan<'_>, descriptors: DescriptorSnapshots<'_>, proof: HostImageTableProof<'_>) -> Result<PreparedHostImages, Refusal> {
     prepare_graphics_host_images_impl(program, descriptors, proof, false)
+}
+
+/// The calibrated GFX12 pixel entry with perspective-center barycentrics
+/// and packed unsigned integer screen XY. The caller proves the host PS
+/// input registers and ordinary pixel-center viewport/target semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gfx12PackedXyInputs {
+    pub guest_enable: u32,
+    pub guest_addr: u32,
+    pub host_enable: u32,
+    pub host_addr: u32,
+}
+
+/// Prepare the two captured host-image pixel programs whose guest entry has
+/// float screen X/Y in v2/v3 (0x302) and whose calibrated GFX1201 physical
+/// entry has packed XY in v2 (0x8002). Unpack before the first original
+/// instruction, leaving perspective-center v0/v1 and scalar ABI untouched.
+/// The exact adapter instructions are part of the listing and therefore the
+/// persistent host program identity. No draw-time admission is implied.
+pub fn prepare_gfx12_packed_xy_host_images(program: &GraphicsPlan<'_>, descriptors: DescriptorSnapshots<'_>, proof: HostImageTableProof<'_>, inputs: Gfx12PackedXyInputs) -> Result<PreparedHostImages, Refusal> {
+    let launch = program.launch;
+    if launch.host != NativeGfx::Gfx12 || !matches!(launch.stage, GraphicsStage::Pixel) || launch.wave != 64
+        || program.user != 2 || proof.ps_system_sgprs != 1
+        || inputs != (Gfx12PackedXyInputs { guest_enable: 0x302, guest_addr: 0x302, host_enable: 0x8002, host_addr: 0x8002 })
+    {
+        return Err(Refusal("GFX12 packed XY pixel entry is unproved".into()));
+    }
+    let mut result = prepare_graphics_host_images(program, descriptors, proof)?;
+    result.prepared.listing = gfx12_packed_xy_listing(&result.prepared.listing)?;
+    result.prepared.stats.out_insts += 6;
+    Ok(result)
+}
+
+fn gfx12_packed_xy_listing(listing: &str) -> Result<String, Refusal> {
+    let (header, body) = listing.split_once('\n').ok_or_else(|| Refusal("GFX12 packed XY image table header missing".into()))?;
+    if header != "native_ps_image_table 2, 1" {
+        return Err(Refusal("GFX12 packed XY image table header differs from calibration".into()));
+    }
+    // Extract Y before modifying v2. These values are unsigned pixel indices;
+    // add 0.5 to recreate the guest floating-point pixel center. Inserting
+    // before the first original label makes the adapter execute only on entry.
+    let adapter = "  v_lshrrev_b32_e32 v3, 16, v2\n  v_and_b32_e32 v2, 0xffff, v2\n  v_cvt_f32_u32_e32 v2, v2\n  v_cvt_f32_u32_e32 v3, v3\n  v_add_f32_e32 v2, 0.5, v2\n  v_add_f32_e32 v3, 0.5, v3\n";
+    Ok(format!("{header}\n{adapter}{body}"))
 }
 
 /// Explicit diagnostic matching the translated Vulkan path's existing
@@ -849,6 +895,26 @@ mod tests {
     }
 
     #[test]
+    fn gfx12_passthrough_full_vop2_add_defines_entry_register() {
+        use crate::asm::{Asm, Src::{I, V}};
+        let check = |a: Asm| prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap(), Gfx12InstanceInput::Unused);
+        // The fullscreen strip computes an integer coordinate in v4 using
+        // the already-proved v2, then converts that coordinate for export.
+        let mut good = Asm::new();
+        good.vop2("v_lshlrev_b32", 2, I(1), 5);
+        good.vop2("v_add_u32", 4, I(1), 2);
+        good.vop1("v_cvt_f32_i32", 3, V(4));
+        good.end();
+        assert!(check(good).is_ok());
+
+        let mut bad = Asm::new();
+        bad.vop2("v_add_u32", 4, I(1), 2);
+        bad.vop1("v_cvt_f32_i32", 3, V(4));
+        bad.end();
+        assert!(check(bad).unwrap_err().0.contains("entry v2"));
+    }
+
+    #[test]
     fn gfx12_passthrough_refuses_unproved_body_inputs() {
         use crate::asm::{Asm, Src::{Code, I, V}};
         let check = |a: Asm| prove_gfx12_passthrough_body(&crate::decode_words(&a.words()).unwrap(), Gfx12InstanceInput::Unused);
@@ -871,6 +937,35 @@ mod tests {
         branch.sopp("s_branch", 0);
         branch.end();
         assert!(check(branch).is_err());
+    }
+
+    #[test]
+    fn packed_xy_adapter_preserves_header_and_original_control_flow() {
+        let listing = "native_ps_image_table 2, 1\nL0:\n  v_mov_b32_e32 v6, v2\n  s_branch L0\n";
+        let adapted = gfx12_packed_xy_listing(listing).unwrap();
+        assert_eq!(adapted, concat!("native_ps_image_table 2, 1\n",
+            "  v_lshrrev_b32_e32 v3, 16, v2\n", "  v_and_b32_e32 v2, 0xffff, v2\n",
+            "  v_cvt_f32_u32_e32 v2, v2\n", "  v_cvt_f32_u32_e32 v3, v3\n",
+            "  v_add_f32_e32 v2, 0.5, v2\n", "  v_add_f32_e32 v3, 0.5, v3\n",
+            "L0:\n  v_mov_b32_e32 v6, v2\n  s_branch L0\n"));
+        assert!(gfx12_packed_xy_listing("native_ps_image_table 4, 1\n  s_endpgm\n").is_err());
+        assert!(gfx12_packed_xy_listing("  s_endpgm\n").is_err());
+    }
+
+    #[test]
+    fn packed_xy_requires_exact_calibrated_pixel_entry() {
+        let words = [0xbf810000];
+        let launch = GraphicsLaunch { code_base: 0, rsrc1: 0, rsrc2: 4, wave: 64, host: NativeGfx::Gfx12, stage: GraphicsStage::Pixel };
+        let inputs = Gfx12PackedXyInputs { guest_enable: 0x302, guest_addr: 0x302, host_enable: 0x8002, host_addr: 0x8002 };
+        let check = |launch, system, inputs| {
+            let program = GraphicsPlan::new(&words, launch).unwrap();
+            prepare_gfx12_packed_xy_host_images(&program, DescriptorSnapshots::default(), HostImageTableProof { resources: &[], writable_resources: &[], ps_system_sgprs: system }, inputs).err().unwrap().0
+        };
+        assert!(check(launch, 1, inputs).contains("no image uses"));
+        assert!(check(GraphicsLaunch { wave: 32, ..launch }, 1, inputs).contains("pixel entry is unproved"));
+        assert!(check(GraphicsLaunch { rsrc2: 8, ..launch }, 1, inputs).contains("pixel entry is unproved"));
+        assert!(check(launch, 2, inputs).contains("pixel entry is unproved"));
+        assert!(check(launch, 1, Gfx12PackedXyInputs { host_addr: 0x302, ..inputs }).contains("pixel entry is unproved"));
     }
 
     #[test]

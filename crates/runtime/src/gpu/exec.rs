@@ -8739,6 +8739,13 @@ fn fixes_open() -> bool {
     *ON.get_or_init(|| std::env::var("DS_FIXES_OPEN").ok().as_deref() != Some("0"))
 }
 
+/// Dry sampled lookup must not ask another executor to submit, or wait
+/// while holding the image cache guard. A busy fixes list cannot prove a hit.
+pub(crate) fn image_fixes_pending(keys: &[super::images::ImageKey]) -> bool {
+    OPEN_FIXES_N.load(Ordering::SeqCst) != 0
+        && OPEN_FIXES.try_lock().is_none_or(|fixes| fixes.iter().any(|(key, _)| keys.contains(key)))
+}
+
 /// Whether `fixes` holds one of `keys` of another executor than the one whose request is `mine`;
 /// that executor is asked to submit.
 fn ask_for_fixes(fixes: &[(super::images::ImageKey, std::sync::Arc<std::sync::atomic::AtomicBool>)], keys: &[super::images::ImageKey], mine: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
@@ -18732,6 +18739,18 @@ impl Exec {
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn record_queued_handoff_test_clear(&mut self, image: hal::Image, format: hal::Format) {
         self.clear_images(&[ImageClear::zeros(image, format)]);
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn record_dcc_fill_test(&mut self, base: u64, len: u64, value: u32) {
+        // Exercise the translated fill-dispatch's in-place buffer operation and
+        // metadata bookkeeping, without constructing a title-specific CP packet.
+        assert!(self.fill_in_place(base, len, value).unwrap());
+        super::images::with(|im| {
+            im.note_meta_writes_but_fill(&[(base, len)], base, len);
+            im.note_overwrites(&[(base, len)]);
+            im.note_meta_fill(base, len, value);
+        });
     }
 
     /// Clears images in the batch being recorded (after the fill of

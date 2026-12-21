@@ -178,13 +178,21 @@ fn main() {
                             }
                         }
                         let table = rdna::reenc::HostImageTableProof { resources: &resources, writable_resources: &writable_resources, ps_system_sgprs };
-                        let result = if compatible {
+                        let packed_xy = files[8..].iter().any(|a| a == "--gfx12-packed-xy");
+                        let result = if packed_xy && compatible {
+                            return Err(rdna::reenc::Refusal("packed XY and Vulkan-compatible sampling are distinct diagnostics".into()));
+                        } else if packed_xy {
+                            let inputs = rdna::reenc::Gfx12PackedXyInputs { guest_enable: 0x302, guest_addr: 0x302, host_enable: 0x8002, host_addr: 0x8002 };
+                            rdna::reenc::prepare_gfx12_packed_xy_host_images(&p, proof, table, inputs)?
+                        } else if compatible {
                             rdna::reenc::prepare_graphics_host_images_vulkan_compatible(&p, proof, table)?
                         } else {
                             rdna::reenc::prepare_graphics_host_images(&p, proof, table)?
                         };
                         eprintln!("host image table user slot {} host user SGPRs {} slots {}", result.table_user_sgpr, result.host_user_sgprs, result.table_slots);
                         Ok(result.prepared)
+                    } else if files[8..].iter().any(|a| a == "--gfx12-packed-xy") {
+                        Err(rdna::reenc::Refusal("packed XY diagnostic requires a host image table".into()))
                     } else {
                         prepare(&p, Descriptors::Guest(proof))
                     }
