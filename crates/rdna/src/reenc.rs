@@ -63,6 +63,8 @@ pub struct Stats {
     pub relays: u32,
     /// A debugger's branches (`s_cbranch_cdbg*`) made no-ops.
     pub debug_branches: u32,
+    /// Debugger assertion traps (`s_trap 1`) made no-ops.
+    pub debug_traps: u32,
     /// `s_getpc_b64` made the guest's address.
     pub getpcs: u32,
     /// Buffer accesses with a copied native-layout V#.
@@ -157,6 +159,12 @@ fn touches_vgpr(i: &Inst, v: u16) -> bool {
     read || written
 }
 
+/// Debugger assertion trap with no installed guest debugger. As in the
+/// interpreter and translated execution, continue at the following instruction.
+fn is_debug_assert_trap(i: &Inst) -> bool {
+    i.base_name() == Some("s_trap") && i.simm16() == 1
+}
+
 /// General-purpose scalar registers available to a rewrite immediately before the indicated PCs.
 /// The mask excludes special registers and SCC. An inserted sequence must preserve SCC separately.
 /// Only standalone compute programs with complete direct control flow are supported.
@@ -169,7 +177,7 @@ fn scratch_sgprs_before_with_relative(code: &[Inst], pcs: &[u32], proven_relativ
     let known_pcs: crate::HashSet<u32> = code.iter().map(|i| i.pc).collect();
     let end = code.last().map_or(0, |i| i.pc + 4 * i.len as u32);
     for i in code {
-        if crate::pcflow::is_pc_op(i) || i.base_name().is_none_or(|n| matches!(n, "s_rfe_b64" | "s_trap" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done"))
+        if crate::pcflow::is_pc_op(i) || i.base_name().is_none_or(|n| matches!(n, "s_rfe_b64" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done") || n == "s_trap" && !is_debug_assert_trap(i))
             || i.branch_target().is_some_and(|target| target != end && !known_pcs.contains(&target))
         {
             return Err(Refusal(format!("{:#x}: incomplete scalar scratch control flow", i.pc)));
@@ -832,6 +840,9 @@ pub fn common_subset_with_image_uses(
     // Every instruction's PC and length below indexes the input words. The
     // translation decoder can fold lane loops and change those instructions.
     let code = crate::decode_words(words).map_err(|e| Refusal(format!("decode: {}", e.0)))?;
+    if let Some(i) = code.iter().find(|i| i.base_name() == Some("s_trap") && !is_debug_assert_trap(i)) {
+        return Err(Refusal(format!("{:#x}: unsupported trap {}", i.pc, i.simm16())));
+    }
     let relative = relative_moves(&code, opts)?;
     let has_mad = code.iter().any(|i| is_mul_add(i.base_name().unwrap_or("")));
     if has_mad && !opts.float_mode.is_some_and(|mode| mode & 0x30 == 0) {
@@ -880,7 +891,7 @@ pub fn common_subset_with_image_uses(
     let static_jumps: crate::HashMap<u32, u32> = crate::pcflow::PcFlow::of(&code).map(|f| f.static_jumps.into_iter().collect()).unwrap_or_default();
     let wanted = |i: &Inst| {
         let name = i.base_name().unwrap_or("");
-        matches!(i.ext, Ext::Sdwa(_)) || is_bvh_use(i) || is_mul_add(name) || name.starts_with("s_cmpk_") || name == "s_getpc_b64" || i.is_debug_branch() || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc) || image_uses.contains_key(&i.pc) || relative.contains_key(&i.pc)
+        matches!(i.ext, Ext::Sdwa(_)) || is_bvh_use(i) || is_mul_add(name) || name.starts_with("s_cmpk_") || name == "s_getpc_b64" || i.is_debug_branch() || is_debug_assert_trap(i) || static_jumps.contains_key(&i.pc) || shim_uses.contains_key(&i.pc) || sampler_uses.contains_key(&i.pc) || image_uses.contains_key(&i.pc) || relative.contains_key(&i.pc)
     };
     if !code.iter().any(wanted) && !code.iter().any(crate::pcflow::is_pc_op) {
         st.out_insts = st.insts;
@@ -1028,6 +1039,16 @@ pub fn common_subset_with_image_uses(
             chunks.push(a.words());
             st.out_insts += 1;
             st.cmpk_lowered += 1;
+            continue;
+        }
+        if is_debug_assert_trap(i) {
+            // The translated and interpreter paths continue after debugger assertions.
+            // Never submit a guest trap to the host's trap handler.
+            let mut a = crate::asm::Asm::new();
+            a.sopp("s_nop", 0);
+            chunks.push(a.words());
+            st.out_insts += 1;
+            st.debug_traps += 1;
             continue;
         }
         if i.is_debug_branch() {
@@ -1581,6 +1602,27 @@ mod tests {
         assert_eq!(&s[..4], &original_s[..4]);
         assert_eq!(&s[descriptor..descriptor + 4], &[guest[0], guest[1] & !(7 << 20), guest[2], guest[3] & !(0x1f << 19)]);
         assert_eq!(&v[12..16], &original_v[12..16]);
+    }
+
+    #[test]
+    fn debugger_assertion_trap_is_a_fallthrough_noop() {
+        let mut a = Asm::new();
+        a.sopp("s_trap", 1);
+        a.end();
+        let words = a.words();
+        assert!(scratch_sgprs_before(&crate::decode_words(&words).unwrap(), &[0]).is_ok());
+        let (out, stats) = common_subset(&words, None).unwrap();
+        let code = crate::decode_words(&out).unwrap();
+        assert_eq!(code[0].base_name(), Some("s_nop"));
+        assert_eq!(stats.debug_traps, 1);
+        for trap in [0, 2, 255] {
+            let mut a = Asm::new();
+            a.sopp("s_trap", trap);
+            a.end();
+            let words = a.words();
+            assert!(common_subset(&words, None).is_err());
+            assert!(scratch_sgprs_before(&crate::decode_words(&words).unwrap(), &[0]).is_err());
+        }
     }
 
     #[test]
@@ -2543,6 +2585,7 @@ mod tests {
                     sum.sdwa_dst_parts += st.sdwa_dst_parts;
                     sum.sdwa_halves += st.sdwa_halves;
                     sum.debug_branches += st.debug_branches;
+                    sum.debug_traps += st.debug_traps;
                     sum.relays += st.relays;
                     sum.getpcs += st.getpcs;
                     temps[st.temps as usize] += 1;
