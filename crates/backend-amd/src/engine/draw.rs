@@ -806,8 +806,7 @@ impl NativeBackend {
         let result = match result {
             Err(e) if matches!(stage, GraphicsStage::Pixel)
                 && (host == NativeGfx::Gfx11 || [read(0x286cc), read(0x286d0)] == [2; 2])
-                && (e.contains("nontrivial host image layout")
-                    || (host == NativeGfx::Gfx12 && e.contains("is not converted for Gfx12"))) => {
+                && e.contains("nontrivial host image layout") => {
                 let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
                 let written: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
                 let views: Vec<(usize, [u32; 8], bool)> = images.iter().enumerate()
