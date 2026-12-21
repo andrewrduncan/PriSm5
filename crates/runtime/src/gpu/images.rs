@@ -6460,7 +6460,7 @@ impl DrawLease {
 #[cfg(target_os = "linux")]
 fn storage_mapping_changed(storage: &SampledLease) -> bool {
     crate::mem::repaged_since(storage.key.base, storage.key.base.saturating_add(storage.span), storage.repage)
-        || storage.storage_meta.is_some_and(|m| crate::mem::repaged_since(m.base, m.base + m.span, storage.repage))
+        || storage.storage_meta.is_some_and(|m| crate::mem::repaged_since(m.base, m.base.saturating_add(m.span), storage.repage))
 }
 
 #[cfg(target_os = "linux")]
