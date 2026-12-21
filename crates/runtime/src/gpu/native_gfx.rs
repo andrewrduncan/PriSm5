@@ -366,16 +366,22 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
             let depth_on = *DEPTH_ON.get_or_init(|| std::env::var("DS_NATIVE_GFX_DEPTH").ok().as_deref() == Some("1"));
             let depth_target = if depth && depth_on {
                 super::exec::draw::depth_surface(cp).filter(|s| {
-                    s.format == super::hal::Format::D32_SFLOAT && s.stencil_base == 0 && s.layers == 1 && s.levels == 1 && s.mip == 0 && s.slice == 0
+                    let planes_ok = match s.format {
+                        super::hal::Format::D32_SFLOAT => s.stencil_base == 0,
+                        // D32 with its separate S8 plane (DB_STENCIL_INFO).
+                        super::hal::Format::D32_SFLOAT_S8_UINT => s.stencil_base != 0 && s.planes[1].is_some(),
+                        _ => false,
+                    };
+                    planes_ok && s.layers == 1 && s.levels == 1 && s.mip == 0 && s.slice == 0
                         && db_render & 0x101f == 0 && s.planes[0].is_some()
-                }).map(|s| (s.base, s.width, s.height, s.planes[0].unwrap().sw))
+                }).map(|s| (s.base, s.width, s.height, s.planes[0].unwrap().sw, s.planes[1].map(|p| (s.stencil_base, p.sw))))
             } else {
                 None
             };
             let depth_why: &'static str = if !(depth && depth_target.is_none()) { "" } else if !depth_on { "depth or stencil operation (DS_NATIVE_GFX_DEPTH off)" } else {
                 match super::exec::draw::depth_surface(cp) {
                     None => "depth or stencil operation (no surface)",
-                    Some(s) if s.format != super::hal::Format::D32_SFLOAT => {
+                    Some(s) if !matches!(s.format, super::hal::Format::D32_SFLOAT | super::hal::Format::D32_SFLOAT_S8_UINT) => {
                         static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
                         let k = format!("{:?} stencil {:#x} {}x{} layers {} levels {}", s.format, s.stencil_base, s.width, s.height, s.layers, s.levels);
                         let mut g = SEEN.lock();
@@ -385,7 +391,7 @@ pub fn draw(cp: &Cp, args: Option<&super::exec::DrawArgs>) -> Option<DrawIn> {
                         }
                         "depth or stencil operation (not D32_SFLOAT)"
                     }
-                    Some(s) if s.stencil_base != 0 => "depth or stencil operation (stencil plane)",
+                    Some(s) if (s.stencil_base != 0) != s.planes[1].is_some() || (s.format == super::hal::Format::D32_SFLOAT) == (s.stencil_base != 0) => "depth or stencil operation (stencil plane layout)",
                     Some(s) if s.layers != 1 || s.slice != 0 => "depth or stencil operation (layered)",
                     Some(s) if s.levels != 1 || s.mip != 0 => "depth or stencil operation (mipped)",
                     Some(_) if db_render & 0x101f != 0 => "depth or stencil operation (clear, copy or decompress)",

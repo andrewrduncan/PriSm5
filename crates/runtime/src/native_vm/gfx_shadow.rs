@@ -49,7 +49,8 @@ pub struct DrawIn {
     pub depth: bool,
     /// A depth target the native draw takes instead (base, width, height, guest SW_MODE):
     /// Z_32_FLOAT, no stencil, one layer and level, no clear.
-    pub depth_target: Option<(u64, u32, u32, u32)>,
+    /// (base, width, height, depth swizzle, stencil plane (base, swizzle)).
+    pub depth_target: Option<(u64, u32, u32, u32, Option<(u64, u32)>)>,
     pub count: u32,
     pub instances: u32,
     /// Index buffer address, size of one index (bytes), indices the buffer holds.
@@ -664,12 +665,22 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     // by export, and this guard prevents guest remapping through handback.
     // A depth target: its complete guest span, under the same mapping exclusion.
     let depth_request = match d.depth_target {
-        Some((zbase, zw, zh, zsw)) => {
+        Some((zbase, zw, zh, zsw, stencil)) => {
             let zspan = tiling::layout(zsw, 2, zw, zh, 1, false).ok_or("guest depth tiling")?.size(1);
             if mapping.phys_run(zbase, zspan).is_none() {
                 return Err("guest depth span is not mapped".into());
             }
-            Some(images::NativeDepthRequest { depth_base: zbase, depth_span: zspan, stencil_base: 0, stencil_span: 0 })
+            let (sbase, sspan) = match stencil {
+                Some((sbase, ssw)) => {
+                    let sspan = tiling::layout(ssw, 0, zw, zh, 1, false).ok_or("guest stencil tiling")?.size(1);
+                    if mapping.phys_run(sbase, sspan).is_none() {
+                        return Err("guest stencil span is not mapped".into());
+                    }
+                    (sbase, sspan)
+                }
+                None => (0, 0),
+            };
+            Some(images::NativeDepthRequest { depth_base: zbase, depth_span: zspan, stencil_base: sbase, stencil_span: sspan })
         }
         None => None,
     };
@@ -731,10 +742,11 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         // Depth: RADV's OPAQUE_FD depth image, plain 64KB_Z_X (the BO's own tiling metadata
         // says so) with no stencil plane, at the guest's size.
         let mut depth_target = None;
-        if let Some((_, zw, zh, _)) = d.depth_target {
+        if let Some((_, zw, zh, _, stencil)) = d.depth_target {
             let z = lease.depth.as_ref().ok_or("depth target not leased")?;
-            if z.vk_format != ash::vk::Format::D32_SFLOAT || z.extent != [zw, zh] || z.stencil_offset.is_some() {
-                return Err(format!("depth export {:?} {:?} does not match guest D32 {zw}x{zh}", z.vk_format, z.extent));
+            let want = if stencil.is_some() { ash::vk::Format::D32_SFLOAT_S8_UINT } else { ash::vk::Format::D32_SFLOAT };
+            if z.vk_format != want || z.extent != [zw, zh] || z.stencil_offset.is_some() != stencil.is_some() {
+                return Err(format!("depth export {:?} {:?} stencil {:?} does not match guest {want:?} {zw}x{zh}", z.vk_format, z.extent, z.stencil_offset));
             }
             let zbuf = backend_amd::queue::ImportedBuf::import(&m.dev, z.backing.fd.as_raw_fd())?;
             let (tiling_flags, _) = zbuf.metadata()?;
@@ -742,7 +754,11 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             if tiling_flags & 0x1f != 24 || zbuf.size < need {
                 return Err(format!("depth BO tiling {tiling_flags:#x}, {} bytes (Z_X and {need} wanted)", zbuf.size));
             }
-            depth_target = Some((reemit::DepthTarget { va: zbuf.va, stencil_va: None, z_format: 3, width: zw, height: zh }, zbuf));
+            let stencil_va = z.stencil_offset.map(|off| zbuf.va + off as u64);
+            if z.stencil_offset.is_some_and(|off| off as u64 >= zbuf.size) {
+                return Err("stencil offset beyond the depth BO".into());
+            }
+            depth_target = Some((reemit::DepthTarget { va: zbuf.va, stencil_va, z_format: 3, width: zw, height: zh }, zbuf));
         }
         let mut targets = [None; 8];
         targets[i as usize] = Some(ColorTarget { va: buf.va + lease.backing.offset, attrib3: host_attrib3 });
