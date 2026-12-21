@@ -548,7 +548,7 @@ fn host_image_table_offsets(code: &[Inst], plan: &analysis::Plan, resources: &[b
     let mut table_slots = 0usize;
     for i in code.iter().filter(|i| i.enc == crate::Enc::Mimg) {
         let name = i.base_name().unwrap_or("");
-        if !(name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather4") || matches!(name, "image_get_lod" | "image_get_resinfo" | "image_store")) {
+        if !(name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather4") || matches!(name, "image_get_lod" | "image_get_resinfo" | "image_store" | "image_store_mip")) {
             return Err(Refusal(format!("{:#x}: host table image instruction is not admitted ({name})", i.pc)));
         }
         let &(index, _) = plan.inst_res.get(&i.pc).ok_or_else(|| Refusal(format!("{:#x}: no host image provenance", i.pc)))?;
@@ -1152,6 +1152,13 @@ mod tests {
             let err = host_image_table_offsets(&code, &plan, &proved, &proved).unwrap_err();
             assert!(err.0.contains("host table image instruction is not admitted"), "{:?}: {}", code[0].base_name(), err.0);
         }
+        // image_store_mip (a mip chain pass's per-level store) is taken like image_store.
+        let store_mip = [0xf000_0000 | 9 << 18 | 1 << 8 | 1 << 3, 0x0040_0514, 0xbf81_0000];
+        let code = crate::decode_program(&store_mip).unwrap();
+        assert_eq!(code[0].base_name(), Some("image_store_mip"));
+        let plan = crate::analysis::analyze_opts(&code, 12, 0, false, false);
+        let proved = vec![true; plan.resources.len()];
+        assert!(host_image_table_offsets(&code, &plan, &proved, &proved).is_ok());
         // A plain image_load on the same proved view is taken.
         let load = [0xf000_0000 | 1 << 8 | 1 << 3, 0x0040_0514, 0xbf81_0000];
         let code = crate::decode_program(&load).unwrap();

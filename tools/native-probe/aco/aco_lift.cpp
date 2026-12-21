@@ -844,8 +844,11 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       // From the top: a persistent pair there leaves the low globally unused registers to
       // the per-MIMG descriptor octets (a pointer at the first unused pair can take the
       // only octet dead at some MIMG).
+      // (Down to the entry inputs, not s32: registers below 32 the code never names are as
+      // free as any; the pair is marked used, so the octets search still sees it.)
+      unsigned entry_end = compute_image_table ? (host_user + (unsigned)system_count + 1) & ~1u : 32u;
       auto unused_top = [&](unsigned count, unsigned align) {
-         for (unsigned s = ((unsigned)regs.used_s.size() - count) / align * align; s >= 32; s -= align) {
+         for (unsigned s = ((unsigned)regs.used_s.size() - count) / align * align; s >= entry_end && s + count <= regs.used_s.size(); s -= align) {
             if (std::none_of(regs.used_s.begin()+s, regs.used_s.begin()+s+count, [](bool used){return used;})) {
                std::fill(regs.used_s.begin()+s, regs.used_s.begin()+s+count, true);
                return s;
@@ -861,7 +864,8 @@ aco_lift_impl(const LiftIn& in, LiftOut& result, FILE* debug, std::string& stats
       if (pointer == limit || (has_interp && interp_save == limit)) {
          // A persistent pointer must still be globally unused. Only the
          // descriptor may borrow registers dead at an individual MIMG.
-         regs = graphics_registers(code, std::max(32u, host_user + (unsigned)system_count));
+         // (Compute: only the entry inputs are reserved below s32.)
+         regs = graphics_registers(code, compute_image_table ? host_user + (unsigned)system_count : std::max(32u, host_user + (unsigned)system_count));
          descriptor = limit;
          pointer = unused_top(2, 2);
          if (pointer == limit) die("host image table requires unused scalar pointer registers");
