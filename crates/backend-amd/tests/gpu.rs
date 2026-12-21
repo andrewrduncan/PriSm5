@@ -63,7 +63,12 @@ fn radv_with(exts: &[&std::ffi::CStr]) -> Radv {
         let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&prio)];
         let names: Vec<*const std::ffi::c_char> = exts.iter().map(|e| e.as_ptr()).collect();
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
-        let device = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&names).push_next(&mut v12), None) }.expect("device");
+        let mut descriptor_features = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
+        let mut ci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&names).push_next(&mut v12);
+        if exts.contains(&ash::ext::descriptor_buffer::NAME) {
+            ci = ci.push_next(&mut descriptor_features);
+        }
+        let device = unsafe { instance.create_device(pd, &ci, None) }.expect("device");
         let name = props.device_name_as_c_str().unwrap().to_string_lossy().into_owned();
         return Radv { _entry: entry, instance, pd, device, minor: drm.render_minor, name };
     }
@@ -1950,14 +1955,36 @@ fn compute_host_image_table_remaps_workgroup_inputs() {
 #[test]
 #[ignore = "GPU: GFX1201 converted state; run only after stock captured draw and reviewed state preflight"]
 fn gfx12_des_draw_8917_reemit() {
+    gfx12_des_draw_8917_primitive(false, false);
+}
+
+#[test]
+#[ignore = "GPU: GFX1201 four-vertex strip; run only after stock captured draw and reviewed state preflight"]
+fn gfx12_des_draw_8917_strip4_reemit() {
+    gfx12_des_draw_8917_primitive(true, false);
+}
+
+/// Use the stock-calibrated SW_64KB optimal RGBA16F allocation and read back
+/// through Vulkan, including pixels outside the native draw's write footprint.
+#[test]
+#[ignore = "GPU: GFX1201 optimal colour write; requires reviewed stock PM4 and descriptor preflight"]
+fn gfx12_des_draw_8917_optimal() {
+    gfx12_des_draw_8917_primitive(false, true);
+}
+
+fn gfx12_des_draw_8917_primitive(strip: bool, optimal: bool) {
     use backend_amd::pm4::{gfx::{attr_ring_descriptor, preamble_gfx12, flush_cb_gfx12, GFX12_RING_BYTES},
-        gfx12_state::{preallocated_state, LinearColor}, reemit::{self, Program}};
+        gfx12_state::{preallocated_state, ColorLayout, ColorTarget}, reemit::{self, Program}};
     let es = std::fs::read(std::env::var("DES8917_ES").expect("exact ES file")).unwrap();
     let ps = std::fs::read(std::env::var("DES8917_PS").expect("exact PS file")).unwrap();
     assert_eq!(es.len(), 280);
     assert_eq!(ps.len(), 412);
     let reference = std::fs::read(std::env::var("DES8917_REF").expect("rig Vulkan reference")).unwrap();
-    let radv = radv();
+    let radv = if optimal {
+        radv_with(&[ash::khr::external_memory_fd::NAME, ash::ext::descriptor_buffer::NAME])
+    } else {
+        radv()
+    };
     let dev = Arc::new(Device::open(radv.minor).expect("shared device"));
     assert!(dev.info.gfx.is_some_and(|g| g.is_gfx12()));
     let code = GpuBuf::new(&dev, 64 << 10, true, false).unwrap();
@@ -1976,6 +2003,7 @@ fn gfx12_des_draw_8917_reemit() {
     let rt = GpuBuf::new(&dev, rt_bytes as u64 + (64 << 10), false, false).unwrap();
     let sentinel = [0x00u8, 0x3c, 0x00, 0x40, 0x00, 0x42, 0x00, 0x44];
     rt.write(0, &sentinel.repeat(pixels));
+    let optimal_colour = optimal.then(|| Optimal8917Colour::new(&radv, &dev));
     let mem = Arc::new(Memfd::new(4 * MB));
     let vm = VmManager::new(dev.clone(), mem.clone(), GUEST).expect("guest VM");
     let inputs: [(u64, &str); 3] = [
@@ -2002,26 +2030,173 @@ fn gfx12_des_draw_8917_reemit() {
     let ps_user = [247988112, 1048579, 1, 319404];
     let mut q = Queue::new(&dev, QueueId(0), Engine::Gfx).expect("gfx queue");
     let mut packets = ib(&dev);
-    let guest = reemit::parse_regset(include_str!("data/des-2809-regset15.txt"), 15).unwrap();
-    let target = LinearColor { va: rt.va, width: 1920, height: 540 };
+    let mut guest = reemit::parse_regset(include_str!("data/des-2809-regset15.txt"), 15).unwrap();
+    let count = if strip {
+        guest.iter_mut().find(|(addr, _)| *addr == 0x30908).unwrap().1 = 6;
+        4
+    } else {
+        6
+    };
+    let target = ColorTarget { va: optimal_colour.as_ref().map_or(rt.va, |c| c.import.va), width: 1920, height: 540,
+        layout: if optimal { ColorLayout::Optimal64Kb } else { ColorLayout::Linear } };
     let es_program = Program { va: code.va, rsrc1: 0x622c_0083, rsrc2: 0x30018, user: es_user.to_vec() };
     let ps_program = Program { va: code.va + 0x2000, rsrc1: 0x022c_0001, rsrc2: 8, user: ps_user.to_vec() };
-    let state = preallocated_state(&guest, target, &es_program, &ps_program, es.len() as u32, ps.len() as u32, 6).unwrap();
+    let state = preallocated_state(&guest, target, &es_program, &ps_program, es.len() as u32, ps.len() as u32, count).unwrap();
     preamble_gfx12(&mut packets, code.va, table, ring.va);
     state.emit(&mut packets);
-    packets.draw_auto(6, 1);
+    packets.draw_auto(count, 1);
     flush_cb_gfx12(&mut packets);
     let label = rt.va + rt_bytes as u64;
     packets.release(label, Some(1), false, true);
-    let ticket = vm.with_bo_list(|| {}, |l| q.submit(&mut packets, &[], l)).unwrap().expect("submit");
+    let extra = optimal_colour.as_ref().map(|c| c.import.kms).into_iter().collect::<Vec<_>>();
+    let ticket = vm.with_bo_list_plus(&extra, || {}, |l| q.submit(&mut packets, &[], l)).unwrap().expect("submit");
     assert!(q.wait(ticket.seq, Duration::from_secs(5)).unwrap(), "draw did not complete");
     assert!(dev.new_fault().is_none(), "VM fault: {:?}", dev.new_fault());
     assert_eq!(rt.read_u64(rt_bytes as u64) as u32, 1);
-    let got = unsafe { std::slice::from_raw_parts(rt.cpu, rt_bytes) };
+    let optimal_readback = optimal_colour.as_ref().map(|c| c.readback());
+    let got = optimal_readback.as_deref().unwrap_or_else(|| unsafe { std::slice::from_raw_parts(rt.cpu, rt_bytes) });
     if let Ok(path) = std::env::var("DES8917_ACTUAL") {
         std::fs::write(path, got).expect("raw result");
     }
     let differs = got.iter().zip(&reference).filter(|(a,b)| a != b).count();
     eprintln!("GFX1201 captured DeS8917: {differs}/{} bytes differ from stock Vulkan", got.len());
     assert_eq!(differs, 0);
+}
+
+/// The exact dedicated OPAQUE_FD allocation from the stock 1920x540 RGBA16F
+/// capture. Vulkan releases and acquires the external queue family around the
+/// isolated native submit; the CPU waits for both queues between APIs.
+struct Optimal8917Colour<'a> {
+    radv: &'a Radv,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    import: backend_amd::queue::ImportedBuf,
+    pool: vk::CommandPool,
+}
+
+impl<'a> Optimal8917Colour<'a> {
+    const EXTENT: vk::Extent3D = vk::Extent3D { width: 1920, height: 540, depth: 1 };
+    const BYTES: u64 = 1920 * 540 * 8;
+
+    fn new(radv: &'a Radv, dev: &Arc<Device>) -> Self {
+        use ash::{ext, khr};
+        let (vkd, inst) = (&radv.device, &radv.instance);
+        let handle = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+        let format = vk::Format::R16G16B16A16_SFLOAT;
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED |
+            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle);
+        let image = unsafe { vkd.create_image(&vk::ImageCreateInfo::default().flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
+            .image_type(vk::ImageType::TYPE_2D).format(format).extent(Self::EXTENT).mip_levels(1).array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(usage).push_next(&mut external), None) }.unwrap();
+        let req = unsafe { vkd.get_image_memory_requirements(image) };
+        assert_eq!((req.size, req.alignment), (8847360, 65536));
+        let mp = unsafe { inst.get_physical_device_memory_properties(radv.pd) };
+        let mt = (0..mp.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 &&
+            mp.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)).unwrap();
+        let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(handle);
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let memory = unsafe { vkd.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size)
+            .memory_type_index(mt).push_next(&mut export).push_next(&mut dedicated), None) }.unwrap();
+        unsafe { vkd.bind_image_memory(image, memory, 0) }.unwrap();
+        let view = unsafe { vkd.create_image_view(&vk::ImageViewCreateInfo::default().image(image)
+            .view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(Self::range()), None) }.unwrap();
+        let mut props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+        unsafe { inst.get_physical_device_properties2(radv.pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut props)) };
+        let descriptor = ext::descriptor_buffer::Device::new(inst, vkd);
+        let info = vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL);
+        for (ty, data, len, word6) in [
+            (vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorDataEXT { p_sampled_image: &info }, props.sampled_image_descriptor_size, 0x00248000),
+            (vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorDataEXT { p_storage_image: &info }, props.storage_image_descriptor_size, 0x00348000),
+        ] {
+            assert!(matches!(len, 32 | 64));
+            let mut bytes = vec![0; len];
+            unsafe { descriptor.get_descriptor(&vk::DescriptorGetInfoEXT::default().ty(ty).data(data), &mut bytes) };
+            let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+            assert_eq!(words[1] & !0xff, 0xc0720000);
+            assert_eq!(&words[2..], &[0x0086c1df, 0x90300fac, 0, 0x00400000, word6, 0]);
+            assert_eq!(words[0] & 0xff, 0, "unexpected subresource offset or tile XOR");
+            assert!(bytes[32..].iter().all(|&b| b == 0));
+        }
+        unsafe { vkd.destroy_image_view(view, None) };
+        let fd = unsafe { khr::external_memory_fd::Device::new(inst, vkd).get_memory_fd(
+            &vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(handle)) }.unwrap();
+        let import = backend_amd::queue::ImportedBuf::import(dev, fd).unwrap();
+        unsafe { libc::close(fd) };
+        assert_eq!(import.size, req.size);
+        let pool = unsafe { vkd.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(0), None) }.unwrap();
+        let target = Self { radv, image, memory, import, pool };
+        target.submit(|cb| unsafe {
+            target.barrier(cb, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 0, 0);
+            vkd.cmd_clear_color_image(cb, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &vk::ClearColorValue { float32: [1.0, 2.0, 3.0, 4.0] }, &[Self::range()]);
+            target.barrier(cb, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL, 0, vk::QUEUE_FAMILY_EXTERNAL);
+        });
+        target
+    }
+
+    fn range() -> vk::ImageSubresourceRange {
+        vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)
+    }
+
+    fn barrier(&self, cb: vk::CommandBuffer, old: vk::ImageLayout, new: vk::ImageLayout, src: u32, dst: u32) {
+        let barrier = vk::ImageMemoryBarrier::default().image(self.image).subresource_range(Self::range())
+            .old_layout(old).new_layout(new).src_queue_family_index(src).dst_queue_family_index(dst)
+            .src_access_mask(if old == vk::ImageLayout::UNDEFINED || src == vk::QUEUE_FAMILY_EXTERNAL { vk::AccessFlags::empty() } else { vk::AccessFlags::MEMORY_WRITE })
+            .dst_access_mask(if dst == vk::QUEUE_FAMILY_EXTERNAL { vk::AccessFlags::empty() } else { vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE });
+        unsafe { self.radv.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(), &[], &[], &[barrier]) };
+    }
+
+    fn submit(&self, record: impl FnOnce(vk::CommandBuffer)) {
+        let vkd = &self.radv.device;
+        unsafe {
+            let cb = vkd.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool)
+                .level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)).unwrap()[0];
+            vkd.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).unwrap();
+            record(cb);
+            vkd.end_command_buffer(cb).unwrap();
+            let queue = vkd.get_device_queue(0, 0);
+            let cbs = [cb];
+            vkd.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], vk::Fence::null()).unwrap();
+            vkd.queue_wait_idle(queue).unwrap();
+            vkd.free_command_buffers(self.pool, &cbs);
+        }
+    }
+
+    fn readback(&self) -> Vec<u8> {
+        let vkd = &self.radv.device;
+        let buf = unsafe { vkd.create_buffer(&vk::BufferCreateInfo::default().size(Self::BYTES).usage(vk::BufferUsageFlags::TRANSFER_DST), None) }.unwrap();
+        let req = unsafe { vkd.get_buffer_memory_requirements(buf) };
+        let mp = unsafe { self.radv.instance.get_physical_device_memory_properties(self.radv.pd) };
+        let mt = (0..mp.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && mp.memory_types[i as usize].property_flags.contains(
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)).unwrap();
+        let memory = unsafe { vkd.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) }.unwrap();
+        unsafe { vkd.bind_buffer_memory(buf, memory, 0) }.unwrap();
+        self.submit(|cb| unsafe {
+            self.barrier(cb, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL, vk::QUEUE_FAMILY_EXTERNAL, 0);
+            self.barrier(cb, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 0, 0);
+            let region = vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1)).image_extent(Self::EXTENT);
+            vkd.cmd_copy_image_to_buffer(cb, self.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+        });
+        unsafe {
+            let ptr = vkd.map_memory(memory, 0, Self::BYTES, vk::MemoryMapFlags::empty()).unwrap();
+            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), Self::BYTES as usize).to_vec();
+            vkd.unmap_memory(memory);
+            vkd.destroy_buffer(buf, None);
+            vkd.free_memory(memory, None);
+            bytes
+        }
+    }
+}
+
+impl Drop for Optimal8917Colour<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            self.radv.device.destroy_command_pool(self.pool, None);
+            self.radv.device.destroy_image(self.image, None);
+            self.radv.device.free_memory(self.memory, None);
+        }
+    }
 }
