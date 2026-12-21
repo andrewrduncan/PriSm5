@@ -10616,7 +10616,7 @@ fn native_replace(regs: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), exec: 
 /// lease sealed at the executor's last batch, GPU-side handback, no CPU wait).
 #[cfg(target_os = "linux")]
 fn native_piece(regs: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), exec: &mut Option<Box<super::backend::VulkanQueue>>, d: crate::native_vm::gfx_shadow::DrawIn) -> bool {
-    use crate::gpu::native_gfx::{admit_draw, submit_piece, Why};
+    use crate::gpu::native_gfx::{admit_draw, submit_piece, PieceSubmitError, Why};
     use crate::native_vm::gfx_shadow::{early, tally, tally_native};
     let prepared = match admit_draw(regs, d) {
         Ok(p) => p,
@@ -10641,11 +10641,16 @@ fn native_piece(regs: &(impl crate::gpu::native_gfx::GfxRegs + ?Sized), exec: &m
             if let Err(why) = crate::gpu::native_gfx::finish_piece_handbacks() {
                 crate::error!("native gfx piece: {why}");
                 super::exec::lose_device();
+                return true;
             }
             tally_native();
             true
         }
-        Err(why) => {
+        Err(PieceSubmitError::Terminal(why)) => {
+            crate::error!("native gfx piece stopped: {why}");
+            true
+        }
+        Err(PieceSubmitError::Refused(why)) => {
             let class: String = why.split(|c: char| c.is_ascii_digit()).collect::<Vec<_>>().join("");
             tally(&class);
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

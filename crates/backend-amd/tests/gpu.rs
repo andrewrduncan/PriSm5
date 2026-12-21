@@ -2068,6 +2068,8 @@ fn gfx_dma_copy() {
     let f = n.next_multiple_of(4) as usize;
     assert!(ga[f..f + (64 << 10)].chunks(4).all(|w| w == 0x5a5a_a5a5u32.to_le_bytes()) && ga[f + (64 << 10)..f + (64 << 10) + 4] == [0; 4], "fill differs");
     eprintln!("dma_copy: {n} bytes over {} packets, chained, exact", n.div_ceil(32767 & !31) * 2);
+}
+
 /// The appended compute table must not displace guest workgroup IDs. Every
 /// pixel contains its unique 2D index, with the unused allocation tail intact.
 #[test]

@@ -762,48 +762,70 @@ pub fn finish_piece_handbacks() -> Result<(), String> {
     }
 }
 
-/// Runs a Composite graphics piece natively: one lease over every draw's images (MEM's piece
-/// lease), each draw encoded into one IB, the lease's GPU-side release, one submission
-/// waiting on it, and the images handed back GPU-side on the returned ticket (no CPU wait).
-/// The caller holds Composite's recorder and presentation exclusion from the translated
-/// point `point` (sealed, the last batch) through this call.
-pub fn submit_piece(draws: &[PreparedDraw], point: u64) -> Result<gpu_backend::Ticket, String> {
+/// Only a pre-release refusal allows the caller to replay the draw on Vulkan.
+#[derive(Debug)]
+pub(crate) enum PieceSubmitError {
+    Refused(String),
+    Terminal(String),
+}
+
+impl PieceSubmitError {
+    fn terminal(why: String) -> Self {
+        super::exec::lose_device();
+        Self::Terminal(why)
+    }
+
+    fn before_release(why: String) -> Self {
+        // A failed external release submit can report device loss without
+        // producing a release handle. Other preflight refusals are replayable.
+        if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed) || why.starts_with("STOP ") {
+            Self::terminal(why)
+        } else {
+            Self::Refused(why)
+        }
+    }
+}
+
+/// Runs a Composite graphics piece natively: lease and encode all draws,
+/// release ownership, submit one IB and queue the acquire after its ticket.
+/// The caller excludes other recorders and presentation through this call.
+pub(crate) fn submit_piece(draws: &[PreparedDraw], point: u64) -> Result<gpu_backend::Ticket, PieceSubmitError> {
     use super::images::NativePieceDrawImages;
     use crate::native_vm::gfx_shadow::DrawImages;
-    poll_piece_handbacks()?;
-    let mapping = crate::mem::try_mapping_read().ok_or("guest mappings busy")?;
+    if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(PieceSubmitError::Terminal("device lost before native graphics piece".into()));
+    }
+    poll_piece_handbacks().map_err(PieceSubmitError::terminal)?;
+    let mapping = crate::mem::try_mapping_read().ok_or_else(|| PieceSubmitError::before_release("guest mappings busy".into()))?;
     let requests: Vec<NativePieceDrawImages<'_>> = draws
         .iter()
         .map(|p| NativePieceDrawImages { colors: &p.colour, samples: &p.draw.samples, storage: &p.draw.storage, depth: p.depth.as_ref(), reads: &p.buffer_reads, writes: &[] })
         .collect();
-    let mut lease = super::images::prepare_native_piece_lease(&requests, &mapping, point).map_err(|e| format!("piece lease: {e}"))?;
+    let mut lease = super::images::prepare_native_piece_lease(&requests, &mapping, point)
+        .map_err(|e| PieceSubmitError::before_release(format!("piece lease: {e}")))?;
     let ib = {
         let pairs = draws
             .iter()
             .zip(lease.draws())
             .map(|(p, plan)| DrawImages::of_plan(plan).map(|im| (&p.draw, im)).ok_or_else(|| "piece draw without exactly one colour target".to_string()))
-            .collect::<Result<Vec<_>, String>>()?;
-        crate::native_vm::gfx_shadow::encode_piece(&pairs)?
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(PieceSubmitError::before_release)?;
+        crate::native_vm::gfx_shadow::encode_piece(&pairs).map_err(PieceSubmitError::before_release)?
     };
-    let (fd, release_point) = lease.release()?;
-    let (seq, qfd) = match ib.submit(fd, release_point) {
-        Ok(v) => v,
-        Err(e) => {
-            // Released but not submitted: MEM's lease then needs an empty native signal to
-            // hand back; until that exists this is a lost device.
-            super::exec::lose_device();
-            return Err(format!("STOP piece submit after release: {e}"));
-        }
-    };
+    let (fd, release_point) = lease.release().map_err(PieceSubmitError::before_release)?;
+    // Ownership has left Vulkan. Without a provable cancellation and acquire
+    // there is no safe translated replay, even if the native submit failed.
+    let (seq, qfd) = ib.submit(fd, release_point).map_err(PieceSubmitError::terminal)?;
     let timeline = {
         let mut g = PIECE_TIMELINE.lock();
         if g.is_none() {
-            *g = Some(super::vk::image_export::NativeCompletionTimeline::import(super::vk::ctx(), qfd)?);
+            *g = Some(super::vk::image_export::NativeCompletionTimeline::import(super::vk::ctx(), qfd)
+                .map_err(PieceSubmitError::terminal)?);
         }
         g.clone().unwrap()
     };
     let ticket = gpu_backend::Ticket { queue: PIECE_QUEUE, seq };
-    let handback = lease.queue_handback(ticket, &timeline, true)?;
+    let handback = lease.queue_handback(ticket, &timeline, true).map_err(PieceSubmitError::terminal)?;
     PIECE_HANDBACKS.lock().push(handback);
     drop(mapping);
     Ok(ticket)
