@@ -312,7 +312,7 @@ impl NativeBackend {
     }
 
     /// The host program for the dispatch, placed in executable memory.
-    fn program(&self, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8, user: &[u32]) -> Result<Arc<Placed>, String> {
+    fn program(&self, code_base: u64, rsrc1: u32, rsrc2: u32, wave: u8, user: &[u32]) -> Result<(Arc<Placed>, u64), String> {
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
         let info = plan_for(&self.code, self.host.as_ref(), launch)?;
@@ -345,7 +345,7 @@ impl NativeBackend {
             if let Some(placed) = code.programs.get(&key).cloned() {
                 code.class_hits += 1;
                 let (va, vgprs) = placed?;
-                return Ok(Arc::new(Placed { va, vgprs, access }));
+                return Ok((Arc::new(Placed { va, vgprs, access }), info.id));
             }
         }
         let t_new = Instant::now();
@@ -361,7 +361,7 @@ impl NativeBackend {
         code.programs.insert(key, placed.clone());
         drop(code);
         let (va, vgprs) = placed?;
-        Ok(Arc::new(Placed { va, vgprs, access }))
+        Ok((Arc::new(Placed { va, vgprs, access }), info.id))
     }
 
     fn place(&self, lifted: &aco::Lifted, access: Access) -> Result<Placed, String> {
@@ -427,7 +427,7 @@ impl NativeBackend {
                 }
                 Op::Dispatch(d @ (GuestDispatch::Direct { .. } | GuestDispatch::Indirect { .. })) => {
                     let r = |i: usize| list.register(work.state, Bank::Shader, i);
-                    let (p, rsrc1, rsrc2, wave, user) = self.dispatch_program(list, index)?;
+                    let (p, rsrc1, rsrc2, wave, user, _) = self.dispatch_program(list, index)?;
                     access.add(&p.access);
                     let granule = if wave == 32 { 8 } else { 4 };
                     let (groups, initiator, args) = match d {
@@ -462,7 +462,7 @@ impl NativeBackend {
     }
 
     /// The placed program of dispatch `index` of `list` and its launch registers.
-    fn dispatch_program(&self, list: &WorkList, index: usize) -> Result<(Arc<Placed>, u32, u32, u8, Vec<u32>), String> {
+    fn dispatch_program(&self, list: &WorkList, index: usize) -> Result<(Arc<Placed>, u32, u32, u8, Vec<u32>, u64), String> {
         let work = &list.work()[index];
         let at = work.node.source.address;
         let (Op::Dispatch(GuestDispatch::Direct { initiator, .. }) | Op::Dispatch(GuestDispatch::Indirect { initiator, .. })) = work.node.op else { return Err(format!("{at:#x}: not a dispatch")) };
@@ -475,12 +475,12 @@ impl NativeBackend {
         let wave = if initiator & 0x8000 != 0 { 32 } else { 64 };
         let n_user = ((rsrc2 >> 1) & 31) as usize;
         let user: Vec<u32> = (0..n_user).map(|i| r(sh::USER_DATA_0 + i)).collect();
-        let p = self.program(code_base, rsrc1, rsrc2, wave, &user).map_err(|e| format!("{at:#x}: compute program {code_base:#x}: {e}"))?;
-        Ok((p, rsrc1, rsrc2, wave, user))
+        let (p, id) = self.program(code_base, rsrc1, rsrc2, wave, &user).map_err(|e| format!("{at:#x}: compute program {code_base:#x}: {e}"))?;
+        Ok((p, rsrc1, rsrc2, wave, user, id))
     }
 
-    /// The program identity of dispatch `index` (code base, RSRC1, RSRC2, wave): the key a router
-    /// caches its decision under.
+    /// The guest launch registers of dispatch `index`, for diagnostics. The
+    /// exact current code identity is returned by `admit_dispatch_identity`.
     pub fn dispatch_key(list: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)> {
         let work = &list.work()[index];
         let (Op::Dispatch(GuestDispatch::Direct { initiator, .. }) | Op::Dispatch(GuestDispatch::Indirect { initiator, .. })) = work.node.op else { return None };
@@ -492,7 +492,14 @@ impl NativeBackend {
     /// Whether dispatch `index` of `list` can run natively (Err with the reason when not), and
     /// what it reads and writes.
     pub fn admit_dispatch(&self, list: &WorkList, index: usize) -> Result<Access, String> {
-        Ok(self.dispatch_program(list, index)?.0.access.clone())
+        self.admit_dispatch_identity(list, index).map(|(_, access)| access)
+    }
+
+    /// Fresh code identity, descriptor admission and access for this dispatch.
+    /// The id is unique to the exact code bytes and launch in this backend.
+    pub fn admit_dispatch_identity(&self, list: &WorkList, index: usize) -> Result<(u64, Access), String> {
+        let (p, _, _, _, _, id) = self.dispatch_program(list, index)?;
+        Ok((id, p.access.clone()))
     }
 
     /// Imports another API's timeline (a Vulkan timeline semaphore exported as an opaque fd; the

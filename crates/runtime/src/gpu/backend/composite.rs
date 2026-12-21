@@ -29,10 +29,10 @@ const VULKAN_GPU_WROTE: bool = true;
 pub trait Routed: Backend {
     /// Itself, as the source Vulkan's `gpu_wrote` polls.
     fn as_backend(&'static self) -> &'static dyn Backend;
-    /// The program key of direct dispatch `index` (what decisions are cached under).
+    /// Guest launch registers of dispatch `index`, for diagnostics.
     fn dispatch_key(&self, list: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)>;
-    /// Err: not native (why); else what the dispatch reads and writes.
-    fn admit_dispatch(&self, list: &WorkList, index: usize) -> Result<Access, String>;
+    /// Fresh admission for this dispatch, including code identity and its actual access.
+    fn admit_dispatch(&self, list: &WorkList, index: usize) -> Result<(u64, Access), String>;
     /// Runs the list, or says why not (nothing submitted then); `before` sees what the list
     /// reads and writes before it is submitted and may refuse it; the list waits GPU-side for
     /// `after` (imported timeline handle, point).
@@ -50,8 +50,8 @@ impl Routed for NativeBackend {
     fn dispatch_key(&self, list: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)> {
         NativeBackend::dispatch_key(list, index)
     }
-    fn admit_dispatch(&self, list: &WorkList, index: usize) -> Result<Access, String> {
-        NativeBackend::admit_dispatch(self, list, index)
+    fn admit_dispatch(&self, list: &WorkList, index: usize) -> Result<(u64, Access), String> {
+        NativeBackend::admit_dispatch_identity(self, list, index)
     }
     fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, after: &[(u32, u64)]) -> Result<Ticket, String> {
         NativeBackend::try_submit_after(self, q, list, before, after)
@@ -76,9 +76,8 @@ enum Side {
     Native,
 }
 
-/// What routing found for a program the first time (by program; descriptor classes are taken
-/// as the program's until a per-class key is needed).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Routing classification from the current dispatch's access or refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Decision {
     /// Not native: the reason's row in the refusal table.
     Refused(usize),
@@ -137,8 +136,11 @@ fn op_kind(op: &Op) -> &'static str {
 struct Lane {
     /// Work nodes by kind that stay on Vulkan because native has no route for them.
     no_route: HashMap<&'static str, u64>,
-    /// Routing decisions of this queue (its walker's lock only, ARCH-SPEC §15 routing cost).
-    decisions: HashMap<(u64, u32, u32, u8), Decision>,
+    /// Diagnostic bisection by exact code identity and current access category.
+    /// Admission is recomputed before consulting this table.
+    decisions: HashMap<((u64, u32, u32, u8), u64, Decision), Decision>,
+    /// Refusal rows are only diagnostic, never reused for routing admission.
+    refusal_rows: HashMap<((u64, u32, u32, u8), String), usize>,
     next: u64,
     /// The backend of the last piece submitted, and whether it held a barrier.
     last: Option<(Side, bool)>,
@@ -283,19 +285,23 @@ impl Composite {
             let side = match w.node.op {
                 Op::Dispatch(guest_gpu::ir::Dispatch::Direct { .. } | guest_gpu::ir::Dispatch::Indirect { .. }) if self.stages == Stages::Compute => {
                     let key = self.native.dispatch_key(list, i).expect("a dispatch");
-                    let decision = match lane.decisions.get(&key) {
-                        Some(&d) => d,
-                        None => {
-                            let d = match self.native.admit_dispatch(list, i) {
-                                Ok(Access { reads: None, .. }) => Decision::ReadsUnknown,
-                                Ok(Access { writes: None, .. }) => Decision::Unknown,
-                                Ok(Access { writes: Some(w), .. }) if w.is_empty() => Decision::Clean,
-                                Ok(_) => Decision::Writes,
-                                Err(e) => Decision::Refused(self.refusal(key, &e)),
+                    // A guest VA alone is not a program identity, and the
+                    // same code can use a different descriptor class/access on
+                    // its next dispatch. Ask native admission every time.
+                    let decision = match self.native.admit_dispatch(list, i) {
+                        Ok((id, access)) => {
+                            let d = match access {
+                                Access { reads: None, .. } => Decision::ReadsUnknown,
+                                Access { writes: None, .. } => Decision::Unknown,
+                                Access { writes: Some(w), .. } if w.is_empty() => Decision::Clean,
+                                _ => Decision::Writes,
                             };
-                            let d = self.bisect(key, d);
-                            lane.decisions.insert(key, d);
-                            d
+                            *lane.decisions.entry((key, id, d)).or_insert_with(|| self.bisect(key, d))
+                        }
+                        Err(e) => {
+                            let class = reason_class(&e);
+                            let row = *lane.refusal_rows.entry((key, class)).or_insert_with(|| self.refusal(key, &e));
+                            Decision::Refused(row)
                         }
                     };
                     match decision {
@@ -749,7 +755,7 @@ impl Backend for Composite {
         let _ = writeln!(
             out,
             "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us), edges skipped {}, GPU edges {} (waits for Vulkan's submission {}, {} us); ms routing {} native submits {} Vulkan submits {}; {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
-            self.lanes.lock().values().map(|l| l.lock().decisions.len()).sum::<usize>(),
+            self.lanes.lock().values().map(|l| { let l = l.lock(); l.decisions.len() + l.refusal_rows.len() }).sum::<usize>(),
             n(&c.lists),
             n(&c.split),
             n(&c.pieces[0]),
@@ -842,8 +848,8 @@ mod tests {
     impl Routed for Fake {
         fn as_backend(&'static self) -> &'static dyn Backend { self }
         fn dispatch_key(&self, _: &WorkList, index: usize) -> Option<(u64, u32, u32, u8)> { Some((index as u64, 0, 0, 64)) }
-        fn admit_dispatch(&self, _: &WorkList, index: usize) -> Result<Access, String> {
-            if (self.admits)(index) { Ok(Access { reads: Some(vec![(0x4000, 64)]), writes: Some(Vec::new()) }) } else { Err(format!("refused {index}")) }
+        fn admit_dispatch(&self, _: &WorkList, index: usize) -> Result<(u64, Access), String> {
+            if (self.admits)(index) { Ok((index as u64, Access { reads: Some(vec![(0x4000, 64)]), writes: Some(Vec::new()) })) } else { Err(format!("refused {index}")) }
         }
         fn try_submit_after(&self, q: QueueId, list: &WorkList, before: &mut dyn FnMut(&Access) -> Result<(), String>, _: &[(u32, u64)]) -> Result<Ticket, String> {
             before(&Access { reads: Some(vec![(0x4000, 64)]), writes: Some(Vec::new()) })?;
@@ -892,6 +898,22 @@ mod tests {
         assert_eq!(*EVENTS.lock(), ["vulkan wait 1", "vulkan current 0x4000", "native submit 2 nodes 1 items", "native wait 2", "vulkan submit 2 nodes 0 items"]);
         assert_eq!(t2.seq, t.seq + 1);
         assert!(!c.done(t2));
+    }
+
+    #[test]
+    fn routing_rechecks_admission_at_the_same_guest_launch() {
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static ADMIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let native = Fake::leak("native", BackendKind::Native, &EVENTS, |i| i == 0 && ADMIT.load(Relaxed));
+        let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
+        let c = Composite::new(native, vulkan, Stages::Compute);
+        let mut lane = Lane::default();
+        let list = list();
+        assert_eq!(c.route(&mut lane, &list)[0], Side::Vulkan);
+        ADMIT.store(true, Relaxed);
+        assert_eq!(c.route(&mut lane, &list)[0], Side::Native);
+        ADMIT.store(false, Relaxed);
+        assert_eq!(c.route(&mut lane, &list)[0], Side::Vulkan);
     }
 
     #[test]
