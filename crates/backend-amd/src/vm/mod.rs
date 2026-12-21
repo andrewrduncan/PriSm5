@@ -18,11 +18,38 @@ mod manager {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-    /// Section offset space per imported BO (`DS_NATIVE_CHUNK_MB`, default 32: under udmabuf's
-    /// default 64 MiB size limit).
-    pub fn chunk_bytes() -> u64 {
-        let mb = std::env::var("DS_NATIVE_CHUNK_MB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| (1..=1024).contains(&m)).unwrap_or(32);
-        mb << 20
+    const MIB: u64 = 1 << 20;
+    const DEFAULT_CHUNK_MB: u64 = 32;
+    const STANDALONE_CHUNK_MB: u64 = 256;
+    const LARGE_HOST_KIB: u64 = 24 << 20;
+    const UDMABUF_SIZE_LIMIT: &str = "/sys/module/udmabuf/parameters/size_limit_mb";
+
+    fn configured_chunk_mb(value: Option<&str>) -> Option<u64> {
+        value.and_then(|value| value.parse().ok()).filter(|mb| (1..=1024).contains(mb))
+    }
+
+    fn chunk_bytes() -> u64 {
+        configured_chunk_mb(std::env::var("DS_NATIVE_CHUNK_MB").ok().as_deref())
+            .unwrap_or(DEFAULT_CHUNK_MB) * MIB
+    }
+
+    fn host_ram_kib(meminfo: &str) -> Option<u64> {
+        let mut fields = meminfo.lines().find_map(|line| line.strip_prefix("MemTotal:"))?.split_whitespace();
+        let size = fields.next()?.parse().ok()?;
+        (fields.next() == Some("kB")).then_some(size)
+    }
+
+    fn standalone_chunk_bytes(override_mb: Option<&str>, kernel_limit_mb: Option<&str>, ram_kib: Option<u64>) -> u64 {
+        let limit = kernel_limit_mb
+            .and_then(|value| value.trim().parse::<u64>().ok()).filter(|&mb| mb != 0);
+        // Large chunks pin all section pages in the chunk. Retain the old
+        // granularity on memory-constrained hosts, as in the Vulkan importer.
+        let default = if limit.is_some() && ram_kib.is_some_and(|size| size >= LARGE_HOST_KIB) {
+            STANDALONE_CHUNK_MB
+        } else {
+            DEFAULT_CHUNK_MB
+        };
+        configured_chunk_mb(override_mb).unwrap_or(default).min(limit.unwrap_or(u64::MAX)) * MIB
     }
 
     /// One guest event not yet applied (queue order is the guest's order).
@@ -108,6 +135,16 @@ mod manager {
         /// Reserves the guest range in libdrm's VA allocator and starts empty.
         pub fn new(dev: Arc<Device>, files: Arc<dyn SectionFiles>, guest: (u64, u64)) -> Result<VmManager, String> {
             Self::with_residency(dev, files, guest, None, None)
+        }
+
+        /// A standalone VM can amortize CS validation over larger private
+        /// section imports. A shared residency importer retains its own geometry.
+        pub fn new_standalone(dev: Arc<Device>, files: Arc<dyn SectionFiles>, guest: (u64, u64)) -> Result<Self, String> {
+            let override_mb = std::env::var("DS_NATIVE_CHUNK_MB").ok();
+            let limit_mb = std::fs::read_to_string(UDMABUF_SIZE_LIMIT).ok();
+            let ram_kib = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| host_ram_kib(&text));
+            let chunk = standalone_chunk_bytes(override_mb.as_deref(), limit_mb.as_deref(), ram_kib);
+            Self::with_residency(dev, files, guest, None, Some(chunk))
         }
 
         /// Optionally import each native chunk into the other API before its
@@ -365,8 +402,8 @@ mod manager {
             let (n, bytes) = st.t.imported();
             let (va_bytes, used) = st.t.backing_bytes();
             out.push_str(&format!(
-                "vm: {n} chunks ({} MiB pinned for {} MiB of section bytes behind {} MiB of guest VA), maps {} replaces {} clears {} imports {} releases {} failures {} map-over-live {}, events queued {queued} (waiting now {now}, max {max}; not yet on the GPU until applied), chunks imported ahead and discarded {}, stale after a failed CLEAR {} bytes, chunks validated ahead {} (longest {:.1} ms)",
-                bytes >> 20, used >> 20, va_bytes >> 20, s.maps, s.replaces, s.clears, s.imports, s.releases, s.failures, s.map_over_live, st.discarded, st.t.stale_bytes(), st.warmed.0, st.warmed.1 as f64 / 1e3
+                "vm: {n} chunks ({} MiB pinned for {} MiB of section bytes behind {} MiB of guest VA), {} MiB per chunk, maps {} replaces {} clears {} imports {} releases {} failures {} map-over-live {}, events queued {queued} (waiting now {now}, max {max}; not yet on the GPU until applied), chunks imported ahead and discarded {}, stale after a failed CLEAR {} bytes, chunks validated ahead {} (longest {:.1} ms)",
+                bytes >> 20, used >> 20, va_bytes >> 20, st.t.chunk_size() >> 20, s.maps, s.replaces, s.clears, s.imports, s.releases, s.failures, s.map_over_live, st.discarded, st.t.stale_bytes(), st.warmed.0, st.warmed.1 as f64 / 1e3
             ));
         }
     }
@@ -378,6 +415,30 @@ mod manager {
             if let Some(w) = self.worker.take() {
                 let _ = w.join();
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn standalone_import_size_respects_override_and_udmabuf_limit() {
+            let large = host_ram_kib("MemTotal:       25165824 kB\nMemFree: 6 kB");
+            let small = host_ram_kib("MemTotal:       16777216 kB\n");
+            assert_eq!(large, Some(LARGE_HOST_KIB));
+            let chunk = |override_mb, limit| standalone_chunk_bytes(override_mb, limit, large);
+            assert_eq!(chunk(None, Some("8192\n")), 256 * MIB);
+            assert_eq!(chunk(None, Some("64\n")), 64 * MIB);
+            assert_eq!(chunk(None, None), 32 * MIB);
+            assert_eq!(chunk(None, Some("0")), 32 * MIB);
+            assert_eq!(chunk(Some("512"), Some("128")), 128 * MIB);
+            assert_eq!(chunk(Some("32"), Some("8192")), 32 * MIB);
+            assert_eq!(chunk(Some("512"), None), 512 * MIB);
+            assert_eq!(chunk(Some("1025"), Some("8192")), 256 * MIB);
+            assert_eq!(standalone_chunk_bytes(None, Some("8192"), small), 32 * MIB);
+            assert_eq!(standalone_chunk_bytes(None, Some("8192"), None), 32 * MIB);
+            assert_eq!(standalone_chunk_bytes(Some("128"), Some("8192"), small), 128 * MIB);
         }
     }
 

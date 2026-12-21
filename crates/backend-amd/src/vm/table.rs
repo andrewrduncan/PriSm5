@@ -653,6 +653,31 @@ mod tests {
     }
 
     #[test]
+    fn larger_imports_coalesce_bos_without_changing_alias_or_retire_order() {
+        let base = 0x10_0000_0000;
+        let alias = 0x20_0000_0000;
+        let offsets = [0, 32 * MB, 64 * MB, 256 * MB - PAGE, 256 * MB];
+        for (chunk, expected_bos) in [(32 * MB, 5), (256 * MB, 2)] {
+            let (mut table, mut kernel) = (Table::new(chunk), FakeVm::default());
+            for (page, offset) in offsets.into_iter().enumerate() {
+                assert_eq!(table.mapped(&mut kernel, base + page as u64 * PAGE, PAGE,
+                    Some((D, offset)), &TicketSet::EMPTY), 0);
+            }
+            assert_eq!(table.mapped(&mut kernel, alias, PAGE, Some((D, offsets[2])), &TicketSet::EMPTY), 0);
+            assert_eq!(table.live_bos(&[(base, 5 * PAGE), (alias, PAGE)]).unwrap().len(), expected_bos);
+            assert_eq!(table.expect_page(base + 2 * PAGE), table.expect_page(alias));
+            let use_through = ts(1, 7);
+            table.unmapping(base, 5 * PAGE, &use_through);
+            assert_eq!(table.retire(&mut kernel, &ts(1, 6)), 0);
+            assert_eq!(kernel.bos.len(), expected_bos);
+            assert!(table.retire(&mut kernel, &use_through) > 0);
+            assert_eq!(kernel.bos.len(), 1);
+            assert!(table.gpu_live(alias, PAGE));
+            agree(&table, &kernel);
+        }
+    }
+
+    #[test]
     fn live_bos_selects_physical_chunks_and_rejects_non_live_bytes() {
         let (mut t, mut k) = (Table::new(4 * PAGE), FakeVm::default());
         let now = TicketSet::EMPTY;

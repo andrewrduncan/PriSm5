@@ -310,7 +310,7 @@ fn refused_before(title: &str) -> Option<String> {
     })
 }
 
-fn open() -> Result<NativeBackend, String> {
+fn open(standalone: bool) -> Result<NativeBackend, String> {
     if !crate::sections::on() {
         return Err("sections are off (guest memory is not file-backed)".into());
     }
@@ -331,7 +331,9 @@ fn open() -> Result<NativeBackend, String> {
         return Err("the Vulkan device has no DRM render node".into());
     }
     let minor = drm.render_minor;
-    NativeBackend::open(minor, Arc::new(crate::native_vm::Sections), (crate::mem::GUEST_BASE, crate::mem::GUEST_END), Arc::new(Host)).map_err(|e| format!("renderD{minor}: {e}"))
+    let open = if standalone { NativeBackend::open_standalone } else { NativeBackend::open };
+    open(minor, Arc::new(crate::native_vm::Sections), (crate::mem::GUEST_BASE, crate::mem::GUEST_END), Arc::new(Host))
+        .map_err(|e| format!("renderD{minor}: {e}"))
 }
 
 /// Selects the process's backend (after the Vulkan device exists, before the title's GPU work).
@@ -359,7 +361,7 @@ pub fn select(request: Option<&str>) {
             return;
         }
     }
-    let backend = match open() {
+    let backend = match open(stages.is_none()) {
         Ok(b) => b,
         Err(e) if want == "auto" => {
             crate::info!("DS_BACKEND=auto: Vulkan (native backend unavailable: {e})");

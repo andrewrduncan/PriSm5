@@ -351,15 +351,21 @@ impl NativeBackend {
     /// `guest` (start, end). Fails with the reason when this host cannot run it: not an admitted
     /// gfx level, no ACO bridge, the bridge's self-test, the VM reservation.
     pub fn open(render_minor: i64, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>) -> Result<NativeBackend, String> {
-        Self::open_on_device(Device::open(render_minor)?, files, guest, host)
+        Self::open_on_device(Device::open(render_minor)?, files, guest, host, false)
+    }
+
+    /// Standalone guest work on the current render node while the presenter
+    /// still supplies the device during backend separation.
+    pub fn open_standalone(render_minor: i64, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>) -> Result<Self, String> {
+        Self::open_on_device(Device::open(render_minor)?, files, guest, host, true)
     }
 
     /// Starts the standalone backend on a DRM client owned by native.
     pub fn open_owned(render_minor: i64, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>) -> Result<NativeBackend, String> {
-        Self::open_on_device(Device::open_owned(render_minor)?, files, guest, host)
+        Self::open_on_device(Device::open_owned(render_minor)?, files, guest, host, true)
     }
 
-    fn open_on_device(dev: Device, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>) -> Result<NativeBackend, String> {
+    fn open_on_device(dev: Device, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>, standalone: bool) -> Result<NativeBackend, String> {
         let dev = Arc::new(dev);
         let gfx = dev.info.gfx.filter(|g| g.admitted()).ok_or_else(|| format!("host gfx level {:?} is not admitted", dev.info.gfx))?;
         if !matches!(gfx, GfxLevel::Gfx11 | GfxLevel::Gfx11_5 | GfxLevel::Gfx12) {
@@ -367,7 +373,11 @@ impl NativeBackend {
         }
         let bridge = aco::bridge().map_err(|e| format!("ACO bridge: {e}"))?;
         bridge.self_test(gfx).map_err(|e| format!("ACO bridge self-test: {e}"))?;
-        let vm = Arc::new(VmManager::new(dev.clone(), files, guest)?);
+        let vm = Arc::new(if standalone {
+            VmManager::new_standalone(dev.clone(), files, guest)?
+        } else {
+            VmManager::new(dev.clone(), files, guest)?
+        });
         let rings = dev.info.compute_rings.max(1);
         let mut engines = vec![Engine::Gfx];
         engines.extend((0..COMPUTE_LANES as u32).map(|i| Engine::Compute { ring: i % rings }));
