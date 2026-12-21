@@ -5879,6 +5879,8 @@ unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedN
         ranges.push(super::vk::image_export::ExternalRange::colour(img.image, key.levels, key.layers));
         colors.push(NativeColourExport { generation: backing.id, backing, vk_format: hal::vulkan::format(key.format), extent: [key.width, key.height, 1], mips: key.levels, layers: key.layers, key, span });
     }
+    let mut older_overlap_count = 0;
+    let mut older_overlap = None;
     let mut sampled_backings = Vec::new();
     let mut sampled_views = Vec::new();
     let mut sampled = Vec::new();
@@ -5904,16 +5906,28 @@ unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedN
         if dropped(&sample.key) != 0 { return Err("sample dropped"); }
         if colors.iter().any(|target| overlaps(target.key.base, target.span)) { return Err("sample target guest overlap"); }
         if let Some(other) = im.map.values().find(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.span.max(i.bytes))) {
-            // Record only the first few conflicts: guest and host allocation sizes can differ.
-            static NOTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
-                crate::info!("image export: sample overlap: target {:#x} span {:#x}; sample {:#x} {:?} {}x{}x{} mips {} guest span {:#x} cache span {:#x} host bytes {:#x} write gen {} stencil {:?}; other {:#x} {:?} {}x{}x{} mips {} guest span {:#x} host bytes {:#x} write gen {} overwritten {}",
-                    colors.first().map_or(0, |t| t.key.base), colors.first().map_or(0, |t| t.span), sample.key.base, sample.key.format, sample.key.width, sample.key.height,
-                    sample.key.layers, sample.key.levels, sample_span, tex.span, tex.bytes, tex.write_gen, stencil,
-                    other.key.base, other.key.format, other.key.width, other.key.height, other.key.layers,
-                    other.key.levels, other.span, other.bytes, other.write_gen, other.overwritten);
+            // Storage generations do not order attachment writes. Refuse if either
+            // allocation has ever been bound as an attachment, or if the preceding
+            // batch has unfinished work. The held cache guard excludes live leases.
+            let storage_generation = |img: &Image| -> bool {
+                img.gpu_written && !img.overwritten && img.source.is_none() && img.write_gen != 0
+                    && img.mip_gens.iter().max() == Some(&img.write_gen)
+                    && img.gpu_parts.is_empty() && img.part_gens.is_empty() && img.block_gen == 0
+                    && !is_depth(img.key.format) && im.meta_now.get(&img.key).is_none()
+                    && !img.views.keys().any(|key| key.6 == 2)
+            };
+            if super::exec::completed_seq() < point { return Err("sample overlap has uncompleted batch"); }
+            if sample.depth.is_some() || sample.source.is_some() || !storage_generation(tex)
+                || im.lookup(&requested, false).map(|(key, _)| key) != Some(sample.key)
+                || im.map.values().any(|i| i.key != sample.key && overlaps(i.key.base, i.span.max(i.bytes))
+                    && (im.refreshing.contains_key(&i.key) || im.pending_clears.contains_key(&i.key)
+                        || i.gpu_written && (!storage_generation(i) || i.image == tex.image || i.write_gen >= tex.write_gen))) {
+                return Err("sample overlaps another GPU owned image");
             }
-            return Err("sample overlaps another GPU owned image");
+            older_overlap_count += 1;
+            if older_overlap.is_none() {
+                older_overlap = Some((sample.key, tex.write_gen, other.key, other.write_gen));
+            }
         }
         if crate::mem::repaged_since(sample.key.base, sample.key.base.saturating_add(sample_span), sample.repage) { return Err("sample remapped"); }
         match sample.source {
@@ -6181,6 +6195,14 @@ unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedN
         }
     };
     super::vk::image_export::note_export();
+    if let Some((key, generation, other, other_generation)) = older_overlap {
+        static ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let previous = ADMISSIONS.fetch_add(older_overlap_count, Ordering::Relaxed);
+        let total = previous + older_overlap_count;
+        if previous == 0 || total.ilog2() != previous.ilog2() {
+            crate::info!("image export: sample beside an older overlap: total {total}, sample {key:?} generation {generation}, other {other:?} generation {other_generation}");
+        }
+    }
     Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, cache, repage, finished: false }) })
 }
 
@@ -15778,6 +15800,67 @@ mod export_lease_tests {
             assert_eq!(bytes.len(), width as usize * height as usize * 2);
             assert!(bytes.chunks_exact(2).all(|pixel| pixel == [255, 0]));
         }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn overlapping_storage_sample_ownership() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let mut array = Tsharp::decode(&[0x038c4f00, 0x44700000, 0x001dc035, 0xd1b00fac, 0x47, 0x00700000, 0, 0]);
+        array.base = base;
+        let mut sample_tex = Tsharp::decode(&[0x038d0d00, 0xc0e00000, 0x00164027, 0x91b0022c, 0, 0x00700000, 0, 0]);
+        sample_tex.base = base + 0xbe0000;
+        let span = guest_size(&array).unwrap().next_multiple_of(crate::mem::PAGE);
+        assert_eq!(span, 0x1200000);
+        assert_eq!(guest_size(&sample_tex).unwrap().next_multiple_of(crate::mem::PAGE), 0x10000);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "overlapping storage sample test").unwrap();
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+        let array_key = Images::key_of(&array).unwrap();
+        let sample_key = Images::key_of(&sample_tex).unwrap();
+        let write_storage = |tex: &Tsharp, dim: hal::ViewDim, layers: u32, color: [f32; 4]| {
+            with(|im| {
+                let (_, image, _) = im.view_full(tex, true, 0, Some(dim), None).unwrap();
+                im.reap(0, 0);
+                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers };
+                im.one_shot(|cmd| {
+                    let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float(color), &[range]);
+                    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                });
+                let img = &im.map[&Images::key_of(tex).unwrap()];
+                assert!(img.gpu_written && img.source.is_none());
+                assert_eq!(img.mip_gens, [img.write_gen]);
+                img.write_gen
+            })
+        };
+        let first = write_storage(&array, hal::ViewDim::D2Array, 72, [0.0, 1.0, 0.0, 0.0]);
+        let second = write_storage(&sample_tex, hal::ViewDim::D2, 1, [1.0, 0.0, 0.0, 0.0]);
+        assert!(second > first);
+        with(|im| {
+            assert_ne!(im.map[&array_key].image, im.map[&sample_key].image);
+            assert!(im.map[&array_key].gpu_written && !im.map[&array_key].overwritten);
+            assert_eq!(im.map[&array_key].span, span);
+        });
+        let sample = prepare_native_sample(&sample_tex, None).unwrap();
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
+        assert_eq!(lease.sampled_backings.len(), 1);
+        assert_eq!(lease.sampled_backings[0].id, sample.id);
+        unsafe { lease.cancel() }.unwrap();
+        with(|im| { merge_clear(&mut im.pending_clears, array_key, 0x1234, Some(0), 0); });
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
+        with(|im| { im.pending_clears.remove(&array_key); });
+        let third = write_storage(&array, hal::ViewDim::D2Array, 72, [0.0, 0.0, 1.0, 0.0]);
+        assert!(third > second);
+        let sample = prepare_native_sample(&sample_tex, None).unwrap();
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
+        let (_, bytes) = with(|im| im.diagnostic_read(sample_key, 0, 0, true, false)).unwrap();
+        assert_eq!(bytes.len(), 160 * 90 * 2);
+        assert!(bytes.chunks_exact(2).all(|pixel| pixel == [255, 0]));
     }
 
     #[test]
