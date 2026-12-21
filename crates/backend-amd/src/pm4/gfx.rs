@@ -144,3 +144,147 @@ pub fn attr_ring_descriptor(va: u64, size: u32) -> [u32; 4] {
     let dst_sel = 4 | (5 << 3) | (6 << 6) | (7 << 9);
     [va as u32, ((va >> 32) as u32 & 0xffff) | (3 << 30), size, dst_sel | (FORMAT_32_32_32_32_FLOAT << 12) | (2 << 21)]
 }
+
+/// Exact stock gfx1201 graphics preamble (RADV 26.3.1, unchained IB dump).
+/// The GFX12 attribute, position and primitive rings occupy one 11 MiB BO.
+/// The per-context table lives in the same executable window as the shaders.
+pub const GFX12_ATTR_RING_BYTES: u64 = 0x580000;
+pub const GFX12_POS_RING_BYTES: u64 = 0x400000;
+pub const GFX12_RING_BYTES: u64 = 11 << 20;
+
+pub fn preamble_gfx12(ib: &mut Ib, code_va: u64, table_va: u64, ring_va: u64) {
+    assert_eq!(ring_va & 0xffff, 0);
+    let code_hi = (code_va >> 40) as u32 & 0xff;
+    let table_lo = table_va as u32;
+    let table_hi = (table_va >> 32) as u32;
+    let attr_base = (ring_va >> 16) as u32;
+    let pos_base = ((ring_va + GFX12_ATTR_RING_BYTES) >> 16) as u32;
+    let prim_base = ((ring_va + GFX12_ATTR_RING_BYTES + GFX12_POS_RING_BYTES) >> 16) as u32;
+
+    // CONTEXT_CONTROL
+    ib.w.extend_from_slice(&[
+        0xc0012800, 0x80000000, 0x80000000,
+    ]);
+    // SET_SH_REG_PAIRS SPI_SHADER_PGM_RSRC3_PS, SPI_SHADER_REQ_CTRL_PS, SPI_SHADER_USER_ACCUM_PS_0, SPI_SHADER_USER_ACCUM_PS_1 …
+    ib.w.extend_from_slice(&[
+        0xc025ba04, 0x00000006, 0x0000ffff, 0x00000030, 0x00000007, 0x00000032, 0x00000000, 0x00000033,
+        0x00000000, 0x00000034, 0x00000000, 0x00000035, 0x00000000, 0x00000086, code_hi, 0x00000087,
+        0xfffffdfd, 0x000000b2, 0x00000000, 0x000000b3, 0x00000000, 0x000000b4, 0x00000000, 0x000000b5,
+        0x00000000, 0x00000106, code_hi, 0x00000107, 0xffffffff, 0x00000132, 0x00000000, 0x00000133,
+        0x00000000, 0x00000134, 0x00000000, 0x00000135, 0x00000000, 0x00000009, code_hi,
+    ]);
+    // SET_CONTEXT_REG_PAIRS DB_GL1_INTERFACE_CONTROL, DB_MEM_TEMPORAL, DB_VIEWPORT_CONTROL, DB_SPI_VRS_CENTER_LOCATION …
+    ib.w.extend_from_slice(&[
+        0xc06bb804, 0x00000010, 0x00000000, 0x00000012, 0x00000924, 0x00000019, 0x00000000, 0x0000001a,
+        0x00000000, 0x00000020, 0x00000000, 0x00000021, 0x00000000, 0x00000023, 0x00000101, 0x0000003e,
+        0x00000000, 0x0000003f, 0x00000015, 0x00000060, 0x00000000, 0x00000061, 0xffffffff, 0x00000081,
+        0x00000000, 0x00000090, 0x00000000, 0x00000091, 0xffffffff, 0x000000d6, 0x00000000, 0x000000d7,
+        0x00000000, 0x000000f8, 0x00000000, 0x00000104, 0x00800004, 0x000001b9, 0x00000004, 0x000001d4,
+        0x000000ff, 0x000001f5, 0x00000000, 0x000001f6, 0x00000000, 0x000001f7, 0x00000000, 0x000001f8,
+        0x00000000, 0x00000208, 0x00000000, 0x00000209, 0x00000000, 0x0000020a, 0x00000000, 0x0000020c,
+        0x00000041, 0x0000020f, 0x00000000, 0x00000210, 0x00000002, 0x00000286, 0x42800000, 0x00000287,
+        0x00000000, 0x00000294, 0x00000000, 0x0000029c, 0x00000000, 0x000002a0, 0x00000000, 0x000002a7,
+        0x00000000, 0x000002a8, 0x00000000, 0x000002af, 0x00000000, 0x000002d4, 0xd8808080, 0x000002e6,
+        0x00000000, 0x000002f0, 0x00000000, 0x00000310, 0x00000800, 0x00000312, 0x01ff00fe, 0x00000313,
+        0x00800000, 0x00000314, 0x00000040, 0x00000316, 0x00000001, 0x000003c0, 0x00000024, 0x000003c1,
+        0x00000024, 0x000003c2, 0x00000024, 0x000003c3, 0x00000024, 0x000003c4, 0x00000024, 0x000003c5,
+        0x00000024, 0x000003c6, 0x00000024, 0x000003c7, 0x00000024,
+    ]);
+    // SET_UCONFIG_REG_PAIRS GE_MIN_VTX_INDX, GE_INDX_OFFSET, GE_MULTI_PRIM_IB_RESET_EN, GE_GS_THROTTLE …
+    ib.w.extend_from_slice(&[
+        0xc017be04, 0x00000249, 0x00000000, 0x0000024a, 0x00000000, 0x0000024b, 0x00000004, 0x00000254,
+        0x7f9a80e1, 0x00000259, 0xffffffff, 0x0000025a, 0x00000000, 0x0000025f, 0x00000000, 0x00000260,
+        0x00000000, 0x0000026d, 0x00000000, 0x00000263, 0x00000000, 0x00000280, 0x00000000, 0x00000281,
+        0x00000000,
+    ]);
+    // SET_CONTEXT_REG_PAIRS PA_SU_PRIM_FILTER_CNTL
+    ib.w.extend_from_slice(&[
+        0xc001b804, 0x0000020b, 0x00000000,
+    ]);
+    // SET_UCONFIG_REG_PAIRS SPI_GRP_LAUNCH_GUARANTEE_ENABLE, SPI_GRP_LAUNCH_GUARANTEE_CTRL
+    ib.w.extend_from_slice(&[
+        0xc003be04, 0x0000044a, 0x00008a4d, 0x0000044b, 0x00401123,
+    ]);
+    // EVENT_WRITE
+    ib.w.extend_from_slice(&[
+        0xc0024600, 0x00000138, 0x07fffc00, 0x00000000,
+    ]);
+    // SET_CONTEXT_REG_PAIRS PA_CL_UCP_0_X, PA_CL_UCP_0_Y, PA_CL_UCP_0_Z, PA_CL_UCP_0_W …
+    ib.w.extend_from_slice(&[
+        0xc053b804, 0x000000b4, 0x00000000, 0x000000b5, 0x3f800000, 0x000000b6, 0x00000000, 0x000000b7,
+        0x3f800000, 0x000000b8, 0x00000000, 0x000000b9, 0x3f800000, 0x000000ba, 0x00000000, 0x000000bb,
+        0x3f800000, 0x000000bc, 0x00000000, 0x000000bd, 0x3f800000, 0x000000be, 0x00000000, 0x000000bf,
+        0x3f800000, 0x000000c0, 0x00000000, 0x000000c1, 0x3f800000, 0x000000c2, 0x00000000, 0x000000c3,
+        0x3f800000, 0x000000c4, 0x00000000, 0x000000c5, 0x3f800000, 0x000000c6, 0x00000000, 0x000000c7,
+        0x3f800000, 0x000000c8, 0x00000000, 0x000000c9, 0x3f800000, 0x000000ca, 0x00000000, 0x000000cb,
+        0x3f800000, 0x000000cc, 0x00000000, 0x000000cd, 0x3f800000, 0x000000ce, 0x00000000, 0x000000cf,
+        0x3f800000, 0x000000d0, 0x00000000, 0x000000d1, 0x3f800000, 0x000000d2, 0x00000000, 0x000000d3,
+        0x3f800000, 0x0000008c, 0xaaaaaaaa, 0x0000020e, 0x00000078, 0x00000280, 0x00080008, 0x00000281,
+        0xffff0000, 0x0000020c, 0x00000041, 0x00000191, 0x0000086b, 0x000002f9, 0x0000002d, 0x00000205,
+        0x0000043f, 0x0000020a, 0x3f800000, 0x00000000, 0x00000000,
+    ]);
+    // SET_UCONFIG_REG_PAIRS TA_CS_BC_BASE_ADDR, TA_CS_BC_BASE_ADDR_HI
+    ib.w.extend_from_slice(&[
+        0xc003be04, 0x00000380, 0x00000000, 0x00000381, 0x00000000,
+    ]);
+    // SET_SH_REG_PAIRS COMPUTE_PERFCOUNT_ENABLE, COMPUTE_PGM_HI, COMPUTE_DISPATCH_PKT_ADDR_LO, COMPUTE_DISPATCH_PKT_ADDR_HI …
+    ib.w.extend_from_slice(&[
+        0xc029ba04, 0x0000020b, 0x00000000, 0x0000020d, code_hi, 0x0000020e, 0x00000000, 0x0000020f,
+        0x00000000, 0x00000216, 0xffffffff, 0x00000217, 0xffffffff, 0x00000219, 0xffffffff, 0x0000021a,
+        0xffffffff, 0x00000223, 0x00000000, 0x00000224, 0x00000000, 0x00000225, 0x00000000, 0x00000226,
+        0x00000000, 0x00000227, 0x00000000, 0x0000022b, 0x00000000, 0x0000022c, 0x00000000, 0x0000022d,
+        0x00000000, 0x0000022e, 0x00000000, 0x0000027d, 0x00000000, 0x00000204, 0x00000000, 0x00000205,
+        0x00000000, 0x00000206, 0x00000000,
+    ]);
+    // SET_SH_REG_INDEX COMPUTE_DISPATCH_INTERLEAVE
+    ib.w.extend_from_slice(&[
+        0xc0019b00, 0x2000022f, 0x00000040,
+    ]);
+    // RELEASE_MEM
+    ib.w.extend_from_slice(&[
+        0xc0064900, 0x80000528, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    ]);
+    // ACQUIRE_MEM
+    ib.w.extend_from_slice(&[
+        0xc0065800, 0x00022800, 0xffffffff, 0x01ffffff, 0x00000000, 0x00000000, 0x80000000, 0x00000000,
+    ]);
+    // SET_UCONFIG_REG SPI_GS_THROTTLE_CNTL1, SPI_GS_THROTTLE_CNTL2, SPI_ATTRIBUTE_RING_BASE, SPI_ATTRIBUTE_RING_SIZE
+    ib.w.extend_from_slice(&[
+        0xc0047900, 0x00000444, 0x12355123, 0x0001544d, attr_base, 0x00020015,
+    ]);
+    // SET_UCONFIG_REG GE_POS_RING_BASE, GE_POS_RING_SIZE, GE_PRIM_RING_BASE, GE_PRIM_RING_SIZE
+    ib.w.extend_from_slice(&[
+        0xc0047900, 0x00000268, pos_base, 0x00002000, prim_base, 0x0c6e07fe,
+    ]);
+    // UPDATE_DB_SUMMARIZER_TIMEOUT
+    ib.w.extend_from_slice(&[
+        0xc000ef00, 0x00000000,
+    ]);
+    // SET_SH_REG SPI_SHADER_USER_DATA_PS_0, SPI_SHADER_USER_DATA_PS_1
+    ib.w.extend_from_slice(&[
+        0xc0027600, 0x0000000c, table_lo, table_hi,
+    ]);
+    // SET_SH_REG SPI_SHADER_PGM_LO_HS, SPI_SHADER_PGM_HI_HS
+    ib.w.extend_from_slice(&[
+        0xc0027600, 0x00000104, table_lo, table_hi,
+    ]);
+    // SET_SH_REG SPI_SHADER_PGM_LO_GS, SPI_SHADER_PGM_HI_GS
+    ib.w.extend_from_slice(&[
+        0xc0027600, 0x00000084, table_lo, table_hi,
+    ]);
+    // EVENT_WRITE
+    ib.w.extend_from_slice(&[
+        0xc0004600, 0x00000019,
+    ]);
+    // ACQUIRE_MEM
+    ib.w.extend_from_slice(&[
+        0xc0065800, 0x80000000, 0xffffffff, 0x00ffffff, 0x00000000, 0x00000000, 0x0000000a, 0x0000c181,
+    ]);
+}
+
+/// Exact stock GFX12 colour flush and acquire after a draw. Completion is
+/// signalled by the caller's subsequent release to its label.
+pub fn flush_cb_gfx12(ib: &mut Ib) {
+    ib.w.extend_from_slice(&[0xc0064900, 0x8040052d, 0, 0, 0, 0, 0, 0]);
+    ib.w.extend_from_slice(&[0xc0065800, 0x00022800, 0xffffffff, 0x01ffffff, 0, 0, 0x80000000, 0]);
+}
