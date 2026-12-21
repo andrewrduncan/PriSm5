@@ -54,7 +54,7 @@ struct Census {
     code: HashMap<u64, std::sync::Arc<Vec<u32>>>,
     /// (stage, code address, rsrc1, rsrc2, wave) -> the plan's resources (kind, dword
     /// provenance), colour-only replacement proof, or why the plan was refused.
-    resources: HashMap<(u8, u64, u32, u32, u8), Result<(std::sync::Arc<Vec<(ResKind, Vec<Prov>)>>, bool, bool), String>>,
+    resources: HashMap<(u8, u64, u32, u32, u8), Result<(std::sync::Arc<Vec<(ResKind, Vec<Prov>)>>, bool, bool, std::sync::Arc<String>), String>>,
     /// Pixel programs (by `programs` key) admitted through the host image table (replace mode).
     host_tables: std::collections::HashSet<(u8, u64, u32, u32, u64)>,
     new_this_flip: u32,
@@ -126,7 +126,7 @@ impl Census {
         };
         let user: Vec<u32> = (0..32).map(|i| sh(user_at + i)).collect();
         let launch = GraphicsLaunch { code_base, rsrc1, rsrc2, wave, host: NativeGfx::Gfx11, stage };
-        let (resources, color_only, host_ok) = self
+        let (resources, color_only, host_ok, host_why) = self
             .resources
             .entry((stage as u8, code_base, rsrc1, rsrc2, wave))
             .or_insert_with(|| {
@@ -146,7 +146,18 @@ impl Census {
                     ResKind::Image | ResKind::Sampler => !resource.written && !resource.runtime && !resource.picked,
                     _ => false,
                 });
-                Ok((std::sync::Arc::new(resources.iter().map(|r| (r.kind, r.dwords.clone())).collect()), color_only, host_ok))
+                // Why the host table route is closed (NATIVE 01:34Z), for the skip log.
+                let host_why = if !no_stores { "stores".to_string() } else {
+                    resources.iter().enumerate().find_map(|(i, r)| {
+                        let bad = match r.kind {
+                            ResKind::Buffer => !fixed(r),
+                            ResKind::Image | ResKind::Sampler => r.written || r.runtime || r.picked,
+                            _ => true,
+                        };
+                        bad.then(|| format!("resource {i} {:?}: written {} runtime {} picked {} dwords {:?}", r.kind, r.written, r.runtime, r.picked, r.dwords))
+                    }).unwrap_or_default()
+                };
+                Ok((std::sync::Arc::new(resources.iter().map(|r| (r.kind, r.dwords.clone())).collect()), color_only, host_ok, std::sync::Arc::new(host_why)))
             })
             .clone()?;
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
@@ -177,7 +188,17 @@ impl Census {
         // Replace mode: a pixel program refused for its images' host layout, with read-only
         // fixed descriptors and no scratch (one PS system SGPR, the primitive mask), takes the
         // host image table instead.
-        if replace() && matches!(stage, GraphicsStage::Pixel) && host_ok && rsrc2 & 1 == 0 && v.as_deref().is_some_and(|e| e.contains("host image layout") || e.contains("unsupported image instruction")) {
+        let host_candidate = replace() && matches!(stage, GraphicsStage::Pixel) && v.as_deref().is_some_and(|e| e.contains("host image layout") || e.contains("unsupported image instruction"));
+        if host_candidate && !(host_ok && rsrc2 & 1 == 0) {
+            let why = if !host_ok { format!("host table skipped: {host_why}") } else { "host table skipped: scratch (RSRC2.SCRATCH_EN)".into() };
+            crate::info!("native gfx replace: PS {code_base:#x} (rsrc1 {rsrc1:#x} rsrc2 {rsrc2:#x} wave{wave}, {} words): {} ; {why}", words.len(), v.as_deref().unwrap_or(""));
+            if let Ok(dir) = std::env::var("DS_NATIVE_GFX_DUMP") {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(format!("{dir}/ps-{code_base:x}.bin"), words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+            }
+            v = Some(format!("{} ({why})", v.unwrap_or_default()));
+        }
+        if host_candidate && host_ok && rsrc2 & 1 == 0 {
             let resolved = resources.iter().enumerate().all(|(i, r)| match r.0 {
                 ResKind::Image => images[i].is_some(),
                 ResKind::Sampler => samplers[i].is_some(),
@@ -193,9 +214,10 @@ impl Census {
                     self.host_tables.insert(key);
                 }
                 Err(e) => {
-                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
-                        crate::info!("native gfx replace: host table refused PS {code_base:#x}: {}", e.0);
+                    crate::info!("native gfx replace: host table refused PS {code_base:#x} (rsrc1 {rsrc1:#x} rsrc2 {rsrc2:#x} wave{wave}, {} words): {}", words.len(), e.0);
+                    if let Ok(dir) = std::env::var("DS_NATIVE_GFX_DUMP") {
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = std::fs::write(format!("{dir}/ps-{code_base:x}.bin"), words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
                     }
                     v = Some(format!("{} (host table: {})", v.unwrap_or_default(), e.0));
                 }
