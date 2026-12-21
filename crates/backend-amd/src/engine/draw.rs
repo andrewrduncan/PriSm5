@@ -188,7 +188,10 @@ impl NativeBackend {
                 .collect();
             let extents = texture_extents(&images).map_err(|(i, why)| format!("T# {i} extent: {why} (hang guard)"))?;
             if let Some((a, n)) = outside_vm(&extents, |a, n| self.queues.vm().gpu_live(a, n)) {
-                return Err(format!("T# {a:#x}+{n:#x} is outside the live GPU VM (hang guard)"));
+                // (The words let MEM check the extent decode; the skip table strips hex words.)
+                let words = extents.iter().position(|e| *e == (a, n)).and_then(|k| images.iter().flatten().nth(k));
+                let words = words.map_or(String::new(), |w| w.iter().map(|w| format!(" {w:#010x}")).collect());
+                return Err(format!("T# {a:#x}+{n:#x} is outside the live GPU VM (hang guard):{words}"));
             }
         }
         let store_stage = match stage {
