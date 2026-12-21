@@ -1223,9 +1223,12 @@ mod tests {
         static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let native = Fake::leak("native", BackendKind::Native, &EVENTS, |_| false);
         let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
-        assert!(!native.uses_vulkan_guest_work());
-        assert!(vulkan.uses_vulkan_guest_work());
-        assert!(Composite::new(native, vulkan, Stages::Compute).uses_vulkan_guest_work());
+        let composite = Composite::new(native, vulkan, Stages::Compute);
+        use crate::gpu::particles::should_scan;
+        assert!(!should_scan(native, true));
+        assert!(should_scan(vulkan, true));
+        assert!(should_scan(&composite, true));
+        assert!(!should_scan(vulkan, false));
     }
 
     #[test]

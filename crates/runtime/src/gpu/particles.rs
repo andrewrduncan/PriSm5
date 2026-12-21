@@ -42,12 +42,15 @@ static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Reads the bundles to classify the Vulkan translator's pipelines. The native
 /// backend receives its particle dispatches through the ordinary guest work list.
 pub fn start(src: dsconfig::zar::Source) {
-    // (Demon's Souls' cooked particle shader bundles: another game has none at that path.)
-    use gpu_backend::Backend as _;
-    if !crate::game::is_demons_souls() || !super::backend::on_backend!(b => b.uses_vulkan_guest_work()) {
-        return;
+    let demons_souls = crate::game::is_demons_souls();
+    if super::backend::on_backend!(b => should_scan(b, demons_souls)) {
+        let _ = crate::thread::spawn_host("particle-scan", 1 << 20, Box::new(move || scan(&src)));
     }
-    let _ = crate::thread::spawn_host("particle-scan", 1 << 20, Box::new(move || scan(&src)));
+}
+
+pub(super) fn should_scan(backend: &dyn gpu_backend::Backend, demons_souls: bool) -> bool {
+    // The cooked shader bundles at these paths belong to Demon's Souls.
+    demons_souls && backend.uses_vulkan_guest_work()
 }
 
 fn scan(src: &dsconfig::zar::Source) {
