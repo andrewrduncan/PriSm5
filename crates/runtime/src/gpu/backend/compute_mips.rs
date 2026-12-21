@@ -103,7 +103,7 @@ pub(super) fn submit(
         || !sources.descriptor_sources_match(|address| native::read_mapped_word(&mapping, address)) {
         return Err("R32 program, descriptors or raw backing changed before reservation".into());
     }
-    let binding = images::prepare_r32_compute_mip_binding(&Tsharp::decode(&read.descriptor), &Tsharp::decode(&write.descriptor), &mapping)?;
+    let binding = images::prepare_compute_mip_binding(&Tsharp::decode(&read.descriptor), &Tsharp::decode(&write.descriptor), &mapping)?;
     let image_aliases = mapping.physical_aliases(&[(binding.key.base, binding.guest_span)]).ok_or("R32 image backing unproved")?;
     let reserved = binding.reserve(&mapping, sources.raw_reads())?;
     let binding = &reserved.binding;

@@ -129,12 +129,17 @@ impl PreparedHostComputeDispatch<'_> {
     }
 }
 
-fn plain_r32_mip(qualified: QualifiedRadvSampledLayout, written: bool) -> Option<RadvSampledLayout> {
+fn plain_float_mip(qualified: QualifiedRadvSampledLayout, written: bool) -> Option<RadvSampledLayout> {
     let QualifiedRadvSampledLayout::Gfx11 {
         layout, dimension: RadvSampledDimension::D2, tiling: Gfx11SampledTiling::Optimal64KiB,
     } = qualified else { return None };
-    (layout.format == HostImageFormat::R32Float && layout.levels > 1 && layout.level_count == 1
-        && (!written || layout.dst_sel == 0x204)).then_some(layout)
+    let identity = match layout.format {
+        HostImageFormat::R32Float => 0x204,
+        HostImageFormat::Rg32Float => 0x22c,
+        HostImageFormat::Rgba16Float => 0xfac,
+        _ => return None,
+    };
+    (layout.levels > 1 && layout.level_count == 1 && (!written || layout.dst_sel == identity)).then_some(layout)
 }
 
 // prepare_compute_host_images has proved every MIMG resource and annotated
@@ -287,7 +292,7 @@ impl NativeBackend {
     }
 
     /// Prepare a direct dispatch with a proved sampled and writable single
-    /// mip of the same GFX11.5 R32_FLOAT backing. The legacy synchronous
+    /// mip of the same GFX11.5 float backing. The legacy synchronous
     /// image path retains its separate writable admission.
     pub fn prepare_host_compute_dispatch(
         &self, q: QueueId, program: &HostComputeProgram, mut dispatch: Dispatch, images: &[HostComputeImage<'_>],
@@ -303,9 +308,9 @@ impl NativeBackend {
         {
             return Err("queued R32 compute views lack one actual GFX11.5 backing".into());
         }
-        let a_layout = plain_r32_mip(layouts[0], a.slot == *writer).ok_or("first queued R32 mip layout unproved")?;
-        let b_layout = plain_r32_mip(layouts[1], b.slot == *writer).ok_or("second queued R32 mip layout unproved")?;
-        if (a_layout.width, a_layout.height, a_layout.levels) != (b_layout.width, b_layout.height, b_layout.levels)
+        let a_layout = plain_float_mip(layouts[0], a.slot == *writer).ok_or("first queued float mip layout unproved")?;
+        let b_layout = plain_float_mip(layouts[1], b.slot == *writer).ok_or("second queued float mip layout unproved")?;
+        if (a_layout.format, a_layout.width, a_layout.height, a_layout.levels) != (b_layout.format, b_layout.width, b_layout.height, b_layout.levels)
             || a_layout.base_level == b_layout.base_level
         {
             return Err("queued R32 views do not select distinct mips of one image".into());
