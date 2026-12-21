@@ -116,7 +116,7 @@ fn direct_plan(stage: &StageIn, slots: usize) -> Result<Vec<usize>, String> {
     if !direct_memory_class(&code, resources) {
         return Err("GFX12 certificate program has memory access outside its direct descriptors".into());
     }
-    if code.iter().any(|inst| !fixed_float_mode_instruction(inst.base_name().unwrap_or(""), matches!(stage.launch.stage, GraphicsStage::Pixel))) {
+    if code.iter().any(|inst| !inst.base_name().is_some_and(|name| fixed_float_mode_instruction(name, matches!(stage.launch.stage, GraphicsStage::Pixel)))) {
         return Err("GFX12 certificate instruction requires a different FP mode".into());
     }
     let mut guard = DIRECT_PLANS.lock();
@@ -169,6 +169,7 @@ fn fixed_float_mode_instruction(name: &str, pixel: bool) -> bool {
     if matches!(name, "s_round_mode" | "s_denorm_mode" | "s_setreg_b32" | "s_setreg_imm32_b32") {
         return false;
     }
+    if pixel && name == "s_getreg_b32" { return false; }
     !pixel || name == "v_cvt_pkrtz_f16_f32" || (!name.contains("f16") && !name.contains("f64") && !name.contains("bf16"))
 }
 
@@ -1074,6 +1075,7 @@ mod tests {
         assert!(!fixed_float_mode_instruction("v_add_f64", true));
         assert!(fixed_float_mode_instruction("v_add_f64", false));
         assert!(!fixed_float_mode_instruction("s_setreg_b32", false));
+        assert!(!fixed_float_mode_instruction("s_getreg_b32", true));
     }
 
     #[test]
