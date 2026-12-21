@@ -202,7 +202,7 @@ impl NativeBackend {
                     self.table.lock().unwrap().stats[9] += 1;
                 }
                 None => {
-                    let image = self.shadow(words)?;
+                    let image = self.shadow(words, written)?;
                     table[slot] = image.descriptor();
                     keeps.push(Keep::Image(image, written));
                 }
@@ -245,7 +245,7 @@ impl NativeBackend {
 
     /// The shadow of the view `words`: checked against the guest's bytes once a flip and
     /// uploaded again only when they changed.
-    fn shadow(&self, words: [u32; 8]) -> Result<Arc<NativeImage>, String> {
+    fn shadow(&self, words: [u32; 8], written: bool) -> Result<Arc<NativeImage>, String> {
         let (generation, known, pool) = {
             let mut t = self.table.lock().unwrap();
             let generation = t.generation;
@@ -262,8 +262,10 @@ impl NativeBackend {
         // Native-owned memory never holds DCC data: native writes are uncompressed (every T#
         // conversion strips COMPRESSION_EN), so the guest's compression flags and metadata
         // address describe nothing; the shadow reads the plain texels.
+        // (Read-only views: shadowing written compressed views (render targets) costs a retile
+        // per write; those stay skipped until shadows are keyed by storage.)
         let mut plain = words;
-        if reenc::native_owned() {
+        if reenc::native_owned() && !written {
             plain[6] &= !0xfff0_0000;
             plain[7] = 0;
         }
