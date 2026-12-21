@@ -5565,6 +5565,65 @@ struct DepthLease {
     request: NativeDepthRequest,
 }
 
+/// The exact color attachment selected by ordinary target lookup before sealing
+/// translated work. The external allocation identity and full guest range must
+/// still match under the later export guard.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub struct PreparedNativeColourTarget {
+    key: ImageKey,
+    image: hal::Image,
+    id: u64,
+    span: u64,
+    repage: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedNativeColourTarget {
+    pub fn guest_range(&self) -> (u64, u64) { (self.key.base, self.span) }
+}
+
+/// Use the translated renderer's exact attachment selection and bookkeeping,
+/// before sealing the batch. Mapping exclusion at external release remains the
+/// caller's responsibility. This preparation performs no native write.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_colour_target(s: &Surface, guest_span: u64) -> Result<PreparedNativeColourTarget, &'static str> {
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    if !c.image_export || c.compute.is_some() || super::vk::image_export::active() { return Err("target export disabled or busy"); }
+    if guest_span == 0 || s.base.checked_add(guest_span).is_none() || s.mip != 0 || s.slice != 0
+        || s.ty3d || s.layers.max(1) != 1 || s.levels.max(1) != 1 || is_depth(s.format) { return Err("target subresource or span"); }
+    let repage = crate::mem::repage_seq();
+    with(|im| {
+        let target = im.target(s).map_err(|_| "target lookup")?;
+        let img = im.map.get(&target.key).ok_or("target key missing")?;
+        if target.image != img.image || s.format != img.key.format || target.format != img.key.format || img.key.layers != 1 || img.key.levels != 1 || img.key.ty3d || img.key.cube { return Err("target selected uncalibrated alias"); }
+        let id = img.mem.export_id().ok_or("target export id")?;
+        let span = guest_span.max(img.span).max(crate::mem::PAGE);
+        if crate::mem::repaged_since(target.key.base, target.key.base.checked_add(span).ok_or("target span overflow")?, repage) { return Err("target remapped during preparation"); }
+        Ok(PreparedNativeColourTarget { key: target.key, image: img.image, id, span, repage })
+    })
+}
+
+#[cfg(target_os = "linux")]
+enum NativeColourTargets<'a> {
+    Base(&'a [(u64, u64)]),
+    Exact(&'a [PreparedNativeColourTarget]),
+}
+
+#[cfg(target_os = "linux")]
+impl NativeColourTargets<'_> {
+    fn len(&self) -> usize {
+        match self { Self::Base(targets) => targets.len(), Self::Exact(targets) => targets.len() }
+    }
+    fn is_empty(&self) -> bool { self.len() == 0 }
+    fn get(&self, index: usize) -> (u64, u64, Option<PreparedNativeColourTarget>) {
+        match self {
+            Self::Base(targets) => (targets[index].0, targets[index].1, None),
+            Self::Exact(targets) => (targets[index].key.base, targets[index].span, Some(targets[index])),
+        }
+    }
+}
+
 /// A color attachment in a guarded native draw with zero or more color targets.
 #[cfg(target_os = "linux")]
 pub struct NativeColourExport {
@@ -5816,10 +5875,25 @@ pub unsafe fn export_draw_with_storage_queued_why(guest_va: u64, guest_span: u64
 
 #[cfg(target_os = "linux")]
 unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<Export, &'static str> {
-    let mut group = unsafe { export_draw_targets_inner(&[(guest_va, guest_span)], samples, storage_requests, depth_request, queued, true)? };
+    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Base(&[(guest_va, guest_span)]), samples, storage_requests, depth_request, queued, true)? };
+    Ok(single_colour_export(group))
+}
+
+/// Exact-key counterpart of the existing guarded single-color handoff. The
+/// returned legacy lease still supports explicit DCC admission.
+/// # Safety
+/// Same requirements as `export_draw`, for the prepared target and other ranges.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_exact_why(target: PreparedNativeColourTarget, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<Export, &'static str> {
+    let group = unsafe { export_draw_targets_inner(NativeColourTargets::Exact(&[target]), samples, storage_requests, depth_request, queued, true)? };
+    Ok(single_colour_export(group))
+}
+
+#[cfg(target_os = "linux")]
+fn single_colour_export(mut group: DrawTargetsExport) -> Export {
     let DrawTargetsData { mut colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, depth, storage, sampled, depth_lease, pending_release, ranges, cache, repage, finished } = group.data.take().unwrap();
     let NativeColourExport { backing, vk_format, extent, mips, layers, generation, key, span } = colors.pop().unwrap();
-    Ok(Export { backing, vk_format, extent, mips, layers, generation, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, key, span, repage, finished })
+    Export { backing, vk_format, extent, mips, layers, generation, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: None, pending_release, ranges, cache, key, span, repage, finished }
 }
 
 /// Lease all color and optional depth/stencil attachments plus the prepared images.
@@ -5831,11 +5905,19 @@ unsafe fn export_draw_inner(guest_va: u64, guest_span: u64, samples: &[PreparedN
 /// initially supports only non-DCC color targets.
 #[cfg(target_os = "linux")]
 pub unsafe fn export_draw_targets_why(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
-    unsafe { export_draw_targets_inner(targets, samples, storage_requests, depth_request, queued, false) }
+    unsafe { export_draw_targets_inner(NativeColourTargets::Base(targets), samples, storage_requests, depth_request, queued, false) }
+}
+
+/// Exact-key counterpart of `export_draw_targets_why`.
+/// # Safety
+/// Same routing and mapping requirements, including all prepared target ranges.
+#[cfg(target_os = "linux")]
+pub unsafe fn export_draw_targets_exact_why(targets: &[PreparedNativeColourTarget], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>) -> Result<DrawTargetsExport, &'static str> {
+    unsafe { export_draw_targets_inner(NativeColourTargets::Exact(targets), samples, storage_requests, depth_request, queued, false) }
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, legacy: bool) -> Result<DrawTargetsExport, &'static str> {
+unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, legacy: bool) -> Result<DrawTargetsExport, &'static str> {
     use std::sync::atomic::Ordering;
     use hal::Backend;
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
@@ -5858,15 +5940,25 @@ unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedN
     }
     let mut colors: Vec<NativeColourExport> = Vec::with_capacity(targets.len());
     let mut ranges = Vec::new();
-    for &(guest_va, guest_span) in targets {
-        let keys = im.by_base.get(&guest_va).ok_or("target base missing")?;
-        if keys.len() != 1 { return Err("target base ambiguous"); }
-        let key = keys[0];
+    for index in 0..targets.len() {
+        let (guest_va, guest_span, exact) = targets.get(index);
+        let key = if let Some(target) = exact {
+            target.key
+        } else {
+            let keys = im.by_base.get(&guest_va).ok_or("target base missing")?;
+            if keys.len() != 1 { return Err("target base ambiguous"); }
+            keys[0]
+        };
         if key.layers != 1 || key.levels != 1 || is_depth(key.format) || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
             return Err("target layer/mip or pending refresh/clear");
         }
         let img = im.map.get(&key).ok_or("target key missing")?;
         if !img.gpu_written || img.overwritten || img.mem.export_id().is_none() { return Err("target ownership or export id"); }
+        if let Some(target) = exact {
+            if im.by_base.get(&key.base).is_some_and(|keys| keys.iter().any(|sibling| *sibling != key && (im.refreshing.contains_key(sibling) || im.pending_clears.contains_key(sibling)))) { return Err("target sibling pending refresh/clear"); }
+            if img.image != target.image || img.mem.export_id() != Some(target.id)
+                || crate::mem::repaged_since(key.base, key.base.checked_add(target.span.max(img.span)).ok_or("target span overflow")?, target.repage) { return Err("prepared target backing or mapping changed"); }
+        }
         if !legacy && (guest_span == 0 || im.meta_now.get(&key).is_some_and(|&(meta, _)| meta != 0)) { return Err("target span missing or DCC group target"); }
         let backing = super::vk::image_export::backing(c, img.image, img.mem).ok_or("target backing export")?;
         // The legacy export may know only the first page. Group callers supply
@@ -15493,6 +15585,40 @@ mod export_lease_tests {
             assert_eq!(pair[0].2, pair[1].2);
             eprintln!("BC sampled allocation {}: {:08x?}, mip3 {:08x?}", pair[0].0, a, b);
         }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn exact_colour_target_survives_ambiguous_base() {
+        let base = prepare();
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let other = Surface { format: hal::Format::R32_SFLOAT, width: 64, height: 64, ..surface };
+        let other_key = with(|im| im.surface_image(&other)).unwrap();
+        let request = prepare_native_colour_target(&surface, 0x100000).unwrap();
+        assert_ne!(request.key, other_key);
+        assert_eq!(with(|im| im.by_base[&base].len()), 2);
+        assert!(unsafe { export_with_span(base, 0x100000) }.is_none());
+        let lease = unsafe { export_draw_exact_why(request, &[], &[], None, None) }.unwrap();
+        assert_eq!(lease.generation, request.id);
+        unsafe { lease.cancel() }.unwrap();
+        assert!(unsafe { export_draw_targets_exact_why(&[request, request], &[], &[], None, None) }.is_err());
+        with(|im| { merge_clear(&mut im.pending_clears, other_key, 0x1234, Some(0), 0); });
+        assert!(unsafe { export_draw_exact_why(request, &[], &[], None, None) }.is_err());
+        with(|im| { im.pending_clears.remove(&other_key); });
+        let group = unsafe { export_draw_targets_exact_why(&[request], &[], &[], None, None) }.unwrap();
+        assert_eq!(group.colors[0].generation, request.id);
+        unsafe { group.cancel() }.unwrap();
+        with(|im| {
+            let (retired, _, _) = im.drop_image(&request.key).unwrap();
+            super::super::exec::bury_images(vec![retired]);
+        });
+        let fresh = prepare_native_colour_target(&surface, 0x100000).unwrap();
+        assert_ne!(request.id, fresh.id);
+        assert!(unsafe { export_draw_exact_why(request, &[], &[], None, None) }.is_err());
+        let lease = unsafe { export_draw_exact_why(fresh, &[], &[], None, None) }.unwrap();
+        unsafe { lease.cancel() }.unwrap();
+        assert!(!super::super::vk::image_export::active());
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
