@@ -6200,6 +6200,25 @@ pub(crate) struct ReservedR32ComputeMip<'a> {
 }
 
 #[cfg(target_os = "linux")]
+impl<'a> ReservedR32ComputeMip<'a> {
+    pub(crate) fn into_piece(self, point: u64) -> Result<NativePieceLease<'a>, &'static str> {
+        if super::exec::next_seq().saturating_sub(1) != point || !super::exec::queued_image_handoff_ready(point) {
+            return Err("R32 compute Vulkan prefix is not ready");
+        }
+        let Self { binding, reservation, raw_aliases, cache, _mapping } = self;
+        let R32ComputeMipBinding { key, image, backing, guest_views, generation, repage, .. } = binding;
+        let data = NativePieceLeaseData {
+            draws: Vec::new(), ranges: vec![super::vk::image_export::ExternalRange::colour(image, key.levels, 1)],
+            raw_mapping_ranges: raw_aliases, written: Vec::new(),
+            compute_mip: Some(ComputeMipWrite { key, id: backing.id, generation, level: guest_views[1].base_level as usize }),
+            reservation: Some(reservation), mapping_registration: None, pending_release: None,
+            released: false, repage, finished: false,
+        };
+        Ok(NativePieceLease { data: Some(data), cache: Some(cache), _mapping, point })
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl R32ComputeMipBinding {
     /// The recorder must already have sealed earlier translated work and
     /// resolved pending writers. Raw reads include any code/table bytes the
@@ -8434,12 +8453,39 @@ struct NativePieceLeaseData {
     ranges: Vec<super::vk::image_export::ExternalRange>,
     raw_mapping_ranges: Vec<(u64, u64)>,
     written: Vec<ImageKey>,
+    compute_mip: Option<ComputeMipWrite>,
     reservation: Option<lease::Reservation>,
     mapping_registration: Option<lease::MappingRegistration>,
     pending_release: Option<super::vk::image_export::PendingRelease>,
     released: bool,
     repage: u64,
     finished: bool,
+}
+
+#[cfg(target_os = "linux")]
+struct ComputeMipWrite {
+    key: ImageKey,
+    id: u64,
+    generation: u64,
+    level: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl ComputeMipWrite {
+    fn publish(&self, im: &mut Images) -> Result<(), String> {
+        let image = im.map.get(&self.key).ok_or("R32 compute image missing at handback")?;
+        if image.mem.export_id() != Some(self.id) || image.write_gen != self.generation
+            || !gfx11_r32_float_mips_current(image) || self.level >= image.mip_gens.len() {
+            return Err("R32 compute mip ownership changed before handback".into());
+        }
+        let generation = im.write_seq.checked_add(1).ok_or("R32 compute write generation overflow")?;
+        mark_native_written(im, self.key, self.id, true)?;
+        im.write_seq = generation;
+        let image = im.map.get_mut(&self.key).unwrap();
+        image.write_gen = generation;
+        image.mip_gens[self.level] = generation;
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -8481,7 +8527,7 @@ pub(crate) fn prepare_native_piece_lease<'a>(
         collect_native_piece_locked(c, im, mapping, draws, point, repage)?;
     let reservation = lease::Reservation::new(footprint).ok_or("piece image reservation conflict")?;
     let data = NativePieceLeaseData { draws, ranges, raw_mapping_ranges, written, reservation: Some(reservation),
-        mapping_registration: None, pending_release: None, released: false, repage, finished: false };
+        compute_mip: None, mapping_registration: None, pending_release: None, released: false, repage, finished: false };
     Ok(NativePieceLease { data: Some(data), cache: Some(cache), _mapping: mapping, point })
 }
 
@@ -8531,15 +8577,23 @@ impl NativePieceLease<'_> {
     /// signal waiting on the release, and supplies its real ticket with
     /// written=false. Before release, dropping the prepared lease is enough.
     pub(crate) fn queue_handback(
-        mut self, ticket: gpu_backend::Ticket,
+        self, ticket: gpu_backend::Ticket,
         timeline: &std::sync::Arc<super::vk::image_export::NativeCompletionTimeline>,
         written: bool,
     ) -> Result<QueuedNativePieceHandback, String> {
+        self.queue_handback_with_point(ticket, timeline, ticket.seq, written)
+    }
+
+    pub(crate) fn queue_handback_with_point(
+        mut self, receipt: gpu_backend::Ticket,
+        timeline: &std::sync::Arc<super::vk::image_export::NativeCompletionTimeline>,
+        native_point: u64, written: bool,
+    ) -> Result<QueuedNativePieceHandback, String> {
         let data = self.data.as_mut().ok_or("piece lease absent")?;
-        if !data.released || ticket.seq == 0 { return Err("piece release or ticket absent".into()); }
+        if !data.released || receipt.seq == 0 || native_point == 0 { return Err("piece release or ticket absent".into()); }
         let reservation = data.reservation.as_ref().ok_or("piece reservation absent")?;
-        data.mapping_registration = Some(reservation.register_mapping_with_raw(ticket, &data.raw_mapping_ranges).ok_or("piece mapping ticket registration failed")?);
-        let acquire = timeline.acquire(super::vk::ctx(), &data.ranges, ticket.seq)?;
+        data.mapping_registration = Some(reservation.register_mapping_with_raw(receipt, &data.raw_mapping_ranges).ok_or("piece mapping ticket registration failed")?);
+        let acquire = timeline.acquire(super::vk::ctx(), &data.ranges, native_point)?;
         let data = self.data.take().unwrap();
         // Invalidate memoized handles before permitting disjoint recording.
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -8576,12 +8630,16 @@ impl QueuedNativePieceHandback {
         let ranges = data.reservation.as_ref().and_then(lease::Reservation::guest_ranges)
             .ok_or("piece image reservation absent")?;
         if ranges.planes.iter().any(|&(base, span)| crate::mem::repaged_since(base, base.saturating_add(span), data.repage))
+            || data.compute_mip.is_some() && data.raw_mapping_ranges.iter().any(|&(base, span)| crate::mem::repaged_since(base, base.saturating_add(span), data.repage))
             || ranges.metadata.iter().any(|&(base, span)| span.is_none_or(|span| crate::mem::repaged_since(base, base.saturating_add(span), data.repage))) {
             return Err("native piece lost guest image mapping".into());
         }
         // Keep mapping registration visible until the cache is updated.
         drop(data.reservation.take());
         if written {
+            if let Some(mip) = &data.compute_mip {
+                mip.publish(im)?;
+            }
             // The final writer determines the same ownership bookkeeping as
             // an individual draw. Every key is updated exactly once.
             for &key in &data.written {
