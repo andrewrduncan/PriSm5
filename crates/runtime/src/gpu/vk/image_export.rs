@@ -14,7 +14,57 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LINEAR: AtomicU64 = AtomicU64::new(0);
 
 pub fn active() -> bool { ACTIVE.load(Acquire) }
-pub fn set_active(value: bool) { ACTIVE.store(value, Release); }
+
+/// The thread that started the guarded handoff now active (0: none).
+static HANDOFF_OWNER: AtomicU64 = AtomicU64::new(0);
+
+fn thread_tag() -> u64 {
+    thread_local! { static TAG: u64 = { static NEXT: AtomicU64 = AtomicU64::new(1); NEXT.fetch_add(1, Relaxed) }; }
+    TAG.with(|t| *t)
+}
+
+/// A guarded handoff is active and this thread started it. Other recorder threads may still
+/// use their memo meanwhile: a texture whose range a native reservation holds is refused there
+/// (`images::reserved_texture`).
+pub fn active_here() -> bool { ACTIVE.load(Acquire) && HANDOFF_OWNER.load(Acquire) == thread_tag() }
+
+/// (active, submitting): a guarded native handoff and a Vulkan submission exclude each other.
+/// Other executors' batches reach the submitter thread at any time; one submitted inside a
+/// handoff would run against images released to the native queue.
+static GATE: parking_lot::Mutex<(bool, bool)> = parking_lot::Mutex::new((false, false));
+static GATE_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// Starting a handoff waits for a submission in progress; ending one lets the submitter go on.
+pub fn set_active(value: bool) {
+    let mut g = GATE.lock();
+    while value && g.1 {
+        GATE_CV.wait(&mut g);
+    }
+    g.0 = value;
+    ACTIVE.store(value, Release);
+    HANDOFF_OWNER.store(if value { thread_tag() } else { 0 }, Release);
+    GATE_CV.notify_all();
+}
+
+/// The submitter thread's submission, outside any handoff.
+pub fn submitting<R>(f: impl FnOnce() -> R) -> R {
+    {
+        let mut g = GATE.lock();
+        while g.0 {
+            GATE_CV.wait(&mut g);
+        }
+        g.1 = true;
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            GATE.lock().1 = false;
+            GATE_CV.notify_all();
+        }
+    }
+    let _done = Done;
+    f()
+}
 
 pub(super) fn device_extensions(instance: &ash::Instance, pdev: vk::PhysicalDevice, vendor: u32, has: &dyn Fn(&CStr) -> bool, enabled: &mut Vec<*const c_char>) -> bool {
     if vendor != 0x1002 || std::env::var("DS_IMAGE_EXPORT").ok().as_deref() != Some("1") {
@@ -338,13 +388,23 @@ pub fn gfx12_optimal_colour_enabled() -> bool {
 
 /// The calibrated optimal RGBA16F colour allocations. Unlike a DRM-modifier
 /// image, public subresource row pitches are not available here.
-pub fn optimal_colour_backing(c: &Ctx, memory: Mem, descriptor: &[u8]) -> Option<Backing> {
+pub fn optimal_colour_backing(c: &Ctx, memory: Mem, descriptor: &[u8], width: u32, height: u32) -> Option<Backing> {
     if memory.export_alignment() < 65536 || !matches!(descriptor.len(), 32 | 64) || descriptor[32..].iter().any(|&byte| byte != 0) { return None; }
     let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(descriptor[i*4..i*4+4].try_into().unwrap()));
     let (address, attrib3, fdcc_control) = if c.gfx11_image_export {
-        if memory.bytes() != 7_864_320 || (words[1] & !0xff) != 0xc3900000
-            || words[2..] != [0x00b3c13f, 0x91b00fac, 0, 0x00400000, 0, 0] { return None; }
-        (descriptor_address(descriptor)?, 0x0106c000, None)
+        use backend_amd::device::GfxLevel;
+        use backend_amd::program::graphics::{HostImageFormat, RadvSampledLayout, validate_gfx11_radv_optimal_2d_sampled};
+        let layout = RadvSampledLayout { format: HostImageFormat::Rgba16Float, width, height,
+            levels: 1, base_level: 0, level_count: 1, dst_sel: 0xfac };
+        let alignment = memory.export_alignment();
+        let address = validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx11_5, descriptor, descriptor,
+            memory.bytes(), alignment, layout)?;
+        // Plain 64 KiB R_X colour blocks contain 128x64 eight-byte texels.
+        // The exact allocation footprint leaves no host auxiliary plane.
+        let bytes = u64::from(width.div_ceil(128)).checked_mul(u64::from(height.div_ceil(64)))?.checked_mul(65536)?;
+        let required = bytes.checked_add(alignment - 1)? & !(alignment - 1);
+        if memory.bytes() != required { return None; }
+        (address, 0x0106c000, None)
     } else if c.sampled_export_gfx12 && gfx12_optimal_colour_enabled() {
         let extent = match memory.bytes() {
             8_847_360 => 0x0086c1df,
@@ -447,6 +507,15 @@ pub fn acquire(c: &Ctx, image: vk::Image, fd: OwnedFd, point: u64) -> Result<(),
 }
 
 pub fn acquire_many(c: &Ctx, ranges: &[ExternalRange], fd: OwnedFd, point: u64) -> Result<(), String> {
+    let sem = import_completion_semaphore(c, fd)?;
+    let result = submit_transfer(c, ranges, false, sem, point, 0).and_then(|transfer| transfer.finish(c));
+    if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+        unsafe { c.device.destroy_semaphore(sem, None) };
+    }
+    result
+}
+
+fn import_completion_semaphore(c: &Ctx, fd: OwnedFd) -> Result<vk::Semaphore, String> {
     use std::os::fd::{AsRawFd, IntoRawFd};
     let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
     let sem = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) }.map_err(|e| format!("native image semaphore: {e}"))?;
@@ -457,15 +526,61 @@ pub fn acquire_many(c: &Ctx, ranges: &[ExternalRange], fd: OwnedFd, point: u64) 
         return Err(format!("native image semaphore import: {e}"));
     }
     let _ = fd.into_raw_fd();
-    let result = transfer(c, ranges, false, sem, point);
-    if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
-        unsafe { c.device.destroy_semaphore(sem, None) };
-    }
-    result
+    Ok(sem)
 }
 
-fn transfer(c: &Ctx, ranges: &[ExternalRange], release: bool, sem: vk::Semaphore, point: u64) -> Result<(), String> {
-    submit_transfer(c, ranges, release, sem, point, 0)?.finish(c)
+/// An imported stable syncobj for one native queue. The piece lease keeps
+/// the reservation and mapping registration through the queued acquire.
+pub(in crate::gpu) struct NativeCompletionTimeline {
+    semaphore: vk::Semaphore,
+}
+
+impl NativeCompletionTimeline {
+    pub(in crate::gpu) fn import(c: &Ctx, fd: OwnedFd) -> Result<std::sync::Arc<Self>, String> {
+        Ok(std::sync::Arc::new(Self { semaphore: import_completion_semaphore(c, fd)? }))
+    }
+
+    /// Submit the acquire without waiting for its fence. The caller must keep
+    /// the lease reservation live until PendingAcquire::finish completes.
+    pub(in crate::gpu) fn acquire(self: &std::sync::Arc<Self>, c: &Ctx, ranges: &[ExternalRange], point: u64) -> Result<PendingAcquire, String> {
+        let transfer = submit_transfer(c, ranges, false, self.semaphore, point, 0)?;
+        Ok(PendingAcquire { transfer, _timeline: self.clone(), finished: false })
+    }
+}
+
+impl Drop for NativeCompletionTimeline {
+    fn drop(&mut self) {
+        if !crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+            unsafe { super::ctx().device.destroy_semaphore(self.semaphore, None); }
+        }
+    }
+}
+
+#[must_use]
+pub(in crate::gpu) struct PendingAcquire {
+    transfer: SubmittedTransfer,
+    _timeline: std::sync::Arc<NativeCompletionTimeline>,
+    finished: bool,
+}
+
+impl PendingAcquire {
+    pub(in crate::gpu) fn finish(mut self, c: &Ctx) -> Result<(), String> {
+        self.transfer.finish(c)?;
+        self.finished = true;
+        Ok(())
+    }
+
+    pub(in crate::gpu) fn ready(&self, c: &Ctx) -> Result<bool, String> {
+        unsafe { c.device.get_fence_status(self.transfer.fence) }.map_err(|e| format!("image acquire fence status: {e}"))
+    }
+}
+
+impl Drop for PendingAcquire {
+    fn drop(&mut self) {
+        // An abandoned acquire may still refer to the imported semaphore and
+        // command pool; on failure retain both until device teardown.
+        if !self.finished { crate::gpu::exec::lose_device(); }
+    }
 }
 
 struct SubmittedTransfer {

@@ -20,6 +20,7 @@ use std::sync::{Arc, OnceLock};
 
 mod e2_prepare;
 pub mod gfx_shadow;
+mod verify_sampling;
 
 struct Mirror {
     vm: VmManager,
@@ -27,6 +28,14 @@ struct Mirror {
 }
 
 static MIRROR: OnceLock<Option<Mirror>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn fixture_device_and_vm() -> (&'static Arc<Device>, &'static VmManager) {
+    init();
+    let m = MIRROR.get().and_then(Option::as_ref).expect("fixture requires native section-backed VM");
+    m.vm.settle();
+    (&m.dev, &m.vm)
+}
 /// mapped events, unmapping events, ns inside them, the slowest one (ns), unbacked bytes.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 

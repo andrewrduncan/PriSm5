@@ -33,6 +33,9 @@ struct Record {
 struct MappingRecord {
     reservation: u64,
     ranges: Vec<(u64, u64)>,
+    // Actual admitted raw guest accesses block remapping through the same
+    // retirement, but are not image planes or metadata ownership.
+    raw_ranges: Vec<(u64, u64)>,
     ticket: gpu_backend::Ticket,
 }
 
@@ -86,8 +89,9 @@ impl Registry {
         Some(size)
     }
 
-    fn register_mapping(&mut self, id: u64, ticket: gpu_backend::Ticket) -> Option<()> {
-        if self.mappings.iter().any(|record| record.reservation == id) { return None; }
+    fn register_mapping(&mut self, id: u64, ticket: gpu_backend::Ticket, raw_ranges: &[(u64, u64)]) -> Option<()> {
+        if self.mappings.iter().any(|record| record.reservation == id)
+            || raw_ranges.iter().any(|&(base, size)| size == 0 || base.checked_add(size).is_none()) { return None; }
         let footprint = &self.records.iter().find(|record| record.id == id)?.footprint;
         let mut ranges = footprint.planes.clone();
         for &(base, size) in &footprint.metadata {
@@ -95,7 +99,7 @@ impl Registry {
             if size == 0 || base.checked_add(size).is_none() { return None; }
             ranges.push((base, size));
         }
-        self.mappings.push(MappingRecord { reservation: id, ranges, ticket });
+        self.mappings.push(MappingRecord { reservation: id, ranges, raw_ranges: raw_ranges.to_vec(), ticket });
         Some(())
     }
 
@@ -103,7 +107,7 @@ impl Registry {
         let mut tickets = gpu_backend::TicketSet::default();
         if range.1 == 0 { return tickets; }
         for record in &self.mappings {
-            if record.ranges.iter().any(|&(base, size)| native_overlap(base, size, range.0, range.1)) {
+            if record.ranges.iter().chain(&record.raw_ranges).any(|&(base, size)| native_overlap(base, size, range.0, range.1)) {
                 tickets.insert(record.ticket);
             }
         }
@@ -185,8 +189,14 @@ impl Reservation {
     }
 
     pub(super) fn register_mapping(&self, ticket: gpu_backend::Ticket) -> Option<MappingRegistration> {
+        self.register_mapping_with_raw(ticket, &[])
+    }
+
+    /// All raw ranges were checked under the caller's live MappingRead.
+    /// They remain mapping exclusions until image cache handback finishes.
+    pub(super) fn register_mapping_with_raw(&self, ticket: gpu_backend::Ticket, raw_ranges: &[(u64, u64)]) -> Option<MappingRegistration> {
         let mut registry = REGISTRY.lock();
-        registry.register_mapping(self.0, ticket)?;
+        registry.register_mapping(self.0, ticket, raw_ranges)?;
         COUNT.fetch_add(1, Ordering::Release);
         Some(MappingRegistration { reservation: self.0, finished: false })
     }
@@ -242,7 +252,7 @@ pub(super) fn pending_mapping_tickets(base: u64, size: u64) -> gpu_backend::Tick
 
 /// Diagnostic footprint for a stalled mapping writer. The registry is a leaf.
 pub(super) fn mapping_ticket_ranges(ticket: gpu_backend::Ticket) -> Vec<(u64, u64)> {
-    REGISTRY.lock().mappings.iter().filter(|r| r.ticket == ticket).flat_map(|r| r.ranges.iter().copied()).collect()
+    REGISTRY.lock().mappings.iter().filter(|r| r.ticket == ticket).flat_map(|r| r.ranges.iter().chain(&r.raw_ranges).copied()).collect()
 }
 
 impl Drop for Reservation {
@@ -307,19 +317,25 @@ mod tests {
         let mut registry = Registry::new();
         let first = registry.insert(footprint(0x20000, 0x40000)).unwrap();
         let ticket = Ticket { queue: QueueId(10), seq: 1 };
-        assert!(registry.register_mapping(first, ticket).is_none());
+        assert!(registry.register_mapping(first, ticket, &[]).is_none());
         registry.records[0].footprint.metadata[0].1 = Some(0x1000);
-        registry.register_mapping(first, ticket).unwrap();
-        assert!(registry.register_mapping(first, ticket).is_none());
+        assert!(registry.register_mapping(first, ticket, &[(u64::MAX, 2)]).is_none());
+        registry.register_mapping(first, ticket, &[(0x70000, 0x2000), (0x80000, 0x1000)]).unwrap();
+        assert!(registry.register_mapping(first, ticket, &[]).is_none());
         assert_eq!(registry.pending_mappings((0x30000, 4)).tickets(), &[ticket]);
         assert_eq!(registry.pending_mappings((0x41fff, 1)).tickets(), &[ticket]);
+        assert_eq!(registry.pending_mappings((0x71fff, 1)).tickets(), &[ticket]);
+        assert_eq!(registry.pending_mappings((0x80000, 4)).tickets(), &[ticket]);
+        assert!(registry.pending_mappings((0x72000, 1)).tickets().is_empty());
         assert!(registry.pending_mappings((0x90000, 0x1000)).tickets().is_empty());
         assert!(registry.remove(first));
+        assert_eq!(registry.pending_mappings((0x70000, 4)).tickets(), &[ticket]);
         assert_eq!(registry.pending_mappings((0x20000, 1)).tickets(), &[ticket]);
         assert!(registry.begin_recording(Some(&[(0x20000, 1)])).is_none());
         assert!(registry.begin_recording(None).is_none());
         assert!(registry.finish_mapping(first));
         assert!(registry.pending_mappings((0x20000, 1)).tickets().is_empty());
+        assert!(registry.pending_mappings((0x70000, 4)).tickets().is_empty());
         assert!(registry.begin_recording(Some(&[(0x20000, 1)])).is_some());
     }
 
@@ -331,7 +347,7 @@ mod tests {
         original.metadata[0].1 = Some(0x1000);
         let first = registry.insert(original).unwrap();
         let first_ticket = Ticket { queue: QueueId(10), seq: 1 };
-        registry.register_mapping(first, first_ticket).unwrap();
+        registry.register_mapping(first, first_ticket, &[]).unwrap();
         assert!(registry.remove(first));
         let mut other = footprint(0x1000, 0x8000);
         other.metadata[0].1 = Some(0x1000);
@@ -339,12 +355,12 @@ mod tests {
         assert_eq!(registry.set_metadata_span(second, 0x11000, 0xf000), Some(0xf000));
         assert!(registry.set_metadata_span(second, 0x11000, 0xf001).is_none());
         let second_ticket = Ticket { queue: QueueId(10), seq: 2 };
-        registry.register_mapping(second, second_ticket).unwrap();
+        registry.register_mapping(second, second_ticket, &[]).unwrap();
         let mut third = footprint(0x60000, 0x80000);
         third.metadata[0].1 = Some(0x1000);
         let third = registry.insert(third).unwrap();
         let third_ticket = Ticket { queue: QueueId(11), seq: 1 };
-        registry.register_mapping(third, third_ticket).unwrap();
+        registry.register_mapping(third, third_ticket, &[]).unwrap();
         assert_eq!(registry.pending_mappings((0x1000, 0x90000)).tickets(), &[second_ticket, third_ticket]);
         assert!(registry.finish_mapping(first));
         assert!(registry.set_metadata_span(second, 0x11000, 0xf001).is_none(), "registered mapping cannot grow");

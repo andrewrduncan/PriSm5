@@ -219,7 +219,7 @@ pub fn prepare_native_dcc_overlap(s: &Surface, guest_span: u64, metadata_extents
         if guest_span == 0 || dry.key.base.checked_add(span).is_none() || native_overlap(dry.key.base, span, meta.base, meta.span) { return Err("DCC target span invalid"); }
         let id = img.mem.export_id().ok_or("target export id")?;
         native_colour_backing(c, im, img, true)?;
-        let target = PreparedNativeColourTarget { key: dry.key, image: dry.image, id, span, repage, dcc: Some(PreparedNativeColourDcc { meta, clear: s.clear }), pure_view: Some(dry.view) };
+        let target = PreparedNativeColourTarget { key: dry.key, image: dry.image, id, generation: img.write_gen, unsequenced: img.unsequenced_write, attachment_view: dry.view, span, repage, dcc: Some(PreparedNativeColourDcc { meta, clear: s.clear }), pure_view: Some(dry.view) };
         let owners = owner_states(im, target, &extents)?;
         let proof = PreparedNativeDccOverlap { target, surface: *s, extents, owners };
         proof.current(im)?;

@@ -294,11 +294,15 @@ impl Backend for VulkanBackend {
     }
 
     fn done(&self, t: Ticket) -> bool {
+        #[cfg(target_os = "linux")]
+        if t.queue == super::native_gfx::PIECE_RECEIPT_QUEUE { return super::native_gfx::piece_receipt_done(t.seq); }
         if t.queue.is_raw_receipt() { return raw_writes::done(t); }
         exec::completed_seq() >= t.seq || exec::DEVICE_LOST.load(Ordering::Acquire)
     }
 
     fn wait(&self, t: Ticket, timeout: Duration) -> WaitResult {
+        #[cfg(target_os = "linux")]
+        if t.queue == super::native_gfx::PIECE_RECEIPT_QUEUE { return super::native_gfx::wait_piece_receipt(t.seq, timeout); }
         if t.queue.is_raw_receipt() { return raw_writes::wait(t, timeout); }
         if exec::DEVICE_LOST.load(Ordering::Acquire) { return WaitResult::Failed; }
         let done = exec::wait_done_for(t.seq, timeout);
