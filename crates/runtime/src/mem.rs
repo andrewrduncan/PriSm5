@@ -376,14 +376,14 @@ pub(crate) fn image_mapping_wait_counts() -> [u64; 3] {
 /// For dynamically selected mappings the caller must choose/revalidate the
 /// final operation's range with the returned guard, and repeat if it changed.
 #[cfg(target_os = "linux")]
-pub(crate) fn lock_image_mapping_write(ranges: &[(u64, u64)]) -> Result<crate::memlock::Guard<'static, MemState>, MemError> {
+pub(crate) fn lock_image_mapping_write(ranges: &[(u64, u64)]) -> crate::memlock::Guard<'static, MemState> {
     lock_image_mapping_write_with(ranges, |ticket, remaining| crate::gpu::backend::active().wait(ticket, remaining))
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn lock_image_mapping_write_with(ranges: &[(u64, u64)], wait: impl FnMut(gpu_backend::Ticket, std::time::Duration) -> gpu_backend::WaitResult) -> Result<crate::memlock::Guard<'static, MemState>, MemError> {
-    let (guard, ()) = lock_image_mapping_plan_with(|_| (), |_, _| image_mapping_tickets_for(ranges), wait)?;
-    Ok(guard)
+pub(crate) fn lock_image_mapping_write_with(ranges: &[(u64, u64)], wait: impl FnMut(gpu_backend::Ticket, std::time::Duration) -> gpu_backend::WaitResult) -> crate::memlock::Guard<'static, MemState> {
+    let (guard, ()) = lock_image_mapping_plan_with(|_| (), |_, _| image_mapping_tickets_for(ranges), wait);
+    guard
 }
 
 /// Accumulate all image handback tickets for the proposed mapping changes.
@@ -401,52 +401,56 @@ pub(crate) fn image_mapping_tickets_for(ranges: &[(u64, u64)]) -> gpu_backend::T
 /// the live mapping table after every wait. `plan` and `pending` only inspect
 /// MEM; the caller commits the returned plan under the returned guard.
 #[cfg(target_os = "linux")]
-pub(crate) fn lock_image_mapping_plan<T>(plan: impl FnMut(&MemState) -> T, pending: impl FnMut(&MemState, &T) -> gpu_backend::TicketSet) -> Result<(crate::memlock::Guard<'static, MemState>, T), MemError> {
+pub(crate) fn lock_image_mapping_plan<T>(plan: impl FnMut(&MemState) -> T, pending: impl FnMut(&MemState, &T) -> gpu_backend::TicketSet) -> (crate::memlock::Guard<'static, MemState>, T) {
     lock_image_mapping_plan_with(plan, pending, |ticket, remaining| crate::gpu::backend::active().wait(ticket, remaining))
 }
 
 #[cfg(target_os = "linux")]
-fn lock_image_mapping_plan_with<T>(mut plan: impl FnMut(&MemState) -> T, mut pending: impl FnMut(&MemState, &T) -> gpu_backend::TicketSet, mut wait: impl FnMut(gpu_backend::Ticket, std::time::Duration) -> gpu_backend::WaitResult) -> Result<(crate::memlock::Guard<'static, MemState>, T), MemError> {
+fn lock_image_mapping_plan_with<T>(mut plan: impl FnMut(&MemState) -> T, mut pending: impl FnMut(&MemState, &T) -> gpu_backend::TicketSet, mut wait: impl FnMut(gpu_backend::Ticket, std::time::Duration) -> gpu_backend::WaitResult) -> (crate::memlock::Guard<'static, MemState>, T) {
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::{Duration, Instant};
-    let deadline = Instant::now() + Duration::from_secs(10);
     let mut guard = MEM.lock();
+    let mut started = None;
+    let mut reported = std::collections::HashSet::new();
+    let interval = Duration::from_millis(50);
     loop {
         let generation = MAP_GEN.load(Relaxed);
         let proposal = plan(&guard);
         let tickets = pending(&guard, &proposal);
-        if tickets.tickets().is_empty() { return Ok((guard, proposal)); }
-        if Instant::now() >= deadline {
-            IMAGE_MAPPING_WAITS[2].fetch_add(1, Relaxed);
-            return Err(MemError::Busy);
-        }
+        if tickets.tickets().is_empty() { return (guard, proposal); }
         drop(proposal);
         drop(guard);
+        let start = *started.get_or_insert_with(Instant::now);
         IMAGE_MAPPING_WAITS[0].fetch_add(1, Relaxed);
         for &ticket in tickets.tickets() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || wait(ticket, remaining) != gpu_backend::WaitResult::Complete {
-                IMAGE_MAPPING_WAITS[2].fetch_add(1, Relaxed);
-                return Err(MemError::Busy);
+            let ranges = crate::gpu::images::image_mapping_ticket_ranges(ticket);
+            loop {
+                let result = wait(ticket, interval);
+                if start.elapsed() >= interval && reported.insert((ticket.queue, ticket.seq)) {
+                    IMAGE_MAPPING_WAITS[2].fetch_add(1, Relaxed);
+                    crate::warn!("mapping writer stalled on native ticket {ticket:?}, guest ranges {ranges:x?}, waited {:?}", start.elapsed());
+                }
+                if result == gpu_backend::WaitResult::Failed || crate::gpu::exec::DEVICE_LOST.load(Relaxed) {
+                    crate::error!("mapping writer lost native ticket {ticket:?}, guest ranges {ranges:x?}");
+                    crate::gpu::exec::lose_device();
+                    // The normal device-lost worker terminates the process. Never
+                    // return a guest-visible failure or release the mapping early.
+                    loop { std::thread::park_timeout(Duration::from_secs(1)); }
+                }
+                if result == gpu_backend::WaitResult::Complete { break; }
             }
         }
-        // The receipt must be signalled only after cache retirement. If an
-        // early notification races publication, back off outside MEM.
+        // A completion notification may race publication of cache retirement.
         std::thread::sleep(Duration::from_micros(100));
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let Some(next) = MEM.try_lock_for(remaining) else {
-            IMAGE_MAPPING_WAITS[2].fetch_add(1, Relaxed);
-            return Err(MemError::Busy);
-        };
-        guard = next;
+        guard = MEM.lock();
         if MAP_GEN.load(Relaxed) != generation { IMAGE_MAPPING_WAITS[1].fetch_add(1, Relaxed); }
         // Recompute a dynamic proposal as well as querying any new tickets.
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn lock_image_mapping_write(_ranges: &[(u64, u64)]) -> Result<crate::memlock::Guard<'static, MemState>, MemError> {
-    Ok(MEM.lock())
+pub(crate) fn lock_image_mapping_write(_ranges: &[(u64, u64)]) -> crate::memlock::Guard<'static, MemState> {
+    MEM.lock()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -455,16 +459,16 @@ pub(crate) fn image_mapping_tickets_for(_ranges: &[(u64, u64)]) -> gpu_backend::
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn lock_image_mapping_plan<T>(mut plan: impl FnMut(&MemState) -> T, _pending: impl FnMut(&MemState, &T) -> gpu_backend::TicketSet) -> Result<(crate::memlock::Guard<'static, MemState>, T), MemError> {
+pub(crate) fn lock_image_mapping_plan<T>(mut plan: impl FnMut(&MemState) -> T, _pending: impl FnMut(&MemState, &T) -> gpu_backend::TicketSet) -> (crate::memlock::Guard<'static, MemState>, T) {
     let guard = MEM.lock();
     let proposal = plan(&guard);
-    Ok((guard, proposal))
+    (guard, proposal)
 }
 
 /// Releasing direct memory invalidates every virtual alias of the physical
 /// range, not just its first mapping. Recompute all aliases after a wait and
 /// do not release the physical backing until their image tickets have retired.
-pub(crate) fn release_direct_memory_checked(start: u64, len: u64) -> Result<(), MemError> {
+pub(crate) fn release_direct_memory_checked(start: u64, len: u64) {
     #[cfg(target_os = "linux")]
     let (mut guard, ()) = lock_image_mapping_plan(|_| (), |st, _| {
         let mut pending = gpu_backend::TicketSet::default();
@@ -476,11 +480,10 @@ pub(crate) fn release_direct_memory_checked(start: u64, len: u64) -> Result<(), 
             }
         }
         pending
-    })?;
+    });
     #[cfg(not(target_os = "linux"))]
     let mut guard = MEM.lock();
     guard.dmem_release(start, len);
-    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -491,6 +494,7 @@ fn image_mapping_wait_replans_after_memory_table_changes() {
     let start = MEM.lock().find_free(MMAP_BASE, 3 * PAGE, PAGE, TITLE_END).unwrap();
     let ticket = gpu_backend::Ticket { queue: gpu_backend::QueueId(10), seq: 1 };
     let counters = image_mapping_wait_counts();
+    let mut timed_out = false;
     let (mut guard, selected) = lock_image_mapping_plan_with(
         |st| st.find_free(start, PAGE, PAGE, start + 3 * PAGE),
         |_, selected| {
@@ -500,15 +504,21 @@ fn image_mapping_wait_replans_after_memory_table_changes() {
         },
         |actual, _| {
             assert_eq!(actual, ticket);
+            if !timed_out {
+                timed_out = true;
+                std::thread::sleep(std::time::Duration::from_millis(55));
+                return gpu_backend::WaitResult::Timeout;
+            }
             let mut st = MEM.try_lock().expect("mapping wait must release MEM");
             st.map(start, PAGE, VmaKind::Reserved, 0, 0, 0, "mapping-replan-race").unwrap();
             gpu_backend::WaitResult::Complete
         },
-    ).unwrap();
+    );
     assert_eq!(selected, Some(start + PAGE));
     assert!(guard.find(start).is_some());
     assert!(image_mapping_wait_counts()[0] > counters[0]);
     assert!(image_mapping_wait_counts()[1] > counters[1]);
+    assert!(image_mapping_wait_counts()[2] > counters[2]);
     guard.unmap_range(start, start + PAGE);
 }
 

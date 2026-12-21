@@ -240,6 +240,11 @@ pub(super) fn pending_mapping_tickets(base: u64, size: u64) -> gpu_backend::Tick
     REGISTRY.lock().pending_mappings((base, size))
 }
 
+/// Diagnostic footprint for a stalled mapping writer. The registry is a leaf.
+pub(super) fn mapping_ticket_ranges(ticket: gpu_backend::Ticket) -> Vec<(u64, u64)> {
+    REGISTRY.lock().mappings.iter().filter(|r| r.ticket == ticket).flat_map(|r| r.ranges.iter().copied()).collect()
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         let mut registry = REGISTRY.lock();

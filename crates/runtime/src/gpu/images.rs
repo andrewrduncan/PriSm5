@@ -5833,6 +5833,9 @@ pub(crate) fn pending_image_mapping_tickets(base: u64, size: u64) -> gpu_backend
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn image_mapping_ticket_ranges(ticket: gpu_backend::Ticket) -> Vec<(u64, u64)> { lease::mapping_ticket_ranges(ticket) }
+
+#[cfg(target_os = "linux")]
 pub(crate) fn image_mapping_tickets_active() -> bool { lease::any() }
 
 /// Actual OPAQUE_FD depth backing. The depth plane starts at the allocation base. A stencil
@@ -19098,7 +19101,7 @@ mod export_lease_tests {
             let receipt = pending_a.take().unwrap();
             std::thread::spawn(move || receipt.finish()).join().unwrap().unwrap();
             gpu_backend::WaitResult::Complete
-        }).unwrap();
+        });
         assert!(pending_a.is_none());
         assert!(crate::mem::image_mapping_wait_counts()[0] > waits_before);
         assert!(pending_image_mapping_tickets(a.base, span).tickets().is_empty());
