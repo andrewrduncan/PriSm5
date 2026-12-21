@@ -8107,12 +8107,22 @@ impl Cp {
                     if super::native_gfx::replace() {
                         crate::native_vm::gfx_shadow::count_draw();
                     }
-                    super::native_gfx::draw(self, args.as_ref())
+                    let t = std::time::Instant::now();
+                    let d = super::native_gfx::draw(self, args.as_ref());
+                    crate::native_vm::gfx_shadow::note_cost(0, t.elapsed());
+                    d
                 } else {
                     None
                 };
                 #[cfg(target_os = "linux")]
+                let t_candidate = std::time::Instant::now();
+                let had_candidate = native.is_some();
                 let replaced = native.is_some_and(|mut d| {
+                    let key = crate::native_vm::gfx_shadow::candidate_key(&d);
+                    if crate::native_vm::gfx_shadow::backoff_skip(key) {
+                        return false;
+                    }
+                    let ok = (|| {
                     // GFX12 (main e289089a): the synchronized colour verifier only; the
                     // translated draw still runs (verify_after compares after it).
                     if crate::native_vm::gfx_shadow::gfx12_active() {
@@ -8262,11 +8272,40 @@ impl Cp {
                             }
                         }
                     }
+                    // Work recorded since the seal (syncs, clear resolves, depth copies) numbered
+                    // a newer batch: seal again, so the export waits on the last one.
+                    if let Some(q) = d.queued
+                        && q != super::exec::next_seq().saturating_sub(1)
+                    {
+                        let Some(e) = self.exec.as_mut() else { return false };
+                        d.queued = e.seal_for_native();
+                        if d.queued.is_none() {
+                            e.flush();
+                        }
+                    }
+                    // The queued handoff also needs the batch's CPU effects, copies and CPU
+                    // waits done; when they are not, wait for the batch instead of refusing.
+                    if let Some(q) = d.queued
+                        && !super::exec::queued_image_handoff_ready(q)
+                    {
+                        let Some(e) = self.exec.as_mut() else { return false };
+                        e.flush();
+                        d.queued = None;
+                    }
                     let queued = d.queued.is_some();
                     let ok = crate::native_vm::gfx_shadow::replace(d);
                     crate::native_vm::gfx_shadow::note_path(t_path.elapsed(), queued, ok);
                     ok
+                    })();
+                    if !ok && !crate::native_vm::gfx_shadow::verify_pending() {
+                        crate::native_vm::gfx_shadow::backoff_note(key);
+                    }
+                    ok
                 });
+                #[cfg(target_os = "linux")]
+                if had_candidate {
+                    crate::native_vm::gfx_shadow::note_cost(if replaced { 1 } else { 2 }, t_candidate.elapsed());
+                }
                 #[cfg(not(target_os = "linux"))]
                 let replaced = false;
                 match args {

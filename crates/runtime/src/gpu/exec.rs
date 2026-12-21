@@ -21891,7 +21891,20 @@ impl Exec {
         self.await_next = true;
         self.submit_for("native handoff");
         self.await_next = false;
-        (self.last_seq == next_seq().saturating_sub(1) && submitted_seq() >= self.last_seq).then_some(self.last_seq)
+        // The submitter thread hands the batch to Vulkan shortly: wait for that (not for the
+        // GPU), so the native work can wait on its point instead of a CPU flush.
+        if self.last_seq == next_seq().saturating_sub(1) && submitted_seq() < self.last_seq {
+            wait_submitted(self.last_seq);
+        }
+        let ok = self.last_seq == next_seq().saturating_sub(1) && submitted_seq() >= self.last_seq;
+        // (Diagnosis: why a seal falls back to a flush.)
+        static WHY: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+        let i = if ok { 0 } else if self.last_seq != next_seq().saturating_sub(1) { 1 } else { 2 };
+        let n = WHY[i].fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() && n >= 64 {
+            crate::info!("native seal: {} sealed, {} another batch numbered since, {} not yet submitted (last {} next {} submitted {})", WHY[0].load(Ordering::Relaxed), WHY[1].load(Ordering::Relaxed), WHY[2].load(Ordering::Relaxed), self.last_seq, next_seq(), submitted_seq());
+        }
+        ok.then_some(self.last_seq)
     }
 
     /// Whether the GPU can take indirect draws' arguments at `reads` itself (`args_record`): what

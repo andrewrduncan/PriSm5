@@ -182,12 +182,80 @@ pub fn count_draw() {
             top.sort_by(|a, b| b.1.cmp(a.1));
             let top: Vec<String> = top.iter().take(12).map(|(w, n)| format!("{w} {n}")).collect();
             crate::info!("native gfx title (flip {flip}): {} of {} draws native ({:.1}%), {} no-op draws both paths skip; refusals: {}", t.native, t.draws, 100.0 * t.native as f64 / t.draws.max(1) as f64, t.noop, top.join("; "));
+            crate::info!("native gfx cost (flip {flip}): {}", cost_line());
         }
     }
 }
 
+/// Refused candidates by identity (`candidate_key`): the flip until which they skip the
+/// native route, and why they were refused. A refusal costs the seal, syncs, view and export
+/// work and then the translated draw; in a steady scene the same one repeats every frame.
+/// DS_NATIVE_GFX_BACKOFF=<flips> (default 120; 0 off).
+static BACKOFF: Mutex<Option<std::collections::HashMap<u64, (u64, String)>>> = Mutex::new(None);
+static LAST_REASON: Mutex<String> = Mutex::new(String::new());
+
+fn backoff_flips() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_GFX_BACKOFF").ok().and_then(|v| v.parse().ok()).unwrap_or(120))
+}
+
+/// A candidate's identity: both programs, the targets, the depth target and the descriptors.
+pub fn candidate_key(d: &DrawIn) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (d.es.launch.code_base, d.ps.launch.code_base, &d.targets, d.depth_target, &d.ps.images, &d.ps.buffers, &d.es.buffers, d.index.is_some()).hash(&mut h);
+    h.finish()
+}
+
+/// Whether the candidate is backing off (tallied under its last reason).
+pub fn backoff_skip(key: u64) -> bool {
+    if backoff_flips() == 0 {
+        return false;
+    }
+    let flip = crate::gpu::capture::flips();
+    let mut g = BACKOFF.lock();
+    let m = g.get_or_insert_with(Default::default);
+    match m.get(&key) {
+        Some((until, why)) if *until > flip => {
+            let why = format!("backoff: {why}");
+            drop(g);
+            tally(&why);
+            true
+        }
+        Some(_) => {
+            m.remove(&key);
+            false
+        }
+        None => false,
+    }
+}
+
+/// The candidate was refused: back off for `backoff_flips` under the reason last tallied.
+pub fn backoff_note(key: u64) {
+    if backoff_flips() == 0 {
+        return;
+    }
+    let why = LAST_REASON.lock().clone();
+    // Transient refusals (contention, batch timing) retry at once.
+    if why.contains("busy") || why.contains("not sealed") || why.contains("uncompleted batch") || why.contains("pending") {
+        return;
+    }
+    let flip = crate::gpu::capture::flips();
+    let mut g = BACKOFF.lock();
+    let m = g.get_or_insert_with(Default::default);
+    if m.len() > 65536 {
+        m.retain(|_, v| v.0 > flip);
+    }
+    m.insert(key, (flip + backoff_flips(), why));
+}
+
 /// The reason the current draw stays translated.
 pub fn tally(why: &str) {
+    {
+        let mut last = LAST_REASON.lock();
+        last.clear();
+        last.push_str(&blank_hex(why));
+    }
     let mut g = TALLY.lock();
     if let Some(t) = g.as_mut() {
         *t.reasons.entry(blank_hex(why)).or_default() += 1;
@@ -242,6 +310,23 @@ pub fn early_view(why: &'static str, t: &crate::gpu::desc::Tsharp) -> bool {
 
 /// The CP thread's whole replacement path (flush or seal, bookkeeping, native draw and
 /// handback): its mean every 1000 replacements.
+/// CPU time of the replace route, by part: 0 the census of every draw, 1 a candidate that
+/// was replaced, 2 one that stayed translated (logged every 300 flips with the tally).
+static COST: [(AtomicU64, AtomicU64); 3] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 3];
+
+pub fn note_cost(part: usize, t: Duration) {
+    COST[part].0.fetch_add(1, Relaxed);
+    COST[part].1.fetch_add(t.as_nanos() as u64, Relaxed);
+}
+
+fn cost_line() -> String {
+    let p = |i: usize| {
+        let (n, ns) = (COST[i].0.load(Relaxed), COST[i].1.load(Relaxed));
+        format!("{n} x {:.3} ms = {:.1} s", ns as f64 / n.max(1) as f64 / 1e6, ns as f64 / 1e9)
+    };
+    format!("census {}; replaced {}; refused candidates {}", p(0), p(1), p(2))
+}
+
 pub fn note_path(t: Duration, queued: bool, ok: bool) {
     static SUM: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
     if !ok {
@@ -407,7 +492,40 @@ fn stage(m: &Mirror, s: &StageIn, regs: &[(u32, u32)]) -> Result<aco::Lifted, St
 /// table slots).
 type HostAbi = (u16, u16, usize);
 
+/// Prepared stages by everything their preparation reads: the program, its launch, the
+/// descriptor snapshots, the host table proof and the store's key registers. Preparation
+/// re-plans and re-encodes before the program store lookup; a replaced draw repeats it per
+/// frame.
+static STAGES: Mutex<Option<std::collections::HashMap<u64, (aco::Lifted, Option<HostAbi>)>>> = Mutex::new(None);
+
 fn stage_host(m: &Mirror, s: &StageIn, regs: &[(u32, u32)]) -> Result<(aco::Lifted, Option<HostAbi>), String> {
+    use std::hash::{Hash, Hasher};
+    let read = |a: u32| regs.iter().find(|r| r.0 == a).map_or(0, |r| r.1);
+    let store_stage = match s.launch.stage {
+        GraphicsStage::Pixel => backend_amd::program::store::Stage::Pixel,
+        GraphicsStage::Primitive => backend_amd::program::store::Stage::Geometry,
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (Arc::as_ptr(&s.words) as usize, s.words.len(), s.launch.code_base, s.launch.rsrc1, s.launch.rsrc2, s.launch.wave, s.launch.stage as u8).hash(&mut h);
+    (&s.buffers, &s.samplers, &s.images, s.host_images, &s.writable).hash(&mut h);
+    for &a in backend_amd::program::store::graphics_key_regs(store_stage) {
+        (a, read(a)).hash(&mut h);
+    }
+    let key = h.finish();
+    if let Some(v) = STAGES.lock().as_ref().and_then(|c| c.get(&key)) {
+        return Ok(v.clone());
+    }
+    let v = stage_host_uncached(m, s, regs)?;
+    let mut g = STAGES.lock();
+    let c = g.get_or_insert_with(Default::default);
+    if c.len() >= 4096 {
+        c.clear();
+    }
+    c.insert(key, v.clone());
+    Ok(v)
+}
+
+fn stage_host_uncached(m: &Mirror, s: &StageIn, regs: &[(u32, u32)]) -> Result<(aco::Lifted, Option<HostAbi>), String> {
     let gfx = m.dev.info.gfx.ok_or("no gfx level")?;
     let bridge = aco::bridge().map_err(|e| format!("STOP ACO bridge: {e}"))?;
     let snap = DescriptorSnapshots { buffers: &s.buffers, samplers: &s.samplers, images: &s.images, ..Default::default() };
@@ -1012,6 +1130,20 @@ fn replace_group(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     Ok(note)
 }
 
+/// Where a replaced draw's time goes: programs and placement, export, imports and table,
+/// submit and wait, handback (logged every 4096 draws).
+fn note_split(parts: [Duration; 5]) {
+    static SUM: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    for (i, p) in parts.iter().enumerate() {
+        SUM[i].fetch_add(p.as_nanos() as u64, Relaxed);
+    }
+    let n = SUM[5].fetch_add(1, Relaxed) + 1;
+    if n % 4096 == 0 {
+        let ms = |i: usize| SUM[i].load(Relaxed) as f64 / n as f64 / 1e6;
+        crate::info!("native gfx replace: split over {n} draws: programs {:.3} ms, export {:.3} ms, imports and table {:.3} ms, submit and wait {:.3} ms, handback {:.3} ms", ms(0), ms(1), ms(2), ms(3), ms(4));
+    }
+}
+
 fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     use crate::gpu::{hal, images, tiling};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -1045,6 +1177,7 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     let format = images::cb_format((info >> 2) & 0x1f, (info >> 8) & 7, (info >> 11) & 3).ok_or("host colour format")?;
     let sw = (attrib3 >> 14) & 31;
     let span = tiling::layout(sw, b.trailing_zeros(), w, h, 1, false).ok_or("guest colour tiling")?.size(1);
+    let tp0 = Instant::now();
     let es = stage(m, &d.es, &d.regs)?;
     let (ps, host) = stage_host(m, &d.ps, &d.regs)?;
     if host.is_some() != d.ps.host_images || (host.is_some() && d.samples.len() + d.storage.len() != d.ps.images.iter().filter(|t| t.is_some()).count()) {
@@ -1070,6 +1203,7 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     // A depth target: its complete guest span, under the same mapping exclusion.
     let depth_request = depth_request(d, &mapping)?;
     // The colour target, every sampled view and the depth target in one lease.
+    let tp1 = Instant::now();
     let lease = unsafe {
         match d.queued {
             Some(point) => images::export_draw_with_storage_queued_why(base, span, &d.samples, &d.storage, depth_request, point),
@@ -1107,6 +1241,7 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
         }
         Ok((buf, sync, sampled, ib, host_attrib3))
     };
+    let tp2 = Instant::now();
     let (buf, sync, sampled, mut ib, host_attrib3) = match prepare() {
         Ok(v) => v,
         Err(e) => {
@@ -1158,6 +1293,7 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             return Err(format!("bo list: {e}"));
         }
     };
+    let tp3 = Instant::now();
     let submitted = (|| -> Result<(OwnedFd, u64), String> {
         let t = submit.map_err(|e| format!("STOP submit: {e:?}"))?;
         sh.code_slots.submitted();
@@ -1202,7 +1338,9 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
             return Err(e);
         }
     };
+    let tp4 = Instant::now();
     let outcome = images::native_wrote(lease, fd, point).map_err(|e| format!("STOP handback: {e}"))?;
+    note_split([tp1 - tp0, tp2 - tp1, tp3 - tp2, tp4 - tp3, tp4.elapsed()]);
     drop((buf, sync, sampled, mapping));
     if outcome != images::NativeWriteOutcome::Current {
         crate::gpu::exec::lose_device();
