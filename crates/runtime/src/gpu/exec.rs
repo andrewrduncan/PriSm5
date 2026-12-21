@@ -19070,6 +19070,12 @@ impl Exec {
     /// reaching past the end of its mapping is placed up to there (the rest
     /// reads 0). None: nothing of it is mapped, or no video memory.
     fn fe2_place(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
+        // A memo hit can bypass FE2's page-level pending-native check.
+        // Let the shared import path bind instead, once the caller has proved
+        // its native GPU wait and released any dirty mirror contents.
+        if super::backend::pending_raw_write(base, size) {
+            return None;
+        }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Fe2Placement);
         if place_census_on() && !self.stopped && !self.past_grow && !super::fe2::callers_on() && super::fe2::slow_place_us() == 0 {
             return self.fe2_place_census(base, size, written);
@@ -20098,6 +20104,9 @@ impl Exec {
     }
 
     fn mirror_place(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
+        if super::backend::pending_raw_write(base, size) {
+            return None;
+        }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::BufferLookup);
         use super::resident as res;
         let (mbuf, _) = res::mirror()?;
@@ -20564,6 +20573,11 @@ impl Exec {
     }
 
     pub(super) fn pre_copy(&mut self, base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
+        // The prologue may run on a queue outside the native-to-Vulkan
+        // dependency. Bind the shared range until that path carries the wait.
+        if super::backend::pending_raw_write(base, size) {
+            return None;
+        }
         let mut clk = PreClock::start();
         // Over `pre_max`: read in place.
         let shares = self.shares_pre && !self.batch_c;
@@ -23822,6 +23836,11 @@ impl Exec {
         }
         let al = base & !15;
         let bias = base - al;
+        // CPU snapshots, including memo hits, cannot use an outstanding GPU
+        // write. The snapshot also copies alignment padding around the range.
+        if super::backend::pending_raw_write(al, (bias + size).next_multiple_of(4)) {
+            return None;
+        }
         if let (true, Some(&(buf, at))) = (reuse, self.snaps.get(&(base, size))) {
             SNAPS_REUSED.fetch_add(1, Ordering::Relaxed);
             return Some((buf, at, bias));
