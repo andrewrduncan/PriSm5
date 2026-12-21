@@ -763,6 +763,9 @@ impl PieceSubmitError {
 pub(crate) fn submit_piece(draws: &[PreparedDraw], point: u64) -> Result<gpu_backend::Ticket, PieceSubmitError> {
     use super::images::NativePieceDrawImages;
     use crate::native_vm::gfx_shadow::DrawImages;
+    if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(PieceSubmitError::Terminal("device lost before native graphics piece".into()));
+    }
     poll_piece_handbacks().map_err(PieceSubmitError::terminal)?;
     let mapping = crate::mem::try_mapping_read().ok_or_else(|| PieceSubmitError::before_release("guest mappings busy".into()))?;
     let requests: Vec<NativePieceDrawImages<'_>> = draws

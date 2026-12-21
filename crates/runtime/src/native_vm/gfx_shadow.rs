@@ -1804,6 +1804,9 @@ pub(crate) fn encode_piece(draws: &[(&DrawIn, DrawImages<'_>)]) -> Result<PieceI
         return Err(format!("piece of {} draws (at most {PIECE_DRAWS})", draws.len()));
     }
     let mut g = shadow_state(m)?;
+    if crate::gpu::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("STOP piece encoder after device loss".into());
+    }
     let sh = g.as_mut().unwrap();
     if sh.gfx12 {
         return Err("pieces are GFX11 only".into());
@@ -1884,6 +1887,9 @@ impl PieceIb {
             // The ioctl may have accepted work. Keep the imports and wait
             // syncobj alive until the caller's terminal device teardown.
             std::mem::forget((keep, sync));
+            // Stop while the shadow lock still excludes reuse of the code
+            // regions whose queue point may never be returned by the ioctl.
+            crate::gpu::exec::lose_device();
             return Err(format!("piece submit: {error:?}"));
         }
     };
