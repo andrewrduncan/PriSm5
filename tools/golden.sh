@@ -197,8 +197,15 @@ for k, v in sample.items():
     if k not in band: continue
     lo, hi = band[k]; pad = max(w * max(abs(lo), abs(hi)), 2.0 if k.endswith('_per_kflip') else 0.0)
     if k in ('recovered_faults', 'kernel_io_retries'): continue  # (informational)
-    ok = lo - pad <= v <= hi + pad
-    print(f"{'  in' if ok else 'OUT '} {sys.argv[2].rsplit('/',1)[-1]} {k} {v:.6g} band [{lo:.6g}, {hi:.6g}]")
+    # Fewer waits or stalls are an improvement; only their upper bound is a gate.
+    upper_only = k in (
+        "past_wait_stretches_per_kflip", "past_wait_committed_per_kflip",
+        "past_wait_dropped_per_kflip", "stale_stretches_per_kflip",
+        "scene_stalls_per_kflip", "gameplay_stalls_per_kflip",
+    )
+    ok = v <= hi + pad if upper_only else lo - pad <= v <= hi + pad
+    bound = f"upper {hi:.6g}" if upper_only else f"band [{lo:.6g}, {hi:.6g}]"
+    print(f"{'  in' if ok else 'OUT '} {sys.argv[2].rsplit('/',1)[-1]} {k} {v:.6g} {bound}")
     out |= not ok
 sys.exit(out)
 PY
