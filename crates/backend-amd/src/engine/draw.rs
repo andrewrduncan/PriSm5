@@ -420,7 +420,7 @@ impl NativeBackend {
         }
         let prepared = if host == NativeGfx::Gfx12 && matches!(stage, GraphicsStage::Primitive) {
             graphics::prepare_gfx12_single_instance_cached(&self.store, self.bridge, &words, launch,
-                Descriptors::Guest(snap), 1, 0, &user, read)
+                Descriptors::Guest(snap), 1, 0, None, &user, read)
         } else {
             graphics::prepare_cached(&self.store, self.bridge, self.gfx, &words, launch, Descriptors::Guest(snap), read)
         };
