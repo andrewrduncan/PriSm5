@@ -60,10 +60,38 @@ pub(crate) fn dim_type(dim: u32) -> Option<u32> {
 /// guest tiled with gfx10.1 non-RB+ patterns and its own pipe count, the host hashes with
 /// RB+ patterns and its own GB_ADDR_CONFIG (block-scrambled samples, R2 21:11). They pass
 /// through only with DS_NATIVE_XOR_IN_PLACE=1 (A/B tests); otherwise they take shadows.
+///
+/// Memory the host itself wrote through an XOR-mode view (native render targets, storage
+/// images: `mark_host_tiled`) holds the host's equation, so it is read in place too.
 pub fn host_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
     static XOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let xor = *XOR.get_or_init(|| std::env::var("DS_NATIVE_XOR_IN_PLACE").as_deref() == Ok("1"));
     host == NativeGfx::Gfx11 && (matches!(mode, 0 | 2 | 6 | 10) || xor && matches!(mode, 18 | 22 | 24 | 26 | 27))
+}
+
+/// Whether gfx11 implements a gfx10 SW_MODE value at all (the hang guard: _S and the non-XOR
+/// render/Z modes are undefined there), whatever equation it uses.
+pub fn host_implements_swizzle_mode(host: NativeGfx, mode: u32) -> bool {
+    host == NativeGfx::Gfx11 && matches!(mode, 0 | 2 | 6 | 10 | 18 | 22 | 24 | 26 | 27)
+}
+
+static HOST_TILED: std::sync::RwLock<Option<crate::HashSet<(u64, u32)>>> = std::sync::RwLock::new(None);
+
+/// Record that the host wrote the surface at `base` in swizzle `mode` (its own equation).
+pub fn mark_host_tiled(base: u64, mode: u32) {
+    if !(16..=27).contains(&mode) || host_tiled(base, mode) {
+        return;
+    }
+    HOST_TILED.write().unwrap().get_or_insert_with(Default::default).insert((base, mode));
+}
+
+/// Whether the host wrote the surface at `base` in `mode` (see `mark_host_tiled`).
+pub fn host_tiled(base: u64, mode: u32) -> bool {
+    HOST_TILED.read().unwrap().as_ref().is_some_and(|set| set.contains(&(base, mode)))
+}
+
+fn tsharp_base(words: &[u32; 8]) -> u64 {
+    (u64::from(words[0]) | u64::from(words[1] & 0xff) << 32) << 8
 }
 
 fn image_user(i: &Inst) -> bool {
@@ -125,9 +153,15 @@ pub fn linear_image_uses(
         // 929dfc95 hang class); the rest go through native shadows (backend-amd image table).
         let writes = i.base_name().is_some_and(|n| n.starts_with("image_store") || n.starts_with("image_atomic"));
         let compressed = words[6] & 0x0030_0000 != 0;
-        if !plain && !(native_owned() && host_swizzle_mode(host, (words[3] >> 20) & 31) && !(writes && compressed)) {
+        let sw = (words[3] >> 20) & 31;
+        let same_equation = host_swizzle_mode(host, sw) ||
+            host_implements_swizzle_mode(host, sw) && (writes || host_tiled(tsharp_base(&words), sw));
+        if !plain && !(native_owned() && same_equation && !(writes && compressed)) {
             return Err(Refusal(format!("{:#x}: T# requires a nontrivial host image layout (type {} sw {} {}{})", i.pc,
                 words[3] >> 28, (words[3] >> 20) & 31, if compressed { "compressed " } else { "" }, if writes { "written" } else { "read" })));
+        }
+        if !plain && writes {
+            mark_host_tiled(tsharp_base(&words), sw);
         }
         let guest_format = ((words[1] >> 20) & 0x1ff) as u16;
         if host_image_format(guest_format).is_none() {

@@ -338,7 +338,7 @@ fn color_regs(read: &dyn Fn(u32) -> u32, n: u32) -> crate::native_images::attach
 /// modes are undefined there), and colour memory is live in the VM: MEM's footprint when it can
 /// size the target, else its base page.
 fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) -> Option<String> {
-    let host = |sw: u32| rdna::reenc::host_swizzle_mode(rdna::reenc::NativeGfx::Gfx11, sw);
+    let host = |sw: u32| rdna::reenc::host_implements_swizzle_mode(rdna::reenc::NativeGfx::Gfx11, sw);
     let mask = read(0x28238);
     for n in 0..8 {
         let c = color_regs(read, n);
@@ -349,6 +349,8 @@ fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) ->
         if !host(sw) {
             return Some(format!("colour target {n} swizzle mode {sw} is not implemented on gfx11"));
         }
+        // Host-written in its own equation: later in-place reads of this surface match.
+        rdna::reenc::mark_host_tiled(c.base, sw);
         let spans: Vec<(u64, u64)> = match c.footprints(None) {
             Ok(r) => r.data.iter().chain(&r.metadata).map(|r| (r.start, r.end - r.start)).collect(),
             Err(_) => vec![(c.base, 4096)],
@@ -366,6 +368,11 @@ fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) ->
     }
     if z & 3 != 0 || stencil & 1 != 0 {
         let d = depth_regs(read);
+        for (bases, info, bound) in [(d.depth, z, z & 3 != 0), (d.stencil, stencil, stencil & 1 != 0)] {
+            if bound {
+                bases.iter().for_each(|&b| rdna::reenc::mark_host_tiled(b, (info >> 4) & 31));
+            }
+        }
         let spans: Vec<(u64, u64)> = match d.footprints(None) {
             Ok(r) => r.data.iter().chain(&r.metadata).map(|r| (r.start, r.end - r.start)).collect(),
             // (HTILE needs its allocation geometry: the plane bases' pages, then.)
