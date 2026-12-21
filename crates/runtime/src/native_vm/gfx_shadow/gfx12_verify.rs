@@ -510,6 +510,9 @@ mod tests {
             samplers: Vec::new(),
             images: Vec::new(),
             color_only: true,
+            host_images: false,
+            writable: Vec::new(),
+            globals: Vec::new(),
         }
     }
 
@@ -525,6 +528,15 @@ mod tests {
             instances: 1,
             index: None,
             colour_target: None,
+            depth_target: None,
+            dcc_meta: 0,
+            meta_idle: true,
+            samples: Vec::new(),
+            sample_slots: Vec::new(),
+            storage: Vec::new(),
+            storage_slots: Vec::new(),
+            depth_clear: None,
+            queued: None,
         };
         let key = CodePair::new(&draw, false);
         assert!(key == CodePair::new(&draw, false));
