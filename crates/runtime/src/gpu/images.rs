@@ -5325,6 +5325,7 @@ impl PreparedNativeStorage {
 
 #[cfg(target_os = "linux")]
 impl PreparedNativeStorage {
+    /// Data plane only. Mapping exclusion must use `guest_ranges`.
     pub fn guest_range(&self) -> (u64, u64) { (self.0.key.base, self.0.span) }
 }
 
@@ -5640,6 +5641,9 @@ fn reserve_native_images(im: &Images, color: Option<(ImageKey, u64)>, sampled: &
             footprint.planes.extend(d.guest_ranges());
         } else {
             footprint.planes.push((sample.key.base, sample.span));
+        }
+        if let Some(meta) = sample.storage_meta {
+            footprint.metadata.push((meta.base, Some(meta.span)));
         }
     }
     if let Some(d) = depth {
@@ -16739,6 +16743,11 @@ mod export_lease_tests {
         assert!(unsafe { export_compute_storage(&requests) }.is_none());
         assert!(unsafe { export_compute_storage(&[]) }.is_none());
         let lease = unsafe { export_compute_storage_with_dcc(&requests) }.unwrap();
+        let leased = lease.guest_ranges().unwrap();
+        assert_eq!(leased.planes, vec![(tex.base, size)]);
+        assert_eq!(leased.metadata, vec![(meta, Some(meta_span))]);
+        assert!(native_image_buffer_writes_conflict(&[(meta + meta_span - 1, 1)]));
+        assert!(!native_image_buffer_writes_conflict(&[(meta + meta_span, 1)]));
         assert_eq!(lease.storage_backings.len(), 1);
         assert_eq!(lease.storage_views.len(), 2);
         assert_eq!(lease.storage_views[0].descriptor, lease.storage_views[1].descriptor);
@@ -16748,6 +16757,7 @@ mod export_lease_tests {
         eprintln!("native gfx1201 compute RG32_UINT descriptor {:02x?}, size {}", lease.storage_views[0].descriptor, lease.storage_backings[0].size);
         assert!(IMAGES.try_lock().is_none());
         unsafe { lease.cancel() }.unwrap();
+        assert!(!native_image_buffer_writes_conflict(&[(meta, meta_span)]));
         assert_eq!(with(|im| im.map[&key].write_gen), before);
         assert!(!with(|im| im.native_dcc_unknown.contains(&meta)));
         let lease = unsafe { export_compute_storage_with_dcc(&requests) }.unwrap();
