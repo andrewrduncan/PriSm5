@@ -6167,7 +6167,6 @@ pub struct DrawTargetsData {
     pending_release: Option<super::vk::image_export::PendingRelease>,
     ranges: Vec<super::vk::image_export::ExternalRange>,
     reservation: Option<lease::Reservation>,
-    cache: parking_lot::MutexGuard<'static, Option<Images>>,
     repage: u64,
     finished: bool,
 }
@@ -6177,6 +6176,28 @@ pub struct DrawTargetsData {
 #[cfg(target_os = "linux")]
 pub struct DrawTargetsExport {
     data: Option<DrawTargetsData>,
+    cache: Option<parking_lot::MutexGuard<'static, Option<Images>>>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub struct DetachedDrawTargetsExport {
+    data: DrawTargetsData,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl std::ops::Deref for DetachedDrawTargetsExport {
+    type Target = DrawTargetsData;
+    fn deref(&self) -> &Self::Target { &self.data }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for DetachedDrawTargetsExport {
+    fn drop(&mut self) {
+        if !self.data.finished {
+            crate::error!("image export: abandoned or failed detached attachment group handoff");
+            super::exec::lose_device();
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -6475,7 +6496,8 @@ pub unsafe fn export_draw_exact_why(target: PreparedNativeColourTarget, samples:
 
 #[cfg(target_os = "linux")]
 fn single_colour_export(mut group: DrawTargetsExport) -> Export {
-    let DrawTargetsData { mut colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, depth, storage, sampled, depth_lease, pending_release, ranges, reservation, cache, repage, finished } = group.data.take().unwrap();
+    let DrawTargetsData { mut colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, depth, storage, sampled, depth_lease, pending_release, ranges, reservation, repage, finished } = group.data.take().unwrap();
+    let cache = group.cache.take().unwrap();
     let NativeColourExport { backing, vk_format, extent, mips, layers, generation, key, span, complete_span, dcc } = colors.pop().unwrap();
     Export { data: DrawLease { backing, vk_format, extent, mips, layers, generation, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: dcc.map(|dcc| dcc.meta.base), dcc_span: dcc.map_or(4, |dcc| dcc.meta.span), pending_release, ranges, reservation, guarded: true, complete_color_span: complete_span, key, span, repage, finished }, cache }
 }
@@ -6975,7 +6997,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             crate::info!("image export: translated pure sample hit beside overlap: total {total}, sample {key:?}, other {other:?}");
         }
     }
-    Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, reservation: Some(reservation), cache, repage, finished: false }) })
+    Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, reservation: Some(reservation), repage, finished: false }), cache: Some(cache) })
 }
 
 #[cfg(target_os = "linux")]
@@ -7180,13 +7202,28 @@ impl ComputeLease {
 
 #[cfg(target_os = "linux")]
 impl DrawTargetsExport {
-    /// A legacy colour target may know only its first page. Otherwise this
-    /// includes every colour, depth/stencil, sample and storage plane and any
-    /// associated metadata (whose length can still be unknown).
+    /// The reservation includes every attachment and prepared shader image.
+    /// See DrawTargetsData::guest_ranges for completeness requirements.
     pub fn guest_ranges(&self) -> Option<NativeImageLeaseRanges> {
-        let data = self.data.as_ref()?;
-        if data.colors.iter().any(|color| !color.complete_span) { return None; }
-        data.reservation.as_ref()?.guest_ranges()
+        self.data.as_ref()?.guest_ranges()
+    }
+
+    /// Test-only detach until the routing owner registers mapping tickets and
+    /// serializes recorder admission as required by §15 and F23.
+    /// # Safety
+    /// Satisfy the routing and mapping exclusions of Export::detach for every
+    /// plane in the group; no conflicting recorder or presentation may proceed.
+    #[cfg(test)]
+    pub unsafe fn detach(mut self) -> Result<DetachedDrawTargetsExport, Self> {
+        if self.guest_ranges().is_none_or(|ranges| ranges.metadata.iter().any(|(_, size)| size.is_none())) {
+            return Err(self);
+        }
+        let data = self.data.take().unwrap();
+        LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        GPU_IMAGES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        super::vk::image_export::set_active(false);
+        drop(self.cache.take());
+        Ok(DetachedDrawTargetsExport { data })
     }
 
     /// Return ownership after native submission. A remapped output makes the
@@ -7204,39 +7241,74 @@ impl DrawTargetsExport {
 
     fn finish(mut self, syncobj: std::os::fd::OwnedFd, point: u64, written: bool) -> Result<(), String> {
         let data = self.data.as_mut().ok_or("image group absent")?;
-        acquire_draw_images(&data.ranges, &mut data.pending_release, syncobj, point)?;
-        let im = data.cache.as_mut().ok_or("image cache absent")?;
-        drop(data.reservation.take());
-        discard_remapped_native_samples(im, &data.sampled);
+        data.acquire(syncobj, point)?;
+        let im = self.cache.as_mut().and_then(|cache| cache.as_mut()).ok_or("image cache absent")?;
+        data.complete(im, written)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl DetachedDrawTargetsExport {
+    pub fn native_wrote(mut self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
+        self.data.acquire(syncobj, point)?;
+        let mut cache = IMAGES.lock();
+        self.data.complete(cache.as_mut().ok_or("image cache absent")?, true)
+    }
+
+    pub unsafe fn cancel(mut self) -> Result<(), String> {
+        let ready = self.data.ready.0.try_clone().map_err(|e| e.to_string())?;
+        let point = self.data.ready.1;
+        self.data.acquire(ready, point)?;
+        let mut cache = IMAGES.lock();
+        self.data.complete(cache.as_mut().ok_or("image cache absent")?, false)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DrawTargetsData {
+    /// None when any colour's full span is unknown. Metadata with unknown
+    /// lengths is represented explicitly and blocks test detachment.
+    pub fn guest_ranges(&self) -> Option<NativeImageLeaseRanges> {
+        if self.colors.iter().any(|color| !color.complete_span) { return None; }
+        self.reservation.as_ref()?.guest_ranges()
+    }
+
+    fn acquire(&mut self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
+        acquire_draw_images(&self.ranges, &mut self.pending_release, syncobj, point)
+    }
+
+    fn complete(&mut self, im: &mut Images, written: bool) -> Result<(), String> {
+        drop(self.reservation.take());
+        discard_remapped_native_samples(im, &self.sampled);
         let mut changed = false;
-        for color in &data.colors {
-            if crate::mem::repaged_since(color.key.base, color.key.base.saturating_add(color.span), data.repage) {
+        for color in &self.colors {
+            if crate::mem::repaged_since(color.key.base, color.key.base.saturating_add(color.span), self.repage) {
                 changed = true;
                 if let Some((img, _, _)) = im.drop_image(&color.key) { super::exec::bury_images(vec![img]); }
             } else if written {
                 mark_native_written(im, color.key, color.backing.id, false)?;
             }
         }
-        if let Some(depth) = &data.depth_lease {
-            if native_depth_mapping_changed(&depth.request, data.repage) {
+        if let Some(depth) = &self.depth_lease {
+            if native_depth_mapping_changed(&depth.request, self.repage) {
                 changed = true;
                 if let Some((img, _, _)) = im.drop_image(&depth.key) { super::exec::bury_images(vec![img]); }
             } else if written {
-                mark_native_written(im, depth.key, data.depth.as_ref().ok_or("depth backing absent")?.backing.id, false)?;
+                mark_native_written(im, depth.key, self.depth.as_ref().ok_or("depth backing absent")?.backing.id, false)?;
             }
         }
         if written {
-            changed |= complete_native_storage(im, &data.storage, &data.storage_backings)?;
+            changed |= complete_native_storage(im, &self.storage, &self.storage_backings)?;
             super::vk::image_export::note_native_write();
             if changed { return Err("native attachment group lost a guest mapping".into()); }
         } else {
-            for storage in &data.storage {
+            for storage in &self.storage {
                 if storage_mapping_changed(storage) {
                     if let Some((img, _, _)) = im.drop_image(&storage.key) { super::exec::bury_images(vec![img]); }
                 }
             }
         }
-        data.finished = true;
+        self.finished = true;
         Ok(())
     }
 }
@@ -18767,6 +18839,45 @@ mod export_lease_tests {
         std::thread::spawn(move || unsafe { compute.cancel() }).join().unwrap().unwrap();
         assert!(!native_image_ranges_conflict(&[(storage_tex.base, crate::mem::PAGE)]));
         assert!(with(|im| im.map.contains_key(&color_key) && im.map.contains_key(&storage_key) && im.map.contains_key(&other_key)));
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU, DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn detached_attachment_group_reserves_every_target() {
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        let first = Surface { base: 0x8000_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let second = Surface { base: 0x8200_0000, ..first };
+        let other = Surface { base: 0x8400_0000, ..first };
+        let (a, b) = with(|im| (im.target(&first).unwrap().key, im.target(&second).unwrap().key));
+        let span = 0x0100_0000;
+        let targets = [(first.base, span), (second.base, span)];
+        let group = unsafe { export_draw_targets_why(&targets, &[], &[], None, None) }.unwrap();
+        assert_eq!(group.guest_ranges().unwrap().planes, targets);
+        let group = unsafe { group.detach().ok().unwrap() };
+        assert!(IMAGES.try_lock().is_some());
+        assert!(!super::super::vk::image_export::active());
+        assert!(native_image_ranges_conflict(&[(first.base + span - crate::mem::PAGE, crate::mem::PAGE)]));
+        assert!(native_image_ranges_conflict(&[(second.base + span - crate::mem::PAGE, crate::mem::PAGE)]));
+        assert!(!native_image_ranges_conflict(&[(other.base, span)]));
+        let other_target = with(|im| im.target(&other)).unwrap();
+        flush_uploads();
+        let mut exec = super::super::exec::Exec::new("detached-group-disjoint").unwrap();
+        exec.record_queued_handoff_test_clear(other_target.image, other_target.format);
+        exec.submit_for("detached group disjoint write");
+        exec.wait_own();
+        let ready = group.ready.0.try_clone().unwrap();
+        let point = group.ready.1;
+        std::thread::spawn(move || group.native_wrote(ready, point)).join().unwrap().unwrap();
+        assert!(!native_image_ranges_conflict(&targets));
+        with(|im| {
+            assert!(im.map[&a].gpu_written && im.map[&b].gpu_written);
+            assert!(im.map.contains_key(&other_target.key));
+        });
+        let group = unsafe { export_draw_targets_why(&targets, &[], &[], None, None).unwrap().detach().ok().unwrap() };
+        std::thread::spawn(move || unsafe { group.cancel() }).join().unwrap().unwrap();
+        assert!(!native_image_ranges_conflict(&targets));
         assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
     }
 
