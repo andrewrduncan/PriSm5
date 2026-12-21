@@ -315,6 +315,23 @@ impl NativeBackend {
             Some(p) => p?,
             None => {
                 let snapshot = DescriptorSnapshots { buffers: &buffers, samplers: &samplers, images: &images, ..Default::default() };
+                // (Which non-image words make a known program miss again: for the class key.)
+                {
+                    static SEEN: Mutex<Option<HashMap<u64, (Vec<Vec<u32>>, u32)>>> = Mutex::new(None);
+                    let mut seen = SEEN.lock().unwrap();
+                    let seen = seen.get_or_insert_with(Default::default);
+                    match seen.get_mut(&info.id) {
+                        Some((old, n)) if *n < 6 => {
+                            *n += 1;
+                            let diff: Vec<String> = old.iter().zip(&shape).enumerate().filter(|(_, (a, b))| a != b)
+                                .map(|(i, (a, b))| format!("non-image res {i}: {a:08x?} -> {b:08x?}")).collect();
+                            eprintln!("native table program miss again: plan {} {}", info.id, diff.join("; "));
+                            *old = shape.clone();
+                        }
+                        Some(_) => {}
+                        None => { seen.insert(info.id, (shape.clone(), 0)); }
+                    }
+                }
                 let t_miss = Instant::now();
                 let made = self.prepare_host_compute_program(&info.words, launch, snapshot,
                     reenc::ComputeHostImageTableProof { resources: &is_image, writable_resources: &written }).map(Arc::new);
