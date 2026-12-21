@@ -59,6 +59,10 @@ pub trait NativeHost: Send + Sync {
     }
     /// Shows a display buffer the GPU has finished writing (Vulkan's present).
     fn present(&self, flip: &FlipItem) -> PresentResult;
+    /// Whether `va` starts a registered display buffer (the presenter reads it linearly).
+    fn is_display_buffer(&self, _va: u64) -> bool {
+        false
+    }
     fn budget(&self) -> MemBudget;
     /// Stops the run: the title needs something the native backend does not do.
     fn refuse(&self, reason: &str) -> !;
