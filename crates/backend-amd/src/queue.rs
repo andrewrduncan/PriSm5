@@ -404,6 +404,9 @@ impl QueueHandle {
 
     /// Waits until the timeline reaches `seq` or `timeout` passed. `Ok(true)` reached.
     pub fn wait(&self, seq: u64, timeout: Duration) -> Result<bool, QueueError> {
+        // Point zero is the empty ticket, even on a newly created syncobj
+        // that has never been submitted or signalled by the kernel.
+        if seq == 0 { return Ok(true); }
         wait_any(&self.dev, &[(self.syncobj, seq)], timeout).map(|r| r.is_some())
     }
 }
