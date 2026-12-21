@@ -18304,10 +18304,11 @@ mod export_lease_tests {
         for (address, size) in [(base, end - base), (meta, 0x48000)] {
             crate::mem::MEM.lock().map(address, size, crate::mem::VmaKind::Internal, prot, 0, 0, "zero-generation sampled overlap fixture").unwrap();
         }
+        unsafe { std::ptr::write_bytes(meta as *mut u8, 0x55, 0x48000); }
         let ka = Images::key_of(&a).unwrap();
         let kb = Images::key_of(&b).unwrap();
         let mut exec = super::super::exec::Exec::new("zero-generation-overlap").unwrap();
-        // Actual translated unbound clear fills and sampled claims. No test-only
+        // Exercise the translated unbound fill operation and sampled claims. No test-only
         // assignment of the image generation or unsequenced-write flags.
         for (t, key, address, size) in [(&a, ka, meta, 0x48000), (&b, kb, meta_b, 0xf000)] {
             exec.record_dcc_fill_test(address, size, 0);
@@ -18328,7 +18329,8 @@ mod export_lease_tests {
                 let img = &im.map[&key];
                 assert!(img.gpu_written && img.source.is_none());
                 assert_eq!((img.write_gen, img.unsequenced_write), (0, false));
-                assert!(!im.pending_clears.contains_key(&key));
+                assert!(!im.pending_clears.contains_key(&key) && !im.refreshing.contains_key(&key));
+                assert_eq!(im.lookup(&key, false), Some((key, "exact")));
             }
             assert_ne!(im.map[&ka].image, im.map[&kb].image);
             assert_ne!(im.map[&ka].mem.memory, im.map[&kb].mem.memory);
