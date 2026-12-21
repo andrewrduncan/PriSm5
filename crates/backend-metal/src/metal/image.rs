@@ -100,17 +100,20 @@ impl Resolver<'_> {
 
     fn textures(&mut self, binding: &shader_msl::ImageBinding) -> Result<Vec<[u32; 8]>, String> {
         if let Some(layout) = binding.table {
+            let mapping_bound = binding.texture.len() == 2 && binding.table_extent.is_none();
             let (base, limit) = if binding.texture.len() == 2 {
                 let p = self.resolve::<2>(&binding.texture)?;
-                let base = u64::from(p[0]) | (u64::from(p[1]) << 32);
-                (
-                    base,
-                    u64::from(
-                        binding
-                            .table_extent
-                            .ok_or("unbounded pointer descriptor table")?,
-                    ),
-                )
+                // S_LOAD uses a 48-bit address. A pointer without a
+                // shader-inferred extent is bounded by its live mapping.
+                let base = u64::from(p[0]) | (u64::from(p[1] & 65535) << 32);
+                let limit = if let Some(extent) = binding.table_extent {
+                    u64::from(extent)
+                } else {
+                    let (mapped, region) = self.regions.find(base, 4)
+                        .ok_or("unmapped image table")?;
+                    region.size - (base - mapped)
+                };
+                (base, limit)
             } else {
                 let v = self.resolve::<4>(&binding.texture)?;
                 let base = u64::from(v[0]) | (u64::from(v[1] & 65535) << 32);
@@ -119,32 +122,33 @@ impl Resolver<'_> {
             };
             let start = u64::from(layout.start);
             let stride = u64::from(layout.stride);
-            let count = if binding.dynamic() {
-                if stride < 32 {
-                    return Err("invalid image descriptor stride".into());
-                }
-                if start + 32 > limit {
-                    0
-                } else {
-                    1 + (limit - start - 32) / stride
-                }
-            } else {
-                1
-            };
-            if count == 0 || count > binding.texture_slots() as u64 {
-                return Err("image descriptor table size".into());
+            if binding.dynamic() && stride < 32 {
+                return Err("invalid image descriptor stride".into());
+            }
+            if start + 32 > limit {
+                return Err("image table entry out of bounds".into());
+            }
+            let count = if binding.dynamic() { 1 + (limit - start - 32) / stride } else { 1 };
+            if count > 8192 {
+                return Err("image descriptor table span".into());
             }
             let mut textures = Vec::new();
             for i in 0..count {
                 let offset = start + i * stride;
-                if offset + 32 > limit {
-                    return Err("image table entry out of bounds".into());
-                }
                 let mut t = [0; 8];
                 for (k, word) in t.iter_mut().enumerate() {
-                    *word = self
-                        .word(base + offset + k as u64 * 4)
-                        .ok_or("unmapped image table")?;
+                    *word = self.word(base + offset + k as u64 * 4).ok_or("unmapped image table")?;
+                }
+                if binding.dynamic() {
+                    let ty = t[3] >> 28;
+                    let compatible = matches!((binding.dim, ty), (0, 8) | (1 | 2 | 5, 9)
+                        | (2, 10) | (3, 11) | (4, 12) | (5, 13));
+                    if ty < 8 || (mapping_bound && !compatible) || textures.contains(&t) {
+                        continue;
+                    }
+                }
+                if textures.len() == binding.texture_slots() {
+                    return Err("image descriptor table size".into());
                 }
                 textures.push(t);
             }
@@ -248,6 +252,13 @@ pub(super) fn pixel_format(id: u16) -> Result<(MTLPixelFormat, usize), String> {
     })
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct AttachmentPlane {
+    pub level: usize,
+    pub slice: usize,
+    pub volume: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct CopyImage {
     pub(super) texture: Texture,
@@ -259,6 +270,8 @@ pub(super) struct CopyImage {
     pub(super) levels: usize,
     pub(super) slices: u32,
     pub(super) base_slice: u32,
+    pub(super) attachment_plane: Option<AttachmentPlane>,
+    pub(super) layout_offset: u64,
     pub(super) volume: bool,
     pub(super) compressed_extent: Option<(u32, u32)>,
     pub(super) bytes: usize,
@@ -277,6 +290,8 @@ impl CopyImage {
         }
         let pipeline = layout_pipeline(device, pipeline)?;
         let mut geometry = TransferGeometry::default();
+        let (texture_level, texture_slice, texture_volume) = self.attachment_plane
+            .map_or((0, 0, self.volume), |plane| (plane.level, plane.slice, plane.volume));
         for level in 0..self.levels {
             let mip_index = self.first + level;
             let mip = &self.layout.mips[mip_index];
@@ -285,12 +300,12 @@ impl CopyImage {
             });
             for slice in 0..self.slices {
                 geometry.push(
-                    self.layout.plane_offsets(mip_index, self.base_slice + slice).upload_table(0),
+                    self.layout.plane_offsets(mip_index, self.base_slice + slice).upload_table(self.layout_offset),
                     [mip.width, mip.height, self.bytes as u32],
                     size([width, height, 1]),
-                    level,
-                    slice as usize,
-                    self.volume,
+                    texture_level + level,
+                    texture_slice + slice as usize,
+                    texture_volume,
                 );
             }
         }
@@ -362,6 +377,7 @@ impl CopyImage {
                         let offsets = self.layout.plane_offsets(self.first + level, self.base_slice + slice);
                         for y in 0..mip.height as usize {
                             for (x, guest_offset) in offsets.row(y).enumerate() {
+                                let guest_offset = guest_offset - self.layout_offset as usize;
                                 let packed = data
                                     .as_mut_ptr()
                                     .add(y * row + x * metal_bytes);
@@ -716,7 +732,24 @@ pub(super) fn blit_staged(
     for c in copies {
         if !download || c.written {
             let (src, dst) = if download { (&c.texture, &c.staging) } else { (&c.staging, &c.texture) };
-            unsafe { encoder.copyFromTexture_toTexture(src, dst); }
+            unsafe {
+                if let Some(plane) = c.attachment_plane {
+                    let staging = (0, 0, MTLOrigin { x: 0, y: 0, z: 0 });
+                    let attachment = (
+                        plane.level,
+                        if plane.volume { 0 } else { plane.slice },
+                        MTLOrigin { x: 0, y: 0, z: if plane.volume { plane.slice } else { 0 } },
+                    );
+                    let (source, destination) = if download { (attachment, staging) } else { (staging, attachment) };
+                    let mip = &c.layout.mips[c.first];
+                    encoder.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        src, source.1, source.0, source.2, size([mip.width, mip.height, 1]), dst,
+                        destination.1, destination.0, destination.2,
+                    );
+                } else {
+                    encoder.copyFromTexture_toTexture(src, dst);
+                }
+            }
         }
     }
     encoder.endEncoding();
@@ -918,6 +951,17 @@ pub(super) fn texture_words(mut t: [u32; 8]) -> [u32; 8] {
     t
 }
 
+pub(super) fn plane_range(layout: &Layout, address: u64, bytes: usize, mip: usize, slice: u32) -> Range<u64> {
+    let plane = &layout.mips[mip];
+    let start = address + u64::from(slice) * layout.slice_size + plane.offset;
+    let size = if plane.tail.is_some() {
+        1u64 << layout.block_log2
+    } else {
+        u64::from(plane.pitch) * u64::from(plane.padded_height) * bytes as u64
+    };
+    start..start + size
+}
+
 impl ImageView {
     pub(super) fn subresources(&self) -> Vec<ImagePart> {
         if self.layout.thick() {
@@ -926,12 +970,7 @@ impl ImageView {
         (self.first..self.first + self.levels).flat_map(|level| {
             (self.base_slice..self.base_slice + self.slices).map(move |slice| {
                 let mip = &self.layout.mips[level];
-                let start = self.address + u64::from(slice) * self.layout.slice_size + mip.offset;
-                let bytes = if mip.tail.is_some() {
-                    1u64 << self.layout.block_log2
-                } else {
-                    u64::from(mip.pitch) * u64::from(mip.padded_height) * self.bytes as u64
-                };
+                let bytes = plane_range(&self.layout, self.address, self.bytes, level, slice);
                 let tail = mip.tail.and_then(|(x, y)| {
                     let x = x..x + mip.width;
                     let y = y..y + mip.height;
@@ -942,7 +981,7 @@ impl ImageView {
                         y,
                     })
                 });
-                ImagePart { bytes: start..start + bytes, tail }
+                ImagePart { bytes, tail }
             })
         }).collect()
     }
@@ -1025,7 +1064,7 @@ pub(super) fn image_view(
     let base_slice = (t[4] >> 16) & 0x1fff;
     let (texture_type, slices) = match (dim, ty) {
         (0, 8) | (1, 9) => (MTLTextureType::Type2D, 1),
-        (5, 9) if depth == 1 && base_slice == 0 => (MTLTextureType::Type2DArray, 1),
+        (3 | 5, 9) if !cube && depth == 1 && base_slice == 0 => (MTLTextureType::Type2DArray, 1),
         (2, 10) | (2, 9) => (MTLTextureType::Type3D, depth),
         (3, 11)
             if cube && depth % 6 == 0 && base_slice % 6 == 0 && depth > base_slice =>
@@ -1409,7 +1448,7 @@ impl Cache {
         let mut id_base = 0;
         let mut textures: Vec<(Texture, bool)> = Vec::new();
         let mut samplers = Vec::new();
-        let mut copies: Vec<(u64, CopyImage)> = Vec::new();
+        let mut copies: Vec<(u64, bool, CopyImage)> = Vec::new();
         let mut gpu_uploads = Vec::new();
         let mut sparse_uploads = Vec::new();
         let mut refilled = Vec::new();
@@ -1462,8 +1501,43 @@ impl Cache {
                 };
                 let (view, subresources) = geometry.as_ref();
                 let class = view.class;
-                let backing = regions.find(view.address, view.size);
-                let sparse = backing.is_none()
+                let backing = regions.find(view.address, view.size)
+                    .map(|(base, region)| (view.address - base, 0, region))
+                    .or_else(|| {
+                        // An image view can select mapped planes of a larger
+                        // allocation whose other mips or layers are unmapped.
+                        let start = subresources.iter().map(|part| part.bytes.start).min()?;
+                        let end = subresources.iter().map(|part| part.bytes.end).max()?;
+                        regions.find(start, end - start)
+                            .map(|(base, region)| (start - base, start - view.address, region))
+                    });
+                let snapshot = if backing.is_none() && !binding.written {
+                    if let Some(read) = regions.guest_reader {
+                        if access != ImageAccess::Host {
+                            return Ok(None);
+                        }
+                        let start = subresources.iter().map(|part| part.bytes.start).min().unwrap();
+                        let end = subresources.iter().map(|part| part.bytes.end).max().unwrap();
+                        let size = (end - start) as usize;
+                        // Keep the CPU fallback per view bounded. Streams with
+                        // unmapped planes still use the sparse path.
+                        if size <= 8 * 1024 * 1024 {
+                            let buffer = device.newBufferWithLength_options(size, MTLResourceOptions::StorageModeShared)
+                                .ok_or("guest image snapshot allocation")?;
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts_mut(buffer.contents().cast::<u8>().as_ptr(), size)
+                            };
+                            read(start, bytes).then_some((start - view.address, buffer))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let sparse = backing.is_none() && snapshot.is_none()
                     && !view.volume && !view.layout.thick() && view.bytes != 12
                     && !binding.written && t[6] & (1 << 21) == 0;
                 if sparse && access == ImageAccess::Linear {
@@ -1472,7 +1546,7 @@ impl Cache {
                 let (texture, copy) = if sparse {
                     let (texture, uploads) = self.sparse_read(
                         device, regions, (words, binding.dim, view.cube), view, subresources,
-                    )?;
+                    ).inspect_err(|reason| trace_unmapped_image(regions, view, code_base, binding, &t, reason))?;
                     if !textures.iter().any(|(other, _)| other.gpuResourceID() == texture.gpuResourceID()) {
                         let id = resource_id(&texture);
                         if access == ImageAccess::Host {
@@ -1495,17 +1569,16 @@ impl Cache {
                     }
                     (texture, None)
                 } else {
-                    let (base, region) = backing.ok_or_else(|| {
-                        if std::env::var_os("DS_METAL_TRACE_IMAGE").is_some() {
-                            let prev = regions.entries.range(..=view.address).next_back().map(|(&base, r)| (base, r.size));
-                            let next = regions.entries.range(view.address..).next().map(|(&base, r)| (base, r.size));
-                            trace_image(code_base, binding, &t, "unmapped image",
-                                format_args!("span={:#x}+{:#x} prev={prev:x?} next={next:x?}", view.address, view.size));
-                        }
-                        "unmapped image"
-                    })?;
-                    let offset = (view.address - base) as usize;
-                    let needs_staging = view.needs_staging(device, offset as u64);
+                    let (offset, layout_offset, generation, buffer) = if let Some((offset, layout_offset, region)) = backing {
+                        (offset, layout_offset, region.generation, &region.buffer)
+                    } else if let Some((layout_offset, buffer)) = &snapshot {
+                        (0, *layout_offset, u64::MAX, buffer)
+                    } else {
+                        trace_unmapped_image(regions, view, code_base, binding, &t, "unmapped image");
+                        return Err("unmapped image".into());
+                    };
+                    let needs_staging = snapshot.is_some() || layout_offset != 0 || view.needs_staging(device, offset);
+                    let offset = offset as usize;
                     let clear = if t[6] & (1 << 21) != 0 {
                         if access != ImageAccess::Host {
                             return Ok(None);
@@ -1518,7 +1591,7 @@ impl Cache {
                     } else {
                         None
                     };
-                    let key = (words, region.generation, binding.dim, view.cube);
+                    let key = (words, generation, binding.dim, view.cube);
                     let (texture, staging) = if let Some(pair) = self.textures.get(&key) {
                         pair.clone()
                     } else {
@@ -1527,9 +1600,7 @@ impl Cache {
                         let row = mip.pitch as usize * view.bytes;
                         let at = offset + mip.offset as usize;
                         let view = if !needs_staging {
-                            region
-                                .buffer
-                                .newTextureWithDescriptor_offset_bytesPerRow(&desc, at, row)
+                            buffer.newTextureWithDescriptor_offset_bytesPerRow(&desc, at, row)
                         } else {
                             None
                         };
@@ -1554,13 +1625,15 @@ impl Cache {
                     let copy = staging.map(|staging| CopyImage {
                         texture: texture.clone(),
                         staging,
-                        buffer: region.buffer.clone(),
+                        buffer: buffer.clone(),
                         offset,
                         layout: layout.clone(),
                         first,
                         levels,
                         slices,
                         base_slice,
+                        attachment_plane: None,
+                        layout_offset,
                         volume,
                         compressed_extent: compressed.then_some((width, height)),
                         bytes,
@@ -1595,13 +1668,13 @@ impl Cache {
                 ids[id_base + class * slots + entry] =
                     unsafe { std::mem::transmute::<MTLResourceID, u64>(texture.gpuResourceID()) };
                 if let Some(copy) = copy {
-                    if let Some((_, old)) = copies
+                    if let Some((_, _, old)) = copies
                         .iter_mut()
-                        .find(|(_, c)| c.texture.gpuResourceID() == texture.gpuResourceID())
+                        .find(|(_, _, c)| c.texture.gpuResourceID() == texture.gpuResourceID())
                     {
                         old.written |= binding.written;
                     } else {
-                        copies.push((u64::from(t[0]) << 8 | u64::from(t[1] & 255) << 40, copy));
+                        copies.push((view.address, snapshot.is_some(), copy));
                     }
                 }
                 if let Some((_, written)) = textures
@@ -1645,16 +1718,16 @@ impl Cache {
             id_base += binding.argument_slots();
         }
         let mut cpu_copies = Vec::new();
-        for (address, mut copy) in copies {
+        for (address, snapshot, mut copy) in copies {
             let id = resource_id(&copy.texture);
-            let resident = access == ImageAccess::Host && !copy.written && copy.clear.is_none();
+            let resident = access == ImageAccess::Host && !snapshot && !copy.written && copy.clear.is_none();
             if resident {
                 let texture_id = copy.texture.gpuResourceID();
                 let source = ranges.iter().filter(|(_, other, _, _)| *other == texture_id)
                     .map(|(part, _, _, _)| {
                         let start = part.bytes.start;
                         let size = (part.bytes.end - start) as usize;
-                        let offset = copy.offset + (start - address) as usize;
+                        let offset = copy.offset + (start - address - copy.layout_offset) as usize;
                         (start, size, Some((offset, &copy.buffer)))
                     });
                 let Some(entry) = self.resident_read(regions.image_write_watch, id, address, source) else { continue };
@@ -1719,6 +1792,18 @@ impl Cache {
             ranges,
         }))
     }
+}
+
+fn trace_unmapped_image(
+    regions: &Regions, view: &ImageView, code: u64, binding: &shader_msl::ImageBinding, t: &[u32; 8], reason: &str,
+) {
+    if std::env::var_os("DS_METAL_TRACE_IMAGE").is_none() {
+        return;
+    }
+    let prev = regions.entries.range(..=view.address).next_back().map(|(&base, r)| (base, r.size));
+    let next = regions.entries.range(view.address..).next().map(|(&base, r)| (base, r.size));
+    trace_image(code, binding, t, reason,
+        format_args!("span={:#x}+{:#x} prev={prev:x?} next={next:x?}", view.address, view.size));
 }
 
 fn trace_image(code: u64, binding: &shader_msl::ImageBinding, t: &[u32; 8], reason: &str, context: std::fmt::Arguments<'_>) {

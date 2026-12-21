@@ -76,9 +76,14 @@ impl Dcc {
         layout: &Layout,
         register_clear: bool,
     ) -> Result<(), String> {
-        let (min, max) = self.extents()?;
+        let candidates = || self.chain_extents(layout);
+        let (min, max) = if layout.mips.len() == 1 {
+            self.extents()?
+        } else {
+            extent_bounds(candidates()).ok_or("DCC metadata alignment")?
+        };
         let observed = regions.observed_fill(self.meta).filter(|&(size, value)| {
-            self.valid_extent(size) && value == u32::from_le_bytes([value as u8; 4])
+            (if layout.mips.len() == 1 { self.valid_extent(size) } else { candidates().any(|n| n == size) }) && value == u32::from_le_bytes([value as u8; 4])
         });
         let size = observed.map_or(max, |(size, _)| size);
         let (meta, code) = self.inspect(regions, layout, size)?;
@@ -92,7 +97,7 @@ impl Dcc {
             return Err("DCC image clear registers unavailable".into());
         }
         let texel = self.clear_texel(code)?;
-        write_plane(regions, self.data, layout, &texel[..self.bytes as usize])?;
+        write_levels(regions, self.data, layout, &texel[..self.bytes as usize], layout.mips.len())?;
         // The payload is now authoritative. Restoring an expanded state
         // also distinguishes a subsequent fill of the same clear code.
         unsafe { meta.as_ptr().write_bytes(0xff, size as usize) };
@@ -160,18 +165,6 @@ impl Dcc {
     }
 }
 
-fn metadata_extents(
-    address: u64,
-    width: u32,
-    height: u32,
-    pixels_log2: u32,
-    block_log2: impl Fn(u32, u32) -> u32,
-) -> impl Iterator<Item = u64> {
-    metadata_blocks(address, pixels_log2, block_log2).map(move |(block, w, h)| {
-        u64::from(width.div_ceil(w)) * u64::from(height.div_ceil(h)) * block
-    })
-}
-
 fn metadata_blocks(
     address: u64,
     pixels_log2: u32,
@@ -213,15 +206,6 @@ fn uniform_metadata(ptr: NonNull<u8>, size: u64, pattern: [u8; 8]) -> bool {
         .all(|bytes| bytes == pattern)
 }
 
-fn write_plane(
-    regions: &Regions,
-    address: u64,
-    layout: &Layout,
-    texel: &[u8],
-) -> Result<(), String> {
-    write_levels(regions, address, layout, texel, 1)
-}
-
 fn write_levels(
     regions: &Regions,
     address: u64,
@@ -230,15 +214,19 @@ fn write_levels(
     levels: usize,
 ) -> Result<(), String> {
     let ptr = mapped_bytes(regions, address, layout.slice_size).ok_or("unmapped clear destination")?;
-    for (level, mip) in layout.mips.iter().take(levels).enumerate() {
-        let offsets = layout.plane_offsets(level, 0);
-        for y in 0..mip.height as usize {
-            for offset in offsets.row(y) {
-                unsafe { std::ptr::copy_nonoverlapping(texel.as_ptr(), ptr.as_ptr().add(offset), texel.len()); }
-            }
-        }
+    for level in 0..levels {
+        write_plane_texels(ptr, 0, layout, level, 0, texel);
     }
     Ok(())
+}
+
+fn write_plane_texels(ptr: NonNull<u8>, base: u64, layout: &Layout, mip: usize, slice: u32, texel: &[u8]) {
+    let offsets = layout.plane_offsets(mip, slice);
+    for y in 0..layout.mips[mip].height as usize {
+        for offset in offsets.row(y) {
+            unsafe { std::ptr::copy_nonoverlapping(texel.as_ptr(), ptr.as_ptr().add(offset - base as usize), texel.len()); }
+        }
+    }
 }
 
 pub(super) fn dcc_view_addresses(t: [u32; 8]) -> Result<(u64, u64), &'static str> {
@@ -259,9 +247,20 @@ pub(super) fn dcc_view_addresses(t: [u32; 8]) -> Result<(u64, u64), &'static str
     Ok((address, meta))
 }
 
+pub(super) struct DccBinding {
+    pub dcc: Dcc,
+    pub generations: [u64; 2],
+    extent: u64,
+    levels: usize,
+}
+
 impl Regions {
     pub(super) fn resolve_dcc(&mut self, dcc: Dcc, layout: &Layout) -> Result<(), String> {
-        let (_, extent) = dcc.extents()?;
+        let extent = if layout.mips.len() == 1 {
+            dcc.extents()?.1
+        } else {
+            extent_bounds(dcc.chain_extents(layout)).ok_or("DCC metadata alignment")?.1
+        };
         let (_, data) = self
             .find(dcc.data, layout.slice_size)
             .ok_or("unmapped DCC texels")?;
@@ -269,15 +268,10 @@ impl Regions {
         let generations = [data.generation, meta.generation];
         // The latest attachment binding claims its metadata. Previous T#
         // aliases must establish a new binding before reusing these bytes.
-        self.dcc.retain(|&base, (old, _)| {
-            base == dcc.data
-                || old.meta >= dcc.meta + extent
-                || old
-                    .meta
-                    .saturating_add(old.extents().map_or(0, |(_, max)| max))
-                    <= dcc.meta
+        self.dcc.retain(|&base, old| {
+            base == dcc.data || !overlaps(dcc.meta, extent, old.dcc.meta, old.extent)
         });
-        self.dcc.insert(dcc.data, (dcc, generations));
+        self.dcc.insert(dcc.data, DccBinding { dcc, generations, extent, levels: layout.mips.len() });
         dcc.resolve(self, layout, true)
     }
 
@@ -296,12 +290,6 @@ impl Regions {
             .ok_or("unsupported DCC image format")?
             .bytes();
         let pipe_aligned = t[6] >> 19 & 1 != 0;
-        if layout.mips.len() > 1 {
-            let dcc = Dcc {
-                data: address, meta, width, height, format, bytes, pipe_aligned, clear: [0; 2],
-            };
-            return self.resolve_dcc_chain(dcc, layout, written);
-        }
         let dcc = Dcc {
             data: address,
             meta,
@@ -312,23 +300,46 @@ impl Regions {
             pipe_aligned,
             clear: [0; 2],
         };
+        let has_attachment_history = self.dcc_attachment_history.get(&address).is_some_and(|&generation| {
+            self.find(address, layout.slice_size)
+                .is_some_and(|(_, region)| region.generation == generation)
+        });
+        // A shader-only image starts from its guest payload. A tracked metadata
+        // fill or an attachment binding still takes precedence over that upload.
+        let guest_backed = !has_attachment_history && self.observed_fill(meta).is_none();
         let mut conflicts_with_binding = false;
-        if let Some(&(bound, generations)) = self.dcc.get(&address) {
+        if let Some(binding) = self.dcc.get(&address) {
+            let bound = binding.dcc;
             let current = self.find(address, layout.slice_size).zip(self.find(bound.meta, 4))
-                .is_some_and(|((_, data), (_, metadata))| generations == [data.generation, metadata.generation]);
+                .is_some_and(|((_, data), (_, metadata))| binding.generations == [data.generation, metadata.generation]);
             if current {
                 // The binding supplies the compression and clear format.
                 // Materialize raw bytes before a same-sized alias reinterprets them.
                 let matching = meta == bound.meta && bytes == bound.bytes
                     && width == bound.width && height == bound.height
-                    && pipe_aligned == bound.pipe_aligned;
+                    && pipe_aligned == bound.pipe_aligned && binding.levels == layout.mips.len();
                 if matching {
-                    return bound.resolve(self, layout, true).map(|()| None);
+                    return bound.resolve(self, layout, true).map(|()| None).or_else(|reason| {
+                        if guest_backed && matches!(reason.as_str(), "unmapped DCC metadata" | "nonuniform DCC metadata") {
+                            Ok(None)
+                        } else {
+                            Err(reason)
+                        }
+                    });
                 }
-                conflicts_with_binding = overlaps(
-                    meta, dcc.extents()?.1, bound.meta, bound.extents()?.1,
-                );
+                let extent = if layout.mips.len() == 1 {
+                    dcc.extents()?.1
+                } else {
+                    extent_bounds(dcc.chain_extents(layout)).ok_or("DCC metadata alignment")?.1
+                };
+                conflicts_with_binding = overlaps(meta, extent, bound.meta, binding.extent);
             }
+        }
+        if layout.mips.len() > 1 {
+            if conflicts_with_binding {
+                return Err("DCC image differs from its color binding".into());
+            }
+            return self.resolve_dcc_chain(dcc, layout, written, guest_backed);
         }
         // As with Vulkan's claim_cleared, an image can first be used as a T#
         // after a full metadata fill with an inline clear code.
@@ -347,15 +358,15 @@ impl Regions {
             // A storage view can materialize an inline clear when its
             // metadata extent is known and no other attachment owns it.
             Ok((_, 0 | 0x40 | 0x80 | 0xc0))
-                if min == max && !conflicts_with_binding && !self.dcc.values().any(|(other, _)| {
-                    other.data != address
-                        && other.extents().is_ok_and(|(_, end)| overlaps(meta, max, other.meta, end))
+                if min == max && !conflicts_with_binding && !self.dcc.values().any(|other| {
+                    other.dcc.data != address && overlaps(meta, max, other.dcc.meta, other.extent)
                 }) =>
             {
                 dcc.resolve(self, layout, false).map(|()| None)
             }
             Ok((_, 0x10 | 0x20)) => Err("DCC image clear registers unavailable".into()),
             _ if conflicts_with_binding => Err("DCC image differs from its color binding".into()),
+            Err(reason) if guest_backed && matches!(reason.as_str(), "unmapped DCC metadata" | "nonuniform DCC metadata") => Ok(None),
             _ => Err("DCC image without a color binding or full fill".into()),
         }
     }
@@ -364,6 +375,7 @@ impl Regions {
         dcc: Dcc,
         layout: &Layout,
         written: bool,
+        guest_backed: bool,
     ) -> Result<Option<[u8; 16]>, String> {
         let (_, maximum) = extent_bounds(dcc.chain_extents(layout)).ok_or("DCC metadata alignment")?;
         let witness = self.observed_fill(dcc.meta).filter(|&(size, value)| {
@@ -371,8 +383,11 @@ impl Regions {
                 && dcc.chain_extents(layout).any(|candidate| candidate == size)
         });
         let size = witness.map_or(maximum, |(size, _)| size);
-        let (meta, code) = dcc.inspect(self, layout, size)
-            .map_err(|error| format!("mipmapped {error}"))?;
+        let (meta, code) = match dcc.inspect(self, layout, size) {
+            Ok(state) => state,
+            Err(reason) if guest_backed && matches!(reason.as_str(), "unmapped DCC metadata" | "nonuniform DCC metadata") => return Ok(None),
+            Err(reason) => return Err(format!("mipmapped {reason}")),
+        };
         if code == 0xff {
             return Ok(None);
         }
@@ -384,9 +399,7 @@ impl Regions {
             return Ok(Some(texel));
         }
         if witness.is_none_or(|(_, value)| value as u8 != code)
-            || self.dcc.values().any(|(other, _)| {
-                other.extents().is_ok_and(|(_, end)| overlaps(dcc.meta, size, other.meta, end))
-            })
+            || self.dcc.values().any(|other| overlaps(dcc.meta, size, other.dcc.meta, other.extent))
         {
             return Err("mipmapped DCC storage clear lacks a full fill".into());
         }
@@ -430,16 +443,16 @@ fn mipmapped_dcc_clear_and_expanded_payload() {
         size: extent.0 + 8, generation: 2, buffer: meta.clone(), retire: None,
     });
     assert!(regions.fill_metadata(dcc.meta, extent.0, 0xc0c0c0c0));
-    assert_eq!(regions.resolve_dcc_chain(dcc, &layout, false).unwrap().unwrap()[..4], [255; 4]);
+    assert_eq!(regions.resolve_dcc_chain(dcc, &layout, false, false).unwrap().unwrap()[..4], [255; 4]);
     assert_eq!(unsafe { meta.contents().cast::<u8>().as_ptr().read() }, 0xc0);
-    assert_eq!(regions.resolve_dcc_chain(dcc, &layout, true).unwrap(), None);
-    assert_eq!(regions.resolve_dcc_chain(dcc, &layout, false).unwrap(), None);
+    assert_eq!(regions.resolve_dcc_chain(dcc, &layout, true, false).unwrap(), None);
+    assert_eq!(regions.resolve_dcc_chain(dcc, &layout, false, false).unwrap(), None);
     for (level, mip) in layout.mips.iter().enumerate() {
         let offset = layout.offset(level, 0, mip.width - 1, mip.height - 1) as usize;
         assert_eq!(unsafe { data.contents().cast::<u8>().as_ptr().add(offset).cast::<u32>().read() }, u32::MAX);
     }
     unsafe { meta.contents().cast::<u8>().as_ptr().add(extent.0 as usize - 1).write(0xc0); }
-    assert_eq!(regions.resolve_dcc_chain(dcc, &layout, false).unwrap_err(), "mipmapped nonuniform DCC metadata");
+    assert_eq!(regions.resolve_dcc_chain(dcc, &layout, false, false).unwrap_err(), "mipmapped nonuniform DCC metadata");
 }
 
 #[cfg(test)]
@@ -559,10 +572,24 @@ fn dcc_and_htile_fast_clear_gpu_oracle() {
         regions.resolve_dcc_view(view, dcc.format, &layout, true).unwrap_err(),
         "DCC image differs from its color binding",
     );
+    // A rebind displaces clear registers, but the previous payload's
+    // mapping still has attachment history until it is replaced.
+    regions.dcc.remove(&dcc.data);
+    regions.dcc_attachment_history.insert(dcc.data, 1);
+    unsafe { meta.contents().cast::<u8>().as_ptr().write(0xff) };
+    assert_eq!(
+        regions.resolve_dcc_view(view, dcc.format, &layout, false).unwrap_err(),
+        "DCC image without a color binding or full fill",
+    );
+    regions.entries.get_mut(&dcc.data).unwrap().generation += 1;
+    assert_eq!(regions.resolve_dcc_view(view, dcc.format, &layout, false).unwrap(), None);
+    assert_eq!(unsafe { meta.contents().cast::<u8>().as_ptr().read() }, 0xff);
     let htile = Htile {
         address: dcc.meta,
         width: dcc.width,
         height: dcc.height,
+        mip: 0,
+        slice: 0,
         z_only: true,
         depth_clear: 0.625,
         stencil_clear: 0,
@@ -703,14 +730,14 @@ impl Regions {
     }
 }
 
-/// A whole HTILE subresource, single-sample SW_64KB_Z_X. The gfx10
-/// Addrlib HTILE allocation uses four bytes per 8x8 tile and a metadata
-/// block of at least 2 KiB per pipe.
+/// Single-sample SW_64KB_Z_X metadata. Mips in the tail share one block.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Htile {
     pub address: u64,
     pub width: u32,
     pub height: u32,
+    pub mip: usize,
+    pub slice: u32,
     pub z_only: bool,
     pub depth_clear: f32,
     pub stencil_clear: u8,
@@ -723,68 +750,176 @@ impl Htile {
         depth: (u64, &Layout, u32),
         stencil: Option<(u64, &Layout)>,
     ) -> Result<(), String> {
-        let candidates = || {
-            metadata_extents(
-                self.address,
-                self.width,
-                self.height,
-                4,
-                |pipes, interleave| (11 + pipes).max(interleave + pipes).max(12),
-            )
-        };
-        let (min, max) = extent_bounds(candidates()).ok_or("HTILE alignment")?;
-        let observed = regions
-            .observed_fill(self.address)
-            .filter(|&(size, _)| candidates().any(|candidate| candidate == size));
-        let size = observed.map_or(max, |(size, _)| size);
         let (depth_base, depth_layout, bytes) = depth;
-        if overlaps(self.address, size, depth_base, depth_layout.slice_size)
-            || stencil.is_some_and(|(base, layout)| {
-                overlaps(self.address, size, base, layout.slice_size)
-                    || overlaps(depth_base, depth_layout.slice_size, base, layout.slice_size)
+        let levels = depth_layout.mips.len();
+        let first_tail = depth_layout.mips.iter().position(|mip| mip.tail.is_some()).unwrap_or(levels);
+        let tail = self.mip >= first_tail;
+        let mips = if tail { first_tail..levels } else { self.mip..self.mip + 1 };
+        let mut candidates = Vec::new();
+        for (block, width, height) in metadata_blocks(self.address, 4, |pipes, interleave| {
+            (11 + pipes).max(interleave + pipes).max(12)
+        }) {
+            let footprint = |level| {
+                let div = 1u32 << level;
+                block * u64::from(self.width.div_ceil(div).div_ceil(width))
+                    * u64::from(self.height.div_ceil(div).div_ceil(height))
+            };
+            let tail_size = if first_tail < levels { block } else { 0 };
+            let stride = tail_size + (0..first_tail).map(footprint).sum::<u64>();
+            let (offset, size) = if tail {
+                (0, block)
+            } else {
+                (tail_size + (self.mip + 1..first_tail).map(footprint).sum::<u64>(), footprint(self.mip))
+            };
+            let address = self.address + u64::from(self.slice) * stride + offset;
+            let candidate = (address, size, stride, block);
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        if candidates.is_empty() {
+            return Err("HTILE alignment".into());
+        }
+        let plane = |base, layout, bytes, mip| image::plane_range(layout, base, bytes, mip, self.slice);
+        let depth_planes: Vec<_> = mips.clone().map(|mip| plane(depth_base, depth_layout, bytes as usize, mip)).collect();
+        let stencil_planes: Vec<_> = stencil.into_iter().flat_map(|(base, layout)| {
+            mips.clone().map(move |mip| image::plane_range(layout, base, 1, mip, self.slice))
+        }).collect();
+        let inspect = |address, size| {
+            if depth_planes.iter().chain(&stencil_planes).any(|r| overlaps(address, size, r.start, r.end - r.start)) {
+                return Err("HTILE overlaps attachment payload");
+            }
+            let meta = mapped_bytes(regions, address, size).ok_or("unmapped HTILE metadata")?;
+            let word = unsafe { meta.cast::<u32>().as_ptr().read() };
+            let w = word.to_le_bytes();
+            if !uniform_metadata(meta, size, [w[0], w[1], w[2], w[3], w[0], w[1], w[2], w[3]]) {
+                return Err("nonuniform HTILE metadata");
+            }
+            Ok((meta, word))
+        };
+        // A base fill identifies the hardware block size when exactly one
+        // candidate slice stride divides the fill's length. The metadata can
+        // already be expanded after our first resolve of the same fill.
+        let base_fill = regions.observed_fill(self.address);
+        let confirms = |address, size, value| {
+            inspect(address, size).is_ok_and(|(_, word)| word == value || word == u32::MAX)
+        };
+        let mut block_witnesses = candidates.iter().filter(|&&(address, size, stride, _)| {
+            base_fill.is_some_and(|(len, value)| {
+                len % stride == 0 && len / stride > u64::from(self.slice) && confirms(address, size, value)
             })
+        });
+        if let Some(&(_, _, _, block)) = block_witnesses.next()
+            && block_witnesses.next().is_none()
         {
-            return Err("HTILE overlaps attachment payload".into());
+            match regions.htile_block.get() {
+                None => regions.htile_block.set(Some(block)),
+                Some(previous) if previous != block => regions.htile_block.set(Some(0)),
+                _ => {}
+            }
         }
-        let meta = mapped_bytes(regions, self.address, size).ok_or("unmapped HTILE metadata")?;
-        let word = unsafe { meta.cast::<u32>().as_ptr().read() };
-        let w = word.to_le_bytes();
-        if !uniform_metadata(meta, size, [w[0], w[1], w[2], w[3], w[0], w[1], w[2], w[3]]) {
-            return Err("nonuniform HTILE metadata".into());
+        let mut selected = None;
+        let mut disagrees = false;
+        for &(address, size, stride, block) in &candidates {
+            let matches_block = regions.htile_block.get() == Some(block);
+            let local_fill = regions.observed_fill(address)
+                .is_some_and(|(len, value)| len == size && confirms(address, size, value));
+            let whole_fill = base_fill.is_some_and(|(len, value)| {
+                len == stride && self.slice == 0 && confirms(address, size, value)
+            });
+            if matches_block || local_fill || whole_fill {
+                disagrees |= selected.replace((address, size)).is_some_and(|old| old != (address, size));
+            }
         }
+        let (address, size) = if let Some(range) = selected.filter(|_| !disagrees) {
+            range
+        } else if candidates.iter().all(|&(address, size, _, _)| (address, size) == (candidates[0].0, candidates[0].1)) {
+            (candidates[0].0, candidates[0].1)
+        } else {
+            if candidates.iter().all(|&(address, size, _, _)| inspect(address, size).is_ok_and(|(_, word)| word == u32::MAX)) {
+                return Ok(());
+            }
+            if std::env::var_os("DS_METAL_TRACE_TARGET_VIEWS").is_some() {
+                type Key = (u64, usize, u32);
+                static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<Key>>> =
+                    std::sync::LazyLock::new(Mutex::default);
+                let mut seen = SEEN.lock().unwrap();
+                if seen.len() < 512 && seen.insert((self.address, self.mip, self.slice)) {
+                    let states: Vec<_> = candidates.iter().map(|&(address, size, stride, block)| (
+                        address, size, stride, block, regions.observed_fill(address), inspect(address, size).map(|(_, word)| word),
+                    )).collect();
+                    eprintln!("Metal HTILE extent ambiguous at {:#x}: {}x{}, mip {}, slice {}, base fill {:?}, candidates {states:x?}",
+                        self.address, self.width, self.height, self.mip, self.slice, regions.observed_fill(self.address));
+                }
+            }
+            return Err("HTILE metadata extent ambiguous".into());
+        };
+        let (meta, word) = inspect(address, size)?;
         if word == u32::MAX {
             return Ok(());
         }
-        if min != max && observed.is_none_or(|(_, value)| value != word) {
-            return Err("HTILE metadata extent ambiguous".into());
-        }
-        // Vulkan images::htile_clears: ZMASK zero denotes DB_DEPTH_CLEAR.
-        // A zero word also clears stencil when the combined layout is active.
-        if word & 15 != 0 || (!self.z_only && word != 0) {
+        if word & 15 != 0 {
             return Err("unsupported HTILE state".into());
         }
+        let clear_stencil = !self.z_only && word == 0;
         if !self.depth_clear.is_finite() || !(0.0..=1.0).contains(&self.depth_clear) {
             return Err("invalid HTILE depth clear".into());
         }
-        if mapped_bytes(regions, depth_base, depth_layout.slice_size).is_none()
-            || stencil.is_some_and(|(base, layout)| {
-                mapped_bytes(regions, base, layout.slice_size).is_none()
-            })
-        {
-            return Err("unmapped HTILE attachment".into());
+        if depth_planes.iter().any(|z| stencil_planes.iter().any(|s| overlaps(z.start, z.end - z.start, s.start, s.end - s.start))) {
+            return Err("overlapping HTILE payload planes".into());
         }
         let z = if bytes == 2 {
             ((self.depth_clear * 65535.0).round_ties_even() as u32).to_le_bytes()
         } else {
             self.depth_clear.to_le_bytes()
         };
-        write_plane(regions, depth_base, depth_layout, &z[..bytes as usize])?;
-        if let Some((base, layout)) = stencil {
-            write_plane(regions, base, layout, &[self.stencil_clear])?;
+        let depths = depth_planes.iter().map(|r| mapped_bytes(regions, r.start, r.end - r.start).ok_or("unmapped HTILE attachment")).collect::<Result<Vec<_>, _>>()?;
+        let stencils = stencil_planes.iter().filter(|_| clear_stencil)
+            .map(|r| mapped_bytes(regions, r.start, r.end - r.start).ok_or("unmapped HTILE attachment"))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (mip, (range, ptr)) in mips.clone().zip(depth_planes.iter().zip(depths)) {
+            write_plane_texels(ptr, range.start - depth_base, depth_layout, mip, self.slice, &z[..bytes as usize]);
         }
-        // This resolve preserves an expanded depth/stencil payload in guest
-        // memory, so another GPU or a CPU reader sees the expanded marker.
+        if let Some((base, layout)) = stencil {
+            for (mip, (range, ptr)) in mips.zip(stencil_planes.iter().zip(stencils)) {
+                write_plane_texels(ptr, range.start - base, layout, mip, self.slice, &[self.stencil_clear]);
+            }
+        }
         unsafe { meta.as_ptr().write_bytes(0xff, size as usize) };
         Ok(())
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn expanded_htile_keeps_the_fill_extent() {
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let htile = Htile {
+        address: 0x4000000,
+        width: 2560,
+        height: 1440,
+        mip: 0,
+        slice: 0,
+        z_only: true,
+        depth_clear: 0.0,
+        stencil_clear: 0,
+    };
+    let size = 0x80000;
+    let buffer = device.newBufferWithLength_options(size, MTLResourceOptions::StorageModeShared).unwrap();
+    unsafe {
+        buffer.contents().cast::<u8>().as_ptr().write_bytes(0, size);
+        buffer.contents().cast::<u8>().as_ptr().write_bytes(0xff, 0x48000);
+    }
+    let mut regions = Regions::default();
+    regions.entries.insert(htile.address, Region {
+        buffer, size: size as u64, generation: 1, retire: None,
+    });
+    regions.note_metadata_fill(htile.address, 0x48000, 0);
+    let layout = crate::tiling::layout(24, 2, htile.width, htile.height, 1).unwrap();
+    htile.resolve(&regions, (0x1000000, &layout, 4), None).unwrap();
+    assert_eq!(regions.htile_block.get(), Some(0x8000));
 }

@@ -2,7 +2,7 @@
 use super::*;
 use crate::tiling;
 use guest_gpu::ir::Draw;
-use image::{CopyImage, GpuUpload};
+use image::{AttachmentPlane, CopyImage, GpuUpload};
 use shader_msl::Graphics;
 use std::{
     hash::{Hash, Hasher},
@@ -24,6 +24,11 @@ struct Target {
     class: u8,
     permutation: [u8; 4],
     dcc: Option<metadata::Dcc>,
+    levels: u32,
+    layers: u32,
+    mip: u32,
+    slice: u32,
+    volume: bool,
 }
 
 /// Hash once when the guest program is read, with exact equality on collisions.
@@ -98,8 +103,8 @@ struct Attachment {
 impl Cache {
     pub(super) fn invalidate_attachments(&mut self, range: &Range<u64>) {
         self.attachments.retain(|(_, target, _), attachment| {
-            let end = target_layout(*target).map_or(target.address + 1, |layout| target.address + layout.slice_size);
-            let keep = target.address >= range.end || range.start >= end;
+            let plane = target_layout(*target).map_or(target.address..target.address + 1, |layout| target.range(&layout));
+            let keep = plane.start >= range.end || range.start >= plane.end;
             if !keep {
                 self.attachment_bytes -= attachment.bytes();
             }
@@ -177,6 +182,7 @@ impl Pass {
         self.encoder.endEncoding();
         let colors = self.targets[..8].iter().zip(self.generations).filter_map(|(target, generation)| {
             let target = target.as_ref()?;
+            if target.mip != 0 || target.slice != 0 { return None; }
             use present::DisplayFormat as D;
             use MTLPixelFormat as P;
             let format = match (target.format, target.permutation) {
@@ -230,12 +236,20 @@ fn color(ctx: &impl Fn(u32) -> u32, n: u32) -> Result<Option<Target>, String> {
     let levels = (attrib2 >> 28) + 1;
     let mip = view >> 26;
     let slice = view & 0x1fff;
-    if mip >= levels || (view >> 13) & 0x1fff != slice
-        || slice > attrib3 & 0x1fff || (attrib3 >> 24) & 3 == 2
-        || info & (1 << 28) != 0 && (attrib3 & 0x1fff != 0 || levels != 1)
-    {
-        return Err("render target mip or array view".into());
+    let declared_layers = (attrib3 & 0x1fff) + 1;
+    trace_target_view("color", view, attrib2, attrib3, info);
+    let volume = (attrib3 >> 24) & 3 == 2;
+    let swizzle = (attrib3 >> 14) & 31;
+    if volume && (!matches!(swizzle, 0 | 9) || levels != 1) {
+        return Err("unsupported tiled or mipmapped volume render target".into());
     }
+    if (view >> 13) & 0x1fff != slice {
+        return Err("layered color render target".into());
+    }
+    // The G-buffer selects array slices through CB_COLOR_VIEW with no
+    // array depth in ATTRIB3. A 3D texture still uses the declared depth.
+    let layers = if volume { declared_layers } else { declared_layers.max(slice + 1) };
+    validate_target_view(((attrib2 >> 14) & 0x3fff) + 1, (attrib2 & 0x3fff) + 1, levels, layers, mip, slice)?;
     let number = (info >> 8) & 7;
     let (id, bytes) = match (fmt, number) {
         (1, 0) => (1, 1),
@@ -301,17 +315,17 @@ fn color(ctx: &impl Fn(u32) -> u32, n: u32) -> Result<Option<Target>, String> {
         address,
         width: ((size >> 14) & 0x3fff) + 1,
         height: (size & 0x3fff) + 1,
-        swizzle: (attrib3 >> 14) & 31,
+        swizzle,
         format,
         bytes,
         class: class as u8,
         permutation,
-        dcc: None,
+        dcc: None, levels, layers, mip, slice, volume,
     };
-    target = select_target_plane(target, levels, mip, slice)?;
     if info & (1 << 28) != 0 {
         let control = r(0x18);
         let meta = u64::from(r(0x34)) << 8 | u64::from(ctx(0x28ea0 + 4 * n) & 255) << 40;
+        if layers != 1 || volume { return Err("array or volume DCC render target".into()); }
         if address == 0 || address % 65536 != 0 || meta == 0
             || target.swizzle != 27 || (attrib3 >> 24) & 3 != 1 || (attrib3 >> 27) & 7 != 1
             || (control >> 2) & 3 != 2 || control & (1 << 22) != 0
@@ -326,38 +340,53 @@ fn color(ctx: &impl Fn(u32) -> u32, n: u32) -> Result<Option<Target>, String> {
     Ok(Some(target))
 }
 
-/// Rebase a single plane when its swizzle and padding match a standalone
-/// surface. Tail mips share a tile and need explicit subresource transfers.
-fn select_target_plane(mut target: Target, levels: u32, mip: u32, slice: u32) -> Result<Target, String> {
-    if levels == 1 && mip == 0 && slice == 0 {
-        return Ok(target);
+fn trace_target_view(kind: &'static str, view: u32, size: u32, layout: u32, flags: u32) {
+    if view != 0 && std::env::var_os("DS_METAL_TRACE_TARGET_VIEWS").is_some() {
+        static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<(&'static str, u32, u32, u32, u32)>>> =
+            std::sync::LazyLock::new(Mutex::default);
+        if SEEN.lock().unwrap().insert((kind, view, size, layout, flags)) {
+            eprintln!("Metal {kind} view={view:08x} size={size:08x} layout={layout:08x} flags={flags:08x}");
+        }
     }
-    let layout = tiling::layout(target.swizzle, target.bytes.trailing_zeros(), target.width, target.height, levels)
-        .ok_or("render target swizzle")?;
-    let plane = layout.mips.get(mip as usize).ok_or("render target mip bounds")?;
-    target.width = plane.width;
-    target.height = plane.height;
-    let standalone = target_layout(target)?;
-    if plane.tail.is_some() || plane.pitch != standalone.mips[0].pitch
-        || plane.padded_height != standalone.mips[0].padded_height
-    {
-        return Err("render target mip shares a tile or has different padding".into());
-    }
-    target.address = target.address.checked_add(u64::from(slice) * layout.slice_size + plane.offset)
-        .ok_or("render target subresource address overflow")?;
-    Ok(target)
 }
 
-fn depth_plane(ctx: &impl Fn(u32) -> u32, target: Target, levels: u32) -> Result<Option<Target>, String> {
+fn validate_target_view(width: u32, height: u32, levels: u32, layers: u32, mip: u32, slice: u32) -> Result<(), String> {
+    if mip >= levels || levels > width.max(height).ilog2() + 1 || slice >= layers || layers > 2048 {
+        return Err("render target subresource bounds".into());
+    }
+    Ok(())
+}
+
+impl Target {
+    fn range(self, layout: &tiling::Layout) -> Range<u64> {
+        if layout.thick() {
+            let group = layout.padded_slices(1);
+            let start = self.address + u64::from(self.slice / group * group) * layout.slice_size;
+            return start..start + u64::from(group) * layout.slice_size;
+        }
+        image::plane_range(layout, self.address, self.bytes as usize, self.mip as usize, self.slice)
+    }
+
+    fn extent(self) -> (u32, u32) {
+        ((self.width >> self.mip).max(1), (self.height >> self.mip).max(1))
+    }
+}
+
+fn depth_plane(ctx: &impl Fn(u32) -> u32, mut target: Target, levels: u32) -> Result<Option<Target>, String> {
     let view = ctx(0x28008);
     let slice = view & 0x1fff;
     let slice_max = ((view >> 13) & 0x7ff) | ((view >> 30) << 11);
     let mip = (view >> 26) & 15;
-    let htile = ctx(0x28040) & (1 << 29) != 0;
-    if slice != slice_max || mip >= levels || htile && (levels != 1 || view != 0) {
-        return Err("depth/stencil mip or slice".into());
+    trace_target_view("depth/stencil", view, ctx(0x2801c), ctx(0x28040), ctx(0x28044));
+    if slice != slice_max {
+        return Err("layered depth/stencil render target".into());
     }
-    select_target_plane(target, levels, mip, slice).map(Some)
+    validate_target_view(target.width, target.height, levels, slice + 1, mip, slice)?;
+    target.levels = levels;
+    target.layers = slice + 1;
+    target.mip = mip;
+    target.slice = slice;
+    Ok(Some(target))
 }
 
 // DB_* bases, sizes, formats and swizzle: runtime gpu/exec/draw.rs depth_surface.
@@ -387,7 +416,7 @@ fn depth(ctx: &impl Fn(u32) -> u32) -> Result<Option<Target>, String> {
         swizzle: (z >> 4) & 31,
         class: 0,
         permutation: [0, 1, 2, 3],
-        dcc: None,
+        dcc: None, levels: 1, layers: 1, mip: 0, slice: 0, volume: false,
     }, ((z >> 16) & 15) + 1)
 }
 
@@ -403,7 +432,7 @@ fn stencil(ctx: &impl Fn(u32) -> u32) -> Result<Option<Target>, String> {
     depth_plane(ctx, Target {
         address, width: (size & 0x3fff) + 1, height: ((size >> 16) & 0x3fff) + 1,
         format: MTLPixelFormat::Stencil8, bytes: 1, swizzle: (info >> 4) & 31,
-        class: 1, permutation: [0, 1, 2, 3], dcc: None,
+        class: 1, permutation: [0, 1, 2, 3], dcc: None, levels: 1, layers: 1, mip: 0, slice: 0, volume: false,
     }, ((ctx(0x28040) >> 16) & 15) + 1)
 }
 
@@ -431,8 +460,13 @@ fn stencil_state(ops: u32, compare: u32, refs: u32) -> Result<Retained<MTLStenci
 }
 
 fn target_layout(t: Target) -> Result<tiling::Layout, String> {
-    tiling::layout(t.swizzle, t.bytes.trailing_zeros(), t.width, t.height, 1)
-        .ok_or_else(|| "render target swizzle".into())
+    let elem = t.bytes.trailing_zeros();
+    let layout = if t.volume && t.swizzle == 9 {
+        tiling::standard_volume(elem, t.width, t.height)
+    } else {
+        tiling::layout(t.swizzle, elem, t.width, t.height, t.levels)
+    };
+    layout.ok_or_else(|| "render target swizzle".into())
 }
 
 fn texture(
@@ -442,18 +476,29 @@ fn texture(
     is_depth: bool,
 ) -> Result<(Texture, Option<CopyImage>), String> {
     let layout = target_layout(t)?;
+    let plane = t.range(&layout);
     let (base, region) = regions
-        .find(t.address, layout.slice_size)
+        .find(plane.start, plane.end - plane.start)
         .ok_or("unmapped render target")?;
-    let offset = (t.address - base) as usize;
+    let offset = (plane.start - base) as usize;
     let desc = unsafe {
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
             t.format,
             t.width as usize,
             t.height as usize,
-            false,
+            t.levels > 1,
         )
     };
+    unsafe {
+        desc.setMipmapLevelCount(t.levels as usize);
+        if t.volume {
+            desc.setTextureType(MTLTextureType::Type3D);
+            desc.setDepth(t.layers as usize);
+        } else if t.layers > 1 {
+            desc.setTextureType(MTLTextureType::Type2DArray);
+            desc.setArrayLength(t.layers as usize);
+        }
+    }
     desc.setUsage(MTLTextureUsage::RenderTarget);
     desc.setStorageMode(MTLStorageMode::Shared);
     let alignment = if is_depth {
@@ -463,6 +508,7 @@ fn texture(
     };
     let row = layout.mips[0].pitch as usize * t.bytes as usize;
     if !is_depth
+        && t.levels == 1 && t.layers == 1 && !t.volume
         && t.swizzle == 0
         && alignment != 0
         && offset % alignment == 0
@@ -475,8 +521,15 @@ fn texture(
             return Ok((tex, None));
         }
     }
+    let (width, height) = t.extent();
+    let staging_desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            t.format, width as usize, height as usize, false,
+        )
+    };
+    staging_desc.setStorageMode(MTLStorageMode::Shared);
     let staging = device
-        .newTextureWithDescriptor(&desc)
+        .newTextureWithDescriptor(&staging_desc)
         .ok_or("render staging allocation")?;
     desc.setStorageMode(MTLStorageMode::Private);
     let texture = device
@@ -488,10 +541,12 @@ fn texture(
         buffer: region.buffer.clone(),
         offset,
         layout,
-        first: 0,
+        first: t.mip as usize,
         levels: 1,
         slices: 1,
-        base_slice: 0,
+        base_slice: t.slice,
+        attachment_plane: Some(AttachmentPlane { level: t.mip as usize, slice: t.slice as usize, volume: t.volume }),
+        layout_offset: plane.start - t.address,
         volume: false,
         compressed_extent: None,
         bytes: t.bytes as usize,
@@ -715,6 +770,42 @@ struct Args {
     index_address: u64,
     base_vertex: u32,
     first_instance: u32,
+}
+
+fn graphics_program(regions: &mut Regions, span: &mut Span, stage: &'static str, address: u64) -> Result<Program, String> {
+    let result = regions.program(span, address, "unmapped graphics program");
+    if !result.as_ref().is_err_and(|reason| reason == "unmapped graphics program") {
+        return result;
+    }
+    let registration = guest_gpu::shader_metadata::shader_registration(address);
+    let mut recovered = None;
+    if let Some(read) = regions.guest_reader
+        && let Some(bytes) = guest_gpu::shader_metadata::shader_code_size(address)
+        && bytes.is_multiple_of(4)
+    {
+        span.cpu_program(address, address + bytes as u64)?;
+        let mut words = vec![0; bytes / 4];
+        let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), bytes) };
+        if read(address, bytes)
+            && registration == guest_gpu::shader_metadata::shader_registration(address)
+        {
+            let instructions = rdna::decode_words(&words).map_err(|_| "shader decode")?;
+            let last = instructions.last().ok_or("empty shader program")?;
+            recovered = Some(Program::new(&words[..(last.pc / 4 + last.len as u32) as usize]));
+        }
+    }
+    if std::env::var_os("DS_METAL_TRACE_PROGRAMS").is_some() {
+        type Event = (&'static str, u64, Option<u64>, bool);
+        static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<Event>>> =
+            std::sync::LazyLock::new(Mutex::default);
+        let mut seen = SEEN.lock().unwrap();
+        if seen.len() < 4096 && seen.insert((stage, address, registration, recovered.is_some())) {
+            let prev = regions.entries.range(..=address).next_back().map(|(&base, r)| (base, r.size, r.generation));
+            let next = regions.entries.range(address..).next().map(|(&base, r)| (base, r.size, r.generation));
+            eprintln!("Metal unmapped {stage} program {address:#x}: runtime registration={registration:?} snapshot={} prev={prev:x?} next={next:x?}", recovered.is_some());
+        }
+    }
+    recovered.map_or(result, Ok)
 }
 
 fn color_targets(
@@ -996,7 +1087,7 @@ impl MetalGpu {
             let z_only = ctx(0x28044) & (1 << 29) != 0;
             let stencil = if z_only { None } else { stencil(&ctx)? };
             let htile = metadata::Htile {
-                address, width: z.width, height: z.height, z_only,
+                address, width: z.width, height: z.height, mip: z.mip as usize, slice: z.slice, z_only,
                 depth_clear: f32::from_bits(ctx(0x2802c)), stencil_clear: ctx(0x28028) as u8,
             };
             Some((htile, z, stencil))
@@ -1018,7 +1109,7 @@ impl MetalGpu {
         let target_extent = targets
             .iter()
             .flatten()
-            .map(|t| (t.width, t.height))
+            .map(|t| t.extent())
             .reduce(|(w, h), (tw, th)| (w.min(tw), h.min(th)));
         let mode = ctx(0x28814);
         if mode & 3 == 3 {
@@ -1129,23 +1220,16 @@ impl MetalGpu {
             let Some(t) = target else {
                 continue;
             };
-            let layout = tiling::layout(t.swizzle, t.bytes.trailing_zeros(), t.width, t.height, 1)
-                .ok_or("render target layout")?;
+            let layout = target_layout(*t)?;
+            let range = t.range(&layout);
             let (_, region) = regions
-                .find(t.address, layout.slice_size)
+                .find(range.start, range.end - range.start)
                 .ok_or("unmapped render target")?;
             generations[i] = Some(region.generation);
-            let end = t
-                .address
-                .checked_add(layout.slice_size)
-                .ok_or("render target address overflow")?;
-            if target_ranges
-                .iter()
-                .any(|r| r.start < end && t.address < r.end)
-            {
+            if target_ranges.iter().any(|r| r.start < range.end && range.start < r.end) {
                 return Err("overlapping render targets".into());
             }
-            target_ranges.push(t.address..end);
+            target_ranges.push(range);
         }
         if span
             .render
@@ -1158,9 +1242,9 @@ impl MetalGpu {
         // while GS_RSRC2 and GS_USER_DATA describe its resources and SGPRs.
         let addr = |i| u64::from(sh(i)) << 8 | u64::from(sh(i + 1) & 255) << 40;
         let lookup = Timing::start(&self.profile.pipeline_ns);
-        let gs = regions.program(span, addr(0xc8), "unmapped graphics program")?;
+        let gs = graphics_program(&mut regions, span, "NGG", addr(0xc8))?;
         let ps = if pixel_runs {
-            regions.program(span, addr(8), "unmapped graphics program")?
+            graphics_program(&mut regions, span, "PS", addr(8))?
         } else {
             Program::new(&[])
         };
@@ -1453,16 +1537,26 @@ impl MetalGpu {
                 if i == 8 {
                     let a = desc.depthAttachment();
                     a.setTexture(Some(&tex));
+                    a.setLevel(t.mip as usize);
+                    a.setSlice(t.slice as usize);
                     a.setLoadAction(MTLLoadAction::Load);
                     a.setStoreAction(MTLStoreAction::Store);
                 } else if i == 9 {
                     let a = desc.stencilAttachment();
                     a.setTexture(Some(&tex));
+                    a.setLevel(t.mip as usize);
+                    a.setSlice(t.slice as usize);
                     a.setLoadAction(MTLLoadAction::Load);
                     a.setStoreAction(MTLStoreAction::Store);
                 } else {
                     let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
                     a.setTexture(Some(&tex));
+                    a.setLevel(t.mip as usize);
+                    if t.volume {
+                        a.setDepthPlane(t.slice as usize);
+                    } else {
+                        a.setSlice(t.slice as usize);
+                    }
                     a.setLoadAction(MTLLoadAction::Load);
                     a.setStoreAction(MTLStoreAction::Store);
                 }
@@ -1655,6 +1749,13 @@ impl MetalGpu {
             size([1, 1, 1]),
             size([mesh_threads, 1, 1]),
         );
+        for (target, generation) in targets[..8].iter().zip(generations) {
+            if let (Some(target), Some(generation)) = (target, generation)
+                && target.dcc.is_some()
+            {
+                regions.dcc_attachment_history.insert(target.address, generation);
+            }
+        }
         if !target_ranges.is_empty() || has_images {
             let mut acquired = None;
             let caches = image_cache.as_mut().unwrap_or_else(|| {
@@ -1697,22 +1798,61 @@ mod capture_coverage;
 
 #[cfg(test)]
 #[test]
-fn selects_a_standalone_mip_in_an_array_slice() {
+fn renders_to_a_tail_mip_in_an_array_slice() {
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
     let target = Target {
         address: 0x100000,
-        width: 1024,
-        height: 1024,
+        width: 128,
+        height: 128,
         swizzle: 27,
         format: MTLPixelFormat::RGBA8Unorm,
         bytes: 4,
         class: 0,
         permutation: [0, 1, 2, 3],
         dcc: None,
+        levels: 8,
+        layers: 3,
+        mip: 6,
+        slice: 2,
+        volume: false,
     };
-    let layout = tiling::layout(27, 2, 1024, 1024, 8).unwrap();
-    let plane = select_target_plane(target, 8, 1, 2).unwrap();
-    assert_eq!((plane.width, plane.height), (512, 512));
-    assert_eq!(plane.address, target.address + 2 * layout.slice_size + layout.mips[1].offset);
-    assert!(layout.mips[7].tail.is_some());
-    assert!(select_target_plane(target, 8, 7, 2).is_err());
+    let layout = target_layout(target).unwrap();
+    let range = target.range(&layout);
+    assert!(layout.mips[target.mip as usize].tail.is_some());
+    let size = (range.end - range.start) as usize;
+    let buffer = device.newBufferWithLength_options(size, MTLResourceOptions::StorageModeShared).unwrap();
+    unsafe { buffer.contents().cast::<u8>().as_ptr().write_bytes(0x55, size) };
+    let mut regions = Regions::default();
+    regions.entries.insert(range.start, Region {
+        size: size as u64, generation: 1, buffer: buffer.clone(), retire: None,
+    });
+    let (texture, copy) = texture(&device, &regions, target, false).unwrap();
+    let mut copies = [copy.unwrap()];
+    copies[0].transfer(false);
+    let queue = device.newCommandQueue().unwrap();
+    let command = queue.commandBuffer().unwrap();
+    image::blit_staged(&command, &copies, &[], &[], false);
+    let desc = MTLRenderPassDescriptor::new();
+    let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+    color.setTexture(Some(&texture));
+    color.setLevel(target.mip as usize);
+    color.setSlice(target.slice as usize);
+    color.setLoadAction(MTLLoadAction::Clear);
+    color.setClearColor(MTLClearColor { red: 1.0, green: 0.0, blue: 0.0, alpha: 1.0 });
+    color.setStoreAction(MTLStoreAction::Store);
+    command.renderCommandEncoderWithDescriptor(&desc).unwrap().endEncoding();
+    image::blit_staged(&command, &copies, &[], &[], true);
+    command.commit();
+    command.waitUntilCompleted();
+    assert_eq!(command.status(), MTLCommandBufferStatus::Completed);
+    copies[0].transfer(true);
+    let texel = |level, x, y| {
+        let offset = layout.offset(level, target.slice, x, y) - (range.start - target.address);
+        unsafe { buffer.contents().cast::<u8>().as_ptr().add(offset as usize).cast::<[u8; 4]>().read() }
+    };
+    assert_eq!(texel(target.mip as usize, 1, 1), [255, 0, 0, 255]);
+    assert_eq!(texel(target.mip as usize + 1, 0, 0), [0x55; 4]);
 }

@@ -164,6 +164,13 @@ impl Backend for MetalBackend {
     fn mapped(&self, ev: &MapEvent<'_>) {
         let mut mappings = self.mappings.lock().unwrap();
         self.shared.gpu.mapped(ev);
+        let end = ev.range.start.saturating_add(ev.range.size);
+        let covered: Vec<_> = mappings.range(ev.range.start..end)
+            .filter_map(|(&start, &(size, _))| (size <= end - start).then_some(start))
+            .collect();
+        for start in covered {
+            mappings.remove(&start);
+        }
         mappings.insert(ev.range.start, (ev.range.size, ev.kind));
     }
 

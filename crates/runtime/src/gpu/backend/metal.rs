@@ -65,6 +65,24 @@ impl MetalHost for Host {
     }
 }
 
+fn read_guest_snapshot(address: u64, bytes: &mut [u8]) -> bool {
+    // The recorder can hold its region lock across this call, while a
+    // mapping event holds the runtime's VM lock. Yield on contention.
+    let Some(mappings) = crate::mem::try_mapping_read() else { return false };
+    let Some(end) = address.checked_add(bytes.len() as u64) else { return false };
+    let mut cursor = address;
+    while cursor < end {
+        let Some(mapping) = mappings.find(cursor) else { return false };
+        if mapping.prot & 1 == 0 {
+            return false;
+        }
+        cursor = mapping.end();
+    }
+    unsafe {
+        crate::platform::sys::read_memory(address, bytes.as_mut_ptr().cast(), bytes.len()) == bytes.len() as isize
+    }
+}
+
 pub fn install(title: &str) -> Result<(), String> {
     let title = if matches!(title, "PPSA01341" | "PPSA01342") {
         "des"
@@ -74,6 +92,7 @@ pub fn install(title: &str) -> Result<(), String> {
     let host = Arc::new(Host(title.into()));
     let gpu = Arc::new(MetalGpu::open(host.metal_cache_dir())?);
     gpu.use_front_end_waits();
+    gpu.set_guest_reader(read_guest_snapshot);
     #[cfg(target_arch = "aarch64")]
     gpu.set_image_write_watch(crate::platform::write_watch::stamp, crate::platform::write_watch::epoch);
     let memory = gpu.clone();

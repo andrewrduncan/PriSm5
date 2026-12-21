@@ -159,24 +159,34 @@ can be recognized. Ordinary render passes do not recompress or generate HTILE
 summaries. Supported single-sample eliminate and decompress packets resolve
 pending clears without drawing their packet's geometry.
 
-For whole-subresource expansion, the supported layouts are single mip and slice
-with SW_64KB_R_X DCC and pipe-aligned SW_64KB_Z_X HTILE. The backend checks a
-uniform metadata state over the extent and requires either agreement among the
-compatible gfx10 layouts or a witnessed fill with a valid extent. Fill witnesses
-come from CP DMA fills and the verified flattened-index buffer-store kernel.
-They expire with the mapping generation. The resolver checks the live metadata
-before expanding it. Compressed texture reads can use a matching attachment
-binding, a witnessed whole-surface fill or an expanded metadata range. A
-same-sized format alias resolves with the attachment's compression and clear
-format before reinterpreting the expanded texels. Read-only
-views can also take a staged snapshot of a uniform inline clear without claiming
-the unbound surface. Mipmapped 2D DCC views can use a uniformly expanded chain or take a
-read-only snapshot of a uniform inline clear. A writable mip chain can
-materialize an inline clear when a witnessed fill identifies the whole
-metadata allocation. Mixed metadata, layered metadata, register clears
-without a color binding, CMASK/FMASK metadata expansion and MSAA resolve
-still need support. There is no guest-visible hierarchical depth summary for a
-Metal draw. [Mesa gfx10 metadata geometry](https://chromium.googlesource.com/chromiumos/third_party/mesa/+/a11d1bd247df18057ecb9945e01bf39ff85d8d9d/src/amd/addrlib/src/gfx10/gfx10addrlib.cpp)
+Whole-subresource expansion supports SW_64KB_R_X DCC mip chains with one
+array slice and pipe-aligned SW_64KB_Z_X HTILE with mips and slices. HTILE
+uses one metadata block for the mip tail, then stores the remaining mips
+from smallest to largest within each slice. A uniform clear of the tail
+expands all its mips before marking the shared metadata block expanded.
+The resolver checks the live bytes and uses an exact range when the
+compatible layouts agree or a matching fill witness identifies the range.
+Fill witnesses come from CP DMA fills and the verified flattened-index
+buffer-store kernel. They expire with the mapping generation. An expanded
+marker across every candidate range also qualifies a read. When one
+candidate slice stride divides a verified base fill, its metadata block
+size can qualify other HTILE views. Expanded bytes preserve the witness,
+and conflicting witnesses disable the inferred block size. [gfx10 AddrLib HTILE layout](https://raw.githubusercontent.com/GPUOpen-Drivers/pal/dev/src/core/imported/addrlib/src/gfx10/gfx10addrlib.cpp)
+
+Matching DCC attachment bindings supply the clear registers and format for
+views that reinterpret the same texels. Without a binding, a witnessed
+whole-surface fill or a uniform inline clear can still supply the texels.
+Read-only views can stage a uniform inline clear directly. A writable view
+can materialize the clear when its extent and ownership are established.
+For shader-only images with no tracked metadata fill, the resolver uses
+the tiled guest payload when metadata is missing or nonuniform. That is
+the initial backing upload. A recorded DCC attachment write is tracked against the
+data mapping's generation, even after a metadata rebind displaces the
+binding. Such allocations still require a matching binding, known clear,
+or expanded metadata. Register-coded clears need the corresponding clear
+registers. Array DCC, mixed fast-clear states in an attachment,
+CMASK/FMASK expansion, MSAA resolves, and guest-visible hierarchical depth
+summaries remain unsupported.
 
 Staged read-only image feedback can sample the attachment's contents at a pass
 boundary. Direct and writable feedback still require explicit alias handling.
@@ -273,11 +283,20 @@ to diagnose label visibility.
 
 Single-record indirect draws read the guest record after preceding queue
 work completes. They apply the packet's shader register writes and pass the
-instance and index ranges to the mesh draw. Uncompressed render target and
-depth or stencil planes can select a single mip and slice when that plane
-has standalone padding. Shared mip tails and compressed views still require
-metadata-aware transfers. The fragment path uses native stencil export for
-the supported uncompressed MRTZ formats.
+instance and index ranges to the mesh draw. Render passes bind the parent color, depth, or stencil texture and set the
+Metal attachment level and slice or a depth plane for supported 3D color textures. Staging uses the guest layout of the
+selected plane, including its position in a shared mip tail. Upload and
+writeback touch only that plane. Shader views can stage from a mapping
+that covers their selected planes of a larger image. The fragment path
+uses native stencil export for supported MRTZ formats.
+
+Dynamic image operations compare the descriptor loaded by the shader with
+the descriptors represented in the Metal argument buffer. Pointer tables
+use a shader-inferred extent when present and the remaining live mapping
+otherwise. The recorder compacts duplicate descriptors and omits entries
+with invalid texture types. For a mapping-bounded scan it also ignores other texture dimensions. Bounds are 8,192 candidate records and 64
+distinct texture arguments per instruction.
+
 
 The immutable region table and its resource list are cached by mapping
 version. Compute and render encoders can bind the regions with one
@@ -386,3 +405,100 @@ recorded checks, 6,271 required HTILE metadata, 362 required DCC attachment
 metadata and 230 required DCC image metadata. Those categories can overlap.
 The capture contains descriptor and register snapshots. It lacks the live
 compression metadata needed to establish admission for those events.
+
+The next Metal capture from the pristine save measured 37 flips in 65
+seconds, up from 27. Its screenshot still showed the HUD over black. The
+reference build rendered the player, the courtyard, and the fire at 26.6
+flips/s over its 65-second window. The reference and Metal runs used the
+same title settings. The slower Metal run needed additional long presses
+to exit the movies. The HUD's souls count differed between screenshots,
+so the two frames were taken at different points in the game's simulation.
+
+| First refusal in the 65-second gameplay window | Previous | Attachment and descriptor changes |
+| --- | ---: | ---: |
+| Draws skipped | 3,157 | 2,814 |
+| Depth/stencil mip or slice | 1,175 | 0 |
+| Render target mip or array view | 852 | 0 |
+| Render target subresource bounds | 0 | 747 |
+| DCC image without a color binding or full fill | 518 | 0 |
+| Unmapped graphics program | 327 | 311 |
+| Unmapped image (draw) | 189 | 67 |
+| HTILE metadata extent ambiguous | 80 | 1,253 |
+| Dispatches skipped | 1,487 | 2,102 |
+| Dynamic image descriptor table | 783 | 0 |
+| Image descriptor table span | 0 | 720 |
+| Unsupported or unmapped descriptor provenance (dispatch) | 0 | 909 |
+| Unmapped image (dispatch) | 321 | 342 |
+| DCC image without a color binding or full fill (dispatch) | 246 | 12 |
+
+The G-buffer's color views name a slice even when CB_COLOR_ATTRIB3 reports
+one layer. The layer count now grows to include the selected slice.
+`DS_METAL_TRACE_PROGRAMS=1` reported four missing NGG program addresses
+with runtime shader registrations. A runtime memory probe later read one of
+those addresses and an image address missing from Metal. This establishes
+live CPU mappings for both addresses at probe time. The source of the gap
+in the recorder's mappings needs a map-event trace from the same run.
+
+With the G-buffer layer count corrected, a second 65-second window also
+presented 37 flips. The subresource-bounds refusals fell from 747 to zero.
+Draw refusals totaled 2,781 and dispatch refusals totaled 1,738. HTILE
+extent ambiguity became the main draw refusal at 2,009. The screenshot
+still showed a black scene behind the HUD.
+
+An HTILE trace showed a 288 KiB base fill on the 2560×1440 depth surface.
+Only the 32 KiB metadata block geometry could account for that extent.
+After the resolver expanded the surface, its live bytes no longer matched
+the original clear word, and the next pass lost its evidence for the
+range. The resolver now accepts the expanded marker as confirmation of
+a tracked fill and can reuse a uniquely identified HTILE block size on
+later views.
+
+When a registered graphics program is missing from Metal's region table,
+the recorder can take a bounded copy of its code through the runtime's
+guest-mapping table. Read-only images can also take a guest snapshot for
+staging when their selected payload fits within 8 MiB and is currently
+CPU-readable. Snapshot textures always upload fresh bytes. Writes still
+require a Metal-backed mapping.
+
+The HTILE and snapshot run recorded 66 draw refusals and 350 dispatch
+refusals in 65 seconds. No gameplay draw was refused for HTILE extent or an
+unmapped program. The sky-colored background and some equipment rendered,
+while courtyard geometry remained missing. The title presented 18 flips
+in that window.
+
+The mapping trace showed a live batched direct mapping covering the
+registered shaders. Older, smaller imports inside the batch were still
+present in Metal's index. A lookup after the end of a smaller import
+stopped at that import and missed the encompassing batch. A new batch
+now removes the imports it covers. Unmapping matches an exact installed
+extent because the event carries the current VM epoch.
+
+The remap fix and DCC write-history change left 88 draw refusals and 593
+dispatch refusals in the final 60-second window. The window contained 23
+flips (0.38 flips/s). A prior run with the remap fix alone recorded 363
+draw refusals, including 264 for nonuniform DCC metadata. The final run
+had two nonuniform DCC draw refusals. It still showed the player mesh
+in a bind pose against a sky-colored background. The courtyard and
+animations remained missing.
+
+| First-refusal reason | Previous 65 seconds | Final 60 seconds |
+| --- | ---: | ---: |
+| Draws skipped | 3,157 | 88 |
+| Depth/stencil mip or slice | 1,175 | 0 |
+| Render target mip or array view | 852 | 0 |
+| DCC image without a color binding or full fill (draw) | 518 | 0 |
+| Unmapped graphics program | 327 | 0 |
+| Unmapped image (draw) | 189 | 66 |
+| HTILE metadata extent ambiguous | 80 | 0 |
+| Dispatches skipped | 1,487 | 593 |
+| Dynamic image descriptor table | 783 | 0 |
+| Image descriptor table span (dispatch) | 0 | 450 |
+| Unmapped image (dispatch) | 321 | 44 |
+| DCC image without a color binding or full fill (dispatch) | 246 | 0 |
+
+The final run averaged 1.40 flips/s in the logos, 1.45 in the attract
+movie and 1.05 in the intro movie over the complete heartbeat intervals
+within each phase. Write watch recorded about 11,125 faults per gameplay
+flip. The remaining dispatch table refusals lack a usable table bound
+within the recorder's scan budget. Ordered label publication and
+front-end wait latching still pass their stall regression tests.

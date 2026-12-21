@@ -1093,7 +1093,7 @@ fn capture_admission(
             let result = target.and_then(|t| {
                 let Some(t) = t else { return Ok(()) };
                 let layout = target_layout(t)?;
-                let range = t.address..t.address + layout.slice_size;
+                let range = t.range(&layout);
                 if range.start != 0 {
                     if target_ranges.iter().any(|old| overlaps(old, &range)) {
                         return Err("overlapping render targets".into());

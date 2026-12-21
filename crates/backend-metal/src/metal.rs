@@ -72,7 +72,10 @@ struct ImageWriteWatch {
 struct Regions {
     entries: BTreeMap<u64, Region>,
     image_write_watch: Option<ImageWriteWatch>,
-    dcc: HashMap<u64, (metadata::Dcc, [u64; 2])>,
+    guest_reader: Option<fn(u64, &mut [u8]) -> bool>,
+    dcc: HashMap<u64, metadata::DccBinding>,
+    dcc_attachment_history: HashMap<u64, u64>,
+    htile_block: std::cell::Cell<Option<u64>>,
     programs: HashMap<u64, (u64, draw::Program)>,
     fills: BTreeMap<u64, (u64, u64, u32)>,
     // Replaced mappings still referenced by outstanding work.
@@ -106,9 +109,22 @@ impl Regions {
             };
             self.programs.retain(|&address, (generation, _)| current(address, *generation));
             self.fills.retain(|&address, (_, generation, _)| current(address, *generation));
-            self.dcc.retain(|&address, (dcc, generations)| {
-                current(address, generations[0]) && current(dcc.meta, generations[1])
+            self.dcc_attachment_history.retain(|&address, generation| current(address, *generation));
+            self.dcc.retain(|&address, binding| {
+                current(address, binding.generations[0]) && current(binding.dcc.meta, binding.generations[1])
             });
+        }
+    }
+
+    fn remove_covered(&mut self, range: Range<u64>) {
+        let covered: Vec<_> = self.entries.range(range.clone())
+            .filter_map(|(&base, region)| (region.size <= range.end - base).then_some(base))
+            .collect();
+        for base in covered {
+            let old = self.entries.remove(&base).unwrap();
+            if old.retire.is_some() {
+                self.retired.push(old);
+            }
         }
     }
 
@@ -789,6 +805,10 @@ impl MetalGpu {
         })
     }
 
+    pub fn set_guest_reader(&self, read: fn(u64, &mut [u8]) -> bool) {
+        self.regions.lock().unwrap().guest_reader = Some(read);
+    }
+
     pub fn set_image_write_watch(&self, stamp: fn(u64, u64) -> Option<u64>, epoch: fn() -> u64) {
         self.regions.lock().unwrap().image_write_watch = Some(ImageWriteWatch { stamp, epoch });
     }
@@ -1149,6 +1169,10 @@ impl Gpu for MetalGpu {
         });
         self.images.lock().unwrap().values_mut().for_each(image::Cache::clear_textures);
         self.graphics.lock().unwrap().invalidate_attachments(&(base..base + size));
+        // A batch remap can cover several former suballocations. Leaving
+        // one of their old bases in the index shadows the new import even
+        // for addresses outside the smaller entry.
+        regions.remove_covered(base..base + size);
         if let Some(old) = regions.entries.insert(
             base,
             Region {
@@ -1173,7 +1197,9 @@ impl Gpu for MetalGpu {
         // may still be recorded after this (held behind a wait). Work submitted later that
         // reaches the range is the title's error, as on the console (a remap replaces it).
         if let Some(r) = regions.entries.get_mut(&mapping.mapping.range.start) {
-            if r.generation == mapping.mapping.generation {
+            // The pre-unmap event has the current VM epoch, not the epoch
+            // at which this Metal buffer was installed. Match the extent.
+            if r.size == mapping.mapping.range.size {
                 r.retire = Some(ready);
                 regions.pending_unmaps = true;
                 self.pending_unmaps.store(true, Ordering::Release);
@@ -1278,4 +1304,28 @@ impl Gpu for MetalGpu {
     fn recorder(&self, queue: QueueId) -> Option<Box<dyn Recorder + '_>> {
         Some(Box::new(recorder::MetalRecorder::new(self, queue)))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn batch_remap_replaces_shadowing_imports() {
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let region = |size: usize, generation| Region {
+        size: size as u64,
+        generation,
+        buffer: device.newBufferWithLength_options(size, MTLResourceOptions::StorageModeShared).unwrap(),
+        retire: None,
+    };
+    let mut regions = Regions::default();
+    regions.entries.insert(0x4000, region(0x4000, 1));
+    regions.entries.insert(0xc000, region(0x4000, 1));
+    regions.entries.insert(0x20000, region(0x4000, 1));
+    regions.remove_covered(0..0x10000);
+    regions.entries.insert(0, region(0x10000, 2));
+    assert_eq!(regions.find(0x8000, 4).unwrap().1.generation, 2);
+    assert_eq!(regions.find(0xd000, 4).unwrap().1.generation, 2);
+    assert_eq!(regions.find(0x20000, 4).unwrap().1.generation, 1);
 }

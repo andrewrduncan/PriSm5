@@ -56,9 +56,7 @@ pub(super) fn bindings_with_base(
         let resource = &plan.resources[texture];
         let table = match resource.kind {
             ResKind::Image => None,
-            ResKind::ImageTable
-                if resource.dwords.len() == 4
-                    || (resource.dwords.len() == 2 && resource.extent.is_some()) =>
+            ResKind::ImageTable if matches!(resource.dwords.len(), 2 | 4) =>
             {
                 Some(resource.layout)
             }
