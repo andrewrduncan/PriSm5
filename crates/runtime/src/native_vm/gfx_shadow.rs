@@ -1293,8 +1293,48 @@ pub fn target_span(d: &DrawIn, k: usize) -> Option<u64> {
     Some(crate::gpu::tiling::layout((attrib3 >> 14) & 31, b.trailing_zeros(), w, h, 1, false)?.size(1))
 }
 
+/// One leased draw as native commands: checks the exported colour view against the guest
+/// target, imports the colour plane, the sampled, storage and depth images (cached by export
+/// id), writes their table views and builds the draw's IB (depth fills included). Shared by
+/// the single-draw replacement and a Composite piece (any `DrawLease`).
+#[allow(clippy::too_many_arguments)]
+fn encode_draw(m: &Mirror, sh: &Shadow, d: &DrawIn, lease: &crate::gpu::images::DrawLease, i: u32, format: crate::gpu::hal::Format, b: u64, es_p: &Program, ps_p: &Program) -> Result<(Arc<backend_amd::queue::ImportedBuf>, Vec<Arc<backend_amd::queue::ImportedBuf>>, Ib, u32), String> {
+    use crate::gpu::hal;
+    use std::os::fd::AsRawFd;
+    let &(_, _, attrib2, ..) = d.targets.iter().find(|t| t.0 == i).ok_or("target slot")?;
+    let (h, w) = ((attrib2 & 0x3fff) + 1, ((attrib2 >> 14) & 0x3fff) + 1);
+    if lease.extent != [w, h, 1] || lease.mips != 1 || lease.layers != 1
+        || lease.vk_format != hal::vulkan::format(format)
+    {
+        return Err(format!("target {i}: exported view does not match guest {w}x{h} {format:?}"));
+    }
+    let host_attrib3 = lease.backing.colour_attrib3().ok_or_else(|| format!("target {i}: layout {:?}", lease.backing.colour_layout))?;
+    if lease.backing.modifier() == Some(0) && lease.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
+        return Err(format!("target {i}: linear row pitch {} for {w} x {b} B", lease.backing.row_pitch));
+    }
+    let buf = import_cached(m, lease.backing.id, lease.backing.fd.as_raw_fd())?;
+    if lease.backing.offset >= buf.size || buf.va.checked_add(lease.backing.offset).is_none() {
+        return Err("exported colour plane is outside imported allocation".into());
+    }
+    let mut sampled = table_views(m, sh, &d.sample_slots, &lease.sampled_backings, &lease.sampled_views)?;
+    sampled.extend(table_views(m, sh, &d.storage_slots, &lease.storage_backings, &lease.storage_views)?);
+    // Depth: RADV's OPAQUE_FD depth image, plain 64KB_Z_X (the BO's own tiling metadata
+    // says so) with no stencil plane, at the guest's size.
+    let depth_target = depth_import(m, d, lease.depth.as_ref())?;
+    let mut targets = [None; 8];
+    targets[i as usize] = Some(ColorTarget { va: buf.va + lease.backing.offset, attrib3: host_attrib3 });
+    let mut ib = build_depth(sh, d, es_p, ps_p, &targets, depth_target.as_ref().map(|(t, _)| t))?;
+    if let Some((t, zbuf)) = &depth_target {
+        depth_fills(&mut ib, d, t, zbuf.size)?;
+    }
+    if let Some((_, zbuf)) = depth_target {
+        sampled.push(zbuf); // (kept, listed and released with the sampled imports)
+    }
+    Ok((buf, sampled, ib, host_attrib3))
+}
+
 fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
-    use crate::gpu::{hal, images, tiling};
+    use crate::gpu::{images, tiling};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     if d.depth {
         return Err("depth or stencil operation".into());
@@ -1366,34 +1406,8 @@ fn replace_run(m: &Mirror, d: &DrawIn) -> Result<String, String> {
     // export again without the queued point.
     let lease = retry_completed(export, d.queued).map_err(|why| format!("target {i} {base:#x}: export refused: {why}{}{}", if d.samples.is_empty() { String::new() } else { format!(" ({} sampled views)", d.samples.len()) }, if depth_request.is_some() { " (with depth)" } else { "" }))?;
     let prepare = || -> Result<_, String> {
-        if lease.extent != [w, h, 1] || lease.mips != 1 || lease.layers != 1
-            || lease.vk_format != hal::vulkan::format(format)
-        {
-            return Err(format!("target {i}: exported view does not match guest {w}x{h} {format:?}"));
-        }
-        let host_attrib3 = lease.backing.colour_attrib3().ok_or_else(|| format!("target {i}: layout {:?}", lease.backing.colour_layout))?;
-        if lease.backing.modifier() == Some(0) && lease.backing.row_pitch != (w as u64 * b).next_multiple_of(256) {
-            return Err(format!("target {i}: linear row pitch {} for {w} x {b} B", lease.backing.row_pitch));
-        }
-        let buf = import_cached(m, lease.backing.id, lease.backing.fd.as_raw_fd())?;
-        if lease.backing.offset >= buf.size || buf.va.checked_add(lease.backing.offset).is_none() {
-            return Err("exported colour plane is outside imported allocation".into());
-        }
+        let (buf, sampled, ib, host_attrib3) = encode_draw(m, sh, d, &lease, i, format, b, &es_p, &ps_p)?;
         let sync = backend_amd::queue::ImportedSyncobj::import(&m.dev, lease.ready.0.as_raw_fd())?;
-        let mut sampled = table_views(m, sh, &d.sample_slots, &lease.sampled_backings, &lease.sampled_views)?;
-        sampled.extend(table_views(m, sh, &d.storage_slots, &lease.storage_backings, &lease.storage_views)?);
-        // Depth: RADV's OPAQUE_FD depth image, plain 64KB_Z_X (the BO's own tiling metadata
-        // says so) with no stencil plane, at the guest's size.
-        let depth_target = depth_import(m, d, lease.depth.as_ref())?;
-        let mut targets = [None; 8];
-        targets[i as usize] = Some(ColorTarget { va: buf.va + lease.backing.offset, attrib3: host_attrib3 });
-        let mut ib = build_depth(sh, d, &es_p, &ps_p, &targets, depth_target.as_ref().map(|(t, _)| t))?;
-        if let Some((t, zbuf)) = &depth_target {
-            depth_fills(&mut ib, d, t, zbuf.size)?;
-        }
-        if let Some((_, zbuf)) = depth_target {
-            sampled.push(zbuf); // (kept, listed and released with the sampled imports)
-        }
         Ok((buf, sync, sampled, ib, host_attrib3))
     };
     let tp2 = Instant::now();
