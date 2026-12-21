@@ -1135,4 +1135,27 @@ mod tests {
         assert!(ComputePlan::new(&words, ComputeLaunch { rsrc2: 9, ..launch }).is_err());
         assert!(ComputePlan::new(&words, ComputeLaunch { wave: 16, ..launch }).is_err());
     }
+
+    #[test]
+    fn the_host_image_table_never_takes_an_atomic() {
+        // R2 22:08: atomics run only on in-place views. A linear shadow's other readers would
+        // not see the result until write-back, so a table (shadow) view refuses every atomic,
+        // integer ones included (4719b644 admits those in place only). Graphics and compute
+        // share host_image_table_offsets.
+        for op in [0x17u32, 0x11, 0x19, 0x10] {
+            let words = [0xf000_0000 | op << 18 | 1 << 8 | 1 << 3, 0x0040_0514, 0xbf81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze_opts(&code, 12, 0, false, false);
+            let proved = vec![true; plan.resources.len()];
+            let err = host_image_table_offsets(&code, &plan, &proved, &proved).unwrap_err();
+            assert!(err.0.contains("host table image instruction is not admitted"), "{:?}: {}", code[0].base_name(), err.0);
+        }
+        // A plain image_load on the same proved view is taken.
+        let load = [0xf000_0000 | 1 << 8 | 1 << 3, 0x0040_0514, 0xbf81_0000];
+        let code = crate::decode_program(&load).unwrap();
+        let plan = crate::analysis::analyze_opts(&code, 12, 0, false, false);
+        let proved = vec![true; plan.resources.len()];
+        assert!(host_image_table_offsets(&code, &plan, &proved, &proved).is_ok());
+    }
+
 }
