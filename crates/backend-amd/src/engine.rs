@@ -700,12 +700,18 @@ impl NativeBackend {
                         };
                         self.dispatch_program(list, index, &mut Some(&mut check))?
                     } else {
-                        match self.dispatch_program(list, index, &mut None) {
+                        let t0 = Instant::now();
+                        let first = self.dispatch_program(list, index, &mut None);
+                        time(if first.is_ok() { "dispatch: program" } else { "dispatch: program refused" }, t0.elapsed());
+                        match first {
                             Ok(p) => p,
                             // Standalone: an image view the host cannot use in place goes
                             // through a native shadow and the host image table.
                             Err(e) if e.contains("T#") || e.contains("image") => {
-                                let item = self.table_dispatch(list, index).map_err(|t| format!("{e}; image table: {t}"))?;
+                                let t0 = Instant::now();
+                                let item = self.table_dispatch(list, index);
+                                time(if item.is_ok() { "dispatch: image table" } else { "dispatch: image table refused" }, t0.elapsed());
+                                let item = item.map_err(|t| format!("{e}; image table: {t}"))?;
                                 out.push(entry(item));
                                 self.dispatches.fetch_add(1, Ordering::Relaxed);
                                 return Ok(());
@@ -744,7 +750,8 @@ impl NativeBackend {
                     self.dispatches.fetch_add(1, Ordering::Relaxed);
                 }
                 Op::Draw(d) if before_read.is_none() => {
-                    let item = self.draw(list, work, d)?;
+                    let (item, writes) = self.draw(list, work, d)?;
+                    access.add(&writes);
                     out.push(entry(item));
                 }
                 op => return Err(format!("{at:#x}: {}{}", unsupported(&op), packet_name(&op, work.node.opcode()))),
@@ -1008,7 +1015,7 @@ fn resource_extent(r: &rdna::analysis::Resource, d: Option<&[u32]>, bounded_buff
     }
 }
 
-fn access(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>], bounded_buffers: &[bool]) -> Access {
+pub(super) fn access(resources: &[rdna::analysis::Resource], descriptors: &[Option<Vec<u32>>], bounded_buffers: &[bool]) -> Access {
     let (mut reads, mut writes) = (Some(Vec::new()), Some(Vec::new()));
     for (index, r) in resources.iter().enumerate() {
         if r.kind == ResKind::Sampler { continue; }

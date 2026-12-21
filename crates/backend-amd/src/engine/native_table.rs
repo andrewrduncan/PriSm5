@@ -114,10 +114,16 @@ impl NativeBackend {
         let user: Vec<u32> = (0..((rsrc2 >> 1) & 31) as usize).map(|i| r(sh::USER_DATA_0 + i)).collect();
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
-        let info = plan_for(&self.code, self.host.as_ref(), launch)?;
+        let t0 = std::time::Instant::now();
+        let info = plan_for(&self.code, self.host.as_ref(), launch);
+        super::time("table: plan_for", t0.elapsed());
+        let info = info?;
         let plan = info.plan.as_ref().map_err(Clone::clone)?;
         let resources = &plan.resources().resources;
-        let (descriptors, _, _) = descriptor_snapshot(self.host.as_ref(), resources, info.scalar_loads.as_deref(), &user, code_base, &mut None)?;
+        let t0 = std::time::Instant::now();
+        let snap = descriptor_snapshot(self.host.as_ref(), resources, info.scalar_loads.as_deref(), &user, code_base, &mut None);
+        super::time("table: descriptors", t0.elapsed());
+        let (descriptors, _, _) = snap?;
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
         for (i, (res, d)) in resources.iter().zip(&descriptors).enumerate() {
             let Some(d) = d else { continue };
@@ -139,6 +145,13 @@ impl NativeBackend {
             }).collect();
         let class = hash_words(shape.iter().map(Vec::as_slice));
         let cached = self.table.lock().unwrap().programs.get(&(info.id, class)).cloned();
+        super::time(if cached.is_some() { "table: program hit" } else { "table: program miss" }, std::time::Duration::ZERO);
+        if cached.is_none() && std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+                eprintln!("native table program miss: code {code_base:#x} id {:#x} class {class:#x} shape {shape:x?}", info.id);
+            }
+        }
         let program = match cached {
             Some(p) => p?,
             None => {
@@ -152,7 +165,10 @@ impl NativeBackend {
         let views: Vec<(usize, [u32; 8], bool)> = program.image_slots().iter()
             .map(|&slot| Ok((slot, images[slot].ok_or("image-table T# has no snapshot")?, written[slot])))
             .collect::<Result<_, String>>()?;
-        let (va, slots) = self.table_for(&views, program.table_slots())?;
+        let t0 = std::time::Instant::now();
+        let table = self.table_for(&views, program.table_slots());
+        super::time(if table.is_ok() { "table_for" } else { "table_for refused" }, t0.elapsed());
+        let (va, slots) = table?;
         let mut d = Dispatch {
             code_va: code_base,
             rsrc1,

@@ -95,7 +95,7 @@ const ES: (usize, usize, usize) = (0xC8, 0x8A, 0x8C);
 const PS: (usize, usize, usize) = (0x08, 0x0A, 0x0C);
 
 impl NativeBackend {
-    pub(super) fn draw(&self, list: &WorkList, work: &guest_gpu::worklist::Work, draw: Draw) -> Result<Item, String> {
+    pub(super) fn draw(&self, list: &WorkList, work: &guest_gpu::worklist::Work, draw: Draw) -> Result<(Item, super::Access), String> {
         let at = work.node.source.address;
         if self.gfx.is_gfx12() {
             // The gfx11 preamble and state emit below are not GFX12's (WCODEX/GTASPEED, G1–G4).
@@ -316,11 +316,18 @@ impl NativeBackend {
             }
         }
         super::time("draw: emit", t_emit.elapsed());
-        Ok(Item::Raw(ib.w))
+        // What the draw writes (for the walker's LOAD_*_REG seals, ARCH): its targets and its
+        // stages' storage. Reads are checked against the VM above, not listed.
+        let writes = target_writes(&read, effective).and_then(|mut w| {
+            w.extend(es.0.as_ref()?);
+            w.extend(ps.0.as_ref()?);
+            Some(w)
+        });
+        Ok((Item::Raw(ib.w), super::Access { reads: Some(Vec::new()), writes }))
     }
 
     /// The prepared, placed program of one stage.
-    fn gfx_stage(&self, stage: GraphicsStage, (lo, rsrc, user_at): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32) -> Result<((), Stage), String> {
+    fn gfx_stage(&self, stage: GraphicsStage, (lo, rsrc, user_at): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32) -> Result<(Option<Vec<(u64, u64)>>, Stage), String> {
         let code_base = (sh(lo) as u64) << 8 | (sh(lo + 1) as u64 & 0xFF) << 40;
         if code_base == 0 {
             return Err("no program".into());
@@ -372,10 +379,13 @@ impl NativeBackend {
             GraphicsStage::Pixel => store::Stage::Pixel,
             GraphicsStage::Primitive => store::Stage::Geometry,
         };
+        // What the stage writes (storage buffers and images), from its descriptors: None when
+        // a written resource's extent is unknown.
+        let stage_writes = super::access(resources, &descriptors, &[]).writes;
         let key_regs: Vec<(u32, u32)> = store::graphics_key_regs(store_stage).iter().map(|&a| (a, read(a))).collect();
         let key: StageKey = (stage as u8, code_base, rsrc1, rsrc2, wave, descriptors.clone(), key_regs);
         if let Some(v) = self.graphics.stages.lock().unwrap().get(&key) {
-            return v.clone().map(|s| ((), s));
+            return v.clone().map(|s| (stage_writes, s));
         }
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
         for (i, (r, d)) in resources.iter().zip(&descriptors).enumerate() {
@@ -436,7 +446,7 @@ impl NativeBackend {
             stages.clear();
         }
         stages.insert(key, result.clone());
-        result.map(|s| ((), s))
+        result.map(|s| (stage_writes, s))
     }
 }
 
@@ -538,6 +548,28 @@ fn target_refusal(read: &dyn Fn(u32) -> u32, live: impl Fn(u64, u64) -> bool) ->
 /// The guest's bound depth/stencil target as a native one: planes at their guest addresses (write
 /// bases; the guest keeps read and write equal), its format and swizzle mode, no HTILE. None when
 /// neither plane is bound. The swizzle mode is checked by `target_refusal` (hang guard D4).
+/// The memory a draw's fixed-function outputs write: the colour targets the PS writes
+/// (`effective` mask), the bound depth/stencil planes, by MEM's footprints. None (unknown) when a
+/// footprint cannot be sized or stream-out is on.
+fn target_writes(read: &dyn Fn(u32) -> u32, effective: u32) -> Option<Vec<(u64, u64)>> {
+    if read(0x28b94) != 0 {
+        return None; // VGT_STRMOUT_CONFIG: stream-out writes buffers this does not size
+    }
+    let mut w = Vec::new();
+    for n in 0..8 {
+        let c = color_regs(read, n);
+        if (effective >> (4 * n)) & 15 == 0 || (c.info >> 2) & 31 == 0 {
+            continue;
+        }
+        w.extend(c.footprints(None).ok()?.data.iter().map(|r| (r.start, r.end - r.start)));
+    }
+    let (z, stencil) = (read(0x28040), read(0x28044));
+    if z & 3 != 0 || stencil & 1 != 0 {
+        w.extend(depth_regs(read).footprints(None).ok()?.data.iter().map(|r| (r.start, r.end - r.start)));
+    }
+    Some(w)
+}
+
 fn depth_target(read: &dyn Fn(u32) -> u32) -> Option<reemit::DepthTarget> {
     let d = depth_regs(read);
     let z_format = d.z_info & 3;
@@ -572,6 +604,22 @@ fn depth_regs(read: &dyn Fn(u32) -> u32) -> crate::native_images::attachments::D
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn a_draw_writes_its_exported_targets_and_unknown_with_stream_out() {
+        // Target 0: 8_8_8_8 (format 10), linear, 64x16 at 0x1_0000_0000; exported (mask 0xf).
+        let list = vec![(0x28c70, 10 << 2), (0x28c60, 0x0100_0000), (0x28ec0, 63 << 14 | 15), (0x28ee0, 1 << 24)];
+        let read = regs(&list);
+        let w = target_writes(&read, 0xf).expect("sized");
+        assert!(!w.is_empty() && w.iter().all(|&(a, n)| a >= 0x1_0000_0000 && n > 0), "{w:x?}");
+        assert!(w.iter().map(|&(_, n)| n).sum::<u64>() >= 64 * 16 * 4);
+        // Not exported: nothing written.
+        assert_eq!(target_writes(&read, 0), Some(vec![]));
+        // Stream-out on: unknown.
+        let mut so = list.clone();
+        so.push((0x28b94, 1));
+        assert_eq!(target_writes(&regs(&so), 0xf), None);
+    }
 
     #[test]
     fn the_guest_depth_target_becomes_a_native_one() {
