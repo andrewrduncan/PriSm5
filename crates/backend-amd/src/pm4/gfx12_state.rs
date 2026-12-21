@@ -471,12 +471,6 @@ pub fn preallocated_state(
     }
     let mut state = State::default();
     state.regs.extend(STOCK_DRAW_REGS.iter().copied());
-    if matches!(target.layout, ColorLayout::Optimal64Kb) {
-        // The only two stock context-register differences from the calibrated
-        // linear allocation (FDCC_CONTROL and COLOR0_ATTRIB3).
-        state.set(0x28c70, &[0x1000_0044]);
-        state.set(0x28c7c, &[0x0101_8000]);
-    }
     let r = |a| guest.get(&a).copied().unwrap_or(0);
     for (&a, &v) in &guest {
         if host_owned(a) || v == 0 {
@@ -530,9 +524,14 @@ pub fn preallocated_state(
     state.set(0x28810, &[r(0x28810) | 1 << 24]);
 
     // GFX12 CB layout moves bases, dimensions, info and removes separate
-    // DCC/CMASK addresses. This is an uncompressed linear host shadow.
-    state.set(0x28c60, &[(target.va >> 8) as u32, 0, 0, 0, 0x1000_0004]);
-    state.set(0x28c78, &[pair(target.height - 1, target.width - 1), 1 << 24]);
+    // DCC/CMASK addresses. FDCC_CONTROL and ATTRIB3 are the only two stock
+    // draw-state words that differ between the calibrated host layouts.
+    let (fdcc, attrib3) = match target.layout {
+        ColorLayout::Linear => (0x1000_0004, 0x0100_0000),
+        ColorLayout::Optimal64Kb => (0x1000_0044, 0x0101_8000),
+    };
+    state.set(0x28c60, &[(target.va >> 8) as u32, 0, 0, 0, fdcc]);
+    state.set(0x28c78, &[pair(target.height - 1, target.width - 1), attrib3]);
     state.set(0x28e40, &[(target.va >> 40) as u32 & 0xff]);
     state.set(0x28ec0, &[0x0006_070c, 0, 0, 0, 0, 0, 0, 0]);
     state.set(0x28780, &[0; 8]);
