@@ -50,6 +50,7 @@ pub trait Routed: Backend {
     fn import_timeline(&self, fd: std::os::fd::RawFd) -> Result<u32, String>;
     /// Queue `q`'s timeline as an fd (the caller owns it); its tickets' seqs are its points.
     fn timeline_fd(&self, q: QueueId) -> Result<std::os::fd::RawFd, String>;
+    fn native_image_backend(&self) -> Option<&NativeBackend> { None }
 }
 
 impl Routed for NativeBackend {
@@ -71,6 +72,7 @@ impl Routed for NativeBackend {
     fn timeline_fd(&self, q: QueueId) -> Result<std::os::fd::RawFd, String> {
         NativeBackend::timeline_fd(self, q)
     }
+    fn native_image_backend(&self) -> Option<&NativeBackend> { Some(self) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,10 +350,12 @@ impl Composite {
     }
 
     /// The backend of each work node.
-    fn route(&self, lane: &mut Lane, list: &WorkList) -> Vec<Side> {
+    fn route(&self, lane: &mut Lane, list: &WorkList) -> Vec<(Side, bool)> {
         let mut sides = Vec::with_capacity(list.work().len());
         let mut prev = Side::Vulkan;
+        let typed_mips = super::compute_mips::enabled() && self.native.native_image_backend().is_some();
         for (i, w) in list.work().iter().enumerate() {
+            let mut typed_mip = false;
             let side = match w.node.op {
                 Op::Dispatch(guest_gpu::ir::Dispatch::Direct { .. } | guest_gpu::ir::Dispatch::Indirect { .. }) if self.stages == Stages::Compute => {
                     let key = self.native.dispatch_key(list, i).expect("a dispatch");
@@ -405,9 +409,18 @@ impl Composite {
                             Side::Vulkan
                         }
                         Decision::Refused(row) => {
-                            self.counts.refused.fetch_add(1, Relaxed);
-                            self.refusals.lock()[row].dispatches += 1;
-                            Side::Vulkan
+                            let mut refusals = self.refusals.lock();
+                            let reason = &refusals[row].class;
+                            typed_mip = typed_mips && key.3 == 64
+                                && matches!(w.node.op, Op::Dispatch(guest_gpu::ir::Dispatch::Direct { .. }))
+                                && (reason.contains("unsupported image instruction") || reason.contains("T#"));
+                            if typed_mip {
+                                Side::Native
+                            } else {
+                                self.counts.refused.fetch_add(1, Relaxed);
+                                refusals[row].dispatches += 1;
+                                Side::Vulkan
+                            }
                         }
                     }
                 }
@@ -428,7 +441,7 @@ impl Composite {
                 (Side::Vulkan, Op::Dispatch(_)) => self.counts.vulkan_dispatches.fetch_add(1, Relaxed),
                 _ => 0,
             };
-            sides.push(side);
+            sides.push((side, typed_mip));
             prev = side;
         }
         sides
@@ -710,6 +723,25 @@ impl Composite {
         Ok((t, receipts.tickets().iter().copied().find(|r| *r != t)))
     }
 
+    fn submit_native_mip(&self, q: QueueId, piece: &WorkList, after: &[(u32, u64)]) -> Result<(Ticket, Option<Ticket>), NativePieceError> {
+        use super::compute_mips::{self, SubmitError};
+        let _x = self.exclusion.lock();
+        let backend = self.native.native_image_backend().ok_or_else(|| NativePieceError::Refused("no native image backend".into()))?;
+        let point = crate::gpu::exec::next_seq().saturating_sub(1);
+        let main_submitted = crate::gpu::exec::submitted_seq();
+        if after.iter().any(|&(handle, point)| self.gpu.as_ref().and_then(|gpu| gpu.native_wait_on_vulkan(point, main_submitted)) != Some((handle, point))) {
+            return Err(NativePieceError::Refused("R32 native mip has an unpublished Vulkan GPU wait".into()));
+        }
+        let result = compute_mips::direct_dispatch(piece).and_then(|(launch, dispatch)| {
+            compute_mips::submit(backend, q, launch, dispatch, point, after, &|base, size| self.descriptor_current(base, size))
+        });
+        match result {
+            Ok((physical, receipt)) => Ok((physical, Some(receipt))),
+            Err(SubmitError::Refused(reason)) => Err(NativePieceError::Refused(reason)),
+            Err(SubmitError::Terminal(reason)) => Err(NativePieceError::Terminal(QueueError::Submit(reason))),
+        }
+    }
+
     /// Bisection of wrong output by program (diagnostic): `DS_NATIVE_PROGRAMS=lo..hi` admits only
     /// the programs admitted in that order (numbered across queues, logged), `DS_NATIVE_WRITES=0`
     /// only those that write nothing.
@@ -926,27 +958,27 @@ impl Backend for Composite {
         let mut lane = lane.lock();
         self.counts.lists.fetch_add(1, Relaxed);
         let t_route = Instant::now();
-        let sides = if self.stages == Stages::None { vec![Side::Vulkan; list.work().len()] } else { self.route(&mut lane, &list) };
+        let sides = if self.stages == Stages::None { vec![(Side::Vulkan, false); list.work().len()] } else { self.route(&mut lane, &list) };
         self.counts.us[0].fetch_add(t_route.elapsed().as_micros() as u64, Relaxed);
-        // Keep the independently routed CP nodes out of ordinary native
-        // pieces so a CP-specific refusal cannot drop an admitted dispatch.
-        let mut pieces: Vec<(Side, bool, std::ops::Range<u32>)> = Vec::new();
-        for (i, &s) in sides.iter().enumerate() {
-            let cp_piece = s == Side::Native && self.native_cp_runs(q, list.work()[i].node.op);
+        // CP-specific refusals cannot drop an ordinary admitted dispatch.
+        // A typed mip dispatch also needs an isolated piece and receipt.
+        let mut pieces: Vec<(Side, bool, bool, std::ops::Range<u32>)> = Vec::new();
+        for (i, &(side, typed_mip)) in sides.iter().enumerate() {
+            let cp_piece = side == Side::Native && self.native_cp_runs(q, list.work()[i].node.op);
             match pieces.last_mut() {
-                Some((side, cp, r)) if *side == s && *cp == cp_piece => r.end = i as u32 + 1,
-                _ => pieces.push((s, cp_piece, i as u32..i as u32 + 1)),
+                Some((prior, cp, false, r)) if *prior == side && *cp == cp_piece && !typed_mip => r.end = i as u32 + 1,
+                _ => pieces.push((side, cp_piece, typed_mip, i as u32..i as u32 + 1)),
             }
         }
         if pieces.is_empty() {
-            pieces.push((Side::Vulkan, false, 0..0));
+            pieces.push((Side::Vulkan, false, false, 0..0));
         }
         if pieces.len() > 1 {
             self.counts.split.fetch_add(1, Relaxed);
         }
         let whole = pieces.len() == 1;
         let mut list = Some(list);
-        for (mut side, cp_piece, range) in pieces {
+        for (mut side, cp_piece, typed_mip, range) in pieces {
             let piece = if whole { list.take().unwrap() } else { list.as_ref().unwrap().slice(range) };
             let mut after: Vec<(u32, u64)> = Vec::new();
             if cp_piece && lane.last_vulkan_effects.is_some_and(|t| !self.vulkan.done(t)) {
@@ -990,7 +1022,7 @@ impl Backend for Composite {
                     let t = self.submit_vulkan(q, piece);
                     (Side::Vulkan, t, (Side::Vulkan, t))
                 }
-                Side::Native => match self.submit_native(q, &piece, &after) {
+                Side::Native => match if typed_mip { self.submit_native_mip(q, &piece, &after) } else { self.submit_native(q, &piece, &after) } {
                     Ok((t, receipt)) => {
                         // (What ran natively in this flip: `flipvk`.)
                         crate::gpu::flipvk::native_dispatches(piece.work().iter().filter(|w| matches!(w.node.op, Op::Dispatch(_))).count() as u64);
@@ -1440,11 +1472,11 @@ mod tests {
         let c = Composite::new(native, vulkan, Stages::Compute);
         let mut lane = Lane::default();
         let list = list();
-        assert_eq!(c.route(&mut lane, &list)[0], Side::Vulkan);
+        assert_eq!(c.route(&mut lane, &list)[0], (Side::Vulkan, false));
         ADMIT.store(true, Relaxed);
-        assert_eq!(c.route(&mut lane, &list)[0], Side::Native);
+        assert_eq!(c.route(&mut lane, &list)[0], (Side::Native, false));
         ADMIT.store(false, Relaxed);
-        assert_eq!(c.route(&mut lane, &list)[0], Side::Vulkan);
+        assert_eq!(c.route(&mut lane, &list)[0], (Side::Vulkan, false));
     }
 
     #[test]

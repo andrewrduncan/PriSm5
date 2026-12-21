@@ -510,7 +510,7 @@ impl Queue {
 
     /// Room for `bytes` in the arena, waiting for old IBs to complete if needed (back-pressure,
     /// DESIGN.md §5.2). Returns the arena offset.
-    fn room(&mut self, bytes: u64) -> Result<u64, QueueError> {
+    fn room(&mut self, bytes: u64, wait: bool) -> Result<u64, QueueError> {
         assert!(bytes <= ARENA / 2, "IB of {bytes} bytes is larger than half the arena");
         loop {
             let done = self.completed();
@@ -531,6 +531,9 @@ impl Queue {
             if free {
                 return Ok(start);
             }
+            if !wait {
+                return Err(QueueError::Submit(format!("queue {:?}: IB arena full", self.id)));
+            }
             let oldest = self.inflight.front().unwrap().2;
             if !self.wait(oldest, Duration::from_secs(10))? {
                 return Err(QueueError::Submit(format!("queue {:?}: IB arena full and ticket {oldest} not done in 10 s", self.id)));
@@ -549,6 +552,14 @@ impl Queue {
     /// to finish if the arena is full. Call it outside the VM lock; `submit_reserved` never
     /// waits. The queue must not submit anything else in between.
     pub fn reserve(&mut self, ib: &mut crate::pm4::Ib) -> Result<Reserved, QueueError> {
+        self.reserve_impl(ib, true)
+    }
+
+    pub(crate) fn try_reserve(&mut self, ib: &mut crate::pm4::Ib) -> Result<Reserved, QueueError> {
+        self.reserve_impl(ib, false)
+    }
+
+    fn reserve_impl(&mut self, ib: &mut crate::pm4::Ib, wait: bool) -> Result<Reserved, QueueError> {
         // Whole blocks of `IB_BLOCK_DW` (Mesa's ib_pad_dw_mask 0xff for GFX9+ gfx and compute):
         // the CP fetches IBs ahead in such blocks, so an IB that ended inside a block left its
         // tail fetched, and the next IB written there could run from those stale words. On the
@@ -558,7 +569,7 @@ impl Queue {
         ib.pad(align);
         let bytes = (ib.w.len() * 4) as u64;
         debug_assert_eq!(bytes % self.dev.info.ib_start_alignment as u64, 0);
-        let at = self.room(bytes)?;
+        let at = self.room(bytes, wait)?;
         // SAFETY: [at, at + bytes) is free (no in-flight IB uses it).
         unsafe { std::ptr::copy_nonoverlapping(ib.w.as_ptr() as *const u8, self.arena.cpu.add(at as usize), bytes as usize) };
         Ok(Reserved { at, bytes, seq: self.seq, gl2_invalidates: ib.gl2_invalidates })
