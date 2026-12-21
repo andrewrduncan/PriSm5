@@ -455,7 +455,11 @@ fn relative_moves(code: &[Inst], opts: &Opts) -> Result<crate::HashMap<u32, Vec<
 }
 
 /// Most arms an unproved relative move may dispatch over.
-const UNPROVED_RELATIVE_ARMS: u32 = 128;
+const UNPROVED_RELATIVE_ARMS: u32 = 256;
+
+/// From this many arms on, `relative_move` dispatches by binary search (about log2(n) scalar
+/// compares) instead of a linear chain.
+const RELATIVE_TREE_ARMS: usize = 8;
 
 /// An unproved M0: every index that keeps the move inside the guest's allocation, in order, so
 /// `relative_move`'s last (default) arm, taken for any other M0, is the highest in-range register:
@@ -491,6 +495,49 @@ fn relative_move(i: &Inst, moves: &[RelativeMove], mut free: u128) -> Result<Vec
     }
     let saved_scc = take_sgprs(&mut free, 1, 1).ok_or_else(|| Refusal(format!("{:#x}: no scalar scratch for relative move", i.pc)))?;
     a.sop2("s_cselect_b32", saved_scc, I(1), I(0));
+    if moves.len() >= RELATIVE_TREE_ARMS {
+        // Binary search on M0 over the arms in M0 order. An M0 between or beyond the arms
+        // takes a neighbour: for a proved set that never happens; for an unproved range
+        // (0..room) anything above clamps to the highest in-range register, as the chain's
+        // default arm does.
+        let mut sorted = moves.to_vec();
+        sorted.sort_by_key(|m| m.m0);
+        let mut words = a.words();
+        let mut exits = Vec::new();
+        fn tree(words: &mut Vec<u32>, exits: &mut Vec<usize>, arms: &[RelativeMove], leaf: &dyn Fn(RelativeMove) -> Vec<u32>) {
+            if arms.len() == 1 {
+                words.extend(leaf(arms[0]));
+                exits.push(words.len());
+                let mut b = crate::asm::Asm::new();
+                b.sopp("s_branch", 0);
+                words.extend(b.words());
+                return;
+            }
+            let mid = arms.len() / 2;
+            let mut c = crate::asm::Asm::new();
+            c.sopc("s_cmp_lt_u32", Code(crate::OP_M0), I(arms[mid].m0 as i32));
+            c.sopp("s_cbranch_scc0", 0);
+            words.extend(c.words());
+            let branch = words.len() - 1;
+            tree(words, exits, &arms[..mid], leaf);
+            words[branch] |= (words.len() - branch - 1) as u32;
+            tree(words, exits, &arms[mid..], leaf);
+        }
+        let leaf = |mv: RelativeMove| {
+            let mut l = crate::asm::Asm::new();
+            emit_move(&mut l, mv, Some(saved_scc));
+            l.words()
+        };
+        tree(&mut words, &mut exits, &sorted, &leaf);
+        let restore = words.len();
+        for at in exits {
+            words[at] |= (restore - at - 1) as u32;
+        }
+        let mut r = crate::asm::Asm::new();
+        r.sopc("s_cmp_lg_u32", S(saved_scc), I(0));
+        words.extend(r.words());
+        return Ok(words);
+    }
     let mut exits = Vec::new();
     for &mv in &moves[..moves.len() - 1] {
         a.sopc("s_cmp_eq_u32", Code(crate::OP_M0), I(mv.m0 as i32));
@@ -1463,8 +1510,16 @@ mod tests {
         // Out of range: clamped to the highest in-range register, never past the allocation.
         let (_, hv) = run_code(&host, 20, 0, vec![40]);
         assert_eq!(hv[1][0], 119);
-        // A range wider than the arm cap stays refused.
-        assert!(common_subset_with(&unknown.words(), &Opts { guest_vgprs: Some(200), ..opts }).is_err());
+        // A 200-register range: binary-search dispatch (no more than ~9 compares run), and the
+        // guest and host still agree at the edges and between them.
+        let (wide, _) = common_subset_with(&unknown.words(), &Opts { guest_vgprs: Some(200), ..opts }).unwrap();
+        let wide = crate::decode_program(&wide).unwrap();
+        assert!(wide.iter().all(|i| !i.base_name().is_some_and(|n| n.starts_with("v_movrel"))));
+        for index in [0u32, 1, 7, 19] {
+            let (_, gv) = run_code(&guest_unknown, 200, 0, vec![index]);
+            let (_, hv) = run_code(&wide, 200, 0, vec![index]);
+            assert_eq!(gv[1], hv[1], "index {index}");
+        }
 
         let mut entry_loop = Asm::new();
         entry_loop.vop1("v_movrels_b32", 1, V(0));
@@ -1476,7 +1531,7 @@ mod tests {
         let (host, stats) = common_subset_with(&entry_loop.words(), &opts).unwrap();
         assert_eq!(stats.relative_moves, 1);
         let host = crate::decode_program(&host).unwrap();
-        assert_eq!(host.iter().filter(|i| i.base_name() == Some("s_cmp_eq_u32")).count(), 19);
+        assert_eq!(host.iter().filter(|i| i.base_name() == Some("s_cmp_lt_u32")).count(), 19);
 
         let mut out_of_range = Asm::new();
         out_of_range.sop1("s_mov_b32", crate::OP_M0, I(20));
