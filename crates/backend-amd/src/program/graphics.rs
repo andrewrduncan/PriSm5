@@ -1360,6 +1360,17 @@ mod tests {
         let layout = RadvSampledLayout { format: RadvBcFormat::Bc7Unorm, width: 129, height: 65, levels: 3, base_level: 0, level_count: 3, dst_sel: 0xfac };
         let raw = [0x01002000, 0x07920080, 0x00100020, 0x91a20fac, 0, 0x00400000, 0, 0];
         assert!(validate_gfx11_radv_optimal_bc2d_sampled_64k(GfxLevel::Gfx11_5, &bytes(raw), &bytes(raw), 65536, 65536, layout).is_some());
+        assert!(validate_gfx11_radv_optimal_bc2d_sampled_64k(GfxLevel::Gfx12, &bytes(raw), &bytes(raw), 65536, 65536, layout).is_none());
+        let mut wrong = raw;
+        wrong[3] = (wrong[3] & !(31 << 20)) | (22 << 20);
+        assert!(validate_gfx11_radv_optimal_bc2d_sampled_64k(GfxLevel::Gfx11_5, &bytes(wrong), &bytes(wrong), 65536, 65536, layout).is_none());
+        for (format, code, selectors) in [(RadvBcFormat::Bc3Unorm, 113, 0xfac), (RadvBcFormat::Bc5Unorm, 117, 0x22c)] {
+            let mut unqualified = raw;
+            unqualified[1] = (unqualified[1] & !(0xff << 20)) | (code << 20);
+            unqualified[3] = (unqualified[3] & !0xfff) | selectors;
+            let layout = RadvSampledLayout { format, dst_sel: selectors as u16, ..layout };
+            assert!(validate_gfx11_radv_optimal_bc2d_sampled_64k(GfxLevel::Gfx11_5, &bytes(unqualified), &bytes(unqualified), 65536, 65536, layout).is_none());
+        }
     }
 
     #[test]
