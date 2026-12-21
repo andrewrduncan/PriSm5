@@ -117,6 +117,13 @@ impl MetalBackend {
         self.pending_writers(range, Some(queue))
     }
 
+    /// A front-end wait may read the label once earlier producers on the
+    /// same queue have retired. Other queues progress independently.
+    #[cfg(target_os = "macos")]
+    pub fn pending_own_label_writer(&self, queue: QueueId, range: GuestRange) -> bool {
+        self.known(queue).is_some_and(|q| q.pending_writer(range, true).is_some())
+    }
+
     fn pending_writers(&self, range: GuestRange, commands: Option<QueueId>) -> Option<TicketSet> {
         let mut set = TicketSet::default();
         for (&id, q) in self.queues.lock().unwrap().iter() {

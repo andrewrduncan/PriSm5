@@ -155,11 +155,19 @@ impl Host for Guest {
     fn passes(&self, w: &Wait) -> bool {
         let range = GuestRange { start: w.at.address, size: if w.at.wide { 8 } else { 4 } };
         let passed = if cp::guest_readable(range.start, range.size) {
-            // Metal's shared label can be polled while another queue stages a
-            // texture. The recorder also checks the predicate in queue order.
             #[cfg(not(all(target_os = "macos", feature = "metal")))]
-            self.backend.make_current(self.queue, range, true);
-            self.backend.satisfied(self.queue, w)
+            {
+                self.backend.make_current(self.queue, range, true);
+                self.backend.satisfied(self.queue, w)
+            }
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            {
+                // The walk has already sealed the preceding work. A
+                // previous write on this queue must retire before the
+                // comparison can latch the current guest value.
+                !super::backend::metal::pending_own_label_writer(self.queue, range)
+                    && self.backend.satisfied(self.queue, w)
+            }
         } else {
             true
         };
@@ -197,6 +205,8 @@ impl Host for Guest {
     fn submit(&mut self, list: WorkList, why: Seal) -> Option<WorkList> {
         SEALED[why as usize].fetch_add(1, Ordering::Relaxed);
         NODES.fetch_add(list.work().len() as u64, Ordering::Relaxed);
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        backend_metal::metal::audit_queued_label_writers(self.queue, &list);
         #[cfg(all(target_os = "macos", feature = "metal"))]
         for work in list.work() {
             match work.node.op {
@@ -282,6 +292,12 @@ impl Front {
                     if !said && w.1.elapsed() > Duration::from_secs(3) {
                         said = true;
                         crate::warn!("gpu[{}]: waiting > 3 s for {stop:x?}", self.guest.name);
+                        #[cfg(all(target_os = "macos", feature = "metal"))]
+                        if let Stop::Wait(wait) = stop {
+                            backend_metal::metal::audit_stalled_label(
+                                self.guest.queue, wait.at.address, if wait.at.wide { 8 } else { 4 },
+                            );
+                        }
                     }
                     w.2
                 }
@@ -308,16 +324,7 @@ impl Front {
     /// Some time before the walk looks at `stop` again.
     fn pause(&self, stop: Stop, polls: u32) {
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        if let Stop::Wait(wait) = stop
-            && super::backend::metal::wait_for_label_progress(|| {
-                let ready = self.guest.backend.satisfied(self.guest.queue, &wait);
-                if ready && backend_metal::metal::traces_label(wait.at.address) {
-                    backend_metal::metal::trace_label(Instant::now(), self.guest.queue,
-                        wait.at.address, format_args!("observed reference {:#x}", wait.test.reference));
-                }
-                ready
-            })
-        {
+        if matches!(stop, Stop::Wait(_)) && super::backend::metal::wait_for_label_progress() {
             return;
         }
         if let Stop::Memory(r) = stop {

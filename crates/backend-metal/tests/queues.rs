@@ -228,6 +228,71 @@ fn gpu_wait_and_completion_label() {
         counts.contains("4 GPU CP writes, 1 completion labels, 1 GPU label waits"), "{counts}");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn embedded_command_label_is_published_before_wait() {
+    use guest_gpu::ir::Memory;
+
+    #[repr(C, align(16384))]
+    struct Mapping([std::sync::atomic::AtomicU32; 4096]);
+    let mem = Box::new(Mapping(std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0))));
+    let base = mem.0.as_ptr() as u64;
+    let backend = MetalBackend::open(Arc::new(Host(base..base + 16384))).unwrap();
+    backend.mapped(&MapEvent {
+        range: GuestRange { start: base, size: 16384 }, generation: 1, seq: 1,
+        kind: MappingKind::Flexible, protection: 3, memory_type: 0, physical: 0,
+        section_offset: 0, backing: None, name: "embedded label",
+    });
+    let mut reset = node(Op::Memory(Memory::Write {
+        destination: 2, fixed_address: false, address: base,
+        data: Body { first: 0, count: 1 },
+    }));
+    reset.source.address = base + 32;
+    let mut release = label(base, 1);
+    release.source.address = base + 64;
+    mem.0[0].store(99, Ordering::Release);
+    let ticket = backend.submit(QueueId(0), list(&[reset, release, wait_eq(base, 1)], &[]));
+    let done = backend.wait(ticket, Duration::from_secs(5));
+    backend.shut_down();
+    assert_eq!(done, WaitResult::Complete);
+    assert_eq!(mem.0[0].load(Ordering::Acquire), 1);
+    let mut status = String::new();
+    backend.status(&mut status);
+    assert!(status.contains("0 GPU CP writes, 2 completion labels"), "{status}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recorder_does_not_poll_a_wait_the_front_end_already_passed() {
+    #[repr(C, align(16384))]
+    struct Mapping([std::sync::atomic::AtomicU32; 4096]);
+    let mem = Box::new(Mapping(std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0))));
+    let base = mem.0.as_ptr() as u64;
+    let gpu = Arc::new(backend_metal::metal::MetalGpu::open(None).unwrap());
+    gpu.use_front_end_waits();
+    let backend = MetalBackend::with_gpu(
+        Arc::new(Host(base..base + 16384)), gpu, "test Metal".into(), Box::new(|| (0, 0)),
+    );
+    backend.mapped(&MapEvent {
+        range: GuestRange { start: base, size: 16384 }, generation: 1, seq: 1,
+        kind: MappingKind::Flexible, protection: 3, memory_type: 0, physical: 0,
+        section_offset: 0, backing: None, name: "latched label",
+    });
+
+    let queue = QueueId(0);
+    let wait = wait_eq(base, 1);
+    let Op::Wait(condition) = wait.op else { unreachable!() };
+    mem.0[0].store(1, Ordering::Release);
+    assert!(backend.satisfied(queue, &condition));
+    mem.0[0].store(0, Ordering::Release);
+
+    let ticket = backend.submit(queue, list(&[wait, label(base + 4, 3)], &[]));
+    let done = backend.wait(ticket, Duration::from_secs(5));
+    backend.shut_down();
+    assert_eq!(done, WaitResult::Complete);
+    assert_eq!(mem.0[1].load(Ordering::Acquire), 3);
+}
+
 /// The shared RDNA cases through the actual work-list recorder and no-copy mappings.
 #[cfg(target_os = "macos")]
 #[test]

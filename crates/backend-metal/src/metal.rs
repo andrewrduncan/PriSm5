@@ -7,6 +7,8 @@ mod image;
 mod metadata;
 mod present;
 mod recorder;
+mod label_audit;
+pub use label_audit::{audit_queued_label_writers, audit_stalled_label};
 pub use present::{DisplayFormat, DisplaySurface};
 use gpu_backend::{MapEvent, QueueId, UnmapEvent, WorkList};
 use guest_gpu::{
@@ -47,6 +49,17 @@ struct Region {
     generation: u64,
     buffer: Buffer,
     retire: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl Region {
+    fn guest_words(&self, offset: usize) -> &[u32] {
+        unsafe {
+            std::slice::from_raw_parts(
+                self.buffer.contents().cast::<u8>().as_ptr().add(offset).cast::<u32>(),
+                (self.size as usize - offset) / 4,
+            )
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -108,13 +121,7 @@ impl Regions {
     fn program(&mut self, span: &mut Span, address: u64, unmapped: &'static str) -> Result<draw::Program, String> {
         let (base, region) = self.find(address, 4).ok_or(unmapped)?;
         let generation = region.generation;
-        let guest_words = || unsafe {
-            std::slice::from_raw_parts(
-                region.buffer.contents().cast::<u8>().as_ptr()
-                    .add((address - base) as usize).cast::<u32>(),
-                ((region.size - (address - base)) / 4) as usize,
-            )
-        };
+        let guest_words = || region.guest_words((address - base) as usize);
         if let Some((_, previous)) = self.programs.get(&address).filter(|(old, _)| *old == generation) {
             span.cpu_program(address, address + previous.words.len() as u64 * 4)?;
             if guest_words().starts_with(&previous.words) {
@@ -216,6 +223,7 @@ struct Counts {
     wait_reasons: BTreeMap<&'static str, (u64, u64)>,
     gpu_cp_writes: u64,
     completion_labels: u64,
+    embedded_labels: u64,
     gpu_label_waits: u64,
     gpu_detile_uploads: u64,
 }
@@ -223,7 +231,11 @@ struct Counts {
 // Compiler errors can contain generated source and descriptor failures can contain
 // guest addresses. Count those failures by category.
 fn record_reason(counts: &mut BTreeMap<String, u64>, reason: String) {
-    let category = [
+    *counts.entry(reason_key(&reason).to_owned()).or_default() += 1;
+}
+
+fn reason_key(reason: &str) -> &str {
+    [
         "MSL compilation",
         "graphics MSL",
         "compute pipeline",
@@ -233,9 +245,8 @@ fn record_reason(counts: &mut BTreeMap<String, u64>, reason: String) {
         "unsupported or unmapped descriptor provenance",
     ]
     .into_iter()
-    .find(|prefix| reason.starts_with(prefix));
-    let key = category.map(str::to_owned).unwrap_or(reason);
-    *counts.entry(key).or_default() += 1;
+    .find(|prefix| reason.starts_with(prefix))
+    .unwrap_or(reason)
 }
 
 pub struct MetalGpu {
@@ -247,6 +258,7 @@ pub struct MetalGpu {
     pipelines: Mutex<HashMap<PipelineKey, Arc<ComputeEntry>>>,
     counts: Arc<Mutex<Counts>>,
     label_progress: Arc<LabelProgress>,
+    front_observes_waits: AtomicBool,
     profile: Profile,
     images: Mutex<HashMap<QueueId, image::Cache>>,
     attachment_layout: OnceLock<Option<Pipeline>>,
@@ -332,7 +344,14 @@ fn traced_labels() -> Option<u64> {
 }
 
 pub fn traces_label(address: u64) -> bool {
-    traced_labels().is_some_and(|start| address.wrapping_sub(start) < 64)
+    traced_write(address, 1).is_some()
+}
+
+/// First traced byte covered by a write, including writes that start outside the window.
+pub fn traced_write(address: u64, bytes: u64) -> Option<u64> {
+    let start = traced_labels()?;
+    let first = address.max(start);
+    (first < address.saturating_add(bytes) && first < start.saturating_add(64)).then_some(first)
 }
 
 pub fn label_trace_enabled() -> bool {
@@ -362,13 +381,13 @@ impl LabelProgress {
         self.ready.notify_all();
     }
 
-    fn wait(&self, ready: impl Fn() -> bool) {
+    fn wait(&self) {
         let generation = self.generation.lock().unwrap();
         let before = *generation;
         // CPU stores and direct shader writes can change a label without a
         // completion notification. Observe those on the next timed probe.
         let _ = self.ready.wait_timeout_while(generation, std::time::Duration::from_micros(100),
-            |current| *current == before && !ready());
+            |current| *current == before);
     }
 }
 
@@ -759,6 +778,7 @@ impl MetalGpu {
             pipelines: Mutex::default(),
             counts: Arc::default(),
             label_progress: Arc::default(),
+            front_observes_waits: AtomicBool::new(false),
             profile: Profile::default(),
             images: Mutex::default(),
             attachment_layout: OnceLock::new(),
@@ -773,8 +793,14 @@ impl MetalGpu {
         self.regions.lock().unwrap().image_write_watch = Some(ImageWriteWatch { stamp, epoch });
     }
 
-    pub fn wait_for_label_progress(&self, ready: impl Fn() -> bool) {
-        self.label_progress.wait(ready);
+    /// The runtime seals and orders work before evaluating each memory
+    /// wait. Its submitted wait nodes have already passed.
+    pub fn use_front_end_waits(&self) {
+        self.front_observes_waits.store(true, Ordering::Release);
+    }
+
+    pub fn wait_for_label_progress(&self) {
+        self.label_progress.wait();
     }
 
     pub fn flush_archive(&self) {
@@ -1206,6 +1232,7 @@ impl Gpu for MetalGpu {
         let waits: Vec<_> = c.wait_reasons.iter()
             .map(|(reason, (count, ns))| (reason, count, ns / 1_000_000))
             .collect();
+        let _ = write!(out, "{} embedded command labels; ", c.embedded_labels);
         let _ = write!(out, "CPU command buffer wait reasons (count, ms) {waits:?}; {} recorder label waits ({} ms); ",
             c.cpu_label_waits, c.cpu_label_wait_ns / 1_000_000);
 

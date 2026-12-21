@@ -266,7 +266,7 @@ fn translate_graphics_impl(
 
     let register_start = source.len();
     source.push_str(r#"
-struct DrawArgs { uint count, group_size, topology, index_size; ulong index_address; uint base_vertex; };
+struct DrawArgs { uint count, group_size, topology, index_size; ulong index_address; uint base_vertex, first_instance; };
 [[mesh]] void rdna_mesh(mesh<Vertex, Primitive, MESH_THREADS, MESH_THREADS, topology::triangle> out,
  constant uint* user [[buffer(2)]], constant RegionTable* regions [[buffer(3)]], constant ulong& code_base [[buffer(7)]],
  MESH_IMAGES constant DrawArgs& draw [[buffer(6)]], uint tid [[thread_index_in_threadgroup]],
@@ -288,7 +288,7 @@ struct DrawArgs { uint count, group_size, topology, index_size; ulong index_addr
   device uchar* p=resolve(regions,draw.index_address+ulong(index)*draw.index_size,draw.index_size);
   index=0; if(p) for(uint k=0;k<draw.index_size;k++) index|=uint(p[k])<<(k*8);
  }
- v[5]=index+draw.base_vertex; v[8]=group.y;
+ v[5]=index+draw.base_vertex; v[8]=group.y+draw.first_instance;
  uint start=draw.topology==4?tid*3:tid;
  uint a=start, b=start+1;
  if(draw.topology==6 && ((first+tid)&1)) {uint t=a;a=b;b=t;}
@@ -754,7 +754,9 @@ fn export(
             .collect()
     } else if !mesh && t < 8 && spec.color_formats[t as usize] != 0 {
         vec![format!("pixel.c{t}")]
-    } else if !mesh && t == 8 && !i.exp_compr() && i.exp_en() & !3 == 0 {
+    } else if !mesh && t == 8 && !i.exp_compr() && i.exp_en() & 4 == 0 {
+        // The raster path already rejects alpha-to-coverage. MRTZ alpha
+        // has no consumer with that feature disabled.
         if i.exp_en() & 1 != 0 {
             if !spec.depth_export {
                 return Err(unsupported_export());

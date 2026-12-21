@@ -163,9 +163,12 @@ For whole-subresource expansion, the supported layouts are single mip and slice
 with SW_64KB_R_X DCC and pipe-aligned SW_64KB_Z_X HTILE. The backend checks a
 uniform metadata state over the extent and requires either agreement among the
 compatible gfx10 layouts or a witnessed fill with a valid extent. Fill witnesses
-come from the verified flattened-index buffer-store kernel and expire with the
-mapping generation. Compressed texture reads can use a matching attachment
-binding, a witnessed whole-surface fill or an expanded metadata range. Read-only
+come from CP DMA fills and the verified flattened-index buffer-store kernel.
+They expire with the mapping generation. The resolver checks the live metadata
+before expanding it. Compressed texture reads can use a matching attachment
+binding, a witnessed whole-surface fill or an expanded metadata range. A
+same-sized format alias resolves with the attachment's compression and clear
+format before reinterpreting the expanded texels. Read-only
 views can also take a staged snapshot of a uniform inline clear without claiming
 the unbound surface. Mipmapped 2D DCC views can use a uniformly expanded chain or take a
 read-only snapshot of a uniform inline clear. A writable mip chain can
@@ -223,7 +226,10 @@ new generation. Protected pages stay readable. Each queue's texture cache
 checks the generations of the selected subresources independently.
 Kernel reads bracket their destination with a host-write guard so the
 kernel can copy into it and the recorder can see the resulting change.
-Mapping changes disarm affected pages. Section-backed ranges with multiple
+Adjacent selected subresources share a snapshot. After two consecutive
+changes, a frequently rewritten texture uploads for eight uses before
+trying the watch again. Mapping changes disarm affected pages.
+Section-backed ranges with multiple
 writable guest views conservatively upload again. Rosetta also uses eager
 uploads. Set `DS_METAL_CHECK_WRITE_WATCH=1` to compare full content hashes
 on residency hits for diagnosis. Device-only preparation still encodes
@@ -237,11 +243,15 @@ the same allocation.
 Aligned CP memory copies, constant writes and DMA fills are GPU-ordered.
 Timestamp release labels use a shared-event signal at the packet position.
 The listener publishes the guest word and signals an event that orders
-subsequent GPU work. Constant release labels use GPU writes even when their
-packets also retire an interrupt. The front end wakes on GPU progress
-and polls for direct CPU stores. A persistent observer and event per
-queue handle recorder waits. A satisfied wait can keep the command buffer
-open when earlier queued work cannot write its label. Present items
+subsequent GPU work. Constant release labels normally use GPU writes, including when their
+packets retire an interrupt. Scalar labels embedded in the same page as
+their producer packet use the event listener and publish into the CPU
+mapping the front end polls. The front end wakes on GPU progress
+and polls for direct CPU stores. The runtime front end waits for possible earlier writes on the same queue
+before it evaluates a label. It latches the comparison there, and the recorder
+consumes that result once even if another writer has already recycled the word.
+Work-list clients that send unresolved waits use the recorder's observer and
+event. Present items
 flush immediately. Interrupt retirement can share a command buffer with
 later lists that are ready to record.
 
@@ -253,6 +263,21 @@ queue's explicit CP writes. Cross-queue shader ordering follows the
 guest's synchronization packets. Set `DS_METAL_TRACE_LABEL=7041757e00`
 to log both words, the guest submission, front-end waits, encoding,
 commit, GPU completion and CPU observation.
+
+Set `DS_METAL_AUDIT_LABELS=1` to look up a stalled wait's address in a bounded
+history of queued and encoded CP writes and resolved store ranges from
+skipped shaders. A range match identifies a candidate. Shader control
+flow, GPU-resolved addresses and CPU stores can require a separate trace.
+`DS_METAL_CPU_LABELS=1` uses CPU publication for the remaining short CP writes
+to diagnose label visibility.
+
+Single-record indirect draws read the guest record after preceding queue
+work completes. They apply the packet's shader register writes and pass the
+instance and index ranges to the mesh draw. Uncompressed render target and
+depth or stencil planes can select a single mip and slice when that plane
+has standalone padding. Shared mip tails and compressed views still require
+metadata-aware transfers. The fragment path uses native stencil export for
+the supported uncompressed MRTZ formats.
 
 The immutable region table and its resource list are cached by mapping
 version. Compute and render encoders can bind the regions with one
@@ -308,3 +333,56 @@ During the measurement interval the recorder skipped 832 dispatches
 and 1,262 draws. Those counts include unsupported dynamic image
 descriptor tables and indirect draws, along with depth, stencil,
 and render-target cases.
+
+### Demon's Souls follow-up
+
+The recorder audit found a graphics-queue command stream that wrote zero to
+an embedded label, issued `RELEASE_MEM` with value one and waited for that
+value. The word still read zero after the blit-backed writes. The ordered
+CPU publication path now handles embedded scalar labels. A later run using
+CPU publication for all scalar writes still stopped with a producer write
+submitted to the recorder and waiting to be encoded. The runtime front end
+now evaluates each memory wait once in queue order. The final run produced
+27 flips in 65 seconds of measurement and was still flipping when the tool
+took its final screenshot. The HUD rendered over a black scene.
+
+Counts below are the title's first refusal reason for each work item. The
+earlier window covered 60 seconds and 13 flips. The latest covered 65
+seconds and 27 flips. Admitting earlier checks can expose later refusals.
+
+| Dispatches | Before | After |
+| --- | ---: | ---: |
+| **Total** | **832** | **1,487** |
+| dynamic image descriptor table | 420 | 783 |
+| unmapped image | 162 | 321 |
+| DCC image without a color binding or full fill | 109 | 246 |
+| mipmapped unmapped DCC metadata | 24 | 54 |
+| DCC image clear registers unavailable | 13 | 28 |
+| image descriptor table size | 13 | 28 |
+| unsupported anisotropic point-tap sampler | 12 | 27 |
+| unsupported or unmapped descriptor provenance | 79 | 0 |
+
+| Draws | Before | After |
+| --- | ---: | ---: |
+| **Total** | **1,262** | **3,157** |
+| depth/stencil mip or slice | 0 | 1,175 |
+| render target mip or array view | 252 | 852 |
+| DCC image without a color binding or full fill | 27 | 518 |
+| unmapped graphics program | 84 | 327 |
+| unmapped image | 116 | 189 |
+| HTILE metadata extent ambiguous | 17 | 80 |
+| dynamic image descriptor table | 4 | 12 |
+| unmapped DCC metadata | 2 | 4 |
+| stencil shader export | 276 | 0 |
+| indirect draw | 218 | 0 |
+| depth mip or slice | 186 | 0 |
+| deferred graphics shader registers | 58 | 0 |
+| unsupported or unmapped descriptor provenance | 22 | 0 |
+
+Capture admission counts were identical before and after. Of 4,837
+dispatches, 4,750 passed all recorded checks, 87 required DCC metadata and
+one had overlapping private image views. Of 6,440 draws, 33 passed all
+recorded checks, 6,271 required HTILE metadata, 362 required DCC attachment
+metadata and 230 required DCC image metadata. Those categories can overlap.
+The capture contains descriptor and register snapshots. It lacks the live
+compression metadata needed to establish admission for those events.

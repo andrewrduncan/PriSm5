@@ -180,8 +180,8 @@ impl Pass {
             use present::DisplayFormat as D;
             use MTLPixelFormat as P;
             let format = match (target.format, target.permutation) {
-                (P::RGBA8Unorm, [0, 1, 2, 3]) => Some(D::Rgba8Srgb),
-                (P::BGRA8Unorm, [0, 1, 2, 3]) => Some(D::Bgra8Srgb),
+                (P::RGBA8Unorm | P::RGBA8Unorm_sRGB, [0, 1, 2, 3]) => Some(D::Rgba8Srgb),
+                (P::BGRA8Unorm | P::BGRA8Unorm_sRGB, [0, 1, 2, 3]) => Some(D::Bgra8Srgb),
                 (P::RGB10A2Unorm, [0, 1, 2, 3]) => Some(D::A2B10G10R10),
                 (P::RGB10A2Unorm, [2, 1, 0, 3]) => Some(D::A2R10G10B10),
                 _ => None,
@@ -227,10 +227,12 @@ fn color(ctx: &impl Fn(u32) -> u32, n: u32) -> Result<Option<Target>, String> {
     let view = r(0xc);
     let attrib2 = ctx(0x28ec0 + 4 * n);
     let attrib3 = ctx(0x28ee0 + 4 * n);
+    let levels = (attrib2 >> 28) + 1;
+    let mip = view >> 26;
     let slice = view & 0x1fff;
-    if attrib2 >> 28 != 0 || view >> 26 != 0 || (view >> 13) & 0x1fff != slice
+    if mip >= levels || (view >> 13) & 0x1fff != slice
         || slice > attrib3 & 0x1fff || (attrib3 >> 24) & 3 == 2
-        || info & (1 << 28) != 0 && attrib3 & 0x1fff != 0
+        || info & (1 << 28) != 0 && (attrib3 & 0x1fff != 0 || levels != 1)
     {
         return Err("render target mip or array view".into());
     }
@@ -247,6 +249,7 @@ fn color(ctx: &impl Fn(u32) -> u32, n: u32) -> Result<Option<Target>, String> {
         (5, 7) => (29, 4),
         (9, 0) => (44, 4),
         (10, 0) => (56, 4),
+        (10, 6) => (130, 4),
         (11, 4) => (62, 8),
         (11, 5) => (63, 8),
         (11, 7) => (64, 8),
@@ -268,8 +271,12 @@ fn color(ctx: &impl Fn(u32) -> u32, n: u32) -> Result<Option<Target>, String> {
         _ => 4,
     };
     let swap = (info >> 11) & 3;
-    let permutation = if swap == 1 && format == MTLPixelFormat::RGBA8Unorm {
-        format = MTLPixelFormat::BGRA8Unorm;
+    let permutation = if swap == 1 && matches!(format, MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::RGBA8Unorm_sRGB) {
+        format = if format == MTLPixelFormat::RGBA8Unorm_sRGB {
+            MTLPixelFormat::BGRA8Unorm_sRGB
+        } else {
+            MTLPixelFormat::BGRA8Unorm
+        };
         [0, 1, 2, 3]
     } else {
         match (components, swap) {
@@ -301,11 +308,7 @@ fn color(ctx: &impl Fn(u32) -> u32, n: u32) -> Result<Option<Target>, String> {
         permutation,
         dcc: None,
     };
-    if slice != 0 {
-        let layout = target_layout(target)?;
-        target.address = target.address.checked_add(u64::from(slice) * layout.slice_size)
-            .ok_or("render target slice address overflow")?;
-    }
+    target = select_target_plane(target, levels, mip, slice)?;
     if info & (1 << 28) != 0 {
         let control = r(0x18);
         let meta = u64::from(r(0x34)) << 8 | u64::from(ctx(0x28ea0 + 4 * n) & 255) << 40;
@@ -323,6 +326,40 @@ fn color(ctx: &impl Fn(u32) -> u32, n: u32) -> Result<Option<Target>, String> {
     Ok(Some(target))
 }
 
+/// Rebase a single plane when its swizzle and padding match a standalone
+/// surface. Tail mips share a tile and need explicit subresource transfers.
+fn select_target_plane(mut target: Target, levels: u32, mip: u32, slice: u32) -> Result<Target, String> {
+    if levels == 1 && mip == 0 && slice == 0 {
+        return Ok(target);
+    }
+    let layout = tiling::layout(target.swizzle, target.bytes.trailing_zeros(), target.width, target.height, levels)
+        .ok_or("render target swizzle")?;
+    let plane = layout.mips.get(mip as usize).ok_or("render target mip bounds")?;
+    target.width = plane.width;
+    target.height = plane.height;
+    let standalone = target_layout(target)?;
+    if plane.tail.is_some() || plane.pitch != standalone.mips[0].pitch
+        || plane.padded_height != standalone.mips[0].padded_height
+    {
+        return Err("render target mip shares a tile or has different padding".into());
+    }
+    target.address = target.address.checked_add(u64::from(slice) * layout.slice_size + plane.offset)
+        .ok_or("render target subresource address overflow")?;
+    Ok(target)
+}
+
+fn depth_plane(ctx: &impl Fn(u32) -> u32, target: Target, levels: u32) -> Result<Option<Target>, String> {
+    let view = ctx(0x28008);
+    let slice = view & 0x1fff;
+    let slice_max = ((view >> 13) & 0x7ff) | ((view >> 30) << 11);
+    let mip = (view >> 26) & 15;
+    let htile = ctx(0x28040) & (1 << 29) != 0;
+    if slice != slice_max || mip >= levels || htile && (levels != 1 || view != 0) {
+        return Err("depth/stencil mip or slice".into());
+    }
+    select_target_plane(target, levels, mip, slice).map(Some)
+}
+
 // DB_* bases, sizes, formats and swizzle: runtime gpu/exec/draw.rs depth_surface.
 fn depth(ctx: &impl Fn(u32) -> u32) -> Result<Option<Target>, String> {
     let z = ctx(0x28040);
@@ -335,16 +372,13 @@ fn depth(ctx: &impl Fn(u32) -> u32) -> Result<Option<Target>, String> {
     if z & (3 << 2) != 0 {
         return Err("MSAA depth".into());
     }
-    if ctx(0x28008) != 0 || (z >> 16) & 15 != 0 {
-        return Err("depth mip or slice".into());
-    }
     let addr = |lo, hi| u64::from(ctx(lo)) << 8 | u64::from(ctx(hi) & 255) << 40;
     let address = addr(0x28048, 0x28068);
     if address != addr(0x28050, 0x28070) {
         return Err("different depth read/write bases".into());
     }
     let size = ctx(0x2801c);
-    Ok(Some(Target {
+    depth_plane(ctx, Target {
         address,
         width: (size & 0x3fff) + 1,
         height: ((size >> 16) & 0x3fff) + 1,
@@ -354,26 +388,23 @@ fn depth(ctx: &impl Fn(u32) -> u32) -> Result<Option<Target>, String> {
         class: 0,
         permutation: [0, 1, 2, 3],
         dcc: None,
-    }))
+    }, ((z >> 16) & 15) + 1)
 }
 
 fn stencil(ctx: &impl Fn(u32) -> u32) -> Result<Option<Target>, String> {
     let info = ctx(0x28044);
     if info & 1 == 0 { return Ok(None); }
-    if ctx(0x28008) != 0 || (info >> 16) & 15 != 0 {
-        return Err("stencil mip or slice".into());
-    }
     let addr = |lo, hi| u64::from(ctx(lo)) << 8 | u64::from(ctx(hi) & 255) << 40;
     let address = addr(0x2804c, 0x2806c);
     if address != addr(0x28054, 0x28074) {
         return Err("different stencil read/write bases".into());
     }
     let size = ctx(0x2801c);
-    Ok(Some(Target {
+    depth_plane(ctx, Target {
         address, width: (size & 0x3fff) + 1, height: ((size >> 16) & 0x3fff) + 1,
         format: MTLPixelFormat::Stencil8, bytes: 1, swizzle: (info >> 4) & 31,
         class: 1, permutation: [0, 1, 2, 3], dcc: None,
-    }))
+    }, ((ctx(0x28040) >> 16) & 15) + 1)
 }
 
 fn stencil_state(ops: u32, compare: u32, refs: u32) -> Result<Retained<MTLStencilDescriptor>, String> {
@@ -683,7 +714,7 @@ struct Args {
     index_size: u32,
     index_address: u64,
     base_vertex: u32,
-    pad: u32,
+    first_instance: u32,
 }
 
 fn color_targets(
@@ -752,8 +783,51 @@ impl MetalGpu {
         list: &WorkList,
         work: &Work,
         draw: Draw,
+        deferred_values: &mut HashMap<u32, u32>,
     ) -> Result<(), String> {
         let ctx = |a| list.register(work.state, Bank::Context, ((a - 0x28000) / 4) as usize);
+        let control = list.control(work.state);
+        let deferred = list.deferred(work.state);
+        let previous: Vec<_> = deferred.iter()
+            .map(|d| (d.register, deferred_values.get(&d.register).copied()))
+            .collect();
+        let indirect = if let Draw::Indirect { indexed, offset, locations } = draw {
+            let address = control.draw_indirect_base.checked_add(u64::from(offset))
+                .ok_or("indirect draw address overflow")?;
+            let program = |index| list.register(work.state, Bank::Shader, index);
+            let gs = (u64::from(program(0xc8)) << 8) | (u64::from(program(0xc9) & 255) << 40);
+            let instance_register = if locations.start_instance != 0 {
+                locations.start_instance
+            } else {
+                guest_gpu::shader_metadata::instance_offset_slot(gs, || true).map_or(0, |slot| 0x8c + slot)
+            };
+            for register in [locations.base_vertex, instance_register] {
+                deferred_values.remove(&register);
+            }
+
+            span.finish("indirect draw arguments")?;
+            let bytes = Draw::record_bytes(indexed);
+            let regions = self.regions.lock().unwrap();
+            let (base, region) = regions.find(address, bytes).ok_or("unmapped indirect draw arguments")?;
+            let data = unsafe { region.buffer.contents().cast::<u8>().as_ptr().add((address - base) as usize) };
+            let word = |i: usize| u32::from_le(unsafe { data.add(i * 4).cast::<u32>().read_unaligned() });
+            let base_vertex = word(if indexed { 3 } else { 2 });
+            let start_instance = word(if indexed { 4 } else { 3 });
+            let mut overrides = Vec::new();
+            for (register, value) in [(locations.base_vertex, base_vertex), (instance_register, start_instance)] {
+                if register != 0 {
+                    deferred_values.insert(register, value);
+                    overrides.push((register, value));
+                }
+            }
+            Some((word(0), word(1), if indexed { word(2) } else { 0 }, base_vertex,
+                if instance_register == 0 { start_instance } else { 0 }, overrides))
+        } else {
+            if matches!(draw, Draw::IndirectMulti { .. }) {
+                deferred_values.clear();
+            }
+            None
+        };
         let cb_mode = (ctx(0x28808) >> 4) & 7;
         if cb_mode > 1 {
             if cb_mode == 3 || ctx(0x28be0) & 7 != 0 {
@@ -767,10 +841,18 @@ impl MetalGpu {
             color_targets(&ctx, if mask == 0 { 15 } else { mask }, &mut targets)?;
             return self.resolve_colors(span, &targets);
         }
-        if !list.deferred(work.state).is_empty() {
+        let overrides = indirect.as_ref().map_or(&[][..], |args| args.5.as_slice());
+        if previous.iter().any(|&(register, value)| {
+            value.is_none() && !overrides.iter().any(|&(written, _)| register == written)
+        }) {
             return Err("deferred graphics shader registers".into());
         }
-        let sh = |i| list.register(work.state, Bank::Shader, i);
+        let has_overrides = !previous.is_empty() || !overrides.is_empty();
+        let sh = |i| {
+            overrides.iter().rev().find_map(|&(register, value)| (register as usize == i).then_some(value))
+                .or_else(|| previous.iter().find_map(|&(register, value)| (register as usize == i).then_some(value).flatten()))
+                .unwrap_or_else(|| list.register(work.state, Bank::Shader, i))
+        };
         let uc = |i| list.register(work.state, Bank::Uconfig, i);
         if !self.device.supportsFamily(MTLGPUFamily::Apple7) {
             return Err("Metal mesh shaders unavailable".into());
@@ -829,8 +911,7 @@ impl MetalGpu {
         };
         if rectangles && group_size > 192 { return Err("rectangle subgroup exceeds mesh capacity".into()); }
         let mesh_threads = group_size.div_ceil(wave) * wave;
-        let control = list.control(work.state);
-        let index_size = if matches!(draw, Draw::Auto { .. }) {
+        let index_size = if matches!(draw, Draw::Auto { .. } | Draw::Indirect { indexed: false, .. }) {
             0
         } else {
             match uc(0x243) & 3 {
@@ -858,12 +939,29 @@ impl MetalGpu {
                     index_size,
                 )
             }
-            Draw::Indirect { .. } => return Err("indirect draw".into()),
+            Draw::Indirect { indexed, .. } => {
+                let (count, instances, first, _, _, _) = indirect.as_ref().unwrap();
+                if *count < 3 || *instances == 0 {
+                    return Ok(());
+                }
+                let address = if indexed {
+                    if first.checked_add(*count).is_none_or(|end| end > control.index_count) {
+                        return Err("indirect index buffer bounds".into());
+                    }
+                    control.index_base.checked_add(u64::from(*first) * u64::from(index_size))
+                        .ok_or("index address overflow")?
+                } else { 0 };
+                (*count, address, index_size)
+            }
             Draw::IndirectMulti { .. } => return Err("indirect multi-draw".into()),
             Draw::MultiAuto => return Err("multi-auto draw".into()),
             Draw::MultiInstanced => return Err("multi-instanced draw".into()),
         };
-        if count < 3 {
+        let (instances, base_vertex, first_instance) = indirect.as_ref().map_or_else(
+            || (control.num_instances, uc(0x24a).wrapping_add(ctx(0x28408)), 0),
+            |(_, instances, _, base_vertex, first_instance, _)| (*instances, *base_vertex, *first_instance),
+        );
+        if count < 3 || instances == 0 {
             return Ok(());
         }
         if index_size != 0 && topology == 6 && ctx(0x28a94) & 1 != 0 {
@@ -941,8 +1039,8 @@ impl MetalGpu {
         if ctx(0x28000) & 3 != 0 {
             return Err("depth/stencil clear control".into());
         }
-        if ctx(0x2880c) & 6 != 0 {
-            return Err("stencil shader export".into());
+        if ctx(0x2880c) & 4 != 0 {
+            return Err("sample mask shader export".into());
         }
         let f = |r| f32::from_bits(ctx(r)) as f64;
         let (xs, xo, ys, yo) = if screen_position {
@@ -1068,7 +1166,7 @@ impl MetalGpu {
         };
         let col = ctx(0x28714);
         let z_format = ctx(0x28710) & 15;
-        if z_format > 1 {
+        if !matches!(z_format, 0 | 1 | 2 | 9) {
             return Err(format!("depth/stencil export format {z_format}"));
         }
         let mut masks = 0u32;
@@ -1514,17 +1612,17 @@ impl MetalGpu {
             topology,
             index_size,
             index_address: address,
-            base_vertex: uc(0x24a).wrapping_add(ctx(0x28408)),
-            pad: 0,
+            base_vertex,
+            first_instance,
         };
         unsafe {
-            if pass
+            if has_overrides || pass
                 .state
                 .is_none_or(|s| !list.unchanged(s, work.state, Bank::Shader, 0x8c..0xac))
             {
                 enc.setMeshBytes_length_atIndex(NonNull::from(&gs_user).cast(), 128, USER_BUFFER);
             }
-            if pass
+            if has_overrides || pass
                 .state
                 .is_none_or(|s| !list.unchanged(s, work.state, Bank::Shader, 0xc..0x2c))
             {
@@ -1540,7 +1638,7 @@ impl MetalGpu {
                 8,
                 CODE_BASE_BUFFER,
             );
-            pass.state = Some(work.state);
+            pass.state = (!has_overrides).then_some(work.state);
             enc.setMeshBytes_length_atIndex(
                 NonNull::from(&args).cast(),
                 std::mem::size_of::<Args>(),
@@ -1553,7 +1651,7 @@ impl MetalGpu {
             (count - 2).div_ceil(group_size - 2)
         };
         enc.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
-            size([groups, control.num_instances, 1]),
+            size([groups, instances, 1]),
             size([1, 1, 1]),
             size([mesh_threads, 1, 1]),
         );
@@ -1596,3 +1694,25 @@ impl MetalGpu {
 
 #[cfg(test)]
 mod capture_coverage;
+
+#[cfg(test)]
+#[test]
+fn selects_a_standalone_mip_in_an_array_slice() {
+    let target = Target {
+        address: 0x100000,
+        width: 1024,
+        height: 1024,
+        swizzle: 27,
+        format: MTLPixelFormat::RGBA8Unorm,
+        bytes: 4,
+        class: 0,
+        permutation: [0, 1, 2, 3],
+        dcc: None,
+    };
+    let layout = tiling::layout(27, 2, 1024, 1024, 8).unwrap();
+    let plane = select_target_plane(target, 8, 1, 2).unwrap();
+    assert_eq!((plane.width, plane.height), (512, 512));
+    assert_eq!(plane.address, target.address + 2 * layout.slice_size + layout.mips[1].offset);
+    assert!(layout.mips[7].tail.is_some());
+    assert!(select_target_plane(target, 8, 7, 2).is_err());
+}

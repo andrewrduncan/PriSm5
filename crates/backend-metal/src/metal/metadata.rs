@@ -138,7 +138,7 @@ impl Dcc {
                 let dst = &mut texel[..self.bytes as usize];
                 match self.format {
                     P::R8Unorm | P::RG8Unorm => write(dst, &[255], 2),
-                    P::RGBA8Unorm | P::BGRA8Unorm => write(dst, &[255], 3),
+                    P::RGBA8Unorm | P::BGRA8Unorm | P::RGBA8Unorm_sRGB | P::BGRA8Unorm_sRGB => write(dst, &[255], 3),
                     P::R16Unorm | P::RG16Unorm | P::RGBA16Unorm => write(dst, &[255; 2], 3),
                     P::R16Float | P::RG16Float | P::RGBA16Float => write(dst, &[0, 0x3c], 3),
                     P::R32Float | P::RG32Float | P::RGBA32Float => {
@@ -302,25 +302,6 @@ impl Regions {
             };
             return self.resolve_dcc_chain(dcc, layout, written);
         }
-        if let Some(&(dcc, generations)) = self.dcc.get(&address) {
-            if meta != dcc.meta
-                || format != dcc.format
-                || width != dcc.width
-                || height != dcc.height
-                || pipe_aligned != dcc.pipe_aligned
-            {
-                return Err("DCC image differs from its color binding".into());
-            }
-            let (_, data) = self
-                .find(address, layout.slice_size)
-                .ok_or("unmapped DCC texels")?;
-            let (_, meta) = self.find(meta, 4).ok_or("unmapped DCC metadata")?;
-            if generations == [data.generation, meta.generation] {
-                return dcc.resolve(self, layout, true).map(|()| None);
-            }
-        }
-        // As with Vulkan's claim_cleared, an image can first be used as a T#
-        // after a full metadata fill with an inline clear code.
         let dcc = Dcc {
             data: address,
             meta,
@@ -331,7 +312,27 @@ impl Regions {
             pipe_aligned,
             clear: [0; 2],
         };
-        if self
+        let mut conflicts_with_binding = false;
+        if let Some(&(bound, generations)) = self.dcc.get(&address) {
+            let current = self.find(address, layout.slice_size).zip(self.find(bound.meta, 4))
+                .is_some_and(|((_, data), (_, metadata))| generations == [data.generation, metadata.generation]);
+            if current {
+                // The binding supplies the compression and clear format.
+                // Materialize raw bytes before a same-sized alias reinterprets them.
+                let matching = meta == bound.meta && bytes == bound.bytes
+                    && width == bound.width && height == bound.height
+                    && pipe_aligned == bound.pipe_aligned;
+                if matching {
+                    return bound.resolve(self, layout, true).map(|()| None);
+                }
+                conflicts_with_binding = overlaps(
+                    meta, dcc.extents()?.1, bound.meta, bound.extents()?.1,
+                );
+            }
+        }
+        // As with Vulkan's claim_cleared, an image can first be used as a T#
+        // after a full metadata fill with an inline clear code.
+        if !conflicts_with_binding && self
             .observed_fill(meta)
             .is_some_and(|(size, _)| dcc.valid_extent(size))
         {
@@ -346,7 +347,7 @@ impl Regions {
             // A storage view can materialize an inline clear when its
             // metadata extent is known and no other attachment owns it.
             Ok((_, 0 | 0x40 | 0x80 | 0xc0))
-                if min == max && !self.dcc.values().any(|(other, _)| {
+                if min == max && !conflicts_with_binding && !self.dcc.values().any(|(other, _)| {
                     other.data != address
                         && other.extents().is_ok_and(|(_, end)| overlaps(meta, max, other.meta, end))
                 }) =>
@@ -354,6 +355,7 @@ impl Regions {
                 dcc.resolve(self, layout, false).map(|()| None)
             }
             Ok((_, 0x10 | 0x20)) => Err("DCC image clear registers unavailable".into()),
+            _ if conflicts_with_binding => Err("DCC image differs from its color binding".into()),
             _ => Err("DCC image without a color binding or full fill".into()),
         }
     }
@@ -542,6 +544,21 @@ fn dcc_and_htile_fast_clear_gpu_oracle() {
             [expected, expected, u32::MAX, u32::from_le_bytes([code; 4])]
         );
     }
+    // The expanded payload can be read even through a differently aligned
+    // view, provided that view's own metadata proves it is expanded.
+    let mut view = [0; 8];
+    view[0] = (dcc.data >> 8) as u32;
+    view[1] = (56 << 20) | ((dcc.width - 1) & 3) << 30;
+    view[2] = ((dcc.width - 1) >> 2) | (dcc.height - 1) << 14;
+    view[3] = (9 << 28) | (27 << 20);
+    view[6] = (2 << 15) | (1 << 21) | (((dcc.meta >> 8) as u32 & 255) << 24);
+    view[7] = (dcc.meta >> 16) as u32;
+    assert_eq!(regions.resolve_dcc_view(view, dcc.format, &layout, true).unwrap(), None);
+    unsafe { meta.contents().cast::<u8>().as_ptr().write_bytes(0, extent as usize) };
+    assert_eq!(
+        regions.resolve_dcc_view(view, dcc.format, &layout, true).unwrap_err(),
+        "DCC image differs from its color binding",
+    );
     let htile = Htile {
         address: dcc.meta,
         width: dcc.width,
@@ -644,13 +661,9 @@ pub(super) fn full_fill(
 
 impl Regions {
     pub(super) fn fill_metadata(&mut self, address: u64, size: u64, value: u32) -> bool {
-        let Some((_, region)) = self.find(address, size) else {
-            return false;
-        };
         let Some(dst) = mapped_bytes(self, address, size) else {
             return false;
         };
-        let generation = region.generation;
         if value == u32::from_le_bytes([value as u8; 4]) {
             unsafe { dst.as_ptr().write_bytes(value as u8, size as usize) };
         } else {
@@ -660,6 +673,15 @@ impl Regions {
                 *word = value;
             }
         }
+        self.note_metadata_fill(address, size, value);
+        true
+    }
+
+    /// A fill records the likely extent. Resolve still checks the actual
+    /// metadata bytes after the producer's commands have completed.
+    pub(super) fn note_metadata_fill(&mut self, address: u64, size: u64, value: u32) {
+        let Some((_, region)) = self.find(address, size) else { return };
+        let generation = region.generation;
         // Fills never overlap in the index, so only one preceding entry
         // can intersect this one.
         if let Some((&base, &(len, _, _))) = self.fills.range(..address).next_back() {
@@ -673,7 +695,6 @@ impl Regions {
         if address % 4096 == 0 && size % 4096 == 0 {
             self.fills.insert(address, (size, generation, value));
         }
-        true
     }
 
     fn observed_fill(&self, address: u64) -> Option<(u64, u32)> {

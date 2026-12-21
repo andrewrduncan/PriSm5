@@ -2,7 +2,7 @@ use super::*;
 use crate::tiling::{self, Layout};
 use rdna::analysis::{ExprEnv, Prov, Ptr};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type Sampler = Retained<ProtocolObject<dyn MTLSamplerState>>;
@@ -33,6 +33,8 @@ struct Resident {
     range: Range<u64>,
     epoch: Option<u64>,
     debug_fingerprint: Option<u64>,
+    consecutive_changes: AtomicU8,
+    rearm_after: u8,
     encoded: AtomicBool,
 }
 
@@ -42,10 +44,10 @@ struct SparseRead {
     uploads: Arc<[SparseUpload]>,
 }
 
-struct Resolver<'a> {
-    user: &'a [u32],
-    code_base: u64,
-    regions: &'a Regions,
+pub(super) struct Resolver<'a> {
+    pub(super) user: &'a [u32],
+    pub(super) code_base: u64,
+    pub(super) regions: &'a Regions,
 }
 impl Resolver<'_> {
     fn word(&self, address: u64) -> Option<u32> {
@@ -83,7 +85,7 @@ impl Resolver<'_> {
         }
     }
 
-    fn resolve<const N: usize>(&mut self, words: &[Prov]) -> Result<[u32; N], String> {
+    pub(super) fn resolve<const N: usize>(&mut self, words: &[Prov]) -> Result<[u32; N], String> {
         if words.len() != N {
             return Err("descriptor size".into());
         }
@@ -1197,13 +1199,31 @@ impl Cache {
         let debug = *DEBUG_HASH.get_or_init(|| std::env::var_os("DS_METAL_CHECK_WRITE_WATCH").is_some());
         let started = debug.then(Instant::now);
         let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let old = self.resident.get(&id);
+        let rearm_after = old.map_or(0, |entry| entry.rearm_after);
+        let watch = watch.filter(|_| debug || rearm_after == 0);
         let epoch = watch.map(|watch| (watch.epoch)());
         let mut newest = epoch.map(|_| 0);
+        let mut watched_range: Option<Range<u64>> = None;
+        let stamp = |newest: &mut Option<u64>, range: Range<u64>| {
+            if let (Some(previous), Some(watch)) = (*newest, watch) {
+                *newest = (watch.stamp)(range.start, range.end - range.start)
+                    .map(|epoch| previous.max(epoch));
+            }
+        };
         let mut end = address;
         for (start, size, source) in sources {
             if let Some((offset, buffer)) = source {
-                if let (Some(previous), Some(watch)) = (newest, watch) {
-                    newest = (watch.stamp)(start, size as u64).map(|epoch| previous.max(epoch));
+                if newest.is_some() {
+                    let next = start..start + size as u64;
+                    if let Some(pending) = &mut watched_range
+                        && pending.start <= next.end && next.start <= pending.end
+                    {
+                        pending.start = pending.start.min(next.start);
+                        pending.end = pending.end.max(next.end);
+                    } else if let Some(pending) = watched_range.replace(next) {
+                        stamp(&mut newest, pending);
+                    }
                 }
                 if debug {
                     let data = unsafe {
@@ -1215,26 +1235,39 @@ impl Cache {
             }
             end = end.max(start + size as u64);
         }
+        if let Some(pending) = watched_range {
+            stamp(&mut newest, pending);
+        }
         let debug_fingerprint = started.map(|started| {
             self.residency_hash_ns += started.elapsed().as_nanos() as u64;
             hash.finish()
         });
-        if let Some(old) = self.resident.get(&id).filter(|old| {
+        if let Some(old) = old.filter(|old| {
             old.epoch.zip(newest).is_some_and(|(epoch, newest)| newest <= epoch)
                 && old.encoded.load(Ordering::Relaxed)
         }) {
             if old.debug_fingerprint == debug_fingerprint {
+                old.consecutive_changes.store(0, Ordering::Relaxed);
                 self.residency_hits += 1;
                 return None;
             }
             eprintln!("Metal texture {address:#x} changed without a write-watch generation change");
         }
+        // Frequently rewritten textures need a new upload anyway. Leave
+        // their pages writable for a few uses, then test for reuse again.
+        let changed = old.filter(|entry| {
+            entry.encoded.load(Ordering::Relaxed)
+                && entry.epoch.zip(newest).is_some_and(|(old, newest)| newest > old)
+        }).map_or(0, |entry| entry.consecutive_changes.load(Ordering::Relaxed).saturating_add(1));
+        let rearm_after = if !debug && changed >= 2 { 8 } else { rearm_after.saturating_sub(1) };
         let new = Arc::new(Resident {
             range: address..end,
             // Take the cutoff before visiting the first page. A store that
             // races a multi-page snapshot must remain visible to the next one.
             epoch: newest.and(epoch),
             debug_fingerprint,
+            consecutive_changes: AtomicU8::new(changed),
+            rearm_after,
             encoded: AtomicBool::new(false),
         });
         self.resident.insert(id, new.clone());
@@ -1242,7 +1275,7 @@ impl Cache {
         Some(new)
     }
 
-    /// Streamed arrays may have only a subset of their (mip, slice) planes
+    /// Streamed textures may have only a subset of their (mip, slice) planes
     /// mapped. Match the Vulkan upload path's zero-filled missing planes.
     fn sparse_read(
         &mut self,
@@ -1431,7 +1464,8 @@ impl Cache {
                 let class = view.class;
                 let backing = regions.find(view.address, view.size);
                 let sparse = backing.is_none()
-                    && view.array && view.bytes != 12 && !binding.written && t[6] & (1 << 21) == 0;
+                    && !view.volume && !view.layout.thick() && view.bytes != 12
+                    && !binding.written && t[6] & (1 << 21) == 0;
                 if sparse && access == ImageAccess::Linear {
                     return Ok(None);
                 }

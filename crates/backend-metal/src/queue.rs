@@ -105,27 +105,29 @@ struct Writes {
     memory: Vec<GuestRange>,
 }
 
+pub(crate) fn cp_write_range(work: &guest_gpu::worklist::Work) -> Option<GuestRange> {
+    let (start, size) = match work.node.op {
+        Op::Release(r) => match r.data_kind() {
+            1 => (r.address, 4),
+            2..=4 => (r.address, 8),
+            5 => (r.address, 4 * ((r.data >> 16) & 0xffff).max(1)),
+            _ => return None,
+        },
+        Op::Memory(Memory::Write { destination: 1 | 2 | 5, fixed_address, address, data }) if data.count != 0 => {
+            (address, if fixed_address { 4 } else { 4 * u64::from(data.count) })
+        }
+        Op::Memory(Memory::Copy { destination: 1 | 2 | 5, wide, to, .. }) => (to, if wide { 8 } else { 4 }),
+        Op::Memory(Memory::Dma(d)) if d.destination() != 1 && !d.to_register() && d.bytes() != 0 => {
+            (d.to, if d.to_fixed() { 4 } else { (d.bytes() / 4).max(1) * 4 })
+        }
+        _ => return None,
+    };
+    Some(GuestRange { start, size })
+}
+
 impl Writes {
     fn of(list: &WorkList) -> Self {
-        let memory = list.work().iter().filter_map(|work| {
-            let (start, size) = match work.node.op {
-                Op::Release(r) => match r.data_kind() {
-                    1 => (r.address, 4),
-                    2..=4 => (r.address, 8),
-                    5 => (r.address, 4 * ((r.data >> 16) & 0xffff).max(1)),
-                    _ => return None,
-                },
-                Op::Memory(Memory::Write { destination: 1 | 2 | 5, fixed_address, address, data }) if data.count != 0 => {
-                    (address, if fixed_address { 4 } else { 4 * u64::from(data.count) })
-                }
-                Op::Memory(Memory::Copy { destination: 1 | 2 | 5, wide, to, .. }) => (to, if wide { 8 } else { 4 }),
-                Op::Memory(Memory::Dma(d)) if d.destination() != 1 && !d.to_register() && d.bytes() != 0 => {
-                    (d.to, if d.to_fixed() { 4 } else { (d.bytes() / 4).max(1) * 4 })
-                }
-                _ => return None,
-            };
-            Some(GuestRange { start, size })
-        }).collect();
+        let memory = list.work().iter().filter_map(cp_write_range).collect();
         Self { shaders: !list.runs().is_empty(), memory }
     }
 

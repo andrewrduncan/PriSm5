@@ -1067,11 +1067,24 @@ fn capture_admission(
                 active = reg(&w, "target_mask");
             } else if *name == "viewport" {
                 regs.insert(0x2823c, reg(&w, "shader_mask"));
+            } else if *name == "ps_in_control" {
+                regs.insert(0x28710, reg(&w, "z_format"));
             } else if *name == "depth" && w.get(1).is_some_and(|s| s.starts_with("0x")) {
+                let address = |value: &str| u64::from_str_radix(value.trim_start_matches("0x"), 16).unwrap();
+                let depth = address(w[1]);
+                let stencil = address(field(&w, "stencil"));
+                // The capture has the read bases only. Check overlap at the
+                // recorded addresses, using the same base for the omitted write side.
                 regs.extend([
                     (0x28040, reg(&w, "z_info")),
                     (0x28044, reg(&w, "s_info")),
                     (0x2801c, reg(&w, "size")),
+                    (0x28048, (depth >> 8) as u32),
+                    (0x28050, (depth >> 8) as u32),
+                    (0x2804c, (stencil >> 8) as u32),
+                    (0x28054, (stencil >> 8) as u32),
+                    (0x2806c, (stencil >> 40) as u32),
+                    (0x28074, (stencil >> 40) as u32),
                 ]);
             }
         }
@@ -1112,6 +1125,12 @@ fn capture_admission(
         }
         if ctx(0x28000) & 3 != 0 {
             reasons.insert("depth/stencil clear control".into());
+        }
+        if ctx(0x2880c) & 4 != 0 {
+            reasons.insert("sample mask shader export".into());
+        }
+        if !matches!(ctx(0x28710) & 15, 0 | 1 | 2 | 9) {
+            reasons.insert("unsupported depth/stencil export format".into());
         }
         if rdna::translate::clip_bits(ctx(0x2881c)) != 0 || ctx(0x2881c) & 0x0e1b_0000 != 0 {
             reasons.insert("vertex clip, cull, or position side outputs".into());

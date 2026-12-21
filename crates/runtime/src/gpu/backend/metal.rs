@@ -4,7 +4,7 @@ use backend_metal::{
     engine::{MetalBackend, MetalHost},
     metal::{DisplayFormat, DisplaySurface, MetalGpu},
 };
-use gpu_backend::{Backend, FlipItem, PresentResult};
+use gpu_backend::{Backend, FlipItem, GuestRange, PresentResult, QueueId};
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_quartz_core::CAMetalLayer;
 use std::sync::{
@@ -73,6 +73,7 @@ pub fn install(title: &str) -> Result<(), String> {
     };
     let host = Arc::new(Host(title.into()));
     let gpu = Arc::new(MetalGpu::open(host.metal_cache_dir())?);
+    gpu.use_front_end_waits();
     #[cfg(target_arch = "aarch64")]
     gpu.set_image_write_watch(crate::platform::write_watch::stamp, crate::platform::write_watch::epoch);
     let memory = gpu.clone();
@@ -142,9 +143,13 @@ pub fn flush_archive() {
 }
 
 
-pub(in crate::gpu) fn wait_for_label_progress(ready: impl Fn() -> bool) -> bool {
+pub(in crate::gpu) fn pending_own_label_writer(queue: QueueId, range: GuestRange) -> bool {
+    BACKEND.get().is_some_and(|backend| backend.pending_own_label_writer(queue, range))
+}
+
+pub(in crate::gpu) fn wait_for_label_progress() -> bool {
     if let Some(gpu) = GPU.get() {
-        gpu.wait_for_label_progress(ready);
+        gpu.wait_for_label_progress();
         true
     } else {
         false

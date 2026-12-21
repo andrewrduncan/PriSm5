@@ -9,6 +9,8 @@ pub(super) struct MetalRecorder<'a> {
     wait_event: Option<(Event, u64)>,
     label_observer: Option<std::sync::mpsc::Sender<Completion>>,
     cp_literals: HashMap<[u32; 2], Buffer>,
+    audit: label_audit::Audit,
+    deferred_values: HashMap<u32, u32>,
 }
 
 struct LabelEvents {
@@ -42,6 +44,11 @@ impl Recorder for MetalRecorder<'_> {
                     Op::Dispatch(dispatch) => {
                         let result = self.gpu.dispatch(span, list, work, dispatch);
                         span.has_shader_writes = true;
+                        if let Err(reason) = &result
+                            && label_audit::enabled()
+                        {
+                            self.audit.skipped(self.gpu, span.id, list, work, reason);
+                        }
                         let mut c = self.gpu.counts.lock().unwrap();
                         match result {
                             Ok(()) => c.dispatches += 1,
@@ -49,8 +56,13 @@ impl Recorder for MetalRecorder<'_> {
                         }
                     }
                     Op::Draw(draw) => {
-                        let result = self.gpu.draw(span, list, work, draw);
+                        let result = self.gpu.draw(span, list, work, draw, &mut self.deferred_values);
                         span.has_shader_writes = true;
+                        if let Err(reason) = &result
+                            && label_audit::enabled()
+                        {
+                            self.audit.skipped(self.gpu, span.id, list, work, reason);
+                        }
                         let mut c = self.gpu.counts.lock().unwrap();
                         match result {
                             Ok(()) => c.draws += 1,
@@ -118,6 +130,24 @@ impl Recorder for MetalRecorder<'_> {
                     },
                 )
             }
+            Op::Memory(Memory::Copy { source: 1 | 2, destination: 0, from, to, .. }) => {
+                let register = to as u32;
+                let register = if register < 0x10000 && !(0xb000..0xc000).contains(&register) {
+                    register * 4
+                } else {
+                    register
+                };
+                if (0xb000..0xc000).contains(&register) {
+                    let index = (register - 0xb000) / 4;
+                    self.deferred_values.remove(&index);
+                    if guest.valid(from, 4) && self.span.finish("shader register copy").is_ok() {
+                        let value = unsafe { (from as *const u32).read_unaligned() };
+                        self.deferred_values.insert(index, value);
+                        return true;
+                    }
+                }
+                return false;
+            }
             Op::Memory(Memory::Copy {
                 source: 5, destination: 1 | 2 | 5, wide, from, to,
             }) => {
@@ -153,6 +183,23 @@ impl Recorder for MetalRecorder<'_> {
         let bytes = std::mem::size_of_val(words);
         if address % 4 != 0 || !guest.valid(address, bytes as u64) {
             return false;
+        }
+        // Commands can carry their own semaphore storage. Publish inline
+        // labels through the same CPU mapping the front end polls, ordered at
+        // the packet position by Metal's events. The buffer's GPU mapping can
+        // refer to an earlier backing of the guest command page.
+        let command_page = work.node.source.address >> 14;
+        let embedded = address >> 14 == command_page && (address + bytes as u64 - 1) >> 14 == command_page;
+        static CPU_LABELS: OnceLock<bool> = OnceLock::new();
+        let cpu_labels = *CPU_LABELS.get_or_init(|| std::env::var_os("DS_METAL_CPU_LABELS").is_some());
+        if words.len() <= 2 && (embedded || cpu_labels) {
+            let value = u64::from(words[0]) | (u64::from(words.get(1).copied().unwrap_or(0)) << 32);
+            if self.encode_cpu_label(&**guest, address, words.len(), move || value) {
+                if embedded {
+                    self.gpu.counts.lock().unwrap().embedded_labels += 1;
+                }
+                return true;
+            }
         }
         autoreleasepool(|_| {
             let target = {
@@ -207,7 +254,9 @@ impl Recorder for MetalRecorder<'_> {
     }
 
     fn encode_wait(&mut self, guest: Arc<dyn cp::Guest>, wait: Wait, stop: Arc<AtomicBool>) {
-        if !wait.at.compares_memory() {
+        // A successful wait is latched by the runtime front end. Its
+        // producer or the CPU can change the word before this node records.
+        if self.gpu.front_observes_waits.load(Ordering::Acquire) || !wait.at.compares_memory() {
             return;
         }
         autoreleasepool(|_| {
@@ -289,6 +338,8 @@ impl<'a> MetalRecorder<'a> {
             wait_event: None,
             label_observer: None,
             cp_literals: HashMap::new(),
+            audit: label_audit::Audit::default(),
+            deferred_values: HashMap::new(),
         }
     }
 
@@ -432,6 +483,7 @@ impl<'a> MetalRecorder<'a> {
                 self.span.end_encoding();
             }
             self.note_write(to, bytes);
+            self.gpu.regions.lock().unwrap().note_metadata_fill(to, bytes, value);
             self.gpu.counts.lock().unwrap().gpu_cp_writes += 1;
             true
         })
@@ -439,8 +491,10 @@ impl<'a> MetalRecorder<'a> {
 
     fn note_write(&mut self, address: u64, bytes: u64) {
         self.span.cp_write(address..address + bytes);
-        if traces_label(address) {
-            self.span.traced_writes.push(address);
+        label_audit::encoded_cp(self.span.id, address, bytes);
+        if let Some(label) = traced_write(address, bytes) {
+            trace_label(Instant::now(), self.span.id, label, format_args!("CP write {address:#x}+{bytes:#x}"));
+            self.span.traced_writes.push(label);
         }
         self.gpu.host_wrote(gpu_backend::GuestRange { start: address, size: bytes });
     }
