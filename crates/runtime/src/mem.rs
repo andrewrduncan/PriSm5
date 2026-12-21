@@ -393,6 +393,10 @@ pub(crate) fn lock_image_mapping_write_with(ranges: &[(u64, u64)], mut wait: imp
             for &ticket in crate::gpu::images::pending_image_mapping_tickets(base, size).tickets() { tickets.insert(ticket); }
         }
         if tickets.tickets().is_empty() { return Ok(guard); }
+        if Instant::now() >= deadline {
+            IMAGE_MAPPING_WAITS[2].fetch_add(1, Relaxed);
+            return Err(MemError::Busy);
+        }
         drop(guard);
         IMAGE_MAPPING_WAITS[0].fetch_add(1, Relaxed);
         for &ticket in tickets.tickets() {
@@ -402,6 +406,9 @@ pub(crate) fn lock_image_mapping_write_with(ranges: &[(u64, u64)], mut wait: imp
                 return Err(MemError::Busy);
             }
         }
+        // The receipt must be signalled only after cache retirement. If an
+        // early notification races publication, back off outside MEM.
+        std::thread::sleep(Duration::from_micros(100));
         let remaining = deadline.saturating_duration_since(Instant::now());
         let Some(next) = MEM.try_lock_for(remaining) else {
             IMAGE_MAPPING_WAITS[2].fetch_add(1, Relaxed);
@@ -411,10 +418,6 @@ pub(crate) fn lock_image_mapping_write_with(ranges: &[(u64, u64)], mut wait: imp
         if repage_seq() != generation { IMAGE_MAPPING_WAITS[1].fetch_add(1, Relaxed); }
         // Even a completed backend ticket may have raced a new lease or a
         // remap before reacquisition. The registry query must be empty again.
-        if Instant::now() >= deadline {
-            IMAGE_MAPPING_WAITS[2].fetch_add(1, Relaxed);
-            return Err(MemError::Busy);
-        }
     }
 }
 

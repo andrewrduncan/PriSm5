@@ -1021,7 +1021,17 @@ fn pinned_image(key: &ImageKey) -> bool {
 
 #[cfg(target_os = "linux")]
 fn reserved_texture(t: &Tsharp) -> bool {
-    lease::any() && guest_size(t).filter(|&span| span != 0).is_none_or(|span| lease::planes_conflict(&[(t.base, span)]))
+    reserved_texture_for(t, true)
+}
+
+#[cfg(target_os = "linux")]
+fn span_reserved(base: u64, size: Option<u64>, conservative: bool) -> bool {
+    size.filter(|&span| span != 0).map_or_else(|| conservative || lease::base_reserved(base), |span| lease::planes_conflict(&[(base, span)]))
+}
+
+#[cfg(target_os = "linux")]
+fn reserved_texture_for(t: &Tsharp, conservative: bool) -> bool {
+    lease::any() && span_reserved(t.base, guest_size(t), conservative)
 }
 
 /// A conservative upper span when the cache has not learned the actual T#
@@ -1042,17 +1052,31 @@ fn key_span_bound(k: &ImageKey, plane: Option<PlaneTiling>) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn key_range_reserved(k: &ImageKey, known: u64) -> bool {
+    key_range_reserved_for(k, known, true)
+}
+
+/// Unknown extents defer routing through the conservative check. A defensive
+/// recording guard must not declare device loss for an unrelated unknown
+/// extent; it catches actual key, base or bounded-span conflicts. Production
+/// recording requires a complete permit (or waits until leases finish).
+#[cfg(target_os = "linux")]
+fn key_range_reserved_for(k: &ImageKey, known: u64, conservative: bool) -> bool {
     lease::key_reserved(k) || (lease::any() && {
         let span = if known != 0 { Some(known) } else { key_span_bound(k, None) };
-        span.filter(|&span| span != 0).is_none_or(|n| lease::planes_conflict(&[(k.base, n)]))
+        span_reserved(k.base, span, conservative)
     })
 }
 
 #[cfg(target_os = "linux")]
 fn reserved_surface(s: &Surface) -> bool {
+    reserved_surface_for(s, true)
+}
+
+#[cfg(target_os = "linux")]
+fn reserved_surface_for(s: &Surface, conservative: bool) -> bool {
     if !lease::any() { return false; }
     let key = ImageKey { base: s.base, format: s.format, width: s.width, height: s.height, layers: s.layers.max(1), levels: s.levels.max(1), ty3d: s.ty3d, cube: false };
-    let overlaps = |base, plane| key_span_bound(&key, plane).filter(|&span| span != 0).is_none_or(|span| lease::planes_conflict(&[(base, span)]));
+    let overlaps = |base, plane| span_reserved(base, key_span_bound(&key, plane), conservative);
     lease::key_reserved(&key) || overlaps(s.base, s.planes[0])
         || (s.stencil_base != 0 && overlaps(s.stencil_base, s.planes[1]))
         || (s.meta != 0 && lease::buffer_writes_conflict(&[(s.meta, 4)]))
@@ -1065,7 +1089,7 @@ fn image_access_reserved(im: &Images, keys: &[ImageKey]) -> bool {
 
 #[cfg(target_os = "linux")]
 fn reserved_image_access(im: &Images, keys: &[ImageKey]) -> bool {
-    if !image_access_reserved(im, keys) { return false; }
+    if !lease::any() || !keys.iter().any(|k| key_range_reserved_for(k, im.map.get(k).map_or(0, |img| img.span), false)) { return false; }
     crate::error!("Vulkan cache accessed an externally owned image");
     super::exec::lose_device();
     true
@@ -1314,7 +1338,7 @@ pub fn preimport(t: &Tsharp) {
 /// `Images::target`, from this thread's memo when it holds.
 pub fn target(s: &Surface) -> Result<Target, String> {
     #[cfg(target_os = "linux")]
-    if reserved_surface(s) {
+    if reserved_surface_for(s, false) {
         super::exec::lose_device();
         return Err("render target reserved by native image work".into());
     }
@@ -13089,7 +13113,7 @@ impl Images {
     /// compatible size, or a texture uploaded from guest memory.
     fn image_for(&mut self, t: &Tsharp, frame: u64, storage: bool, mode: LookupMode) -> Result<ImageKey, String> {
         #[cfg(target_os = "linux")]
-        if reserved_texture(t) {
+        if reserved_texture_for(t, mode == LookupMode::Dry) {
             if mode == LookupMode::Real { super::exec::lose_device(); }
             return Err("texture reserved by native image work".into());
         }
@@ -13103,7 +13127,7 @@ impl Images {
         let timed = || holds_on().then(std::time::Instant::now);
         if let Some((k, how)) = self.lookup(&key, storage) {
             #[cfg(target_os = "linux")]
-            if key_range_reserved(&k, self.map.get(&k).map_or(0, |i| i.span)) {
+            if key_range_reserved_for(&k, self.map.get(&k).map_or(0, |i| i.span), mode == LookupMode::Dry) {
                 if mode == LookupMode::Real { super::exec::lose_device(); }
                 return Err("texture alias reserved by native image work".into());
             }
@@ -14729,7 +14753,7 @@ impl Images {
     /// a new zero-filled image. Marked GPU-written.
     fn surface_image(&mut self, s: &Surface) -> Result<ImageKey, String> {
         #[cfg(target_os = "linux")]
-        if reserved_surface(s) {
+        if reserved_surface_for(s, false) {
             super::exec::lose_device();
             return Err("surface reserved by native image work".into());
         }
@@ -15204,7 +15228,7 @@ impl Images {
             .or_else(|| at().max_by_key(area))
             .and_then(|i| {
                 #[cfg(target_os = "linux")]
-                if key_range_reserved(&i.key, i.span) {
+                if key_range_reserved_for(&i.key, i.span, false) {
                     crate::error!("presentation reached an externally owned image");
                     super::exec::lose_device();
                     return None;
@@ -18991,6 +19015,11 @@ mod export_lease_tests {
         assert!(native_image_ranges_conflict(&[(first.base + span - crate::mem::PAGE, crate::mem::PAGE)]));
         assert!(native_image_ranges_conflict(&[(second.base + span - crate::mem::PAGE, crate::mem::PAGE)]));
         assert!(!native_image_ranges_conflict(&[(other.base, span)]));
+        let unknown_key = ImageKey { base: other.base, format: hal::Format::R32G32B32_SFLOAT, ..a };
+        assert!(key_span_bound(&unknown_key, None).is_none());
+        assert!(key_range_reserved(&unknown_key, 0), "unknown range must defer");
+        assert!(!key_range_reserved_for(&unknown_key, 0, false), "unrelated unknown range alone does not prove a fatal conflict");
+        assert!(try_image_recording_permit(None).is_none());
         let other_target = with(|im| im.target(&other)).unwrap();
         flush_uploads();
         let mut exec = super::super::exec::Exec::new("detached-group-disjoint").unwrap();
