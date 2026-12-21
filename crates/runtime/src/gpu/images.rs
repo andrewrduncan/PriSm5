@@ -17716,6 +17716,16 @@ mod export_lease_tests {
             im.reap(0, 0);
         });
         flush_uploads();
+        let ka = Images::key_of(&t).unwrap();
+        let kb = ImageKey { base: b.base, ..ka };
+        let snapshot = || with(|im| {
+            let (_, a_bytes) = im.diagnostic_read(ka, 0, 0, true, false).unwrap();
+            let (_, b_bytes) = im.diagnostic_read(kb, 0, 0, true, false).unwrap();
+            (a_bytes, b_bytes)
+        });
+        let original = snapshot();
+        assert_eq!(original.0.len(), 256 * 144 * 8);
+        assert_eq!(original.1.len(), 256 * 144 * 8);
         let first = prepare_native_colour_target_dry(&a, span).unwrap();
         let second = prepare_native_colour_target_dry(&b, span).unwrap();
         let sample = prepare_native_sample_dry(&t, Some(hal::ViewDim::D2)).unwrap();
@@ -17778,6 +17788,38 @@ mod export_lease_tests {
         assert!(pending_image_mapping_tickets(b.base, span).tickets().is_empty());
         assert!(!native_image_ranges_conflict(&[(a.base, span), (b.base, span)]));
         assert!(!super::super::vk::image_export::active());
+        assert_eq!(snapshot(), original);
+
+        // Exercise final-writer bookkeeping independently of native rendering:
+        // the test timeline stands in for a completed piece containing two
+        // attachment writes. Both keys are current before the simulated signal.
+        let first = prepare_native_colour_target_dry(&a, span).unwrap();
+        let second = prepare_native_colour_target_dry(&b, span).unwrap();
+        let sample = prepare_native_sample_dry(&t, Some(hal::ViewDim::D2)).unwrap();
+        let draws = [
+            NativePieceDrawImages { colors: std::slice::from_ref(&first), samples: &[], storage: &[],
+                depth: None, reads: &[], writes: &[] },
+            NativePieceDrawImages { colors: std::slice::from_ref(&second), samples: std::slice::from_ref(&sample),
+                storage: &[], depth: None, reads: &[], writes: &[] },
+        ];
+        let mapping = crate::mem::try_mapping_read().unwrap();
+        let point = super::super::exec::next_seq().saturating_sub(1);
+        let mut lease = prepare_native_piece_lease(&draws, &mapping, point).unwrap();
+        let (_ready, _) = lease.release().unwrap();
+        let ticket = gpu_backend::Ticket { queue: gpu_backend::QueueId(10), seq: 2 };
+        let receipt = lease.queue_handback(ticket, &timeline, true).unwrap();
+        drop(mapping);
+        let before = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(2)) }.unwrap();
+        std::thread::spawn(move || receipt.finish()).join().unwrap().unwrap();
+        assert_eq!(LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire), before + 2);
+        with(|im| {
+            assert!(im.map[&ka].gpu_written && im.map[&ka].unsequenced_write);
+            assert!(im.map[&kb].gpu_written && im.map[&kb].unsequenced_write);
+        });
+        assert_eq!(snapshot(), original);
+        assert!(pending_image_mapping_tickets(a.base, span).tickets().is_empty());
+        assert!(pending_image_mapping_tickets(b.base, span).tickets().is_empty());
         drop(timeline);
         unsafe { c.device.destroy_semaphore(sem, None); }
     }
