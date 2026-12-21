@@ -41,7 +41,7 @@ pub(super) struct TableState {
 }
 
 /// The PS5 GPU's pipes (log2) for XOR swizzle modes: what the Vulkan path assumes too.
-const GUEST_PIPES_LOG2: u32 = 4;
+pub(super) const GUEST_PIPES_LOG2: u32 = 4;
 
 /// Shadow memory for one flip's images (GTT).
 const POOL_BYTES: u64 = 3 << 30;

@@ -744,7 +744,9 @@ impl PreallocatedDraw {
         }
         let es_vgprs = es.rsrc1 & 0x3f;
         let ps_vgprs = ps.rsrc1 & 0x3f;
-        if es.user.len() != ES_USER_WORDS || ps.user.len() != PS_USER_WORDS || es_vgprs > 3 || ps_vgprs > 2 || ps.rsrc2 & !0x3e != 0
+        let es_users = es.user.len() == ES_USER_WORDS || (target.layout == ColorLayout::LinearRgb10 && es.user.len() == 4);
+        let ps_limit = if target.layout == ColorLayout::LinearRgb10 { 7 } else { 2 };
+        if !es_users || ps.user.len() != PS_USER_WORDS || es_vgprs > 3 || ps_vgprs > ps_limit || ps.rsrc2 & !0x3e != 0
             || !(1..=0xff00).contains(&es_bytes) || !(1..=0xff00).contains(&ps_bytes)
             || es.va & 0xff != 0 || ps.va & 0xff != 0
             || es.va >> 40 != ps.va >> 40

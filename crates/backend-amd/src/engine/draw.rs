@@ -398,25 +398,38 @@ impl NativeBackend {
             return Err("GFX12 linear render-target range is outside the live VM".into());
         }
         let mut spans = Access { reads: Some(Vec::new()), writes: Some(vec![(target.va, bytes)]) };
-        let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, &read, Some(&mut spans))?;
-        let (_, ps) = self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, &read, Some(&mut spans))?;
+        let display = target.layout == ColorLayout::LinearRgb10;
+        let (_, es) = self.gfx_stage(GraphicsStage::Primitive, ES, 64, sh, &read, Some((&mut spans, false)))?;
+        let (_, ps) = self.gfx_stage(GraphicsStage::Pixel, PS, 64, sh, &read, Some((&mut spans, display)))?;
         if spans.reads.as_ref().is_some_and(|reads| reads.iter().any(|&(start, len)| {
             start < target.va.saturating_add(bytes) && target.va < start.saturating_add(len)
         })) {
             return Err("GFX12 draw aliases the colour target and a shader input".into());
         }
-        let es_ring = es.ring.filter(|r| r.param_exports == 1 && r.user_sgpr == 8 && r.host_user_sgprs == 12)
+        let es_ring = es.ring.filter(|r| r.param_exports == 1 && ((r.user_sgpr == 8 && r.host_user_sgprs == 12)
+            || (display && r.user_sgpr == 0 && r.host_user_sgprs == 4)))
             .ok_or("GFX12 draw requires one interpolant and the calibrated attribute-ring SGPRs")?;
-        if ps.ring.is_some() || ((sh(PS.1 + 1) >> 1) & 31) != 4 {
+        let ps_count = (sh(PS.1 + 1) >> 1) & 31;
+        if ps.ring.is_some() || (ps.table.is_none() && ps_count != 4) {
             return Err("GFX12 draw requires four PS user SGPRs".into());
+        }
+        if let Some(table) = &ps.table {
+            if !display || (ps_count, table.user_sgpr, table.host_user) != (2, 2, 4) {
+                return Err("GFX12 display PS image table has an unproved user-data ABI".into());
+            }
+        }
+        let mut ps_user: Vec<_> = (0..ps_count as usize).map(|i| sh(PS.2 + i)).collect();
+        if let Some(table) = &ps.table {
+            let (ptr, _) = self.table_for(&table.views, table.slots).map_err(|e| format!("GFX12 display PS table: {e}"))?;
+            ps_user.extend([ptr as u32, (ptr >> 32) as u32]);
         }
         let backing = self.graphics.gfx12.get_or_init(|| Gfx12Backing::new(&self.dev)).as_ref().map_err(Clone::clone)?;
         let mut es_user: Vec<_> = (0..es_ring.user_sgpr as usize).map(|i| sh(ES.2 + i)).collect();
         let mut ring_desc = backing.ring_desc;
         ring_desc[1] |= (es_ring.param_exports * 16) << 16;
         es_user.extend_from_slice(&ring_desc);
-        let es_p = reemit::Program { va: es.va, rsrc1: (es.vgprs - 1) / 4, rsrc2: 24, user: es_user };
-        let ps_p = reemit::Program { va: ps.va, rsrc1: (ps.vgprs - 1) / 4, rsrc2: 8, user: (0..4).map(|i| sh(PS.2 + i)).collect() };
+        let es_p = reemit::Program { va: es.va, rsrc1: (es.vgprs - 1) / 4, rsrc2: es_ring.host_user_sgprs as u32 * 2, user: es_user };
+        let ps_p = reemit::Program { va: ps.va, rsrc1: (ps.vgprs - 1) / 4, rsrc2: 8, user: ps_user };
         static MAX: OnceLock<u64> = OnceLock::new();
         let max = *MAX.get_or_init(|| std::env::var("DS_NATIVE_DRAW_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX));
         let n = self.graphics.draws.load(Ordering::Relaxed);
@@ -437,7 +450,7 @@ impl NativeBackend {
     }
 
     /// The prepared, placed program of one stage.
-    fn gfx_stage(&self, stage: GraphicsStage, (lo, rsrc, user_at): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32, gfx12_access: Option<&mut Access>) -> Result<((), Stage), String> {
+    fn gfx_stage(&self, stage: GraphicsStage, (lo, rsrc, user_at): (usize, usize, usize), wave: u8, sh: &dyn Fn(usize) -> u32, read: &dyn Fn(u32) -> u32, gfx12_access: Option<(&mut Access, bool)>) -> Result<((), Stage), String> {
         let code_base = (sh(lo) as u64) << 8 | (sh(lo + 1) as u64 & 0xFF) << 40;
         if code_base == 0 {
             return Err("no program".into());
@@ -470,14 +483,39 @@ impl NativeBackend {
             }
         };
         let resources = &resources[..];
-        let (descriptors, _, _) = descriptor_snapshot(self.host.as_ref(), resources, None, &user, code_base, &mut None)?;
-        if let Some(access) = gfx12_access {
-            let plan = GraphicsPlan::new(&words, launch).map_err(|e| e.0)?;
-            if plan.pixel_writes_memory() || !plan.resources().loads.is_empty() {
+        let gfx12_display_ps = gfx12_access.as_ref().is_some_and(|(_, display)| *display);
+        let checked_plan = if gfx12_access.is_some() {
+            Some(GraphicsPlan::new(&words, launch).map_err(|e| e.0)?)
+        } else {
+            None
+        };
+        let code = checked_plan.as_ref().map(|_| rdna::decode_words(&words).map_err(|e| e.0)).transpose()?;
+        let scalar_loads = checked_plan.as_ref().zip(code.as_ref())
+            .and_then(|(plan, code)| scalar_read_uses(plan.resources(), code));
+        let (descriptors, _, scalar_reads) = descriptor_snapshot(self.host.as_ref(), resources, scalar_loads.as_deref(), &user, code_base, &mut None)?;
+        if let Some((access, display)) = gfx12_access {
+            let plan = checked_plan.as_ref().unwrap();
+            if plan.pixel_writes_memory() || (!display && !plan.resources().loads.is_empty()) {
                 return Err("GFX12 draw uses shader writes or indirect scalar memory".into());
             }
             let reads = access.reads.as_mut().ok_or("GFX12 draw requires known shader reads")?;
+            let scalar = scalar_reads.ok_or("GFX12 draw has unproved scalar reads")?;
+            reads.extend(scalar);
             for (resource, words) in resources.iter().zip(&descriptors) {
+                if display && !resource.written && !resource.runtime && !resource.picked {
+                    if resource.kind == ResKind::Sampler && words.as_ref().is_some_and(|w| w.len() == 4) {
+                        continue;
+                    }
+                    if resource.kind == ResKind::Image {
+                        let raw = words.as_deref().and_then(|w| w.try_into().ok()).ok_or("GFX12 display PS image is unresolved")?;
+                        let texture = crate::native_images::GuestTexture::decode(raw);
+                        let surface = crate::native_images::GuestSurface::plan(texture, Some(super::native_table::GUEST_PIPES_LOG2))
+                            .map_err(|why| format!("GFX12 display PS source: {why}"))?;
+                        let range = surface.range();
+                        reads.push((range.start, range.end - range.start));
+                        continue;
+                    }
+                }
                 let Some([lo, hi, records, flags]) = words.as_deref() else {
                     return Err("GFX12 draw needs a direct buffer descriptor".into());
                 };
@@ -495,10 +533,13 @@ impl NativeBackend {
                 }
                 reads.push((base, len));
             }
-            for inst in rdna::decode_words(&words).map_err(|e| e.0)? {
+            for inst in code.as_ref().unwrap() {
                 if inst.enc == rdna::Enc::Mubuf && inst.buf_soffset() != rdna::OP_NULL && inst.buf_soffset() != 128 {
                     return Err("GFX12 draw V# uses an unproved scalar offset".into());
                 }
+            }
+            if outside_vm(reads, |va, len| self.queues.vm().gpu_live(va, len)).is_some() {
+                return Err("GFX12 draw shader input lies outside the live VM".into());
             }
         }
         if host == NativeGfx::Gfx11 && rdna::reenc::native_owned() {
@@ -566,7 +607,9 @@ impl NativeBackend {
         // A PS whose views cannot be used in place reads them through a host image table:
         // shadows for those, converted T#s for the rest (one PRIM_MASK system SGPR).
         let result = match result {
-            Err(e) if matches!(stage, GraphicsStage::Pixel) && host == NativeGfx::Gfx11 && e.contains("nontrivial host image layout") => {
+            Err(e) if matches!(stage, GraphicsStage::Pixel)
+                && (host == NativeGfx::Gfx11 || (gfx12_display_ps && read(0x286cc) == 2 && read(0x286d0) == 2))
+                && e.contains("nontrivial host image layout") => {
                 let is_image: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image).collect();
                 let written: Vec<bool> = resources.iter().map(|r| r.kind == ResKind::Image && r.written).collect();
                 let views: Vec<(usize, [u32; 8], bool)> = images.iter().enumerate()
