@@ -26,6 +26,10 @@ mod lease;
 mod dcc_overlap;
 #[cfg(target_os = "linux")]
 pub use dcc_overlap::{NativeDccMetadataExtent, NativeDccOverlapSnapshot, PreparedNativeDccOverlap, native_dcc_metadata_extents, prepare_native_dcc_overlap};
+#[cfg(target_os = "linux")]
+mod piece;
+#[cfg(target_os = "linux")]
+pub use piece::NativePieceImages;
 
 /// Changes whenever what `Images::lookup` finds for a key may change (images
 /// added or removed, an image turning GPU-written, stencil links, a depth
@@ -1031,7 +1035,17 @@ fn pinned_image(key: &ImageKey) -> bool {
 
 #[cfg(target_os = "linux")]
 fn reserved_texture(t: &Tsharp) -> bool {
-    lease::any() && guest_size(t).map_or_else(|| lease::base_reserved(t.base), |span| lease::planes_conflict(&[(t.base, span)]))
+    reserved_texture_for(t, true)
+}
+
+#[cfg(target_os = "linux")]
+fn span_reserved(base: u64, size: Option<u64>, conservative: bool) -> bool {
+    size.filter(|&span| span != 0).map_or_else(|| conservative || lease::base_reserved(base), |span| lease::planes_conflict(&[(base, span)]))
+}
+
+#[cfg(target_os = "linux")]
+fn reserved_texture_for(t: &Tsharp, conservative: bool) -> bool {
+    lease::any() && span_reserved(t.base, guest_size(t), conservative)
 }
 
 /// A conservative upper span when the cache has not learned the actual T#
@@ -1052,25 +1066,44 @@ fn key_span_bound(k: &ImageKey, plane: Option<PlaneTiling>) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn key_range_reserved(k: &ImageKey, known: u64) -> bool {
+    key_range_reserved_for(k, known, true)
+}
+
+/// Unknown extents defer routing through the conservative check. A defensive
+/// recording guard must not declare device loss for an unrelated unknown
+/// extent; it catches actual key, base or bounded-span conflicts. Production
+/// recording requires a complete permit (or waits until leases finish).
+#[cfg(target_os = "linux")]
+fn key_range_reserved_for(k: &ImageKey, known: u64, conservative: bool) -> bool {
     lease::key_reserved(k) || (lease::any() && {
         let span = if known != 0 { Some(known) } else { key_span_bound(k, None) };
-        span.map_or_else(|| lease::base_reserved(k.base), |n| lease::planes_conflict(&[(k.base, n)]))
+        span_reserved(k.base, span, conservative)
     })
 }
 
 #[cfg(target_os = "linux")]
 fn reserved_surface(s: &Surface) -> bool {
+    reserved_surface_for(s, true)
+}
+
+#[cfg(target_os = "linux")]
+fn reserved_surface_for(s: &Surface, conservative: bool) -> bool {
     if !lease::any() { return false; }
     let key = ImageKey { base: s.base, format: s.format, width: s.width, height: s.height, layers: s.layers.max(1), levels: s.levels.max(1), ty3d: s.ty3d, cube: false };
-    let overlaps = |base, plane| key_span_bound(&key, plane).map_or_else(|| lease::base_reserved(base), |span| lease::planes_conflict(&[(base, span)]));
+    let overlaps = |base, plane| span_reserved(base, key_span_bound(&key, plane), conservative);
     lease::key_reserved(&key) || overlaps(s.base, s.planes[0])
         || (s.stencil_base != 0 && overlaps(s.stencil_base, s.planes[1]))
         || (s.meta != 0 && lease::buffer_writes_conflict(&[(s.meta, 4)]))
 }
 
 #[cfg(target_os = "linux")]
-fn reserved_image_access(keys: &[ImageKey]) -> bool {
-    if !lease::any() || !keys.iter().any(|k| key_range_reserved(k, 0)) { return false; }
+fn image_access_reserved(im: &Images, keys: &[ImageKey]) -> bool {
+    lease::any() && keys.iter().any(|k| key_range_reserved(k, im.map.get(k).map_or(0, |img| img.span)))
+}
+
+#[cfg(target_os = "linux")]
+fn reserved_image_access(im: &Images, keys: &[ImageKey]) -> bool {
+    if !lease::any() || !keys.iter().any(|k| key_range_reserved_for(k, im.map.get(k).map_or(0, |img| img.span), false)) { return false; }
     crate::error!("Vulkan cache accessed an externally owned image");
     super::exec::lose_device();
     true
@@ -1087,7 +1120,7 @@ fn reserved_image_handles(images: &[hal::Image]) -> bool {
 /// `Images::view_as` from this thread's memo (sampled views only).
 pub fn view_hit(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<(hal::ImageView, hal::Image)> {
     #[cfg(target_os = "linux")]
-    debug_assert!(!super::vk::image_export::active(), "Vulkan image memo access during guarded native handoff");
+    debug_assert!(!super::vk::image_export::active_here(), "Vulkan image memo access during guarded native handoff");
     #[cfg(target_os = "linux")]
     if reserved_texture(t) { return None; }
     let any_frame = scrubbing();
@@ -1319,7 +1352,7 @@ pub fn preimport(t: &Tsharp) {
 /// `Images::target`, from this thread's memo when it holds.
 pub fn target(s: &Surface) -> Result<Target, String> {
     #[cfg(target_os = "linux")]
-    if reserved_surface(s) {
+    if reserved_surface_for(s, false) {
         super::exec::lose_device();
         return Err("render target reserved by native image work".into());
     }
@@ -5351,7 +5384,47 @@ unsafe impl Send for Images {}
 pub static IMAGES: Mutex<Option<Images>> = Mutex::new(None);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LookupMode { Real, Dry }
+enum LookupMode { Real, Dry, DryCurrentSource }
+
+fn native_cpu_source_current(img: &Image) -> bool {
+    !img.gpu_written && super::track::protected()
+        && img.native_source_gen.is_some_and(|(region, generation)| {
+            img.source == Some(region) && super::track::settled_gen(region) == Some(generation)
+        })
+}
+
+/// Image identity and complete guest footprint captured during pure
+/// admission. The piece's final lease must revalidate it under exclusion.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub struct NativeImageUse {
+    pub key: ImageKey,
+    pub backing_id: u64,
+    pub generation: u64,
+    pub unsequenced: bool,
+    pub repage: u64,
+    pub source: Option<(u32, u32)>,
+    pub view: hal::ImageView,
+    pub subresources: hal::Subresources,
+    pub guest_ranges: Vec<(u64, u64)>,
+    pub metadata: Vec<(u64, Option<u64>)>,
+}
+
+/// Conservative simultaneous draw check. Read/read sharing is legal; any
+/// feedback or competing writes must go through a separately proved route.
+/// Consecutive draws use their own checks, then a per-piece union lease.
+#[cfg(target_os = "linux")]
+pub fn native_draw_image_uses_disjoint(reads: &[NativeImageUse], writes: &[NativeImageUse]) -> bool {
+    if reads.iter().chain(writes).any(|image| image.metadata.iter().any(|(_, span)| span.is_none())) { return false; }
+    let overlaps = |a: &NativeImageUse, b: &NativeImageUse| {
+        a.key == b.key || a.backing_id == b.backing_id || a.guest_ranges.iter().any(|&(base, span)| {
+            b.guest_ranges.iter().any(|&(other, len)| native_overlap(base, span, other, len))
+        })
+    };
+    writes.iter().enumerate().all(|(i, write)| {
+        reads.iter().chain(&writes[..i]).all(|other| !overlaps(write, other))
+    })
+}
 
 /// Prepared through the same sampled-view lookup used by translated shaders. The token
 /// does not pin the image until the complete draw's image lease is acquired.
@@ -5361,6 +5434,9 @@ pub struct PreparedNativeSample {
     view: hal::ImageView,
     view_key: (hal::Format, hal::ViewDim, u32, u32, u32, u32, [u8; 4], u32),
     id: u64,
+    generation: u64,
+    unsequenced: bool,
+    metadata: [Option<u64>; 2],
     span: u64,
     repage: u64,
     source: Option<(u32, u32)>,
@@ -5373,12 +5449,22 @@ pub struct PreparedNativeSample {
 #[cfg(target_os = "linux")]
 impl PreparedNativeSample {
     /// Full depth and stencil guest ranges required for the mapping exclusion.
+    pub fn image_use(&self) -> NativeImageUse {
+        let (_, _, base_level, levels, base_layer, layers, _, _) = self.view_key;
+        NativeImageUse { key: self.key, backing_id: self.id, generation: self.generation,
+            unsequenced: self.unsequenced, repage: self.repage, source: self.source, view: self.view,
+            subresources: hal::Subresources { aspects: if self.depth.is_some() { hal::Aspects::DEPTH } else { hal::Aspects::COLOR },
+                base_level, levels, base_layer, layers },
+            guest_ranges: self.guest_ranges().collect(),
+            metadata: self.metadata.into_iter().flatten().map(|base| (base, None)).collect() }
+    }
     pub fn depth_planes(&self) -> Option<NativeDepthRequest> { self.depth }
+    /// The cached image the view belongs to.
+    pub fn key(&self) -> ImageKey { self.key }
     /// Complete image data ranges (including the stencil plane, when present).
     pub fn guest_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.depth.iter().flat_map(NativeDepthRequest::guest_ranges).chain(self.depth.is_none().then_some((self.key.base, self.span)))
     }
-
 }
 
 /// Resolve the exact guest sampled view before sealing the translated batch. Callers must
@@ -5388,19 +5474,58 @@ pub fn prepare_native_sample(t: &Tsharp, want: Option<hal::ViewDim>) -> Option<P
     prepare_native_sample_why(t, want).ok()
 }
 
+/// Pure image admission can request a resolve at a Vulkan piece boundary.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeImageAdmissionError {
+    NeedsResolve(ImageKey),
+    Refused(&'static str),
+}
+
+#[cfg(target_os = "linux")]
+impl From<&'static str> for NativeImageAdmissionError {
+    fn from(reason: &'static str) -> Self { Self::Refused(reason) }
+}
+
+#[cfg(target_os = "linux")]
+fn dry_image_cache() -> Result<parking_lot::MutexGuard<'static, Option<Images>>, NativeImageAdmissionError> {
+    IMAGES.try_lock().ok_or(NativeImageAdmissionError::Refused("image cache busy"))
+}
+
+/// Admission for a native Composite piece: existing cache identity only; no
+/// view creation, upload, clear resolution, tracking change or usage stamp.
+#[cfg(target_os = "linux")]
+fn native_sample_metadata_starts(im: &Images, key: ImageKey, t: &Tsharp) -> [Option<u64>; 2] {
+    let bound = im.meta_now.get(&key).map(|v| v.0).filter(|&base| base != 0);
+    [bound, t.metadata().filter(|&base| Some(base) != bound)]
+}
+
+#[cfg(target_os = "linux")]
+pub fn prepare_native_sample_dry(t: &Tsharp, want: Option<hal::ViewDim>) -> Result<PreparedNativeSample, NativeImageAdmissionError> {
+    prepare_native_sample_mode(t, want, LookupMode::DryCurrentSource)
+}
+
 /// Report the first failed sampled view admission check.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Result<PreparedNativeSample, &'static str> {
+    prepare_native_sample_mode(t, want, LookupMode::Real).map_err(|err| match err {
+        NativeImageAdmissionError::Refused(why) => why,
+        NativeImageAdmissionError::NeedsResolve(_) => "dry lookup needs fast clear",
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_native_sample_mode(t: &Tsharp, want: Option<hal::ViewDim>, mode: LookupMode) -> Result<PreparedNativeSample, NativeImageAdmissionError> {
     use std::sync::atomic::Ordering;
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
-    if c.sampled_export_size == 0 || c.compute.is_some() || super::vk::image_export::active() || matches!(t.ty, 14 | 15) || reserved_texture(t) { return Err("sample export disabled, busy or unsupported type"); }
+    if c.sampled_export_size == 0 || c.compute.is_some() || super::vk::image_export::active() || matches!(t.ty, 14 | 15) || reserved_texture(t) { return Err("sample export disabled, busy or unsupported type".into()); }
     let key = Images::key_of(t).ok_or("sample key")?;
     let span = guest_size(t).ok_or("sample guest span")?;
-    if key.format.is_depth() || span == 0 { return Err("sample depth format or empty span"); }
+    if key.format.is_depth() || span == 0 { return Err("sample depth format or empty span".into()); }
     let repage = crate::mem::repage_seq();
-    with(|im| {
+    let prepare = |im: &mut Images| -> Result<PreparedNativeSample, &'static str> {
         if let Some((depth_key, "depth of")) = im.lookup(&key, false) {
-            return prepare_native_depth_sample(im, c, t, key, depth_key, want, span, repage).ok_or("depth alias admission");
+            return prepare_native_depth_sample(im, c, t, key, depth_key, want, span, repage, mode).ok_or("depth alias admission");
         }
         let requested = key;
         let key = match im.lookup(&requested, false) {
@@ -5414,8 +5539,10 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
         // upload or dirty refresh can proceed on the translated draw; retry on a later draw.
         let before = im.map.get(&key).and_then(|img| img.source).and_then(|region| super::track::settled_gen(region).map(|g| (region, g)));
         let frame = super::FRAMES.load(Ordering::Relaxed);
-        let dry = if im.map.get(&key).is_some_and(|img| img.gpu_written) {
-            im.dry_sample_lookup(t, frame, want)
+        let dry_mode = if mode == LookupMode::DryCurrentSource { mode } else { LookupMode::Dry };
+        let dry = if im.map.get(&key).is_some_and(|img| img.gpu_written
+            || dry_mode == LookupMode::DryCurrentSource && native_cpu_source_current(img)) {
+            im.dry_sample_lookup_mode(t, frame, want, dry_mode)
         } else { Err("dry lookup needs image refresh or upload") };
         let volume_pure_hit = c.gfx11_image_export && gfx11_rgba16f_volume_key(key);
         let generic_mips = gfx11_r32_float_mip_class(c, key);
@@ -5423,13 +5550,13 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
             || im.map.get(&key).is_none_or(|img| img.volume_guest_span < span)) {
             return Err("sample volume guest descriptor class");
         }
-        if generic_mips || volume_pure_hit || im.map.get(&key).is_some_and(native_rgba16f_four_mip_storage_chain) {
+        if mode != LookupMode::Real || generic_mips || volume_pure_hit || im.map.get(&key).is_some_and(native_rgba16f_four_mip_storage_chain) {
             if let Err(reason) = &dry { return Err(*reason); }
         }
         let (view, image, dry_lookup) = match dry {
             Ok((view, image, used)) => {
                 // The real cached-hit path would only stamp this use.
-                used.stamp(frame);
+                if mode == LookupMode::Real { used.stamp(frame); }
                 (view, image, Ok((*t, want)))
             }
             Err(reason) => {
@@ -5449,6 +5576,8 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
         if view_floor(view) != 0 { return Err("sample nonzero LOD floor"); }
         let view_key = img.views.iter().find(|(k, v)| **v == view && k.0 == requested.format).map(|(k, _)| *k).ok_or("sample exact view missing")?;
         let id = img.mem.export_id().ok_or("sample export id")?;
+        let (generation, unsequenced) = (img.write_gen, img.unsequenced_write);
+        let metadata = native_sample_metadata_starts(im, key, t);
         let source = match img.source {
             Some(region) if !img.gpu_written && super::track::protected() && before.is_some_and(|(r, g)| r == region && super::track::settled_gen(region) == Some(g)) => before,
             None if img.gpu_written => None,
@@ -5458,6 +5587,7 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
         if let Some((region, generation)) = source {
             if im.refreshing.contains_key(&key) { return Err("sample refreshing"); }
             if img.native_source_gen != source {
+                if mode != LookupMode::Real { return Err("sample source needs Vulkan preparation"); }
                 // The ordinary synchronous first upload arms tracking after reading bytes.
                 // A failed refresh can also consume dirty marks. Prove this generation with a
                 // complete upload while tracking is armed, once per changed source version.
@@ -5469,8 +5599,16 @@ pub fn prepare_native_sample_why(t: &Tsharp, want: Option<hal::ViewDim>) -> Resu
                 img.native_source_gen = source;
             }
         }
-        Ok(PreparedNativeSample { key, view, view_key, id, span, repage, source, depth: None, dry_lookup })
-    })
+        Ok(PreparedNativeSample { key, view, view_key, id, generation, unsequenced, metadata, span, repage, source, depth: None, dry_lookup })
+    };
+    if mode == LookupMode::Real {
+        return with(prepare).map_err(NativeImageAdmissionError::Refused);
+    }
+    let mut guard = dry_image_cache()?;
+    let im = guard.as_mut().ok_or("image cache uninitialized")?;
+    let actual = im.lookup(&key, false).map(|(key, _)| key).unwrap_or(key);
+    if im.clears_pending(&[actual]) { return Err(NativeImageAdmissionError::NeedsResolve(actual)); }
+    prepare(im).map_err(NativeImageAdmissionError::Refused)
 }
 
 /// G4c (NATIVEC): whether a native compute dispatch's raw buffer ranges alias an image the
@@ -5556,6 +5694,16 @@ impl PreparedNativeStorage {
 impl PreparedNativeStorage {
     /// Data plane only. Mapping exclusion must use `guest_ranges`.
     pub fn guest_range(&self) -> (u64, u64) { (self.0.key.base, self.0.span) }
+    pub fn key(&self) -> ImageKey { self.0.key }
+    pub fn image_use(&self) -> NativeImageUse {
+        let mut use_ = self.0.image_use();
+        use_.guest_ranges = self.guest_ranges().collect();
+        if let Some(meta) = self.1 {
+            use_.metadata.retain(|&(base, _)| base != meta.base);
+            use_.metadata.push((meta.base, Some(meta.span)));
+        }
+        use_
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -5579,44 +5727,66 @@ pub fn prepare_native_storage_with_dcc_sibling(t: &Tsharp, metadata_span: u64) -
 
 #[cfg(target_os = "linux")]
 fn prepare_native_storage_dcc_mode(t: &Tsharp, metadata_span: u64, sibling: bool) -> Option<PreparedNativeStorage> {
+    prepare_native_storage_inner(t, Some(native_storage_dcc_meta(t, metadata_span)?), sibling)
+}
+
+#[cfg(target_os = "linux")]
+fn native_storage_dcc_meta(t: &Tsharp, metadata_span: u64) -> Option<NativeStorageMeta> {
     let base = t.metadata()?;
     // The captured metadata fill V# covers 7680 * 16 bytes; rounding to the guest
     // page gives 128 KiB, up to the next distinct captured resource.
     if base % crate::mem::PAGE != 0 || metadata_span != 0x20000 || base.checked_add(metadata_span).is_none() { return None; }
-    prepare_native_storage_inner(t, Some(NativeStorageMeta { base, span: metadata_span }), sibling)
+    Some(NativeStorageMeta { base, span: metadata_span })
 }
 
 #[cfg(target_os = "linux")]
 fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>, sibling: bool) -> Option<PreparedNativeStorage> {
+    prepare_native_storage_mode(t, dcc, sibling, LookupMode::Real).ok()
+}
+
+/// Pure storage selection. Metadata spans must be independently proved by
+/// the caller, using the same qualified storage layout as the normal lease.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_storage_dry(t: &Tsharp, metadata_span: Option<u64>, sibling: bool) -> Result<PreparedNativeStorage, NativeImageAdmissionError> {
+    let dcc = match metadata_span {
+        Some(span) => Some(native_storage_dcc_meta(t, span).ok_or("unqualified storage metadata span")?),
+        None if t.metadata().is_none() && !sibling => None,
+        None => return Err("storage metadata span unknown".into()),
+    };
+    prepare_native_storage_mode(t, dcc, sibling, LookupMode::DryCurrentSource)
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_native_storage_mode(t: &Tsharp, dcc: Option<NativeStorageMeta>, sibling: bool, mode: LookupMode) -> Result<PreparedNativeStorage, NativeImageAdmissionError> {
     use std::sync::atomic::Ordering;
-    let c = super::vk::try_ctx()?;
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
     if c.storage_export_size == 0 || c.compute.is_some() || super::vk::image_export::active() || reserved_texture(t)
         || t.base_level != 0 || t.last_level != 0 || t.max_mip != 0 || t.base_array != 0 {
-        return None;
+        return Err("storage admission class".into());
     }
-    let key = Images::key_of(t)?;
+    let key = Images::key_of(t).ok_or("storage key")?;
     let dim = match (t.ty, key.format, key.layers) {
         (13, hal::Format::R32_UINT, 4) if c.gfx11_image_export => hal::ViewDim::D2Array,
         (9, hal::Format::R32_UINT, 1) if c.gfx11_image_export && !c.sampled_export_gfx12 && dcc.is_none() && (key.width, key.height) == (160, 90) => hal::ViewDim::D2,
         (9, hal::Format::R16_SFLOAT | hal::Format::R16G16_SFLOAT, 1) if c.gfx11_image_export => hal::ViewDim::D2,
         (9, hal::Format::R16G16B16A16_SFLOAT, 1) if c.gfx11_image_export && dcc.is_some() && key.width == 2560 && key.height == 1440 => hal::ViewDim::D2,
         (9, hal::Format::R32G32_UINT, 1) if c.sampled_export_gfx12 && dcc.is_some() && key.width == 2560 && key.height == 1440 => hal::ViewDim::D2,
-        _ => return None,
+        _ => return Err("storage admission class".into()),
     };
-    if storage_order(key.format, t.dst_sel) != Ok(key.format) { return None; }
-    let span = guest_size(t)?;
+    if storage_order(key.format, t.dst_sel) != Ok(key.format) { return Err("storage admission class".into()); }
+    let span = guest_size(t).ok_or("storage guest span")?;
     if let Some(meta) = dcc {
         // Both captured T# classes use tiled data and the explicit full metadata
         // envelope. Gfx12 RG32 metadata follows the allocation; the captured gfx11
         // half-float metadata is a distinct allocation elsewhere in guest memory.
         if t.sw_mode != 27 || t.min_lod != 0 || span != 30_146_560 || key.base.checked_add(span).is_none()
-            || native_overlap(key.base, span, meta.base, meta.span) { return None; }
+            || native_overlap(key.base, span, meta.base, meta.span) { return Err("storage admission class".into()); }
         if c.sampled_export_gfx12 {
-            if key.base.checked_add(span) != Some(meta.base) { return None; }
-        } else if !(c.gfx11_image_export && key.format == hal::Format::R16G16B16A16_SFLOAT) { return None; }
-    } else if c.sampled_export_gfx12 { return None; }
+            if key.base.checked_add(span) != Some(meta.base) { return Err("storage admission class".into()); }
+        } else if !(c.gfx11_image_export && key.format == hal::Format::R16G16B16A16_SFLOAT) { return Err("storage admission class".into()); }
+    } else if c.sampled_export_gfx12 { return Err("storage admission class".into()); }
     let repage = crate::mem::repage_seq();
-    with(|im| {
+    let prepare = |im: &mut Images| -> Option<PreparedNativeStorage> {
         let original = im.map.get(&key);
         if let Some(meta) = dcc {
             if !original.is_some_and(|img| img.gpu_written && img.source.is_none())
@@ -5633,6 +5803,8 @@ fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>, sibl
                 || t.raw[6] & 0x00ffffff != 0x007b0000 { return None; }
             native_storage_same_base_sibling(c, im, key, span, dcc?, repage)?;
             im.dry_storage_lookup(t, frame, Some(dim)).ok()?
+        } else if mode != LookupMode::Real {
+            im.dry_storage_lookup_mode(t, frame, Some(dim), mode).ok()?
         } else {
             im.view_full_mode(t, true, frame, Some(dim), None, false).ok()?
         };
@@ -5640,6 +5812,8 @@ fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>, sibl
         if original_image.is_some_and(|original| image != original) || image != img.image || !native_storage_current(c, img) || dropped(&key) != 0 { return None; }
         let view_key = img.views.iter().find(|(k, v)| **v == view && **k == (key.format, dim, 0, 1, 0, key.layers, [4, 5, 6, 7], 1)).map(|(k, _)| *k)?;
         let id = img.mem.export_id()?;
+        let (generation, unsequenced) = (img.write_gen, img.unsequenced_write);
+        let metadata = native_sample_metadata_starts(im, key, t);
         let span = span.max(img.span);
         let source = match img.source {
             None if img.gpu_written => None,
@@ -5648,6 +5822,7 @@ fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>, sibl
                 let generation = super::track::settled_gen(region)?;
                 let source = Some((region, generation));
                 if img.native_source_gen != source {
+                    if mode != LookupMode::Real { return None; }
                     super::track::rearm(region);
                     if super::track::armed_gen(region) != Some(generation) { return None; }
                     let (base, size) = im.upload(image, key, t).ok()?;
@@ -5658,8 +5833,15 @@ fn prepare_native_storage_inner(t: &Tsharp, dcc: Option<NativeStorageMeta>, sibl
             }
             _ => return None,
         };
-        Some(PreparedNativeStorage(PreparedNativeSample { key, view, view_key, id, span, repage, source, depth: None, dry_lookup: if sibling { Ok((*t, Some(dim))) } else { Err("dry lookup is not a colour sample") } }, dcc))
-    })
+        Some(PreparedNativeStorage(PreparedNativeSample { key, view, view_key, id, generation, unsequenced, metadata, span, repage, source, depth: None, dry_lookup: if sibling { Ok((*t, Some(dim))) } else { Err("dry lookup is not a colour sample") } }, dcc))
+    };
+    if mode == LookupMode::Real {
+        return with(prepare).ok_or(NativeImageAdmissionError::Refused("storage admission"));
+    }
+    let mut guard = dry_image_cache()?;
+    let im = guard.as_mut().ok_or("image cache uninitialized")?;
+    if im.clears_pending(&[key]) { return Err(NativeImageAdmissionError::NeedsResolve(key)); }
+    prepare(im).ok_or(NativeImageAdmissionError::Refused("storage dry admission"))
 }
 
 /// The sole proven writable overlap is two independent whole-image allocations.
@@ -5755,7 +5937,7 @@ fn gfx12_rg32_storage_address(bytes: &[u8]) -> Option<u64> {
 
 /// Only the captured single-layer R32_FLOAT view of a D32S8 depth plane is admitted.
 #[cfg(target_os = "linux")]
-fn prepare_native_depth_sample(im: &mut Images, c: &super::vk::Ctx, t: &Tsharp, alias: ImageKey, key: ImageKey, want: Option<hal::ViewDim>, span: u64, repage: u64) -> Option<PreparedNativeSample> {
+fn prepare_native_depth_sample(im: &mut Images, c: &super::vk::Ctx, t: &Tsharp, alias: ImageKey, key: ImageKey, want: Option<hal::ViewDim>, span: u64, repage: u64, mode: LookupMode) -> Option<PreparedNativeSample> {
     use std::sync::atomic::Ordering;
     if !(c.gfx11_image_export || c.sampled_export_gfx12) || alias.format != hal::Format::R32_SFLOAT || t.ty != 9 || t.sw_mode != 24
         || t.base_level != 0 || t.last_level != 0 || t.max_mip != 0 || t.base_array != 0 || t.min_lod != 0
@@ -5763,12 +5945,20 @@ fn prepare_native_depth_sample(im: &mut Images, c: &super::vk::Ctx, t: &Tsharp, 
     let original = im.map.get(&key)?;
     let original_image = original.image;
     let depth = native_sample_depth_planes(im, original, span)?;
-    let (view, image, _) = im.view_full(t, false, super::FRAMES.load(Ordering::Relaxed), want, None).ok()?;
+    let frame = super::FRAMES.load(Ordering::Relaxed);
+    let (view, image, _) = if mode != LookupMode::Real {
+        im.dry_sample_lookup(t, frame, want).ok()?
+    } else {
+        im.view_full(t, false, frame, want, None).ok()?
+    };
     let img = im.map.get(&key)?;
     if img.image != image || image != original_image || native_sample_depth_planes(im, img, span)? != depth || view_floor(view) != 0 { return None; }
     let swizzle = [0, 3, 6, 9].map(|shift| ((t.dst_sel >> shift) & 7) as u8);
     let view_key = img.views.iter().find(|(k, v)| **v == view && **k == (key.format, hal::ViewDim::D2, 0, 1, 0, 1, swizzle, 0)).map(|(k, _)| *k)?;
-    Some(PreparedNativeSample { key, view, view_key, id: img.mem.export_id()?, span: depth.depth_span, repage, source: None, depth: Some(depth), dry_lookup: Err("dry lookup is not a colour sample") })
+    Some(PreparedNativeSample { key, view, view_key, id: img.mem.export_id()?, generation: img.write_gen, unsequenced: img.unsequenced_write, metadata: native_sample_metadata_starts(im, key, t), span: depth.depth_span, repage, source: None, depth: Some(depth),
+        // The original T# (the R32_SFLOAT alias), not a key rebuilt from the view: admission
+        // reruns translated's dry lookup with exactly it (MEM 09:15).
+        dry_lookup: Ok((*t, want)) })
 }
 
 #[cfg(target_os = "linux")]
@@ -5783,7 +5973,7 @@ fn native_sample_depth_planes(im: &Images, img: &Image, span: u64) -> Option<Nat
     let mut stencils = im.stencil_of.iter().filter_map(|(&base, &k)| (k == key).then(|| im.planes.span(base, key, true).map(|span| (base, span))).flatten());
     let (stencil_base, stencil_span) = stencils.next()?;
     if stencils.next().is_some() || stencil_base == 0 || stencil_span == 0 || native_overlap(key.base, depth_span, stencil_base, stencil_span) { return None; }
-    Some(NativeDepthRequest { depth_base: key.base, depth_span, stencil_base, stencil_span })
+    Some(NativeDepthRequest { depth_base: key.base, depth_span, stencil_base, stencil_span, read_only: false })
 }
 
 #[cfg(all(target_os = "linux", test))]
@@ -6185,6 +6375,29 @@ fn native_overlap_needs_dry(sample: &Image, other: &Image) -> bool {
         || (sample.write_gen == 0 && other.write_gen == 0)
 }
 
+/// Report the sibling that actually failed the overlap proof. Group equally
+/// shaped resources even when their guest addresses move between frames.
+#[cfg(target_os = "linux")]
+fn note_sample_overlap_refusal(sample: &Image, span: u64, other: &Image, reason: &'static str) {
+    static CENSUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static COUNTS: Mutex<Option<HashMap<(ImageKey, ImageKey, &'static str), u64>>> = Mutex::new(None);
+    let census = *CENSUS.get_or_init(|| std::env::var_os("DS_NATIVE_GFX_OVERLAP_CENSUS").is_some_and(|value| value == "1"));
+    let shape = (ImageKey { base: 0, ..sample.key }, ImageKey { base: 0, ..other.key }, reason);
+    let count = {
+        let mut guard = COUNTS.lock();
+        let counts = guard.get_or_insert_with(HashMap::default);
+        if counts.len() >= 32 && !counts.contains_key(&shape) { return; }
+        let count = counts.entry(shape).or_default();
+        *count += 1;
+        *count
+    };
+    if count == 1 || census && count.is_power_of_two() {
+        let flip = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        crate::info!("image export: sample overlap refused: sample {:?} span {span:#x} generation {} unsequenced {}; other {:?} span {:#x} generation {} unsequenced {}; {count}x at flip {flip} ({reason})",
+            sample.key, sample.write_gen, sample.unsequenced_write, other.key, other.native_overlap_span(), other.write_gen, other.unsequenced_write);
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn native_overlap(a: u64, n: u64, b: u64, m: u64) -> bool {
     a < b.saturating_add(m) && b < a.saturating_add(n)
@@ -6219,6 +6432,9 @@ pub struct NativeDepthRequest {
     pub depth_span: u64,
     pub stencil_base: u64,
     pub stencil_span: u64,
+    /// The draw writes neither depth nor stencil (`gfx_shadow::depth_read_only`): it may then
+    /// sample this same depth image.
+    pub read_only: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -6227,6 +6443,82 @@ impl NativeDepthRequest {
         std::iter::once((self.depth_base, self.depth_span))
             .chain((self.stencil_base != 0).then_some((self.stencil_base, self.stencil_span)))
     }
+}
+
+/// Exact cached depth attachment and its proved guest footprint. Composite
+/// acquires it with the other image tokens only when submitting a piece.
+#[cfg(target_os = "linux")]
+pub struct PreparedNativeDepthTarget {
+    pub request: NativeDepthRequest,
+    pub image_use: NativeImageUse,
+    pub repage: u64,
+}
+
+/// No Vulkan record, allocation, clear resolution, or target binding. A
+/// metadata span requires cache-bound guest layout evidence. Until that
+/// provider exists, HTILE/CMASK attachments cannot enter a detached piece.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_depth_target_dry(s: &Surface, mut request: NativeDepthRequest, metadata_span: Option<u64>) -> Result<PreparedNativeDepthTarget, NativeImageAdmissionError> {
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    if !c.gfx11_image_export || !c.image_export || c.compute.is_some() || super::vk::image_export::active() || reserved_surface(s) {
+        return Err("depth export disabled or busy".into());
+    }
+    if s.mip != 0 || s.slice != 0 || s.ty3d || s.layers.max(1) != 1 || s.levels.max(1) != 1 || s.cmask
+        || !matches!(s.format, hal::Format::D16_UNORM | hal::Format::D32_SFLOAT | hal::Format::D32_SFLOAT_S8_UINT)
+        || request.depth_base != s.base || request.depth_span == 0 || request.stencil_base != s.stencil_base {
+        return Err("depth attachment subresource".into());
+    }
+    let repage = crate::mem::repage_seq();
+    let mut guard = dry_image_cache()?;
+    let im = guard.as_mut().ok_or("image cache uninitialized")?;
+    let (key, existing) = im.existing_surface_key(s);
+    if existing != Some(key) || im.by_base.get(&s.base).is_none_or(|keys| keys.iter().filter(|k| is_depth(k.format)).count() != 1) {
+        return Err("depth target needs creation or alias".into());
+    }
+    if im.clears_pending(&[key]) { return Err(NativeImageAdmissionError::NeedsResolve(key)); }
+    if super::exec::image_fixes_pending(&[key]) || im.overwrites_pending(&[key]) {
+        return Err("depth target needs translated image fix".into());
+    }
+    if super::tune::depth_views() && im.depth_feed_possible(&[key]) && !im.depth_copies(&[key]).is_empty() {
+        return Err("depth target needs translated depth copy".into());
+    }
+    // A caller's numeric HTILE span alone is not independent evidence of the
+    // actual guest allocation. Until a cache-bound hardware proof exists, use
+    // a translated piece for attachments with HTILE.
+    if s.meta != 0 || metadata_span.is_some() {
+        return Err("depth metadata extent not proved by cache".into());
+    }
+    let target = im.dry_target_hit_meta(key, s.meta).map_err(|_| "depth target needs translated preparation")?;
+    let img = &im.map[&key];
+    if img.mem.export_handle() != ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD || img.mem.offset != 0 || img.mem.slab().is_some()
+        || !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0 {
+        return Err("depth backing or ownership".into());
+    }
+    let plane_span = |base: u64, plane: usize| -> Option<u64> {
+        let t = s.planes[plane]?;
+        let computed = tiling::layout(t.sw, t.elem_log2, key.width, key.height, key.levels, false)?.size(key.layers);
+        (im.planes.span(base, key, plane == 1) == Some(computed)).then_some(computed)
+    };
+    request.depth_span = request.depth_span.max(img.span).max(plane_span(request.depth_base, 0).ok_or("depth plane layout changed")?);
+    let stencil = has_stencil(key.format);
+    if stencil != (request.stencil_base != 0) || (stencil && (request.stencil_span == 0 || im.stencil_of.get(&request.stencil_base) != Some(&key))) {
+        return Err("stencil plane mismatch".into());
+    }
+    if stencil {
+        request.stencil_span = request.stencil_span.max(plane_span(request.stencil_base, 1).ok_or("stencil plane layout changed")?);
+        if native_overlap(request.depth_base, request.depth_span, request.stencil_base, request.stencil_span) {
+            return Err("depth/stencil overlap".into());
+        }
+    }
+    let ranges: Vec<_> = request.guest_ranges().collect();
+    if ranges.iter().any(|&(base, span)| base.checked_add(span).is_none_or(|end| crate::mem::repaged_since(base, end, repage))) {
+        return Err("depth target remapped".into());
+    }
+    let image_use = NativeImageUse { key, backing_id: img.mem.export_id().ok_or("depth export id")?,
+        generation: img.write_gen, unsequenced: img.unsequenced_write, repage, source: None, view: target.view,
+        subresources: hal::Subresources { aspects: aspects(key.format), base_level: 0, levels: 1, base_layer: 0, layers: 1 },
+        guest_ranges: ranges, metadata: Vec::new() };
+    Ok(PreparedNativeDepthTarget { request, image_use, repage })
 }
 
 /// The full data ranges and currently known metadata extents of a reserved
@@ -6261,7 +6553,9 @@ pub(crate) fn try_image_recording_permit(ranges: Option<&[(u64, u64)]>) -> Optio
     Some(ImageRecordingPermit(lease::RecordingPermit::new(ranges)?))
 }
 
-/// Mapping writers query this while checking whether a VA can be changed.
+/// Mapping writers query this under their mapping lock, then defer retirement
+/// or wait outside it and recheck. The ticket is the image-completion worker's
+/// receipt, not a raw writer or native dispatch completion point.
 #[cfg(target_os = "linux")]
 pub(crate) fn pending_image_mapping_tickets(base: u64, size: u64) -> gpu_backend::TicketSet {
     lease::pending_mapping_tickets(base, size)
@@ -6304,6 +6598,9 @@ pub struct PreparedNativeColourTarget {
     key: ImageKey,
     image: hal::Image,
     id: u64,
+    generation: u64,
+    unsequenced: bool,
+    attachment_view: hal::ImageView,
     span: u64,
     repage: u64,
     dcc: Option<PreparedNativeColourDcc>,
@@ -6321,6 +6618,13 @@ struct PreparedNativeColourDcc {
 impl PreparedNativeColourTarget {
     pub fn guest_range(&self) -> (u64, u64) { (self.key.base, self.span) }
     pub fn backing_id(&self) -> u64 { self.id }
+    pub fn image_use(&self) -> NativeImageUse {
+        NativeImageUse { key: self.key, backing_id: self.id, generation: self.generation,
+            unsequenced: self.unsequenced, repage: self.repage, source: None, view: self.attachment_view,
+            subresources: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
+            guest_ranges: self.guest_ranges().collect(),
+            metadata: self.dcc.iter().map(|dcc| (dcc.meta.base, Some(dcc.meta.span))).collect() }
+    }
     pub fn guest_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         std::iter::once(self.guest_range()).chain(self.dcc.map(|dcc| (dcc.meta.base, dcc.meta.span)))
     }
@@ -6331,33 +6635,47 @@ impl PreparedNativeColourTarget {
 /// caller's responsibility. This preparation performs no native write.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_colour_target(s: &Surface, guest_span: u64) -> Result<PreparedNativeColourTarget, &'static str> {
-    prepare_native_colour_target_mode(s, guest_span, LookupMode::Real)
+    prepare_native_colour_target_mode(s, guest_span, LookupMode::Real, true).map_err(|err| match err {
+        NativeImageAdmissionError::Refused(why) => why,
+        NativeImageAdmissionError::NeedsResolve(_) => "dry target needs fast clear",
+    })
 }
 
 /// Program certificates require the exact translated attachment lookup to be
 /// a pure hit before the ordinary bookkeeping is performed.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_colour_program_target(s: &Surface, guest_span: u64) -> Result<PreparedNativeColourTarget, &'static str> {
-    prepare_native_colour_target_mode(s, guest_span, LookupMode::Dry)
+    prepare_native_colour_target_mode(s, guest_span, LookupMode::Dry, true).map_err(|err| match err {
+        NativeImageAdmissionError::Refused(why) => why,
+        NativeImageAdmissionError::NeedsResolve(_) => "dry target needs fast clear",
+    })
+}
+
+/// Pure attachment selection for Composite; an unready, absent or rebound
+/// attachment requires a translated piece boundary.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_colour_target_dry(s: &Surface, guest_span: u64) -> Result<PreparedNativeColourTarget, NativeImageAdmissionError> {
+    if s.cmask { return Err("CMASK target needs qualified native metadata layout".into()); }
+    prepare_native_colour_target_mode(s, guest_span, LookupMode::Dry, false)
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_native_colour_target_mode(s: &Surface, guest_span: u64, mode: LookupMode) -> Result<PreparedNativeColourTarget, &'static str> {
-    if reserved_surface(s) { return Err("colour target reserved by native image work"); }
+fn prepare_native_colour_target_mode(s: &Surface, guest_span: u64, mode: LookupMode, bookkeep: bool) -> Result<PreparedNativeColourTarget, NativeImageAdmissionError> {
+    if reserved_surface(s) { return Err("colour target reserved by native image work".into()); }
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
-    if !c.image_export || c.compute.is_some() || super::vk::image_export::active() { return Err("target export disabled or busy"); }
+    if !c.image_export || c.compute.is_some() || super::vk::image_export::active() { return Err("target export disabled or busy".into()); }
     if guest_span == 0 || s.base.checked_add(guest_span).is_none() || s.mip != 0 || s.slice != 0
-        || s.ty3d || s.layers.max(1) != 1 || s.levels.max(1) != 1 || is_depth(s.format) { return Err("target subresource or span"); }
+        || s.ty3d || s.layers.max(1) != 1 || s.levels.max(1) != 1 || is_depth(s.format) { return Err("target subresource or span".into()); }
     let repage = crate::mem::repage_seq();
-    with(|im| {
-        let dry = if mode == LookupMode::Dry {
+    let prepare = |im: &mut Images| -> Result<PreparedNativeColourTarget, &'static str> {
+        let dry = if mode != LookupMode::Real {
             Some(im.target_lookup(s, LookupMode::Dry).map_err(|why| match why.as_str() {
                 "dry target lookup needs image creation or alias" => "dry target needs image creation or alias",
                 "dry target lookup needs attachment view creation" => "dry target needs attachment view creation",
                 _ => "dry target needs ownership, metadata or placement change",
             })?)
         } else { None };
-        let target = im.target(s).map_err(|_| "target lookup")?;
+        let target = if bookkeep { im.target(s).map_err(|_| "target lookup")? } else { dry.ok_or("dry target missing")? };
         if dry.is_some_and(|old| old.key != target.key || old.image != target.image || old.view != target.view) {
             return Err("translated colour target lookup changed after dry hit");
         }
@@ -6366,8 +6684,19 @@ fn prepare_native_colour_target_mode(s: &Surface, guest_span: u64, mode: LookupM
         let id = img.mem.export_id().ok_or("target export id")?;
         let span = guest_span.max(img.span).max(crate::mem::PAGE);
         if crate::mem::repaged_since(target.key.base, target.key.base.checked_add(span).ok_or("target span overflow")?, repage) { return Err("target remapped during preparation"); }
-        Ok(PreparedNativeColourTarget { key: target.key, image: img.image, id, span, repage, dcc: None, pure_view: dry.map(|old| old.view) })
-    })
+        Ok(PreparedNativeColourTarget { key: target.key, image: img.image, id, generation: img.write_gen, unsequenced: img.unsequenced_write, attachment_view: target.view, span, repage, dcc: None, pure_view: dry.map(|old| old.view) })
+    };
+    if bookkeep { return with(prepare).map_err(NativeImageAdmissionError::Refused); }
+    let mut guard = dry_image_cache()?;
+    let im = guard.as_mut().ok_or("image cache uninitialized")?;
+    let (key, existing) = im.existing_surface_key(s);
+    if existing == Some(key) {
+        if im.clears_pending(&[key]) { return Err(NativeImageAdmissionError::NeedsResolve(key)); }
+        if super::exec::image_fixes_pending(&[key]) || im.overwrites_pending(&[key]) {
+            return Err("target needs translated image fix".into());
+        }
+    }
+    prepare(im).map_err(NativeImageAdmissionError::Refused)
 }
 
 /// Prepare the captured 4K gfx12 guest DCC attachment with its separately
@@ -6376,17 +6705,53 @@ fn prepare_native_colour_target_mode(s: &Surface, guest_span: u64, mode: LookupM
 /// and hold guest mapping exclusion over both guest_ranges for the transaction.
 #[cfg(target_os = "linux")]
 pub fn prepare_native_dcc_colour_target(s: &Surface, guest_span: u64, metadata_span: u64) -> Result<PreparedNativeColourTarget, &'static str> {
+    let meta = qualified_dcc_colour_meta(s, guest_span, metadata_span)?;
+    let mut target = prepare_native_colour_target(s, guest_span)?;
+    if crate::mem::repaged_since(meta.base, meta.base + meta.span, target.repage) { return Err("DCC colour metadata remapped during preparation"); }
+    target.dcc = Some(PreparedNativeColourDcc { meta, clear: s.clear });
+    Ok(target)
+}
+
+#[cfg(target_os = "linux")]
+fn qualified_dcc_colour_meta(s: &Surface, guest_span: u64, metadata_span: u64) -> Result<NativeStorageMeta, &'static str> {
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
     if !c.sampled_export_gfx12 || !super::vk::image_export::gfx12_optimal_colour_enabled()
         || s.format != hal::Format::R16G16B16A16_SFLOAT || (s.width, s.height) != (3840, 2160)
         || guest_span != 66_846_720 || s.meta == 0 || s.cmask || metadata_span != 0x48000
         || s.meta % crate::mem::PAGE != 0 || s.meta.checked_add(metadata_span).is_none()
         || native_overlap(s.base, guest_span, s.meta, metadata_span) { return Err("unqualified DCC colour target or metadata span"); }
-    let mut target = prepare_native_colour_target(s, guest_span)?;
-    let meta = NativeStorageMeta { base: s.meta, span: metadata_span };
-    if crate::mem::repaged_since(meta.base, meta.base + meta.span, target.repage) { return Err("DCC colour metadata remapped during preparation"); }
-    target.dcc = Some(PreparedNativeColourDcc { meta, clear: s.clear });
-    Ok(target)
+    Ok(NativeStorageMeta { base: s.meta, span: metadata_span })
+}
+
+/// Existing strict DCC target class, with no translated target bookkeeping.
+#[cfg(target_os = "linux")]
+pub fn prepare_native_dcc_colour_target_dry(s: &Surface, guest_span: u64, metadata_span: u64) -> Result<PreparedNativeColourTarget, NativeImageAdmissionError> {
+    let meta = qualified_dcc_colour_meta(s, guest_span, metadata_span)?;
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    if !c.image_export || c.compute.is_some() || reserved_surface(s) || super::vk::image_export::active() {
+        return Err("DCC target reserved or busy".into());
+    }
+    if s.mip != 0 || s.slice != 0 || s.ty3d || s.layers.max(1) != 1 || s.levels.max(1) != 1 || s.stencil_base != 0 {
+        return Err("DCC target subresource".into());
+    }
+    let repage = crate::mem::repage_seq();
+    let mut guard = dry_image_cache()?;
+    let im = guard.as_mut().ok_or("image cache uninitialized")?;
+    let (key, existing) = im.existing_surface_key(s);
+    if existing != Some(key) { return Err("DCC target needs creation or alias".into()); }
+    if im.clears_pending(&[key]) { return Err(NativeImageAdmissionError::NeedsResolve(key)); }
+    if super::exec::image_fixes_pending(&[key]) || im.overwrites_pending(&[key]) {
+        return Err("DCC target needs translated image fix".into());
+    }
+    let target = im.dry_target_hit_meta(key, s.meta).map_err(|_| "DCC target needs translated preparation")?;
+    let img = &im.map[&key];
+    let span = guest_span.max(img.native_overlap_span());
+    if crate::mem::repaged_since(key.base, key.base.checked_add(span).ok_or("target span overflow")?, repage) { return Err("DCC target remapped".into()); }
+    let proof = PreparedNativeColourTarget { key, image: target.image, id: img.mem.export_id().ok_or("target export id")?,
+        generation: img.write_gen, unsequenced: img.unsequenced_write, attachment_view: target.view, span, repage,
+        dcc: Some(PreparedNativeColourDcc { meta, clear: s.clear }), pure_view: Some(target.view) };
+    if !native_colour_dcc_current(im, proof) { return Err("DCC target metadata is not current".into()); }
+    Ok(proof)
 }
 
 #[cfg(target_os = "linux")]
@@ -6656,6 +7021,25 @@ fn native_colour_layout_locked(target: PreparedNativeColourTarget, im: &Images) 
     Ok(backing.colour_layout)
 }
 
+/// A storage-origin optimal colour target's guest metadata state, for the non-explicit route:
+/// none (meta_now 0), or metadata settled on this image: CP has claimed it for the draw
+/// (`claim_meta`) and resolved any pending clear, it belongs to this image (`meta_of`), and it
+/// is neither unknown to native DCC tracking nor carrying loose fills. Neither path writes the
+/// guest metadata bytes when drawing into this backing, so the native draw then matches
+/// translated's write of the same optimal image.
+#[cfg(target_os = "linux")]
+fn native_storage_origin_meta_settled(im: &Images, img: &Image) -> bool {
+    let key = img.key;
+    match im.meta_now.get(&key).map(|&(meta, _)| meta) {
+        Some(0) => true,
+        Some(meta) => im.meta_of.get(&meta).is_some_and(|entry| entry.0 == key)
+            && img.layout.and_then(|t| t.metadata()).is_none_or(|described| described == meta)
+            && !im.native_dcc_unknown.contains(&meta) && !im.loose_fills.contains_key(&meta)
+            && !im.pending_clears.contains_key(&key),
+        None => false,
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn native_colour_backing(c: &super::vk::Ctx, im: &Images, img: &Image, explicit_dcc: bool) -> Result<super::vk::image_export::Backing, &'static str> {
     use hal::Backend;
@@ -6664,13 +7048,28 @@ fn native_colour_backing(c: &super::vk::Ctx, im: &Images, img: &Image, explicit_
         if explicit_dcc { return Err("explicit DCC target optimal backing required"); }
         return super::vk::image_export::backing(c, img.image, img.mem).ok_or("target backing export");
     }
-    let gfx11 = c.gfx11_image_export && (key.width, key.height) == (1280, 720) && img.write_gen != 0 && img.mip_gens == [img.write_gen];
+    // Storage-origin colour uses the actual driver SW27 descriptor and
+    // exact block footprint below, with current whole-mip ownership.
+    let gfx11 = c.gfx11_image_export && img.write_gen != 0 && img.mip_gens == [img.write_gen];
     let gfx12 = c.sampled_export_gfx12 && super::vk::image_export::gfx12_optimal_colour_enabled() && matches!((key.width, key.height), (1920, 540) | (3840, 2160));
     if !(gfx11 || gfx12) || key.format != hal::Format::R16G16B16A16_SFLOAT || key.layers != 1 || key.levels != 1
         || key.ty3d || key.cube || img.source.is_some() || !img.gpu_written || img.overwritten
         || !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0
-        || (!explicit_dcc && im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0))
-        || (explicit_dcc && (!gfx12 || (key.width, key.height) != (3840, 2160))) { return Err("target optimal ownership or class"); }
+        || (!explicit_dcc && !native_storage_origin_meta_settled(im, img))
+        || (explicit_dcc && (!gfx12 || (key.width, key.height) != (3840, 2160))) {
+        // Which condition, for the refusal census (logged once per shape and cause).
+        let why = if !(gfx11 || gfx12) { if img.write_gen == 0 { "target optimal: never written by storage" } else { "target optimal: mip generations differ" } }
+            else if key.format != hal::Format::R16G16B16A16_SFLOAT || key.layers != 1 || key.levels != 1 || key.ty3d || key.cube { "target optimal: shape" }
+            else if img.source.is_some() || !img.gpu_written || img.overwritten { "target optimal: CPU source or overwritten" }
+            else if !img.gpu_parts.is_empty() || !img.part_gens.is_empty() || img.block_gen != 0 { "target optimal: partial GPU ownership" }
+            else if !explicit_dcc { "target optimal: metadata present without explicit DCC" }
+            else { "target optimal: explicit DCC class" };
+        static SEEN: Mutex<Option<std::collections::HashSet<(ImageKey, &'static str)>>> = Mutex::new(None);
+        if SEEN.lock().get_or_insert_with(Default::default).insert((ImageKey { base: 0, ..key }, why)) {
+            crate::info!("image export: {why}: {key:?} write_gen {} mip_gens {:?} meta_now {:?} explicit_dcc {explicit_dcc}", img.write_gen, img.mip_gens, im.meta_now.get(&key));
+        }
+        return Err("target optimal ownership or class");
+    }
     let view_desc = hal::ViewDesc {
         format: key.format, dim: hal::ViewDim::D2, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
         range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
@@ -6679,7 +7078,7 @@ fn native_colour_backing(c: &super::vk::Ctx, im: &Images, img: &Image, explicit_
     let view = hal::B::create_view(img.image, &view_desc).map_err(|_| "target optimal sampled view")?;
     let descriptor = super::vk::image_export::sampled_descriptor(c, view);
     hal::B::destroy_view(view);
-    super::vk::image_export::optimal_colour_backing(c, img.mem, &descriptor.ok_or("target optimal descriptor")?).ok_or("target optimal backing export")
+    super::vk::image_export::optimal_colour_backing(c, img.mem, &descriptor.ok_or("target optimal descriptor")?, key.width, key.height).ok_or("target optimal backing export")
 }
 
 #[cfg(target_os = "linux")]
@@ -6735,7 +7134,7 @@ pub struct DrawTargetsData {
     pending_release: Option<super::vk::image_export::PendingRelease>,
     ranges: Vec<super::vk::image_export::ExternalRange>,
     reservation: Option<lease::Reservation>,
-    cache: parking_lot::MutexGuard<'static, Option<Images>>,
+    mapping_registration: Option<lease::MappingRegistration>,
     repage: u64,
     finished: bool,
 }
@@ -6745,6 +7144,28 @@ pub struct DrawTargetsData {
 #[cfg(target_os = "linux")]
 pub struct DrawTargetsExport {
     data: Option<DrawTargetsData>,
+    cache: Option<parking_lot::MutexGuard<'static, Option<Images>>>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub struct DetachedDrawTargetsExport {
+    data: DrawTargetsData,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl std::ops::Deref for DetachedDrawTargetsExport {
+    type Target = DrawTargetsData;
+    fn deref(&self) -> &Self::Target { &self.data }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for DetachedDrawTargetsExport {
+    fn drop(&mut self) {
+        if !self.data.finished {
+            crate::error!("image export: abandoned or failed detached attachment group handoff");
+            super::exec::lose_device();
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -6767,7 +7188,7 @@ impl Drop for DrawTargetsExport {
 }
 
 #[cfg(target_os = "linux")]
-fn reserve_native_images(im: &Images, colors: &[NativeColourExport], sampled: &[SampledLease], storage: &[SampledLease], depth: Option<&DepthLease>, overlap: Option<&PreparedNativeDccOverlap>) -> Option<lease::Reservation> {
+fn reserve_native_images(im: &Images, colors: &[NativeColourExport], sampled: &[SampledLease], storage: &[SampledLease], depth: Option<&DepthLease>, overlap: Option<&PreparedNativeDccOverlap>, sample_owners: &[(ImageKey, u64)]) -> Option<lease::Reservation> {
     let mut footprint = lease::Footprint::default();
     for color in colors {
         footprint.keys.push(color.key);
@@ -6797,6 +7218,14 @@ fn reserve_native_images(im: &Images, colors: &[NativeColourExport], sampled: &[
             if !footprint.metadata.contains(&(owner.meta.base, Some(owner.meta.span))) {
                 footprint.metadata.push((owner.meta.base, Some(owner.meta.span)));
             }
+        }
+    }
+    // Every GPU-written image intersecting an admitted overlapping sample (R2 09:13, MEM 09:14):
+    // held with the draw until its ticket, so none of their planes or metadata change under it.
+    for &(key, span) in sample_owners {
+        if !footprint.keys.contains(&key) {
+            footprint.keys.push(key);
+            footprint.planes.push((key.base, span));
         }
     }
     for key in &footprint.keys {
@@ -7053,7 +7482,9 @@ pub unsafe fn export_draw_exact_why(target: PreparedNativeColourTarget, samples:
 
 #[cfg(target_os = "linux")]
 fn single_colour_export(mut group: DrawTargetsExport) -> Export {
-    let DrawTargetsData { mut colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, depth, storage, sampled, depth_lease, pending_release, ranges, reservation, cache, repage, finished } = group.data.take().unwrap();
+    let DrawTargetsData { mut colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, depth, storage, sampled, depth_lease, pending_release, ranges, reservation, mapping_registration, repage, finished } = group.data.take().unwrap();
+    debug_assert!(mapping_registration.is_none());
+    let cache = group.cache.take().unwrap();
     let NativeColourExport { backing, vk_format, extent, mips, layers, generation, key, span, complete_span, dcc } = colors.pop().unwrap();
     Export { data: DrawLease { backing, vk_format, extent, mips, layers, generation, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: dcc.map(|dcc| dcc.meta.base), dcc_span: dcc.map_or(4, |dcc| dcc.meta.span), pending_release, ranges, reservation, guarded: true, complete_color_span: complete_span, key, span, repage, finished }, cache }
 }
@@ -7126,7 +7557,6 @@ pub unsafe fn export_draw_dcc_overlap_why(proof: &PreparedNativeDccOverlap, mapp
 #[cfg(target_os = "linux")]
 unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage], depth_request: Option<NativeDepthRequest>, queued: Option<u64>, legacy: bool, allow_dcc_storage: bool, sibling_raw: Option<(&[(u64, u64)], &[(u64, u64)])>, overlap: Option<(&PreparedNativeDccOverlap, &[(u64, u64)], &[(u64, u64)])>) -> Result<DrawTargetsExport, &'static str> {
     use std::sync::atomic::Ordering;
-    use hal::Backend;
     let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
     if !c.image_export || c.compute.is_some() || super::exec::DEVICE_LOST.load(Ordering::Relaxed) || super::vk::image_export::active() {
         return Err("target export disabled, busy or device lost");
@@ -7138,7 +7568,9 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         _ => return Err("translated batch not sealed or complete"),
     }
     let repage = crate::mem::repage_seq();
-    let mut cache = IMAGES.try_lock().ok_or("image cache busy")?;
+    // Bounded: a background upload or reap briefly holding the cache should not send the draw
+    // to translated, and a bounded wait cannot deadlock against a holder waiting on this thread.
+    let mut cache = IMAGES.try_lock_for(std::time::Duration::from_micros(500)).ok_or("image cache busy")?;
     let im = cache.as_mut().ok_or("cache uninitialized")?;
     if let Some((proof, writes, reads)) = overlap {
         proof.current(im)?;
@@ -7147,6 +7579,162 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             || native_image_buffer_writes_conflict(writes) || native_image_ranges_conflict(reads)
             || native_buffers_alias_images_locked(im, writes, reads).is_some() { return Err("DCC overlap raw alias"); }
     }
+    let NativeDrawImagePlan { colors, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, ranges,
+        sibling_pair, older_overlap_count, older_overlap, pure_overlap_count, pure_overlap, r32_mip_shapes, generic_sample_shapes, sample_owners } = collect_native_draw_images(
+        c, im, &targets, samples, storage_requests, depth_request, queued, point, repage, legacy, allow_dcc_storage, sibling_raw, overlap.map(|(proof, _, _)| proof),
+    )?;
+    // A newly created target or sampled image may have its initialization/upload
+    // in the shared open cache command buffer, outside im.inflight. Submit it
+    // ahead of the main-queue release while the routing/cache exclusion is held.
+    // Non-legacy attachment groups may register a mapping ticket under
+    // exclusion. Never wait for BATCHED under those MEM/IMAGES guards.
+    if !legacy || overlap.is_some() || sibling_pair.is_some()
+        || c.sampled_export_gfx12 && matches!(&targets, NativeColourTargets::Exact(_)) { try_flush_uploads()?; }
+    else { flush_uploads(); }
+    if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost or queued handoff no longer ready"); }
+    if queued.is_some() && !super::exec::queued_image_handoff_ready(point) { return Err("device lost or queued handoff no longer ready"); }
+    let reservation = reserve_native_images(im, &colors, &sampled, &storage, depth_lease.as_ref(), overlap.map(|(proof, _, _)| proof), &sample_owners).ok_or("image reservation conflict")?;
+    super::vk::image_export::set_active(true);
+    let release = if queued.is_some() {
+        let wait = if super::exec::completed_seq() < point { point } else { 0 };
+        super::vk::image_export::release_many_queued(c, &ranges, wait).map(|(fd, pending)| (fd, Some(pending)))
+    } else {
+        super::vk::image_export::release_many(c, &ranges).map(|fd| (fd, None))
+    };
+    let (ready, pending_release) = match release {
+        Ok((fd, pending)) => ((fd, 1), pending),
+        Err(e) => {
+            super::vk::image_export::set_active(false);
+            crate::warn!("image export: release failed: {e}");
+            return Err("image release failed");
+        }
+    };
+    super::vk::image_export::note_export();
+    note_r32_float_mip_shapes(&r32_mip_shapes);
+    note_generic_sample_shapes(&generic_sample_shapes);
+    if let Some((key, generation, other, other_generation)) = older_overlap {
+        static ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let previous = ADMISSIONS.fetch_add(older_overlap_count, Ordering::Relaxed);
+        let total = previous + older_overlap_count;
+        if previous == 0 || total.ilog2() != previous.ilog2() {
+            crate::info!("image export: sample beside an older overlap: total {total}, sample {key:?} generation {generation}, other {other:?} generation {other_generation}");
+        }
+    }
+    if let Some((key, other)) = pure_overlap {
+        static DRY_ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let previous = DRY_ADMISSIONS.fetch_add(pure_overlap_count, Ordering::Relaxed);
+        let total = previous + pure_overlap_count;
+        if previous == 0 || total.ilog2() != previous.ilog2() {
+            crate::info!("image export: translated pure sample hit beside overlap: total {total}, sample {key:?}, other {other:?}");
+        }
+    }
+    if let Some((key, sibling)) = sibling_pair {
+        static ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let total = ADMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        if total.is_power_of_two() { crate::info!("image export: exact writable storage sibling: total {total}, storage {key:?}, sibling {sibling:?}"); }
+    }
+    Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, reservation: Some(reservation), mapping_registration: None, repage, finished: false }), cache: Some(cache) })
+}
+
+/// Validated actual driver image descriptors and full backing ranges of one
+/// draw. No external ownership transition has happened yet.
+#[cfg(target_os = "linux")]
+pub(crate) struct NativeDrawImagePlan {
+    pub colors: Vec<NativeColourExport>,
+    pub sampled_backings: Vec<super::vk::image_export::SampledBacking>,
+    pub sampled_views: Vec<NativeSampledView>,
+    pub storage_backings: Vec<super::vk::image_export::SampledBacking>,
+    pub storage_views: Vec<NativeSampledView>,
+    storage: Vec<SampledLease>,
+    pub depth: Option<NativeDepthExport>,
+    depth_lease: Option<DepthLease>,
+    sampled: Vec<SampledLease>,
+    ranges: Vec<super::vk::image_export::ExternalRange>,
+    sibling_pair: Option<(ImageKey, ImageKey)>,
+    older_overlap_count: u64,
+    older_overlap: Option<(ImageKey, u64, ImageKey, u64)>,
+    pure_overlap_count: u64,
+    pure_overlap: Option<(ImageKey, ImageKey)>,
+    r32_mip_shapes: Vec<ImageKey>,
+    generic_sample_shapes: Vec<(&'static str, ImageKey)>,
+    /// GPU-written images intersecting an admitted overlapping sample, with their spans.
+    sample_owners: Vec<(ImageKey, u64)>,
+}
+
+/// An exact translated hit proves which view to sample. Every intersecting
+/// writer must still be ordered or have a separate, compatible backing.
+#[cfg(target_os = "linux")]
+fn sampled_overlap_refusal<'a>(
+    im: &'a Images, tex: &'a Image, other: &'a Image, sample: &PreparedNativeSample,
+    dry_hit: bool, depth_dry_hit: bool, overlap_actions_ok: bool, overlaps: impl Fn(u64, u64) -> bool,
+) -> Option<(&'a Image, &'static str)> {
+    let requested = ImageKey { format: sample.view_key.0, ..sample.key };
+    let same_lookup = im.lookup(&requested, false).map(|(key, _)| key) == Some(sample.key);
+    // A depth sample: translated's dry lookup with its original R32 alias T# selected this
+    // depth image and view (`depth_dry_hit`, MEM 09:15); it stands in for the exact hit.
+    let direct_hit = dry_hit && im.lookup(&requested, false) == Some((sample.key, "exact")) || depth_dry_hit;
+    let settled_metadata = |img: &Image| {
+        let current = im.meta_now.get(&img.key).map(|entry| entry.0).filter(|&base| base != 0);
+        let described = img.layout.and_then(|t| t.metadata());
+        [current, described].into_iter().flatten().all(|base| {
+            current == Some(base) && im.meta_of.get(&base).is_some_and(|entry| entry.0 == img.key)
+                && !im.native_dcc_unknown.contains(&base) && !im.loose_fills.contains_key(&base)
+        })
+    };
+    let equivalent_hit = |i: &Image| direct_hit && native_overlap_needs_dry(tex, i)
+        && (tex.unsequenced_write || i.unsequenced_write || settled_metadata(tex) && settled_metadata(i))
+        && i.gpu_written && i.source.is_none() && !i.overwritten
+        // A depth owner: only under a colour sample whose format cannot alias a depth
+        // plane (translated's depth feeds use R32_SFLOAT and R16_UNORM views). Its dry
+        // lookup, which includes the depth copies a feed would need, was an exact
+        // action-free hit, and the depth image is reserved to the ticket.
+        && (!is_depth(i.key.format) || sample.depth.is_none() && !is_depth(tex.key.format)
+            && !matches!(tex.key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM))
+        && i.gpu_parts.is_empty() && i.part_gens.is_empty() && i.block_gen == 0
+        && tex.image != i.image && tex.mem.memory != ash::vk::DeviceMemory::null()
+        && i.mem.memory != ash::vk::DeviceMemory::null() && tex.mem.memory != i.mem.memory
+        && !super::exec::image_fixes_pending(&[i.key])
+        && i.key.base.checked_add(i.native_overlap_span()).is_some_and(|end| !crate::mem::repaged_since(i.key.base, end, sample.repage));
+    if sample.depth.is_some() && !depth_dry_hit {
+        Some((other, "depth sample overlap"))
+    } else if sample.source.is_some() {
+        Some((other, "CPU-sourced sample overlap"))
+    } else if !same_lookup {
+        Some((other, "translated lookup selects another image"))
+    } else {
+        // A refresh or fast clear pending on an overlapping image changes nothing translated
+        // samples when its own dry lookup for this exact T# is an action-free exact hit on
+        // the sample (R2 09:13, §17 (1)): that image's actions are resolved only when it is
+        // itself used, and it stays reserved to the ticket (`sample_owners`). Its ordered
+        // or translated-equivalent proof below is still required.
+        im.map.values().find_map(|image| {
+            if image.key == sample.key || !overlaps(image.key.base, image.native_overlap_span()) { return None; }
+            let why = if im.refreshing.contains_key(&image.key) && !overlap_actions_ok {
+                "overlapping image refresh pending"
+            } else if im.pending_clears.contains_key(&image.key) && !overlap_actions_ok {
+                "overlapping image fast clear pending"
+            } else if image.gpu_written && !native_overlap_ordered(tex, image) && !equivalent_hit(image) {
+                if is_depth(image.key.format) { "overlapping depth image lacks ordered proof" }
+                else { "overlapping image lacks ordered or translated-equivalent proof" }
+            } else { return None; };
+            Some((image, why))
+        })
+    }
+}
+
+/// Shared one-draw validation and descriptor export before any ownership
+/// release. The routing caller holds the image-cache guard, mapping exclusion
+/// and appropriate recorder ordering.
+#[cfg(target_os = "linux")]
+fn collect_native_draw_images(
+    c: &super::vk::Ctx, im: &mut Images,
+    targets: &NativeColourTargets<'_>, samples: &[PreparedNativeSample], storage_requests: &[PreparedNativeStorage],
+    depth_request: Option<NativeDepthRequest>, queued: Option<u64>, point: u64, repage: u64,
+    legacy: bool, allow_dcc_storage: bool, sibling_raw: Option<(&[(u64, u64)], &[(u64, u64)])>,
+    overlap: Option<&PreparedNativeDccOverlap>,
+) -> Result<NativeDrawImagePlan, &'static str> {
+    use std::sync::atomic::Ordering;
+    use hal::Backend;
     let sibling_pair = if let Some((writes, reads)) = sibling_raw {
         let PreparedNativeStorage(request, meta) = &storage_requests[0];
         let meta = meta.ok_or("writable sibling metadata")?;
@@ -7156,7 +7744,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             || native_buffers_alias_images_locked(im, writes, reads).is_some() { return Err("writable sibling raw alias"); }
         Some((request.key, native_storage_same_base_sibling(c, im, request.key, request.span, meta, request.repage).ok_or("writable sibling ownership")?))
     } else { None };
-    if matches!(&targets, NativeColourTargets::Compute) {
+    if matches!(targets, NativeColourTargets::Compute) {
         if depth_request.is_some() || queued.is_some() || (samples.is_empty() && storage_requests.is_empty())
             || (!samples.is_empty() && c.sampled_export_size == 0) || (!storage_requests.is_empty() && c.storage_export_size == 0) {
             return Err("invalid compute image request");
@@ -7217,6 +7805,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
     let mut sampled = Vec::new();
     let mut ids = HashMap::default();
     let mut r32_mip_shapes = Vec::new();
+    let mut sample_owners: Vec<(ImageKey, u64)> = Vec::new();
     let mut generic_sample_shapes = Vec::new();
     for sample in samples {
         // Re-run the same dry lookup under the cache guard immediately before
@@ -7242,6 +7831,28 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             })
         } else { Err("dry lookup not needed") };
         if generic_mips || complete_mip_chain || volume_pure_hit { pure_hit?; }
+        // A refresh or fast clear pending on an overlapping image changes nothing translated
+        // samples when its own dry lookup for this exact T# is an action-free exact hit on the
+        // sample (R2 09:13, §17 (1)): that image's actions are resolved only when it is itself
+        // used, and it stays reserved to the ticket (`sample_owners`). Its ordered or
+        // translated-equivalent proof is still required below.
+        // A depth sample over another GPU-owned image: translated's dry lookup with the original
+        // T# must still select this depth image and view, action-free (its planes are rechecked
+        // below). It then stands in for the colour exact hit in the owner proofs.
+        let depth_dry_hit = other_key.is_some() && sample.depth.is_some() && sample.source.is_none() && {
+            let selected = im.map.get(&sample.key).ok_or("sample missing after prepare")?.image;
+            sample.dry_lookup.is_ok_and(|(t, want)| im.dry_sample_lookup(&t, super::FRAMES.load(Ordering::Relaxed), want)
+                .is_ok_and(|(view, image, _)| view == sample.view && image == selected))
+        };
+        let overlap_actions_ok = other_key.is_some() && sample.depth.is_none() && sample.source.is_none()
+            && im.map.values().any(|i| i.key != sample.key && overlaps(i.key.base, i.native_overlap_span())
+                && (im.refreshing.contains_key(&i.key) || im.pending_clears.contains_key(&i.key)))
+            && im.lookup(&ImageKey { format: sample.view_key.0, ..sample.key }, false) == Some((sample.key, "exact"))
+            && if needs_dry { pure_hit.is_ok() } else {
+                let selected = im.map.get(&sample.key).ok_or("sample missing after prepare")?.image;
+                sample.dry_lookup.is_ok_and(|(t, want)| im.dry_sample_lookup(&t, super::FRAMES.load(Ordering::Relaxed), want)
+                    .is_ok_and(|(view, image, _)| view == sample.view && image == selected))
+            };
         let tex = im.map.get(&sample.key).ok_or("sample missing after prepare")?;
         if let Some(depth) = sample.depth {
             if !(c.gfx11_image_export || c.sampled_export_gfx12) || native_sample_depth_planes(im, tex, sample.span).ok_or("sample depth planes")? != depth
@@ -7267,36 +7878,19 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             // translated path's own action-free exact cached lookup instead. The
             // held cache guard and completed point exclude live leases/batches.
             if super::exec::completed_seq() < point { return Err("sample overlap has uncompleted batch"); }
-            let same_lookup = im.lookup(&requested, false).map(|(key, _)| key) == Some(sample.key);
-            let direct_hit = pure_hit.is_ok() && im.lookup(&requested, false) == Some((sample.key, "exact"));
-            let settled_metadata = |img: &Image| {
-                let current = im.meta_now.get(&img.key).map(|entry| entry.0).filter(|&base| base != 0);
-                let described = img.layout.and_then(|t| t.metadata());
-                [current, described].into_iter().flatten().all(|base| {
-                    current == Some(base) && im.meta_of.get(&base).is_some_and(|entry| entry.0 == img.key)
-                        && !im.native_dcc_unknown.contains(&base) && !im.loose_fills.contains_key(&base)
-                })
-            };
-            let equivalent_hit = |i: &Image| direct_hit && native_overlap_needs_dry(tex, i)
-                && (tex.unsequenced_write || i.unsequenced_write || settled_metadata(tex) && settled_metadata(i))
-                && i.gpu_written && i.source.is_none() && !i.overwritten && !is_depth(i.key.format)
-                && i.gpu_parts.is_empty() && i.part_gens.is_empty() && i.block_gen == 0
-                && tex.image != i.image && tex.mem.memory != ash::vk::DeviceMemory::null()
-                && i.mem.memory != ash::vk::DeviceMemory::null() && tex.mem.memory != i.mem.memory
-                && !super::exec::image_fixes_pending(&[i.key])
-                && i.key.base.checked_add(i.native_overlap_span()).is_some_and(|end| !crate::mem::repaged_since(i.key.base, end, sample.repage));
-            if sample.depth.is_some() || sample.source.is_some() || !same_lookup
-                || im.map.values().any(|i| i.key != sample.key && overlaps(i.key.base, i.native_overlap_span())
-                    && (im.refreshing.contains_key(&i.key) || im.pending_clears.contains_key(&i.key)
-                        || i.gpu_written && !native_overlap_ordered(tex, i) && !equivalent_hit(i))) {
-                static REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                if REFUSALS.fetch_add(1, Ordering::Relaxed) < 8 {
-                    crate::info!("image export: sample overlap refused: sample {:?} span {:#x} generation {} unsequenced {}; other {:?} span {:#x} generation {} unsequenced {}", sample.key, sample_span, tex.write_gen, tex.unsequenced_write, other.key, other.native_overlap_span(), other.write_gen, other.unsequenced_write);
-                }
+            let refusal = sampled_overlap_refusal(im, tex, other, sample, pure_hit.is_ok(), depth_dry_hit, overlap_actions_ok, overlaps);
+            if let Some((blocker, reason)) = refusal {
+                note_sample_overlap_refusal(tex, sample_span, blocker, reason);
                 if needs_dry {
                     if let Err(reason) = pure_hit { return Err(reason); }
                 }
                 return Err("sample overlaps another GPU owned image");
+            }
+            for image in im.map.values() {
+                if image.key != sample.key && image.gpu_written && overlaps(image.key.base, image.native_overlap_span())
+                    && !sample_owners.iter().any(|(k, _)| *k == image.key) {
+                    sample_owners.push((image.key, image.native_overlap_span()));
+                }
             }
             if native_overlap_ordered(tex, other) {
                 older_overlap_count += 1;
@@ -7545,10 +8139,30 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             || (stencil && crate::mem::repaged_since(request.stencil_base, request.stencil_base.checked_add(request.stencil_span).ok_or("stencil span overflow")?, repage)) { return Err("depth or stencil remapped"); }
         let overlaps = |base, bytes| native_overlap(base, bytes, request.depth_base, request.depth_span)
             || (stencil && native_overlap(base, bytes, request.stencil_base, request.stencil_span));
+        // A read-only depth target sampled by the same draw (depth-read feedback): every
+        // overlapping sample is a depth sample of this very image and planes, read through the
+        // same plain Z_X backing (no HTILE), and nothing writes either plane. Translated keeps
+        // the attachment and the sampled view in one rendering instance then.
+        let sampled_self = |s: &SampledLease| s.key == dk && im.map.get(&s.key).is_some_and(|i| i.image == img.image)
+            && s.depth.is_some_and(|d| d.depth_base == request.depth_base && d.stencil_base == request.stencil_base);
+        let self_feedback = request.read_only && !storage.iter().any(|s| s.key == dk)
+            && sampled.iter().any(|s| sampled_self(s));
+        let full_aspects = ash::vk::ImageAspectFlags::DEPTH | if stencil { ash::vk::ImageAspectFlags::STENCIL } else { ash::vk::ImageAspectFlags::empty() };
         if (stencil && native_overlap(request.depth_base, request.depth_span, request.stencil_base, request.stencil_span))
             || colors.iter().any(|target| overlaps(target.key.base, target.span))
-            || sampled.iter().chain(storage.iter()).any(|s| overlaps(s.key.base, s.span) || s.depth.is_some_and(|d| overlaps(d.stencil_base, d.stencil_span)) || sibling_pair.is_some() && s.storage_meta.is_some_and(|m| overlaps(m.base, m.span)))
-            || ranges.iter().any(|r| r.image == img.image) { return Err("depth attachment overlap"); }
+            || sampled.iter().chain(storage.iter()).any(|s| !(self_feedback && storage.iter().all(|t| !std::ptr::eq(t, s)) && sampled_self(s))
+                && (overlaps(s.key.base, s.span) || s.depth.is_some_and(|d| overlaps(d.stencil_base, d.stencil_span)) || sibling_pair.is_some() && s.storage_meta.is_some_and(|m| overlaps(m.base, m.span))))
+            || ranges.iter().any(|r| r.image == img.image && !(self_feedback && r.aspects.contains(full_aspects))) {
+            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+                let sampled_hits = sampled.iter().chain(storage.iter()).filter(|s| overlaps(s.key.base, s.span) || s.depth.is_some_and(|d| overlaps(d.stencil_base, d.stencil_span)))
+                    .map(|s| (s.key, s.span, s.depth.is_some(), im.map.get(&s.key).map(|i| i.image) == Some(img.image))).collect::<Vec<_>>();
+                crate::info!("image export: depth attachment overlap: depth {dk:?} read_only {} self_feedback {self_feedback} span {:#x} stencil {:#x}+{:#x}; colours {:?}; sampled/storage {sampled_hits:?}; range same image {}",
+                    request.read_only, request.depth_span, request.stencil_base, request.stencil_span,
+                    colors.iter().filter(|t| overlaps(t.key.base, t.span)).map(|t| t.key).collect::<Vec<_>>(), ranges.iter().any(|r| r.image == img.image));
+            }
+            return Err("depth attachment overlap");
+        }
         let backed = super::vk::image_export::sampled_backing(c, img.mem).ok_or("depth backing export")?;
         let descriptor = |aspect| {
             let desc = hal::ViewDesc { format: dk.format, dim: hal::ViewDim::D2, swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A], range: hal::Subresources { aspects: aspect, base_level: 0, levels: 1, base_layer: 0, layers: 1 }, usage: hal::ViewUsage::Sampled, min_lod: 0.0 };
@@ -7576,60 +8190,296 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             if offset != depth_bytes || !z_x(&bytes) { return Err("stencil descriptor layout"); }
             (Some(bytes), Some(offset))
         } else { (None, None) };
-        let aspects = ash::vk::ImageAspectFlags::DEPTH | if stencil { ash::vk::ImageAspectFlags::STENCIL } else { ash::vk::ImageAspectFlags::empty() };
-        ranges.push(super::vk::image_export::ExternalRange { image: img.image, levels: 1, layers: 1, aspects });
+        // The sampled depth of the same image already holds a range covering both aspects.
+        if !self_feedback { ranges.push(super::vk::image_export::ExternalRange { image: img.image, levels: 1, layers: 1, aspects: full_aspects }); }
         img.used.stamp(super::FRAMES.load(Ordering::Relaxed));
         (Some(NativeDepthExport { guest: request, backing: backed, vk_format: hal::vulkan::format(dk.format), extent: [dk.width, dk.height], depth_descriptor: depth_desc, stencil_descriptor: stencil_desc, stencil_offset }), Some(DepthLease { key: dk, request }))
     } else { (None, None) };
-    // A newly created target or sampled image may have its initialization/upload
-    // in the shared open cache command buffer, outside im.inflight. Submit it
-    // ahead of the main-queue release while the routing/cache exclusion is held.
-    if overlap.is_some() || sibling_pair.is_some() || matches!(&targets, NativeColourTargets::Compute)
-        || c.sampled_export_gfx12 && matches!(&targets, NativeColourTargets::Exact(_)) { try_flush_uploads()?; }
-    else { flush_uploads(); }
-    if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return Err("device lost or queued handoff no longer ready"); }
-    if queued.is_some() && !super::exec::queued_image_handoff_ready(point) { return Err("device lost or queued handoff no longer ready"); }
-    let reservation = reserve_native_images(im, &colors, &sampled, &storage, depth_lease.as_ref(), overlap.map(|(proof, _, _)| proof)).ok_or("image reservation conflict")?;
-    super::vk::image_export::set_active(true);
-    let release = if queued.is_some() {
-        let wait = if super::exec::completed_seq() < point { point } else { 0 };
-        super::vk::image_export::release_many_queued(c, &ranges, wait).map(|(fd, pending)| (fd, Some(pending)))
-    } else {
-        super::vk::image_export::release_many(c, &ranges).map(|fd| (fd, None))
-    };
-    let (ready, pending_release) = match release {
-        Ok((fd, pending)) => ((fd, 1), pending),
-        Err(e) => {
-            super::vk::image_export::set_active(false);
-            crate::warn!("image export: release failed: {e}");
-            return Err("image release failed");
+    Ok(NativeDrawImagePlan { colors, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, ranges,
+        sibling_pair, older_overlap_count, older_overlap, pure_overlap_count, pure_overlap, r32_mip_shapes, generic_sample_shapes, sample_owners })
+}
+
+/// One native draw's plain image tokens and complete raw access set, as
+/// supplied by Composite after independent draw admission.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) struct NativePieceDrawImages<'a> {
+    pub colors: &'a [PreparedNativeColourTarget],
+    pub samples: &'a [PreparedNativeSample],
+    pub storage: &'a [PreparedNativeStorage],
+    pub depth: Option<&'a PreparedNativeDepthTarget>,
+    pub reads: &'a [(u64, u64)],
+    pub writes: &'a [(u64, u64)],
+}
+
+#[cfg(target_os = "linux")]
+struct NativePieceImagePlan {
+    draws: Vec<NativeDrawImagePlan>,
+    ranges: Vec<super::vk::image_export::ExternalRange>,
+    footprint: lease::Footprint,
+    raw_mapping_ranges: Vec<(u64, u64)>,
+    written: Vec<ImageKey>,
+}
+
+/// Collect a piece's independently checked draw descriptors under the final
+/// cache/mapping exclusion. One whole-image release is prepared per backing.
+/// The eventual exporter also needs the live recorder permit and real native
+/// queue ticket protocol before it can transfer any ownership.
+#[cfg(target_os = "linux")]
+fn collect_native_piece_locked(
+    c: &super::vk::Ctx, im: &mut Images, mapping: &crate::mem::MappingRead,
+    draws: &[NativePieceDrawImages<'_>], point: u64, repage: u64,
+) -> Result<NativePieceImagePlan, &'static str> {
+    if draws.is_empty() || !c.image_export || c.compute.is_some() || super::vk::image_export::active()
+        || super::exec::next_seq().saturating_sub(1) != point || !super::exec::queued_image_handoff_ready(point) {
+        return Err("native piece not ready");
+    }
+    let mut piece = NativePieceImages::default();
+    for draw in draws {
+        if native_image_buffer_writes_conflict(draw.writes) || native_image_ranges_conflict(draw.reads) {
+            return Err("piece raw access conflicts with reserved image");
         }
-    };
-    super::vk::image_export::note_export();
-    if let Some((key, generation, other, other_generation)) = older_overlap {
-        static ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let previous = ADMISSIONS.fetch_add(older_overlap_count, Ordering::Relaxed);
-        let total = previous + older_overlap_count;
-        if previous == 0 || total.ilog2() != previous.ilog2() {
-            crate::info!("image export: sample beside an older overlap: total {total}, sample {key:?} generation {generation}, other {other:?} generation {other_generation}");
+        let reads = draw.samples.iter().map(PreparedNativeSample::image_use).collect::<Vec<_>>();
+        let writes = draw.colors.iter().map(PreparedNativeColourTarget::image_use)
+            .chain(draw.storage.iter().map(PreparedNativeStorage::image_use))
+            .chain(draw.depth.map(|depth| depth.image_use.clone())).collect::<Vec<_>>();
+        piece.append_draw(&reads, &writes, draw.reads, draw.writes)?;
+    }
+    let mut footprint = piece.validated_footprint(im, mapping)?;
+    let mut plans = Vec::with_capacity(draws.len());
+    let mut ranges: Vec<super::vk::image_export::ExternalRange> = Vec::new();
+    for draw in draws {
+        // Every per-draw check runs before merging the ownership ranges.
+        // The original view order stays in its draw's descriptor plan.
+        let plan = collect_native_draw_images(c, im, &NativeColourTargets::Exact(draw.colors), draw.samples, draw.storage,
+            draw.depth.map(|depth| depth.request), Some(point), point, repage, false, false, None, None)?;
+        for range in &plan.ranges {
+            if let Some(prior) = ranges.iter().find(|prior| prior.image == range.image) {
+                if prior.levels != range.levels || prior.layers != range.layers || prior.aspects != range.aspects {
+                    return Err("piece has incompatible external image ranges");
+                }
+            } else {
+                ranges.push(super::vk::image_export::ExternalRange { image: range.image, levels: range.levels,
+                    layers: range.layers, aspects: range.aspects });
+            }
+        }
+        plans.push(plan);
+    }
+    if ranges.len() != footprint.images.len() || ranges.iter().any(|range| !footprint.images.contains(&range.image)) {
+        return Err("piece descriptor plan and ownership footprint differ");
+    }
+    // Intersecting owners of admitted overlapping samples are reserved with the piece (R2 09:13)
+    // but take no part in the external release and acquire, which covers only used images.
+    for &(key, span) in plans.iter().flat_map(|plan| &plan.sample_owners) {
+        if footprint.keys.contains(&key) { continue; }
+        let img = im.map.get(&key).ok_or("overlap owner missing")?;
+        footprint.keys.push(key);
+        footprint.planes.push((key.base, span));
+        footprint.images.push(img.image);
+        let current = im.meta_now.get(&key).map(|&(meta, _)| meta).filter(|&meta| meta != 0);
+        for meta in current.into_iter().chain(img.layout.and_then(|t| t.metadata())) {
+            if !footprint.metadata.iter().any(|(at, _)| *at == meta) { footprint.metadata.push((meta, None)); }
         }
     }
-    if let Some((key, other)) = pure_overlap {
-        static DRY_ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let previous = DRY_ADMISSIONS.fetch_add(pure_overlap_count, Ordering::Relaxed);
-        let total = previous + pure_overlap_count;
-        if previous == 0 || total.ilog2() != previous.ilog2() {
-            crate::info!("image export: translated pure sample hit beside overlap: total {total}, sample {key:?}, other {other:?}");
+    let (raw_reads, raw_writes) = piece.raw_ranges();
+    let mut raw_mapping_ranges = raw_reads.iter().chain(raw_writes).copied().collect::<Vec<_>>();
+    raw_mapping_ranges.sort_unstable();
+    raw_mapping_ranges.dedup();
+    Ok(NativePieceImagePlan { draws: plans, ranges, footprint, raw_mapping_ranges, written: piece.written_keys().collect() })
+}
+
+/// One piece reservation, including all actual per-draw descriptors. Keep the
+/// cache and mapping guards until the native queue ticket is registered.
+/// Before release, a program/import preflight failure can drop this safely.
+#[cfg(target_os = "linux")]
+pub(crate) struct NativePieceLease<'a> {
+    data: Option<NativePieceLeaseData>,
+    cache: Option<parking_lot::MutexGuard<'static, Option<Images>>>,
+    _mapping: &'a crate::mem::MappingRead,
+    point: u64,
+}
+
+#[cfg(target_os = "linux")]
+struct NativePieceLeaseData {
+    draws: Vec<NativeDrawImagePlan>,
+    ranges: Vec<super::vk::image_export::ExternalRange>,
+    raw_mapping_ranges: Vec<(u64, u64)>,
+    written: Vec<ImageKey>,
+    reservation: Option<lease::Reservation>,
+    mapping_registration: Option<lease::MappingRegistration>,
+    pending_release: Option<super::vk::image_export::PendingRelease>,
+    released: bool,
+    repage: u64,
+    finished: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NativePieceLeaseData {
+    fn drop(&mut self) {
+        if self.released && !self.finished {
+            crate::error!("native image piece abandoned after Vulkan ownership release");
+            super::exec::lose_device();
         }
     }
-    if let Some((key, sibling)) = sibling_pair {
-        static ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let total = ADMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
-        if total.is_power_of_two() { crate::info!("image export: exact writable storage sibling: total {total}, storage {key:?}, sibling {sibling:?}"); }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NativePieceLease<'_> {
+    fn drop(&mut self) {
+        if let Some(data) = self.data.take() {
+            let released = data.released;
+            // An abandoned release must stop submissions before waking them.
+            drop(data);
+            if released {
+                super::vk::image_export::set_active(false);
+            }
+        }
     }
-    note_r32_float_mip_shapes(&r32_mip_shapes);
-    note_generic_sample_shapes(&generic_sample_shapes);
-    Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, reservation: Some(reservation), cache, repage, finished: false }) })
+}
+
+/// Collect and reserve before native program, backing and table preparation.
+/// The caller holds the Composite recorder/presentation exclusion from the
+/// sealed translated point through native submit and handback enqueue.
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_native_piece_lease<'a>(
+    draws: &[NativePieceDrawImages<'_>], mapping: &'a crate::mem::MappingRead, point: u64,
+) -> Result<NativePieceLease<'a>, &'static str> {
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    let repage = crate::mem::repage_seq();
+    let mut cache = IMAGES.try_lock().ok_or("image cache busy")?;
+    let im = cache.as_mut().ok_or("image cache absent")?;
+    let NativePieceImagePlan { draws, ranges, footprint, raw_mapping_ranges, written } =
+        collect_native_piece_locked(c, im, mapping, draws, point, repage)?;
+    let reservation = lease::Reservation::new(footprint).ok_or("piece image reservation conflict")?;
+    let data = NativePieceLeaseData { draws, ranges, raw_mapping_ranges, written, reservation: Some(reservation),
+        mapping_registration: None, pending_release: None, released: false, repage, finished: false };
+    Ok(NativePieceLease { data: Some(data), cache: Some(cache), _mapping: mapping, point })
+}
+
+#[cfg(target_os = "linux")]
+impl NativePieceLease<'_> {
+    pub(crate) fn draws(&self) -> &[NativeDrawImagePlan] {
+        &self.data.as_ref().unwrap().draws
+    }
+
+    /// Submit one GPU-side release only after all per-draw native preflight
+    /// succeeds. The returned fd is a single dependency for the entire piece.
+    pub(crate) fn release(&mut self) -> Result<(std::os::fd::OwnedFd, u64), String> {
+        let data = self.data.as_mut().ok_or("piece lease absent")?;
+        if data.released { return Err("piece already released".into()); }
+        if super::exec::next_seq().saturating_sub(1) != self.point
+            || !super::exec::queued_image_handoff_ready(self.point) {
+            return Err("translated piece point changed".into());
+        }
+        try_flush_uploads().map_err(str::to_owned)?;
+        if super::exec::next_seq().saturating_sub(1) != self.point
+            || !super::exec::queued_image_handoff_ready(self.point) {
+            return Err("translated piece release no longer ready".into());
+        }
+        let c = super::vk::ctx();
+        let wait = if super::exec::completed_seq() < self.point { self.point } else { 0 };
+        super::vk::image_export::set_active(true);
+        let (fd, pending) = match super::vk::image_export::release_many_queued(c, &data.ranges, wait) {
+            Ok(release) => release,
+            Err(error) => {
+                super::vk::image_export::set_active(false);
+                return Err(error);
+            }
+        };
+        data.pending_release = Some(pending);
+        data.released = true;
+        super::vk::image_export::note_export();
+        for draw in &data.draws {
+            note_r32_float_mip_shapes(&draw.r32_mip_shapes);
+            note_generic_sample_shapes(&draw.generic_sample_shapes);
+        }
+        Ok((fd, 1))
+    }
+
+    /// Enqueue one GPU-side acquire and publish the actual native ticket
+    /// before releasing either guard. The completion worker owns the return.
+    /// For cancellation after release, the caller submits an empty native
+    /// signal waiting on the release, and supplies its real ticket with
+    /// written=false. Before release, dropping the prepared lease is enough.
+    pub(crate) fn queue_handback(
+        mut self, ticket: gpu_backend::Ticket,
+        timeline: &std::sync::Arc<super::vk::image_export::NativeCompletionTimeline>,
+        written: bool,
+    ) -> Result<QueuedNativePieceHandback, String> {
+        let data = self.data.as_mut().ok_or("piece lease absent")?;
+        if !data.released || ticket.seq == 0 { return Err("piece release or ticket absent".into()); }
+        let reservation = data.reservation.as_ref().ok_or("piece reservation absent")?;
+        data.mapping_registration = Some(reservation.register_mapping_with_raw(ticket, &data.raw_mapping_ranges).ok_or("piece mapping ticket registration failed")?);
+        let acquire = timeline.acquire(super::vk::ctx(), &data.ranges, ticket.seq)?;
+        let data = self.data.take().unwrap();
+        // Invalidate memoized handles before permitting disjoint recording.
+        LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        GPU_IMAGES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        super::vk::image_export::set_active(false);
+        drop(self.cache.take());
+        Ok(QueuedNativePieceHandback { data, acquire, written })
+    }
+}
+
+/// Worker-owned asynchronous reacquire. It never waits while holding IMAGES,
+/// the mapping table or the native queue lock.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub(crate) struct QueuedNativePieceHandback {
+    data: NativePieceLeaseData,
+    acquire: super::vk::image_export::PendingAcquire,
+    written: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl QueuedNativePieceHandback {
+    pub(crate) fn ready(&self) -> Result<bool, String> {
+        self.acquire.ready(super::vk::ctx())
+    }
+
+    pub(crate) fn finish(self) -> Result<(), String> {
+        let Self { mut data, acquire, written } = self;
+        let c = super::vk::ctx();
+        acquire.finish(c)?;
+        if let Some(release) = data.pending_release.take() { release.finish(c)?; }
+        let mut cache = IMAGES.lock();
+        let im = cache.as_mut().ok_or("piece image cache absent")?;
+        let ranges = data.reservation.as_ref().and_then(lease::Reservation::guest_ranges)
+            .ok_or("piece image reservation absent")?;
+        if ranges.planes.iter().any(|&(base, span)| crate::mem::repaged_since(base, base.saturating_add(span), data.repage))
+            || ranges.metadata.iter().any(|&(base, span)| span.is_none_or(|span| crate::mem::repaged_since(base, base.saturating_add(span), data.repage))) {
+            return Err("native piece lost guest image mapping".into());
+        }
+        // Keep mapping registration visible until the cache is updated.
+        drop(data.reservation.take());
+        if written {
+            // The final writer determines the same ownership bookkeeping as
+            // an individual draw. Every key is updated exactly once.
+            for &key in &data.written {
+                let mut completed = false;
+                for draw in data.draws.iter().rev() {
+                    if let Some((index, storage)) = draw.storage.iter().enumerate().find(|(_, storage)| storage.key == key) {
+                        if complete_native_storage(im, std::slice::from_ref(storage), std::slice::from_ref(&draw.storage_backings[index]))? {
+                            return Err("piece storage mapping changed".into());
+                        }
+                        completed = true;
+                    } else if let Some(color) = draw.colors.iter().find(|color| color.key == key) {
+                        mark_native_written(im, key, color.backing.id, false)?;
+                        completed = true;
+                    } else if draw.depth_lease.as_ref().is_some_and(|depth| depth.key == key) {
+                        mark_native_written(im, key, draw.depth.as_ref().ok_or("piece depth backing missing")?.backing.id, false)?;
+                        completed = true;
+                    }
+                    if completed { break; }
+                }
+                if !completed { return Err("piece written image has no writer".into()); }
+            }
+            super::vk::image_export::note_native_write();
+        }
+        data.mapping_registration.take().ok_or("piece mapping registration absent")?.finish();
+        data.finished = true;
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -7792,7 +8642,7 @@ unsafe fn export_compute_storage_inner(requests: &[PreparedNativeStorage], allow
     // Storage initialization can also have been batched outside im.inflight.
     flush_uploads();
     if super::exec::DEVICE_LOST.load(Ordering::Relaxed) { return None; }
-    let reservation = reserve_native_images(im, &[], &[], &leases, None, None)?;
+    let reservation = reserve_native_images(im, &[], &[], &leases, None, None, &[])?;
     super::vk::image_export::set_active(true);
     let ready = match super::vk::image_export::release_many(c, &ranges) {
         Ok(fd) => (fd, 1),
@@ -7839,13 +8689,51 @@ impl ComputeLease {
 
 #[cfg(target_os = "linux")]
 impl DrawTargetsExport {
-    /// A legacy colour target may know only its first page. Otherwise this
-    /// includes every colour, depth/stencil, sample and storage plane and any
-    /// associated metadata (whose length can still be unknown).
+    /// The reservation includes every attachment and prepared shader image.
+    /// See DrawTargetsData::guest_ranges for completeness requirements.
     pub fn guest_ranges(&self) -> Option<NativeImageLeaseRanges> {
-        let data = self.data.as_ref()?;
-        if data.colors.iter().any(|color| !color.complete_span) { return None; }
-        data.reservation.as_ref()?.guest_ranges()
+        self.data.as_ref()?.guest_ranges()
+    }
+
+    /// Publish the image completion ticket before releasing mapping exclusion.
+    /// All plane and metadata spans must be complete and mapped under the
+    /// supplied live guard. The registration survives reservation removal
+    /// until cache handback is finished. No production detach caller yet.
+    pub(crate) fn register_mapping_ticket(&mut self, mapping: &crate::mem::MappingRead, ticket: gpu_backend::Ticket) -> bool {
+        let Some(data) = self.data.as_mut() else { return false; };
+        if data.mapping_registration.is_some() { return false; }
+        let Some(ranges) = data.guest_ranges() else { return false; };
+        let mapped = |base: u64, size: u64| {
+            let Some(end) = base.checked_add(size) else { return false; };
+            let mut at = base;
+            while at < end {
+                let Some(vma) = mapping.find(at).filter(|vma| vma.kind != crate::mem::VmaKind::Reserved) else { return false; };
+                at = vma.end();
+            }
+            size != 0
+        };
+        if !ranges.planes.iter().all(|&(base, size)| mapped(base, size))
+            || !ranges.metadata.iter().all(|&(base, size)| size.is_some_and(|size| mapped(base, size))) { return false; }
+        data.mapping_registration = data.reservation.as_ref().and_then(|reservation| reservation.register_mapping(ticket));
+        data.mapping_registration.is_some()
+    }
+
+    /// Test-only detach until the routing owner registers mapping tickets and
+    /// serializes recorder admission as required by §15 and F23.
+    /// # Safety
+    /// Satisfy the routing and mapping exclusions of Export::detach for every
+    /// plane in the group; no conflicting recorder or presentation may proceed.
+    #[cfg(test)]
+    pub unsafe fn detach(mut self) -> Result<DetachedDrawTargetsExport, Self> {
+        if self.guest_ranges().is_none_or(|ranges| ranges.metadata.iter().any(|(_, size)| size.is_none())) {
+            return Err(self);
+        }
+        let data = self.data.take().unwrap();
+        LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        GPU_IMAGES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        super::vk::image_export::set_active(false);
+        drop(self.cache.take());
+        Ok(DetachedDrawTargetsExport { data })
     }
 
     /// Return ownership after native submission. A remapped output makes the
@@ -7863,39 +8751,108 @@ impl DrawTargetsExport {
 
     fn finish(mut self, syncobj: std::os::fd::OwnedFd, point: u64, written: bool) -> Result<(), String> {
         let data = self.data.as_mut().ok_or("image group absent")?;
-        acquire_draw_images(&data.ranges, &mut data.pending_release, syncobj, point)?;
-        let im = data.cache.as_mut().ok_or("image cache absent")?;
-        drop(data.reservation.take());
-        discard_remapped_native_samples(im, &data.sampled);
+        data.acquire(syncobj, point)?;
+        let im = self.cache.as_mut().and_then(|cache| cache.as_mut()).ok_or("image cache absent")?;
+        data.complete(im, written)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[must_use]
+pub struct QueuedDrawTargetsHandback {
+    group: DetachedDrawTargetsExport,
+    acquire: super::vk::image_export::PendingAcquire,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl QueuedDrawTargetsHandback {
+    pub fn ready(&self) -> Result<bool, String> {
+        self.acquire.ready(super::vk::ctx())
+    }
+
+    /// Image completion worker only. Wait outside IMAGES and the native queue
+    /// lock, then update the cache and release the reservation atomically.
+    pub fn finish(self) -> Result<(), String> {
+        let Self { mut group, acquire } = self;
+        let c = super::vk::ctx();
+        acquire.finish(c)?;
+        if let Some(release) = group.data.pending_release.take() { release.finish(c)?; }
+        let mut cache = IMAGES.lock();
+        group.data.complete(cache.as_mut().ok_or("image cache absent")?, true)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl DetachedDrawTargetsExport {
+    /// Enqueue the ownership acquire on Vulkan against this native queue's
+    /// persistent completion timeline. The native owner has submitted the
+    /// write and will signal `point`; the reservation remains until finish.
+    pub fn queue_handback(self, timeline: &std::sync::Arc<super::vk::image_export::NativeCompletionTimeline>, point: u64) -> Result<QueuedDrawTargetsHandback, String> {
+        let acquire = timeline.acquire(super::vk::ctx(), &self.data.ranges, point)?;
+        Ok(QueuedDrawTargetsHandback { group: self, acquire })
+    }
+
+    pub fn native_wrote(mut self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
+        self.data.acquire(syncobj, point)?;
+        let mut cache = IMAGES.lock();
+        self.data.complete(cache.as_mut().ok_or("image cache absent")?, true)
+    }
+
+    pub unsafe fn cancel(mut self) -> Result<(), String> {
+        let ready = self.data.ready.0.try_clone().map_err(|e| e.to_string())?;
+        let point = self.data.ready.1;
+        self.data.acquire(ready, point)?;
+        let mut cache = IMAGES.lock();
+        self.data.complete(cache.as_mut().ok_or("image cache absent")?, false)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DrawTargetsData {
+    /// None when any colour's full span is unknown. Metadata with unknown
+    /// lengths is represented explicitly and blocks test detachment.
+    pub fn guest_ranges(&self) -> Option<NativeImageLeaseRanges> {
+        if self.colors.iter().any(|color| !color.complete_span) { return None; }
+        self.reservation.as_ref()?.guest_ranges()
+    }
+
+    fn acquire(&mut self, syncobj: std::os::fd::OwnedFd, point: u64) -> Result<(), String> {
+        acquire_draw_images(&self.ranges, &mut self.pending_release, syncobj, point)
+    }
+
+    fn complete(&mut self, im: &mut Images, written: bool) -> Result<(), String> {
+        drop(self.reservation.take());
+        discard_remapped_native_samples(im, &self.sampled);
         let mut changed = false;
-        for color in &data.colors {
-            if crate::mem::repaged_since(color.key.base, color.key.base.saturating_add(color.span), data.repage) {
+        for color in &self.colors {
+            if crate::mem::repaged_since(color.key.base, color.key.base.saturating_add(color.span), self.repage) {
                 changed = true;
                 if let Some((img, _, _)) = im.drop_image(&color.key) { super::exec::bury_images(vec![img]); }
             } else if written {
                 mark_native_written(im, color.key, color.backing.id, false)?;
             }
         }
-        if let Some(depth) = &data.depth_lease {
-            if native_depth_mapping_changed(&depth.request, data.repage) {
+        if let Some(depth) = &self.depth_lease {
+            if native_depth_mapping_changed(&depth.request, self.repage) {
                 changed = true;
                 if let Some((img, _, _)) = im.drop_image(&depth.key) { super::exec::bury_images(vec![img]); }
             } else if written {
-                mark_native_written(im, depth.key, data.depth.as_ref().ok_or("depth backing absent")?.backing.id, false)?;
+                mark_native_written(im, depth.key, self.depth.as_ref().ok_or("depth backing absent")?.backing.id, false)?;
             }
         }
         if written {
-            changed |= complete_native_storage(im, &data.storage, &data.storage_backings)?;
+            changed |= complete_native_storage(im, &self.storage, &self.storage_backings)?;
             super::vk::image_export::note_native_write();
             if changed { return Err("native attachment group lost a guest mapping".into()); }
         } else {
-            for storage in &data.storage {
+            for storage in &self.storage {
                 if storage_mapping_changed(storage) {
                     if let Some((img, _, _)) = im.drop_image(&storage.key) { super::exec::bury_images(vec![img]); }
                 }
             }
         }
-        data.finished = true;
+        if let Some(registration) = self.mapping_registration.take() { registration.finish(); }
+        self.finished = true;
         Ok(())
     }
 }
@@ -12642,7 +13599,7 @@ impl Images {
 
     pub fn take_block_copies(&mut self, keys: &[ImageKey]) -> Vec<BlockCopy> {
         #[cfg(target_os = "linux")]
-        if reserved_image_access(keys) { return Vec::new(); }
+        if reserved_image_access(self, keys) { return Vec::new(); }
         let out = self.block_copies(keys);
         #[cfg(target_os = "linux")]
         if out.iter().any(|c| reserved_image_handles(&[c.src, c.dst]) || c.tail.as_ref().is_some_and(|(image, _)| reserved_image_handles(&[*image]))) { return Vec::new(); }
@@ -12793,7 +13750,7 @@ impl Images {
     /// depth the attachment's own draws write afterwards is kept.
     pub fn depth_copies(&self, keys: &[ImageKey]) -> Vec<DepthCopy> {
         #[cfg(target_os = "linux")]
-        if reserved_image_access(keys) { return Vec::new(); }
+        if reserved_image_access(self, keys) { return Vec::new(); }
         let mut out: Vec<DepthCopy> = Vec::new();
         for k in keys {
             let Some(feed) = depth_feed_format(k) else { continue };
@@ -12875,7 +13832,7 @@ impl Images {
 
     pub fn take_depth_copies(&mut self, keys: &[ImageKey]) -> Vec<DepthCopy> {
         #[cfg(target_os = "linux")]
-        if reserved_image_access(keys) { return Vec::new(); }
+        if reserved_image_access(self, keys) { return Vec::new(); }
         let out = self.depth_copies(keys);
         #[cfg(target_os = "linux")]
         if out.iter().any(|c| reserved_image_handles(&[c.src, c.dst])) { return Vec::new(); }
@@ -12923,7 +13880,7 @@ impl Images {
     /// The block copies `take_block_copies` would take (nothing marked).
     pub fn block_copies(&self, keys: &[ImageKey]) -> Vec<BlockCopy> {
         #[cfg(target_os = "linux")]
-        if reserved_image_access(keys) { return Vec::new(); }
+        if reserved_image_access(self, keys) { return Vec::new(); }
         let mut out: Vec<BlockCopy> = Vec::new();
         for k in keys {
             if !is_compressed(k.format) || k.ty3d || out.iter().any(|c| c.key == *k) {
@@ -13533,7 +14490,7 @@ impl Images {
     /// Takes the pending fast clears of `keys`.
     pub fn take_clears(&mut self, keys: &[ImageKey]) -> Vec<FastClear> {
         #[cfg(target_os = "linux")]
-        if reserved_image_access(keys) { return Vec::new(); }
+        if reserved_image_access(self, keys) { return Vec::new(); }
         let mut out = Vec::new();
         for k in keys {
             let Some((meta, mut known, kept, layers)) = self.pending_clears.remove(k) else { continue };
@@ -13619,7 +14576,7 @@ impl Images {
     /// compatible size, or a texture uploaded from guest memory.
     fn image_for(&mut self, t: &Tsharp, frame: u64, storage: bool, mode: LookupMode) -> Result<ImageKey, String> {
         #[cfg(target_os = "linux")]
-        if reserved_texture(t) {
+        if reserved_texture_for(t, mode == LookupMode::Dry) {
             if mode == LookupMode::Real { super::exec::lose_device(); }
             return Err("texture reserved by native image work".into());
         }
@@ -13627,24 +14584,25 @@ impl Images {
         // A texture without its top level (`TOP_OUT`) that the GPU is to write: made again whole
         // below (its top level then uploaded too).
         if storage && top_out(&key) {
-            if mode == LookupMode::Dry { return Err("dry lookup needs whole image".into()); }
+            if mode != LookupMode::Real { return Err("dry lookup needs whole image".into()); }
             self.make_whole(&key, "the GPU writes it");
         }
         let timed = || holds_on().then(std::time::Instant::now);
         if let Some((k, how)) = self.lookup(&key, storage) {
             #[cfg(target_os = "linux")]
-            if key_range_reserved(&k, self.map.get(&k).map_or(0, |i| i.span)) {
+            if key_range_reserved_for(&k, self.map.get(&k).map_or(0, |i| i.span), mode == LookupMode::Dry) {
                 if mode == LookupMode::Real { super::exec::lose_device(); }
                 return Err("texture alias reserved by native image work".into());
             }
             let refresh = how == "exact" && !self.map[&k].gpu_written;
             let wait = self.refreshing.get(&k);
-            if mode == LookupMode::Dry {
+            if mode != LookupMode::Real {
                 // The normal exact-hit branch below would refresh a CPU texture
                 // or wait on a pending upload. Refuse either, and any layout or
                 // image repair that the translated draw would need before use.
                 let img = &self.map[&k];
-                if refresh || !img.gpu_written || img.source.is_some() { return Err("dry lookup needs image refresh or upload".into()); }
+                let current_source = mode == LookupMode::DryCurrentSource && how == "exact" && native_cpu_source_current(img);
+                if !current_source && (refresh || !img.gpu_written || img.source.is_some()) { return Err("dry lookup needs image refresh or upload".into()); }
                 if storage && how != "exact" { return Err("dry storage lookup needs exact image".into()); }
                 if storage && (self.newer_depth(&k).is_some() || matches!(k.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) && !self.depth_feeds.contains(&k.base)) {
                     return Err("dry storage lookup needs depth bookkeeping".into());
@@ -13653,6 +14611,8 @@ impl Images {
                 if super::exec::image_fixes_pending(&[k]) { return Err("dry lookup needs batch wait".into()); }
                 if img.overwritten || self.overwrites_pending(&[k]) { return Err("dry lookup needs overwrite reload".into()); }
                 if self.clears_pending(&[k]) { return Err("dry lookup needs fast clear".into()); }
+                #[cfg(target_os = "linux")]
+                if image_access_reserved(self, &[k]) { return Err("dry lookup needs native image handback".into()); }
                 if self.block_copies_possible(&[k]) && !self.block_copies(&[k]).is_empty() { return Err("dry lookup needs block copy".into()); }
                 if super::tune::depth_views() && self.depth_feed_possible(&[k]) && !self.depth_copies(&[k]).is_empty() { return Err("dry lookup needs depth copy".into()); }
                 if how == "exact" && img.layout.is_none() && !k.ty3d { return Err("dry lookup needs layout bookkeeping".into()); }
@@ -13674,7 +14634,7 @@ impl Images {
             }
             return Ok(k);
         }
-        if mode == LookupMode::Dry { return Err("dry lookup needs image upload".into()); }
+        if mode != LookupMode::Real { return Err("dry lookup needs image upload".into()); }
         // (Parked when cold, `DS_PURGEABLE`: back as it was if the OS kept its memory, then
         // checked against guest memory as any cached texture is at its lookup.)
         if self.unpark(&key) {
@@ -14780,7 +15740,7 @@ impl Images {
     /// image, other contents are uploaded with the layout of its T#.
     pub fn reload_overwritten(&mut self, keys: &[ImageKey]) {
         #[cfg(target_os = "linux")]
-        if reserved_image_access(keys) { return; }
+        if reserved_image_access(self, keys) { return; }
         if trace_clears() {
             for k in keys.iter().filter(|k| self.map.get(k).is_some_and(|i| i.overwritten)) {
                 crate::info!("trace clears: {:#x} ({:?} {}x{}) reloaded from guest memory (overwritten; for flip {}, {})", k.base, k.format, k.width, k.height, crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1, std::thread::current().name().unwrap_or("?"));
@@ -15299,7 +16259,7 @@ impl Images {
 
     fn surface_image(&mut self, s: &Surface) -> Result<ImageKey, String> {
         #[cfg(target_os = "linux")]
-        if reserved_surface(s) {
+        if reserved_surface_for(s, false) {
             super::exec::lose_device();
             return Err("surface reserved by native image work".into());
         }
@@ -15473,7 +16433,7 @@ impl Images {
 
     fn target_lookup(&mut self, s: &Surface, mode: LookupMode) -> Result<Target, String> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ImageLookup);
-        if mode == LookupMode::Dry {
+        if mode != LookupMode::Real {
             #[cfg(target_os = "linux")]
             if reserved_surface(s) { return Err("dry target conflicts with native image reservation".into()); }
             let (key, existing) = self.existing_surface_key(s);
@@ -15828,7 +16788,7 @@ impl Images {
             .or_else(|| at().max_by_key(area))
             .and_then(|i| {
                 #[cfg(target_os = "linux")]
-                if key_range_reserved(&i.key, i.span) {
+                if key_range_reserved_for(&i.key, i.span, false) {
                     crate::error!("presentation reached an externally owned image");
                     super::exec::lose_device();
                     return None;
@@ -16681,12 +17641,18 @@ impl Images {
 
     #[cfg(target_os = "linux")]
     fn dry_sample_lookup(&mut self, t: &Tsharp, frame: u64, want: Option<hal::ViewDim>) -> Result<(hal::ImageView, hal::Image, UseStamp), &'static str> {
-        self.view_full_lookup(t, false, frame, want, None, false, LookupMode::Dry).map_err(|reason| {
+        self.dry_sample_lookup_mode(t, frame, want, LookupMode::Dry)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dry_sample_lookup_mode(&mut self, t: &Tsharp, frame: u64, want: Option<hal::ViewDim>, mode: LookupMode) -> Result<(hal::ImageView, hal::Image, UseStamp), &'static str> {
+        debug_assert!(mode != LookupMode::Real);
+        self.view_full_lookup(t, false, frame, want, None, false, mode).map_err(|reason| {
             // The runtime refusal histogram uses static strings. The shared
             // real lookup still reports its detailed dynamic error on a miss.
             const REASONS: &[&str] = &[
                 "dry lookup needs image refresh or upload", "dry lookup needs upload wait", "dry lookup needs batch wait",
-                "dry lookup needs overwrite reload", "dry lookup needs fast clear",
+                "dry lookup needs overwrite reload", "dry lookup needs fast clear", "dry lookup needs native image handback",
                 "dry lookup needs block copy", "dry lookup needs depth copy",
                 "dry lookup needs layout bookkeeping", "dry lookup needs image upload",
                 "dry lookup needs dropped image levels", "dry lookup needs placed image",
@@ -16701,13 +17667,19 @@ impl Images {
     /// native write completes.
     #[cfg(any(test, target_os = "linux"))]
     fn dry_storage_lookup(&mut self, t: &Tsharp, frame: u64, want: Option<hal::ViewDim>) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
-        self.view_full_lookup(t, true, frame, want, None, false, LookupMode::Dry)
+        self.dry_storage_lookup_mode(t, frame, want, LookupMode::Dry)
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn dry_storage_lookup_mode(&mut self, t: &Tsharp, frame: u64, want: Option<hal::ViewDim>, mode: LookupMode) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
+        debug_assert!(mode != LookupMode::Real);
+        self.view_full_lookup(t, true, frame, want, None, false, mode)
     }
 
     /// Dry mode follows the same image selection and view-key construction as
     /// the translated full lookup, but only returns an already existing view.
     fn view_full_lookup(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>, format: Option<hal::Format>, mark_storage: bool, mode: LookupMode) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
-        if mode == LookupMode::Dry && mark_storage { return Err("dry lookup cannot mark storage".into()); }
+        if mode != LookupMode::Real && mark_storage { return Err("dry lookup cannot mark storage".into()); }
         if mark_storage {
             // DS_TRACE_IMAGE_WRITERS=<hex base> or <w>x<h>x<depth>: each
             // shader that binds such an image for writing, once.
@@ -16735,7 +17707,7 @@ impl Images {
         // looked up again, as that level holds no memory and a least level of detail past a
         // view's last level is not allowed; the review of 2026-12-02.)
         if !storage && t.last_level < dropped(&key) {
-            if mode == LookupMode::Dry { return Err("dry lookup needs dropped image levels".into()); }
+            if mode != LookupMode::Real { return Err("dry lookup needs dropped image levels".into()); }
             self.make_whole(&key, "a view of its dropped levels alone");
             key = self.image_for(t, frame, storage, mode)?;
         }
@@ -16801,7 +17773,7 @@ impl Images {
         // Part of the view key: the same image is bound with other clamps as its mips stream in.)
         let min_lod = if storage { 0 } else { t.min_lod };
         let vkey = (fmt, vt, t.base_level, levels.saturating_sub(t.base_level).max(1), base_layer, layer_count, swz, (storage as u32) | (stencil as u32) << 1 | (min_lod << 8));
-        if mode == LookupMode::Dry {
+        if mode != LookupMode::Real {
             // A placed view may require unplacing or resolution of block data.
             // The ordinary direct cached hit neither creates a view nor changes
             // the selected backing. No use stamp or cache memo is modified here.
@@ -17137,6 +18109,47 @@ mod dry_lookup_tests {
     use super::*;
 
     #[test]
+    fn exact_dry_hit_refuses_unsequenced_writer_on_same_backing() {
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let mut tex = Tsharp::decode(&[0x038d0f00, 0xc4700000, 0x00b3c13f, 0x91b00fac, 0, 0x00700000, 0, 0]);
+        tex.base = 0x7654_0000;
+        let key = Images::key_of(&tex).unwrap();
+        let sibling = ImageKey { base: key.base + crate::mem::PAGE, ..key };
+        let view = <hal::ImageView as hal::AsRaw>::from_raw(1);
+        let view_key = (key.format, hal::ViewDim::D2, 0, 1, 0, 1, [4, 5, 6, 7], 0);
+        let span = guest_size(&tex).unwrap();
+        let backing = <ash::vk::DeviceMemory as ash::vk::Handle>::from_raw(1);
+        for (key, handle, generation) in [(key, 1, 4), (sibling, 2, 5)] {
+            let mut mem = super::super::slab::Mem::test_empty();
+            mem.memory = backing;
+            im.map.insert(key, Image {
+                key, image: <hal::Image as hal::AsRaw>::from_raw(handle), views: [(view_key, view)].into_iter().collect(),
+                gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0,
+                write_gen: generation, unsequenced_write: key == sibling, block_gen: 0, gpu_parts: Vec::new(),
+                part_gens: Vec::new(), mip_gens: vec![generation], span, volume_guest_span: 0, layout: (key != sibling).then_some(tex),
+                overwritten: false, writer: 0, mem, bytes: span, used: UseStamp::new(0),
+            });
+        }
+        let sample = PreparedNativeSample {
+            key, view, view_key, id: 0, generation: 4, unsequenced: false, metadata: [None; 2],
+            span, repage: crate::mem::repage_seq(), source: None, depth: None, dry_lookup: Ok((tex, None)),
+        };
+        let (selected_view, selected_image, _) = im.dry_sample_lookup(&tex, 1, None).unwrap();
+        assert_eq!((selected_view, selected_image), (view, im.map[&key].image));
+        assert_eq!(im.lookup(&key, false), Some((key, "exact")));
+        let overlaps = |base, len| native_overlap(key.base, span, base, len);
+        assert!(overlaps(sibling.base, span));
+        let refusal = |im: &Images| {
+            sampled_overlap_refusal(im, &im.map[&key], &im.map[&sibling], &sample, true, false, false, overlaps)
+                .map(|(other, reason)| (other.key, reason))
+        };
+        assert_eq!(refusal(&im), Some((sibling, "overlapping image lacks ordered or translated-equivalent proof")));
+
+        im.map.get_mut(&sibling).unwrap().mem.memory = <ash::vk::DeviceMemory as ash::vk::Handle>::from_raw(2);
+        assert_eq!(refusal(&im), None);
+    }
+
+    #[test]
     fn dry_lookup_leaves_cache_state_identical() {
         let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
         let mut tex = Tsharp::decode(&[0x038d0f00, 0xc4700000, 0x00b3c13f, 0x91b00fac, 0, 0x00700000, 0, 0]);
@@ -17320,6 +18333,14 @@ static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u6
 
 #[cfg(all(test, target_os = "linux"))]
 mod export_lease_tests {
+    #[path = "gfx1201_leased_piece_fixture.rs"]
+    mod gfx1201_leased_piece_fixture;
+
+    const DES8917_INPUTS: [&str; 3] = [
+        "000080bf610b363f00000000000080bf0000803f00000000333337bf610b363f00000000333337bf0000803f00000000333337bf610b363f00000000000080bf0000803f00000000",
+        "000000000000000000000000000000000000000000000000",
+        "0000803f000000000000000000000000",
+    ];
     use super::*;
 
     #[test]
@@ -17371,6 +18392,238 @@ mod export_lease_tests {
         let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0, 0] };
         with(|im| im.surface_image(&surface)).unwrap();
         base
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU, DS_SECTIONS=1 DS_IMAGE_EXPORT=1 DS_TRACK=1; run under GPU lock"]
+    fn composite_dry_reuses_proved_cpu_image() {
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        let mut t = Tsharp::decode(&[0; 8]);
+        t.base = crate::mem::GUEST_BASE + 0x0100_0000;
+        t.format = 1;
+        t.ty = 9;
+        t.width = 256;
+        t.height = 128;
+        t.sw_mode = 27;
+        t.dst_sel = 0x204;
+        let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(t.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "Composite CPU image fixture").unwrap();
+        unsafe { std::ptr::write_bytes(t.base as *mut u8, 0x42, span as usize); }
+        let key = Images::key_of(&t).unwrap();
+        assert!(prepare_native_sample_dry(&t, None).is_err());
+        // Explicit translated-boundary preparation establishes the source
+        // proof. Admission itself must never repeat this upload.
+        let prepared = (0..6).find_map(|_| {
+            let sample = prepare_native_sample(&t, None);
+            with(|im| im.reap(0, 0));
+            sample
+        }).expect("settled tracked CPU sample");
+        let expected = prepared.source.expect("CPU source proof");
+        let snapshot = || with(|im| (im.uploads, im.reuploads, im.write_seq, im.map[&key].views.len(), im.map[&key].used.get()));
+        let before = snapshot();
+        let dry = prepare_native_sample_dry(&t, None).unwrap();
+        assert_eq!(dry.image_use().source, Some(expected));
+        assert_eq!(dry.image_use().backing_id, prepared.id);
+        assert_eq!(snapshot(), before);
+        super::super::track::gpu_written(t.base, span);
+        assert!(prepare_native_sample_dry(&t, None).is_err(), "announced CPU source change invalidates the proof");
+        assert_eq!(snapshot(), before);
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU, DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn composite_dry_admission_keeps_cache_unchanged() {
+        let base = prepare();
+        let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144,
+            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None; 2],
+            meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let mut t = Tsharp::decode(&[0; 8]);
+        t.base = base;
+        t.format = 71;
+        t.ty = 9;
+        t.width = surface.width;
+        t.height = surface.height;
+        t.sw_mode = 27;
+        t.dst_sel = 0xfac;
+        let key = Images::key_of(&t).unwrap();
+        let span = guest_size(&t).unwrap();
+        assert!(prepare_native_colour_target_dry(&surface, span).is_err(), "admission must not create attachment view");
+        assert!(prepare_native_sample_dry(&t, None).is_err(), "admission must not create sample view");
+        with(|im| assert!(im.map[&key].views.is_empty()));
+        with(|im| {
+            im.target(&surface).unwrap();
+            im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+        });
+        flush_uploads();
+        let snapshot = || with(|im| (im.write_seq, im.note_gen, im.pending_change, im.uploads, im.reuploads,
+            im.map[&key].views.len(), im.map[&key].used.get(), im.map[&key].write_gen));
+        let before = snapshot();
+        let colour = prepare_native_colour_target_dry(&surface, span).unwrap();
+        let sample = prepare_native_sample_dry(&t, Some(hal::ViewDim::D2)).unwrap();
+        let (read, write) = (sample.image_use(), colour.image_use());
+        assert_eq!((read.key, read.backing_id, read.generation), (write.key, write.backing_id, write.generation));
+        assert!(native_draw_image_uses_disjoint(&[read.clone(), read.clone()], &[]));
+        assert!(!native_draw_image_uses_disjoint(&[read], &[write]));
+        assert_eq!(before, snapshot());
+        with(|im| merge_clear(&mut im.pending_clears, key, 0x1234, Some(0), 0));
+        assert_eq!(prepare_native_colour_target_dry(&surface, span).err(), Some(NativeImageAdmissionError::NeedsResolve(key)));
+        assert_eq!(prepare_native_sample_dry(&t, None).err(), Some(NativeImageAdmissionError::NeedsResolve(key)));
+        with(|im| { im.pending_clears.remove(&key); });
+        let guard = IMAGES.lock();
+        assert_eq!(prepare_native_sample_dry(&t, None).err(), Some(NativeImageAdmissionError::Refused("image cache busy")));
+        drop(guard);
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU, DS_SECTIONS=1 DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn composite_piece_collects_serial_image_use_once() {
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let a = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 256, height: 144,
+            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
+            planes: [None; 2], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let b = Surface { base: base + 0x0040_0000, ..a };
+        let mut t = Tsharp::decode(&[0; 8]);
+        t.base = a.base;
+        t.format = 71;
+        t.ty = 9;
+        t.width = a.width;
+        t.height = a.height;
+        t.sw_mode = 27;
+        t.dst_sel = 0xfac;
+        let span = guest_size(&t).unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        for surface in [a, b] {
+            crate::mem::MEM.lock().map(surface.base, span.next_multiple_of(crate::mem::PAGE), crate::mem::VmaKind::Internal,
+                prot, 0, 0, "Composite piece image fixture").unwrap();
+        }
+        let raw_read = (base + 0x0080_0000, crate::mem::PAGE);
+        let raw_write = (base + 0x0090_0000, crate::mem::PAGE);
+        for (base, size) in [raw_read, raw_write] {
+            crate::mem::MEM.lock().map(base, size, crate::mem::VmaKind::Internal,
+                prot, 0, 0, "piece raw mapping ticket fixture").unwrap();
+        }
+        with(|im| {
+            im.target(&a).unwrap();
+            im.target(&b).unwrap();
+            im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+        });
+        flush_uploads();
+        let ka = Images::key_of(&t).unwrap();
+        let kb = ImageKey { base: b.base, ..ka };
+        let snapshot = || with(|im| {
+            let (_, a_bytes) = im.diagnostic_read(ka, 0, 0, true, false).unwrap();
+            let (_, b_bytes) = im.diagnostic_read(kb, 0, 0, true, false).unwrap();
+            (a_bytes, b_bytes)
+        });
+        let original = snapshot();
+        assert_eq!(original.0.len(), 256 * 144 * 8);
+        assert_eq!(original.1.len(), 256 * 144 * 8);
+        let first = prepare_native_colour_target_dry(&a, span).unwrap();
+        let second = prepare_native_colour_target_dry(&b, span).unwrap();
+        let sample = prepare_native_sample_dry(&t, Some(hal::ViewDim::D2)).unwrap();
+        let draw_a = NativePieceDrawImages { colors: std::slice::from_ref(&first), samples: &[], storage: &[],
+            depth: None, reads: std::slice::from_ref(&raw_read), writes: &[] };
+        let draw_b = NativePieceDrawImages { colors: std::slice::from_ref(&second), samples: std::slice::from_ref(&sample),
+            storage: &[], depth: None, reads: &[], writes: std::slice::from_ref(&raw_write) };
+        let point = super::super::exec::next_seq().saturating_sub(1);
+        let repage = crate::mem::repage_seq();
+        let mapping = crate::mem::try_mapping_read().unwrap();
+        let mut guard = IMAGES.try_lock().unwrap();
+        let im = guard.as_mut().unwrap();
+        let plan = collect_native_piece_locked(super::super::vk::ctx(), im, &mapping, &[draw_a, draw_b], point, repage).unwrap();
+        assert_eq!(plan.draws.len(), 2);
+        assert_eq!(plan.ranges.len(), 2);
+        assert_eq!(plan.footprint.keys.len(), 2);
+        assert_eq!(plan.written.len(), 2);
+        assert_eq!(plan.raw_mapping_ranges, [raw_read, raw_write]);
+        assert_eq!(plan.draws[0].colors[0].backing.id, plan.draws[1].sampled_backings[0].id);
+        assert_ne!(plan.draws[0].colors[0].backing.id, plan.draws[1].colors[0].backing.id);
+        assert!(!super::super::vk::image_export::active());
+        assert!(!native_image_ranges_conflict(&[(a.base, span), (b.base, span)]));
+        // Dropping a collection-only plan closes its exported handles, and
+        // must not record a release or require an ownership handback.
+        drop(plan);
+        drop(guard);
+        let draws = [draw_a, draw_b];
+        let prepared = prepare_native_piece_lease(&draws, &mapping, point).unwrap();
+        assert_eq!(prepared.draws().len(), 2);
+        assert!(native_image_ranges_conflict(&[(a.base, span), (b.base, span)]));
+        // A failed program/import preflight drops a reservation before external
+        // ownership changes. The same piece can immediately be prepared again.
+        drop(prepared);
+        assert!(!native_image_ranges_conflict(&[(a.base, span), (b.base, span)]));
+        let mut lease = prepare_native_piece_lease(&draws, &mapping, point).unwrap();
+        let (_ready, ready_point) = lease.release().unwrap();
+        assert_eq!(ready_point, 1);
+        assert!(IMAGES.try_lock().is_none());
+        let c = super::super::vk::ctx();
+        use ash::vk;
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // Test-only stand-in for a native queue's completion. The real Vulkan
+        // release and reacquire execute on that queue, with no native draw.
+        let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let mut external = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+        let sem = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind).push_next(&mut external), None) }.unwrap();
+        let ext = ash::khr::external_semaphore_fd::Device::new(&c.instance, &c.device);
+        let fd = unsafe { OwnedFd::from_raw_fd(ext.get_semaphore_fd(&vk::SemaphoreGetFdInfoKHR::default().semaphore(sem).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)).unwrap()) };
+        let timeline = super::super::vk::image_export::NativeCompletionTimeline::import(c, fd).unwrap();
+        let ticket = gpu_backend::Ticket { queue: gpu_backend::QueueId(10), seq: 1 };
+        let receipt = lease.queue_handback(ticket, &timeline, false).unwrap();
+        drop(mapping);
+        assert!(!receipt.ready().unwrap());
+        assert!(IMAGES.try_lock().is_some());
+        assert_eq!(pending_image_mapping_tickets(a.base, span).tickets(), &[ticket]);
+        assert_eq!(pending_image_mapping_tickets(b.base, span).tickets(), &[ticket]);
+        assert_eq!(pending_image_mapping_tickets(raw_read.0, raw_read.1).tickets(), &[ticket]);
+        assert_eq!(pending_image_mapping_tickets(raw_write.0, raw_write.1).tickets(), &[ticket]);
+        assert!(native_image_ranges_conflict(&[(a.base, span), (b.base, span)]));
+        unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(1)) }.unwrap();
+        std::thread::spawn(move || receipt.finish()).join().unwrap().unwrap();
+        assert!(pending_image_mapping_tickets(a.base, span).tickets().is_empty());
+        assert!(pending_image_mapping_tickets(b.base, span).tickets().is_empty());
+        assert!(pending_image_mapping_tickets(raw_read.0, raw_read.1).tickets().is_empty());
+        assert!(pending_image_mapping_tickets(raw_write.0, raw_write.1).tickets().is_empty());
+        assert!(!native_image_ranges_conflict(&[(a.base, span), (b.base, span)]));
+        assert!(!super::super::vk::image_export::active());
+        assert_eq!(snapshot(), original);
+
+        // Exercise final-writer bookkeeping independently of native rendering:
+        // the test timeline stands in for a completed piece containing two
+        // attachment writes. Both keys are current before the simulated signal.
+        let first = prepare_native_colour_target_dry(&a, span).unwrap();
+        let second = prepare_native_colour_target_dry(&b, span).unwrap();
+        let sample = prepare_native_sample_dry(&t, Some(hal::ViewDim::D2)).unwrap();
+        let draws = [
+            NativePieceDrawImages { colors: std::slice::from_ref(&first), samples: &[], storage: &[],
+                depth: None, reads: &[], writes: &[] },
+            NativePieceDrawImages { colors: std::slice::from_ref(&second), samples: std::slice::from_ref(&sample),
+                storage: &[], depth: None, reads: &[], writes: &[] },
+        ];
+        let mapping = crate::mem::try_mapping_read().unwrap();
+        let point = super::super::exec::next_seq().saturating_sub(1);
+        let mut lease = prepare_native_piece_lease(&draws, &mapping, point).unwrap();
+        let (_ready, _) = lease.release().unwrap();
+        let ticket = gpu_backend::Ticket { queue: gpu_backend::QueueId(10), seq: 2 };
+        let receipt = lease.queue_handback(ticket, &timeline, true).unwrap();
+        drop(mapping);
+        let before = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(2)) }.unwrap();
+        std::thread::spawn(move || receipt.finish()).join().unwrap().unwrap();
+        assert_eq!(LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire), before + 2);
+        with(|im| {
+            assert!(im.map[&ka].gpu_written && im.map[&ka].unsequenced_write);
+            assert!(im.map[&kb].gpu_written && im.map[&kb].unsequenced_write);
+        });
+        assert_eq!(snapshot(), original);
+        assert!(pending_image_mapping_tickets(a.base, span).tickets().is_empty());
+        assert!(pending_image_mapping_tickets(b.base, span).tickets().is_empty());
+        drop(timeline);
+        unsafe { c.device.destroy_semaphore(sem, None); }
     }
 
     #[test]
@@ -17827,14 +19080,9 @@ mod export_lease_tests {
         assert_eq!(unsafe { libc::ftruncate(fd, 2 << 20) }, 0);
         assert_eq!(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) }, 0);
         let vm = VmManager::new(dev.clone(), inputs, (0x3_0000_0000, 0x800_0000_0000)).unwrap();
-        let data = [
-            (0x4c7f642a0u64, 0, "000080bf610b363f00000000000080bf0000803f00000000333337bf610b363f00000000333337bf0000803f00000000333337bf610b363f00000000000080bf0000803f00000000"),
-            (0x4c7f642f0, 0, "000000000000000000000000000000000000000000000000"),
-            (0x30ec7ff90, 0x10000, "0000803f000000000000000000000000"),
-        ];
         vm.mapped(0x4c7f60000, 0x10000, Some((Section(0), 0)), || TicketSet::EMPTY);
         vm.mapped(0x30ec70000, 0x10000, Some((Section(0), 0x10000)), || TicketSet::EMPTY);
-        for (va, off, hex) in data {
+        for ((va, off), hex) in [(0x4c7f642a0u64, 0), (0x4c7f642f0, 0), (0x30ec7ff90, 0x10000)].into_iter().zip(DES8917_INPUTS) {
             let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i+2], 16).unwrap()).collect();
             assert_eq!(unsafe { libc::pwrite(fd, bytes.as_ptr().cast(), bytes.len(), (off + (va & 0xffff)) as i64) }, bytes.len() as isize);
         }
@@ -18423,7 +19671,7 @@ mod export_lease_tests {
         }
         let surface = Surface { base: 0x8200_0000, format: hal::Format::D32_SFLOAT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [Some(PlaneTiling { sw: 24, elem_log2: 2 }), None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
         let depth_key = with(|im| im.surface_image(&surface)).unwrap();
-        let request = NativeDepthRequest { depth_base: surface.base, depth_span: 0x0100_0000, stencil_base: 0, stencil_span: 0 };
+        let request = NativeDepthRequest { depth_base: surface.base, depth_span: 0x0100_0000, stencil_base: 0, stencil_span: 0, read_only: false };
         let lease = unsafe { export_draw_targets_why(&[], &[], &[], Some(request), None) }.unwrap();
         assert!(lease.colors.is_empty());
         let depth = lease.depth.as_ref().unwrap();
@@ -18446,7 +19694,7 @@ mod export_lease_tests {
             let stencil_base = if has_stencil(format) { base + 0x0100_0000 } else { 0 };
             let surface = Surface { base, format, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base, planes: [Some(PlaneTiling { sw: 0, elem_log2: if format == hal::Format::D16_UNORM { 1 } else { 2 } }), (stencil_base != 0).then_some(PlaneTiling { sw: 0, elem_log2: 0 })], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
             with(|im| im.surface_image(&surface)).unwrap();
-            let request = NativeDepthRequest { depth_base: base, depth_span: 0x0100_0000, stencil_base, stencil_span: if stencil_base != 0 { 0x0040_0000 } else { 0 } };
+            let request = NativeDepthRequest { depth_base: base, depth_span: 0x0100_0000, stencil_base, stencil_span: if stencil_base != 0 { 0x0040_0000 } else { 0 }, read_only: false };
             if stencil_base != 0 {
                 let alias = make_native_sample_fixture(stencil_base + crate::mem::PAGE, 169, 9, 8, 1, 9);
                 let sample = prepare_native_sample(&alias, None).unwrap();
@@ -18849,6 +20097,8 @@ mod export_lease_tests {
         assert_eq!(lease.sampled_backings.len(), 1);
         assert_eq!(lease.sampled_backings[0].id, sample.id);
         unsafe { lease.cancel() }.unwrap();
+        // Translated's dry lookup here is not action-free (it would create the view), so the
+        // pending clear on the overlapping array still refuses (R2 09:13).
         with(|im| { merge_clear(&mut im.pending_clears, array_key, 0x1234, Some(0), 0); });
         assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
         with(|im| { im.pending_clears.remove(&array_key); });
@@ -18910,9 +20160,17 @@ mod export_lease_tests {
         assert_eq!(with(|im| im.dry_sample_lookup(&sample_tex, 0, None)).err(), Some("dry lookup needs fast clear"));
         assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample pending clear"));
         with(|im| { im.pending_clears.remove(&sample_key); });
+        // R2 09:13: a fast clear pending on the unsequenced sibling does not change translated's
+        // action-free exact hit of the sample, so native admits it, holding the sibling reserved
+        // until the lease ends; the clear stays pending and neither image changes.
         with(|im| { merge_clear(&mut im.pending_clears, array_key, 0x1234, Some(0), 0); });
-        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
-        with(|im| { im.pending_clears.remove(&array_key); });
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
+        assert!(lease::key_reserved(&array_key) && lease::key_reserved(&sample_key));
+        unsafe { lease.cancel() }.unwrap();
+        assert!(!lease::key_reserved(&array_key));
+        with(|im| { assert!(im.pending_clears.contains_key(&array_key)); im.pending_clears.remove(&array_key); });
+        assert_eq!(with(|im| im.diagnostic_read(array_key, 0, 0, false, false)).unwrap().1, sibling_before);
+        assert_eq!(with(|im| im.diagnostic_read(sample_key, 0, 0, false, false)).unwrap().1, sample_before);
         // A token from a repairing lookup cannot qualify the new route, even
         // if the same allocation is a pure hit by the time it is exported.
         let mut repaired = prepare_native_sample(&sample_tex, None).unwrap();
@@ -19047,8 +20305,13 @@ mod export_lease_tests {
         unsafe { lease.cancel() }.unwrap();
         assert_eq!(read_sibling(), sibling_before);
         assert_eq!(with(|im| im.diagnostic_read(key, 0, 0, false, false)).unwrap().1, before);
+        // A pending fast clear on the sibling leaves translated's exact dry hit unchanged: admitted,
+        // with the sibling reserved for the lease (R2 09:13).
         with(|im| { merge_clear(&mut im.pending_clears, sibling_key, 0x1234, Some(0), 0); });
-        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
+        let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
+        assert!(lease::key_reserved(&sibling_key));
+        unsafe { lease.cancel() }.unwrap();
+        assert_eq!(read_sibling(), sibling_before);
         with(|im| { im.pending_clears.remove(&sibling_key); });
     }
 
@@ -19406,8 +20669,14 @@ mod export_lease_tests {
     fn storage_origin_rgba16f_colour_backing() {
         crate::mem::reserve_guest_range().unwrap();
         prepare();
-        let base = crate::mem::GUEST_BASE + 0x0100_0000;
-        let mut t = Tsharp::decode(&[0x038b3b00, 0xc4700000, 0x00b3c13f, 0x91b00fac, 0, 0x00700000, 0, 0]);
+        for (offset, width, height) in [(0x0100_0000, 1280, 720), (0x0500_0000, 2560, 1440)] {
+            storage_origin_rgba16f_colour_backing_for(crate::mem::GUEST_BASE + offset, width, height);
+        }
+    }
+
+    fn storage_origin_rgba16f_colour_backing_for(base: u64, width: u32, height: u32) {
+        let mut t = Tsharp::decode(&[0x038b3b00, 0xc4700000, ((width - 1) >> 2) | ((height - 1) << 14),
+            0x91b00fac, 0, 0x00700000, 0, 0]);
         t.base = base;
         let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
@@ -19436,16 +20705,29 @@ mod export_lease_tests {
         assert_eq!(lease.backing.colour_layout, super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x0106c000, fdcc_control: None });
         assert_eq!(lease.backing.modifier(), None);
         assert_eq!(lease.backing.colour_attrib3(), Some(0x0106c000));
-        assert_eq!(lease.backing.size, 7_864_320);
+        let expected_size = u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(64)) * 65536;
+        assert_eq!(lease.backing.size, expected_size);
+        eprintln!("storage-origin optimal colour {width}x{height}: {} bytes", lease.backing.size);
         assert_eq!((lease.backing.offset, lease.backing.row_pitch, lease.backing.array_pitch), (0, 0, 0));
         unsafe { lease.cancel() }.unwrap();
         let (selected, raw) = with(|im| im.diagnostic_read(key, 0, 0, true, false)).unwrap();
         assert_eq!(selected, key);
-        assert_eq!(raw.len(), 1280 * 720 * 8);
+        assert_eq!(raw.len(), width as usize * height as usize * 8);
         assert!(raw.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 0, 0, 0, 0, 0]));
+        // Guest DCC metadata claimed and settled on this image (ecc46252): neither path writes
+        // the guest metadata when drawing into the optimal backing, so the same backing is
+        // admitted. Metadata unknown to native DCC tracking still refuses.
         let dcc = Surface { meta: base + span, ..surface };
         with(|im| im.target(&dcc)).unwrap();
+        let settled = with(|im| native_storage_origin_meta_settled(im, &im.map[&key]));
+        if settled {
+            let lease = unsafe { export_draw_why(base, span, &[]) }.unwrap();
+            assert_eq!(lease.backing.colour_layout, super::super::vk::image_export::ColourLayout::Optimal { attrib3: 0x0106c000, fdcc_control: None });
+            unsafe { lease.cancel() }.unwrap();
+        }
+        with(|im| { im.native_dcc_unknown.insert(base + span); });
         assert_eq!(unsafe { export_draw_why(base, span, &[]) }.err(), Some("target optimal ownership or class"));
+        with(|im| { im.native_dcc_unknown.remove(&(base + span)); });
     }
 
     #[test]
@@ -20212,6 +21494,126 @@ mod export_lease_tests {
     }
 
     #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU, DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn detached_attachment_group_reserves_every_target() {
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        let first = Surface { base: 0x8000_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let second = Surface { base: 0x8200_0000, ..first };
+        let other = Surface { base: 0x8400_0000, ..first };
+        let (a, b) = with(|im| (im.target(&first).unwrap().key, im.target(&second).unwrap().key));
+        let span = 0x0100_0000;
+        let targets = [(first.base, span), (second.base, span)];
+        let group = unsafe { export_draw_targets_why(&targets, &[], &[], None, None) }.unwrap();
+        assert_eq!(group.guest_ranges().unwrap().planes, targets);
+        let group = unsafe { group.detach().ok().unwrap() };
+        assert!(IMAGES.try_lock().is_some());
+        assert!(!super::super::vk::image_export::active());
+        assert!(native_image_ranges_conflict(&[(first.base + span - crate::mem::PAGE, crate::mem::PAGE)]));
+        assert!(native_image_ranges_conflict(&[(second.base + span - crate::mem::PAGE, crate::mem::PAGE)]));
+        assert!(!native_image_ranges_conflict(&[(other.base, span)]));
+        let unknown_key = ImageKey { base: other.base, format: hal::Format::UNDEFINED, ..a };
+        assert!(key_span_bound(&unknown_key, None).is_none());
+        assert!(key_range_reserved(&unknown_key, 0), "unknown range must defer");
+        assert!(!key_range_reserved_for(&unknown_key, 0, false), "unrelated unknown range alone does not prove a fatal conflict");
+        assert!(try_image_recording_permit(None).is_none());
+        let other_target = with(|im| im.target(&other)).unwrap();
+        flush_uploads();
+        let mut exec = super::super::exec::Exec::new("detached-group-disjoint").unwrap();
+        exec.record_queued_handoff_test_clear(other_target.image, other_target.format);
+        exec.submit_for("detached group disjoint write");
+        exec.wait_own();
+        let ready = group.ready.0.try_clone().unwrap();
+        let point = group.ready.1;
+        std::thread::spawn(move || group.native_wrote(ready, point)).join().unwrap().unwrap();
+        assert!(!native_image_ranges_conflict(&targets));
+        with(|im| {
+            assert!(im.map[&a].gpu_written && im.map[&b].gpu_written);
+            assert!(im.map.contains_key(&other_target.key));
+        });
+        let group = unsafe { export_draw_targets_why(&targets, &[], &[], None, None).unwrap().detach().ok().unwrap() };
+        std::thread::spawn(move || unsafe { group.cancel() }).join().unwrap().unwrap();
+        assert!(!native_image_ranges_conflict(&targets));
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    #[ignore = "stock-only gfx1151 RADV GPU, DS_IMAGE_EXPORT=1; run under GPU lock"]
+    fn queued_group_handback_reuses_completion_timeline() {
+        use ash::vk;
+        use std::os::fd::{FromRawFd, OwnedFd};
+        crate::mem::reserve_guest_range().unwrap();
+        prepare();
+        let c = super::super::vk::ctx();
+        let a = Surface { base: crate::mem::GUEST_BASE + 0x0100_0000, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
+        let b = Surface { base: a.base + 0x0200_0000, ..a };
+        let span = 0x0100_0000;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        for base in [a.base, b.base] {
+            crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "queued handback mapping ticket fixture").unwrap();
+        }
+        with(|im| { im.target(&a).unwrap(); im.target(&b).unwrap(); });
+        flush_uploads();
+        let ticket_a = gpu_backend::Ticket { queue: gpu_backend::QueueId(10), seq: 1 };
+        let ticket_b = gpu_backend::Ticket { queue: gpu_backend::QueueId(10), seq: 2 };
+        let mapping = crate::mem::mapping_read();
+        let mut group_a = unsafe { export_draw_targets_why(&[(a.base, span)], &[], &[], None, None).unwrap() };
+        assert!(group_a.register_mapping_ticket(&mapping, ticket_a));
+        let group_a = unsafe { group_a.detach().ok().unwrap() };
+        let mut group_b = unsafe { export_draw_targets_why(&[(b.base, span)], &[], &[], None, None).unwrap() };
+        assert!(group_b.register_mapping_ticket(&mapping, ticket_b));
+        let group_b = unsafe { group_b.detach().ok().unwrap() };
+        drop(mapping);
+        assert_eq!(pending_image_mapping_tickets(a.base, span).tickets(), &[ticket_a]);
+        assert_eq!(pending_image_mapping_tickets(b.base, span).tickets(), &[ticket_b]);
+        // One stable timeline stands in for a native queue's syncobj. Both
+        // handbacks are queued before either point signals, with no native GPU
+        // submission in this stock-only transfer/retirement fixture.
+        let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let mut external = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+        let sem = unsafe { c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind).push_next(&mut external), None) }.unwrap();
+        let ext = ash::khr::external_semaphore_fd::Device::new(&c.instance, &c.device);
+        let fd = unsafe { OwnedFd::from_raw_fd(ext.get_semaphore_fd(&vk::SemaphoreGetFdInfoKHR::default().semaphore(sem).handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)).unwrap()) };
+        let timeline = super::super::vk::image_export::NativeCompletionTimeline::import(c, fd).unwrap();
+        let pending_a = group_a.queue_handback(&timeline, 1).unwrap();
+        let pending_b = group_b.queue_handback(&timeline, 2).unwrap();
+        // The returned receipt owns a reference to the imported semaphore.
+        drop(timeline);
+        assert!(!pending_a.ready().unwrap() && !pending_b.ready().unwrap());
+        assert!(IMAGES.try_lock().is_some());
+        assert!(native_image_ranges_conflict(&[(a.base, span)]));
+        assert!(native_image_ranges_conflict(&[(b.base, span)]));
+        let mut pending_a = Some(pending_a);
+        let waits_before = crate::mem::image_mapping_wait_counts()[0];
+        let mut writer = crate::mem::lock_image_mapping_write_with(&[(a.base, span)], |ticket, _remaining| {
+            assert_eq!(ticket, ticket_a);
+            assert!(crate::mem::MEM.try_lock().is_some(), "mapping wait must release MEM");
+            unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(1)) }.unwrap();
+            let receipt = pending_a.take().unwrap();
+            std::thread::spawn(move || receipt.finish()).join().unwrap().unwrap();
+            gpu_backend::WaitResult::Complete
+        });
+        assert!(pending_a.is_none());
+        assert!(crate::mem::image_mapping_wait_counts()[0] > waits_before);
+        assert!(pending_image_mapping_tickets(a.base, span).tickets().is_empty());
+        // The write is performed only after the waiter reacquires MEM and
+        // observes the completed image handback. B remains pending.
+        writer.unmap_range(a.base, a.base + crate::mem::PAGE);
+        drop(writer);
+        assert!(!native_image_ranges_conflict(&[(a.base, span)]));
+        assert!(native_image_ranges_conflict(&[(b.base, span)]));
+        assert!(pending_image_mapping_tickets(a.base, span).tickets().is_empty());
+        assert_eq!(pending_image_mapping_tickets(b.base, span).tickets(), &[ticket_b]);
+        assert!(!pending_b.ready().unwrap());
+        unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(sem).value(2)) }.unwrap();
+        std::thread::spawn(move || pending_b.finish()).join().unwrap().unwrap();
+        assert!(!native_image_ranges_conflict(&[(b.base, span)]));
+        assert!(pending_image_mapping_tickets(b.base, span).tickets().is_empty());
+        unsafe { c.device.destroy_semaphore(sem, None); }
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
     #[ignore = "requires RADV GPU and DS_IMAGE_EXPORT=1; run under GPU lock"]
     fn queued_release_does_not_wait_for_gpu_completion() {
         use ash::vk;
@@ -20524,6 +21926,12 @@ mod export_lease_tests {
             assert_eq!(im.map[&key].mem.export_handle(), ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
         });
         let before = with(|im| im.map[&key].write_gen);
+        let dry = prepare_native_storage_dry(&tex, None, false).unwrap();
+        assert_eq!(dry.image_use().generation, before);
+        assert_eq!(with(|im| im.map[&key].write_gen), before);
+        with(|im| merge_clear(&mut im.pending_clears, key, 0x1234, Some(0), 0));
+        assert_eq!(prepare_native_storage_dry(&tex, None, false).err(), Some(NativeImageAdmissionError::NeedsResolve(key)));
+        with(|im| { im.pending_clears.remove(&key); });
         let requests = [prepare_native_storage(&tex).unwrap(), prepare_native_storage(&tex).unwrap()];
         assert!(unsafe { export_compute_storage(&[]) }.is_none());
         let lease = unsafe { export_compute_storage(&requests) }.unwrap();
@@ -20840,6 +22248,8 @@ mod export_lease_tests {
             let (region, generation) = request.0.source.unwrap();
             assert_eq!(with(|im| im.map[&key].native_source_gen), Some((region, generation)));
             assert!(!with(|im| im.map[&key].gpu_written));
+            let dry = prepare_native_storage_dry(&tex, None, false).unwrap();
+            assert_eq!(dry.image_use().source, Some((region, generation)));
             let lease = unsafe { export_compute_storage(std::slice::from_ref(&request)) };
             if lease.is_none() {
                 eprintln!("initial storage attempt {attempt}: token {generation}, settled {:?}", super::super::track::settled_gen(region));

@@ -26,12 +26,14 @@ struct PairVerification {
 
 impl PairVerification {
     fn needs_verification(self, required: u32, every: u64, same_draw: bool) -> bool {
-        self.clean < required || (!same_draw && every != 0 && self.since_sample >= every)
+        self.clean < required || (!same_draw && super::super::verify_sampling::due(self.since_sample, every))
     }
 
-    fn record_replacement(&mut self) {
+    fn record_replacement(&mut self, same_draw: bool) {
         self.replaced += 1;
-        self.since_sample += 1;
+        if !same_draw {
+            self.since_sample = self.since_sample.saturating_add(1);
+        }
     }
 
     fn record_match(&mut self) {
@@ -197,7 +199,7 @@ fn normalize_direct_buffers(stage: &StageIn, order: &[usize], min_records: u32) 
     }).collect()
 }
 
-fn direct_buffer_class(stage: &StageIn, slots: usize, min_records: u32) -> Result<Vec<[u32; 4]>, String> {
+pub(super) fn direct_buffer_class(stage: &StageIn, slots: usize, min_records: u32) -> Result<Vec<[u32; 4]>, String> {
     normalize_direct_buffers(stage, &direct_plan(stage, slots)?, min_records)
 }
 
@@ -233,7 +235,7 @@ fn supported_primitive(d: &DrawIn) -> bool {
     matches!((d.count, primitive), (6, 4) | (4, 6))
 }
 
-fn program_class(d: &DrawIn) -> bool {
+pub(super) fn program_class(d: &DrawIn) -> bool {
     target_dimensions(d).is_some() && !d.depth && d.index.is_none() && d.instances == 1
         && d.es.color_only && d.ps.color_only && supported_primitive(d)
         && supported_launch_mode(d.es.launch.rsrc1, true) && d.es.launch.rsrc2 == 0x0003_0010
@@ -290,7 +292,7 @@ fn check_program_state(key: &CodePair, state: &State) -> Result<(), String> {
 
 type PhysicalRead = (u64, ::platform::sections::Sec, u64, u64);
 
-fn physical_read_alias(physical: &[PhysicalRead], region_start: u64,
+pub(super) fn physical_read_alias(physical: &[PhysicalRead], region_start: u64,
     runs: Option<Vec<(::platform::sections::Sec, u64, u64)>>) -> Result<bool, String> {
     let Some(runs) = runs else { return Ok(false) };
     for (section, offset, len) in runs {
@@ -531,10 +533,10 @@ fn verify_every() -> u32 {
     *K.get_or_init(|| std::env::var("DS_NATIVE_GFX_VERIFY_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1))
 }
 
-/// Optional periodic re-verification after the initial exact-pair certificate.
+/// Stage override for periodic comparisons after the initial certificate.
 fn reverify_every() -> u64 {
     static EVERY: OnceLock<u64> = OnceLock::new();
-    *EVERY.get_or_init(|| std::env::var("DS_NATIVE_GFX_REVERIFY_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    *EVERY.get_or_init(|| std::env::var("DS_NATIVE_GFX_REVERIFY_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or_else(super::super::verify_sampling::interval))
 }
 
 pub(super) fn program_cert_enabled() -> bool {
@@ -612,8 +614,8 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     };
     let mut precondition_ns = 0u64;
     let first_check = program_cert.then(Instant::now);
-    if program_cert && (!program_cert_candidate(d) || !replacement || verify_n() != 1 || reverify_every() != 8 || !verify_fill()) {
-        return Err("GFX12 program certification requires first and 1-in-8 sampled verification".into());
+    if program_cert && (!program_cert_candidate(d) || !replacement || verify_n() != 1 || !verify_fill()) {
+        return Err("GFX12 program certification requires an initial filled comparison".into());
     }
     if program_cert {
         // FE2 scatters ordinary writes to guest pages at batch completion.
@@ -875,7 +877,7 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         if let Some(pair) = pair.filter(|_| reverify_every() != 0) {
             let mut pairs = CLEAN_PAIRS.lock();
             let state = pairs.get_or_insert_with(Default::default).entry(pair).or_default();
-            state.record_replacement();
+            state.record_replacement(expected_backing.is_some());
         }
         return Ok(format!("auto {}x1, target 0 {base:#x}, {identity}", d.count));
     };
@@ -978,32 +980,29 @@ mod tests {
             samplers: Vec::new(),
             images: Vec::new(),
             color_only: true,
+            host_images: false,
+            writable: Vec::new(),
+            globals: Vec::new(),
         }
     }
 
     #[test]
-    fn sampled_verification_repeats_after_eight_successful_replacements() {
+    fn sampled_verification_counts_candidates_and_excludes_replay() {
         let mut state = PairVerification::default();
-        assert!(state.needs_verification(1, 8, false));
-        assert!(state.needs_verification(1, 8, true));
+        assert!(state.needs_verification(1, 0, false));
         state.record_match();
-        for _ in 0..8 {
-            assert!(!state.needs_verification(1, 8, false));
-            state.record_replacement();
+        state.record_replacement(true);
+        for _ in 0..63 {
+            assert!(!state.needs_verification(1, 64, false));
+            state.record_replacement(false);
         }
-        assert!(state.needs_verification(1, 8, false));
-        assert!(!state.needs_verification(1, 8, true));
+        assert!(state.needs_verification(1, 64, false));
+        assert!(!state.needs_verification(1, 64, true));
         assert!(!state.needs_verification(1, 0, false));
-        // Failure leaves the sample due, even when more draws complete.
-        state.record_replacement();
-        assert!(state.needs_verification(1, 8, false));
-        // A successful comparison consumes the sample even without a real replay.
         state.record_match();
-        assert_eq!(state.replaced, 9);
-        assert!(!state.needs_verification(1, 8, false));
-        state.record_replacement();
-        for _ in 1..8 { state.record_replacement(); }
-        assert!(state.needs_verification(1, 8, false));
+        assert!(!state.needs_verification(1, 64, false));
+        assert!(state.needs_verification(1, 1, false));
+        assert!(!state.needs_verification(1, 1, true));
     }
 
     #[test]
@@ -1102,7 +1101,8 @@ mod tests {
         let dims = (63 << 14) | 36;
         let mut draw = DrawIn { regs: vec![], es: stage(GraphicsStage::Primitive), ps: stage(GraphicsStage::Pixel),
             targets: vec![(0, 0x0004_0730, dims, 0x300000000, 0)], depth: false,
-            count: 6, instances: 1, index: None, colour_target: None };
+            count: 6, instances: 1, index: None, colour_target: None,
+            depth_target: None, dcc_meta: 0, meta_idle: true, samples: Vec::new(), sample_slots: Vec::new(), storage: Vec::new(), storage_slots: Vec::new(), depth_clear: None, queued: None };
         assert_eq!(target_dimensions(&draw), Some((64, 37)));
         draw.targets[0].2 = (62 << 14) | 36;
         assert!(target_dimensions(&draw).is_none());
@@ -1213,7 +1213,8 @@ mod tests {
         assert!(preallocated_state(&regs, target, &es, &too_large_ps, 280, 412, 6).is_err());
         let canonical = preallocated_state(&regs, target, &es, &ps, 280, 412, 6).unwrap();
         let draw = DrawIn { regs, es: stage(GraphicsStage::Primitive), ps: stage(GraphicsStage::Pixel),
-            targets: vec![(0, 0x0004_0730, 0, 0x3825_e0000, 0)], depth: false, count: 6, instances: 1, index: None, colour_target: None };
+            targets: vec![(0, 0x0004_0730, 0, 0x3825_e0000, 0)], depth: false, count: 6, instances: 1, index: None, colour_target: None,
+            depth_target: None, dcc_meta: 0, meta_idle: true, samples: Vec::new(), sample_slots: Vec::new(), storage: Vec::new(), storage_slots: Vec::new(), depth_clear: None, queued: None };
         let mut key = CodePair::new(&draw, false);
         key.regs = canonical.regs.iter().map(|(&a, &v)| (a, v)).collect();
         let mut actual = canonical;
@@ -1241,6 +1242,15 @@ mod tests {
             instances: 1,
             index: None,
             colour_target: None,
+            depth_target: None,
+            dcc_meta: 0,
+            meta_idle: true,
+            samples: Vec::new(),
+            sample_slots: Vec::new(),
+            storage: Vec::new(),
+            storage_slots: Vec::new(),
+            depth_clear: None,
+            queued: None,
         };
         let key = CodePair::new(&draw, false);
         assert!(key == CodePair::new(&draw, false));

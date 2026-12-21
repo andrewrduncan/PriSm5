@@ -199,6 +199,25 @@ fn put_reg(v: &mut Vec<u32>, space: Space, cap: usize, i: usize, val: u32) {
     note_high(space, i);
 }
 
+/// The register state a draw is admitted from: the live command processor (`Cp`), or a
+/// recorded state (a work list's node, for Composite's graphics pieces, R2 05:38Z). Built on
+/// every platform: the translated colour, depth and scissor readers take it too.
+pub trait GfxRegs {
+    fn reg(&self, space: Space, index: u32) -> u32;
+    /// The registers of `space` up to the highest index written (every later one is zero),
+    /// at most `cap`.
+    fn regs_written(&self, space: Space, cap: usize) -> &[u32];
+}
+
+impl GfxRegs for Cp {
+    fn reg(&self, space: Space, index: u32) -> u32 {
+        Cp::reg(self, space, index)
+    }
+    fn regs_written(&self, space: Space, cap: usize) -> &[u32] {
+        Cp::regs_written(self, space, cap)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Space {
     Ctx,
@@ -7290,6 +7309,17 @@ impl Cp {
 
     pub fn num_instances(&self) -> u32 {
         self.num_instances
+    }
+
+    /// The registers of `space` up to the highest index any command processor has written
+    /// (every later one is zero), at most `cap`.
+    pub(crate) fn regs_written(&self, space: Space, cap: usize) -> &[u32] {
+        let v = match space {
+            Space::Ctx => &self.regs.ctx,
+            Space::Sh => &self.regs.sh,
+            Space::Uc => &self.regs.uc,
+        };
+        &v[..high(space, cap).min(v.len())]
     }
 
     pub fn reg(&self, space: Space, index: u32) -> u32 {
