@@ -6133,6 +6133,29 @@ fn native_overlap_needs_dry(sample: &Image, other: &Image) -> bool {
         || (sample.write_gen == 0 && other.write_gen == 0)
 }
 
+/// Report the sibling that actually failed the overlap proof. Group equally
+/// shaped resources even when their guest addresses move between frames.
+#[cfg(target_os = "linux")]
+fn note_sample_overlap_refusal(sample: &Image, span: u64, other: &Image, reason: &'static str) {
+    static CENSUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static COUNTS: Mutex<Option<HashMap<(ImageKey, ImageKey, &'static str), u64>>> = Mutex::new(None);
+    let census = *CENSUS.get_or_init(|| std::env::var_os("DS_NATIVE_GFX_OVERLAP_CENSUS").is_some_and(|value| value == "1"));
+    let shape = (ImageKey { base: 0, ..sample.key }, ImageKey { base: 0, ..other.key }, reason);
+    let count = {
+        let mut guard = COUNTS.lock();
+        let counts = guard.get_or_insert_with(HashMap::default);
+        if counts.len() >= 32 && !counts.contains_key(&shape) { return; }
+        let count = counts.entry(shape).or_default();
+        *count += 1;
+        *count
+    };
+    if count == 1 || census && count.is_power_of_two() {
+        let flip = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        crate::info!("image export: sample overlap refused: sample {:?} span {span:#x} generation {} unsequenced {}; other {:?} span {:#x} generation {} unsequenced {}; {count}x at flip {flip} ({reason})",
+            sample.key, sample.write_gen, sample.unsequenced_write, other.key, other.native_overlap_span(), other.write_gen, other.unsequenced_write);
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn native_overlap(a: u64, n: u64, b: u64, m: u64) -> bool {
     a < b.saturating_add(m) && b < a.saturating_add(n)
@@ -7492,18 +7515,28 @@ fn collect_native_draw_images(
                 && i.mem.memory != ash::vk::DeviceMemory::null() && tex.mem.memory != i.mem.memory
                 && !super::exec::image_fixes_pending(&[i.key])
                 && i.key.base.checked_add(i.native_overlap_span()).is_some_and(|end| !crate::mem::repaged_since(i.key.base, end, sample.repage));
-            if sample.depth.is_some() || sample.source.is_some() || !same_lookup
-                || im.map.values().any(|i| i.key != sample.key && overlaps(i.key.base, i.native_overlap_span())
-                    && (im.refreshing.contains_key(&i.key) || im.pending_clears.contains_key(&i.key)
-                        || i.gpu_written && !native_overlap_ordered(tex, i) && !equivalent_hit(i))) {
-                // Each distinct (sample, other) shape once, up to 32: the steady-state pairs
-                // differ from the first ones at startup.
-                static SEEN: parking_lot::Mutex<Vec<(hal::Format, u32, u32, hal::Format, u32, u32, u32)>> = parking_lot::Mutex::new(Vec::new());
-                let shape = (sample.key.format, sample.key.width, sample.key.height, other.key.format, other.key.width, other.key.height, other.key.layers);
-                let new_shape = { let mut g = SEEN.lock(); let n = !g.contains(&shape) && g.len() < 32; if n { g.push(shape); } n };
-                if new_shape {
-                    crate::info!("image export: sample overlap refused: sample {:?} span {:#x} generation {} unsequenced {}; other {:?} span {:#x} generation {} unsequenced {}", sample.key, sample_span, tex.write_gen, tex.unsequenced_write, other.key, other.native_overlap_span(), other.write_gen, other.unsequenced_write);
-                }
+            let refusal = if sample.depth.is_some() {
+                Some((other, "depth sample overlap"))
+            } else if sample.source.is_some() {
+                Some((other, "CPU-sourced sample overlap"))
+            } else if !same_lookup {
+                Some((other, "translated lookup selects another image"))
+            } else {
+                im.map.values().find_map(|image| {
+                    if image.key == sample.key || !overlaps(image.key.base, image.native_overlap_span()) { return None; }
+                    let why = if im.refreshing.contains_key(&image.key) {
+                        "overlapping image refresh pending"
+                    } else if im.pending_clears.contains_key(&image.key) {
+                        "overlapping image fast clear pending"
+                    } else if image.gpu_written && !native_overlap_ordered(tex, image) && !equivalent_hit(image) {
+                        if is_depth(image.key.format) { "overlapping depth image lacks ordered proof" }
+                        else { "overlapping image lacks ordered or translated-equivalent proof" }
+                    } else { return None; };
+                    Some((image, why))
+                })
+            };
+            if let Some((blocker, reason)) = refusal {
+                note_sample_overlap_refusal(tex, sample_span, blocker, reason);
                 if needs_dry {
                     if let Err(reason) = pure_hit { return Err(reason); }
                 }
