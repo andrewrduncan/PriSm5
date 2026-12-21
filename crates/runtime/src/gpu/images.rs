@@ -5777,6 +5777,14 @@ pub(crate) fn try_image_recording_permit(ranges: Option<&[(u64, u64)]>) -> Optio
     Some(ImageRecordingPermit(lease::RecordingPermit::new(ranges)?))
 }
 
+/// Mapping writers query this under their mapping lock, then defer retirement
+/// or wait outside it and recheck. The ticket is the image-completion worker's
+/// receipt, not a raw writer or native dispatch completion point.
+#[cfg(target_os = "linux")]
+pub(crate) fn pending_image_mapping_tickets(base: u64, size: u64) -> gpu_backend::TicketSet {
+    lease::pending_mapping_tickets(base, size)
+}
+
 /// Actual OPAQUE_FD depth backing. The depth plane starts at the allocation base. A stencil
 /// offset, when present, comes from two actual same-image RADV view descriptor addresses.
 /// The native importer must also verify the BO's Z_X/plain depth metadata before submission.
@@ -6181,6 +6189,7 @@ pub struct DrawTargetsData {
     pending_release: Option<super::vk::image_export::PendingRelease>,
     ranges: Vec<super::vk::image_export::ExternalRange>,
     reservation: Option<lease::Reservation>,
+    mapping_registration: Option<lease::MappingRegistration>,
     repage: u64,
     finished: bool,
 }
@@ -6510,7 +6519,8 @@ pub unsafe fn export_draw_exact_why(target: PreparedNativeColourTarget, samples:
 
 #[cfg(target_os = "linux")]
 fn single_colour_export(mut group: DrawTargetsExport) -> Export {
-    let DrawTargetsData { mut colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, depth, storage, sampled, depth_lease, pending_release, ranges, reservation, repage, finished } = group.data.take().unwrap();
+    let DrawTargetsData { mut colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, depth, storage, sampled, depth_lease, pending_release, ranges, reservation, mapping_registration, repage, finished } = group.data.take().unwrap();
+    debug_assert!(mapping_registration.is_none());
     let cache = group.cache.take().unwrap();
     let NativeColourExport { backing, vk_format, extent, mips, layers, generation, key, span, complete_span, dcc } = colors.pop().unwrap();
     Export { data: DrawLease { backing, vk_format, extent, mips, layers, generation, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, dcc_meta: dcc.map(|dcc| dcc.meta.base), dcc_span: dcc.map_or(4, |dcc| dcc.meta.span), pending_release, ranges, reservation, guarded: true, complete_color_span: complete_span, key, span, repage, finished }, cache }
@@ -7011,7 +7021,7 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             crate::info!("image export: translated pure sample hit beside overlap: total {total}, sample {key:?}, other {other:?}");
         }
     }
-    Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, reservation: Some(reservation), repage, finished: false }), cache: Some(cache) })
+    Ok(DrawTargetsExport { data: Some(DrawTargetsData { colors, ready, sampled_backings, sampled_views, storage_backings, storage_views, storage, depth, depth_lease, sampled, pending_release, ranges, reservation: Some(reservation), mapping_registration: None, repage, finished: false }), cache: Some(cache) })
 }
 
 #[cfg(target_os = "linux")]
@@ -7222,6 +7232,29 @@ impl DrawTargetsExport {
         self.data.as_ref()?.guest_ranges()
     }
 
+    /// Publish the image completion ticket before releasing mapping exclusion.
+    /// All plane and metadata spans must be complete and mapped under the
+    /// supplied live guard. The registration survives reservation removal
+    /// until cache handback is finished. No production detach caller yet.
+    pub(crate) fn register_mapping_ticket(&mut self, mapping: &crate::mem::MappingRead, ticket: gpu_backend::Ticket) -> bool {
+        let Some(data) = self.data.as_mut() else { return false; };
+        if data.mapping_registration.is_some() { return false; }
+        let Some(ranges) = data.guest_ranges() else { return false; };
+        let mapped = |base: u64, size: u64| {
+            let Some(end) = base.checked_add(size) else { return false; };
+            let mut at = base;
+            while at < end {
+                let Some(vma) = mapping.find(at).filter(|vma| vma.kind != crate::mem::VmaKind::Reserved) else { return false; };
+                at = vma.end();
+            }
+            size != 0
+        };
+        if !ranges.planes.iter().all(|&(base, size)| mapped(base, size))
+            || !ranges.metadata.iter().all(|&(base, size)| size.is_some_and(|size| mapped(base, size))) { return false; }
+        data.mapping_registration = data.reservation.as_ref().and_then(|reservation| reservation.register_mapping(ticket));
+        data.mapping_registration.is_some()
+    }
+
     /// Test-only detach until the routing owner registers mapping tickets and
     /// serializes recorder admission as required by §15 and F23.
     /// # Safety
@@ -7355,6 +7388,7 @@ impl DrawTargetsData {
                 }
             }
         }
+        if let Some(registration) = self.mapping_registration.take() { registration.finish(); }
         self.finished = true;
         Ok(())
     }
