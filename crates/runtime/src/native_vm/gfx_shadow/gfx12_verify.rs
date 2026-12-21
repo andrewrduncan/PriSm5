@@ -83,7 +83,7 @@ impl CodePair {
 /// relocatable. Never key a certificate on the actual vertex or constant bytes.
 fn direct_buffer_class(stage: &StageIn, expected: &[(u32, u32, u32)]) -> Result<Vec<[u32; 4]>, String> {
     let buffers: Vec<_> = stage.buffers.iter().flatten().copied().collect();
-    if buffers.len() != expected.len() || stage.user.len() < expected.len() * 4 {
+    if buffers.len() != expected.len() || stage.buffers.len() != expected.len() || stage.user.len() < expected.len() * 4 {
         return Err("GFX12 program certificate descriptor count or user layout".into());
     }
     buffers.iter().zip(expected).enumerate().map(|(i, (raw, &(stride, flags, min_records)))| {
