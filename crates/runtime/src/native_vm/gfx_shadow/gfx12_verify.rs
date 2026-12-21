@@ -80,34 +80,165 @@ impl CodePair {
     }
 }
 
-/// The narrowly qualified title pair uses direct user-data V# descriptors. Keep
-/// all non-address bits, including bounds and flags; only the checked base is
-/// relocatable. Never key a certificate on the actual vertex or constant bytes.
-fn direct_buffer_class(stage: &StageIn, expected: &[(u32, u32, u32)]) -> Result<Vec<[u32; 4]>, String> {
-    let buffers: Vec<_> = stage.buffers.iter().flatten().copied().collect();
-    if buffers.len() != expected.len() || stage.buffers.len() != expected.len() || stage.user.len() < expected.len() * 4 {
+/// The current preallocated hardware ABI uses two direct user V#s in the
+/// primitive stage and one in the pixel stage. Prove the descriptors from
+/// the decoded program's provenance rather than a captured shader identity.
+/// No unbounded/global/scalar-pointer/image/scratch memory operations are
+/// admitted by this raw-buffer route. The code identity is exact here and is
+/// rechecked against mapped shader bytes immediately before submission.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DirectPlanKey {
+    words: Arc<Vec<u32>>,
+    code_base: u64,
+    rsrc1: u32,
+    rsrc2: u32,
+    wave: u8,
+    host: u8,
+    stage: u8,
+    slots: usize,
+}
+
+static DIRECT_PLANS: Mutex<Option<std::collections::HashMap<DirectPlanKey, Vec<usize>>>> = Mutex::new(None);
+
+fn direct_plan(stage: &StageIn, slots: usize) -> Result<Vec<usize>, String> {
+    let key = DirectPlanKey { words: stage.words.clone(), code_base: stage.launch.code_base,
+        rsrc1: stage.launch.rsrc1, rsrc2: stage.launch.rsrc2, wave: stage.launch.wave, host: stage.launch.host as u8, stage: stage.launch.stage as u8, slots };
+    if let Some(plan) = DIRECT_PLANS.lock().as_ref().and_then(|cache| cache.get(&key)) {
+        return Ok(plan.clone());
+    }
+    let plan = rdna::reenc::GraphicsPlan::new(&stage.words, stage.launch).map_err(|e| e.0)?;
+    let resources = plan.resources();
+    if plan.user_sgprs() as usize != slots * 4 {
+        return Err("GFX12 certificate user allocation differs from direct descriptor slots".into());
+    }
+    let order = direct_resource_order(resources, slots)?;
+    let code = rdna::decode_words(&stage.words).map_err(|e| e.0)?;
+    if !direct_memory_class(&code, resources) {
+        return Err("GFX12 certificate program has memory access outside its direct descriptors".into());
+    }
+    if code.iter().any(|inst| !inst.base_name().is_some_and(|name| fixed_float_mode_instruction(name, matches!(stage.launch.stage, GraphicsStage::Pixel)))) {
+        return Err("GFX12 certificate instruction requires a different FP mode".into());
+    }
+    let mut guard = DIRECT_PLANS.lock();
+    let cache = guard.get_or_insert_with(Default::default);
+    if cache.len() >= 1024 { cache.clear(); }
+    cache.insert(key, order.clone());
+    Ok(order)
+}
+
+fn direct_resource_order(resources: &rdna::analysis::Plan, slots: usize) -> Result<Vec<usize>, String> {
+    use rdna::analysis::{Prov, ResKind};
+    if resources.resources.len() != slots
+        || !resources.loads.is_empty() || !resources.errors.is_empty() || !resources.calls.is_empty() {
+        return Err("GFX12 certificate requires complete direct-buffer provenance".into());
+    }
+    let mut order = vec![usize::MAX; slots];
+    for (i, resource) in resources.resources.iter().enumerate() {
+        let Some(Prov::User(first)) = resource.dwords.first() else {
+            return Err("GFX12 certificate descriptor is not direct user data".into());
+        };
+        let slot = usize::from(*first) / 4;
+        if *first % 4 != 0 || slot >= slots || order[slot] != usize::MAX
+            || resource.kind != ResKind::Buffer || !resource.read || resource.written || resource.atomic
+            || resource.runtime || resource.picked || resource.open || resource.dwords.len() != 4
+            || resource.dwords.iter().enumerate().any(|(j, p)| p != &Prov::User(*first + j as u16)) {
+            return Err("GFX12 certificate descriptor provenance or use is outside the direct-buffer class".into());
+        }
+        order[slot] = i;
+    }
+    Ok(order)
+}
+
+fn direct_memory_class(code: &[rdna::Inst], resources: &rdna::analysis::Plan) -> bool {
+    use rdna::Enc;
+    !rdna::translate::writes_memory(code) && !code.iter().any(|inst| match inst.enc {
+        Enc::Mubuf => inst.w0 & (1 << 16) != 0 || !matches!(inst.buf_soffset(), 128 | rdna::OP_NULL) || !resources.inst_res.contains_key(&inst.pc),
+        Enc::Mtbuf => !matches!(inst.buf_soffset(), 128 | rdna::OP_NULL) || !resources.inst_res.contains_key(&inst.pc),
+        Enc::Smem => !inst.base_name().is_some_and(|name| name.starts_with("s_buffer_load_dword"))
+            || !resources.inst_res.contains_key(&inst.pc),
+        Enc::Flat | Enc::Global | Enc::Scratch | Enc::Mimg | Enc::Ds => true,
+        _ => false,
+    })
+}
+
+// The calibrated PS hardware mode is 0xcc rather than the guest's 0xc0:
+// both agree for f32, but differ in f16/f64 rounding. The explicit RTZ
+// packing instruction has its own rounding mode. All other half/double
+// operations and dynamic MODE writes require another hardware proof.
+fn fixed_float_mode_instruction(name: &str, pixel: bool) -> bool {
+    if matches!(name, "s_round_mode" | "s_denorm_mode" | "s_setreg_b32" | "s_setreg_imm32_b32") {
+        return false;
+    }
+    if pixel && name == "s_getreg_b32" { return false; }
+    !pixel || name == "v_cvt_pkrtz_f16_f32" || (!name.contains("f16") && !name.contains("f64") && !name.contains("bf16"))
+}
+
+/// Retain every non-address descriptor bit and the descriptor's complete
+/// bounded footprint. No vertex/constant contents or title-specific flags
+/// are part of the certificate. The complete read ranges are checked for
+/// current mappings and ownership on every actual draw.
+fn normalize_direct_buffers(stage: &StageIn, order: &[usize], min_records: u32) -> Result<Vec<[u32; 4]>, String> {
+    if stage.buffers.len() != order.len() || stage.user.len() < order.len() * 4 {
         return Err("GFX12 program certificate descriptor count or user layout".into());
     }
-    buffers.iter().zip(expected).enumerate().map(|(i, (raw, &(stride, flags, min_records)))| {
-        if raw[1] & 0xffff_0000 != stride << 16 || raw[3] != flags || raw[2] < min_records
-            || &stage.user[i * 4..i * 4 + 4] != raw.as_slice() {
-            return Err("GFX12 program certificate descriptor class or direct user data".into());
+    order.iter().enumerate().map(|(slot, &i)| {
+        let raw = stage.buffers.get(i).copied().flatten().ok_or("GFX12 certificate descriptor missing")?;
+        let v = crate::gpu::desc::Vsharp::decode(&raw);
+        // No swizzle/add-thread-ID, no unbounded range check, and no raw
+        // descriptor with a nonzero stride. Index-only checks also refuse
+        // because the instruction offset could exceed the record bounds.
+        if &stage.user[slot * 4..slot * 4 + 4] != raw.as_slice()
+            || raw[1] & 0xc000_0000 != 0 || raw[3] & 0xc000_0000 != 0 || v.add_tid
+            || !matches!((v.oob_select, v.stride), (0, 1..) | (3, 0))
+            || v.base == 0 || v.num_records < min_records || v.extent() == 0 || v.base.checked_add(v.extent()).is_none() {
+            return Err("GFX12 certificate descriptor has an unsupported or unbounded extent".into());
         }
         Ok([0, raw[1] & 0xffff_0000, raw[2], raw[3]])
     }).collect()
+}
+
+fn direct_buffer_class(stage: &StageIn, slots: usize, min_records: u32) -> Result<Vec<[u32; 4]>, String> {
+    normalize_direct_buffers(stage, &direct_plan(stage, slots)?, min_records)
 }
 
 pub(super) fn program_cert_candidate(d: &DrawIn) -> bool {
     program_cert_enabled() && program_class(d)
 }
 
+fn target_dimensions(d: &DrawIn) -> Option<(u32, u32)> {
+    let &[(0, 0x0004_0730, dims, base, 0)] = d.targets.as_slice() else { return None };
+    let width = ((dims >> 14) & 0x3fff) + 1;
+    let height = (dims & 0x3fff) + 1;
+    // Tight single-layer RGBA16F colour rows must meet the host's pitch
+    // alignment. Actual modifier, row pitch and allocation size are checked
+    // against these dimensions when the driver backing is leased.
+    (base != 0 && dims >> 28 == 0 && width % 32 == 0).then_some((width, height))
+}
+
+fn supported_launch_mode(rsrc1: u32, primitive: bool) -> bool {
+    // The lift and preallocated PM4 fix the FP mode to the currently proved
+    // rounding/denorm class. The other flags must match its DX10 clamp and
+    // ordered memory semantics. SGPR and VGPR allocations are compiler inputs,
+    // and the primitive ABI requires the vertex/component VGPR inputs.
+    let float_mode = (rsrc1 >> 12) & 0xff;
+    let component_inputs = (rsrc1 >> 29) & 3;
+    let allowed = 0x3ff | (0xff << 12) | (1 << 21) | (1 << 25)
+        | if primitive { 3 << 29 } else { 0 };
+    float_mode == 0xc0 && rsrc1 & ((1 << 21) | (1 << 25)) == (1 << 21) | (1 << 25)
+        && rsrc1 & !allowed == 0 && (!primitive || component_inputs == 3)
+}
+
+fn supported_primitive(d: &DrawIn) -> bool {
+    let primitive = d.regs.iter().find(|r| r.0 == 0x30908).map_or(0, |r| r.1 & 0x3f);
+    matches!((d.count, primitive), (6, 4) | (4, 6))
+}
+
 fn program_class(d: &DrawIn) -> bool {
-    matches!(d.targets.as_slice(), [(0, 0x0004_0730, 0x01df_c21b, _, 0)])
-        && !d.depth && d.index.is_none() && d.instances == 1 && matches!(d.count, 4 | 6)
-        && d.es.launch.rsrc1 == 0x622c_0082 && d.es.launch.rsrc2 == 0x0003_0010
-        && d.ps.launch.rsrc1 == 0x022c_0001 && d.ps.launch.rsrc2 == 8 && d.es.launch.wave == 64 && d.ps.launch.wave == 64
-        && crate::gpu::shaders::hash_words(&d.es.words) == 0xcf3e_c277_e3eb_7581
-        && crate::gpu::shaders::hash_words(&d.ps.words) == 0xf43d_4ec2_d32b_aa7d
+    target_dimensions(d).is_some() && !d.depth && d.index.is_none() && d.instances == 1
+        && d.es.color_only && d.ps.color_only && supported_primitive(d)
+        && supported_launch_mode(d.es.launch.rsrc1, true) && d.es.launch.rsrc2 == 0x0003_0010
+        && supported_launch_mode(d.ps.launch.rsrc1, false) && d.ps.launch.rsrc2 == 8
+        && d.es.launch.wave == 64 && d.ps.launch.wave == 64
 }
 
 fn program_pair(d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, optimal: bool) -> Result<CodePair, String> {
@@ -115,8 +246,9 @@ fn program_pair(d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, optimal: bool) -
         || es.attribute_ring != Some(backend_amd::program::AttributeRing { user_sgpr: 8, host_user_sgprs: 12, param_exports: 1 }) {
         return Err("GFX12 program pair outside certified shader or target class".into());
     }
-    let es_class = direct_buffer_class(&d.es, &[(12, 0x0004_a3ac, d.count), (4, 0x0003_8fac, d.count)])?;
-    let ps_class = direct_buffer_class(&d.ps, &[(16, 0x0004_dfac, 1)])?;
+    let (width, height) = target_dimensions(d).ok_or("GFX12 certificate target dimensions")?;
+    let es_class = direct_buffer_class(&d.es, 2, d.count)?;
+    let ps_class = direct_buffer_class(&d.ps, 1, 1)?;
     let mut es_user: Vec<_> = es_class.iter().flatten().copied().collect();
     let mut ring = attr_ring_descriptor(0, 0xa80000);
     ring[1] |= 16 << 16; // same one-parameter host ring layout as place()
@@ -126,7 +258,7 @@ fn program_pair(d: &DrawIn, es: &aco::Lifted, ps: &aco::Lifted, optimal: bool) -
         rsrc2: 0x0003_0018, user: es_user.clone() };
     let ps_program = Program { va: 0, rsrc1: (d.ps.launch.rsrc1 & !0x3f) | (ps.vgprs.max(1) - 1) / 4,
         rsrc2: d.ps.launch.rsrc2, user: ps_user.clone() };
-    let state = preallocated_state(&d.regs, ColorTarget { va: 0, width: 1920, height: 540, layout: ColorLayout::Linear },
+    let state = preallocated_state(&d.regs, ColorTarget { va: 0, width, height, layout: ColorLayout::Linear },
         &es_program, &ps_program, es.code.len() as u32 * 4, ps.code.len() as u32 * 4, d.count)?;
     let mut key = CodePair::new(d, false);
     key.es_buffers = es_class.into_iter().map(Some).collect();
@@ -156,19 +288,51 @@ fn check_program_state(key: &CodePair, state: &State) -> Result<(), String> {
     Ok(())
 }
 
+type PhysicalRead = (u64, ::platform::sections::Sec, u64, u64);
+
+fn physical_read_alias(physical: &[PhysicalRead], region_start: u64,
+    runs: Option<Vec<(::platform::sections::Sec, u64, u64)>>) -> Result<bool, String> {
+    let Some(runs) = runs else { return Ok(false) };
+    for (section, offset, len) in runs {
+        let end = offset.checked_add(len).ok_or("GFX12 alternate backing overflow")?;
+        if physical.iter().any(|&(start, sec, lo, hi)| start != region_start && sec == section && lo < end && offset < hi) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn readable_program_region(region: &crate::mem::Vma, end: u64) -> bool {
+    region.prot & crate::mem::PROT_GPU_READ != 0 && end <= region.end()
+}
+
 fn check_program_buffer_mappings(d: &DrawIn, target: images::PreparedNativeColourTarget, mapping: &crate::mem::MappingRead) -> Result<Vec<(u64, u64)>, String> {
     let (base, span) = target.guest_range();
     let target_end = base.checked_add(span).ok_or("GFX12 target span overflow")?;
-    let mut reads = Vec::with_capacity(3);
+    let mut reads = Vec::with_capacity(d.es.buffers.len() + d.ps.buffers.len());
+    let mut physical = Vec::with_capacity(reads.capacity());
     for raw in d.es.buffers.iter().chain(&d.ps.buffers).flatten() {
         let v = crate::gpu::desc::Vsharp::decode(raw);
         let size = v.extent();
         let end = disjoint_program_read(v.base, size, base, target_end)?;
-        if !mapping.find(v.base).is_some_and(|r| r.prot & crate::mem::PROT_GPU_READ != 0 && end <= r.end())
-            || mapping.phys_run(v.base, size).is_none() {
-            return Err("GFX12 program descriptor range is unmapped or overlaps colour target".into());
-        }
+        let region = mapping.find(v.base).filter(|r| readable_program_region(r, end))
+            .ok_or("GFX12 program descriptor range is not GPU-readable")?;
+        let runs = mapping.phys_run(v.base, size).ok_or("GFX12 program descriptor backing missing")?;
+        let [(section, offset, len)] = runs.as_slice() else { return Err("GFX12 program descriptor backing fragmented".into()) };
+        physical.push((region.start, *section, *offset, offset.checked_add(*len).ok_or("GFX12 program backing overflow")?));
         reads.push((v.base, size));
+    }
+    // The image cache and pending-writer checks use virtual ranges. Until a
+    // shared physical-alias index supplies those checks, refuse any alternative
+    // VA of the raw-read bytes. This also excludes physical target feedback.
+    // MappingRead keeps the complete scan stable through submission.
+    for region in mapping.all() {
+        if physical.iter().all(|(start, ..)| *start == region.start) { continue; }
+        // No physical section means this VMA cannot be another alias of a
+        // section-backed input. This is the contract of MappingRead::phys_run.
+        if physical_read_alias(&physical, region.start, mapping.phys_run(region.start, region.size))? {
+            return Err("GFX12 program descriptor has another physical VA alias".into());
+        }
     }
     Ok(reads)
 }
@@ -398,7 +562,8 @@ pub(super) fn prepare_colour_target(d: &mut DrawIn, surface: &images::Surface) -
     let &[(0, info, dims, _, _)] = d.targets.as_slice() else { return Ok(()) };
     let w = (dims >> 14 & 0x3fff) + 1;
     let h = (dims & 0x3fff) + 1;
-    if info != 0x0004_0730 || (w, h) != (1920, 540) { return Ok(()); }
+    if info != 0x0004_0730 || (program_cert_enabled() && !program_cert_candidate(d))
+        || (!program_cert_enabled() && (w, h) != (1920, 540)) { return Ok(()); }
     let attrib3 = d.regs.iter().find(|r| r.0 == 0x28ee0).map_or(0, |r| r.1);
     let bytes = bpp((info >> 2) & 0x1f).ok_or("colour format")?;
     let span = tiling::layout((attrib3 >> 14) & 31, bytes.trailing_zeros(), w, h, 1, false).ok_or("guest colour tiling")?.size(1);
@@ -413,9 +578,12 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     };
     let attrib3 = d.regs.iter().find(|r| r.0 == 0x28ee0).map_or(0, |r| r.1);
     let (h, w) = ((dims & 0x3fff) + 1, ((dims >> 14) & 0x3fff) + 1);
-    let primitive = d.regs.iter().find(|r| r.0 == 0x30908).map_or(0, |r| r.1 & 0x3f);
+    let program_cert = program_cert_candidate(d);
+    if program_cert_enabled() && !program_cert { return Err("GFX12 draw is outside the structural certificate class".into()); }
+    let primitive_supported = supported_primitive(d);
     if m.dev.info.device_id != 0x7550 || d.index.is_some() || d.instances != 1 || d.depth
-        || !matches!((d.count, primitive), (6, 4) | (4, 6)) || info != 0x0004_0730 || w != 1920 || h != 540 || base == 0
+        || !primitive_supported
+        || info != 0x0004_0730 || (!program_cert && (w, h) != (1920, 540)) || base == 0
         || view != 0 || dims >> 28 != 0 || attrib3 & 0x1fff != 0 || (attrib3 >> 24) & 3 != 1
         || !d.es.color_only || !d.ps.color_only
     {
@@ -442,7 +610,6 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         _ => return Err("GFX12 target layout outside calibrated class".into()),
         }
     };
-    let program_cert = program_cert_enabled();
     let mut precondition_ns = 0u64;
     let first_check = program_cert.then(Instant::now);
     if program_cert && (!program_cert_candidate(d) || !replacement || verify_n() != 1 || reverify_every() != 8 || !verify_fill()) {
@@ -840,35 +1007,182 @@ mod tests {
     }
 
     #[test]
+    fn certificate_launch_mode_checks_hardware_fields() {
+        for (value, primitive) in [(0x622c_0082, true), (0x022c_0001, false)] {
+            assert!(supported_launch_mode(value, primitive));
+            assert!(supported_launch_mode(value ^ 0x3ff, primitive));
+            for bit in [10, 11, 12, 20, 21, 22, 23, 24, 25, 26, 27, 31] {
+                assert!(!supported_launch_mode(value ^ (1 << bit), primitive), "bit {bit}");
+            }
+            for bit in [29, 30] {
+                assert!(!supported_launch_mode(value ^ (1 << bit), primitive));
+            }
+        }
+    }
+
+    #[test]
+    fn certificate_memory_and_provenance_refusals() {
+        use rdna::{Enc, asm::{Asm, Src}, analysis::{Plan, Prov}};
+        let mut asm = Asm::new();
+        asm.mubuf("buffer_load_dword", 0, 0, 0, Src::I(0), 0, false, true);
+        let load = rdna::decode_words(&asm.words()).unwrap()[0];
+        let mut resources = Plan::default();
+        assert!(!direct_memory_class(&[load], &resources));
+        resources.inst_res.insert(load.pc, (0, None));
+        assert!(direct_memory_class(&[load], &resources));
+        let mut offset = load;
+        offset.w1 = (offset.w1 & 0x00ff_ffff) | (129 << 24);
+        assert!(!direct_memory_class(&[offset], &resources));
+        let mut typed = load;
+        typed.enc = Enc::Mtbuf;
+        assert!(!direct_memory_class(&[typed], &Plan::default()));
+        let mut lds = load;
+        lds.w0 |= 1 << 16;
+        assert!(!direct_memory_class(&[lds], &resources));
+        for enc in [Enc::Ds, Enc::Flat, Enc::Global, Enc::Scratch, Enc::Mimg] {
+            let mut unsupported = load;
+            unsupported.enc = enc;
+            assert!(!direct_memory_class(&[unsupported], &resources), "{enc:?}");
+        }
+        let mut asm = Asm::new();
+        asm.mubuf("buffer_store_dword", 0, 0, 0, Src::I(0), 0, false, true);
+        let store = rdna::decode_words(&asm.words()).unwrap()[0];
+        assert!(!direct_memory_class(&[store], &resources));
+        // Actual decoded direct scalar descriptor; mutate only the proven
+        // analysis result to exercise rejects otherwise caught by the lift.
+        let mut ps = stage(GraphicsStage::Pixel);
+        ps.launch.rsrc2 = 8;
+        let code = [0xf4201a80, 0xfa000000, 0xbf810000];
+        let plan = rdna::reenc::GraphicsPlan::new(&code, ps.launch).unwrap();
+        let mut resources = plan.resources().clone();
+        assert_eq!(direct_resource_order(&resources, 1).unwrap(), vec![0]);
+        let original = resources.resources[0].clone();
+        resources.resources[0].dwords[0] = Prov::Const(0);
+        assert!(direct_resource_order(&resources, 1).is_err());
+        resources.resources[0] = original.clone();
+        resources.resources[0].dwords = (1..5).map(Prov::User).collect();
+        assert!(direct_resource_order(&resources, 1).is_err());
+        resources.resources[0] = original.clone();
+        resources.resources.push(original);
+        assert!(direct_resource_order(&resources, 2).is_err());
+    }
+
+    #[test]
+    fn certificate_pixel_rounding_mode_is_fixed() {
+        assert!(fixed_float_mode_instruction("v_add_f32", true));
+        assert!(fixed_float_mode_instruction("v_cvt_pkrtz_f16_f32", true));
+        assert!(!fixed_float_mode_instruction("v_cvt_f16_f32", true));
+        assert!(!fixed_float_mode_instruction("v_add_f64", true));
+        assert!(fixed_float_mode_instruction("v_add_f64", false));
+        assert!(!fixed_float_mode_instruction("s_setreg_b32", false));
+        assert!(!fixed_float_mode_instruction("s_getreg_b32", true));
+    }
+
+    #[test]
+    fn certificate_read_regions_and_physical_aliases() {
+        use ::platform::sections::Sec;
+        let reads = [(0x10000, Sec::Dmem, 0x2000, 0x3000), (0x10000, Sec::Dmem, 0x4000, 0x5000)];
+        assert!(!physical_read_alias(&reads, 0x10000, Some(vec![(Sec::Dmem, 0, 0x8000)])).unwrap());
+        assert!(physical_read_alias(&reads, 0x20000, Some(vec![(Sec::Dmem, 0x2800, 0x1000)])).unwrap());
+        // A distinct target VA backed by the same physical input bytes.
+        assert!(physical_read_alias(&reads, 0x30000, Some(vec![(Sec::Dmem, 0x4000, 0x1000)])).unwrap());
+        assert!(!physical_read_alias(&reads, 0x30000, Some(vec![(Sec::Anon, 0x4000, 0x1000)])).unwrap());
+        assert!(!physical_read_alias(&reads, 0x30000, None).unwrap());
+        let region = crate::mem::Vma {
+            start: 0x10000, size: 0x1000, kind: crate::mem::VmaKind::Direct,
+            prot: crate::mem::PROT_GPU_READ, phys: 0, mtype: 0, name: String::new(),
+            slots: 0, off: 0, born: 0,
+        };
+        assert!(readable_program_region(&region, 0x11000));
+        assert!(!readable_program_region(&region, 0x11001));
+    }
+
+    #[test]
+    fn certificate_target_dimensions_are_derived_and_bounded() {
+        let dims = (63 << 14) | 36;
+        let mut draw = DrawIn { regs: vec![], es: stage(GraphicsStage::Primitive), ps: stage(GraphicsStage::Pixel),
+            targets: vec![(0, 0x0004_0730, dims, 0x300000000, 0)], depth: false,
+            count: 6, instances: 1, index: None, colour_target: None };
+        assert_eq!(target_dimensions(&draw), Some((64, 37)));
+        draw.targets[0].2 = (62 << 14) | 36;
+        assert!(target_dimensions(&draw).is_none());
+        draw.targets[0].2 = dims | (1 << 28);
+        assert!(target_dimensions(&draw).is_none());
+        draw.targets[0].2 = dims;
+        draw.targets[0].3 = 0;
+        assert!(target_dimensions(&draw).is_none());
+        draw.targets[0].3 = 0x300000000;
+        draw.targets.push((1, 0x0004_0730, dims, 0x300100000, 0));
+        assert!(target_dimensions(&draw).is_none());
+    }
+
+    #[test]
     fn program_certificate_relocates_only_direct_descriptor_addresses() {
         let mut es = stage(GraphicsStage::Primitive);
         let original = [[0x1234_0000, 0x000c_0004, 3072, 0x0004_a3ac], [0x1234_0100, 0x0004_0004, 3072, 0x0003_8fac]];
         es.user[..8].copy_from_slice(&original.concat());
         es.buffers = original.into_iter().map(Some).collect();
-        let expected = [(12, 0x0004_a3ac, 6), (4, 0x0003_8fac, 6)];
-        let class = direct_buffer_class(&es, &expected).unwrap();
+        let order = [0, 1];
+        let class = normalize_direct_buffers(&es, &order, 6).unwrap();
         let mut relocated = original;
         relocated[0][0] += 0x1000;
         relocated[1][1] += 1;
         es.user[..8].copy_from_slice(&relocated.concat());
         es.buffers = relocated.into_iter().map(Some).collect();
-        assert_eq!(direct_buffer_class(&es, &expected).unwrap(), class);
+        assert_eq!(normalize_direct_buffers(&es, &order, 6).unwrap(), class);
         es.user[0] ^= 1;
-        assert!(direct_buffer_class(&es, &expected).is_err());
+        assert!(normalize_direct_buffers(&es, &order, 6).is_err());
         es.user[0] ^= 1;
         es.user[1] ^= 1 << 16;
         es.buffers[0].as_mut().unwrap()[1] ^= 1 << 16;
-        assert!(direct_buffer_class(&es, &expected).is_err());
+        assert_ne!(normalize_direct_buffers(&es, &order, 6).unwrap(), class);
         es.user[1] ^= 1 << 16;
         es.buffers[0].as_mut().unwrap()[1] ^= 1 << 16;
         es.user[3] ^= 1 << 23;
         es.buffers[0].as_mut().unwrap()[3] ^= 1 << 23;
-        assert!(direct_buffer_class(&es, &expected).is_err());
+        assert!(normalize_direct_buffers(&es, &order, 6).is_err());
         es.user[3] ^= 1 << 23;
         es.buffers[0].as_mut().unwrap()[3] ^= 1 << 23;
+        es.user[2] = 3073;
+        es.buffers[0].as_mut().unwrap()[2] = 3073;
+        assert_ne!(normalize_direct_buffers(&es, &order, 6).unwrap(), class);
         es.user[2] = 5;
         es.buffers[0].as_mut().unwrap()[2] = 5;
-        assert!(direct_buffer_class(&es, &expected).is_err());
+        assert!(normalize_direct_buffers(&es, &order, 6).is_err());
+    }
+
+    #[test]
+    fn direct_buffer_certificate_uses_decoded_descriptor_provenance() {
+        let mut ps = stage(GraphicsStage::Pixel);
+        // s_buffer_load_dword vcc_lo, s[0:3], 0; s_endpgm.
+        ps.words = Arc::new(vec![0xf4201a80, 0xfa000000, 0xbf810000]);
+        ps.launch.rsrc2 = 8;
+        let raw = [0x1200_0000, 0x0010_0004, 1, 0x0004_dfac];
+        ps.user[..4].copy_from_slice(&raw);
+        ps.buffers = vec![Some(raw)];
+        assert_eq!(direct_buffer_class(&ps, 1, 1).unwrap(), vec![[0, 0x0010_0000, 1, 0x0004_dfac]]);
+        for oob in [1, 2] {
+            ps.user[3] = raw[3] | (oob << 28);
+            ps.buffers[0].as_mut().unwrap()[3] = ps.user[3];
+            assert!(direct_buffer_class(&ps, 1, 1).is_err());
+        }
+        ps.user[3] = raw[3] | (3 << 28);
+        ps.buffers[0].as_mut().unwrap()[3] = ps.user[3];
+        assert!(direct_buffer_class(&ps, 1, 1).is_err());
+        ps.user[1] &= 0xffff;
+        ps.buffers[0].as_mut().unwrap()[1] = ps.user[1];
+        ps.user[3] = raw[3];
+        ps.buffers[0].as_mut().unwrap()[3] = ps.user[3];
+        assert!(direct_buffer_class(&ps, 1, 1).is_err());
+        ps.user[..4].copy_from_slice(&raw);
+        ps.buffers[0] = Some(raw);
+        ps.launch.rsrc2 = 16;
+        assert!(direct_buffer_class(&ps, 1, 1).is_err());
+        ps.launch.rsrc2 = 8;
+        // A different program at the same launch address cannot reuse the
+        // descriptor provenance; a scalar-pointer load is unqualified.
+        ps.words = Arc::new(vec![0xf4001a80, 0xfa000000, 0xbf810000]);
+        assert!(direct_buffer_class(&ps, 1, 1).is_err());
     }
 
     #[test]
@@ -893,6 +1207,10 @@ mod tests {
         let target = ColorTarget { va: 0, width: 1920, height: 540, layout: ColorLayout::Linear };
         let es = Program { va: 0, rsrc1: 0x622c_0083, rsrc2: 0x0003_0018, user: es_class };
         let ps = Program { va: 0, rsrc1: 0x022c_0001, rsrc2: 8, user: ps_class };
+        let too_large_es = Program { rsrc1: (es.rsrc1 & !0x3f) | 4, ..es.clone() };
+        let too_large_ps = Program { rsrc1: (ps.rsrc1 & !0x3f) | 3, ..ps.clone() };
+        assert!(preallocated_state(&regs, target, &too_large_es, &ps, 280, 412, 6).is_err());
+        assert!(preallocated_state(&regs, target, &es, &too_large_ps, 280, 412, 6).is_err());
         let canonical = preallocated_state(&regs, target, &es, &ps, 280, 412, 6).unwrap();
         let draw = DrawIn { regs, es: stage(GraphicsStage::Primitive), ps: stage(GraphicsStage::Pixel),
             targets: vec![(0, 0x0004_0730, 0, 0x3825_e0000, 0)], depth: false, count: 6, instances: 1, index: None, colour_target: None };
