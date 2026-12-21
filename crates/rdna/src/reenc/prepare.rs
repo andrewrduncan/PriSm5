@@ -904,10 +904,29 @@ mod tests {
     fn packed_xy_adapter_preserves_header_and_original_control_flow() {
         let listing = "native_ps_image_table 2, 1\nL0:\n  v_mov_b32_e32 v6, v2\n  s_branch L0\n";
         let adapted = gfx12_packed_xy_listing(listing).unwrap();
-        assert!(adapted.starts_with("native_ps_image_table 2, 1\n  v_lshrrev_b32_e32 v3, 16, v2\n  v_and_b32_e32 v2, 0xffff, v2\n"));
-        assert!(adapted.ends_with("  v_add_f32_e32 v3, 0.5, v3\nL0:\n  v_mov_b32_e32 v6, v2\n  s_branch L0\n"));
+        assert_eq!(adapted, concat!("native_ps_image_table 2, 1\n",
+            "  v_lshrrev_b32_e32 v3, 16, v2\n", "  v_and_b32_e32 v2, 0xffff, v2\n",
+            "  v_cvt_f32_u32_e32 v2, v2\n", "  v_cvt_f32_u32_e32 v3, v3\n",
+            "  v_add_f32_e32 v2, 0.5, v2\n", "  v_add_f32_e32 v3, 0.5, v3\n",
+            "L0:\n  v_mov_b32_e32 v6, v2\n  s_branch L0\n"));
         assert!(gfx12_packed_xy_listing("native_ps_image_table 4, 1\n  s_endpgm\n").is_err());
         assert!(gfx12_packed_xy_listing("  s_endpgm\n").is_err());
+    }
+
+    #[test]
+    fn packed_xy_requires_exact_calibrated_pixel_entry() {
+        let words = [0xbf810000];
+        let launch = GraphicsLaunch { code_base: 0, rsrc1: 0, rsrc2: 4, wave: 64, host: NativeGfx::Gfx12, stage: GraphicsStage::Pixel };
+        let inputs = Gfx12PackedXyInputs { guest_enable: 0x302, guest_addr: 0x302, host_enable: 0x8002, host_addr: 0x8002 };
+        let check = |launch, system, inputs| {
+            let program = GraphicsPlan::new(&words, launch).unwrap();
+            prepare_gfx12_packed_xy_host_images(&program, DescriptorSnapshots::default(), HostImageTableProof { resources: &[], writable_resources: &[], ps_system_sgprs: system }, inputs).err().unwrap().0
+        };
+        assert!(check(launch, 1, inputs).contains("no image uses"));
+        assert!(check(GraphicsLaunch { wave: 32, ..launch }, 1, inputs).contains("pixel entry is unproved"));
+        assert!(check(GraphicsLaunch { rsrc2: 8, ..launch }, 1, inputs).contains("pixel entry is unproved"));
+        assert!(check(launch, 2, inputs).contains("pixel entry is unproved"));
+        assert!(check(launch, 1, Gfx12PackedXyInputs { host_addr: 0x302, ..inputs }).contains("pixel entry is unproved"));
     }
 
     #[test]

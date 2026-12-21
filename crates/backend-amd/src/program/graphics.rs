@@ -155,6 +155,9 @@ pub fn prepare_gfx12_packed_xy_host_images_cached(
 ) -> Result<PreparedHostImageGraphics, String> {
     let gfx = GfxLevel::Gfx12;
     validate_host(gfx, launch)?;
+    if read_guest_register(0x286cc) != inputs.guest_enable || read_guest_register(0x286d0) != inputs.guest_addr {
+        return Err("GFX12 packed XY guest PS input registers changed".into());
+    }
     let start = Instant::now();
     let plan = GraphicsPlan::new(words, launch).map_err(|e| e.0)?;
     let result = reenc::prepare_gfx12_packed_xy_host_images(&plan, descriptors, proof, inputs).map_err(|e| e.0)?;
