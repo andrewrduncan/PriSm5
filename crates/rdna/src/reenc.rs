@@ -661,6 +661,35 @@ fn scalar_vsharp_shim(i: &Inst, mut free: u128, byte_stride: bool) -> Result<Vec
     Ok(words)
 }
 
+/// `vsharp_shim` where no SGPRs are dead: an aligned block of 8 that the instruction does not
+/// read is saved to lanes 0..8 of `vgpr` (above every VGPR the program and the other rewrites'
+/// temporaries use), used as the shim's scratch, and restored right after the instruction
+/// (lane moves leave SCC alone; the instruction read its operands at issue).
+fn spilled_vsharp_shim(i: &Inst, use_info: VsharpUse, reserved: u128, dynamic_formats: bool, vgpr: u16) -> Result<Vec<u32>, Refusal> {
+    use crate::asm::{Asm, Mods, Src::{I, S, V}};
+    if vgpr >= 256 {
+        return Err(Refusal(format!("{:#x}: no VGPR to save scalar registers for V# shim", i.pc)));
+    }
+    let source = i.buf_srsrc();
+    let soffset = i.buf_soffset();
+    let block = (0..=OP_VCC_LO - 8).step_by(8).find(|&b| {
+        (0xffu128 << b) & reserved == 0 && !(source < b + 8 && b < source + 4) && !(b..b + 8).contains(&soffset)
+    }).ok_or_else(|| Refusal(format!("{:#x}: no scalar block to borrow for V# shim", i.pc)))?;
+    let shim = vsharp_shim(i, use_info, 0xffu128 << block, dynamic_formats)?;
+    let mut save = Asm::new();
+    for k in 0..8 {
+        save.vop3("v_writelane_b32", vgpr, &[S(block + k), I(k as i32)], Mods::default());
+    }
+    let mut restore = Asm::new();
+    for k in 0..8 {
+        restore.vop3("v_readlane_b32", block + k, &[V(vgpr), I(k as i32)], Mods::default());
+    }
+    let mut out = save.words();
+    out.extend(shim);
+    out.extend(restore.words());
+    Ok(out)
+}
+
 fn vsharp_shim(i: &Inst, use_info: VsharpUse, mut free: u128, dynamic_formats: bool) -> Result<Vec<u32>, Refusal> {
     use crate::asm::Asm;
     use crate::asm::Src::{I, L, S};
@@ -1008,11 +1037,20 @@ pub fn common_subset_with_image_uses(
                 if use_info.scalar_byte_stride {
                     return Err(Refusal(format!("{:#x}: scalar byte-stride proof on vector buffer use", i.pc)));
                 }
-                let mut words = vsharp_shim(i, use_info, free, opts.dynamic_vsharp_formats)?;
-                let (copy, reused) = reuse_descriptor_copy(&mut words, i, previous, entries.contains(&i.pc));
-                last_copy = Some(copy);
-                st.descriptor_reuses += reused as u32;
-                words
+                match vsharp_shim(i, use_info, free, opts.dynamic_vsharp_formats) {
+                    Ok(mut words) => {
+                        let (copy, reused) = reuse_descriptor_copy(&mut words, i, previous, entries.contains(&i.pc));
+                        last_copy = Some(copy);
+                        st.descriptor_reuses += reused as u32;
+                        words
+                    }
+                    // No dead SGPRs here: borrow live ones around the instruction (no copy to
+                    // reuse after it: they hold the program's values again).
+                    Err(e) if e.0.contains("no scalar scratch registers") => {
+                        spilled_vsharp_shim(i, use_info, reserved_sgprs, opts.dynamic_vsharp_formats, top + 4)?
+                    }
+                    Err(e) => return Err(e),
+                }
             };
             st.out_insts += crate::decode_program(&rewritten).map_err(|e| Refusal(format!("V# shim decode: {}", e.0)))?.len() as u32;
             st.vsharp_shims += 1;
@@ -1747,6 +1785,27 @@ mod tests {
             case.code = out;
             assert_eq!(run_emu(&case).unwrap(), case.expect);
         }
+    }
+
+    #[test]
+    fn spilled_vsharp_shim_borrows_and_restores_a_scalar_block() {
+        use crate::asm::{Asm, Src::I};
+        let mut a = Asm::new();
+        a.mubuf("buffer_store_dword", 1, 2, 4, I(0), 0, true, false);
+        a.end();
+        let code = crate::decode_words(&a.words()).unwrap();
+        let use_info = VsharpUse { pc: 0, guest_format: None, scalar_byte_stride: false };
+        // s[4:7] is the V#: the block skips 0..8 and takes s[8:15]; s[0:7]... reserved 0x3.
+        let out = spilled_vsharp_shim(&code[0], use_info, 0x3, false, 40).unwrap();
+        let insts = crate::decode_words(&out).unwrap();
+        let names: Vec<_> = insts.iter().map(|i| i.base_name().unwrap_or("?").to_string()).collect();
+        assert!(names[..8].iter().all(|n| n.starts_with("v_writelane_b32")), "{names:?}");
+        assert!(names[names.len() - 8..].iter().all(|n| n.starts_with("v_readlane_b32")), "{names:?}");
+        assert_eq!(names.iter().filter(|n| n.as_str() == "buffer_store_dword").count(), 1);
+        let store = insts.iter().find(|i| i.base_name() == Some("buffer_store_dword")).unwrap();
+        assert!((8..16).contains(&store.buf_srsrc()), "the shim's copy is in the borrowed block");
+        assert!(spilled_vsharp_shim(&code[0], use_info, u128::MAX, false, 40).is_err());
+        assert!(spilled_vsharp_shim(&code[0], use_info, 0, false, 256).is_err());
     }
 
     #[test]
