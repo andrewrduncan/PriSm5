@@ -157,7 +157,7 @@ pub struct Prepared {
 /// place when the caller has proved a plain aligned layout and nonnegative
 /// immediate. GFX12 uses a separate per-use descriptor for proved aligned
 /// layouts, including a closed byte-stride-one view with dword-aligned extent.
-fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, i: &Inst, proof: &DescriptorSnapshots<'_>) -> Result<Option<super::VsharpUse>, Refusal> {
+fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, code: &[Inst], i: &Inst, proof: &DescriptorSnapshots<'_>) -> Result<Option<super::VsharpUse>, Refusal> {
     let refuse = |reason| Refusal(format!("{:#x}: guest scalar buffer layout is unproved ({reason})", i.pc));
     if !i.base_name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) || i.w1 & (1 << 20) != 0 {
         return Err(refuse("scalar instruction or control"));
@@ -183,7 +183,7 @@ fn scalar_buffer_use(host: NativeGfx, plan: &analysis::Plan, i: &Inst, proof: &D
         {
             return Err(refuse("stride or extent"));
         }
-        if i.smem_offset() % 4 != 0 || i.smem_soffset() != crate::OP_NULL {
+        if !super::scalar_buffer_offset_aligned(code, i) {
             return Err(refuse("unaligned or register offset"));
         }
         if i.smem_sbase() % 4 != 0 || i.smem_sbase() + 4 > crate::OP_VCC_LO {
@@ -628,7 +628,7 @@ fn descriptor_uses(code: &[Inst], plan: &analysis::Plan, proof: &DescriptorSnaps
     for i in code {
         let name = i.base_name().unwrap_or("");
         if name.starts_with("s_buffer_") {
-            buffers.extend(scalar_buffer_use(host, plan, i, proof)?);
+            buffers.extend(scalar_buffer_use(host, plan, code, i, proof)?);
         }
         if name.starts_with("image_bvh") && !proof.bvh_layout_proved {
             return Err(Refusal(format!("{:#x}: BVH backing layout is unproved", i.pc)));
