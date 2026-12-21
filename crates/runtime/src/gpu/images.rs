@@ -6193,7 +6193,9 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
         let overlaps = |base, span| native_overlap(sample.key.base, sample_span, base, span)
             || stencil.is_some_and(|(b, n)| native_overlap(b, n, base, span));
         let other_key = im.map.values().find(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.span.max(i.bytes))).map(|i| i.key);
-        let needs_dry = other_key.is_some() && sample.depth.is_none() && sample.source.is_none();
+        let needs_dry = other_key.is_some() && sample.depth.is_none() && sample.source.is_none()
+            && im.map.values().any(|i| i.key != sample.key && i.gpu_written && overlaps(i.key.base, i.span.max(i.bytes))
+                && !native_overlap_ordered(before, i) && (before.unsequenced_write || i.unsequenced_write));
         let pure_hit = if needs_dry {
             let selected = before.image;
             sample.dry_lookup.and_then(|(t, want)| {
@@ -6225,10 +6227,13 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             let same_lookup = im.lookup(&requested, false).map(|(key, _)| key) == Some(sample.key);
             let direct_hit = pure_hit.is_ok() && im.lookup(&requested, false) == Some((sample.key, "exact"));
             let unsequenced_hit = |i: &Image| direct_hit && (tex.unsequenced_write || i.unsequenced_write)
-                && i.gpu_written && i.source.is_none() && !i.overwritten
-                && tex.image != i.image && tex.mem.memory != i.mem.memory
+                && i.gpu_written && i.source.is_none() && !i.overwritten && !is_depth(i.key.format)
+                && i.gpu_parts.is_empty() && i.part_gens.is_empty() && i.block_gen == 0
+                && tex.image != i.image && tex.mem.memory != ash::vk::DeviceMemory::null()
+                && i.mem.memory != ash::vk::DeviceMemory::null() && tex.mem.memory != i.mem.memory
+                && !super::exec::image_fixes_pending(&[i.key])
                 && i.key.base.checked_add(i.span.max(i.bytes)).is_some_and(|end| !crate::mem::repaged_since(i.key.base, end, sample.repage));
-            if sample.depth.is_some() || sample.source.is_some() || !same_lookup || pure_hit.is_err()
+            if sample.depth.is_some() || sample.source.is_some() || !same_lookup
                 || im.map.values().any(|i| i.key != sample.key && overlaps(i.key.base, i.span.max(i.bytes))
                     && (im.refreshing.contains_key(&i.key) || im.pending_clears.contains_key(&i.key)
                         || i.gpu_written && !native_overlap_ordered(tex, i) && !unsequenced_hit(i))) {
@@ -12264,13 +12269,15 @@ impl Images {
         }
         let timed = || holds_on().then(std::time::Instant::now);
         if let Some((k, how)) = self.lookup(&key, storage) {
+            let refresh = how == "exact" && !self.map[&k].gpu_written;
+            let wait = self.refreshing.get(&k);
             if mode == LookupMode::Dry {
                 // The normal exact-hit branch below would refresh a CPU texture
                 // or wait on a pending upload. Refuse either, and any layout or
                 // image repair that the translated draw would need before use.
                 let img = &self.map[&k];
-                if storage || !img.gpu_written || img.source.is_some() { return Err("dry lookup needs image refresh or upload".into()); }
-                if self.refreshing.contains_key(&k) { return Err("dry lookup needs upload wait".into()); }
+                if storage || refresh || !img.gpu_written || img.source.is_some() { return Err("dry lookup needs image refresh or upload".into()); }
+                if wait.is_some() { return Err("dry lookup needs upload wait".into()); }
                 if super::exec::image_fixes_pending(&[k]) { return Err("dry lookup needs batch wait".into()); }
                 if img.overwritten || self.overwrites_pending(&[k]) { return Err("dry lookup needs overwrite reload".into()); }
                 if self.clears_pending(&[k]) { return Err("dry lookup needs fast clear".into()); }
@@ -12279,11 +12286,11 @@ impl Images {
                 if how == "exact" && img.layout.is_none() && !k.ty3d { return Err("dry lookup needs layout bookkeeping".into()); }
                 return Ok(k);
             }
-            if how == "exact" && !self.map[&k].gpu_written {
+            if refresh {
                 let ts = timed();
                 self.refresh(key, t, frame)?;
                 note_step(0, ts);
-            } else if let Some(w) = self.refreshing.get(&k).filter(|w| !w.background && REFRESH_DEFER.with(|d| d.get())) {
+            } else if let Some(w) = wait.filter(|w| !w.background && REFRESH_DEFER.with(|d| d.get())) {
                 // (Another view of an image whose upload a thread left for
                 // after the lock: waited for as `refresh` does.)
                 REFRESH_OUT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -15574,7 +15581,7 @@ mod dry_lookup_tests {
         let vkey = (key.format, hal::ViewDim::D2, 0, 1, 0, 1, [4, 5, 6, 7], 0);
         let used = UseStamp::new(7);
         used.stamp_drawn(5);
-        im.map.insert(key, Image { image, key, views: [(vkey, view)].into(), gpu_written: true,
+        im.map.insert(key, Image { image, key, views: [(vkey, view)].into_iter().collect(), gpu_written: true,
             source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 7,
             write_gen: 4, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(),
             mip_gens: vec![4], span: guest_size(&tex).unwrap(), layout: Some(tex), overwritten: false,
@@ -16860,6 +16867,110 @@ mod export_lease_tests {
         with(|im| { merge_clear(&mut im.pending_clears, array_key, 0x1234, Some(0), 0); });
         assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
         with(|im| { im.pending_clears.remove(&array_key); });
+        // A token from a repairing lookup cannot qualify the new route, even
+        // if the same allocation is a pure hit by the time it is exported.
+        let mut repaired = prepare_native_sample(&sample_tex, None).unwrap();
+        repaired.dry_lookup = Err("dry lookup needs view creation");
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&repaired)) }.err(), Some("dry lookup needs view creation"));
+        let mut changed = prepare_native_sample(&sample_tex, None).unwrap();
+        with(|im| { im.view_full(&sample_tex, false, 0, Some(hal::ViewDim::D2Array), None).unwrap(); });
+        changed.dry_lookup = Ok((sample_tex, Some(hal::ViewDim::D2Array)));
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&changed)) }.err(), Some("dry lookup changed image or view"));
+        with(|im| { im.map.get_mut(&array_key).unwrap().overwritten = true; });
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
+        with(|im| { im.map.get_mut(&array_key).unwrap().overwritten = false; });
+        with(|im| { im.map.get_mut(&array_key).unwrap().block_gen = 1; });
+        assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
+        with(|im| { im.map.get_mut(&array_key).unwrap().block_gen = 0; });
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn sampled_dry_hit_720p_siblings() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        for volume in [true, false] {
+            let base = crate::mem::GUEST_BASE + if volume { 0x0100_0000 } else { 0x0400_0000 };
+            let mut tex = Tsharp::decode(&[0x038d0f00, 0xc4700000, 0x00b3c13f, 0x91b00fac, 0, 0x00700000, 0, 0]);
+            let mut sibling = if volume {
+                Tsharp::decode(&[0x038d6f00, 0x81400000, 0x00038006, 0xa0900004, 8, 0x00700000, 0, 0])
+            } else {
+                Tsharp::decode(&[0x038a9600, 0xc4000000, 0x00b3c13f, 0x9090022c, 0, 0x00700080, 0, 0])
+            };
+            tex.base = base + if volume { 0 } else { 0xa50000 };
+            sibling.base = base + if volume { 0x600000 } else { 0 };
+            let key = Images::key_of(&tex).unwrap();
+            let sibling_key = Images::key_of(&sibling).unwrap();
+            let span = guest_size(&tex).unwrap();
+            let sibling_span = guest_size(&sibling).unwrap();
+            assert_eq!(span, 0x780000);
+            assert_eq!(sibling_span, if volume { 0x8000 } else { 0xa61000 });
+            assert!(native_overlap(tex.base, span, sibling.base, sibling_span));
+            let end = (tex.base + span).max(sibling.base + sibling_span);
+            let size = (end - base).next_multiple_of(crate::mem::PAGE);
+            let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+            crate::mem::MEM.lock().map(base, size, crate::mem::VmaKind::Internal, prot, 0, 0, "720p sampled overlap").unwrap();
+            unsafe { std::ptr::write_bytes(base as *mut u8, 0, size as usize); }
+            with(|im| {
+                let dim = if volume { hal::ViewDim::D3 } else { hal::ViewDim::D2 };
+                let (_, other, _) = im.view_full(&sibling, true, 0, Some(dim), None).unwrap();
+                im.reap(0, 0);
+                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: sibling_key.levels, base_layer: 0, layers: 1 };
+                let clear = if volume { hal::ClearColor::Uint([0x12345678, 0, 0, 0]) } else { hal::ClearColor::Float([2.0, 3.0, 0.0, 0.0]) };
+                im.one_shot(|cmd| {
+                    let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                    hal::Cmd::raw(cmd).clear_color_image(other, hal::Layout::General, clear, &[range]);
+                    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                });
+                if !volume {
+                    // Storage-origin OPAQUE colour is the actual nine-mip sibling case.
+                    im.view_full(&tex, false, 0, Some(hal::ViewDim::D2), None).unwrap();
+                    im.reap(0, 0);
+                    im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+                    im.reap(0, 0);
+                }
+                let surface = Surface { base: tex.base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+                assert_eq!(im.surface_image(&surface).unwrap(), key);
+                let color = im.map[&key].image;
+                let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+                im.one_shot(|cmd| {
+                    let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                    hal::Cmd::raw(cmd).clear_color_image(color, hal::Layout::General, hal::ClearColor::Float([1.0, 0.25, 0.5, 1.0]), &[range]);
+                    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+                });
+                im.view_full(&tex, false, 0, None, None).unwrap();
+                assert!(im.map[&key].unsequenced_write);
+                assert!(im.map[&sibling_key].gpu_written);
+                assert_ne!(im.map[&key].mem.memory, im.map[&sibling_key].mem.memory);
+                assert!(!native_overlap_ordered(&im.map[&key], &im.map[&sibling_key]));
+            });
+            let sample = prepare_native_sample(&tex, None).unwrap();
+            assert!(sample.dry_lookup.is_ok());
+            let read_sibling = || with(|im| (0..sibling_key.levels).flat_map(|mip| im.diagnostic_read(sibling_key, mip, 0, false, false).unwrap().1).collect::<Vec<_>>());
+            let sibling_before = read_sibling();
+            assert!(!sibling_before.is_empty());
+            let (_, before) = with(|im| im.diagnostic_read(key, 0, 0, false, false)).unwrap();
+            assert_eq!(before.len(), 1280 * 720 * 8);
+            assert!(before.chunks_exact(8).all(|p| p == [0, 60, 0, 52, 0, 56, 0, 60]));
+            with(|im| {
+                let (v, i, _) = im.dry_sample_lookup(&tex, 0, None).unwrap();
+                let (rv, ri, _) = im.view_full(&tex, false, 0, None, None).unwrap();
+                assert_eq!((v, i), (rv, ri));
+                assert_eq!((v, i), (sample.view, im.map[&key].image));
+            });
+            let lease = unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.unwrap();
+            assert_eq!(lease.sampled_backings[0].id, sample.id);
+            unsafe { lease.cancel() }.unwrap();
+            assert_eq!(read_sibling(), sibling_before);
+            assert_eq!(with(|im| im.diagnostic_read(key, 0, 0, false, false)).unwrap().1, before);
+            with(|im| { merge_clear(&mut im.pending_clears, sibling_key, 0x1234, Some(0), 0); });
+            assert_eq!(unsafe { export_draw_why(target, crate::mem::PAGE, std::slice::from_ref(&sample)) }.err(), Some("sample overlaps another GPU owned image"));
+            with(|im| { im.pending_clears.remove(&sibling_key); });
+        }
     }
 
     #[test]
