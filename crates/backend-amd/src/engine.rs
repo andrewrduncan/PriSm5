@@ -260,6 +260,16 @@ pub struct NativeBackend {
     cp_predicates: Mutex<[cp::Predicate; MAX_QUEUES]>,
 }
 
+/// Standalone CPU time by node kind (count, total), printed with the skip table.
+static TIMES: Mutex<std::collections::BTreeMap<&'static str, (u64, Duration)>> = Mutex::new(std::collections::BTreeMap::new());
+
+pub(crate) fn time(kind: &'static str, d: Duration) {
+    let mut t = TIMES.lock().unwrap();
+    let e = t.entry(kind).or_insert((0, Duration::ZERO));
+    e.0 += 1;
+    e.1 += d;
+}
+
 /// The skip table of the standalone native backend: reason class -> (nodes, first example).
 #[derive(Default)]
 pub struct Skipped {
@@ -287,10 +297,16 @@ impl Skipped {
             let mut s = String::new();
             self.table(&mut s);
             eprintln!("native flip {n}: {s}");
+            let t = TIMES.lock().unwrap();
+            let mut v: Vec<_> = t.iter().collect();
+            v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+            let line: Vec<String> = v.iter().map(|(k, (c, d))| format!("{k} {c} in {:.0} ms ({:.1} ms/flip, {:.0} us each)", d.as_secs_f64() * 1e3, d.as_secs_f64() * 1e3 / n as f64, d.as_secs_f64() * 1e6 / (*c).max(1) as f64)).collect();
+            eprintln!("native flip {n} CPU time: {}", line.join("; "));
         }
     }
 
     fn table(&self, out: &mut String) {
+        // (Skip table; CPU timings print beside it.)
         use std::fmt::Write;
         let flips = self.flips.load(Ordering::Relaxed).max(1);
         let rows = self.rows.lock().unwrap();
@@ -340,15 +356,21 @@ impl NativeBackend {
     /// `guest` (start, end). Fails with the reason when this host cannot run it: not an admitted
     /// gfx level, no ACO bridge, the bridge's self-test, the VM reservation.
     pub fn open(render_minor: i64, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>) -> Result<NativeBackend, String> {
-        Self::open_on_device(Device::open(render_minor)?, files, guest, host)
+        Self::open_on_device(Device::open(render_minor)?, files, guest, host, false)
+    }
+
+    /// Standalone guest work on the current render node while the presenter
+    /// still supplies the device during backend separation.
+    pub fn open_standalone(render_minor: i64, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>) -> Result<Self, String> {
+        Self::open_on_device(Device::open(render_minor)?, files, guest, host, true)
     }
 
     /// Starts the standalone backend on a DRM client owned by native.
     pub fn open_owned(render_minor: i64, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>) -> Result<NativeBackend, String> {
-        Self::open_on_device(Device::open_owned(render_minor)?, files, guest, host)
+        Self::open_on_device(Device::open_owned(render_minor)?, files, guest, host, true)
     }
 
-    fn open_on_device(dev: Device, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>) -> Result<NativeBackend, String> {
+    fn open_on_device(dev: Device, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>, standalone: bool) -> Result<NativeBackend, String> {
         let dev = Arc::new(dev);
         let gfx = dev.info.gfx.filter(|g| g.admitted()).ok_or_else(|| format!("host gfx level {:?} is not admitted", dev.info.gfx))?;
         if !matches!(gfx, GfxLevel::Gfx11 | GfxLevel::Gfx11_5 | GfxLevel::Gfx12) {
@@ -356,7 +378,11 @@ impl NativeBackend {
         }
         let bridge = aco::bridge().map_err(|e| format!("ACO bridge: {e}"))?;
         bridge.self_test(gfx).map_err(|e| format!("ACO bridge self-test: {e}"))?;
-        let vm = Arc::new(VmManager::new(dev.clone(), files, guest)?);
+        let vm = Arc::new(if standalone {
+            VmManager::new_standalone(dev.clone(), files, guest)?
+        } else {
+            VmManager::new(dev.clone(), files, guest)?
+        });
         let rings = dev.info.compute_rings.max(1);
         let mut engines = vec![Engine::Gfx];
         engines.extend((0..COMPUTE_LANES as u32).map(|i| Engine::Compute { ring: i % rings }));
@@ -588,7 +614,16 @@ impl NativeBackend {
             let item = items.get(&(index as u32)).copied();
             let mark = out.len();
             let spans_mark = (access.reads.as_ref().map(Vec::len), access.writes.as_ref().map(Vec::len));
+            let t0 = Instant::now();
             let mut result = self.translate_node(lane, list, index, work, item, access, before_read, &mut out, &mut ordering_writes);
+            if standalone {
+                let kind = match &work.node.op {
+                    Op::Draw(_) => "draw",
+                    Op::Dispatch(_) => "dispatch",
+                    _ => "other node",
+                };
+                time(if result.is_ok() { kind } else { "skipped node" }, t0.elapsed());
+            }
             if standalone && result.is_ok() {
                 // Hang guard D4: what the node reads, writes or waits on must be live in the VM.
                 let vm = self.queues.vm();
@@ -650,16 +685,16 @@ impl NativeBackend {
                     }
                 }
                 Op::Wait(w) => {
-                    // A memory wait in a list was found satisfied before the list was sealed
-                    // (`walk`): on the GPU it passes at once; it stays as the ordering point.
+                    // A memory wait in a list was either found satisfied on the CPU before the
+                    // list was sealed (`walk`), or is satisfied by this list's own label write
+                    // (`Host::in_list_waits`): poll on the ring only in that proved case, so a
+                    // skipped release can never leave an unbounded poll; else order with a barrier.
                     if !w.at.compares_memory() {
                         return Err(format!("{at:#x}: register wait"));
                     }
-                    let (reference, mask) = narrow(w.at.wide, w.test.reference, w.test.mask).ok_or_else(|| format!("{at:#x}: 64-bit wait beyond the low dword"))?;
-                    let cmp = cmp(w.test.function).ok_or_else(|| format!("{at:#x}: wait function {}", w.test.function))?;
-                    let high = w.at.wide && w.test.mask & 0xffff_ffff == 0;
-                    let addr = w.at.address + if high { 4 } else { 0 };
-                    out.push(entry(Item::LabelWait { va: addr, reference, mask, cmp, writer: Some(sync::Ticket { queue: lane, seq: 0 }) }));
+                    narrow(w.at.wide, w.test.reference, w.test.mask).ok_or_else(|| format!("{at:#x}: 64-bit wait beyond the low dword"))?;
+                    cmp(w.test.function).ok_or_else(|| format!("{at:#x}: wait function {}", w.test.function))?;
+                    out.push(entry(cp::in_list_label(out, w, lane).unwrap_or(Item::CpBarrier { instruction: false })));
                 }
                 Op::Memory(Memory::Write { destination: 1 | 2 | 5, fixed_address: false, address, .. }) => {
                     let body = list.body(work);
@@ -854,7 +889,10 @@ impl NativeBackend {
             }));
             self.queues.submit_after_access(lane, &entries, cache, after, &spans)?
         } else {
-            self.queues.submit_after(lane, &entries, cache, after)
+            let t0 = Instant::now();
+            let r = self.queues.submit_after(lane, &entries, cache, after);
+            time("queue submit", t0.elapsed());
+            r
         };
         self.lists.fetch_add(1, Ordering::Relaxed);
         self.table_submitted(result.as_ref().ok().copied());

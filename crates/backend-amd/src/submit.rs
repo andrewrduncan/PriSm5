@@ -314,7 +314,10 @@ impl Queues {
         let mut flush = |ib: &mut Ib, effect: Option<u64>, queue: &mut Queue, last: &mut Option<Ticket>, waits: &mut Vec<(u32, u64)>| -> Result<(), QueueError> {
             // The arena wait happens here, outside the VM lock. Under it the ticket this submit
             // will get is published (a guest unmapping samples it there); the ioctl runs after.
+            let t0 = std::time::Instant::now();
             let r = queue.reserve(ib)?;
+            crate::engine::time("submit: reserve", t0.elapsed());
+            let t0 = std::time::Instant::now();
             let next = queue.submitted() + 1;
             let publish = || {
                 lane.submitted.store(next, Ordering::Release);
@@ -325,6 +328,7 @@ impl Queues {
                 Some(list) => s.vm.with_prepared_access_bo_list(list, publish, submit),
                 None => s.vm.with_bo_list(publish, submit).map_err(QueueError::Submit)?,
             }?;
+            crate::engine::time("submit: ioctl (+bo list)", t0.elapsed());
             debug_assert_eq!(t.seq, next);
             waits.clear();
             if let Some(seq) = effect {
@@ -393,7 +397,9 @@ impl Queues {
                             ib = fresh(gfx12);
                             body = false;
                         }
+                        let t0 = std::time::Instant::now();
                         s.cpu_wait(q, *va, *reference, *mask, *cmp)?;
+                        crate::engine::time("submit: CPU label wait", t0.elapsed());
                         continue;
                     }
                 },

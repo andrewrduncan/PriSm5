@@ -133,11 +133,19 @@ fn tsharp_base(words: &[u32; 8]) -> u64 {
     (u64::from(words[0]) | u64::from(words[1] & 0xff) << 32) << 8
 }
 
+/// The 32-bit integer image atomics both generations encode alike (by name: the bridge maps
+/// opcodes). gfx11 renamed inc/dec, and float atomics need a float-format proof: not admitted.
+fn integer_atomic(name: &str) -> bool {
+    matches!(name, "image_atomic_swap" | "image_atomic_cmpswap" | "image_atomic_add" | "image_atomic_sub"
+        | "image_atomic_smin" | "image_atomic_umin" | "image_atomic_smax" | "image_atomic_umax"
+        | "image_atomic_and" | "image_atomic_or" | "image_atomic_xor")
+}
+
 fn image_user(i: &Inst) -> bool {
     i.enc == Enc::Mimg && dim_type(i.mimg_dim()).is_some() && i.base_name().is_some_and(|name| {
         name.starts_with("image_load") || name.starts_with("image_store") ||
         name.starts_with("image_sample") || name.starts_with("image_gather4") ||
-        matches!(name, "image_get_lod" | "image_get_resinfo" | "image_atomic_or")
+        matches!(name, "image_get_lod" | "image_get_resinfo") || integer_atomic(name)
     })
 }
 
@@ -201,8 +209,8 @@ pub fn linear_image_uses(
         if host_image_format(guest_format).is_none() {
             return Err(Refusal(format!("{:#x}: T# format {guest_format} has no admitted host equivalent", i.pc)));
         }
-        if i.base_name() == Some("image_atomic_or") && guest_format != 20 {
-            return Err(Refusal(format!("{:#x}: atomic image format is not R32_UINT", i.pc)));
+        if i.base_name().is_some_and(integer_atomic) && !matches!(guest_format, 20 | 21) {
+            return Err(Refusal(format!("{:#x}: atomic image format is not R32_UINT/SINT", i.pc)));
         }
         let mut guest_pitch_bpe = None;
         if host == NativeGfx::Gfx12 && words[3] & 0x000f_f000 == 0 && words[5] & 0xf0 == 0 {
@@ -332,13 +340,13 @@ pub(super) fn image_shim(i: &Inst, raw: &[u32], use_info: TsharpUse, samp: Optio
     if !image_user(i) || raw.len() < 2 {
         return Err(Refusal(format!("{:#x}: instruction has no admitted image to convert", i.pc)));
     }
-    if i.base_name() == Some("image_atomic_or") && use_info.guest_format != 20 {
+    if i.base_name().is_some_and(integer_atomic) && !matches!(use_info.guest_format, 20 | 21) {
         return Err(Refusal(format!("{:#x}: atomic image format is not R32_UINT", i.pc)));
     }
     if samp.is_some_and(|s| s.host != use_info.host) {
         return Err(Refusal(format!("{:#x}: T# and S# host generations differ", i.pc)));
     }
-    let (mut out, desc) = image_prefix(i.mimg_srsrc(), free, use_info, dynamic_formats && i.base_name() != Some("image_atomic_or"))?;
+    let (mut out, desc) = image_prefix(i.mimg_srsrc(), free, use_info, dynamic_formats && !i.base_name().is_some_and(integer_atomic))?;
     let mut raw = raw.to_vec();
     raw[1] = (raw[1] & !(0x1f << 16)) | (desc as u32 / 4) << 16;
     if let Some(use_info) = samp {
