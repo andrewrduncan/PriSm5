@@ -283,10 +283,13 @@ impl NativeBackend {
         let user: Vec<u32> = (0..((rsrc2 >> 1) & 31) as usize).map(|i| r(sh::USER_DATA_0 + i)).collect();
         let host = if self.gfx.is_gfx12() { NativeGfx::Gfx12 } else { NativeGfx::Gfx11 };
         let launch = ComputeLaunch { code_base, rsrc1, rsrc2, wave, host };
+        let t0 = Instant::now();
         let info = plan_for(&self.code, self.host.as_ref(), launch)?;
         let plan = info.plan.as_ref().map_err(Clone::clone)?;
         let resources = &plan.resources().resources;
         let (descriptors, _, _) = descriptor_snapshot(self.host.as_ref(), resources, info.scalar_loads.as_deref(), &user, code_base, &mut None)?;
+        super::time("table: plan+snapshot", t0.elapsed());
+        let t0 = Instant::now();
         let (mut buffers, mut samplers, mut images) = (vec![None; resources.len()], vec![None; resources.len()], vec![None; resources.len()]);
         for (i, (res, d)) in resources.iter().zip(&descriptors).enumerate() {
             let Some(d) = d else { continue };
@@ -318,6 +321,7 @@ impl NativeBackend {
                 made?
             }
         };
+        super::time("table: program", t0.elapsed());
         let views: Vec<(usize, [u32; 8], bool)> = program.image_slots().iter()
             .map(|&slot| Ok((slot, images[slot].ok_or("image-table T# has no snapshot")?, written[slot])))
             .collect::<Result<_, String>>()?;
@@ -373,7 +377,9 @@ impl NativeBackend {
                 }
             }
         }
+        let t0 = Instant::now();
         let cached = self.table.lock().unwrap().tables.get(&table).cloned();
+        super::time("table: memory lookup", t0.elapsed());
         let memory = match cached {
             Some(m) => m,
             None => {
@@ -463,8 +469,10 @@ impl NativeBackend {
     /// The shadow of the view `words`: checked against the guest's bytes once a flip and
     /// uploaded again only when they changed.
     fn shadow(&self, words: [u32; 8], written: bool) -> Result<Arc<NativeImage>, String> {
+        let t_lookup = Instant::now();
         let (generation, known, pool) = {
             let mut t = self.table.lock().unwrap();
+            super::time("shadow: lock wait", t_lookup.elapsed());
             let generation = t.generation;
             let known = match t.images.get(&words) {
                 // (Rechecked every 4 flips: a later change shows up to 4 flips late.)
@@ -498,7 +506,10 @@ impl NativeBackend {
             plain[6] &= !0xfff0_0000;
             plain[7] = 0;
         }
-        let plan = LinearImagePlan::new(self.gfx, GuestTexture::decode(plain), Some(GUEST_PIPES_LOG2)).map_err(|e| {
+        let t_plan = Instant::now();
+        let plan = LinearImagePlan::new(self.gfx, GuestTexture::decode(plain), Some(GUEST_PIPES_LOG2));
+        super::time("shadow: plan", t_plan.elapsed());
+        let plan = plan.map_err(|e| {
             // The first T#s of each refusal, for the shadow owner (the skip table drops hex).
             static SEEN: Mutex<Option<HashMap<(&'static str, u32, u32, u32, u32), u32>>> = Mutex::new(None);
             let mut seen = SEEN.lock().unwrap();
@@ -520,9 +531,12 @@ impl NativeBackend {
             }).map(|(b, _)| *b).collect();
             hit.into_iter().filter_map(|b| t.dirty.remove(&b)).collect()
         };
+        let t_wb = Instant::now();
         for image in others {
             self.write_back(&image, "overlapping view");
         }
+        super::time("shadow: overlap write-back", t_wb.elapsed());
+        let t_read = Instant::now();
         let mut plan = Some(plan);
         let mut result = Err(format!("shadow source {:#x}..{:#x} is not readable", range.start, range.end));
         let mut timing = [0u64; 3];
@@ -554,6 +568,7 @@ impl NativeBackend {
                 take(&bytes);
             }
         }
+        super::time(if contiguous { "shadow: read+hash+upload" } else { "shadow: sparse read+hash+upload" }, t_read.elapsed());
         if result.is_err() && std::env::var("DS_NATIVE_TABLE_LOG").as_deref() == Ok("1") {
             let mem = GuestTexture::decode(plain).gfx11_data_range();
             eprintln!("native shadow source unreadable {:#x}..{:#x} (MEM extent {mem:x?}): T# {words:08x?}", range.start, range.end);
