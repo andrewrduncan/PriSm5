@@ -365,11 +365,19 @@ fn open_merged_args(r: &Resolved, path: &str, extra: &str) -> Option<i32> {
     let own = r.candidates.iter().find(|p| p.is_file()).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
     let own = own.trim_end();
     let merged = if own.is_empty() { format!("{extra}\n") } else { format!("{own} {extra}\n") };
-    let host = crate::run_dir()?.join("title-commandline.txt");
-    std::fs::write(&host, merged.as_bytes()).ok()?;
-    let file = File::open(&host).ok()?;
-    crate::info!("title command line {path}: runtime settings '{extra}' added after {} byte(s) of its own (DS_GAME_ARGS; copy in {})", own.len(), host.display());
-    Some(alloc_fd(Fd { kind: Kind::File { file, writable: false }, pos: Mutex::new(0), path: path.to_string() }))
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    {
+        crate::info!("title command line {path}: added runtime settings after {} byte(s) of title settings", own.len());
+        Some(alloc_fd(Fd { kind: Kind::Mem(Arc::new(merged.into_bytes())), pos: Mutex::new(0), path: path.to_string() }))
+    }
+    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    {
+        let host = crate::run_dir()?.join("title-commandline.txt");
+        std::fs::write(&host, merged.as_bytes()).ok()?;
+        let file = File::open(&host).ok()?;
+        crate::info!("title command line {path}: runtime settings '{extra}' added after {} byte(s) of its own (DS_GAME_ARGS; copy in {})", own.len(), host.display());
+        Some(alloc_fd(Fd { kind: Kind::File(file), pos: Mutex::new(0), path: path.to_string() }))
+    }
 }
 
 /// Whether `DS_SKIP_MOVIES` names this movie (its file name without `.bk2`, or `all`; the main

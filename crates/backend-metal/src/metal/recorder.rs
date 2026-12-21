@@ -238,7 +238,7 @@ impl Recorder for MetalRecorder<'_> {
             self.span.end_encoding();
             let encoder = self
                 .span
-                .command_buffer()
+                .command_buffer(GpuPurpose::CommandProcessor)
                 .blitCommandEncoder()
                 .expect("CP blit encoder");
             unsafe {
@@ -392,7 +392,7 @@ impl<'a> MetalRecorder<'a> {
             });
             unsafe { events.reached.notifyListener_atValue_block(&events.listener, sequence, block2::RcBlock::as_ptr(&block)); }
             self.span.end_encoding();
-            let cb = self.span.command_buffer();
+            let cb = self.span.command_buffer(GpuPurpose::CommandProcessor);
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*events.reached), sequence);
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*events.published), sequence);
             // A device error may prevent the event from reaching the listener.
@@ -428,7 +428,7 @@ impl<'a> MetalRecorder<'a> {
                     target.buffer.clone(), (to - target_base) as usize)
             };
             self.span.end_encoding();
-            let encoder = self.span.command_buffer().blitCommandEncoder().expect("CP copy encoder");
+            let encoder = self.span.command_buffer(GpuPurpose::CommandProcessor).blitCommandEncoder().expect("CP copy encoder");
             unsafe {
                 encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                     &source, source_offset, &target, target_offset, bytes as usize,
@@ -453,7 +453,7 @@ impl<'a> MetalRecorder<'a> {
             };
             self.span.end_encoding();
             if value == u32::from_le_bytes([value as u8; 4]) {
-                let encoder = self.span.command_buffer().blitCommandEncoder().expect("CP fill encoder");
+                let encoder = self.span.command_buffer(GpuPurpose::CommandProcessor).blitCommandEncoder().expect("CP fill encoder");
                 encoder.fillBuffer_range_value(&target, NSRange::new(offset, bytes as usize), value as u8);
                 encoder.endEncoding();
             } else {
@@ -472,7 +472,7 @@ impl<'a> MetalRecorder<'a> {
                     self.gpu.device.newComputePipelineStateWithFunction_error(&function).ok()
                 });
                 let Some(pipeline) = pipeline else { return false };
-                let encoder = self.span.encoder();
+                let encoder = self.span.encoder(GpuPurpose::CommandProcessor);
                 encoder.setComputePipelineState(pipeline);
                 let args = [(bytes / 4) as u32, value];
                 unsafe {

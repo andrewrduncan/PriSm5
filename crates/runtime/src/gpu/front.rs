@@ -108,6 +108,17 @@ struct Guest {
 }
 
 impl Guest {
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    fn read_command_words(at: u64, words: &mut [u32]) {
+        let bytes = std::mem::size_of_val(words);
+        if !cp::valid(at, bytes as u64)
+            || unsafe { crate::platform::sys::read_memory(at, words.as_mut_ptr().cast(), bytes) }
+                != bytes as isize
+        {
+            words.fill(0);
+        }
+    }
+
     fn pending_commands(&self, range: GuestRange) -> Option<gpu_backend::TicketSet> {
         #[cfg(all(target_os = "macos", feature = "metal"))]
         return super::backend::metal::command_writers(self.queue, range);
@@ -138,8 +149,22 @@ impl Host for Guest {
         cp::guest_readable(r.start, r.bytes)
     }
     fn word(&self, at: u64) -> u32 {
-        // (The title may be writing it.)
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        {
+            // The guest can unmap a command or register list after the
+            // walk's readability check, including while prior work retires.
+            let mut word = 0;
+            Self::read_command_words(at, std::slice::from_mut(&mut word));
+            word
+        }
+        #[cfg(not(all(target_os = "macos", feature = "metal")))]
         unsafe { std::ptr::read_volatile(at as *const u32) }
+    }
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    fn words(&self, at: u64, n: u64, to: &mut Vec<u32>) {
+        let start = to.len();
+        to.resize(start + n as usize, 0);
+        Self::read_command_words(at, &mut to[start..]);
     }
     fn pending(&self, r: Range) -> bool {
         let range = GuestRange { start: r.start, size: r.bytes };
@@ -343,4 +368,21 @@ impl Front {
         let Some(t) = self.guest.last else { return };
         while self.guest.backend.wait(t, Duration::from_millis(100)) == WaitResult::Timeout && !super::shutting_down() {}
     }
+}
+
+#[cfg(all(test, target_os = "macos", feature = "metal"))]
+#[test]
+fn command_snapshot_handles_revoked_mapping() {
+    let page = crate::mem::PAGE;
+    let base = crate::mem::arena_alloc(page, page);
+    let ptr = base as *mut libc::c_void;
+    unsafe { ptr.cast::<[u32; 2]>().write([19, 23]) };
+    let mut words = [0; 2];
+    Guest::read_command_words(base, &mut words);
+    assert_eq!(words, [19, 23]);
+
+    assert_eq!(unsafe { libc::mprotect(ptr, page as usize, libc::PROT_NONE) }, 0);
+    Guest::read_command_words(base, &mut words);
+    assert_eq!(unsafe { libc::mprotect(ptr, page as usize, libc::PROT_READ | libc::PROT_WRITE) }, 0);
+    assert_eq!(words, [0; 2]);
 }

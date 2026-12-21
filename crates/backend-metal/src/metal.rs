@@ -219,6 +219,9 @@ struct Profile {
     table_ns: AtomicU64,
     image_prepare_ns: AtomicU64,
     transfer_ns: AtomicU64,
+    dcc_ns: AtomicU64,
+    htile_ns: AtomicU64,
+    metadata_fill_ns: AtomicU64,
 }
 
 #[derive(Default)]
@@ -231,6 +234,7 @@ struct Counts {
     errors: BTreeMap<String, u64>,
     unaligned: u64,
     gpu_ns: u64,
+    gpu_purpose_ns: BTreeMap<&'static str, u64>,
     command_buffer_wait_ns: u64,
     command_buffers: u64,
     command_buffer_waits: u64,
@@ -407,6 +411,32 @@ impl LabelProgress {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GpuPurpose {
+    Upload,
+    Writeback,
+    Draw,
+    Dispatch,
+    CommandProcessor,
+}
+
+impl GpuPurpose {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Upload => "Image detile and upload",
+            Self::Writeback => "Image retile and writeback",
+            Self::Draw => "Guest draws",
+            Self::Dispatch => "Guest dispatches",
+            Self::CommandProcessor => "Command processor",
+        }
+    }
+}
+
+fn profile_gpu_purposes() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("DS_METAL_GPU_PURPOSES").is_some())
+}
+
 struct Span<'a> {
     id: QueueId,
     queue: CommandQueue,
@@ -417,6 +447,7 @@ struct Span<'a> {
     pending_colors: Vec<(u64, present::RenderedColor)>,
     callbacks: Vec<Completion>,
     cb: Option<Command>,
+    purpose: Option<GpuPurpose>,
     in_flight: Option<(Command, Arc<Completed>)>,
     gate: Option<(Event, u64)>,
     guest_wait: Option<Arc<Completed>>,
@@ -443,6 +474,7 @@ impl<'a> Span<'a> {
             pending_colors: Vec::new(),
             callbacks: Vec::new(),
             cb: None,
+            purpose: None,
             in_flight: None,
             gate: None,
             guest_wait: None,
@@ -458,9 +490,17 @@ impl<'a> Span<'a> {
         }
     }
 
-    fn command_buffer(&mut self) -> &ProtocolObject<dyn MTLCommandBuffer> {
+    fn command_buffer(&mut self, purpose: GpuPurpose) -> &ProtocolObject<dyn MTLCommandBuffer> {
+        if profile_gpu_purposes() && self.purpose != Some(purpose) {
+            // Submit without a CPU wait. Buffers retain their original queue order.
+            self.submit_buffer();
+            self.purpose = Some(purpose);
+        }
         self.cb.get_or_insert_with(|| {
             let cb = self.queue.commandBuffer().expect("Metal command buffer");
+            if let Some(purpose) = self.purpose {
+                cb.setLabel(Some(&NSString::from_str(purpose.label())));
+            }
             if let Some((event, value)) = self.gate.take() {
                 if event.signaledValue() < value {
                     cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), value);
@@ -470,13 +510,14 @@ impl<'a> Span<'a> {
         })
     }
 
-    fn encoder(&mut self) -> &ProtocolObject<dyn MTLComputeCommandEncoder> {
+    fn encoder(&mut self, purpose: GpuPurpose) -> &ProtocolObject<dyn MTLComputeCommandEncoder> {
         if self.encoder.is_none() {
-            self.encoder = Some(
-                self.command_buffer()
-                    .computeCommandEncoder()
-                    .expect("Metal compute encoder"),
-            );
+            let encoder = self.command_buffer(purpose)
+                .computeCommandEncoder().expect("Metal compute encoder");
+            if profile_gpu_purposes() {
+                encoder.setLabel(Some(&NSString::from_str(purpose.label())));
+            }
+            self.encoder = Some(encoder);
         }
         self.encoder.as_deref().unwrap()
     }
@@ -540,6 +581,7 @@ impl<'a> Span<'a> {
     fn submit_buffer(&mut self) {
         self.end_encoding();
         let Some(cb) = self.cb.take() else { return };
+        let purpose = self.purpose.take();
         let completed = Arc::new(Completed::pending(std::mem::take(&mut self.callbacks)));
         let previous = self.in_flight.as_ref().map(|(_, done)| done.clone());
         let state = completed.clone();
@@ -563,7 +605,11 @@ impl<'a> Span<'a> {
             let start = buffer.GPUStartTime();
             let end = buffer.GPUEndTime();
             if start > 0.0 && end.is_finite() && end >= start {
-                c.gpu_ns += ((end - start) * 1e9) as u64;
+                let ns = ((end - start) * 1e9) as u64;
+                c.gpu_ns += ns;
+                if let Some(purpose) = purpose {
+                    *c.gpu_purpose_ns.entry(purpose.label()).or_default() += ns;
+                }
             }
             if !ok {
                 record_reason(&mut c.errors, "GPU command buffer".into());
@@ -911,6 +957,7 @@ impl MetalGpu {
             if [r(0xB810), r(0xB814), r(0xB818)] == [0; 3] && r(0xB81C) >> 16 == 0 {
                 if let Some((address, size, value)) = metadata::full_fill(&code.words, launch, groups, user) {
                     span.finish("metadata fill")?;
+                    let _timer = Timing::start(&self.profile.metadata_fill_ns);
                     if self.regions.lock().unwrap().fill_metadata(address, size, value) {
                         return Ok(());
                     }
@@ -1029,11 +1076,11 @@ impl MetalGpu {
             .ok_or("region table allocation")?;
         if let Some(images) = &images && images.needs_upload() {
             span.end_encoding();
-            let uploads = images.blit(span.command_buffer(), false);
+            let uploads = images.blit(span.command_buffer(GpuPurpose::Upload), false);
             span.gpu_detile_uploads += uploads;
         }
         if span.bound_regions.as_ref().is_none_or(|bound| !std::ptr::eq(&**bound, &*table)) {
-            let encoder = span.encoder();
+            let encoder = span.encoder(GpuPurpose::Dispatch);
             unsafe {
                 if let Some(resources) = regions.resources.first() {
                     encoder.useResources_count_usage(
@@ -1046,7 +1093,7 @@ impl MetalGpu {
             }
             span.bound_regions = Some(table);
         }
-        let encoder = span.encoder();
+        let encoder = span.encoder(GpuPurpose::Dispatch);
         if let Some(images) = &images {
             images.bind(encoder);
         }
@@ -1087,7 +1134,7 @@ impl MetalGpu {
             }
             if images.needs_download() {
                 span.end_encoding();
-                images.blit(span.command_buffer(), true);
+                images.blit(span.command_buffer(GpuPurpose::Writeback), true);
             }
             if images.needs_cpu_writeback() {
                 span.finish("compute image CPU writeback")?;
@@ -1263,7 +1310,18 @@ impl Gpu for MetalGpu {
         let _ = write!(out, "CPU command buffer wait reasons (count, ms) {waits:?}; {} recorder label waits ({} ms); ",
             c.cpu_label_waits, c.cpu_label_wait_ns / 1_000_000);
 
+        if profile_gpu_purposes() {
+            let gpu_ms: Vec<_> = c.gpu_purpose_ns.iter()
+                .map(|(purpose, ns)| (purpose, ns / 1_000_000))
+                .collect();
+            let _ = write!(out, "GPU purpose ms {gpu_ms:?}; ");
+        }
+
         let profile = &self.profile;
+        if profile_gpu_purposes() {
+            let _ = write!(out, "CPU metadata ms (DCC, HTILE, fills) ({}, {}, {}); ",
+                ms(&profile.dcc_ns), ms(&profile.htile_ns), ms(&profile.metadata_fill_ns));
+        }
         let _ = write!(
             out,
             "CPU recording {} ms excluding command buffer waits, render lock {} ms, pipeline {} ms, mapping updates {} ms, region tables {} ms, image preparation {} ms, staging writeback {} ms; ",

@@ -835,6 +835,10 @@ pub(super) fn blit_staged(
     let encode_layout = || {
         if count != 0 {
             let encoder = cb.computeCommandEncoder().expect("image layout encoder");
+            if profile_gpu_purposes() {
+                let label = if download { "Retile image" } else { "Detile image" };
+                encoder.setLabel(Some(&NSString::from_str(label)));
+            }
             for transfer in transfers() {
                 transfer.encode_layout(&encoder, download);
             }
@@ -848,6 +852,10 @@ pub(super) fn blit_staged(
         encode_layout();
     }
     let encoder = cb.blitCommandEncoder().expect("image blit encoder");
+    if profile_gpu_purposes() {
+        let label = if download { "Texture to staging" } else { "Staging to texture" };
+        encoder.setLabel(Some(&NSString::from_str(label)));
+    }
     for transfer in transfers() {
         transfer.blit(&encoder, download);
     }
@@ -1553,9 +1561,6 @@ impl Cache {
         let sources: Vec<_> = parts.iter().map(|part| {
             regions.find(part.bytes.start, part.bytes.end - part.bytes.start)
         }).collect();
-        if sources.iter().all(Option::is_none) {
-            return Err("unmapped image".into());
-        }
         let identity: Vec<_> = sources.iter().map(|source| source.map(|(base, region)| {
             (base, region.generation, region.buffer.gpuAddress())
         })).collect();
@@ -1565,7 +1570,6 @@ impl Cache {
         if let Some(old) = self.sparse_reads.get(&key) {
             self.resident.remove(&resource_id(&old.texture));
         }
-        let pipeline = sparse_pipeline(device, &self.sparse_pipeline).ok_or("sparse image layout pipeline")?;
         let desc = view.descriptor();
         desc.setUsage(MTLTextureUsage::ShaderRead);
         let texture = device.newTextureWithDescriptor(&desc).ok_or("sparse image allocation")?;
@@ -1605,8 +1609,10 @@ impl Cache {
             if let Some(&(slice, _, _)) = resident.first() {
                 let offsets = view.layout.plane_offsets(mip_index, view.base_slice + slice as u32)
                     .upload_table(parts[slice].bytes.start - view.address);
+                let pipeline = sparse_pipeline(device, &self.sparse_pipeline)
+                    .ok_or("sparse image layout pipeline")?;
                 let upload = SparseUpload::new(
-                    device, pipeline.clone(), texture.clone(), resident, offsets,
+                    device, pipeline, texture.clone(), resident, offsets,
                     [mip.width, mip.height, view.bytes as u32], texture_size, level,
                 ).ok_or("sparse image transfer allocation")?;
                 staged.push(upload);
@@ -1795,8 +1801,14 @@ impl Cache {
                 } else {
                     None
                 };
-                let partial = backing.is_none() && snapshot.is_none()
-                    && !view.layout.thick() && view.bytes != 12 && t[6] & (1 << 21) == 0;
+                let dcc = t[6] & (1 << 21) != 0;
+                let split_backing = backing.is_none() && snapshot.is_none()
+                    && !view.layout.thick() && view.bytes != 12;
+                if split_backing && dcc && access != ImageAccess::Host {
+                    return Ok(None);
+                }
+                let partial = split_backing
+                    && (!dcc || regions.fragmented_dcc_is_expanded(t, view.format, &view.layout));
                 let incomplete_plane = |part: &ImagePart| {
                     let lo = part.bytes.start;
                     let hi = part.bytes.end;
@@ -1825,7 +1837,9 @@ impl Cache {
                     let (texture, uploads) = self.sparse_read(
                         device, regions, (words, binding.dim, view.cube), view, subresources,
                     ).inspect_err(|reason| trace_unmapped_image(regions, view, code_base, binding, &t, reason))?;
-                    if !textures.iter().any(|(other, _)| other.gpuResourceID() == texture.gpuResourceID()) {
+                    // The reference zero-initializes missing read-only planes,
+                    // including a view whose complete selected range is absent.
+                    if !uploads.is_empty() && !textures.iter().any(|(other, _)| other.gpuResourceID() == texture.gpuResourceID()) {
                         let id = resource_id(&texture);
                         if access == ImageAccess::Host {
                             let sources = subresources.iter().map(|part| {
@@ -2371,6 +2385,10 @@ fn bc4_sampler_and_dcc_snapshot_gpu_oracle() {
     assert_eq!(probe(&bind_bc4(&mut cache)), got);
     unsafe { regions.entries[&address].buffer.contents().cast::<u8>().as_ptr().write(128) };
     assert!((probe(&bind_bc4(&mut cache))[0][0] - 128.0 / 255.0).abs() < 0.002);
+    let absent = cache.prepare(&device, std::slice::from_ref(&binding), &Regions::default(), &[], 0)
+        .unwrap().unwrap();
+    assert!(!absent.needs_upload());
+    assert_eq!(probe(&absent).map(|rgba| rgba[0]), [0.0, 0.0, 0.0, 1.0]);
     let layout = tiling::layout(27, 2, 8, 4, 1).unwrap();
     let guest = make_buffer(layout.slice_size as usize);
     let meta = 0x31000u64;

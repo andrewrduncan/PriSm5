@@ -126,6 +126,8 @@ pub(super) struct Pass {
     encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
     copies: Vec<CopyImage>,
     gpu_copies: Vec<Arc<GpuUpload>>,
+    depth_stencil_copies: [(Option<usize>, Option<usize>); 2],
+    depth_stencil_written: [bool; 2],
     dynamic: Option<Dynamic>,
     pipeline: Option<RenderPipeline>,
     pipeline_key: Option<Key>,
@@ -178,7 +180,7 @@ impl Dynamic {
 }
 
 impl Pass {
-    pub(super) fn end(self, span: &mut Span) -> Result<(), String> {
+    pub(super) fn end(mut self, span: &mut Span) -> Result<(), String> {
         self.encoder.endEncoding();
         let colors = self.targets[..8].iter().zip(self.generations).filter_map(|(target, generation)| {
             let target = target.as_ref()?;
@@ -200,8 +202,22 @@ impl Pass {
                 format,
             }))
         });
+        // Depth and stencil used only for testing cannot change their guest
+        // backing. Remove transfers in descending slot order to keep indices.
+        for ((cpu, gpu), written) in self.depth_stencil_copies.into_iter()
+            .zip(self.depth_stencil_written).rev()
+        {
+            if !written {
+                if let Some(index) = cpu {
+                    self.copies.swap_remove(index);
+                }
+                if let Some(index) = gpu {
+                    self.gpu_copies.swap_remove(index);
+                }
+            }
+        }
         if !self.copies.is_empty() || !self.gpu_copies.is_empty() {
-            image::blit_staged(span.command_buffer(), &self.copies, &self.gpu_copies, &[], true);
+            image::blit_staged(span.command_buffer(GpuPurpose::Writeback), &self.copies, &self.gpu_copies, &[], true);
         }
         if self.copies.is_empty() {
             span.pending_colors.extend(colors);
@@ -856,6 +872,7 @@ impl MetalGpu {
         // Outside a continuing pass, synchronize tiled payload and metadata
         // before preparing any of the textures that can see them.
         span.finish("DCC color resolve")?;
+        let _timer = Timing::start(&self.profile.dcc_ns);
         let mut regions = self.regions.lock().unwrap();
         for target in targets.iter().flatten() {
             if let Some(dcc) = target.dcc {
@@ -1098,6 +1115,7 @@ impl MetalGpu {
             let z_layout = target_layout(z)?;
             let s_layout = stencil.map(target_layout).transpose()?;
             span.finish("HTILE resolve")?;
+            let _timer = Timing::start(&self.profile.htile_ns);
             let regions = self.regions.lock().unwrap();
             metadata.resolve(
                 &regions, (z.address, &z_layout, z.bytes),
@@ -1525,6 +1543,7 @@ impl MetalGpu {
             if target_extent.is_none() { desc.setDefaultRasterSampleCount(1); }
             let mut copies = Vec::new();
             let mut gpu_copies = Vec::new();
+            let mut depth_stencil_copies = [(None, None); 2];
             for (i, target) in targets.iter().enumerate() {
                 let Some(t) = target else {
                     continue;
@@ -1558,6 +1577,12 @@ impl MetalGpu {
                     a.setLoadAction(MTLLoadAction::Load);
                     a.setStoreAction(MTLStoreAction::Store);
                 }
+                if i >= 8 {
+                    depth_stencil_copies[i - 8] = (
+                        cpu_copy.as_ref().map(|_| copies.len()),
+                        gpu_copy.as_ref().map(|_| gpu_copies.len()),
+                    );
+                }
                 copies.extend(cpu_copy);
                 gpu_copies.extend(gpu_copy);
             }
@@ -1570,23 +1595,28 @@ impl MetalGpu {
             }
             if split_images {
                 for images in [&mesh_images, &fragment_images].into_iter().flatten() {
-                    span.gpu_detile_uploads += images.blit(span.command_buffer(), false);
+                    span.gpu_detile_uploads += images.blit(span.command_buffer(GpuPurpose::Upload), false);
                 }
             }
             if !copies.is_empty() || !gpu_copies.is_empty() {
-                let uploads = image::blit_staged(span.command_buffer(), &copies, &gpu_copies, &[], false);
+                let uploads = image::blit_staged(span.command_buffer(GpuPurpose::Upload), &copies, &gpu_copies, &[], false);
                 span.gpu_detile_uploads += uploads;
             }
             let encoder = span
-                .command_buffer()
+                .command_buffer(GpuPurpose::Draw)
                 .renderCommandEncoderWithDescriptor(&desc)
                 .ok_or("render encoder")?;
+            if profile_gpu_purposes() {
+                encoder.setLabel(Some(&NSString::from_str(GpuPurpose::Draw.label())));
+            }
             self.counts.lock().unwrap().render_passes += 1;
             span.render = Some(Pass {
                 targets,
                 encoder,
                 copies,
                 gpu_copies,
+                depth_stencil_copies,
+                depth_stencil_written: [false; 2],
                 dynamic: None,
                 pipeline: None,
                 depth: None,
@@ -1747,6 +1777,10 @@ impl MetalGpu {
             size([1, 1, 1]),
             size([mesh_threads, 1, 1]),
         );
+        pass.depth_stencil_written[0] |= d & 6 == 6;
+        let writes_stencil = |ops: u32, reference: u32| ops & 0xfff != 0 && reference & 0xff0000 != 0;
+        pass.depth_stencil_written[1] |= targets[9].is_some()
+            && (writes_stencil(sctl, front_ref) || writes_stencil(sctl >> 12, back_ref));
         for (target, generation) in targets[..8].iter().zip(generations) {
             if let (Some(target), Some(generation)) = (target, generation)
                 && target.dcc.is_some()
@@ -1771,7 +1805,7 @@ impl MetalGpu {
             let pass = span.render.take().unwrap();
             pass.end(span)?;
             for images in [&mesh_images, &fragment_images].into_iter().flatten() {
-                images.blit(span.command_buffer(), true);
+                images.blit(span.command_buffer(GpuPurpose::Writeback), true);
             }
             let images = [mesh_images, fragment_images];
             if images.iter().flatten().any(image::Bound::needs_cpu_writeback) {
@@ -1853,4 +1887,94 @@ fn renders_to_a_tail_mip_in_an_array_slice() {
     };
     assert_eq!(texel(target.mip as usize, 1, 1), [255, 0, 0, 255]);
     assert_eq!(texel(target.mip as usize + 1, 0, 0), [0x55; 4]);
+}
+
+#[cfg(test)]
+#[test]
+fn samples_linear_render_target_without_staging() {
+    use rdna::analysis::Prov::Const;
+
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        assert!(std::env::var_os("MSL_REQUIRE_GPU").is_none());
+        return;
+    };
+    let target = Target {
+        address: 0x10000,
+        width: 64,
+        height: 4,
+        swizzle: 0,
+        format: MTLPixelFormat::RGBA8Unorm,
+        bytes: 4,
+        class: 0,
+        permutation: [0, 1, 2, 3],
+        dcc: None,
+        levels: 1,
+        layers: 1,
+        mip: 0,
+        slice: 0,
+        volume: false,
+    };
+    let layout = target_layout(target).unwrap();
+    let buffer = device.newBufferWithLength_options(
+        layout.slice_size as usize, MTLResourceOptions::StorageModeShared,
+    ).unwrap();
+    let mut regions = Regions::default();
+    regions.entries.insert(target.address, Region {
+        size: layout.slice_size, generation: 1, buffer, retire: None,
+    });
+    let (attachment, copy) = texture(&device, &regions, target, false).unwrap();
+    assert!(copy.is_none());
+
+    let queue = device.newCommandQueue().unwrap();
+    let command = queue.commandBuffer().unwrap();
+    let desc = MTLRenderPassDescriptor::new();
+    let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+    color.setTexture(Some(&attachment));
+    color.setLoadAction(MTLLoadAction::Clear);
+    color.setClearColor(MTLClearColor { red: 1., green: 0., blue: 0., alpha: 1. });
+    color.setStoreAction(MTLStoreAction::Store);
+    command.renderCommandEncoderWithDescriptor(&desc).unwrap().endEncoding();
+    command.commit();
+
+    let binding = shader_msl::ImageBinding {
+        pc: 0, dim: 1, table: None, table_extent: None, written: false,
+        point_taps: false, depth_compare: false, unnormalized: false,
+        texture: [
+            (target.address >> 8) as u32, (56 << 20) | (3 << 30),
+            15 | (3 << 14), (9 << 28) | 0xfac, 0, 0, 0, 0,
+        ].into_iter().map(Const).collect(),
+        sampler: Some([0, 0, 0, 0].into_iter().map(Const).collect()),
+    };
+    let images = image::Cache::default().prepare_linear(&device, &[binding], &regions, &[], 0)
+        .unwrap().unwrap();
+    assert!(!images.needs_upload());
+
+    let source = NSString::from_str(r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        struct Images {
+            texture2d<float> color [[id(0)]];
+            sampler nearest [[id(3)]];
+        };
+        kernel void probe(constant Images& images [[buffer(5)]],
+                          device float4& result [[buffer(0)]]) {
+            result = images.color.sample(images.nearest, float2(0.5));
+        }
+    "#);
+    let library = device.newLibraryWithSource_options_error(&source, Some(&compile_options())).unwrap();
+    let function = library.newFunctionWithName(&NSString::from_str("probe")).unwrap();
+    let pipeline = device.newComputePipelineStateWithFunction_error(&function).unwrap();
+    let output = device.newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared).unwrap();
+    let sample = queue.commandBuffer().unwrap();
+    let encoder = sample.computeCommandEncoder().unwrap();
+    encoder.setComputePipelineState(&pipeline);
+    images.bind(&encoder);
+    unsafe { encoder.setBuffer_offset_atIndex(Some(&output), 0, 0); }
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
+    encoder.endEncoding();
+    sample.commit();
+    sample.waitUntilCompleted();
+    assert_eq!(command.status(), MTLCommandBufferStatus::Completed);
+    assert_eq!(sample.status(), MTLCommandBufferStatus::Completed);
+    assert_eq!(unsafe { output.contents().cast::<[f32; 4]>().as_ptr().read() }, [1., 0., 0., 1.]);
 }

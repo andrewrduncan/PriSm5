@@ -15,6 +15,27 @@ pub(super) struct Dcc {
 }
 
 impl Dcc {
+    fn from_view(t: [u32; 8], format: MTLPixelFormat) -> Result<Self, String> {
+        let (address, meta) = dcc_view_addresses(t)?;
+        let width = ((t[1] >> 30) | ((t[2] & 4095) << 2)) + 1;
+        let height = ((t[2] >> 14) & 16383) + 1;
+        let bytes = rdna::format::gfx10(((t[1] >> 20) & 511) as u16)
+            .filter(|f| !f.block && f.bytes().is_power_of_two())
+            .ok_or("unsupported DCC image format")?
+            .bytes();
+        let pipe_aligned = t[6] >> 19 & 1 != 0;
+        Ok(Self {
+            data: address,
+            meta,
+            width,
+            height,
+            format,
+            bytes,
+            pipe_aligned,
+            clear: [0; 2],
+        })
+    }
+
     /// Same single-sample SW_64KB_R_X class as the runtime's gfx10
     /// dcc_layout_from_color_regs. There is no verified guest GB_ADDR_CONFIG,
     /// so require the extent to agree across all compatible configurations.
@@ -275,6 +296,25 @@ impl Regions {
         dcc.resolve(self, layout, true)
     }
 
+    /// A split mapping can use the ordinary layout transfer when its
+    /// metadata proves that every texel is already expanded.
+    pub(super) fn fragmented_dcc_is_expanded(
+        &self,
+        t: [u32; 8],
+        format: MTLPixelFormat,
+        layout: &Layout,
+    ) -> bool {
+        let Ok(dcc) = Dcc::from_view(t, format) else { return false };
+        let extent = if layout.mips.len() == 1 {
+            dcc.extents().ok()
+        } else {
+            extent_bounds(dcc.chain_extents(layout))
+        };
+        extent.is_some_and(|(_, maximum)| {
+            dcc.inspect(self, layout, maximum).is_ok_and(|(_, code)| code == 0xff)
+        })
+    }
+
     pub(super) fn resolve_dcc_view(
         &self,
         t: [u32; 8],
@@ -282,24 +322,8 @@ impl Regions {
         layout: &Layout,
         written: bool,
     ) -> Result<Option<[u8; 16]>, String> {
-        let (address, meta) = dcc_view_addresses(t)?;
-        let width = ((t[1] >> 30) | ((t[2] & 4095) << 2)) + 1;
-        let height = ((t[2] >> 14) & 16383) + 1;
-        let bytes = rdna::format::gfx10(((t[1] >> 20) & 511) as u16)
-            .filter(|f| !f.block && f.bytes().is_power_of_two())
-            .ok_or("unsupported DCC image format")?
-            .bytes();
-        let pipe_aligned = t[6] >> 19 & 1 != 0;
-        let dcc = Dcc {
-            data: address,
-            meta,
-            width,
-            height,
-            format,
-            bytes,
-            pipe_aligned,
-            clear: [0; 2],
-        };
+        let dcc = Dcc::from_view(t, format)?;
+        let Dcc { data: address, meta, width, height, bytes, pipe_aligned, .. } = dcc;
         let has_attachment_history = self.dcc_attachment_history.get(&address).is_some_and(|&generation| {
             self.find(address, layout.slice_size)
                 .is_some_and(|(_, region)| region.generation == generation)
@@ -377,7 +401,7 @@ impl Regions {
         written: bool,
         guest_backed: bool,
     ) -> Result<Option<[u8; 16]>, String> {
-        let (_, maximum) = extent_bounds(dcc.chain_extents(layout)).ok_or("DCC metadata alignment")?;
+        let (minimum, maximum) = extent_bounds(dcc.chain_extents(layout)).ok_or("DCC metadata alignment")?;
         let witness = self.observed_fill(dcc.meta).filter(|&(size, value)| {
             value == u32::from_le_bytes([value as u8; 4])
                 && dcc.chain_extents(layout).any(|candidate| candidate == size)
@@ -398,7 +422,9 @@ impl Regions {
         if !written {
             return Ok(Some(texel));
         }
-        if witness.is_none_or(|(_, value)| value as u8 != code)
+        // A unique extent and the uniform bytes observed above are enough
+        // to define the clear, even if its producer was not a tracked fill.
+        if (minimum != maximum && witness.is_none_or(|(_, value)| value as u8 != code))
             || self.dcc.values().any(|other| overlaps(dcc.meta, size, other.dcc.meta, other.extent))
         {
             return Err("mipmapped DCC storage clear lacks a full fill".into());
@@ -442,16 +468,31 @@ fn mipmapped_dcc_clear_and_expanded_payload() {
     regions.entries.insert(dcc.meta, Region {
         size: extent.0 + 8, generation: 2, buffer: meta.clone(), retire: None,
     });
-    assert!(regions.fill_metadata(dcc.meta, extent.0, 0xc0c0c0c0));
+    // The clear was written without a tracked command-processor fill.
+    unsafe {
+        meta.contents().cast::<u8>().as_ptr().write_bytes(0xc0, extent.0 as usize);
+        meta.contents().cast::<u8>().as_ptr().add(extent.0 as usize).write_bytes(0x5a, 8);
+    }
+    let t = [
+        (dcc.data >> 8) as u32, (56 << 20) | (3 << 30),
+        63 | (127 << 14), (9 << 28) | (27 << 20), 0, 0,
+        (((dcc.meta >> 8) & 255) as u32) << 24 | (1 << 21) | (2 << 15), (dcc.meta >> 16) as u32,
+    ];
+    assert!(!regions.fragmented_dcc_is_expanded(t, dcc.format, &layout));
     assert_eq!(regions.resolve_dcc_chain(dcc, &layout, false, false).unwrap().unwrap()[..4], [255; 4]);
     assert_eq!(unsafe { meta.contents().cast::<u8>().as_ptr().read() }, 0xc0);
     assert_eq!(regions.resolve_dcc_chain(dcc, &layout, true, false).unwrap(), None);
+    regions.entries.get_mut(&dcc.data).unwrap().size /= 2;
+    assert!(regions.fragmented_dcc_is_expanded(t, dcc.format, &layout));
+    regions.entries.get_mut(&dcc.data).unwrap().size = layout.slice_size;
     assert_eq!(regions.resolve_dcc_chain(dcc, &layout, false, false).unwrap(), None);
     for (level, mip) in layout.mips.iter().enumerate() {
         let offset = layout.offset(level, 0, mip.width - 1, mip.height - 1) as usize;
         assert_eq!(unsafe { data.contents().cast::<u8>().as_ptr().add(offset).cast::<u32>().read() }, u32::MAX);
     }
-    unsafe { meta.contents().cast::<u8>().as_ptr().add(extent.0 as usize - 1).write(0xc0); }
+    let boundary = unsafe { meta.contents().cast::<u8>().as_ptr().add(extent.0 as usize) };
+    assert_eq!(unsafe { std::slice::from_raw_parts(boundary, 8) }, &[0x5a; 8]);
+    unsafe { boundary.sub(1).write(0xc0); }
     assert_eq!(regions.resolve_dcc_chain(dcc, &layout, false, false).unwrap_err(), "mipmapped nonuniform DCC metadata");
 }
 
