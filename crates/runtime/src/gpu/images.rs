@@ -5604,6 +5604,103 @@ pub fn prepare_native_colour_target(s: &Surface, guest_span: u64) -> Result<Prep
     })
 }
 
+/// Acquire the same cache identity as the prepared attachment, after the caller
+/// has completed translated recording and while no external image lease is live.
+/// The caller holds the route and guest mapping exclusion across the entire
+/// verification transaction, including its native and translated submissions.
+#[cfg(target_os = "linux")]
+fn native_colour_verify_guard(target: PreparedNativeColourTarget) -> Result<parking_lot::MutexGuard<'static, Option<Images>>, String> {
+    use hal::Backend;
+    use std::sync::atomic::Ordering;
+    let c = super::vk::try_ctx().ok_or("no Vulkan context")?;
+    if !c.image_export || c.compute.is_some() || super::exec::DEVICE_LOST.load(Ordering::Acquire) || super::vk::image_export::active() {
+        return Err("native colour verification disabled, busy or device lost".into());
+    }
+    let point = super::exec::next_seq().saturating_sub(1);
+    if super::exec::completed_seq() < point { return Err("translated batch not complete".into()); }
+    let guard = IMAGES.try_lock().ok_or("image cache busy")?;
+    let im = guard.as_ref().ok_or("cache uninitialized")?;
+    if super::vk::image_export::active() || super::exec::next_seq().saturating_sub(1) != point
+        || im.inflight.iter().any(|&(_, fence, _, _)| !hal::fence_status(fence).unwrap_or(false)) {
+        return Err("native colour verification has pending work".into());
+    }
+    let img = im.map.get(&target.key).ok_or("prepared colour target missing")?;
+    let key = img.key;
+    if img.image != target.image || img.mem.export_id() != Some(target.id) || !img.gpu_written || img.overwritten || img.source.is_some()
+        || key.format != hal::Format::R16G16B16A16_SFLOAT || key.levels != 1 || key.layers != 1 || key.ty3d || key.cube
+        || im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0)
+        || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
+        return Err("prepared colour target ownership, layout or backing changed".into());
+    }
+    native_colour_verify_complete(target, img.span)?;
+    Ok(guard)
+}
+
+#[cfg(target_os = "linux")]
+fn native_colour_verify_complete(target: PreparedNativeColourTarget, span: u64) -> Result<(), String> {
+    if super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire) { return Err("device lost during native colour verification".into()); }
+    let end = target.key.base.checked_add(target.span.max(span)).ok_or("target span overflow")?;
+    if crate::mem::repaged_since(target.key.base, end, target.repage) { return Err("prepared colour target remapped".into()); }
+    Ok(())
+}
+
+/// Read the full prepared RGBA16F target as tightly packed Vulkan texel bytes.
+/// Call with the route and mapping exclusion and no outstanding translated work.
+#[cfg(target_os = "linux")]
+pub fn native_colour_snapshot(target: PreparedNativeColourTarget) -> Result<Vec<u8>, String> {
+    let mut guard = native_colour_verify_guard(target)?;
+    let im = guard.as_mut().unwrap();
+    let span = im.map[&target.key].span;
+    let key = target.key;
+    let bytes = im.read_back_slice(target.image, key.format, hal::Aspects::COLOR, key.width, key.height, 0, 0, 1, 1)?;
+    native_colour_verify_complete(target, span)?;
+    Ok(bytes)
+}
+
+/// Restore a full tightly packed snapshot of the same prepared RGBA16F target.
+/// Call under the same verification transaction exclusion as native_colour_snapshot.
+#[cfg(target_os = "linux")]
+pub fn native_colour_restore(target: PreparedNativeColourTarget, bytes: &[u8]) -> Result<(), String> {
+    let mut guard = native_colour_verify_guard(target)?;
+    let im = guard.as_mut().unwrap();
+    let span = im.map[&target.key].span;
+    let key = target.key;
+    let size = u64::from(key.width).checked_mul(u64::from(key.height)).and_then(|pixels| pixels.checked_mul(8)).ok_or("target snapshot size overflow")?;
+    if bytes.len() as u64 != size { return Err("target snapshot size mismatch".into()); }
+    let (buffer, memory, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_SRC)?;
+    unsafe { std::slice::from_raw_parts_mut(ptr, bytes.len()).copy_from_slice(bytes); }
+    im.one_shot(|cmd| {
+        let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL | hal::Stages::HOST, hal::Stages::TRANSFER, &[before], &[]);
+        let region = hal::BufferImageCopy::default()
+            .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+            .image_extent(hal::Extent3D { width: key.width, height: key.height, depth: 1 });
+        hal::Cmd::raw(cmd).copy_buffer_to_image(buffer, target.image, hal::Layout::General, &[region]);
+        let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+    });
+    hal::free_buffer(buffer, memory);
+    native_colour_verify_complete(target, span)
+}
+
+/// Fill the full prepared RGBA16F attachment with a typed Vulkan colour.
+/// Call under the same verification transaction exclusion as native_colour_snapshot.
+#[cfg(target_os = "linux")]
+pub fn native_colour_fill(target: PreparedNativeColourTarget, colour: [f32; 4]) -> Result<(), String> {
+    let mut guard = native_colour_verify_guard(target)?;
+    let im = guard.as_mut().unwrap();
+    let span = im.map[&target.key].span;
+    let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+    im.one_shot(|cmd| {
+        let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+        hal::Cmd::raw(cmd).clear_color_image(target.image, hal::Layout::General, hal::ClearColor::Float(colour), &[range]);
+        let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+    });
+    native_colour_verify_complete(target, span)
+}
+
 #[cfg(target_os = "linux")]
 enum NativeColourTargets<'a> {
     Base(&'a [(u64, u64)]),
@@ -15618,6 +15715,60 @@ mod export_lease_tests {
         let lease = unsafe { export_draw_exact_why(fresh, &[], &[], None, None) }.unwrap();
         unsafe { lease.cancel() }.unwrap();
         assert!(!super::super::vk::image_export::active());
+        assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1 DS_SECTIONS=1 DS_TRACK=1; run under GPU lock"]
+    fn typed_colour_verification_preserves_optimal_image() {
+        crate::mem::reserve_guest_range().unwrap();
+        let other = prepare();
+        let base = crate::mem::GUEST_BASE + 0x0100_0000;
+        let mut t = Tsharp::decode(&[0x038b3b00, 0xc4700000, 0x00b3c13f, 0x91b00fac, 0, 0x00700000, 0, 0]);
+        t.base = base;
+        let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "typed optimal colour verifier test").unwrap();
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize); }
+        let key = Images::key_of(&t).unwrap();
+        with(|im| {
+            im.view_full(&t, true, 0, Some(hal::ViewDim::D2), None).unwrap();
+            im.reap(0, 0);
+            assert_eq!(im.map[&key].mem.export_handle(), ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        });
+        let surface = Surface { base, format: key.format, width: key.width, height: key.height, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, cmask: false, clear: [0; 2] };
+        let target = prepare_native_colour_target(&surface, span).unwrap();
+        native_colour_fill(target, [1.0, 0.5, 0.25, 0.0]).unwrap();
+        let original = native_colour_snapshot(target).unwrap();
+        assert_eq!(original.len(), 1280 * 720 * 8);
+        assert!(original.chunks_exact(8).all(|pixel| pixel == [0, 60, 0, 56, 0, 52, 0, 0]));
+        native_colour_fill(target, [0.0, 1.0, 0.0, 1.0]).unwrap();
+        let sentinel = native_colour_snapshot(target).unwrap();
+        assert!(sentinel.chunks_exact(8).all(|pixel| pixel == [0, 0, 0, 60, 0, 0, 0, 60]));
+        assert!(native_colour_restore(target, &original[..original.len() - 1]).is_err());
+        assert_eq!(native_colour_snapshot(target).unwrap(), sentinel);
+        native_colour_restore(target, &original).unwrap();
+        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        let lease = unsafe { export(other) }.unwrap();
+        assert!(native_colour_snapshot(target).is_err());
+        assert!(native_colour_fill(target, [0.0; 4]).is_err());
+        assert!(native_colour_restore(target, &original).is_err());
+        unsafe { lease.cancel() }.unwrap();
+        with(|im| { merge_clear(&mut im.pending_clears, key, 0x1234, Some(0), 0); });
+        assert!(native_colour_snapshot(target).is_err());
+        assert!(native_colour_fill(target, [0.0; 4]).is_err());
+        with(|im| { im.pending_clears.remove(&key); });
+        assert_eq!(native_colour_snapshot(target).unwrap(), original);
+        with(|im| {
+            let (retired, _, _) = im.drop_image(&key).unwrap();
+            super::super::exec::bury_images(vec![retired]);
+        });
+        let fresh = prepare_native_colour_target(&surface, span).unwrap();
+        assert_ne!(fresh.id, target.id);
+        assert!(native_colour_snapshot(target).is_err());
+        assert!(native_colour_restore(target, &original).is_err());
+        ::platform::guestmem::repaged(base, crate::mem::PAGE);
+        assert!(native_colour_snapshot(fresh).is_err());
         assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
     }
 
