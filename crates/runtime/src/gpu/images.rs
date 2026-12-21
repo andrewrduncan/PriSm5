@@ -5461,6 +5461,11 @@ fn gfx12_title_sample_address(bytes: &[u8], format: u32, linear: bool) -> Option
 }
 
 #[cfg(target_os = "linux")]
+fn title_rgba8_mip_words(words: &[u32; 8]) -> bool {
+    (words[1] & !0xff) == 0xc2aa0000 && words[2..] == [0x00ffc0ff, 0x91ba0fac, 0, 0x00400000, 0, 0]
+}
+
+#[cfg(target_os = "linux")]
 fn native_sample_current(img: &Image) -> bool {
     native_sample_current_for_view(img, false)
 }
@@ -6023,6 +6028,20 @@ unsafe fn export_draw_targets_inner(targets: &[(u64, u64)], samples: &[PreparedN
                 };
                 let address = check(&desc)?;
                 if backing.size != size || backing.alignment < alignment || address % backing.alignment != 0 || address != check(&allocation_descriptor)? { return None; }
+            }
+            if c.gfx11_image_export && sample.key.format == hal::Format::R8G8B8A8_UNORM
+                && (sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.ty3d, sample.key.cube) == (1024, 1024, 1, 11, false, false) {
+                let backing = &sampled_backings[index];
+                if tex.gpu_written || sample.source.is_none() || backing.modifier.is_some()
+                    || sample.view_key.1 != hal::ViewDim::D2 || sample.view_key.2 != 0 || sample.view_key.3 != 11
+                    || sample.view_key.4 != 0 || sample.view_key.5 != 1 { return None; }
+                let class = |bytes: &[u8]| -> Option<u64> {
+                    let address = super::vk::image_export::descriptor_address(bytes)?;
+                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                    title_rgba8_mip_words(&words).then_some(address)
+                };
+                let address = class(&desc)?;
+                if backing.size != 5_636_096 || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
             }
             if c.gfx11_image_export && sample.key.format == hal::Format::R32_UINT && sampled_backings[index].modifier.is_none()
                 && (sample.key.width, sample.key.height) != (1280, 720) {
@@ -16037,6 +16056,45 @@ mod export_lease_tests {
             eprintln!("title RGBA8 sample {i} descriptor {:02x?} size {}", view.descriptor, backing.size);
         }
         unsafe { lease.cancel() }.unwrap();
+    }
+
+    #[test]
+    fn title_rgba8_mip_host_descriptor() {
+        let mut words = [0x01002000, 0xc2aa0080, 0x00ffc0ff, 0x91ba0fac, 0, 0x00400000, 0, 0];
+        assert!(title_rgba8_mip_words(&words));
+        words[1] = 0xc2aa0001;
+        assert!(title_rgba8_mip_words(&words));
+        words[3] = 0x91b90fac;
+        assert!(!title_rgba8_mip_words(&words));
+    }
+
+    #[test]
+    #[ignore = "requires gfx1151 RADV GPU, DS_IMAGE_EXPORT=1, DS_TRACK=1; run under GPU lock"]
+    fn sampled_title_rgba8_mip_chain() {
+        crate::mem::reserve_guest_range().unwrap();
+        let target = prepare();
+        let mut tex = Tsharp::decode(&[0x030f1000, 0xc3800000, 0x80ffc0ff, 0x909a0fac, 0, 0x000000a0, 0, 0]);
+        tex.base = crate::mem::GUEST_BASE + 0x0100_0000;
+        assert_eq!((tex.width, tex.height, tex.last_level, tex.max_mip), (1024, 1024, 10, 10));
+        let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native title RGBA8 mip test").unwrap();
+        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x80, span as usize) };
+        let lease = (0..8).find_map(|_| {
+            let sample = prepare_native_sample(&tex, None);
+            with(|im| im.one_shot(|_| {}));
+            unsafe { export_draw(target, crate::mem::PAGE, &[sample?]) }
+        }).expect("RGBA8 full mip chain");
+        let backing = &lease.sampled_backings[0];
+        assert!(backing.modifier.is_none());
+        eprintln!("title RGBA8 mip chain descriptor {:02x?}, allocation {:02x?}, size {} align {}", lease.sampled_views[0].descriptor, lease.sampled_views[0].allocation_descriptor, backing.size, backing.alignment);
+        unsafe { lease.cancel() }.unwrap();
+        let key = Images::key_of(&tex).unwrap();
+        for mip in 0..=10 {
+            let (_, bytes) = with(|im| im.diagnostic_read(key, mip, 0, true, false)).unwrap();
+            assert_eq!(bytes.len(), (1024usize >> mip).pow(2) * 4);
+            assert!(bytes.iter().all(|&byte| byte == 0x80), "mip {mip}");
+        }
     }
 
     #[test]
