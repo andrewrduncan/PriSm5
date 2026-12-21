@@ -1150,22 +1150,27 @@ fn table_views(m: &Mirror, sh: &Shadow, table_at: u64, slots: &[usize], backings
     for (v, &slot) in views.iter().zip(slots) {
         let (b, imported) = (&backings[v.backing], &sampled[v.backing]);
         let view = graphics::RadvImageView { descriptor: &v.descriptor, allocation_descriptor: &v.allocation_descriptor, va: imported.va, size: b.size, alignment: b.alignment };
-        let t = match b.modifier {
-            // DMA_BUF colour images (sampled render targets): NATIVE's calibrated classes. A
-            // linear plane must be tightly pitched: its width times 8 already meets RADV's
-            // 256-byte pitch alignment (width % 32 == 0) and the allocation holds less than
-            // one row more than width x 8 x height, so no padded pitch fits.
-            Some(modifier) => {
-                let w = |i: usize| u32::from_le_bytes(v.allocation_descriptor[i * 4..i * 4 + 4].try_into().unwrap());
-                let (tw, th) = (((w(1) >> 30) | ((w(2) & 0xfff) << 2)) as u64 + 1, ((w(2) >> 14) & 0x3fff) as u64 + 1);
-                if modifier == 0 && !(tw % 32 == 0 && b.size >= tw * 8 * th && b.size < tw * 8 * (th + 1)) {
-                    return Err(format!("table slot {slot}: linear {tw}x{th} backing of {} bytes is not tightly pitched", b.size));
+        let t = if let Some(layout) = v.qualified_layout {
+            graphics::relocate_qualified_radv_sampled_view(gfx, view, layout)
+                .ok_or_else(|| format!("table slot {slot}: imported RADV view no longer matches the qualified layout"))?
+        } else {
+            match b.modifier {
+                // DMA_BUF colour images (sampled render targets): NATIVE's calibrated classes. A
+                // linear plane must be tightly pitched: its width times 8 already meets RADV's
+                // 256-byte pitch alignment (width % 32 == 0) and the allocation holds less than
+                // one row more than width x 8 x height, so no padded pitch fits.
+                Some(modifier) => {
+                    let w = |i: usize| u32::from_le_bytes(v.allocation_descriptor[i * 4..i * 4 + 4].try_into().unwrap());
+                    let (tw, th) = (((w(1) >> 30) | ((w(2) & 0xfff) << 2)) as u64 + 1, ((w(2) >> 14) & 0x3fff) as u64 + 1);
+                    if modifier == 0 && !(tw % 32 == 0 && b.size >= tw * 8 * th && b.size < tw * 8 * (th + 1)) {
+                        return Err(format!("table slot {slot}: linear {tw}x{th} backing of {} bytes is not tightly pitched", b.size));
+                    }
+                    graphics::relocate_gfx11_sampled_radv_colour_modifier_view(gfx, view, modifier)
                 }
-                graphics::relocate_gfx11_sampled_radv_colour_modifier_view(gfx, view, modifier)
+                None => graphics::relocate_radv_image_view(gfx, view),
             }
-            None => graphics::relocate_radv_image_view(gfx, view),
-        }
-        .ok_or_else(|| format!("table slot {slot}: RADV view descriptor not relocatable (modifier {:?})", b.modifier))?;
+            .ok_or_else(|| format!("table slot {slot}: RADV view descriptor not relocatable (modifier {:?})", b.modifier))?
+        };
         sh.table.write(table_at + slot as u64 * 32, &t.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
     }
     Ok(sampled)
