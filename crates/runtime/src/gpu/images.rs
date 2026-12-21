@@ -5878,7 +5878,7 @@ fn gfx11_r32_float_mips_current(img: &Image) -> bool {
         && img.layout.is_some() && img.gpu_parts.is_empty() && img.part_gens.is_empty()
         && img.block_gen == 0 && img.write_gen != 0
         && img.mip_gens.len() == img.key.levels as usize
-        && img.mip_gens.iter().all(|&gen| gen != 0)
+        && img.mip_gens.iter().all(|&generation| generation != 0)
         && img.mip_gens.iter().max() == Some(&img.write_gen)
         && img.mem.export_handle() == ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
         && img.mem.offset == 0 && img.mem.slab().is_none()
