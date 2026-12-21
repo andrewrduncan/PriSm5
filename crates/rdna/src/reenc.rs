@@ -549,6 +549,19 @@ fn vsharp_user(i: &Inst) -> Result<Option<bool>, Refusal> {
     }
 }
 
+/// Hang guard (D4, every native path that converts V#s): a typed, structured (IDXEN) buffer
+/// access whose format is narrower than a dword. A 16-bit typed store at offset == stride hung
+/// the gfx1151 compute ring (probe 9a11eb75); loads stay out too (R2 11:40Z, one rule). The
+/// format is the instruction's own for MTBUF, the descriptor's for MUBUF `_format_` forms.
+pub fn typed_sub_dword_hang(i: &Inst, descriptor_format: u8) -> bool {
+    let typed = match i.enc {
+        Enc::Mtbuf => Some(i.mtbuf_format() as u16),
+        Enc::Mubuf if i.base_name().is_some_and(|n| n.contains("_format_")) => Some(descriptor_format as u16),
+        _ => None,
+    };
+    i.buf_idxen() && typed.and_then(crate::format::gfx10).is_some_and(|f| !f.block && f.bits[0] != 0 && f.bits[0] < 32)
+}
+
 /// Select plain buffer conversions from proven descriptor snapshots, indexed by
 /// `Plan::resources`. The caller establishes that the flags and format in each
 /// snapshot hold at every dynamic use, including after any GPU writes. Base and
@@ -578,6 +591,9 @@ pub fn plain_vsharp_uses(
         let guest_format = bits(words[3], 12, 7) as u8;
         if formatted && host_vsharp_format(guest_format).is_none() {
             return Err(Refusal(format!("{:#x}: V# format {guest_format} has no corresponding host format", i.pc)));
+        }
+        if typed_sub_dword_hang(i, guest_format) {
+            return Err(Refusal(format!("{:#x}: typed sub-dword structured access (gfx1151 OOB hang class, 9a11eb75)", i.pc)));
         }
         uses.push(VsharpUse { pc: i.pc, guest_format: Some(guest_format), scalar_byte_stride: false });
     }
@@ -2133,6 +2149,39 @@ mod tests {
             assert_eq!(&sgprs[desc as usize..desc as usize + 8], &expected);
             assert_eq!(sgprs[47], 1);
         }
+    }
+
+    #[test]
+    fn typed_sub_dword_structured_access_is_the_hang_class() {
+        use crate::asm::Src::I;
+        let first = |build: &dyn Fn(&mut Asm)| {
+            let mut a = Asm::new();
+            build(&mut a);
+            a.end();
+            crate::decode_program(&a.words()).unwrap()[0]
+        };
+        let (r16, r32, rg16) = (sixteen(), 20u8, 29u8);
+        // MUBUF typed: the descriptor's format decides; structured (IDXEN) only.
+        let store = first(&|a| a.mubuf("buffer_store_format_x", 1, 0, 4, I(0), 0, false, true));
+        let load = first(&|a| a.mubuf("buffer_load_format_x", 1, 0, 4, I(0), 0, false, true));
+        let raw = first(&|a| a.mubuf("buffer_store_format_x", 1, 0, 4, I(0), 0, true, false));
+        let untyped = first(&|a| a.mubuf("buffer_store_dword", 1, 0, 4, I(0), 0, false, true));
+        assert!(typed_sub_dword_hang(&store, r16));
+        assert!(typed_sub_dword_hang(&load, r16));
+        assert!(typed_sub_dword_hang(&store, rg16), "16-bit components");
+        assert!(!typed_sub_dword_hang(&store, r32));
+        assert!(!typed_sub_dword_hang(&raw, r16), "not structured");
+        assert!(!typed_sub_dword_hang(&untyped, r16), "untyped");
+        // MTBUF: the instruction's own format, whatever the descriptor says.
+        let t16 = first(&|a| a.mtbuf("tbuffer_store_format_x", 1, 0, 4, I(0), 0, false, true, r16 as u32));
+        let t32 = first(&|a| a.mtbuf("tbuffer_store_format_x", 1, 0, 4, I(0), 0, false, true, r32 as u32));
+        assert!(typed_sub_dword_hang(&t16, r32));
+        assert!(!typed_sub_dword_hang(&t32, r16));
+    }
+
+    /// The gfx10 buffer format id of 16_UNORM.
+    fn sixteen() -> u8 {
+        (0..128u16).find(|&i| crate::format::gfx10(i).is_some_and(|f| f.bits == [16, 0, 0, 0] && !f.block)).unwrap() as u8
     }
 
     #[test]
