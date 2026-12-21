@@ -29,6 +29,7 @@ struct CodePair {
     ps_user: Vec<u32>,
     regs: Vec<(u32, u32)>,
     targets: Vec<(u32, u32, u32, u64, u32)>,
+    count: u32,
 }
 
 impl CodePair {
@@ -45,6 +46,7 @@ impl CodePair {
             ps_user: d.ps.user.clone(),
             regs: d.regs.clone(),
             targets: d.targets.clone(),
+            count: d.count,
         }
     }
 }
@@ -104,8 +106,9 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
     };
     let attrib3 = d.regs.iter().find(|r| r.0 == 0x28ee0).map_or(0, |r| r.1);
     let (h, w) = ((dims & 0x3fff) + 1, ((dims >> 14) & 0x3fff) + 1);
+    let primitive = d.regs.iter().find(|r| r.0 == 0x30908).map_or(0, |r| r.1 & 0x3f);
     if m.dev.info.device_id != 0x7550 || d.index.is_some() || d.instances != 1 || d.depth
-        || d.count != 6 || info != 0x0004_0730 || w != 1920 || h != 540 || base == 0
+        || !matches!((d.count, primitive), (6, 4) | (4, 6)) || info != 0x0004_0730 || w != 1920 || h != 540 || base == 0
         || view != 0 || dims >> 28 != 0 || attrib3 & 0x1fff != 0 || (attrib3 >> 24) & 3 != 1
         || !d.es.color_only || !d.ps.color_only
     {
@@ -316,17 +319,17 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
         return Err("STOP colour target remapped during guarded handoff".into());
     }
     let Some(scratch) = scratch else {
-        return Ok(format!("auto 6x1, target 0 {base:#x}, {identity}"));
+        return Ok(format!("auto {}x1, target 0 {base:#x}, {identity}", d.count));
     };
     let len = size as usize;
     let before = unsafe { std::slice::from_raw_parts(scratch.before_native.cpu, len) };
     let after = unsafe { std::slice::from_raw_parts(scratch.native.cpu, len) };
     let changed = before.iter().zip(after).filter(|(x, y)| x != y).count();
-    let note = format!("auto 6x1, target 0 {base:#x}, {changed} bytes changed, {identity}");
+    let note = format!("auto {}x1, target 0 {base:#x}, {changed} bytes changed, {identity}", d.count);
     // A zero-change comparison cannot certify that the shader wrote pixels.
     let clean_pair = if changed > 0 { pair } else { None };
-    let replay_original = replacement && verify_fill();
-    let replacement_draw = (replay_original && clean_pair.is_some()).then(|| d.clone());
+    let replay_original = verify_fill();
+    let replacement_draw = (replacement && replay_original && clean_pair.is_some()).then(|| d.clone());
     *PENDING.lock() = Some(Verify { base, span, backing_id, size, scratch, note: note.clone(), clean_pair, replay_original, replacement_draw });
     Ok(note)
 }
@@ -490,6 +493,9 @@ mod tests {
         };
         let key = CodePair::new(&draw);
         assert!(key == CodePair::new(&draw));
+        draw.count = 4;
+        assert!(key != CodePair::new(&draw));
+        draw.count = 6;
         draw.ps.user[0] = 2;
         assert!(key != CodePair::new(&draw));
         draw.ps.user[0] = 1;
