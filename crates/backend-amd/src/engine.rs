@@ -1087,8 +1087,31 @@ fn ptr(read: &mut dyn FnMut(u64) -> Option<u32>, p: &Ptr, user: &[u32], code_bas
 /// The whole GFX11 data extent of each image descriptor (MEM's `gfx11_data_range`), or the first
 /// whose extent cannot be determined.
 fn texture_extents(images: &[Option<[u32; 8]>]) -> Result<Vec<(u64, u64)>, (usize, &'static str)> {
+    texture_extents_with(images, extent_strict())
+}
+
+/// DS_NATIVE_EXTENT_STRICT=1: a T# whose extent MEM's decoder can't determine is skipped.
+/// Otherwise only its base page is checked and the T# counted in `EXTENT_UNKNOWN`: the first
+/// evo run skipped about 110 nodes a flip on undetermined classes (sparse/auxiliary/swizzle).
+fn extent_strict() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("DS_NATIVE_EXTENT_STRICT").is_ok_and(|v| v == "1"))
+}
+
+/// Passed-through T#s whose extent was undetermined (base page checked only).
+pub static EXTENT_UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn texture_extents_with(images: &[Option<[u32; 8]>], strict: bool) -> Result<Vec<(u64, u64)>, (usize, &'static str)> {
     images.iter().enumerate().filter_map(|(i, d)| d.map(|d| (i, d))).map(|(i, d)| {
-        crate::native_images::GuestTexture::decode(d).gfx11_data_range().map(|r| (r.start, r.end - r.start)).map_err(|why| (i, why))
+        let t = crate::native_images::GuestTexture::decode(d);
+        match t.gfx11_data_range() {
+            Ok(r) => Ok((r.start, r.end - r.start)),
+            Err(why) if strict => Err((i, why)),
+            Err(_) => {
+                EXTENT_UNKNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok((t.base(), 4096))
+            }
+        }
     }).collect()
 }
 
@@ -1303,6 +1326,10 @@ impl Backend for NativeBackend {
             code.stats[3]
         );
         drop(code);
+        let unknown = EXTENT_UNKNOWN.load(Ordering::Relaxed);
+        if unknown > 0 {
+            let _ = write!(out, "T# extents undetermined (base page checked): {unknown}; ");
+        }
         if let Some(r) = self.refused.get() {
             let _ = write!(out, "refused: {r} ({}); ", self.drained.get().map_or("", |d| d.as_str()));
         }
@@ -1626,7 +1653,10 @@ mod access_tests {
         // A compressed (auxiliary) layout's extent is undetermined: refused, naming the slot.
         let mut compressed = linear;
         compressed[6] |= 1 << 21;
-        assert_eq!(texture_extents(&[Some(linear), Some(compressed)]).unwrap_err().0, 1);
+        assert_eq!(texture_extents_with(&[Some(linear), Some(compressed)], true).unwrap_err().0, 1);
+        // Not strict: an undetermined extent is checked at its base page.
+        let loose = texture_extents_with(&[Some(compressed)], false).unwrap();
+        assert_eq!(loose, vec![(crate::native_images::GuestTexture::decode(compressed).base(), 4096)]);
     }
 
 }
