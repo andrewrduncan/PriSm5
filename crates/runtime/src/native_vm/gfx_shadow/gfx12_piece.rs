@@ -9,6 +9,10 @@ use std::os::fd::AsRawFd;
 /// The first title class uses the calibrated direct-buffer ABI. All other
 /// input and effect families are refused by the same program proof.
 pub(crate) fn access(d: &DrawIn) -> Result<Vec<(u64, u64)>, String> {
+    Ok(access_with_protection(d)?.into_iter().map(|(range, _)| range).collect())
+}
+
+fn access_with_protection(d: &DrawIn) -> Result<Vec<((u64, u64), u32)>, String> {
     if !gfx12_verify::program_class(d)
         || d.dcc_meta != 0
         || d.depth_target.is_some()
@@ -38,11 +42,11 @@ pub(crate) fn access(d: &DrawIn) -> Result<Vec<(u64, u64)>, String> {
         {
             return Err("GFX12 piece shader range".into());
         }
-        reads.push((stage.launch.code_base, len));
+        reads.push(((stage.launch.code_base, len), crate::mem::PROT_CPU_READ));
         for raw in &stage.buffers {
-            reads.push(crate::gpu::native_cs::vsharp_range(
+            reads.push((crate::gpu::native_cs::vsharp_range(
                 raw.as_ref().ok_or("GFX12 piece V# missing")?,
-            )?);
+            )?, crate::mem::PROT_CPU_READ | crate::mem::PROT_GPU_READ));
         }
     }
     Ok(reads)
@@ -59,7 +63,8 @@ pub(super) fn encode(
     let [(d, images)] = draws else {
         return Err("GFX12 title piece requires one draw".into());
     };
-    if access(d)? != reads {
+    let checked = access_with_protection(d)?;
+    if !checked.iter().map(|(range, _)| *range).eq(reads.iter().copied()) {
         return Err("GFX12 piece Access changed".into());
     }
     let target = single_target(d)?;
@@ -81,28 +86,15 @@ pub(super) fn encode(
         .checked_add(target.span)
         .ok_or("GFX12 piece target span overflow")?;
     let mut physical = Vec::with_capacity(reads.len() + 1);
-    for (idx, (base, size)) in reads
-        .iter()
-        .copied()
-        .chain([(target.base, target.span)])
-        .enumerate()
-    {
-        let end = base
-            .checked_add(size)
-            .ok_or("GFX12 piece Access overflow")?;
-        let colour = idx == reads.len();
+    let inputs = checked.into_iter().map(|(range, prot)| (range, prot, false));
+    let colour = std::iter::once(((target.base, target.span), crate::mem::PROT_GPU_WRITE, true));
+    for ((base, size), required, colour) in inputs.chain(colour) {
+        let end = base.checked_add(size).ok_or("GFX12 piece Access overflow")?;
         if (!colour && base < target_end && target.base < end)
             || crate::gpu::exec::title_piece_input_pending(base, size)
         {
             return Err("GFX12 piece input overlaps target or has pending writes".into());
         }
-        let required = if colour {
-            crate::mem::PROT_GPU_WRITE
-        } else if idx == 0 || idx == 3 {
-            crate::mem::PROT_CPU_READ
-        } else {
-            crate::mem::PROT_CPU_READ | crate::mem::PROT_GPU_READ
-        };
         let vma = mapping
             .find(base)
             .filter(|vma| end <= vma.end() && vma.prot & required == required)

@@ -710,7 +710,7 @@ pub fn admit_draw(regs: &(impl GfxRegs + ?Sized), mut d: DrawIn) -> Result<Prepa
         }
         None => None,
     };
-    let buffer_reads = if crate::native_vm::gfx_shadow::gfx12_active() {
+    let buffer_reads = if title_piece_enabled() {
         crate::native_vm::gfx_shadow::gfx12_piece::access(&d)
             .map_err(|_| Why::Refused("GFX12 piece shader, effects or Access unproved"))?
     } else {

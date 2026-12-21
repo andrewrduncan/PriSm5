@@ -1926,6 +1926,9 @@ pub(crate) fn encode_piece(draws: &[(&DrawIn, DrawImages<'_>)], mut verify_count
         return Err("STOP piece encoder after device loss".into());
     }
     if g.as_ref().unwrap().gfx12 {
+        if !crate::gpu::native_gfx::title_piece_enabled() {
+            return Err("GFX12 title graphics pieces are disabled".into());
+        }
         return gfx12_piece::encode(m, g, draws, reads, mapping);
     }
     let sh = g.as_mut().unwrap();
