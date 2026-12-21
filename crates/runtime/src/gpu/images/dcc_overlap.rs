@@ -6,6 +6,7 @@ use super::*;
 /// Complete guest metadata interval, established by guest layout proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeDccMetadataExtent {
+    pub owner: ImageKey,
     pub base: u64,
     pub span: u64,
 }
@@ -65,6 +66,7 @@ impl PreparedNativeDccOverlap {
     pub(super) fn current(&self, im: &Images) -> Result<(), &'static str> {
         let target = self.target;
         let dcc = target.dcc.ok_or("metadata proof missing")?;
+        if metadata_extent_query(im, &self.surface)? != self.extents { return Err("cache metadata extent proof changed"); }
         if self.guest_ranges().any(|(base, size)| base.checked_add(size).is_none_or(|end| crate::mem::repaged_since(base, end, target.repage))) {
             return Err("metadata owner mapping changed");
         }
@@ -107,7 +109,7 @@ fn owner_states(im: &Images, target: PreparedNativeColourTarget, extents: &[Nati
     }
     let mut owners: Vec<DccOwnerState> = Vec::new();
     for (base, key) in bindings {
-        let meta = extents.iter().find(|m| m.base == base).copied().ok_or("metadata owner extent unknown")?;
+        let meta = extents.iter().find(|m| m.base == base && m.owner == key).copied().ok_or("metadata owner extent unknown")?;
         if !native_overlap(base, meta.span, dcc.meta.base, dcc.meta.span) { continue; }
         let &(forward, clear) = im.meta_of.get(&base).ok_or("metadata forward owner missing")?;
         if !im.meta_now.at(base).contains(&forward) || !im.meta_now.at(base).contains(&key) {
@@ -159,6 +161,39 @@ fn owner_states(im: &Images, target: PreparedNativeColourTarget, extents: &[Nati
     Ok(owners)
 }
 
+fn extent_order(m: &NativeDccMetadataExtent) -> (u64, u64, i32, u32, u32, u32, u32, bool, bool) {
+    let k = m.owner;
+    (m.base, k.base, k.format.as_raw(), k.width, k.height, k.layers, k.levels, k.ty3d, k.cube)
+}
+
+fn metadata_extent_query(im: &Images, surface: &Surface) -> Result<Vec<NativeDccMetadataExtent>, &'static str> {
+    let (key, exact) = im.existing_surface_key(surface);
+    if exact != Some(key) || surface.meta == 0 { return Err("DCC target cache identity missing"); }
+    let target_span = im.dcc_extents.get(&(surface.meta, key)).copied().ok_or("target metadata extent not proved by cache binding")?;
+    if surface.meta_extent != Some(target_span) { return Err("DCC target metadata layout changed"); }
+    let end = surface.meta.checked_add(target_span).ok_or("target metadata extent overflow")?;
+    let mut bindings = std::collections::HashSet::new();
+    for (&base, &(key, _)) in im.meta_of.range(..end) { bindings.insert((base, key)); }
+    for (&key, &(base, _)) in &im.meta_now.of {
+        if base != 0 && base < end { bindings.insert((base, key)); }
+    }
+    let mut extents = Vec::new();
+    for (base, owner) in bindings {
+        let span = im.dcc_extents.get(&(base, owner)).copied()
+            .or_else(|| meta_layer_bytes(&owner).and_then(|per| per.checked_mul(u64::from(owner.layers))))
+            .ok_or("metadata owner extent not proved by cache binding")?;
+        extents.push(NativeDccMetadataExtent { owner, base, span });
+    }
+    extents.sort_by_key(extent_order);
+    Ok(extents)
+}
+
+/// Query the cache's actual forward/reverse bindings and their proved extents.
+/// The proof includes preceding owners for which non-intersection must be established.
+pub fn native_dcc_metadata_extents(surface: &Surface) -> Result<Vec<NativeDccMetadataExtent>, &'static str> {
+    with(|im| metadata_extent_query(im, surface))
+}
+
 /// Prepare the generic owner proof for a controlled verifier. The caller
 /// supplies independently established complete metadata extents, never
 /// presumed siblings. Ordinary DCC admission remains strict.
@@ -167,14 +202,18 @@ pub fn prepare_native_dcc_overlap(s: &Surface, guest_span: u64, metadata_extents
     let c = crate::gpu::vk::try_ctx().ok_or("no Vulkan context")?;
     if !c.image_export || c.compute.is_some() || crate::gpu::vk::image_export::active() || reserved_surface(s) { return Err("target export disabled or busy"); }
     let mut extents = metadata_extents.to_vec();
-    extents.sort_by_key(|m| m.base);
-    if extents.iter().any(|m| m.base == 0 || m.span == 0 || m.base.checked_add(m.span).is_none()) || extents.windows(2).any(|p| p[0].base == p[1].base) {
+    extents.sort_by_key(extent_order);
+    if extents.iter().any(|m| m.base == 0 || m.span == 0 || m.base.checked_add(m.span).is_none()) || extents.windows(2).any(|p| p[0].base == p[1].base && p[0].owner == p[1].owner) {
         return Err("invalid or ambiguous metadata extent proof");
     }
-    let extent = extents.iter().find(|m| m.base == s.meta).ok_or("target metadata extent unknown")?;
-    let meta = NativeStorageMeta { base: extent.base, span: extent.span };
     let repage = crate::mem::repage_seq();
     with(|im| {
+        let expected = metadata_extent_query(im, s)?;
+        if extents != expected { return Err("provided metadata extents differ from cache ownership query"); }
+        debug_assert_eq!(extents, expected);
+        let key = im.existing_surface_key(s).0;
+        let extent = extents.iter().find(|m| m.base == s.meta && m.owner == key).ok_or("target metadata extent unknown")?;
+        let meta = NativeStorageMeta { base: extent.base, span: extent.span };
         let dry = im.dry_dcc_target_hit(s, meta).map_err(|_| "DCC target lookup is not a pure hit")?;
         let img = im.map.get(&dry.key).ok_or("target missing")?;
         let span = guest_span.max(img.span);
