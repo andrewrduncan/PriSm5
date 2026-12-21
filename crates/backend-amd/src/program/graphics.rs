@@ -682,7 +682,14 @@ mod tests {
         assert!(validate(mip, allocation, 65536, layout).is_none());
         assert!(validate(mip, allocation, 10_682_368, RadvSampled2dLayout { level_count: 3, ..layout }).is_none());
         assert!(validate(mip, allocation, 10_682_369, layout).is_none());
-        assert!(validate(mip, allocation, 10_682_368, RadvSampled2dLayout { dst_sel: 2, ..layout }).is_none());
+        for lane in 0..4 {
+            for reserved in [2, 3] {
+                let dst_sel = (layout.dst_sel & !(7 << (lane * 3))) | (reserved << (lane * 3));
+                let mut bad = mip;
+                bad[3] = (bad[3] & !0xfff) | u32::from(dst_sel);
+                assert!(validate(bad, allocation, 10_682_368, RadvSampled2dLayout { dst_sel, ..layout }).is_none());
+            }
+        }
         for alignment in [32768, 98304] {
             assert!(validate_gfx11_radv_optimal_2d_sampled(GfxLevel::Gfx11_5, &bytes(mip), &bytes(allocation), 10_682_368, alignment, layout).is_none());
         }
@@ -690,6 +697,13 @@ mod tests {
         let mut bad = mip;
         bad[3] ^= 1 << 25;
         assert!(validate(bad, allocation, 10_682_368, layout).is_none());
+        for (swizzle, valid) in [(5, true), (6, false)] {
+            let mut view = mip;
+            let mut base = allocation;
+            view[3] = (view[3] & !(7 << 25)) | (swizzle << 25);
+            base[3] = (base[3] & !(7 << 25)) | (swizzle << 25);
+            assert_eq!(validate(view, base, 10_682_368, layout).is_some(), valid);
+        }
         let mut bad = mip;
         bad[5] ^= 1 << 20;
         assert!(validate(bad, allocation, 10_682_368, layout).is_none());
