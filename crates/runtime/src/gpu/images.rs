@@ -6348,6 +6348,20 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             }
             // The captured five-layer sRGB allocation was proven only with the
             // full array view (the native shader selects layer 2 itself).
+            if c.gfx11_image_export && sample.key.format == hal::Format::R16G16B16A16_SFLOAT
+                && (sample.key.width, sample.key.height, sample.key.layers, sample.key.levels, sample.key.ty3d, sample.key.cube) == (1280, 720, 1, 4, false, false) {
+                let backing = &sampled_backings[index];
+                if !tex.gpu_written || sample.source.is_some() || backing.modifier.is_some()
+                    || sample.view_key.1 != hal::ViewDim::D2 || sample.view_key.2 != 0 || sample.view_key.3 != 4
+                    || sample.view_key.4 != 0 || sample.view_key.5 != 1 { return None; }
+                let class = |bytes: &[u8]| -> Option<u64> {
+                    let address = super::vk::image_export::descriptor_address(bytes)?;
+                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                    ((words[1] & !0xff) == 0xc3930000 && words[2..] == [0x00b3c13f, 0x91b30fac, 0, 0x00400000, 0, 0]).then_some(address)
+                };
+                let address = class(&desc)?;
+                if backing.size != 10_682_368 || backing.alignment < 65536 || address % backing.alignment != 0 || address != class(&allocation_descriptor)? { return None; }
+            }
             if c.gfx11_image_export && sample.key.format == hal::Format::R8G8B8A8_SRGB
                 && sample.key.width == 4096 && sample.key.height == 4096 && sample.key.layers == 5 && sample.key.levels == 1 {
                 if sample.view_key.1 != hal::ViewDim::D2Array || sample.view_key.2 != 0 || sample.view_key.3 != 1
@@ -16931,6 +16945,9 @@ mod export_lease_tests {
         assert!(backing.modifier.is_none());
         eprintln!("RGBA16F four-mip descriptor {:02x?}, allocation {:02x?}, size {} align {}", lease.sampled_views[0].descriptor, lease.sampled_views[0].allocation_descriptor, backing.size, backing.alignment);
         unsafe { lease.cancel() }.unwrap();
+        if let Some(partial) = prepare_native_sample(&Tsharp { base_level: 1, ..t }, None) {
+            assert!(unsafe { export_draw(target, crate::mem::PAGE, &[partial]) }.is_none());
+        }
         for mip in 0..4 {
             let (_, raw) = with(|im| im.diagnostic_read(key, mip, 0, false, false)).unwrap();
             assert_eq!(raw.len(), (1280usize >> mip) * (720usize >> mip) * 8);
