@@ -705,6 +705,88 @@ pub(crate) fn prebuild_translations(store: std::path::PathBuf, requested: usize)
     Ok(i32::from(refused != 0 || missing_code != 0))
 }
 
+#[cfg(unix)]
+fn init_graphics_prebuild_profile() -> Result<(), String> {
+    // Normal GPU setup creates the mirror before settling the fixed addresses
+    // that participate in the live translation key.
+    if !super::exec::enabled() {
+        return Err("graphics prebuild requires GPU execution to be enabled".into());
+    }
+    if let Some(addresses) = rdna::translate::fixed_addresses() {
+        crate::info!("graphics prebuild: fixed addresses {:#x}/{:#x}/{:#x}", addresses.zero, addresses.table, addresses.mirror);
+    } else if super::fixedva::wanted()
+        && (super::fixedva::replay() || std::env::var("DS_FIXED_ADDRS").ok().as_deref() == Some("1"))
+    {
+        return Err("graphics prebuild could not establish the requested fixed addresses".into());
+    } else {
+        crate::info!("graphics prebuild: dynamic addresses");
+    }
+
+    Ok(())
+}
+
+/// Replays recorded pipeline inputs with their live creation paths. Each driver
+/// handle is released after creation, allowing the normal disk store to serve it later.
+#[cfg(unix)]
+pub(crate) fn prebuild_graphics(shaders: &std::path::Path, requested: usize) -> Result<i32, String> {
+    use std::sync::atomic::AtomicUsize;
+
+    super::pcache::background_process();
+    super::pcache::open_prebuild(&shaders.join("pipelines"))?;
+    init_graphics_prebuild_profile()?;
+    let replay_set = super::hal::gfx_replay::work(shaders)?;
+    let graphics = &replay_set.records;
+    if graphics.is_empty() {
+        return Err("no compatible resolved graphics captures; record them with DS_CAPTURE_GFX_PREBUILD=1".into());
+    }
+
+    let began = std::time::Instant::now();
+    let initial_write_failures = super::pcache::WRITE_FAILS.load(Ordering::Relaxed);
+    let workers = bounded_translation_workers(requested).min(graphics.len());
+    crate::info!("graphics prebuild: {} live graphics captures on {workers} workers", graphics.len());
+    let next = AtomicUsize::new(0);
+    let succeeded = AtomicUsize::new(0);
+    let quarantined = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    let stopped = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if stopped.lock().is_some() {
+                    break;
+                }
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = graphics.get(i) else { break };
+                match super::hal::gfx_replay::replay(path) {
+                    Ok(true) => { succeeded.fetch_add(1, Ordering::Relaxed); }
+                    Ok(false) => { quarantined.fetch_add(1, Ordering::Relaxed); }
+                    Err(e) => {
+                        if e.contains("DEVICE_LOST") {
+                            stopped.lock().get_or_insert_with(|| e.clone());
+                        }
+                        if failed.fetch_add(1, Ordering::Relaxed) < 12 {
+                            crate::warn!("graphics prebuild: {}: {e}", path.display());
+                        }
+                    }
+                }
+                if super::pcache::store_full() || super::pcache::store_unwritable() {
+                    stopped.lock().get_or_insert_with(|| "pipeline store is full or unwritable".into());
+                }
+            });
+        }
+    });
+    let succeeded = succeeded.into_inner();
+    let failed = failed.into_inner();
+    let quarantined = quarantined.into_inner();
+    let write_failures = super::pcache::WRITE_FAILS.load(Ordering::Relaxed).saturating_sub(initial_write_failures);
+    crate::info!("graphics prebuild: {succeeded} created or replayed, {failed} failed, {quarantined} quarantined, {write_failures} cache write failures in {:.1}s", began.elapsed().as_secs_f64());
+    if let Some(reason) = stopped.into_inner() {
+        crate::error!("graphics prebuild stopped: {reason}");
+        return Ok(2);
+    }
+    Ok(i32::from(failed != 0 || quarantined != 0 || write_failures != 0))
+}
+
 /// The code file's records ([code hash, word count, words], appended): each taken when its words
 /// match its hash. Anything else, e.g. the zeros a write cut short by a power loss leaves (the
 /// file's length kept, not its data), is passed in 4-byte steps, the records' alignment, to the

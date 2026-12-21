@@ -58,6 +58,8 @@ pub use sync::*;
 
 pub mod vulkan;
 mod vulkan_gpu;
+#[cfg(unix)]
+pub(crate) mod gfx_replay;
 
 pub use vulkan as backend;
 /// The selected backend (`Backend` implementation).
