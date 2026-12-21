@@ -184,6 +184,8 @@ struct Counts {
     /// CPU waits for Vulkan writes in flight to a native piece's reads.
     read_waits: AtomicU64,
     read_wait_us: AtomicU64,
+    read_wait_timeouts: AtomicU64,
+    read_wait_failed: AtomicU64,
     submit_wait_us: AtomicU64,
     /// Microseconds in routing, native submissions (translation and making reads current
     /// included), Vulkan submissions.
@@ -391,13 +393,25 @@ impl Composite {
                         }
                         if !self.vulkan.done(t) {
                             let t0 = Instant::now();
-                            let _ = self.vulkan.wait(t, Duration::from_secs(10));
+                            let result = self.vulkan.wait(t, Duration::from_secs(10));
                             self.counts.read_waits.fetch_add(1, Relaxed);
                             self.counts.read_wait_us.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+                            match result {
+                                WaitResult::Complete => {}
+                                WaitResult::Timeout | WaitResult::Failed => {
+                                    let count = if result == WaitResult::Timeout { &self.counts.read_wait_timeouts } else { &self.counts.read_wait_failed };
+                                    count.fetch_add(1, Relaxed);
+                                    return Err(format!("Vulkan pending writer {result:?} for native read {start:#x}+{size:#x}, ticket {t:?}"));
+                                }
+                            }
                         }
                     }
                 }
                 self.vulkan.make_current(q, range, false);
+                if self.vulkan.device_lost().is_some() {
+                    self.counts.read_wait_failed.fetch_add(1, Relaxed);
+                    return Err(format!("Vulkan device lost making native read {start:#x}+{size:#x} current"));
+                }
             }
             self.counts.made_current.fetch_add(reads.len() as u64, Relaxed);
             writes.extend_from_slice(w);
@@ -774,7 +788,7 @@ impl Backend for Composite {
         let n = |a: &AtomicU64| a.load(Relaxed);
         let _ = writeln!(
             out,
-            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us), edges skipped {}, GPU edges {} (waits for Vulkan's submission {}, {} us); waits for Vulkan writes to native reads {} ({} us); ms routing {} native submits {} Vulkan submits {}; {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
+            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us), edges skipped {}, GPU edges {} (waits for Vulkan's submission {}, {} us); waits for Vulkan writes to native reads {} ({} us), timeout {}, failed {}; ms routing {} native submits {} Vulkan submits {}; {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
             self.lanes.lock().values().map(|l| { let l = l.lock(); l.decisions.len() + l.refusal_rows.len() }).sum::<usize>(),
             n(&c.lists),
             n(&c.split),
@@ -790,6 +804,8 @@ impl Backend for Composite {
             n(&c.submit_wait_us),
             n(&c.read_waits),
             n(&c.read_wait_us),
+            n(&c.read_wait_timeouts),
+            n(&c.read_wait_failed),
             n(&c.us[0]) / 1000,
             n(&c.us[1]) / 1000,
             n(&c.us[2]) / 1000,
@@ -823,6 +839,8 @@ mod tests {
         caps: Caps,
         next: AtomicU64,
         done_upto: AtomicU64,
+        pending_write: Mutex<Option<Ticket>>,
+        wait_result: Mutex<WaitResult>,
         events: &'static Mutex<Vec<String>>,
         /// Admission by work index: true admits with no writes.
         admits: fn(usize) -> bool,
@@ -831,7 +849,7 @@ mod tests {
     impl Fake {
         fn leak(name: &'static str, kind: BackendKind, events: &'static Mutex<Vec<String>>, admits: fn(usize) -> bool) -> &'static Fake {
             let caps = Caps { backend: kind, device: name.into(), gfx_level: None, profile: String::new(), available: true, work_lists: true };
-            Box::leak(Box::new(Fake { name, caps, next: AtomicU64::new(0), done_upto: AtomicU64::new(0), events, admits }))
+            Box::leak(Box::new(Fake { name, caps, next: AtomicU64::new(0), done_upto: AtomicU64::new(0), pending_write: Mutex::new(None), wait_result: Mutex::new(WaitResult::Complete), events, admits }))
         }
         fn record(&self, q: QueueId, list: &WorkList) -> Ticket {
             let seq = self.next.fetch_add(1, Relaxed) + 1;
@@ -852,14 +870,19 @@ mod tests {
         fn begin_submission(&self, _: QueueId, _: u64, _: Instant) {}
         fn submit(&self, q: QueueId, list: WorkList) -> Ticket { self.record(q, &list) }
         fn satisfied(&self, _: QueueId, _: &WaitCond) -> bool { true }
-        fn pending_writer(&self, _: GuestRange) -> Option<TicketSet> { None }
+        fn pending_writer(&self, _: GuestRange) -> Option<TicketSet> {
+            let ticket = (*self.pending_write.lock())?;
+            let mut tickets = TicketSet::default();
+            tickets.insert(ticket);
+            Some(tickets)
+        }
         fn make_current(&self, _: QueueId, r: GuestRange, _: bool) {
             self.events.lock().push(format!("{} current {:#x}", self.name, r.start));
         }
         fn done(&self, t: Ticket) -> bool { t.seq <= self.done_upto.load(Relaxed) }
         fn wait(&self, t: Ticket, _: Duration) -> WaitResult {
             self.events.lock().push(format!("{} wait {}", self.name, t.seq));
-            WaitResult::Complete
+            *self.wait_result.lock()
         }
         fn present(&self, _: &FlipItem, _: Ticket) -> PresentResult { PresentResult::Presented }
         fn budget(&self) -> MemBudget { MemBudget::default() }
@@ -920,6 +943,28 @@ mod tests {
         assert_eq!(*EVENTS.lock(), ["vulkan wait 1", "vulkan current 0x4000", "native submit 2 nodes 1 items", "native wait 2", "vulkan submit 2 nodes 0 items"]);
         assert_eq!(t2.seq, t.seq + 1);
         assert!(!c.done(t2));
+    }
+
+    #[test]
+    fn pending_vulkan_writer_must_complete_before_native_read() {
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let native = Fake::leak("native", BackendKind::Native, &EVENTS, |_| true);
+        let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
+        let c = Composite::new(native, vulkan, Stages::Compute);
+        *vulkan.pending_write.lock() = Some(Ticket::global(9));
+        for (result, reason) in [(WaitResult::Timeout, "Timeout"), (WaitResult::Failed, "Failed")] {
+            *vulkan.wait_result.lock() = result;
+            EVENTS.lock().clear();
+            let error = c.submit_native(QueueId(0), &list(), &[]).unwrap_err();
+            assert!(error.contains(reason));
+            assert_eq!(*EVENTS.lock(), ["vulkan wait 9"]);
+        }
+        assert_eq!(c.counts.read_wait_timeouts.load(Relaxed), 1);
+        assert_eq!(c.counts.read_wait_failed.load(Relaxed), 1);
+        *vulkan.wait_result.lock() = WaitResult::Complete;
+        EVENTS.lock().clear();
+        assert!(c.submit_native(QueueId(0), &list(), &[]).is_ok());
+        assert_eq!(*EVENTS.lock(), ["vulkan wait 9", "vulkan current 0x4000", "native submit 4 nodes 1 items"]);
     }
 
     #[test]
