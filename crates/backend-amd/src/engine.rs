@@ -259,7 +259,16 @@ impl NativeBackend {
     /// `guest` (start, end). Fails with the reason when this host cannot run it: not an admitted
     /// gfx level, no ACO bridge, the bridge's self-test, the VM reservation.
     pub fn open(render_minor: i64, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>) -> Result<NativeBackend, String> {
-        let dev = Arc::new(Device::open(render_minor)?);
+        Self::open_on_device(Device::open(render_minor)?, files, guest, host)
+    }
+
+    /// Starts the standalone backend on a DRM client owned by native.
+    pub fn open_owned(render_minor: i64, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>) -> Result<NativeBackend, String> {
+        Self::open_on_device(Device::open_owned(render_minor)?, files, guest, host)
+    }
+
+    fn open_on_device(dev: Device, files: Arc<dyn SectionFiles>, guest: (u64, u64), host: Arc<dyn NativeHost>) -> Result<NativeBackend, String> {
+        let dev = Arc::new(dev);
         let gfx = dev.info.gfx.filter(|g| g.admitted()).ok_or_else(|| format!("host gfx level {:?} is not admitted", dev.info.gfx))?;
         if !matches!(gfx, GfxLevel::Gfx11 | GfxLevel::Gfx11_5 | GfxLevel::Gfx12) {
             return Err(format!("native programs need gfx11 or gfx12, the host is {gfx:?}"));
