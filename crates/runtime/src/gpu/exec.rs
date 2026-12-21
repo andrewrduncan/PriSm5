@@ -11607,6 +11607,20 @@ fn hold_for_more(jobs: &mut Vec<(u64, SubmitJob)>, max: usize) {
 }
 
 /// Blocks until batch `seq` was submitted to Vulkan.
+/// `wait_submitted` for at most `max`: whether batch `seq` was handed to Vulkan.
+pub(crate) fn wait_submitted_for(seq: u64, max: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + max;
+    let mut g = SUBMITTED.lock();
+    while *g < seq {
+        let now = std::time::Instant::now();
+        if now >= until || DEVICE_LOST.load(Ordering::Relaxed) {
+            return false;
+        }
+        SUBMITTED_CV.wait_for(&mut g, until - now);
+    }
+    true
+}
+
 fn wait_submitted(seq: u64) {
     let mut g = SUBMITTED.lock();
     while *g < seq {

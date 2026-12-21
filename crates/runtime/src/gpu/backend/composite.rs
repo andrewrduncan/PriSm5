@@ -178,6 +178,8 @@ struct Counts {
     reported_writes: AtomicU64,
     edges_skipped: AtomicU64,
     gpu_edges: AtomicU64,
+    submit_waits: AtomicU64,
+    submit_wait_us: AtomicU64,
     /// Microseconds in routing, native submissions (translation and making reads current
     /// included), Vulkan submissions.
     us: [AtomicU64; 3],
@@ -483,7 +485,18 @@ impl Composite {
             // (Only for work Vulkan has handed to the kernel: a wait for a point not submitted
             // could hold the native submission in the kernel. Vulkan tickets of the receipt
             // queue complete on the CPU.)
-            Side::Vulkan if !t.queue.is_raw_receipt() && t.queue != QueueId::GLOBAL && crate::gpu::exec::submitted_seq() >= t.seq => Some(vec![(g.vulkan_on_native, t.seq)]),
+            Side::Vulkan if !t.queue.is_raw_receipt() && t.queue != QueueId::GLOBAL => {
+                // Vulkan's submitter may not have handed the batch to the kernel yet: wait for
+                // that (short), not for the batch to complete.
+                let t0 = Instant::now();
+                let mut submitted = crate::gpu::exec::submitted_seq() >= t.seq;
+                if !submitted {
+                    submitted = crate::gpu::exec::wait_submitted_for(t.seq, Duration::from_millis(50));
+                    self.counts.submit_waits.fetch_add(1, Relaxed);
+                    self.counts.submit_wait_us.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+                }
+                submitted.then(|| vec![(g.vulkan_on_native, t.seq)])
+            }
             Side::Vulkan => None,
         };
         if r.is_some() {
@@ -735,7 +748,7 @@ impl Backend for Composite {
         let n = |a: &AtomicU64| a.load(Relaxed);
         let _ = writeln!(
             out,
-            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us), edges skipped {}, GPU edges {}; ms routing {} native submits {} Vulkan submits {}; {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
+            "composite: {} programs decided, {} lists ({} split), pieces vulkan {} native {}, dispatches native {} vulkan {}; composite cpu waits {} ({} us), edges skipped {}, GPU edges {} (waits for Vulkan's submission {}, {} us); ms routing {} native submits {} Vulkan submits {}; {} ranges made current, {} writes reported; not routed: refused {}, write set unknown {}, read set unknown {}, vulkan gpu_wrote missing {}, refused after admission {}; first refusal: {}",
             self.lanes.lock().values().map(|l| l.lock().decisions.len()).sum::<usize>(),
             n(&c.lists),
             n(&c.split),
@@ -747,6 +760,8 @@ impl Backend for Composite {
             n(&c.cpu_wait_us),
             n(&c.edges_skipped),
             n(&c.gpu_edges),
+            n(&c.submit_waits),
+            n(&c.submit_wait_us),
             n(&c.us[0]) / 1000,
             n(&c.us[1]) / 1000,
             n(&c.us[2]) / 1000,
