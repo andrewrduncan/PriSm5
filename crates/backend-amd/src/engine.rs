@@ -160,6 +160,16 @@ fn plan_for(cache: &Mutex<Code>, host: &dyn NativeHost, launch: ComputeLaunch) -
     code.next_plan = id.checked_add(1).expect("native plan id exhausted");
     let info = Arc::new(PlanInfo { id, words, plan });
     code.plans.insert(key, info.clone());
+    drop(code);
+    // Diagnostic join from a Composite admission's process-local plan id to
+    // the guest code identity across runs. Never use the hash for admission.
+    static AUDIT: OnceLock<bool> = OnceLock::new();
+    if *AUDIT.get_or_init(|| std::env::var("DS_NATIVE_AUDIT_PROGRAMS").as_deref() == Ok("1")) {
+        let mut hash = Fnv::new();
+        hash.add(&info.words);
+        eprintln!("native plan audit: id {} hash {:016x} words {} base {:#x} rsrc1 {:#x} rsrc2 {:#x} wave {}",
+            info.id, hash.0, info.words.len(), launch.code_base, launch.rsrc1, launch.rsrc2, launch.wave);
+    }
     Ok(info)
 }
 
