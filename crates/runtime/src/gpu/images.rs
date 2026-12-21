@@ -5819,6 +5819,7 @@ pub struct PreparedNativeColourTarget {
     span: u64,
     repage: u64,
     dcc: Option<PreparedNativeColourDcc>,
+    pure_view: Option<hal::ImageView>,
 }
 
 #[cfg(target_os = "linux")]
@@ -5862,7 +5863,11 @@ fn prepare_native_colour_target_mode(s: &Surface, guest_span: u64, mode: LookupM
     let repage = crate::mem::repage_seq();
     with(|im| {
         let dry = if mode == LookupMode::Dry {
-            Some(im.target_lookup(s, LookupMode::Dry).map_err(|_| "translated colour target lookup is not a pure hit")?)
+            Some(im.target_lookup(s, LookupMode::Dry).map_err(|why| match why.as_str() {
+                "dry target lookup needs image creation or alias" => "dry target needs image creation or alias",
+                "dry target lookup needs attachment view creation" => "dry target needs attachment view creation",
+                _ => "dry target needs ownership, metadata or placement change",
+            })?)
         } else { None };
         let target = im.target(s).map_err(|_| "target lookup")?;
         if dry.is_some_and(|old| old.key != target.key || old.image != target.image || old.view != target.view) {
@@ -5873,7 +5878,7 @@ fn prepare_native_colour_target_mode(s: &Surface, guest_span: u64, mode: LookupM
         let id = img.mem.export_id().ok_or("target export id")?;
         let span = guest_span.max(img.span).max(crate::mem::PAGE);
         if crate::mem::repaged_since(target.key.base, target.key.base.checked_add(span).ok_or("target span overflow")?, repage) { return Err("target remapped during preparation"); }
-        Ok(PreparedNativeColourTarget { key: target.key, image: img.image, id, span, repage, dcc: None })
+        Ok(PreparedNativeColourTarget { key: target.key, image: img.image, id, span, repage, dcc: None, pure_view: dry.map(|old| old.view) })
     })
 }
 
@@ -5939,6 +5944,10 @@ fn native_colour_validate_locked(target: PreparedNativeColourTarget, guard: &Opt
         || (target.dcc.is_none() && im.meta_now.get(&key).map(|&(meta, _)| meta) != Some(0))
         || im.refreshing.contains_key(&key) || im.pending_clears.contains_key(&key) {
         return Err("prepared colour target ownership, layout or backing changed".into());
+    }
+    if let Some(view) = target.pure_view {
+        let dry = im.dry_target_hit(key)?;
+        if dry.image != target.image || dry.view != view { return Err("dry colour target view changed".into()); }
     }
     native_colour_verify_complete(target, img.span)
 }
@@ -6614,6 +6623,10 @@ unsafe fn export_draw_targets_inner(targets: NativeColourTargets<'_>, samples: &
             if im.by_base.get(&key.base).is_some_and(|keys| keys.iter().any(|sibling| *sibling != key && (im.refreshing.contains_key(sibling) || im.pending_clears.contains_key(sibling)))) { return Err("target sibling pending refresh/clear"); }
             if img.image != target.image || img.mem.export_id() != Some(target.id)
                 || crate::mem::repaged_since(key.base, key.base.checked_add(target.span.max(img.span)).ok_or("target span overflow")?, target.repage) { return Err("prepared target backing or mapping changed"); }
+            if let Some(view) = target.pure_view {
+                let dry = im.dry_target_hit(key).map_err(|_| "translated colour target no longer a pure hit")?;
+                if dry.image != target.image || dry.view != view { return Err("dry colour target view changed"); }
+            }
         }
         if !legacy && (guest_span == 0 || im.meta_now.get(&key).is_some_and(|&(meta, _)| meta != 0)) { return Err("target span missing or DCC group target"); }
         let dcc = exact.and_then(|target| target.dcc);
@@ -14727,23 +14740,29 @@ impl Images {
         self.target_lookup(s, LookupMode::Real)
     }
 
+    fn dry_target_hit(&self, key: ImageKey) -> Result<Target, String> {
+        let img = self.map.get(&key).ok_or("dry target lookup needs image creation or alias")?;
+        if key.layers != 1 || key.levels != 1 || key.ty3d || key.cube || !img.gpu_written || img.overwritten
+            || img.source.is_some() || img.source_gen.is_some() || img.native_source_gen.is_some()
+            || self.borrowed.contains_key(&key) || self.placed.contains_key(&key) || self.copied.contains_key(&key)
+            || self.refreshing.contains_key(&key) || self.pending_clears.contains_key(&key)
+            || self.meta_now.get(&key).map(|v| v.0) != Some(0) {
+            return Err("dry target lookup needs ownership, metadata or placement change".into());
+        }
+        let vkey = attachment_view_key(key.format, 0, 0);
+        let &view = img.views.get(&vkey).ok_or("dry target lookup needs attachment view creation")?;
+        Ok(Target { key, image: img.image, view, used: img.used, format: key.format, width: key.width, height: key.height })
+    }
+
     fn target_lookup(&mut self, s: &Surface, mode: LookupMode) -> Result<Target, String> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ImageLookup);
         if mode == LookupMode::Dry {
             let (key, existing) = self.existing_surface_key(s);
             if existing != Some(key) { return Err("dry target lookup needs image creation or alias".into()); }
-            let img = &self.map[&key];
-            if s.meta != 0 || s.cmask || s.stencil_base != 0 || s.mip != 0 || s.slice != 0 || is_depth(s.format)
-                || key.layers != 1 || key.levels != 1 || key.ty3d || !img.gpu_written || img.overwritten
-                || img.source.is_some() || img.source_gen.is_some() || img.native_source_gen.is_some()
-                || self.borrowed.contains_key(&key) || self.placed.contains_key(&key) || self.copied.contains_key(&key)
-                || self.refreshing.contains_key(&key) || self.pending_clears.contains_key(&key)
-                || self.meta_now.get(&key).map(|v| v.0) != Some(0) {
+            if s.meta != 0 || s.cmask || s.stencil_base != 0 || s.mip != 0 || s.slice != 0 || is_depth(s.format) {
                 return Err("dry target lookup needs ownership, metadata or placement change".into());
             }
-            let vkey = attachment_view_key(s.format, 0, 0);
-            let &view = img.views.get(&vkey).ok_or("dry target lookup needs attachment view creation")?;
-            return Ok(Target { key, image: img.image, view, used: img.used, format: s.format, width: key.width, height: key.height });
+            return self.dry_target_hit(key);
         }
         let k = self.surface_image(s)?;
         if self.placed.contains_key(&k) || self.copied.contains_key(&k) {
